@@ -218,6 +218,8 @@ await tools.task_write.execute('w',{path:'result.md',content:'fixture-result\\n'
 console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'fixture delivered'}],api:'stub',provider:'openai-codex',model:'gpt-6.1-sol',stopReason:'stop',usage:{},timestamp:0}}))
 ''')
         pi_stub.chmod(0o755)
+        # pi-task-runner 依 package.json 判斷 Pi 版本（1.0.4 起才支援 --no-mcp）；stub 也要有，否則被版本下限擋下
+        self.write_json(self.base / 'package.json', {'name': '@earendil-works/pi-coding-agent', 'version': '1.1.0'})
         (self.cwd / 'source.md').write_text('fixture-source')
         manifest = self.base / 'manifest.json'
         self.write_json(manifest, dict(version=1,taskId='context-test',workspace=str(self.cwd),
