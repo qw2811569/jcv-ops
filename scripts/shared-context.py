@@ -16,6 +16,13 @@ from zoneinfo import ZoneInfo
 
 BEGIN = '<!-- JCV_SHARED_CONTEXT_BEGIN -->'
 END = '<!-- JCV_SHARED_CONTEXT_END -->'
+HERDR_REPO_ROUTES = {
+    'P1': ('PD', 'main'),
+    'P2': ('JAB', 'migration/standalone-20261007'),
+    'P3': ('JP', 'migration/podcast-standalone-20261007'),
+    'P4': ('JC', 'migration/standalone-20261007'),
+    'P5': ('PD', 'main'),
+}
 
 
 def digest(data):
@@ -114,17 +121,19 @@ def render(state, raw):
         count = f"native VM {project['nativeComputeCount']}" if project['nativeComputeCount'] is not None else f"VM 索引 {project['indexedInstanceCount']}（未啟用 Compute，不冒充 native list）"
         lines.append(f"- {project['projectId']}：{project['ownerAccount']}；計費 {'啟用' if project['billingEnabled'] else '未啟用'}；{count}。")
     lines += ['', '## Repo 工作入口', '',
-              '| ID | 工作樹與中文入口 | 職責 |', '|---|---|---|']
+              '| ID | Herdr prefix | 預設分支 | 工作樹與中文入口 | 職責 |', '|---|---|---|---|---|']
     for repo in state['repos']:
-        lines.append(f"| {repo['id']} | {repo['path']}；{repo['alias']} | {repo['purpose']} |")
-    lines += ['', '中文名稱是既有目錄的 symlink，先 realpath；不是第二份程式或資料。P5 是 P1 Git worktree 的研究工作區；P4 frozen-inputs 不是研究 canonical。舊 sm-asrfix 是 retired self-media 的保留工作樹，不拿來取代 P3。', '', '## AI 分工與真實入口', '',
-              '- Codex：共用 launcher、VM、CI／部署與整合主責；Pi：P2 工程與回歸交付；Claude：內容／課程與跨模型工程複審。明確任務可調整 owner，專案分工不是模型能力上限。',
-              '- Claude／Codex／Gemini 派工走既有 launch-*.sh，輸出經 redaction；不得直接繞 wrapper。',
-              '- Pi 工程走 `bash scripts/launch-pi.sh --local MANIFEST.json BRIEF.md`：批准檔案包、精確 read/write allowlist；目前無 shell／安裝／部署／再派工，由主責實跑驗收。Pi MCP 只有唯讀語意複核。',
-              '- Pi worker 使用 --no-context-files；共享現況由 wrapper 注入 brief，不要求它讀 allowlist 外檔案。Codex／Pi 派工若使用同模型，不能當成獨立跨模型簽字；真跨模型複審用 Claude Code。Qwen 已停用。', '', '## 驗收與任務接續', '',
+        prefix, branch = HERDR_REPO_ROUTES[repo['id']]
+        lines.append(f"| {repo['id']} | {prefix} | {branch} | {repo['path']}；{repo['alias']} | {repo['purpose']} |")
+    lines += ['', '中文名稱是既有目錄的 symlink，先 realpath；不是第二份程式或資料。P5 是 P1 Git worktree 的研究工作區，依本人方案 A 將退役，研究歸 jcv-self-media；P4 frozen-inputs 不是研究 canonical。舊 sm-asrfix 是 retired self-media 的保留工作樹，不拿來取代 P3。',
+              'P5 在 Herdr 共用 P1 任務庫（PD），worktree 預設從 P1 main 開。', '', '## AI 分工與真實入口', '',
+              '- Herdr 是唯一互動派工入口。成本優先：預設 worker＝codex、reviewer＝codex；範圍明確的機械工作給 Pi；Claude 只留給非它不可的地方（讀者中文內容定稿、跨模型最後複審、各 space Assistant），每項寫理由。主責不變：Codex＝launcher、VM、CI、部署整合。',
+              '- 派工走 Herdr；launch-*.sh 只給產品程式（P3 製作線等）與 Herdr 外批次用。秘密用 herdr-secret 名字取用。',
+              '- Pi 接範圍明確的機械任務：Herdr 用 `--argv` 啟動 pi（不載 MCP／extension），brief 列准改檔案，reviewer＝codex 核對 diff 只動清單內檔案。',
+              '- Codex／Pi 派工若使用同模型，不能當成獨立跨模型簽字；真跨模型複審用 Claude Code。要跨模型簽字的任務才 `--reviewer claude`。Qwen 已停用。', '', '## 驗收與任務接續', '',
               f"- 已完成：測試 VM {state['acceptance']['stagingUnitTests']} tests 與真 systemd 重啟／task 持久化，驗收 {state['acceptance']['stagingStatus']}；正式 {prod['vcpu']} vCPU／{prod['memoryGiB']:g} GiB RAM／{prod['bootDiskGiB']} GiB，固定 IP／磁碟保留，Bridge health {state['acceptance']['productionBridgeHttpStatus']}；範圍 {state['acceptance']['productionStatus']}。",
               '- 尚未證明：測試 VM 外部模型 OAuth／live dispatch、CI runner 註冊、P1／Blob 整合、所有 repo 部署、正式 P2 cutover、其他正式服務逐一驗收。不得把 file／fixture／單一 health 當成全服務驗收。',
-              '- 同一任務可在原對話接續；不同任務／環境另開對話。任務完成留下精簡交接；不把整段歷史重抄。',
+              '- 一件事一個 Herdr 任務；交接寫在 ready 的 details 與 proof，不另寫交接檔（環境變更照 AI_CONTEXT 寫收據與交接）。',
               f"- 最新環境交接：{state['handoff']}",
               f"- 詳細現況圖卡：{state['architecture']}",
               f"- native 證據：{state['evidence']['path']}", '',

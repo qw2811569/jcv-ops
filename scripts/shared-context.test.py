@@ -82,6 +82,46 @@ class SharedContextTest(unittest.TestCase):
             'bash', str(script)], input=body, cwd=cwd or self.cwd, env=self.env,
             capture_output=True, text=True, timeout=15)
 
+    def test_herdr_repo_routes_render_without_new_state_fields(self):
+        page = (self.root / 'AI_CONTEXT.md').read_text()
+        self.assertIn('| ID | Herdr prefix | 預設分支 | 工作樹與中文入口 | 職責 |', page)
+        routes = [('P1', 'PD', 'main'), ('P2', 'JAB', 'migration/standalone-20261007'),
+                  ('P3', 'JP', 'migration/podcast-standalone-20261007'),
+                  ('P4', 'JC', 'migration/standalone-20261007'), ('P5', 'PD', 'main')]
+        for repo_id, prefix, branch in routes:
+            with self.subTest(repo=repo_id):
+                self.assertIn(f'| {repo_id} | {prefix} | {branch} | {self.cwd}；{self.cwd} | fixture |', page)
+        self.assertIn('P5 在 Herdr 共用 P1 任務庫（PD），worktree 預設從 P1 main 開。', page)
+        self.assertIn('依本人方案 A 將退役，研究歸 jcv-self-media', page)
+        self.assertEqual(json.loads((self.root / 'state.json').read_text()), self.state)
+        self.assertEqual(self.cli('check').returncode, 0)
+
+    def test_herdr_dispatch_replaces_interactive_wrapper_policy(self):
+        page = self.cli('emit').stdout
+        for text in ['Herdr 是唯一互動派工入口。', '預設 worker＝codex、reviewer＝codex',
+                     '讀者中文內容定稿、跨模型最後複審、各 space Assistant', '每項寫理由',
+                     '主責不變：Codex＝launcher、VM、CI、部署整合。',
+                     'launch-*.sh 只給產品程式（P3 製作線等）與 Herdr 外批次用。',
+                     '秘密用 herdr-secret 名字取用。',
+                     'Herdr 用 `--argv` 啟動 pi（不載 MCP／extension）',
+                     'brief 列准改檔案，reviewer＝codex 核對 diff 只動清單內檔案。',
+                     'Codex／Pi 派工若使用同模型，不能當成獨立跨模型簽字',
+                     '要跨模型簽字的任務才 `--reviewer claude`']:
+            with self.subTest(text=text):
+                self.assertIn(text, page)
+        self.assertEqual(page.count('Qwen 已停用。'), 1)
+        for obsolete in ['不得直接繞 wrapper', '目前無 shell', 'Pi worker 使用 --no-context-files']:
+            self.assertNotIn(obsolete, page)
+
+    def test_herdr_handoff_preserves_environment_receipts_and_acceptance(self):
+        page = (self.root / 'AI_CONTEXT.md').read_text()
+        self.assertIn('一件事一個 Herdr 任務；交接寫在 ready 的 details 與 proof，不另寫交接檔（環境變更照 AI_CONTEXT 寫收據與交接）。', page)
+        self.assertNotIn('同一任務可在原對話接續', page)
+        self.assertIn('測試 VM 3 tests 與真 systemd 重啟／task 持久化，驗收 PASS', page)
+        self.assertIn('範圍 PASS_FIXTURE', page)
+        self.assertIn(f'- native 證據：{self.receipt}', page)
+        self.assertIn('誰以 native receipt 執行 refresh，再跑 check', page)
+
     def test_each_real_composer_delivers_same_version_and_preserves_body(self):
         scripts = [REPO / 'scripts/lib/compose-agent-brief.sh']
         p1 = Path('/home/chenkuichen/app/test/scripts/lib/compose-agent-brief.sh')
