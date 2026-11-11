@@ -122,14 +122,185 @@ class SharedContextTest(unittest.TestCase):
         self.assertIn(f'- native 證據：{self.receipt}', page)
         self.assertIn('誰以 native receipt 執行 refresh，再跑 check', page)
 
+    def source_roots(self):
+        # 預設只驗本 repo；跨產品 checkout 的版本由呼叫者明確指定。
+        peers = os.environ.get('JCV_SHARED_CONTEXT_TEST_PEER_ROOTS', '')
+        return [REPO, *(Path(value) for value in peers.split(os.pathsep) if value)]
+
+    def enable_layout(self):
+        self.ci_source = self.base / 'ci-native-source.json'
+        self.write_json(self.ci_source, {'fixture': '隔離 CI 原始證據'})
+        self.ci_receipt = self.base / 'ci-native.json'
+        ci_vm = dict(name='jcv-ci-1', project='jcv-code-dev-20261005', role='ci',
+            instanceId='955611109486997079', machineType='t2d-standard-8', vcpu=8,
+            memoryGiB=32, bootDiskGiB=100, bootDiskType='pd-balanced', status='RUNNING',
+            noServiceAccount=True, network='jcv-ci-net', externalIp='192.0.2.4',
+            internalIp='10.0.0.4', purpose='隔離 CI fixture')
+        self.write_json(self.ci_receipt, dict(status='PASS', scope='CI_VM_NATIVE_SNAPSHOT',
+            vm=ci_vm, acceptance={'status': 'PASS_FIXTURE', 'notProven': ['正式環境未操作']},
+            checkedAt=self.native['nativeSnapshotCheckedAt'],
+            nativeEvidence=[dict(path=str(self.ci_source), sha256=self.sha(self.ci_source))]))
+        result = self.cli('refresh-ci', '--receipt', str(self.ci_receipt))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        baseline = self.base / 'layout-baseline.json'
+        shutil.copyfile(self.root / 'state.json', baseline)
+        self.previous_page = self.base / 'previous-page.md'
+        shutil.copyfile(self.root / 'AI_CONTEXT.md', self.previous_page)
+        self.layout_receipt = self.base / 'layout-native.json'
+        self.layout_native = dict(status='PASS', scope='SHARED_CONTEXT_LAYOUT_NATIVE',
+            host=dict(name='jcv-code-dev', project='serious-courage-498515-g0',
+                instanceId='8145180930410995598'),
+            baseline=dict(path=str(baseline), sha256=self.sha(baseline), revision=2),
+            previousPage=dict(path=str(self.previous_page), sha256=self.sha(self.previous_page)),
+            vmSummaries={role: f'隔離 {role} 摘要' for role in ['development', 'staging', 'production', 'ci']},
+            migratedCiReceipt=dict(path=str(self.ci_receipt), sha256=self.sha(self.ci_receipt)))
+        self.write_json(self.layout_receipt, self.layout_native)
+        result = self.cli('refresh-layout', '--receipt', str(self.layout_receipt))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.cli('check').returncode, 0)
+
+    def profile_bytes(self):
+        return {name: (self.root / name).read_bytes()
+            for name in ['state.json', 'AI_CONTEXT.md', 'HISTORY.md', 'CI_ACCEPTANCE.md']}
+
+    def test_layout_pages_pass_clean_and_reject_each_tampered_page(self):
+        self.enable_layout()
+        for optimize in ['0', '1']:
+            self.env['PYTHONOPTIMIZE'] = optimize
+            for name in ['HISTORY.md', 'CI_ACCEPTANCE.md', 'AI_CONTEXT.md']:
+                with self.subTest(page=name, optimize=optimize):
+                    path = self.root / name
+                    original = path.read_bytes()
+                    self.assertEqual(self.cli('check').returncode, 0)
+                    path.write_bytes(original + b'\nunauthorized page change\n')
+                    result = self.cli('check')
+                    self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+                    self.assertIn('fail-closed', result.stderr)
+                    self.assertNotIn('PASS', result.stdout)
+                    self.assertEqual(self.cli('emit').returncode, 3)
+                    self.assertEqual(self.compose('正文').returncode, 3)
+                    path.write_bytes(original)
+                    self.assertEqual(self.cli('check').returncode, 0)
+
+    def test_layout_detail_pages_must_exist_as_regular_files(self):
+        self.enable_layout()
+        for name in ['HISTORY.md', 'CI_ACCEPTANCE.md']:
+            with self.subTest(page=name):
+                path = self.root / name
+                original = path.read_bytes()
+                path.unlink()
+                self.assertEqual(self.cli('check').returncode, 3)
+                target = self.base / name
+                target.write_bytes(original)
+                path.symlink_to(target)
+                result = self.cli('check')
+                self.assertEqual(result.returncode, 3)
+                self.assertIn('非 regular file', result.stderr)
+                path.unlink()
+                path.write_bytes(original)
+                self.assertEqual(self.cli('check').returncode, 0)
+
+    def test_layout_rejects_state_hash_and_provenance_drift(self):
+        self.enable_layout()
+        before = self.profile_bytes()
+        state = json.loads(before['state.json'])
+        state['contextLayout']['files']['HISTORY.md'] = '0' * 64
+        self.write_json(self.root / 'state.json', state)
+        result = self.cli('check')
+        self.assertEqual(result.returncode, 3)
+        self.assertIn('拆頁 hash 未符合 state', result.stderr)
+        (self.root / 'state.json').write_bytes(before['state.json'])
+        baseline = Path(self.layout_native['baseline']['path'])
+        for path, error in [(self.layout_receipt, 'layout receipt 漂移'),
+                            (self.previous_page, '舊閱讀頁原件漂移'),
+                            (baseline, 'layout baseline 漂移')]:
+            with self.subTest(source=path.name):
+                original = path.read_bytes()
+                path.write_bytes(original + b'\n')
+                result = self.cli('check')
+                self.assertEqual(result.returncode, 3)
+                self.assertIn(error, result.stderr)
+                path.write_bytes(original)
+        self.assertEqual(self.cli('check').returncode, 0)
+        self.assertEqual(self.profile_bytes(), before)
+
+    def test_dedicated_ci_receipt_and_native_source_drift_are_rejected(self):
+        self.enable_layout()
+        for path, error in [(self.ci_receipt, 'Dedicated CI native receipt 漂移'),
+                            (self.ci_source, 'Dedicated CI native source 漂移')]:
+            with self.subTest(source=path.name):
+                original = path.read_bytes()
+                path.write_bytes(original + b'\n')
+                result = self.cli('check')
+                self.assertEqual(result.returncode, 3)
+                self.assertIn(error, result.stderr)
+                path.write_bytes(original)
+        self.assertEqual(self.cli('check').returncode, 0)
+
+    def test_invalid_ci_refresh_preserves_all_previous_pages(self):
+        self.enable_layout()
+        before = self.profile_bytes()
+        invalid = json.loads(self.ci_receipt.read_text())
+        invalid['vm']['noServiceAccount'] = False
+        receipt = self.base / 'invalid-ci.json'
+        self.write_json(receipt, invalid)
+        self.assertEqual(self.cli('refresh-ci', '--receipt', str(receipt)).returncode, 3)
+        self.assertEqual(self.profile_bytes(), before)
+        self.assertEqual(self.cli('check').returncode, 0)
+
+    def test_layout_refresh_rejects_stale_baseline_without_writing(self):
+        self.enable_layout()
+        before = self.profile_bytes()
+        result = self.cli('refresh-layout', '--receipt', str(self.layout_receipt))
+        self.assertEqual(result.returncode, 3)
+        self.assertIn('baseline 已前進', result.stderr)
+        self.assertEqual(self.profile_bytes(), before)
+
+    def test_refresh_updates_purpose_handoff_and_reseals_layout(self):
+        self.enable_layout()
+        before = self.profile_bytes()
+        handoff = self.base / 'handoff.md'
+        handoff.write_text('隔離 fixture 交接')
+        self.native['handoff'] = str(handoff)
+        for vm in self.native['vms']:
+            vm['purpose'] = '更新後的 fixture 用途'
+        receipt = self.base / 'updated-native.json'
+        self.write_json(receipt, self.native)
+        result = self.cli('refresh', '--receipt', str(receipt))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        state = json.loads((self.root / 'state.json').read_text())
+        self.assertEqual(state['revision'], 4)
+        self.assertEqual(state['handoff'], str(handoff))
+        self.assertTrue(all(vm['purpose'] == '更新後的 fixture 用途' for vm in state['vms']))
+        self.assertNotEqual((self.root / 'HISTORY.md').read_bytes(), before['HISTORY.md'])
+        self.assertEqual((self.root / 'CI_ACCEPTANCE.md').read_bytes(), before['CI_ACCEPTANCE.md'])
+        self.assertEqual(self.cli('check').returncode, 0)
+        state['vms'][0]['purpose'] = '無來源的用途'
+        self.write_json(self.root / 'state.json', state)
+        result = self.cli('check')
+        self.assertEqual(result.returncode, 3)
+        self.assertIn('用途與操作界線不符', result.stderr)
+
+    def test_layout_render_keeps_revision_guard_and_reseals_details(self):
+        self.enable_layout()
+        state = json.loads((self.root / 'state.json').read_text())
+        state['repos'][0]['purpose'] = '更新後的 fixture 路由'
+        self.write_json(self.root / 'state.json', state)
+        before = self.profile_bytes()
+        result = self.cli('render')
+        self.assertEqual(result.returncode, 3)
+        self.assertIn('必須先增加 revision', result.stderr)
+        self.assertEqual(self.profile_bytes(), before)
+        state['revision'] += 1
+        self.write_json(self.root / 'state.json', state)
+        result = self.cli('render')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.cli('check').returncode, 0)
+        for name, sha in json.loads((self.root / 'state.json').read_text())['contextLayout']['files'].items():
+            self.assertEqual(self.sha(self.root / name), sha)
+
     def test_each_real_composer_delivers_same_version_and_preserves_body(self):
-        scripts = [REPO / 'scripts/lib/compose-agent-brief.sh']
-        p1 = Path('/home/chenkuichen/app/test/scripts/lib/compose-agent-brief.sh')
-        if p1.exists():
-            scripts.append(p1)
-        p5 = Path('/home/chenkuichen/app/test-research/scripts/lib/compose-agent-brief.sh')
-        if p5.exists():
-            scripts.append(p5)
+        scripts = [root / 'scripts/lib/compose-agent-brief.sh' for root in self.source_roots()]
         body = '# 本文哨兵\n引用全 agent 資料誠實鐵律不代表已注入\n$() `literal`\n尾文'
         for script in scripts:
             with self.subTest(script=str(script)):
@@ -305,15 +476,12 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
                     self.assertIn('fail-closed', result.stderr+result.stdout)
                     self.assertFalse((self.base / f'{name}.input').exists())
 
-    def test_p1_p5_codex_all_input_modes_deliver_and_fail_before_provider(self):
+    def test_codex_all_input_modes_deliver_and_fail_before_provider(self):
         runtime, brief, _ = self.launcher_fixture()
         valid = (self.root / 'AI_CONTEXT.md').read_text()
-        for source in [Path('/home/chenkuichen/app/test'), Path('/home/chenkuichen/app/test-research')]:
-            if not (source / 'scripts/launch-codex.sh').exists():
-                continue  # Portable P2 clone 不需要另一個產品工作樹。
-            for rel in ['scripts/launch-codex.sh', 'scripts/lib/compose-agent-brief.sh',
-                        'scripts/launch-preflight.sh', 'scripts/ai-git-identity.sh']:
-                shutil.copy2(source / rel, runtime / rel)
+        for source in self.source_roots():
+            shutil.copytree(source / 'scripts', runtime / 'scripts', dirs_exist_ok=True,
+                ignore=shutil.ignore_patterns('__pycache__'))
             for kind, arguments, body in [('file', [str(brief)], None),
                                          ('inline', ['INLINE_BODY'], None), ('stdin', [], 'STDIN_BODY')]:
                 args = ['bash', str(runtime / 'scripts/launch-codex.sh'), *arguments]
