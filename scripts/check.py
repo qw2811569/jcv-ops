@@ -37,6 +37,7 @@ def main():
             counts[path.suffix] += 1
     print('Syntax PASS: ' + ', '.join(f'{key}={value}' for key, value in counts.items()), flush=True)
     run([sys.executable, '-B', str(ROOT / 'ci-control/test_ci_control.py')])
+    run([sys.executable, '-B', str(ROOT / 'scripts/test_drift_check.py')])
     run([sys.executable, '-B', str(ROOT / 'shared-context/shared-context.test.py')])
     # 這些既有案例只用隔離 fixture；不跑需要現役 profile 的歷史驗收案例。
     run([sys.executable, '-B', '-m', 'unittest', '-v',
