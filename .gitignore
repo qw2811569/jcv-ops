@@ -4,6 +4,8 @@
 .jcv/
 state.json
 status.json
+*.json
+*.jsonl
 evidence/
 backup/
 backups/

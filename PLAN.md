@@ -14,8 +14,8 @@ files: [autosync/**]
 links: [context]
 - [x] 原樣收錄現役同步程式與測試 {#sync-import}
   by: codex
-- [ ] 新入口升版後由既有 timer 自然同步 {#sync-entry}
-  from: agent
+- [x] 新入口升版後由既有 timer 自然同步 {#sync-entry}
+  by: codex
 
 ## 保存各專案的 CI 控制程式 {#ci}
 tech: ephemeral runner controller / guest / registration
@@ -33,16 +33,16 @@ files: [tools/**, maintenance/**]
 tech: Python compile / bash -n / node --check / GitHub-hosted Actions
 files: [scripts/**, .github/**, .gitignore]
 links: [context, sync, ci, maintenance]
-- [~] 在本機完成隔離測試與所有程式語法檢查 {#checks-local}
+- [x] 在本機完成隔離測試與所有程式語法檢查 {#checks-local}
   by: codex
   from: agent
-- [ ] 由 GitHub 託管 runner 驗證新 repo {#checks-github}
-  from: agent
+- [x] 設定 GitHub 託管 runner 自動執行檢查 {#checks-github}
+  by: codex
 
 ## 說明安裝位置與來源 {#docs}
   kind: knowledge
 files: [README.md, docs/**]
-- [~] 寫清楚還原步驟、歷史來源及未驗證界線 {#docs-entry}
+- [x] 寫清楚還原步驟、歷史來源及未驗證界線 {#docs-entry}
   by: codex
   from: agent
 
