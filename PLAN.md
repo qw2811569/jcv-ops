@@ -42,6 +42,9 @@ files: [tools/**, maintenance/**]
   by: codex
   from: agent
   tech: APP-26 11/13 最新續令「不用送申請」；create 已因重複偏好被 API 拒絕，新申請未建立，舊偏好不動。換型擱置，只修自檢與腳本並保留失敗證據。
+- [x] 救援未完成時保留看守並繼續重試 {#maintenance-rescue-guard}
+  by: codex
+  tech: APP-26 第一輪確認的 major；離線重現修前失敗與修後通過，不操作 VM。Assistant 已加最後一輪審查。
 
 ## 自動檢查可攜的程式與測試 {#checks}
 tech: Python compile / bash -n / node --check / GitHub-hosted Actions
@@ -65,6 +68,7 @@ files: [README.md, docs/**]
   tech: APP-16 只評估費用、停機、權限、秘密、改動量、失效與回退；不部署、不建 GCP 資源。
 
 ## decisions
+- 2026-11-13 APP-26 第一輪審查發現救援失敗被尾端 describe 掩蓋，且無條件結束看守。Assistant 同意離線修正並加最後一輪；必須確認 RUNNING 才標記 complete／停止看守，否則回傳失敗並由背景看守重試。換型擱置與不申請配額的界線不變。
 - 2026-11-13 APP-26 本人最新指示「不用送申請」：停止所有配額寫入，不更新或撤回舊偏好。剛才 create 已被 API 拒絕，沒有建立 24 的新申請。換型擱置，只完成報告、preflight、教訓與新版唯讀沙箱驗證，不安排停機。
 - 2026-11-13 APP-26 第一次外部換型的 start 因 CPUS_ALL_REGIONS=12 失敗，救援已回復 12 vCPU／32 GiB／無 SA。依 app Assistant 續令，只申請免費全球配額 24、補全球及區域 preflight 與參數化截止時間；不新增付費資源、不再停機。自檢分開標示服務復原與目標換型未完成，metadata 無 SA 的 404 記資訊，不能冒稱切換完成。
 - 2026-11-13 APP-26：本人同意開發機改 16 vCPU／24 GiB 並掛 CI 專屬 SA；新增開機入口與唯讀自檢、外部操作腳本，實跑證據留 .tmp/APP-26，不提交。正式機只透過既有 autosync 同步說明，不改服務。CI 安裝採現役原件上的窄補丁，避免夾帶 OPS-1 未授權的 guest 更新。

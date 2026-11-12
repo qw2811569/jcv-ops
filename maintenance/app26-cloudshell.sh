@@ -54,15 +54,17 @@ rescue() (
     set +e
     exec 9>"$APP26_DIR/rescue.lock"
     flock -w 600 9 || return 1
-    if [[ $(state) == STOPPING ]]; then wait_state TERMINATED 180; fi
-    if [[ $(state) == PROVISIONING || $(state) == STAGING ]]; then wait_state RUNNING 180; fi
+    if [[ $(state) == STOPPING ]]; then wait_state TERMINATED 180 || return 1; fi
+    if [[ $(state) == PROVISIONING || $(state) == STAGING ]]; then wait_state RUNNING 180 || return 1; fi
     if [[ $(state) == TERMINATED ]]; then
-        cloud compute instances set-machine-type "$APP26_VM" --machine-type "$APP26_OLD"
-        cloud compute instances set-service-account "$APP26_VM" --no-service-account --no-scopes
-        cloud compute instances start "$APP26_VM" --async
-        wait_state RUNNING 300
+        cloud compute instances set-machine-type "$APP26_VM" --machine-type "$APP26_OLD" || return 1
+        cloud compute instances set-service-account "$APP26_VM" --no-service-account --no-scopes || return 1
+        cloud compute instances start "$APP26_VM" --async || return 1
+        wait_state RUNNING 300 || return 1
     fi
-    cloud compute instances describe "$APP26_VM" --format='yaml(id,status,machineType,serviceAccounts,networkInterfaces.accessConfigs.natIP)'
+    [[ $(state) == RUNNING ]] || return 1
+    cloud compute instances describe "$APP26_VM" --format='yaml(id,status,machineType,serviceAccounts,networkInterfaces.accessConfigs.natIP)' || return 1
+    return 0
 )
 export -f cloud state wait_state rescue
 
@@ -108,13 +110,33 @@ check_deadline
 
 # Cloud Shell 中獨立背景看守：15 分鐘仍未完成就回復原機型並開機。
 # 它不在即將停機的 VM 上，不增加雲端服務；Cloud Shell 必須保持運作。
-nohup bash -c 'sleep 900; if [[ ! -f "$APP26_DIR/complete" ]]; then rescue; fi' \
+nohup bash -c '
+sleep 900
+while [[ ! -f "$APP26_DIR/complete" ]]; do
+    if rescue; then
+        touch "$APP26_DIR/complete"
+        exit 0
+    fi
+    echo "救援未完成，保留失敗記錄；60 秒後重試。" >&2
+    sleep 60
+done' \
     </dev/null >"$APP26_DIR/watchdog.log" 2>&1 &
 APP26_WATCHDOG=$!
 finish() {
     local app26_exit=$?
     trap - EXIT INT TERM
-    if (( app26_exit != 0 )); then rescue; fi
+    if (( app26_exit != 0 )) || [[ $(state) != RUNNING ]]; then
+        if ! rescue; then
+            echo "救援未完成；看守保留並重試。收據：$APP26_DIR/watchdog.log" >&2
+            (( app26_exit != 0 )) || app26_exit=1
+            exit "$app26_exit"
+        fi
+    fi
+    if [[ $(state) != RUNNING ]]; then
+        echo "尚未確認 RUNNING，不標記完成、不停止看守。" >&2
+        (( app26_exit != 0 )) || app26_exit=1
+        exit "$app26_exit"
+    fi
     touch "$APP26_DIR/complete"
     kill "$APP26_WATCHDOG" 2>/dev/null || true
     echo "Cloud Shell 收據：$APP26_DIR"

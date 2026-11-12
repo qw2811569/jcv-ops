@@ -3,6 +3,7 @@
 import copy
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -114,6 +115,62 @@ class QuotaPreflight(unittest.TestCase):
                                         capture_output=True, text=True, timeout=5)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn('--deadline', result.stderr)
+
+
+class RescueFailure(unittest.TestCase):
+    source = (Path(__file__).resolve().parents[1] / 'maintenance/app26-cloudshell.sh').read_text()
+
+    def test_rescue_must_not_hide_failed_start_or_wait(self):
+        body = self.source.split('rescue() (', 1)[1].split('\n)\nexport -f', 1)[0]
+        for failure in ('start', 'wait', 'state', 'none'):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
+                prefix = r'''
+set -uo pipefail
+APP26_VM=fixture APP26_OLD=fixture FAKE_STATE=TERMINATED
+flock() { return 0; }
+state() { echo "$FAKE_STATE"; }
+cloud() {
+    case "$*" in
+        *' start '*)
+            [[ "$FAILURE" != start ]] || return 1
+            [[ "$FAILURE" == state ]] || FAKE_STATE=RUNNING;;
+    esac
+    return 0
+}
+wait_state() { [[ "$FAILURE" != wait ]]; }
+'''
+                env = dict(os.environ, APP26_DIR=directory, FAILURE=failure)
+                result = subprocess.run(['bash', '-c', prefix + '\nrescue() (' + body + '\n)\nrescue'],
+                                        env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0 if failure == 'none' else 1, result.stdout + result.stderr)
+
+    def test_finish_keeps_watchdog_when_recovery_fails(self):
+        body = self.source.split('finish() {', 1)[1].split('\n}\ntrap finish', 1)[0]
+        prefix = r'''
+APP26_DIR=/fixture APP26_WATCHDOG=fixture
+rescue() { return 1; }
+state() { echo TERMINATED; }
+touch() { echo BAD_COMPLETE; }
+kill() { echo BAD_KILL; }
+'''
+        result = subprocess.run(['bash', '-c', prefix + '\nfinish() {' + body + '\n}\ntrap finish EXIT\nexit 7'],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 7)
+        self.assertNotIn('BAD_COMPLETE', result.stdout)
+        self.assertNotIn('BAD_KILL', result.stdout)
+
+    def test_watchdog_retries_failed_recovery(self):
+        body = self.source.split("nohup bash -c '", 1)[1].split('\n    </dev/null', 1)[0].rsplit("'", 1)[0]
+        prefix = r'''
+APP26_DIR=/fixture COUNT=0
+sleep() { echo SLEEP:$1; }
+rescue() { COUNT=$((COUNT+1)); echo RESCUE:$COUNT; [[ $COUNT -ge 2 ]]; }
+touch() { echo COMPLETE; }
+'''
+        result = subprocess.run(['bash', '-c', prefix + '\n' + body], capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('RESCUE:2', result.stdout)
+        self.assertIn('SLEEP:60', result.stdout)
 
 
 if __name__ == '__main__':

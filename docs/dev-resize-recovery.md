@@ -78,7 +78,9 @@ bash /home/chenkuichen/app/.tmp/APP-26/cloudshell.sh --deadline 2026-11-13T06:30
 
 上例只是第一次窗口的參數格式；不能沿用過期時間，也不表示已安排新窗口。本輪真實執行唯讀 gate 的輸出是全球 limit 12／換型需 16 → BLOCKED、區域 limit 32／需 16 → PASS，exit 1，尚未 stop。
 
-主流程總時限 15 分鐘；有 EXIT 救援與 Cloud Shell 端獨立背景看守，錯誤時在 VM 已關機的情況回復原機型、卸 SA、再開機。救援以鎖避免兩個看守同時變更。Cloud Shell 必須保持運作；GCP 容量、網路與 SSH/App 的實際恢復時間仍待實測，不能從腳本推論一定在半小時內成功。
+主流程總時限 15 分鐘；有 EXIT 救援與 Cloud Shell 端獨立背景看守，錯誤時在 VM 已關機的情況回復原機型、卸 SA、再開機。救援以鎖避免兩個看守同時變更；回退、start 或等待失敗都回傳非零，必須再確認 `RUNNING` 才能標記 complete／停止看守。救援未完成會保留錯誤與看守；背景看守在第一個 15 分鐘到期後嘗試救援，失敗每隔 60 秒再試，直到確認開機或外部執行環境終止。Cloud Shell 必須保持運作；GCP 容量、網路與 SSH/App 的實際恢復時間仍待實測，不能從腳本推論一定在半小時內成功。
+
+第一輪獨立審查在 `366a52c` 確認原 `rescue` 的 `set +e` 會被最後成功的 describe 掩蓋，`finish` 也無條件結束看守，列為 major。已用同一組隔離 stub 重現修前失敗、修後通過：涵蓋 start 失敗、wait 失敗、狀態仍為 TERMINATED、finish 不得標記完成，以及背景看守再次重試。這些測例沒有呼叫 GCP、沒有真的停機或睡 15 分鐘；第二輪會審最終修正。原第一輪報告保留在 evidence。
 
 卡住時從 VM 外一行開機：
 
