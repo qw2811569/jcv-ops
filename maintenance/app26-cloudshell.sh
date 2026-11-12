@@ -1,6 +1,27 @@
 #!/usr/bin/env bash
 # APP-26：僅供 VM 外的 Google Cloud Shell；不得在 jcv-code-dev 執行。
 set -euo pipefail
+APP26_DEADLINE=''
+APP26_PREFLIGHT_ONLY=0
+while (( $# )); do
+    case "$1" in
+        --deadline) [[ $# -ge 2 ]] || { echo '--deadline 缺少含時區的截止時間' >&2; exit 64; }; APP26_DEADLINE=$2; shift 2;;
+        --preflight-only) APP26_PREFLIGHT_ONLY=1; shift;;
+        *) echo '用法：bash cloudshell.sh --deadline 2026-11-13T06:30:00+08:00 [--preflight-only]' >&2; exit 64;;
+    esac
+done
+check_deadline() {
+    python3 - "$APP26_DEADLINE" <<'PY'
+import datetime, sys
+try:
+    deadline = datetime.datetime.fromisoformat(sys.argv[1])
+    assert deadline.tzinfo is not None, 'must include timezone'
+    assert datetime.datetime.now(datetime.timezone.utc) < deadline, 'deadline expired'
+except (ValueError, AssertionError) as error:
+    raise SystemExit('拒絕：請指定未到期且含時區的 --deadline；' + str(error))
+PY
+}
+check_deadline
 APP26_ACCOUNT=joyce.lee@cctech-support.com
 APP26_PROJECT=serious-courage-498515-g0
 APP26_ZONE=asia-east1-b
@@ -11,10 +32,8 @@ APP26_OLD=e2-custom-12-32768
 APP26_DIR=$(mktemp -d /tmp/app26-cloudshell.XXXXXX)
 export APP26_ACCOUNT APP26_PROJECT APP26_ZONE APP26_VM APP26_SA APP26_NEW APP26_OLD APP26_DIR
 
-case "$(hostname)" in jcv-code-dev*) echo '拒絕：請在 VM 外的 Cloud Shell 執行。' >&2; exit 1;; esac
-if [[ $(TZ=Asia/Taipei date +%F) != 2026-11-13 ]] || [[ $(TZ=Asia/Taipei date +%H%M) -ge 0630 ]]; then
-    echo '拒絕：已超過本次 06:30 準備截止，交 Assistant 改期。' >&2
-    exit 1
+if (( APP26_PREFLIGHT_ONLY == 0 )); then
+    case "$(hostname)" in jcv-code-dev*) echo '拒絕：請在 VM 外的 Cloud Shell 執行。' >&2; exit 1;; esac
 fi
 
 cloud() {
@@ -59,6 +78,33 @@ assert v['machineType'].endswith('/e2-custom-12-32768'), 'Original machine chang
 assert not v.get('serviceAccounts'), 'Original SA changed; recalculate rollback'
 assert v['networkInterfaces'][0]['accessConfigs'][0]['natIP'] == '34.81.197.227', 'IP changed'
 PY
+
+# 全球與區域是兩個獨立上限。必須先兩者都足夠，才允許進入 stop。
+timeout 90s gcloud compute project-info describe --account "$APP26_ACCOUNT" --project "$APP26_PROJECT" --format=json > "$APP26_DIR/global-quota.json"
+timeout 90s gcloud compute regions describe asia-east1 --account "$APP26_ACCOUNT" --project "$APP26_PROJECT" --format=json > "$APP26_DIR/region-quota.json"
+python3 - "$APP26_DIR/global-quota.json" "$APP26_DIR/region-quota.json" <<'PY'
+import json, sys
+failed = False
+for filename, metric in zip(sys.argv[1:], ('CPUS_ALL_REGIONS', 'CPUS')):
+    data = json.load(open(filename))
+    matches = [q for q in data.get('quotas', []) if q['metric'] == metric]
+    if len(matches) != 1:
+        raise SystemExit('拒絕停機：找不到唯一的 ' + metric)
+    quota = matches[0]
+    # 此腳本先確認原 12 核 VM 正在跑；停機會釋放它目前佔用的 12 核。
+    required = max(float(quota['usage']), 12) - 12 + 16
+    limit = float(quota['limit'])
+    enough = limit == -1 or limit >= required
+    print(f"{metric}: limit={limit:g}, usage={quota['usage']}, afterResize={required:g}, {'PASS' if enough else 'BLOCKED'}")
+    failed = failed or not enough
+if failed:
+    raise SystemExit('拒絕停機：全球或區域 CPU 配額不足，請交 Assistant 確認配額與維護窗口；尚未 stop。')
+PY
+if (( APP26_PREFLIGHT_ONLY == 1 )); then
+    echo "僅完成唯讀檢查，未停機或改設定；收據：$APP26_DIR"
+    exit 0
+fi
+check_deadline
 
 # Cloud Shell 中獨立背景看守：15 分鐘仍未完成就回復原機型並開機。
 # 它不在即將停機的 VM 上，不增加雲端服務；Cloud Shell 必須保持運作。

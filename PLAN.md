@@ -31,12 +31,17 @@ tech: cache cleanup / historical layout maintenance
 files: [tools/**, maintenance/**]
 - [x] 保留程式與說明，排除執行資料及舊備份 {#maintenance-import}
   by: codex
-- [~] 讓 Herdr 開機自動續接並回報硬體與排程檢查 {#maintenance-boot-recovery}
+- [!] 讓 Herdr 開機自動續接並回報硬體與排程檢查 {#maintenance-boot-recovery}
   by: codex
   from: agent
+  tech: 第一次救援後 core、scheduler、四個 Assistant 已恢復，部分 worker 仍需 switch/resume；目標換型由本人擱置，不宣稱全自動續跑完成。
 - [x] 備妥換型腳本、已啟用的復原入口與停機前快照 {#maintenance-boot-prepare}
   by: codex
   tech: APP-26；外部 cloudshell.sh 尚未執行，重開驗收留待續作；本機檢查通過。
+- [x] 補全球配額檢查並記錄第一次換型救援結果 {#maintenance-global-quota}
+  by: codex
+  from: agent
+  tech: APP-26 11/13 最新續令「不用送申請」；create 已因重複偏好被 API 拒絕，新申請未建立，舊偏好不動。換型擱置，只修自檢與腳本並保留失敗證據。
 
 ## 自動檢查可攜的程式與測試 {#checks}
 tech: Python compile / bash -n / node --check / GitHub-hosted Actions
@@ -60,6 +65,8 @@ files: [README.md, docs/**]
   tech: APP-16 只評估費用、停機、權限、秘密、改動量、失效與回退；不部署、不建 GCP 資源。
 
 ## decisions
+- 2026-11-13 APP-26 本人最新指示「不用送申請」：停止所有配額寫入，不更新或撤回舊偏好。剛才 create 已被 API 拒絕，沒有建立 24 的新申請。換型擱置，只完成報告、preflight、教訓與新版唯讀沙箱驗證，不安排停機。
+- 2026-11-13 APP-26 第一次外部換型的 start 因 CPUS_ALL_REGIONS=12 失敗，救援已回復 12 vCPU／32 GiB／無 SA。依 app Assistant 續令，只申請免費全球配額 24、補全球及區域 preflight 與參數化截止時間；不新增付費資源、不再停機。自檢分開標示服務復原與目標換型未完成，metadata 無 SA 的 404 記資訊，不能冒稱切換完成。
 - 2026-11-13 APP-26：本人同意開發機改 16 vCPU／24 GiB 並掛 CI 專屬 SA；新增開機入口與唯讀自檢、外部操作腳本，實跑證據留 .tmp/APP-26，不提交。正式機只透過既有 autosync 同步說明，不改服務。CI 安裝採現役原件上的窄補丁，避免夾帶 OPS-1 未授權的 guest 更新。
 - 2026-11-12 APP-15：建立私人 jcv-ops，以上六部分沿現有系統分工收錄；只搬原始碼，不改安裝方式或啟動任何服務。
 - P2 僅於暫時 clone 過濾兩個程式及兩份指定審查文件的歷史。receipt 因 brief 明定排除而不帶入，P2 主工作樹及遠端不修改。
