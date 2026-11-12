@@ -1,0 +1,55 @@
+# JCV 維運工具
+
+維運工具的原始碼現在集中在私人 [qw2811569/jcv-ops](https://github.com/qw2811569/jcv-ops)，之後 P2 封存仍可維護。平常不需手動安裝；機器上仍使用原有位置的工具與 timer（定時執行工作），這次沒有換路徑或更新程式。
+
+| 目錄 | 放什麼 | 現役安裝位置 |
+|---|---|---|
+| `shared-context/` | 環境說明產生器與獨立測試 | `~/.config/jcv-development/shared-context.py` |
+| `autosync/` | 開發機自動同步、正式端接收器、operator 與測試 | `~/.config/jcv-development/autosync/` |
+| `tools/` | 開發機快取維護工具 | `~/.config/jcv-development/tools/` |
+| `maintenance/` | 既有環境說明拆頁工具、測試及歷史說明 | `~/.config/jcv-development/maintenance/` |
+| `ci-control/` | CI 按需喚醒、guest 控制及 runner 登記程式 | `~/.local/share/jcv-ci-control/` |
+| `docs/` | 原始審查文件、歷史對照與收錄清單 | 只供閱讀，不安裝 |
+
+`maintenance/` 是歷史維護程式，含有當時的絕對路徑與輸入假設，不能直接重跑。`p1-parallel/` 來源只剩 Python 快取，沒有原始碼可收；沒有把快取當成程式還原。
+
+## 開發與檢查
+
+需要 Python 3.12、Bash 與 Node.js 22。以下檢查只在暫存目錄使用隔離測試資料，不需要 GCP、GitHub 登入或機器上的環境 profile：
+
+```sh
+python3 -B scripts/check.py
+```
+
+它會檢查所有 Python、shell、JavaScript 程式的語法，跑 `shared-context/shared-context.test.py` 的環境產生器測試，以及 autosync 的原子交換／衝突拒絕／重試測試。GitHub Actions 使用 `ubuntu-latest` 託管 runner，不接 `jcv-ci-1`。
+
+原始 autosync 的 WebSocket 測試仍保留現役絕對路徑，依賴 P1 的 `node_modules/ws`；其他歷史測試需要未納入 Git 的 profile 或 receipts，所以不放進可攜的預設檢查。P2 的 launcher 載入與派工測試由 P2 負責；新 repo 直接測 `compose` CLI 的相同內容、更新與拒絕行為，不假裝驗證各產品的 launcher。
+
+## 從 repo 安裝回原位置
+
+以下是日後獲准更新或復原時的步驟，這次沒有執行安裝：
+
+1. 在開發機確認 physical cwd、repo、host；讀 `~/.config/jcv-development/AI_CONTEXT.md`，並執行 `python3 ~/.config/jcv-development/shared-context.py check`。不在正式機進行開發或安裝。
+2. 選定已審查的 commit，跑上述檢查，依 `docs/source-files.tsv` 核對來源。該清單的 SHA-256 是收錄當下的檔案指紋；日後來源若已更新，先查差異，不以舊雜湊覆蓋新程式。
+3. 將待替換的現役程式備份到 repo 外，另行保全原有 state、必要驗收原件、憑證、權限與設定。新 clone 不包含這些資料，不能單靠此 repo 重建一台機器。
+4. 依上表把選定程式複製回原有位置：`shared-context/shared-context.py` 對應 profile 根目錄的 `shared-context.py`；其餘目錄對應同名安裝目錄。保留原 owner、mode 與父目錄結構；不要把測試或歷史 maintenance 程式當成常駐入口啟動。
+5. 只更新這次核准的檔案，不替換整個 profile，也不從 Git 還原 state、秘密或 timer。CI 控制程式仍用既有設定；沒有另一套自動安裝器。
+6. 再跑現役 `shared-context.py check`。若更新環境入口，依既有流程增加 revision（環境說明版本），再 `render`、`check`；等待 autosync 的新回報，核對正式端 `cliCheck` 與開發端的 revision／state SHA 相同。不同就保留失敗證據，不手動修正式機。
+
+## 正式機同步怎麼運作
+
+開發端的 `jcv-shared-context-autosync.timer` 每輪結束約一分鐘後再跑 `autosync/sync.py`。它在共用鎖內檢查權威 profile，封裝三個核心檔、兩份拆頁與 `check` 所需的非秘密驗收原件，先核 SHA 與秘密資料，再沿既有 operator 通道傳送；沒有同步整個設定目錄。
+
+正式端先驗身分與全部候選資料，既有 receipt 若是不同 SHA 就拒絕覆寫。完整候選通過後才一次交換世代，再執行真正的 CLI `check`；開發端也重查來源有沒有在傳輸中前進。只有兩端 revision／state SHA 一致才回報 PASS。錯誤留在既有協調檔與 `autosync/status.json`，由原 timer 重試；不回退開發端、不新增正式端 timer、不喚醒 staging。
+
+收錄的 `autosync/shared-context-autosync-report.md` 是歷史說明，當時的 revision、檔數與驗收狀態不代表現在。現況看安裝位置的 `AI_CONTEXT.md`、`CI_ACCEPTANCE.md` 和新 autosync 回報。
+
+operator 仍依賴既有 P1 的套件與秘密檔來源。本次只保存程式，沒有解除這些相依，也沒有更換登入或傳輸方式。秘密只透過既有授權的名字與通道取用，不能提交到 Git。
+
+## 收錄與排除
+
+收錄歷史、安裝版差異與 CI 雜湊錨點見 [來源說明](docs/import.md)；每個原樣收錄檔的安裝位置及 SHA-256 見 [逐檔清單](docs/source-files.tsv)。
+
+`.gitignore` 排除 state、evidence、backups、attempts、receipts、log、lock、Python 快取、`control-key`、`serial-known-hosts`、月費警告、金鑰與 `.env`。這些資料不出現在新 repo 的任何提交中。兩份指定的 P2 審查文件保留原文；其中舊路徑只供追溯，不是新的操作入口。驗收 proof、掃描報告與測試輸出保存在 Herdr artifact，不進提交。
+
+新 repo 已用 Herdr prefix `OPS` 登記。後續修改走分支與 PR（提交前供人審查的變更單）；本次只有建立 repo 的首次 main 推送依本人授權直接進行。

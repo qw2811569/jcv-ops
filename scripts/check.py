@@ -1,0 +1,50 @@
+#!/usr/bin/env python3
+"""只在隔離測試與暫存檔工作；不匯入或執行維運入口。"""
+from pathlib import Path
+import hashlib
+import os
+import py_compile
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def run(argv, cwd=ROOT):
+    print('+ ' + ' '.join(map(str, argv)), flush=True)
+    subprocess.run(argv, cwd=cwd, check=True,
+                   env={**os.environ, 'PYTHONDONTWRITEBYTECODE': '1'})
+
+
+def main():
+    counts = {'.py': 0, '.sh': 0, '.mjs': 0}
+    with tempfile.TemporaryDirectory(prefix='jcv-ops-compile-') as directory:
+        for path in sorted(ROOT.rglob('*')):
+            relative = path.relative_to(ROOT)
+            if any(part in {'.git', '.tmp', '.venv', 'node_modules', '__pycache__'}
+                   for part in relative.parts) or not path.is_file():
+                continue
+            if path.suffix == '.py':
+                output = Path(directory) / (hashlib.sha256(str(relative).encode()).hexdigest() + '.pyc')
+                py_compile.compile(str(path), cfile=str(output), doraise=True)
+            elif path.suffix == '.sh':
+                run(['bash', '-n', str(path)])
+            elif path.suffix == '.mjs':
+                run(['node', '--check', str(path)])
+            else:
+                continue
+            counts[path.suffix] += 1
+    print('Syntax PASS: ' + ', '.join(f'{key}={value}' for key, value in counts.items()), flush=True)
+    run([sys.executable, '-B', str(ROOT / 'shared-context/shared-context.test.py')])
+    # 這些既有案例只用隔離 fixture；不跑需要現役 profile 的歷史驗收案例。
+    run([sys.executable, '-B', '-m', 'unittest', '-v',
+         'test_autosync.AtomicMirror',
+         'test_autosync.RetryAndRefresh.test_failure_warning_retry_without_new_revision_then_clear',
+         'test_autosync.RetryAndRefresh.test_authority_advances_during_transfer_retries_newest'],
+        cwd=ROOT / 'autosync')
+    print('jcv-ops checks PASS', flush=True)
+
+
+if __name__ == '__main__':
+    main()

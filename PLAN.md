@@ -1,0 +1,52 @@
+# 維運工具原始碼
+
+## 產生並檢查環境說明 {#context}
+tech: shared-context renderer / refresh / check
+files: [shared-context/**]
+- [x] 保留 P2 相關歷史並收錄現役產生器 {#context-import}
+  by: codex
+- [x] 測試直接呼叫產生器，不再依賴 P2 launcher {#context-tests}
+  by: codex
+
+## 同步環境說明到正式機 {#sync}
+tech: autosync / operator / atomic receiver
+files: [autosync/**]
+links: [context]
+- [x] 原樣收錄現役同步程式與測試 {#sync-import}
+  by: codex
+- [ ] 新入口升版後由既有 timer 自然同步 {#sync-entry}
+  from: agent
+
+## 保存各專案的 CI 控制程式 {#ci}
+tech: ephemeral runner controller / guest / registration
+files: [ci-control/**]
+- [x] 原樣收錄現存控制程式並核對最新驗收雜湊 {#ci-import}
+  by: codex
+
+## 保存開發機維護工具 {#maintenance}
+tech: cache cleanup / historical layout maintenance
+files: [tools/**, maintenance/**]
+- [x] 保留程式與說明，排除執行資料及舊備份 {#maintenance-import}
+  by: codex
+
+## 自動檢查可攜的程式與測試 {#checks}
+tech: Python compile / bash -n / node --check / GitHub-hosted Actions
+files: [scripts/**, .github/**, .gitignore]
+links: [context, sync, ci, maintenance]
+- [~] 在本機完成隔離測試與所有程式語法檢查 {#checks-local}
+  by: codex
+  from: agent
+- [ ] 由 GitHub 託管 runner 驗證新 repo {#checks-github}
+  from: agent
+
+## 說明安裝位置與來源 {#docs}
+  kind: knowledge
+files: [README.md, docs/**]
+- [~] 寫清楚還原步驟、歷史來源及未驗證界線 {#docs-entry}
+  by: codex
+  from: agent
+
+## decisions
+- 2026-11-12 APP-15：建立私人 jcv-ops，以上六部分沿現有系統分工收錄；只搬原始碼，不改安裝方式或啟動任何服務。
+- P2 僅於暫時 clone 過濾兩個程式及兩份指定審查文件的歷史。receipt 因 brief 明定排除而不帶入，P2 主工作樹及遠端不修改。
+- 測試只調整新 repo 的路徑與呼叫邊界；P2 launcher 整合測試留在原歷史。現役程式、autosync 測試及 maintenance 原件保持 bytes 相同。
