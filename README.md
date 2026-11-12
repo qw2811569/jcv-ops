@@ -21,7 +21,7 @@
 python3 -B scripts/check.py
 ```
 
-它會檢查所有 Python、shell、JavaScript 程式的語法，跑 `shared-context/shared-context.test.py` 的環境產生器測試，以及 autosync 的原子交換／衝突拒絕／重試測試。GitHub Actions 使用 `ubuntu-latest` 託管 runner，不接 `jcv-ci-1`。
+它會檢查所有 Python、shell、JavaScript 程式的語法，跑 `ci-control/test_ci_control.py` 的離線需求偵測／清理測試、`shared-context/shared-context.test.py` 的環境產生器測試，以及 autosync 的原子交換／衝突拒絕／重試測試。CI 控制測試只抽出原始函式，使用假的 GitHub 回應及暫存 cgroup／scratch，不載入現役入口。GitHub Actions 使用 `ubuntu-latest` 託管 runner，不接 `jcv-ci-1`。
 
 唯讀比對 repo 與現役檔：`python3 -B scripts/drift-check.py`；加 `--json` 輸出機器可讀結果。
 依 `docs/source-files.tsv` 的路徑與 SHA-256（檔案指紋）判斷一致、單側／兩側已改或檔案不見，不展開萬用字元、不安裝或寫檔。

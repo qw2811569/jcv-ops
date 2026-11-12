@@ -51,8 +51,14 @@ def receipt(event, **fields):
 
 def clean():
     result = call(['systemctl', 'stop', SERVICE], timeout=40)
-    pid = call(['systemctl', 'show', SERVICE, '-p', 'MainPID', '--value']).stdout.strip()
-    if result.returncode or active() or pid != '0':
+    pid_result = call(['systemctl', 'show', SERVICE, '-p', 'MainPID', '--value'])
+    group = call(['systemctl', 'show', SERVICE, '-p', 'ControlGroup', '--value'])
+    pid = pid_result.stdout.strip()
+    if result.returncode or pid_result.returncode or group.returncode or active() or pid != '0':
+        raise RuntimeError('cleanup lease absent')
+    cg = group.stdout.strip()
+    cgfile = pathlib.Path('/sys/fs/cgroup' + cg) / 'cgroup.procs' if cg else None
+    if cgfile and cgfile.exists() and cgfile.read_text().strip():
         raise RuntimeError('cleanup lease absent')
     if JOB.is_symlink() or (JOB.exists() and JOB.stat().st_uid != 0):
         raise RuntimeError('scratch ownership differs')
