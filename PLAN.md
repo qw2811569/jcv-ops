@@ -22,12 +22,18 @@ tech: ephemeral runner controller / guest / registration
 files: [ci-control/**]
 - [x] 原樣收錄現存控制程式並核對最新驗收雜湊 {#ci-import}
   by: codex
+- [ ] 喚醒 CI 改用開發機的無金鑰帳號 {#ci-metadata-auth}
+  from: agent
+  tech: APP-26；保留 OPS-1 未安裝差異，只安裝帳號、獨立 CLOUDSDK_CONFIG 與非同步 start 的最小補丁。
 
 ## 保存開發機維護工具 {#maintenance}
 tech: cache cleanup / historical layout maintenance
 files: [tools/**, maintenance/**]
 - [x] 保留程式與說明，排除執行資料及舊備份 {#maintenance-import}
   by: codex
+- [~] 讓 Herdr 開機自動續接並回報硬體與排程檢查 {#maintenance-boot-recovery}
+  by: codex
+  from: agent
 
 ## 自動檢查可攜的程式與測試 {#checks}
 tech: Python compile / bash -n / node --check / GitHub-hosted Actions
@@ -51,6 +57,7 @@ files: [README.md, docs/**]
   tech: APP-16 只評估費用、停機、權限、秘密、改動量、失效與回退；不部署、不建 GCP 資源。
 
 ## decisions
+- 2026-11-13 APP-26：本人同意開發機改 16 vCPU／24 GiB 並掛 CI 專屬 SA；新增開機入口與唯讀自檢、外部操作腳本，實跑證據留 .tmp/APP-26，不提交。正式機只透過既有 autosync 同步說明，不改服務。CI 安裝採現役原件上的窄補丁，避免夾帶 OPS-1 未授權的 guest 更新。
 - 2026-11-12 APP-15：建立私人 jcv-ops，以上六部分沿現有系統分工收錄；只搬原始碼，不改安裝方式或啟動任何服務。
 - P2 僅於暫時 clone 過濾兩個程式及兩份指定審查文件的歷史。receipt 因 brief 明定排除而不帶入，P2 主工作樹及遠端不修改。
 - 測試只調整新 repo 的路徑與呼叫邊界；P2 launcher 整合測試留在原歷史。現役程式、autosync 測試及 maintenance 原件保持 bytes 相同。
