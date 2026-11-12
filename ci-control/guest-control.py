@@ -139,9 +139,14 @@ def receipt(row):
 def clean(cache_refresh=False):
     global idle
     # Kill the full systemd cgroup before touching the dedicated scratch tree.
-    call(['systemctl', 'stop', 'jcv-ci-runner.service'])
-    state = call(['systemctl', 'show', 'jcv-ci-runner.service', '-p', 'MainPID', '--value']).stdout.strip()
-    if active() or state != '0':
+    result = call(['systemctl', 'stop', 'jcv-ci-runner.service'])
+    pid = call(['systemctl', 'show', 'jcv-ci-runner.service', '-p', 'MainPID', '--value'])
+    group = call(['systemctl', 'show', 'jcv-ci-runner.service', '-p', 'ControlGroup', '--value'])
+    if result.returncode or pid.returncode or group.returncode or active() or pid.stdout.strip() != '0':
+        raise RuntimeError('cleanup lease absent')
+    cg = group.stdout.strip()
+    cgfile = pathlib.Path('/sys/fs/cgroup' + cg) / 'cgroup.procs' if cg else None
+    if cgfile and cgfile.exists() and cgfile.read_text().strip():
         raise RuntimeError('cleanup lease absent')
     if JOB.is_symlink() or (JOB.exists() and JOB.stat().st_uid != 0):
         raise RuntimeError('scratch ownership differs')

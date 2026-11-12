@@ -22,7 +22,8 @@ def matches(job):
 
 def demand(run):
     found = []
-    for state in ('queued', 'in_progress', 'pending', 'waiting'):
+    # Run status is only discovery; matches() still requires a queued job.
+    for state in ('queued', 'in_progress', 'pending', 'waiting', 'requested'):
         page = 1
         while True:
             runs = run(['gh', 'api', f'repos/{REPO}/actions/runs?status={state}&per_page=100&page={page}'])['workflow_runs']

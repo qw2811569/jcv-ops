@@ -21,7 +21,7 @@
 python3 -B scripts/check.py
 ```
 
-它會檢查所有 Python、shell、JavaScript 程式的語法，跑 `shared-context/shared-context.test.py` 的環境產生器測試，以及 autosync 的原子交換／衝突拒絕／重試測試。GitHub Actions 使用 `ubuntu-latest` 託管 runner，不接 `jcv-ci-1`。
+它會檢查所有 Python、shell、JavaScript 程式的語法，跑 `ci-control/test_ci_control.py` 的離線需求偵測／清理測試、`shared-context/shared-context.test.py` 的環境產生器測試，以及 autosync 的原子交換／衝突拒絕／重試測試。CI 控制測試只抽出原始函式，使用假的 GitHub 回應及暫存 cgroup／scratch，不載入現役入口。GitHub Actions 使用 `ubuntu-latest` 託管 runner，不接 `jcv-ci-1`。
 
 原始 autosync 的 WebSocket 測試仍保留現役絕對路徑，依賴 P1 的 `node_modules/ws`；其他歷史測試需要未納入 Git 的 profile 或 receipts，所以不放進可攜的預設檢查。P2 的 launcher 載入與派工測試由 P2 負責；新 repo 直接測 `compose` CLI 的相同內容、更新與拒絕行為，不假裝驗證各產品的 launcher。
 
