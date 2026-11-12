@@ -45,8 +45,13 @@ files: [README.md, docs/**]
 - [x] 寫清楚還原步驟、歷史來源及未驗證界線 {#docs-entry}
   by: codex
   from: agent
+- [x] 比較三條無金鑰 CI 控制方案，讓本人決定是否實施 {#docs-ci-auth-options}
+  by: codex
+  from: agent
+  tech: APP-16 只評估費用、停機、權限、秘密、改動量、失效與回退；不部署、不建 GCP 資源。
 
 ## decisions
 - 2026-11-12 APP-15：建立私人 jcv-ops，以上六部分沿現有系統分工收錄；只搬原始碼，不改安裝方式或啟動任何服務。
 - P2 僅於暫時 clone 過濾兩個程式及兩份指定審查文件的歷史。receipt 因 brief 明定排除而不帶入，P2 主工作樹及遠端不修改。
 - 測試只調整新 repo 的路徑與呼叫邊界；P2 launcher 整合測試留在原歷史。現役程式、autosync 測試及 maintenance 原件保持 bytes 相同。
+- 2026-11-12 APP-16：依本人續令，只在文件中比較 GitHub WIF、開發機掛 SA、Scheduler＋Run／Functions；費率查官方原件，成本以明示假設計算；實作與新資源留待本人另行決定。
