@@ -91,8 +91,8 @@ class SharedContextTest(unittest.TestCase):
         for repo_id, prefix, branch in routes:
             with self.subTest(repo=repo_id):
                 self.assertIn(f'| {repo_id} | {prefix} | {branch} | {self.cwd}；{self.cwd} | fixture |', page)
-        self.assertIn('P5 在 Herdr 共用 P1 任務庫（PD），worktree 預設從 P1 main 開。', page)
-        self.assertIn('依本人方案 A 將退役，研究歸 jcv-self-media', page)
+        self.assertNotIn('P5 在 Herdr 共用 P1 任務庫', page)
+        self.assertNotIn('將退役', page)
         self.assertEqual(json.loads((self.root / 'state.json').read_text()), self.state)
         self.assertEqual(self.cli('check').returncode, 0)
 
@@ -112,6 +112,38 @@ class SharedContextTest(unittest.TestCase):
         self.assertEqual(page.count('Qwen 已停用。'), 1)
         for obsolete in ['不得直接繞 wrapper', '目前無 shell', 'Pi worker 使用 --no-context-files']:
             self.assertNotIn(obsolete, page)
+
+    def test_retired_p5_and_research_canonical_render_without_old_worktree(self):
+        missing = self.base / 'missing-research-worktree'
+        self.assertFalse(missing.exists())
+        # 舊格式也只驗資料；repo path 不需要存在。
+        self.state['repos'][-1].update(path=str(missing), alias=str(missing))
+        self.state['revision'] += 1
+        self.write_json(self.root / 'state.json', self.state)
+        self.assertEqual(self.cli('render').returncode, 0)
+        self.assertEqual(self.cli('check').returncode, 0)
+
+        self.state['repos'][-1] = dict(id='P5', status='retired', path=None, alias=None,
+            purpose='已退役（2026-11-12），研究正本在 /home/chenkuichen/app/jcv-self-media（Herdr prefix RS）')
+        self.state['repos'].append(dict(id='RS', path='/home/chenkuichen/app/jcv-self-media',
+            alias='/home/chenkuichen/app/jcv-self-media', purpose='研究正本'))
+        self.state['revision'] += 1
+        self.write_json(self.root / 'state.json', self.state)
+        result = self.cli('render')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        page = self.cli('emit').stdout
+        self.assertIn('| P5 | — | — | — | 已退役（2026-11-12）', page)
+        self.assertIn('| RS | RS | main | /home/chenkuichen/app/jcv-self-media', page)
+        self.assertNotIn(str(missing), page)
+        self.assertNotIn('P5 在 Herdr 共用 P1 任務庫', page)
+        self.assertNotIn('將退役', page)
+        self.assertEqual(self.cli('check').returncode, 0)
+        self.assertFalse(missing.exists())
+
+        # 入口數量變更仍必須拒絕重複或遺失的 repo。
+        self.state['repos'][-1]['id'] = 'P4'
+        self.write_json(self.root / 'state.json', self.state)
+        self.assertNotEqual(self.cli('render').returncode, 0)
 
     def test_herdr_handoff_preserves_environment_receipts_and_acceptance(self):
         page = (self.root / 'AI_CONTEXT.md').read_text()
