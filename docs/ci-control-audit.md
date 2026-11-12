@@ -1,6 +1,6 @@
 # CI 控制程式 C1–C3 查證與安裝草稿
 
-C1 部分成立、C3 部分成立，已在 repo 修正可重現的漏掃與清理問題；C2 的 P4 歷史 unit 已有指定設定，但是缺少其餘 unit 與實際部署來源，尚不能判定所有現役 lane。安裝需要另案核准，本次沒有更新現役檔或操作 CI 機。
+C1 部分成立、C3 部分成立，已在 repo 修正可重現的漏掃與清理問題；C2 在已取得的 P4 歷史 unit 不成立，其餘 lane 依本人裁示暫緩。安裝需要另案核准，本次沒有更新現役檔或操作 CI 機。
 
 查證基準是 `main` 的 `16a4e57`；以下舊行號皆指該提交，新修正可由本分支 diff 對照。共用環境 revision 131 的 `check` 通過；`CI_ACCEPTANCE.md` 的 controller SHA 與 `perRepoRunners` 只作歷史界線，不當成本輪實機驗證。
 
@@ -26,7 +26,7 @@ GitHub 官方依據：
 
 修正五支 wake，探索全部五種已知未完成 run 狀態，保留 job 的 queued 與 labels 限制。**風險推論**：若漏掃的 run 裡已有符合 labels 的 queued job，舊版會漏掉這個叫醒需求；假資料已重現此條件。但本次沒有向產品 repo 查真實 run，也沒有證明 `pending`／`waiting` 一定包含可執行的 job。只有等待核准／concurrency 的 job、執行中／已完成的 job、其他 labels 都不應叫醒 CI。
 
-## C2：部分成立，unit 缺件仍待釐清
+## C2：P4 不成立；其餘 lane 依裁示暫緩
 
 本 repo 沒有 runner 的 `.service` 原件或 bootstrap／bundle 產生器，因此不能從收錄的 Python／shell 檔宣稱現役 unit 缺少兩個設定。這是來源缺口，不能靠 unit 檔未收錄就推定 guest 也沒設定。
 
@@ -38,7 +38,7 @@ GitHub 官方依據：
 - 本 repo `ci-control/register-runner.sh:8–13`、`p4-register.sh:8–12` 與三支 `per-repo-20261017-g1/*-register.sh:8–12` 只執行 runner 的 `config.sh`。guest 的 `register()` 呼叫這些固定 wrapper，再啟動既有 service；沒有在這裡產生 runner unit。
 - `ci-control/p4-guest.py` 的 `audit()` 與三支 per-repo guest 的 `audit()` 讀取 `/opt/jcv-pN-ci/jcv-pN-ci-runner.service`，把選定設定傳給暫時 audit service。這是讀取者，不是部署產生器。
 
-尚需 P1–P4 當前非秘密 unit、bootstrap／bundle 組裝原始碼與其固定版本，才能補齊 C2 判定、unit 修正與對應測試；目前不捏造 unit 或替換整份歷史設定。
+本人 2026-11-12 裁示：C2 暫緩，不盲修；其餘 lane 的 unit 只存在 `jcv-ci-1` 上，repo 沒有來源，本任務不能連 CI 機。**其餘 lane 的 runner unit 未取得，C2 只驗到 P4**，且只驗到指定提交的原始碼，沒有證明實機載入狀態。因此本次不修改 unit、不新增假造 unit 的測試，也不以此阻擋 C1／C3 的 PR 複審與交付。
 
 ## C3：部分成立
 
@@ -63,16 +63,18 @@ GitHub 官方依據：
 ## 安裝說明草稿：只供後續核准，不可直接執行
 
 1. 另案取得安裝窗口。先跑共用環境 `check`、確認實機與本 PR 的來源／SHA，保全現役程式的 owner、mode、原 metadata 指紋與既有非秘密部署收據；秘密只留原管道，不讀值、不寫入 repo 或 proof。`docs/source-files.tsv` 保留收錄當時 SHA，不改寫成修補後的歷史。
-2. 本地檔案對照：`ci-control/wake.py`、`p4-wake.py`、`guest-control.py`、`p4-guest.py` 分別對應 `~/.local/share/jcv-ci-control/` 同名檔；三支 `ci-control/per-repo-20261017-g1/pN-wake.py` 對應該現役子目錄的同名檔。測試、README、audit 文件不安裝。register scripts 未變更。
-3. guest 端先補齊**當前**部署產生器，確認 P1 control service 的 `ExecStart` 與固定 wrapper 位置；本 repo 尚不能確認 P1 guest 的實際程式目標路徑。P4 歷史設計使用 `/opt/jcv-p4-ci/p4-guest.py`，但 controller 主入口目前 pin 的是 per-repo 版本，不能把頂層 P4 舊版覆蓋到主用 per-repo guest。
-4. 用現有部署入口同步更新獲准的 guest payload 與 controller 來源，維持控制程式的 SHA 比對。P1 `wake.py:63–65`、`:244–245` 會比對 guest 與 register wrapper；P2–P4 也有各自比對，且 P2 包含 P3 transport 的 SHA。不能只複製開發端 guest 原件，讓下一輪 timer 因 guest SHA 不同而進入 HOLD（停止接新工作）。
-5. 必須在更新前由既有控制流程停止 admission（暫停接新工作）、確認各 runner／Worker／cgroup 都空，再依已查清的 bootstrap／bundle 方式更新 guest 與持久來源；這一段需要另案授權操作 timer、service 與 CI 機。不得重跑整份歷史 `p4-install.sh`，因為它還會改 network、帳戶與 service。本次缺少產生器，所以不提供猜測的 metadata 更新命令。
-6. 後續驗證：repo 離線檢查；更新前後的非秘密來源 SHA 與 guest readback；`systemctl cat/show` 的有效 unit 設定；真 sandbox 內程序啟動時間可讀、kernel tunables 保護不退化；殘留程序負件不清理，群組空後才清理；四 lane 自然 queued job／冷喚醒／完整 Actions 與清理收據。不得以本次假資料測試代替這些實機證據。
-7. 回退時先再次停止 admission 並確認全機清空；按安裝前備份原子還原同一代 controller 檔、guest payload／持久來源與相應 unit／drop-in，再做來源 readback 與必要的 daemon-reload／control service 載入驗證。既有 HOLD、秘密、state、計費與登入設定保留；來源不符或負件失敗就維持停止接新工作，另案排查。
+2. 日後安裝時，**先在 CI 機唯讀列出各 lane unit 的 `ProcSubset`／`ProtectKernelTunables` 再決定**。可對 `jcv-ci-runner.service`、`jcv-p2-ci-runner.service`、`jcv-p3-ci-runner.service`、`jcv-p4-ci-runner.service` 執行 `systemctl show`，僅選 `-p Id -p ProcSubset -p ProtectKernelTunables -p FragmentPath -p DropInPaths`；保留有效設定與來源位置，確認是否已正確後才另案決定要不要修 C2，不預設全部 unit 都缺設定。本任務沒有執行這一步。
+3. 本地檔案對照：`ci-control/wake.py`、`p4-wake.py`、`guest-control.py`、`p4-guest.py` 分別對應 `~/.local/share/jcv-ci-control/` 同名檔；三支 `ci-control/per-repo-20261017-g1/pN-wake.py` 對應該現役子目錄的同名檔。測試、README、audit 文件不安裝。register scripts 未變更。
+4. guest 端先補齊**當前**部署產生器，確認 P1 control service 的 `ExecStart` 與固定 wrapper 位置；本 repo 尚不能確認 P1 guest 的實際程式目標路徑。P4 歷史設計使用 `/opt/jcv-p4-ci/p4-guest.py`，但 controller 主入口目前 pin 的是 per-repo 版本，不能把頂層 P4 舊版覆蓋到主用 per-repo guest。
+5. 用現有部署入口同步更新獲准的 guest payload 與 controller 來源，維持控制程式的 SHA 比對。P1 `wake.py:63–65`、`:244–245` 會比對 guest 與 register wrapper；P2–P4 也有各自比對，且 P2 包含 P3 transport 的 SHA。不能只複製開發端 guest 原件，讓下一輪 timer 因 guest SHA 不同而進入 HOLD（停止接新工作）。
+6. 必須在更新前由既有控制流程停止 admission（暫停接新工作）、確認各 runner／Worker／cgroup 都空，再依已查清的 bootstrap／bundle 方式更新 guest 與持久來源；這一段需要另案授權操作 timer、service 與 CI 機。不得重跑整份歷史 `p4-install.sh`，因為它還會改 network、帳戶與 service。本次缺少產生器，所以不提供猜測的 metadata 更新命令。
+7. 後續驗證：repo 離線檢查；更新前後的非秘密來源 SHA 與 guest readback；各 lane 的有效 unit 設定；真 sandbox 內程序啟動時間可讀、kernel tunables 保護不退化；殘留程序負件不清理，群組空後才清理；四 lane 自然 queued job／冷喚醒／完整 Actions 與清理收據。不得以本次假資料測試代替這些實機證據。
+8. 回退時先再次停止 admission 並確認全機清空；按安裝前備份原子還原同一代 controller 檔、guest payload／持久來源與相應 unit／drop-in，再做來源 readback 與必要的 daemon-reload／control service 載入驗證。既有 HOLD、秘密、state、計費與登入設定保留；來源不符或負件失敗就維持停止接新工作，另案排查。
 
 ## 未證明
 
-- C2 所有現役 runner unit 的兩個設定、真正部署產生器與 P1 guest 目標路徑，尚待非秘密原始碼。
+- 其餘 lane 的 runner unit 未取得，C2 只驗到 P4；P4 也只驗到指定提交的原始碼，沒有證明實機載入狀態。
+- 其餘 lane 的有效 unit 設定、真正部署產生器與 P1 guest 目標路徑留待日後安裝時唯讀確認。
 - 沒有在真 CI 機驗證、沒有操作 VM／timer／service／登入，沒有更新任何現役檔。
 - 沒有證明任何既有卡住 PR 的實際原因，也沒證明特定 pending／waiting run 當時已有 queued job。
 - 沒有證明 guest 的 cgroup 與 filesystem 在真實併發情況下的所有行為，或安裝／回退草稿已可執行。
