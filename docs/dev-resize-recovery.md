@@ -45,7 +45,7 @@
 python3 -B /home/chenkuichen/.config/jcv-development/tools/dev-boot.py snapshot
 ```
 
-準備時發現 `p4-stability-cont.timer`／service 是 transient，每小時 :40 呼叫既有 `cont.sh`，重開會消失；已交 app Assistant 協調 P4 收尾或保留。沒有擅自改 P4 業務排程，開機自檢會報告與最後快照的差異。
+準備時發現 `p4-stability-cont.timer`／service 是 transient，每小時 :40 呼叫既有 `cont.sh`，重開會消失。app Assistant 協調後於 04:28 回覆 P1／P3／P4 均已停在安全點，P4 已自行停用這份排程、不需保留；本輪 native 回讀 inactive，最後快照已排除它。沒有代替 P4 修改業務排程。
 
 本人確認使用電腦上的 Herdr 桌面 App 透過 SSH 連線；VM 無法讀到該端設定與原碼，所以自動重試列為未證明。**開機後若 App 沒自動連上，關掉 App 重開一次即可，IP 不變。**
 

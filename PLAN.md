@@ -34,6 +34,9 @@ files: [tools/**, maintenance/**]
 - [~] 讓 Herdr 開機自動續接並回報硬體與排程檢查 {#maintenance-boot-recovery}
   by: codex
   from: agent
+- [x] 備妥換型腳本、已啟用的復原入口與停機前快照 {#maintenance-boot-prepare}
+  by: codex
+  tech: APP-26；外部 cloudshell.sh 尚未執行，重開驗收留待續作；本機檢查通過。
 
 ## 自動檢查可攜的程式與測試 {#checks}
 tech: Python compile / bash -n / node --check / GitHub-hosted Actions
