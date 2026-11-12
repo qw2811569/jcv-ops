@@ -1,0 +1,16 @@
+[Unit]
+Description=APP-26 verify hardware and compare services after boot
+Wants=jcv-herdr-recovery.service
+Wants=timers.target
+After=jcv-herdr-recovery.service timers.target
+ConditionPathExists=/home/chenkuichen/app/.tmp/APP-26/pre-boot-snapshot.json
+
+[Service]
+Type=oneshot
+Environment=PATH=/home/chenkuichen/.local/share/node-v24.13.1-linux-x64/bin:/home/chenkuichen/.local/bin:/snap/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 -B /home/chenkuichen/.config/jcv-development/tools/dev-boot.py check
+TimeoutStartSec=180
+UMask=0077
+
+[Install]
+WantedBy=default.target

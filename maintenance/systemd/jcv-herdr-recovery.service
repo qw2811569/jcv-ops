@@ -1,0 +1,15 @@
+[Unit]
+Description=Start Herdr core and resume kept sessions after boot
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=PATH=/home/chenkuichen/.local/share/node-v24.13.1-linux-x64/bin:/home/chenkuichen/.local/bin:/snap/bin:/usr/local/bin:/usr/bin:/bin
+UnsetEnvironment=HC_TERMINAL_ID HC_SCOPE SSH_CLIENT SSH_CONNECTION SSH_TTY CLAUDECODE
+WorkingDirectory=/home/chenkuichen/app
+ExecStart=/usr/bin/python3 -B /home/chenkuichen/.config/jcv-development/tools/dev-boot.py recover
+TimeoutStartSec=240
+UMask=0077
+
+[Install]
+WantedBy=default.target
