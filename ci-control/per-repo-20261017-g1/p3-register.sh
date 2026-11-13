@@ -1,12 +1,6 @@
 #!/bin/bash
 set +x
 set -euo pipefail
-unset HISTFILE
-trap 'unset registration_token ACTIONS_RUNNER_INPUT_TOKEN' EXIT
-IFS= read -r registration_token
-[[ "$registration_token" =~ ^[[:alnum:]]{11,255}$ ]] || exit 2
-cd /opt/jcv-p3-ci/runner
-ACTIONS_RUNNER_INPUT_TOKEN="$registration_token" RUNNER_ALLOW_RUNASROOT=1 ./config.sh \
-  --unattended --url https://github.com/qw2811569/jcv-podcast \
-  --name jcv-ci-1-p3 --labels self-hosted,jcv-ci-1,jcv-podcast \
-  --work /srv/jcv-p3-ci/job/work --ephemeral --disableupdate
+# 在讀取 stdin 或執行 config.sh 前拒絕；舊入口也不能重新登記。
+printf '%s\n' 'P3 VM lane disabled' >&2
+exit 2
