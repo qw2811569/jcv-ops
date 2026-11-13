@@ -1,13 +1,13 @@
 # P3／P4 改公開前的安全前置與切換操作卡
 
-**P3／P4 現在還不能安全切公開：VM lane 已停用，但 hosted 驗收、歷史附件／討論的公開決定，以及公開時才能設定的 fork 核准政策仍待完成。**
-**本人現在不用操作 VM 或設定；下一步是看本報告的待核准清單，另行決定哪些內容可公開、哪些應先保全再刪。可見度仍由 Assistant 在本人最後確認後執行。**
+**P3／P4 現在還不能安全切公開：VM lane 已停用，但完整雲端測試、內容公開／清理核准、權限回讀，以及須另行授權的兩步共用環境更新仍待完成。**
+**本人現在不用操作 VM 或設定；請先看待核准清單，之後另行授權共用環境的兩步更新。可見度仍由 Assistant 在本人最後確認後執行。**
 
 查核日期：2026-11-14（Asia/Taipei）；OPS-8。P1 不在公開或變更範圍。本張已安裝 P3／P4 拒絕入口；下文所有 GitHub 設定、清理、可見度及回退指令均是**未執行的操作卡**。本報告／PR 合併不等於公開核准。
 
 ## 已完成的 VM 邊界
 
-lane 是某個 repo 專用的 CI 派工路徑。本次關閉的是開發 VM 上的控制器入口，而不是只改公開庫裡可被 PR 修改的 workflow。
+lane 是某個 repo 專用的 CI 派工路徑；host 指開發機控制端，guest 指 CI VM 裡的程式。本次關閉的是開發 VM 上的控制器入口，而不是只改公開庫裡可被 PR 修改的 workflow。
 
 - `ci-control/per-repo-20261017-g1/{p3,p4}-wake.py`：`matches()` 永遠 false；`demand()`、`guarded_demand()` 永遠回空，不查 GitHub。即使直接傳入 jobs，`admit()` 也不取得 registration token（短效 runner 登記憑證）、不呼叫 serial、不登記。
 - 舊 `ci-control/p4-wake.py` 同樣固定拒絕，保留舊 P1 優先介面的 false／true 回傳語意；`serial()` 直接拋出 `VM lane disabled`。
@@ -36,7 +36,13 @@ CI_CONTROL_TEST_ROOT=/home/chenkuichen/.local/share/jcv-ci-control \
 
 同一套拒絕測試在修改前來源失敗、修改後來源及安裝來源通過：涵蓋三個入口、五種事件與五種未完成 run 狀態、fork／actor／ref 偽造、直接 admission／serial、host wrapper 副本；後者不證明 guest wrapper 已部署。整合案例以真 `wake.py::main()` 搭配隔離替身證明：只有 P3／P4 需求時，停止／運行中的 VM 都不會收到 start 或 registration；有 P1 需求時仍 start／register。原 P1／P2 discovery 與 guest cleanup 測試繼續跑。
 
-這些是控制邏輯的離線測試，不是對真 VM 送惡意工作。本張沒有啟停 VM、建立 fork PR、觸發產品 hosted run 或讀 registration token。現役安裝指紋、timer 自然週期的摘要、GitHub runner 讀回是另外的 native 證據，不能與 fixture 混稱。開工與安裝後共用環境 `check` 都 PASS、revision 131；**共用環境頁仍寫 P1–P4 lane 的歷史配置，尚未執行 `shared-context refresh-ci`**。refresh 會經既有 autosync 寫到正式機，本張禁止碰正式機，所以必須另行授權後完成；它是切公開前的必要待辦，不能把 check PASS 當成新 lane 狀態已記入共用頁。
+這些是控制邏輯的離線測試，不是對真 VM 送惡意工作。本張沒有啟停 VM、建立 fork PR、觸發產品 hosted run 或讀 registration token。現役安裝指紋、timer 自然週期的摘要、GitHub runner 讀回是另外的 native 證據，不能與 fixture 混稱。開工與安裝後共用環境 `check` 都 PASS、revision 131；**共用環境仍須依序做 `refresh-ci` 與 `refresh-layout`，兩步均待另行授權**，因為兩步都會經既有 autosync 寫到正式機，本張禁止碰正式機。`refresh-ci` 只更新 `dedicatedCi`／`CI_ACCEPTANCE.md`；`AI_CONTEXT.md` 的 CI 列優先使用 `state.contextLayout.vmSummaries.ci`，必須接著用 `refresh-layout` 更新，不能只看 revision 增加就放行。
+
+另案執行順序如下（本張未執行，收據必須由下一任主責依當時 native 狀態產生）：
+
+1. 先產生新的 CI native receipt，用 `shared-context.py refresh-ci --receipt <新的絕對路徑>` 更新 `dedicatedCi.vm.purpose` 與 `CI_ACCEPTANCE.md` 的目前 lane 配置，記入 P3／P4 已停用、公開期間禁止恢復。歷史收據可保留，但不能再列為現役。
+2. 以第一步完成後的最新 revision／state SHA 當 baseline，產生 `scope=SHARED_CONTEXT_LAYOUT_NATIVE` 的 layout receipt，將第一步的新 CI 收據及其 SHA 放入 `migratedCiReceipt`，只更新 `vmSummaries.ci`，不再改 CI 事實；再執行 `shared-context.py refresh-layout --receipt <新的絕對路徑>`。
+3. 兩步都要完成既有 `check`／autosync 回讀；**另外直接讀 `AI_CONTEXT.md` 的 CI 列與 `CI_ACCEPTANCE.md` 的目前配置，確認兩處都不再把 P3／P4 當成在用的 lane，且都明寫「公開期間禁止恢復」**。只有新 revision／SHA 或 check PASS 不算此 gate 通過。
 
 `docs/source-files.tsv` 保留原始收錄基線，六檔未重寫基線 SHA，所以 `drift-check.py` 會顯示「兩邊都改」。這是已知狀態；repo／現役是否相同應對照本次 `installation.json` 與 `native-final-readback.json`，不是兩側衝突。
 
@@ -148,7 +154,7 @@ printf '%s\n' '{"names":["software","automation","tools"]}' | \
 
 1. **P3 JP-24 兩條仍使用的 base 與 P4 JC-39 已合併**：用 GitHub `merged=true`、實際 merge SHA 及分支 workflow 讀回確認，不只看 Herdr Done。P3 的 release／其他現役 base、P4 舊 migration／shadow 分支也需各自決定接線或停用；native 工作若仍需真 VM，改由另案私有可信入口承接，公開庫不能恢復本次停用的 lane。
 2. 各 repo 已經另案核准設 **`CI_HOSTED_AVAILABLE=true`**，採合併後版本建立的新 hosted run 全綠；P3 `fast`＋`app-python313`、P4 `quick-checks`＋適當 IMAP 路徑的 `imap-tests`／現役 migration 工作都真正執行，不能只有 skipped、preflight 或 force-hosted dispatch。留 run／job ID、head／workflow SHA、attempt、GitHub runner image、完整測試與 skip、時限／資源證據。不自動啟用付費或 larger runner。
-3. 第 2 步的六個 installed SHA 與本次候選一致，拒絕測試仍過；兩庫 runners 全部分頁為 0，queued／running 工作清單已處理，沒有正在執行的 P3／P4 self-hosted job。**另案授權並完成 `shared-context refresh-ci`，把 P3／P4 停用與公開期間禁止恢復寫入共用入口，取得新 revision／check／autosync 回讀**；本張未授權正式端同步，所以這項仍未完成。P1 不受本次影響。只查詢，不執行 live `wake.py --status`（它仍會寫記帳設定）。
+3. 第 2 步的六個 installed SHA 與本次候選一致，拒絕測試仍過；兩庫 runners 全部分頁為 0，queued／running 工作清單已處理，沒有正在執行的 P3／P4 self-hosted job。**另案授權並依序完成 `refresh-ci`、`refresh-layout`：前者更新 CI 詳情，後者以新的 CI 收據與最新 baseline 更新 `vmSummaries.ci`；直接讀回 AI_CONTEXT 的 CI 列與 CI_ACCEPTANCE 目前配置，兩處都須明寫 P3／P4 已停用、公開期間禁止恢復**。兩步都會同步正式機，故本張未做；新 revision／check／autosync 回讀不能取代上述文字驗收。P1 不受本次影響。只查詢，不執行 live `wake.py --status`（它仍會寫記帳設定）。
 4. 第 3 步所有**本人核准**的清理已完成並有刪後讀回；保留項逐件接受公開，原 Git history／素材權利待核亦已處理。重新盤點清點後新增的 run、附件、issue／PR。
 5. token 唯讀、fork 不給 secrets 的讀回符合前節；已核准切換後要保留的 required checks；私有方案 403 已記錄，須在公開後、Actions 仍 disabled 的階段讀回／處理規則，完成前不恢復 Actions。高權限 workflow 全 refs 審核完成；所有成員 fork 入口若沒有人工核准 gate 就先停用。
 6. 本人確認這次是不可收回的發布；由 Assistant 記錄核准的 repo／時間／內容範圍再執行，一庫通過才處理另一庫。
@@ -165,16 +171,20 @@ P4 兩個 job 綠燈只證明這次 dispatch 的執行；未驗明 dispatch 輸�
 
 ### 執行切換（本張未執行）
 
-在有權限者的終端機，延用上一節已選定且核對的 `repo`。下列每一步成功並讀回才進下一步；任何錯誤保留 Actions 關閉、停止切換，不自動重試或恢復較寬權限。
+在 **jcv-ops 工作樹**的終端機執行，`.tmp/` 已被 gitignore；延用上一節已選定且核對的 `repo`。每庫使用獨立收據資料夾，重試同一庫時先選另一個空的 attempt 資料夾並保留舊件，不刪除或覆寫舊快照。下列每一步成功並讀回才進下一步；任何錯誤保留 Actions 關閉、停止切換，不自動重試或恢復較寬權限。
 
 ```sh
-# 下列檔案是非秘密設定快照；同一時間只處理一庫，不覆寫上次收據。
-mkdir -p .tmp/public-switch
-test ! -e .tmp/public-switch/actions-before.json
-gh api "repos/$repo/actions/permissions" > .tmp/public-switch/actions-before.json
-python3 - "$repo" <<'PYSET'
+set -euo pipefail
+# 非秘密設定快照依 repo 分開；碰到既存快照就退出。
+switch_dir=".tmp/public-switch/${repo#*/}"
+mkdir -p "$switch_dir"
+test ! -e "$switch_dir/actions-before.json" || exit 2
+# 先由主責依核准清單寫好 approved-bases.txt，一行一個現役 base，不能只放 default 漏掉其他 base。
+test -s "$switch_dir/approved-bases.txt" || exit 2
+gh api "repos/$repo/actions/permissions" > "$switch_dir/actions-before.json"
+python3 - "$repo" "$switch_dir" <<'PYSET'
 import json, pathlib, subprocess, sys
-root = pathlib.Path('.tmp/public-switch')
+root = pathlib.Path(sys.argv[2])
 before = json.loads((root/'actions-before.json').read_text())
 restore = {key: before[key] for key in ('enabled', 'allowed_actions', 'sha_pinning_required')}
 (root/'actions-restore.json').write_text(json.dumps(restore)+'\n')
@@ -197,19 +207,24 @@ gh api "repos/$repo/actions/permissions/fork-pr-contributor-approval"
 gh api "repos/$repo/actions/permissions/workflow"
 # 必須 all_external_contributors／read／can_approve_pull_request_reviews=false。
 # 私有時受方案限制的規則在此階段讀回，並依已核准清單處理；未完成就停。
-case "$repo" in
-  qw2811569/jcv-podcast) protected_branch=migration%2Fpodcast-standalone-20261007 ;;
-  qw2811569/jcv-courses) protected_branch=migration%2Fstandalone-20261007 ;;
-  *) exit 2 ;;
-esac
-gh api "repos/$repo/branches/$protected_branch/protection"
-gh api "repos/$repo/rulesets"
+python3 - "$repo" "$switch_dir" <<'PYSET'
+import pathlib, subprocess, sys
+from urllib.parse import quote
+root = pathlib.Path(sys.argv[2])
+bases = [row.strip() for row in (root/'approved-bases.txt').read_text().splitlines()
+         if row.strip() and not row.lstrip().startswith('#')]
+if not bases:
+    raise SystemExit('STOP: no approved base branches')
+for branch in bases:
+    subprocess.check_call(['gh', 'api', 'repos/'+sys.argv[1]+'/branches/'+quote(branch, safe='')+'/protection'])
+subprocess.check_call(['gh', 'api', 'repos/'+sys.argv[1]+'/rulesets'])
+PYSET
 # 回 404／沒有規則也不能冒稱受保護；留 Actions 關閉，依核准清單補齊再讀回。
 # 若任何核准或 secrets 邊界尚未符合，Actions 維持 disabled。
 # 精確恢復切換前 enabled／allowed_actions／sha_pinning_required；原本 disabled 就維持它。
-python3 - "$repo" <<'PYSET'
+python3 - "$repo" "$switch_dir" <<'PYSET'
 import json, pathlib, subprocess, sys
-root = pathlib.Path('.tmp/public-switch')
+root = pathlib.Path(sys.argv[2])
 expected = json.loads((root/'actions-restore.json').read_text())
 try:
     subprocess.check_call(['gh', 'api', '--method', 'PUT', 'repos/'+sys.argv[1]+'/actions/permissions', '--input', str(root/'actions-restore.json')])
@@ -278,7 +293,7 @@ PY
 
 - P3／P4 已可公開、公開後 fork 核准／無 secrets 的實際行為、公開後 hosted 4 CPU／16 GB 的真實測試；本張不切可見度或套候選設定。
 - `CI_HOSTED_AVAILABLE=true` 的完整合併後 hosted run；既有變數未設或 dispatch 綠燈不是此 gate。
-- `shared-context refresh-ci` **待另行授權**：會自動同步正式機，本張沒有執行；切公開前必須完成共用入口更新／check／autosync 回讀。
+- `refresh-ci` 與 `refresh-layout` **兩步都待另行授權**：都會自動同步正式機，本張沒有執行。依序更新 CI 詳情與 `vmSummaries.ci` 後，直接確認 AI_CONTEXT 的 CI 列及 CI_ACCEPTANCE 目前配置均明寫 P3／P4 已停用、公開期間禁止恢復；只有 revision／check／autosync 通過不算。
 - API 403（私有方案限制）的 branch protection／rulesets；所有 branch flags 為 false，不是已受保護。公開後 Actions disabled 階段仍須讀回／處理。私有階段回 422 的公開 fork approval 不能算已設好。
 - Actions disabled 時 PUT fork approval 的相容性；失敗備案是保持 disabled、立即回 private，不能先重開 Actions。
 - 全部 logs／Release 壓縮包／圖片／歷史討論的敏感內容與第三方發布權；本輪只盤存量與候選，沒有內容安全簽字或刪除核准。
