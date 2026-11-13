@@ -1,7 +1,9 @@
 # P3／P4 改公開前的安全前置與切換操作卡
 
-**P3／P4 現在還不能安全切公開：VM lane 已停用，但完整雲端測試、內容公開／清理核准、權限回讀，以及須另行授權的兩步共用環境更新仍待完成。**
-**本人現在不用操作 VM 或設定；請先看待核准清單，之後另行授權共用環境的兩步更新。可見度仍由 Assistant 在本人最後確認後執行。**
+**依本人最新裁定，P3／P4 都先不公開，維持私有 hosted；CI 專用機 lane 停用中，要恢復需另案。OPS-9 已依此說法更新共用頁並正式同步。**
+**本人現在不用操作 VM 或設定；兩庫維持私有，以下公開操作卡只保留歷史方案，若重啟須另案。**
+
+共用環境先依「4.同意」更新至 revision 133，再依最新「都先不公開」裁示重跑兩步至 revision 135；兩處原文及逐步 autosync 收據見 [OPS-9 結果](p3-p4-ci-context-refresh.md)。以下保留 OPS-8 當時的操作與驗收界線；其中先前的公開選擇已由最新私有裁示取代。
 
 查核日期：2026-11-14（Asia/Taipei）；OPS-8。P1 不在公開或變更範圍。本張已安裝 P3／P4 拒絕入口；下文所有 GitHub 設定、清理、可見度及回退指令均是**未執行的操作卡**。本報告／PR 合併不等於公開核准。
 
@@ -36,13 +38,13 @@ CI_CONTROL_TEST_ROOT=/home/chenkuichen/.local/share/jcv-ci-control \
 
 同一套拒絕測試在修改前來源失敗、修改後來源及安裝來源通過：涵蓋三個入口、五種事件與五種未完成 run 狀態、fork／actor／ref 偽造、直接 admission／serial、host wrapper 副本；後者不證明 guest wrapper 已部署。整合案例以真 `wake.py::main()` 搭配隔離替身證明：只有 P3／P4 需求時，停止／運行中的 VM 都不會收到 start 或 registration；有 P1 需求時仍 start／register。原 P1／P2 discovery 與 guest cleanup 測試繼續跑。
 
-這些是控制邏輯的離線測試，不是對真 VM 送惡意工作。本張沒有啟停 VM、建立 fork PR、觸發產品 hosted run 或讀 registration token。現役安裝指紋、timer 自然週期的摘要、GitHub runner 讀回是另外的 native 證據，不能與 fixture 混稱。開工與安裝後共用環境 `check` 都 PASS、revision 131；**共用環境仍須依序做 `refresh-ci` 與 `refresh-layout`，兩步均待另行授權**，因為兩步都會經既有 autosync 寫到正式機，本張禁止碰正式機。`refresh-ci` 只更新 `dedicatedCi`／`CI_ACCEPTANCE.md`；`AI_CONTEXT.md` 的 CI 列優先使用 `state.contextLayout.vmSummaries.ci`，必須接著用 `refresh-layout` 更新，不能只看 revision 增加就放行。
+這些是控制邏輯的離線測試，不是對真 VM 送惡意工作。本張沒有啟停 VM、建立 fork PR、觸發產品 hosted run 或讀 registration token。現役安裝指紋、timer 自然週期的摘要、GitHub runner 讀回是另外的 native 證據，不能與 fixture 混稱。開工與安裝後共用環境 `check` 都 PASS、revision 131；**OPS-8 結案時，`refresh-ci` 與 `refresh-layout` 兩步均待另行授權；後續已由 OPS-9 完成**，因為兩步都會經既有 autosync 寫到正式機，OPS-8 本張禁止碰正式機。`refresh-ci` 只更新 `dedicatedCi`／`CI_ACCEPTANCE.md`；`AI_CONTEXT.md` 的 CI 列優先使用 `state.contextLayout.vmSummaries.ci`，必須接著用 `refresh-layout` 更新，不能只看 revision 增加就放行。
 
-另案執行順序如下（本張未執行，收據必須由下一任主責依當時 native 狀態產生）：
+另案執行順序如下（OPS-8 本張未執行；OPS-9 已依當時 native 狀態產生新收據，循此順序完成）：
 
-1. 先產生新的 CI native receipt，用 `shared-context.py refresh-ci --receipt <新的絕對路徑>` 更新 `dedicatedCi.vm.purpose` 與 `CI_ACCEPTANCE.md` 的目前 lane 配置，記入 P3／P4 已停用、公開期間禁止恢復。歷史收據可保留，但不能再列為現役。
+1. 先產生新的 CI native receipt，用 `shared-context.py refresh-ci --receipt <新的絕對路徑>` 更新 `dedicatedCi.vm.purpose` 與 `CI_ACCEPTANCE.md` 的目前 lane 配置。依本人最新裁示，記入「P3／P4 改用 GitHub hosted（私有 repo）；CI 專用機 lane 停用中，要恢復需另案」。歷史收據可保留，但不能再列為現役。
 2. 以第一步完成後的最新 revision／state SHA 當 baseline，產生 `scope=SHARED_CONTEXT_LAYOUT_NATIVE` 的 layout receipt，將第一步的新 CI 收據及其 SHA 放入 `migratedCiReceipt`，只更新 `vmSummaries.ci`，不再改 CI 事實；再執行 `shared-context.py refresh-layout --receipt <新的絕對路徑>`。
-3. 兩步都要完成既有 `check`／autosync 回讀；**另外直接讀 `AI_CONTEXT.md` 的 CI 列與 `CI_ACCEPTANCE.md` 的目前配置，確認兩處都不再把 P3／P4 當成在用的 lane，且都明寫「公開期間禁止恢復」**。只有新 revision／SHA 或 check PASS 不算此 gate 通過。
+3. 兩步都要完成既有 `check`／autosync 回讀；**另外直接讀 `AI_CONTEXT.md` 的 CI 列與 `CI_ACCEPTANCE.md` 的目前配置，確認兩處都不再把 P3／P4 當成在用的專用機 lane，且都明寫「GitHub hosted（私有 repo）」及「停用中，要恢復需另案」**。只有新 revision／SHA 或 check PASS 不算此 gate 通過。
 
 `docs/source-files.tsv` 保留原始收錄基線，六檔未重寫基線 SHA，所以 `drift-check.py` 會顯示「兩邊都改」。這是已知狀態；repo／現役是否相同應對照本次 `installation.json` 與 `native-final-readback.json`，不是兩側衝突。
 
