@@ -289,7 +289,10 @@ PY
 
 提交前檢查：`python3 -B scripts/check.py` 全部通過；`git diff --check` 通過。交付差異使用本機規則掃描憑證格式與明文 credential literal，收據只留路徑／行號／類型；本機沒有 `gitleaks`／`trufflehog`，這是限定範圍掃描，不能當成 P3／P4 全部歷史已無秘密。
 
-## Not proven
+## 已知待決與 Not proven
+
+依 Assistant 最後追加裁示，本輪只審 `72f9b1d` 之後的新差異，不重開先前審查。`72f9b1d` 已修正 R2 指出的兩步環境更新、分庫快照及所有現役 base 讀回，但這些文案未在追加輪次重新逐段複審；其實際操作與相容性也未執行，保留為公開前待核對項目。Ready 僅交付本次安全前置與盤點材料，不能當作可直接公開或已完成共用環境更新的許可。
+
 
 - P3／P4 已可公開、公開後 fork 核准／無 secrets 的實際行為、公開後 hosted 4 CPU／16 GB 的真實測試；本張不切可見度或套候選設定。
 - `CI_HOSTED_AVAILABLE=true` 的完整合併後 hosted run；既有變數未設或 dispatch 綠燈不是此 gate。
