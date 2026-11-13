@@ -21,7 +21,7 @@
 python3 -B scripts/check.py
 ```
 
-它會檢查所有 Python、shell、JavaScript 程式的語法，跑 `ci-control/test_ci_control.py` 的離線需求偵測／清理測試、`shared-context/shared-context.test.py` 的環境產生器測試，以及 autosync 的原子交換／衝突拒絕／重試測試。CI 控制測試只抽出原始函式，使用假的 GitHub 回應及暫存 cgroup／scratch，不載入現役入口。GitHub Actions 使用 `ubuntu-latest` 託管 runner，不接 `jcv-ci-1`。
+它會檢查所有 Python、shell、JavaScript 程式的語法，跑 `ci-control/test_ci_control.py` 的離線需求偵測／清理測試、`shared-context/shared-context.test.py` 的環境產生器測試，以及 autosync 的原子交換／衝突拒絕／重試測試。CI 控制測試使用假的 GitHub 回應及暫存 cgroup／scratch；P3／P4 拒絕測試另載入無副作用的 lane 模組，並隔離主控制器的雲端、serial 呼叫。GitHub Actions 使用 `ubuntu-latest` 託管 runner，不接 `jcv-ci-1`。
 
 唯讀比對 repo 與現役檔：`python3 -B scripts/drift-check.py`；加 `--json` 輸出機器可讀結果。
 依 `docs/source-files.tsv` 的路徑與 SHA-256（檔案指紋）判斷一致、單側／兩側已改或檔案不見，不展開萬用字元、不安裝或寫檔。
@@ -29,6 +29,8 @@ python3 -B scripts/check.py
 `scripts/check.py` 只跑暫存資料的 drift 單元測試，不會比對機器上的現役檔，所以沒有現役檔的 GitHub runner 也能執行。
 
 原始 autosync 的 WebSocket 測試仍保留現役絕對路徑，依賴 P1 的 `node_modules/ws`；其他歷史測試需要未納入 Git 的 profile 或 receipts，所以不放進可攜的預設檢查。P2 的 launcher 載入與派工測試由 P2 負責；新 repo 直接測 `compose` CLI 的相同內容、更新與拒絕行為，不假裝驗證各產品的 launcher。
+
+P3／P4 VM lane 已依 OPS-8 永久停用，包含舊 P4 wake 入口；公開庫即使排到 self-hosted 工作，也不會由 host 控制器喚醒或重新登記。開發端登記 wrapper 是指紋錨點／未來部署範本，CI guest wrapper 未重新部署，不能把 host 測試當成 guest 證據。P1／P2 保留原路由。操作與公開前待辦見 [P3／P4 安全前置](docs/p3-p4-public-prereqs.md)。
 
 ## 從 repo 安裝回原位置
 

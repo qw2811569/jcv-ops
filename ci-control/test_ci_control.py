@@ -13,8 +13,8 @@ from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
 ROOT = pathlib.Path(__file__).resolve().parent
-WAKES = [ROOT / 'wake.py', ROOT / 'p4-wake.py'] + sorted(
-    (ROOT / 'per-repo-20261017-g1').glob('*-wake.py'))
+# P3／P4 已停用，拒絕測試由 test_public_lanes.py 負責。
+WAKES = [ROOT / 'wake.py', ROOT / 'per-repo-20261017-g1/p2-wake.py']
 GUESTS = [ROOT / 'guest-control.py', ROOT / 'p4-guest.py'] + sorted(
     (ROOT / 'per-repo-20261017-g1').glob('*-guest.py'))
 STATES = ('queued', 'in_progress', 'waiting', 'pending', 'requested')
