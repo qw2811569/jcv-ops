@@ -165,13 +165,13 @@ P4 若確認 `p4-refdata-shadow.yml` 分支仍要維護，額外候選 diff 如�
 +      - run: npx --no-install playwright install chromium
 ```
 
-此額外片段以最新分支來源提出，未包含在前述 13 份 default workflow patch 套用檢查或 264 個路由組合檢查內。
+此額外片段以最新分支來源提出，未包含在前述 13 份 default workflow patch 套用檢查或 396 個路由組合檢查內。
 
 ## 報告內的候選 diff
 
 以下從上列 SHA 產生，只在本任務 `.tmp` 複本驗證 patch 能套用及 YAML 能解析；沒有套到 P1／P3／P4。它們是具體接線建議，**不是可以跳過配套合約、直接合併的完整實作**。
 
-共同語意：只有字串 `'true'` 才開 hosted；未設、`false` 或拼錯都保持原路由。原本的手動選項保留：P1 未設變數時 dispatch 的 hosted 仍只影響 detect；P4 dispatch 明確選 self-hosted 仍優先，避免 repo 變數破壞人的當次選擇。PR／push 才依 repo 變數一致切換。
+共同語意：GitHub 的 `== 'true'` 字串比較不分大小寫，所以 `true`、`TRUE`、`TrUe` 都會開 hosted；未設、`false`、`FALSE` 或其他不相等的值保持原路由。操作卡統一寫小寫 `true`／`false`。[官方 expressions 比較規則](https://docs.github.com/en/actions/reference/workflows-and-actions/expressions#operators) 原本的手動選項保留：P1 未設變數時 dispatch 的 hosted 仍只影響 detect；P4 dispatch 明確選 self-hosted 仍優先，避免 repo 變數破壞人的當次選擇。PR／push 才依 repo 變數一致切換。
 
 ### P1：一般工作路由與 visual 的 OS 配套
 
@@ -438,7 +438,7 @@ gh variable delete CI_HOSTED_AVAILABLE --repo "$repo"
 
 ## 本輪驗證與尚未證明
 
-已完成：固定版本 workflow 全 job 盤點、完整 run/job 分頁讀取、attempt 去重／逐 job 向上取整、官方費率與資源規格核對、repo 離線檢查、候選 patch 在本任務複本的套用／YAML 解析。原始收據與 proof 保留於本任務，不把 proof 檔案提交進 Git。
+已完成：固定版本 workflow 全 job 盤點、完整 run/job 分頁讀取、attempt 去重／逐 job 向上取整、官方費率與資源規格核對、repo 離線檢查、候選 patch 在本任務複本的套用／YAML 解析。原始收據與 proof 保留於本任務，不把 proof 檔案提交進 Git。路由檢查已依 GitHub 不分大小寫的字串語意重算 396 組；先前 264 組使用 Python 大小寫敏感比較的收據已撤回，另存 `proposal-checks-rejected.txt` 保留錯誤證據。此檢查只是針對候選選擇式的有限靜態模型，不是 GitHub Actions 引擎或 hosted 實跑。
 
 尚未證明：
 
@@ -459,7 +459,7 @@ gh variable delete CI_HOSTED_AVAILABLE --repo "$repo"
 | `summary.json` | adfa34206af957e3597a3bb6d3383380108cad4af3078e4b6ed5f7eab4e653f6 |
 | `collection.txt` | b5867711ad5ecbc2e7ed83b9c64110e0609b7549320b3ab07f6484b274f49f6c |
 | `checks.txt` | bfe1b8f43d86969b15a7c0efb65f00872b893d1057667fd46143dd6455b513d7 |
-| `proposal-checks.txt` | d6ce91c61eb55436be6a1dcb217047784c86d2ad8cbd2827c21131bc79c8e342 |
+| `proposal-checks.txt` | 2f21db5eb252242f3c26b758916a0cbcfccf0b4c8073f8b8fb0cb471ea22b27a |
 
 逐 workflow 已完成工作分鐘（同樣包含分支／歷史工作，0 分鐘列表示沒有實際分派）：
 
