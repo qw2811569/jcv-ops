@@ -274,7 +274,7 @@ P4 若確認 `p4-refdata-shadow.yml` 分支仍要維護，額外候選 diff 如�
        TZ: Asia/Taipei
 @@ -48,7 +48,14 @@
            persist-credentials: false
- 
+
        - name: Record native OS package plan before installation
 +        if: runner.environment == 'self-hosted'
          run: python3 scripts/ci-webkit-package-preflight.py
@@ -284,7 +284,7 @@ P4 若確認 `p4-refdata-shadow.yml` 分支仍要維護，額外候選 diff 如�
 +        run: |
 +          mkdir -p .tmp/visual-regression
 +          dpkg-query -W > .tmp/visual-regression/dpkg-freeze-before.txt
- 
+
        - name: Setup Node
          uses: actions/setup-node@v4
 ```
@@ -315,7 +315,7 @@ runs-on: ${{ vars.CI_HOSTED_AVAILABLE == 'true' && 'ubuntu-latest' || fromJSON('
 --- a/.github/workflows/p4-ci.yml
 +++ b/.github/workflows/p4-ci.yml
 @@ -22,8 +22,8 @@
- 
+
  jobs:
    quick-checks:
 -    # Hosted is opt-in for a manual dispatch only; PRs never auto-fallback.
@@ -349,7 +349,7 @@ runs-on: ${{ vars.CI_HOSTED_AVAILABLE == 'true' && 'ubuntu-latest' || fromJSON('
 --- a/.github/workflows/imap-market-migration.yml
 +++ b/.github/workflows/imap-market-migration.yml
 @@ -13,7 +13,7 @@
- 
+
  jobs:
    imap-tests:
 -    runs-on: [self-hosted, jcv-ci-1, p4]
