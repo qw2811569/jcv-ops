@@ -30,7 +30,7 @@ python3 -B scripts/check.py
 
 原始 autosync 的 WebSocket 測試仍保留現役絕對路徑，依賴 P1 的 `node_modules/ws`；其他歷史測試需要未納入 Git 的 profile 或 receipts，所以不放進可攜的預設檢查。P2 的 launcher 載入與派工測試由 P2 負責；新 repo 直接測 `compose` CLI 的相同內容、更新與拒絕行為，不假裝驗證各產品的 launcher。
 
-P3／P4 VM lane 已依 OPS-8 永久停用，包含舊 P4 入口與登記 wrapper；公開庫即使排到 self-hosted 工作，也不會由這些入口喚醒或重新登記。P1／P2 保留原路由。操作與公開前待辦見 [P3／P4 安全前置](docs/p3-p4-public-prereqs.md)。
+P3／P4 VM lane 已依 OPS-8 永久停用，包含舊 P4 wake 入口；公開庫即使排到 self-hosted 工作，也不會由 host 控制器喚醒或重新登記。開發端登記 wrapper 是指紋錨點／未來部署範本，CI guest wrapper 未重新部署，不能把 host 測試當成 guest 證據。P1／P2 保留原路由。操作與公開前待辦見 [P3／P4 安全前置](docs/p3-p4-public-prereqs.md)。
 
 ## 從 repo 安裝回原位置
 

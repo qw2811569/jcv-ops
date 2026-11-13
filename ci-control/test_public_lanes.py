@@ -70,10 +70,10 @@ class DisabledLanes(unittest.TestCase):
                     transport.assert_not_called()
                 self.assertEqual(list(pathlib.Path(directory).iterdir()), [])
 
-    def test_wrappers_refuse_before_reading_stdin_or_running_config(self):
+    def test_host_wrapper_copies_refuse_before_reading_stdin_or_running_config(self):
         for path in WRAPPERS:
             with self.subTest(path=str(path)):
-                # stdin 不關閉：若還嘗試讀 token 就會 timeout；不提供任何 token。
+                # 只測 host 副本，不是 guest 部署。stdin 不關閉，若讀 token 就 timeout。
                 process = subprocess.Popen(['bash', str(path)], stdin=subprocess.PIPE,
                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 try:

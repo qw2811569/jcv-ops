@@ -11,7 +11,7 @@ lane 是某個 repo 專用的 CI 派工路徑。本次關閉的是開發 VM 上�
 
 - `ci-control/per-repo-20261017-g1/{p3,p4}-wake.py`：`matches()` 永遠 false；`demand()`、`guarded_demand()` 永遠回空，不查 GitHub。即使直接傳入 jobs，`admit()` 也不取得 registration token（短效 runner 登記憑證）、不呼叫 serial、不登記。
 - 舊 `ci-control/p4-wake.py` 同樣固定拒絕，保留舊 P1 優先介面的 false／true 回傳語意；`serial()` 直接拋出 `VM lane disabled`。
-- 三個 P3／P4 `*-register.sh` 在讀 stdin 或執行 `config.sh` 前回傳 2。repo 版與開發機安裝版的這六檔相同。
+- 三個 P3／P4 `*-register.sh` 是開發端的 guest 指紋錨點（供控制器比對的檔案）及未來部署範本；直接執行這些 host 副本會在讀 stdin／執行 `config.sh` 前回傳 2。**它們不是 CI guest 正在執行的 wrapper**。guest 的 `/opt/jcv-p3-ci/p3-register.sh`、`/opt/jcv-p4-ci/p4-register.sh` 未部署，仍可能在收到有效 token 後登記；現役阻擋來自 host wake 入口不 mint／不傳送 token 與 GitHub 登記已清空。若只還原舊 wake 檔而保留新的 host wrapper，舊控制器的 guest 指紋核對也會不符而拒絕。repo 版與開發端六檔相同。
 - 主 `wake.py` 仍載入這些模組，但 P3／P4 不會增加需求；變數遺失、false、舊分支、手動指定 self-hosted、偽造事件／actor／ref 均無法重新開啟。結果是工作可能排隊失敗，**不自動回 VM**。
 - P1 的 repo 來源與現役 `wake.py`、`guest-control.py`、`register-runner.sh` 均未修改；P2 也未改。現役主 `wake.py` SHA-256 仍為 `a5e62e2f7510408a210fdd94b6628bab442dd3e658c85da0cf935cf4e747e3c6`。沒有順便安裝 OPS-1 的 P1 demand／cleanup 差異。
 
@@ -21,7 +21,7 @@ lane 是某個 repo 專用的 CI 派工路徑。本次關閉的是開發 VM 上�
 ~/.local/share/jcv-ci-control/backups/ops8-public-lanes-20261114/
 ```
 
-**Runner 最終讀回：2026-11-14 02:27:31 +08:00，P3＝0、P4＝0。** P3 開始就是 0；P4 runner `jcv-ci-1-p4`／ID `216` 在等待期間完成工作並由 ephemeral 機制自行註銷。這次沒有剩餘登記可刪，所以實際 DELETE 請求為 **0**，沒有捏造 API 刪除成功收據；舊 runner 的前後清單已保留。處理範圍只針對 `qw2811569/jcv-podcast`、`qw2811569/jcv-courses`，不刪 VM 或其他 repo 的 runner。已在執行中的工作先自然完成；不取消、不強制停止。逐次原生 GitHub API 收據見 Proof 的 `runner-removal.json`。
+**Runner 最終讀回：2026-11-14 02:27:31 +08:00，P3＝0、P4＝0。** P3 開始就是 0；P4 runner `jcv-ci-1-p4`／ID `216` 在等待期間完成工作並由 ephemeral 機制自行註銷。這次沒有剩餘登記可刪，所以實際 DELETE 請求為 **0**，沒有捏造 API 刪除成功收據；舊 runner 的前後清單已保留。處理範圍只針對 `qw2811569/jcv-podcast`、`qw2811569/jcv-courses`，不刪 VM 或其他 repo 的 runner。已在執行中的工作先自然完成；不取消、不強制停止。逐次原生 GitHub API 收據見 Proof 的 `runner-removal.json`。複審後僅補清三個 host wrapper 的註解，於同一鎖內更新 host 副本；`installation.json` 的 `commentClarificationAt` 與最終指紋另有記錄，原始備份保持不變。
 
 此邊界針對本次核對的控制器與登記入口；不保證未來管理者手動換回舊檔、另寫控制器或手動登記仍安全。公開期間不得恢復舊入口；空 runner 清單本身不能代替入口拒絕測試。CI guest 裡既有程式未重新部署，正式機未連線；藉由不再 mint／傳送 token，加上 GitHub 登記清空，撤去它們接 P3／P4 工作的路徑。
 
@@ -34,9 +34,11 @@ CI_CONTROL_TEST_ROOT=/home/chenkuichen/.local/share/jcv-ci-control \
   python3 -B ci-control/test_public_lanes.py
 ```
 
-同一套拒絕測試在修改前來源失敗、修改後來源及安裝來源通過：涵蓋三個入口、五種事件與五種未完成 run 狀態、fork／actor／ref 偽造、直接 admission／serial、舊 wrapper。整合案例以真 `wake.py::main()` 搭配隔離替身證明：只有 P3／P4 需求時，停止／運行中的 VM 都不會收到 start 或 registration；有 P1 需求時仍 start／register。原 P1／P2 discovery 與 guest cleanup 測試繼續跑。
+同一套拒絕測試在修改前來源失敗、修改後來源及安裝來源通過：涵蓋三個入口、五種事件與五種未完成 run 狀態、fork／actor／ref 偽造、直接 admission／serial、host wrapper 副本；後者不證明 guest wrapper 已部署。整合案例以真 `wake.py::main()` 搭配隔離替身證明：只有 P3／P4 需求時，停止／運行中的 VM 都不會收到 start 或 registration；有 P1 需求時仍 start／register。原 P1／P2 discovery 與 guest cleanup 測試繼續跑。
 
-這些是控制邏輯的離線測試，不是對真 VM 送惡意工作。本張沒有啟停 VM、建立 fork PR、觸發產品 hosted run 或讀 registration token。現役安裝指紋、timer 自然週期的摘要、GitHub runner 讀回是另外的 native 證據，不能與 fixture 混稱。開工與安裝後共用環境 `check` 都 PASS、revision 131；既有環境頁是舊快照，不把其中 P1–P4 歷史配置當本次 lane 仍啟用的證據。
+這些是控制邏輯的離線測試，不是對真 VM 送惡意工作。本張沒有啟停 VM、建立 fork PR、觸發產品 hosted run 或讀 registration token。現役安裝指紋、timer 自然週期的摘要、GitHub runner 讀回是另外的 native 證據，不能與 fixture 混稱。開工與安裝後共用環境 `check` 都 PASS、revision 131；**共用環境頁仍寫 P1–P4 lane 的歷史配置，尚未執行 `shared-context refresh-ci`**。refresh 會經既有 autosync 寫到正式機，本張禁止碰正式機，所以必須另行授權後完成；它是切公開前的必要待辦，不能把 check PASS 當成新 lane 狀態已記入共用頁。
+
+`docs/source-files.tsv` 保留原始收錄基線，六檔未重寫基線 SHA，所以 `drift-check.py` 會顯示「兩邊都改」。這是已知狀態；repo／現役是否相同應對照本次 `installation.json` 與 `native-final-readback.json`，不是兩側衝突。
 
 ## 非程式內容盤點
 
@@ -60,7 +62,7 @@ CI_CONTROL_TEST_ROOT=/home/chenkuichen/.local/share/jcv-ci-control \
 | Actions／預設 token | enabled=true；allowed_actions=all；read；不可 approve PR review | enabled=true；allowed_actions=all；read；不可 approve PR review |
 | 私有 fork 目前設定 | 不執行 fork workflow、不送 write token／secrets／variables；require approval=false | 不執行 fork workflow、不送 write token／secrets／variables；require approval=false |
 | 公開 fork approval | GET 422，私有庫不適用；unknown | GET 422，私有庫不適用；unknown |
-| Branch protection／rulesets | 247 個 branch 全部分頁；default protection／rulesets API 403，實際規則 unknown | 76 個 branch 全部分頁；default protection／rulesets API 403，實際規則 unknown |
+| Branch protection／rulesets | 247 個 branch 全部分頁；全部 protected=false；protection／rulesets API 403（私有方案限制），規則內容 unknown | 76 個 branch 全部分頁；全部 protected=false；protection／rulesets API 403（私有方案限制），規則內容 unknown |
 
 Logs 以每個 run 的 ZIP archive 為一件；不是 log 行數或 job 數。HEAD 探測回 405，不能據此說 log 不存在；改以 GET 最終 HTTP header 檢查可讀性，隨即關閉串流，不保存 archive body。200 代表當時可讀，404 代表當時不可取得（可能到期／刪除／沒有 log），timeout 等列 unknown；不推論內容安全。沒有下載或解開 Release 大型附件、沒有全面審閱 logs／artifacts 內容。
 
@@ -104,7 +106,7 @@ Logs 以每個 run 的 ZIP archive 為一件；不是 log 行數或 job 數。HE
 | Wiki／Pages | 現況 feature disabled；維持關閉。不能由旗標推論從來沒有 wiki Git history 或既存 Pages 副本。 | 切換前再讀 flags／Pages API；若要啟用，另審內容與部署權限。 |
 | Deploy keys／webhooks／secrets／variables | 本輪完整清單見上表；未發現不等於日後不會新增。切換前重列名稱／ID，任何新增的寫入、部署或私有庫讀取權限都先審。 | 名稱／ID 差異與用途核准，不印值。 |
 | Actions、token 權限、描述與 topics | 採下一節候選指令；不把中性描述當隱藏用途。 | 設定前後 GET、workflow 權限審核、fork 事件核准讀回。 |
-| Branch protection／rulesets | API 無權讀取時列 unknown；不能稱 required checks 已受保護。公開切換前由有權限者讀回，保留原 gate，不為清 log 失去唯一驗收紀錄。 | 受保護分支、required checks 與管理員繞過設定的 native 回讀。 |
+| Branch protection／rulesets | 兩庫 API 的 403 原文為 `Upgrade to GitHub Pro or make this repository public to enable this feature.`，不是換帳號權限就會好。本輪 branch flags 全為 false。先核准要保留的檢查清單；公開後在 Actions 仍 disabled 的階段讀回／另依核准清單設定規則，完成前不啟用 Actions。不為讀規則升級付費方案。 | 受保護分支、required checks 與管理員繞過設定的 native 回讀。 |
 
 原 Git 可達歷史、README、路徑與素材再散布權仍有 [OPS-4](repo-public-assessment.md) 的待核內容；本次新增非程式清單沒有撤銷那些限制。三份審查為 [Codex](reviews/public-plan-review-codex.md)、[Claude](reviews/public-plan-review-claude.md)、[Pi](reviews/public-plan-review-pi.md)。本人的公開選擇已知，但本張沒有逐件證明所有素材可再散布，也沒有重掃所有產品歷史。
 
@@ -120,9 +122,9 @@ case "$repo" in qw2811569/jcv-podcast|qw2811569/jcv-courses) ;; *) exit 2 ;; esa
 # 私有階段可準備的最小預設權限；本張沒有執行。
 gh api --method PUT "repos/$repo/actions/permissions/workflow" \
   -f default_workflow_permissions=read -F can_approve_pull_request_reviews=false
-# 私有 fork 政策：不送寫入 token、不送 secrets／variables，並要求核准。
+# 私有 fork 維持停用：不送寫入 token、不送 secrets／variables；回私有時也不放寬。
 gh api --method PUT "repos/$repo/actions/permissions/fork-pr-workflows-private-repos" \
-  -F run_workflows_from_fork_pull_requests=true -F send_write_tokens_to_workflows=false \
+  -F run_workflows_from_fork_pull_requests=false -F send_write_tokens_to_workflows=false \
   -F send_secrets_and_variables=false -F require_approval_for_fork_pr_workflows=true
 
 # 中性描述與 topics，不處理 README 或歷史。
@@ -146,9 +148,9 @@ printf '%s\n' '{"names":["software","automation","tools"]}' | \
 
 1. **P3 JP-24 兩條仍使用的 base 與 P4 JC-39 已合併**：用 GitHub `merged=true`、實際 merge SHA 及分支 workflow 讀回確認，不只看 Herdr Done。P3 的 release／其他現役 base、P4 舊 migration／shadow 分支也需各自決定接線或停用；native 工作若仍需真 VM，改由另案私有可信入口承接，公開庫不能恢復本次停用的 lane。
 2. 各 repo 已經另案核准設 **`CI_HOSTED_AVAILABLE=true`**，採合併後版本建立的新 hosted run 全綠；P3 `fast`＋`app-python313`、P4 `quick-checks`＋適當 IMAP 路徑的 `imap-tests`／現役 migration 工作都真正執行，不能只有 skipped、preflight 或 force-hosted dispatch。留 run／job ID、head／workflow SHA、attempt、GitHub runner image、完整測試與 skip、時限／資源證據。不自動啟用付費或 larger runner。
-3. 第 2 步的六個 installed SHA 與本次候選一致，拒絕測試仍過；兩庫 runners 全部分頁為 0，queued／running 工作清單已處理，沒有正在執行的 P3／P4 self-hosted job。P1 不受本次影響。只查詢，不執行 live `wake.py --status`（它仍會寫記帳設定）。
+3. 第 2 步的六個 installed SHA 與本次候選一致，拒絕測試仍過；兩庫 runners 全部分頁為 0，queued／running 工作清單已處理，沒有正在執行的 P3／P4 self-hosted job。**另案授權並完成 `shared-context refresh-ci`，把 P3／P4 停用與公開期間禁止恢復寫入共用入口，取得新 revision／check／autosync 回讀**；本張未授權正式端同步，所以這項仍未完成。P1 不受本次影響。只查詢，不執行 live `wake.py --status`（它仍會寫記帳設定）。
 4. 第 3 步所有**本人核准**的清理已完成並有刪後讀回；保留項逐件接受公開，原 Git history／素材權利待核亦已處理。重新盤點清點後新增的 run、附件、issue／PR。
-5. token 唯讀、fork 不給 secrets 的讀回符合前節；branch protection／required checks 的 unknown 已解除。高權限 workflow 全 refs 審核完成；所有成員 fork 入口若沒有人工核准 gate 就先停用。
+5. token 唯讀、fork 不給 secrets 的讀回符合前節；已核准切換後要保留的 required checks；私有方案 403 已記錄，須在公開後、Actions 仍 disabled 的階段讀回／處理規則，完成前不恢復 Actions。高權限 workflow 全 refs 審核完成；所有成員 fork 入口若沒有人工核准 gate 就先停用。
 6. 本人確認這次是不可收回的發布；由 Assistant 記錄核准的 repo／時間／內容範圍再執行，一庫通過才處理另一庫。
 
 本輪最後核對（2026-11-13T18:30:20.820384+00:00，UTC）：
@@ -166,8 +168,21 @@ P4 兩個 job 綠燈只證明這次 dispatch 的執行；未驗明 dispatch 輸�
 在有權限者的終端機，延用上一節已選定且核對的 `repo`。下列每一步成功並讀回才進下一步；任何錯誤保留 Actions 關閉、停止切換，不自動重試或恢復較寬權限。
 
 ```sh
-# 先記錄目前 Actions enabled／allowed_actions 等值，供完成後核對。
-gh api "repos/$repo/actions/permissions"
+# 下列檔案是非秘密設定快照；同一時間只處理一庫，不覆寫上次收據。
+mkdir -p .tmp/public-switch
+test ! -e .tmp/public-switch/actions-before.json
+gh api "repos/$repo/actions/permissions" > .tmp/public-switch/actions-before.json
+python3 - "$repo" <<'PYSET'
+import json, pathlib, subprocess, sys
+root = pathlib.Path('.tmp/public-switch')
+before = json.loads((root/'actions-before.json').read_text())
+restore = {key: before[key] for key in ('enabled', 'allowed_actions', 'sha_pinning_required')}
+(root/'actions-restore.json').write_text(json.dumps(restore)+'\n')
+if before['allowed_actions'] == 'selected':
+    selected = subprocess.check_output(['gh', 'api', 'repos/'+sys.argv[1]+'/actions/permissions/selected-actions'])
+    (root/'selected-before.json').write_bytes(selected)
+PYSET
+# 本流程不改 selected-actions 清單，不能把 selected 覆寫成 all。
 # 關閉 Actions，封住 private -> public -> approval 設定之間的空窗。
 gh api --method PUT "repos/$repo/actions/permissions" -F enabled=false
 gh api "repos/$repo/actions/permissions" --jq '.enabled'  # 必須 false
@@ -181,11 +196,36 @@ gh api --method PUT "repos/$repo/actions/permissions/fork-pr-contributor-approva
 gh api "repos/$repo/actions/permissions/fork-pr-contributor-approval"
 gh api "repos/$repo/actions/permissions/workflow"
 # 必須 all_external_contributors／read／can_approve_pull_request_reviews=false。
+# 私有時受方案限制的規則在此階段讀回，並依已核准清單處理；未完成就停。
+case "$repo" in
+  qw2811569/jcv-podcast) protected_branch=migration%2Fpodcast-standalone-20261007 ;;
+  qw2811569/jcv-courses) protected_branch=migration%2Fstandalone-20261007 ;;
+  *) exit 2 ;;
+esac
+gh api "repos/$repo/branches/$protected_branch/protection"
+gh api "repos/$repo/rulesets"
+# 回 404／沒有規則也不能冒稱受保護；留 Actions 關閉，依核准清單補齊再讀回。
 # 若任何核准或 secrets 邊界尚未符合，Actions 維持 disabled。
-# 本輪兩庫原值都是 allowed_actions=all；若之後已有更嚴白名單，保持它，不覆寫回 all。
-gh api --method PUT "repos/$repo/actions/permissions" -F enabled=true
-gh api "repos/$repo/actions/permissions"
+# 精確恢復切換前 enabled／allowed_actions／sha_pinning_required；原本 disabled 就維持它。
+python3 - "$repo" <<'PYSET'
+import json, pathlib, subprocess, sys
+root = pathlib.Path('.tmp/public-switch')
+expected = json.loads((root/'actions-restore.json').read_text())
+try:
+    subprocess.check_call(['gh', 'api', '--method', 'PUT', 'repos/'+sys.argv[1]+'/actions/permissions', '--input', str(root/'actions-restore.json')])
+    actual = json.loads(subprocess.check_output(['gh', 'api', 'repos/'+sys.argv[1]+'/actions/permissions']))
+    (root/'actions-after.json').write_text(json.dumps(actual)+'\n')
+    assert all(actual[key] == value for key, value in expected.items())
+    if expected['allowed_actions'] == 'selected':
+        selected = json.loads(subprocess.check_output(['gh', 'api', 'repos/'+sys.argv[1]+'/actions/permissions/selected-actions']))
+        assert selected == json.loads((root/'selected-before.json').read_text())
+except Exception:
+    subprocess.check_call(['gh', 'api', '--method', 'PUT', 'repos/'+sys.argv[1]+'/actions/permissions', '-F', 'enabled=false'])
+    raise SystemExit('STOP: Actions permissions differ; requested disabled again')
+PYSET
 ```
+
+**未實跑的相容性 gate：** Actions disabled 時能否 PUT fork approval 本張尚未證明。如果 PUT 被拒，不能先打開 Actions 來試；保持 disabled，立即沿下一節改回 private 並讀回，停止發布、另案查相容性。已短暫公開的內容仍可能被抓取，不能稱這能收回副本。
 
 切完驗證：用未登入視角核對 repo／README／Releases 的實際可讀範圍符合核准清單；用管理端讀回 Actions、approval、token、topics／description、branch rules；兩庫 runner 仍為 0。首次新 hosted run 檢查每個應跑 job 的 GitHub runner 與測試輸出，包含權限最小化後沒有跳測；第一個真外部 fork PR 應停在需要核准，核准後只能用 hosted 且沒有 secrets。此 fork 與公開後 hosted 實跑都尚未證明；不為驗證而自動把私有材料另複製到 fork。
 
@@ -238,7 +278,10 @@ PY
 
 - P3／P4 已可公開、公開後 fork 核准／無 secrets 的實際行為、公開後 hosted 4 CPU／16 GB 的真實測試；本張不切可見度或套候選設定。
 - `CI_HOSTED_AVAILABLE=true` 的完整合併後 hosted run；既有變數未設或 dispatch 綠燈不是此 gate。
-- API 403 的 branch protection／rulesets；私有階段回 422 的公開 fork approval 不能算已設好。
+- `shared-context refresh-ci` **待另行授權**：會自動同步正式機，本張沒有執行；切公開前必須完成共用入口更新／check／autosync 回讀。
+- API 403（私有方案限制）的 branch protection／rulesets；所有 branch flags 為 false，不是已受保護。公開後 Actions disabled 階段仍須讀回／處理。私有階段回 422 的公開 fork approval 不能算已設好。
+- Actions disabled 時 PUT fork approval 的相容性；失敗備案是保持 disabled、立即回 private，不能先重開 Actions。
 - 全部 logs／Release 壓縮包／圖片／歷史討論的敏感內容與第三方發布權；本輪只盤存量與候選，沒有內容安全簽字或刪除核准。
 - 未廣告 refs、LFS／外部附件／引用／通知／既存 fork 的完整性、wiki 關閉前的歷史；不把 disabled 旗標或空清單當全歷史沒有內容。
-- 真 VM 惡意工作／CI guest 再部署／回退重開 lane；沒有開關 VM、花錢或碰正式機。
+- Commit comments、Discussions／has_discussions、environments 與其 secrets／variables、Dependabot／Codespaces secrets、Packages 的存量與發布效果未盤點；本表僅涵蓋 brief 指定面向，不能稱所有 GitHub 內容皆已清查。
+- CI guest wrapper 仍是舊版，收到有效 token 仍可能登記；host wrapper 測試不等於 guest 部署證明。真 VM 惡意工作／CI guest 再部署／回退重開 lane；沒有開關 VM、花錢或碰正式機。
