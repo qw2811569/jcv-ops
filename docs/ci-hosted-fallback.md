@@ -56,6 +56,28 @@ gh api 'repos/qw2811569/portfolio-dashboard/actions/runs/RUN_ID/jobs?filter=all&
 
 逐 job 收據、逐 workflow 加總、固定視窗、來源副本、重算程式與檢查輸出收在同一份 Proof artifact；本機原件位於本任務 `.tmp/ops3-evidence/`。`job-times.csv` 含每筆 job URL、run／attempt、head SHA、runner、起迄、分類與取整分鐘，足以逐筆回查。
 
+## 只能部分改走 GitHub 時，先搬哪些
+
+**先保留既有 hosted 額度，再搬 P1 的兩個 PR 輕工作；準備完成才加 P1 visual、P4，P3 採短期備援，P1 heavy 最後。** 下面依「能解除 PR 哪一段等待、同速分鐘、現有準備程度」排序；如果眼前卡住的是較後列的必要 job，就只處理該 PR 所需的組合，不必把前面各列全部打開。
+
+這份表沿用同一個 30 天視窗，數字是歷史同速月模型。**同一個 repo 變數不能逐 job 選擇**：P1 若已合入後文的完整候選 diff，設 true 會連 heavy 一起開，不能照輕工作預算操作。部分切換須先由 repo 主責核對 workflow SHA，採用「只有所選 job 響應 `CI_HOSTED_AVAILABLE`、其餘保持原路由」的分階段版本；P1 仍走自己的合併隊伍。這次只提供排序，沒有變更 workflow 或設定。
+
+| 優先 | 搬遷單位與理由 | 同速分鐘／月；其中新增 hosted 分鐘 | 同窗 PR job 嘗試／未分派 | 執行前提與停手條件 |
+| --- | --- | --- | --- | --- |
+| 0：先預留 | RS／OPS 原本已 hosted，另保留帳號其他已觀測 hosted 工作；不為省 CI VM 去重搬它們 | 既有帳號基線 **600**，內含 RS／OPS **89**；不是額外再加 89 | 不拿它們替代 P1／P3／P4 的必要 PR 檢查 | 先看當期實際餘額與硬性預算；600 是歷史模型，不能當本月剩餘。 |
+| 1：先搬 | P1 `pr-scope`＋**PR 事件的** `detect-paths`；小成本且 PR 觸發最頻繁 | **883；新增 656**。分別為 451＋432，其中新增 336＋320 | **1,210／331**；兩個 job 分別 680／233、530／98 | 現有變數綁定這兩個 PR 路由，不能各自切；保留 heavy 固定 self-hosted，先驗一個新 PR。883 不含 push 的 detect，若另納入 push，再加其歷史 73 分鐘。 |
+| 2：準備好才加 | P1 `daily-waiting`／`canonical-visual`；月分鐘比 P4 主流程少，且 PR 觸發較多 | **391；新增 391** | **231／42** | 先完成 hosted OS 套件／雙瀏覽器比對與 P1 路由合約審查；沒完成就跳過本列。只加 visual，不把完整 heavy diff 一起開。 |
+| 3：次選整組 | P4 主流程 `quick-checks`＋依路徑觸發的 `imap-tests`；先讓 PR admission 與離線 IMAP 檢查有備援 | 主流程 **577；新增 544**。若舊 migration／shadow 分支仍現役，整個 P4 預留 **892；新增 859** | 主流程 **197／22**；連分支為 **240／24** | 同一變數會開已採用新路由的各 job；先核對現役分支，確認只有主流程才可用 577 模型，否則用 892。不能為省分鐘略過 IMAP 檢查。 |
+| 4：限短期 | P3 現行 `fast`＋`app-python313`；備援準備較少，但整月成本高於前面組合 | **1,579；新增 1,557**，只篩現行 job 名稱 | **440／96** | 兩個 job 同開；不單搬便宜的 app-python313，因為它要先等 fast 成功。優先處理眼前 PR，量過一次冷快取後再決定備援天數。歷史同檔案的其他 job 不在這 1,579 中。 |
+| 5：最後或暫緩 | P1 `verify-local`＋`verify-agent-bridge`；真正耗時的必要重工作 | **17,273；新增 17,273**，其中 verify-local 為 16,970 | **1,057／275** | 單這組已遠超 Free／Pro；沒有資源 canary 與足夠剩餘預算就停在 VM／暫緩合併，不把輕工作改綠當整條 PR 通過。 |
+| 不排在 PR 前 | P1 backlog、nightly／weekly health；雖然單支可很便宜，卻不直接解除 PR 前置等待 | 合計 **234；新增 234**（172＋56＋6） | **0／0** | 額度緊時先留給 PR 所需工作；原生 bootstrap、取消清理驗證、recover／queue-slo 仍依前文獨立角色保留。 |
+
+「PR job 嘗試」含不同 job、重跑及被取消的工作，同一個 PR 會重複出現，**不是獨立 PR 數或真實擋合併次數**。例如 P1 輕工作的 331 個未分派中有 323 個取消，P1 heavy 的 275 個全是取消；可能被新提交取代，不能一律歸因於 CI VM 缺額度。本輪追加的三個 repo branch-rules 唯讀查詢均回 HTTP 403，因此實際 required checks 與「最常擋 PR」的精確排行仍是 **unknown**；這裡用可核對的 PR 觸發頻率與未分派數作優先線索，操作時仍須看眼前 PR 真正缺哪個 check，不加權限猜規則。
+
+可快速比較的月模型：既有 600＋P1 輕工作新增 656＝**1,256**；再加 visual＝**1,647**。只新增完整 P4 為 600＋859＝**1,459**；P1 輕工作加完整 P4 為 **2,115**，已超 Free 2,000，但低於 Pro 3,000。這些不是可花的餘額；例如 1,647 已高於 Free 的建議 80% 出手線 1,600，所以不能據此開整月而不預留重試。切前以「當期實際剩餘 ≥ 下一個完整 PR 的量測預估＋重試保留」為準，先切一組、驗一次、再決定下一組。
+
+排序的逐 job 統計與組合加總另存 `priority-data.json`／`priority-summary.json`，連同三份未取得規則的 403 收據保留在 proof；沒有將未知欄位補成零或把有限靜態模型當成 hosted 驗收。
+
 ## 盤點範圍與資料版本
 
 這次只讀 GitHub API、固定版本來源與官方文件；唯一交付的受追蹤檔案是本報告。沒有設定 repo 變數、修改其他 repo、操作 VM／runner、擴張登入權限或觸發測試工作流。報告中的命令與 diff 都是之後開單的候選內容，**本次沒有執行切換**。
@@ -449,6 +471,13 @@ gh variable delete CI_HOSTED_AVAILABLE --repo "$repo"
 - 正式 P3 音訊、ASR、Notion、正式 P4 監看與部署，不在這份 CI 備援驗收內。
 - 未分派／截點未完成工作會產生的後續分鐘、視窗以前建立但在視窗內重跑的舊 run，以及未來活動量；估算不能當 GitHub 帳單總額。
 
+## 已知待決
+
+- **本人核對帳單**：方案、當期共用額度餘量、storage 與硬性預算仍 unknown；月模型不能取代帳單餘額，也沒有查 GCP 抵免餘額。
+- **各 repo 主責決定分階段路由**：P1／P4 同一變數會影響多個 job；需確認實際合入的版本與現役分支，不能拿部分切換的分鐘套到完整 diff。P1 heavy、visual 的政策與資源配套仍未實跑。
+- **PR 阻擋排行待補證**：branch-rules API 回 403，未取得 required checks；現有表是觸發／未分派頻率，不是實際被擋 PR 的統計。未分派取消也不能直接當成 CI 額度耗盡。
+- **真實 hosted canary 待後續切換單驗收**：歷史名稱／配置會變、冷快取速度未知，不能保證 883／1,579 等篩選模型就是未來整月分鐘。最後一輪審查若仍有未決意見，保留在交件 proof 與 Ready details 的「已知待決」，不擴張成這次切換實作。
+
 ## 收據索引
 
 | 收據 | SHA-256 |
@@ -460,6 +489,13 @@ gh variable delete CI_HOSTED_AVAILABLE --repo "$repo"
 | `collection.txt` | b5867711ad5ecbc2e7ed83b9c64110e0609b7549320b3ab07f6484b274f49f6c |
 | `checks.txt` | bfe1b8f43d86969b15a7c0efb65f00872b893d1057667fd46143dd6455b513d7 |
 | `proposal-checks.txt` | 2f21db5eb252242f3c26b758916a0cbcfccf0b4c8073f8b8fb0cb471ea22b27a |
+
+新增部分切換排序收據：
+
+| 收據 | SHA-256 |
+| --- | --- |
+| `priority-data.json` | 0024ae1878e6f34c2925759b0dfdf30a16f0ca21d94e0eacf43f20393f7d4101 |
+| `priority-summary.json` | 37e010f8fd49cd0be3197a0de4368cc2c2236fc180774673fdb4bd1049be01b4 |
 
 逐 workflow 已完成工作分鐘（同樣包含分支／歷史工作，0 分鐘列表示沒有實際分派）：
 
