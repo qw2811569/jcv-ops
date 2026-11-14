@@ -1,5 +1,17 @@
 # IMAP ledger 正式部署收據
 
+## 2026-11-14 20:03 Asia/Taipei：採用 Assistant 外層代跑 PASS，續做唯讀核對
+
+Assistant（t2d）於本任務對話回報：先前沙盒外 `check` 等待超過三十分鐘且沒有背景程序，已由外層直接執行 `python3 /home/chenkuichen/.config/jcv-development/shared-context.py check`，原樣結果如下：
+
+```json
+{"status":"PASS","revision":135,"stateSha256":"6587a1ba15f9d6e03c10341bbecc0abdab1bfa3c943eafb14d5ade8652aacb89"}
+```
+
+此筆明確是 **Assistant 外層代跑收據**，不是本 worker 親跑的 PASS；代跑的精確時間未提供。本人再由 Assistant 確認繼續原核准部署，並指定不再為 `check` 提權。20:03 本 worker 重新讀取的共用環境頁仍列 revision 135 與同一 state SHA256，據此續做第二步；正式 live metadata 仍須另行讀回。
+
+前一個續做回合在送出 Herdr status 時等待一小時，由 Assistant 中斷；Assistant 回報沒有指令或核准程序在跑。本 worker 此刻 `git status --short --branch` 讀回 `## task/11-task`，沒有未提交變動；未把中斷中的命令當成已執行，也尚未連正式機。
+
 ## 2026-11-14 17:16 Asia/Taipei：前置檢查等待執行核准
 
 本窗口尚未連正式機、部署或啟用帳本；首日報告位置尚未產生。停在交接單第一步，沒有把未完成的環境檢查當成 PASS。
