@@ -1,5 +1,23 @@
 # IMAP ledger 正式部署收據
 
+## 2026-11-14 21:29 Asia/Taipei：採用 Assistant 外層代跑 IP，取消舊補查
+
+本 worker 於 21:29 收到並記錄 Assistant（t2d）的外層唯讀代跑結果；代跑命令如下，精確起訖時間未提供，21:29 是本 worker 接收後記錄的時間：
+
+```sh
+gcloud compute instances describe jcv-dev --zone asia-east1-b --project jcv-dev-joyce-20260605 --account joyce.lee@cctech-support.com
+```
+
+| 欄位 | Assistant 外層代跑讀回 |
+| --- | --- |
+| status | `RUNNING` |
+| 外部 IP | `34.80.207.76` |
+| 內部 IP | `10.140.0.2` |
+
+以上 IP 與已讀共用環境頁一致；明確標為 Assistant 外層代跑，不冒稱本 worker 親跑。依 Assistant 指示，本 worker 已取消仍掛著的 IP 補查等待，工具讀回 `Script terminated`，不再為這項重送核准。下一步沿既有 O1 SSH 入口核對 guest metadata 與 IMAP 現場；尚未執行正式變更。
+
+本機已備妥但尚未執行的唯讀腳本 SHA256：`ops11-native-preflight.py` 為 `83fac7e9434bc203a77f1343c2eac954fa5e7385dc4b21b7731b50d7063a362b`；`ops11-read-native.py` 為 `cabf634e7f92053d30c0389a40f265e1c9343cd46681e9f489c97164abb6cbbb`。兩者只在本任務 `.tmp/`，輸出收據也留在該處，不列入提交。
+
 ## 2026-11-14 21:02 Asia/Taipei：雲端 VM 識別已讀回，補查 IP 待核准
 
 前節的工具核准已生效，`gcloud compute instances describe` 完成並讀回 exit 0；stdout 如下：
