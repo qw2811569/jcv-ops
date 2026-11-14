@@ -19,7 +19,7 @@ END = '<!-- JCV_SHARED_CONTEXT_END -->'
 DETAIL_FILES = ('CI_ACCEPTANCE.md', 'HISTORY.md')
 HERDR_REPO_ROUTES = {
     'P1': ('PD', 'main'),
-    'P2': ('JAB', 'migration/standalone-20261007'),
+    'P2': ('—', 'migration/standalone-20261007'),
     'P3': ('JP', 'migration/podcast-standalone-20261007'),
     'P4': ('JC', 'migration/standalone-20261007'),
     'P5': ('PD', 'main'),
@@ -261,11 +261,12 @@ def render(state, raw):
               '- 派工走 Herdr；launch-*.sh 只給產品程式（P3 製作線等）與 Herdr 外批次用。秘密用 herdr-secret 名字取用。',
               '- Pi 接範圍明確的機械任務：Herdr 用 `--argv` 啟動 pi（不載 MCP／extension），brief 列准改檔案，reviewer＝codex 核對 diff 只動清單內檔案。',
               '- Codex／Pi 派工若使用同模型，不能當成獨立跨模型簽字；真跨模型複審用 Claude Code。要跨模型簽字的任務才 `--reviewer claude`。Qwen 已停用。', '', '## 驗收與任務接續', '',
-              f"- 已完成：測試 VM {state['acceptance']['stagingUnitTests']} tests 與真 systemd 重啟／task 持久化，驗收 {state['acceptance']['stagingStatus']}；正式 {prod['vcpu']} vCPU／{prod['memoryGiB']:g} GiB RAM／{prod['bootDiskGiB']} GiB，固定 IP／磁碟保留，Bridge health {state['acceptance']['productionBridgeHttpStatus']}；範圍 {state['acceptance']['productionStatus']}。",
-              '- 尚未證明：測試 VM 外部模型 OAuth／live dispatch、CI runner 註冊、P1／Blob 整合、所有 repo 部署、正式 P2 cutover、其他正式服務逐一驗收。不得把 file／fixture／單一 health 當成全服務驗收。',
+              f"- 歷史驗收快照（不是即時服務狀態）：測試 VM {state['acceptance']['stagingUnitTests']} tests 與真 systemd 重啟／task 持久化，驗收 {state['acceptance']['stagingStatus']}；正式 {prod['vcpu']} vCPU／{prod['memoryGiB']:g} GiB RAM／{prod['bootDiskGiB']} GiB，固定 IP／磁碟保留，Bridge health {state['acceptance']['productionBridgeHttpStatus']}；範圍 {state['acceptance']['productionStatus']}。",
+              '- 尚未證明：測試 VM 外部模型 OAuth／live dispatch、CI runner 註冊、P1／Blob 整合、所有 repo 部署、其他正式服務逐一驗收。不得把 file／fixture／單一 health 當成全服務驗收。',
+              '- P2 已退役，正式 P2 cutover 不再列為待辦；這不是 cutover 已完成，也不證明正式 Bridge 已停。開發機停服範圍見 APP-19。',
               '- 一件事一個 Herdr 任務；交接寫在 ready 的 details 與 proof，不另寫交接檔（環境變更照 AI_CONTEXT 寫收據與交接）。',
               f"- 最新環境交接：{state['handoff']}",
-              f"- 詳細現況圖卡：{state['architecture']}",
+              f"- 歷史架構圖卡（2026-10-08；封存 repo、Herdr 改版前）：{state['architecture']}",
               f"- native 證據：{state['evidence']['path']}", '',
               '共同維護：誰完成環境變更，誰以 native receipt 執行 refresh，再跑 check；讀者一律用新 revision，不能只改本頁或拿舊派工快取重用。共享資料不含任何秘密。', END]
     if 'contextLayout' in state:

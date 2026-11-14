@@ -84,7 +84,7 @@ class SharedContextTest(unittest.TestCase):
     def test_herdr_repo_routes_render_without_new_state_fields(self):
         page = (self.root / 'AI_CONTEXT.md').read_text()
         self.assertIn('| ID | Herdr prefix | 預設分支 | 工作樹與中文入口 | 職責 |', page)
-        routes = [('P1', 'PD', 'main'), ('P2', 'JAB', 'migration/standalone-20261007'),
+        routes = [('P1', 'PD', 'main'), ('P2', '—', 'migration/standalone-20261007'),
                   ('P3', 'JP', 'migration/podcast-standalone-20261007'),
                   ('P4', 'JC', 'migration/standalone-20261007'), ('P5', 'PD', 'main')]
         for repo_id, prefix, branch in routes:
@@ -92,6 +92,10 @@ class SharedContextTest(unittest.TestCase):
                 self.assertIn(f'| {repo_id} | {prefix} | {branch} | {self.cwd}；{self.cwd} | fixture |', page)
         self.assertNotIn('P5 在 Herdr 共用 P1 任務庫', page)
         self.assertNotIn('將退役', page)
+        self.assertIn('歷史驗收快照（不是即時服務狀態）', page)
+        self.assertIn('正式 P2 cutover 不再列為待辦', page)
+        self.assertIn('不證明正式 Bridge 已停', page)
+        self.assertIn('歷史架構圖卡（2026-10-08；封存 repo、Herdr 改版前）', page)
         self.assertEqual(json.loads((self.root / 'state.json').read_text()), self.state)
         self.assertEqual(self.cli('check').returncode, 0)
 
