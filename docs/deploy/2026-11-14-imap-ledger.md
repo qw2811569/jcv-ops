@@ -1,5 +1,40 @@
 # IMAP ledger 正式部署收據
 
+## 2026-11-14 21:02 Asia/Taipei：雲端 VM 識別已讀回，補查 IP 待核准
+
+前節的工具核准已生效，`gcloud compute instances describe` 完成並讀回 exit 0；stdout 如下：
+
+```json
+{
+  "id": "6713727124463636319",
+  "name": "jcv-dev",
+  "status": "RUNNING",
+  "zone": "https://www.googleapis.com/compute/v1/projects/jcv-dev-joyce-20260605/zones/asia-east1-b"
+}
+```
+
+名稱、project、zone 與 instance ID 符合既有 O1 目標。前一筆欄位指定沒有帶出網路介面的 IP，因此已修正為下列唯讀補查，待工具核准後再取得結果：
+
+```sh
+gcloud compute instances describe jcv-dev --account=joyce.lee@cctech-support.com --project=jcv-dev-joyce-20260605 --zone=asia-east1-b --format='json(name,id,status,zone,networkInterfaces)'
+```
+
+此節只證明雲端 API 的 VM 識別，尚未讀回 guest metadata 或 IMAP 現場。前節詢問核准卡是否送達的停點，已由第一筆查詢實際執行解除；共用環境 PASS 仍是 Assistant 外層代跑。正式機未修改，回復點、首日報告與 `du` 仍未產生。
+
+## 2026-11-14 20:32 Asia/Taipei：第二步雲端唯讀查詢仍待工具核准
+
+本回合已送出下列沙盒外唯讀查詢，截止 20:32 尚未取得 stdout、exit code 或執行完成收據；工具仍回報等待中。未把「已送出」當成正式機身分已驗證，也未進行 SSH 或任何正式機修改。
+
+```sh
+gcloud compute instances describe jcv-dev --account=joyce.lee@cctech-support.com --project=jcv-dev-joyce-20260605 --zone=asia-east1-b --format='json(name,id,status,zone,networkInterfaces.networkIP,networkInterfaces.accessConfigs.natIP)'
+```
+
+- 本 worker 已將 Assistant 外層代跑 PASS 提交為 `a0cb80f`，不再重跑或為 `check` 提權。先前被中斷的等待已不存在，沒有把它當成親跑 PASS。
+- `git -C /home/chenkuichen/app/jcv-courses rev-parse HEAD` 本次讀回 `e1f016b2eb1a3e830e5443cdd2edcf2604825849`；`git diff --stat 4330349 HEAD` 只列每日收件／讀回工具及其文件、測試共七檔，沒有改原有主流程。部署來源仍以本任務核准的 `4330349` 為準，尚未產生候選包。
+- 已依任務規則回報核准等待異常；`herdr-task feedback` 讀回 `Already filed: https://github.com/eliasstravik/shepherdr/issues/1014. Nothing to do. Carry on.`，未自行新增 issue。
+- Herdr 狀態已更新為「需確認正式機查詢核准卡是否送達」，並以問題卡詢問是否看得到這筆核准。尚未收到答覆。
+- 正式機回復點仍未建立，因為沒有收到第二步的現場讀回；沒有需要回退的正式變更。首日報告、事件匯出與正式 `du` 均尚未產生，任務未 ready。
+
 ## 2026-11-14 20:03 Asia/Taipei：採用 Assistant 外層代跑 PASS，續做唯讀核對
 
 Assistant（t2d）於本任務對話回報：先前沙盒外 `check` 等待超過三十分鐘且沒有背景程序，已由外層直接執行 `python3 /home/chenkuichen/.config/jcv-development/shared-context.py check`，原樣結果如下：
