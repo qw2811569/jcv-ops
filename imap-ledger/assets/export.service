@@ -1,7 +1,8 @@
 [Unit]
 Description=JCV IMAP private incremental ledger export
 After=jcv-imap-ledger.service
-StartLimitIntervalSec=0
+StartLimitIntervalSec=10min
+StartLimitBurst=5
 [Service]
 Type=oneshot
 User=jcv-imap
@@ -15,8 +16,9 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 ReadWritePaths=/var/lib/jcv-imap/ledger-exports
-InaccessiblePaths=/etc/jcv-imap.env /etc/nginx
+InaccessiblePaths=-/etc/jcv-imap.env -/etc/nginx
 TimeoutStartSec=30min
+MemoryMax=1G
 Restart=on-failure
 RestartPreventExitStatus=1 2
 RestartSec=60s

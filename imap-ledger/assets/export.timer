@@ -2,7 +2,7 @@
 Description=JCV IMAP ledger export at 00:15 and after boot catch-up
 [Timer]
 OnCalendar=*-*-* 00:15:00 Asia/Taipei
-OnBootSec=15min
+OnActiveSec=15min
 Persistent=true
 Unit=jcv-imap-ledger-export.service
 [Install]

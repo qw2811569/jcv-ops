@@ -1,8 +1,10 @@
 """Offline boundary checks; temporary data only, no production/Node/network."""
 import importlib.util
+from datetime import datetime
 import json
 from pathlib import Path
 import tempfile
+import tracemalloc
 import unittest
 from unittest.mock import patch
 
@@ -63,7 +65,7 @@ class ExportBoundary(unittest.TestCase):
             module.export(self.ledger, self.data, self.output)
         path.unlink()
         path.symlink_to(self.data / 'missing')
-        with self.assertRaises(OSError):
+        with self.assertRaisesRegex(RuntimeError, 'source_not_regular'):
             module.export(self.ledger, self.data, self.output)
         self.assertTrue(path.is_symlink())
 
@@ -90,6 +92,70 @@ class ExportBoundary(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'source_changed_retry_after_writer'):
                 module.export(self.ledger, self.data, self.output)
         self.assertEqual(list(self.output.glob('batch-*')), [])
+        self.assertEqual(list(self.output.glob('.pending-*')), [])
+
+    def test_mutable_module_failure_keeps_each_exported_version(self):
+        module_path = self.data / 'runs/ledger-module-failure.json'
+        old = b'{ "reportStatus": "ledger_failed", "asOfDate": "2026-11-14" }\n'
+        new = b'{ "reportStatus": "ledger_failed", "asOfDate": "2026-11-15" }\n'
+        module_path.write_bytes(old)
+        first = module.export(self.ledger, self.data, self.output)
+        module_path.write_bytes(new)
+        second = module.export(self.ledger, self.data, self.output)
+        module_path.unlink()
+        third = module.export(self.ledger, self.data, self.output)
+        self.assertEqual([first['eventCount'], second['eventCount'], third['eventCount']], [1, 1, 0])
+        for result, raw in [(first, old), (second, new)]:
+            batch = Path(result['directory'])
+            row, = json.loads((batch / 'manifest.json').read_bytes())['files']
+            self.assertEqual(row['sourcePath'], 'runs/ledger-module-failure.json')
+            self.assertEqual((batch / 'events' / row['path']).read_bytes(), raw)
+            self.assertEqual(row['sha256'], module.sha(raw))
+
+    def test_disappearing_immutable_event_still_blocks_export(self):
+        path, _ = self.record({'code': 'ledger_failed'})
+        module.export(self.ledger, self.data, self.output)
+        path.unlink()
+        with self.assertRaisesRegex(RuntimeError, 'source_event_disappeared'):
+            module.export(self.ledger, self.data, self.output)
+        self.assertEqual(len(list(self.output.glob('batch-*'))), 1)
+
+    def test_old_mutable_copy_is_hash_checked_after_source_changes(self):
+        module_path = self.data / 'runs/ledger-module-failure.json'
+        old = b'{"reportStatus":"ledger_failed","asOfDate":"2026-11-14"}\n'
+        module_path.write_bytes(old)
+        first = module.export(self.ledger, self.data, self.output)
+        batch = Path(first['directory'])
+        row, = json.loads((batch / 'manifest.json').read_bytes())['files']
+        (batch / 'events' / row['path']).write_bytes(b'{}\n')
+        module_path.write_bytes(b'{"reportStatus":"ledger_failed","asOfDate":"2026-11-15"}\n')
+        with self.assertRaisesRegex(RuntimeError, 'previous_export_drift'):
+            module.export(self.ledger, self.data, self.output)
+
+    def test_inventory_does_not_retain_all_source_bytes(self):
+        total = 0
+        for index in range(16):
+            _, raw = self.record({'code': 'ledger_failed', 'index': index, 'detail': 'x' * 65536})
+            total += len(raw)
+        del raw
+        tracemalloc.start()
+        try:
+            inventory = module.collect(self.ledger, self.data)
+            retained, _ = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(len(inventory), 16)
+        self.assertLess(retained, total // 2, 'inventory must retain metadata rather than the history payload')
+
+    def test_persistent_prior_day_report_is_ready_after_reboot(self):
+        directory = self.ledger / 'daily'
+        directory.mkdir()
+        now = datetime.fromisoformat('2026-11-16T08:00:00+08:00')
+        self.assertFalse(module.daily_ready(self.ledger, now))
+        raw = b'{"schema":"imap.daily-blindspot/v1","asOfDate":"2026-11-15"}\n'
+        (directory / (module.sha(raw) + '.json')).write_bytes(raw)
+        self.assertTrue(module.daily_ready(self.ledger, now))
+        self.assertFalse(module.daily_ready(self.ledger, datetime.fromisoformat('2026-11-17T08:00:00+08:00')))
 
 
 if __name__ == '__main__':

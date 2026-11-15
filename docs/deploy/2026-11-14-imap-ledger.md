@@ -1,5 +1,96 @@
 # IMAP ledger 正式部署收據
 
+## 2026-11-16 01:32 Asia/Taipei：完整 review 已判讀，修正候選待最終重跑及第二輪審查
+
+正式帳本尚未安裝，首日報告尚未產生。本人不用重新核准部署，接著由 Assistant 外層檢查、提交修正並啟動第二輪；未收到本輪無 major 以上的結果前不 stage。
+
+### 已取得的外層讀回
+
+- `.tmp/ops11-review-round1.txt` 共 158 行，SHA256 `9d25ec5588705b9ede7797b48ea7c3735a3218b88fd03be404938af5a32bdcfe`，本 worker 已完整讀回 M1–M3、m1–m9。
+- t2d 已執行 `herdr-task reviewed`，第一輪已登錄在 `dafddc690ce825bc8c2475fbda91600638967a46`；不是把修正工作樹當成已複審。
+- `.tmp/ops11-check-receipts/20261115T165719Z-0db0d0d3/summary.json` SHA256 `883648c53b1e7e32660ebbf4772342f08f9c9e103e2ca5eef75f313541ba373e`。四步 exit 0，八份 stdout/stderr SHA 實際重算全符合：Node `v24.13.1`；unit verify 0.425 秒；ledger 53/53 過、fail/cancel/skip/todo 均 0、64.441 秒；專案檢查 PASS、21.625 秒，含當時的 export 8 與 control 6 項。
+- 上一筆外層通過對應控制清單 `081d145f…`；收到完整報告後又補了下列修正，所以它不是下方最新控制清單的整包通過證據。候選 runtime 沒變，原 ledger 53 項證據仍屬同一個 tar。
+
+### 完整 finding 處置（含低於必修門檻的保留理由）
+
+| finding | 本次處置 |
+| --- | --- |
+| M1 | 固定路徑 module failure 按內容 SHA 保存各版；舊匯出副本仍核 hash，不要求可變來源保留舊版。不可變來源消失仍拒收。 |
+| M2 | 非秘密 Environment 預設＋可選 EnvironmentFile＋wrapper fallback；唯讀檢查在檔案寫入前，合併值確認後才換 wrapper；回退先還原 wrapper／程式，再撤 drop-in、reload，最後移除 conf。 |
+| M3 | 已移除 OnBootSec 與本次開機必須跑過 daily 的限制。改驗持久保存、對應前一台北日期的內容定址 daily 報告；目前有 writer 就暫時拒收。保留 OnActiveSec=15min 以在 timer 啟用／開機後補一次，重試每十分鐘至多五次。回退明確 stop ledger/export service 並 reset-failed，保留 writer／事件。 |
+| m1 | 必需安全／PATH／UMask／工作目錄／讀寫遮蔽路徑／publisher 可選設定／timer／重試上限／export MemoryMax 均不符就 STOP；選擇性 CPU/Memory 統計可空白。 |
+| m2 | **部分改善、保留嚴格防覆寫。**先停有本任務檔案／安裝意圖可核的 ledger/export units，再檢查 foreign helper/allowlist/wrapper/current。仍不在未知 JC-51 修改上自動拆腳本或移除 SHA；若漂移就保留現場、回報協調，不宣稱完整回退。這是 brief「不覆寫其他工作」的保留邊界，測試證明自己服務先停、foreign helper bytes 不變。 |
+| m3 | 兩輪 inventory 改留 path/hash/size/檔案版本，不留整份歷史 bytes；只在逐筆驗證／新增複製時讀 bytes，清掉秘密掃描 closure 的大字串引用。另加 export MemoryMax=1G 並要求原生合併值等於 1073741824。**仍保留全歷史 SHA／秘密複核的線性 CPU/IO**，因為直接跳過舊副本會失去本次要求的篡改檢查；不是宣稱整個匯出成本固定。 |
+| m4 | 失敗只清本次成功建立、尚未公開的 pending，來源／已完成批次不刪；finally 釋放 flock。程序被強制殺掉的殘留不冒稱已清。 |
+| m5 | native verify_manifest 在 incoming 暫存樹上執行，通過才公開 releases 目錄。原生 helper 先驗唯一插入點、API 與 __name__ 入口形狀，不符停。 |
+| m6 | check.py 已加跑 export/control 邊界測試，包含舊批次＋可變來源、舊副本篡改、回退失敗窗口及後續讀回。 |
+| m7 | manual acceptance 改 systemctl start --no-block，透過回復點的 root0600 daily-attempt.json 記錄階段；重複同一 daily 命令只前進／讀回該次嘗試。執行中／auto-restart／尚未觀察到新執行都回 NATIVE_SERVICE_PENDING，真正結束失敗才 STOP；不用客戶端 180 秒代替原生服務結果。不接管 stale writer。 |
+| m8 | InaccessiblePaths 加 -，不存在時不因 namespace 建立失敗，存在時仍遮蔽；stage 只 stat 回報秘密 env 路徑存在與否，不讀其內容。 |
+| m9 | **保留 broad 詞樣式，不在 OPS-11 單獨放寬或跳過事件。**P4 intake-contracts 的 assertNonSecret 同樣拒 token/credential/.env 等核心字詞，O1 單改仍無法完成 P4 收件；跳過則破壞完整增量事件集。已用目前規則掃 pinned judgement/approvals/rubric/config/measurement 十檔，全部 PASS，只輸出 metadata；這不是實際 snapshot 全面證明。首批如拒收，按交接停下回報 P4，不修改原事件或宣稱備份成功。 |
+
+P4 核對來源 `ledger/intake-contracts.mjs`（相對 industry-map）當時 SHA256 `ced6e991d9d19880717db296b0ebf1ef310ddcd28b5458c9af7401ad520de276`。只讀，未改 P4 repository。
+
+### 最新本機檢查與凍結
+
+`.tmp/ops11-round1-final-verification/`：export 10 項、control 11 項全部過；AST、bash -n、四個 unit＋ledger drop-in 的隔離 systemd-analyze verify 通過。控制測試使用合成 systemd/Node，不是正式服務 proof；記憶體案例使用 16 個各約 64 KiB 的合成事件，只證明 inventory 不保留完整 payload，不外推正式一年用量。最初失敗的記憶體測試輸出仍留在 `.tmp/ops11-round1-final-tests/`，未刪除。
+
+控制清單新 SHA256 **`d616ad1f310c87d497aba22e62acdb83a05fd27746fa9797289961614912b11f`**（18 檔）；`program.tar` 仍為 **`51baaa55fb782ca3d5e53fbef35a671fe6fa9c1e26a0794a7c39a8ac38255bb0`**，manifest 仍為 `b3e8838425542c544a6f36751aa37ef8f57d7d5feb295c4c876b28c0f61df677`。所有早稿 expected-control-sha 均已失效；下方部署命令參數已更新，但仍未允許跳過第二輪。
+
+Stage 新增唯讀版本／前提讀回：原生 node --version（>=22）、systemd 版本、counter 檔 regular/SHA、秘密 env 路徑存在性、磁碟保留空間；均在任何候選／root control 寫入前。版本命令不是正式 build/test，不執行行情。若任一 counter 或 native helper 形狀不符就停止，不自行修正式環境。
+
+最新 full outer-checks 尚待重跑；先依下列原入口執行四步並讀回，再只提交本任務 `imap-ledger/`、`scripts/check.py` 與此收據，啟動 fresh 第二輪 reviewer。cwd 是本 task worktree：
+
+```sh
+python3 -B /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-11-task/imap-ledger/outer-checks.py
+```
+
+正式回復點仍是 `/opt/jcv-imap/backups/ops11-20261115T220854+0800-34a1de4e`。`daily` 現在可能需要重複同一命令逐次讀回；NATIVE_SERVICE_PENDING 不是成功也不是失敗，只有 DAILY_AND_EXPORT_EXECUTED 才完成首次驗收。外層等待原生 job 時保持 working，不要求本人決策。
+
+第二輪是目前設定的最後一輪；正式部署後必須再提交實際收據，該新提交仍需 fresh review 紀錄。依 brief，只有 Assistant 可增補輪次，不能把尚未發生的正式證據冒記在本輪上；到時未有輪次就停在交件前，不能 ready。
+
+## 2026-11-15 23:21 Asia/Taipei：第一輪三個 major 與已轉述 minor 已修，待完整報告及外層重跑
+
+正式帳本尚未安裝，首日報告尚未產生；本次只有開發機原始碼及隔離檢查變更。本人不用重新核准部署，需由 Assistant 外層代存完整審查報告、記錄本輪 review 及重跑專案檢查；未通過第二輪前不 stage。
+
+### 第一輪審查來源與讀回界線
+
+Assistant（t2d）回報：Claude reviewer `t198`（name `ops-11-review`）對 commit `dafddc690ce825bc8c2475fbda91600638967a46` 的第一輪審查完成，0 blocker、3 major、9 minor。本 worker 嘗試 `hc read t198 --lines 400`，沙箱內 exit 5：`cannot open core lock: Read-only file system (os error 30)`，沒有取得完整報告。額外讀取等待已終止，不把它當作讀回成功；目前只以 t2d 原訊息轉述判讀 M1/M2/M3 及 m1/m4/m5/m6/m8。m2/m3/m7/m9 尚缺原文，不假造內容、不宣稱駁回或已處理。
+
+已請外層把原報告保存到 `.tmp/ops11-review-round1.txt`。本輪 `herdr-task reviewed --commit dafddc690ce825bc8c2475fbda91600638967a46` 仍需外層執行；尚未計為已登錄。未開第二輪，也未把本輪 major 說成已獨立複審通過。
+
+### 實際修正與本機讀回
+
+| finding（依 t2d 轉述） | 修正及本機驗證 |
+| --- | --- |
+| M1：固定路徑診斷被覆寫會永久卡匯出 | 只有 `runs/ledger-module-failure.json` 視為可變來源；歷次匯出仍核 manifest/copy SHA 並保留原 bytes，新版另追加。內容定址事件／不可變輔助來源消失仍 STOP。覆寫→再次匯出→來源移除的隔離檔案案例通過，舊批次遭竄改仍拒收。 |
+| M2：環境檔缺席／中途失敗可擋主流程 | publisher drop-in 提供非秘密 `Environment=` 預設值，`EnvironmentFile=-`；wrapper 自身也有 ledger root 預設，保留原主流程參數。啟用前先做全部資料路徑讀檢、裝 drop-in、verify/calendar、reload 並斷言，再切程式及最後換 wrapper。回退先核完所有備份與舊 runtime，停本次 timers、先還原舊 wrapper／程式，再撤控制檔；reload 後才移除設定。隔離案例證明缺 env 仍保留原 flags、後段資料路徑已存在時不先建立帳本、舊 runtime 壞時不先改控制檔、移除設定前 wrapper 已還原。 |
+| M3：開機立即觸發且無限重試 | export timer 改 `OnActiveSec=15min`，不依 VM 長 uptime 立即觸發；保留 00:15 與 Persistent。service 設 `StartLimitIntervalSec=10min`、`StartLimitBurst=5`、`RestartSec=60s`，一般錯誤 1/2 不重試；暫時忙碌 75 才在此上限內重試。實際 native 啟動次數仍待正式讀回，本機未啟動服務。 |
+| m1：必需 unit 合併值不符不能只記錄 | UMask／PATH／UID 名稱／安全隔離／工作目錄／可寫路徑／遮蔽路徑、publisher 預設／可選設定檔、有限重試及 timer enabled/active/next time 均須斷言。未知或空白的必要值 STOP；CPU/Memory 等選擇性統計仍可空白。負件測試通過。 |
+| m4：失敗殘留 pending | 只清本次尚未公開的 pending 暫存批次，成功 batch 與來源事件保留；清理失敗也會釋放 export flock。兩輪來源變動拒收後無 pending 的測試通過。 |
+| m5：native gate verify 前不發布 release 目錄 | 在本次 incoming 暫存樹上呼叫現場 helper 的 verify_manifest，通過後才搬到 releases；不核過就不建立正式候選目錄。尚待正式 stage 讀回。 |
+| m6：專案檢查缺匯出測試 | `scripts/check.py` 加跑 `test_export.py`、新 `test_control.py`；涵蓋可變來源、舊批次篡改及啟用／回退負件。 |
+| m8：不存在的遮蔽路徑 | ledger/export 的 InaccessiblePaths 都加忽略缺席前綴 `-`；路徑存在時仍遮蔽。開發機 systemd-analyze verify 通過。 |
+
+相同測試 bytes 的前後證據保存於 `.tmp/ops11-review1-repro-dafddc6/receipt.json`：從 Git blob 重建原 `dafddc6` 來源與原 assets，配合同一份新測試，匯出套件與四項控制案例原版均 exit 1，修正版均 exit 0。這是隔離故障注入；systemd／Node 使用替身，不是正式服務或實際 Node 主流程的 proof。原失敗輸出與較早測試材料均保留。
+
+本機最終 `python3 -B imap-ledger/test_export.py` 八項全過；`python3 -B imap-ledger/test_control.py` 六項全過；Python AST 通過。`.tmp/ops11-review1-after/` 留 stdout/stderr/SHA。四份 unit 與 ledger drop-in 複製到隔離目錄後實跑 `systemd-analyze verify` exit 0、stdout/stderr 均空，沒有 daemon-reload 或 start。
+
+### 凍結與下一個外層檢查
+
+正式候選 `program.tar` SHA 仍為 **`51baaa55fb782ca3d5e53fbef35a671fe6fa9c1e26a0794a7c39a8ac38255bb0`**；本次沒有改候選 runtime。控制清單已更新為 **`081d145fb9a722cc0019c4010a137d97c2e96590cc06d8a21f36ba31866114be`**，18 檔（新增 control 測試）；它取代所有較早 control SHA。`scripts/check.py` 另屬專案檢查，SHA `315d0963e70686186879c011b587f879231137d3dc0c056e2904250e9db7bb7d`，不當作正式部署 payload。
+
+有限規則秘密掃描在本次 20 個 source/docs/check 檔與候選 tar 的 1,386 個一般檔案命中 0；收據 `.tmp/ops11-review1-after/secret-scan.json`，不是 gitleaks/history scan。本節追加在掃描時間之後；正式 PR 前仍須對最終提交再掃描。
+
+外層先用 `hc read t198 --lines 400` 代存完整原文，再讀回未提供的四個 minor；沒有原文就不啟動第二輪或聲稱第一輪全部處理。接著可代跑以下開發機命令（不 SSH、不啟動服務）：
+
+cwd：`/home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-11-task`
+
+```sh
+python3 -B /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-11-task/imap-ledger/outer-checks.py
+```
+
+命令先核候選／QA／控制清單，依序跑 Node 版本、隔離 unit verify、原 ledger 53 項、專案檢查（含新增 14 項 Python 邊界案例）；任何一步非零就停止並留收據。本機只新增 `.tmp/ops11-check-receipts/<時間>-<唯一碼>/` 的 unit 副本／測試輸出／合成 tmp，並更新 Herdr 狀態。修正版完整專案檢查尚未由外層重跑，不把舊版 PASS 當成本版 PASS；目前不提交第二輪、不 stage、不 ready。
+
 ## 2026-11-15 22:39 Asia/Taipei：外層重跑全部通過，提交及第一輪獨立 review 待外層執行
 
 正式帳本尚未安裝，首日報告尚未產生；QA 補件後原檢查入口已全部通過。本人不需重新核准部署，下一步是外層提交本任務檔案並啟動第一輪唯讀 Claude review，收到 findings 後再決定是否可 stage。
@@ -126,15 +217,15 @@ python3 -B /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-11-ta
 回復點固定採用 `/opt/jcv-imap/backups/ops11-20261115T220854+0800-34a1de4e`，不再使用早稿 `<POINT>`。三個正式步驟分開執行、逐筆讀回；此刻都尚未執行：
 
 ```sh
-python3 -B imap-ledger/outer-operate.py stage --restore-point '/opt/jcv-imap/backups/ops11-20261115T220854+0800-34a1de4e' --expected-control-sha 3b9615d3e39b7da3b0af65b4b764e8d88f6736ae88b6fd10dc048c97cb44f32f
-python3 -B imap-ledger/outer-operate.py activate --restore-point '/opt/jcv-imap/backups/ops11-20261115T220854+0800-34a1de4e' --expected-control-sha 3b9615d3e39b7da3b0af65b4b764e8d88f6736ae88b6fd10dc048c97cb44f32f
-python3 -B imap-ledger/outer-operate.py daily --restore-point '/opt/jcv-imap/backups/ops11-20261115T220854+0800-34a1de4e' --expected-control-sha 3b9615d3e39b7da3b0af65b4b764e8d88f6736ae88b6fd10dc048c97cb44f32f
+python3 -B imap-ledger/outer-operate.py stage --restore-point '/opt/jcv-imap/backups/ops11-20261115T220854+0800-34a1de4e' --expected-control-sha d616ad1f310c87d497aba22e62acdb83a05fd27746fa9797289961614912b11f
+python3 -B imap-ledger/outer-operate.py activate --restore-point '/opt/jcv-imap/backups/ops11-20261115T220854+0800-34a1de4e' --expected-control-sha d616ad1f310c87d497aba22e62acdb83a05fd27746fa9797289961614912b11f
+python3 -B imap-ledger/outer-operate.py daily --restore-point '/opt/jcv-imap/backups/ops11-20261115T220854+0800-34a1de4e' --expected-control-sha d616ad1f310c87d497aba22e62acdb83a05fd27746fa9797289961614912b11f
 ```
 
 需要撤線時的實際命令：
 
 ```sh
-python3 -B imap-ledger/outer-operate.py rollback --restore-point '/opt/jcv-imap/backups/ops11-20261115T220854+0800-34a1de4e' --expected-control-sha 3b9615d3e39b7da3b0af65b4b764e8d88f6736ae88b6fd10dc048c97cb44f32f
+python3 -B imap-ledger/outer-operate.py rollback --restore-point '/opt/jcv-imap/backups/ops11-20261115T220854+0800-34a1de4e' --expected-control-sha d616ad1f310c87d497aba22e62acdb83a05fd27746fa9797289961614912b11f
 ```
 
 上述命令會寫入的正式控制檔／資料根、gate 範圍、排程保護、回退與保留事件規則，沿下方部署草稿。任何 JC-51／其他維運造成的 program 或控制檔 drift 都應停下，不能用此回復點覆寫較新工作。這份文件與 `imap-ledger/` 目前仍待外層 Git 提交；Node checks、Claude 同 head 獨立 review、正式安裝與驗收尚未完成，不 ready。

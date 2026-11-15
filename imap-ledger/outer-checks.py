@@ -43,14 +43,31 @@ def main():
         tested = qa.parents[3] / row['path']
         if hashlib.sha256(source.read_bytes()).hexdigest() != row['sha256'] or hashlib.sha256(tested.read_bytes()).hexdigest() != row['sha256']:
             raise RuntimeError('QA/runtime bytes drift')
+    control_raw = (task / '.tmp/ops11-control-manifest.json').read_bytes()
+    for row in json.loads(control_raw)['files']:
+        path = task / row['path']
+        if path.is_symlink() or not path.resolve().is_relative_to(task / 'imap-ledger') or hashlib.sha256(path.read_bytes()).hexdigest() != row['sha256']:
+            raise RuntimeError('control source/manifest drift')
+    unit_directory = directory / 'units'
+    unit_directory.mkdir(mode=0o700)
+    unit_paths = []
+    for source, name in [('ledger.service', 'jcv-imap-ledger.service'), ('ledger.timer', 'jcv-imap-ledger.timer'),
+                         ('export.service', 'jcv-imap-ledger-export.service'), ('export.timer', 'jcv-imap-ledger-export.timer')]:
+        target = unit_directory / name
+        target.write_bytes((task / 'imap-ledger/assets' / source).read_bytes())
+        unit_paths.append(str(target))
+    dropin = unit_directory / 'jcv-imap-ledger.service.d/20-ops11.conf'
+    dropin.parent.mkdir()
+    dropin.write_bytes((task / 'imap-ledger/assets/ledger-hardening.conf').read_bytes())
     try:
         subprocess.run(['/home/chenkuichen/.local/bin/herdr-task', 'status', 'OPS-11', '--folder',
-                        '/home/chenkuichen/app/jcv-ops', '回復點已保存，執行離線驗收',
-                        '--done', '38', '--left', '18h'], timeout=10, check=True, capture_output=True)
+                        '/home/chenkuichen/app/jcv-ops', '審查修正已完成，執行離線驗收',
+                        '--done', '52', '--left', '15h'], timeout=10, check=True, capture_output=True)
     except (subprocess.SubprocessError, OSError):
         print('Herdr status update unavailable; check receipts are still retained', flush=True)
     commands = [
         ('node-version', ['node', '--version']),
+        ('unit-files', ['systemd-analyze', 'verify', *unit_paths]),
         ('ledger', ['node', '--test', '--test-isolation=none', *[str(qa / name) for name in
                     ['ledger.test.mjs', 'activation.test.mjs', 'projection.test.mjs']]]),
         ('ops-project', [sys.executable, '-B', 'scripts/check.py']),
@@ -85,6 +102,7 @@ def main():
             raise SystemExit(code)
     result = {'status': 'CHECK_COMMANDS_EXIT_ZERO_NEEDS_REPORT_READBACK', 'directory': str(directory),
               'candidateSha256': expected, 'commands': rows, 'productionChanged': False,
+              'controlManifestSha256': hashlib.sha256(control_raw).hexdigest(),
               'credentialPath': str(temporary / 'no-credential.env')}
     write_new(directory / 'summary.json', (json.dumps(result, ensure_ascii=False, indent=2) + '\n').encode())
     print(json.dumps(result, ensure_ascii=False, indent=2))

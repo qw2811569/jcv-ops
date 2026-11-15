@@ -36,6 +36,8 @@ def main():
                 continue
             counts[path.suffix] += 1
     print('Syntax PASS: ' + ', '.join(f'{key}={value}' for key, value in counts.items()), flush=True)
+    run([sys.executable, '-B', str(ROOT / 'imap-ledger/test_export.py')])
+    run([sys.executable, '-B', str(ROOT / 'imap-ledger/test_control.py')])
     run([sys.executable, '-B', str(ROOT / 'ci-control/test_ci_control.py')])
     run([sys.executable, '-B', str(ROOT / 'ci-control/test_public_lanes.py')])
     run([sys.executable, '-B', str(ROOT / 'scripts/test_drift_check.py')])

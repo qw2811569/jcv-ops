@@ -3,6 +3,7 @@ set -euo pipefail
 [[ "$(hostname -s)" == jcv-dev ]] || { echo '{"status":"STOP","reasonCode":"IMAP_WRONG_HOST"}'; exit 2; }
 cd /opt/jcv-imap/current
 export IMAP_DATA_ROOT=/var/lib/jcv-imap
+export IMAP_LEDGER_ROOT="${IMAP_LEDGER_ROOT:-/var/lib/jcv-imap/prediction-ledger}"
 export IMAP_FINMIND_ENV_FILE=/etc/jcv-imap.env
 export PLAYWRIGHT_BROWSERS_PATH=/opt/jcv-imap/browsers
 imap_node=/opt/jcv-imap/runtime/bin/node

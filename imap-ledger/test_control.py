@@ -1,0 +1,296 @@
+"""Offline lifecycle failure checks. Fake systemd/Node; no production execution."""
+import importlib.util
+from datetime import datetime, timedelta
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+HERE = Path(__file__).resolve().parent
+spec = importlib.util.spec_from_file_location('ops11_control', HERE / 'control.py')
+control = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(control)
+
+
+class WrapperBoundary(unittest.TestCase):
+    def test_live_without_loaded_ledger_environment_keeps_original_flags(self):
+        with tempfile.TemporaryDirectory(dir=HERE.parent / '.tmp') as directory:
+            home = Path(directory)
+            program = home / 'opt/current'
+            program.mkdir(parents=True)
+            (home / 'opt/runtime/bin').mkdir(parents=True)
+            (home / 'opt/bin').mkdir()
+            (home / 'opt/bin/site-permissions.py').write_text('# synthetic permissions helper\n')
+            (home / 'opt/active-judgment-id').write_text('2026-10-09-c-negval-period\n')
+            binary = home / 'opt/runtime/bin/node'
+            # This executable is Python, not Node; it records only synthetic argv.
+            binary.write_text('#!/usr/bin/python3\nimport json,sys\nfrom pathlib import Path\n'
+                              'Path(' + repr(str(home / 'argv.json')) + ').write_text(json.dumps(sys.argv[1:]))\n')
+            binary.chmod(0o700)
+            (home / 'bin').mkdir()
+            hostname = home / 'bin/hostname'
+            hostname.write_text('#!/bin/sh\nprintf "%s\\n" jcv-dev\n')
+            hostname.chmod(0o700)
+            script = (HERE / 'assets/wrapper').read_text().replace('/opt/jcv-imap', str(home / 'opt')).replace('/var/lib/jcv-imap', str(home / 'data'))
+            wrapper = home / 'wrapper'
+            wrapper.write_text(script)
+            environment = {**os.environ, 'PATH': str(home / 'bin') + ':/usr/bin:/bin'}
+            environment.pop('IMAP_LEDGER_ROOT', None)
+            result = subprocess.run(['bash', str(wrapper), 'live', '--synthetic-only'],
+                                    env=environment, capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 0, 'wrapper must survive an absent ledger EnvironmentFile/default')
+            argv = json.loads((home / 'argv.json').read_bytes())
+            self.assertIn('--scheduled', argv)
+            self.assertEqual(argv[argv.index('--root') + 1], str(home / 'data'))
+            self.assertEqual(argv[argv.index('--ledger-root') + 1], str(home / 'data/prediction-ledger'))
+            self.assertEqual(argv[argv.index('--judgment-bundle-id') + 1], '2026-10-09-c-negval-period')
+            self.assertEqual(argv[-1], '--synthetic-only')
+
+
+class LifecycleBoundary(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(dir=HERE.parent / '.tmp')
+        self.addCleanup(temporary.cleanup)
+        self.home = Path(temporary.name)
+        self.root = self.home / 'opt'
+        self.data = self.home / 'data'
+        self.site = self.home / 'site'
+        self.point = self.home / 'point'
+        for path in [self.root / 'bin', self.data / 'runs', self.site, self.point / 'program']:
+            path.mkdir(parents=True)
+        self.old = self.root / 'releases' / control.OLD
+        self.new = self.root / 'releases' / control.NEW
+        self.old.mkdir(parents=True)
+        self.new.mkdir()
+        (self.old / 'runtime.txt').write_bytes(b'old runtime\n')
+        manifest = {'files': [{'path': 'runtime.txt', 'sha256': control.sha(b'old runtime\n')}]}
+        raw = json.dumps(manifest).encode()
+        (self.old / 'bundle-manifest.json').write_bytes(raw)
+        (self.point / 'program/bundle-manifest.json').write_bytes(raw)
+        new_raw = b'{"files": []}\n'
+        (self.new / 'bundle-manifest.json').write_bytes(new_raw)
+        (self.root / 'current').symlink_to(self.new)
+        (self.site / 'current').symlink_to('releases/unchanged')
+        (self.site / 'status.json').write_bytes(b'{}\n')
+        self.originals = {
+            str(self.root / 'bin/imap-admin'): b'def bundle_path(name):\n return False\n',
+            str(self.root / 'approved-bundles.json'): (json.dumps({'schema': 'imap.approved-program/v1', 'bundleSha256': [control.OLD]}, indent=2) + '\n').encode(),
+            str(self.root / 'bin/run-production.sh'): b'original wrapper\n',
+        }
+        rows = []
+        for index, (name, content) in enumerate(self.originals.items()):
+            backup = 'backup-' + str(index)
+            (self.point / backup).write_bytes(content)
+            Path(name).write_bytes(content)
+            rows.append({'path': name, 'backup': backup, 'sha256': control.sha(content),
+                         'mode': 0o755, 'uid': os.getuid(), 'gid': os.getgid()})
+        approved = json.loads(self.originals[str(self.root / 'approved-bundles.json')])
+        approved['bundleSha256'].append(control.NEW)
+        (self.root / 'approved-bundles.json').write_text(json.dumps(approved, indent=2) + '\n')
+        (self.root / 'bin/run-production.sh').write_bytes(b'new wrapper\n')
+        self.config = self.home / 'etc/jcv-imap-ledger.conf'
+        self.config.parent.mkdir()
+        self.config.write_bytes(b'config\n')
+        self.files = {str(self.config): ('ledger.conf', 0o600)}
+        self.assets = {'wrapper': 'new wrapper\n', 'ledger.conf': 'config\n'}
+        (self.point / 'receipt.json').write_text(json.dumps({'previousBundleSha256': control.OLD,
+            'programCurrent': str(self.old), 'files': rows}))
+        self.addCleanup(patch.stopall)
+        for name, value in [('ROOT', self.root), ('DATA', self.data), ('SITE', self.site),
+                            ('FILES', self.files), ('ASSETS', self.assets), ('MANIFEST', control.sha(new_raw))]:
+            patch.object(control, name, value, create=True).start()
+        patch.object(control, 'show', lambda unit, field: 'not-found' if field == 'LoadState' else '0').start()
+        patch.object(control, 'run', lambda *args: '').start()
+        patch.object(control.os, 'chown', lambda *args: None).start()
+        self.root_owned = {self.config, self.point / 'daily-attempt.json'}
+        original_stat = Path.stat
+        def owned_stat(path, *args, **kwargs):
+            result = original_stat(path, *args, **kwargs)
+            if path in self.root_owned:
+                fields = list(result)
+                fields[4] = 0  # Model root-owned control metadata only in this fixture.
+                return os.stat_result(fields)
+            return result
+        patch.object(Path, 'stat', owned_stat).start()
+
+    def test_corrupt_restore_runtime_is_rejected_before_any_control_change(self):
+        (self.old / 'runtime.txt').write_bytes(b'corrupt\n')
+        before = {p: Path(p).read_bytes() for p in [*self.originals, str(self.config)]}
+        with self.assertRaisesRegex(RuntimeError, 'old_program_drift'):
+            control.rollback(self.point)
+        self.assertEqual({p: Path(p).read_bytes() for p in before}, before)
+        self.assertEqual((self.root / 'current').resolve(), self.new)
+
+    def test_withdrawal_restores_wrapper_before_removing_config(self):
+        unlink = Path.unlink
+        wrapper = self.root / 'bin/run-production.sh'
+        def checked(path, *args, **kwargs):
+            if path == self.config:
+                self.assertEqual(wrapper.read_bytes(), self.originals[str(wrapper)])
+            return unlink(path, *args, **kwargs)
+        with patch.object(Path, 'unlink', checked):
+            result = control.rollback(self.point)
+        self.assertEqual(result['status'], 'WITHDRAWN_EVENTS_RETAINED')
+        self.assertEqual((self.root / 'current').resolve(), self.old)
+
+    def prepare_activation(self):
+        (self.root / 'current').unlink()
+        (self.root / 'current').symlink_to(self.old)
+        (self.root / 'bin/run-production.sh').write_bytes(self.originals[str(self.root / 'bin/run-production.sh')])
+        self.config.unlink()
+        (self.point / 'staged.json').write_text(json.dumps({'candidate': control.NEW,
+            'helperSha256': control.sha((self.root / 'bin/imap-admin').read_bytes()),
+            'approvedSha256': control.sha((self.root / 'approved-bundles.json').read_bytes())}))
+        receipt_path = self.point / 'receipt.json'
+        receipt = json.loads(receipt_path.read_bytes())
+        receipt['files'].append({**receipt['files'][-1], 'path': '/opt/jcv-imap/bin/run-production.sh'})
+        receipt_path.write_text(json.dumps(receipt))
+
+    def test_activation_existing_later_data_path_is_rejected_before_mutation(self):
+        self.prepare_activation()
+        (self.data / 'runs/ledger-failures').mkdir()
+        class FixedDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2026, 11, 15, 23, 20, tzinfo=tz)
+        with patch.object(control, 'datetime', FixedDatetime), patch.object(control.pwd, 'getpwnam', return_value=SimpleNamespace(pw_uid=998, pw_gid=998)):
+            with self.assertRaisesRegex(RuntimeError, 'new_data_path_already_exists'):
+                control.activate(self.point)
+        self.assertFalse((self.data / 'prediction-ledger').exists())
+        self.assertFalse((self.point / 'activation-intent.json').exists())
+
+    def test_own_jobs_stop_before_foreign_control_drift_is_reported(self):
+        calls = []
+        for kind in ['timer', 'service']:
+            for prefix in ['jcv-imap-ledger', 'jcv-imap-ledger-export']:
+                unit = prefix + '.' + kind
+                path = self.config.parent / unit
+                path.write_text('synthetic owned unit\n')
+                self.root_owned.add(path)
+                self.files[str(path)] = (unit, 0o644)
+                self.assets[unit] = 'synthetic owned unit\n'
+        helper = self.root / 'bin/imap-admin'
+        helper.write_bytes(b'# concurrent owner change\n')
+        with patch.object(control, 'show', lambda unit, field: 'loaded' if field == 'LoadState' else '0'), patch.object(control, 'run', lambda *args: calls.append(args) or ''):
+            with self.assertRaisesRegex(RuntimeError, 'foreign_helper_do_not_overwrite'):
+                control.rollback(self.point)
+        for prefix in ['jcv-imap-ledger', 'jcv-imap-ledger-export']:
+            self.assertIn(('systemctl', 'disable', '--now', prefix + '.timer'), calls)
+            self.assertIn(('systemctl', 'stop', prefix + '.service'), calls)
+            self.assertIn(('systemctl', 'reset-failed', prefix + '.service'), calls)
+        self.assertEqual(helper.read_bytes(), b'# concurrent owner change\n')
+        self.assertEqual((self.root / 'current').resolve(), self.new)
+
+    def prepare_daily(self):
+        (self.data / 'state').mkdir()
+        for name in ['finmind-calls.json', 'finmind-quota.json']:
+            (self.data / 'state' / name).write_bytes(b'{}\n')
+        (self.data / 'prediction-ledger/daily').mkdir(parents=True)
+        default = {'ActiveState': 'inactive', 'SubState': 'dead', 'MainPID': '0', 'ControlPID': '0',
+                   'Job': '0', 'Result': 'success', 'ExecMainStatus': '0', 'ExecMainStartTimestampMonotonic': '10'}
+        self.native = {unit: dict(default) for unit in ['jcv-imap-ledger.service', 'jcv-imap-ledger-export.service']}
+        self.calls = []
+        patch.object(control, 'show', lambda unit, field: self.native[unit][field]).start()
+        patch.object(control, 'readback', lambda: {}).start()
+        patch.object(control, 'assert_units', lambda *args, **kwargs: None).start()
+        patch.object(control, 'run', lambda *args: self.calls.append(args) or 'synthetic-only').start()
+
+    def test_slow_native_jobs_are_polled_without_restarting_or_false_failure(self):
+        self.prepare_daily()
+        ledger = 'jcv-imap-ledger.service'
+        exporter = 'jcv-imap-ledger-export.service'
+        self.assertEqual(control.daily(self.point)['status'], 'NATIVE_SERVICE_PENDING')
+        self.native[ledger].update(ActiveState='activating', SubState='start', MainPID='42', ExecMainStartTimestampMonotonic='11')
+        self.assertEqual(control.daily(self.point)['status'], 'NATIVE_SERVICE_PENDING')
+        self.native[ledger].update(ActiveState='inactive', SubState='dead', MainPID='0')
+        started = datetime.fromisoformat(json.loads((self.point / 'daily-attempt.json').read_bytes())['startedAt'])
+        report = {'asOfDate': (started.date() - timedelta(days=1)).isoformat(), 'generatedAt': started.isoformat(),
+                  'reportStatus': 'interrupted', 'externalCalls': {'finmind': 0}}
+        raw = json.dumps(report).encode()
+        (self.data / 'prediction-ledger/daily' / (control.sha(raw) + '.json')).write_bytes(raw)
+        self.assertEqual(control.daily(self.point)['phase'], 'export')
+        self.assertEqual(control.daily(self.point)['status'], 'NATIVE_SERVICE_PENDING')
+        self.native[exporter].update(ActiveState='activating', SubState='auto-restart', ExecMainStatus='75')
+        self.assertEqual(control.daily(self.point)['status'], 'NATIVE_SERVICE_PENDING')
+        self.native[exporter].update(ActiveState='inactive', SubState='dead', ExecMainStatus='0', ExecMainStartTimestampMonotonic='12')
+        result = control.daily(self.point)
+        self.assertEqual(result['status'], 'DAILY_AND_EXPORT_EXECUTED')
+        self.assertEqual(result['counterHashesBefore'], result['counterHashesAfter'])
+        self.assertTrue(control.daily(self.point)['reusedAcceptanceReceipt'])
+        self.assertEqual([args for args in self.calls if args[0] == 'systemctl'],
+                         [('systemctl', 'start', '--no-block', ledger), ('systemctl', 'start', '--no-block', exporter)])
+
+    def test_previous_success_cannot_be_mistaken_for_new_execution(self):
+        self.prepare_daily()
+        control.daily(self.point)
+        self.assertEqual(control.daily(self.point)['status'], 'NATIVE_SERVICE_PENDING')
+        self.assertEqual(len(self.calls), 1)
+
+    def test_existing_timer_writer_is_observed_but_stale_marker_is_not_taken_over(self):
+        self.prepare_daily()
+        marker = self.data / 'prediction-ledger/.writer'
+        marker.mkdir()
+        self.native['jcv-imap-ledger.service'].update(ActiveState='activating', MainPID='42')
+        self.assertEqual(control.daily(self.point)['status'], 'NATIVE_SERVICE_PENDING')
+        self.assertEqual(self.calls, [])
+        self.native['jcv-imap-ledger.service'].update(ActiveState='inactive', MainPID='0')
+        with self.assertRaisesRegex(RuntimeError, 'stale_ledger_writer_no_takeover'):
+            control.daily(self.point)
+        self.assertTrue(marker.is_dir())
+
+    def test_native_failure_is_reported_without_starting_export(self):
+        self.prepare_daily()
+        control.daily(self.point)
+        self.native['jcv-imap-ledger.service'].update(ActiveState='failed', Result='exit-code', ExecMainStatus='1', ExecMainStartTimestampMonotonic='11')
+        with self.assertRaisesRegex(RuntimeError, 'native_service_failed'):
+            control.daily(self.point)
+        self.assertEqual(len(self.calls), 1)
+
+
+class MergedUnitBoundary(unittest.TestCase):
+    def readback(self):
+        units = {}
+        for name in ['jcv-imap-ledger.service', 'jcv-imap-ledger-export.service']:
+            daily = name == 'jcv-imap-ledger.service'
+            units[name] = {'LoadState': 'loaded', 'User': 'jcv-imap', 'Group': 'jcv-imap',
+                'PrivateNetwork': 'yes', 'ProtectSystem': 'strict', 'ProtectHome': 'yes',
+                'NoNewPrivileges': 'yes', 'UMask': '0077', 'WorkingDirectory': str(control.ROOT / 'current'),
+                'PATH': '/opt/jcv-imap/runtime/bin:/usr/bin:/bin' if daily else '/usr/bin:/bin',
+                'ReadWritePaths': (str(control.DATA / 'prediction-ledger') + ' ' + str(control.DATA / 'runs/ledger-failures')) if daily else str(control.DATA / 'ledger-exports'),
+                'InaccessiblePaths': '-/etc/jcv-imap.env -/etc/nginx', 'CPUUsageNSec': '', 'MemoryPeak': ''}
+        units['jcv-imap-ledger-export.service'].update(StartLimitIntervalUSec='10min', StartLimitBurst='5',
+                                                      Restart='on-failure', RestartUSec='1min', MemoryMax='1073741824')
+        units['jcv-imap.service'] = {'environmentDefaults': {'IMAP_LEDGER_ROOT': str(control.DATA / 'prediction-ledger')},
+                                    'EnvironmentFiles': '/etc/jcv-imap-ledger.conf (ignore_errors=yes)'}
+        for name in ['jcv-imap-ledger.timer', 'jcv-imap-ledger-export.timer']:
+            units[name] = {'ActiveState': 'active', 'UnitFileState': 'enabled',
+                           'NextElapseUSecRealtime': 'Mon 2026-11-16 00:05:00 CST'}
+        return units
+
+    def test_unknown_optional_metrics_do_not_hide_required_security_mismatch(self):
+        control.assert_units(self.readback(), timers_enabled=True)
+        for field, bad in [('UMask', ''), ('PATH', ''), ('PrivateNetwork', 'no'),
+                           ('ReadWritePaths', '/'), ('InaccessiblePaths', '')]:
+            with self.subTest(field=field):
+                values = self.readback()
+                values['jcv-imap-ledger.service'][field] = bad
+                with self.assertRaisesRegex(RuntimeError, 'merged_unit_mismatch'):
+                    control.assert_units(values, timers_enabled=True)
+
+    def test_unlimited_restarts_and_disabled_timer_are_rejected(self):
+        values = self.readback()
+        values['jcv-imap-ledger-export.service']['StartLimitIntervalUSec'] = '0'
+        with self.assertRaisesRegex(RuntimeError, 'export_retry_not_bounded'):
+            control.assert_units(values, timers_enabled=True)
+        values = self.readback()
+        values['jcv-imap-ledger-export.timer']['UnitFileState'] = 'disabled'
+        with self.assertRaisesRegex(RuntimeError, 'timer_not_enabled_or_scheduled'):
+            control.assert_units(values, timers_enabled=True)
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)
