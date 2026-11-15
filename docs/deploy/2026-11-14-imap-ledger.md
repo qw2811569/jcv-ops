@@ -1,5 +1,21 @@
 # IMAP ledger 正式部署收據
 
+## 2026-11-16 05:09 Asia/Taipei：第四輪三項 minor 已修，送第五輪前檢查
+
+第五輪提交前外層 fullcheck 已讀回：`.tmp/ops11-check-receipts/20261115T220044Z-6cc238b2/`，summary SHA256 `4934fec3e5d91bcc06648acd6f6569c67505b3bbdf3d7969e3b94b260c766b33`，控制清單 `009f67522a71a01a01d9f090374910fffef2e7ca92b5610b4beb358ba939f7cd`。五步 exit 0，十份輸出 SHA 符合；secret-policy 39種與P4 Node一致；ledger 53/53、零 fail/skip/cancel/todo，unit verify exit 0；專案 export13／control29 與其餘六組均 OK（共114項），`jcv-ops checks PASS`。這是開發機外層結果，不是正式服務驗收。
+
+正式帳本尚未安裝，首日報告尚未產生。本人不用新增核准；Assistant 明確要求stage先不動，修完交本人最終版。第四輪 `6231f72fa3dfb837c22d8d43c331356ce7c0e5b2` 已登錄0 blocker／0 major／3 minor，完整 `.tmp/ops11-review-round4.txt` SHA256 `9008578baecdd07eef6286da971e6870d95f378ee0706803009643d27d484557`。Assistant已加第五輪，只審6231f72之後這次差異；新工作樹不能沿用第四輪通過。
+
+- m1：JSON字串片段掃描補 `re.S`，對齊P4 `/gs`。新增「反斜線緊接真正換行，後接unicode escaped token／sk樣式」負件，確認不會發佈批次；外層秘密對照增加兩種字串各三種形式，從33增至39種。P4 e1f016b來源SHA及完整regex字串仍不變，Node對照待外層執行；不修改事件原bytes或跳過事件。
+- m2：site_state 的status.json改經data_bytes，僅允許固定DATA／SITE兩根，dirfd逐層O_NOFOLLOW、O_NONBLOCK與一般檔案檢查；主current仍只readlink。stage的counter也改由同等data_bytes直接開檔，再fstat確認一般檔案，移除is_file／is_symlink先查後讀的空隙。新增site與stage counter正常路徑、symlink／FIFO負件。尚未證明正式status.json型態；activate在寫控制檔之前先以安全讀取驗site，若現場是symlink／FIFO便停止，不會改型態或追讀。
+- m3：下方「後續部署命令的實際參數」四條4e21舊SHA均改為本版SHA；更早的 `<POINT>`／33498命令所在草稿明標歷史、禁止執行。下方歷史測試／清單值只屬當時，不代替本次檢查。
+
+本機 `.tmp/ops11-round4-fix-checks/receipt.json`：export13／control29，共42項通過，AST／bash-n通過；systemd／Node／UID為隔離假資料。`.tmp/ops11-round4-before-after/`：同一新測試對6231f72重現換行樣式被匯出、site FIFO卡住（3秒子程序逾時終止），修正版拒絕。counter-precheck-race.json另用原main內三段未改AST在假路徑重現「檢查後換連結仍被追讀」，新reader拒絕替換連結；沒有執行完整stage main或碰正式機。stage-counter before測試缺新helper的失敗本身不當作TOCTOU證明。
+
+控制清單 `.tmp/ops11-control-manifest.json` SHA256 **`009f67522a71a01a01d9f090374910fffef2e7ca92b5610b4beb358ba939f7cd`**，18檔。候選 `program.tar` 仍 **`51baaa55fb782ca3d5e53fbef35a671fe6fa9c1e26a0794a7c39a8ac38255bb0`**，manifest b3e88384…／1385項；P4 repo未改。第五輪整包檢查已在本節開頭列出，已匹配本版控制清單，不沿用前版整包結果。
+
+最新cwd仍本任務worktree；下方四條實際命令及 `.tmp/ops11-stage-handoff.md` 使用本版控制SHA。回復點仍 `/opt/jcv-imap/backups/ops11-20261115T220854+0800-34a1de4e`。本次僅開發機修正；正式stage／activate／daily／rollback、首日報告／du、全部真批次／P4 PR、下一次自然publisher與proof／ready都尚未完成。WAIT_WINDOW75、全部batch收件與不修G-DATA-03的邊界維持。
+
 ## 2026-11-16 03:05 Asia/Taipei：第三輪三項 minor 已修，送第四輪前檢查
 
 第四輪提交前外層 fullcheck 已讀回：`.tmp/ops11-check-receipts/20261115T190955Z-e4edb885/`，summary SHA256 `74573f5f39ea24117c58271f9fc10d2e4daa6e3809b0b8e652a2171582c1a6a4`，控制清單 `a5e446faf6bce81dec142ff043e6d5e0613c3a506a60b6d1e8848ddf752c23f7`。五步 exit 0，十份輸出 SHA 符合；secret-policy 33種與P4 Node一致；ledger 53/53、零 fail/skip/cancel/todo，unit verify exit 0；專案 export12／control27 與其餘六組均 OK（共111項），`jcv-ops checks PASS`。這是開發機外層結果，不是正式服務驗收。
@@ -267,20 +283,22 @@ python3 -B /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-11-ta
 回復點固定採用 `/opt/jcv-imap/backups/ops11-20261115T220854+0800-34a1de4e`，不再使用早稿 `<POINT>`。三個正式步驟分開執行、逐筆讀回；此刻都尚未執行：
 
 ```sh
-python3 -B imap-ledger/outer-operate.py stage --restore-point '/opt/jcv-imap/backups/ops11-20261115T220854+0800-34a1de4e' --expected-control-sha 4e21f4dd47dd761f6cbfee6621aa4838c87304c46a86bce4aec8f7ff0004c86e
-python3 -B imap-ledger/outer-operate.py activate --restore-point '/opt/jcv-imap/backups/ops11-20261115T220854+0800-34a1de4e' --expected-control-sha 4e21f4dd47dd761f6cbfee6621aa4838c87304c46a86bce4aec8f7ff0004c86e
-python3 -B imap-ledger/outer-operate.py daily --restore-point '/opt/jcv-imap/backups/ops11-20261115T220854+0800-34a1de4e' --expected-control-sha 4e21f4dd47dd761f6cbfee6621aa4838c87304c46a86bce4aec8f7ff0004c86e
+python3 -B imap-ledger/outer-operate.py stage --restore-point '/opt/jcv-imap/backups/ops11-20261115T220854+0800-34a1de4e' --expected-control-sha 009f67522a71a01a01d9f090374910fffef2e7ca92b5610b4beb358ba939f7cd
+python3 -B imap-ledger/outer-operate.py activate --restore-point '/opt/jcv-imap/backups/ops11-20261115T220854+0800-34a1de4e' --expected-control-sha 009f67522a71a01a01d9f090374910fffef2e7ca92b5610b4beb358ba939f7cd
+python3 -B imap-ledger/outer-operate.py daily --restore-point '/opt/jcv-imap/backups/ops11-20261115T220854+0800-34a1de4e' --expected-control-sha 009f67522a71a01a01d9f090374910fffef2e7ca92b5610b4beb358ba939f7cd
 ```
 
 需要撤線時的實際命令：
 
 ```sh
-python3 -B imap-ledger/outer-operate.py rollback --restore-point '/opt/jcv-imap/backups/ops11-20261115T220854+0800-34a1de4e' --expected-control-sha 4e21f4dd47dd761f6cbfee6621aa4838c87304c46a86bce4aec8f7ff0004c86e
+python3 -B imap-ledger/outer-operate.py rollback --restore-point '/opt/jcv-imap/backups/ops11-20261115T220854+0800-34a1de4e' --expected-control-sha 009f67522a71a01a01d9f090374910fffef2e7ca92b5610b4beb358ba939f7cd
 ```
 
 上述命令會寫入的正式控制檔／資料根、gate 範圍、排程保護、回退與保留事件規則，沿下方部署草稿。任何 JC-51／其他維運造成的 program 或控制檔 drift 都應停下，不能用此回復點覆寫較新工作。這份文件與 `imap-ledger/` 目前仍待外層 Git 提交；Node checks、Claude 同 head 獨立 review、正式安裝與驗收尚未完成，不 ready。
 
 ## 2026-11-15 18:30 Asia/Taipei：候選封包及外層操作草稿已產生，尚未部署
+
+**歷史草稿，禁止照抄：本節含 `<POINT>` 的四條命令與33498控制清單已失效，只保留當時設計與產物。實際執行請用上方「後續部署命令的實際參數」及最新受審清單；仍須逐步讀回。**
 
 本節是工作樹內實際產物與外層執行草稿。正式機仍未變更；本 worker 未執行 Node、SSH、Herdr status 或 Git 寫入。所有外層命令均先停止於一次操作的讀回，不串接自動部署。時間窗拒絕以 WAIT_WINDOW／exit75 另處理：watchdog_window 等下一分鐘重試相同動作（避讓分鐘內仍會等待），不撤線；window_expired 停止新的派送、保存現況與收據並通知 Assistant 安排後續安全窗口，不改截止或自行撤線。其他實際錯誤才依原規則保留收據；stage／activate 已動控制檔時執行下面的撤線命令。
 

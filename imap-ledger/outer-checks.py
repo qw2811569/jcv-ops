@@ -33,11 +33,15 @@ def prepare_policy_check(task, directory):
     spec = importlib.util.spec_from_file_location('ops11_policy_check', task / 'imap-ledger/export-events.py')
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    broken_line = '"a' + '\\' + '\n' + 'b" "'
     references = [(False, '說明sk-' + 'x' * 16), (False, '中文.env中文'),
                   (False, '授權Bearer synthetic'), (False, '備註ghp_' + 'x' * 16),
                   (False, '代碼AKIA' + 'A' * 16), (False, 'Bearer\u00a0synthetic'),
                   (False, 'Bearer\u202fsynthetic'), (False, '授權Bearer\u00a0synthetic'),
-                  (False, '授權Bearer\ufeffsynthetic'), (True, '備註每日事件完成'), (True, 'ledger_failed')]
+                  (False, '授權Bearer\ufeffsynthetic'),
+                  (False, broken_line + r'\u0074oken' + '"'),
+                  (False, broken_line + r'\u0073k-' + 'x' * 16 + '"'),
+                  (True, '備註每日事件完成'), (True, 'ledger_failed')]
     cases = []
     for index, (allowed, value) in enumerate(references):
         for form, raw in [('plain', json.dumps(value, ensure_ascii=False)),
@@ -112,7 +116,7 @@ def main():
     try:
         subprocess.run(['/home/chenkuichen/.local/bin/herdr-task', 'status', 'OPS-11', '--folder',
                         '/home/chenkuichen/app/jcv-ops', '審查修正已完成，執行離線驗收',
-                        '--done', '55', '--left', '13h'], timeout=10, check=True, capture_output=True)
+                        '--done', '55', '--left', '11h'], timeout=10, check=True, capture_output=True)
     except (subprocess.SubprocessError, OSError):
         print('Herdr status update unavailable; check receipts are still retained', flush=True)
     commands = [

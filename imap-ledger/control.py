@@ -82,7 +82,7 @@ def switch(target):
 
 
 def site_state():
-    return {'current': os.readlink(SITE / 'current'), 'statusSha256': sha((SITE / 'status.json').read_bytes())}
+    return {'current': os.readlink(SITE / 'current'), 'statusSha256': sha(data_bytes(SITE / 'status.json', root=SITE))}
 
 
 def counter_state():
@@ -121,11 +121,13 @@ def data_permissions(include_children=False):
     return rows
 
 
-def data_bytes(path):
+def data_bytes(path, *, root=None):
     # Traverse runtime-owned paths relative to a fixed dirfd, never through symlinks.
-    relative = path.relative_to(DATA)
+    root = DATA if root is None else root
+    require(root in {DATA, SITE}, 'data_root_invalid')
+    relative = path.relative_to(root)
     require(relative.parts and '..' not in relative.parts, 'data_path_invalid')
-    directory = os.open(DATA, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         for part in relative.parts[:-1]:
             child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)

@@ -444,6 +444,32 @@ class LifecycleBoundary(unittest.TestCase):
                 with self.assertRaises((OSError, RuntimeError)):
                     control.counter_state()
 
+    def test_site_reader_rejects_symlink_and_fifo(self):
+        self.assertEqual(control.site_state()['statusSha256'], control.sha(b'{}\n'))
+        path = self.site / 'status.json'
+        outside = self.home / 'synthetic-outside-site'
+        outside.write_bytes(b'{}\n')
+        for kind in ['symlink', 'fifo']:
+            with self.subTest(kind=kind):
+                path.unlink()
+                path.symlink_to(outside) if kind == 'symlink' else os.mkfifo(path)
+                with self.assertRaises((OSError, RuntimeError)):
+                    control.site_state()
+
+    def test_stage_counters_reject_symlink_and_fifo_without_precheck(self):
+        self.prepare_daily()
+        with patch.object(stage, 'DATA', self.data, create=True):
+            self.assertEqual(stage.counter_state(), control.counter_state())
+            path = self.data / 'state/finmind-calls.json'
+            outside = self.home / 'synthetic-outside-stage-counter'
+            outside.write_bytes(b'{}\n')
+            for kind in ['symlink', 'fifo']:
+                with self.subTest(kind=kind):
+                    path.unlink()
+                    path.symlink_to(outside) if kind == 'symlink' else os.mkfifo(path)
+                    with self.assertRaises((OSError, RuntimeError)):
+                        stage.counter_state()
+
     def test_daily_report_reader_rejects_symlink_and_fifo(self):
         self.prepare_daily()
         control.daily(self.point)

@@ -96,6 +96,15 @@ class ExportBoundary(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, '^secret_pattern$'):
                         module.assert_nonsecret(raw)
 
+    def test_escaped_marker_after_backslash_newline_cannot_be_exported(self):
+        prefix = '"a' + '\\' + '\n' + 'b" "'
+        for hidden in [r'\u0074oken', r'\u0073k-' + 'x' * 16]:
+            path, _ = self.record({'note': prefix + hidden + '"'})
+            with self.assertRaisesRegex(RuntimeError, '^secret_pattern$'):
+                module.export(self.ledger, self.data, self.output)
+            path.unlink()
+        self.assertEqual(list(self.output.glob('batch-*')), [])
+
     def test_writer_between_passes_cannot_publish_batch(self):
         self.record({'code': 'ledger_failed'})
         original = module.collect

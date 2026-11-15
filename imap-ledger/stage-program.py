@@ -23,6 +23,7 @@ MANIFEST = 'b3e8838425542c544a6f36751aa37ef8f57d7d5feb295c4c876b28c0f61df677'
 BASE = '7ac2b61667b36be241ae4e14e2e7503c12a8d74a496e106fbc8cb236a5365291'
 DOMAIN = 'lecture/新手投資講座/industry-map/'
 ROOT = Path('/opt/jcv-imap')
+DATA = Path('/var/lib/jcv-imap')
 
 
 class WindowWait(RuntimeError):
@@ -45,6 +46,28 @@ def sha(data):
 def require(value, reason):
     if not value:
         raise RuntimeError(reason)
+
+
+def data_bytes(path):
+    relative = path.relative_to(DATA)
+    require(relative.parts and '..' not in relative.parts, 'data_path_invalid')
+    directory = os.open(DATA, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for part in relative.parts[:-1]:
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        fd = os.open(relative.parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        with os.fdopen(fd, 'rb') as stream:
+            require(stat.S_ISREG(os.fstat(stream.fileno()).st_mode), 'data_file_not_regular')
+            return stream.read()
+    finally:
+        os.close(directory)
+
+
+def counter_state():
+    return {name: sha(data_bytes(DATA / 'state' / name))
+            for name in ['finmind-calls.json', 'finmind-quota.json']}
 
 
 def atomic(path, data, mode):
@@ -95,12 +118,7 @@ def main():
     require(re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+', node_version)
             and int(node_version[1:].split('.')[0]) >= 22, 'native_node_version')
     systemd_version = subprocess.check_output(['systemd-analyze', '--version'], text=True, timeout=15).splitlines()[0]
-    data_root = Path('/var/lib/jcv-imap')
-    counters = {}
-    for name in ['finmind-calls.json', 'finmind-quota.json']:
-        path = data_root / 'state' / name
-        require(path.is_file() and not path.is_symlink(), 'counter_file_missing_or_not_regular')
-        counters[name] = sha(path.read_bytes())
+    counters = counter_state()
     native = {'nodeVersion': node_version, 'systemdVersion': systemd_version,
               'finmindEnvironmentPathExists': Path('/etc/jcv-imap.env').exists(),
               'counterHashesBeforeStage': counters, 'freeBytes': shutil.disk_usage(ROOT).free}
