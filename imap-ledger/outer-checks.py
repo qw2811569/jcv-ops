@@ -62,7 +62,7 @@ def main():
     try:
         subprocess.run(['/home/chenkuichen/.local/bin/herdr-task', 'status', 'OPS-11', '--folder',
                         '/home/chenkuichen/app/jcv-ops', '審查修正已完成，執行離線驗收',
-                        '--done', '52', '--left', '15h'], timeout=10, check=True, capture_output=True)
+                        '--done', '55', '--left', '14h'], timeout=10, check=True, capture_output=True)
     except (subprocess.SubprocessError, OSError):
         print('Herdr status update unavailable; check receipts are still retained', flush=True)
     commands = [

@@ -1,5 +1,6 @@
 """Offline lifecycle failure checks. Fake systemd/Node; no production execution."""
 import importlib.util
+import grp
 from datetime import datetime, timedelta
 import json
 import os
@@ -14,6 +15,13 @@ HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location('ops11_control', HERE / 'control.py')
 control = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(control)
+DEPLOY_FILES = dict(control.FILES)
+
+
+class FixedDatetime(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return cls(2026, 11, 16, 2, 20, tzinfo=tz)
 
 
 class WrapperBoundary(unittest.TestCase):
@@ -108,14 +116,21 @@ class LifecycleBoundary(unittest.TestCase):
         patch.object(control.os, 'chown', lambda *args: None).start()
         self.root_owned = {self.config, self.point / 'daily-attempt.json'}
         original_stat = Path.stat
-        def owned_stat(path, *args, **kwargs):
-            result = original_stat(path, *args, **kwargs)
+        original_lstat = Path.lstat
+        def owned(meta, path):
+            fields = list(meta)
             if path in self.root_owned:
-                fields = list(result)
-                fields[4] = 0  # Model root-owned control metadata only in this fixture.
-                return os.stat_result(fields)
-            return result
+                fields[4] = 0
+            elif path.is_relative_to(self.data):
+                fields[4] = fields[5] = 998
+            return os.stat_result(fields)
+        def owned_stat(path, *args, **kwargs):
+            return owned(original_stat(path, *args, **kwargs), path)
         patch.object(Path, 'stat', owned_stat).start()
+        patch.object(Path, 'lstat', lambda path, *args, **kwargs: owned(original_lstat(path, *args, **kwargs), path)).start()
+        getpwuid, getgrgid = control.pwd.getpwuid, grp.getgrgid
+        patch.object(control.pwd, 'getpwuid', lambda uid: SimpleNamespace(pw_name='jcv-imap') if uid == 998 else getpwuid(uid)).start()
+        patch.object(grp, 'getgrgid', lambda gid: SimpleNamespace(gr_name='jcv-imap') if gid == 998 else getgrgid(gid)).start()
 
     def test_corrupt_restore_runtime_is_rejected_before_any_control_change(self):
         (self.old / 'runtime.txt').write_bytes(b'corrupt\n')
@@ -136,6 +151,15 @@ class LifecycleBoundary(unittest.TestCase):
             result = control.rollback(self.point)
         self.assertEqual(result['status'], 'WITHDRAWN_EVENTS_RETAINED')
         self.assertEqual((self.root / 'current').resolve(), self.old)
+
+    def test_foreign_wrapper_is_preserved_with_all_other_controls(self):
+        wrapper = self.root / 'bin/run-production.sh'
+        wrapper.write_bytes(b'# concurrent wrapper change\n')
+        before = {name: Path(name).read_bytes() for name in [*self.originals, str(self.config)]}
+        with self.assertRaisesRegex(RuntimeError, 'foreign_wrapper_do_not_overwrite'):
+            control.rollback(self.point)
+        self.assertEqual({name: Path(name).read_bytes() for name in before}, before)
+        self.assertEqual((self.root / 'current').resolve(), self.new)
 
     def prepare_activation(self):
         (self.root / 'current').unlink()
@@ -163,6 +187,44 @@ class LifecycleBoundary(unittest.TestCase):
         self.assertFalse((self.data / 'prediction-ledger').exists())
         self.assertFalse((self.point / 'activation-intent.json').exists())
 
+    def test_activation_success_keeps_verified_install_order(self):
+        self.prepare_activation()
+        self.files.clear()
+        self.assets.clear()
+        for name, (asset, mode) in DEPLOY_FILES.items():
+            path = self.root / name.removeprefix('/opt/jcv-imap/') if name.startswith('/opt/jcv-imap/') else self.home / name.lstrip('/')
+            self.files[str(path)] = (asset, mode)
+            self.root_owned.add(path)
+            source = HERE / ('export-events.py' if asset == 'export-events.py' else 'assets/' + asset)
+            self.assets[asset] = source.read_text()
+        self.assets['wrapper'] = (HERE / 'assets/wrapper').read_text()
+        native = MergedUnitBoundary.readback(self)
+        trace = []
+        original_atomic, original_switch, original_assert = control.atomic, control.switch, control.assert_units
+        def atomic(path, *args):
+            trace.append(('write', str(path)))
+            return original_atomic(path, *args)
+        def switch(target):
+            trace.append(('switch', target))
+            return original_switch(target)
+        def assertion(values, timers_enabled=False):
+            trace.append(('assert', timers_enabled))
+            return original_assert(values, timers_enabled)
+        with patch.object(control, 'datetime', FixedDatetime), patch.object(control.pwd, 'getpwnam', return_value=SimpleNamespace(pw_uid=998, pw_gid=998)), patch.object(control, 'readback', return_value=native), patch.object(control, 'run', side_effect=lambda *args: trace.append(args) or ''), patch.object(control, 'atomic', atomic), patch.object(control, 'switch', switch), patch.object(control, 'assert_units', assertion):
+            result = control.activate(self.point)
+        self.assertEqual(result['status'], 'INSTALLED_ACCEPTANCE_PENDING')
+        self.assertEqual((self.root / 'current').resolve(), self.new)
+        publisher = next(name for name, (asset, _) in self.files.items() if asset == 'publisher.conf')
+        verify = next(i for i, item in enumerate(trace) if item[:2] == ('systemd-analyze', 'verify'))
+        order = [trace.index(('write', publisher)), verify, trace.index(('systemctl', 'daemon-reload')),
+                 trace.index(('assert', False)), trace.index(('switch', str(self.new))),
+                 trace.index(('write', str(self.root / 'bin/run-production.sh'))),
+                 trace.index(('systemctl', 'enable', '--now', 'jcv-imap-ledger.timer', 'jcv-imap-ledger-export.timer')),
+                 trace.index(('assert', True))]
+        self.assertEqual(order, sorted(order))
+        self.assertEqual([row['mode'] for row in result['dataPermissions']], ['0700'] * 3)
+        self.assertFalse(any(item[:2] == ('systemctl', 'start') for item in trace))
+
     def test_own_jobs_stop_before_foreign_control_drift_is_reported(self):
         calls = []
         for kind in ['timer', 'service']:
@@ -186,12 +248,16 @@ class LifecycleBoundary(unittest.TestCase):
         self.assertEqual((self.root / 'current').resolve(), self.new)
 
     def prepare_daily(self):
+        patch.object(control, 'datetime', FixedDatetime).start()
         (self.data / 'state').mkdir()
         for name in ['finmind-calls.json', 'finmind-quota.json']:
             (self.data / 'state' / name).write_bytes(b'{}\n')
-        (self.data / 'prediction-ledger/daily').mkdir(parents=True)
+        (self.data / 'prediction-ledger').mkdir(mode=0o700)
+        (self.data / 'prediction-ledger/daily').mkdir(mode=0o750)
+        (self.data / 'runs/ledger-failures').mkdir(mode=0o700)
+        (self.data / 'ledger-exports').mkdir(mode=0o700)
         default = {'ActiveState': 'inactive', 'SubState': 'dead', 'MainPID': '0', 'ControlPID': '0',
-                   'Job': '0', 'Result': 'success', 'ExecMainStatus': '0', 'ExecMainStartTimestampMonotonic': '10'}
+                   'Job': '0', 'Result': 'success', 'ExecMainStatus': '0', 'ExecMainStartTimestampMonotonic': '10', 'InvocationID': '1' * 32}
         self.native = {unit: dict(default) for unit in ['jcv-imap-ledger.service', 'jcv-imap-ledger-export.service']}
         self.calls = []
         patch.object(control, 'show', lambda unit, field: self.native[unit][field]).start()
@@ -199,30 +265,149 @@ class LifecycleBoundary(unittest.TestCase):
         patch.object(control, 'assert_units', lambda *args, **kwargs: None).start()
         patch.object(control, 'run', lambda *args: self.calls.append(args) or 'synthetic-only').start()
 
+    def export_phase(self, requested=True):
+        now = FixedDatetime.now(control.ZoneInfo('Asia/Taipei'))
+        state = {'schema': 'imap.ops11-acceptance/v2', 'phase': 'export', 'requested': requested,
+                 'startedAt': now.isoformat(), 'requestedAt': now.isoformat(), 'before': control.counter_state(),
+                 'priorStart': '9000', 'priorInvocation': '1' * 32, 'reportPath': 'synthetic-report', 'report': {}}
+        path = self.point / 'daily-attempt.json'
+        path.write_text(json.dumps(state))
+        path.chmod(0o600)
+        return state
+
+    def batch(self, at):
+        directory = self.data / 'ledger-exports/batch-synthetic'
+        directory.mkdir(mode=0o700)
+        (directory / 'events').mkdir(mode=0o700)
+        raw = json.dumps({'schema': 'imap.ledger-export/v1', 'date': at[:10], 'files': []}).encode()
+        (directory / 'manifest.json').write_bytes(raw)
+        receipt = {'at': at, 'manifestSha256': control.sha(raw), 'eventCount': 0, 'bytes': 0,
+                   'invocationID': self.native['jcv-imap-ledger-export.service']['InvocationID'],
+                   'sourceStable': True, 'backupSuccessful': False, 'externalCalls': 0,
+                   'status': 'EXPORTED_PENDING_P4_GITHUB_READBACK'}
+        (directory / 'receipt.json').write_text(json.dumps(receipt))
+        for path in [directory / 'manifest.json', directory / 'receipt.json']:
+            path.chmod(0o600)
+        return directory
+
     def test_slow_native_jobs_are_polled_without_restarting_or_false_failure(self):
         self.prepare_daily()
         ledger = 'jcv-imap-ledger.service'
         exporter = 'jcv-imap-ledger-export.service'
         self.assertEqual(control.daily(self.point)['status'], 'NATIVE_SERVICE_PENDING')
-        self.native[ledger].update(ActiveState='activating', SubState='start', MainPID='42', ExecMainStartTimestampMonotonic='11')
+        self.native[ledger].update(ActiveState='activating', SubState='start', MainPID='42', ExecMainStartTimestampMonotonic='11', InvocationID='2' * 32)
         self.assertEqual(control.daily(self.point)['status'], 'NATIVE_SERVICE_PENDING')
         self.native[ledger].update(ActiveState='inactive', SubState='dead', MainPID='0')
         started = datetime.fromisoformat(json.loads((self.point / 'daily-attempt.json').read_bytes())['startedAt'])
         report = {'asOfDate': (started.date() - timedelta(days=1)).isoformat(), 'generatedAt': started.isoformat(),
                   'reportStatus': 'interrupted', 'externalCalls': {'finmind': 0}}
         raw = json.dumps(report).encode()
-        (self.data / 'prediction-ledger/daily' / (control.sha(raw) + '.json')).write_bytes(raw)
+        path = self.data / 'prediction-ledger/daily' / (control.sha(raw) + '.json')
+        path.write_bytes(raw)
+        path.chmod(0o600)
         self.assertEqual(control.daily(self.point)['phase'], 'export')
         self.assertEqual(control.daily(self.point)['status'], 'NATIVE_SERVICE_PENDING')
         self.native[exporter].update(ActiveState='activating', SubState='auto-restart', ExecMainStatus='75')
         self.assertEqual(control.daily(self.point)['status'], 'NATIVE_SERVICE_PENDING')
-        self.native[exporter].update(ActiveState='inactive', SubState='dead', ExecMainStatus='0', ExecMainStartTimestampMonotonic='12')
+        self.native[exporter].update(ActiveState='inactive', SubState='dead', ExecMainStatus='0', ExecMainStartTimestampMonotonic='12', InvocationID='3' * 32)
+        requested = json.loads((self.point / 'daily-attempt.json').read_bytes())['requestedAt']
+        batch = self.batch(requested)
         result = control.daily(self.point)
         self.assertEqual(result['status'], 'DAILY_AND_EXPORT_EXECUTED')
         self.assertEqual(result['counterHashesBefore'], result['counterHashesAfter'])
         self.assertTrue(control.daily(self.point)['reusedAcceptanceReceipt'])
+        self.assertEqual(result['exportBatch']['directory'], str(batch))
+        self.assertEqual(result['exportBatch']['eventCount'], 0)
+        self.assertTrue(any(row['mode'] == '0750' for row in result['dataPermissions']))
         self.assertEqual([args for args in self.calls if args[0] == 'systemctl'],
-                         [('systemctl', 'start', '--no-block', ledger), ('systemctl', 'start', '--no-block', exporter)])
+                         [('systemctl', 'start', '--no-block', ledger), ('systemctl', 'reset-failed', exporter), ('systemctl', 'start', '--no-block', exporter)])
+
+    def test_reboot_cannot_turn_unobserved_export_into_success(self):
+        self.prepare_daily()
+        self.export_phase()
+        self.native['jcv-imap-ledger-export.service'].update(ExecMainStartTimestampMonotonic='0', InvocationID='')
+        self.assertEqual(control.daily(self.point)['status'], 'NATIVE_SERVICE_PENDING')
+
+    def test_new_export_execution_without_new_batch_is_rejected(self):
+        self.prepare_daily()
+        self.export_phase()
+        self.native['jcv-imap-ledger-export.service'].update(ExecMainStartTimestampMonotonic='12', InvocationID='2' * 32)
+        with self.assertRaisesRegex(RuntimeError, 'new_export_batch_missing'):
+            control.daily(self.point)
+
+    def test_old_or_other_invocation_batch_cannot_prove_export(self):
+        self.prepare_daily()
+        state = self.export_phase()
+        self.batch(state['requestedAt'])  # Still belongs to the old invocation.
+        self.native['jcv-imap-ledger-export.service'].update(ExecMainStartTimestampMonotonic='12', InvocationID='2' * 32)
+        with self.assertRaisesRegex(RuntimeError, 'new_export_batch_missing'):
+            control.daily(self.point)
+
+    def test_new_batch_event_bytes_and_hashes_are_read_back(self):
+        self.prepare_daily()
+        state = self.export_phase()
+        self.native['jcv-imap-ledger-export.service'].update(ExecMainStartTimestampMonotonic='12', InvocationID='2' * 32)
+        directory = self.batch(state['requestedAt'])
+        raw = b'{"schema":"synthetic-failure","code":"ledger_failed"}\n'
+        event = directory / 'events/failure' / (control.sha(raw) + '.json')
+        event.parent.mkdir(mode=0o700)
+        event.write_bytes(raw)
+        event.chmod(0o600)
+        manifest = {'schema': 'imap.ledger-export/v1', 'date': state['requestedAt'][:10],
+                    'files': [{'path': 'failure/' + event.name, 'sha256': control.sha(raw), 'bytes': len(raw)}]}
+        manifest_raw = json.dumps(manifest).encode()
+        (directory / 'manifest.json').write_bytes(manifest_raw)
+        receipt = json.loads((directory / 'receipt.json').read_bytes())
+        receipt.update(manifestSha256=control.sha(manifest_raw), eventCount=1, bytes=len(raw))
+        (directory / 'receipt.json').write_text(json.dumps(receipt))
+        result = control.daily(self.point)
+        self.assertEqual(result['exportBatch']['eventCount'], 1)
+        self.assertEqual(result['exportBatch']['manifestSha256'], control.sha(manifest_raw))
+        self.export_phase()
+        event.write_bytes(b'changed\n')
+        with self.assertRaisesRegex(RuntimeError, 'export_event_readback_mismatch'):
+            control.daily(self.point)
+
+    def test_permission_readback_accepts_publisher_0750_and_rejects_group_readable_event(self):
+        self.prepare_daily()
+        path = self.data / 'prediction-ledger/daily' / ('a' * 64 + '.json')
+        path.write_bytes(b'{}\n')
+        path.chmod(0o600)
+        rows = control.data_permissions(include_children=True)
+        self.assertTrue(any(row['mode'] == '0750' for row in rows))
+        path.chmod(0o640)
+        with self.assertRaisesRegex(RuntimeError, 'data_permission_mismatch'):
+            control.data_permissions(include_children=True)
+
+    def test_artifact_reader_never_follows_runtime_owned_directory_symlink(self):
+        self.prepare_daily()
+        outside = self.home / 'outside'
+        outside.mkdir()
+        (outside / 'receipt.json').write_bytes(b'{}\n')
+        link = self.data / 'ledger-exports/batch-link'
+        link.symlink_to(outside, target_is_directory=True)
+        with self.assertRaises(OSError):
+            control.data_bytes(link / 'receipt.json')
+
+    def test_export_resets_start_limit_before_dispatch(self):
+        self.prepare_daily()
+        self.export_phase(requested=False)
+        self.native['jcv-imap-ledger-export.service'].update(ActiveState='failed', Result='start-limit-hit', ExecMainStatus='75')
+        self.assertEqual(control.daily(self.point)['status'], 'NATIVE_SERVICE_PENDING')
+        self.assertEqual(self.calls, [('systemctl', 'reset-failed', 'jcv-imap-ledger-export.service'),
+                                     ('systemctl', 'start', '--no-block', 'jcv-imap-ledger-export.service')])
+
+    def test_daily_rejects_deadline_and_watchdog_windows_before_dispatch(self):
+        self.prepare_daily()
+        for hour, minute, reason in [(15, 0, 'window_expired'), (2, 4, 'watchdog_window'), (2, 35, 'watchdog_window')]:
+            class Clock(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return cls(2026, 11, 16, hour, minute, tzinfo=tz)
+            with self.subTest(hour=hour, minute=minute), patch.object(control, 'datetime', Clock):
+                with self.assertRaisesRegex(RuntimeError, reason):
+                    control.daily(self.point)
+        self.assertEqual(self.calls, [])
 
     def test_previous_success_cannot_be_mistaken_for_new_execution(self):
         self.prepare_daily()
@@ -245,7 +430,7 @@ class LifecycleBoundary(unittest.TestCase):
     def test_native_failure_is_reported_without_starting_export(self):
         self.prepare_daily()
         control.daily(self.point)
-        self.native['jcv-imap-ledger.service'].update(ActiveState='failed', Result='exit-code', ExecMainStatus='1', ExecMainStartTimestampMonotonic='11')
+        self.native['jcv-imap-ledger.service'].update(ActiveState='failed', Result='exit-code', ExecMainStatus='1', ExecMainStartTimestampMonotonic='11', InvocationID='2' * 32)
         with self.assertRaisesRegex(RuntimeError, 'native_service_failed'):
             control.daily(self.point)
         self.assertEqual(len(self.calls), 1)

@@ -75,6 +75,15 @@ class ExportBoundary(unittest.TestCase):
             module.export(self.ledger, self.data, self.output)
         self.assertEqual(list(self.output.glob('batch-*')), [])
 
+    def test_full_p4_path_policy_rejects_plain_and_encoded_references(self):
+        for reference in ['/synthetic/.ssh/id_rsa', '/synthetic/.aws/config',
+                          '/synthetic/.config/gcloud/config', '/synthetic/signing.pem',
+                          r'C:\synthetic\.ssh\id_rsa', '%2Fsynthetic%2F.ssh%2Fid_rsa']:
+            with self.subTest(reference=reference):
+                raw = json.dumps({'reference': reference}).encode()
+                with self.assertRaisesRegex(RuntimeError, '^secret_pattern$'):
+                    module.assert_nonsecret(raw)
+
     def test_writer_between_passes_cannot_publish_batch(self):
         self.record({'code': 'ledger_failed'})
         original = module.collect

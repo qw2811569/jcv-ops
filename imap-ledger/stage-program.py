@@ -154,7 +154,9 @@ def main():
     approved_bytes = (json.dumps(approved, ensure_ascii=False, indent=2) + '\n').encode()
     # All validations above happen before any change to the root controls.
     candidate = ROOT / 'releases' / CANDIDATE
-    require(not candidate.exists(), 'candidate_exists_inspect_before_reusing')
+    accepted = ROOT / 'accepted' / CANDIDATE
+    require(not candidate.exists() and not candidate.is_symlink(), 'candidate_exists_inspect_before_reusing')
+    require(not accepted.exists() and not accepted.is_symlink(), 'accepted_exists_inspect_receipt')
     stage = Path(tempfile.mkdtemp(prefix='ops11-', dir=ROOT / 'incoming'))
     try:
         for name, contents in files.items():
@@ -175,7 +177,6 @@ def main():
     finally:
         if stage.exists():
             shutil.rmtree(stage)
-    accepted = ROOT / 'accepted' / CANDIDATE
     accepted.mkdir(mode=0o700, exist_ok=False)
     (accepted / 'bundle.tar').write_bytes(data)
     (accepted / 'bundle.tar').chmod(0o600)

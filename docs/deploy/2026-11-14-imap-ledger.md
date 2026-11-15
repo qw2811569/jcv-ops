@@ -1,5 +1,36 @@
 # IMAP ledger 正式部署收據
 
+## 2026-11-16 02:34 Asia/Taipei：第二輪八項 minor 已依 Assistant 決定修正，送第三輪前檢查
+
+第三輪提交前外層 fullcheck 已讀回：`.tmp/ops11-check-receipts/20261115T184752Z-6baecfcd/`，summary SHA256 `ebafdf9f921664ea3fbab1002777c1ad435243b0606e6f569fcf1c06e9db8124`，控制清單 `4e21f4dd47dd761f6cbfee6621aa4838c87304c46a86bce4aec8f7ff0004c86e`。四步 exit 0，八份輸出 SHA 符合；ledger 53/53、零 fail/skip/cancel/todo，unit verify exit 0；專案 export11／control21 與其餘六組均 OK（共104項），`jcv-ops checks PASS`。這是開發機外層結果，不是正式服務驗收。
+
+正式帳本尚未安裝，首日報告尚未產生。本人不用新增部署核准，接著由 Assistant 外層檢查、提交並啟動第三輪；未讀到本輪結果前不連正式機。
+
+### 第二輪與治理讀回
+
+完整 `.tmp/ops11-review-round2.txt` 已讀，SHA256 `80c58d6e3640fec486ef75b927a6bc9244fa417909f5c43dec5100efd81b4002`。Claude `t1b4` 審 `30dc08c764df9fb3bf4e7f3988ca1244ec11e981`，0 blocker／0 major，確認 M1–M3 已修。八項 minor 原屬不擋 stage，Assistant 另明確要求正式部署前全修；本 worker 依此實作。t2d 已結束 reviewer 並在該 commit 登錄第二輪；Assistant 已用 review-more 增為總共三輪。沒有把新工作樹算作已審。
+
+### 八項實作與讀回
+
+| 項目 | 本次結果 |
+| --- | --- |
+| 1：防重開機誤報匯出成功 | 以非空、非零且不同於原值的 InvocationID 證明新執行；單調時間只作記錄，不再作完成判斷。export receipt 另存 systemd 的 INVOCATION_ID。成功結果必須讀到不早於本次請求且 invocationID 相同的新 batch，核 manifest SHA、eventCount、bytes 及每個事件 copy 的 SHA／大小，再回傳 directory／manifestSha256／eventCount／invocationID。空批次也核對。舊批次／其他 invocation／新執行但沒有新產物都不能冒稱成功。 |
+| 2：清除舊 start-limit | manual daily 派送 export 前先 systemctl reset-failed，再重讀狀態及派送。原計畫的自動重試上限仍保留。 |
+| 3：daily 時間窗 | stage 原有保護不變；activate/daily 共用 window_now：11/16 台北 15:00 截止，:04–:06、:34–:36 拒絕；在任何派送與 acceptance 狀態寫入前檢查。包含 poll，不把過窗當作服務已完成。 |
+| 4：完整 P4 秘密樣式 | 直接取 `e1f016b2eb1a3e830e5443cdd2edcf2604825849` 的 intake-contracts.mjs 第 74 行完整 regex，含 .ssh／.aws／.config/gcloud、憑證路徑與 Windows 路徑。來源檔 SHA `ced6e991d9d19880717db296b0ebf1ef310ddcd28b5458c9af7401ad520de276`，pattern SHA `900cb5726cdeb5519c29bf1dce6d4011aed2a7030cf52edacb0f0af69beb1387`；實際比對 regex 字串完全相同。沒有放寬或 skip 事件。 |
+| 5：實體權限 | activate 回傳帳本根、ledger-failures、exports 三根的 uid/gid／owner/group／mode；daily 完成再遞迴讀事件與批次。要求 jcv-imap 的 998:998，三根0700、檔案0600；帳本／failures 內部目錄允許0700或publisher正常建立的0750，exports子目錄維持0700。只讀，不偷偷 chmod 或碰 publisher UMask。批次內容讀取用 DATA dirfd 與逐層 O_NOFOLLOW，拒絕 runtime-owned symlink。 |
+| 6：accepted 預檢 | 先拒絕 accepted/NEW 已存在或為 symlink，才建立 incoming／公開 release。candidate 本身也拒絕 symlink，既有證據不覆蓋。 |
+| 7：成功路徑／foreign wrapper | 新成功路徑測試驗證 publisher drop-in寫入→verify→reload→必要值斷言→切program→換wrapper→enable→最終斷言，並確認不手動start主流程。foreign_wrapper 測試證明拒覆寫且保留所有控制檔與 current。 |
+| 8：收據時序 | 已直接修補下方原「full outer-checks 尚待重跑」段落，寫入174406Z PASS及匹配SHA，不再把提交前已跑的檢查漏記。本次新清單仍需另外跑。 |
+
+### 檢查、凍結與限制
+
+`.tmp/ops11-round2-before-after/receipt.json` 保留相同測試bytes在原30dc08c上重現重開機誤判／缺批次／daily過窗／P4路徑政策缺口的失敗，再在修正版通過；是隔離模擬，非正式服務 proof。`.tmp/ops11-round2-final-checks/`：export 11、control 21 項全過，AST／bash -n 通過，使用假的systemd／Node與UID metadata，不冒稱已驗正式權限。
+
+控制清單新 SHA256 **`4e21f4dd47dd761f6cbfee6621aa4838c87304c46a86bce4aec8f7ff0004c86e`**（18檔），取代前一版d616ad1f。`program.tar` 仍為 **`51baaa55fb782ca3d5e53fbef35a671fe6fa9c1e26a0794a7c39a8ac38255bb0`**；manifest仍是b3e88384…，沒有修改候選runtime或P4repo。舊的174406Z PASS仍只適用於先前控制清單，最新fullcheck已在本節開頭列出，已匹配本版控制清單，不沿用前版整包結果。
+
+回復點仍 `/opt/jcv-imap/backups/ops11-20261115T220854+0800-34a1de4e`；所有正式 stage／activate／daily／rollback 均尚未執行。下一步：外層fullchecks、只提交 `imap-ledger/` 與此收據，fresh第三輪review；不開新的平行任務，不手動merge/push/rebase。正式後的新收據提交仍須由Assistant提供可用review輪次，不能假借本輪記錄。
+
 ## 2026-11-16 01:32 Asia/Taipei：完整 review 已判讀，修正候選待最終重跑及第二輪審查
 
 正式帳本尚未安裝，首日報告尚未產生。本人不用重新核准部署，接著由 Assistant 外層檢查、提交修正並啟動第二輪；未收到本輪無 major 以上的結果前不 stage。
@@ -38,7 +69,7 @@ P4 核對來源 `ledger/intake-contracts.mjs`（相對 industry-map）當時 SHA
 
 Stage 新增唯讀版本／前提讀回：原生 node --version（>=22）、systemd 版本、counter 檔 regular/SHA、秘密 env 路徑存在性、磁碟保留空間；均在任何候選／root control 寫入前。版本命令不是正式 build/test，不執行行情。若任一 counter 或 native helper 形狀不符就停止，不自行修正式環境。
 
-最新 full outer-checks 尚待重跑；先依下列原入口執行四步並讀回，再只提交本任務 `imap-ledger/`、`scripts/check.py` 與此收據，啟動 fresh 第二輪 reviewer。cwd 是本 task worktree：
+本段修正已於 2026-11-16 01:44–01:45 由外層完成 full outer-checks：`.tmp/ops11-check-receipts/20261115T174406Z-589b48e2/` PASS，summary SHA `1ac0d5bf527c00657eae2866fce6d53d422db1b319e80c0e1d07b2385864fc5c`，ledger 53/53／零 skip、unit verify 0、專案八組共 93 個測試 OK，早於提交 `30dc08c`。其八份 stdout/stderr SHA 均讀回相符，對應當時控制清單 d616ad1f；後續第三輪修正須另查最新清單的結果。原檢查入口及 cwd 如下：
 
 ```sh
 python3 -B /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-11-task/imap-ledger/outer-checks.py
@@ -217,15 +248,15 @@ python3 -B /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-11-ta
 回復點固定採用 `/opt/jcv-imap/backups/ops11-20261115T220854+0800-34a1de4e`，不再使用早稿 `<POINT>`。三個正式步驟分開執行、逐筆讀回；此刻都尚未執行：
 
 ```sh
-python3 -B imap-ledger/outer-operate.py stage --restore-point '/opt/jcv-imap/backups/ops11-20261115T220854+0800-34a1de4e' --expected-control-sha d616ad1f310c87d497aba22e62acdb83a05fd27746fa9797289961614912b11f
-python3 -B imap-ledger/outer-operate.py activate --restore-point '/opt/jcv-imap/backups/ops11-20261115T220854+0800-34a1de4e' --expected-control-sha d616ad1f310c87d497aba22e62acdb83a05fd27746fa9797289961614912b11f
-python3 -B imap-ledger/outer-operate.py daily --restore-point '/opt/jcv-imap/backups/ops11-20261115T220854+0800-34a1de4e' --expected-control-sha d616ad1f310c87d497aba22e62acdb83a05fd27746fa9797289961614912b11f
+python3 -B imap-ledger/outer-operate.py stage --restore-point '/opt/jcv-imap/backups/ops11-20261115T220854+0800-34a1de4e' --expected-control-sha 4e21f4dd47dd761f6cbfee6621aa4838c87304c46a86bce4aec8f7ff0004c86e
+python3 -B imap-ledger/outer-operate.py activate --restore-point '/opt/jcv-imap/backups/ops11-20261115T220854+0800-34a1de4e' --expected-control-sha 4e21f4dd47dd761f6cbfee6621aa4838c87304c46a86bce4aec8f7ff0004c86e
+python3 -B imap-ledger/outer-operate.py daily --restore-point '/opt/jcv-imap/backups/ops11-20261115T220854+0800-34a1de4e' --expected-control-sha 4e21f4dd47dd761f6cbfee6621aa4838c87304c46a86bce4aec8f7ff0004c86e
 ```
 
 需要撤線時的實際命令：
 
 ```sh
-python3 -B imap-ledger/outer-operate.py rollback --restore-point '/opt/jcv-imap/backups/ops11-20261115T220854+0800-34a1de4e' --expected-control-sha d616ad1f310c87d497aba22e62acdb83a05fd27746fa9797289961614912b11f
+python3 -B imap-ledger/outer-operate.py rollback --restore-point '/opt/jcv-imap/backups/ops11-20261115T220854+0800-34a1de4e' --expected-control-sha 4e21f4dd47dd761f6cbfee6621aa4838c87304c46a86bce4aec8f7ff0004c86e
 ```
 
 上述命令會寫入的正式控制檔／資料根、gate 範圍、排程保護、回退與保留事件規則，沿下方部署草稿。任何 JC-51／其他維運造成的 program 或控制檔 drift 都應停下，不能用此回復點覆寫較新工作。這份文件與 `imap-ledger/` 目前仍待外層 Git 提交；Node checks、Claude 同 head 獨立 review、正式安裝與驗收尚未完成，不 ready。

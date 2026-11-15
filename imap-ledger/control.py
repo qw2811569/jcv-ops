@@ -7,11 +7,13 @@ service is a production execution, not a destructive failure-injection test.
 import argparse
 from datetime import datetime, timedelta
 import fcntl
+import grp
 import hashlib
 import json
 import os
 import pwd
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import re
 import stat
 import subprocess
 import tempfile
@@ -82,6 +84,91 @@ def site_state():
 def counter_state():
     return {name: sha((DATA / 'state' / name).read_bytes())
             for name in ['finmind-calls.json', 'finmind-quota.json']}
+
+
+def window_now():
+    now = datetime.now(ZoneInfo('Asia/Taipei'))
+    require(now < datetime(2026, 11, 16, 15, 0, tzinfo=ZoneInfo('Asia/Taipei')), 'window_expired')
+    require(now.minute not in {4, 5, 6, 34, 35, 36}, 'watchdog_window')
+    return now
+
+
+def data_permissions(include_children=False):
+    rows = []
+    roots = [DATA / 'prediction-ledger', DATA / 'runs/ledger-failures', DATA / 'ledger-exports']
+    def visit(path, top=False, private_export=False):
+        meta = path.lstat()
+        directory = stat.S_ISDIR(meta.st_mode)
+        require(directory or stat.S_ISREG(meta.st_mode), 'data_permission_type_mismatch')
+        mode = stat.S_IMODE(meta.st_mode)
+        allowed = {0o700} if top or (directory and private_export) else ({0o700, 0o750} if directory else {0o600})
+        rows.append({'path': str(path), 'uid': meta.st_uid, 'gid': meta.st_gid,
+                     'owner': pwd.getpwuid(meta.st_uid).pw_name, 'group': grp.getgrgid(meta.st_gid).gr_name,
+                     'mode': format(mode, '04o'), 'type': 'directory' if directory else 'file'})
+        require((not top or directory) and meta.st_uid == 998 and meta.st_gid == 998 and mode in allowed,
+                'data_permission_mismatch')
+        if directory and include_children:
+            for child in sorted(path.iterdir()):
+                visit(child, private_export=private_export)
+    for root in roots:
+        visit(root, top=True, private_export=root == roots[-1])
+    return rows
+
+
+def data_bytes(path):
+    # Traverse runtime-owned paths relative to a fixed dirfd, never through symlinks.
+    relative = path.relative_to(DATA)
+    require(relative.parts and '..' not in relative.parts, 'data_path_invalid')
+    directory = os.open(DATA, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for part in relative.parts[:-1]:
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        fd = os.open(relative.parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        with os.fdopen(fd, 'rb') as stream:
+            require(stat.S_ISREG(os.fstat(stream.fileno()).st_mode), 'data_file_not_regular')
+            return stream.read()
+    finally:
+        os.close(directory)
+
+
+def new_export_batch(requested_at, invocation):
+    candidates = []
+    kinds = {'adoption', 'adoption-intent', 'adoption-link', 'prediction', 'reconciliation',
+             'coverage', 'daily', 'failure', 'snapshot', 'outbox-completed', 'measurement',
+             'runs/ledger-adoptions', 'runs/ledger-failures', 'runs/ledger-module-failure'}
+    for directory in sorted((DATA / 'ledger-exports').glob('batch-*')):
+        require(stat.S_ISDIR(directory.lstat().st_mode), 'export_batch_not_directory')
+        receipt = json.loads(data_bytes(directory / 'receipt.json'))
+        at = datetime.fromisoformat(receipt['at'].replace('Z', '+00:00'))
+        if at < requested_at or receipt.get('invocationID') != invocation:
+            continue
+        raw = data_bytes(directory / 'manifest.json')
+        manifest = json.loads(raw)
+        rows = manifest['files']
+        require(manifest['schema'] == 'imap.ledger-export/v1' and isinstance(rows, list)
+                and sha(raw) == receipt['manifestSha256'] and receipt['eventCount'] == len(rows)
+                and receipt['status'] == 'EXPORTED_PENDING_P4_GITHUB_READBACK'
+                and receipt['sourceStable'] is True and receipt['backupSuccessful'] is False
+                and receipt['externalCalls'] == 0, 'new_export_manifest_mismatch')
+        names = set()
+        total = 0
+        for row in rows:
+            name = PurePosixPath(row['path'])
+            require(not name.is_absolute() and '..' not in name.parts and str(name) == row['path']
+                    and str(name.parent) in kinds and re.fullmatch('[a-f0-9]{64}', row['sha256'])
+                    and name.name == row['sha256'] + '.json' and row['path'] not in names, 'export_event_path_invalid')
+            names.add(row['path'])
+            event = data_bytes(directory / 'events' / name)
+            require(sha(event) == row['sha256'] and len(event) == row['bytes'], 'export_event_readback_mismatch')
+            total += len(event)
+        require(total == receipt['bytes'], 'export_byte_count_mismatch')
+        candidates.append((at, {'directory': str(directory), 'at': receipt['at'],
+                               'manifestSha256': sha(raw), 'eventCount': len(rows), 'bytes': total,
+                               'invocationID': invocation}))
+    require(bool(candidates), 'new_export_batch_missing')
+    return max(candidates, key=lambda item: item[0])[1]
 
 
 def guard(point, allow_writer_marker=False):
@@ -164,9 +251,7 @@ def assert_units(units, timers_enabled=False):
 
 
 def activate(point):
-    now = datetime.now(ZoneInfo('Asia/Taipei'))
-    require(now < datetime(2026, 11, 16, 15, 0, tzinfo=ZoneInfo('Asia/Taipei')), 'window_expired')
-    require(now.minute not in {4, 5, 6, 34, 35, 36}, 'watchdog_window')
+    now = window_now()
     require((ROOT / 'current').resolve() == ROOT / 'releases' / OLD, 'current_changed')
     baseline_manifest_raw = (point / 'program/bundle-manifest.json').read_bytes()
     require((ROOT / 'current/bundle-manifest.json').read_bytes() == baseline_manifest_raw, 'current_manifest_changed')
@@ -198,6 +283,7 @@ def activate(point):
     for directory in directories:
         directory.mkdir(mode=0o700)
         os.chown(directory, 998, 998)
+    permissions = data_permissions()
     for name, (asset, mode) in FILES.items():
         atomic(Path(name), ASSETS[asset].encode(), mode)
     verify = run('systemd-analyze', 'verify', '/etc/systemd/system/jcv-imap-ledger.service',
@@ -215,12 +301,13 @@ def activate(point):
     assert_units(units, timers_enabled=True)
     return {'status': 'INSTALLED_ACCEPTANCE_PENDING', 'at': now.isoformat(), 'program': str(candidate),
             'unitVerifyStdout': verify, 'calendar': calendar, 'site': before_site, 'units': units,
+            'dataPermissions': permissions,
             'note': 'No publisher start; no site, quota or market-data write by this controller'}
 
 
 def service_state(unit):
     values = {field: show(unit, field) for field in ['ActiveState', 'SubState', 'MainPID', 'ControlPID',
-              'Job', 'Result', 'ExecMainStatus', 'ExecMainStartTimestampMonotonic']}
+              'Job', 'Result', 'ExecMainStatus', 'ExecMainStartTimestampMonotonic', 'InvocationID']}
     require(all(values[field].isdigit() for field in ['MainPID', 'ControlPID', 'ExecMainStartTimestampMonotonic'])
             and values['ActiveState'] in {'active', 'activating', 'deactivating', 'reloading', 'inactive', 'failed'},
             'native_service_readback_unknown:' + unit)
@@ -235,6 +322,7 @@ def service_busy(values):
 
 
 def daily(point):
+    window_now()
     require((ROOT / 'current').resolve() == ROOT / 'releases' / NEW, 'wrong_program')
     assert_units(readback(), timers_enabled=True)
     marker = DATA / 'prediction-ledger/.writer'
@@ -248,8 +336,9 @@ def daily(point):
                 and stat.S_IMODE(request.stat().st_mode) == 0o600, 'acceptance_request_metadata')
         state = json.loads(request.read_bytes())
     else:
-        state = {'phase': 'ledger', 'requested': False,
+        state = {'schema': 'imap.ops11-acceptance/v2', 'phase': 'ledger', 'requested': False,
                  'startedAt': datetime.now(ZoneInfo('Asia/Taipei')).isoformat(), 'before': counter_state()}
+    require(state.get('schema') == 'imap.ops11-acceptance/v2', 'acceptance_request_schema_mismatch')
     def save():
         atomic(request, (json.dumps(state, ensure_ascii=False, indent=2) + '\n').encode(), 0o600)
     if state['phase'] == 'complete':
@@ -259,7 +348,13 @@ def daily(point):
     unit = 'jcv-imap-ledger.service' if state['phase'] == 'ledger' else 'jcv-imap-ledger-export.service'
     native = service_state(unit)
     if not state['requested'] and not service_busy(native):
-        state['priorStart'] = native['ExecMainStartTimestampMonotonic']
+        if state['phase'] == 'export':
+            run('systemctl', 'reset-failed', unit)
+            native = service_state(unit)
+            if service_busy(native):
+                return {'status': 'NATIVE_SERVICE_PENDING', 'unit': unit, 'phase': state['phase'], 'native': native}
+        state['priorInvocation'] = native['InvocationID']
+        state['requestedAt'] = datetime.now(ZoneInfo('Asia/Taipei')).isoformat()
         save()
         run('systemctl', 'start', '--no-block', unit)
         state['requested'] = True
@@ -268,18 +363,22 @@ def daily(point):
                 'startedAt': state['startedAt'], 'note': 'Repeat this daily action to read back; do not start a second attempt'}
     if service_busy(native) or not state['requested']:
         return {'status': 'NATIVE_SERVICE_PENDING', 'unit': unit, 'phase': state['phase'], 'native': native}
-    require(native['ActiveState'] != 'failed' and native['Result'] == 'success' and native['ExecMainStatus'] == '0',
-            'native_service_failed:' + unit)
-    if native['ExecMainStartTimestampMonotonic'] == state['priorStart']:
+    invocation = native['InvocationID']
+    if not re.fullmatch('[a-f0-9]{32}', invocation) or invocation == '0' * 32 or invocation == state['priorInvocation']:
         return {'status': 'NATIVE_SERVICE_PENDING', 'unit': unit, 'phase': state['phase'],
                 'native': native, 'note': 'New execution not yet observed'}
+    require(native['ActiveState'] != 'failed' and native['Result'] == 'success' and native['ExecMainStatus'] == '0',
+            'native_service_failed:' + unit)
     after = counter_state()
     require(before == after, 'finmind_counters_changed')
     if state['phase'] == 'export':
+        batch = new_export_batch(datetime.fromisoformat(state['requestedAt']), invocation)
+        permissions = data_permissions(include_children=True)
         result = {'status': 'DAILY_AND_EXPORT_EXECUTED', 'reportPath': state['reportPath'], 'report': state['report'],
                   'counterHashesBefore': before, 'counterHashesAfter': after,
                   'du': run('du', '-sb', str(DATA / 'prediction-ledger'), str(DATA / 'ledger-exports')),
                   'units': readback(), 'githubBackupSuccessful': False,
+                  'exportBatch': batch, 'dataPermissions': permissions,
                   'nextNaturalPublisher': 'pending; pre-existing G-DATA-03 is outside OPS-11'}
         state.update(phase='complete', result=result)
         save()
