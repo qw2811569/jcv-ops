@@ -1,6 +1,8 @@
 """Offline lifecycle failure checks. Fake systemd/Node; no production execution."""
 import importlib.util
+import contextlib
 import grp
+import io
 from datetime import datetime, timedelta
 import json
 import os
@@ -15,7 +17,48 @@ HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location('ops11_control', HERE / 'control.py')
 control = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(control)
+stage_spec = importlib.util.spec_from_file_location('ops11_stage', HERE / 'stage-program.py')
+stage = importlib.util.module_from_spec(stage_spec)
+stage_spec.loader.exec_module(stage)
 DEPLOY_FILES = dict(control.FILES)
+
+
+class WindowBoundary(unittest.TestCase):
+    def test_window_is_checked_before_guard_can_report_watchdog_busy(self):
+        output = io.StringIO()
+        with patch('sys.argv', ['ops11.py', 'daily', '--restore-point', '/synthetic']), \
+             patch.object(control, 'window_now', side_effect=control.WindowWait('watchdog_window')), \
+             patch.object(control, 'guard') as guard, contextlib.redirect_stdout(output):
+            self.assertEqual(control.cli(), 75)
+        guard.assert_not_called()
+        self.assertEqual(json.loads(output.getvalue())['status'], 'WAIT_WINDOW')
+
+    def test_window_rejection_is_wait_without_withdrawal(self):
+        for module in [control, stage]:
+            for reason in ['watchdog_window', 'window_expired']:
+                with self.subTest(module=module.__name__, reason=reason):
+                    output = io.StringIO()
+                    with patch.object(module, 'main', side_effect=module.WindowWait(reason)), contextlib.redirect_stdout(output):
+                        self.assertEqual(module.cli(), 75)
+                    self.assertEqual(json.loads(output.getvalue()), {'status': 'WAIT_WINDOW',
+                        'reasonCode': reason, 'retryable': reason == 'watchdog_window', 'withdrawalRequired': False})
+
+    def test_real_failure_keeps_stop_and_exit_two(self):
+        output = io.StringIO()
+        with patch.object(control, 'main', side_effect=RuntimeError('synthetic_failure')), contextlib.redirect_stdout(output):
+            self.assertEqual(control.cli(), 2)
+        self.assertEqual(json.loads(output.getvalue())['status'], 'STOP_NEEDS_WITHDRAWAL_RECEIPT')
+
+    def test_both_operations_use_dedicated_window_exception(self):
+        for module in [control, stage]:
+            for hour, minute, reason in [(15, 0, 'window_expired'), (2, 4, 'watchdog_window'), (2, 35, 'watchdog_window')]:
+                class Clock(datetime):
+                    @classmethod
+                    def now(cls, tz=None):
+                        return cls(2026, 11, 16, hour, minute, tzinfo=tz)
+                with self.subTest(module=module.__name__, hour=hour, minute=minute), patch.object(module, 'datetime', Clock):
+                    with self.assertRaisesRegex(module.WindowWait, reason):
+                        module.window_now()
 
 
 class FixedDatetime(datetime):
@@ -388,6 +431,35 @@ class LifecycleBoundary(unittest.TestCase):
         link.symlink_to(outside, target_is_directory=True)
         with self.assertRaises(OSError):
             control.data_bytes(link / 'receipt.json')
+
+    def test_counter_reader_rejects_symlink_and_fifo(self):
+        self.prepare_daily()
+        path = self.data / 'state/finmind-calls.json'
+        outside = self.home / 'synthetic-outside-counter'
+        outside.write_bytes(b'{}\n')
+        for kind in ['symlink', 'fifo']:
+            with self.subTest(kind=kind):
+                path.unlink()
+                path.symlink_to(outside) if kind == 'symlink' else os.mkfifo(path)
+                with self.assertRaises((OSError, RuntimeError)):
+                    control.counter_state()
+
+    def test_daily_report_reader_rejects_symlink_and_fifo(self):
+        self.prepare_daily()
+        control.daily(self.point)
+        self.native['jcv-imap-ledger.service'].update(InvocationID='2' * 32)
+        outside = self.home / 'synthetic-outside-report'
+        raw = json.dumps({'asOfDate': '2026-11-15',
+                          'generatedAt': FixedDatetime.now(control.ZoneInfo('Asia/Taipei')).isoformat()}).encode()
+        outside.write_bytes(raw)
+        path = self.data / 'prediction-ledger/daily' / (control.sha(raw) + '.json')
+        for kind in ['symlink', 'fifo']:
+            with self.subTest(kind=kind):
+                if path.exists() or path.is_symlink():
+                    path.unlink()
+                path.symlink_to(outside) if kind == 'symlink' else os.mkfifo(path)
+                with self.assertRaises((OSError, RuntimeError)):
+                    control.daily(self.point)
 
     def test_export_resets_start_limit_before_dispatch(self):
         self.prepare_daily()

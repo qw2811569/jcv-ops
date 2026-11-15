@@ -38,6 +38,10 @@ FILES = {
 }
 
 
+class WindowWait(RuntimeError):
+    """No operation was dispatched; waiting is not a withdrawal failure."""
+
+
 def require(value, code):
     if not value:
         raise RuntimeError(code)
@@ -82,14 +86,16 @@ def site_state():
 
 
 def counter_state():
-    return {name: sha((DATA / 'state' / name).read_bytes())
+    return {name: sha(data_bytes(DATA / 'state' / name))
             for name in ['finmind-calls.json', 'finmind-quota.json']}
 
 
 def window_now():
     now = datetime.now(ZoneInfo('Asia/Taipei'))
-    require(now < datetime(2026, 11, 16, 15, 0, tzinfo=ZoneInfo('Asia/Taipei')), 'window_expired')
-    require(now.minute not in {4, 5, 6, 34, 35, 36}, 'watchdog_window')
+    if now >= datetime(2026, 11, 16, 15, 0, tzinfo=ZoneInfo('Asia/Taipei')):
+        raise WindowWait('window_expired')
+    if now.minute in {4, 5, 6, 34, 35, 36}:
+        raise WindowWait('watchdog_window')
     return now
 
 
@@ -386,7 +392,7 @@ def daily(point):
     date = (started.date() - timedelta(days=1)).isoformat()
     found = []
     for path in (DATA / 'prediction-ledger/daily').glob('*.json'):
-        raw = path.read_bytes()
+        raw = data_bytes(path)
         require(sha(raw) == path.stem, 'report_hash')
         report = json.loads(raw)
         if report['asOfDate'] == date and datetime.fromisoformat(report['generatedAt'].replace('Z', '+00:00')) >= started:
@@ -504,6 +510,8 @@ def main():
     parser.add_argument('action', choices=['activate', 'daily', 'rollback'])
     parser.add_argument('--restore-point', type=Path, required=True)
     args = parser.parse_args()
+    if args.action in {'activate', 'daily'}:
+        window_now()  # A watchdog PID during its window is a wait, not withdrawal.
     point, fds = guard(args.restore_point, allow_writer_marker=args.action in {'rollback', 'daily'})
     try:
         result = {'activate': activate, 'daily': daily, 'rollback': rollback}[args.action](point)
@@ -517,10 +525,19 @@ def main():
             os.close(fd)
 
 
-if __name__ == '__main__':
+def cli():
     try:
         main()
+    except WindowWait as error:
+        print(json.dumps({'status': 'WAIT_WINDOW', 'reasonCode': str(error),
+                          'retryable': str(error) == 'watchdog_window', 'withdrawalRequired': False}))
+        return 75
     except Exception as error:
         print(json.dumps({'status': 'STOP_NEEDS_WITHDRAWAL_RECEIPT',
                           'reasonCode': str(error) if isinstance(error, RuntimeError) else type(error).__name__}))
-        raise SystemExit(2)
+        return 2
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(cli())

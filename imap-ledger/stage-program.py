@@ -25,6 +25,19 @@ DOMAIN = 'lecture/新手投資講座/industry-map/'
 ROOT = Path('/opt/jcv-imap')
 
 
+class WindowWait(RuntimeError):
+    """No staging writes occurred; wait instead of withdrawing."""
+
+
+def window_now():
+    now = datetime.now(ZoneInfo('Asia/Taipei'))
+    if now >= datetime(2026, 11, 16, 15, 0, tzinfo=ZoneInfo('Asia/Taipei')):
+        raise WindowWait('window_expired')
+    if now.minute in {4, 5, 6, 34, 35, 36}:
+        raise WindowWait('watchdog_window')
+    return now
+
+
 def sha(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -57,9 +70,7 @@ def main():
         req = urllib.request.Request('http://metadata.google.internal/computeMetadata/v1/' + suffix,
                                      headers={'Metadata-Flavor': 'Google'})
         require(opener.open(req, timeout=5).read().decode() == expected, 'wrong_host')
-    now = datetime.now(ZoneInfo('Asia/Taipei'))
-    require(now < datetime(2026, 11, 16, 15, 0, tzinfo=ZoneInfo('Asia/Taipei')), 'window_expired')
-    require(now.minute not in {4, 5, 6, 34, 35, 36}, 'watchdog_window')
+    window_now()
     # Both FDs remain held until this process exits; no lock path is removed/replaced.
     lock_fds = []
     for path in [ROOT / '.deployment.lock', Path('/var/lib/jcv-imap/state/run.lock')]:
@@ -191,5 +202,15 @@ def main():
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
 
+def cli():
+    try:
+        main()
+    except WindowWait as error:
+        print(json.dumps({'status': 'WAIT_WINDOW', 'reasonCode': str(error),
+                          'retryable': str(error) == 'watchdog_window', 'withdrawalRequired': False}))
+        return 75
+    return 0
+
+
 if __name__ == '__main__':
-    main()
+    raise SystemExit(cli())

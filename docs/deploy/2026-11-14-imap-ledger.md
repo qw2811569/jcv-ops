@@ -1,5 +1,24 @@
 # IMAP ledger 正式部署收據
 
+## 2026-11-16 03:05 Asia/Taipei：第三輪三項 minor 已修，送第四輪前檢查
+
+第四輪提交前外層 fullcheck 已讀回：`.tmp/ops11-check-receipts/20261115T190955Z-e4edb885/`，summary SHA256 `74573f5f39ea24117c58271f9fc10d2e4daa6e3809b0b8e652a2171582c1a6a4`，控制清單 `a5e446faf6bce81dec142ff043e6d5e0613c3a506a60b6d1e8848ddf752c23f7`。五步 exit 0，十份輸出 SHA 符合；secret-policy 33種與P4 Node一致；ledger 53/53、零 fail/skip/cancel/todo，unit verify exit 0；專案 export12／control27 與其餘六組均 OK（共111項），`jcv-ops checks PASS`。這是開發機外層結果，不是正式服務驗收。
+
+正式帳本尚未安裝，首日報告尚未產生。本人不用新增部署核准；外層須先跑本版 checks、更新本節讀回、提交並完成第四輪，未通過不 stage。Assistant 已登錄 cc838fe 的第三輪並加至四輪，不能把該輪套用到本次新提交。
+
+第三輪完整報告 `.tmp/ops11-review-round3.txt` SHA256 `cca5756b03676b66effa3ae52233634857e4b7ce98aa2ef9f74d10d10d7039f6`，受審 `cc838fe0e2d365a2ae3e9fd26166e81d05871ba1`，0 blocker／0 major／3 minor；Assistant 指定三項全修。
+
+- 秘密樣式：保留 P4 e1f016b 的完整 regex 字串／來源 SHA，預設 re.I 與 re.I|re.A 都掃，任一命中就拒絕。另在只供比對的文字副本將 Unicode 空白／BOM 轉普通空白，再掃 ASCII 模式；因為只有兩模式仍會漏掉「中文緊貼 Bearer 並接 Unicode 空白」組合，已在本輪以假字串重現。原事件 bytes 完全不改。新增指定五種中文緊貼負件、Unicode 空白與組合負件。outer-checks 加一個 dev-only secret-policy 步驟：讀 P4 固定 Git blob（來源 SHA ced6e991…），不改函式抽出 assertNonSecret，對同33種 plain／JSON escaped／percent encoded 假字串，以 Python 與 Node 對照，輸出只有結果／筆數／來源 SHA。Node 尚未由 worker 執行。
+- 時間窗：stage／activate／daily 以獨立 WindowWait 回 `WAIT_WINDOW`、exit **75**，不再誤報 `STOP_NEEDS_WITHDRAWAL_RECEIPT`／exit2。activate／daily 在 guard 讀 watchdog PID 前先查時間，函式內再次檢查，以免避讓時段反而先被 writer_active 誤判。watchdog_window 每隔一分鐘重試相同動作，直到離開 :04–:06／:34–:36；不啟動新驗收、不撤線。window_expired 不再自動重試，停止本任務新的派送、保留已安裝控制與事件及收據，通知 Assistant 安排後續安全窗口；不改截止、不碰主流程排程、不因時間窗到期自行撤線。其他實際錯誤維持原本停止／撤線規則。
+- 安全讀取：counter_state 與 daily report 都改經 data_bytes，固定 DATA dirfd、逐層 O_NOFOLLOW、O_NONBLOCK 與一般檔案檢查；symlink／FIFO 直接拒絕，不追讀、不等待管道。
+- P4 收件：須收 `/var/lib/jcv-imap/ledger-exports/` 下**全部 `batch-*`**，逐批核 manifest／receipt／事件 SHA，不能只收 daily 驗收結果的 exportBatch。activate 後15分鐘 timer 可能已先匯出首日事件，manual daily 後的批次可以是0筆；0筆不能證明之前含事件的批次已回私有 repo。依交接走一般 PR／GitHub下載 hash，未完成仍 `backupSuccessful=false`。
+
+本機 `.tmp/ops11-round3-fix-checks/receipt.json`：export12／control27（共39項）通過，AST／bash-n通過；全為隔離檔案與假的systemd／Node／UID。`.tmp/ops11-round3-before-after/receipt.json` 以相同新測試對 cc838fe 的來源重現秘密、等待狀態、counter、report 缺口，修正版全過；舊 counter 的 FIFO 在3秒測試逾時後由測試程序終止，未涉及正式機。不是正式服務 proof。
+
+控制清單 `.tmp/ops11-control-manifest.json` SHA256 **`a5e446faf6bce81dec142ff043e6d5e0613c3a506a60b6d1e8848ddf752c23f7`**（18檔）。候選 `program.tar` 完全不變，仍 **`51baaa55fb782ca3d5e53fbef35a671fe6fa9c1e26a0794a7c39a8ac38255bb0`**；本輪沒有改 P4 repo。第四輪整包檢查已在本節開頭列出，已匹配本版控制清單，不沿用前版整包結果。
+
+正式回復點仍 `/opt/jcv-imap/backups/ops11-20261115T220854+0800-34a1de4e`。部署入口參數一律用本節新控制 SHA；下方各歷史段落的舊清單／PASS只屬當時版本，不能代替新檢查。stage／activate／daily／rollback 與正式 unit verify／首日報告／du／下一次自然 publisher／真實全部批次／P4 PR／proof 仍未完成。
+
 ## 2026-11-16 02:34 Asia/Taipei：第二輪八項 minor 已依 Assistant 決定修正，送第三輪前檢查
 
 第三輪提交前外層 fullcheck 已讀回：`.tmp/ops11-check-receipts/20261115T184752Z-6baecfcd/`，summary SHA256 `ebafdf9f921664ea3fbab1002777c1ad435243b0606e6f569fcf1c06e9db8124`，控制清單 `4e21f4dd47dd761f6cbfee6621aa4838c87304c46a86bce4aec8f7ff0004c86e`。四步 exit 0，八份輸出 SHA 符合；ledger 53/53、零 fail/skip/cancel/todo，unit verify exit 0；專案 export11／control21 與其餘六組均 OK（共104項），`jcv-ops checks PASS`。這是開發機外層結果，不是正式服務驗收。
@@ -263,7 +282,7 @@ python3 -B imap-ledger/outer-operate.py rollback --restore-point '/opt/jcv-imap/
 
 ## 2026-11-15 18:30 Asia/Taipei：候選封包及外層操作草稿已產生，尚未部署
 
-本節是工作樹內實際產物與外層執行草稿。正式機仍未變更；本 worker 未執行 Node、SSH、Herdr status 或 Git 寫入。所有外層命令均先停止於一次操作的讀回，不串接自動部署；任何錯誤先保留收據，stage／activate 已動控制檔時執行下面的撤線命令。
+本節是工作樹內實際產物與外層執行草稿。正式機仍未變更；本 worker 未執行 Node、SSH、Herdr status 或 Git 寫入。所有外層命令均先停止於一次操作的讀回，不串接自動部署。時間窗拒絕以 WAIT_WINDOW／exit75 另處理：watchdog_window 等下一分鐘重試相同動作（避讓分鐘內仍會等待），不撤線；window_expired 停止新的派送、保存現況與收據並通知 Assistant 安排後續安全窗口，不改截止或自行撤線。其他實際錯誤才依原規則保留收據；stage／activate 已動控制檔時執行下面的撤線命令。
 
 ### 本機產物與檢查
 

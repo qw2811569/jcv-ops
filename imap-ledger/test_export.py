@@ -84,6 +84,18 @@ class ExportBoundary(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, '^secret_pattern$'):
                     module.assert_nonsecret(raw)
 
+    def test_chinese_adjacent_patterns_and_unicode_whitespace_are_rejected(self):
+        references = ['說明sk-' + 'x' * 16, '中文.env中文', '授權Bearer synthetic',
+                      '備註ghp_' + 'x' * 16, '代碼AKIA' + 'A' * 16,
+                      'Bearer\u00a0synthetic', 'Bearer\u202fsynthetic',
+                      '授權Bearer\u00a0synthetic', '授權Bearer\ufeffsynthetic']
+        for index, reference in enumerate(references):
+            for escaped in [False, True]:
+                with self.subTest(index=index, escaped=escaped):
+                    raw = json.dumps({'reference': reference}, ensure_ascii=escaped).encode()
+                    with self.assertRaisesRegex(RuntimeError, '^secret_pattern$'):
+                        module.assert_nonsecret(raw)
+
     def test_writer_between_passes_cannot_publish_batch(self):
         self.record({'code': 'ledger_failed'})
         original = module.collect

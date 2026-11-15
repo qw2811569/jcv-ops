@@ -20,6 +20,9 @@ NAME = re.compile(r'^[a-f0-9]{64}\.json$')
 POLICY_SOURCE_SHA256 = 'ced6e991d9d19880717db296b0ebf1ef310ddcd28b5458c9af7401ad520de276'
 POLICY_PATTERN_SHA256 = '900cb5726cdeb5519c29bf1dce6d4011aed2a7030cf52edacb0f0af69beb1387'
 UNSAFE = re.compile(r'''(?:api[_-]?key|(?:access[_-]?|refresh[_-]?|finmind[_-]?|host[_-]?)?token|private[_-]?key|credential|secret|password|passwd|authorization|cookie|金鑰|密碼|權杖|presenter[_-]?invite)|\.env(?:\b|\.)|-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]+|AKIA[A-Z0-9]{16})|\bBearer\s+[A-Za-z0-9._-]+|(?:^|[\/\\])(?:\.ssh|\.aws|\.config\/gcloud)(?:[\/\\]|$)|(?:\/etc\/[^\s"']*(?:\.env|credential|secret)|\/[^\s"']*\.(?:pem|key|p12|pfx))|[A-Za-z]:\\[^\n]*(?:credential|\.ssh|\.env)''', re.I)
+# JS word boundaries are ASCII, while its whitespace includes Unicode. Keep
+# both Python modes so neither boundary nor whitespace becomes more permissive.
+UNSAFE_ASCII = re.compile(UNSAFE.pattern, re.I | re.A)
 
 
 def require(condition, code):
@@ -51,7 +54,11 @@ def assert_nonsecret(raw):
                 return
             seen.add(value)
             for _ in range(4):
-                require(not UNSAFE.search(value), 'secret_pattern')
+                # Cover ASCII word boundaries combined with Unicode whitespace,
+                # including JS's BOM whitespace. Only the scan copy is changed.
+                spaced = re.sub(r'[\s\ufeff]', ' ', value)
+                require(not UNSAFE.search(value) and not UNSAFE_ASCII.search(value)
+                        and not UNSAFE_ASCII.search(spaced), 'secret_pattern')
                 for token in re.findall(r'"(?:[^"\\]|\\.)*"', value):
                     try:
                         decoded = json.loads(token)

@@ -2,6 +2,7 @@
 """Owner-executed offline checks on the development VM; never connects to production."""
 from datetime import datetime, timezone
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -9,12 +10,61 @@ import subprocess
 import sys
 import time
 import uuid
+from urllib.parse import quote
 
 
 def write_new(path, data):
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, 'wb') as stream:
         stream.write(data)
+
+
+def prepare_policy_check(task, directory):
+    # Only the development VM reads this pinned, nonsecret P4 source.
+    source = subprocess.check_output(['git', '-C', '/home/chenkuichen/app/jcv-courses', 'show',
+        'e1f016b2eb1a3e830e5443cdd2edcf2604825849:lecture/新手投資講座/industry-map/ledger/intake-contracts.mjs'],
+        timeout=15)
+    if hashlib.sha256(source).hexdigest() != 'ced6e991d9d19880717db296b0ebf1ef310ddcd28b5458c9af7401ad520de276':
+        raise RuntimeError('P4 policy source drift')
+    marker = 'export function assertNonSecret(value) {'
+    text = source.decode()
+    if text.count(marker) != 1:
+        raise RuntimeError('P4 policy function shape')
+    spec = importlib.util.spec_from_file_location('ops11_policy_check', task / 'imap-ledger/export-events.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    references = [(False, '說明sk-' + 'x' * 16), (False, '中文.env中文'),
+                  (False, '授權Bearer synthetic'), (False, '備註ghp_' + 'x' * 16),
+                  (False, '代碼AKIA' + 'A' * 16), (False, 'Bearer\u00a0synthetic'),
+                  (False, 'Bearer\u202fsynthetic'), (False, '授權Bearer\u00a0synthetic'),
+                  (False, '授權Bearer\ufeffsynthetic'), (True, '備註每日事件完成'), (True, 'ledger_failed')]
+    cases = []
+    for index, (allowed, value) in enumerate(references):
+        for form, raw in [('plain', json.dumps(value, ensure_ascii=False)),
+                          ('escaped', json.dumps(value)), ('percent', json.dumps(quote(value, safe='')))]:
+            code = None
+            try:
+                module.assert_nonsecret(raw.encode())
+            except RuntimeError as error:
+                code = str(error)
+            expected = None if allowed else 'secret_pattern'
+            if code != expected:
+                raise RuntimeError('Python policy fixture mismatch:' + str(index) + ':' + form)
+            cases.append({'id': str(index) + ':' + form, 'raw': raw, 'expected': expected})
+    # Preserve the actual pinned function, without importing its schema dependencies.
+    script = 'function assertNonSecret(value) {' + text.split(marker, 1)[1]
+    script += '\nconst cases = ' + json.dumps(cases, ensure_ascii=False) + ';\n'
+    script += """for (const item of cases) {
+  let code = null;
+  try { assertNonSecret(item.raw); } catch (error) { code = error.message; }
+  if (code !== item.expected) throw new Error('P4 policy fixture mismatch:' + item.id);
+}
+console.log(JSON.stringify({status: 'SECRET_POLICY_PARITY_PASS', cases: cases.length,
+  sourceSha256: 'ced6e991d9d19880717db296b0ebf1ef310ddcd28b5458c9af7401ad520de276'}));
+"""
+    path = directory / 'p4-secret-policy.mjs'
+    write_new(path, script.encode())
+    return path
 
 
 def main():
@@ -62,12 +112,13 @@ def main():
     try:
         subprocess.run(['/home/chenkuichen/.local/bin/herdr-task', 'status', 'OPS-11', '--folder',
                         '/home/chenkuichen/app/jcv-ops', '審查修正已完成，執行離線驗收',
-                        '--done', '55', '--left', '14h'], timeout=10, check=True, capture_output=True)
+                        '--done', '55', '--left', '13h'], timeout=10, check=True, capture_output=True)
     except (subprocess.SubprocessError, OSError):
         print('Herdr status update unavailable; check receipts are still retained', flush=True)
     commands = [
         ('node-version', ['node', '--version']),
         ('unit-files', ['systemd-analyze', 'verify', *unit_paths]),
+        ('secret-policy', ['node', str(prepare_policy_check(task, directory))]),
         ('ledger', ['node', '--test', '--test-isolation=none', *[str(qa / name) for name in
                     ['ledger.test.mjs', 'activation.test.mjs', 'projection.test.mjs']]]),
         ('ops-project', [sys.executable, '-B', 'scripts/check.py']),
