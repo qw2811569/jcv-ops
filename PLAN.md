@@ -67,7 +67,24 @@ files: [README.md, docs/**]
   from: agent
   tech: APP-16 只評估費用、停機、權限、秘密、改動量、失效與回退；不部署、不建 GCP 資源。
 
+## 保存共用 Herdr 規則與審查分級 {#workflow}
+tech: JAB-5 固定原件 / SHA-256 / 開發機 sourceRoot
+files: [workflow/**, scripts/*workflow*, scripts/sync-work-order-rules.mjs, scripts/check.py, docs/herdr-source-migration.md, README.md, PLAN.md]
+- [x] 原樣搬入固定 Git 原件並驗證六份入口一致 {#workflow-import}
+  by: codex
+- [x] 備妥切換、備份、還原與隔離正負測試 {#workflow-tools}
+  by: codex
+- [x] 完成開發機切換與全套檢查 {#workflow-cutover}
+  by: codex
+  from: agent
+  tech: 外層完整 checks exit 0；本人親跑切換，worker 沙箱內讀回設定／備份 SHA、七份匯出與六份入口不變；原生還原只做 dry-run。
+- [x] 記錄 Claude 首輪複審與 minor 處置 {#workflow-delivery}
+  by: codex
+  from: agent
+  tech: 首輪無 blocker／major，八項 minor 的逐項處置見遷移文件；最後同 head 複審、proof 與交付以 Herdr ready 紀錄為準，不在 PLAN 預填結果。舊收尾 CLI 維持另案。
+
 ## decisions
+- 2026-11-14 OPS-13：依本人題 1 A 搬遷固定 JAB-5 原件與現用 review-policy，不改規則或 P1／P3／P4；實作及驗收見 `docs/herdr-source-migration.md`。來源切換採 jcv-ops 已提交版本匯出，保留設定備份與 SHA 防護還原。
 - 2026-11-13 APP-26 第一輪審查發現救援失敗被尾端 describe 掩蓋，且無條件結束看守。Assistant 同意離線修正並加最後一輪；必須確認 RUNNING 才標記 complete／停止看守，否則回傳失敗並由背景看守重試。換型擱置與不申請配額的界線不變。
 - 2026-11-13 APP-26 本人最新指示「不用送申請」：停止所有配額寫入，不更新或撤回舊偏好。剛才 create 已被 API 拒絕，沒有建立 24 的新申請。換型擱置，只完成報告、preflight、教訓與新版唯讀沙箱驗證，不安排停機。
 - 2026-11-13 APP-26 第一次外部換型的 start 因 CPUS_ALL_REGIONS=12 失敗，救援已回復 12 vCPU／32 GiB／無 SA。依 app Assistant 續令，只申請免費全球配額 24、補全球及區域 preflight 與參數化截止時間；不新增付費資源、不再停機。自檢分開標示服務復原與目標換型未完成，metadata 無 SA 的 404 記資訊，不能冒稱切換完成。

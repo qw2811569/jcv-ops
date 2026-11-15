@@ -1,6 +1,8 @@
 # JCV 維運工具
 
-維運工具的原始碼現在集中在私人 [qw2811569/jcv-ops](https://github.com/qw2811569/jcv-ops)，之後 P2 封存仍可維護。平常不需手動安裝；機器上仍使用原有位置的工具與 timer（定時執行工作），這次沒有換路徑或更新程式。
+共用 Herdr 規則與 review-policy 的維護入口見 [workflow/README.md](workflow/README.md)；遷移只搬原件，不改各 repo 已安裝的規則文字。該頁的 `--installation` 驗收指令在來源切換後才應 PASS；切換前後收據、讀者與還原限制見 [遷移紀錄](docs/herdr-source-migration.md)。檢查仍用 `python3 -B scripts/check.py`。
+
+維運工具的原始碼現在集中在私人 [qw2811569/jcv-ops](https://github.com/qw2811569/jcv-ops)，之後 P2 封存仍可維護。維運服務仍使用原有位置的工具與 timer（定時執行工作）；共用 Herdr 規則另外依下列入口使用固定版本來源。
 
 | 目錄 | 放什麼 | 現役安裝位置 |
 |---|---|---|
@@ -9,6 +11,7 @@
 | `tools/` | 開發機快取維護工具 | `~/.config/jcv-development/tools/` |
 | `maintenance/` | 既有環境說明拆頁工具、測試及歷史說明 | `~/.config/jcv-development/maintenance/` |
 | `ci-control/` | CI 按需喚醒、guest 控制及 runner 登記程式 | `~/.local/share/jcv-ci-control/` |
+| `workflow/` | 共用 Herdr 規則與 review-policy 原件 | `~/.config/jcv-workflow/sources/jcv-ops/<commit>/` |
 | `docs/` | 原始審查文件、歷史對照與收錄清單 | 只供閱讀，不安裝 |
 
 `maintenance/` 是歷史維護程式，含有當時的絕對路徑與輸入假設，不能直接重跑。`p1-parallel/` 來源只剩 Python 快取，沒有原始碼可收；沒有把快取當成程式還原。
