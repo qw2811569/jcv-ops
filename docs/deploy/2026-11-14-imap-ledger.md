@@ -1,12 +1,29 @@
 # IMAP ledger 正式部署收據
 
+## 2026-11-16 06:16 Asia/Taipei：第五輪四項 minor 已修，送第六輪前檢查
+
+第六輪提交前外層 fullcheck 已讀回：`.tmp/ops11-check-receipts/20261115T221802Z-34fabcb0/`，summary SHA256 `83acf4f347ae8f9b616b729c9c99a26b0d16082d52031b2a4c1c46b9c27225d3`，控制清單 `fb0ca4d75f6a8224499cee555b84dae7bc1c4b8968052595ecdad90fed86442a`。五步 exit 0，十份輸出 SHA 符合；secret-policy 39筆／35個不同輸入與P4 Node一致；ledger 53/53、零 fail/skip/cancel/todo，unit verify exit 0；專案 export14／control30 與其餘六組均 OK（共116項），`jcv-ops checks PASS`。這是開發機外層結果，不是正式服務驗收。
+
+帳本尚未在正式機啟動，首日報告尚未產生。本人不用新增核准；Assistant要求stage繼續暫停，四項一起修完才交最終命令。第五輪 `d74167cfb914726c82445f81e654aaed7e791935` 已登錄0 blocker／0 major／4 minor，報告 `.tmp/ops11-review-round5.txt` SHA256 `be186d5578e0c6e06657cc493951f2733ee80e4791ea90bf684f72f1ad79f2f7`；Assistant已加第六輪，只看d74167c之後差異。尚未產生本次新提交／審查結果。
+
+- m1：JSON片段同時以原模式與re.S取樣，`dict.fromkeys`保留兩種切法聯集，不把6231f72原本會拒絕的反向換行形狀放行。新增Python-only token／sk假字串負件，以匯出函式確認不發佈batch；不加入要求P4結果相同的Node對照表，因為O1刻意更嚴格。不改P4函式／來源SHA、原事件bytes或白名單。
+- m2：rollback遇到 `data_file_not_regular`、ELOOP，或CLI僅回OSError無法確認原因時，保存transport／stdout／stderr及實際停止位置。本任務timers/services可能已停止，但helper／allowlist／wrapper／current可能尚未還原；不得當作WITHDRAWN_EVENTS_RETAINED。先以不跟隨連結的唯讀方式讀回site/status.json的型態／owner／mode，交Assistant判斷，不讀秘密或追讀連結，不自行改型態、移除FIFO／symlink或繞過安全讀取。其他回退邊界仍保留原事件／locks／site。
+- m3：新增DATA／SITE之外的根目錄負件，要求 `data_root_invalid`，並確認os.open完全沒被呼叫；原固定兩根正常路徑及symlink/FIFO負件維持通過。這是補原有規則覆蓋，沒有修改data_bytes實作或增加可讀根。
+- m4：舊「39種」用詞改為「39筆」。本輪對照維持39筆測試、**35個不同的實際raw輸入字串**，Node輸出新增動態計算的uniqueInputs。本機已由產生的cases逐筆去重確認39／35，真Node仍待外層。計數以傳入assertNonSecret的字串為準，不把plain／escaped重複輸入當新種類；未改過去原始收據輸出或SHA。
+
+本機 `.tmp/ops11-round5-fix-checks/receipt.json`：export14／control30，共44項通過；AST／bash-n通過，均為隔離檔案與假的systemd／Node／UID。`.tmp/ops11-round5-before-after/`以相同Python-only負件，d74167c被接受而測試失敗，聯集修正後拒絕、測試通過；沒有正式執行或GitHub寫入。P4 Node對照仍為原39筆，新增Python-only形狀不混入。
+
+控制清單 `.tmp/ops11-control-manifest.json` SHA256 **`fb0ca4d75f6a8224499cee555b84dae7bc1c4b8968052595ecdad90fed86442a`**（18檔），候選program.tar仍 **`51baaa55fb782ca3d5e53fbef35a671fe6fa9c1e26a0794a7c39a8ac38255bb0`**，未改P4repo或assets。第六輪整包檢查已在本節開頭列出，已匹配本版控制清單，不沿用前版整包結果。
+
+本輪外層檢查須驗五步exit0、十份輸出SHA、policy39筆／35不同輸入、ledger53零fail/skip、project八組14/30/8/5/13/12/21/13共116項。舊009f6752的通過不能替代本輪。回復點、WAIT_WINDOW75不撤線、全batch收件、不修G-DATA-03等邊界不變；正式stage／activate／daily／rollback、首日報告／du／全部真批次／P4 PR／自然publisher／proof／ready全未完成。
+
 ## 2026-11-16 05:09 Asia/Taipei：第四輪三項 minor 已修，送第五輪前檢查
 
-第五輪提交前外層 fullcheck 已讀回：`.tmp/ops11-check-receipts/20261115T220044Z-6cc238b2/`，summary SHA256 `4934fec3e5d91bcc06648acd6f6569c67505b3bbdf3d7969e3b94b260c766b33`，控制清單 `009f67522a71a01a01d9f090374910fffef2e7ca92b5610b4beb358ba939f7cd`。五步 exit 0，十份輸出 SHA 符合；secret-policy 39種與P4 Node一致；ledger 53/53、零 fail/skip/cancel/todo，unit verify exit 0；專案 export13／control29 與其餘六組均 OK（共114項），`jcv-ops checks PASS`。這是開發機外層結果，不是正式服務驗收。
+第五輪提交前外層 fullcheck 已讀回：`.tmp/ops11-check-receipts/20261115T220044Z-6cc238b2/`，summary SHA256 `4934fec3e5d91bcc06648acd6f6569c67505b3bbdf3d7969e3b94b260c766b33`，控制清單 `009f67522a71a01a01d9f090374910fffef2e7ca92b5610b4beb358ba939f7cd`。五步 exit 0，十份輸出 SHA 符合；secret-policy 39筆與P4 Node一致；ledger 53/53、零 fail/skip/cancel/todo，unit verify exit 0；專案 export13／control29 與其餘六組均 OK（共114項），`jcv-ops checks PASS`。這是開發機外層結果，不是正式服務驗收。
 
 正式帳本尚未安裝，首日報告尚未產生。本人不用新增核准；Assistant 明確要求stage先不動，修完交本人最終版。第四輪 `6231f72fa3dfb837c22d8d43c331356ce7c0e5b2` 已登錄0 blocker／0 major／3 minor，完整 `.tmp/ops11-review-round4.txt` SHA256 `9008578baecdd07eef6286da971e6870d95f378ee0706803009643d27d484557`。Assistant已加第五輪，只審6231f72之後這次差異；新工作樹不能沿用第四輪通過。
 
-- m1：JSON字串片段掃描補 `re.S`，對齊P4 `/gs`。新增「反斜線緊接真正換行，後接unicode escaped token／sk樣式」負件，確認不會發佈批次；外層秘密對照增加兩種字串各三種形式，從33增至39種。P4 e1f016b來源SHA及完整regex字串仍不變，Node對照待外層執行；不修改事件原bytes或跳過事件。
+- m1：JSON字串片段掃描補 `re.S`，對齊P4 `/gs`。新增「反斜線緊接真正換行，後接unicode escaped token／sk樣式」負件，確認不會發佈批次；外層秘密對照增加兩種字串各三種形式，從33增至39筆。P4 e1f016b來源SHA及完整regex字串仍不變，Node對照待外層執行；不修改事件原bytes或跳過事件。
 - m2：site_state 的status.json改經data_bytes，僅允許固定DATA／SITE兩根，dirfd逐層O_NOFOLLOW、O_NONBLOCK與一般檔案檢查；主current仍只readlink。stage的counter也改由同等data_bytes直接開檔，再fstat確認一般檔案，移除is_file／is_symlink先查後讀的空隙。新增site與stage counter正常路徑、symlink／FIFO負件。尚未證明正式status.json型態；activate在寫控制檔之前先以安全讀取驗site，若現場是symlink／FIFO便停止，不會改型態或追讀。
 - m3：下方「後續部署命令的實際參數」四條4e21舊SHA均改為本版SHA；更早的 `<POINT>`／33498命令所在草稿明標歷史、禁止執行。下方歷史測試／清單值只屬當時，不代替本次檢查。
 
@@ -283,15 +300,15 @@ python3 -B /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-11-ta
 回復點固定採用 `/opt/jcv-imap/backups/ops11-20261115T220854+0800-34a1de4e`，不再使用早稿 `<POINT>`。三個正式步驟分開執行、逐筆讀回；此刻都尚未執行：
 
 ```sh
-python3 -B imap-ledger/outer-operate.py stage --restore-point '/opt/jcv-imap/backups/ops11-20261115T220854+0800-34a1de4e' --expected-control-sha 009f67522a71a01a01d9f090374910fffef2e7ca92b5610b4beb358ba939f7cd
-python3 -B imap-ledger/outer-operate.py activate --restore-point '/opt/jcv-imap/backups/ops11-20261115T220854+0800-34a1de4e' --expected-control-sha 009f67522a71a01a01d9f090374910fffef2e7ca92b5610b4beb358ba939f7cd
-python3 -B imap-ledger/outer-operate.py daily --restore-point '/opt/jcv-imap/backups/ops11-20261115T220854+0800-34a1de4e' --expected-control-sha 009f67522a71a01a01d9f090374910fffef2e7ca92b5610b4beb358ba939f7cd
+python3 -B imap-ledger/outer-operate.py stage --restore-point '/opt/jcv-imap/backups/ops11-20261115T220854+0800-34a1de4e' --expected-control-sha fb0ca4d75f6a8224499cee555b84dae7bc1c4b8968052595ecdad90fed86442a
+python3 -B imap-ledger/outer-operate.py activate --restore-point '/opt/jcv-imap/backups/ops11-20261115T220854+0800-34a1de4e' --expected-control-sha fb0ca4d75f6a8224499cee555b84dae7bc1c4b8968052595ecdad90fed86442a
+python3 -B imap-ledger/outer-operate.py daily --restore-point '/opt/jcv-imap/backups/ops11-20261115T220854+0800-34a1de4e' --expected-control-sha fb0ca4d75f6a8224499cee555b84dae7bc1c4b8968052595ecdad90fed86442a
 ```
 
 需要撤線時的實際命令：
 
 ```sh
-python3 -B imap-ledger/outer-operate.py rollback --restore-point '/opt/jcv-imap/backups/ops11-20261115T220854+0800-34a1de4e' --expected-control-sha 009f67522a71a01a01d9f090374910fffef2e7ca92b5610b4beb358ba939f7cd
+python3 -B imap-ledger/outer-operate.py rollback --restore-point '/opt/jcv-imap/backups/ops11-20261115T220854+0800-34a1de4e' --expected-control-sha fb0ca4d75f6a8224499cee555b84dae7bc1c4b8968052595ecdad90fed86442a
 ```
 
 上述命令會寫入的正式控制檔／資料根、gate 範圍、排程保護、回退與保留事件規則，沿下方部署草稿。任何 JC-51／其他維運造成的 program 或控制檔 drift 都應停下，不能用此回復點覆寫較新工作。這份文件與 `imap-ledger/` 目前仍待外層 Git 提交；Node checks、Claude 同 head 獨立 review、正式安裝與驗收尚未完成，不 ready。

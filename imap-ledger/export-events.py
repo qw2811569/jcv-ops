@@ -59,7 +59,8 @@ def assert_nonsecret(raw):
                 spaced = re.sub(r'[\s\ufeff]', ' ', value)
                 require(not UNSAFE.search(value) and not UNSAFE_ASCII.search(value)
                         and not UNSAFE_ASCII.search(spaced), 'secret_pattern')
-                for token in re.findall(r'"(?:[^"\\]|\\.)*"', value, re.S):
+                pattern = r'"(?:[^"\\]|\\.)*"'
+                for token in dict.fromkeys(re.findall(pattern, value) + re.findall(pattern, value, re.S)):
                     try:
                         decoded = json.loads(token)
                     except ValueError:

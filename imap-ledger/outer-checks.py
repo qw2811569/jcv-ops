@@ -64,6 +64,7 @@ def prepare_policy_check(task, directory):
   if (code !== item.expected) throw new Error('P4 policy fixture mismatch:' + item.id);
 }
 console.log(JSON.stringify({status: 'SECRET_POLICY_PARITY_PASS', cases: cases.length,
+  uniqueInputs: new Set(cases.map(item => item.raw)).size,
   sourceSha256: 'ced6e991d9d19880717db296b0ebf1ef310ddcd28b5458c9af7401ad520de276'}));
 """
     path = directory / 'p4-secret-policy.mjs'

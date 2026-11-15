@@ -105,6 +105,16 @@ class ExportBoundary(unittest.TestCase):
             path.unlink()
         self.assertEqual(list(self.output.glob('batch-*')), [])
 
+    def test_python_union_keeps_pre_dotall_newline_rejections(self):
+        # Python intentionally rejects more than P4: no parity fixture for this.
+        prefix = '"a' + '\\' + '\n' + '"'
+        for hidden in [r'\u0074oken', r'\u0073k-' + 'x' * 16]:
+            path, _ = self.record({'note': prefix + hidden + '"'})
+            with self.assertRaisesRegex(RuntimeError, '^secret_pattern$'):
+                module.export(self.ledger, self.data, self.output)
+            path.unlink()
+        self.assertEqual(list(self.output.glob('batch-*')), [])
+
     def test_writer_between_passes_cannot_publish_batch(self):
         self.record({'code': 'ledger_failed'})
         original = module.collect

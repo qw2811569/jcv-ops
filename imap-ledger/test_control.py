@@ -432,6 +432,16 @@ class LifecycleBoundary(unittest.TestCase):
         with self.assertRaises(OSError):
             control.data_bytes(link / 'receipt.json')
 
+    def test_artifact_reader_rejects_unapproved_root_before_open(self):
+        outside = self.home / 'unapproved-root'
+        outside.mkdir()
+        path = outside / 'synthetic.json'
+        path.write_bytes(b'{}\n')
+        with patch.object(control.os, 'open') as opened:
+            with self.assertRaisesRegex(RuntimeError, '^data_root_invalid$'):
+                control.data_bytes(path, root=outside)
+        opened.assert_not_called()
+
     def test_counter_reader_rejects_symlink_and_fifo(self):
         self.prepare_daily()
         path = self.data / 'state/finmind-calls.json'
