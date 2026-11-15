@@ -1,5 +1,21 @@
 # IMAP ledger 正式部署收據
 
+## 2026-11-15 15:53 Asia/Taipei：核對 Assistant 外層正式機唯讀收據
+
+本 worker 直接讀取 Assistant（t2d）外層代跑留下的 `.tmp/ops11-native/20261115T074338Z-31ed98fd/`，未重新連正式機。`transport.json` 記錄 `sshExitCode=0`、target IP `34.80.207.76`、本機 identity 為 `jcv-code-dev`／`serious-courage-498515-g0`；stdout SHA256 為 `6fc2eb12f56db094ed3ce92182566abef66e47b712133dad579dbd00708d14c8`，與 transport receipt 一致。stdout timestamp `2026-11-15T07:43:40.284942+00:00`（台北 15:43:40）；目錄名稱 timestamp 為 `20261115T074338Z`。
+
+核對到的部署前現況：
+
+- guest metadata 是 `jcv-dev`／`jcv-dev-joyce-20260605`／instance `6713727124463636319`；program current 是 `/opt/jcv-imap/releases/7ac2b61667b36be241ae4e14e2e7503c12a8d74a496e106fbc8cb236a5365291`，manifest SHA256 `dd9852f1713cc4f44499971af98c3a7e0fd3b74e303829bb2c12cc083a033a78`，1,366 項、0 mismatch，source `7322426749e678205681b244a00ddad599c0d286`。
+- wrapper `/opt/jcv-imap/bin/run-production.sh` SHA256 `468947ede9902894537b2d50e0b78031f6f4cb97282ecf4cf6ae8a9d72def17f`；執行 `run-live.mjs` 時已帶 `--scheduled --run-date "$imap_run_date" --root "$IMAP_DATA_ROOT" --judgment-bundle-id "$imap_judgment_id"`，但目前沒有 ledger root 參數。
+- `jcv-imap` 是 uid/gid 998，資料根 `/var/lib/jcv-imap` 為 owner `jcv-imap:jcv-imap`、0700；site `/srv/jcv-imap/site` 為 `jcv-imap:www-data`、2750，current 指向 `releases/20261030-2000-df56be70`。預測帳本與 `runs/ledger-failures` 均不存在。
+- 正式主流程 timeout 30min，service `User/Group=jcv-imap`、`PrivateNetwork=no`，現有 drop-in 為 `30-imap-r026-timeout.conf`。`jcv-imap.timer` active/enabled；下一次 Mon 2026-11-16 15:10 Asia/Taipei，符合避開主流程時段。watchdog timer active。`jcv-imap-ledger.service` 與 `.timer` 均 `LoadState=not-found`。
+- `/opt/jcv-imap`、`/var/lib/jcv-imap`、`/srv/jcv-imap/site` 所在 filesystem 實測 total 103,865,303,040 bytes、used 54,879,535,104 bytes、free 48,968,990,720 bytes（約 45.6 GiB）。沒有 IMAP path 的 kernel lock；`.writer` 不存在；`raw/*.json.gz` 364 個。
+- `/var/lib/jcv-imap/runs/latest.json` SHA256 `d1c2401fc5d98c547e0b0d134c8a6894c88c8e62f48a3bd2774d8d80ac34a7b2`，讀回 `status=STOP`、`reasonCode=G-DATA-03`、runDate `2026-11-14`、scope `full`。這是部署前既存狀態，只記錄、不在本任務修復。
+- service 最近一次 start 為 Sat 2026-11-14 10:00 Asia/Taipei，exit status 2；這是週六主流程執行，不能視作帳本驗收。
+
+Assistant 外層表示以上輸出來自已核准唯讀 probe。原始 `transport.json`、`stdout.txt`、`stderr.txt`、`probe.py` 保存在任務 `.tmp/ops11-native/`，不提交 Git。正式機尚未變更，正式回復點尚未保存；在製作/送出任何候選封包或變更前，仍需依交接單再保存現場 current、wrapper、unit/drop-in 與非秘密設定的完整原件及 SHA。
+
 ## 2026-11-14 21:29 Asia/Taipei：採用 Assistant 外層代跑 IP，取消舊補查
 
 本 worker 於 21:29 收到並記錄 Assistant（t2d）的外層唯讀代跑結果；代跑命令如下，精確起訖時間未提供，21:29 是本 worker 接收後記錄的時間：
