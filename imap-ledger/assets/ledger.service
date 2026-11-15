@@ -1,0 +1,9 @@
+[Unit]
+Description=JCV IMAP offline daily blindspot ledger
+[Service]
+Type=oneshot
+# O1 supplies absolute IMAP_REPO_ROOT, IMAP_DATA_ROOT, IMAP_LEDGER_ROOT in this non-secret configuration.
+EnvironmentFile=/etc/jcv-imap-ledger.conf
+ExecStart=/bin/sh -c 'exec node "$IMAP_REPO_ROOT/lecture/新手投資講座/industry-map/ledger/daily.mjs" --close-previous-day --root "$IMAP_DATA_ROOT" --ledger-root "$IMAP_LEDGER_ROOT"'
+PrivateNetwork=yes
+NoNewPrivileges=yes

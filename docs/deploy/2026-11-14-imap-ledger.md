@@ -1,5 +1,285 @@
 # IMAP ledger 正式部署收據
 
+## 2026-11-15 22:39 Asia/Taipei：外層重跑全部通過，提交及第一輪獨立 review 待外層執行
+
+正式帳本尚未安裝，首日報告尚未產生；QA 補件後原檢查入口已全部通過。本人不需重新核准部署，下一步是外層提交本任務檔案並啟動第一輪唯讀 Claude review，收到 findings 後再決定是否可 stage。
+
+Assistant（t2d）22:35 在開發機代跑原 `outer-checks.py`，本 worker 逐份讀回 `.tmp/ops11-check-receipts/20261115T143528Z-c563b305/` 的 summary、stdout、stderr；六份 stdout/stderr SHA 全部重算一致。這是外層執行、worker 讀回，不冒稱本 worker 執行 Node。
+
+| 檢查 | 實際讀回 | stdout SHA256 |
+| --- | --- | --- |
+| Node | `v24.13.1`；exit 0；0.007 秒 | `adc2fc6c2cfc7713e5d938152d45594a33c82a28857fb99667a5a5388c399e1a` |
+| ledger | 53 項、pass 53、fail 0、cancelled 0、skipped 0、todo 0；exit 0；46.535 秒 | `97d3c77460448d1a937521a4b186709c3adc24ccbc20d1af6e50a2153c210b51` |
+| 專案檢查 | `jcv-ops checks PASS`；Python／shell／Node 語法通過，六組隔離測試均 OK；exit 0；16.483 秒 | `ced3219c8f7688a09d29ea9fb14584dcbf01b64b92f88796ad39dbfd20bad4ea` |
+
+Node／ledger stderr 均空，SHA256 `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`；專案 stderr 是 unittest 正常報告，所有組別 OK，SHA256 `485a66b523760add989d3a446bab622b12fd53f4903cff3f95258eb4b2351bd5`。專案語法檢查涵蓋 `.py=47`、`.sh=6`、`.mjs=2`。主流程、ledger、projection 測試使用的是候選 bytes 與另加的合成 fixture，不是正式市場資料或正式服務驗收。
+
+失敗前同一入口是 53 項中 16 過、37 失敗；只補 QA 歷史檔、未改 runtime 或測試後，現在 53 項全過。候選 tar SHA 仍為 `51baaa55fb782ca3d5e53fbef35a671fe6fa9c1e26a0794a7c39a8ac38255bb0`；控制清單 SHA 仍為 `3b9615d3e39b7da3b0af65b4b764e8d88f6736ae88b6fd10dc048c97cb44f32f`。原失敗收據保留，沒有被成功收據覆蓋。
+
+### 提交前秘密掃描與範圍
+
+本 worker 在開發機以 Python 對本任務 18 個待提交原始檔／收據檔，以及候選 tar 的 1,386 個一般檔案，執行明確秘密簽章及字面憑證模式掃描：private key、GitHub token、AWS access key、Google API key、長字面 credential、JWT；命中 0，沒有輸出任何值。收據 `.tmp/ops11-secret-scan.json`。本機沒有 `gitleaks`，所以不宣稱執行過 gitleaks 或完整 Git history 掃描；這筆是本次候選與待提交內容的有限規則掃描。
+
+只提交 `imap-ledger/` 與本收據；`.tmp/` 內封包、原始收據、QA、掃描結果與 reviewer brief 全部留在本機，不進 Git。Git index、commit、Herdr status 與 reviewer 程序均依最新執行邊界交外層處理。本 worker `git diff --check` 通過。
+
+第一輪 reviewer brief 在 `.tmp/ops11-review-brief.md`；需先提交，再用 fresh Claude `claude --permission-mode plan` 互動子程序審查 `main...HEAD` 的任務差異、凍結候選與操作來源。main 在任務開始後已有其他任務進入，不能把 `git diff main HEAD` 顯示的基底新增檔案差異誤認為本任務刪除；本任務不合併或 rebase 共享分支。
+
+此時尚未開啟 reviewer、沒有 review round 紀錄，也尚未 stage、追加 allowlist、啟用服務或產出正式報告。這筆離線通過不代替原生 unit 合併值、首日盲點報告／du、主流程下一次自然排程、正式事件匯出與 GitHub 備份讀回；不 ready。
+
+## 2026-11-15 22:34 Asia/Taipei：離線測試失敗已定位為 QA 缺件，已補件待外層重跑
+
+正式帳本仍未安裝，首日報告尚未產生；本次只修開發機 QA 材料。本人不需重新核准部署，下一步由 Assistant 外層代跑原 `outer-checks.py`，通過並讀回後才進提交、獨立 review 與 stage。
+
+### 外層失敗收據（保留，不算通過）
+
+Assistant（t2d）22:27 在開發機執行原檢查入口，收據 `.tmp/ops11-check-receipts/20261115T142747Z-5d050ad4/`：
+
+- `node --version` exit 0，讀回 `v24.13.1`，符合 >=22。
+- ledger tests 53／pass 16／fail 37／skip 0，exit 1；開始 `2026-11-15T14:27:49.337645+00:00`，耗時 2.798 秒。
+- `ledger-stdout.txt` SHA256 `072762481bc3081b07793ddc3bca0d559ead94e500639c8561b419edc9e089f9`；stderr 空。`scripts/check.py` 因前項失敗尚未執行。
+- 9 項 `ENOENT` 與 28 項 `G-ENG-02: missing or ambiguous adopted approval`。尚無 staging／allowlist／unit／wrapper 變更。
+
+### 原因、實際修正與讀回
+
+`ledger/fixtures.mjs` 呼叫 `test/core-fixtures.mjs` 的 `syntheticApproval()`，需要複製歷史 research 目錄，再讀 `research/approvals/2026-10-09-a.json`。QA 原先只有正式候選需要的 research 閉包，缺了歷史測試材料；該函式先把暫存 root 存入共用變數才讀 approval，第一次缺檔拋錯後，後續案例共用這個尚未組好的 root，因此找不到採用核准。失敗堆疊與原始碼可對應兩類錯誤，沒有改測試或放寬核准 gate。
+
+已由同一個 `4330349` 補入 QA 專用的七檔：`research/approvals/2026-10-09-a.json`、`2026-10-09-a-dates-v2.json`；`research/judgment/2026-10-08-legacy929.json`；`research/proposals/2026-10-09-headlines.json`、`2026-10-09-periodend.json`；`research/reviews/2026-10-09-headlines-codex-review.md`、`2026-10-09-rubric-v2-codex-review.md`。以上路徑均相對 `lecture/新手投資講座/industry-map/`。
+
+同步修正 `imap-ledger/build-bundle.py`：QA 複製候選 bytes 後，只補缺少的歷史 research 材料；禁止任何 QA 支援檔覆寫不同的 runtime bytes，並在材料準備後逐項重核 manifest。現有 `owner-rulings.jsonl` 與所有正式 research／程式都保留候選 bytes；沒有用移動中的 HEAD 取代它們。
+
+本 worker 實跑 Python 重新組包至 `.tmp/ops11-release-qa-fixed/`；與原候選的 tar SHA256 均為 **`51baaa55fb782ca3d5e53fbef35a671fe6fa9c1e26a0794a7c39a8ac38255bb0`**，manifest 仍是 `b3e8838425542c544a6f36751aa37ef8f57d7d5feb295c4c876b28c0f61df677`。七檔以新增方式補到原 QA；原 tar／payload 未寫入。已逐項核對 QA 與 payload 的 1,385 項 SHA，以及 a 核准／日期續版／judgment 的 12 次引用 SHA（6 個不同參考檔），全部符合。Python AST 檢查通過；尚未由本 worker 執行 Node。
+
+本機修正收據 `.tmp/ops11-qa-approval-repair.json` 保留每個補件的來源 SHA／大小、失敗計數、重建 SHA 與靜態讀回；`.tmp/ops11-release-4330349/qa-support-receipt.json` 記錄完整 QA 額外材料。不把靜態檢查當成 Node 測試已通過，也尚未證明正式安裝／每日執行。
+
+`build-bundle.py` 新 SHA256 `74c65cdd41d017a6e6b6f5e3133ad64f160291571a112204a646b39bc869179c`；控制清單 `.tmp/ops11-control-manifest.json` 新 SHA256 **`3b9615d3e39b7da3b0af65b4b764e8d88f6736ae88b6fd10dc048c97cb44f32f`**。它取代下方歷史控制 SHA；後續命令的 `--expected-control-sha` 已更新，正式操作原始碼與 assets 沒有改動。
+
+### 下一個外層命令（原入口，不連正式機）
+
+cwd：`/home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-11-task`
+
+```sh
+python3 -B /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-11-task/imap-ledger/outer-checks.py
+```
+
+會更新 Herdr status，並新增 `.tmp/ops11-check-receipts/<時間>-<唯一碼>/` 及其合成測試暫存檔；依序跑 Node 版本、53 項 ledger 測試、`scripts/check.py`，失敗即停。不改正式機、候選 tar、Git index 或憑證。需回傳新收據目錄，逐項讀回才算通過；尚不執行 stage。
+
+## 2026-11-15 22:21 Asia/Taipei：外層回復點已保存並核對，下一步為開發機離線檢查
+
+本人 22:08 在外層執行 `python3 -B imap-ledger/outer-backup.py`；本 worker 只讀回現有收據，未重新 SSH。收據目錄：
+
+```text
+/home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-11-task/.tmp/ops11-backup-receipts/20261115T140853Z-ed616fce
+```
+
+| 項目 | 已核對讀回 |
+| --- | --- |
+| sshExitCode／stderr | `0`／空；stderr SHA `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855` |
+| stdout SHA256 | `9e090e2cb6bb4a6c94c3b488bb7c8c3a2a57d18494940a98acc75e16ee3a38e9`，實際檔案重算符合 |
+| 實際 probe source SHA256 | `904d0d818552ac455153419d3d8a5485284840b341fae69d60e3796449100b50`，與 receipt/source.py 及目前工作樹原件一致 |
+| 共用環境 check | Assistant 外層 `PASS`，revision `136`，state SHA `28704946120cef55250b49e6f0af47a219a2ef69b6b8ae01691b5a44bb43f7b5` |
+| 正式回復點 | `/opt/jcv-imap/backups/ops11-20261115T220854+0800-34a1de4e` |
+| 正式收據時間 | `2026-11-15T22:08:54.891258+08:00`（台北） |
+| 原封包與 runtime | `previousApprovedTarSaved=true`、`runtimeChanged=false`；program 仍是核准基底 `7ac2b616…65291` |
+| 控制檔 | 13 檔已保存 owner／mode／SHA；ledger service/timer、export service/timer、ledger.conf 共 5 個預期不存在項均已記錄 |
+| allowlist 原件 SHA | `21b7ea36bbacca5a87141b381c29de32468ca3a59f8114f182b7f1f60e2cacf9` |
+| 現場 imap-admin 原件 SHA | `0e6de078e2b4a06ebdc16d4e970f7eba922b6af947d240517591f343ec89c577` |
+| wrapper SHA | `468947ede9902894537b2d50e0b78031f6f4cb97282ecf4cf6ae8a9d72def17f`，與 15:43 預檢相同 |
+| site／latest | current `releases/20261030-2000-df56be70`；site status SHA `6664643fa2d1b9873db1a27af902d86bc649955732676d3c172ca1bbef3917ce`；latest SHA `d1c2401fc5d98c547e0b0d134c8a6894c88c8e62f48a3bd2774d8d80ac34a7b2` |
+| 主流程下次 | `Mon 2026-11-16 07:10:00 UTC`，即週一 11/16 台北 **15:10**；timer enabled/active |
+
+這筆只完成回復點保存；尚未 stage、追加 root allowlist、改 helper、啟用帳本或執行 daily。既存 `STOP / G-DATA-03` 仍由 JC-51 處理，本任務不修復。
+
+### 送 Node 前的 QA 材料修正（候選 tar 不變）
+
+本 worker 靜態核對發現 QA 副本原先缺少 `industry-map/test/core-fixtures.mjs` 與 `docs/specs/imap/reviews/2026-10-09-p2-claude-review.md`，因此沒有送出會立即缺檔的 Node 命令。已從同一個 `4330349` 加入 QA 專用 test/fixtures 與必要 review fixture，並同步修正 `build-bundle.py` 的 QA 產生步驟；它們沒有進入正式候選 tar。缺件紀錄保存在 `.tmp/ops11-qa-preparation-negative.json`。
+
+`.tmp/ops11-qa-static-validation.json` 已核對 57 個模組、219 個相對 import、1,385 項 QA runtime/dependency bytes；候選 tar SHA 仍為 `51baaa55fb782ca3d5e53fbef35a671fe6fa9c1e26a0794a7c39a8ac38255bb0`。Node 尚未執行，以上只證明 QA 材料閉合。
+
+新增外層檢查入口 `imap-ledger/outer-checks.py`，SHA256 `7f14d82722963cf3c9754895fffbf95d419b26f6d49376440ad6f1584ab7b014`。由於 QA 製作工具與檢查入口更新，控制檔清單已重新凍結為 `.tmp/ops11-control-manifest.json`，SHA256 **`135f14d8d7d0d0c743ca7c24766ee827217c0760baef9b706cef44ea822e1858`**。先前草稿的 control SHA 已被此值取代；舊值會被 client 拒絕，不能略過檢查。
+
+### 下一個外層命令（只在開發機跑，沒有 SSH）
+
+cwd：
+
+```text
+/home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-11-task
+```
+
+完整命令：
+
+```sh
+python3 -B /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-11-task/imap-ledger/outer-checks.py
+```
+
+此命令依序執行 `node --version`（要求 >=22）、候選 QA 的 `ledger.test.mjs`／`activation.test.mjs`／`projection.test.mjs`，再執行 `python3 -B scripts/check.py`。先核候選 tar／manifest 及 QA 全部 runtime bytes；只在開發機執行，未取得第一項成功結果就不進下一項。任何失敗停止，stdout／stderr／exit／elapsed 保留，不把失敗或 skip 算通過。
+
+會寫入／變更：
+
+- 更新 Herdr status 為「回復點已保存，執行離線驗收」（38%，預估 18h）。UI 更新失敗不取代實際檢查收據。
+- 新增本任務 `.tmp/ops11-check-receipts/<UTC時間>-<唯一碼>/`，包含每項 stdout、stderr、exit code、時間及 SHA；合成 fixture 的暫存目錄也限制在該次 `tmp/`，並以 `IMAP_FINMIND_ENV_FILE` 指向不存在的合成測試路徑。
+- Node 測試可能在 QA 副本的 `.tmp/` 產生合成投影；不改正式候選 tar、Git index、正式機、研究 canonical 或現有憑證。此步不會執行 npm install/build、行情或正式 publisher。
+
+請回傳新增的收據目錄。stdout 的 `CHECK_COMMANDS_EXIT_ZERO_NEEDS_REPORT_READBACK` 只表示三條命令 exit 0；還需本 worker 逐份讀回 tests/fail/skip 才能算驗收通過。timeout/非零時先停，不直接送 stage。
+
+### 後續部署命令的實際參數（仍須 checks／commit／獨立 review 通過）
+
+回復點固定採用 `/opt/jcv-imap/backups/ops11-20261115T220854+0800-34a1de4e`，不再使用早稿 `<POINT>`。三個正式步驟分開執行、逐筆讀回；此刻都尚未執行：
+
+```sh
+python3 -B imap-ledger/outer-operate.py stage --restore-point '/opt/jcv-imap/backups/ops11-20261115T220854+0800-34a1de4e' --expected-control-sha 3b9615d3e39b7da3b0af65b4b764e8d88f6736ae88b6fd10dc048c97cb44f32f
+python3 -B imap-ledger/outer-operate.py activate --restore-point '/opt/jcv-imap/backups/ops11-20261115T220854+0800-34a1de4e' --expected-control-sha 3b9615d3e39b7da3b0af65b4b764e8d88f6736ae88b6fd10dc048c97cb44f32f
+python3 -B imap-ledger/outer-operate.py daily --restore-point '/opt/jcv-imap/backups/ops11-20261115T220854+0800-34a1de4e' --expected-control-sha 3b9615d3e39b7da3b0af65b4b764e8d88f6736ae88b6fd10dc048c97cb44f32f
+```
+
+需要撤線時的實際命令：
+
+```sh
+python3 -B imap-ledger/outer-operate.py rollback --restore-point '/opt/jcv-imap/backups/ops11-20261115T220854+0800-34a1de4e' --expected-control-sha 3b9615d3e39b7da3b0af65b4b764e8d88f6736ae88b6fd10dc048c97cb44f32f
+```
+
+上述命令會寫入的正式控制檔／資料根、gate 範圍、排程保護、回退與保留事件規則，沿下方部署草稿。任何 JC-51／其他維運造成的 program 或控制檔 drift 都應停下，不能用此回復點覆寫較新工作。這份文件與 `imap-ledger/` 目前仍待外層 Git 提交；Node checks、Claude 同 head 獨立 review、正式安裝與驗收尚未完成，不 ready。
+
+## 2026-11-15 18:30 Asia/Taipei：候選封包及外層操作草稿已產生，尚未部署
+
+本節是工作樹內實際產物與外層執行草稿。正式機仍未變更；本 worker 未執行 Node、SSH、Herdr status 或 Git 寫入。所有外層命令均先停止於一次操作的讀回，不串接自動部署；任何錯誤先保留收據，stage／activate 已動控制檔時執行下面的撤線命令。
+
+### 本機產物與檢查
+
+| 項目 | 實際值 |
+| --- | --- |
+| 核准來源 | `43303490175a6f33727d6f8b886aea42bc1aef63` |
+| 候選 | `.tmp/ops11-release-4330349/program.tar`；21,463,040 bytes |
+| 候選 SHA256 | `51baaa55fb782ca3d5e53fbef35a671fe6fa9c1e26a0794a7c39a8ac38255bb0` |
+| 候選 manifest | `.tmp/ops11-release-4330349/bundle-manifest.json`；SHA256 `b3e8838425542c544a6f36751aa37ef8f57d7d5feb295c4c876b28c0f61df677`；1,385 項 |
+| 控制檔清單 | `.tmp/ops11-control-manifest.json`；SHA256 `33498d13f5dd3f3f6bd1859b23498a0d8f1e9a444b98dfe2c1acf5e43eb0116a` |
+| 原封包／撤線版本 | `7ac2b61667b36be241ae4e14e2e7503c12a8d74a496e106fbc8cb236a5365291`；原 tar 仍在 `/home/chenkuichen/.local/share/jcv-imap-v351-20261029/pipeline-code-r2.tar` |
+| 製作工具 | `imap-ledger/build-bundle.py`；只用 Python／Git 讀取，不執行 Node 或 npm |
+
+候選保留原包 1,366 項中的 1,364 項完全相同，只以核准 commit 的原始 bytes 替換 `pipeline/run-live.mjs`、`lib/snapshot-validation.mjs`，新增 ledger 16 項與 schema 3 項。依賴、calendar、research、renderer、publisher 及其他主流程程式不變；這是混合既有核准基底的 O1 closure，manifest 的 `o1Extension` 明列來源與例外，不宣稱全包都等於 repo HEAD。`run-live` 另傳 `failureMessage`，但保留的 publisher 仍依原介面處理，沒有順帶更新失敗處理、研究或 G-DATA-03。
+
+實跑 `python3 -B imap-ledger/build-bundle.py ...` 成功；相對 import 191 個有對應檔。以另一輸出目錄重建，兩份 tar SHA 完全相同。Python AST 全檔語法檢查與 `bash -n imap-ledger/assets/wrapper` 通過。`python3 -B imap-ledger/test_export.py` 五項隔離檢查通過：原 bytes／增量去重／輔助 sourcePath、dangling writer 不移除、hash 篡改與 symlink 拒絕、假秘密拒絕、兩次掃描間 writer 變動拒絕；均只寫任務 `.tmp/`。
+
+`.tmp/ops11-gate-validation.json` 記錄 repo 版 gate 對實際 tar 的負／正檢查：原 gate 以 `scope` 拒收；只追加候選需要的 ledger 精確路徑後，1,385 項逐檔檢查通過，未核准 ledger 路徑及 `.env` 仍拒收。這是 repo 模板的離線檢查，尚未證明正式 root helper 相同。真正 stage 會使用回復點保存的現場 helper bytes，只在 `bundle_path` 插入 16 個精確 ledger 路徑，保留其他邏輯，並用現場 `verify_manifest` 再驗；形狀或 API 不符即停。
+
+### approved-bundles 條目（提案，禁止整份覆蓋現場清單）
+
+`.tmp/ops11-release-4330349/approved-bundles-entry.json` 依既有 schema 準備：
+
+```json
+{
+  "schema": "imap.approved-program/v1",
+  "bundleSha256": [
+    "7ac2b61667b36be241ae4e14e2e7503c12a8d74a496e106fbc8cb236a5365291",
+    "51baaa55fb782ca3d5e53fbef35a671fe6fa9c1e26a0794a7c39a8ac38255bb0"
+  ]
+}
+```
+
+現場清單可能還有其他 SHA／欄位，因此 `stage-program.py` 只追加新 SHA，完整保留其他原值；以保存的現場 SHA 擋掉併發變更。實際現場清單尚未完整讀回，由第一個外層回復點操作驗 schema、原封包仍在清單及保存原件。不可把提案檔直接 `cp` 到正式機。
+
+### 第一個需要外層執行的命令：保存回復點
+
+執行端是 **開發機 jcv-code-dev**，cwd 固定為：
+
+```text
+/home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-11-task
+```
+
+完整命令（一次執行，無需另組 SSH／redirect）：
+
+```sh
+python3 -B /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-11-task/imap-ledger/outer-backup.py
+```
+
+會執行／寫入：
+
+- 先由外層執行現役 `shared-context.py check`，並核 CLI 的 revision／SHA 與共用頁前後一致。18:21 本 worker 讀到共用頁已升為 revision **136**／state SHA `28704946120cef55250b49e6f0af47a219a2ef69b6b8ae01691b5a44bb43f7b5`，因此先前外層 revision 135 PASS 不當成本次新的驗證。這一步只依既有 check 建必要鎖檔，不改共用頁或 state。
+- 更新 Herdr status 為「候選封包已備妥，保存正式回復點」；這是外層執行的 Herdr 狀態寫入。UI 更新若失敗，備份仍有獨立收據。
+- 沿既有 Google SSH key、固定 host key alias、`sudo -n python3 -I -B -` 入口執行 `save-restore-point.py`；驗正式 metadata、program／wrapper／完整 manifest closure、無 writer、無 `.writer`、核准清單含原 SHA、磁碟 reserve，取得既有 deployment/run kernel locks，絕不刪鎖。
+- 正式機只建立 `/opt/jcv-imap/backups/ops11-<台北時間>-<唯一碼>/`（root:root、0700），保存 program tree、current target、wrapper、root adapters、approved-bundles、active-judgment-id、相關 unit／drop-in、已存在的非秘密 ledger.conf、原 owner／mode／SHA／缺件表及 timer 狀態。前一個 approved tar 若在 accepted/ 且 SHA 相符也保存；若沒有，收據明列 `previousApprovedTarSaved=false`，原 release 與完整 program 備份仍保留，原 exact tar 仍在開發機。
+- 開發機只新增本任務 `.tmp/ops11-backup-receipts/<UTC時間>-<唯一碼>/`，保存 check stdout/stderr、SSH stdout/stderr、實際腳本、transport.json。沒有 service start/stop、program/site 切換、設定或市場資料寫入，不讀 `/etc/jcv-imap.env`。
+
+`save-restore-point.py` SHA256 `904d0d818552ac455153419d3d8a5485284840b341fae69d60e3796449100b50`；`outer-backup.py` SHA256 `8c43bba300c4d119420c96a7ccca0356a5c326a666a94e1ba92be8e3cc9b3b55`。請回傳此次新增的本機收據目錄與 stdout；必須 `sshExitCode=0` 且有完整 `receipt.json`，再採用其中 `directory` 作以下 `<POINT>`。不要猜 POINT。若 source／program／wrapper 因 JC-51 或其他人前進，會停在 drift，不覆蓋、不接管。
+
+窗口限制：避開 watchdog 的 :04–:06、:34–:36，已有 kernel lock 就停；不晚於週一 11/16 **15:00 台北**啟動變更，為 15:10 主流程保留十分鐘。失敗或逾時保留已產出的目錄，不重試／清鎖，先讀收據。CHECK 未 PASS 時不連正式機。
+
+### 後續外層命令草稿：先檢查與審查，逐步讀回後才變更
+
+以下 cwd 均為上述任務工作樹；`<POINT>` 必須換成第一步成功回傳的完整正式機回復點路徑。先跑開發機 Node 的隔離 ledger 檢查，原件是候選 bytes 的 QA 副本，沒有正式資料或真實行情：
+
+```sh
+node --test --test-isolation=none ".tmp/ops11-release-4330349/qa/lecture/新手投資講座/industry-map/ledger/ledger.test.mjs" ".tmp/ops11-release-4330349/qa/lecture/新手投資講座/industry-map/ledger/activation.test.mjs" ".tmp/ops11-release-4330349/qa/lecture/新手投資講座/industry-map/ledger/projection.test.mjs"
+```
+
+接著由外層跑專案必要檢查（會含 Node），保留完整 exit／fail／skip：
+
+```sh
+python3 -B scripts/check.py
+```
+
+Git 寫入也由外層做；只包含本任務明確路徑，尚未執行：
+
+```sh
+git add -- imap-ledger docs/deploy/2026-11-14-imap-ledger.md
+git commit -m 'feat(ops11): prepare pinned ledger bundle and guarded deployment operations' -- imap-ledger docs/deploy/2026-11-14-imap-ledger.md
+```
+
+必須先有上述 checks、秘密掃描與 Herdr 指定 Claude 同 head 獨立 review（至多兩輪、major 以上必修），不能把本 worker 的 AST／fixture 檢查冒充 fresh review。review 範圍是本文件與 `imap-ledger/`，以及候選逐檔 manifest／相對 base 的差異；不讀實際帳本事件、憑證或其他服務資料。尚未執行 review、reviewed 或 ready。
+
+checks／review 通過且回復點核對後，staging 與 root 核准清單更新命令：
+
+```sh
+python3 -B imap-ledger/outer-operate.py stage --restore-point '<POINT>' --expected-control-sha 33498d13f5dd3f3f6bd1859b23498a0d8f1e9a444b98dfe2c1acf5e43eb0116a
+```
+
+這會傳送 exact tar，在正式 `/opt/jcv-imap/incoming/` 驗 SHA、member/type/size、逐檔 manifest、相容基底差異及現場 gate。只新增 `/opt/jcv-imap/releases/51baaa55...255bb0/`、`accepted/<完整SHA>/bundle.tar`、回復點的 `staged.json`，並原子追加 root allowlist 及 helper 的精確 ledger path 白名單。program current、site、units 和主流程不啟動；不走會 rebuild 的 legacy `deploy-bundle`。回讀 `STAGED_PINNED_NOT_ACTIVATED`、helper/allowlist SHA 與 current 未變後才往下。
+
+啟用命令（同一個 reviewed control SHA）：
+
+```sh
+python3 -B imap-ledger/outer-operate.py activate --restore-point '<POINT>' --expected-control-sha 33498d13f5dd3f3f6bd1859b23498a0d8f1e9a444b98dfe2c1acf5e43eb0116a
+```
+
+會寫入的控制檔與資料目錄：
+
+- `/etc/jcv-imap-ledger.conf`（root:root 0600，只有三個 root 路徑）。
+- `/etc/systemd/system/jcv-imap.service.d/40-ops11-ledger.conf`（只新增 EnvironmentFile；保留原 User/Group、30min timeout 與排程）。
+- `/etc/systemd/system/jcv-imap-ledger.{service,timer}` 與 `jcv-imap-ledger.service.d/20-ops11.conf`：jcv-imap、0077、PATH、PrivateNetwork、NoNewPrivileges、ProtectSystem/Home、兩個 ReadWritePaths、FinMind／nginx InaccessiblePaths；00:05 Asia/Taipei、Persistent。
+- `/opt/jcv-imap/bin/export-ledger-events.py` 與 `/etc/systemd/system/jcv-imap-ledger-export.{service,timer}`：jcv-imap、0077、PrivateNetwork、唯讀來源，只開 export root 寫入；00:15 與開機 15min 補跑，daily 未收尾／writer busy 才暫時重試，秘密或 hash 等永久錯誤不無限重試。
+- `/var/lib/jcv-imap/{prediction-ledger,ledger-exports}` 與 `/var/lib/jcv-imap/runs/ledger-failures`：新建 owner jcv-imap:jcv-imap、0700；已存在即停止供核對，不清空或 chmod 舊資料。
+- `/opt/jcv-imap/bin/run-production.sh`：只在現場原命令加 `--ledger-root "$IMAP_LEDGER_ROOT"`，原參數完整保留；新 wrapper SHA `bd91011431b1ccaf62fa00e163c37b63cb4fec3cca43fcdf4d0c79ee148ccdf0`。
+- `systemd-analyze verify` 與兩個 calendar 檢查通過後，才原子切 program current、daemon-reload、enable --now **兩個新增 timer**。不 start publisher、不改 site/current／payload／route／auth／quota。Persistent／OnBoot timer 可能立即啟動 offline ledger 或 export，這是正式執行，結果仍須下一步驗收。
+
+手動一次 daily 與 export 驗收命令：
+
+```sh
+python3 -B imap-ledger/outer-operate.py daily --restore-point '<POINT>' --expected-control-sha 33498d13f5dd3f3f6bd1859b23498a0d8f1e9a444b98dfe2c1acf5e43eb0116a
+```
+
+會實際啟動兩個新增 oneshot；保存 FinMind counter 前後 SHA、首日 report path／hash／摘要、du、合併 unit、下次 timer、CPUUsage／cgroup MemoryPeak／時間戳。只輸出報告日期、狀態、獨立樣本與 externalCalls，不回傳內部事件全文。`G-DATA-03` 既存 STOP 下可產生 `interrupted`，不能要求 complete 或補抓原件。cgroup MemoryPeak 不冒充單一 Node peak RSS；旁路專用資源與未來自然 full 尚待觀察。匯出只追加白名單內容定址事件與輔助 sourcePath，兩次集合／bytes／根目錄版本一致後才原子發布 `ledger-exports/batch-.../`，保留來源、舊批次及失敗暫存。
+
+所有操作的開發機 transport receipt 都新增於 `.tmp/ops11-operation-receipts/<唯一碼>/`，正式收據寫入該 POINT。exit 124 表示 client timeout，不能推論遠端已停止；先讀原件與現場，不重新送同一寫入操作。
+
+### 回復指令：撤帳本，保留事件與當下地圖 payload
+
+stage 或 activate 有改控制檔而任何必要檢查失敗時，外層在確認 writer 已收尾後執行：
+
+```sh
+python3 -B imap-ledger/outer-operate.py rollback --restore-point '<POINT>' --expected-control-sha 33498d13f5dd3f3f6bd1859b23498a0d8f1e9a444b98dfe2c1acf5e43eb0116a
+```
+
+會停用兩個新增 timer，等 ledger/export 的 MainPID 為零；不殺 writer、不移除 `.writer`。核對現場 control 仍等於本次安裝或原備份 bytes，防止覆蓋 JC-51／其他維運修改；恢復保存的 wrapper、allowlist、helper、設定與 unit 原件，刪除的只會是本次明確新建控制檔。切回原 program `7ac2b616...65291`（兩個舊 runtime 檔恢復、新版旁路不再呼叫），daemon-reload，讀回原 timer 與切換前後 site SHA 一致。保留 prediction-ledger、failure、export、全部 release、backup、暫存與 journal；不走會回滾地圖 payload 的 legacy `rollback`。
+
+若 rollback 發現 foreign program／helper／wrapper／控制檔或 source drift，就停止並保留；不得覆蓋新狀態。最短告警命令（只在真實失敗發生後由外層執行，body 用實際固定原因碼）：
+
+```sh
+/home/chenkuichen/.local/bin/herdr-task alert 'OPS-11 部署停止' --body '實際失敗步驟與固定原因碼；原件已保留，請讀本任務收據。'
+```
+
+### 未證明與交件邊界
+
+Node／完整專案 checks、獨立 review、正式回復點、實際 root helper patch、unit verify/calendar、安裝與 daily/export、首日報告／du／counter 零增量、下一次自然 publisher、新採用／二十日結果、P4 私人 repo 收件／PR／GitHub 重新下載驗 SHA、乾淨主機還原與 per-process RSS，均未完成或尚未證明。匯出收據固定 `backupSuccessful=false`；P4 必須沿 JC-49 一般 PR 收件與遠端讀回，O1 不在正式機放 GitHub 登入。今晚草稿完成不等於正式部署或 ready，尚未發 proof／開 PR／push／合併。
+
 ## 2026-11-15 15:53 Asia/Taipei：核對 Assistant 外層正式機唯讀收據
 
 本 worker 直接讀取 Assistant（t2d）外層代跑留下的 `.tmp/ops11-native/20261115T074338Z-31ed98fd/`，未重新連正式機。`transport.json` 記錄 `sshExitCode=0`、target IP `34.80.207.76`、本機 identity 為 `jcv-code-dev`／`serious-courage-498515-g0`；stdout SHA256 為 `6fc2eb12f56db094ed3ce92182566abef66e47b712133dad579dbd00708d14c8`，與 transport receipt 一致。stdout timestamp `2026-11-15T07:43:40.284942+00:00`（台北 15:43:40）；目錄名稱 timestamp 為 `20261115T074338Z`。

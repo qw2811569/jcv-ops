@@ -1,0 +1,25 @@
+#!/bin/bash
+set -euo pipefail
+[[ "$(hostname -s)" == jcv-dev ]] || { echo '{"status":"STOP","reasonCode":"IMAP_WRONG_HOST"}'; exit 2; }
+cd /opt/jcv-imap/current
+export IMAP_DATA_ROOT=/var/lib/jcv-imap
+export IMAP_FINMIND_ENV_FILE=/etc/jcv-imap.env
+export PLAYWRIGHT_BROWSERS_PATH=/opt/jcv-imap/browsers
+imap_node=/opt/jcv-imap/runtime/bin/node
+imap_rc=0
+case "${1:-}" in
+ live)
+  shift
+  imap_run_date=$(TZ=Asia/Taipei date +%F)
+  imap_judgment_id=$(cat /opt/jcv-imap/active-judgment-id)
+  [[ "$imap_judgment_id" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}-[a-z0-9-]{1,32}$ ]] || exit 2
+  "$imap_node" lecture/新手投資講座/industry-map/pipeline/run-live.mjs --scheduled --run-date "$imap_run_date" --root "$IMAP_DATA_ROOT" --ledger-root "$IMAP_LEDGER_ROOT" --judgment-bundle-id "$imap_judgment_id" "$@" || imap_rc=$?
+  ;;
+ watchdog)
+  "$imap_node" /opt/jcv-imap/bin/production-maintenance.mjs watchdog || imap_rc=$?
+  ;;
+ *) echo '{"status":"STOP","reasonCode":"IMAP_COMMAND_INVALID"}'; exit 2 ;;
+esac
+# Permission work is done as the site's owner, never as root.
+/usr/bin/python3 -I /opt/jcv-imap/bin/site-permissions.py
+exit "$imap_rc"
