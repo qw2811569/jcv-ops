@@ -88,7 +88,7 @@ journalctl -u jcv-imap.service --since 2026-10-30 --no-pager -o short-iso _PID=1
 - journalctl 由系統選取現存 /run/log/journal/ 或 /var/log/journal/，加可信 _PID=1、_COMM=systemd，正式端先篩結束行再回傳。沒有把程式輸出帶回。
 
 正式端程式沒有檔案寫入、chmod、restart、unit 觸發或主流程重跑，不讀 /etc/jcv-imap.env，不呼叫 FinMind API。Python 匯入前關閉 bytecode 寫入。SSH／sudo 的系統紀錄、OS 或讀取造成的 atime 等正常副作用未宣稱為零。
-本機寫入限於環境 check 的既有 lock、本任務 .tmp 收據、報告與本文件；native/ 與各輪輸出目錄 0700，其內檔案及 P4 報告 0600。
+開發機採集寫入為環境 check 的既有 lock、本任務 .tmp 收據、報告與本文件；native/ 與各輪輸出目錄 0700，其內檔案及 .tmp P4 報告 0600。交件另保留下面明列的 proof v1 副本，不再宣稱寫入只在 .tmp。
 
 ## 每份輸出 SHA-256
 
@@ -130,6 +130,25 @@ journalctl -u jcv-imap.service --since 2026-10-30 --no-pager -o short-iso _PID=1
 
 copy-third 的 files/ 原件逐檔 SHA 不另複製為長表；完整清單在該輪 SHA256SUMS（SHA 已列首表），copy-manifest.json 另對照正式來源路徑與 SHA。上述兩個檔案的 SHA 均已列出，可逐檔對帳，Git 不保存原件內容。
 
+copy-third 為 656 copied／1 omitted；唯一省略來源 `/var/lib/jcv-imap/calculations/20261030-2000-df56be70/inputs.json`，66,532,204 bytes，超過單檔 50,000,000 bytes，只保留 SHA-256 `4a1b086994ddcccdf92285bae2b7f1a871ab98842dc5f4cbd26e38854ab8b2b8`。兩次失敗的精確來源選取與歷史 active calculation 均未證明。
+
+## proof v1 副本位置、權限與 SHA
+
+既有 artifact `g-data-03-p4-proof-8965` 的 v1 目錄：`/home/chenkuichen/.local/share/shepherdr/artifacts/files/g-data-03-p4-proof-8965/v1`。依 t2d 第一輪裁示，只收緊此版本權限，不重新發布、不改內容；v1 保留第一輪交付時的驗證快照，其原收據 SHA 對應 commit d8b2281。
+
+外層於 2026-11-15T18:05:01.376009+00:00 完成 chmod 後讀回：v1 目錄 0700、其內全部七份檔案 0600，內容 SHA 不變。權限收據：`/home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-14-g-data-03-p4/.tmp/ops14/proof-v1-permissions.json`；SHA-256：`d8139bec92b683584ecbfff6273ba24a862b026f44f85283a83beccc717b809d`。
+
+修正完整指令（cwd 為本任務工作樹，只修改既有 v1 權限並在 .tmp 留收據）：
+
+```bash
+python3 -B /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-14-g-data-03-p4/.tmp/ops14/fix-proof-v1-permissions.py
+```
+
+| proof v1 副本 | SHA-256 | 權限要求 |
+|---|---|---|
+| /home/chenkuichen/.local/share/shepherdr/artifacts/files/g-data-03-p4-proof-8965/v1/gdata03-for-p4.md | `4ce92348d7d3bbe3fd54c18c7ec06553250f85e891d3192307a0b748bdbc2ade` | 0600，所在 v1 目錄 0700 |
+| /home/chenkuichen/.local/share/shepherdr/artifacts/files/g-data-03-p4-proof-8965/v1/third-source-map.csv | `30fb925796d377b3dcb63d222f15f476d20374d6b2d1bd96d68027b4fc91b0d1` | 0600，所在 v1 目錄 0700 |
+
 ## 本機交付物與檢查位置
 
 - P4 報告：`/home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-14-g-data-03-p4/.tmp/ops14/gdata03-for-p4.md`；SHA-256：`4ce92348d7d3bbe3fd54c18c7ec06553250f85e891d3192307a0b748bdbc2ade`。
@@ -139,5 +158,6 @@ copy-third 的 files/ 原件逐檔 SHA 不另複製為長表；完整清單在�
 - 第三段下載原件再次掃描記錄：`/home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-14-g-data-03-p4/.tmp/ops14/third-content-verification.json`；SHA-256：`8fa0ebda232afd1917ff00703cc46aad3ce6e7aded339c892d69b56c9e7b5496`。
 - 秘密掃描記錄：`/home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-14-g-data-03-p4/.tmp/ops14/delivery-scan.json`；掃描精確來源原文、解析 JSON、白名單輸出、報告與本收據，結果另由掃描檔記錄。
 - 本任務隔離測試輸出：`/home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-14-g-data-03-p4/.tmp/ops14/test_structure-results.txt`、`/home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-14-g-data-03-p4/.tmp/ops14/test_extract_support-results.txt`、`/home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-14-g-data-03-p4/.tmp/ops14/test_extract-results.txt`。
-- 專案必要檢查命令：`python3 -B scripts/check.py`；其中使用 Node，依 t2d 指示交外層執行，結果留 .tmp/ops14/project-checks.txt。未取得結果前不宣稱通過。
 - 獨立 Claude review、recipe artifact 與 ready 必須在最終 commit 上完成；本文件不以自查或隔離測試代替。
+
+專案必要檢查由外層於 2026-11-15T17:42:16.145953+00:00 至 2026-11-15T17:42:35.889243+00:00 執行 `python3 -B scripts/check.py`，exit 0；輸出 `/home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-14-g-data-03-p4/.tmp/ops14/project-checks.txt`，SHA-256 `e57c184e944751226cea5990f20a3a644526b150f87df3e86469ab76e0fd00cd`；執行收據 `/home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-14-g-data-03-p4/.tmp/ops14/project-checks.json`，SHA-256 `a0b377c87f5494f7aedd008269544f9c59481b7e8ebf3c6e01717e6f59e8a912`。這是本分支當時程式的離線檢查，worker 已核對輸出 SHA，不冒充 worker 親跑或合併最新 main 後的驗證。
