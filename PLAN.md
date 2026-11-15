@@ -78,9 +78,10 @@ files: [workflow/**, scripts/*workflow*, scripts/sync-work-order-rules.mjs, scri
   by: codex
   from: agent
   tech: 外層完整 checks exit 0；本人親跑切換，worker 沙箱內讀回設定／備份 SHA、七份匯出與六份入口不變；原生還原只做 dry-run。
-- [ ] 完成最後同 head 複審、proof 與交付 {#workflow-delivery}
+- [x] 記錄 Claude 首輪複審與 minor 處置 {#workflow-delivery}
+  by: codex
   from: agent
-  tech: Claude 首輪無 blocker／major，八項 minor 的逐項處置見遷移文件；舊收尾 CLI 維持另案。
+  tech: 首輪無 blocker／major，八項 minor 的逐項處置見遷移文件；最後同 head 複審、proof 與交付以 Herdr ready 紀錄為準，不在 PLAN 預填結果。舊收尾 CLI 維持另案。
 
 ## decisions
 - 2026-11-14 OPS-13：依本人題 1 A 搬遷固定 JAB-5 原件與現用 review-policy，不改規則或 P1／P3／P4；實作及驗收見 `docs/herdr-source-migration.md`。來源切換採 jcv-ops 已提交版本匯出，保留設定備份與 SHA 防護還原。
