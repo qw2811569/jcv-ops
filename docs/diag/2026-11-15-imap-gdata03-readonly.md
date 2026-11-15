@@ -158,6 +158,6 @@ python3 -B /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-14-g-
 - 第三段下載原件再次掃描記錄：`/home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-14-g-data-03-p4/.tmp/ops14/third-content-verification.json`；SHA-256：`8fa0ebda232afd1917ff00703cc46aad3ce6e7aded339c892d69b56c9e7b5496`。
 - 秘密掃描記錄：`/home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-14-g-data-03-p4/.tmp/ops14/delivery-scan.json`；掃描精確來源原文、解析 JSON、白名單輸出、報告與本收據，結果另由掃描檔記錄。
 - 本任務隔離測試輸出：`/home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-14-g-data-03-p4/.tmp/ops14/test_structure-results.txt`、`/home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-14-g-data-03-p4/.tmp/ops14/test_extract_support-results.txt`、`/home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-14-g-data-03-p4/.tmp/ops14/test_extract-results.txt`。
-- 獨立 Claude review、recipe artifact 與 ready 必須在最終 commit 上完成；本文件不以自查或隔離測試代替。
+- proof 沿用 v1（d8b2281 快照，依 t2d 裁示不重發）；最終 commit 核對見 .tmp/ops14/delivery-verification.txt。
 
 專案必要檢查由外層於 2026-11-15T17:42:16.145953+00:00 至 2026-11-15T17:42:35.889243+00:00 執行 `python3 -B scripts/check.py`，exit 0；輸出 `/home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-14-g-data-03-p4/.tmp/ops14/project-checks.txt`，SHA-256 `e57c184e944751226cea5990f20a3a644526b150f87df3e86469ab76e0fd00cd`；執行收據 `/home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-14-g-data-03-p4/.tmp/ops14/project-checks.json`，SHA-256 `a0b377c87f5494f7aedd008269544f9c59481b7e8ebf3c6e01717e6f59e8a912`。這是本分支當時程式的離線檢查，worker 已核對輸出 SHA，不冒充 worker 親跑或合併最新 main 後的驗證。
