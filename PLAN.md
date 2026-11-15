@@ -69,14 +69,18 @@ files: [README.md, docs/**]
 
 ## 保存共用 Herdr 規則與審查分級 {#workflow}
 tech: JAB-5 固定原件 / SHA-256 / 開發機 sourceRoot
-files: [workflow/**, scripts/*workflow*, docs/herdr-source-migration.md]
+files: [workflow/**, scripts/*workflow*, scripts/sync-work-order-rules.mjs, scripts/check.py, docs/herdr-source-migration.md, README.md, PLAN.md]
 - [x] 原樣搬入固定 Git 原件並驗證六份入口一致 {#workflow-import}
   by: codex
 - [x] 備妥切換、備份、還原與隔離正負測試 {#workflow-tools}
   by: codex
-- [ ] 完成開發機切換、全套檢查與 Claude 複審 {#workflow-cutover}
+- [x] 完成開發機切換與全套檢查 {#workflow-cutover}
+  by: codex
   from: agent
-  tech: sandbox Node spawnSync EPERM；外層檢查已送核准，切換只在開發機並保留原設定。
+  tech: 外層完整 checks exit 0；本人親跑切換，worker 沙箱內讀回設定／備份 SHA、七份匯出與六份入口不變；原生還原只做 dry-run。
+- [ ] 完成最後同 head 複審、proof 與交付 {#workflow-delivery}
+  from: agent
+  tech: Claude 首輪無 blocker／major，八項 minor 的逐項處置見遷移文件；舊收尾 CLI 維持另案。
 
 ## decisions
 - 2026-11-14 OPS-13：依本人題 1 A 搬遷固定 JAB-5 原件與現用 review-policy，不改規則或 P1／P3／P4；實作及驗收見 `docs/herdr-source-migration.md`。來源切換採 jcv-ops 已提交版本匯出，保留設定備份與 SHA 防護還原。

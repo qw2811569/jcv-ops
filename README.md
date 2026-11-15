@@ -1,6 +1,6 @@
 # JCV 維運工具
 
-共用 Herdr 規則與 review-policy 的維護入口見 [workflow/README.md](workflow/README.md)；遷移只搬原件，不改各 repo 已安裝的規則文字。檢查仍用 `python3 -B scripts/check.py`。
+共用 Herdr 規則與 review-policy 的維護入口見 [workflow/README.md](workflow/README.md)；遷移只搬原件，不改各 repo 已安裝的規則文字。該頁的 `--installation` 驗收指令在來源切換後才應 PASS；切換前後收據、讀者與還原限制見 [遷移紀錄](docs/herdr-source-migration.md)。檢查仍用 `python3 -B scripts/check.py`。
 
 維運工具的原始碼現在集中在私人 [qw2811569/jcv-ops](https://github.com/qw2811569/jcv-ops)，之後 P2 封存仍可維護。維運服務仍使用原有位置的工具與 timer（定時執行工作）；共用 Herdr 規則另外依下列入口使用固定版本來源。
 
