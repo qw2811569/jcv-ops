@@ -1,5 +1,51 @@
 # IMAP ledger 正式部署收據
 
+## 2026-11-16 16:47–16:48 Asia/Taipei：C09限定程式安裝完成，等自然執行
+
+C09程式current已切到52d0d662；帳本仍未安裝、首日報告尚未產生。本人不用操作，Assistant已依原核准在開發機外層執行。本節只證明程式安裝，不等於地圖發布或帳本驗收；17:05 watchdog與18:30自然主流程尚待後續收據。
+
+控制來源為受審eab3a623cb9fa7e8c67699ea65812551e9634aca／SHA607d3185d66ec4fa80cc4fa61fccfa879b24ab857cd0945ca7b1dedf5db663db，第八輪0 blocker／0 major／3 minor，前輪1M/7m已修。剩餘minor保留為操作限制：atomic暫存殘留可能擋accepted_closure；status單欄錯誤可能整份停止；跨日必須換明確deployment-date。原報告.tmp/ops11-c09-review-round8.txt，SHA f9413290086b21f5c45777e9f0dffb0680791b6c5ab279ff7e3eb9055373f846；本次未碰這些失敗停點，沒以刪檔或force繞過。
+
+### 實際指令（cwd本任務開發工作樹，Assistant代跑）
+
+```sh
+python3 -B /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-11-task/imap-ledger/outer-c09.py status --control-manifest /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-11-task/.tmp/ops11-c09-control-607d3185d66ec4fa80cc4fa61fccfa879b24ab857cd0945ca7b1dedf5db663db.json --expected-control-sha 607d3185d66ec4fa80cc4fa61fccfa879b24ab857cd0945ca7b1dedf5db663db
+```
+
+```sh
+python3 -B /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-11-task/imap-ledger/outer-c09.py stage --deployment-date 2026-11-16 --control-manifest /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-11-task/.tmp/ops11-c09-control-607d3185d66ec4fa80cc4fa61fccfa879b24ab857cd0945ca7b1dedf5db663db.json --expected-control-sha 607d3185d66ec4fa80cc4fa61fccfa879b24ab857cd0945ca7b1dedf5db663db
+```
+
+```sh
+python3 -B /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-11-task/imap-ledger/outer-c09.py activate --deployment-date 2026-11-16 --restore-point '/opt/jcv-imap/backups/ops11-c09-20261116T164752+0800-ea2cd692' --control-manifest /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-11-task/.tmp/ops11-c09-control-607d3185d66ec4fa80cc4fa61fccfa879b24ab857cd0945ca7b1dedf5db663db.json --expected-control-sha 607d3185d66ec4fa80cc4fa61fccfa879b24ab857cd0945ca7b1dedf5db663db
+```
+
+三次shared-context各自PASS revision139／state SHA bf7e7fffc494317493b09fc732270e21fac74889465cb899cdafd282db0daaba；transport的verifiedAt是舊雲端快照時間，不冒稱當次即時Cloud查詢。每次原生控制另核jcv-dev／jcv-dev-joyce-20260605／instance6713727124463636319後才做動作。三次SSH0、stderr空；worker重算原件、核對transport及受審source SHA aca290139eb67d9d752ffd35de3f855306d1639fc5439a0b19ff19a8641e1432、package verifier SHA 6ab03844ae06f610f011e3e6231dd0729188ffe18e884309b7179f3ffe54ab03。
+
+| 步驟／本機原件目錄（.tmp/ops11-c09-operation-receipts/） | transport SHA256 | stdout SHA256 |
+| --- | --- | --- |
+| status／20261116T084730Z-685d1bee | 4099db66386c8aece15f28b583ac164a0fe5be86b1cb259da02c99007274ae09 | 5353ffb9a183fb74568ad3e1ea605922bf8cbdb5677bbcb59134bee6e4b9f7ad |
+| stage／20261116T084749Z-768d2e0f | 95d1f97f9fc9706e897986a4d86b6c5944e52f76af886bdf4d21bd3254dded16 | e9c7bca605fa0f53c5c21f45d811f18fd8918422411f0a2dcd86f65fb41127fd |
+| activate／20261116T084812Z-e27cde3c | 45a8544f15488c9196757789430c19507b32ca448a20af99991ecef9133e0f50 | a860217b861e302b0422be4125fe2fe2d269a82a03b10b0592a4e8cac55452b7 |
+
+- 16:47 status：C09_READ_ONLY_STATUS、mutationStarted=false，current為7ac2b616，C09回復點清單空。原核准清單SHA21b7ea36…、12個既有SHA；site摘要reasonCode=G-DATA-03，watchdogAt=null，不推測被白名單省略的status原文字段。
+- 16:47 stage：C09_STAGED_PINNED_NOT_ACTIVATED、runtimeChanged=false；C09_EXACT_BYTES_AND_FIVE_HOOKS_PASS，tar52d0d662…／21,299,200 bytes／manifest34775f08…／1368檔，四項雙側差集與本機audit完全一致，ledgerEnabled=false。current仍7ac。
+- 新回復點 **/opt/jcv-imap/backups/ops11-c09-20261116T164752+0800-ea2cd692**；先保存原控制／current與7ac可用tar，再新增C09 release／accepted tar及精確核准SHA。此點是**C09安裝前**的回退點，回退到7ac；後續帳本必須另保存**C09上線後**新點，回退目標52d0，不能誤用本點。
+- 16:48 activate：C09_INSTALLED_WAITING_NATURAL_TIMER，programCurrent／programResolved都為 /opt/jcv-imap/releases/52d0d66271f1abc453d31593c5f7df2980ac385cbb72f0ae5eea116c9c9f0ec7，businessCliExecuted=false；依受審路徑已在切換前重核保存原件與7ac tar、候選accepted tar及完整release，不是只看exit code。沒有手動rebuild／deploy-bundle／publisher或ledger start。
+- stage至activate的13個控制檔SHA／mode／UID／GID完全相同，只有stage新增核准條目，切換步驟不再改控制；核准清單新SHA **99ac3150bfc9012bb78be10610a293774be82110f35fb8b05072fb43f057b8c3**。wrapper仍468947ede9902894537b2d50e0b78031f6f4cb97282ecf4cf6ae8a9d72def17f，helper仍0e6de078e2b4a06ebdc16d4e970f7eba922b6af947d240517591f343ec89c577，沒有修改wrapper參數、unit或site。
+- site.current仍releases/20261030-2000-df56be70，status SHA **2c0b721d53d55b3efff92129755c260d8cf7dcb6a5a318f2064217573fb0f57b**；兩步一致。finmind-calls SHA 0b1c5bf282e6c17ce0b948fe944983c74d84227826dfab6f627658582cf61252，finmind-quota SHA dfc4350ad3eeb6dde971de39df5690202e205e6435979fe888e345e6c337cc59，兩步一致，沒有因安裝增加呼叫。
+- 主／watchdog兩timer均active/enabled，next分別11/16台北18:30及17:05；三個相關service MainPID／ControlPID均0，InvocationID在兩步之間不變。主流程最後一次16:40:00–16:40:11、exit2／Result=exit-code、Invocation e98958d03dc94db08270ea3ddddcc7c8，是**切換前舊程式**執行，不歸因於C09，也不當成新程式自然驗收。watchdog最後16:35 exit0，Invocation d327b68aeecf4af48948d7801840d2cb，同樣早於切換。
+
+完整獨立讀回 .tmp/ops11-c09-installed-independent-readback.json；沒有再SSH、重跑安裝或篡改原收據。
+
+### 回退指令（備妥，未執行）
+
+```sh
+python3 -B /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-11-task/imap-ledger/outer-c09.py rollback --restore-point '/opt/jcv-imap/backups/ops11-c09-20261116T164752+0800-ea2cd692' --control-manifest /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-11-task/.tmp/ops11-c09-control-607d3185d66ec4fa80cc4fa61fccfa879b24ab857cd0945ca7b1dedf5db663db.json --expected-control-sha 607d3185d66ec4fa80cc4fa61fccfa879b24ab857cd0945ca7b1dedf5db663db
+```
+
+若需C09回退，先依原生guard核active timer≥180秒、writer PID／Invocation與雙鎖；不強制開timer，不刪事件／accepted／release／回復點。實際應讀C09_WITHDRAWN_EVENTS_RETAINED、current回7ac、原清單21b7ea36、site/counter不變，未執行前不填成功。若SSH結果未知先status，不盲目重送；若觸及atomic暫存或status讀取minor停點則保留收據交Assistant，不force。
+
 ## 2026-11-16：第七輪C09審查修正候選，尚未正式安裝
 
 帳本仍未運行、首日報告沒有；本人不需操作，Assistant依外層收據與第八輪結果接續。正式仍7ac2b616。本節是開發修正與測試，不宣稱C09已安裝。
