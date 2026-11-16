@@ -175,7 +175,7 @@ class ControllerTests(unittest.TestCase):
             control.groups_and_user(create=False)
         run.assert_not_called()
 
-    def _resume_fixture(self, changed=None):
+    def _resume_fixture(self, changed=None, expected_error=None):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             point = root / 'point'; point.mkdir()
@@ -198,20 +198,76 @@ class ControllerTests(unittest.TestCase):
                  patch.object(control, 'groups_and_user', return_value=identities) as accounts, \
                  patch.object(control, 'assert_release'), patch.object(control, 'assert_unit_files'), \
                  patch.object(control, 'real_directory'), patch.object(control, 'save') as save, \
-                 patch.object(control, 'finish_activation', return_value={'status': 'fixture-only'}) as finish:
+                 patch.object(control, 'run') as run, patch.object(control, 'wait_reader') as wait, \
+                 patch.object(control, 'acceptance', side_effect=[{'status': 'pre'}, {'status': 'final'}]), \
+                 patch.object(control, 'finish_activation', wraps=control.finish_activation) as finish:
                 if changed:
-                    with self.assertRaises(RuntimeError):
+                    expected = self.assertRaisesRegex(RuntimeError, expected_error) if expected_error else self.assertRaises(RuntimeError)
+                    with expected:
                         control.resume_before_first_start(point, candidate)
                     save.assert_not_called()
                     finish.assert_not_called()
+                    run.assert_not_called()
                 else:
-                    self.assertEqual(control.resume_before_first_start(point, candidate), {'status': 'fixture-only'})
+                    self.assertEqual(control.resume_before_first_start(point, candidate), {'status': 'final'})
                     accounts.assert_called_once_with(create=False)
-                    self.assertEqual(save.call_args.args[1], 'resume-intent.json')
-                    finish.assert_called_once_with(point, before)
+                    self.assertEqual([c.args[1] for c in save.call_args_list],
+                                     ['resume-intent.json', 'first-poll.json', 'activated.json'])
+                    finish.assert_called_once_with(point, before, identities)
+                    wait.assert_called_once_with(identities)
+                    self.assertEqual([c.args for c in run.call_args_list],
+                                     [('systemctl', 'start', name) for name in
+                                      ['jcv-imap-reader.service', 'jcv-imap-monitor.service', 'jcv-imap-monitor-heartbeat.service']]
+                                     + [('systemctl', 'enable', '--now', *control.TIMERS)])
 
     def test_resume_accepts_only_complete_never_started_empty_install(self):
         self._resume_fixture()
+
+    def test_resume_rejects_user_monitors_and_incomplete_discovery(self):
+        changes = [
+            (lambda b, s, p, r: b['user']['installedUnits'].update({'/home/user/jcv-imap-monitor.timer': {}}),
+             'existing_installed_user_monitor'),
+            (lambda b, s, p, r: b['user'].update(managerPresent=True,
+                discovery={'list-unit-files': 0, 'list-units': 0}, units={'jcv-imap-reader.service': {}}), 'existing_user_monitor'),
+            (lambda b, s, p, r: b['user'].update(inventoryComplete=False), 'user_inventory_incomplete'),
+            (lambda b, s, p, r: b['user'].update(managerPresent=True,
+                discovery={'list-unit-files': 0, 'list-units': 1}), 'user_discovery_failed'),
+            (lambda b, s, p, r: b['discovery'].update({'list-unit-files': 1}), 'system_discovery_failed')]
+        for index, (change, error) in enumerate(changes):
+            with self.subTest(index=index):
+                self._resume_fixture(change, error)
+
+    def test_fresh_activation_runs_real_finish_sequence_with_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            program = root / 'program'; program.mkdir()
+            point = root / 'point'; point.mkdir()
+            assets = {name: 'fixture ' + name for name in control.UNITS}
+            identities = {'uid': root.stat().st_uid, 'gid': root.stat().st_gid,
+                          'groups': {'jcv-imap-readers': 987}}
+            before = self._activation_snapshot()
+            staged = {'assetHashes': {n: package.sha(raw.encode()) for n, raw in assets.items()},
+                      'candidate': str(program / 'releases' / package.TAR_SHA)}
+            with patch.multiple(control, create=True, ROOT=program, STATE=root / 'state', HEARTBEAT=root / 'heartbeat',
+                                SYSTEM=root / 'units', ASSETS=assets, PACKAGE={'TAR_SHA': package.TAR_SHA,
+                                'sha': package.sha, 'verify_tree': lambda *a, **kw: None},
+                                INSPECT={'inspect': lambda: before, 'PRODUCER_UNITS': ['jcv-imap.service']}), \
+                 patch.object(control, 'OPERATION_DEADLINE', None), \
+                 patch.object(control, 'load', side_effect=lambda p, n: staged if n == 'staged.json' else before), \
+                 patch.object(control, 'no_previous_install'), \
+                 patch.object(control, 'groups_and_user', return_value=identities), \
+                 patch.object(control.os, 'chown'), patch.object(control, 'atomic'), \
+                 patch.object(control, 'assert_unit_files'), patch.object(control, 'save') as save, \
+                 patch.object(control, 'run') as run, patch.object(control, 'wait_reader') as wait, \
+                 patch.object(control, 'acceptance', side_effect=[{'status': 'pre'}, {'status': 'final'}]):
+                self.assertEqual(control.activate(point), {'status': 'final'})
+                wait.assert_called_once_with(identities)
+                self.assertEqual([c.args[1] for c in save.call_args_list],
+                                 ['activation-intent.json', 'identities.json', 'first-poll.json', 'activated.json'])
+                self.assertEqual([c.args for c in run.call_args_list][-4:],
+                                 [('systemctl', 'start', name) for name in
+                                  ['jcv-imap-reader.service', 'jcv-imap-monitor.service', 'jcv-imap-monitor-heartbeat.service']]
+                                 + [('systemctl', 'enable', '--now', *control.TIMERS)])
 
     def test_resume_rejects_used_or_foreign_install_before_write(self):
         changes = [lambda b, s, p, r: b['units'][control.SERVICES[0]].update(MainPID='123'),
@@ -279,7 +335,9 @@ class ControllerTests(unittest.TestCase):
                                              'unitFiles': {'/fixed/unit': {'sha256': 'unit'}},
                                              'ExecMainStartTimestamp': 'before'}},
                 'paths': paths, 'producerAcl': {'sha256': 'acl'},
-                'monitorRuntime': {'sha256': 'node'}, 'runtime': {}}
+                'monitorRuntime': {'sha256': 'node'}, 'runtime': {},
+                'discovery': {'list-unit-files': 0, 'list-units': 0},
+                'user': {'managerPresent': False, 'inventoryComplete': True, 'installedUnits': {}}}
 
     def _check_activation_baseline_gate(self, baseline, current, allowed):
         class FirstWriteReached(Exception):

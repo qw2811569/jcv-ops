@@ -138,3 +138,15 @@ Assistant 對 `2e561c4` 代跑完整 checks PASS，log SHA256 `1cdd157d62cce98a3
 同一個 activate 入口可續作 v2，但只接受完整的本案 pre-start 狀態：staged／activation-intent 的 candidate、unit 清單、ASSETS 相符；既有帳號／群組只能查驗，不建立或更動；UID/GID 與 identities 收據一致；完整 release／unit／sandbox 重核；三服務從未啟動、timer disabled、reader runtime 不存在，兩份私有 state 的 UID/GID/0700 正確且仍空白，沒有 first-poll／activated／rollback／resume 標記。所有檢查通過後才保存 resume-intent，接續原本的 reader→poll→heartbeat→acceptance→enable timers；不重寫 unit/current、不清 state。不符任一條件即停，不自動改成重裝。若續作也失敗，保留收據並判讀或執行同點 rollback，journal／outbox／UID/GIDs／flock 保留。
 
 完整本機控制測試 44/44，包含多列 preflight、native bind 格式、禁止續作時建立帳號、完整未啟動半安裝正件，以及已啟動、timer 已啟用、reader runtime、state 非空、階段標記、UID/mode、candidate、ACL 漂移的首次寫入前負件。正式仍未啟動，本輪新 HEAD 待完整外層 checks 與新增 R8 複審；R7 不涵蓋此修正。建議審過後 21:14 於現場允許的窗口，只重跑 v2 activate，再 verify；不用重 stage 或刪除 v2／state，不動 P3 broker。
+
+## R8：共同啟用函式與 user-unit 排他修正
+
+Assistant 對 `5523612` 的完整 checks PASS，log SHA256 `28efb7084f5fc9cecab7d5d319246a5a30fee428e20abe23200ea2617b5cab0a`。21:13 新版正式 inspect 收據 `20261116T131340Z-3bbb6827` 核對兩個 monitor service 均為兩項 preflight=true、Count=2；reader／timer 的 false/0 是預期值。三服務仍未啟動、timer disabled，sender／reader runtime 不存在。只讀 probe 已證明多列漏讀修正，但不代表啟用成功。
+
+R8 審 `5523612` 找到兩項 major，已記錄第 8/8 輪：共同 `finish_activation` 漏傳 identities，會在 reader start 後 NameError；續作漏了既有 user monitor／reader 排他檢查。這版沒有交正式續作，現場仍是未啟動的 v2 半安裝。完整 findings 節錄 `.tmp/ops17-review-r8.txt`。
+
+本輪明確把已驗證 identities 傳入共同函式，首次啟用與續作均使用該參數；把既有 system/user discovery 完整性與 user monitor 排他條件抽成共用檢查，初裝與續作都在首次寫入前執行。沒有放寬 root unit、身份、state、phase 或 sender 隔離條件。
+
+測試改為實際執行共同 finish 函式，只 mock 外部 service、readiness、acceptance 與收據 I/O；首次啟用及續作都驗到 reader→poll→heartbeat→enable timers 和最終收據。修前同流程出現 NameError，修後通過，輸出 `.tmp/ops17-r8-before.log`／`after.log`。另用相同、finish 皆 stub 的 user-conflict gate fixture 排除 NameError 干擾：修前 user 安裝／live reader／盤點不完整五件未拒絕，修後全在寫入前拒絕，輸出 `.tmp/ops17-user-exclusion-before.log`／`after.log`。這些是隔離控制證據，不是正式 service 執行。
+
+完整控制測試 46/46；新 HEAD 全 repo checks 與新增 R9 仍待外層。審後建議 21:44 的安全窗口使用同一 v2 activate→verify；既有 unit/ASSETS/inspect 封包沒有改，無須重 stage，仍以現場 gate 為準。驗收結果留原生收據與同一份 proof，尚不 ready。

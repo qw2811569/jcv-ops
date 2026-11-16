@@ -243,7 +243,7 @@ def protected(snapshot, stable=False):
                            for u, v in snapshot['units'].items() if u not in UNITS + INSPECT['PRODUCER_UNITS']}}
 
 
-def no_previous_install(snapshot):
+def assert_no_user_monitor(snapshot):
     require(snapshot.get('discovery') == {'list-unit-files': 0, 'list-units': 0}, 'system_discovery_failed')
     user = snapshot.get('user', {})
     require(user.get('inventoryComplete') is True, 'user_inventory_incomplete')
@@ -251,13 +251,17 @@ def no_previous_install(snapshot):
         require(user.get('discovery') == {'list-unit-files': 0, 'list-units': 0}, 'user_discovery_failed')
     require(not any('jcv-imap-monitor' in p or 'jcv-imap-reader' in p for p in user.get('installedUnits', {})),
             'existing_installed_user_monitor')
+    require(not set(UNITS) & set(user.get('units', {})), 'existing_user_monitor')
+
+
+def no_previous_install(snapshot):
+    assert_no_user_monitor(snapshot)
     for unit in UNITS:
         require(snapshot['units'][unit].get('LoadState') == 'not-found', 'existing_monitor_unit:' + unit)
         for directory in [SYSTEM, Path('/run/systemd/system'), Path('/usr/lib/systemd/system'), Path('/lib/systemd/system')]:
             path = directory / unit
             require(not path.exists() and not path.is_symlink() and not Path(str(path) + '.d').exists(),
                     'existing_monitor_control:' + str(path))
-    require(not set(UNITS) & set(snapshot.get('user', {}).get('units', {})), 'existing_user_monitor')
     require(not snapshot['runtime'].get('/run/jcv-imap-reader', {}).get('exists'), 'existing_reader_runtime')
     require(not (ROOT / 'current').exists() and not (ROOT / 'current').is_symlink(), 'existing_monitor_current')
     for path in [STATE, HEARTBEAT]:
@@ -529,7 +533,7 @@ def activate(point):
     run('systemd-analyze', 'verify', *[str(SYSTEM / name) for name in UNITS])
     run('systemctl', 'daemon-reload')
     assert_unit_files()
-    return finish_activation(point, before)
+    return finish_activation(point, before, identities)
 
 
 def resume_before_first_start(point, candidate):
@@ -541,6 +545,7 @@ def resume_before_first_start(point, candidate):
         path = point / name
         require(not path.exists() and not path.is_symlink(), 'resume_phase_not_pristine:' + name)
     before = INSPECT['inspect']()
+    assert_no_user_monitor(before)
     require(protected(before, stable=True) == protected(intent['before'], stable=True), 'resume_protected_config_drift')
     identities = load(point, 'identities.json')
     require(groups_and_user(create=False) == identities, 'resume_identity_drift')
@@ -565,10 +570,10 @@ def resume_before_first_start(point, candidate):
         require(not any(path.iterdir()), 'resume_state_not_empty')
     check_deadline()
     save(point, 'resume-intent.json', {'before': before, 'candidate': str(candidate), 'phase': 'before-first-start'})
-    return finish_activation(point, before)
+    return finish_activation(point, before, identities)
 
 
-def finish_activation(point, before):
+def finish_activation(point, before, identities):
     check_deadline()
     run('systemctl', 'start', 'jcv-imap-reader.service')
     wait_reader(identities)
