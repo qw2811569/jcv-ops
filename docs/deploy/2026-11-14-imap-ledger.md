@@ -1,5 +1,89 @@
 # IMAP ledger 正式部署收據
 
+## 2026-11-16 12:20 Asia/Taipei：修正版rollback已完成；帳本部署未通過，待修正後另排窗口
+
+正式機已回到舊核准bundle7ac2b616，帳本四個units皆not-found；首日報告未產生，這不是部署完成。本人已授權Assistant直接執行既定正式動作，無需再貼命令。接著先提交本次回退修正，再修ledger入口／有限timeout／可指定日期及安全重部署；建議2026-11-17台北09:07開始，須外層checks與新一輪審查通過後才執行，不趕今天15:00截止。
+
+12:17修復回退收據 `.tmp/ops11-operation-receipts/20261116T041707Z-9d5e4c39/`：SSH0，WITHDRAWN_EVENTS_RETAINED；transport SHA `faa1162d93b8e0180e1283830b3cad67f13055c5dba53a6f3c67c1bebdbc32d3`，stdout SHA `18a80634825cbe520469aada25aba2464e824626f8bcbb8971d2ac0ca0a78e57`，stderr空。source SHA `98d87c945025b3b57deaf58bc88b4073a8452a09c434a44fcf40a6f274ca3106`匹配本次controller；清單7a9a200a…已核。worker獨立重算SHA並核結果。
+
+- programCurrent=`/opt/jcv-imap/releases/7ac2b61667b36be241ae4e14e2e7503c12a8d74a496e106fbc8cb236a5365291`；四個ledger/export timer/service已停止並移除，publisher EnvironmentFiles已清空；主timer仍active/enabled，下次07:10UTC＝11/16 15:10。主publisher依然是原11/14失敗exit2，不冒稱已成功跑新一輪，也不修G-DATA-03。
+- 保留prediction-ledger（含.writer如存在）、ledger-failures、ledger-exports、所有program releases及原回復點，沒有刪事件、force或改site route。實際原始SHA還原再由唯讀診斷補驗，不只靠指令exit。
+- site.current仍releases/20261030-2000-df56be70；status SHA `54085908b0e54f3ac47217cb4091c30f3a2bb2082116e5572d289f122b26a406`。11:56activate時為c358a3ba…；12:06唯讀已記status.json與site目錄mtime=04:05:01.453379Z，早於12:17回退。修正版rollback在寫控制前後會核site_state完全相同，成功回傳證明這個hash不是它改寫。與12:05watchdog排程相符，但mtime本身不能確證寫入者，待唯讀watchdog時間／journal讀回；不假造「正常寫入」證明。
+
+本次事故鏈：stage成功→activate成功→daily因argv current連結與模組realpath不同而CLI空跑→初次rollback在第一個timer disable後的reset-failed步驟附近失敗、形成半回退→移除撤線不必要reset-failed、補指令錯誤metadata及不存在unit讀回後，rollback完成。舊收據沒有保存失敗子程序stderr，確切歷史錯誤文字無法追溯；reset-failed停點是依步驟／現場及隔離負件的強推論，不寫成已取得原stderr。
+
+本提交只含control.py、test_control.py及收據，控制33項／AST已過；同回退負件在舊版失敗、修正版可連跑兩次。其他部署修正另提交，最終一輪按Assistant指示看4c6744b..新HEAD。正式15:10自然舊主流程結果由Assistant另讀回，尚未在本節宣稱正常。
+
+## 2026-11-16 12:17 Asia/Taipei：正式daily驗收失敗，初次回退失敗，修正回退待讀回
+
+正式安裝曾完成，但帳本首次原生執行空跑、首日報告未產生，因此部署尚未驗收。本人已授權Assistant直接執行既定正式步驟；未要求本人再貼命令。新安裝不得繼續；目前優先依原回復點還原，不能以15:10自然主流程代替失敗驗收。
+
+### 實際執行與讀回
+
+- activate：`.tmp/ops11-operation-receipts/20261116T035633Z-77a1a263/`，11:56:34台北，SSH0、INSTALLED_ACCEPTANCE_PENDING，stdout SHA `dbfa92f39dd1d353f01865e3f615f6ffbb2bfe89e94a5cbdaa3a63d549bab7db`、stderr空。worker重算SHA並以純資料assert_units驗實際合併值通過。program51baaa55，三根998:998/0700，ledger00:05與export00:15Asia/Taipei，主timer下次11/16 15:10；主publisher維持11/14 10:00 exit2既有失敗，site.current仍releases/20261030-2000-df56be70，不修G-DATA-03。
+- 主publisher TimeoutStartUSec=30min未改；ledger每日oneshot的TimeoutStartUSec=infinity、MemoryMax=infinity是未設上限的minor風險，不是這次正常exit0空跑的原因；export timeout30min/MemoryMax1GiB。沒有臨時放寬主流程上限。
+- daily派送：`.tmp/ops11-operation-receipts/20261116T035707Z-b0bcf131/`，SSH0/NATIVE_SERVICE_PENDING，phase ledger，startedAt11:57:08.551812+08:00。
+- daily失敗讀回：`.tmp/ops11-operation-receipts/20261116T035807Z-10c9450d/`，SSH2/STOP_NEEDS_WITHDRAWAL_RECEIPT/new_dated_daily_report_missing，stdout SHA `3a956f7172a21f3a2f9503faf7ad52daeb7e97ee993c14f31fafd3706c9933e7`，stderr空。未重跑daily或造新驗收。
+- 原回退：`.tmp/ops11-operation-receipts/20261116T040600Z-d3939a56/`，12:06台北，SSH2/STOP_NEEDS_WITHDRAWAL_RECEIPT/CalledProcessError，stdout SHA `0ec96f6f9cbb265540aa810dac3fc147a345e813089c2bafb0a168ec1eb7556e`、stderr空；這不是回退成功。
+- 回退後唯讀：`.tmp/ops11-diagnostic-receipts/20261116T040614Z-41658c57/`；metadata jcv-dev/project jcv-dev-joyce-20260605/id6713727124463636319相符。current仍候選51baaa55；ledger timer inactive/disabled，export timer仍active/enabled，兩service MainPID/ControlPID=0，.writer不存在；原主timer仍15:10。site根/current/status三者lstat分別directory/symlink/file，owner均998，沒有改型態。
+
+### 兩個故障的證據與限制
+
+1. 真正daily入口故障：原生ledger InvocationID 7f3ddd2ec2b741788de7dd8f857084aa，03:57:08UTC啟動並同秒exit0，只有systemd起迄訊息；daily/failure目錄不存在，ledger-failures空、exports空。CLI要求current絕對路徑，但模組實際解析release路徑，入口條件false。開發機同候選 `.tmp/ops11-cli-repro/20261116T040522Z-24b92780/receipt.json` 的module SHA `5b16ab85d901d460fa82eddb2eea77dc2f55c674ca85b0fbd9c64ee022b36120` 與原生完全相同：實體絕對路徑及current下相對路徑都產生11/15 interrupted報告、externalCalls全0；只有current絕對路徑exit0/0bytes/0報告。證明不是沒有新日期主流程資料所以無報告。未在正式機build/test或注入故障。
+2. 回退停點：stop_owned_units順序是disable --now ledger.timer→reset-failed ledger.timer→export.timer，才到services。現場只停第一個timer，故失敗限縮為第一個disable或reset-failed；最可能是已停unit被PID1卸載後reset-failed失敗。原CLI把CalledProcessError子指令與stderr丟掉，**不能從舊收據精確還原歷史stderr**，不偽稱確證。開發隔離負件讓reset-failed回Unit not loaded，舊controller回退失敗；修正版不需reset即可停完四units並連續回退兩次成功。
+
+### 修復回退（待Assistant外層執行／讀回）
+
+只移除撤線時不必要的reset-failed，保留disable/stop與PID讀回；daily送export前的reset不變。新增NativeCommandError回報失敗argv/exit/stderrSHA（不印stderr值），並在收尾先查LoadState，缺失units不再查無效屬性。所有metadata／鎖／writer、回復點SHA、原program驗證及foreign控制拒覆寫維持。無force、不刪事件/回復點、不變更site或主timer。
+
+新控制清單SHA **`7a9a200a4ee60cd972ec60d8d7c762d2945992ec407d72859444580268c45270`**；只准本次回退，不准用它重啟尚未修正的ledger。`.tmp/ops11-rollback-recovery-checks/receipt.json` 控制33項／AST過，舊回退負件失敗、修正版可重跑；這是緊急回退修正、尚未另審或提交，不冒用第六輪核准。候選tar／assets均未修改。
+
+```text
+python3 -B /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-11-task/imap-ledger/outer-operate.py rollback --restore-point '/opt/jcv-imap/backups/ops11-20261115T220854+0800-34a1de4e' --expected-control-sha 7a9a200a4ee60cd972ec60d8d7c762d2945992ec407d72859444580268c45270
+```
+
+預期WITHDRAWN_EVENTS_RETAINED、current還原7ac2b616、wrapper/helper/approved還原原SHA、兩新timer停用、主timer仍15:10，事件/回復點保留；實際未讀回前不稱恢復。接著只讀更新版 `.tmp/ops11-diagnose-ledger.py`，已支援被移除units及舊program沒有ledger模組的正常狀態。若再失敗，新輸出會帶實際子指令；停止、不強制重試。
+
+新wrapper跟原主流程一樣採相對路徑，開發repro顯示不受同一CLI連結問題影響；但正式15:10新publisher仍未驗，額外await旁路的CPU/時間也未證明。若15:10前未恢復，不保證候選安全、不自行停主timer或改其他主流程設定，須即時alert並交Assistant協調。預設仍優先完整回復舊核准bundle。
+
+## 2026-11-16 11:50 Asia/Taipei：本人已執行stage，獨立讀回通過；待activate／daily
+
+本次正式收據證明候選已上傳並登記，當時program current仍是舊核准版；尚未讀到帳本服務啟動或首日報告。本人已由Assistant收到activate，須逐步回傳directory再讀回，不合併步驟。第六輪 `4c6744b7fe8a92f9a0531bdf3c63858a65d8658b` 已登錄0 blocker／0 major／1 minor；報告 `.tmp/ops11-review-round6.txt` SHA256 `6dbb07cc711f9ebdb6f185825d092a41416d2f320fcd29e2345d117354d9f993`。Assistant裁示該文件minor併部署後收據、最後另審，不改已受審控制來源。
+
+本人2026-11-16台北11:48執行的完整開發機命令（cwd本任務worktree）：
+
+```text
+python3 -B /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-11-task/imap-ledger/outer-operate.py stage --restore-point '/opt/jcv-imap/backups/ops11-20261115T220854+0800-34a1de4e' --expected-control-sha fb0ca4d75f6a8224499cee555b84dae7bc1c4b8968052595ecdad90fed86442a
+```
+
+收據 `.tmp/ops11-operation-receipts/20261116T034842Z-e5448e15/`。Assistant先核，本worker重算transport／stdout／stderr並核輸出與候選manifest：
+
+| 讀回 | 實際值 |
+| --- | --- |
+| SSH／status | 0／STAGED_PINNED_NOT_ACTIVATED |
+| transport SHA256 | `aea94a1bfc19b628365da06cd4d513176f4e524473f486924c4c9c03eea1837e` |
+| stdout SHA256 | `26d4ce9765f9bb111ab592640d9cd75979ca6429b64991d3821bd9e5bdeef1b5` |
+| stderr | 空，SHA256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 |
+| stage來源 SHA256 | `a49f5b75697ec1f93a78eeca0a54458179e0183217358b14365f82b35e604b21`，等於已受審stage-program.py |
+| 控制清單 | `fb0ca4d75f6a8224499cee555b84dae7bc1c4b8968052595ecdad90fed86442a` |
+| 候選 | `51baaa55fb782ca3d5e53fbef35a671fe6fa9c1e26a0794a7c39a8ac38255bb0` |
+| manifest | `b3e8838425542c544a6f36751aa37ef8f57d7d5feb295c4c876b28c0f61df677` |
+| rootGateAddedPaths | 16個，逐一等於候選manifest需要的ledger精確路徑 |
+| stage回傳 helper SHA256 | `a50723631085e84fe0a558938e010965bd13d3203e1da2c7461b23259971d0ac` |
+| stage回傳 approved SHA256 | `230c30b7c69be9827c0b2997a6d73fd3f690f39bb7283ab5b9b5b518bee67354` |
+| currentUnchanged | `/opt/jcv-imap/releases/7ac2b61667b36be241ae4e14e2e7503c12a8d74a496e106fbc8cb236a5365291` |
+| 原生版本 | v24.13.1／systemd 249 (249.11-0ubuntu3.23) |
+| freeBytes | 48798711808 bytes（約48.8GB，高於2GiB最低保留） |
+| FinMind environment | 僅讀回路徑存在，未讀內容 |
+| finmind-calls.json SHA256 | `0b1c5bf282e6c17ce0b948fe944983c74d84227826dfab6f627658582cf61252` |
+| finmind-quota.json SHA256 | `dfc4350ad3eeb6dde971de39df5690202e205e6435979fe888e345e6c337cc59` |
+
+入口已通過metadata、鎖／PID、原program全manifest、現場helper API及候選閉包驗證後才寫入。實際新增release／accepted tar，更新root helper與approved清單，保存回復點staged.json；這步不切current、不安裝units或改wrapper、不啟動publisher。activate仍會在寫入前重核現場helper／approved的實體SHA。獨立判讀 `.tmp/ops11-stage-independent-readback.json`；本機暫存不入Git。
+
+第六輪文件minor現已補：rollback讀site失敗，reasonCode是data_file_not_regular或任何OSError類別名稱（包括FileNotFoundError／NotADirectoryError／PermissionError／OSError；ELOOP可能只呈現OSError）時，timer/service可能已停而控制檔尚未還原。保存收據與停點，唯讀lstat **site根目錄、site/current、site/status.json** 的型態／owner／mode，交Assistant決定，不跟連結讀內容、不自行改型態、刪檔或繞過安全讀取；不能宣稱WITHDRAWN_EVENTS_RETAINED。此為文件修改，不改正式或受審程式。
+
+下一步僅讀activate結果；通過才派送daily。正式主流程15:10前需完成首次讀回；入口15:00截止及watchdog分鐘避讓不變。reportPath／du／實際unit sandbox／owner-mode／counter前後不變／匯出批次／P4收件／自然主流程仍待後續收據。
+
 ## 2026-11-16 06:16 Asia/Taipei：第五輪四項 minor 已修，送第六輪前檢查
 
 第六輪提交前外層 fullcheck 已讀回：`.tmp/ops11-check-receipts/20261115T221802Z-34fabcb0/`，summary SHA256 `83acf4f347ae8f9b616b729c9c99a26b0d16082d52031b2a4c1c46b9c27225d3`，控制清單 `fb0ca4d75f6a8224499cee555b84dae7bc1c4b8968052595ecdad90fed86442a`。五步 exit 0，十份輸出 SHA 符合；secret-policy 39筆／35個不同輸入與P4 Node一致；ledger 53/53、零 fail/skip/cancel/todo，unit verify exit 0；專案 export14／control30 與其餘六組均 OK（共116項），`jcv-ops checks PASS`。這是開發機外層結果，不是正式服務驗收。
@@ -7,7 +91,7 @@
 帳本尚未在正式機啟動，首日報告尚未產生。本人不用新增核准；Assistant要求stage繼續暫停，四項一起修完才交最終命令。第五輪 `d74167cfb914726c82445f81e654aaed7e791935` 已登錄0 blocker／0 major／4 minor，報告 `.tmp/ops11-review-round5.txt` SHA256 `be186d5578e0c6e06657cc493951f2733ee80e4791ea90bf684f72f1ad79f2f7`；Assistant已加第六輪，只看d74167c之後差異。尚未產生本次新提交／審查結果。
 
 - m1：JSON片段同時以原模式與re.S取樣，`dict.fromkeys`保留兩種切法聯集，不把6231f72原本會拒絕的反向換行形狀放行。新增Python-only token／sk假字串負件，以匯出函式確認不發佈batch；不加入要求P4結果相同的Node對照表，因為O1刻意更嚴格。不改P4函式／來源SHA、原事件bytes或白名單。
-- m2：rollback遇到 `data_file_not_regular`、ELOOP，或CLI僅回OSError無法確認原因時，保存transport／stdout／stderr及實際停止位置。本任務timers/services可能已停止，但helper／allowlist／wrapper／current可能尚未還原；不得當作WITHDRAWN_EVENTS_RETAINED。先以不跟隨連結的唯讀方式讀回site/status.json的型態／owner／mode，交Assistant判斷，不讀秘密或追讀連結，不自行改型態、移除FIFO／symlink或繞過安全讀取。其他回退邊界仍保留原事件／locks／site。
+- m2：rollback讀site失敗且reasonCode為 `data_file_not_regular` 或任何OSError類別名稱（FileNotFoundError／NotADirectoryError／PermissionError／OSError，ELOOP可能僅回OSError）時，保存transport／stdout／stderr及實際停止位置。本任務timers/services可能已停止，但helper／allowlist／wrapper／current可能尚未還原；不得當作WITHDRAWN_EVENTS_RETAINED。先以不跟隨連結的唯讀方式讀回site根目錄、site/current與site/status.json三者的lstat型態／owner／mode，交Assistant判斷，不讀秘密或追讀連結，不自行改型態、移除FIFO／symlink或繞過安全讀取。其他回退邊界仍保留原事件／locks／site。
 - m3：新增DATA／SITE之外的根目錄負件，要求 `data_root_invalid`，並確認os.open完全沒被呼叫；原固定兩根正常路徑及symlink/FIFO負件維持通過。這是補原有規則覆蓋，沒有修改data_bytes實作或增加可讀根。
 - m4：舊「39種」用詞改為「39筆」。本輪對照維持39筆測試、**35個不同的實際raw輸入字串**，Node輸出新增動態計算的uniqueInputs。本機已由產生的cases逐筆去重確認39／35，真Node仍待外層。計數以傳入assertNonSecret的字串為準，不把plain／escaped重複輸入當新種類；未改過去原始收據輸出或SHA。
 

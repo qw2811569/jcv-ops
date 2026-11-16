@@ -24,6 +24,35 @@ DEPLOY_FILES = dict(control.FILES)
 
 
 class WindowBoundary(unittest.TestCase):
+    def test_readback_does_not_query_properties_of_removed_units(self):
+        def show(unit, field):
+            absent = unit.startswith('jcv-imap-ledger')
+            if field == 'LoadState':
+                return 'not-found' if absent else 'loaded'
+            if absent:
+                raise AssertionError('removed unit property queried')
+            return ''
+        with patch.object(control, 'show', show):
+            units = control.readback()
+        for name, values in units.items():
+            if name.startswith('jcv-imap-ledger'):
+                self.assertEqual(values, {'LoadState': 'not-found'})
+
+    def test_failed_native_command_identifies_argv_without_printing_stderr(self):
+        error = subprocess.CalledProcessError(1, ['systemctl', 'stop', 'jcv-imap-ledger.timer'],
+                                            stderr='synthetic diagnostic')
+        with patch.object(control.subprocess, 'run', side_effect=error):
+            with self.assertRaises(control.NativeCommandError) as captured:
+                control.run('systemctl', 'stop', 'jcv-imap-ledger.timer')
+        output = io.StringIO()
+        with patch.object(control, 'main', side_effect=captured.exception), contextlib.redirect_stdout(output):
+            self.assertEqual(control.cli(), 2)
+        value = json.loads(output.getvalue())
+        self.assertEqual(value['command'], error.cmd)
+        self.assertEqual(value['commandExitCode'], 1)
+        self.assertEqual(value['stderrSha256'], control.sha(b'synthetic diagnostic'))
+        self.assertNotIn('synthetic diagnostic', output.getvalue())
+
     def test_window_is_checked_before_guard_can_report_watchdog_busy(self):
         output = io.StringIO()
         with patch('sys.argv', ['ops11.py', 'daily', '--restore-point', '/synthetic']), \
@@ -286,9 +315,41 @@ class LifecycleBoundary(unittest.TestCase):
         for prefix in ['jcv-imap-ledger', 'jcv-imap-ledger-export']:
             self.assertIn(('systemctl', 'disable', '--now', prefix + '.timer'), calls)
             self.assertIn(('systemctl', 'stop', prefix + '.service'), calls)
-            self.assertIn(('systemctl', 'reset-failed', prefix + '.service'), calls)
+            self.assertNotIn(('systemctl', 'reset-failed', prefix + '.service'), calls)
         self.assertEqual(helper.read_bytes(), b'# concurrent owner change\n')
         self.assertEqual((self.root / 'current').resolve(), self.new)
+
+    def test_rollback_survives_unit_unload_and_can_be_repeated(self):
+        for kind in ['timer', 'service']:
+            for prefix in ['jcv-imap-ledger', 'jcv-imap-ledger-export']:
+                unit = prefix + '.' + kind
+                path = self.home / 'etc' / unit
+                path.write_bytes(b'synthetic owned unit\n')
+                self.root_owned.add(path)
+                self.files[str(path)] = (unit, 0o644)
+                self.assets[unit] = 'synthetic owned unit\n'
+        (self.point / 'activation-intent.json').write_text('{}\n')
+        calls = []
+        def command(*args):
+            calls.append(args)
+            if args[:2] == ('systemctl', 'reset-failed'):
+                raise subprocess.CalledProcessError(1, args, stderr='Unit not loaded')
+            return ''
+        def show(unit, field):
+            if field == 'LoadState':
+                path = self.home / 'etc' / unit
+                return 'loaded' if path.exists() else 'not-found'
+            return '0'
+        with patch.object(control, 'run', command), patch.object(control, 'show', show):
+            first = control.rollback(self.point)
+            second = control.rollback(self.point)
+        self.assertEqual(first['status'], 'WITHDRAWN_EVENTS_RETAINED')
+        self.assertEqual(second['status'], 'WITHDRAWN_EVENTS_RETAINED')
+        self.assertEqual((self.root / 'current').resolve(), self.old)
+        for prefix in ['jcv-imap-ledger', 'jcv-imap-ledger-export']:
+            self.assertIn(('systemctl', 'disable', '--now', prefix + '.timer'), calls)
+            self.assertIn(('systemctl', 'stop', prefix + '.service'), calls)
+        self.assertFalse(any(args[:2] == ('systemctl', 'reset-failed') for args in calls))
 
     def prepare_daily(self):
         patch.object(control, 'datetime', FixedDatetime).start()

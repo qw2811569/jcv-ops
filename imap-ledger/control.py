@@ -42,6 +42,15 @@ class WindowWait(RuntimeError):
     """No operation was dispatched; waiting is not a withdrawal failure."""
 
 
+class NativeCommandError(RuntimeError):
+    def __init__(self, error):
+        super().__init__('native_command_failed')
+        self.command = list(error.cmd)
+        self.exit_code = error.returncode
+        self.stdout = error.stdout or ''
+        self.stderr_sha256 = hashlib.sha256((error.stderr or '').encode()).hexdigest()
+
+
 def require(value, code):
     if not value:
         raise RuntimeError(code)
@@ -52,11 +61,19 @@ def sha(data):
 
 
 def run(*args):
-    return subprocess.run(args, capture_output=True, text=True, timeout=180, check=True).stdout
+    try:
+        return subprocess.run(args, capture_output=True, text=True, timeout=180, check=True).stdout
+    except subprocess.CalledProcessError as error:
+        raise NativeCommandError(error) from None
 
 
 def show(unit, field):
-    return run('systemctl', 'show', unit, '--value', '--property=' + field).strip()
+    try:
+        return run('systemctl', 'show', unit, '--value', '--property=' + field).strip()
+    except NativeCommandError as error:
+        if field == 'LoadState' and error.stdout.strip() == 'not-found':
+            return 'not-found'
+        raise
 
 
 def atomic(path, data, mode):
@@ -211,9 +228,15 @@ def readback():
              'WorkingDirectory', 'UMask', 'ExecStart', 'ExecMainStartTimestamp', 'ExecMainExitTimestamp',
              'CPUUsageNSec', 'MemoryPeak', 'EnvironmentFiles', 'StartLimitIntervalUSec',
              'StartLimitBurst', 'Restart', 'RestartUSec', 'MemoryMax']
-    result = {unit: {field: show(unit, field) for field in props} for unit in names}
+    result = {}
+    for unit in names:
+        loaded = show(unit, 'LoadState')
+        result[unit] = ({'LoadState': loaded} if loaded == 'not-found'
+                        else {field: show(unit, field) for field in props})
     import shlex
     for unit in ['jcv-imap.service', 'jcv-imap-ledger.service', 'jcv-imap-ledger-export.service']:
+        if result[unit].get('LoadState') == 'not-found':
+            continue
         environment = show(unit, 'Environment')
         defaults = {key: value for entry in shlex.split(environment) if '=' in entry
                     for key, value in [entry.split('=', 1)]
@@ -428,7 +451,8 @@ def stop_owned_units(point):
                 run('systemctl', 'disable', '--now', unit)
             else:
                 run('systemctl', 'stop', unit)
-            run('systemctl', 'reset-failed', unit)
+            # Withdrawal needs jobs stopped, not their failed counters reset.
+            # PID1 can unload an inactive unit between stop and reset-failed.
             units.append(unit)
     for unit in [name for name in units if name.endswith('.service')]:
         require(show(unit, 'MainPID') in {'0', ''} and show(unit, 'ControlPID') in {'0', ''},
@@ -534,6 +558,11 @@ def cli():
         print(json.dumps({'status': 'WAIT_WINDOW', 'reasonCode': str(error),
                           'retryable': str(error) == 'watchdog_window', 'withdrawalRequired': False}))
         return 75
+    except NativeCommandError as error:
+        print(json.dumps({'status': 'STOP_NEEDS_WITHDRAWAL_RECEIPT',
+                          'reasonCode': 'native_command_failed', 'command': error.command,
+                          'commandExitCode': error.exit_code, 'stderrSha256': error.stderr_sha256}))
+        return 2
     except Exception as error:
         print(json.dumps({'status': 'STOP_NEEDS_WITHDRAWAL_RECEIPT',
                           'reasonCode': str(error) if isinstance(error, RuntimeError) else type(error).__name__}))
