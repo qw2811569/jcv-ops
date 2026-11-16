@@ -24,13 +24,16 @@ def main():
     if hashlib.sha256(raw).hexdigest() != args.expected_control_sha:
         raise ValueError('control_manifest_drift')
     rows = json.loads(raw)['files']
-    if {r['path'] for r in rows} != {'imap-monitor/inspect.py', 'imap-monitor/outer-operate.py'}:
+    if len(rows) != 2 or {r['path'] for r in rows} != {'imap-monitor/inspect.py', 'imap-monitor/outer-operate.py'}:
         raise ValueError('control_file_set')
+    verified = {}
     for row in rows:
         path = task / row['path']
-        if path.is_symlink() or not path.resolve().is_relative_to(root) or hashlib.sha256(path.read_bytes()).hexdigest() != row['sha256']:
+        data = path.read_bytes()
+        if path.is_symlink() or not path.resolve().is_relative_to(root) or hashlib.sha256(data).hexdigest() != row['sha256']:
             raise ValueError('reviewed_source_drift')
-    source = (root / 'inspect.py').read_bytes()
+        verified[row['path']] = data
+    source = verified['imap-monitor/inspect.py']
     wrapper = ('import base64\nexec(compile(base64.b64decode(' +
                repr(base64.b64encode(source).decode()) + '),"<ops17-fixed-inspect>","exec"))\n')
     remote = 'sudo -n /usr/bin/python3 -I -B -c ' + shlex.quote(wrapper)

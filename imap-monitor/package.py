@@ -56,6 +56,7 @@ def verify_archive(raw):
 
 def verify_tree(root):
     require(root.is_dir() and not root.is_symlink() and stat.S_IMODE(root.stat().st_mode) == 0o555, 'release_root')
+    require(root.stat().st_uid == 0, 'release_root_owner')
     data = (root / 'manifest.json').read_bytes()
     require(sha(data) == MANIFEST_SHA, 'release_manifest')
     manifest = json.loads(data)

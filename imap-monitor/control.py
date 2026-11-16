@@ -16,6 +16,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from zoneinfo import ZoneInfo
 
 ROOT = Path('/opt/jcv-imap-monitor')
@@ -103,7 +104,7 @@ def load(point, name):
     return json.loads(path.read_bytes())
 
 
-def window(now, next_triggers=()):
+def window(now, next_triggers=(), reserve_seconds=0):
     """Eight minute margin around known and effective producer/OPS-11 triggers."""
     local = now.astimezone(ZoneInfo('Asia/Taipei'))
     points = list(next_triggers)
@@ -115,12 +116,12 @@ def window(now, next_triggers=()):
                       for h, m in [(15, 10), (18, 30), (20, 0), (22, 40)])
     if local.date().isoformat() == '2026-11-16':
         points.extend(local.replace(hour=17, minute=m, second=0, microsecond=0) for m in [7, 37])
-    if any(abs((local - point).total_seconds()) <= 480 for point in points):
+    if any(-480 <= (point - local).total_seconds() <= 480 + reserve_seconds for point in points):
         raise WindowWait('producer_or_ops11_window')
     return local.isoformat()
 
 
-def operational_guard():
+def operational_guard(action):
     INSPECT['identity']()
     triggers = []
     for unit in INSPECT['PRODUCER_UNITS']:
@@ -133,7 +134,8 @@ def operational_guard():
         if unit.endswith('.service'):
             if show(unit, 'MainPID') not in {'', '0'} or show(unit, 'ControlPID') not in {'', '0'}:
                 raise WindowWait('producer_service_busy:' + unit)
-    at = window(datetime.now(timezone.utc), triggers)
+    at = window(datetime.now(timezone.utc), triggers,
+                reserve_seconds={'stage': 120, 'activate': 480, 'verify': 90, 'rollback': 120}[action])
     fds = []
     try:
         for path in [PRODUCER / '.deployment.lock', DATA / 'state/run.lock']:
@@ -148,21 +150,29 @@ def operational_guard():
         raise
 
 
-def protected(snapshot):
+def protected(snapshot, stable=False):
     config = {}
     for unit in INSPECT['PRODUCER_UNITS']:
         values = snapshot['units'][unit]
-        config[unit] = {key: values.get(key) for key in ['LoadState', 'UnitFileState', 'ExecStartSha256',
+        config[unit] = {key: values.get(key) for key in ['LoadState', 'UnitFileState', 'ExecStartSha256', 'ExecStartPreSha256',
                          'WorkingDirectory', 'User', 'Group', 'unitFiles']}
-    return {'units': config, 'paths': {p: snapshot['paths'][p] for p in PROTECTED_PATHS},
+    paths = [p for p in PROTECTED_PATHS if not stable or p not in ['/srv/jcv-imap/site/current', '/srv/jcv-imap/site/status.json']]
+    return {'units': config, 'paths': {p: snapshot['paths'][p] for p in paths},
             'producerAcl': snapshot['producerAcl'], 'sender': snapshot['runtime'].get('/run/jcv-imap-alert'),
             'senderSocket': snapshot['runtime'].get('/run/jcv-imap-alert/sender.sock'),
-            'otherUnits': {u: {key: v.get(key) for key in ['LoadState', 'UnitFileState', 'ExecStartSha256',
+            'otherUnits': {u: {key: v.get(key) for key in ['LoadState', 'UnitFileState', 'ExecStartSha256', 'ExecStartPreSha256',
                                                         'User', 'Group', 'unitFiles']}
                            for u, v in snapshot['units'].items() if u not in UNITS + INSPECT['PRODUCER_UNITS']}}
 
 
 def no_previous_install(snapshot):
+    require(snapshot.get('discovery') == {'list-unit-files': 0, 'list-units': 0}, 'system_discovery_failed')
+    user = snapshot.get('user', {})
+    require(user.get('inventoryComplete') is True, 'user_inventory_incomplete')
+    if user.get('managerPresent'):
+        require(user.get('discovery') == {'list-unit-files': 0, 'list-units': 0}, 'user_discovery_failed')
+    require(not any('jcv-imap-monitor' in p or 'jcv-imap-reader' in p for p in user.get('installedUnits', {})),
+            'existing_installed_user_monitor')
     for unit in UNITS:
         require(snapshot['units'][unit].get('LoadState') == 'not-found', 'existing_monitor_unit:' + unit)
         for directory in [SYSTEM, Path('/run/systemd/system'), Path('/usr/lib/systemd/system'), Path('/lib/systemd/system')]:
@@ -229,6 +239,9 @@ def groups_and_user():
             and account.pw_dir == '/nonexistent' and account.pw_shell == '/usr/sbin/nologin', 'foreign_monitor_account')
     require(not any(g.gr_gid != account.pw_gid and ('jcv-imap-monitor' in g.gr_mem)
                     for g in grp.getgrall()), 'foreign_monitor_membership')
+    require(not (set(grp.getgrnam('jcv-imap-monitor').gr_mem) - {'jcv-imap-monitor'})
+            and not any(p.pw_gid == account.pw_gid and p.pw_name != account.pw_name for p in pwd.getpwall()),
+            'foreign_dedicated_group_membership')
     return {'uid': account.pw_uid, 'gid': account.pw_gid,
             'groups': {name: grp.getgrnam(name).gr_gid for name in ['jcv-imap-monitor', 'jcv-imap-readers', 'imap-alert-callers']}}
 
@@ -248,7 +261,10 @@ def assert_unit_files():
             require(values.get('ProtectSystem') == 'strict' and values.get('ProtectHome') == 'yes'
                     and values.get('NoNewPrivileges') == 'yes', 'sandbox_mismatch')
             if 'monitor' in name:
-                require('/run/jcv-imap-alert' in values.get('InaccessiblePaths', ''), 'sender_not_isolated')
+                require(values.get('TemporaryFileSystem') == '/run:ro'
+                        and values.get('senderPathPreflight') and values.get('namespacePreflight'), 'sender_not_isolated')
+                require(values.get('BindReadOnlyPaths', '') == ('' if 'heartbeat' in name else '/run/jcv-imap-reader'),
+                        'unexpected_runtime_bind')
                 require(values.get('User') == 'jcv-imap-monitor' and values.get('Group') == 'jcv-imap-monitor', 'monitor_identity')
                 expected_state = str(HEARTBEAT if 'heartbeat' in name else STATE)
                 require(values.get('ReadWritePaths') == expected_state, 'monitor_writable_scope')
@@ -259,21 +275,34 @@ def assert_unit_files():
                         and values.get('ReadWritePaths') == '/run/jcv-imap-reader', 'reader_scope')
 
 
+def private_json(path, limit=8_000_000):
+    account = pwd.getpwnam('jcv-imap-monitor')
+    root = path.parent.lstat()
+    require(stat.S_ISDIR(root.st_mode) and root.st_uid == account.pw_uid and stat.S_IMODE(root.st_mode) == 0o700,
+            'private_state_directory')
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, 'rb') as stream:
+        meta = os.fstat(stream.fileno())
+        require(stat.S_ISREG(meta.st_mode) and meta.st_uid == account.pw_uid
+                and stat.S_IMODE(meta.st_mode) == 0o600 and meta.st_size <= limit, 'private_state_file')
+        raw = stream.read(limit + 1)
+        require(len(raw) <= limit, 'private_state_size')
+    return json.loads(raw), PACKAGE['sha'](raw)
+
+
 def state_readback():
     result = {}
     for root in [STATE, HEARTBEAT]:
         outbox = root / 'outbox.json'
-        meta = outbox.lstat()
-        require(stat.S_ISREG(meta.st_mode) and stat.S_IMODE(meta.st_mode) == 0o600, 'outbox_metadata')
-        state = json.loads(outbox.read_bytes())
+        state, digest = private_json(outbox)
         events = [{k: e.get(k) for k in ['id', 'type', 'state', 'attempts', 'firstAttemptId', 'createdAt']}
                   for e in state['outbox']]
         require(not any(e['state'] in {'sent', 'mock-sent', 'dispatching', 'unconfirmed'} for e in events), 'unexpected_delivery')
         result[str(root)] = {'checkedAt': state['checkedAt'], 'active': state['active'], 'events': events,
-                             'outboxSha256': PACKAGE['sha'](outbox.read_bytes()),
+                             'outboxSha256': digest,
                              'flock': INSPECT['metadata'](root / 'monitor.flock')}
     path = STATE / 'heartbeat.json'
-    heartbeat = json.loads(path.read_bytes())
+    heartbeat, _ = private_json(path, 4096)
     require(heartbeat['schema'] == 'imap.monitor-heartbeat/v1', 'heartbeat_schema')
     age = (datetime.now(timezone.utc) - datetime.fromisoformat(heartbeat['checkedAt'].replace('Z', '+00:00'))).total_seconds()
     require(0 <= age < 600, 'heartbeat_not_fresh')
@@ -281,7 +310,18 @@ def state_readback():
     return result
 
 
+def assert_release():
+    real_directory(ROOT, 0o755)
+    pointer = ROOT / 'current'
+    meta = pointer.lstat()
+    candidate = ROOT / 'releases' / PACKAGE['TAR_SHA']
+    require(stat.S_ISLNK(meta.st_mode) and meta.st_uid == 0 and os.readlink(pointer) == str(candidate),
+            'current_release_drift')
+    return PACKAGE['verify_tree'](candidate)
+
+
 def acceptance(before, enabled=False):
+    release = assert_release()
     assert_unit_files()
     state = state_readback()
     require('reader-unavailable' not in state[str(STATE)]['active'], 'reader_unavailable')
@@ -292,8 +332,8 @@ def acceptance(before, enabled=False):
         values = snapshot['units'][name]
         require(values.get('Result') == 'success' and values.get('ExecMainStatus') in {'0', '2'}
                 and values.get('ExecMainStartTimestamp') and values.get('ExecMainExitTimestamp'), 'service_did_not_complete:' + name)
-        output = run('journalctl', '--unit=' + name, '--no-pager', '-o', 'cat', '-n', '12')
-        rows = []
+        output = run('journalctl', '--unit=' + name, '--no-pager', '-o', 'cat', '-n', '24')
+        rows, isolation = [], []
         for line in output.splitlines():
             try:
                 row = json.loads(line)
@@ -301,8 +341,12 @@ def acceptance(before, enabled=False):
                 continue
             if row.get('status') == 'checked':
                 rows.append(row)
+            if row.get('status') == 'sender-isolated':
+                isolation.append(row)
         require(rows and rows[-1].get('sender') == 'disabled', 'disabled_report_missing')
-        reports[name] = rows[-1]
+        require(isolation and isolation[-1].get('runTmpfsReadonly') is True
+                and isolation[-1].get('senderPathAbsent') is True, 'namespace_proof_missing')
+        reports[name] = {'poll': rows[-1], 'namespace': isolation[-1]}
     if enabled:
         for name in TIMERS:
             values = snapshot['units'][name]
@@ -311,7 +355,32 @@ def acceptance(before, enabled=False):
     return {'status': 'RUNNING_SENDER_DISABLED' if enabled else 'POLL_CHECKED_SENDER_DISABLED',
             'at': datetime.now(timezone.utc).isoformat(), 'state': state, 'reports': reports,
             'units': {name: snapshot['units'][name] for name in UNITS},
-            'producerAndSenderUnchanged': True, 'sender': 'disabled'}
+            'producerAndSenderUnchanged': True, 'sender': 'disabled', 'release': release}
+
+
+def wait_reader(identities, timeout=15):
+    deadline = time.monotonic() + timeout
+    while True:
+        socket = INSPECT['metadata']('/run/jcv-imap-reader/reader.sock')
+        if socket.get('exists'):
+            directory = INSPECT['metadata']('/run/jcv-imap-reader')
+            require(socket.get('type') == 'socket' and socket.get('uid') == 0
+                    and socket.get('gid') == identities['groups']['jcv-imap-readers']
+                    and socket.get('mode') == '0o660' and directory.get('type') == 'directory'
+                    and directory.get('uid') == 0 and directory.get('mode') == '0o750'
+                    and directory.get('gid') == identities['groups']['jcv-imap-readers'], 'reader_socket_identity')
+            return socket
+        require(show('jcv-imap-reader.service', 'ActiveState') in {'active', 'activating'}
+                and show('jcv-imap-reader.service', 'MainPID') not in {'', '0'}, 'reader_failed_before_ready')
+        require(time.monotonic() < deadline, 'reader_readiness_timeout')
+        time.sleep(0.1)
+
+
+def verify(point):
+    before = INSPECT['inspect']()
+    baseline = load(point, 'activation-intent.json')['before']
+    require(protected(before, stable=True) == protected(baseline, stable=True), 'protected_config_drift')
+    return acceptance(before, enabled=True)
 
 
 def activate(point):
@@ -339,10 +408,7 @@ def activate(point):
     run('systemctl', 'daemon-reload')
     assert_unit_files()
     run('systemctl', 'start', 'jcv-imap-reader.service')
-    socket = INSPECT['metadata']('/run/jcv-imap-reader/reader.sock')
-    require(socket.get('type') == 'socket' and socket.get('uid') == 0
-            and socket.get('gid') == identities['groups']['jcv-imap-readers']
-            and socket.get('mode') == '0o660', 'reader_socket_identity')
+    wait_reader(identities)
     run('systemctl', 'start', 'jcv-imap-monitor.service')
     run('systemctl', 'start', 'jcv-imap-monitor-heartbeat.service')
     pre = acceptance(before)
@@ -357,6 +423,8 @@ def rollback(point):
     # Never restore an old monitor executable over new-format private state.
     load(point, 'activation-intent.json')
     baseline = load(point, 'baseline.json')
+    before = INSPECT['inspect']()
+    require(protected(before, stable=True) == protected(baseline, stable=True), 'rollback_protected_config_drift')
     for name in TIMERS:
         if (SYSTEM / name).exists():
             require((SYSTEM / name).read_text() == ASSETS[name], 'rollback_foreign_timer')
@@ -382,7 +450,7 @@ def rollback(point):
         require(not pointer.exists(), 'rollback_foreign_pointer')
     run('systemctl', 'daemon-reload')
     after = INSPECT['inspect']()
-    require(protected(baseline) == protected(after), 'rollback_protected_changed')
+    require(protected(before) == protected(after), 'rollback_protected_changed')
     result = {'status': 'ROLLED_BACK_MONITORS_STOPPED_STATE_RETAINED', 'at': datetime.now(timezone.utc).isoformat(),
               'retained': [str(STATE), str(HEARTBEAT), str(ROOT / 'releases'), str(point)],
               'units': {name: after['units'][name] for name in UNITS}, 'producerAndSenderUnchanged': True}
@@ -396,14 +464,14 @@ def main():
     parser.add_argument('--restore-point', required=True)
     args = parser.parse_args()
     point = point_path(args.restore_point, exists=args.action != 'stage')
-    at, fds = operational_guard()
+    at, fds = operational_guard(args.action)
     try:
         if args.action == 'stage':
             result = stage(point, sys.stdin.buffer.read(8_000_001))
         elif args.action == 'activate':
             result = activate(point)
         elif args.action == 'verify':
-            result = acceptance(load(point, 'activation-intent.json')['before'], enabled=True)
+            result = verify(point)
         else:
             result = rollback(point)
         print(json.dumps({'windowAt': at, 'restorePoint': str(point), **result}, ensure_ascii=False, indent=2))

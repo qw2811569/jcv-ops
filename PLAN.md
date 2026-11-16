@@ -83,6 +83,18 @@ files: [workflow/**, scripts/*workflow*, scripts/sync-work-order-rules.mjs, scri
   from: agent
   tech: 首輪無 blocker／major，八項 minor 的逐項處置見遷移文件；最後同 head 複審、proof 與交付以 Herdr ready 紀錄為準，不在 PLAN 預填結果。舊收尾 CLI 維持另案。
 
+## 正式部署產業地圖監看 {#imap-monitor}
+tech: OPS-17 / JC-53 / fixed transport / sender disabled
+files: [imap-monitor/**, docs/ops17-monitor.md, scripts/check.py]
+- [x] 備妥核 SHA 的固定讀回、stage、activate、verify、rollback 入口 {#imap-monitor-entry}
+  by: codex
+- [x] 第一輪審查並修正已確認的六項 major，隔離控制測試通過 {#imap-monitor-r1}
+  by: codex
+  tech: R1 審查 301fbfe；修正後仍需最後一輪，不宣稱 fresh-eyes 通過。
+- [ ] Assistant t2d 讀回正式現況並補跑專案完整 checks {#imap-monitor-readback}
+- [ ] 最後審查後由 Assistant 啟用，驗真 poll／heartbeat／事件及 sender disabled {#imap-monitor-native}
+- [ ] recipe proof、手機桌面預覽與 Herdr ready {#imap-monitor-proof}
+
 ## decisions
 - 2026-11-16 OPS-17：依 brief 部署 JC-53 正式監看，sender disabled；執行單位、授權與驗收見 `docs/ops17-monitor.md`，只改 `imap-monitor/` 及本任務文件／檢查。外層 Assistant t2d 負責正式執行，先唯讀、審查後 activate，不動 P4 repo／publisher／帳本／P3。
 - 2026-11-14 OPS-13：依本人題 1 A 搬遷固定 JAB-5 原件與現用 review-policy，不改規則或 P1／P3／P4；實作及驗收見 `docs/herdr-source-migration.md`。來源切換採 jcv-ops 已提交版本匯出，保留設定備份與 SHA 防護還原。

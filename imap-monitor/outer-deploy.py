@@ -27,11 +27,14 @@ def pinned(root, expected):
     names = ['outer-deploy.py', 'control.py', 'package.py', 'inspect.py'] + ['assets/' + name for name in UNITS]
     if len(rows) != len(names) or {r['path'] for r in rows} != {'imap-monitor/' + name for name in names}:
         raise ValueError('control_file_set')
+    verified = {}
     for row in rows:
         path = root.parent / row['path']
-        if path.is_symlink() or not path.resolve().is_relative_to(root) or hashlib.sha256(path.read_bytes()).hexdigest() != row['sha256']:
+        data = path.read_bytes()
+        if path.is_symlink() or not path.resolve().is_relative_to(root) or hashlib.sha256(data).hexdigest() != row['sha256']:
             raise ValueError('reviewed_source_drift')
-    return {name: (root / name).read_bytes() for name in names}
+        verified[row['path']] = data
+    return {name: verified['imap-monitor/' + name] for name in names}
 
 
 def main():

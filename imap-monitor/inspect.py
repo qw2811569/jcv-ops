@@ -24,7 +24,8 @@ PROPS = ['LoadState', 'ActiveState', 'SubState', 'UnitFileState', 'MainPID', 'Co
          'TimersCalendar', 'Triggers', 'FragmentPath', 'DropInPaths', 'PrivateNetwork',
          'ProtectSystem', 'ProtectHome', 'NoNewPrivileges', 'UMask', 'ReadOnlyPaths',
          'ReadWritePaths', 'InaccessiblePaths', 'RestrictAddressFamilies', 'IPAddressDeny',
-         'CapabilityBoundingSet', 'TimeoutStartUSec', 'SuccessExitStatus']
+         'CapabilityBoundingSet', 'TimeoutStartUSec', 'SuccessExitStatus',
+         'TemporaryFileSystem', 'BindReadOnlyPaths', 'ExecStartPre']
 
 
 def sha(raw):
@@ -32,7 +33,12 @@ def sha(raw):
 
 
 def command(argv):
-    result = subprocess.run(argv, capture_output=True, text=True, timeout=45)
+    try:
+        result = subprocess.run(argv, capture_output=True, text=True, timeout=45)
+    except OSError:
+        return 127, ''
+    except subprocess.TimeoutExpired:
+        return 124, ''
     return result.returncode, result.stdout
 
 
@@ -53,7 +59,7 @@ def identity():
     return facts
 
 
-def metadata(path):
+def metadata(path, hash_regular=True):
     path = Path(path)
     try:
         info = path.lstat()
@@ -65,7 +71,7 @@ def metadata(path):
                        else 'directory' if stat.S_ISDIR(info.st_mode) else 'file')}
     if stat.S_ISLNK(info.st_mode):
         result['target'] = os.readlink(path)
-    elif stat.S_ISREG(info.st_mode):
+    elif stat.S_ISREG(info.st_mode) and hash_regular:
         result['sha256'] = sha(path.read_bytes())
     return result
 
@@ -77,7 +83,11 @@ def units(names, prefix=None):
         _, output = command(prefix + ['show', name, '--no-pager'] + ['--property=' + p for p in PROPS + ['ExecStart']])
         values = dict(line.split('=', 1) for line in output.splitlines() if '=' in line)
         entry = values.pop('ExecStart', '')
+        pre = values.pop('ExecStartPre', '')
         values['ExecStartSha256'] = sha(entry.encode())
+        values['ExecStartPreSha256'] = sha(pre.encode())
+        values['senderPathPreflight'] = '/usr/bin/test ! -e /run/jcv-imap-alert' in pre
+        values['namespacePreflight'] = 'sender-isolated' in pre
         values['liveFlagsPresent'] = any(flag in entry for flag in ['--enable-live-socket', '--deployment-approved'])
         # Only known package entrypoints can be displayed; arbitrary existing argv may contain secrets.
         values['packageEntry'] = next((p for p in ['run-monitor-isolated.mjs', 'run-monitor-heartbeat.mjs',
@@ -106,16 +116,38 @@ def discover(prefix=None):
     return names, results
 
 
+def user_inventory():
+    """Find installed units even if the known user's manager is not running."""
+    result = {}
+    roots = ['/etc/systemd/user', '/usr/lib/systemd/user', '/usr/local/lib/systemd/user',
+             '/home/chenkuichen/.config/systemd/user', '/home/chenkuichen/.local/share/systemd/user']
+    for name in roots:
+        root = Path(name)
+        if not root.exists():
+            continue
+        for path in root.iterdir():
+            candidates = [path]
+            if path.is_dir() and not path.is_symlink() and path.name.endswith(('.wants', '.requires')):
+                candidates.extend(path.iterdir())
+            for item in candidates:
+                if not re.search(r'imap|alert|sender', item.name, re.I):
+                    continue
+                result[str(item)] = metadata(item)
+                if item.is_dir() and not item.is_symlink() and item.name.endswith('.d'):
+                    result.update({str(child): metadata(child) for child in item.iterdir()})
+    return result
+
+
 def inspect():
     host = identity()
     names, discovery = discover()
     system = units(names | set(MONITOR_UNITS + PRODUCER_UNITS))
     runtime = {}
     for root in ['/run/jcv-imap-alert', '/run/jcv-imap-reader']:
-        runtime[root] = metadata(root)
+        runtime[root] = metadata(root, hash_regular=False)
         if runtime[root].get('type') == 'directory':
             for child in sorted(Path(root).iterdir()):
-                runtime[str(child)] = metadata(child)
+                runtime[str(child)] = metadata(child, hash_regular=False)
     paths = ['/opt/jcv-imap-monitor', '/opt/jcv-imap-monitor/current',
              '/var/lib/jcv-imap-monitor', '/var/lib/jcv-imap-monitor-heartbeat',
              '/opt/jcv-imap/current', '/opt/jcv-imap/bin/run-production.sh',
@@ -126,7 +158,7 @@ def inspect():
     acl_code, acl = command(['getfacl', '-cp', '/var/lib/jcv-imap', '/srv/jcv-imap/site'])
     account = __import__('pwd').getpwnam('chenkuichen')
     user_socket = Path('/run/user') / str(account.pw_uid) / 'bus'
-    user = {'managerPresent': user_socket.exists()}
+    user = {'managerPresent': user_socket.exists(), 'installedUnits': user_inventory(), 'inventoryComplete': True}
     if user_socket.exists():
         prefix = ['sudo', '-n', '-u', 'chenkuichen', 'env', 'XDG_RUNTIME_DIR=' + str(user_socket.parent), 'systemctl', '--user']
         user_names, user['discovery'] = discover(prefix)
