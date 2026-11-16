@@ -44,11 +44,11 @@ python3 -B imap-monitor/outer-deploy.py rollback --restore-point /opt/jcv-imap-m
 
 ## 驗證狀態與界線
 
-本機 `python3 -B imap-monitor/test_control.py`：首版 10/10；R1 修正 17/17；依正式讀回調整 runtime／ACL 後 22/22 通過，增加 kernel ACL bytes／缺席／讀取拒絕、Node 20 拒絕、runtime 指紋與自然更新區別、PID1 invocation 結果不當設定漂移。仍涵蓋窗口、SHA 漂移、scope、失敗 exit 保留、回退保留事件與鎖 inode；都是隔離 fixture，不是正式證明。已用核定 tar 重新驗 SHA／逐檔 mode／閉合清單，並對解包副本的三個 entry 執行 Node import，均成功；沒有執行 sender 或 poll。
+本機 `python3 -B imap-monitor/test_control.py`：首版 10/10；R1 修正 17/17；依正式讀回調整 runtime／ACL 後 22/22；R2 後 24/24；R3 後 31/31 通過。涵蓋窗口、SHA 漂移、scope、失敗 exit 保留、回退保留事件與鎖 inode、operation deadline、讀回失敗 fail-fast、鎖釋放、唯一 UID；都是隔離 fixture，不是正式證明。已用核定 tar 重新驗 SHA／逐檔 mode／閉合清單，並對解包副本的三個 entry 執行 Node import，均成功；沒有執行 sender 或 poll。
 
 開發機對舊 `/usr/bin/node` 版 unit 跑 `systemd-analyze verify`，exit 1，原因是此機沒有該絕對入口。其後正式讀回確認系統 Node 20，不符合候選契約，所以三個監看 service 改用既有 IMAP runtime；沒有改動或安裝 runtime，本機 PATH 的 node 也不冒充正式入口。stage 先核實際版本與 root 控制，缺失即停。
 
-專案 `python3 -B scripts/check.py` 在 sandbox 通過全部語法檢查，之後既有 Node workflow test 子程序 exit 1；提權重跑未取得結果而取消。t2d 已在開發主機對 `dcd7eff` 代跑 rc=0、`jcv-ops checks PASS`，worker 讀回 `.tmp/ops17-checks-host.log` 核符，SHA256 `9d874e6d7971ef24d65c9cfac31fc85d6d5898a2c0ddd34c8efe719c20498fb7`。這是 17 案例版本的外層結果；後續 runtime／ACL 調整有本機 22/22，最終 HEAD 全套仍由 t2d 補跑。
+專案 `python3 -B scripts/check.py` 在 sandbox 曾通過語法檢查、但 Node workflow test 子程序 exit 1；提權重跑未取得結果。t2d 對 `dcd7eff` 代跑的 rc=0、`jcv-ops checks PASS` 是舊版外層收據，SHA256 `9d874e6d7971ef24d65c9cfac31fc85d6d5898a2c0ddd34c8efe719c20498fb7`。R3 修正最終 commit `1480c81fa9b744efaa07e0aa0579795d3d952c8d` 的完整 repo checks 已交 t2d 補跑；worker 本地 31/31、AST 及 `git diff --check` 通過，不冒充外層 PASS。
 
 ## 2026-11-16 首次正式唯讀收據
 
@@ -77,7 +77,7 @@ PID1 的 `ExecStart`／`ExecStartPre` 自帶 PID、起訖時間與 exit 結果�
 
 reviewer 親跑：唯讀語法檢查（48 Python／6 shell／5 JavaScript）、`git diff --check`、7 項不寫檔控制案例、上述邏輯反例、核定 tar／manifest／564 個內容檔及三入口 import。worker 的 10/10 與 t2d 環境 PASS 由 reviewer 列為作者資料；完整 repo checks、其餘需暫存檔測試、正式現況、部署、namespace native 與自然 timer 尚未由 reviewer 親跑。不把外層既定尚待步驟列為已完成。
 
-## R2：兩項 major 修正，等 Assistant 增加複審輪次
+## R2：兩項 major 修正
 
 第 2/2 輪受審 `ba6dfa88b2e00c593bce1f38bd295c68b3c9bfd3`：2 major、0 blocker/minor，已 recorded；本輪未通過，不可部署。兩項都接受：
 
@@ -88,6 +88,13 @@ reviewer 親跑：唯讀語法檢查（48 Python／6 shell／5 JavaScript）、`
 
 R2 reviewer 親跑 19/19 不寫檔案例、兩項邏輯反例、九檔 verified bytes 單次讀取、嵌入的 namespace JS 語法、全 repo 語法／diff、核定 tar 全部內容，並讀回核對 t2d 首次 inspect 與 dcd7eff 全套 checks 指紋；沒有把它們當最終 HEAD native。兩個 child reviewer 都已結束。
 
-brief 明定 Review rounds 最多 2、只有 Assistant 可加輪，且最終 commit 必須有 review 記錄，所以修正先提交，但主責不能自行開第三輪、activate 或 ready。下一步請 t2d 將可用輪次增加一輪，補跑最終 HEAD 全套，再對這次具體修正做獨立複審。通過後才能交 stage／activate，並仍須先完成／退回 C09、避開安全窗口。正式輸出留在 `.tmp/ops17-operation-receipts/` 與同一份 recipe proof，不提交秘密／完整 journal，也不另開跨月交接。
+## R3：安全窗口 deadline 與 UID 唯一性
+
+reviewer 對 `c6bc0a3358c4f5ca0b54240532a164191fb6aee4` 找到兩項 major，已記錄第 3/3 輪，詳見 `.tmp/ops17-review-r3.txt`：
+
+1. stage 的入口窗口檢查沒有涵蓋整個 action。合成盤點在 17:24:59 開始、15 次 systemctl 各可花 45 秒，會越過 17:35 watchdog。`1480c81` 加入 action 整體 monotonic deadline，以 action 預算與下一個安全窗口邊界較早者為限；controller／inspect 子程序、tar／release 逐檔檢查都用剩餘時間。stage 封包在鎖外先讀；盤點失敗即停；action 失敗由 `finally` 釋放 producer locks。新增 deadline、fail-fast 與鎖釋放測試。
+2. monitor 帳號原檢查只排除共用 primary GID，可能與外部帳號共用 UID。新增 passwd UID 唯一性檢查及衝突反例測試。
+
+本機控制測試 31/31、Python AST、diff check 通過。Assistant 外層 checks 尚待新 HEAD 收據；brief 最初 review 上限 2，Assistant 已加到 3，主責不能自行開第 4 輪。通過外層 checks 後，請 Assistant 再加一輪，由 fresh-eyes 審 `1480c81`；修後複審通過前不 stage／activate／ready。仍須先完成／退回 C09，並按正式現況重算安全窗口。正式輸出留在 `.tmp/ops17-operation-receipts/` 與同一份 recipe proof，不提交秘密／完整 journal，也不另開跨月交接。
 
 尚未證明：IMAP runtime 與 kernel ACL 的新版 native gate、現場連續 STOP／資料日事件、實際安裝與自然觸發、真 sender／手機收訊；最後兩項不在本次授權內。實際結果放 native 收據與 proof，不預填部署成功。
