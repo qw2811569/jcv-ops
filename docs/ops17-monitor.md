@@ -110,3 +110,17 @@ R5 只審 `808e3fc..21d6623`，1 major：template 為 symlink 時只記 target �
 同一組三個隔離檔案反例：目標 ExecStart 變更、broken link、linked drop-in 內容變更，修前 3/3 失敗、修後 3/3 通過；真實輸出 `.tmp/ops17-r5-links-before.log`／`ops17-r5-links-after.log`。完整控制測試 36/36 通過，另含 `/dev/null` mask。這些只在 TemporaryDirectory 操作，不呼叫正式機／systemctl 或通知，不是正式設定漂移的故障注入。
 
 第 5/5 輪已用完，修後 commit 仍需 Assistant 新增複審額度及補跑完整 checks；尚不 stage／activate／ready。正式安全窗口、C09 完成或回退前提與原回復點不變；部署來源 SHA 必須在最終複審後重新核對。
+
+## 19:44 stage 通過、20:13 activate 在 baseline gate 停止
+
+Assistant 對 `2e561c4` 代跑完整 checks PASS，log SHA256 `1cdd157d62cce98a37bd40f20a493ff755d05c4d952db9659d9df0dd804b9a61`。R6 只審 `21d6623..2e561c4`，沒有 blocker／major／新 minor，已記在該 commit；既有 reader deadline minor 保留。報告節錄 `.tmp/ops17-review-r6.txt`，不能當作後續修正的審查。
+
+- 19:30 stage：`WAIT_WINDOW`／75，沒有進入 stage 寫入；收據 `20261116T113034Z-b6b825a0`。
+- 19:44 stage：`STAGED_SENDER_DISABLED`／0，收據 `20261116T114400Z-fe88bc9d`，stdout SHA256 `ab149e914d8e3f78bb017067c2ae1d1192df665461fac26b2410c2b6f30fad4b`。正式 IMAP runtime `v24.13.1`、trusted true，kernel ACL exit 0，核定 tar／manifest／564 檔通過；只完成獨立 release 與 v1 回復點的 stage。
+- 20:13 activate：`STOP`／1、`baseline_changed_restage`，收據 `20261116T121303Z-fa4fb1a1`，stdout SHA256 `37e5a2b675c667e2054b49cb813c348bf9bb308797bef3448778e7c4e73f0676`。程式停在 `save(activation-intent.json)` 之前，因此這次沒有寫 activation intent、帳號、state、unit 或 monitor current；先前 stage 保留。verify 未執行。沒有 activation intent 不執行 rollback；正式 unit/state 的新唯讀讀回尚待外層確認。
+
+原因是 activate 跨階段對整份 protected baseline 比對，包含主流程會自然更新的 `/srv/jcv-imap/site/current` 與 `status.json`。Assistant 回報中間 20:00 主流程有執行；現有 STOP 收據本身沒有逐欄差異，不能斷言正式當輪只有這兩項改變。修正為跨 stage→activate 只比較 `stable=True`，與 verify／rollback 一致；activate 仍用新快照進入 `acceptance(before)`，該次完整前後比對不放寬。
+
+新增直接呼叫 activate 的隔離反例：正常發布修前回相同 `baseline_changed_restage`、修後可到首次 intent 寫入邊界；六種穩定設定／sender 漂移仍在首次寫入前拒絕；操作中 site 變動仍拒絕。輸出 `.tmp/ops17-baseline-before.log`／`after.log`，完整控制測試 39/39。測試用 mock 在首次寫入前終止，不是正式安裝證明。本輪最終 HEAD 仍需外層完整 checks 與新增 R7 複審。
+
+修後重試採新回復點 `/opt/jcv-imap-monitor/backups/ops17-20261116-sender-disabled-v2`，保留 v1 與失敗收據。建議在同一個安全窗口依序 stage→activate→verify，每步 exit 0 才繼續；本日若即時窗口仍符合，20:44 開始，verify 可接在 activate 完成後。所有時間仍由現場 timer／PID／鎖與固定入口 gate 決定，75 等待、其他非零停；不跨 22:40 主流程預排硬跑。

@@ -497,7 +497,11 @@ def activate(point):
     before = INSPECT['inspect']()
     check_deadline()
     no_previous_install(before)
-    require(protected(before) == protected(load(point, 'baseline.json')), 'baseline_changed_restage')
+    # A normal publication may update site current/status between stage and
+    # activate. Keep the stable configuration gate, then let acceptance compare
+    # all protected paths against this action's fresh snapshot.
+    require(protected(before, stable=True) == protected(load(point, 'baseline.json'), stable=True),
+            'baseline_changed_restage')
     save(point, 'activation-intent.json', {'before': before, 'units': UNITS, 'candidate': str(candidate)})
     identities = groups_and_user()
     save(point, 'identities.json', identities)

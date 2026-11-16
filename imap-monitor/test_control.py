@@ -179,6 +179,76 @@ class ControllerTests(unittest.TestCase):
             after['monitorRuntime']['sha'] = 'foreign runtime'
             self.assertNotEqual(control.protected(baseline, stable=True), control.protected(after, stable=True))
 
+    def _activation_snapshot(self):
+        paths = {p: {'exists': True, 'sha256': 'before'} for p in control.PROTECTED_PATHS}
+        paths['/srv/jcv-imap/site/current'] = {'exists': True, 'type': 'symlink', 'target': 'before'}
+        return {'units': {'jcv-imap.service': {'LoadState': 'loaded', 'UnitFileState': 'static',
+                                             'unitFiles': {'/fixed/unit': {'sha256': 'unit'}},
+                                             'ExecMainStartTimestamp': 'before'}},
+                'paths': paths, 'producerAcl': {'sha256': 'acl'},
+                'monitorRuntime': {'sha256': 'node'}, 'runtime': {}}
+
+    def _check_activation_baseline_gate(self, baseline, current, allowed):
+        class FirstWriteReached(Exception):
+            pass
+        staged = {'assetHashes': {}, 'candidate': str(control.ROOT / 'releases' / package.TAR_SHA)}
+        def receipt(point, name):
+            return staged if name == 'staged.json' else baseline
+        with patch.multiple(control, create=True,
+                            ASSETS={}, PACKAGE={'TAR_SHA': package.TAR_SHA, 'verify_tree': lambda *a, **kw: None},
+                            INSPECT={'inspect': lambda: current, 'PRODUCER_UNITS': ['jcv-imap.service']}), \
+             patch.object(control, 'OPERATION_DEADLINE', None), \
+             patch.object(control, 'load', side_effect=receipt), \
+             patch.object(control, 'no_previous_install'), \
+             patch.object(control, 'save', side_effect=FirstWriteReached) as save, \
+             patch.object(control, 'groups_and_user') as accounts, \
+             patch.object(control, 'atomic', side_effect=AssertionError('no unit writes in fixture')):
+            if allowed:
+                with self.assertRaises(FirstWriteReached):
+                    control.activate(Path('/unused-fixture'))
+                self.assertEqual(save.call_args.args[1], 'activation-intent.json')
+                self.assertEqual(save.call_args.args[2]['before'], current)
+            else:
+                with self.assertRaisesRegex(RuntimeError, 'baseline_changed_restage'):
+                    control.activate(Path('/unused-fixture'))
+                save.assert_not_called()
+            accounts.assert_not_called()
+
+    def test_activate_allows_normal_publication_since_stage(self):
+        baseline = self._activation_snapshot()
+        current = copy.deepcopy(baseline)
+        current['paths']['/srv/jcv-imap/site/current']['target'] = 'new release'
+        current['paths']['/srv/jcv-imap/site/status.json']['sha256'] = 'normal publisher update'
+        current['units']['jcv-imap.service']['ExecMainStartTimestamp'] = 'new invocation'
+        self._check_activation_baseline_gate(baseline, current, allowed=True)
+
+    def test_activate_still_rejects_stable_drift_before_first_write(self):
+        baseline = self._activation_snapshot()
+        changes = [lambda s: s['paths']['/opt/jcv-imap/current'].update(sha256='changed program'),
+                   lambda s: s['paths']['/opt/jcv-imap/bin/run-production.sh'].update(sha256='changed wrapper'),
+                   lambda s: s['units']['jcv-imap.service']['unitFiles']['/fixed/unit'].update(sha256='changed unit'),
+                   lambda s: s['producerAcl'].update(sha256='changed ACL'),
+                   lambda s: s['monitorRuntime'].update(sha256='changed runtime'),
+                   lambda s: s['runtime'].update({'/run/jcv-imap-alert': {'exists': True}})]
+        for index, change in enumerate(changes):
+            current = copy.deepcopy(baseline)
+            change(current)
+            with self.subTest(index=index):
+                self._check_activation_baseline_gate(baseline, current, allowed=False)
+
+    def test_acceptance_rejects_site_change_during_action(self):
+        before = self._activation_snapshot()
+        after = copy.deepcopy(before)
+        after['paths']['/srv/jcv-imap/site/status.json']['sha256'] = 'changed during action'
+        with patch.multiple(control, create=True,
+                            INSPECT={'inspect': lambda: after, 'PRODUCER_UNITS': ['jcv-imap.service']},
+                            show=lambda *a: '0', assert_release=lambda: {}, assert_unit_files=lambda: None,
+                            state_readback=lambda: {str(control.STATE): {'active': []}}), \
+             patch.object(control, 'OPERATION_DEADLINE', None), \
+             patch.object(control, 'run', side_effect=AssertionError('no service command in fixture')), \
+             self.assertRaisesRegex(RuntimeError, 'protected_producer_or_sender_changed'):
+            control.acceptance(before)
+
     def test_failing_command_remains_failure(self):
         class Failed:
             returncode = 2
