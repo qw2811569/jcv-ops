@@ -46,7 +46,9 @@
 
 C09 包不得含 ledgerSidecar／captureAdoption 等帳本啟動呼叫；這要對收到的實際 bytes／差異表驗，不能只信 profile 名。c09 模式不傳帳本 ASSETS，也不碰監看 sender。兩個 profile 都不動公開 route／地圖 payload，亦不 build、install 或 test 於正式機。
 
-候選、manifest、baseline 與 rollback SHA 改由凍結的 release plan 提供；全部非空且格式正確，profile 與回復點互相匹配後才可 SSH。帳本 rollback 沒有 7ac2b616 的預設 fallback。rollback 不受日期截止；其他動作需顯式部署日期，指定日台北 15:00 截止，避 :04–:06／:34–:36。參數契約先以 release_plan.py 與測試固定，正式 handler／清單待實際包到齊後綁定，不把規格當成已部署功能。release-plan.pending.json.in 是待填範本，未知欄位保留 null，不能當核准清單或直接執行。
+帳本候選、manifest、baseline 與 rollback SHA 待 JC-58 最終包後由凍結的 release plan 提供，沒有7ac2b616預設fallback；原帳本時間窗仍以指定日台北15:00截止的計畫為準。release_plan.py 及 release-plan.pending.json.in 是後續兩包相依的參數契約／待填範本，不是目前部署入口，未知欄位保留null，不當核准清單。
+
+C09包已到件，其實作由獨立outer-c09.py／c09_control.py使用固定tar／manifest／原包pins，只有stage／activate／rollback；不載入帳本ASSETS。stage在程式／核准清單寫入前先產生全新回復點；activate／rollback再明確帶stage回傳的位置。C09只安裝並等自然排程，不跑imap-admin deploy-bundle、不手動rebuild，C11缺件仍可能正常STOP。stage／activate須顯式部署日期，該日台北18:15截止，避15:00–16:45及:04–:06／:34–:36；兩timer下次觸發均須至少三分鐘後、writers PID均0且雙鎖拿到。rollback沒有日期截止，仍須拿鎖且writers已停。這是Assistant要求18:30自然full前安裝的獨立窗口，不放寬舊帳本入口。
 
 ## 入口與測試
 
@@ -60,15 +62,15 @@ test_cli.py 備好兩項真 Node 測試：合併後 unit 命令從 current 工�
 
 保存的原 wrapper 在 current 工作目錄以相對路徑呼叫 run-live，watchdog 則走 /opt/jcv-imap/bin/production-maintenance.mjs。因此 P4 上游 watchdog.mjs 有 CLI guard 問題，不足以證明既有正式 watchdog 空跑；維運 adapter 若直接呼叫 exported function，就不經該 CLI guard。
 
-已備 .tmp/ops11-diagnose-watchdog.py，外層執行後在 .tmp/ops11-watchdog-receipts/ 留收據。只讀 metadata、service／timer、遮罩 Environment、wrapper 與 maintenance adapter 的 SHA／呼叫摘要、最近執行與 journal 摘要、site/status 的時間與安全欄位；不啟動任何業務程式，不寫正式機。不輸出完整 Environment、journal 或秘密值。
+診斷已由Assistant外層執行並由worker重算SHA：.tmp/ops11-watchdog-receipts/20261116T055730Z-83fe1af8/，SSH0。adapter SHA與保存原件一致，證明它靜態import並直接呼叫watchdog export；最近12次:05／:35完成，最新exit0，status.json的watchdogAt在執行內且內容stale／IMAP_DEADLINE_MISSED。沒有watchdog空跑證據，不擴成維修任務。只讀metadata／unit／摘要，正式未改；詳既有部署收據13:57節。
 
-共用環境頁本次已讀到 revision 139、state SHA bf7e7fffc494317493b09fc732270e21fac74889465cb899cdafd282db0daaba；revision 135 是歷史 PASS，Assistant 須外層重新 check 目前版本後才接正式診斷。12:05 的 status mtime 只能支持 watchdog 寫入的可能性；在新原生收據對上 watchdogAt／journal 前，不把它寫成確定原因。
+共用環境頁revision139、state SHA bf7e7fffc494317493b09fc732270e21fac74889465cb899cdafd282db0daaba已由Assistant外層check PASS，之後才做成功的正式診斷。12:05的mtime落在當次watchdog journal起迄內，但沒有該刻完整status，保留指定歷史hash寫入者的證據限制；最新13:35的watchdogAt與mtime均已核對。
 
 ## 時段與主流程讀回
 
 11/16 15:10 是 critical-early，P4 說明預期可能正常 STOP：G-DATA-03、IMAP_EARLY_NOT_AVAILABLE_EMPTY 或 G-CAL-01。systemd exit 2／failed 要照實記，但不能直接當作程序崩潰或本次回退損壞；也不能把正常 STOP 寫成地圖已更新。
 
-原先帳本 11/17 09:07 只是暫定，現在須排在 C09 指定驗收完成後。C09 包、審查、現場條件完成後，優先每小時 :07 或 :37 開始；仍以現場 timer／PID／鎖為準。若 C09 需等 11/17 晚間 full 才能驗收，帳本改排 11/18 09:07；若 C09 已先完成其驗收，才可沿用較早的帳本窗口。**15:10 critical-early STOP 不能單獨證明 C09 full 修復成功。**
+原先帳本11/17 09:07只是暫定，改依C09安裝／自然執行與JC-58最終包實際到件決定，不承諾未核准的固定新日期。C09建議11/16 **17:07**開始stage、逐步讀回再activate，備選17:37；需先完成開發checks與獨立審查，且以原生timer／PID／鎖為準，不趕在截止前忽略讀回。若18:15前未完成就另選部署日，不手動rebuild。18:30 full的實際結果另留收據，C11未補仍可STOP；**15:10 critical-early STOP不能單獨證明C09 full修復成功，安裝完成也不是地圖已發布。**
 
 JC-53 監看由其任務獨立處理，包三等 JC-58 後重打，不切 IMAP 主 current、不開真 sender；不併入帳本驗收。
 
@@ -80,7 +82,7 @@ JC-53 監看由其任務獨立處理，包三等 JC-58 後重打，不切 IMAP �
 4. C09 的原生驗收判準、預計窗口、失敗回退基底與完成通知，不能以 critical-early STOP 替代 full 修復驗收。
 5. C09 上線後 actual current／helper／approved／wrapper／units SHA、原生 timer／UID／group／資料根讀回，讓 OPS-11 新回復點與 baseline 綁定。
 
-在包 SHA 到齊前，不產最終封包／控制清單，不提供可執行的新 stage／activate 指令，不用舊 51baaa55 或舊 7ac2b616 回退假定補缺值。
+C09最終包已收到：tar52d0d662、manifest34775f08、1368檔；worker逐檔重核四項差集與五處接線通過。C09可獨立凍結控制清單及審查；包二、包三仍等JC-58後最終SHA，不用暫定40dc1be1／2a3f9321部署，也不用舊51baaa55補缺值。C09步驟在 [程式限定安裝單](2026-11-16-c09-program-only.md)。
 
 ## 執行單位與交件
 

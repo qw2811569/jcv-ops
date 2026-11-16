@@ -1,5 +1,52 @@
 # IMAP ledger 正式部署收據
 
+## 2026-11-16 13:57 Asia/Taipei：watchdog 原生讀回通過，C09 候選已獨立核對
+
+正式機仍是回退後的7ac2b616，帳本沒有運行、首日報告未產生；本人無需操作，正式命令由Assistant外層執行。本節只記已取得的收據，尚未執行C09安裝。重部署依 [最新計畫](imap-ledger-redeployment-plan.md)：C09先、帳本等JC-58後最終包，舊51baaa55不再部署；12:20節的11/17建議日期已被此順序取代。
+
+回退修正已提交d7b5922，計畫／unit相對入口及30min已提交3c0a757。Assistant外層回傳共用環境check PASS：revision139、state SHA `bf7e7fffc494317493b09fc732270e21fac74889465cb899cdafd282db0daaba`；精確check起訖未另提供，不冒稱worker親跑，也不再把135當目前驗證。
+
+### watchdog 命令與指紋
+
+Assistant在開發機、本任務cwd代跑：
+
+```sh
+python3 -B /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-11-task/.tmp/ops11-diagnose-watchdog.py
+```
+
+原件 `.tmp/ops11-watchdog-receipts/20261116T055730Z-83fe1af8/`，SSH0／WATCHDOG_READ_ONLY_DIAGNOSTIC，stderr空。worker獨立重算：
+
+| 原件 | SHA256 |
+| --- | --- |
+| transport.json | cfed277676be1f6a2698cd5b80a49fea8acb27968f39ce933d41e254eefc74a2 |
+| stdout.txt | 0f4101b22f938af73db9e5593cf0c2c27300f6740349822c22441bb0bd6590e8 |
+| probe.py | 317891b70c62a5232a9f440c761d882f681fab7bbeba797b599c027b9955ec34 |
+
+metadata為jcv-dev／jcv-dev-joyce-20260605／6713727124463636319；current仍 `/opt/jcv-imap/releases/7ac2b61667b36be241ae4e14e2e7503c12a8d74a496e106fbc8cb236a5365291`。
+
+- watchdog.service的ExecStart為 `/bin/bash /opt/jcv-imap/bin/run-production.sh watchdog`，WorkingDirectory=/opt/jcv-imap/current、User/Group=jcv-imap。Environment只讀回名稱及非秘密PATH：`/opt/jcv-imap/runtime/bin:/usr/bin:/bin`；其他值遮罩，未開憑證檔。
+- wrapper SHA `468947ede9902894537b2d50e0b78031f6f4cb97282ecf4cf6ae8a9d72def17f`，第16行以相對路徑呼叫run-live、沒有--ledger-root；第19行呼叫 `/opt/jcv-imap/bin/production-maintenance.mjs`。adapter SHA `201e53f4978cbdd87645ebdb0ce5b5bfec08acf40609e422169f2b79c662e542`，與P4保存的security-v3/v4原件逐byte SHA相同。第3行靜態import watchdog，第10行直接呼叫watchdog({root})，**不經watchdog.mjs的CLI guard**。既有watchdog不是因該guard而空跑。
+- 最近12組起迄為11/16台北08:05至13:35，每:05／:35都有Finished、JOB_RESULT=done。最新service為13:35:00–13:35:01、Result=success、ExecMainStatus=0、InvocationID=fd7f7e8e99e64a2ba712821e2f91d019，PID均0。watchdog timer active/enabled，下次14:05；這是最近六小時的原生證據，不延伸為過去兩週全部執行歷史。
+- `/var/lib/jcv-imap/site` 是指到 `/srv/jcv-imap/site` 的symlink。status.json為998:33／0640，SHA `755caa7d2813ad950b73e8cdbbdd6c245ebf7066f6d74a8c0fcbcb4a9f03fc6c`、mtime=13:35:01.436989；內容status=stale、reasonCode=IMAP_DEADLINE_MISSED、watchdogAt=2026-11-16T05:35:01.421Z、nextExpectedAt=2026-11-02T19:30:00+08:00、activeReleaseId=20261030-2000-df56be70。watchdogAt／mtime均落在最新執行起迄內，證明狀態檔持續寫入stale；未在本步驗瀏覽器實際顯示。
+- 12:05那次journal起迄04:05:00.499402Z–04:05:01.533160Z，涵蓋先前status mtime04:05:01.453379Z，與既有watchdog寫入路徑吻合。但未留當時完整status／watchdogAt，所以不把c358a3ba→54085908的指定歷史hash變化宣稱為逐筆寫入證明；12:17回退前後site完全相同的檢查仍有效。
+- 主service仍是11/14台北10:00–10:00:15的exit2／Result=exit-code，主timer active/enabled，下次11/16台北15:10。P4說明這是既有機械STOP（G-DATA-03）；本步沒有觸發主流程，也沒有修該資料缺件。
+
+首次診斷 `.tmp/ops11-watchdog-receipts/20261116T055303Z-c8ca5540/` 的SSH1是probe摘要未處理MESSAGE=null，非正式watchdog故障。stderr SHA `655813401a517a93778d6a82cdf76da5957c40d91be1a4f4c5732c23f0bbdcfe`。已保留before/after：`.tmp/ops11-watchdog-probe-fix-checks/receipt.json`，相同null輸入舊版AttributeError、修正後8種輸入通過，非文字只記型別及值SHA；兩次probe均未寫正式機。
+
+### 開發機計畫檢查讀回
+
+Assistant執行 `.tmp/ops11-check-redeployment-plan.py` 的原件 `.tmp/ops11-plan-check-receipts/20261116T055306Z-a1071171/`，summary SHA `a625bfa321e4571ef6354041b58380708d367c5f6e43efe1ad012f9ea4b85479`。worker已核十份輸出SHA、當時十四個來源SHA；node-version、unit verify、00:05／00:15 calendar、專案checks五步exit0。十組測試14/33/7/4/8/5/13/12/21/13，共130項、十組OK，沒有以skip補數。獨立讀回在該目錄independent-readback.json；本節與後續計畫文件是讀回後新增，不改已測程式。
+
+這是DEVELOPMENT_PLAN_CHECKS_EXIT_ZERO_NOT_PACKAGE_ACCEPTANCE；兩項JC-58後真Node入口整合、正式報告／du／事件／匯出／自然publisher仍未完成，不以舊包QA充當新包驗收。
+
+### C09 最終包到件（本機核對，正式尚未安裝）
+
+Assistant轉P4 JC-57主線947b28a與 P4封包交接 `docs/specs/imap/2026-11-16-deploy-candidates.md`，指定C09只安裝並等自然排程，不跑imap-admin deploy-bundle、不手動rebuild。後兩包40dc1be1／2a3f9321仍暫定、不部署。
+
+本機讀 `/home/chenkuichen/.local/share/jcv-imap-candidates-20261116/c09/code.tar`，SHA `52d0d66271f1abc453d31593c5f7df2980ac385cbb72f0ae5eea116c9c9f0ec7`、21,299,200 bytes；manifest SHA `34775f0857c1f77c99f2a99b1e7a17453a4533b0fe2946a2caac17502247a601`、1368項。以c09_package.verify_pair對固定7ac原tar逐檔核：新增market-lineage.mjs／source-metadata/candidate-source.json、修改run-live.mjs／bundle-manifest.json，無移除；五處接線從舊bytes獨立重建後完全相同，market-lineage SHA ed25fd36…；其他檔及兩symlink都等原包，無帳本啟動呼叫。完整四檔雙側SHA在 `.tmp/ops11-c09-package-audit.json`，未重新打包或改tar。
+
+C09新入口為outer-c09.py／c09_control.py：stage內先保存全新私有回復點及7ac原tar，再驗既有root gate、登記精確SHA；activate只切program current，rollback只還原current與本次核准清單，均不改wrapper／unit／site、不刪資料。19項本機隔離測試已過，含真tar差集、故障拒收、半回退重跑與foreign控制拒覆寫；外層C09原件／專案checks、審查與正式新回復點／安裝／下一次自然執行仍待收據。
+
 ## 2026-11-16 12:20 Asia/Taipei：修正版rollback已完成；帳本部署未通過，待修正後另排窗口
 
 正式機已回到舊核准bundle7ac2b616，帳本四個units皆not-found；首日報告未產生，這不是部署完成。本人已授權Assistant直接執行既定正式動作，無需再貼命令。接著先提交本次回退修正，再修ledger入口／有限timeout／可指定日期及安全重部署；建議2026-11-17台北09:07開始，須外層checks與新一輪審查通過後才執行，不趕今天15:00截止。
