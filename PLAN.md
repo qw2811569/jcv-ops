@@ -95,7 +95,7 @@ files: [imap-monitor/**, docs/ops17-monitor.md, scripts/check.py]
   by: codex
   tech: 16:02 五個監看unit not-found；系統Node20/getfacl缺席，改既有IMAP runtime與kernel ACL gate。本次外層完整checks在dcd7eff通過，最終HEAD另驗。
 - [ ] 最後審查後由 Assistant 啟用，驗真 poll／heartbeat／事件及 sender disabled {#imap-monitor-native}
-  tech: 2e561c4 外層 checks 與 R6 複審通過。19:44 stage 通過正式 runtime/ACL/564檔；20:13 activate 在首次安裝寫入前 baseline_changed_restage 停止，未啟動，不需 rollback。跨 stage 比對改 stable，操作內完整比對保留，39/39 控制測試通過；新 HEAD 待外層 checks 與 R7，重試用 v2 回復點並在同一安全窗口依序執行。
+  tech: 3ff503a checks/R7通過；20:44 v2 stage成功，activate在sender_not_isolated停下。20:49原生讀回為完整半安裝但三服務從未啟動、timer disabled、無socket。修多列ExecStartPre與bind序列化，新增嚴格pre-start同點續作，不重寫unit/current或清state，44/44測試通過；新HEAD待外層checks/R8後再v2 activate→verify。
 - [ ] recipe proof、手機桌面預覽與 Herdr ready {#imap-monitor-proof}
 
 ## decisions

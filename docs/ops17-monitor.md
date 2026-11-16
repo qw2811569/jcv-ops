@@ -124,3 +124,17 @@ Assistant 對 `2e561c4` 代跑完整 checks PASS，log SHA256 `1cdd157d62cce98a3
 新增直接呼叫 activate 的隔離反例：正常發布修前回相同 `baseline_changed_restage`、修後可到首次 intent 寫入邊界；六種穩定設定／sender 漂移仍在首次寫入前拒絕；操作中 site 變動仍拒絕。輸出 `.tmp/ops17-baseline-before.log`／`after.log`，完整控制測試 39/39。測試用 mock 在首次寫入前終止，不是正式安裝證明。本輪最終 HEAD 仍需外層完整 checks 與新增 R7 複審。
 
 修後重試採新回復點 `/opt/jcv-imap-monitor/backups/ops17-20261116-sender-disabled-v2`，保留 v1 與失敗收據。建議在同一個安全窗口依序 stage→activate→verify，每步 exit 0 才繼續；本日若即時窗口仍符合，20:44 開始，verify 可接在 activate 完成後。所有時間仍由現場 timer／PID／鎖與固定入口 gate 決定，75 等待、其他非零停；不跨 22:40 主流程預排硬跑。
+
+## 20:44 v2 半安裝：preflight 讀回修正與同點續作
+
+`3ff503a` 完整 checks 外層 PASS，log SHA256 `7630951500cfc496d793cfbb24438622756057912be8a01c26532bc9d2d0453d`；R7 沒有 blocker／major／新 minor，已記錄。20:44 v2 stage 成功，收據 `20261116T124400Z-a841d1b6`；activate 在 `sender_not_isolated` 停止，收據 `20261116T124404Z-665af1b6`、stdout SHA256 `13f6032dbff8566801f8b4cbae42649d4759163f44f4099482b808a686b4f464`。
+
+20:49 固定 inspect 收據 `20261116T124954Z-7bc979e7` 核實三個 service 均 loaded/inactive、MainPID/ControlPID=0、ExecMainStartTimestamp=n/a，兩個 timer inactive/disabled，sender 與 reader runtime 不存在。這是已寫帳號／state／五個 unit／monitor current、但從未啟動的半安裝，沒有 poll、heartbeat 或通知。三個 service 落盤 SHA 都與受審 ASSETS 相同、沒有 drop-in；兩個 monitor 的 TemporaryFileSystem 正好 `/run:ro`，namespacePreflight=true，只有 senderPathPreflight=false。不能將這個 STOP 解讀為發現 P3 broker。
+
+讀回程式的 dict 只留下重複 `ExecStartPre` 最後一列，漏掉前一個 sender path test。現改為彙整全部 pre rows 計算兩項 preflight；保留舊最後一列 `ExecStartPreSha256`，避免既有 baseline 因讀回 schema 升級誤擋，另輸出完整列的 SHA 與 Count。完整 unit/drop-in bytes 原本就各有 SHA，且本案安裝 unit 必須逐字等於 ASSETS。相同多列回傳 fixture 修前失敗、修後通過；新版正式 Count／兩項判定仍待外層讀回。
+
+正式 BindReadOnlyPaths 讀回 `/run/jcv-imap-reader:/run/jcv-imap-reader:rbind`，因此另修正下一個 gate：主監看只接受相同 source/target 的這個唯讀序列化或原短式，heartbeat 仍只能空白。外來 source、target、額外 bind 全拒絕；沒有放寬 sender namespace 或 live flags。
+
+同一個 activate 入口可續作 v2，但只接受完整的本案 pre-start 狀態：staged／activation-intent 的 candidate、unit 清單、ASSETS 相符；既有帳號／群組只能查驗，不建立或更動；UID/GID 與 identities 收據一致；完整 release／unit／sandbox 重核；三服務從未啟動、timer disabled、reader runtime 不存在，兩份私有 state 的 UID/GID/0700 正確且仍空白，沒有 first-poll／activated／rollback／resume 標記。所有檢查通過後才保存 resume-intent，接續原本的 reader→poll→heartbeat→acceptance→enable timers；不重寫 unit/current、不清 state。不符任一條件即停，不自動改成重裝。若續作也失敗，保留收據並判讀或執行同點 rollback，journal／outbox／UID/GIDs／flock 保留。
+
+完整本機控制測試 44/44，包含多列 preflight、native bind 格式、禁止續作時建立帳號、完整未啟動半安裝正件，以及已啟動、timer 已啟用、reader runtime、state 非空、階段標記、UID/mode、candidate、ACL 漂移的首次寫入前負件。正式仍未啟動，本輪新 HEAD 待完整外層 checks 與新增 R8 複審；R7 不涵蓋此修正。建議審過後 21:14 於現場允許的窗口，只重跑 v2 activate，再 verify；不用重 stage 或刪除 v2／state，不動 P3 broker。

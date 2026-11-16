@@ -307,18 +307,20 @@ def stage(point, raw):
             'producerAcl': snapshot['producerAcl']}
 
 
-def groups_and_user():
+def groups_and_user(create=True):
     # Existing supplementary groups may belong to a P3 broker; never alter their membership.
     for name in ['jcv-imap-monitor', 'jcv-imap-readers', 'imap-alert-callers']:
         try:
             existing = grp.getgrnam(name)
         except KeyError:
+            require(create, 'activation_group_missing:' + name)
             run('groupadd', '--system', name)
             existing = grp.getgrnam(name)
         require(0 < existing.gr_gid < 1000, 'foreign_group:' + name)
     try:
         account = pwd.getpwnam('jcv-imap-monitor')
     except KeyError:
+        require(create, 'activation_account_missing')
         run('useradd', '--system', '--gid', 'jcv-imap-monitor', '--no-create-home',
             '--home-dir', '/nonexistent', '--shell', '/usr/sbin/nologin', 'jcv-imap-monitor')
         account = pwd.getpwnam('jcv-imap-monitor')
@@ -339,6 +341,13 @@ def validate_unique_uid(account, passwd_entries):
             'foreign_dedicated_uid_membership')
 
 
+def runtime_bind_allowed(name, value):
+    if 'heartbeat' in name:
+        return value == ''
+    return value in {'/run/jcv-imap-reader', '/run/jcv-imap-reader:/run/jcv-imap-reader',
+                     '/run/jcv-imap-reader:/run/jcv-imap-reader:rbind'}
+
+
 def assert_unit_files():
     for name in UNITS:
         path = SYSTEM / name
@@ -356,7 +365,7 @@ def assert_unit_files():
             if 'monitor' in name:
                 require(values.get('TemporaryFileSystem') == '/run:ro'
                         and values.get('senderPathPreflight') and values.get('namespacePreflight'), 'sender_not_isolated')
-                require(values.get('BindReadOnlyPaths', '') == ('' if 'heartbeat' in name else '/run/jcv-imap-reader'),
+                require(runtime_bind_allowed(name, values.get('BindReadOnlyPaths', '')),
                         'unexpected_runtime_bind')
                 require(values.get('User') == 'jcv-imap-monitor' and values.get('Group') == 'jcv-imap-monitor', 'monitor_identity')
                 expected_state = str(HEARTBEAT if 'heartbeat' in name else STATE)
@@ -494,6 +503,8 @@ def activate(point):
     candidate = ROOT / 'releases' / PACKAGE['TAR_SHA']
     require(staged['candidate'] == str(candidate), 'staged_candidate')
     PACKAGE['verify_tree'](candidate, check=check_deadline)
+    if (point / 'activation-intent.json').exists() or (point / 'activation-intent.json').is_symlink():
+        return resume_before_first_start(point, candidate)
     before = INSPECT['inspect']()
     check_deadline()
     no_previous_install(before)
@@ -518,6 +529,47 @@ def activate(point):
     run('systemd-analyze', 'verify', *[str(SYSTEM / name) for name in UNITS])
     run('systemctl', 'daemon-reload')
     assert_unit_files()
+    return finish_activation(point, before)
+
+
+def resume_before_first_start(point, candidate):
+    """Resume only our complete installation that has never started a service."""
+    check_deadline()
+    intent = load(point, 'activation-intent.json')
+    require(intent['units'] == UNITS and intent['candidate'] == str(candidate), 'resume_intent_scope')
+    for name in ['first-poll.json', 'activated.json', 'rolled-back.json', 'resume-intent.json']:
+        path = point / name
+        require(not path.exists() and not path.is_symlink(), 'resume_phase_not_pristine:' + name)
+    before = INSPECT['inspect']()
+    require(protected(before, stable=True) == protected(intent['before'], stable=True), 'resume_protected_config_drift')
+    identities = load(point, 'identities.json')
+    require(groups_and_user(create=False) == identities, 'resume_identity_drift')
+    assert_release()
+    assert_unit_files()
+    for name in SERVICES:
+        values = before['units'][name]
+        require(values.get('ActiveState') == 'inactive' and values.get('MainPID') == '0'
+                and values.get('ControlPID') == '0'
+                and values.get('ExecMainStartTimestamp') in {None, '', 'n/a'}, 'resume_service_was_started:' + name)
+    for name in TIMERS:
+        values = before['units'][name]
+        require(values.get('ActiveState') == 'inactive' and values.get('UnitFileState') == 'disabled',
+                'resume_timer_was_enabled:' + name)
+    require(not before['runtime'].get('/run/jcv-imap-reader', {}).get('exists'), 'resume_reader_runtime_exists')
+    for path in [STATE, HEARTBEAT]:
+        real_directory(path.parent)
+        meta = path.lstat()
+        require(stat.S_ISDIR(meta.st_mode) and meta.st_uid == identities['uid']
+                and meta.st_gid == identities['gid'] and stat.S_IMODE(meta.st_mode) == 0o700,
+                'resume_state_identity')
+        require(not any(path.iterdir()), 'resume_state_not_empty')
+    check_deadline()
+    save(point, 'resume-intent.json', {'before': before, 'candidate': str(candidate), 'phase': 'before-first-start'})
+    return finish_activation(point, before)
+
+
+def finish_activation(point, before):
+    check_deadline()
     run('systemctl', 'start', 'jcv-imap-reader.service')
     wait_reader(identities)
     run('systemctl', 'start', 'jcv-imap-monitor.service')

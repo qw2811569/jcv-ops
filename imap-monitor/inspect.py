@@ -251,10 +251,17 @@ def units(names, prefix=None):
         values = dict(line.split('=', 1) for line in output.splitlines() if '=' in line)
         entry = values.pop('ExecStart', '')
         pre = values.pop('ExecStartPre', '')
+        # systemctl emits a separate property row for each pre-start command.
+        # Preserve the legacy last-row fingerprint used by existing receipts;
+        # unit/drop-in bytes already fingerprint the complete configuration.
+        pre_rows = [line.split('=', 1)[1] for line in output.splitlines() if line.startswith('ExecStartPre=')]
+        all_pre = '\n'.join(pre_rows)
         values['ExecStartSha256'] = exec_fingerprint(entry)
         values['ExecStartPreSha256'] = exec_fingerprint(pre)
-        values['senderPathPreflight'] = '/usr/bin/test ! -e /run/jcv-imap-alert' in pre
-        values['namespacePreflight'] = 'sender-isolated' in pre
+        values['ExecStartPreAllSha256'] = exec_fingerprint(all_pre)
+        values['ExecStartPreCount'] = len(pre_rows)
+        values['senderPathPreflight'] = '/usr/bin/test ! -e /run/jcv-imap-alert' in all_pre
+        values['namespacePreflight'] = 'sender-isolated' in all_pre
         values['liveFlagsPresent'] = any(flag in entry for flag in ['--enable-live-socket', '--deployment-approved'])
         # Only known package entrypoints can be displayed; arbitrary existing argv may contain secrets.
         values['packageEntry'] = next((p for p in ['run-monitor-isolated.mjs', 'run-monitor-heartbeat.mjs',

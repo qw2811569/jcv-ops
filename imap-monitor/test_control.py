@@ -135,6 +135,99 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(inspection.exec_fingerprint(first), inspection.exec_fingerprint(later))
         self.assertNotEqual(inspection.exec_fingerprint(first), inspection.exec_fingerprint(later.replace('scripts/entry.mjs', 'scripts/foreign.mjs')))
 
+    def test_preflight_readback_keeps_all_repeated_properties(self):
+        first = '{ path=/usr/bin/test ; argv[]=/usr/bin/test ! -e /run/jcv-imap-alert ; pid=0 }'
+        second = '{ path=/fixed/node ; argv[]=/fixed/node namespace sender-isolated ; pid=0 }'
+        output = 'ExecStartPre=' + first + '\nExecStartPre=' + second + '\n'
+        with patch.object(inspection, 'command', return_value=[0, output]):
+            values = inspection.units(['jcv-imap-monitor.service'])['jcv-imap-monitor.service']
+        self.assertTrue(values['senderPathPreflight'])
+        self.assertTrue(values['namespacePreflight'])
+        self.assertEqual(values['ExecStartPreCount'], 2)
+        self.assertEqual(values['ExecStartPreSha256'], inspection.exec_fingerprint(second))
+        for row, missing in [(first, 'namespacePreflight'), (second, 'senderPathPreflight')]:
+            with patch.object(inspection, 'command', return_value=[0, 'ExecStartPre=' + row + '\n']):
+                self.assertFalse(inspection.units(['jcv-imap-monitor.service'])['jcv-imap-monitor.service'][missing])
+
+    def test_native_bind_serialization_preserves_exact_scope(self):
+        main = 'jcv-imap-monitor.service'
+        heartbeat = 'jcv-imap-monitor-heartbeat.service'
+        for value in ['/run/jcv-imap-reader', '/run/jcv-imap-reader:/run/jcv-imap-reader',
+                      '/run/jcv-imap-reader:/run/jcv-imap-reader:rbind']:
+            self.assertTrue(control.runtime_bind_allowed(main, value))
+            self.assertFalse(control.runtime_bind_allowed(heartbeat, value))
+        for value in ['', '/run/jcv-imap-alert', '/run/jcv-imap-reader:/run/foreign:rbind',
+                      '/run/foreign:/run/jcv-imap-reader:rbind',
+                      '/run/jcv-imap-reader:/run/jcv-imap-reader:rbind /run/extra']:
+            self.assertFalse(control.runtime_bind_allowed(main, value))
+        self.assertTrue(control.runtime_bind_allowed(heartbeat, ''))
+
+    def test_resume_identity_checks_never_create_accounts_or_groups(self):
+        with patch.object(control.grp, 'getgrnam', side_effect=KeyError), \
+             patch.object(control, 'run') as run, \
+             self.assertRaisesRegex(RuntimeError, 'activation_group_missing'):
+            control.groups_and_user(create=False)
+        run.assert_not_called()
+        with patch.object(control.grp, 'getgrnam', return_value=SimpleNamespace(gr_gid=950)), \
+             patch.object(control.pwd, 'getpwnam', side_effect=KeyError), \
+             patch.object(control, 'run') as run, \
+             self.assertRaisesRegex(RuntimeError, 'activation_account_missing'):
+            control.groups_and_user(create=False)
+        run.assert_not_called()
+
+    def _resume_fixture(self, changed=None):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            point = root / 'point'; point.mkdir()
+            state = root / 'state'; state.mkdir(mode=0o700)
+            heartbeat = root / 'heartbeat'; heartbeat.mkdir(mode=0o700)
+            before = self._activation_snapshot()
+            for name in control.UNITS:
+                before['units'][name] = {'ActiveState': 'inactive', 'MainPID': '0', 'ControlPID': '0',
+                                         'ExecMainStartTimestamp': 'n/a', 'UnitFileState': 'disabled'}
+            candidate = Path('/fixed/release')
+            identities = {'uid': state.stat().st_uid, 'gid': state.stat().st_gid, 'groups': {}}
+            receipts = {'activation-intent.json': {'before': copy.deepcopy(before), 'units': control.UNITS,
+                                                   'candidate': str(candidate)}, 'identities.json': copy.deepcopy(identities)}
+            if changed:
+                changed(before, state, point, receipts)
+            with patch.multiple(control, create=True, STATE=state, HEARTBEAT=heartbeat,
+                                INSPECT={'inspect': lambda: before, 'PRODUCER_UNITS': ['jcv-imap.service']}), \
+                 patch.object(control, 'OPERATION_DEADLINE', None), \
+                 patch.object(control, 'load', side_effect=lambda p, name: receipts[name]), \
+                 patch.object(control, 'groups_and_user', return_value=identities) as accounts, \
+                 patch.object(control, 'assert_release'), patch.object(control, 'assert_unit_files'), \
+                 patch.object(control, 'real_directory'), patch.object(control, 'save') as save, \
+                 patch.object(control, 'finish_activation', return_value={'status': 'fixture-only'}) as finish:
+                if changed:
+                    with self.assertRaises(RuntimeError):
+                        control.resume_before_first_start(point, candidate)
+                    save.assert_not_called()
+                    finish.assert_not_called()
+                else:
+                    self.assertEqual(control.resume_before_first_start(point, candidate), {'status': 'fixture-only'})
+                    accounts.assert_called_once_with(create=False)
+                    self.assertEqual(save.call_args.args[1], 'resume-intent.json')
+                    finish.assert_called_once_with(point, before)
+
+    def test_resume_accepts_only_complete_never_started_empty_install(self):
+        self._resume_fixture()
+
+    def test_resume_rejects_used_or_foreign_install_before_write(self):
+        changes = [lambda b, s, p, r: b['units'][control.SERVICES[0]].update(MainPID='123'),
+                   lambda b, s, p, r: b['units'][control.SERVICES[0]].update(ExecMainStartTimestamp='already ran'),
+                   lambda b, s, p, r: b['units'][control.TIMERS[0]].update(UnitFileState='enabled'),
+                   lambda b, s, p, r: b['runtime'].update({'/run/jcv-imap-reader': {'exists': True}}),
+                   lambda b, s, p, r: (s / 'outbox.json').write_text('retain these events'),
+                   lambda b, s, p, r: (p / 'first-poll.json').write_text('previous phase'),
+                   lambda b, s, p, r: s.chmod(0o755),
+                   lambda b, s, p, r: r['identities.json'].update(uid=-1),
+                   lambda b, s, p, r: r['activation-intent.json'].update(candidate='/foreign/release'),
+                   lambda b, s, p, r: b['producerAcl'].update(sha256='foreign ACL')]
+        for index, change in enumerate(changes):
+            with self.subTest(index=index):
+                self._resume_fixture(change)
+
     def test_missing_readback_dependency_is_a_fact_not_a_crash(self):
         with patch.object(inspection.subprocess, 'run', side_effect=FileNotFoundError()):
             self.assertEqual(inspection.command(['/usr/bin/node', '--version']), [127, ''])
