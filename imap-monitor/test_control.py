@@ -263,6 +263,23 @@ class ControllerTests(unittest.TestCase):
             inspection.discover()
         self.assertEqual(len(calls), 1)
 
+    def test_template_unit_inventory_skips_impossible_show_and_hashes_files(self):
+        with tempfile.TemporaryDirectory() as root:
+            unit = Path(root) / 'jcv-unit-failure-alert@.service'
+            unit.write_text('[Service]\nExecStart=/usr/bin/true\n')
+            dropins = Path(str(unit) + '.d')
+            dropins.mkdir()
+            dropin = dropins / 'local.conf'
+            dropin.write_text('[Service]\nRestart=no\n')
+            with patch.object(inspection, 'DEADLINE', None), \
+                 patch.object(inspection, 'Path', side_effect=lambda value: Path(root) if str(value) == '/etc/systemd/system' else Path(root) / Path(value).name if str(value).startswith('/etc/systemd/system/') else Path(value)), \
+                 patch.object(inspection, 'metadata', side_effect=lambda path: {'sha256': hashlib.sha256(Path(path).read_bytes()).hexdigest()}), \
+                 patch.object(inspection, 'command', side_effect=AssertionError('template must not use systemctl show')):
+                values = inspection.units(['jcv-unit-failure-alert@.service'])['jcv-unit-failure-alert@.service']
+            self.assertEqual(values['ActiveState'], 'not-applicable')
+            self.assertEqual(values['SubState'], 'template')
+            self.assertEqual(len(values['unitFiles']), 2)
+
     def test_reader_waits_for_socket_and_fails_closed_on_identity(self):
         socket = {'exists': True, 'type': 'socket', 'uid': 0, 'gid': 987, 'mode': '0o660'}
         directory = {**socket, 'type': 'directory', 'mode': '0o750'}

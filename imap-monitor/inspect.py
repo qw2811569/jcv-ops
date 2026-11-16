@@ -187,6 +187,35 @@ def units(names, prefix=None):
     prefix = prefix or ['systemctl']
     result = {}
     for name in sorted(set(names)):
+        # A template without an instance has no runtime state for systemctl show
+        # to report. Preserve its installed files and drop-ins without probing
+        # an impossible abstract instance; concrete instances remain inspected
+        # through the normal path below.
+        if re.search(r'@\.(?:service|timer|socket)$', name):
+            roots = (['/etc/systemd/user', '/usr/lib/systemd/user', '/usr/local/lib/systemd/user',
+                      '/home/chenkuichen/.config/systemd/user', '/home/chenkuichen/.local/share/systemd/user']
+                     if '--user' in prefix else
+                     ['/etc/systemd/system', '/run/systemd/system', '/usr/local/lib/systemd/system',
+                      '/usr/lib/systemd/system', '/lib/systemd/system'])
+            files = {}
+            for root in roots:
+                check_deadline()
+                unit_path = Path(root) / name
+                if unit_path.exists() or unit_path.is_symlink():
+                    files[str(unit_path)] = metadata(unit_path)
+                dropins = Path(root) / (name + '.d')
+                if dropins.is_dir() and not dropins.is_symlink():
+                    for child in sorted(dropins.iterdir()):
+                        check_deadline()
+                        files[str(child)] = metadata(child)
+            if not files:
+                raise RuntimeError('template_unit_files_missing:' + name)
+            result[name] = {'LoadState': 'template', 'ActiveState': 'not-applicable',
+                            'SubState': 'template', 'UnitFileState': 'template-file',
+                            'ExecStartSha256': sha(b''), 'ExecStartPreSha256': sha(b''),
+                            'senderPathPreflight': False, 'namespacePreflight': False,
+                            'liveFlagsPresent': False, 'packageEntry': None, 'unitFiles': files}
+            continue
         code, output = command(prefix + ['show', name, '--no-pager'] + ['--property=' + p for p in PROPS + ['ExecStart']])
         if code == 75:
             deadline_failure()
