@@ -73,3 +73,5 @@ systemd-analyze calendar '*-*-* 00:40:00 Asia/Taipei'
 ```
 
 fixture 為明確標示的假事件；可驗證拿到／完整重複跳過／同名不同 bytes 拒收／manifest SHA、事件 SHA 與 bytes 不符拒收／寫入中斷／SIGKILL 後重試／路徑與 symlink 拒收／互斥鎖／dry-run 不拿事件。它們不證明正式連線或 GitHub 備份。正式兩批、timer 安裝狀態與 GitHub 備份各以外層收據為準。
+
+第一輪審查在 `1144923` 重現兩項 major：狀態查詢可跨入 watchdog 保留時段，以及首輪 snapshot 的 `source_changed` 中止整輪列舉。修正後在查詢前設定不延長的截止時間，查詢後再核時段，並只將 `source_changed` 記入 skipped 後繼續；其他安全錯誤仍中止。兩項相同 repro 修前失敗、修後通過，另補截止時間順序測試。真實輸出留在任務 proof 的 `r1-before.txt`／`r1-after.txt`，不進 Git。

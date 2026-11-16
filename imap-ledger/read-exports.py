@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Fixed production reader, sent over SSH; never installed on production."""
 import base64
-from datetime import datetime, timezone
+from datetime import datetime
 import hashlib
 import json
 import os
@@ -53,7 +53,7 @@ def identity():
     return IDENTITY
 
 
-def guard(now=None):
+def window_budget(now=None):
     now = now or datetime.now(ZoneInfo('Asia/Taipei'))
     require(now.minute not in {4, 5, 6, 34, 35, 36}, 'watchdog_window')
     require(not (now.hour == 0 and 14 <= now.minute <= 17), 'export_window')
@@ -62,16 +62,22 @@ def guard(now=None):
     starts = [h * 3600 + m * 60 for h in range(24) for m in [4, 34]] + [14 * 60]
     reserve = min((s - seconds) % 86400 for s in starts) - 5
     require(reserve >= 1, 'window_too_close')
+    return int(min(80, reserve))
+
+
+def guard(now=None):
+    budget = window_budget(now)
     result = subprocess.run(['systemctl', 'show', 'jcv-imap-ledger-export.service', '--no-pager',
                              '--property=LoadState,ActiveState,SubState,MainPID,ControlPID,Job'],
-                            capture_output=True, text=True, timeout=10)
+                            capture_output=True, text=True, timeout=min(10, budget))
     values = dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
     require(result.returncode == 0 and values.get('LoadState') == 'loaded', 'export_state_unknown')
     require(values.get('ActiveState') in {'inactive', 'failed'}
             and values.get('SubState') != 'auto-restart'
             and values.get('MainPID') == '0' and values.get('ControlPID') == '0'
             and values.get('Job', '0').split()[0] == '0', 'export_active')
-    return max(1, int(min(80, reserve - 10)))
+    # A slow state query must not authorize export reads using its earlier clock.
+    return min(budget, window_budget(now))
 
 
 def stamp(info):
@@ -168,6 +174,10 @@ def listing():
             rows.append({'batch': name, 'manifestSha256': sha(files['manifest.json'])})
         except FileNotFoundError:
             skipped.append({'batch': name, 'reason': 'source_changed'})
+        except RuntimeError as error:
+            if str(error) != 'source_changed':
+                raise
+            skipped.append({'batch': name, 'reason': 'source_changed'})
     return {'batches': rows, 'skipped': skipped}
 
 
@@ -176,7 +186,9 @@ def main():
     signal.signal(signal.SIGALRM, lambda *_: (_ for _ in ()).throw(RuntimeError('read_deadline')))
     signal.alarm(90)
     host = identity()
-    signal.alarm(guard())
+    # Arm before systemctl, and never extend this deadline after that query.
+    signal.alarm(window_budget())
+    guard()
     root_names()
     require(len(sys.argv) in {2, 4}, 'invalid_arguments')
     if sys.argv[1:] == ['list']:

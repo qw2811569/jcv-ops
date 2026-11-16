@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Offline synthetic batches, real filesystem writes; no SSH or live inbox."""
 import base64
-from datetime import datetime
+from datetime import datetime, timedelta
 import importlib.util
 import json
 import os
@@ -276,6 +276,42 @@ class InboxTests(unittest.TestCase):
         with patch.object(reader.subprocess, 'run', return_value=active):
             with self.assertRaisesRegex(RuntimeError, 'export_active'):
                 reader.guard(datetime(2026, 11, 17, 0, 40, tzinfo=ZoneInfo('Asia/Taipei')))
+
+    def test_slow_unit_query_rechecks_time_before_export_reads(self):
+        start = datetime(2026, 11, 17, 1, 3, 54, tzinfo=ZoneInfo('Asia/Taipei'))
+        idle = subprocess.CompletedProcess([], 0, 'LoadState=loaded\nActiveState=inactive\nSubState=dead\nMainPID=0\nControlPID=0\nJob=0\n', '')
+        with patch.object(reader, 'datetime') as clock, patch.object(reader.subprocess, 'run', return_value=idle):
+            clock.now.side_effect = [start, start + timedelta(seconds=9)]
+            with self.assertRaisesRegex(RuntimeError, 'watchdog_window'):
+                reader.guard()
+
+    def test_listing_skips_source_changed_exception_and_reaches_next_batch(self):
+        changing = 'batch-20261117T031546+0800-00000000'
+        stable = NAME
+        complete = {'manifest.json': [0], 'receipt.json': [0]}
+        def snapshot(path, **kwargs):
+            if path.name == changing:
+                raise RuntimeError('source_changed')
+            return {'manifest.json': b'synthetic manifest'}, complete
+        with patch.object(reader, 'root_names', return_value=[changing, stable]), \
+             patch.object(reader, 'snapshot', side_effect=snapshot):
+            result = reader.listing()
+        self.assertEqual([r['batch'] for r in result['batches']], [stable])
+        self.assertEqual(result['skipped'], [{'batch': changing, 'reason': 'source_changed'}])
+
+    def test_remote_deadline_is_armed_before_state_query_and_never_extended(self):
+        events = []
+        with patch.object(reader, 'identity', return_value=reader.IDENTITY), \
+             patch.object(reader, 'window_budget', return_value=7), \
+             patch.object(reader, 'guard', side_effect=lambda: events.append('guard')), \
+             patch.object(reader, 'root_names', return_value=[]), \
+             patch.object(reader, 'listing', return_value={'batches': [], 'skipped': []}), \
+             patch.object(reader.signal, 'signal'), \
+             patch.object(reader.signal, 'alarm', side_effect=lambda n: events.append(('alarm', n))), \
+             patch.object(reader.sys, 'argv', ['ops19-reader', 'list']), \
+             patch('builtins.print'):
+            reader.main()
+        self.assertEqual(events, [('alarm', 90), ('alarm', 7), 'guard', 'guard'])
 
 
 if __name__ == '__main__':
