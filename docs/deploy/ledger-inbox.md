@@ -1,0 +1,75 @@
+# 帳本匯出收件匣
+
+開發機每天台北時間 00:40，從正式機唯讀拿取已完成的帳本事件匯出批次，放在 `/home/chenkuichen/.local/share/jcv-imap-ledger-inbox/<batch 原名>/`。工具按原 manifest（逐檔清單）核對 SHA256 與 byte 數，全部相符才讓整批出現在收件匣；重複批次跳過，同名不同內容或核對失敗就拒收、保留證據並以非零退出碼結束。收到批次還不代表 GitHub 備份成功；P4 另做秘密掃描、schema 核對、PR 與 GitHub SHA 讀回。
+
+## 執行與驗收邊界
+
+- OPS-19 U1：`imap-ledger/read-exports.py` 僅透過固定 SSH 在正式機 Python 記憶體執行，不落地程式、不改 owner／mode、不刪搬、不操作服務。沿用 OPS-11 的 SSH key、host key alias、metadata 三項身分。每次外層執行重跑 shared-context check，核對 revision／state SHA；worker 只做 fixture。
+- OPS-19 U2：`imap-ledger/pull-exports.py` 在開發機私有目錄暫存，核對成功才 rename。原始傳輸、stdout／stderr SHA 與收件結果保存在 `.tmp/ops-ledger-inbox-receipts/<UTC時間>-<id>/`，只輸出狀態與收據路徑，不輸出事件內容。資料與 proof 不進 Git。
+- OPS-19 U3：`imap-ledger/units/` 供安裝到 `~/.config/systemd/user/`，本任務不 enable。fixture 與 repo checks 是本機證據；正式 dry-run、兩批收件、productionChanged=false 必須另有 Assistant 外層收據。
+
+初始環境依 Assistant 提供的 revision 139 PASS、state SHA `bf7e7fffc494317493b09fc732270e21fac74889465cb899cdafd282db0daaba`；worker sandbox 的 `.shared-context.lock` 唯讀不代表本輪重驗成功。實際外層工具仍逐次執行 check，不繞過。
+
+## Assistant 第一次真跑
+
+在開發機外層先核對待審 commit 與本文件，不在 worker sandbox 連正式機。固定 SSH 入口為 `chenkuichen@34.80.207.76`、`compute.6713727124463636319`，不是依目前 gcloud project 猜目標。用本任務工作樹先列、再拿：
+
+```sh
+cd /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-19-p4-github
+python3 -B imap-ledger/pull-exports.py --dry-run
+python3 -B imap-ledger/pull-exports.py
+```
+
+兩個指令各輸出私有收據目錄；把兩個目錄路徑回傳 worker，讓 worker 讀 `transport.json`、逐筆傳輸的 SHA 與批次 manifest。不要將 stdout 原文、事件或 stderr 貼進聊天。dry-run 只列批次名稱與 manifest SHA、不傳事件、不建立收件匣。真跑會重新讀取並核對，包括已存在批次，才能證明完整 bytes 相同。
+
+預期首次拿到兩批；補跑那批的原名以正式讀回為準，不在工具硬編碼。手動批次 `batch-20261117T031804+0800-325a3ac4` 應有 1 事件、1154 bytes、manifest SHA256 `4e4b2fbc17e2c155e49d812d9783dbfbe54de0f6b031aaa074e146e918df1fc0`。本工具按正式回傳 manifest 驗收，不預填通過。收據逐批記錄 manifest SHA，`productionChanged=false` 的範圍是固定唯讀程式及匯出樹 inode／mode／owner／size／mtime／ctime 前後一致，正式檔案及目錄以 `O_NOATIME` 讀取（不更新存取時間）；不是整台 VM 所有檔案的比較，也不表示其他服務未自行運作。
+
+每次遠端操作避開每小時 `:04–:06`、`:34–:36`，以及 00:14–00:17；匯出服務有 PID／job／active 狀態就停。讀取整段有截止時間，超時或跨入保留區間就拒用結果。沒有 manifest／receipt、含暫存標記或讀取中改變的批次跳過；正式 export 的 `.pending-*` 亦只記錄跳過。等下一個安全時段重跑即可，不清正式 lock、不強行接管、不啟停服務。
+
+收據若 `status=STOP` 或退出碼非零，先讀 `reasonCode`／`rejected`／`transport`；原始 stdout／stderr 只在私有目錄查看，不直接公開。`same_name_different_bytes` 必須讓主責比較收件匣原件與收據下的 `rejected-<batch>`，不能刪掉原件再重跑以消除衝突。manifest 不符同樣保留拒收候選。一般中斷會移出 `.partial-*`；SIGKILL／斷電可能留下隱藏 partial，但不會讓半套成為 `batch-*`，下次重跑先將它移到當次 `interrupted-<batch>` 證據，再重新收件。收據中的 `started.json` 沒有 `transport.json` 代表程序未正常完成，不能視為成功。
+
+## 安裝持久 user timer（本任務不執行）
+
+合併後先確認 `/home/chenkuichen/app/jcv-ops` 有已驗收版本；從任務工作樹退出，避免 timer 依賴日後回收的工作樹。以下只安裝 unit（排程設定檔），`cp --no-clobber` 不覆蓋現有設定；若已存在，先比較內容，不能直接假定已更新。
+
+```sh
+cd /home/chenkuichen/app/jcv-ops
+install -d -m 0700 /home/chenkuichen/.config/systemd/user
+cp --no-clobber imap-ledger/units/jcv-imap-ledger-inbox.service /home/chenkuichen/.config/systemd/user/
+cp --no-clobber imap-ledger/units/jcv-imap-ledger-inbox.timer /home/chenkuichen/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user is-enabled jcv-imap-ledger-inbox.timer
+systemctl --user cat jcv-imap-ledger-inbox.service jcv-imap-ledger-inbox.timer
+```
+
+預期 `is-enabled` 為 `disabled`（未安裝時為 not-found），不是 enabled。本任務只提交範本與說明，不寫 `~/.config/systemd/user/`；Assistant 驗收後安裝、確認 disabled，再自行 enable：
+
+```sh
+systemctl --user enable --now jcv-imap-ledger-inbox.timer
+systemctl --user list-timers jcv-imap-ledger-inbox.timer --all
+```
+
+`OnCalendar` 明定 Asia/Taipei 每天 00:40，無隨機延遲，`Persistent=true` 讓 user manager 重啟時補跑漏掉的一次；補跑仍受安全時段 gate 約束，若遇保留區間會失敗並等下次每日排程或人工重跑。user timer 要有持續運作的 user manager；可讀 `loginctl show-user chenkuichen -p Linger` 確認，不在本任務修改 linger。
+
+停用、查錯與人工補跑：
+
+```sh
+systemctl --user disable --now jcv-imap-ledger-inbox.timer
+systemctl --user is-enabled jcv-imap-ledger-inbox.timer
+systemctl --user status jcv-imap-ledger-inbox.service --no-pager
+journalctl --user -u jcv-imap-ledger-inbox.service -n 30 --no-pager
+python3 -B /home/chenkuichen/app/jcv-ops/imap-ledger/pull-exports.py
+```
+
+停用 timer 不刪任何批次、不停止正式服務。不要刪除收件匣、拒收證據或收據來處理錯誤；清理另案。
+
+## 本機驗證
+
+```sh
+python3 -B imap-ledger/test_pull_exports.py
+python3 -B scripts/check.py
+systemd-analyze --user verify imap-ledger/units/jcv-imap-ledger-inbox.service imap-ledger/units/jcv-imap-ledger-inbox.timer
+systemd-analyze calendar '*-*-* 00:40:00 Asia/Taipei'
+```
+
+fixture 為明確標示的假事件；可驗證拿到／完整重複跳過／同名不同 bytes 拒收／manifest SHA、事件 SHA 與 bytes 不符拒收／寫入中斷／SIGKILL 後重試／路徑與 symlink 拒收／互斥鎖／dry-run 不拿事件。它們不證明正式連線或 GitHub 備份。正式兩批、timer 安裝狀態與 GitHub 備份各以外層收據為準。

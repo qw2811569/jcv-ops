@@ -1,0 +1,11 @@
+[Unit]
+Description=Read production IMAP ledger exports into the development inbox
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/chenkuichen/app/jcv-ops
+ExecStart=/usr/bin/python3 -B /home/chenkuichen/app/jcv-ops/imap-ledger/pull-exports.py
+UMask=0077
+TimeoutStartSec=20min
+KillMode=control-group
+
