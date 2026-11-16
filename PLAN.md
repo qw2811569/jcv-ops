@@ -83,7 +83,23 @@ files: [workflow/**, scripts/*workflow*, scripts/sync-work-order-rules.mjs, scri
   from: agent
   tech: 首輪無 blocker／major，八項 minor 的逐項處置見遷移文件；最後同 head 複審、proof 與交付以 Herdr ready 紀錄為準，不在 PLAN 預填結果。舊收尾 CLI 維持另案。
 
+## 正式部署產業地圖監看 {#imap-monitor}
+tech: OPS-17 / JC-53 / fixed transport / sender disabled
+files: [imap-monitor/**, docs/ops17-monitor.md, scripts/check.py]
+- [x] 備妥核 SHA 的固定讀回、stage、activate、verify、rollback 入口 {#imap-monitor-entry}
+  by: codex
+- [x] 第一輪審查並修正已確認的六項 major，隔離控制測試通過 {#imap-monitor-r1}
+  by: codex
+  tech: R1 審查 301fbfe；修正後仍需最後一輪，不宣稱 fresh-eyes 通過。
+- [x] Assistant t2d 讀回正式現況並補跑專案完整 checks {#imap-monitor-readback}
+  by: codex
+  tech: 16:02 五個監看unit not-found；系統Node20/getfacl缺席，改既有IMAP runtime與kernel ACL gate。本次外層完整checks在dcd7eff通過，最終HEAD另驗。
+- [ ] 最後審查後由 Assistant 啟用，驗真 poll／heartbeat／事件及 sender disabled {#imap-monitor-native}
+  tech: v2 已半安裝但未啟動；21:13兩monitor preflight=true/Count2、timer disabled。5523612 checks PASS，R8指出共同finish漏identities及續作漏user排他，已record8/8且未正式續作。本輪修兩項並實跑共同finish的隔離流程，46/46通過；新HEAD待外層checks/R9，再同點v2 activate→verify。
+- [ ] recipe proof、手機桌面預覽與 Herdr ready {#imap-monitor-proof}
+
 ## decisions
+- 2026-11-16 OPS-17：依 brief 部署 JC-53 正式監看，sender disabled；執行單位、授權與驗收見 `docs/ops17-monitor.md`，只改 `imap-monitor/` 及本任務文件／檢查。外層 Assistant t2d 負責正式執行，先唯讀、審查後 activate，不動 P4 repo／publisher／帳本／P3。
 - 2026-11-14 OPS-13：依本人題 1 A 搬遷固定 JAB-5 原件與現用 review-policy，不改規則或 P1／P3／P4；實作及驗收見 `docs/herdr-source-migration.md`。來源切換採 jcv-ops 已提交版本匯出，保留設定備份與 SHA 防護還原。
 - 2026-11-13 APP-26 第一輪審查發現救援失敗被尾端 describe 掩蓋，且無條件結束看守。Assistant 同意離線修正並加最後一輪；必須確認 RUNNING 才標記 complete／停止看守，否則回傳失敗並由背景看守重試。換型擱置與不申請配額的界線不變。
 - 2026-11-13 APP-26 本人最新指示「不用送申請」：停止所有配額寫入，不更新或撤回舊偏好。剛才 create 已被 API 拒絕，沒有建立 24 的新申請。換型擱置，只完成報告、preflight、教訓與新版唯讀沙箱驗證，不安排停機。
