@@ -76,6 +76,17 @@ PID1 的 `ExecStart`／`ExecStartPre` 自帶 PID、起訖時間與 exit 結果�
 
 reviewer 親跑：唯讀語法檢查（48 Python／6 shell／5 JavaScript）、`git diff --check`、7 項不寫檔控制案例、上述邏輯反例、核定 tar／manifest／564 個內容檔及三入口 import。worker 的 10/10 與 t2d 環境 PASS 由 reviewer 列為作者資料；完整 repo checks、其餘需暫存檔測試、正式現況、部署、namespace native 與自然 timer 尚未由 reviewer 親跑。不把外層既定尚待步驟列為已完成。
 
-下一步送最後一輪，要求核對 runtime／kernel ACL 調整及原六項 finding。第二輪通過前不得 activate；stage 也必須在 C09 完成後的安全時段由 t2d 執行，且先補跑最終 HEAD 全套。正式輸出保存在本 worktree `.tmp/ops17-operation-receipts/` 及 recipe proof，不提交秘密或完整原始 journal；ready details 接本任務，不另寫跨月交接。
+## R2：兩項 major 修正，等 Assistant 增加複審輪次
+
+第 2/2 輪受審 `ba6dfa88b2e00c593bce1f38bd295c68b3c9bfd3`：2 major、0 blocker/minor，已 recorded；本輪未通過，不可部署。兩項都接受：
+
+1. runtime version 由 command 的 tuple 落盤成 list，導致 activate／verify／rollback 即使無漂移也 STOP。command 的所有出口現統一為 JSON 原生 list；補落盤 roundtrip 案例。同一支 `.tmp/ops17-json-roundtrip-repro.py` 修前 exit 1、修後 exit 0，log 分別為 `.tmp/ops17-json-roundtrip-before.log`／`after.log`。
+2. reader listen() 在 UMask=0007 下先產生 0770 socket，之後非同步 chmod 0660。wait_reader 現在先驗服務存活；只把身分及父目錄全符、mode=0770 視為合法初始化而繼續期限內等待，只有 0660 才成功。錯 UID/GID/type、其他 mode 或服務死亡仍拒絕。同一支 `.tmp/ops17-reader-init-repro.py` 對 R2 Git 原碼 `--before` exit 1、對修後原碼 exit 0；補死亡 reader 不得因殘存 socket 成功的案例。
+
+這兩份 repro 都是明確 synthetic subprocess／metadata fixture，證明控制邏輯修正，不是真實正式 runtime 或 Node socket 的負控。本機完整控制檔現在 24/24 通過；最終 HEAD 的 repo 全套及修後獨立複審仍待外層。
+
+R2 reviewer 親跑 19/19 不寫檔案例、兩項邏輯反例、九檔 verified bytes 單次讀取、嵌入的 namespace JS 語法、全 repo 語法／diff、核定 tar 全部內容，並讀回核對 t2d 首次 inspect 與 dcd7eff 全套 checks 指紋；沒有把它們當最終 HEAD native。兩個 child reviewer 都已結束。
+
+brief 明定 Review rounds 最多 2、只有 Assistant 可加輪，且最終 commit 必須有 review 記錄，所以修正先提交，但主責不能自行開第三輪、activate 或 ready。下一步請 t2d 將可用輪次增加一輪，補跑最終 HEAD 全套，再對這次具體修正做獨立複審。通過後才能交 stage／activate，並仍須先完成／退回 C09、避開安全窗口。正式輸出留在 `.tmp/ops17-operation-receipts/` 與同一份 recipe proof，不提交秘密／完整 journal，也不另開跨月交接。
 
 尚未證明：IMAP runtime 與 kernel ACL 的新版 native gate、現場連續 STOP／資料日事件、實際安裝與自然觸發、真 sender／手機收訊；最後兩項不在本次授權內。實際結果放 native 收據與 proof，不預填部署成功。

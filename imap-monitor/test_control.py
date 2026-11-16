@@ -82,7 +82,12 @@ class ControllerTests(unittest.TestCase):
 
     def test_missing_readback_dependency_is_a_fact_not_a_crash(self):
         with patch.object(inspection.subprocess, 'run', side_effect=FileNotFoundError()):
-            self.assertEqual(inspection.command(['/usr/bin/node', '--version']), (127, ''))
+            self.assertEqual(inspection.command(['/usr/bin/node', '--version']), [127, ''])
+
+    def test_runtime_command_result_survives_receipt_json_roundtrip(self):
+        with patch.object(inspection.subprocess, 'run', return_value=SimpleNamespace(returncode=0, stdout='v22.0.0\n')):
+            value = inspection.command(['/fixed-fixture/node', '--version'])
+        self.assertEqual(value, json.loads(json.dumps(value)))
 
     def test_kernel_acl_readback_preserves_actual_bytes_without_getfacl(self):
         directory = SimpleNamespace(st_mode=0o40700, st_uid=998, st_gid=998)
@@ -201,7 +206,20 @@ class ControllerTests(unittest.TestCase):
                             show=lambda unit, prop: 'active' if prop == 'ActiveState' else '10'), patch.object(control.time, 'sleep') as sleep:
             self.assertEqual(control.wait_reader({'groups': {'jcv-imap-readers': 987}}), socket)
             sleep.assert_called_once()
-        with patch.multiple(control, create=True, INSPECT={'metadata': lambda p: {**socket, 'uid': 1000}}), self.assertRaisesRegex(RuntimeError, 'reader_socket_identity'):
+        with patch.multiple(control, create=True, INSPECT={'metadata': lambda p: {**socket, 'uid': 1000}},
+                            show=lambda unit, prop: 'active' if prop == 'ActiveState' else '10'), self.assertRaisesRegex(RuntimeError, 'reader_socket_identity'):
+            control.wait_reader({'groups': {'jcv-imap-readers': 987}})
+
+    def test_reader_waits_for_0770_initialization_and_checks_liveness(self):
+        socket = {'exists': True, 'type': 'socket', 'uid': 0, 'gid': 987, 'mode': '0o660'}
+        directory = {**socket, 'type': 'directory', 'mode': '0o750'}
+        facts = iter([{**socket, 'mode': '0o770'}, directory, socket, directory])
+        with patch.multiple(control, create=True, INSPECT={'metadata': lambda p: next(facts)},
+                            show=lambda unit, prop: 'active' if prop == 'ActiveState' else '10'), patch.object(control.time, 'sleep') as sleep:
+            self.assertEqual(control.wait_reader({'groups': {'jcv-imap-readers': 987}}), socket)
+            sleep.assert_called_once()
+        with patch.multiple(control, create=True, INSPECT={'metadata': lambda p: socket},
+                            show=lambda *a: '0'), self.assertRaisesRegex(RuntimeError, 'reader_failed_before_ready'):
             control.wait_reader({'groups': {'jcv-imap-readers': 987}})
 
     def test_reader_readiness_timeout(self):

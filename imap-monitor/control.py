@@ -377,17 +377,19 @@ def acceptance(before, enabled=False):
 def wait_reader(identities, timeout=15):
     deadline = time.monotonic() + timeout
     while True:
+        require(show('jcv-imap-reader.service', 'ActiveState') in {'active', 'activating'}
+                and show('jcv-imap-reader.service', 'MainPID') not in {'', '0'}, 'reader_failed_before_ready')
         socket = INSPECT['metadata']('/run/jcv-imap-reader/reader.sock')
         if socket.get('exists'):
             directory = INSPECT['metadata']('/run/jcv-imap-reader')
             require(socket.get('type') == 'socket' and socket.get('uid') == 0
                     and socket.get('gid') == identities['groups']['jcv-imap-readers']
-                    and socket.get('mode') == '0o660' and directory.get('type') == 'directory'
+                    and socket.get('mode') in {'0o770', '0o660'} and directory.get('type') == 'directory'
                     and directory.get('uid') == 0 and directory.get('mode') == '0o750'
                     and directory.get('gid') == identities['groups']['jcv-imap-readers'], 'reader_socket_identity')
-            return socket
-        require(show('jcv-imap-reader.service', 'ActiveState') in {'active', 'activating'}
-                and show('jcv-imap-reader.service', 'MainPID') not in {'', '0'}, 'reader_failed_before_ready')
+            # listen() first creates 0770 under UMask=0007; the pinned reader then chmods 0660.
+            if socket['mode'] == '0o660':
+                return socket
         require(time.monotonic() < deadline, 'reader_readiness_timeout')
         time.sleep(0.1)
 

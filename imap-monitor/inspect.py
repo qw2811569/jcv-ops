@@ -39,10 +39,10 @@ def command(argv):
     try:
         result = subprocess.run(argv, capture_output=True, text=True, timeout=45)
     except OSError:
-        return 127, ''
+        return [127, '']
     except subprocess.TimeoutExpired:
-        return 124, ''
-    return result.returncode, result.stdout
+        return [124, '']
+    return [result.returncode, result.stdout]
 
 
 def identity():
