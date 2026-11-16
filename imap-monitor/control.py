@@ -228,7 +228,8 @@ def stage(point, raw):
                                'manifestSha256': PACKAGE['MANIFEST_SHA'],
                                'assetHashes': {name: PACKAGE['sha'](data.encode()) for name, data in ASSETS.items()}})
     return {'status': 'STAGED_SENDER_DISABLED', 'restorePoint': str(point), 'candidate': str(candidate),
-            'verification': PACKAGE['verify_tree'](candidate)}
+            'verification': PACKAGE['verify_tree'](candidate), 'monitorRuntime': snapshot['monitorRuntime'],
+            'producerAcl': snapshot['producerAcl']}
 
 
 def groups_and_user():
@@ -332,6 +333,9 @@ def assert_release():
 
 
 def acceptance(before, enabled=False):
+    for name in SERVICES[:2]:
+        if show(name, 'MainPID') not in {'', '0'} or show(name, 'ControlPID') not in {'', '0'}:
+            raise WindowWait('monitor_poll_in_progress:' + name)
     release = assert_release()
     assert_unit_files()
     state = state_readback()
@@ -366,7 +370,8 @@ def acceptance(before, enabled=False):
     return {'status': 'RUNNING_SENDER_DISABLED' if enabled else 'POLL_CHECKED_SENDER_DISABLED',
             'at': datetime.now(timezone.utc).isoformat(), 'state': state, 'reports': reports,
             'units': {name: snapshot['units'][name] for name in UNITS},
-            'producerAndSenderUnchanged': True, 'sender': 'disabled', 'release': release}
+            'producerAndSenderUnchanged': True, 'sender': 'disabled', 'release': release,
+            'monitorRuntime': snapshot['monitorRuntime'], 'producerAcl': snapshot['producerAcl']}
 
 
 def wait_reader(identities, timeout=15):

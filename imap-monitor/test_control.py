@@ -212,6 +212,7 @@ class ControllerTests(unittest.TestCase):
     def test_verify_cannot_pass_without_release_verification(self):
         with patch.multiple(control, create=True, INSPECT={'inspect': lambda: {}},
                             load=lambda *a: {'before': {}}, protected=lambda snap, **kw: snap,
+                            show=lambda *a: '0',
                             assert_release=lambda: (_ for _ in ()).throw(RuntimeError('release_drift'))), self.assertRaisesRegex(RuntimeError, 'release_drift'):
             control.verify(Path('/unused-fixture'))
 
