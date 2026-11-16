@@ -72,10 +72,11 @@ def guard(now=None):
                             capture_output=True, text=True, timeout=min(10, budget))
     values = dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
     require(result.returncode == 0 and values.get('LoadState') == 'loaded', 'export_state_unknown')
+    job = values.get('Job', '').split()
     require(values.get('ActiveState') in {'inactive', 'failed'}
             and values.get('SubState') != 'auto-restart'
             and values.get('MainPID') == '0' and values.get('ControlPID') == '0'
-            and values.get('Job', '0').split()[0] == '0', 'export_active')
+            and (not job or job[0] == '0'), 'export_active')
     # A slow state query must not authorize export reads using its earlier clock.
     return min(budget, window_budget(now))
 

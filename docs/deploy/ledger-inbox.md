@@ -10,19 +10,33 @@
 
 初始環境依 Assistant 提供的 revision 139 PASS、state SHA `bf7e7fffc494317493b09fc732270e21fac74889465cb899cdafd282db0daaba`；worker sandbox 的 `.shared-context.lock` 唯讀不代表本輪重驗成功。實際外層工具仍逐次執行 check，不繞過。
 
-## Assistant 第一次真跑
+## Assistant 合併後重跑（OPS-20）
 
-在開發機外層先核對待審 commit 與本文件，不在 worker sandbox 連正式機。固定 SSH 入口為 `chenkuichen@34.80.207.76`、`compute.6713727124463636319`，不是依目前 gcloud project 猜目標。用本任務工作樹先列、再拿：
+OPS-19 合併後第一次外層 dry-run 因 `Job=` 空值觸發 `IndexError`，收據在主線 checkout 的 `.tmp/ops-ledger-inbox-receipts/20261116T201424Z-f4c960f6/`。OPS-20 修正 `guard()`：Job 為空、缺欄位或首個 token 為 `0` 都視為沒有排隊工作；`Job=123 start` 仍以 `export_active` 拒絕。其他服務狀態與安全時段檢查照常執行。
+
+在開發機外層先核對主線已包含 OPS-20 修補與本文件，不在 worker sandbox 連正式機。固定 SSH 入口為 `chenkuichen@34.80.207.76`、`compute.6713727124463636319`，不是依目前 gcloud project 猜目標。在主線 checkout 先列，確認 dry-run 退出碼為 0、收據 `status=LISTED` 且兩批與 manifest SHA 相符後，才執行真跑；失敗就保留收據並停下：
 
 ```sh
-cd /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-19-p4-github
+cd /home/chenkuichen/app/jcv-ops
 python3 -B imap-ledger/pull-exports.py --dry-run
+```
+
+核對 dry-run 收據後，再於同一主線 checkout 執行：
+
+```sh
 python3 -B imap-ledger/pull-exports.py
 ```
 
-兩個指令各輸出私有收據目錄；把兩個目錄路徑回傳 worker，讓 worker 讀 `transport.json`、逐筆傳輸的 SHA 與批次 manifest。不要將 stdout 原文、事件或 stderr 貼進聊天。dry-run 只列批次名稱與 manifest SHA、不傳事件、不建立收件匣。真跑會重新讀取並核對，包括已存在批次，才能證明完整 bytes 相同。
+兩個指令各輸出私有收據目錄；Assistant 讀 `transport.json`、逐筆傳輸的 SHA 與批次 manifest，再補正式驗收 proof。不要將 stdout 原文、事件或 stderr 貼進聊天。dry-run 只列批次名稱與 manifest SHA、不傳事件、不建立收件匣。真跑會重新讀取並核對，包括已存在批次，才能證明完整 bytes 相同。真跑應退出碼為 0、`status=VERIFIED`、`rejected=[]`、`productionChanged=false`，兩批應在 `received` 或經核對後以 `identical` 列入 `skipped`，並出現在 `/home/chenkuichen/.local/share/jcv-imap-ledger-inbox/`。
 
-預期首次拿到兩批；補跑那批的原名以正式讀回為準，不在工具硬編碼。手動批次 `batch-20261117T031804+0800-325a3ac4` 應有 1 事件、1154 bytes、manifest SHA256 `4e4b2fbc17e2c155e49d812d9783dbfbe54de0f6b031aaa074e146e918df1fc0`。本工具按正式回傳 manifest 驗收，不預填通過。收據逐批記錄 manifest SHA，`productionChanged=false` 的範圍是固定唯讀程式及匯出樹 inode／mode／owner／size／mtime／ctime 前後一致，正式檔案及目錄以 `O_NOATIME` 讀取（不更新存取時間）；不是整台 VM 所有檔案的比較，也不表示其他服務未自行運作。
+本次 brief 預期以下兩批與 manifest SHA256（清單檔的內容指紋）；這是待外層核對的預期值，不是正式驗收結果，也不在工具硬編碼：
+
+| 批次原名 | manifest SHA256 |
+|---|---|
+| `batch-20261117T031546+0800-c485d70c` | `660825919968e0836046e13fc41785b4ba90094833ca3dcbd47de94161cbc6fc` |
+| `batch-20261117T031804+0800-325a3ac4` | `4e4b2fbc17e2c155e49d812d9783dbfbe54de0f6b031aaa074e146e918df1fc0` |
+
+手動批次 `batch-20261117T031804+0800-325a3ac4` 應有 1 事件、1154 bytes。本工具按正式回傳 manifest 驗收，不預填通過。收據逐批記錄 manifest SHA，`productionChanged=false` 的範圍是固定唯讀程式及匯出樹 inode／mode／owner／size／mtime／ctime 前後一致，正式檔案及目錄以 `O_NOATIME` 讀取（不更新存取時間）；不是整台 VM 所有檔案的比較，也不表示其他服務未自行運作。
 
 每次遠端操作避開每小時 `:04–:06`、`:34–:36`，以及 00:14–00:17；匯出服務有 PID／job／active 狀態就停。讀取整段有截止時間，超時或跨入保留區間就拒用結果。沒有 manifest／receipt、含暫存標記或讀取中改變的批次跳過；正式 export 的 `.pending-*` 亦只記錄跳過。等下一個安全時段重跑即可，不清正式 lock、不強行接管、不啟停服務。
 
@@ -73,5 +87,7 @@ systemd-analyze calendar '*-*-* 00:40:00 Asia/Taipei'
 ```
 
 fixture 為明確標示的假事件；可驗證拿到／完整重複跳過／同名不同 bytes 拒收／manifest SHA、事件 SHA 與 bytes 不符拒收／寫入中斷／SIGKILL 後重試／路徑與 symlink 拒收／互斥鎖／dry-run 不拿事件。它們不證明正式連線或 GitHub 備份。正式兩批、timer 安裝狀態與 GitHub 備份各以外層收據為準。
+
+OPS-20 的 `GuardJobTests` 額外以四種 `systemctl show` fixture 驗證 `Job=`、`Job=0`、缺 Job 放行，以及 `Job=123 start` 拒絕。同一個 `Job=` 測試應在修前重現 `IndexError`、修後通過；這只證明讀取端判斷，合併後的正式 dry-run 與兩批收件仍由 Assistant 補證。本輪也檢查 `read-exports.py` 與 `pull-exports.py` 的 split／位置索引，沒有其他同類空欄位取第一項的寫法；hostname 的 `split('.')[0]` 保留空字串項，argv 與檔案 stamp 的索引有長度檢查或固定結構。
 
 第一輪審查在 `1144923` 重現兩項 major：狀態查詢可跨入 watchdog 保留時段，以及首輪 snapshot 的 `source_changed` 中止整輪列舉。修正後在查詢前設定不延長的截止時間，查詢後再核時段，並只將 `source_changed` 記入 skipped 後繼續；其他安全錯誤仍中止。兩項相同 repro 修前失敗、修後通過，另補截止時間順序測試。真實輸出留在任務 proof 的 `r1-before.txt`／`r1-after.txt`，不進 Git。

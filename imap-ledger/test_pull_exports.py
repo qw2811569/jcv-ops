@@ -40,6 +40,28 @@ def state():
     return {'listed': [], 'received': [], 'skipped': [], 'rejected': [], 'transport': []}
 
 
+class GuardJobTests(unittest.TestCase):
+    def guard_with_job(self, job_line):
+        output = ('LoadState=loaded\nActiveState=inactive\nSubState=dead\n'
+                  'MainPID=0\nControlPID=0\n' + job_line)
+        idle = subprocess.CompletedProcess([], 0, output, '')
+        with patch.object(reader.subprocess, 'run', return_value=idle):
+            return reader.guard(datetime(2026, 11, 17, 0, 40, tzinfo=ZoneInfo('Asia/Taipei')))
+
+    def test_empty_job_allows_idle_export(self):
+        self.assertGreater(self.guard_with_job('Job=\n'), 0)
+
+    def test_zero_job_allows_idle_export(self):
+        self.assertGreater(self.guard_with_job('Job=0\n'), 0)
+
+    def test_queued_job_blocks_export(self):
+        with self.assertRaisesRegex(RuntimeError, '^export_active$'):
+            self.guard_with_job('Job=123 start\n')
+
+    def test_missing_job_allows_idle_export(self):
+        self.assertGreater(self.guard_with_job(''), 0)
+
+
 class InboxTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
