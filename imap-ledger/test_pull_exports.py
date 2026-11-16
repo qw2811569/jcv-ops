@@ -11,6 +11,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
@@ -192,6 +193,7 @@ class InboxTests(unittest.TestCase):
         import io
         from contextlib import redirect_stdout
         with patch.object(pull, 'REPO', self.root), \
+             patch.object(pull.os, 'uname', return_value=SimpleNamespace(nodename='jcv-code-dev')), \
              patch.object(pull, 'shared_check', side_effect=RuntimeError('untrusted diagnostic text')), \
              patch.object(pull, 'Transport') as transport, redirect_stdout(io.StringIO()) as output:
             code = pull.main(['--dry-run'])
