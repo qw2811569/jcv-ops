@@ -54,8 +54,9 @@ def remaining_seconds():
     return remaining
 
 
-def operation_deadline(action, now, next_triggers=()):
+def operation_deadline(action, now, next_triggers=(), monotonic_now=None):
     """Bound the action by its budget and the next safety-window boundary."""
+    monotonic_now = time.monotonic() if monotonic_now is None else monotonic_now
     local = now.astimezone(ZoneInfo('Asia/Taipei'))
     budget = {'stage': 120, 'activate': 480, 'verify': 90, 'rollback': 120}[action]
     points = list(next_triggers)
@@ -72,7 +73,7 @@ def operation_deadline(action, now, next_triggers=()):
                          for point in points
                          if point.astimezone(timezone.utc).timestamp() - 480 > now.timestamp()]
     wall_deadline = min([now.timestamp() + budget, *future_boundaries])
-    return time.monotonic() + max(0.0, wall_deadline - now.timestamp())
+    return monotonic_now + max(0.0, wall_deadline - now.timestamp())
 
 
 def check_deadline():
@@ -203,10 +204,11 @@ def operational_guard(action):
         if unit.endswith('.service'):
             if show(unit, 'MainPID') not in {'', '0'} or show(unit, 'ControlPID') not in {'', '0'}:
                 raise WindowWait('producer_service_busy:' + unit)
+    monotonic_now = time.monotonic()
     now = datetime.now(timezone.utc)
     at = window(now, triggers,
                 reserve_seconds={'stage': 120, 'activate': 480, 'verify': 90, 'rollback': 120}[action])
-    bounded = operation_deadline(action, now, triggers)
+    bounded = operation_deadline(action, now, triggers, monotonic_now=monotonic_now)
     if OPERATION_DEADLINE is None or bounded < OPERATION_DEADLINE:
         OPERATION_DEADLINE = bounded
         INSPECT.get('set_deadline', lambda deadline: None)(OPERATION_DEADLINE)
@@ -574,8 +576,9 @@ def main():
     parser.add_argument('action', choices=['stage', 'activate', 'verify', 'rollback'])
     parser.add_argument('--restore-point', required=True)
     args = parser.parse_args()
+    monotonic_now = time.monotonic()
     now = datetime.now(timezone.utc)
-    OPERATION_DEADLINE = operation_deadline(args.action, now)
+    OPERATION_DEADLINE = operation_deadline(args.action, now, monotonic_now=monotonic_now)
     INSPECT['set_deadline'](OPERATION_DEADLINE)
     INSPECT['WindowWait'] = WindowWait
     point = point_path(args.restore_point, exists=args.action != 'stage')
