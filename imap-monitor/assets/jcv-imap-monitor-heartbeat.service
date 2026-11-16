@@ -9,9 +9,9 @@ User=jcv-imap-monitor
 Group=jcv-imap-monitor
 SupplementaryGroups=imap-alert-callers
 WorkingDirectory=/opt/jcv-imap-monitor/current
-ExecStart=/usr/bin/node scripts/imap/run-monitor-heartbeat.mjs
+ExecStart=/opt/jcv-imap/runtime/bin/node scripts/imap/run-monitor-heartbeat.mjs
 ExecStartPre=/usr/bin/test ! -e /run/jcv-imap-alert
-ExecStartPre=/usr/bin/node --input-type=module -e "import {readFileSync,existsSync} from 'node:fs'; const row=readFileSync('/proc/self/mountinfo','utf8').split(String.fromCharCode(10)).find(v=>v.split(' ')[4]==='/run'); if(!row||!row.split(' - ')[1].startsWith('tmpfs ')||!row.split(' ')[5].split(',').includes('ro')||existsSync('/run/jcv-imap-alert')) process.exit(1); console.log(JSON.stringify({status:'sender-isolated',runTmpfsReadonly:true,senderPathAbsent:true}));"
+ExecStartPre=/opt/jcv-imap/runtime/bin/node --input-type=module -e "import {readFileSync,existsSync} from 'node:fs'; const row=readFileSync('/proc/self/mountinfo','utf8').split(String.fromCharCode(10)).find(v=>v.split(' ')[4]==='/run'); if(!row||!row.split(' - ')[1].startsWith('tmpfs ')||!row.split(' ')[5].split(',').includes('ro')||existsSync('/run/jcv-imap-alert')) process.exit(1); console.log(JSON.stringify({status:'sender-isolated',runTmpfsReadonly:true,senderPathAbsent:true}));"
 TimeoutStartSec=180
 TimeoutStopSec=15
 KillMode=control-group

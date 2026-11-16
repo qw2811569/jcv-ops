@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Fixed, non-secret production readback. Does not contact either broker socket."""
 from datetime import datetime, timezone
+import errno
 import hashlib
 import json
 import os
@@ -9,6 +10,8 @@ import re
 import stat
 import subprocess
 import urllib.request
+
+MONITOR_NODE = '/opt/jcv-imap/runtime/bin/node'
 
 MONITOR_UNITS = ['jcv-imap-reader.service', 'jcv-imap-monitor.service',
                  'jcv-imap-monitor.timer', 'jcv-imap-monitor-heartbeat.service',
@@ -76,6 +79,67 @@ def metadata(path, hash_regular=True):
     return result
 
 
+def runtime_info():
+    """Inspect only the existing IMAP runtime, never install or switch it."""
+    executable = Path(MONITOR_NODE)
+    result = {'entry': MONITOR_NODE, 'trusted': False}
+    try:
+        resolved = executable.resolve(strict=True)
+        runtime_root = Path('/opt/jcv-imap/runtime').resolve(strict=True)
+        if not resolved.is_relative_to(runtime_root):
+            raise RuntimeError('runtime_target_outside_root')
+        entries = set(executable.parents) | set(resolved.parents) | {executable, resolved}
+        components = {}
+        for path in sorted(entries):
+            info = path.lstat()
+            if info.st_uid != 0 or (not stat.S_ISLNK(info.st_mode) and info.st_mode & 0o022):
+                raise RuntimeError('runtime_owner_or_mode')
+            if stat.S_ISDIR(info.st_mode) and not info.st_mode & 0o001:
+                raise RuntimeError('runtime_directory_not_traversable')
+            components[str(path)] = metadata(path, hash_regular=False)
+        info = resolved.lstat()
+        if not stat.S_ISREG(info.st_mode) or not info.st_mode & 0o001:
+            raise RuntimeError('runtime_not_executable')
+        result.update({'resolved': str(resolved), 'components': components,
+                       'binary': metadata(resolved), 'version': command([MONITOR_NODE, '--version']),
+                       'trusted': True})
+    except (OSError, RuntimeError) as error:
+        result['reason'] = str(error) if isinstance(error, RuntimeError) else type(error).__name__
+    return result
+
+
+def producer_acl():
+    """Read the kernel's exact ACL bytes; getfacl is optional presentation only."""
+    rows = {}
+    try:
+        for name in ['/var/lib/jcv-imap', '/srv/jcv-imap/site']:
+            path = Path(name)
+            info = path.lstat()
+            if not stat.S_ISDIR(info.st_mode):
+                raise RuntimeError('producer_acl_root_type')
+            row = {'uid': info.st_uid, 'gid': info.st_gid, 'mode': oct(stat.S_IMODE(info.st_mode)), 'xattrs': {}}
+            for attribute in ['system.posix_acl_access', 'system.posix_acl_default']:
+                try:
+                    raw = os.getxattr(path, attribute, follow_symlinks=False)
+                    row['xattrs'][attribute] = {'present': True, 'bytes': len(raw), 'sha256': sha(raw)}
+                except OSError as error:
+                    if error.errno != errno.ENODATA:
+                        raise
+                    row['xattrs'][attribute] = {'present': False}
+            rows[name] = row
+        return {'exitCode': 0, 'method': 'linux-posix-acl-xattr/v1', 'paths': rows}
+    except (OSError, RuntimeError) as error:
+        return {'exitCode': 1, 'method': 'linux-posix-acl-xattr/v1', 'paths': rows,
+                'reason': str(error) if isinstance(error, RuntimeError) else type(error).__name__}
+
+
+def exec_fingerprint(entry):
+    # PID1 appends invocation results to ExecStart/ExecStartPre; these are not config.
+    stable = re.sub(r'(?<=; )(start_time|stop_time)=\[[^]]*\]', r'\1=[]', entry)
+    stable = re.sub(r'(?<=; )(pid|code|status)=[^;}\s]+', r'\1=runtime', stable)
+    return sha(stable.encode())
+
+
 def units(names, prefix=None):
     prefix = prefix or ['systemctl']
     result = {}
@@ -84,8 +148,8 @@ def units(names, prefix=None):
         values = dict(line.split('=', 1) for line in output.splitlines() if '=' in line)
         entry = values.pop('ExecStart', '')
         pre = values.pop('ExecStartPre', '')
-        values['ExecStartSha256'] = sha(entry.encode())
-        values['ExecStartPreSha256'] = sha(pre.encode())
+        values['ExecStartSha256'] = exec_fingerprint(entry)
+        values['ExecStartPreSha256'] = exec_fingerprint(pre)
         values['senderPathPreflight'] = '/usr/bin/test ! -e /run/jcv-imap-alert' in pre
         values['namespacePreflight'] = 'sender-isolated' in pre
         values['liveFlagsPresent'] = any(flag in entry for flag in ['--enable-live-socket', '--deployment-approved'])
@@ -165,7 +229,9 @@ def inspect():
         user['units'] = units(user_names, prefix)
     return {'status': 'READ_ONLY', 'at': datetime.now(timezone.utc).isoformat(), 'identity': host,
             'discovery': discovery, 'units': system, 'user': user, 'runtime': runtime,
-            'paths': facts, 'producerAcl': {'exitCode': acl_code, 'sha256': sha(acl.encode())},
+            'paths': facts, 'producerAcl': producer_acl(),
+            'getfacl': {'exitCode': acl_code, 'sha256': sha(acl.encode())},
+            'monitorRuntime': runtime_info(),
             'node': command(['/usr/bin/node', '--version']),
             'note': 'No socket request, service change, producer lock or payload read'}
 

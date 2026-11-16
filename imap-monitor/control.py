@@ -107,6 +107,11 @@ def load(point, name):
 def window(now, next_triggers=(), reserve_seconds=0):
     """Eight minute margin around known and effective producer/OPS-11 triggers."""
     local = now.astimezone(ZoneInfo('Asia/Taipei'))
+    if local.weekday() < 5:
+        start = local.replace(hour=15, minute=0, second=0, microsecond=0)
+        end = local.replace(hour=16, minute=45, second=0, microsecond=0)
+        if local < end and local + timedelta(seconds=reserve_seconds) >= start:
+            raise WindowWait('publisher_1500_1645_window')
     points = list(next_triggers)
     for delta in [-1, 0, 1]:
         hour = local.replace(minute=0, second=0, microsecond=0) + timedelta(hours=delta)
@@ -116,6 +121,7 @@ def window(now, next_triggers=(), reserve_seconds=0):
                       for h, m in [(15, 10), (18, 30), (20, 0), (22, 40)])
     if local.date().isoformat() == '2026-11-16':
         points.extend(local.replace(hour=17, minute=m, second=0, microsecond=0) for m in [7, 37])
+        points.append(local.replace(hour=16, minute=47, second=0, microsecond=0))
     if any(-480 <= (point - local).total_seconds() <= 480 + reserve_seconds for point in points):
         raise WindowWait('producer_or_ops11_window')
     return local.isoformat()
@@ -158,7 +164,8 @@ def protected(snapshot, stable=False):
                          'WorkingDirectory', 'User', 'Group', 'unitFiles']}
     paths = [p for p in PROTECTED_PATHS if not stable or p not in ['/srv/jcv-imap/site/current', '/srv/jcv-imap/site/status.json']]
     return {'units': config, 'paths': {p: snapshot['paths'][p] for p in paths},
-            'producerAcl': snapshot['producerAcl'], 'sender': snapshot['runtime'].get('/run/jcv-imap-alert'),
+            'producerAcl': snapshot['producerAcl'], 'monitorRuntime': snapshot['monitorRuntime'],
+            'sender': snapshot['runtime'].get('/run/jcv-imap-alert'),
             'senderSocket': snapshot['runtime'].get('/run/jcv-imap-alert/sender.sock'),
             'otherUnits': {u: {key: v.get(key) for key in ['LoadState', 'UnitFileState', 'ExecStartSha256', 'ExecStartPreSha256',
                                                         'User', 'Group', 'unitFiles']}
@@ -196,9 +203,13 @@ def point_path(text, exists=True):
 
 def stage(point, raw):
     snapshot = INSPECT['inspect']()
-    require(snapshot['producerAcl']['exitCode'] == 0, 'acl_readback_failed')
+    require(snapshot['producerAcl']['exitCode'] == 0
+            and snapshot['producerAcl']['method'] == 'linux-posix-acl-xattr/v1', 'acl_readback_failed')
     no_previous_install(snapshot)
-    require(re.fullmatch(r'v(?:2[2-9]|[3-9][0-9])\.\d+\.\d+', snapshot['node'][1].strip()) is not None,
+    runtime = snapshot['monitorRuntime']
+    require(runtime.get('trusted') is True and runtime.get('entry') == '/opt/jcv-imap/runtime/bin/node'
+            and runtime.get('version', [1])[0] == 0, 'monitor_runtime_unavailable')
+    require(re.fullmatch(r'v(?:2[2-9]|[3-9][0-9])\.\d+\.\d+', runtime['version'][1].strip()) is not None,
             'node_version')
     PACKAGE['verify_archive'](raw)
     real_directory(ROOT, 0o755, create=True)

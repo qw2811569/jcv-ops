@@ -32,22 +32,34 @@ python3 -B imap-monitor/outer-deploy.py verify --restore-point /opt/jcv-imap-mon
 python3 -B imap-monitor/outer-deploy.py rollback --restore-point /opt/jcv-imap-monitor/backups/ops17-20261116-sender-disabled-v1 --expected-control-sha <same SHA>
 ```
 
-- `stage`：核正式 metadata、現場 unit／user unit／socket／ACL、Node 版本、主流程空閒與窗口；取得既有 deployment/run lock。盤點失敗或不完整即 STOP。只接受尚無監看、state、reader runtime 的初裝狀態；其他現況停止，不覆蓋。驗 tar 後只寫獨立監看 release、baseline、stage intent、staged receipt，不安裝主程式或建置。
+- `stage`：核正式 metadata、現場 unit／user unit／socket／ACL、既有 IMAP runtime Node 版本／owner／mode／SHA、主流程空閒與窗口；取得既有 deployment/run lock。固定使用 `/opt/jcv-imap/runtime/bin/node`，要求版本至少 22，不能回落到系統 Node 20。盤點失敗或不完整即 STOP。只接受尚無監看、state、reader runtime 的初裝狀態；其他現況停止，不覆蓋。驗 tar 後只寫獨立監看 release、baseline、stage intent、staged receipt，不安裝主程式或建置。
 - `activate`：再核同一來源、baseline、時段與鎖；建立專用系統帳號／群組，記 UID/GIDs；專用 monitor group 有其他使用者即拒絕，不變更既有 broker 群組的成員。只裝五個監看 unit、專用 state 與 monitor current。三個 service 均用 WorkingDirectory＋相對 CLI。兩個 monitor service 封住 producer 並取得獨立唯讀 `/run`；main 只額外 bind reader，heartbeat 沒有 runtime bind，兩者皆無 live flags。reader 啟動後最多等 15 秒確認服務存活與 socket／父目錄身分；再實跑 poll、heartbeat，核 state、journal 的 `sender=disabled` 及 namespace 負控，再 enable 兩個 timer。
 - `verify`：重核 current 固定指向、完整 manifest／package bytes／mode／root owner、unit bytes、隔離、心跳新鮮度、outbox 無 sent/mock-sent/dispatching/unconfirmed、兩個服務真輸出與 timer 下一次觸發；reader-unavailable 不當成功。保存實際 active/event IDs，不清 pending 事件。穩定 producer 設定先與核定 baseline 比對，會自然變動的 site current／status 則比對本次唯讀操作前後，不拿部署前的舊 hash 阻擋正常更新。
 - `rollback`：只接受本次 activation intent；先停用兩個新 timer，當輪未完就停止前進、等待收尾後重跑。核已裝 unit 完全等於本次 bytes，停三個 service、撤回本次 unit／monitor current，恢復原本沒有監看的狀態。保留 release、UID/GIDs、兩份 state、outbox、namespace／IDs、heartbeat、monitor.flock inode 及 system journal。不重啟不認新事件的舊監看；不刪 foreign socket、producer 鎖或資料。stage 失敗僅留候選／收據，不會啟用服務。
 
-所有正式 action 都避開現場 producer timer 的前後八分鐘，並保守避開 watchdog 每小時 :05/:35、平日 15:10/18:30/20:00/22:40，以及 11/16 OPS-11 17:07/17:37；activate 另預留八分鐘完整操作預算，其餘各留 90–120 秒，不能只在入口剛好安全就跨入禁區。busy、鎖忙或窗口衝突回傳 `WAIT_WINDOW`／75，由 Assistant 等窗口再重跑，不請本人決定。每次操作前後 producer／site／wrapper／帳本 unit 指紋、ACL、P3 sender socket metadata 不同即 STOP；verify／rollback 另在動作前核穩定設定基準，拒絕與其他部署混用。保留收據，不補修主流程。
+所有正式 action 都避開現場 producer timer 的前後八分鐘，並保守避開 watchdog 每小時 :05/:35、平日 15:00–16:45 整段及 18:30/20:00/22:40，以及 11/16 OPS-11 16:47、17:07、17:37；activate 另預留八分鐘完整操作預算，其餘各留 90–120 秒，不能只在入口剛好安全就跨入禁區。**Assistant 必須先完成或退回 OPS-11 C09，再開始本案 stage／activate，不能交錯兩案 phase**；16:47 是已知開始點，不猜它的結束時間。共用 deployment lock 仍會拒絕現場交疊。busy、鎖忙或窗口衝突回傳 `WAIT_WINDOW`／75，由 Assistant 等窗口再重跑，不請本人決定。每次操作前後 producer／site／wrapper／帳本 unit 指紋、ACL、P3 sender socket metadata 不同即 STOP；verify／rollback 另在動作前核穩定設定基準，拒絕與其他部署混用。保留收據，不補修主流程。
 
 兩個原候選 service 在 sender disabled 且有事件時會用 exit 2 表示待送；安裝副本加 `SuccessExitStatus=2`，讓 systemd 表示 poll 已完成，同時原 JSON／outbox 的 notificationPending 繼續保留。這不是通知成功。sender 隔離改用 `TemporaryFileSystem=/run:ro`，因此 host 稍後建立 socket 也不會穿入這個獨立 `/run`，不依賴缺路徑時會被忽略的 optional InaccessiblePaths。每輪 ExecStartPre 實讀該 service 的 `/proc/self/mountinfo`，必須證明 `/run` 是唯讀 tmpfs 且 sender 路徑不存在，才輸出 `sender-isolated` 並准許 poll；正式驗收要求 journal 真有此輸出。P3 本身不變；未對正式 broker 做稍後建 socket 的故障注入。兩個 timer 與 P4 程式原件不改。
 
 ## 驗證狀態與界線
 
-本機 `python3 -B imap-monitor/test_control.py`：首版 10/10；R1 修正後 17/17 通過，增加傳輸單次讀取、discovery 失敗／無 manager 但有安裝、reader 等待／期限、verify 必經 release 核對、後續操作使用新快照、root owner 拒絕及依賴缺席仍回傳讀回事實。仍涵蓋窗口、SHA 漂移、scope、失敗 exit 保留、回退保留事件與鎖 inode；都是隔離 fixture，不是正式證明。已用核定 tar 重新驗 SHA／逐檔 mode／閉合清單，並對解包副本的三個 entry 執行 Node import，均成功；沒有執行 sender 或 poll。
+本機 `python3 -B imap-monitor/test_control.py`：首版 10/10；R1 修正 17/17；依正式讀回調整 runtime／ACL 後 22/22 通過，增加 kernel ACL bytes／缺席／讀取拒絕、Node 20 拒絕、runtime 指紋與自然更新區別、PID1 invocation 結果不當設定漂移。仍涵蓋窗口、SHA 漂移、scope、失敗 exit 保留、回退保留事件與鎖 inode；都是隔離 fixture，不是正式證明。已用核定 tar 重新驗 SHA／逐檔 mode／閉合清單，並對解包副本的三個 entry 執行 Node import，均成功；沒有執行 sender 或 poll。
 
-開發機另跑五個 unit 的 `systemd-analyze verify`，exit 1，原因是此機沒有 `/usr/bin/node`，三個 service 均回 `Command /usr/bin/node is not executable: No such file or directory`；沒有以開發機 PATH 的 node 冒充候選絕對入口。正式機 `/usr/bin/node` 是否存在及版本由首次唯讀收據列 exitCode／stdout；不存在也會產生讀回 JSON，stage 仍拒絕不合依賴，不自行安裝或改走其他 runtime。
+開發機對舊 `/usr/bin/node` 版 unit 跑 `systemd-analyze verify`，exit 1，原因是此機沒有該絕對入口。其後正式讀回確認系統 Node 20，不符合候選契約，所以三個監看 service 改用既有 IMAP runtime；沒有改動或安裝 runtime，本機 PATH 的 node 也不冒充正式入口。stage 先核實際版本與 root 控制，缺失即停。
 
-專案 `python3 -B scripts/check.py` 在 sandbox 通過全部語法檢查，之後既有 Node workflow test 子程序 exit 1；提權重跑未取得結果而取消，改交 t2d 主機補跑，不能列 PASS。
+專案 `python3 -B scripts/check.py` 在 sandbox 通過全部語法檢查，之後既有 Node workflow test 子程序 exit 1；提權重跑未取得結果而取消。t2d 已在開發主機對 `dcd7eff` 代跑 rc=0、`jcv-ops checks PASS`，worker 讀回 `.tmp/ops17-checks-host.log` 核符，SHA256 `9d874e6d7971ef24d65c9cfac31fc85d6d5898a2c0ddd34c8efe719c20498fb7`。這是 17 案例版本的外層結果；後續 runtime／ACL 調整有本機 22/22，最終 HEAD 全套仍由 t2d 補跑。
+
+## 2026-11-16 首次正式唯讀收據
+
+Assistant t2d 執行固定 inspect，rc=0、SSH exit 0、`READ_ONLY`，metadata 核為 `jcv-dev`／`jcv-dev-joyce-20260605`／`6713727124463636319`。UTC `2026-11-16T08:02:05.747012+00:00`（台北 16:02）。本機收據 `.tmp/ops17-operation-receipts/20261116T080202Z-acb6919c/`，stdout SHA256 `e353f17c3ab290871e3b1426e5e32bcc2ef02537e83b0374bf1a9b6971a0f521`，stderr 空；worker 是讀回收據，不冒稱自行連線。
+
+- 五個 monitor／heartbeat／reader unit 都 `not-found`；專用程式、兩份 state、reader runtime 皆不存在。系統與 chenkuichen user manager discovery exit 0，user installedUnits 為空。此範圍是**目前未安裝監看**，不是已安裝但 disabled；不能由現況倒推所有歷史時刻。
+- `/run/jcv-imap-alert` 也不存在；沒有 broker socket／送出證明。ledger 四個 unit not-found 與 t2d 回報 OPS-11 已回退一致；本案不重裝帳本。
+- 系統 `/usr/bin/node --version` 是 `v20.20.2`。依 OPS-11 既有 runtime 慣例，改用 `/opt/jcv-imap/runtime/bin/node`；版本及 bytes 不猜，會在 stage 前直接讀回、核 root 控制與至少 v22，並保留到後續穩定指紋比較。
+- `getfacl` exit 127、空 stdout 只表示工具缺席，**不是 ACL 檢查通過**。現改以標準庫直接讀 kernel 的 `system.posix_acl_access`／`system.posix_acl_default` bytes，記 presence、長度與 SHA，加上 UID/GID/mode；只把明確 ENODATA 當無此屬性，其餘錯誤都拒絕 stage。舊 getfacl 結果仍保留資訊欄，不另裝套件，也不修改 ACL。
+- publisher 在此收據為 failed、網站 current 是 `20261030-2000-df56be70`。這不是 packet 的資料日，也不是監看已偵測的事件；正式連續 STOP／資料落後仍要等 reader＋真 poll 讀取驗證。
+
+PID1 的 `ExecStart`／`ExecStartPre` 自帶 PID、起訖時間與 exit 結果。設定指紋會先排除這些 invocation 欄位，實際 argv／unit/drop-in bytes 仍核對；所以正常排程不會因新的 PID 被誤判為設定漂移。
 
 ## R1 獨立審查與接續
 
@@ -64,6 +76,6 @@ python3 -B imap-monitor/outer-deploy.py rollback --restore-point /opt/jcv-imap-m
 
 reviewer 親跑：唯讀語法檢查（48 Python／6 shell／5 JavaScript）、`git diff --check`、7 項不寫檔控制案例、上述邏輯反例、核定 tar／manifest／564 個內容檔及三入口 import。worker 的 10/10 與 t2d 環境 PASS 由 reviewer 列為作者資料；完整 repo checks、其餘需暫存檔測試、正式現況、部署、namespace native 與自然 timer 尚未由 reviewer 親跑。不把外層既定尚待步驟列為已完成。
 
-下一步先由 t2d 代跑唯讀與完整 checks，依實況修正必要前置後送最後一輪。第二輪通過前不得 activate。正式輸出保存在本 worktree `.tmp/ops17-operation-receipts/` 及 recipe proof，不提交秘密或完整原始 journal；ready details 接本任務，不另寫跨月交接。
+下一步送最後一輪，要求核對 runtime／kernel ACL 調整及原六項 finding。第二輪通過前不得 activate；stage 也必須在 C09 完成後的安全時段由 t2d 執行，且先補跑最終 HEAD 全套。正式輸出保存在本 worktree `.tmp/ops17-operation-receipts/` 及 recipe proof，不提交秘密或完整原始 journal；ready details 接本任務，不另寫跨月交接。
 
-尚未證明：正式機目前是否有監看、現場事件、實際安裝與自然觸發、真 sender／手機收訊；最後兩項不在本次授權內。外層收據回來後再補實際結果，不預填部署成功。
+尚未證明：IMAP runtime 與 kernel ACL 的新版 native gate、現場連續 STOP／資料日事件、實際安裝與自然觸發、真 sender／手機收訊；最後兩項不在本次授權內。實際結果放 native 收據與 proof，不預填部署成功。

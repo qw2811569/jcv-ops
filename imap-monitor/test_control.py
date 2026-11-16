@@ -5,6 +5,8 @@ from pathlib import Path
 # The fixed remote readback is named inspect.py; keep stdlib inspect importable.
 sys.path = [p for p in sys.path if Path(p).resolve() != Path(__file__).resolve().parent]
 from datetime import datetime, timezone
+import copy
+import errno
 import hashlib
 import importlib.util
 import json
@@ -31,14 +33,15 @@ inspection = module('inspect')
 
 class WindowTests(unittest.TestCase):
     def test_safe_window(self):
-        control.window(datetime.fromisoformat('2026-11-16T16:20:00+08:00'))
-        control.window(datetime.fromisoformat('2026-11-16T16:16:00+08:00'), reserve_seconds=480)
+        control.window(datetime.fromisoformat('2026-11-16T14:20:00+08:00'))
+        control.window(datetime.fromisoformat('2026-11-16T17:16:00+08:00'), reserve_seconds=480)
         with self.assertRaises(control.WindowWait):
-            control.window(datetime.fromisoformat('2026-11-16T16:26:59+08:00'), reserve_seconds=480)
+            control.window(datetime.fromisoformat('2026-11-16T17:26:59+08:00'), reserve_seconds=480)
 
     def test_known_and_effective_triggers_stop(self):
         for text in ['2026-11-16T15:10:00+08:00', '2026-11-16T17:07:00+08:00',
                      '2026-11-16T17:37:00+08:00', '2026-11-16T16:35:00+08:00',
+                     '2026-11-16T16:20:00+08:00', '2026-11-16T16:47:00+08:00',
                      '2026-11-16T18:23:00+08:00']:
             with self.subTest(text=text), self.assertRaises(control.WindowWait):
                 control.window(datetime.fromisoformat(text))
@@ -71,9 +74,50 @@ class PackageTests(unittest.TestCase):
 
 
 class ControllerTests(unittest.TestCase):
+    def test_exec_config_fingerprint_ignores_pid1_invocation_results(self):
+        first = '{ path=/fixed/node ; argv[]=/fixed/node scripts/entry.mjs ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }'
+        later = first.replace('[n/a]', '[Mon 2026-11-16 08:00:00 UTC]').replace('pid=0', 'pid=123').replace('code=(null)', 'code=exited').replace('status=0/0', 'status=1/FAILURE')
+        self.assertEqual(inspection.exec_fingerprint(first), inspection.exec_fingerprint(later))
+        self.assertNotEqual(inspection.exec_fingerprint(first), inspection.exec_fingerprint(later.replace('scripts/entry.mjs', 'scripts/foreign.mjs')))
+
     def test_missing_readback_dependency_is_a_fact_not_a_crash(self):
         with patch.object(inspection.subprocess, 'run', side_effect=FileNotFoundError()):
             self.assertEqual(inspection.command(['/usr/bin/node', '--version']), (127, ''))
+
+    def test_kernel_acl_readback_preserves_actual_bytes_without_getfacl(self):
+        directory = SimpleNamespace(st_mode=0o40700, st_uid=998, st_gid=998)
+        with patch.object(Path, 'lstat', return_value=directory), patch.object(inspection.os, 'getxattr', return_value=b'kernel ACL bytes'):
+            result = inspection.producer_acl()
+        self.assertEqual(result['exitCode'], 0)
+        self.assertEqual(result['paths']['/var/lib/jcv-imap']['xattrs']['system.posix_acl_access']['sha256'],
+                         hashlib.sha256(b'kernel ACL bytes').hexdigest())
+        with patch.object(Path, 'lstat', return_value=directory), patch.object(inspection.os, 'getxattr', side_effect=OSError(errno.ENODATA, 'absent')):
+            result = inspection.producer_acl()
+        self.assertEqual(result['exitCode'], 0)
+        self.assertFalse(result['paths']['/var/lib/jcv-imap']['xattrs']['system.posix_acl_access']['present'])
+
+    def test_kernel_acl_read_error_stops(self):
+        directory = SimpleNamespace(st_mode=0o40700, st_uid=998, st_gid=998)
+        with patch.object(Path, 'lstat', return_value=directory), patch.object(inspection.os, 'getxattr', side_effect=PermissionError(errno.EPERM, 'denied')):
+            self.assertEqual(inspection.producer_acl()['exitCode'], 1)
+
+    def test_stage_rejects_node20_without_falling_back(self):
+        snapshot = {'producerAcl': {'exitCode': 0, 'method': 'linux-posix-acl-xattr/v1'},
+                    'monitorRuntime': {'entry': '/opt/jcv-imap/runtime/bin/node', 'trusted': True, 'version': [0, 'v20.20.2\n']}}
+        with patch.multiple(control, create=True, INSPECT={'inspect': lambda: snapshot},
+                            no_previous_install=lambda snap: None), self.assertRaisesRegex(RuntimeError, 'node_version'):
+            control.stage(Path('/unused-fixture'), b'')
+
+    def test_protected_keeps_runtime_acl_and_normal_site_updates_distinct(self):
+        baseline = {'units': {}, 'paths': {p: {'sha': 'before'} for p in control.PROTECTED_PATHS},
+                    'producerAcl': {'kernelSha': 'ACL'}, 'monitorRuntime': {'sha': 'node'}, 'runtime': {}}
+        after = copy.deepcopy(baseline)
+        after['paths']['/srv/jcv-imap/site/status.json']['sha'] = 'natural watchdog update'
+        with patch.object(control, 'INSPECT', {'PRODUCER_UNITS': []}, create=True):
+            self.assertNotEqual(control.protected(baseline), control.protected(after))
+            self.assertEqual(control.protected(baseline, stable=True), control.protected(after, stable=True))
+            after['monitorRuntime']['sha'] = 'foreign runtime'
+            self.assertNotEqual(control.protected(baseline, stable=True), control.protected(after, stable=True))
 
     def test_failing_command_remains_failure(self):
         class Failed:
@@ -128,7 +172,8 @@ class ControllerTests(unittest.TestCase):
             self.assertNotIn('--deployment-approved', raw)
             if name.endswith('.service'):
                 self.assertIn('WorkingDirectory=/opt/jcv-imap-monitor/current', raw)
-                self.assertIn('ExecStart=/usr/bin/node scripts/imap/', raw)
+                self.assertIn('ExecStart=/opt/jcv-imap/runtime/bin/node scripts/imap/', raw)
+                self.assertNotIn('/usr/bin/node', raw)
             if 'monitor' in name and name.endswith('.service'):
                 self.assertIn('TemporaryFileSystem=/run:ro', raw)
                 self.assertIn('ExecStartPre=/usr/bin/test ! -e /run/jcv-imap-alert', raw)

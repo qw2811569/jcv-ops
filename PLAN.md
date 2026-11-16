@@ -91,7 +91,9 @@ files: [imap-monitor/**, docs/ops17-monitor.md, scripts/check.py]
 - [x] 第一輪審查並修正已確認的六項 major，隔離控制測試通過 {#imap-monitor-r1}
   by: codex
   tech: R1 審查 301fbfe；修正後仍需最後一輪，不宣稱 fresh-eyes 通過。
-- [ ] Assistant t2d 讀回正式現況並補跑專案完整 checks {#imap-monitor-readback}
+- [x] Assistant t2d 讀回正式現況並補跑專案完整 checks {#imap-monitor-readback}
+  by: codex
+  tech: 16:02 五個監看unit not-found；系統Node20/getfacl缺席，改既有IMAP runtime與kernel ACL gate。本次外層完整checks在dcd7eff通過，最終HEAD另驗。
 - [ ] 最後審查後由 Assistant 啟用，驗真 poll／heartbeat／事件及 sender disabled {#imap-monitor-native}
 - [ ] recipe proof、手機桌面預覽與 Herdr ready {#imap-monitor-proof}
 
