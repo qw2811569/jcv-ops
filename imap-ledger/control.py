@@ -5,7 +5,7 @@ No FinMind call, npm, build, payload rebuild or site write. The actual daily
 service is a production execution, not a destructive failure-injection test.
 """
 import argparse
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 import fcntl
 import grp
 import hashlib
@@ -22,10 +22,15 @@ from zoneinfo import ZoneInfo
 
 ROOT = Path('/opt/jcv-imap')
 DATA = Path('/var/lib/jcv-imap')
+DEPLOYMENT_DATE = None
+MUTATION_STARTED = False
+GUARD_WRITERS = None
+GUARD_TIMERS = None
+GUARD_TIMERS_REQUIRED = True
 SITE = Path('/srv/jcv-imap/site')
-OLD = '7ac2b61667b36be241ae4e14e2e7503c12a8d74a496e106fbc8cb236a5365291'
-NEW = '51baaa55fb782ca3d5e53fbef35a671fe6fa9c1e26a0794a7c39a8ac38255bb0'
-MANIFEST = 'b3e8838425542c544a6f36751aa37ef8f57d7d5feb295c4c876b28c0f61df677'
+OLD = '52d0d66271f1abc453d31593c5f7df2980ac385cbb72f0ae5eea116c9c9f0ec7'
+NEW = '07ae0af658019b68c1a71082d4f614be99e1356bc520128795545ace2e00d5d1'
+MANIFEST = 'd95c8432cb0380ad955f0ae3b3753a7d94099db25cb9dda4adb1ee05821f0917'
 FILES = {
  '/etc/jcv-imap-ledger.conf': ('ledger.conf', 0o600),
  '/etc/systemd/system/jcv-imap.service.d/40-ops11-ledger.conf': ('publisher.conf', 0o644),
@@ -61,6 +66,8 @@ def sha(data):
 
 
 def run(*args):
+    if args and args[0] == 'systemctl' and len(args) > 1 and args[1] in {'start', 'stop', 'enable', 'disable', 'daemon-reload', 'reset-failed'}:
+        mark_mutation()
     try:
         return subprocess.run(args, capture_output=True, text=True, timeout=180, check=True).stdout
     except subprocess.CalledProcessError as error:
@@ -77,6 +84,7 @@ def show(unit, field):
 
 
 def atomic(path, data, mode):
+    mark_mutation()
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
     fd, name = tempfile.mkstemp(prefix='.ops11-', dir=path.parent)
     with os.fdopen(fd, 'wb') as stream:
@@ -93,6 +101,8 @@ def switch(target):
     if not target_path.is_absolute():
         target_path = ROOT / target_path
     require(target_path.parent == ROOT / 'releases' and target_path.is_dir() and not target_path.is_symlink(), 'program_pointer')
+    assert_guard_state()
+    mark_mutation()
     temporary = ROOT / ('.ops11-current-' + str(os.getpid()))
     temporary.symlink_to(target)
     os.replace(temporary, ROOT / 'current')
@@ -107,10 +117,24 @@ def counter_state():
             for name in ['finmind-calls.json', 'finmind-quota.json']}
 
 
+def configure_deployment_date(value):
+    global DEPLOYMENT_DATE
+    require(isinstance(value, str) and re.fullmatch(r'\d{4}-\d{2}-\d{2}', value), 'deployment_date_required')
+    try:
+        DEPLOYMENT_DATE = date.fromisoformat(value)
+    except ValueError:
+        raise RuntimeError('deployment_date_invalid') from None
+
+
 def window_now():
+    require(DEPLOYMENT_DATE is not None, 'deployment_date_required')
     now = datetime.now(ZoneInfo('Asia/Taipei'))
-    if now >= datetime(2026, 11, 16, 15, 0, tzinfo=ZoneInfo('Asia/Taipei')):
+    if now.date() < DEPLOYMENT_DATE:
+        raise WindowWait('deployment_not_started')
+    if now.date() != DEPLOYMENT_DATE or now.hour >= 15:
         raise WindowWait('window_expired')
+    if now.weekday() == 5 and (9, 50) <= (now.hour, now.minute) < (10, 35):
+        raise WindowWait('saturday_publisher_window')
     if now.minute in {4, 5, 6, 34, 35, 36}:
         raise WindowWait('watchdog_window')
     return now
@@ -196,7 +220,60 @@ def new_export_batch(requested_at, invocation):
     return max(candidates, key=lambda item: item[0])[1]
 
 
-def guard(point, allow_writer_marker=False):
+
+def mark_mutation():
+    global MUTATION_STARTED
+    MUTATION_STARTED = True
+
+
+def writer_snapshot():
+    values = {}
+    for unit in ['jcv-imap.service', 'jcv-imap-watchdog.service']:
+        row = {field: show(unit, field) for field in ['LoadState', 'MainPID', 'ControlPID', 'InvocationID']}
+        require(row['LoadState'] == 'loaded' and row['MainPID'] != '' and row['ControlPID'] != '',
+                'writer_state_unknown')
+        if row['MainPID'] != '0' or row['ControlPID'] != '0':
+            raise WindowWait('writer_running')
+        values[unit] = row
+    return values
+
+
+def timer_snapshot():
+    return {unit: {field: show(unit, field) for field in
+                  ['LoadState', 'ActiveState', 'UnitFileState', 'NextElapseUSecRealtime']}
+            for unit in ['jcv-imap.timer', 'jcv-imap-watchdog.timer']}
+
+
+def timer_gap(values, *, required=True):
+    for row in values.values():
+        require(row.get('LoadState') == 'loaded', 'timer_state_unknown')
+        if required:
+            require(row.get('ActiveState') == 'active' and row.get('UnitFileState') == 'enabled',
+                    'timer_state_changed')
+        if row.get('ActiveState') == 'inactive':
+            continue
+        require(row.get('ActiveState') == 'active', 'timer_state_unknown')
+        try:
+            next_at = datetime.strptime(row['NextElapseUSecRealtime'], '%a %Y-%m-%d %H:%M:%S UTC').replace(tzinfo=ZoneInfo('UTC'))
+        except (KeyError, ValueError):
+            raise RuntimeError('timer_next_unknown') from None
+        if (next_at - datetime.now(ZoneInfo('UTC'))).total_seconds() < 180:
+            raise WindowWait('timer_too_close')
+
+
+def assert_guard_state():
+    # CLI always sets these while holding both locks; direct offline unit calls do not.
+    if GUARD_WRITERS is None:
+        return
+    require(writer_snapshot() == GUARD_WRITERS, 'writer_changed_during_ledger_operation')
+    timers = timer_snapshot()
+    timer_gap(timers, required=GUARD_TIMERS_REQUIRED)
+    require({name: (row['ActiveState'], row['UnitFileState']) for name, row in timers.items()}
+            == {name: (row['ActiveState'], row['UnitFileState']) for name, row in GUARD_TIMERS.items()},
+            'timer_state_changed')
+
+
+def guard(point, allow_writer_marker=False, action='activate'):
     require(os.geteuid() == 0, 'root_required')
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     for suffix, expected in [('instance/name', 'jcv-dev'), ('project/project-id', 'jcv-dev-joyce-20260605'),
@@ -207,16 +284,29 @@ def guard(point, allow_writer_marker=False):
     point = point.resolve(strict=True)
     require(point.parent == ROOT / 'backups' and point.name.startswith('ops11-') and point.stat().st_uid == 0
             and stat.S_IMODE(point.stat().st_mode) == 0o700, 'restore_point')
+    global GUARD_WRITERS, GUARD_TIMERS, GUARD_TIMERS_REQUIRED
     fds = []
-    for path in [ROOT / '.deployment.lock', DATA / 'state/run.lock']:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-        fds.append(fd)
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    for unit in ['jcv-imap.service', 'jcv-imap-watchdog.service']:
-        require(show(unit, 'MainPID') in {'0', ''} and show(unit, 'ControlPID') in {'0', ''}, 'writer_active')
-    if not allow_writer_marker:
-        require(not ((DATA / 'prediction-ledger/.writer').exists() or (DATA / 'prediction-ledger/.writer').is_symlink()), 'ledger_writer_exists_do_not_remove')
-    return point, fds
+    try:
+        for path in [ROOT / '.deployment.lock', DATA / 'state/run.lock']:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            fds.append(fd)
+            require(stat.S_ISREG(os.fstat(fd).st_mode), 'lock_not_regular')
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise WindowWait('writer_lock_busy') from None
+        GUARD_WRITERS = writer_snapshot()
+        GUARD_TIMERS = timer_snapshot()
+        GUARD_TIMERS_REQUIRED = action != 'rollback'
+        timer_gap(GUARD_TIMERS, required=GUARD_TIMERS_REQUIRED)
+        if not allow_writer_marker:
+            require(not ((DATA / 'prediction-ledger/.writer').exists() or (DATA / 'prediction-ledger/.writer').is_symlink()),
+                    'ledger_writer_exists_do_not_remove')
+        return point, fds
+    except BaseException:
+        for fd in reversed(fds):
+            os.close(fd)
+        raise
 
 
 def readback():
@@ -264,6 +354,10 @@ def assert_units(units, timers_enabled=False):
         inaccessible = {path.lstrip('-') for path in values.get('InaccessiblePaths', '').split()}
         require({'/etc/jcv-imap.env', '/etc/nginx'} <= inaccessible,
                 'merged_unit_mismatch:' + unit + ':InaccessiblePaths')
+    ledger = units['jcv-imap-ledger.service']
+    require(ledger.get('TimeoutStartUSec') == '30min', 'ledger_timeout_not_bounded')
+    require(re.search(r'exec node [\"\']?lecture/新手投資講座/industry-map/ledger/daily\.mjs(?:[\"\']|\s)',
+                      ledger.get('ExecStart', '')), 'ledger_cli_not_relative')
     publisher = units['jcv-imap.service']
     require(publisher.get('environmentDefaults', {}).get('IMAP_LEDGER_ROOT') == str(DATA / 'prediction-ledger'),
             'publisher_ledger_default_missing')
@@ -292,6 +386,7 @@ def activate(point):
     require(account.pw_uid == 998 and account.pw_gid == 998, 'runtime_identity_changed')
     staged = json.loads((point / 'staged.json').read_bytes())
     require(staged['candidate'] == NEW, 'staged_candidate')
+    require(staged.get('deploymentDate') == DEPLOYMENT_DATE.isoformat(), 'staged_deployment_date_mismatch')
     require(sha((ROOT / 'bin/imap-admin').read_bytes()) == staged['helperSha256']
             and sha((ROOT / 'approved-bundles.json').read_bytes()) == staged['approvedSha256'], 'root_control_drift')
     candidate = ROOT / 'releases' / NEW
@@ -307,14 +402,24 @@ def activate(point):
             if row['path'] == str(ROOT / 'bin/run-production.sh')), 'wrapper_drift')
     directories = [DATA / 'prediction-ledger', DATA / 'runs/ledger-failures', DATA / 'ledger-exports']
     for directory in directories:
-        require(not directory.exists() and not directory.is_symlink(), 'new_data_path_already_exists')
-    (point / 'activation-intent.json').write_text(json.dumps({'newPaths': list(FILES), 'siteBefore': before_site}, indent=2) + '\n')
+        if directory.exists() or directory.is_symlink():
+            meta = directory.lstat()
+            require(stat.S_ISDIR(meta.st_mode) and meta.st_uid == 998 and meta.st_gid == 998
+                    and stat.S_IMODE(meta.st_mode) == 0o700, 'existing_data_directory_mismatch')
+    import uuid
+    acceptance = 'daily-attempt-' + DEPLOYMENT_DATE.isoformat() + '-' + uuid.uuid4().hex + '.json'
+    require(not (point / acceptance).exists() and not (point / acceptance).is_symlink(), 'acceptance_path_exists')
+    assert_guard_state()
+    mark_mutation()
+    (point / 'activation-intent.json').write_text(json.dumps({'newPaths': list(FILES), 'siteBefore': before_site,
+        'deploymentDate': DEPLOYMENT_DATE.isoformat(), 'acceptanceFile': acceptance}, indent=2) + '\n')
     (point / 'activation-intent.json').chmod(0o600)
     # New runtime data directories are kept on withdrawal, even if a run fails.
     for directory in directories:
-        directory.mkdir(mode=0o700)
-        os.chown(directory, 998, 998)
-    permissions = data_permissions()
+        if not directory.exists():
+            directory.mkdir(mode=0o700)
+            os.chown(directory, 998, 998)
+    permissions = data_permissions(include_children=True)
     for name, (asset, mode) in FILES.items():
         atomic(Path(name), ASSETS[asset].encode(), mode)
     verify = run('systemd-analyze', 'verify', '/etc/systemd/system/jcv-imap-ledger.service',
@@ -332,7 +437,7 @@ def activate(point):
     assert_units(units, timers_enabled=True)
     return {'status': 'INSTALLED_ACCEPTANCE_PENDING', 'at': now.isoformat(), 'program': str(candidate),
             'unitVerifyStdout': verify, 'calendar': calendar, 'site': before_site, 'units': units,
-            'dataPermissions': permissions,
+            'dataPermissions': permissions, 'deploymentDate': DEPLOYMENT_DATE.isoformat(), 'acceptanceFile': acceptance,
             'note': 'No publisher start; no site, quota or market-data write by this controller'}
 
 
@@ -358,10 +463,18 @@ def daily(point):
     assert_units(readback(), timers_enabled=True)
     marker = DATA / 'prediction-ledger/.writer'
     if marker.exists() or marker.is_symlink():
-        require(service_busy(service_state('jcv-imap-ledger.service')), 'stale_ledger_writer_no_takeover')
+        busy = service_busy(service_state('jcv-imap-ledger.service'))
+        require(busy or not (marker.exists() or marker.is_symlink()), 'stale_ledger_writer_no_takeover')
     # Each invocation advances or observes one persistent acceptance attempt.
     # A slow native job is pending, never a client timeout reported as failure.
-    request = point / 'daily-attempt.json'
+    intent_path = point / 'activation-intent.json'
+    require(not intent_path.is_symlink() and intent_path.stat().st_uid == 0
+            and stat.S_IMODE(intent_path.stat().st_mode) == 0o600, 'activation_intent_metadata')
+    intent = json.loads(intent_path.read_bytes())
+    require(intent.get('deploymentDate') == DEPLOYMENT_DATE.isoformat(), 'acceptance_deployment_date_mismatch')
+    filename = intent.get('acceptanceFile', '')
+    require(re.fullmatch(r'daily-attempt(?:-[0-9A-Za-z_-]+)?\.json', filename), 'acceptance_request_path')
+    request = point / filename
     if request.exists():
         require(not request.is_symlink() and request.stat().st_uid == 0
                 and stat.S_IMODE(request.stat().st_mode) == 0o600, 'acceptance_request_metadata')
@@ -535,12 +648,17 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('action', choices=['activate', 'daily', 'rollback'])
     parser.add_argument('--restore-point', type=Path, required=True)
+    parser.add_argument('--deployment-date')
     args = parser.parse_args()
     if args.action in {'activate', 'daily'}:
+        configure_deployment_date(args.deployment_date)
         window_now()  # A watchdog PID during its window is a wait, not withdrawal.
-    point, fds = guard(args.restore_point, allow_writer_marker=args.action in {'rollback', 'daily'})
+    point, fds = guard(args.restore_point, allow_writer_marker=args.action in {'rollback', 'daily'}, action=args.action)
     try:
         result = {'activate': activate, 'daily': daily, 'rollback': rollback}[args.action](point)
+        assert_guard_state()
+        mark_mutation()
+        result['mutationStarted'] = MUTATION_STARTED
         stamp = datetime.now(ZoneInfo('Asia/Taipei')).strftime('%Y%m%dT%H%M%S%f%z')
         path = point / (args.action + '-' + stamp + '.json')
         path.write_text(json.dumps(result, ensure_ascii=False, indent=2) + '\n')
@@ -552,21 +670,24 @@ def main():
 
 
 def cli():
+    global MUTATION_STARTED, GUARD_WRITERS, GUARD_TIMERS
+    MUTATION_STARTED = False
+    GUARD_WRITERS = GUARD_TIMERS = None
     try:
         main()
-    except WindowWait as error:
-        print(json.dumps({'status': 'WAIT_WINDOW', 'reasonCode': str(error),
-                          'retryable': str(error) == 'watchdog_window', 'withdrawalRequired': False}))
-        return 75
-    except NativeCommandError as error:
-        print(json.dumps({'status': 'STOP_NEEDS_WITHDRAWAL_RECEIPT',
-                          'reasonCode': 'native_command_failed', 'command': error.command,
-                          'commandExitCode': error.exit_code, 'stderrSha256': error.stderr_sha256}))
-        return 2
     except Exception as error:
-        print(json.dumps({'status': 'STOP_NEEDS_WITHDRAWAL_RECEIPT',
-                          'reasonCode': str(error) if isinstance(error, RuntimeError) else type(error).__name__}))
-        return 2
+        changed = MUTATION_STARTED
+        waiting = isinstance(error, WindowWait) and not changed
+        result = {'status': 'WAIT_WINDOW' if waiting else ('STOP_NEEDS_WITHDRAWAL_RECEIPT' if changed else 'STOP_NO_CHANGE'),
+                  'reasonCode': str(error) if isinstance(error, RuntimeError) else type(error).__name__,
+                  'mutationStarted': changed, 'withdrawalRequired': changed}
+        if waiting:
+            result['retryable'] = str(error) in {'watchdog_window', 'saturday_publisher_window', 'timer_too_close', 'writer_lock_busy', 'writer_running'}
+        if isinstance(error, NativeCommandError):
+            result.update(reasonCode='native_command_failed', command=error.command,
+                          commandExitCode=error.exit_code, stderrSha256=error.stderr_sha256)
+        print(json.dumps(result))
+        return 75 if waiting else 2
     return 0
 
 

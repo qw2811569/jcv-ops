@@ -4,7 +4,7 @@
 
 ## 現況與核准
 
-11/16 12:17 已回復舊核准包 7ac2b616，四個帳本 units 已撤回，事件與回復點保留；帳本尚未啟用，首日報告未產生。本人 13:1x 已核准 C09 限定包先上、帳本改用新主線重建後上，兩者由 Assistant 直接執行；監看已交另一OPS任務，不放進OPS-11。
+11/16 12:17撤回舊帳本；16:48已切換C09包52d0d662，17:05 watchdog自然執行讀回成功。四個帳本units仍未重新安裝，事件與回復點保留；首日報告未產生，18:30為G-CAL-01；20:00已讀G-DATA-03／full及三份財報indices，依P4規則C09通過、停在C11；Assistant已准恢復帳本明早部署準備。本人 13:1x 已核准 C09 限定包先上、帳本改用新主線重建後上，兩者由 Assistant 直接執行；監看已交另一OPS任務，不放進OPS-11。
 
 舊候選 51baaa55 與來源 4330349 全面停止重部署用途。它的 tar 沒有 pipeline/market-lineage.mjs，不能蓋掉 C09。舊套用工具已設 blockedReason，不會把舊草稿套進工作樹。現存控制來源只保留舊環境修復的歷史用途，不能照舊 stage／activate。
 
@@ -56,7 +56,7 @@ C09使用獨立outer-c09.py／c09_control.py固定tar／manifest／原包pins；
 
 test_cli.py 備好兩項真 Node 測試：合併後 unit 命令從 current 工作目錄產生前日報告；JC-58 後 current 絕對入口也須產生報告。核檔名 SHA、0600、日期及 externalCalls=0。新版 stdout 可能多一個 sha256 欄位，需與持久事件 hash 核對，不誤把 stdout 與事件 bytes 要求完全相同。
 
-目前純 Python 新參數、QA 綁定負件與 unit 設定共 11 項通過，既有回退相關 33 項通過。unit drop-in 已在開發工作樹改成相對入口與 30min；正式機仍是回退後無帳本 unit 的狀態。Node 兩項因包與 QA 尚未提供，尚未跑。這不是正式沙箱或主流程成功證明。收到包後另驗回退冪等、移除 units 後讀回、保留資料重用、新 acceptance 記錄及日期邊界；不刪既存 release／tar／事件來讓測試通過。
+目前新控制的純Python檢查86項通過，包括真兩包stage續作、回退、傳輸收據與QA綁定負件。unit drop-in 已在開發工作樹改成相對入口與 30min；正式機是C09上線、無帳本unit的狀態。最終包與QA已到齊，Node兩項等新凍結checks外層回傳。這不是正式沙箱或主流程成功證明。收到包後另驗回退冪等、移除 units 後讀回、保留資料重用、新 acceptance 記錄及日期邊界；不刪既存 release／tar／事件來讓測試通過。
 
 ## watchdog 唯讀診斷
 
@@ -97,3 +97,27 @@ C09最終包52d0d662已核四項差集。帳本最終包也已到：07ae0af65801
 | U5 驗收 | test_cli.py、test_control.py、scripts/check.py、部署收據 | 真 Node 入口、原生報告／du／權限／counter／自然 timer；STOP 與成功分清，不用 mock 當正式證明 |
 
 本機 checks 由 Assistant 執行 .tmp/ops11-check-redeployment-plan.py（含 python3 -B scripts/check.py），它只驗目前維運計畫與 unit，尚非新封包驗收。新包與正式讀回完成後，秘密掃描、最終提交，依 Assistant 指定新一輪以 4c6744b..最終 HEAD 獨立審查並登錄；之後一份 recipe proof 含手機／桌面實看，再交 ready。沒有新增核准關卡，也不在這個計畫自行 merge。
+
+## 11/16 18:20：帳本控制凍結待檢查／審查
+
+[重新部署操作單](2026-11-17-imap-ledger-redeployment.md)使用控制SHA b047d858a56bfde0822d723b7472c98eda5a6e85afb5124000659f6024e10b4d，二十來源與1394個runtime／65個QA fixture綁定。舊控制fd09870a、50e50697及51ba候選控制均不得正式使用。新版已套本任務工作樹，沒有正式執行；外層完整checks和獨立review未完成。建議11/17 09:07起，但先核C09自然主流程，並在C09後保存新point；rollback固定C09，不用C09安裝前point。
+
+## 18:52讀回後：正式帳本暫緩
+
+不可變attempt eb46f703-30d7-4c36-8f15-064c7e76bb4b為G-CAL-01／full，stopDetail缺席，FinMind記數0，該窗無三類財報indices。P4指出官方收盤/profile可能回空，不能據此認定C09已過。撤回11/17 09:07的先前建議；不執行backup／stage／activate／daily新動作，等C09穩定及Assistant重新排日期。20:00、22:40按自然排程唯讀觀察，不手動重建、不修資料、不動監看服務。完整凍結開發checks可獨立進行，不能當成正式放行。
+
+## 19:05補讀與後續觀察
+
+18:30 raw新增兩檔，分別official_close_twse／official_profile_twse，合計311,233壓縮bytes；沒有t187ap06財報保存證據。指定Invocation journal19筆、GateError原文0，仍G-CAL-01/full，分類WAIT_OFFICIAL_ENDPOINTS_PER_P4。帳本正式新動作繼續暫緩；Assistant已排20:08與22:48唯讀，exit75每兩分鐘重讀，worker不重複排程。P4判讀已收到，下一步是等兩場自然證據與C09穩定，不重新要求本人核准。
+
+## 20:08通過P4判準後：準備11/17上午
+
+C09自然20:00已到財報階段，C09_PASSED_C11_STOP_PER_P4；Assistant確認可準備帳本重部署。前述18:52/19:05暫緩是歷史停點，最新允許凍結驗收／提交審查與明早新point計畫；尚未執行正式帳本。建議11/17 09:07後，先check/review，再C09後新point，rollback52d0，candidate07ae；每步讀回才接續。22:48自然讀回照Assistant原排程。若明早current不再52d0或其他pins不符即停，不覆蓋P4後續部署。完整checks尚無原件，不能跳過。
+
+## 審查前CI bootstrap修正
+
+新checkout不存在.tmp，首組export14項實測全FileNotFoundError。已在scripts/check.py先建立本checkout.tmp（0700，既有symlink拒絕），同一首組14項再跑全過；不是完整project PASS。二十個部署控制來源、包07ae、QA audit都未改，只有projectChecksSha256更新；新清單9a239bcb640a8d5a40edc30959f20f53000ad69efd092948baf9df0d32f52539取代b047的檢查／部署交接用途。
+
+## 21:29凍結checks通過：提交／審查
+
+最終9a239bcb清單已跑14步全0；原件.tmp/ops11-ledger-final-check-receipts/20261116T132534Z-6bad68a2，summary SHA 1d0382e3ce52fa15afed984bcab36491523b4e117cd4f670b2d6c80ca375b7cb。worker核28輸出、14 step receipts、目前20來源與QA1394＋65和tar閉包。Node101項、project191項、真CLI2與stage續作1皆零失敗／略過。正式ledger未安裝、point未存；先提交、加足一輪Claude review，過了明早09:07後新point。

@@ -73,96 +73,112 @@ console.log(JSON.stringify({status: 'SECRET_POLICY_PARITY_PASS', cases: cases.le
 
 
 def main():
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--control-manifest', type=Path, required=True)
+    parser.add_argument('--expected-control-sha', required=True)
+    args = parser.parse_args()
     task = Path(__file__).resolve().parent.parent
     if os.uname().nodename.split('.')[0] != 'jcv-code-dev':
-        raise RuntimeError('checks require the development VM')
-    directory = task / '.tmp/ops11-check-receipts' / (datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + uuid.uuid4().hex[:8])
+        raise RuntimeError('development_host_required')
+    directory = task / '.tmp/ops11-ledger-final-check-receipts' / (datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + uuid.uuid4().hex[:8])
     directory.mkdir(parents=True, mode=0o700)
-    temporary = directory / 'tmp'
-    temporary.mkdir(mode=0o700)
-    environment = {**os.environ, 'PYTHONDONTWRITEBYTECODE': '1', 'TMPDIR': str(temporary),
-                   'IMAP_FINMIND_ENV_FILE': str(temporary / 'no-credential.env')}
-    qa = task / '.tmp/ops11-release-4330349/qa/lecture/新手投資講座/industry-map/ledger'
-    archive = task / '.tmp/ops11-release-4330349/program.tar'
-    expected = '51baaa55fb782ca3d5e53fbef35a671fe6fa9c1e26a0794a7c39a8ac38255bb0'
-    if hashlib.sha256(archive.read_bytes()).hexdigest() != expected:
-        raise RuntimeError('candidate archive changed')
-    # Bind every QA runtime/dependency byte to the candidate manifest. Fixtures are additional.
-    payload = task / '.tmp/ops11-release-4330349/payload'
-    manifest_raw = (payload / 'bundle-manifest.json').read_bytes()
-    if hashlib.sha256(manifest_raw).hexdigest() != 'b3e8838425542c544a6f36751aa37ef8f57d7d5feb295c4c876b28c0f61df677':
-        raise RuntimeError('candidate manifest changed')
+    temporary = directory / 'tmp'; temporary.mkdir(mode=0o700)
+    spec = importlib.util.spec_from_file_location('ledger_checked_transport', task / 'imap-ledger/outer-operate.py')
+    client = importlib.util.module_from_spec(spec); spec.loader.exec_module(client)
+    checked_sources = client.sources(args.control_manifest, args.expected_control_sha)
+    control = json.loads(args.control_manifest.read_bytes())
+    checks_script = task / 'scripts/check.py'
+    if hashlib.sha256(checks_script.read_bytes()).hexdigest() != control['projectChecksSha256']:
+        raise RuntimeError('project_checks_drift')
+    work = task / '.tmp/ops11-ledger-final-3b0a86d'
+    qa = work / 'qa'
+    archive = Path('/home/chenkuichen/.local/share/jcv-imap-candidates-20261116/final-3b0a86d/mainline-ledger/code.tar')
+    sha = lambda raw: hashlib.sha256(raw).hexdigest()
+    if sha(archive.read_bytes()) != client.CANDIDATE:
+        raise RuntimeError('final_archive_drift')
+    manifest_raw = (qa / 'bundle-manifest.json').read_bytes()
+    if sha(manifest_raw) != 'd95c8432cb0380ad955f0ae3b3753a7d94099db25cb9dda4adb1ee05821f0917':
+        raise RuntimeError('final_manifest_drift')
     manifest = json.loads(manifest_raw)
-    for row in manifest['files']:
-        source = payload / row['path']
-        tested = qa.parents[3] / row['path']
-        if hashlib.sha256(source.read_bytes()).hexdigest() != row['sha256'] or hashlib.sha256(tested.read_bytes()).hexdigest() != row['sha256']:
-            raise RuntimeError('QA/runtime bytes drift')
-    control_raw = (task / '.tmp/ops11-control-manifest.json').read_bytes()
-    for row in json.loads(control_raw)['files']:
-        path = task / row['path']
-        if path.is_symlink() or not path.resolve().is_relative_to(task / 'imap-ledger') or hashlib.sha256(path.read_bytes()).hexdigest() != row['sha256']:
-            raise RuntimeError('control source/manifest drift')
-    unit_directory = directory / 'units'
-    unit_directory.mkdir(mode=0o700)
+    source = '3b0a86db66401162299c3823e4683941f4f2048e'
+    if manifest['sourceCommit'] != source or len(manifest['files']) != 1394:
+        raise RuntimeError('final_source_or_file_count')
+    audit_raw = (work / 'archive-audit.json').read_bytes()
+    if sha(audit_raw) != control['qaAuditSha256']:
+        raise RuntimeError('qa_audit_drift')
+    audit = json.loads(audit_raw)
+    def verify_qa():
+        wanted = {'bundle-manifest.json'} | {row['path'] for row in manifest['files']} | {row['path'] for row in audit['qaAdditionalFiles']}
+        files = {str(path.relative_to(qa)) for path in qa.rglob('*') if path.is_file() and not path.is_symlink()}
+        if files != wanted:
+            raise RuntimeError('qa_file_closure_drift')
+        links = {str(path.relative_to(qa)): os.readlink(path) for path in qa.rglob('*') if path.is_symlink()}
+        if links != {'node_modules/.bin/playwright':'../playwright/cli.js', 'node_modules/.bin/playwright-core':'../playwright-core/cli.js'}:
+            raise RuntimeError('qa_link_closure_drift')
+        for row in manifest['files'] + audit['qaAdditionalFiles']:
+            path = qa / row['path']
+            raw = path.read_bytes()
+            if path.is_symlink() or not path.resolve().is_relative_to(qa) or sha(raw) != row['sha256']:
+                raise RuntimeError('qa_runtime_or_fixture_drift')
+        if (qa / 'bundle-manifest.json').read_bytes() != manifest_raw:
+            raise RuntimeError('qa_manifest_changed')
+    verify_qa()
+    environment = {**os.environ, 'PYTHONDONTWRITEBYTECODE': '1', 'TMPDIR': str(temporary),
+                   'IMAP_FINMIND_ENV_FILE': str(temporary / 'no-credential.env'),
+                   'OPS11_QA_ROOT': str(qa), 'OPS11_SOURCE_COMMIT': source}
+    unit_directory = directory / 'units'; unit_directory.mkdir(mode=0o700)
     unit_paths = []
-    for source, name in [('ledger.service', 'jcv-imap-ledger.service'), ('ledger.timer', 'jcv-imap-ledger.timer'),
-                         ('export.service', 'jcv-imap-ledger-export.service'), ('export.timer', 'jcv-imap-ledger-export.timer')]:
-        target = unit_directory / name
-        target.write_bytes((task / 'imap-ledger/assets' / source).read_bytes())
-        unit_paths.append(str(target))
+    for original, name in [('ledger.service','jcv-imap-ledger.service'), ('ledger.timer','jcv-imap-ledger.timer'),
+                           ('export.service','jcv-imap-ledger-export.service'), ('export.timer','jcv-imap-ledger-export.timer')]:
+        path = unit_directory / name; path.write_bytes(checked_sources['assets/' + original]); unit_paths.append(str(path))
     dropin = unit_directory / 'jcv-imap-ledger.service.d/20-ops11.conf'
-    dropin.parent.mkdir()
-    dropin.write_bytes((task / 'imap-ledger/assets/ledger-hardening.conf').read_bytes())
-    try:
-        subprocess.run(['/home/chenkuichen/.local/bin/herdr-task', 'status', 'OPS-11', '--folder',
-                        '/home/chenkuichen/app/jcv-ops', '審查修正已完成，執行離線驗收',
-                        '--done', '55', '--left', '11h'], timeout=10, check=True, capture_output=True)
-    except (subprocess.SubprocessError, OSError):
-        print('Herdr status update unavailable; check receipts are still retained', flush=True)
-    commands = [
-        ('node-version', ['node', '--version']),
-        ('unit-files', ['systemd-analyze', 'verify', *unit_paths]),
-        ('secret-policy', ['node', str(prepare_policy_check(task, directory))]),
-        ('ledger', ['node', '--test', '--test-isolation=none', *[str(qa / name) for name in
-                    ['ledger.test.mjs', 'activation.test.mjs', 'projection.test.mjs']]]),
-        ('ops-project', [sys.executable, '-B', 'scripts/check.py']),
-    ]
-    rows = []
+    dropin.parent.mkdir(); dropin.write_bytes(checked_sources['assets/ledger-hardening.conf'])
+    area = qa / 'lecture/新手投資講座/industry-map'
+    commands = [('node-version',['node','--version']),
+                ('unit-files',['systemd-analyze','verify',*unit_paths]),
+                ('ledger-calendar',['systemd-analyze','calendar','*-*-* 00:05:00 Asia/Taipei']),
+                ('export-calendar',['systemd-analyze','calendar','*-*-* 00:15:00 Asia/Taipei']),
+                ('secret-policy',['node',str(prepare_policy_check(task,directory))]),
+                ('actual-unit-and-absolute-cli',[sys.executable,'-B','imap-ledger/test_cli.py','UnitCliBoundary']),
+                ('actual-stage-resume',[sys.executable,'-B','imap-ledger/test_stage.py','ActualStageBoundary']),
+                ('is-main-module',['node','--test',str(area/'lib/is-main-module.test.mjs')]),
+                ('c09-original-fixtures',['node','--test','--test-isolation=none',str(area/'pipeline/gdata03-prod.test.mjs')])]
+    commands += [(name[:-9],['node','--test','--test-isolation=none',str(area/'ledger'/name)]) for name in
+                 ['ledger.test.mjs','activation.test.mjs','projection.test.mjs','intake.test.mjs']]
+    commands += [('ops-project',[sys.executable,'-B','scripts/check.py'])]
+    rows = []; status = 'CHECK_COMMANDS_EXIT_ZERO_NEEDS_REPORT_READBACK'
     for name, argv in commands:
-        started = datetime.now(timezone.utc).isoformat()
-        tick = time.monotonic()
+        started = datetime.now(timezone.utc).isoformat(); tick = time.monotonic()
         try:
-            result = subprocess.run(argv, cwd=task, env=environment, capture_output=True, timeout=240)
-            code, stdout, stderr = result.returncode, result.stdout, result.stderr
+            result = subprocess.run(argv,cwd=task,env=environment,capture_output=True,timeout=240)
+            code, stdout, stderr = result.returncode,result.stdout,result.stderr
         except subprocess.TimeoutExpired as error:
-            code, stdout, stderr = 124, error.stdout or b'', error.stderr or b''
+            code,stdout,stderr = 124,error.stdout or b'',error.stderr or b''
         except OSError:
-            code, stdout, stderr = 127, b'', b'command_unavailable'
-        write_new(directory / (name + '-stdout.txt'), stdout)
-        write_new(directory / (name + '-stderr.txt'), stderr)
-        row = {'name': name, 'argv': argv, 'cwd': str(task), 'startedAt': started,
-               'elapsedSeconds': round(time.monotonic() - tick, 3), 'exitCode': code,
-               'stdoutSha256': hashlib.sha256(stdout).hexdigest(), 'stderrSha256': hashlib.sha256(stderr).hexdigest()}
-        rows.append(row)
-        write_new(directory / (name + '-receipt.json'), (json.dumps(row, indent=2) + '\n').encode())
+            code,stdout,stderr = 127,b'',b'command_unavailable'
         if name == 'node-version' and code == 0:
             try:
-                if int(stdout.decode().strip().lstrip('v').split('.')[0]) < 22:
-                    code = 2
-            except ValueError:
-                code = 2
-        if code != 0:
-            print(json.dumps({'status': 'STOP_CHECK_FAILED', 'step': name, 'exitCode': code,
-                              'directory': str(directory), 'commands': rows}, ensure_ascii=False, indent=2))
-            raise SystemExit(code)
-    result = {'status': 'CHECK_COMMANDS_EXIT_ZERO_NEEDS_REPORT_READBACK', 'directory': str(directory),
-              'candidateSha256': expected, 'commands': rows, 'productionChanged': False,
-              'controlManifestSha256': hashlib.sha256(control_raw).hexdigest(),
-              'credentialPath': str(temporary / 'no-credential.env')}
-    write_new(directory / 'summary.json', (json.dumps(result, ensure_ascii=False, indent=2) + '\n').encode())
-    print(json.dumps(result, ensure_ascii=False, indent=2))
+                if int(stdout.decode().strip().lstrip('v').split('.')[0]) < 22: code = 2
+            except ValueError: code = 2
+        for suffix, raw in [('stdout.txt',stdout),('stderr.txt',stderr)]: write_new(directory/(name+'-'+suffix),raw)
+        row = {'name':name,'argv':argv,'cwd':str(task),'startedAt':started,'elapsedSeconds':round(time.monotonic()-tick,3),
+               'exitCode':code,'stdoutSha256':sha(stdout),'stderrSha256':sha(stderr)}
+        rows.append(row); write_new(directory/(name+'-receipt.json'),(json.dumps(row,indent=2)+'\n').encode())
+        if code:
+            status = 'STOP_CHECK_FAILED'; break
+    verify_qa()
+    if sha(checks_script.read_bytes()) != control['projectChecksSha256']:
+        raise RuntimeError('project_checks_changed_during_tests')
+    if checked_sources != client.sources(args.control_manifest,args.expected_control_sha):
+        raise RuntimeError('control_sources_changed_during_checks')
+    result = {'status':status,'directory':str(directory),'candidateSha256':client.CANDIDATE,
+              'manifestSha256':sha(manifest_raw),'sourceCommit':source,'controlManifestSha256':args.expected_control_sha,
+              'qaAuditSha256':sha(audit_raw),'qaRuntimeFiles':1394,'qaAdditionalFiles':len(audit['qaAdditionalFiles']),
+              'commands':rows,'productionChanged':False,'nativeAcceptance':False}
+    write_new(directory/'summary.json',(json.dumps(result,ensure_ascii=False,indent=2)+'\n').encode())
+    print(json.dumps(result,ensure_ascii=False)); return 0 if status == 'CHECK_COMMANDS_EXIT_ZERO_NEEDS_REPORT_READBACK' else 2
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())

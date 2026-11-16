@@ -24,6 +24,37 @@ DEPLOY_FILES = dict(control.FILES)
 
 
 class WindowBoundary(unittest.TestCase):
+    def setUp(self):
+        for module in [control, stage]:
+            context = patch.object(module, 'DEPLOYMENT_DATE', datetime(2026, 11, 16).date())
+            context.start()
+            self.addCleanup(context.stop)
+
+    def test_configured_day_cannot_run_early_or_after_its_cutoff(self):
+        for module in [control, stage]:
+            module.configure_deployment_date('2026-11-17')
+            for day, hour, minute, reason in [(16, 9, 7, 'deployment_not_started'), (17, 15, 0, 'window_expired'), (18, 9, 7, 'window_expired')]:
+                class Clock(datetime):
+                    @classmethod
+                    def now(cls, tz=None):
+                        return cls(2026, 11, day, hour, minute, tzinfo=tz)
+                with self.subTest(module=module.__name__, day=day), patch.object(module, 'datetime', Clock):
+                    with self.assertRaisesRegex(module.WindowWait, reason):
+                        module.window_now()
+            class OpenClock(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return cls(2026, 11, 17, 9, 7, tzinfo=tz)
+            with patch.object(module, 'datetime', OpenClock):
+                self.assertEqual(module.window_now().day, 17)
+
+    def test_missing_or_invalid_deployment_date_is_rejected(self):
+        for module in [control, stage]:
+            for value in [None, '', '20261117', '2026-02-30']:
+                with self.subTest(module=module.__name__, value=value):
+                    with self.assertRaisesRegex(RuntimeError, 'deployment_date_'):
+                        module.configure_deployment_date(value)
+
     def test_readback_does_not_query_properties_of_removed_units(self):
         def show(unit, field):
             absent = unit.startswith('jcv-imap-ledger')
@@ -55,7 +86,7 @@ class WindowBoundary(unittest.TestCase):
 
     def test_window_is_checked_before_guard_can_report_watchdog_busy(self):
         output = io.StringIO()
-        with patch('sys.argv', ['ops11.py', 'daily', '--restore-point', '/synthetic']), \
+        with patch('sys.argv', ['ops11.py', 'daily', '--restore-point', '/synthetic', '--deployment-date', '2026-11-16']), \
              patch.object(control, 'window_now', side_effect=control.WindowWait('watchdog_window')), \
              patch.object(control, 'guard') as guard, contextlib.redirect_stdout(output):
             self.assertEqual(control.cli(), 75)
@@ -70,13 +101,13 @@ class WindowBoundary(unittest.TestCase):
                     with patch.object(module, 'main', side_effect=module.WindowWait(reason)), contextlib.redirect_stdout(output):
                         self.assertEqual(module.cli(), 75)
                     self.assertEqual(json.loads(output.getvalue()), {'status': 'WAIT_WINDOW',
-                        'reasonCode': reason, 'retryable': reason == 'watchdog_window', 'withdrawalRequired': False})
+                        'reasonCode': reason, 'retryable': reason == 'watchdog_window', 'withdrawalRequired': False, 'mutationStarted': False})
 
-    def test_real_failure_keeps_stop_and_exit_two(self):
+    def test_preflight_failure_has_no_withdrawal_and_exit_two(self):
         output = io.StringIO()
         with patch.object(control, 'main', side_effect=RuntimeError('synthetic_failure')), contextlib.redirect_stdout(output):
             self.assertEqual(control.cli(), 2)
-        self.assertEqual(json.loads(output.getvalue())['status'], 'STOP_NEEDS_WITHDRAWAL_RECEIPT')
+        self.assertEqual(json.loads(output.getvalue())['status'], 'STOP_NO_CHANGE')
 
     def test_both_operations_use_dedicated_window_exception(self):
         for module in [control, stage]:
@@ -88,6 +119,115 @@ class WindowBoundary(unittest.TestCase):
                 with self.subTest(module=module.__name__, hour=hour, minute=minute), patch.object(module, 'datetime', Clock):
                     with self.assertRaisesRegex(module.WindowWait, reason):
                         module.window_now()
+
+
+class GuardBoundary(unittest.TestCase):
+    def test_preflight_and_mutating_failures_are_distinct_in_both_entrypoints(self):
+        for module in [control, stage]:
+            for changed in [False, True]:
+                def fail():
+                    if changed:
+                        module.mark_mutation()
+                    raise RuntimeError('synthetic_failure')
+                output = io.StringIO()
+                with self.subTest(module=module.__name__, changed=changed), patch.object(module, 'main', fail), contextlib.redirect_stdout(output):
+                    self.assertEqual(module.cli(), 2)
+                result = json.loads(output.getvalue())
+                self.assertEqual(result['mutationStarted'], changed)
+                self.assertEqual(result['withdrawalRequired'], changed)
+                self.assertEqual(result['status'], 'STOP_NEEDS_WITHDRAWAL_RECEIPT' if changed else 'STOP_NO_CHANGE')
+
+    def test_elapsed_window_after_mutation_requires_withdrawal(self):
+        for module in [control, stage]:
+            def fail():
+                module.mark_mutation()
+                raise module.WindowWait('timer_too_close')
+            output = io.StringIO()
+            with patch.object(module, 'main', fail), contextlib.redirect_stdout(output):
+                self.assertEqual(module.cli(), 2)
+            self.assertTrue(json.loads(output.getvalue())['withdrawalRequired'])
+
+    def test_unknown_writer_pid_and_unloaded_service_are_rejected(self):
+        for module in [control, stage]:
+            for field, value in [('LoadState', 'not-found'), ('MainPID', ''), ('ControlPID', '')]:
+                def show(unit, name):
+                    return value if name == field else {'LoadState':'loaded','MainPID':'0','ControlPID':'0','InvocationID':'abc'}[name]
+                with self.subTest(module=module.__name__, field=field), patch.object(module, 'show', show):
+                    with self.assertRaisesRegex(RuntimeError, 'writer_state_unknown'):
+                        module.writer_snapshot()
+
+    def test_running_writer_waits_without_forcing_it_to_stop(self):
+        for module in [control, stage]:
+            def show(unit, name):
+                return {'LoadState':'loaded','MainPID':'123','ControlPID':'0','InvocationID':'abc'}[name]
+            with patch.object(module, 'show', show):
+                with self.assertRaisesRegex(module.WindowWait, 'writer_running'):
+                    module.writer_snapshot()
+
+    def test_timer_gap_is_required_even_for_rollback_with_an_active_timer(self):
+        for module in [control, stage]:
+            now = datetime.now(module.ZoneInfo('UTC'))
+            row={'LoadState':'loaded','ActiveState':'active','UnitFileState':'enabled',
+                 'NextElapseUSecRealtime':(now+timedelta(seconds=60)).strftime('%a %Y-%m-%d %H:%M:%S UTC')}
+            with self.assertRaisesRegex(module.WindowWait,'timer_too_close'):
+                module.timer_gap({'timer':row},required=False)
+            row['NextElapseUSecRealtime']=''
+            with self.assertRaisesRegex(RuntimeError,'timer_next_unknown'):
+                module.timer_gap({'timer':row},required=False)
+            row.update(ActiveState='inactive',UnitFileState='disabled')
+            module.timer_gap({'timer':row},required=False)
+            with self.assertRaisesRegex(RuntimeError,'timer_state_changed'):
+                module.timer_gap({'timer':row})
+
+    def test_same_pid_with_a_new_invocation_is_rejected(self):
+        for module in [control, stage]:
+            before={'publisher':{'MainPID':'0','ControlPID':'0','InvocationID':'a'}}
+            after={'publisher':{'MainPID':'0','ControlPID':'0','InvocationID':'b'}}
+            with patch.object(module,'GUARD_WRITERS',before), patch.object(module,'writer_snapshot',return_value=after):
+                with self.assertRaisesRegex(RuntimeError,'writer_changed_during_ledger_operation'):
+                    module.assert_guard_state()
+
+    def test_guard_failure_closes_existing_lock_fds_without_removing_them(self):
+        for module in [control,stage]:
+            with tempfile.TemporaryDirectory(dir=HERE.parent/'.tmp') as temp:
+                root=Path(temp);data=root/'data';point=root/'backups/ops11-synthetic'
+                point.mkdir(parents=True);point.chmod(0o700);(data/'state').mkdir(parents=True)
+                paths=[root/'.deployment.lock',data/'state/run.lock']
+                for path in paths:path.touch()
+                opened=[];original_open=os.open;original_stat=Path.stat
+                def opened_file(path,*args,**kwargs):
+                    fd=original_open(path,*args,**kwargs)
+                    if path in paths:opened.append(fd)
+                    return fd
+                def stat_point(path,*args,**kwargs):
+                    meta=original_stat(path,*args,**kwargs)
+                    return SimpleNamespace(st_uid=0,st_mode=meta.st_mode) if path==point else meta
+                replies=[SimpleNamespace(read=lambda value=value:value.encode()) for value in
+                         ['jcv-dev','jcv-dev-joyce-20260605','6713727124463636319']]
+                with patch.object(module,'ROOT',root),patch.object(module,'DATA',data), \
+                     patch.object(module.os,'geteuid',return_value=0),patch.object(Path,'stat',stat_point), \
+                     patch.object(module.os,'open',opened_file),patch.object(module.urllib.request,'build_opener') as opener, \
+                     patch.object(module,'writer_snapshot',side_effect=RuntimeError('writer_state_unknown')):
+                    opener.return_value.open.side_effect=replies
+                    with self.assertRaisesRegex(RuntimeError,'writer_state_unknown'):
+                        if module is control:module.guard(point)
+                        else:
+                            with patch('sys.argv',['ops11.py','--restore-point',str(point),'--deployment-date','2026-11-17']),patch.object(stage,'window_now'):
+                                stage.main()
+                self.assertEqual(len(opened),2)
+                for fd in opened:
+                    with self.assertRaises(OSError):os.fstat(fd)
+                for path in paths:self.assertTrue(path.is_file())
+
+    def test_saturday_publisher_slot_is_wait(self):
+        class Clock(datetime):
+            @classmethod
+            def now(cls,tz=None):
+                return cls(2026,11,21,10,7,tzinfo=tz)
+        for module in [control,stage]:
+            with patch.object(module,'DEPLOYMENT_DATE',datetime(2026,11,21).date()), patch.object(module,'datetime',Clock):
+                with self.assertRaisesRegex(module.WindowWait,'saturday_publisher_window'):
+                    module.window_now()
 
 
 class FixedDatetime(datetime):
@@ -181,12 +321,13 @@ class LifecycleBoundary(unittest.TestCase):
             'programCurrent': str(self.old), 'files': rows}))
         self.addCleanup(patch.stopall)
         for name, value in [('ROOT', self.root), ('DATA', self.data), ('SITE', self.site),
+                            ('DEPLOYMENT_DATE', datetime(2026, 11, 16).date()),
                             ('FILES', self.files), ('ASSETS', self.assets), ('MANIFEST', control.sha(new_raw))]:
             patch.object(control, name, value, create=True).start()
         patch.object(control, 'show', lambda unit, field: 'not-found' if field == 'LoadState' else '0').start()
         patch.object(control, 'run', lambda *args: '').start()
         patch.object(control.os, 'chown', lambda *args: None).start()
-        self.root_owned = {self.config, self.point / 'daily-attempt.json'}
+        self.root_owned = {self.config, self.point / 'daily-attempt.json', self.point / 'activation-intent.json'}
         original_stat = Path.stat
         original_lstat = Path.lstat
         def owned(meta, path):
@@ -224,6 +365,17 @@ class LifecycleBoundary(unittest.TestCase):
         self.assertEqual(result['status'], 'WITHDRAWN_EVENTS_RETAINED')
         self.assertEqual((self.root / 'current').resolve(), self.old)
 
+    def test_rollback_cli_does_not_require_deployment_date(self):
+        output = io.StringIO()
+        with patch.object(control, 'DEPLOYMENT_DATE', None), \
+             patch('sys.argv', ['ops11.py', 'rollback', '--restore-point', str(self.point)]), \
+             patch.object(control, 'guard', return_value=(self.point, [])), \
+             patch.object(control, 'window_now', side_effect=AssertionError('rollback must not check deployment window')), \
+             contextlib.redirect_stdout(output):
+            self.assertEqual(control.cli(), 0)
+        self.assertEqual(json.loads(output.getvalue())['status'], 'WITHDRAWN_EVENTS_RETAINED')
+        self.assertEqual((self.root / 'current').resolve(), self.old)
+
     def test_foreign_wrapper_is_preserved_with_all_other_controls(self):
         wrapper = self.root / 'bin/run-production.sh'
         wrapper.write_bytes(b'# concurrent wrapper change\n')
@@ -238,7 +390,7 @@ class LifecycleBoundary(unittest.TestCase):
         (self.root / 'current').symlink_to(self.old)
         (self.root / 'bin/run-production.sh').write_bytes(self.originals[str(self.root / 'bin/run-production.sh')])
         self.config.unlink()
-        (self.point / 'staged.json').write_text(json.dumps({'candidate': control.NEW,
+        (self.point / 'staged.json').write_text(json.dumps({'candidate': control.NEW, 'deploymentDate': '2026-11-16',
             'helperSha256': control.sha((self.root / 'bin/imap-admin').read_bytes()),
             'approvedSha256': control.sha((self.root / 'approved-bundles.json').read_bytes())}))
         receipt_path = self.point / 'receipt.json'
@@ -252,14 +404,14 @@ class LifecycleBoundary(unittest.TestCase):
         class FixedDatetime(datetime):
             @classmethod
             def now(cls, tz=None):
-                return cls(2026, 11, 15, 23, 20, tzinfo=tz)
+                return cls(2026, 11, 16, 2, 20, tzinfo=tz)
         with patch.object(control, 'datetime', FixedDatetime), patch.object(control.pwd, 'getpwnam', return_value=SimpleNamespace(pw_uid=998, pw_gid=998)):
-            with self.assertRaisesRegex(RuntimeError, 'new_data_path_already_exists'):
+            with self.assertRaisesRegex(RuntimeError, 'existing_data_directory_mismatch'):
                 control.activate(self.point)
         self.assertFalse((self.data / 'prediction-ledger').exists())
         self.assertFalse((self.point / 'activation-intent.json').exists())
 
-    def test_activation_success_keeps_verified_install_order(self):
+    def _assert_activation_success(self):
         self.prepare_activation()
         self.files.clear()
         self.assets.clear()
@@ -294,8 +446,29 @@ class LifecycleBoundary(unittest.TestCase):
                  trace.index(('systemctl', 'enable', '--now', 'jcv-imap-ledger.timer', 'jcv-imap-ledger-export.timer')),
                  trace.index(('assert', True))]
         self.assertEqual(order, sorted(order))
-        self.assertEqual([row['mode'] for row in result['dataPermissions']], ['0700'] * 3)
+        roots = {str(self.data / name) for name in ['prediction-ledger', 'runs/ledger-failures', 'ledger-exports']}
+        self.assertEqual([row['mode'] for row in result['dataPermissions'] if row['path'] in roots], ['0700'] * 3)
         self.assertFalse(any(item[:2] == ('systemctl', 'start') for item in trace))
+        self.assertRegex(result['acceptanceFile'], r'^daily-attempt-2026-11-16-[a-f0-9]{32}\.json$')
+        return result
+
+    def test_activation_success_keeps_verified_install_order(self):
+        self._assert_activation_success()
+
+    def test_activation_reuses_owned_data_without_changing_events_or_old_attempt(self):
+        for name in ['prediction-ledger', 'runs/ledger-failures', 'ledger-exports']:
+            (self.data / name).mkdir(mode=0o700)
+        event = self.data / 'prediction-ledger/preserved.json'
+        event.write_bytes(b'{"synthetic":"preserved"}\n')
+        event.chmod(0o600)
+        old = self.point / 'daily-attempt.json'
+        old.write_bytes(b'{"phase":"ledger","synthetic":true}\n')
+        old.chmod(0o600)
+        result = self._assert_activation_success()
+        self.assertEqual(event.read_bytes(), b'{"synthetic":"preserved"}\n')
+        self.assertEqual(old.read_bytes(), b'{"phase":"ledger","synthetic":true}\n')
+        self.assertNotEqual(result['acceptanceFile'], old.name)
+
 
     def test_own_jobs_stop_before_foreign_control_drift_is_reported(self):
         calls = []
@@ -352,6 +525,9 @@ class LifecycleBoundary(unittest.TestCase):
         self.assertFalse(any(args[:2] == ('systemctl', 'reset-failed') for args in calls))
 
     def prepare_daily(self):
+        intent = self.point / 'activation-intent.json'
+        intent.write_text(json.dumps({'deploymentDate': '2026-11-16', 'acceptanceFile': 'daily-attempt.json'}))
+        intent.chmod(0o600)
         patch.object(control, 'datetime', FixedDatetime).start()
         (self.data / 'state').mkdir()
         for name in ['finmind-calls.json', 'finmind-quota.json']:
@@ -558,6 +734,22 @@ class LifecycleBoundary(unittest.TestCase):
                 with self.assertRaises((OSError, RuntimeError)):
                     control.daily(self.point)
 
+    def test_new_activation_attempt_does_not_reuse_old_complete_acceptance(self):
+        self.prepare_daily()
+        old = self.point / 'daily-attempt.json'
+        raw = b'{"schema":"imap.ops11-acceptance/v2","phase":"complete","result":{"status":"old"}}\n'
+        old.write_bytes(raw)
+        old.chmod(0o600)
+        new = self.point / 'daily-attempt-new-window.json'
+        self.root_owned.add(new)
+        intent = self.point / 'activation-intent.json'
+        intent.write_text(json.dumps({'deploymentDate': '2026-11-16', 'acceptanceFile': new.name}))
+        result = control.daily(self.point)
+        self.assertEqual(result['status'], 'NATIVE_SERVICE_PENDING')
+        self.assertTrue(new.exists())
+        self.assertEqual(old.read_bytes(), raw)
+        self.assertEqual(len(self.calls), 1)
+
     def test_export_resets_start_limit_before_dispatch(self):
         self.prepare_daily()
         self.export_phase(requested=False)
@@ -596,6 +788,21 @@ class LifecycleBoundary(unittest.TestCase):
             control.daily(self.point)
         self.assertTrue(marker.is_dir())
 
+    def test_timer_writer_finishing_during_readback_is_not_a_stale_lock(self):
+        self.prepare_daily()
+        marker = self.data / 'prediction-ledger/.writer'
+        marker.mkdir()
+        original = control.service_state
+        def finished(unit):
+            if marker.exists():
+                marker.rmdir()
+            return original(unit)
+        with patch.object(control, 'service_state', finished):
+            result = control.daily(self.point)
+        self.assertEqual(result['status'], 'NATIVE_SERVICE_PENDING')
+        self.assertEqual(len(self.calls), 1)
+        self.assertFalse(marker.exists())
+
     def test_native_failure_is_reported_without_starting_export(self):
         self.prepare_daily()
         control.daily(self.point)
@@ -616,6 +823,8 @@ class MergedUnitBoundary(unittest.TestCase):
                 'PATH': '/opt/jcv-imap/runtime/bin:/usr/bin:/bin' if daily else '/usr/bin:/bin',
                 'ReadWritePaths': (str(control.DATA / 'prediction-ledger') + ' ' + str(control.DATA / 'runs/ledger-failures')) if daily else str(control.DATA / 'ledger-exports'),
                 'InaccessiblePaths': '-/etc/jcv-imap.env -/etc/nginx', 'CPUUsageNSec': '', 'MemoryPeak': ''}
+        units['jcv-imap-ledger.service'].update(TimeoutStartUSec='30min',
+            ExecStart='exec node "lecture/新手投資講座/industry-map/ledger/daily.mjs" --root /synthetic')
         units['jcv-imap-ledger-export.service'].update(StartLimitIntervalUSec='10min', StartLimitBurst='5',
                                                       Restart='on-failure', RestartUSec='1min', MemoryMax='1073741824')
         units['jcv-imap.service'] = {'environmentDefaults': {'IMAP_LEDGER_ROOT': str(control.DATA / 'prediction-ledger')},
@@ -634,6 +843,16 @@ class MergedUnitBoundary(unittest.TestCase):
                 values['jcv-imap-ledger.service'][field] = bad
                 with self.assertRaisesRegex(RuntimeError, 'merged_unit_mismatch'):
                     control.assert_units(values, timers_enabled=True)
+
+    def test_infinite_ledger_timeout_and_absolute_entry_are_rejected(self):
+        values = self.readback()
+        values['jcv-imap-ledger.service']['TimeoutStartUSec'] = 'infinity'
+        with self.assertRaisesRegex(RuntimeError, 'ledger_timeout_not_bounded'):
+            control.assert_units(values)
+        values = self.readback()
+        values['jcv-imap-ledger.service']['ExecStart'] = 'exec node "$IMAP_REPO_ROOT/lecture/新手投資講座/industry-map/ledger/daily.mjs"'
+        with self.assertRaisesRegex(RuntimeError, 'ledger_cli_not_relative'):
+            control.assert_units(values)
 
     def test_unlimited_restarts_and_disabled_timer_are_rejected(self):
         values = self.readback()
