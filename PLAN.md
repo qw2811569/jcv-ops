@@ -95,7 +95,7 @@ files: [imap-monitor/**, docs/ops17-monitor.md, scripts/check.py]
   by: codex
   tech: 16:02 五個監看unit not-found；系統Node20/getfacl缺席，改既有IMAP runtime與kernel ACL gate。本次外層完整checks在dcd7eff通過，最終HEAD另驗。
 - [ ] 最後審查後由 Assistant 啟用，驗真 poll／heartbeat／事件及 sender disabled {#imap-monitor-native}
-  tech: R3 審查 c6bc0a3 發現長盤點可跨安全窗口、monitor UID 未檢查唯一性，已記錄第3/3輪。修正已做並有31/31離線控制測試；等待 Assistant 外層 checks 與新增複審輪，未部署／未 ready。
+  tech: R3 deadline/UID、R4 template show 已修；21d6623 外層 checks PASS。R5 發現 linked template 目標 bytes 未入指紋，已記錄第5/5輪；本輪補目標 SHA、broken link 與 linked drop-in 負測，36/36 離線控制測試通過。新 HEAD 待外層 checks 與新增複審額度，未部署／未 ready。
 - [ ] recipe proof、手機桌面預覽與 Herdr ready {#imap-monitor-proof}
 
 ## decisions

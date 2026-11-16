@@ -183,6 +183,28 @@ def exec_fingerprint(entry):
     return sha(stable.encode())
 
 
+def unit_file_metadata(path, allow_directory=False):
+    """Keep linked configuration bytes in the same protected fingerprint."""
+    check_deadline()
+    path = Path(path)
+    facts = metadata(path)
+    target = facts
+    resolved = path
+    if facts.get('type') == 'symlink':
+        resolved = path.resolve(strict=True)
+        target = metadata(resolved)
+        facts.update({'resolvedPath': str(resolved), 'resolvedMetadata': target})
+    if target.get('exists') and target.get('type') == 'file' and target.get('sha256'):
+        return facts
+    if allow_directory and target.get('exists') and target.get('type') == 'directory':
+        return facts
+    # systemd supports masking a unit or drop-in by linking it to /dev/null.
+    if facts.get('type') == 'symlink' and str(resolved) == '/dev/null' and stat.S_ISCHR(resolved.stat().st_mode):
+        target['masked'] = True
+        return facts
+    raise RuntimeError('unit_configuration_unreadable:' + str(path))
+
+
 def units(names, prefix=None):
     prefix = prefix or ['systemctl']
     result = {}
@@ -202,12 +224,17 @@ def units(names, prefix=None):
                 check_deadline()
                 unit_path = Path(root) / name
                 if unit_path.exists() or unit_path.is_symlink():
-                    files[str(unit_path)] = metadata(unit_path)
+                    files[str(unit_path)] = unit_file_metadata(unit_path)
                 dropins = Path(root) / (name + '.d')
-                if dropins.is_dir() and not dropins.is_symlink():
+                if dropins.exists() or dropins.is_symlink():
+                    directory = unit_file_metadata(dropins, allow_directory=True)
+                    if directory.get('resolvedMetadata', directory).get('type') != 'directory':
+                        raise RuntimeError('template_dropin_directory_type:' + name)
+                    if dropins.is_symlink():
+                        files[str(dropins)] = directory
                     for child in sorted(dropins.iterdir()):
                         check_deadline()
-                        files[str(child)] = metadata(child)
+                        files[str(child)] = unit_file_metadata(child, allow_directory=True)
             if not files:
                 raise RuntimeError('template_unit_files_missing:' + name)
             result[name] = {'LoadState': 'template', 'ActiveState': 'not-applicable',

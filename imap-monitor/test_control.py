@@ -273,12 +273,76 @@ class ControllerTests(unittest.TestCase):
             dropin.write_text('[Service]\nRestart=no\n')
             with patch.object(inspection, 'DEADLINE', None), \
                  patch.object(inspection, 'Path', side_effect=lambda value: Path(root) if str(value) == '/etc/systemd/system' else Path(root) / Path(value).name if str(value).startswith('/etc/systemd/system/') else Path(value)), \
-                 patch.object(inspection, 'metadata', side_effect=lambda path: {'sha256': hashlib.sha256(Path(path).read_bytes()).hexdigest()}), \
                  patch.object(inspection, 'command', side_effect=AssertionError('template must not use systemctl show')):
                 values = inspection.units(['jcv-unit-failure-alert@.service'])['jcv-unit-failure-alert@.service']
             self.assertEqual(values['ActiveState'], 'not-applicable')
             self.assertEqual(values['SubState'], 'template')
             self.assertEqual(len(values['unitFiles']), 2)
+
+    def test_linked_template_target_change_is_protected(self):
+        with tempfile.TemporaryDirectory() as root:
+            system = Path(root) / 'system'
+            system.mkdir()
+            target = Path(root) / 'outside.service'
+            target.write_text('[Service]\nExecStart=/usr/bin/true\n')
+            link = system / 'jcv-unit-failure-alert@.service'
+            link.symlink_to(target)
+            def inventory_path(value):
+                return system if str(value) == '/etc/systemd/system' else Path(value)
+            with patch.object(inspection, 'DEADLINE', None), \
+                 patch.object(inspection, 'Path', side_effect=inventory_path), \
+                 patch.object(inspection, 'command', side_effect=AssertionError('template must not use show')):
+                before = inspection.units([link.name])
+                target.write_text('[Service]\nExecStart=/usr/bin/false\n')
+                after = inspection.units([link.name])
+            def snapshot(units):
+                return {'units': units, 'paths': {p: {} for p in control.PROTECTED_PATHS},
+                        'producerAcl': {}, 'monitorRuntime': {}, 'runtime': {}}
+            with patch.object(control, 'INSPECT', {'PRODUCER_UNITS': []}, create=True):
+                self.assertNotEqual(control.protected(snapshot(before)), control.protected(snapshot(after)))
+
+    def test_broken_template_link_stops_without_querying_systemd(self):
+        with tempfile.TemporaryDirectory() as root:
+            link = Path(root) / 'jcv-unit-failure-alert@.service'
+            link.symlink_to(Path(root) / 'absent.service')
+            def inventory_path(value):
+                return Path(root) if str(value) == '/etc/systemd/system' else Path(value)
+            with patch.object(inspection, 'DEADLINE', None), \
+                 patch.object(inspection, 'Path', side_effect=inventory_path), \
+                 patch.object(inspection, 'command', side_effect=AssertionError('template must not use show')), \
+                 self.assertRaises((OSError, RuntimeError)):
+                inspection.units([link.name])
+
+    def test_linked_template_dropin_target_change_is_detected(self):
+        with tempfile.TemporaryDirectory() as root:
+            system = Path(root) / 'system'
+            system.mkdir()
+            unit = system / 'jcv-unit-failure-alert@.service'
+            unit.write_text('[Service]\nExecStart=/usr/bin/true\n')
+            outside = Path(root) / 'outside-dropins'
+            outside.mkdir()
+            target = Path(root) / 'outside.conf'
+            target.write_text('[Service]\nRestart=no\n')
+            (outside / 'local.conf').symlink_to(target)
+            Path(str(unit) + '.d').symlink_to(outside, target_is_directory=True)
+            def inventory_path(value):
+                return system if str(value) == '/etc/systemd/system' else Path(value)
+            with patch.object(inspection, 'DEADLINE', None), \
+                 patch.object(inspection, 'Path', side_effect=inventory_path), \
+                 patch.object(inspection, 'command', side_effect=AssertionError('template must not use show')):
+                before = inspection.units([unit.name])
+                target.write_text('[Service]\nRestart=always\n')
+                after = inspection.units([unit.name])
+            self.assertNotEqual(before, after)
+
+    def test_masked_template_keeps_dev_null_identity(self):
+        with tempfile.TemporaryDirectory() as root:
+            link = Path(root) / 'jcv-unit-failure-alert@.service'
+            link.symlink_to('/dev/null')
+            with patch.object(inspection, 'DEADLINE', None):
+                facts = inspection.unit_file_metadata(link)
+            self.assertEqual(facts['resolvedPath'], '/dev/null')
+            self.assertTrue(facts['resolvedMetadata']['masked'])
 
     def test_reader_waits_for_socket_and_fails_closed_on_identity(self):
         socket = {'exists': True, 'type': 'socket', 'uid': 0, 'gid': 987, 'mode': '0o660'}

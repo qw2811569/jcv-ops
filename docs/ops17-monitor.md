@@ -98,3 +98,15 @@ reviewer 對 `c6bc0a3358c4f5ca0b54240532a164191fb6aee4` 找到兩項 major，已
 本機控制測試 31/31、Python AST、diff check 通過。Assistant 外層 checks 尚待新 HEAD 收據；brief 最初 review 上限 2，Assistant 已加到 3，主責不能自行開第 4 輪。通過外層 checks 後，請 Assistant 再加一輪，由 fresh-eyes 審 `1480c81`；修後複審通過前不 stage／activate／ready。仍須先完成／退回 C09，並按正式現況重算安全窗口。正式輸出留在 `.tmp/ops17-operation-receipts/` 與同一份 recipe proof，不提交秘密／完整 journal，也不另開跨月交接。
 
 尚未證明：IMAP runtime 與 kernel ACL 的新版 native gate、現場連續 STOP／資料日事件、實際安裝與自然觸發、真 sender／手機收訊；最後兩項不在本次授權內。實際結果放 native 收據與 proof，不預填部署成功。
+
+## R4／R5：template 盤點與 linked configuration
+
+R4 審查 `808e3fc` 發現：正式盤點內的 `jcv-unit-failure-alert@.service` 是沒有 instance 的 template，對它執行 `systemctl show` 會被拒絕，造成 stage fail-fast。`21d6623` 將 abstract template 改為盤點 unit 檔與 drop-in，具名 instance 仍查有效執行狀態；同一個隔離 fixture 對修前回失敗、修後通過。R4 另列 reader 15 秒期限沒有約束兩次內部 show 的 minor；整體 action deadline 仍有效，這項保留、不擴大本輪修正。
+
+Assistant 對 `21d6623` 的完整 repo checks 代跑 exit 0，log `.tmp/ops17-checks-21d6623.log` SHA256 `a990f6d0110ec9e4137abec015b4823c5a4e2438cac8b970048d1e4fae5122a9`。這是修 linked configuration 前的收據，不能代替本輪最終 HEAD 檢查。
+
+R5 只審 `808e3fc..21d6623`，1 major：template 為 symlink 時只記 target 字串，目標檔的 bytes 漂移不會進 `protected()`。兩輪都已透過 Herdr 記錄，報告節錄在 `.tmp/ops17-review-r4.txt`／`ops17-review-r5.txt`。本輪新增解析後目標 metadata／SHA；缺檔、讀取失敗、錯誤型別或解析失敗都停止，`/dev/null` 的標準 mask 則記實際字元裝置身分。linked drop-in 目錄與其 child symlink 也讀回目標，不再略過。
+
+同一組三個隔離檔案反例：目標 ExecStart 變更、broken link、linked drop-in 內容變更，修前 3/3 失敗、修後 3/3 通過；真實輸出 `.tmp/ops17-r5-links-before.log`／`ops17-r5-links-after.log`。完整控制測試 36/36 通過，另含 `/dev/null` mask。這些只在 TemporaryDirectory 操作，不呼叫正式機／systemctl 或通知，不是正式設定漂移的故障注入。
+
+第 5/5 輪已用完，修後 commit 仍需 Assistant 新增複審額度及補跑完整 checks；尚不 stage／activate／ready。正式安全窗口、C09 完成或回退前提與原回復點不變；部署來源 SHA 必須在最終複審後重新核對。
