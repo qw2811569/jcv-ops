@@ -17,4 +17,34 @@
 
 候選：P4 `3b0a86d`，tar SHA256 `f22e38ab7308a11ada603a58f006d8028a2d61992fb11af23e4ee782318e994f`，manifest SHA256 `bde444035e44aad56eeea9c9023ac1788b5a93a0155d492f0478641e88420c87`，564 個內容檔。不在正式機 install/build，不碰 `/opt/jcv-imap/current`。
 
-尚未證明：正式機目前是否有監看、現場事件、實際安裝與自然觸發、真 sender／手機收訊；最後兩項不在本次授權內。
+## 固定入口與回復點
+
+目前入口只接受既定 action 及形如 `/opt/jcv-imap-monitor/backups/ops17-20261116-sender-disabled-v1` 的回復點。它不接受任意主機、SSH options、遠端命令、程式包或秘密路徑。
+
+唯讀：`python3 -B imap-monitor/outer-operate.py inspect --expected-control-sha <inspect manifest SHA>`。這版入口與 `.tmp/ops17-control-manifest.json` 固定供 Assistant 首次讀回；收據寫 `.tmp/ops17-operation-receipts/<UTC>-<nonce>/`，包含 stdout/stderr 指紋與 SSH exit。
+
+部署：先 `python3 -B imap-monitor/build-control.py` 產生 `.tmp/ops17-deploy-control-manifest.json` 及其 SHA；該 SHA 必須綁當輪審查過的 bytes，再交 Assistant 用：
+
+```sh
+python3 -B imap-monitor/outer-deploy.py stage --restore-point /opt/jcv-imap-monitor/backups/ops17-20261116-sender-disabled-v1 --expected-control-sha <reviewed manifest SHA>
+python3 -B imap-monitor/outer-deploy.py activate --restore-point /opt/jcv-imap-monitor/backups/ops17-20261116-sender-disabled-v1 --expected-control-sha <same SHA>
+python3 -B imap-monitor/outer-deploy.py verify --restore-point /opt/jcv-imap-monitor/backups/ops17-20261116-sender-disabled-v1 --expected-control-sha <same SHA>
+python3 -B imap-monitor/outer-deploy.py rollback --restore-point /opt/jcv-imap-monitor/backups/ops17-20261116-sender-disabled-v1 --expected-control-sha <same SHA>
+```
+
+- `stage`：核正式 metadata、現場 unit／user unit／socket／ACL、Node 版本、主流程空閒與窗口；取得既有 deployment/run lock。只接受尚無監看、state、reader runtime 的初裝狀態；其他現況停止，不覆蓋。驗 tar 後只寫獨立監看 release、baseline、stage intent、staged receipt，不安裝主程式或建置。
+- `activate`：再核同一來源、baseline、時段與鎖；建立專用系統帳號／群組，記 UID/GIDs；不變更既有 broker 群組的成員。只裝五個監看 unit、專用 state 與 monitor current。三個 service 均用 WorkingDirectory＋相對 CLI。兩個 monitor service 封住 producer 和 sender socket；無 live flags。先實跑 reader、poll、heartbeat，核 socket identity、state、journal 的 `sender=disabled` 及隔離設定，再 enable 兩個 timer。
+- `verify`：重核 package/unit bytes、隔離、心跳新鮮度、outbox 無 sent/mock-sent/dispatching/unconfirmed、兩個服務真輸出與 timer 下一次觸發；reader-unavailable 不當成功。保存實際 active/event IDs，不清 pending 事件。
+- `rollback`：只接受本次 activation intent；先停用兩個新 timer，當輪未完就停止前進、等待收尾後重跑。核已裝 unit 完全等於本次 bytes，停三個 service、撤回本次 unit／monitor current，恢復原本沒有監看的狀態。保留 release、UID/GIDs、兩份 state、outbox、namespace／IDs、heartbeat、monitor.flock inode 及 system journal。不重啟不認新事件的舊監看；不刪 foreign socket、producer 鎖或資料。stage 失敗僅留候選／收據，不會啟用服務。
+
+所有正式 action 都避開現場 producer timer 的前後八分鐘，並保守避開 watchdog 每小時 :05/:35、平日 15:10/18:30/20:00/22:40，以及 11/16 OPS-11 17:07/17:37；busy、鎖忙或窗口衝突回傳 `WAIT_WINDOW`／75，由 Assistant 等窗口再重跑，不請本人決定。producer／site／wrapper／帳本 unit 指紋、ACL、P3 sender socket metadata 前後不同即 STOP，收據留存，不補修主流程。
+
+兩個原候選 service 在 sender disabled 且有事件時會用 exit 2 表示待送；安裝副本加 `SuccessExitStatus=2`，讓 systemd 表示 poll 已完成，同時原 JSON／outbox 的 notificationPending 繼續保留。這不是通知成功。另把候選 sender 的 ReadOnlyPaths 改為 InaccessiblePaths，從 service 內隔離 socket；P3 本身不變。其他候選 unit bytes 與監看程式原件不動。
+
+## 驗證狀態與界線
+
+本機 `python3 -B imap-monitor/test_control.py`：10/10 通過，涵蓋窗口、SHA 漂移、scope、失敗 exit 保留、回退保留事件與鎖 inode；都是隔離 fixture，不是正式證明。已用核定 tar 重新驗 SHA／逐檔 mode／閉合清單，並對解包副本的三個 entry 執行 Node import，均成功；沒有執行 sender 或 poll。
+
+專案 `python3 -B scripts/check.py` 在 sandbox 通過全部語法檢查，之後既有 Node workflow test 子程序 exit 1；原命令已申請主機重跑，尚無完成結果，不能列 PASS。
+
+尚未證明：正式機目前是否有監看、現場事件、實際安裝與自然觸發、真 sender／手機收訊；最後兩項不在本次授權內。外層收據回來後再補實際結果，不預填部署成功。

@@ -1,0 +1,14 @@
+# CANDIDATE ONLY: no install/enable action authorized by this file.
+# Keep ten-minute polling: 30min attempt bound + <=10min poll + <=180s work <1h.
+[Unit]
+Description=JCV IMAP local monitor every ten minutes (candidate)
+
+[Timer]
+OnCalendar=*-*-* *:00/10:00 Asia/Taipei
+Persistent=true
+AccuracySec=1s
+RandomizedDelaySec=0
+Unit=jcv-imap-monitor.service
+
+[Install]
+WantedBy=timers.target

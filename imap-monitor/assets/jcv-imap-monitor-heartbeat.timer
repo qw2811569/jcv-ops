@@ -1,0 +1,13 @@
+# CANDIDATE ONLY. Does not enable or restart the main monitor.
+[Unit]
+Description=JCV IMAP independent heartbeat check every ten minutes (candidate)
+
+[Timer]
+OnCalendar=*-*-* *:05/10:00 Asia/Taipei
+Persistent=true
+AccuracySec=1s
+RandomizedDelaySec=0
+Unit=jcv-imap-monitor-heartbeat.service
+
+[Install]
+WantedBy=timers.target

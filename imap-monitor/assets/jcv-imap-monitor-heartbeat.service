@@ -1,0 +1,40 @@
+# CANDIDATE ONLY. Independent of the main monitor and reader; sender disabled.
+[Unit]
+Description=JCV IMAP monitor heartbeat observer (candidate)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=jcv-imap-monitor
+Group=jcv-imap-monitor
+SupplementaryGroups=imap-alert-callers
+WorkingDirectory=/opt/jcv-imap-monitor/current
+ExecStart=/usr/bin/node scripts/imap/run-monitor-heartbeat.mjs
+TimeoutStartSec=180
+TimeoutStopSec=15
+KillMode=control-group
+Restart=no
+SuccessExitStatus=2
+UMask=0077
+StateDirectory=jcv-imap-monitor-heartbeat
+StateDirectoryMode=0700
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+InaccessiblePaths=-/var/lib/jcv-imap
+InaccessiblePaths=-/srv/jcv-imap/site
+ReadOnlyPaths=/opt/jcv-imap-monitor
+ReadOnlyPaths=-/var/lib/jcv-imap-monitor
+InaccessiblePaths=-/run/jcv-imap-alert
+ReadWritePaths=/var/lib/jcv-imap-monitor-heartbeat
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+CapabilityBoundingSet=
+RestrictSUIDSGID=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true
+StandardOutput=journal
+StandardError=journal

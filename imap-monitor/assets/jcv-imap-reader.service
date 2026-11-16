@@ -1,0 +1,29 @@
+# New readonly broker: publisher files/ACLs remain unchanged.
+[Unit]
+Description=JCV IMAP fixed command readonly broker
+After=local-fs.target
+[Service]
+Type=simple
+User=root
+Group=jcv-imap-readers
+WorkingDirectory=/opt/jcv-imap-monitor/current
+ExecStart=/usr/bin/node scripts/imap/monitor-reader.mjs
+RuntimeDirectory=jcv-imap-reader
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+UMask=0007
+Restart=no
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadOnlyPaths=/var/lib/jcv-imap /srv/jcv-imap/site /opt/jcv-imap-monitor
+ReadWritePaths=/run/jcv-imap-reader
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+RestrictSUIDSGID=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true

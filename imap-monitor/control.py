@@ -1,0 +1,425 @@
+#!/usr/bin/env python3
+"""Reviewed OPS-17 controller, executed only by the Assistant's fixed transport.
+
+INSPECT, PACKAGE and ASSETS are injected reviewed bytes, never production imports.
+"""
+import argparse
+from datetime import datetime, timedelta, timezone
+import fcntl
+import grp
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+from zoneinfo import ZoneInfo
+
+ROOT = Path('/opt/jcv-imap-monitor')
+PRODUCER = Path('/opt/jcv-imap')
+DATA = Path('/var/lib/jcv-imap')
+STATE = Path('/var/lib/jcv-imap-monitor')
+HEARTBEAT = Path('/var/lib/jcv-imap-monitor-heartbeat')
+UNITS = ['jcv-imap-reader.service', 'jcv-imap-monitor.service', 'jcv-imap-monitor.timer',
+         'jcv-imap-monitor-heartbeat.service', 'jcv-imap-monitor-heartbeat.timer']
+TIMERS = ['jcv-imap-monitor.timer', 'jcv-imap-monitor-heartbeat.timer']
+SERVICES = ['jcv-imap-monitor.service', 'jcv-imap-monitor-heartbeat.service', 'jcv-imap-reader.service']
+SYSTEM = Path('/etc/systemd/system')
+PROTECTED_PATHS = ['/opt/jcv-imap/current', '/opt/jcv-imap/bin/run-production.sh',
+                   '/srv/jcv-imap/site/current', '/srv/jcv-imap/site/status.json',
+                   '/var/lib/jcv-imap', '/srv/jcv-imap/site']
+
+
+class WindowWait(RuntimeError):
+    pass
+
+
+def require(value, reason):
+    if not value:
+        raise RuntimeError(reason)
+
+
+def run(*argv, codes=(0,)):
+    p = subprocess.run(argv, capture_output=True, text=True, timeout=210)
+    require(p.returncode in codes, 'command_failed:' + ':'.join(argv[:3]) + ':' + str(p.returncode))
+    return p.stdout
+
+
+def show(unit, prop):
+    return run('systemctl', 'show', unit, '--value', '--property=' + prop, codes=(0, 1)).strip()
+
+
+def real_directory(path, mode=None, create=False):
+    # Every ancestor must be an actual root-owned directory, never a symlink.
+    for parent in reversed(path.parents):
+        meta = parent.lstat()
+        require(stat.S_ISDIR(meta.st_mode) and meta.st_uid == 0 and not meta.st_mode & 0o022,
+                'unsafe_parent:' + str(parent))
+    if create:
+        path.mkdir(mode=mode or 0o755, exist_ok=True)
+    meta = path.lstat()
+    require(stat.S_ISDIR(meta.st_mode) and meta.st_uid == 0 and not meta.st_mode & 0o022,
+            'unsafe_directory:' + str(path))
+    if mode is not None:
+        require(stat.S_IMODE(meta.st_mode) == mode, 'directory_mode:' + str(path))
+
+
+def atomic(path, data, mode=0o600):
+    real_directory(path.parent)
+    require(not path.is_symlink(), 'file_symlink')
+    fd, temporary = tempfile.mkstemp(prefix='.ops17-', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(temporary, mode)
+        os.chown(temporary, 0, 0)
+        os.replace(temporary, path)
+        parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(parent)
+        finally:
+            os.close(parent)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def save(point, name, value):
+    path = point / name
+    require(not path.exists() and not path.is_symlink(), 'receipt_exists:' + name)
+    atomic(path, (json.dumps(value, ensure_ascii=False, indent=2) + '\n').encode())
+
+
+def load(point, name):
+    path = point / name
+    meta = path.lstat()
+    require(stat.S_ISREG(meta.st_mode) and meta.st_uid == 0 and stat.S_IMODE(meta.st_mode) == 0o600,
+            'receipt_metadata')
+    return json.loads(path.read_bytes())
+
+
+def window(now, next_triggers=()):
+    """Eight minute margin around known and effective producer/OPS-11 triggers."""
+    local = now.astimezone(ZoneInfo('Asia/Taipei'))
+    points = list(next_triggers)
+    for delta in [-1, 0, 1]:
+        hour = local.replace(minute=0, second=0, microsecond=0) + timedelta(hours=delta)
+        points.extend(hour.replace(minute=m) for m in [5, 35])
+    if local.weekday() < 5:
+        points.extend(local.replace(hour=h, minute=m, second=0, microsecond=0)
+                      for h, m in [(15, 10), (18, 30), (20, 0), (22, 40)])
+    if local.date().isoformat() == '2026-11-16':
+        points.extend(local.replace(hour=17, minute=m, second=0, microsecond=0) for m in [7, 37])
+    if any(abs((local - point).total_seconds()) <= 480 for point in points):
+        raise WindowWait('producer_or_ops11_window')
+    return local.isoformat()
+
+
+def operational_guard():
+    INSPECT['identity']()
+    triggers = []
+    for unit in INSPECT['PRODUCER_UNITS']:
+        if unit.endswith('.timer') and show(unit, 'LoadState') == 'loaded':
+            for prop in ['NextElapseUSecRealtime', 'LastTriggerUSec']:
+                text = show(unit, prop)
+                if text and text not in {'n/a', '0'}:
+                    stamp = run('date', '--date=' + text, '+%s').strip()
+                    triggers.append(datetime.fromtimestamp(int(stamp), timezone.utc))
+        if unit.endswith('.service'):
+            if show(unit, 'MainPID') not in {'', '0'} or show(unit, 'ControlPID') not in {'', '0'}:
+                raise WindowWait('producer_service_busy:' + unit)
+    at = window(datetime.now(timezone.utc), triggers)
+    fds = []
+    try:
+        for path in [PRODUCER / '.deployment.lock', DATA / 'state/run.lock']:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+            fds.append(fd)
+            require(stat.S_ISREG(os.fstat(fd).st_mode), 'lock_type')
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return at, fds
+    except BaseException:
+        for fd in fds:
+            os.close(fd)
+        raise
+
+
+def protected(snapshot):
+    config = {}
+    for unit in INSPECT['PRODUCER_UNITS']:
+        values = snapshot['units'][unit]
+        config[unit] = {key: values.get(key) for key in ['LoadState', 'UnitFileState', 'ExecStartSha256',
+                         'WorkingDirectory', 'User', 'Group', 'unitFiles']}
+    return {'units': config, 'paths': {p: snapshot['paths'][p] for p in PROTECTED_PATHS},
+            'producerAcl': snapshot['producerAcl'], 'sender': snapshot['runtime'].get('/run/jcv-imap-alert'),
+            'senderSocket': snapshot['runtime'].get('/run/jcv-imap-alert/sender.sock'),
+            'otherUnits': {u: {key: v.get(key) for key in ['LoadState', 'UnitFileState', 'ExecStartSha256',
+                                                        'User', 'Group', 'unitFiles']}
+                           for u, v in snapshot['units'].items() if u not in UNITS + INSPECT['PRODUCER_UNITS']}}
+
+
+def no_previous_install(snapshot):
+    for unit in UNITS:
+        require(snapshot['units'][unit].get('LoadState') == 'not-found', 'existing_monitor_unit:' + unit)
+        for directory in [SYSTEM, Path('/run/systemd/system'), Path('/usr/lib/systemd/system'), Path('/lib/systemd/system')]:
+            path = directory / unit
+            require(not path.exists() and not path.is_symlink() and not Path(str(path) + '.d').exists(),
+                    'existing_monitor_control:' + str(path))
+    require(not set(UNITS) & set(snapshot.get('user', {}).get('units', {})), 'existing_user_monitor')
+    require(not snapshot['runtime'].get('/run/jcv-imap-reader', {}).get('exists'), 'existing_reader_runtime')
+    require(not (ROOT / 'current').exists() and not (ROOT / 'current').is_symlink(), 'existing_monitor_current')
+    for path in [STATE, HEARTBEAT]:
+        require(not path.exists() and not path.is_symlink(), 'existing_monitor_state')
+
+
+def point_path(text, exists=True):
+    require(re.fullmatch(r'/opt/jcv-imap-monitor/backups/ops17-[A-Za-z0-9_-]+', text), 'restore_point_path')
+    point = Path(text)
+    if exists:
+        real_directory(point, 0o700)
+    return point
+
+
+def stage(point, raw):
+    snapshot = INSPECT['inspect']()
+    require(snapshot['producerAcl']['exitCode'] == 0, 'acl_readback_failed')
+    no_previous_install(snapshot)
+    require(re.fullmatch(r'v(?:2[2-9]|[3-9][0-9])\.\d+\.\d+', snapshot['node'][1].strip()) is not None,
+            'node_version')
+    PACKAGE['verify_archive'](raw)
+    real_directory(ROOT, 0o755, create=True)
+    for directory in [ROOT / 'releases', ROOT / 'backups']:
+        real_directory(directory, 0o755, create=True)
+    require(not point.exists() and not point.is_symlink(), 'restore_point_exists')
+    point.mkdir(mode=0o700)
+    save(point, 'baseline.json', snapshot)
+    save(point, 'stage-intent.json', {'archiveSha256': PACKAGE['TAR_SHA'], 'manifestSha256': PACKAGE['MANIFEST_SHA']})
+    candidate = ROOT / 'releases' / PACKAGE['TAR_SHA']
+    if candidate.exists():
+        PACKAGE['verify_tree'](candidate)
+    else:
+        PACKAGE['unpack'](raw, candidate)
+    save(point, 'staged.json', {'candidate': str(candidate), 'archiveSha256': PACKAGE['TAR_SHA'],
+                               'manifestSha256': PACKAGE['MANIFEST_SHA'],
+                               'assetHashes': {name: PACKAGE['sha'](data.encode()) for name, data in ASSETS.items()}})
+    return {'status': 'STAGED_SENDER_DISABLED', 'restorePoint': str(point), 'candidate': str(candidate),
+            'verification': PACKAGE['verify_tree'](candidate)}
+
+
+def groups_and_user():
+    # Existing supplementary groups may belong to a P3 broker; never alter their membership.
+    for name in ['jcv-imap-monitor', 'jcv-imap-readers', 'imap-alert-callers']:
+        try:
+            existing = grp.getgrnam(name)
+        except KeyError:
+            run('groupadd', '--system', name)
+            existing = grp.getgrnam(name)
+        require(0 < existing.gr_gid < 1000, 'foreign_group:' + name)
+    try:
+        account = pwd.getpwnam('jcv-imap-monitor')
+    except KeyError:
+        run('useradd', '--system', '--gid', 'jcv-imap-monitor', '--no-create-home',
+            '--home-dir', '/nonexistent', '--shell', '/usr/sbin/nologin', 'jcv-imap-monitor')
+        account = pwd.getpwnam('jcv-imap-monitor')
+    require(0 < account.pw_uid < 1000 and account.pw_gid == grp.getgrnam('jcv-imap-monitor').gr_gid
+            and account.pw_dir == '/nonexistent' and account.pw_shell == '/usr/sbin/nologin', 'foreign_monitor_account')
+    require(not any(g.gr_gid != account.pw_gid and ('jcv-imap-monitor' in g.gr_mem)
+                    for g in grp.getgrall()), 'foreign_monitor_membership')
+    return {'uid': account.pw_uid, 'gid': account.pw_gid,
+            'groups': {name: grp.getgrnam(name).gr_gid for name in ['jcv-imap-monitor', 'jcv-imap-readers', 'imap-alert-callers']}}
+
+
+def assert_unit_files():
+    for name in UNITS:
+        path = SYSTEM / name
+        meta = path.lstat()
+        require(stat.S_ISREG(meta.st_mode) and meta.st_uid == 0 and stat.S_IMODE(meta.st_mode) == 0o644
+                and path.read_text() == ASSETS[name], 'installed_unit_drift:' + name)
+        require(not Path(str(path) + '.d').exists(), 'unreviewed_dropin:' + name)
+        values = INSPECT['units']([name])[name]
+        require(values.get('FragmentPath') == str(path) and not values.get('DropInPaths'), 'effective_unit_override:' + name)
+        require(not values['liveFlagsPresent'], 'live_sender_forbidden')
+        if name.endswith('.service'):
+            require(values.get('WorkingDirectory') == str(ROOT / 'current'), 'working_directory')
+            require(values.get('ProtectSystem') == 'strict' and values.get('ProtectHome') == 'yes'
+                    and values.get('NoNewPrivileges') == 'yes', 'sandbox_mismatch')
+            if 'monitor' in name:
+                require('/run/jcv-imap-alert' in values.get('InaccessiblePaths', ''), 'sender_not_isolated')
+                require(values.get('User') == 'jcv-imap-monitor' and values.get('Group') == 'jcv-imap-monitor', 'monitor_identity')
+                expected_state = str(HEARTBEAT if 'heartbeat' in name else STATE)
+                require(values.get('ReadWritePaths') == expected_state, 'monitor_writable_scope')
+                require('/var/lib/jcv-imap' in values.get('InaccessiblePaths', '')
+                        and '/srv/jcv-imap/site' in values.get('InaccessiblePaths', ''), 'producer_not_isolated')
+            else:
+                require(values.get('User') == 'root' and values.get('Group') == 'jcv-imap-readers'
+                        and values.get('ReadWritePaths') == '/run/jcv-imap-reader', 'reader_scope')
+
+
+def state_readback():
+    result = {}
+    for root in [STATE, HEARTBEAT]:
+        outbox = root / 'outbox.json'
+        meta = outbox.lstat()
+        require(stat.S_ISREG(meta.st_mode) and stat.S_IMODE(meta.st_mode) == 0o600, 'outbox_metadata')
+        state = json.loads(outbox.read_bytes())
+        events = [{k: e.get(k) for k in ['id', 'type', 'state', 'attempts', 'firstAttemptId', 'createdAt']}
+                  for e in state['outbox']]
+        require(not any(e['state'] in {'sent', 'mock-sent', 'dispatching', 'unconfirmed'} for e in events), 'unexpected_delivery')
+        result[str(root)] = {'checkedAt': state['checkedAt'], 'active': state['active'], 'events': events,
+                             'outboxSha256': PACKAGE['sha'](outbox.read_bytes()),
+                             'flock': INSPECT['metadata'](root / 'monitor.flock')}
+    path = STATE / 'heartbeat.json'
+    heartbeat = json.loads(path.read_bytes())
+    require(heartbeat['schema'] == 'imap.monitor-heartbeat/v1', 'heartbeat_schema')
+    age = (datetime.now(timezone.utc) - datetime.fromisoformat(heartbeat['checkedAt'].replace('Z', '+00:00'))).total_seconds()
+    require(0 <= age < 600, 'heartbeat_not_fresh')
+    result['heartbeat'] = heartbeat
+    return result
+
+
+def acceptance(before, enabled=False):
+    assert_unit_files()
+    state = state_readback()
+    require('reader-unavailable' not in state[str(STATE)]['active'], 'reader_unavailable')
+    snapshot = INSPECT['inspect']()
+    require(protected(before) == protected(snapshot), 'protected_producer_or_sender_changed')
+    reports = {}
+    for name in SERVICES[:2]:
+        values = snapshot['units'][name]
+        require(values.get('Result') == 'success' and values.get('ExecMainStatus') in {'0', '2'}
+                and values.get('ExecMainStartTimestamp') and values.get('ExecMainExitTimestamp'), 'service_did_not_complete:' + name)
+        output = run('journalctl', '--unit=' + name, '--no-pager', '-o', 'cat', '-n', '12')
+        rows = []
+        for line in output.splitlines():
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if row.get('status') == 'checked':
+                rows.append(row)
+        require(rows and rows[-1].get('sender') == 'disabled', 'disabled_report_missing')
+        reports[name] = rows[-1]
+    if enabled:
+        for name in TIMERS:
+            values = snapshot['units'][name]
+            require(values.get('UnitFileState') == 'enabled' and values.get('ActiveState') == 'active'
+                    and values.get('NextElapseUSecRealtime') not in {None, '', '0', 'n/a'}, 'timer_not_scheduled:' + name)
+    return {'status': 'RUNNING_SENDER_DISABLED' if enabled else 'POLL_CHECKED_SENDER_DISABLED',
+            'at': datetime.now(timezone.utc).isoformat(), 'state': state, 'reports': reports,
+            'units': {name: snapshot['units'][name] for name in UNITS},
+            'producerAndSenderUnchanged': True, 'sender': 'disabled'}
+
+
+def activate(point):
+    staged = load(point, 'staged.json')
+    require(staged['assetHashes'] == {name: PACKAGE['sha'](data.encode()) for name, data in ASSETS.items()}, 'staged_asset_drift')
+    candidate = ROOT / 'releases' / PACKAGE['TAR_SHA']
+    require(staged['candidate'] == str(candidate), 'staged_candidate')
+    PACKAGE['verify_tree'](candidate)
+    before = INSPECT['inspect']()
+    no_previous_install(before)
+    require(protected(before) == protected(load(point, 'baseline.json')), 'baseline_changed_restage')
+    save(point, 'activation-intent.json', {'before': before, 'units': UNITS, 'candidate': str(candidate)})
+    identities = groups_and_user()
+    save(point, 'identities.json', identities)
+    for directory in [STATE, HEARTBEAT]:
+        directory.mkdir(mode=0o700)
+        os.chown(directory, identities['uid'], identities['gid'])
+    for name in UNITS:
+        atomic(SYSTEM / name, ASSETS[name].encode(), 0o644)
+    temporary = ROOT / '.ops17-current'
+    require(not temporary.exists() and not temporary.is_symlink(), 'temporary_pointer_exists')
+    temporary.symlink_to(candidate)
+    os.replace(temporary, ROOT / 'current')
+    run('systemd-analyze', 'verify', *[str(SYSTEM / name) for name in UNITS])
+    run('systemctl', 'daemon-reload')
+    assert_unit_files()
+    run('systemctl', 'start', 'jcv-imap-reader.service')
+    socket = INSPECT['metadata']('/run/jcv-imap-reader/reader.sock')
+    require(socket.get('type') == 'socket' and socket.get('uid') == 0
+            and socket.get('gid') == identities['groups']['jcv-imap-readers']
+            and socket.get('mode') == '0o660', 'reader_socket_identity')
+    run('systemctl', 'start', 'jcv-imap-monitor.service')
+    run('systemctl', 'start', 'jcv-imap-monitor-heartbeat.service')
+    pre = acceptance(before)
+    save(point, 'first-poll.json', pre)
+    run('systemctl', 'enable', '--now', *TIMERS)
+    result = acceptance(before, enabled=True)
+    save(point, 'activated.json', result)
+    return result
+
+
+def rollback(point):
+    # Never restore an old monitor executable over new-format private state.
+    load(point, 'activation-intent.json')
+    baseline = load(point, 'baseline.json')
+    for name in TIMERS:
+        if (SYSTEM / name).exists():
+            require((SYSTEM / name).read_text() == ASSETS[name], 'rollback_foreign_timer')
+            run('systemctl', 'disable', '--now', name)
+    for name in SERVICES[:2]:
+        require(show(name, 'MainPID') in {'', '0'} and show(name, 'ControlPID') in {'', '0'},
+                'monitor_busy_retry_rollback_after_completion')
+    for name in SERVICES:
+        if (SYSTEM / name).exists():
+            require((SYSTEM / name).read_text() == ASSETS[name], 'rollback_foreign_service')
+            require(not Path(str(SYSTEM / name) + '.d').exists(), 'rollback_foreign_dropin')
+            run('systemctl', 'stop', name)
+    for name in UNITS:
+        path = SYSTEM / name
+        if path.exists():
+            require(not path.is_symlink() and path.read_text() == ASSETS[name], 'rollback_unit_drift')
+            path.unlink()
+    pointer = ROOT / 'current'
+    if pointer.is_symlink():
+        require(os.readlink(pointer) == str(ROOT / 'releases' / PACKAGE['TAR_SHA']), 'rollback_pointer_drift')
+        pointer.unlink()
+    else:
+        require(not pointer.exists(), 'rollback_foreign_pointer')
+    run('systemctl', 'daemon-reload')
+    after = INSPECT['inspect']()
+    require(protected(baseline) == protected(after), 'rollback_protected_changed')
+    result = {'status': 'ROLLED_BACK_MONITORS_STOPPED_STATE_RETAINED', 'at': datetime.now(timezone.utc).isoformat(),
+              'retained': [str(STATE), str(HEARTBEAT), str(ROOT / 'releases'), str(point)],
+              'units': {name: after['units'][name] for name in UNITS}, 'producerAndSenderUnchanged': True}
+    save(point, 'rolled-back.json', result)
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('action', choices=['stage', 'activate', 'verify', 'rollback'])
+    parser.add_argument('--restore-point', required=True)
+    args = parser.parse_args()
+    point = point_path(args.restore_point, exists=args.action != 'stage')
+    at, fds = operational_guard()
+    try:
+        if args.action == 'stage':
+            result = stage(point, sys.stdin.buffer.read(8_000_001))
+        elif args.action == 'activate':
+            result = activate(point)
+        elif args.action == 'verify':
+            result = acceptance(load(point, 'activation-intent.json')['before'], enabled=True)
+        else:
+            result = rollback(point)
+        print(json.dumps({'windowAt': at, 'restorePoint': str(point), **result}, ensure_ascii=False, indent=2))
+    finally:
+        for fd in fds:
+            os.close(fd)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (WindowWait, BlockingIOError) as error:
+        print(json.dumps({'status': 'WAIT_WINDOW', 'reasonCode': str(error)}))
+        raise SystemExit(75)
+    except Exception as error:
+        # No stderr from an arbitrary existing service/command is exposed.
+        print(json.dumps({'status': 'STOP', 'reasonCode': str(error) if isinstance(error, RuntimeError) else type(error).__name__,
+                          'note': 'Keep receipts and private state; inspect before retry or rollback'}))
+        raise SystemExit(1)

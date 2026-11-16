@@ -1,0 +1,45 @@
+# CANDIDATE ONLY: not installed/enabled. Default sender is disabled.
+# Dedicated UID/groups, ACLs and /usr/bin/node require an approved window.
+# Reader also needs readonly runs/attempts; never grant producer write/lock access.
+# Publisher's effective timeout is 30min; monitor orphan threshold is 30min.
+# Ten-minute poll + this 180s budget leaves headroom inside the one-hour SLA.
+[Unit]
+Description=JCV IMAP local freshness and delivery monitor (candidate)
+After=local-fs.target jcv-imap-reader.service
+Requires=jcv-imap-reader.service
+
+[Service]
+Type=oneshot
+User=jcv-imap-monitor
+Group=jcv-imap-monitor
+SupplementaryGroups=jcv-imap-readers imap-alert-callers
+WorkingDirectory=/opt/jcv-imap-monitor/current
+ExecStart=/usr/bin/node scripts/imap/run-monitor-isolated.mjs
+TimeoutStartSec=180
+TimeoutStopSec=15
+KillMode=control-group
+Restart=no
+SuccessExitStatus=2
+UMask=0077
+StateDirectory=jcv-imap-monitor
+StateDirectoryMode=0700
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+InaccessiblePaths=-/var/lib/jcv-imap
+InaccessiblePaths=-/srv/jcv-imap/site
+ReadOnlyPaths=/opt/jcv-imap-monitor
+ReadOnlyPaths=/run/jcv-imap-reader
+InaccessiblePaths=-/run/jcv-imap-alert
+ReadWritePaths=/var/lib/jcv-imap-monitor
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+CapabilityBoundingSet=
+RestrictSUIDSGID=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true
+StandardOutput=journal
+StandardError=journal
