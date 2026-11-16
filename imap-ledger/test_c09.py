@@ -3,6 +3,7 @@ from datetime import datetime
 import fcntl
 import io
 import importlib.util
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
+from types import SimpleNamespace
 import c09_control as control
 import c09_package as package
 
@@ -20,6 +22,62 @@ spec.loader.exec_module(outer)
 
 
 class ClientBoundary(unittest.TestCase):
+    def test_ssh_uncertainty_and_receipt_failure_never_claim_no_change(self):
+        import subprocess
+        for failure in ['timeout', 'receipt']:
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent.parent / '.tmp') as temporary:
+                root = Path(temporary) / 'imap-ledger'
+                root.mkdir()
+                output = io.StringIO()
+                original_write = outer.write
+                def write(path, raw):
+                    if failure == 'receipt' and path.name == 'stdout.txt':
+                        raise OSError('synthetic receipt failure')
+                    return original_write(path, raw)
+                result = SimpleNamespace(returncode=0, stdout=json.dumps({'status': 'C09_READ_ONLY_STATUS', 'mutationStarted': False}).encode(), stderr=b'')
+                effect = subprocess.TimeoutExpired('ssh', 300) if failure == 'timeout' else None
+                with patch.object(outer, 'HERE', root), patch.object(outer, 'sources', return_value={name: b'' for name in outer.CONTROL_NAMES}), \
+                     patch.object(outer.os, 'uname', return_value=SimpleNamespace(nodename='jcv-code-dev')), \
+                     patch.object(outer, 'shared_check', return_value={'status': 'PASS'}), \
+                     patch.object(outer.subprocess, 'run', side_effect=effect, return_value=result), \
+                     patch.object(outer, 'write', write), patch.object(outer, 'alert'), \
+                     patch('sys.argv', ['outer-c09.py', 'status', '--control-manifest', '/synthetic', '--expected-control-sha', 'synthetic']), \
+                     contextlib.redirect_stdout(output):
+                    self.assertEqual(outer.main(), 2)
+                value = json.loads(output.getvalue())
+                self.assertEqual(value['status'], 'REMOTE_RESULT_UNCERTAIN')
+                self.assertTrue(value['sshDispatched'])
+                self.assertIsNone(value['mutationStarted'])
+
+    def test_all_local_preflight_failures_keep_receipt_without_ssh(self):
+        for failure in ['host', 'arguments', 'source', 'archive']:
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent.parent / '.tmp') as temporary:
+                root = Path(temporary) / 'imap-ledger'
+                root.mkdir()
+                tar = Path(temporary) / 'corrupt.tar'
+                tar.write_bytes(b'corrupt')
+                action = 'stage' if failure == 'archive' else 'status'
+                argv = ['outer-c09.py', action, '--control-manifest', '/synthetic', '--expected-control-sha', 'synthetic']
+                if action == 'stage':
+                    argv += ['--deployment-date', '2026-11-17']
+                if failure == 'arguments':
+                    argv += ['--unknown']
+                output = io.StringIO()
+                source_effect = ValueError('control_source_drift') if failure == 'source' else None
+                with patch.object(outer, 'HERE', root), patch.object(outer, 'TAR', tar), \
+                     patch.object(outer, 'sources', side_effect=source_effect, return_value={name: b'' for name in outer.CONTROL_NAMES}), \
+                     patch.object(outer.os, 'uname', return_value=SimpleNamespace(nodename='wrong-host' if failure == 'host' else 'jcv-code-dev')), \
+                     patch.object(outer.subprocess, 'run') as run, patch.object(outer, 'alert') as alert, \
+                     patch('sys.argv', argv), contextlib.redirect_stdout(output):
+                    self.assertEqual(outer.main(), 2)
+                value = json.loads(output.getvalue())
+                self.assertEqual(value['status'], 'STOP_NO_CHANGE')
+                self.assertFalse(value['mutationStarted'])
+                self.assertFalse(value['sshDispatched'])
+                self.assertTrue((Path(value['directory']) / 'transport.json').is_file())
+                run.assert_not_called()
+                alert.assert_called_once()
+
     def test_manifest_source_drift_and_unknown_paths_are_rejected(self):
         with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent.parent / '.tmp') as temporary:
             root = Path(temporary)
@@ -56,7 +114,8 @@ class ClientBoundary(unittest.TestCase):
                                     '--restore-point', '/opt/jcv-imap/backups/ops11-c09-synthetic']), contextlib.redirect_stdout(output):
                 self.assertEqual(outer.main(), 2)
             value = json.loads(output.getvalue())
-            self.assertEqual(value['status'], 'STOP_SHARED_CONTEXT_CHECK')
+            self.assertEqual(value['status'], 'STOP_NO_CHANGE')
+            self.assertFalse(value['mutationStarted'])
             self.assertFalse(value['sshDispatched'])
             self.assertTrue((Path(value['directory']) / 'transport.json').is_file())
             run.assert_not_called()
@@ -102,7 +161,7 @@ class WindowBoundary(unittest.TestCase):
         tz = ZoneInfo('Asia/Taipei')
         self.assertEqual(control.window('2026-11-16', datetime(2026, 11, 16, 17, 7, tzinfo=tz)).hour, 17)
         for value in [datetime(2026, 11, 16, 15, 10, tzinfo=tz), datetime(2026, 11, 16, 16, 40, tzinfo=tz),
-                      datetime(2026, 11, 16, 17, 35, tzinfo=tz), datetime(2026, 11, 16, 18, 15, tzinfo=tz),
+                      datetime(2026, 11, 16, 17, 35, tzinfo=tz), datetime(2026, 11, 16, 18, 0, tzinfo=tz),
                       datetime(2026, 11, 17, 9, 7, tzinfo=tz)]:
             with self.subTest(value=value), self.assertRaises(control.WindowWait):
                 control.window('2026-11-16', value)
@@ -113,6 +172,32 @@ class WindowBoundary(unittest.TestCase):
         with patch.object(control, 'main', side_effect=control.WindowWait('timer_too_close')), contextlib.redirect_stdout(output):
             self.assertEqual(control.cli(), 75)
         self.assertFalse(json.loads(output.getvalue())['withdrawalRequired'])
+
+    def test_read_failure_before_and_after_mutation_is_distinguished(self):
+        import subprocess
+        for changed in [False, True]:
+            output = io.StringIO()
+            def main():
+                control.MUTATION_STARTED = changed
+                raise subprocess.TimeoutExpired('synthetic command', 15)
+            with patch.object(control, 'main', main), contextlib.redirect_stdout(output):
+                self.assertEqual(control.cli(), 2)
+            value = json.loads(output.getvalue())
+            self.assertEqual(value['mutationStarted'], changed)
+            self.assertEqual(value['withdrawalRequired'], changed)
+            self.assertEqual(value['status'], 'STOP_NEEDS_WITHDRAWAL_RECEIPT' if changed else 'STOP_NO_CHANGE')
+
+    def test_rollback_active_timer_requires_gap_but_inactive_timer_is_allowed(self):
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2026, 11, 16, 9, 0, tzinfo=tz)
+        with patch.object(control, 'datetime', Clock):
+            with self.assertRaisesRegex(control.WindowWait, 'timer_too_close'):
+                control.timer_gap('synthetic', {'ActiveState': 'active', 'NextElapseUSecRealtime': 'Mon 2026-11-16 09:02:00 UTC'})
+            control.timer_gap('synthetic', {'ActiveState': 'inactive', 'UnitFileState': 'disabled'})
+            with self.assertRaisesRegex(RuntimeError, 'timer_next_unknown'):
+                control.timer_gap('synthetic', {'ActiveState': 'active', 'NextElapseUSecRealtime': ''})
 
 
 class LifecycleBoundary(unittest.TestCase):
@@ -125,6 +210,7 @@ class LifecycleBoundary(unittest.TestCase):
         self.root.mkdir()
         self.data.mkdir()
         self.site.mkdir()
+        self.unit_overrides = {}
         for folder in ['releases/' + package.BASE, 'releases/' + package.CANDIDATE, 'backups', 'bin', 'accepted', 'incoming']:
             (self.root / folder).mkdir(parents=True, exist_ok=True)
         self.point = self.root / 'backups/ops11-c09-synthetic'
@@ -144,6 +230,10 @@ class LifecycleBoundary(unittest.TestCase):
             patcher = patch.object(control, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
+        for name, value in [('MUTATION_STARTED', False), ('POINT', None)]:
+            patcher = patch.object(control, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.before = self.state()
         self.before['controls'][str(self.allowlist)]['sha256'] = package.sha(self.original)
         self.saved = {'before': self.before}
@@ -155,13 +245,16 @@ class LifecycleBoundary(unittest.TestCase):
                 'site': {'current': 'retained-release', 'statusSha256': 'unchanged'},
                 'counterHashes': {'calls': 'unchanged'},
                 'controls': {str(path): {'sha256': package.sha(path.read_bytes()), 'mode': 0o644, 'uid': 0, 'gid': 0} for path in paths},
-                'units': {name: {'ActiveState': 'active', 'UnitFileState': 'enabled'} for name in control.TIMERS}}
+                'units': {name: {**{'ActiveState': 'active', 'UnitFileState': 'enabled', 'MainPID': '0',
+                                  'ControlPID': '0', 'InvocationID': 'synthetic-' + name},
+                                 **self.unit_overrides.get(name, {})} for name in control.TIMERS + control.SERVICES}}
 
     def invoke(self, action):
         with patch.object(control, 'restore_inputs', return_value=(self.saved, self.original, self.updated)), \
              patch.object(control, 'state', side_effect=self.state), \
              patch.object(control, 'verify_pair', return_value=({}, {}, {})), \
              patch.object(control, 'verify_tree'), patch.object(control, 'verify_native') as native, \
+             patch.object(control, 'writer_snapshot', side_effect=lambda: self.state()['units']), \
              patch.object(control, 'read', side_effect=lambda path, root=None: path.read_bytes()), \
              patch.object(control.os, 'chown'), patch.object(control.subprocess, 'run') as run:
             result = control.transition(action, self.point)
@@ -187,6 +280,81 @@ class LifecycleBoundary(unittest.TestCase):
         (baseline / 'bundle.tar').write_bytes(b'synthetic baseline')
         self.allowlist.write_bytes(self.original)
         return b'synthetic candidate'
+
+    @contextlib.contextmanager
+    def stage_scope(self):
+        # Simulate root ownership only; file bytes, modes, types and atomic writes are real.
+        self.root.chmod(0o755)
+        for folder in self.root.rglob('*'):
+            if folder.is_dir() and not folder.is_symlink() and folder != self.point:
+                folder.chmod(0o755)
+        original_lstat = Path.lstat
+        def owned(path, *args, **kwargs):
+            meta = original_lstat(path, *args, **kwargs)
+            if path.is_relative_to(self.root):
+                fields = list(meta)
+                fields[4] = 0
+                return os.stat_result(fields)
+            return meta
+        with patch.object(Path, 'lstat', owned), patch.object(control, 'state', side_effect=self.state), \
+             patch.object(control, 'verify_pair', return_value=({'bundle-manifest.json': b'{}'}, {}, {})), \
+             patch.object(control, 'unpack', return_value=({}, {}, {})), patch.object(control, 'verify_native'), \
+             patch.object(control.os, 'chown'), patch.object(control, 'APPROVED_SHA', package.sha(self.original)), \
+             patch.object(control, 'writer_snapshot', side_effect=lambda: self.state()['units']):
+            yield
+
+    def test_stage_late_failure_can_resume_then_rollback_and_reinstall_same_bytes(self):
+        raw = self.prepare_stage()
+        original_atomic = control.atomic
+        fail = True
+        def atomic(path, *args, **kwargs):
+            if fail and path == self.root / 'accepted' / package.CANDIDATE / 'bundle.tar':
+                raise OSError('synthetic accepted write failure')
+            return original_atomic(path, *args, **kwargs)
+        with self.stage_scope(), patch.object(control, 'atomic', atomic):
+            with self.assertRaises(OSError):
+                control.stage(raw)
+            point = Path(control.POINT)
+            self.assertTrue(control.MUTATION_STARTED)
+            self.assertTrue(self.new.exists())
+            self.assertEqual(self.allowlist.read_bytes(), self.original)
+            fail = False
+            control.stage(raw, point)
+            tar = self.root / 'accepted' / package.CANDIDATE / 'bundle.tar'
+            identity = (tar.stat().st_ino, (self.new / 'bundle-manifest.json').stat().st_ino)
+            control.transition('activate', point)
+            control.transition('rollback', point)
+            self.assertEqual((self.root / 'current').resolve(), self.old)
+            control.stage(raw, point)
+            result = control.transition('activate', point)
+            self.assertEqual(result['status'], 'C09_INSTALLED_WAITING_NATURAL_TIMER')
+            self.assertEqual(identity, (tar.stat().st_ino, (self.new / 'bundle-manifest.json').stat().st_ino))
+
+    def test_retained_corrupt_release_is_rejected_before_new_mutation(self):
+        raw = self.prepare_stage()
+        with self.stage_scope():
+            result = control.stage(raw)
+            path = self.new / 'bundle-manifest.json'
+            path.write_bytes(b'foreign')
+            control.MUTATION_STARTED = False
+            with self.assertRaisesRegex(RuntimeError, 'program_file_drift'):
+                control.stage(raw, Path(result['restorePoint']))
+            self.assertFalse(control.MUTATION_STARTED)
+            self.assertEqual(path.read_bytes(), b'foreign')
+
+    def test_read_only_status_lists_restore_points_and_watchdog_without_writes(self):
+        (self.site / 'status.json').write_text(json.dumps({'status': 'stale', 'reasonCode': 'IMAP_DEADLINE_MISSED',
+            'watchdogAt': '2026-11-16T09:35:01Z', 'activeReleaseId': 'retained-release'}))
+        before = sorted(str(path) for path in self.root.rglob('*'))
+        with patch.object(control, 'identity'), patch.object(control, 'directory'), \
+             patch.object(control, 'show', return_value={'InvocationID': 'watchdog-next', 'Result': 'success', 'ExecMainStatus': '0'}):
+            result = control.status()
+        self.assertEqual(result['status'], 'C09_READ_ONLY_STATUS')
+        self.assertFalse(result['mutationStarted'])
+        self.assertEqual(result['siteStatus']['status'], 'stale')
+        self.assertEqual(result['watchdog']['jcv-imap-watchdog.service']['InvocationID'], 'watchdog-next')
+        self.assertEqual(len(result['restorePoints']), 1)
+        self.assertEqual(before, sorted(str(path) for path in self.root.rglob('*')))
 
     def test_stage_saves_new_restore_point_before_pinning_without_switching(self):
         raw = self.prepare_stage()
@@ -234,6 +402,19 @@ class LifecycleBoundary(unittest.TestCase):
         self.assertEqual(self.allowlist.read_bytes(), self.original)
         self.assertTrue(self.new.is_dir())
         self.assertEqual(event.read_bytes(), b'real test bytes')
+
+    def test_rollback_preserves_disabled_inactive_timer(self):
+        self.unit_overrides[control.TIMERS[0]] = {'ActiveState': 'inactive', 'UnitFileState': 'disabled'}
+        control.switch(package.CANDIDATE)
+        result, _ = self.invoke('rollback')
+        self.assertEqual(result['readback']['units'][control.TIMERS[0]]['ActiveState'], 'inactive')
+        self.assertEqual(result['readback']['units'][control.TIMERS[0]]['UnitFileState'], 'disabled')
+
+    def test_writer_invocation_change_is_rejected(self):
+        before = self.state()
+        self.unit_overrides[control.SERVICES[0]] = {'InvocationID': 'different'}
+        with self.assertRaisesRegex(RuntimeError, 'writer_changed_during_c09'):
+            control.unchanged(before, self.state())
 
     def test_partial_rollback_after_pointer_switch_can_resume(self):
         control.switch(package.CANDIDATE)

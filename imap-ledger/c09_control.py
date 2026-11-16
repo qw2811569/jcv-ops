@@ -28,6 +28,7 @@ SERVICES = ['jcv-imap.service', 'jcv-imap-watchdog.service', 'jcv-imap-rollback.
 TIMERS = ['jcv-imap.timer', 'jcv-imap-watchdog.timer']
 LEDGER = ['jcv-imap-ledger' + suffix for suffix in ['.service', '.timer', '-export.service', '-export.timer']]
 POINT = None
+MUTATION_STARTED = False
 
 
 class WindowWait(RuntimeError):
@@ -94,7 +95,7 @@ def window(day, now=None):
     require(isinstance(day, str) and re.fullmatch(r'\d{4}-\d{2}-\d{2}', day), 'deployment_date_required')
     chosen = datetime.strptime(day, '%Y-%m-%d').date()
     minute = now.hour * 60 + now.minute
-    if now.date() != chosen or minute >= 18 * 60 + 15:
+    if now.date() != chosen or minute >= 18 * 60:
         raise WindowWait('deployment_date_or_deadline')
     if now.minute in {4, 5, 6, 34, 35, 36}:
         raise WindowWait('watchdog_window')
@@ -148,6 +149,32 @@ def state():
             'controls': controls(), 'units': {name: show(name) for name in SERVICES + TIMERS}}
 
 
+def writer_snapshot():
+    return {name: {key: show_values.get(key) for key in ['InvocationID', 'MainPID', 'ControlPID']}
+            for name in SERVICES for show_values in [show(name)]}
+
+
+def writers_unchanged(before, after):
+    for name in SERVICES:
+        first, last = before[name], after[name]
+        require(first.get('MainPID') == last.get('MainPID') == '0'
+                and first.get('ControlPID') == last.get('ControlPID') == '0'
+                and first.get('InvocationID') == last.get('InvocationID'), 'writer_changed_during_c09')
+
+
+def timer_gap(name, values):
+    # An inactive timer has no future job; a disabled but active timer still does.
+    if values.get('ActiveState') == 'inactive':
+        return
+    require(values.get('ActiveState') == 'active', 'timer_state_unknown')
+    try:
+        next_at = datetime.strptime(values['NextElapseUSecRealtime'], '%a %Y-%m-%d %H:%M:%S UTC').replace(tzinfo=ZoneInfo('UTC'))
+    except (KeyError, ValueError):
+        raise RuntimeError('timer_next_unknown') from None
+    if (next_at - datetime.now(ZoneInfo('UTC'))).total_seconds() < 180:
+        raise WindowWait('timer_too_close')
+
+
 def guard(action, day):
     identity()
     if action != 'rollback':
@@ -160,11 +187,16 @@ def guard(action, day):
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             locks.append(fd)
             require(stat.S_ISREG(os.fstat(fd).st_mode), 'lock_not_regular')
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise WindowWait('writer_lock_busy') from None
         for name in SERVICES:
             values = show(name)
-            require(values.get('LoadState') == 'loaded' and values.get('MainPID') == '0'
-                    and values.get('ControlPID') == '0', 'writer_active_or_unknown')
+            require(values.get('LoadState') == 'loaded' and values.get('MainPID') is not None
+                    and values.get('ControlPID') is not None, 'writer_state_unknown')
+            if values['MainPID'] != '0' or values['ControlPID'] != '0':
+                raise WindowWait('writer_running')
         for name in LEDGER:
             require(show(name).get('LoadState') == 'not-found', 'ledger_present_do_not_touch')
         marker = DATA / 'prediction-ledger/.writer'
@@ -172,14 +204,9 @@ def guard(action, day):
         require(shutil.disk_usage(ROOT).free >= 2 * 1024**3, 'disk_reserve')
         for name in TIMERS:
             values = show(name)
-            require(values.get('ActiveState') == 'active' and values.get('UnitFileState') == 'enabled', 'timer_state_changed')
             if action != 'rollback':
-                try:
-                    next_at = datetime.strptime(values['NextElapseUSecRealtime'], '%a %Y-%m-%d %H:%M:%S UTC').replace(tzinfo=ZoneInfo('UTC'))
-                except (KeyError, ValueError):
-                    raise RuntimeError('timer_next_unknown') from None
-                if (next_at - datetime.now(ZoneInfo('UTC'))).total_seconds() < 180:
-                    raise WindowWait('timer_too_close')
+                require(values.get('ActiveState') == 'active' and values.get('UnitFileState') == 'enabled', 'timer_state_changed')
+            timer_gap(name, values)
         return locks
     except BaseException:
         for fd in reversed(locks):
@@ -205,8 +232,8 @@ def verify_tree(path, files, links):
     require(actual_files == set(files) and actual_links == links, 'program_closure_drift')
 
 
-def verify_native(path):
-    helper = ROOT / 'bin/imap-admin'
+def verify_native(path, helper=None):
+    helper = helper if helper is not None else ROOT / 'bin/imap-admin'
     raw = read(helper)
     require(sha(raw) == HELPER_SHA, 'native_helper_changed')
     tree = ast.parse(raw)
@@ -215,7 +242,7 @@ def verify_native(path):
             'native_helper_import_shape')
     namespace = {'__name__': 'ops11_c09_existing_gate', '__file__': str(helper)}
     exec(compile(raw, str(helper), 'exec'), namespace)
-    namespace['verify_manifest'](path)
+    return namespace['verify_manifest'](path)
 
 
 def approved_after(raw):
@@ -226,24 +253,34 @@ def approved_after(raw):
     return (json.dumps(value, ensure_ascii=False, indent=2) + '\n').encode()
 
 
-def unchanged(before, after, *, approved=None):
-    require(before['site'] == after['site'], 'site_changed_during_c09')
-    require(before['counterHashes'] == after['counterHashes'], 'counter_changed_during_c09')
-    expected = json.loads(json.dumps(before['controls']))
+def matching_controls(original, actual, approved=None):
+    expected = json.loads(json.dumps(original))
     if approved is not None:
         expected[str(ROOT / 'approved-bundles.json')]['sha256'] = sha(approved)
-    require(expected == after['controls'], 'foreign_control_change')
+    require(expected == actual, 'foreign_control_change')
+
+
+def unchanged(before, after, *, approved=None, timers_required=True):
+    require(before['site'] == after['site'], 'site_changed_during_c09')
+    require(before['counterHashes'] == after['counterHashes'], 'counter_changed_during_c09')
+    matching_controls(before['controls'], after['controls'], approved)
+    writers_unchanged(before['units'], after['units'])
     for name in TIMERS:
-        require(after['units'][name].get('ActiveState') == 'active'
-                and after['units'][name].get('UnitFileState') == 'enabled', 'timer_state_changed')
+        fields = ['ActiveState', 'UnitFileState']
+        require({key: before['units'][name].get(key) for key in fields}
+                == {key: after['units'][name].get(key) for key in fields}, 'timer_state_changed')
+        if timers_required:
+            require(after['units'][name].get('ActiveState') == 'active'
+                    and after['units'][name].get('UnitFileState') == 'enabled', 'timer_state_changed')
 
 
 def backup(before, baseline_raw):
-    global POINT
+    global POINT, MUTATION_STARTED
     now = datetime.now(ZoneInfo('Asia/Taipei'))
     point = ROOT / 'backups' / ('ops11-c09-' + now.strftime('%Y%m%dT%H%M%S%z') + '-' + uuid.uuid4().hex[:8])
-    point.mkdir(mode=0o700)
     POINT = str(point)
+    MUTATION_STARTED = True
+    point.mkdir(mode=0o700)
     for name, meta in before['controls'].items():
         raw = read(Path(name))
         require(sha(raw) == meta['sha256'], 'control_changed_before_backup')
@@ -258,45 +295,74 @@ def backup(before, baseline_raw):
     return point
 
 
-def stage(raw):
+def stage(raw, point=None):
+    global POINT, MUTATION_STARTED
     before = state()
     require(before['programResolved'] == str(ROOT / 'releases' / BASE), 'current_changed')
-    require(before['controls'][str(ROOT / 'approved-bundles.json')]['sha256'] == APPROVED_SHA, 'approved_list_changed')
     baseline_raw = read(ROOT / 'accepted' / BASE / 'bundle.tar')
     files, links, audit = verify_pair(raw, baseline_raw)
     old_files, old_links, _ = unpack(baseline_raw, BASE, BASE_MANIFEST, 1366)
     verify_tree(ROOT / 'releases' / BASE, old_files, old_links)
     target, accepted = ROOT / 'releases' / CANDIDATE, ROOT / 'accepted' / CANDIDATE
-    require(not target.exists() and not target.is_symlink() and not accepted.exists()
-            and not accepted.is_symlink(), 'candidate_exists_inspect_receipt')
-    original = read(ROOT / 'approved-bundles.json')
+    current_approved = read(ROOT / 'approved-bundles.json')
+    if point is not None:
+        saved, original, updated = restore_inputs(point)
+        require(current_approved in {original, updated}, 'foreign_allowlist_do_not_overwrite')
+        matching_controls(saved['before']['controls'], before['controls'], current_approved)
+        POINT = str(point)
+    else:
+        require(sha(current_approved) == APPROVED_SHA, 'stage_restore_point_required_or_allowlist_changed')
+        original = current_approved
     updated = approved_after(original)
-    point = backup(before, baseline_raw)
+    # Retained artifacts must match every byte, link and owner before any new write.
+    target_exists = target.exists() or target.is_symlink()
+    accepted_exists = accepted.exists() or accepted.is_symlink()
+    if target_exists:
+        verify_tree(target, files, links)
+        verify_native(target)
+    if accepted_exists:
+        directory(accepted)
+        require(stat.S_IMODE(accepted.stat().st_mode) == 0o700, 'accepted_mode')
+        require({entry.name for entry in accepted.iterdir()} <= {'bundle.tar'}, 'accepted_closure')
+        if (accepted / 'bundle.tar').exists() or (accepted / 'bundle.tar').is_symlink():
+            meta = (accepted / 'bundle.tar').lstat()
+            require(stat.S_ISREG(meta.st_mode) and meta.st_uid == 0 and stat.S_IMODE(meta.st_mode) == 0o600,
+                    'accepted_archive_owner_or_mode')
+            require(read(accepted / 'bundle.tar') == raw, 'accepted_archive_drift')
+    if point is None:
+        point = backup(before, baseline_raw)
+    else:
+        MUTATION_STARTED = True
     save_json(point / 'stage-intent.json', {'candidateSha256': CANDIDATE, 'approvedAfterSha256': sha(updated)})
-    incoming = Path(tempfile.mkdtemp(prefix='ops11-c09-', dir=ROOT / 'incoming'))
-    for name, contents in files.items():
-        path = incoming / name
-        path.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
-        path.write_bytes(contents)
-        path.chmod(0o644)
-    for name, destination in links.items():
-        path = incoming / name
-        path.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
-        path.symlink_to(destination)
-    incoming.chmod(0o755)
-    verify_tree(incoming, files, links)
-    verify_native(incoming)
+    incoming = None
+    if not target_exists:
+        incoming = Path(tempfile.mkdtemp(prefix='ops11-c09-', dir=ROOT / 'incoming'))
+        for name, contents in files.items():
+            path = incoming / name
+            path.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+            path.write_bytes(contents)
+            path.chmod(0o644)
+        for name, destination in links.items():
+            path = incoming / name
+            path.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+            path.symlink_to(destination)
+        incoming.chmod(0o755)
+        verify_tree(incoming, files, links)
+        verify_native(incoming)
     unchanged(before, state())
-    os.replace(incoming, target)
-    accepted.mkdir(mode=0o700)
-    atomic(accepted / 'bundle.tar', raw)
+    if incoming is not None:
+        os.replace(incoming, target)
+    if not accepted_exists:
+        accepted.mkdir(mode=0o700)
+    if not (accepted / 'bundle.tar').exists():
+        atomic(accepted / 'bundle.tar', raw)
     meta = before['controls'][str(ROOT / 'approved-bundles.json')]
     atomic(ROOT / 'approved-bundles.json', updated, meta['mode'], meta['uid'], meta['gid'])
     after = state()
     unchanged(before, after, approved=updated)
     require(after['programResolved'] == before['programResolved'], 'stage_changed_current')
     result = {'status': 'C09_STAGED_PINNED_NOT_ACTIVATED', 'restorePoint': str(point), 'audit': audit,
-              'readback': after, 'runtimeChanged': False}
+              'readback': after, 'runtimeChanged': False, 'mutationStarted': MUTATION_STARTED}
     save_json(point / 'staged.json', result)
     return result
 
@@ -325,48 +391,98 @@ def switch(sha256):
 
 
 def transition(action, point):
+    global MUTATION_STARTED
     saved, original, updated = restore_inputs(point)
     before = state()
     require(before['programResolved'] in {str(ROOT / 'releases' / BASE), str(ROOT / 'releases' / CANDIDATE)},
             'foreign_current_do_not_overwrite')
     current_approved = read(ROOT / 'approved-bundles.json')
     require(current_approved in {original, updated}, 'foreign_allowlist_do_not_overwrite')
-    unchanged(saved['before'], {**before, 'site': saved['before']['site'],
-                               'counterHashes': saved['before']['counterHashes']}, approved=current_approved)
+    matching_controls(saved['before']['controls'], before['controls'], current_approved)
     if action == 'activate':
         require(current_approved == updated and (point / 'staged.json').is_file(), 'stage_not_complete')
         files, links, _ = verify_pair(read(ROOT / 'accepted' / CANDIDATE / 'bundle.tar'), read(point / 'previous-approved.tar'))
         verify_tree(ROOT / 'releases' / CANDIDATE, files, links)
         verify_native(ROOT / 'releases' / CANDIDATE)
+        writers_unchanged(before['units'], writer_snapshot())
+        MUTATION_STARTED = True
         save_json(point / 'activation-intent.json', {'candidateSha256': CANDIDATE})
         switch(CANDIDATE)
     else:
         # Restore code before removing its allowlist entry; never touch another writer's files.
+        writers_unchanged(before['units'], writer_snapshot())
+        MUTATION_STARTED = True
         switch(BASE)
         meta = saved['before']['controls'][str(ROOT / 'approved-bundles.json')]
         atomic(ROOT / 'approved-bundles.json', original, meta['mode'], meta['uid'], meta['gid'])
     after = state()
-    unchanged(before, after, approved=updated if action == 'activate' else original)
+    unchanged(before, after, approved=updated if action == 'activate' else original, timers_required=action != 'rollback')
     require(after['programResolved'] == str(ROOT / 'releases' / (CANDIDATE if action == 'activate' else BASE)), 'current_switch_readback')
     result = {'status': 'C09_INSTALLED_WAITING_NATURAL_TIMER' if action == 'activate' else 'C09_WITHDRAWN_EVENTS_RETAINED',
               'restorePoint': str(point), 'readback': after, 'businessCliExecuted': False,
+              'mutationStarted': MUTATION_STARTED,
               'retained': ['all events', 'all program releases', 'accepted bundles', 'restore points']}
     save_json(point / (action + '-' + uuid.uuid4().hex + '.json'), result)
     return result
 
 
+def status():
+    identity()
+    directory(ROOT / 'backups')
+    points = []
+    for point in sorted((ROOT / 'backups').glob('ops11-c09-*')):
+        meta = point.lstat()
+        row = {'path': str(point), 'rootOwnedDirectory': stat.S_ISDIR(meta.st_mode) and meta.st_uid == 0
+               and stat.S_IMODE(meta.st_mode) == 0o700}
+        if row['rootOwnedDirectory']:
+            receipt = point / 'receipt.json'
+            if receipt.exists() and not receipt.is_symlink():
+                value = json.loads(read(receipt))
+                row.update(schema=value.get('schema'), at=value.get('at'),
+                           previousBundleSha256=value.get('previousBundleSha256'), candidateSha256=value.get('candidateSha256'),
+                           receiptSha256=sha(read(receipt)), staged=(point / 'staged.json').is_file())
+        points.append(row)
+    approved = read(ROOT / 'approved-bundles.json')
+    value = json.loads(approved)
+    require(value.get('schema') == 'imap.approved-program/v1'
+            and all(isinstance(item, str) and re.fullmatch('[a-f0-9]{64}', item) for item in value['bundleSha256']), 'approved_schema')
+    site = json.loads(read(SITE / 'status.json', SITE))
+    summary = {}
+    patterns = {'status': r'(?:stale|fresh|ok|failed|error|pending|published|ready|STOP)',
+                'reasonCode': r'(?:IMAP_[A-Z0-9_]+|G-[A-Z0-9-]+)',
+                'watchdogAt': r'\d{4}-\d{2}-\d{2}T[0-9:.+-]+Z?',
+                'nextExpectedAt': r'\d{4}-\d{2}-\d{2}T[0-9:.+-]+Z?',
+                'activeReleaseId': r'\d{8}-[0-9a-z-]{1,50}-[a-f0-9]{8}'}
+    for key in ['status', 'reasonCode', 'watchdogAt', 'nextExpectedAt', 'activeReleaseId']:
+        item = site.get(key)
+        if item is None:
+            summary[key] = None
+        elif isinstance(item, str) and re.fullmatch(patterns[key], item):
+            summary[key] = item
+    pointer = os.readlink(ROOT / 'current')
+    target = Path(pointer) if Path(pointer).is_absolute() else ROOT / pointer
+    return {'status': 'C09_READ_ONLY_STATUS', 'programCurrent': pointer,
+            'programResolved': str(target.resolve()), 'restorePoints': points,
+            'approvedSha256': sha(approved), 'approvedBundles': value['bundleSha256'],
+            'watchdog': {name: show(name) for name in ['jcv-imap-watchdog.service', 'jcv-imap-watchdog.timer']},
+            'siteStatus': summary, 'mutationStarted': False}
+
+
 def main():
     global POINT
     parser = argparse.ArgumentParser()
-    parser.add_argument('action', choices=['stage', 'activate', 'rollback'])
+    parser.add_argument('action', choices=['stage', 'activate', 'rollback', 'status'])
     parser.add_argument('--deployment-date')
     parser.add_argument('--restore-point', type=Path)
     args = parser.parse_args()
+    if args.action == 'status':
+        print(json.dumps(status(), ensure_ascii=False))
+        return
     require(args.action == 'stage' or args.restore_point is not None, 'restore_point_required')
     POINT = str(args.restore_point) if args.restore_point else None
     locks = guard(args.action, args.deployment_date)
     try:
-        result = stage(sys.stdin.buffer.read(128 * 1024**2 + 1)) if args.action == 'stage' else transition(args.action, args.restore_point)
+        result = stage(sys.stdin.buffer.read(128 * 1024**2 + 1), args.restore_point) if args.action == 'stage' else transition(args.action, args.restore_point)
         print(json.dumps(result, ensure_ascii=False))
     finally:
         for fd in reversed(locks):
@@ -374,14 +490,20 @@ def main():
 
 
 def cli():
+    global MUTATION_STARTED, POINT
+    MUTATION_STARTED = False
+    POINT = None
     try:
         main()
         return 0
     except WindowWait as error:
-        print(json.dumps({'status': 'WAIT_WINDOW', 'reasonCode': str(error), 'withdrawalRequired': False}))
-        return 75
+        print(json.dumps({'status': 'STOP_NEEDS_WITHDRAWAL_RECEIPT' if MUTATION_STARTED else 'WAIT_WINDOW',
+                          'reasonCode': str(error), 'withdrawalRequired': MUTATION_STARTED,
+                          'mutationStarted': MUTATION_STARTED, 'restorePoint': POINT}))
+        return 2 if MUTATION_STARTED else 75
     except Exception as error:
-        print(json.dumps({'status': 'STOP_NEEDS_WITHDRAWAL_RECEIPT', 'restorePoint': POINT,
+        print(json.dumps({'status': 'STOP_NEEDS_WITHDRAWAL_RECEIPT' if MUTATION_STARTED else 'STOP_NO_CHANGE',
+                          'mutationStarted': MUTATION_STARTED, 'withdrawalRequired': MUTATION_STARTED, 'restorePoint': POINT,
                           'reasonCode': str(error) if isinstance(error, RuntimeError) else type(error).__name__}))
         return 2
 

@@ -8,6 +8,7 @@ import sys
 import time
 import uuid
 from c09_package import CANDIDATE, MANIFEST, verify_pair, require, sha
+from c09_control import verify_native, HELPER_SHA
 
 HERE = Path(__file__).resolve().parent
 TASK = HERE.parent
@@ -31,6 +32,24 @@ def main():
     baseline = Path('/home/chenkuichen/.local/share/jcv-imap-v351-20261029/pipeline-code-r2.tar').read_bytes()
     files, links, audit = verify_pair(candidate, baseline)
     (directory / 'archive-audit.json').write_text(json.dumps(audit, ensure_ascii=False, indent=2) + '\n')
+    payload = directory / 'native-gate-payload'
+    payload.mkdir()
+    for name, contents in files.items():
+        path = payload / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(contents)
+    for name, target in links.items():
+        path = payload / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.symlink_to(target)
+    native_helper = Path('/home/chenkuichen/.local/share/jcv-imap-r031-20261029/continue1/imap-admin-before.py')
+    native_manifest = verify_native(payload, native_helper)
+    require(len(native_manifest['files']) == 1368, 'native_gate_manifest_count')
+    gate_receipt = {'status': 'PINNED_NATIVE_VERIFY_MANIFEST_PASS', 'helperSha256': HELPER_SHA,
+                    'manifestFiles': 1368, 'businessCliExecuted': False,
+                    'notRun': ['native deploy supports_selector and runtime-user Node approval',
+                               'native deploy normalization and accepted/receipt.json', 'native deploy-audit.jsonl', 'rebuild']}
+    (directory / 'native-gate-verification.json').write_text(json.dumps(gate_receipt, indent=2) + '\n')
     qa = CANDIDATE_ROOT / 'qa'
     for name, contents in files.items():
         path = qa / name
@@ -81,6 +100,7 @@ def main():
     result = {'status': status, 'directory': str(directory), 'controlManifest': str(manifest_path),
               'controlManifestSha256': control_sha, 'candidateSha256': CANDIDATE, 'manifestSha256': MANIFEST,
               'qaRuntimeFiles': len(files), 'qaAdditionalFiles': len(overlays), 'commands': receipts,
+              'nativeGate': gate_receipt,
               'productionChanged': False, 'nativeAcceptance': False}
     raw = (json.dumps(result, ensure_ascii=False, indent=2) + '\n').encode()
     (directory / 'summary.json').write_bytes(raw)

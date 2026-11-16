@@ -1,5 +1,27 @@
 # IMAP ledger 正式部署收據
 
+## 2026-11-16：第七輪C09審查修正候選，尚未正式安裝
+
+帳本仍未運行、首日報告沒有；本人不需操作，Assistant依外層收據與第八輪結果接續。正式仍7ac2b616。本節是開發修正與測試，不宣稱C09已安裝。
+
+- 第七輪ba9224f結果0 blocker／1 major／7 minor，原文.tmp/ops11-c09-review-round7.md；已由Assistant登錄並加第八輪。本輪只審ba9224f..新HEAD，八項依決定全修。原控制d20fc667不可用於新版。
+- 新控制清單SHA **607d3185d66ec4fa80cc4fa61fccfa879b24ab857cd0945ca7b1dedf5db663db**，五個C09來源；候選tar52d0及manifest34775未改。控制清單在.tmp/ops11-c09-control-607d3185d66ec4fa80cc4fa61fccfa879b24ab857cd0945ca7b1dedf5db663db.json。
+- M1：backup前設mutationStarted=true；動手前錯誤為STOP_NO_CHANGE或WAIT_WINDOW，已寫後為STOP_NEEDS_WITHDRAWAL_RECEIPT，SSH結果未知保留unknown，不冒稱零變更。stage可帶同一restore-point續作；逐byte／owner／mode／link核保留release與accepted，清單只准original/updated，完成缺失步驟。完整測試涵蓋accepted寫入失敗後續作、activate→rollback→stage→activate，候選tar／manifest inode保持不變，不刪原件。
+- m1/m2：rollback也查active timer next至少180秒；inactive／disabled可保留，不強制開timer。切換前與後核writers InvocationID／MainPID／ControlPID；當次timer狀態前後完全相同，避免等鎖的新writer被漏報。
+- m3：本worker實際以純Python執行helper副本 /home/chenkuichen/.local/share/jcv-imap-r031-20261029/continue1/imap-admin-before.py（SHA 0e6de078e2b4a06ebdc16d4e970f7eba922b6af947d240517591f343ec89c577）的verify_manifest，C09 payload1368檔PASS。c09_checks亦新增實際呼叫與native-gate-verification.json；沒有跑原生deploy-bundle、Node approval或rebuild，略過項目列進操作單，C09_STAGED不等於DEPLOY_ACCEPTED。
+- m4–m7：操作單加入先觀察下一個:05／:35 watchdog的Invocation／Result及watchdogAt，stale不作C09失敗判斷；C09讀檔錯誤碼改用實際file_not_regular_or_too_large／OSError類名；新增唯讀status列本案回復點、current、清單、watchdog安全摘要；本機host／argv／來源／tar／context失敗也留收據及alert、sshDispatched=false。SSH或後段收據錯誤則保持uncertain，先status，不盲目重送。
+- 本機可攜27項通過，AST／diff-check通過；實包測試另列專用檢查，不讓其他機器的一般checks依賴本機tar。before/after在.tmp/ops11-c09-review8-before-after.json：同樣的動手前TimeoutExpired，ba9224f誤回STOP_NEEDS_WITHDRAWAL_RECEIPT，新版回STOP_NO_CHANGE／mutationStarted=false。這是隔離測試，不是正式故障注入。
+
+外層新檢查命令（cwd本任務）：
+
+```sh
+python3 -B /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-11-task/imap-ledger/c09_checks.py
+```
+
+本節尚未取得該次完整收據，不能沿用ba9224f的7bb1df6c通過。新版本須純Python原生helper驗1368檔、原件Node10項及專案157項全過，零skip；讀回同控制SHA後才提交／第八輪。審查過才選最近安全空檔；18:00來不及就明天上午，不趕18:30。
+
+JC-58最終帳本tar07ae0af6／manifestd95c8432／1394檔／source3b0a86d已獨立核對，未改tar。相較暫定40dc1be1只新增lib/is-main-module.mjs、修改七個入口及manifest；八個code blobs等Git指定來源，C09模組與依賴不變。QA在.tmp/ops11-ledger-final-3b0a86d/，隔離控制草稿已把基底／回退改52d0、保留unit相對入口＋30min，本機control40／stage7／export14過。外層runtime QA及兩項CLI檢查入口.tmp/ops11-check-final-ledger-runtime.py尚待回傳；控制草稿未套工作樹、未審、未正式執行，新日期與C09上線後回復點未填。不併入監看，先等C09穩定與自然執行。
+
 ## 2026-11-16 13:57 Asia/Taipei：watchdog 原生讀回通過，C09 候選已獨立核對
 
 正式機仍是回退後的7ac2b616，帳本沒有運行、首日報告未產生；本人無需操作，正式命令由Assistant外層執行。本節只記已取得的收據，尚未執行C09安裝。重部署依 [最新計畫](imap-ledger-redeployment-plan.md)：C09先、帳本等JC-58後最終包，舊51baaa55不再部署；12:20節的11/17建議日期已被此順序取代。

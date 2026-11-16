@@ -4,7 +4,7 @@
 
 ## 現況與核准
 
-11/16 12:17 已回復舊核准包 7ac2b616，四個帳本 units 已撤回，事件與回復點保留；帳本尚未啟用，首日報告未產生。本人 13:1x 已核准 C09 限定包先上、帳本改用新主線重建後上，兩者由 Assistant 直接執行；JC-53 監看可獨立部署，不開真 sender。
+11/16 12:17 已回復舊核准包 7ac2b616，四個帳本 units 已撤回，事件與回復點保留；帳本尚未啟用，首日報告未產生。本人 13:1x 已核准 C09 限定包先上、帳本改用新主線重建後上，兩者由 Assistant 直接執行；監看已交另一OPS任務，不放進OPS-11。
 
 舊候選 51baaa55 與來源 4330349 全面停止重部署用途。它的 tar 沒有 pipeline/market-lineage.mjs，不能蓋掉 C09。舊套用工具已設 blockedReason，不會把舊草稿套進工作樹。現存控制來源只保留舊環境修復的歷史用途，不能照舊 stage／activate。
 
@@ -12,7 +12,7 @@
 
 已唯讀核對 P4 4c98f3a2defe9b652a281ae5484b23968e1825fa：包含 84eaa67 C09 與 dc18af9，run-live.mjs:102 的 ledgerRoot、:116 的 ledgerSidecar、:175 的 captureAdoption、:255 的 --ledger-root 皆在，原旁路接線可保留。
 
-4c98f3a 的 daily.mjs:232 仍以 resolve(argv[1]) 與 import.meta.url 比對，沒有修好 current symlink 入口。dc18af9 是 readback 缺目錄／空 inventory 修正，不是 CLI 修正。P4 已開 JC-58 統一改 realpath 及補回歸；**包二帳本與包三監看必須等 JC-58 後的最終 commit／SHA**，不能再把 4c98f3a 當成已修入口的最終包。它只是新來源的祖先及功能核對基準。
+4c98f3a 的 daily.mjs:232 仍以 resolve(argv[1]) 與 import.meta.url 比對，沒有修好 current symlink 入口。dc18af9 是 readback 缺目錄／空 inventory 修正，不是 CLI 修正。P4 已開 JC-58 統一改 realpath 及補回歸；**後續正式帳本必須使用JC-58後的最終commit／SHA**，不能再把 4c98f3a 當成已修入口的最終包。它只是新來源的祖先及功能核對基準。
 
 來源證據在 .tmp/ops11-new-upstream-readback.json。4c98f3a 的參考檔案 SHA（不是封包 SHA）：
 
@@ -26,8 +26,8 @@
 
 | 階段 | 切換前基底 | 切換目標 | 回退目標 | 回復點 |
 | --- | --- | --- | --- | --- |
-| 包一 C09 限定 | 7ac2b616（7322426 原包） | P4 提供的 C09 限定 SHA，待提供 | 7ac2b616 | C09 上線前重新保存 |
-| 包二帳本 | 已部署並驗收的 C09 限定 SHA | JC-58 後主線帳本最終 SHA，待提供 | **C09 限定 SHA** | **C09 上線後、帳本安裝前重新保存** |
+| 包一 C09 限定 | 7ac2b616（7322426 原包） | 52d0d662（JC-57最終限定包） | 7ac2b616 | C09 上線前重新保存 |
+| 包二帳本 | 已部署並驗收的 C09 限定 SHA | 07ae0af6（3b0a86d最終帳本包） | **C09 限定 SHA** | **C09 上線後、帳本安裝前重新保存** |
 
 後者須建在前者之上；ledger 包需保留 C09 module 與五處接線，不能整檔覆回舊 4330349。兩個部署共用 deployment/run flock，但鎖只是互斥；每步還要驗實際 current、baseline SHA、回復點 previousBundleSha256 與 helper／核准清單，任一不同就停。不得猜 SHA、force、刪事件，或用 11/15 的舊回復點將帳本回退到 C09 之前。
 
@@ -46,9 +46,9 @@
 
 C09 包不得含 ledgerSidecar／captureAdoption 等帳本啟動呼叫；這要對收到的實際 bytes／差異表驗，不能只信 profile 名。c09 模式不傳帳本 ASSETS，也不碰監看 sender。兩個 profile 都不動公開 route／地圖 payload，亦不 build、install 或 test 於正式機。
 
-帳本候選、manifest、baseline 與 rollback SHA 待 JC-58 最終包後由凍結的 release plan 提供，沒有7ac2b616預設fallback；原帳本時間窗仍以指定日台北15:00截止的計畫為準。release_plan.py 及 release-plan.pending.json.in 是後續兩包相依的參數契約／待填範本，不是目前部署入口，未知欄位保留null，不當核准清單。
+帳本候選／manifest已由3b0a86d最終包固定，baseline與rollback均為C09限定包52d0；控制清單尚須完成新一輪驗證，不設7ac2b616 fallback。帳本仍採指定日台北15:00截止的計畫；release_plan.py與release-plan.pending.json.in只是相依參數契約，不是目前入口，C09上線後回復點與新日期未讀回前保留null。
 
-C09包已到件，其實作由獨立outer-c09.py／c09_control.py使用固定tar／manifest／原包pins，只有stage／activate／rollback；不載入帳本ASSETS。stage在程式／核准清單寫入前先產生全新回復點；activate／rollback再明確帶stage回傳的位置。C09只安裝並等自然排程，不跑imap-admin deploy-bundle、不手動rebuild，C11缺件仍可能正常STOP。stage／activate須顯式部署日期，該日台北18:15截止，避15:00–16:45及:04–:06／:34–:36；兩timer下次觸發均須至少三分鐘後、writers PID均0且雙鎖拿到。rollback沒有日期截止，仍須拿鎖且writers已停。這是Assistant要求18:30自然full前安裝的獨立窗口，不放寬舊帳本入口。
+C09使用獨立outer-c09.py／c09_control.py固定tar／manifest／原包pins；mutating動作為stage／activate／rollback，另有唯讀status，不載入帳本ASSETS。首次stage先存新點，部分stage或rollback後可明帶同點，核保留release／accepted精確pins與清單original/updated後接續；activate／rollback也帶真實點。C09只安裝並等自然執行，不跑deploy-bundle或rebuild，C11缺件仍可正常STOP。stage／activate須指定日、18:00截止，避15:00–16:45及:04–:06／:34–:36；所有mutating動作都需active timer next至少180秒、writers PID0／Invocation前後不變及雙鎖。rollback允許原inactive/disabled timer，當次前後不變且不自動開關；無日期截止。依最新裁示選最近安全空檔，今天18:00來不及就明天上午，不趕18:30。
 
 ## 入口與測試
 
@@ -70,9 +70,9 @@ test_cli.py 備好兩項真 Node 測試：合併後 unit 命令從 current 工�
 
 11/16 15:10 是 critical-early，P4 說明預期可能正常 STOP：G-DATA-03、IMAP_EARLY_NOT_AVAILABLE_EMPTY 或 G-CAL-01。systemd exit 2／failed 要照實記，但不能直接當作程序崩潰或本次回退損壞；也不能把正常 STOP 寫成地圖已更新。
 
-原先帳本11/17 09:07只是暫定，改依C09安裝／自然執行與JC-58最終包實際到件決定，不承諾未核准的固定新日期。C09建議11/16 **17:07**開始stage、逐步讀回再activate，備選17:37；需先完成開發checks與獨立審查，且以原生timer／PID／鎖為準，不趕在截止前忽略讀回。若18:15前未完成就另選部署日，不手動rebuild。18:30 full的實際結果另留收據，C11未補仍可STOP；**15:10 critical-early STOP不能單獨證明C09 full修復成功，安裝完成也不是地圖已發布。**
+帳本日期仍等C09穩定後決定，不以候選到件當作正式開始。C09依第七輪結果先修、外層checks及第八輪審查，再選最近安全空檔；今天18:00前來不及則改明天上午，不趕18:30。C09下一次:05／:35 watchdog先載入新release，需讀Invocation／Result／watchdogAt；stale不是安裝失敗。下一次自然主publisher另讀收據，C11缺件可正常STOP；安裝不是內容發布。
 
-JC-53 監看由其任務獨立處理，包三等 JC-58 後重打，不切 IMAP 主 current、不開真 sender；不併入帳本驗收。
+監看已交另一OPS任務處理，不併入OPS-11來源、安裝或驗收。
 
 ## 請 P4 交付（Assistant 協調）
 
@@ -82,7 +82,7 @@ JC-53 監看由其任務獨立處理，包三等 JC-58 後重打，不切 IMAP �
 4. C09 的原生驗收判準、預計窗口、失敗回退基底與完成通知，不能以 critical-early STOP 替代 full 修復驗收。
 5. C09 上線後 actual current／helper／approved／wrapper／units SHA、原生 timer／UID／group／資料根讀回，讓 OPS-11 新回復點與 baseline 綁定。
 
-C09最終包已收到：tar52d0d662、manifest34775f08、1368檔；worker逐檔重核四項差集與五處接線通過。C09可獨立凍結控制清單及審查；包二、包三仍等JC-58後最終SHA，不用暫定40dc1be1／2a3f9321部署，也不用舊51baaa55補缺值。C09步驟在 [程式限定安裝單](2026-11-16-c09-program-only.md)。
+C09最終包52d0d662已核四項差集。帳本最終包也已到：07ae0af658019b68c1a71082d4f614be99e1356bc520128795545ace2e00d5d1，manifest d95c8432cb0380ad955f0ae3b3753a7d94099db25cb9dda4adb1ee05821f0917／1394檔、source3b0a86db66401162299c3823e4683941f4f2048e；取代暫定40dc1be1。worker已核JC-58八個改動blob、保留C09及dependencies，組QA與隔離控制草稿（基底／回退52d0），尚未套用／審查／正式執行。監看另由其他OPS任務處理，不進本案。C09步驟見 [程式限定安裝單](2026-11-16-c09-program-only.md)。
 
 ## 執行單位與交件
 

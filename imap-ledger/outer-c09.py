@@ -19,6 +19,11 @@ CANDIDATE = '52d0d66271f1abc453d31593c5f7df2980ac385cbb72f0ae5eea116c9c9f0ec7'
 CONTROL_NAMES = ['c09_package.py', 'c09_control.py', 'outer-c09.py', 'test_c09.py', 'c09_checks.py']
 
 
+class ClientParser(argparse.ArgumentParser):
+    def error(self, message):
+        raise ValueError('invalid_arguments')
+
+
 def sha(raw):
     return hashlib.sha256(raw).hexdigest()
 
@@ -76,9 +81,9 @@ def shared_check(directory):
     return value
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument('action', choices=['stage', 'activate', 'rollback'])
+def perform(directory, dispatch):
+    parser = ClientParser()
+    parser.add_argument('action', choices=['stage', 'activate', 'rollback', 'status'])
     parser.add_argument('--control-manifest', type=Path, required=True)
     parser.add_argument('--expected-control-sha', required=True)
     parser.add_argument('--deployment-date')
@@ -86,12 +91,12 @@ def main():
     args = parser.parse_args()
     if os.uname().nodename.split('.')[0] != 'jcv-code-dev':
         raise RuntimeError('development_host_required')
-    if args.action != 'rollback' and not re.fullmatch(r'\d{4}-\d{2}-\d{2}', args.deployment_date or ''):
+    if args.action in {'stage', 'activate'} and not re.fullmatch(r'\d{4}-\d{2}-\d{2}', args.deployment_date or ''):
         raise ValueError('deployment_date_required')
-    if args.action != 'stage' and not re.fullmatch(r'/opt/jcv-imap/backups/ops11-c09-[A-Za-z0-9+_-]+', args.restore_point or ''):
+    if args.action in {'activate', 'rollback'} and not args.restore_point:
         raise ValueError('restore_point_required')
-    if args.action == 'stage' and args.restore_point:
-        raise ValueError('stage_creates_fresh_restore_point')
+    if args.restore_point and not re.fullmatch(r'/opt/jcv-imap/backups/ops11-c09-[A-Za-z0-9+_-]+', args.restore_point):
+        raise ValueError('restore_point_path')
     source = sources(args.control_manifest, args.expected_control_sha)
     payload = TAR.read_bytes() if args.action == 'stage' else b''
     if args.action == 'stage' and sha(payload) != CANDIDATE:
@@ -110,40 +115,69 @@ def main():
     remote = 'sudo -n /usr/bin/python3 -I -B -c ' + shlex.quote(wrapper)
     if len(remote.encode()) > 120000:
         raise ValueError('remote_command_size')
-    directory = HERE.parent / '.tmp/ops11-c09-operation-receipts' / (
-        datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + uuid.uuid4().hex[:8])
-    directory.mkdir(parents=True, mode=0o700)
-    try:
-        context = shared_check(directory)
-    except Exception as error:
-        receipt = {'status': 'STOP_SHARED_CONTEXT_CHECK', 'directory': str(directory),
-                   'exceptionType': type(error).__name__, 'sshDispatched': False}
-        write(directory / 'transport.json', (json.dumps(receipt, indent=2) + '\n').encode())
-        print(json.dumps(receipt))
-        alert()
-        return 2
+    context = shared_check(directory)
     argv = ['ssh', '-F', '/dev/null', '-i', '/home/chenkuichen/.ssh/google_compute_engine',
             '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'StrictHostKeyChecking=yes',
             '-o', 'HostKeyAlias=compute.6713727124463636319',
             '-o', 'UserKnownHostsFile=/home/chenkuichen/.ssh/google_compute_known_hosts',
             '-o', 'GlobalKnownHostsFile=/dev/null', '-o', 'ConnectTimeout=15',
             '-o', 'ClearAllForwardings=yes', 'chenkuichen@34.80.207.76', remote]
+    dispatch['sshDispatched'] = True
     try:
         result = subprocess.run(argv, input=payload, capture_output=True, timeout=300)
     except subprocess.TimeoutExpired as error:
         result = SimpleNamespace(returncode=124, stdout=error.stdout or b'', stderr=error.stderr or b'')
+    try:
+        native = json.loads(result.stdout)
+        known = isinstance(native, dict) and isinstance(native.get('mutationStarted'), bool)
+    except (ValueError, UnicodeError):
+        native, known = {}, False
     receipt = {'action': args.action, 'deploymentDate': args.deployment_date, 'restorePoint': args.restore_point,
                'sshExitCode': result.returncode, 'directory': str(directory), 'sharedContext': context,
                'controlManifestSha256': args.expected_control_sha, 'candidateSha256': CANDIDATE,
                'sourceSha256': sha(source['c09_control.py']), 'packageVerifierSha256': sha(source['c09_package.py']),
-               'stdoutSha256': sha(result.stdout), 'stderrSha256': sha(result.stderr)}
+               'stdoutSha256': sha(result.stdout), 'stderrSha256': sha(result.stderr), 'sshDispatched': True,
+               'status': 'REMOTE_RESULT_RECORDED' if known else 'REMOTE_RESULT_UNCERTAIN',
+               'nativeStatus': native.get('status') if known else None,
+               'mutationStarted': native.get('mutationStarted') if known else None,
+               'withdrawalRequired': native.get('withdrawalRequired') if known else None}
     for name, raw in [('transport.json', (json.dumps(receipt, indent=2) + '\n').encode()),
                       ('stdout.txt', result.stdout), ('stderr.txt', result.stderr)]:
         write(directory / name, raw)
     print(json.dumps(receipt, ensure_ascii=False))
-    if result.returncode not in {0, 75}:
+    if result.returncode not in {0, 75} or not known:
         alert()
-    return result.returncode
+    return result.returncode if known else 2
+
+
+def main():
+    directory = HERE.parent / '.tmp/ops11-c09-operation-receipts' / (
+        datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + uuid.uuid4().hex[:8])
+    directory.mkdir(parents=True, mode=0o700)
+    dispatch = {'sshDispatched': False}
+    try:
+        return perform(directory, dispatch)
+    except SystemExit as error:
+        if error.code == 0:
+            receipt = {'status': 'LOCAL_HELP', 'directory': str(directory), 'sshDispatched': False, 'mutationStarted': False}
+            write(directory / 'transport.json', (json.dumps(receipt, indent=2) + '\n').encode())
+            return 0
+        raise
+    except Exception as error:
+        code = str(error)
+        sent = dispatch['sshDispatched']
+        receipt = {'status': 'REMOTE_RESULT_UNCERTAIN' if sent else 'STOP_NO_CHANGE',
+                   'directory': str(directory), 'exceptionType': type(error).__name__,
+                   'reasonCode': code if re.fullmatch('[a-z0-9_]{1,100}', code) else type(error).__name__,
+                   'sshDispatched': sent, 'mutationStarted': None if sent else False, 'withdrawalRequired': None if sent else False}
+        path = directory / ('client-error.json' if (directory / 'transport.json').exists() else 'transport.json')
+        try:
+            write(path, (json.dumps(receipt, indent=2) + '\n').encode())
+        except OSError:
+            receipt['receiptWriteFailed'] = True
+        print(json.dumps(receipt))
+        alert()
+        return 2
 
 
 if __name__ == '__main__':
