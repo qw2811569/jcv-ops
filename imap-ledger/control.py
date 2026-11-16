@@ -27,6 +27,8 @@ MUTATION_STARTED = False
 GUARD_WRITERS = None
 GUARD_TIMERS = None
 GUARD_TIMERS_REQUIRED = True
+TIMER_RESERVE_SECONDS = 180
+OPERATION_BUDGET_SECONDS = 300
 SITE = Path('/srv/jcv-imap/site')
 OLD = '52d0d66271f1abc453d31593c5f7df2980ac385cbb72f0ae5eea116c9c9f0ec7'
 NEW = '07ae0af658019b68c1a71082d4f614be99e1356bc520128795545ace2e00d5d1'
@@ -257,7 +259,7 @@ def timer_gap(values, *, required=True):
             next_at = datetime.strptime(row['NextElapseUSecRealtime'], '%a %Y-%m-%d %H:%M:%S UTC').replace(tzinfo=ZoneInfo('UTC'))
         except (KeyError, ValueError):
             raise RuntimeError('timer_next_unknown') from None
-        if (next_at - datetime.now(ZoneInfo('UTC'))).total_seconds() < 180:
+        if (next_at - datetime.now(ZoneInfo('UTC'))).total_seconds() < TIMER_RESERVE_SECONDS + OPERATION_BUDGET_SECONDS:
             raise WindowWait('timer_too_close')
 
 
@@ -267,10 +269,14 @@ def assert_guard_state():
         return
     require(writer_snapshot() == GUARD_WRITERS, 'writer_changed_during_ledger_operation')
     timers = timer_snapshot()
-    timer_gap(timers, required=GUARD_TIMERS_REQUIRED)
-    require({name: (row['ActiveState'], row['UnitFileState']) for name, row in timers.items()}
-            == {name: (row['ActiveState'], row['UnitFileState']) for name, row in GUARD_TIMERS.items()},
+    # Reserve the operation budget once at entry. Elapsed time alone is not drift.
+    state_fields = ['LoadState', 'ActiveState', 'UnitFileState']
+    require({name: tuple(row.get(field) for field in state_fields) for name, row in timers.items()}
+            == {name: tuple(row.get(field) for field in state_fields) for name, row in GUARD_TIMERS.items()},
             'timer_state_changed')
+    require({name: row.get('NextElapseUSecRealtime') for name, row in timers.items()}
+            == {name: row.get('NextElapseUSecRealtime') for name, row in GUARD_TIMERS.items()},
+            'timer_next_changed_during_operation')
 
 
 def guard(point, allow_writer_marker=False, action='activate'):
@@ -544,8 +550,27 @@ def daily(point):
             'note': 'Ledger completed; repeat daily action to request the export'}
 
 
+def own_services_idle(units):
+    states = {}
+    for unit in units:
+        loaded = show(unit, 'LoadState')
+        if loaded == 'not-found':
+            states[unit] = {'LoadState': loaded}
+            continue
+        require(loaded == 'loaded', 'own_service_readback_unknown:' + unit)
+        values = {field: show(unit, field) for field in ['MainPID', 'ControlPID', 'ActiveState', 'SubState', 'Job']}
+        require(values['MainPID'].isdigit() and values['ControlPID'].isdigit()
+                and values['ActiveState'] in {'active', 'activating', 'deactivating', 'reloading', 'inactive', 'failed'},
+                'own_service_readback_unknown:' + unit)
+        if service_busy(values):
+            raise WindowWait('wait_for_ledger_or_export_to_finish')
+        states[unit] = {'LoadState': loaded, **values}
+    return states
+
+
 def stop_owned_units(point):
-    units = []
+    owned = []
+    # Validate ownership of all known units before disabling any timer.
     for kind in ['timer', 'service']:
         for prefix in ['jcv-imap-ledger', 'jcv-imap-ledger-export']:
             unit = prefix + '.' + kind
@@ -558,24 +583,25 @@ def stop_owned_units(point):
                         and path.read_bytes() == ASSETS[FILES[name][0]].encode(), 'foreign_ledger_unit_do_not_stop')
             elif not (point / 'activation-intent.json').is_file():
                 continue
-            if show(unit, 'LoadState') == 'not-found':
-                continue
-            if kind == 'timer':
-                run('systemctl', 'disable', '--now', unit)
-            else:
-                run('systemctl', 'stop', unit)
-            # Withdrawal needs jobs stopped, not their failed counters reset.
-            # PID1 can unload an inactive unit between stop and reset-failed.
-            units.append(unit)
-    for unit in [name for name in units if name.endswith('.service')]:
-        require(show(unit, 'MainPID') in {'0', ''} and show(unit, 'ControlPID') in {'0', ''},
-                'wait_for_ledger_or_export_to_finish')
-    return units
+            loaded = show(unit, 'LoadState')
+            require(loaded in {'loaded', 'not-found'}, 'own_unit_readback_unknown:' + unit)
+            if loaded == 'loaded':
+                owned.append(unit)
+    services = [unit for unit in owned if unit.endswith('.service')]
+    own_services_idle(services)  # Busy catch-up exits before mutation; never SIGTERM a writer.
+    stopped = []
+    for unit in [unit for unit in owned if unit.endswith('.timer')]:
+        run('systemctl', 'disable', '--now', unit)
+        stopped.append(unit)
+    # A job already queued before timer disable may have started in between.
+    # Wait for it naturally and retry rollback; never stop a service or remove .writer.
+    idle = own_services_idle(services)
+    return stopped, idle
 
 
 def rollback(point):
-    # Own jobs stop even if later checks discover a concurrent O1 control change.
-    stopped = stop_owned_units(point)
+    # Disable own timers after jobs finish; leave a busy writer running.
+    stopped, idle_services = stop_owned_units(point)
     before_site = site_state()
     require((ROOT / 'current').resolve() in {ROOT / 'releases' / OLD, ROOT / 'releases' / NEW}, 'foreign_current_do_not_overwrite')
     receipt = json.loads((point / 'receipt.json').read_bytes())
@@ -641,6 +667,7 @@ def rollback(point):
     require(site_state() == before_site, 'site_changed_during_withdrawal')
     return {'status': 'WITHDRAWN_EVENTS_RETAINED', 'programCurrent': os.readlink(ROOT / 'current'),
             'site': before_site, 'units': readback(), 'stoppedOwnUnits': stopped,
+            'idleOwnServices': idle_services, 'serviceStopSent': False,
             'retained': ['prediction-ledger including .writer', 'ledger-failures', 'ledger-exports', 'program releases', 'backup']}
 
 
@@ -682,7 +709,7 @@ def cli():
                   'reasonCode': str(error) if isinstance(error, RuntimeError) else type(error).__name__,
                   'mutationStarted': changed, 'withdrawalRequired': changed}
         if waiting:
-            result['retryable'] = str(error) in {'watchdog_window', 'saturday_publisher_window', 'timer_too_close', 'writer_lock_busy', 'writer_running'}
+            result['retryable'] = str(error) in {'watchdog_window', 'saturday_publisher_window', 'timer_too_close', 'writer_lock_busy', 'writer_running', 'wait_for_ledger_or_export_to_finish'}
         if isinstance(error, NativeCommandError):
             result.update(reasonCode='native_command_failed', command=error.command,
                           commandExitCode=error.exit_code, stderrSha256=error.stderr_sha256)

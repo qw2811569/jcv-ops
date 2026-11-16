@@ -121,3 +121,11 @@ C09自然20:00已到財報階段，C09_PASSED_C11_STOP_PER_P4；Assistant確認�
 ## 21:29凍結checks通過：提交／審查
 
 最終9a239bcb清單已跑14步全0；原件.tmp/ops11-ledger-final-check-receipts/20261116T132534Z-6bad68a2，summary SHA 1d0382e3ce52fa15afed984bcab36491523b4e117cd4f670b2d6c80ca375b7cb。worker核28輸出、14 step receipts、目前20來源與QA1394＋65和tar閉包。Node101項、project191項、真CLI2與stage續作1皆零失敗／略過。正式ledger未安裝、point未存；先提交、加足一輪Claude review，過了明早09:07後新point。
+
+## 第十輪修正範圍
+
+第九輪cf47bd6為0B/0M/3m，已由Assistant登錄並加第十輪，三項全修。ledger控制入口與stage/backup開頭要求480秒（180保留＋300預算）；動手後只比writer與timer狀態/絕對Next未變，不因倒數減少誤判撤線。rollback先等兩個own service自然結束，只停timer不派service stop；Persistent stamp保留、不systemctl clean，明早先唯讀lstat與PID/Job。回退後同point重裝stage --reuse-staged→activate→daily，產生器多印stageReuse。新控制2772fb421c88e649e2be8fbadc9a9987fd4aff65f916f352a2a6dbae020dc815；候選07ae、回退52d0與C09五控制均未變。完整checks另跑，cf47bd6..新HEAD審查，前輪101/191不是新source的PASS。
+
+## 22:35新清單外層檢查通過
+
+Assistant在開發機跑完2772的14步、全exit0，worker獨立核28輸出／14 step receipt、20控制來源與project script、QA1394＋65閉包、tar／manifest及unit bytes；Node101、project196、真CLI2與真stage續作1均過、零失敗略過。原件.tmp/ops11-ledger-final-check-receipts/20261116T143207Z-149a9a08，summary SHA c8820d512ced1d0fd8162c91500812f4ad1b7c68fddae1d88524e8c44936e577，independent-readback SHA 96c2571403b19a6a1a4529a80533320d1d5bccca4721c0ffff85dcd7fe9e57b6。本輪checks已取得原件，前述「另跑」停點解除，仍待提交／第十輪cf47bd6..新HEAD審查。正式未變、無首日報告；JC-60依Assistant決定另案、不換07ae候選。明早依原單先唯讀stamp，再C09後新point，不以新測試PASS替代正式讀回。

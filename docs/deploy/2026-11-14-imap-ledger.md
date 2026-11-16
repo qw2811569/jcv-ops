@@ -1,5 +1,43 @@
 # IMAP ledger 正式部署收據
 
+## 2026-11-16 22:32–22:35 Asia/Taipei：第十輪前凍結檢查讀回通過
+
+帳本尚未重新部署，首日報告未產生；本人不用操作。Assistant外層執行新清單2772的完整checks，worker已獨立回核，現在可提交本輪七個路徑並以cf47bd6..新HEAD啟動第十輪唯讀審查。正式productionChanged=false／nativeAcceptance=false，不把開發驗收當正式結果。
+
+```sh
+python3 -B /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-11-task/imap-ledger/outer-checks.py --control-manifest /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-11-task/.tmp/ops11-ledger-control-2772fb421c88e649e2be8fbadc9a9987fd4aff65f916f352a2a6dbae020dc815.json --expected-control-sha 2772fb421c88e649e2be8fbadc9a9987fd4aff65f916f352a2a6dbae020dc815
+```
+
+cwd為本任務工作樹。原件`.tmp/ops11-ledger-final-check-receipts/20261116T143207Z-149a9a08`；14步exit0、28份stdout/stderr hash及14份step receipt與summary逐一相符。worker另核目前二十個控制來源、project check script、QA audit、1394個runtime與65個額外fixture及兩個symlink、P4 tar與manifest逐檔bytes、四個unit及drop-in與凍結assets；全相符，讀回未重跑Node或連正式。
+
+| 原件／釘住項目 | SHA256 |
+| --- | --- |
+| summary.json | c8820d512ced1d0fd8162c91500812f4ad1b7c68fddae1d88524e8c44936e577 |
+| independent-readback.json | 96c2571403b19a6a1a4529a80533320d1d5bccca4721c0ffff85dcd7fe9e57b6 |
+| 控制清單 | 2772fb421c88e649e2be8fbadc9a9987fd4aff65f916f352a2a6dbae020dc815 |
+| 候選tar（未重打） | 07ae0af658019b68c1a71082d4f614be99e1356bc520128795545ace2e00d5d1 |
+| manifest／sourceCommit（未變） | d95c8432cb0380ad955f0ae3b3753a7d94099db25cb9dda4adb1ee05821f0917／3b0a86db66401162299c3823e4683941f4f2048e |
+
+- Node v24.13.1；unit verify與00:05／00:15 Asia/Taipei兩calendar皆exit0，unit verify stderr空。
+- 六組Node依序1、10、30、10、13、37，共101項pass，fail／skip／cancelled／todo皆0。兩項真CLI入口與一項真包stage續作亦OK；均是開發機隔離測試，不是正式報告。
+- project checks十三組依序14、53、10、9、7、4、27、8、5、13、12、21、13，共196項，全OK、0 fail/error/skip；相較前輪191項，增加五項本輪control回歸，非重複計數。
+- 秘密策略對照仍39個case／35個不同輸入，source SHA ced6e991d9d19880717db296b0ebf1ef310ddcd28b5458c9af7401ad520de276；不是全Git歷史或正式匯出內容的秘密掃描。
+- Assistant轉述JC-60已合併217469d，並明定本案維持07ae、不換包；本人若簽JC-60另案小部署。本次未核JC-60來源，也未把它併入候選或正式設定。
+
+本輪來源在checks後未再改，僅補收據／操作文件及唯讀審查brief。正式新point、ledger報告／du／batch與下一次自然publisher、P4私有repo備份、整案PR／秘密掃描／proof／ready均未完成。明早先讀stamp，審查通過後才依操作單保存C09後新point；原9a檢查保留為歷史，不作本版放行。
+
+## 2026-11-16：第九輪三項minor全修，待第十輪檢查／審查
+
+帳本尚未重新部署，首日報告未產生；本人不用操作。第九輪cf47bd6結果0 blocker／0 major／3 minor，Assistant已登錄並加第十輪，決定三項全修；受審範圍cf47bd6..新HEAD，正式仍C09包52d0。本輪沒有連正式，也沒有清stamp或啟停unit。
+
+- 報告原件`.tmp/ops11-ledger-review-r9.txt`，SHA **5dc87e4ce9abf1f2633fa9c6622cbe9043d92f426c10ec634780dd7a94a533d1**。C09原有三個minor另維持，這次沒有修改五個C09來源或P4 tar。
+- m1 before：185秒可進，六秒後179秒被同一180秒門檻誤擋；after：入口改480秒，185秒就不動手，進入後只核writer Invocation／PID及timer LoadState/ActiveState/UnitFileState/絕對Next不變，179秒但排程未變不誤擋。timer改期仍拒。backup亦同一預算，收尾比固定Next。原件`.tmp/ops11-r10-before.json`／`ops11-r10-after.json`是隔離clock重現，不是正式故障注入。
+- m2 before：own MainPID=123時仍派disable timer及stop service；after：先等兩服務PID0、非activating/auto-restart／無queued Job，只disable timer，從不派service stop。timer停用時已有排隊服務開始會留收據等待自然完成再重跑，不刪.writer。新增idleOwnServices與serviceStopSent=false讀回；歷史「不殺writer」文字已加更正，不改寫曾執行的舊回退紀錄。
+- Persistent=true的stamp若涵蓋錯過00:05/00:15，enable可能立刻補跑ledger與export；保留stamp、不systemctl clean，補跑符合每日結算／備份目的，daily會先等再要新Invocation。新唯讀`.tmp/ops11-read-ledger-timer-stamps.py`只讀stamp型態／大小／UTC與台北mtime及own services PID/Job／.writer，明早新point前由Assistant跑；目前尚無真stamp結果。
+- m3 操作單補同point回退後stage --reuse-staged→activate→daily，產生器額外印stageReuse；首次stage與重裝stageReuse擇一，不把五條全跑。保留既有tar、release、事件、舊attempt，跨日要停下重排。
+- 本機Python91項全過：control53、stage11（真包續作1）、transport9、export14、CLI綁定／unit4；產生器七個合成正負件、stamp probe八個idle條件與AST通過。原件`.tmp/ops11-review10-local-checks/summary.json`，SHA **dd4b9d65e1323aac9e398a4f661cfc45d95f6c76a5d2c7ef11d03cf817529298**。沒有Node、正式連線或Herdr操作，不能當本輪完整外層PASS。
+- 新清單 **2772fb421c88e649e2be8fbadc9a9987fd4aff65f916f352a2a6dbae020dc815**，二十個來源；tar07ae／manifestd95c／source3b0a86d及rollback52d0未變。舊9a只屬cf47前輪已驗版，本輪控制來源有改，必須跑新清單checks再提交審查。13:25–13:29 UTC的101/191 PASS保留歷史，不套到新source；新2772結果由上方22:32節取代本節待檢查停點。
+
 ## 2026-11-16 21:25–21:29 Asia/Taipei：帳本最終凍結驗收通過，待提交審查
 
 帳本尚未重新部署，首日報告未產生；本人不用操作。Assistant外層跑完最終凍結檢查，worker已逐份獨立核對，通過後可提交並啟動新一輪Claude唯讀審查。正式機仍C09包52d0，本次productionChanged=false／nativeAcceptance=false，不把開發驗收當成正式報告、匯出或地圖發布。
@@ -838,7 +876,7 @@ stage 或 activate 有改控制檔而任何必要檢查失敗時，外層在確�
 python3 -B imap-ledger/outer-operate.py rollback --restore-point '<POINT>' --expected-control-sha 33498d13f5dd3f3f6bd1859b23498a0d8f1e9a444b98dfe2c1acf5e43eb0116a
 ```
 
-會停用兩個新增 timer，等 ledger/export 的 MainPID 為零；不殺 writer、不移除 `.writer`。核對現場 control 仍等於本次安裝或原備份 bytes，防止覆蓋 JC-51／其他維運修改；恢復保存的 wrapper、allowlist、helper、設定與 unit 原件，刪除的只會是本次明確新建控制檔。切回原 program `7ac2b616...65291`（兩個舊 runtime 檔恢復、新版旁路不再呼叫），daemon-reload，讀回原 timer 與切換前後 site SHA 一致。保留 prediction-ledger、failure、export、全部 release、backup、暫存與 journal；不走會回滾地圖 payload 的 legacy `rollback`。
+〔歷史文字更正：當時實作仍會systemctl stop服務，以下「不殺writer」說法與程式不一致；第十輪已改成等服務自然結束、只停timer，見本收據最新段。〕會停用兩個新增 timer，等 ledger/export 的 MainPID 為零；不殺 writer、不移除 `.writer`。核對現場 control 仍等於本次安裝或原備份 bytes，防止覆蓋 JC-51／其他維運修改；恢復保存的 wrapper、allowlist、helper、設定與 unit 原件，刪除的只會是本次明確新建控制檔。切回原 program `7ac2b616...65291`（兩個舊 runtime 檔恢復、新版旁路不再呼叫），daemon-reload，讀回原 timer 與切換前後 site SHA 一致。保留 prediction-ledger、failure、export、全部 release、backup、暫存與 journal；不走會回滾地圖 payload 的 legacy `rollback`。
 
 若 rollback 發現 foreign program／helper／wrapper／控制檔或 source drift，就停止並保留；不得覆蓋新狀態。最短告警命令（只在真實失敗發生後由外層執行，body 用實際固定原因碼）：
 

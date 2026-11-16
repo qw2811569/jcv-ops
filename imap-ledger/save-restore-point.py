@@ -30,6 +30,8 @@ UNITS = ['jcv-imap.service', 'jcv-imap.timer', 'jcv-imap-watchdog.service',
          'jcv-imap-ledger-export.service', 'jcv-imap-ledger-export.timer']
 BACKUP_DIRECTORY = None
 MUTATION_STARTED = False
+TIMER_RESERVE_SECONDS = 180
+OPERATION_BUDGET_SECONDS = 300
 
 
 class WindowWait(RuntimeError):
@@ -121,14 +123,16 @@ def main():
                 raise WindowWait('writer_running')
             writers[unit] = show(unit,'InvocationID')
         require(not (DATA / 'prediction-ledger/.writer').exists() and not (DATA / 'prediction-ledger/.writer').is_symlink(), 'ledger_writer_exists')
+        timers = {}
         for unit in ['jcv-imap.timer', 'jcv-imap-watchdog.timer']:
             require(show(unit, 'LoadState') == 'loaded' and show(unit, 'ActiveState') == 'active'
                     and show(unit, 'UnitFileState') == 'enabled', 'timer_state_changed')
+            timers[unit] = {prop: show(unit, prop) for prop in ['LoadState', 'ActiveState', 'UnitFileState', 'NextElapseUSecRealtime']}
             try:
-                next_at = datetime.strptime(show(unit,'NextElapseUSecRealtime'), '%a %Y-%m-%d %H:%M:%S UTC').replace(tzinfo=ZoneInfo('UTC'))
+                next_at = datetime.strptime(timers[unit]['NextElapseUSecRealtime'], '%a %Y-%m-%d %H:%M:%S UTC').replace(tzinfo=ZoneInfo('UTC'))
             except ValueError:
                 raise RuntimeError('timer_next_unknown') from None
-            if (next_at - datetime.now(ZoneInfo('UTC'))).total_seconds() < 180:
+            if (next_at - datetime.now(ZoneInfo('UTC'))).total_seconds() < TIMER_RESERVE_SECONDS + OPERATION_BUDGET_SECONDS:
                 raise WindowWait('timer_too_close')
         program = (BASE / 'current').resolve(strict=True)
         require(program == BASE / 'releases' / OLD, 'program_changed_since_preflight')
@@ -216,6 +220,8 @@ def main():
         for unit, invocation in writers.items():
             require(show(unit,'MainPID') == '0' and show(unit,'ControlPID') == '0'
                     and show(unit,'InvocationID') == invocation, 'writer_changed_during_backup')
+        require({unit: {prop: show(unit, prop) for prop in before} for unit, before in timers.items()} == timers,
+                'timer_changed_during_backup')
         for row in inventory:
             path = Path(row['path']); meta = path.lstat()
             require(not path.is_symlink() and digest(path) == row['sha256']

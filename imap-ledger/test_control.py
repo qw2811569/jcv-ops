@@ -179,6 +179,35 @@ class GuardBoundary(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,'timer_state_changed'):
                 module.timer_gap({'timer':row})
 
+    def test_entry_reserves_operation_budget_and_postcheck_ignores_elapsed_clock(self):
+        class Clock(datetime):
+            value = (2026, 11, 17, 1, 31, 55)
+            @classmethod
+            def now(cls, tz=None): return cls(*cls.value, tzinfo=tz)
+        timers = {'watchdog': {'LoadState': 'loaded', 'ActiveState': 'active', 'UnitFileState': 'enabled',
+                  'NextElapseUSecRealtime': 'Tue 2026-11-17 01:35:00 UTC'}}
+        writers = {'publisher': {'MainPID': '0', 'ControlPID': '0', 'InvocationID': 'a'}}
+        for module in [control, stage]:
+            with patch.object(module, 'datetime', Clock), patch.object(module, 'GUARD_TIMERS', timers), \
+                 patch.object(module, 'GUARD_WRITERS', writers), patch.object(module, 'writer_snapshot', return_value=writers), \
+                 patch.object(module, 'timer_snapshot', return_value=timers):
+                Clock.value = (2026, 11, 17, 1, 31, 55)
+                with self.assertRaisesRegex(module.WindowWait, 'timer_too_close'): module.timer_gap(timers)
+                Clock.value = (2026, 11, 17, 1, 27, 0)  # Exactly 180 + 300 seconds.
+                module.timer_gap(timers)
+                Clock.value = (2026, 11, 17, 1, 32, 1)  # Same schedule, now only 179 seconds.
+                module.assert_guard_state()
+
+    def test_postcheck_rejects_retiming_even_with_an_unchanged_writer(self):
+        timers = {'watchdog': {'LoadState': 'loaded', 'ActiveState': 'active', 'UnitFileState': 'enabled',
+                  'NextElapseUSecRealtime': 'Tue 2026-11-17 01:35:00 UTC'}}
+        changed = {'watchdog': {**timers['watchdog'], 'NextElapseUSecRealtime': 'Tue 2026-11-17 02:05:00 UTC'}}
+        writers = {'publisher': {'MainPID': '0', 'ControlPID': '0', 'InvocationID': 'a'}}
+        for module in [control, stage]:
+            with patch.object(module, 'GUARD_TIMERS', timers), patch.object(module, 'GUARD_WRITERS', writers), \
+                 patch.object(module, 'writer_snapshot', return_value=writers), patch.object(module, 'timer_snapshot', return_value=changed):
+                with self.assertRaisesRegex(RuntimeError, 'timer_next_changed_during_operation'): module.assert_guard_state()
+
     def test_same_pid_with_a_new_invocation_is_rejected(self):
         for module in [control, stage]:
             before={'publisher':{'MainPID':'0','ControlPID':'0','InvocationID':'a'}}
@@ -470,7 +499,61 @@ class LifecycleBoundary(unittest.TestCase):
         self.assertNotEqual(result['acceptanceFile'], old.name)
 
 
-    def test_own_jobs_stop_before_foreign_control_drift_is_reported(self):
+    @staticmethod
+    def _idle_own_show(unit, field):
+        return {'LoadState': 'loaded', 'MainPID': '0', 'ControlPID': '0', 'ActiveState': 'inactive',
+                'SubState': 'dead', 'Job': '0'}.get(field, '0')
+
+    def _owned_units(self):
+        for kind in ['timer', 'service']:
+            for prefix in ['jcv-imap-ledger', 'jcv-imap-ledger-export']:
+                unit = prefix + '.' + kind
+                path = self.config.parent / unit
+                path.write_text('synthetic owned unit\n')
+                self.root_owned.add(path)
+                self.files[str(path)] = (unit, 0o644)
+                self.assets[unit] = 'synthetic owned unit\n'
+
+    def test_rollback_waits_for_running_catchup_without_stopping_or_removing_writer(self):
+        self._owned_units()
+        marker = self.data / 'prediction-ledger/.writer'
+        marker.mkdir(parents=True)
+        calls = []
+        def show(unit, field):
+            if unit.endswith('.service') and field == 'MainPID': return '123'
+            return self._idle_own_show(unit, field)
+        with patch.object(control, 'show', show), patch.object(control, 'run', lambda *args: calls.append(args) or ''):
+            with self.assertRaisesRegex(control.WindowWait, 'wait_for_ledger_or_export_to_finish'):
+                control.rollback(self.point)
+        self.assertEqual(calls, [])
+        self.assertTrue(marker.is_dir())
+        self.assertEqual((self.root / 'current').resolve(), self.new)
+
+    def test_queued_catchup_after_timer_disable_is_waited_for_without_service_stop(self):
+        self._owned_units()
+        calls = []
+        def command(*args): calls.append(args); control.mark_mutation(); return ''
+        def show(unit, field):
+            if calls and unit.endswith('.service') and field == 'ActiveState': return 'activating'
+            return self._idle_own_show(unit, field)
+        with patch.object(control, 'show', show), patch.object(control, 'run', command):
+            with self.assertRaisesRegex(control.WindowWait, 'wait_for_ledger_or_export_to_finish'):
+                control.rollback(self.point)
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(all(row[:3] == ('systemctl', 'disable', '--now') for row in calls))
+        self.assertFalse(any(row[:2] == ('systemctl', 'stop') for row in calls))
+        self.assertEqual((self.root / 'current').resolve(), self.new)
+
+    def test_zero_pid_with_a_queued_service_job_is_still_waited_for(self):
+        self._owned_units()
+        def show(unit, field):
+            if unit.endswith('.service') and field == 'Job': return '123 start'
+            return self._idle_own_show(unit, field)
+        with patch.object(control, 'show', show):
+            with self.assertRaisesRegex(control.WindowWait, 'wait_for_ledger_or_export_to_finish'):
+                control.stop_owned_units(self.point)
+
+    def test_owned_timers_disable_without_service_stop_before_foreign_drift(self):
         calls = []
         for kind in ['timer', 'service']:
             for prefix in ['jcv-imap-ledger', 'jcv-imap-ledger-export']:
@@ -482,12 +565,12 @@ class LifecycleBoundary(unittest.TestCase):
                 self.assets[unit] = 'synthetic owned unit\n'
         helper = self.root / 'bin/imap-admin'
         helper.write_bytes(b'# concurrent owner change\n')
-        with patch.object(control, 'show', lambda unit, field: 'loaded' if field == 'LoadState' else '0'), patch.object(control, 'run', lambda *args: calls.append(args) or ''):
+        with patch.object(control, 'show', self._idle_own_show), patch.object(control, 'run', lambda *args: calls.append(args) or ''):
             with self.assertRaisesRegex(RuntimeError, 'foreign_helper_do_not_overwrite'):
                 control.rollback(self.point)
         for prefix in ['jcv-imap-ledger', 'jcv-imap-ledger-export']:
             self.assertIn(('systemctl', 'disable', '--now', prefix + '.timer'), calls)
-            self.assertIn(('systemctl', 'stop', prefix + '.service'), calls)
+            self.assertNotIn(('systemctl', 'stop', prefix + '.service'), calls)
             self.assertNotIn(('systemctl', 'reset-failed', prefix + '.service'), calls)
         self.assertEqual(helper.read_bytes(), b'# concurrent owner change\n')
         self.assertEqual((self.root / 'current').resolve(), self.new)
@@ -512,7 +595,7 @@ class LifecycleBoundary(unittest.TestCase):
             if field == 'LoadState':
                 path = self.home / 'etc' / unit
                 return 'loaded' if path.exists() else 'not-found'
-            return '0'
+            return self._idle_own_show(unit, field)
         with patch.object(control, 'run', command), patch.object(control, 'show', show):
             first = control.rollback(self.point)
             second = control.rollback(self.point)
@@ -521,7 +604,7 @@ class LifecycleBoundary(unittest.TestCase):
         self.assertEqual((self.root / 'current').resolve(), self.old)
         for prefix in ['jcv-imap-ledger', 'jcv-imap-ledger-export']:
             self.assertIn(('systemctl', 'disable', '--now', prefix + '.timer'), calls)
-            self.assertIn(('systemctl', 'stop', prefix + '.service'), calls)
+            self.assertNotIn(('systemctl', 'stop', prefix + '.service'), calls)
         self.assertFalse(any(args[:2] == ('systemctl', 'reset-failed') for args in calls))
 
     def prepare_daily(self):

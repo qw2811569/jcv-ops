@@ -30,6 +30,8 @@ MUTATION_STARTED = False
 GUARD_WRITERS = None
 GUARD_TIMERS = None
 GUARD_TIMERS_REQUIRED = True
+TIMER_RESERVE_SECONDS = 180
+OPERATION_BUDGET_SECONDS = 300
 
 
 class WindowWait(RuntimeError):
@@ -155,7 +157,7 @@ def timer_gap(values, *, required=True):
             next_at = datetime.strptime(row['NextElapseUSecRealtime'], '%a %Y-%m-%d %H:%M:%S UTC').replace(tzinfo=ZoneInfo('UTC'))
         except (KeyError, ValueError):
             raise RuntimeError('timer_next_unknown') from None
-        if (next_at - datetime.now(ZoneInfo('UTC'))).total_seconds() < 180:
+        if (next_at - datetime.now(ZoneInfo('UTC'))).total_seconds() < TIMER_RESERVE_SECONDS + OPERATION_BUDGET_SECONDS:
             raise WindowWait('timer_too_close')
 
 
@@ -165,10 +167,14 @@ def assert_guard_state():
         return
     require(writer_snapshot() == GUARD_WRITERS, 'writer_changed_during_ledger_operation')
     timers = timer_snapshot()
-    timer_gap(timers, required=GUARD_TIMERS_REQUIRED)
-    require({name: (row['ActiveState'], row['UnitFileState']) for name, row in timers.items()}
-            == {name: (row['ActiveState'], row['UnitFileState']) for name, row in GUARD_TIMERS.items()},
+    # Reserve the operation budget once at entry. Elapsed time alone is not drift.
+    state_fields = ['LoadState', 'ActiveState', 'UnitFileState']
+    require({name: tuple(row.get(field) for field in state_fields) for name, row in timers.items()}
+            == {name: tuple(row.get(field) for field in state_fields) for name, row in GUARD_TIMERS.items()},
             'timer_state_changed')
+    require({name: row.get('NextElapseUSecRealtime') for name, row in timers.items()}
+            == {name: row.get('NextElapseUSecRealtime') for name, row in GUARD_TIMERS.items()},
+            'timer_next_changed_during_operation')
 
 
 def show(unit, field):
