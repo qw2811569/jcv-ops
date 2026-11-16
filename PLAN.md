@@ -99,6 +99,7 @@ files: [imap-monitor/**, docs/ops17-monitor.md, scripts/check.py]
 - [ ] recipe proof、手機桌面預覽與 Herdr ready {#imap-monitor-proof}
 
 ## decisions
+- 2026-11-17 OPS-19：只新增開發機唯讀收件工具、持久 user unit 範本、fixture 測試與 `docs/deploy/ledger-inbox.md`，不部署正式檔、不啟用 timer、不碰 P4。U1 固定 SSH／metadata／shared-context gate 與穩定批次讀取；U2 manifest 逐檔 hash／bytes、原子收件、重複／衝突與中斷收據；U3 台北 00:40 unit、安裝／停用與外層初跑指令。正負驗收用隔離 fixture 及 `scripts/check.py`；正式 dry-run／真跑／兩批驗 hash／productionChanged=false 由 Assistant 外層代跑。失敗保留收據及拒收原件、不覆寫既有收件；復原只停用開發 timer，不動正式。現況及未證明項目見同份交付文件，Herdr ready 另受 fresh-eyes／proof gate 約束。
 - 2026-11-16 OPS-17：依 brief 部署 JC-53 正式監看，sender disabled；執行單位、授權與驗收見 `docs/ops17-monitor.md`，只改 `imap-monitor/` 及本任務文件／檢查。外層 Assistant t2d 負責正式執行，先唯讀、審查後 activate，不動 P4 repo／publisher／帳本／P3。
 - 2026-11-14 OPS-13：依本人題 1 A 搬遷固定 JAB-5 原件與現用 review-policy，不改規則或 P1／P3／P4；實作及驗收見 `docs/herdr-source-migration.md`。來源切換採 jcv-ops 已提交版本匯出，保留設定備份與 SHA 防護還原。
 - 2026-11-13 APP-26 第一輪審查發現救援失敗被尾端 describe 掩蓋，且無條件結束看守。Assistant 同意離線修正並加最後一輪；必須確認 RUNNING 才標記 complete／停止看守，否則回傳失敗並由背景看守重試。換型擱置與不申請配額的界線不變。

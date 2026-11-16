@@ -1,0 +1,12 @@
+[Unit]
+Description=Collect IMAP ledger exports daily at 00:40 Taipei
+
+[Timer]
+OnCalendar=*-*-* 00:40:00 Asia/Taipei
+Persistent=true
+AccuracySec=1s
+RandomizedDelaySec=0
+Unit=jcv-imap-ledger-inbox.service
+
+[Install]
+WantedBy=timers.target
