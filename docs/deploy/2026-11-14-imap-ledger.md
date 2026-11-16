@@ -1,5 +1,128 @@
 # IMAP ledger 正式部署收據
 
+## 2026-11-17 03:25 Asia/Taipei：全部兩批事件清冊已讀回核對
+
+帳本已在正式機執行，首日手動報告為`/var/lib/jcv-imap/prediction-ledger/daily/5ef1dfa1a48979cf2fd7b265c1a2215bad46503d3ee5e6b157b118f9e81584f0.json`。本人不用動手；補跑批次與手動批次的完整manifest／receipt／事件SHA已齊，接著提交本收據與r10文字修正，等15:10自然主publisher。報告仍interrupted／樣本0，GitHub備份尚未完成。
+
+Assistant在本任務開發機cwd外層唯讀執行：
+
+```sh
+python3 -B /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-11-task/.tmp/ops11-read-deployed-ledger.py
+```
+
+原件`.tmp/ops11-deployed-ledger-receipts/20261116T192531Z-e7a1de99`，SSH0／stderr空／productionChanged=false；shared-context PASS revision139，host/project/id與07ae current均相符。worker核stdout/stderr與probe SHA，保存probe等本機固定REMOTE。transport SHA e7e1ee88c4cdf6e754f2990d4ec78c87992519fb377c2d698bd86ac21fad0ba5；stdout SHA ef5280eb9f20c9945dca2a40457b828feb1b52e1440e3727738d458e7ee55adf；probe SHA 996f49d3048471ed35775e3871f12dd1d79e1d6e3d264fadfe605b5c07e5c2f6。獨立核對`.tmp/ops11-batches-independent-readback.json`，SHA **8a6870ddac1541ffa96e415e2aa0fab15f3b0658c59ff659eeb04abc98981233**。
+
+| 正式ledger-exports下批次 | manifest SHA256 | receipt SHA256 | export InvocationID |
+| --- | --- | --- | --- |
+| batch-20261117T031546+0800-c485d70c | 660825919968e0836046e13fc41785b4ba90094833ca3dcbd47de94161cbc6fc | 9234b0fc63f16e5f15ee9205cadbc7188083c9fecb9d8d884786a626c4740655 | 6a50b2045e024026b8681f2063550c60 |
+| batch-20261117T031804+0800-325a3ac4 | 4e4b2fbc17e2c155e49d812d9783dbfbe54de0f6b031aaa074e146e918df1fc0 | efb84741760cfa5579aeac3ff5a747c07ec16c2785c30802f657379dcc61df54 | 14ea63e14e04439ba9c8c3f79880d068 |
+
+兩批各1事件／1154 bytes，共2事件／2308 bytes；第一批為Persistent補跑，事件daily/6fad9d22bd52e4d5f54accf361df023c7599f3687af8d388a7cfd16ae340e6b5.json；第二批為手動驗收，事件daily/5ef1dfa1a48979cf2fd7b265c1a2215bad46503d3ee5e6b157b118f9e81584f0.json。原生probe逐事件核實內容SHA／bytes、manifest與receipt吻合；worker比對兩份報告與兩批清冊一對一、批次集合等於03:19權限清冊，沒有漏補跑那批。批次根owner998:998／0700，事件998:998／0600。
+
+兩報告皆asOfDate=2026-11-16、reportStatus=interrupted、independentSamples=0、externalCalls三類各0；native服務皆success／exit0且PID0，最新ledger Invocation=ee14e87d31b84005aa1137010d5db83c，export Invocation=14ea63e14e04439ba9c8c3f79880d068。這補齊下方03:19節「首批SHA待讀」的歷史停點，不把沒有樣本寫成預測成效通過。
+
+P4收全部兩批走普通PR，兩receipt的backupSuccessful均false；githubBackupSuccessful仍false。15:10新自然Invocation／07ae不可變收據、GitHub讀回、整案PR／秘密掃描、proof／preview與最終提交review紀錄尚待完成，未ready。此次只補三份文件；控制2772二十來源與project script不變，不重跑Node或正式變更。
+
+## 2026-11-17 03:14–03:19 Asia/Taipei：正式帳本已執行，七份操作收據核對通過
+
+帳本已在正式機執行，首日報告為`/var/lib/jcv-imap/prediction-ledger/daily/5ef1dfa1a48979cf2fd7b265c1a2215bad46503d3ee5e6b157b118f9e81584f0.json`。本人不用動手；接續只需補查全部匯出批次的完整SHA及等待15:10自然主publisher。reportStatus=interrupted、independentSamples=0，這證明帳本入口與日報產出，不代表預測成效通過。githubBackupSuccessful仍false。
+
+Assistant在開發機外層執行03:14–03:19的核准步驟，判斷此空檔符合避watchdog／主流程與15:00前的限制，將建議09:14提前；沒有改排程。候選07ae、控制2772、C09回退52d0及部署日11/17均未變，JC-60未併入。本worker先保存轉述草稿，再逐份回核下列原件，沒有從worker連正式機。
+
+### 原件、SHA與執行順序
+
+原件共同根`.tmp/ops11-ledger-operation-receipts/`。七份transport均REMOTE_RESULT_RECORDED／SSH0／stderr空、shared-context PASS、control2772；worker核十四份輸出hash、每動作來源SHA與凍結清單一致。backup→stage→activate→daily三次pending→完成，均同point與11/17日期。
+
+| 動作／原件目錄 | stdout.status | stdout SHA256 |
+| --- | --- | --- |
+| backup／20261116T191432Z-2856384b | RESTORE_POINT_SAVED_RUNTIME_UNCHANGED | 9fd7b03addebb3fb3acd38f998dbeac41274c1e59053492a10b9f811d5daac50 |
+| stage／20261116T191513Z-cf921d77 | STAGED_PINNED_NOT_ACTIVATED | 2eeb427b250e419699beaf7583d6c31ac7eec27092f46db34ad23d10520b5d2f |
+| activate／20261116T191541Z-97e3e2f0 | INSTALLED_ACCEPTANCE_PENDING | 163594666077b35e0cffcf6fd912a23e7979b3be9f102de8428716fc83643c48 |
+| daily／20261116T191605Z-a915b3d6 | NATIVE_SERVICE_PENDING | ba1dba23a498e36706bc973e05ce68ece09ab33384662f2ea88fb1fa5e08681e |
+| daily／20261116T191709Z-5dc5a693 | NATIVE_SERVICE_PENDING | 1278f86360378b2223950171ea4789c240023c69a768635a58159b857b176677 |
+| daily／20261116T191802Z-28d6a21d | NATIVE_SERVICE_PENDING | 428ef0057747655640a9bc2f16d4564f3a8981799c3de24db7710078e10744b3 |
+| daily／20261116T191854Z-7e077dd7 | DAILY_AND_EXPORT_EXECUTED | fb26e477cd5badb78cdb5ba1f7ddeaca3641158aff63db6e95151a3c8d526681 |
+
+獨立核對原件`.tmp/ops11-deployed-independent-readback.json`，SHA **102d1ec5856022d6353ebd163a328732b345139f98b7768cdcc5ffc2e6e29569**；內含各transport SHA、完整報告／匯出摘要與stamp實讀。本次核對只讀開發機已保存收據，不重跑Node、正式部署或手動publisher。
+
+- 02:57唯讀原件`.tmp/ops11-ledger-timer-state-receipts/20261116T185713Z-b1a3d857`：host/project/id符合jcv-dev／jcv-dev-joyce-20260605／6713727124463636319，主與watchdog RandomizedDelayUSec皆0，ledger服務原先閒置；probe等本機唯讀原件、stdout/stderr SHA相符。兩stamp為root:root／0644／0 bytes，mtime台北11/16 11:56:38（export .052769、ledger .055769），均保留、不clean。
+- 新回復點`/opt/jcv-imap/backups/ops11-ledger-20261117T031433+0800-29fda701`，保存C09 manifest34775f08、previousApprovedTarSaved=true、runtimeChanged=false。commands原件`.tmp/ops11-ledger-command-receipts/20261116T191500Z-47e35ad7/commands.json`，SHA faf5945d3b324abdd6526570a113530fc933eaa1c13d19ccdfcbe4d47f156676，真point／2772／07ae相符。這次回退到52d0，不是7ac。
+- stage新增20個精確ledger gate paths、tar07ae／manifestd95c相符，current仍52d0。activate切program到07ae，acceptanceFile daily-attempt-2026-11-17-1a980a3883c44082820bfd2e74b07ffd.json；site/current及status SHA與這次point相同，未發布或改route。
+- 合併unit與timer已按controller的全部斷言重新核對：User/Group jcv-imap、PrivateNetwork=yes、ProtectSystem=strict、ProtectHome=yes、NoNewPrivileges=yes、UMask0077；相對daily入口、WorkingDirectory=current、30min timeout。00:05／00:15台北排程與原主timer active/enabled；export有限重試與記憶體上限相符。三資料根及子目錄998:998／0700、報告與匯出檔0600。
+
+### 首日報告與實測
+
+報告asOfDate=2026-11-16、generatedAt=2026-11-16T19:16:07.203Z，reportStatus=interrupted、independentSamples=0，externalCalls={ai:0,finmind:0,other:0}。原生驗收核報告內容hash等檔名；worker核結果原件與owner/mode。Persistent補跑ledger／export於19:15:45Z／19:15:46Z成功，手動ledger於19:16:07Z、export於19:18:04Z亦Result=success／ExecMainStatus0。第一次補跑不冒稱手動驗收。
+
+FinMind前後SHA完全相同：calls=0b1c5bf282e6c17ce0b948fe944983c74d84227826dfab6f627658582cf61252；quota=dfc4350ad3eeb6dde971de39df5690202e205e6435979fe888e345e6c337cc59。du真輸出：
+
+```text
+10500	/var/lib/jcv-imap/prediction-ledger
+32264	/var/lib/jcv-imap/ledger-exports
+```
+
+### 全部事件批次（包含補跑）
+
+| 正式目錄 | 已讀回的證據 | 尚待補查 |
+| --- | --- | --- |
+| /var/lib/jcv-imap/ledger-exports/batch-20261117T031546+0800-c485d70c | Persistent補跑批；0700，事件daily/6fad9d22bd52e4d5f54accf361df023c7599f3687af8d388a7cfd16ae340e6b5.json為0600；manifest/receipt均存在0600 | manifest／receipt完整SHA、eventCount與bytes及Invocation |
+| /var/lib/jcv-imap/ledger-exports/batch-20261117T031804+0800-325a3ac4 | 手動批，manifest 4e4b2fbc17e2c155e49d812d9783dbfbe54de0f6b031aaa074e146e918df1fc0；1事件／1154 bytes；Invocation 14ea63e14e04439ba9c8c3f79880d068；事件daily/5ef1dfa1a48979cf2fd7b265c1a2215bad46503d3ee5e6b157b118f9e81584f0.json，owner998:998／0600 | 再與全部批次唯讀清冊一起收回 |
+
+P4要收上述**全部batch-***，不只手動那批；githubBackupSuccessful=false，沒有宣稱GitHub備份完成。補查腳本`.tmp/ops11-read-deployed-ledger.py`已備，重用固定SSH與shared check，只讀manifest／receipt及白名單事件SHA、報告摘要、unit／stamp；正式零寫入，本機寫.tmp/ops11-deployed-ledger-receipts。尚未執行此補查，不填假首批SHA。
+
+### 回退入口與未完成事項
+
+若後續讀回不符，保留收據並依同point執行（只有真的需要撤線時才跑）：
+
+```sh
+python3 -B /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-11-task/imap-ledger/outer-operate.py rollback --restore-point /opt/jcv-imap/backups/ops11-ledger-20261117T031433+0800-29fda701 --control-manifest /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-11-task/.tmp/ops11-ledger-control-2772fb421c88e649e2be8fbadc9a9987fd4aff65f916f352a2a6dbae020dc815.json --expected-control-sha 2772fb421c88e649e2be8fbadc9a9987fd4aff65f916f352a2a6dbae020dc815
+```
+
+先等兩個own service閒置，停timer後二次busy是exit2＋alert，重跑同點先75等完成；不送service stop、不刪.writer或事件。成功須WITHDRAWN_EVENTS_RETAINED、current52d0及原wrapper／unit讀回，不拿「已送出」當回退成功。
+
+待完成：全部batch完整清冊、15:10自然主publisher新Invocation／07ae不可變收據、P4普通PR／GitHub核SHA、整案PR／秘密掃描、proof發布及手機／桌面preview、最終提交review紀錄與ready。兩處r10文字與本次正式收據一併待提交，不把後來文件冒稱49a80ef已審。
+
+## 2026-11-16：第十輪已登錄，兩項文字修正併部署收據
+
+帳本尚未重新部署，首日報告未產生；本人不用操作。Assistant回報49a80ef第十輪0 blocker／0 major／2 minor已登錄，前輪三minor全修；worker已讀報告原件核被審SHA。兩個新minor依Assistant決定只補文件、不另加審查輪，併部署後收據提交，不把後續文件冒稱第十輪已審。
+
+- 報告.tmp/ops11-ledger-review-r10.txt，SHA **a30d97c2ed803c3efc8bf305fb40f1fe01debd2faae7274b9285e56ee227e621**。進場文字已把writer PID0與雙flock移回開頭；動手後只是取消剩餘秒數重查，writer／timer快照斷言仍在。
+- 回退文字已分第一次busy的WAIT_WINDOW／75、停timer後第二次busy的STOP_NEEDS_WITHDRAWAL_RECEIPT／2＋alert；後者留原件，重跑同point先75等服務閒置。沒有改controller行為。
+- 完整晨間清單[2026-11-17-imap-ledger-redeployment.md](2026-11-17-imap-ledger-redeployment.md)：09:00唯讀stamp，09:14開始新C09後point；安全窗為:14–:26、:44–:56，再用真point列stage／activate／daily／rollback。兩次自然C09判準均過，候選仍07ae、控制2772、回退52d0；JC-60另案。
+- 唯讀stamp probe補RandomizedDelayUSec／AccuracyUSec、watchdog.service writer及site/current等lstat；不改服務或檔案。檔案SHA 5165b30824883976e764cdd135c1041e9cfc8f9a3fe625f3555c22e2d06727f7，REMOTE SHA 8bcc1ab6a2ecf70839979223668b99b57865b32e4f4e8f8d1448c50c7a524696。本機AST與八個idle條件通過，僅有systemctl show；尚未在正式執行，不能填明早stamp實值。
+- .tmp/ops11-morning-checklist-local-check.json保存本機讀回檢查；二十控制來源、project script與二十ledger gate paths仍綁2772。只補文件與唯讀probe，沒有重跑Node／正式操作，也未重打P4 tar。
+
+## 2026-11-16 22:48 Asia/Taipei：C09自然主流程再次符合P4通過判準
+
+帳本尚未重新部署，首日報告未產生；本人不用操作。Assistant外層唯讀讀回22:40自然主流程，與20:00一致：full／G-DATA-03且有本次財報索引，依P4指定判準為C09已過、停在既有C11缺件；未發布新地圖。正式current仍C09包52d0，帳本候選維持07ae，新point與帳本安裝仍留明早。
+
+```sh
+python3 -B /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-11-task/.tmp/ops11-read-c09-run-evidence.py --scheduled-at '2026-11-16T22:40:00+08:00'
+```
+
+cwd為本任務工作樹。原件`.tmp/ops11-c09-run-evidence-receipts/20261116T144800Z-9e2e3e8d`，SSH0、stderr空、productionChanged=false；worker重算輸出與probe SHA，probe等於本機固定REMOTE。shared-context外層PASS revision139／bf7e7fffc494317493b09fc732270e21fac74889465cb899cdafd282db0daaba；native host/project/id仍jcv-dev／jcv-dev-joyce-20260605／6713727124463636319。
+
+| 原件 | SHA256 |
+| --- | --- |
+| transport.json | c96660385aa9245c8b11266e02ebcc8cc2ec990432de1a8b22f4dd304c4c3b30 |
+| stdout.txt | 68a59146831876dbdc6b0d24807de87a9c41168bb38d96c3e1e2280b33c14c7e |
+| probe.py | 47083c5312a9af9fad1da5604ca2d166b13372639ceb805c80749f03ba26b4e0 |
+| worker independent-readback | ecdd3eb3a0821302ae2ed953ad2381a72a3dccca5c33998a3760d058b89d341f |
+
+- InvocationID=05ae80af18254028a7fd2c514cc2fef8；service台北22:40:00–22:40:46，ExecMainStatus=2、Result=exit-code、MainPID/ControlPID皆0。attempt=e71dbdec-a611-4547-8215-be6060cc1f36，起迄2026-11-16T14:40:01.458Z–2026-11-16T14:40:46.619Z；finish原件`/var/lib/jcv-imap/runs/attempts/e71dbdec-a611-4547-8215-be6060cc1f36-finish.json`，SHA 0eac8187f468021968116b967cc31f5c85ca0824658f301de409dce0fd529351，start SHA 9ac0da1663198dbcc50bb7b73a5a96e23a78167edea58fcce5a554ff60ee61ac。
+- report=STOP／G-DATA-03／full，date與runDate皆2026-11-16、finmindCalls=0、stopDetail缺席。journal19筆、GateError原文0；publishedRelease=null，不能寫成地圖恢復或發布成功。
+- 本窗**新增raw檔0、bytes0**；七個新時段索引含三份財報，皆重用既有CAS內容。financialRawDuringAttempt=true指本次fetchedAt綁到可驗財報raw，不能改寫成新增三個財報檔。probe核gzip解壓SHA與長度，worker在本機核收據完整性及fetchedAt落在attempt內。
+
+| 財報來源 | 本次index SHA256 | raw SHA256 | 本次fetchedAt |
+| --- | --- | --- | --- |
+| official_filings_twse | 0fa974c501db9370fe7c44f57da7b0359f88e0cfeba59fb51ddee39549e00ddd | 9cea1161feed98c5ff9b891cb5d7e1e49f2ccceaa22a5840b20596fef9c2e731 | 2026-11-16T14:40:44.094Z |
+| official_filings_tpex | 1927a57e98267ad8ba2d37d8c755404707f3dc20c829ebb6b032b59762534701 | 17c078afa1679f4e290b1fa30671886ff3f19c2846285b1bf6ffbc9cc0332511 | 2026-11-16T14:40:46.509Z |
+| official_filings_twse | 987d8bda37671310ed31747e687588f42c099cda226a1c1aa395fcb05cefe892 | f3ca3cfe090e5fbd3e8234d6d9a5e4676b4dfbf264552c391f03b636d444ea1e | 2026-11-16T14:40:44.055Z |
+
+sourceClassificationComplete=true，分類C09_PASSED_C11_STOP_PER_P4。C11缺6781／2327／2883沿用P4既有判讀，本probe未重算逐股coverage。兩次自然場次結果一致，只支持P4指定C09判準，不宣稱排除所有其他缺陷；不修C11、不手動rebuild、不增加FinMind呼叫。獨立核對原件`.tmp/ops11-c09-2240-independent-readback.json`。
+
+本節為49a80ef提交後新增的正式讀回收據；第十輪當前受審範圍仍cf47bd6..49a80ef，不能把之後收據提交冒稱已受同輪審查。控制來源／清單2772與候選07ae未改，明早仍先唯讀stamp及C09後新回復點。
+
 ## 2026-11-16 22:32–22:35 Asia/Taipei：第十輪前凍結檢查讀回通過
 
 帳本尚未重新部署，首日報告未產生；本人不用操作。Assistant外層執行新清單2772的完整checks，worker已獨立回核，現在可提交本輪七個路徑並以cf47bd6..新HEAD啟動第十輪唯讀審查。正式productionChanged=false／nativeAcceptance=false，不把開發驗收當正式結果。

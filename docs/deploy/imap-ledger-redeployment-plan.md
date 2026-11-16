@@ -129,3 +129,19 @@ C09自然20:00已到財報階段，C09_PASSED_C11_STOP_PER_P4；Assistant確認�
 ## 22:35新清單外層檢查通過
 
 Assistant在開發機跑完2772的14步、全exit0，worker獨立核28輸出／14 step receipt、20控制來源與project script、QA1394＋65閉包、tar／manifest及unit bytes；Node101、project196、真CLI2與真stage續作1均過、零失敗略過。原件.tmp/ops11-ledger-final-check-receipts/20261116T143207Z-149a9a08，summary SHA c8820d512ced1d0fd8162c91500812f4ad1b7c68fddae1d88524e8c44936e577，independent-readback SHA 96c2571403b19a6a1a4529a80533320d1d5bccca4721c0ffff85dcd7fe9e57b6。本輪checks已取得原件，前述「另跑」停點解除，仍待提交／第十輪cf47bd6..新HEAD審查。正式未變、無首日報告；JC-60依Assistant決定另案、不換07ae候選。明早依原單先唯讀stamp，再C09後新point，不以新測試PASS替代正式讀回。
+
+## 22:48 C09第二次自然場次一致
+
+22:40自然主流程Inv 05ae80af18254028a7fd2c514cc2fef8、STOP G-DATA-03/full，七份本次indices含三份財報，全部重用既有CAS、沒有新raw檔；P4分類C09_PASSED_C11_STOP_PER_P4，與20:00一致。原件.tmp/ops11-c09-run-evidence-receipts/20261116T144800Z-9e2e3e8d，stdout SHA 68a59146831876dbdc6b0d24807de87a9c41168bb38d96c3e1e2280b33c14c7e，worker已核transport／probe／fetchedAt／journal Invocation。正式仍52d0、ledger未重裝；07ae/2772與明早新point計畫不變。這是49a80ef後補的文件讀回，未改受審控制來源；最終收據提交須另有對應review紀錄。
+
+## 第十輪登錄後：以09:14晨間清單接續
+
+49a80ef第十輪0B/0M/2m已登錄；依Assistant只修兩處操作文字、不另加輪，併正式部署後收據提交。最新唯一執行清單為2026-11-17-imap-ledger-redeployment.md，09:00唯讀stamp、09:14起新point與逐步stage/activate/daily，啟動窗:14–:26及:44–:56，較先前09:07建議後移，避watchdog前後八分鐘。進場PID0/雙鎖/480秒皆保留；回退二次busy是exit2＋alert，重跑同point先75等閒置。20控制來源與2772不變；07ae部署及52d0回退不變，JC-60不併入。後續原生與GitHub／proof仍未驗，不ready。
+
+## 11/17 03:19：正式帳本已執行
+
+Assistant已提前於03:14–03:19完成新point／stage／activate／daily，worker核七份原件及來源SHA，正式current07ae。首日報告5ef1dfa1…、11/16／interrupted／樣本0，外部呼叫0、FinMind計數未增加，du ledger10500／exports32264 bytes。回退point ops11-ledger-20261117T031433+0800-29fda701回C09 52d0。批次有03:15:46補跑與03:18:04手動兩批，首批manifest詳細SHA待唯讀補查；15:10自然主流程由Assistant讀，之後補proof／PR／備份及ready。新清單2772與20來源未改，JC-60未併入；不要再照歷史準備停點重跑安裝。
+
+## 11/17 03:25：全部兩批清冊核對通過
+
+補跑batch-20261117T031546+0800-c485d70c manifest66082591…，手動batch-20261117T031804+0800-325a3ac4 manifest4e4b2fbc…；兩批各1事件／1154 bytes，對應兩份interrupted／樣本0報告，逐事件SHA與權限已原生核對，worker比完整批次集合與原權限清冊一致。原件.tmp/ops11-deployed-ledger-receipts/20261116T192531Z-e7a1de99、獨立核對.tmp/ops11-batches-independent-readback.json。部署收據補齊，可提交三文件；15:10自然主流程、P4 PR／GitHub、proof／ready仍待，不宣稱備份已完成。
