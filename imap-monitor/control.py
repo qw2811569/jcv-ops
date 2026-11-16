@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import pwd
 import re
+import select
 import stat
 import subprocess
 import sys
@@ -29,6 +30,7 @@ UNITS = ['jcv-imap-reader.service', 'jcv-imap-monitor.service', 'jcv-imap-monito
 TIMERS = ['jcv-imap-monitor.timer', 'jcv-imap-monitor-heartbeat.timer']
 SERVICES = ['jcv-imap-monitor.service', 'jcv-imap-monitor-heartbeat.service', 'jcv-imap-reader.service']
 SYSTEM = Path('/etc/systemd/system')
+OPERATION_DEADLINE = None
 PROTECTED_PATHS = ['/opt/jcv-imap/current', '/opt/jcv-imap/bin/run-production.sh',
                    '/srv/jcv-imap/site/current', '/srv/jcv-imap/site/status.json',
                    '/var/lib/jcv-imap', '/srv/jcv-imap/site']
@@ -43,8 +45,66 @@ def require(value, reason):
         raise RuntimeError(reason)
 
 
+def remaining_seconds():
+    if OPERATION_DEADLINE is None:
+        return None
+    remaining = OPERATION_DEADLINE - time.monotonic()
+    if remaining <= 0:
+        raise WindowWait('operation_deadline')
+    return remaining
+
+
+def operation_deadline(action, now, next_triggers=()):
+    """Bound the action by its budget and the next safety-window boundary."""
+    local = now.astimezone(ZoneInfo('Asia/Taipei'))
+    budget = {'stage': 120, 'activate': 480, 'verify': 90, 'rollback': 120}[action]
+    points = list(next_triggers)
+    for delta in [-1, 0, 1, 2]:
+        hour = local.replace(minute=0, second=0, microsecond=0) + timedelta(hours=delta)
+        points.extend(hour.replace(minute=m) for m in [5, 35])
+    if local.weekday() < 5:
+        points.extend(local.replace(hour=h, minute=m, second=0, microsecond=0)
+                      for h, m in [(15, 10), (18, 30), (20, 0), (22, 40)])
+    if local.date().isoformat() == '2026-11-16':
+        points.extend(local.replace(hour=16, minute=m, second=0, microsecond=0) for m in [47])
+        points.extend(local.replace(hour=17, minute=m, second=0, microsecond=0) for m in [7, 37])
+    future_boundaries = [point.astimezone(timezone.utc).timestamp() - 480
+                         for point in points
+                         if point.astimezone(timezone.utc).timestamp() - 480 > now.timestamp()]
+    wall_deadline = min([now.timestamp() + budget, *future_boundaries])
+    return time.monotonic() + max(0.0, wall_deadline - now.timestamp())
+
+
+def check_deadline():
+    remaining_seconds()
+
+
+def read_stdin_limited(limit):
+    chunks = []
+    size = 0
+    descriptor = sys.stdin.fileno()
+    while size < limit:
+        remaining = remaining_seconds()
+        ready, _, _ = select.select([descriptor], [], [], remaining)
+        if not ready:
+            raise WindowWait('operation_deadline')
+        chunk = os.read(descriptor, min(65536, limit - size))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        size += len(chunk)
+    return b''.join(chunks)
+
+
 def run(*argv, codes=(0,)):
-    p = subprocess.run(argv, capture_output=True, text=True, timeout=210)
+    remaining = remaining_seconds()
+    timeout = 210 if remaining is None else min(210, remaining)
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        if OPERATION_DEADLINE is not None and time.monotonic() >= OPERATION_DEADLINE:
+            raise WindowWait('operation_deadline')
+        raise RuntimeError('command_timeout:' + ':'.join(argv[:3]))
     require(p.returncode in codes, 'command_failed:' + ':'.join(argv[:3]) + ':' + str(p.returncode))
     return p.stdout
 
@@ -128,6 +188,9 @@ def window(now, next_triggers=(), reserve_seconds=0):
 
 
 def operational_guard(action):
+    global OPERATION_DEADLINE
+    check_deadline()
+    INSPECT.get('set_deadline', lambda deadline: None)(OPERATION_DEADLINE)
     INSPECT['identity']()
     triggers = []
     for unit in INSPECT['PRODUCER_UNITS']:
@@ -140,8 +203,13 @@ def operational_guard(action):
         if unit.endswith('.service'):
             if show(unit, 'MainPID') not in {'', '0'} or show(unit, 'ControlPID') not in {'', '0'}:
                 raise WindowWait('producer_service_busy:' + unit)
-    at = window(datetime.now(timezone.utc), triggers,
+    now = datetime.now(timezone.utc)
+    at = window(now, triggers,
                 reserve_seconds={'stage': 120, 'activate': 480, 'verify': 90, 'rollback': 120}[action])
+    bounded = operation_deadline(action, now, triggers)
+    if OPERATION_DEADLINE is None or bounded < OPERATION_DEADLINE:
+        OPERATION_DEADLINE = bounded
+        INSPECT.get('set_deadline', lambda deadline: None)(OPERATION_DEADLINE)
     fds = []
     try:
         for path in [PRODUCER / '.deployment.lock', DATA / 'state/run.lock']:
@@ -149,6 +217,7 @@ def operational_guard(action):
             fds.append(fd)
             require(stat.S_ISREG(os.fstat(fd).st_mode), 'lock_type')
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        check_deadline()
         return at, fds
     except BaseException:
         for fd in fds:
@@ -202,7 +271,9 @@ def point_path(text, exists=True):
 
 
 def stage(point, raw):
+    check_deadline()
     snapshot = INSPECT['inspect']()
+    check_deadline()
     require(snapshot['producerAcl']['exitCode'] == 0
             and snapshot['producerAcl']['method'] == 'linux-posix-acl-xattr/v1', 'acl_readback_failed')
     no_previous_install(snapshot)
@@ -211,7 +282,8 @@ def stage(point, raw):
             and runtime.get('version', [1])[0] == 0, 'monitor_runtime_unavailable')
     require(re.fullmatch(r'v(?:2[2-9]|[3-9][0-9])\.\d+\.\d+', runtime['version'][1].strip()) is not None,
             'node_version')
-    PACKAGE['verify_archive'](raw)
+    PACKAGE['verify_archive'](raw, check=check_deadline)
+    check_deadline()
     real_directory(ROOT, 0o755, create=True)
     for directory in [ROOT / 'releases', ROOT / 'backups']:
         real_directory(directory, 0o755, create=True)
@@ -221,14 +293,15 @@ def stage(point, raw):
     save(point, 'stage-intent.json', {'archiveSha256': PACKAGE['TAR_SHA'], 'manifestSha256': PACKAGE['MANIFEST_SHA']})
     candidate = ROOT / 'releases' / PACKAGE['TAR_SHA']
     if candidate.exists():
-        PACKAGE['verify_tree'](candidate)
+        PACKAGE['verify_tree'](candidate, check=check_deadline)
     else:
-        PACKAGE['unpack'](raw, candidate)
+        PACKAGE['unpack'](raw, candidate, check=check_deadline)
+    check_deadline()
     save(point, 'staged.json', {'candidate': str(candidate), 'archiveSha256': PACKAGE['TAR_SHA'],
                                'manifestSha256': PACKAGE['MANIFEST_SHA'],
                                'assetHashes': {name: PACKAGE['sha'](data.encode()) for name, data in ASSETS.items()}})
     return {'status': 'STAGED_SENDER_DISABLED', 'restorePoint': str(point), 'candidate': str(candidate),
-            'verification': PACKAGE['verify_tree'](candidate), 'monitorRuntime': snapshot['monitorRuntime'],
+            'verification': PACKAGE['verify_tree'](candidate, check=check_deadline), 'monitorRuntime': snapshot['monitorRuntime'],
             'producerAcl': snapshot['producerAcl']}
 
 
@@ -249,6 +322,7 @@ def groups_and_user():
         account = pwd.getpwnam('jcv-imap-monitor')
     require(0 < account.pw_uid < 1000 and account.pw_gid == grp.getgrnam('jcv-imap-monitor').gr_gid
             and account.pw_dir == '/nonexistent' and account.pw_shell == '/usr/sbin/nologin', 'foreign_monitor_account')
+    validate_unique_uid(account, pwd.getpwall())
     require(not any(g.gr_gid != account.pw_gid and ('jcv-imap-monitor' in g.gr_mem)
                     for g in grp.getgrall()), 'foreign_monitor_membership')
     require(not (set(grp.getgrnam('jcv-imap-monitor').gr_mem) - {'jcv-imap-monitor'})
@@ -256,6 +330,11 @@ def groups_and_user():
             'foreign_dedicated_group_membership')
     return {'uid': account.pw_uid, 'gid': account.pw_gid,
             'groups': {name: grp.getgrnam(name).gr_gid for name in ['jcv-imap-monitor', 'jcv-imap-readers', 'imap-alert-callers']}}
+
+
+def validate_unique_uid(account, passwd_entries):
+    require(not any(p.pw_uid == account.pw_uid and p.pw_name != account.pw_name for p in passwd_entries),
+            'foreign_dedicated_uid_membership')
 
 
 def assert_unit_files():
@@ -288,6 +367,7 @@ def assert_unit_files():
 
 
 def private_json(path, limit=8_000_000):
+    check_deadline()
     account = pwd.getpwnam('jcv-imap-monitor')
     root = path.parent.lstat()
     require(stat.S_ISDIR(root.st_mode) and root.st_uid == account.pw_uid and stat.S_IMODE(root.st_mode) == 0o700,
@@ -299,12 +379,14 @@ def private_json(path, limit=8_000_000):
                 and stat.S_IMODE(meta.st_mode) == 0o600 and meta.st_size <= limit, 'private_state_file')
         raw = stream.read(limit + 1)
         require(len(raw) <= limit, 'private_state_size')
+    check_deadline()
     return json.loads(raw), PACKAGE['sha'](raw)
 
 
 def state_readback():
     result = {}
     for root in [STATE, HEARTBEAT]:
+        check_deadline()
         outbox = root / 'outbox.json'
         state, digest = private_json(outbox)
         events = [{k: e.get(k) for k in ['id', 'type', 'state', 'attempts', 'firstAttemptId', 'createdAt']}
@@ -329,10 +411,11 @@ def assert_release():
     candidate = ROOT / 'releases' / PACKAGE['TAR_SHA']
     require(stat.S_ISLNK(meta.st_mode) and meta.st_uid == 0 and os.readlink(pointer) == str(candidate),
             'current_release_drift')
-    return PACKAGE['verify_tree'](candidate)
+    return PACKAGE['verify_tree'](candidate, check=check_deadline)
 
 
 def acceptance(before, enabled=False):
+    check_deadline()
     for name in SERVICES[:2]:
         if show(name, 'MainPID') not in {'', '0'} or show(name, 'ControlPID') not in {'', '0'}:
             raise WindowWait('monitor_poll_in_progress:' + name)
@@ -395,6 +478,7 @@ def wait_reader(identities, timeout=15):
 
 
 def verify(point):
+    check_deadline()
     before = INSPECT['inspect']()
     baseline = load(point, 'activation-intent.json')['before']
     require(protected(before, stable=True) == protected(baseline, stable=True), 'protected_config_drift')
@@ -402,12 +486,14 @@ def verify(point):
 
 
 def activate(point):
+    check_deadline()
     staged = load(point, 'staged.json')
     require(staged['assetHashes'] == {name: PACKAGE['sha'](data.encode()) for name, data in ASSETS.items()}, 'staged_asset_drift')
     candidate = ROOT / 'releases' / PACKAGE['TAR_SHA']
     require(staged['candidate'] == str(candidate), 'staged_candidate')
-    PACKAGE['verify_tree'](candidate)
+    PACKAGE['verify_tree'](candidate, check=check_deadline)
     before = INSPECT['inspect']()
+    check_deadline()
     no_previous_install(before)
     require(protected(before) == protected(load(point, 'baseline.json')), 'baseline_changed_restage')
     save(point, 'activation-intent.json', {'before': before, 'units': UNITS, 'candidate': str(candidate)})
@@ -417,6 +503,7 @@ def activate(point):
         directory.mkdir(mode=0o700)
         os.chown(directory, identities['uid'], identities['gid'])
     for name in UNITS:
+        check_deadline()
         atomic(SYSTEM / name, ASSETS[name].encode(), 0o644)
     temporary = ROOT / '.ops17-current'
     require(not temporary.exists() and not temporary.is_symlink(), 'temporary_pointer_exists')
@@ -431,6 +518,7 @@ def activate(point):
     run('systemctl', 'start', 'jcv-imap-monitor-heartbeat.service')
     pre = acceptance(before)
     save(point, 'first-poll.json', pre)
+    check_deadline()
     run('systemctl', 'enable', '--now', *TIMERS)
     result = acceptance(before, enabled=True)
     save(point, 'activated.json', result)
@@ -439,11 +527,13 @@ def activate(point):
 
 def rollback(point):
     # Never restore an old monitor executable over new-format private state.
+    check_deadline()
     load(point, 'activation-intent.json')
     baseline = load(point, 'baseline.json')
     before = INSPECT['inspect']()
     require(protected(before, stable=True) == protected(baseline, stable=True), 'rollback_protected_config_drift')
     for name in TIMERS:
+        check_deadline()
         if (SYSTEM / name).exists():
             require((SYSTEM / name).read_text() == ASSETS[name], 'rollback_foreign_timer')
             run('systemctl', 'disable', '--now', name)
@@ -451,11 +541,13 @@ def rollback(point):
         require(show(name, 'MainPID') in {'', '0'} and show(name, 'ControlPID') in {'', '0'},
                 'monitor_busy_retry_rollback_after_completion')
     for name in SERVICES:
+        check_deadline()
         if (SYSTEM / name).exists():
             require((SYSTEM / name).read_text() == ASSETS[name], 'rollback_foreign_service')
             require(not Path(str(SYSTEM / name) + '.d').exists(), 'rollback_foreign_dropin')
             run('systemctl', 'stop', name)
     for name in UNITS:
+        check_deadline()
         path = SYSTEM / name
         if path.exists():
             require(not path.is_symlink() and path.read_text() == ASSETS[name], 'rollback_unit_drift')
@@ -477,15 +569,22 @@ def rollback(point):
 
 
 def main():
+    global OPERATION_DEADLINE
     parser = argparse.ArgumentParser()
     parser.add_argument('action', choices=['stage', 'activate', 'verify', 'rollback'])
     parser.add_argument('--restore-point', required=True)
     args = parser.parse_args()
+    now = datetime.now(timezone.utc)
+    OPERATION_DEADLINE = operation_deadline(args.action, now)
+    INSPECT['set_deadline'](OPERATION_DEADLINE)
+    INSPECT['WindowWait'] = WindowWait
     point = point_path(args.restore_point, exists=args.action != 'stage')
+    raw = read_stdin_limited(8_000_001) if args.action == 'stage' else b''
+    check_deadline()
     at, fds = operational_guard(args.action)
     try:
         if args.action == 'stage':
-            result = stage(point, sys.stdin.buffer.read(8_000_001))
+            result = stage(point, raw)
         elif args.action == 'activate':
             result = activate(point)
         elif args.action == 'verify':

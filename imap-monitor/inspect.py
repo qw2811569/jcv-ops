@@ -9,9 +9,11 @@ from pathlib import Path
 import re
 import stat
 import subprocess
+import time
 import urllib.request
 
 MONITOR_NODE = '/opt/jcv-imap/runtime/bin/node'
+DEADLINE = None
 
 MONITOR_UNITS = ['jcv-imap-reader.service', 'jcv-imap-monitor.service',
                  'jcv-imap-monitor.timer', 'jcv-imap-monitor-heartbeat.service',
@@ -35,12 +37,36 @@ def sha(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
+def set_deadline(deadline):
+    global DEADLINE
+    DEADLINE = deadline
+
+
+def deadline_failure():
+    error = globals().get('WindowWait')
+    if error is not None:
+        raise error('operation_deadline')
+    raise RuntimeError('operation_deadline')
+
+
+def check_deadline():
+    if DEADLINE is not None and time.monotonic() >= DEADLINE:
+        deadline_failure()
+
+
 def command(argv):
+    remaining = None if DEADLINE is None else DEADLINE - time.monotonic()
+    if remaining is not None and remaining <= 0:
+        deadline_failure()
+    limited_by_deadline = remaining is not None and remaining <= 45
+    timeout = 45 if remaining is None else min(45, remaining)
     try:
-        result = subprocess.run(argv, capture_output=True, text=True, timeout=45)
+        result = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
     except OSError:
         return [127, '']
     except subprocess.TimeoutExpired:
+        if limited_by_deadline:
+            deadline_failure()
         return [124, '']
     return [result.returncode, result.stdout]
 
@@ -55,7 +81,16 @@ def identity():
                              ('instance/id', '6713727124463636319')]:
         request = urllib.request.Request('http://metadata.google.internal/computeMetadata/v1/' + suffix,
                                          headers={'Metadata-Flavor': 'Google'})
-        value = opener.open(request, timeout=5).read().decode()
+        remaining = None if DEADLINE is None else DEADLINE - time.monotonic()
+        if remaining is not None and remaining <= 0:
+            deadline_failure()
+        timeout = 5 if remaining is None else min(5, remaining)
+        try:
+            value = opener.open(request, timeout=timeout).read().decode()
+        except TimeoutError:
+            if remaining is not None and remaining <= 5:
+                deadline_failure()
+            raise
         if value != expected:
             raise RuntimeError('wrong_host')
         facts[suffix] = value
@@ -75,7 +110,15 @@ def metadata(path, hash_regular=True):
     if stat.S_ISLNK(info.st_mode):
         result['target'] = os.readlink(path)
     elif stat.S_ISREG(info.st_mode) and hash_regular:
-        result['sha256'] = sha(path.read_bytes())
+        digest = hashlib.sha256()
+        with path.open('rb') as stream:
+            while True:
+                check_deadline()
+                chunk = stream.read(1024 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
+        result['sha256'] = digest.hexdigest()
     return result
 
 
@@ -144,7 +187,11 @@ def units(names, prefix=None):
     prefix = prefix or ['systemctl']
     result = {}
     for name in sorted(set(names)):
-        _, output = command(prefix + ['show', name, '--no-pager'] + ['--property=' + p for p in PROPS + ['ExecStart']])
+        code, output = command(prefix + ['show', name, '--no-pager'] + ['--property=' + p for p in PROPS + ['ExecStart']])
+        if code == 75:
+            deadline_failure()
+        if code != 0:
+            raise RuntimeError('unit_readback_failed:' + name)
         values = dict(line.split('=', 1) for line in output.splitlines() if '=' in line)
         entry = values.pop('ExecStart', '')
         pre = values.pop('ExecStartPre', '')
@@ -168,6 +215,10 @@ def discover(prefix=None):
     results = {}
     for verb in ['list-unit-files', 'list-units']:
         code, output = command(prefix + [verb, '--all', '--no-pager', '--no-legend'])
+        if code == 75:
+            deadline_failure()
+        if code != 0:
+            raise RuntimeError('discovery_failed:' + verb)
         results[verb] = code
         for line in output.splitlines():
             fields = line.split()
@@ -186,10 +237,12 @@ def user_inventory():
     roots = ['/etc/systemd/user', '/usr/lib/systemd/user', '/usr/local/lib/systemd/user',
              '/home/chenkuichen/.config/systemd/user', '/home/chenkuichen/.local/share/systemd/user']
     for name in roots:
+        check_deadline()
         root = Path(name)
         if not root.exists():
             continue
         for path in root.iterdir():
+            check_deadline()
             candidates = [path]
             if path.is_dir() and not path.is_symlink() and path.name.endswith(('.wants', '.requires')):
                 candidates.extend(path.iterdir())

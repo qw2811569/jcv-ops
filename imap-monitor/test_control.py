@@ -11,6 +11,7 @@ import hashlib
 import importlib.util
 import json
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 from types import SimpleNamespace
@@ -49,6 +50,16 @@ class WindowTests(unittest.TestCase):
             control.window(datetime.fromisoformat('2026-11-16T16:20:00+08:00'),
                            [datetime.fromisoformat('2026-11-16T16:24:00+08:00')])
 
+    def test_operation_deadline_ends_before_next_watchdog_margin(self):
+        now = datetime.fromisoformat('2026-11-16T17:24:59+08:00')
+        before = time.monotonic()
+        deadline = control.operation_deadline('stage', now)
+        remaining = deadline - before
+        self.assertGreater(remaining, 119)
+        self.assertLessEqual(remaining, 120.02)
+        watchdog_boundary = datetime.fromisoformat('2026-11-16T17:27:00+08:00').timestamp()
+        self.assertLessEqual(remaining, watchdog_boundary - now.timestamp())
+
     def test_restore_point_rejects_outside_scope(self):
         for name in ['/opt/jcv-imap/current', '/opt/jcv-imap-monitor/backups/ops17-../foreign',
                      '/tmp/ops17-test', '/opt/jcv-imap-monitor/backups/ops11-test']:
@@ -74,6 +85,50 @@ class PackageTests(unittest.TestCase):
 
 
 class ControllerTests(unittest.TestCase):
+    def test_subprocess_timeout_is_bounded_by_operation_deadline(self):
+        deadline = time.monotonic() + 3
+        with patch.object(control, 'OPERATION_DEADLINE', deadline), \
+             patch.object(control.subprocess, 'run', return_value=SimpleNamespace(returncode=0, stdout='ok')) as run:
+            control.run('systemctl', 'show', 'unit')
+        self.assertLessEqual(run.call_args.kwargs['timeout'], 3)
+
+    def test_subprocess_hitting_operation_deadline_returns_wait_window(self):
+        with patch.object(control, 'OPERATION_DEADLINE', 2), \
+             patch.object(control.time, 'monotonic', side_effect=[0, 3]), \
+             patch.object(control.subprocess, 'run', side_effect=control.subprocess.TimeoutExpired('systemctl', 2)), \
+             self.assertRaisesRegex(control.WindowWait, 'operation_deadline'):
+            control.run('systemctl', 'show', 'unit')
+
+    def test_inspection_subprocess_uses_remaining_deadline_and_stops_on_expiry(self):
+        deadline = time.monotonic() + 3
+        with patch.object(inspection, 'DEADLINE', deadline), \
+             patch.object(inspection.subprocess, 'run', return_value=SimpleNamespace(returncode=0, stdout='ok')) as run:
+            inspection.command(['systemctl', 'show'])
+        self.assertLessEqual(run.call_args.kwargs['timeout'], 3)
+        with patch.object(inspection, 'DEADLINE', 2), patch.object(inspection, 'WindowWait', control.WindowWait, create=True), \
+             patch.object(inspection.time, 'monotonic', return_value=0), \
+             patch.object(inspection.subprocess, 'run', side_effect=inspection.subprocess.TimeoutExpired('systemctl', 2)), \
+             self.assertRaisesRegex(control.WindowWait, 'operation_deadline'):
+            inspection.command(['systemctl', 'show'])
+
+    def test_foreign_account_cannot_reuse_monitor_uid(self):
+        account = SimpleNamespace(pw_name='jcv-imap-monitor', pw_uid=950)
+        foreign = SimpleNamespace(pw_name='foreign-service', pw_uid=950)
+        with self.assertRaisesRegex(RuntimeError, 'foreign_dedicated_uid_membership'):
+            control.validate_unique_uid(account, [account, foreign])
+        control.validate_unique_uid(account, [account])
+
+    def test_action_failure_releases_producer_locks(self):
+        with patch.object(control.sys, 'argv', ['control.py', 'verify', '--restore-point', '/opt/jcv-imap-monitor/backups/ops17-test']), \
+             patch.object(control, 'INSPECT', {'set_deadline': lambda deadline: None}, create=True), \
+             patch.object(control, 'point_path', return_value=Path('/unused-fixture')), \
+             patch.object(control, 'operational_guard', return_value=('time', [42])), \
+             patch.object(control.os, 'close') as close, \
+             patch.object(control, 'verify', side_effect=RuntimeError('discovery_failed')), \
+             self.assertRaisesRegex(RuntimeError, 'discovery_failed'):
+            control.main()
+        close.assert_called_once_with(42)
+
     def test_exec_config_fingerprint_ignores_pid1_invocation_results(self):
         first = '{ path=/fixed/node ; argv[]=/fixed/node scripts/entry.mjs ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }'
         later = first.replace('[n/a]', '[Mon 2026-11-16 08:00:00 UTC]').replace('pid=0', 'pid=123').replace('code=(null)', 'code=exited').replace('status=0/0', 'status=1/FAILURE')
@@ -197,6 +252,16 @@ class ControllerTests(unittest.TestCase):
                        'installedUnits': {'/home/example/jcv-imap-monitor.timer': {}}}}, 'existing_installed_user_monitor')]:
             with self.subTest(error=error), self.assertRaisesRegex(RuntimeError, error):
                 control.no_previous_install(snapshot)
+
+    def test_unit_discovery_stops_at_first_failed_subprocess(self):
+        calls = []
+        def fail(argv):
+            calls.append(argv)
+            return [1, '']
+        with patch.object(inspection, 'DEADLINE', None), patch.object(inspection, 'command', side_effect=fail), \
+             self.assertRaisesRegex(RuntimeError, 'discovery_failed:list-unit-files'):
+            inspection.discover()
+        self.assertEqual(len(calls), 1)
 
     def test_reader_waits_for_socket_and_fails_closed_on_identity(self):
         socket = {'exists': True, 'type': 'socket', 'uid': 0, 'gid': 987, 'mode': '0o660'}
