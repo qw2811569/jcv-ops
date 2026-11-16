@@ -1,0 +1,427 @@
+{
+  "schemaVersion": 1,
+  "timezone": "Asia/Taipei",
+  "startDate": "2026-11-14",
+  "endDate": "2026-12-03",
+  "source": {
+    "title": "115年中華民國政府行政機關辦公日曆表",
+    "publisher": "行政院人事行政總處",
+    "datasetUrl": "https://data.gov.tw/dataset/14718",
+    "url": "https://www.dgpa.gov.tw/FileConversion?filename=dgpa/files/202506/a52331bd-a189-466b-b0f0-cae3062bbf74.csv&nfix=&name=115.csv",
+    "fetchedAtUtc": "2026-11-16T19:15:11Z",
+    "sha256": "0edd80d368626eb73caa05b6c33400ec9d87691b46834d03936efb91e6a0f00d",
+    "originalType": "text/csv",
+    "originalFile": ".tmp/ops18/115.csv",
+    "encoding": "UTF-8 with BOM",
+    "license": "政府資料開放授權條款-第1版",
+    "licenseUrl": "https://data.gov.tw/license",
+    "lineNumberConvention": "1-based physical line, including header at line 1"
+  },
+  "crossCheck": {
+    "title": "中華民國一百一十五年政府行政機關辦公日曆表",
+    "publisher": "行政院人事行政總處",
+    "announcementUrl": "https://www.dgpa.gov.tw/information?uid=30&pid=12573",
+    "url": "https://www.dgpa.gov.tw/FileConversion?filename=dgpa/files/202511/1d88999f-f893-47dd-8757-ee7df20765a5.xlsx&nfix=pdf&name=115.xlsx",
+    "fetchedAtUtc": "2026-11-16T19:15:23Z",
+    "sha256": "82eae9afd64589aa47914cfb54e164fd18888dea26aa290db52bce96193c0e63",
+    "originalType": "application/pdf",
+    "originalFile": ".tmp/ops18/115.pdf",
+    "isConsistent": true,
+    "comparedDays": 20,
+    "mismatches": [],
+    "method": "逐日比對 CSV 是否放假欄與 PDF 第 1 頁十一月、十二月格底色；白色為上班日，粉紅色為放假日。另核星期及週末差異。",
+    "independence": "政府資料開放平臺收錄 CSV 與人事總處公告 PDF 為兩份不同格式原件；發布機關相同，並非兩個獨立制定日曆的機關。"
+  },
+  "summary": {
+    "totalDays": 20,
+    "officeDays": 14,
+    "nonOfficeDays": 6,
+    "nationalHolidays": 0,
+    "substituteHolidays": 0,
+    "adjustedHolidays": 0,
+    "makeupWorkdays": 0,
+    "weekendRuleExceptions": []
+  },
+  "days": [
+    {
+      "date": "2026-11-14",
+      "weekday": "星期六",
+      "isOfficeDay": false,
+      "reason": "週末",
+      "isMakeupWorkday": false,
+      "differsFromWeekendRule": false,
+      "sourceReference": {
+        "line": 319,
+        "rawIsHoliday": "2",
+        "rawNote": ""
+      },
+      "crossCheckReference": {
+        "page": 1,
+        "month": 11,
+        "day": 14,
+        "cellFill": "pink"
+      }
+    },
+    {
+      "date": "2026-11-15",
+      "weekday": "星期日",
+      "isOfficeDay": false,
+      "reason": "週末",
+      "isMakeupWorkday": false,
+      "differsFromWeekendRule": false,
+      "sourceReference": {
+        "line": 320,
+        "rawIsHoliday": "2",
+        "rawNote": ""
+      },
+      "crossCheckReference": {
+        "page": 1,
+        "month": 11,
+        "day": 15,
+        "cellFill": "pink"
+      }
+    },
+    {
+      "date": "2026-11-16",
+      "weekday": "星期一",
+      "isOfficeDay": true,
+      "reason": null,
+      "isMakeupWorkday": false,
+      "differsFromWeekendRule": false,
+      "sourceReference": {
+        "line": 321,
+        "rawIsHoliday": "0",
+        "rawNote": ""
+      },
+      "crossCheckReference": {
+        "page": 1,
+        "month": 11,
+        "day": 16,
+        "cellFill": "white"
+      }
+    },
+    {
+      "date": "2026-11-17",
+      "weekday": "星期二",
+      "isOfficeDay": true,
+      "reason": null,
+      "isMakeupWorkday": false,
+      "differsFromWeekendRule": false,
+      "sourceReference": {
+        "line": 322,
+        "rawIsHoliday": "0",
+        "rawNote": ""
+      },
+      "crossCheckReference": {
+        "page": 1,
+        "month": 11,
+        "day": 17,
+        "cellFill": "white"
+      }
+    },
+    {
+      "date": "2026-11-18",
+      "weekday": "星期三",
+      "isOfficeDay": true,
+      "reason": null,
+      "isMakeupWorkday": false,
+      "differsFromWeekendRule": false,
+      "sourceReference": {
+        "line": 323,
+        "rawIsHoliday": "0",
+        "rawNote": ""
+      },
+      "crossCheckReference": {
+        "page": 1,
+        "month": 11,
+        "day": 18,
+        "cellFill": "white"
+      }
+    },
+    {
+      "date": "2026-11-19",
+      "weekday": "星期四",
+      "isOfficeDay": true,
+      "reason": null,
+      "isMakeupWorkday": false,
+      "differsFromWeekendRule": false,
+      "sourceReference": {
+        "line": 324,
+        "rawIsHoliday": "0",
+        "rawNote": ""
+      },
+      "crossCheckReference": {
+        "page": 1,
+        "month": 11,
+        "day": 19,
+        "cellFill": "white"
+      }
+    },
+    {
+      "date": "2026-11-20",
+      "weekday": "星期五",
+      "isOfficeDay": true,
+      "reason": null,
+      "isMakeupWorkday": false,
+      "differsFromWeekendRule": false,
+      "sourceReference": {
+        "line": 325,
+        "rawIsHoliday": "0",
+        "rawNote": ""
+      },
+      "crossCheckReference": {
+        "page": 1,
+        "month": 11,
+        "day": 20,
+        "cellFill": "white"
+      }
+    },
+    {
+      "date": "2026-11-21",
+      "weekday": "星期六",
+      "isOfficeDay": false,
+      "reason": "週末",
+      "isMakeupWorkday": false,
+      "differsFromWeekendRule": false,
+      "sourceReference": {
+        "line": 326,
+        "rawIsHoliday": "2",
+        "rawNote": ""
+      },
+      "crossCheckReference": {
+        "page": 1,
+        "month": 11,
+        "day": 21,
+        "cellFill": "pink"
+      }
+    },
+    {
+      "date": "2026-11-22",
+      "weekday": "星期日",
+      "isOfficeDay": false,
+      "reason": "週末",
+      "isMakeupWorkday": false,
+      "differsFromWeekendRule": false,
+      "sourceReference": {
+        "line": 327,
+        "rawIsHoliday": "2",
+        "rawNote": ""
+      },
+      "crossCheckReference": {
+        "page": 1,
+        "month": 11,
+        "day": 22,
+        "cellFill": "pink"
+      }
+    },
+    {
+      "date": "2026-11-23",
+      "weekday": "星期一",
+      "isOfficeDay": true,
+      "reason": null,
+      "isMakeupWorkday": false,
+      "differsFromWeekendRule": false,
+      "sourceReference": {
+        "line": 328,
+        "rawIsHoliday": "0",
+        "rawNote": ""
+      },
+      "crossCheckReference": {
+        "page": 1,
+        "month": 11,
+        "day": 23,
+        "cellFill": "white"
+      }
+    },
+    {
+      "date": "2026-11-24",
+      "weekday": "星期二",
+      "isOfficeDay": true,
+      "reason": null,
+      "isMakeupWorkday": false,
+      "differsFromWeekendRule": false,
+      "sourceReference": {
+        "line": 329,
+        "rawIsHoliday": "0",
+        "rawNote": ""
+      },
+      "crossCheckReference": {
+        "page": 1,
+        "month": 11,
+        "day": 24,
+        "cellFill": "white"
+      }
+    },
+    {
+      "date": "2026-11-25",
+      "weekday": "星期三",
+      "isOfficeDay": true,
+      "reason": null,
+      "isMakeupWorkday": false,
+      "differsFromWeekendRule": false,
+      "sourceReference": {
+        "line": 330,
+        "rawIsHoliday": "0",
+        "rawNote": ""
+      },
+      "crossCheckReference": {
+        "page": 1,
+        "month": 11,
+        "day": 25,
+        "cellFill": "white"
+      }
+    },
+    {
+      "date": "2026-11-26",
+      "weekday": "星期四",
+      "isOfficeDay": true,
+      "reason": null,
+      "isMakeupWorkday": false,
+      "differsFromWeekendRule": false,
+      "sourceReference": {
+        "line": 331,
+        "rawIsHoliday": "0",
+        "rawNote": ""
+      },
+      "crossCheckReference": {
+        "page": 1,
+        "month": 11,
+        "day": 26,
+        "cellFill": "white"
+      }
+    },
+    {
+      "date": "2026-11-27",
+      "weekday": "星期五",
+      "isOfficeDay": true,
+      "reason": null,
+      "isMakeupWorkday": false,
+      "differsFromWeekendRule": false,
+      "sourceReference": {
+        "line": 332,
+        "rawIsHoliday": "0",
+        "rawNote": ""
+      },
+      "crossCheckReference": {
+        "page": 1,
+        "month": 11,
+        "day": 27,
+        "cellFill": "white"
+      }
+    },
+    {
+      "date": "2026-11-28",
+      "weekday": "星期六",
+      "isOfficeDay": false,
+      "reason": "週末",
+      "isMakeupWorkday": false,
+      "differsFromWeekendRule": false,
+      "sourceReference": {
+        "line": 333,
+        "rawIsHoliday": "2",
+        "rawNote": ""
+      },
+      "crossCheckReference": {
+        "page": 1,
+        "month": 11,
+        "day": 28,
+        "cellFill": "pink"
+      }
+    },
+    {
+      "date": "2026-11-29",
+      "weekday": "星期日",
+      "isOfficeDay": false,
+      "reason": "週末",
+      "isMakeupWorkday": false,
+      "differsFromWeekendRule": false,
+      "sourceReference": {
+        "line": 334,
+        "rawIsHoliday": "2",
+        "rawNote": ""
+      },
+      "crossCheckReference": {
+        "page": 1,
+        "month": 11,
+        "day": 29,
+        "cellFill": "pink"
+      }
+    },
+    {
+      "date": "2026-11-30",
+      "weekday": "星期一",
+      "isOfficeDay": true,
+      "reason": null,
+      "isMakeupWorkday": false,
+      "differsFromWeekendRule": false,
+      "sourceReference": {
+        "line": 335,
+        "rawIsHoliday": "0",
+        "rawNote": ""
+      },
+      "crossCheckReference": {
+        "page": 1,
+        "month": 11,
+        "day": 30,
+        "cellFill": "white"
+      }
+    },
+    {
+      "date": "2026-12-01",
+      "weekday": "星期二",
+      "isOfficeDay": true,
+      "reason": null,
+      "isMakeupWorkday": false,
+      "differsFromWeekendRule": false,
+      "sourceReference": {
+        "line": 336,
+        "rawIsHoliday": "0",
+        "rawNote": ""
+      },
+      "crossCheckReference": {
+        "page": 1,
+        "month": 12,
+        "day": 1,
+        "cellFill": "white"
+      }
+    },
+    {
+      "date": "2026-12-02",
+      "weekday": "星期三",
+      "isOfficeDay": true,
+      "reason": null,
+      "isMakeupWorkday": false,
+      "differsFromWeekendRule": false,
+      "sourceReference": {
+        "line": 337,
+        "rawIsHoliday": "0",
+        "rawNote": ""
+      },
+      "crossCheckReference": {
+        "page": 1,
+        "month": 12,
+        "day": 2,
+        "cellFill": "white"
+      }
+    },
+    {
+      "date": "2026-12-03",
+      "weekday": "星期四",
+      "isOfficeDay": true,
+      "reason": null,
+      "isMakeupWorkday": false,
+      "differsFromWeekendRule": false,
+      "sourceReference": {
+        "line": 338,
+        "rawIsHoliday": "0",
+        "rawNote": ""
+      },
+      "crossCheckReference": {
+        "page": 1,
+        "month": 12,
+        "day": 3,
+        "cellFill": "white"
+      }
+    }
+  ]
+}
