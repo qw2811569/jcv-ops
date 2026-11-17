@@ -1,0 +1,8 @@
+[Unit]
+Description=JCV IMAP every civil day, including stopped pipeline and holidays
+[Timer]
+OnCalendar=*-*-* 00:05:00 Asia/Taipei
+Persistent=true
+Unit=jcv-imap-ledger.service
+[Install]
+WantedBy=timers.target

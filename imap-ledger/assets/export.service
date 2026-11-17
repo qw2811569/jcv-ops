@@ -1,0 +1,24 @@
+[Unit]
+Description=JCV IMAP private incremental ledger export
+After=jcv-imap-ledger.service
+StartLimitIntervalSec=10min
+StartLimitBurst=5
+[Service]
+Type=oneshot
+User=jcv-imap
+Group=jcv-imap
+UMask=0077
+WorkingDirectory=/opt/jcv-imap/current
+Environment=PATH=/usr/bin:/bin
+ExecStart=/usr/bin/python3 -I /opt/jcv-imap/bin/export-ledger-events.py
+PrivateNetwork=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/jcv-imap/ledger-exports
+InaccessiblePaths=-/etc/jcv-imap.env -/etc/nginx
+TimeoutStartSec=30min
+MemoryMax=1G
+Restart=on-failure
+RestartPreventExitStatus=1 2
+RestartSec=60s

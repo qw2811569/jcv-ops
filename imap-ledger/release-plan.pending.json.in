@@ -1,0 +1,25 @@
+{
+  "schema": "imap.ops11-ordered-release-plan/v1",
+  "status": "AWAIT_P4_C09_AND_POST_JC58_PACKAGES",
+  "c09": {
+    "candidateSha256": null,
+    "manifestSha256": null,
+    "baselineSha256": "7ac2b61667b36be241ae4e14e2e7503c12a8d74a496e106fbc8cb236a5365291",
+    "rollbackSha256": "7ac2b61667b36be241ae4e14e2e7503c12a8d74a496e106fbc8cb236a5365291",
+    "restorePoint": null,
+    "deploymentDate": null,
+    "ledgerEnabled": false
+  },
+  "ledger": {
+    "candidateSha256": null,
+    "manifestSha256": null,
+    "baselineSha256": null,
+    "rollbackSha256": null,
+    "restorePoint": null,
+    "deploymentDate": null,
+    "ledgerEnabled": true,
+    "lineageBaseCommit": "4c98f3a2defe9b652a281ae5484b23968e1825fa",
+    "sourceCommit": null,
+    "entrypointFixCommit": null
+  }
+}

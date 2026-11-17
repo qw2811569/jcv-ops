@@ -18,6 +18,10 @@ def run(argv, cwd=ROOT):
 
 
 def main():
+    temporary_root = ROOT / '.tmp'
+    if temporary_root.is_symlink():
+        raise RuntimeError('checks temporary directory must stay in the checkout')
+    temporary_root.mkdir(mode=0o700, exist_ok=True)
     counts = {'.py': 0, '.sh': 0, '.mjs': 0}
     with tempfile.TemporaryDirectory(prefix='jcv-ops-compile-') as directory:
         for path in sorted(ROOT.rglob('*')):
@@ -52,6 +56,15 @@ def main():
          'test_autosync.RetryAndRefresh.test_failure_warning_retry_without_new_revision_then_clear',
          'test_autosync.RetryAndRefresh.test_authority_advances_during_transfer_retries_newest'],
         cwd=ROOT / 'autosync')
+    run([sys.executable, '-B', str(ROOT / 'imap-ledger/test_export.py')])
+    run([sys.executable, '-B', str(ROOT / 'imap-ledger/test_control.py')])
+    run([sys.executable, '-B', str(ROOT / 'imap-ledger/test_stage.py'), 'RetainedCandidateBoundary'])
+    run([sys.executable, '-B', str(ROOT / 'imap-ledger/test_transport.py')])
+    run([sys.executable, '-B', str(ROOT / 'imap-ledger/test_release_plan.py')])
+    run([sys.executable, '-B', str(ROOT / 'imap-ledger/test_cli.py'),
+         'CandidateBindingBoundary', 'UnitConfigurationBoundary'])
+    run([sys.executable, '-B', str(ROOT / 'imap-ledger/test_c09.py'),
+         'ClientBoundary', 'PackageBoundary', 'WindowBoundary', 'LifecycleBoundary'])
     print('jcv-ops checks PASS', flush=True)
 
 
