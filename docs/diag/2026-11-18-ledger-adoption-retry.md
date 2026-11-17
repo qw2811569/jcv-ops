@@ -18,8 +18,10 @@ codebase-memory 未有適用的 jcv-ops 索引；P4 索引停在 10/08，三個�
 - 使用 pending 保存的 root，保留原路徑及 resolvedPath，額外記 current 的目的地作比較，從不拿 current 取代保存 root。優先查末端 fixture 的存在、排程帳號核心讀權限及 SHA。
 - 若末端完整，逐一比對凍結參照 SHA；若末端缺失，其餘參照只列存在與讀權限，`referenceHashesChecked=false`，不冒充完整簽核檢查。保存 root 的 bundle manifest 另記 sourceCommit 與是否列 fixture。
 - 排程身分固定為 unit 的 `jcv-imap`。權限檢查以子程序降低 UID／GID／groups，再由 kernel 驗 ACL；正式 bytes 由 root 用 `O_NOATIME` 讀取。這證明檔案權限，不重建 systemd namespace，不宣稱完整執行驗收。
-- 只讀非秘密 config 三個路徑與 unit Environment 的同名白名單，對照 pipeline／daily 帳本位置，列 `.writer`、目錄 owner／mode、可用 bytes／inodes。完整 Environment、ExecStart、研究內容與 exception message／stack 均不輸出。
+- 只讀非秘密 config 三個路徑與 unit Environment 的同名白名單。另只在記憶體解析 `ExecStart`，核固定命令與 wrapper SHA：原 3b0a86d wrapper 沒有傳 `--ledger-root`，使用 runtime 預設位置；OPS-11 wrapper 有傳，使用環境設定。daily 依 CLI 與 WorkingDirectory 判定。命令或 wrapper 不符時，`sameLedger=null`，不能宣稱實際讀同一帳本。列 `.writer`、目錄 owner／mode、可用 bytes／inodes；完整 Environment、ExecStart、研究內容與 exception message／stack 均不輸出。
 - flat 與 `events/` 的 adoption／adoption-intent／outbox-completed 分開掃描，只回傳對應 key 的檔案 SHA、檔名 hash 相符與讀權限；`scanComplete=false` 時不能當作事件不存在。
+
+第一輪 `4b06682` 獨立審查發現三項 major，全部接受：環境值相同不能替代實際 consumer 路徑、不同 outbox 可共用 adoptionKey、後段失敗不應丟失前段收據。修正後 intent／completed 只比指定 outboxKey，adoption 才比 adoptionKey；root／terminal／references／manifest／ledger 逐階段保存，停止時記 `stage`。新增回歸案例先跑為兩項失敗，再以相同案例修後通過；另加入舊 wrapper／新 wrapper／命令覆寫／未知的路徑案例，合計 15 項全過。原件 `.tmp/ops24/r1-before.log` 與 `r1-after.log` 都是合成測試，不是正式缺檔證明。第二輪與正式查核結果待補。
 
 不跑 capture／daily／publisher，不 import 產品模組，不取部署／run lock，不新增、刪除或改寫正式檔案。使用 O_NOATIME，來源不支援時停止，不降級到可能改 atime 的讀法。`.writer` 存在只記錄，絕不移除。撤回本工具不需操作正式機。
 

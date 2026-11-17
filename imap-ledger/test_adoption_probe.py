@@ -98,7 +98,7 @@ class ReaderBoundary(unittest.TestCase):
     def test_event_layouts_keys_and_no_content_export(self):
         key = 'a' * 64
         for layout, kind, value in [('', 'adoption', {'key': key}), ('events', 'adoption-intent', {'outboxKey': probe.KEY}),
-                                     ('events', 'outbox-completed', {'adoptionKey': key})]:
+                                     ('events', 'outbox-completed', {'adoptionKey': key, 'outboxKey': probe.KEY})]:
             directory = self.root / layout / kind
             directory.mkdir(parents=True)
             value['TEST-SYNTHETIC-PRIVATE'] = 'must not leave reader'
@@ -109,6 +109,35 @@ class ReaderBoundary(unittest.TestCase):
         self.assertEqual(sum(len(row['matches']) for row in rows), 3)
         self.assertNotIn('must not leave reader', json.dumps(rows))
         self.assertNotIn('TEST-SYNTHETIC-PRIVATE', json.dumps(rows))
+
+    def test_other_outbox_with_same_adoption_key_is_not_target_completed(self):
+        directory = self.root / 'outbox-completed'
+        directory.mkdir()
+        raw = json.dumps({'outboxKey': 'b' * 64, 'adoptionKey': 'a' * 64}).encode()
+        (directory / (probe.sha(raw) + '.json')).write_bytes(raw)
+        with patch.object(probe, 'access', return_value=True):
+            rows = probe.events(self.root, 'a' * 64)
+        self.assertEqual(sum(len(row['matches']) for row in rows), 0)
+
+    def test_completed_priority_checks_survive_later_config_failure(self):
+        data, base = self.root / 'data', self.root / 'releases'
+        saved = base / 'old'
+        saved.mkdir(parents=True)
+        directory = data / 'runs/ledger-adoptions'
+        directory.mkdir(parents=True)
+        raw = self.synthetic_pending(saved)
+        (directory / (probe.KEY + '.json')).write_bytes(raw)
+        result = {}
+        policy = {'files': {probe.FIXTURE: '0' * 64}, 'adoptionKey': 'b' * 64}
+        with patch.object(probe, 'BASE', base), patch.object(probe, 'DATA', data), \
+                patch.object(probe, 'access', return_value=True), \
+                patch.object(probe, 'pending', return_value=({'repositoryRoot': str(saved)}, {})), \
+                patch.object(probe, 'paths_from_units', side_effect=RuntimeError('TEST_SYNTHETIC_config_failure')):
+            with self.assertRaises(RuntimeError):
+                probe.collect(policy, {}, result)
+        self.assertIn('repositoryRoot', result)
+        self.assertFalse(result['terminal']['exists'])
+        self.assertEqual(result['terminal']['reasonCode'], 'ENOENT')
 
     def test_active_writer_or_changed_identity_refused(self):
         values = {'LoadState': 'loaded', 'ActiveState': 'inactive', 'SubState': 'dead', 'MainPID': '0',
@@ -126,12 +155,35 @@ class ReaderBoundary(unittest.TestCase):
         unit = {'Environment': 'SECRET=TEST-SYNTHETIC-NOT-EXPORTED IMAP_LEDGER_ROOT=/var/lib/jcv-imap/old',
                 'EnvironmentFiles': '/etc/jcv-imap-ledger.conf (ignore_errors=yes)'}
         values = {name: unit for name in ['jcv-imap.service', 'jcv-imap-ledger.service']}
+        policy = {'wrapperSha256': {}}
         with patch.object(probe, 'read', return_value=config):
-            result = probe.paths_from_units(values)
+            result = probe.paths_from_units(values, policy)
             self.assertNotIn('TEST-SYNTHETIC', json.dumps(result))
             self.assertEqual(result['jcv-imap.service']['effectivePaths']['IMAP_LEDGER_ROOT'], '/var/lib/jcv-imap/prediction-ledger')
             with self.assertRaisesRegex(RuntimeError, 'environment_file_chain_changed'):
-                probe.paths_from_units({name: {**unit, 'EnvironmentFiles': '/other'} for name in values})
+                probe.paths_from_units({name: {**unit, 'EnvironmentFiles': '/other'} for name in values}, policy)
+
+    def test_consumer_commands_determine_actual_ledger_or_unknown(self):
+        config = b'IMAP_REPO_ROOT=/opt/jcv-imap/current\nIMAP_DATA_ROOT=/var/lib/jcv-imap\nIMAP_LEDGER_ROOT=/var/lib/jcv-imap/other-ledger\n'
+        wrapper = b'TEST-SYNTHETIC wrapper'
+        unit = {'Environment': '', 'EnvironmentFiles': '/etc/jcv-imap-ledger.conf (ignore_errors=yes)'}
+        daily = '/bin/sh -c exec node "' + probe.IMAP + 'ledger/daily.mjs" --close-previous-day --root "$IMAP_DATA_ROOT" --ledger-root "$IMAP_LEDGER_ROOT"'
+        values = {'jcv-imap.service': {**unit, 'ExecStart': '{ path=/opt/jcv-imap/bin/run-production.sh ; argv[]=/opt/jcv-imap/bin/run-production.sh live ; ignore_errors=no ; }'},
+                  'jcv-imap-ledger.service': {**unit, 'ExecStart': '{ path=/bin/sh ; argv[]=' + daily + ' ; ignore_errors=no ; }',
+                                               'WorkingDirectory': '/opt/jcv-imap/current'}}
+        def read_config(path, *args):
+            return config if str(path) == '/etc/jcv-imap-ledger.conf' else wrapper
+        with patch.object(probe, 'read', side_effect=read_config):
+            legacy = probe.paths_from_units(values, {'wrapperSha256': {probe.sha(wrapper): 'runtime-default'}})
+            self.assertFalse(legacy['commandEvidence']['sameLedger'])
+            explicit = probe.paths_from_units(values, {'wrapperSha256': {probe.sha(wrapper): 'explicit-ledger-root'}})
+            self.assertTrue(explicit['commandEvidence']['sameLedger'])
+            unknown = probe.paths_from_units(values, {'wrapperSha256': {}})
+            self.assertIsNone(unknown['commandEvidence']['sameLedger'])
+            altered = {key: dict(value) for key, value in values.items()}
+            altered['jcv-imap-ledger.service']['ExecStart'] = altered['jcv-imap-ledger.service']['ExecStart'].replace('$IMAP_LEDGER_ROOT', '/var/lib/jcv-imap/override')
+            unknown = probe.paths_from_units(altered, {'wrapperSha256': {probe.sha(wrapper): 'explicit-ledger-root'}})
+            self.assertIsNone(unknown['commandEvidence']['sameLedger'])
 
     def test_transport_is_fixed_and_in_memory_only(self):
         command = client.ssh_command(b'# TEST-SYNTHETIC', b'{}', '2026-11-18T01:03:00+08:00')
@@ -156,6 +208,7 @@ class ReaderBoundary(unittest.TestCase):
         summary = {'repositoryRoot': str(saved)}
         paths = {name: {'effectivePaths': {'IMAP_LEDGER_ROOT': str(data / 'prediction-ledger')}}
                  for name in ['jcv-imap.service', 'jcv-imap-ledger.service']}
+        paths['commandEvidence'] = {'dailyLedgerRoot': str(data / 'prediction-ledger'), 'sameLedger': True}
         policy = {'files': {probe.FIXTURE: '0' * 64, reference: probe.sha((saved / reference).read_bytes())},
                   'sourceCommit': 'a' * 40, 'adoptionKey': 'b' * 64}
         with patch.object(probe, 'BASE', base), patch.object(probe, 'DATA', data), \

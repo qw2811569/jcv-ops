@@ -24,7 +24,8 @@ IMAP = 'lecture/新手投資講座/industry-map/'
 FIXTURE = IMAP + 'test/fixtures/legacy-929-assembled-input.json'
 JUDGMENT = '52f78cfe2105177691e7e1c4b1fed60dd1893e2ed7bcca95fd253ca0ef6c4c9c'
 PROPERTIES = ['LoadState', 'ActiveState', 'SubState', 'MainPID', 'ControlPID', 'Job',
-              'User', 'Group', 'SupplementaryGroups', 'DynamicUser', 'Environment', 'EnvironmentFiles']
+              'User', 'Group', 'SupplementaryGroups', 'DynamicUser', 'Environment', 'EnvironmentFiles',
+              'ExecStart', 'WorkingDirectory']
 SERVICES = ['jcv-imap.service', 'jcv-imap-watchdog.service', 'jcv-imap-rollback.service',
             'jcv-imap-ledger.service', 'jcv-imap-ledger-export.service']
 PATH_KEYS = {'IMAP_REPO_ROOT', 'IMAP_DATA_ROOT', 'IMAP_LEDGER_ROOT'}
@@ -192,7 +193,15 @@ def pending(raw):
     return summary, value
 
 
-def paths_from_units(values):
+def command_argv(value):
+    # systemctl show prints the argv as one field; retain no command text in the receipt.
+    value = re.sub(r'(?:\\x[0-9a-fA-F]{2})+',
+                   lambda match: bytes.fromhex(match.group().replace('\\x', '')).decode(), value)
+    matches = re.findall(r'argv\[\]=(.*?)\s+;\s*ignore_errors=', value)
+    return shlex.split(matches[0]) if len(matches) == 1 else []
+
+
+def paths_from_units(values, policy):
     # Read only the known nonsecret configuration; never emit full Environment/ExecStart.
     config = {}
     for line in read(Path('/etc/jcv-imap-ledger.conf'), 8192).decode().splitlines():
@@ -214,6 +223,27 @@ def paths_from_units(values):
             if separator and key in PATH_KEYS:
                 defaults[key] = str(safe_path(value, BASE if key == 'IMAP_REPO_ROOT' else DATA))
         result[unit] = {'defaults': defaults, 'effectivePaths': {**defaults, **config}}
+    wrapper = read(BASE / 'bin/run-production.sh')
+    wrapper_sha = sha(wrapper)
+    publisher = command_argv(values['jcv-imap.service'].get('ExecStart', ''))
+    daily = command_argv(values['jcv-imap-ledger.service'].get('ExecStart', ''))
+    expected_daily = shlex.split('/bin/sh -c exec node "' + IMAP + 'ledger/daily.mjs" '
+                                 '--close-previous-day --root "$IMAP_DATA_ROOT" --ledger-root "$IMAP_LEDGER_ROOT"')
+    pipeline_known = (publisher == ['/opt/jcv-imap/bin/run-production.sh', 'live']
+                      and wrapper_sha in policy['wrapperSha256'])
+    daily_known = (daily == expected_daily
+                   and values['jcv-imap-ledger.service'].get('WorkingDirectory') == '/opt/jcv-imap/current')
+    pipeline_path = None
+    if pipeline_known:
+        # OPS-11 wrapper passes --ledger-root. The original 3b0a86d wrapper uses the runtime default.
+        pipeline_path = (result['jcv-imap.service']['effectivePaths']['IMAP_LEDGER_ROOT']
+                         if policy['wrapperSha256'][wrapper_sha] == 'explicit-ledger-root'
+                         else str(DATA / 'prediction-ledger'))
+    daily_path = config['IMAP_LEDGER_ROOT'] if daily_known else None
+    result['commandEvidence'] = {'wrapperSha256': wrapper_sha, 'pipelineCommandVerified': pipeline_known,
+                                 'dailyCommandVerified': daily_known, 'pipelineLedgerRoot': pipeline_path,
+                                 'dailyLedgerRoot': daily_path,
+                                 'sameLedger': pipeline_path == daily_path if pipeline_path and daily_path else None}
     return result
 
 
@@ -238,8 +268,8 @@ def events(root, adoption_key):
                     raw = read(directory / name)
                     value = decode(raw)
                     require(isinstance(value, dict), 'event_shape')
-                    matches = (value.get('outboxKey') == KEY or value.get('key') == adoption_key
-                               or value.get('adoptionKey') == adoption_key)
+                    matches = (value.get('key') == adoption_key if kind == 'adoption'
+                               else value.get('outboxKey') == KEY)
                     if matches:
                         row['matches'].append({'sha256': sha(raw), 'filenameHashMatch': sha(raw) == name[:-5],
                                                'schedulerReadable': access(directory / name, os.R_OK)})
@@ -254,6 +284,8 @@ def events(root, adoption_key):
 
 
 def collect(policy, unit_values, result=None):
+    result = result if result is not None else {}
+    result['stage'] = 'pending'
     path = DATA / 'runs/ledger-adoptions' / (KEY + '.json')
     if result is not None:
         result['pending'] = facts(path, hashed=False)
@@ -261,6 +293,8 @@ def collect(policy, unit_values, result=None):
     if result is not None:
         result['pending'] = {'bytes': len(first), 'sha256': sha(first)}
     summary, value = pending(first)
+    result['pending'] = {**summary, 'schedulerReadable': access(path, os.R_OK)}
+    result['stage'] = 'saved-root'
     root = Path(summary['repositoryRoot'])  # Keep the saved path, never substitute current.
     resolved = root.resolve()
     require(resolved.is_relative_to(BASE), 'resolved_root_outside_scope')
@@ -269,11 +303,17 @@ def collect(policy, unit_values, result=None):
     root_row.update(savedPath=str(root), resolvedPath=str(resolved),
                     currentResolvedPath=str((BASE / 'current').resolve()),
                     isCurrentDestination=resolved == (BASE / 'current').resolve())
+    result['repositoryRoot'] = root_row
+    result['stage'] = 'terminal'
     require((root / FIXTURE).resolve().is_relative_to(resolved), 'terminal_outside_saved_root')
     terminal = facts(root / FIXTURE, policy['files'][FIXTURE])  # Highest priority after identity/root.
+    result['terminal'] = {'path': FIXTURE, **terminal}
+    result['stage'] = 'references'
     references = []
+    result['references'] = references
     # When the terminal is missing, only inventory other dependencies; no further source bytes needed.
     complete = terminal['exists'] and terminal['schedulerReadable'] and terminal['hashMatch'] is True
+    result['referenceHashesChecked'] = complete
     for relative, expected in policy['files'].items():
         if relative == FIXTURE:
             continue
@@ -281,26 +321,36 @@ def collect(policy, unit_values, result=None):
         require(target.resolve().is_relative_to(resolved), 'reference_outside_saved_root')
         references.append({'path': relative, **facts(target, expected, hashed=complete)})
     manifest = facts(root / 'bundle-manifest.json')
+    result['savedRootManifest'] = manifest
     if manifest['exists']:
         data = decode(read(root / 'bundle-manifest.json'))
         commit = data.get('sourceCommit')
         require(isinstance(commit, str) and re.fullmatch('[a-f0-9]{40}', commit), 'manifest_source')
         manifest.update(sourceCommit=commit, isOriginalSource=commit == policy['sourceCommit'],
                         fixtureListed=any(row.get('path') == FIXTURE for row in data['files']))
-    paths = paths_from_units(unit_values)
-    ledger = Path(paths['jcv-imap-ledger.service']['effectivePaths']['IMAP_LEDGER_ROOT'])
+    result['stage'] = 'runtime-paths'
+    paths = paths_from_units(unit_values, policy)
+    result['paths'] = paths
+    result['pipelineAndTimerSameLedger'] = paths['commandEvidence']['sameLedger']
+    # If command shape drifted, inventory only the configured candidate and mark actual routing unknown.
+    ledger = Path(paths['commandEvidence']['dailyLedgerRoot']
+                  or paths['jcv-imap-ledger.service']['effectivePaths']['IMAP_LEDGER_ROOT'])
+    result['stage'] = 'ledger'
     require(ledger.resolve().is_relative_to(DATA), 'ledger_outside_runtime')
     permissions = facts(ledger, hashed=False)
+    result['ledger'] = {'path': str(ledger), **permissions}
     fs = os.statvfs(ledger)
+    result['stage'] = 'events'
     event_rows = events(ledger, policy['adoptionKey'])
     require(read(path) == first and root.resolve() == resolved, 'source_changed_during_probe')
     return {'pending': {**summary, 'schedulerReadable': access(path, os.R_OK)}, 'repositoryRoot': root_row,
             'terminal': {'path': FIXTURE, **terminal}, 'references': references,
             'referenceHashesChecked': complete, 'savedRootManifest': manifest,
-            'paths': paths, 'pipelineAndTimerSameLedger': paths['jcv-imap.service']['effectivePaths']['IMAP_LEDGER_ROOT'] == str(ledger),
+            'paths': paths, 'pipelineAndTimerSameLedger': paths['commandEvidence']['sameLedger'],
             'ledger': {'path': str(ledger), **permissions, 'availableBytes': fs.f_bavail * fs.f_frsize,
                        'availableInodes': fs.f_favail, 'writer': facts(ledger / '.writer', hashed=False)},
             'events': event_rows,
+            'stage': 'complete',
             'permissionScope': 'kernel UID/GID/groups/ACL access; systemd namespace not reenacted'}
 
 
