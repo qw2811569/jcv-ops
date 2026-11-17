@@ -1,0 +1,81 @@
+import argparse
+import importlib.util
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+HERE = Path(__file__).resolve().parent
+
+
+def load(name, file):
+    spec = importlib.util.spec_from_file_location(name, HERE / file)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class TransportTests(unittest.TestCase):
+    def setUp(self):
+        self.module = load('ops23_transport', 'outer-operate.py')
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def seal(self, rows=None):
+        rows = rows if rows is not None else [
+            {'path': name, 'sha256': self.module.sha((HERE / name).read_bytes())}
+            for name in self.module.SOURCES]
+        raw = json.dumps({'schema': 'imap.ops23-control/v1', 'files': rows}).encode()
+        path = self.root / 'manifest.json'
+        path.write_bytes(raw)
+        return path, self.module.sha(raw)
+
+    def test_exact_verified_bytes(self):
+        path, digest = self.seal()
+        actual = self.module.sources(path, digest)
+        self.assertEqual(set(actual), set(self.module.SOURCES))
+        for name, raw in actual.items():
+            self.assertEqual(raw, (HERE / name).read_bytes())
+
+    def test_manifest_sha_and_duplicate_paths_rejected(self):
+        path, digest = self.seal()
+        with self.assertRaisesRegex(RuntimeError, 'control_manifest_sha'):
+            self.module.sources(path, '0' * 64)
+        path, digest = self.seal([{'path': 'common.py', 'sha256': '0' * 64}] * len(self.module.SOURCES))
+        with self.assertRaisesRegex(RuntimeError, 'control_manifest_paths'):
+            self.module.sources(path, digest)
+
+    def test_source_drift_rejected(self):
+        path, digest = self.seal([{'path': name, 'sha256': '0' * 64} for name in self.module.SOURCES])
+        with self.assertRaisesRegex(RuntimeError, 'control_source_drift'):
+            self.module.sources(path, digest)
+
+    def test_dry_run_never_dispatches_or_checks_outside_workspace(self):
+        path, digest = self.seal()
+        args = argparse.Namespace(action='inspect', control_manifest=path,
+                                  expected_control_sha=digest, dry_run=True)
+        dispatch = {'sent': False}
+        with patch.object(self.module, 'shared_check', side_effect=AssertionError('unexpected check')), \
+                patch.object(self.module.subprocess, 'run', side_effect=AssertionError('unexpected dispatch')):
+            self.assertEqual(self.module.perform(args, self.root, dispatch), 0)
+        self.assertFalse(dispatch['sent'])
+        receipt = json.loads((self.root / 'transport.json').read_bytes())
+        self.assertEqual(receipt['status'], 'PREPARED_NOT_DISPATCHED')
+
+    def test_data_reader_rejects_symlink_parent_and_final(self):
+        common = load('ops23_common', 'common.py')
+        real = self.root / 'real'
+        real.mkdir()
+        (real / 'file').write_bytes(b'evidence')
+        (self.root / 'alias').symlink_to(real, target_is_directory=True)
+        (real / 'link').symlink_to(real / 'file')
+        self.assertEqual(common.read(real / 'file'), b'evidence')
+        for path in [self.root / 'alias/file', real / 'link']:
+            with self.assertRaises(OSError):
+                common.read(path)
+
+
+if __name__ == '__main__':
+    unittest.main()

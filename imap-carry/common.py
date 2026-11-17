@@ -1,0 +1,110 @@
+"""OPS-23 fixed facts and non-secret read-only primitives."""
+from datetime import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import urllib.request
+from zoneinfo import ZoneInfo
+
+ROOT = Path('/opt/jcv-imap')
+DATA = Path('/var/lib/jcv-imap')
+SITE = Path('/srv/jcv-imap/site')
+OLD = '07ae0af658019b68c1a71082d4f614be99e1356bc520128795545ace2e00d5d1'
+OLD_MANIFEST = 'd95c8432cb0380ad955f0ae3b3753a7d94099db25cb9dda4adb1ee05821f0917'
+NEW = '51b3d69ea3cf3517dde73c3c26a002d0d7cd2419f59831da8f05b3aadea486f2'
+MANIFEST = '9c11f4812ead35d90a5835af96ec9fb3a0c5cf2572fee087a5fcbd8bef708d8b'
+SOURCE_COMMIT = '22c282119efe35981dafadc407ddc4b42430f659'
+CALENDAR_SHA = '02d74876b8c3eb28fecb410b26e571c6707266e7e270ed11917323b5e6e76277'
+POLICY = DATA / 'policies/filing-season-carry-forward.json'
+SERVICES = ['jcv-imap.service', 'jcv-imap-watchdog.service', 'jcv-imap-rollback.service',
+            'jcv-imap-ledger.service', 'jcv-imap-ledger-export.service']
+TIMERS = ['jcv-imap.timer', 'jcv-imap-watchdog.timer', 'jcv-imap-ledger.timer',
+          'jcv-imap-ledger-export.timer']
+PROPS = ['LoadState', 'ActiveState', 'SubState', 'UnitFileState', 'MainPID', 'ControlPID',
+         'InvocationID', 'Job', 'Restart', 'User', 'Group', 'WorkingDirectory', 'ExecStart',
+         'EnvironmentFiles', 'NextElapseUSecRealtime', 'LastTriggerUSec',
+         'FragmentPath', 'DropInPaths', 'Result', 'ExecMainStatus']
+
+
+def require(value, code):
+    if not value:
+        raise RuntimeError(code)
+
+
+def sha(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def command(argv, timeout=20):
+    result = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    require(result.returncode == 0, 'command_failed_' + Path(argv[0]).name.replace('-', '_'))
+    return result.stdout
+
+
+def read(path):
+    """Refuse symlinks in every component, including runtime-owned parents."""
+    path = Path(path)
+    require(path.is_absolute() and '..' not in path.parts, 'absolute_path_required')
+    parent = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in path.parts[1:-1]:
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            os.close(parent)
+            parent = child
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    finally:
+        os.close(parent)
+    with os.fdopen(fd, 'rb') as stream:
+        require(stat.S_ISREG(os.fstat(stream.fileno()).st_mode), 'not_regular')
+        return stream.read()
+
+
+def facts(path, content=False):
+    path = Path(path)
+    try:
+        meta = path.lstat()
+    except FileNotFoundError:
+        return {'exists': False}
+    kind = ('symlink' if stat.S_ISLNK(meta.st_mode) else 'directory' if stat.S_ISDIR(meta.st_mode)
+            else 'file' if stat.S_ISREG(meta.st_mode) else 'other')
+    row = {'exists': True, 'type': kind, 'uid': meta.st_uid, 'gid': meta.st_gid,
+           'mode': format(stat.S_IMODE(meta.st_mode), '04o'), 'bytes': meta.st_size}
+    if kind == 'symlink':
+        row['target'] = os.readlink(path)
+    if kind == 'file' and content:
+        row['sha256'] = sha(read(path))
+    return row
+
+
+def identity():
+    require(os.geteuid() == 0, 'root_required')
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    result = {}
+    for suffix, expected in [('instance/name', 'jcv-dev'),
+                             ('project/project-id', 'jcv-dev-joyce-20260605'),
+                             ('instance/id', '6713727124463636319')]:
+        req = urllib.request.Request('http://metadata.google.internal/computeMetadata/v1/' + suffix,
+                                     headers={'Metadata-Flavor': 'Google'})
+        with opener.open(req, timeout=5) as response:
+            result[suffix] = response.read().decode()
+        require(result[suffix] == expected, 'wrong_host')
+    return result
+
+
+def units():
+    result = {}
+    for unit in SERVICES + TIMERS:
+        argv = ['systemctl', 'show', unit, '--no-pager']
+        argv += ['--property=' + name for name in PROPS]
+        raw = command(argv)
+        row = dict(line.split('=', 1) for line in raw.splitlines() if '=' in line)
+        require(row.get('LoadState') == 'loaded', 'unit_not_loaded_' + unit)
+        result[unit] = row
+    return result
+
+
+def emit(value):
+    print(json.dumps(value, ensure_ascii=False, indent=2))
