@@ -81,11 +81,12 @@ P1 的 39 個 WebKit 新增依賴已含在 72 個核准聯集套件，本次逐�
 ```bash
 set +x
 set -o pipefail
-gh api -X POST repos/qw2811569/portfolio-dashboard/actions/runners/registration-token --jq .token | sudo -n python3 -I ci-runner/manage.py install portfolio-dashboard --apply
+gh api -X POST repos/qw2811569/jcv-podcast/actions/runners/registration-token --jq .token | sudo -n python3 -I ci-runner/manage.py install jcv-podcast --apply
+gh api -X POST repos/qw2811569/jcv-courses/actions/runners/registration-token --jq .token | sudo -n python3 -I ci-runner/manage.py install jcv-courses --apply
 gh api -X POST repos/qw2811569/jcv-ops/actions/runners/registration-token --jq .token | sudo -n python3 -I ci-runner/manage.py install jcv-ops --apply
 gh api -X POST repos/qw2811569/jcv-self-media/actions/runners/registration-token --jq .token | sudo -n python3 -I ci-runner/manage.py install jcv-self-media --apply
-gh api -X POST repos/qw2811569/jcv-courses/actions/runners/registration-token --jq .token | sudo -n python3 -I ci-runner/manage.py install jcv-courses --apply
-gh api -X POST repos/qw2811569/jcv-podcast/actions/runners/registration-token --jq .token | sudo -n python3 -I ci-runner/manage.py install jcv-podcast --apply
+# P1 完成上節預裝／adapter 驗收後才執行，不擋上面三庫驗收。
+gh api -X POST repos/qw2811569/portfolio-dashboard/actions/runners/registration-token --jq .token | sudo -n python3 -I ci-runner/manage.py install portfolio-dashboard --apply
 sudo -n python3 -I ci-runner/manage.py inspect --apply
 ```
 

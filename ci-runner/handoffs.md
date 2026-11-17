@@ -86,6 +86,7 @@ d9980e06ef6a865fd00f296e8c7cbe94dc132039e835bbfce839705f1d86867d  ci-control/sud
 de2fd5e992fd78faefcdc398b1b8cd6beffc47e68f5bd5d6e4fcef450fb2c3f2  /home/chenkuichen/app/test/config/ci-webkit-packages.json
 OPS21_HASH
 for ops21_dir in /opt /opt/jcv-ci /opt/gh-runner-tools /opt/gh-runner-tools/bin; do
+  test ! -L "$ops21_dir"
   if [ ! -e "$ops21_dir" ]; then
     sudo -n install -d -o root -g root -m 0755 "$ops21_dir"
   fi
@@ -95,8 +96,11 @@ for ops21_dir in /opt /opt/jcv-ci /opt/gh-runner-tools /opt/gh-runner-tools/bin;
   test "$(stat -c '%u:%a' "$ops21_dir")" = 0:755
 done
 test ! -e /opt/jcv-ci/sudo-deps-check.py
+test ! -L /opt/jcv-ci/sudo-deps-check.py
 test ! -e /opt/jcv-ci/packages.json
+test ! -L /opt/jcv-ci/packages.json
 test ! -e /opt/gh-runner-tools/bin/sudo
+test ! -L /opt/gh-runner-tools/bin/sudo
 sudo -n install -o root -g root -m 0755 ci-control/sudo-deps-check.py /opt/jcv-ci/sudo-deps-check.py
 sudo -n install -o root -g root -m 0644 /home/chenkuichen/app/test/config/ci-webkit-packages.json /opt/jcv-ci/packages.json
 sudo -n install -o root -g root -m 0755 /dev/stdin /opt/gh-runner-tools/bin/sudo <<'OPS21_SHIM'
@@ -106,7 +110,7 @@ OPS21_SHIM
 sudo -n stat -c '%u %g %a %n' /opt/jcv-ci/sudo-deps-check.py /opt/jcv-ci/packages.json /opt/gh-runner-tools/bin/sudo
 ```
 
-上述 block 失敗即停；已存在目錄只接受 root 0755，不改其 owner／mode，缺的才建立。PATH 前綴是五個 runner 共用，但此替身始終不提權，其他 repo 也無法透過它做 root 操作。下列由外層以 ghrunner 真 UID 驗收，成功的固定格式與拒絕的任意命令都要留 exit code：
+上述 block 失敗即停；已存在目錄只接受 root 0755，不改其 owner／mode，缺的才建立，任何 symlink（含 dangling symlink）都拒絕。PATH 前綴是五個 runner 共用，但此替身始終不提權，其他 repo 也無法透過它做 root 操作。下列四條由外層各用獨立命令呼叫、以 ghrunner 真 UID 驗收，不共用上一段的 `set -e`；成功與拒絕都要分別留原始 exit code：
 
 ```bash
 sudo -n -u ghrunner /opt/gh-runner-tools/bin/sudo -- sh -c 'apt-get update && apt-get install -y --no-install-recommends libgtk-4-1 libwoff1'
