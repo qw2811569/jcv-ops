@@ -61,14 +61,15 @@ class RunnerTests(unittest.TestCase):
         for instance in m.INSTANCES:
             text = m.service_text(instance)
             if m.repository(instance) == 'portfolio-dashboard':
-                self.assertIn('Environment="VITEST_MAX_WORKERS=2"', text)
+                self.assertIn(f'Environment="VITEST_MAX_WORKERS={m.VITEST_MAX_WORKERS}"', text)
             else:
                 self.assertNotIn('VITEST_MAX_WORKERS', text)
-        with patch.object(m, 'VITEST_MAX_WORKERS', 3):
-            for instance in ('portfolio-dashboard', 'portfolio-dashboard-2'):
-                self.assertIn('Environment="VITEST_MAX_WORKERS=3"', m.service_text(instance))
-                self.assertNotIn('VITEST_MAX_WORKERS', m.service_text(instance, previous=True))
-                self.assertNotIn('VITEST_MAX_WORKERS', m.service_text(instance, legacy=True))
+        for workers in (2, 3):
+            with self.subTest(workers=workers), patch.object(m, 'VITEST_MAX_WORKERS', workers):
+                for instance in ('portfolio-dashboard', 'portfolio-dashboard-2'):
+                    self.assertIn(f'Environment="VITEST_MAX_WORKERS={workers}"', m.service_text(instance))
+                    self.assertNotIn('VITEST_MAX_WORKERS', m.service_text(instance, previous=True))
+                    self.assertNotIn('VITEST_MAX_WORKERS', m.service_text(instance, legacy=True))
 
     def test_dry_run_never_reads_token_or_runs_host_commands(self):
         with patch.object(m, 'host_gate', side_effect=AssertionError), patch.object(m, 'read_token', side_effect=AssertionError):
