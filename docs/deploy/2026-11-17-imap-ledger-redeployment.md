@@ -1,8 +1,8 @@
 # 2026-11-17 帳本重新部署執行清單
 
-**已執行**：Assistant於11/17 03:14–03:19完成部署與daily；首日報告為/var/lib/jcv-imap/prediction-ledger/daily/5ef1dfa1a48979cf2fd7b265c1a2215bad46503d3ee5e6b157b118f9e81584f0.json，interrupted／樣本0，三次自然主流程已核為原有C11 STOP；site仍10/30舊版，帳本採用重試由P4 JC-71查，既有四批GitHub備份已核通過。本人不用動手。下方為已執行操作的保留清單，03:25已補齊全部兩批manifest／receipt／事件SHA；16:29已完成主流程／site影響診斷，維持現狀、不回退；接續P4批次PR與proof，不重做安裝。原建議09:14由Assistant改於同樣安全的03:14執行。
+**已執行**：Assistant於11/17 03:14–03:19完成部署與daily；首日報告為/var/lib/jcv-imap/prediction-ledger/daily/5ef1dfa1a48979cf2fd7b265c1a2215bad46503d3ee5e6b157b118f9e81584f0.json，interrupted／樣本0，三次自然主流程已核為原有C11 STOP；site仍10/30舊版，帳本採用重試由P4 JC-71查，既有四批GitHub備份已核通過。本人不用動手。03:25核了當時兩批，16:11清冊已增為四批；16:29完成主流程／site影響診斷，維持現狀、不回退。P4四批收件已完成，現在只處理最後審查與proof，不重做安裝。原建議09:14由Assistant改於同樣安全的03:14執行。
 
-本單從台北09:14開始，沿用已核准候選07ae、C09回退基底52d0；JC-60另案，不換包。每條正式命令完成後先核該次真收據，再執行下一條，不批次串接。
+本單原規劃台北09:14開始；下方時間表及一至六、八節保留當時指令供稽核，不能據此重跑安裝。實際候選07ae、C09回退基底52d0不變；JC-60另案。只有需要回退時才用第七節入口，須先核工作樹外封存完成；每條正式命令皆先核真收據，不批次串接。
 
 ## 已具備的放行依據
 
@@ -21,7 +21,7 @@
 
 十四步全exit0、28份輸出hash相符；Node101、project196、真CLI2及真包續作1項皆過，零失敗略過。控制來源、project script、QA1394＋65與tar／unit已逐份綁定。11/16 20:00及22:40自然主流程皆STOP G-DATA-03/full、有財報時段索引，依P4判準C09已過、停在C11；不是發布成功。第十輪報告.tmp/ops11-ledger-review-r10.txt已由Assistant登錄。本單兩處文字與22:40收據在49a80ef後補入，須隨部署後收據提交，不能稱已受同提交審查。
 
-所有命令cwd：`/home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-11-task`。正式操作與Node仍只由Assistant外層執行；不用本人再核准，不用worker送核准卡。
+歷史安裝命令cwd為`/home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-11-task`；第七節最新回退改用工作樹外凍結入口。正式操作與Node仍只由Assistant外層執行；不用本人再核准，不用worker送核准卡。
 
 ## 時間與每步共同讀回
 
@@ -31,11 +31,7 @@
 - 每條outer命令會先shared-context check PASS，再核正式metadata：jcv-dev／jcv-dev-joyce-20260605／6713727124463636319，走既有固定SSH入口。身分、SHA、讀回或檔案型態不符就停，依後方狀態表處置。
 - 外層最後印的`directory`是**開發機收據目錄**；先開該目錄transport.json與stdout.txt，重算stdout/stderr SHA並確認stderr。transport的REMOTE_RESULT_RECORDED只表示結果已保存，還要核stdout的native status、mutationStarted與各欄位，不能只看exit0。全部ledger正式命令收據在`.tmp/ops11-ledger-operation-receipts/`。
 
-Assistant現在可先回報任務狀態，之後每個自然步驟與至少每五分鐘更新實際進度及剩餘時間：
-
-```sh
-/home/chenkuichen/.local/bin/herdr-task status OPS-11 --folder /home/chenkuichen/app/jcv-ops "晨間清單已備，待09:14部署" --done 82 --left 2d
-```
+上述時間與唯讀、安裝步驟均為原計畫。實際於03:14–03:19完成，不能再把任務狀態寫成「待09:14部署」；進度應照當前審查、proof或收尾停點更新。
 
 ## 一、09:00 唯讀stamp、writer與timer
 
@@ -57,7 +53,7 @@ python3 -B /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-11-ta
 
 預期SSH0、native.status=RESTORE_POINT_SAVED_RUNTIME_UNCHANGED、runtimeChanged=false、previousApprovedTarSaved=true、previousBundleSha256=52d0、manifest=34775f08，且deploymentDate與at皆11/17台北。只新增root私有`/opt/jcv-imap/backups/ops11-ledger-*`，保存程式、accepted tar、wrapper、helper、allowlist、unit/drop-in與非秘密設定及SHA；不切current、不改site／排程。
 
-核整份receipt.json、控制檔owner/mode/hash、原包保存與新point路徑；任何未完成point保留，不拿來stage。11/16的C09安裝前point回7ac，**不能用在這次帳本**。新point明早才會產生，本單不造一個假路徑。
+核整份receipt.json、控制檔owner/mode/hash、原包保存與新point路徑；任何未完成point保留，不拿來stage。11/16的C09安裝前point回7ac，**不能用在這次帳本**。實際新point已於03:14產生：`/opt/jcv-imap/backups/ops11-ledger-20261117T031433+0800-29fda701`；下列安裝命令僅保留歷史形式。
 
 ## 三、用真backup收據印出完整命令
 
@@ -130,10 +126,10 @@ daily只啟動ledger／export服務、讀計數與驗收結果，不啟動主pub
 /home/chenkuichen/.local/bin/herdr-task alert "OPS-11 帳本讀回不符" --body "已停止接續；請依本次收據與同一回復點核對及回退，不刪事件或鎖。"
 ```
 
-回退完整命令（生成器commands.rollback相同，沒有deployment-date）：
+最新回退完整命令（沒有deployment-date；cwd可用`/home/chenkuichen/app/jcv-ops`）。須先由Assistant把30檔封存保存到下列位置並逐檔核SHA／mode；工作樹內演練不等於持久保存完成。原生成器commands.rollback的工作樹路徑只留作歷史，不能在任務清理後繼續使用。凍結20來源與原清單保持2772，避免未來main的檔案變動讓回退失去入口。
 
 ```sh
-python3 -B /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-11-task/imap-ledger/outer-operate.py rollback --restore-point "$OPS11_RESTORE_POINT" --control-manifest /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-11-task/.tmp/ops11-ledger-control-2772fb421c88e649e2be8fbadc9a9987fd4aff65f916f352a2a6dbae020dc815.json --expected-control-sha 2772fb421c88e649e2be8fbadc9a9987fd4aff65f916f352a2a6dbae020dc815
+python3 -B /home/chenkuichen/.local/share/jcv-imap-candidates-20261116/ops11-ledger-recovery-2772fb42/imap-ledger/outer-operate.py rollback --restore-point /opt/jcv-imap/backups/ops11-ledger-20261117T031433+0800-29fda701 --control-manifest /home/chenkuichen/.local/share/jcv-imap-candidates-20261116/ops11-ledger-recovery-2772fb42/ops11-ledger-control-2772fb421c88e649e2be8fbadc9a9987fd4aff65f916f352a2a6dbae020dc815.json --expected-control-sha 2772fb421c88e649e2be8fbadc9a9987fd4aff65f916f352a2a6dbae020dc815
 ```
 
 先等ledger與export MainPID/ControlPID0、inactive/failed、無queued Job／auto-restart；**第一次檢查**尚忙時WAIT_WINDOW／75，無變更。服務閒置後只disable兩個timer；**停timer後第二次檢查**若遇先前排隊工作剛起動，已發生變更，會STOP_NEEDS_WITHDRAWAL_RECEIPT／2並告警，不是75。此時timer可能已停、current仍07ae；留收據等服務自然結束，重跑同point rollback。重跑會先75等待，直到閒置才完成；不對service送stop、不刪.writer。自身timeout／crash遺留marker也保留，交worker／P4判讀，不自行清除。
@@ -150,15 +146,15 @@ rollback停在data_file_not_regular或任何OSError類別名時，保留收據�
 python3 -B /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-11-task/imap-ledger/outer-operate.py stage --reuse-staged --restore-point "$OPS11_RESTORE_POINT" --deployment-date 2026-11-17 --control-manifest /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-11-task/.tmp/ops11-ledger-control-2772fb421c88e649e2be8fbadc9a9987fd4aff65f916f352a2a6dbae020dc815.json --expected-control-sha 2772fb421c88e649e2be8fbadc9a9987fd4aff65f916f352a2a6dbae020dc815
 ```
 
-## 九、上午驗收後仍要完成的交件
+## 九、交件進度與最後審查
 
-1. 保留全部正式transport／stdout／stderr及point原件；把真首日報告位置、du、unit/owner/mode、全部batch與SHA補入部署收據。不要把本清單當已執行結果。
-2. 等activate讀回的**下一次自然主publisher**，目前預期11/17 15:10；讀新Invocation、不可變attempt、reasonCode與scope，核program為07ae。資料STOP須照P4判準與原生exit讀回，不能把C11修復或地圖恢復當帳本驗收前提，也不能把新例外當正常STOP。不要手動rebuild，也不要用釘52d0的C09 reader冒充07ae驗收。
-3. P4收全部batch-*走普通PR，秘密掃描及GitHub SHA讀回完成後才宣告備份成功；每日00:15排程的自然匯出另讀。
-4. 用同一份recipe proof更新真正式證據及Not proven，發布一份artifact；Assistant以任務browser做390×844與1280×800 preview截圖並核對。proof未有id，不能預填ready --proof。
-5. 部署後收據與本次兩minor文字修正一併提交、整案PR／秘密掃描及最終commit對應review紀錄依Herdr規則辦理。第十輪只審49a80ef，不冒稱它審過後續文件提交；Assistant已指定本次兩文字不再另加審查輪。未完成正式／GitHub／proof前不ready。
+1. 已核正式transport／stdout／stderr、首日報告位置、du、unit／mode與四批SHA，原件及point保留；實際讀回在部署收據，不以本清單冒充執行結果。
+2. 11/17 15:10／15:40／16:10三次自然publisher皆核到07ae及唯一Invocation／不可變attempt，STOP C11／G-DATA-03。這支持所查場次沒有新增發布阻斷，不能擴稱地圖恢復或所有回歸排除。不手動rebuild。
+3. P4已以JC-63／私人PR95收既有四批，GitHub讀回通過；午後新增日報與pending不在本次備份範圍，每日00:15自然出口仍待另讀。
+4. proof id為`imap-ledger-proof-f016`，只更新同一份recipe；每次最終更新後都以任務browser核390×844與1280×800及Not proven，不沿用舊版截圖。
+5. 第十一輪9eab18c為0B／2M／4m，已登錄；先修檢查入口衝突、持久回退保存與文件問題，取得整合checks／秘密掃描及新提交review，再ready。Herdr會在ready推送及建立OPS PR，不另手動push／開PR／merge，不把尚未讀回的遠端CI寫成通過。
 
-開發驗收已通過；只補文件與唯讀probe不重跑Node／完整project。新清單2772、二十個控制來源、P4 tar07ae與C09回退52d0均未改，正式新point尚未建立。
+部署前開發驗收的196項是歷史證據。第十一輪修正檢查入口後，須在包含main新增測試的整合樹另跑完整project checks及秘密掃描；不以原2772中的projectChecksSha256放行新腳本。原清單與二十控制來源、P4 tar07ae及C09回退52d0不改；03:14新point已建立。
 
 ## 16:29診斷後的接續
 

@@ -152,4 +152,10 @@ Assistant已提前於03:14–03:19完成新point／stage／activate／daily，wo
 
 ## 四批遠端備份與採用重試承接已核
 
-四批已在JC-63／PR95合併08dc14c38251d37af2635e6175d06773bd7f8061收回，P4 GitHub讀回cf40a6f1447d8e9313852790a1ddec30ab55683b通過，2事件／2308 bytes；worker比四manifest與O1取回原件完全一致。adoption-retry交JC-71／t1p5，不換正式包，根因仍未定。維持07ae、不回退；下一步同artifact更新與最終preview、OPS最後提交／checks／secret scan／push／PR／final review紀錄／ready。
+四批已在JC-63／PR95合併08dc14c38251d37af2635e6175d06773bd7f8061收回，P4 GitHub讀回cf40a6f1447d8e9313852790a1ddec30ab55683b通過，2事件／2308 bytes；worker比四manifest與O1取回原件完全一致。adoption-retry交JC-71／t1p5，不換正式包，根因仍未定。維持07ae、不回退；接續同artifact更新與最終preview、OPS最後提交／checks／秘密掃描及final review紀錄，ready後由Herdr自行推送及建立PR，不手動push／開PR／merge。
+
+## 第十一輪收尾必修
+
+9eab18c第十一輪0B／2M／4m已登錄，正式機維持07ae。scripts/check.py只移動本票測試呼叫位置，讓main的既有新增測試能乾淨合入；不做分支merge／rebase，須核合併模擬與包含main的整合checks。2772中projectChecksSha256留作歷史，不能拿來放行新入口。20控制來源與原清單另封存到工作樹外固定位置，含真backup／commands，先做實際讀回再解除回退入口的保存阻塞。封存不連正式機、不執行rollback。
+
+原操作單過時的09:14、未建point、未有proof id已標歷史或改為真值；03:53空批觸發來源未證明，不能猜是誰重啟timer。proof最終更新版需新兩寬與Not proven檢查；目前剩餘限制仍是JC-71採用重試、C11原有缺件、午後新件與後續自然出口未驗。審查額度已用完，修正提交須由Assistant增加一輪，不能拿9eab的紀錄替新HEAD放行。

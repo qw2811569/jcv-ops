@@ -1,5 +1,17 @@
 # IMAP ledger 正式部署收據
 
+## 2026-11-17：第十一輪收尾審查與回退保存修正
+
+帳本已在正式機執行，首日日報仍見下方03:19收據；本人不用操作。第十一輪審查9eab18c為0 blocker／2 major／4 minor，已如實登錄，尚未ready；正式機沒有因本輪審查而變更。兩項major是分支檢查入口合併衝突，以及回退清單只在任務工作樹；不是新發現正式發布失敗。
+
+- 以唯讀`git merge-tree 34b8cae main 9eab18c`重現一處scripts/check.py衝突；main當時為5ffeccc。修正只把本任務七組測試移到入口後段，保留原測試與參數，不合併、重設或rebase分支。`git merge-file -p`已exit0、無衝突，兩方測試呼叫均保留；新入口SHA ae3bc98a14205cc30fdeff6870d6c0c525afe8b4cab60d9af654bf514639939a，整合入口SHA 11aff96bbef5c9dd238d1bfea2ad39ade070b328f9ec331716fd1e5c193bfb1d。另須對提交後完整樹核合併結果，並在包含main新增測試的整合樹跑完整checks及秘密掃描，不能只沿用9eab的196項。
+- 原控制清單2772的projectChecksSha256=`2778936c2ccca32029560b22ec15ec6a883ef20e705d87c7a12ee5cad70a5247`只對應部署前歷史腳本；移動檢查後不再拿它放行目前project checks，也不重寫原清單。outer-operate仍逐一核20控制來源，回退不依賴projectChecksSha256。
+- 已備非秘密回退封存器`.tmp/ops11-preserve-recovery.py`：20個原控制來源、原清單、五份backup原件、原commands及新回退命令，共30檔。工作樹內演練已逐byte及0600讀回，inventory SHA `27fbb3a56c0227dc84190e6997863efe42a65ab772435777fce0baac8198abcf`；從封存副本實際匯入outer-operate並執行sources()，20來源閘門通過，沒有SSH或rollback。**工作樹外保存尚待Assistant執行與讀回**，不能把本機演練當作已持久保存。
+- 預定持久位置`/home/chenkuichen/.local/share/jcv-imap-candidates-20261116/ops11-ledger-recovery-2772fb42`，owner為開發帳號、目錄0700、檔案0600；保存精確來源後不依賴日後main或Herdr工作樹。封存不連正式機、不執行回退；原historical-commands.json只供稽核，不直接執行舊工作樹路徑。下方最新回退入口改用此位置，須先取得實際保存收據。
+- 03:53:38空批的觸發來源未證明；原件有export timer LastTriggerUSec=19:53:38Z與Invocation ff893314597141309f082f7579824360。OnActiveSec=15min的timer若被重啟，可能再產生空批；不能由時間倒推出是哪個任務重啟，亦不把空批當遺失事件。
+
+第十一輪原件`.tmp/ops11-review-r11.txt`保留完整findings。既有四批GitHub、C11與JC-71結論不變；修正、工作樹外保存、整合checks與新提交審查完成後才ready，由Herdr自行推送及建立PR，不手動push／開PR／merge。遠端CI在PR建立前尚未讀回，不能用本機PASS代稱。
+
 ## 2026-11-17：P4既有四批GitHub備份讀回已核，JC-71承接採用重試
 
 帳本已在正式機執行，首日日報位置見下方03:19／16:29收據；本人不用動手。維持07ae、不回退，採用重試已由P4另票JC-71承接。既有四批非秘密事件已收進私人repo且GitHub讀回通過；這只證四批的2事件／2308 bytes，不代表午後新日報／pending也已備份，亦不代表地圖恢復或採用完成。
@@ -16,7 +28,7 @@
 
 P4 Assistant已承接JC-71（worker t1p5／codex）：只讀對照3b0a86d與主線pending producer、daily.mjs:103–117，合成pending離線重現，補reasonCode並附可修的失敗轉綠測試；不索取正式pending原件、不換正式bundle、不開JC-60。outboxKey仍`09bdde42227931eefdc706311d49099fe1333ee94fc003c22ed58229c1b2ab76`；原始例外未保存，根因仍未定，不把另案承接寫成已修復。此承接由Assistant轉述，本worker未執行該票。
 
-proof已發布artifact `imap-ledger-proof-f016` v1；worker已讀390×844及1280×800真截圖，首屏結論與限制可讀，手機JSON長行在框內橫捲、未撐破頁面。新增備份與JC-71證據會更新**同一artifact**，更新後再核最終版preview；不建立第二份proof。後續OPS最終提交／checks／秘密掃描／普通push與PR／最終review紀錄完成後才ready，不手動merge。
+proof已發布artifact `imap-ledger-proof-f016` v2；worker與第十一輪reviewer已讀390×844及1280×800真截圖，首屏結論與限制可讀，手機JSON長行在框內橫捲、未撐破頁面。收尾修正後更新**同一artifact**，重新核最終版兩寬及Not proven；不建立第二份proof。OPS最終提交／checks／秘密掃描與對應review紀錄完成後才ready，再由Herdr自行push及建立PR，不手動push／開PR／merge。
 
 ## 2026-11-17 16:29 Asia/Taipei：影響診斷完成，維持現狀、不回退
 
@@ -161,7 +173,7 @@ P4要收上述**全部batch-***，不只手動那批；githubBackupSuccessful=fa
 若後續讀回不符，保留收據並依同point執行（只有真的需要撤線時才跑）：
 
 ```sh
-python3 -B /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-11-task/imap-ledger/outer-operate.py rollback --restore-point /opt/jcv-imap/backups/ops11-ledger-20261117T031433+0800-29fda701 --control-manifest /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-11-task/.tmp/ops11-ledger-control-2772fb421c88e649e2be8fbadc9a9987fd4aff65f916f352a2a6dbae020dc815.json --expected-control-sha 2772fb421c88e649e2be8fbadc9a9987fd4aff65f916f352a2a6dbae020dc815
+python3 -B /home/chenkuichen/.local/share/jcv-imap-candidates-20261116/ops11-ledger-recovery-2772fb42/imap-ledger/outer-operate.py rollback --restore-point /opt/jcv-imap/backups/ops11-ledger-20261117T031433+0800-29fda701 --control-manifest /home/chenkuichen/.local/share/jcv-imap-candidates-20261116/ops11-ledger-recovery-2772fb42/ops11-ledger-control-2772fb421c88e649e2be8fbadc9a9987fd4aff65f916f352a2a6dbae020dc815.json --expected-control-sha 2772fb421c88e649e2be8fbadc9a9987fd4aff65f916f352a2a6dbae020dc815
 ```
 
 先等兩個own service閒置，停timer後二次busy是exit2＋alert，重跑同點先75等完成；不送service stop、不刪.writer或事件。成功須WITHDRAWN_EVENTS_RETAINED、current52d0及原wrapper／unit讀回，不拿「已送出」當回退成功。

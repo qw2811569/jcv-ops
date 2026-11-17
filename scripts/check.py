@@ -40,15 +40,6 @@ def main():
                 continue
             counts[path.suffix] += 1
     print('Syntax PASS: ' + ', '.join(f'{key}={value}' for key, value in counts.items()), flush=True)
-    run([sys.executable, '-B', str(ROOT / 'imap-ledger/test_export.py')])
-    run([sys.executable, '-B', str(ROOT / 'imap-ledger/test_control.py')])
-    run([sys.executable, '-B', str(ROOT / 'imap-ledger/test_stage.py'), 'RetainedCandidateBoundary'])
-    run([sys.executable, '-B', str(ROOT / 'imap-ledger/test_transport.py')])
-    run([sys.executable, '-B', str(ROOT / 'imap-ledger/test_release_plan.py')])
-    run([sys.executable, '-B', str(ROOT / 'imap-ledger/test_cli.py'),
-         'CandidateBindingBoundary', 'UnitConfigurationBoundary'])
-    run([sys.executable, '-B', str(ROOT / 'imap-ledger/test_c09.py'),
-         'ClientBoundary', 'PackageBoundary', 'WindowBoundary', 'LifecycleBoundary'])
     run([sys.executable, '-B', str(ROOT / 'ci-control/test_ci_control.py')])
     run([sys.executable, '-B', str(ROOT / 'ci-control/test_public_lanes.py')])
     run([sys.executable, '-B', str(ROOT / 'scripts/test_drift_check.py')])
@@ -60,6 +51,15 @@ def main():
          'test_autosync.RetryAndRefresh.test_failure_warning_retry_without_new_revision_then_clear',
          'test_autosync.RetryAndRefresh.test_authority_advances_during_transfer_retries_newest'],
         cwd=ROOT / 'autosync')
+    run([sys.executable, '-B', str(ROOT / 'imap-ledger/test_export.py')])
+    run([sys.executable, '-B', str(ROOT / 'imap-ledger/test_control.py')])
+    run([sys.executable, '-B', str(ROOT / 'imap-ledger/test_stage.py'), 'RetainedCandidateBoundary'])
+    run([sys.executable, '-B', str(ROOT / 'imap-ledger/test_transport.py')])
+    run([sys.executable, '-B', str(ROOT / 'imap-ledger/test_release_plan.py')])
+    run([sys.executable, '-B', str(ROOT / 'imap-ledger/test_cli.py'),
+         'CandidateBindingBoundary', 'UnitConfigurationBoundary'])
+    run([sys.executable, '-B', str(ROOT / 'imap-ledger/test_c09.py'),
+         'ClientBoundary', 'PackageBoundary', 'WindowBoundary', 'LifecycleBoundary'])
     print('jcv-ops checks PASS', flush=True)
 
 
