@@ -1,5 +1,18 @@
 # IMAP ledger 正式部署收據
 
+## 2026-11-17：PR #24 CI失敗與權限fixture修正
+
+帳本維持正式07ae，首日日報位置見下方03:19收據；本人不用操作正式機或調整帳務。第十二輪29dd08f已登錄0B／0M／3m，proof v4兩寬已核，ready已建立[OPS PR #24](https://github.com/qw2811569/jcv-ops/pull/24)；隨後CI讀回失敗，驗收尚未完成。本節只修開發機測試及沿用main的CI設定，不更新正式bundle、controller、unit、wrapper或事件。
+
+- [自架PR檢查44082468624](https://github.com/qw2811569/jcv-ops/actions/runs/44082468624)確實進入scripts/check.py，失敗在test_control.py三個權限fixture案例：activation錯誤路徑、0750資料目錄讀回、慢服務驗收。原始job=134036269267，log `.tmp/ops11-ci-134036269267.log` SHA **f5cc2c8c1a63b0024fc05f3ef7116fceea4e8917e8b815118e84745455573fc4**，FAILED(failures=3)。main5ffeccc的原檢查44034791002為success，不能把本次失敗歸成基底已紅。
+- 在未修改的29dd08f測試來源，以umask0077單跑相同三例，得到相同三個失敗。原件`.tmp/ops11-ci-fixture-checks/20261117T122928Z-ba72995b`，status=EXPECTED_RED_REPRODUCED、子測試exit1，summary SHA **b91ec63cb6e88ccc846f87f9c67d9c6a691cfeb001642b42518baad00955de8f**；來源SHA972d471b98963af9f2221f6a6ceaeaae4e48b116117263b706ba3a769887dd74。
+- 修正只有fixture明確chmod：負件的ledger-failures根固定為0755，必須被0700規則拒絕；正件daily目錄固定0750，不再讓mkdir的權限被runner umask壓成0700。原斷言全保留，不修改runner安全設定或controller。修後53項在0077與0022各全過，無skip；原件`.tmp/ops11-ci-fixture-checks/20261117T122955Z-9fce728a`，summary SHA **fa1b93d830ca115e2eba7ce6ea0ac93cea424e3ba07a7f924f5a2982152b7dae**，來源SHA **3c6790ebfb979001452ee00470908167ae1e392a566ad0502421a12f39505c9f**。worker只跑Python隔離fixture；測試內名為node的假執行檔也是Python，沒有執行真Node或SSH。
+- [另一個push檢查44082455233](https://github.com/qw2811569/jcv-ops/actions/runs/44082455233)的ubuntu-latest job沒有開始、steps為空；官方annotation回報帳戶付款或spending limit問題。分支的舊workflow仍硬指定ubuntu-latest，現只同步main已核准的一行runner選擇式；workflow完整bytes等main5ffeccce3d9871214ac605dfac428270d9aa78fd，SHA **428543c463b502176bc9ba7dbac3ede2a466d4ce4e79b32fc275728a7a8dc004**。未改帳務、repo變數、工作步驟或權限，沒有merge/rebase分支。
+
+新Git測試來源與2772中的歷史test_control.py指紋不同；**2772仍只用於已核過的工作樹外凍結回退入口**，不拿新Git來源配舊清單放行，也不重寫原清單。正式tar07ae、實際controller及持久封存的20個來源均維持部署版。下方舊輪「20來源等當時Git」及checks皆為當時收據，不能套到本次測試修正提交。
+
+本次尚待外層完整project／整合檢查、秘密掃描、新提交審查及GitHub CI新執行；未宣稱已轉綠，不再安裝或回退正式機。十二輪額度已用完，新提交須由Assistant增加一輪；舊29dd08f的review不能替新HEAD放行。原有C11缺件、JC-71採用重試與午後新件未備份的限制不變。
+
 ## 2026-11-17 19:50 Asia/Taipei：收尾整合檢查與持久回退入口已核
 
 帳本已在正式機執行，首日日報仍見下方03:19收據；本人不用操作。第十一輪必修已完成本機修正與原件讀回，尚待最後文件提交的新一輪審查，未ready。本節沒有SSH、正式寫入或rollback；維持07ae、不回退，JC-71與C11限制不變。

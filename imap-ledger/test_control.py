@@ -429,7 +429,10 @@ class LifecycleBoundary(unittest.TestCase):
 
     def test_activation_existing_later_data_path_is_rejected_before_mutation(self):
         self.prepare_activation()
-        (self.data / 'runs/ledger-failures').mkdir()
+        failures = self.data / 'runs/ledger-failures'
+        failures.mkdir()
+        # Deliberately invalid mode, independent of the runner's inherited umask.
+        failures.chmod(0o755)
         class FixedDatetime(datetime):
             @classmethod
             def now(cls, tz=None):
@@ -616,7 +619,9 @@ class LifecycleBoundary(unittest.TestCase):
         for name in ['finmind-calls.json', 'finmind-quota.json']:
             (self.data / 'state' / name).write_bytes(b'{}\n')
         (self.data / 'prediction-ledger').mkdir(mode=0o700)
-        (self.data / 'prediction-ledger/daily').mkdir(mode=0o750)
+        daily = self.data / 'prediction-ledger/daily'
+        daily.mkdir()
+        daily.chmod(0o750)
         (self.data / 'runs/ledger-failures').mkdir(mode=0o700)
         (self.data / 'ledger-exports').mkdir(mode=0o700)
         default = {'ActiveState': 'inactive', 'SubState': 'dead', 'MainPID': '0', 'ControlPID': '0',
