@@ -2,6 +2,8 @@
 
 這套工具把 CI 放在已付費的 `jcv-code-dev`，不新增 VM，也不使用 GitHub hosted 分鐘。**程式交付不等於已上線**；要有本次 runner／job／主機收據才可說 CI 恢復。本人不用提供或貼出 token；系統操作由 Assistant 外層代跑。
 
+自架 runner 的計算時間依[GitHub 官方計費說明](https://docs.github.com/en/billing/concepts/product-billing/github-actions)免費、不減少帳號內含的計算額度；但 `actions/upload-artifact` 與 `actions/cache` 使用的儲存額度另計，自架仍會消耗。這套工具不改付款、spending limit 或儲存設定，也不保證既有 artifact／cache 儲存免費。驗收須查看 job 是否因儲存額度失敗；若有就留失敗收據、交外層判斷，不能加付款、放大額度、刪既有原件或略過上傳來換綠燈。
+
 ## 計畫與邊界
 
 本票決策見根目錄 `PLAN.md` 的 OPS-21 條目；這裡是同一計畫的操作細節。U1＝專用帳號與共同資源上限，U2＝安裝／回退工具與隔離測試，U3＝本 repo workflow、RS patch、P1 說明與原生驗收。只改本 repo 的任務路徑，不執行正式機操作、不開 `jcv-ci-1`、不動帳單、不改 repo 可見性。
