@@ -15,11 +15,11 @@
 -# 註冊一台，那是 VM mutation，需要另外授權。先用 hosted，額度真的不夠再談。
 +# runner：CI_HOSTED_AVAILABLE=true 用 hosted；其餘用開發機專用無 sudo runner。
 +# 系統套件由 OPS 外層預裝；workflow 不借用開發者家目錄或 sudo。
- 
+
  on:
    # 刻意**不加 `branches:` 過濾**。
 @@ -42,7 +35,7 @@
- 
+
  jobs:
    forecast-registry:
 -    runs-on: ubuntu-latest
@@ -29,7 +29,7 @@
          uses: actions/checkout@v4
 @@ -55,7 +48,7 @@
            python3 .claude/skills/decision-calibration/scripts/check_registry_commits.py
- 
+
    test:
 -    runs-on: ubuntu-latest
 +    runs-on: ${{ vars.CI_HOSTED_AVAILABLE == 'true' && 'ubuntu-latest' || fromJSON('["self-hosted","jcv-code-dev-ci"]') }}
@@ -42,12 +42,12 @@
        - name: 'Install ffmpeg（卡圖 RGBA decoder，check-card-source-alignment 需要）'
 +        if: runner.environment == 'github-hosted'
          run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
- 
+
        - name: 'witness: ffmpeg 真的在（缺了就該紅在這裡，不是紅在測試裡）'
 --- a/.github/workflows/forecast-registry.yml
 +++ b/.github/workflows/forecast-registry.yml
 @@ -9,7 +9,7 @@
- 
+
  jobs:
    forecast-registry-main:
 -    runs-on: ubuntu-latest

@@ -8,6 +8,10 @@ import subprocess
 import sys
 import manage
 
+REQUIRED = {'jcv-podcast': ('podcast-ci.yml', {'fast', 'app-python313'}),
+            'jcv-courses': ('p4-ci.yml', {'quick-checks', 'imap-tests'}),
+            'jcv-ops': ('check.yml', {'check'})}
+
 
 def api(path):
     return json.loads(subprocess.run(['gh', 'api', path], check=True, text=True,
@@ -33,6 +37,13 @@ def collect(repo, run_id, expected_sha):
                for runner in current]
     assigned = {runner['id']: runner for runner in current}
     errors = []
+    if repo in REQUIRED:
+        filename, required = REQUIRED[repo]
+        if workflow.get('path', '').split('@')[0] != '.github/workflows/' + filename:
+            errors.append('不是指定的驗收 workflow')
+        missing = required - {job['name'] for job in jobs}
+        if missing:
+            errors.append('缺少必要 job: ' + ','.join(sorted(missing)))
     if workflow['head_sha'] != expected_sha:
         errors.append('workflow head_sha 不符')
     if workflow['status'] != 'completed' or workflow['conclusion'] != 'success':
@@ -40,6 +51,7 @@ def collect(repo, run_id, expected_sha):
     receipts = []
     for job in jobs:
         if job['conclusion'] == 'skipped':
+            errors.append(job['name'] + ': skipped 不能作為完整驗收')
             receipts.append({'name': job['name'], 'status': 'skipped; not proven', 'url': job['html_url']})
             continue
         runner = assigned.get(job.get('runner_id'), {})

@@ -11,7 +11,7 @@
 - CPU quota 限制的是 CI 的 CPU 時間，不保證全機 load average 小於四，也不等同磁碟／網路上限。`sample` 同時留全機 load 與 slice 計數，不能把其他工作的負載算成 CI。
 - `ghrunner` 是專用系統帳號，nologin、無補充群組、無 sudo。服務額外用 `ProtectHome=yes`、`NoNewPrivileges=yes`、唯讀系統及固定可寫實例目錄。五庫共用帳號，這不是容器或每庫不同 UID 的隔離；只接本人信任的私有 repo 程式。
 - runner、`_work`、HOME、工具快取與 TMPDIR 都在 `/mnt/data/gh-runner/<repo>/`。systemd 的私有 `/tmp` 仍由 OS 管理，job 應沿 TMPDIR；不可宣稱根碟零寫入。磁碟不足會停止安裝，不自動清別人的檔案。
-- root 管理狀態放 `_control/`，job 讀不到；服務固定以 `ghrunner` 執行，不從 job 目錄讀任何 root 執行腳本。不使用舊的 `ci-control/` 喚醒機制。
+- root 管理狀態及初次註冊設定備份放 `_control/`，job 讀不到。註冊／移除使用由官方 archive 產生、root 保護的 `_runtime-2.338.2` 程式，以唯讀 bind mount 掛進專用工作目錄；job 無法改寫或 rename 換掉執行中的程式。這兩種 config 操作也在相同 slice、Nice、檔案系統隔離及 KillMode=control-group 下執行，結束後確認無殘留程序。不使用舊的 `ci-control/` 喚醒機制。
 
 | repo | runner 名稱 | labels（除共同的 self-hosted、linux、x64、jcv-code-dev-ci） |
 | --- | --- | --- |
@@ -33,7 +33,7 @@ baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40
 
 來源：[GitHub 官方 release](https://github.com/actions/runner/releases/tag/v2.338.2)，2026-11-17 本次以 Moli 讀回，與外層 `gh api` 的 `BEGIN SHA linux-x64` 相符。下載、cache 再用時都驗 hash，解壓用 Python `tarfile` 的 `data` filter 擋路徑跳脫。關閉自動更新是為了釘版本；GitHub 要求禁用自動更新的 runner 在新版本發布後 63 天內更新，重大安全更新可立即拒派，見[官方更新要求](https://docs.github.com/en/actions/hosting-your-own-runners/managing-self-hosted-runners/autoscaling-with-self-hosted-runners#runner-software-updates-on-self-hosted-runners)。到期前另票更新 pin 與 hash，不靠舊 runner 一直跑。
 
-註冊／移除 token 只能由 `gh api --jq .token` 直接 pipe stdin。工具放在子程序的 `ACTIONS_RUNNER_INPUT_TOKEN` 環境，從不放 argv、不印 config 輸出、不存 token 檔；不用 `tee`、`set -x` 或 command substitution。runner 自己的 `.credentials*` 是持久連線憑證，必須留在權限受限的資料碟，不能貼出或當 proof 上傳。外層不要開這些檔案。
+註冊／移除 token 只能由 `gh api --jq .token` 直接 pipe stdin。工具經 stdin fd 把 token 餵給 transient systemd unit，unit 內受保護的入口才放入 `ACTIONS_RUNNER_INPUT_TOKEN` 環境；不放 argv 或 systemd Environment property、不印 config 輸出、不存 token 檔；不用 `tee`、`set -x` 或 command substitution。runner 自己的 `.credentials*` 是持久連線憑證，必須留在權限受限的資料碟，不能貼出或當 proof 上傳。外層不要開這些檔案，`_control/registered/` 的註冊備份也不得貼出或收進 proof。備份在第一個 job 啟動前取得，卸載只用這份設定，不信任 job 可改寫的 `.runner` 或 `.credentials*`。
 
 ## 外層執行前
 
@@ -47,6 +47,7 @@ python3 /home/chenkuichen/.config/jcv-development/shared-context.py check
 python3 -B ci-runner/manage.py prepare
 python3 -B ci-runner/manage.py install jcv-podcast
 python3 -B ci-runner/manage.py remove jcv-podcast
+python3 -B ci-runner/manage.py purge jcv-podcast
 python3 -B ci-runner/manage.py destroy
 python3 -B scripts/check.py
 ```
@@ -138,25 +139,29 @@ gh run watch <RUN_ID> --repo qw2811569/jcv-ops --exit-status
 python3 -B ci-runner/receipt.py jcv-ops <RUN_ID> --expect-sha <SHA> > .tmp/ops21-proof/ops.json
 ```
 
-`receipt.py` 只讀 API，要求 workflow 與實際 job 都 success、SHA 相符、job runner ID／name 與現在線上的專屬實例相符、label 完全符合白名單；hosted 綠燈、排隊、skipped 或錯 SHA 都不能替代。收據包含每個 job URL、秒數及時間，需與 load 樣本重疊。RS 與 P1 要在各自改標籤票完成後照同法驗證；本票最低門檻是 P3、P4、OPS，但仍保留 P1／RS 的未證明狀態。
+`receipt.py` 只讀 API，要求 workflow 與實際 job 都 success、SHA 相符、job runner ID／name 與現在線上的專屬實例相符、label 完全符合白名單。P3 固定驗 podcast-ci.yml 的 `fast`、`app-python313`；P4 固定驗 p4-ci.yml 的 `quick-checks`、`imap-tests`；OPS 固定驗 check.yml 的 `check`。必要 job 缺少或任何 job skipped 都回 FAIL，不能用另一個綠燈掩蓋。hosted 綠燈、排隊或錯 SHA 也不能替代。收據包含每個 job URL、秒數及時間，需與 load 樣本重疊。RS 與 P1 要在各自改標籤票完成後照同法驗證；本票最低門檻是 P3、P4、OPS，但仍保留 P1／RS 的未證明狀態。
 
 建議 12/1 不自動切回 hosted；先確認免費額度確實重置與開發負載，再由各 repo 決定是否設 true，避免立刻耗完同一帳號的共用分鐘。
 
 ## 回退與實際演練
 
-本票要在單一實例真跑一次，建議 OPS 完成綠燈且無工作時移除，再重新註冊並重跑綠燈。先用 GitHub API 看 `busy=false`；如果忙就等 job 完成，不取消別人的 job。`remove` 會停服務、檢查 cgroup 沒剩程序、以 ghrunner 執行 `config.sh remove`，成功才刪實例；失敗則保留資料和狀態。remove token 與 registration token 是不同 API。
+本票要在單一實例真跑一次，建議 OPS 完成綠燈且無工作時移除，再重新註冊並重跑綠燈。先用 GitHub API 看 `busy=false`；如果忙就等 job 完成，不取消別人的 job。`remove` 會停服務、檢查 cgroup 沒剩程序，再用受保護的官方程式及初次註冊備份執行 `config.sh remove`，同樣以 ghrunner、共同 slice 和服務隔離執行；token 只經 stdin。此步**保留原本實例和管理狀態**，因為 config exit 0 與本機設定消失都不代表 GitHub 已解除。外層核對 runner ID 及名稱均消失後，才執行 `purge`，也就是真正清掉本機檔案；沒有明示確認時 purge 會拒絕。remove token 與 registration token 是不同 API。
 
 ```bash
 python3 -B ci-runner/manage.py remove jcv-ops
 gh api -X POST repos/qw2811569/jcv-ops/actions/runners/remove-token --jq .token | sudo -n python3 -I ci-runner/manage.py remove jcv-ops --apply
-gh api repos/qw2811569/jcv-ops/actions/runners --jq '[.runners[] | select(.name == "jcv-code-dev-ci-jcv-ops")] | length'
+gh api --paginate --slurp repos/qw2811569/jcv-ops/actions/runners --jq '[.[].runners[] | select(.name == "jcv-code-dev-ci-jcv-ops" or .id == <ORIGINAL_RUNNER_ID>)] | length'
+# 只有上一條成功且結果為 0 才執行下一條；ID 由安裝後 inspect 的 runner_identity 留存。
+sudo -n python3 -I ci-runner/manage.py purge jcv-ops --apply --github-empty-confirmed
 test ! -e /mnt/data/gh-runner/jcv-ops
 systemctl is-active jcv-code-dev-ci@jcv-ops.service
 ```
 
 預期遠端計數 `0`、目錄不存在、服務 `inactive`（`is-active` 此時預期 exit 3，須獨立記錄，不能因不是零就誤以為解除失敗）。保留移除前／後 ID 與輸出，再沿安裝入口重建；新 ID 應不同，驗新 job 綠，不能只證明服務重啟。
 
-完整回退則先停止新增派工、對五庫逐一移除，五庫清單都確認該名稱消失，再執行：
+若初次註冊在寫 `.runner`／備份前中斷，remove 不執行 job 留下的程式，也不刪原件；外層先按名稱查遠端，必要時對核實的 ID 用 `gh api -X DELETE repos/qw2811569/<repo>/actions/runners/<ID>` 移除，再核清單及 purge。若可信 config unit 失敗，原實例、備份、`_removal/<repo>` 都保留，外層先確認 config cgroup 已空並保存非秘密錯誤；不要盲刪暫存重跑。
+
+完整回退則先停止新增派工、對五庫逐一 remove → 遠端讀回 ID／名稱消失 → purge，再執行：
 
 ```bash
 python3 -B ci-runner/manage.py destroy

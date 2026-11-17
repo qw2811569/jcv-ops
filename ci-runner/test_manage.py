@@ -84,18 +84,32 @@ class RunnerTests(unittest.TestCase):
             m.safe_write(target, m.slice_text())
         self.assertEqual(target.read_text(), 'unrelated')
 
-    def test_token_only_in_clean_child_environment(self):
+    def test_token_only_in_stdin_and_config_uses_protected_mounts(self):
         token = 'SYNTHETIC_TEST_TOKEN_ONLY'
         result = types.SimpleNamespace(returncode=0)
-        with patch.object(m.subprocess, 'run', return_value=result) as call:
-            m.as_user('jcv-ops', ['./config.sh', '--unattended'], token)
+        trusted = self.root / 'trusted'
+        trusted.mkdir()
+        (trusted / 'config.sh').touch()
+        (trusted / 'bin').mkdir()
+        with patch.object(m, 'runtime', return_value=trusted), patch.object(m, 'run', return_value='/test.slice'), \
+                patch.object(m, 'empty_cgroup') as clean, patch.object(m.subprocess, 'run', return_value=result) as call, \
+                contextlib.redirect_stdout(io.StringIO()):
+            m.as_config('jcv-ops', self.base / 'jcv-ops', ['--unattended'], token)
         argv = call.call_args.args[0]
         args = call.call_args.kwargs
         self.assertNotIn(token, ' '.join(argv))
-        self.assertEqual(args['env']['ACTIONS_RUNNER_INPUT_TOKEN'], token)
+        self.assertEqual(args['input'], token+'\n')
+        self.assertNotIn('ACTIONS_RUNNER_INPUT_TOKEN', args['env'])
         self.assertNotIn('GH_TOKEN', args['env'])
         self.assertEqual(args['stdout'], subprocess.DEVNULL)
         self.assertEqual(args['stderr'], subprocess.DEVNULL)
+        self.assertIn('--property=Slice='+m.SLICE, argv)
+        self.assertIn('--property=ProtectHome=yes', argv)
+        self.assertIn('--property=KillMode=control-group', argv)
+        mounts = next(arg for arg in argv if arg.startswith('--property=BindReadOnlyPaths='))
+        self.assertIn(str(trusted / 'config.sh'), mounts)
+        self.assertIn(str(trusted / 'bin'), mounts)
+        clean.assert_called_once()
 
     def test_bad_cached_hash_stops_before_extraction(self):
         (self.control / m.ARCHIVE).write_bytes(b'not-an-official-archive')
@@ -119,34 +133,90 @@ class RunnerTests(unittest.TestCase):
         (root / '.runner').write_text('fixture; no credential')
         (self.control / (repo + '.json')).write_text(json.dumps({'marker': m.MARKER}))
         (self.units / m.unit(repo)).write_text(m.service_text(repo))
+        backup = self.control / 'registered' / repo
+        backup.mkdir(parents=True)
+        (backup / 'complete').write_text(m.MARKER)
+        (backup / '.runner').write_text('synthetic settings')
+        (backup / '.credentials').write_text('synthetic settings; not a credential')
         return repo, root
 
     def test_failed_unregister_keeps_data(self):
         repo, root = self.instance()
-        with patch.object(m, 'owned'), patch.object(m, 'account'), patch.object(m, 'safe_write'), \
+        with patch.object(m, 'owned'), patch.object(m, 'account', return_value=self.record), patch.object(m, 'safe_write'), \
                 patch.object(m, 'run'), patch.object(m, 'stopped'), patch.object(m, 'read_token', return_value='SAMPLE'), \
-                patch.object(m, 'as_user', side_effect=RuntimeError('rejected')):
+                patch.object(m.os, 'chown'), patch.object(m, 'as_config', side_effect=RuntimeError('rejected')):
             with self.assertRaisesRegex(RuntimeError, 'rejected'):
                 m.remove(repo)
         self.assertTrue(root.exists())
         self.assertTrue((self.control / (repo + '.json')).exists())
 
-    def test_remove_orders_stop_unregister_then_delete(self):
+    def test_missing_snapshot_never_executes_job_code_or_deletes_original(self):
+        repo, root = self.instance()
+        (self.control / 'registered' / repo / 'complete').unlink()
+        (root / '.runner').unlink()
+        with patch.object(m, 'owned'), patch.object(m, 'account'), patch.object(m, 'safe_write'), \
+                patch.object(m, 'run'), patch.object(m, 'stopped'), \
+                patch.object(m, 'read_token', side_effect=AssertionError), patch.object(m, 'as_config', side_effect=AssertionError):
+            with self.assertRaisesRegex(RuntimeError, '未執行 unregister'):
+                m.remove(repo)
+        self.assertTrue(root.exists())
+        self.assertTrue((self.control / (repo + '.json')).exists())
+
+    def test_failed_config_copy_blocks_purge_before_deletion(self):
+        repo, root = self.instance()
+        removal = self.base / '_removal' / repo
+        removal.mkdir(parents=True)
+        (removal / 'failure-original').touch()
+        with patch.object(m, 'owned'), patch.object(m, 'account'), patch.object(m, 'stopped'):
+            with self.assertRaisesRegex(RuntimeError, '失敗卸載'):
+                m.purge(repo, True)
+        self.assertTrue(root.exists())
+        self.assertTrue((self.units / m.unit(repo)).exists())
+
+    def test_live_cgroup_blocks_cleanup(self):
+        group = self.root / 'group'
+        group.mkdir()
+        (group / 'cgroup.procs').write_text('42\n')
+        with self.assertRaisesRegex(RuntimeError, '還有程序'):
+            m.empty_cgroup(group)
+
+    def test_registration_snapshot_keeps_initial_identity(self):
+        repo = 'jcv-ops'
+        root = self.base / repo
+        root.mkdir()
+        initial = {'agentId': 7, 'agentName': m.name(repo)}
+        (root / '.runner').write_text(json.dumps(initial))
+        (root / '.credentials').write_text('SYNTHETIC NOT A CREDENTIAL')
+        m.save_registration(repo)
+        (root / '.runner').write_text(json.dumps({'agentId': 999, 'agentName': 'modified-by-job'}))
+        self.assertEqual(json.loads((self.control / 'registered' / repo / '.runner').read_text()), initial)
+        self.assertEqual(json.loads((self.control / (repo + '.json')).read_text())['runnerId'], 7)
+        compile(m.CONFIG_ENTRY, '<trusted config entry>', 'exec')
+
+    def test_remove_keeps_original_until_remote_confirmation(self):
         repo, root = self.instance()
         events = []
         def unregister(*args):
             self.assertTrue(root.exists())
             events.append('unregister')
-            (root / '.runner').unlink()
-        with patch.object(m, 'owned'), patch.object(m, 'account'), patch.object(m, 'safe_write'), \
+            (args[1] / '.runner').unlink()
+        with patch.object(m, 'owned'), patch.object(m, 'account', return_value=self.record), patch.object(m, 'safe_write'), \
                 patch.object(m, 'run', side_effect=lambda argv: events.append(argv[1]) or ''), \
                 patch.object(m, 'stopped', side_effect=lambda repo: events.append('stopped')), \
-                patch.object(m, 'read_token', return_value='SAMPLE'), patch.object(m, 'as_user', side_effect=unregister), \
+                patch.object(m.os, 'chown'), patch.object(m, 'read_token', return_value='SAMPLE'), \
+                patch.object(m, 'as_config', side_effect=unregister), \
                 contextlib.redirect_stdout(io.StringIO()):
             m.remove(repo)
         self.assertEqual(events[:3], ['disable', 'stopped', 'unregister'])
+        self.assertTrue(root.exists())
+        self.assertTrue((root / '.runner').exists())
+        with patch.object(m, 'owned'), patch.object(m, 'account'), patch.object(m, 'stopped'), \
+                patch.object(m, 'safe_write'), patch.object(m, 'run'), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, 'GitHub'):
+                m.purge(repo, False)
+            self.assertTrue(root.exists())
+            m.purge(repo, True)
         self.assertFalse(root.exists())
-        self.assertFalse((self.units / m.unit(repo)).exists())
 
     def test_destroy_requires_remote_readback_and_no_instances(self):
         with patch.object(m, 'owned'), patch.object(m, 'account'), patch.object(m, 'run', side_effect=AssertionError):
@@ -175,11 +245,12 @@ class RunnerTests(unittest.TestCase):
                 patch.object(m.shutil, 'disk_usage', return_value=types.SimpleNamespace(free=20*1024**3)), \
                 patch.object(m, 'archive', return_value=cached), patch.object(m.os, 'chown'), \
                 patch.object(m, 'read_token', return_value='SYNTHETIC'), patch.object(m, 'safe_write'), \
-                patch.object(m, 'as_user') as runner, patch.object(m, 'run', side_effect=lambda argv: calls.append(argv)), \
+                patch.object(m, 'save_registration'), patch.object(m, 'as_config') as runner, \
+                patch.object(m, 'run', side_effect=lambda argv: calls.append(argv)), \
                 contextlib.redirect_stdout(io.StringIO()):
             m.install('jcv-ops')
         self.assertEqual(runner.call_args.args[0], 'jcv-ops')
-        self.assertNotIn('SYNTHETIC', runner.call_args.args[1])
+        self.assertNotIn('SYNTHETIC', runner.call_args.args[2])
         self.assertTrue((self.base / 'jcv-ops/_work/_tool').is_dir())
         self.assertEqual(calls[-1], ['systemctl', 'enable', '--now', m.unit('jcv-ops')])
 
@@ -190,7 +261,8 @@ class ReceiptTests(unittest.TestCase):
         self.runner = {'id': 7, 'name': m.name('jcv-ops'), 'status': 'online', 'busy': False,
                        'labels': [{'name': label} for label in m.labels('jcv-ops')]}
         self.workflow = {'head_sha': self.sha, 'status': 'completed', 'conclusion': 'success',
-                         'html_url': 'https://github.com/example/actions/runs/1', 'run_attempt': 2}
+                         'html_url': 'https://github.com/example/actions/runs/1', 'run_attempt': 2,
+                         'path': '.github/workflows/check.yml'}
         self.job = {'name': 'check', 'status': 'completed', 'conclusion': 'success',
                     'runner_id': 7, 'runner_name': m.name('jcv-ops'),
                     'html_url': 'https://github.com/example/actions/runs/1/job/2',
@@ -227,6 +299,22 @@ class ReceiptTests(unittest.TestCase):
     def test_missing_timing_rejected(self):
         self.job['started_at'] = None
         self.assertEqual(self.collect()['status'], 'FAIL')
+
+    def test_success_plus_skipped_required_job_rejected(self):
+        self.workflow['path'] = '.github/workflows/p4-ci.yml'
+        runner = {**self.runner, 'name': m.name('jcv-courses'),
+                  'labels': [{'name': value} for value in m.labels('jcv-courses')]}
+        quick = {**self.job, 'name': 'quick-checks', 'runner_name': m.name('jcv-courses')}
+        skipped = {**quick, 'name': 'imap-tests', 'conclusion': 'skipped'}
+        with patch.object(receipt, 'pages', side_effect=[[runner], [quick, skipped]]), \
+                patch.object(receipt, 'api', return_value=self.workflow):
+            result = receipt.collect('jcv-courses', 1, self.sha)
+        self.assertEqual(result['status'], 'FAIL')
+        self.assertTrue(any('skipped' in error for error in result['errors']))
+
+    def test_missing_required_job_rejected(self):
+        self.job['name'] = 'other-job'
+        self.assertTrue(any('缺少必要' in error for error in self.collect()['errors']))
 
 
 if __name__ == '__main__':

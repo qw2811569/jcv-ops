@@ -31,6 +31,14 @@ URL = f'https://github.com/actions/runner/releases/download/v{VERSION}/{ARCHIVE}
 SLICE = 'jcv-code-dev-ci.slice'
 PATH = '/opt/gh-runner-tools/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
 MARKER = 'OPS-21-v1'
+CONFIG_ENTRY = '''import os,re,sys
+token=sys.stdin.readline(512).strip()
+if not re.fullmatch(r'[A-Za-z0-9_\\-]{10,255}', token):
+ sys.exit(2)
+env={key:os.environ[key] for key in ('PATH','HOME','LANG','TMPDIR','XDG_CACHE_HOME')}
+env['ACTIONS_RUNNER_INPUT_TOKEN']=token
+os.execve('./config.sh',['./config.sh',*sys.argv[1:]],env)
+'''
 
 
 def need(ok, message):
@@ -190,15 +198,93 @@ def user_env(repo):
             'TMPDIR': str(root / 'tmp'), 'XDG_CACHE_HOME': str(root / 'home/.cache')}
 
 
-def as_user(repo, argv, token=None):
+def runtime():
+    """root 保護的官方原件；config 不能使用 CI job 留下的程式。"""
+    target = BASE / ('_runtime-' + VERSION)
+    anchor = target / '.ops21-runtime'
+    if not target.exists():
+        staging = CONTROL / 'runtime-stage'
+        need(not staging.exists(), '可信 runtime stage 已存在；保留失敗原件，不覆蓋')
+        staging.mkdir(mode=0o755)
+        with tarfile.open(archive()) as package:
+            package.extractall(staging, filter='data')
+        for path in [staging, *staging.rglob('*')]:
+            os.chown(path, 0, 0, follow_symlinks=False)
+            if not path.is_symlink():
+                path.chmod(path.stat().st_mode & 0o755)
+        safe_write(staging / '.ops21-runtime', VERSION + '\n' + SHA256 + '\n')
+        staging.rename(target)
+    need(not target.is_symlink() and anchor.read_text() == VERSION + '\n' + SHA256 + '\n',
+         '可信 runtime 不完整；停止，不從 job 目錄補檔')
+    for path in [target, *target.rglob('*')]:
+        info = path.lstat()
+        need(info.st_uid == 0 and (path.is_symlink() or not info.st_mode & 0o022),
+             '可信 runtime 權限漂移')
+        need(path.resolve().is_relative_to(target), '可信 runtime symlink 跳脫')
+    safe_write(BASE / '_config-entry.py', CONFIG_ENTRY)
+    return target
+
+
+def empty_cgroup(path):
+    if path.exists():
+        need((path / 'cgroup.procs').is_file(), '無法讀取 cgroup 程序名單')
+        for file in [path / 'cgroup.procs', *path.glob('**/cgroup.procs')]:
+            need(not file.read_text().strip(), 'cgroup 還有程序；保留資料')
+
+
+def as_config(repo, root, argv, token):
+    trusted = runtime()
+    config_unit = f'jcv-code-dev-ci-config-{repo}.service'
+    run(['systemctl', 'start', SLICE])
+    cg = run(['systemctl', 'show', SLICE, '-p', 'ControlGroup', '--value'])
+    need(cg.startswith('/') and '..' not in Path(cg).parts, 'slice cgroup 路徑不符')
+    properties = [f'User={USER}', f'Group={USER}', f'WorkingDirectory={root}', f'Slice={SLICE}',
+                  'Nice=10', 'UMask=0077', 'KillMode=control-group', 'TimeoutStopSec=30',
+                  'RuntimeMaxSec=300', 'NoNewPrivileges=yes', 'CapabilityBoundingSet=',
+                  'ProtectHome=yes', 'ProtectSystem=strict', f'ReadWritePaths={root}',
+                  'PrivateTmp=yes', 'PrivateDevices=yes', 'ProtectKernelTunables=yes',
+                  'ProtectKernelModules=yes', 'ProtectControlGroups=yes', 'RestrictSUIDSGID=yes']
+    # 對每個官方程式的頂層 entry 做唯讀 bind mount，連 rename/unlink 換掉程式也不行。
+    properties.append('BindReadOnlyPaths=' + ' '.join(
+        f'{path}:{root / path.name}' for path in sorted(trusted.iterdir())
+        if path.name not in {'.ops21-runtime', '_diag', '_work'}))
+    args = ['systemd-run', '--quiet', '--wait', '--pipe', '--collect', '--service-type=exec',
+            '--unit=' + config_unit]
+    for prop in properties:
+        args += ['--property=' + prop]
     env = user_env(repo)
-    if token is not None:
-        env['ACTIONS_RUNNER_INPUT_TOKEN'] = token
-    # 不傳 argv token、不繼承外層 GH_TOKEN／gcloud／Codex 環境、不回印 config 輸出。
-    result = subprocess.run(['runuser', '-u', USER, '--preserve-environment', '--', *map(str, argv)],
-                            cwd=BASE / repo, env=env, stdin=subprocess.DEVNULL,
+    env.update(HOME=str(root / 'home'), TMPDIR=str(root / 'tmp'), XDG_CACHE_HOME=str(root / 'home/.cache'))
+    args += ['--setenv=' + key + '=' + value for key, value in env.items()]
+    args += ['/usr/bin/python3', '-I', str(BASE / '_config-entry.py'), *map(str, argv)]
+    # token 只經 stdin fd 進入 unit，不放 argv、systemd Environment property 或磁碟。
+    result = subprocess.run(args, input=token + '\n', text=True,
+                            env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8'},
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    need(result.returncode == 0, 'runner 程序失敗；輸出已抑制，保留實例供檢查，不刪資料')
+    empty_cgroup(Path('/sys/fs/cgroup') / cg.lstrip('/') / config_unit)
+    need(result.returncode == 0, '可信 config unit 失敗；保留實例與管理狀態，不刪資料')
+    print('config_cgroup_clean=PASS')
+
+
+def save_registration(repo):
+    source = BASE / repo
+    target = CONTROL / 'registered' / repo
+    target.mkdir(parents=True, mode=0o700)
+    for filename in ('.runner', '.credentials', '.credentials_rsaparams'):
+        path = source / filename
+        if filename == '.credentials_rsaparams' and not path.exists():
+            continue
+        need(path.is_file() and not path.is_symlink() and path.stat().st_size < 1024**2,
+             '註冊設定缺失或不是 regular file；保留實例，不啟動')
+        copy = target / filename
+        copy.write_bytes(path.read_bytes())
+        copy.chmod(0o600)
+    registration = json.loads((target / '.runner').read_text())
+    need(registration.get('agentName') == name(repo) and isinstance(registration.get('agentId'), int)
+         and registration['agentId'] > 0, '註冊 runner 身份不符')
+    safe_write(target / 'complete', MARKER + '\n')
+    state = CONTROL / (repo + '.json')
+    state.write_text(json.dumps({'marker': MARKER, 'version': VERSION, 'name': name(repo),
+                                 'runnerId': registration['agentId']}))
 
 
 def read_token():
@@ -244,13 +330,15 @@ def install(repo):
         (root / directory).mkdir(parents=True, exist_ok=True)
     for path in [root, *root.rglob('*')]:
         os.chown(path, record.pw_uid, record.pw_gid, follow_symlinks=False)
+    root.chmod(0o700)
     token = read_token()
     try:
-        as_user(repo, [root / 'config.sh', '--unattended', '--url', f'https://github.com/{OWNER}/{repo}',
+        as_config(repo, root, ['--unattended', '--url', f'https://github.com/{OWNER}/{repo}',
                        '--name', name(repo), '--labels', ','.join(labels(repo)),
                        '--work', '_work', '--disableupdate'], token)
     finally:
         del token
+    save_registration(repo)
     # job 寫得動的 runner 目錄不能提供 root 可執行內容；systemd 固定 User=ghrunner。
     safe_write(UNITS / unit(repo), service_text(repo))
     run(['systemctl', 'daemon-reload'])
@@ -259,12 +347,17 @@ def install(repo):
 
 
 def stopped(repo):
-    result = subprocess.run(['systemctl', 'is-active', unit(repo)], capture_output=True, text=True)
-    need(result.stdout.strip() in ('inactive', 'failed', 'unknown', ''), '服務尚未停止')
-    cg = run(['systemctl', 'show', unit(repo), '-p', 'ControlGroup', '--value'])
+    result = subprocess.run(['systemctl', 'show', unit(repo), '-p', 'LoadState', '-p', 'ActiveState',
+                             '-p', 'ControlGroup'], capture_output=True, text=True)
+    props = dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
+    need(props.get('LoadState') in ('loaded', 'not-found'), '無法確認服務載入狀態')
+    need(result.returncode == 0 or props['LoadState'] == 'not-found', '服務狀態查詢失敗')
+    need(props.get('ActiveState') in ('inactive', 'failed'), '服務尚未停止')
+    cg = props.get('ControlGroup')
     if cg:
-        for file in (Path('/sys/fs/cgroup') / cg.lstrip('/')).rglob('cgroup.procs'):
-            need(not file.read_text().strip(), '服務 cgroup 還有程序；保留資料')
+        empty_cgroup(Path('/sys/fs/cgroup') / cg.lstrip('/'))
+    else:
+        empty_cgroup(Path('/sys/fs/cgroup/jcv.slice/jcv-code.slice/jcv-code-dev.slice') / SLICE / unit(repo))
 
 
 def remove(repo):
@@ -280,19 +373,59 @@ def remove(repo):
         safe_write(service, service_text(repo))
         run(['systemctl', 'disable', '--now', unit(repo)])
     stopped(repo)
-    if (root / '.runner').exists():
+    backup = CONTROL / 'registered' / repo
+    if (backup / 'complete').is_file():
+        removal = BASE / '_removal' / repo
+        need(not removal.exists() and not removal.is_symlink(), '前次可信卸載暫存仍在；保留原件，交外層核對')
+        removal.mkdir(parents=True, mode=0o700)
+        record = account()
+        for directory in (removal, removal / 'home', removal / 'tmp'):
+            directory.mkdir(exist_ok=True)
+            os.chown(directory, record.pw_uid, record.pw_gid)
+        for filename in ('.runner', '.credentials', '.credentials_rsaparams'):
+            if (backup / filename).exists():
+                destination = removal / filename
+                destination.write_bytes((backup / filename).read_bytes())
+                destination.chmod(0o600)
+                os.chown(destination, record.pw_uid, record.pw_gid)
         token = read_token()
         try:
-            as_user(repo, [root / 'config.sh', 'remove', '--unattended'], token)
+            as_config(repo, removal, ['remove', '--unattended'], token)
         finally:
             del token
-        need(not (root / '.runner').exists(), 'config remove 尚未清除註冊；不刪資料')
-    # 遠端 GitHub 消失由外層 gh readback 核對；destroy 另有明示確認。
+        need(not (removal / '.runner').exists(), '可信 config remove 尚未清除設定；不刪原件')
+        shutil.rmtree(removal)
+    else:
+        raise RuntimeError('缺少完整初次註冊備份；未執行 unregister，不刪原件。外層先核對遠端 runner ID／名稱')
+    print(f'unregister attempted {name(repo)}；原件保留，外層確認 runner ID 與名稱均從 GitHub 消失後才 purge')
+
+
+def purge(repo, confirmed):
+    owned()
+    account()
+    need(confirmed, '外層先查 GitHub runner ID 與名稱均消失，再加 --github-empty-confirmed；不刪原件')
+    state = CONTROL / (repo + '.json')
+    need(state.exists() and json.loads(state.read_text()).get('marker') == MARKER, '無本票實例狀態')
+    root = BASE / repo
+    need(root.is_dir() and not root.is_symlink(), '實例路徑不符')
+    stopped(repo)
+    removal = BASE / '_removal' / repo
+    if removal.exists():
+        need(not removal.is_symlink(), '卸載暫存路徑漂移')
+        need(not any(removal.iterdir()), '失敗卸載暫存仍有原件；先外層檢查，不自動刪')
+    service = UNITS / unit(repo)
+    if service.exists():
+        safe_write(service, service_text(repo))
     service.unlink(missing_ok=True)
     run(['systemctl', 'daemon-reload'])
     shutil.rmtree(root)
+    backup = CONTROL / 'registered' / repo
+    if backup.exists():
+        shutil.rmtree(backup)
+    if removal.exists():
+        removal.rmdir()
     state.unlink()
-    print(f'removed {name(repo)}；外層仍需核對 GitHub runner 已消失')
+    print(f'purged {name(repo)} after outer GitHub absence confirmation')
 
 
 def destroy(confirmed):
@@ -300,7 +433,9 @@ def destroy(confirmed):
     account()
     need(confirmed, '先由外層核對五庫 GitHub runner 均消失，再加 --github-empty-confirmed')
     need(not list(CONTROL.glob('*.json')), '尚有實例未 remove')
-    need(set(p.name for p in BASE.iterdir()) == {'_control'}, 'base 有未知資料；不刪除')
+    allowed = {'_control', '_runtime-' + VERSION, '_config-entry.py', '_removal'}
+    need(set(p.name for p in BASE.iterdir()) <= allowed, 'base 有未知資料；不刪除')
+    need(not (BASE / '_removal').exists() or not any((BASE / '_removal').iterdir()), '仍有卸載暫存；不刪除')
     for repo in REPOS:
         need(not (UNITS / unit(repo)).exists(), '仍有實例服務檔')
         stopped(repo)
@@ -341,6 +476,8 @@ print('credential_paths_read=DENIED')
                '-p', 'CPUUsageNSec', '-p', 'MemoryCurrent', '-p', 'TasksCurrent']))
     for repo in REPOS:
         if (CONTROL / (repo + '.json')).exists():
+            state = json.loads((CONTROL / (repo + '.json')).read_text())
+            print('runner_identity=' + json.dumps({key: state.get(key) for key in ('name', 'runnerId', 'version')}))
             print(name(repo) + ' ' + run(['systemctl', 'show', unit(repo), '-p', 'ActiveState',
                                          '-p', 'User', '-p', 'Nice', '-p', 'Slice', '-p', 'ControlGroup']))
 
@@ -385,13 +522,13 @@ def plan(action, repo):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['prepare', 'install', 'remove', 'destroy', 'inspect', 'tools', 'sample'])
+    parser.add_argument('action', choices=['prepare', 'install', 'remove', 'purge', 'destroy', 'inspect', 'tools', 'sample'])
     parser.add_argument('repo', choices=REPOS, nargs='?')
     parser.add_argument('--apply', action='store_true')
     parser.add_argument('--github-empty-confirmed', action='store_true')
     parser.add_argument('--seconds', type=int, default=300)
     args = parser.parse_args()
-    need((args.action in ('install', 'remove')) == (args.repo is not None), '只有 install/remove 需要 repo')
+    need((args.action in ('install', 'remove', 'purge')) == (args.repo is not None), '只有 install/remove/purge 需要 repo')
     need(5 <= args.seconds <= 3600, 'sample 秒數需為 5..3600')
     if args.action == 'sample':
         sample(args.seconds)
@@ -401,6 +538,8 @@ def main():
         host_gate()
         if args.action == 'destroy':
             destroy(args.github_empty_confirmed)
+        elif args.action == 'purge':
+            purge(args.repo, args.github_empty_confirmed)
         elif args.repo:
             {'install': install, 'remove': remove}[args.action](args.repo)
         else:
