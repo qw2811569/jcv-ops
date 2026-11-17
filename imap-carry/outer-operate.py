@@ -13,7 +13,11 @@ from types import SimpleNamespace
 import uuid
 
 HERE = Path(__file__).resolve().parent
-SOURCES = ['common.py', 'preflight.py', 'outer-operate.py']
+SOURCES = ['common.py', 'baseline.py', 'package.py', 'preflight.py', 'control.py', 'readback.py', 'outer-operate.py']
+TAR = Path('/home/chenkuichen/.local/share/jcv-imap-candidates-20261116/final-22c2821/mainline-ledger/code.tar')
+TAR_SHA = '51b3d69ea3cf3517dde73c3c26a002d0d7cd2419f59831da8f05b3aadea486f2'
+CALENDAR = HERE.parent / 'docs/calendars/gov-office-days-2026-11-14_2026-12-03.json'
+CALENDAR_SHA = '02d74876b8c3eb28fecb410b26e571c6707266e7e270ed11917323b5e6e76277'
 
 
 def sha(raw):
@@ -58,7 +62,8 @@ def shared_check(directory):
     value = json.loads(result.stdout) if result.returncode == 0 else {}
     after = re.search(pattern, profile.read_text()).groups()
     if (result.returncode != 0 or value.get('status') != 'PASS' or before != after
-            or (str(value.get('revision')), value.get('stateSha256')) != after):
+            or (str(value.get('revision')), value.get('stateSha256')) != after
+            or after != ('139', 'bf7e7fffc494317493b09fc732270e21fac74889465cb899cdafd282db0daaba')):
         raise RuntimeError('shared_context_check_failed')
     return value
 
@@ -67,10 +72,33 @@ def perform(args, directory, dispatch):
     if os.uname().nodename.split('.')[0] != 'jcv-code-dev':
         raise RuntimeError('development_host_required')
     source = sources(args.control_manifest, args.expected_control_sha)
-    native = source['common.py'] + b'\n' + source['preflight.py']
-    wrapper = ('import base64\nexec(compile(base64.b64decode(' +
-               repr(base64.b64encode(native).decode()) + '),"<ops23-fixed-inspect>","exec"))\n')
+    restore_point = getattr(args, 'restore_point', None)
+    if args.action not in {'backup', 'inspect'} and not re.fullmatch(r'/opt/jcv-imap/backups/ops23-[A-Za-z0-9+_-]+', restore_point or ''):
+        raise RuntimeError('restore_point_required')
+    if args.action == 'install' and (not re.fullmatch('[a-f0-9]{64}', getattr(args, 'approved_policy_sha', None) or '')
+                                     or not re.fullmatch('[a-f0-9]{12}', getattr(args, 'assembly_id', None) or '')):
+        raise RuntimeError('reviewed_policy_sha_and_assembly_id_required')
+    module = 'preflight.py' if args.action == 'inspect' else 'readback.py' if args.action == 'readback' else 'control.py'
+    names = ['common.py'] + ([] if args.action == 'inspect' else ['baseline.py', 'package.py']) + [module]
+    native = b'\n'.join(source[name] for name in names)
+    native_args = ['ops23-native', *([] if args.action in {'inspect', 'readback'} else [args.action])]
+    for key in ['restore_point', 'approved_policy_sha', 'assembly_id']:
+        value = getattr(args, key, None)
+        if value:
+            native_args += ['--' + key.replace('_', '-'), value]
+    calendar = CALENDAR.read_bytes()
+    if sha(calendar) != CALENDAR_SHA:
+        raise RuntimeError('calendar_drift')
+    payload = TAR.read_bytes() if args.action == 'stage' else b''
+    if args.action == 'stage' and sha(payload) != TAR_SHA:
+        raise RuntimeError('candidate_tar_drift')
+    b64 = lambda raw: base64.b64encode(raw).decode()
+    wrapper = ('import base64,sys\nsys.argv=' + repr(native_args) + '\nCALENDAR_BYTES=base64.b64decode(' +
+               repr(b64(calendar)) + ')\nexec(compile(base64.b64decode(' + repr(b64(native)) +
+               '),"<ops23-fixed-operation>","exec"))\n')
     remote = 'sudo -n /usr/bin/python3 -I -B -c ' + shlex.quote(wrapper)
+    if len(remote.encode()) > 120000:
+        raise RuntimeError('remote_command_size')
     argv = ['ssh', '-F', '/dev/null', '-i', '/home/chenkuichen/.ssh/google_compute_engine',
             '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'StrictHostKeyChecking=yes',
             '-o', 'HostKeyAlias=compute.6713727124463636319',
@@ -80,6 +108,8 @@ def perform(args, directory, dispatch):
     if args.dry_run:
         result = {'status': 'PREPARED_NOT_DISPATCHED', 'action': args.action,
                   'sourceSha256': sha(native), 'controlManifestSha256': args.expected_control_sha,
+                  'restorePoint': restore_point, 'payloadBytes': len(payload),
+                  'calendarSha256': sha(calendar), 'directory': str(directory),
                   'sshDispatched': False, 'mutationStarted': False,
                   'target': {'instance': 'jcv-dev', 'project': 'jcv-dev-joyce-20260605',
                              'id': '6713727124463636319'}}
@@ -89,7 +119,7 @@ def perform(args, directory, dispatch):
     context = shared_check(directory)
     dispatch['sent'] = True
     try:
-        result = subprocess.run(argv, input=b'', capture_output=True, timeout=180)
+        result = subprocess.run(argv, input=payload, capture_output=True, timeout=240)
     except subprocess.TimeoutExpired as error:
         result = SimpleNamespace(returncode=124, stdout=error.stdout or b'', stderr=error.stderr or b'')
     write(directory / 'stdout.txt', result.stdout)
@@ -101,6 +131,7 @@ def perform(args, directory, dispatch):
         value, known = {}, False
     receipt = {'status': 'REMOTE_RESULT_RECORDED' if known else 'REMOTE_RESULT_UNCERTAIN',
                'action': args.action, 'directory': str(directory), 'sshExitCode': result.returncode,
+               'restorePoint': restore_point, 'payloadSha256': sha(payload) if payload else None,
                'sharedContext': context, 'controlManifestSha256': args.expected_control_sha,
                'sourceSha256': sha(native), 'stdoutSha256': sha(result.stdout),
                'stderrSha256': sha(result.stderr), 'sshDispatched': True,
@@ -113,10 +144,14 @@ def perform(args, directory, dispatch):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('action', choices=['inspect'])
+    parser.add_argument('action', choices=['inspect', 'backup', 'stage', 'activate', 'assemble', 'install',
+                                         'verify', 'rollback-check', 'rollback', 'readback'])
     parser.add_argument('--control-manifest', type=Path, required=True)
     parser.add_argument('--expected-control-sha', required=True)
     parser.add_argument('--dry-run', action='store_true')
+    parser.add_argument('--restore-point')
+    parser.add_argument('--approved-policy-sha')
+    parser.add_argument('--assembly-id')
     args = parser.parse_args()
     directory = HERE.parent / '.tmp/ops23-operation-receipts' / (
         datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + uuid.uuid4().hex[:8])

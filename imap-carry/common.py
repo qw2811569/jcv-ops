@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import stat
 import subprocess
+import time
 import urllib.request
 from zoneinfo import ZoneInfo
 
@@ -18,6 +19,11 @@ NEW = '51b3d69ea3cf3517dde73c3c26a002d0d7cd2419f59831da8f05b3aadea486f2'
 MANIFEST = '9c11f4812ead35d90a5835af96ec9fb3a0c5cf2572fee087a5fcbd8bef708d8b'
 SOURCE_COMMIT = '22c282119efe35981dafadc407ddc4b42430f659'
 CALENDAR_SHA = '02d74876b8c3eb28fecb410b26e571c6707266e7e270ed11917323b5e6e76277'
+DECIDED_AT = '2026-11-17T03:12:37+08:00'
+BINDINGS = {'implementationSha256': 'c1596a7ecbab90ce17e6ac8ae82ae8d8b6eb223e6148a9cfd31b4d2da38c9f04',
+            'proposalSha256': 'bb2177828c688bb9cc9b2a941121201f92e60b1fe86f56c21b3753f921b0f165'}
+DOMAIN = 'lecture/新手投資講座/industry-map/'
+DEADLINE = None
 POLICY = DATA / 'policies/filing-season-carry-forward.json'
 SERVICES = ['jcv-imap.service', 'jcv-imap-watchdog.service', 'jcv-imap-rollback.service',
             'jcv-imap-ledger.service', 'jcv-imap-ledger-export.service']
@@ -38,8 +44,19 @@ def sha(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
+def check_deadline():
+    require(DEADLINE is None or time.monotonic() < DEADLINE, 'operation_deadline')
+
+
+def invoke(argv, timeout=20, input=None):
+    check_deadline()
+    remaining = timeout if DEADLINE is None else min(timeout, DEADLINE - time.monotonic())
+    return subprocess.run(argv, input=input, capture_output=True, text=True, timeout=max(0.01, remaining),
+                          env={'PATH': '/opt/jcv-imap/runtime/bin:/usr/bin:/bin', 'LANG': 'C.UTF-8', 'TZ': 'Asia/Taipei'})
+
+
 def command(argv, timeout=20):
-    result = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    result = invoke(argv, timeout=timeout)
     require(result.returncode == 0, 'command_failed_' + Path(argv[0]).name.replace('-', '_'))
     return result.stdout
 

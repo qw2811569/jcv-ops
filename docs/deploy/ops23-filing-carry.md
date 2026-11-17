@@ -29,10 +29,12 @@
 - 本工作樹與主 repo 都沒有 CLAUDE.md／AGENTS.md；依本輪提供的全域規則、brief 與操作卡工作。
 - `AI_CONTEXT.md` 已讀，host 是 jcv-code-dev，physical cwd 是本票 worktree；revision 139／state SHA 與 brief 一致。
 - shared-context check 引用 Assistant 2026-11-17 20:15 外層 PASS，不是 worker 親跑。每條正式命令仍會自行跑開發端 check，並由遠端核 jcv-dev／jcv-dev-joyce-20260605／6713727124463636319。
-- 原始 owner decidedAt 尚待 Assistant 提供，不以部署時間代填。
-- 正式前置、部署、政策、自然發布與回退可用性均尚未證明。
+- 原始 owner decidedAt：`2026-11-17T03:12:37+08:00`，P4 Assistant session `cecabb9e` 的本人「可以」，回應 03:00:27 的方案 A 詢問；UTC 原始時間戳 `2026-11-16T19:12:37.245Z`。依 P4 Assistant 回傳保留到秒，不拿另一筆約 20:25 的部署核准代替。先前「精確分鐘未取得」已撤回。
+- Assistant 已執行 U1，收據 `.tmp/ops23-operation-receipts/20261117T134909Z-76fe93fa/`；transport stdout／stderr SHA 重算一致。native：`expectedBaseline=true`、`policyAbsent=true`，metadata 三項吻合；四 timer active/enabled、五個 service 閒置、無 queued job／`.writer`，磁碟 free `48,455,376,896` bytes（原門檻 2 GiB），Node `v24.13.1`。這是 11/17 21:49 快照，正式每步仍重新查。
+- 當次 latest STOP 只列 2883，尚不能單憑這筆推論其他兩股已補齊。組裝若遇原件已有新季列，會保留摘要並回 `stock_changed_requires_assistant_review`、不安裝；交 Assistant 核對與 brief 的差異，不偽造上季標籤。
+- U2～U4 尚未在正式機執行；回退可用性尚待本票新 restore point 的 `rollback-check` 收據。
 
-## U1 外層唯讀指令
+## U1 外層唯讀指令（歷史，已執行）
 
 cwd：`/home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-23-jc-62`。
 
@@ -44,4 +46,45 @@ python3 -B /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-23-jc
 
 預期 transport：`sshExitCode=0`、`REMOTE_RESULT_RECORDED`；`stdout.txt` 是 native `PREFLIGHT_RECORDED_NOT_DEPLOYED`，`expectedBaseline=true`、`policyAbsent=true`、`mutationStarted=false`。Assistant 回傳目錄即可，worker 重開原件核 SHA。即使命令成功，writer 正忙、timer 不符、磁碟不足等仍須核對，不能據此直接部署。
 
-本機 5 項測試已通過：來源 bytes、錯 manifest SHA／重複路徑、來源漂移、防 symlink 讀取與 dry-run 不派送。專案全套檢查在沙箱通過語法，但 Node workflow 子程序 exit 1；外層重跑尚無結果，不當作專案 PASS。
+`b3e8e98` 本機 5 項測試通過。沙箱全套 Node 子程序卡住，由 Assistant 中斷後外層重跑：HEAD `b3e8e98`、工作樹乾淨、rc=0、`jcv-ops checks PASS`，原件 `.tmp/ops23-outer-check.log`。這不是後續部署工具版本的檢查；後續 checks 一律交 Assistant 外層，不再從沙箱執行。
+
+## U2～U4 目前固定入口
+
+本節是待審的執行卡，不是部署收據。當前控制 manifest SHA：`dd242d6f46ba6c531825be392a5016449e40afb82e1ac7dece97b7c1a3cd5ac4`，七份來源精確綁定，任一來源變動即拒絕。新的來源清單包含 U1 入口，所以不要重用上節歷史 manifest。檢查／review 未完成前不啟動正式變更。
+
+所有命令 cwd 都是本工作樹。每條遠端命令會先跑開發端 shared-context check，核 revision 139 與指定 state SHA，再以固定 SSH 參數核正式 metadata。變更只允許 11/18 09:14～15:00、每小時 :14–:26／:44–:56 啟動；另避開 publisher 前後 10 分鐘，現場全部 timer 至少留 6 分鐘（操作 3 分＋保留 3 分），native 總執行上限 3 分鐘。它只鎖既有 deployment/run inode，五個 service 必須閒置且無 job／auto-restart，timer、InvocationID 或控制檔變動就停；不建立／刪除 lock 或 `.writer`。
+
+1. **備份**：只新增 root 私有 `/opt/jcv-imap/backups/ops23-*`，保存完整 07ae 程式、accepted tar、root 控制檔與 SHA，政策須不存在。完整逐檔核驗後才寫 `backup.json`，沒有完整收據不能往下。
+
+```sh
+python3 -B /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-23-jc-62/imap-carry/outer-operate.py backup --control-manifest /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-23-jc-62/.tmp/ops23-control-dd242d6f46ba6c531825be392a5016449e40afb82e1ac7dece97b7c1a3cd5ac4.json --expected-control-sha dd242d6f46ba6c531825be392a5016449e40afb82e1ac7dece97b7c1a3cd5ac4
+```
+
+預期 `RESTORE_POINT_SAVED_RUNTIME_UNCHANGED`、`runtimeChanged=false`。不是 OPS-11 的舊 point；不能用 OPS-11 rollback（它會退到更舊包並撤帳本服務）。
+
+2. **印出本票真 point 的後續指令**：`commands.py --backup-receipt-directory <上一步外層收據目錄> --control-manifest <本節完整 manifest 路徑> --expected-control-sha <本節完整 SHA>`。生成器核 stdout／stderr SHA、原 action、原生 backup 身分與控制 SHA，只印命令，不 SSH。回傳 `COMMANDS_PREPARED_NOT_EXECUTED`。以下步驟採生成器印出的完整命令，逐條執行與核收據，不能整批串跑。
+
+3. **stage**：預期 `STAGED_PINNED_NOT_ACTIVATED`，current 仍 07ae。新增候選 release／accepted tar；原 root gate 只增加本票組裝工具、說明與政策提案三個精確路徑，approved 清單只追加候選 SHA。全部原控制檔／unit／非秘密設定均核原始 owner、mode、SHA；不改 wrapper、unit 或 timer。候選 1406 檔、兩個允許的 symlink、manifest、逐檔大小與 SHA、30 檔差集 SHA 均須吻合。部分失敗的 incoming／release／accepted 原件保留，不能刪掉重跑假裝初次部署。
+
+4. **activate → verify**：先核候選完整 bytes、原包及 root controls；用 point 內 `current` symlink 跑組裝 CLI `--help`，必須印用法，並讀實際 `filingPolicyBindings()`。之後只原子切 `/opt/jcv-imap/current`。activate 預期 `ACTIVATED_POLICY_NOT_INSTALLED`；verify 預期 `RELEASE_VERIFIED_POLICY_NOT_INSTALLED`。網站、呼叫計數與 timer 應不變，不啟動 service／publisher。bindings 必須是 implementation `c1596a7ecbab90ce17e6ac8ae82ae8d8b6eb223e6148a9cfd31b4d2da38c9f04`、proposal `bb2177828c688bb9cc9b2a941121201f92e60b1fe86f56c21b3753f921b0f165`。
+
+5. **assemble**：只在 point 下面建立 root 私有 `assembly-<id>/`，位於資料根與 release 外；放入核 SHA 的 OPS-18 日曆，依操作卡使用原簽核時間，不填 `--observed-on`。輸出政策、原工具 receipt／summary、stdout／stderr 與 operator receipt，全數保留。只有原工具 rc=0／status PASS、兩個 accepted=true、三股 carried=true／2026Q2、期限 11/19／11/19／12/3、bindings 和日曆 SHA 一致，才回 `ASSEMBLED_PASS_NOT_INSTALLED`。`REJECTED`、非零或三股情況有變均回 rc=2，不安裝。
+
+6. **核摘要後才 install**：再用生成器加 `--assembly-receipt-directory <assemble 外層收據目錄>`，它會印出帶真 `--assembly-id` 與 `--approved-policy-sha` 的 install 命令。Assistant 必須先讀 summary、priorSelection、dryRun 和 SHA，再用此命令。安裝入口核同日與來源 index 集合／現役 pointer／input-manifest 沒變；有變先重新 assemble，保留舊 scratch。它以既有 jcv-imap 身分、dirfd／O_NOFOLLOW／O_EXCL 建立 mode 0600 政策，既有檔或 symlink 一律拒絕；不 chmod／chown 既有資料。安裝後比較完整 bytes（cmp 等價）與 SHA、owner 998:998／0600。預期 `POLICY_INSTALLED_NATURAL_PUBLISH_PENDING`；再跑 verify，預期 `DEPLOYMENT_VERIFIED_PUBLICATION_NOT_INFERRED`。
+
+7. **rollback-check**：只讀完整新 point、07ae 原程式與保存 tar、root 控制檔、現行 pointer 及本票政策 SHA，回 `ROLLBACK_READY_NOT_EXECUTED` 才算回退入口可用。保存生成器印出的 rollback 全指令（含真 point 與控制 SHA）。本案不實際執行回退。
+
+8. **自然發布 readback**：等 11/18 15:10 自然 publisher，不手動觸發。readback 選安裝後第一次 scheduled attempt，核同一 UUID 的不可變 start／finish 與 journal 唯一 invocation。若 STOP，保留 reasonCode／stopDetail，不宣稱恢復；若 full、非 replay、LOCAL_PUBLISHED，核 gates、私有 manifest、public release／packet／完整網站 bytes 和 site/current 同版，讀三股實際期別與上季標示。`readbackChecksStatus=PASS` 是這些原件的讀回驗證，不冒稱另有 publisher 產生的 PASS 檔或另跑一次 pipeline。網站瀏覽與截圖另驗。
+
+`--dry-run` 只在本工作樹寫 transport 收據、不跑 shared check、不 SSH。正式 transport 出現 `REMOTE_RESULT_UNCERTAIN` 時先查現況，不重送變更。相同錯誤兩次即停，是否需要回退按操作卡／本輪證據判斷。
+
+## 本票回退
+
+用生成器印出的 **OPS-23 rollback** 命令；不要拿 OPS-11 recovery 命令當本票回退。它重新核三項 metadata、窗口、writer／timer／locks、07ae 完整程式與 tar，僅接受原控制 bytes 或本票預定 bytes。若有本票 install-intent 且正式政策 SHA 完全相同，先以原 runtime 身分移除該檔，再切回 07ae，還原 gate／approved 清單；外來政策或控制漂移均停，不移除。網站歷史、帳本、所有 timer、release／accepted、scratch 與 backup 皆保留，不 start／stop service。預期 `ROLLED_BACK_TO_07AE_HISTORY_RETAINED`。這是已備妥的復原機制，尚非本輪實際回退收據。
+
+## 尚未證明
+
+- 新部署工具的外層全套檢查、精確候選 symlink 正負入口與 fresh-eyes 審查，等待外層。
+- 本票新 restore point、stage／activate、政策組裝／安裝與 rollback-check，尚未執行。
+- 自然 publisher 的 PASS／full／LOCAL_PUBLISHED 與真網站畫面，尚未證明。
+- 11/19 後若 6781／2327 仍缺新季列會整版 STOP；2883 單股資格到 12/3 不保證整版更新，混期也不作新準確度帳本量測。
