@@ -65,7 +65,7 @@ def children(path, anchor):
         os.close(fd)
 
 
-def candidates(root, repo):
+def candidates(root, repo, job_tmp=None):
     work = root / '_work'
     result = [(p, False) for p in children(work / '_temp', root)]
     if real_directory(work, root):
@@ -76,22 +76,27 @@ def candidates(root, repo):
             result.extend((version, True) for version in children(tool, root))
     result.extend((root / path, True) for path in
                   ('home/.npm', 'home/.cache/pip', 'home/.cache/ms-playwright'))
+    if job_tmp is not None:
+        result.extend((path, False) for path in children(job_tmp, job_tmp.parent))
     return result
 
 
-def clean(root, repo, days, cache_atime, delete, now=None):
+def clean(root, repo, days, cache_atime, delete, now=None, job_tmp=None):
     now = time.time() if now is None else now
     cutoff = now - days * 86400
     records = []
-    for path, cache in candidates(root, repo):
+    for path, cache in candidates(root, repo, job_tmp):
         if not path.exists() and not path.is_symlink():
             continue
-        item = {'path': str(path.relative_to(root)), 'kind': 'cache' if cache else 'finished-job'}
+        in_tmp = job_tmp is not None and path.is_relative_to(job_tmp)
+        anchor = job_tmp.parent if in_tmp else root
+        item = {'path': str(path) if in_tmp else str(path.relative_to(root)),
+                'kind': 'cache' if cache else 'finished-job-tmp' if in_tmp else 'finished-job'}
         deleting = False
         try:
             if path.is_symlink():
                 raise ValueError('保留候選根目錄 symlink')
-            if not real_directory(path.parent, root):
+            if not real_directory(path.parent, anchor):
                 raise ValueError('保留 parent symlink／跨磁碟')
             size, latest = scan(path, root.stat().st_dev)
             item.update(bytes=size, lastActivity=latest)
@@ -106,7 +111,7 @@ def clean(root, repo, days, cache_atime, delete, now=None):
                     raise ValueError('平台沒有 fd-safe rmtree')
                 deleting = True
                 # HOME cache 根是 systemd 可寫掛載點，必須保留；只刪其合格內容。
-                for target in children(path, root) if preserve_root else [path]:
+                for target in children(path, anchor) if preserve_root else [path]:
                     if target.is_symlink() or not target.is_dir():
                         target.unlink()
                     else:
@@ -124,10 +129,11 @@ if __name__ == '__main__':
     parser.add_argument('--days', type=int, required=True)
     parser.add_argument('--cache-atime', action='store_true')
     parser.add_argument('--delete', action='store_true')
+    parser.add_argument('--job-tmp', type=Path)
     args = parser.parse_args()
     if os.geteuid() == 0:
         parser.error('清理程式不得用 root 執行')
-    records = clean(args.root, args.repo, args.days, args.cache_atime, args.delete)
+    records = clean(args.root, args.repo, args.days, args.cache_atime, args.delete, job_tmp=args.job_tmp)
     print(json.dumps({'instance': args.root.name, 'items': records}))
     if any(item['action'] == 'delete-failed-may-be-partial' for item in records):
         sys.exit(1)

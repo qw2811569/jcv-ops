@@ -129,6 +129,36 @@ class CleanupTests(unittest.TestCase):
         self.assertEqual(result.exception.code,1)
         self.assertEqual(json.loads(output.getvalue())['items'][0]['action'],'delete-failed-may-be-partial')
 
+    def test_finished_short_tmp_contents_are_cleaned_but_root_and_other_instance_remain(self):
+        temporary = Path(self.temp.name)/'ght/p1'
+        temporary.mkdir(parents=True, mode=0o700)
+        other = temporary.parent/'p2'
+        other.mkdir(mode=0o700)
+        (other/'keep').write_text('other instance')
+        job = temporary/'job/data'
+        job.parent.mkdir()
+        job.write_text('finished fixture')
+        protected = temporary/'.credentials_fixture'
+        protected.write_text('not a credential')
+        records = cleanup.clean(self.root,'jcv-ops',14,True,False,job_tmp=temporary)
+        self.assertTrue(job.exists())
+        self.assertTrue(any(r['kind']=='finished-job-tmp' and r['action']=='would-delete' for r in records))
+        cleanup.clean(self.root,'jcv-ops',14,True,True,job_tmp=temporary)
+        self.assertFalse(job.exists())
+        self.assertTrue(protected.exists())
+        self.assertEqual(temporary.stat().st_mode & 0o7777, 0o700)
+        self.assertEqual((other/'keep').read_text(), 'other instance')
+
+    def test_short_tmp_parent_symlink_never_reads_or_deletes_external_data(self):
+        outside = Path(self.temp.name)/'outside'
+        (outside/'p1/job').mkdir(parents=True)
+        valuable = outside/'p1/job/data'
+        valuable.write_text('keep')
+        alias = Path(self.temp.name)/'ght'
+        alias.symlink_to(outside, target_is_directory=True)
+        self.assertEqual(cleanup.clean(self.root,'jcv-ops',14,True,True,job_tmp=alias/'p1'), [])
+        self.assertEqual(valuable.read_text(), 'keep')
+
 
 if __name__=='__main__':
     unittest.main(verbosity=2)

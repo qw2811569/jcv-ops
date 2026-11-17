@@ -2,6 +2,8 @@
 
 ## P1 Assistant
 
+2026-11-18 最新：CPU／2-worker 重跑 run 44097043307 已無 timeout，Vitest 63 分鐘在 90 分預算內；但 release-cwd-app-compat 的硬連結跨資料碟／根碟失敗 EXDEV，完整 CI 仍紅。Assistant t1h0 授權 TMPDIR 改 `/mnt/data/ght/p1`、第二實例 `/mnt/data/ght/p2`，均 16 bytes 的 root 固定 alias，指向各自 runner root 內 `_tmp-ops22`（ghrunner 0700），與 `_work` 同裝置且同可寫掛載範圍；service 保留單一 ReadWritePaths=自身 root，避免另一個 bind mount 仍造成 EXDEV；PrivateTmp 保留給直接使用 /tmp 的程式。正式 service、config、清理、purge／destroy 一併管理短路徑與 ownership，CPU8-11／400%／12G／P1各2 worker 不變。第六輪與新 exact checks 通過後，外層沿 README「已有六實例時重套資料碟短 TMPDIR」排空停止→升級→真 ghrunner 硬連結與 Unix socket probe→恢復，先開 tmp-load 新採樣再通知 P1 重跑；worker 不修改 P1。P1 自架 workflow 已明設 VITEST_MAX_WORKERS=2，會覆蓋服務繼承值；未來若調成 3，P1 與外層須同步改兩邊並讀回實際 job 環境。前兩個失敗 run 不改寫成成功。
+
 OPS-22 目前工具新增第二個 `jcv-code-dev-ci-portfolio-dashboard-2`，遠端仍登記在同一 repo、使用相同 labels；不改 P1 workflow。兩實例的目錄、服務與註冊狀態獨立，資源共用 400% CPU／12G slice。既有服務升級、臨時 TMPDIR drop-in 移除、根碟 15 GiB／資料碟 20 GiB 門檻、閒置後清理與原生驗收固定命令都在 [README 的 OPS-22 入口](README.md#ops-22-外層固定操作)。請依既有授權安排兩個真 job，同時讀回兩實例 busy=true，並保留 exact SHA 的 verify-local completed/success、job URL、執行時間及 runner ID。工具候選與本機測試通過都不代表已上線，實際完成狀態看本票 proof。
 
 本次首個完整 verify-local（run 44046028791）在 Vitest 失敗；Assistant t1h0 讀 log 判讀為 `os.cpus().length=12` 開過多 forks、共用四核配額而逾時，不當成 TMPDIR 或記憶體修正已失效。後續明確授權：slice 固定 `AllowedCPUs=8-11`，P1 兩服務各有 `VITEST_MAX_WORKERS=2`；P1 自行在 PR #1768 實作先讀該環境值、否則用 `os.availableParallelism()`。cpuset 不能讓舊 `os.cpus().length` 自動變成可用 worker 數。外層先依 README 排空、重套、讀回四核與兩個環境值，再通知 P1 用新 exact SHA 重跑；不在這個 repo 代改 P1。兩個長 job 各兩 worker 合計四個；單 job 可能較慢。若接近 P1 的 90 分鐘 Vitest 預算，依 README 調整管理工具常數至 3 並重新驗證，不能直接手補 drop-in。完整綠燈與新採樣仍是 ready 前門檻。

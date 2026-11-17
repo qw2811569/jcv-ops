@@ -19,6 +19,9 @@ import time
 import urllib.request
 
 BASE = Path('/mnt/data/gh-runner')
+TMP_BASE = Path('/mnt/data/ght')
+TMP_CODES = {'portfolio-dashboard': 'p1', 'portfolio-dashboard-2': 'p2',
+             'jcv-ops': 'op', 'jcv-self-media': 'rs', 'jcv-courses': 'p4', 'jcv-podcast': 'p3'}
 CONTROL = BASE / '_control'
 UNITS = Path('/etc/systemd/system')
 USER = 'ghrunner'
@@ -101,8 +104,22 @@ TasksMax=4096
         '# OPS-21-v1', '# OPS-21-v1' if legacy else '# OPS-22-v1' if previous else '# OPS-22-v2')
 
 
-def service_text(repo, legacy=False, previous=False, workers=None):
+def job_tmp(repo):
+    repository(repo)
+    path = TMP_BASE / TMP_CODES[repo]
+    need(len(os.fsencode(path)) <= 20, 'TMPDIR 超過 20 bytes')
+    return path
+
+
+def job_tmp_target(repo):
+    repository(repo)
+    return BASE / repo / '_tmp-ops22'
+
+
+def service_text(repo, legacy=False, previous=False, workers=None, before_data_tmp=False):
     root = BASE / repo
+    historical = legacy or previous or before_data_tmp
+    temporary = root / 'tmp' if legacy else Path('/tmp') if historical else job_tmp(repo)
     workers = VITEST_MAX_WORKERS if workers is None else workers
     # 只識別已授權的 2／3-worker 完整版本，調整常數後仍可從已安裝版升級。
     need(workers in (2, 3), 'P1 Vitest workers 只支援 2 或 3；其他值須另行驗證')
@@ -124,7 +141,7 @@ Nice=10
 UMask=0077
 Environment="HOME={root}/home" "PATH={PATH}"
 Environment="RUNNER_TOOL_CACHE={root}/_work/_tool" "AGENT_TOOLSDIRECTORY={root}/_work/_tool"
-Environment="TMPDIR={str(root / 'tmp') if legacy else '/tmp'}" "XDG_CACHE_HOME={root}/home/.cache"
+Environment="TMPDIR={temporary}" "XDG_CACHE_HOME={root}/home/.cache"
 Environment="NPM_CONFIG_CACHE={root}/home/.npm" "PIP_CACHE_DIR={root}/home/.cache/pip"
 Environment="ACTIONS_RUNNER_DISABLE_UPDATE=1"
 {vitest}Restart=on-failure
@@ -144,7 +161,8 @@ ProtectControlGroups=yes
 RestrictSUIDSGID=yes
 [Install]
 WantedBy=multi-user.target
-'''.replace('# OPS-21-v1', '# OPS-21-v1' if legacy else '# OPS-22-v1' if previous else '# OPS-22-v2')
+'''.replace('# OPS-21-v1', '# OPS-21-v1' if legacy else '# OPS-22-v1' if previous
+           else '# OPS-22-v2' if before_data_tmp else '# OPS-22-v3')
 
 
 def metadata(key):
@@ -195,6 +213,96 @@ def safe_write(path, content):
         path.chmod(0o644)
 
 
+def root_directory(path, mode, create=False):
+    need(not path.is_symlink(), '短 TMPDIR 管理路徑是 symlink；不接管')
+    if not path.exists():
+        need(create, '短 TMPDIR 管理路徑缺失')
+        path.mkdir(mode=mode)
+        path.chmod(mode)
+    info = path.stat()
+    need(path.is_dir() and info.st_uid == 0 and info.st_gid == 0
+         and info.st_mode & 0o7777 == mode, '短 TMPDIR 管理路徑權限漂移；不接管')
+
+
+def managed_job_tmp(repo, create=False, missing_ok=False):
+    """短 alias 指向自身可寫 root 內的目錄，避免跨 ReadWritePaths 掛載點。"""
+    path = job_tmp(repo)
+    target = job_tmp_target(repo)
+    catalog = CONTROL / 'short-tmp'
+    owner = catalog / 'owner'
+    marker = catalog / repo
+    need(not catalog.is_symlink(), '短 TMPDIR 控制目錄是 symlink；不接管')
+    need(TMP_BASE.parent == BASE.parent and not TMP_BASE.parent.is_symlink(), '短 TMPDIR parent 漂移')
+    if not owner.exists():
+        need(not TMP_BASE.exists() and not TMP_BASE.is_symlink(), '既有短 TMPDIR namespace 無 ownership；不接管')
+        if not create:
+            need(not catalog.exists(), '短 TMPDIR 意向不完整；保留原件')
+            return None
+        root_directory(catalog, 0o700, create=True)
+        safe_write(owner, 'OPS-22-short-tmp-alias-v1\n' + str(TMP_BASE) + '\n')
+    else:
+        root_directory(catalog, 0o700)
+        safe_write(owner, 'OPS-22-short-tmp-alias-v1\n' + str(TMP_BASE) + '\n')
+    root_directory(TMP_BASE, 0o755, create=create)
+    if not marker.exists():
+        need(not path.exists() and not path.is_symlink() and not target.exists() and not target.is_symlink(),
+             '既有短 TMPDIR 無實例 ownership；不接管')
+        if not create:
+            return None
+        safe_write(marker, str(path) + '\n' + str(target) + '\n')
+    else:
+        safe_write(marker, str(path) + '\n' + str(target) + '\n')
+    linked = path.exists() or path.is_symlink()
+    if linked:
+        need(path.is_symlink() and path.lstat().st_uid == 0 and path.readlink() == target,
+             '短 TMPDIR 必須是 root 擁有且目標完全相符的已知 symlink；不接管')
+    else:
+        need(create or missing_ok, '已管理的短 TMPDIR alias 缺失；先閒置重套')
+    record = account()
+    root = BASE / repo
+    need(root.is_dir() and not root.is_symlink(), '實例 root 漂移；不建立短 TMPDIR')
+    need(not target.is_symlink(), '短 TMPDIR 實體目錄是 symlink；不接管')
+    if not target.exists():
+        need(create or missing_ok, '已管理的短 TMPDIR 實體目錄缺失；先閒置重套')
+        if create:
+            target.mkdir(mode=0o700)
+            target.chmod(0o700)
+            os.chown(target, record.pw_uid, record.pw_gid)
+    if not target.exists():
+        return path  # 只供已確認遠端消失的 purge 接續中斷；其他呼叫不放行缺失。
+    info = target.stat()
+    # 意向已保存後，若中斷在 mkdir 與 chown 之間，只接續空的 root 0700 目錄。
+    if create and info.st_uid == 0 and info.st_mode & 0o7777 == 0o700 and not any(target.iterdir()):
+        os.chown(target, record.pw_uid, record.pw_gid)
+        info = target.stat()
+    need(target.is_dir() and info.st_uid == record.pw_uid and info.st_gid == record.pw_gid
+         and info.st_mode & 0o7777 == 0o700, '短 TMPDIR owner／mode 漂移；不接管')
+    need(info.st_dev == BASE.stat().st_dev, '短 TMPDIR 不在 runner 資料碟')
+    work = BASE / repo / '_work'
+    if work.exists() or work.is_symlink():
+        need(work.is_dir() and not work.is_symlink() and work.stat().st_dev == info.st_dev,
+             '短 TMPDIR 與 _work 不是同一檔案系統，或 _work 路徑漂移')
+    if not linked and create:
+        path.symlink_to(target, target_is_directory=True)
+    return path
+
+
+def purge_job_tmp(repo):
+    path = managed_job_tmp(repo, missing_ok=True)
+    if path is None:
+        return
+    # 全服務已停止；先拒絕跨裝置內容，再用 fd-safe rmtree，不跟隨 job 的 symlink。
+    target = job_tmp_target(repo)
+    if target.exists():
+        device = target.stat().st_dev
+        need(all(p.lstat().st_dev == device for p in [target, *target.rglob('*')]), '短 TMPDIR 內有跨裝置項目；不刪')
+    need(shutil.rmtree.avoids_symlink_attacks, '平台沒有 fd-safe rmtree')
+    path.unlink(missing_ok=True)
+    if target.exists():
+        shutil.rmtree(target)
+    (CONTROL / 'short-tmp' / repo).unlink()
+
+
 def prepare():
     if BASE.exists():
         owned()
@@ -221,7 +329,7 @@ def prepare():
 def user_env(repo):
     root = BASE / repo
     return {'PATH': PATH, 'HOME': str(root / 'home'), 'LANG': 'C.UTF-8',
-            'TMPDIR': '/tmp', 'XDG_CACHE_HOME': str(root / 'home/.cache')}
+            'TMPDIR': str(job_tmp(repo)), 'XDG_CACHE_HOME': str(root / 'home/.cache')}
 
 
 def runtime():
@@ -259,6 +367,9 @@ def empty_cgroup(path):
 
 
 def as_config(repo, root, argv, token):
+    managed_job_tmp(repo, create=True)
+    temporary = job_tmp_target(repo)
+    writable = str(root) if temporary.is_relative_to(root) else f'{root} {temporary}'
     trusted = runtime()
     config_unit = f'jcv-code-dev-ci-config-{repo}.service'
     run(['systemctl', 'start', SLICE])
@@ -267,7 +378,7 @@ def as_config(repo, root, argv, token):
     properties = [f'User={USER}', f'Group={USER}', f'WorkingDirectory={root}', f'Slice={SLICE}',
                   'Nice=10', 'UMask=0077', 'KillMode=control-group', 'TimeoutStopSec=30',
                   'RuntimeMaxSec=300', 'NoNewPrivileges=yes', 'CapabilityBoundingSet=',
-                  'ProtectHome=yes', 'ProtectSystem=strict', f'ReadWritePaths={root}',
+                  'ProtectHome=yes', 'ProtectSystem=strict', f'ReadWritePaths={writable}',
                   'PrivateTmp=yes', 'PrivateDevices=yes', 'ProtectKernelTunables=yes',
                   'ProtectKernelModules=yes', 'ProtectControlGroups=yes', 'RestrictSUIDSGID=yes']
     # 對每個官方程式的頂層 entry 做唯讀 bind mount，連 rename/unlink 換掉程式也不行。
@@ -357,6 +468,7 @@ def install(repo):
     for path in [root, *root.rglob('*')]:
         os.chown(path, record.pw_uid, record.pw_gid, follow_symlinks=False)
     root.chmod(0o700)
+    managed_job_tmp(repo, create=True)
     token = read_token()
     try:
         as_config(repo, root, ['--unattended', '--url', f'https://github.com/{OWNER}/{repository(repo)}',
@@ -441,6 +553,7 @@ def purge(repo, confirmed):
     root = BASE / repo
     need(root.is_dir() and not root.is_symlink(), '實例路徑不符')
     stopped(repo)
+    stopped_service(f'jcv-code-dev-ci-config-{repo}.service')
     removal = BASE / '_removal' / repo
     if removal.exists():
         need(not removal.is_symlink(), '卸載暫存路徑漂移')
@@ -448,6 +561,8 @@ def purge(repo, confirmed):
     service = UNITS / unit(repo)
     if service.exists():
         safe_write(service, service_text(repo))
+    # 先確認兩邊皆可安全移除，再動實例原件。
+    purge_job_tmp(repo)
     service.unlink(missing_ok=True)
     run(['systemctl', 'daemon-reload'])
     shutil.rmtree(root)
@@ -465,16 +580,34 @@ def destroy(confirmed):
     account()
     need(confirmed, '先由外層核對五庫六實例 GitHub runner 均消失，再加 --github-empty-confirmed')
     need(not list(CONTROL.glob('*.json')), '尚有實例未 remove')
-    allowed = {'_control', '_runtime-' + VERSION, '_config-entry.py', '_cleanup-ops22.py', '_removal'}
+    allowed = {'_control', '_runtime-' + VERSION, '_config-entry.py', '_cleanup-ops22.py',
+               '_cleanup-ops22-v3.py', '_removal'}
     need(set(p.name for p in BASE.iterdir()) <= allowed, 'base 有未知資料；不刪除')
     need(not (BASE / '_removal').exists() or not any((BASE / '_removal').iterdir()), '仍有卸載暫存；不刪除')
     for repo in INSTANCES:
         need(not (UNITS / unit(repo)).exists(), '仍有實例服務檔')
         stopped(repo)
+        stopped_service(f'jcv-code-dev-ci-config-{repo}.service')
+    catalog = CONTROL / 'short-tmp'
+    temporary_namespace = catalog.exists() or catalog.is_symlink() or TMP_BASE.exists() or TMP_BASE.is_symlink()
+    if temporary_namespace:
+        root_directory(catalog, 0o700)
+        owner = catalog / 'owner'
+        need(owner.is_file() and not owner.is_symlink(), '短 TMPDIR ownership 缺失；不接管')
+        safe_write(owner, 'OPS-22-short-tmp-alias-v1\n' + str(TMP_BASE) + '\n')
+        need(set(p.name for p in catalog.iterdir()) == {'owner'}, '短 TMPDIR 尚未 purge 或有未知資料')
+        if TMP_BASE.exists() or TMP_BASE.is_symlink():
+            root_directory(TMP_BASE, 0o755)
+            need(not any(TMP_BASE.iterdir()), '短 TMPDIR 有未知資料；不刪除')
     safe_write(UNITS / SLICE, slice_text())
     run(['systemctl', 'stop', SLICE])
     (UNITS / SLICE).unlink()
     run(['systemctl', 'daemon-reload'])
+    if temporary_namespace:
+        if TMP_BASE.exists():
+            TMP_BASE.rmdir()
+        (catalog / 'owner').unlink()
+        catalog.rmdir()
     run(['userdel', USER])
     shutil.rmtree(BASE)
     print('destroy PASS；帳號、服務與資料目錄已移除')
@@ -513,6 +646,14 @@ print('credential_paths_read=DENIED')
         if (CONTROL / (repo + '.json')).exists():
             state = read_json(CONTROL / (repo + '.json'))
             print('runner_identity=' + json.dumps({key: state.get(key) for key in ('name', 'runnerId', 'version')}))
+            temporary = managed_job_tmp(repo)
+            if temporary is not None:
+                info = temporary.stat()
+                print('job_tmp=' + json.dumps({'instance': repo, 'path': str(temporary),
+                      'target': str(job_tmp_target(repo)),
+                      'pathBytes': len(os.fsencode(temporary)), 'uid': info.st_uid, 'gid': info.st_gid,
+                      'mode': oct(info.st_mode & 0o7777), 'device': info.st_dev,
+                      'sameWorkDevice': info.st_dev == (BASE / repo / '_work').stat().st_dev}))
             print(name(repo) + ' ' + run(['systemctl', 'show', unit(repo), '-p', 'ActiveState',
                                          '-p', 'User', '-p', 'Nice', '-p', 'Slice', '-p', 'ControlGroup']))
 
@@ -616,7 +757,8 @@ def upgrade():
     instances = quiescent()
     targets = [(UNITS / SLICE, slice_text(), slice_text(legacy=True), slice_text(previous=True))]
     targets.extend((UNITS / unit(i), service_text(i), service_text(i, legacy=True),
-                    service_text(i, previous=True), service_text(i, workers=2), service_text(i, workers=3))
+                    service_text(i, previous=True), service_text(i, workers=2), service_text(i, workers=3),
+                    service_text(i, workers=2, before_data_tmp=True), service_text(i, workers=3, before_data_tmp=True))
                    for i, _ in instances)
     # 所有前提先驗完，才寫任何 unit；舊內容留在 root 管理區供外層回退。
     for path, current, *previous in targets:
@@ -625,6 +767,8 @@ def upgrade():
     if cg:
         need(cg.startswith('/') and '..' not in Path(cg).parts, 'slice cgroup 路徑不符')
         empty_cgroup(Path('/sys/fs/cgroup') / cg.lstrip('/'))
+    for instance, _ in instances:
+        managed_job_tmp(instance, create=True)
     backup = CONTROL / 'ops22-unit-backup'
     backup.mkdir(mode=0o700, exist_ok=True)
     need(not backup.is_symlink(), '備份目錄是 symlink；不覆寫')
@@ -659,12 +803,13 @@ def cleanup(days, min_free_gib, delete):
         return
     options = run(['findmnt', '--noheadings', '--output', 'OPTIONS', '--target', BASE]).split(',')
     cache_atime = not {'noatime', 'nodiratime'}.intersection(options) and bool({'relatime', 'strictatime'}.intersection(options))
-    entry = BASE / '_cleanup-ops22.py'
+    entry = BASE / '_cleanup-ops22-v3.py'
     safe_write(entry, Path(__file__).with_name('cleanup.py').read_text())
     failed = False
     for instance, _ in instances:
         root = BASE / instance
         need(root.is_dir() and not root.is_symlink(), '實例 root 漂移；不清理')
+        temporary = managed_job_tmp(instance)
         args = ['systemd-run', '--quiet', '--wait', '--pipe', '--collect', '--service-type=exec',
                 '--unit=jcv-code-dev-ci-cleanup-' + instance,
                 f'--property=User={USER}', f'--property=Group={USER}', f'--property=Slice={SLICE}',
@@ -678,8 +823,11 @@ def cleanup(days, min_free_gib, delete):
         # dry-run 的 mount namespace 完全唯讀；真清理也只放行已知工作／快取樹。
         if delete:
             args += ['--property=ReadWritePaths=' + ' '.join('-' + str(root / p) for p in
-                      ('_work', 'home/.npm', 'home/.cache/pip', 'home/.cache/ms-playwright'))]
+                      ('_work', 'home/.npm', 'home/.cache/pip', 'home/.cache/ms-playwright'))
+                      + (f' {job_tmp_target(instance)}' if temporary is not None else '')]
         args += ['/usr/bin/python3', '-I', entry, root, repository(instance), '--days', str(days)]
+        if temporary is not None:
+            args += ['--job-tmp', job_tmp_target(instance)]
         if cache_atime:
             args += ['--cache-atime']
         if delete:
@@ -708,9 +856,11 @@ def plan(action, repo):
                       'host': 'jcv-code-dev', 'base': str(BASE), 'version': VERSION, 'sha256': SHA256,
                       'slice': {'CPUQuota': '400%', 'AllowedCPUs': ALLOWED_CPUS, 'MemoryMax': '12G', 'Nice': 10},
                       'p1VitestMaxWorkers': VITEST_MAX_WORKERS,
-                      'tmpdir': '/tmp; PrivateTmp=yes; root disk',
+                      'tmpdir': 'root-owned short alias into own writable runner root; PrivateTmp=yes for /tmp',
                       'instances': [{'instance': r, 'repo': repository(r), 'name': name(r),
-                                     'directory': str(BASE / r), 'unit': unit(r), 'labels': labels(r)}
+                                     'directory': str(BASE / r), 'tmpdir': str(job_tmp(r)),
+                                     'tmpTarget': str(job_tmp_target(r)),
+                                     'unit': unit(r), 'labels': labels(r)}
                                     for r in ([repo] if repo else INSTANCES)]}, indent=2))
 
 
