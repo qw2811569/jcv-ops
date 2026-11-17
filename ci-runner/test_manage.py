@@ -284,7 +284,7 @@ class RunnerTests(unittest.TestCase):
                 patch.object(m, 'as_config', side_effect=unregister), \
                 contextlib.redirect_stdout(io.StringIO()):
             m.remove(repo)
-        self.assertEqual(events[:3], ['disable', 'stopped', 'unregister'])
+        self.assertEqual(events[:4], ['stopped', 'disable', 'stopped', 'unregister'])
         self.assertTrue(root.exists())
         self.assertTrue((root / '.runner').exists())
         with patch.object(m, 'owned'), patch.object(m, 'account'), patch.object(m, 'stopped'), \
@@ -395,6 +395,11 @@ class RunnerTests(unittest.TestCase):
         slice_file.chmod(0o644)
         service.chmod(0o644)
         calls = []
+        def run(args):
+            calls.append(args)
+            if 'FragmentPath' in args:
+                return 'FragmentPath=' + str(self.units / args[2]) + '\nDropInPaths='
+            return ''
         # 測試檔的 uid 是測試使用者；只替換 owner preflight，不替換內容驗證。
         original_stat = Path.stat
         def stat_root(path, *args, **kwargs):
@@ -404,13 +409,13 @@ class RunnerTests(unittest.TestCase):
             return value
         with patch.object(m,'quiescent',return_value=[(instance,{})]), \
                 patch.object(Path,'stat',stat_root), patch.object(m,'safe_write'), \
-                patch.object(m,'run',side_effect=lambda args: calls.append(args) or ''), \
+                patch.object(m,'run',side_effect=run), \
                 contextlib.redirect_stdout(io.StringIO()):
             m.upgrade()
         self.assertEqual(service.read_text(),m.service_text(instance))
         self.assertEqual(slice_file.read_text(),m.slice_text())
         self.assertIn(['systemctl','stop',m.SLICE],calls)
-        self.assertFalse(any(m.unit(instance) in args for args in calls))
+        self.assertFalse(any(args[:2] == ['systemctl','start'] and m.unit(instance) in args for args in calls))
 
     def test_unknown_unit_or_dropin_blocks_upgrade_without_writes(self):
         path = self.units / m.SLICE
@@ -418,6 +423,44 @@ class RunnerTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             m.managed_unit(path,m.slice_text(),m.slice_text(legacy=True))
         self.assertEqual(path.read_text(),'foreign')
+
+    def test_effective_template_and_runtime_dropins_are_rejected(self):
+        path = self.units / m.SLICE
+        path.write_text(m.slice_text())
+        original_stat = Path.stat
+        def stat_root(target, *args, **kwargs):
+            value = original_stat(target, *args, **kwargs)
+            if target == path:
+                return types.SimpleNamespace(st_uid=0, st_mode=0o100644)
+            return value
+        for source in ('/etc/systemd/system/jcv-code-dev-ci@.service.d/override.conf',
+                       '/run/systemd/system/jcv-code-dev-.slice.d/override.conf'):
+            with patch.object(Path, 'stat', stat_root), patch.object(m, 'run', return_value=
+                    f'FragmentPath={path}\nDropInPaths={source}'):
+                with self.assertRaisesRegex(RuntimeError, '有效 unit'):
+                    m.managed_unit(path, m.slice_text(), m.slice_text(legacy=True))
+
+    def test_quiescent_idle_gate_requires_custom_labels_already_removed(self):
+        entry=('portfolio-dashboard-2',{'runnerId':8})
+        with patch.object(m.sys,'stdin',self.idle_input()):
+            with self.assertRaisesRegex(RuntimeError,'busy 或身份'):
+                m.idle_gate([entry],drained=True)
+        data=json.loads(self.idle_input().getvalue())
+        data['runners'][0]['labels']=[{'name':l} for l in ('self-hosted','linux','x64')]
+        with patch.object(m.sys,'stdin',io.StringIO(json.dumps(data))):
+            m.idle_gate([entry],drained=True)
+
+    def test_delete_keeps_runners_stopped_if_root_capacity_is_still_low(self):
+        (self.base / 'jcv-ops').mkdir()
+        def usage(path):
+            return types.SimpleNamespace(free=(14 if str(path)=='/' else 30)*1024**3)
+        with patch.object(m,'quiescent',return_value=[('jcv-ops',{})]), \
+                patch.object(m.shutil,'disk_usage',side_effect=usage), \
+                patch.object(m,'run',return_value='rw,relatime'),patch.object(m,'safe_write'), \
+                patch.object(m,'stopped'),contextlib.redirect_stdout(io.StringIO()) as output:
+            with self.assertRaisesRegex(RuntimeError, '保持 runner 停止'):
+                m.cleanup(14,20,True)
+        self.assertIn('"resumeAllowed": false',output.getvalue())
 
     def test_cleanup_requires_all_stopped_before_running_cleaner(self):
         with patch.object(m,'owned'),patch.object(m,'account'), \

@@ -86,6 +86,7 @@ def clean(root, repo, days, cache_atime, delete, now=None):
         if not path.exists() and not path.is_symlink():
             continue
         item = {'path': str(path.relative_to(root)), 'kind': 'cache' if cache else 'finished-job'}
+        deleting = False
         try:
             if path.is_symlink():
                 raise ValueError('保留候選根目錄 symlink')
@@ -95,16 +96,22 @@ def clean(root, repo, days, cache_atime, delete, now=None):
             item.update(bytes=size, lastActivity=latest)
             eligible = not cache or (cache_atime and latest < cutoff)
             item['action'] = ('delete' if delete else 'would-delete') if eligible else 'keep'
+            preserve_root = path in {root / p for p in
+                                     ('home/.npm', 'home/.cache/pip', 'home/.cache/ms-playwright')}
+            if eligible and preserve_root:
+                item['action'] += '-contents'
             if eligible and delete:
-                # Python Linux rmtree 使用 fd，刪除 symlink 本身而不追到其目標。
-                if path.is_dir():
-                    if not shutil.rmtree.avoids_symlink_attacks:
-                        raise ValueError('平台沒有 fd-safe rmtree')
-                    shutil.rmtree(path)
-                else:
-                    path.unlink()
+                if not shutil.rmtree.avoids_symlink_attacks:
+                    raise ValueError('平台沒有 fd-safe rmtree')
+                deleting = True
+                # HOME cache 根是 systemd 可寫掛載點，必須保留；只刪其合格內容。
+                for target in children(path, root) if preserve_root else [path]:
+                    if target.is_symlink() or not target.is_dir():
+                        target.unlink()
+                    else:
+                        shutil.rmtree(target)
         except (ValueError, OSError):
-            item['action'] = 'keep-unsafe-or-unreadable'
+            item['action'] = 'delete-failed-may-be-partial' if deleting else 'keep-unsafe-or-unreadable'
         records.append(item)
     return records
 

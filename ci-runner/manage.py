@@ -147,8 +147,9 @@ def metadata(key):
         return response.read().decode().strip()
 
 
-def host_gate():
-    need(os.geteuid() == 0, 'apply 需外層 sudo；worker 不執行')
+def host_gate(require_root=True):
+    if require_root:
+        need(os.geteuid() == 0, 'apply 需外層 sudo；worker 不執行')
     need(platform.system() == 'Linux' and platform.machine() == 'x86_64', '只支援 Linux x64')
     need(socket.gethostname().split('.')[0] == 'jcv-code-dev', '拒絕非開發機 hostname')
     need(metadata('instance/name') == 'jcv-code-dev', 'metadata instance 不符')
@@ -391,6 +392,8 @@ def remove(repo):
     service = UNITS / unit(repo)
     if service.exists():
         safe_write(service, service_text(repo))
+        # 不以舊 busy 快照直接停 listener；外層必須先 drain 排空並停止服務。
+        stopped(repo)
         run(['systemctl', 'disable', '--now', unit(repo)])
     stopped(repo)
     backup = CONTROL / 'registered' / repo
@@ -551,7 +554,7 @@ def installed():
     return result
 
 
-def idle_gate(instances):
+def idle_gate(instances, drained=False):
     need(not sys.stdin.isatty(), '需把本次 idle.py 的 stdout pipe stdin')
     data = json.loads(sys.stdin.read(1024 * 1024))
     observed = dt.datetime.fromisoformat(data['at'])
@@ -564,7 +567,8 @@ def idle_gate(instances):
         runner = matches[0]
         need(runner['id'] == state['runnerId'] and runner['name'] == name(instance)
              and runner.get('busy') is False and runner.get('status') in ('online', 'offline')
-             and {label['name'].lower() for label in runner['labels']} == set(labels(instance)),
+             and {label['name'].lower() for label in runner['labels']} ==
+             ({'self-hosted', 'linux', 'x64'} if drained else set(labels(instance))),
              'runner busy 或身份／標籤漂移；不操作')
 
 
@@ -573,7 +577,7 @@ def quiescent():
     account()
     instances = installed()
     need(instances, '沒有已註冊實例')
-    idle_gate(instances)
+    idle_gate(instances, drained=True)
     # 包含未安裝的第二實例，避免狀態檔遺失卻仍有服務在執行。
     for instance in INSTANCES:
         stopped(instance)
@@ -590,6 +594,10 @@ def managed_unit(path, current, legacy):
     dropins = path.with_name(path.name + '.d')
     need(not dropins.is_symlink() and (not dropins.exists() or not any(dropins.iterdir())),
          '仍有 drop-in；先核對並移除已知 ops21-tmpdir.conf，不刪未知設定')
+    effective = run(['systemctl', 'show', path.name, '-p', 'FragmentPath', '-p', 'DropInPaths'])
+    properties = dict(line.split('=', 1) for line in effective.splitlines() if '=' in line)
+    need(properties.get('FragmentPath') == str(path) and properties.get('DropInPaths') == '',
+         '有效 unit 來源不符或仍有 template／prefix／runtime drop-in；不覆寫')
 
 
 def upgrade():
@@ -662,9 +670,12 @@ def cleanup(days, min_free_gib, delete):
         for candidate in INSTANCES:
             stopped(candidate)
         print(run(args, env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8'}), flush=True)
-    print(json.dumps({'after': {'rootFreeBytes': shutil.disk_usage('/').free,
-                                'dataFreeBytes': shutil.disk_usage('/mnt/data').free},
-                      'cacheAtimeUsable': cache_atime}), flush=True)
+    after = {'rootFreeBytes': shutil.disk_usage('/').free,
+             'dataFreeBytes': shutil.disk_usage('/mnt/data').free}
+    resume_allowed = after['rootFreeBytes'] >= 15 * 1024**3 and after['dataFreeBytes'] >= 20 * 1024**3
+    print(json.dumps({'after': after, 'cacheAtimeUsable': cache_atime,
+                      'resumeAllowed': resume_allowed}), flush=True)
+    need(not delete or resume_allowed, '磁碟仍低於根碟 15 GiB／資料碟 20 GiB；保持 runner 停止，不恢復接單')
 
 
 def plan(action, repo):

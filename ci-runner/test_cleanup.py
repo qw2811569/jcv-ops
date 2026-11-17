@@ -90,6 +90,29 @@ class CleanupTests(unittest.TestCase):
         cleanup.scan(path,self.root.stat().st_dev)
         self.assertEqual(path.stat().st_atime,old)
 
+    def test_home_cache_mount_roots_are_retained_and_only_contents_removed(self):
+        roots=[]
+        for cache in ('home/.npm','home/.cache/pip','home/.cache/ms-playwright'):
+            self.file(cache+'/content/data')
+            roots.append(self.root/cache)
+        original=cleanup.shutil.rmtree
+        def mounted_rmtree(path,*args,**kwargs):
+            if path in roots:
+                raise OSError('EBUSY: mount point')
+            return original(path,*args,**kwargs)
+        with patch.object(cleanup.shutil,'rmtree',side_effect=mounted_rmtree) as remove:
+            remove.avoids_symlink_attacks=True
+            records=cleanup.clean(self.root,'jcv-ops',14,True,True,now=time.time()+30*86400)
+        self.assertTrue(all(p.is_dir() and not list(p.iterdir()) for p in roots))
+        self.assertTrue(all(r['action']=='delete-contents' for r in records))
+
+    def test_delete_error_is_reported_as_possibly_partial_not_kept(self):
+        self.file('_work/_temp/job/data')
+        with patch.object(cleanup.shutil,'rmtree',side_effect=OSError('fixture failure')) as remove:
+            remove.avoids_symlink_attacks=True
+            records=cleanup.clean(self.root,'jcv-ops',14,True,True)
+        self.assertEqual(records[0]['action'],'delete-failed-may-be-partial')
+
 
 if __name__=='__main__':
     unittest.main(verbosity=2)
