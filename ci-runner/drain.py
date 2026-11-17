@@ -10,7 +10,7 @@ import sys
 import time
 import manage
 from idle import collect
-from receipt import api
+from receipt import api, pages
 
 DEFAULT_LABELS = {'self-hosted', 'linux', 'x64'}
 
@@ -125,8 +125,24 @@ def wait_idle(path, timeout=7200, quiet_seconds=30):
     raise RuntimeError('drain 等待逾時；不取消 job、不停止服務，保留原 labels 收據')
 
 
-def restore(path, apply):
-    for saved in read_state(path)['runners']:
+def restore(path, apply, removed=()):
+    entries = read_state(path)['runners']
+    by_instance = {r['name'].removeprefix('jcv-code-dev-ci-'): r for r in entries}
+    manage.need(set(removed) <= set(by_instance), '移除目標不在原收據；不猜 runner 身份')
+    # 排除只能用於遠端已確認消失的舊 ID；同名新實例必須已帶回原 labels。
+    for instance in removed:
+        saved = by_instance[instance]
+        live = pages(f'repos/{manage.OWNER}/{saved["repo"]}/actions/runners', 'runners')
+        manage.need(not any(r['id'] == saved['id'] for r in live), '舊 runner ID 仍存在；不能排除還原')
+        replacement = [r for r in live if r['name'] == saved['name']]
+        manage.need(not replacement or (len(replacement) == 1 and
+                    label_names(replacement[0]) == label_names(saved)),
+                    '同名新實例未帶回原 labels；先完成新實例驗收')
+    for saved in entries:
+        instance = saved['name'].removeprefix('jcv-code-dev-ci-')
+        if instance in removed:
+            print(json.dumps({'confirmedRemovedId': saved['id'], 'instance': instance}))
+            continue
         runner = current(saved)
         manage.need(label_names(runner) in (DEFAULT_LABELS, label_names(saved)),
                     '恢復前 labels 漂移；不覆蓋')
@@ -144,15 +160,20 @@ def main():
     parser.add_argument('--state', type=Path, required=True)
     parser.add_argument('--apply', action='store_true')
     parser.add_argument('--timeout', type=int, default=7200)
+    parser.add_argument('--removed-instance', choices=manage.INSTANCES, action='append', default=[],
+                        help='只供 restore：舊 ID 已解除的實例；先由 API 核實才略過，保留原收據')
     args = parser.parse_args()
     manage.need(30 <= args.timeout <= 14400, 'timeout 需為 30..14400 秒')
+    manage.need(not args.removed_instance or args.action == 'restore', '--removed-instance 只能搭配 restore')
     if args.apply or args.action == 'wait':
         # gh 使用外層本人登入，不 sudo；主機／project／資料碟仍沿管理工具的 gate。
         manage.host_gate(require_root=False)
     if args.action == 'wait':
         wait_idle(args.state, args.timeout)
+    elif args.action == 'restore':
+        restore(args.state, args.apply, args.removed_instance)
     else:
-        {'pause': pause, 'restore': restore}[args.action](args.state, args.apply)
+        pause(args.state, args.apply)
 
 
 if __name__ == '__main__':

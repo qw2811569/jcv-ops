@@ -34,6 +34,8 @@ CLI 的位置參數是實例 ID。第二個 P1 用 `portfolio-dashboard-2`：目
 
 ```bash
 cd /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-22-ci-p1-tmpdir
+set -euo pipefail
+set +x
 git status --short
 git rev-parse HEAD
 python3 /home/chenkuichen/.config/jcv-development/shared-context.py check
@@ -133,7 +135,7 @@ systemctl cat jcv-code-dev-ci@portfolio-dashboard.service
 
 本票提供手動固定命令，沒有啟用 timer。後續每次維護先重驗上述路由前提，再 pause／wait；全部排空後才停止**已安裝的全部六服務**，再讀新的 idle 快照送進清理。這樣 listener 不會在查 busy 與 stop 之間接新 job。清理不會替操作者停止忙碌服務，也不刪共用 `/tmp`；停止服務時 systemd 已清私有 `/tmp`。停服務前後的根碟數字要各留一次，才能量出這部分。
 
-- 預設資料碟可用低於 20 GiB **或**根碟低於 15 GiB 才掃描。兩者都足夠就明報 skipped，不假裝已刪除。`--min-free-gib` 可按外層當次預算調整資料碟門檻（1..100 GiB）；根碟門檻固定 15 GiB。
+- 預設資料碟可用低於 20 GiB **或**根碟低於 15 GiB 才掃描。兩者都足夠就明報 skipped，不假裝已刪除。`--min-free-gib` 可按外層當次預算調高資料碟門檻（20..100 GiB），不能降到安全值以下；根碟門檻固定 15 GiB。
 - 立即可清的範圍只有 `_work/_temp/*` 與該 repo 的 `_work/<repo>`，包含已結束 job 的 checkout、node_modules 和 build。下一次 job 重新 checkout／安裝；不清整個 `_work`，不清未知工作目錄。
 - `_work/_tool/<tool>/<version>`、`_work/_actions/<owner>/<repo>` 及 HOME 下 `.npm`、`.cache/pip`、`.cache/ms-playwright`，只有整個候選樹的所有項目距最後存取／修改／metadata 變更都超過 14 天才可清。`--days` 只接受 7..365。這很保守：某檔案最近用過，就保留整組；不靠建立時間猜「未使用」。noatime／nodiratime 或無可靠 atime 設定時保留全部 cache。O_NOATIME 讀目錄避免 dry-run 自己延後期限；不讀檔案內容。
 - 實際刪除程式用 `User=ghrunner`、共同 slice、Nice、唯讀系統及固定可寫範圍。HOME cache 根是掛載點，所以保留根目錄，只刪到期內容，回報 delete-contents。候選根目錄／parent symlink、跨磁碟或不可讀項目保留；checkout 內的 symlink 只解除連結，不追到目標。任何樹含 `.credentials*`、`.runner` 或 `_control` 就保留整棵。實例根目錄、憑證、註冊備份、控制區與根保護工具都不在清理範圍。
@@ -142,6 +144,7 @@ systemctl cat jcv-code-dev-ci@portfolio-dashboard.service
 
 ```bash
 df -B1 / /mnt/data > .tmp/ops22-proof/native/disk-before-stop.txt
+set -euo pipefail
 python3 -B ci-runner/drain.py pause --state .tmp/ops22-proof/native/cleanup-labels.json --apply
 python3 -B ci-runner/drain.py wait --state .tmp/ops22-proof/native/cleanup-labels.json --timeout 7200
 sudo -n systemctl stop jcv-code-dev-ci@portfolio-dashboard.service jcv-code-dev-ci@portfolio-dashboard-2.service jcv-code-dev-ci@jcv-ops.service jcv-code-dev-ci@jcv-self-media.service jcv-code-dev-ci@jcv-courses.service jcv-code-dev-ci@jcv-podcast.service
@@ -156,7 +159,7 @@ python3 -B ci-runner/drain.py restore --state .tmp/ops22-proof/native/cleanup-la
 sudo -n systemctl start jcv-code-dev-ci@portfolio-dashboard.service jcv-code-dev-ci@portfolio-dashboard-2.service jcv-code-dev-ci@jcv-ops.service jcv-code-dev-ci@jcv-self-media.service jcv-code-dev-ci@jcv-courses.service jcv-code-dev-ci@jcv-podcast.service
 ```
 
-若當次兩碟都高於門檻，預設真跑只會 skipped。驗收需要真刪除時，外層可依 live 資料碟可用量選較高的 `--min-free-gib`，dry-run 和真清理用同一值，並把理由與值放進收據；不要降低 cache 天數或造測試垃圾充數。清後根碟仍低於 15 GiB 或資料碟低於 20 GiB，會回 resumeAllowed=false 並非零退出，**保持服務停止，不恢復 labels／接單**。這個安全值不因為為了驗收調高觸發門檻而改變。skipped 表示兩碟本來就足夠，仍應在重新接單前讀回 df。清理無法還原可重建的 checkout／cache，刪除前要看 dry-run；來源與憑證保留。掃描時的保留報 keep-unsafe-or-unreadable，刪除中途出錯則報 delete-failed-may-be-partial，不能把部分刪除說成完整保留或全清成功。
+若當次兩碟都高於門檻，預設真跑只會 skipped。驗收需要真刪除時，外層可依 live 資料碟可用量選較高的 `--min-free-gib`，dry-run 和真清理用同一值，並把理由與值放進收據；不要降低 cache 天數或造測試垃圾充數。清後根碟仍低於 15 GiB 或資料碟低於 20 GiB，會回 resumeAllowed=false 並非零退出，**保持服務停止，不恢復 labels／接單**。這個安全值不因為為了驗收調高觸發門檻而改變。skipped 表示兩碟本來就足夠，仍應在重新接單前讀回 df。清理無法還原可重建的 checkout／cache，刪除前要看 dry-run；來源與憑證保留。掃描時的保留報 keep-unsafe-or-unreadable，刪除中途出錯則報 delete-failed-may-be-partial；子程序非零、管理工具保留這份 JSON，並回 cleanupFailed=true／resumeAllowed=false 後非零退出，即使磁碟已回到安全值也不恢復接單。
 
 ### OPS-22 原生驗收
 
@@ -344,7 +347,15 @@ done
 
 ## 回退與實際演練
 
-OPS-21 曾要求在單一實例真移除、重新註冊及重跑綠燈。OPS-22 的 remove 也必須先沿本票 drain 流程停止接單、等排空，再由外層停該服務；不能只憑一次 busy=false 就呼叫 stop。`remove` 現在先拒絕仍活動的服務，只停用已停止的服務，再核空 cgroup，用受保護的官方程式及初次註冊備份執行 `config.sh remove`，同樣以 ghrunner、共同 slice 和服務隔離執行；token 只經 stdin。此步**保留原本實例和管理狀態**，因為 config exit 0 與本機設定消失都不代表 GitHub 已解除。外層核對 runner ID 及名稱均消失後，才執行 `purge`，也就是真正清掉本機檔案；沒有明示確認時 purge 會拒絕。remove token 與 registration token 是不同 API。以下歷史例子執行前必須已 drain 並停止該服務；恢復原 labels 時，已刪除的 runner 不再用舊 ID 恢復，新註冊實例沿安裝入口取得原標籤。
+OPS-21 曾要求在單一實例真移除、重新註冊及重跑綠燈。OPS-22 的 remove 也必須先沿本票 drain 流程停止接單、等排空，再由外層停該服務；不能只憑一次 busy=false 就呼叫 stop。`remove` 現在先拒絕仍活動的服務，只停用已停止的服務，再核空 cgroup，用受保護的官方程式及初次註冊備份執行 `config.sh remove`，同樣以 ghrunner、共同 slice 和服務隔離執行；token 只經 stdin。此步**保留原本實例和管理狀態**，因為 config exit 0 與本機設定消失都不代表 GitHub 已解除。外層核對 runner ID 及名稱均消失後，才執行 `purge`，也就是真正清掉本機檔案；沒有明示確認時 purge 會拒絕。remove token 與 registration token 是不同 API。以下歷史例子執行前必須已 drain 並停止該服務。
+
+單一實例移除後，恢復其他實例必須明示 `--removed-instance`，不編輯原收據、不因舊 ID 的 404 留下其他庫停止接單。工具先用完整 API 清單確認舊 ID 已消失；若同名新實例已重新註冊，還要讀回其 labels 已是原清單，才略過舊 ID、恢復其餘所有實例。舊 ID 仍存在或新 labels 不符就拒絕，不能拿這個選項略過仍存在的實例。以下是移除 OPS 的例子；移除第二個 P1 時換成 portfolio-dashboard-2。新註冊實例沿 install 入口取得原標籤，不寫回舊 ID。
+
+```bash
+python3 -B ci-runner/drain.py restore --state .tmp/ops22-proof/native/cleanup-labels.json --removed-instance jcv-ops
+python3 -B ci-runner/drain.py restore --state .tmp/ops22-proof/native/cleanup-labels.json --removed-instance jcv-ops --apply
+python3 -B ci-runner/idle.py
+```
 
 OPS-21 臨時設定的歷史：外層因 Unix socket 路徑超長，另裝 root 0644 的 `/etc/systemd/system/jcv-code-dev-ci@portfolio-dashboard.service.d/ops21-tmpdir.conf`，設定 `Environment=TMPDIR=/tmp`。OPS-22 已把這個設定收進正式 service，既有 drop-in 的核對與移除改走前面的固定升級入口，不再長期保留工具外的 TMPDIR 設定。
 

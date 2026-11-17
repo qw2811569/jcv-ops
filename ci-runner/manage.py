@@ -635,7 +635,7 @@ def cleanup(days, min_free_gib, delete):
     instances = quiescent()
     before = {'rootFreeBytes': shutil.disk_usage('/').free,
               'dataFreeBytes': shutil.disk_usage('/mnt/data').free}
-    need(7 <= days <= 365 and 1 <= min_free_gib <= 100, '清理門檻超出範圍')
+    need(7 <= days <= 365 and 20 <= min_free_gib <= 100, '清理門檻超出範圍；資料碟觸發值需為 20..100 GiB')
     print(json.dumps({'mode': 'delete' if delete else 'dry-run', 'before': before,
                       'cacheDays': days, 'dataMinFreeGiB': min_free_gib, 'rootMinFreeGiB': 15}), flush=True)
     if before['dataFreeBytes'] >= min_free_gib * 1024**3 and before['rootFreeBytes'] >= 15 * 1024**3:
@@ -645,6 +645,7 @@ def cleanup(days, min_free_gib, delete):
     cache_atime = not {'noatime', 'nodiratime'}.intersection(options) and bool({'relatime', 'strictatime'}.intersection(options))
     entry = BASE / '_cleanup-ops22.py'
     safe_write(entry, Path(__file__).with_name('cleanup.py').read_text())
+    failed = False
     for instance, _ in instances:
         root = BASE / instance
         need(root.is_dir() and not root.is_symlink(), '實例 root 漂移；不清理')
@@ -669,12 +670,20 @@ def cleanup(days, min_free_gib, delete):
             args += ['--delete']
         for candidate in INSTANCES:
             stopped(candidate)
-        print(run(args, env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8'}), flush=True)
+        try:
+            output = run(args, env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8'})
+        except subprocess.CalledProcessError as error:
+            # 只有 root 保護的 cleanup 入口輸出；保留部分刪除 JSON，不能丟掉失敗再恢復接單。
+            print((error.stdout or '').strip(), flush=True)
+            failed = True
+            break
+        print(output, flush=True)
     after = {'rootFreeBytes': shutil.disk_usage('/').free,
              'dataFreeBytes': shutil.disk_usage('/mnt/data').free}
-    resume_allowed = after['rootFreeBytes'] >= 15 * 1024**3 and after['dataFreeBytes'] >= 20 * 1024**3
+    resume_allowed = not failed and after['rootFreeBytes'] >= 15 * 1024**3 and after['dataFreeBytes'] >= 20 * 1024**3
     print(json.dumps({'after': after, 'cacheAtimeUsable': cache_atime,
-                      'resumeAllowed': resume_allowed}), flush=True)
+                      'cleanupFailed': failed, 'resumeAllowed': resume_allowed}), flush=True)
+    need(not failed, '清理失敗，可能已部分刪除；保持 runner 停止，不恢復接單')
     need(not delete or resume_allowed, '磁碟仍低於根碟 15 GiB／資料碟 20 GiB；保持 runner 停止，不恢復接單')
 
 

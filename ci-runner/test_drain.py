@@ -105,6 +105,43 @@ class DrainTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,'wrong host'):
                 drain.main()
 
+    def test_removed_instance_does_not_block_restore_of_remaining_five(self):
+        second={**self.runners[0],'id':6,'name':manage.name('portfolio-dashboard-2')}
+        self.runners.append(second)
+        self.live=json.loads(json.dumps(self.runners))
+        self.path.write_text(json.dumps({'marker':'OPS-22-drain-v1',**self.collect()}))
+        self.live=[r for r in self.live if r['repo']!='jcv-ops']
+        for runner in self.live:
+            runner['labels']=[{'name':l} for l in drain.DEFAULT_LABELS]
+        with patch.object(drain,'current',side_effect=self.current),patch.object(drain,'pages',return_value=[]), \
+                patch.object(drain,'set_custom',side_effect=self.set_custom), \
+                contextlib.redirect_stdout(io.StringIO()):
+            drain.restore(self.path,True,removed=['jcv-ops'])
+        for runner in self.live:
+            original=next(r for r in self.runners if r['id']==runner['id'])
+            self.assertEqual(drain.label_names(runner),drain.label_names(original))
+
+    def test_removed_id_requires_remote_absence_before_any_restore(self):
+        self.path.write_text(json.dumps({'marker':'OPS-22-drain-v1',**self.collect()}))
+        with patch.object(drain,'pages',return_value=self.live), \
+                patch.object(drain,'set_custom',side_effect=AssertionError):
+            with self.assertRaisesRegex(RuntimeError,'舊 runner ID 仍存在'):
+                drain.restore(self.path,True,removed=['jcv-ops'])
+
+    def test_replacement_id_must_already_have_original_labels(self):
+        self.path.write_text(json.dumps({'marker':'OPS-22-drain-v1',**self.collect()}))
+        replacement={**self.runners[1],'id':99}
+        with patch.object(drain,'pages',return_value=[replacement]), \
+                patch.object(drain,'current',side_effect=self.current), \
+                patch.object(drain,'set_custom',side_effect=self.set_custom), \
+                contextlib.redirect_stdout(io.StringIO()):
+            drain.restore(self.path,True,removed=['jcv-ops'])
+        replacement['labels']=[{'name':l} for l in drain.DEFAULT_LABELS]
+        with patch.object(drain,'pages',return_value=[replacement]), \
+                patch.object(drain,'set_custom',side_effect=AssertionError):
+            with self.assertRaisesRegex(RuntimeError,'同名新實例'):
+                drain.restore(self.path,True,removed=['jcv-ops'])
+
 
 if __name__=='__main__':
     unittest.main(verbosity=2)

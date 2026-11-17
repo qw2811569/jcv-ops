@@ -462,6 +462,36 @@ class RunnerTests(unittest.TestCase):
                 m.cleanup(14,20,True)
         self.assertIn('"resumeAllowed": false',output.getvalue())
 
+    def test_trigger_cannot_be_lower_than_fixed_data_capacity_floor(self):
+        with patch.object(m,'quiescent',return_value=[('jcv-ops',{})]), \
+                patch.object(m.shutil,'disk_usage',return_value=types.SimpleNamespace(free=15*1024**3)), \
+                patch.object(m,'run',side_effect=AssertionError):
+            with self.assertRaisesRegex(RuntimeError,'20..100'):
+                m.cleanup(14,10,True)
+
+    def test_partial_cleanup_failure_blocks_resume_even_when_disk_recovers(self):
+        (self.base / 'jcv-ops').mkdir()
+        data_calls=[0]
+        def usage(path):
+            if str(path)=='/':
+                return types.SimpleNamespace(free=30*1024**3)
+            data_calls[0]+=1
+            return types.SimpleNamespace(free=(19 if data_calls[0]==1 else 25)*1024**3)
+        report=json.dumps({'items':[{'action':'delete-failed-may-be-partial'}]})
+        def run(args,**kwargs):
+            if args[0]=='findmnt':
+                return 'rw,relatime'
+            raise subprocess.CalledProcessError(1,args,output=report)
+        with patch.object(m,'quiescent',return_value=[('jcv-ops',{})]), \
+                patch.object(m.shutil,'disk_usage',side_effect=usage),patch.object(m,'run',side_effect=run), \
+                patch.object(m,'safe_write'),patch.object(m,'stopped'), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            with self.assertRaisesRegex(RuntimeError,'清理失敗'):
+                m.cleanup(14,20,True)
+        self.assertIn(report,output.getvalue())
+        self.assertIn('"cleanupFailed": true',output.getvalue())
+        self.assertIn('"resumeAllowed": false',output.getvalue())
+
     def test_cleanup_requires_all_stopped_before_running_cleaner(self):
         with patch.object(m,'owned'),patch.object(m,'account'), \
                 patch.object(m,'installed',return_value=[('jcv-ops',{})]),patch.object(m,'idle_gate'), \

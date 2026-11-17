@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shutil
 import stat
+import sys
 import time
 
 PROTECTED = {'_control', '.runner'}
@@ -126,5 +127,7 @@ if __name__ == '__main__':
     args = parser.parse_args()
     if os.geteuid() == 0:
         parser.error('清理程式不得用 root 執行')
-    print(json.dumps({'instance': args.root.name,
-                      'items': clean(args.root, args.repo, args.days, args.cache_atime, args.delete)}))
+    records = clean(args.root, args.repo, args.days, args.cache_atime, args.delete)
+    print(json.dumps({'instance': args.root.name, 'items': records}))
+    if any(item['action'] == 'delete-failed-may-be-partial' for item in records):
+        sys.exit(1)

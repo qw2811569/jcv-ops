@@ -2,6 +2,10 @@
 """真實暫存樹的正負清理測試；不操作現役資料。"""
 from pathlib import Path
 import os
+import contextlib
+import io
+import json
+import runpy
 import tempfile
 import time
 import unittest
@@ -112,6 +116,18 @@ class CleanupTests(unittest.TestCase):
             remove.avoids_symlink_attacks=True
             records=cleanup.clean(self.root,'jcv-ops',14,True,True)
         self.assertEqual(records[0]['action'],'delete-failed-may-be-partial')
+
+    def test_cli_propagates_partial_delete_failure_with_json(self):
+        self.file('_work/_temp/job/data')
+        with patch.object(cleanup.shutil,'rmtree',side_effect=OSError('fixture failure')) as remove, \
+                patch.object(cleanup.os,'geteuid',return_value=999), \
+                patch('sys.argv',['cleanup.py',str(self.root),'jcv-ops','--days','14','--delete']), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            remove.avoids_symlink_attacks=True
+            with self.assertRaises(SystemExit) as result:
+                runpy.run_path(str(Path(cleanup.__file__)),run_name='__main__')
+        self.assertEqual(result.exception.code,1)
+        self.assertEqual(json.loads(output.getvalue())['items'][0]['action'],'delete-failed-may-be-partial')
 
 
 if __name__=='__main__':
