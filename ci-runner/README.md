@@ -150,6 +150,41 @@ python3 -B ci-runner/receipt.py jcv-ops <RUN_ID> --expect-sha <SHA> > .tmp/ops21
 
 建議 12/1 不自動切回 hosted；先確認免費額度確實重置與開發負載，再由各 repo 決定是否設 true，避免立刻耗完同一帳號的共用分鐘。
 
+## 本次 BOM 失敗與半完成狀態恢復
+
+Assistant 外層本次回報：prepare、家目錄／憑證路徑拒讀、sudo 拒絕及共同 slice 設定已通過；P3／P4／OPS 註冊後安裝失敗，三個遠端 runner offline，本機沒有實例 service，備份沒有 complete、state 沒有 runnerId。根因是官方 `.runner` 帶 UTF-8 BOM，舊版 `json.loads(read_text())` 拒絕。現在統一以 `utf-8-sig` 解碼 JSON；原始設定與憑證 bytes 不改，BOM 也不放寬名稱、正整數 ID 或完成旗標的驗證。這些是外層回報的原生結果，原始 command log 與當次執行 SHA 仍須由外層補存，不能當成三庫 CI 已跑綠。
+
+選擇完整解除後重裝，**不手補 complete／runnerId，也不新增跳過驗證的 resume**。因為這三個實例尚未建立服務、沒有執行 job，解除已核對的 offline runner 並重裝可重新走完整註冊驗證，避免把半套備份直接宣告完成。原失敗 log、公開 runner metadata 與 exit code 先留存；不要封存 `.credentials*` 或整個 registered 目錄。這次清半套不是正常 `config.sh remove` 的回退演練，健康實例之後仍須另做一次真移除／重建。
+
+以下只由 Assistant 外層在修正版本審查通過後執行，只涵蓋 P3／P4／OPS。要求 service 檔不存在、ActiveState=inactive、ControlGroup 空、同名遠端僅一個且 offline／busy=false；任一步不符就停，不取消未知 job。所有 ID 都來自當次 API，不從未完成 state 猜測；它們是公開操作 metadata，不是 token。`set -euo pipefail` 在同一控制 shell 生效。
+
+```bash
+set -euo pipefail
+mkdir -p .tmp/ops21-proof/native
+for ops21_repo in jcv-podcast jcv-courses jcv-ops; do
+  ops21_unit="jcv-code-dev-ci@${ops21_repo}.service"
+  test ! -e "/etc/systemd/system/$ops21_unit"
+  test ! -L "/etc/systemd/system/$ops21_unit"
+  ops21_active=$(systemctl show "$ops21_unit" -p ActiveState --value)
+  test "$ops21_active" = inactive
+  ops21_cgroup=$(systemctl show "$ops21_unit" -p ControlGroup --value)
+  test -z "$ops21_cgroup"
+  ops21_runner_id=$(gh api --paginate --slurp "repos/qw2811569/$ops21_repo/actions/runners" --jq "[.[].runners[] | select(.name == \"jcv-code-dev-ci-$ops21_repo\")] | if length == 1 and .[0].busy == false and .[0].status == \"offline\" then .[0].id else error(\"expected one offline idle OPS-21 runner\") end")
+  [[ "$ops21_runner_id" =~ ^[1-9][0-9]*$ ]]
+  gh api "repos/qw2811569/$ops21_repo/actions/runners/$ops21_runner_id" --jq "if .id == $ops21_runner_id and .name == \"jcv-code-dev-ci-$ops21_repo\" and .status == \"offline\" and .busy == false then {id,name,status,busy,labels:[.labels[].name]} else error(\"runner identity or state changed\") end" > ".tmp/ops21-proof/native/half-$ops21_repo-before.json"
+  gh api -X DELETE "repos/qw2811569/$ops21_repo/actions/runners/$ops21_runner_id"
+  ops21_remaining=$(gh api --paginate --slurp "repos/qw2811569/$ops21_repo/actions/runners" --jq "[.[].runners[] | select(.id == $ops21_runner_id or .name == \"jcv-code-dev-ci-$ops21_repo\")] | length")
+  test "$ops21_remaining" = 0
+  printf 'repo=%s removedId=%s remaining=%s\n' "$ops21_repo" "$ops21_runner_id" "$ops21_remaining" >> .tmp/ops21-proof/native/half-recovery.txt
+  sudo -n python3 -I ci-runner/manage.py purge "$ops21_repo" --apply --github-empty-confirmed
+  test ! -e "/mnt/data/gh-runner/$ops21_repo"
+  test ! -e "/mnt/data/gh-runner/_control/$ops21_repo.json"
+  test ! -e "/mnt/data/gh-runner/_control/registered/$ops21_repo"
+done
+```
+
+三庫都確認消失並清理後，以原安裝段落的三條 registration-token → install 命令重新註冊，token 仍只經 stdin。再跑 `inspect --apply`、`tools --apply`，保存新 runnerId 與服務 active 的讀回。開始負載採樣後，才依前節固定 SHA dispatch，收三庫 job URL 與 elapsed；P4 的 imap-tests、P3 的 app-python313 都不可 skipped。Node／npm／Python3.13 本次原生 tools 回報 MISSING，須以 setup-node／setup-python 及實際 job 證明補齊，不借本人家目錄。P1／RS 未完成的部分維持原 handoff，不混入這次三庫清理。
+
 ## 回退與實際演練
 
 本票要在單一實例真跑一次，建議 OPS 完成綠燈且無工作時移除，再重新註冊並重跑綠燈。先用 GitHub API 看 `busy=false`；如果忙就等 job 完成，不取消別人的 job。`remove` 會停服務、檢查 cgroup 沒剩程序，再用受保護的官方程式及初次註冊備份執行 `config.sh remove`，同樣以 ghrunner、共同 slice 和服務隔離執行；token 只經 stdin。此步**保留原本實例和管理狀態**，因為 config exit 0 與本機設定消失都不代表 GitHub 已解除。外層核對 runner ID 及名稱均消失後，才執行 `purge`，也就是真正清掉本機檔案；沒有明示確認時 purge 會拒絕。remove token 與 registration token 是不同 API。

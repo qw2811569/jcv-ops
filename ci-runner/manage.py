@@ -46,6 +46,14 @@ def need(ok, message):
         raise RuntimeError(message)
 
 
+def read_json(path):
+    # Runner 的 .runner 可能帶 UTF-8 BOM；解碼時接受它，保存的原始 bytes 不改。
+    value = path.read_text(encoding='utf-8-sig')
+    result = json.loads(value)
+    need(isinstance(result, dict), 'JSON 設定必須是 object；保留資料，不補完成旗標')
+    return result
+
+
 def run(argv, **kwargs):
     return subprocess.run(list(map(str, argv)), check=True, text=True,
                           capture_output=True, **kwargs).stdout.strip()
@@ -278,8 +286,8 @@ def save_registration(repo):
         copy = target / filename
         copy.write_bytes(path.read_bytes())
         copy.chmod(0o600)
-    registration = json.loads((target / '.runner').read_text())
-    need(registration.get('agentName') == name(repo) and isinstance(registration.get('agentId'), int)
+    registration = read_json(target / '.runner')
+    need(registration.get('agentName') == name(repo) and type(registration.get('agentId')) is int
          and registration['agentId'] > 0, '註冊 runner 身份不符')
     safe_write(target / 'complete', MARKER + '\n')
     state = CONTROL / (repo + '.json')
@@ -365,7 +373,7 @@ def remove(repo):
     account()
     root = BASE / repo
     state = CONTROL / (repo + '.json')
-    need(state.exists() and json.loads(state.read_text()).get('marker') == MARKER,
+    need(state.exists() and read_json(state).get('marker') == MARKER,
          '沒有本票實例 ownership；拒絕移除')
     need(root.is_dir() and not root.is_symlink(), '實例路徑不符')
     service = UNITS / unit(repo)
@@ -405,7 +413,7 @@ def purge(repo, confirmed):
     account()
     need(confirmed, '外層先查 GitHub runner ID 與名稱均消失，再加 --github-empty-confirmed；不刪原件')
     state = CONTROL / (repo + '.json')
-    need(state.exists() and json.loads(state.read_text()).get('marker') == MARKER, '無本票實例狀態')
+    need(state.exists() and read_json(state).get('marker') == MARKER, '無本票實例狀態')
     root = BASE / repo
     need(root.is_dir() and not root.is_symlink(), '實例路徑不符')
     stopped(repo)
@@ -476,7 +484,7 @@ print('credential_paths_read=DENIED')
                '-p', 'CPUUsageNSec', '-p', 'MemoryCurrent', '-p', 'TasksCurrent']))
     for repo in REPOS:
         if (CONTROL / (repo + '.json')).exists():
-            state = json.loads((CONTROL / (repo + '.json')).read_text())
+            state = read_json(CONTROL / (repo + '.json'))
             print('runner_identity=' + json.dumps({key: state.get(key) for key in ('name', 'runnerId', 'version')}))
             print(name(repo) + ' ' + run(['systemctl', 'show', unit(repo), '-p', 'ActiveState',
                                          '-p', 'User', '-p', 'Nice', '-p', 'Slice', '-p', 'ControlGroup']))

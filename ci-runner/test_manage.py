@@ -193,6 +193,81 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(json.loads((self.control / (repo + '.json')).read_text())['runnerId'], 7)
         compile(m.CONFIG_ENTRY, '<trusted config entry>', 'exec')
 
+    def test_bom_registration_snapshot_preserves_bytes_and_completes(self):
+        repo = 'jcv-ops'
+        root = self.base / repo
+        root.mkdir()
+        payload = b'\xef\xbb\xbf' + json.dumps({'agentId': 7, 'agentName': m.name(repo)}).encode()
+        (root / '.runner').write_bytes(payload)
+        (root / '.credentials').write_text('SYNTHETIC NOT A CREDENTIAL')
+        m.save_registration(repo)
+        backup = self.control / 'registered' / repo
+        self.assertEqual((backup / '.runner').read_bytes(), payload)
+        self.assertTrue((backup / 'complete').exists())
+        self.assertEqual(m.read_json(self.control / (repo + '.json'))['runnerId'], 7)
+
+    def test_bom_invalid_identity_does_not_complete_or_replace_state(self):
+        invalid = [{'agentId': 7, 'agentName': 'another-runner'},
+                   *[{'agentId': value, 'agentName': m.name('jcv-ops')}
+                     for value in (None, 0, -1, '7', True)]]
+        for i, registration in enumerate(invalid):
+            with self.subTest(registration=registration):
+                base = self.root / ('invalid-' + str(i))
+                control = base / '_control'
+                control.mkdir(parents=True)
+                root = base / 'jcv-ops'
+                root.mkdir()
+                (root / '.runner').write_text(json.dumps(registration), encoding='utf-8-sig')
+                (root / '.credentials').write_text('SYNTHETIC NOT A CREDENTIAL')
+                state = control / 'jcv-ops.json'
+                state.write_text(json.dumps({'marker': m.MARKER}))
+                before = state.read_bytes()
+                with patch.object(m, 'BASE', base), patch.object(m, 'CONTROL', control):
+                    with self.assertRaisesRegex(RuntimeError, '身份不符'):
+                        m.save_registration('jcv-ops')
+                self.assertFalse((control / 'registered/jcv-ops/complete').exists())
+                self.assertEqual(state.read_bytes(), before)
+
+    def test_bom_malformed_or_nonobject_json_still_rejected(self):
+        target = self.root / 'bad-runner'
+        for payload in (b'\xef\xbb\xbf{invalid', b'\xef\xbb\xbf\xff', b'\xef\xbb\xbf[]'):
+            with self.subTest(payload=payload):
+                target.write_bytes(payload)
+                with self.assertRaises((ValueError, RuntimeError)):
+                    m.read_json(target)
+
+    def test_bom_state_supports_remove_and_purge_without_skipping_confirmation(self):
+        repo, root = self.instance()
+        state = self.control / (repo + '.json')
+        state.write_text(json.dumps({'marker': m.MARKER, 'runnerId': 7}), encoding='utf-8-sig')
+        def unregister(repo, removal, argv, token):
+            (removal / '.runner').unlink()
+        with patch.object(m, 'owned'), patch.object(m, 'account', return_value=self.record), \
+                patch.object(m, 'safe_write'), patch.object(m, 'run'), patch.object(m, 'stopped'), \
+                patch.object(m.os, 'chown'), patch.object(m, 'read_token', return_value='SYNTHETIC'), \
+                patch.object(m, 'as_config', side_effect=unregister), contextlib.redirect_stdout(io.StringIO()):
+            m.remove(repo)
+            self.assertTrue(root.exists())
+            with self.assertRaisesRegex(RuntimeError, 'GitHub'):
+                m.purge(repo, False)
+            self.assertTrue(state.exists())
+            m.purge(repo, True)
+        self.assertFalse(root.exists())
+        self.assertFalse(state.exists())
+
+    def test_bom_state_identity_is_readable_by_inspect(self):
+        (self.control / 'jcv-ops.json').write_text(
+            json.dumps({'name': m.name('jcv-ops'), 'runnerId': 7, 'version': m.VERSION}),
+            encoding='utf-8-sig')
+        with patch.object(m, 'owned'), patch.object(m, 'account', return_value=self.record), \
+                patch.object(m, 'run', return_value='SYNTHETIC probe output'), \
+                patch.object(m.subprocess, 'run', return_value=types.SimpleNamespace(returncode=1)), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            m.inspect()
+        identity = next(line.removeprefix('runner_identity=') for line in output.getvalue().splitlines()
+                        if line.startswith('runner_identity='))
+        self.assertEqual(json.loads(identity)['runnerId'], 7)
+
     def test_remove_keeps_original_until_remote_confirmation(self):
         repo, root = self.instance()
         events = []
