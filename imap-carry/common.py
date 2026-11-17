@@ -20,7 +20,7 @@ MANIFEST = '9c11f4812ead35d90a5835af96ec9fb3a0c5cf2572fee087a5fcbd8bef708d8b'
 SOURCE_COMMIT = '22c282119efe35981dafadc407ddc4b42430f659'
 CALENDAR_SHA = '02d74876b8c3eb28fecb410b26e571c6707266e7e270ed11917323b5e6e76277'
 DECIDED_AT = '2026-11-17T03:12:37+08:00'
-BINDINGS = {'implementationSha256': 'c1596a7ecbab90ce17e6ac8ae82ae8d8b6eb223e6148a9cfd31b4d2da38c9f04',
+BINDINGS = {'implementationSha256': 'c7c194e712be5064bf7dc94eb8babcce4165d7e92ee822fe0e60ed4af72beaae',
             'proposalSha256': 'bb2177828c688bb9cc9b2a941121201f92e60b1fe86f56c21b3753f921b0f165'}
 DOMAIN = 'lecture/新手投資講座/industry-map/'
 DEADLINE = None

@@ -50,14 +50,14 @@ python3 -B /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-23-jc
 
 ## U2～U4 目前固定入口
 
-本節是待審的執行卡，不是部署收據。當前控制 manifest SHA：`3782be5cf636b38b1e51381395caa02c0a6d55d116a5bfd497458baa80e94d54`，七份來源精確綁定，任一來源變動即拒絕。新的來源清單包含 U1 入口，所以不要重用上節歷史 manifest。檢查／review 未完成前不啟動正式變更。
+本節是待審的執行卡，不是部署收據。當前控制 manifest SHA：`5f2580cc20084198de4eb13bd076fab90c360c7775dcbba6da8bc5616edc1388`，七份來源精確綁定，任一來源變動即拒絕。新的來源清單包含 U1 入口，所以不要重用上節歷史 manifest。檢查／review 未完成前不啟動正式變更。
 
 所有命令 cwd 都是本工作樹。每條遠端命令會先跑開發端 shared-context check，核 revision 139 與指定 state SHA，再以固定 SSH 參數核正式 metadata。變更只允許 11/18 09:14～15:00、每小時 :14–:26／:44–:56 啟動；另避開 publisher 前後 10 分鐘，現場全部 timer 至少留 6 分鐘（操作 3 分＋保留 3 分），native 總執行上限 3 分鐘。它只鎖既有 deployment/run inode，五個 service 必須閒置且無 job／auto-restart，timer、InvocationID 或控制檔變動就停；不建立／刪除 lock 或 `.writer`。
 
 1. **備份**：只新增 root 私有 `/opt/jcv-imap/backups/ops23-*`，保存完整 07ae 程式、accepted tar、root 控制檔與 SHA，政策須不存在。完整逐檔核驗後才寫 `backup.json`，沒有完整收據不能往下。
 
 ```sh
-python3 -B /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-23-jc-62/imap-carry/outer-operate.py backup --control-manifest /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-23-jc-62/.tmp/ops23-control-3782be5cf636b38b1e51381395caa02c0a6d55d116a5bfd497458baa80e94d54.json --expected-control-sha 3782be5cf636b38b1e51381395caa02c0a6d55d116a5bfd497458baa80e94d54
+python3 -B /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-23-jc-62/imap-carry/outer-operate.py backup --control-manifest /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-23-jc-62/.tmp/ops23-control-5f2580cc20084198de4eb13bd076fab90c360c7775dcbba6da8bc5616edc1388.json --expected-control-sha 5f2580cc20084198de4eb13bd076fab90c360c7775dcbba6da8bc5616edc1388
 ```
 
 預期 `RESTORE_POINT_SAVED_RUNTIME_UNCHANGED`、`runtimeChanged=false`。不是 OPS-11 的舊 point；不能用 OPS-11 rollback（它會退到更舊包並撤帳本服務）。
@@ -66,7 +66,7 @@ python3 -B /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-23-jc
 
 3. **stage**：預期 `STAGED_PINNED_NOT_ACTIVATED`，current 仍 07ae。新增候選 release／accepted tar；原 root gate 只增加本票組裝工具、說明與政策提案三個精確路徑，approved 清單只追加候選 SHA。全部原控制檔／unit／非秘密設定均核原始 owner、mode、SHA；不改 wrapper、unit 或 timer。候選 1406 檔、兩個允許的 symlink、manifest、逐檔大小與 SHA、30 檔差集 SHA 均須吻合。部分失敗的 incoming／release／accepted 原件保留，不能刪掉重跑假裝初次部署。
 
-4. **activate → verify**：先核候選完整 bytes、原包及 root controls；用 point 內 `current` symlink 跑組裝 CLI `--help`，必須印用法，並讀實際 `filingPolicyBindings()`。之後只原子切 `/opt/jcv-imap/current`。activate 預期 `ACTIVATED_POLICY_NOT_INSTALLED`；verify 預期 `RELEASE_VERIFIED_POLICY_NOT_INSTALLED`。網站、呼叫計數與 timer 應不變，不啟動 service／publisher。bindings 必須是 implementation `c1596a7ecbab90ce17e6ac8ae82ae8d8b6eb223e6148a9cfd31b4d2da38c9f04`、proposal `bb2177828c688bb9cc9b2a941121201f92e60b1fe86f56c21b3753f921b0f165`。
+4. **activate → verify**：先核候選完整 bytes、原包及 root controls；用 point 內 `current` symlink 跑組裝 CLI `--help`，必須印用法，並讀實際 `filingPolicyBindings()`。之後只原子切 `/opt/jcv-imap/current`。activate 預期 `ACTIVATED_POLICY_NOT_INSTALLED`；verify 預期 `RELEASE_VERIFIED_POLICY_NOT_INSTALLED`。網站、呼叫計數與 timer 應不變，不啟動 service／publisher。bindings 必須是 implementation `c7c194e712be5064bf7dc94eb8babcce4165d7e92ee822fe0e60ed4af72beaae`、proposal `bb2177828c688bb9cc9b2a941121201f92e60b1fe86f56c21b3753f921b0f165`。
 
 5. **assemble**：只在 point 下面建立 root 私有 `assembly-<id>/`，位於資料根與 release 外；放入核 SHA 的 OPS-18 日曆，依操作卡使用原簽核時間，不填 `--observed-on`。輸出政策、原工具 receipt／summary、stdout／stderr 與 operator receipt，全數保留。只有原工具 rc=0／status PASS、兩個 accepted=true、三股 carried=true／2026Q2、期限 11/19／11/19／12/3、bindings 和日曆 SHA 一致，才回 `ASSEMBLED_PASS_NOT_INSTALLED`。`REJECTED`、非零或三股情況有變均回 rc=2，不安裝。
 
@@ -98,3 +98,13 @@ R1 reviewer 審 `88a6c6f`：無 blocker、兩項 major、無 minor；報告原�
 - 另在自查補齊新候選樹的目錄 mode 正規化，避免外層 umask 0077 把本應 0755 的新 release 建成 0700；只處理本票剛建立的封閉樹，不碰既有目錄。候選離線驗證會實際用 0077 建樹再核完整 manifest。
 
 `.tmp/ops23-host-checks.sh` 先對固定舊 SHA 與修正 HEAD 跑相同離線 repro，分存 `.tmp/ops23-regression-before.json`／`after.json`（真本機子程序與明列的合成 attempt，不是正式場次），再跑全套檢查、候選入口與全部 action dry-run。新檢查尚待 Assistant 外層執行，不把修正或測試程式已寫好當作 PASS。通過後才啟動最後一輪審查，兩輪都完成並核正式每步收據後才交 ready。
+
+## 5ead33e 外層結果與 bindings 更正
+
+Assistant 外層 `5ead33e`：舊 `88a6c6f` 同一 repro 兩項均 FAIL，新 `5ead33e` 兩項均 PASS；全套 `scripts/check.py` rc=0、`jcv-ops checks PASS`。之後候選離線驗證遇 `offline_binding_sha`，整份 host 腳本 rc=1，因此尚未放行部署、也未使用最後一輪審查。
+
+失敗原件已另存 `.tmp/ops23-host-checks-5ead33e-binding-failed.log`，SHA `4046c0a942db7b2385e4a5ac6eeb1f0992921dd0fb462ef33b57f721b3377414`。兩項 repro 亦保留帶來源 SHA 的副本，不以後續重跑覆蓋失敗證據。
+
+根因是 worker 先前用壓縮 JSON 重算固定值，未遵循候選 `lib/packet-projector.mjs::canonicalJson()` 的「鍵排序、兩格縮排、尾端一個換行」。這不是候選 tar／manifest 漂移。從同一 `code.tar` 讀 `implementation` 的 17 檔 bytes，按正本規則重算的 2361 bytes map 得 implementation `c7c194e712be5064bf7dc94eb8babcce4165d7e92ee822fe0e60ed4af72beaae`；proposal 不變。重建依據保留 `.tmp/ops23-binding-reconstruction.json`，明列它是 Python 按原始碼重建，尚待原生 API 交叉核對。
+
+更正固定值，並讓 `offline.py` 在比較前保存精確解包候選的實際 `filingPolicyBindings()` 回傳、expected、tar／manifest SHA 到獨立 `ops23-binding-api-readback-*.json`，失敗也保留實值；仍以完全相等作門檻。新 HEAD 需外層重跑 host 腳本，必須同時取得 `MATCH`、候選入口／封閉驗證 PASS 與全 action dry-run 後，才做 R2 與正式操作。

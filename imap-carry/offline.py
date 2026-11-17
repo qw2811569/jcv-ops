@@ -50,12 +50,24 @@ def main():
                                 capture_output=True, text=True, check=True, timeout=20,
                                 env={'PATH': '/usr/bin:/bin'})
         bindings = json.loads(result.stdout)
+        binding_receipt = {'status': 'MATCH' if bindings == ns['BINDINGS'] else 'MISMATCH',
+                           'source': 'actual filingPolicyBindings() from the exact extracted candidate',
+                           'sourceCommit': ns['SOURCE_COMMIT'], 'tarSha256': ns['sha'](raw),
+                           'manifestSha256': ns['MANIFEST'], 'actual': bindings, 'expected': ns['BINDINGS']}
+        receipt_parent = HERE.parent / '.tmp'
+        receipt_parent.mkdir(exist_ok=True)
+        binding_path = receipt_parent / ('ops23-binding-api-readback-' + datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ') + '.json')
+        with binding_path.open('x') as stream:
+            json.dump(binding_receipt, stream, ensure_ascii=False, indent=2)
+        print(json.dumps({'bindingReadback': str(binding_path), 'status': binding_receipt['status'],
+                          'actual': bindings, 'expected': ns['BINDINGS']}), flush=True)
         ns['require'](bindings == ns['BINDINGS'], 'offline_binding_sha')
         ns['tree'](release, ns['MANIFEST'], 1406, owner=os.geteuid())
     receipt = {'status': 'OFFLINE_CANDIDATE_PASS_NOT_DEPLOYED',
                'at': datetime.now(timezone.utc).isoformat(), 'tarSha256': ns['sha'](raw),
                'manifestSha256': ns['MANIFEST'], 'files': 1406, 'bindings': bindings,
                'extractionUmask': '0077',
+               'bindingReadbackPath': str(binding_path), 'bindingReadbackSha256': ns['sha'](binding_path.read_bytes()),
                'entrypoints': results, 'publisherExecuted': False, 'credentialsLoaded': False}
     parent = HERE.parent / '.tmp'
     parent.mkdir(exist_ok=True)
