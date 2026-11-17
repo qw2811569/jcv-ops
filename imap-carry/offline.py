@@ -21,7 +21,11 @@ def main():
     with tempfile.TemporaryDirectory(prefix='ops23-offline-') as directory:
         scratch = Path(directory)
         release = scratch / 'release'
-        ns['materialize'](raw, release, owner=os.geteuid())
+        previous_umask = os.umask(0o077)
+        try:
+            ns['materialize'](raw, release, owner=os.geteuid())
+        finally:
+            os.umask(previous_umask)
         (scratch / 'current').symlink_to(release)
         outside = scratch / 'unrelated-cwd'
         outside.mkdir()
@@ -51,6 +55,7 @@ def main():
     receipt = {'status': 'OFFLINE_CANDIDATE_PASS_NOT_DEPLOYED',
                'at': datetime.now(timezone.utc).isoformat(), 'tarSha256': ns['sha'](raw),
                'manifestSha256': ns['MANIFEST'], 'files': 1406, 'bindings': bindings,
+               'extractionUmask': '0077',
                'entrypoints': results, 'publisherExecuted': False, 'credentialsLoaded': False}
     parent = HERE.parent / '.tmp'
     parent.mkdir(exist_ok=True)

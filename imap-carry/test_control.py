@@ -34,6 +34,12 @@ class ControlTests(unittest.TestCase):
             with self.subTest(at=at), self.assertRaises(self.n['WindowWait']):
                 self.n['window'](datetime.fromisoformat(at).replace(tzinfo=ZoneInfo('Asia/Taipei')), 'stage')
 
+    def test_command_time_output_satisfies_real_timer_parser_utc_contract(self):
+        raw = self.n['command']([sys.executable, '-I', '-B', '-c',
+                                "import time;print(time.strftime('%a %Y-%m-%d %H:%M:%S %Z', time.localtime(time.time()+900)))"])
+        parsed = datetime.strptime(raw.strip(), '%a %Y-%m-%d %H:%M:%S UTC').replace(tzinfo=ZoneInfo('UTC'))
+        self.assertGreater((parsed - datetime.now(ZoneInfo('UTC'))).total_seconds(), 890)
+
     def test_rollback_still_avoids_natural_publisher(self):
         for at in ['2026-11-18T15:14', '2026-11-18T18:26', '2026-11-18T19:56', '2026-11-18T22:44']:
             with self.assertRaises(self.n['WindowWait']):
@@ -131,12 +137,34 @@ class ReadbackTests(unittest.TestCase):
             for number, (at, scheduled) in enumerate([('15:10', True), ('15:40', True), ('15:09', False)]):
                 aid = '00000000-0000-0000-0000-' + str(number).zfill(12)
                 started = '2026-11-18T' + at + ':00+08:00'
-                start = {'attemptId': aid, 'startedAt': started, 'scheduled': scheduled}
+                start = {'schema': 'imap.attempt/v1', 'state': 'started', 'attemptId': aid,
+                         'startedAt': started, 'scheduled': scheduled}
                 finish = {**start, 'schema': 'imap.attempt/v1', 'state': 'finished', 'finishedAt': started}
                 (attempts / (aid + '-start.json')).write_text(json.dumps(start))
                 (attempts / (aid + '-finish.json')).write_text(json.dumps(finish))
             result = n['first_attempt'](n['instant']('2026-11-18T09:30:00+08:00'))
-            self.assertTrue(result[1].name.startswith('00000000-0000-0000-0000-000000000000'))
+            self.assertEqual(result['start']['attemptId'], '00000000-0000-0000-0000-000000000000')
+
+    def test_first_start_without_finish_is_not_replaced_by_later_success(self):
+        n = namespace('readback.py')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            attempts = root / 'runs/attempts'
+            attempts.mkdir(parents=True)
+            n['DATA'] = root
+            for number, at in enumerate(['15:10', '15:40']):
+                aid = '00000000-0000-0000-0000-' + str(number).zfill(12)
+                start = {'schema': 'imap.attempt/v1', 'state': 'started', 'attemptId': aid,
+                         'startedAt': '2026-11-18T' + at + ':00+08:00', 'scheduled': True}
+                (attempts / (aid + '-start.json')).write_text(json.dumps(start))
+                if number == 1:
+                    finish = {**start, 'state': 'finished', 'finishedAt': start['startedAt'],
+                              'report': {'status': 'LOCAL_PUBLISHED'}}
+                    (attempts / (aid + '-finish.json')).write_text(json.dumps(finish))
+            result = n['first_attempt'](n['instant']('2026-11-18T09:30:00+08:00'))
+            self.assertEqual(result['start']['attemptId'], '00000000-0000-0000-0000-000000000000')
+            self.assertIsNone(result['finish'])
+            self.assertIsNone(result['finishRaw'])
 
 
 if __name__ == '__main__':

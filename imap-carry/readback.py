@@ -10,24 +10,33 @@ def instant(value):
 
 def first_attempt(after):
     candidates = []
-    for path in sorted((DATA / 'runs/attempts').glob('*-finish.json')):
-        require(re.fullmatch('[a-f0-9-]{36}-finish[.]json', path.name), 'attempt_filename')
+    for path in sorted((DATA / 'runs/attempts').glob('*-start.json')):
+        require(re.fullmatch('[a-f0-9-]{36}-start[.]json', path.name), 'attempt_filename')
         raw = read(path)
-        finish = json.loads(raw)
-        if instant(finish['startedAt']) < after:
+        start = json.loads(raw)
+        if instant(start['startedAt']) < after:
             continue
-        aid = path.name.removesuffix('-finish.json')
-        require(finish['attemptId'] == aid and finish['schema'] == 'imap.attempt/v1'
-                and finish['state'] == 'finished', 'finish_identity')
-        start_path = path.with_name(aid + '-start.json')
-        start_raw = read(start_path)
-        start = json.loads(start_raw)
-        require(start['attemptId'] == aid and start['startedAt'] == finish['startedAt'], 'attempt_pair')
+        aid = path.name.removesuffix('-start.json')
+        require(start['attemptId'] == aid and start['schema'] == 'imap.attempt/v1'
+                and start['state'] == 'started', 'start_identity')
         if start.get('scheduled') is not True:
             continue
-        require(instant(finish['finishedAt']) >= instant(finish['startedAt']), 'attempt_time')
-        candidates.append((instant(finish['startedAt']), path, raw, start_path, start_raw, finish, start))
-    return min(candidates, key=lambda item: item[0]) if candidates else None
+        candidates.append((instant(start['startedAt']), path, raw, start))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0])
+    require(len(candidates) == 1 or candidates[0][0] != candidates[1][0], 'first_start_ambiguous')
+    started, start_path, start_raw, start = candidates[0]
+    finish_path = start_path.with_name(start['attemptId'] + '-finish.json')
+    finish_raw = finish = None
+    if finish_path.exists() or finish_path.is_symlink():
+        finish_raw = read(finish_path)
+        finish = json.loads(finish_raw)
+        require(finish['schema'] == 'imap.attempt/v1' and finish['state'] == 'finished'
+                and finish['attemptId'] == start['attemptId'] and finish['startedAt'] == start['startedAt'], 'attempt_pair')
+        require(instant(finish['finishedAt']) >= started, 'attempt_time')
+    return {'started': started, 'startPath': start_path, 'startRaw': start_raw, 'start': start,
+            'finishPath': finish_path, 'finishRaw': finish_raw, 'finish': finish}
 
 
 def readback(point):
@@ -55,7 +64,14 @@ def readback(point):
     if attempt is None:
         return {'status': 'WAIT_NATURAL_PUBLISHER', 'mutationStarted': False, 'runtimeChanged': False,
                 'identity': identity_facts, 'installedAt': installed['at'], 'units': units()}
-    started, path, raw, start_path, start_raw, finish, start = attempt
+    started, start_path, start_raw, start = (attempt[k] for k in ['started', 'startPath', 'startRaw', 'start'])
+    path, raw, finish = (attempt[k] for k in ['finishPath', 'finishRaw', 'finish'])
+    if finish is None:
+        return {'status': 'NATURAL_ATTEMPT_INCOMPLETE', 'reasonCode': 'first_scheduled_start_has_no_finish',
+                'mutationStarted': False, 'runtimeChanged': False, 'identity': identity_facts,
+                'attemptId': start['attemptId'], 'startedAt': start['startedAt'], 'scheduled': True,
+                'startPath': str(start_path), 'startSha256': sha(start_raw), 'expectedFinishPath': str(path),
+                'laterAttemptSelected': False, 'units': unit_rows}
     report = finish['report']
     aid = finish['attemptId']
     require(report['attemptId'] == aid, 'report_attempt_id')
@@ -134,7 +150,8 @@ if __name__ == '__main__':
     try:
         value = readback(args.restore_point)
         emit(value)
-        raise SystemExit(75 if value['status'] == 'WAIT_NATURAL_PUBLISHER' else 0)
+        raise SystemExit(75 if value['status'] == 'WAIT_NATURAL_PUBLISHER'
+                         else 2 if value['status'] == 'NATURAL_ATTEMPT_INCOMPLETE' else 0)
     except Exception as error:
         emit({'status': 'READBACK_INCOMPLETE', 'reasonCode': str(error) if isinstance(error, RuntimeError)
               else type(error).__name__, 'mutationStarted': False, 'runtimeChanged': False})

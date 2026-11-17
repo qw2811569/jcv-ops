@@ -50,14 +50,14 @@ python3 -B /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-23-jc
 
 ## U2～U4 目前固定入口
 
-本節是待審的執行卡，不是部署收據。當前控制 manifest SHA：`dd242d6f46ba6c531825be392a5016449e40afb82e1ac7dece97b7c1a3cd5ac4`，七份來源精確綁定，任一來源變動即拒絕。新的來源清單包含 U1 入口，所以不要重用上節歷史 manifest。檢查／review 未完成前不啟動正式變更。
+本節是待審的執行卡，不是部署收據。當前控制 manifest SHA：`3782be5cf636b38b1e51381395caa02c0a6d55d116a5bfd497458baa80e94d54`，七份來源精確綁定，任一來源變動即拒絕。新的來源清單包含 U1 入口，所以不要重用上節歷史 manifest。檢查／review 未完成前不啟動正式變更。
 
 所有命令 cwd 都是本工作樹。每條遠端命令會先跑開發端 shared-context check，核 revision 139 與指定 state SHA，再以固定 SSH 參數核正式 metadata。變更只允許 11/18 09:14～15:00、每小時 :14–:26／:44–:56 啟動；另避開 publisher 前後 10 分鐘，現場全部 timer 至少留 6 分鐘（操作 3 分＋保留 3 分），native 總執行上限 3 分鐘。它只鎖既有 deployment/run inode，五個 service 必須閒置且無 job／auto-restart，timer、InvocationID 或控制檔變動就停；不建立／刪除 lock 或 `.writer`。
 
 1. **備份**：只新增 root 私有 `/opt/jcv-imap/backups/ops23-*`，保存完整 07ae 程式、accepted tar、root 控制檔與 SHA，政策須不存在。完整逐檔核驗後才寫 `backup.json`，沒有完整收據不能往下。
 
 ```sh
-python3 -B /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-23-jc-62/imap-carry/outer-operate.py backup --control-manifest /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-23-jc-62/.tmp/ops23-control-dd242d6f46ba6c531825be392a5016449e40afb82e1ac7dece97b7c1a3cd5ac4.json --expected-control-sha dd242d6f46ba6c531825be392a5016449e40afb82e1ac7dece97b7c1a3cd5ac4
+python3 -B /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-23-jc-62/imap-carry/outer-operate.py backup --control-manifest /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-23-jc-62/.tmp/ops23-control-3782be5cf636b38b1e51381395caa02c0a6d55d116a5bfd497458baa80e94d54.json --expected-control-sha 3782be5cf636b38b1e51381395caa02c0a6d55d116a5bfd497458baa80e94d54
 ```
 
 預期 `RESTORE_POINT_SAVED_RUNTIME_UNCHANGED`、`runtimeChanged=false`。不是 OPS-11 的舊 point；不能用 OPS-11 rollback（它會退到更舊包並撤帳本服務）。
@@ -84,7 +84,17 @@ python3 -B /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-23-jc
 
 ## 尚未證明
 
-- 新部署工具的外層全套檢查、精確候選 symlink 正負入口與 fresh-eyes 審查，等待外層。
+- 新部署工具的外層全套檢查、精確候選 symlink 正負入口與第二輪 fresh-eyes 審查，等待外層。
 - 本票新 restore point、stage／activate、政策組裝／安裝與 rollback-check，尚未執行。
 - 自然 publisher 的 PASS／full／LOCAL_PUBLISHED 與真網站畫面，尚未證明。
 - 11/19 後若 6781／2327 仍缺新季列會整版 STOP；2883 單股資格到 12/3 不保證整版更新，混期也不作新準確度帳本量測。
+
+## 第一輪審查與修正
+
+R1 reviewer 審 `88a6c6f`：無 blocker、兩項 major、無 minor；報告原件 `.tmp/ops23-review-r1.txt`，已用 Herdr reviewed 記錄在受審 commit。兩項均接受，正式操作尚未開始。
+
+- Timer 格式：common 子程序原設 `TZ=Asia/Taipei`，但 native gap parser 只收 UTC，會在共同前置失敗；改為子程序固定 `TZ=UTC`。操作窗口與政策觀察日仍使用明列的 Asia/Taipei，不受這次格式修正影響。
+- 首輪收據：原只掃 finish，會漏掉 start 後中斷的首輪；改先選最早 scheduled start，核同一 UUID 的 finish。缺 finish 回 `NATURAL_ATTEMPT_INCOMPLETE`／rc2、保留首輪 ID，不選後續成功場次；同時間多個首輪亦拒絕猜選。
+- 另在自查補齊新候選樹的目錄 mode 正規化，避免外層 umask 0077 把本應 0755 的新 release 建成 0700；只處理本票剛建立的封閉樹，不碰既有目錄。候選離線驗證會實際用 0077 建樹再核完整 manifest。
+
+`.tmp/ops23-host-checks.sh` 先對固定舊 SHA 與修正 HEAD 跑相同離線 repro，分存 `.tmp/ops23-regression-before.json`／`after.json`（真本機子程序與明列的合成 attempt，不是正式場次），再跑全套檢查、候選入口與全部 action dry-run。新檢查尚待 Assistant 外層執行，不把修正或測試程式已寫好當作 PASS。通過後才啟動最後一輪審查，兩輪都完成並核正式每步收據後才交 ready。

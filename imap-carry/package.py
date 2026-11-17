@@ -96,5 +96,10 @@ def materialize(raw, destination, *, owner=0):
         path = destination / name
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
         path.symlink_to(target)
+    # Normalize only this new, closed tree; restrictive operator umasks are valid.
+    for path in destination.rglob('*'):
+        if path.is_dir() and not path.is_symlink():
+            path.chmod(0o755)
+    destination.chmod(0o755)
     tree(destination, MANIFEST, 1406, owner=owner)
     return manifest

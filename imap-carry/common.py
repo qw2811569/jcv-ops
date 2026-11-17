@@ -52,7 +52,7 @@ def invoke(argv, timeout=20, input=None):
     check_deadline()
     remaining = timeout if DEADLINE is None else min(timeout, DEADLINE - time.monotonic())
     return subprocess.run(argv, input=input, capture_output=True, text=True, timeout=max(0.01, remaining),
-                          env={'PATH': '/opt/jcv-imap/runtime/bin:/usr/bin:/bin', 'LANG': 'C.UTF-8', 'TZ': 'Asia/Taipei'})
+                          env={'PATH': '/opt/jcv-imap/runtime/bin:/usr/bin:/bin', 'LANG': 'C.UTF-8', 'TZ': 'UTC'})
 
 
 def command(argv, timeout=20):
