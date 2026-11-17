@@ -229,7 +229,8 @@ def paths_from_units(values, policy):
     daily = command_argv(values['jcv-imap-ledger.service'].get('ExecStart', ''))
     expected_daily = shlex.split('/bin/sh -c exec node "' + IMAP + 'ledger/daily.mjs" '
                                  '--close-previous-day --root "$IMAP_DATA_ROOT" --ledger-root "$IMAP_LEDGER_ROOT"')
-    pipeline_known = (publisher == ['/opt/jcv-imap/bin/run-production.sh', 'live']
+    pipeline_known = (publisher[:2] == ['/opt/jcv-imap/bin/run-production.sh', 'live']
+                      and not any(arg in {'--root', '--ledger-root'} for arg in publisher[2:])
                       and wrapper_sha in policy['wrapperSha256'])
     daily_known = (daily == expected_daily
                    and values['jcv-imap-ledger.service'].get('WorkingDirectory') == '/opt/jcv-imap/current')
@@ -241,6 +242,7 @@ def paths_from_units(values, policy):
                          else str(DATA / 'prediction-ledger'))
     daily_path = config['IMAP_LEDGER_ROOT'] if daily_known else None
     result['commandEvidence'] = {'wrapperSha256': wrapper_sha, 'pipelineCommandVerified': pipeline_known,
+                                 'pipelineHasExtraArguments': len(publisher) > 2,
                                  'dailyCommandVerified': daily_known, 'pipelineLedgerRoot': pipeline_path,
                                  'dailyLedgerRoot': daily_path,
                                  'sameLedger': pipeline_path == daily_path if pipeline_path and daily_path else None}

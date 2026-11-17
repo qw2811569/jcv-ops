@@ -178,6 +178,13 @@ class ReaderBoundary(unittest.TestCase):
             self.assertFalse(legacy['commandEvidence']['sameLedger'])
             explicit = probe.paths_from_units(values, {'wrapperSha256': {probe.sha(wrapper): 'explicit-ledger-root'}})
             self.assertTrue(explicit['commandEvidence']['sameLedger'])
+            extra = {key: dict(value) for key, value in values.items()}
+            extra['jcv-imap.service']['ExecStart'] = extra['jcv-imap.service']['ExecStart'].replace(' live ;', ' live --execution-slot full ;')
+            same = probe.paths_from_units(extra, {'wrapperSha256': {probe.sha(wrapper): 'explicit-ledger-root'}})
+            self.assertTrue(same['commandEvidence']['sameLedger'])
+            extra['jcv-imap.service']['ExecStart'] = extra['jcv-imap.service']['ExecStart'].replace('--execution-slot full', '--ledger-root /var/lib/jcv-imap/override')
+            unknown = probe.paths_from_units(extra, {'wrapperSha256': {probe.sha(wrapper): 'explicit-ledger-root'}})
+            self.assertIsNone(unknown['commandEvidence']['sameLedger'])
             unknown = probe.paths_from_units(values, {'wrapperSha256': {}})
             self.assertIsNone(unknown['commandEvidence']['sameLedger'])
             altered = {key: dict(value) for key, value in values.items()}
