@@ -86,6 +86,10 @@ def perform(args, directory, dispatch):
         value = getattr(args, key, None)
         if value:
             native_args += ['--' + key.replace('_', '-'), value]
+    if getattr(args, 'readback_phase', None):
+        if args.action != 'readback':
+            raise RuntimeError('readback_phase_only_for_readback')
+        native_args += ['--phase', args.readback_phase]
     calendar = CALENDAR.read_bytes()
     if sha(calendar) != CALENDAR_SHA:
         raise RuntimeError('calendar_drift')
@@ -109,6 +113,7 @@ def perform(args, directory, dispatch):
         result = {'status': 'PREPARED_NOT_DISPATCHED', 'action': args.action,
                   'sourceSha256': sha(native), 'controlManifestSha256': args.expected_control_sha,
                   'restorePoint': restore_point, 'payloadBytes': len(payload),
+                  'readbackPhase': (getattr(args, 'readback_phase', None) or 'first') if args.action == 'readback' else None,
                   'calendarSha256': sha(calendar), 'directory': str(directory),
                   'sshDispatched': False, 'mutationStarted': False,
                   'target': {'instance': 'jcv-dev', 'project': 'jcv-dev-joyce-20260605',
@@ -132,6 +137,7 @@ def perform(args, directory, dispatch):
     receipt = {'status': 'REMOTE_RESULT_RECORDED' if known else 'REMOTE_RESULT_UNCERTAIN',
                'action': args.action, 'directory': str(directory), 'sshExitCode': result.returncode,
                'restorePoint': restore_point, 'payloadSha256': sha(payload) if payload else None,
+               'readbackPhase': (getattr(args, 'readback_phase', None) or 'first') if args.action == 'readback' else None,
                'sharedContext': context, 'controlManifestSha256': args.expected_control_sha,
                'sourceSha256': sha(native), 'stdoutSha256': sha(result.stdout),
                'stderrSha256': sha(result.stderr), 'sshDispatched': True,
@@ -152,6 +158,7 @@ def main():
     parser.add_argument('--restore-point')
     parser.add_argument('--approved-policy-sha')
     parser.add_argument('--assembly-id')
+    parser.add_argument('--readback-phase', choices=['first', 'full'])
     args = parser.parse_args()
     directory = HERE.parent / '.tmp/ops23-operation-receipts' / (
         datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + uuid.uuid4().hex[:8])

@@ -50,14 +50,14 @@ python3 -B /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-23-jc
 
 ## U2～U4 目前固定入口
 
-本節是待審的執行卡，不是部署收據。當前控制 manifest SHA：`5f2580cc20084198de4eb13bd076fab90c360c7775dcbba6da8bc5616edc1388`，七份來源精確綁定，任一來源變動即拒絕。新的來源清單包含 U1 入口，所以不要重用上節歷史 manifest。檢查／review 未完成前不啟動正式變更。
+本節是待審的執行卡，不是部署收據。當前控制 manifest SHA：`1c7f2e2da5c1d6cfa3a78886cedc965e54e5cb7fa6a41569e994d2efd0e7348a`，七份來源精確綁定，任一來源變動即拒絕。新的來源清單包含 U1 入口，所以不要重用上節歷史 manifest。檢查／review 未完成前不啟動正式變更。
 
 所有命令 cwd 都是本工作樹。每條遠端命令會先跑開發端 shared-context check，核 revision 139 與指定 state SHA，再以固定 SSH 參數核正式 metadata。變更只允許 11/18 09:14～15:00、每小時 :14–:26／:44–:56 啟動；另避開 publisher 前後 10 分鐘，現場全部 timer 至少留 6 分鐘（操作 3 分＋保留 3 分），native 總執行上限 3 分鐘。它只鎖既有 deployment/run inode，五個 service 必須閒置且無 job／auto-restart，timer、InvocationID 或控制檔變動就停；不建立／刪除 lock 或 `.writer`。
 
 1. **備份**：只新增 root 私有 `/opt/jcv-imap/backups/ops23-*`，保存完整 07ae 程式、accepted tar、root 控制檔與 SHA，政策須不存在。完整逐檔核驗後才寫 `backup.json`，沒有完整收據不能往下。
 
 ```sh
-python3 -B /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-23-jc-62/imap-carry/outer-operate.py backup --control-manifest /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-23-jc-62/.tmp/ops23-control-5f2580cc20084198de4eb13bd076fab90c360c7775dcbba6da8bc5616edc1388.json --expected-control-sha 5f2580cc20084198de4eb13bd076fab90c360c7775dcbba6da8bc5616edc1388
+python3 -B /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-23-jc-62/imap-carry/outer-operate.py backup --control-manifest /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-23-jc-62/.tmp/ops23-control-1c7f2e2da5c1d6cfa3a78886cedc965e54e5cb7fa6a41569e994d2efd0e7348a.json --expected-control-sha 1c7f2e2da5c1d6cfa3a78886cedc965e54e5cb7fa6a41569e994d2efd0e7348a
 ```
 
 預期 `RESTORE_POINT_SAVED_RUNTIME_UNCHANGED`、`runtimeChanged=false`。不是 OPS-11 的舊 point；不能用 OPS-11 rollback（它會退到更舊包並撤帳本服務）。
@@ -74,7 +74,9 @@ python3 -B /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-23-jc
 
 7. **rollback-check**：只讀完整新 point、07ae 原程式與保存 tar、root 控制檔、現行 pointer 及本票政策 SHA，回 `ROLLBACK_READY_NOT_EXECUTED` 才算回退入口可用。保存生成器印出的 rollback 全指令（含真 point 與控制 SHA）。本案不實際執行回退。
 
-8. **自然發布 readback**：等 11/18 15:10 自然 publisher，不手動觸發。readback 選安裝後第一次 scheduled attempt，核同一 UUID 的不可變 start／finish 與 journal 唯一 invocation。若 STOP，保留 reasonCode／stopDetail，不宣稱恢復；若 full、非 replay、LOCAL_PUBLISHED，核 gates、私有 manifest、public release／packet／完整網站 bytes 和 site/current 同版，讀三股實際期別與上季標示。`readbackChecksStatus=PASS` 是這些原件的讀回驗證，不冒稱另有 publisher 產生的 PASS 檔或另跑一次 pipeline。網站瀏覽與截圖另驗。
+8. **分開讀自然早版與 full**：精確候選 `pipeline/run-mode.mjs:11–15` 明定交易日 18:30 前為 critical-early。11/18 15:10 執行 `readback`，成功早版回 `NATURAL_EARLY_PUBLICATION_VERIFIED_FULL_PENDING`／`fullAcceptance=false`；不是 full。等原定 18:30 場次結束後，用 `readback --readback-phase full`（生成器的 `readbackFull`）核完整發布。兩階段分別選 15:10–15:40／18:30–20:00 的首個 scheduled start，保留首輪及先前所有場次的 UUID／finish／STOP。任何較早 start 缺 finish 都維持 INCOMPLETE，不以後輪成功代替；預期 slot 沒有 start 也不跳到下一個 slot。
+
+   Journal 依同一 invocation／stream 重組完整多行 JSON，解碼後須與不可變 finish.report 完全相同，才算配對；finish 在 ledger sidecar 前保存，而 stdout 在其後，所以查詢涵蓋到本次讀回時間，不假定只差兩分鐘。full 成功才回 `NATURAL_PUBLICATION_VERIFIED`／`readbackChecksStatus=PASS`／`fullAcceptance=true`，另核同 UUID、full、非 replay、LOCAL_PUBLISHED、gates、manifest、public release／packet／完整網站 bytes、site/current 及三股實際期別。早版不公開的代表股明列 `publicInThisScope=false`，不假造標籤。若 STOP 則記當次原因；full 較晚成功也保留前面 STOP。此 PASS 是原件讀回驗證，沒有另跑 pipeline。手機／桌面畫面另驗。
 
 `--dry-run` 只在本工作樹寫 transport 收據、不跑 shared check、不 SSH。正式 transport 出現 `REMOTE_RESULT_UNCERTAIN` 時先查現況，不重送變更。相同錯誤兩次即停，是否需要回退按操作卡／本輪證據判斷。
 
@@ -84,7 +86,7 @@ python3 -B /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-23-jc
 
 ## 尚未證明
 
-- 新部署工具的外層全套檢查、精確候選 symlink 正負入口與第二輪 fresh-eyes 審查，等待外層。
+- R2 修正後新版的外層全套檢查、精確候選 symlink 正負入口與新增一輪 fresh-eyes 審查，等待外層。
 - 本票新 restore point、stage／activate、政策組裝／安裝與 rollback-check，尚未執行。
 - 自然 publisher 的 PASS／full／LOCAL_PUBLISHED 與真網站畫面，尚未證明。
 - 11/19 後若 6781／2327 仍缺新季列會整版 STOP；2883 單股資格到 12/3 不保證整版更新，混期也不作新準確度帳本量測。
@@ -97,7 +99,7 @@ R1 reviewer 審 `88a6c6f`：無 blocker、兩項 major、無 minor；報告原�
 - 首輪收據：原只掃 finish，會漏掉 start 後中斷的首輪；改先選最早 scheduled start，核同一 UUID 的 finish。缺 finish 回 `NATURAL_ATTEMPT_INCOMPLETE`／rc2、保留首輪 ID，不選後續成功場次；同時間多個首輪亦拒絕猜選。
 - 另在自查補齊新候選樹的目錄 mode 正規化，避免外層 umask 0077 把本應 0755 的新 release 建成 0700；只處理本票剛建立的封閉樹，不碰既有目錄。候選離線驗證會實際用 0077 建樹再核完整 manifest。
 
-`.tmp/ops23-host-checks.sh` 先對固定舊 SHA 與修正 HEAD 跑相同離線 repro，分存 `.tmp/ops23-regression-before.json`／`after.json`（真本機子程序與明列的合成 attempt，不是正式場次），再跑全套檢查、候選入口與全部 action dry-run。新檢查尚待 Assistant 外層執行，不把修正或測試程式已寫好當作 PASS。通過後才啟動最後一輪審查，兩輪都完成並核正式每步收據後才交 ready。
+`.tmp/ops23-host-checks.sh` 先對固定舊 SHA 與修正 HEAD 跑相同離線 repro，分存 `.tmp/ops23-regression-before.json`／`after.json`（真本機子程序與明列的合成 attempt，不是正式場次），再跑全套檢查、候選入口與全部 action dry-run。新檢查尚待 Assistant 外層執行，不把修正或測試程式已寫好當作 PASS。通過後才啟動最後一輪審查，本票審查放行並核正式每步收據後才交 ready。
 
 ## 5ead33e 外層結果與 bindings 更正
 
@@ -108,3 +110,11 @@ Assistant 外層 `5ead33e`：舊 `88a6c6f` 同一 repro 兩項均 FAIL，新 `5e
 根因是 worker 先前用壓縮 JSON 重算固定值，未遵循候選 `lib/packet-projector.mjs::canonicalJson()` 的「鍵排序、兩格縮排、尾端一個換行」。這不是候選 tar／manifest 漂移。從同一 `code.tar` 讀 `implementation` 的 17 檔 bytes，按正本規則重算的 2361 bytes map 得 implementation `c7c194e712be5064bf7dc94eb8babcce4165d7e92ee822fe0e60ed4af72beaae`；proposal 不變。重建依據保留 `.tmp/ops23-binding-reconstruction.json`，明列它是 Python 按原始碼重建，尚待原生 API 交叉核對。
 
 更正固定值，並讓 `offline.py` 在比較前保存精確解包候選的實際 `filingPolicyBindings()` 回傳、expected、tar／manifest SHA 到獨立 `ops23-binding-api-readback-*.json`，失敗也保留實值；仍以完全相等作門檻。新 HEAD 需外層重跑 host 腳本，必須同時取得 `MATCH`、候選入口／封閉驗證 PASS 與全 action dry-run 後，才做 R2 與正式操作。
+
+## e7cf0d5 外層 PASS 與第二輪修正
+
+Assistant 外層 `e7cf0d5` 完整 host 腳本 rc0，log `.tmp/ops23-host-checks-2.log`，SHA `a64211fa26fa4b3f2ed1dcd73da733940280acdde718bd7f2e2485248bb0f981`。精確候選 API 實值與固定值 MATCH（implementation `c7c194e7…`），候選逐檔／symlink 正負入口、R1 舊 FAIL／新 PASS、全套 checks 與十 action dry-run 通過。這是外層供件，不是正式部署證明。
+
+R2 審 `e7cf0d5`：兩項 major（journal 多行格式；early 被當成 full），無 blocker／minor，報告 `.tmp/ops23-review-r2.txt`，已記錄 Herdr 2/2，兩項都接受。依上節修正完整 journal 重組與兩階段讀回，另補 source replay、拆行／巢狀 JSON、stderr 分流、截斷／不一致／多 invocation 拒收、早版→full consumer fixture、缺首輪或18:30 finish不跳後輪、保留早版STOP等正負件。新增 full-phase dry-run，原純 dry-run 仍不送 SSH。
+
+本輪修正尚未由外層重跑，也尚未受獨立審查。現有兩輪已用完，需要 Assistant 增加一輪後才可審新 HEAD；未放行正式變更。部署仍須 11/18 15:10 前完成，完整自然發布驗收則需等18:30，不改排程來提前 full。

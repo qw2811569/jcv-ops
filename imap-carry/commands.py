@@ -50,6 +50,8 @@ def main():
               '--expected-control-sha', args.expected_control_sha]
     for action in ['stage', 'activate', 'assemble', 'verify', 'rollback-check', 'rollback', 'readback']:
         commands[action] = shlex.join(['python3', '-B', str(HERE / 'outer-operate.py'), action, *common])
+    commands['readbackFull'] = shlex.join(['python3', '-B', str(HERE / 'outer-operate.py'), 'readback', *common,
+                                         '--readback-phase', 'full'])
     if args.assembly_receipt_directory:
         assembly_transport, assembly = receipt(args.assembly_receipt_directory, 'assemble')
         if (assembly_transport['restorePoint'] != point or assembly_transport['controlManifestSha256'] != args.expected_control_sha

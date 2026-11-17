@@ -99,6 +99,7 @@ files: [imap-monitor/**, docs/ops17-monitor.md, scripts/check.py]
 - [ ] recipe proof、手機桌面預覽與 Herdr ready {#imap-monitor-proof}
 
 ## decisions
+- 2026-11-17 OPS-23 R2：e7cf0d5 外層完整host驗證rc0、API實值c7c194e7…MATCH；R2仍找到journal拆行與critical-early/full兩項major，已記錄2/2並接受。修成invocation/stream完整JSON重組及15:10早版、18:30full分開讀回，保留前次STOP／未完成且不跳slot，補source replay與consumer整合負件。新HEAD待外層checks及Assistant增加一輪；不在沙箱跑checks、未部署、不ready。部署截止15:10不變，full驗收需等自然18:30。
 - 2026-11-17 OPS-23 bindings：5ead33e 外層兩項 regression 舊 FAIL／新 PASS、全套 checks PASS；候選 offline_binding_sha 失敗，整份腳本 rc1。已保存失敗 log／repro 副本。根因為 worker 將 canonicalJson 誤算成壓縮 JSON；依同一 code.tar 的兩格縮排＋尾換行重算，更正 implementation pin 並保存實際 API 回傳的交叉證據，完全相等門不變。新 HEAD 待外層重跑，R2 未使用、正式未變更。
 - 2026-11-17 OPS-23 R1：88a6c6f 第一輪 fresh-eyes 找到兩項 major（timer 子程序 TZ 與 UTC parser 衝突；readback 跳過只有 start 的首輪），已記錄 1/2。修正兩項、補正負件及 restrictive umask 新候選 mode；同錯路徑舊／新 SHA 離線 repro、全套 checks 與精確候選入口一律待 Assistant 外層執行。通過後再用最後一輪審查，不在沙箱跑 checks；未部署、不 ready。
 - 2026-11-17 OPS-23：依 P4 `22c2821` 操作卡部署 final-22c2821 帳本候選與缺件沿用政策。只改 `imap-carry/**`、`docs/deploy/ops23-filing-carry.md`、本計畫及必要測試入口；不改 P4／OPS-11 工作樹。U1 固定唯讀前置與封閉包核驗；U2 備份、stage、activate／07ae 回退；U3 私有暫存只讀組裝、核 SHA／dry-run 後防覆蓋安裝；U4 下一次自然發布同 attempt 與網站證明、proof。worker 不 SSH／sudo，正式命令由 Assistant 外層逐步執行。最新時段是 11/18 09:14 後、15:10 前；同錯兩次即停。U1 外層收據 20261117T134909Z-76fe93fa 已核 baseline／政策不存在、SHA 與 metadata；b3e8e98 外層 checks PASS，後續 checks 一律由 Assistant 跑。簽核時間已定 2026-11-17T03:12:37+08:00（P4 session cecabb9e）。U2～U4 工具及離線正負件已寫，待外層 checks／候選入口與 fresh-eyes 審查；正式變更尚未執行，不 ready。
