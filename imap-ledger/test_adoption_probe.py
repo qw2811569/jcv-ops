@@ -178,6 +178,10 @@ class ReaderBoundary(unittest.TestCase):
             self.assertFalse(legacy['commandEvidence']['sameLedger'])
             explicit = probe.paths_from_units(values, {'wrapperSha256': {probe.sha(wrapper): 'explicit-ledger-root'}})
             self.assertTrue(explicit['commandEvidence']['sameLedger'])
+            bash = {key: dict(value) for key, value in values.items()}
+            bash['jcv-imap.service']['ExecStart'] = bash['jcv-imap.service']['ExecStart'].replace('argv[]=', 'argv[]=/usr/bin/bash ')
+            same = probe.paths_from_units(bash, {'wrapperSha256': {probe.sha(wrapper): 'explicit-ledger-root'}})
+            self.assertTrue(same['commandEvidence']['sameLedger'])
             extra = {key: dict(value) for key, value in values.items()}
             extra['jcv-imap.service']['ExecStart'] = extra['jcv-imap.service']['ExecStart'].replace(' live ;', ' live --execution-slot full ;')
             same = probe.paths_from_units(extra, {'wrapperSha256': {probe.sha(wrapper): 'explicit-ledger-root'}})

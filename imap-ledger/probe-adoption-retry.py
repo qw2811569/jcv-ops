@@ -229,8 +229,9 @@ def paths_from_units(values, policy):
     daily = command_argv(values['jcv-imap-ledger.service'].get('ExecStart', ''))
     expected_daily = shlex.split('/bin/sh -c exec node "' + IMAP + 'ledger/daily.mjs" '
                                  '--close-previous-day --root "$IMAP_DATA_ROOT" --ledger-root "$IMAP_LEDGER_ROOT"')
-    pipeline_known = (publisher[:2] == ['/opt/jcv-imap/bin/run-production.sh', 'live']
-                      and not any(arg in {'--root', '--ledger-root'} for arg in publisher[2:])
+    publisher_call = publisher[1:] if publisher[:1] in [['/bin/bash'], ['/usr/bin/bash']] else publisher
+    pipeline_known = (publisher_call[:2] == ['/opt/jcv-imap/bin/run-production.sh', 'live']
+                      and not any(arg in {'--root', '--ledger-root'} for arg in publisher_call[2:])
                       and wrapper_sha in policy['wrapperSha256'])
     daily_known = (daily == expected_daily
                    and values['jcv-imap-ledger.service'].get('WorkingDirectory') == '/opt/jcv-imap/current')
@@ -241,7 +242,14 @@ def paths_from_units(values, policy):
                          if policy['wrapperSha256'][wrapper_sha] == 'explicit-ledger-root'
                          else str(DATA / 'prediction-ledger'))
     daily_path = config['IMAP_LEDGER_ROOT'] if daily_known else None
+    # When an entrypoint changes, expose only known literal tokens, never arbitrary argv values.
+    safe_tokens = {'/bin/bash', '/usr/bin/bash', '/bin/sh', '/usr/bin/flock', '/usr/bin/timeout',
+                   '/opt/jcv-imap/bin/run-production.sh', '/var/lib/jcv-imap/state/run.lock',
+                   'live', '-n', '-x', '--root', '--ledger-root', '--execution-slot', 'early', 'full',
+                   '/var/lib/jcv-imap', '/var/lib/jcv-imap/prediction-ledger'}
+    shape = [token if token in safe_tokens else '<withheld>' for token in publisher]
     result['commandEvidence'] = {'wrapperSha256': wrapper_sha, 'pipelineCommandVerified': pipeline_known,
+                                 'pipelineCommandShape': shape,
                                  'pipelineHasExtraArguments': len(publisher) > 2,
                                  'dailyCommandVerified': daily_known, 'pipelineLedgerRoot': pipeline_path,
                                  'dailyLedgerRoot': daily_path,
