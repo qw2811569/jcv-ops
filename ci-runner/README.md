@@ -191,6 +191,8 @@ done
 
 本票要在單一實例真跑一次，建議 OPS 完成綠燈且無工作時移除，再重新註冊並重跑綠燈。先用 GitHub API 看 `busy=false`；如果忙就等 job 完成，不取消別人的 job。`remove` 會停服務、檢查 cgroup 沒剩程序，再用受保護的官方程式及初次註冊備份執行 `config.sh remove`，同樣以 ghrunner、共同 slice 和服務隔離執行；token 只經 stdin。此步**保留原本實例和管理狀態**，因為 config exit 0 與本機設定消失都不代表 GitHub 已解除。外層核對 runner ID 及名稱均消失後，才執行 `purge`，也就是真正清掉本機檔案；沒有明示確認時 purge 會拒絕。remove token 與 registration token 是不同 API。
 
+Assistant 補充的 P1 臨時設定：外層因 Unix socket 路徑超長，另裝 root 0644 的 `/etc/systemd/system/jcv-code-dev-ci@portfolio-dashboard.service.d/ops21-tmpdir.conf`，設定 `Environment=TMPDIR=/tmp`，並於閒置時重啟、讀回主程序環境。`PrivateTmp=yes` 使它使用私有 `/tmp`，但會寫根碟；這個額外 drop-in 不在工具清理範圍。完整回退時，外層在 P1 停止及移除後執行 `sudo -n rm -- /etc/systemd/system/jcv-code-dev-ci@portfolio-dashboard.service.d/ops21-tmpdir.conf`，接著 `sudo -n systemctl daemon-reload`；保留空的 `.d` 目錄即可。將短 TMPDIR 納入工具的正式改進另票處理。
+
 ```bash
 python3 -B ci-runner/manage.py remove jcv-ops
 gh api -X POST repos/qw2811569/jcv-ops/actions/runners/remove-token --jq .token | sudo -n python3 -I ci-runner/manage.py remove jcv-ops --apply
