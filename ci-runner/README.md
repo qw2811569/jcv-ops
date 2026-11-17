@@ -70,6 +70,10 @@ sudo -n python3 -I ci-runner/manage.py tools --apply
 
 常見 Ubuntu 24.04 套件候選（先核對本機 OS／已裝版本，只裝實際缺項）：`git curl ca-certificates libicu74 libssl3t64 zlib1g liblttng-ust1t64 libkrb5-3`；Chromium 常需 `libnss3 libatk1.0-0t64 libatk-bridge2.0-0t64 libcups2t64 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libasound2t64 libpango-1.0-0 libcairo2 fonts-noto-cjk`；RS 另需 `ffmpeg`。實際依已鎖 Playwright 版本與當機套件為準，無 docker／podman 不是本票安裝項。
 
+## Assistant 補充的 P1 上線前條件
+
+P1 的 39 個 WebKit 新增依賴已含在 72 個核准聯集套件，本次逐一 dpkg-query 為 72 已裝／0 缺，APT simulation 為 0 新裝／0 升級／0 移除，因此目前不實裝、不增加根碟套件用量。固定外層模擬／實裝式、來源 SHA、根碟用量與 sudo adapter 的安裝／正負驗收都在 [P1 交接補充](handoffs.md#assistant-補充p1-chromiumwebkit-預裝與-sudo-adapter)。adapter 只檢查預裝，無須 sudoers；保留真 `/usr/bin/sudo` 拒絕檢查。P1 此節完成前先不上線，P3／P4／OPS 可先安裝及驗收。
+
 ## 安裝五個實例
 
 先由外層確認五庫仍是 private，runner 清單沒有同名；不要用 `--replace` 搶既有實例。以下是外層專用指令，registration token 不顯示於輸出；`set +x` 和 `pipefail` 必須在同一個外層 shell 生效。
