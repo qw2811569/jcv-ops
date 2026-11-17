@@ -45,6 +45,7 @@ class RunnerTests(unittest.TestCase):
 
     def test_budget_is_shared_and_home_hidden(self):
         self.assertIn('CPUQuota=400%', m.slice_text())
+        self.assertIn('AllowedCPUs=8-11', m.slice_text())
         self.assertIn('MemoryMax=12G', m.slice_text())
         for repo in m.INSTANCES:
             text = m.service_text(repo)
@@ -55,6 +56,19 @@ class RunnerTests(unittest.TestCase):
             self.assertNotIn('/home/chenkuichen', text)
             self.assertIn('"TMPDIR=/tmp"', text)
             self.assertIn('PrivateTmp=yes', text)
+
+    def test_only_p1_services_limit_vitest_workers_from_one_constant(self):
+        for instance in m.INSTANCES:
+            text = m.service_text(instance)
+            if m.repository(instance) == 'portfolio-dashboard':
+                self.assertIn('Environment="VITEST_MAX_WORKERS=2"', text)
+            else:
+                self.assertNotIn('VITEST_MAX_WORKERS', text)
+        with patch.object(m, 'VITEST_MAX_WORKERS', 3):
+            for instance in ('portfolio-dashboard', 'portfolio-dashboard-2'):
+                self.assertIn('Environment="VITEST_MAX_WORKERS=3"', m.service_text(instance))
+                self.assertNotIn('VITEST_MAX_WORKERS', m.service_text(instance, previous=True))
+                self.assertNotIn('VITEST_MAX_WORKERS', m.service_text(instance, legacy=True))
 
     def test_dry_run_never_reads_token_or_runs_host_commands(self):
         with patch.object(m, 'host_gate', side_effect=AssertionError), patch.object(m, 'read_token', side_effect=AssertionError):
@@ -417,6 +431,63 @@ class RunnerTests(unittest.TestCase):
         self.assertIn(['systemctl','stop',m.SLICE],calls)
         self.assertFalse(any(args[:2] == ['systemctl','start'] and m.unit(instance) in args for args in calls))
 
+    def test_upgrade_from_ops22_v1_preserves_first_backup_and_saves_each_source(self):
+        instance = 'portfolio-dashboard-2'
+        slice_file = self.units / m.SLICE
+        service = self.units / m.unit(instance)
+        before = {slice_file: m.slice_text(previous=True),
+                  service: m.service_text(instance, previous=True)}
+        backup = self.control / 'ops22-unit-backup'
+        backup.mkdir()
+        first = backup / m.SLICE
+        first.write_text(m.slice_text(legacy=True))
+        for path, text in before.items():
+            path.write_text(text)
+            path.chmod(0o644)
+        calls = []
+        def run(args):
+            calls.append(args)
+            if 'FragmentPath' in args:
+                return f'FragmentPath={self.units / args[2]}\nDropInPaths='
+            return ''
+        original_stat = Path.stat
+        def stat_root(path, *args, **kwargs):
+            value = original_stat(path, *args, **kwargs)
+            return types.SimpleNamespace(st_uid=0, st_mode=value.st_mode) if path in before else value
+        # 只替換 root ownership；第一次備份已存在，不能覆蓋它。
+        with patch.object(m, 'quiescent', return_value=[(instance, {})]), \
+                patch.object(Path, 'stat', stat_root), patch.object(m, 'run', side_effect=run), \
+                contextlib.redirect_stdout(io.StringIO()):
+            m.upgrade()
+        self.assertEqual(first.read_text(), m.slice_text(legacy=True))
+        for path, text in before.items():
+            digest = m.hashlib.sha256(text.encode()).hexdigest()
+            self.assertEqual((backup / digest / path.name).read_text(), text)
+        self.assertEqual(slice_file.read_text(), m.slice_text())
+        self.assertEqual(service.read_text(), m.service_text(instance))
+        self.assertIn(['systemctl', 'stop', m.SLICE], calls)
+        self.assertFalse(any(args[:2] == ['systemctl', 'start'] and m.unit(instance) in args for args in calls))
+
+    def test_worker_tuning_accepts_known_bytes_and_rejects_unknown_worker_count(self):
+        instance = 'portfolio-dashboard'
+        path = self.units / m.unit(instance)
+        root_stat = types.SimpleNamespace(st_uid=0, st_mode=0o100644)
+        original_stat = Path.stat
+        def stat_root(target, *args, **kwargs):
+            return root_stat if target == path else original_stat(target, *args, **kwargs)
+        with patch.object(m, 'VITEST_MAX_WORKERS', 3), patch.object(Path, 'stat', new=stat_root), \
+                patch.object(m, 'run', return_value=f'FragmentPath={path}\nDropInPaths='):
+            for workers in (2, 3, 4):
+                path.write_text(m.service_text(instance, workers=2).replace(
+                    'VITEST_MAX_WORKERS=2', f'VITEST_MAX_WORKERS={workers}'))
+                allowed = (m.service_text(instance), m.service_text(instance, workers=2),
+                           m.service_text(instance, workers=3))
+                if workers == 4:
+                    with self.assertRaisesRegex(RuntimeError, '不是已知'):
+                        m.managed_unit(path, *allowed)
+                else:
+                    m.managed_unit(path, *allowed)
+
     def test_unknown_unit_or_dropin_blocks_upgrade_without_writes(self):
         path = self.units / m.SLICE
         path.write_text('foreign')
@@ -532,6 +603,19 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(value['rootFreeBytes'],123)
         self.assertEqual(value['dataFreeBytes'],123)
         self.assertIn('memoryEvents',value)
+
+    def test_sample_reads_effective_cpuset_from_live_cgroup(self):
+        def run(args):
+            return '/test.slice' if '--value' in args else 'AllowedCPUs=8-11\nEffectiveCPUs=8-11'
+        with patch.object(m, 'run', side_effect=run), patch.object(m.os, 'getloadavg', return_value=(0,0,0)), \
+                patch.object(m.shutil, 'disk_usage', return_value=types.SimpleNamespace(free=123)), \
+                patch.object(Path, 'exists', return_value=True), \
+                patch.object(Path, 'read_text', new=lambda path: '8-11\n' if path.name == 'cpuset.cpus.effective' else 'max 0\n'), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            m.sample(0)
+        value = json.loads(out.getvalue())
+        self.assertEqual(value['effectiveCpus'], '8-11')
+        self.assertIn('EffectiveCPUs=8-11', value['slice'])
 
 
 class ReceiptTests(unittest.TestCase):

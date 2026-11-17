@@ -10,7 +10,8 @@
 
 - P1 兩個實例，其他四庫各一個；一個實例同時只接一個 job。兩個 P1 共用標籤，不保證短 job 一定分到第二個，兩者都在跑長 job 時仍會排隊。
 - 六個服務共同進 `jcv-code-dev-ci.slice`。slice 是 systemd 的共同資源容器，`CPUQuota=400%` 代表整組最多用約四核 CPU；開發機有十二核，保留其餘計算容量給開發。`MemoryMax=12G` 是整組硬上限，從 8G 放寬是因 OPS-21 外層 30 分鐘採樣最高 8171 MiB、`memory.events max=3484`、`oom_kill=0`，已碰到舊上限；這是 brief 提供的舊收據，不是本票新量測。全機約 31 GiB、平常可用約 22 GiB，增加 4 GiB 仍保留開發空間，但超量仍可能讓 job 被 OOM 終止。`Nice=10` 讓 CI 的 CPU 優先度低於一般開發程序。
-- CPU quota 限制的是 CI 的 CPU 時間，不保證全機 load average 小於四，也不等同磁碟／網路上限。`sample` 同時留全機 load 與 slice 計數，不能把其他工作的負載算成 CI。
+- `AllowedCPUs=8-11` 把整組 CI 限在四顆邏輯 CPU；CI 不使用 0–7，讓互動工作仍有這八顆可用，其他程式的 CPU 範圍不改。CPU quota 限制的是 CPU 時間，不會讓 `os.cpus().length` 從全機十二核變四，也不保證全機 load average 小於四；cpuset 才限制可執行範圍。兩個 P1 服務另設 `VITEST_MAX_WORKERS=2`，由 `manage.py` 同名固定常數產生，其他 repo 不設。兩個重 job 同時跑時，Vitest 合計最多四個 worker；仍與其他 CI 工作共用四核配額。
+- P1 必須先讀 `VITEST_MAX_WORKERS`，未設才用 `os.availableParallelism()`；舊 `os.cpus()` 不受 cpuset 限制，不能拿它決定並行度。[Node 22 官方說明](https://github.com/nodejs/node/blob/v22.x/doc/api/os.md#oscpus)也要求改用 availableParallelism。Assistant t1h0 回報首個完整 run 44046028791 的 Vitest 為 15 files failed／1015 passed／3 skipped，主要為 test／hook timeout，並判讀十二個 forks 擠進四核配額是原因；當時記憶體取樣峰值 8759 MiB／12288、OOM kill 增量零。這是原生失敗與外層根因判讀，不能當完整綠燈。`sample` 同時留全機 load 與 slice 計數，不能把其他工作的負載算成 CI，也不把 CPU 限制當成磁碟／網路上限。
 - `ghrunner` 是專用系統帳號，nologin、無補充群組、無 sudo。服務額外用 `ProtectHome=yes`、`NoNewPrivileges=yes`、唯讀系統及固定可寫實例目錄。五庫共用帳號，這不是容器或每庫不同 UID 的隔離；只接本人信任的私有 repo 程式。
 - runner、`_work`、HOME 與工具快取在 `/mnt/data/gh-runner/<instance>/`。OPS-22 選用 `TMPDIR=/tmp`、`PrivateTmp=yes`，路徑只有 4 字元，避免 Unix socket 超過 Linux 108 bytes 上限；不另建短路徑。每個服務的 `/tmp` 是私有的，但資料寫根碟，停止服務後 systemd 會移除這些私有暫存。它不會移除任意共用 `/tmp`。資料碟的 checkout／cache 仍須走清理入口。根碟低於 15 GiB 時，外層先等已接 job 結束、停止全部 runner 接新 job，再清理及讀回；不要讓服務繼續接工作直到磁碟滿。
 - root 管理狀態及初次註冊設定備份放 `_control/`，job 讀不到。註冊／移除使用由官方 archive 產生、root 保護的 `_runtime-2.338.2` 程式，以唯讀 bind mount 掛進專用工作目錄；job 無法改寫或 rename 換掉執行中的程式。這兩種 config 操作也在相同 slice、Nice、檔案系統隔離及 KillMode=control-group 下執行，結束後確認無殘留程序。不使用舊的 `ci-control/` 喚醒機制。
@@ -81,7 +82,7 @@ set -o pipefail
 python3 -B ci-runner/idle.py | sudo -n python3 -I ci-runner/manage.py upgrade --apply
 ```
 
-`upgrade` 要求 60 秒內 API 快照中的 busy=false、ID／名稱符合初次註冊狀態，且 labels 只有 self-hosted／linux／x64，表示仍保持停止接單；全部六實例及 config unit 已停止且 cgroup 空。只接受工具產生的完整 OPS-21 舊 bytes 或 OPS-22 新 bytes；也用 systemctl 的 FragmentPath／DropInPaths 核對實際來源，包含 template、前綴與 runtime 的有效 drop-in。有未知片段就拒絕。原 unit 備份留 `_control/ops22-unit-backup/`。它重建空 slice 使 12G 即時生效，不建立工具外的 resource drop-in，也不啟動 runner。ghrunner 無 sudo、ProtectHome、NoNewPrivileges、唯讀系統均保留。
+`upgrade` 要求 60 秒內 API 快照中的 busy=false、ID／名稱符合初次註冊狀態，且 labels 只有 self-hosted／linux／x64，表示仍保持停止接單；全部六實例及 config unit 已停止且 cgroup 空。只接受工具產生的完整 OPS-21、OPS-22 v1（已是 12G／短 TMPDIR）或 v2 bytes；P1 v2 只識別已知的 2／3-worker 版本，未知欄位或值都拒絕。也用 systemctl 的 FragmentPath／DropInPaths 核對實際來源，包含 template、前綴與 runtime 的有效 drop-in。改動前的 unit 存 `_control/ops22-unit-backup/<來源完整內容的 SHA-256>/<unit>`，第一次升級留下的平面備份保持原樣；多次升級不覆蓋先前原件。它重建空 slice 使 12G 與 CPU 範圍即時生效，不建立工具外的 resource drop-in，也不啟動 runner。ghrunner 無 sudo、ProtectHome、NoNewPrivileges、唯讀系統均保留。
 
 升級後先保持停止接單及停止服務，直接跑以下五實例清理；此時沿用 upgrade-labels.json，不再次 pause 或拍攝已清空的原清單。清理政策見下節。預設兩碟都足夠會 skipped，若本票要真清理，外層先依 live 資料碟數字選較高的 --min-free-gib，兩條清理命令用相同值並留理由。
 
@@ -124,12 +125,46 @@ set -o pipefail
 gh api -X POST repos/qw2811569/portfolio-dashboard/actions/runners/registration-token --jq .token | sudo -n python3 -I ci-runner/manage.py install portfolio-dashboard-2 --apply
 sudo -n systemctl start jcv-code-dev-ci@portfolio-dashboard.service jcv-code-dev-ci@jcv-ops.service jcv-code-dev-ci@jcv-self-media.service jcv-code-dev-ci@jcv-courses.service jcv-code-dev-ci@jcv-podcast.service
 sudo -n python3 -I ci-runner/manage.py inspect --apply > .tmp/ops22-proof/native/inspect.txt
-systemctl show jcv-code-dev-ci.slice -p MemoryMax -p CPUQuotaPerSecUSec
+systemctl show jcv-code-dev-ci.slice -p MemoryMax -p CPUQuotaPerSecUSec -p AllowedCPUs -p EffectiveCPUs
 systemctl show jcv-code-dev-ci@portfolio-dashboard.service jcv-code-dev-ci@portfolio-dashboard-2.service -p Environment -p PrivateTmp -p User -p Slice
 systemctl cat jcv-code-dev-ci@portfolio-dashboard.service
 ```
 
-預期 `MemoryMax=12884901888`、`CPUQuotaPerSecUSec=4s`、兩服務 `TMPDIR=/tmp`、`PrivateTmp=yes`、`User=ghrunner`、共同 slice，且 P1 臨時 drop-in 已不存在。第二實例安裝完成會自動啟動。若安裝中斷就保留失敗原件，依既有解除／重裝流程，不覆寫第一個實例。
+預期 `MemoryMax=12884901888`、`CPUQuotaPerSecUSec=4s`、`AllowedCPUs=8-11`、`EffectiveCPUs=8-11`、兩服務 `TMPDIR=/tmp`、`VITEST_MAX_WORKERS=2`、`PrivateTmp=yes`、`User=ghrunner`、共同 slice，且 P1 臨時 drop-in 已不存在。第二實例安裝完成會自動啟動。若安裝中斷就保留失敗原件，依既有解除／重裝流程，不覆寫第一個實例。
+
+### 已有六實例時重套 CPU 與 P1 worker 設定
+
+首輪原生完整 CI 失敗後，Assistant 已授權這個補充升級；只在新提交審過且完整 checks 通過後執行。不重新安裝或註冊任何 runner，不覆寫前一輪收據。重驗前述路由前提後，用新的 `cpu-labels.json` 保存原 labels，按相同步驟排空；這段不需要再刪已不存在的臨時 drop-in。
+
+```bash
+set -euo pipefail
+set +x
+python3 -B ci-runner/drain.py pause --state .tmp/ops22-proof/native/cpu-labels.json
+python3 -B ci-runner/drain.py pause --state .tmp/ops22-proof/native/cpu-labels.json --apply
+python3 -B ci-runner/drain.py wait --state .tmp/ops22-proof/native/cpu-labels.json --timeout 7200
+sudo -n systemctl stop jcv-code-dev-ci@portfolio-dashboard.service jcv-code-dev-ci@portfolio-dashboard-2.service jcv-code-dev-ci@jcv-ops.service jcv-code-dev-ci@jcv-self-media.service jcv-code-dev-ci@jcv-courses.service jcv-code-dev-ci@jcv-podcast.service
+systemctl show jcv-code-dev-ci@portfolio-dashboard.service jcv-code-dev-ci@portfolio-dashboard-2.service jcv-code-dev-ci@jcv-ops.service jcv-code-dev-ci@jcv-self-media.service jcv-code-dev-ci@jcv-courses.service jcv-code-dev-ci@jcv-podcast.service -p ActiveState -p ControlGroup
+python3 -B ci-runner/idle.py | sudo -n python3 -I ci-runner/manage.py upgrade --apply
+systemctl show jcv-code-dev-ci.slice -p MemoryMax -p CPUQuotaPerSecUSec -p AllowedCPUs -p EffectiveCPUs
+test "$(systemctl show jcv-code-dev-ci.slice -p EffectiveCPUs --value)" = 8-11
+systemctl show jcv-code-dev-ci@portfolio-dashboard.service jcv-code-dev-ci@portfolio-dashboard-2.service -p Environment -p PrivateTmp -p User -p Slice -p DropInPaths
+# 在共同 slice 裡用 ghrunner 真身分驗 Node，而非在互動 shell 猜可用核數。
+sudo -n systemd-run --wait --pipe --collect --unit=jcv-code-dev-ci-capacity-probe --property=Slice=jcv-code-dev-ci.slice --property=User=ghrunner --property=Group=ghrunner --property=NoNewPrivileges=yes --property=ProtectHome=yes --property=ProtectSystem=strict --property=PrivateTmp=yes --property=ProtectControlGroups=yes --property=CapabilityBoundingSet= /opt/gh-runner-tools/bin/node -e 'const os=require("node:os"); console.log(JSON.stringify({logicalCpus:os.cpus().length,availableParallelism:os.availableParallelism()})); if(os.availableParallelism()!==4) process.exit(1)'
+df -B1 / /mnt/data
+```
+
+`AllowedCPUs` 只在 cgroup v2 有效，且可能受 parent 限制；`EffectiveCPUs` 與 probe 的 `availableParallelism=4` 才是實際驗收。來源是本機 `systemd.resource-control(5)` 的 AllowedCPUs／EffectiveCPUs 說明。兩個 P1 的 Environment 必須都含目前常數值，其他四個服務不得新增此變數。上述任一檢查失敗就保持停止接單；根碟／資料碟仍需各至少 15／20 GiB，低於安全值先走清理。全部通過後才恢復原 labels 與啟動：
+
+```bash
+python3 -B ci-runner/drain.py restore --state .tmp/ops22-proof/native/cpu-labels.json
+python3 -B ci-runner/drain.py restore --state .tmp/ops22-proof/native/cpu-labels.json --apply
+sudo -n systemctl start jcv-code-dev-ci@portfolio-dashboard.service jcv-code-dev-ci@portfolio-dashboard-2.service jcv-code-dev-ci@jcv-ops.service jcv-code-dev-ci@jcv-self-media.service jcv-code-dev-ci@jcv-courses.service jcv-code-dev-ci@jcv-podcast.service
+sudo -n python3 -I ci-runner/manage.py inspect --apply > .tmp/ops22-proof/native/cpu-inspect.txt
+```
+
+接著由 P1 重跑新 exact SHA；新採樣放 `.tmp/ops22-proof/native/cpu-load.jsonl`，需要續段就用 `cpu-load-2.jsonl`，不要覆蓋首輪失敗的 load。slice 已重建，計數可能歸零，不能把前後兩輪串算增量。
+
+**worker 數調整：** Assistant 轉述 hosted 四核 Vitest 約 51 分鐘、P1 步驟預算 90 分鐘；兩個 worker 估 60–80 分鐘，這是估計，尚未由本次重跑證明。若實測接近 90 分鐘，由外層與 P1 核對後，把 `manage.py` 頂部唯一的 `VITEST_MAX_WORKERS = 2` 改成 `3`，執行三組單元測試及 `scripts/check.py`、提交並重新審查，再以新 state 路徑重走本節 drain→stop→upgrade→讀回→restore→start；不要手補環境 drop-in，也不改 CPU quota 或測試時限。工具識別既有 2／3-worker 完整 bytes，改這個常數即可重套。改成 3 時兩個重 job 合計最多六個 worker，仍共用四核，必須重驗逾時與資源。若要回復前值，同樣修改常數、驗證及排空重套；原生回退效果不能由本機測試代替。
 
 ### 閒置後清理
 
@@ -171,7 +206,7 @@ python3 -B ci-runner/manage.py sample --seconds 1800 > .tmp/ops22-proof/native/l
 
 另一個外層 terminal 在兩個 job 同時執行時，讀回 P1 API（名稱、runner ID、busy、labels），必須兩個指定實例同時 `busy=true`；並收這兩個 job 的 ID、runner_name、started_at／completed_at，證明時間重疊。記錄 P1 CI 的 exact SHA、`verify-local` job 為 completed/success、完整 job URL 與最終 exit。`receipt.py` 已接受 P1 兩個實例，但仍不接受 skipped 代替完整 workflow；若 P1 workflow 正常有其他 skipped job，另留 verify-local 的原生 API 結果，不能把 receipt FAIL 改寫為 PASS。
 
-`sample` 每五秒留 MemoryCurrent、12G 上限、cpu.stat、memory.events，以及根碟／資料碟可用 bytes。報最大記憶體相對 12288 MiB 的差距、`max`／`oom_kill` 首末差值，不只看總計；觸頂或取樣未涵蓋重負載就明說。舊 8G 採樣不能冒充這次 12G 實測。proof 第一句說現在 CI 實際在哪裡跑、是否已升級；本機測試、外層原生結果、尚未證明分開。缺雙 busy、verify-local、採樣或真清理前後磁碟數字就維持 Working，因為 ready 會自動合併。
+`sample` 每五秒留 MemoryCurrent、12G 上限、AllowedCPUs／EffectiveCPUs、cgroup 的 cpuset.cpus.effective、cpu.stat、memory.events，以及根碟／資料碟可用 bytes。報最大記憶體相對 12288 MiB 的差距、`max`／`oom_kill` 首末差值，不只看總計；觸頂或取樣未涵蓋重負載就明說。舊 8G 採樣不能冒充這次 12G 實測。proof 第一句說現在 CI 實際在哪裡跑、是否已升級；本機測試、外層原生結果、尚未證明分開。缺雙 busy、verify-local、採樣或真清理前後磁碟數字就維持 Working，因為 ready 會自動合併。
 
 ## 外層管理但工具未管理
 

@@ -4,6 +4,8 @@
 
 OPS-22 目前工具新增第二個 `jcv-code-dev-ci-portfolio-dashboard-2`，遠端仍登記在同一 repo、使用相同 labels；不改 P1 workflow。兩實例的目錄、服務與註冊狀態獨立，資源共用 400% CPU／12G slice。既有服務升級、臨時 TMPDIR drop-in 移除、根碟 15 GiB／資料碟 20 GiB 門檻、閒置後清理與原生驗收固定命令都在 [README 的 OPS-22 入口](README.md#ops-22-外層固定操作)。請依既有授權安排兩個真 job，同時讀回兩實例 busy=true，並保留 exact SHA 的 verify-local completed/success、job URL、執行時間及 runner ID。工具候選與本機測試通過都不代表已上線，實際完成狀態看本票 proof。
 
+本次首個完整 verify-local（run 44046028791）在 Vitest 失敗；Assistant t1h0 讀 log 判讀為 `os.cpus().length=12` 開過多 forks、共用四核配額而逾時，不當成 TMPDIR 或記憶體修正已失效。後續明確授權：slice 固定 `AllowedCPUs=8-11`，P1 兩服務各有 `VITEST_MAX_WORKERS=2`；P1 自行在 PR #1768 實作先讀該環境值、否則用 `os.availableParallelism()`。cpuset 不能讓舊 `os.cpus().length` 自動變成可用 worker 數。外層先依 README 排空、重套、讀回四核與兩個環境值，再通知 P1 用新 exact SHA 重跑；不在這個 repo 代改 P1。兩個長 job 各兩 worker 合計四個；單 job 可能較慢。若接近 P1 的 90 分鐘 Vitest 預算，依 README 調整管理工具常數至 3 並重新驗證，不能直接手補 drop-in。完整綠燈與新採樣仍是 ready 前門檻。
+
 OPS-21 只在 `qw2811569/portfolio-dashboard` 登記專屬 runner `jcv-code-dev-ci-portfolio-dashboard`，共同標籤只有 `self-hosted`、`linux`、`x64`、`jcv-code-dev-ci`。這台是已付費的開發機，不是正式機 `jcv-dev`；不掛 `jcv-dev` 或 P3／P4 的相容標籤，不修改 P1 repo。
 
 依 P1 Assistant 在 2026-11-17 的最新更正，操作順序固定為：

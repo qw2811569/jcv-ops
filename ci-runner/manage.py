@@ -30,6 +30,8 @@ SHA256 = 'baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40'
 ARCHIVE = f'actions-runner-linux-x64-{VERSION}.tar.gz'
 URL = f'https://github.com/actions/runner/releases/download/v{VERSION}/{ARCHIVE}'
 SLICE = 'jcv-code-dev-ci.slice'
+ALLOWED_CPUS = '8-11'
+VITEST_MAX_WORKERS = 2
 PATH = '/opt/gh-runner-tools/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
 MARKER = 'OPS-21-v1'
 CONFIG_ENTRY = '''import os,re,sys
@@ -83,7 +85,7 @@ def unit(repo):
     return f'jcv-code-dev-ci@{repo}.service'
 
 
-def slice_text(legacy=False):
+def slice_text(legacy=False, previous=False):
     return '''# OPS-21-v1
 [Unit]
 Description=Shared development CI budget
@@ -91,14 +93,21 @@ Description=Shared development CI budget
 CPUAccounting=yes
 MemoryAccounting=yes
 CPUQuota=400%
+CPU_SET
 MemoryMax=MEMORY_LIMIT
 TasksMax=4096
-'''.replace('MEMORY_LIMIT', '8G' if legacy else '12G').replace(
-        '# OPS-21-v1', '# OPS-21-v1' if legacy else '# OPS-22-v1')
+'''.replace('CPU_SET\n', '' if legacy or previous else f'AllowedCPUs={ALLOWED_CPUS}\n').replace(
+        'MEMORY_LIMIT', '8G' if legacy else '12G').replace(
+        '# OPS-21-v1', '# OPS-21-v1' if legacy else '# OPS-22-v1' if previous else '# OPS-22-v2')
 
 
-def service_text(repo, legacy=False):
+def service_text(repo, legacy=False, previous=False, workers=None):
     root = BASE / repo
+    workers = VITEST_MAX_WORKERS if workers is None else workers
+    # 只識別已授權的 2／3-worker 完整版本，調整常數後仍可從已安裝版升級。
+    need(workers in (2, 3), 'P1 Vitest workers 只支援 2 或 3；其他值須另行驗證')
+    vitest = (f'Environment="VITEST_MAX_WORKERS={workers}"\n'
+              if not legacy and not previous and repository(repo) == 'portfolio-dashboard' else '')
     return f'''# OPS-21-v1
 [Unit]
 Description=GitHub runner {OWNER}/{repository(repo)} on jcv-code-dev
@@ -118,7 +127,7 @@ Environment="RUNNER_TOOL_CACHE={root}/_work/_tool" "AGENT_TOOLSDIRECTORY={root}/
 Environment="TMPDIR={str(root / 'tmp') if legacy else '/tmp'}" "XDG_CACHE_HOME={root}/home/.cache"
 Environment="NPM_CONFIG_CACHE={root}/home/.npm" "PIP_CACHE_DIR={root}/home/.cache/pip"
 Environment="ACTIONS_RUNNER_DISABLE_UPDATE=1"
-Restart=on-failure
+{vitest}Restart=on-failure
 RestartSec=10
 KillMode=control-group
 TimeoutStopSec=120
@@ -135,7 +144,7 @@ ProtectControlGroups=yes
 RestrictSUIDSGID=yes
 [Install]
 WantedBy=multi-user.target
-'''.replace('# OPS-21-v1', '# OPS-21-v1' if legacy else '# OPS-22-v1')
+'''.replace('# OPS-21-v1', '# OPS-21-v1' if legacy else '# OPS-22-v1' if previous else '# OPS-22-v2')
 
 
 def metadata(key):
@@ -496,6 +505,7 @@ print('credential_paths_read=DENIED')
     print(output)
     print('sudo_noninteractive=DENIED groups=' + ','.join(map(str, os.getgrouplist(USER, record.pw_gid))))
     print(run(['systemctl', 'show', SLICE, '-p', 'CPUQuotaPerSecUSec', '-p', 'MemoryMax',
+               '-p', 'AllowedCPUs', '-p', 'EffectiveCPUs',
                '-p', 'CPUUsageNSec', '-p', 'MemoryCurrent', '-p', 'TasksCurrent']))
     print(json.dumps({'rootFreeBytes': shutil.disk_usage('/').free,
                       'dataFreeBytes': shutil.disk_usage('/mnt/data').free}))
@@ -526,6 +536,7 @@ def sample(seconds):
     # 每個樣本都是即時讀取；外層將 stdout 留存，與 job 起訖時間比對。
     for tick in range(seconds // 5 + 1):
         usage = run(['systemctl', 'show', SLICE, '-p', 'CPUUsageNSec', '-p', 'MemoryCurrent',
+                     '-p', 'AllowedCPUs', '-p', 'EffectiveCPUs',
                      '-p', 'CPUQuotaPerSecUSec', '-p', 'MemoryMax', '-p', 'ControlGroup'])
         cg = run(['systemctl', 'show', SLICE, '-p', 'ControlGroup', '--value'])
         cpu_stat = Path('/sys/fs/cgroup') / cg.lstrip('/') / 'cpu.stat' if cg else None
@@ -533,6 +544,7 @@ def sample(seconds):
                           'load': os.getloadavg(), 'slice': usage,
                           'cpuStat': cpu_stat.read_text() if cpu_stat and cpu_stat.exists() else None,
                           'memoryEvents': (Path('/sys/fs/cgroup') / cg.lstrip('/') / 'memory.events').read_text() if cg else None,
+                          'effectiveCpus': (Path('/sys/fs/cgroup') / cg.lstrip('/') / 'cpuset.cpus.effective').read_text().strip() if cg else None,
                           'rootFreeBytes': shutil.disk_usage('/').free,
                           'dataFreeBytes': shutil.disk_usage('/mnt/data').free}), flush=True)
         if tick < seconds // 5:
@@ -586,11 +598,11 @@ def quiescent():
     return instances
 
 
-def managed_unit(path, current, legacy):
+def managed_unit(path, current, *previous):
     need(path.is_file() and not path.is_symlink(), 'unit 缺失或是 symlink；不覆寫')
     info = path.stat()
     need(info.st_uid == 0 and not info.st_mode & 0o022
-         and path.read_text() in (current, legacy), 'unit 不是已知 OPS-21／OPS-22 內容；不覆寫')
+         and path.read_text() in (current, *previous), 'unit 不是已知 OPS-21／OPS-22 內容；不覆寫')
     dropins = path.with_name(path.name + '.d')
     need(not dropins.is_symlink() and (not dropins.exists() or not any(dropins.iterdir())),
          '仍有 drop-in；先核對並移除已知 ops21-tmpdir.conf，不刪未知設定')
@@ -602,12 +614,13 @@ def managed_unit(path, current, legacy):
 
 def upgrade():
     instances = quiescent()
-    targets = [(UNITS / SLICE, slice_text(), slice_text(legacy=True))]
-    targets.extend((UNITS / unit(i), service_text(i), service_text(i, legacy=True))
+    targets = [(UNITS / SLICE, slice_text(), slice_text(legacy=True), slice_text(previous=True))]
+    targets.extend((UNITS / unit(i), service_text(i), service_text(i, legacy=True),
+                    service_text(i, previous=True), service_text(i, workers=2), service_text(i, workers=3))
                    for i, _ in instances)
     # 所有前提先驗完，才寫任何 unit；舊內容留在 root 管理區供外層回退。
-    for path, current, legacy in targets:
-        managed_unit(path, current, legacy)
+    for path, current, *previous in targets:
+        managed_unit(path, current, *previous)
     cg = run(['systemctl', 'show', SLICE, '-p', 'ControlGroup', '--value'])
     if cg:
         need(cg.startswith('/') and '..' not in Path(cg).parts, 'slice cgroup 路徑不符')
@@ -615,10 +628,13 @@ def upgrade():
     backup = CONTROL / 'ops22-unit-backup'
     backup.mkdir(mode=0o700, exist_ok=True)
     need(not backup.is_symlink(), '備份目錄是 symlink；不覆寫')
-    for path, current, legacy in targets:
+    for path, current, *_ in targets:
         before = path.read_text()
         if before != current:
-            safe_write(backup / path.name, before)
+            source_backup = backup / hashlib.sha256(before.encode()).hexdigest()
+            need(not source_backup.is_symlink(), '版本備份目錄是 symlink；不覆寫')
+            source_backup.mkdir(mode=0o700, exist_ok=True)
+            safe_write(source_backup / path.name, before)
             temporary = path.with_name(path.name + '.ops22-next')
             need(not temporary.exists() and not temporary.is_symlink(), '升級暫存已存在；保留原件')
             temporary.write_text(current)
@@ -690,7 +706,8 @@ def cleanup(days, min_free_gib, delete):
 def plan(action, repo):
     print(json.dumps({'mode': 'dry-run; no writes, no token read', 'action': action, 'repo': repo,
                       'host': 'jcv-code-dev', 'base': str(BASE), 'version': VERSION, 'sha256': SHA256,
-                      'slice': {'CPUQuota': '400%', 'MemoryMax': '12G', 'Nice': 10},
+                      'slice': {'CPUQuota': '400%', 'AllowedCPUs': ALLOWED_CPUS, 'MemoryMax': '12G', 'Nice': 10},
+                      'p1VitestMaxWorkers': VITEST_MAX_WORKERS,
                       'tmpdir': '/tmp; PrivateTmp=yes; root disk',
                       'instances': [{'instance': r, 'repo': repository(r), 'name': name(r),
                                      'directory': str(BASE / r), 'unit': unit(r), 'labels': labels(r)}
