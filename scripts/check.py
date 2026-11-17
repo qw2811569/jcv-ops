@@ -40,6 +40,7 @@ def main():
     run([sys.executable, '-B', str(ROOT / 'scripts/test_workflow_source.py')])
     run([sys.executable, '-B', str(ROOT / 'ci-control/test_ci_control.py')])
     run([sys.executable, '-B', str(ROOT / 'ci-control/test_public_lanes.py')])
+    run([sys.executable, '-B', str(ROOT / 'ci-runner/test_manage.py')])
     run([sys.executable, '-B', str(ROOT / 'scripts/test_drift_check.py')])
     run([sys.executable, '-B', str(ROOT / 'tools/test_dev_boot.py')])
     run([sys.executable, '-B', str(ROOT / 'imap-monitor/test_control.py')])

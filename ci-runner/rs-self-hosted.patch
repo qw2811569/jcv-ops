@@ -1,0 +1,57 @@
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -8,15 +8,8 @@
+ # 沒有 CI，那些 gate 搬過來就等於降級成裝飾——replacement PR 也就無法宣稱
+ # 與原本主 repo 的 gate 等價。所以 CI 是遷移的前置條件，不是附帶工作。
+ #
+-# runner 選擇：hosted。
+-# 姊妹 repo portfolio-dashboard 當初把全部 job 搬去 self-hosted，是因為它每月
+-# 用掉約 6000 分鐘、超過 private repo 免費額度 2000 分鐘而被 billing 擋。
+-# 那件事**不適用這裡**：portfolio-dashboard 現在 100% 跑 self-hosted，hosted
+-# 用量近乎零；而本 repo 的測試是 15 支 node 內建 test，無 build、無瀏覽器
+-# （browser 那組另外分工作，見下），單次分鐘級。
+-# 另一個現實限制：`jcv-dev-runner` 註冊在 portfolio-dashboard 底下，是 repo 級
+-# 的，個人帳號沒有 org-level runner 可共用——要用 self-hosted 就得在 VM 上再
+-# 註冊一台，那是 VM mutation，需要另外授權。先用 hosted，額度真的不夠再談。
++# runner：CI_HOSTED_AVAILABLE=true 用 hosted；其餘用開發機專用無 sudo runner。
++# 系統套件由 OPS 外層預裝；workflow 不借用開發者家目錄或 sudo。
+ 
+ on:
+   # 刻意**不加 `branches:` 過濾**。
+@@ -42,7 +35,7 @@
+ 
+ jobs:
+   forecast-registry:
+-    runs-on: ubuntu-latest
++    runs-on: ${{ vars.CI_HOSTED_AVAILABLE == 'true' && 'ubuntu-latest' || fromJSON('["self-hosted","jcv-code-dev-ci"]') }}
+     steps:
+       - name: Checkout
+         uses: actions/checkout@v4
+@@ -55,7 +48,7 @@
+           python3 .claude/skills/decision-calibration/scripts/check_registry_commits.py
+ 
+   test:
+-    runs-on: ubuntu-latest
++    runs-on: ${{ vars.CI_HOSTED_AVAILABLE == 'true' && 'ubuntu-latest' || fromJSON('["self-hosted","jcv-code-dev-ci"]') }}
+     steps:
+       - name: Checkout
+         uses: actions/checkout@v4
+@@ -79,6 +72,7 @@
+       # 本機 macOS 有 ffmpeg 所以一直是綠的，ubuntu runner 沒有，於是同一支測試本機綠 CI 紅。
+       # 修法是把 decoder 裝給驗證者，不是把測試 skip 掉——skip 等於把那一關的牙拔掉。
+       - name: 'Install ffmpeg（卡圖 RGBA decoder，check-card-source-alignment 需要）'
++        if: runner.environment == 'github-hosted'
+         run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+ 
+       - name: 'witness: ffmpeg 真的在（缺了就該紅在這裡，不是紅在測試裡）'
+--- a/.github/workflows/forecast-registry.yml
++++ b/.github/workflows/forecast-registry.yml
+@@ -9,7 +9,7 @@
+ 
+ jobs:
+   forecast-registry-main:
+-    runs-on: ubuntu-latest
++    runs-on: ${{ vars.CI_HOSTED_AVAILABLE == 'true' && 'ubuntu-latest' || fromJSON('["self-hosted","jcv-code-dev-ci"]') }}
+     steps:
+       - name: Checkout full history
+         uses: actions/checkout@v4

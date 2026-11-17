@@ -1,0 +1,233 @@
+#!/usr/bin/python3
+"""隔離契約及失敗路徑；不使用 sudo、網路、GitHub 或現役服務。"""
+import contextlib
+import importlib.util
+import io
+import json
+from pathlib import Path
+import subprocess
+import tarfile
+import tempfile
+import types
+import unittest
+from unittest.mock import patch
+import receipt
+
+SPEC = importlib.util.spec_from_file_location('runner_manage', Path(__file__).with_name('manage.py'))
+m = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(m)
+
+
+class RunnerTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.base = self.root / 'gh-runner'
+        self.control = self.base / '_control'
+        self.units = self.root / 'units'
+        self.control.mkdir(parents=True)
+        self.units.mkdir()
+        (self.control / 'owner').write_text(m.MARKER + '\n')
+        self.record = types.SimpleNamespace(pw_uid=999, pw_gid=999)
+        for key, value in [('BASE', self.base), ('CONTROL', self.control), ('UNITS', self.units)]:
+            p = patch.object(m, key, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_labels_never_claim_production(self):
+        for repo in m.REPOS:
+            self.assertNotIn('jcv-dev', m.labels(repo))
+            self.assertIn('jcv-code-dev-ci', m.labels(repo))
+        self.assertEqual(m.labels('portfolio-dashboard'), ['self-hosted', 'linux', 'x64', 'jcv-code-dev-ci'])
+        self.assertEqual(m.labels('jcv-podcast')[-2:], ['jcv-ci-1', 'jcv-podcast'])
+        self.assertEqual(m.labels('jcv-courses')[-2:], ['jcv-ci-1', 'p4'])
+
+    def test_budget_is_shared_and_home_hidden(self):
+        self.assertIn('CPUQuota=400%', m.slice_text())
+        self.assertIn('MemoryMax=8G', m.slice_text())
+        for repo in m.REPOS:
+            text = m.service_text(repo)
+            for expected in ['Slice=' + m.SLICE, 'Nice=10', 'User=ghrunner', 'ProtectHome=yes',
+                             'NoNewPrivileges=yes', 'KillMode=control-group', 'ProtectSystem=strict']:
+                self.assertIn(expected, text)
+            self.assertIn('ReadWritePaths=' + str(self.base / repo), text)
+            self.assertNotIn('/home/chenkuichen', text)
+
+    def test_dry_run_never_reads_token_or_runs_host_commands(self):
+        with patch.object(m, 'host_gate', side_effect=AssertionError), patch.object(m, 'read_token', side_effect=AssertionError):
+            with patch.object(m.sys, 'argv', ['manage.py', 'install', 'jcv-ops']), contextlib.redirect_stdout(io.StringIO()) as out:
+                m.main()
+        data = json.loads(out.getvalue())
+        self.assertEqual(data['mode'], 'dry-run; no writes, no token read')
+
+    def test_host_guard_rejects_formal_before_metadata(self):
+        with patch.object(m.os, 'geteuid', return_value=0), patch.object(m.platform, 'system', return_value='Linux'), \
+                patch.object(m.platform, 'machine', return_value='x86_64'), \
+                patch.object(m.socket, 'gethostname', return_value='jcv-dev'), \
+                patch.object(m, 'metadata', side_effect=AssertionError):
+            with self.assertRaisesRegex(RuntimeError, 'hostname'):
+                m.host_gate()
+
+    def test_metadata_project_mismatch_rejected(self):
+        with patch.object(m.os, 'geteuid', return_value=0), patch.object(m.platform, 'system', return_value='Linux'), \
+                patch.object(m.platform, 'machine', return_value='x86_64'), \
+                patch.object(m.socket, 'gethostname', return_value='jcv-code-dev'), \
+                patch.object(m, 'metadata', side_effect=['jcv-code-dev', 'wrong-project']):
+            with self.assertRaisesRegex(RuntimeError, 'project'):
+                m.host_gate()
+
+    def test_existing_file_never_overwritten(self):
+        target = self.units / m.SLICE
+        target.write_text('unrelated')
+        with self.assertRaisesRegex(RuntimeError, '拒絕覆寫'):
+            m.safe_write(target, m.slice_text())
+        self.assertEqual(target.read_text(), 'unrelated')
+
+    def test_token_only_in_clean_child_environment(self):
+        token = 'SYNTHETIC_TEST_TOKEN_ONLY'
+        result = types.SimpleNamespace(returncode=0)
+        with patch.object(m.subprocess, 'run', return_value=result) as call:
+            m.as_user('jcv-ops', ['./config.sh', '--unattended'], token)
+        argv = call.call_args.args[0]
+        args = call.call_args.kwargs
+        self.assertNotIn(token, ' '.join(argv))
+        self.assertEqual(args['env']['ACTIONS_RUNNER_INPUT_TOKEN'], token)
+        self.assertNotIn('GH_TOKEN', args['env'])
+        self.assertEqual(args['stdout'], subprocess.DEVNULL)
+        self.assertEqual(args['stderr'], subprocess.DEVNULL)
+
+    def test_bad_cached_hash_stops_before_extraction(self):
+        (self.control / m.ARCHIVE).write_bytes(b'not-an-official-archive')
+        with self.assertRaisesRegex(RuntimeError, 'SHA256'):
+            m.archive()
+
+    def test_tar_escape_rejected(self):
+        archive = self.root / 'bad.tar'
+        with tarfile.open(archive, 'w') as package:
+            item = tarfile.TarInfo('../../escape')
+            item.size = 1
+            package.addfile(item, io.BytesIO(b'x'))
+        with tarfile.open(archive) as package:
+            with self.assertRaises(tarfile.FilterError):
+                package.extractall(self.base, filter='data')
+
+    def instance(self):
+        repo = 'jcv-ops'
+        root = self.base / repo
+        root.mkdir()
+        (root / '.runner').write_text('fixture; no credential')
+        (self.control / (repo + '.json')).write_text(json.dumps({'marker': m.MARKER}))
+        (self.units / m.unit(repo)).write_text(m.service_text(repo))
+        return repo, root
+
+    def test_failed_unregister_keeps_data(self):
+        repo, root = self.instance()
+        with patch.object(m, 'owned'), patch.object(m, 'account'), patch.object(m, 'safe_write'), \
+                patch.object(m, 'run'), patch.object(m, 'stopped'), patch.object(m, 'read_token', return_value='SAMPLE'), \
+                patch.object(m, 'as_user', side_effect=RuntimeError('rejected')):
+            with self.assertRaisesRegex(RuntimeError, 'rejected'):
+                m.remove(repo)
+        self.assertTrue(root.exists())
+        self.assertTrue((self.control / (repo + '.json')).exists())
+
+    def test_remove_orders_stop_unregister_then_delete(self):
+        repo, root = self.instance()
+        events = []
+        def unregister(*args):
+            self.assertTrue(root.exists())
+            events.append('unregister')
+            (root / '.runner').unlink()
+        with patch.object(m, 'owned'), patch.object(m, 'account'), patch.object(m, 'safe_write'), \
+                patch.object(m, 'run', side_effect=lambda argv: events.append(argv[1]) or ''), \
+                patch.object(m, 'stopped', side_effect=lambda repo: events.append('stopped')), \
+                patch.object(m, 'read_token', return_value='SAMPLE'), patch.object(m, 'as_user', side_effect=unregister), \
+                contextlib.redirect_stdout(io.StringIO()):
+            m.remove(repo)
+        self.assertEqual(events[:3], ['disable', 'stopped', 'unregister'])
+        self.assertFalse(root.exists())
+        self.assertFalse((self.units / m.unit(repo)).exists())
+
+    def test_destroy_requires_remote_readback_and_no_instances(self):
+        with patch.object(m, 'owned'), patch.object(m, 'account'), patch.object(m, 'run', side_effect=AssertionError):
+            with self.assertRaisesRegex(RuntimeError, 'GitHub'):
+                m.destroy(False)
+            (self.control / 'jcv-ops.json').write_text('{}')
+            with self.assertRaisesRegex(RuntimeError, '未 remove'):
+                m.destroy(True)
+
+    def test_install_existing_instance_stops_before_token_or_download(self):
+        (self.base / 'jcv-ops').mkdir()
+        with patch.object(m, 'owned'), patch.object(m, 'account'), \
+                patch.object(m, 'archive', side_effect=AssertionError), patch.object(m, 'read_token', side_effect=AssertionError):
+            with self.assertRaisesRegex(RuntimeError, '已存在'):
+                m.install('jcv-ops')
+
+    def test_install_happy_path_never_runs_runner_as_root(self):
+        cached = self.root / 'runner.tar'
+        with tarfile.open(cached, 'w') as package:
+            for filename in ('run.sh', 'config.sh'):
+                item = tarfile.TarInfo(filename)
+                item.size = 0
+                package.addfile(item, io.BytesIO())
+        calls = []
+        with patch.object(m, 'owned'), patch.object(m, 'account', return_value=self.record), \
+                patch.object(m.shutil, 'disk_usage', return_value=types.SimpleNamespace(free=20*1024**3)), \
+                patch.object(m, 'archive', return_value=cached), patch.object(m.os, 'chown'), \
+                patch.object(m, 'read_token', return_value='SYNTHETIC'), patch.object(m, 'safe_write'), \
+                patch.object(m, 'as_user') as runner, patch.object(m, 'run', side_effect=lambda argv: calls.append(argv)), \
+                contextlib.redirect_stdout(io.StringIO()):
+            m.install('jcv-ops')
+        self.assertEqual(runner.call_args.args[0], 'jcv-ops')
+        self.assertNotIn('SYNTHETIC', runner.call_args.args[1])
+        self.assertTrue((self.base / 'jcv-ops/_work/_tool').is_dir())
+        self.assertEqual(calls[-1], ['systemctl', 'enable', '--now', m.unit('jcv-ops')])
+
+
+class ReceiptTests(unittest.TestCase):
+    def setUp(self):
+        self.sha = 'a'*40
+        self.runner = {'id': 7, 'name': m.name('jcv-ops'), 'status': 'online', 'busy': False,
+                       'labels': [{'name': label} for label in m.labels('jcv-ops')]}
+        self.workflow = {'head_sha': self.sha, 'status': 'completed', 'conclusion': 'success',
+                         'html_url': 'https://github.com/example/actions/runs/1', 'run_attempt': 2}
+        self.job = {'name': 'check', 'status': 'completed', 'conclusion': 'success',
+                    'runner_id': 7, 'runner_name': m.name('jcv-ops'),
+                    'html_url': 'https://github.com/example/actions/runs/1/job/2',
+                    'started_at': '2026-11-17T00:00:00Z', 'completed_at': '2026-11-17T00:00:12Z'}
+
+    def collect(self):
+        with patch.object(receipt, 'pages', side_effect=[[self.runner], [self.job]]), \
+                patch.object(receipt, 'api', return_value=self.workflow):
+            return receipt.collect('jcv-ops', 1, self.sha)
+
+    def test_exact_head_actual_runner_success(self):
+        result = self.collect()
+        self.assertEqual(result['status'], 'PASS')
+        self.assertEqual(result['jobs'][0]['seconds'], 12)
+        self.assertEqual(result['runAttempt'], 2)
+
+    def test_hosted_success_does_not_count(self):
+        self.job['runner_name'] = 'GitHub Actions 1'
+        self.job['runner_id'] = 999
+        self.assertEqual(self.collect()['status'], 'FAIL')
+
+    def test_other_sha_rejected(self):
+        self.workflow['head_sha'] = 'b'*40
+        self.assertEqual(self.collect()['status'], 'FAIL')
+
+    def test_skipped_only_not_green(self):
+        self.job['conclusion'] = 'skipped'
+        self.assertEqual(self.collect()['status'], 'FAIL')
+
+    def test_extra_production_label_rejected(self):
+        self.runner['labels'].append({'name': 'jcv-dev'})
+        self.assertEqual(self.collect()['status'], 'FAIL')
+
+    def test_missing_timing_rejected(self):
+        self.job['started_at'] = None
+        self.assertEqual(self.collect()['status'], 'FAIL')
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)

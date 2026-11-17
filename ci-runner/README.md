@@ -1,0 +1,177 @@
+# OPS-21：讓 CI 改在開發機跑
+
+這套工具把 CI 放在已付費的 `jcv-code-dev`，不新增 VM，也不使用 GitHub hosted 分鐘。**程式交付不等於已上線**；要有本次 runner／job／主機收據才可說 CI 恢復。本人不用提供或貼出 token；系統操作由 Assistant 外層代跑。
+
+## 計畫與邊界
+
+本票決策見根目錄 `PLAN.md` 的 OPS-21 條目；這裡是同一計畫的操作細節。U1＝專用帳號與共同資源上限，U2＝安裝／回退工具與隔離測試，U3＝本 repo workflow、RS patch、P1 說明與原生驗收。只改本 repo 的任務路徑，不執行正式機操作、不開 `jcv-ci-1`、不動帳單、不改 repo 可見性。
+
+- 每庫一個持續運作的 runner，一個實例同時只接一個 job；不是五個 job 各可用四核。
+- 五個服務共同進 `jcv-code-dev-ci.slice`。slice 是 systemd 的共同資源容器，`CPUQuota=400%` 代表整組最多用約四核 CPU；開發機有十二核，保留其餘計算容量給開發。`MemoryMax=8G` 是整組硬上限，超量可能讓 job 被 OOM 終止，不能因此當綠燈。`Nice=10` 讓 CI 的 CPU 優先度低於一般開發程序。
+- CPU quota 限制的是 CI 的 CPU 時間，不保證全機 load average 小於四，也不等同磁碟／網路上限。`sample` 同時留全機 load 與 slice 計數，不能把其他工作的負載算成 CI。
+- `ghrunner` 是專用系統帳號，nologin、無補充群組、無 sudo。服務額外用 `ProtectHome=yes`、`NoNewPrivileges=yes`、唯讀系統及固定可寫實例目錄。五庫共用帳號，這不是容器或每庫不同 UID 的隔離；只接本人信任的私有 repo 程式。
+- runner、`_work`、HOME、工具快取與 TMPDIR 都在 `/mnt/data/gh-runner/<repo>/`。systemd 的私有 `/tmp` 仍由 OS 管理，job 應沿 TMPDIR；不可宣稱根碟零寫入。磁碟不足會停止安裝，不自動清別人的檔案。
+- root 管理狀態放 `_control/`，job 讀不到；服務固定以 `ghrunner` 執行，不從 job 目錄讀任何 root 執行腳本。不使用舊的 `ci-control/` 喚醒機制。
+
+| repo | runner 名稱 | labels（除共同的 self-hosted、linux、x64、jcv-code-dev-ci） |
+| --- | --- | --- |
+| portfolio-dashboard | jcv-code-dev-ci-portfolio-dashboard | 無 |
+| jcv-ops | jcv-code-dev-ci-jcv-ops | 無 |
+| jcv-self-media | jcv-code-dev-ci-jcv-self-media | 無 |
+| jcv-courses | jcv-code-dev-ci-jcv-courses | jcv-ci-1、p4 |
+| jcv-podcast | jcv-code-dev-ci-jcv-podcast | jcv-ci-1、jcv-podcast |
+
+`jcv-ci-1` 在這裡只是相容既有 workflow 的 label，並未開啟那台機器。**任何實例都不掛 `jcv-dev`**。P1 的路由與變數順序見 [handoffs.md](handoffs.md)。
+
+## 版本與秘密
+
+固定 `actions/runner v2.338.2`，官方 linux-x64 archive SHA256：
+
+```text
+baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40
+```
+
+來源：[GitHub 官方 release](https://github.com/actions/runner/releases/tag/v2.338.2)，2026-11-17 本次以 Moli 讀回，與外層 `gh api` 的 `BEGIN SHA linux-x64` 相符。下載、cache 再用時都驗 hash，解壓用 Python `tarfile` 的 `data` filter 擋路徑跳脫。關閉自動更新是為了釘版本；GitHub 要求禁用自動更新的 runner 在新版本發布後 63 天內更新，重大安全更新可立即拒派，見[官方更新要求](https://docs.github.com/en/actions/hosting-your-own-runners/managing-self-hosted-runners/autoscaling-with-self-hosted-runners#runner-software-updates-on-self-hosted-runners)。到期前另票更新 pin 與 hash，不靠舊 runner 一直跑。
+
+註冊／移除 token 只能由 `gh api --jq .token` 直接 pipe stdin。工具放在子程序的 `ACTIONS_RUNNER_INPUT_TOKEN` 環境，從不放 argv、不印 config 輸出、不存 token 檔；不用 `tee`、`set -x` 或 command substitution。runner 自己的 `.credentials*` 是持久連線憑證，必須留在權限受限的資料碟，不能貼出或當 proof 上傳。外層不要開這些檔案。
+
+## 外層執行前
+
+以下都在本票工作樹執行，**worker 不執行 sudo、GitHub 寫入或安裝**。先核對 reviewed commit，固定於該版本，不拿未審工作檔安裝；命令失敗即停並留 exit code，不加 `|| true` 讓流程假通過。本文中的 `<SHA>`、`<RUN_ID>`、`<REMOTE_DEFAULT_BRANCH>` 是外層查出的真值，不能原樣執行。
+
+```bash
+cd /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-21-ci-runner-repo-ci
+git status --short
+git rev-parse HEAD
+python3 /home/chenkuichen/.config/jcv-development/shared-context.py check
+python3 -B ci-runner/manage.py prepare
+python3 -B ci-runner/manage.py install jcv-podcast
+python3 -B ci-runner/manage.py remove jcv-podcast
+python3 -B ci-runner/manage.py destroy
+python3 -B scripts/check.py
+```
+
+沒有 `--apply` 時所有管理 action 都只列 JSON，不讀 stdin、不存檔、不註冊。`sample` 是獨立唯讀觀測入口。shared-context 在 worker 因鎖檔唯讀 exit 3，外層本次已提供 revision 139／state SHA `bf7e7fffc494317493b09fc732270e21fac74889465cb899cdafd282db0daaba` 的 PASS；這是外層收據，不是 worker 親跑成功。真正安裝當下仍重跑。
+
+準備帳號與共用 slice，檢查權限及工具：
+
+```bash
+sudo -n python3 -I ci-runner/manage.py prepare --apply
+sudo -n python3 -I ci-runner/manage.py inspect --apply
+sudo -n python3 -I ci-runner/manage.py tools --apply
+```
+
+`inspect` 以 ghrunner 的真 UID、清空群組讀取本人家目錄及 gh／gcloud／Codex／.env 路徑，要求 `DENIED`；再檢查不可用 sudo。若此步失敗，**不得註冊或啟動**。slice 尚未啟動時其計數可為零；第一次 runner 起來後必須再讀。
+
+已讀工作流的需求：P3 Node `24.13.1`、Python `3.12` 與另一 job 的 `3.13`；P4 Node `24`、系統 Python3、Chromium 的 OS 依賴與中文字型；OPS Python `3.12`、Node `22`；RS Node `22`、Python3、ffmpeg；P1 由 P1 核對。`tools` 用乾淨 PATH 在 ghrunner 下列版本與 `MISSING`，不借用本人 `~/.local/`。workflow 的 setup-python／setup-node 可將缺的版本安裝到各實例 `_work/_tool`；要用真 job 證明，不把工具存在當已驗。系統工具缺少時由外層安裝到 `/usr` 或獨立 `/opt/gh-runner-tools/`，禁止裝進本人家目錄；工具不會自動執行 apt。
+
+常見 Ubuntu 24.04 套件候選（先核對本機 OS／已裝版本，只裝實際缺項）：`git curl ca-certificates libicu74 libssl3t64 zlib1g liblttng-ust1t64 libkrb5-3`；Chromium 常需 `libnss3 libatk1.0-0t64 libatk-bridge2.0-0t64 libcups2t64 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libasound2t64 libpango-1.0-0 libcairo2 fonts-noto-cjk`；RS 另需 `ffmpeg`。實際依已鎖 Playwright 版本與當機套件為準，無 docker／podman 不是本票安裝項。
+
+## 安裝五個實例
+
+先由外層確認五庫仍是 private，runner 清單沒有同名；不要用 `--replace` 搶既有實例。以下是外層專用指令，registration token 不顯示於輸出；`set +x` 和 `pipefail` 必須在同一個外層 shell 生效。
+
+```bash
+set +x
+set -o pipefail
+gh api -X POST repos/qw2811569/portfolio-dashboard/actions/runners/registration-token --jq .token | sudo -n python3 -I ci-runner/manage.py install portfolio-dashboard --apply
+gh api -X POST repos/qw2811569/jcv-ops/actions/runners/registration-token --jq .token | sudo -n python3 -I ci-runner/manage.py install jcv-ops --apply
+gh api -X POST repos/qw2811569/jcv-self-media/actions/runners/registration-token --jq .token | sudo -n python3 -I ci-runner/manage.py install jcv-self-media --apply
+gh api -X POST repos/qw2811569/jcv-courses/actions/runners/registration-token --jq .token | sudo -n python3 -I ci-runner/manage.py install jcv-courses --apply
+gh api -X POST repos/qw2811569/jcv-podcast/actions/runners/registration-token --jq .token | sudo -n python3 -I ci-runner/manage.py install jcv-podcast --apply
+sudo -n python3 -I ci-runner/manage.py inspect --apply
+```
+
+同名遠端 runner 檢查範例，五庫各查；不把 `0` 以外的結果當空：
+
+```bash
+gh api repos/qw2811569/jcv-podcast --jq .private
+gh api --paginate repos/qw2811569/jcv-podcast/actions/runners --jq '.runners[] | {id,name,status,busy,labels:[.labels[].name]}'
+```
+
+安裝後服務若失敗，保留狀態、先查 `systemctl status jcv-code-dev-ci@<repo>.service`，不要 dump `.credentials` 或把整份 `_diag` 貼到公開 log。外層可查無秘密的 listener 錯誤；仍不通就按回退清理，不能略過 SHA／帳號／主機 gate。
+
+## 驗真 job 與切開關
+
+全部命令由外層執行，收據只寫本工作樹 `.tmp/ops21-proof/`，不得 commit。先建立目錄；用另一個外層 terminal 在 dispatch **之前**啟動採樣，持續到 job 結束。需要更長時再開下一段，不能事後補樣本：
+
+```bash
+mkdir -p .tmp/ops21-proof
+python3 -B ci-runner/manage.py sample --seconds 1800 > .tmp/ops21-proof/load.jsonl
+```
+
+同時保存 `inspect --apply`、`tools --apply`、`systemctl cat jcv-code-dev-ci.slice` 及五個 service 的真輸出。活躍時 `CPUQuotaPerSecUSec=4s`、`MemoryMax=8589934592`；每服務必須 `User=ghrunner`、`Nice=10`、`Slice=jcv-code-dev-ci.slice`。採樣內 `cpuStat` 的使用量增量與相隔秒數可算平均 CPU 核數；quota 的短時間排程誤差和主機其他工作要分開解讀。
+
+GitHub dispatch 接受 branch/tag，不以 `<SHA>` 冒充 ref。外層可建立一個只指向已核准 commit 的臨時 ref `ops21-ci-proof`，不改 repo 檔案；先確認同名 ref 不存在，存在就停：
+
+```bash
+gh api repos/qw2811569/jcv-podcast/commits/<REMOTE_DEFAULT_BRANCH> --jq .sha
+gh api -X POST repos/qw2811569/jcv-podcast/git/refs -f ref=refs/heads/ops21-ci-proof -f sha=<SHA>
+```
+
+P3 順序例外已由 Assistant 於本次同意：現有 dispatch 沒有 override，hosted 又已被拒，故 runner 在線且 inspect 通過後可暫設 false。先讀原值，預期 `true`；成功保留 false，失敗還原 true，留失敗收據：
+
+```bash
+gh variable get CI_HOSTED_AVAILABLE --repo qw2811569/jcv-podcast
+gh variable set CI_HOSTED_AVAILABLE --repo qw2811569/jcv-podcast --body false
+gh workflow run podcast-ci.yml --repo qw2811569/jcv-podcast --ref ops21-ci-proof
+gh run list --repo qw2811569/jcv-podcast --branch ops21-ci-proof --event workflow_dispatch --limit 5
+gh run watch <RUN_ID> --repo qw2811569/jcv-podcast --exit-status
+python3 -B ci-runner/receipt.py jcv-podcast <RUN_ID> --expect-sha <SHA> > .tmp/ops21-proof/p3.json
+```
+
+P4 同樣從已核 SHA 建臨時 ref，dispatch 已有 `runner=self-hosted`，先綠才改變數；`imap-tests` 也要真的執行成功：
+
+```bash
+gh workflow run p4-ci.yml --repo qw2811569/jcv-courses --ref ops21-ci-proof -f runner=self-hosted
+gh run watch <RUN_ID> --repo qw2811569/jcv-courses --exit-status
+python3 -B ci-runner/receipt.py jcv-courses <RUN_ID> --expect-sha <SHA> > .tmp/ops21-proof/p4.json
+gh variable set CI_HOSTED_AVAILABLE --repo qw2811569/jcv-courses --body false
+```
+
+OPS 需要外層在審查通過後將本票 branch 推到遠端才能測修改後的 workflow；worker 不 push，也**不能先 ready 讓 Herdr 自動合併再補驗收**。外層推送已審 SHA 後才從該 branch dispatch，固定 `--expect-sha` 為 reviewed commit：
+
+```bash
+gh variable set CI_HOSTED_AVAILABLE --repo qw2811569/jcv-ops --body false
+gh workflow run check.yml --repo qw2811569/jcv-ops --ref task/21-ci-runner-repo-ci
+gh run watch <RUN_ID> --repo qw2811569/jcv-ops --exit-status
+python3 -B ci-runner/receipt.py jcv-ops <RUN_ID> --expect-sha <SHA> > .tmp/ops21-proof/ops.json
+```
+
+`receipt.py` 只讀 API，要求 workflow 與實際 job 都 success、SHA 相符、job runner ID／name 與現在線上的專屬實例相符、label 完全符合白名單；hosted 綠燈、排隊、skipped 或錯 SHA 都不能替代。收據包含每個 job URL、秒數及時間，需與 load 樣本重疊。RS 與 P1 要在各自改標籤票完成後照同法驗證；本票最低門檻是 P3、P4、OPS，但仍保留 P1／RS 的未證明狀態。
+
+建議 12/1 不自動切回 hosted；先確認免費額度確實重置與開發負載，再由各 repo 決定是否設 true，避免立刻耗完同一帳號的共用分鐘。
+
+## 回退與實際演練
+
+本票要在單一實例真跑一次，建議 OPS 完成綠燈且無工作時移除，再重新註冊並重跑綠燈。先用 GitHub API 看 `busy=false`；如果忙就等 job 完成，不取消別人的 job。`remove` 會停服務、檢查 cgroup 沒剩程序、以 ghrunner 執行 `config.sh remove`，成功才刪實例；失敗則保留資料和狀態。remove token 與 registration token 是不同 API。
+
+```bash
+python3 -B ci-runner/manage.py remove jcv-ops
+gh api -X POST repos/qw2811569/jcv-ops/actions/runners/remove-token --jq .token | sudo -n python3 -I ci-runner/manage.py remove jcv-ops --apply
+gh api repos/qw2811569/jcv-ops/actions/runners --jq '[.runners[] | select(.name == "jcv-code-dev-ci-jcv-ops")] | length'
+test ! -e /mnt/data/gh-runner/jcv-ops
+systemctl is-active jcv-code-dev-ci@jcv-ops.service
+```
+
+預期遠端計數 `0`、目錄不存在、服務 `inactive`（`is-active` 此時預期 exit 3，須獨立記錄，不能因不是零就誤以為解除失敗）。保留移除前／後 ID 與輸出，再沿安裝入口重建；新 ID 應不同，驗新 job 綠，不能只證明服務重啟。
+
+完整回退則先停止新增派工、對五庫逐一移除，五庫清單都確認該名稱消失，再執行：
+
+```bash
+python3 -B ci-runner/manage.py destroy
+sudo -n python3 -I ci-runner/manage.py destroy --apply --github-empty-confirmed
+getent passwd ghrunner
+test ! -e /mnt/data/gh-runner
+```
+
+最後 `getent` 預期查無帳號；不自動把 hosted 開回去，因為目前額度用完仍會被拒。要切回 hosted 時由外層記錄各庫原值後設 true；P1 規則照 P1 的決定。臨時 `ops21-ci-proof` ref 也由外層在收據保存後刪除，不刪其他 branch。
+
+## ready 前的證據
+
+- 已完成本機 dry-run、正負測試與全專案 `python3 -B scripts/check.py`，不能代替原生驗收。
+- 外層附五庫 runner 清單；P3／P4／OPS 至少各一份 `receipt.py` PASS 的真 job URL。
+- 外層附 ghrunner 的 `home_read=DENIED`、`credential_paths_read=DENIED`、sudo 拒絕、共同 slice 設定與 job 期間實測。
+- 外層附一次單實例真正 unregister、遠端消失、目錄移除、重建與新綠燈。
+- proof 第一行說明「實際在哪台跑、是否新增費用」，未上線就明說還沒上線。列 P1／RS 尚未切換、skipped、回退未實演等真實缺口。缺最低門檻時維持 Working，不 ready；ready 會自動合併。
+- 一個 recipe artifact 收納以上收據，手機／桌面預覽都確認後才 `ready --proof`。不要把憑證檔、token 或完整 runner diag 收進 proof。
