@@ -1,6 +1,6 @@
 # 2026-11-17 帳本重新部署執行清單
 
-**已執行**：Assistant於11/17 03:14–03:19完成部署與daily；首日報告為/var/lib/jcv-imap/prediction-ledger/daily/5ef1dfa1a48979cf2fd7b265c1a2215bad46503d3ee5e6b157b118f9e81584f0.json，interrupted／樣本0，GitHub備份與15:10自然主流程仍待核。本人不用動手。下方為已執行操作的保留清單，03:25已補齊全部兩批manifest／receipt／事件SHA；接續等15:10自然主流程與P4備份，不重做安裝。原建議09:14由Assistant改於同樣安全的03:14執行。
+**已執行**：Assistant於11/17 03:14–03:19完成部署與daily；首日報告為/var/lib/jcv-imap/prediction-ledger/daily/5ef1dfa1a48979cf2fd7b265c1a2215bad46503d3ee5e6b157b118f9e81584f0.json，interrupted／樣本0，三次自然主流程已核為原有C11 STOP；site仍10/30舊版，帳本採用重試由P4 JC-71查，既有四批GitHub備份已核通過。本人不用動手。下方為已執行操作的保留清單，03:25已補齊全部兩批manifest／receipt／事件SHA；16:29已完成主流程／site影響診斷，維持現狀、不回退；接續P4批次PR與proof，不重做安裝。原建議09:14由Assistant改於同樣安全的03:14執行。
 
 本單從台北09:14開始，沿用已核准候選07ae、C09回退基底52d0；JC-60另案，不換包。每條正式命令完成後先核該次真收據，再執行下一條，不批次串接。
 
@@ -159,3 +159,11 @@ python3 -B /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-11-ta
 5. 部署後收據與本次兩minor文字修正一併提交、整案PR／秘密掃描及最終commit對應review紀錄依Herdr規則辦理。第十輪只審49a80ef，不冒稱它審過後續文件提交；Assistant已指定本次兩文字不再另加審查輪。未完成正式／GitHub／proof前不ready。
 
 開發驗收已通過；只補文件與唯讀probe不重跑Node／完整project。新清單2772、二十個控制來源、P4 tar07ae與C09回退52d0均未改，正式新point尚未建立。
+
+## 16:29診斷後的接續
+
+三次自然publisher已由不可變收據與journal確認C11／G-DATA-03／exit2，site stopped仍更新、current與marketTradeDate仍10/30；沒有在所查三次新增發布阻斷，也未恢復地圖。維持07ae、不回退。帳本同日adoption-retry未完成，outboxKey 09bdde42227931eefdc706311d49099fe1333ee94fc003c22ed58229c1b2ab76，原始exception未保存，P4另票查根因；不能把ledger_failed當單純STOP的正常結果。proof Not proven已明列這項限制與P4備份尚未完成。下一步只唯讀取回既有四個batch交P4自己的獨立worktree，普通PR合併後GitHub讀回；不手動觸發新export或rebuild。之後整案PR／秘密掃描、proof手機桌面preview及最終review紀錄才ready。
+
+## P4回覆後的最終收尾
+
+JC-71承接adoption-retry（不換正式包）；JC-63／私人PR95已收四批，精確cf40a6f1447d8e9313852790a1ddec30ab55683b的GitHub讀回passed，2事件／2308 bytes，收據SHA5754943b7ffe66d378d53de30b645a695926de09bef1ff38654d4897d469fff3。worker核四manifest與取回原件一致；午後新件不在本次備份scope。proof只更新既有imap-ledger-proof-f016，最終preview／OPS checks／秘密掃描／PR／review紀錄後ready，不再建重複P4收件PR。

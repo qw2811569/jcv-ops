@@ -145,3 +145,11 @@ Assistant已提前於03:14–03:19完成新point／stage／activate／daily，wo
 ## 11/17 03:25：全部兩批清冊核對通過
 
 補跑batch-20261117T031546+0800-c485d70c manifest66082591…，手動batch-20261117T031804+0800-325a3ac4 manifest4e4b2fbc…；兩批各1事件／1154 bytes，對應兩份interrupted／樣本0報告，逐事件SHA與權限已原生核對，worker比完整批次集合與原權限清冊一致。原件.tmp/ops11-deployed-ledger-receipts/20261116T192531Z-e7a1de99、獨立核對.tmp/ops11-batches-independent-readback.json。部署收據補齊，可提交三文件；15:10自然主流程、P4 PR／GitHub、proof／ready仍待，不宣稱備份已完成。
+
+## 11/17 16:29：維持現狀、不回退，收件重試交P4
+
+完整唯讀影響讀回sectionErrors空；三次自然主流程C11／G-DATA-03與部署前資料STOP一致，site停止狀態照常寫入、current仍10/30舊版。帳本adoption-retry未完成，outboxKey 09bdde42227931eefdc706311d49099fe1333ee94fc003c22ed58229c1b2ab76；根因可能在程式／輸入／設定，原始exception未存，不猜修，交P4另票。維持07ae、不回退；proof已列Not proven。接續取既有四批到開發機（不啟動服務）→P4普通PR／合併後GitHub讀回→整案PR、proof preview、最終review紀錄與ready。既有ctrl2772未改，沒有把首次人工daily成功等同採用收件成功。
+
+## 四批遠端備份與採用重試承接已核
+
+四批已在JC-63／PR95合併08dc14c38251d37af2635e6175d06773bd7f8061收回，P4 GitHub讀回cf40a6f1447d8e9313852790a1ddec30ab55683b通過，2事件／2308 bytes；worker比四manifest與O1取回原件完全一致。adoption-retry交JC-71／t1p5，不換正式包，根因仍未定。維持07ae、不回退；下一步同artifact更新與最終preview、OPS最後提交／checks／secret scan／push／PR／final review紀錄／ready。

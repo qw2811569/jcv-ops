@@ -1,5 +1,91 @@
 # IMAP ledger 正式部署收據
 
+## 2026-11-17：P4既有四批GitHub備份讀回已核，JC-71承接採用重試
+
+帳本已在正式機執行，首日日報位置見下方03:19／16:29收據；本人不用動手。維持07ae、不回退，採用重試已由P4另票JC-71承接。既有四批非秘密事件已收進私人repo且GitHub讀回通過；這只證四批的2事件／2308 bytes，不代表午後新日報／pending也已備份，亦不代表地圖恢復或採用完成。
+
+### 唯讀傳回與P4 GitHub對照
+
+- 原件`.tmp/ops11-export-transfer-receipts/20261117T085940Z-cc06911d`，SSH0／productionChanged=false／sourceStable=true。worker核transport／stdout／archive、tar十個regular檔案及解出inbox原件，四manifest／receipt、兩事件逐檔SHA與bytes相符。archive SHA 01b1c263df8e1193f3d5925542361195e5c6ad018bb6b4e0f1f01feab8421b58；transfer-inventory SHA 64370479cd7713be810c0593496399aa39fbec6b11f86dd4dfdffed6a3a60b34；獨立核對`.tmp/ops11-export-transfer-independent.json`，SHA 6ead237a522a85d04cf2e68c4c442ca692b4275f0e87bd6f857c1ff1c19888af。沒有重啟export或改正式事件。
+- P4已由JC-63普通[PR #95](https://github.com/qw2811569/jcv-courses/pull/95)收件，merge=`08dc14c38251d37af2635e6175d06773bd7f8061`；毋須再建重複批次PR。後續讀回用完整commit `cf40a6f1447d8e9313852790a1ddec30ab55683b`（PR #97的讀回工具修正版本，包含前述收件commit）；本機Git已核ancestry。主線讀回工具的修正不進本任務正式bundle。
+- 實際GitHub讀回原件`/home/chenkuichen/.local/share/jcv-imap-ledger-readbacks/readback-cf40a6f.json`，SHA **5754943b7ffe66d378d53de30b645a695926de09bef1ff38654d4897d469fff3**；generatedAt=2026-11-17T00:32:22.260Z、status=passed、transport=github、backupSuccessful=true、四批／兩事件／2308 bytes。worker逐一比對四manifest指紋、事件SHA／bytes與取回inbox，並比該commit的Git blobs；不是把本機commit當遠端下載，新的GitHub下載由P4工具完成，本worker核其真收據。
+- 遠端正本：[私人repo精確commit事件目錄](https://github.com/qw2811569/jcv-courses/tree/cf40a6f1447d8e9313852790a1ddec30ab55683b/docs/data/imap-prediction-ledger)。四批manifest SHA依序660825919968e0836046e13fc41785b4ba90094833ca3dcbd47de94161cbc6fc、4e4b2fbc17e2c155e49d812d9783dbfbe54de0f6b031aaa074e146e918df1fc0、6c1139241c0910ba67a81c06f97961be1c41c3b13404fc879d8a53476f3229d1（兩個空批共用）。P4 readback的receiptSha是收件收據SHA，與O1原source receiptSha語意不同，未拿它們硬比或重寫。
+- runtime原匯出receipt的backupSuccessful=false保持原樣；成功證據是另外的P4 GitHub讀回收據。獨立核對`.tmp/ops11-github-backup-independent.json`，SHA e5492736101451433ec819b5a9fdcb721fb979f48e5d8a4c6f4d9ec2e86e85db。午後新增的11/17日報與pending依下一次00:15出口回收，本次只有唯讀取回既有批次。
+
+### P4承接與proof
+
+P4 Assistant已承接JC-71（worker t1p5／codex）：只讀對照3b0a86d與主線pending producer、daily.mjs:103–117，合成pending離線重現，補reasonCode並附可修的失敗轉綠測試；不索取正式pending原件、不換正式bundle、不開JC-60。outboxKey仍`09bdde42227931eefdc706311d49099fe1333ee94fc003c22ed58229c1b2ab76`；原始例外未保存，根因仍未定，不把另案承接寫成已修復。此承接由Assistant轉述，本worker未執行該票。
+
+proof已發布artifact `imap-ledger-proof-f016` v1；worker已讀390×844及1280×800真截圖，首屏結論與限制可讀，手機JSON長行在框內橫捲、未撐破頁面。新增備份與JC-71證據會更新**同一artifact**，更新後再核最終版preview；不建立第二份proof。後續OPS最終提交／checks／秘密掃描／普通push與PR／最終review紀錄完成後才ready，不手動merge。
+
+## 2026-11-17 16:29 Asia/Taipei：影響診斷完成，維持現狀、不回退
+
+帳本已在正式機執行，首日報告仍為`/var/lib/jcv-imap/prediction-ledger/daily/5ef1dfa1a48979cf2fd7b265c1a2215bad46503d3ee5e6b157b118f9e81584f0.json`；本人不用動手。核對後同意Assistant的處置：維持07ae、不回退，帳本採用重試失敗交P4另案查。這是接受部署並保留功能限制，不是帳本收件全通或地圖恢復。
+
+完整唯讀原件`.tmp/ops11-ledger-impact-receipts/20261117T082936Z-fbe5ae09`，SSH0／status READ_ONLY_LEDGER_IMPACT／sectionErrors空／productionChanged=false。worker核stdout/stderr與保存probe等本機REMOTE、host/project／current07ae／manifestd95c。stdout SHA 0d3de94080bba796c069a3562edc69e92eb0fe1357dd7b77ea7fecb6c3b97c42，transport SHA b9963532cfe9ac68365a991bd5cb73786525cdd2da629458ce001921dfa46fdf；獨立核對`.tmp/ops11-impact-independent-readback.json`，SHA **2bee55e258312b491260b995db8f6b6386b8d36a9b736870ed759de668933975**。
+
+- 15:10／15:40／16:10三份不可變start/finish與唯一journal Invocation皆確認STOP／G-DATA-03／critical-early、stopDetail.code=C11，退出碼2、FinMind0。更早11/14 10:00、11/16 15:10／20:00／22:40四個時段的不可變收據也都STOP G-DATA-03；歷史Invocation未重讀者明列UNPROVEN，退出碼另沿先前原生收據，不補造數字。
+- site/status.json仍照常寫stopped／G-DATA-03，mtime台北16:10:37.046014，SHA a5bb275d169607f31e8df9510af4247bf05109a024067783981d5cdfc90d0d5c。current仍releases/20261030-2000-df56be70，symlink mtime台北10/30 20:01:35.526852；release marketTradeDate=2026-10-30、SHA 429b7f4958b2888b721b5e85bc5503650fa1aa56e3a944b8c49ce65d95133f5b。所以所查場次仍是原有C11停止，沒有看到新增發布阻斷，也沒有恢復地圖更新；不能擴稱所有未來回歸均排除。
+- 11/17三份日報均包含ledger_failed／stage=adoption-retry／outboxKey=`09bdde42227931eefdc706311d49099fe1333ee94fc003c22ed58229c1b2ab76`，另有missing_snapshot、early_only、pipeline_stopped(G-DATA-03)、unregistered_claims。這個採用收件重試未完成是帳本側額外問題，不能當單純STOP的預期狀態或預測樣本已註冊。
+- 原始pending為`/var/lib/jcv-imap/runs/ledger-adoptions/09bdde42227931eefdc706311d49099fe1333ee94fc003c22ed58229c1b2ab76.json`，內容SHA e044b42e7721c8773a0a5764993c3ef78d7f7815d916ecd30c4407014fdc2382、307825 bytes、owner998:998／0600；父目錄0750與publisher UMask0027相符。檔名是採用outbox key，不是內容SHA，nameMatchesSha=false符合producer封裝，不能據此判毀損。adoption-intent／outbox-completed皆未建立，failure目錄與runs/ledger-failures無事件，ledger-module-failure.json不存在；沒有截斷。
+- 原始exception被capture/retry的catch省略，現有事件只證重試失敗，不能從中斷定是程式、輸入或設定哪一項根因。P4須用釘住3b0a86d及非秘密pending原件離線重現；本任務不臨場改正式程式或重放採用。收件重試問題與原有C11分開交辦。
+
+不回退的理由：主流程不可變report與site停止狀態仍維持原有C11行為，旁路未改變所查三次發布結果，沒有新外部呼叫；現有事件完整保留且失敗可追，回退不會補C11或修採用資料。若後續出現新發布例外、event/hash損壞或資源風險，仍用本次03:14 point按既有runbook回退；目前未執行回退。
+
+P4說明已準備於`.tmp/ops11-p4-handoff.md`，proof的Not proven列完整outboxKey與採用重試未修、根因未定、樣本0。接續取回既有全部匯出batch走P4普通PR與合併後GitHub SHA讀回；不能把四批中的空批次或本機提交當備份成功。整案PR／秘密掃描、proof手機桌面preview與最終提交review紀錄後才ready。
+
+## 2026-11-17：三次自然主流程已確認C11 STOP，事件／site補讀修正
+
+正式帳本當日日報仍ledger_failed；三次自然主流程的不可變收據已確認是C11／G-DATA-03資料STOP，不是僅憑exit2推測。本人不用操作；事件與site區段因維運probe漏import而未讀齊，先修唯讀reader並重跑，不改正式服務或資料。
+
+原件`.tmp/ops11-ledger-impact-receipts/20261117T082338Z-4a450800`，SSH0／productionChanged=false；status=READ_ONLY_LEDGER_IMPACT_PARTIAL，sectionErrors的ledgerEvents與site皆NameError。worker核stdout/stderr SHA；stdout SHA a73eb3f02fba5b645f2eafe727a516196de6bcf784171c94ea74602cc248ff59，transport SHA ad42c4160154dd08e951b730a5773bfd331686f4929131a392a7e2ca523381e2。
+
+| 不可變startedAt（UTC） | attemptId | journal InvocationID | finish SHA256 |
+| --- | --- | --- | --- |
+| 2026-11-17T07:10:01.478Z | 5294953b-4ac0-4ce9-b50e-ad4032ca1f03 | 18e9bc8cbe0f49f781b4f77b07a0716c | bd393944113bc217054380f38e797368ebbb363c7be0247c620134ffbe4adeb1 |
+| 2026-11-17T07:40:01.254Z | 3e7c0bb5-6a22-4372-8abc-4ca9fa9773b3 | 34d5db6be16b4d69a33a7cd9b9a894da | 00edea4c0382542b8f6b40a5c918d91d25a46cc155ffb370ca713821a978bce6 |
+| 2026-11-17T08:10:01.466Z | 477c8d2c-b9d7-4b70-8856-cde57adae4af | 6c9481e47d6a486bb735c892962669f0 | 16bb7ea188a25d916e181ce90559ab7291bdd86c11f23c790abbfdd2bfc88a7b |
+
+三筆均STOP／G-DATA-03／critical-early、stopDetail gate=G-DATA-03／code=C11、cacheComplete=false／finmindCalls0；journal時間相關退出碼皆2。15:10 finish於07:10:55.318Z，start SHA 8fc0a1dcadddaf5c6c912d1eb865533cebe0dfd2c30d48561572fd04db8e6812。這已支持「資料C11仍擋主流程」，與11/16已保存G-DATA-03/full及部署前exit2一致；更早不可變attempt另由新probe定點回讀，不能把舊latest冒稱immutable證據。
+
+來源daily.mjs在receipt非LOCAL_PUBLISHED時只加pipeline_stopped，通常無其他失敗時為interrupted；ledger_failed另由failure／module-failure／adoption-retry等issues決定。因此不能把新ledger_failed一概說成STOP時的正常狀態，也不能從重複日報推出每次有新throw。具體失敗事件、site是否照常更新及維持／回退建議仍待原件。
+
+NameError已用本機真lstat重現，缺的是ZoneInfo；新probe補import。前五項合成檢查未執行meta，這次補真metadata時區、ledgerEvents與module-failure、site symlink/status/release、舊attempt時間窗等，共十項通過，無Node或正式執行。原件.tmp/ops11-impact-probe-local-checks.json，SHA 0b59ad3faa7d7614d2574c6cc6395e14c55ec6b4b5846f2ea682a66a4808c730；probe檔SHA 38a14bd6d2e201fba1d905276308e9e7aff6ca91ea73751199195889c7f95b91，REMOTE SHA 6e79531a39917656cf02cbda8e3d2084ae8a9861aa6ce4a413f9da862f823edc。保留這些為本機回歸，不當正式site驗收。
+
+固定重跑入口不變：python3 -B .tmp/ops11-diagnose-ledger-impact.py（本任務cwd，正式零寫入）。另補11/14 10:00、11/16 15:10／20:00／22:40四個部署前時段的不可變start/finish；歷史未讀journal處明列Invocation未綁定，不造舊native退出碼。現場只寫本機.tmp/ops11-ledger-impact-receipts／shared lock，未回退、不rebuild，部署controller2772未變。待sectionErrors空後再交根因及處置建議，未ready。
+
+## 2026-11-17：帳本當日ledger_failed唯讀診斷中，發布影響尚待原件
+
+帳本仍安裝於07ae，03:19首日報告可讀；本人不用操作。16:11新讀回出現三份11/17 ledger_failed日報，現階段未取得15:10不可變attempt／reasonCode，不能寫成主流程驗收通過，也不能只憑日報狀態認定地圖被帳本擋住。Assistant要求正式零寫入診斷；未回退、未重建或改正式設定。
+
+- 原件.tmp/ops11-deployed-ledger-receipts/20261117T081138Z-02d7c0db，SSH0／productionChanged=false，stdout SHA 126ff2e8c0dbaf8384fd194a8890a4c590f48ef2b54ad8899b19a7755b958159。worker核stdout/stderr SHA。current07ae／manifestd95c相符，ownServicesIdle=true，.writer不存在。
+- 最新native Invocation=6c9481e47d6a486bb735c892962669f0，是16:10開始、16:10:37結束，exit2／Result=exit-code；故reader正確標EXPECTED_SLOT_NOT_LATEST，沒有冒充15:10收據。15:10／15:40／16:10日報generatedAt分別07:10:55.322Z、07:40:13.008Z、08:10:37.058Z，皆ledger_failed、independentSamples0、externalCalls各0。四批包含原兩批加03:30:46／03:53:38兩個0事件批，不能只保留舊兩批清單。
+- 已核07ae對應manifest中的run-live.mjs、daily.mjs、store.mjs內容SHA。run-live.mjs:104–124先取主流程report、寫finish，再呼叫ledgerSidecar，ledger失敗有捕捉，最後回傳原report；:247在旁路前寫site stopped與latest，:257對STOP設exit2。這是來源路徑證據，不是這三次實際reasonCode已確認。
+- daily.mjs:167–175會把同日failure／ledger-module-failure及adoption-retry問題列入issues，:200因此產生ledger_failed；所以三份日報不等於三次新throw。:212–228的catch又會刻意只存通用ledger_failed、不存原始exception，若正式原件只有通用碼，根因要明列未知，不能猜修。觀察到independentSamples0較符合正常彙總報告的形狀，但仍需issues與failure原件確認。
+- codebase-memory coverage顯示本候選QA路徑outside_project／unavailable，已改讀上列釘住來源，沒有依舊圖推論完整性。使用engineering:incident-response的唯讀triage界線，只記目前影響與證據，不開其他代理或對外發訊。
+
+新唯讀`.tmp/ops11-diagnose-ledger-impact.py`直接讀07:00–09:00 UTC的publisher journal摘要、逐一配不可變start／finish（含15:10），不再依賴latest unit等於15:10；回傳每筆reasonCode／scope、journal Invocation與相關exit。也讀daily issues、failure／module-failure、adoption pending摘要與hash、site/current及status/release摘要，隱藏judgmentBytes與自由文字；不呼叫Node或市場API、不更動正式。
+
+五項本機合成檢查通過：失敗碼保留但私人input bytes不輸出、journal退出碼／gate摘要、歷史15:10不依賴latest、缺journal明列UNPROVEN、start/finish不符拒絕。原件.tmp/ops11-impact-probe-local-checks.json，檔SHA da86b63cca984a44b52f356571c66ddc6e0492c9a5098f4e515bafab35534260／REMOTE SHA b5f61986a2f9d798bdd59cecf383c659c35ae2d583decfa508e2b55df5ef31ad；這些不是正式診斷結果。下一步先由Assistant外層跑新probe，收到原件再回答資料STOP或新例外、地圖影響及維持／回退建議，尚未替這些問題下結論。
+
+## 2026-11-17：15:10後唯讀reader失敗已重現並修正，正式結果待重跑
+
+帳本已於03:19在正式機執行，首日報告位置仍見下方03:25收據；本人不用操作。Assistant於16:01執行後續唯讀reader時遇report_status_unknown，這是維運reader白名單中止讀回，不是已讀到publisher失敗。15:10的新Invocation／reasonCode仍未取得，不能宣告主流程驗收完成。
+
+- 真失敗原件`.tmp/ops11-deployed-ledger-receipts/20261117T080123Z-61219178`；SSH2、productionChanged=false、shared-context PASS revision139。stdout SHA b86fa4d86e61622a9aedc05dc0f173896eaf1c93ba16d7d964fe496f118077b7，transport SHA bf3eaa20c052c205d5ae9ef60fb873ce58ec4eb10a6426ebd4cbf9e92b8bbea3；worker已回核。錯誤在讀daily.reportStatus時發生，沒有正式寫入或rebuild。
+- 只修改本任務.tmp/ops11-read-deployed-ledger.py：未知reportStatus保留原值、reportStatusKnown=false、successInferredFromStatus=false，不再以狀態白名單中止；既有檔案hash／路徑／權限檢查仍保留。各診斷區段獨立，某區失敗列sectionErrors與INCOMPLETE，不隱藏其他結果或當作完整驗收通過。
+- 新publisher區先讀jcv-imap.service InvocationID、ExecMainStatus、Result、PID及開始／結束，核current=07ae及manifest=d95c，鎖定2026-11-17 15:10台北這次；按原生執行時間窗找唯一不可變finish並比對start／attemptId，回SHA、reasonCode、scope與有限stopDetail。不是用會被watchdog覆蓋的site status代替。若還在跑、換時段或程式不符，照實標pending／mismatch，不推定成功。
+- 八項本機合成回歸：同一未知狀態before失敗／after保留、區段隔離、正確Invocation時間窗與收據配對、running pending、錯program、錯slot、錯start/finish。原件`.tmp/ops11-readonly-reader-fix-checks.json`，SHA 985595fa99e691f2f638675dde90faa1892a8ac02e7c83cb00661e78ad7dcdd3；synthetic檔案與ownership stub，不是正式15:10證據，未跑Node或正式指令。
+- 新reader檔SHA 68cb3bd96bfd6145be75adbc4e06022c892169d7dcdab12dc3d41b9ca8771141，REMOTE SHA 9847b13991af249fe593dfb1799faf802d61bc989fa7eb4930b113463890652b；不改受審controller、unit、清單2772、候選07ae或正式資料。收據三文件先前已提交c729a6f，這段診斷追加待接續提交，不冒稱先前提交已包含本段。
+
+外層重跑固定指令（本任務cwd；只寫開發機.tmp/ops11-deployed-ledger-receipts與shared-check鎖，正式零寫入）：
+
+```sh
+python3 -B /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-11-task/.tmp/ops11-read-deployed-ledger.py
+```
+
+預期取得publisher.status=PUBLISHER_IMMUTABLE_ATTEMPT_READ及新的nativeUnit／attempt資料，並保留全部daily及batch清冊。若sectionErrors非空或publisher仍pending/mismatch，仍屬未完整讀回，不以rc0放行。實際reasonCode／scope、是否出現ledger_failed／新unknown狀態都待真原件，不預填、不修正式服務。後續P4普通PR／GitHub備份、proof／整案PR／ready依原runbook，尚未完成。
+
 ## 2026-11-17 03:25 Asia/Taipei：全部兩批事件清冊已讀回核對
 
 帳本已在正式機執行，首日手動報告為`/var/lib/jcv-imap/prediction-ledger/daily/5ef1dfa1a48979cf2fd7b265c1a2215bad46503d3ee5e6b157b118f9e81584f0.json`。本人不用動手；補跑批次與手動批次的完整manifest／receipt／事件SHA已齊，接著提交本收據與r10文字修正，等15:10自然主publisher。報告仍interrupted／樣本0，GitHub備份尚未完成。
