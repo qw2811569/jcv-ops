@@ -126,7 +126,7 @@ daily只啟動ledger／export服務、讀計數與驗收結果，不啟動主pub
 /home/chenkuichen/.local/bin/herdr-task alert "OPS-11 帳本讀回不符" --body "已停止接續；請依本次收據與同一回復點核對及回退，不刪事件或鎖。"
 ```
 
-最新回退完整命令（沒有deployment-date；cwd可用`/home/chenkuichen/app/jcv-ops`）。須先由Assistant把30檔封存保存到下列位置並逐檔核SHA／mode；工作樹內演練不等於持久保存完成。原生成器commands.rollback的工作樹路徑只留作歷史，不能在任務清理後繼續使用。凍結20來源與原清單保持2772，避免未來main的檔案變動讓回退失去入口。
+最新回退完整命令（沒有deployment-date；cwd可用`/home/chenkuichen/app/jcv-ops`）。Assistant已把30檔保存到下列持久目錄，worker另逐檔核SHA／0600、目錄0700及20來源閘門；inventory SHA為27fbb3a56c0227dc84190e6997863efe42a65ab772435777fce0baac8198abcf，獨立讀回SHA cabf437c60bc264f1b6175c84af4c60bea1e2f608f1373c703bb9e03940b0f4d。沒有執行回退。原生成器commands.rollback的工作樹路徑只留作歷史，不能在任務清理後繼續使用。凍結20來源與原清單保持2772，避免未來main的檔案變動讓回退失去入口；真的要回退時仍須重新核現場安全條件，不把本次保存當作現場放行。
 
 ```sh
 python3 -B /home/chenkuichen/.local/share/jcv-imap-candidates-20261116/ops11-ledger-recovery-2772fb42/imap-ledger/outer-operate.py rollback --restore-point /opt/jcv-imap/backups/ops11-ledger-20261117T031433+0800-29fda701 --control-manifest /home/chenkuichen/.local/share/jcv-imap-candidates-20261116/ops11-ledger-recovery-2772fb42/ops11-ledger-control-2772fb421c88e649e2be8fbadc9a9987fd4aff65f916f352a2a6dbae020dc815.json --expected-control-sha 2772fb421c88e649e2be8fbadc9a9987fd4aff65f916f352a2a6dbae020dc815
@@ -152,9 +152,9 @@ python3 -B /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-11-ta
 2. 11/17 15:10／15:40／16:10三次自然publisher皆核到07ae及唯一Invocation／不可變attempt，STOP C11／G-DATA-03。這支持所查場次沒有新增發布阻斷，不能擴稱地圖恢復或所有回歸排除。不手動rebuild。
 3. P4已以JC-63／私人PR95收既有四批，GitHub讀回通過；午後新增日報與pending不在本次備份範圍，每日00:15自然出口仍待另讀。
 4. proof id為`imap-ledger-proof-f016`，只更新同一份recipe；每次最終更新後都以任務browser核390×844與1280×800及Not proven，不沿用舊版截圖。
-5. 第十一輪9eab18c為0B／2M／4m，已登錄；先修檢查入口衝突、持久回退保存與文件問題，取得整合checks／秘密掃描及新提交review，再ready。Herdr會在ready推送及建立OPS PR，不另手動push／開PR／merge，不把尚未讀回的遠端CI寫成通過。
+5. 第十一輪9eab18c為0B／2M／4m，已登錄；修正d3d093a的整合checks、秘密掃描與持久回退保存已讀回通過，見部署收據19:50節。補收據後的文件提交仍需Assistant增加第十二輪審9eab18c..最終HEAD，不借用舊輪放行。Herdr會在ready推送及建立OPS PR，不另手動push／開PR／merge，不把尚未讀回的遠端CI寫成通過。
 
-部署前開發驗收的196項是歷史證據。第十一輪修正檢查入口後，須在包含main新增測試的整合樹另跑完整project checks及秘密掃描；不以原2772中的projectChecksSha256放行新腳本。原清單與二十控制來源、P4 tar07ae及C09回退52d0不改；03:14新point已建立。
+部署前開發驗收的196項是歷史證據；第十一輪修正入口後已另核d3d093a分支196項，以及與main5ffeccc整合的Python306＋Node6共312項，全過、零略過。檢查原件20261117T114926Z-b9073749，summary SHA 3ed2c04a59bd311e982df74d2924618be360905a134d3c61e224d0ac3020179c；同次秘密掃描222份零命中。原2772的projectChecksSha256只保留歷史，不用於新腳本放行。原清單與二十控制來源、P4 tar07ae及C09回退52d0不改；03:14新point已建立。
 
 ## 16:29診斷後的接續
 

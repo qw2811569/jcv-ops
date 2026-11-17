@@ -1,13 +1,25 @@
 # IMAP ledger 正式部署收據
 
-## 2026-11-17：第十一輪收尾審查與回退保存修正
+## 2026-11-17 19:50 Asia/Taipei：收尾整合檢查與持久回退入口已核
+
+帳本已在正式機執行，首日日報仍見下方03:19收據；本人不用操作。第十一輪必修已完成本機修正與原件讀回，尚待最後文件提交的新一輪審查，未ready。本節沒有SSH、正式寫入或rollback；維持07ae、不回退，JC-71與C11限制不變。
+
+- Assistant已在開發機外層保存`/home/chenkuichen/.local/share/jcv-imap-candidates-20261116/ops11-ledger-recovery-2772fb42`；原輸出`.tmp/ops11-preserve-run.log`為RECOVERY_BUNDLE_SAVED_AND_READ_BACK、30檔、productionChanged=false、rollbackExecuted=false。worker另逐檔讀回30個regular檔案、owner為開發帳號、檔案0600／所有目錄0700，inventory SHA **27fbb3a56c0227dc84190e6997863efe42a65ab772435777fce0baac8198abcf**；實際匯入凍結outer-operate並執行sources()核過20來源，沒有派送SSH。獨立原件`.tmp/ops11-durable-recovery-independent.json`，SHA **cabf437c60bc264f1b6175c84af4c60bea1e2f608f1373c703bb9e03940b0f4d**。這次核的是工作樹外真檔案，不是只核演練副本；新回退命令使用此持久目錄。
+- 外層檢查原件`.tmp/ops11-closeout-check-receipts/20261117T114926Z-b9073749`，summary SHA **3ed2c04a59bd311e982df74d2924618be360905a134d3c61e224d0ac3020179c**，status=TASK_AND_MAIN_INTEGRATION_CHECKS_EXIT_ZERO_NEEDS_READBACK。worker已核三步exit0、六輸出SHA及腳本SHA，headBefore／After皆`d3d093a3e05631263ecd67b4171f3b40f280e6aa`；main固定`5ffeccce3d9871214ac605dfac428270d9aa78fd`，未fetch或merge。完整merge-tree沒有衝突標記，SHA 1c55c66447c2fb227f08c8a21b79663e7b4728dd3cdd21c4f82814cdd027009d；整合樹是兩方已提交內容與乾淨合併的check.py，不是另外建分支放行。
+- 本任務分支13組Python共196項全OK；整合樹17組Python共306項，加Node六項，共**312項全過，零失敗／略過**。兩方測試呼叫及參數均保留，沒有弱化斷言。原2772的projectChecksSha256留作部署前歷史，不拿它放行新腳本。獨立讀回`.tmp/ops11-closeout-independent-readback.json`，SHA **e26302436cc70af360ae676ba7a23e53e5ae76144cca87bd675fcc72c72fb078**。
+- 同次秘密掃描綁d3d093a，222份branch blobs／tracked files、findings與oversize皆空。這是已知樣式掃描，不宣稱排除所有未知秘密格式；最終文件提交後另掃新HEAD，不冒稱遠端CI已過。
+- 首次新包裝檢查原件`20261117T094848Z-d3380b1e`保留：task-project exit1、三個權限案例失敗，後兩步未跑。原因是檢查包裝的umask0077外洩到子測試，將fixture預期0750／0755壓成0700；沒有據此改controller或凍結測試。修正僅讓輸出檔顯式0600，測試前恢復繼承umask（成功收據為0o2）；新包裝腳本SHA **7dd8f6c75d362ba328481c4ae7151211ad2b0be9057b78489b5342cfd0816d65**，失敗版另存該收據目錄check-runner-before.py。
+
+本次只補三份文件，非文件來源維持d3d093a；上述測試綁該提交，不把它們冒稱在尚未產生的文件提交或遠端CI重跑。proof沿用`imap-ledger-proof-f016`，版號、當時review狀態與手機／桌面真截圖分開記在artifact來源紀錄；最終更新須新核兩寬與Not proven。新文件提交必須由Assistant增加第十二輪，範圍9eab18c..最終HEAD；通過後才由Herdr ready自行推送與開PR，不手動merge。
+
+## 2026-11-17：第十一輪收尾審查與回退保存修正（當時停點）
 
 帳本已在正式機執行，首日日報仍見下方03:19收據；本人不用操作。第十一輪審查9eab18c為0 blocker／2 major／4 minor，已如實登錄，尚未ready；正式機沒有因本輪審查而變更。兩項major是分支檢查入口合併衝突，以及回退清單只在任務工作樹；不是新發現正式發布失敗。
 
 - 以唯讀`git merge-tree 34b8cae main 9eab18c`重現一處scripts/check.py衝突；main當時為5ffeccc。修正只把本任務七組測試移到入口後段，保留原測試與參數，不合併、重設或rebase分支。`git merge-file -p`已exit0、無衝突，兩方測試呼叫均保留；新入口SHA ae3bc98a14205cc30fdeff6870d6c0c525afe8b4cab60d9af654bf514639939a，整合入口SHA 11aff96bbef5c9dd238d1bfea2ad39ade070b328f9ec331716fd1e5c193bfb1d。另須對提交後完整樹核合併結果，並在包含main新增測試的整合樹跑完整checks及秘密掃描，不能只沿用9eab的196項。
 - 原控制清單2772的projectChecksSha256=`2778936c2ccca32029560b22ec15ec6a883ef20e705d87c7a12ee5cad70a5247`只對應部署前歷史腳本；移動檢查後不再拿它放行目前project checks，也不重寫原清單。outer-operate仍逐一核20控制來源，回退不依賴projectChecksSha256。
-- 已備非秘密回退封存器`.tmp/ops11-preserve-recovery.py`：20個原控制來源、原清單、五份backup原件、原commands及新回退命令，共30檔。工作樹內演練已逐byte及0600讀回，inventory SHA `27fbb3a56c0227dc84190e6997863efe42a65ab772435777fce0baac8198abcf`；從封存副本實際匯入outer-operate並執行sources()，20來源閘門通過，沒有SSH或rollback。**工作樹外保存尚待Assistant執行與讀回**，不能把本機演練當作已持久保存。
-- 預定持久位置`/home/chenkuichen/.local/share/jcv-imap-candidates-20261116/ops11-ledger-recovery-2772fb42`，owner為開發帳號、目錄0700、檔案0600；保存精確來源後不依賴日後main或Herdr工作樹。封存不連正式機、不執行回退；原historical-commands.json只供稽核，不直接執行舊工作樹路徑。下方最新回退入口改用此位置，須先取得實際保存收據。
+- 已備非秘密回退封存器`.tmp/ops11-preserve-recovery.py`：20個原控制來源、原清單、五份backup原件、原commands及新回退命令，共30檔。當時先完成工作樹內演練；工作樹外實際保存與獨立讀回現已完成，詳見上方19:50收據，不能拿演練替代外部保存。
+- 持久位置`/home/chenkuichen/.local/share/jcv-imap-candidates-20261116/ops11-ledger-recovery-2772fb42`已實際保存及核對，owner為開發帳號、目錄0700、檔案0600；不依賴日後main或Herdr工作樹。封存不連正式機、不執行回退；原historical-commands.json只供稽核，不直接執行舊工作樹路徑。下方最新回退入口使用此位置，實際保存證據見19:50收據。
 - 03:53:38空批的觸發來源未證明；原件有export timer LastTriggerUSec=19:53:38Z與Invocation ff893314597141309f082f7579824360。OnActiveSec=15min的timer若被重啟，可能再產生空批；不能由時間倒推出是哪個任務重啟，亦不把空批當遺失事件。
 
 第十一輪原件`.tmp/ops11-review-r11.txt`保留完整findings。既有四批GitHub、C11與JC-71結論不變；修正、工作樹外保存、整合checks與新提交審查完成後才ready，由Herdr自行推送及建立PR，不手動push／開PR／merge。遠端CI在PR建立前尚未讀回，不能用本機PASS代稱。
