@@ -156,7 +156,7 @@ Assistant 外層本次回報：prepare、家目錄／憑證路徑拒讀、sudo �
 
 選擇完整解除後重裝，**不手補 complete／runnerId，也不新增跳過驗證的 resume**。因為這三個實例尚未建立服務、沒有執行 job，解除已核對的 offline runner 並重裝可重新走完整註冊驗證，避免把半套備份直接宣告完成。原失敗 log、公開 runner metadata 與 exit code 先留存；不要封存 `.credentials*` 或整個 registered 目錄。這次清半套不是正常 `config.sh remove` 的回退演練，健康實例之後仍須另做一次真移除／重建。
 
-以下只由 Assistant 外層在修正版本審查通過後執行，只涵蓋 P3／P4／OPS。要求 service 檔不存在、ActiveState=inactive、ControlGroup 空、同名遠端僅一個且 offline／busy=false；任一步不符就停，不取消未知 job。所有 ID 都來自當次 API，不從未完成 state 猜測；它們是公開操作 metadata，不是 token。`set -euo pipefail` 在同一控制 shell 生效。
+以下只由 Assistant 外層在修正版本審查通過後執行，只涵蓋 P3／P4／OPS。要求 service 檔不存在、ActiveState=inactive、ControlGroup 空、同名遠端僅一個且 offline／busy=false；任一步不符就停，不取消未知 job。所有 ID 都來自當次 API，不從未完成 state 猜測；它們是公開操作 metadata，不是 token。`set -euo pipefail` 在同一控制 shell 生效。gh 2.95 不支援同時使用 `--slurp` 與 `--jq`，所以分頁結果改由 pipe 餵給外層既有的 `jq -r`；保留 pipefail，API 失敗時不可繼續刪除或 purge。
 
 ```bash
 set -euo pipefail
@@ -169,11 +169,11 @@ for ops21_repo in jcv-podcast jcv-courses jcv-ops; do
   test "$ops21_active" = inactive
   ops21_cgroup=$(systemctl show "$ops21_unit" -p ControlGroup --value)
   test -z "$ops21_cgroup"
-  ops21_runner_id=$(gh api --paginate --slurp "repos/qw2811569/$ops21_repo/actions/runners" --jq "[.[].runners[] | select(.name == \"jcv-code-dev-ci-$ops21_repo\")] | if length == 1 and .[0].busy == false and .[0].status == \"offline\" then .[0].id else error(\"expected one offline idle OPS-21 runner\") end")
+  ops21_runner_id=$(gh api --paginate --slurp "repos/qw2811569/$ops21_repo/actions/runners" | jq -r "[.[].runners[] | select(.name == \"jcv-code-dev-ci-$ops21_repo\")] | if length == 1 and .[0].busy == false and .[0].status == \"offline\" then .[0].id else error(\"expected one offline idle OPS-21 runner\") end")
   [[ "$ops21_runner_id" =~ ^[1-9][0-9]*$ ]]
   gh api "repos/qw2811569/$ops21_repo/actions/runners/$ops21_runner_id" --jq "if .id == $ops21_runner_id and .name == \"jcv-code-dev-ci-$ops21_repo\" and .status == \"offline\" and .busy == false then {id,name,status,busy,labels:[.labels[].name]} else error(\"runner identity or state changed\") end" > ".tmp/ops21-proof/native/half-$ops21_repo-before.json"
   gh api -X DELETE "repos/qw2811569/$ops21_repo/actions/runners/$ops21_runner_id"
-  ops21_remaining=$(gh api --paginate --slurp "repos/qw2811569/$ops21_repo/actions/runners" --jq "[.[].runners[] | select(.id == $ops21_runner_id or .name == \"jcv-code-dev-ci-$ops21_repo\")] | length")
+  ops21_remaining=$(gh api --paginate --slurp "repos/qw2811569/$ops21_repo/actions/runners" | jq -r "[.[].runners[] | select(.id == $ops21_runner_id or .name == \"jcv-code-dev-ci-$ops21_repo\")] | length")
   test "$ops21_remaining" = 0
   printf 'repo=%s removedId=%s remaining=%s\n' "$ops21_repo" "$ops21_runner_id" "$ops21_remaining" >> .tmp/ops21-proof/native/half-recovery.txt
   sudo -n python3 -I ci-runner/manage.py purge "$ops21_repo" --apply --github-empty-confirmed
@@ -192,7 +192,7 @@ done
 ```bash
 python3 -B ci-runner/manage.py remove jcv-ops
 gh api -X POST repos/qw2811569/jcv-ops/actions/runners/remove-token --jq .token | sudo -n python3 -I ci-runner/manage.py remove jcv-ops --apply
-gh api --paginate --slurp repos/qw2811569/jcv-ops/actions/runners --jq '[.[].runners[] | select(.name == "jcv-code-dev-ci-jcv-ops" or .id == <ORIGINAL_RUNNER_ID>)] | length'
+gh api --paginate --slurp repos/qw2811569/jcv-ops/actions/runners | jq -r '[.[].runners[] | select(.name == "jcv-code-dev-ci-jcv-ops" or .id == <ORIGINAL_RUNNER_ID>)] | length'
 # 只有上一條成功且結果為 0 才執行下一條；ID 由安裝後 inspect 的 runner_identity 留存。
 sudo -n python3 -I ci-runner/manage.py purge jcv-ops --apply --github-empty-confirmed
 test ! -e /mnt/data/gh-runner/jcv-ops
