@@ -45,14 +45,16 @@ class RunnerTests(unittest.TestCase):
 
     def test_budget_is_shared_and_home_hidden(self):
         self.assertIn('CPUQuota=400%', m.slice_text())
-        self.assertIn('MemoryMax=8G', m.slice_text())
-        for repo in m.REPOS:
+        self.assertIn('MemoryMax=12G', m.slice_text())
+        for repo in m.INSTANCES:
             text = m.service_text(repo)
             for expected in ['Slice=' + m.SLICE, 'Nice=10', 'User=ghrunner', 'ProtectHome=yes',
                              'NoNewPrivileges=yes', 'KillMode=control-group', 'ProtectSystem=strict']:
                 self.assertIn(expected, text)
             self.assertIn('ReadWritePaths=' + str(self.base / repo), text)
             self.assertNotIn('/home/chenkuichen', text)
+            self.assertIn('"TMPDIR=/tmp"', text)
+            self.assertIn('PrivateTmp=yes', text)
 
     def test_dry_run_never_reads_token_or_runs_host_commands(self):
         with patch.object(m, 'host_gate', side_effect=AssertionError), patch.object(m, 'read_token', side_effect=AssertionError):
@@ -329,6 +331,135 @@ class RunnerTests(unittest.TestCase):
         self.assertTrue((self.base / 'jcv-ops/_work/_tool').is_dir())
         self.assertEqual(calls[-1], ['systemctl', 'enable', '--now', m.unit('jcv-ops')])
 
+    def test_second_instance_install_targets_same_repo_with_separate_storage(self):
+        instance = 'portfolio-dashboard-2'
+        with patch.object(m, 'owned'), patch.object(m, 'account', return_value=self.record), \
+                patch.object(m.shutil, 'disk_usage', return_value=types.SimpleNamespace(free=20*1024**3)), \
+                patch.object(m, 'archive') as archive, patch.object(m.tarfile, 'open') as package, \
+                patch.object(m.os, 'chown'), patch.object(m, 'read_token', return_value='SYNTHETIC'), \
+                patch.object(m, 'save_registration'), patch.object(m, 'safe_write'), patch.object(m, 'run'), \
+                patch.object(m, 'as_config') as config, contextlib.redirect_stdout(io.StringIO()):
+            m.install(instance)
+        args = config.call_args.args
+        self.assertEqual(args[1], self.base / instance)
+        self.assertIn('https://github.com/qw2811569/portfolio-dashboard', args[2])
+        self.assertIn('jcv-code-dev-ci-portfolio-dashboard-2', args[2])
+        self.assertEqual(m.labels(instance), m.labels('portfolio-dashboard'))
+        self.assertEqual(m.unit(instance), 'jcv-code-dev-ci@portfolio-dashboard-2.service')
+        self.assertTrue((self.control / (instance + '.json')).exists())
+
+    def test_second_instance_purge_keeps_first_instance(self):
+        first = self.base / 'portfolio-dashboard'
+        second = self.base / 'portfolio-dashboard-2'
+        first.mkdir()
+        second.mkdir()
+        state = self.control / 'portfolio-dashboard-2.json'
+        state.write_text(json.dumps({'marker':m.MARKER}))
+        with patch.object(m, 'owned'), patch.object(m, 'account'), patch.object(m, 'stopped'), \
+                patch.object(m, 'run'), contextlib.redirect_stdout(io.StringIO()):
+            m.purge('portfolio-dashboard-2', True)
+        self.assertTrue(first.exists())
+        self.assertFalse(second.exists())
+
+    def test_destroy_checks_second_instance_even_without_state(self):
+        (self.units / m.unit('portfolio-dashboard-2')).touch()
+        with patch.object(m, 'owned'), patch.object(m, 'account'), patch.object(m, 'stopped'), \
+                patch.object(m, 'run', side_effect=AssertionError):
+            with self.assertRaisesRegex(RuntimeError, '服務檔'):
+                m.destroy(True)
+
+    def idle_input(self, busy=False, seconds=0):
+        at = m.dt.datetime.now(m.dt.timezone.utc) - m.dt.timedelta(seconds=seconds)
+        return io.StringIO(json.dumps({'at':at.isoformat(), 'runners':[
+            {'repo':'portfolio-dashboard','id':8,'name':m.name('portfolio-dashboard-2'),
+             'status':'offline','busy':busy,'labels':[{'name':l} for l in m.labels('portfolio-dashboard-2')]}]}))
+
+    def test_busy_stale_and_wrong_identity_block_idle_gate(self):
+        instance = ('portfolio-dashboard-2', {'runnerId':8})
+        for busy, age in ((True,0),(False,61),(False,-10)):
+            with patch.object(m.sys,'stdin',self.idle_input(busy,age)):
+                with self.assertRaises(RuntimeError):
+                    m.idle_gate([instance])
+        with patch.object(m.sys,'stdin',self.idle_input()):
+            m.idle_gate([instance])
+        with patch.object(m.sys,'stdin',self.idle_input()):
+            with self.assertRaises(RuntimeError):
+                m.idle_gate([('portfolio-dashboard-2', {'runnerId':9})])
+
+    def test_upgrade_accepts_exact_legacy_and_keeps_services_stopped(self):
+        instance = 'portfolio-dashboard'
+        slice_file = self.units / m.SLICE
+        service = self.units / m.unit(instance)
+        slice_file.write_text(m.slice_text(legacy=True))
+        service.write_text(m.service_text(instance, legacy=True))
+        slice_file.chmod(0o644)
+        service.chmod(0o644)
+        calls = []
+        # 測試檔的 uid 是測試使用者；只替換 owner preflight，不替換內容驗證。
+        original_stat = Path.stat
+        def stat_root(path, *args, **kwargs):
+            value = original_stat(path,*args,**kwargs)
+            if path in (slice_file,service):
+                return types.SimpleNamespace(st_uid=0,st_mode=value.st_mode)
+            return value
+        with patch.object(m,'quiescent',return_value=[(instance,{})]), \
+                patch.object(Path,'stat',stat_root), patch.object(m,'safe_write'), \
+                patch.object(m,'run',side_effect=lambda args: calls.append(args) or ''), \
+                contextlib.redirect_stdout(io.StringIO()):
+            m.upgrade()
+        self.assertEqual(service.read_text(),m.service_text(instance))
+        self.assertEqual(slice_file.read_text(),m.slice_text())
+        self.assertIn(['systemctl','stop',m.SLICE],calls)
+        self.assertFalse(any(m.unit(instance) in args for args in calls))
+
+    def test_unknown_unit_or_dropin_blocks_upgrade_without_writes(self):
+        path = self.units / m.SLICE
+        path.write_text('foreign')
+        with self.assertRaises(RuntimeError):
+            m.managed_unit(path,m.slice_text(),m.slice_text(legacy=True))
+        self.assertEqual(path.read_text(),'foreign')
+
+    def test_cleanup_requires_all_stopped_before_running_cleaner(self):
+        with patch.object(m,'owned'),patch.object(m,'account'), \
+                patch.object(m,'installed',return_value=[('jcv-ops',{})]),patch.object(m,'idle_gate'), \
+                patch.object(m,'stopped',side_effect=RuntimeError('服務尚未停止')), \
+                patch.object(m,'safe_write',side_effect=AssertionError):
+            with self.assertRaisesRegex(RuntimeError,'尚未停止'):
+                m.cleanup(14,20,True)
+
+    def test_cleanup_threshold_uses_root_or_data_and_runs_unprivileged(self):
+        (self.base / 'jcv-ops').mkdir()
+        for root_free,data_free,expected in ((30,30,False),(14,30,True),(30,19,True)):
+            calls=[]
+            def run(args,**kwargs):
+                calls.append(args)
+                return 'rw,relatime' if args[0]=='findmnt' else '{}'
+            def usage(path):
+                return types.SimpleNamespace(free=(root_free if str(path)=='/' else data_free)*1024**3)
+            with self.subTest(root=root_free,data=data_free), \
+                    patch.object(m,'quiescent',return_value=[('jcv-ops',{})]), \
+                    patch.object(m.shutil,'disk_usage',side_effect=usage),patch.object(m,'run',side_effect=run), \
+                    patch.object(m,'safe_write'),patch.object(m,'stopped'), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                m.cleanup(14,20,False)
+            actual=[a for a in calls if a[0]=='systemd-run']
+            self.assertEqual(bool(actual),expected)
+            if expected:
+                self.assertIn('--property=User=ghrunner',actual[0])
+                self.assertIn('--property=ProtectSystem=strict',actual[0])
+                self.assertNotIn('--delete',actual[0])
+                self.assertFalse(any(str(a).startswith('--property=ReadWritePaths=') for a in actual[0]))
+
+    def test_sample_records_root_data_and_memory_events(self):
+        with patch.object(m,'run',return_value=''),patch.object(m.os,'getloadavg',return_value=(0,0,0)), \
+                patch.object(m.shutil,'disk_usage',return_value=types.SimpleNamespace(free=123)), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            m.sample(0)
+        value=json.loads(out.getvalue())
+        self.assertEqual(value['rootFreeBytes'],123)
+        self.assertEqual(value['dataFreeBytes'],123)
+        self.assertIn('memoryEvents',value)
+
 
 class ReceiptTests(unittest.TestCase):
     def setUp(self):
@@ -390,6 +521,17 @@ class ReceiptTests(unittest.TestCase):
     def test_missing_required_job_rejected(self):
         self.job['name'] = 'other-job'
         self.assertTrue(any('缺少必要' in error for error in self.collect()['errors']))
+
+    def test_second_p1_instance_accepted_but_not_other_repo_runner(self):
+        second = m.name('portfolio-dashboard-2')
+        runner = {**self.runner,'name':second,'labels':[{'name':l} for l in m.labels('portfolio-dashboard')]}
+        job = {**self.job,'name':'verify-local','runner_name':second}
+        with patch.object(receipt,'pages',side_effect=[[runner],[job]]), \
+                patch.object(receipt,'api',return_value=self.workflow):
+            self.assertEqual(receipt.collect('portfolio-dashboard',1,self.sha)['status'],'PASS')
+        with patch.object(receipt,'pages',side_effect=[[runner],[job]]), \
+                patch.object(receipt,'api',return_value=self.workflow):
+            self.assertEqual(receipt.collect('jcv-ops',1,self.sha)['status'],'FAIL')
 
 
 if __name__ == '__main__':

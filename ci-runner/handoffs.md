@@ -2,6 +2,8 @@
 
 ## P1 Assistant
 
+OPS-22 目前工具新增第二個 `jcv-code-dev-ci-portfolio-dashboard-2`，遠端仍登記在同一 repo、使用相同 labels；不改 P1 workflow。兩實例的目錄、服務與註冊狀態獨立，資源共用 400% CPU／12G slice。既有服務升級、臨時 TMPDIR drop-in 移除、根碟 15 GiB／資料碟 20 GiB 門檻、閒置後清理與原生驗收固定命令都在 [README 的 OPS-22 入口](README.md#ops-22-外層固定操作)。請依既有授權安排兩個真 job，同時讀回兩實例 busy=true，並保留 exact SHA 的 verify-local completed/success、job URL、執行時間及 runner ID。工具候選與本機測試通過都不代表已上線，實際完成狀態看本票 proof。
+
 OPS-21 只在 `qw2811569/portfolio-dashboard` 登記專屬 runner `jcv-code-dev-ci-portfolio-dashboard`，共同標籤只有 `self-hosted`、`linux`、`x64`、`jcv-code-dev-ci`。這台是已付費的開發機，不是正式機 `jcv-dev`；不掛 `jcv-dev` 或 P3／P4 的相容標籤，不修改 P1 repo。
 
 依 P1 Assistant 在 2026-11-17 的最新更正，操作順序固定為：

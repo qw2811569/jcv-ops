@@ -1,4 +1,4 @@
-# OPS-21：讓 CI 改在開發機跑
+# 開發機自架 CI runner
 
 這套工具把 CI 放在已付費的 `jcv-code-dev`，不新增 VM，也不使用 GitHub hosted 分鐘。**程式交付不等於已上線**；要有本次 runner／job／主機收據才可說 CI 恢復。本人不用提供或貼出 token；系統操作由 Assistant 外層代跑。
 
@@ -6,24 +6,138 @@
 
 ## 計畫與邊界
 
-本票決策見根目錄 `PLAN.md` 的 OPS-21 條目；這裡是同一計畫的操作細節。U1＝專用帳號與共同資源上限，U2＝安裝／回退工具與隔離測試，U3＝本 repo workflow、RS patch、P1 說明與原生驗收。只改本 repo 的任務路徑，不執行正式機操作、不開 `jcv-ci-1`、不動帳單、不改 repo 可見性。
+本票決策見根目錄 `PLAN.md` 的 OPS-22 條目，下面的 OPS-22 段落是當次升級入口。OPS-21 是已合併的起點，其安裝與歷史失敗收據保留供查核。只改本 repo 的任務路徑，不執行正式機操作、不開 `jcv-ci-1`、不動帳單、不改 repo 可見性。
 
-- 每庫一個持續運作的 runner，一個實例同時只接一個 job；不是五個 job 各可用四核。
-- 五個服務共同進 `jcv-code-dev-ci.slice`。slice 是 systemd 的共同資源容器，`CPUQuota=400%` 代表整組最多用約四核 CPU；開發機有十二核，保留其餘計算容量給開發。`MemoryMax=8G` 是整組硬上限，超量可能讓 job 被 OOM 終止，不能因此當綠燈。`Nice=10` 讓 CI 的 CPU 優先度低於一般開發程序。
+- P1 兩個實例，其他四庫各一個；一個實例同時只接一個 job。兩個 P1 共用標籤，不保證短 job 一定分到第二個，兩者都在跑長 job 時仍會排隊。
+- 六個服務共同進 `jcv-code-dev-ci.slice`。slice 是 systemd 的共同資源容器，`CPUQuota=400%` 代表整組最多用約四核 CPU；開發機有十二核，保留其餘計算容量給開發。`MemoryMax=12G` 是整組硬上限，從 8G 放寬是因 OPS-21 外層 30 分鐘採樣最高 8171 MiB、`memory.events max=3484`、`oom_kill=0`，已碰到舊上限；這是 brief 提供的舊收據，不是本票新量測。全機約 31 GiB、平常可用約 22 GiB，增加 4 GiB 仍保留開發空間，但超量仍可能讓 job 被 OOM 終止。`Nice=10` 讓 CI 的 CPU 優先度低於一般開發程序。
 - CPU quota 限制的是 CI 的 CPU 時間，不保證全機 load average 小於四，也不等同磁碟／網路上限。`sample` 同時留全機 load 與 slice 計數，不能把其他工作的負載算成 CI。
 - `ghrunner` 是專用系統帳號，nologin、無補充群組、無 sudo。服務額外用 `ProtectHome=yes`、`NoNewPrivileges=yes`、唯讀系統及固定可寫實例目錄。五庫共用帳號，這不是容器或每庫不同 UID 的隔離；只接本人信任的私有 repo 程式。
-- runner、`_work`、HOME、工具快取與 TMPDIR 都在 `/mnt/data/gh-runner/<repo>/`。systemd 的私有 `/tmp` 仍由 OS 管理，job 應沿 TMPDIR；不可宣稱根碟零寫入。磁碟不足會停止安裝，不自動清別人的檔案。
+- runner、`_work`、HOME 與工具快取在 `/mnt/data/gh-runner/<instance>/`。OPS-22 選用 `TMPDIR=/tmp`、`PrivateTmp=yes`，路徑只有 4 字元，避免 Unix socket 超過 Linux 108 bytes 上限；不另建短路徑。每個服務的 `/tmp` 是私有的，但資料寫根碟，停止服務後 systemd 會移除這些私有暫存。它不會移除任意共用 `/tmp`。資料碟的 checkout／cache 仍須走清理入口。根碟低於 15 GiB 時，外層先等已接 job 結束、停止全部 runner 接新 job，再清理及讀回；不要讓服務繼續接工作直到磁碟滿。
 - root 管理狀態及初次註冊設定備份放 `_control/`，job 讀不到。註冊／移除使用由官方 archive 產生、root 保護的 `_runtime-2.338.2` 程式，以唯讀 bind mount 掛進專用工作目錄；job 無法改寫或 rename 換掉執行中的程式。這兩種 config 操作也在相同 slice、Nice、檔案系統隔離及 KillMode=control-group 下執行，結束後確認無殘留程序。不使用舊的 `ci-control/` 喚醒機制。
 
 | repo | runner 名稱 | labels（除共同的 self-hosted、linux、x64、jcv-code-dev-ci） |
 | --- | --- | --- |
 | portfolio-dashboard | jcv-code-dev-ci-portfolio-dashboard | 無 |
+| portfolio-dashboard（第二實例） | jcv-code-dev-ci-portfolio-dashboard-2 | 同第一實例 |
 | jcv-ops | jcv-code-dev-ci-jcv-ops | 無 |
 | jcv-self-media | jcv-code-dev-ci-jcv-self-media | 無 |
 | jcv-courses | jcv-code-dev-ci-jcv-courses | jcv-ci-1、p4 |
 | jcv-podcast | jcv-code-dev-ci-jcv-podcast | jcv-ci-1、jcv-podcast |
 
 `jcv-ci-1` 在這裡只是相容既有 workflow 的 label，並未開啟那台機器。**任何實例都不掛 `jcv-dev`**。P1 的路由與變數順序見 [handoffs.md](handoffs.md)。
+
+CLI 的位置參數是實例 ID。第二個 P1 用 `portfolio-dashboard-2`：目錄 `/mnt/data/gh-runner/portfolio-dashboard-2`、unit `jcv-code-dev-ci@portfolio-dashboard-2.service`、控制狀態 `_control/portfolio-dashboard-2.json`、初次註冊備份 `_control/registered/portfolio-dashboard-2/`；遠端 repo 仍是 `qw2811569/portfolio-dashboard`。`remove`／`purge` 各別作用，`inspect`／`destroy` 涵蓋六實例，舊五實例不用改名或搬憑證。
+
+## OPS-22 外層固定操作
+
+本節全部由 Assistant 外層執行；worker 不執行 sudo、GitHub 寫入、安裝或重啟。只在 reviewed commit 上操作。Assistant 已提供本票 shared-context `PASS`（revision 139、state SHA `bf7e7fffc494317493b09fc732270e21fac74889465cb899cdafd282db0daaba`），這是外層回報，不冒稱 worker 執行；操作時若來源已更新，外層先重跑下列 check。各命令失敗即停，不加 `|| true`。
+
+```bash
+cd /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-22-ci-p1-tmpdir
+git status --short
+git rev-parse HEAD
+python3 /home/chenkuichen/.config/jcv-development/shared-context.py check
+python3 -B ci-runner/test_manage.py
+python3 -B ci-runner/test_cleanup.py
+python3 -B scripts/check.py
+mkdir -p .tmp/ops22-proof/native
+```
+
+先用以下命令讀五庫六實例的 ID／busy。任何已裝實例 `busy=true` 就等它完成；不取消 job，也不先停掉忙碌服務。`idle.py` 只讀 GitHub metadata，不含 token。操作期間不要有其他管理者平行安裝／啟停／清理。
+
+```bash
+python3 -B ci-runner/idle.py > .tmp/ops22-proof/native/idle-before-stop.json
+python3 -m json.tool .tmp/ops22-proof/native/idle-before-stop.json
+```
+
+目前只有 OPS-21 五實例時，先停這五個。已裝第二實例的後續維護則加上 `jcv-code-dev-ci@portfolio-dashboard-2.service`；不要對不存在的第二服務執行會回非零的 stop。
+
+```bash
+sudo -n systemctl stop jcv-code-dev-ci@portfolio-dashboard.service jcv-code-dev-ci@jcv-ops.service jcv-code-dev-ci@jcv-self-media.service jcv-code-dev-ci@jcv-courses.service jcv-code-dev-ci@jcv-podcast.service
+systemctl show jcv-code-dev-ci@portfolio-dashboard.service jcv-code-dev-ci@jcv-ops.service jcv-code-dev-ci@jcv-self-media.service jcv-code-dev-ci@jcv-courses.service jcv-code-dev-ci@jcv-podcast.service -p ActiveState -p ControlGroup
+```
+
+所有服務停止後，核對既有臨時 drop-in **恰為下列內容**、root 擁有、0644、非 symlink。不存在表示外層已移除，跳過這一小段；有未知內容就停，不刪其他 drop-in。固定順序是移除臨時 drop-in → 套正式設定 → 閒置後重啟。
+
+```bash
+sudo -n stat -c '%u:%a %n' /etc/systemd/system/jcv-code-dev-ci@portfolio-dashboard.service.d/ops21-tmpdir.conf
+sudo -n cat /etc/systemd/system/jcv-code-dev-ci@portfolio-dashboard.service.d/ops21-tmpdir.conf
+# 預期 root 0644，內容只有 [Service] 與 Environment=TMPDIR=/tmp。
+sudo -n test ! -L /etc/systemd/system/jcv-code-dev-ci@portfolio-dashboard.service.d/ops21-tmpdir.conf
+sudo -n rm -- /etc/systemd/system/jcv-code-dev-ci@portfolio-dashboard.service.d/ops21-tmpdir.conf
+sudo -n systemctl daemon-reload
+set -o pipefail
+python3 -B ci-runner/idle.py | sudo -n python3 -I ci-runner/manage.py upgrade --apply
+```
+
+`upgrade` 要求 60 秒內 API 快照中的 busy=false、ID／名稱／標籤符合初次註冊狀態、全部六實例及 config unit 已停止且 cgroup 空。只接受工具產生的完整 OPS-21 舊 bytes 或 OPS-22 新 bytes；所有檔案先核完才寫，未知檔案與非空 `.d` 拒絕。原 unit 備份留 `_control/ops22-unit-backup/`。它重建空 slice 使 12G 即時生效，不建立工具外的 resource drop-in，也不啟動 runner。ghrunner 無 sudo、ProtectHome、NoNewPrivileges、唯讀系統均保留。
+
+如果 upgrade 失敗，服務保持停止，先存錯誤與 unit hash 交外層核對，不手補註冊旗標；需要還原時，外層核備份為原 unit 的完整內容後，把本次改動的 unit 從 `_control/ops22-unit-backup/` 還原，再 daemon-reload／重建空 slice。回到 8G 與長 TMPDIR 會帶回舊問題，P1 仍需原先的私有 `/tmp` drop-in 才可運作；不能直接把故障設定當成功回退。新增第二實例的回退則走本文 remove → 遠端 ID／名稱消失 → purge，不影響第一實例。
+
+### 安裝第二個 P1，然後讀回
+
+外層先查 P1 private=true、第二個名稱不存在；不使用 `--replace`。同一 shell 保留 `set +x`、`pipefail`。
+
+```bash
+gh api repos/qw2811569/portfolio-dashboard --jq .private
+gh api --paginate repos/qw2811569/portfolio-dashboard/actions/runners --jq '.runners[] | {id,name,status,busy,labels:[.labels[].name]}'
+python3 -B ci-runner/manage.py install portfolio-dashboard-2
+set +x
+set -o pipefail
+gh api -X POST repos/qw2811569/portfolio-dashboard/actions/runners/registration-token --jq .token | sudo -n python3 -I ci-runner/manage.py install portfolio-dashboard-2 --apply
+sudo -n systemctl start jcv-code-dev-ci@portfolio-dashboard.service jcv-code-dev-ci@jcv-ops.service jcv-code-dev-ci@jcv-self-media.service jcv-code-dev-ci@jcv-courses.service jcv-code-dev-ci@jcv-podcast.service
+sudo -n python3 -I ci-runner/manage.py inspect --apply > .tmp/ops22-proof/native/inspect.txt
+systemctl show jcv-code-dev-ci.slice -p MemoryMax -p CPUQuotaPerSecUSec
+systemctl show jcv-code-dev-ci@portfolio-dashboard.service jcv-code-dev-ci@portfolio-dashboard-2.service -p Environment -p PrivateTmp -p User -p Slice
+systemctl cat jcv-code-dev-ci@portfolio-dashboard.service
+```
+
+預期 `MemoryMax=12884901888`、`CPUQuotaPerSecUSec=4s`、兩服務 `TMPDIR=/tmp`、`PrivateTmp=yes`、`User=ghrunner`、共同 slice，且 P1 臨時 drop-in 已不存在。第二實例安裝完成會自動啟動。若安裝中斷就保留失敗原件，依既有解除／重裝流程，不覆寫第一個實例。
+
+### 閒置後清理
+
+本票提供手動固定命令，沒有啟用 timer。每次先照上節讀 API busy，等全部 job 完成，停止**已安裝的全部六服務**，再讀新的 idle 快照送進清理。這樣 listener 不會在 dry-run 與真清理之間接新 job。清理不會替操作者停止忙碌服務，也不刪共用 `/tmp`；停止服務時 systemd 已清私有 `/tmp`。停服務前後的根碟數字要各留一次，才能量出這部分。
+
+- 預設資料碟可用低於 20 GiB **或**根碟低於 15 GiB 才掃描。兩者都足夠就明報 skipped，不假裝已刪除。`--min-free-gib` 可按外層當次預算調整資料碟門檻（1..100 GiB）；根碟門檻固定 15 GiB。
+- 立即可清的範圍只有 `_work/_temp/*` 與該 repo 的 `_work/<repo>`，包含已結束 job 的 checkout、node_modules 和 build。下一次 job 重新 checkout／安裝；不清整個 `_work`，不清未知工作目錄。
+- `_work/_tool/<tool>/<version>`、`_work/_actions/<owner>/<repo>` 及 HOME 下 `.npm`、`.cache/pip`、`.cache/ms-playwright`，只有整個候選樹的所有項目距最後存取／修改／metadata 變更都超過 14 天才可清。`--days` 只接受 7..365。這很保守：某檔案最近用過，就保留整組；不靠建立時間猜「未使用」。noatime／nodiratime 或無可靠 atime 設定時保留全部 cache。O_NOATIME 讀目錄避免 dry-run 自己延後期限；不讀檔案內容。
+- 實際刪除程式用 `User=ghrunner`、共同 slice、Nice、唯讀系統及固定可寫範圍。候選根目錄／parent symlink、跨磁碟或不可讀項目保留；checkout 內的 symlink 只解除連結，不追到目標。任何樹含 `.credentials*`、`.runner` 或 `_control` 就保留整棵。實例根目錄、憑證、註冊備份、控制區與根保護工具都不在清理範圍。
+
+以下先留停服務前的數字，再按前節停六實例、核 cgroup；每條 pipe 都重新取得 API 快照。`--apply` 讓外層真的執行受限掃描，**沒有 `--delete` 就不刪工作／cache**。完全不帶 `--apply` 的 `cleanup` 仍只列靜態計畫。
+
+```bash
+df -B1 / /mnt/data > .tmp/ops22-proof/native/disk-before-stop.txt
+sudo -n systemctl stop jcv-code-dev-ci@portfolio-dashboard.service jcv-code-dev-ci@portfolio-dashboard-2.service jcv-code-dev-ci@jcv-ops.service jcv-code-dev-ci@jcv-self-media.service jcv-code-dev-ci@jcv-courses.service jcv-code-dev-ci@jcv-podcast.service
+df -B1 / /mnt/data > .tmp/ops22-proof/native/disk-after-stop.txt
+set -o pipefail
+python3 -B ci-runner/idle.py | sudo -n python3 -I ci-runner/manage.py cleanup --apply > .tmp/ops22-proof/native/cleanup-dry-run.txt
+# 核對 would-delete 範圍、保留項目與門檻後，才真清理。
+python3 -B ci-runner/idle.py | sudo -n python3 -I ci-runner/manage.py cleanup --apply --delete > .tmp/ops22-proof/native/cleanup-delete.txt
+df -B1 / /mnt/data > .tmp/ops22-proof/native/disk-after-cleanup.txt
+sudo -n systemctl start jcv-code-dev-ci@portfolio-dashboard.service jcv-code-dev-ci@portfolio-dashboard-2.service jcv-code-dev-ci@jcv-ops.service jcv-code-dev-ci@jcv-self-media.service jcv-code-dev-ci@jcv-courses.service jcv-code-dev-ci@jcv-podcast.service
+```
+
+若當次兩碟都高於門檻，預設真跑只會 skipped。驗收需要真刪除時，外層可依 live 資料碟可用量選較高的 `--min-free-gib`，dry-run 和真清理用同一值，並把理由與值放進收據；不要降低 cache 天數或造測試垃圾充數。清理無法還原可重建的 checkout／cache，刪除前要看 dry-run；來源與憑證保留。真刪除的失敗項目會報 `keep-unsafe-or-unreadable`，不能算全清成功。
+
+### OPS-22 原生驗收
+
+先啟動 `sample`，再由 P1 Assistant 在既有授權流程安排兩個真 job。不得為了驗收觸發 destructive canary，也不改 P1 workflow。本工具只增加容量，不承諾短 job 永不排隊。
+
+```bash
+python3 -B ci-runner/manage.py sample --seconds 1800 > .tmp/ops22-proof/native/load.jsonl
+```
+
+另一個外層 terminal 在兩個 job 同時執行時，讀回 P1 API（名稱、runner ID、busy、labels），必須兩個指定實例同時 `busy=true`；並收這兩個 job 的 ID、runner_name、started_at／completed_at，證明時間重疊。記錄 P1 CI 的 exact SHA、`verify-local` job 為 completed/success、完整 job URL 與最終 exit。`receipt.py` 已接受 P1 兩個實例，但仍不接受 skipped 代替完整 workflow；若 P1 workflow 正常有其他 skipped job，另留 verify-local 的原生 API 結果，不能把 receipt FAIL 改寫為 PASS。
+
+`sample` 每五秒留 MemoryCurrent、12G 上限、cpu.stat、memory.events，以及根碟／資料碟可用 bytes。報最大記憶體相對 12288 MiB 的差距、`max`／`oom_kill` 首末差值，不只看總計；觸頂或取樣未涵蓋重負載就明說。舊 8G 採樣不能冒充這次 12G 實測。proof 第一句說現在 CI 實際在哪裡跑、是否已升級；本機測試、外層原生結果、尚未證明分開。缺雙 busy、verify-local、採樣或真清理前後磁碟數字就維持 Working，因為 ready 會自動合併。
+
+## 外層管理但工具未管理
+
+| 元件 | 管理位置與界線 | 更新期限 |
+| --- | --- | --- |
+| Node 22.23.5 | 外層驗官方 SHA 後裝在 `/opt/gh-runner-tools/node-v22.23.5-linux-x64`，root 擁有；node／npm／npx symlink 在 `/opt/gh-runner-tools/bin`。manage 不下載、升版或刪除此 Node。 | Node 22 EOL `2027-04-30` 前換受支援版本，期間追安全修補；此日期依本票與 OPS-21 原件。 |
+| P1 sudo adapter 與套件白名單 | `/opt/jcv-ci/sudo-deps-check.py`、`/opt/jcv-ci/packages.json`、`/opt/gh-runner-tools/bin/sudo`；安裝／readback 沿 [handoffs.md](handoffs.md#adapter-不需要-sudoers)。它只查已裝套件，不提權、不跑 apt，也不替換真 sudo。manage 不管理這三檔或 OS 套件。 | P1 Playwright／套件白名單更新前核來源 SHA、預裝聯集與正負案例，不能拿舊白名單假過；沒有固定 EOL 日期。 |
+| actions/runner pin | manage 管理 v2.338.2 與 SHA，但不自動升版。 | 官方新版發布後 63 天內由外層另票更新 pin／SHA；重大安全更新可能立即拒派。來源及 Node 排程連結見下節。 |
 
 ## 版本與秘密
 
@@ -39,7 +153,9 @@ Assistant 補充的原生環境變更：P1 `pr-scope` 未用 setup-node，首次
 
 註冊／移除 token 只能由 `gh api --jq .token` 直接 pipe stdin。工具經 stdin fd 把 token 餵給 transient systemd unit，unit 內受保護的入口才放入 `ACTIONS_RUNNER_INPUT_TOKEN` 環境；不放 argv 或 systemd Environment property、不印 config 輸出、不存 token 檔；不用 `tee`、`set -x` 或 command substitution。runner 自己的 `.credentials*` 是持久連線憑證，必須留在權限受限的資料碟，不能貼出或當 proof 上傳。外層不要開這些檔案，`_control/registered/` 的註冊備份也不得貼出或收進 proof。備份在第一個 job 啟動前取得，卸載只用這份設定，不信任 job 可改寫的 `.runner` 或 `.credentials*`。
 
-## 外層執行前
+## OPS-21 歷史操作與首次安裝
+
+以下保留 OPS-21 的交接與回復流程；工作樹路徑、8G 舊收據與該票的三庫門檻都屬歷史。OPS-22 的既有安裝升級、六實例清理與 ready 門檻以本文前面的 OPS-22 段落為準，不在已安裝主機重跑首次 prepare 來覆寫 unit。
 
 以下都在本票工作樹執行，**worker 不執行 sudo、GitHub 寫入或安裝**。先核對 reviewed commit，固定於該版本，不拿未審工作檔安裝；命令失敗即停並留 exit code，不加 `|| true` 讓流程假通過。本文中的 `<SHA>`、`<RUN_ID>`、`<REMOTE_DEFAULT_BRANCH>` 是外層查出的真值，不能原樣執行。
 
@@ -76,7 +192,7 @@ sudo -n python3 -I ci-runner/manage.py tools --apply
 
 P1 的 39 個 WebKit 新增依賴已含在 72 個核准聯集套件，本次逐一 dpkg-query 為 72 已裝／0 缺，APT simulation 為 0 新裝／0 升級／0 移除，因此目前不實裝、不增加根碟套件用量。固定外層模擬／實裝式、來源 SHA、根碟用量與 sudo adapter 的安裝／正負驗收都在 [P1 交接補充](handoffs.md#assistant-補充p1-chromiumwebkit-預裝與-sudo-adapter)。adapter 只檢查預裝，無須 sudoers；保留真 `/usr/bin/sudo` 拒絕檢查。P1 此節完成前先不上線，P3／P4／OPS 可先安裝及驗收。
 
-## 安裝五個實例
+## OPS-21 首次安裝五個實例
 
 先由外層確認五庫仍是 private，runner 清單沒有同名；不要用 `--replace` 搶既有實例。以下是外層專用指令，registration token 不顯示於輸出；`set +x` 和 `pipefail` 必須在同一個外層 shell 生效。
 
@@ -110,7 +226,7 @@ mkdir -p .tmp/ops21-proof
 python3 -B ci-runner/manage.py sample --seconds 1800 > .tmp/ops21-proof/load.jsonl
 ```
 
-同時保存 `inspect --apply`、`tools --apply`、`systemctl cat jcv-code-dev-ci.slice` 及五個 service 的真輸出。活躍時 `CPUQuotaPerSecUSec=4s`、`MemoryMax=8589934592`；每服務必須 `User=ghrunner`、`Nice=10`、`Slice=jcv-code-dev-ci.slice`。採樣內 `cpuStat` 的使用量增量與相隔秒數可算平均 CPU 核數；quota 的短時間排程誤差和主機其他工作要分開解讀。
+同時保存 `inspect --apply`、`tools --apply`、`systemctl cat jcv-code-dev-ci.slice` 及五個 service 的真輸出。OPS-21 當時 `CPUQuotaPerSecUSec=4s`、`MemoryMax=8589934592`；OPS-22 改為 `12884901888`。每服務必須 `User=ghrunner`、`Nice=10`、`Slice=jcv-code-dev-ci.slice`。採樣內 `cpuStat` 的使用量增量與相隔秒數可算平均 CPU 核數；quota 的短時間排程誤差和主機其他工作要分開解讀。
 
 GitHub dispatch 接受 branch/tag，不以 `<SHA>` 冒充 ref。外層可建立一個只指向已核准 commit 的臨時 ref `ops21-ci-proof`，不改 repo 檔案；先確認同名 ref 不存在，存在就停：
 
@@ -191,7 +307,7 @@ done
 
 本票要在單一實例真跑一次，建議 OPS 完成綠燈且無工作時移除，再重新註冊並重跑綠燈。先用 GitHub API 看 `busy=false`；如果忙就等 job 完成，不取消別人的 job。`remove` 會停服務、檢查 cgroup 沒剩程序，再用受保護的官方程式及初次註冊備份執行 `config.sh remove`，同樣以 ghrunner、共同 slice 和服務隔離執行；token 只經 stdin。此步**保留原本實例和管理狀態**，因為 config exit 0 與本機設定消失都不代表 GitHub 已解除。外層核對 runner ID 及名稱均消失後，才執行 `purge`，也就是真正清掉本機檔案；沒有明示確認時 purge 會拒絕。remove token 與 registration token 是不同 API。
 
-Assistant 補充的 P1 臨時設定：外層因 Unix socket 路徑超長，另裝 root 0644 的 `/etc/systemd/system/jcv-code-dev-ci@portfolio-dashboard.service.d/ops21-tmpdir.conf`，設定 `Environment=TMPDIR=/tmp`，並於閒置時重啟、讀回主程序環境。`PrivateTmp=yes` 使它使用私有 `/tmp`，但會寫根碟；這個額外 drop-in 不在工具清理範圍。完整回退時，外層在 P1 停止及移除後執行 `sudo -n rm -- /etc/systemd/system/jcv-code-dev-ci@portfolio-dashboard.service.d/ops21-tmpdir.conf`，接著 `sudo -n systemctl daemon-reload`；保留空的 `.d` 目錄即可。將短 TMPDIR 納入工具的正式改進另票處理。
+OPS-21 臨時設定的歷史：外層因 Unix socket 路徑超長，另裝 root 0644 的 `/etc/systemd/system/jcv-code-dev-ci@portfolio-dashboard.service.d/ops21-tmpdir.conf`，設定 `Environment=TMPDIR=/tmp`。OPS-22 已把這個設定收進正式 service，既有 drop-in 的核對與移除改走前面的固定升級入口，不再長期保留工具外的 TMPDIR 設定。
 
 ```bash
 python3 -B ci-runner/manage.py remove jcv-ops
@@ -207,7 +323,7 @@ systemctl is-active jcv-code-dev-ci@jcv-ops.service
 
 若初次註冊在寫 `.runner`／備份前中斷，remove 不執行 job 留下的程式，也不刪原件；外層先按名稱查遠端，必要時對核實的 ID 用 `gh api -X DELETE repos/qw2811569/<repo>/actions/runners/<ID>` 移除，再核清單及 purge。若可信 config unit 失敗，原實例、備份、`_removal/<repo>` 都保留，外層先確認 config cgroup 已空並保存非秘密錯誤；不要盲刪暫存重跑。
 
-完整回退則先停止新增派工、對五庫逐一 remove → 遠端讀回 ID／名稱消失 → purge，再執行：
+完整回退則先停止新增派工、對五庫的全部已安裝實例（OPS-22 包含 `portfolio-dashboard-2`）逐一 remove → 遠端讀回 ID／名稱消失 → purge，再執行：
 
 ```bash
 python3 -B ci-runner/manage.py destroy
@@ -218,7 +334,7 @@ test ! -e /mnt/data/gh-runner
 
 最後 `getent` 預期查無帳號；不自動把 hosted 開回去，因為目前額度用完仍會被拒。要切回 hosted 時由外層記錄各庫原值後設 true；P1 規則照 P1 的決定。臨時 `ops21-ci-proof` ref 也由外層在收據保存後刪除，不刪其他 branch。
 
-## ready 前的證據
+## OPS-21 ready 前的歷史門檻
 
 - 已完成本機 dry-run、正負測試與全專案 `python3 -B scripts/check.py`，不能代替原生驗收。
 - 外層附五庫 runner 清單；P3／P4／OPS 至少各一份 `receipt.py` PASS 的真 job URL。

@@ -24,6 +24,7 @@ UNITS = Path('/etc/systemd/system')
 USER = 'ghrunner'
 OWNER = 'qw2811569'
 REPOS = ('portfolio-dashboard', 'jcv-ops', 'jcv-self-media', 'jcv-courses', 'jcv-podcast')
+INSTANCES = (*REPOS, 'portfolio-dashboard-2')
 VERSION = '2.338.2'
 SHA256 = 'baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40'
 ARCHIVE = f'actions-runner-linux-x64-{VERSION}.tar.gz'
@@ -59,7 +60,13 @@ def run(argv, **kwargs):
                           capture_output=True, **kwargs).stdout.strip()
 
 
+def repository(instance):
+    need(instance in INSTANCES, '未知 runner 實例')
+    return 'portfolio-dashboard' if instance == 'portfolio-dashboard-2' else instance
+
+
 def labels(repo):
+    repo = repository(repo)
     result = ['self-hosted', 'linux', 'x64', 'jcv-code-dev-ci']
     if repo == 'jcv-podcast':
         result += ['jcv-ci-1', 'jcv-podcast']
@@ -76,7 +83,7 @@ def unit(repo):
     return f'jcv-code-dev-ci@{repo}.service'
 
 
-def slice_text():
+def slice_text(legacy=False):
     return '''# OPS-21-v1
 [Unit]
 Description=Shared development CI budget
@@ -84,16 +91,17 @@ Description=Shared development CI budget
 CPUAccounting=yes
 MemoryAccounting=yes
 CPUQuota=400%
-MemoryMax=8G
+MemoryMax=MEMORY_LIMIT
 TasksMax=4096
-'''
+'''.replace('MEMORY_LIMIT', '8G' if legacy else '12G').replace(
+        '# OPS-21-v1', '# OPS-21-v1' if legacy else '# OPS-22-v1')
 
 
-def service_text(repo):
+def service_text(repo, legacy=False):
     root = BASE / repo
     return f'''# OPS-21-v1
 [Unit]
-Description=GitHub runner {OWNER}/{repo} on jcv-code-dev
+Description=GitHub runner {OWNER}/{repository(repo)} on jcv-code-dev
 Wants=network-online.target
 After=network-online.target
 RequiresMountsFor={BASE}
@@ -107,7 +115,7 @@ Nice=10
 UMask=0077
 Environment="HOME={root}/home" "PATH={PATH}"
 Environment="RUNNER_TOOL_CACHE={root}/_work/_tool" "AGENT_TOOLSDIRECTORY={root}/_work/_tool"
-Environment="TMPDIR={root}/tmp" "XDG_CACHE_HOME={root}/home/.cache"
+Environment="TMPDIR={str(root / 'tmp') if legacy else '/tmp'}" "XDG_CACHE_HOME={root}/home/.cache"
 Environment="NPM_CONFIG_CACHE={root}/home/.npm" "PIP_CACHE_DIR={root}/home/.cache/pip"
 Environment="ACTIONS_RUNNER_DISABLE_UPDATE=1"
 Restart=on-failure
@@ -127,7 +135,7 @@ ProtectControlGroups=yes
 RestrictSUIDSGID=yes
 [Install]
 WantedBy=multi-user.target
-'''
+'''.replace('# OPS-21-v1', '# OPS-21-v1' if legacy else '# OPS-22-v1')
 
 
 def metadata(key):
@@ -203,7 +211,7 @@ def prepare():
 def user_env(repo):
     root = BASE / repo
     return {'PATH': PATH, 'HOME': str(root / 'home'), 'LANG': 'C.UTF-8',
-            'TMPDIR': str(root / 'tmp'), 'XDG_CACHE_HOME': str(root / 'home/.cache')}
+            'TMPDIR': '/tmp', 'XDG_CACHE_HOME': str(root / 'home/.cache')}
 
 
 def runtime():
@@ -261,7 +269,7 @@ def as_config(repo, root, argv, token):
     for prop in properties:
         args += ['--property=' + prop]
     env = user_env(repo)
-    env.update(HOME=str(root / 'home'), TMPDIR=str(root / 'tmp'), XDG_CACHE_HOME=str(root / 'home/.cache'))
+    env.update(HOME=str(root / 'home'), XDG_CACHE_HOME=str(root / 'home/.cache'))
     args += ['--setenv=' + key + '=' + value for key, value in env.items()]
     args += ['/usr/bin/python3', '-I', str(BASE / '_config-entry.py'), *map(str, argv)]
     # token 只經 stdin fd 進入 unit，不放 argv、systemd Environment property 或磁碟。
@@ -341,7 +349,7 @@ def install(repo):
     root.chmod(0o700)
     token = read_token()
     try:
-        as_config(repo, root, ['--unattended', '--url', f'https://github.com/{OWNER}/{repo}',
+        as_config(repo, root, ['--unattended', '--url', f'https://github.com/{OWNER}/{repository(repo)}',
                        '--name', name(repo), '--labels', ','.join(labels(repo)),
                        '--work', '_work', '--disableupdate'], token)
     finally:
@@ -355,7 +363,11 @@ def install(repo):
 
 
 def stopped(repo):
-    result = subprocess.run(['systemctl', 'show', unit(repo), '-p', 'LoadState', '-p', 'ActiveState',
+    stopped_service(unit(repo))
+
+
+def stopped_service(service):
+    result = subprocess.run(['systemctl', 'show', service, '-p', 'LoadState', '-p', 'ActiveState',
                              '-p', 'ControlGroup'], capture_output=True, text=True)
     props = dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
     need(props.get('LoadState') in ('loaded', 'not-found'), '無法確認服務載入狀態')
@@ -365,7 +377,7 @@ def stopped(repo):
     if cg:
         empty_cgroup(Path('/sys/fs/cgroup') / cg.lstrip('/'))
     else:
-        empty_cgroup(Path('/sys/fs/cgroup/jcv.slice/jcv-code.slice/jcv-code-dev.slice') / SLICE / unit(repo))
+        empty_cgroup(Path('/sys/fs/cgroup/jcv.slice/jcv-code.slice/jcv-code-dev.slice') / SLICE / service)
 
 
 def remove(repo):
@@ -439,12 +451,12 @@ def purge(repo, confirmed):
 def destroy(confirmed):
     owned()
     account()
-    need(confirmed, '先由外層核對五庫 GitHub runner 均消失，再加 --github-empty-confirmed')
+    need(confirmed, '先由外層核對五庫六實例 GitHub runner 均消失，再加 --github-empty-confirmed')
     need(not list(CONTROL.glob('*.json')), '尚有實例未 remove')
-    allowed = {'_control', '_runtime-' + VERSION, '_config-entry.py', '_removal'}
+    allowed = {'_control', '_runtime-' + VERSION, '_config-entry.py', '_cleanup-ops22.py', '_removal'}
     need(set(p.name for p in BASE.iterdir()) <= allowed, 'base 有未知資料；不刪除')
     need(not (BASE / '_removal').exists() or not any((BASE / '_removal').iterdir()), '仍有卸載暫存；不刪除')
-    for repo in REPOS:
+    for repo in INSTANCES:
         need(not (UNITS / unit(repo)).exists(), '仍有實例服務檔')
         stopped(repo)
     safe_write(UNITS / SLICE, slice_text())
@@ -482,7 +494,9 @@ print('credential_paths_read=DENIED')
     print('sudo_noninteractive=DENIED groups=' + ','.join(map(str, os.getgrouplist(USER, record.pw_gid))))
     print(run(['systemctl', 'show', SLICE, '-p', 'CPUQuotaPerSecUSec', '-p', 'MemoryMax',
                '-p', 'CPUUsageNSec', '-p', 'MemoryCurrent', '-p', 'TasksCurrent']))
-    for repo in REPOS:
+    print(json.dumps({'rootFreeBytes': shutil.disk_usage('/').free,
+                      'dataFreeBytes': shutil.disk_usage('/mnt/data').free}))
+    for repo in INSTANCES:
         if (CONTROL / (repo + '.json')).exists():
             state = read_json(CONTROL / (repo + '.json'))
             print('runner_identity=' + json.dumps({key: state.get(key) for key in ('name', 'runnerId', 'version')}))
@@ -515,29 +529,168 @@ def sample(seconds):
         print(json.dumps({'at': dt.datetime.now(dt.timezone.utc).isoformat(),
                           'load': os.getloadavg(), 'slice': usage,
                           'cpuStat': cpu_stat.read_text() if cpu_stat and cpu_stat.exists() else None,
+                          'memoryEvents': (Path('/sys/fs/cgroup') / cg.lstrip('/') / 'memory.events').read_text() if cg else None,
+                          'rootFreeBytes': shutil.disk_usage('/').free,
                           'dataFreeBytes': shutil.disk_usage('/mnt/data').free}), flush=True)
         if tick < seconds // 5:
             time.sleep(5)
 
 
+def installed():
+    result = []
+    for instance in INSTANCES:
+        state = CONTROL / (instance + '.json')
+        if state.exists():
+            value = read_json(state)
+            need(value.get('marker') == MARKER and value.get('name') == name(instance)
+                 and type(value.get('runnerId')) is int and value['runnerId'] > 0,
+                 '實例註冊未完成或身份漂移；保留原件')
+            result.append((instance, value))
+    need(set(p.name for p in CONTROL.glob('*.json')) == {i + '.json' for i, _ in result},
+         '有未知實例狀態；不操作')
+    return result
+
+
+def idle_gate(instances):
+    need(not sys.stdin.isatty(), '需把本次 idle.py 的 stdout pipe stdin')
+    data = json.loads(sys.stdin.read(1024 * 1024))
+    observed = dt.datetime.fromisoformat(data['at'])
+    age = (dt.datetime.now(dt.timezone.utc) - observed).total_seconds()
+    need(0 <= age <= 60, 'idle 快照超過 60 秒或時間不符；重新讀取')
+    for instance, state in instances:
+        matches = [r for r in data['runners'] if r.get('repo') == repository(instance)
+                   and (r.get('name') == name(instance) or r.get('id') == state['runnerId'])]
+        need(len(matches) == 1, '遠端 runner ID／名稱缺少或重複；不操作')
+        runner = matches[0]
+        need(runner['id'] == state['runnerId'] and runner['name'] == name(instance)
+             and runner.get('busy') is False and runner.get('status') in ('online', 'offline')
+             and {label['name'].lower() for label in runner['labels']} == set(labels(instance)),
+             'runner busy 或身份／標籤漂移；不操作')
+
+
+def quiescent():
+    owned()
+    account()
+    instances = installed()
+    need(instances, '沒有已註冊實例')
+    idle_gate(instances)
+    # 包含未安裝的第二實例，避免狀態檔遺失卻仍有服務在執行。
+    for instance in INSTANCES:
+        stopped(instance)
+        config = f'jcv-code-dev-ci-config-{instance}.service'
+        stopped_service(config)
+    return instances
+
+
+def managed_unit(path, current, legacy):
+    need(path.is_file() and not path.is_symlink(), 'unit 缺失或是 symlink；不覆寫')
+    info = path.stat()
+    need(info.st_uid == 0 and not info.st_mode & 0o022
+         and path.read_text() in (current, legacy), 'unit 不是已知 OPS-21／OPS-22 內容；不覆寫')
+    dropins = path.with_name(path.name + '.d')
+    need(not dropins.is_symlink() and (not dropins.exists() or not any(dropins.iterdir())),
+         '仍有 drop-in；先核對並移除已知 ops21-tmpdir.conf，不刪未知設定')
+
+
+def upgrade():
+    instances = quiescent()
+    targets = [(UNITS / SLICE, slice_text(), slice_text(legacy=True))]
+    targets.extend((UNITS / unit(i), service_text(i), service_text(i, legacy=True))
+                   for i, _ in instances)
+    # 所有前提先驗完，才寫任何 unit；舊內容留在 root 管理區供外層回退。
+    for path, current, legacy in targets:
+        managed_unit(path, current, legacy)
+    cg = run(['systemctl', 'show', SLICE, '-p', 'ControlGroup', '--value'])
+    if cg:
+        need(cg.startswith('/') and '..' not in Path(cg).parts, 'slice cgroup 路徑不符')
+        empty_cgroup(Path('/sys/fs/cgroup') / cg.lstrip('/'))
+    backup = CONTROL / 'ops22-unit-backup'
+    backup.mkdir(mode=0o700, exist_ok=True)
+    need(not backup.is_symlink(), '備份目錄是 symlink；不覆寫')
+    for path, current, legacy in targets:
+        before = path.read_text()
+        if before != current:
+            safe_write(backup / path.name, before)
+            temporary = path.with_name(path.name + '.ops22-next')
+            need(not temporary.exists() and not temporary.is_symlink(), '升級暫存已存在；保留原件')
+            temporary.write_text(current)
+            temporary.chmod(0o644)
+            temporary.replace(path)
+    # daemon-reload 不保證既有 slice 的限制即時更新；空 slice 停後重建，不留額外 drop-in。
+    run(['systemctl', 'stop', SLICE])
+    run(['systemctl', 'daemon-reload'])
+    run(['systemctl', 'start', SLICE])
+    print('upgrade PASS；服務仍停止，外層核對後再啟動')
+
+
+def cleanup(days, min_free_gib, delete):
+    instances = quiescent()
+    before = {'rootFreeBytes': shutil.disk_usage('/').free,
+              'dataFreeBytes': shutil.disk_usage('/mnt/data').free}
+    need(7 <= days <= 365 and 1 <= min_free_gib <= 100, '清理門檻超出範圍')
+    print(json.dumps({'mode': 'delete' if delete else 'dry-run', 'before': before,
+                      'cacheDays': days, 'dataMinFreeGiB': min_free_gib, 'rootMinFreeGiB': 15}), flush=True)
+    if before['dataFreeBytes'] >= min_free_gib * 1024**3 and before['rootFreeBytes'] >= 15 * 1024**3:
+        print('cleanup skipped；兩顆磁碟都高於門檻')
+        return
+    options = run(['findmnt', '--noheadings', '--output', 'OPTIONS', '--target', BASE]).split(',')
+    cache_atime = not {'noatime', 'nodiratime'}.intersection(options) and bool({'relatime', 'strictatime'}.intersection(options))
+    entry = BASE / '_cleanup-ops22.py'
+    safe_write(entry, Path(__file__).with_name('cleanup.py').read_text())
+    for instance, _ in instances:
+        root = BASE / instance
+        need(root.is_dir() and not root.is_symlink(), '實例 root 漂移；不清理')
+        args = ['systemd-run', '--quiet', '--wait', '--pipe', '--collect', '--service-type=exec',
+                '--unit=jcv-code-dev-ci-cleanup-' + instance,
+                f'--property=User={USER}', f'--property=Group={USER}', f'--property=Slice={SLICE}',
+                '--property=Nice=10', '--property=UMask=0077', '--property=NoNewPrivileges=yes',
+                '--property=CapabilityBoundingSet=', '--property=ProtectHome=yes',
+                '--property=ProtectSystem=strict', '--property=PrivateTmp=yes',
+                '--property=PrivateDevices=yes', '--property=ProtectControlGroups=yes',
+                '--property=ProtectKernelTunables=yes', '--property=ProtectKernelModules=yes',
+                '--property=RestrictSUIDSGID=yes', '--property=KillMode=control-group',
+                '--property=RuntimeMaxSec=1800', '--property=TimeoutStopSec=30']
+        # dry-run 的 mount namespace 完全唯讀；真清理也只放行已知工作／快取樹。
+        if delete:
+            args += ['--property=ReadWritePaths=' + ' '.join('-' + str(root / p) for p in
+                      ('_work', 'home/.npm', 'home/.cache/pip', 'home/.cache/ms-playwright'))]
+        args += ['/usr/bin/python3', '-I', entry, root, repository(instance), '--days', str(days)]
+        if cache_atime:
+            args += ['--cache-atime']
+        if delete:
+            args += ['--delete']
+        for candidate in INSTANCES:
+            stopped(candidate)
+        print(run(args, env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8'}), flush=True)
+    print(json.dumps({'after': {'rootFreeBytes': shutil.disk_usage('/').free,
+                                'dataFreeBytes': shutil.disk_usage('/mnt/data').free},
+                      'cacheAtimeUsable': cache_atime}), flush=True)
+
+
 def plan(action, repo):
     print(json.dumps({'mode': 'dry-run; no writes, no token read', 'action': action, 'repo': repo,
                       'host': 'jcv-code-dev', 'base': str(BASE), 'version': VERSION, 'sha256': SHA256,
-                      'slice': {'CPUQuota': '400%', 'MemoryMax': '8G', 'Nice': 10},
-                      'instances': [{'repo': r, 'name': name(r), 'labels': labels(r)}
-                                    for r in ([repo] if repo else REPOS)]}, indent=2))
+                      'slice': {'CPUQuota': '400%', 'MemoryMax': '12G', 'Nice': 10},
+                      'tmpdir': '/tmp; PrivateTmp=yes; root disk',
+                      'instances': [{'instance': r, 'repo': repository(r), 'name': name(r),
+                                     'directory': str(BASE / r), 'unit': unit(r), 'labels': labels(r)}
+                                    for r in ([repo] if repo else INSTANCES)]}, indent=2))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['prepare', 'install', 'remove', 'purge', 'destroy', 'inspect', 'tools', 'sample'])
-    parser.add_argument('repo', choices=REPOS, nargs='?')
+    parser.add_argument('action', choices=['prepare', 'install', 'remove', 'purge', 'destroy', 'inspect', 'tools', 'sample', 'upgrade', 'cleanup'])
+    parser.add_argument('repo', choices=INSTANCES, nargs='?', help='實例 ID；P1 可選 portfolio-dashboard-2')
     parser.add_argument('--apply', action='store_true')
     parser.add_argument('--github-empty-confirmed', action='store_true')
     parser.add_argument('--seconds', type=int, default=300)
+    parser.add_argument('--days', type=int, default=14)
+    parser.add_argument('--min-free-gib', type=int, default=20)
+    parser.add_argument('--delete', action='store_true', help='只供 cleanup：明示真刪除；否則只預覽')
     args = parser.parse_args()
     need((args.action in ('install', 'remove', 'purge')) == (args.repo is not None), '只有 install/remove/purge 需要 repo')
     need(5 <= args.seconds <= 3600, 'sample 秒數需為 5..3600')
+    need(not args.delete or (args.action == 'cleanup' and args.apply), '--delete 只能搭配 cleanup --apply')
     if args.action == 'sample':
         sample(args.seconds)
     elif not args.apply:
@@ -548,10 +701,12 @@ def main():
             destroy(args.github_empty_confirmed)
         elif args.action == 'purge':
             purge(args.repo, args.github_empty_confirmed)
+        elif args.action == 'cleanup':
+            cleanup(args.days, args.min_free_gib, args.delete)
         elif args.repo:
             {'install': install, 'remove': remove}[args.action](args.repo)
         else:
-            {'prepare': prepare, 'inspect': inspect, 'tools': tools}[args.action]()
+            {'prepare': prepare, 'inspect': inspect, 'tools': tools, 'upgrade': upgrade}[args.action]()
 
 
 if __name__ == '__main__':
