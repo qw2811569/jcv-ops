@@ -1,0 +1,32 @@
+{
+  "sourceCommit": "3b0a86db66401162299c3823e4683941f4f2048e",
+  "files": {
+    "docs/specs/imap/reviews/2026-10-09-p2-claude-review.md": "da352dd1d736a20f7232eea27d4846a009c694753059db320b4fb3bd2179ed31",
+    "docs/specs/imap/reviews/2026-10-09-periodend-claude-review.md": "062e8df34dea339dec748d38077db9c15e7a76866f0a76564ac40768b30055cc",
+    "lecture/新手投資講座/industry-map/ledger/registration.mjs": "38d8c347f556b36fe0ba9ab2db9dd25698b8455e388b58f591f699a2d28f7179",
+    "lecture/新手投資講座/industry-map/research/approvals/2026-10-09-a-dates-v2.json": "f17a409aad1cd2076594c61a0acc912ccdf7c0a8c940c42cccc6e3a0a0bfae14",
+    "lecture/新手投資講座/industry-map/research/approvals/2026-10-09-a.json": "3a42119151220a1cde07a481d5a95db256186f0c16540acba57694015d868dae",
+    "lecture/新手投資講座/industry-map/research/approvals/2026-10-09-b-dates-v2.json": "459eed2a941c0fc6bc0782a36053fba4ce932baaa67c71ebca5f94b4d922ee48",
+    "lecture/新手投資講座/industry-map/research/approvals/2026-10-09-b.json": "23916497c08fee96d116cdac80b0002bc5a24ecdbb26bdcab80b57aed4d1edd0",
+    "lecture/新手投資講座/industry-map/research/approvals/2026-10-09-c.json": "b89442c2977be7c97a4cf750352337fad73b12ca637b1e9d05c7fabd2fa35837",
+    "lecture/新手投資講座/industry-map/research/decisions/owner-rulings.jsonl": "78ac13e0a1a18ca0b9c3106745252b36f605a69c31f99858a4ae098a40901314",
+    "lecture/新手投資講座/industry-map/research/judgment/2026-10-08-legacy929.json": "cb23f63d7f9c7417bb9ef426a7da4238d21e52891408cea0297a919d6319603c",
+    "lecture/新手投資講座/industry-map/research/judgment/2026-10-09-a.json": "9d627e527a60d6d48f5852c60f9a319773d7b93a26ba38689c7b7c66969cf6bc",
+    "lecture/新手投資講座/industry-map/research/judgment/2026-10-09-b.json": "149df2172374c78361d32e574218a2eb4851a3d5a8e9dbd2c930c2d72bfe36c7",
+    "lecture/新手投資講座/industry-map/research/judgment/2026-10-09-c.json": "52f78cfe2105177691e7e1c4b1fed60dd1893e2ed7bcca95fd253ca0ef6c4c9c",
+    "lecture/新手投資講座/industry-map/research/legacy-929/pipeline/score-rubric.json": "66270785f1fb3064ab04a571e1e33461545995dc28875126d13039cb6803efef",
+    "lecture/新手投資講座/industry-map/research/proposals/2026-10-09-headlines.json": "ffec54bee5e2d8e5f13d9ec649b5ccebd5bda4684d7b25a8af8c96beecdc8ed0",
+    "lecture/新手投資講座/industry-map/research/proposals/2026-10-09-negval-adopted.json": "fe5fb02e57110c0395181c8b69c5e10d928e584347197831dc04300efc679b4a",
+    "lecture/新手投資講座/industry-map/research/proposals/2026-10-09-periodend-adopted.json": "510f2ebeff5626c28b62a4e1d11c67e864b5f06133e9f5a07714a08c4217d064",
+    "lecture/新手投資講座/industry-map/research/reviews/2026-10-09-headlines-codex-review.md": "778da2092ee2fc79ef6503b17f72f7eb652d45866232f3c65cc655a2300823b8",
+    "lecture/新手投資講座/industry-map/research/reviews/2026-10-09-rubric-v2-codex-review-r2.md": "70e09937c5a16f8b5b33dd049af548b1ffec95b9f694a868a2e86579ff16153f",
+    "lecture/新手投資講座/industry-map/research/rubric/2026-09-27-legacy929.json": "00a522e7c6a0027e2346e49ee4153b605114b3056354d9066d8ff75b90314ad5",
+    "lecture/新手投資講座/industry-map/research/rubric/2026-10-09-negval.json": "a8dedafa389b69bcbd1ef42ac447cb53c6d47ad6c929b8d7f28a77dddd78e633",
+    "lecture/新手投資講座/industry-map/test/fixtures/legacy-929-assembled-input.json": "9bd643e023503f021b927fbdde22b43f59ca1c133c34ebb0cb401b8e5a5a2889"
+  },
+  "adoptionKey": "fb49ac17a66472dabbd054cd00f099c3357dc2175a39577482746f79ec04cdd1",
+  "wrapperSha256": {
+    "468947ede9902894537b2d50e0b78031f6f4cb97282ecf4cf6ae8a9d72def17f": "runtime-default",
+    "9e34f4cc664775f4c8c76503297322f22ecb28afdab0afc52f7cf2867512aa2d": "explicit-ledger-root"
+  }
+}

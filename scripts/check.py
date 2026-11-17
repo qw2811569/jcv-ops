@@ -60,6 +60,7 @@ def main():
     run([sys.executable, '-B', str(ROOT / 'imap-ledger/test_control.py')])
     run([sys.executable, '-B', str(ROOT / 'imap-ledger/test_stage.py'), 'RetainedCandidateBoundary'])
     run([sys.executable, '-B', str(ROOT / 'imap-ledger/test_transport.py')])
+    run([sys.executable, '-B', str(ROOT / 'imap-ledger/test_adoption_probe.py')])
     run([sys.executable, '-B', str(ROOT / 'imap-ledger/test_release_plan.py')])
     run([sys.executable, '-B', str(ROOT / 'imap-ledger/test_cli.py'),
          'CandidateBindingBoundary', 'UnitConfigurationBoundary'])
