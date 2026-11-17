@@ -35,6 +35,8 @@ baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40
 
 來源：[GitHub 官方 release](https://github.com/actions/runner/releases/tag/v2.338.2)，2026-11-17 本次以 Moli 讀回，與外層 `gh api` 的 `BEGIN SHA linux-x64` 相符。下載、cache 再用時都驗 hash，解壓用 Python `tarfile` 的 `data` filter 擋路徑跳脫。關閉自動更新是為了釘版本；GitHub 要求禁用自動更新的 runner 在新版本發布後 63 天內更新，重大安全更新可立即拒派，見[官方更新要求](https://docs.github.com/en/actions/hosting-your-own-runners/managing-self-hosted-runners/autoscaling-with-self-hosted-runners#runner-software-updates-on-self-hosted-runners)。到期前另票更新 pin 與 hash，不靠舊 runner 一直跑。
 
+Assistant 補充的原生環境變更：P1 `pr-scope` 未用 setup-node，首次 run `44031098918` 因 `node: command not found` 失敗；外層以 nodejs.org `SHASUMS256.txt` 驗證官方 Node `22.23.5` archive 後，裝到 `/opt/gh-runner-tools/node-v22.23.5-linux-x64`（root:root、go-w），將 node／npm／npx symlink 放 `/opt/gh-runner-tools/bin`，並以 ghrunner 驗得 `v22.23.5`／npm `10.9.9`。Node 不適用 runner 的 63 天規定；依[Node 官方排程](https://github.com/nodejs/Release/blob/main/schedule.json)，Node 22 維護期至 `2027-04-30`，到期前換受支援版本，期間持續追蹤安全修補。
+
 註冊／移除 token 只能由 `gh api --jq .token` 直接 pipe stdin。工具經 stdin fd 把 token 餵給 transient systemd unit，unit 內受保護的入口才放入 `ACTIONS_RUNNER_INPUT_TOKEN` 環境；不放 argv 或 systemd Environment property、不印 config 輸出、不存 token 檔；不用 `tee`、`set -x` 或 command substitution。runner 自己的 `.credentials*` 是持久連線憑證，必須留在權限受限的資料碟，不能貼出或當 proof 上傳。外層不要開這些檔案，`_control/registered/` 的註冊備份也不得貼出或收進 proof。備份在第一個 job 啟動前取得，卸載只用這份設定，不信任 job 可改寫的 `.runner` 或 `.credentials*`。
 
 ## 外層執行前
@@ -199,7 +201,7 @@ test ! -e /mnt/data/gh-runner/jcv-ops
 systemctl is-active jcv-code-dev-ci@jcv-ops.service
 ```
 
-預期遠端計數 `0`、目錄不存在、服務 `inactive`（`is-active` 此時預期 exit 3，須獨立記錄，不能因不是零就誤以為解除失敗）。保留移除前／後 ID 與輸出，再沿安裝入口重建；新 ID 應不同，驗新 job 綠，不能只證明服務重啟。
+預期遠端計數 `0`、目錄不存在、服務 `inactive`。本次原生演練刪除 unit 後，`is-active` 印 `inactive`、exit `4`；仍載入但未啟動的 unit 可回 `3`。須獨立記錄輸出、exit code 與 unit 是否存在，不能只因非零就誤判解除失敗，也不能把非零本身當已解除。保留移除前／後 ID 與輸出，再沿安裝入口重建；新 ID 應不同，驗新 job 綠，不能只證明服務重啟。
 
 若初次註冊在寫 `.runner`／備份前中斷，remove 不執行 job 留下的程式，也不刪原件；外層先按名稱查遠端，必要時對核實的 ID 用 `gh api -X DELETE repos/qw2811569/<repo>/actions/runners/<ID>` 移除，再核清單及 purge。若可信 config unit 失敗，原實例、備份、`_removal/<repo>` 都保留，外層先確認 config cgroup 已空並保存非秘密錯誤；不要盲刪暫存重跑。
 
