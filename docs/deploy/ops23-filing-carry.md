@@ -50,14 +50,14 @@ python3 -B /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-23-jc
 
 ## U2～U4 目前固定入口
 
-本節是待審的執行卡，不是部署收據。當前控制 manifest SHA：`86af7439154e00a3337901acd8397a8aa6f44f0ec4e7554f25290057ae91ad81`，七份來源精確綁定，任一來源變動即拒絕。新的來源清單包含 U1 入口，所以不要重用上節歷史 manifest。檢查／review 未完成前不啟動正式變更。
+本節是待審的執行卡，不是部署收據。當前控制 manifest SHA：`e1ce609f92e0e389f760a33da2559ed634b54cfb527f1841a1ac95352bc642d1`，七份來源精確綁定，任一來源變動即拒絕。新的來源清單包含 U1 入口，所以不要重用上節歷史 manifest。檢查／review 未完成前不啟動正式變更。
 
 所有命令 cwd 都是本工作樹。每條遠端命令會先跑開發端 shared-context check，核 revision 139 與指定 state SHA，再以固定 SSH 參數核正式 metadata。變更只允許 11/18 09:14～18:20 前、每小時 :14–:26／:44–:56 啟動；另避開 publisher 前後 10 分鐘，現場全部 timer 至少留 6 分鐘（操作 3 分＋保留 3 分），native 總執行上限 3 分鐘。它只鎖既有 deployment/run inode，五個 service 必須閒置且無 job／auto-restart，timer、InvocationID 或控制檔變動就停；不建立／刪除 lock 或 `.writer`。
 
 1. **備份（本次已完成，不重跑）**：只新增 root 私有 `/opt/jcv-imap/backups/ops23-*`，保存完整 07ae 程式、accepted tar、root 控制檔與 SHA，政策須不存在。完整逐檔核驗後才寫 `backup.json`，沒有完整收據不能往下。以下命令保留作入口說明，本次沿用 12:44 的同一 point。
 
 ```sh
-python3 -B /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-23-jc-62/imap-carry/outer-operate.py backup --control-manifest /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-23-jc-62/.tmp/ops23-control-86af7439154e00a3337901acd8397a8aa6f44f0ec4e7554f25290057ae91ad81.json --expected-control-sha 86af7439154e00a3337901acd8397a8aa6f44f0ec4e7554f25290057ae91ad81
+python3 -B /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-23-jc-62/imap-carry/outer-operate.py backup --control-manifest /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-23-jc-62/.tmp/ops23-control-e1ce609f92e0e389f760a33da2559ed634b54cfb527f1841a1ac95352bc642d1.json --expected-control-sha e1ce609f92e0e389f760a33da2559ed634b54cfb527f1841a1ac95352bc642d1
 ```
 
 預期 `RESTORE_POINT_SAVED_RUNTIME_UNCHANGED`、`runtimeChanged=false`。不是 OPS-11 的舊 point；不能用 OPS-11 rollback（它會退到更舊包並撤帳本服務）。
@@ -130,3 +130,13 @@ R2 審 `e7cf0d5`：兩項 major（journal 多行格式；early 被當成 full）
 同點續作只在 current／root controls 仍是基線、候選 release／accepted 尚不存在時開放。舊 `stage-intent.json` 必須精確等於舊三路徑或新四路徑預定控制 SHA，否則停。原檔不覆寫，每次另寫私有 `stage-attempt-<id>/` intent 與 incoming 路徑，不清掉首敗程式。生成器明列兼容的舊 backup control SHA `1c7f2e2da5c1d6cfa3a78886cedc965e54e5cb7fa6a41569e994d2efd0e7348a`，新命令使用新 source pin；其他舊控制版本一律拒收。
 
 新修正待 Assistant 外層同輸入修前 FAIL／修後 PASS、完整 project checks、候選及真 helper 離線驗證、固定命令 dry-run，之後以 xhigh 新增一輪 fresh-eyes review。通過並記錄後才用新 pin 在合法窗口續 stage；rollback 也重新生成新 pin 命令。未部署、未安裝政策、尚未證明自然 publisher 或網站恢復。
+
+## 11/18 新季資料經 P4 確認後安裝原政策
+
+13:22 stage、13:23 activate／verify均成功，收據分別為 `20261118T052254Z-411dc8b6`、`20261118T052322Z-eff89f1c`、`20261118T052345Z-522137ee`。正式bindings符合、rollback-ready；政策尚未裝。13:24 assemble `20261118T052410Z-11dc8bf2` 的原工具exitCode0、status PASS、自我驗證兩個accepted=true，但本票因三股全沿用預期回 `ASSEMBLY_REVIEW_REQUIRED`／`stock_changed_requires_assistant_review`。
+
+P4及Assistant在本票確認：6781／2327官方已有2026Q3、不沿用，只有2883沿用2026Q2至12/3，是本人原核准方案A的子集，可以安裝，不需再問本人。原政策 SHA `fdcff67986f2cb9cfe1f2d78e894b20421af586628cf7fc2f1be0fd47e662d64`、原工具收據 SHA `fdef9f4ec705edf7eccf9c1e2ca1639c18a54ff5b30b4a021bb4809764149ade`、assembly ID `5e7d7481df8d`，均固定在本輪工具。decision SHA `4decd8abf425e537d2769801acaf8bd6e0b71e7ba624909993dce9d4117f20c3`，原核准時間不變。
+
+`commands.py` 與 `outer-operate.py install` 新增 `--approve-new-quarter-rows`。生成器只接受原86af控制版本的上述rc2收據，而且內層工具必須exitCode0；native只接受同一ID／政策SHA／收據SHA及這個精確股票組合，其他REJECTED、非零、錯誤reason或profile仍拒收。原operator receipt、政策bytes與status不改寫，不重assemble。確認旗標寫入本票install-intent／安裝收據，讓verify沿同一原件重驗；安裝仍先查同日、input-manifest／site pointer／index集合及來源bytes未變，再做原本的O_EXCL／cmp／SHA／owner讀回。來源變動就停，不能用確認旗標跳過新組裝或擅改新的政策SHA。
+
+四輪已用完，本輪新commit仍須Assistant外層完整checks、原rc2收據的生成器修前拒收／修後生成、明確旗標正負測試與install dry-run，再新增一輪最終xhigh審查並記錄。未放行安裝，目標合法13:44或14:14窗口完成install／verify／rollback-check，等15:10早版與18:30 full。

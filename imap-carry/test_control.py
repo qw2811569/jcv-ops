@@ -139,6 +139,55 @@ class ControlTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'stock_changed_requires_assistant_review'):
             self.n['check_assembly'](raw, receipt)
 
+    def reviewed_quarter_fixture(self):
+        raw, receipt = self.policy()
+        for row in receipt['dryRun']['stocks']:
+            if row['code'] in {'6781', '2327'}:
+                row.update(carried=False, period='2026Q3')
+        return raw, receipt
+
+    def test_explicit_quarter_confirmation_only_accepts_reviewed_profile(self):
+        raw, receipt = self.reviewed_quarter_fixture()
+        self.n['check_assembly'](raw, receipt, approve_new_quarter_rows=True)
+        for field in ['status', 'acceptance', 'period', 'carry', 'deadline']:
+            changed = json.loads(json.dumps(receipt))
+            if field == 'status': changed['status'] = 'REJECTED'
+            if field == 'acceptance': changed['dryRun']['filingsAccepted'] = False
+            if field == 'period': changed['dryRun']['stocks'][0]['period'] = '2026Q2'
+            if field == 'carry': changed['dryRun']['stocks'][2]['carried'] = False
+            if field == 'deadline': changed['dryRun']['stocks'][2]['carryUntil'] = '2026-12-04'
+            with self.subTest(field=field), self.assertRaises(RuntimeError):
+                self.n['check_assembly'](raw, changed, approve_new_quarter_rows=True)
+
+    def test_review_receipt_stays_immutable_and_verify_uses_persisted_confirmation(self):
+        raw, receipt = self.reviewed_quarter_fixture()
+        assembly_id = '012345abcdef'
+        scratch = self.root / ('assembly-' + assembly_id)
+        scratch.mkdir()
+        receipt_raw = json.dumps(receipt).encode()
+        pins = {'assemblyId': assembly_id, 'policySha256': self.n['sha'](raw),
+                'receiptSha256': self.n['sha'](receipt_raw)}
+        self.n.update(REVIEWED_NEW_QUARTER=pins, POLICY=self.root / 'policy.json',
+                      trusted=lambda path, mode: path.read_bytes())
+        record = {**pins, 'scratch': str(scratch), 'status': 'ASSEMBLY_REVIEW_REQUIRED',
+                  'reasonCode': 'stock_changed_requires_assistant_review', 'exitCode': 0}
+        record_path = scratch / 'operator-receipt.json'
+        record_path.write_text(json.dumps(record))
+        before = record_path.read_bytes()
+        (scratch / 'filing-season-carry-forward.json').write_bytes(raw)
+        (scratch / 'filing-season-carry-forward.json.receipt.json').write_bytes(receipt_raw)
+        with self.assertRaisesRegex(RuntimeError, 'assembly_not_approved'):
+            self.n['installed_evidence'](self.root, assembly_id)
+        self.assertEqual(self.n['installed_evidence'](self.root, assembly_id, approve_new_quarter_rows=True)[1], raw)
+        (self.root / 'install-intent.json').write_text(json.dumps({'assemblyId': assembly_id, 'approveNewQuarterRows': True}))
+        self.assertEqual(self.n['installed_evidence'](self.root)[1], raw)
+        self.assertEqual(record_path.read_bytes(), before)
+        for field in ['exitCode', 'reasonCode', 'policySha256', 'receiptSha256']:
+            changed = {**record, field: 1 if field == 'exitCode' else 'unapproved'}
+            record_path.write_text(json.dumps(changed))
+            with self.subTest(field=field), self.assertRaises(RuntimeError):
+                self.n['installed_evidence'](self.root, assembly_id, approve_new_quarter_rows=True)
+
     def test_rejected_or_wrong_bindings_never_install(self):
         for field in ['status', 'binding', 'calendar', 'deadline']:
             raw, receipt = self.policy()

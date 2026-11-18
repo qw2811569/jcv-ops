@@ -347,7 +347,7 @@ def activate(point, saved):
     return value
 
 
-def check_assembly(policy_raw, receipt):
+def check_assembly(policy_raw, receipt, *, approve_new_quarter_rows=False):
     policy = json.loads(policy_raw)
     require(receipt['status'] == 'PASS' and receipt['dryRun']['policyAccepted'] is True
             and receipt['dryRun']['filingsAccepted'] is True, 'assembly_rejected')
@@ -361,7 +361,12 @@ def check_assembly(policy_raw, receipt):
     require(len(stocks) == 3 and {r['code'] for r in stocks} == {'6781', '2327', '2883'}, 'assembly_stock_set')
     for row in stocks:
         require(row['carryUntil'] == ('2026-12-03' if row['code'] == '2883' else '2026-11-19'), 'assembly_carry_deadline')
-        require(row['carried'] is True and row['period'] == '2026Q2', 'stock_changed_requires_assistant_review')
+        if approve_new_quarter_rows:
+            new_quarter = row['code'] in {'6781', '2327'}
+            require(row['carried'] is (not new_quarter) and row['period'] == ('2026Q3' if new_quarter else '2026Q2'),
+                    'reviewed_new_quarter_profile')
+        else:
+            require(row['carried'] is True and row['period'] == '2026Q2', 'stock_changed_requires_assistant_review')
     return policy
 
 
@@ -456,37 +461,45 @@ finally:os.close(root)
 '''
 
 
-def installed_evidence(point, assembly_id=None):
+def installed_evidence(point, assembly_id=None, *, approve_new_quarter_rows=False):
     info = facts(POLICY, content=True)
     if assembly_id is None:
-        assembly_id = json.loads(trusted(point / 'install-intent.json', '0600'))['assemblyId']
+        intent = json.loads(trusted(point / 'install-intent.json', '0600'))
+        assembly_id = intent['assemblyId']
+        approve_new_quarter_rows = intent.get('approveNewQuarterRows') is True
     require(isinstance(assembly_id, str) and re.fullmatch('[a-f0-9]{12}', assembly_id), 'assembly_id')
     scratch = point / ('assembly-' + assembly_id)
     record = json.loads(trusted(scratch / 'operator-receipt.json', '0600'))
-    require(record['status'] == 'ASSEMBLED_PASS_NOT_INSTALLED', 'assembly_not_approved')
-    scratch = Path(record['scratch'])
-    require(scratch.parent == point and re.fullmatch('assembly-[a-f0-9]{12}', scratch.name), 'scratch_path')
+    if approve_new_quarter_rows:
+        require(record['status'] == 'ASSEMBLY_REVIEW_REQUIRED'
+                and record.get('reasonCode') == 'stock_changed_requires_assistant_review'
+                and {key: record.get(key) for key in REVIEWED_NEW_QUARTER} == REVIEWED_NEW_QUARTER,
+                'reviewed_assembly_identity')
+    else:
+        require(record['status'] == 'ASSEMBLED_PASS_NOT_INSTALLED', 'assembly_not_approved')
+    require(record['exitCode'] == 0, 'assembly_nonzero')
+    require(record['scratch'] == str(scratch), 'scratch_path')
     raw = trusted(scratch / 'filing-season-carry-forward.json', '0600')
     receipt_raw = trusted(scratch / 'filing-season-carry-forward.json.receipt.json', '0600')
     require(sha(raw) == record['policySha256'] and sha(receipt_raw) == record['receiptSha256'], 'assembly_receipt_drift')
-    check_assembly(raw, json.loads(receipt_raw))
+    check_assembly(raw, json.loads(receipt_raw), approve_new_quarter_rows=approve_new_quarter_rows)
     return record, raw, info
 
 
-def install(point, saved, approved_sha, assembly_id):
+def install(point, saved, approved_sha, assembly_id, *, approve_new_quarter_rows=False):
     absent_policy()
     assert_controls(changed=desired(point, saved))
     require((ROOT / 'current').resolve() == ROOT / 'releases' / NEW, 'candidate_pointer')
     tree(ROOT / 'releases' / NEW, MANIFEST, 1406)
     bindings(ROOT / 'releases' / NEW)
-    record, raw, info = installed_evidence(point, assembly_id)
+    record, raw, info = installed_evidence(point, assembly_id, approve_new_quarter_rows=approve_new_quarter_rows)
     require(approved_sha == record['policySha256'], 'operator_policy_sha_required')
     require(record['assemblyReceipt']['dryRun']['observedOn'] == datetime.now(ZoneInfo('Asia/Taipei')).date().isoformat(), 'assembly_date_stale')
     require(assembly_evidence_stamp() == record['evidenceStamp'], 'assembly_evidence_changed_reassemble')
     require(assembly_source_bytes(record['assemblyReceipt']) == record['sourceByteHashes'], 'assembly_source_bytes_changed_reassemble')
     before = unchanged_data()
     private_json(point / 'install-intent.json', {'policySha256': sha(raw), 'approvedPolicySha256': approved_sha,
-                                               'assemblyId': assembly_id})
+                                               'assemblyId': assembly_id, 'approveNewQuarterRows': approve_new_quarter_rows})
     recheck()
     mark(runtime=True)
     result = invoke(['/usr/sbin/runuser', '-u', 'jcv-imap', '--', '/usr/bin/python3', '-I', '-B', '-c', INSTALL_CODE, sha(raw)],
@@ -499,6 +512,7 @@ def install(point, saved, approved_sha, assembly_id):
     assert_controls(changed=desired(point, saved))
     require(unchanged_data() == before, 'install_changed_other_data')
     value = {'status': 'POLICY_INSTALLED_NATURAL_PUBLISH_PENDING', 'policySha256': sha(raw), 'cmpEqual': True,
+             'approveNewQuarterRows': approve_new_quarter_rows,
              'candidate': NEW, 'bindings': BINDINGS, 'at': datetime.now(ZoneInfo('Asia/Taipei')).isoformat(),
              'mutationStarted': True, 'runtimeChanged': True}
     private_json(point / 'installed.json', value)
@@ -575,9 +589,11 @@ def cli():
     parser.add_argument('--restore-point', type=Path)
     parser.add_argument('--approved-policy-sha')
     parser.add_argument('--assembly-id')
+    parser.add_argument('--approve-new-quarter-rows', action='store_true')
     args = parser.parse_args()
     fds = []
     try:
+        require(not args.approve_new_quarter_rows or args.action == 'install', 'approval_flag_only_for_install')
         identity()
         account = pwd.getpwnam('jcv-imap')
         require((account.pw_uid, account.pw_gid) == (998, 998), 'runtime_account_drift')
@@ -618,7 +634,8 @@ def cli():
             if args.action == 'stage': result = stage(POINT, saved)
             elif args.action == 'activate': result = activate(POINT, saved)
             elif args.action == 'assemble': result = assemble(POINT, saved)
-            elif args.action == 'install': result = install(POINT, saved, args.approved_policy_sha, args.assembly_id)
+            elif args.action == 'install': result = install(POINT, saved, args.approved_policy_sha, args.assembly_id,
+                                                         approve_new_quarter_rows=args.approve_new_quarter_rows)
             elif args.action == 'rollback': result = rollback(POINT, saved)
             elif args.action == 'rollback-check': result = rollback_plan(POINT, saved)
             else:

@@ -22,6 +22,9 @@ CALENDAR_SHA = '02d74876b8c3eb28fecb410b26e571c6707266e7e270ed11917323b5e6e76277
 DECIDED_AT = '2026-11-17T03:12:37+08:00'
 BINDINGS = {'implementationSha256': 'c7c194e712be5064bf7dc94eb8babcce4165d7e92ee822fe0e60ed4af72beaae',
             'proposalSha256': 'bb2177828c688bb9cc9b2a941121201f92e60b1fe86f56c21b3753f921b0f165'}
+REVIEWED_NEW_QUARTER = {'assemblyId': '5e7d7481df8d',
+                       'policySha256': 'fdcff67986f2cb9cfe1f2d78e894b20421af586628cf7fc2f1be0fd47e662d64',
+                       'receiptSha256': 'fdef9f4ec705edf7eccf9c1e2ca1639c18a54ff5b30b4a021bb4809764149ade'}
 DOMAIN = 'lecture/新手投資講座/industry-map/'
 DEADLINE = None
 POLICY = DATA / 'policies/filing-season-carry-forward.json'

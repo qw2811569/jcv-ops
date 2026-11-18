@@ -55,6 +55,14 @@ class TransportTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'control_source_drift'):
             self.module.sources(path, digest)
 
+    def test_quarter_confirmation_cannot_be_used_for_other_actions(self):
+        path, digest = self.seal()
+        args = argparse.Namespace(action='verify', control_manifest=path, expected_control_sha=digest,
+                                  dry_run=True, restore_point='/opt/jcv-imap/backups/ops23-OFFLINE',
+                                  approve_new_quarter_rows=True)
+        with self.assertRaisesRegex(RuntimeError, 'approval_flag_only_for_install'):
+            self.module.perform(args, self.root, {'sent': False})
+
     def test_dry_run_never_dispatches_or_checks_outside_workspace(self):
         path, digest = self.seal()
         args = argparse.Namespace(action='inspect', control_manifest=path,

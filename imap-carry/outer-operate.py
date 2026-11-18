@@ -78,6 +78,8 @@ def perform(args, directory, dispatch):
     if args.action == 'install' and (not re.fullmatch('[a-f0-9]{64}', getattr(args, 'approved_policy_sha', None) or '')
                                      or not re.fullmatch('[a-f0-9]{12}', getattr(args, 'assembly_id', None) or '')):
         raise RuntimeError('reviewed_policy_sha_and_assembly_id_required')
+    if getattr(args, 'approve_new_quarter_rows', False) and args.action != 'install':
+        raise RuntimeError('approval_flag_only_for_install')
     module = 'preflight.py' if args.action == 'inspect' else 'readback.py' if args.action == 'readback' else 'control.py'
     names = ['common.py'] + ([] if args.action == 'inspect' else ['baseline.py', 'package.py']) + [module]
     native = b'\n'.join(source[name] for name in names)
@@ -86,6 +88,8 @@ def perform(args, directory, dispatch):
         value = getattr(args, key, None)
         if value:
             native_args += ['--' + key.replace('_', '-'), value]
+    if getattr(args, 'approve_new_quarter_rows', False):
+        native_args += ['--approve-new-quarter-rows']
     if getattr(args, 'readback_phase', None):
         if args.action != 'readback':
             raise RuntimeError('readback_phase_only_for_readback')
@@ -116,6 +120,7 @@ def perform(args, directory, dispatch):
                   'readbackPhase': (getattr(args, 'readback_phase', None) or 'first') if args.action == 'readback' else None,
                   'calendarSha256': sha(calendar), 'directory': str(directory),
                   'sshDispatched': False, 'mutationStarted': False,
+                  'approveNewQuarterRows': getattr(args, 'approve_new_quarter_rows', False),
                   'target': {'instance': 'jcv-dev', 'project': 'jcv-dev-joyce-20260605',
                              'id': '6713727124463636319'}}
         print(json.dumps(result))
@@ -142,6 +147,7 @@ def perform(args, directory, dispatch):
                'sourceSha256': sha(native), 'stdoutSha256': sha(result.stdout),
                'stderrSha256': sha(result.stderr), 'sshDispatched': True,
                'nativeStatus': value.get('status') if known else None,
+               'approveNewQuarterRows': getattr(args, 'approve_new_quarter_rows', False),
                'mutationStarted': value.get('mutationStarted') if known else None}
     write(directory / 'transport.json', (json.dumps(receipt, indent=2) + '\n').encode())
     print(json.dumps(receipt, ensure_ascii=False))
@@ -158,6 +164,7 @@ def main():
     parser.add_argument('--restore-point')
     parser.add_argument('--approved-policy-sha')
     parser.add_argument('--assembly-id')
+    parser.add_argument('--approve-new-quarter-rows', action='store_true')
     parser.add_argument('--readback-phase', choices=['first', 'full'])
     args = parser.parse_args()
     directory = HERE.parent / '.tmp/ops23-operation-receipts' / (
