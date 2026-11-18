@@ -181,7 +181,9 @@ sudo -n python3 -I ci-runner/manage.py inspect --apply > .tmp/ops22-proof/native
 
 Linux 的硬連結要求同一個掛載範圍，只有 st_dev 相等仍不夠；systemd 會為獨立 ReadWritePaths 建立 bind mount。來源為本機 link(2) EXDEV 說明與 [systemd v255 namespace.c](https://github.com/systemd/systemd/blob/v255/src/core/namespace.c#L1537)。因此使用 root 保護的短 alias 指向自身原有可寫 root 內的目錄，service 不增加另一個 ReadWritePaths。硬連結 probe 刻意像 P1 一樣 realpath 暫存；Unix socket 使用短 TMPDIR 字串。若程式自行把 socket 的路徑 realpath，字串仍可能變長，所以實際 socket probe 與 P1 完整重跑都必須通過。
 
-CPU／2-worker 重跑 run `44097043307` 的 Vitest 已無逾時，63 分鐘在 90 分鐘預算內；但 1 file failed／1030 passed／3 skipped，唯一失敗是 `release-cwd-app-compat.test.mjs` 從資料碟 node_modules 硬連結到根碟 `/tmp/portfolio-vitest` 時 `EXDEV`。這是 Assistant t1h0 的原生回報，尚非完整綠燈。R6 改用同資料碟短路徑 alias，CPU／workers／12G 均不變；原 `/tmp` 選擇的失敗收據保留。以下全部交外層，須新 exact commit 完整 checks 與第六輪通過後才執行，先重驗前述 label 路由前提。
+CPU／2-worker 重跑 run `44097043307` 的 Vitest 已無逾時，63 分鐘在 90 分鐘預算內；但 1 file failed／1030 passed／3 skipped，唯一失敗是 `release-cwd-app-compat.test.mjs` 從資料碟 node_modules 硬連結到根碟 `/tmp/portfolio-vitest` 時 `EXDEV`。這是 Assistant t1h0 當時的原生失敗回報。R6 改用同資料碟短路徑 alias，CPU／workers／12G 均不變；原 `/tmp` 選擇的失敗收據保留。以下全部交外層，須對應提交的完整 checks 與審查通過後才執行，先重驗前述 label 路由前提。
+
+2026-11-18 原生進度：P1 修正跨碟測試後，head `e9b8405ad80367ba3255509da80385b2fbebeb10` 的 [verify-local 完整成功](https://github.com/qw2811569/portfolio-dashboard/actions/runs/44164695982/job/134327893524)，同 run 其餘兩個 job 也成功；這是在 v2 私有 `/tmp` 下的結果。外層再依本節重套 v3，兩個 P1 的真硬連結與 71-byte Unix socket probe 均成功、六服務 active、隔離檢查 DENIED；這些探針不代替 v3 完整 CI，工作與採樣結果另記本票 proof。
 
 ```bash
 cd /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-22-ci-p1-tmpdir
@@ -198,9 +200,12 @@ systemctl show jcv-code-dev-ci@portfolio-dashboard.service jcv-code-dev-ci@portf
 systemctl show jcv-code-dev-ci.slice -p MemoryMax -p CPUQuotaPerSecUSec -p AllowedCPUs -p EffectiveCPUs
 stat -c '%u:%g %a %n' /mnt/data/ght
 ls -ld /mnt/data/ght/{p1,p2,op,rs,p4,p3}
-stat -L -c '%u:%g %a %d %n' /mnt/data/ght/{p1,p2,op,rs,p4,p3} /mnt/data/gh-runner/{portfolio-dashboard,portfolio-dashboard-2,jcv-ops,jcv-self-media,jcv-courses,jcv-podcast}/_work
+sudo -n stat -L -c '%u:%g %a %d %n' /mnt/data/ght/{p1,p2,op,rs,p4,p3}
+sudo -n stat -L -c '%u:%g %a %d %n' /mnt/data/gh-runner/{portfolio-dashboard,portfolio-dashboard-2,jcv-ops,jcv-self-media,jcv-courses,jcv-podcast}/_work
 df -B1 / /mnt/data > .tmp/ops22-proof/native/tmp-disk-after-stop.txt
 ```
+
+`stat -L` 會沿 alias 走進 ghrunner 的 0700 runner root，所以兩行權限／裝置讀回由外層使用 `sudo -n`；一般使用者會 Permission denied，應保留目錄權限。
 
 先核六服務已停止、upgrade PASS；六短路徑的實體目錄均 ghrunner 0700、父目錄 root 0755、各 alias root 擁有且精確指向自身 runner root 的 `_tmp-ops22`，裝置號與相應 `_work` 相同。P1 環境必須對應自己的短路徑，ReadWritePaths 仍只有自身 runner root，PrivateTmp=yes、DropInPaths 空、CPU8-11／400%／12G／兩 P1 各2 workers 均保持。再以真 ghrunner、共同 slice 與服務同樣的可寫範圍，對兩個 P1 各驗一次硬連結與三層 Unix socket；probe 只用唯一的暫存樹，結束自動移除：
 
