@@ -36,6 +36,7 @@ def collect(repo, run_id, expected_sha):
     runners = [{key: runner.get(key) for key in ('id', 'name', 'status', 'busy', 'labels')}
                for runner in current]
     assigned = {runner['id']: runner for runner in current}
+    allowed_names = {manage.name(i) for i in manage.INSTANCES if manage.repository(i) == repo}
     errors = []
     if repo in REQUIRED:
         filename, required = REQUIRED[repo]
@@ -57,7 +58,7 @@ def collect(repo, run_id, expected_sha):
         runner = assigned.get(job.get('runner_id'), {})
         if job['status'] != 'completed' or job['conclusion'] != 'success':
             errors.append(job['name'] + ': 尚未成功')
-        if job.get('runner_name') != manage.name(repo) or runner.get('name') != manage.name(repo):
+        if job.get('runner_name') not in allowed_names or runner.get('name') != job.get('runner_name'):
             errors.append(job['name'] + ': 不是本票自架 runner')
         actual = {label['name'].lower() for label in runner.get('labels', [])}
         if actual != set(manage.labels(repo)) or runner.get('status') != 'online':
@@ -72,7 +73,7 @@ def collect(repo, run_id, expected_sha):
                          'runnerId': job.get('runner_id'), 'labels': sorted(actual),
                          'startedAt': job.get('started_at'), 'completedAt': job.get('completed_at'),
                          'seconds': elapsed, 'conclusion': job['conclusion']})
-    if not any(item.get('runner') == manage.name(repo) for item in receipts):
+    if not any(item.get('runner') in allowed_names for item in receipts):
         errors.append('沒有任何本票 runner 的實際 job')
     return {'at': dt.datetime.now(dt.timezone.utc).isoformat(), 'repo': repo,
             'sha': workflow['head_sha'], 'runAttempt': workflow['run_attempt'], 'url': workflow['html_url'],

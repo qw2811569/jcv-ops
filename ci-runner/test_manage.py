@@ -4,7 +4,9 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
+import socket
 import subprocess
 import tarfile
 import tempfile
@@ -34,6 +36,13 @@ class RunnerTests(unittest.TestCase):
             p = patch.object(m, key, value)
             p.start()
             self.addCleanup(p.stop)
+        # 既有案例只驗原契約；真實短目錄與生命週期另由 TmpdirTests 覆蓋。
+        p = patch.object(m, 'managed_job_tmp', side_effect=lambda repo, create=False, **kwargs: m.job_tmp(repo) if create else None)
+        p.start()
+        self.addCleanup(p.stop)
+        p = patch.object(m, 'stopped_service')
+        p.start()
+        self.addCleanup(p.stop)
 
     def test_labels_never_claim_production(self):
         for repo in m.REPOS:
@@ -45,14 +54,32 @@ class RunnerTests(unittest.TestCase):
 
     def test_budget_is_shared_and_home_hidden(self):
         self.assertIn('CPUQuota=400%', m.slice_text())
-        self.assertIn('MemoryMax=8G', m.slice_text())
-        for repo in m.REPOS:
+        self.assertIn('AllowedCPUs=8-11', m.slice_text())
+        self.assertIn('MemoryMax=12G', m.slice_text())
+        for repo in m.INSTANCES:
             text = m.service_text(repo)
             for expected in ['Slice=' + m.SLICE, 'Nice=10', 'User=ghrunner', 'ProtectHome=yes',
                              'NoNewPrivileges=yes', 'KillMode=control-group', 'ProtectSystem=strict']:
                 self.assertIn(expected, text)
             self.assertIn('ReadWritePaths=' + str(self.base / repo), text)
             self.assertNotIn('/home/chenkuichen', text)
+            self.assertIn('"TMPDIR=/tmp"', text)
+            self.assertNotIn(str(m.job_tmp(repo)), text)
+            self.assertIn('PrivateTmp=yes', text)
+
+    def test_only_p1_services_limit_vitest_workers_from_one_constant(self):
+        for instance in m.INSTANCES:
+            text = m.service_text(instance)
+            if m.repository(instance) == 'portfolio-dashboard':
+                self.assertIn(f'Environment="VITEST_MAX_WORKERS={m.VITEST_MAX_WORKERS}"', text)
+            else:
+                self.assertNotIn('VITEST_MAX_WORKERS', text)
+        for workers in (2, 3):
+            with self.subTest(workers=workers), patch.object(m, 'VITEST_MAX_WORKERS', workers):
+                for instance in ('portfolio-dashboard', 'portfolio-dashboard-2'):
+                    self.assertIn(f'Environment="VITEST_MAX_WORKERS={workers}"', m.service_text(instance))
+                    self.assertNotIn('VITEST_MAX_WORKERS', m.service_text(instance, previous=True))
+                    self.assertNotIn('VITEST_MAX_WORKERS', m.service_text(instance, legacy=True))
 
     def test_dry_run_never_reads_token_or_runs_host_commands(self):
         with patch.object(m, 'host_gate', side_effect=AssertionError), patch.object(m, 'read_token', side_effect=AssertionError):
@@ -60,6 +87,10 @@ class RunnerTests(unittest.TestCase):
                 m.main()
         data = json.loads(out.getvalue())
         self.assertEqual(data['mode'], 'dry-run; no writes, no token read')
+        self.assertEqual(data['tmpdir'], '/tmp')
+        self.assertTrue(data['privateTmp'])
+        self.assertFalse(data['symlinkTmpdirSupported'])
+        self.assertTrue(all(i['tmpdir'] == '/tmp' for i in data['instances']))
 
     def test_host_guard_rejects_formal_before_metadata(self):
         with patch.object(m.os, 'geteuid', return_value=0), patch.object(m.platform, 'system', return_value='Linux'), \
@@ -106,6 +137,9 @@ class RunnerTests(unittest.TestCase):
         self.assertIn('--property=Slice='+m.SLICE, argv)
         self.assertIn('--property=ProtectHome=yes', argv)
         self.assertIn('--property=KillMode=control-group', argv)
+        self.assertIn('--property=ReadWritePaths='+str(self.base/'jcv-ops'), argv)
+        self.assertIn('--setenv=TMPDIR=/tmp', argv)
+        self.assertNotIn(str(m.job_tmp('jcv-ops')), ' '.join(argv))
         mounts = next(arg for arg in argv if arg.startswith('--property=BindReadOnlyPaths='))
         self.assertIn(str(trusted / 'config.sh'), mounts)
         self.assertIn(str(trusted / 'bin'), mounts)
@@ -282,7 +316,7 @@ class RunnerTests(unittest.TestCase):
                 patch.object(m, 'as_config', side_effect=unregister), \
                 contextlib.redirect_stdout(io.StringIO()):
             m.remove(repo)
-        self.assertEqual(events[:3], ['disable', 'stopped', 'unregister'])
+        self.assertEqual(events[:4], ['stopped', 'disable', 'stopped', 'unregister'])
         self.assertTrue(root.exists())
         self.assertTrue((root / '.runner').exists())
         with patch.object(m, 'owned'), patch.object(m, 'account'), patch.object(m, 'stopped'), \
@@ -328,6 +362,532 @@ class RunnerTests(unittest.TestCase):
         self.assertNotIn('SYNTHETIC', runner.call_args.args[2])
         self.assertTrue((self.base / 'jcv-ops/_work/_tool').is_dir())
         self.assertEqual(calls[-1], ['systemctl', 'enable', '--now', m.unit('jcv-ops')])
+
+    def test_second_instance_install_targets_same_repo_with_separate_storage(self):
+        instance = 'portfolio-dashboard-2'
+        with patch.object(m, 'owned'), patch.object(m, 'account', return_value=self.record), \
+                patch.object(m.shutil, 'disk_usage', return_value=types.SimpleNamespace(free=20*1024**3)), \
+                patch.object(m, 'archive') as archive, patch.object(m.tarfile, 'open') as package, \
+                patch.object(m.os, 'chown'), patch.object(m, 'read_token', return_value='SYNTHETIC'), \
+                patch.object(m, 'save_registration'), patch.object(m, 'safe_write'), patch.object(m, 'run'), \
+                patch.object(m, 'as_config') as config, contextlib.redirect_stdout(io.StringIO()):
+            m.install(instance)
+        args = config.call_args.args
+        self.assertEqual(args[1], self.base / instance)
+        self.assertIn('https://github.com/qw2811569/portfolio-dashboard', args[2])
+        self.assertIn('jcv-code-dev-ci-portfolio-dashboard-2', args[2])
+        self.assertEqual(m.labels(instance), m.labels('portfolio-dashboard'))
+        self.assertEqual(m.unit(instance), 'jcv-code-dev-ci@portfolio-dashboard-2.service')
+        self.assertTrue((self.control / (instance + '.json')).exists())
+
+    def test_second_instance_purge_keeps_first_instance(self):
+        first = self.base / 'portfolio-dashboard'
+        second = self.base / 'portfolio-dashboard-2'
+        first.mkdir()
+        second.mkdir()
+        state = self.control / 'portfolio-dashboard-2.json'
+        state.write_text(json.dumps({'marker':m.MARKER}))
+        with patch.object(m, 'owned'), patch.object(m, 'account'), patch.object(m, 'stopped'), \
+                patch.object(m, 'run'), contextlib.redirect_stdout(io.StringIO()):
+            m.purge('portfolio-dashboard-2', True)
+        self.assertTrue(first.exists())
+        self.assertFalse(second.exists())
+
+    def test_destroy_checks_second_instance_even_without_state(self):
+        (self.units / m.unit('portfolio-dashboard-2')).touch()
+        with patch.object(m, 'owned'), patch.object(m, 'account'), patch.object(m, 'stopped'), \
+                patch.object(m, 'run', side_effect=AssertionError):
+            with self.assertRaisesRegex(RuntimeError, '服務檔'):
+                m.destroy(True)
+
+    def idle_input(self, busy=False, seconds=0):
+        at = m.dt.datetime.now(m.dt.timezone.utc) - m.dt.timedelta(seconds=seconds)
+        return io.StringIO(json.dumps({'at':at.isoformat(), 'runners':[
+            {'repo':'portfolio-dashboard','id':8,'name':m.name('portfolio-dashboard-2'),
+             'status':'offline','busy':busy,'labels':[{'name':l} for l in m.labels('portfolio-dashboard-2')]}]}))
+
+    def test_busy_stale_and_wrong_identity_block_idle_gate(self):
+        instance = ('portfolio-dashboard-2', {'runnerId':8})
+        for busy, age in ((True,0),(False,61),(False,-10)):
+            with patch.object(m.sys,'stdin',self.idle_input(busy,age)):
+                with self.assertRaises(RuntimeError):
+                    m.idle_gate([instance])
+        with patch.object(m.sys,'stdin',self.idle_input()):
+            m.idle_gate([instance])
+        with patch.object(m.sys,'stdin',self.idle_input()):
+            with self.assertRaises(RuntimeError):
+                m.idle_gate([('portfolio-dashboard-2', {'runnerId':9})])
+
+    def test_upgrade_accepts_exact_legacy_and_keeps_services_stopped(self):
+        instance = 'portfolio-dashboard'
+        slice_file = self.units / m.SLICE
+        service = self.units / m.unit(instance)
+        slice_file.write_text(m.slice_text(legacy=True))
+        service.write_text(m.service_text(instance, legacy=True))
+        slice_file.chmod(0o644)
+        service.chmod(0o644)
+        calls = []
+        def run(args):
+            calls.append(args)
+            if 'FragmentPath' in args:
+                return 'FragmentPath=' + str(self.units / args[2]) + '\nDropInPaths='
+            return ''
+        # 測試檔的 uid 是測試使用者；只替換 owner preflight，不替換內容驗證。
+        original_stat = Path.stat
+        def stat_root(path, *args, **kwargs):
+            value = original_stat(path,*args,**kwargs)
+            if path in (slice_file,service):
+                return types.SimpleNamespace(st_uid=0,st_mode=value.st_mode)
+            return value
+        with patch.object(m,'quiescent',return_value=[(instance,{})]), \
+                patch.object(Path,'stat',stat_root), patch.object(m,'safe_write'), \
+                patch.object(m,'run',side_effect=run), \
+                contextlib.redirect_stdout(io.StringIO()):
+            m.upgrade()
+        self.assertEqual(service.read_text(),m.service_text(instance))
+        self.assertEqual(slice_file.read_text(),m.slice_text())
+        self.assertIn(['systemctl','stop',m.SLICE],calls)
+        self.assertFalse(any(args[:2] == ['systemctl','start'] and m.unit(instance) in args for args in calls))
+
+    def test_upgrade_from_ops22_v1_preserves_first_backup_and_saves_each_source(self):
+        instance = 'portfolio-dashboard-2'
+        slice_file = self.units / m.SLICE
+        service = self.units / m.unit(instance)
+        before = {slice_file: m.slice_text(previous=True),
+                  service: m.service_text(instance, previous=True)}
+        backup = self.control / 'ops22-unit-backup'
+        backup.mkdir()
+        first = backup / m.SLICE
+        first.write_text(m.slice_text(legacy=True))
+        for path, text in before.items():
+            path.write_text(text)
+            path.chmod(0o644)
+        calls = []
+        def run(args):
+            calls.append(args)
+            if 'FragmentPath' in args:
+                return f'FragmentPath={self.units / args[2]}\nDropInPaths='
+            return ''
+        original_stat = Path.stat
+        def stat_root(path, *args, **kwargs):
+            value = original_stat(path, *args, **kwargs)
+            return types.SimpleNamespace(st_uid=0, st_mode=value.st_mode) if path in before else value
+        # 只替換 root ownership；第一次備份已存在，不能覆蓋它。
+        with patch.object(m, 'quiescent', return_value=[(instance, {})]), \
+                patch.object(Path, 'stat', stat_root), patch.object(m, 'run', side_effect=run), \
+                contextlib.redirect_stdout(io.StringIO()):
+            m.upgrade()
+        self.assertEqual(first.read_text(), m.slice_text(legacy=True))
+        for path, text in before.items():
+            digest = m.hashlib.sha256(text.encode()).hexdigest()
+            self.assertEqual((backup / digest / path.name).read_text(), text)
+        self.assertEqual(slice_file.read_text(), m.slice_text())
+        self.assertEqual(service.read_text(), m.service_text(instance))
+        self.assertIn(['systemctl', 'stop', m.SLICE], calls)
+        self.assertFalse(any(args[:2] == ['systemctl', 'start'] and m.unit(instance) in args for args in calls))
+
+    def test_worker_tuning_accepts_known_bytes_and_rejects_unknown_worker_count(self):
+        instance = 'portfolio-dashboard'
+        path = self.units / m.unit(instance)
+        root_stat = types.SimpleNamespace(st_uid=0, st_mode=0o100644)
+        original_stat = Path.stat
+        def stat_root(target, *args, **kwargs):
+            return root_stat if target == path else original_stat(target, *args, **kwargs)
+        with patch.object(m, 'VITEST_MAX_WORKERS', 3), patch.object(Path, 'stat', new=stat_root), \
+                patch.object(m, 'run', return_value=f'FragmentPath={path}\nDropInPaths='):
+            for workers in (2, 3, 4):
+                path.write_text(m.service_text(instance, workers=2).replace(
+                    'VITEST_MAX_WORKERS=2', f'VITEST_MAX_WORKERS={workers}'))
+                allowed = (m.service_text(instance), m.service_text(instance, workers=2),
+                           m.service_text(instance, workers=3))
+                if workers == 4:
+                    with self.assertRaisesRegex(RuntimeError, '不是已知'):
+                        m.managed_unit(path, *allowed)
+                else:
+                    m.managed_unit(path, *allowed)
+
+    def test_unknown_unit_or_dropin_blocks_upgrade_without_writes(self):
+        path = self.units / m.SLICE
+        path.write_text('foreign')
+        with self.assertRaises(RuntimeError):
+            m.managed_unit(path,m.slice_text(),m.slice_text(legacy=True))
+        self.assertEqual(path.read_text(),'foreign')
+
+    def test_effective_template_and_runtime_dropins_are_rejected(self):
+        path = self.units / m.SLICE
+        path.write_text(m.slice_text())
+        original_stat = Path.stat
+        def stat_root(target, *args, **kwargs):
+            value = original_stat(target, *args, **kwargs)
+            if target == path:
+                return types.SimpleNamespace(st_uid=0, st_mode=0o100644)
+            return value
+        for source in ('/etc/systemd/system/jcv-code-dev-ci@.service.d/override.conf',
+                       '/run/systemd/system/jcv-code-dev-.slice.d/override.conf'):
+            with patch.object(Path, 'stat', stat_root), patch.object(m, 'run', return_value=
+                    f'FragmentPath={path}\nDropInPaths={source}'):
+                with self.assertRaisesRegex(RuntimeError, '有效 unit'):
+                    m.managed_unit(path, m.slice_text(), m.slice_text(legacy=True))
+
+    def test_quiescent_idle_gate_requires_custom_labels_already_removed(self):
+        entry=('portfolio-dashboard-2',{'runnerId':8})
+        with patch.object(m.sys,'stdin',self.idle_input()):
+            with self.assertRaisesRegex(RuntimeError,'busy 或身份'):
+                m.idle_gate([entry],drained=True)
+        data=json.loads(self.idle_input().getvalue())
+        data['runners'][0]['labels']=[{'name':l} for l in ('self-hosted','linux','x64')]
+        with patch.object(m.sys,'stdin',io.StringIO(json.dumps(data))):
+            m.idle_gate([entry],drained=True)
+
+    def test_delete_keeps_runners_stopped_if_root_capacity_is_still_low(self):
+        (self.base / 'jcv-ops').mkdir()
+        def usage(path):
+            return types.SimpleNamespace(free=(14 if str(path)=='/' else 30)*1024**3)
+        with patch.object(m,'quiescent',return_value=[('jcv-ops',{})]), \
+                patch.object(m.shutil,'disk_usage',side_effect=usage), \
+                patch.object(m,'run',return_value='rw,relatime'),patch.object(m,'safe_write'), \
+                patch.object(m,'stopped'),contextlib.redirect_stdout(io.StringIO()) as output:
+            with self.assertRaisesRegex(RuntimeError, '保持 runner 停止'):
+                m.cleanup(14,20,True)
+        self.assertIn('"resumeAllowed": false',output.getvalue())
+
+    def test_trigger_cannot_be_lower_than_fixed_data_capacity_floor(self):
+        with patch.object(m,'quiescent',return_value=[('jcv-ops',{})]), \
+                patch.object(m.shutil,'disk_usage',return_value=types.SimpleNamespace(free=15*1024**3)), \
+                patch.object(m,'run',side_effect=AssertionError):
+            with self.assertRaisesRegex(RuntimeError,'20..100'):
+                m.cleanup(14,10,True)
+
+    def test_partial_cleanup_failure_blocks_resume_even_when_disk_recovers(self):
+        (self.base / 'jcv-ops').mkdir()
+        data_calls=[0]
+        def usage(path):
+            if str(path)=='/':
+                return types.SimpleNamespace(free=30*1024**3)
+            data_calls[0]+=1
+            return types.SimpleNamespace(free=(19 if data_calls[0]==1 else 25)*1024**3)
+        report=json.dumps({'items':[{'action':'delete-failed-may-be-partial'}]})
+        def run(args,**kwargs):
+            if args[0]=='findmnt':
+                return 'rw,relatime'
+            raise subprocess.CalledProcessError(1,args,output=report)
+        with patch.object(m,'quiescent',return_value=[('jcv-ops',{})]), \
+                patch.object(m.shutil,'disk_usage',side_effect=usage),patch.object(m,'run',side_effect=run), \
+                patch.object(m,'safe_write'),patch.object(m,'stopped'), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            with self.assertRaisesRegex(RuntimeError,'清理失敗'):
+                m.cleanup(14,20,True)
+        self.assertIn(report,output.getvalue())
+        self.assertIn('"cleanupFailed": true',output.getvalue())
+        self.assertIn('"resumeAllowed": false',output.getvalue())
+
+    def test_cleanup_requires_all_stopped_before_running_cleaner(self):
+        with patch.object(m,'owned'),patch.object(m,'account'), \
+                patch.object(m,'installed',return_value=[('jcv-ops',{})]),patch.object(m,'idle_gate'), \
+                patch.object(m,'stopped',side_effect=RuntimeError('服務尚未停止')), \
+                patch.object(m,'safe_write',side_effect=AssertionError):
+            with self.assertRaisesRegex(RuntimeError,'尚未停止'):
+                m.cleanup(14,20,True)
+
+    def test_cleanup_threshold_uses_root_or_data_and_runs_unprivileged(self):
+        (self.base / 'jcv-ops').mkdir()
+        for root_free,data_free,expected in ((30,30,False),(14,30,True),(30,19,True)):
+            calls=[]
+            def run(args,**kwargs):
+                calls.append(args)
+                return 'rw,relatime' if args[0]=='findmnt' else '{}'
+            def usage(path):
+                return types.SimpleNamespace(free=(root_free if str(path)=='/' else data_free)*1024**3)
+            with self.subTest(root=root_free,data=data_free), \
+                    patch.object(m,'quiescent',return_value=[('jcv-ops',{})]), \
+                    patch.object(m.shutil,'disk_usage',side_effect=usage),patch.object(m,'run',side_effect=run), \
+                    patch.object(m,'safe_write'),patch.object(m,'stopped'), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                m.cleanup(14,20,False)
+            actual=[a for a in calls if a[0]=='systemd-run']
+            self.assertEqual(bool(actual),expected)
+            if expected:
+                self.assertIn('--property=User=ghrunner',actual[0])
+                self.assertIn('--property=ProtectSystem=strict',actual[0])
+                self.assertNotIn('--delete',actual[0])
+                self.assertFalse(any(str(a).startswith('--property=ReadWritePaths=') for a in actual[0]))
+
+    def test_sample_records_root_data_and_memory_events(self):
+        with patch.object(m,'run',return_value=''),patch.object(m.os,'getloadavg',return_value=(0,0,0)), \
+                patch.object(m.shutil,'disk_usage',return_value=types.SimpleNamespace(free=123)), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            m.sample(0)
+        value=json.loads(out.getvalue())
+        self.assertEqual(value['rootFreeBytes'],123)
+        self.assertEqual(value['dataFreeBytes'],123)
+        self.assertIn('memoryEvents',value)
+
+    def test_sample_reads_effective_cpuset_from_live_cgroup(self):
+        def run(args):
+            return '/test.slice' if '--value' in args else 'AllowedCPUs=8-11\nEffectiveCPUs=8-11'
+        with patch.object(m, 'run', side_effect=run), patch.object(m.os, 'getloadavg', return_value=(0,0,0)), \
+                patch.object(m.shutil, 'disk_usage', return_value=types.SimpleNamespace(free=123)), \
+                patch.object(Path, 'exists', return_value=True), \
+                patch.object(Path, 'read_text', new=lambda path: '8-11\n' if path.name == 'cpuset.cpus.effective' else 'max 0\n'), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            m.sample(0)
+        value = json.loads(out.getvalue())
+        self.assertEqual(value['effectiveCpus'], '8-11')
+        self.assertIn('EffectiveCPUs=8-11', value['slice'])
+
+
+class TmpdirTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix='g', dir='/tmp')
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        for key, value in [('BASE', self.root/'r'), ('CONTROL', self.root/'r/_control'),
+                           ('TMP_BASE', self.root/'t'), ('UNITS', self.root/'units')]:
+            p = patch.object(m, key, value)
+            p.start()
+            self.addCleanup(p.stop)
+        m.CONTROL.mkdir(parents=True, mode=0o700)
+        m.BASE.chmod(0o755)
+        m.UNITS.mkdir()
+        (m.CONTROL/'owner').write_text(m.MARKER+'\n')
+        (m.CONTROL/'owner').chmod(0o644)
+        self.record = types.SimpleNamespace(pw_uid=os.getuid(), pw_gid=os.getgid())
+        self.calls = []
+        original_stat = Path.stat
+        def root_stat(path, *args, **kwargs):
+            result = original_stat(path, *args, **kwargs)
+            root_alias = path in [m.job_tmp(i) for i in m.INSTANCES] and kwargs.get('follow_symlinks') is False
+            if path in (m.BASE, m.TMP_BASE) or path.is_relative_to(m.CONTROL) or path.is_relative_to(m.UNITS) or root_alias:
+                values = list(result)
+                values[4:6] = [0, 0]
+                return os.stat_result(values)
+            return result
+        for p in (patch.object(Path, 'stat', new=root_stat), patch.object(m, 'account', return_value=self.record),
+                  patch.object(m.os, 'chown'), patch.object(m, 'stopped'),
+                  patch.object(m, 'stopped_service'),
+                  patch.object(m, 'run', side_effect=self.fake_run)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def fake_run(self, args):
+        self.calls.append(args)
+        if 'FragmentPath' in args:
+            return f'FragmentPath={m.UNITS/args[2]}\nDropInPaths='
+        return ''
+
+    def instance(self, repo):
+        (m.BASE/repo/'_work').mkdir(parents=True)
+        (m.CONTROL/(repo+'.json')).write_text(json.dumps({'marker':m.MARKER,'name':m.name(repo),'runnerId':1}))
+
+    def test_v2_units_use_private_tmp_and_v3_is_only_historical_input(self):
+        paths = [m.job_tmp(i) for i in m.INSTANCES]
+        self.assertEqual(len(set(paths)), 6)
+        self.assertTrue(all(len(os.fsencode(p)) <= 20 for p in paths))
+        for i in m.INSTANCES:
+            text = m.service_text(i)
+            self.assertIn('TMPDIR=/tmp', text)
+            self.assertIn('# OPS-22-v2', text)
+            self.assertNotIn(str(m.job_tmp(i)), text)
+            self.assertIn(f'TMPDIR={m.job_tmp(i)}', m.service_text(i, before_data_tmp=False))
+            self.assertIn(f'ReadWritePaths={m.BASE/i}\n', text)
+            self.assertEqual([line for line in text.splitlines() if line.startswith('ReadWritePaths=')],
+                             [f'ReadWritePaths={m.BASE/i}'])
+            self.assertTrue(m.job_tmp_target(i).is_relative_to(m.BASE/i))
+            self.assertIn('PrivateTmp=yes', text)
+            self.assertIn('NoNewPrivileges=yes', text)
+            self.assertEqual(m.user_env(i)['TMPDIR'], '/tmp')
+
+    def test_managed_creation_is_private_and_retries_without_changing_contents(self):
+        self.instance('portfolio-dashboard')
+        p = m.managed_job_tmp('portfolio-dashboard', create=True)
+        (p/'keep').write_text('job fixture')
+        self.assertEqual(m.managed_job_tmp('portfolio-dashboard', create=True), p)
+        self.assertEqual((p/'keep').read_text(), 'job fixture')
+        self.assertEqual(p.stat().st_mode & 0o7777, 0o700)
+        self.assertEqual(p.stat().st_dev, (m.BASE/'portfolio-dashboard/_work').stat().st_dev)
+
+    def test_unowned_namespace_and_unrecorded_instance_are_never_adopted(self):
+        self.instance('jcv-ops')
+        self.instance('portfolio-dashboard-2')
+        m.TMP_BASE.mkdir()
+        (m.TMP_BASE/'valuable').write_text('keep')
+        with self.assertRaisesRegex(RuntimeError, '無 ownership'):
+            m.managed_job_tmp('jcv-ops', create=True)
+        self.assertEqual((m.TMP_BASE/'valuable').read_text(), 'keep')
+        (m.TMP_BASE/'valuable').unlink()
+        m.TMP_BASE.rmdir()
+        m.managed_job_tmp('jcv-ops', create=True)
+        foreign = m.job_tmp('portfolio-dashboard-2')
+        foreign.mkdir(mode=0o700)
+        (foreign/'valuable').write_text('keep')
+        with self.assertRaisesRegex(RuntimeError, '無實例 ownership'):
+            m.managed_job_tmp('portfolio-dashboard-2', create=True)
+        self.assertEqual((foreign/'valuable').read_text(), 'keep')
+
+    def test_symlink_and_mode_drift_are_refused_without_touching_target(self):
+        self.instance('jcv-ops')
+        p = m.managed_job_tmp('jcv-ops', create=True)
+        p.chmod(0o755)
+        with self.assertRaisesRegex(RuntimeError, 'owner／mode'):
+            m.managed_job_tmp('jcv-ops', create=True)
+        self.assertEqual(p.stat().st_mode & 0o7777, 0o755)
+        p.unlink()
+        m.job_tmp_target('jcv-ops').rmdir()
+        outside = self.root/'outside'
+        outside.mkdir()
+        (outside/'valuable').write_text('keep')
+        p.symlink_to(outside, target_is_directory=True)
+        with self.assertRaisesRegex(RuntimeError, 'symlink'):
+            m.managed_job_tmp('jcv-ops', create=True)
+        self.assertEqual((outside/'valuable').read_text(), 'keep')
+
+    def test_different_work_device_is_rejected(self):
+        self.instance('jcv-ops')
+        original_stat = Path.stat
+        def different_device(path, *args, **kwargs):
+            result = original_stat(path, *args, **kwargs)
+            if path == m.BASE/'jcv-ops/_work':
+                values = list(result)
+                values[2] += 1
+                return os.stat_result(values)
+            return result
+        with patch.object(Path, 'stat', new=different_device):
+            with self.assertRaisesRegex(RuntimeError, '同一檔案系統'):
+                m.managed_job_tmp('jcv-ops', create=True)
+
+    def test_actual_hardlink_stays_on_the_work_filesystem(self):
+        self.instance('portfolio-dashboard')
+        p = m.managed_job_tmp('portfolio-dashboard', create=True)
+        source = m.BASE/'portfolio-dashboard/_work/package-lock.fixture'
+        source.write_text('fixture')
+        target = p/'portfolio-vitest/release/package-lock.fixture'
+        target.parent.mkdir(parents=True)
+        os.link(source, target)
+        self.assertEqual(source.stat().st_ino, target.stat().st_ino)
+
+    def test_actual_unix_socket_fits_the_short_tree(self):
+        self.instance('portfolio-dashboard')
+        p = m.managed_job_tmp('portfolio-dashboard', create=True)
+        suffix = Path('a'*24)/('b'*24)/('c'*24)
+        short = p/suffix
+        short.parent.mkdir(parents=True)
+        old = m.BASE/'portfolio-dashboard/tmp'/suffix
+        old.parent.mkdir(parents=True)
+        self.assertGreaterEqual(len(os.fsencode(old)), 108)
+        self.assertLess(len(os.fsencode(short)), 108)
+        with socket.socket(socket.AF_UNIX) as probe:
+            with self.assertRaisesRegex(OSError, 'AF_UNIX path too long'):
+                probe.bind(str(old))
+        with socket.socket(socket.AF_UNIX) as probe:
+            probe.bind(str(short))
+
+    def test_v2_upgrade_is_noop_even_with_legacy_aliases_retained(self):
+        entries = [(i, {}) for i in m.INSTANCES]
+        for i in m.INSTANCES:
+            self.instance(i)
+            (m.UNITS/m.unit(i)).write_text(m.service_text(i, before_data_tmp=True))
+            (m.UNITS/m.unit(i)).chmod(0o644)
+        (m.UNITS/m.SLICE).write_text(m.slice_text())
+        (m.UNITS/m.SLICE).chmod(0o644)
+        for retained in (False, True):
+            with self.subTest(retained=retained):
+                if retained:
+                    for i in m.INSTANCES:
+                        m.managed_job_tmp(i, create=True)  # Historical v3 fixture only.
+                before = {p: (p.read_bytes(), p.stat().st_mtime_ns)
+                          for p in self.root.rglob('*') if p.is_file()}
+                self.calls.clear()
+                with patch.object(m, 'quiescent', return_value=entries), \
+                        patch.object(m, 'managed_job_tmp', side_effect=AssertionError('no alias access on v2 no-op')), \
+                        contextlib.redirect_stdout(io.StringIO()) as out:
+                    m.upgrade()
+                self.assertIn('already at revision OPS-22-v2', out.getvalue())
+                self.assertEqual(before, {p: (p.read_bytes(), p.stat().st_mtime_ns)
+                                         for p in self.root.rglob('*') if p.is_file()})
+                self.assertFalse((m.CONTROL/'ops22-unit-backup').exists())
+                self.assertEqual(m.TMP_BASE.exists(), retained)
+                self.assertFalse(any(a[:2] in (['systemctl','stop'], ['systemctl','start'],
+                                               ['systemctl','daemon-reload']) for a in self.calls))
+
+    def test_v3_upgrade_returns_to_v2_without_removing_aliases_then_purge_is_scoped(self):
+        entries = [(i, {}) for i in m.INSTANCES]
+        for i in m.INSTANCES:
+            self.instance(i)
+            (m.UNITS/m.unit(i)).write_text(m.service_text(i, before_data_tmp=False))
+            (m.UNITS/m.unit(i)).chmod(0o644)
+            m.managed_job_tmp(i, create=True)  # Existing v3 artifacts are preserved by upgrade.
+        (m.UNITS/m.SLICE).write_text(m.slice_text())
+        (m.UNITS/m.SLICE).chmod(0o644)
+        with patch.object(m, 'quiescent', return_value=entries), contextlib.redirect_stdout(io.StringIO()):
+            m.upgrade()
+        for i in m.INSTANCES:
+            self.assertEqual((m.UNITS/m.unit(i)).read_text(), m.service_text(i))
+            self.assertEqual(m.managed_job_tmp(i), m.job_tmp(i))
+            old = m.service_text(i, before_data_tmp=False)
+            digest = m.hashlib.sha256(old.encode()).hexdigest()
+            self.assertEqual((m.CONTROL/'ops22-unit-backup'/digest/m.unit(i)).read_text(), old)
+        self.assertFalse(any(a[:2] == ['systemctl','start'] and a[-1] != m.SLICE for a in self.calls))
+        with contextlib.redirect_stdout(io.StringIO()):
+            m.purge('portfolio-dashboard-2', True)
+        self.assertFalse(m.job_tmp('portfolio-dashboard-2').exists())
+        self.assertTrue(m.job_tmp('portfolio-dashboard').exists())
+        self.assertTrue((m.BASE/'portfolio-dashboard').exists())
+        for i in m.REPOS:
+            with contextlib.redirect_stdout(io.StringIO()):
+                m.purge(i, True)
+        with contextlib.redirect_stdout(io.StringIO()):
+            m.destroy(True)
+        self.assertFalse(m.TMP_BASE.exists())
+        self.assertFalse(m.BASE.exists())
+
+    def test_destroy_refuses_unknown_namespace_contents_before_removing_account(self):
+        self.instance('jcv-ops')
+        m.managed_job_tmp('jcv-ops', create=True)
+        with contextlib.redirect_stdout(io.StringIO()):
+            m.purge('jcv-ops', True)
+        unknown = m.TMP_BASE/'unknown'
+        unknown.write_text('keep')
+        self.calls.clear()
+        with self.assertRaisesRegex(RuntimeError, '未知資料'):
+            m.destroy(True)
+        self.assertEqual(unknown.read_text(), 'keep')
+        self.assertFalse(any(a[0] == 'userdel' for a in self.calls))
+
+    def test_active_config_blocks_purge_before_any_data_deletion(self):
+        self.instance('jcv-ops')
+        p = m.managed_job_tmp('jcv-ops', create=True)
+        (p/'valuable').write_text('keep')
+        with patch.object(m, 'stopped_service', side_effect=RuntimeError('config active')):
+            with self.assertRaisesRegex(RuntimeError, 'config active'):
+                m.purge('jcv-ops', True)
+        self.assertEqual((p/'valuable').read_text(), 'keep')
+        self.assertTrue((m.BASE/'jcv-ops').is_dir())
+
+    def test_destroy_can_resume_after_empty_namespace_was_already_removed(self):
+        self.instance('jcv-ops')
+        m.managed_job_tmp('jcv-ops', create=True)
+        with contextlib.redirect_stdout(io.StringIO()):
+            m.purge('jcv-ops', True)
+        (m.UNITS/m.SLICE).write_text(m.slice_text())
+        (m.UNITS/m.SLICE).chmod(0o644)
+        m.TMP_BASE.rmdir()
+        with contextlib.redirect_stdout(io.StringIO()):
+            m.destroy(True)
+        self.assertFalse(m.BASE.exists())
+
+    def test_purge_resumes_if_alias_or_target_was_already_removed(self):
+        for repo, part in [('portfolio-dashboard','alias'),('portfolio-dashboard-2','target')]:
+            self.instance(repo)
+            p = m.managed_job_tmp(repo, create=True)
+            if part == 'alias':
+                p.unlink()
+            else:
+                m.job_tmp_target(repo).rmdir()
+            with contextlib.redirect_stdout(io.StringIO()):
+                m.purge(repo, True)
+            self.assertFalse(p.exists() or p.is_symlink())
+            self.assertFalse(m.job_tmp_target(repo).exists())
+            self.assertFalse((m.CONTROL/'short-tmp'/repo).exists())
 
 
 class ReceiptTests(unittest.TestCase):
@@ -390,6 +950,17 @@ class ReceiptTests(unittest.TestCase):
     def test_missing_required_job_rejected(self):
         self.job['name'] = 'other-job'
         self.assertTrue(any('缺少必要' in error for error in self.collect()['errors']))
+
+    def test_second_p1_instance_accepted_but_not_other_repo_runner(self):
+        second = m.name('portfolio-dashboard-2')
+        runner = {**self.runner,'name':second,'labels':[{'name':l} for l in m.labels('portfolio-dashboard')]}
+        job = {**self.job,'name':'verify-local','runner_name':second}
+        with patch.object(receipt,'pages',side_effect=[[runner],[job]]), \
+                patch.object(receipt,'api',return_value=self.workflow):
+            self.assertEqual(receipt.collect('portfolio-dashboard',1,self.sha)['status'],'PASS')
+        with patch.object(receipt,'pages',side_effect=[[runner],[job]]), \
+                patch.object(receipt,'api',return_value=self.workflow):
+            self.assertEqual(receipt.collect('jcv-ops',1,self.sha)['status'],'FAIL')
 
 
 if __name__ == '__main__':
