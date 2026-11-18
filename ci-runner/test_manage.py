@@ -63,7 +63,8 @@ class RunnerTests(unittest.TestCase):
                 self.assertIn(expected, text)
             self.assertIn('ReadWritePaths=' + str(self.base / repo), text)
             self.assertNotIn('/home/chenkuichen', text)
-            self.assertIn(f'"TMPDIR={m.job_tmp(repo)}"', text)
+            self.assertIn('"TMPDIR=/tmp"', text)
+            self.assertNotIn(str(m.job_tmp(repo)), text)
             self.assertIn('PrivateTmp=yes', text)
 
     def test_only_p1_services_limit_vitest_workers_from_one_constant(self):
@@ -86,6 +87,10 @@ class RunnerTests(unittest.TestCase):
                 m.main()
         data = json.loads(out.getvalue())
         self.assertEqual(data['mode'], 'dry-run; no writes, no token read')
+        self.assertEqual(data['tmpdir'], '/tmp')
+        self.assertTrue(data['privateTmp'])
+        self.assertFalse(data['symlinkTmpdirSupported'])
+        self.assertTrue(all(i['tmpdir'] == '/tmp' for i in data['instances']))
 
     def test_host_guard_rejects_formal_before_metadata(self):
         with patch.object(m.os, 'geteuid', return_value=0), patch.object(m.platform, 'system', return_value='Linux'), \
@@ -132,6 +137,9 @@ class RunnerTests(unittest.TestCase):
         self.assertIn('--property=Slice='+m.SLICE, argv)
         self.assertIn('--property=ProtectHome=yes', argv)
         self.assertIn('--property=KillMode=control-group', argv)
+        self.assertIn('--property=ReadWritePaths='+str(self.base/'jcv-ops'), argv)
+        self.assertIn('--setenv=TMPDIR=/tmp', argv)
+        self.assertNotIn(str(m.job_tmp('jcv-ops')), ' '.join(argv))
         mounts = next(arg for arg in argv if arg.startswith('--property=BindReadOnlyPaths='))
         self.assertIn(str(trusted / 'config.sh'), mounts)
         self.assertIn(str(trusted / 'bin'), mounts)
@@ -671,20 +679,23 @@ class TmpdirTests(unittest.TestCase):
         (m.BASE/repo/'_work').mkdir(parents=True)
         (m.CONTROL/(repo+'.json')).write_text(json.dumps({'marker':m.MARKER,'name':m.name(repo),'runnerId':1}))
 
-    def test_six_short_paths_are_unique_and_units_keep_isolation(self):
+    def test_v2_units_use_private_tmp_and_v3_is_only_historical_input(self):
         paths = [m.job_tmp(i) for i in m.INSTANCES]
         self.assertEqual(len(set(paths)), 6)
         self.assertTrue(all(len(os.fsencode(p)) <= 20 for p in paths))
         for i in m.INSTANCES:
             text = m.service_text(i)
-            self.assertIn(f'TMPDIR={m.job_tmp(i)}', text)
+            self.assertIn('TMPDIR=/tmp', text)
+            self.assertIn('# OPS-22-v2', text)
+            self.assertNotIn(str(m.job_tmp(i)), text)
+            self.assertIn(f'TMPDIR={m.job_tmp(i)}', m.service_text(i, before_data_tmp=False))
             self.assertIn(f'ReadWritePaths={m.BASE/i}\n', text)
             self.assertEqual([line for line in text.splitlines() if line.startswith('ReadWritePaths=')],
                              [f'ReadWritePaths={m.BASE/i}'])
             self.assertTrue(m.job_tmp_target(i).is_relative_to(m.BASE/i))
             self.assertIn('PrivateTmp=yes', text)
             self.assertIn('NoNewPrivileges=yes', text)
-            self.assertEqual(m.user_env(i)['TMPDIR'], str(m.job_tmp(i)))
+            self.assertEqual(m.user_env(i)['TMPDIR'], '/tmp')
 
     def test_managed_creation_is_private_and_retries_without_changing_contents(self):
         self.instance('portfolio-dashboard')
@@ -770,7 +781,7 @@ class TmpdirTests(unittest.TestCase):
         with socket.socket(socket.AF_UNIX) as probe:
             probe.bind(str(short))
 
-    def test_v2_upgrade_creates_six_paths_and_purge_keeps_other_instance(self):
+    def test_v2_upgrade_is_noop_even_with_legacy_aliases_retained(self):
         entries = [(i, {}) for i in m.INSTANCES]
         for i in m.INSTANCES:
             self.instance(i)
@@ -778,11 +789,43 @@ class TmpdirTests(unittest.TestCase):
             (m.UNITS/m.unit(i)).chmod(0o644)
         (m.UNITS/m.SLICE).write_text(m.slice_text())
         (m.UNITS/m.SLICE).chmod(0o644)
+        for retained in (False, True):
+            with self.subTest(retained=retained):
+                if retained:
+                    for i in m.INSTANCES:
+                        m.managed_job_tmp(i, create=True)  # Historical v3 fixture only.
+                before = {p: (p.read_bytes(), p.stat().st_mtime_ns)
+                          for p in self.root.rglob('*') if p.is_file()}
+                self.calls.clear()
+                with patch.object(m, 'quiescent', return_value=entries), \
+                        patch.object(m, 'managed_job_tmp', side_effect=AssertionError('no alias access on v2 no-op')), \
+                        contextlib.redirect_stdout(io.StringIO()) as out:
+                    m.upgrade()
+                self.assertIn('already at revision OPS-22-v2', out.getvalue())
+                self.assertEqual(before, {p: (p.read_bytes(), p.stat().st_mtime_ns)
+                                         for p in self.root.rglob('*') if p.is_file()})
+                self.assertFalse((m.CONTROL/'ops22-unit-backup').exists())
+                self.assertEqual(m.TMP_BASE.exists(), retained)
+                self.assertFalse(any(a[:2] in (['systemctl','stop'], ['systemctl','start'],
+                                               ['systemctl','daemon-reload']) for a in self.calls))
+
+    def test_v3_upgrade_returns_to_v2_without_removing_aliases_then_purge_is_scoped(self):
+        entries = [(i, {}) for i in m.INSTANCES]
+        for i in m.INSTANCES:
+            self.instance(i)
+            (m.UNITS/m.unit(i)).write_text(m.service_text(i, before_data_tmp=False))
+            (m.UNITS/m.unit(i)).chmod(0o644)
+            m.managed_job_tmp(i, create=True)  # Existing v3 artifacts are preserved by upgrade.
+        (m.UNITS/m.SLICE).write_text(m.slice_text())
+        (m.UNITS/m.SLICE).chmod(0o644)
         with patch.object(m, 'quiescent', return_value=entries), contextlib.redirect_stdout(io.StringIO()):
             m.upgrade()
         for i in m.INSTANCES:
             self.assertEqual((m.UNITS/m.unit(i)).read_text(), m.service_text(i))
             self.assertEqual(m.managed_job_tmp(i), m.job_tmp(i))
+            old = m.service_text(i, before_data_tmp=False)
+            digest = m.hashlib.sha256(old.encode()).hexdigest()
+            self.assertEqual((m.CONTROL/'ops22-unit-backup'/digest/m.unit(i)).read_text(), old)
         self.assertFalse(any(a[:2] == ['systemctl','start'] and a[-1] != m.SLICE for a in self.calls))
         with contextlib.redirect_stdout(io.StringIO()):
             m.purge('portfolio-dashboard-2', True)

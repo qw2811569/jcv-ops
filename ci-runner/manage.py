@@ -116,7 +116,8 @@ def job_tmp_target(repo):
     return BASE / repo / '_tmp-ops22'
 
 
-def service_text(repo, legacy=False, previous=False, workers=None, before_data_tmp=False):
+def service_text(repo, legacy=False, previous=False, workers=None, before_data_tmp=True):
+    # False 只用來辨識已停用的 v3 原件，CLI 不提供啟用 symlink TMPDIR 的選項。
     root = BASE / repo
     historical = legacy or previous or before_data_tmp
     temporary = root / 'tmp' if legacy else Path('/tmp') if historical else job_tmp(repo)
@@ -225,7 +226,7 @@ def root_directory(path, mode, create=False):
 
 
 def managed_job_tmp(repo, create=False, missing_ok=False):
-    """短 alias 指向自身可寫 root 內的目錄，避免跨 ReadWritePaths 掛載點。"""
+    """只維護歷史 v3 遺留物；安裝、config、upgrade 不再呼叫 create。"""
     path = job_tmp(repo)
     target = job_tmp_target(repo)
     catalog = CONTROL / 'short-tmp'
@@ -257,13 +258,13 @@ def managed_job_tmp(repo, create=False, missing_ok=False):
         need(path.is_symlink() and path.lstat().st_uid == 0 and path.readlink() == target,
              '短 TMPDIR 必須是 root 擁有且目標完全相符的已知 symlink；不接管')
     else:
-        need(create or missing_ok, '已管理的短 TMPDIR alias 缺失；先閒置重套')
+        need(create or missing_ok, '歷史短 TMPDIR alias 缺失；保留原件交外層核對')
     record = account()
     root = BASE / repo
     need(root.is_dir() and not root.is_symlink(), '實例 root 漂移；不建立短 TMPDIR')
     need(not target.is_symlink(), '短 TMPDIR 實體目錄是 symlink；不接管')
     if not target.exists():
-        need(create or missing_ok, '已管理的短 TMPDIR 實體目錄缺失；先閒置重套')
+        need(create or missing_ok, '歷史短 TMPDIR 實體目錄缺失；保留原件交外層核對')
         if create:
             target.mkdir(mode=0o700)
             target.chmod(0o700)
@@ -329,7 +330,7 @@ def prepare():
 def user_env(repo):
     root = BASE / repo
     return {'PATH': PATH, 'HOME': str(root / 'home'), 'LANG': 'C.UTF-8',
-            'TMPDIR': str(job_tmp(repo)), 'XDG_CACHE_HOME': str(root / 'home/.cache')}
+            'TMPDIR': '/tmp', 'XDG_CACHE_HOME': str(root / 'home/.cache')}
 
 
 def runtime():
@@ -367,9 +368,6 @@ def empty_cgroup(path):
 
 
 def as_config(repo, root, argv, token):
-    managed_job_tmp(repo, create=True)
-    temporary = job_tmp_target(repo)
-    writable = str(root) if temporary.is_relative_to(root) else f'{root} {temporary}'
     trusted = runtime()
     config_unit = f'jcv-code-dev-ci-config-{repo}.service'
     run(['systemctl', 'start', SLICE])
@@ -378,7 +376,7 @@ def as_config(repo, root, argv, token):
     properties = [f'User={USER}', f'Group={USER}', f'WorkingDirectory={root}', f'Slice={SLICE}',
                   'Nice=10', 'UMask=0077', 'KillMode=control-group', 'TimeoutStopSec=30',
                   'RuntimeMaxSec=300', 'NoNewPrivileges=yes', 'CapabilityBoundingSet=',
-                  'ProtectHome=yes', 'ProtectSystem=strict', f'ReadWritePaths={writable}',
+                  'ProtectHome=yes', 'ProtectSystem=strict', f'ReadWritePaths={root}',
                   'PrivateTmp=yes', 'PrivateDevices=yes', 'ProtectKernelTunables=yes',
                   'ProtectKernelModules=yes', 'ProtectControlGroups=yes', 'RestrictSUIDSGID=yes']
     # 對每個官方程式的頂層 entry 做唯讀 bind mount，連 rename/unlink 換掉程式也不行。
@@ -468,7 +466,6 @@ def install(repo):
     for path in [root, *root.rglob('*')]:
         os.chown(path, record.pw_uid, record.pw_gid, follow_symlinks=False)
     root.chmod(0o700)
-    managed_job_tmp(repo, create=True)
     token = read_token()
     try:
         as_config(repo, root, ['--unattended', '--url', f'https://github.com/{OWNER}/{repository(repo)}',
@@ -649,7 +646,7 @@ print('credential_paths_read=DENIED')
             temporary = managed_job_tmp(repo)
             if temporary is not None:
                 info = temporary.stat()
-                print('job_tmp=' + json.dumps({'instance': repo, 'path': str(temporary),
+                print('legacy_job_tmp=' + json.dumps({'instance': repo, 'active': False, 'path': str(temporary),
                       'target': str(job_tmp_target(repo)),
                       'pathBytes': len(os.fsencode(temporary)), 'uid': info.st_uid, 'gid': info.st_gid,
                       'mode': oct(info.st_mode & 0o7777), 'device': info.st_dev,
@@ -758,7 +755,7 @@ def upgrade():
     targets = [(UNITS / SLICE, slice_text(), slice_text(legacy=True), slice_text(previous=True))]
     targets.extend((UNITS / unit(i), service_text(i), service_text(i, legacy=True),
                     service_text(i, previous=True), service_text(i, workers=2), service_text(i, workers=3),
-                    service_text(i, workers=2, before_data_tmp=True), service_text(i, workers=3, before_data_tmp=True))
+                    service_text(i, workers=2, before_data_tmp=False), service_text(i, workers=3, before_data_tmp=False))
                    for i, _ in instances)
     # 所有前提先驗完，才寫任何 unit；舊內容留在 root 管理區供外層回退。
     for path, current, *previous in targets:
@@ -767,8 +764,9 @@ def upgrade():
     if cg:
         need(cg.startswith('/') and '..' not in Path(cg).parts, 'slice cgroup 路徑不符')
         empty_cgroup(Path('/sys/fs/cgroup') / cg.lstrip('/'))
-    for instance, _ in instances:
-        managed_job_tmp(instance, create=True)
+    if all(path.read_text() == current for path, current, *_ in targets):
+        print('upgrade PASS；already at revision OPS-22-v2；未改 unit 或重建 slice，服務仍停止')
+        return
     backup = CONTROL / 'ops22-unit-backup'
     backup.mkdir(mode=0o700, exist_ok=True)
     need(not backup.is_symlink(), '備份目錄是 symlink；不覆寫')
@@ -856,10 +854,9 @@ def plan(action, repo):
                       'host': 'jcv-code-dev', 'base': str(BASE), 'version': VERSION, 'sha256': SHA256,
                       'slice': {'CPUQuota': '400%', 'AllowedCPUs': ALLOWED_CPUS, 'MemoryMax': '12G', 'Nice': 10},
                       'p1VitestMaxWorkers': VITEST_MAX_WORKERS,
-                      'tmpdir': 'root-owned short alias into own writable runner root; PrivateTmp=yes for /tmp',
+                      'tmpdir': '/tmp', 'privateTmp': True, 'symlinkTmpdirSupported': False,
                       'instances': [{'instance': r, 'repo': repository(r), 'name': name(r),
-                                     'directory': str(BASE / r), 'tmpdir': str(job_tmp(r)),
-                                     'tmpTarget': str(job_tmp_target(r)),
+                                     'directory': str(BASE / r), 'tmpdir': '/tmp',
                                      'unit': unit(r), 'labels': labels(r)}
                                     for r in ([repo] if repo else INSTANCES)]}, indent=2))
 

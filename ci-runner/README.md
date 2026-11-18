@@ -13,7 +13,7 @@
 - `AllowedCPUs=8-11` 把整組 CI 限在四顆邏輯 CPU；CI 不使用 0–7，讓互動工作仍有這八顆可用，其他程式的 CPU 範圍不改。CPU quota 限制的是 CPU 時間，不會讓 `os.cpus().length` 從全機十二核變四，也不保證全機 load average 小於四；cpuset 才限制可執行範圍。兩個 P1 服務另設 `VITEST_MAX_WORKERS=2`，由 `manage.py` 同名固定常數產生，其他 repo 不設。兩個重 job 同時跑時，Vitest 合計最多四個 worker；仍與其他 CI 工作共用四核配額。
 - P1 必須先讀 `VITEST_MAX_WORKERS`，未設才用 `os.availableParallelism()`；舊 `os.cpus()` 不受 cpuset 限制，不能拿它決定並行度。[Node 22 官方說明](https://github.com/nodejs/node/blob/v22.x/doc/api/os.md#oscpus)也要求改用 availableParallelism。Assistant t1h0 回報首個完整 run 44046028791 的 Vitest 為 15 files failed／1015 passed／3 skipped，主要為 test／hook timeout，並判讀十二個 forks 擠進四核配額是原因；當時記憶體取樣峰值 8759 MiB／12288、OOM kill 增量零。這是原生失敗與外層根因判讀，不能當完整綠燈。`sample` 同時留全機 load 與 slice 計數，不能把其他工作的負載算成 CI，也不把 CPU 限制當成磁碟／網路上限。
 - `ghrunner` 是專用系統帳號，nologin、無補充群組、無 sudo。服務額外用 `ProtectHome=yes`、`NoNewPrivileges=yes`、唯讀系統及固定可寫實例目錄。五庫共用帳號，這不是容器或每庫不同 UID 的隔離；只接本人信任的私有 repo 程式。
-- runner、`_work`、HOME 與工具快取在 `/mnt/data/gh-runner/<instance>/`。TMPDIR 改用資料碟 `/mnt/data/ght/<代號>`，目前每條 16 bytes，工具限制不超過 20 bytes，避免 Unix socket 的 Linux 108 bytes 上限。短路徑是 root 擁有、固定指向該實例 `/mnt/data/gh-runner/<instance>/_tmp-ops22` 的 symlink；實體目錄獨立、ghrunner 0700，與 `_work` 同裝置。父目錄 `/mnt/data/ght` 為 root 0755，ghrunner 不能替換這個 alias。service 保留唯一 ReadWritePaths=自身 runner root，短路徑解析後也在這個範圍，不額外把 TMPDIR 做成另一個 bind mount；config 卸載暫存另只放行自己的實體 TMPDIR。`PrivateTmp=yes` 保留，直接使用 `/tmp` 的程式仍有私有根碟暫存，停止服務後由 systemd 移除；TMPDIR 現在寫資料碟，不會隨停服務自動清除，改由下述閒置清理處理。根碟低於 15 GiB 時，外層先停止接新 job、等已接工作結束，再停服務清理；資料碟仍以 20 GiB 為安全值。
+- runner、`_work`、HOME 與工具快取在 `/mnt/data/gh-runner/<instance>/`。正式設定回到 v2：`TMPDIR=/tmp`、`PrivateTmp=yes`，安裝、config 與 upgrade 都使用這個設定。每服務只放行自身 runner root，維持 ghrunner 無 sudo、ProtectHome、NoNewPrivileges 與唯讀系統。私有 `/tmp` 在根碟，job 暫存會吃根碟；停止服務時由 systemd 清掉。根碟低於 15 GiB 時，外層先停接新 job、等工作結束，再停服務清理；資料碟安全值仍為 20 GiB。
 - root 管理狀態及初次註冊設定備份放 `_control/`，job 讀不到。註冊／移除使用由官方 archive 產生、root 保護的 `_runtime-2.338.2` 程式，以唯讀 bind mount 掛進專用工作目錄；job 無法改寫或 rename 換掉執行中的程式。這兩種 config 操作也在相同 slice、Nice、檔案系統隔離及 KillMode=control-group 下執行，結束後確認無殘留程序。不使用舊的 `ci-control/` 喚醒機制。
 
 | repo | runner 名稱 | labels（除共同的 self-hosted、linux、x64、jcv-code-dev-ci） |
@@ -29,16 +29,9 @@
 
 CLI 的位置參數是實例 ID。第二個 P1 用 `portfolio-dashboard-2`：目錄 `/mnt/data/gh-runner/portfolio-dashboard-2`、unit `jcv-code-dev-ci@portfolio-dashboard-2.service`、控制狀態 `_control/portfolio-dashboard-2.json`、初次註冊備份 `_control/registered/portfolio-dashboard-2/`；遠端 repo 仍是 `qw2811569/portfolio-dashboard`。`remove`／`purge` 各別作用，`inspect`／`destroy` 涵蓋六實例，舊五實例不用改名或搬憑證。
 
-| 實例 | TMPDIR |
-| --- | --- |
-| portfolio-dashboard | /mnt/data/ght/p1 |
-| portfolio-dashboard-2 | /mnt/data/ght/p2 |
-| jcv-ops | /mnt/data/ght/op |
-| jcv-self-media | /mnt/data/ght/rs |
-| jcv-courses | /mnt/data/ght/p4 |
-| jcv-podcast | /mnt/data/ght/p3 |
+六個實例的 TMPDIR 都是 `/tmp`，由各服務的 PrivateTmp 隔開。v3 曾試過資料碟 `/mnt/data/ght/<代號>` symlink，但 P1 真工作 run `44238031012` 的 `root-cleanup.test.py` 有兩項路徑比對失敗：產生的 unit 使用 realpath 展開，預期值卻是 alias 字串。兩個硬連結／socket 探針成功並沒有證明完整 CI 相容，所以已回退，CLI 不提供重新啟用 v3 的選項。`service_text(..., before_data_tmp=False)` 只供辨識舊 v3 完整 bytes，不能作為安裝入口。
 
-短目錄 ownership／建立意向留在 root 保護的 `_control/short-tmp/`。工具先記意向再建立，重試不清內容；未知既有 namespace／實例目錄、任意 symlink、owner／mode 或裝置漂移都拒絕，不接管；唯一例外是有 root 意向紀錄、root 擁有且 readlink 目標與實例實體目錄完全相符的固定 alias。若建立中斷，保留原件與意向交外層核對；只會自動接續已有意向、空的 root 0700 實例目錄之 chown。`remove` 保留短目錄供核對；確認遠端消失後 `purge` 才清對應短目錄與意向。`destroy` 要求全部已 purge、namespace 空且只剩已知 owner 紀錄，有未知資料就停，不刪其他目錄。資料碟掛載仍必須通過 host gate。
+外層已保留六個舊 alias（p1、p2、op、rs、p4、p3）、實體 `_tmp-ops22` 與 root 保護的 `_control/short-tmp/` 意向，現役 job 不使用它們。安裝、config、upgrade 不建立或恢復 alias；`inspect` 的 `legacy_job_tmp` 明示 `active=false`。既有清理只掃已驗 ownership 的歷史暫存子項；remove 保留它，purge／destroy 仍能在遠端確認消失後安全收掉。有未知路徑、symlink 或權限漂移就停，保留原件。外層可另選下方「清理停用 v3 遺留物」，本票不執行刪除。
 
 ## OPS-22 外層固定操作
 
@@ -93,7 +86,7 @@ set -o pipefail
 python3 -B ci-runner/idle.py | sudo -n python3 -I ci-runner/manage.py upgrade --apply
 ```
 
-`upgrade` 要求 60 秒內 API 快照中的 busy=false、ID／名稱符合初次註冊狀態，且 labels 只有 self-hosted／linux／x64，表示仍保持停止接單；全部六實例及 config unit 已停止且 cgroup 空。只接受完整 OPS-21、OPS-22 v1（12G／私有 /tmp）、v2（加 CPU 範圍與 P1 workers）或 v3（資料碟短 TMPDIR）服務內容；P1 v2／v3 只識別已知的 2／3-worker 版本，未知欄位或值拒絕。slice 仍為 v2。也核對實際 FragmentPath／DropInPaths，包含 template、前綴與 runtime 的有效 drop-in。所有 unit 前提通過後，先建立／驗證每個已安裝實例的短目錄，再改 unit。原件存 `_control/ops22-unit-backup/<來源完整內容的 SHA-256>/<unit>`，第一次平面備份保持原樣。它重建空 slice、不啟動 runner，也不建立工具外的 drop-in；ghrunner 無 sudo、ProtectHome、NoNewPrivileges、唯讀系統均保留。
+`upgrade` 要求 60 秒內 API 快照中的 busy=false、ID／名稱符合初次註冊狀態，且 labels 只有 self-hosted／linux／x64，表示仍保持停止接單；全部六實例及 config unit 已停止且 cgroup 空。只接受完整 OPS-21、OPS-22 v1（12G／私有 /tmp）、v2（加 CPU 範圍與 P1 workers）或 v3（資料碟短 TMPDIR）服務內容；P1 v2／v3 只識別已知的 2／3-worker 版本，未知欄位或值拒絕。slice 仍為 v2。也核對實際 FragmentPath／DropInPaths，包含 template、前綴與 runtime 的有效 drop-in。所有 unit 前提通過後才改 unit；目標一律為 v2 私有 `/tmp`，v3 只作舊輸入辨識，不建立 alias。原件存 `_control/ops22-unit-backup/<來源完整內容的 SHA-256>/<unit>`，第一次平面備份保持原樣。全部 unit 已是目前 v2 完整 bytes 時，回報 `already at revision OPS-22-v2`，不寫備份、不改檔、不重建 slice；有實際變更時才重建空 slice。兩種情況都不啟動 runner，也不建立工具外的 drop-in；ghrunner 無 sudo、ProtectHome、NoNewPrivileges、唯讀系統均保留。
 
 升級後先保持停止接單及停止服務，直接跑以下五實例清理；此時沿用 upgrade-labels.json，不再次 pause 或拍攝已清空的原清單。清理政策見下節。預設兩碟都足夠會 skipped，若本票要真清理，外層先依 live 資料碟數字選較高的 --min-free-gib，兩條清理命令用相同值並留理由。
 
@@ -141,7 +134,7 @@ systemctl show jcv-code-dev-ci@portfolio-dashboard.service jcv-code-dev-ci@portf
 systemctl cat jcv-code-dev-ci@portfolio-dashboard.service
 ```
 
-預期 `MemoryMax=12884901888`、`CPUQuotaPerSecUSec=4s`、`AllowedCPUs=8-11`、`EffectiveCPUs=8-11`；P1 的 TMPDIR 分別為 `/mnt/data/ght/p1`、`/mnt/data/ght/p2`，兩服務 `VITEST_MAX_WORKERS=2`、`PrivateTmp=yes`、`User=ghrunner`、共同 slice，且臨時 drop-in 已不存在。第二實例安裝完成會自動啟動。若安裝中斷就保留失敗原件，依既有解除／重裝流程，不覆寫第一個實例。
+預期 `MemoryMax=12884901888`、`CPUQuotaPerSecUSec=4s`、`AllowedCPUs=8-11`、`EffectiveCPUs=8-11`；P1 兩服務的 TMPDIR 都為 `/tmp`，兩服務 `VITEST_MAX_WORKERS=2`、`PrivateTmp=yes`、`User=ghrunner`、共同 slice，且臨時 drop-in 已不存在。第二實例安裝完成會自動啟動。若安裝中斷就保留失敗原件，依既有解除／重裝流程，不覆寫第一個實例。
 
 ### 已有六實例時重套 CPU 與 P1 worker 設定
 
@@ -177,80 +170,72 @@ sudo -n python3 -I ci-runner/manage.py inspect --apply > .tmp/ops22-proof/native
 
 **worker 數調整：** Assistant 轉述 hosted 四核 Vitest 約 51 分鐘、P1 步驟預算 90 分鐘；兩個 worker 估 60–80 分鐘，這是估計，尚未由本次重跑證明。若實測接近 90 分鐘，由外層與 P1 核對後，把 `manage.py` 頂部唯一的 `VITEST_MAX_WORKERS = 2` 改成 `3`；P1 的自架 workflow 目前也明設 2，會覆蓋服務繼承值，因此 P1 任務須同步調整並讀回新 job 的實際值，本工具不代改 P1。接著執行三組單元測試及 `scripts/check.py`、提交並重新審查，再以新 state 路徑重走本節 drain→stop→upgrade→讀回→restore→start；不要手補環境 drop-in，也不改 CPU quota 或測試時限。工具識別既有 2／3-worker 完整 bytes，改這個常數即可重套。改成 3 時兩個重 job 合計最多六個 worker，仍共用四核，必須重驗逾時與資源。若要回復前值，同樣修改常數、驗證及排空重套；原生回退效果不能由本機測試代替。
 
-### 已有六實例時重套資料碟短 TMPDIR
+### 現役 v2、停用 v3 與後續 v4
 
-Linux 的硬連結要求同一個掛載範圍，只有 st_dev 相等仍不夠；systemd 會為獨立 ReadWritePaths 建立 bind mount。來源為本機 link(2) EXDEV 說明與 [systemd v255 namespace.c](https://github.com/systemd/systemd/blob/v255/src/core/namespace.c#L1537)。因此使用 root 保護的短 alias 指向自身原有可寫 root 內的目錄，service 不增加另一個 ReadWritePaths。硬連結 probe 刻意像 P1 一樣 realpath 暫存；Unix socket 使用短 TMPDIR 字串。若程式自行把 socket 的路徑 realpath，字串仍可能變長，所以實際 socket probe 與 P1 完整重跑都必須通過。
+P1 head `e9b8405ad80367ba3255509da80385b2fbebeb10` 的 [verify-local 完整成功](https://github.com/qw2811569/portfolio-dashboard/actions/runs/44164695982/job/134327893524)，同 run 另兩個 job 也成功。這是 v2 私有 `/tmp`、CPU8-11、12G、兩 P1 各2 workers 的原生收據；P1 已在 repo 端修復跨碟硬連結測試。
 
-CPU／2-worker 重跑 run `44097043307` 的 Vitest 已無逾時，63 分鐘在 90 分鐘預算內；但 1 file failed／1030 passed／3 skipped，唯一失敗是 `release-cwd-app-compat.test.mjs` 從資料碟 node_modules 硬連結到根碟 `/tmp/portfolio-vitest` 時 `EXDEV`。這是 Assistant t1h0 當時的原生失敗回報。R6 改用同資料碟短路徑 alias，CPU／workers／12G 均不變；原 `/tmp` 選擇的失敗收據保留。以下全部交外層，須對應提交的完整 checks 與審查通過後才執行，先重驗前述 label 路由前提。
+v3 的真硬連結與 71-byte socket probe 曾通過，但後續 [main push run44238031012](https://github.com/qw2811569/portfolio-dashboard/actions/runs/44238031012/job/134578879102) 在 static 的 `root-cleanup.test.py` 有2項 FAIL，未進入 Vitest。實際路徑是 `/mnt/data/gh-runner/portfolio-dashboard/_tmp-ops22/...`，測試預期 `/mnt/data/ght/p1/...`，兩者因 symlink／realpath 不同。外層已排空停止、從 root 備份還原 v2、讀回 `/tmp`／隔離／CPU與記憶體、恢復 labels 並啟動六服務；不刪 alias。這次失敗、403筆回退前 v3 取樣與回退 log 都保留在本票 proof，不能把 v2 綠燈當成 v3 成功。
 
-2026-11-18 原生進度：P1 修正跨碟測試後，head `e9b8405ad80367ba3255509da80385b2fbebeb10` 的 [verify-local 完整成功](https://github.com/qw2811569/portfolio-dashboard/actions/runs/44164695982/job/134327893524)，同 run 其餘兩個 job 也成功；這是在 v2 私有 `/tmp` 下的結果。外層再依本節重套 v3，兩個 P1 的真硬連結與 71-byte Unix socket probe 均成功、六服務 active、隔離檢查 DENIED；這些探針不代替 v3 完整 CI，工作與採樣結果另記本票 proof。
+工具預設現在與這份現役 v2 相同。在前述 drain／stop 維護流程內執行 upgrade，若 unit 已相同會回 `already at revision OPS-22-v2`，不改 unit bytes／mtime、不寫新備份、不建立短目錄，也不重建 slice。未知 unit／drop-in、busy 或未停止仍拒絕；「已是新版」不跳過隔離前提。曾裝 v3 的 unit 只接受已知完整 bytes，再升回 v2。
 
-```bash
-cd /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-22-ci-p1-tmpdir
-set -euo pipefail
-set +x
-df -B1 / /mnt/data > .tmp/ops22-proof/native/tmp-disk-before-stop.txt
-python3 -B ci-runner/drain.py pause --state .tmp/ops22-proof/native/tmp-labels.json
-python3 -B ci-runner/drain.py pause --state .tmp/ops22-proof/native/tmp-labels.json --apply
-python3 -B ci-runner/drain.py wait --state .tmp/ops22-proof/native/tmp-labels.json --timeout 7200
-sudo -n systemctl stop jcv-code-dev-ci@portfolio-dashboard.service jcv-code-dev-ci@portfolio-dashboard-2.service jcv-code-dev-ci@jcv-ops.service jcv-code-dev-ci@jcv-self-media.service jcv-code-dev-ci@jcv-courses.service jcv-code-dev-ci@jcv-podcast.service
-systemctl show jcv-code-dev-ci@portfolio-dashboard.service jcv-code-dev-ci@portfolio-dashboard-2.service jcv-code-dev-ci@jcv-ops.service jcv-code-dev-ci@jcv-self-media.service jcv-code-dev-ci@jcv-courses.service jcv-code-dev-ci@jcv-podcast.service -p ActiveState -p ControlGroup
-python3 -B ci-runner/idle.py | sudo -n python3 -I ci-runner/manage.py upgrade --apply
-systemctl show jcv-code-dev-ci@portfolio-dashboard.service jcv-code-dev-ci@portfolio-dashboard-2.service -p Environment -p ReadWritePaths -p PrivateTmp -p User -p Slice -p DropInPaths
-systemctl show jcv-code-dev-ci.slice -p MemoryMax -p CPUQuotaPerSecUSec -p AllowedCPUs -p EffectiveCPUs
-stat -c '%u:%g %a %n' /mnt/data/ght
-ls -ld /mnt/data/ght/{p1,p2,op,rs,p4,p3}
-sudo -n stat -L -c '%u:%g %a %d %n' /mnt/data/ght/{p1,p2,op,rs,p4,p3}
-sudo -n stat -L -c '%u:%g %a %d %n' /mnt/data/gh-runner/{portfolio-dashboard,portfolio-dashboard-2,jcv-ops,jcv-self-media,jcv-courses,jcv-podcast}/_work
-df -B1 / /mnt/data > .tmp/ops22-proof/native/tmp-disk-after-stop.txt
-```
+v4 非 symlink 資料碟短路徑留作後續建議：可評估把 runner root 本身放短路徑，再把 TMPDIR 放在它內部，讓 `_work` 與 TMPDIR 同一個可寫掛載範圍。這需要新的搬移、註冊生命週期與原生相容驗證，本票未實作。只有同 `st_dev` 不保證硬連結跨 bind mount 成功；不能直接多加一個 ReadWritePaths 就宣稱可用，也不能放寬整顆資料碟。
 
-`stat -L` 會沿 alias 走進 ghrunner 的 0700 runner root，所以兩行權限／裝置讀回由外層使用 `sudo -n`；一般使用者會 Permission denied，應保留目錄權限。
+### 可選：清理停用 v3 遺留物（本票不執行）
 
-先核六服務已停止、upgrade PASS；六短路徑的實體目錄均 ghrunner 0700、父目錄 root 0755、各 alias root 擁有且精確指向自身 runner root 的 `_tmp-ops22`，裝置號與相應 `_work` 相同。P1 環境必須對應自己的短路徑，ReadWritePaths 仍只有自身 runner root，PrivateTmp=yes、DropInPaths 空、CPU8-11／400%／12G／兩 P1 各2 workers 均保持。再以真 ghrunner、共同 slice 與服務同樣的可寫範圍，對兩個 P1 各驗一次硬連結與三層 Unix socket；probe 只用唯一的暫存樹，結束自動移除：
+可以全部保留，現役 v2 不需要它們。若外層日後選擇清理，先沿本票流程建立新的 drain state、等全部 idle、停止六服務及 config；用以下函式先 dry-run，再明示 `--delete`。它驗 root ownership／固定目標／v2 unit／fresh drained API，且**全部實體目錄都空**才解除 alias、移除空實體目錄與各實例意向；非空、未知內容或任一驗證失敗均不刪。需要先清舊 job 內容時走既有安全清理，不能用 `rm -rf` 取代。函式只留空的 `/mnt/data/ght` 與 catalog owner 作為識別，最後完整 destroy 才移除這兩個空容器。
 
 ```bash
-for instance in portfolio-dashboard portfolio-dashboard-2; do
-  if [ "$instance" = portfolio-dashboard ]; then code=p1; else code=p2; fi
-  sudo -n systemd-run --wait --pipe --collect --unit="jcv-code-dev-ci-tmp-probe-$instance" --property=Slice=jcv-code-dev-ci.slice --property=User=ghrunner --property=Group=ghrunner --property=NoNewPrivileges=yes --property=ProtectHome=yes --property=ProtectSystem=strict --property=PrivateTmp=yes --property=ProtectControlGroups=yes --property=CapabilityBoundingSet= "--property=ReadWritePaths=/mnt/data/gh-runner/$instance" "--setenv=TMPDIR=/mnt/data/ght/$code" /usr/bin/python3 -I -c '
-import json,os,socket,sys,tempfile
+ops22_retire_v3_tmp() {
+  python3 -B ci-runner/idle.py | sudo -n python3 -I -c '
+import importlib.util,json,sys
 from pathlib import Path
-t=Path(os.environ["TMPDIR"]); w=Path(sys.argv[1])
-assert os.getuid()!=0 and t.stat().st_uid==os.getuid()
-assert t.is_symlink() and t.lstat().st_uid==0 and t.readlink()==w.parent/"_tmp-ops22"
-assert t.stat().st_mode & 0o7777 == 0o700 and len(os.fsencode(t))<=20
-assert t.stat().st_dev==w.stat().st_dev
-with tempfile.TemporaryDirectory(prefix=".ops22-",dir=w) as left,tempfile.TemporaryDirectory(prefix="s-",dir=t) as right:
-    src=Path(left)/"package-lock.fixture"; src.write_text("fixture")
-    dst=Path(right).resolve()/"hardlink"; os.link(src,dst)
-    assert src.stat().st_ino==dst.stat().st_ino
-    sock=Path(right)/("a"*20)/("b"*20)/"s"; sock.parent.mkdir(parents=True)
-    assert len(os.fsencode(sock))<108
-    with socket.socket(socket.AF_UNIX) as probe: probe.bind(str(sock))
-    print(json.dumps({"uid":os.getuid(),"TMPDIR":str(t),"target":str(t.resolve()),"pathBytes":len(os.fsencode(t)),"tmpDevice":t.stat().st_dev,"workDevice":w.stat().st_dev,"hardlinkSameInode":True,"socketPathBytes":len(os.fsencode(sock)),"unixSocketBind":True,"availableCpus":len(os.sched_getaffinity(0))}))
-' "/mnt/data/gh-runner/$instance/_work" | tee ".tmp/ops22-proof/native/tmp-probe-$instance.txt"
-done
+spec=importlib.util.spec_from_file_location("ops22_manage",Path.cwd()/"ci-runner/manage.py")
+m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
+m.host_gate();m.quiescent()
+m.need(sys.argv[1:] in ([],["--delete"]),"unknown argument")
+for i in m.INSTANCES:
+    m.managed_unit(m.UNITS/m.unit(i),m.service_text(i))
+m.managed_unit(m.UNITS/m.SLICE,m.slice_text())
+catalog=m.CONTROL/"short-tmp"
+if not catalog.exists() and not m.TMP_BASE.exists():
+    print("no legacy v3 namespace; nothing to delete");sys.exit(0)
+m.root_directory(catalog,0o700);m.root_directory(m.TMP_BASE,0o755)
+m.need({p.name for p in catalog.iterdir()} <= {"owner",*m.INSTANCES},"unknown catalog entry")
+m.need({p.name for p in m.TMP_BASE.iterdir()} <= set(m.TMP_CODES.values()),"unknown namespace entry")
+items=[]
+for i in m.INSTANCES:
+    alias=m.managed_job_tmp(i,missing_ok=True)
+    if alias is not None:
+        target=m.job_tmp_target(i)
+        m.need(not target.exists() or not any(target.iterdir()),"legacy tmp not empty; keep all")
+        items.append((i,alias,target))
+print(json.dumps({"delete":bool(sys.argv[1:]),"emptyLegacyInstances":[i for i,_,_ in items]}))
+if sys.argv[1:]:
+    for i,alias,target in items:
+        alias.unlink(missing_ok=True)
+        if target.exists():target.rmdir()
+        (catalog/i).unlink()
+    print("retired empty legacy aliases; namespace and owner retained")
+' "$@"
+}
+ops22_retire_v3_tmp
 ```
 
-兩次 probe 都成功且根碟／資料碟各至少 15／20 GiB，才恢復；任一失敗保持停止接單。若空間不足先走閒置清理，不直接 start。新 state 不覆寫前一輪 cpu-labels 或 upgrade-labels。單元測試中的真 Unix socket bind 若被沙箱 EPERM 擋住，仍須外層完整 suite 與這兩次真 probe，不能用 skipped 換綠燈。
+只在 dry-run 成功、清單符合預期後，於同一個 shell 明示：
 
 ```bash
-python3 -B ci-runner/drain.py restore --state .tmp/ops22-proof/native/tmp-labels.json
-python3 -B ci-runner/drain.py restore --state .tmp/ops22-proof/native/tmp-labels.json --apply
-python3 -B ci-runner/idle.py > .tmp/ops22-proof/native/tmp-labels-restored.json
-sudo -n systemctl start jcv-code-dev-ci@portfolio-dashboard.service jcv-code-dev-ci@portfolio-dashboard-2.service jcv-code-dev-ci@jcv-ops.service jcv-code-dev-ci@jcv-self-media.service jcv-code-dev-ci@jcv-courses.service jcv-code-dev-ci@jcv-podcast.service
-sudo -n python3 -I ci-runner/manage.py inspect --apply > .tmp/ops22-proof/native/tmp-inspect.txt
+ops22_retire_v3_tmp --delete
 ```
 
-外層先開 `sample --seconds 3600` 存 `tmp-load.jsonl`，未結束時依序續 `tmp-load-2.jsonl`，再由 P1 重跑新 exact SHA。採樣需涵蓋 verify-local 完成；前兩次失敗與 load／cpu-load 保留，不跨重建合併計數。回退至 v2 的 /tmp 會帶回跨裝置硬連結失敗，不能當成成功回退；若必須還原，維持停止接單並交外層核定。短目錄未卸載前不手刪意向紀錄。
+沒有改動 service、runner ID、註冊憑證或快取。任一命令失敗仍保持停止接單；完成後先核兩碟15／20GiB安全值，再沿當次新 state 恢復 labels、啟動六服務與 inspect，不能重用本票歷史 state。
 
 ### 閒置後清理
 
-本票提供手動固定命令，沒有啟用 timer。後續每次維護先重驗上述路由前提，再 pause／wait；全部排空後才停止**已安裝的全部六服務**，再讀新的 idle 快照送進清理。這樣 listener 不會在查 busy 與 stop 之間接新 job。清理不會替操作者停止忙碌服務，也不刪共用 `/tmp`；停止服務時 systemd 只清私有 `/tmp`，資料碟 TMPDIR 仍保留。停服務前後的根碟數字要各留一次，才能量出這部分。
+本票提供手動固定命令，沒有啟用 timer。後續每次維護先重驗上述路由前提，再 pause／wait；全部排空後才停止**已安裝的全部六服務**，再讀新的 idle 快照送進清理。這樣 listener 不會在查 busy 與 stop 之間接新 job。清理不會替操作者停止忙碌服務，也不刪共用 `/tmp`；停止服務時 systemd 清私有 `/tmp`，歷史 v3 資料碟暫存仍保留。停服務前後的根碟數字要各留一次，才能量出這部分。
 
 - 預設資料碟可用低於 20 GiB **或**根碟低於 15 GiB 才掃描。兩者都足夠就明報 skipped，不假裝已刪除。`--min-free-gib` 可按外層當次預算調高資料碟門檻（20..100 GiB），不能降到安全值以下；根碟門檻固定 15 GiB。
 - 立即可清的範圍只有 `_work/_temp/*` 與該 repo 的 `_work/<repo>`，包含已結束 job 的 checkout、node_modules 和 build。下一次 job 重新 checkout／安裝；不清整個 `_work`，不清未知工作目錄。
-- R6 另清該實例已管理短 TMPDIR 的子項目，視為已結束 job 的暫存，無須等待 cache 的 14 天期限；保留 0700 根目錄、其他實例與含保護名稱的項目。dry-run 沒有可寫範圍，真清理只加該短目錄，不放行整個 `/mnt/data/ght`。root 保護的清理入口改用 `_cleanup-ops22-v3.py`，不覆寫已裝的舊 helper，舊 helper 留到 destroy。
+- 若留有已驗 ownership 的歷史 v3 短 TMPDIR，只清它的已結束 job 子項目，無須等待 cache 的 14 天期限；保留 0700 根目錄、其他實例與含保護名稱的項目。dry-run 沒有可寫範圍，真清理只加該短目錄，不放行整個 `/mnt/data/ght`。root 保護的清理入口沿用已裝的 `_cleanup-ops22-v3.py` 固定檔名，這不表示啟用 v3 TMPDIR；不覆寫舊 helper，歷史 helper 留到 destroy。
 - `_work/_tool/<tool>/<version>`、`_work/_actions/<owner>/<repo>` 及 HOME 下 `.npm`、`.cache/pip`、`.cache/ms-playwright`，只有整個候選樹的所有項目距最後存取／修改／metadata 變更都超過 14 天才可清。`--days` 只接受 7..365。這很保守：某檔案最近用過，就保留整組；不靠建立時間猜「未使用」。noatime／nodiratime 或無可靠 atime 設定時保留全部 cache。O_NOATIME 讀目錄避免 dry-run 自己延後期限；不讀檔案內容。
 - 實際刪除程式用 `User=ghrunner`、共同 slice、Nice、唯讀系統及固定可寫範圍。HOME cache 根是掛載點，所以保留根目錄，只刪到期內容，回報 delete-contents。候選根目錄／parent symlink、跨磁碟或不可讀項目保留；checkout 內的 symlink 只解除連結，不追到目標。任何樹含 `.credentials*`、`.runner` 或 `_control` 就保留整棵。實例根目錄、憑證、註冊備份、控制區與根保護工具都不在清理範圍。
 
@@ -471,7 +456,7 @@ python3 -B ci-runner/drain.py restore --state .tmp/ops22-proof/native/cleanup-la
 python3 -B ci-runner/idle.py
 ```
 
-OPS-21 臨時設定的歷史：外層因 Unix socket 路徑超長，另裝 root 0644 的 `/etc/systemd/system/jcv-code-dev-ci@portfolio-dashboard.service.d/ops21-tmpdir.conf`，設定 `Environment=TMPDIR=/tmp`。OPS-22 v1 曾正式採用 /tmp，之後因 P1 硬連結跨裝置失敗而於 v3 改成資料碟短目錄；既有 drop-in 的核對與移除仍走前面的固定升級入口，不長期保留工具外設定。
+OPS-21 臨時設定的歷史：外層因 Unix socket 路徑超長，另裝 root 0644 的 `/etc/systemd/system/jcv-code-dev-ci@portfolio-dashboard.service.d/ops21-tmpdir.conf`，設定 `Environment=TMPDIR=/tmp`。OPS-22 v1／v2 採用 /tmp，v3 曾因跨裝置問題試資料碟 symlink；P1 修了跨碟測試後，v3 又因 realpath 比對失敗而回到已知可用 v2；既有 drop-in 的核對與移除仍走前面的固定升級入口，不長期保留工具外設定。
 
 ```bash
 python3 -B ci-runner/manage.py remove jcv-ops
