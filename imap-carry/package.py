@@ -20,7 +20,7 @@ def archive(raw):
     files, links, seen = {}, {}, set()
     with tarfile.open(fileobj=io.BytesIO(raw), mode='r:') as tar:
         members = tar.getmembers()
-        require(len(members) == 1409 and sum(m.size for m in members) < 256 * 1024**2, 'tar_limits')
+        require(len(members) == NEW_FILES + 3 and sum(m.size for m in members) < 256 * 1024**2, 'tar_limits')
         for member in members:
             require(safe_name(member.name) and member.name not in seen, 'tar_path')
             seen.add(member.name)
@@ -34,7 +34,7 @@ def archive(raw):
     manifest = json.loads(files['bundle-manifest.json'])
     rows = manifest['files']
     require(manifest['schema'] == 'imap.deployment-bundle/v1'
-            and manifest['sourceCommit'] == SOURCE_COMMIT and len(rows) == 1406, 'manifest_identity')
+            and manifest['sourceCommit'] == SOURCE_COMMIT and len(rows) == NEW_FILES, 'manifest_identity')
     names = set()
     for row in rows:
         name = row['path']
@@ -101,5 +101,5 @@ def materialize(raw, destination, *, owner=0):
         if path.is_dir() and not path.is_symlink():
             path.chmod(0o755)
     destination.chmod(0o755)
-    tree(destination, MANIFEST, 1406, owner=owner)
+    tree(destination, MANIFEST, NEW_FILES, owner=owner)
     return manifest

@@ -99,6 +99,12 @@ files: [imap-monitor/**, docs/ops17-monitor.md, scripts/check.py]
 - [ ] recipe proof、手機桌面預覽與 Herdr ready {#imap-monitor-proof}
 
 ## OPS-23 decisions
+- 2026-11-18 OPS-25：本人已核准部署 JC-84 主線包 c6095094（source 33a720c），取代舊 4fab4336。沿用 imap-carry 流程，新增封閉的 OPS-25 profile；只改 imap-carry/**、本計畫、docs/deploy/ops25-jc84.md 與必要檢查入口。U1 核 1415 檔、9 新增／9 修改／0 刪除、27 個原生拒收路徑及真 helper 離線正負件；U2 新 restore point、stage／activate／verify／rollback-check，回退 22c2821 且保留政策 fdcff679；U3 下一次自然 18:30 full 與日報唯讀讀回、持久 handoff、proof／review／ready。所有正式操作、shared-context check 與 host checks 由 Assistant 外層代跑；worker 不 SSH、不 sudo、不手動觸發任何 producer。正式寫入仍只在 :14–:26／:44–:56 並避開 publisher、timer、writer；控制或 SHA 漂移即停，失敗證據保留，不以部署等同恢復。
+- [~] 核對 JC-84 封包並備妥接收與回退入口 {#ops25-receive}
+  by: codex
+  tech: 候選 tar／manifest與差集已核；新 profile／27條 SHA 例外／保留政策回退／跨夜自然讀回／持久交接入口已備。7項本票、24項control、7項transport通過；沙箱完整checks在Node子程序失敗，宿主同入口exit0／jcv-ops checks PASS。固定初次inspect已凍結並交外層，尚缺本輪native helper／approved清單收據，APPROVED_BEFORE=None故正式變更拒收；未部署、不ready，審查輪次尚未使用。
+- [ ] 由外層部署並保全新還原點 {#ops25-deploy}
+- [ ] 核自然地圖與日報結果並交付證據 {#ops25-proof}
 - 2026-11-18 OPS-23 唯讀補讀：18:30 full仍STOP G-CAL-01／S3，16:10與16:40為G-DATA-05，網站仍10/30；全部場次與原早版STOP已保留Proof。Assistant/P4要求本票新增固定probe，只讀三個指定attempt的finish／可選failure、16:10官方收盤CAS之21個關鍵股原值、18:30官方來源市場狀態與目前input-manifest evaluationDate；不取鎖、不執行Node／publisher、不連外抓資料、不落正式檔、不輸出研究全文。依時間窗關聯的索引明標推定，未保存的message/cause/marketStatus照實缺席，不拿最新raw冒充原場次。所有checks與正式probe由Assistant外層代跑；新commit最終ready仍需新增審查，先不ready，等待P4判讀是否另票修正。
 - 2026-11-18 OPS-23 政策差異：stage／activate／verify 已成功，bindings符合、rollback-ready。組裝 `20261118T052410Z-11dc8bf2` 原工具 exitCode0/PASS，但本票三股全carry預期攔下；P4與Assistant確認6781／2327已有2026Q3、只2883沿用2026Q2至12/3是原核准子集，可以安裝，不再問本人。只補綁定此 assemblyId／policy SHA／receipt SHA 的明確確認旗標，保留原政策與operator receipt，不重assemble；REJECTED、非零、其他profile及來源過期仍拒收。新commit需外層checks與Assistant新增一輪最終審查，worker不SSH、不跑checks。
 - 2026-11-18 OPS-23 stage 停點：12:44 inspect／backup 成功，point `ops23-20261118T124450+0800-55302c7d`；12:45 stage 因 `candidate_gate_paths` 停止，runtimeChanged=false，未切 release。U2 修正僅限精確 ledger/recompute-2027.mjs 路徑及固定 SHA、寫入前真 helper scope 驗證、保留首敗 stage-intent 的同點續作，以及新工具讀取舊已驗 backup 收據的明確相容門。外層匯出 control-15 原件後才確認完整拒收清單；checks 全交 Assistant。依 Assistant 最新續令目標改 18:30 前；P4 操作卡沒有 15:00 截止，新工具仍保留原安全窗口與 publisher／timer／writer／鎖門，另經外層 checks 及新增 xhigh review 才續 stage。不重 backup、不刪首敗證據、不放寬 package SHA 或目錄 scope。

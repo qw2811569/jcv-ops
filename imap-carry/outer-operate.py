@@ -14,6 +14,7 @@ import uuid
 
 HERE = Path(__file__).resolve().parent
 SOURCES = ['common.py', 'baseline.py', 'package.py', 'preflight.py', 'control.py', 'readback.py', 'probe.py', 'outer-operate.py']
+JC84_SOURCES = SOURCES + ['jc84.py']
 TAR = Path('/home/chenkuichen/.local/share/jcv-imap-candidates-20261116/final-22c2821/mainline-ledger/code.tar')
 TAR_SHA = '51b3d69ea3cf3517dde73c3c26a002d0d7cd2419f59831da8f05b3aadea486f2'
 CALENDAR = HERE.parent / 'docs/calendars/gov-office-days-2026-11-14_2026-12-03.json'
@@ -36,8 +37,9 @@ def sources(path, expected):
         raise RuntimeError('control_manifest_sha')
     manifest = json.loads(raw)
     rows = manifest['files']
-    if (manifest.get('schema') != 'imap.ops23-control/v1' or len(rows) != len(SOURCES)
-            or {row['path'] for row in rows} != set(SOURCES)):
+    wanted = {'imap.ops23-control/v1': SOURCES, 'imap.ops25-control/v1': JC84_SOURCES}.get(manifest.get('schema'))
+    if (wanted is None or len(rows) != len(wanted)
+            or {row['path'] for row in rows} != set(wanted)):
         raise RuntimeError('control_manifest_paths')
     result = {}
     for row in rows:
@@ -72,18 +74,30 @@ def perform(args, directory, dispatch):
     if os.uname().nodename.split('.')[0] != 'jcv-code-dev':
         raise RuntimeError('development_host_required')
     source = sources(args.control_manifest, args.expected_control_sha)
+    jc84 = 'jc84.py' in source
+    task = 'ops25' if jc84 else 'ops23'
+    if jc84 and args.action in {'assemble', 'install', 'probe'}:
+        raise RuntimeError('action_outside_ops25_scope')
     restore_point = getattr(args, 'restore_point', None)
-    if args.action not in {'backup', 'inspect'} and not re.fullmatch(r'/opt/jcv-imap/backups/ops23-[A-Za-z0-9+_-]+', restore_point or ''):
+    if args.action not in {'backup', 'inspect'} and not re.fullmatch('/opt/jcv-imap/backups/' + task + r'-[A-Za-z0-9+_-]+', restore_point or ''):
         raise RuntimeError('restore_point_required')
     if args.action == 'install' and (not re.fullmatch('[a-f0-9]{64}', getattr(args, 'approved_policy_sha', None) or '')
                                      or not re.fullmatch('[a-f0-9]{12}', getattr(args, 'assembly_id', None) or '')):
         raise RuntimeError('reviewed_policy_sha_and_assembly_id_required')
     if getattr(args, 'approve_new_quarter_rows', False) and args.action != 'install':
         raise RuntimeError('approval_flag_only_for_install')
-    module = {'inspect': 'preflight.py', 'readback': 'readback.py', 'probe': 'probe.py'}.get(args.action, 'control.py')
+    if args.action == 'ledger-readback' and not jc84:
+        raise RuntimeError('ledger_readback_requires_ops25')
+    module = {'inspect': 'preflight.py', 'readback': 'readback.py', 'ledger-readback': 'readback.py', 'probe': 'probe.py'}.get(args.action, 'control.py')
     names = ['common.py'] + ([] if args.action in {'inspect', 'probe'} else ['baseline.py', 'package.py']) + [module]
     native = b'\n'.join(source[name] for name in names)
     native_args = ['ops23-native', *([] if args.action in {'inspect', 'readback', 'probe'} else [args.action])]
+    if jc84:
+        # Suppress library CLI guards; the closed profile dispatches explicitly last.
+        names = ['common.py', 'baseline.py', 'package.py', module, 'jc84.py']
+        native = b"__name__='ops25_native'\n" + b'\n'.join(source[name] for name in names)
+        native += b'\nraise SystemExit(jc84_cli())\n'
+        native_args = ['ops25-native', args.action]
     for key in ['restore_point', 'approved_policy_sha', 'assembly_id']:
         value = getattr(args, key, None)
         if value:
@@ -97,8 +111,10 @@ def perform(args, directory, dispatch):
     calendar = CALENDAR.read_bytes()
     if sha(calendar) != CALENDAR_SHA:
         raise RuntimeError('calendar_drift')
-    payload = TAR.read_bytes() if args.action == 'stage' else b''
-    if args.action == 'stage' and sha(payload) != TAR_SHA:
+    tar = Path('/home/chenkuichen/.local/share/jcv-imap-candidates-20261116/jc84-33a720c/mainline-ledger/code.tar') if jc84 else TAR
+    tar_sha = 'c6095094c303c293b3cbd0862ac691198bba1b1aa6b257c6a9dbcc85dbff801f' if jc84 else TAR_SHA
+    payload = tar.read_bytes() if args.action == 'stage' else b''
+    if args.action == 'stage' and sha(payload) != tar_sha:
         raise RuntimeError('candidate_tar_drift')
     b64 = lambda raw: base64.b64encode(raw).decode()
     wrapper = ('import base64,sys\nsys.argv=' + repr(native_args) + '\nCALENDAR_BYTES=base64.b64decode(' +
@@ -157,7 +173,7 @@ def perform(args, directory, dispatch):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('action', choices=['inspect', 'backup', 'stage', 'activate', 'assemble', 'install',
-                                         'verify', 'rollback-check', 'rollback', 'readback', 'probe'])
+                                         'verify', 'rollback-check', 'rollback', 'readback', 'ledger-readback', 'probe'])
     parser.add_argument('--control-manifest', type=Path, required=True)
     parser.add_argument('--expected-control-sha', required=True)
     parser.add_argument('--dry-run', action='store_true')
@@ -167,7 +183,8 @@ def main():
     parser.add_argument('--approve-new-quarter-rows', action='store_true')
     parser.add_argument('--readback-phase', choices=['first', 'full'])
     args = parser.parse_args()
-    directory = HERE.parent / '.tmp/ops23-operation-receipts' / (
+    task = 'ops25' if json.loads(args.control_manifest.read_bytes()).get('schema') == 'imap.ops25-control/v1' else 'ops23'
+    directory = HERE.parent / ('.tmp/' + task + '-operation-receipts') / (
         datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + uuid.uuid4().hex[:8])
     directory.mkdir(parents=True, mode=0o700)
     dispatch = {'sent': False}

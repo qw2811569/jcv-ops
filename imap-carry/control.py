@@ -33,7 +33,7 @@ def window(now, action):
     if action == 'rollback':
         # Withdrawal has no deployment-date cutoff, but still uses safe starts.
         pass
-    elif not ('2026-11-18T09:14' <= now.isoformat() < '2026-11-18T18:20'):
+    elif not (DEPLOYMENT_FROM <= now.isoformat() < DEPLOYMENT_UNTIL):
         raise WindowWait('deployment_date_or_time')
     if not (14 <= now.minute <= 26 or 44 <= now.minute <= 56):
         raise WindowWait('start_window')
@@ -123,19 +123,37 @@ def absent_policy():
     require(not POLICY.exists() and not POLICY.is_symlink(), 'policy_already_exists')
 
 
+def deployment_policy():
+    if PRESERVED_POLICY_SHA is None:
+        absent_policy()
+        return None
+    info = facts(POLICY, content=True)
+    require(info.get('type') == 'file' and info.get('uid') == 998 and info.get('gid') == 998
+            and info.get('mode') == '0600' and info.get('sha256') == PRESERVED_POLICY_SHA,
+            'preserved_policy_drift')
+    value = json.loads(read(POLICY))
+    require(all(value.get(k) == v for k, v in BINDINGS.items()), 'preserved_policy_bindings')
+    return info
+
+
 def point_load(path):
     require(path is not None and path.parent == ROOT / 'backups'
-            and re.fullmatch(r'ops23-[A-Za-z0-9+_-]+', path.name), 'restore_point_path')
+            and re.fullmatch(TASK + r'-[A-Za-z0-9+_-]+', path.name), 'restore_point_path')
     meta = path.lstat()
     require(stat.S_ISDIR(meta.st_mode) and meta.st_uid == 0 and stat.S_IMODE(meta.st_mode) == 0o700, 'restore_point_owner_mode')
     value = json.loads(trusted(path / 'backup.json', '0600'))
-    require(value['schema'] == 'imap.ops23-backup/v1' and value['baseline'] == OLD
+    require(value['schema'] == 'imap.' + TASK + '-backup/v1' and value['baseline'] == OLD
             and value['candidate'] == NEW and value['point'] == str(path), 'restore_point_identity')
+    require(set(value['saved']) == set(BASELINE_CONTROLS), 'backup_control_set')
     for name, row in value['saved'].items():
         data = trusted(path / row['backup'], '0600')
         require(sha(data) == row['sha256'] and len(data) == row['bytes'], 'backup_control_sha')
     require(sha(trusted(path / 'previous-approved.tar', '0600')) == OLD, 'backup_tar_sha')
-    tree(path / 'program', OLD_MANIFEST, 1394)
+    tree(path / 'program', OLD_MANIFEST, OLD_FILES)
+    if PRESERVED_POLICY_SHA:
+        require(value['policyBefore'] == deployment_policy()
+                and sha(trusted(path / 'policy-before.json', '0600')) == PRESERVED_POLICY_SHA,
+                'backup_preserved_policy')
     return value
 
 
@@ -150,10 +168,10 @@ def save_file(path, raw, mode=0o600):
 
 def backup():
     global POINT
-    absent_policy()
+    policy_before = deployment_policy()
     assert_controls()
     require((ROOT / 'current').resolve() == ROOT / 'releases' / OLD, 'baseline_pointer')
-    tree(ROOT / 'releases' / OLD, OLD_MANIFEST, 1394)
+    tree(ROOT / 'releases' / OLD, OLD_MANIFEST, OLD_FILES)
     old_tar = trusted(ROOT / 'accepted' / OLD / 'bundle.tar', '0600')
     require(sha(old_tar) == OLD, 'baseline_accepted_tar')
     require(shutil.disk_usage(ROOT).free >= 2 * 1024**3, 'disk_reserve')
@@ -161,7 +179,7 @@ def backup():
     parent = ROOT / 'backups'
     info = parent.lstat()
     require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022, 'backup_parent')
-    POINT = parent / ('ops23-' + datetime.now(ZoneInfo('Asia/Taipei')).strftime('%Y%m%dT%H%M%S%z') + '-' + uuid.uuid4().hex[:8])
+    POINT = parent / (TASK + '-' + datetime.now(ZoneInfo('Asia/Taipei')).strftime('%Y%m%dT%H%M%S%z') + '-' + uuid.uuid4().hex[:8])
     mark()
     POINT.mkdir(mode=0o700)
     saved = {}
@@ -173,12 +191,16 @@ def backup():
     mark()
     shutil.copytree(ROOT / 'releases' / OLD, POINT / 'program', symlinks=True)
     save_file(POINT / 'previous-approved.tar', old_tar)
-    tree(POINT / 'program', OLD_MANIFEST, 1394)
+    tree(POINT / 'program', OLD_MANIFEST, OLD_FILES)
+    if PRESERVED_POLICY_SHA:
+        save_file(POINT / 'policy-before.json', read(POLICY))
     assert_controls()
     recheck()
     require(unchanged_data() == before, 'data_changed_during_backup')
-    result = {'schema': 'imap.ops23-backup/v1', 'status': 'RESTORE_POINT_SAVED_RUNTIME_UNCHANGED',
-              'point': str(POINT), 'baseline': OLD, 'candidate': NEW, 'policyAbsent': True,
+    require(deployment_policy() == policy_before, 'policy_changed_during_backup')
+    result = {'schema': 'imap.' + TASK + '-backup/v1', 'status': 'RESTORE_POINT_SAVED_RUNTIME_UNCHANGED',
+              'point': str(POINT), 'baseline': OLD, 'candidate': NEW, 'policyAbsent': policy_before is None,
+              'policyBefore': policy_before,
               'at': datetime.now(ZoneInfo('Asia/Taipei')).isoformat(), 'saved': saved,
               'units': GUARD_UNITS, 'data': before, 'mutationStarted': True, 'runtimeChanged': False}
     private_json(POINT / 'backup.json', result)
@@ -226,8 +248,9 @@ def stage_intent(point, saved, changes):
     previous = point / 'stage-intent.json'
     if previous.exists() or previous.is_symlink():
         raw = trusted(previous, '0600')
-        legacy = {str(path): sha(data) for path, data in desired(point, saved, extra_paths=EXTRA_PATHS[:3]).items()}
-        require(json.loads(raw) in [expected, legacy], 'stage_intent_drift')
+        legacy = ({str(path): sha(data) for path, data in desired(point, saved, extra_paths=EXTRA_PATHS[:3]).items()}
+                  if TASK == 'ops23' else None)
+        require(json.loads(raw) in ([expected, legacy] if TASK == 'ops23' else [expected]), 'stage_intent_drift')
     else:
         private_json(previous, expected)
         raw = trusted(previous, '0600')
@@ -264,10 +287,10 @@ def bindings(program):
 
 
 def stage(point, saved):
-    absent_policy()
+    policy_before = deployment_policy()
     assert_controls()
     require((ROOT / 'current').resolve() == ROOT / 'releases' / OLD, 'baseline_pointer')
-    tree(ROOT / 'releases' / OLD, OLD_MANIFEST, 1394)
+    tree(ROOT / 'releases' / OLD, OLD_MANIFEST, OLD_FILES)
     raw = sys.stdin.buffer.read(128 * 1024**2 + 1)
     files, links, manifest = archive(raw)
     before_rows = {r['path']: r['sha256'] for r in json.loads(read(point / 'program/bundle-manifest.json'))['files']}
@@ -302,6 +325,7 @@ def stage(point, saved):
     assert_controls(changed=changes)
     recheck()
     require(unchanged_data() == before and (ROOT / 'current').resolve() == ROOT / 'releases' / OLD, 'stage_changed_data_or_pointer')
+    require(deployment_policy() == policy_before, 'policy_changed_during_stage')
     value = {'status': 'STAGED_PINNED_NOT_ACTIVATED', 'at': datetime.now(ZoneInfo('Asia/Taipei')).isoformat(),
              'candidate': NEW, 'manifestSha256': MANIFEST, 'deltaSha256': DELTA_SHA,
              'rootGateAddedPaths': EXTRA_PATHS, 'controls': {str(p): sha(data) for p, data in changes.items()},
@@ -320,13 +344,13 @@ def switch(target):
 
 
 def activate(point, saved):
-    absent_policy()
+    policy_before = deployment_policy()
     staged = json.loads(trusted(point / 'staged.json', '0600'))
     require(staged['candidate'] == NEW, 'staged_identity')
     assert_controls(changed=desired(point, saved))
     require((ROOT / 'current').resolve() == ROOT / 'releases' / OLD, 'baseline_pointer')
-    tree(ROOT / 'releases' / OLD, OLD_MANIFEST, 1394)
-    tree(ROOT / 'releases' / NEW, MANIFEST, 1406)
+    tree(ROOT / 'releases' / OLD, OLD_MANIFEST, OLD_FILES)
+    tree(ROOT / 'releases' / NEW, MANIFEST, NEW_FILES)
     require(sha(trusted(ROOT / 'accepted' / NEW / 'bundle.tar', '0600')) == NEW, 'accepted_candidate_sha')
     before = unchanged_data()
     current = point / 'current'
@@ -340,7 +364,9 @@ def activate(point, saved):
     assert_controls(changed=desired(point, saved))
     recheck()
     require(unchanged_data() == before, 'activate_changed_data')
-    value = {'status': 'ACTIVATED_POLICY_NOT_INSTALLED', 'candidate': NEW, 'manifestSha256': MANIFEST,
+    require(deployment_policy() == policy_before, 'policy_changed_during_activate')
+    value = {'status': 'ACTIVATED_POLICY_PRESERVED' if PRESERVED_POLICY_SHA else 'ACTIVATED_POLICY_NOT_INSTALLED',
+             'candidate': NEW, 'manifestSha256': MANIFEST, 'policySha256': PRESERVED_POLICY_SHA,
              'at': datetime.now(ZoneInfo('Asia/Taipei')).isoformat(), 'bindings': actual_bindings,
              'symlinkHelp': help_text, 'dataUnchanged': True, 'mutationStarted': True, 'runtimeChanged': True}
     private_json(point / 'activated.json', value)
@@ -397,7 +423,7 @@ def assemble(point, saved):
     require((ROOT / 'current').resolve() == ROOT / 'releases' / NEW, 'candidate_pointer')
     trusted(point / 'activated.json', '0600')
     assert_controls(changed=desired(point, saved))
-    tree(ROOT / 'releases' / NEW, MANIFEST, 1406)
+    tree(ROOT / 'releases' / NEW, MANIFEST, NEW_FILES)
     actual_bindings = bindings(ROOT / 'releases' / NEW)
     require(sha(CALENDAR_BYTES) == CALENDAR_SHA, 'calendar_sha')
     before = unchanged_data()
@@ -490,7 +516,7 @@ def install(point, saved, approved_sha, assembly_id, *, approve_new_quarter_rows
     absent_policy()
     assert_controls(changed=desired(point, saved))
     require((ROOT / 'current').resolve() == ROOT / 'releases' / NEW, 'candidate_pointer')
-    tree(ROOT / 'releases' / NEW, MANIFEST, 1406)
+    tree(ROOT / 'releases' / NEW, MANIFEST, NEW_FILES)
     bindings(ROOT / 'releases' / NEW)
     record, raw, info = installed_evidence(point, assembly_id, approve_new_quarter_rows=approve_new_quarter_rows)
     require(approved_sha == record['policySha256'], 'operator_policy_sha_required')
@@ -540,7 +566,7 @@ def rollback_plan(point, saved):
     intended = desired(point, saved)
     current = (ROOT / 'current').resolve()
     require(current in {ROOT / 'releases' / OLD, ROOT / 'releases' / NEW}, 'rollback_foreign_pointer')
-    tree(ROOT / 'releases' / OLD, OLD_MANIFEST, 1394)
+    tree(ROOT / 'releases' / OLD, OLD_MANIFEST, OLD_FILES)
     for name in BASELINE_CONTROLS:
         path = Path(name)
         actual = trusted(path, BASELINE_CONTROLS[name]['mode'])
@@ -549,12 +575,15 @@ def rollback_plan(point, saved):
             choices.append(intended[path])
         require(actual in choices, 'rollback_foreign_control')
     policy_sha = None
-    if POLICY.exists() or POLICY.is_symlink():
+    if PRESERVED_POLICY_SHA:
+        deployment_policy()
+    elif POLICY.exists() or POLICY.is_symlink():
         intent = json.loads(trusted(point / 'install-intent.json', '0600'))
         policy_sha = intent['policySha256']
         require(facts(POLICY)['type'] == 'file' and sha(read(POLICY)) == policy_sha, 'rollback_foreign_policy')
     return {'status': 'ROLLBACK_READY_NOT_EXECUTED', 'target': OLD, 'point': str(point),
-            'removePolicySha256': policy_sha, 'restoreControlPaths': [str(p) for p in intended],
+            'removePolicySha256': policy_sha, 'preservePolicySha256': PRESERVED_POLICY_SHA,
+            'restoreControlPaths': [str(p) for p in intended],
             'previousTarSha256': sha(trusted(point / 'previous-approved.tar', '0600')),
             'mutationStarted': False, 'runtimeChanged': False}
 
@@ -574,10 +603,11 @@ def rollback(point, saved):
         if read(path) != raw:
             replace_control(path, raw, saved['saved'][str(path)]['mode'])
     assert_controls()
-    absent_policy()
+    deployment_policy()
     recheck()
     require(unchanged_data() == before, 'rollback_changed_site_or_counters')
-    return {'status': 'ROLLED_BACK_TO_07AE_HISTORY_RETAINED', 'target': OLD, 'policyAbsent': True,
+    return {'status': 'ROLLED_BACK_POLICY_PRESERVED' if PRESERVED_POLICY_SHA else 'ROLLED_BACK_TO_07AE_HISTORY_RETAINED',
+            'target': OLD, 'policyAbsent': PRESERVED_POLICY_SHA is None, 'policySha256': PRESERVED_POLICY_SHA,
             'siteUnchanged': True, 'timerChanged': False, 'serviceStartedOrStopped': False,
             'mutationStarted': MUTATED, 'runtimeChanged': RUNTIME_CHANGED}
 
@@ -593,6 +623,7 @@ def cli():
     args = parser.parse_args()
     fds = []
     try:
+        require(not PRESERVED_POLICY_SHA or args.action not in {'assemble', 'install'}, 'policy_mutation_forbidden')
         require(not args.approve_new_quarter_rows or args.action == 'install', 'approval_flag_only_for_install')
         identity()
         account = pwd.getpwnam('jcv-imap')
@@ -640,10 +671,13 @@ def cli():
             elif args.action == 'rollback-check': result = rollback_plan(POINT, saved)
             else:
                 require((ROOT / 'current').resolve() == ROOT / 'releases' / NEW, 'candidate_pointer')
-                tree(ROOT / 'releases' / NEW, MANIFEST, 1406)
+                tree(ROOT / 'releases' / NEW, MANIFEST, NEW_FILES)
                 assert_controls(changed=desired(POINT, saved))
                 policy_sha = None
-                if (POINT / 'installed.json').exists():
+                if PRESERVED_POLICY_SHA:
+                    deployment_policy()
+                    policy_sha = PRESERVED_POLICY_SHA
+                elif (POINT / 'installed.json').exists():
                     record, raw, info = installed_evidence(POINT)
                     require(read(POLICY) == raw and info['uid'] == 998 and info['gid'] == 998 and info['mode'] == '0600', 'installed_policy_drift')
                     policy_sha = sha(raw)
