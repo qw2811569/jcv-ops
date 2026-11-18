@@ -45,9 +45,9 @@ class JC84Tests(unittest.TestCase):
             self.n['jc84_cli']()
 
     def test_safe_starts_cross_midnight_and_avoid_publishers(self):
-        for value in ['2026-11-18T23:14', '2026-11-18T23:44', '2026-11-19T09:14', '2026-11-19T18:14']:
+        for value in ['2026-11-19T09:14', '2026-11-19T09:44', '2026-11-19T14:56', '2026-11-19T18:14']:
             self.n['window'](datetime.fromisoformat(value).replace(tzinfo=ZoneInfo('Asia/Taipei')), 'stage')
-        for value in ['2026-11-18T22:44', '2026-11-19T00:05', '2026-11-19T15:14',
+        for value in ['2026-11-18T22:44', '2026-11-18T23:14', '2026-11-19T00:05', '2026-11-19T15:14',
                       '2026-11-19T16:44', '2026-11-19T18:26', '2026-11-20T09:14']:
             with self.subTest(value=value), self.assertRaises(self.n['WindowWait']):
                 self.n['window'](datetime.fromisoformat(value).replace(tzinfo=ZoneInfo('Asia/Taipei')), 'stage')

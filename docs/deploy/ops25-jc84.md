@@ -1,6 +1,6 @@
 # OPS-25：部署 JC-84 主線包
 
-新包尚未裝上，地圖與帳本尚未證明恢復。本人不用操作；正式命令由 Assistant 外層執行，worker 在本票工作樹準備與核收據。
+新包尚未裝上；舊包已在 11/18 22:40 自然 full 發布，帳本尚未證明恢復。本人不用操作；正式命令由 Assistant 外層執行，worker 在本票工作樹準備與核收據。地圖這次恢復發生在 JC-84 部署前，不能算成新包的成果。
 
 ## 授權與原件
 
@@ -44,11 +44,11 @@ P4 權威是 `/home/chenkuichen/app/jcv-courses/docs/specs/imap/2026-11-19-next-
 
 ## 時段與固定操作
 
-正式寫入只在每小時 :14–:26／:44–:56 開始，避開 publisher 前後十分鐘；timer 至少留六分鐘，遠端單步上限三分鐘。部署入口預定可用期間為 11/18 22:44 至 11/19 18:20，rollback 不受部署日期截止但仍受安全窗。五個服務須閒置、無 queued job／auto-restart，既有 deployment/run lock 只能鎖原 inode，不能建立／刪除；不動 .writer。
+正式寫入只在每小時 :14–:26／:44–:56 開始，避開 publisher 前後十分鐘；timer 至少留六分鐘，遠端單步上限三分鐘。Assistant 23:14 續令指定 11/19 白天，因此部署入口限定 11/19 09:14 至 18:20，rollback 不受部署日期截止但仍受安全窗。五個服務須閒置、無 queued job／auto-restart，既有 deployment/run lock 只能鎖原 inode，不能建立／刪除；不動 .writer。
 
-1. 外層先跑 `python3 /home/chenkuichen/.config/jcv-development/shared-context.py check`，預期 PASS／revision139。本輪收據仍待回。
+1. 外層先跑 `python3 /home/chenkuichen/.config/jcv-development/shared-context.py check`。Assistant 23:14 回報 exit0／PASS／revision139；同次 transport 保存完整 PASS、state SHA `bf7e7fffc494317493b09fc732270e21fac74889465cb899cdafd282db0daaba`，不是 worker 親跑。
 2. 固定初次 inspect 已凍結在 `.tmp/ops25-inspect-source/`，control SHA `cc330bba8a7c35ea59b719f3fddea33d9ba1ff271dee06941502a745256000d8`。它只讀正式機並匯出 helper bytes／SHA、政策 metadata、approved 清單；正式不落檔。本機 dry-run 已為 PREPARED_NOT_DISPATCHED，不能當正式 preflight 通過。
-3. 收回 inspect 後，把實際 approved-bundles.json 的 bytes／SHA 釘入 profile；若 helper、政策、baseline 不符就停。先跑 offline-jc84，再 seal 新 control manifest，完整 checks 與 fresh-eyes 審查後才允許變更。
+3. 已收回 23:14 inspect，worker 核 stdout／stderr／helper hash 一致，expectedBaseline=true。實際 approved-bundles.json 為 1249 bytes、SHA `10b68f5bf55d5d7f1237da13d085ebc1130a3382d1e5d655ae857bc32b9c8e3e`，已釘入 profile；其餘已讀 controls 與既有 baseline 一致。離線接收已通過，control manifest 為 `ed84ed52f5b70ef9c62d96f5f899a909d0dceb6f515f22fb2e6fdfd81b21002a`；正式變更仍須完整 checks 與 fresh-eyes 審查通過。
 4. `seal.py --profile jc84` 產生新 `imap.ops25-control/v1`，綁八份共用來源與 jc84.py。舊 OPS-23 manifest 不能用於本票。每一步由 outer-operate 核來源、shared-context 與三項正式 metadata。
 5. 外層 backup 成功後，`commands-jc84.py --backup-receipt-directory <真收據> --control-manifest <新manifest> --expected-control-sha <新SHA>` 只印出帶真 point 的固定命令；逐條執行、核收據才往下。預期依序為 RESTORE_POINT_SAVED_RUNTIME_UNCHANGED、STAGED_PINNED_NOT_ACTIVATED、ACTIVATED_POLICY_PRESERVED、DEPLOYMENT_VERIFIED_PUBLICATION_NOT_INFERRED、ROLLBACK_READY_NOT_EXECUTED。
 6. 自然排程後執行 readbackFull 與 ledger-readback；等待不是失敗，保留 WAIT 收據。STOP 與 ledger_failed 仍是本票結果，不等同部署未執行。
@@ -60,6 +60,12 @@ OPS-24 查到舊 pending 保存 `/opt/jcv-imap/releases/07ae…`。P4 操作卡�
 
 ## 目前證據與尚未證明
 
-本票 7 項邊界測試、既有 control 24 項與 transport 7 項在本機通過。這些都是隔離測試。完整 checks 首次在沙箱通過語法後，Node 子程序 exit1，原件 `.tmp/ops25-checks-initial.log`；在宿主重跑同一入口為 exit0、`jcv-ops checks PASS`，原件 `.tmp/ops25-checks-host-initial.log`。沒有把沙箱失敗改成通過；後續實機釘值與程式變動仍須重驗最後提交。
+本票 7 項邊界測試、既有 control 24 項與 transport 7 項在本機通過。這些都是隔離測試。完整 checks 首次在沙箱通過語法後，Node 子程序 exit1，原件 `.tmp/ops25-checks-initial.log`；在宿主重跑同一入口為 exit0、`jcv-ops checks PASS`，原件 `.tmp/ops25-checks-host-initial.log`。本輪實機釘值與白天時段修正後又跑完整檢查，exit0／`jcv-ops checks PASS`，原件 `.tmp/ops25-checks-pinned.log`。沒有把沙箱失敗改成通過；後續程式變動仍須重驗。
 
-尚未證明：本輪 shared-context PASS、實際 helper 匯出與離線接收、正式 baseline 精確釘值、新 restore point、stage／activate／verify、政策在新 runtime 有效、rollback ready、自然地圖恢復、網站畫面、自然日報不再 adoption-retry ledger_failed、持久交接、最終獨立審查與 proof。沒有正式寫入或手動 producer 執行。
+23:14 正式 inspect 收據：`.tmp/ops25-inspect-source/.tmp/ops25-operation-receipts/20261118T151401Z-b296c635/`，stdout SHA `48deba98eb609b612465ba462e7c63c3ba58c9163e883d3af99b006549b212a6`。政策仍為1593 bytes／998:998／0600／指定 SHA；目前 release 是22c2821，Node v24.13.1，四 timer active/enabled，五服務閒置；可用48,060,473,344 bytes，高於2 GiB門檻。這是23:14快照，每次正式命令仍重新核驗。
+
+實際匯出 helper 的離線驗收：`.tmp/ops25-offline-20261118T151516445142Z.json`，SHA `db98be3d0e6967ef25248a0a8e6e39dbf078520d19b1d028797a0eb4139d91da`。檢查1418個檔案／link路徑，原 helper 拒收三個新增件，修後拒收0；原生 verify_manifest 通過，27個例外逐條改bytes並重算manifest仍全數拒收，bindings與表中完全相同。helper前後SHA為 `b4d52b693172049d36587c26f4cae0b10de7eb0fbc1795e5851ad97a6e6a9df9`／`d1e7cd0b85c3223a18e23cf7c7ace27349958d8f97f95d7b0c23976925242859`。九個操作 dry-run 全為 PREPARED_NOT_DISPATCHED，原件 `.tmp/ops25-predeploy-dry-runs.json`。
+
+同次 inspect 只讀到舊包22:40 latest=LOCAL_PUBLISHED／scope=full、releaseId `20261118-2240-2b567d91`，siteStatus activeReleaseId相同、status=normal、consecutiveFailures=0。這證明讀回時網站已改版，尚未核該場次不可變start／finish、fullAcceptance及瀏覽器畫面；不冒充新包驗收。
+
+尚未證明：新 restore point、stage／activate／verify、政策在新 runtime 有效、rollback ready、新包自然發布與網站畫面、自然日報不再 adoption-retry ledger_failed、持久交接、最終獨立審查與 proof。沒有正式寫入或手動 producer 執行。

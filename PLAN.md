@@ -99,10 +99,10 @@ files: [imap-monitor/**, docs/ops17-monitor.md, scripts/check.py]
 - [ ] recipe proof、手機桌面預覽與 Herdr ready {#imap-monitor-proof}
 
 ## OPS-23 decisions
-- 2026-11-18 OPS-25：本人已核准部署 JC-84 主線包 c6095094（source 33a720c），取代舊 4fab4336。沿用 imap-carry 流程，新增封閉的 OPS-25 profile；只改 imap-carry/**、本計畫、docs/deploy/ops25-jc84.md 與必要檢查入口。U1 核 1415 檔、9 新增／9 修改／0 刪除、27 個原生拒收路徑及真 helper 離線正負件；U2 新 restore point、stage／activate／verify／rollback-check，回退 22c2821 且保留政策 fdcff679；U3 下一次自然 18:30 full 與日報唯讀讀回、持久 handoff、proof／review／ready。所有正式操作、shared-context check 與 host checks 由 Assistant 外層代跑；worker 不 SSH、不 sudo、不手動觸發任何 producer。正式寫入仍只在 :14–:26／:44–:56 並避開 publisher、timer、writer；控制或 SHA 漂移即停，失敗證據保留，不以部署等同恢復。
-- [~] 核對 JC-84 封包並備妥接收與回退入口 {#ops25-receive}
+- 2026-11-18 OPS-25：本人已核准部署 JC-84 主線包 c6095094（source 33a720c），取代舊 4fab4336。沿用 imap-carry 流程，新增封閉的 OPS-25 profile；只改 imap-carry/**、本計畫、docs/deploy/ops25-jc84.md 與必要檢查入口。U1 核 1415 檔、9 新增／9 修改／0 刪除、27 個原生拒收路徑及真 helper 離線正負件；U2 新 restore point、stage／activate／verify／rollback-check，回退 22c2821 且保留政策 fdcff679；U3 下一次自然 18:30 full 與日報唯讀讀回、持久 handoff、proof／review／ready。所有正式操作與 shared-context check 由 Assistant 外層代跑；本機／宿主檢查留本票原始log；worker 不 SSH、不 sudo、不手動觸發任何 producer。正式寫入仍只在 :14–:26／:44–:56 並避開 publisher、timer、writer；控制或 SHA 漂移即停，失敗證據保留，不以部署等同恢復。
+- [x] 核對 JC-84 封包並備妥接收與回退入口 {#ops25-receive}
   by: codex
-  tech: 候選 tar／manifest與差集已核；新 profile／27條 SHA 例外／保留政策回退／跨夜自然讀回／持久交接入口已備。7項本票、24項control、7項transport通過；沙箱完整checks在Node子程序失敗，宿主同入口exit0／jcv-ops checks PASS。固定初次inspect已凍結並交外層，尚缺本輪native helper／approved清單收據，APPROVED_BEFORE=None故正式變更拒收；未部署、不ready，審查輪次尚未使用。
+  tech: 23:14外層shared-context PASS／revision139；真inspect stdout SHA與helper匯出一致，approved清單1249 bytes／10b68f5b已釘。實際helper離線接收原拒3／新拒0，27例外改bytes並重算manifest仍拒，bindings相同；九操作dry-run全不dispatch。最新續令限定11/19白天，入口09:14～18:20。舊包22:40已LOCAL_PUBLISHED/full且siteStatus新版，不能算新包成果；仍未部署、不ready，待最終checks與獨立審查。
 - [ ] 由外層部署並保全新還原點 {#ops25-deploy}
 - [ ] 核自然地圖與日報結果並交付證據 {#ops25-proof}
 - 2026-11-18 OPS-23 唯讀補讀：18:30 full仍STOP G-CAL-01／S3，16:10與16:40為G-DATA-05，網站仍10/30；全部場次與原早版STOP已保留Proof。Assistant/P4要求本票新增固定probe，只讀三個指定attempt的finish／可選failure、16:10官方收盤CAS之21個關鍵股原值、18:30官方來源市場狀態與目前input-manifest evaluationDate；不取鎖、不執行Node／publisher、不連外抓資料、不落正式檔、不輸出研究全文。依時間窗關聯的索引明標推定，未保存的message/cause/marketStatus照實缺席，不拿最新raw冒充原場次。所有checks與正式probe由Assistant外層代跑；新commit最終ready仍需新增審查，先不ready，等待P4判讀是否另票修正。
