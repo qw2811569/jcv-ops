@@ -6,7 +6,7 @@
 
 - 唯一操作卡：P4 `22c282119efe35981dafadc407ddc4b42430f659` 的 `docs/specs/imap/2026-11-17-filing-carry-activation.md` 一至五節。
 - 本人已授權部署與安裝政策。P4 Assistant t1h0 本輪確認，主線後續六個 commit 不要求重打包；正式會遇到的 ledger/store.mjs 差異對平鋪帳本無影響，且不在 carry 實作綁定清單。這是 P4 的部署判斷，不是 worker 的正式機讀回。
-- 最新指定時段：2026-11-18 09:14 後盡早開始，15:10 自然 publisher 前完成；變更僅在每小時 :14–:26、:44–:56 啟動。實際 timer、writer 與安全餘裕仍須現場核對。
+- 最新指定時段：原定 2026-11-18 15:10 前完成；11/18 12:45 stage 停止後，Assistant 續令改目標為 18:30 前。P4 操作卡沒有 15:00 截止，原工具的 15:00 是配合舊時程的保護；本次改為當日 18:20 前啟動，仍避開各 publisher 前後十分鐘，且只在每小時 :14–:26、:44–:56 啟動。實際 timer、writer 與安全餘裕仍須現場核對。新工具需外層 checks／新增 xhigh review 通過才可續作。
 - 候選 tar：`51b3d69ea3cf3517dde73c3c26a002d0d7cd2419f59831da8f05b3aadea486f2`；manifest：`9c11f4812ead35d90a5835af96ec9fb3a0c5cf2572fee087a5fcbd8bef708d8b`，1406 檔。只部署 mainline-ledger，不部署 monitor 包。
 - 回退目標：`07ae0af658019b68c1a71082d4f614be99e1356bc520128795545ace2e00d5d1`，manifest `d95c8432cb0380ad955f0ae3b3753a7d94099db25cb9dda4adb1ee05821f0917`。OPS-11 原回退會退到更舊包，不能當本次回退指令。
 - 日曆：OPS-18 `6ea66d9` 指定檔，SHA `02d74876b8c3eb28fecb410b26e571c6707266e7e270ed11917323b5e6e76277`。
@@ -50,21 +50,21 @@ python3 -B /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-23-jc
 
 ## U2～U4 目前固定入口
 
-本節是待審的執行卡，不是部署收據。當前控制 manifest SHA：`1c7f2e2da5c1d6cfa3a78886cedc965e54e5cb7fa6a41569e994d2efd0e7348a`，七份來源精確綁定，任一來源變動即拒絕。新的來源清單包含 U1 入口，所以不要重用上節歷史 manifest。檢查／review 未完成前不啟動正式變更。
+本節是待審的執行卡，不是部署收據。當前控制 manifest SHA：`86af7439154e00a3337901acd8397a8aa6f44f0ec4e7554f25290057ae91ad81`，七份來源精確綁定，任一來源變動即拒絕。新的來源清單包含 U1 入口，所以不要重用上節歷史 manifest。檢查／review 未完成前不啟動正式變更。
 
-所有命令 cwd 都是本工作樹。每條遠端命令會先跑開發端 shared-context check，核 revision 139 與指定 state SHA，再以固定 SSH 參數核正式 metadata。變更只允許 11/18 09:14～15:00、每小時 :14–:26／:44–:56 啟動；另避開 publisher 前後 10 分鐘，現場全部 timer 至少留 6 分鐘（操作 3 分＋保留 3 分），native 總執行上限 3 分鐘。它只鎖既有 deployment/run inode，五個 service 必須閒置且無 job／auto-restart，timer、InvocationID 或控制檔變動就停；不建立／刪除 lock 或 `.writer`。
+所有命令 cwd 都是本工作樹。每條遠端命令會先跑開發端 shared-context check，核 revision 139 與指定 state SHA，再以固定 SSH 參數核正式 metadata。變更只允許 11/18 09:14～18:20 前、每小時 :14–:26／:44–:56 啟動；另避開 publisher 前後 10 分鐘，現場全部 timer 至少留 6 分鐘（操作 3 分＋保留 3 分），native 總執行上限 3 分鐘。它只鎖既有 deployment/run inode，五個 service 必須閒置且無 job／auto-restart，timer、InvocationID 或控制檔變動就停；不建立／刪除 lock 或 `.writer`。
 
-1. **備份**：只新增 root 私有 `/opt/jcv-imap/backups/ops23-*`，保存完整 07ae 程式、accepted tar、root 控制檔與 SHA，政策須不存在。完整逐檔核驗後才寫 `backup.json`，沒有完整收據不能往下。
+1. **備份（本次已完成，不重跑）**：只新增 root 私有 `/opt/jcv-imap/backups/ops23-*`，保存完整 07ae 程式、accepted tar、root 控制檔與 SHA，政策須不存在。完整逐檔核驗後才寫 `backup.json`，沒有完整收據不能往下。以下命令保留作入口說明，本次沿用 12:44 的同一 point。
 
 ```sh
-python3 -B /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-23-jc-62/imap-carry/outer-operate.py backup --control-manifest /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-23-jc-62/.tmp/ops23-control-1c7f2e2da5c1d6cfa3a78886cedc965e54e5cb7fa6a41569e994d2efd0e7348a.json --expected-control-sha 1c7f2e2da5c1d6cfa3a78886cedc965e54e5cb7fa6a41569e994d2efd0e7348a
+python3 -B /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-23-jc-62/imap-carry/outer-operate.py backup --control-manifest /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-23-jc-62/.tmp/ops23-control-86af7439154e00a3337901acd8397a8aa6f44f0ec4e7554f25290057ae91ad81.json --expected-control-sha 86af7439154e00a3337901acd8397a8aa6f44f0ec4e7554f25290057ae91ad81
 ```
 
 預期 `RESTORE_POINT_SAVED_RUNTIME_UNCHANGED`、`runtimeChanged=false`。不是 OPS-11 的舊 point；不能用 OPS-11 rollback（它會退到更舊包並撤帳本服務）。
 
 2. **印出本票真 point 的後續指令**：`commands.py --backup-receipt-directory <上一步外層收據目錄> --control-manifest <本節完整 manifest 路徑> --expected-control-sha <本節完整 SHA>`。生成器核 stdout／stderr SHA、原 action、原生 backup 身分與控制 SHA，只印命令，不 SSH。回傳 `COMMANDS_PREPARED_NOT_EXECUTED`。以下步驟採生成器印出的完整命令，逐條執行與核收據，不能整批串跑。
 
-3. **stage**：預期 `STAGED_PINNED_NOT_ACTIVATED`，current 仍 07ae。新增候選 release／accepted tar；原 root gate 只增加本票組裝工具、說明與政策提案三個精確路徑，approved 清單只追加候選 SHA。全部原控制檔／unit／非秘密設定均核原始 owner、mode、SHA；不改 wrapper、unit 或 timer。候選 1406 檔、兩個允許的 symlink、manifest、逐檔大小與 SHA、30 檔差集 SHA 均須吻合。部分失敗的 incoming／release／accepted 原件保留，不能刪掉重跑假裝初次部署。
+3. **stage**：預期 `STAGED_PINNED_NOT_ACTIVATED`，current 仍 07ae。新增候選 release／accepted tar；原 root gate 只增加本票組裝工具、說明、政策提案及 `ledger/recompute-2027.mjs` 四個精確路徑，各自 SHA 固定，approved 清單只追加候選 SHA。不放行整個 ledger 目錄。寫入前先以正式 helper 檢查候選全部檔案及 symlink 路徑；解包後再由該 helper 的 `verify_manifest()` 驗一次。全部原控制檔／unit／非秘密設定均核原始 owner、mode、SHA；不改 wrapper、unit 或 timer。候選 1406 檔、兩個允許的 symlink、manifest、逐檔大小與 SHA、30 檔差集 SHA 均須吻合。部分失敗的 incoming／release／accepted 原件保留，不能刪掉重跑假裝初次部署。
 
 4. **activate → verify**：先核候選完整 bytes、原包及 root controls；用 point 內 `current` symlink 跑組裝 CLI `--help`，必須印用法，並讀實際 `filingPolicyBindings()`。之後只原子切 `/opt/jcv-imap/current`。activate 預期 `ACTIVATED_POLICY_NOT_INSTALLED`；verify 預期 `RELEASE_VERIFIED_POLICY_NOT_INSTALLED`。網站、呼叫計數與 timer 應不變，不啟動 service／publisher。bindings 必須是 implementation `c7c194e712be5064bf7dc94eb8babcce4165d7e92ee822fe0e60ed4af72beaae`、proposal `bb2177828c688bb9cc9b2a941121201f92e60b1fe86f56c21b3753f921b0f165`。
 
@@ -117,4 +117,16 @@ Assistant 外層 `e7cf0d5` 完整 host 腳本 rc0，log `.tmp/ops23-host-checks-
 
 R2 審 `e7cf0d5`：兩項 major（journal 多行格式；early 被當成 full），無 blocker／minor，報告 `.tmp/ops23-review-r2.txt`，已記錄 Herdr 2/2，兩項都接受。依上節修正完整 journal 重組與兩階段讀回，另補 source replay、拆行／巢狀 JSON、stderr 分流、截斷／不一致／多 invocation 拒收、早版→full consumer fixture、缺首輪或18:30 finish不跳後輪、保留早版STOP等正負件。新增 full-phase dry-run，原純 dry-run 仍不送 SSH。
 
-本輪修正尚未由外層重跑，也尚未受獨立審查。現有兩輪已用完，需要 Assistant 增加一輪後才可審新 HEAD；未放行正式變更。部署仍須 11/18 15:10 前完成，完整自然發布驗收則需等18:30，不改排程來提前 full。
+當時修正尚未由外層重跑，也尚未受獨立審查，現有兩輪已用完。後續 Assistant 已加第三輪，`6084033` 外層 checks PASS、R3 無 findings 並記錄3/3。11/18 首次真 stage 的新停點與後續放行條件如下；歷史 checks／review 不代表新修正已通過。
+
+## 11/18 首次 stage 停止與同點續作
+
+12:44 inspect 收據 `20261118T044404Z-658a9e15` 核 `expectedBaseline=true`、`policyAbsent=true`；backup `20261118T044448Z-b2c4f162` 成功建立 `/opt/jcv-imap/backups/ops23-20261118T124450+0800-55302c7d`，runtime 未變。12:45 stage `20261118T044526Z-5376c4ee` 回 `candidate_gate_paths`、`mutationStarted=true`、`runtimeChanged=false`、`withdrawalRequired=false`。首敗 intent 與 incoming 全部保留，不重試舊工具、不重 backup。
+
+根因候選為新 `lecture/新手投資講座/industry-map/ledger/recompute-2027.mjs` 未在 OPS-11 舊 ledger 精確清單；該檔 SHA 固定為 `336526a92946047751f6728c17842105338f5a397766ab802585dc97613d97c8`。包內 daily 及規則需要它，不能刪檔或另換 tar。完整拒收清單必須以本次 backup 的 `control-15` 原件確認，預期 helper 14044 bytes、SHA `ef5a6f0c7f50f36fe7ad19720ec22be8e6bca0ac66222ac10159cc9b72c4c581`。多於此一新增拒收路徑就保留清單並交 Assistant／P4，不擴大例外。
+
+舊 host-checks 只驗封閉包、symlink 入口與 bindings；transport dry-run 不執行 native stage，因此漏了正式 helper 的 scope。新 `offline.py` 必須傳 `--root-helper <該原件的本機匯出>` 與 `--backup-receipt-directory <本次真 backup 外層收據>`，先核匯出 bytes 與備份 SHA，再保存原 helper／首敗三路徑 patch／新四路徑 patch 的完整拒收清單；只有預期首敗一條、新版零條，以及真 `verify_manifest()` 通過才往下。這些仍只是離線證據，不是正式 stage 成功。
+
+同點續作只在 current／root controls 仍是基線、候選 release／accepted 尚不存在時開放。舊 `stage-intent.json` 必須精確等於舊三路徑或新四路徑預定控制 SHA，否則停。原檔不覆寫，每次另寫私有 `stage-attempt-<id>/` intent 與 incoming 路徑，不清掉首敗程式。生成器明列兼容的舊 backup control SHA `1c7f2e2da5c1d6cfa3a78886cedc965e54e5cb7fa6a41569e994d2efd0e7348a`，新命令使用新 source pin；其他舊控制版本一律拒收。
+
+新修正待 Assistant 外層同輸入修前 FAIL／修後 PASS、完整 project checks、候選及真 helper 離線驗證、固定命令 dry-run，之後以 xhigh 新增一輪 fresh-eyes review。通過並記錄後才用新 pin 在合法窗口續 stage；rollback 也重新生成新 pin 命令。未部署、未安裝政策、尚未證明自然 publisher 或網站恢復。

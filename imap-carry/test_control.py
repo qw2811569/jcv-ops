@@ -1,4 +1,5 @@
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -28,9 +29,11 @@ class ControlTests(unittest.TestCase):
         self.root = Path(self.temp.name)
 
     def test_deployment_starts_only_in_authorized_date_and_windows(self):
-        for at in ['2026-11-18T09:14', '2026-11-18T09:26', '2026-11-18T09:44', '2026-11-18T14:56']:
+        for at in ['2026-11-18T09:14', '2026-11-18T09:26', '2026-11-18T09:44', '2026-11-18T14:56',
+                   '2026-11-18T16:56', '2026-11-18T17:14', '2026-11-18T17:44', '2026-11-18T18:14']:
             self.n['window'](datetime.fromisoformat(at).replace(tzinfo=ZoneInfo('Asia/Taipei')), 'stage')
-        for at in ['2026-11-17T22:14', '2026-11-18T09:13', '2026-11-18T09:27', '2026-11-18T15:14', '2026-11-19T09:14']:
+        for at in ['2026-11-17T22:14', '2026-11-18T09:13', '2026-11-18T09:27', '2026-11-18T15:14',
+                   '2026-11-18T16:44', '2026-11-18T18:20', '2026-11-18T18:26', '2026-11-19T09:14']:
             with self.subTest(at=at), self.assertRaises(self.n['WindowWait']):
                 self.n['window'](datetime.fromisoformat(at).replace(tzinfo=ZoneInfo('Asia/Taipei')), 'stage')
 
@@ -44,6 +47,75 @@ class ControlTests(unittest.TestCase):
         for at in ['2026-11-18T15:14', '2026-11-18T18:26', '2026-11-18T19:56', '2026-11-18T22:44']:
             with self.assertRaises(self.n['WindowWait']):
                 self.n['window'](datetime.fromisoformat(at).replace(tzinfo=ZoneInfo('Asia/Taipei')), 'rollback')
+
+    def gate_fixture(self):
+        helper = b"def bundle_path(name):\n return name == 'bundle-manifest.json'\n"
+        self.n['BASELINE_CONTROLS'][str(self.n['ROOT'] / 'bin/imap-admin')]['sha256'] = self.n['sha'](helper)
+        files = {name: ('fixture:' + name).encode() for name in self.n['EXTRA_PATHS']}
+        self.n['EXTRA_PATH_SHA'] = {name: self.n['sha'](raw) for name, raw in files.items()}
+        files['bundle-manifest.json'] = b'{}'
+        return helper, files
+
+    def test_exact_gate_paths_accept_candidate_and_reject_neighbor_or_changed_bytes(self):
+        helper, files = self.gate_fixture()
+        patched = self.n['patch_gate'](helper)
+        gate = self.n['candidate_gate'](patched, files, {})
+        self.assertFalse(gate['bundle_path'](self.n['DOMAIN'] + 'ledger/not-approved.mjs'))
+        for name in self.n['EXTRA_PATHS']:
+            changed = {**files, name: files[name] + b'changed'}
+            with self.subTest(name=name), self.assertRaisesRegex(RuntimeError, 'extra_path_sha'):
+                self.n['candidate_gate'](patched, changed, {})
+        with self.assertRaisesRegex(RuntimeError, 'backup_helper_sha'):
+            self.n['patch_gate'](helper + b'\n')
+
+    def test_legacy_three_paths_reproduce_gate_failure(self):
+        helper, files = self.gate_fixture()
+        with self.assertRaisesRegex(RuntimeError, 'candidate_gate_paths'):
+            self.n['candidate_gate'](self.n['patch_gate'](helper, self.n['EXTRA_PATHS'][:3]), files, {})
+
+    def test_stage_checks_gate_before_intent_or_incoming_mutation(self):
+        helper, files = self.gate_fixture()
+        root, point = self.root / 'program', self.root / 'point'
+        root.mkdir()
+        point.mkdir()
+        (point / 'program').mkdir()
+        (point / 'program/bundle-manifest.json').write_text('{"files":[]}')
+        (root / 'current').symlink_to(root / 'releases' / self.n['OLD'])
+        manifest = {'files': [{'path': name, 'sha256': self.n['sha'](raw)} for name, raw in files.items()]}
+        delta = [{'path': row['path'], 'beforeSha256': None, 'afterSha256': row['sha256']}
+                 for row in sorted(manifest['files'], key=lambda row: row['path'])]
+        changes = {root / 'bin/imap-admin': self.n['patch_gate'](helper, self.n['EXTRA_PATHS'][:3])}
+        self.n.update(ROOT=root, absent_policy=lambda: None, assert_controls=lambda: None,
+                      tree=lambda *_: None, archive=lambda _: (files, {}, manifest),
+                      desired=lambda *_: changes,
+                      DELTA_SHA=self.n['sha'](json.dumps(delta, sort_keys=True, separators=(',', ':')).encode()))
+        fake_stdin = type('Input', (), {'buffer': io.BytesIO(b'closed fixture archive')})()
+        with patch.object(sys, 'stdin', fake_stdin), \
+                self.assertRaisesRegex(RuntimeError, 'candidate_gate_paths'):
+            self.n['stage'](point, {})
+        self.assertFalse(self.n['MUTATED'])
+        self.assertFalse((point / 'stage-intent.json').exists())
+        self.assertFalse((root / 'incoming').exists())
+
+    def test_retry_keeps_first_stage_intent_and_records_distinct_attempt(self):
+        point = self.root / 'point'
+        point.mkdir()
+        path = self.root / 'imap-admin'
+        legacy, current = {path: b'old precise gate'}, {path: b'new precise gate'}
+        raw = json.dumps({str(path): self.n['sha'](legacy[path])}).encode()
+        (point / 'stage-intent.json').write_bytes(raw)
+        self.n.update(trusted=lambda path, mode: path.read_bytes(),
+                      desired=lambda *args, **kwargs: legacy)
+        first = self.n['stage_intent'](point, {}, current)
+        second = self.n['stage_intent'](point, {}, current)
+        self.assertNotEqual(first, second)
+        self.assertEqual((point / 'stage-intent.json').read_bytes(), raw)
+        self.assertEqual(json.loads((first / 'intent.json').read_bytes())['controls'],
+                         {str(path): self.n['sha'](current[path])})
+        (point / 'stage-intent.json').write_text('{"foreign":"preserve"}')
+        with self.assertRaisesRegex(RuntimeError, 'stage_intent_drift'):
+            self.n['stage_intent'](point, {}, current)
+        self.assertEqual(len(list(point.glob('stage-attempt-*'))), 2)
 
     def policy(self):
         policy = {**self.n['BINDINGS'], 'decidedAt': self.n['DECIDED_AT'], 'ownerWords': '可以',

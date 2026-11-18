@@ -14,9 +14,13 @@ MUTATED = False
 RUNTIME_CHANGED = False
 POINT = None
 GUARD_UNITS = None
-EXTRA_PATHS = ['docs/specs/imap/2026-11-17-filing-carry-activation.md',
-               'docs/specs/imap/proposals/2026-11-filing-season-carry-forward/README.md',
-               'scripts/imap/filing-carry-policy-assemble.mjs']
+EXTRA_PATH_SHA = {
+    'docs/specs/imap/2026-11-17-filing-carry-activation.md': '5cb6f50921ff31cc1a52bc6527f90add55fbba7d99b1892ab778e0110f54ffac',
+    'docs/specs/imap/proposals/2026-11-filing-season-carry-forward/README.md': 'bb2177828c688bb9cc9b2a941121201f92e60b1fe86f56c21b3753f921b0f165',
+    'scripts/imap/filing-carry-policy-assemble.mjs': 'ed12be485d878219bfd4321f24f0a9f478222e312d18bcb61bed0411f49391d5',
+    'lecture/新手投資講座/industry-map/ledger/recompute-2027.mjs': '336526a92946047751f6728c17842105338f5a397766ab802585dc97613d97c8',
+}
+EXTRA_PATHS = list(EXTRA_PATH_SHA)
 DELTA_SHA = '75cdf1c784006dc6fddb989ffcef75399c5aa8fbe165a7c14740c7822d48a6e7'
 MUTATING = {'backup', 'stage', 'activate', 'assemble', 'install', 'rollback'}
 
@@ -29,7 +33,7 @@ def window(now, action):
     if action == 'rollback':
         # Withdrawal has no deployment-date cutoff, but still uses safe starts.
         pass
-    elif not ('2026-11-18T09:14' <= now.isoformat() < '2026-11-18T15:00'):
+    elif not ('2026-11-18T09:14' <= now.isoformat() < '2026-11-18T18:20'):
         raise WindowWait('deployment_date_or_time')
     if not (14 <= now.minute <= 26 or 44 <= now.minute <= 56):
         raise WindowWait('start_window')
@@ -185,17 +189,54 @@ def original(point, backup, path):
     return trusted(point / backup['saved'][str(path)]['backup'], '0600')
 
 
-def desired(point, saved):
-    helper = ROOT / 'bin/imap-admin'
-    raw = original(point, saved, helper)
+def patch_gate(raw, extra_paths=None):
+    require(sha(raw) == BASELINE_CONTROLS[str(ROOT / 'bin/imap-admin')]['sha256'], 'backup_helper_sha')
     anchor = b'def bundle_path(name):\n'
     require(raw.count(anchor) == 1, 'gate_shape')
-    patched = raw.replace(anchor, anchor + (' if name in ' + repr(tuple(EXTRA_PATHS)) + ': return True\n').encode(), 1)
+    names = EXTRA_PATHS if extra_paths is None else extra_paths
+    return raw.replace(anchor, anchor + (' if name in ' + repr(tuple(names)) + ': return True\n').encode(), 1)
+
+
+def gate_namespace(patched):
+    namespace = {'__name__': 'ops23_existing_gate', '__file__': str(ROOT / 'bin/imap-admin')}
+    exec(compile(patched, '<ops23-gate>', 'exec'), namespace)
+    return namespace
+
+
+def candidate_gate(patched, files, links):
+    for name, expected in EXTRA_PATH_SHA.items():
+        require(name in files and sha(files[name]) == expected, 'extra_path_sha')
+    namespace = gate_namespace(patched)
+    require(all(namespace['bundle_path'](name) for name in set(files) | set(links)), 'candidate_gate_paths')
+    return namespace
+
+
+def desired(point, saved, *, extra_paths=None):
+    helper = ROOT / 'bin/imap-admin'
+    patched = patch_gate(original(point, saved, helper), extra_paths)
     approved = json.loads(original(point, saved, ROOT / 'approved-bundles.json'))
     require(approved['schema'] == 'imap.approved-program/v1' and OLD in approved['bundleSha256']
             and NEW not in approved['bundleSha256'], 'approved_baseline')
     approved['bundleSha256'].append(NEW)
     return {helper: patched, ROOT / 'approved-bundles.json': (json.dumps(approved, ensure_ascii=False, indent=2) + '\n').encode()}
+
+
+def stage_intent(point, saved, changes):
+    expected = {str(path): sha(raw) for path, raw in changes.items()}
+    previous = point / 'stage-intent.json'
+    if previous.exists() or previous.is_symlink():
+        raw = trusted(previous, '0600')
+        legacy = {str(path): sha(data) for path, data in desired(point, saved, extra_paths=EXTRA_PATHS[:3]).items()}
+        require(json.loads(raw) in [expected, legacy], 'stage_intent_drift')
+    else:
+        private_json(previous, expected)
+        raw = trusted(previous, '0600')
+    # A failed stage's intent and incoming tree are evidence, never overwritten or deleted.
+    attempt = point / ('stage-attempt-' + uuid.uuid4().hex[:12])
+    mark()
+    attempt.mkdir(mode=0o700)
+    private_json(attempt / 'intent.json', {'controls': expected, 'firstIntentSha256': sha(raw)})
+    return attempt
 
 
 def replace_control(path, raw, mode):
@@ -235,22 +276,21 @@ def stage(point, saved):
              for n in sorted(set(before_rows) | set(after_rows)) if before_rows.get(n) != after_rows.get(n)]
     require(sha(json.dumps(delta, sort_keys=True, separators=(',', ':')).encode()) == DELTA_SHA, 'candidate_delta')
     changes = desired(point, saved)
+    # Check the actual root dispatcher before creating any new stage evidence or incoming tree.
+    namespace = candidate_gate(changes[ROOT / 'bin/imap-admin'], files, links)
     destination, accepted = ROOT / 'releases' / NEW, ROOT / 'accepted' / NEW
     require(not destination.exists() and not destination.is_symlink()
             and not accepted.exists() and not accepted.is_symlink(), 'retained_candidate_stop')
     require(shutil.disk_usage(ROOT).free >= 2 * 1024**3, 'disk_reserve')
     before = unchanged_data()
-    private_json(point / 'stage-intent.json', {str(p): sha(data) for p, data in changes.items()})
+    attempt = stage_intent(point, saved, changes)
     incoming_parent = ROOT / 'incoming'
     meta = incoming_parent.lstat()
     require(stat.S_ISDIR(meta.st_mode) and meta.st_uid == 0 and not meta.st_mode & 0o022, 'incoming_parent')
     mark()
     incoming = Path(tempfile.mkdtemp(prefix='ops23-', dir=incoming_parent)) / 'program'
+    private_json(attempt / 'incoming.json', {'program': str(incoming)})
     materialize(raw, incoming)
-    # The root dispatcher is SHA-pinned. Import under a non-main name; never call deploy/rebuild.
-    namespace = {'__name__': 'ops23_existing_gate', '__file__': str(ROOT / 'bin/imap-admin')}
-    exec(compile(changes[ROOT / 'bin/imap-admin'], '<ops23-gate>', 'exec'), namespace)
-    require(all(namespace['bundle_path'](name) for name in files), 'candidate_gate_paths')
     namespace['verify_manifest'](incoming)
     recheck()
     mark()
@@ -265,6 +305,7 @@ def stage(point, saved):
     value = {'status': 'STAGED_PINNED_NOT_ACTIVATED', 'at': datetime.now(ZoneInfo('Asia/Taipei')).isoformat(),
              'candidate': NEW, 'manifestSha256': MANIFEST, 'deltaSha256': DELTA_SHA,
              'rootGateAddedPaths': EXTRA_PATHS, 'controls': {str(p): sha(data) for p, data in changes.items()},
+             'rootGateAddedPathSha256': EXTRA_PATH_SHA, 'stageAttempt': str(attempt),
              'bindings': bindings(destination), 'current': OLD, 'mutationStarted': True, 'runtimeChanged': True}
     private_json(point / 'staged.json', value)
     return value

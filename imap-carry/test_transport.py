@@ -1,8 +1,11 @@
 import argparse
+from contextlib import redirect_stdout
 import importlib.util
+import io
 import json
 from pathlib import Path
 import tempfile
+import sys
 import unittest
 from unittest.mock import patch
 
@@ -75,6 +78,36 @@ class TransportTests(unittest.TestCase):
         for path in [self.root / 'alias/file', real / 'link']:
             with self.assertRaises(OSError):
                 common.read(path)
+
+    def test_new_commands_reuse_only_known_backup_control_revision(self):
+        commands = load('ops23_commands', 'commands.py')
+        control, digest = self.seal()
+        directory = self.root / 'backup'
+        directory.mkdir()
+        point = '/opt/jcv-imap/backups/ops23-20261118T124450+0800-55302c7d'
+        native = {'status': 'RESTORE_POINT_SAVED_RUNTIME_UNCHANGED', 'baseline': commands.OLD,
+                  'candidate': commands.NEW, 'point': point, 'policyAbsent': True, 'runtimeChanged': False}
+        raw = json.dumps(native).encode()
+        (directory / 'stdout.txt').write_bytes(raw)
+        (directory / 'stderr.txt').write_bytes(b'')
+        transport = {'status': 'REMOTE_RESULT_RECORDED', 'action': 'backup', 'sshExitCode': 0,
+                     'stdoutSha256': commands.sha(raw), 'stderrSha256': commands.sha(b''),
+                     'controlManifestSha256': commands.COMPATIBLE_BACKUP_CONTROL}
+        argv = ['commands.py', '--backup-receipt-directory', str(directory),
+                '--control-manifest', str(control), '--expected-control-sha', digest]
+        for old_pin in [commands.COMPATIBLE_BACKUP_CONTROL, digest, '0' * 64]:
+            transport['controlManifestSha256'] = old_pin
+            (directory / 'transport.json').write_text(json.dumps(transport))
+            with self.subTest(pin=old_pin), patch.object(sys, 'argv', argv), redirect_stdout(io.StringIO()) as output:
+                if old_pin == '0' * 64:
+                    with self.assertRaisesRegex(RuntimeError, 'backup_identity_or_control_sha'):
+                        commands.main()
+                else:
+                    commands.main()
+                    value = json.loads(output.getvalue())
+                    self.assertEqual(value['point'], point)
+                    self.assertEqual(value['backupControlManifestSha256'], old_pin)
+                    self.assertIn(digest, value['commands']['stage'])
 
 
 if __name__ == '__main__':
