@@ -50,14 +50,14 @@ python3 -B /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-23-jc
 
 ## U2～U4 目前固定入口
 
-本節是待審的執行卡，不是部署收據。當前控制 manifest SHA：`e1ce609f92e0e389f760a33da2559ed634b54cfb527f1841a1ac95352bc642d1`，七份來源精確綁定，任一來源變動即拒絕。新的來源清單包含 U1 入口，所以不要重用上節歷史 manifest。檢查／review 未完成前不啟動正式變更。
+本節是待審的執行卡，不是部署收據。當前控制 manifest SHA：`e3365d0731131e8bb67ee77bbad0953131787f0bceeb6dd318b076f77abb0435`，八份來源精確綁定，任一來源變動即拒絕。新的來源清單包含 U1 入口，所以不要重用上節歷史 manifest。檢查／review 未完成前不啟動正式變更。
 
 所有命令 cwd 都是本工作樹。每條遠端命令會先跑開發端 shared-context check，核 revision 139 與指定 state SHA，再以固定 SSH 參數核正式 metadata。變更只允許 11/18 09:14～18:20 前、每小時 :14–:26／:44–:56 啟動；另避開 publisher 前後 10 分鐘，現場全部 timer 至少留 6 分鐘（操作 3 分＋保留 3 分），native 總執行上限 3 分鐘。它只鎖既有 deployment/run inode，五個 service 必須閒置且無 job／auto-restart，timer、InvocationID 或控制檔變動就停；不建立／刪除 lock 或 `.writer`。
 
 1. **備份（本次已完成，不重跑）**：只新增 root 私有 `/opt/jcv-imap/backups/ops23-*`，保存完整 07ae 程式、accepted tar、root 控制檔與 SHA，政策須不存在。完整逐檔核驗後才寫 `backup.json`，沒有完整收據不能往下。以下命令保留作入口說明，本次沿用 12:44 的同一 point。
 
 ```sh
-python3 -B /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-23-jc-62/imap-carry/outer-operate.py backup --control-manifest /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-23-jc-62/.tmp/ops23-control-e1ce609f92e0e389f760a33da2559ed634b54cfb527f1841a1ac95352bc642d1.json --expected-control-sha e1ce609f92e0e389f760a33da2559ed634b54cfb527f1841a1ac95352bc642d1
+python3 -B /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-23-jc-62/imap-carry/outer-operate.py backup --control-manifest /home/chenkuichen/.local/share/shepherdr/worktrees/jcv-ops/task-23-jc-62/.tmp/ops23-control-e3365d0731131e8bb67ee77bbad0953131787f0bceeb6dd318b076f77abb0435.json --expected-control-sha e3365d0731131e8bb67ee77bbad0953131787f0bceeb6dd318b076f77abb0435
 ```
 
 預期 `RESTORE_POINT_SAVED_RUNTIME_UNCHANGED`、`runtimeChanged=false`。不是 OPS-11 的舊 point；不能用 OPS-11 rollback（它會退到更舊包並撤帳本服務）。
@@ -140,3 +140,13 @@ P4及Assistant在本票確認：6781／2327官方已有2026Q3、不沿用，只�
 `commands.py` 與 `outer-operate.py install` 新增 `--approve-new-quarter-rows`。生成器只接受原86af控制版本的上述rc2收據，而且內層工具必須exitCode0；native只接受同一ID／政策SHA／收據SHA及這個精確股票組合，其他REJECTED、非零、錯誤reason或profile仍拒收。原operator receipt、政策bytes與status不改寫，不重assemble。確認旗標寫入本票install-intent／安裝收據，讓verify沿同一原件重驗；安裝仍先查同日、input-manifest／site pointer／index集合及來源bytes未變，再做原本的O_EXCL／cmp／SHA／owner讀回。來源變動就停，不能用確認旗標跳過新組裝或擅改新的政策SHA。
 
 四輪已用完，本輪新commit仍須Assistant外層完整checks、原rc2收據的生成器修前拒收／修後生成、明確旗標正負測試與install dry-run，再新增一輪最終xhigh審查並記錄。未放行安裝，目標合法13:44或14:14窗口完成install／verify／rollback-check，等15:10早版與18:30 full。
+
+## 11/18 自然發布仍停止的唯讀補讀
+
+正式政策已在13:44安裝，SHA與原件相同；安裝後verify／rollback-check通過，R5已記在9c1878a。18:44 readbackFull收據 `20261118T104409Z-170b3380` 記18:30 full STOP G-CAL-01／S3；先前15:10／15:40是IMAP_EARLY_NOT_AVAILABLE_EMPTY、16:10／16:40為G-DATA-05。site/current仍 `20261030-2000-df56be70`，地圖未恢復；不以其他reason未出現當所有gate已PASS。全部失敗與前序attempt保存在同一Proof，依Assistant指示先不ready。
+
+Assistant/P4要求本票固定 `probe` 唯讀補讀，不修P4、不重跑publisher或組裝：三個指定attempt的start／finish逐檔固定SHA；可選同ID的failure檔不存在就標缺席。只投影message、cause.message、code、subcase與原producer的缺席原因，不輸出研究全文。從封閉候選manifest核judgment 2026-10-09-c原件SHA，只取20代表與PB peer2882，共21代號。
+
+依不可變索引查16:10的TWSE／TPEx收盤原件，只列關鍵股「漲跌(+/-)」「漲跌價差」，另列TPEx實際使用的「漲跌」；HTML／X符號原值保留，欄不存在不把陣列最後一格冒充它。18:30只列官方來源的marketStatus、stat／status／date原值與raw／index／compressed SHA，並列目前runs/input-manifest.json的evaluationDate與SHA。索引有直接report endpoint就明列直接證據，只有fetchedAt落在attempt start～finish就明標時間關聯；沒有保存的來源不取最新raw替代。市場狀態欄缺席保持缺席，不自行填complete。raw gzip解開後重算SHA與長度，不連外補抓；目前input-manifest若讀取期間改變則照實標記，不能冒稱當次不可變欄位。
+
+入口沿原固定SSH／source pin／shared-context139／正式metadata，只執行common＋probe，不呼叫control／publisher／Node／systemctl、不取鎖、不落正式檔。正式CLI只准固定restore point與三個attempt，沒有任意路徑／code／日期參數；輸出僅選定欄位與校驗SHA。外層checks通過後可先唯讀補讀，最終commit在ready前仍須Assistant新增第六輪fresh-eyes審查。診斷若須改P4、來源資料或其他政策，交P4另票，不在此probe修正。

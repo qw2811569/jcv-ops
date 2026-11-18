@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import uuid
 
 HERE = Path(__file__).resolve().parent
-SOURCES = ['common.py', 'baseline.py', 'package.py', 'preflight.py', 'control.py', 'readback.py', 'outer-operate.py']
+SOURCES = ['common.py', 'baseline.py', 'package.py', 'preflight.py', 'control.py', 'readback.py', 'probe.py', 'outer-operate.py']
 TAR = Path('/home/chenkuichen/.local/share/jcv-imap-candidates-20261116/final-22c2821/mainline-ledger/code.tar')
 TAR_SHA = '51b3d69ea3cf3517dde73c3c26a002d0d7cd2419f59831da8f05b3aadea486f2'
 CALENDAR = HERE.parent / 'docs/calendars/gov-office-days-2026-11-14_2026-12-03.json'
@@ -80,10 +80,10 @@ def perform(args, directory, dispatch):
         raise RuntimeError('reviewed_policy_sha_and_assembly_id_required')
     if getattr(args, 'approve_new_quarter_rows', False) and args.action != 'install':
         raise RuntimeError('approval_flag_only_for_install')
-    module = 'preflight.py' if args.action == 'inspect' else 'readback.py' if args.action == 'readback' else 'control.py'
-    names = ['common.py'] + ([] if args.action == 'inspect' else ['baseline.py', 'package.py']) + [module]
+    module = {'inspect': 'preflight.py', 'readback': 'readback.py', 'probe': 'probe.py'}.get(args.action, 'control.py')
+    names = ['common.py'] + ([] if args.action in {'inspect', 'probe'} else ['baseline.py', 'package.py']) + [module]
     native = b'\n'.join(source[name] for name in names)
-    native_args = ['ops23-native', *([] if args.action in {'inspect', 'readback'} else [args.action])]
+    native_args = ['ops23-native', *([] if args.action in {'inspect', 'readback', 'probe'} else [args.action])]
     for key in ['restore_point', 'approved_policy_sha', 'assembly_id']:
         value = getattr(args, key, None)
         if value:
@@ -157,7 +157,7 @@ def perform(args, directory, dispatch):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('action', choices=['inspect', 'backup', 'stage', 'activate', 'assemble', 'install',
-                                         'verify', 'rollback-check', 'rollback', 'readback'])
+                                         'verify', 'rollback-check', 'rollback', 'readback', 'probe'])
     parser.add_argument('--control-manifest', type=Path, required=True)
     parser.add_argument('--expected-control-sha', required=True)
     parser.add_argument('--dry-run', action='store_true')
