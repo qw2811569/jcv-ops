@@ -209,7 +209,18 @@ def main():
         receipt.update(status='REMOTE_RESULT_UNCERTAIN' if receipt['sshDispatched'] else 'STOP_NO_CHANGE',
                        reasonCode=str(error) if type(error) is RuntimeError else type(error).__name__)
         code = 2
-    write(directory / 'transport.json', (json.dumps(receipt, indent=2) + '\n').encode())
+    transport = directory / 'transport.json'
+    write(transport, (json.dumps(receipt, indent=2) + '\n').encode())
+    if code == 0 and receipt['sshDispatched']:
+        completed_at = datetime.now(timezone.utc)
+        received_at = datetime.fromisoformat(receipt['responseReceivedAt'])
+        window_end = datetime.fromisoformat(receipt['windowEnd'])
+        if not received_at <= completed_at < window_end:
+            receipt.update(status='WAIT_WINDOW', reasonCode='transport_recording_outside_window')
+            correction = directory / 'transport-wait.json'
+            write(correction, (json.dumps(receipt, indent=2) + '\n').encode())
+            os.replace(correction, transport)
+            code = 75
     print(json.dumps(receipt, ensure_ascii=False))
     return code
 

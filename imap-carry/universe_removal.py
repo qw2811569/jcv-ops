@@ -246,12 +246,15 @@ def execute_probe(payload, day, code, baseline_readback=None, baseline_release_i
     if baseline_release_id is not None:
         baseline = {'releaseId': baseline_release_id, 'source': 'operator-selected'}
     else:
-        baseline = baseline_from_physical_site(finish)
-        if baseline_readback is not None:
-            historical = baseline_from_readback(baseline_readback, path, finish_sha, finish)
-            require(baseline is None or baseline['releaseId'] == historical['releaseId'], 'probe_baseline_evidence_disagrees')
-            baseline = baseline or historical
-        baseline = baseline or baseline_from_unchanged_current(finish)
+        baseline = baseline_from_unchanged_current(finish)
+        historical = (baseline_from_readback(baseline_readback, path, finish_sha, finish)
+                      if baseline_readback is not None else None)
+        if baseline is not None:
+            # Same-attempt status and post-finish readbacks can corroborate the opening pointer.
+            for observation in (baseline_from_physical_site(finish), historical):
+                if observation is not None:
+                    require(baseline['releaseId'] == observation['releaseId'], 'probe_baseline_evidence_disagrees')
+                    baseline.update(observation)
     with tempfile.TemporaryDirectory(prefix='ops26-universe-', dir='/tmp') as temporary:
         directory = Path(temporary)
         extract_probe(payload, directory)
@@ -271,6 +274,8 @@ def execute_probe(payload, day, code, baseline_readback=None, baseline_release_i
         check_probe_deadline()
         require(value['attempt']['attemptId'] == finish['attemptId'] and value['code'] == code and
                 sha(read(path)) == finish_sha, 'probe_finish_drift')
+        require(value['baseline']['releaseId'] == (baseline['releaseId'] if baseline else 'unknown'),
+                'probe_unverified_baseline_release')
     check_probe_deadline()
     return {'status': PROBE_RECORDED, 'mutationStarted': False, 'runtimeChanged': False,
             'identity': host, 'finishPath': str(path), 'finishSha256': finish_sha,

@@ -100,6 +100,7 @@ files: [imap-monitor/**, docs/ops17-monitor.md, scripts/check.py]
 
 ## OPS-23 decisions
 - OPS-27：只改 OPS-26 專用入口、原生探針、控制清單、測試、交接與本計畫。U1 重現外層收到晚到成功回應仍 exit 0，修到保留原生收據但以 WAIT 結束。U2 傳遞手選版號，無指定時沿用同場證據，並在正式指標可證明開跑前即存在時讀出當時版號。缺證回 unknown。U3 將 OPS-25 proof 摘要按原 SHA 還原到開發機持久私有目錄，驗摘要保留原列及字元十六進位，交固定命令給 Assistant。依 repo checks 及真 P4 程式讀合成資料驗收。正式機唯讀由 Assistant 外層代跑，回退用本票前的入口與清單。
+- OPS-27 第一輪修正：事後讀回與同場狀態只用來核對已證明的開跑版號。補了場次結束後換版的負件，沒有開跑證據就回 unknown。最後一份外層收據寫完才確認安全窗，跨窗改寫成 WAIT 並保留探針原件。
 - OPS-26 第二輪審查：原共用入口與 OPS-25 封存清單均相符。補上同場歷史讀回原件，開發端核 control pin／stdout SHA，正式端核同一 attempt ID、finish 路徑與 SHA、讀回時間。後一場覆寫站台狀態後仍可用這份原件。探針回傳後至收據完成都需留在安全窗。原件缺失時保留 unknown，不能拿較晚狀態當基準。
 - 2026-11-20 OPS-26：沿既有 outer-operate／readback 的正式身分與 SSH，新增專用唯讀入口。U1 釘住 OPS control manifest 與 JC-91 Git archive，按台北日期查 18:30 自然 full 的 start／finish，避排程及忙碌服務，僅解包到本次私有暫存。U2 以合成資料驗唯讀、選場次、WAIT_WINDOW 與 SHA 拒絕，保留原生 JSON 供 P4 私下讀取，由 Assistant 外層在審查後代跑。第一輪審查指出舊封存控制來源漂移及正式站台基準遺失。修正版用 OPS-26 專屬入口，保留原共用入口的 SHA，並依實體站台收據核對同一場次的基準。worker 不 SSH、不觸發排程。任何檢查失敗保留收據並停止，正式環境無須回退。
 - 2026-11-18 OPS-25：本人已核准部署 JC-84 主線包 c6095094（source 33a720c），取代舊 4fab4336。沿用 imap-carry 流程，新增封閉的 OPS-25 profile；只改 imap-carry/**、本計畫、docs/deploy/ops25-jc84.md 與必要檢查入口。U1 核 1415 檔、9 新增／9 修改／0 刪除、27 個原生拒收路徑及真 helper 離線正負件；U2 新 restore point、stage／activate／verify／rollback-check，回退 22c2821 且保留政策 fdcff679；U3 下一次自然 18:30 full 與日報唯讀讀回、持久 handoff、proof／review／ready。所有正式操作與 shared-context check 由 Assistant 外層代跑；本機／宿主檢查留本票原始log；worker 不 SSH、不 sudo、不手動觸發任何 producer。正式寫入仍只在 :14–:26／:44–:56 並避開 publisher、timer、writer；控制或 SHA 漂移即停，失敗證據保留，不以部署等同恢復。
