@@ -1,11 +1,12 @@
 import argparse
 import base64
 from contextlib import redirect_stdout
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import gzip
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import shutil
 import shlex
@@ -204,6 +205,24 @@ class UniverseRemovalTests(unittest.TestCase):
         put(status_path, status)
         self.assertIsNone(self.n['baseline_from_physical_site'](finish))
 
+    def test_current_pointer_only_supplies_a_baseline_if_it_predates_the_attempt(self):
+        self.fixture()
+        current = self.site / 'current'
+        release = '20261119-1510-12345678'
+        current.symlink_to('releases/' + release)
+        info = current.lstat()
+        site_link = (self.data / 'site').lstat()
+        at = datetime.fromtimestamp(info.st_ctime, tz=timezone.utc)
+        resolve = self.n['baseline_from_unchanged_current']
+        self.assertEqual(resolve({'startedAt': (at + timedelta(seconds=1)).isoformat()}),
+                         {'releaseId': release, 'source': 'unchanged-current-pointer',
+                          'currentPointer': {'mtimeNs': info.st_mtime_ns, 'ctimeNs': info.st_ctime_ns},
+                          'siteLink': {'mtimeNs': site_link.st_mtime_ns, 'ctimeNs': site_link.st_ctime_ns}})
+        self.assertIsNone(resolve({'startedAt': (at - timedelta(seconds=1)).isoformat()}))
+        current.unlink()
+        current.symlink_to('../releases/' + release)
+        self.assertIsNone(resolve({'startedAt': (at + timedelta(minutes=1)).isoformat()}))
+
     def test_historical_receipt_rejects_tampered_stdout_or_wrong_attempt(self):
         path = self.fixture()
         directory, historical = self.make_historical_receipt(path)
@@ -218,6 +237,28 @@ class UniverseRemovalTests(unittest.TestCase):
         native.write_bytes(native.read_bytes() + b' ')
         with self.assertRaisesRegex(RuntimeError, 'probe_baseline_receipt_provenance'):
             load_outer().read_baseline_receipt(directory, self.data)
+
+    def test_post_finish_readback_cannot_pick_release_after_rollback(self):
+        path = self.fixture()
+        _, historical = self.make_historical_receipt(path)
+        current = self.site / 'current'
+        current.symlink_to(historical['siteCurrent'])
+        switched = datetime.fromisoformat(DAY + 'T10:43:00+00:00').timestamp()
+        os.utime(current, (switched, switched), follow_symlinks=False)
+        status_path = self.site / 'status.json'
+        status = json.loads(status_path.read_bytes())
+        status['lastAttemptAt'] = status['lastFailure']['attemptedAt'] = DAY + 'T10:43:00Z'
+        put(status_path, status)
+
+        content = b'probe fixture'
+        self.n.update(PROBE_ARCHIVE_SHA=self.n['sha'](content), PROBE_ARCHIVE_BYTES=len(content),
+                      extract_probe=lambda *args: None)
+        output = json_bytes({'attempt': {'attemptId': FULL_ID}, 'code': CODE, 'baseline': {'releaseId': 'unknown'}})
+        node_result = subprocess.CompletedProcess([], 0, output, b'')
+        with patch.object(subprocess, 'run', return_value=node_result) as run:
+            receipt = self.n['execute_probe'](content, DAY, CODE, historical)
+        self.assertIsNone(receipt['baselineBinding'])
+        self.assertEqual(run.call_args.args[0][-1], CODE)
 
     def test_exact_proof_excerpt_binds_the_same_attempt(self):
         outer = load_outer()
@@ -236,6 +277,21 @@ class UniverseRemovalTests(unittest.TestCase):
         self.assertEqual(bound, {'releaseId': '20261119-1510-12345678',
                                  'readbackEvidence': {'source': 'OPS-25 proof v3 excerpt', 'sha256': digest}})
 
+    def test_default_receipt_is_outside_checkout_and_manual_override_skips_it(self):
+        path = self.fixture()
+        directory, historical = self.make_historical_receipt(path)
+        outer = load_outer()
+        root = self.root / 'persistent'
+        root.mkdir()
+        (root / DAY).mkdir()
+        args = argparse.Namespace(baseline_readback=None, baseline_release_id=None)
+        with patch.object(outer, 'BASELINE_READBACK_ROOT', root):
+            self.assertIsNone(outer.select_baseline_readback(args, DAY, self.data))
+            directory.rename(root / DAY)
+            self.assertEqual(outer.select_baseline_readback(args, DAY, self.data), historical)
+            args.baseline_release_id = '20261119-1640-01234567'
+            self.assertIsNone(outer.select_baseline_readback(args, DAY, self.data))
+
     def test_finish_recheck_crossing_the_window_cannot_return_success(self):
         path = self.fixture()
         content = b'probe fixture'
@@ -247,7 +303,8 @@ class UniverseRemovalTests(unittest.TestCase):
         def run(*args, **kwargs):
             nonlocal ran_node
             ran_node = True
-            return subprocess.CompletedProcess([], 0, json_bytes({'attempt': {'attemptId': FULL_ID}, 'code': CODE}), b'')
+            output = {'attempt': {'attemptId': FULL_ID}, 'code': CODE, 'baseline': {'releaseId': 'unknown'}}
+            return subprocess.CompletedProcess([], 0, json_bytes(output), b'')
 
         def finish_crosses_window(file):
             if file == path and ran_node:
@@ -260,6 +317,85 @@ class UniverseRemovalTests(unittest.TestCase):
             self.assertEqual(self.n['main']({'date': DAY, 'stockCode': CODE}, None), 75)
         self.assertTrue(ran_node)
         self.assertEqual(json.loads(output.getvalue())['status'], 'WAIT_WINDOW')
+
+    def test_outer_response_at_window_end_is_wait_and_retains_probe(self):
+        outer = load_outer()
+        manifest = HERE / 'ops26-control.manifest'
+        args = argparse.Namespace(control_manifest=manifest, expected_control_sha=outer.sha(manifest.read_bytes()),
+                                  date=DAY, stock_code=CODE, baseline_readback=None, baseline_release_id=None,
+                                  dry_run=False)
+        probe_bytes = json_bytes({
+            'attempt': {'tradeDate': DAY},
+            'baseline': {'tradeDate': 'unknown', 'releaseId': 'unknown', 'row': 'unknown'},
+            'profiles': {market: {'contains': False} for market in ['TWSE', 'TPEx']},
+            'officialActions': [],
+        })
+        native_bytes = json_bytes({
+            'status': self.n['PROBE_RECORDED'], 'mutationStarted': False, 'runtimeChanged': False,
+            'archiveSha256': self.n['PROBE_ARCHIVE_SHA'], 'archiveCommit': self.n['PROBE_COMMIT'],
+            'finishPath': 'synthetic', 'finishSha256': 'a' * 64, 'baselineBinding': None,
+            'probeStdoutBase64': base64.b64encode(probe_bytes).decode('ascii'),
+        })
+        sources = {
+            outer.NATIVE[-1]: self.n,
+            outer.LEGACY: {'shared_check': lambda directory: {'status': 'PASS'}},
+            outer.SSH: {'ssh_command': lambda *args: ['synthetic-ssh']},
+        }
+        self.n['build_probe_archive'] = lambda: b'synthetic'
+        for received_at, expected in [(self.at(18, 56, 59), 0), (self.at(18, 57), 75)]:
+            with self.subTest(received_at=received_at):
+                directory = self.root / str(received_at.minute)
+                directory.mkdir()
+                receipt = {'sshDispatched': False}
+                self.n['taipei_now'] = lambda: self.at(18, 56, 58)
+
+                def run(*args, **kwargs):
+                    self.n['taipei_now'] = lambda: received_at
+                    return subprocess.CompletedProcess([], 0, native_bytes, b'')
+
+                with patch.object(outer.os, 'uname', return_value=SimpleNamespace(nodename='jcv-code-dev')), \
+                        patch.object(outer, 'BASELINE_READBACK_ROOT', self.root / 'missing'), \
+                        patch.object(outer, 'load_verified', side_effect=lambda raw, name: sources[name]), \
+                        patch.object(outer.subprocess, 'run', side_effect=run), redirect_stdout(io.StringIO()):
+                    self.assertEqual(outer.perform(args, directory, receipt), expected)
+                self.assertEqual(receipt['status'], 'WAIT_WINDOW' if expected else 'REMOTE_RESULT_RECORDED')
+                self.assertEqual(receipt['nativeStatus'], self.n['PROBE_RECORDED'])
+                self.assertEqual((directory / 'stdout.txt').read_bytes(), native_bytes)
+                self.assertEqual((directory / 'probe.json').read_bytes(), probe_bytes)
+                self.assertEqual(receipt['probeSha256'], outer.sha(probe_bytes))
+                if expected:
+                    self.assertEqual(receipt['reasonCode'], 'remote_response_outside_window')
+
+    def test_outer_transport_receipt_crossing_window_is_wait(self):
+        outer = load_outer()
+        outer.REPO = self.root
+        now = self.at(18, 56, 59)
+        write = outer.write
+
+        def write_delayed(path, raw):
+            nonlocal now
+            write(path, raw)
+            if path.name == 'transport.json':
+                now = self.at(18, 57)
+
+        def perform(args, directory, receipt):
+            receipt.update(sshDispatched=True, status='REMOTE_RESULT_RECORDED', nativeStatus=self.n['PROBE_RECORDED'],
+                           windowEnd=self.at(18, 57).isoformat(), responseReceivedAt=now.isoformat())
+            write(directory / 'probe.json', b'original probe')
+            return 0
+
+        argv = ['outer', outer.PROBE_ACTION, '--control-manifest', 'manifest', '--expected-control-sha', 'test']
+        with patch.object(sys, 'argv', argv), patch.object(outer, 'perform', side_effect=perform), \
+                patch.object(outer, 'write', side_effect=write_delayed), \
+                patch.object(outer, 'datetime', wraps=datetime) as clock, redirect_stdout(io.StringIO()) as output:
+            clock.now.side_effect = lambda tz: now.astimezone(tz)
+            self.assertEqual(outer.main(), 75)
+        receipt = json.loads(output.getvalue())
+        self.assertEqual(receipt['status'], 'WAIT_WINDOW')
+        self.assertEqual(receipt['nativeStatus'], self.n['PROBE_RECORDED'])
+        directory = Path(receipt['directory'])
+        self.assertEqual(json.loads((directory / 'transport.json').read_bytes()), receipt)
+        self.assertEqual((directory / 'probe.json').read_bytes(), b'original probe')
 
     def test_fixed_ssh_wrapper_invokes_the_native_reader(self):
         outer = load_outer()
@@ -283,7 +419,8 @@ class UniverseRemovalTests(unittest.TestCase):
         self.addCleanup(host.stop)
         manifest = HERE / 'ops26-control.manifest'
         args = argparse.Namespace(action=outer.PROBE_ACTION, control_manifest=manifest, date=None,
-                                  stock_code=None, baseline_readback=None, expected_control_sha='0' * 64, dry_run=True)
+                                  stock_code=None, baseline_readback=None, baseline_release_id=None,
+                                  expected_control_sha='0' * 64, dry_run=True)
         receipt = {'sshDispatched': False}
         with patch.object(outer.subprocess, 'run', side_effect=AssertionError('unexpected process')):
             with self.assertRaisesRegex(RuntimeError, 'control_manifest_sha'):
@@ -295,14 +432,20 @@ class UniverseRemovalTests(unittest.TestCase):
         self.assertEqual(git.call_count, 1)
         self.assertEqual(git.call_args.args[0][3], 'archive')
         self.assertFalse(receipt['sshDispatched'])
+        args.baseline_release_id = '20261119-1640-01234567/../other'
+        with patch.object(outer.subprocess, 'run', side_effect=AssertionError('unexpected process')):
+            with self.assertRaisesRegex(RuntimeError, 'probe_baseline_release_id'):
+                outer.perform(args, self.root, receipt)
 
     def test_synthetic_data_unchanged_and_temporary_archive_removed(self):
         path = self.fixture()
+        opening = {'releaseId': '20261119-1510-12345678', 'source': 'unchanged-current-pointer'}
+        self.n['baseline_from_unchanged_current'] = lambda finish: opening.copy()
         if PINNED_P4:
             payload = self.n['build_probe_archive']()
         else:
             wanted = {'attempt': {'attemptId': FULL_ID, 'tradeDate': DAY},
-                      'baseline': {'tradeDate': '2026-11-13', 'row': STOCK},
+                      'baseline': {'releaseId': '20261119-1510-12345678', 'tradeDate': '2026-11-13', 'row': STOCK},
                       'profiles': {market: {'contains': False} for market in ['TWSE', 'TPEx']},
                       'officialActions': [{'url': self.n['TWSE_DELISTING'], 'candidates': [
                           {'rawRows': [ANNOUNCEMENT], 'rawSha256': 'a' * 64, 'fetchedAt': 'synthetic',
@@ -335,8 +478,7 @@ console.log(JSON.stringify({ ...""" + json.dumps(wanted, ensure_ascii=False) + "
         self.assertFalse(receipt['mutationStarted'])
         self.assertEqual(self.data_snapshot(), before)
         self.assertEqual((self.site / 'status.json').read_bytes(), before_status)
-        self.assertEqual(receipt['baselineBinding'],
-                         {'releaseId': '20261119-1510-12345678', 'siteStatusSha256': self.n['sha'](before_status)})
+        self.assertEqual(receipt['baselineBinding'], opening | {'siteStatusSha256': self.n['sha'](before_status)})
         self.assertEqual(len(calls), 1)
         self.assertFalse(calls[0].exists())
         native = base64.b64decode(receipt['probeStdoutBase64'])
@@ -350,7 +492,14 @@ console.log(JSON.stringify({ ...""" + json.dumps(wanted, ensure_ascii=False) + "
         summary = json.loads(output.getvalue())
         self.assertEqual(summary['attempt']['tradeDate'], DAY)
         self.assertEqual(summary['profiles'], {'TWSE': {'contains': False}, 'TPEx': {'contains': False}})
-        self.assertEqual(summary['baseline'], {'tradeDate': '2026-11-13', 'row': STOCK})
+        self.assertEqual(summary['baseline'], {
+            'releaseId': '20261119-1510-12345678', 'tradeDate': '2026-11-13', 'row': STOCK,
+            'rowCodePoints': {
+                'name': ['U+0054', 'U+0045', 'U+0053', 'U+0054', 'U+002D', 'U+004B', 'U+0059'],
+                'officialName': ['U+0054', 'U+0045', 'U+0053', 'U+0054', 'U+0020', 'U+80FD',
+                                 'U+6E90', 'U+6709', 'U+9650', 'U+516C', 'U+53F8'],
+            },
+        })
         self.assertEqual({tuple(row['acceptedByCurrentMatches']) for row in summary['twseDelistingCandidates']},
                          {(), (True,)})
         self.assertIn([ANNOUNCEMENT], [row['rawRows'] for row in summary['twseDelistingCandidates']])
@@ -363,16 +512,25 @@ console.log(JSON.stringify({ ...""" + json.dumps(wanted, ensure_ascii=False) + "
         restored = self.n['execute_probe'](payload, DAY, CODE, historical)
         self.assertEqual(self.data_snapshot(), before)
         self.assertEqual(status_path.read_bytes(), rewritten_status)
-        self.assertEqual(restored['baselineBinding'], {'releaseId': '20261119-1510-12345678',
-                                                        'readbackEvidence': historical['readbackEvidence']})
+        self.assertEqual(restored['baselineBinding'], opening | {'readbackEvidence': historical['readbackEvidence']})
+        manual = self.n['execute_probe'](payload, DAY, CODE, baseline_release_id='20261119-1510-12345678')
+        self.assertEqual(manual['baselineBinding'], {'releaseId': '20261119-1510-12345678',
+                                                     'source': 'operator-selected'})
+        self.assertEqual(manual['probeStdoutBase64'], restored['probeStdoutBase64'])
         if PINNED_P4:
             original = json.loads(native)
             fallback = json.loads(base64.b64decode(restored['probeStdoutBase64']))
             self.assertEqual(fallback['baseline'], original['baseline'])
             self.assertEqual(fallback['officialActions'], original['officialActions'])
+            self.n['baseline_from_unchanged_current'] = lambda finish: None
+            missing = self.n['execute_probe'](payload, DAY, CODE, historical)
+            self.assertIsNone(missing['baselineBinding'])
+            missing_summary = self.n['probe_summary'](json.loads(base64.b64decode(missing['probeStdoutBase64'])))
+            self.assertEqual(missing_summary['baseline'],
+                             dict.fromkeys(['releaseId', 'tradeDate', 'row', 'rowCodePoints'], 'unknown'))
         print('SYNTHETIC: data bytes/modes/mtime unchanged, temporary tree removed,'
               f' {"pinned P4 Node" if PINNED_P4 else "Node permission fixture"} returned the expected summary')
-        print('SYNTHETIC: preserved baseline after later STOP using exact attempt and finish SHA')
+        print('SYNTHETIC: verified opening-pointer binding and manual release ID, with row code points')
 
 
 if __name__ == '__main__':

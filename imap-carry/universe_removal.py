@@ -1,6 +1,6 @@
 """OPS-26 native reader. The fixed transport prepends common.py."""
 import base64
-from datetime import date, timedelta
+from datetime import date, timedelta, timezone
 import io
 import re
 import shutil
@@ -27,10 +27,11 @@ class ProbeWait(RuntimeError):
     pass
 
 
-def probe_args(day, code):
+def probe_args(day, code, baseline_release_id=None):
     require(re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}', day) and
             date.fromisoformat(day).isoformat() == day, 'probe_date')
     require(re.fullmatch(r'[0-9]{4}', code), 'probe_stock_code')
+    require(baseline_release_id is None or re.fullmatch(RELEASE, baseline_release_id), 'probe_baseline_release_id')
 
 
 def wait_reason(now):
@@ -57,12 +58,16 @@ def probe_window(now):
         raise ProbeWait(reason)
 
 
-def probe_budget(now):
+def probe_window_end(now):
     probe_window(now)
     next_minute = now.replace(second=0, microsecond=0) + timedelta(minutes=1)
     while not wait_reason(next_minute):
         next_minute += timedelta(minutes=1)
-    return min(90, (next_minute - now).total_seconds())
+    return next_minute
+
+
+def probe_budget(now):
+    return min(90, (probe_window_end(now) - now).total_seconds())
 
 
 def archive_checked(payload):
@@ -151,6 +156,36 @@ def baseline_from_readback(readback, path, finish_sha, finish):
     return {'releaseId': current[1], 'readbackEvidence': readback['readbackEvidence']}
 
 
+def baseline_from_unchanged_current(finish):
+    """Switching current atomically replaces the symlink and changes its inode timestamps."""
+    def stamp(path):
+        info = path.lstat()
+        require(stat.S_ISLNK(info.st_mode), 'probe_current_pointer_type')
+        return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
+
+    site_link = DATA / 'site'
+    pointer = SITE / 'current'
+    try:
+        site_before = stamp(site_link)
+        if SITE.resolve(strict=True) != SITE or site_link.resolve(strict=True) != SITE:
+            return None
+        before = stamp(pointer)
+        target = re.fullmatch('releases/(' + RELEASE + ')', os.readlink(pointer))
+        if not target or before != stamp(pointer) or site_before != stamp(site_link):
+            return None
+    except (OSError, RuntimeError):
+        return None
+    started = probe_instant(finish['startedAt']) - datetime(1970, 1, 1, tzinfo=timezone.utc)
+    start_ns = ((started.days * 86400 + started.seconds) * 1_000_000 + started.microseconds) * 1000
+    _, _, mtime, ctime = before
+    _, _, site_mtime, site_ctime = site_before
+    if max(mtime, ctime, site_mtime, site_ctime) < start_ns:
+        return {'releaseId': target[1], 'source': 'unchanged-current-pointer',
+                'currentPointer': {'mtimeNs': mtime, 'ctimeNs': ctime},
+                'siteLink': {'mtimeNs': site_mtime, 'ctimeNs': site_ctime}}
+    return None
+
+
 def check_probe_deadline():
     probe_window(taipei_now())
     check_deadline()
@@ -198,9 +233,9 @@ def trusted_probe_node():
     return resolved
 
 
-def execute_probe(payload, day, code, baseline_readback=None):
+def execute_probe(payload, day, code, baseline_readback=None, baseline_release_id=None):
     global DEADLINE
-    probe_args(day, code)
+    probe_args(day, code, baseline_release_id)
     probe_window(taipei_now())
     archive_checked(payload)
     host = identity()
@@ -208,11 +243,18 @@ def execute_probe(payload, day, code, baseline_readback=None):
     check_publishers_idle()
     node = trusted_probe_node()
     path, finish_sha, finish = find_full_finish(day)
-    baseline = baseline_from_physical_site(finish)
-    if baseline_readback is not None:
-        historical = baseline_from_readback(baseline_readback, path, finish_sha, finish)
-        require(baseline is None or baseline['releaseId'] == historical['releaseId'], 'probe_baseline_evidence_disagrees')
-        baseline = baseline or historical
+    if baseline_release_id is not None:
+        baseline = {'releaseId': baseline_release_id, 'source': 'operator-selected'}
+    else:
+        baseline = baseline_from_unchanged_current(finish)
+        historical = (baseline_from_readback(baseline_readback, path, finish_sha, finish)
+                      if baseline_readback is not None else None)
+        if baseline is not None:
+            # Same-attempt status and post-finish readbacks can corroborate the opening pointer.
+            for observation in (baseline_from_physical_site(finish), historical):
+                if observation is not None:
+                    require(baseline['releaseId'] == observation['releaseId'], 'probe_baseline_evidence_disagrees')
+                    baseline.update(observation)
     with tempfile.TemporaryDirectory(prefix='ops26-universe-', dir='/tmp') as temporary:
         directory = Path(temporary)
         extract_probe(payload, directory)
@@ -232,6 +274,8 @@ def execute_probe(payload, day, code, baseline_readback=None):
         check_probe_deadline()
         require(value['attempt']['attemptId'] == finish['attemptId'] and value['code'] == code and
                 sha(read(path)) == finish_sha, 'probe_finish_drift')
+        require(value['baseline']['releaseId'] == (baseline['releaseId'] if baseline else 'unknown'),
+                'probe_unverified_baseline_release')
     check_probe_deadline()
     return {'status': PROBE_RECORDED, 'mutationStarted': False, 'runtimeChanged': False,
             'identity': host, 'finishPath': str(path), 'finishSha256': finish_sha,
@@ -241,9 +285,20 @@ def execute_probe(payload, day, code, baseline_readback=None):
 
 
 def probe_summary(value):
+    baseline = {key: value['baseline'][key] for key in ['releaseId', 'tradeDate', 'row']}
+    row = baseline['row']
+    if isinstance(row, dict):
+        baseline['rowCodePoints'] = {}
+        for key in ['name', 'officialName']:
+            name = row.get(key)
+            baseline['rowCodePoints'][key] = (
+                [f'U+{ord(character):04X}' for character in name]
+                if isinstance(name, str) and name != 'unknown' else 'unknown')
+    else:
+        baseline['rowCodePoints'] = row
     return {
         'attempt': {'tradeDate': value['attempt']['tradeDate']},
-        'baseline': {key: value['baseline'][key] for key in ['tradeDate', 'row']},
+        'baseline': baseline,
         'profiles': {market: {'contains': value['profiles'][market]['contains']} for market in ['TWSE', 'TPEx']},
         'twseDelistingCandidates': [
             {**{key: row[key] for key in ['rawSha256', 'fetchedAt', 'rawRows']},
@@ -259,7 +314,7 @@ def main(policy, _deadline):
     try:
         probe_window(taipei_now())
         emit(execute_probe(sys.stdin.buffer.read(PROBE_ARCHIVE_BYTES + 1), policy['date'], policy['stockCode'],
-                           policy.get('baselineReadback')))
+                           policy.get('baselineReadback'), policy.get('baselineReleaseId')))
         return 0
     except Exception as error:
         reason = str(error) if isinstance(error, RuntimeError) else type(error).__name__

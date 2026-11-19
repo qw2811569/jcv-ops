@@ -7,7 +7,7 @@
     },
     {
       "path": "imap-carry/outer-operate-ops26.py",
-      "sha256": "ff1aeaeb0a7066c855e00263eee4943885374d39f53f1175fd8a5b705999862d"
+      "sha256": "bac46a962e83dd836b140726c0bce1a5439d53459f99647549be1e1e5f04e79a"
     },
     {
       "path": "imap-carry/outer-operate.py",
@@ -15,7 +15,7 @@
     },
     {
       "path": "imap-carry/universe_removal.py",
-      "sha256": "2de874d6a4d78b6e2f2785307ae75f4fea85c5ad951ab7402459c092c7d13258"
+      "sha256": "3dbc987213f41986577ca5f2f53ba371ae6cc8c576136b39e28af01e9562c710"
     },
     {
       "path": "imap-ledger/outer-probe-adoption-retry.py",
