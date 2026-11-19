@@ -1,5 +1,6 @@
 """Create a source manifest locally; never dispatch or install anything."""
 import importlib.util
+import argparse
 import json
 import os
 from pathlib import Path
@@ -11,13 +12,18 @@ spec.loader.exec_module(transport)
 
 
 def main():
-    raw = (json.dumps({'schema': 'imap.ops23-control/v1', 'files': [
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--profile', choices=['ops23', 'jc84'], default='ops23')
+    args = parser.parse_args()
+    task = 'ops25' if args.profile == 'jc84' else 'ops23'
+    names = transport.JC84_SOURCES if args.profile == 'jc84' else transport.SOURCES
+    raw = (json.dumps({'schema': 'imap.' + task + '-control/v1', 'files': [
         {'path': name, 'sha256': transport.sha((HERE / name).read_bytes())}
-        for name in sorted(transport.SOURCES)]}, indent=2) + '\n').encode()
+        for name in sorted(names)]}, indent=2) + '\n').encode()
     digest = transport.sha(raw)
     parent = HERE.parent / '.tmp'
     parent.mkdir(mode=0o700, exist_ok=True)
-    path = parent / ('ops23-control-' + digest + '.json')
+    path = parent / (task + '-control-' + digest + '.json')
     if path.exists():
         if path.read_bytes() != raw or path.is_symlink():
             raise RuntimeError('existing_manifest_mismatch')

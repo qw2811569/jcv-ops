@@ -27,6 +27,10 @@ REVIEWED_NEW_QUARTER = {'assemblyId': '5e7d7481df8d',
                        'receiptSha256': 'fdef9f4ec705edf7eccf9c1e2ca1639c18a54ff5b30b4a021bb4809764149ade'}
 DOMAIN = 'lecture/新手投資講座/industry-map/'
 DEADLINE = None
+TASK = 'ops23'
+OLD_FILES, NEW_FILES = 1394, 1406
+PRESERVED_POLICY_SHA = None
+DEPLOYMENT_FROM, DEPLOYMENT_UNTIL = '2026-11-18T09:14', '2026-11-18T18:20'
 POLICY = DATA / 'policies/filing-season-carry-forward.json'
 SERVICES = ['jcv-imap.service', 'jcv-imap-watchdog.service', 'jcv-imap-rollback.service',
             'jcv-imap-ledger.service', 'jcv-imap-ledger-export.service']

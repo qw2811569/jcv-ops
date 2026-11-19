@@ -116,11 +116,12 @@ def journal_binding(rows, report):
 
 def readback(point, phase='first'):
     identity_facts = identity()
-    require(point.parent == ROOT / 'backups' and re.fullmatch('ops23-[A-Za-z0-9+_-]+', point.name), 'point_path')
+    require(point.parent == ROOT / 'backups' and re.fullmatch(TASK + '-[A-Za-z0-9+_-]+', point.name), 'point_path')
     meta = point.lstat()
     require(stat.S_ISDIR(meta.st_mode) and meta.st_uid == 0 and stat.S_IMODE(meta.st_mode) == 0o700, 'point_owner')
-    installed = json.loads(read(point / 'installed.json'))
-    require(installed['candidate'] == NEW and installed['status'] == 'POLICY_INSTALLED_NATURAL_PUBLISH_PENDING', 'install_receipt')
+    installed = json.loads(read(point / ('activated.json' if PRESERVED_POLICY_SHA else 'installed.json')))
+    expected_status = 'ACTIVATED_POLICY_PRESERVED' if PRESERVED_POLICY_SHA else 'POLICY_INSTALLED_NATURAL_PUBLISH_PENDING'
+    require(installed['candidate'] == NEW and installed['status'] == expected_status, 'install_receipt')
     staged = json.loads(read(point / 'staged.json'))
     require(set(staged['controls']) == {str(ROOT / 'bin/imap-admin'), str(ROOT / 'approved-bundles.json')}, 'staged_control_set')
     for name, expected in BASELINE_CONTROLS.items():
@@ -133,7 +134,7 @@ def readback(point, phase='first'):
     for name, expected in BASELINE_UNITS.items():
         require(all(unit_rows[name].get(key, '') == value for key, value in expected.items()), 'readback_unit_drift')
     require((ROOT / 'current').resolve() == ROOT / 'releases' / NEW, 'program_pointer')
-    tree(ROOT / 'releases' / NEW, MANIFEST, 1406)
+    tree(ROOT / 'releases' / NEW, MANIFEST, NEW_FILES)
     require(sha(read(POLICY)) == installed['policySha256'], 'installed_policy_sha')
     installed_at = instant(installed['at'])
     attempt, phase_context = select_phase(scheduled_attempts(installed_at), installed_at, phase)
@@ -166,7 +167,8 @@ def readback(point, phase='first'):
     summary = {key: report.get(key) for key in ['attemptId', 'status', 'scope', 'historicalReplay',
                                                'releaseId', 'runDate', 'date', 'reasonCode', 'gates']}
     detail = report.get('stopDetail', {})
-    summary['stopDetail'] = {key: detail.get(key) for key in ['code', 'gate', 'step', 'affectedStockCodes']}
+    summary['stopDetail'] = {key: detail.get(key) for key in ['code', 'gate', 'step', 'affectedStockCodes', 'subcase', 'message']}
+    summary['message'] = report.get('message')
     result = {'status': 'NATURAL_ATTEMPT_STOP_RECORDED' if report['status'] == 'STOP' else 'NATURAL_ATTEMPT_RECORDED',
               **phase_context, 'at': datetime.now(ZoneInfo('Asia/Taipei')).isoformat(), 'fullAcceptance': False,
               'identity': identity_facts, 'mutationStarted': False, 'runtimeChanged': False,
@@ -211,6 +213,17 @@ def readback(point, phase='first'):
                        'publicInThisScope': direction is not None,
                        'filingStatus': direction.get('filingStatus') if direction else None})
     html = read(directory / 'index.html')
+    if PRESERVED_POLICY_SHA and scope == 'full':
+        for row in stocks:
+            carried = row['code'] == '2883'
+            require(row['period'] == ('2026Q2' if carried else '2026Q3'), 'jc84_stock_period')
+            if carried:
+                require(row['carryForward'] and row['filingStatus']
+                        and row['filingStatus'].get('label') == '財報：上季（新季尚未公布）'
+                        and row['filingStatus'].get('carryUntil') == '2026-12-03'
+                        and '財報：上季（新季尚未公布）'.encode() in html, 'jc84_carry_label')
+            else:
+                require(not row['carryForward'] and not row['filingStatus'], 'jc84_unexpected_carry')
     require(os.readlink(SITE / 'current') == 'releases/' + rid and sha(read(path)) == sha(raw), 'readback_changed')
     result.update(status='NATURAL_PUBLICATION_VERIFIED' if scope == 'full' else 'NATURAL_EARLY_PUBLICATION_VERIFIED_FULL_PENDING',
                   fullAcceptance=scope == 'full',
