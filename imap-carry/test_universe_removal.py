@@ -1,0 +1,252 @@
+import argparse
+import base64
+from contextlib import redirect_stdout
+from datetime import datetime
+import gzip
+import importlib.util
+import io
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+HERE = Path(__file__).resolve().parent
+DAY = '2026-11-19'
+CODE = '1589'
+STOCK = {'code': CODE, 'name': 'TEST-KY', 'officialName': 'TEST 能源有限公司', 'market': 'TWSE'}
+ANNOUNCEMENT = {'Code': CODE, 'Company': STOCK['officialName'], 'DelistingDate': '1151118'}
+FULL_ID = '11111111-1111-4111-8111-111111111111'
+NEXT_ID = '22222222-2222-4222-8222-222222222222'
+OTHER_ID = '33333333-3333-4333-8333-333333333333'
+PINNED_P4 = False
+
+
+def json_bytes(value):
+    return (json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2) + '\n').encode()
+
+
+def put(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(json_bytes(value))
+
+
+def sample_tar(script, raw):
+    stream = io.BytesIO()
+    with tarfile.open(fileobj=stream, mode='w') as archive:
+        member = tarfile.TarInfo(script)
+        member.size = len(raw)
+        archive.addfile(member, io.BytesIO(raw))
+    return stream.getvalue()
+
+
+def load_outer():
+    spec = importlib.util.spec_from_file_location('ops26_transport', HERE / 'outer-operate.py')
+    outer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(outer)
+    return outer
+
+
+class UniverseRemovalTests(unittest.TestCase):
+    def setUp(self):
+        self.n = {'__name__': 'ops26_offline'}
+        for name in ['common.py', 'universe_removal.py']:
+            exec(compile((HERE / name).read_bytes(), str(HERE / name), 'exec'), self.n)
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.data = self.root / 'data'
+        self.n['DATA'] = self.data
+        self.n['taipei_now'] = lambda: self.at(18, 44)
+        self.n['trusted_probe_node'] = lambda: Path(shutil.which('node'))
+        self.n['identity'] = lambda: {'instance/name': 'SYNTHETIC'}
+        self.n['check_publishers_idle'] = lambda: None
+
+    def at(self, hours, minutes, seconds=0, day=20):
+        return datetime(2026, 11, day, hours, minutes, seconds, tzinfo=self.n['TAIPEI'])
+
+    def attempt(self, aid=FULL_ID, day=DAY, clock='10:30', scope='full', scheduled=True,
+                historical=False, finish=True):
+        start = {'schema': 'imap.attempt/v1', 'attemptId': aid, 'startedAt': day + 'T' + clock + ':00.000Z'}
+        directory = self.data / 'runs/attempts'
+        put(directory / (aid + '-start.json'), {**start, 'state': 'started', 'scheduled': scheduled,
+                                               'historicalReplay': historical, 'runDate': day})
+        path = directory / (aid + '-finish.json')
+        if finish:
+            put(path, {**start, 'state': 'finished', 'finishedAt': day + 'T' + clock + ':40.000Z',
+                       'report': {'status': 'STOP', 'scope': scope, 'attemptId': aid, 'date': day,
+                                  'reasonCode': 'G-DATA-03', 'stopDetail': {'code': 'C05'}}})
+        return path
+
+    def cas(self, url, document, second):
+        raw = json_bytes(document)
+        digest = self.n['sha'](raw)
+        target = self.data / 'raw' / (digest + '.json.gz')
+        target.parent.mkdir(exist_ok=True)
+        target.write_bytes(gzip.compress(raw, mtime=0))
+        index = json_bytes({'schema': 'imap.raw-index/v1', 'url': url, 'sha256': digest,
+                            'bytes': len(raw), 'fetchedAt': DAY + f'T10:30:{second:02}.000Z'})
+        (self.data / 'indices' / (self.n['sha'](index) + '.json')).write_bytes(index)
+
+    def fixture(self):
+        path = self.attempt()
+        (self.data / 'indices').mkdir()
+        release = '20261119-1510-12345678'
+        market = {'schema': 'imap.market/v1', 'tradeDate': '2026-11-13', 'stocks': [STOCK]}
+        put(self.data / 'manifests' / (release + '.json'),
+            {'schema': 'imap.internal-release/v1', 'scope': 'critical-early', 'releaseId': release,
+             'inputs': {'fullMarketSha256': self.n['sha'](json_bytes(market))}})
+        put(self.data / 'calculations' / release / 'inputs.json',
+            {'scope': 'critical-early', 'releaseId': release, 'fullMarket': market})
+        at = DAY + 'T10:30:35.000Z'
+        put(self.data / 'site/status.json', {'schema': 'imap.status/v1', 'status': 'stopped', 'scope': 'full',
+                                             'reasonCode': 'G-DATA-03', 'activeReleaseId': release,
+                                             'lastAttemptAt': at,
+                                             'lastFailure': {'reasonCode': 'G-DATA-03', 'attemptedAt': at}})
+        for url in ['https://openapi.twse.com.tw/v1/opendata/t187ap03_L',
+                    'https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap03_O']:
+            self.cas(url, [{'公司代號': '9999', '公司簡稱': 'TEST', '產業別': 'TEST'}], 11)
+        self.cas(self.n['TWSE_DELISTING'], [ANNOUNCEMENT], 12)
+        self.cas(self.n['TWSE_DELISTING'], [], 13)
+        return path
+
+    def data_snapshot(self):
+        return {path.relative_to(self.data): (path.stat().st_mode, path.stat().st_mtime_ns,
+                                              path.read_bytes() if path.is_file() else None)
+                for path in self.data.rglob('*')}
+
+    def test_full_selector_uses_natural_taipei_slot_and_explicit_date(self):
+        first = self.attempt()
+        next_day = self.attempt(NEXT_ID, '2026-11-20')
+        self.attempt(OTHER_ID, clock='12:00')
+        self.attempt('44444444-4444-4444-8444-444444444444', clock='08:40', scope='critical-early')
+        self.attempt('55555555-5555-4555-8555-555555555555', clock='10:32', scheduled=False)
+        self.attempt('66666666-6666-4666-8666-666666666666', clock='10:32', historical=True)
+        self.assertEqual(self.n['find_full_finish'](DAY), (first, self.n['sha'](first.read_bytes()), FULL_ID))
+        self.assertEqual(self.n['find_full_finish']('2026-11-20')[0], next_day)
+
+    def test_selector_stops_on_absent_incomplete_ambiguous_or_mismatched_finish(self):
+        first = self.attempt(scope='critical-early')
+        with self.assertRaisesRegex(RuntimeError, 'probe_full_attempt_missing'):
+            self.n['find_full_finish'](DAY)
+        first = self.attempt()
+        self.attempt(OTHER_ID, clock='10:35', finish=False)
+        with self.assertRaisesRegex(RuntimeError, 'probe_natural_attempt_incomplete'):
+            self.n['find_full_finish'](DAY)
+        self.attempt(OTHER_ID, clock='10:35')
+        with self.assertRaisesRegex(RuntimeError, 'probe_full_attempt_ambiguous'):
+            self.n['find_full_finish'](DAY)
+        finish = json.loads(first.read_bytes())
+        finish['report']['attemptId'] = NEXT_ID
+        put(first, finish)
+        with self.assertRaisesRegex(RuntimeError, 'probe_attempt_pair'):
+            self.n['find_full_finish'](DAY)
+
+    def test_windows_reject_watchdog_and_publisher_with_boundary_budget(self):
+        for hour, minute in [(12, 5), (12, 13), (12, 27), (12, 35), (12, 43), (12, 57),
+                             (15, 14), (15, 44), (16, 14), (16, 44), (22, 44)]:
+            with self.subTest(hour=hour, minute=minute):
+                self.assertTrue(self.n['wait_reason'](self.at(hour, minute)))
+        for hour, minute in [(12, 14), (12, 26), (12, 44), (12, 56), (15, 21), (16, 51), (18, 44)]:
+            self.assertIsNone(self.n['wait_reason'](self.at(hour, minute)))
+        self.assertIsNone(self.n['wait_reason'](self.at(10, 14, day=21)))
+        self.assertEqual(self.n['probe_budget'](self.at(12, 26, 45)), 15)
+
+    def test_native_window_and_archive_sha_stop_before_identity_or_temp(self):
+        self.n['identity'] = lambda: self.fail('host identity or extraction reached')
+        self.n['taipei_now'] = lambda: self.at(12, 5)
+        with patch.object(sys, 'argv', ['ops26-native']), patch.object(sys, 'stdin', object()), \
+                redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(self.n['probe_main'](), 75)
+        self.assertEqual(json.loads(output.getvalue())['status'], 'WAIT_WINDOW')
+        self.n['taipei_now'] = lambda: self.at(18, 44)
+        with self.assertRaisesRegex(RuntimeError, 'probe_archive_sha'):
+            self.n['execute_probe'](b'I' * self.n['PROBE_ARCHIVE_BYTES'], DAY, CODE)
+
+    def test_control_manifest_and_local_archive_sha_fail_before_ssh(self):
+        outer = load_outer()
+        host = patch.object(outer.os, 'uname', return_value=SimpleNamespace(nodename='jcv-code-dev'))
+        host.start()
+        self.addCleanup(host.stop)
+        manifest = HERE / 'ops26-control.manifest'
+        args = argparse.Namespace(action=outer.PROBE_ACTION, control_manifest=manifest, date=None,
+                                  stock_code=None, expected_control_sha='0' * 64, dry_run=True)
+        dispatched = {'sent': False}
+        with patch.object(outer.subprocess, 'run', side_effect=AssertionError('unexpected process')):
+            with self.assertRaisesRegex(RuntimeError, 'control_manifest_sha'):
+                outer.perform(args, self.root, dispatched)
+        args.expected_control_sha = outer.sha(manifest.read_bytes())
+        with patch.object(outer.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, b'bad', b'')) as git:
+            with self.assertRaisesRegex(RuntimeError, 'probe_archive_sha'):
+                outer.perform(args, self.root, dispatched)
+        self.assertEqual(git.call_count, 1)
+        self.assertEqual(git.call_args.args[0][3], 'archive')
+        self.assertFalse(dispatched['sent'])
+
+    def test_synthetic_data_unchanged_and_temporary_archive_removed(self):
+        path = self.fixture()
+        if PINNED_P4:
+            payload = self.n['build_probe_archive']()
+        else:
+            wanted = {'attempt': {'attemptId': FULL_ID, 'tradeDate': DAY},
+                      'baseline': {'tradeDate': '2026-11-13', 'row': STOCK},
+                      'profiles': {market: {'contains': False} for market in ['TWSE', 'TPEx']},
+                      'officialActions': [{'url': self.n['TWSE_DELISTING'], 'candidates': [
+                          {'rawRows': [ANNOUNCEMENT], 'rawSha256': 'a' * 64, 'fetchedAt': 'synthetic',
+                           'rows': [{'acceptedByCurrentMatches': True}]},
+                          {'rawRows': [], 'rawSha256': 'b' * 64, 'fetchedAt': 'synthetic', 'rows': []},
+                      ]}]}
+            script = ("""import assert from 'node:assert/strict';
+import { readFileSync, writeFileSync } from 'node:fs';
+const [root, finish, code] = process.argv.slice(2);
+assert.equal(JSON.parse(readFileSync(finish)).report.attemptId, """ + json.dumps(FULL_ID) + """);
+assert.throws(() => writeFileSync(root + '/forbidden', 'x'), { code: 'ERR_ACCESS_DENIED' });
+console.log(JSON.stringify({ ...""" + json.dumps(wanted, ensure_ascii=False) + """, code }, null, 2));""")
+            payload = sample_tar(self.n['PROBE_SCRIPT'], script.encode())
+            self.n.update(PROBE_ARCHIVE_SHA=self.n['sha'](payload), PROBE_ARCHIVE_BYTES=len(payload))
+        before = self.data_snapshot()
+        calls = []
+        run = subprocess.run
+
+        def observe(argv, **kwargs):
+            calls.append(kwargs['cwd'])
+            self.assertEqual(kwargs['cwd'].stat().st_mode & 0o777, 0o700)
+            return run(argv, **kwargs)
+
+        with patch.object(subprocess, 'run', side_effect=observe):
+            receipt = self.n['execute_probe'](payload, DAY, CODE)
+        self.assertEqual(receipt['status'], self.n['PROBE_RECORDED'])
+        self.assertEqual(receipt['finishPath'], str(path))
+        self.assertFalse(receipt['mutationStarted'])
+        self.assertEqual(self.data_snapshot(), before)
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(calls[0].exists())
+        native = base64.b64decode(receipt['probeStdoutBase64'])
+        self.assertTrue(native.endswith(b'\n'))
+        with redirect_stdout(io.StringIO()) as output:
+            retained = load_outer().record_probe(self.root, self.n, receipt)
+        stored = self.root / 'probe.json'
+        self.assertEqual(stored.read_bytes(), native)
+        self.assertEqual(stored.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(retained['probeSha256'], self.n['sha'](native))
+        summary = json.loads(output.getvalue())
+        self.assertEqual(summary['attempt']['tradeDate'], DAY)
+        self.assertEqual(summary['profiles'], {'TWSE': {'contains': False}, 'TPEx': {'contains': False}})
+        self.assertEqual(summary['baseline'], {'tradeDate': '2026-11-13', 'row': STOCK})
+        self.assertEqual({tuple(row['acceptedByCurrentMatches']) for row in summary['twseDelistingCandidates']},
+                         {(), (True,)})
+        self.assertIn([ANNOUNCEMENT], [row['rawRows'] for row in summary['twseDelistingCandidates']])
+        print('SYNTHETIC: data bytes/modes/mtime unchanged, temporary tree removed,'
+              f' {"pinned P4 Node" if PINNED_P4 else "Node permission fixture"} returned the expected summary')
+
+
+if __name__ == '__main__':
+    if '--pinned-p4' in sys.argv:
+        sys.argv.remove('--pinned-p4')
+        PINNED_P4 = True
+    unittest.main(verbosity=2)

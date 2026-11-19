@@ -1,0 +1,17 @@
+{
+  "schema": "imap.ops26-control/v1",
+  "files": [
+    {
+      "path": "common.py",
+      "sha256": "9d79d852df9526a1ec7d5f90ae6832a76516184c974dc2643ccddf748e29f130"
+    },
+    {
+      "path": "outer-operate.py",
+      "sha256": "df8079f264d916719a9e5bb08030cb38be4b322562f487d19ffacfffc5d07d7e"
+    },
+    {
+      "path": "universe_removal.py",
+      "sha256": "62ed2eb6bfffe520556cfc2cd5b1e66891c2d47c487acc3b3d793daa000b8319"
+    }
+  ]
+}
