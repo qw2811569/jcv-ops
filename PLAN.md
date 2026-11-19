@@ -103,8 +103,14 @@ files: [imap-monitor/**, docs/ops17-monitor.md, scripts/check.py]
 - [x] 核對 JC-84 封包並備妥接收與回退入口 {#ops25-receive}
   by: codex
   tech: 23:14外層shared-context PASS／revision139；真inspect stdout SHA與helper匯出一致，approved清單1249 bytes／10b68f5b已釘。實際helper離線接收原拒3／新拒0，27例外改bytes並重算manifest仍拒，bindings相同；九操作dry-run全不dispatch。最新續令限定11/19白天，入口09:14～18:20。舊包22:40已LOCAL_PUBLISHED/full且siteStatus新版，不能算新包成果；仍未部署、不ready，待最終checks與獨立審查。
-- [ ] 由外層部署並保全新還原點 {#ops25-deploy}
-- [ ] 核自然地圖與日報結果並交付證據 {#ops25-proof}
+- [x] 由外層部署並保全新還原點 {#ops25-deploy}
+  by: codex
+  tech: 11/19 09:14外層backup成功，point ops25-20261119T091404+0800-0fea66e7；worker核transport/stdout/stderr/source SHA、20份control bytes/mode/SHA、政策1593 bytes/998:998/0600/fdcff679及時段一致，runtimeChanged=false。現用包與政策未切換；已由真收據產生stage固定命令，待外層安全窗執行。R1在4b0a2ce記錄1/2、無findings；本輪只更新進度，不改已審部署來源。
+  tech: 11/19 10:44外層stage成功，收據024408Z-c37161b3；worker核stdout/stderr/source/payload/manifest/delta SHA及27條例外、bindings、helper d1e7cd0b吻合，current仍51b3d69e；只完成放包與精確接收控制更新，尚未activate。固定三步命令已備於.tmp/ops25-commands-from-backup.json，外層逐條成功才往下；WAIT等時段、STOP保全收據，不自動rollback。
+  tech: 11/19 11:14外層activate/verify/rollback-check三步成功；worker已核各transport/stdout/stderr/source SHA與point/control，candidate=c6095094、manifest304313f4、bindings兩值不變、政策fdcff679。rollback target/previousTar=51b3d69e、removePolicySha256=null、preservePolicySha256=fdcff679；只核可回退，未實際rollback。原件索引.tmp/ops25-deployment-verified.json。
+- [~] 核自然地圖與日報結果並交付證據 {#ops25-proof}
+  by: codex
+  tech: 固定持久交接腳本.tmp/ops25-save-handoff.sh已備、未執行；只用四份部署成功收據與新backup保存ops25-handoff，命令指向主線，既存即停。15:44後早版、18:44後full與ledger唯讀腳本已備於.tmp/ops25-{readback,readback-full,ledger-readback}.sh；不手動觸發producer。持久交接、自然驗收、proof預覽、最終提交/R2/ready仍待，不把部署當恢復。
 - 2026-11-18 OPS-23 唯讀補讀：18:30 full仍STOP G-CAL-01／S3，16:10與16:40為G-DATA-05，網站仍10/30；全部場次與原早版STOP已保留Proof。Assistant/P4要求本票新增固定probe，只讀三個指定attempt的finish／可選failure、16:10官方收盤CAS之21個關鍵股原值、18:30官方來源市場狀態與目前input-manifest evaluationDate；不取鎖、不執行Node／publisher、不連外抓資料、不落正式檔、不輸出研究全文。依時間窗關聯的索引明標推定，未保存的message/cause/marketStatus照實缺席，不拿最新raw冒充原場次。所有checks與正式probe由Assistant外層代跑；新commit最終ready仍需新增審查，先不ready，等待P4判讀是否另票修正。
 - 2026-11-18 OPS-23 政策差異：stage／activate／verify 已成功，bindings符合、rollback-ready。組裝 `20261118T052410Z-11dc8bf2` 原工具 exitCode0/PASS，但本票三股全carry預期攔下；P4與Assistant確認6781／2327已有2026Q3、只2883沿用2026Q2至12/3是原核准子集，可以安裝，不再問本人。只補綁定此 assemblyId／policy SHA／receipt SHA 的明確確認旗標，保留原政策與operator receipt，不重assemble；REJECTED、非零、其他profile及來源過期仍拒收。新commit需外層checks與Assistant新增一輪最終審查，worker不SSH、不跑checks。
 - 2026-11-18 OPS-23 stage 停點：12:44 inspect／backup 成功，point `ops23-20261118T124450+0800-55302c7d`；12:45 stage 因 `candidate_gate_paths` 停止，runtimeChanged=false，未切 release。U2 修正僅限精確 ledger/recompute-2027.mjs 路徑及固定 SHA、寫入前真 helper scope 驗證、保留首敗 stage-intent 的同點續作，以及新工具讀取舊已驗 backup 收據的明確相容門。外層匯出 control-15 原件後才確認完整拒收清單；checks 全交 Assistant。依 Assistant 最新續令目標改 18:30 前；P4 操作卡沒有 15:00 截止，新工具仍保留原安全窗口與 publisher／timer／writer／鎖門，另經外層 checks 及新增 xhigh review 才續 stage。不重 backup、不刪首敗證據、不放寬 package SHA 或目錄 scope。

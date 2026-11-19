@@ -1,6 +1,6 @@
 # OPS-25：部署 JC-84 主線包
 
-新包尚未裝上；舊包已在 11/18 22:40 自然 full 發布，帳本尚未證明恢復。本人不用操作；正式命令由 Assistant 外層執行，worker 在本票工作樹準備與核收據。地圖這次恢復發生在 JC-84 部署前，不能算成新包的成果。
+新包已於 11/19 11:14 裝上，政策與 bindings 不變，回退可用性已驗；新包自然 full 與帳本恢復尚待驗證。本人不用操作；正式命令由 Assistant 外層執行。舊包已在 11/18 22:40 自然 full 發布，地圖那次恢復發生在 JC-84 部署前，不能算成新包的成果。
 
 ## 授權與原件
 
@@ -68,4 +68,10 @@ OPS-24 查到舊 pending 保存 `/opt/jcv-imap/releases/07ae…`。P4 操作卡�
 
 同次 inspect 只讀到舊包22:40 latest=LOCAL_PUBLISHED／scope=full、releaseId `20261118-2240-2b567d91`，siteStatus activeReleaseId相同、status=normal、consecutiveFailures=0。這證明讀回時網站已改版，尚未核該場次不可變start／finish、fullAcceptance及瀏覽器畫面；不冒充新包驗收。
 
-尚未證明：新 restore point、stage／activate／verify、政策在新 runtime 有效、rollback ready、新包自然發布與網站畫面、自然日報不再 adoption-retry ledger_failed、持久交接、最終獨立審查與 proof。沒有正式寫入或手動 producer 執行。
+11/19 09:14 backup、10:44 stage、11:14 activate／verify／rollback-check 均由外層成功執行。worker已逐份核transport／stdout／stderr／source SHA、control pin及point：`/opt/jcv-imap/backups/ops25-20261119T091404+0800-0fea66e7`。20份控制檔與政策保存一致，stage候選／manifest／差集／27例外完全相符，activate及verify確認current為c6095094包、bindings不變、政策fdcff679仍在。rollback-check target與previousTar均51b3d69e，removePolicySha256=null、preservePolicySha256=fdcff679；未實際回退。
+
+部署原件在 `.tmp/ops25-operation-receipts/`：backup `20261119T011402Z-e4f7b741`、stage `20261119T024408Z-c37161b3`、activate `20261119T031400Z-bb43f247`、verify `20261119T031405Z-4e5b4f3d`、rollback-check `20261119T031407Z-f8a1b7a2`。獨立核對摘要是 `.tmp/ops25-{backup,stage,deployment}-verified.json`。R1在4b0a2ce記錄1/2，無findings；後續只更新進度文件，已審部署來源與control pin不變。
+
+持久交接的固定入口：外層執行 `sh .tmp/ops25-save-handoff.sh`，預期PERSISTENT_HANDOFF_SAVED_READ_ONLY，既存目的地即停；不SSH、不寫正式機。尚未產生的自然驗收收據不放進此次封存。合併更新主線後才跑交接目錄verify-mainline.py，預期CONTROL_SOURCES_SHA_PASS。合併前的自然讀回仍用本工作樹 `.tmp/ops25-readback.sh`、`.tmp/ops25-readback-full.sh`、`.tmp/ops25-ledger-readback.sh`；前者15:44後，後兩者18:44後，逐條執行，不手動跑producer。
+
+尚未證明：新包自然發布與網站畫面、自然日報不再 adoption-retry ledger_failed、持久交接實際產出、最終提交的獨立審查與 proof、真正回退。沒有手動執行任何producer，尚未ready。
