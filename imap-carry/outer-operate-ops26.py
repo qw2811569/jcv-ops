@@ -15,6 +15,9 @@ SSH = 'imap-ledger/outer-probe-adoption-retry.py'
 NATIVE = ['imap-carry/common.py', 'imap-carry/universe_removal.py']
 SOURCES = {*NATIVE, LEGACY, SSH, 'imap-carry/outer-operate-ops26.py'}
 PROBE_ACTION = 'probe-universe-removal'
+OPS25_CONTROL_SHA = 'ed84ed52f5b70ef9c62d96f5f899a909d0dceb6f515f22fb2e6fdfd81b21002a'
+PRODUCTION_IDENTITY = {'instance/name': 'jcv-dev', 'project/project-id': 'jcv-dev-joyce-20260605',
+                       'instance/id': '6713727124463636319'}
 
 
 def sha(raw):
@@ -54,6 +57,31 @@ def load_verified(source, path):
     return namespace
 
 
+def read_baseline_receipt(directory):
+    if directory.resolve(strict=True) != directory:
+        raise RuntimeError('probe_baseline_receipt_path')
+    files = [directory / name for name in ['transport.json', 'stdout.txt']]
+    if any(path.is_symlink() or not path.is_file() for path in files):
+        raise RuntimeError('probe_baseline_receipt_files')
+    transport_raw, native_raw = (path.read_bytes() for path in files)
+    transport, native = json.loads(transport_raw), json.loads(native_raw)
+    digest = sha(native_raw)
+    status = 'NATURAL_ATTEMPT_STOP_RECORDED'
+    if (transport.get('action') != 'readback' or transport.get('readbackPhase') != 'full'
+            or transport.get('status') != 'REMOTE_RESULT_RECORDED' or transport.get('nativeStatus') != status
+            or transport.get('controlManifestSha256') != OPS25_CONTROL_SHA or transport.get('stdoutSha256') != digest
+            or transport.get('sshDispatched') is not True or transport.get('sshExitCode') != 0
+            or transport.get('mutationStarted') is not False or native.get('mutationStarted') is not False
+            or native.get('runtimeChanged') is not False or native.get('status') != status
+            or native.get('readbackPhase') != 'full' or native.get('identity') != PRODUCTION_IDENTITY
+            or native.get('scheduled') is not True or native['attempt']['scope'] != 'full'
+            or native['attempt']['status'] != 'STOP' or len(native['journalInvocation']) != 1):
+        raise RuntimeError('probe_baseline_receipt_provenance')
+    return {'attemptId': native['attempt']['attemptId'], 'finishPath': native['finishPath'],
+            'finishSha256': native['finishSha256'], 'siteCurrent': native['siteCurrent'],
+            'readbackAt': native['at'], 'readbackStdoutSha256': digest}
+
+
 def record_probe(directory, probe, value):
     if value['archiveSha256'] != probe['PROBE_ARCHIVE_SHA'] or value['archiveCommit'] != probe['PROBE_COMMIT']:
         raise RuntimeError('probe_native_archive_binding')
@@ -81,6 +109,15 @@ def perform(args, directory, receipt):
         if reason:
             receipt.update(status='WAIT_WINDOW', reasonCode=reason)
             return 75
+    baseline_path = args.baseline_readback
+    if baseline_path is None:
+        default_receipt = REPO / '.tmp/ops26-baseline-readbacks' / day
+        if default_receipt.exists() or default_receipt.is_symlink():
+            baseline_path = default_receipt
+    if baseline_path is not None:
+        baseline_path = baseline_path.absolute()
+    baseline = read_baseline_receipt(baseline_path) if baseline_path is not None else None
+    receipt['baselineReadbackSha256'] = baseline['readbackStdoutSha256'] if baseline else None
     payload = probe['build_probe_archive']()
     receipt.update(payloadBytes=len(payload), payloadSha256=sha(payload))
     if args.dry_run:
@@ -91,7 +128,7 @@ def perform(args, directory, receipt):
     if reason:
         receipt.update(status='WAIT_WINDOW', reasonCode=reason)
         return 75
-    policy = json.dumps({'date': day, 'stockCode': code}).encode()
+    policy = json.dumps({'date': day, 'stockCode': code, 'baselineReadback': baseline}).encode()
     argv = load_verified(source[SSH], SSH)['ssh_command'](native, policy, None)
     receipt['sshDispatched'] = True
     try:
@@ -120,6 +157,7 @@ def main():
     parser.add_argument('--expected-control-sha', required=True)
     parser.add_argument('--date')
     parser.add_argument('--stock-code')
+    parser.add_argument('--baseline-readback', type=Path)
     parser.add_argument('--dry-run', action='store_true')
     args = parser.parse_args()
     directory = REPO / '.tmp/ops26-operation-receipts' / (

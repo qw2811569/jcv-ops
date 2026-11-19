@@ -20,6 +20,7 @@ PROBE_RECORDED = 'READONLY_UNIVERSE_REMOVAL_RECORDED'
 TWSE_DELISTING = 'https://openapi.twse.com.tw/v1/company/suspendListingCsvAndHtml'
 TAIPEI = ZoneInfo('Asia/Taipei')
 ATTEMPT = r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}'
+RELEASE = r'[0-9]{8}-[0-9]{4}-[a-f0-9]{8}'
 
 
 class ProbeWait(RuntimeError):
@@ -131,12 +132,27 @@ def baseline_from_physical_site(finish):
         release = status['activeReleaseId']
         if (status['schema'] == 'imap.status/v1' and status['status'] == 'stopped' and status['scope'] == 'full'
                 and status['reasonCode'] == failure['reasonCode'] == report['reasonCode']
-                and at == failure['attemptedAt'] and re.fullmatch(r'[0-9]{8}-[0-9]{4}-[a-f0-9]{8}', release)
+                and at == failure['attemptedAt'] and re.fullmatch(RELEASE, release)
                 and probe_instant(finish['startedAt']) <= probe_instant(at) <= probe_instant(finish['finishedAt'])):
             return {'releaseId': release, 'siteStatusSha256': sha(raw)}
     except (OSError, ValueError, KeyError, TypeError, RuntimeError):
         pass
     return None
+
+
+def baseline_from_readback(readback, path, finish_sha, finish):
+    current = re.fullmatch('releases/(' + RELEASE + ')', readback['siteCurrent'])
+    slot_end = probe_instant(finish['startedAt']).astimezone(TAIPEI).replace(hour=20, minute=0, second=0, microsecond=0)
+    require(current and readback['attemptId'] == finish['attemptId'] and readback['finishPath'] == str(path)
+            and readback['finishSha256'] == finish_sha and finish['report']['status'] == 'STOP'
+            and probe_instant(finish['finishedAt']) <= probe_instant(readback['readbackAt']) < slot_end,
+            'probe_baseline_readback_attempt')
+    return {'releaseId': current[1], 'readbackStdoutSha256': readback['readbackStdoutSha256']}
+
+
+def check_probe_deadline():
+    probe_window(taipei_now())
+    check_deadline()
 
 
 def check_publishers_idle():
@@ -181,7 +197,7 @@ def trusted_probe_node():
     return resolved
 
 
-def execute_probe(payload, day, code):
+def execute_probe(payload, day, code, baseline_readback=None):
     global DEADLINE
     probe_args(day, code)
     probe_window(taipei_now())
@@ -192,6 +208,10 @@ def execute_probe(payload, day, code):
     node = trusted_probe_node()
     path, finish_sha, finish = find_full_finish(day)
     baseline = baseline_from_physical_site(finish)
+    if baseline_readback is not None:
+        historical = baseline_from_readback(baseline_readback, path, finish_sha, finish)
+        require(baseline is None or baseline['releaseId'] == historical['releaseId'], 'probe_baseline_evidence_disagrees')
+        baseline = baseline or historical
     with tempfile.TemporaryDirectory(prefix='ops26-universe-', dir='/tmp') as temporary:
         directory = Path(temporary)
         extract_probe(payload, directory)
@@ -208,8 +228,10 @@ def execute_probe(payload, day, code):
                                 capture_output=True, timeout=remaining)
         require(result.returncode == 0, 'probe_node_failed')
         value = json.loads(result.stdout)
+        check_probe_deadline()
         require(value['attempt']['attemptId'] == finish['attemptId'] and value['code'] == code and
                 sha(read(path)) == finish_sha, 'probe_finish_drift')
+    check_probe_deadline()
     return {'status': PROBE_RECORDED, 'mutationStarted': False, 'runtimeChanged': False,
             'identity': host, 'finishPath': str(path), 'finishSha256': finish_sha,
             'archiveSha256': PROBE_ARCHIVE_SHA, 'archiveCommit': PROBE_COMMIT,
@@ -235,7 +257,8 @@ def probe_summary(value):
 def main(policy, _deadline):
     try:
         probe_window(taipei_now())
-        emit(execute_probe(sys.stdin.buffer.read(PROBE_ARCHIVE_BYTES + 1), policy['date'], policy['stockCode']))
+        emit(execute_probe(sys.stdin.buffer.read(PROBE_ARCHIVE_BYTES + 1), policy['date'], policy['stockCode'],
+                           policy.get('baselineReadback')))
         return 0
     except Exception as error:
         reason = str(error) if isinstance(error, RuntimeError) else type(error).__name__

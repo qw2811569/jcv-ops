@@ -124,6 +124,22 @@ class UniverseRemovalTests(unittest.TestCase):
                                               path.read_bytes() if path.is_file() else None)
                 for path in self.data.rglob('*')}
 
+    def make_historical_receipt(self, path):
+        outer = load_outer()
+        status = 'NATURAL_ATTEMPT_STOP_RECORDED'
+        directory = self.root / 'readback'
+        raw = json_bytes({'status': status, 'attempt': {'attemptId': FULL_ID, 'scope': 'full', 'status': 'STOP'},
+                          'readbackPhase': 'full', 'identity': outer.PRODUCTION_IDENTITY, 'scheduled': True,
+                          'finishPath': str(path), 'finishSha256': self.n['sha'](path.read_bytes()),
+                          'siteCurrent': 'releases/20261119-1510-12345678', 'at': DAY + 'T10:44:05.000Z',
+                          'journalInvocation': ['1' * 32], 'mutationStarted': False, 'runtimeChanged': False})
+        put(directory / 'transport.json', {'action': 'readback', 'status': 'REMOTE_RESULT_RECORDED',
+                                           'nativeStatus': status, 'readbackPhase': 'full',
+                                           'controlManifestSha256': outer.OPS25_CONTROL_SHA, 'stdoutSha256': outer.sha(raw),
+                                           'sshDispatched': True, 'sshExitCode': 0, 'mutationStarted': False})
+        (directory / 'stdout.txt').write_bytes(raw)
+        return directory, outer.read_baseline_receipt(directory)
+
     def test_full_selector_uses_natural_taipei_slot_and_explicit_date(self):
         first = self.attempt()
         next_day = self.attempt(NEXT_ID, '2026-11-20')
@@ -188,6 +204,46 @@ class UniverseRemovalTests(unittest.TestCase):
         put(status_path, status)
         self.assertIsNone(self.n['baseline_from_physical_site'](finish))
 
+    def test_historical_receipt_rejects_tampered_stdout_or_wrong_attempt(self):
+        path = self.fixture()
+        directory, historical = self.make_historical_receipt(path)
+        finish_sha = self.n['sha'](path.read_bytes())
+        finish = json.loads(path.read_bytes())
+        wanted = {'releaseId': '20261119-1510-12345678', 'readbackStdoutSha256': historical['readbackStdoutSha256']}
+        self.assertEqual(self.n['baseline_from_readback'](historical, path, finish_sha, finish), wanted)
+        for key, wrong in [('attemptId', NEXT_ID), ('finishSha256', '0' * 64), ('readbackAt', DAY + 'T12:00:05Z')]:
+            with self.subTest(key=key), self.assertRaisesRegex(RuntimeError, 'probe_baseline_readback_attempt'):
+                self.n['baseline_from_readback'](historical | {key: wrong}, path, finish_sha, finish)
+        native = directory / 'stdout.txt'
+        native.write_bytes(native.read_bytes() + b' ')
+        with self.assertRaisesRegex(RuntimeError, 'probe_baseline_receipt_provenance'):
+            load_outer().read_baseline_receipt(directory)
+
+    def test_finish_recheck_crossing_the_window_cannot_return_success(self):
+        path = self.fixture()
+        content = b'probe fixture'
+        self.n.update(PROBE_ARCHIVE_SHA=self.n['sha'](content), PROBE_ARCHIVE_BYTES=len(content),
+                      extract_probe=lambda *args: None)
+        read = self.n['read']
+        ran_node = False
+
+        def run(*args, **kwargs):
+            nonlocal ran_node
+            ran_node = True
+            return subprocess.CompletedProcess([], 0, json_bytes({'attempt': {'attemptId': FULL_ID}, 'code': CODE}), b'')
+
+        def finish_crosses_window(file):
+            if file == path and ran_node:
+                self.n['taipei_now'] = lambda: self.at(18, 57)
+            return read(file)
+
+        self.n['read'] = finish_crosses_window
+        with patch.object(subprocess, 'run', side_effect=run), \
+                patch.object(sys, 'stdin', SimpleNamespace(buffer=io.BytesIO(content))), redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(self.n['main']({'date': DAY, 'stockCode': CODE}, None), 75)
+        self.assertTrue(ran_node)
+        self.assertEqual(json.loads(output.getvalue())['status'], 'WAIT_WINDOW')
+
     def test_fixed_ssh_wrapper_invokes_the_native_reader(self):
         outer = load_outer()
         manifest = HERE / 'ops26-control.manifest'
@@ -210,7 +266,7 @@ class UniverseRemovalTests(unittest.TestCase):
         self.addCleanup(host.stop)
         manifest = HERE / 'ops26-control.manifest'
         args = argparse.Namespace(action=outer.PROBE_ACTION, control_manifest=manifest, date=None,
-                                  stock_code=None, expected_control_sha='0' * 64, dry_run=True)
+                                  stock_code=None, baseline_readback=None, expected_control_sha='0' * 64, dry_run=True)
         receipt = {'sshDispatched': False}
         with patch.object(outer.subprocess, 'run', side_effect=AssertionError('unexpected process')):
             with self.assertRaisesRegex(RuntimeError, 'control_manifest_sha'):
@@ -281,8 +337,25 @@ console.log(JSON.stringify({ ...""" + json.dumps(wanted, ensure_ascii=False) + "
         self.assertEqual({tuple(row['acceptedByCurrentMatches']) for row in summary['twseDelistingCandidates']},
                          {(), (True,)})
         self.assertIn([ANNOUNCEMENT], [row['rawRows'] for row in summary['twseDelistingCandidates']])
+        _, historical = self.make_historical_receipt(path)
+        status_path = self.site / 'status.json'
+        status = json.loads(status_path.read_bytes())
+        status['lastAttemptAt'] = status['lastFailure']['attemptedAt'] = DAY + 'T12:00:05Z'
+        put(status_path, status)
+        rewritten_status = status_path.read_bytes()
+        restored = self.n['execute_probe'](payload, DAY, CODE, historical)
+        self.assertEqual(self.data_snapshot(), before)
+        self.assertEqual(status_path.read_bytes(), rewritten_status)
+        self.assertEqual(restored['baselineBinding'], {'releaseId': '20261119-1510-12345678',
+                                                        'readbackStdoutSha256': historical['readbackStdoutSha256']})
+        if PINNED_P4:
+            original = json.loads(native)
+            fallback = json.loads(base64.b64decode(restored['probeStdoutBase64']))
+            self.assertEqual(fallback['baseline'], original['baseline'])
+            self.assertEqual(fallback['officialActions'], original['officialActions'])
         print('SYNTHETIC: data bytes/modes/mtime unchanged, temporary tree removed,'
               f' {"pinned P4 Node" if PINNED_P4 else "Node permission fixture"} returned the expected summary')
+        print('SYNTHETIC: preserved baseline after later STOP using exact attempt and finish SHA')
 
 
 if __name__ == '__main__':
