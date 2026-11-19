@@ -2,16 +2,24 @@
   "schema": "imap.ops26-control/v1",
   "files": [
     {
-      "path": "common.py",
+      "path": "imap-carry/common.py",
       "sha256": "9d79d852df9526a1ec7d5f90ae6832a76516184c974dc2643ccddf748e29f130"
     },
     {
-      "path": "outer-operate.py",
-      "sha256": "df8079f264d916719a9e5bb08030cb38be4b322562f487d19ffacfffc5d07d7e"
+      "path": "imap-carry/outer-operate-ops26.py",
+      "sha256": "dd4df4f59afe3169631c122547547202ccabb9454b88fe15d91a73681f5cc40b"
     },
     {
-      "path": "universe_removal.py",
-      "sha256": "62ed2eb6bfffe520556cfc2cd5b1e66891c2d47c487acc3b3d793daa000b8319"
+      "path": "imap-carry/outer-operate.py",
+      "sha256": "dd2449b4ca6096a3947f6e6a483921e19f988739003eaa8aa59fa8238107e5e9"
+    },
+    {
+      "path": "imap-carry/universe_removal.py",
+      "sha256": "acdebea605932bfb09bdb56a3cdaf660598e2d5d9a0fa6403b82af87e67ed94c"
+    },
+    {
+      "path": "imap-ledger/outer-probe-adoption-retry.py",
+      "sha256": "25df0437653ddb0e6e0726230b2cfc23d1baf78bfcc6f92f06bbc7e22a43057b"
     }
   ]
 }

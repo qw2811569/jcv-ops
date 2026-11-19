@@ -99,7 +99,7 @@ files: [imap-monitor/**, docs/ops17-monitor.md, scripts/check.py]
 - [ ] recipe proof、手機桌面預覽與 Herdr ready {#imap-monitor-proof}
 
 ## OPS-23 decisions
-- 2026-11-20 OPS-26：沿既有 outer-operate／readback 的正式身分與 SSH，新增專用唯讀入口。U1 釘住 OPS control manifest 與 JC-91 Git archive，按台北日期查 18:30 自然 full 的 start／finish，避排程及忙碌服務，僅解包到本次私有暫存。U2 以合成資料驗唯讀、選場次、WAIT_WINDOW 與 SHA 拒絕，保留原生 JSON 供 P4 私下讀取，由 Assistant 外層在審查後代跑。worker 不 SSH、不觸發排程。任何檢查失敗保留收據並停止，正式環境無須回退。
+- 2026-11-20 OPS-26：沿既有 outer-operate／readback 的正式身分與 SSH，新增專用唯讀入口。U1 釘住 OPS control manifest 與 JC-91 Git archive，按台北日期查 18:30 自然 full 的 start／finish，避排程及忙碌服務，僅解包到本次私有暫存。U2 以合成資料驗唯讀、選場次、WAIT_WINDOW 與 SHA 拒絕，保留原生 JSON 供 P4 私下讀取，由 Assistant 外層在審查後代跑。第一輪審查指出舊封存控制來源漂移及正式站台基準遺失。修正版用 OPS-26 專屬入口，保留原共用入口的 SHA，並依實體站台收據核對同一場次的基準。worker 不 SSH、不觸發排程。任何檢查失敗保留收據並停止，正式環境無須回退。
 - 2026-11-18 OPS-25：本人已核准部署 JC-84 主線包 c6095094（source 33a720c），取代舊 4fab4336。沿用 imap-carry 流程，新增封閉的 OPS-25 profile；只改 imap-carry/**、本計畫、docs/deploy/ops25-jc84.md 與必要檢查入口。U1 核 1415 檔、9 新增／9 修改／0 刪除、27 個原生拒收路徑及真 helper 離線正負件；U2 新 restore point、stage／activate／verify／rollback-check，回退 22c2821 且保留政策 fdcff679；U3 下一次自然 18:30 full 與日報唯讀讀回、持久 handoff、proof／review／ready。所有正式操作與 shared-context check 由 Assistant 外層代跑；本機／宿主檢查留本票原始log；worker 不 SSH、不 sudo、不手動觸發任何 producer。正式寫入仍只在 :14–:26／:44–:56 並避開 publisher、timer、writer；控制或 SHA 漂移即停，失敗證據保留，不以部署等同恢復。
 - [x] 核對 JC-84 封包並備妥接收與回退入口 {#ops25-receive}
   by: codex

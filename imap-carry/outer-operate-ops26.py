@@ -1,0 +1,141 @@
+"""Fixed Assistant transport for OPS-26. Other sealed actions keep their original entry point."""
+import argparse
+import base64
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import uuid
+
+REPO = Path(__file__).resolve().parent.parent
+LEGACY = 'imap-carry/outer-operate.py'
+SSH = 'imap-ledger/outer-probe-adoption-retry.py'
+NATIVE = ['imap-carry/common.py', 'imap-carry/universe_removal.py']
+SOURCES = {*NATIVE, LEGACY, SSH, 'imap-carry/outer-operate-ops26.py'}
+PROBE_ACTION = 'probe-universe-removal'
+
+
+def sha(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def write(path, raw):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'wb') as stream:
+        stream.write(raw)
+
+
+def verified_sources(path, expected):
+    raw = path.read_bytes()
+    if sha(raw) != expected:
+        raise RuntimeError('control_manifest_sha')
+    manifest = json.loads(raw)
+    rows = manifest['files']
+    if (manifest['schema'] != 'imap.ops26-control/v1' or len(rows) != len(SOURCES)
+            or {row['path'] for row in rows} != SOURCES):
+        raise RuntimeError('control_manifest_paths')
+    verified = {}
+    for row in rows:
+        path = REPO / row['path']
+        if path.resolve(strict=True) != path:
+            raise RuntimeError('control_source_path')
+        raw = path.read_bytes()
+        if sha(raw) != row['sha256']:
+            raise RuntimeError('control_source_drift')
+        verified[row['path']] = raw
+    return verified
+
+
+def load_verified(source, path):
+    namespace = {'__name__': 'ops26_verified', '__file__': str(REPO / path)}
+    exec(compile(source, namespace['__file__'], 'exec'), namespace)
+    return namespace
+
+
+def record_probe(directory, probe, value):
+    if value['archiveSha256'] != probe['PROBE_ARCHIVE_SHA'] or value['archiveCommit'] != probe['PROBE_COMMIT']:
+        raise RuntimeError('probe_native_archive_binding')
+    raw = base64.b64decode(value['probeStdoutBase64'], validate=True)
+    summary = probe['probe_summary'](json.loads(raw))
+    write(directory / 'probe.json', raw)
+    print(json.dumps(summary, ensure_ascii=False))
+    return {'probeSha256': sha(raw), 'finishPath': value['finishPath'], 'finishSha256': value['finishSha256'],
+            'baselineBinding': value['baselineBinding']}
+
+
+def perform(args, directory, receipt):
+    if os.uname().nodename.split('.')[0] != 'jcv-code-dev':
+        raise RuntimeError('development_host_required')
+    source = verified_sources(args.control_manifest, args.expected_control_sha)
+    native = b'\n'.join(source[name] for name in NATIVE)
+    probe = load_verified(native, NATIVE[-1])
+    day = probe['PROBE_DAY'] if args.date is None else args.date
+    code = probe['PROBE_CODE'] if args.stock_code is None else args.stock_code
+    probe['probe_args'](day, code)
+    receipt.update(date=day, stockCode=code, scope='full', controlManifestSha256=args.expected_control_sha,
+                   sourceSha256=sha(native), sourceCommit=probe['PROBE_COMMIT'])
+    if not args.dry_run:
+        reason = probe['wait_reason'](probe['taipei_now']())
+        if reason:
+            receipt.update(status='WAIT_WINDOW', reasonCode=reason)
+            return 75
+    payload = probe['build_probe_archive']()
+    receipt.update(payloadBytes=len(payload), payloadSha256=sha(payload))
+    if args.dry_run:
+        receipt['status'] = 'PREPARED_NOT_DISPATCHED'
+        return 0
+    receipt['sharedContext'] = load_verified(source[LEGACY], LEGACY)['shared_check'](directory)
+    reason = probe['wait_reason'](probe['taipei_now']())
+    if reason:
+        receipt.update(status='WAIT_WINDOW', reasonCode=reason)
+        return 75
+    policy = json.dumps({'date': day, 'stockCode': code}).encode()
+    argv = load_verified(source[SSH], SSH)['ssh_command'](native, policy, None)
+    receipt['sshDispatched'] = True
+    try:
+        result = subprocess.run(argv, input=payload, capture_output=True, timeout=150)
+        out, err, exit_code = result.stdout, result.stderr, result.returncode
+    except subprocess.TimeoutExpired as error:
+        out, err, exit_code = error.stdout or b'', error.stderr or b'', 124
+    write(directory / 'stdout.txt', out)
+    write(directory / 'stderr.txt', err)
+    receipt.update(sshExitCode=exit_code, stdoutSha256=sha(out), stderrSha256=sha(err))
+    value = json.loads(out)
+    expected_status = {0: probe['PROBE_RECORDED'], 2: 'STOP_NO_CHANGE', 75: 'WAIT_WINDOW'}.get(exit_code)
+    if (expected_status is None or value['status'] != expected_status
+            or value.get('mutationStarted') is not False or value.get('runtimeChanged') is not False):
+        raise RuntimeError('probe_native_status')
+    if exit_code == 0:
+        receipt.update(record_probe(directory, probe, value))
+    receipt.update(status='REMOTE_RESULT_RECORDED', nativeStatus=expected_status, reasonCode=value.get('reasonCode'))
+    return exit_code
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action', choices=[PROBE_ACTION])
+    parser.add_argument('--control-manifest', type=Path, required=True)
+    parser.add_argument('--expected-control-sha', required=True)
+    parser.add_argument('--date')
+    parser.add_argument('--stock-code')
+    parser.add_argument('--dry-run', action='store_true')
+    args = parser.parse_args()
+    directory = REPO / '.tmp/ops26-operation-receipts' / (
+        datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + uuid.uuid4().hex[:8])
+    directory.mkdir(mode=0o700, parents=True)
+    receipt = {'action': args.action, 'directory': str(directory), 'sshDispatched': False, 'mutationStarted': False}
+    try:
+        code = perform(args, directory, receipt)
+    except Exception as error:
+        receipt.update(status='REMOTE_RESULT_UNCERTAIN' if receipt['sshDispatched'] else 'STOP_NO_CHANGE',
+                       reasonCode=str(error) if type(error) is RuntimeError else type(error).__name__)
+        code = 2
+    write(directory / 'transport.json', (json.dumps(receipt, indent=2) + '\n').encode())
+    print(json.dumps(receipt, ensure_ascii=False))
+    return code
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

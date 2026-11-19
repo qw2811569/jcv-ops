@@ -8,6 +8,7 @@ import io
 import json
 from pathlib import Path
 import shutil
+import shlex
 import subprocess
 import sys
 import tarfile
@@ -46,7 +47,7 @@ def sample_tar(script, raw):
 
 
 def load_outer():
-    spec = importlib.util.spec_from_file_location('ops26_transport', HERE / 'outer-operate.py')
+    spec = importlib.util.spec_from_file_location('ops26_transport', HERE / 'outer-operate-ops26.py')
     outer = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(outer)
     return outer
@@ -62,6 +63,8 @@ class UniverseRemovalTests(unittest.TestCase):
         self.root = Path(temporary.name).resolve()
         self.data = self.root / 'data'
         self.n['DATA'] = self.data
+        self.site = self.root / 'physical-site'
+        self.n['SITE'] = self.site
         self.n['taipei_now'] = lambda: self.at(18, 44)
         self.n['trusted_probe_node'] = lambda: Path(shutil.which('node'))
         self.n['identity'] = lambda: {'instance/name': 'SYNTHETIC'}
@@ -104,10 +107,11 @@ class UniverseRemovalTests(unittest.TestCase):
         put(self.data / 'calculations' / release / 'inputs.json',
             {'scope': 'critical-early', 'releaseId': release, 'fullMarket': market})
         at = DAY + 'T10:30:35.000Z'
-        put(self.data / 'site/status.json', {'schema': 'imap.status/v1', 'status': 'stopped', 'scope': 'full',
-                                             'reasonCode': 'G-DATA-03', 'activeReleaseId': release,
-                                             'lastAttemptAt': at,
-                                             'lastFailure': {'reasonCode': 'G-DATA-03', 'attemptedAt': at}})
+        put(self.site / 'status.json', {'schema': 'imap.status/v1', 'status': 'stopped', 'scope': 'full',
+                                       'reasonCode': 'G-DATA-03', 'activeReleaseId': release,
+                                       'lastAttemptAt': at,
+                                       'lastFailure': {'reasonCode': 'G-DATA-03', 'attemptedAt': at}})
+        (self.data / 'site').symlink_to(self.site, target_is_directory=True)
         for url in ['https://openapi.twse.com.tw/v1/opendata/t187ap03_L',
                     'https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap03_O']:
             self.cas(url, [{'公司代號': '9999', '公司簡稱': 'TEST', '產業別': 'TEST'}], 11)
@@ -127,7 +131,7 @@ class UniverseRemovalTests(unittest.TestCase):
         self.attempt('44444444-4444-4444-8444-444444444444', clock='08:40', scope='critical-early')
         self.attempt('55555555-5555-4555-8555-555555555555', clock='10:32', scheduled=False)
         self.attempt('66666666-6666-4666-8666-666666666666', clock='10:32', historical=True)
-        self.assertEqual(self.n['find_full_finish'](DAY), (first, self.n['sha'](first.read_bytes()), FULL_ID))
+        self.assertEqual(self.n['find_full_finish'](DAY), (first, self.n['sha'](first.read_bytes()), json.loads(first.read_bytes())))
         self.assertEqual(self.n['find_full_finish']('2026-11-20')[0], next_day)
 
     def test_selector_stops_on_absent_incomplete_ambiguous_or_mismatched_finish(self):
@@ -160,13 +164,44 @@ class UniverseRemovalTests(unittest.TestCase):
     def test_native_window_and_archive_sha_stop_before_identity_or_temp(self):
         self.n['identity'] = lambda: self.fail('host identity or extraction reached')
         self.n['taipei_now'] = lambda: self.at(12, 5)
-        with patch.object(sys, 'argv', ['ops26-native']), patch.object(sys, 'stdin', object()), \
-                redirect_stdout(io.StringIO()) as output:
-            self.assertEqual(self.n['probe_main'](), 75)
+        with patch.object(sys, 'stdin', object()), redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(self.n['main']({'date': DAY, 'stockCode': CODE}, None), 75)
         self.assertEqual(json.loads(output.getvalue())['status'], 'WAIT_WINDOW')
         self.n['taipei_now'] = lambda: self.at(18, 44)
         with self.assertRaisesRegex(RuntimeError, 'probe_archive_sha'):
             self.n['execute_probe'](b'I' * self.n['PROBE_ARCHIVE_BYTES'], DAY, CODE)
+
+    def test_window_budget_exhaustion_returns_wait_window(self):
+        self.n['execute_probe'] = lambda *args: self.n['require'](False, 'operation_deadline')
+        with patch.object(sys, 'stdin', SimpleNamespace(buffer=io.BytesIO())), redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(self.n['main']({'date': DAY, 'stockCode': CODE}, None), 75)
+        self.assertEqual(json.loads(output.getvalue())['status'], 'WAIT_WINDOW')
+
+    def test_physical_site_status_cannot_supply_a_baseline_for_a_different_attempt(self):
+        path = self.fixture()
+        finish = json.loads(path.read_bytes())
+        status_path = self.site / 'status.json'
+        status = json.loads(status_path.read_bytes())
+        expected = {'releaseId': status['activeReleaseId'], 'siteStatusSha256': self.n['sha'](status_path.read_bytes())}
+        self.assertEqual(self.n['baseline_from_physical_site'](finish), expected)
+        status['lastAttemptAt'] = status['lastFailure']['attemptedAt'] = DAY + 'T12:00:05Z'
+        put(status_path, status)
+        self.assertIsNone(self.n['baseline_from_physical_site'](finish))
+
+    def test_fixed_ssh_wrapper_invokes_the_native_reader(self):
+        outer = load_outer()
+        manifest = HERE / 'ops26-control.manifest'
+        source = outer.verified_sources(manifest, outer.sha(manifest.read_bytes()))
+        native = b'\n'.join(source[name] for name in outer.NATIVE)
+        native += b'\ndef taipei_now():\n    return datetime(2026, 11, 20, 12, 5, tzinfo=TAIPEI)\n'
+        argv = outer.load_verified(source[outer.SSH], outer.SSH)['ssh_command'](
+            native, json_bytes({'date': DAY, 'stockCode': CODE}), None)
+        remote = shlex.split(argv[-1])
+        self.assertEqual(remote[:6], ['sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c'])
+        with redirect_stdout(io.StringIO()) as output, self.assertRaises(SystemExit) as exit_error:
+            exec(compile(remote[-1], '<synthetic-fixed-ssh-wrapper>', 'exec'), {'__name__': '__main__'})
+        self.assertEqual(exit_error.exception.code, 75)
+        self.assertEqual(json.loads(output.getvalue())['status'], 'WAIT_WINDOW')
 
     def test_control_manifest_and_local_archive_sha_fail_before_ssh(self):
         outer = load_outer()
@@ -176,17 +211,17 @@ class UniverseRemovalTests(unittest.TestCase):
         manifest = HERE / 'ops26-control.manifest'
         args = argparse.Namespace(action=outer.PROBE_ACTION, control_manifest=manifest, date=None,
                                   stock_code=None, expected_control_sha='0' * 64, dry_run=True)
-        dispatched = {'sent': False}
+        receipt = {'sshDispatched': False}
         with patch.object(outer.subprocess, 'run', side_effect=AssertionError('unexpected process')):
             with self.assertRaisesRegex(RuntimeError, 'control_manifest_sha'):
-                outer.perform(args, self.root, dispatched)
+                outer.perform(args, self.root, receipt)
         args.expected_control_sha = outer.sha(manifest.read_bytes())
         with patch.object(outer.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, b'bad', b'')) as git:
             with self.assertRaisesRegex(RuntimeError, 'probe_archive_sha'):
-                outer.perform(args, self.root, dispatched)
+                outer.perform(args, self.root, receipt)
         self.assertEqual(git.call_count, 1)
         self.assertEqual(git.call_args.args[0][3], 'archive')
-        self.assertFalse(dispatched['sent'])
+        self.assertFalse(receipt['sshDispatched'])
 
     def test_synthetic_data_unchanged_and_temporary_archive_removed(self):
         path = self.fixture()
@@ -203,13 +238,15 @@ class UniverseRemovalTests(unittest.TestCase):
                       ]}]}
             script = ("""import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
-const [root, finish, code] = process.argv.slice(2);
+const [root, finish, code, release] = process.argv.slice(2);
+assert.equal(release, '20261119-1510-12345678');
 assert.equal(JSON.parse(readFileSync(finish)).report.attemptId, """ + json.dumps(FULL_ID) + """);
 assert.throws(() => writeFileSync(root + '/forbidden', 'x'), { code: 'ERR_ACCESS_DENIED' });
 console.log(JSON.stringify({ ...""" + json.dumps(wanted, ensure_ascii=False) + """, code }, null, 2));""")
             payload = sample_tar(self.n['PROBE_SCRIPT'], script.encode())
             self.n.update(PROBE_ARCHIVE_SHA=self.n['sha'](payload), PROBE_ARCHIVE_BYTES=len(payload))
         before = self.data_snapshot()
+        before_status = (self.site / 'status.json').read_bytes()
         calls = []
         run = subprocess.run
 
@@ -224,6 +261,9 @@ console.log(JSON.stringify({ ...""" + json.dumps(wanted, ensure_ascii=False) + "
         self.assertEqual(receipt['finishPath'], str(path))
         self.assertFalse(receipt['mutationStarted'])
         self.assertEqual(self.data_snapshot(), before)
+        self.assertEqual((self.site / 'status.json').read_bytes(), before_status)
+        self.assertEqual(receipt['baselineBinding'],
+                         {'releaseId': '20261119-1510-12345678', 'siteStatusSha256': self.n['sha'](before_status)})
         self.assertEqual(len(calls), 1)
         self.assertFalse(calls[0].exists())
         native = base64.b64decode(receipt['probeStdoutBase64'])

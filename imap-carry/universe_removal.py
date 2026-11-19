@@ -1,5 +1,4 @@
 """OPS-26 native reader. The fixed transport prepends common.py."""
-import argparse
 import base64
 from datetime import date, timedelta
 import io
@@ -112,9 +111,32 @@ def find_full_finish(day):
                 finish['startedAt'] == start['startedAt'] and
                 probe_instant(finish['finishedAt']) >= started, 'probe_attempt_pair')
         if report.get('scope') == 'full':
-            matches.append((path, sha(raw), aid))
+            matches.append((path, sha(raw), finish))
     require(len(matches) == 1, 'probe_full_attempt_missing' if not matches else 'probe_full_attempt_ambiguous')
     return matches[0]
+
+
+def baseline_from_physical_site(finish):
+    """The P4 probe cannot open the production data root's site symlink."""
+    report = finish['report']
+    if report.get('status') != 'STOP':
+        return None
+    try:
+        if (DATA / 'site').resolve(strict=True) != SITE:
+            return None
+        raw = read(SITE / 'status.json')
+        status = json.loads(raw)
+        at = status['lastAttemptAt']
+        failure = status['lastFailure']
+        release = status['activeReleaseId']
+        if (status['schema'] == 'imap.status/v1' and status['status'] == 'stopped' and status['scope'] == 'full'
+                and status['reasonCode'] == failure['reasonCode'] == report['reasonCode']
+                and at == failure['attemptedAt'] and re.fullmatch(r'[0-9]{8}-[0-9]{4}-[a-f0-9]{8}', release)
+                and probe_instant(finish['startedAt']) <= probe_instant(at) <= probe_instant(finish['finishedAt'])):
+            return {'releaseId': release, 'siteStatusSha256': sha(raw)}
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+        pass
+    return None
 
 
 def check_publishers_idle():
@@ -168,7 +190,8 @@ def execute_probe(payload, day, code):
     DEADLINE = time.monotonic() + probe_budget(taipei_now())
     check_publishers_idle()
     node = trusted_probe_node()
-    path, finish_sha, aid = find_full_finish(day)
+    path, finish_sha, finish = find_full_finish(day)
+    baseline = baseline_from_physical_site(finish)
     with tempfile.TemporaryDirectory(prefix='ops26-universe-', dir='/tmp') as temporary:
         directory = Path(temporary)
         extract_probe(payload, directory)
@@ -176,18 +199,21 @@ def execute_probe(payload, day, code):
         remaining = min(probe_budget(taipei_now()), DEADLINE - time.monotonic())
         if remaining <= 0:
             raise ProbeWait('operation_deadline')
-        result = subprocess.run([str(node), '--permission',
-                                 f'--allow-fs-read={directory}', f'--allow-fs-read={DATA}',
-                                 str(directory / PROBE_SCRIPT), str(DATA), str(path), code],
+        argv = [str(node), '--permission', f'--allow-fs-read={directory}', f'--allow-fs-read={DATA}',
+                str(directory / PROBE_SCRIPT), str(DATA), str(path), code]
+        if baseline:
+            argv.append(baseline['releaseId'])
+        result = subprocess.run(argv,
                                 cwd=directory, env={'LANG': 'C.UTF-8', 'TZ': 'UTC'},
                                 capture_output=True, timeout=remaining)
         require(result.returncode == 0, 'probe_node_failed')
         value = json.loads(result.stdout)
-        require(value['attempt']['attemptId'] == aid and value['code'] == code and
+        require(value['attempt']['attemptId'] == finish['attemptId'] and value['code'] == code and
                 sha(read(path)) == finish_sha, 'probe_finish_drift')
     return {'status': PROBE_RECORDED, 'mutationStarted': False, 'runtimeChanged': False,
             'identity': host, 'finishPath': str(path), 'finishSha256': finish_sha,
             'archiveSha256': PROBE_ARCHIVE_SHA, 'archiveCommit': PROBE_COMMIT,
+            'baselineBinding': baseline,
             'probeStdoutBase64': base64.b64encode(result.stdout).decode('ascii')}
 
 
@@ -206,24 +232,14 @@ def probe_summary(value):
     }
 
 
-def probe_main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument('--date', default=PROBE_DAY)
-    parser.add_argument('--stock-code', default=PROBE_CODE)
-    args = parser.parse_args()
+def main(policy, _deadline):
     try:
         probe_window(taipei_now())
-        emit(execute_probe(sys.stdin.buffer.read(PROBE_ARCHIVE_BYTES + 1), args.date, args.stock_code))
+        emit(execute_probe(sys.stdin.buffer.read(PROBE_ARCHIVE_BYTES + 1), policy['date'], policy['stockCode']))
         return 0
-    except (ProbeWait, subprocess.TimeoutExpired) as error:
-        emit({'status': 'WAIT_WINDOW', 'reasonCode': str(error) if isinstance(error, ProbeWait) else 'probe_timeout',
-              'mutationStarted': False, 'runtimeChanged': False})
-        return 75
     except Exception as error:
-        emit({'status': 'STOP_NO_CHANGE', 'reasonCode': str(error) if isinstance(error, RuntimeError) else type(error).__name__,
+        reason = str(error) if isinstance(error, RuntimeError) else type(error).__name__
+        waiting = isinstance(error, (ProbeWait, subprocess.TimeoutExpired)) or reason == 'operation_deadline'
+        emit({'status': 'WAIT_WINDOW' if waiting else 'STOP_NO_CHANGE', 'reasonCode': reason,
               'mutationStarted': False, 'runtimeChanged': False})
-        return 2
-
-
-if __name__ == '__main__':
-    raise SystemExit(probe_main())
+        return 75 if waiting else 2
