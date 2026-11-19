@@ -1,6 +1,6 @@
 # OPS-25：部署 JC-84 主線包
 
-新包已於 11/19 11:14 裝上，政策與 bindings 不變，回退可用性已驗，持久交接 12:01 已保存並核過。地圖 15:10 早版已自然發布（網站換成 11/19 版）；18:30 full 改停在新原因 G-DATA-03／C05（1589 下市缺生效公告），不是本包修的 X 符號或官方 body。部署後第一份帳本日報沒有 adoption-retry ledger_failed。本人不用操作；正式命令由 Assistant 外層執行。舊包已在 11/18 22:40 自然 full 發布，地圖那次恢復發生在 JC-84 部署前，不能算成新包的成果。
+新包已於 11/19 11:14 裝上，政策與 bindings 不變，回退可用性已驗，持久交接 12:01 已保存並核過。地圖 15:10 早版已自然發布（網站換成 11/19 版）；18:30 full 改停在另一個原因 G-DATA-03／C05（1589 官方清單移除缺生效公告），不是上次的 X 符號或官方 body；它和新包有沒有關係交 P4 判讀。部署後第一份帳本日報沒有 adoption-retry ledger_failed。本人不用操作；正式命令由 Assistant 外層執行。舊包已在 11/18 22:40 自然 full 發布，地圖那次恢復發生在 JC-84 部署前，不能算成新包的成果。
 
 ## 授權與原件
 
@@ -81,4 +81,4 @@ OPS-24 查到舊 pending 保存 `/opt/jcv-imap/releases/07ae…`。P4 操作卡�
 - full：`.tmp/ops25-operation-receipts/20261119T104421Z-dbc22c0a`，NATURAL_ATTEMPT_STOP_RECORDED、fullAcceptance=false。18:30 attempt e4320f77 STOP，reasonCode G-DATA-03，code C05，step S3，affectedStockCodes [1589]，subcase／message「official universe removal lacks effective announcement」；gates=null，所以不推論 G-CAL-01 在這場通過。網站 current 仍是 15:10 早版 `20261119-1510-e9fb9747`，15:40～16:40 三場為 EARLY_ALREADY_PUBLISHED。這是首敗照錄，不改選 20:00／22:40；1589 的宇宙移除判讀屬 P4／下一票，本票不改政策、不手動補發布。摘要 `.tmp/ops25-full-verified.json`。
 - 帳本：`.tmp/ops25-operation-receipts/20261119T104423Z-dc59ca8b`，LEDGER_DAILY_RECORDED。部署後第一份日報 `7767b01a…`，generatedAt 07:10:54Z（依時間推定是 15:10 publisher 的 sidecar，不是 00:05 timer），asOfDate 11/19，reportStatus=interrupted，adoptionRetryFailed=false；issues 為 expired_evidence 118、missing_snapshot、early_only、unregistered_claims 各 1，沒有任何帶 stage 的 ledger_failed。部署的 daily.mjs 只在 adoption-retry 失敗時同時推 ledger_failed 與計數型 unregistered_claims，所以這筆 unregistered_claims 是「adoption 尚未登記 coverage」型。前面 12:0x 推測首份日報要等 00:05 是錯的：publisher 每次也寫日報。摘要 `.tmp/ops25-ledger-verified.json`。
 
-尚未證明：自然 full 發布（被 1589 擋下）與網站畫面、舊 pending 是否真的採用完成（只證明沒有重試失敗）、11/20 00:05 daily 服務是否 exit0、合併後 verify-mainline、最終提交的獨立審查與 proof、真正回退。沒有手動執行任何producer，尚未ready。
+尚未證明：自然 full 發布（被 1589 擋下）與網站畫面、1589 STOP 是否與新包有關（交 P4 判讀）、readback 工具沿用 OPS-23 的固定附註「Expiry after 11/19 can restore whole-map STOP.」（11/19 之後到期可能讓整張地圖重新 STOP，本票未重驗）、舊 pending 是否真的採用完成（只證明沒有重試失敗）、11/20 00:05 daily 服務是否 exit0、合併後 verify-mainline、最終提交的獨立審查與 proof、真正回退。沒有手動執行任何producer，尚未ready。

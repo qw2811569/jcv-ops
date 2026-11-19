@@ -108,7 +108,7 @@ files: [imap-monitor/**, docs/ops17-monitor.md, scripts/check.py]
   tech: 11/19 09:14外層backup成功，point ops25-20261119T091404+0800-0fea66e7；worker核transport/stdout/stderr/source SHA、20份control bytes/mode/SHA、政策1593 bytes/998:998/0600/fdcff679及時段一致，runtimeChanged=false。現用包與政策未切換；已由真收據產生stage固定命令，待外層安全窗執行。R1在4b0a2ce記錄1/2、無findings；本輪只更新進度，不改已審部署來源。
   tech: 11/19 10:44外層stage成功，收據024408Z-c37161b3；worker核stdout/stderr/source/payload/manifest/delta SHA及27條例外、bindings、helper d1e7cd0b吻合，current仍51b3d69e；只完成放包與精確接收控制更新，尚未activate。固定三步命令已備於.tmp/ops25-commands-from-backup.json，外層逐條成功才往下；WAIT等時段、STOP保全收據，不自動rollback。
   tech: 11/19 11:14外層activate/verify/rollback-check三步成功；worker已核各transport/stdout/stderr/source SHA與point/control，candidate=c6095094、manifest304313f4、bindings兩值不變、政策fdcff679。rollback target/previousTar=51b3d69e、removePolicySha256=null、preservePolicySha256=fdcff679；只核可回退，未實際rollback。原件索引.tmp/ops25-deployment-verified.json。
-- [x] 核自然地圖與日報結果並交付證據 {#ops25-proof}
+- [~] 核自然地圖與日報結果並交付證據 {#ops25-proof}
   by: codex
   tech: 固定持久交接腳本.tmp/ops25-save-handoff.sh已備、未執行；只用四份部署成功收據與新backup保存ops25-handoff，命令指向主線，既存即停。15:44後早版、18:44後full與ledger唯讀腳本已備於.tmp/ops25-{readback,readback-full,ledger-readback}.sh；不手動觸發producer。持久交接、自然驗收、proof預覽、最終提交/R2/ready仍待，不把部署當恢復。
   by: claude（codex額度用完接手）
