@@ -51,6 +51,7 @@ def main():
     run([sys.executable, '-B', str(ROOT / 'tools/test_dev_boot.py')])
     run([sys.executable, '-B', str(ROOT / 'imap-carry/test_transport.py')])
     run([sys.executable, '-B', str(ROOT / 'imap-carry/test_probe.py')])
+    run([sys.executable, '-B', str(ROOT / 'imap-carry/test_universe_removal.py')])
     run([sys.executable, '-B', str(ROOT / 'imap-carry/test_control.py')])
     run([sys.executable, '-B', str(ROOT / 'imap-carry/test_jc84.py')])
     run([sys.executable, '-B', str(ROOT / 'imap-monitor/test_control.py')])
