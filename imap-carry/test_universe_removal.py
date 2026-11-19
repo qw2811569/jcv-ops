@@ -138,7 +138,7 @@ class UniverseRemovalTests(unittest.TestCase):
                                            'controlManifestSha256': outer.OPS25_CONTROL_SHA, 'stdoutSha256': outer.sha(raw),
                                            'sshDispatched': True, 'sshExitCode': 0, 'mutationStarted': False})
         (directory / 'stdout.txt').write_bytes(raw)
-        return directory, outer.read_baseline_receipt(directory)
+        return directory, outer.read_baseline_receipt(directory, self.data)
 
     def test_full_selector_uses_natural_taipei_slot_and_explicit_date(self):
         first = self.attempt()
@@ -209,7 +209,7 @@ class UniverseRemovalTests(unittest.TestCase):
         directory, historical = self.make_historical_receipt(path)
         finish_sha = self.n['sha'](path.read_bytes())
         finish = json.loads(path.read_bytes())
-        wanted = {'releaseId': '20261119-1510-12345678', 'readbackStdoutSha256': historical['readbackStdoutSha256']}
+        wanted = {'releaseId': '20261119-1510-12345678', 'readbackEvidence': historical['readbackEvidence']}
         self.assertEqual(self.n['baseline_from_readback'](historical, path, finish_sha, finish), wanted)
         for key, wrong in [('attemptId', NEXT_ID), ('finishSha256', '0' * 64), ('readbackAt', DAY + 'T12:00:05Z')]:
             with self.subTest(key=key), self.assertRaisesRegex(RuntimeError, 'probe_baseline_readback_attempt'):
@@ -217,7 +217,24 @@ class UniverseRemovalTests(unittest.TestCase):
         native = directory / 'stdout.txt'
         native.write_bytes(native.read_bytes() + b' ')
         with self.assertRaisesRegex(RuntimeError, 'probe_baseline_receipt_provenance'):
-            load_outer().read_baseline_receipt(directory)
+            load_outer().read_baseline_receipt(directory, self.data)
+
+    def test_exact_proof_excerpt_binds_the_same_attempt(self):
+        outer = load_outer()
+        path = self.fixture()
+        finish_sha = self.n['sha'](path.read_bytes())
+        directory = self.root / 'proof'
+        projection = directory / 'ops25-proof-excerpt.json'
+        put(projection, {'attemptId': FULL_ID, 'siteCurrent': 'releases/20261119-1510-12345678',
+                         'finishSha256': finish_sha})
+        with self.assertRaisesRegex(RuntimeError, 'probe_baseline_proof_sha'):
+            outer.read_baseline_receipt(directory, self.data)
+        digest = outer.sha(projection.read_bytes())
+        with patch.object(outer, 'OPS25_PROOF_SHA', digest):
+            historical = outer.read_baseline_receipt(directory, self.data)
+        bound = self.n['baseline_from_readback'](historical, path, finish_sha, json.loads(path.read_bytes()))
+        self.assertEqual(bound, {'releaseId': '20261119-1510-12345678',
+                                 'readbackEvidence': {'source': 'OPS-25 proof v3 excerpt', 'sha256': digest}})
 
     def test_finish_recheck_crossing_the_window_cannot_return_success(self):
         path = self.fixture()
@@ -347,7 +364,7 @@ console.log(JSON.stringify({ ...""" + json.dumps(wanted, ensure_ascii=False) + "
         self.assertEqual(self.data_snapshot(), before)
         self.assertEqual(status_path.read_bytes(), rewritten_status)
         self.assertEqual(restored['baselineBinding'], {'releaseId': '20261119-1510-12345678',
-                                                        'readbackStdoutSha256': historical['readbackStdoutSha256']})
+                                                        'readbackEvidence': historical['readbackEvidence']})
         if PINNED_P4:
             original = json.loads(native)
             fallback = json.loads(base64.b64decode(restored['probeStdoutBase64']))

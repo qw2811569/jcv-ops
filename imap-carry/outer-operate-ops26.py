@@ -16,6 +16,9 @@ NATIVE = ['imap-carry/common.py', 'imap-carry/universe_removal.py']
 SOURCES = {*NATIVE, LEGACY, SSH, 'imap-carry/outer-operate-ops26.py'}
 PROBE_ACTION = 'probe-universe-removal'
 OPS25_CONTROL_SHA = 'ed84ed52f5b70ef9c62d96f5f899a909d0dceb6f515f22fb2e6fdfd81b21002a'
+OPS25_PROOF_SHA = 'b57594b5cc387329e171966ade9bd395ea11ecf32dc8026fd0942ad1e3c3770b'
+# Outer receipt directory 20261119T104421Z-dbc22c0a records when the SSH readback began.
+OPS25_CAPTURE_STARTED_AT = '2026-11-19T10:44:21+00:00'
 PRODUCTION_IDENTITY = {'instance/name': 'jcv-dev', 'project/project-id': 'jcv-dev-joyce-20260605',
                        'instance/id': '6713727124463636319'}
 
@@ -57,10 +60,26 @@ def load_verified(source, path):
     return namespace
 
 
-def read_baseline_receipt(directory):
+def read_baseline_proof(path, data_root):
+    if path.is_symlink() or not path.is_file():
+        raise RuntimeError('probe_baseline_receipt_files')
+    raw = path.read_bytes()
+    if sha(raw) != OPS25_PROOF_SHA:
+        raise RuntimeError('probe_baseline_proof_sha')
+    proof = json.loads(raw)
+    attempt = proof['attemptId']
+    return {'attemptId': attempt, 'finishPath': str(data_root / 'runs/attempts' / (attempt + '-finish.json')),
+            'finishSha256': proof['finishSha256'], 'siteCurrent': proof['siteCurrent'],
+            'captureStartedAt': OPS25_CAPTURE_STARTED_AT,
+            'readbackEvidence': {'source': 'OPS-25 proof v3 excerpt', 'sha256': OPS25_PROOF_SHA}}
+
+
+def read_baseline_receipt(directory, data_root):
     if directory.resolve(strict=True) != directory:
         raise RuntimeError('probe_baseline_receipt_path')
     files = [directory / name for name in ['transport.json', 'stdout.txt']]
+    if not any(path.exists() or path.is_symlink() for path in files):
+        return read_baseline_proof(directory / 'ops25-proof-excerpt.json', data_root)
     if any(path.is_symlink() or not path.is_file() for path in files):
         raise RuntimeError('probe_baseline_receipt_files')
     transport_raw, native_raw = (path.read_bytes() for path in files)
@@ -79,7 +98,7 @@ def read_baseline_receipt(directory):
         raise RuntimeError('probe_baseline_receipt_provenance')
     return {'attemptId': native['attempt']['attemptId'], 'finishPath': native['finishPath'],
             'finishSha256': native['finishSha256'], 'siteCurrent': native['siteCurrent'],
-            'readbackAt': native['at'], 'readbackStdoutSha256': digest}
+            'readbackAt': native['at'], 'readbackEvidence': {'source': 'OPS-25 native readback stdout', 'sha256': digest}}
 
 
 def record_probe(directory, probe, value):
@@ -109,6 +128,8 @@ def perform(args, directory, receipt):
         if reason:
             receipt.update(status='WAIT_WINDOW', reasonCode=reason)
             return 75
+    payload = probe['build_probe_archive']()
+    receipt.update(payloadBytes=len(payload), payloadSha256=sha(payload))
     baseline_path = args.baseline_readback
     if baseline_path is None:
         default_receipt = REPO / '.tmp/ops26-baseline-readbacks' / day
@@ -116,10 +137,8 @@ def perform(args, directory, receipt):
             baseline_path = default_receipt
     if baseline_path is not None:
         baseline_path = baseline_path.absolute()
-    baseline = read_baseline_receipt(baseline_path) if baseline_path is not None else None
-    receipt['baselineReadbackSha256'] = baseline['readbackStdoutSha256'] if baseline else None
-    payload = probe['build_probe_archive']()
-    receipt.update(payloadBytes=len(payload), payloadSha256=sha(payload))
+    baseline = read_baseline_receipt(baseline_path, probe['DATA']) if baseline_path is not None else None
+    receipt['baselineReadbackEvidence'] = baseline['readbackEvidence'] if baseline else None
     if args.dry_run:
         receipt['status'] = 'PREPARED_NOT_DISPATCHED'
         return 0

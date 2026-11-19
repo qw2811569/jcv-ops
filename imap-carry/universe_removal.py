@@ -143,11 +143,12 @@ def baseline_from_physical_site(finish):
 def baseline_from_readback(readback, path, finish_sha, finish):
     current = re.fullmatch('releases/(' + RELEASE + ')', readback['siteCurrent'])
     slot_end = probe_instant(finish['startedAt']).astimezone(TAIPEI).replace(hour=20, minute=0, second=0, microsecond=0)
+    observed_at = probe_instant(readback.get('readbackAt') or readback['captureStartedAt'])
     require(current and readback['attemptId'] == finish['attemptId'] and readback['finishPath'] == str(path)
             and readback['finishSha256'] == finish_sha and finish['report']['status'] == 'STOP'
-            and probe_instant(finish['finishedAt']) <= probe_instant(readback['readbackAt']) < slot_end,
+            and probe_instant(finish['finishedAt']) <= observed_at < slot_end,
             'probe_baseline_readback_attempt')
-    return {'releaseId': current[1], 'readbackStdoutSha256': readback['readbackStdoutSha256']}
+    return {'releaseId': current[1], 'readbackEvidence': readback['readbackEvidence']}
 
 
 def check_probe_deadline():

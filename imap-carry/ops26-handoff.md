@@ -13,7 +13,7 @@ python3 /home/chenkuichen/.config/jcv-development/shared-context.py check
 用私有終端在台北時間每小時 :14–:26 或 :44–:56 開始，例如 18:44。入口會再檢查共用環境、避開 watchdog 和自然 publisher（含前後十分鐘）並確認兩個服務閒置。預設取 2026-11-19 的 18:30 自然完整版，股票代號預設 1589。要查 11/20 的同場次，可在命令尾加 `--date 2026-11-20`。要改查股票，可加 `--stock-code` 和四位數代號。
 
 ```sh
-python3 -B imap-carry/outer-operate-ops26.py probe-universe-removal --control-manifest imap-carry/ops26-control.manifest --expected-control-sha 06eb04c3b7c10cdd1dea608ed914224ce95feebabae65fee161431f1ad746a81
+python3 -B imap-carry/outer-operate-ops26.py probe-universe-removal --control-manifest imap-carry/ops26-control.manifest --expected-control-sha 3942871a7f76b93273111bc043ef69bdd1d0d1f7950850d6d3188d64bf189ecc
 ```
 
 - 成功時 exit 0。末行 JSON 的 `status` 是 `REMOTE_RESULT_RECORDED`，`nativeStatus` 是 `READONLY_UNIVERSE_REMOVAL_RECORDED`。末行的 `directory` 內有 0600 的 `probe.json`，逐位元組保留 P4 探針的原生 JSON。前一行列出場次交易日、基準交易日及原列、兩市場有無該股票，以及 TWSE 下市表每份候選的原列和逐列比對結果。
@@ -24,7 +24,9 @@ OPS-26 有自己的入口，因為 OPS-25 封存的讀回與回退命令綁定�
 
 正式的 `/var/lib/jcv-imap/site` 指向 `/srv/jcv-imap/site`。P4 探針會拒讀這條符號連結，所以 OPS 先讀實體站台的 `status.json`。時間與停止原因都對到指定場次時，才把基準版號交給探針驗證，並在私有收據保存這份狀態的 SHA。
 
-若後續場次已改寫狀態，把該日 OPS-25 完整版讀回原件的 `transport.json` 和 `stdout.txt` 放到開發機本工作樹的 `.tmp/ops26-baseline-readbacks/2026-11-19/`。如果原件已存於別處，命令可加 `--baseline-readback <原件目錄>`。入口會核原件的 control manifest pin、stdout SHA、正式身分與唯讀狀態，正式端再用指定場次的 attempt ID、finish 路徑與 SHA、讀回時間比對，三者對到同場才採用當時的站台基準。11/19 原件請找 OPS-25 18:44 的讀回收據 `20261119T104421Z-dbc22c0a`。若當場狀態已覆寫且原件仍缺，基準會保留 `unknown`。只有摘要時，保留摘要供 P4 判讀。
+若後續場次已改寫狀態，入口可用歷史同場讀回。預設查本工作樹的 `.tmp/ops26-baseline-readbacks/<日期>/`，也可加 `--baseline-readback <原件目錄>`。目錄若有 OPS-25 的 `transport.json` 和 `stdout.txt`，入口會核 control manifest、stdout SHA、正式身分與唯讀狀態。11/19 的原件可查 OPS-25 18:44 讀回 `20261119T104421Z-dbc22c0a`。
+
+本票已在 `.tmp/ops26-baseline-readbacks/2026-11-19/ops25-proof-excerpt.json` 保存 OPS-25 Proof v3 的 18:44 摘要原文。摘要有完整場次 ID、finish SHA 和當時的站台基準。這份特定摘要由程式鎖定 SHA，只在原件未提供時使用。若換工作樹，請保留原文與檔名並放入相同的私有目錄，或以 `--baseline-readback` 指向現有目錄。正式端會拿備妥的證據核對 attempt ID、finish 路徑與 SHA，並確認讀回在該場結束後、下一場開始前。證據對到同場才會採用。如果當場狀態已覆寫，原件和這份摘要也都缺，基準會保留 `unknown`。
 
 ## 離線驗證
 
