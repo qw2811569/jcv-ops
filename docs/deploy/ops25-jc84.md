@@ -1,6 +1,6 @@
 # OPS-25：部署 JC-84 主線包
 
-新包已於 11/19 11:14 裝上，政策與 bindings 不變，回退可用性已驗，持久交接 12:01 已保存並核過；新包自然 full 與帳本恢復尚待驗證。本人不用操作；正式命令由 Assistant 外層執行。舊包已在 11/18 22:40 自然 full 發布，地圖那次恢復發生在 JC-84 部署前，不能算成新包的成果。
+新包已於 11/19 11:14 裝上，政策與 bindings 不變，回退可用性已驗，持久交接 12:01 已保存並核過。地圖 15:10 早版已自然發布（網站換成 11/19 版）；18:30 full 改停在新原因 G-DATA-03／C05（1589 下市缺生效公告），不是本包修的 X 符號或官方 body。部署後第一份帳本日報沒有 adoption-retry ledger_failed。本人不用操作；正式命令由 Assistant 外層執行。舊包已在 11/18 22:40 自然 full 發布，地圖那次恢復發生在 JC-84 部署前，不能算成新包的成果。
 
 ## 授權與原件
 
@@ -72,8 +72,13 @@ OPS-24 查到舊 pending 保存 `/opt/jcv-imap/releases/07ae…`。P4 操作卡�
 
 部署原件在 `.tmp/ops25-operation-receipts/`：backup `20261119T011402Z-e4f7b741`、stage `20261119T024408Z-c37161b3`、activate `20261119T031400Z-bb43f247`、verify `20261119T031405Z-4e5b4f3d`、rollback-check `20261119T031407Z-f8a1b7a2`。獨立核對摘要是 `.tmp/ops25-{backup,stage,deployment}-verified.json`。R1在4b0a2ce記錄1/2，無findings；後續只更新進度文件，已審部署來源與control pin不變。
 
-持久交接的固定入口：外層執行 `sh .tmp/ops25-save-handoff.sh`，預期PERSISTENT_HANDOFF_SAVED_READ_ONLY，既存目的地即停；不SSH、不寫正式機。尚未產生的自然驗收收據不放進此次封存。11/19 12:01 外層已執行，交接目錄 `~/.local/share/jcv-imap-candidates-20261116/ops25-handoff/` 建立；12:0x worker 親跑 `.tmp/ops25-verify-handoff.py` 得 PERSISTENT_HANDOFF_HASH_MODE_COMMANDS_PASS：檔案集合與 manifest 相同、逐檔 SHA 吻合、檔案0400／目錄0500、無 symlink、control 檔 SHA 等於 pin，五個讀回／回退命令都指向主線 outer-operate 與同一 pin。合併更新主線後才跑交接目錄verify-mainline.py，預期CONTROL_SOURCES_SHA_PASS。合併前的自然讀回仍用本工作樹 `.tmp/ops25-readback.sh`（15:44後）與 `.tmp/ops25-readback-full.sh`（18:44後），逐條執行，不手動跑producer。帳本 daily timer 是每天 00:05 Asia/Taipei（套件 unit SHA b64441fd 與 jc84 pin 相同；OPS-11 部署文件也記正式 00:05），所以部署後第一份自然日報最早是 11/20 00:05；`.tmp/ops25-ledger-readback.sh` 在那之前只會回 WAIT_NATURAL_LEDGER，要等 11/20 00:05 後再讀。readback 類命令只讀，不受部署時段截止限制。
+持久交接的固定入口：外層執行 `sh .tmp/ops25-save-handoff.sh`，預期PERSISTENT_HANDOFF_SAVED_READ_ONLY，既存目的地即停；不SSH、不寫正式機。尚未產生的自然驗收收據不放進此次封存。11/19 12:01 外層已執行，交接目錄 `~/.local/share/jcv-imap-candidates-20261116/ops25-handoff/` 建立；12:0x worker 親跑 `.tmp/ops25-verify-handoff.py` 得 PERSISTENT_HANDOFF_HASH_MODE_COMMANDS_PASS：檔案集合與 manifest 相同、逐檔 SHA 吻合、檔案0400／目錄0500、無 symlink、control 檔 SHA 等於 pin，五個讀回／回退命令都指向主線 outer-operate 與同一 pin。合併更新主線後才跑交接目錄verify-mainline.py，預期CONTROL_SOURCES_SHA_PASS。合併前的自然讀回仍用本工作樹 `.tmp/ops25-readback.sh`（15:44後）與 `.tmp/ops25-readback-full.sh`（18:44後），逐條執行，不手動跑producer。帳本 daily timer 是每天 00:05 Asia/Taipei（套件 unit SHA b64441fd 與 jc84 pin 相同；OPS-11 部署文件也記正式 00:05），但 publisher 每次執行也會寫日報（見下方 18:44 讀回），所以首份日報不必等 11/20 00:05；`.tmp/ops25-ledger-readback.sh` 固定選部署後第一份。readback 類命令只讀，不受部署時段截止限制。
 
 11/19 15:44 外層讀早版：收據 `.tmp/ops25-operation-receipts/20261119T074415Z-62a882ff`，stdout/stderr SHA 與 transport 相符，control pin 同上。新包下第一個自然場次 15:10（attempt 006d642b）LOCAL_PUBLISHED／critical-early，release `20261119-1510-e9fb9747`，site current 指向它；G-CAL-01、G-DATA-05 等 17 關全過；6781／2327 用 2026Q3，2883 標「財報：上季（新季尚未公布）」沿用 2026Q2 至 12/3、policy fdcff679。這只是早版，full 待 18:30。同次讀到 ledger.service 仍是 11/19 00:05（部署前、舊包）的 failed／exit1，ledger.timer 下次 16:05 UTC＝11/20 00:05。摘要 `.tmp/ops25-early-verified.json`。
 
-尚未證明：新包自然 full 與網站畫面、自然日報不再 adoption-retry ledger_failed、合併後 verify-mainline、最終提交的獨立審查與 proof、真正回退。沒有手動執行任何producer，尚未ready。
+11/19 18:44 外層讀 full 與日報，兩份收據 stdout/stderr SHA 與 transport 相符、control pin 同上、mutationStarted=false。
+
+- full：`.tmp/ops25-operation-receipts/20261119T104421Z-dbc22c0a`，NATURAL_ATTEMPT_STOP_RECORDED、fullAcceptance=false。18:30 attempt e4320f77 STOP，reasonCode G-DATA-03，code C05，step S3，affectedStockCodes [1589]，subcase／message「official universe removal lacks effective announcement」；gates=null，所以不推論 G-CAL-01 在這場通過。網站 current 仍是 15:10 早版 `20261119-1510-e9fb9747`，15:40～16:40 三場為 EARLY_ALREADY_PUBLISHED。這是首敗照錄，不改選 20:00／22:40；1589 的宇宙移除判讀屬 P4／下一票，本票不改政策、不手動補發布。摘要 `.tmp/ops25-full-verified.json`。
+- 帳本：`.tmp/ops25-operation-receipts/20261119T104423Z-dc59ca8b`，LEDGER_DAILY_RECORDED。部署後第一份日報 `7767b01a…`，generatedAt 07:10:54Z（依時間推定是 15:10 publisher 的 sidecar，不是 00:05 timer），asOfDate 11/19，reportStatus=interrupted，adoptionRetryFailed=false；issues 為 expired_evidence 118、missing_snapshot、early_only、unregistered_claims 各 1，沒有任何帶 stage 的 ledger_failed。部署的 daily.mjs 只在 adoption-retry 失敗時同時推 ledger_failed 與計數型 unregistered_claims，所以這筆 unregistered_claims 是「adoption 尚未登記 coverage」型。前面 12:0x 推測首份日報要等 00:05 是錯的：publisher 每次也寫日報。摘要 `.tmp/ops25-ledger-verified.json`。
+
+尚未證明：自然 full 發布（被 1589 擋下）與網站畫面、舊 pending 是否真的採用完成（只證明沒有重試失敗）、11/20 00:05 daily 服務是否 exit0、合併後 verify-mainline、最終提交的獨立審查與 proof、真正回退。沒有手動執行任何producer，尚未ready。
