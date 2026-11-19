@@ -1,6 +1,6 @@
 # OPS-25：部署 JC-84 主線包
 
-新包已於 11/19 11:14 裝上，政策與 bindings 不變，回退可用性已驗；新包自然 full 與帳本恢復尚待驗證。本人不用操作；正式命令由 Assistant 外層執行。舊包已在 11/18 22:40 自然 full 發布，地圖那次恢復發生在 JC-84 部署前，不能算成新包的成果。
+新包已於 11/19 11:14 裝上，政策與 bindings 不變，回退可用性已驗，持久交接 12:01 已保存並核過；新包自然 full 與帳本恢復尚待驗證。本人不用操作；正式命令由 Assistant 外層執行。舊包已在 11/18 22:40 自然 full 發布，地圖那次恢復發生在 JC-84 部署前，不能算成新包的成果。
 
 ## 授權與原件
 
@@ -72,6 +72,6 @@ OPS-24 查到舊 pending 保存 `/opt/jcv-imap/releases/07ae…`。P4 操作卡�
 
 部署原件在 `.tmp/ops25-operation-receipts/`：backup `20261119T011402Z-e4f7b741`、stage `20261119T024408Z-c37161b3`、activate `20261119T031400Z-bb43f247`、verify `20261119T031405Z-4e5b4f3d`、rollback-check `20261119T031407Z-f8a1b7a2`。獨立核對摘要是 `.tmp/ops25-{backup,stage,deployment}-verified.json`。R1在4b0a2ce記錄1/2，無findings；後續只更新進度文件，已審部署來源與control pin不變。
 
-持久交接的固定入口：外層執行 `sh .tmp/ops25-save-handoff.sh`，預期PERSISTENT_HANDOFF_SAVED_READ_ONLY，既存目的地即停；不SSH、不寫正式機。尚未產生的自然驗收收據不放進此次封存。合併更新主線後才跑交接目錄verify-mainline.py，預期CONTROL_SOURCES_SHA_PASS。合併前的自然讀回仍用本工作樹 `.tmp/ops25-readback.sh`、`.tmp/ops25-readback-full.sh`、`.tmp/ops25-ledger-readback.sh`；前者15:44後，後兩者18:44後，逐條執行，不手動跑producer。
+持久交接的固定入口：外層執行 `sh .tmp/ops25-save-handoff.sh`，預期PERSISTENT_HANDOFF_SAVED_READ_ONLY，既存目的地即停；不SSH、不寫正式機。尚未產生的自然驗收收據不放進此次封存。11/19 12:01 外層已執行，交接目錄 `~/.local/share/jcv-imap-candidates-20261116/ops25-handoff/` 建立；12:0x worker 親跑 `.tmp/ops25-verify-handoff.py` 得 PERSISTENT_HANDOFF_HASH_MODE_COMMANDS_PASS：檔案集合與 manifest 相同、逐檔 SHA 吻合、檔案0400／目錄0500、無 symlink、control 檔 SHA 等於 pin，五個讀回／回退命令都指向主線 outer-operate 與同一 pin。合併更新主線後才跑交接目錄verify-mainline.py，預期CONTROL_SOURCES_SHA_PASS。合併前的自然讀回仍用本工作樹 `.tmp/ops25-readback.sh`（15:44後）與 `.tmp/ops25-readback-full.sh`（18:44後），逐條執行，不手動跑producer。帳本 daily timer 是每天 00:05 Asia/Taipei（套件 unit SHA b64441fd 與 jc84 pin 相同；OPS-11 部署文件也記正式 00:05），所以部署後第一份自然日報最早是 11/20 00:05；`.tmp/ops25-ledger-readback.sh` 在那之前只會回 WAIT_NATURAL_LEDGER，要等 11/20 00:05 後再讀。readback 類命令只讀，不受部署時段截止限制。
 
-尚未證明：新包自然發布與網站畫面、自然日報不再 adoption-retry ledger_failed、持久交接實際產出、最終提交的獨立審查與 proof、真正回退。沒有手動執行任何producer，尚未ready。
+尚未證明：新包自然發布與網站畫面、自然日報不再 adoption-retry ledger_failed、合併後 verify-mainline、最終提交的獨立審查與 proof、真正回退。沒有手動執行任何producer，尚未ready。
