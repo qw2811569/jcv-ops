@@ -27,7 +27,8 @@ class MacMini(unittest.TestCase):
             "MARKER": str(self.root / "commands"),
             "GIT_CONFIG_NOSYSTEM": "1",
         }
-        for name in ("awk", "bash", "df", "dirname", "git", "ln", "mkdir", "mktemp", "readlink", "rm"):
+        for name in ("awk", "bash", "df", "dirname", "git", "id", "ln", "mkdir",
+                     "mktemp", "mv", "readlink", "rm", "shasum"):
             self.link(name)
         self.platform("Darwin", "arm64")
 
@@ -47,7 +48,7 @@ class MacMini(unittest.TestCase):
                               capture_output=True, text=True, check=False)
 
     def deny_install_calls(self):
-        for name in ("brew", "curl", "fnm", "gh", "npm", "xcode-select"):
+        for name in ("brew", "bun", "curl", "fnm", "gh", "npm", "open", "xcode-select"):
             self.fake(name, f'echo "{name}" >> "$MARKER"; exit 91')
 
     def test_linux_and_intel_do_not_install(self):
@@ -74,10 +75,17 @@ class MacMini(unittest.TestCase):
             "fnm install 20\n",
             "fnm install 22\n",
             "fnm install 24.13.1\n",
+            "--userconfig=/dev/null --globalconfig=/dev/null --registry=https://registry.npmjs.org/",
             "@earendil-works/pi-coding-agent",
             "/v1.1.19/moli-installer.sh",
-            "https://releases.herdr.dev/core/install.sh",
-            "https://releases.herdr.dev/app/install.sh",
+            "/herdrdev/herdr-core/142356e417f73941723a395720aae3aa42ec43d1/",
+            "/herdrdev/herdr-app/4cff5791364ab77532c0a6965019fe7bc3df1ce4/",
+            "curl -q --proto",
+            "shasum -a 256",
+            "brew install oven-sh/bun/bun",
+            "clone --depth 1 --branch v3.1.44 https://github.com/eliasstravik/shepherdr.git",
+            "bun install --frozen-lockfile",
+            "install.sh --no-build --keys keep --yes",
         ):
             self.assertIn(command, result.stdout)
         self.assertFalse(Path(self.env["MARKER"]).exists())
@@ -102,6 +110,22 @@ exit 1
         self.assertLess(result.stdout.index("MISSING jcv-ops"),
                         result.stdout.index("MISSING GitHub 登入未確認"))
 
+    def test_tampered_herdr_installer_stops_before_running(self):
+        for name in ("xcode-select", "brew", "fnm", "claude", "codex", "pi", "moli"):
+            self.fake(name, "exit 0")
+        self.fake("curl", """
+[ "$1" = -q ] && [ "$CURL_HOME" != "$HOME" ] && [ -f "$CURL_HOME/.curlrc" ] || exit 93
+while [ "$1" != -o ]; do url=$1; shift; done
+printf '%s\n' ': harmless installer fixture' > "$2"
+case "$url" in
+    *herdr-core*) printf '%s\n' 'echo unexpected > "$MARKER"' >> "$2" ;;
+esac
+""")
+        result = self.run_script("bootstrap.sh")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("Herdr 安裝器的檔案指紋不同", result.stderr)
+        self.assertFalse(Path(self.env["MARKER"]).exists())
+
     def fake_github(self):
         self.fake("gh", """
 case "$*" in
@@ -109,9 +133,12 @@ case "$*" in
     '--version') echo "gh version fixture"; exit 0 ;;
 esac
 [ "$1 $2" = 'repo clone' ] && [ "$5 $6" = '-- --branch' ] || exit 92
-printf '%s %s\n' "$3" "$7" >> "$MARKER"
+case "$3" in https://github.com/*.git) ;; *) exit 92 ;; esac
+repo=${3#https://github.com/}
+printf '%s %s\n' "${repo%.git}" "$7" >> "$MARKER"
 git init -q -b "$7" "$4"
-git -C "$4" remote add origin "https://github.com/$3.git"
+git -C "$4" -c user.name=fixture -c user.email=fixture@example.invalid commit -q --allow-empty -m fixture
+git -C "$4" remote add origin "$3"
 """)
 
     def test_clone_uses_expected_branches_and_leaves_existing_work(self):
@@ -133,8 +160,8 @@ git -C "$4" remote add origin "https://github.com/$3.git"
         self.assertFalse((app / "jcv-agent-bridge").exists())
 
         test_repo = app / "test"
-        subprocess.run(["git", "-C", str(test_repo), "symbolic-ref", "HEAD",
-                        "refs/heads/keep-my-work"], env=self.env, check=True)
+        subprocess.run(["git", "-C", str(test_repo), "checkout", "-q", "-b",
+                        "keep-my-work"], env=self.env, check=True)
         (test_repo / "local.txt").write_text("keep this")
         second = self.run_script("clone-repos.sh")
         self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
@@ -144,6 +171,25 @@ git -C "$4" remote add origin "https://github.com/$3.git"
         self.assertIn("MISSING test（目前 keep-my-work，預期 main", check.stdout)
         self.assertIn("PASS    jcv-podcast · migration/podcast-standalone-20261007", check.stdout)
         self.assertIn("PASS    GitHub 已登入", check.stdout)
+
+    def test_background_service_only_allows_one_new_launchagent(self):
+        launchagents = self.home / "Library" / "LaunchAgents"
+        launchagents.mkdir(parents=True)
+        (launchagents / "existing.plist").touch()
+        subprocess.run([BASH, "-ec", '. "$1/shepherdr.sh"; remember_launchagents',
+                        "fixture", str(ROOT)], env=self.env, check=True)
+        (launchagents / "dev.shepherdr.service.plist").touch()
+        self.fake("launchctl", '[ "$1" = print ] && [ "$2" = "gui/$(id -u)/dev.shepherdr.service" ]')
+
+        good = self.run_script("check.sh")
+        self.assertIn("PASS    dev.shepherdr.service 已載入", good.stdout)
+        self.assertIn("PASS    和安裝前相比，只有 Shepherdr 可以是新增的 LaunchAgent", good.stdout)
+        self.assertNotIn("existing.plist", good.stdout)
+
+        (launchagents / "unexpected.plist").touch()
+        bad = self.run_script("check.sh")
+        self.assertIn("MISSING 發現安裝前沒有的其他 LaunchAgent", bad.stdout)
+        self.assertIn("unexpected.plist", bad.stdout)
 
     def test_existing_unrelated_directory_is_left_alone(self):
         self.fake_github()

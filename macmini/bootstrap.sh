@@ -19,12 +19,30 @@ fi
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 # shellcheck source=macmini/settings.sh
 . "$here/settings.sh"
+# shellcheck source=macmini/shepherdr.sh
+. "$here/shepherdr.sh"
 export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
 
 brew_installer=https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh
 moli_release=https://github.com/lexmount/moli/releases/download/v1.1.19
-herdr_app_installer=https://releases.herdr.dev/app/install.sh
-herdr_core_installer=https://releases.herdr.dev/core/install.sh
+shepherdr_remote=https://github.com/eliasstravik/shepherdr.git
+shepherdr_tag=v3.1.44
+shepherdr_commit=20bb479325dcdc2e61e90e44d2c718454014194d
+shepherdr_source="$installer_state/shepherdr-$shepherdr_tag"
+herdr_app_installer=https://raw.githubusercontent.com/herdrdev/herdr-app/4cff5791364ab77532c0a6965019fe7bc3df1ce4/distribution/install.sh
+herdr_core_installer=https://raw.githubusercontent.com/herdrdev/herdr-core/142356e417f73941723a395720aae3aa42ec43d1/distribution/install.sh
+herdr_app_sha=b636d66cf54eb42e16e47fb2be419a9ff2ded0dc1ecc3db46fb2cc193dda92c2
+herdr_core_sha=9d29a920d796d11b00fde9ab0958b616179d88acc25edf0fde8b574bde0227d2
+
+if (( ! dry_run )); then
+    # Public installers and their curl subprocesses get an empty config.
+    download_dir=$(mktemp -d "${TMPDIR:-/tmp}/jcv-macmini.XXXXXXXX")
+    trap 'rm -rf -- "$download_dir"' EXIT
+    : > "$download_dir/.curlrc"
+    export CURL_HOME="$download_dir"
+    export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0
+    remember_launchagents
+fi
 
 run() {
     if (( dry_run )); then
@@ -38,18 +56,37 @@ run() {
 }
 
 install_script() (
-    local url=$1 interpreter=$2 tmp
-    shift 2
+    local url=$1 interpreter=$2 expected=${3:-} tmp actual
     if (( dry_run )); then
-        run curl --proto '=https' --tlsv1.2 -fsSL "$url" -o '<temporary-file>'
-        run "$interpreter" '<temporary-file>' "$@"
+        run curl -q --proto '=https' --tlsv1.2 -fsSL "$url" -o '<temporary-file>'
+        if [[ -n "$expected" ]]; then
+            run shasum -a 256 '<temporary-file>'
+            printf '  預期 SHA256 %s\n' "$expected"
+        fi
+        run "$interpreter" '<temporary-file>'
         return
     fi
-    tmp=$(mktemp)
-    trap 'rm -f -- "$tmp"' EXIT
-    curl --proto '=https' --tlsv1.2 -fsSL "$url" -o "$tmp"
-    "$interpreter" "$tmp" "$@"
+    tmp="$download_dir/install.sh"
+    curl -q --proto '=https' --tlsv1.2 -fsSL "$url" -o "$tmp"
+    if [[ -n "$expected" ]]; then
+        actual=$(shasum -a 256 "$tmp")
+        if [[ "${actual%% *}" != "$expected" ]]; then
+            printf 'Herdr 安裝器的檔案指紋不同，已停止。請取得新版安裝包。\n' >&2
+            exit 1
+        fi
+    fi
+    "$interpreter" "$tmp"
 )
+
+link_entry() {
+    local target=$1 entry="$HOME/.local/bin/$2"
+    if [[ -e "$entry" && ! -L "$entry" ]]; then
+        printf '%s 已被其他檔案或目錄占用，請先確認。\n' "$entry" >&2
+        return 1
+    fi
+    mkdir -p -- "$HOME/.local/bin"
+    ln -sfn -- "$target" "$entry"
+}
 
 printf '準備 Xcode Command Line Tools（Git 和 Homebrew 所需的 Apple 工具）。\n'
 if (( dry_run )); then
@@ -106,6 +143,7 @@ done
 printf '準備 Pi。\n'
 if (( dry_run )) || ! command -v pi >/dev/null; then
     run fnm exec --using="$node_default" npm install --global --prefix "$HOME/.local" \
+        --userconfig=/dev/null --globalconfig=/dev/null --registry=https://registry.npmjs.org/ \
         --ignore-scripts @earendil-works/pi-coding-agent
 else
     printf '已裝，跳過。\n'
@@ -123,21 +161,109 @@ else
 fi
 
 printf '準備 Herdr Core（提供 hc）。\n'
-if (( dry_run )) || { ! command -v herdr-core >/dev/null && ! command -v hc >/dev/null; }; then
-    install_script "$herdr_core_installer" /bin/sh
+if (( dry_run )) || ! command -v herdr-core >/dev/null; then
+    export HERDR_RELEASES_URL=https://releases.herdr.dev HC_INSTALL_DIR="$HOME/.local/bin" HC_BUNDLE_ONLY=0
+    install_script "$herdr_core_installer" /bin/sh "$herdr_core_sha"
 else
     printf '已裝，跳過。\n'
+fi
+if (( ! dry_run )) && ! command -v hc >/dev/null; then
+    link_entry "$(command -v herdr-core)" hc
 fi
 
 printf '準備 Herdr App。\n'
-if (( dry_run )) || { ! command -v herdr-app >/dev/null &&
-    [[ ! -d "$HOME/Applications/Herdr.app" && ! -d /Applications/Herdr.app ]]; }; then
-    install_script "$herdr_app_installer" /bin/sh
+if (( dry_run )); then
+    install_script "$herdr_app_installer" /bin/sh "$herdr_app_sha"
+elif ! command -v herdr-app >/dev/null; then
+    app="$HOME/Applications/Herdr.app/Contents/MacOS/Herdr"
+    [[ -x "$app" ]] || app=/Applications/Herdr.app/Contents/MacOS/Herdr
+    if [[ -x "$app" ]]; then
+        link_entry "$app" herdr-app
+    else
+        # App's installer can fetch Core again if it cannot find it.
+        command -v herdr-core >/dev/null
+        install_script "$herdr_app_installer" /bin/sh "$herdr_app_sha"
+    fi
 else
     printf '已裝，跳過。\n'
 fi
 
-printf 'Shepherdr、herdr-task 和 herdr-artifact 等上游提供不建 LaunchAgent 的裝法。gcloud 請依 README 另行安裝。\n'
+printf '準備 Bun（Shepherdr 背景服務需要的工具）。\n'
+if (( dry_run )) || ! command -v bun >/dev/null; then
+    run brew install oven-sh/bun/bun
+else
+    printf '已裝，跳過。\n'
+fi
+
+printf '準備 Shepherdr 任務面板、命令和問答卡設定。\n'
+if (( ! dry_run )) && command -v shepherdr >/dev/null && command -v herdr-task >/dev/null &&
+    command -v herdr-artifact >/dev/null && shepherdr_loaded; then
+    printf '已裝且背景服務已載入，跳過。\n'
+else
+    if (( ! dry_run )) && legacy_shepherdr_data; then
+        printf '找到舊 Shepherdr 的私人資料路徑，已停在原處。這套安裝包只做全新安裝，請保留原資料另行確認。\n' >&2
+        exit 1
+    fi
+
+    if (( dry_run )) || [[ ! -d "$HOME/.config/herdr-app" ]]; then
+        run open -a Herdr
+        if (( ! dry_run )); then
+            if [[ -t 0 ]]; then
+                read -r -p 'Herdr 視窗開好後，回終端機按 Enter。' _
+            fi
+            if [[ ! -d "$HOME/.config/herdr-app" ]]; then
+                printf 'Herdr 還沒設好初始目錄。請打開 Herdr 後重貼安裝那一行。\n' >&2
+                exit 1
+            fi
+        fi
+    fi
+
+    if (( dry_run )) || [[ ! -e "$shepherdr_source" && ! -L "$shepherdr_source" ]]; then
+        run git -c credential.helper= clone --depth 1 --branch "$shepherdr_tag" \
+            "$shepherdr_remote" "$shepherdr_source"
+    fi
+    if (( ! dry_run )); then
+        if ! source_commit=$(git -C "$shepherdr_source" rev-parse --verify HEAD) ||
+            [[ "$source_commit" != "$shepherdr_commit" ]] ||
+            [[ -n "$(git -C "$shepherdr_source" status --porcelain)" ]]; then
+            printf 'Shepherdr 的來源目錄與已查核的發行版本不同，已停止。\n' >&2
+            exit 1
+        fi
+    fi
+
+    printf '準備任務面板網頁。下載公開套件時使用乾淨的暫存設定。\n'
+    if (( dry_run )); then
+        run env HOME='<temporary-directory>' bun install --frozen-lockfile
+        run env HOME='<temporary-directory>' bun run build
+    else
+        (
+            cd -- "$shepherdr_source"
+            export HOME="$download_dir" XDG_CONFIG_HOME="$download_dir"
+            export NPM_CONFIG_USERCONFIG=/dev/null NPM_CONFIG_GLOBALCONFIG=/dev/null
+            bun install --frozen-lockfile
+            bun run build
+        )
+        if [[ ! -f "$shepherdr_source/web/dist/index.html" ]]; then
+            printf 'Shepherdr 網頁建置後找不到 index.html，已在安裝背景服務前停止。\n' >&2
+            exit 1
+        fi
+    fi
+    # Upstream adds the hooks only if these directories exist.
+    run mkdir -p -m 700 -- "$HOME/.claude" "$HOME/.codex"
+    run fnm exec --using="$node_default" /bin/sh "$shepherdr_source/install.sh" --no-build --keys keep --yes
+    if (( ! dry_run )) && ! shepherdr_loaded; then
+        printf 'Shepherdr 的背景服務沒有載入，請先看上面安裝器的訊息。\n' >&2
+        exit 1
+    fi
+fi
+
+if (( ! dry_run )); then
+    new_agents=$(extra_launchagents)
+    if [[ -n "$new_agents" ]]; then
+        printf '發現安裝前沒有的其他 LaunchAgent，請確認來源。\n%s\n' "$new_agents" >&2
+        exit 1
+    fi
+fi
 
 if (( dry_run )); then
     printf '乾跑結束，只有列出命令。\n'

@@ -12,7 +12,7 @@
 bash "$HOME/Downloads/jcv-ops-main/macmini/bootstrap.sh" && . "$HOME/Downloads/jcv-ops-main/macmini/activate.sh"
 ```
 
-Apple 跳出安裝視窗時按「安裝」，等它結束再回終端機按 Enter。Homebrew 若要求 Mac 密碼，在終端機輸入就好，畫面不會顯示字元。中途若取消或網路斷線，重貼同一行，已裝好的工具會跳過。想先看命令，可以在 `bootstrap.sh` 那段加 `--dry-run`，並省略 `&&` 後面的載入指令。
+Apple 跳出安裝視窗時按「安裝」，等它結束再回終端機按 Enter。Homebrew 若要求 Mac 密碼，在終端機輸入就好，畫面不會顯示字元。Herdr 第一次開啟時，也等視窗出現後回終端機按 Enter。中途若取消或網路斷線，重貼同一行，已裝好的工具會跳過。想先看命令，可以在 `bootstrap.sh` 那段加 `--dry-run`，並省略 `&&` 後面的載入指令。
 
 `activate.sh` 讓目前的終端機找得到工具，並選用 Node 24.13.1。新開視窗時，在步驟③完成之後可貼 `. "$HOME/app/jcv-ops/macmini/activate.sh"`。第一次先用目前這個視窗完成下列步驟。
 
@@ -21,7 +21,7 @@ Apple 跳出安裝視窗時按「安裝」，等它結束再回終端機按 Ente
 **不要從開發機複製任何登入檔或密鑰。** 每個帳號都在 Mac 重新登入。Mac 上的登入只用於你有權限的開發工作。
 
 - **GitHub**　貼 `gh auth login --hostname github.com --git-protocol https --web`，在瀏覽器完成授權。如果詢問是否讓 Git 使用這個登入，選 Yes。
-- **Codex**　貼 `codex login`，在瀏覽器用你的 ChatGPT 帳號登入。
+- **Codex**　貼 `codex login`，在瀏覽器用你的 ChatGPT 帳號登入。第一次在 Codex 看到 Shepherdr 問答卡 hook 的信任提示時，確認來源後接受。若 Codex 顯示 hooks 未啟用，貼 `codex features enable hooks` 後重開。
 - **Claude Code**　貼 `claude`，按畫面指示登入。已經開到輸入畫面時，可打 `/login`。
 - **Pi 的模型供應端**　貼 `pi`，輸入 `/login`，選你有權用的模型供應端並在瀏覽器授權。
 - **Google Cloud**　從 [Google Cloud CLI 官方頁](https://cloud.google.com/sdk/docs/install-sdk#mac) 選 macOS ARM64，照頁面解壓、執行 `install.sh`，再貼 `gcloud auth login`。它另行安裝，專案和權限依原工作規則選擇。
@@ -54,11 +54,13 @@ bash "$HOME/Downloads/jcv-ops-main/macmini/check.sh"
 
 P2 已封存，安裝包只下載表內五個專案。
 
-## Herdr 可以先用到哪裡
+## Herdr 和 Shepherdr 怎麼開
 
-可以在同一個終端機貼 `herdr-app` 開 Herdr，或用 `hc` 開手動的工作終端機。Shepherdr 官方支援 Mac，但目前的安裝器會建立並啟動 LaunchAgent，也就是登入後由 Mac 管理的常駐服務。這台只做開發，所以 Shepherdr、`herdr-task` 和 `herdr-artifact` 要等上游提供省略這個服務的裝法。本次先用終端機和 Herdr App 做小範圍開發或唯讀審查。
+在同一個終端機貼 `herdr-app` 開 Herdr，再按 `Ctrl+Shift+L` 選 Shepherdr 版面。安裝包會走 Shepherdr 官方安裝器，裝好 `herdr-task`、`herdr-artifact`，以及把 Claude Code／Codex 的權限問題送到面板的問答卡設定。
 
-`check.sh` 會列出這三項和 `gcloud` 的版本。若缺少其中一項，會顯示 `MISSING` 和原因，基本檢查仍能通過。完整派工、手機驗收和 task browser 要等 Shepherdr 能依這台機器的界線安裝後，再用小任務驗一次。 [Shepherdr 3.1.44 安裝說明](https://github.com/eliasstravik/shepherdr/blob/v3.1.44/docs/install.md) · [安裝程式](https://github.com/eliasstravik/shepherdr/blob/v3.1.44/bin/shepherdr)
+開機登入後，Mac 會自動啟動任務面板本身。Podcast、IMAP 和監控排程留在原處。這個背景服務的名稱是 `dev.shepherdr.service`。安裝包只記下安裝前的 LaunchAgent 檔名，`check.sh` 會確認服務已載入，也會列出安裝後出現的其他新項目。若你另外裝了會開機啟動的軟體，清單也會顯示它，請依檔名確認來源。
+
+`gcloud` 另行安裝，缺少它時基本檢查仍可通過。Herdr 的實際派工、手機驗收及 task browser 要等你在 Mac 完成第一次小任務才算驗過。 [Shepherdr 3.1.44 安裝說明](https://github.com/eliasstravik/shepherdr/blob/v3.1.44/docs/install.md)
 
 ## 16 GB 怎麼開工
 

@@ -6,6 +6,8 @@ here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 . "$here/settings.sh"
 # shellcheck source=macmini/git-layout.sh
 . "$here/git-layout.sh"
+# shellcheck source=macmini/shepherdr.sh
+. "$here/shepherdr.sh"
 failed=0
 
 pass() { printf 'PASS    %s\n' "$*"; }
@@ -44,6 +46,21 @@ if [[ "$(uname -s)" = Darwin && "$(uname -m)" = arm64 ]]; then
     else
         missing '記憶體'
     fi
+    if shepherdr_loaded; then
+        pass "$shepherdr_service 已載入"
+    else
+        missing "$shepherdr_service 尚未載入"
+    fi
+    if extra=$(extra_launchagents); then
+        if [[ -z "$extra" ]]; then
+            pass '和安裝前相比，只有 Shepherdr 可以是新增的 LaunchAgent'
+        else
+            missing '發現安裝前沒有的其他 LaunchAgent，請確認來源'
+            printf '%s\n' "$extra"
+        fi
+    else
+        missing '找不到安裝前的 LaunchAgents 清單，請先跑 bootstrap.sh'
+    fi
 else
     missing 'macOS arm64'
     missing 'Mac 記憶體（需要在 Mac 上跑）'
@@ -56,7 +73,7 @@ else
     missing '家目錄所在磁碟的可用空間'
 fi
 
-for tool in brew bash git gh jq rg fnm python3.12 python3.13 claude codex moli hc; do
+for tool in brew bash git gh jq rg fnm python3.12 python3.13 claude codex moli hc bun; do
     version required "$tool" "$tool" --version
 done
 for node_version in "${node_versions[@]}"; do
@@ -68,17 +85,10 @@ else
     missing Pi
 fi
 
-app_dir="$HOME/Applications/Herdr.app"
-[[ -d "$app_dir" ]] || app_dir=/Applications/Herdr.app
-if [[ -d "$app_dir" ]]; then
-    version required 'Herdr App' /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' \
-        "$app_dir/Contents/Info.plist"
-else
-    version required 'Herdr App' herdr-app --version
-fi
-version 待上游提供無常駐服務裝法 Shepherdr shepherdr --version
-version 待上游提供無常駐服務裝法 herdr-task herdr-task --version
-version 待上游提供無常駐服務裝法 herdr-artifact herdr-artifact --version
+version required 'Herdr App' herdr-app --version
+version required Shepherdr shepherdr version
+version required herdr-task herdr-task --version
+version required herdr-artifact herdr-artifact --version
 version 另行安裝 gcloud env CLOUDSDK_COMPONENT_MANAGER_DISABLE_UPDATE_CHECK=1 gcloud --version
 
 app="$HOME/app"

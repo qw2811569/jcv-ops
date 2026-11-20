@@ -40,8 +40,15 @@ while IFS='|' read -r name remote branch alias; do
         printf 'PASS %s 已存在，保留你原本的分支和修改。\n' "$name"
     else
         printf '下載 %s（%s）。\n' "$name" "$branch"
-        if ! gh repo clone "$remote" "$dest" -- --branch "$branch"; then
+        if ! gh repo clone "https://github.com/$remote.git" "$dest" -- --branch "$branch"; then
             printf 'MISSING %s 下載失敗，請確認網路和 GitHub 存取權。\n' "$name" >&2
+            failed=1
+            continue
+        fi
+        if ! repo_root "$dest" "$remote" ||
+            ! head_branch=$(git -C "$dest" symbolic-ref --quiet --short HEAD) ||
+            [[ "$head_branch" != "$branch" ]]; then
+            printf 'MISSING %s 下載後的遠端或分支不符。已保留目錄供確認。\n' "$name" >&2
             failed=1
             continue
         fi
