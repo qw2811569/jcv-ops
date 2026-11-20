@@ -99,6 +99,7 @@ files: [imap-monitor/**, docs/ops17-monitor.md, scripts/check.py]
 - [ ] recipe proof、手機桌面預覽與 Herdr ready {#imap-monitor-proof}
 
 ## OPS-23 decisions
+- 2026-11-20 OPS-28：依本人核准部署 JC-93 `1185d3fd…`，回退 JC-84 `c6095094…`。沿用 OPS-25 共用程式與正式操作順序，另封本票的入口和 control manifest，讓原交接的指紋仍可驗。U1 重算包、差集與接收清單，使用本輪正式 `inspect` 匯出的 helper 驗 27 個既有例外及變更 bytes 負件。U2 外層逐步 backup／stage／activate／verify／rollback-check，核 current、原政策、原 helper 與回退包。U3 唯讀檢查下一次自然 18:30、1589 下市證據與帳本，封存固定命令和原件。任何一步的收據不符即停，保留原件；正式機寫入時段、proof 和 review 依本票，操作卡在 `docs/deploy/ops28-jc93.md`。
 - OPS-27：只改 OPS-26 專用入口、原生探針、控制清單、測試、交接與本計畫。U1 重現外層收到晚到成功回應仍 exit 0，修到保留原生收據但以 WAIT 結束。U2 傳遞手選版號，無指定時沿用同場證據，並在正式指標可證明開跑前即存在時讀出當時版號。缺證回 unknown。U3 將 OPS-25 proof 摘要按原 SHA 還原到開發機持久私有目錄，驗摘要保留原列及字元十六進位，交固定命令給 Assistant。依 repo checks 及真 P4 程式讀合成資料驗收。正式機唯讀由 Assistant 外層代跑，回退用本票前的入口與清單。
 - OPS-27 第一輪修正：事後讀回與同場狀態只用來核對已證明的開跑版號。補了場次結束後換版的負件，沒有開跑證據就回 unknown。最後一份外層收據寫完才確認安全窗，跨窗改寫成 WAIT 並保留探針原件。
 - OPS-26 第二輪審查：原共用入口與 OPS-25 封存清單均相符。補上同場歷史讀回原件，開發端核 control pin／stdout SHA，正式端核同一 attempt ID、finish 路徑與 SHA、讀回時間。後一場覆寫站台狀態後仍可用這份原件。探針回傳後至收據完成都需留在安全窗。原件缺失時保留 unknown，不能拿較晚狀態當基準。
