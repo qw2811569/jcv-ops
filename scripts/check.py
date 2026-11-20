@@ -44,6 +44,7 @@ def main():
     run([sys.executable, '-B', str(ROOT / 'scripts/test_workflow_source.py')])
     run([sys.executable, '-B', str(ROOT / 'ci-control/test_ci_control.py')])
     run([sys.executable, '-B', str(ROOT / 'ci-control/test_public_lanes.py')])
+    run([sys.executable, '-B', str(ROOT / 'ci-control/test_ops30_disable_ci_wake.py')])
     run([sys.executable, '-B', str(ROOT / 'ci-runner/test_manage.py')])
     run([sys.executable, '-B', str(ROOT / 'ci-runner/test_cleanup.py')])
     run([sys.executable, '-B', str(ROOT / 'ci-runner/test_drain.py')])
