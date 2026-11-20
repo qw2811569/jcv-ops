@@ -58,7 +58,7 @@ links: [context, sync, ci, maintenance]
 
 ## 說明安裝位置與來源 {#docs}
   kind: knowledge
-files: [README.md, docs/**]
+files: [README.md, docs/**, retention/**]
 - [x] 寫清楚還原步驟、歷史來源及未驗證界線 {#docs-entry}
   by: codex
   from: agent
@@ -66,6 +66,9 @@ files: [README.md, docs/**]
   by: codex
   from: agent
   tech: APP-16 只評估費用、停機、權限、秘密、改動量、失效與回退；不部署、不建 GCP 資源。
+- [x] 補齊保全出件、Mac 還原與選檔驗收 {#docs-ops33-retention}
+  by: codex
+  tech: OPS-33 沿 docs/retention/ops-rs-app.md。U1 在 retention/ 固定私有目的地並驗中斷續跑與 Mac 同版還原。U2 逐群重算 OPS-31 清冊並寫持久選檔索引，疑似秘密只讀 metadata。U3 更新三張核准卡，接 scripts/check.py 並做獨立審查及 proof。失敗保留現地原件與收據，任何真出件、還原或停機均另依核准。
 
 ## 保存共用 Herdr 規則與審查分級 {#workflow}
 tech: JAB-5 固定原件 / SHA-256 / 開發機 sourceRoot
