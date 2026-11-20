@@ -28,12 +28,12 @@
 | `verify` | `REMOTE_RESULT_RECORDED`／`DEPLOYMENT_VERIFIED_PUBLICATION_NOT_INFERRED`。`current` 已切到 JC-93。 |
 | `rollback-check` | `REMOTE_RESULT_RECORDED`／`ROLLBACK_READY_NOT_EXECUTED`。回退目標與備份 tar 是 JC-84，`removePolicySha256=null`。 |
 
-`commands-jc93.py seal` 產生控制清單。以清單的完整 SHA256 跑 `outer-operate-ops28.py inspect`，將外層收據 `directory` 交給 `offline-jc93.py --inspect-receipt-directory`，兩個入口共用 `--control-manifest` 和 `--expected-control-sha`。`backup` 後用 `commands-jc93.py prepare --receipt backup=<directory>` 列出指定 restore point 的命令。逐條執行。
+`commands-jc93.py seal` 產生控制清單。以清單的完整 SHA256 跑 `outer-operate-ops28.py inspect`，將外層收據 `directory` 交給 `offline-jc93.py --inspect-receipt-directory`，兩個入口共用 `--control-manifest` 和 `--expected-control-sha`。`backup` 後用 `commands-jc93.py prepare --receipt backup=<directory>` 列出四步續作命令（stage 到 rollback-check），按表逐條執行。實際回退使用交接目錄的獨立命令，依外層的回退核准執行。
 
 ## 自然排程與保全
 
-`readbackFull` 選部署後第一個平日的 18:30 場次。驗同一 attempt 的開始／結束、systemd journal、站台發行檔和正式市場摘要。驗收需要 1589 下市日 2026-11-18，2883 的上一季標籤沿用至 12/03，6781／2327 為 2026Q3。若場次 STOP，照錄 `reasonCode`、`code`、`subcase`、`message`。`ledger-readback` 讀部署後第一份自然日報並核對 `adoptionRetryFailed`。
+`readbackFull` 選部署後第一個平日的 18:30 場次。驗同一 attempt 的開始／結束、systemd journal、站台發行檔和正式市場摘要。該次發行清單也必須記有 JC-93 兩支市場程式的正確指紋。驗收需要 1589 下市日 2026-11-18，2883 的上一季標籤沿用至 12/03，6781／2327 為 2026Q3。若場次 STOP，照錄 `reasonCode`、`code`、`subcase`、`message`，當場程式歸屬記為未知。`ledger-readback` 讀部署後第一份自然日報並核對 `adoptionRetryFailed`。如果只有整份日報失敗，重試結果記為未知並保留原報告指紋。
 
-每次正式回應直接存開發機保全區 `ops28-receipts/`，包括失敗的原件。`commands-jc93.py publish-handoff` 收齊指定收據後封存一份 `ops28-handoff/`，內有 restore point、控制清單、原件與五個指向 jcv-ops 主線的固定命令。合併並更新主線後可用裡面的核對命令重算來源指紋。
+每次正式回應直接存開發機保全區 `ops28-receipts/`，包括失敗的原件。`commands-jc93.py publish-handoff` 封存 `ops28-handoff/`，內有 restore point、控制清單、原件與五個指向 jcv-ops 主線的固定命令。11:49 原始部署使用 `7b699cc…`，封存時以 `--deployment-control-manifest` 傳入該版清單，部署收據按當時的程式重核，讀回和主線命令按修正後清單驗證。合併並更新主線後可用裡面的核對命令重算來源指紋。
 
 專案檢查用 `python3 -B scripts/check.py`。sandbox 的 shared-context 鎖無法寫入，同一輪由 Assistant 代跑 `python3 /home/chenkuichen/.config/jcv-development/shared-context.py check`。11:01 外層回報 PASS，revision 139，state SHA256 `bf7e7fffc494317493b09fc732270e21fac74889465cb899cdafd282db0daaba`。每個正式 transport 收據也記錄當下的 check 結果。

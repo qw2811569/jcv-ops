@@ -18,6 +18,10 @@ BASELINE_CONTROLS[str(HELPER)].update(
     bytes=18594, sha256='d1e7cd0b85c3223a18e23cf7c7ace27349958d8f97f95d7b0c23976925242859')
 EXISTING_EXCEPTIONS = EXTRA_PATH_SHA
 EXTRA_PATHS, EXTRA_PATH_SHA = [], {}
+MARKET_CODE = {
+    DOMAIN + 'pipeline/market-ingest.mjs': 'd67af1f8c64e80841778feb0e86ade5678001f5880291252a3c7de1d87f19c1e',
+    DOMAIN + 'pipeline/market-migrations.mjs': 'c078a52eaac8f235e4208532c2c7d52509de94fb2d8df20ebc37f4932a6b9bde',
+}
 
 
 def patch_gate(raw, extra_paths=None):
@@ -43,11 +47,19 @@ if 'candidate_gate' in globals():
 
 
 if 'readback' in globals():
-    _shared_readback = readback
+    _shared_readback, _shared_ledger_readback = readback, ledger_readback
+
+    def ledger_readback(point):
+        result = _shared_ledger_readback(point)
+        if result.get('adoptionRetryFailed') is False and (result.get('reportStatus') == 'ledger_failed'
+                or any(issue.get('code') == 'ledger_failed' for issue in result.get('issues', []))):
+            result.update(status='LEDGER_ADOPTION_RETRY_UNCONFIRMED', adoptionRetryFailed=None)
+        return result
 
     def readback(point, phase='first'):
         result = _shared_readback(point, phase)
-        if result['status'] != 'NATURAL_PUBLICATION_VERIFIED':
+        result['candidateProgramConfirmed'] = None
+        if result['status'] not in {'NATURAL_PUBLICATION_VERIFIED', 'NATURAL_EARLY_PUBLICATION_VERIFIED_FULL_PENDING'}:
             return result
         rid = result['attempt']['releaseId']
         root = ROOT / 'releases' / NEW
@@ -55,6 +67,15 @@ if 'readback' in globals():
         manifest_raw = read(DATA / 'manifests' / (rid + '.json'))
         require(sha(manifest_raw) == result['manifestSha256'], 'readback_manifest_changed')
         manifest = json.loads(manifest_raw)
+        closure = manifest.get('codeClosure') or {}
+        observed = {path: closure.get(path) for path in MARKET_CODE}
+        result.update(candidateProgramConfirmed=observed == MARKET_CODE, marketCodeSha256=observed)
+        if result['candidateProgramConfirmed'] is False:
+            result.update(status='NATURAL_PUBLICATION_PROGRAM_UNCONFIRMED', fullAcceptance=False,
+                          readbackChecksStatus='UNPROVEN_PROGRAM')
+            return result
+        if result['status'] != 'NATURAL_PUBLICATION_VERIFIED':
+            return result
         # The market hash uses the producer's JavaScript canonical JSON rules.
         code = ("import {readFileSync} from 'node:fs';"
                 "import {canonicalJson,sha256} from './" + DOMAIN + "lib/core-data.mjs';"

@@ -30,8 +30,9 @@ SUCCESS = {
     'rollback-check': {'ROLLBACK_READY_NOT_EXECUTED'},
     'rollback': {'ROLLED_BACK_POLICY_PRESERVED'},
     'readback': {'NATURAL_PUBLICATION_VERIFIED', 'NATURAL_EARLY_PUBLICATION_VERIFIED_FULL_PENDING',
-                 'NATURAL_ATTEMPT_STOP_RECORDED', 'NATURAL_ATTEMPT_RECORDED', 'NATURAL_FULL_1589_EVIDENCE_MISMATCH'},
-    'ledger-readback': {'LEDGER_DAILY_RECORDED', 'LEDGER_ADOPTION_RETRY_STILL_FAILED'},
+                 'NATURAL_ATTEMPT_STOP_RECORDED', 'NATURAL_ATTEMPT_RECORDED', 'NATURAL_FULL_1589_EVIDENCE_MISMATCH',
+                 'NATURAL_PUBLICATION_PROGRAM_UNCONFIRMED'},
+    'ledger-readback': {'LEDGER_DAILY_RECORDED', 'LEDGER_ADOPTION_RETRY_STILL_FAILED', 'LEDGER_ADOPTION_RETRY_UNCONFIRMED'},
 }
 POINT = r'/opt/jcv-imap/backups/ops28-[0-9]{8}T[0-9]{6}[+]0800-[a-f0-9]{8}'
 
@@ -55,7 +56,7 @@ def record(path, value):
     write(path, (json.dumps(value, ensure_ascii=False, indent=2) + '\n').encode())
 
 
-def sources(path, pin, repo=REPO):
+def sources(path, pin, repo=REPO, *, revision=None):
     raw = path.read_bytes()
     require(sha(raw) == pin, 'control_manifest_sha')
     value = json.loads(raw)
@@ -65,8 +66,12 @@ def sources(path, pin, repo=REPO):
     result = {}
     for row in rows:
         source = repo / row['path']
-        require(source.resolve(strict=True) == source, 'control_source_path')
-        data = source.read_bytes()
+        if revision is None:
+            require(source.resolve(strict=True) == source, 'control_source_path')
+            data = source.read_bytes()
+        else:
+            data = subprocess.run(['git', 'show', revision + ':' + row['path']], cwd=repo, check=True,
+                                  capture_output=True, timeout=20).stdout
         require(sha(data) == row['sha256'], 'control_source_drift:' + row['path'])
         result[row['path']] = data
     return result
