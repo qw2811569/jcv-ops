@@ -1,0 +1,8 @@
+brew "bash"
+brew "git"
+brew "gh"
+brew "jq"
+brew "ripgrep"
+brew "fnm"
+brew "python@3.12"
+brew "python@3.13"
