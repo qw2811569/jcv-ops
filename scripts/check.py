@@ -57,6 +57,7 @@ def main():
     run([sys.executable, '-B', str(ROOT / 'imap-carry/test_control.py')])
     run([sys.executable, '-B', str(ROOT / 'imap-carry/test_jc84.py')])
     run([sys.executable, '-B', str(ROOT / 'imap-carry/test_jc93.py')])
+    run([sys.executable, '-B', str(ROOT / 'imap-carry/test_jc96.py')])
     run([sys.executable, '-B', str(ROOT / 'imap-monitor/test_control.py')])
     run([sys.executable, '-B', str(ROOT / 'imap-ledger/test_pull_exports.py')])
     run([sys.executable, '-B', str(ROOT / 'shared-context/shared-context.test.py')])
