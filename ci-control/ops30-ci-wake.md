@@ -7,7 +7,7 @@
 - `jcv-code-dev` 的 `systemctl --user cat/show/list-timers` 讀到 `jcv-ci-wake.timer` 是 `enabled / active (waiting)`，由 `timers.target` 啟用。定義為 `OnBootSec=60`、`OnUnitInactiveSec=60`、`AccuracySec=5`。17:10 台北時間的讀回，上次觸發 17:09:46，服務 17:09:49 退出 2，下次排在 17:10:49。最近 35 則 journal 內有 7 次 `controller: command failed: gcloud rc=1`、7 次服務退出 2。
 - Service 是 `Type=oneshot`、`TimeoutStartSec=300`、`static`，工作目錄是 P1 的 `~/app/test`。唯一載入的 `ExecStart` 是 `/usr/bin/python3 ~/.local/share/jcv-ci-control/wake.py`（unit 中為絕對路徑），兩個 unit 都在 `~/.config/systemd/user/`，無 drop-in。現役程式 SHA-256 為 `a5e62e2f7510408a210fdd94b6628bab442dd3e658c85da0cf935cf4e747e3c6`。維護來源是 jcv-ops 的 `ci-control/wake.py`。repo 檔案的 SHA-256 為 `b7a0e65a9cc6b7a10a35c76992339279b8499c69dbc9bc895c4ecc0def069c01`，所以啟動條件以現役檔為準。
 - 現役 `wake.py:199–229` 先鎖住同機執行，再查 VM 身分、規格和狀態，更新使用時數，才查 hold 與排隊。它以 `joyce.lee@cctech-support.com` 查詢並啟動 `jcv-code-dev-20261005 / asia-east1-b / jcv-ci-1`。本次用相同帳號重跑唯讀 `instances describe`，回 `Reauthentication failed. cannot prompt during non-interactive execution.`，符合 journal 的 gcloud 錯誤，流程會在查需求前退出。帳單管理帳號的同一項唯讀查詢也卡在重新登入。本輪最新可用的原生 VM 收據仍是 11/16 01:04:58（台北）所記的 `TERMINATED`，位於共用環境的 `CI_ACCEPTANCE.md`。即時 VM、計費、雲端排程與生效的 IAM 未重驗。
-- `wake-stop.json`、`witness-until.json`、`p2-hold.json` 均不存在。舊預算 hold 的特定值 `STOP monthly CI admission budget exhausted` 會被程式移除，月時數超過警戒線只通知。登入失效才是這次看到的阻擋。IAM 或帳務是否也會拒絕啟動仍未知。
+- 控制器的全域 `wake-stop.json` 和 `witness-until.json` 均不存在。P2 的現役擋檔 `per-repo-20261017-g1/p2-hold.json` 存在，檔案修改時間是 11/09 18:47:48（台北），未讀內容。舊預算 hold 的特定值 `STOP monthly CI admission budget exhausted` 會被主控制器移除，月時數超過警戒線只通知。登入失效阻擋整個喚醒程序，P2 的擋檔另只阻擋 P2。IAM 或帳務是否也會拒絕啟動仍未知。
 
 ## 可見的啟動入口
 
@@ -15,7 +15,7 @@
 | --- | --- |
 | `jcv-ci-wake.timer` → `.service` → `wake.py` → P1 | 每輪仍會觸發。登入恢復後，若 VM 正是預期的 `TERMINATED`、沒有有效 hold、雲端允許 start，且 P1 在 `queued`／`in_progress` 的 run 裡有 `queued` job，標籤至少含 `jcv-dev` 或 `jcv-ci-1` 之一且全在允許集合內，就會發出啟動要求。現役允許集合是 `self-hosted, linux, x64, jcv-dev, jcv-ci-1, linux-x64`。GitHub 的 `CI_HOSTED_AVAILABLE` 只影響 workflow 要排給誰，喚醒程式沒有讀它。 |
 | P1 GitHub workflow、重跑或舊 ref | 查到預設 `main` 在 `9a4bd0959`，日常路由用開發機 `jcv-code-dev-ci`，指定的 hosted 路由用 GitHub runner。當時有 7 個 queued run，jobs API 沒列出 job，所以當次沒觀察到符合條件的排隊工作。舊 ref 或舊工作重跑只要形成前列標籤，仍可間接觸發同一個 timer。查過的 workflow 沒有直接呼叫 GCP start。 |
-| 同一 controller 內的 P2 lane | 現役 `p2-wake.py` 仍掃描舊標籤，沒有 `p2-hold.json`。遠端 repo 已封存、無登記 runner，且沒有觀察到未完成的 run。以目前封存狀態沒有觸發需求。如果解封後排到帶 `self-hosted,jcv-ci-1,p2` 的合格 job，仍有機會進到同一個 VM start 分支。 |
+| 同一 controller 內的 P2 lane | 現役 `p2-wake.py` 先查同目錄的 `p2-hold.json`，現有檔案使它直接回傳空清單，連 GitHub 都不查。遠端 repo 已封存、無登記 runner，也沒有觀察到未完成的 run。即使解封，只有在 P2 擋檔解除、有帶 `self-hosted,jcv-ci-1,p2` 的合格排隊 job，且主控制器也通過前置檢查時，才會進到同一個 VM start 分支。 |
 | P3／P4 lane 與舊 P4 喚醒程式 | 兩個現役 lane 及舊 `p4-wake.py` 保留入口，但 `guarded_demand` 直接回空，P3／P4 排隊對舊 VM 不構成需求。相同的 `jcv-ci-1` 標籤已掛在各自在線的開發機 runner 上。 |
 | 人工啟動 `.service`、直接跑 `wake.py`、`--register` 或 witness 檔 | 人工啟動 service 或直接跑腳本仍能走同一條路。傳 `--register`，或有有效期限且距當下最多兩小時的 `witness-until.json` 時，可略過排隊條件。本輪檔案不存在，也沒找到其他排程呼叫這些入口。 |
 | 其他本機 timer、P1 維運、GitHub 與備份 | 查了開發機載入的 system/user timer、反向 unit 依賴、現行 unit/cron 定義、P1/OPS/P2/P3/P4/RS workflow 樹及相關維運程式。未找到第二個現役 start 呼叫者。`jcv-gcloud-reauth.timer` 只偵測登入。`jcv-capacity-retry.timer` 處理模型容量失敗。`jcv-post-boot-check.service` 會讀取舊 timer 狀態，APP-26 換型腳本的開機目標是 `jcv-code-dev`。歷史安裝候選與備份未發現現役排程引用。 |
@@ -40,7 +40,7 @@
 
 GitHub 即時查詢顯示 P1、P3、P4 和 OPS 的 `CI_HOSTED_AVAILABLE=false`。P1 兩個開發機 runner 在線，使用 `jcv-code-dev-ci`。P3 與 P4 的開發機 runner 也在線，分別保留各自的舊相容標籤。OPS 用 `jcv-code-dev-ci`。RS 的遠端 `main` 工作流程直接用 `ubuntu-latest`，雖然 repo 變數也是 `false`。停舊喚醒 timer 不會改這些路由或 runner。舊 P1 ref 如果只要舊標籤，仍會缺 runner。MacBook Pro 是本人指定的後續 CI 主機，本票未驗證登記或工作結果。
 
-開發機現有 `jcv-post-boot-check.service` 會把 `jcv-ci-wake.timer` 列為應啟用且活躍的項目，而 APP-26 快照檔仍存在。若目前這套自檢在下次開機執行，它會把這次預期的 mask 記為失敗。自檢程式只讀狀態，沒有重新啟用 timer 的動作。外層應將這項預期差異交給 APP-26／遷移主責處理。
+開發機現有 `jcv-post-boot-check.service` 會把 `jcv-ci-wake.timer` 列為應啟用且活躍的項目，而 APP-26 快照檔仍存在。若目前這套自檢在下次開機執行，預期的 mask 會使報告記下 `recoveryStatus=FAIL`，觸發「APP-26 開機自檢失敗」告警，並讓自檢退出 1。自檢會寫報告，但只讀 timer 狀態。外層應將這項預期差異交給 APP-26／遷移主責處理。
 
 ### 選配 IAM 第二道阻擋
 
