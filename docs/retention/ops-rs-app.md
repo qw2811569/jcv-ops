@@ -1,6 +1,6 @@
 # 開發機停機前的 OPS／RS／APP 保全清單
 
-OPS／RS／APP 不在 Git 的東西共 182,847 項、約 13.136 GB。必保 17 項（0.001490 GB），私密 68,510 項，可重建 1,487 項（0.135 GB 不用搬）。11/21 複核後，原待核 112,079 項剩 7,244 項需判斷，其中 1,158 項要請 P1／P3／P4 協助。11/27 要本人核准三件。
+OPS／RS／APP 不在 Git 的東西共 182,847 項、約 13.136 GB。必保 17 項（0.001490 GB），私密 68,510 項，可重建 1,487 項（0.135 GB 不用搬）。11/21 複核後，原待核 112,079 項剩 74,152 項需判斷，其中 1,158 項要請 P1／P3／P4 協助。11/27 要本人核准三件。
 
 「不在 Git」以本輪未核到同版 Git 為準，一項是去除硬連結重複後的一個普通檔案。其中待核 112,079 項、敏感 571 項，另外已核 Git 同版 5,700 項、其他專案 10,300 項。
 
@@ -93,12 +93,11 @@ GitHub API 這輪核對 OPS 5 個 branch、RS 30 個 branch 及 P4 交付 branch
 | --- | ---: | --- |
 | APP-37 技能回退來源與依賴 | 乙候選 19,538 | APP-37 `APP-skills/apply/REPORT.md` 的回退備份與逐檔 manifest 可指到舊版來源。只挑確認無秘密且仍需回退的檔。若已沒有原依賴，gstack 有 `bun.lock`，可在隔離目錄試 `bun install --frozen-lockfile`。精確回退仍要比對原 SHA。mtime 最晚 11/17。 |
 | 同一次回退的 Claude／Agents 同版檔 | 丙 16,644 | 同份 APP-37 manifest 有兩個路徑同 SHA，OPS-31 的檔案大小一致，選檔索引逐筆記 `restoreFrom`。須先證明對應乙來源已保全，11/29 從取回的乙來源在隔離目錄重建另一個路徑，再核 SHA、大小與所需 mode。乙來源缺件時，兩個路徑都交 APP 重選。 |
-| APP-G 原生前後測試的 plugin 來源及快取副本 | 丁 65,568 | APP-G 兩梯的 `OUTER-BEHAVIOR-RUNBOOK.md`、`OUTER-CLAUDE-ROUND2-RUNBOOK.md` 把這些副本放在各案隔離 profile。前後結果及測試收據在 profiles 外，後者另選。副本 mtime 最晚 11/16，APP 主責確認無獨立讀者才略過。 |
+| APP-G 測試的 CE 快取副本 | 丁 252 | 只取首梯 `run_outer_behavior_phase.py` 的 `verify_home` 與 Codex 同版比對涵蓋的 CE cache。該程式把快取逐檔和 APP-27 固定版 release 比 SHA。其餘插件來源與 Git 歷史留待核。 |
 | 舊 Herdr 瀏覽器快取 | 丁 1,341 | 只排除 `Cache`、`Code Cache`、GPU 或 shader cache。APP-43 U4 在新端重建瀏覽器使用環境，必要 proof 由主責核對原任務的可讀匯出。mtime 最晚 11/20。 |
-| RS harness 隔離 helper 內的 plugin cache／內建 skills | 丁 1,592 | RS 固定版 harness-r1 的 `README.md`、`plan-frozen.md` 與隔離收據指向封版材料和輸出。快取 mtime 最晚 11/13，RS 確認已留下必要來源與負件才略過。 |
 | OPS 共用環境同步的 `transport.json` | 乙候選 99 | `autosync/sync.py` 寫入傳輸收據，既有 autosync 報告用它核交付及負件。OPS 勾選所需批次並先確認去敏。mtime 最晚 11/16。 |
 | P4 IMAP 候選、舊課程及相關依賴 | 另案 P4 53 | APP-43 U4 指名 `jcv-imap-candidates-*` 交 P4。OPS-25／28 支援 P4 核 manifest、授權與受審來源。mtime 最晚 11/20。 |
-| 下表須由主責判斷 | 待核 7,244 | 保留原處，原始登入、供應商請求與未知混合封包僅以 metadata 辨認。 |
+| 下表須由主責判斷 | 待核 74,152 | 保留原處，原始登入、供應商請求與未知混合封包僅以 metadata 辨認。 |
 
 本次無檔案從待核直接升到甲。原 17 項甲仍照 OPS-31 的來源和當天核准指紋。乙候選不能整類批准，仍要用以下第三張卡列確切檔名、SHA、權限和保留理由。丁只標記可從本次選檔略過，原件留原處。表中 mtime 用於辨認快照；內容同版依 manifest SHA 或已核 Git 證據。
 
@@ -106,17 +105,17 @@ GitHub API 這輪核對 OPS 5 個 branch、RS 30 個 branch 及 P4 交付 branch
 
 | 主責 | 項數 | 需要回的決定 |
 | --- | ---: | --- |
-| APP 技能調整主責 | 4,329 | 3,078 筆回退備份餘項、246 筆 launcher／可攜設定、1,005 筆 APP-G 測試原始件。確認哪些原件仍用於回退或驗收，從舊設定和原始日誌另出可讀版本。 |
+| APP 技能調整主責 | 69,645 | APP-G 66,321 項拆為遠端 plugin 探測快取／來源 50,303、marketplace 14,840、Git 物件或 metadata 266、其他原始件 912。先提供完整上游 commit 或同 SHA 重建證據，再決定哪一群可略過。另有 3,078 筆回退備份餘項、246 筆 launcher／可攜設定，確認哪些仍需回退或驗收。 |
 | APP 與 Herdr 主責 | 1,153 | 從共用問答、程序狀態與 APP 舊瀏覽器選用來接手的文字決定或 proof，原始 profile 不送。 |
 | P1／P3／P4 主責 | 1,142 | P1 802、P3 72、P4 268 項屬舊瀏覽器工作階段。確認哪些必要 proof 已獨立保存，缺的按任務另匯出。 |
 | APP 先辨認，必要時找 P1／P3／P4 | 16 | 舊 proof 附件需按 recipe 版本、原任務及 SHA 認領，或選擇保留原處。 |
 | OPS 共用環境主責 | 208 | 核主要成功與失敗的收據是否足夠，挑出仍需保的 operator log／task 摘要。原始檔不送。 |
-| RS harness／供應商資料主責 | 103 | 99 個暫存 Git／測試原始件核有無只存在本機的必要證據，4 個供應商相關項只看 metadata 並另交去敏版本。 |
+| RS harness／供應商資料主責 | 1,695 | RS-13 私密重建目錄有 1,592 個 helper 快取及內建 skills，主責先核同版 CLI／插件及重建來源。另有 99 個暫存 Git／測試原始件和 4 個供應商項，供應商原檔只看 metadata 並另交去敏版本。 |
 | APP 工作區退場主責 | 293 | 按下列任務找版本、來源與保留權限。有必要用途再列精確選檔。 |
 
 獨立的混合暫存分組為 APP-15（64，歷史與敏感掃描報告各留去敏收據）、APP-16（7，CI 方案來源／收據）、APP-19（4，退役冷備份）、APP-21（1，沙箱回退）、APP-23（43，暫存 Git 未驗有無獨有物件）、APP-27（69，舊來源、封包及驗收）、APP-5-proof（3，npm 暫存）、APP-skills（28，reviewer 設定測試）、app-6（45，稽核暫存）、scrapling（29，臨時來源）。RS 的 Git 結論及原材料以 `research/experiments/2026-11-harness-r1/` 為準，APP-43 的專屬專案清單依 P1／P3／P4 原工作區。
 
-持久目錄為 `~/.local/share/jcv-ops-receipts/retention-20261121/`。用 `summary.json` 看各群數量、大小、mtime、主責和證據，用 `selection.jsonl` 找每條候選及丙類的同 SHA 來源。敏感 metadata 有獨立 JSONL，三份收據檔和 `SHA256SUMS` 留在受限目錄。只有核准的無秘密原件才進甲。選檔索引含私密路徑，跟著乙類保全，公開或 Git 只留分類統計。
+持久目錄為 `~/.local/share/jcv-ops-receipts/retention-20261121/review-2/`。用 `summary.json` 看各群數量、大小、mtime、主責和證據，用 `selection.jsonl` 找每條候選及丙類的同 SHA 來源。敏感 metadata 有獨立 JSONL，三份收據檔和 `SHA256SUMS` 留在受限目錄。只有核准的無秘密原件才進甲。選檔索引含私密路徑，跟著乙類保全，公開或 Git 只留分類統計。
 
 ## 11/27 本人核准三件
 
@@ -124,7 +123,7 @@ GitHub API 這輪核對 OPS 5 個 branch、RS 30 個 branch 及 P4 交付 branch
 
 | 卡片 | 選項一 | 選項二 |
 | --- | --- | --- |
-| 甲要進哪個私有庫、誰能取回？ | **推薦｜核准這個私有目的地。** 填 GitHub.com 的 repo、數字 ID、Release 標籤及 ID、可下載人員、凍結收據與甲清單 SHA。 | **先保留甲在原處。** 目的地或下載人員還沒定，先不送。 |
+| 甲要進哪個私有庫、誰能取回？ | **推薦｜核准這個私有目的地。** 填 GitHub.com 的組織私有 repo、數字 ID、Release 標籤及 ID、可下載人員、凍結收據與甲清單 SHA。 | **先保留甲在原處。** 目的地或下載人員還沒定，先不送。 |
 | 乙交給誰並存多久？ | **推薦｜核准這個加密出口。** 填接收者公鑰、可解密人員、目的地路徑與掛載來源、期限，以及乙清單 SHA。 | **先保留乙在原處。** 接收者、出口或期限待補，先不加密、不送。 |
 | 混合資料要選哪些檔？ | **推薦｜只核准主責勾選的檔。** 按候選索引確認檔名、當日 SHA 與用途。53 筆另案交 P4 處理，待核或未去敏的檔維持原處。 | **暫緩這批選檔。** 請主責補歸屬、同版或去敏收據才重新提核。 |
 
@@ -137,7 +136,7 @@ GitHub API 這輪核對 OPS 5 個 branch、RS 30 個 branch 及 P4 交付 branch
 ```sh
 # 開發機。盤點路徑、現用工作樹與同版來源
 baseline="$HOME/.local/share/jcv-ops-receipts/retention-20261120"
-selection="$HOME/.local/share/jcv-ops-receipts/retention-20261121"
+selection="$HOME/.local/share/jcv-ops-receipts/retention-20261121/review-2"
 hostname
 findmnt -T "$baseline"
 findmnt -T /mnt/data/jcv-archive/rs32-20261116
@@ -155,7 +154,11 @@ sha256sum -- "$baseline/inventory.json" "$baseline/SHA256SUMS"
 
 在新的受限目錄重新產 `inventory.json` 和 `SHA256SUMS`。下方 `receipt` 要指向這份 11/27 封版清冊。保全名單有兩個 JSON，`A.approved.json` 與 `B.approved.json`。每份為 `{"files": {"相對於根目錄的普通檔案路徑": "64 位 SHA-256"}}`。本人核准選檔、內容 SHA 和目的地時，同時在獨立收據記下這兩份 JSON 的 SHA，分別填入 `A_APPROVAL_PIN`、`B_APPROVAL_PIN`。本人也核准一份獨立送件收據 `delivery.approved.json`，記 `githubRepo`（GitHub.com 的 owner/repo）、`githubId`（GitHub API 的數字 ID）、`tag`、`ageRecipient`、`storagePath`（加密副本的已掛載目的地真實路徑）與 `storageSource`（`findmnt` 讀到的儲存來源），並新增下述 `releaseId` 與 `freeze` 欄。把該收據的 SHA 另存為 `DELIVERY_APPROVAL_PIN`，封包操作人用來核對實際出件去向。若本人選的是其他型態的私密儲存，該出口需同樣以服務原生身分核對核准的目的地。大檔先產 SHA，再送本人核准。硬連結別名與 symlink 不當作第二份檔案，需還原的關係另列在受限清冊，由主責在新端重建。
 
-GitHub 主責在出件前以外層權限實際鎖住窗口，限定唯一寫入者，禁止其他人或自動化變更 repo 的可見度、名稱、移轉、刪除、封存，以及 Release 或標籤。先查哪些管理員仍能變更設定。若無法從服務端限制且無法確立全窗口的單一控制，先不放行甲。把實際設定／主責收據的來源記到 `destination-freeze.json`，包含 `githubRepo`、`githubId`、`releaseId`、`tag`、`owner`、`start`、`end` 與三欄文字證據 `visibilityControls`、`repoAndReleaseControls`、`soleWriterControls`。由本人核對後，把該檔 SHA 放進 `delivery.approved.json` 的 `freeze.evidenceSha256`，同時寫 `freeze.owner/start/end`、`freeze.enforced: true`，時間用 UTC `YYYY-MM-DDTHH:MM:SSZ`。凍結維持到最後讀回，工具中的 API 輪詢仍有間隔。工具會拒絕無證據的窗口。輪詢抓到異常時可能已有部分 bytes 到達，主責先調查實際可見度和送達狀態，不重傳。同一數字 ID 的 Release 須已由主責在核准票完成預備，本工具只補該 Release 的附件。
+GitHub 甲類目的地須是可做原生權限及稽核讀回的組織私有 repo。上傳身分需要內容寫入權，並由另一個有唯讀稽核權的身分取回證據。主責先在組織的 GitHub 設定限制成員變更 repo 可見度、刪除和移轉。可改權限的組織擁有者和 repo 管理員須在核准窗口停止變更及並行操作，Release／標籤與附件只開放這次指定送件者。若現有個人 repo 或組織拿不到這些原生設定與事件，就選卡片上的原處保留。
+
+`destination-freeze.json` 記 `githubRepo`、`githubId`、`releaseId`、`tag`、`owner`、`start`、`end`、`orgId`、`uploaderId`、`auditorId`，以及 `soleReleaseWriter`（填 `uploaderId`）與 `ownerFreezeThroughReadback: true`，表示主責維持凍結到所有在途請求及最後讀回結束。把該收據的 SHA 寫進 `delivery.approved.json` 的 `freeze.evidenceSha256`，同時填 `freeze.owner/start/end/orgId/uploaderId/auditorId`、`freeze.enforced: true`。時間用 UTC `YYYY-MM-DDTHH:MM:SSZ`。Release 由主責在另行核准的步驟備好，工具只補這個數字 ID 的附件。
+
+出件前先核兩個登入身分 ID。每個附件送前、送件期間及送後，用原生 GET 核組織政策、repo ID／私有／未封存、出件帳號的寫入及管理權、Release 狀態及稽核事件。稽核事件可捕捉兩次 repo 查詢之間發生後又改回的變更。由於管理員仍可能有權限，而事件何時送達由 GitHub 決定，窗口內必須維持主責的持續凍結。程式會在截止前 30 秒阻止新上傳和中止仍在跑的上傳，把其餘時間留給最後讀回。偵測異常可能已有部分 bytes 到達，先讓主責查明；保留停止收據，原批不重傳。 [GitHub 組織設定](https://docs.github.com/en/rest/orgs/orgs#get-an-organization) · [GitHub 組織稽核讀回](https://docs.github.com/en/enterprise-cloud@latest/rest/orgs/orgs#get-the-audit-log-for-an-organization)
 
 首次封版要用受限、單一寫入者的暫存根。續跑直接用同一個 `pack`、已封版的密文、傳輸收據與核准指紋，不執行首次封包步驟。不在暫存路徑或輸出留任何解密身份、認證或金鑰。
 
@@ -353,13 +356,15 @@ python3 -B "$transfer" pin-transport --pack "$pack" \
   --delivery-pin "$DELIVERY_APPROVAL_PIN" --renderer-pin "$RENDERER_RECEIPT_PIN"
 ```
 
-首次送和中途失敗後補缺都用同一條命令。GitHub 只接甲，工具送不用覆蓋的 Release 附件；乙只在核准的掛載儲存接收密文和傳輸 SHA。既有檔須大小和 SHA 同時一致，已驗的檔會跳過。GitHub 回 `starter`、缺 digest 或同名不同內容時保留現況，主責查明前不補送。若主機或連線中斷，主責先確認沒有原上傳在途、凍結未中斷，再重跑。若已有 `delivery.hold.json`，由主責以唯讀方式查明事故、確認是否有誤送與重新取得核准，原批次停止。GitHub 附件透過固定 Release ID 寫入和讀回，新的 tag 不會被當成舊批次。 [GitHub Release 附件 API](https://docs.github.com/en/rest/releases/assets)
+首次送和中途失敗後補缺都使用同一批 `pack`。GitHub 只接甲，乙類目的地只接密文和傳輸 SHA。既有檔須大小和 SHA 同時一致，已驗的檔會跳過。GitHub 回 `starter`、缺 digest 或同名不同內容時保留現況，主責查明後再決定。依固定 Release ID 寫入，新的 tag 不會被當成舊批次。 [GitHub Release 附件 API](https://docs.github.com/en/rest/releases/assets)
 
 ```sh
-# 只在核准窗口、用相同的 pack 和獨立保存的兩份 pin。
-python3 -B "$transfer" deliver --pack "$pack" \
+# 兩個登入在各自核准的身分下取用。用具名秘密注入，不輸出值。
+herdr-secret run GH_TOKEN,RETENTION_AUDIT_TOKEN -- python3 -B "$transfer" deliver --pack "$pack" \
   --delivery-pin "$DELIVERY_APPROVAL_PIN" --transport-pin "$TRANSPORT_PIN"
 ```
+
+若 GET 暫歇，先留 `delivery.pause-*.json`，待連線恢復和凍結主責確認，再把同一指令的 `deliver` 換為 `verify-delivery`。這會唯讀列出兩端已驗的檔及缺件。發現 `delivery.hold.json` 表示已有目的地、稽核異常或窗口超時，保留舊批交主責處理。若只有暫歇且 `unsettledUploadSha256` 為空，可在同一凍結窗口直接跑原送件指令。若該欄有 SHA，請主責先確認在途請求為零且凍結連續。把核對的終點與證據寫入 `resume-audit.json`，填 `inflightSha256`、`owner`、`inFlightRequests: 0`、`auditThrough`（UTC，涵蓋從停送到確認沒有在途請求）及 `controlsStayedInForce: true`。把同一資訊與 `auditEvidenceSha256`、`freezeEvidenceSha256` 放入獨立核准的 `resume.approved.json`。保留原在途收據，續跑的原命令另加 `--resume-pin` 及獨立保存的核准 SHA。工具仍會先核兩端、有無稽核變更，才補缺件。
 
 保存命令輸出的讀回 JSON，含 GitHub repo ID、Release ID、附件資產 ID、甲乙檔案的大小和 SHA。原件與暫存明文留在受限磁碟，期限依本人核准。發現內容漂移、必要原件缺件或權限未定時，停止該批並交主責。
 
@@ -391,11 +396,16 @@ gtar -tf "$restore/inner/B.tar"  # 空路徑、絕對路徑、越界／未核項
 gtar --extract --file="$restore/inner/B.tar" --directory="$restore/b" --no-same-owner
 (cd "$restore/b" && gsha256sum --check --strict "$restore/inner/B.SHA256SUMS")
 
-# 指定從核准 Git 來源取得的 OPS repository 和 11/27 獨立保存的 commit／receipt SHA。
-# 用 A 或 B 實際解出的 state 路徑，先驗三項，再讀 context 或載入任何 renderer 程式。
+# 11/27 一起獨立記下已在核准 Git 來源的 OPS_TOOLS_COMMIT 與 TRANSFER_TOOL_PIN。
+# Mac 從該 commit 取回 transfer.py，先驗工具 SHA，之後只跑這支絕對路徑。
+GIT_NO_LAZY_FETCH=1 git --no-replace-objects -C "$OPS_GIT_REPO" show \
+  "${OPS_TOOLS_COMMIT}:retention/transfer.py" > "$restore/transfer.py"
+(cd "$restore" && printf '%s  transfer.py\n' "$TRANSFER_TOOL_PIN" | gsha256sum --check --strict)
+
+# 用 A 或 B 實際解出的 state 路徑，先驗出件的三項，再讀 context 或載入 renderer。
 GIT_NO_LAZY_FETCH=1 git --no-replace-objects -C "$OPS_GIT_REPO" show \
   "${RENDERER_COMMIT}:shared-context/shared-context.py" > "$restore/shared-context.py"
-python3 -B "$OPS_TOOLS/retention/transfer.py" verify-renderer --repo "$OPS_GIT_REPO" \
+python3 -B "$restore/transfer.py" verify-renderer --repo "$OPS_GIT_REPO" \
   --commit "$RENDERER_COMMIT" --receipt "$restore/inner/renderer.json" \
   --receipt-pin "$RENDERER_RECEIPT_PIN" --state "$restore/$RESTORED_STATE_CLASS/$STATE_REL" \
   --renderer "$restore/shared-context.py"
@@ -434,7 +444,16 @@ print('清冊與共用環境相依 SHA 相符', context['revision'], context['st
 PYCODE
 ```
 
-- OPS 要用同版 restore point／control manifest 驗證 tar 與收據，並打開一個有失敗結果的 receipt。逐檔 SHA 相符後再核對受審 commit。環境驗收先用復原的 `context-required.json` 對甲、乙解出的所有原件逐檔核 SHA，再用 Git 同版取回 renderer。因為收據有 Linux 絕對路徑，Mac 請用隔離 Linux 環境重建原目錄，接著使用已驗完三項的 renderer 執行 `python3 -B shared-context.py --root /home/chenkuichen/.config/jcv-development check`，核結果的 revision 和 state SHA 等於出件紀錄。保留原 state bytes，所有服務與 autosync 保持停用。
+- OPS 用同版 restore point 和 control manifest 驗證封包及負件，再核受審 commit。環境收據有 Linux 絕對路徑，在 Mac 的全新隔離 Linux 環境照原路徑重建目錄。把剛驗的 Git 原件、`transfer.py`、renderer、收據放進此隔離環境，維持單一操作人。最後在隔離環境執行下列兩句。它會釘住實際載入的 renderer bytes、實際執行的 Git commit、實際檢查根的 `state.json`，三者過了才跑 `check`。核 stdout 的 revision／state SHA 等於出件收據。
+
+```sh
+(cd "$RESTORE_TOOLS" && printf '%s  transfer.py\n' "$TRANSFER_TOOL_PIN" | sha256sum --check --strict)
+python3 -B "$RESTORE_TOOLS/transfer.py" check-restored --repo "$OPS_GIT_REPO" \
+  --commit "$RENDERER_COMMIT" --receipt "$RESTORE_TOOLS/renderer.json" \
+  --receipt-pin "$RENDERER_RECEIPT_PIN" --renderer "$RESTORE_TOOLS/shared-context.py" \
+  --root /home/chenkuichen/.config/jcv-development
+```
+
 - RS 選 `financial-extracted-final/` 實際被 RS-34 讀到的三份財報原件。用 RS-34 同版 `input-manifest.json` 核路徑和逐檔 SHA，再照 RS-34 `research/docs/imap/rotation/README.md` 第 7 節替換 `--archive` 指到恢復目錄，讓同版腳本只讀原件並寫入全新的 `--output` 目錄。三份讀回一致才算離線必要原件演練成功。另核一份非公開候選及其負件，確定候選未升格。
 - 清冊也要由接手人從乙類目的地回讀。依解密的 `B.approved.json` 找兩天的基準及封版清冊，再取 11/21 的選檔索引，總共八檔。核各自的 SHA 後，應讀得到敏感、待核、Git 同版及另案的分類。
 - APP 由接手人根據匯出的任務與審查資料查到 APP-43／OPS-30／一張 RS 任務及其 proof。在另一端用同版 recipe 讀附件，記下任務 ID、版本、SHA 和文字是否可見。Launcher 只查設定與來源版本，重立 `current` 相對指標前先比對核准的 release 目錄，不在本次演練開啟排程或復活舊隊列。

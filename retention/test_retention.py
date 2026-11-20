@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """離線正負件：GitHub 為 fixture，所有檔案均為合成暫存資料。"""
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import io
 import json
 from pathlib import Path
@@ -17,9 +17,12 @@ NOW = datetime(2026, 11, 27, 2, tzinfo=timezone.utc)
 APPROVAL = {
     'githubRepo': 'owner/repo', 'githubId': 10, 'releaseId': 20, 'tag': 'exercise',
     'freeze': {'enforced': True, 'owner': 'repo owner', 'evidenceSha256': 'd' * 64,
-               'start': '2026-11-27T01:00:00Z', 'end': '2026-11-27T03:00:00Z'},
+               'start': '2026-11-27T01:00:00Z', 'end': '2026-11-27T03:00:00Z',
+               'orgId': 30, 'uploaderId': 40, 'auditorId': 50},
 }
-BASE_REPO = {'id': 10, 'full_name': 'owner/repo', 'private': True, 'visibility': 'private', 'archived': False}
+BASE_REPO = {'id': 10, 'full_name': 'owner/repo', 'private': True, 'visibility': 'private', 'archived': False,
+             'owner': {'type': 'Organization', 'id': 30},
+             'permissions': {'admin': False, 'maintain': False, 'push': True}}
 
 
 class Upload:
@@ -31,6 +34,9 @@ class Upload:
     def wait(self, timeout=None):
         github = self.github
         name = self.source.name
+        if github.advance and self.returncode is None:
+            github.advance(timeout)
+            raise subprocess.TimeoutExpired(name, timeout)
         if github.during is not None and self.returncode is None:
             github.live.update(github.during)
             raise subprocess.TimeoutExpired(name, timeout)
@@ -57,10 +63,22 @@ class GitHubFixture(transfer.GitHub):
         self.remote = {}
         self.uploads, self.killed, self.calls = [], [], []
         self.during = self.after = self.failure = None
+        self.advance = None
+        self.audit_events = []
+        self.org = {'id': 30, 'members_can_change_repo_visibility': False,
+                    'members_can_delete_repositories': False}
         self.accept_failure = False
 
-    def get(self, endpoint, paginate=False):
+    def get(self, endpoint, paginate=False, audit=False, timeout=10):
         self.calls.append(endpoint)
+        if endpoint == 'user':
+            return {'id': 50 if audit else 40}
+        if endpoint == 'orgs/owner':
+            assert audit
+            return self.org
+        if endpoint.startswith('orgs/owner/audit-log?'):
+            assert audit and paginate
+            return [self.audit_events]
         if endpoint.endswith('/assets?per_page=100'):
             assert paginate
             return [list(self.remote.values())]
@@ -89,15 +107,15 @@ class DeliveryTests(unittest.TestCase):
             (self.pack / name).write_text('fixture: ' + name)
         self.manifest = {'files': {name: transfer.fingerprint(self.pack / name) for name in transfer.FILES}}
 
-    def deliver(self, approved=APPROVAL):
+    def deliver(self, approved=APPROVAL, now=lambda: NOW, **kwargs):
         with patch('sys.stdout', new=io.StringIO()):
-            transfer.deliver(self.pack, approved, self.manifest, self.github,
-                             destination_for=lambda _: self.dest, now=lambda: NOW)
+            return transfer.deliver(self.pack, approved, self.manifest, self.github,
+                                    destination_for=lambda _: self.dest, now=now, **kwargs)
 
     def test_repo_change_between_checks_aborts_before_first_upload(self):
         original = self.github.assets
-        def change_after_assets(approved):
-            assets = original(approved)
+        def change_after_assets(approved, **kwargs):
+            assets = original(approved, **kwargs)
             self.github.live['id'] = 11
             return assets
         with patch.object(self.github, 'assets', change_after_assets):
@@ -198,16 +216,86 @@ class DeliveryTests(unittest.TestCase):
     def test_freeze_evidence_is_bound_to_owner_window_and_destination(self):
         freeze = APPROVAL['freeze']
         evidence = {**{key: APPROVAL[key] for key in ('githubRepo', 'githubId', 'releaseId', 'tag')},
-                    **{key: freeze[key] for key in ('owner', 'start', 'end')},
-                    'visibilityControls': 'fixture policy',
-                    'repoAndReleaseControls': 'fixture administrative hold',
-                    'soleWriterControls': 'fixture writer'}
+                    **{key: freeze[key] for key in ('owner', 'start', 'end', 'orgId', 'uploaderId', 'auditorId')},
+                    'ownerFreezeThroughReadback': True, 'soleReleaseWriter': 40}
         raw = json.dumps(evidence).encode()
         (self.pack / 'destination-freeze.json').write_bytes(raw)
         checked = {**APPROVAL, 'freeze': {**freeze, 'evidenceSha256': transfer.sha(raw)}}
         transfer.verify_freeze_evidence(self.pack, checked)
         with self.assertRaisesRegex(transfer.Refused, 'Release'):
             transfer.verify_freeze_evidence(self.pack, {**checked, 'releaseId': 99})
+
+    def test_native_policy_and_non_admin_sender_required(self):
+        self.github.org['members_can_change_repo_visibility'] = True
+        with self.assertRaisesRegex(transfer.Refused, '組織'):
+            self.deliver()
+        self.assertEqual(self.github.uploads, [])
+        (self.pack / 'delivery.hold.json').unlink()
+        self.github.org['members_can_change_repo_visibility'] = False
+        self.github.live['permissions'] = {'admin': True, 'maintain': True, 'push': True}
+        with self.assertRaisesRegex(transfer.Refused, '沒有 repo 管理權'):
+            self.deliver()
+        self.assertEqual(self.github.uploads, [])
+
+    def test_visibility_change_and_revert_latches_hold_from_audit(self):
+        get = self.github.get
+        def after_first_post(endpoint, **kwargs):
+            if self.github.uploads and '/audit-log?' in endpoint:
+                self.github.audit_events = [{'action': 'repo.access', 'repo_id': 10,
+                                             '@timestamp': int(NOW.timestamp() * 1000)}]
+            return get(endpoint, **kwargs)
+        with patch.object(self.github, 'get', after_first_post):
+            with self.assertRaisesRegex(transfer.Refused, '稽核發現'):
+                self.deliver()
+        self.assertEqual(self.github.live['visibility'], 'private')
+        self.assertEqual(self.github.uploads, ['A.tar'])
+        self.assertTrue((self.pack / 'delivery.hold.json').exists())
+
+    def test_does_not_start_late_and_kills_inflight_before_freeze_expires(self):
+        end = datetime(2026, 11, 27, 3, tzinfo=timezone.utc)
+        cutoff = end - timedelta(seconds=transfer.CLOSEOUT_SECONDS)
+        with self.assertRaisesRegex(transfer.Refused, '窗口'):
+            self.deliver(now=lambda: cutoff)
+        self.assertEqual(self.github.uploads, [])
+        (self.pack / 'delivery.hold.json').unlink()
+        seen = [cutoff - timedelta(milliseconds=100)]
+        self.github.advance = lambda seconds: seen.__setitem__(0, seen[0] + timedelta(seconds=seconds))
+        with self.assertRaisesRegex(transfer.Refused, '窗口'):
+            self.deliver(now=lambda: seen[0])
+        self.assertEqual(self.github.killed, ['A.tar'])
+        self.assertLess(seen[0], end)
+
+    def test_preflight_get_outage_can_resume_and_inflight_outage_requires_audit(self):
+        with patch.object(self.github, 'verify_identities', side_effect=transfer.ObservationUnavailable('GET timeout')):
+            with self.assertRaisesRegex(transfer.Refused, 'timeout'):
+                self.deliver()
+        self.assertTrue(list(self.pack.glob('delivery.pause-*.json')))
+        self.assertFalse((self.pack / 'delivery.hold.json').exists())
+        self.github.during = {}
+        snapshot = self.github.snapshot
+        def unavailable(approved, budget):
+            if self.github.uploads:
+                raise transfer.ObservationUnavailable('GET timeout')
+            return snapshot(approved, budget)
+        with patch.object(self.github, 'snapshot', unavailable):
+            with self.assertRaisesRegex(transfer.Refused, 'timeout'):
+                self.deliver()
+        self.github.during = None
+        verify = self.deliver(verify_only=True)
+        pin = verify['unsettledUploadSha256']
+        self.assertTrue(pin)
+        self.assertEqual(verify['status'], 'READ_ONLY')
+        self.assertEqual(set(verify['ciphertextFiles']), set(transfer.B_FILES))
+        with self.assertRaisesRegex(transfer.Refused, '續跑核准'):
+            self.deliver()
+        evidence = {'inflightSha256': pin, 'owner': APPROVAL['freeze']['owner'], 'inFlightRequests': 0,
+                    'auditThrough': '2026-11-27T02:00:00Z', 'controlsStayedInForce': True}
+        evidence_pin = transfer.write_receipt(self.pack / 'resume-audit.json', evidence)
+        resume = {**evidence, 'auditEvidenceSha256': evidence_pin,
+                  'freezeEvidenceSha256': APPROVAL['freeze']['evidenceSha256']}
+        self.deliver(resume=resume)
+        self.assertEqual(self.github.uploads, ['A.tar', *transfer.A_FILES])
+        self.assertTrue(list(self.pack.glob('delivery.reconciled-*.json')))
 
 
 class RendererTests(unittest.TestCase):
@@ -219,7 +307,8 @@ class RendererTests(unittest.TestCase):
         subprocess.run([*git, 'init', '-q'], check=True)
         source = repo / transfer.RENDERER
         source.parent.mkdir()
-        renderer = b'def render():\n    return 1\n'
+        renderer = (b'import sys\nfrom pathlib import Path\n'
+                    b'if __name__ == "__main__":\n    print(Path(sys.argv[2], "state.json").read_text())\n')
         source.write_bytes(renderer)
         subprocess.run([*git, 'add', transfer.RENDERER], check=True)
         subprocess.run([*git, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.org',
@@ -235,11 +324,16 @@ class RendererTests(unittest.TestCase):
         pin = transfer.sha(path.read_bytes())
         source.write_bytes(b'changed checkout')
         transfer.verify_renderer(repo, path, pin, state, restored, commit)
+        with patch('sys.stdout', new=io.StringIO()) as output:
+            transfer.check_restored(repo, path, pin, root, restored, commit)
+        self.assertEqual(output.getvalue().strip(), '{"revision":1}')
         with self.assertRaisesRegex(transfer.Refused, 'commit'):
             transfer.verify_renderer(repo, path, pin, state, restored, 'b' * 40)
         state.write_bytes(b'changed state')
         with self.assertRaisesRegex(transfer.Refused, 'state SHA'):
             transfer.verify_renderer(repo, path, pin, state, restored, commit)
+        with self.assertRaisesRegex(transfer.Refused, 'state SHA'):
+            transfer.check_restored(repo, path, pin, root, restored, commit)
         state.write_bytes(b'{"revision":1}')
         restored.write_bytes(b'wrong renderer')
         with self.assertRaisesRegex(transfer.Refused, 'renderer.*SHA'):

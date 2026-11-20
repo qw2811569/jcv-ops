@@ -17,8 +17,14 @@ ROLLBACK = 'app/.tmp/APP-skills/apply/backup-20261116T195057Z'
 
 # A/B 提候選，C 需驗重建，D 需主責確認；W/X 只交主責，S 永遠只留 metadata。
 RULES = {
-    'app-probe-cache': ('D', 'APP', 'APP-G 離線衍生測試 profiles 的 plugin 副本',
-                        'APP-G/OUTER-BEHAVIOR-RUNBOOK.md 與 OUTER-CLAUDE-ROUND2-RUNBOOK.md；驗收輸出在 profiles 外'),
+    'app-probe-cache': ('D', 'APP', 'APP-G 測試 profile 內已核同版的 CE cache',
+                        'APP-G/run_outer_behavior_phase.py 的 verify_home 與 Codex gate 對 APP-27 restricted-1/2 做逐檔 SHA 比對'),
+    'app-probe-marketplace': ('W', 'APP', 'APP-G marketplace 副本缺全群同版證據',
+                              '隔離 runbook 能證明用途；只有 CE cache 有同版比對，APP 須補 marketplace commit／清單'),
+    'app-probe-remote': ('W', 'APP', 'APP-G Codex 探測留下的插件來源及本機 cache',
+                         'APP-G 原生行為測試夾有遠端 feature 探測；主責核原始版本、授權與需要留的材料'),
+    'app-probe-git': ('W', 'APP', 'APP-G 測試 home 內的 Git 物件、ref 與 metadata',
+                      'OPS-31 路徑只辨出 Git 結構，無法判定 Git 物件已由遠端同版保存'),
     'app-probe-original': ('W', 'APP', 'APP-G 測試原始設定與可能含登入或執行訊息的資料',
                            '依 APP-G runbook 核受審輸出與短收據，再選可讀匯出；原始 profile 不送'),
     'rollback-primary': ('B', 'APP', '技能回退原件，有 APP-37 逐檔 SHA；限原始程式與依賴候選',
@@ -39,8 +45,8 @@ RULES = {
                      'APP-43 U4 只保可讀匯出和來源版本；不開舊程序或瀏覽器 profile'),
     'artifact-owner': ('W', 'APP＋P1／P3／P4', '舊 proof 附件先核 recipe 版本、專案及去敏',
                        'OPS-31 artifact 索引缺歸屬或已標可能敏感；先對回原任務再選'),
-    'rs-helper-cache': ('D', 'RS', '研究隔離 helper 的 plugin cache 或隨 CLI 生成的 system skills',
-                        'RS 已封存 harness-r1/README.md、plan-frozen.md 與隔離收據；保留原始證據及其餘 helper 資料'),
+    'rs-helper-cache': ('W', 'RS', '研究隔離 helper 的 plugin cache 與內建 skills',
+                        'RS-13 私密重建說明保留 helper 證據；欠逐群的同版插件和 CLI 來源鎖定'),
     'rs-original': ('W', 'RS', '研究負件、臨時 Git 與執行原始資料，待核必要私密原件',
                     'harness-r1/README.md 與 plan-frozen.md；Git 已有結論，不能取代原始軌跡或未公開 Git'),
     'rs-provider': ('W', 'RS', '供應商原始請求帳或本機設定，可能夾帶憑證',
@@ -79,11 +85,16 @@ def classify(row, home, all_rows, rollback, rollback_at):
     group = row['group']
     if group == 'app-tmp':
         if relative.startswith('app/.tmp/APP-G/revision-2/'):
-            if re.match(
-                r'app/\.tmp/APP-G/revision-2/(?:behavior-round-[12]/profiles/[^/]+/(?:plugins/|\.tmp/plugins/)'
-                r'|reviewer-config-round-[12]/plugins/marketplaces/)', relative
-            ):
+            case_path = relative.removeprefix('app/.tmp/APP-G/revision-2/')
+            if '/.git/' in case_path or case_path.startswith('.git/'):
+                return 'app-probe-git', {}
+            if re.match(r'behavior-round-1/profiles/(?:codex|claude)-(?:before|after)-[^/]+/'
+                        r'plugins/cache/jcv-app27-restricted/compound-engineering/3\.38\.1-jcv\.[12]/', case_path):
                 return 'app-probe-cache', {}
+            if '/plugins/marketplaces/' in case_path:
+                return 'app-probe-marketplace', {}
+            if '/.tmp/plugins/' in case_path or '/plugins/cache/' in case_path:
+                return 'app-probe-remote', {}
             return 'app-probe-original', {}
         prefix = f'{ROLLBACK}/files{home}/'
         if relative.startswith(prefix):
