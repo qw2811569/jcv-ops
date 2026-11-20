@@ -11,14 +11,19 @@ import uuid
 
 SLOT_SOURCE = 'imap-carry/readback-slot-ops28.py'
 SLOT_THROUGH = {'18:30': '20:00', '20:00': '22:40', '22:40': '00:00'}
+ATTEMPT_ID = re.compile(r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}')
 ATTEMPT_TIMESTAMP = re.compile(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?'
                                r'(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)', re.ASCII)
+REPORT_STATUSES = {'STOP', 'NO_EARLY_SESSION', 'EARLY_ALREADY_PUBLISHED',
+                   'PREVIEW_GATES_PASS_NOT_PUBLISHED', 'LOCAL_PUBLISHED'}
 
 
 def attempt_instant(value):
-    if not isinstance(value, str) or not ATTEMPT_TIMESTAMP.fullmatch(value):
-        raise ValueError('attempt_timestamp')
-    return instant(value)
+    require(isinstance(value, str) and ATTEMPT_TIMESTAMP.fullmatch(value), 'slot_attempt_timestamp')
+    try:
+        return instant(value)
+    except (ValueError, OverflowError) as error:
+        raise RuntimeError('slot_attempt_timestamp') from error
 
 
 def slot_bounds(activated_at, slot):
@@ -30,45 +35,49 @@ def slot_bounds(activated_at, slot):
     return lower, instant(f'{day}T{until}:00+08:00')
 
 
-def finish_places_start_outside(path, lower, upper):
-    aid = path.name.removesuffix('-start.json')
-    if not re.fullmatch('[a-f0-9-]{36}', aid):
-        return False
+def journal_attempt_ids(rows):
+    require(len(rows) < 10000, 'journal_truncated')
+    streams = {}
+    for row in rows:
+        invocation, message = row.get('_SYSTEMD_INVOCATION_ID'), row.get('MESSAGE')
+        if isinstance(invocation, str) and re.fullmatch('[a-f0-9]{32}', invocation) and isinstance(message, str):
+            streams.setdefault((invocation, row.get('_STREAM_ID')), []).append(message)
+    ids = set()
+    for messages in streams.values():
+        for value, _ in decoded_stream_reports(messages):
+            if 'attemptId' in value:
+                aid = value['attemptId']
+                require(isinstance(aid, str) and ATTEMPT_ID.fullmatch(aid), 'slot_journal_attempt_id')
+                ids.add(aid)
+    return sorted(ids)
+
+
+def read_attempt_pair(aid):
+    directory = DATA / 'runs/attempts'
+    start_path, finish_path = (directory / f'{aid}-{phase}.json' for phase in ('start', 'finish'))
     try:
-        finish = json.loads(read(path.with_name(aid + '-finish.json')))
-        started = attempt_instant(finish['startedAt'])
-        return (finish['schema'] == 'imap.attempt/v1' and finish['state'] == 'finished'
-                and finish['attemptId'] == finish['report']['attemptId'] == aid
-                and started <= attempt_instant(finish['finishedAt']) and not lower <= started < upper)
-    except (FileNotFoundError, AttributeError, KeyError, TypeError, ValueError):
-        return False
-
-
-def start_in_slot(activated_at, lower, upper):
-    lower = max(lower, activated_at)
-    selected = None
-    for path in sorted((DATA / 'runs/attempts').glob('*-start.json')):
-        raw = read(path)
-        try:
-            start = json.loads(raw)
-            started = attempt_instant(start['startedAt'])
-        except (AttributeError, KeyError, TypeError, ValueError) as error:
-            # The producer writes the same attempt ID and start time into both files.
-            if finish_places_start_outside(path, lower, upper):
-                continue
-            raise RuntimeError('slot_start_unclassified') from error
-        if not lower <= started < upper:
-            continue
-        require(re.fullmatch('[a-f0-9-]{36}-start[.]json', path.name)
-                and start['attemptId'] == path.name.removesuffix('-start.json')
-                and start['schema'] == 'imap.attempt/v1' and start['state'] == 'started'
-                and isinstance(start.get('scheduled'), bool), 'slot_start_identity')
-        if not start['scheduled']:
-            continue
-        require(start.get('historicalReplay') is False, 'slot_start_identity')
-        require(selected is None, 'slot_scheduled_starts_ambiguous')
-        selected = {'started': started, 'startPath': path, 'startRaw': raw, 'start': start}
-    return selected
+        start_raw, finish_raw = read(start_path), read(finish_path)
+        start, finish = json.loads(start_raw), json.loads(finish_raw)
+    except FileNotFoundError as error:
+        raise RuntimeError('slot_attempt_pair_missing') from error
+    except ValueError as error:
+        raise RuntimeError('slot_attempt_json') from error
+    require(isinstance(start, dict) and start.get('schema') == 'imap.attempt/v1'
+            and start.get('attemptId') == aid and start.get('state') == 'started'
+            and isinstance(start.get('scheduled'), bool) and isinstance(start.get('historicalReplay'), bool),
+            'slot_start_identity')
+    require(isinstance(finish, dict) and finish.get('schema') == 'imap.attempt/v1'
+            and finish.get('attemptId') == aid and finish.get('state') == 'finished', 'slot_finish_identity')
+    report = finish.get('report')
+    require(isinstance(report, dict) and report.get('attemptId') == aid
+            and isinstance(report.get('status'), str) and report['status'] in REPORT_STATUSES, 'slot_report_identity')
+    if report['status'] == 'STOP':
+        require(isinstance(report.get('reasonCode'), str) and isinstance(report.get('stopDetail'), dict), 'slot_stop_detail')
+    started = attempt_instant(start.get('startedAt'))
+    finished = attempt_instant(finish.get('finishedAt'))
+    require(start['startedAt'] == finish.get('startedAt') and started <= finished, 'slot_attempt_pair_time')
+    return {'started': started, 'finished': finished, 'startPath': start_path, 'startRaw': start_raw, 'start': start,
+            'finishPath': finish_path, 'finishRaw': finish_raw, 'finish': finish}
 
 
 def slot_readback(point, slot, context):
@@ -80,44 +89,41 @@ def slot_readback(point, slot, context):
     require(stat.S_ISDIR(meta.st_mode) and meta.st_uid == 0 and stat.S_IMODE(meta.st_mode) == 0o700, 'point_owner')
     activated = json.loads(read(point / 'activated.json'))
     require(activated['candidate'] == NEW and activated['status'] == 'ACTIVATED_POLICY_PRESERVED', 'install_receipt')
-    activated_at = instant(activated['at'])
+    activated_at = attempt_instant(activated['at'])
     lower, upper = slot_bounds(activated_at, slot)
     context.update(slotFrom=lower.isoformat(), slotThroughExclusive=upper.isoformat(), installedAt=activated['at'])
-    attempt = start_in_slot(activated_at, lower, upper)
-    if attempt is None:
-        if datetime.now(timezone.utc) < upper:
-            return 'WAIT_NATURAL_PUBLISHER', None, 75
-        return 'NATURAL_SLOT_START_MISSING', None, 2
-
-    start = attempt['start']
-    path = attempt['startPath'].with_name(start['attemptId'] + '-finish.json')
-    attempt.update(finishPath=path, finishRaw=None, finish=None)
-    try:
-        raw = read(path)
-    except FileNotFoundError:
-        context['attempt'] = attempt_summary(attempt)
-        return 'NATURAL_ATTEMPT_INCOMPLETE', 'slot_scheduled_start_has_no_finish', 2
-    finish = json.loads(raw)
-    report = finish['report']
-    require(finish['schema'] == 'imap.attempt/v1' and finish['state'] == 'finished'
-            and finish['attemptId'] == report['attemptId'] == start['attemptId']
-            and finish['startedAt'] == start['startedAt'], 'attempt_pair')
-    require(attempt['started'] <= attempt_instant(finish['finishedAt']) < upper, 'slot_finish_time')
-    attempt.update(finishRaw=raw, finish=finish)
+    if datetime.now(timezone.utc) < lower:
+        return 'WAIT_NATURAL_PUBLISHER', None, 75
 
     # journalctl's --until is inclusive. Keep the next slot out even at its first microsecond.
     through = upper - timedelta(microseconds=1)
     time_format = '%Y-%m-%d %H:%M:%S.%f UTC'
     journal = command(['journalctl', '-u', 'jcv-imap.service', '--since', lower.strftime(time_format),
                        '--until', through.strftime(time_format), '--no-pager', '--output=json', '-n', '10000'], timeout=30)
-    ids, matches = journal_binding([json.loads(line) for line in journal.splitlines()], report)
+    context['journalWindow'] = {'from': lower.isoformat(), 'through': through.isoformat()}
+    rows = [json.loads(line) for line in journal.splitlines()]
+    selected = None
+    # Use the bounded journal as the index. A file from another slot has no influence without a report here.
+    for aid in journal_attempt_ids(rows):
+        context['evidenceAttemptId'] = aid
+        attempt = read_attempt_pair(aid)
+        report = attempt['finish']['report']
+        ids, matches = journal_binding(rows, report)
+        if not max(lower, activated_at) <= attempt['started'] < upper or not attempt['start']['scheduled']:
+            continue
+        require(attempt['finished'] < upper and attempt['start']['historicalReplay'] is False, 'slot_attempt_scope')
+        require(selected is None, 'slot_scheduled_attempts_ambiguous')
+        selected = attempt, report, ids, matches
+    context.pop('evidenceAttemptId', None)
+    if selected is None:
+        return 'READBACK_INCOMPLETE', 'slot_journal_attempt_unproven', 2
+    attempt, report, ids, matches = selected
     detail = report.get('stopDetail') or {}
     context.update(attempt={**attempt_summary(attempt), 'releaseId': report.get('releaseId'),
                             'message': report.get('message'),
                             'stopDetail': {key: detail.get(key) for key in
                                            ['code', 'gate', 'step', 'affectedStockCodes', 'subcase', 'message']}},
-                   scheduled=True, journalInvocation=ids, matchedJournalMessages=matches,
-                   journalWindow={'from': lower.isoformat(), 'through': through.isoformat()})
+                   scheduled=True, journalInvocation=ids, matchedJournalMessages=matches)
     status = 'NATURAL_ATTEMPT_STOP_RECORDED' if report['status'] == 'STOP' else 'NATURAL_ATTEMPT_RECORDED'
     return status, None, 0
 
@@ -167,7 +173,7 @@ def outer_perform(transport, args, directory, row):
     value = json.loads(out)
     expected = {0: {'NATURAL_ATTEMPT_STOP_RECORDED', 'NATURAL_ATTEMPT_RECORDED'},
                 75: {'WAIT_WINDOW', 'WAIT_NATURAL_PUBLISHER'},
-                2: {'READBACK_INCOMPLETE', 'NATURAL_ATTEMPT_INCOMPLETE', 'NATURAL_SLOT_START_MISSING'}}
+                2: {'READBACK_INCOMPLETE'}}
     transport.require(value.get('mutationStarted') is False and value.get('runtimeChanged') is False
                       and value.get('slotLocal') == args.slot_local and value.get('readbackPhase') == 'full'
                       and value['status'] in expected.get(code, set()), 'native_result_uncertain')

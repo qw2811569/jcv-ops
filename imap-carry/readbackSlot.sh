@@ -13,5 +13,5 @@ fi
 exec python3 -B /home/chenkuichen/app/jcv-ops/imap-carry/readback-slot-ops28.py \
     "--slot-local=$1" \
     --control-manifest "$handoff/ops32-readback-control.manifest" \
-    --expected-control-sha dd4c97a550071c2b29ea6bacd09ba1ecb6c21ff6de89e8a0bbb511755ad0a8b7 \
+    --expected-control-sha 0e7039bc5bfbb7bb514cec5fdf73f316fe2239370372014b906a2efba4aaa0b7 \
     --restore-point /opt/jcv-imap/backups/ops28-20261120T114640+0800-58ad7a1f

@@ -259,7 +259,7 @@ class SlotReadbackTests(unittest.TestCase):
         self.assertEqual(before, self.run_native(self.reader(False)))
 
     def test_slots_keep_other_starts_finishes_and_invocations_out(self):
-        early = self.attempt(1, '2026-11-20T10:30:00+00:00')
+        self.attempt(1, '2026-11-20T10:30:00+00:00')
         middle = self.attempt(2, '2026-11-20T12:00:00.000Z', '2026-11-20T12:08:00.000Z')
         late = self.attempt(3, '2026-11-20T14:40:00+00:00', '2026-11-20T14:51:00+00:00')
         self.attempt(4, '2026-11-20T16:00:00+00:00')
@@ -283,48 +283,54 @@ class SlotReadbackTests(unittest.TestCase):
                 self.assertEqual(row['attempt']['stopDetail']['message'], f'dailyQuotes fixture {index}')
                 self.assertIs(row['mutationStarted'], False)
                 self.assertEqual([name for name in self.reads if name.endswith('-finish.json')], [aid + '-finish.json'])
+                # The synthetic duplicate only tests the previous slot's exclusive upper bound.
+                if local == '20:00':
+                    self.journal.pop()
         self.assertEqual(self.queries[0], ('2026-11-20T12:00:00+00:00', '2026-11-20T14:39:59.999999+00:00'))
         code, raw = self.run_native(native, '18:30')
-        self.assertEqual((code, json.loads(raw)['attempt']['attemptId']), (2, early))
+        self.assertEqual((code, json.loads(raw)['reasonCode']), (2, 'slot_journal_attempt_unproven'))
 
     def test_absent_or_ambiguous_slot_does_not_read_a_neighbor(self):
         self.attempt(1, '2026-11-20T10:30:00+00:00')
         self.attempt(2, '2026-11-20T14:40:00+00:00')
         native = self.reader(True)
         code, raw = self.run_native(native, '20:00')
-        self.assertEqual((code, json.loads(raw)['status']), (2, 'NATURAL_SLOT_START_MISSING'))
-        self.attempt(3, '2026-11-20T12:00:00+00:00')
-        self.attempt(4, '2026-11-20T12:01:00+00:00')
+        self.assertEqual((code, json.loads(raw)['reasonCode']), (2, 'slot_journal_attempt_unproven'))
+        self.assertEqual(self.reads, ['activated.json'])
+        self.attempt(3, '2026-11-20T12:00:00+00:00', '2026-11-20T12:08:00+00:00')
+        self.attempt(4, '2026-11-20T12:15:00+00:00', '2026-11-20T12:22:00+00:00')
         code, raw = self.run_native(native, '20:00')
-        self.assertEqual((code, json.loads(raw)['reasonCode']), (2, 'slot_scheduled_starts_ambiguous'))
-        self.assertEqual(self.queries, [])
+        self.assertEqual((code, json.loads(raw)['reasonCode']), (2, 'slot_scheduled_attempts_ambiguous'))
 
-    def test_corrupt_start_needs_evidence_that_it_belongs_to_another_slot(self):
+    def test_reads_only_journal_named_pairs_and_rejects_incomplete_records(self):
         middle = self.attempt(2, '2026-11-20T12:00:00+00:00', '2026-11-20T12:08:00+00:00')
         late = self.attempt(3, '2026-11-20T14:40:00+00:00', '2026-11-20T14:51:00+00:00')
-        (self.attempts / (late + '-start.json')).write_text('{"attemptId":')
+        start = self.attempts / (late + '-start.json')
+        finish = self.attempts / (late + '-finish.json')
+        start_raw, finish_raw = start.read_bytes(), finish.read_bytes()
+        start.write_text('{"attemptId":')
+        finish.unlink()
         native = self.reader(True)
         code, raw = self.run_native(native, '20:00')
         self.assertEqual((code, json.loads(raw)['status']), (0, 'NATURAL_ATTEMPT_STOP_RECORDED'))
         self.assertEqual(json.loads(raw)['attempt']['attemptId'], middle)
-        self.assertEqual(len(self.queries), 1)
+        self.assertEqual(self.reads, ['activated.json', middle + '-start.json', middle + '-finish.json'])
 
         code, raw = self.run_native(native, '22:40')
-        self.assertEqual((code, json.loads(raw)['reasonCode']), (2, 'slot_start_unclassified'))
-        finish = self.attempts / (late + '-finish.json')
-        complete = json.loads(finish.read_bytes())
+        self.assertEqual((code, json.loads(raw)['reasonCode']), (2, 'slot_attempt_pair_missing'))
+        finish.write_bytes(finish_raw)
+        code, raw = self.run_native(native, '22:40')
+        self.assertEqual((code, json.loads(raw)['reasonCode']), (2, 'slot_attempt_json'))
+
+        complete = json.loads(finish_raw)
         for started, ended in [('2026-11-20', '2026-11-21'),
                                ('2026-11-20T14:40:00', '2026-11-20T14:51:00'),
                                (complete['startedAt'], '2026-11-20T14:51:00')]:
             with self.subTest(started=started, ended=ended):
+                start.write_text(json.dumps(dict(json.loads(start_raw), startedAt=started)))
                 finish.write_text(json.dumps(dict(complete, startedAt=started, finishedAt=ended)))
-                code, raw = self.run_native(native, '20:00')
-                self.assertEqual((code, json.loads(raw).get('reasonCode')), (2, 'slot_start_unclassified'))
-        # Without a matching finish for the broken start, its slot cannot be proven.
-        finish.unlink()
-        code, raw = self.run_native(native, '20:00')
-        self.assertEqual((code, json.loads(raw)['reasonCode']), (2, 'slot_start_unclassified'))
-        self.assertEqual(len(self.queries), 1)
+                code, raw = self.run_native(native, '22:40')
+                self.assertEqual((code, json.loads(raw)['reasonCode']), (2, 'slot_attempt_timestamp'))
 
     def test_invalid_slots_fail_at_cli_and_native_boundary(self):
         script = HERE / 'readback-slot-ops28.py'
@@ -346,6 +352,27 @@ class SlotReadbackTests(unittest.TestCase):
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 2)
         self.assertIn('required: --slot-local', result.stderr)
+
+    def test_record_state_and_report_status_required_before_exclusion(self):
+        early = self.attempt(1, '2026-11-20T10:30:00+00:00', '2026-11-20T12:01:00+00:00')
+        middle = self.attempt(2, '2026-11-20T12:00:00+00:00', '2026-11-20T12:08:00+00:00')
+        native = self.reader(True)
+        code, raw = self.run_native(native, '20:00')
+        self.assertEqual((code, json.loads(raw)['attempt']['attemptId']), (0, middle))
+
+        start = self.attempts / (middle + '-start.json')
+        start_raw = start.read_bytes()
+        start.write_text(json.dumps(dict(json.loads(start_raw), state='finished', startedAt='2026-11-20T10:30:00Z')))
+        code, raw = self.run_native(native, '20:00')
+        self.assertEqual((code, json.loads(raw)['reasonCode']), (2, 'slot_start_identity'))
+        start.write_bytes(start_raw)
+
+        finish = self.attempts / (early + '-finish.json')
+        broken = json.loads(finish.read_bytes())
+        del broken['report']['status']
+        finish.write_text(json.dumps(broken))
+        code, raw = self.run_native(native, '20:00')
+        self.assertEqual((code, json.loads(raw)['reasonCode']), (2, 'slot_report_identity'))
 
     def test_fixed_slot_command_pins_verified_sources(self):
         transport = runpy.run_path(str(HERE / 'commands-jc93.py'))['t']
