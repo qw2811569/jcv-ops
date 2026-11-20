@@ -44,7 +44,7 @@
     },
     {
       "path": "imap-carry/readback-slot-ops28.py",
-      "sha256": "3f726b679cabab58e996def86943aa73b6ae08ed754b9bdbb0a411eb647619df"
+      "sha256": "5170b77588c20a5a19db9ac5fae62b751dea9628142b8da213b87de7d68cab8f"
     },
     {
       "path": "imap-carry/readback.py",

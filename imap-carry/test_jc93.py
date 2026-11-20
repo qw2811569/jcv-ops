@@ -247,21 +247,20 @@ class SlotReadbackTests(unittest.TestCase):
         self.attempt(2, '2026-11-20T12:00:00+00:00', '2026-11-20T12:08:00+00:00')
         native = self.reader(False)
         before = self.run_native(native)
-        outer = runpy.run_path(str(HERE / 'readback-slot-ops28.py'))
-        expected = [sys.executable, '-B', str(HERE / 'outer-operate-ops28.py'), 'readback', '--readback-phase', 'full',
-                    '--control-manifest', '/fixture/control', '--expected-control-sha', 'pin', '--restore-point', str(self.point)]
-        with patch.object(sys, 'argv', ['readback-slot-ops28.py', *expected[6:]]):
-            with patch.object(native['os'], 'execv', side_effect=SystemExit) as dispatch:
-                with self.assertRaises(SystemExit):
-                    outer['outer_main']()
-        dispatch.assert_called_once_with(sys.executable, expected)
+        intercept = self.root / 'sh'
+        intercept.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+        intercept.chmod(0o700)
+        forwarded = subprocess.run(['/bin/sh', str(HERE / 'readbackSlot.sh')], env={'PATH': str(self.root)},
+                                   capture_output=True, check=True, text=True)
+        self.assertEqual(forwarded.stdout.splitlines(), [
+            '/home/chenkuichen/.local/share/jcv-imap-candidates-20261116/ops28-handoff/readbackFull.sh'])
         self.assertEqual(before[0], 0)
         self.assertEqual(json.loads(before[1])['attempt']['attemptId'], slot)
         self.assertEqual(before, self.run_native(self.reader(False)))
 
     def test_slots_keep_other_starts_finishes_and_invocations_out(self):
         early = self.attempt(1, '2026-11-20T10:30:00+00:00')
-        middle = self.attempt(2, '2026-11-20T12:00:00+00:00', '2026-11-20T12:08:00+00:00')
+        middle = self.attempt(2, '2026-11-20T12:00:00.000Z', '2026-11-20T12:08:00.000Z')
         late = self.attempt(3, '2026-11-20T14:40:00+00:00', '2026-11-20T14:51:00+00:00')
         self.attempt(4, '2026-11-20T16:00:00+00:00')
         self.attempt(5, '2026-11-20T12:01:00+00:00', scheduled=False)
@@ -312,8 +311,17 @@ class SlotReadbackTests(unittest.TestCase):
 
         code, raw = self.run_native(native, '22:40')
         self.assertEqual((code, json.loads(raw)['reasonCode']), (2, 'slot_start_unclassified'))
+        finish = self.attempts / (late + '-finish.json')
+        complete = json.loads(finish.read_bytes())
+        for started, ended in [('2026-11-20', '2026-11-21'),
+                               ('2026-11-20T14:40:00', '2026-11-20T14:51:00'),
+                               (complete['startedAt'], '2026-11-20T14:51:00')]:
+            with self.subTest(started=started, ended=ended):
+                finish.write_text(json.dumps(dict(complete, startedAt=started, finishedAt=ended)))
+                code, raw = self.run_native(native, '20:00')
+                self.assertEqual((code, json.loads(raw).get('reasonCode')), (2, 'slot_start_unclassified'))
         # Without a matching finish for the broken start, its slot cannot be proven.
-        (self.attempts / (late + '-finish.json')).unlink()
+        finish.unlink()
         code, raw = self.run_native(native, '20:00')
         self.assertEqual((code, json.loads(raw)['reasonCode']), (2, 'slot_start_unclassified'))
         self.assertEqual(len(self.queries), 1)
@@ -332,6 +340,12 @@ class SlotReadbackTests(unittest.TestCase):
                 code, raw = self.run_native(native, value)
                 self.assertEqual((code, json.loads(raw)['reasonCode']), (2, 'readback_slot_scope'))
         self.assertEqual(self.reads, [])
+
+        result = subprocess.run([sys.executable, '-B', str(script), '--control-manifest', '/fixture/control',
+                                 '--expected-control-sha', 'pin', '--restore-point', str(self.point), '--dry-run'],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('required: --slot-local', result.stderr)
 
     def test_fixed_slot_command_pins_verified_sources(self):
         transport = runpy.run_path(str(HERE / 'commands-jc93.py'))['t']

@@ -7,11 +7,18 @@ import os
 from pathlib import Path
 import re
 import subprocess
-import sys
 import uuid
 
 SLOT_SOURCE = 'imap-carry/readback-slot-ops28.py'
 SLOT_THROUGH = {'18:30': '20:00', '20:00': '22:40', '22:40': '00:00'}
+ATTEMPT_TIMESTAMP = re.compile(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?'
+                               r'(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)', re.ASCII)
+
+
+def attempt_instant(value):
+    if not isinstance(value, str) or not ATTEMPT_TIMESTAMP.fullmatch(value):
+        raise ValueError('attempt_timestamp')
+    return instant(value)
 
 
 def slot_bounds(activated_at, slot):
@@ -29,10 +36,10 @@ def finish_places_start_outside(path, lower, upper):
         return False
     try:
         finish = json.loads(read(path.with_name(aid + '-finish.json')))
-        started = instant(finish['startedAt'])
+        started = attempt_instant(finish['startedAt'])
         return (finish['schema'] == 'imap.attempt/v1' and finish['state'] == 'finished'
                 and finish['attemptId'] == finish['report']['attemptId'] == aid
-                and started <= instant(finish['finishedAt']) and not lower <= started < upper)
+                and started <= attempt_instant(finish['finishedAt']) and not lower <= started < upper)
     except (FileNotFoundError, AttributeError, KeyError, TypeError, ValueError):
         return False
 
@@ -44,18 +51,21 @@ def start_in_slot(activated_at, lower, upper):
         raw = read(path)
         try:
             start = json.loads(raw)
-            started = instant(start['startedAt'])
+            started = attempt_instant(start['startedAt'])
         except (AttributeError, KeyError, TypeError, ValueError) as error:
             # The producer writes the same attempt ID and start time into both files.
             if finish_places_start_outside(path, lower, upper):
                 continue
             raise RuntimeError('slot_start_unclassified') from error
-        if not lower <= started < upper or start.get('scheduled') is not True:
+        if not lower <= started < upper:
             continue
         require(re.fullmatch('[a-f0-9-]{36}-start[.]json', path.name)
                 and start['attemptId'] == path.name.removesuffix('-start.json')
                 and start['schema'] == 'imap.attempt/v1' and start['state'] == 'started'
-                and start.get('historicalReplay') is False, 'slot_start_identity')
+                and isinstance(start.get('scheduled'), bool), 'slot_start_identity')
+        if not start['scheduled']:
+            continue
+        require(start.get('historicalReplay') is False, 'slot_start_identity')
         require(selected is None, 'slot_scheduled_starts_ambiguous')
         selected = {'started': started, 'startPath': path, 'startRaw': raw, 'start': start}
     return selected
@@ -92,7 +102,7 @@ def slot_readback(point, slot, context):
     require(finish['schema'] == 'imap.attempt/v1' and finish['state'] == 'finished'
             and finish['attemptId'] == report['attemptId'] == start['attemptId']
             and finish['startedAt'] == start['startedAt'], 'attempt_pair')
-    require(attempt['started'] <= instant(finish['finishedAt']) < upper, 'slot_finish_time')
+    require(attempt['started'] <= attempt_instant(finish['finishedAt']) < upper, 'slot_finish_time')
     attempt.update(finishRaw=raw, finish=finish)
 
     # journalctl's --until is inclusive. Keep the next slot out even at its first microsecond.
@@ -168,19 +178,14 @@ def outer_perform(transport, args, directory, row):
 
 def outer_main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument('--slot-local', choices=SLOT_THROUGH, help='Asia/Taipei time on the OPS-28 activation date')
+    parser.add_argument('--slot-local', choices=SLOT_THROUGH, required=True,
+                        help='Asia/Taipei time on the OPS-28 activation date')
     parser.add_argument('--control-manifest', type=Path, required=True)
     parser.add_argument('--expected-control-sha', required=True)
     parser.add_argument('--restore-point', required=True)
     parser.add_argument('--dry-run', action='store_true')
     args = parser.parse_args()
     legacy = Path(__file__).resolve().with_name('outer-operate-ops28.py')
-    if args.slot_local is None:
-        argv = [sys.executable, '-B', str(legacy), 'readback', '--readback-phase', 'full',
-                '--control-manifest', str(args.control_manifest), '--expected-control-sha', args.expected_control_sha,
-                '--restore-point', args.restore_point]
-        os.execv(sys.executable, argv + (['--dry-run'] if args.dry_run else []))
-
     spec = importlib.util.spec_from_file_location('ops28_transport', legacy)
     transport = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(transport)
