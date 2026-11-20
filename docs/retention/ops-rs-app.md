@@ -110,7 +110,7 @@ nice -n 10 ionice -c 3 find "$HOME"/.local/share/jcv-imap-candidates-* \
 sha256sum -- "$baseline/inventory.json" "$baseline/SHA256SUMS"
 ```
 
-在新的受限目錄重新產 `inventory.json` 和 `SHA256SUMS`。下方 `receipt` 要指向這份 11/27 封版清冊。保全名單有兩個 JSON，`A.approved.json` 與 `B.approved.json`。每份為 `{"files": {"相對於根目錄的普通檔案路徑": "64 位 SHA-256"}}`。本人核准選檔、內容 SHA 和目的地時，同時在獨立收據記下這兩份 JSON 的 SHA，分別填入 `A_APPROVAL_PIN`、`B_APPROVAL_PIN`。大檔先產 SHA，再送本人核准。硬連結別名與 symlink 不當作第二份檔案，需還原的關係另列在受限清冊，由主責在新端重建。
+在新的受限目錄重新產 `inventory.json` 和 `SHA256SUMS`。下方 `receipt` 要指向這份 11/27 封版清冊。保全名單有兩個 JSON，`A.approved.json` 與 `B.approved.json`。每份為 `{"files": {"相對於根目錄的普通檔案路徑": "64 位 SHA-256"}}`。本人核准選檔、內容 SHA 和目的地時，同時在獨立收據記下這兩份 JSON 的 SHA，分別填入 `A_APPROVAL_PIN`、`B_APPROVAL_PIN`。本人也核准一份獨立送件收據 `delivery.approved.json`，記 `githubRepo`（GitHub.com 的 owner/repo）、`githubId`（GitHub API 的數字 ID）、`tag`、`ageRecipient`、`storagePath`（加密副本的已掛載目的地真實路徑）與 `storageSource`（`findmnt` 讀到的儲存來源）。把該收據的 SHA 另存為 `DELIVERY_APPROVAL_PIN`，封包操作人用來核對實際出件去向。若本人選的是其他型態的私密儲存，該出口需同樣以服務原生身分核對核准的目的地。大檔先產 SHA，再送本人核准。硬連結別名與 symlink 不當作第二份檔案，需還原的關係另列在受限清冊，由主責在新端重建。
 
 混在同目錄的 P1／P3／P4 專屬資料交各主責，選檔時排除。乙類名單也必須包含 11/20 基準與 11/27 封版各自的 `inventory.json` 和 `SHA256SUMS`，共四檔。這些索引含私密路徑與雜湊，一律跟乙類加密送出。主責把必要的共用環境檔也列入同批。下面的 helper 由同版 state 展開所有檢查相依，內容限 `jcv-development` 目錄中的已核准普通檔案；如新 revision 指到範圍外先停，交該主責確認。
 
@@ -120,9 +120,11 @@ set -euo pipefail
 umask 077
 df -h "$BACKUP_SCRATCH"
 pack="$(mktemp -d "$BACKUP_SCRATCH/ops31.XXXXXXXX")"
-# 由保全主責將已核准的 A.approved.json、B.approved.json 放入 "$pack"。
-# STATE_PIN 為當天外層 shared-context.py check 回報的 stateSha256。
-nice -n 10 ionice -c 3 python3 - "$pack" "$baseline" "$receipt" "$STATE_PIN" "$A_APPROVAL_PIN" "$B_APPROVAL_PIN" <<'PYCODE'
+# 由保全主責將核准的兩份選檔清單及 delivery.approved.json 放入 "$pack"。
+# STATE_PIN 取當天外層 check，RENDERER_COMMIT 和 RENDERER_PIN 取同版 Git 原件與檔案 SHA。
+git -C "$HOME/app/jcv-ops" show "${RENDERER_COMMIT}:shared-context/shared-context.py" > "$pack/shared-context.py"
+nice -n 10 ionice -c 3 python3 - "$pack" "$baseline" "$receipt" "$STATE_PIN" \
+  "$A_APPROVAL_PIN" "$B_APPROVAL_PIN" "$RENDERER_PIN" <<'PYCODE'
 import hashlib
 import json
 import os
@@ -132,7 +134,7 @@ import stat
 import sys
 
 pack, baseline, receipt = map(Path, sys.argv[1:4])
-state_pin, a_pin, b_pin = sys.argv[4:]
+state_pin, a_pin, b_pin, renderer_pin = sys.argv[4:]
 if not baseline.is_absolute() or not receipt.is_absolute() or baseline == receipt:
     raise SystemExit('需要不同的基準與封版清冊目錄')
 catalogs = {str(root / name)[1:] for root in (baseline, receipt)
@@ -222,8 +224,8 @@ def frozen_context(name, sha):
         raise SystemExit('共用環境相依檔缺件或 SHA 不符')
     return pack / f'files-{cls}' / key
 
-layout_state = frozen_context(context/'state.json', state_pin)
-state = json.loads(layout_state.read_bytes())
+state_raw = frozen_context(context/'state.json', state_pin).read_bytes()
+state = json.loads(state_raw)
 acceptance = state['acceptance']
 layout = state['contextLayout']
 staging_ci = acceptance['stagingCiBootstrap']['nativeProof']
@@ -240,8 +242,19 @@ for ref in refs:
     frozen_context(ref['path'], ref['sha256'])
 for name, sha in layout['files'].items():
     frozen_context(context/name, sha)
-if str(context/'AI_CONTEXT.md')[1:] not in a.keys() | b.keys():
+page = context/'AI_CONTEXT.md'
+page_key = str(page)[1:]
+page_pin = a.get(page_key) or b.get(page_key)
+if not page_pin:
     raise SystemExit('共用閱讀頁缺件')
+renderer = pack/'shared-context.py'
+renderer_raw = renderer.read_bytes()
+if hashlib.sha256(renderer_raw).hexdigest() != renderer_pin:
+    raise SystemExit('renderer 與同版 Git 原件的 SHA 不符')
+namespace = {'__name__': 'offline_retention_renderer'}
+exec(compile(renderer_raw, str(renderer), 'exec'), namespace)
+if namespace['render'](state, state_raw).encode('utf-8') != frozen_context(page, page_pin).read_bytes():
+    raise SystemExit('封版共用閱讀頁和同版 state 的輸出不同，整批停送')
 (pack/'context-required.json').write_text(json.dumps({
     'revision': state['revision'], 'stateSha256': state_pin,
     'required': {ref['path']: ref['sha256'] for ref in refs}
@@ -259,19 +272,53 @@ for class in A B; do
   )
 done
 
-# 本人核准二。AGE_RECIPIENT 為核准的公開接收者識別。
-tar -C "$pack" -cf - B.tar B.SHA256SUMS B.approved.json context-required.json | \
-  age -r "$AGE_RECIPIENT" -o "$pack/B.tar.age"
-(cd "$pack" && sha256sum -- B.tar.age > B.transport.sha256)
+# 在已掛載的加密目的地工作，確認 GitHub 及加密儲存都符合獨立核准收據。
+(
+  cd -- "$B_DEST"
+  python3 - "$pack/delivery.approved.json" "$DELIVERY_APPROVAL_PIN" \
+    "$GH_REPO" "$TAG" "$AGE_RECIPIENT" <<'PYCODE'
+import hashlib
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
 
-# 本人核准一。GH_REPO 為核准的私有 repo，TAG 為新名稱。
-test "$(gh api "repos/$GH_REPO" --jq '.private and (.visibility == "private") and (.archived | not)')" = true
-(cd "$pack" && sha256sum -- A.tar A.SHA256SUMS > A.transport.sha256)
-(cd "$pack" && sha256sum -- A.transport.sha256 B.transport.sha256)
-gh release create "$TAG" --repo "$GH_REPO" --title "$TAG" \
-  "$pack/A.tar" "$pack/A.SHA256SUMS" "$pack/A.transport.sha256"
-# 主責另存上一行兩份傳輸清單的 SHA。
-# 只把密文 B.tar.age 與 B.transport.sha256 送往核准的私密儲存處。
+file, pin, repo, tag, recipient = sys.argv[1:]
+raw = Path(file).read_bytes()
+if hashlib.sha256(raw).hexdigest() != pin:
+    raise SystemExit('送件核准收據的 SHA 不符')
+approved = json.loads(raw)
+if (repo, tag, recipient) != (approved['githubRepo'], approved['tag'], approved['ageRecipient']):
+    raise SystemExit('GitHub、標籤或 AGE 接收者與核准收據不符')
+if not re.fullmatch(r'[A-Za-z0-9._-]+/[A-Za-z0-9._-]+', repo):
+    raise SystemExit('需要 GitHub.com 的 owner/repo')
+if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', tag):
+    raise SystemExit('標籤須為受限的新目錄名稱')
+live = json.loads(subprocess.check_output(['gh','api','--hostname','github.com',f'repos/{repo}']))
+if (live['id'], live['full_name'], live['visibility'], live['archived']) != (
+        approved['githubId'], repo, 'private', False):
+    raise SystemExit('GitHub repo ID、名稱、可見度或封存狀態和核准不符')
+source = subprocess.check_output(['findmnt','-n','-T','.', '-o','SOURCE'],text=True).strip()
+if (str(Path.cwd()), source) != (approved['storagePath'], approved['storageSource']):
+    raise SystemExit('加密副本的實際目錄或儲存來源與核准不符')
+PYCODE
+
+  # 本人核准二。接收者和實際儲存已核對，只出密文及傳輸清單。
+  tar -C "$pack" -cf - B.tar B.SHA256SUMS B.approved.json context-required.json | \
+    age -r "$AGE_RECIPIENT" -o "$pack/B.tar.age"
+  (cd "$pack" && sha256sum -- A.tar A.SHA256SUMS > A.transport.sha256)
+  (cd "$pack" && sha256sum -- B.tar.age > B.transport.sha256)
+  (cd "$pack" && sha256sum -- A.transport.sha256 B.transport.sha256)
+  # 主責另存上列兩份傳輸清單的 SHA。
+  mkdir -- "$TAG"
+  cp -- "$pack/B.tar.age" "$pack/B.transport.sha256" "$TAG/"
+  (cd "$TAG" && sha256sum --check --strict B.transport.sha256)
+
+  # 本人核准一。指到上面剛核對的 GitHub.com 私有 repo。
+  gh release create "$TAG" --repo "github.com/$GH_REPO" --title "$TAG" \
+    "$pack/A.tar" "$pack/A.SHA256SUMS" "$pack/A.transport.sha256"
+)
 ```
 
 GitHub 只接核准的甲類，私密清冊只放在乙類密文內。Release 另存 tag、資產名稱與 SHA 回條。超過單檔限制時按已核准清單分包，逐包出雜湊。乙類明文只在核准的受限磁碟暫存。任何檔案內容漂移、缺件、授權未定或依賴跨出 scope 時，保留原件與未上傳封包，交主責重核後再出件。
@@ -287,14 +334,14 @@ set -eu
 df -h "$RESTORE_SCRATCH"
 restore="$(mktemp -d "$RESTORE_SCRATCH/ops31.XXXXXXXX")"
 mkdir "$restore/a" "$restore/b" "$restore/inner"
-gh release download "$TAG" --repo "$GH_REPO" --dir "$restore" --pattern 'A.*'
+gh release download "$TAG" --repo "github.com/$GH_REPO" --dir "$restore" --pattern 'A.*'
 (cd "$restore" && printf '%s  A.transport.sha256\n' "$A_TRANSPORT_PIN" | gsha256sum --check --strict)
 (cd "$restore" && gsha256sum --check --strict A.transport.sha256)
 gtar -tf "$restore/A.tar"  # 核 archive 的路徑清單後才解開
 gtar --extract --file="$restore/A.tar" --directory="$restore/a" --no-same-owner
 (cd "$restore/a" && gsha256sum --check --strict "$restore/A.SHA256SUMS")
 
-# 依核准儲存處取回 B.tar.age、B.transport.sha256 放進 "$restore"。
+# 依送件核准收據，在 Mac 取回該儲存來源的 "$TAG" 目錄下兩個 B 檔，放入 "$restore"。
 (cd "$restore" && printf '%s  B.transport.sha256\n' "$B_TRANSPORT_PIN" | gsha256sum --check --strict)
 (cd "$restore" && gsha256sum --check --strict B.transport.sha256)
 age -d -i "$AGE_IDENTITY_FILE" -o "$restore/B.inner.tar" "$restore/B.tar.age"
