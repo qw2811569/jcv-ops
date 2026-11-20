@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 import shutil
@@ -27,8 +28,8 @@ class MacMini(unittest.TestCase):
             "MARKER": str(self.root / "commands"),
             "GIT_CONFIG_NOSYSTEM": "1",
         }
-        for name in ("awk", "bash", "df", "dirname", "git", "id", "ln", "mkdir",
-                     "mktemp", "mv", "readlink", "rm", "shasum"):
+        for name in ("awk", "bash", "df", "dirname", "git", "id", "jq", "ln", "mkdir",
+                     "mktemp", "mv", "python3.12", "readlink", "rm", "shasum"):
             self.link(name)
         self.platform("Darwin", "arm64")
 
@@ -85,7 +86,7 @@ class MacMini(unittest.TestCase):
             "brew install oven-sh/bun/bun",
             "clone --depth 1 --branch v3.1.44 https://github.com/eliasstravik/shepherdr.git",
             "bun install --frozen-lockfile",
-            "install.sh --no-build --keys keep --yes",
+            "--no-build --keys keep --yes",
         ):
             self.assertIn(command, result.stdout)
         self.assertFalse(Path(self.env["MARKER"]).exists())
@@ -105,7 +106,7 @@ exit 1
                     "MISSING test（找不到正確的專案", "MISSING jcv-ops",
                     "MISSING GitHub 登入未確認"):
             self.assertIn(row, result.stdout)
-        self.assertIn("MISSING python3.12", result.stdout)
+        self.assertIn("MISSING python3.13", result.stdout)
         self.assertNotIn("fixture-login-output-never-show", result.stdout + result.stderr)
         self.assertLess(result.stdout.index("MISSING jcv-ops"),
                         result.stdout.index("MISSING GitHub 登入未確認"))
@@ -115,16 +116,23 @@ exit 1
             self.fake(name, "exit 0")
         self.fake("curl", """
 [ "$1" = -q ] && [ "$CURL_HOME" != "$HOME" ] && [ -f "$CURL_HOME/.curlrc" ] || exit 93
+[ "$HERDR_RELEASES_URL" = https://releases.herdr.dev ] || exit 94
 while [ "$1" != -o ]; do url=$1; shift; done
 printf '%s\n' ': harmless installer fixture' > "$2"
 case "$url" in
-    *herdr-core*) printf '%s\n' 'echo unexpected > "$MARKER"' >> "$2" ;;
+    *herdr-core*|*herdr-app*) printf '%s\n' 'echo unexpected > "$MARKER"' >> "$2" ;;
 esac
 """)
-        result = self.run_script("bootstrap.sh")
-        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertIn("Herdr 安裝器的檔案指紋不同", result.stderr)
-        self.assertFalse(Path(self.env["MARKER"]).exists())
+        self.env["HERDR_RELEASES_URL"] = "https://example.invalid"
+        for existing_core in (False, True):
+            with self.subTest(existing_core=existing_core):
+                if existing_core:
+                    self.fake("herdr-core", "exit 0")
+                    self.fake("hc", "exit 0")
+                result = self.run_script("bootstrap.sh")
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("Herdr 安裝器的檔案指紋不同", result.stderr)
+                self.assertFalse(Path(self.env["MARKER"]).exists())
 
     def fake_github(self):
         self.fake("gh", """
@@ -190,6 +198,50 @@ git -C "$4" remote add origin "$3"
         bad = self.run_script("check.sh")
         self.assertIn("MISSING 發現安裝前沒有的其他 LaunchAgent", bad.stdout)
         self.assertIn("unexpected.plist", bad.stdout)
+
+    def test_only_complete_upstream_hook_receipt_passes(self):
+        files = (".claude/settings.json", ".codex/hooks.json")
+        for name in files:
+            hook = self.home / name
+            hook.parent.mkdir()
+            hook.write_text("check must use the receipt")
+        receipt = self.home / ".config/herdr-app/data/shepherdr/installed.json"
+        receipt.parent.mkdir(parents=True)
+        hooks = [[name, event, f"sh '/fixture/mods/chat/{script}'"]
+                 for name in files
+                 for event, script in (("SessionStart", "session-note.sh"),
+                                       ("PermissionRequest", "ask-hook.sh"))]
+        partial = {"root": str(self.home), "version": "3.1.44", "hooks": hooks[:-1]}
+        receipt.write_text(json.dumps(partial))
+        self.assertIn("MISSING Shepherdr 問答卡安裝紀錄未齊", self.run_script("check.sh").stdout)
+        receipt.write_text(json.dumps({**partial, "hooks": hooks}))
+        self.assertIn("PASS    Claude Code 與 Codex 兩套問答卡都有安裝紀錄",
+                      self.run_script("check.sh").stdout)
+
+    def test_shepherdr_allows_own_links_but_stops_before_legacy_data(self):
+        legacy = self.home / ".herdr"
+        legacy.mkdir()
+        target = self.home / ".local/state/shepherdr/service"
+        target.mkdir(parents=True)
+        (legacy / "shepherdr").symlink_to(target)
+        guard = [BASH, "-ec", '. "$1/shepherdr.sh"; shepherdr_private_paths_safe',
+                 "fixture", str(ROOT)]
+        self.assertEqual(subprocess.run(guard, env=self.env).returncode, 0)
+        (legacy / "browser").mkdir()
+        self.assertEqual(subprocess.run(guard, env=self.env).returncode, 1)
+
+    def test_clone_rejects_git_url_rewrites_before_download(self):
+        self.fake_github()
+        self.env.update({
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "url.https://example.invalid/redirect.insteadOf",
+            "GIT_CONFIG_VALUE_0": "https://github.com/qw2811569/portfolio-dashboard.git",
+        })
+        result = self.run_script("clone-repos.sh")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("test 的 Git 網址被改寫", result.stderr)
+        self.assertFalse((self.home / "app" / "持倉看板").exists())
+        self.assertNotIn("portfolio-dashboard", Path(self.env["MARKER"]).read_text())
 
     def test_existing_unrelated_directory_is_left_alone(self):
         self.fake_github()

@@ -39,8 +39,15 @@ while IFS='|' read -r name remote branch alias; do
         fi
         printf 'PASS %s 已存在，保留你原本的分支和修改。\n' "$name"
     else
+        requested="https://github.com/$remote.git"
+        if ! resolved=$(git ls-remote --get-url "$requested" 2>/dev/null) ||
+            [[ "$resolved" != "$requested" ]]; then
+            printf 'MISSING %s 的 Git 網址被改寫或無法核對，已停在下載前。\n' "$name" >&2
+            failed=1
+            continue
+        fi
         printf '下載 %s（%s）。\n' "$name" "$branch"
-        if ! gh repo clone "https://github.com/$remote.git" "$dest" -- --branch "$branch"; then
+        if ! gh repo clone "$requested" "$dest" -- --branch "$branch"; then
             printf 'MISSING %s 下載失敗，請確認網路和 GitHub 存取權。\n' "$name" >&2
             failed=1
             continue

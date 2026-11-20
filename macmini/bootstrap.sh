@@ -22,6 +22,7 @@ here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 # shellcheck source=macmini/shepherdr.sh
 . "$here/shepherdr.sh"
 export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
+export HERDR_RELEASES_URL=https://releases.herdr.dev
 
 brew_installer=https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh
 moli_release=https://github.com/lexmount/moli/releases/download/v1.1.19
@@ -41,6 +42,7 @@ if (( ! dry_run )); then
     : > "$download_dir/.curlrc"
     export CURL_HOME="$download_dir"
     export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0
+    unset GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
     remember_launchagents
 fi
 
@@ -162,7 +164,7 @@ fi
 
 printf '準備 Herdr Core（提供 hc）。\n'
 if (( dry_run )) || ! command -v herdr-core >/dev/null; then
-    export HERDR_RELEASES_URL=https://releases.herdr.dev HC_INSTALL_DIR="$HOME/.local/bin" HC_BUNDLE_ONLY=0
+    export HC_INSTALL_DIR="$HOME/.local/bin" HC_BUNDLE_ONLY=0
     install_script "$herdr_core_installer" /bin/sh "$herdr_core_sha"
 else
     printf '已裝，跳過。\n'
@@ -196,12 +198,16 @@ else
 fi
 
 printf '準備 Shepherdr 任務面板、命令和問答卡設定。\n'
+if (( ! dry_run )) && ! shepherdr_home_matches; then
+    printf '目前家目錄和 Mac 帳號的家目錄不同。請在你的 Mac 帳號開原生終端機重跑。\n' >&2
+    exit 1
+fi
 if (( ! dry_run )) && command -v shepherdr >/dev/null && command -v herdr-task >/dev/null &&
-    command -v herdr-artifact >/dev/null && shepherdr_loaded; then
-    printf '已裝且背景服務已載入，跳過。\n'
+    command -v herdr-artifact >/dev/null && shepherdr_loaded && shepherdr_hooks_recorded; then
+    printf '背景服務已載入，兩套問答卡都有安裝紀錄，跳過。\n'
 else
-    if (( ! dry_run )) && legacy_shepherdr_data; then
-        printf '找到舊 Shepherdr 的私人資料路徑，已停在原處。這套安裝包只做全新安裝，請保留原資料另行確認。\n' >&2
+    if (( ! dry_run )) && ! shepherdr_private_paths_safe; then
+        printf '無法排除舊 Shepherdr 私人資料會被搬移。請保留原資料，另行確認。\n' >&2
         exit 1
     fi
 
@@ -225,7 +231,8 @@ else
     if (( ! dry_run )); then
         if ! source_commit=$(git -C "$shepherdr_source" rev-parse --verify HEAD) ||
             [[ "$source_commit" != "$shepherdr_commit" ]] ||
-            [[ -n "$(git -C "$shepherdr_source" status --porcelain)" ]]; then
+            ! source_status=$(git -C "$shepherdr_source" status --porcelain) ||
+            [[ -n "$source_status" ]]; then
             printf 'Shepherdr 的來源目錄與已查核的發行版本不同，已停止。\n' >&2
             exit 1
         fi
@@ -250,9 +257,10 @@ else
     fi
     # Upstream adds the hooks only if these directories exist.
     run mkdir -p -m 700 -- "$HOME/.claude" "$HOME/.codex"
-    run fnm exec --using="$node_default" /bin/sh "$shepherdr_source/install.sh" --no-build --keys keep --yes
-    if (( ! dry_run )) && ! shepherdr_loaded; then
-        printf 'Shepherdr 的背景服務沒有載入，請先看上面安裝器的訊息。\n' >&2
+    run fnm exec --using="$node_default" /bin/sh "$shepherdr_source/install.sh" \
+        --root "$HOME" --no-build --keys keep --yes
+    if (( ! dry_run )) && { ! shepherdr_loaded || ! shepherdr_hooks_recorded; }; then
+        printf 'Shepherdr 的背景服務或問答卡安裝紀錄未齊，請先看上面安裝器的訊息再重跑。\n' >&2
         exit 1
     fi
 fi

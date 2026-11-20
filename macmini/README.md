@@ -58,7 +58,7 @@ P2 已封存，安裝包只下載表內五個專案。
 
 在同一個終端機貼 `herdr-app` 開 Herdr，再按 `Ctrl+Shift+L` 選 Shepherdr 版面。安裝包會走 Shepherdr 官方安裝器，裝好 `herdr-task`、`herdr-artifact`，以及把 Claude Code／Codex 的權限問題送到面板的問答卡設定。
 
-開機登入後，Mac 會自動啟動任務面板本身。Podcast、IMAP 和監控排程留在原處。這個背景服務的名稱是 `dev.shepherdr.service`。安裝包只記下安裝前的 LaunchAgent 檔名，`check.sh` 會確認服務已載入，也會列出安裝後出現的其他新項目。若你另外裝了會開機啟動的軟體，清單也會顯示它，請依檔名確認來源。
+開機登入後，Mac 會自動啟動任務面板本身。Podcast、IMAP 和監控排程留在原處。這個背景服務的名稱是 `dev.shepherdr.service`。`check.sh` 會確認服務已載入和兩套問答卡都有安裝紀錄，並用安裝前的 LaunchAgent 檔名清單找出其他新項目。若你另外裝了會開機啟動的軟體，清單也會顯示它，請依檔名確認來源。
 
 `gcloud` 另行安裝，缺少它時基本檢查仍可通過。Herdr 的實際派工、手機驗收及 task browser 要等你在 Mac 完成第一次小任務才算驗過。 [Shepherdr 3.1.44 安裝說明](https://github.com/eliasstravik/shepherdr/blob/v3.1.44/docs/install.md)
 

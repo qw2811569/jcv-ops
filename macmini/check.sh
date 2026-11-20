@@ -51,6 +51,11 @@ if [[ "$(uname -s)" = Darwin && "$(uname -m)" = arm64 ]]; then
     else
         missing "$shepherdr_service 尚未載入"
     fi
+    if shepherdr_hooks_recorded; then
+        pass 'Claude Code 與 Codex 兩套問答卡都有安裝紀錄'
+    else
+        missing 'Shepherdr 問答卡安裝紀錄未齊（請重跑 bootstrap.sh）'
+    fi
     if extra=$(extra_launchagents); then
         if [[ -z "$extra" ]]; then
             pass '和安裝前相比，只有 Shepherdr 可以是新增的 LaunchAgent'

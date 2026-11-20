@@ -11,6 +11,36 @@ shepherdr_loaded() {
     launchctl print "gui/$uid/$shepherdr_service" >/dev/null 2>&1
 }
 
+shepherdr_home_matches() {
+    python3.12 -c '
+import os
+import pwd
+import sys
+
+home = os.path.realpath(os.environ["HOME"])
+account_home = os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir)
+sys.exit(home != account_home or not os.path.isdir(home))
+' >/dev/null 2>&1
+}
+
+shepherdr_hooks_recorded() {
+    local record="$HOME/.config/herdr-app/data/shepherdr/installed.json"
+    [[ -f "$record" && -f "$HOME/.claude/settings.json" && -f "$HOME/.codex/hooks.json" ]] || return 1
+    # Only read the upstream installation receipt. Do not load the model settings files.
+    local physical_home
+    physical_home=$(cd -- "$HOME" && pwd -P) || return 1
+    jq -e --arg home "$physical_home" '
+        (.hooks // []) as $hooks |
+        .root == $home and (.version | type == "string") and
+        all([".claude/settings.json", ".codex/hooks.json"][]; . as $file |
+            any($hooks[]; .[0] == $file and .[1] == "SessionStart" and
+                (.[2] | contains("/mods/chat/session-note.sh"))) and
+            any($hooks[]; .[0] == $file and .[1] == "PermissionRequest" and
+                (.[2] | contains("/mods/chat/ask-hook.sh")))
+        )
+    ' "$record" >/dev/null 2>&1
+}
+
 launchagent_names() {
     local item
     for item in "$launchagents_dir"/* "$launchagents_dir"/.[!.]* "$launchagents_dir"/..?*; do
@@ -52,14 +82,35 @@ extra_launchagents() {
     return 0
 }
 
-legacy_shepherdr_data() {
-    # 上游 installer 自帶舊格式遷移。只看名稱是否存在，勿讓安裝搬舊 vault 或 task browser。
-    local name path
-    for name in vault.json secret-remote secret-drop secret-served browser shepherdr; do
-        path="$HOME/.herdr/$name"
-        if [[ -e "$path" ]]; then
-            return 0
-        fi
-    done
-    return 1
+shepherdr_private_paths_safe() {
+    # Match the pinned installer's layout. Its own compatibility links are resumable.
+    python3.12 - <<'PYTHON'
+import os
+from pathlib import Path
+import sys
+
+home = Path(os.environ["HOME"])
+
+def absolute_env(name):
+    value = Path(os.environ.get(name, ""))
+    return value if value.is_absolute() else None
+
+base = absolute_env("SHEPHERDR_HOME")
+data = base / "data" if base else (absolute_env("XDG_DATA_HOME") or home / ".local/share") / "shepherdr"
+state = base / "state" if base else (absolute_env("XDG_STATE_HOME") or home / ".local/state") / "shepherdr"
+destinations = {
+    "vault.json": data / "secrets/vault.json",
+    "secret-remote": data / "secrets/remote",
+    "secret-drop": state / "secret-drop",
+    "secret-served": state / "secret-served",
+    "browser": state / "browser",
+    "shepherdr": state / "service",
+}
+for name, target in destinations.items():
+    old = home / ".herdr" / name
+    if os.path.lexists(old) and (
+        not old.is_symlink() or os.path.realpath(old) != os.path.realpath(target)
+    ):
+        sys.exit(1)
+PYTHON
 }
