@@ -1,0 +1,172 @@
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+BASH = "/bin/bash"
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "用 Linux 模擬 Mac，避免讀到實機工具")
+class MacMini(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="ops29-macmini-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        self.env = {
+            "HOME": str(self.home),
+            "PATH": str(self.bin),
+            "LC_ALL": "C",
+            "MARKER": str(self.root / "commands"),
+            "GIT_CONFIG_NOSYSTEM": "1",
+        }
+        for name in ("awk", "bash", "df", "dirname", "git", "ln", "mkdir", "mktemp", "readlink", "rm"):
+            self.link(name)
+        self.platform("Darwin", "arm64")
+
+    def link(self, name):
+        (self.bin / name).symlink_to(shutil.which(name))
+
+    def fake(self, name, body):
+        file = self.bin / name
+        file.write_text("#!/bin/sh\nset -eu\n" + body + "\n")
+        file.chmod(0o755)
+
+    def platform(self, system, machine):
+        self.fake("uname", f'case "$1" in -s) echo {system};; -m) echo {machine};; esac')
+
+    def run_script(self, name, *args):
+        return subprocess.run([BASH, str(ROOT / name), *args], env=self.env,
+                              capture_output=True, text=True, check=False)
+
+    def deny_install_calls(self):
+        for name in ("brew", "curl", "fnm", "gh", "npm", "xcode-select"):
+            self.fake(name, f'echo "{name}" >> "$MARKER"; exit 91')
+
+    def test_linux_and_intel_do_not_install(self):
+        self.deny_install_calls()
+        for system, machine in (("Linux", "x86_64"), ("Darwin", "x86_64")):
+            self.platform(system, machine)
+            for args in ((), ("--dry-run",)):
+                with self.subTest(system=system, args=args):
+                    result = self.run_script("bootstrap.sh", *args)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn("只能從 Mac", result.stderr)
+                    self.assertFalse(Path(self.env["MARKER"]).exists())
+
+    def test_dry_run_prints_install_commands_without_running_them(self):
+        self.deny_install_calls()
+        result = self.run_script("bootstrap.sh", "--dry-run")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for command in (
+            "xcode-select --install",
+            "https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh",
+            "brew bundle install --no-upgrade",
+            "brew install --cask claude-code",
+            "brew install --cask codex",
+            "fnm install 20\n",
+            "fnm install 22\n",
+            "fnm install 24.13.1\n",
+            "@earendil-works/pi-coding-agent",
+            "/v1.1.19/moli-installer.sh",
+            "https://releases.herdr.dev/core/install.sh",
+            "https://releases.herdr.dev/app/install.sh",
+        ):
+            self.assertIn(command, result.stdout)
+        self.assertFalse(Path(self.env["MARKER"]).exists())
+        self.assertEqual(list(self.home.iterdir()), [])
+
+    def test_missing_tools_and_offline_checks_still_report(self):
+        self.fake("sysctl", "echo 17179869184")
+        self.fake("gh", """
+if [ "$1" = --version ]; then echo "gh version fixture"; exit 0; fi
+printf 'fixture-login-output-never-show\n'
+printf 'fixture-login-output-never-show\n' >&2
+exit 1
+""")
+        result = self.run_script("check.sh")
+        self.assertEqual(result.returncode, 1)
+        for row in ("PASS    記憶體 · 16.0 GiB", "MISSING brew", "MISSING Pi",
+                    "MISSING test（找不到正確的專案", "MISSING jcv-ops",
+                    "MISSING GitHub 登入未確認"):
+            self.assertIn(row, result.stdout)
+        self.assertIn("MISSING python3.12", result.stdout)
+        self.assertNotIn("fixture-login-output-never-show", result.stdout + result.stderr)
+        self.assertLess(result.stdout.index("MISSING jcv-ops"),
+                        result.stdout.index("MISSING GitHub 登入未確認"))
+
+    def fake_github(self):
+        self.fake("gh", """
+case "$*" in
+    'auth status --hostname github.com --active') exit 0 ;;
+    '--version') echo "gh version fixture"; exit 0 ;;
+esac
+[ "$1 $2" = 'repo clone' ] && [ "$5 $6" = '-- --branch' ] || exit 92
+printf '%s %s\n' "$3" "$7" >> "$MARKER"
+git init -q -b "$7" "$4"
+git -C "$4" remote add origin "https://github.com/$3.git"
+""")
+
+    def test_clone_uses_expected_branches_and_leaves_existing_work(self):
+        self.fake_github()
+        first = self.run_script("clone-repos.sh")
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        marker = Path(self.env["MARKER"])
+        self.assertEqual(marker.read_text().splitlines(), [
+            "qw2811569/portfolio-dashboard main",
+            "qw2811569/jcv-podcast migration/podcast-standalone-20261007",
+            "qw2811569/jcv-courses migration/standalone-20261007",
+            "qw2811569/jcv-self-media main",
+            "qw2811569/jcv-ops main",
+        ])
+        app = self.home / "app"
+        self.assertEqual(os.readlink(app / "持倉看板"), "test")
+        self.assertEqual(os.readlink(app / "韭菜之聲"), "jcv-podcast")
+        self.assertEqual(os.readlink(app / "課程與互動教學"), "jcv-courses")
+        self.assertFalse((app / "jcv-agent-bridge").exists())
+
+        test_repo = app / "test"
+        subprocess.run(["git", "-C", str(test_repo), "symbolic-ref", "HEAD",
+                        "refs/heads/keep-my-work"], env=self.env, check=True)
+        (test_repo / "local.txt").write_text("keep this")
+        second = self.run_script("clone-repos.sh")
+        self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+        self.assertEqual(len(marker.read_text().splitlines()), 5)
+        self.assertEqual((test_repo / "local.txt").read_text(), "keep this")
+        check = self.run_script("check.sh")
+        self.assertIn("MISSING test（目前 keep-my-work，預期 main", check.stdout)
+        self.assertIn("PASS    jcv-podcast · migration/podcast-standalone-20261007", check.stdout)
+        self.assertIn("PASS    GitHub 已登入", check.stdout)
+
+    def test_existing_unrelated_directory_is_left_alone(self):
+        self.fake_github()
+        collision = self.home / "app" / "test"
+        collision.mkdir(parents=True)
+        (collision / "local.txt").write_text("keep this")
+        result = self.run_script("clone-repos.sh")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("test 已存在", result.stderr)
+        self.assertEqual((collision / "local.txt").read_text(), "keep this")
+        self.assertFalse((collision.parent / "持倉看板").exists())
+        self.assertNotIn("portfolio-dashboard", Path(self.env["MARKER"]).read_text())
+
+
+class ShellChecks(unittest.TestCase):
+    def test_shellcheck_if_available(self):
+        shellcheck = shutil.which("shellcheck")
+        if shellcheck is None:
+            self.skipTest("shellcheck 未安裝")
+        subprocess.run([shellcheck, "-x", "-S", "warning",
+                        *[f"macmini/{name}.sh" for name in ("bootstrap", "clone-repos", "check", "activate")]],
+                       cwd=ROOT.parent, check=True)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
