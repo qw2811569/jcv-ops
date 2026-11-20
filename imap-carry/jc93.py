@@ -49,8 +49,55 @@ if 'candidate_gate' in globals():
 if 'readback' in globals():
     _shared_readback, _shared_ledger_readback = readback, ledger_readback
 
+    def readback_services_idle(rows, action):
+        services = ['jcv-imap.service', 'jcv-imap-watchdog.service']
+        if action == 'ledger-readback':
+            services.append('jcv-imap-ledger.service')
+        return all(rows[name].get('ActiveState') in {'inactive', 'failed'}
+                   and rows[name].get('SubState') != 'auto-restart'
+                   and rows[name].get('MainPID') == rows[name].get('ControlPID') == '0'
+                   and rows[name].get('Job', '').split()[:1] in ([], ['0']) for name in services)
+
+    def first_ledger_fallback(activated_at):
+        directory = DATA / 'runs/ledger-failures'
+        require(not directory.is_symlink(), 'ledger_fallback_directory_symlink')
+        if not directory.exists():
+            return None
+        require(directory.is_dir(), 'ledger_fallback_directory')
+        paths = sorted(directory.glob('*.json'))
+        require(len(paths) <= 5000, 'ledger_fallback_scan_limit')
+        candidates = []
+        for path in paths:
+            require(re.fullmatch('[a-f0-9]{64}[.]json', path.name), 'ledger_fallback_filename')
+            raw = read(path)
+            require(len(raw) <= 2 * 1024**2 and sha(raw) == path.stem, 'ledger_fallback_file_sha')
+            value = json.loads(raw)
+            marker = value['schema'] == 'imap.ledger-failure/v1'
+            require((marker and value['code'] == 'ledger_failed') or
+                    (value['schema'] == 'imap.daily-blindspot/v1' and value['reportStatus'] == 'ledger_failed'),
+                    'ledger_fallback_schema')
+            generated = instant(value['generatedAt'])
+            if generated >= instant(activated_at):
+                # The producer persists a marker and a daily report at the same timestamp.
+                candidates.append((generated, marker, path, value))
+        return min(candidates, default=None, key=lambda row: row[:3])
+
     def ledger_readback(point):
+        before = units()
         result = _shared_ledger_readback(point)
+        fallback = first_ledger_fallback(result['activatedAt'])
+        require(before == units(), 'ledger_units_changed_during_readback')
+        if fallback is not None:
+            generated, _, path, value = fallback
+            primary = instant(result['generatedAt']) if 'generatedAt' in result else None
+            same_report = value['schema'] == 'imap.daily-blindspot/v1' and path.stem == result.get('reportSha256')
+            if not same_report and (primary is None or generated < primary or
+                                    (generated == primary and result['adoptionRetryFailed'] is False)):
+                result.update(status='LEDGER_ADOPTION_RETRY_UNCONFIRMED', adoptionRetryFailed=None,
+                              reportStatus='ledger_failed', evidenceSchema=value['schema'], reportPath=str(path),
+                              reportSha256=path.stem, asOfDate=value['asOfDate'], generatedAt=value['generatedAt'],
+                              issues=[{'code': 'ledger_failed'}],
+                              notProven=['The first scheduled ledger invocation recorded an overall failure.'])
         if result.get('adoptionRetryFailed') is False and (result.get('reportStatus') == 'ledger_failed'
                 or any(issue.get('code') == 'ledger_failed' for issue in result.get('issues', []))):
             result.update(status='LEDGER_ADOPTION_RETRY_UNCONFIRMED', adoptionRetryFailed=None)
@@ -96,11 +143,23 @@ if 'readback' in globals():
 
 
 def main(options, _deadline):
-    sys.argv = ['ops28-native', options['action']]
+    action = options['action']
+    sys.argv = ['ops28-native', action]
     for key in ('restore_point', 'phase'):
         if options.get(key):
             sys.argv += ['--' + key.replace('_', '-'), options[key]]
-    if options['action'] == 'inspect':
+    if action in {'readback', 'ledger-readback'}:
+        try:
+            identity()
+            if not readback_services_idle(units(), action):
+                emit({'status': 'WAIT_WINDOW', 'reasonCode': 'readback_service_busy',
+                      'mutationStarted': False, 'runtimeChanged': False})
+                return 75
+        except Exception as error:
+            emit({'status': 'READBACK_INCOMPLETE', 'reasonCode': str(error) if isinstance(error, RuntimeError)
+                  else type(error).__name__, 'mutationStarted': False, 'runtimeChanged': False})
+            return 2
+    if action == 'inspect':
         try:
             policy = facts(POLICY, content=True)
             require(all(policy.get(key) == value for key, value in {

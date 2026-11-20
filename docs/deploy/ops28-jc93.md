@@ -32,8 +32,12 @@
 
 ## 自然排程與保全
 
-`readbackFull` 選部署後第一個平日的 18:30 場次。驗同一 attempt 的開始／結束、systemd journal、站台發行檔和正式市場摘要。該次發行清單也必須記有 JC-93 兩支市場程式的正確指紋。驗收需要 1589 下市日 2026-11-18，2883 的上一季標籤沿用至 12/03，6781／2327 為 2026Q3。若場次 STOP，照錄 `reasonCode`、`code`、`subcase`、`message`，當場程式歸屬記為未知。`ledger-readback` 讀部署後第一份自然日報並核對 `adoptionRetryFailed`。如果只有整份日報失敗，重試結果記為未知並保留原報告指紋。
+`readbackFull` 選部署後第一個平日的 18:30 場次。驗同一 attempt 的開始／結束、systemd journal、站台發行檔和正式市場摘要。該次發行清單也必須記有 JC-93 兩支市場程式的正確指紋。驗收需要 1589 下市日 2026-11-18，2883 的上一季標籤沿用至 12/03，6781／2327 為 2026Q3。若場次 STOP，照錄 `reasonCode`、`code`、`subcase`、`message`，當場程式歸屬記為未知。
+
+自然讀回從排程結束後開始。若 publisher、watchdog 或帳本的關聯服務仍在執行，讀回會回 `WAIT_WINDOW`。`ledger-readback` 同時核對正常日報和 `runs/ledger-failures/` 裡的備援原件，按時間查部署後第一份證據。若該次只有整份日報失敗，重試結果記為未知並保留原件指紋。
 
 每次正式回應直接存開發機保全區 `ops28-receipts/`，包括失敗的原件。`commands-jc93.py publish-handoff` 封存 `ops28-handoff/`，內有 restore point、控制清單、原件與五個指向 jcv-ops 主線的固定命令。11:49 原始部署使用 `7b699cc…`，封存時以 `--deployment-control-manifest` 傳入該版清單，部署收據按當時的程式重核，讀回和主線命令按修正後清單驗證。合併並更新主線後可用裡面的核對命令重算來源指紋。
+
+由 v4 更新交接時使用 `--supersede-v4`。工具先核對舊交接的檔案與指紋，再保存在 `ops28-handoff-v4/`，原路徑切到新清單。
 
 專案檢查用 `python3 -B scripts/check.py`。sandbox 的 shared-context 鎖無法寫入，同一輪由 Assistant 代跑 `python3 /home/chenkuichen/.config/jcv-development/shared-context.py check`。11:01 外層回報 PASS，revision 139，state SHA256 `bf7e7fffc494317493b09fc732270e21fac74889465cb899cdafd282db0daaba`。每個正式 transport 收據也記錄當下的 check 結果。

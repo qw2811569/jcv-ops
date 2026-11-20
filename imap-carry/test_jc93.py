@@ -3,6 +3,7 @@ import datetime
 import json
 from pathlib import Path
 import runpy
+import tempfile
 from types import SimpleNamespace
 import unittest
 from zoneinfo import ZoneInfo
@@ -82,9 +83,12 @@ class JC93Tests(unittest.TestCase):
 
     def test_overall_ledger_failure_leaves_retry_unknown(self):
         _, _, _, native = self.load('ledger-readback')
+        native['units'] = lambda: {}
+        native['first_ledger_fallback'] = lambda activated_at: None
         def report(failed):
             return {'status': 'LEDGER_DAILY_RECORDED', 'reportStatus': 'ledger_failed',
-                    'adoptionRetryFailed': failed, 'issues': [{'code': 'ledger_failed'}], 'reportSha256': 'original'}
+                    'adoptionRetryFailed': failed, 'issues': [{'code': 'ledger_failed'}], 'reportSha256': 'original',
+                    'activatedAt': '2026-11-20T11:49:39+08:00'}
         native['_shared_ledger_readback'] = lambda point: report(False)
         result = native['ledger_readback'](None)
         self.assertEqual(result['status'], 'LEDGER_ADOPTION_RETRY_UNCONFIRMED')
@@ -92,6 +96,57 @@ class JC93Tests(unittest.TestCase):
         self.assertEqual(result['reportSha256'], 'original')
         native['_shared_ledger_readback'] = lambda point: report(True)
         self.assertTrue(native['ledger_readback'](None)['adoptionRetryFailed'])
+
+    def test_earliest_fallback_is_preserved_even_with_a_later_success(self):
+        _, _, _, native = self.load('ledger-readback')
+        native['units'] = lambda: {}
+        activation = '2026-11-20T11:49:39+08:00'
+        fallback = {'schema': 'imap.ledger-failure/v1', 'code': 'ledger_failed', 'asOfDate': '2026-11-20',
+                    'generatedAt': '2026-11-20T15:10:54+08:00'}
+        primary = {'status': 'WAIT_NATURAL_LEDGER', 'activatedAt': activation}
+        native['_shared_ledger_readback'] = lambda point: dict(primary)
+        with tempfile.TemporaryDirectory(prefix='ops28-ledger-') as temporary:
+            native['DATA'] = Path(temporary).resolve()
+            directory = native['DATA'] / 'runs/ledger-failures'
+            directory.mkdir(parents=True)
+            def save(value):
+                raw = json.dumps(value).encode()
+                path = directory / (native['sha'](raw) + '.json')
+                path.write_bytes(raw)
+                return path
+            marker = save(fallback)
+            self.assertEqual(native['ledger_readback'](None)['reportSha256'], marker.stem)
+            full = {**fallback, 'schema': 'imap.daily-blindspot/v1', 'reportStatus': 'ledger_failed'}
+            report = save(full)
+            primary.update(status='LEDGER_DAILY_RECORDED', generatedAt='2026-11-20T18:31:00+08:00', adoptionRetryFailed=False)
+            result = native['ledger_readback'](None)
+            self.assertEqual(result['status'], 'LEDGER_ADOPTION_RETRY_UNCONFIRMED')
+            self.assertEqual(result['evidenceSchema'], 'imap.daily-blindspot/v1')
+            self.assertEqual(result['reportSha256'], report.stem)
+            self.assertIsNone(result['adoptionRetryFailed'])
+            primary.update(generatedAt=full['generatedAt'], reportSha256=report.stem, reportStatus='ledger_failed',
+                           reportPath='primary-copy')
+            self.assertEqual(native['ledger_readback'](None)['reportPath'], 'primary-copy')
+            report.write_bytes(b'corrupt fallback')
+            with self.assertRaisesRegex(RuntimeError, 'ledger_fallback_file_sha'):
+                native['ledger_readback'](None)
+
+    def test_busy_publisher_waits_without_running_reader(self):
+        _, _, _, native = self.load('readback')
+        native['identity'] = lambda: None
+        inactive = {'ActiveState': 'inactive', 'MainPID': '0', 'ControlPID': '0'}
+        busy = {**inactive, 'ActiveState': 'active', 'MainPID': '42'}
+        native['units'] = lambda: {'jcv-imap.service': busy, 'jcv-imap-watchdog.service': inactive}
+        result = []
+        native['emit'] = result.append
+        native['jc84_cli'] = lambda: self.fail('busy publisher reached native readback')
+        original = native['sys'].argv
+        try:
+            self.assertEqual(native['main']({'action': 'readback'}, None), 75)
+        finally:
+            native['sys'].argv = original
+        self.assertEqual(result[0]['reasonCode'], 'readback_service_busy')
+        self.assertIs(result[0]['mutationStarted'], False)
 
     def test_prepare_lists_only_normal_continuation(self):
         m = runpy.run_path(str(HERE / 'commands-jc93.py'))

@@ -2,9 +2,12 @@
 import argparse
 import importlib.util
 import json
+import os
 from pathlib import Path
 import re
 import shlex
+import stat
+import tempfile
 
 HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location('ops28_transport', HERE / 'outer-operate-ops28.py')
@@ -19,6 +22,7 @@ CONTINUATION = ['stage', 'activate', 'verify', 'rollback-check']
 HANDOFF_ACTIONS = ['readback', 'readbackFull', 'ledger-readback', 'rollback-check', 'rollback']
 DEPLOYED_COMMIT = '2cb25801067fb019b2e67cfda2441a4a2c8e19b5'
 DEPLOYED_PIN = '7b699cc492595cf01859dd60d6d2926b6ebe7c8c8eabe829f0a88758a47abd88'
+V4_PIN = '1646ad8e6a0e3202600e2f4001b703962484b387afde6341b3053aa2fa0f9eac'
 
 
 def seal(output):
@@ -58,7 +62,22 @@ def native_receipts(entries, source, pin, deployment_source, deployment_pin):
     return receipts, dirs
 
 
-def publish(manifest, pin, receipts, dirs, deployment_manifest, deployment_source, deployment_pin):
+def v4_archive(point):
+    archive = HANDOFF.with_name('ops28-handoff-v4')
+    t.require(not os.path.lexists(archive) and HANDOFF.resolve(strict=True) == HANDOFF, 'handoff_archive_path')
+    old = json.loads((HANDOFF / 'handoff-manifest.json').read_bytes())
+    paths = list(HANDOFF.rglob('*'))
+    t.require(all(not path.is_symlink() and stat.S_IMODE(path.stat().st_mode) == (0o500 if path.is_dir() else 0o400)
+                  for path in [HANDOFF, *paths]), 'handoff_v4_modes')
+    files = {path.relative_to(HANDOFF).as_posix(): path for path in paths if path.is_file()}
+    t.require(old['point'] == point and set(files) == set(old['files']) | {'handoff-manifest.json'}
+              and t.sha(files['control-manifest.json'].read_bytes()) == V4_PIN
+              and all(t.sha(files[name].read_bytes()) == digest for name, digest in old['files'].items()),
+              'handoff_v4_drift')
+    return archive
+
+
+def publish(manifest, pin, receipts, dirs, deployment_manifest, deployment_source, deployment_pin, *, supersede_v4=False):
     t.require(set(ACTIONS) <= receipts.keys(), 'handoff_deployment_receipts_required')
     backup = receipts['backup'][1]
     point = backup['point']
@@ -109,17 +128,32 @@ def publish(manifest, pin, receipts, dirs, deployment_manifest, deployment_sourc
                               '\n```\n\n用 `sh` 執行固定命令。`rollback` 需要外層依核准執行，會回 JC-84 並保留政策。\n'
                               '自然完整版與日報依原始收據判讀。後續讀回原件另存同一保全區的 `ops28-receipts/`。\n').encode()
     t.require(t.sha(artifacts['control-manifest.json']) == pin, 'handoff_control_drift')
-    HANDOFF.mkdir(mode=0o700)
+    archive = v4_archive(point) if supersede_v4 else None
+    if archive is None:
+        destination = HANDOFF
+        destination.mkdir(mode=0o700)
+    else:
+        t.require(pin != V4_PIN, 'handoff_new_pin_required')
+        destination = Path(tempfile.mkdtemp(prefix='.ops28-handoff-next-', dir=HANDOFF.parent))
     for name, data in artifacts.items():
-        path = HANDOFF / name
+        path = destination / name
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         t.write(path, data)
-    t.record(HANDOFF / 'handoff-manifest.json', {'point': point, 'files': {n: t.sha(v) for n, v in artifacts.items()}})
-    for path in sorted(HANDOFF.rglob('*'), key=lambda item: len(item.parts), reverse=True):
+    t.record(destination / 'handoff-manifest.json', {'point': point, 'files': {n: t.sha(v) for n, v in artifacts.items()}})
+    for path in sorted(destination.rglob('*'), key=lambda item: len(item.parts), reverse=True):
         path.chmod(0o500 if path.is_dir() else 0o400)
-    HANDOFF.chmod(0o500)
+    destination.chmod(0o500)
+    if archive is not None:
+        v4_archive(point)
+        HANDOFF.rename(archive)
+        try:
+            destination.rename(HANDOFF)
+        except OSError:
+            if not os.path.lexists(HANDOFF):
+                archive.rename(HANDOFF)
+            raise
     print(json.dumps({'status': 'PERSISTENT_HANDOFF_SAVED_READ_ONLY', 'path': str(HANDOFF), 'point': point,
-                      'files': len(artifacts) + 1}))
+                      'files': len(artifacts) + 1, 'archivedHandoff': str(archive) if archive else None}))
 
 
 def main():
@@ -129,8 +163,11 @@ def main():
     parser.add_argument('--expected-control-sha')
     parser.add_argument('--deployment-control-manifest', type=Path,
                         help='The pinned control manifest used by the original six production actions')
+    parser.add_argument('--supersede-v4', action='store_true', help='Preserve the verified v4 handoff and publish its successor')
     parser.add_argument('--receipt', action='append', default=[])
     args = parser.parse_args()
+    if args.supersede_v4 and args.action != 'publish-handoff':
+        parser.error('--supersede-v4 requires publish-handoff')
     if args.action == 'seal':
         return seal(args.control_manifest)
     pin = args.expected_control_sha
@@ -145,7 +182,8 @@ def main():
         deployment_pin = DEPLOYED_PIN
     receipts, dirs = native_receipts(args.receipt, source, pin, deployment_source, deployment_pin)
     if args.action == 'publish-handoff':
-        return publish(args.control_manifest, pin, receipts, dirs, original, deployment_source, deployment_pin)
+        return publish(args.control_manifest, pin, receipts, dirs, original, deployment_source, deployment_pin,
+                       supersede_v4=args.supersede_v4)
     point = receipts['backup'][1]['point']
     t.require(re.fullmatch(t.POINT, point), 'backup_identity')
     print(json.dumps({'status': 'COMMANDS_PREPARED_NOT_EXECUTED', 'point': point,
