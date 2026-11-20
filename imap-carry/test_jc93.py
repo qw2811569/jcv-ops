@@ -300,6 +300,24 @@ class SlotReadbackTests(unittest.TestCase):
         self.assertEqual((code, json.loads(raw)['reasonCode']), (2, 'slot_scheduled_starts_ambiguous'))
         self.assertEqual(self.queries, [])
 
+    def test_corrupt_start_needs_evidence_that_it_belongs_to_another_slot(self):
+        middle = self.attempt(2, '2026-11-20T12:00:00+00:00', '2026-11-20T12:08:00+00:00')
+        late = self.attempt(3, '2026-11-20T14:40:00+00:00', '2026-11-20T14:51:00+00:00')
+        (self.attempts / (late + '-start.json')).write_text('{"attemptId":')
+        native = self.reader(True)
+        code, raw = self.run_native(native, '20:00')
+        self.assertEqual((code, json.loads(raw)['status']), (0, 'NATURAL_ATTEMPT_STOP_RECORDED'))
+        self.assertEqual(json.loads(raw)['attempt']['attemptId'], middle)
+        self.assertEqual(len(self.queries), 1)
+
+        code, raw = self.run_native(native, '22:40')
+        self.assertEqual((code, json.loads(raw)['reasonCode']), (2, 'slot_start_unclassified'))
+        # Without a matching finish for the broken start, its slot cannot be proven.
+        (self.attempts / (late + '-finish.json')).unlink()
+        code, raw = self.run_native(native, '20:00')
+        self.assertEqual((code, json.loads(raw)['reasonCode']), (2, 'slot_start_unclassified'))
+        self.assertEqual(len(self.queries), 1)
+
     def test_invalid_slots_fail_at_cli_and_native_boundary(self):
         script = HERE / 'readback-slot-ops28.py'
         native = self.reader(True)
@@ -314,6 +332,22 @@ class SlotReadbackTests(unittest.TestCase):
                 code, raw = self.run_native(native, value)
                 self.assertEqual((code, json.loads(raw)['reasonCode']), (2, 'readback_slot_scope'))
         self.assertEqual(self.reads, [])
+
+    def test_fixed_slot_command_pins_verified_sources(self):
+        transport = runpy.run_path(str(HERE / 'commands-jc93.py'))['t']
+        slot = runpy.run_path(str(HERE / 'readback-slot-ops28.py'))
+        transport.SOURCES |= {slot['SLOT_SOURCE']}
+        manifest = HERE / 'ops32-readback-control.manifest'
+        wrapper = (HERE / 'readbackSlot.sh').read_text()
+        pin = transport.sha(manifest.read_bytes())
+        self.assertIn(f'--expected-control-sha {pin}', wrapper)
+        source = transport.sources(manifest, pin)
+        native = slot['slot_source'](transport, source)
+        ssh = {'__name__': 'test', '__file__': str(HERE.parent / transport.SSH)}
+        exec(compile(source[transport.SSH], '<test-ssh>', 'exec'), ssh)
+        options = {'action': 'readback', 'phase': 'full', 'slotLocal': '22:40',
+                   'restore_point': '/opt/jcv-imap/backups/ops28-20261120T114640+0800-58ad7a1f'}
+        ssh['ssh_command'](native, json.dumps(options).encode(), None)
 
 
 if __name__ == '__main__':

@@ -23,13 +23,34 @@ def slot_bounds(activated_at, slot):
     return lower, instant(f'{day}T{until}:00+08:00')
 
 
+def finish_places_start_outside(path, lower, upper):
+    aid = path.name.removesuffix('-start.json')
+    if not re.fullmatch('[a-f0-9-]{36}', aid):
+        return False
+    try:
+        finish = json.loads(read(path.with_name(aid + '-finish.json')))
+        started = instant(finish['startedAt'])
+        return (finish['schema'] == 'imap.attempt/v1' and finish['state'] == 'finished'
+                and finish['attemptId'] == finish['report']['attemptId'] == aid
+                and started <= instant(finish['finishedAt']) and not lower <= started < upper)
+    except (FileNotFoundError, AttributeError, KeyError, TypeError, ValueError):
+        return False
+
+
 def start_in_slot(activated_at, lower, upper):
+    lower = max(lower, activated_at)
     selected = None
     for path in sorted((DATA / 'runs/attempts').glob('*-start.json')):
         raw = read(path)
-        start = json.loads(raw)
-        started = instant(start['startedAt'])
-        if not max(lower, activated_at) <= started < upper or start.get('scheduled') is not True:
+        try:
+            start = json.loads(raw)
+            started = instant(start['startedAt'])
+        except (AttributeError, KeyError, TypeError, ValueError) as error:
+            # The producer writes the same attempt ID and start time into both files.
+            if finish_places_start_outside(path, lower, upper):
+                continue
+            raise RuntimeError('slot_start_unclassified') from error
+        if not lower <= started < upper or start.get('scheduled') is not True:
             continue
         require(re.fullmatch('[a-f0-9-]{36}-start[.]json', path.name)
                 and start['attemptId'] == path.name.removesuffix('-start.json')

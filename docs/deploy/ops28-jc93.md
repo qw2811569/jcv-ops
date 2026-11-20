@@ -51,9 +51,11 @@ sh /home/chenkuichen/.local/share/jcv-imap-candidates-20261116/ops28-handoff/rea
 
 `readbackSlot.sh` 也接受 `18:30`。三個場次以 OPS-28 啟用收據的台北日期起算，依序查 `[18:30, 20:00)`、`[20:00, 22:40)`、`[22:40, 翌日 00:00)`。收據的 `slotFrom` 及 `slotThroughExclusive` 用 UTC。不指定時段時，腳本直接跑原本的 `readbackFull.sh`。
 
+開始檔損壞時，工具會查同一筆結束檔的開始時間。能確認屬於別場才跳過。歸屬仍不明，末行會留 `slot_start_unclassified` 供外層查核。
+
 有同場且與 journal 內容相符的嘗試紀錄時，末行應有 `status=REMOTE_RESULT_RECORDED`、`slotLocal` 為指定場次、`mutationStarted=false`，以及 `nativeStatus=NATURAL_ATTEMPT_STOP_RECORDED`（該場 STOP）或 `NATURAL_ATTEMPT_RECORDED`（其他結果）。開啟末行 `directory` 指向的 `stdout.txt`，取 `attempt.attemptId`、`attempt.stopDetail` 和 `journalInvocation` 給 P4。原件和外層指紋留在持久 `ops28-receipts/`。`WAIT_WINDOW` 到安全窗再查。沒有同場嘗試或日誌對不上時，保留該次收據。指定場次的讀回用來確認自然執行結果，站台發行驗收仍走 `readbackFull.sh`。
 
-固定腳本釘住 `ops32-readback-control.manifest` 的 SHA256 `e284e3d5b8e3955ff841affcea3b42a0399d53f1770038562437063bba5b498a`。它沿用 OPS-28 清單的來源路徑與指紋，另納入 `readback-slot-ops28.py`。用原控制清單的 SHA 就能核對原部署、回退與預設讀回的封存檔。
+固定腳本釘住 `ops32-readback-control.manifest` 的 SHA256 `7ce56f6dc4dbd0f137d863e8e42ec507dc0784cf8191ae67670444576f272062`。它沿用 OPS-28 清單的來源路徑與指紋，另納入 `readback-slot-ops28.py`。用原控制清單的 SHA 就能核對原部署、回退與預設讀回的封存檔。
 
 自然讀回從排程結束後開始。若 publisher、watchdog 或帳本的關聯服務仍在執行，讀回會回 `WAIT_WINDOW`。`ledger-readback` 同時核對正常日報和 `runs/ledger-failures/` 裡的備援原件，按時間查部署後第一份證據。若該次只有整份日報失敗，重試結果記為未知並保留原件指紋。
 
