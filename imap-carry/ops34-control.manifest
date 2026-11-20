@@ -1,0 +1,66 @@
+{
+  "schema": "imap.ops34-control/v1",
+  "tarSha256": "a4e37f46602fff233f9ceae7db9175cb7179c275119b8eefeecf883b3b8acb4b",
+  "files": [
+    {
+      "path": "imap-carry/baseline.py",
+      "sha256": "0361e1e761b02669598ac95f2548a011217cea9a2dd9711fb3054ff2382dee47"
+    },
+    {
+      "path": "imap-carry/common.py",
+      "sha256": "9d79d852df9526a1ec7d5f90ae6832a76516184c974dc2643ccddf748e29f130"
+    },
+    {
+      "path": "imap-carry/control.py",
+      "sha256": "c920af719c9c01cb2b6c58988cd612c6c94962b2c5cc701ba06b6c2a54628a56"
+    },
+    {
+      "path": "imap-carry/jc84.py",
+      "sha256": "6f848cc95967fa13a62c1f4d3d711f6e893024d57abb2702c25d3699d4ca609f"
+    },
+    {
+      "path": "imap-carry/jc93.py",
+      "sha256": "62e7ccd51dae335e69ed7000b1ef4c8e08bcb9e384c60bd857aa6933ea16df7c"
+    },
+    {
+      "path": "imap-carry/jc96.py",
+      "sha256": "303bb32b197a284954dbe806fe00326715688136fd92131dd103c3f80599ebf2"
+    },
+    {
+      "path": "imap-carry/offline-jc96.py",
+      "sha256": "a6414baa155cc8a3377843e9d8ef2f37ded2620a6303bf2a5b08f67beaa8bb21"
+    },
+    {
+      "path": "imap-carry/outer-operate-ops28.py",
+      "sha256": "d9888cd6335f89e75ed18a57234a7f890546268ec9a99203b4ffc04995865e50"
+    },
+    {
+      "path": "imap-carry/outer-operate-ops34.py",
+      "sha256": "c59b9cdde544e14f4f09e8ce8ae9a7d695ebbaf3f3e4bb8fcd5a0ff0b9882e92"
+    },
+    {
+      "path": "imap-carry/package.py",
+      "sha256": "19cee4f02ff745c5de7c43e1f91e9201534867538b098108e91f33588d9de659"
+    },
+    {
+      "path": "imap-carry/preflight.py",
+      "sha256": "637069e6a13920606b3734c54f3414112abfdcbe6d1268670c5ab45208ac83a7"
+    },
+    {
+      "path": "imap-carry/readback-jc96.py",
+      "sha256": "65b9baf2ccabe549dc4b98a9a597c8cddcd17e50c4a70ebba1ddb4eaf915746c"
+    },
+    {
+      "path": "imap-carry/readback-slot-ops28.py",
+      "sha256": "3c03fab7f7a9652354d89a923a679ba2c32880f0b59373de51214645a8c46285"
+    },
+    {
+      "path": "imap-carry/readback.py",
+      "sha256": "3c02690566b8be5a0813b2461b4f6ae61897694fa2287e6eade80f41733302be"
+    },
+    {
+      "path": "imap-ledger/outer-probe-adoption-retry.py",
+      "sha256": "25df0437653ddb0e6e0726230b2cfc23d1baf78bfcc6f92f06bbc7e22a43057b"
+    }
+  ]
+}
