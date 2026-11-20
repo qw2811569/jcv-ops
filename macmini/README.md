@@ -58,7 +58,7 @@ P2 已封存，安裝包只下載表內五個專案。
 
 在同一個終端機貼 `herdr-app` 開 Herdr，再按 `Ctrl+Shift+L` 選 Shepherdr 版面。安裝包會走 Shepherdr 官方安裝器，裝好 `herdr-task`、`herdr-artifact`，以及把 Claude Code／Codex 的權限問題送到面板的問答卡設定。
 
-開機登入後，Mac 會自動啟動任務面板本身。Podcast、IMAP 和監控排程留在原處。這個背景服務的名稱是 `dev.shepherdr.service`。`check.sh` 會確認服務已載入和兩套問答卡都有安裝紀錄，並用安裝前的 LaunchAgent 檔名清單找出其他新項目。若你另外裝了會開機啟動的軟體，清單也會顯示它，請依檔名確認來源。
+開機登入後，Mac 會自動啟動任務面板的背景服務，Herdr 視窗由你手動打開。Podcast、IMAP 和監控排程留在原處。這個背景服務的名稱是 `dev.shepherdr.service`。`check.sh` 會確認服務已載入和兩套問答卡都有安裝紀錄，並用安裝前的 LaunchAgent 檔名清單找出其他新項目。若你另外裝了會開機啟動的軟體，清單也會顯示它，請依檔名確認來源。
 
 `gcloud` 另行安裝，缺少它時基本檢查仍可通過。Herdr 的實際派工、手機驗收及 task browser 要等你在 Mac 完成第一次小任務才算驗過。 [Shepherdr 3.1.44 安裝說明](https://github.com/eliasstravik/shepherdr/blob/v3.1.44/docs/install.md)
 
@@ -66,6 +66,8 @@ P2 已封存，安裝包只下載表內五個專案。
 
 - Shepherdr 自動安裝只適用新機。這套安裝包已完成的安裝可以重跑並跳過。若已有 Claude Code 設定、Codex 問答卡設定或同名背景服務檔，安裝會先停下來。請保留原檔，依畫面向 Assistant 確認後再補裝。
 - Shepherdr 固定使用 3.1.44，檢查會比對版本、官方服務程式指紋和問答卡安裝紀錄。已有其他版本或安裝中途留下檔案時，請依 `MISSING` 或 `WARN` 的提示核對。問答卡能否在登入後出現在面板，仍要在 Mac 試一次。
+- 「服務已載入」表示 macOS 已登記這個背景服務。服務是否有回應，要打開 Herdr 跑一次小任務才知道。檔案指紋只比對官方服務程式。若你手動改過背景服務檔內的 `PATH` 或其他設定，還要核對那份設定。
+- 若另外安裝並登入 Tailscale，Shepherdr 可能會把自己的網頁分享給該私人網路。要開啟手機驗收前，請先確認分享位置。
 
 ## 16 GB 怎麼開工
 

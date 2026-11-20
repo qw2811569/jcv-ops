@@ -53,6 +53,10 @@ else
 fi
 if shepherdr_loaded && shepherdr_managed_service; then
     pass "$shepherdr_service 已載入，服務檔指紋符合"
+    printf '%s\n' \
+        'WARN    請打開 Herdr 跑一個小任務，確認背景服務有回應。' \
+        'WARN    若曾手動修改服務檔，請另核對 PATH 和其他設定。' \
+        'WARN    若使用 Tailscale，請確認 Shepherdr 的網頁分享位置。'
 else
     missing "$shepherdr_service 尚未載入或服務檔未核對"
     if ! shepherdr_install_paths_clear; then
@@ -62,7 +66,7 @@ fi
 if shepherdr_hooks_recorded; then
     pass 'Claude Code 與 Codex 兩套問答卡都有安裝紀錄'
 else
-    missing 'Shepherdr 問答卡安裝紀錄未齊（請重跑 bootstrap.sh）'
+    missing 'Shepherdr 問答卡安裝紀錄未齊（請保留原檔並向 Assistant 回報）'
 fi
 if extra=$(extra_launchagents); then
     if [[ -z "$extra" ]]; then
