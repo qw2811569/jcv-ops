@@ -150,7 +150,7 @@ def saved_step(t, source, pin, action, point):
     require(directory.parent == RECEIPTS and directory.resolve(strict=True) == directory, 'receipt_directory')
     row, value = t['receipt'](directory, source, pin, action)
     require(row['restorePoint'] == point and row['stdoutSha256'] == marker['stdoutSha256'], 'receipt_reference')
-    return value
+    return row, value
 
 
 def restore_point_file():
@@ -182,51 +182,70 @@ def record_step_reference(t, action, row, directory):
     os.link(temporary, reference, follow_symlinks=False)
 
 
-def backup_reference(t, row, value, directory):
-    bind_backup(t, value, directory)
-    record_step_reference(t, 'backup', row, directory)
+def finalize_step(t, action, row, value, directory):
+    if action == 'backup':
+        bind_backup(t, value, directory)
+    record_step_reference(t, action, row, directory)
 
 
-def recover_backup(t, source, pin):
-    """Resume a proven local backup receipt, or block a second formal backup on uncertainty."""
-    if (RECEIPTS / 'backup.json').exists():
-        return None
+def recovered_output(action, row, value):
+    output = {**row, 'reusedStepReceipt': True}
+    if action == 'backup':
+        output.update(newRestorePoint=value['point'], reusedBackupReceipt=True)
+    return output
+
+
+def recover_step(t, source, pin, action, point):
+    """Reuse a confirmed response or stop if a previous dispatch is uncertain."""
+    saved = saved_step(t, source, pin, action, point)
+    if saved is not None:
+        row, value = saved
+        step_pins(action, value, native_profile(t, source), point)
+        if action == 'backup':
+            require(verified_restore_point(row, value) == value['point'], 'backup_reuse_identity')
+        return recovered_output(action, row, value)
+
     completed = []
-    for intent in sorted(RECEIPTS.glob('*/backup-intent.json')):
+    for intent in sorted(RECEIPTS.glob('*/' + action + '-intent.json')):
         directory = intent.parent
         require(directory.resolve(strict=True) == directory
-                and json.loads(intent.read_bytes())['controlManifestSha256'] == pin, 'backup_intent_identity')
+                and json.loads(intent.read_bytes()) == {'controlManifestSha256': pin, 'restorePoint': point},
+                'step_intent_identity')
         record = directory / 'transport.json'
-        require(record.is_file(), 'backup_dispatch_unconfirmed')
+        require(record.is_file(), 'step_dispatch_unconfirmed')
         row = json.loads(record.read_bytes())
-        if row.get('nativeStatus') == 'RESTORE_POINT_SAVED_RUNTIME_UNCHANGED':
-            verified, value = t['receipt'](directory, source, pin, 'backup')
-            step_pins('backup', value, native_profile(t, source), None)
+        if row.get('nativeStatus') in t['SUCCESS'][action]:
+            verified, value = t['receipt'](directory, source, pin, action)
+            require(verified['restorePoint'] == point, 'step_restore_point_drift')
+            step_pins(action, value, native_profile(t, source), point)
             completed.append((verified, value, directory))
         else:
-            require(row['action'] == 'backup' and row['mutationStarted'] is False and (
+            require(row['action'] == action and row['mutationStarted'] is False and (
                 row['status'] == 'STOP_NO_CHANGE' and row['sshDispatched'] is False or
                 row['status'] == 'REMOTE_RESULT_RECORDED' and row['nativeStatus'] in {'WAIT_WINDOW', 'STOP_NO_CHANGE'}
-            ), 'backup_dispatch_unconfirmed')
-    require(len(completed) <= 1, 'backup_receipts_ambiguous')
+            ), 'step_dispatch_unconfirmed')
+    require(len(completed) <= 1, 'step_receipts_ambiguous')
     if completed:
         row, value, directory = completed[0]
-        backup_reference(t, row, value, directory)
-        return {**row, 'newRestorePoint': value['point'], 'reusedBackupReceipt': True}
-    require(not os.path.lexists(restore_point_file()), 'backup_without_verified_receipt')
+        finalize_step(t, action, row, value, directory)
+        return recovered_output(action, row, value)
+    if action == 'backup':
+        require(not os.path.lexists(restore_point_file()), 'backup_without_verified_receipt')
     return None
 
 
-def point_for(t, source, pin):
-    recover_backup(t, source, pin)
-    point = saved_step(t, source, pin, 'backup', None)
-    require(point is not None, 'ops34_backup_required')
-    recorded = json.loads((RECEIPTS / 'backup.json').read_bytes())
+def verified_restore_point(row, value):
     saved = restore_point_file()
     require(not saved.is_symlink() and stat.S_IMODE(saved.stat().st_mode) == 0o400
-            and sha(saved.read_bytes()) == recorded['stdoutSha256'] and re.fullmatch(POINT, point['point']),
+            and sha(saved.read_bytes()) == row['stdoutSha256'] and re.fullmatch(POINT, value['point']),
             'ops34_restore_point_drift')
-    return point['point']
+    return value['point']
+
+
+def point_for(t, source, pin):
+    verified = saved_step(t, source, pin, 'backup', None)
+    require(verified is not None, 'ops34_backup_required')
+    return verified_restore_point(*verified)
 
 
 def dispatch(args, t, source, directory, row):
@@ -248,13 +267,17 @@ def dispatch(args, t, source, directory, row):
             previous = ORDER[index - 1]
             require(saved_step(t, source, pin, previous, None if previous in {'inspect', 'backup'} else point) is not None,
                     'required_preceding_step:' + previous)
-        require(saved_step(t, source, pin, action, point) is None, 'step_already_recorded')
+        recovered = recover_step(t, source, pin, action, point)
+        if recovered is not None:
+            row.update(recovered)
+            return 0
         if action == 'backup':
             local = json.loads((RECEIPTS / 'offline-jc96.json').read_bytes())
             require(local['status'] == 'OFFLINE_JC96_PASS_NOT_DEPLOYED' and local['controlManifestSha256'] == pin
                     and local['p4RejectedOrPinned'] == 27 and local['additionalExceptions'] == 0
                     and local['installedHelperRejections'] == 0, 'offline_receipt_required')
-            t['record'](directory / 'backup-intent.json', {'controlManifestSha256': pin})
+        t['record'](directory / (action + '-intent.json'),
+                    {'controlManifestSha256': pin, 'restorePoint': point})
     code = t['perform'](args, directory, row)
     if code == 0 and action in {*ORDER, 'rollback'}:
         value = json.loads((directory / 'stdout.txt').read_bytes())
@@ -358,24 +381,17 @@ def main():
         directory.mkdir(mode=0o700)
         row = {'action': args.action, 'directory': str(directory), 'sshDispatched': False, 'mutationStarted': False}
         try:
-            if not args.dry_run and args.action == 'backup':
-                recovered = recover_backup(t, source, args.expected_control_sha)
-                if recovered is not None:
-                    t['record'](directory / 'transport.json', recovered)
-                    print(json.dumps(recovered, ensure_ascii=False))
-                    return 0
             code = dispatch(args, t, source, directory, row)
         except Exception as error:
             row.update(status='REMOTE_RESULT_UNCERTAIN' if row['sshDispatched'] else 'STOP_NO_CHANGE',
                        reasonCode=str(error) if isinstance(error, RuntimeError) else type(error).__name__)
             code = 2
         t['record'](directory / 'transport.json', row)
-        if code == 0 and not args.dry_run and args.action in ORDER and not args.rollback_recovery:
+        if (code == 0 and not args.dry_run and args.action in ORDER
+                and not args.rollback_recovery and not row.get('reusedStepReceipt')):
             try:
-                if args.action == 'backup':
-                    backup_reference(t, row, json.loads((directory / 'stdout.txt').read_bytes()), directory)
-                else:
-                    record_step_reference(t, args.action, row, directory)
+                value = json.loads((directory / 'stdout.txt').read_bytes())
+                finalize_step(t, args.action, row, value, directory)
             except Exception as error:
                 row.update(status='HANDOFF_FINALIZATION_PENDING',
                            reasonCode=str(error) if isinstance(error, RuntimeError) else type(error).__name__)

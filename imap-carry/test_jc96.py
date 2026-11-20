@@ -110,7 +110,7 @@ class JC96Tests(unittest.TestCase):
             raw = json.dumps(value).encode()
             (directory / 'stdout.txt').write_bytes(raw)
             (receipts / 'backup.json').write_text(json.dumps({'stdoutSha256': OPS['sha'](raw)}))
-            with patch.dict(namespace, HANDOFF=handoff, RECEIPTS=receipts, saved_step=lambda *_: value):
+            with patch.dict(namespace, HANDOFF=handoff, RECEIPTS=receipts, saved_step=lambda *_: ({'stdoutSha256': OPS['sha'](raw)}, value)):
                 OPS['bind_backup'](self.transport, value, directory)
                 self.assertEqual(OPS['point_for'](self.transport, SOURCE, PIN), POINT)
                 bound = handoff / 'restore-point.json'
@@ -123,7 +123,7 @@ class JC96Tests(unittest.TestCase):
                     OPS['point_for'](self.transport, SOURCE, PIN)
 
     def test_backup_recovers_recorded_response_and_blocks_unknown_dispatch(self):
-        namespace = OPS['recover_backup'].__globals__
+        namespace = OPS['recover_step'].__globals__
         active = self.profile()
         native_status = 'RESTORE_POINT_SAVED_RUNTIME_UNCHANGED'
         value = {'point': POINT, 'schema': 'imap.ops34-backup/v1', 'baseline': active['OLD'],
@@ -137,10 +137,10 @@ class JC96Tests(unittest.TestCase):
             handoff.chmod(0o500)
             directory = receipts / 'timestamp'
             directory.mkdir(parents=True)
-            (directory / 'backup-intent.json').write_text(json.dumps({'controlManifestSha256': PIN}))
+            (directory / 'backup-intent.json').write_text(json.dumps({'controlManifestSha256': PIN, 'restorePoint': None}))
             with patch.dict(namespace, HANDOFF=handoff, RECEIPTS=receipts):
-                with self.assertRaisesRegex(RuntimeError, 'backup_dispatch_unconfirmed'):
-                    OPS['recover_backup'](self.transport, SOURCE, PIN)
+                with self.assertRaisesRegex(RuntimeError, 'step_dispatch_unconfirmed'):
+                    OPS['recover_step'](self.transport, SOURCE, PIN, 'backup', None)
                 raw = json.dumps(value).encode()
                 (directory / 'stdout.txt').write_bytes(raw)
                 (directory / 'stderr.txt').write_bytes(b'')
@@ -151,10 +151,54 @@ class JC96Tests(unittest.TestCase):
                        'mutationStarted': True, 'restorePoint': None}
                 (directory / 'transport.json').write_text(json.dumps(row))
                 OPS['bind_backup'](self.transport, value, directory)
-                recovered = OPS['recover_backup'](self.transport, SOURCE, PIN)
+                recovered = OPS['recover_step'](self.transport, SOURCE, PIN, 'backup', None)
                 self.assertTrue(recovered['reusedBackupReceipt'])
                 self.assertEqual(recovered['newRestorePoint'], POINT)
                 self.assertEqual(OPS['point_for'](self.transport, SOURCE, PIN), POINT)
+                replay = OPS['recover_step'](self.transport, SOURCE, PIN, 'backup', None)
+                self.assertTrue(replay['reusedBackupReceipt'])
+                self.assertEqual(replay['newRestorePoint'], POINT)
+
+    def test_stage_retries_local_reference_without_formal_dispatch(self):
+        namespace = OPS['dispatch'].__globals__
+        active = self.profile()
+        action = 'stage'
+        status = 'STAGED_PINNED_NOT_ACTIVATED'
+        helper = str(active['HELPER'])
+        value = {'status': status, 'candidate': active['NEW'], 'current': active['OLD'],
+                 'manifestSha256': active['MANIFEST'], 'deltaSha256': active['DELTA_SHA'],
+                 'bindings': active['BINDINGS'], 'rootGateAddedPaths': [], 'rootGateAddedPathSha256': {},
+                 'controls': {helper: active['BASELINE_CONTROLS'][helper]['sha256']}, 'mutationStarted': True}
+        with tempfile.TemporaryDirectory() as temporary, patch.dict(namespace, RECEIPTS=Path(temporary),
+                                                                   point_for=lambda *_: POINT):
+            receipts = Path(temporary)
+            prev, record, current = (receipts / name for name in ('backup', 'stage-before-interruption', 'retry'))
+            for directory in (prev, record, current):
+                directory.mkdir()
+            raw = json.dumps(value).encode()
+            (record / 'stdout.txt').write_bytes(raw)
+            (record / 'stderr.txt').write_bytes(b'')
+            row = {'directory': str(record), 'status': 'REMOTE_RESULT_RECORDED', 'nativeStatus': status,
+                   'stdoutSha256': OPS['sha'](raw), 'stderrSha256': OPS['sha'](b''), 'sshDispatched': True,
+                   'sourceSha256': OPS['sha'](self.transport['native_source'](SOURCE, action)),
+                   'controlManifestSha256': PIN, 'sshExitCode': 0, 'action': action, 'readbackPhase': None,
+                   'mutationStarted': True, 'restorePoint': POINT}
+            (record / 'transport.json').write_text(json.dumps(row))
+            (record / 'stage-intent.json').write_text(json.dumps({'controlManifestSha256': PIN, 'restorePoint': POINT}))
+            OPS['record_step_reference'](self.transport, 'backup', {'stdoutSha256': 'previous'}, prev)
+            receipt = self.transport['receipt']
+            self.transport['receipt'] = lambda directory, source, pin, op: (
+                ({'restorePoint': None, 'stdoutSha256': 'previous'}, {})
+                if op == 'backup' else receipt(directory, source, pin, op))
+            self.transport['perform'] = Mock(side_effect=AssertionError('must not dispatch formal stage twice'))
+            args = Namespace(action=action, expected_control_sha=PIN, readback_phase=None,
+                             restore_point=None, dry_run=False, rollback_recovery=False)
+            replay = {}
+            self.assertEqual(OPS['dispatch'](args, self.transport, SOURCE, current, replay), 0)
+            self.assertTrue(replay['reusedStepReceipt'])
+            self.assertEqual(replay['directory'], str(record))
+            self.assertIsNotNone(OPS['saved_step'](self.transport, SOURCE, PIN, action, POINT))
+            self.transport['perform'].assert_not_called()
 
     def test_filing_canary_accepts_only_verified_quarter_or_documented_carry(self):
         n = self.profile('readback')

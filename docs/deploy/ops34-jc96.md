@@ -36,7 +36,7 @@ sh /home/chenkuichen/.local/share/jcv-imap-candidates-20261116/ops34-handoff/ver
 
 `backup` 要有本輪 `inspect` 和離線驗證收據。`stage` 起使用備份工具實際生成且已驗證的同一個 restore point，輸入不必抄路徑。原始收據持久保存在 `/home/chenkuichen/.local/share/jcv-imap-candidates-20261116/ops34-receipts/`。唯讀交接預留 `restore-point.json` 的固定連結。正式 `backup` 回應確認後才封存原件，並用外層收據指紋核驗。
 
-若收到 `HANDOFF_FINALIZATION_PENDING`，保留原件後重跑同一條 `backup.sh`。工具可從已驗證的備份回應補完交接，末行另帶 `reusedBackupReceipt=true`。若回 `backup_dispatch_unconfirmed`，代表原始回應或完成收據不足以確認正式備份結果，先由 Assistant 查正式現況。這時工具會拒絕再建立備份。
+若收到 `HANDOFF_FINALIZATION_PENDING`，或失去終端回應，先保留原件，再重跑同一步的固定命令。工具會重驗已保存且成功的正式回應，補登該步再重印原收據。末行另帶 `reusedStepReceipt=true`，此時沒有再次送出正式命令。若回 `step_dispatch_unconfirmed`，先由 Assistant 查正式現況，因為原始回應或完成收據不足，工具會拒絕重送。
 
 ## 週一自然讀回
 
