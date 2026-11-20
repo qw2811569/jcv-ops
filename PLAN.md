@@ -99,6 +99,7 @@ files: [imap-monitor/**, docs/ops17-monitor.md, scripts/check.py]
 - [ ] recipe proof、手機桌面預覽與 Herdr ready {#imap-monitor-proof}
 
 ## OPS-23 decisions
+- OPS-32 接續 OPS-28 U3。U1 新增獨立封存的完整版場次讀回入口，沿用原 SSH、正式身分和服務閒置檢查。按原部署日期與台北時段讀取場內 attempt，以同內容的 journal 報告核對 invocation。不指定時走原讀回命令。U2 用固定 fixture 比對原輸出 bytes，驗三場邊界、無場次、錯誤時段與只讀結果，再跑專案檢查。U3 把固定命令與控制清單加入持久交接，保留歷史原件，由 Assistant 合併後在排程空檔代跑。撤回新入口即可回到既有命令。
 - OPS-28 R2 核過原部署、v4 交接及 R1 修正。補查帳本備援目錄，首份整體失敗仍保留原件及未知判定。唯讀讀回先核服務閒置，繼續使用本票的原寫入時段規定。原 v4 交接另存唯讀副本，新清單接上同一備份點。
 - OPS-28 R1 指出三項 major，已記錄於實際部署工具提交 `2cb2580`。補上自然場次的兩支市場程式指紋、整份帳本日報失敗時的重試未知結果、一般續作命令的四步界線。原始部署收據保留原清單與 source，後續唯讀及常備命令用修正後清單。正式機現役已是 JC-93，修讀回工具無須重裝。
 - 2026-11-20 OPS-28：依本人核准部署 JC-93 `1185d3fd…`，回退 JC-84 `c6095094…`。沿用 OPS-25 共用程式與正式操作順序，另封本票的入口和 control manifest，讓原交接的指紋仍可驗。U1 重算包、差集與接收清單，使用本輪正式 `inspect` 匯出的 helper 驗 27 個既有例外及變更 bytes 負件。U2 外層逐步 backup／stage／activate／verify／rollback-check，核 current、原政策、原 helper 與回退包。U3 唯讀檢查下一次自然 18:30、1589 下市證據與帳本，封存固定命令和原件。任何一步的收據不符即停，保留原件；正式機寫入時段、proof 和 review 依本票，操作卡在 `docs/deploy/ops28-jc93.md`。

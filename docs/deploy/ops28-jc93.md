@@ -34,6 +34,29 @@
 
 `readbackFull` 選部署後第一個平日的 18:30 場次。驗同一 attempt 的開始／結束、systemd journal、站台發行檔和正式市場摘要。該次發行清單也必須記有 JC-93 兩支市場程式的正確指紋。驗收需要 1589 下市日 2026-11-18，2883 的上一季標籤沿用至 12/03，6781／2327 為 2026Q3。若場次 STOP，照錄 `reasonCode`、`code`、`subcase`、`message`，當場程式歸屬記為未知。
 
+### OPS-32 指定完整版場次
+
+Assistant 先在開發機外層執行共用環境檢查。worker 的沙箱無法寫入檢查所需的鎖檔。
+
+```sh
+python3 /home/chenkuichen/.config/jcv-development/shared-context.py check
+```
+
+Herdr 合併且 `/home/chenkuichen/app/jcv-ops` 更新到該提交後，在該場次結束且服務閒置時執行。避開 watchdog 每小時 `:05`、`:35` 前後八分鐘，以及 publisher 的 `15:10`、`15:40`、`16:10`、`16:40`、`18:30`、`20:00`、`22:40`。以下時間皆為台北時間。
+
+```sh
+sh /home/chenkuichen/.local/share/jcv-imap-candidates-20261116/ops28-handoff/readbackSlot.sh 20:00
+sh /home/chenkuichen/.local/share/jcv-imap-candidates-20261116/ops28-handoff/readbackSlot.sh 22:40
+```
+
+`readbackSlot.sh` 也接受 `18:30`。三個場次以 OPS-28 啟用收據的台北日期起算，依序查 `[18:30, 20:00)`、`[20:00, 22:40)`、`[22:40, 翌日 00:00)`。收據的 `slotFrom` 及 `slotThroughExclusive` 用 UTC。不指定時段時，腳本直接跑原本的 `readbackFull.sh`。
+
+工具先從該時段的 journal 找嘗試編號，只開這些編號的開始與結束檔。兩份紀錄的編號、狀態、完整時刻及時區都要對得上，結束回報也要和 journal 相同，才會採用時間判定場次。缺檔、缺欄位、互相矛盾或找不到同場日誌時，會回 `READBACK_INCOMPLETE` 並保留原因。
+
+有同場且與 journal 內容相符的嘗試紀錄時，末行應有 `status=REMOTE_RESULT_RECORDED`、`slotLocal` 為指定場次、`mutationStarted=false`，以及 `nativeStatus=NATURAL_ATTEMPT_STOP_RECORDED`（該場 STOP）或 `NATURAL_ATTEMPT_RECORDED`（其他結果）。開啟末行 `directory` 指向的 `stdout.txt`，取 `attempt.attemptId`、`attempt.stopDetail` 和 `journalInvocation` 給 P4。原件和外層指紋留在持久 `ops28-receipts/`。`WAIT_WINDOW` 到安全窗再查。沒有同場嘗試或日誌對不上時，保留該次收據。指定場次的讀回用來確認自然執行結果，站台發行驗收仍走 `readbackFull.sh`。
+
+固定腳本釘住 `ops32-readback-control.manifest` 的 SHA256 `0e7039bc5bfbb7bb514cec5fdf73f316fe2239370372014b906a2efba4aaa0b7`。它沿用 OPS-28 清單的來源路徑與指紋，另納入 `readback-slot-ops28.py`。用原控制清單的 SHA 就能核對原部署、回退與預設讀回的封存檔。
+
 自然讀回從排程結束後開始。若 publisher、watchdog 或帳本的關聯服務仍在執行，讀回會回 `WAIT_WINDOW`。`ledger-readback` 同時核對正常日報和 `runs/ledger-failures/` 裡的備援原件，按時間查部署後第一份證據。若該次只有整份日報失敗，重試結果記為未知並保留原件指紋。
 
 每次正式回應直接存開發機保全區 `ops28-receipts/`，包括失敗的原件。`commands-jc93.py publish-handoff` 封存 `ops28-handoff/`，內有 restore point、控制清單、原件與五個指向 jcv-ops 主線的固定命令。11:49 原始部署使用 `7b699cc…`，封存時以 `--deployment-control-manifest` 傳入該版清單，部署收據按當時的程式重核，讀回和主線命令按修正後清單驗證。合併並更新主線後可用裡面的核對命令重算來源指紋。
