@@ -27,8 +27,12 @@ CLOSEOUT_SECONDS = 30
 ADMIN_CHANGES = {
     'repo.access', 'repo.archived', 'repo.unarchived', 'repo.destroy', 'repo.rename', 'repo.transfer',
     'repo.add_member', 'repo.remove_member', 'repo.update_member',
+    'team.add_repository', 'team.remove_repository', 'team.update_repository_permission',
+    'repo.add_deploy_key', 'repo.remove_deploy_key',
 }
-POLICY_CHANGES = ('repository_visibility_change.', 'members_can_delete_repos.')
+POLICY_CHANGES = ('repository_visibility_change.', 'members_can_delete_repos.',
+                  'org.update_default_repository_permission', 'org.add_member', 'org.update_member',
+                  'integration_installation.')
 
 
 class Refused(ValueError):
@@ -36,6 +40,10 @@ class Refused(ValueError):
 
 
 class ObservationUnavailable(Refused):
+    pass
+
+
+class UploadCutoff(Refused):
     pass
 
 
@@ -199,10 +207,10 @@ def verify_freeze_evidence(pack, approved):
         raise Refused('需單一出件者與不同身分的唯讀稽核者，主責須凍結到讀回完成')
 
 
-def endpoint_budget(deadline, now):
+def endpoint_budget(deadline, now, error=Refused):
     seconds = (deadline - now()).total_seconds()
     if seconds <= 0:
-        raise Refused('凍結窗口已到，停止在途上傳')
+        raise error('凍結窗口已到，停止在途上傳')
     return min(seconds, 10)
 
 
@@ -252,13 +260,64 @@ class GitHub:
                 if at >= after and ((matches and action in ADMIN_CHANGES) or action.startswith(POLICY_CHANGES)):
                     raise Refused('GitHub 稽核發現 repo 或組織政策曾變更，禁止續送')
 
+    def paged_rows(self, endpoint, budget, key=None):
+        pages = self.get(endpoint, paginate=True, audit=True, timeout=budget())
+        if not isinstance(pages, list) or not pages:
+            raise ObservationUnavailable('GitHub 權限索引沒有完整分頁')
+        rows = []
+        for page in pages:
+            if key and isinstance(page, dict):
+                page = page.get(key)
+            if not isinstance(page, list) or not all(isinstance(row, dict) for row in page):
+                raise ObservationUnavailable('GitHub 權限索引沒有完整分頁')
+            rows.extend(page)
+        return rows
+
+    def verify_writers(self, approved, budget):
+        repo = approved['githubRepo']
+        org_name = repo.split('/')[0]
+        uploader, owner = (approved['freeze'][key] for key in ('uploaderId', 'auditorId'))
+        admins = self.paged_rows(f'orgs/{org_name}/members?role=admin&per_page=100', budget)
+        if [row.get('id') for row in admins] != [owner]:
+            raise Refused('GitHub 組織管理員不只有核准鎖窗的主責')
+        collaborators = self.paged_rows(f'repos/{repo}/collaborators?affiliation=all&per_page=100', budget)
+        writers = set()
+        for row in collaborators:
+            permissions = row.get('permissions')
+            if not isinstance(permissions, dict) or not all(
+                type(permissions.get(key)) is bool for key in ('push', 'maintain', 'admin')
+            ) or not positive_id(row.get('id')):
+                raise ObservationUnavailable('GitHub 協作者沒有完整寫入權資料')
+            if permissions['push'] or permissions['maintain'] or permissions['admin']:
+                writers.add(row['id'])
+        if uploader not in writers or writers - {owner, uploader}:
+            raise Refused('GitHub 有非核准的直接寫入者或管理員')
+        teams = self.paged_rows(f'repos/{repo}/teams?per_page=100', budget)
+        if any(row.get('permission') not in {'pull', 'read', 'triage'} for row in teams):
+            raise Refused('GitHub 有能寫入或變更 repo 的團隊')
+        keys = self.paged_rows(f'repos/{repo}/keys?per_page=100', budget)
+        if any(row.get('read_only') is not True for row in keys):
+            raise Refused('GitHub 有能寫入 repo 的 deploy key')
+        installed = self.paged_rows(f'orgs/{org_name}/installations?per_page=100', budget, key='installations')
+        for row in installed:
+            permissions = row.get('permissions')
+            if not isinstance(permissions, dict) or any(
+                permissions.get(key) not in {None, 'read'} for key in ('contents', 'administration')
+            ):
+                raise Refused('GitHub 組織有可寫內容或管理 repo 的 App')
+        actions = self.get(f'repos/{repo}/actions/permissions', audit=True, timeout=budget())
+        if not isinstance(actions, dict) or actions.get('enabled') is not False:
+            raise Refused('GitHub Actions 必須已停用，避免平行寫入')
+
     def snapshot(self, approved, budget):
         repo = approved['githubRepo']
         org = self.get(f'orgs/{repo.split("/")[0]}', audit=True, timeout=budget())
         if (not isinstance(org, dict) or org.get('id') != approved['freeze']['orgId']
                 or org.get('members_can_change_repo_visibility') is not False
-                or org.get('members_can_delete_repositories') is not False):
+                or org.get('members_can_delete_repositories') is not False
+                or org.get('default_repository_permission') not in {'none', 'read'}):
             raise Refused('GitHub 組織的可見度與刪除／移轉權限尚未鎖定或已變')
+        self.verify_writers(approved, budget)
         self.verify_audit(approved, budget)
         release = self.get(f'repos/{repo}/releases/{approved["releaseId"]}', timeout=budget())
         if (
@@ -403,16 +462,24 @@ def watch_upload(github, approved, source, payload_fd, lock_fd, observe, upload_
             process.wait()
 
 
-def validate_resume(inflight, freeze, resume):
+def validate_resume(inflight, approved, resume, now):
     if resume is None:
         raise Refused('有未完成的上傳收據。先唯讀查兩端，再由主責提供續跑核准')
     checkpoint = json_object(read_bytes(inflight))
-    if (resume.get('inflightSha256') != fingerprint(inflight)['sha256']
+    inflight_pin = fingerprint(inflight)['sha256']
+    freeze = approved['freeze']
+    if (resume.get('inflightSha256') != inflight_pin
             or resume.get('freezeEvidenceSha256') != freeze['evidenceSha256']
             or resume.get('owner') != freeze['owner'] or resume.get('controlsStayedInForce') is not True
-            or freeze_time(resume['auditThrough']) < freeze_time(checkpoint['startedAt'])
             or not pin_matches(resume.get('auditEvidenceSha256'))):
         raise Refused('續跑核准與在途收據或稽核窗口不符')
+    readback = pinned_json(inflight.parent / 'resume-readback.json', resume['readbackSha256'])
+    verified = datetime.fromisoformat(readback['verifiedAt'])
+    audited = freeze_time(resume['auditThrough'])
+    if (readback.get('status') != 'READ_ONLY' or readback.get('unsettledUploadSha256') != inflight_pin
+            or any(readback.get(key) != approved[key] for key in ('githubId', 'releaseId', 'tag'))
+            or not freeze_time(checkpoint['startedAt']) < verified <= audited <= now() < freeze_time(freeze['end'])):
+        raise Refused('續跑稽核要涵蓋本次停止後的獨立讀回，且在同一凍結窗口')
     evidence = pinned_json(inflight.parent / 'resume-audit.json', resume['auditEvidenceSha256'])
     if (evidence.get('inflightSha256') != resume['inflightSha256']
             or evidence.get('owner') != freeze['owner'] or evidence.get('inFlightRequests') != 0
@@ -432,26 +499,29 @@ def deliver(pack, approved, manifest, github, destination_for=storage_destinatio
     end = freeze_time(freeze['end'])
     cutoff = end - timedelta(seconds=CLOSEOUT_SECONDS)
     closeout_budget = lambda: endpoint_budget(end, now)
-    upload_budget = lambda: endpoint_budget(cutoff, now)
+    upload_budget = lambda: endpoint_budget(cutoff, now, UploadCutoff)
     hold = pack / 'delivery.hold.json'
     inflight = pack / 'delivery.inflight.json'
     lock_path = pack / 'delivery.lock'
-    lock_context = (nullcontext() if verify_only else
-                    os.fdopen(os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)))
+    if verify_only:
+        lock_context = regular_file(lock_path) if os.path.lexists(lock_path) else nullcontext()
+    else:
+        lock_context = os.fdopen(os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600))
     with lock_context as lock:
         if lock is not None:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if os.path.lexists(hold):
+            mode = fcntl.LOCK_SH if verify_only else fcntl.LOCK_EX
+            fcntl.flock(lock, mode | fcntl.LOCK_NB)
+        if os.path.lexists(hold) and not verify_only:
             raise Refused('此批已有停止收據，交主責查核，禁止重傳')
 
-        def record_stop(error):
+        def record_stop(error, closeout=None):
             if verify_only:
                 return
             paused = isinstance(error, ObservationUnavailable)
             receipt = pack / f'delivery.pause-{uuid4().hex}.json' if paused else hold
             write_receipt(receipt, {'status': 'PAUSED' if paused else 'HOLD', 'reason': str(error),
                                      'time': now().isoformat(), 'repoId': approved['githubId'],
-                                     'releaseId': approved['releaseId']})
+                                     'releaseId': approved['releaseId'], 'closeout': closeout})
 
         def observe(budget):
             check_freeze(approved, now)
@@ -495,7 +565,7 @@ def deliver(pack, approved, manifest, github, destination_for=storage_destinatio
             observe(closeout_budget)
             return {'status': 'READ_ONLY', **seen}
         if os.path.lexists(inflight):
-            validate_resume(inflight, freeze, resume)
+            validate_resume(inflight, approved, resume, now)
             # 保留原在途收據。續跑前先完成兩端讀回和當次原生稽核。
             inflight.rename(pack / f'delivery.reconciled-{uuid4().hex}.json')
             sync_directory(pack)
@@ -521,14 +591,25 @@ def deliver(pack, approved, manifest, github, destination_for=storage_destinatio
                     observe(closeout_budget)
                     assets = github.assets(approved, timeout=closeout_budget())
                     exists = remote_present(assets, name, files[name])
+                    if not exists:
+                        raise ObservationUnavailable(f'{name} 已嘗試送件，尚未確認是否已送達')
                     inflight.unlink()
                     sync_directory(pack)
+                except UploadCutoff as error:
+                    # 已停止上傳，保留最後 30 秒給純讀回；不因讀回成功而解除 HOLD。
+                    try:
+                        closeout = {'status': 'READ_ONLY', **readback(preflight())}
+                        observe(closeout_budget)
+                    except (OSError, Refused, KeyError, TypeError) as unavailable:
+                        closeout = {'status': 'UNKNOWN', 'reason': str(unavailable)}
+                    record_stop(error, closeout)
+                    raise
                 except (Refused, KeyboardInterrupt) as error:
                     # 使用者中斷時收據沿用，仍須先查凍結視窗及已送達項。
                     if isinstance(error, Refused):
                         record_stop(error)
                     raise
-            if result or not exists:
+            if result:
                 raise Refused(f'{name} 上傳未正常完成。續跑先重查兩端，再補缺件')
         try:
             assets = github.assets(approved, timeout=closeout_budget())

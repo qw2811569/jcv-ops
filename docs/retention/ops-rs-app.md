@@ -152,13 +152,27 @@ sha256sum -- "$baseline/inventory.json" "$baseline/SHA256SUMS"
 (cd "$selection" && sha256sum --check --strict SHA256SUMS)
 ```
 
-在新的受限目錄重新產 `inventory.json` 和 `SHA256SUMS`。下方 `receipt` 要指向這份 11/27 封版清冊。保全名單有兩個 JSON，`A.approved.json` 與 `B.approved.json`。每份為 `{"files": {"相對於根目錄的普通檔案路徑": "64 位 SHA-256"}}`。本人核准選檔、內容 SHA 和目的地時，同時在獨立收據記下這兩份 JSON 的 SHA，分別填入 `A_APPROVAL_PIN`、`B_APPROVAL_PIN`。本人也核准一份獨立送件收據 `delivery.approved.json`，記 `githubRepo`（GitHub.com 的 owner/repo）、`githubId`（GitHub API 的數字 ID）、`tag`、`ageRecipient`、`storagePath`（加密副本的已掛載目的地真實路徑）與 `storageSource`（`findmnt` 讀到的儲存來源），並新增下述 `releaseId` 與 `freeze` 欄。把該收據的 SHA 另存為 `DELIVERY_APPROVAL_PIN`，封包操作人用來核對實際出件去向。若本人選的是其他型態的私密儲存，該出口需同樣以服務原生身分核對核准的目的地。大檔先產 SHA，再送本人核准。硬連結別名與 symlink 不當作第二份檔案，需還原的關係另列在受限清冊，由主責在新端重建。
+11/27 先由清冊主責從當天重核的原件 metadata 與同版證據準備 OPS-31 格式的 `DAY_INVENTORY`。APP、OPS 提薦保留的乙候選在這份輸入仍可維持 W。第三張卡先核准具名候選的路徑與當天 SHA，主責確認每項已去敏，寫成 `B.candidates.approved.json` 的 `files` 對照表（以原機根為基準的相對路徑對 SHA）。只有勾選的候選能進下一步，空核准表可用 `{"files":{}}`。如果當日大小、mtime、mode、歸屬或已有的原 SHA 漂移，先由主責另外審核新版本。
 
-GitHub 甲類目的地須是可做原生權限及稽核讀回的組織私有 repo。上傳身分需要內容寫入權，並由另一個有唯讀稽核權的身分取回證據。主責先在組織的 GitHub 設定限制成員變更 repo 可見度、刪除和移轉。可改權限的組織擁有者和 repo 管理員須在核准窗口停止變更及並行操作，Release／標籤與附件只開放這次指定送件者。若現有個人 repo 或組織拿不到這些原生設定與事件，就選卡片上的原處保留。
+```sh
+# OPS_TOOLS 指向當日獨立釘選的受審工具版。以下只產生封版收據。
+# receipt 是全新受限目錄，例如 retention-20261127。
+python3 -B "$OPS_TOOLS/retention/seal.py" --day-inventory "$DAY_INVENTORY" \
+  --day-inventory-pin "$DAY_INVENTORY_PIN" --selection "$selection/selection.jsonl" \
+  --selection-pin "$SELECTION_PIN" --approved-candidates "$APPROVED_B_CANDIDATES" \
+  --approved-candidates-pin "$APPROVED_B_CANDIDATES_PIN" --output "$receipt"
+(cd "$receipt" && sha256sum --check --strict SHA256SUMS)
+```
+
+每份 SHA 從核准紀錄獨立取用。其中 `SELECTION_PIN` 對應本票的 `selection.jsonl`，原件 SHA 仍由下方封包逐一驗實。先封版才把當日 `inventory.json` 和 `SHA256SUMS` 的 SHA 放入最後的乙類出件清單。
+
+下方 `receipt` 指向剛才核過的 11/27 封版。保全名單有兩個 JSON，`A.approved.json` 與 `B.approved.json`。每份為 `{"files": {"相對於根目錄的普通檔案路徑": "64 位 SHA-256"}}`。本人核准選檔、內容 SHA 和目的地時，同時在獨立收據記下這兩份 JSON 的 SHA，分別填入 `A_APPROVAL_PIN`、`B_APPROVAL_PIN`。本人也核准一份獨立送件收據 `delivery.approved.json`，記 `githubRepo`（GitHub.com 的 owner/repo）、`githubId`（GitHub API 的數字 ID）、`tag`、`ageRecipient`、`storagePath`（加密副本的已掛載目的地真實路徑）與 `storageSource`（`findmnt` 讀到的儲存來源），並新增下述 `releaseId` 與 `freeze` 欄。把該收據的 SHA 另存為 `DELIVERY_APPROVAL_PIN`，封包操作人用來核對實際出件去向。若本人選的是其他型態的私密儲存，該出口需同樣以服務原生身分核對核准的目的地。大檔先產 SHA，再送本人核准。硬連結別名與 symlink 不當作第二份檔案，需還原的關係另列在受限清冊，由主責在新端重建。
+
+GitHub 甲類目的地須是可做原生權限及稽核讀回的組織私有 repo。上傳帳號需要內容寫入權，唯讀稽核憑證由唯一的組織擁有者提供，兩者用不同 GitHub 身分。主責先在 GitHub 組織設定限制一般成員變更可見度、刪除和移轉，組織預設只能讀或沒有權限。出件帳號須為唯一的非管理寫入者，團隊、部署金鑰及 GitHub Apps 不能從旁寫入，Actions 須已停用。唯一能改這些設定的組織擁有者承諾在窗口停止變更、移轉、封存及並行寫入。工具以原生 GET 檢查組織管理員、協作者、團隊、金鑰、安裝的 Apps 和 Actions。若現有個人 repo 或組織拿不到這些原生設定與事件，就選卡片上的原處保留。
 
 `destination-freeze.json` 記 `githubRepo`、`githubId`、`releaseId`、`tag`、`owner`、`start`、`end`、`orgId`、`uploaderId`、`auditorId`，以及 `soleReleaseWriter`（填 `uploaderId`）與 `ownerFreezeThroughReadback: true`，表示主責維持凍結到所有在途請求及最後讀回結束。把該收據的 SHA 寫進 `delivery.approved.json` 的 `freeze.evidenceSha256`，同時填 `freeze.owner/start/end/orgId/uploaderId/auditorId`、`freeze.enforced: true`。時間用 UTC `YYYY-MM-DDTHH:MM:SSZ`。Release 由主責在另行核准的步驟備好，工具只補這個數字 ID 的附件。
 
-出件前先核兩個登入身分 ID。每個附件送前、送件期間及送後，用原生 GET 核組織政策、repo ID／私有／未封存、出件帳號的寫入及管理權、Release 狀態及稽核事件。稽核事件可捕捉兩次 repo 查詢之間發生後又改回的變更。由於管理員仍可能有權限，而事件何時送達由 GitHub 決定，窗口內必須維持主責的持續凍結。程式會在截止前 30 秒阻止新上傳和中止仍在跑的上傳，把其餘時間留給最後讀回。偵測異常可能已有部分 bytes 到達，先讓主責查明；保留停止收據，原批不重傳。 [GitHub 組織設定](https://docs.github.com/en/rest/orgs/orgs#get-an-organization) · [GitHub 組織稽核讀回](https://docs.github.com/en/enterprise-cloud@latest/rest/orgs/orgs#get-the-audit-log-for-an-organization)
+出件前先核兩個登入身分 ID。每個附件送前、送件期間及送後，用原生 GET 核組織政策、repo ID／私有／未封存、出件帳號的寫入及管理權、Release 狀態及稽核事件。稽核事件可捕捉兩次 repo 查詢之間發生後又改回的變更。由於管理員仍可能有權限，而事件何時送達由 GitHub 決定，窗口內必須維持主責的持續凍結。程式會在截止前 30 秒阻止新上傳並終止仍在跑的上傳。停止後用剩餘時間做唯讀收件查核，成功即在停止收據列已驗項，查不到則記錄結果未知。保留停止收據，原批禁止重傳。 [GitHub 組織設定](https://docs.github.com/en/rest/orgs/orgs#get-an-organization) · [GitHub 組織稽核讀回](https://docs.github.com/en/enterprise-cloud@latest/rest/orgs/orgs#get-the-audit-log-for-an-organization)
 
 首次封版要用受限、單一寫入者的暫存根。續跑直接用同一個 `pack`、已封版的密文、傳輸收據與核准指紋，不執行首次封包步驟。不在暫存路徑或輸出留任何解密身份、認證或金鑰。
 
@@ -176,7 +190,7 @@ pack="$(mktemp -d "$BACKUP_SCRATCH/ops31.XXXXXXXX")"
 # STATE_PIN 取當天外層 check，RENDERER_COMMIT 和 RENDERER_PIN 取同版 Git 原件與檔案 SHA。
 GIT_NO_LAZY_FETCH=1 git --no-replace-objects -C "$OPS_GIT_REPO" show \
   "${RENDERER_COMMIT}:shared-context/shared-context.py" > "$pack/shared-context.py"
-nice -n 10 ionice -c 3 python3 - "$pack" "$baseline" "$receipt" "$selection" "$STATE_PIN" \
+nice -n 10 ionice -c 3 python3 - "$pack" "$baseline" "$receipt" "$selection" "$OPS_TOOLS/retention" "$STATE_PIN" \
   "$A_APPROVAL_PIN" "$B_APPROVAL_PIN" "$RENDERER_PIN" <<'PYCODE'
 import hashlib
 import json
@@ -187,7 +201,9 @@ import stat
 import sys
 
 pack, baseline, receipt, selection = map(Path, sys.argv[1:5])
-state_pin, a_pin, b_pin, renderer_pin = sys.argv[5:]
+sys.path.insert(0, sys.argv[5])
+from seal import validate_approved_selection
+state_pin, a_pin, b_pin, renderer_pin = sys.argv[6:]
 if not all(p.is_absolute() for p in (baseline, receipt, selection)) or len({baseline, receipt, selection}) != 3:
     raise SystemExit('需要三個獨立的清冊目錄')
 catalogs = {str(root / name)[1:] for root in (baseline, receipt)
@@ -195,9 +211,6 @@ catalogs = {str(root / name)[1:] for root in (baseline, receipt)
 catalogs |= {str(selection / name)[1:] for name in
              ('selection.jsonl', 'sensitive-metadata.jsonl', 'summary.json', 'SHA256SUMS')}
 inventory = json.loads((receipt / 'inventory.json').read_bytes())
-rows = {r['path'][1:]: r for r in inventory['entries']}
-if len(rows) != len(inventory['entries']):
-    raise SystemExit('清冊路徑重複')
 
 def approved(cls, pin):
     raw = (pack / f'{cls}.approved.json').read_bytes()
@@ -206,19 +219,7 @@ def approved(cls, pin):
     return json.loads(raw)['files']
 
 a, b = approved('A', a_pin), approved('B', b_pin)
-if not a or not catalogs <= b.keys() or a.keys() & b.keys():
-    raise SystemExit('清單缺甲類、缺清冊或選檔索引，或甲乙路徑重複')
-for cls, files in (('A', a), ('B', b)):
-    for name, pin in files.items():
-        if any(p in ('', '.', '..') for p in name.split('/')) or not re.fullmatch('[a-f0-9]{64}', pin):
-            raise SystemExit('清單有越界路徑或無效 SHA')
-        if cls == 'B' and name in catalogs:
-            continue
-        row = rows.get(name)
-        if not row or row['category'] != cls or not row['unique_file']:
-            raise SystemExit('選檔和當日清冊類別不符')
-        if row['sha256'] != pin:
-            raise SystemExit('選檔 SHA 與當日封版清冊不符')
+validate_approved_selection(inventory, a, b, catalogs)
 
 def open_source(name):
     dirs = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -364,7 +365,7 @@ herdr-secret run GH_TOKEN,RETENTION_AUDIT_TOKEN -- python3 -B "$transfer" delive
   --delivery-pin "$DELIVERY_APPROVAL_PIN" --transport-pin "$TRANSPORT_PIN"
 ```
 
-若 GET 暫歇，先留 `delivery.pause-*.json`，待連線恢復和凍結主責確認，再把同一指令的 `deliver` 換為 `verify-delivery`。這會唯讀列出兩端已驗的檔及缺件。發現 `delivery.hold.json` 表示已有目的地、稽核異常或窗口超時，保留舊批交主責處理。若只有暫歇且 `unsettledUploadSha256` 為空，可在同一凍結窗口直接跑原送件指令。若該欄有 SHA，請主責先確認在途請求為零且凍結連續。把核對的終點與證據寫入 `resume-audit.json`，填 `inflightSha256`、`owner`、`inFlightRequests: 0`、`auditThrough`（UTC，涵蓋從停送到確認沒有在途請求）及 `controlsStayedInForce: true`。把同一資訊與 `auditEvidenceSha256`、`freezeEvidenceSha256` 放入獨立核准的 `resume.approved.json`。保留原在途收據，續跑的原命令另加 `--resume-pin` 及獨立保存的核准 SHA。工具仍會先核兩端、有無稽核變更，才補缺件。
+若 GET 暫歇，先留 `delivery.pause-*.json`，待連線恢復和凍結主責確認，再把同一指令的 `deliver` 換為 `verify-delivery`。這會唯讀列出兩端已驗的檔及缺件。發現 `delivery.hold.json` 表示已有目的地、稽核異常或窗口超時。只可用 `verify-delivery` 唯讀確認，保留舊批交主責處理。若只有暫歇且 `unsettledUploadSha256` 為空，可在同一凍結窗口直接跑原送件指令。若該欄有 SHA，請主責先確認在途請求為零且凍結連續。把停止之後執行 `verify-delivery` 的 stdout 保存為 `resume-readback.json`，主責則把核對的終點與證據寫入 `resume-audit.json`，填 `inflightSha256`、`owner`、`inFlightRequests: 0`、`auditThrough`（UTC，涵蓋從停送到確認沒有在途請求）及 `controlsStayedInForce: true`。把同一資訊與 `readbackSha256`、`auditEvidenceSha256`、`freezeEvidenceSha256` 放入獨立核准的 `resume.approved.json`。保留原在途收據，續跑的原命令另加 `--resume-pin` 及獨立保存的核准 SHA。工具仍會先核兩端、有無稽核變更，才補缺件。
 
 保存命令輸出的讀回 JSON，含 GitHub repo ID、Release ID、附件資產 ID、甲乙檔案的大小和 SHA。原件與暫存明文留在受限磁碟，期限依本人核准。發現內容漂移、必要原件缺件或權限未定時，停止該批並交主責。
 

@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 import classify
+import seal
 import transfer
 
 
@@ -66,7 +67,11 @@ class GitHubFixture(transfer.GitHub):
         self.advance = None
         self.audit_events = []
         self.org = {'id': 30, 'members_can_change_repo_visibility': False,
-                    'members_can_delete_repositories': False}
+                    'members_can_delete_repositories': False, 'default_repository_permission': 'none'}
+        self.teams, self.deploy_keys, self.installations = [], [], []
+        self.admins = [{'id': 50}]
+        self.collaborators = [{'id': 40, 'permissions': BASE_REPO['permissions']}]
+        self.actions = {'enabled': False}
         self.accept_failure = False
 
     def get(self, endpoint, paginate=False, audit=False, timeout=10):
@@ -79,6 +84,15 @@ class GitHubFixture(transfer.GitHub):
         if endpoint.startswith('orgs/owner/audit-log?'):
             assert audit and paginate
             return [self.audit_events]
+        for pattern, records in (('/members?', self.admins), ('/collaborators?', self.collaborators),
+                                 ('/teams?', self.teams), ('/keys?', self.deploy_keys)):
+            if pattern in endpoint:
+                assert audit and paginate
+                return [records]
+        if '/installations?' in endpoint:
+            return [{'installations': self.installations}]
+        if endpoint.endswith('/actions/permissions'):
+            return self.actions
         if endpoint.endswith('/assets?per_page=100'):
             assert paginate
             return [list(self.remote.values())]
@@ -237,6 +251,33 @@ class DeliveryTests(unittest.TestCase):
             self.deliver()
         self.assertEqual(self.github.uploads, [])
 
+    def test_other_native_writers_are_refused(self):
+        cases = (
+            ('org', {'id': 30, 'members_can_change_repo_visibility': False,
+                     'members_can_delete_repositories': False, 'default_repository_permission': 'write'}),
+            ('admins', [{'id': 50}, {'id': 99}]),
+            ('collaborators', [{'id': 40, 'permissions': BASE_REPO['permissions']},
+                               {'id': 99, 'permissions': BASE_REPO['permissions']}]),
+            ('teams', [{'permission': 'push'}]),
+            ('deploy_keys', [{'read_only': False}]),
+            ('installations', [{'permissions': {'contents': 'write'}}]),
+            ('actions', {'enabled': True}),
+        )
+        for key, value in cases:
+            with self.subTest(key=key):
+                self.github = GitHubFixture()
+                setattr(self.github, key, value)
+                with self.assertRaises(transfer.Refused):
+                    self.deliver()
+                self.assertEqual(self.github.uploads, [])
+                (self.pack / 'delivery.hold.json').unlink()
+        self.github = GitHubFixture()
+        self.github.audit_events = [{'action': 'team.add_repository', 'repo_id': 10,
+                                     '@timestamp': int(NOW.timestamp() * 1000)}]
+        with self.assertRaisesRegex(transfer.Refused, '稽核'):
+            self.deliver()
+        self.assertEqual(self.github.uploads, [])
+
     def test_visibility_change_and_revert_latches_hold_from_audit(self):
         get = self.github.get
         def after_first_post(endpoint, **kwargs):
@@ -264,6 +305,29 @@ class DeliveryTests(unittest.TestCase):
             self.deliver(now=lambda: seen[0])
         self.assertEqual(self.github.killed, ['A.tar'])
         self.assertLess(seen[0], end)
+        hold = json.loads((self.pack / 'delivery.hold.json').read_bytes())
+        self.assertEqual(hold['closeout']['status'], 'READ_ONLY')
+        self.assertEqual(set(hold['closeout']['ciphertextFiles']), set(transfer.B_FILES))
+        recovered = self.deliver(now=lambda: seen[0], verify_only=True)
+        self.assertEqual(recovered['status'], 'READ_ONLY')
+        with self.assertRaisesRegex(transfer.Refused, '禁止重傳'):
+            self.deliver(now=lambda: seen[0])
+
+    def test_cutoff_receipt_records_unknown_when_readback_unavailable(self):
+        cutoff = datetime(2026, 11, 27, 2, 59, 30, tzinfo=timezone.utc)
+        seen = [cutoff - timedelta(milliseconds=100)]
+        self.github.advance = lambda seconds: seen.__setitem__(0, seen[0] + timedelta(seconds=seconds))
+        get = self.github.get
+        def fail_closeout(endpoint, **kwargs):
+            if seen[0] >= cutoff:
+                raise transfer.ObservationUnavailable('GET timeout')
+            return get(endpoint, **kwargs)
+        with patch.object(self.github, 'get', fail_closeout):
+            with self.assertRaises(transfer.UploadCutoff):
+                self.deliver(now=lambda: seen[0])
+        hold = json.loads((self.pack / 'delivery.hold.json').read_bytes())
+        self.assertEqual(hold['closeout'], {'status': 'UNKNOWN', 'reason': 'GET timeout'})
+        self.assertEqual(self.github.killed, ['A.tar'])
 
     def test_preflight_get_outage_can_resume_and_inflight_outage_requires_audit(self):
         with patch.object(self.github, 'verify_identities', side_effect=transfer.ObservationUnavailable('GET timeout')):
@@ -281,21 +345,37 @@ class DeliveryTests(unittest.TestCase):
             with self.assertRaisesRegex(transfer.Refused, 'timeout'):
                 self.deliver()
         self.github.during = None
-        verify = self.deliver(verify_only=True)
+        verify = self.deliver(verify_only=True, now=lambda: NOW + timedelta(seconds=1))
         pin = verify['unsettledUploadSha256']
         self.assertTrue(pin)
         self.assertEqual(verify['status'], 'READ_ONLY')
         self.assertEqual(set(verify['ciphertextFiles']), set(transfer.B_FILES))
         with self.assertRaisesRegex(transfer.Refused, '續跑核准'):
             self.deliver()
+        readback_pin = transfer.write_receipt(self.pack / 'resume-readback.json', verify)
         evidence = {'inflightSha256': pin, 'owner': APPROVAL['freeze']['owner'], 'inFlightRequests': 0,
-                    'auditThrough': '2026-11-27T02:00:00Z', 'controlsStayedInForce': True}
+                    'auditThrough': '2026-11-27T02:00:02Z', 'controlsStayedInForce': True}
         evidence_pin = transfer.write_receipt(self.pack / 'resume-audit.json', evidence)
         resume = {**evidence, 'auditEvidenceSha256': evidence_pin,
+                  'readbackSha256': readback_pin,
                   'freezeEvidenceSha256': APPROVAL['freeze']['evidenceSha256']}
-        self.deliver(resume=resume)
+        after = lambda: NOW + timedelta(seconds=3)
+        for invalid_date in ('2026-11-27T02:00:00Z', '2026-11-28T02:00:00Z'):
+            with self.assertRaisesRegex(transfer.Refused, '獨立讀回'):
+                self.deliver(resume={**resume, 'auditThrough': invalid_date}, now=after)
+        self.deliver(resume=resume, now=after)
         self.assertEqual(self.github.uploads, ['A.tar', *transfer.A_FILES])
         self.assertTrue(list(self.pack.glob('delivery.reconciled-*.json')))
+
+    def test_failed_post_with_missing_asset_keeps_inflight_and_requires_resolution(self):
+        self.github.failure = 'A.tar'
+        with self.assertRaisesRegex(transfer.ObservationUnavailable, '尚未確認'):
+            self.deliver()
+        self.assertTrue((self.pack / 'delivery.inflight.json').is_file())
+        self.github.failure = None
+        with self.assertRaisesRegex(transfer.Refused, '續跑核准'):
+            self.deliver()
+        self.assertEqual(self.github.uploads, ['A.tar'])
 
 
 class RendererTests(unittest.TestCase):
@@ -343,6 +423,30 @@ class RendererTests(unittest.TestCase):
 
 
 class ClassificationTests(unittest.TestCase):
+    def test_approved_candidate_can_reach_pack_gate_without_promoting_other_rows(self):
+        source_hash = transfer.sha(b'synthetic original')
+        a = {'home/fixture/plain': 'a' * 64}
+        b = {'home/fixture/proposed': source_hash, 'receipts/inventory.json': 'b' * 64}
+        selected = {'files': {'home/fixture/proposed': source_hash}}
+        catalogs = {'receipts/inventory.json'}
+        base = {'kind': 'file', 'unique_file': True, 'group': 'app-tmp', 'size': 18,
+                'bytes': 18, 'mtime': '2026-11-15T12:00:00+08:00', 'mode': '0o600'}
+        candidate = {**base, 'path': '/home/fixture/proposed', 'category': 'W'}
+        sensitive = {**base, 'path': '/home/fixture/sensitive', 'category': 'S'}
+        inventory = {'entries': [{**base, 'path': '/home/fixture/plain', 'category': 'A', 'sha256': 'a' * 64},
+                                 candidate, sensitive]}
+        proposal = {**candidate, 'proposed': 'B', 'expectedSha256': source_hash}
+        with self.assertRaisesRegex(transfer.Refused, '類別'):
+            seal.validate_approved_selection(inventory, a, b, catalogs)
+        sealed = seal.promote(inventory, [proposal], selected)
+        seal.validate_approved_selection(sealed, a, b, catalogs)
+        self.assertEqual(sealed['entries'][2], sensitive)
+        for changes in ({'mtime': 'changed'}, {'proposed': 'C'}, {'expectedSha256': 'c' * 64}):
+            with self.assertRaises(transfer.Refused):
+                seal.promote(inventory, [{**proposal, **changes}], selected)
+        with self.assertRaises(transfer.Refused):
+            seal.promote(inventory, [proposal], {'files': {'home/fixture/sensitive': source_hash}})
+
     def test_manifest_mirror_requires_exact_pins_and_keeps_sensitive_metadata_only(self):
         home = '/home/fixture'
         prefix = f'{home}/{classify.ROLLBACK}/files{home}'
