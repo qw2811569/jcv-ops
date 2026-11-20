@@ -6,7 +6,6 @@ import io
 import json
 from pathlib import Path
 import runpy
-import subprocess
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -46,7 +45,9 @@ class JC96Tests(unittest.TestCase):
         n = self.profile()
         zone = ZoneInfo('Asia/Taipei')
         for day, time, action, allowed in [
-            ('21', '09:13', 'backup', False), ('21', '10:00', 'backup', False),
+            ('21', '06:44', 'backup', True), ('21', '07:14', 'backup', False),
+            ('21', '09:14', 'stage', False), ('21', '08:44', 'rollback', False),
+            ('21', '09:44', 'activate', True), ('21', '10:00', 'backup', False),
             ('21', '11:14', 'stage', True), ('22', '11:44', 'activate', True),
             ('22', '11:35', 'activate', False), ('23', '11:14', 'backup', False),
             ('23', '11:14', 'rollback', True), ('23', '11:35', 'rollback', False),
@@ -99,7 +100,9 @@ class JC96Tests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             parent = Path(temporary)
             handoff, receipts = parent / 'handoff', parent / 'receipts'
-            handoff.mkdir(mode=0o500)
+            handoff.mkdir(mode=0o700)
+            (handoff / 'restore-point.json').symlink_to(receipts / 'restore-point.json')
+            handoff.chmod(0o500)
             receipts.mkdir(mode=0o700)
             directory = receipts / 'backup-receipt'
             directory.mkdir()
@@ -118,6 +121,81 @@ class JC96Tests(unittest.TestCase):
                 bound.chmod(0o400)
                 with self.assertRaisesRegex(RuntimeError, 'ops34_restore_point_drift'):
                     OPS['point_for'](self.transport, SOURCE, PIN)
+
+    def test_backup_recovers_recorded_response_and_blocks_unknown_dispatch(self):
+        namespace = OPS['recover_backup'].__globals__
+        active = self.profile()
+        native_status = 'RESTORE_POINT_SAVED_RUNTIME_UNCHANGED'
+        value = {'point': POINT, 'schema': 'imap.ops34-backup/v1', 'baseline': active['OLD'],
+                 'candidate': active['NEW'], 'policyBefore': {'sha256': active['PRESERVED_POLICY_SHA']},
+                 'runtimeChanged': False, 'mutationStarted': True, 'status': native_status}
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            handoff, receipts = parent / 'handoff', parent / 'receipts'
+            handoff.mkdir(mode=0o700)
+            (handoff / 'restore-point.json').symlink_to(receipts / 'restore-point.json')
+            handoff.chmod(0o500)
+            directory = receipts / 'timestamp'
+            directory.mkdir(parents=True)
+            (directory / 'backup-intent.json').write_text(json.dumps({'controlManifestSha256': PIN}))
+            with patch.dict(namespace, HANDOFF=handoff, RECEIPTS=receipts):
+                with self.assertRaisesRegex(RuntimeError, 'backup_dispatch_unconfirmed'):
+                    OPS['recover_backup'](self.transport, SOURCE, PIN)
+                raw = json.dumps(value).encode()
+                (directory / 'stdout.txt').write_bytes(raw)
+                (directory / 'stderr.txt').write_bytes(b'')
+                row = {'directory': str(directory), 'status': 'REMOTE_RESULT_RECORDED', 'nativeStatus': native_status,
+                       'stdoutSha256': OPS['sha'](raw), 'stderrSha256': OPS['sha'](b''), 'sshDispatched': True,
+                       'sourceSha256': OPS['sha'](self.transport['native_source'](SOURCE, 'backup')),
+                       'controlManifestSha256': PIN, 'sshExitCode': 0, 'action': 'backup', 'readbackPhase': None,
+                       'mutationStarted': True, 'restorePoint': None}
+                (directory / 'transport.json').write_text(json.dumps(row))
+                OPS['bind_backup'](self.transport, value, directory)
+                recovered = OPS['recover_backup'](self.transport, SOURCE, PIN)
+                self.assertTrue(recovered['reusedBackupReceipt'])
+                self.assertEqual(recovered['newRestorePoint'], POINT)
+                self.assertEqual(OPS['point_for'](self.transport, SOURCE, PIN), POINT)
+
+    def test_filing_canary_accepts_only_verified_quarter_or_documented_carry(self):
+        n = self.profile('readback')
+        latest = {'period': '2026Q3', 'carryForward': None, 'filingStatus': None}
+        rows = [{**latest, 'code': code} for code in ('6781', '2327', '2883')]
+        n['filing_canaries'](rows, b'')
+        label = '財報：上季（新季尚未公布）'
+        rows[-1].update(period='2026Q2', carryForward=True, filingStatus={'label': label, 'carryUntil': '2026-12-03'})
+        n['filing_canaries'](rows, label.encode())
+        with self.assertRaisesRegex(RuntimeError, 'ops34_carry_label'):
+            n['filing_canaries'](rows, b'')
+        rows[-1]['period'] = '2026Q3'
+        with self.assertRaisesRegex(RuntimeError, 'ops34_stock_period_or_carry'):
+            n['filing_canaries'](rows, label.encode())
+
+    def test_prior_delisting_uses_hashed_full_market_and_matching_journal(self):
+        n = self.profile('readback')
+        aid, rid = '87654321-0000-0000-0000-123456789abc', '20261120-2240-12345678'
+        event = n['DELISTING_1589'][0]
+        market = {'tradeDate': '2026-11-20', 'universe': {'removed': [event]}, 'stocks': [{'code': '4562'}]}
+        report = {'status': 'LOCAL_PUBLISHED', 'scope': 'full', 'historicalReplay': False, 'releaseId': rid,
+                  'date': '2026-11-20', 'attemptId': aid, 'gates': ['G-PUB-01', 'G-DATA-03']}
+        start = {'historicalReplay': False}
+        finish = {'report': report, 'finishedAt': '2026-11-20T22:41:00+08:00'}
+        raw = json.dumps({'scope': 'full', 'releaseId': rid, 'market': market}).encode()
+        manifest = {'schema': 'imap.internal-release/v1', 'scope': 'full', 'releaseId': rid,
+                    'marketTradeDate': market['tradeDate'], 'inputs': {'marketSha256': 'market-digest'},
+                    'gates': ['G-DATA-03']}
+        n.update(scheduled_attempts=lambda _: [{'started': n['instant']('2026-11-20T22:40:00+08:00'),
+                                               'start': start, 'finish': finish}],
+                 read=lambda path: raw if path.name == 'inputs.json' else json.dumps(manifest).encode(),
+                 candidate_node=lambda *_: [OPS['sha'](raw), 'market-digest'],
+                 command=lambda *_args, **_kwargs: json.dumps({'_SYSTEMD_INVOCATION_ID': '0' * 32,
+                                                             'MESSAGE': json.dumps(report)}))
+        before = n['instant']('2026-11-23T18:30:00+08:00')
+        got = n['prior_removal'](before)
+        self.assertEqual(got['releaseId'], rid)
+        self.assertEqual(got['journalInvocation'], ['0' * 32])
+        n['candidate_node'] = lambda *_: [OPS['sha'](raw), 'other-market-digest']
+        with self.assertRaisesRegex(RuntimeError, 'ops34_prior_market_hash'):
+            n['prior_removal'](before)
 
     def test_rollback_check_can_inspect_partial_deployment_without_verify(self):
         namespace = OPS['dispatch'].__globals__

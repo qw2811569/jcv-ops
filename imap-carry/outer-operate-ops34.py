@@ -70,6 +70,13 @@ def transport(source):
     def native_source(verified, action):
         data = legacy_native(verified, action) + b'\n' + verified['imap-carry/jc96.py']
         if action == 'readback':
+            # This source remains pinned for OPS-28. Inject the JC-96 canary policy in its private payload.
+            start = b"    if PRESERVED_POLICY_SHA and scope == 'full':\n"
+            end = b"    require(os.readlink(SITE / 'current') == 'releases/' + rid and sha(read(path))"
+            require(data.count(start) == data.count(end) == 1, 'readback_filing_hook')
+            check_at = data.index(start)
+            data = (data[:check_at] + start + b"        filing_canaries(stocks, html)\n"
+                    + data[data.index(end, check_at):])
             data += (b'\n_jc93_main = main\n' + verified[SLOT] + b'\n' +
                      verified['imap-carry/readback-jc96.py'])
         return data
@@ -146,33 +153,76 @@ def saved_step(t, source, pin, action, point):
     return value
 
 
+def restore_point_file():
+    target = RECEIPTS / 'restore-point.json'
+    require(os.readlink(HANDOFF / 'restore-point.json') == str(target), 'handoff_restore_point_link')
+    return target
+
+
 def bind_backup(t, value, directory):
-    # Add the native receipt exactly once. A completed handoff and the receipt are read-only.
-    output = HANDOFF / 'restore-point.json'
+    # The handoff's link stays sealed. Publish a complete, read-only receipt at its target.
+    output = restore_point_file()
     raw = (directory / 'stdout.txt').read_bytes()
     require(json.loads(raw) == value, 'backup_stdout_changed')
-    if output.exists():
+    if os.path.lexists(output):
         require(not output.is_symlink() and output.read_bytes() == raw
                 and stat.S_IMODE(output.stat().st_mode) == 0o400, 'handoff_restore_point_drift')
         return
-    copy = directory / 'restore-point-copy.json'
-    if not copy.exists():
-        t['write'](copy, raw)
-        copy.chmod(0o400)
-    require(not copy.is_symlink() and copy.read_bytes() == raw, 'restore_point_copy_drift')
-    private_directory(HANDOFF, 0o500)
-    HANDOFF.chmod(0o700)
-    try:
-        os.link(copy, output, follow_symlinks=False)
-    finally:
-        HANDOFF.chmod(0o500)
+    copy = directory / ('restore-point-' + uuid.uuid4().hex[:12] + '.json')
+    t['write'](copy, raw)
+    copy.chmod(0o400)
+    os.link(copy, output, follow_symlinks=False)
+
+
+def record_step_reference(t, action, row, directory):
+    reference = RECEIPTS / (action + '.json')
+    temporary = directory / ('reference-' + uuid.uuid4().hex[:12] + '.json')
+    t['record'](temporary, {'directory': str(directory), 'stdoutSha256': row['stdoutSha256']})
+    temporary.chmod(0o400)
+    os.link(temporary, reference, follow_symlinks=False)
+
+
+def backup_reference(t, row, value, directory):
+    bind_backup(t, value, directory)
+    record_step_reference(t, 'backup', row, directory)
+
+
+def recover_backup(t, source, pin):
+    """Resume a proven local backup receipt, or block a second formal backup on uncertainty."""
+    if (RECEIPTS / 'backup.json').exists():
+        return None
+    completed = []
+    for intent in sorted(RECEIPTS.glob('*/backup-intent.json')):
+        directory = intent.parent
+        require(directory.resolve(strict=True) == directory
+                and json.loads(intent.read_bytes())['controlManifestSha256'] == pin, 'backup_intent_identity')
+        record = directory / 'transport.json'
+        require(record.is_file(), 'backup_dispatch_unconfirmed')
+        row = json.loads(record.read_bytes())
+        if row.get('nativeStatus') == 'RESTORE_POINT_SAVED_RUNTIME_UNCHANGED':
+            verified, value = t['receipt'](directory, source, pin, 'backup')
+            step_pins('backup', value, native_profile(t, source), None)
+            completed.append((verified, value, directory))
+        else:
+            require(row['action'] == 'backup' and row['mutationStarted'] is False and (
+                row['status'] == 'STOP_NO_CHANGE' and row['sshDispatched'] is False or
+                row['status'] == 'REMOTE_RESULT_RECORDED' and row['nativeStatus'] in {'WAIT_WINDOW', 'STOP_NO_CHANGE'}
+            ), 'backup_dispatch_unconfirmed')
+    require(len(completed) <= 1, 'backup_receipts_ambiguous')
+    if completed:
+        row, value, directory = completed[0]
+        backup_reference(t, row, value, directory)
+        return {**row, 'newRestorePoint': value['point'], 'reusedBackupReceipt': True}
+    require(not os.path.lexists(restore_point_file()), 'backup_without_verified_receipt')
+    return None
 
 
 def point_for(t, source, pin):
+    recover_backup(t, source, pin)
     point = saved_step(t, source, pin, 'backup', None)
     require(point is not None, 'ops34_backup_required')
     recorded = json.loads((RECEIPTS / 'backup.json').read_bytes())
-    saved = HANDOFF / 'restore-point.json'
+    saved = restore_point_file()
     require(not saved.is_symlink() and stat.S_IMODE(saved.stat().st_mode) == 0o400
             and sha(saved.read_bytes()) == recorded['stdoutSha256'] and re.fullmatch(POINT, point['point']),
             'ops34_restore_point_drift')
@@ -204,12 +254,12 @@ def dispatch(args, t, source, directory, row):
             require(local['status'] == 'OFFLINE_JC96_PASS_NOT_DEPLOYED' and local['controlManifestSha256'] == pin
                     and local['p4RejectedOrPinned'] == 27 and local['additionalExceptions'] == 0
                     and local['installedHelperRejections'] == 0, 'offline_receipt_required')
+            t['record'](directory / 'backup-intent.json', {'controlManifestSha256': pin})
     code = t['perform'](args, directory, row)
     if code == 0 and action in {*ORDER, 'rollback'}:
         value = json.loads((directory / 'stdout.txt').read_bytes())
         step_pins(action, value, native_profile(t, source), point)
         if action == 'backup':
-            bind_backup(t, value, directory)
             row['newRestorePoint'] = value['point']
     if action == 'readback' and row.get('status') == 'REMOTE_RESULT_RECORDED':
         value = json.loads((directory / 'stdout.txt').read_bytes())
@@ -251,12 +301,15 @@ def prepare_handoff(t, manifest, pin):
         '操作順序、預期末行、台北時間與停止條件見 jcv-ops 主線 docs/deploy/ops34-jc96.md。\n'
         'backup 通過後才新增唯讀 restore-point.json。原始操作收據存於相鄰 ops34-receipts/。\n'
     ).encode()
-    files['handoff-manifest.json'] = (json.dumps({'files': {name: sha(raw) for name, raw in files.items()}},
+    target = RECEIPTS / 'restore-point.json'
+    files['handoff-manifest.json'] = (json.dumps({'restorePointTarget': str(target),
+                                                 'files': {name: sha(raw) for name, raw in files.items()}},
                                                 indent=2) + '\n').encode()
     for name, raw in files.items():
         path = destination / name
         t['write'](path, raw)
         path.chmod(0o400)
+    (destination / 'restore-point.json').symlink_to(target)
     destination.chmod(0o500)
     require(not os.path.lexists(HANDOFF), 'handoff_destination_exists')
     destination.rename(HANDOFF)
@@ -305,6 +358,12 @@ def main():
         directory.mkdir(mode=0o700)
         row = {'action': args.action, 'directory': str(directory), 'sshDispatched': False, 'mutationStarted': False}
         try:
+            if not args.dry_run and args.action == 'backup':
+                recovered = recover_backup(t, source, args.expected_control_sha)
+                if recovered is not None:
+                    t['record'](directory / 'transport.json', recovered)
+                    print(json.dumps(recovered, ensure_ascii=False))
+                    return 0
             code = dispatch(args, t, source, directory, row)
         except Exception as error:
             row.update(status='REMOTE_RESULT_UNCERTAIN' if row['sshDispatched'] else 'STOP_NO_CHANGE',
@@ -312,8 +371,15 @@ def main():
             code = 2
         t['record'](directory / 'transport.json', row)
         if code == 0 and not args.dry_run and args.action in ORDER and not args.rollback_recovery:
-            t['record'](RECEIPTS / (args.action + '.json'),
-                        {'directory': str(directory), 'stdoutSha256': row['stdoutSha256']})
+            try:
+                if args.action == 'backup':
+                    backup_reference(t, row, json.loads((directory / 'stdout.txt').read_bytes()), directory)
+                else:
+                    record_step_reference(t, args.action, row, directory)
+            except Exception as error:
+                row.update(status='HANDOFF_FINALIZATION_PENDING',
+                           reasonCode=str(error) if isinstance(error, RuntimeError) else type(error).__name__)
+                code = 2
         print(json.dumps(row, ensure_ascii=False))
     return code
 

@@ -14,7 +14,7 @@ P4 交接在 jcv-courses 主線 `928d718` 的 `docs/specs/imap/2026-11-21-next-d
 
 ## Assistant 外層代跑
 
-全部時間為台北時間。可排在週六 11/21 11:14 起，例如有足夠空檔時走同一窗。也可排週日 11/22 11:14 起，由 Assistant 挑當下可用窗。避開週六 07:00–09:30 P3 JP-58 及當天 10:00 的 publisher。正式寫入只在每小時 `:14–:26` 或 `:44–:56` 開始，避開 watchdog 的 `:05`、`:35` 前後八分鐘，與自然 publisher 的 15:10、15:40、16:10、16:40、18:30、20:00、22:40。既有正式護欄另核 timer 間隔、服務是否閒置及鎖。來不及就留原件，等下一個已核准安全窗。超出週末請回報，由 Assistant 重核日期及時段。
+全部時間為台北時間。可排在週六 11/21 11:14 起，例如有足夠空檔時走同一窗。也可排週日 11/22 11:14 起，由 Assistant 挑當下可用窗。避開週六 07:00–09:30 P3 JP-58 及當天 10:00 的 publisher。正式寫入只在每小時 `:14–:26` 或 `:44–:56` 開始，避開 watchdog 的 `:05`、`:35` 前後八分鐘，與自然 publisher 的 15:10、15:40、16:10、16:40、18:30、20:00、22:40。正式端也會拒絕 JP-58 保留窗內的寫入，並沿用 timer 間隔、服務閒置及鎖的檢查。來不及就留原件，等下一個已核准安全窗。超出週末請回報，由 Assistant 重核日期及時段。
 
 先由 Assistant 在開發機外層代跑共用環境檢查，因 worker 沙箱無法建立鎖檔。檢查回 `status=PASS`，再確認主線來源和控制清單相符，末行為 `CONTROL_SOURCES_SHA_PASS`。
 
@@ -34,7 +34,9 @@ sh /home/chenkuichen/.local/share/jcv-imap-candidates-20261116/ops34-handoff/ver
 | verify | `sh /home/chenkuichen/.local/share/jcv-imap-candidates-20261116/ops34-handoff/verify.sh` | `DEPLOYMENT_VERIFIED_PUBLICATION_NOT_INFERRED`。現役 JC-96，政策、兩個綁定、回退計畫一致。 |
 | rollback-check | `sh /home/chenkuichen/.local/share/jcv-imap-candidates-20261116/ops34-handoff/rollback-check.sh` | `ROLLBACK_READY_NOT_EXECUTED`。`target`、`previousTarSha256` 都是 JC-93，`removePolicySha256=null`。 |
 
-`backup` 要有本輪 `inspect` 和離線驗證收據。`stage` 起使用備份工具實際生成且已驗證的同一個 restore point，輸入不必抄路徑。原始收據持久保存在 `/home/chenkuichen/.local/share/jcv-imap-candidates-20261116/ops34-receipts/`。唯讀交接的指紋清單記錄預備時的檔案。實際備份點另由 `backup` 的外層收據指紋核驗。
+`backup` 要有本輪 `inspect` 和離線驗證收據。`stage` 起使用備份工具實際生成且已驗證的同一個 restore point，輸入不必抄路徑。原始收據持久保存在 `/home/chenkuichen/.local/share/jcv-imap-candidates-20261116/ops34-receipts/`。唯讀交接預留 `restore-point.json` 的固定連結。正式 `backup` 回應確認後才封存原件，並用外層收據指紋核驗。
+
+若收到 `HANDOFF_FINALIZATION_PENDING`，保留原件後重跑同一條 `backup.sh`。工具可從已驗證的備份回應補完交接，末行另帶 `reusedBackupReceipt=true`。若回 `backup_dispatch_unconfirmed`，代表原始回應或完成收據不足以確認正式備份結果，先由 Assistant 查正式現況。這時工具會拒絕再建立備份。
 
 ## 週一自然讀回
 
@@ -50,7 +52,7 @@ sh /home/chenkuichen/.local/share/jcv-imap-candidates-20261116/ops34-handoff/led
 
 - 同場完整版驗收需要 `NATURAL_PUBLICATION_VERIFIED`、`fullAcceptance=true`、`candidateProgramConfirmed=true`。開啟收據 `directory` 裡的 `stdout.txt`，核對當天的 `releaseId`、S3 `G-CAL-01` 與 `s3SourceResponseBodyUnavailable=false`。當天是否真的出現下載逾時並重試，仍須有該次證據才能確認。
 - 有以前收計漲跌幅絕對值大於 10% 的官方除權息案例時，核同次 `G-DATA-05` 通過、`exRightsStatus=VERIFIED_IN_SLOT` 與 `exRightsCases` 的代碼、漲跌和官方原件指紋。若回 `NO_CASE_IN_SLOT`，如實保留正式案例尚未證明。
-- `universeRemoved1589` 應是 1589 在 2026-11-18 生效的 `delisting`。`stocks` 顯示 2883 仍缺本季時用上季並標到 12/03，6781、2327 都用 2026Q3。
+- 當場市場清單應排除 1589，`universeRemoved1589` 為 2026-11-18 生效的 `delisting`。`delisting1589Source` 可指當場或有原始回報、日誌及市場指紋可核的前序完整版。`stocks` 中 2883 仍缺本季時用上季並標到 12/03，已發布新季時應顯示 2026Q3。6781、2327 都用 2026Q3。
 - STOP 末行為 `NATURAL_ATTEMPT_STOP_RECORDED`。照錄 `attempt.reasonCode`、`attempt.stopDetail.code`、`subcase`、`message`、`affectedStockCodes` 和該次 `journalInvocation`。讀到 `NATURAL_ATTEMPT_RECORDED` 先核實收據的 `attempt.status` 和 `publicationReasonCode`。任何未核對或缺件照實記錄。
 - 帳本末行需 `LEDGER_DAILY_RECORDED`，原始收據 `adoptionRetryFailed=false`，附 `generatedAt`、`asOfDate` 和 `reportSha256`。這是啟用後首份日報的重試結果，週末日報可以先取到。若 `LEDGER_ADOPTION_RETRY_STILL_FAILED`，保留原 `issues`。整份失敗或僅有備援原件時回 `LEDGER_ADOPTION_RETRY_UNCONFIRMED`，不補填 false。
 

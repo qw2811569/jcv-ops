@@ -24,7 +24,7 @@
     },
     {
       "path": "imap-carry/jc96.py",
-      "sha256": "303bb32b197a284954dbe806fe00326715688136fd92131dd103c3f80599ebf2"
+      "sha256": "5e40bbe808c2ea5f8689351f0b8ba4417664b128bd355da48e4def8aaf4af9da"
     },
     {
       "path": "imap-carry/offline-jc96.py",
@@ -36,7 +36,7 @@
     },
     {
       "path": "imap-carry/outer-operate-ops34.py",
-      "sha256": "c59b9cdde544e14f4f09e8ce8ae9a7d695ebbaf3f3e4bb8fcd5a0ff0b9882e92"
+      "sha256": "55dc875d6572e084b59ed31fca0fc4659b437b2ee267eb7a146c7f62ddc9a0a5"
     },
     {
       "path": "imap-carry/package.py",
@@ -48,7 +48,7 @@
     },
     {
       "path": "imap-carry/readback-jc96.py",
-      "sha256": "65b9baf2ccabe549dc4b98a9a597c8cddcd17e50c4a70ebba1ddb4eaf915746c"
+      "sha256": "37e26b41790ef44248b0db6f62b15426312cb8ab3819aee46e1bc9359bb033db"
     },
     {
       "path": "imap-carry/readback-slot-ops28.py",

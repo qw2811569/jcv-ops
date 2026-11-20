@@ -17,3 +17,12 @@ MARKET_CODE.update({DOMAIN + 'pipeline/' + name + '.mjs': digest for name, diges
     'run-lock': '2c88d00c2940cba171ba47baf56b74472c8f9636ca55aae12c38ea3d1cfccea1',
     'stop-checks': '2bd38b1f1313962c45474d6cc99ac6bbfcbf60a451d55a90e5d2b88addb0be7d',
 }.items()})
+
+
+if 'window' in globals():
+    _ops28_window = window
+
+    def window(now, action):
+        if now.date().isoformat() == '2026-11-21' and '07:00' <= now.strftime('%H:%M') < '09:30':
+            raise WindowWait('jp58_reserved_window')
+        return _ops28_window(now, action)
