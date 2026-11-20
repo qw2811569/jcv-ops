@@ -1,11 +1,17 @@
 #!/bin/bash
 set -uo pipefail
 
+if [[ "$(uname -s)" != Darwin || "$(uname -m)" != arm64 ]]; then
+    printf 'MISSING macOS arm64（請在 Apple Silicon Mac 的原生終端機檢查）\n'
+    exit 1
+fi
+
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 # shellcheck source=macmini/settings.sh
 . "$here/settings.sh"
 # shellcheck source=macmini/git-layout.sh
 . "$here/git-layout.sh"
+clear_git_worktree_context
 # shellcheck source=macmini/shepherdr.sh
 . "$here/shepherdr.sh"
 failed=0
@@ -28,47 +34,42 @@ version() {
     fi
 }
 
-if [[ "$(uname -s)" = Darwin && "$(uname -m)" = arm64 ]]; then
-    pass 'macOS arm64'
-    if xcode-select -p >/dev/null 2>&1; then
-        if clt=$(/usr/sbin/pkgutil --pkg-info=com.apple.pkg.CLTools_Executables 2>/dev/null) &&
-            clt_version=$(printf '%s\n' "$clt" | awk '/^version:/ {print $2}') &&
-            [[ -n "$clt_version" ]]; then
-            pass "Xcode Command Line Tools · $clt_version"
-        else
-            version required Xcode xcodebuild -version
-        fi
+pass 'macOS arm64'
+if xcode-select -p >/dev/null 2>&1; then
+    if clt=$(/usr/sbin/pkgutil --pkg-info=com.apple.pkg.CLTools_Executables 2>/dev/null) &&
+        clt_version=$(printf '%s\n' "$clt" | awk '/^version:/ {print $2}') &&
+        [[ -n "$clt_version" ]]; then
+        pass "Xcode Command Line Tools · $clt_version"
     else
-        missing 'Xcode Command Line Tools'
-    fi
-    if memory=$(sysctl -n hw.memsize 2>/dev/null) && [[ "$memory" =~ ^[0-9]+$ ]]; then
-        pass "記憶體 · $(awk -v bytes="$memory" 'BEGIN {printf "%.1f GiB", bytes/1073741824}')"
-    else
-        missing '記憶體'
-    fi
-    if shepherdr_loaded; then
-        pass "$shepherdr_service 已載入"
-    else
-        missing "$shepherdr_service 尚未載入"
-    fi
-    if shepherdr_hooks_recorded; then
-        pass 'Claude Code 與 Codex 兩套問答卡都有安裝紀錄'
-    else
-        missing 'Shepherdr 問答卡安裝紀錄未齊（請重跑 bootstrap.sh）'
-    fi
-    if extra=$(extra_launchagents); then
-        if [[ -z "$extra" ]]; then
-            pass '和安裝前相比，只有 Shepherdr 可以是新增的 LaunchAgent'
-        else
-            missing '發現安裝前沒有的其他 LaunchAgent，請確認來源'
-            printf '%s\n' "$extra"
-        fi
-    else
-        missing '找不到安裝前的 LaunchAgents 清單，請先跑 bootstrap.sh'
+        version required Xcode xcodebuild -version
     fi
 else
-    missing 'macOS arm64'
-    missing 'Mac 記憶體（需要在 Mac 上跑）'
+    missing 'Xcode Command Line Tools'
+fi
+if memory=$(sysctl -n hw.memsize 2>/dev/null) && [[ "$memory" =~ ^[0-9]+$ ]]; then
+    pass "記憶體 · $(awk -v bytes="$memory" 'BEGIN {printf "%.1f GiB", bytes/1073741824}')"
+else
+    missing '記憶體'
+fi
+if shepherdr_loaded; then
+    pass "$shepherdr_service 已載入"
+else
+    missing "$shepherdr_service 尚未載入"
+fi
+if shepherdr_hooks_recorded; then
+    pass 'Claude Code 與 Codex 兩套問答卡都有安裝紀錄'
+else
+    missing 'Shepherdr 問答卡安裝紀錄未齊（請重跑 bootstrap.sh）'
+fi
+if extra=$(extra_launchagents); then
+    if [[ -z "$extra" ]]; then
+        pass '和安裝前相比，只有 Shepherdr 可以是新增的 LaunchAgent'
+    else
+        missing '發現安裝前沒有的其他 LaunchAgent，請確認來源'
+        printf '%s\n' "$extra"
+    fi
+else
+    missing '找不到安裝前的 LaunchAgents 清單，請先跑 bootstrap.sh'
 fi
 
 disk=$(df -Pk "$HOME" 2>/dev/null | awk 'NR == 2 && $4 ~ /^[0-9]+$/ {printf "%.1f GiB", $4/1048576}')

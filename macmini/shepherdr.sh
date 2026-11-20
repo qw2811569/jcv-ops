@@ -85,6 +85,7 @@ extra_launchagents() {
 shepherdr_private_paths_safe() {
     # Match the pinned installer's layout. Its own compatibility links are resumable.
     python3.12 - <<'PYTHON'
+import json
 import os
 from pathlib import Path
 import sys
@@ -98,19 +99,40 @@ def absolute_env(name):
 base = absolute_env("SHEPHERDR_HOME")
 data = base / "data" if base else (absolute_env("XDG_DATA_HOME") or home / ".local/share") / "shepherdr"
 state = base / "state" if base else (absolute_env("XDG_STATE_HOME") or home / ".local/state") / "shepherdr"
-destinations = {
-    "vault.json": data / "secrets/vault.json",
-    "secret-remote": data / "secrets/remote",
-    "secret-drop": state / "secret-drop",
-    "secret-served": state / "secret-served",
-    "browser": state / "browser",
-    "shepherdr": state / "service",
+private = {
+    "vault": ("vault.json", data / "secrets/vault.json"),
+    "secret-remote": ("secret-remote", data / "secrets/remote"),
+    "secret-drop": ("secret-drop", state / "secret-drop"),
+    "secret-served": ("secret-served", state / "secret-served"),
+    "browser": ("browser", state / "browser"),
+    "service": ("shepherdr", state / "service"),
 }
-for name, target in destinations.items():
-    old = home / ".herdr" / name
-    if os.path.lexists(old) and (
-        not old.is_symlink() or os.path.realpath(old) != os.path.realpath(target)
-    ):
+
+# A pending swap can copy a private backup even when the old path is absent.
+journal = state / "migrate.json"
+if os.path.lexists(journal):
+    if journal.is_symlink() or not journal.is_file():
+        sys.exit(1)
+    try:
+        with journal.open(encoding="utf-8") as stream:
+            record = json.load(stream)
+        backups = record.get("backups", {})
+        phases = record.get("kinds", {})
+        if not isinstance(backups, dict) or not isinstance(phases, dict):
+            sys.exit(1)
+    except (OSError, ValueError, AttributeError):
+        sys.exit(1)
+    if any(kind in backups or phases.get(kind) in ("copied", "renaming", "swapping")
+           for kind in private):
+        sys.exit(1)
+
+for name, target in private.values():
+    for old in (home / ".herdr" / name, home / ".herdr" / f"{name}.shep-link"):
+        if os.path.lexists(old) and (
+            not old.is_symlink() or os.path.realpath(old) != os.path.realpath(target)
+        ):
+            sys.exit(1)
+    if os.path.lexists(f"{target}.partial"):
         sys.exit(1)
 PYTHON
 }

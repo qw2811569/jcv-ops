@@ -11,6 +11,7 @@ here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 . "$here/settings.sh"
 # shellcheck source=macmini/git-layout.sh
 . "$here/git-layout.sh"
+clear_git_worktree_context
 
 if ! command -v git >/dev/null || ! command -v gh >/dev/null; then
     printf '找不到 Git 或 GitHub CLI，請先跑 bootstrap.sh。\n' >&2

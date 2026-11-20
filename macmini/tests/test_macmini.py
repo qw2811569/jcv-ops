@@ -62,6 +62,11 @@ class MacMini(unittest.TestCase):
                     self.assertEqual(result.returncode, 1)
                     self.assertIn("只能從 Mac", result.stderr)
                     self.assertFalse(Path(self.env["MARKER"]).exists())
+            check = self.run_script("check.sh")
+            self.assertEqual(check.returncode, 1)
+            self.assertIn("MISSING macOS arm64", check.stdout)
+            self.assertNotIn("GitHub", check.stdout)
+            self.assertFalse(Path(self.env["MARKER"]).exists())
 
     def test_dry_run_prints_install_commands_without_running_them(self):
         self.deny_install_calls()
@@ -226,9 +231,39 @@ git -C "$4" remote add origin "$3"
         (legacy / "shepherdr").symlink_to(target)
         guard = [BASH, "-ec", '. "$1/shepherdr.sh"; shepherdr_private_paths_safe',
                  "fixture", str(ROOT)]
+        journal = target.parent / "migrate.json"
+        journal.write_text(json.dumps({"kinds": {"browser": "new"}}))
         self.assertEqual(subprocess.run(guard, env=self.env).returncode, 0)
+
+        backup = legacy / "vault.json.pre-layout2"
+        backup.write_text("synthetic old backup")
+        journal.write_text(json.dumps({
+            "kinds": {"vault": "swapping"},
+            "backups": {"vault": str(backup)},
+        }))
+        self.assertFalse((legacy / "vault.json").exists())
+        self.assertEqual(subprocess.run(guard, env=self.env).returncode, 1)
+        self.assertEqual(backup.read_text(), "synthetic old backup")
+
+        journal.write_text(json.dumps({}))
         (legacy / "browser").mkdir()
         self.assertEqual(subprocess.run(guard, env=self.env).returncode, 1)
+
+    def test_repo_checks_ignore_ambient_git_worktree(self):
+        self.fake_github()
+        self.assertEqual(self.run_script("clone-repos.sh").returncode, 0)
+        project = self.home / "app" / "test"
+        other = self.root / "other"
+        project.rename(other)
+        project.mkdir()
+        self.env["GIT_DIR"] = str(other / ".git")
+        self.env["GIT_WORK_TREE"] = str(project)
+        check = self.run_script("check.sh")
+        self.assertIn("MISSING test（找不到正確的專案", check.stdout)
+        clone = self.run_script("clone-repos.sh")
+        self.assertEqual(clone.returncode, 1)
+        self.assertIn("MISSING test 已存在", clone.stderr)
+        self.assertFalse((project / ".git").exists())
 
     def test_clone_rejects_git_url_rewrites_before_download(self):
         self.fake_github()
