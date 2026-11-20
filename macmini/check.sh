@@ -51,10 +51,13 @@ if memory=$(sysctl -n hw.memsize 2>/dev/null) && [[ "$memory" =~ ^[0-9]+$ ]]; th
 else
     missing '記憶體'
 fi
-if shepherdr_loaded; then
-    pass "$shepherdr_service 已載入"
+if shepherdr_loaded && shepherdr_managed_service; then
+    pass "$shepherdr_service 已載入，服務檔指紋符合"
 else
-    missing "$shepherdr_service 尚未載入"
+    missing "$shepherdr_service 尚未載入或服務檔未核對"
+    if ! shepherdr_install_paths_clear; then
+        printf 'WARN    此安裝包只替新機設定 Shepherdr。若已有問答卡設定或同名背景服務檔，請保留原檔，先確認再補裝。\n'
+    fi
 fi
 if shepherdr_hooks_recorded; then
     pass 'Claude Code 與 Codex 兩套問答卡都有安裝紀錄'
@@ -92,7 +95,11 @@ else
 fi
 
 version required 'Herdr App' herdr-app --version
-version required Shepherdr shepherdr version
+if shepherdr_version_matches; then
+    pass "Shepherdr · $shepherdr_version"
+else
+    missing "Shepherdr 版本應為 $shepherdr_version（已安裝的版本請先核對）"
+fi
 version required herdr-task herdr-task --version
 version required herdr-artifact herdr-artifact --version
 version 另行安裝 gcloud env CLOUDSDK_COMPONENT_MANAGER_DISABLE_UPDATE_CHECK=1 gcloud --version

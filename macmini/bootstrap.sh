@@ -27,7 +27,7 @@ export HERDR_RELEASES_URL=https://releases.herdr.dev
 brew_installer=https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh
 moli_release=https://github.com/lexmount/moli/releases/download/v1.1.19
 shepherdr_remote=https://github.com/eliasstravik/shepherdr.git
-shepherdr_tag=v3.1.44
+shepherdr_tag="v$shepherdr_version"
 shepherdr_commit=20bb479325dcdc2e61e90e44d2c718454014194d
 shepherdr_source="$installer_state/shepherdr-$shepherdr_tag"
 herdr_app_installer=https://raw.githubusercontent.com/herdrdev/herdr-app/4cff5791364ab77532c0a6965019fe7bc3df1ce4/distribution/install.sh
@@ -202,10 +202,15 @@ if (( ! dry_run )) && ! shepherdr_home_matches; then
     printf '目前家目錄和 Mac 帳號的家目錄不同。請在你的 Mac 帳號開原生終端機重跑。\n' >&2
     exit 1
 fi
-if (( ! dry_run )) && command -v shepherdr >/dev/null && command -v herdr-task >/dev/null &&
-    command -v herdr-artifact >/dev/null && shepherdr_loaded && shepherdr_hooks_recorded; then
-    printf '背景服務已載入，兩套問答卡都有安裝紀錄，跳過。\n'
+if (( ! dry_run )) && shepherdr_version_matches && command -v herdr-task >/dev/null &&
+    command -v herdr-artifact >/dev/null && shepherdr_loaded && shepherdr_managed_service &&
+    shepherdr_hooks_recorded; then
+    printf '已核對這套安裝包原先裝好的版本、背景服務與問答卡紀錄，跳過。\n'
 else
+    if (( ! dry_run )) && ! shepherdr_install_paths_clear; then
+        printf '這台 Mac 已有 Claude／Codex 設定、同名背景服務檔或連結目錄。請保留原檔，先向 Assistant 確認再補裝 Shepherdr。\n' >&2
+        exit 1
+    fi
     if (( ! dry_run )) && ! shepherdr_private_paths_safe; then
         printf '無法排除舊 Shepherdr 私人資料會被搬移。請保留原資料，另行確認。\n' >&2
         exit 1
@@ -255,13 +260,26 @@ else
             exit 1
         fi
     fi
+    if (( ! dry_run )) && ! shepherdr_install_paths_clear; then
+        printf '準備期間出現既有設定或同名服務檔，已在呼叫 Shepherdr 安裝器前停止。\n' >&2
+        exit 1
+    fi
     # Upstream adds the hooks only if these directories exist.
     run mkdir -p -m 700 -- "$HOME/.claude" "$HOME/.codex"
     run fnm exec --using="$node_default" /bin/sh "$shepherdr_source/install.sh" \
         --root "$HOME" --no-build --keys keep --yes
-    if (( ! dry_run )) && { ! shepherdr_loaded || ! shepherdr_hooks_recorded; }; then
-        printf 'Shepherdr 的背景服務或問答卡安裝紀錄未齊，請先看上面安裝器的訊息再重跑。\n' >&2
-        exit 1
+    if (( ! dry_run )); then
+        if ! shepherdr_version_matches || ! shepherdr_loaded || ! shepherdr_plist_matches ||
+            ! shepherdr_hooks_recorded || ! command -v herdr-task >/dev/null ||
+            ! command -v herdr-artifact >/dev/null; then
+            printf 'Shepherdr 的版本、服務指紋、命令或問答卡紀錄不符。請保留原檔，向 Assistant 回報。\n' >&2
+            exit 1
+        fi
+        if [[ -L "$shepherdr_installed" || -d "$shepherdr_installed" ]]; then
+            printf 'Shepherdr 完成紀錄的位置已被占用。請保留原檔並確認。\n' >&2
+            exit 1
+        fi
+        touch -- "$shepherdr_installed"
     fi
 fi
 

@@ -62,6 +62,11 @@ P2 已封存，安裝包只下載表內五個專案。
 
 `gcloud` 另行安裝，缺少它時基本檢查仍可通過。Herdr 的實際派工、手機驗收及 task browser 要等你在 Mac 完成第一次小任務才算驗過。 [Shepherdr 3.1.44 安裝說明](https://github.com/eliasstravik/shepherdr/blob/v3.1.44/docs/install.md)
 
+## 已知限制
+
+- Shepherdr 自動安裝只適用新機。這套安裝包已完成的安裝可以重跑並跳過。若已有 Claude Code 設定、Codex 問答卡設定或同名背景服務檔，安裝會先停下來。請保留原檔，依畫面向 Assistant 確認後再補裝。
+- Shepherdr 固定使用 3.1.44，檢查會比對版本、官方服務程式指紋和問答卡安裝紀錄。已有其他版本或安裝中途留下檔案時，請依 `MISSING` 或 `WARN` 的提示核對。問答卡能否在登入後出現在面板，仍要在 Mac 試一次。
+
 ## 16 GB 怎麼開工
 
 先開 1 個施工 worker（改檔和跑測試）加 1 個短程唯讀 reviewer（看差異和回報）。瀏覽器、大型 Node build、ASR（語音轉文字）一次只開一組。若活動監視器的記憶體壓力持續黃或紅，先退回一組。平常開新終端機用 Node 24.13.1。要對照 P1 舊流程或 RS／OPS 的 CI，可在該視窗貼 `fnm use 20` 或 `fnm use 22`。版本依據見 [來源與版本](sources.md)。

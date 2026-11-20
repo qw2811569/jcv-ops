@@ -1,14 +1,69 @@
 #!/bin/bash
+shepherdr_version=3.1.44
 shepherdr_service=dev.shepherdr.service
+shepherdr_service_sha=c2c0e25fab7704288830ff01ea7c5ec9cf8a0402e9da316da7139d7315f93a80
 launchagents_dir="$HOME/Library/LaunchAgents"
+shepherdr_plist="$launchagents_dir/$shepherdr_service.plist"
 installer_state="$HOME/.local/share/jcv-macmini"
 launchagents_baseline="$installer_state/launchagents-before"
+shepherdr_installed="$installer_state/shepherdr-$shepherdr_version-installed"
+
+shepherdr_install_paths_clear() {
+    local path
+    for path in "$HOME/.claude" "$HOME/.codex" "$HOME/Library" "$launchagents_dir"; do
+        [[ ! -L "$path" ]] || return 1
+    done
+    for path in "$HOME/.claude/settings.json" "$HOME/.codex/hooks.json" "$shepherdr_plist"; do
+        [[ ! -e "$path" && ! -L "$path" ]] || return 1
+    done
+}
 
 shepherdr_loaded() {
     local uid
-    [[ -f "$launchagents_dir/$shepherdr_service.plist" ]] || return 1
+    [[ -f "$shepherdr_plist" && ! -L "$shepherdr_plist" ]] || return 1
     uid=$(id -u) || return 1
     launchctl print "gui/$uid/$shepherdr_service" >/dev/null 2>&1
+}
+
+shepherdr_version_matches() {
+    local actual
+    actual=$(shepherdr version 2>/dev/null) || return 1
+    [[ "$actual" = "shepherdr $shepherdr_version" ]]
+}
+
+shepherdr_plist_matches() {
+    [[ -f "$shepherdr_plist" && ! -L "$shepherdr_plist" && ! -L "$launchagents_dir" &&
+       ! -L "$HOME/Library" ]] || return 1
+    local bun
+    bun=$(command -v bun) || return 1
+    python3.12 - "$shepherdr_plist" "$shepherdr_service" "$bun" "$shepherdr_service_sha" <<'PYTHON'
+import hashlib
+from pathlib import Path
+import os
+import plistlib
+import sys
+
+plist, label, bun, expected_sha = sys.argv[1:]
+main = Path(os.environ["HOME"]).resolve() / ".local/share/shepherdr/service/main.ts"
+try:
+    with open(plist, "rb") as file:
+        unit = plistlib.load(file)
+    argv = unit.get("ProgramArguments", [])
+    if (
+        unit.get("Label") != label or "Program" in unit or len(argv) != 2
+        or not isinstance(argv[0], str) or Path(argv[0]).resolve() != Path(bun).resolve()
+        or argv[1] != str(main) or main.resolve() != main
+        or unit.get("RunAtLoad") is not True or unit.get("KeepAlive") is not True
+    ):
+        sys.exit(1)
+    sys.exit(hashlib.sha256(main.read_bytes()).hexdigest() != expected_sha)
+except (OSError, ValueError, TypeError, AttributeError, plistlib.InvalidFileException):
+    sys.exit(1)
+PYTHON
+}
+
+shepherdr_managed_service() {
+    [[ -f "$shepherdr_installed" && ! -L "$shepherdr_installed" ]] && shepherdr_plist_matches
 }
 
 shepherdr_home_matches() {
@@ -25,13 +80,14 @@ sys.exit(home != account_home or not os.path.isdir(home))
 
 shepherdr_hooks_recorded() {
     local record="$HOME/.config/herdr-app/data/shepherdr/installed.json"
-    [[ -f "$record" && -f "$HOME/.claude/settings.json" && -f "$HOME/.codex/hooks.json" ]] || return 1
+    [[ -f "$record" && ! -L "$record" && -f "$HOME/.claude/settings.json" &&
+       -f "$HOME/.codex/hooks.json" ]] || return 1
     # Only read the upstream installation receipt. Do not load the model settings files.
     local physical_home
     physical_home=$(cd -- "$HOME" && pwd -P) || return 1
-    jq -e --arg home "$physical_home" '
+    jq -e --arg home "$physical_home" --arg version "$shepherdr_version" '
         (.hooks // []) as $hooks |
-        .root == $home and (.version | type == "string") and
+        .root == $home and .version == $version and
         all([".claude/settings.json", ".codex/hooks.json"][]; . as $file |
             any($hooks[]; .[0] == $file and .[1] == "SessionStart" and
                 (.[2] | contains("/mods/chat/session-note.sh"))) and
@@ -67,7 +123,9 @@ extra_launchagents() {
     [[ -r "$launchagents_baseline" ]] || return 2
     local name original present
     while IFS= read -r -d '' name; do
-        [[ "$name" != "$shepherdr_service.plist" ]] || continue
+        if [[ "$name" = "$shepherdr_service.plist" ]] && shepherdr_managed_service; then
+            continue
+        fi
         present=0
         while IFS= read -r -d '' original; do
             if [[ "$original" = "$name" ]]; then

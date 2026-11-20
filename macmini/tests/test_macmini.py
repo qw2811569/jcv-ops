@@ -1,6 +1,8 @@
+import hashlib
 import json
 import os
 from pathlib import Path
+import plistlib
 import shutil
 import subprocess
 import sys
@@ -191,18 +193,53 @@ git -C "$4" remote add origin "$3"
         (launchagents / "existing.plist").touch()
         subprocess.run([BASH, "-ec", '. "$1/shepherdr.sh"; remember_launchagents',
                         "fixture", str(ROOT)], env=self.env, check=True)
-        (launchagents / "dev.shepherdr.service.plist").touch()
+        service = self.home / ".local/share/shepherdr/service/main.ts"
+        service.parent.mkdir(parents=True)
+        service.write_text("synthetic service program")
+        service_sha = hashlib.sha256(service.read_bytes()).hexdigest()
+        self.fake("bun", "echo bun-fixture")
+        (launchagents / "dev.shepherdr.service.plist").write_bytes(plistlib.dumps({
+            "Label": "dev.shepherdr.service",
+            "ProgramArguments": [str(self.bin / "bun"), str(service)],
+            "RunAtLoad": True,
+            "KeepAlive": True,
+        }))
+        receipt = self.home / ".local/share/jcv-macmini/shepherdr-3.1.44-installed"
+        receipt.touch()
         self.fake("launchctl", '[ "$1" = print ] && [ "$2" = "gui/$(id -u)/dev.shepherdr.service" ]')
 
-        good = self.run_script("check.sh")
-        self.assertIn("PASS    dev.shepherdr.service 已載入", good.stdout)
-        self.assertIn("PASS    和安裝前相比，只有 Shepherdr 可以是新增的 LaunchAgent", good.stdout)
-        self.assertNotIn("existing.plist", good.stdout)
+        args = [BASH, "-ec", '. "$1/shepherdr.sh"; shepherdr_service_sha=$2; '
+                'shepherdr_loaded; shepherdr_managed_service; extra_launchagents',
+                "fixture", str(ROOT), service_sha]
+        good = subprocess.run(args, env=self.env, capture_output=True, text=True)
+        self.assertEqual(good.returncode, 0, good.stderr)
+        self.assertEqual(good.stdout, "")
 
         (launchagents / "unexpected.plist").touch()
+        extra = subprocess.run(args, env=self.env, capture_output=True, text=True)
+        self.assertEqual(extra.returncode, 0, extra.stderr)
+        self.assertEqual(extra.stdout.strip(), "unexpected.plist")
+        service.write_text("tampered synthetic service program")
         bad = self.run_script("check.sh")
-        self.assertIn("MISSING 發現安裝前沒有的其他 LaunchAgent", bad.stdout)
-        self.assertIn("unexpected.plist", bad.stdout)
+        self.assertIn("MISSING dev.shepherdr.service 尚未載入或服務檔未核對", bad.stdout)
+        self.assertIn("dev.shepherdr.service.plist", bad.stdout)
+
+    def test_foreign_hook_files_and_launchagents_never_reach_installer(self):
+        paths = (".claude/settings.json", ".codex/hooks.json",
+                 "Library/LaunchAgents/dev.shepherdr.service.plist")
+        guard = [BASH, "-ec", '. "$1/shepherdr.sh"; shepherdr_install_paths_clear',
+                 "fixture", str(ROOT)]
+        self.assertEqual(subprocess.run(guard, env=self.env).returncode, 0)
+        for relative in paths:
+            with self.subTest(path=relative):
+                candidate = self.home / relative
+                candidate.parent.mkdir(parents=True, exist_ok=True)
+                candidate.touch()
+                self.assertEqual(subprocess.run(guard, env=self.env).returncode, 1)
+                candidate.unlink()
+                candidate.symlink_to(self.root / "foreign-target")
+                self.assertEqual(subprocess.run(guard, env=self.env).returncode, 1)
+                candidate.unlink()
 
     def test_only_complete_upstream_hook_receipt_passes(self):
         files = (".claude/settings.json", ".codex/hooks.json")
@@ -219,9 +256,16 @@ git -C "$4" remote add origin "$3"
         partial = {"root": str(self.home), "version": "3.1.44", "hooks": hooks[:-1]}
         receipt.write_text(json.dumps(partial))
         self.assertIn("MISSING Shepherdr 問答卡安裝紀錄未齊", self.run_script("check.sh").stdout)
+        self.fake("shepherdr", "echo shepherdr 3.1.43")
+        receipt.write_text(json.dumps({**partial, "version": "3.1.43", "hooks": hooks}))
+        wrong = self.run_script("check.sh").stdout
+        self.assertIn("MISSING Shepherdr 版本應為 3.1.44", wrong)
+        self.assertIn("MISSING Shepherdr 問答卡安裝紀錄未齊", wrong)
+        self.fake("shepherdr", "echo shepherdr 3.1.44")
         receipt.write_text(json.dumps({**partial, "hooks": hooks}))
-        self.assertIn("PASS    Claude Code 與 Codex 兩套問答卡都有安裝紀錄",
-                      self.run_script("check.sh").stdout)
+        correct = self.run_script("check.sh").stdout
+        self.assertIn("PASS    Shepherdr · 3.1.44", correct)
+        self.assertIn("PASS    Claude Code 與 Codex 兩套問答卡都有安裝紀錄", correct)
 
     def test_shepherdr_allows_own_links_but_stops_before_legacy_data(self):
         legacy = self.home / ".herdr"

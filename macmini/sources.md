@@ -32,3 +32,5 @@
 | OPS | `.github/workflows/check.yml` 用 Node 22、Python 3.12。 |
 
 P1、P3、P4、RS 的 npm 鎖檔格式都是 v3。Node 20 留給 P1 的舊 CI 對照，日常開發用 Node 24.13.1。Herdr 的 shell 安裝器固定到上表的查核版本，App／Core 發行包由官方清單選定，再由安裝器驗證下載內容。
+
+Shepherdr 背景服務檢查會比對安裝後的 `service/main.ts`。固定版本原件的 SHA256 是 `c2c0e25fab7704288830ff01ea7c5ec9cf8a0402e9da316da7139d7315f93a80`。 [上游 service/main.ts](https://github.com/eliasstravik/shepherdr/blob/20bb479325dcdc2e61e90e44d2c718454014194d/service/main.ts)
