@@ -43,14 +43,25 @@ def history_actual_triggers(snapshot):
             continue
         if unit['LoadState'] != 'loaded':
             raise RuntimeError('history_timer_load_state')
-        for prop in ('LastTriggerUSec', 'NextElapseUSecRealtime'):
-            value = unit.get(prop)
-            if value in {None, '', '0', 'n/a'}:
-                continue
-            code, stdout = command(['/usr/bin/date', '--date=' + value, '+%s'])
-            if code != 0 or not stdout.strip().isdigit():
-                raise RuntimeError('history_actual_trigger')
-            triggers.append(datetime.fromtimestamp(int(stdout.strip()), timezone.utc))
+        # systemctl prints a human duration for the monotonic property. Read
+        # systemd's raw microsecond counters together, without a locale parser.
+        escaped = re.sub(r'[^A-Za-z0-9]', lambda m: f'_{ord(m[0]):02x}', name)
+        code, stdout = command(['/usr/bin/busctl', '--system', 'get-property', 'org.freedesktop.systemd1',
+                                '/org/freedesktop/systemd1/unit/' + escaped, 'org.freedesktop.systemd1.Timer',
+                                'LastTriggerUSec', 'NextElapseUSecRealtime', 'NextElapseUSecMonotonic'])
+        rows = stdout.splitlines()
+        if code != 0 or len(rows) != 3 or any(not re.fullmatch(r't [0-9]+', row) for row in rows):
+            raise RuntimeError('history_actual_trigger')
+        last, calendar, monotonic = (int(row[2:]) for row in rows)
+        omit = {0, (1 << 64) - 1}
+        for realtime in (last, calendar):
+            if realtime not in omit:
+                triggers.append(datetime.fromtimestamp(realtime / 1_000_000, timezone.utc))
+        if monotonic not in omit:
+            wall = datetime.now(timezone.utc)
+            clocks = {time.monotonic_ns() // 1000, time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1000}
+            for clock_us in clocks:
+                triggers.append(wall + timedelta(microseconds=monotonic - clock_us))
     return triggers
 
 

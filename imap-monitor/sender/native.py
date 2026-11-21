@@ -57,7 +57,7 @@ with socket.socket(socket.AF_UNIX) as sock:
         quick_check, str(path_info['uid']))
 
 
-def scope(snapshot, allow_applied=False):
+def scope(snapshot, allow_applied=False, require_applied=False):
     """Check the installed base units, effective drop-in set and task-owned bytes."""
     for unit in UNITS:
         path = SYSTEM / unit
@@ -69,6 +69,8 @@ def scope(snapshot, allow_applied=False):
         effective = values.get('DropInPaths', '').split()
         config = dropin(unit)
         installed = config.exists() or config.is_symlink()
+        if require_applied and unit in MONITORS:
+            require(installed, 'sender_dropin_missing')
         if installed:
             require(allow_applied and unit in MONITORS, 'unexpected_sender_dropin')
             info = config.lstat()
@@ -91,6 +93,15 @@ def wait_monitor_idle():
         if (show(unit, 'ActiveState') in {'active', 'activating', 'deactivating'}
                 or show(unit, 'MainPID') not in {'', '0'} or show(unit, 'ControlPID') not in {'', '0'}):
             raise WindowWait('monitor_poll_in_progress')
+
+
+def drain_monitors():
+    while True:
+        try:
+            wait_monitor_idle()
+            return
+        except WindowWait:
+            time.sleep(min(0.25, remaining_seconds()))
 
 
 def assert_timers(snapshot):
@@ -249,7 +260,7 @@ def install_candidate():
 
 
 def effective_candidate(snapshot):
-    scope(snapshot, allow_applied=True)
+    scope(snapshot, allow_applied=True, require_applied=True)
     for unit in MONITORS:
         unit_data = snapshot['units'][unit]
         binds = set()
@@ -313,20 +324,24 @@ def restore_disabled(snapshot):
     require(intent['controlSha256'] == SEAL and set(intent['createdDropinDirs']) == owned_dirs, 'rollback_intent')
     if (POINT / 'rolled-back.json').exists():
         raise RuntimeError('already_rolled_back')
-    wait_monitor_idle()
-    run('systemctl', 'stop', *TIMERS)
-    wait_monitor_idle()
-    scope(current_snapshot(), allow_applied=True)
-    for unit in MONITORS:
-        config = dropin(unit)
-        if config.exists():
-            config.unlink()
-        if config.parent.exists():
-            config.parent.rmdir()
-    run('systemctl', 'daemon-reload')
-    restored = current_snapshot()
-    scope(restored)
-    verify_baseline(restored)
+    changed = any(dropin(u).parent.exists() or snapshot['units'][u]['liveFlagsPresent']
+                  or snapshot['units'][u].get('DropInPaths') for u in MONITORS)
+    if changed:
+        run('systemctl', 'stop', *TIMERS)
+        drain_monitors()
+        scope(current_snapshot(), allow_applied=True)
+        for unit in MONITORS:
+            config = dropin(unit)
+            if config.exists():
+                config.unlink()
+            if config.parent.exists():
+                config.parent.rmdir()
+        run('systemctl', 'daemon-reload')
+        snapshot = current_snapshot()
+    scope(snapshot)
+    verify_baseline(snapshot)
+    # No changed config means any in-flight invocation still uses the old
+    # sender-disabled service. The timers can be restored while it finishes.
     run('systemctl', 'start', *TIMERS)
     assert_timers(current_snapshot())
     save(POINT, 'rolled-back.json', {'controlSha256': SEAL})
