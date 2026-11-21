@@ -1,5 +1,10 @@
 name: 檢查維運工具
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+    branches-ignore: ['task/**']
+    tags: ['**']
+  pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:

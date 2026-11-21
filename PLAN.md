@@ -48,13 +48,16 @@ files: [tools/**, maintenance/**]
 
 ## 自動檢查可攜的程式與測試 {#checks}
 tech: Python compile / bash -n / node --check / GitHub-hosted Actions
-files: [scripts/**, .github/**, .gitignore]
+files: [scripts/**, .github/**, .gitignore, ci-usage/**]
 links: [context, sync, ci, maintenance]
 - [x] 在本機完成隔離測試與所有程式語法檢查 {#checks-local}
   by: codex
   from: agent
 - [x] 設定 GitHub 託管 runner 自動執行檢查 {#checks-github}
   by: codex
+- [x] 查本月雲端用量並省掉任務分支的重複檢查 {#checks-hosted-quota}
+  by: codex
+  tech: OPS-37。按 UTC 重算五庫，實際 1,906 分鐘。OPS 保留 PR 檢查並去掉任務分支 push 的重複工作，離線驗 Herdr 紅燈判斷。真 PR 走 ready，外層審核未放行獨立測試分支。四庫 diff 與原始數字見 docs/ci/hosted-quota-savings/README.md。
 
 ## 說明安裝位置與來源 {#docs}
   kind: knowledge
@@ -138,6 +141,7 @@ files: [imap-monitor/**, docs/ops17-monitor.md, scripts/check.py]
 - 2026-11-17 OPS-23：依 P4 `22c2821` 操作卡部署 final-22c2821 帳本候選與缺件沿用政策。只改 `imap-carry/**`、`docs/deploy/ops23-filing-carry.md`、本計畫及必要測試入口；不改 P4／OPS-11 工作樹。U1 固定唯讀前置與封閉包核驗；U2 備份、stage、activate／07ae 回退；U3 私有暫存只讀組裝、核 SHA／dry-run 後防覆蓋安裝；U4 下一次自然發布同 attempt 與網站證明、proof。worker 不 SSH／sudo，正式命令由 Assistant 外層逐步執行。最新時段是 11/18 09:14 後、15:10 前；同錯兩次即停。U1 外層收據 20261117T134909Z-76fe93fa 已核 baseline／政策不存在、SHA 與 metadata；b3e8e98 外層 checks PASS，後續 checks 一律由 Assistant 跑。簽核時間已定 2026-11-17T03:12:37+08:00（P4 session cecabb9e）。U2～U4 工具及離線正負件已寫，待外層 checks／候選入口與 fresh-eyes 審查；正式變更尚未執行，不 ready。
 
 ## decisions
+- 2026-11-22 OPS-37：雲端支出維持 US$0。沿 OPS-36 查五庫 Actions，不更動設定。先固定量測截點與計費口徑，再改 OPS 觸發條件，保留 PR 檢查名稱和路由。外層審核拒絕獨立測試分支，改用既有實跑紅綠收據測 Herdr 的離線判斷，再讀回 ready 建出的真 PR。PR 排隊沿用舊版。其他四庫只交可對固定版本套用的 diff、實際分鐘數與回退方式。完整帳單由本人在 Billing 核對，共用環境檢查交外層 Assistant 代跑。
 - 2026-11-18 OPS-24：依 JC-71「維運下一步」1–6，只新增 `imap-ledger/*probe-adoption-retry.py`、`imap-ledger/test_adoption_probe.py`、`imap-ledger/ops24-references.json.in`、本計畫與 `docs/diag/2026-11-18-ledger-adoption-retry.md`；`scripts/check.py` 只掛入新離線測試。U1 凍結 3b0a86d 參照路徑與 SHA，固定 SSH／metadata／來源 SHA，先核 pending 同筆再查保存 root 的末端 fixture；U2 排程帳號的核心權限檢查、非秘密路徑、flat/events 對應事件及隔離正負測試；U3 Assistant 外層 shared-context check、安全時段正式唯讀收據，最後獨立 review、recipe proof 與 ready。正式不落檔、不取鎖、不執行產品模組；所有來源以 O_NOATIME 讀取，失敗只保留開發機收據。復原不需正式操作，停用本票 probe 即可；未取得 native 收據不得宣稱缺檔或根因已證明。
 - 2026-11-17 OPS-21：只改 `ci-runner/**`、本 repo `.github/workflows/check.yml`、`scripts/check.py` 與本計畫。U1 固定開發機身份、專用無權限帳號、資料碟路徑、官方 runner 版本／SHA、共同 slice 與 stdin token；U2 安裝／移除／清空工具及正負 fixture；U3 本 repo 開關、RS patch、P1 交接與原生驗收指令。先做本機 dry-run／完整 checks／fresh-eyes review；sudo、GitHub 寫入、服務安裝及原生驗收由 Assistant 外層代跑。P1 最新順序為 runner 在線→外層設 false→P1 改九支 workflow→PR 綠→合併→本人 repin。本次外層原生安裝在註冊後因 .runner UTF-8 BOM 失敗，修正統一 JSON 解碼並保留負例；半完成三庫採核遠端 offline ID→DELETE→確認 ID／名稱皆消失→purge→重裝，不手補 complete。Assistant 後補 P1 預裝／adapter 文件與 BOM 修正併入新增的第三輪，未完成的審查啟動已取消，不當通過。沒有三庫自架綠燈、帳號隔離、共同資源上限與單實例真移除收據，不宣稱完成、不 ready。回退先停服務，再於共同 slice 與服務隔離下用 root 保護的官方程式、初次註冊備份和 stdin remove token 解除；核 GitHub ID／名稱消失後才顯式 purge，最後刪帳號；不碰正式機、不開 CI 機、不改其他 repo。
 - 2026-11-17 OPS-19：只新增開發機唯讀收件工具、持久 user unit 範本、fixture 測試與 `docs/deploy/ledger-inbox.md`，不部署正式檔、不啟用 timer、不碰 P4。U1 固定 SSH／metadata／shared-context gate 與穩定批次讀取；U2 manifest 逐檔 hash／bytes、原子收件、重複／衝突與中斷收據；U3 台北 00:40 unit、安裝／停用與外層初跑指令。正負驗收用隔離 fixture 及 `scripts/check.py`；正式 dry-run／真跑／兩批驗 hash／productionChanged=false 由 Assistant 外層代跑。失敗保留收據及拒收原件、不覆寫既有收件；復原只停用開發 timer，不動正式。現況及未證明項目見同份交付文件，Herdr ready 另受 fresh-eyes／proof gate 約束。
