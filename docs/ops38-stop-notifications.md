@@ -1,0 +1,92 @@
+# OPS-38 正式產業地圖監看與通知
+
+11/19 到 11/21 共 7 場完整版 STOP，監看留下足以對回其中 6 場的事件。11/21 週六 10:00 是同一次事故的第 4 場，事件沒有追加該場。建議用 P3 既有 broker 送 Telegram。上線候選包已備好，正式機當次既沒開 sender，也沒有 broker socket。等 P3 確認現有接線可用，再由本人決定是否啟用。
+
+## 正式讀回
+
+Assistant 在台北時間 11/22 01:14:22 代跑。開發機共用環境檢查回 `PASS`，revision 143，state SHA256 `a3740b12bc2b29526af3c7f5032d0f034dd7e81e8b73d1f7cbd70619bf5e9f49`。正式輸出 `OPS38_STOP_HISTORY_READ_ONLY`、`mutationStarted=false`、exit 0，正式身分為 `jcv-dev`。收據留在原工作樹的 `.tmp/ops38-operation-receipts/20261121T171422Z-47746bff/`。核對 `transport.json`、`stdout.txt` 與 `stderr.txt` 指紋。stdout SHA256 為 `f3908c3ebdf45a7c3414413c695c6b29341036ba8953ffa7665cfcc98f7893cc`。監看 outbox 最後檢查是台北 11/22 01:10:01，晚於週六場約 15 小時。以下場次均為台北時間。
+
+| 場次 | 發布 STOP 原因 | 監看記下的內容 |
+| --- | --- | --- |
+| 11/19 18:30 | `G-DATA-03` | 單場事件，18:40 建立，原因相符 |
+| 11/19 20:00 | `G-DATA-03` | 單場事件，20:10 建立，原因相符 |
+| 11/19 22:40 | `G-DATA-03` | 22:50 建立當天 3 場的彙總，原因相符 |
+| 11/20 18:30 | `G-CAL-01` | 單場事件，18:40 建立，原因相符 |
+| 11/20 20:00 | `G-CAL-01` | 單場事件，20:10 建立，原因相符 |
+| 11/20 22:40 | `G-DATA-05` | 22:50 建立當天 3 場的彙總，原因寫成「未記錄」 |
+| 11/21 10:00 | `G-DATA-05` | 沒有新事件，11/20 的彙總仍只寫 3 場 |
+
+單場走 attempt ID。彙總以第一場 attempt ID、建立時間與當時的 STOP 場數對回同一段連續排程。上述 6 筆正式事件都有實際 STOP 作為依據。11/19、11/20 的早版各發布過一次，隔開兩段連續 STOP。11/20 的三場既有 OPS-28／32 自然排程 journal 讀回也能核對到相同 attempt 和原因。11/02 到 11/18 的留存紀錄裡，41 場完整版有 40 場 STOP，22 場是 `G-DATA-03`、18 場是 `G-CAL-01`，只有 11/18 22:40 成功發布。
+
+### 週六場與原因碼的修法
+
+JC-53 故意用第一場 STOP 的 attempt ID 代表同一事故。事故建立後，場次和文字不改。週六那場接在週五晚上的事故後面，監看依規則沒有重複建立事件，但 outbox 也沒有可核對的第 4 場。建議 P4 保留原事件 ID 與已送文字，在同一事故另存已觀察的 attempt ID、最新場次與原因，讓唯讀巡檢能讀到後續 STOP。驗收用「週五 3 場、週六再 1 場」重播，預期原通知仍只有 1 則，事故紀錄能對回 4 場。若要讓人知道後續整天仍失敗，可由 P4 另定每個發布日最多一則尚未恢復提醒。
+
+11/20 22:40 的原因碼有在發布收據裡。正式監看包的 `monitor-health.mjs` 安全清單缺 `G-DATA-05`，所以通知文字顯示「未記錄」。建議 P4 補已知原因碼和必要的安全細節，驗 `G-DATA-05` 正件仍顯示原碼，任意訊息與秘密仍不會外傳。11/21 週六同樣是 `G-DATA-05`，只憑這個碼無法確認兩場是同一檔或同一來源問題。此次只讀 P4。
+
+### 固定唯讀命令
+
+Assistant 先用開發機外層跑共用環境檢查。PASS 要與當下 `AI_CONTEXT.md` 的 revision 和 state SHA 相符。worker 沙箱同一指令回 `Read-only file system`，原因是共用鎖無法寫入。
+
+```sh
+python3 /home/chenkuichen/.config/jcv-development/shared-context.py check
+```
+
+下列命令從本票審查版本的 repo root 執行。外層只用固定 SSH 目的機，確認 instance、project、instance ID；不碰 broker socket，不觸發發布或監看。正式讀取服務盤點、不可變的 start／finish 收據和監看 outbox，收據只在開發機落檔。
+
+```sh
+python3 -B imap-monitor/build-control.py --inspect --stop-history
+python3 -B imap-monitor/outer-operate.py inspect --stop-history --expected-control-sha f55f660463eff6a36d78cb4b2240e7556ab23b654248da752a9f060f8922a3e8
+```
+
+第一行印出的清單 SHA 必須相符。第二行預期最後非空行 JSON 的 `status=OPS38_STOP_HISTORY_READ_ONLY`、`mutationStarted=false`，程序 exit 0。其他狀態先看原件。台北時間只在 :14–:26、:44–:56 開始，並留足操作時間。避開 watchdog :05／:35、平日 15:10、15:40、16:10、16:40、18:30、20:00、22:40 及週末 10:00 前後各 8 分鐘。若現場發布服務未空閒，`WAIT_WINDOW`／75 到下一個窗口再跑。
+
+## 通知送到哪裡
+
+| 目的地 | 成本與秘密 | 誰看得到 | 離線與重複 |
+| --- | --- | --- | --- |
+| P3 既有 Telegram broker（建議） | 沿用同主機服務和原 Telegram 設定，這案不新增秘密或服務費。P3 主責確認原服務能提供正式入口 | P3 現有收件人，由 P3 主責確認。手機是否收到要另有實收回覆 | 監看持久保存事件，broker 依固定 ID 認領，限制每小時 6 次、每天 30 次。明確忙碌或限速可再試。已認領、送達不明、失去回覆等保留未確認，等人核對 |
+| 私有 repo 的 GitHub issue | GitHub Free 私有 repo 可用 Issues。自動建單要有該 repo 的 Issues 寫入授權。正式監看帳號目前未證明有既有授權，此票不新增 | 有 repo 讀取權的人。Assistant 可在巡檢時查看，提醒速度取決於巡檢和個人訂閱 | 若日後另案做，把待送記在本機，issue 內帶穩定事件 ID。建立請求若丟回覆，先查已存在的同 ID issue，確認未建立才重試；Issues 端沒有這案可用的原生去重鍵 |
+
+P3 路徑沿目前 repo 的 `podcast/tools/serve-imap-alert.mjs`、`send-imap-alert.mjs` 和 JC-53 的 `2026-11-15-production-monitor-handoff.md`。正式唯讀顯示 broker socket 不存在。應由 P3 主責確認已核准的服務版本、master 通知設定及現有收件人，再提供 `check` 回覆。這項回覆只查設定，仍須真人確認手機收到。GitHub 先保留給 Assistant 人工追蹤，還沒有寫入接線。參照 [GitHub 方案](https://docs.github.com/en/get-started/learning-about-github/githubs-plans#github-free-for-personal-accounts) 和 [GitHub 建立 issue API](https://docs.github.com/en/rest/issues/issues#create-an-issue)。兩種路徑若都依賴正式機主動送出，整台機器停機時都收不到。
+
+本人只需決定一件事：P3 接線就緒後，是否同意通知送原 Telegram 收件人，並只送切換後的新事件。建議同意這組做法，舊事件完整留存供追查，避免一次灌進歷史告警。現有仍在延續的事故可能要等新的事故或另行核准的測試訊息才會推到手機。
+
+## 候選包與離線驗收
+
+候選是 `imap-monitor/sender/` 的兩份 systemd drop-in（只覆寫既有服務的啟動設定），以及封存來源的 `ops38-control.manifest`。固定沿用 OPS-17 的 JC-53 程式包 `f22e38ab7308a11ada603a58f006d8028a2d61992fb11af23e4ee782318e994f`，不替換發布程式、帳本、P3 broker 或網路權限。主監看仍只有 reader 和 broker 的 Unix socket 路徑，獨立心跳只有 broker。測試目的地是開發機臨時 Unix socket，與正式 broker 路徑不同。以下指令跑實際封存包的偵測、Unix RPC 和 outbox，測試注入合成的發布收據與本機假 broker，過程不使用憑證。
+
+```sh
+python3 -B imap-monitor/sender/offline-check.py
+python3 -B imap-monitor/sender/test_control.py
+python3 -B scripts/check.py
+```
+
+離線結果為同一事故只收 1 則，健康心跳收 0 則。目的地明確拒絕、尚未認領時，監看等 10 分鐘後用同 ID 重試。若網路或 socket 斷線且無法知道對方是否已收，監看留 `unconfirmed`，即「通知狀態未確認」，不盲目補送。正式機須由 Assistant 巡檢未確認事件與 broker 可用性。測試用本機收送成功，正式 systemd 生效、Telegram 實送及手機實收仍須另外查證。
+
+## 正式上線卡
+
+以下留給本人核准後的 Assistant，OPS-38 本輪沒有執行這六步。若 P3 缺 broker 或 `check` 未回 `ready`／`available=true`，第一步就會停止，沒有寫入。其餘前提為重新跑共用環境檢查、使用已審查版本，並照上面的時間窗口。操作遇 `STOP` 或其他非零先停下查收據。若整體超時，先確認正式現場，不把斷線當成未執行，也不盲目重跑。上線造成任一必要監看服務失敗，按下文檢查與回復。
+
+從已審查版本的 repo root 逐條執行。每步都驗 exit 0 與表中的最後非空 JSON 行。收據寫開發機 `.tmp/ops38-sender-receipts/`。
+
+```sh
+pin=586682a71570333df2e7c103d9f651a845ee649f92d2b3c2f0af0a1dfd6f986b
+python3 -B imap-monitor/sender/operate.py inspect --expected-control-sha "$pin" --deployment-approved-new-events-only
+python3 -B imap-monitor/sender/operate.py backup --expected-control-sha "$pin" --deployment-approved-new-events-only
+python3 -B imap-monitor/sender/operate.py stage --expected-control-sha "$pin" --deployment-approved-new-events-only
+python3 -B imap-monitor/sender/operate.py activate --expected-control-sha "$pin" --deployment-approved-new-events-only
+python3 -B imap-monitor/sender/operate.py verify --expected-control-sha "$pin" --deployment-approved-new-events-only
+python3 -B imap-monitor/sender/operate.py rollback-check --expected-control-sha "$pin" --deployment-approved-new-events-only
+```
+
+| 步驟 | 預期末行的 `status` | 現場結果 |
+| --- | --- | --- |
+| inspect | `SENDER_PREFLIGHT_READ_ONLY` | 核現役監看、有效權限、套件和原 P3 入口。以監看帳號連 socket，僅查設定 |
+| backup | `SENDER_BASELINE_BACKED_UP` | 封存固定回復點 `/opt/jcv-imap-monitor/backups/ops38-sender-v1` 的保護指紋 |
+| stage | `SENDER_CANDIDATE_STAGED` | 在回復點放兩份候選設定，核清單指紋。排程照常 |
+| activate | `SENDER_ENABLED_AWAIT_NATURAL_POLL` | 暫停兩個監看 timer，先備份兩份 outbox，再保留並標記未確認的歷史事件。啟用兩份設定並恢復 timer |
+| verify | `SENDER_LIVE_POLL_CONFIRMED` | 等兩個監看都自然跑一輪。核正式套件、實際生效設定、broker 回覆、最新 journal 與是否還有通知未確認 |
+| rollback-check | `SENDER_ROLLBACK_CHECKED_READ_ONLY` | 核原監看設定與回復點，確認可撤回的檔案只屬本案，維持已啟用狀態 |
+
+有正式回復授權時，先新跑一次 `rollback-check`，再照同一清單 SHA 跑 `rollback`。預期 `SENDER_DISABLED_RESTORED`。回復撤除這兩份 drop-in 並重啟監看 timer，送過的 ID 與目前 outbox 留原狀。活躍事故維持原 ID。回復後只能用本案回復收據和下一次自然監看讀回查證。OPS-17 的舊驗收要求從未送出或未確認，已不適合驗切換後的保留狀態。六步完成仍需額外的核准測試訊息和本人手機實收，才能確認有人收到。
