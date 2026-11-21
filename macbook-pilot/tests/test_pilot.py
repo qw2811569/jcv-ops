@@ -22,7 +22,7 @@ class WorkflowReceipt(unittest.TestCase):
     def setUp(self):
         self.responses = {}
         for run_id, lane, label, machine, name, runner_id in (
-            (1, "hosted", "ubuntu-latest", "x86_64", "GitHub Actions 1", 0),
+            (1, "hosted", receipt.HOSTED_LABEL, "x86_64", "GitHub Actions 1", 0),
             (2, "mac", receipt.LABEL, "aarch64", NAME, 45),
         ):
             # Keep the fixture independent of the real GitHub API and never use its credentials.
@@ -72,10 +72,12 @@ class WorkflowReceipt(unittest.TestCase):
         self.assertEqual(result["mac"]["nodeTests"], 7)
         self.assertEqual(result["mac"]["checkMaxRssKiB"], 12500)
 
-    def test_wrong_architecture_tree_or_counts_is_not_verified(self):
+    def test_wrong_architecture_tree_counts_or_skips_is_not_verified(self):
         path = "actions/jobs/102/logs"
         original = self.responses[path]
-        for source, target in (("aarch64", "x86_64"), (TREE, "c" * 40), ("# tests 7", "# tests 6")):
+        for source, target in (("aarch64", "x86_64"), (TREE, "c" * 40), ("# tests 7", "# tests 6"),
+                               ("# tests 7", "# tests 7\nOK (skipped=1)"),
+                               ("# tests 7", "ℹ tests 7\nℹ skipped 1")):
             with self.subTest(source=source):
                 self.responses[path] = original.replace(source, target)
                 self.assertFalse(self.result()["verified"])

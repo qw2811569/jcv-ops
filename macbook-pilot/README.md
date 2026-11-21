@@ -1,6 +1,6 @@
 # 在 MacBook Pro 上試跑一次 OPS check
 
-在新筆電照 0 到 6 共七段操作，預留約 45 分鐘。第一次要下載約一個 Linux 映像和兩套工具，網路慢時會多花時間。先讓 GitHub 跑一遍當基準，再讓筆電裡的 Ubuntu 跑同一份檢查。現役 CI 照原工作流及原設定執行。
+在新筆電照 0 到 6 共七段操作，預留約 45 分鐘。第一次要下載 Ubuntu 映像和試跑工具，網路慢時會多花時間。先用 GitHub 的 Ubuntu 24.04 x64 跑一遍當基準，再讓筆電裡的 Ubuntu 24.04 ARM64 跑同一份檢查。現役 CI 照原工作流及原設定執行。
 
 請等這票合併，由 Assistant 給你 **main 上含這份試跑包的完整提交 SHA** 再開始。SHA 是 Git 版本的指紋。兩邊跑的內容會對到同一個 SHA。以下是本人操作說明，Mac 端的步驟仍待真機驗證。
 
@@ -49,7 +49,7 @@ id ops39pilot
 
 ## 2．準備固定版本，先跑 GitHub 基準
 
-以下都在**平常的 Mac 帳號**做。若 `git --version` 或 `python3 --version` 跳出 Apple 安裝視窗，完成安裝再繼續。若沒有 `gh`，從 [GitHub CLI 官方版本頁](https://github.com/cli/cli/releases/latest) 裝 Mac 的簽署套件。輸出要看得到 Git、Python 3.9 以上和新版 `gh`。
+以下都在**平常的 Mac 帳號**做。若 `git --version` 或 `python3 --version` 跳出 Apple 安裝視窗，完成安裝再繼續。若沒有 `gh`，從 [GitHub CLI 官方版本頁](https://github.com/cli/cli/releases/latest) 裝 Mac 的簽署套件。確認 Git、Python 3.9 以上和新版 `gh` 都能印出版本。
 
 ```bash
 git --version
@@ -148,14 +148,19 @@ cd "$HOME/ops39-source"
 python3 -B macbook-pilot/control.py pre-register
 ```
 
-成功後，開 [jcv-ops 的 Actions runner 管理頁](https://github.com/qw2811569/jcv-ops/settings/actions/runners)，按 **New self-hosted runner → Linux → ARM64**。畫面上的 `config.sh` 指令內有一段 `--token` 的值，只複製這個值。網頁的下載與註冊指令不用執行。讓兩個 Mac 帳號都保持登入。留在平常帳號的桌面，另開終端機貼下面第一行，輸入 `ops39pilot` 的 Mac 密碼。這會把終端機切成標準帳號，接著貼第二行。
+成功後，讓兩個 Mac 帳號都保持登入。留在平常帳號的桌面，另開終端機貼下面這行，輸入 `ops39pilot` 的 Mac 密碼。這會把終端機切成標準帳號。
 
 ```bash
 /usr/bin/su -l ops39pilot
+```
+
+接著在同一個視窗貼這行，等輸入短效 token 的提示。
+
+```bash
 caffeinate -i bash "$HOME/ops39-kit/vm.sh" runner
 ```
 
-看到遮住輸入的提示才貼 token，按 Enter。不要把 token 貼到聊天或直接當終端機命令。輸入不會顯示，token 只經管線進入當次註冊程式的環境，用完即丟。清掉剪貼簿中的 token。預期看到 `已註冊 ops39-…` 並等工作，GitHub 清單顯示同名 runner 在線、只有 `ops36-m6-check` 標籤。標籤是 GitHub 選執行器時用來比對的名字。這台執行器跑完一個 job 就會解除登記。套件和 checkout 都在當次新 VM。runner 視窗先留著，工作結束後再輸入 `exit` 回平常帳號。
+看到提示後，開 [jcv-ops 的 Actions runner 管理頁](https://github.com/qw2811569/jcv-ops/settings/actions/runners)，按 **New self-hosted runner → Linux → ARM64**。只把畫面上 `config.sh` 指令中 `--token` 後面的值貼進提示，按 Enter。網頁的指令本身不用執行。輸入不會顯示，token 只經管線進入當次註冊程式的環境，用完即丟。清掉剪貼簿中的 token。預期看到 `已註冊 ops39-…` 並等工作，GitHub 清單顯示同名 runner 在線、只有 `ops36-m6-check` 標籤。標籤是 GitHub 選執行器時用來比對的名字。這台執行器跑完一個 job 就會解除登記。套件和 checkout 都在當次新 VM。runner 視窗先留著，工作結束後再輸入 `exit` 回平常帳號。
 
 用**平常的 Mac 帳號**另開終端機，貼這段。輸入剛才 `ops39-…` 的完整名稱。工具只會在確認同一台 runner 在線、無其他工作且只掛專用標籤時派工。
 

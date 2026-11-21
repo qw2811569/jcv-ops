@@ -10,6 +10,7 @@ import sys
 REPO = "qw2811569/jcv-ops"
 WORKFLOW = ".github/workflows/ops36-pilot.yml"
 LABEL = "ops36-m6-check"
+HOSTED_LABEL = "ubuntu-24.04"
 SHA = r"[0-9a-f]{40}"
 RUNNER = r"ops39-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 IDENTITY = re.compile(rf"^OPS39_IDENTITY ({SHA}) ({SHA}) ({SHA}) (x86_64|aarch64)$", re.M)
@@ -51,11 +52,15 @@ def job_evidence(log):
     rss = re.findall(r"^OPS39_MAX_RSS_KIB (\d+)$", log, re.M)
     python_counts = re.findall(r"^Ran (\d+) tests? in [\d.]+s$", log, re.M)
     node_counts = re.findall(r"^(?:#|ℹ) tests (\d+)$", log, re.M)
+    python_skips = re.findall(r"^OK \([^\n]*\bskipped=(\d+)[^\n]*\)$", log, re.M)
+    node_skips = re.findall(r"^(?:#|ℹ) skipped (\d+)$", log, re.M)
     return {
         "identity": identity[0] if len(identity) == 1 else None,
         "syntaxFiles": dict(zip(("python", "bash", "node"), map(int, syntax[0]))) if len(syntax) == 1 else None,
         "pythonTests": sum(map(int, python_counts)) if python_counts else None,
         "nodeTests": sum(map(int, node_counts)) if node_counts else None,
+        "pythonSkipped": sum(map(int, python_skips)),
+        "nodeSkipped": sum(map(int, node_skips)),
         "checkMaxRssKiB": int(rss[0]) if len(rss) == 1 else None,
         "checkPassLine": "jcv-ops checks PASS" in log.splitlines(),
     }
@@ -81,7 +86,7 @@ def read_lane(get, lane, run_id, sha, tree, tag, runner_name=None, runner_id=Non
 
     labels = job["labels"]
     assigned = bool(job.get("runner_name"))
-    expected_labels = ["ubuntu-latest"] if lane == "hosted" else [LABEL]
+    expected_labels = [HOSTED_LABEL] if lane == "hosted" else [LABEL]
     need((not assigned and not labels) or [label.lower() for label in labels] == expected_labels,
          f"{lane} job 標籤不符")
     if lane == "mac" and assigned:
@@ -123,7 +128,7 @@ def compare(get, sha, tree, tag, hosted_id, mac_id, runner_name, runner_id):
          "run ID 或 runner ID 不符")
     hosted = read_lane(get, "hosted", hosted_id, sha, tree, tag)
     mac = read_lane(get, "mac", mac_id, sha, tree, tag, runner_name, runner_id)
-    counts = ("syntaxFiles", "pythonTests", "nodeTests")
+    counts = ("syntaxFiles", "pythonTests", "nodeTests", "pythonSkipped", "nodeSkipped")
     return {
         "repo": REPO,
         "hosted": hosted,

@@ -118,7 +118,10 @@ case "${1:-}" in
     sed -i 's@http://ports.ubuntu.com/@https://ports.ubuntu.com/@g' /etc/apt/sources.list.d/ubuntu.sources
     apt-get -o APT::Update::Error-Mode=any update -qq
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      ca-certificates curl git nftables time libicu74 libssl3t64 libkrb5-3 zlib1g
+      ca-certificates curl git nftables shellcheck time libicu74 libssl3t64 libkrb5-3 liblttng-ust1t64 zlib1g
+    # Only the per-boot probe may load rules on this disposable guest.
+    systemctl mask --now nftables.service
+    clean_rules
     public_https
     printf 'PASS Ubuntu ARM64 基礎工具已齊，未註冊 runner\n'
     ;;

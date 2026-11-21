@@ -31,7 +31,7 @@ jobs:
       (inputs.target == 'hosted' || inputs.target == 'mac') &&
       github.sha == inputs.expected_sha &&
       github.workflow_sha == inputs.expected_sha
-    runs-on: ${{ inputs.target == 'mac' && 'ops36-m6-check' || 'ubuntu-latest' }}
+    runs-on: ${{ inputs.target == 'mac' && 'ops36-m6-check' || 'ubuntu-24.04' }}
     timeout-minutes: 10
     steps:
       - name: 核對 runner 與 workflow
