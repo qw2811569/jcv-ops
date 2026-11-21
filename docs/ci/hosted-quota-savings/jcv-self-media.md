@@ -4,7 +4,7 @@
 
 若同等的主線工作量重現，約 **10 分鐘／月**。GitHub 回報本月 `main` 有 #48、#49 兩個 PR，同提交各用 3 分鐘，加上 `main` push 的 1 分鐘，共 7 分鐘。以 7 乘 30 日再除以觀測 20.717 日。全庫 164 分鐘中的另外 157 分鐘不拿來估這份 main 補丁。11/18 起 RS 有 21 個 run，實際用 0 雲端分鐘，近期可驗證增量為 0。 [PR #48](https://github.com/qw2811569/jcv-self-media/pull/48) · [PR #49](https://github.com/qw2811569/jcv-self-media/pull/49) · [main push](https://github.com/qw2811569/jcv-self-media/actions/runs/43116662981)
 
-風險是開發機離線時，main 的 PR 和 push 工作會等自架。驗收先用可信任帳號的同庫 PR，實跑 `forecast-registry`、`test`、`ffmpeg -version`、RGBA 卡圖回歸及 `verify:research`。再核對實際合併後 main push 的 `forecast-registry-main`。若另有堆疊 PR，也要驗中間層有同名檢查。FFmpeg 缺件必須紅燈，由 owner 沿既有受審準備程序補齊。遇到 runner 離線或檢查失敗時，先回退 YAML 並重跑需要的確切提交。切回 hosted 仍受共同免費餘額限制。
+風險是開發機離線時，main 的 PR 和 push 工作會等自架。驗收先用可信任帳號的同庫 PR，實跑 `forecast-registry`、`test`、`ffmpeg -version`、`ffprobe -version`、RGBA 卡圖回歸及 `verify:research`。再核對實際合併後 main push 的 `forecast-registry-main`。若另有堆疊 PR，也要驗中間層有同名檢查。缺 `ffmpeg` 或 `ffprobe` 都必須紅燈，由 owner 沿既有受審準備程序補齊。遇到 runner 離線或檢查失敗時，先回退 YAML 並重跑需要的確切提交。切回 hosted 仍受共同免費餘額限制。
 
 ## 套用
 
@@ -32,7 +32,7 @@ diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
      steps:
        - name: Checkout
          uses: actions/checkout@v4
-@@ -74,6 +74,7 @@
+@@ -74,10 +74,13 @@
        # 本機 macOS 有 ffmpeg 所以一直是綠的，ubuntu runner 沒有，於是同一支測試本機綠 CI 紅。
        # 修法是把 decoder 裝給驗證者，不是把測試 skip 掉——skip 等於把那一關的牙拔掉。
        - name: 'Install ffmpeg（卡圖 RGBA decoder，check-card-source-alignment 需要）'
@@ -40,6 +40,13 @@ diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
          run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
 
        - name: 'witness: ffmpeg 真的在（缺了就該紅在這裡，不是紅在測試裡）'
+-        run: ffmpeg -version | head -1
++        run: |
++          ffmpeg -version
++          ffprobe -version
+
+       - name: Install dependencies
+         run: npm ci
 diff --git a/.github/workflows/forecast-registry.yml b/.github/workflows/forecast-registry.yml
 --- a/.github/workflows/forecast-registry.yml
 +++ b/.github/workflows/forecast-registry.yml
