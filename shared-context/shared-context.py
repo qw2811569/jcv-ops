@@ -107,6 +107,7 @@ def validate_state(state):
     require(recorded['status'] == 'PASS')
     require(state['projects'] == recorded['projects'])
     require(state['billing']['linkedProjects'] == recorded['billingLinkedProjects'])
+    require(state['billing'].get('linkedProjectsNote') == recorded.get('billingLinkedProjectsNote'))
     require(state['billing']['account'] == recorded['billingAccount'])
     require(state['billing']['manager'] == recorded['billingOwnerAccount'])
     require(state['acceptance']['stagingUnitTests'] == recorded['stagingUnitTests'])
@@ -219,6 +220,10 @@ def validate_dedicated_ci(ci):
 def render(state, raw):
     taipei = datetime.fromisoformat(state['verifiedAt']).astimezone(ZoneInfo('Asia/Taipei')).strftime('%Y-%m-%d(%a) %H:%M:%S %Z')
     prod = next(vm for vm in state['vms'] if vm['role'] == 'production')
+    billing = state['billing']
+    billing_links = billing.get('linkedProjectsNote')
+    if billing_links is None:
+        billing_links = f"保留帳單已連結：{', '.join(billing['linkedProjects'])}"
     lines = [BEGIN, '# JCV 共用環境與 AI 協作現況', '',
              f"版本：revision {state['revision']}；state SHA256：{digest(raw)}。",
              f"雲端快照驗證：{taipei}（Asia/Taipei）；這是驗收快照，操作前仍查 live metadata／IAM／IP／配額。", '',
@@ -241,11 +246,13 @@ def render(state, raw):
               '測試 VM 共用於整合驗收，各 repo 獨立 release／資料／設定；目前只有 P2 首批服務已驗收，不能當作所有 repo 已部署。', '', '## 帳號與 project', '',
               f"- Project 管理：Joyce `{state['accounts']['projectManager']}`；共 {sum(row['ownerAccount'] == state['accounts']['projectManager'] for row in state['projects'])} 個可見 project。",
               f"- 保留帳單管理：`{state['billing']['manager']}`；帳單 `{state['billing']['account']}`。",
-              f"- 保留帳單已連結：{', '.join(state['billing']['linkedProjects'])}。bold-camera 依本人指示解除計費但 project 保留；Maps 有其他資源，不當成空 project。",
+              f"- {billing_links}。bold-camera 依本人指示解除計費但 project 保留；Maps 有其他資源，不當成空 project。",
               f"- 本輪登入帳號可見 {len(state['projects'])} 個 ACTIVE project、{sum(vm['status']=='RUNNING' for vm in state['vms'])} 台 RUNNING VM；不代表整個組織的所有 project。gcloud 明確指定 --account 與 --project，不依賴 active account。",
               '- 帳號可見／IAM Owner、帳單管理與 VM 操作能力分開驗證；登入與 credentials 留各端，不搬 OAuth／service-account keys／PIN／token／原 queue。']
     for project in state['projects']:
-        count = f"native VM {project['nativeComputeCount']}" if project['nativeComputeCount'] is not None else f"VM 索引 {project['indexedInstanceCount']}（未啟用 Compute，不冒充 native list）"
+        count = project.get('nativeComputeQueryNote')
+        if count is None:
+            count = f"native VM {project['nativeComputeCount']}" if project['nativeComputeCount'] is not None else f"VM 索引 {project['indexedInstanceCount']}（未啟用 Compute，不冒充 native list）"
         lines.append(f"- {project['projectId']}：{project['ownerAccount']}；計費 {'啟用' if project['billingEnabled'] else '未啟用'}；帳單 `{project.get('billingAccountName', '未驗')}`；{count}。")
     lines += ['', '## Repo 工作入口', '',
               '| ID | Herdr prefix | 預設分支 | 工作樹與中文入口 | 職責 |', '|---|---|---|---|---|']
@@ -407,6 +414,8 @@ def main():
                     vm['purpose'] = incoming['purpose']
             state['projects'] = verified['projects']
             state['billing'] = {'account':verified['billingAccount'], 'manager':verified['billingOwnerAccount'], 'linkedProjects':verified['billingLinkedProjects']}
+            if 'billingLinkedProjectsNote' in verified:
+                state['billing']['linkedProjectsNote'] = verified['billingLinkedProjectsNote']
             state['acceptance'] = {'stagingUnitTests':verified['stagingUnitTests'], 'stagingStatus':verified['stagingAcceptance']['status'], 'productionStatus':verified['productionResize']['status'], 'productionBridgeHttpStatus':verified['productionResize']['afterHealth']['httpStatus']}
             if 'imapStaging' in verified:
                 state['acceptance']['imapStaging'] = verified['imapStaging']
