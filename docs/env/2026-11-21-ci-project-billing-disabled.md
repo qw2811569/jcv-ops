@@ -54,3 +54,13 @@ python3 -B .tmp/ops35/refresh-presentation.py apply 97360d0da9a01bffb0af4b90d7f0
 修正版收據與更新前核心檔保存在 `~/.config/jcv-development/evidence/ops35-ci-project-20261121-review/`。原 GCP 讀回保持原件，沒有重做帳單查詢或修改帳單。共用頁測試 22 項通過，含新加的欄位呈現與收據不一致時拒絕案例。修正後全套 `scripts/check.py` 再次通過，`shellcheck` 同樣因未安裝而跳過。
 
 台北時間 18:23:54，既有 timer 觸發同步。18:24:20，attempt 859 完成，正式端原生 `cliCheck` 回 `PASS`，revision 143 與 state SHA256 均和開發端相同。同步封包內新產生器的 SHA256 與上述命令指定的版本相同，67 個傳輸段均正常關閉且 exit 0。同步快照 `.tmp/ops35/autosync-status-143.json` 的 SHA256 為 `0bd3589783709b21ad1f4ee4131598886a602cd91258e23e79b6dd90e3247199`，可與 `.tmp/ops35/formal-payload-probe.log` 一起核對。
+
+## 更新入口的主機檢查
+
+第二輪發現單步入口原本只比對版本和檔案指紋。正式機在同步後也有同版檔案，所以這些條件無法識別執行位置。已在 `apply` 取得鎖或建立目錄前，加上與首輪相同的開發機 hostname 檢查。
+
+隔離探針以同一個模擬的正式機 hostname 執行兩版。原版走到載入現役產生器的探針停止點。修正版在那之前即拒絕正式或未知 hostname，並允許開發機 hostname 進入原有前置驗證。輸出保存在 `.tmp/ops35/authority-host-probe.log`。原執行版以 `.tmp/ops35/refresh-presentation-executed.py` 保留，SHA256 `d45d329cef09e78c17f80eb36e79f9c93b47a838e039b80a2c87fce8e8f0a124`。加上檢查的入口 SHA256 為 `4759e8c0b03f97b1f137f249775ec1d7a44f1266dbb0fc92ac0e3c8bbd9d8018`，本次只做隔離驗證，兩端現役維持已驗過的 revision 143。
+
+## 驗收限制
+
+Maps 的 Cloud Asset 索引查詢失敗，原因未獨立確認。現役頁把索引未取得與 Compute API 未啟用寫在同一列，兩項查詢的證據界線以上表及原生收據為準。
