@@ -13,9 +13,10 @@ assert(program, 'pinned extracted program required');
 const { productionMonitor, requestUnix } = await import(pathToFileURL(resolve(program, 'scripts/imap/production-monitor.mjs')));
 const at = minutes => new Date(Date.UTC(2026, 10, 20, 15, minutes));
 
-function stopReader() {
+function stopReader(count = 3) {
   const receipts = {};
   for (const [index, minute] of [-25, -15, -5].entries()) {
+    if (index >= count) break;
     const attemptId = `00000000-0000-4000-a000-00000000000${index}`;
     const startedAt = at(minute).toISOString();
     const identity = { schema: 'imap.attempt/v1', attemptId, startedAt };
@@ -68,7 +69,8 @@ async function offline(t, scenarios) {
     socketFile, payload: { action: 'send', event_id: id, text }, timeoutMs: 1000,
   });
   const root = join(area, 'state');
-  const poll = minutes => productionMonitor({ root, reader: stopReader(), now: at(minutes), mode: 'mock', sender });
+  const poll = (minutes, count) => productionMonitor({ root, reader: stopReader(count),
+    now: at(minutes), mode: 'mock', sender });
   const state = () => readFile(join(root, 'outbox.json'), 'utf8').then(JSON.parse);
   return { area, root, sender, received, accepted, poll, state };
 }
@@ -83,6 +85,35 @@ test('three scheduled STOP receipts send one event to a local socket, including 
   const outbox = (await f.state()).outbox;
   assert.deepEqual(outbox.map(e => [e.type, e.state, e.attempts]), [['consecutive-stops', 'mock-sent', 1]]);
   assert.match(outbox[0].text, /停止 reasonCode：G-CAL-01/);
+});
+
+test('when each STOP arrives after a separate poll, send two singles and one summary using three IDs', async t => {
+  const f = await offline(t, ['accept', 'accept', 'accept', 'accept']);
+  // The no-site fixture registers its independent diagnostic before any STOP.
+  assert.deepEqual((await f.poll(-30, 0)).events, ['reader-unavailable']);
+  assert.deepEqual((await f.poll(-20, 1)).events, ['single-failure']);
+  assert.deepEqual((await f.poll(-10, 2)).events, ['single-failure']);
+  assert.deepEqual((await f.poll(0, 3)).events, ['consecutive-stops']);
+  assert.deepEqual((await f.poll(10, 3)).delivery, []);
+  const ids = (await f.state()).outbox.filter(event => event.type !== 'reader-unavailable').map(event => event.id);
+  assert.equal(ids.length, 3);
+  assert.deepEqual(f.received.slice(1), ids);
+  assert.equal(new Set(ids).size, 3);
+});
+
+test('a pre-cutover STOP first observed after cutover is eligible because it was not in outbox', async t => {
+  const f = await offline(t, ['accept']);
+  const cutover = at(-1);
+  const reader = stopReader();
+  const inventory = JSON.parse(await reader('attempt-files')).names;
+  for (const name of inventory.filter(name => name.endsWith('-finish.json'))) {
+    const finish = JSON.parse(await reader('attempt ' + name));
+    assert.ok(new Date(finish.finishedAt) < cutover);
+  }
+  await f.poll(0);
+  const [event] = (await f.state()).outbox;
+  assert.ok(new Date(event.createdAt) > cutover);
+  assert.deepEqual(f.received, [event.id]);
 });
 
 test('fresh independent heartbeat emits no event and never opens the destination', async t => {

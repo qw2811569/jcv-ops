@@ -18,11 +18,12 @@ class HistoryWait(RuntimeError):
     pass
 
 
-def history_window(now, seconds=SAFE_SECONDS):
+def history_window(now, seconds=SAFE_SECONDS, actual_triggers=()):
     now = now.astimezone(TAIPEI)
     if now.minute not in {*range(14, 27), *range(44, 57)}:
         raise HistoryWait('start_outside_window')
-    points = [now.replace(minute=m, second=0, microsecond=0) + timedelta(hours=h)
+    points = [*actual_triggers]
+    points += [now.replace(minute=m, second=0, microsecond=0) + timedelta(hours=h)
               for m in (5, 35) for h in (-1, 0, 1)]
     # The brief lists 10:00 for weekends. Keep the evening times guarded daily.
     schedule = [(18, 30), (20, 0), (22, 40)]
@@ -30,6 +31,27 @@ def history_window(now, seconds=SAFE_SECONDS):
     points.extend(now.replace(hour=h, minute=m, second=0, microsecond=0) for h, m in schedule)
     if any(-480 <= (point - now).total_seconds() <= 480 + seconds for point in points):
         raise HistoryWait('producer_window')
+
+
+def history_actual_triggers(snapshot):
+    triggers = []
+    for name in PRODUCER_UNITS:
+        if not name.endswith('.timer'):
+            continue
+        unit = snapshot['units'][name]
+        if unit['LoadState'] == 'not-found':
+            continue
+        if unit['LoadState'] != 'loaded':
+            raise RuntimeError('history_timer_load_state')
+        for prop in ('LastTriggerUSec', 'NextElapseUSecRealtime'):
+            value = unit.get(prop)
+            if value in {None, '', '0', 'n/a'}:
+                continue
+            code, stdout = command(['/usr/bin/date', '--date=' + value, '+%s'])
+            if code != 0 or not stdout.strip().isdigit():
+                raise RuntimeError('history_actual_trigger')
+            triggers.append(datetime.fromtimestamp(int(stdout.strip()), timezone.utc))
+    return triggers
 
 
 def history_time(text):
@@ -149,9 +171,11 @@ def project_outbox():
 
 def history_main():
     try:
-        history_window(datetime.now(timezone.utc))
+        began = datetime.now(timezone.utc)
+        history_window(began)
         set_deadline(time.monotonic() + SAFE_SECONDS)
         snapshot = inspect()
+        history_window(began, actual_triggers=history_actual_triggers(snapshot))
         if any(snapshot['units'][u].get('ActiveState') in {'active', 'activating', 'deactivating'}
                for u in PRODUCER_UNITS if u.endswith('.service')):
             raise HistoryWait('producer_busy')

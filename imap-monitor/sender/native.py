@@ -7,6 +7,9 @@ TERMINAL = {'sent', 'mock-sent', 'unconfirmed'}
 PENDING = {'pending', 'disabled', 'retry', 'rate_limited', 'dispatching'}
 WRITE_ACTIONS = {'backup', 'stage', 'activate', 'rollback'}
 CANDIDATE_BASENAME = '90-ops38-sender.conf'
+MUTATION_STARTED = False
+CUTOVER_STARTED = False
+OUTBOX_LIMIT = 16 * 1024 * 1024
 
 
 def dropin(unit):
@@ -60,7 +63,7 @@ def scope(snapshot, allow_applied=False):
         path = SYSTEM / unit
         meta = path.lstat()
         require(stat.S_ISREG(meta.st_mode) and meta.st_uid == 0 and stat.S_IMODE(meta.st_mode) == 0o644
-                and path.read_bytes() == ASSETS[unit], 'ops17_base_unit_drift:' + unit)
+                and path.read_text() == ASSETS[unit], 'ops17_base_unit_drift:' + unit)
         values = snapshot['units'][unit]
         require(values['FragmentPath'] == str(path), 'effective_fragment_drift')
         effective = values.get('DropInPaths', '').split()
@@ -148,7 +151,7 @@ def lock_outboxes():
 def atomic_state(path, state, uid, gid):
     """Preserve the monitor UID/GID before the replacement becomes visible."""
     raw = (json.dumps(state, ensure_ascii=False, separators=(',', ':')) + '\n').encode()
-    require(len(raw) <= 16 * 1024 * 1024, 'outbox_limit')
+    require(len(raw) <= OUTBOX_LIMIT, 'outbox_limit')
     fd, target = tempfile.mkstemp(prefix='.ops38-', dir=path.parent)
     try:
         with os.fdopen(fd, 'wb') as stream:
@@ -168,15 +171,51 @@ def atomic_state(path, state, uid, gid):
             os.unlink(target)
 
 
+def read_outbox_file(path, *, uid, gid):
+    check_deadline()
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NOATIME | os.O_NONBLOCK), 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == uid and info.st_gid == gid
+                and stat.S_IMODE(info.st_mode) == 0o600 and info.st_size <= OUTBOX_LIMIT, 'outbox_file_identity')
+        raw = stream.read(OUTBOX_LIMIT + 1)
+    require(len(raw) == info.st_size <= OUTBOX_LIMIT, 'outbox_size')
+    check_deadline()
+    return raw, {'uid': info.st_uid, 'gid': info.st_gid, 'mode': '0600',
+                 'inode': info.st_ino, 'size': len(raw), 'sha256': INSPECT['sha'](raw)}
+
+
+def queue_backup_status():
+    marker = POINT / 'queues-backed-up.json'
+    if not marker.exists() and not marker.is_symlink():
+        require(not (POINT / 'activated.json').exists()
+                and all(not dropin(u).exists() and not dropin(u).is_symlink() for u in MONITORS),
+                'backup_missing_after_cutover')
+        return 'interrupted_before_outbox_replacement'
+    rows = load(POINT, marker.name)
+    require(set(rows) == {root.name for root in OUTBOXES}, 'outbox_backup_set')
+    for key, expected in rows.items():
+        _, saved = read_outbox_file(POINT / (key + '-outbox.original'), uid=0, gid=0)
+        require(all(saved[field] == expected[field] for field in ['size', 'sha256']), 'outbox_backup_drift')
+    return 'complete_verified'
+
+
 def preactivation_queues():
     account = pwd.getpwnam('jcv-imap-monitor')
-    queues = {}
+    queues, rows = {}, {}
     for root in OUTBOXES:
+        directory = root.lstat()
+        require(stat.S_ISDIR(directory.st_mode) and directory.st_uid == account.pw_uid
+                and directory.st_gid == account.pw_gid and stat.S_IMODE(directory.st_mode) == 0o700,
+                'outbox_directory_identity')
         path = root / 'outbox.json'
-        state, digest = private_json(path, limit=16 * 1024 * 1024)
-        require(path.lstat().st_gid == account.pw_gid, 'monitor_outbox_group')
-        save(POINT, root.name + '-before-activation.json', {'sourceSha256': digest, 'original': state})
+        raw, rows[root.name] = read_outbox_file(path, uid=account.pw_uid, gid=account.pw_gid)
+        backup = POINT / (root.name + '-outbox.original')
+        require(not backup.exists() and not backup.is_symlink(), 'outbox_backup_exists')
+        atomic(backup, raw)
+        state = json.loads(raw)
         queues[path] = (state, preserve_queue(state))
+    save(POINT, 'queues-backed-up.json', rows)
+    require(queue_backup_status() == 'complete_verified', 'outbox_backup_incomplete')
     return account, queues
 
 
@@ -269,7 +308,9 @@ def live_poll_readback(snapshot):
 def restore_disabled(snapshot):
     verify_baseline(snapshot)
     scope(snapshot, allow_applied=True)
-    require(load(POINT, 'activation-intent.json')['controlSha256'] == SEAL, 'rollback_intent')
+    intent = load(POINT, 'activation-intent.json')
+    owned_dirs = {str(dropin(unit).parent) for unit in MONITORS}
+    require(intent['controlSha256'] == SEAL and set(intent['createdDropinDirs']) == owned_dirs, 'rollback_intent')
     if (POINT / 'rolled-back.json').exists():
         raise RuntimeError('already_rolled_back')
     wait_monitor_idle()
@@ -280,6 +321,8 @@ def restore_disabled(snapshot):
         config = dropin(unit)
         if config.exists():
             config.unlink()
+        if config.parent.exists():
+            config.parent.rmdir()
     run('systemctl', 'daemon-reload')
     restored = current_snapshot()
     scope(restored)
@@ -289,8 +332,10 @@ def restore_disabled(snapshot):
     save(POINT, 'rolled-back.json', {'controlSha256': SEAL})
 
 
-def apply(action):
+def apply(action, began):
+    global MUTATION_STARTED, CUTOVER_STARTED
     snapshot = current_snapshot()
+    INSPECT['history_window'](began, actual_triggers=INSPECT['history_actual_triggers'](snapshot))
     if action in {'inspect', 'backup', 'stage', 'activate'}:
         scope(snapshot)
         assert_timers(snapshot)
@@ -299,6 +344,8 @@ def apply(action):
         return 'SENDER_PREFLIGHT_READ_ONLY', {}
     if action == 'backup':
         real_directory(POINT.parent, 0o755)
+        require(not POINT.exists() and not POINT.is_symlink(), 'sender_restore_point_exists')
+        MUTATION_STARTED = True
         POINT.mkdir(mode=0o700)
         save(POINT, 'backup.json', {'controlSha256': SEAL, 'protected': baseline(snapshot)})
         return 'SENDER_BASELINE_BACKED_UP', {}
@@ -308,6 +355,7 @@ def apply(action):
         for unit, raw in CANDIDATE.items():
             path = POINT / (unit + '.conf')
             require(not path.exists() and not path.is_symlink(), 'candidate_staging_exists')
+            MUTATION_STARTED = True
             atomic(path, raw)
         save(POINT, 'staged.json', {'controlSha256': SEAL,
                                      'dropinSha256': {u: INSPECT['sha'](c) for u, c in CANDIDATE.items()}})
@@ -322,40 +370,74 @@ def apply(action):
             require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and stat.S_IMODE(info.st_mode) == 0o600
                     and candidate.read_bytes() == raw, 'staged_candidate_drift')
         wait_monitor_idle()
-        save(POINT, 'activation-intent.json', {'controlSha256': SEAL, 'replayOldEvents': False})
+        require(not (POINT / 'activation-intent.json').exists(), 'activation_intent_exists_recovery_required')
+        MUTATION_STARTED = True
+        save(POINT, 'activation-intent.json', {'controlSha256': SEAL, 'replayExistingOutbox': False,
+                                              'createdDropinDirs': [str(dropin(u).parent) for u in MONITORS]})
+        CUTOVER_STARTED = True
         return 'SENDER_ENABLED_AWAIT_NATURAL_POLL', install_candidate()
     if action == 'verify':
         wait_monitor_idle()
         effective_candidate(snapshot)
         broker_check(snapshot)
+        require(queue_backup_status() == 'complete_verified', 'outbox_backup_incomplete')
         return 'SENDER_LIVE_POLL_CONFIRMED', {'reports': live_poll_readback(snapshot)}
     require(load(POINT, 'activation-intent.json')['controlSha256'] == SEAL, 'rollback_intent')
     require(not (POINT / 'rolled-back.json').exists(), 'already_rolled_back')
     scope(snapshot, allow_applied=True)
+    backup = queue_backup_status()
     if action == 'rollback-check':
-        return 'SENDER_ROLLBACK_CHECKED_READ_ONLY', {}
+        status = ('SENDER_ROLLBACK_CHECKED_READ_ONLY' if backup == 'complete_verified'
+                  else 'SENDER_INTERRUPTED_ACTIVATION_CHECKED_READ_ONLY')
+        return status, {'backupStatus': backup}
+    MUTATION_STARTED = True
     restore_disabled(snapshot)
-    return 'SENDER_DISABLED_RESTORED', {}
+    return 'SENDER_DISABLED_RESTORED', {'backupStatus': backup}
 
 
 def sender_main(action):
-    global OPERATION_DEADLINE
+    global OPERATION_DEADLINE, MUTATION_STARTED, CUTOVER_STARTED
     fds = []
+    MUTATION_STARTED = CUTOVER_STARTED = False
+    recovery = None
     try:
-        INSPECT['history_window'](datetime.now(timezone.utc))
+        began = datetime.now(timezone.utc)
+        INSPECT['history_window'](began)
         OPERATION_DEADLINE = time.monotonic() + 95
         INSPECT['set_deadline'](OPERATION_DEADLINE)
         INSPECT['WindowWait'] = WindowWait
         if action in WRITE_ACTIONS:
             # Keep OPS-17's producer/timer/lock gate with the shorter OPS-38 bound.
             _, fds = operational_guard('stage')
-        status, detail = apply(action)
-        print(json.dumps({'status': status, 'restorePoint': str(POINT), **detail}, separators=(',', ':')))
+        final_deadline = OPERATION_DEADLINE
+        if action == 'activate':
+            OPERATION_DEADLINE -= 25
+            INSPECT['set_deadline'](OPERATION_DEADLINE)
+        try:
+            status, detail = apply(action, began)
+        except Exception:
+            if CUTOVER_STARTED:
+                OPERATION_DEADLINE = final_deadline
+                INSPECT['set_deadline'](OPERATION_DEADLINE)
+                try:
+                    restore_disabled(current_snapshot())
+                except Exception:
+                    recovery = 'rollback_check_required'
+                else:
+                    recovery = 'disabled_monitor_restored'
+            raise
+        print(json.dumps({'status': status, 'restorePoint': str(POINT),
+                          'mutationStarted': MUTATION_STARTED, **detail}, separators=(',', ':')))
     except (INSPECT['HistoryWait'], WindowWait, BlockingIOError) as error:
-        print(json.dumps({'status': 'WAIT_WINDOW', 'reason': str(error)}))
-        raise SystemExit(75)
+        if not MUTATION_STARTED:
+            print(json.dumps({'status': 'WAIT_WINDOW', 'reason': str(error), 'mutationStarted': False}))
+            raise SystemExit(75)
+        print(json.dumps({'status': 'STOP', 'reason': str(error), 'mutationStarted': True,
+                          'recovery': recovery}))
+        raise SystemExit(2)
     except Exception as error:
-        print(json.dumps({'status': 'STOP', 'reason': str(error) if isinstance(error, RuntimeError) else type(error).__name__}))
+        print(json.dumps({'status': 'STOP', 'reason': str(error) if isinstance(error, RuntimeError) else type(error).__name__,
+                          'mutationStarted': MUTATION_STARTED, 'recovery': recovery}))
         raise SystemExit(2)
     finally:
         for fd in fds:

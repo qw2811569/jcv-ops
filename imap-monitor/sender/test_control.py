@@ -1,8 +1,12 @@
 """OPS-38 local control tests. Do not run the compiled remote wrapper."""
 from datetime import datetime
+from contextlib import redirect_stdout
+import io
 import json
+import os
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -55,13 +59,14 @@ class SenderControl(unittest.TestCase):
         def offline(_):
             raise RuntimeError('approved_broker_socket_unavailable')
 
-        with patch.dict(CONTROL, current_snapshot=dict, scope=lambda _: None,
+        snapshot = {'units': {name: {'LoadState': 'not-found'} for name in INSPECT['PRODUCER_UNITS']}}
+        with patch.dict(CONTROL, current_snapshot=lambda: snapshot, scope=lambda _: None,
                         assert_timers=lambda _: None, broker_check=offline,
                         save=lambda *args: self.fail('no writes without broker')):
             for action in ['inspect', 'backup', 'stage', 'activate']:
                 with self.subTest(action=action):
                     with self.assertRaisesRegex(RuntimeError, 'approved_broker_socket_unavailable'):
-                        CONTROL['apply'](action)
+                        CONTROL['apply'](action, datetime.fromisoformat('2026-11-22T01:14:00+08:00'))
 
     def test_live_scope_cannot_accept_extra_bind_or_missing_reader(self):
         fields = {'liveFlagsPresent': True, 'ExecStartPreCount': 0, 'TemporaryFileSystem': '/run:ro',
@@ -87,6 +92,124 @@ class SenderControl(unittest.TestCase):
                      '2026-11-22T01:26:45+08:00', '2026-11-23T15:44:00+08:00'):
             with self.subTest(when=when), self.assertRaises(INSPECT['HistoryWait']):
                 INSPECT['history_window'](datetime.fromisoformat(when))
+        started = datetime.fromisoformat('2026-11-23T15:21:00+08:00')
+        actual = datetime.fromisoformat('2026-11-23T15:16:00+08:00')
+        INSPECT['history_window'](started)
+        rows = {name: {'LoadState': 'not-found'} for name in INSPECT['PRODUCER_UNITS']}
+        rows['jcv-imap.timer'] = {'LoadState': 'loaded', 'LastTriggerUSec': actual.isoformat()}
+        with patch.dict(INSPECT, command=lambda argv: [0, str(int(actual.timestamp()))]):
+            effective = INSPECT['history_actual_triggers']({'units': rows})
+        self.assertEqual(effective, [actual])
+        with self.assertRaises(INSPECT['HistoryWait']):
+            INSPECT['history_window'](started, actual_triggers=effective)
+
+    def test_preflight_and_partial_rollback_use_the_actual_injected_unit_bytes(self):
+        wrapper = OPERATE['native_wrapper'](FILES, 'activate', 'test-seal')
+        namespace = {}
+        exec(wrapper.rsplit("controller['sender_main']", 1)[0], namespace)
+        ctl, inspected = namespace['controller'], namespace['INSPECT']
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            point = root / 'point'
+            point.mkdir()
+            for name, asset in namespace['ASSETS'].items():
+                (root / name).write_text(asset)
+                (root / name).chmod(0o644)
+            clock = datetime.fromisoformat('2026-11-22T01:14:00+08:00')
+            producers = {name: {'LoadState': 'not-found'} for name in inspected['PRODUCER_UNITS']}
+            calls = []
+
+            def monitor_status(name):
+                heartbeat = 'heartbeat' in name
+                service = {
+                    'FragmentPath': str(root / name), 'DropInPaths': '',
+                    'liveFlagsPresent': False, 'WorkingDirectory': str(ctl['ROOT'] / 'current'),
+                    'ProtectSystem': 'strict', 'ProtectHome': 'yes', 'NoNewPrivileges': 'yes',
+                    'TemporaryFileSystem': '/run:ro', 'senderPathPreflight': True, 'namespacePreflight': True,
+                    'BindReadOnlyPaths': '' if heartbeat else '/run/jcv-imap-reader',
+                    'User': 'jcv-imap-monitor', 'Group': 'jcv-imap-monitor',
+                    'ReadWritePaths': str(ctl['HEARTBEAT'] if heartbeat else ctl['STATE']),
+                    'InaccessiblePaths': '/var/lib/jcv-imap /srv/jcv-imap/site',
+                    'UnitFileState': 'enabled', 'ActiveState': 'active',
+                    'NextElapseUSecRealtime': 'fixture next trigger',
+                }
+                if name == 'jcv-imap-reader.service':
+                    service.update(User='root', Group='jcv-imap-readers', ReadWritePaths='/run/jcv-imap-reader')
+                path = ctl['dropin'](name)
+                if path.exists():
+                    service.update(DropInPaths=str(path), liveFlagsPresent=True)
+                return service
+
+            def snapshot():
+                return {'units': {**producers, **{unit: monitor_status(unit) for unit in ctl['UNITS']}}}
+
+            lstat = Path.lstat
+
+            def modeled_root_owner(path):
+                actual = lstat(path)
+                return SimpleNamespace(st_mode=actual.st_mode, st_uid=0)
+
+            intent = {'controlSha256': 'test-seal'}
+            with patch.dict(ctl, SYSTEM=root, POINT=point, current_snapshot=snapshot,
+                            broker_check=lambda _: None, verify_baseline=lambda _: None,
+                            wait_monitor_idle=lambda: None, real_directory=lambda *_args: None,
+                            run=lambda *args: calls.append(args), save=lambda *_args: None,
+                            load=lambda *_args: intent), patch.object(Path, 'lstat', modeled_root_owner), \
+                    patch.dict(inspected, units=lambda names: {name: monitor_status(name) for name in names}):
+                intent['createdDropinDirs'] = [str(ctl['dropin'](name).parent) for name in ctl['MONITORS']]
+                self.assertEqual(ctl['apply']('inspect', clock)[0], 'SENDER_PREFLIGHT_READ_ONLY')
+                partial = ctl['dropin'](ctl['MONITORS'][0])
+                partial.parent.mkdir()
+                partial.write_bytes(ctl['CANDIDATE'][ctl['MONITORS'][0]])
+                partial.chmod(0o644)
+                ctl['restore_disabled'](snapshot())
+                self.assertFalse(partial.parent.exists())
+                self.assertEqual(calls[-1], ('systemctl', 'start', *ctl['TIMERS']))
+
+    def test_cutover_failure_after_timer_stop_reports_recovery_instead_of_wait(self):
+        calls = []
+
+        def break_after_stop(_action, _began):
+            CONTROL.update(MUTATION_STARTED=True, CUTOVER_STARTED=True)
+            calls.append('timers-stopped')
+            raise CONTROL['WindowWait']('monitor_poll_in_progress')
+
+        output = io.StringIO()
+        with patch.dict(CONTROL, operational_guard=lambda _: ('', []), apply=break_after_stop,
+                        current_snapshot=dict, restore_disabled=lambda _: calls.append('timers-restored')), \
+                patch.dict(INSPECT, history_window=lambda _: None), redirect_stdout(output):
+            with self.assertRaises(SystemExit) as raised:
+                CONTROL['sender_main']('activate')
+        self.assertEqual(raised.exception.code, 2)
+        self.assertEqual(calls, ['timers-stopped', 'timers-restored'])
+        self.assertEqual(json.loads(output.getvalue()), {'status': 'STOP', 'reason': 'monitor_poll_in_progress',
+                                                        'mutationStarted': True, 'recovery': 'disabled_monitor_restored'})
+
+    def test_rollback_check_distinguishes_incomplete_or_drifted_raw_backup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            point = Path(directory)
+            with patch.dict(CONTROL, POINT=point, SYSTEM=point):
+                self.assertEqual(CONTROL['queue_backup_status'](), 'interrupted_before_outbox_replacement')
+                marker = point / 'queues-backed-up.json'
+                marker.touch()
+                names = {root.name for root in CONTROL['OUTBOXES']}
+                expected = {name: {'sha256': 'original', 'size': 42} for name in names}
+                with patch.dict(CONTROL, load=lambda *_: expected,
+                                read_outbox_file=lambda *_args, **_kwargs: (b'', {'sha256': 'different', 'size': 42})):
+                    with self.assertRaisesRegex(RuntimeError, 'outbox_backup_drift'):
+                        CONTROL['queue_backup_status']()
+                with patch.dict(CONTROL, load=lambda *_: expected,
+                                read_outbox_file=lambda *_args, **_kwargs: (b'', {'sha256': 'original', 'size': 42})):
+                    self.assertEqual(CONTROL['queue_backup_status'](), 'complete_verified')
+                raw = b'{ "schema" : "imap.monitor/v1" }\n'
+                outbox = point / 'outbox.json'
+                outbox.write_bytes(raw)
+                outbox.chmod(0o600)
+                with patch.dict(CONTROL, OPERATION_DEADLINE=None):
+                    actual, meta = CONTROL['read_outbox_file'](outbox, uid=os.getuid(), gid=os.getgid())
+                self.assertEqual(actual, raw)
+                self.assertEqual(meta['sha256'], INSPECT['sha'](raw))
+                self.assertEqual(meta['mode'], '0600')
 
 
 if __name__ == '__main__':

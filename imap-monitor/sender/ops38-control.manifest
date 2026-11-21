@@ -10,11 +10,11 @@
     "package.py": "415d578a0a335b3a6a505a598861edab3ac259585bc273a3a1a84be39852a435",
     "sender/jcv-imap-monitor-heartbeat.service.conf": "ff29f9885529cadf0e5e44bde5a959f2206b0e303b489eefa47b5e68226e86f1",
     "sender/jcv-imap-monitor.service.conf": "49bc47cde283aed24f164406fe067643aa0332f10a2ca044aec86e3f555d8972",
-    "sender/native.py": "c1a7c018d2b1de41fc5d6b424a45fc70728dc7c63a96eea27cebe3c5a7082728",
+    "sender/native.py": "73da41e4cae2a3cde6d6028a0bf4891fb8395a10d0eb3b8ae32126d926abb227",
     "sender/offline-check.py": "188d09b02626670e8ffbd732e8ef294990c67a37f9c518f3b0326c8190cbc9c8",
-    "sender/offline.test.mjs": "90ce32f8c1b09d6e4bc0bedf2fa033130d6744110806d37bed1f7cc59f88f274",
-    "sender/operate.py": "ce416af3a67466fe659a1c6d1cd508347234c043246b1e83aee912fad6f3671b",
-    "stop-history.py": "ad2881bcc0b10f1b7b4adbb380d990d708310b1dbb33b332814ad176b805253f"
+    "sender/offline.test.mjs": "76a47201424fa16656f55e4ec499a0cfc8b86ca7916ecf0f0d84b5d8daf54d68",
+    "sender/operate.py": "1c3d10565474425176a603c712604435714bf62ebd6eac62e7308918e9b94c3f",
+    "stop-history.py": "df7cf10de56a16631178e2f58715d4ff7c86cbf67a254d8e787aab7802931a8b"
   },
   "schema": "imap.ops38-sender-control/v1"
 }

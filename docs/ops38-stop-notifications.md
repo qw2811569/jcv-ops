@@ -36,10 +36,10 @@ python3 /home/chenkuichen/.config/jcv-development/shared-context.py check
 
 ```sh
 python3 -B imap-monitor/build-control.py --inspect --stop-history
-python3 -B imap-monitor/outer-operate.py inspect --stop-history --expected-control-sha f55f660463eff6a36d78cb4b2240e7556ab23b654248da752a9f060f8922a3e8
+python3 -B imap-monitor/outer-operate.py inspect --stop-history --expected-control-sha 65ffa19b41939c973d9474fcf99476fc7a6fe7385702b7f204ec2f817254e57f
 ```
 
-第一行印出的清單 SHA 必須相符。第二行預期最後非空行 JSON 的 `status=OPS38_STOP_HISTORY_READ_ONLY`、`mutationStarted=false`，程序 exit 0。其他狀態先看原件。台北時間只在 :14–:26、:44–:56 開始，並留足操作時間。避開 watchdog :05／:35、平日 15:10、15:40、16:10、16:40、18:30、20:00、22:40 及週末 10:00 前後各 8 分鐘。若現場發布服務未空閒，`WAIT_WINDOW`／75 到下一個窗口再跑。
+第一行印出的清單 SHA 必須相符。第二行預期最後非空行 JSON 的 `status=OPS38_STOP_HISTORY_READ_ONLY`、`mutationStarted=false`，程序 exit 0。其他狀態先看原件。台北時間只在 :14–:26、:44–:56 開始，並留足操作時間。避開 watchdog :05／:35、平日 15:10、15:40、16:10、16:40、18:30、20:00、22:40 及週末 10:00 前後各 8 分鐘。程式另核正式 timer 實際上次和下次觸發的時間。若時間太近或正式發布服務未空閒，`WAIT_WINDOW`／75 到下一個窗口再跑。
 
 ## 通知送到哪裡
 
@@ -50,7 +50,7 @@ python3 -B imap-monitor/outer-operate.py inspect --stop-history --expected-contr
 
 P3 路徑沿目前 repo 的 `podcast/tools/serve-imap-alert.mjs`、`send-imap-alert.mjs` 和 JC-53 的 `2026-11-15-production-monitor-handoff.md`。正式唯讀顯示 broker socket 不存在。應由 P3 主責確認已核准的服務版本、master 通知設定及現有收件人，再提供 `check` 回覆。這項回覆只查設定，仍須真人確認手機收到。GitHub 先保留給 Assistant 人工追蹤，還沒有寫入接線。參照 [GitHub 方案](https://docs.github.com/en/get-started/learning-about-github/githubs-plans#github-free-for-personal-accounts) 和 [GitHub 建立 issue API](https://docs.github.com/en/rest/issues/issues#create-an-issue)。兩種路徑若都依賴正式機主動送出，整台機器停機時都收不到。
 
-本人只需決定一件事：P3 接線就緒後，是否同意通知送原 Telegram 收件人，並只送切換後的新事件。建議同意這組做法，舊事件完整留存供追查，避免一次灌進歷史告警。現有仍在延續的事故可能要等新的事故或另行核准的測試訊息才會推到手機。
+本人等 P3 接線就緒後決定一件事。建議同意送給原 Telegram 收件人，已經入列的舊告警留存、先不補送。切換後監看首次入列的事件可送出，其中可能有剛完成但前一輪還沒看到的 STOP。已經有彙總事件的舊事故會繼續用原 ID，可能要等新事故或另行核准的測試訊息才會推到手機。
 
 ## 候選包與離線驗收
 
@@ -62,7 +62,7 @@ python3 -B imap-monitor/sender/test_control.py
 python3 -B scripts/check.py
 ```
 
-離線結果為同一事故只收 1 則，健康心跳收 0 則。目的地明確拒絕、尚未認領時，監看等 10 分鐘後用同 ID 重試。若網路或 socket 斷線且無法知道對方是否已收，監看留 `unconfirmed`，即「通知狀態未確認」，不盲目補送。正式機須由 Assistant 巡檢未確認事件與 broker 可用性。測試用本機收送成功，正式 systemd 生效、Telegram 實送及手機實收仍須另外查證。
+離線測到三場 STOP 在同一輪首次出現時，送一則彙總。逐場出現時，依現役規則先送兩則單場，再送一則彙總，各自有不同 ID。兩種情況重跑都不重送同一 ID。健康心跳收零則。測試也確認切換前剛完成、切換後才入列的 STOP 可送。目的地明確拒絕、尚未認領時，監看等 10 分鐘後用同 ID 重試。若網路或 socket 斷線且無法知道對方是否已收，監看留 `unconfirmed`，即「通知狀態未確認」，不盲目補送。正式機須由 Assistant 巡檢未確認事件與 broker 可用性。測試用本機收送成功，正式 systemd 生效、Telegram 實送及手機實收仍須另外查證。
 
 ## 正式上線卡
 
@@ -71,7 +71,7 @@ python3 -B scripts/check.py
 從已審查版本的 repo root 逐條執行。每步都驗 exit 0 與表中的最後非空 JSON 行。收據寫開發機 `.tmp/ops38-sender-receipts/`。
 
 ```sh
-pin=586682a71570333df2e7c103d9f651a845ee649f92d2b3c2f0af0a1dfd6f986b
+pin=f5506d0f9c8b98addf36c2a0a92008013b47d4ab37ccaa424358961e7bccef49
 python3 -B imap-monitor/sender/operate.py inspect --expected-control-sha "$pin" --deployment-approved-new-events-only
 python3 -B imap-monitor/sender/operate.py backup --expected-control-sha "$pin" --deployment-approved-new-events-only
 python3 -B imap-monitor/sender/operate.py stage --expected-control-sha "$pin" --deployment-approved-new-events-only
@@ -85,8 +85,10 @@ python3 -B imap-monitor/sender/operate.py rollback-check --expected-control-sha 
 | inspect | `SENDER_PREFLIGHT_READ_ONLY` | 核現役監看、有效權限、套件和原 P3 入口。以監看帳號連 socket，僅查設定 |
 | backup | `SENDER_BASELINE_BACKED_UP` | 封存固定回復點 `/opt/jcv-imap-monitor/backups/ops38-sender-v1` 的保護指紋 |
 | stage | `SENDER_CANDIDATE_STAGED` | 在回復點放兩份候選設定，核清單指紋。排程照常 |
-| activate | `SENDER_ENABLED_AWAIT_NATURAL_POLL` | 暫停兩個監看 timer，先備份兩份 outbox，再保留並標記未確認的歷史事件。啟用兩份設定並恢復 timer |
+| activate | `SENDER_ENABLED_AWAIT_NATURAL_POLL` | 暫停兩個監看 timer，兩份 outbox 的原始 bytes 與權限、雜湊先寫入回復點並讀回核對。標記已入列的待送事件，再啟用兩份設定並恢復 timer |
 | verify | `SENDER_LIVE_POLL_CONFIRMED` | 等兩個監看都自然跑一輪。核正式套件、實際生效設定、broker 回覆、最新 journal 與是否還有通知未確認 |
-| rollback-check | `SENDER_ROLLBACK_CHECKED_READ_ONLY` | 核原監看設定與回復點，確認可撤回的檔案只屬本案，維持已啟用狀態 |
+| rollback-check | `SENDER_ROLLBACK_CHECKED_READ_ONLY` | 核原監看設定、完整原始 outbox 備份與回復點，確認可撤回的檔案只屬本案 |
+
+啟用中途失敗時，程式會在本次安全時限內嘗試還原原監看並重啟兩個 timer。`STOP`／2 的 `recovery=disabled_monitor_restored` 表示它已還原。若回 `rollback_check_required` 或連線中斷，先用 `rollback-check` 查正式現場，勿重跑 `activate`。若尚未換過 outbox 且備份中斷，預期 `SENDER_INTERRUPTED_ACTIVATION_CHECKED_READ_ONLY`、`backupStatus=interrupted_before_outbox_replacement`，表示可檢查原設定回復，仍缺完整備份。只有完整備份通過雜湊才回正常 `SENDER_ROLLBACK_CHECKED_READ_ONLY`。
 
 有正式回復授權時，先新跑一次 `rollback-check`，再照同一清單 SHA 跑 `rollback`。預期 `SENDER_DISABLED_RESTORED`。回復撤除這兩份 drop-in 並重啟監看 timer，送過的 ID 與目前 outbox 留原狀。活躍事故維持原 ID。回復後只能用本案回復收據和下一次自然監看讀回查證。OPS-17 的舊驗收要求從未送出或未確認，已不適合驗切換後的保留狀態。六步完成仍需額外的核准測試訊息和本人手機實收，才能確認有人收到。

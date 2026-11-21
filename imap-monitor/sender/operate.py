@@ -11,6 +11,7 @@ import shlex
 import subprocess
 from types import SimpleNamespace
 import uuid
+import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = ROOT / 'sender/ops38-control.manifest'
@@ -56,9 +57,10 @@ def native_wrapper(files, action, expected):
         return repr(base64.b64encode(raw).decode())
 
     def inject(raw, name, dictionary):
-        return f'exec(compile(base64.b64decode({quoted(raw)}), {name!r}, "exec"), {dictionary})\n'
+        compressed = quoted(zlib.compress(raw))
+        return f'exec(compile(zlib.decompress(base64.b64decode({compressed})), {name!r}, "exec"), {dictionary})\n'
 
-    wrapper = "import base64,json\nINSPECT={'__name__':'ops38_inspect'}\nPACKAGE={'__name__':'ops38_package'}\n"
+    wrapper = "import base64,json,zlib\nINSPECT={'__name__':'ops38_inspect'}\nPACKAGE={'__name__':'ops38_package'}\n"
     wrapper += inject(files['inspect.py'] + b'\n' + files['stop-history.py'], '<ops38-inspect>', 'INSPECT')
     wrapper += inject(files['package.py'], '<ops38-package>', 'PACKAGE')
     for var, contents in [
