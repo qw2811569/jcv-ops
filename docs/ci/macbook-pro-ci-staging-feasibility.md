@@ -4,7 +4,7 @@ CI／測試環境放 MacBook Pro：五個 repo 裡 0 個可直接搬、4 個要�
 
 ## 五庫能不能跑
 
-GitHub 上五庫同屬一個個人帳號，皆為 private。2026-11-21 五庫預設分支均回 `protected: false`，required status checks、branch rules、rulesets 三類唯讀端點均回 HTTP 403，理由是 private repo 須升級 Pro 或改公開。當天可見資料沒有 GitHub 在預設分支強制的清單，403 也無法讀出 ruleset 內容。表中的必驗工作依 repo 的合併工具、workflow 條件及 APP-43 交接。不能由這張表推定 GitHub 原生會攔合併。五庫都讀到 `CI_HOSTED_AVAILABLE`，只比對是否為字面 `true`，五庫皆為否。RS 的預設分支固定 hosted，值對這兩支 workflow 無作用。原始收據保留在[用量 JSON](macbook-pro-ci-usage.json)。 [GitHub 分支保護的方案限制][gh-protected]
+GitHub 上五庫同屬一個個人帳號，皆為 private。2026-11-21 五庫預設分支均回 `protected: false`，required status checks、branch rules、rulesets 三類唯讀端點均回 HTTP 403，理由是 private repo 須升級 Pro 或改公開。當天可見資料沒有 GitHub 在預設分支強制的清單，403 也無法讀出 ruleset 內容。表中的必驗工作依 repo 的合併工具、workflow 條件及 APP-43 交接。不能由這張表推定 GitHub 原生會攔合併。五庫都讀到 `CI_HOSTED_AVAILABLE`，以 GitHub Actions 的不分大小寫字串比較重查，五庫皆不等於 `true`。只存比較結果。 [GitHub 表達式比較規則][gh-expr]RS 的預設分支固定 hosted，值對這兩支 workflow 無作用。原始收據保留在[用量 JSON](macbook-pro-ci-usage.json)。 [GitHub 分支保護的方案限制][gh-protected]
 
 | Repo | 換機判斷 | 必驗工作、相依及要改的地方 |
 |---|---|---|
@@ -20,7 +20,7 @@ GitHub 預設分支的固定 SHA、分支標籤與工作時間見附表。P1 [CI
 
 ## 舊測試機誰在用
 
-`jcv-staging` 最後留存規格為 4 vCPU／16 GiB／150 GiB balanced，測完關機。P4 有真實 HTTPS、早版／完整版兩輪瀏覽器、離線回放和部署／回退證據。P2 橋接曾有共機健康讀回，已退役。P1 曾做 `staging-ci-1307` 的 runner bootstrap 原生驗收，並規劃 staging 佇列和部署，這些歷史收據不能證明一般 P1 開發今天依賴該 VM。P3 留有 D1 手機、驗證與故障復原計畫，環境頁標為停服，缺本輪真部署／登入證據。RS／OPS 未找到長駐在舊 VM 的使用證據。OPS-35 已解除計費，11/21 清單回空，逐機讀取遭拒，兩顆磁碟的現況和約 30 天的提醒都要視為未證實。 [OPS-35 原生讀回](../env/2026-11-21-ci-project-billing-disabled.md) · [P1 bootstrap 收據入口][p1-staging] · [P4 原生測試操作卡][p4-staging] · [P3 D1 舊計畫][p3-staging]
+`jcv-staging` 最後留存規格為 4 vCPU／16 GiB／150 GiB balanced，測完關機。P4 有真實 HTTPS、早版／完整版兩輪瀏覽器、離線回放和部署／回退證據。P2 橋接曾有共機健康讀回，已退役。P1 曾做 `staging-ci-1307` 的 runner bootstrap 原生驗收，並規劃 staging 佇列和部署，這些歷史收據不能證明一般 P1 開發今天依賴該 VM。P3 也曾在 10/18 的 `jcv-staging` 安裝手機沙盒並完成隔離 fixture 驗收，重啟窗口讀到 VM 運行，但本人登入和選稿都未驗。現在環境頁標為停服，D1 真機驗收仍待做。原生收據為 `p3-phone-stopped-20261018-093641-538245-native.json`，SHA256 `877613c4f461d36076bc04cb55b64a0556b32e4786188a22cc6c81a619659a87`，看 `p3SandboxNative.scope` 及原生重啟窗口的 `actualOwnerLoginPerformed`／`actualOwnerDecisionPerformed`。RS／OPS 未找到長駐在舊 VM 的使用證據。OPS-35 已解除計費，11/21 清單回空，逐機讀取遭拒，兩顆磁碟的現況和約 30 天的提醒都要視為未證實。 [OPS-35 原生讀回](../env/2026-11-21-ci-project-billing-disabled.md) · [P1 bootstrap 收據入口][p1-staging] · [P4 原生測試操作卡][p4-staging] · [P3 D1 舊計畫][p3-staging]
 
 | Repo | 現在需要的測試環境 | 對外連線與非正式憑證 |
 |---|---|---|
@@ -42,11 +42,11 @@ P4 試跑起點為 2 vCPU／6–8 GiB／60–80 GiB，P3 要演練時先和 P4 �
 
 ### 選 Lima VZ 做首輪
 
-Apple 的 14 吋基本款 M6 有 12 core CPU，官方列 16／24／32 GB 和 1／2／4 TB SSD。48 GB 是下表算容量用的情境，官方這款 M6 沒有這個選項。以本人到手的 `sw_vers`、`uname -m`、`sysctl -n hw.memsize`、`df -h /` 對照。Lima 的 VZ 使用 Apple Virtualization.framework，門檻是 macOS 13+。ARM 上以同架構啟動 Ubuntu，加 Rosetta 的官方條件也包含 ARM 與 macOS 13+。這證明符合公開架構／版本條件，Lima 未提供本票這台 M6 ＋實裝 macOS 版的驗收收據。若 macOS 27 首輪 VM 開不起來、套件未出 arm64 或休眠恢復不可靠，保留 hosted。 [Apple M6 規格][apple-spec] · [Lima VZ][lima-vz] · [Lima Rosetta][lima-arch]
+Apple 的 14 吋基本款 M6 有 12 core CPU，官方列 16／24／32 GB 和 1／2／4 TB SSD。48 GB 是下表算容量用的情境，官方這款 M6 沒有這個選項。以本人到手的 `sw_vers`、`uname -m`、`sysctl -n hw.memsize`、`df -h /` 對照。Lima 的 VZ 使用 Apple Virtualization.framework，門檻是 macOS 13+。ARM 上以同架構啟動 Ubuntu，加 Rosetta 的官方條件也包含 ARM 與 macOS 13+。本草稿要求 Lima 2.3 或以上，這版起可切斷預設 user-mode 網路通往 Mac loopback 的捷徑。這證明符合公開架構／版本條件，Lima 未提供本票這台 M6 ＋實裝 macOS 版的驗收收據。若 macOS 27 首輪 VM 開不起來、套件未出 arm64 或休眠恢復不可靠，保留 hosted。 [Apple M6 規格][apple-spec] · [Lima VZ][lima-vz] · [Lima Rosetta][lima-arch]
 
 | 工具 | 個人／內部商用、Linux 與 x86 | 開機與回復 |
 |---|---|---|
-| Lima／Colima | Lima Apache-2.0、Colima MIT，可免費內部商用。Ubuntu guest 可用 systemd，VZ 可選 Rosetta。直接用 Lima 可明示關閉掛載、轉送與 containerd，這次兩 VM 用 Lima。 | CLI 可手動啟動。無人登入可另試由 `launchd` 的系統服務以專用帳號啟動，在 FileVault 解鎖後實測。未取得登入前可用的保證。Lima 的 `snapshot` 文件限 QEMU／krunkit（實驗性、停機）。VZ 用停機 clone／重建乾淨映像，另備份測試資料和驗還原。 [Lima 授權][lima-license] · [Colima 官方 repo][colima] · [Lima snapshot][lima-snap] · [Lima clone][lima-clone] |
+| Lima／Colima | Lima Apache-2.0、Colima MIT，可免費內部商用。Ubuntu guest 可用 systemd，VZ 可選 Rosetta。直接用 Lima 可明示關閉掛載、轉送與 containerd，這次兩 VM 用 Lima。 | CLI 可手動啟動。Lima 2.2 起的 `limactl autostart` 支援 boot 條件，在 macOS 可用 LaunchDaemon 登入前啟動。在 FileVault 解鎖後才實測專用帳號與 daemon，首輪只手動。 [Lima 自動啟動][lima-auto]Lima 的 `snapshot` 文件限 QEMU／krunkit（實驗性、停機）。VZ 用停機 clone／重建乾淨映像，另備份測試資料和驗還原。 [Lima 授權][lima-license] · [Colima 官方 repo][colima] · [Lima snapshot][lima-snap] · [Lima clone][lima-clone] |
 | OrbStack | 私用非商業免費，商用須授權。Linux machine 可用 systemd，Apple Silicon 提供 Rosetta。 | 可以 CLI 操作。有完整 GUI 登入前啟動與指定版本的 VM 快照需求時，缺本輪官方可核證據，先保留為候補。 [授權][orb-license] · [Linux machines][orb-machine] · [CLI][orb-head] |
 | UTM | 官網版可免費下載，App Store 版付費。Ubuntu guest 可用 systemd，Apple backend 提供 Rosetta。 | 文件的 headless 模式仍要 UTM 開著。QEMU 支援快照，macOS 27+ Apple backend 提供停止／暫停後快照，需核實安裝的版本。 [UTM 官網][utm] · [授權][utm-license] · [虛擬化][utm-vz] · [Headless][utm-head] · [快照][utm-snap] |
 | Tart | 當前授權允許內部使用，限制競爭型再提供。Apple Silicon Linux 可跑 Ubuntu/systemd，能以 clone 製造新 VM。 | CLI 可 headless。獨立帳號開機無登入可用、Linux Rosetta 支援及原生快照在本輪未取得對指定版本的證明，可先用 clone 設計回復。 [Tart 官方授權][tart-license] · [操作手冊][tart-start] |
@@ -54,11 +54,13 @@ Apple 的 14 吋基本款 M6 有 12 core CPU，官方列 16／24／32 GB 和 1�
 
 ### 筆電離線時怎麼改派
 
-先做手動保底。OPS 試跑用新標籤和只准手動觸發的 job，原本 workflow 及必要檢查依既定路由跑。準備退舊開發機前，先對照基礎套件、工作時限、軟體安全檢查及免費額度，逐庫做同提交 hosted 實跑。P1 的 `CI_HOSTED_AVAILABLE=true` 可把新事件的大多數現役 job 切到 `ubuntu-24.04`，連 heavy 都一起切。手動 `runner=hosted` 在變數非 true 時只保證 light `detect-paths`。固定的取消 canary／bootstrap 另驗。現役 recovery 已受 `source_run`、label 與觸發條件限制。它不能補完整 PR 檢查。P1 主責於相同 PR head 重新用 `pr:ci`，核對新舊 run ID 和 GitHub 讀回。P3 的 `force_hosted`、P4 的 `runner=hosted` 適合明示試跑，兩庫還要各有一個正常 PR 事件驗收。RS 預設分支已固定 hosted。OPS 要另外證明 hosted PR 和 push。改變數、dispatch 或加標籤均屬後續票。 [P1 workflow 說明][p1-workflow] · [GitHub 變數讀取時點][gh-vars] · [GitHub rerun 語意][gh-rerun]
+先做手動保底。OPS 試跑用新標籤和只准手動觸發的 job，原本 workflow 及必要檢查依既定路由跑。準備退舊開發機前，先對照基礎套件、工作時限、軟體安全檢查及免費額度，逐庫做同提交 hosted 實跑。P1 的 `CI_HOSTED_AVAILABLE=true` 可把新事件的大多數現役 job 切到 `ubuntu-24.04`，連 heavy 都一起切。手動 `runner=hosted` 在變數非 true 時只保證 light `detect-paths`。固定的取消 canary／bootstrap 另驗。現役 recovery 已受 `source_run`、label 與觸發條件限制。它不能補完整 PR 檢查。P1 主責先凍結當前 PR head／base。開關讀回為 hosted 後，如原工作仍卡在 Mac，先取消卡住的舊 run，讀回已終止。用既有 `pr:ci` 重貼標籤，觸發同 head 的完整 `verify-local`。另外只改 PR 內文的備援註記，保留原 scope 宣告、head 與 base，觸發 `edited` 事件的 `pr-scope`。後者未訂閱 `labeled`。兩個新工作都要在同一 head 由 GitHub Actions 實跑成功，再用既有合併工具讀回。若 branch 或提交漂移，重走這兩步。 [P1 pr-scope 事件定義][p1-pr-scope]P3 的 `force_hosted`、P4 的 `runner=hosted` 適合明示試跑，兩庫還要各有一個正常 PR 事件驗收。RS 預設分支已固定 hosted。OPS 要另外證明 hosted PR 和 push。改變數、dispatch 或加標籤均屬後續票。 [P1 workflow 說明][p1-workflow] · [GitHub 變數讀取時點][gh-vars] · [GitHub rerun 語意][gh-rerun]
 
 要自動改派時，交下一票實作並從一個非必要 OPS job 開始。由筆電外的控制工作，依受審事件記錄 workflow 版本、PR head／base、要測的 checkout tree 和 job 名。用 GitHub API 查 runner 是否有預期的專用標籤、online 且非 busy，再查筆電新鮮可用信號。無資料、逾時、busy 或 owner 排空，直接啟一條**明示 hosted** 的同版本工作。長期路由需由 Mac 專用帳號的受審管理程式，僅在可接單時從乾淨基礎映像開 guest，向機外管理端取當次 token，保留一個待接名額。工作收尾後回收 guest，再按實測容量準備下一個。ephemeral runner 沒有已註冊的供給時走 hosted。若已選 Mac，暫定 5 分鐘沒有實際開始，或主機失聯而中斷，控制端只重試一次。先取消該獨立 Mac worker run、讀回終局，確認舊工作不能再部署或寫狀態，再派 hosted worker。確實的測試失敗留為失敗。只在基礎設施故障時改派。同一個 PR 有新 head 就失效舊任務。切換使用同一發布版本的測試並驗實際 checkout/tree，不能只看 workflow dispatch 的 branch 名。既有排隊工作不會被改變數移走，rerun 是否重求變數仍應用實機驗。採用新 run 和明示的 runner 輸入，可重現每次的選擇。 [GitHub 路由與 60 秒重新排隊][gh-self] · [GitHub rerun 保留 SHA／ref][gh-rerun]
 
-要接必驗工作，P1 主責必須把結果接回自己合併工具，或在方案有分支規則時用一個固定 GitHub Actions check。候選做法是 PR 工作的固定 verdict job 驗被獨立觸發的 worker 回執，包含來源事件、兩個 SHA、同一受審版本、實跑各 job 和最終結論。控制端以 `repo + PR + head/base + job` 去重，僅接受已知來源的 runner 收據。找不到回執、skip、有兩個結果、逾時、權限／帳務拒絕，都停在未通過。若 GitHub Actions 額度用盡，hosted 內的控制 job 也可能起不來，所以 APP-43 的外部唯讀監看與通知仍應獨立於 Actions。P1 值守不是這個 verdict 的替代品。備援開關保留作整庫切 hosted 的緊急控制，平時逐 job 的選機與回退由明確的路由負責。
+要接必驗工作，P1 主責必須把結果接回自己合併工具，或在方案有分支規則時用一個固定 GitHub Actions check。候選做法是 PR 工作的固定 verdict job 驗被獨立觸發的 worker 回執，包含來源事件、兩個 SHA、同一受審版本、實跑各 job 和最終結論。控制端以 `repo + PR + head/base + job` 去重，僅接受已知來源的 runner 收據。找不到回執、skip、有兩個結果、逾時、權限／帳務拒絕，都停在未通過。若 GitHub Actions 額度用盡，hosted 內的控制 job 也可能起不來，所以 APP-43 的外部唯讀監看與通知仍應獨立於 Actions。P1 的主線值守仍依 APP-43 U1。備援開關保留作整庫切 hosted 的緊急控制，平時逐 job 的選機與回退由明確的路由負責。
+
+P1 接入 Mac 前，要一併改隊列監看。現行 `check-ci-queue-slo.mjs` 只統計 self-hosted `verify-local`。`runnerPool()` 先看 requested labels 有無 `self-hosted`，再核實際 group。Mac 若使用僅自訂 label 的配置，排隊時會被當 hosted，已分派後 group 不符又會變 unknown。沿 U1 保留舊池的歷史序列，新增 Mac／hosted 的標籤與實際 group 對照，用 job 建立時間、相依完成時間和真開始時間量各池。新三組驗收要包含 Mac 可用、hosted 改派、無 runner 或帳務擋住，另試 API 不可查時的告警。缺資料回無法量測，通知由不依賴 Actions 計費的機外端負責。沒有以上收據前不撤最後已驗的路徑。 [P1 現行判定與取樣程式][p1-queue]
 
 ### 三檔容量與筆電日常
 
@@ -75,7 +77,7 @@ Apple 的 14 吋基本款 M6 有 12 core CPU，官方列 16／24／32 GB 和 1�
 ## 安全與遠端交付
 
 - 首次試跑只在確認所有有寫入權限者可信、private fork workflow 不會排到本機的 repo 做。若這兩項無法驗證，先建單一管理者的獨立私有試跑 repo，以受審版本攜入相同 OPS job。GitHub 官方建議自架 runner 幾乎只用在 private repo，private 仍有有權寫入者、fork 及殘留工作風險。P3／P4 的現行路由涵蓋 fork PR 走 hosted，RS 預設分支所有工作都走 hosted。OPS 本輪 API 讀到 private fork PR workflows 停用，後續在試跑前重讀，P1／RS 研究分支逐條驗或維持 fork 禁用。對 fork PR 走 hosted、最小 `contents: read`、無非必要 secret，`pull_request_target` 不 checkout 或執行 fork 程式。自架 job 的標籤只是分派條件，私庫有寫權的人也能修改 workflow 指定標籤。 [GitHub secure use][gh-secure] · [GitHub runner labels][gh-label]
-- Mac 建立獨立的標準帳號，停用 iCloud／Keychain 同步，runner 在 Linux guest 的獨立無 sudo 使用者下執行。停用 macOS HOME、剪貼簿、Docker socket、憑證及資料夾分享。CI guest 對 staging 管理口、Mac 私人端口及區網預設無權。兩 VM 只留工作所需出站。每 job 以唯讀基礎映像建立乾淨 guest，收 log 到 guest 外核准位置，結束後銷毀當次 guest，因為 GitHub 的 ephemeral 只解除註冊。工具映像貼版本與 SHA256，定期追 runner 更新要求。 [GitHub 自架安全與單次 runner][gh-self]
+- Mac 建立獨立的標準帳號，停用 iCloud／Keychain 同步，runner 在 Linux guest 的獨立無 sudo 使用者下執行。停用 macOS HOME、剪貼簿、Docker socket、憑證及資料夾分享。CI guest 要明示關閉 host loopback 與自動轉送，並用 guest 內 root 管的出站規則擋 Mac LAN、staging 管理口及其他私人網段。僅關閉轉送擋不住 guest 主動連 Mac。證明 runner 帳號拒連本機和區網後才註冊。 [Lima user-mode 網路][lima-net]每 job 以唯讀基礎映像建立乾淨 guest，收 log 到 guest 外核准位置，結束後銷毀當次 guest，因為 GitHub 的 ephemeral 只解除註冊。工具映像貼版本與 SHA256，定期追 runner 更新要求。 [GitHub 自架安全與單次 runner][gh-self]
 - 一次性註冊 token 只經本人 GitHub Settings 取得，一小時失效，不寫檔、log 或 shell history。手動試點不持久保存 PAT。要自動擴量才讓只管指定 repo 的 GitHub App／外部管理程式發短效 token，App 私鑰留機外的密鑰儲存，runner guest 只能拿一次性註冊資料。workflow 用 GitHub 一次性的 `GITHUB_TOKEN` 和最少權限。staging 專用的 TLS、測試帳號、read-only 取件授權交 staging 端獨立保存，與正式憑證分開。GitHub Environment 的私庫功能有方案限制，未驗可用前用單一可信寫者的獨立私庫與本機接收者限制，不能把一個 job 的 `if` 當權限隔離。 [GitHub 註冊 token API][gh-token] · [GitHub Environments 與方案][gh-env]
 
 Mac mini 把候選提交放到 GitHub 私庫，先走既有 CI。通過後，受權人從 GitHub 選同一 SHA 的 staging 部署，由 GitHub workflow 打包並上傳有 manifest 的私有 artifact。批准的接收者在 MacBook Pro 的 staging VM 取件。建議先用人工批准的 staging 專用讀取程式，核 repo、workflow run/job、SHA、SHA256、允許目錄和前一版，再原子切換並做 HTTPS／版本／回退讀回。試穩後可用一個僅部署使用的 MacBook runner 接同一動作，仍與 PR runner 分開、只收已批准的包。結果回 GitHub artifact 或 check summary，含來源 SHA、包 hash、環境、browser 摘要、部署指標與回退結果。Mac mini 可透過 GitHub 讀回，全程不經 `jcv-code-dev`，也不把 staging 管理埠直接放上網。筆電離線時顯示待部署，醒來重查同一批准仍有效才取一次。Hosted CI 綠燈無法替代真 staging 結果。
@@ -124,11 +126,11 @@ A 保留原 hosted 量，B 用原始表逐 job 扣 239 分鐘，C 是 1,906＋23
 
 | 次序 | 成功證據 | 失敗時 |
 |---|---|---|
-| 1．先跑 OPS | Hosted 基準、Mac 開機及 `aarch64`／systemd 讀回。兩端同提交和測試版本，`scripts/check.py` exit 0，測試與 fixture 數量相符，冷啟包可在當版 10 分鐘內跑完。記 job/run ID、實跑 label、環境版本、時間與記憶體。 | 保留首次失敗。取消試跑的 Mac run，等終局，用同入口的 hosted override 重派相同測試。正常檢查各走其路。等 runner remote ID 消失才處理試跑 clone。 |
+| 1．先跑 OPS | Hosted 基準、Mac 開機及 `aarch64`／systemd 讀回。兩端同提交和測試版本，`scripts/check.py` exit 0，測試與 fixture 數量相符，冷啟包可在當版 10 分鐘內跑完。記 job/run ID、實跑 label、環境版本、時間與記憶體。 | 保留首次失敗。停止 Mac listener，取消試跑 run，並讀回該 run 和 job 已 completed 或 cancelled。確認舊工作無法再執行後，用同入口的 hosted override 重派相同測試。正常檢查照走，備援不用等 runner ID 消失。 |
 | 2．先證明環境退得掉 | 跑一個預期紅的受控負件。確認舊 Mac 工作離線排隊、控制端完成取消、同 SHA hosted 實跑、NA／額度不足仍不給綠。完成一次闔蓋、喚醒、更新／重啟和排空演練，確定下一個工作拿到乾淨 VM。 | hosted 不可用就停接新工作和合併。舊開發機 runner 僅在仍有明確授權時暫留。不喚醒舊 CI VM。 |
 | 3．擴到 P3／RS／P4，再碰 P1 | P3 要正常 PR 的 `fast` 和真正觸發的 Python 3.13、RS 要 PR＋main registry 及 FFmpeg witness、P4 要受信任 PR／hosted dispatch／相關路徑真跑 IMAP 及 staging 兩輪 HTTPS／回退。P1 最後驗 light、完整 label、visual、main push／值守，以及故意失敗被合併工具拒絕。 | 每庫回既有已驗 runner 與原變數，保留失敗收據，重新觸發同一當前 head。P1 主責確定 watcher 仍健康並完成原 repin。Staging 還原前包，停止新部署。 |
 
-**本人在 macOS 操作。** 到系統設定「使用者與群組」新增標準帳號 `ops-ci`，用該帳號在筆電登入，保持本人工作帳號與 iCloud 在另一邊。先確認 Homebrew 由管理者按官方方式裝好且這個帳號可執行 `limactl`。缺 Homebrew 時本人用管理者安裝 `lima`，完成後回到 `ops-ci`，不給它管理者權限。Lima 無授權費。第一台只試 CI，先留 staging 停機。管理者先執行 `brew install lima`。 [Lima 使用手冊][lima-start] · [Homebrew 安裝][brew]
+**本人在 macOS 操作。** 到系統設定「使用者與群組」新增標準帳號 `ops-ci`，用該帳號在筆電登入，保持本人工作帳號與 iCloud 在另一邊。先確認 Homebrew 由管理者按官方方式裝好，專用帳號可執行 Lima 2.3 或以上的 `limactl`。缺 Homebrew 時本人用管理者安裝 `lima`，完成後回到 `ops-ci`，不給它管理者權限。Lima 無授權費。第一台只試 CI，先留 staging 停機。管理者先執行 `brew install lima`。 [Lima 使用手冊][lima-start] · [Homebrew 安裝][brew]
 
 ```bash
 # 在 ops-ci 的 macOS 終端
@@ -139,12 +141,14 @@ df -h /
 limactl --version
 limactl start --name=ops36-ci-base --vm-type=vz --arch=aarch64 \
   --cpus=3 --memory=8 --disk=90 --mount-none --containerd=none \
+  --set='.networkOpts.hostLoopback=false' \
+  --set='.hostResolver.enabled=false' --dns=1.1.1.1 \
   --set='.portForwards=[{"guestIP":"0.0.0.0","guestPortRange":[1,65535],"guestIPMustBeZero":false,"proto":"any","ignore":true}]' \
   template:ubuntu-24.04
 limactl shell --preserve-env=false ops36-ci-base
 ```
 
-在 guest 的管理身分先檢查，將官方 runner 依賴裝進基礎映像。Lima 自身的維護 SSH 通道只供專用帳號，VM guest 內應查無主機目錄掛載，並從實機證明無意外服務轉送。以下只裝在新 VM。
+在 guest 的管理身分先檢查，將官方 runner 依賴裝進基礎映像。Lima 自身的維護 SSH 通道只供專用帳號，VM guest 內應查無主機目錄掛載，並從實機證明無意外服務轉送。這個試跑用預設 user-mode VZ 網路，不加共享網卡。DNS 用公開的 1.1.1.1，所以不向 Mac 取得區網或 VPN 的解析。若該網路無法使用，先保持 hosted 並查原因。以下只裝在新 VM。
 
 ```bash
 # Linux Ubuntu guest
@@ -152,7 +156,7 @@ uname -m
 ps -p 1 -o comm=
 findmnt -t virtiofs,9p,fuse.sshfs
 sudo apt-get update
-sudo apt-get install -y ca-certificates curl git libicu74
+sudo apt-get install -y ca-certificates curl git libicu74 nftables netcat-openbsd
 sudo adduser --disabled-password --gecos '' ops36-runner
 exit
 ```
@@ -162,8 +166,42 @@ exit
 limactl stop ops36-ci-base
 limactl clone ops36-ci-base ops36-ci-pilot
 limactl start ops36-ci-pilot
-limactl shell --preserve-env=false ops36-ci-pilot -- sudo -iu ops36-runner
+limactl shell --preserve-env=false ops36-ci-pilot
 ```
+
+先在 clone 的 Linux 管理身分加出站限制。規則只套到這次可丟棄的 CI guest。允許 guest 內部服務、既有連線回覆、取 IPv4 租約、指定 DNS 及公網 HTTP／HTTPS。區網端口要先用本人控制的空白測試服務取得正向對照。若 Mac、LAN 或 staging 另有對 CI guest 可達的公開 IPv4，先補進 `blocked4` 並測拒絕，或改用沒有這些入口的測試網路。
+
+```bash
+# Linux CI clone 管理身分
+(
+set -e
+sudo nft -f - <<'NFT'
+table inet ops36_ci {
+  set blocked4 {
+    type ipv4_addr
+    flags interval
+    elements = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8,
+                 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4 }
+  }
+  chain output {
+    type filter hook output priority 0; policy drop;
+    oifname "lo" accept
+    ct direction reply ct state established,related accept
+    meta nfproto ipv6 reject
+    udp sport 68 udp dport 67 accept
+    ip daddr @blocked4 reject
+    ip daddr 1.1.1.1 udp dport 53 accept
+    ip daddr 1.1.1.1 tcp dport 53 accept
+    tcp dport { 80, 443 } accept
+  }
+}
+NFT
+sudo nft list table inet ops36_ci
+sudo -iu ops36-runner
+)
+```
+
+在 `ops36-runner` 身分下，先用 `curl -fsS -o /dev/null https://github.com/` 和套件站 HTTPS 證明可出站。用 `nc -z -w 2 192.168.5.2 18091` 試 Mac loopback 的實驗埠，再用實際 Mac LAN IP 對同樣已驗能通的空白 LAN 埠做一次。預期都拒連。只用已從允許端核對正在監聽的測試埠，關掉服務不算通過。首輪不開 staging。兩 VM 要共存前，再由同一 runner 帳號驗 staging 管理埠也拒連，並重驗 GitHub 和套件站成功。任一負件能連上、正件連不上或結果不明，都停在未註冊狀態。新 clone 或重開機後規則需重新套用、讀回及重跑正負件。 [Lima user-mode 網路][lima-net] · [Ubuntu nftables 指令][nft]
 
 **本人要登入 GitHub。** 在批准的 repo 開 Settings → Actions → Runners → New self-hosted runner，選 Linux、ARM64。取官方 release 的下載網址和 SHA256，另從畫面取得一次性 registration token，只貼到遮蔽輸入。在 clone 裡用 `ops36-runner` 執行。此處的 repo 是試跑目標，若用隔離私庫，先替換 `repo_url`。腳本不讀 macOS 金鑰，也不使用舊 label。 [GitHub 新增 runner][gh-add] · [GitHub Runner releases][gh-releases]
 
@@ -192,7 +230,7 @@ limactl shell --preserve-env=false ops36-ci-pilot -- sudo -iu ops36-runner
 )
 ```
 
-沿用 [OPS-21 的註冊方式](../../ci-runner/manage.py)，短效 token 只進 `config.sh` 的程序環境。guest 裡不共用其他不可信身分，不上傳程序環境或原始 debug log。試跑的 workflow 用 `runs-on: [ops36-m6-check]`，核准的 PR／push 不能匹配此標籤。用 GitHub UI 讀回結果及 runner ID。一次性 runner 解除後，先收無秘密的必要收據，再於另票確認處理本次 clone。第二台 staging 等 P4 主責批准，沿第一台的 Lima 指令改用 `--name=ops36-staging --cpus=2 --memory=6 --disk=60`，保持無主機掛載和公網轉送。停機 clone、package 回退與資料備份都要實測還原，任何 clone 都不帶註冊資料及正式憑證。 [GitHub 標籤與單次 runner][gh-label] · [Lima CLI][lima-start]
+沿用 [OPS-21 的註冊方式](../../ci-runner/manage.py)，短效 token 只進 `config.sh` 的程序環境。guest 裡不共用其他不可信身分，不上傳程序環境或原始 debug log。試跑的 workflow 用 `runs-on: [ops36-m6-check]`，核准的 PR／push 不能匹配此標籤。用 GitHub UI 讀回結果及 runner ID。每台 clone 只接一個 job。在接單前就離線或取消時，runner 沒做完工作，因此可能還是有一筆 offline 登記。依試跑核准範圍先由本人或 repo 管理者，在 runner 已停止且 ID／名稱確實屬於這次試跑時，用 GitHub Settings 移除指定登記，或等官方離線超過一天的自動清理。兩種都要讀回該 ID 已消失，再重用試跑標籤或處理舊 clone。若本次核准未含移除，記下 offline ID，保留 clone，繼續 hosted。 [GitHub 移除 runner][gh-remove]第二台 staging 等 P4 主責批准，沿第一台的 Lima 指令改用 `--name=ops36-staging --cpus=2 --memory=6 --disk=60`，保持無主機掛載和公網轉送。停機 clone、package 回退與資料備份都要實測還原，任何 clone 都不帶註冊資料及正式憑證。 [GitHub 標籤與單次 runner][gh-label] · [Lima CLI][lima-start]
 
 本人只需決定兩件事：
 
@@ -210,7 +248,7 @@ limactl shell --preserve-env=false ops36-ci-pilot -- sudo -iu ops36-runner
 - `U24` 是 `ubuntu-24.04`，`U` 是 `ubuntu-latest`。
 - `S1` 是 `[self-hosted, jcv-code-dev-ci]`，`S3` 是 `[self-hosted, jcv-ci-1, jcv-podcast]`，`S4` 是 `[self-hosted, jcv-ci-1, p4]`。標籤 `jcv-ci-1` 在歷史上也掛在開發機，不能單靠標籤辨識實體。
 - `SB` 是 `[self-hosted, jcv-staging-ci-1307-20261009]`。自架不是本票已建立的 Mac runner。
-- `H` 是 repo 變數 `CI_HOSTED_AVAILABLE` 精確等於 `true`。
+- `H` 是 repo 變數 `CI_HOSTED_AVAILABLE` 按 GitHub 字串比較規則等於 `true`，不分大小寫。
 
 | Repo／workflow（預設分支） | Job 與 `runs-on` | 工作流 n / 平均 / 最長（分） | Job n / 平均 / 最長（分） |
 |---|---|---:|---:|
@@ -263,6 +301,8 @@ limactl shell --preserve-env=false ops36-ci-pilot -- sudo -iu ops36-runner
 [gh-self]: https://docs.github.com/en/actions/reference/runners/self-hosted-runners
 [gh-secure]: https://docs.github.com/en/actions/reference/security/secure-use
 [gh-env]: https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments
+[gh-expr]: https://docs.github.com/en/actions/reference/workflows-and-actions/expressions
+[gh-remove]: https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/remove-runners
 [gh-vars]: https://docs.github.com/en/actions/reference/workflows-and-actions/variables
 [gh-rerun]: https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs
 [gh-token]: https://docs.github.com/en/rest/actions/self-hosted-runners#create-a-registration-token-for-a-repository
@@ -276,6 +316,9 @@ limactl shell --preserve-env=false ops36-ci-pilot -- sudo -iu ops36-runner
 [apple-fv]: https://support.apple.com/guide/mac-help/protect-data-on-your-mac-with-filevault-mh11785/mac
 [apple-sleep]: https://support.apple.com/guide/mac-help/set-sleep-and-wake-settings-mchle41a6ccd/mac
 [apple-rosetta]: https://developer.apple.com/documentation/virtualization/running-intel-binaries-in-linux-vms-with-rosetta
+[lima-auto]: https://lima-vm.io/docs/usage/autostart/
+[lima-net]: https://lima-vm.io/docs/config/network/user/
+[nft]: https://manpages.ubuntu.com/manpages/noble/en/man8/nft.8.html
 [lima-vz]: https://lima-vm.io/docs/config/vmtype/vz/
 [lima-arch]: https://lima-vm.io/docs/config/multi-arch/#rosetta
 [lima-start]: https://lima-vm.io/docs/reference/limactl_start/
@@ -304,6 +347,8 @@ limactl shell --preserve-env=false ops36-ci-pilot -- sudo -iu ops36-runner
 [gcp-t2d-ram]: https://cloud.google.com/skus/?currency=USD&filter=73AA-471D-8CE5
 [gcp-disk]: https://cloud.google.com/compute/disks-image-pricing
 [gcp-ip]: https://cloud.google.com/vpc/pricing#ipaddress
+[p1-pr-scope]: https://github.com/qw2811569/portfolio-dashboard/blob/19ad32590e58f5ca2f71c2069ac8a3ffb16357f6/.github/workflows/pr-scope.yml
+[p1-queue]: https://github.com/qw2811569/portfolio-dashboard/blob/19ad32590e58f5ca2f71c2069ac8a3ffb16357f6/scripts/check-ci-queue-slo.mjs
 [p1-workflow]: https://github.com/qw2811569/portfolio-dashboard/blob/19ad32590e58f5ca2f71c2069ac8a3ffb16357f6/.github/README-workflows.md
 [p1-staging]: https://github.com/qw2811569/portfolio-dashboard/blob/19ad32590e58f5ca2f71c2069ac8a3ffb16357f6/docs/decisions/2026-10-09-staging-ci-bootstrap-1307.md
 [p3-staging]: https://github.com/qw2811569/jcv-podcast/blob/f8aa2aad9d2d22b9106ea047bb3cd53d9a931561/docs/superpowers/plans/2026-10-20-p3-completion.md

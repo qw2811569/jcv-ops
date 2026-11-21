@@ -98,8 +98,10 @@
         "ciHostedAvailable": {
           "ok": true,
           "data": {
-            "isTrue": false,
-            "name": "CI_HOSTED_AVAILABLE"
+            "matchesActionsTrue": false,
+            "name": "CI_HOSTED_AVAILABLE",
+            "comparedUsing": "ASCII case-insensitive equality",
+            "recheckedOn": "2026-11-21"
           }
         },
         "workflows": {
@@ -6768,8 +6770,10 @@
         "ciHostedAvailable": {
           "ok": true,
           "data": {
-            "isTrue": false,
-            "name": "CI_HOSTED_AVAILABLE"
+            "matchesActionsTrue": false,
+            "name": "CI_HOSTED_AVAILABLE",
+            "comparedUsing": "ASCII case-insensitive equality",
+            "recheckedOn": "2026-11-21"
           }
         },
         "workflows": {
@@ -8290,8 +8294,10 @@
         "ciHostedAvailable": {
           "ok": true,
           "data": {
-            "isTrue": false,
-            "name": "CI_HOSTED_AVAILABLE"
+            "matchesActionsTrue": false,
+            "name": "CI_HOSTED_AVAILABLE",
+            "comparedUsing": "ASCII case-insensitive equality",
+            "recheckedOn": "2026-11-21"
           }
         },
         "workflows": {
@@ -9123,8 +9129,10 @@
         "ciHostedAvailable": {
           "ok": true,
           "data": {
-            "isTrue": false,
-            "name": "CI_HOSTED_AVAILABLE"
+            "matchesActionsTrue": false,
+            "name": "CI_HOSTED_AVAILABLE",
+            "comparedUsing": "ASCII case-insensitive equality",
+            "recheckedOn": "2026-11-21"
           }
         },
         "workflows": {
@@ -9582,8 +9590,10 @@
         "ciHostedAvailable": {
           "ok": true,
           "data": {
-            "isTrue": false,
-            "name": "CI_HOSTED_AVAILABLE"
+            "matchesActionsTrue": false,
+            "name": "CI_HOSTED_AVAILABLE",
+            "comparedUsing": "ASCII case-insensitive equality",
+            "recheckedOn": "2026-11-21"
           }
         },
         "workflows": {
