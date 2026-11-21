@@ -84,7 +84,7 @@ Mac mini 把候選提交放到 GitHub 私庫，先走既有 CI。通過後，受
 
 首輪由有該私庫 Release 寫權的維護者在 MacBook Pro 透過既有 guest 管理通道取回 `staging-result.json`。他核對 SHA、包 SHA256、讀回結果和附件自己的 SHA256，將它上傳到對應提交的私有 Release，使用「原 run ID＋部署嘗試 ID」區分附件，保留已存在的收據。Mac mini 的開發者用私庫讀權從該 Release 下載回執，先把回執內的 `deploymentAttemptId` 對回自己送出的請求，再把包 SHA256 和來源 SHA 對回原 Actions run。檔名符合但內文嘗試號不符、同包的舊回執或本次回執缺席，都留待驗。試穩後，可由專用部署 workflow 在 MacBook 的 staging runner 內取件、驗證並用 GitHub 該 job 的 artifact 和 `GITHUB_STEP_SUMMARY` 回傳，跟一般 PR runner 分開，只有批准的包能部署。兩種方式都先驗 Mac mini 能讀回同一個提交和部署結果。全程不經 `jcv-code-dev`，staging 管理埠不放上公網。筆電離線時顯示待部署，醒來重查同一批准仍有效才取一次。Hosted CI 綠燈無法替代真 staging 結果。
 
-人工首輪由 MacBook 的受權維護者把回執上傳到已批准的私有 GitHub Release。Mac mini 從同一 Release 讀回，核對回執指紋、原 run、來源提交、套件指紋及本次部署嘗試 ID。找不到本次回執、內容不符或驗證失敗都留待驗，既有回執保留。成功與負件的檢查見下方試跑大綱。
+首輪的回執核對與失敗對照見下方試跑大綱。
 
 只有要親手看手機頁或下遠端 shell 時才上私網。可比較 Tailscale：Mac mini 到 staging VM，只授核准人 SSH／HTTPS，MFA、短期身分和存取規則鎖指定 VM，禁止連 CI VM 或 Mac 主機帳號。直接開公網 SSH／443 會多維護暴露面和憑證，本案沒有這個需要。個人方案和商用方案依當下授權判斷，費用模型先採用 GitHub 取件、因此不計 Tailscale。筆電睡眠或 FileVault 待解鎖時，私網也不能讓 guest 憑空上線。 [Tailscale SSH][tailscale] · [Tailscale 方案][tailscale-price]
 
@@ -139,10 +139,10 @@ A 保留原 hosted 量，B 用原始表逐 job 扣 239 分鐘，C 是 1,906＋23
 ### 試跑票必須做到
 
 - **代理與主機隔離。** 不掛載 macOS 家目錄、金鑰或私人檔案，不開主機服務轉送。關閉 Lima 的 `propagateProxyEnv` 與 `hostLoopback`，並以空值覆寫 Lima 從 Mac 帶入 FTP／HTTP／HTTPS／NO_PROXY 的八個大小寫變數。用安裝 APT 套件的同一個 sudo 身分讀生效設定，並查 guest 登入環境、系統環境和 runner 啟動環境。固定、分主機、兩種自動偵測欄位 `Proxy-Auto-Detect`／`ProxyAutoDetect` 都要覆核。讀取失敗或仍有代理就停在下載套件及註冊之前，證據只記判定。 [Homebrew][brew] · [Lima 2.3.0 代理來源][lima-proxy-source] · [Lima 預設設定][lima-template] · [Ubuntu APT 代理][apt-proxy]
-- **回路位址（loopback）與私人網段負件。** 先在 Mac 本機證明測試服務當下可達。套 guest 防火牆前，用實際 runner 身分證明 Lima 已擋住 Mac loopback，避免 guest 規則先擋而誤判。網段測試用防火牆原本允許的 TCP 443，以同一個 guest、身分、受控端點及仍監聽的服務比對，套規則前可達、套用後應遭拒，GitHub 與套件站 HTTPS 仍可達。要讓 staging 與 CI 共存，另證明受權管理端可達 staging，而 CI runner 遭拒。若拓撲原本不可達，只能證明整體隔離。若 Mac 或 staging 另有 CI guest 可達的公開入口，也要驗證封鎖或改用隔離測試網路。所有負件只測本人控制的測試服務。對照無法成立、應拒連卻成功或原因不明，都先停。重開機或換 clone 後要重做。 [Lima user-mode 網路][lima-net] · [Ubuntu nftables][nft]
+- **回路位址（loopback）與私人網段負件。** 註冊前先讀回當次 clone 的生效設定，確認 VZ 預設 user-mode 網路和 `hostLoopback: false`。在 Mac 本機確認只聽 `127.0.0.1:18091` 的測試服務當下可達。套 guest 出站限制前讀回既有規則，確認沒有規則先擋住測試。用實際 runner 身分從 guest 連 Lima 的主機端點 `192.168.5.2:18091`，確認同一服務遭拒，且同一身分當下仍能連 GitHub HTTPS。上述條件齊全才算 Lima 的回路限制通過。另做網段測試，用防火牆原本允許的 TCP 443，以同一個 guest、身分、受控端點及仍監聽的服務比對，套規則前可達、套用後應遭拒，GitHub 與套件站 HTTPS 仍可達。要讓 staging 與 CI 共存，另證明受權管理端可達 staging，而 CI runner 遭拒。若拓撲原本不可達，只能證明整體隔離。若 Mac 或 staging 另有 CI guest 可達的公開入口，也要驗證封鎖或改用隔離測試網路。所有負件只測本人控制的測試服務。對照無法成立、應拒連卻成功或原因不明，都先停。重開機或換 clone 後要重做。 [Lima user-mode 網路][lima-net] · [Ubuntu nftables][nft]
 - **每個工作用新的 ephemeral guest。** 從無註冊狀態或憑證的停機基礎 VM，用新的 UUID 建 clone。clone 失敗就停，不啟舊機。不接 fork PR 或不可信寫者的工作。核對官方 runner 下載 SHA256，短效 token 以不顯示的方式只傳入當次註冊環境，避免落檔、進歷史或進 log。每個專用標籤同時只准有一台 runner。完工後讀回該 runner ID 已清除並回收 guest。離線殘留要先讀回 ID，經核准移除確屬本輪的登記，或等自動清除。殘留未清時暫走 hosted，等讀回 ID 消失再使用該標籤。 [Lima clone][lima-clone] · [GitHub 新增 runner][gh-add] · [官方 runner 下載][gh-releases] · [GitHub 移除 runner][gh-remove]
 - **同一個受審的版本。** 維護者在試跑私庫以固定 tag 指向受審 workflow 提交。Hosted 基準、Mac 實跑、預期失敗與離線回退一律用同一個 tag。每次派工前讀回 tag 的完整 commit。工作內核對 `GITHUB_WORKFLOW_SHA`、實際 checkout SHA 與 tree，並從 GitHub 讀回該次 run 的 head SHA 和結論。任何漂移或缺回執都不算成功。 [GitHub workflow 版本欄位][gh-vars]
-- **Staging 回執要對應本次部署。** Mac mini 每次部署產生新的 `deploymentAttemptId`。在獨立 staging VM 先驗套件指紋、來源 SHA 和原 run，再在當次獨立目錄一次交出完整回執，避免讀到寫了一半的結果。由 MacBook 受權維護者把回執上傳到同一核准的私有 GitHub Release。Mac mini 讀回並核對內文 ID、來源、套件與原 run，缺本次結果就待驗。驗兩個負件。先用同一包送第二次並在它寫出回執前停止，確定舊回執無法讓第二次通過。再把第一次回執改為第二次預期檔名，確定內文 ID 不符仍被拒。另驗還原前版與資料、讀回 URL 及版本，並確認測試資料與正式秘密隔開。 [GitHub CLI 上傳][gh-release-put] · [GitHub CLI 下載][gh-release-get]
+- **Staging 回執要對應本次部署。** Mac mini 每次部署產生新的 `deploymentAttemptId`。在獨立 staging VM 先驗套件指紋、來源 SHA 和原 run，再在當次獨立目錄一次交出完整回執，避免讀到寫了一半的結果。由 MacBook 受權維護者把回執上傳到同一核准的私有 GitHub Release。Mac mini 讀回並核對回執指紋、內文 ID、來源、套件與原 run。缺本次結果就待驗，保留既有回執。驗兩個負件。先用同一包送第二次並在它寫出回執前停止，確定舊回執無法讓第二次通過。再把第一次回執改為第二次預期檔名，確定內文 ID 不符仍被拒。另驗還原前版與資料、讀回 URL 及版本，並確認測試資料與正式秘密隔開。 [GitHub CLI 上傳][gh-release-put] · [GitHub CLI 下載][gh-release-get]
 
 本人只需決定兩件事。
 
