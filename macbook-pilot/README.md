@@ -202,19 +202,7 @@ python3 -B macbook-pilot/control.py receipt
 
 無論試跑成功或失敗，先回平常帳號開測試服務的視窗按 Ctrl+C，讓 Mac 停止監聽 443 和 18091。若還沒開測試服務，直接做下一步。
 
-如果 Mac 工作還在排隊或執行，先在 runner 視窗按 Ctrl+C，再在 **`ops39pilot`** 貼下面這行。等看到 `PASS … 已停機` 才繼續。
-
-```bash
-bash "$HOME/ops39-kit/vm.sh" stop
-```
-
-若基礎 VM 安裝到一半失敗並卡在開機狀態，先貼下面這段停止這台基礎 VM，再做刪除。
-
-```bash
-LIMA_HOME="$HOME/.ops39/lima" "$HOME/.ops39/tool/bin/limactl" stop ops39-base
-```
-
-到**平常的 Mac 帳號**，打開已記下的 run 頁面。若要中止且仍在排隊或執行，只取消本輪 run，等 GitHub 顯示結束。若派工請求中斷、終端機沒顯示 run ID，到 [Actions](https://github.com/qw2811569/jcv-ops/actions) 找到程式在送出前印的完整標題 `OPS-39 hosted …` 或 `OPS-39 mac …`，核對 tag 後從網址取 run ID。貼這段補回本機收據，這一步只對 GitHub 做讀取。
+到**平常的 Mac 帳號**，打開已記下的 run 頁面。若要中止且仍在排隊或執行，在 GitHub 先取消本輪 run，等它顯示結束。取消可以在 VM 停機前獨立完成。若派工請求中斷或本機收據讀取失敗，到 [Actions](https://github.com/qw2811569/jcv-ops/actions) 找到程式在送出前印的完整標題 `OPS-39 hosted …` 或 `OPS-39 mac …`，核對 tag 後從網址取 run ID。貼這段補回收據，這一步只對 GitHub 做讀取。程式會先核對本輪派工，再補寫完整資料，原本寫到一半的檔案也會保留。
 
 ```bash
 cd "$HOME/ops39-source"
@@ -227,6 +215,18 @@ python3 -B macbook-pilot/control.py recover "$ops39_lane" "$ops39_run"
 
 若繼續試跑，hosted 回第 2 段查 `baseline`，mac 回第 4 段查 `pre-register`，兩種都沿同一筆 run。找不到本輪的標題就暫停派工與登記，保留畫面請 Assistant 核對。
 
+如果 runner 視窗仍在工作，按 Ctrl+C，再在 **`ops39pilot`** 貼下面這行。它只處理本輪的 clone。Lima 若顯示 `Broken` 或卡在啟動，腳本會用本輪 VM 的強制停機，再重新讀取狀態。看到 `PASS … 已停止` 或確認未建立 clone 才做刪除。若仍無法讀回停機，保留 VM 和錯誤訊息。
+
+```bash
+bash "$HOME/ops39-kit/vm.sh" stop
+```
+
+若基礎 VM 建到一半就失敗，改用這行停止本票的基礎 VM，等看到它已停止再刪。
+
+```bash
+bash "$HOME/ops39-kit/vm.sh" stop-base
+```
+
 若已經跑過 `prepare`，在平常的帳號執行下面這段。它會讀取本輪派工記下的 clone 名稱，還沒建 clone 就核對沒有試跑 runner。
 
 ```bash
@@ -234,9 +234,9 @@ cd "$HOME/ops39-source"
 python3 -B macbook-pilot/control.py close
 ```
 
-預期顯示現役 CI 檔案、workflow 啟用狀態、路由開關、fork 設定和原 runner 登記與試跑前一致。若本輪 runner 還在清單，但已離線，記下印出的 ID 讓 GitHub 自動清理。之後重跑 `close` 確認 ID 已消失。如果顯示還在線或仍有工作，先確認 VM 已停與 GitHub run 的終局。保留現役 runner。 [GitHub 一次性 runner](https://docs.github.com/en/actions/reference/runners/self-hosted-runners) · [GitHub 清理登記說明](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/remove-runners)
+預期顯示現役 CI 檔案、workflow 啟用狀態、路由開關、fork 設定和原 runner 登記與試跑前一致。若本輪 runner 已離線但還留在清單，程式以退出碼 3 表示待清理。記下印出的 ID，等 GitHub 自動清理後再跑一次 `close`。如果顯示還在線或仍有工作，先確認 VM 已停與 GitHub run 的終局。保留現役 runner。 [GitHub 一次性 runner](https://docs.github.com/en/actions/reference/runners/self-hosted-runners) · [GitHub 清理登記說明](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/remove-runners)
 
-核完 GitHub 後，在 **`ops39pilot`** 貼下面這行。它只刪本輪停機的 clone 和基礎 VM。預期清單沒有兩台試跑 VM。
+已確認 GitHub run 結束、runner 已刪除或已離線待自動清理後，在 **`ops39pilot`** 貼下面這行。它只刪本輪停機的 clone 和基礎 VM。預期清單沒有兩台試跑 VM。
 
 ```bash
 bash "$HOME/ops39-kit/vm.sh" delete

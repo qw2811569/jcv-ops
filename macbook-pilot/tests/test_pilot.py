@@ -1,9 +1,11 @@
 import contextlib
 import errno
 from io import StringIO
+import json
 from pathlib import Path
 import socket
 import sys
+import tempfile
 import threading
 import unittest
 from unittest.mock import patch
@@ -143,7 +145,7 @@ class WorkflowReceipt(unittest.TestCase):
                   patch.object(control, "remember_run") as save,
                   patch.object(control, "api_post") as post):
                 control.recover(state, lane, run_id)
-                save.assert_called_once_with(lane, record, run_id)
+                save.assert_called_once_with(lane, record, run_id, recover=True)
                 post.assert_not_called()
                 with self.assertRaises(receipt.ReceiptError):
                     control.recover(state, lane, 3 - run_id)
@@ -185,10 +187,61 @@ class LiveCIRouting(unittest.TestCase):
               patch.object(control, "STATE", Path("/dev/null")),
               contextlib.redirect_stdout(StringIO())):
             state = {"before": control.snapshot()}
-            control.closeread(state, "")
+            self.assertEqual(control.closeread(state, ""), 0)
             responses["actions/workflows/check.yml"]["state"] = "disabled_manually"
             with self.assertRaises(receipt.ReceiptError):
                 control.closeread(state, "")
+
+    def test_offline_runner_is_explicitly_pending(self):
+        runner = {"id": 45, "name": NAME, "labels": [{"name": LABEL}],
+                  "status": "offline", "busy": False}
+        with (patch.object(control, "STATE", Path("/dev/null")),
+              patch.object(control, "runners", return_value=[runner]),
+              patch.object(control, "pending_runs", return_value=set()),
+              patch.object(control, "snapshot", return_value={}) as snapshot,
+              contextlib.redirect_stdout(StringIO()) as output):
+            self.assertEqual(control.closeread({"before": {}}, NAME), 3)
+            snapshot.assert_called_once_with(exclude_id=45)
+            self.assertIn("45", output.getvalue())
+
+
+class DispatchState(unittest.TestCase):
+    def setUp(self):
+        try:
+            directory = tempfile.TemporaryDirectory()
+        except (PermissionError, FileNotFoundError):
+            self.skipTest("sandbox disallows a temporary directory")
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        state = patch.object(control, "STATE", self.root)
+        state.start()
+        self.addCleanup(state.stop)
+
+    def test_interrupted_write_leaves_final_name_unused(self):
+        def interrupt(data, file, **kwargs):
+            file.write("{")
+            raise OSError("simulated interrupted write")
+
+        with patch.object(control.json, "dump", side_effect=interrupt), self.assertRaises(OSError):
+            control.save_record("hosted.json", {"runId": 1})
+        self.assertEqual(list(self.root.iterdir()), [])
+        control.save_record("hosted.json", {"runId": 1})
+        with self.assertRaises(FileExistsError):
+            control.save_record("hosted.json", {"runId": 2})
+        self.assertEqual(json.loads((self.root / "hosted.json").read_text()), {"runId": 1})
+
+    def test_readback_repairs_partial_but_keeps_valid_record(self):
+        record = {"requestId": REQUEST_ID}
+        path = self.root / "hosted.json"
+        path.write_bytes(b'{"runId":')
+        with contextlib.redirect_stdout(StringIO()):
+            control.remember_run("hosted", record, 1, recover=True)
+            control.remember_run("hosted", record, 1, recover=True)
+            with self.assertRaises(receipt.ReceiptError):
+                control.remember_run("hosted", record, 9, recover=True)
+        self.assertEqual(json.loads(path.read_text()), {**record, "runId": 1})
+        self.assertEqual([file.read_bytes() for file in self.root.glob("hosted.json.partial-*")],
+                         [b'{"runId":'])
 
 
 class NetworkProbe(unittest.TestCase):

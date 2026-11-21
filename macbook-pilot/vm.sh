@@ -65,6 +65,35 @@ vm_status() {
   lima list --format '{{.Status}}' "$1"
 }
 
+vm_stopped() {
+  local status
+  status=$(vm_status "$1") || return 1
+  [[ "$status" == Stopped || "$status" == Uninitialized ]]
+}
+
+stop_vm() {
+  local name=$1 status
+  status=$(vm_status "$name") || die '無法確認本輪 VM 狀態'
+  case "$status" in
+    Running) lima stop "$name" || lima stop --force "$name" ;;
+    Broken|Installing) lima stop --force "$name" ;;
+    Stopped|Uninitialized) ;;
+    *) die "本輪 VM 狀態無法安全判定：$status" ;;
+  esac
+  vm_stopped "$name" || die '本輪 VM 尚未讀回已停機，先保留現場'
+  printf 'PASS %s 已停止。\n' "$name"
+}
+
+delete_vm() {
+  local name=$1 status
+  status=$(vm_status "$name") || die '無法確認本輪 VM 狀態'
+  case "$status" in
+    Stopped) lima delete "$name" ;;
+    Uninitialized) lima delete --force "$name" ;;
+    *) die '先停本輪 VM，再刪除' ;;
+  esac
+}
+
 check_config() {
   lima list --json --all-fields "$1" | python3 -IB -c '
 import json, sys
@@ -200,26 +229,27 @@ case "$step" in
       printf '本輪 clone 並未建立。\n'
       exit 0
     fi
-    if [[ "$(vm_status "$vm")" != Stopped ]]; then lima stop "$vm"; fi
-    [[ "$(vm_status "$vm")" == Stopped ]]
-    printf 'PASS %s 已停機，runner 已停止。\n' "$vm"
+    stop_vm "$vm"
+    ;;
+  stop-base)
+    [[ -d "$base_dir" ]] || die '沒有本輪的基礎 VM'
+    stop_vm "$base"
     ;;
   delete)
     if [[ -e "$state/clone" ]]; then
       read_clone
       if [[ -d "$state/lima/$vm" ]]; then
-        [[ "$(vm_status "$vm")" == Stopped ]] || die '先停本輪 VM，再刪除'
-        lima delete "$vm"
+        delete_vm "$vm"
       fi
       rm -f "$state/clone" "$state/verified-lan"
     fi
     if [[ -d "$base_dir" ]]; then
-      [[ "$(vm_status "$base")" == Stopped ]] || die '基礎 VM 尚未停機'
+      vm_stopped "$base" || die '基礎 VM 尚未停機'
       if [[ "$(lima list --format '{{.Protected}}' "$base")" == true ]]; then lima unprotect "$base"; fi
-      lima delete "$base"
+      delete_vm "$base"
     fi
     lima list
     printf '本輪 VM 已清除，可登出並刪除 ops39pilot。\n'
     ;;
-  *) die '使用 hardware／base／clone／network／runner／metrics／stop／delete' ;;
+  *) die '使用 hardware／base／clone／network／runner／metrics／stop／stop-base／delete' ;;
 esac

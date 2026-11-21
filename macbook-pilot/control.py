@@ -2,11 +2,13 @@
 """Run the fixed OPS-39 dispatches from the Mac account signed in to GitHub."""
 import argparse
 import json
+import os
 from pathlib import Path
 import platform
 import re
 import subprocess
 import sys
+import tempfile
 import uuid
 
 from receipt import (
@@ -32,10 +34,24 @@ def api_post(endpoint, body):
     return json.loads(result.stdout)
 
 
-def write_once(name, data):
-    with (STATE / name).open("x", encoding="utf-8") as file:
-        json.dump(data, file, ensure_ascii=False, indent=2)
-        file.write("\n")
+def save_record(name, data, *, replace=False):
+    # Publish complete bytes in one filesystem operation. The default must never
+    # replace a record, especially the guard written before a GitHub POST.
+    file = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=STATE,
+                                       prefix=".pending-", delete=False)
+    temporary = Path(file.name)
+    try:
+        with file:
+            json.dump(data, file, ensure_ascii=False, indent=2)
+            file.write("\n")
+            file.flush()
+            os.fsync(file.fileno())
+        if replace:
+            os.replace(temporary, STATE / name)
+        else:
+            os.link(temporary, STATE / name)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def load(name):
@@ -110,7 +126,7 @@ def prepare(sha):
     need(answer == "YES", "尚未確認，未建立 tag")
     STATE.mkdir(mode=0o700, exist_ok=False)
     state = {"sha": sha, "tree": tree, "tag": f"ops39-pilot-{sha[:12]}", "before": before}
-    write_once("before.json", state)
+    save_record("before.json", state)
     api_post("git/refs", {"ref": f"refs/tags/{state['tag']}", "sha": sha})
     check_tag(state)
     print(f"固定 tag 已建立：{state['tag']}。")
@@ -119,7 +135,7 @@ def prepare(sha):
 def dispatch(state, lane, record):
     check_tag(state)
     record = {**record, "requestId": uuid.uuid4().hex}
-    write_once(f"{lane}-requested.json", record)
+    save_record(f"{lane}-requested.json", record)
     print(f"本輪 Actions 標題：OPS-39 {lane} {record['requestId']}", flush=True)
     response = api_post(f"actions/workflows/{PILOT_FILE}/dispatches", {
         "ref": state["tag"],
@@ -129,9 +145,24 @@ def dispatch(state, lane, record):
     remember_run(lane, record, response["workflow_run_id"])
 
 
-def remember_run(lane, record, run_id):
+def remember_run(lane, record, run_id, *, recover=False):
     need(type(run_id) is int and run_id > 0, "缺少有效 run ID，請上網核對，勿重送")
-    write_once(f"{lane}.json", {**record, "runId": run_id})
+    name = f"{lane}.json"
+    data = {**record, "runId": run_id}
+    path = STATE / name
+    if recover and path.exists():
+        need(path.is_file() and not path.is_symlink(), "本機收據路徑不符")
+        try:
+            existing = load(name)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            # GET already matched this run against the original dispatch nonce.
+            # Keep the incomplete bytes for diagnosis.
+            os.link(path, STATE / f"{name}.partial-{uuid.uuid4().hex}")
+            save_record(name, data, replace=True)
+        else:
+            need(existing == data, "本機已有另一筆有效收據，先保留原檔")
+    else:
+        save_record(name, data)
     print(f"{lane} run ID = {run_id}")
     print(f"https://github.com/{REPO}/actions/runs/{run_id}")
 
@@ -193,7 +224,7 @@ def recover(state, lane, run_id):
     get_run(api_get, lane, run_id, state["sha"], state["tag"], record["requestId"])
     if lane == "mac":
         matching_mac_jobs(state, record, run_id)
-    remember_run(lane, record, run_id)
+    remember_run(lane, record, run_id, recover=True)
 
 
 def closeread(state, name):
@@ -218,6 +249,7 @@ def closeread(state, name):
     if not active:
         print("試跑 runner ID／名稱與標籤已離開 runner 清單。")
     need(unchanged, "試跑前後快照不一致")
+    return 3 if active else 0
 
 
 def main():
@@ -257,7 +289,7 @@ def main():
             print(json.dumps(data, indent=2, ensure_ascii=False))
             return 0 if data["verified"] else 1
         else:
-            closeread(state, args.value or "")
+            return closeread(state, args.value or "")
         return 0
     except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as error:
         print(str(error) if isinstance(error, ReceiptError) else
