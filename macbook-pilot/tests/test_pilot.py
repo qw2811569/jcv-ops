@@ -1,0 +1,181 @@
+import contextlib
+import errno
+from io import StringIO
+from pathlib import Path
+import socket
+import sys
+import threading
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import probe
+import receipt
+
+SHA = "a" * 40
+TREE = "b" * 40
+TAG = f"ops39-pilot-{SHA[:12]}"
+NAME = "ops39-01234567-89ab-4def-8123-456789abcdef"
+
+
+class WorkflowReceipt(unittest.TestCase):
+    def setUp(self):
+        self.responses = {}
+        for run_id, lane, label, machine, name, runner_id in (
+            (1, "hosted", "ubuntu-latest", "x86_64", "GitHub Actions 1", 0),
+            (2, "mac", receipt.LABEL, "aarch64", NAME, 45),
+        ):
+            # Keep the fixture independent of the real GitHub API and never use its credentials.
+            self.responses[f"actions/runs/{run_id}"] = {
+                "id": run_id, "head_sha": SHA, "head_branch": TAG,
+                "path": f"{receipt.WORKFLOW}@refs/tags/{TAG}",
+                "event": "workflow_dispatch", "run_attempt": 1, "status": "completed",
+                "conclusion": "success", "created_at": "2026-11-22T03:00:00Z",
+            }
+            self.responses[f"actions/runs/{run_id}/attempts/1/jobs?per_page=100"] = [
+                {"jobs": [{
+                    "run_id": run_id, "head_sha": SHA, "name": f"OPS check ({lane})",
+                    "status": "completed", "labels": [label], "runner_id": runner_id,
+                    "runner_name": name, "id": 100 + run_id, "conclusion": "success",
+                    "started_at": "2026-11-22T03:00:04Z",
+                    "completed_at": "2026-11-22T03:01:04Z",
+                    "steps": [{"name": "執行 OPS check", "conclusion": "success"}],
+                }]},
+            ]
+            self.responses[f"actions/jobs/{100 + run_id}/logs"] = "\n".join(
+                f"2026-11-22T03:00:30.1234567Z {line}" for line in (
+                    "printf 'OPS39_IDENTITY %s %s %s %s\\n'",
+                    f"OPS39_IDENTITY {SHA} {SHA} {TREE} {machine}",
+                    "Syntax PASS: .py=9, .sh=2, .mjs=1",
+                    "Ran 2 tests in 0.001s", "Ran 3 tests in 0.002s",
+                    "# tests 7", "jcv-ops checks PASS", "OPS39_MAX_RSS_KIB 12500",
+                )
+            )
+
+    def get(self, endpoint, **kwargs):
+        return self.responses[endpoint]
+
+    def result(self):
+        return receipt.compare(self.get, SHA, TREE, TAG, 1, 2, NAME, 45)
+
+    def mac_job(self):
+        return self.responses["actions/runs/2/attempts/1/jobs?per_page=100"][0]["jobs"][0]
+
+    def test_two_exact_runs(self):
+        result = self.result()
+        self.assertTrue(result["verified"])
+        self.assertEqual(result["mac"]["machine"], "aarch64")
+        self.assertEqual(result["hosted"]["jobSeconds"], 60)
+        self.assertEqual(result["hosted"]["queueSeconds"], 4)
+        self.assertEqual(result["mac"]["jobId"], 102)
+        self.assertEqual(result["mac"]["pythonTests"], 5)
+        self.assertEqual(result["mac"]["nodeTests"], 7)
+        self.assertEqual(result["mac"]["checkMaxRssKiB"], 12500)
+
+    def test_wrong_architecture_tree_or_counts_is_not_verified(self):
+        path = "actions/jobs/102/logs"
+        original = self.responses[path]
+        for source, target in (("aarch64", "x86_64"), (TREE, "c" * 40), ("# tests 7", "# tests 6")):
+            with self.subTest(source=source):
+                self.responses[path] = original.replace(source, target)
+                self.assertFalse(self.result()["verified"])
+
+    def test_wrong_runner_or_routing_is_rejected(self):
+        for field, value in (("runner_id", 50), ("labels", ["self-hosted", receipt.LABEL])):
+            with self.subTest(field=field):
+                job = self.mac_job()
+                original = job[field]
+                job[field] = value
+                with self.assertRaises(receipt.ReceiptError):
+                    self.result()
+                job[field] = original
+
+    def test_wrong_commit_and_reruns_are_rejected(self):
+        for field, value in (("head_sha", "0" * 40), ("run_attempt", 2)):
+            with self.subTest(field=field):
+                run = self.responses["actions/runs/2"]
+                original = run[field]
+                run[field] = value
+                with self.assertRaises(receipt.ReceiptError):
+                    self.result()
+                run[field] = original
+
+    def test_cancelled_unassigned_job_keeps_negative_evidence(self):
+        self.responses["actions/runs/2"]["conclusion"] = "cancelled"
+        self.mac_job().update({"runner_name": None, "runner_id": None, "labels": [],
+                               "conclusion": "cancelled"})
+        result = self.result()
+        self.assertFalse(result["verified"])
+        self.assertEqual(result["mac"]["jobConclusion"], "cancelled")
+        self.assertIsNone(result["mac"]["jobSeconds"])
+
+    def test_failed_check_keeps_negative_evidence(self):
+        self.responses["actions/runs/2"]["conclusion"] = "failure"
+        self.mac_job()["conclusion"] = "failure"
+        result = self.result()
+        self.assertFalse(result["verified"])
+        self.assertEqual(result["mac"]["jobConclusion"], "failure")
+
+    def test_duplicate_identity_is_not_verified(self):
+        path = "actions/jobs/102/logs"
+        self.responses[path] += f"\nOPS39_IDENTITY {SHA} {SHA} {TREE} aarch64"
+        self.assertFalse(self.result()["verified"])
+
+
+class NetworkProbe(unittest.TestCase):
+    def test_apt_blocks_default_host_specific_and_both_auto_config_spellings(self):
+        permitted = ['Acquire::http::Proxy "";', 'Acquire::https::Proxy::github.com "DIRECT";']
+        probe.check_apt(permitted)
+        for key in ("Proxy", "Proxy::ports.ubuntu.com", "Proxy-Auto-Detect", "ProxyAutoDetect"):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                probe.check_apt([f'Acquire::https::{key} "fixture";'])
+
+    def test_empty_env_passes_and_proxy_does_not(self):
+        with patch.dict(probe.os.environ, {"HTTPS_PROXY": ""}, clear=True):
+            probe.check_proxy_env()
+            probe.check_system_env(['https_proxy=""'])
+        with patch.dict(probe.os.environ, {"https_proxy": "fixture"}, clear=True):
+            with self.assertRaises(ValueError):
+                probe.check_proxy_env()
+            with self.assertRaises(ValueError):
+                probe.check_system_env([' HTTPS_PROXY=fixture'])
+
+    def test_only_private_nonoverlapping_ip(self):
+        self.assertEqual(probe.private_ip("192.168.10.7"), "192.168.10.7")
+        for address in ("192.168.5.2", "127.0.0.1", "203.0.113.4", "fe80::1"):
+            with self.subTest(address=address), self.assertRaises(ValueError):
+                probe.private_ip(address)
+        probe.check_host_ips(["127.0.0.1", "192.168.10.7"])
+        with self.assertRaises(ValueError):
+            probe.check_host_ips(["127.0.0.1", "203.0.113.4"])
+
+    def test_real_socket_distinguishes_accepted_and_refused(self):
+        stamp = "synthetic-probe-id"
+        with contextlib.ExitStack() as cleanup:
+            try:
+                server = cleanup.enter_context(socket.socket())
+                server.bind(("127.0.0.1", 0))
+            except OSError as error:
+                if error.errno in (errno.EPERM, errno.EACCES):
+                    self.skipTest("sandbox disallows a loopback socket")
+                raise
+            port = server.getsockname()[1]
+            with contextlib.redirect_stdout(StringIO()):
+                probe.check("127.0.0.1", port, stamp, blocked=True)
+            server.listen(1)
+
+            def answer():
+                with server.accept()[0] as client:
+                    client.sendall((stamp + "\n").encode("ascii"))
+
+            thread = threading.Thread(target=answer, daemon=True)
+            thread.start()
+            with contextlib.redirect_stdout(StringIO()):
+                probe.check("127.0.0.1", port, stamp, blocked=False)
+            thread.join(timeout=3)
+            self.assertFalse(thread.is_alive())
+            with self.assertRaises(ValueError):
+                probe.check("127.0.0.1", port, stamp, blocked=True)
+
+if __name__ == "__main__":
+    unittest.main()

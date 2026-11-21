@@ -1,0 +1,37 @@
+vmType: vz
+arch: aarch64
+plain: true
+images:
+  - location: https://cloud-images.ubuntu.com/releases/noble/release-20261017/ubuntu-24.04-server-cloudimg-arm64.img
+    arch: aarch64
+    digest: sha256:50e24e1fb79e89116e939d90aa7738f7af48c442fa1bc2510131e0b39c50348e
+disk: 60GiB
+mounts: []
+networks: []
+portForwards: []
+containerd:
+  system: false
+  user: false
+ssh:
+  loadDotSSHPubKeys: false
+  forwardAgent: false
+rosetta:
+  enabled: false
+  binfmt: false
+hostResolver:
+  enabled: false
+upgradePackages: false
+networkOpts:
+  hostLoopback: false
+propagateProxyEnv: false
+env:
+  ftp_proxy: ""
+  FTP_PROXY: ""
+  http_proxy: ""
+  HTTP_PROXY: ""
+  https_proxy: ""
+  HTTPS_PROXY: ""
+  no_proxy: ""
+  NO_PROXY: ""
+  all_proxy: ""
+  ALL_PROXY: ""
