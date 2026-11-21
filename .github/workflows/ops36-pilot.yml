@@ -1,0 +1,76 @@
+name: OPS-39 MacBook 試跑
+'on':
+  workflow_dispatch:
+    inputs:
+      target:
+        description: hosted 基準或 Mac 虛擬機
+        type: choice
+        options: [hosted, mac]
+        default: hosted
+        required: true
+      expected_sha:
+        description: 受審 workflow 與 checkout 的完整 commit SHA
+        type: string
+        required: true
+      expected_tree:
+        description: 同一個 commit 的完整 Git tree SHA
+        type: string
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: ops39-manual-check
+  cancel-in-progress: false
+jobs:
+  check:
+    name: OPS check (${{ inputs.target }})
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'qw2811569/jcv-ops' &&
+      startsWith(github.ref, 'refs/tags/ops39-pilot-') &&
+      (inputs.target == 'hosted' || inputs.target == 'mac') &&
+      github.sha == inputs.expected_sha &&
+      github.workflow_sha == inputs.expected_sha
+    runs-on: ${{ inputs.target == 'mac' && 'ops36-m6-check' || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    steps:
+      - name: 核對 runner 與 workflow
+        shell: bash
+        env:
+          TARGET: ${{ inputs.target }}
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          EXPECTED_TREE: ${{ inputs.expected_tree }}
+        run: |
+          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ && "$EXPECTED_TREE" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$GITHUB_WORKFLOW_SHA" == "$EXPECTED_SHA" && "$GITHUB_SHA" == "$EXPECTED_SHA" ]]
+          [[ "$GITHUB_REF" == "refs/tags/ops39-pilot-${EXPECTED_SHA:0:12}" ]]
+          [[ "$(uname -s)" == Linux ]]
+          case "$TARGET:$RUNNER_ENVIRONMENT:$(uname -m)" in
+            hosted:github-hosted:x86_64|mac:self-hosted:aarch64) ;;
+            *) exit 1 ;;
+          esac
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.expected_sha }}
+          persist-credentials: false
+      - name: 核對 checkout 版本
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          EXPECTED_TREE: ${{ inputs.expected_tree }}
+        run: |
+          actual_sha="$(git rev-parse HEAD)"
+          actual_tree="$(git rev-parse 'HEAD^{tree}')"
+          [[ "$actual_sha" == "$EXPECTED_SHA" && "$actual_tree" == "$EXPECTED_TREE" ]]
+          [[ -z "$(git status --porcelain)" ]]
+          printf 'OPS39_IDENTITY %s %s %s %s\n' "$GITHUB_WORKFLOW_SHA" "$actual_sha" "$actual_tree" "$(uname -m)"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: 執行 OPS check
+        shell: bash
+        run: |
+          /usr/bin/time -f 'OPS39_MAX_RSS_KIB %M' python3 -B scripts/check.py
