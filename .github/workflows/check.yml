@@ -1,5 +1,13 @@
 name: 檢查維運工具
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+    branches-ignore: ['task/**']
+    tags: ['**']
+  pull_request:
+  workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
 jobs:
