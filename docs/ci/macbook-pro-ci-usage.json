@@ -66,6 +66,57 @@
       "billedMinuteEquivalent": 239
     }
   },
+  "configurationRecheck": {
+    "startedAtUtc": "2026-11-21T14:46:57Z",
+    "finishedAtUtc": "2026-11-21T14:46:59Z",
+    "method": "GET",
+    "responses": {
+      "P1": {
+        "endpoint": "/repos/qw2811569/portfolio-dashboard/actions/variables/CI_HOSTED_AVAILABLE",
+        "projection": {
+          "matchesActionsTrue": false,
+          "name": "CI_HOSTED_AVAILABLE"
+        }
+      },
+      "P3": {
+        "endpoint": "/repos/qw2811569/jcv-podcast/actions/variables/CI_HOSTED_AVAILABLE",
+        "projection": {
+          "matchesActionsTrue": false,
+          "name": "CI_HOSTED_AVAILABLE"
+        }
+      },
+      "P4": {
+        "endpoint": "/repos/qw2811569/jcv-courses/actions/variables/CI_HOSTED_AVAILABLE",
+        "projection": {
+          "matchesActionsTrue": false,
+          "name": "CI_HOSTED_AVAILABLE"
+        }
+      },
+      "RS": {
+        "endpoint": "/repos/qw2811569/jcv-self-media/actions/variables/CI_HOSTED_AVAILABLE",
+        "projection": {
+          "matchesActionsTrue": false,
+          "name": "CI_HOSTED_AVAILABLE"
+        }
+      },
+      "OPS": {
+        "endpoint": "/repos/qw2811569/jcv-ops/actions/variables/CI_HOSTED_AVAILABLE",
+        "projection": {
+          "matchesActionsTrue": false,
+          "name": "CI_HOSTED_AVAILABLE"
+        }
+      },
+      "fork": {
+        "endpoint": "/repos/qw2811569/jcv-ops/actions/permissions/fork-pr-workflows-private-repos",
+        "projection": {
+          "require_approval_for_fork_pr_workflows": false,
+          "run_workflows_from_fork_pull_requests": false,
+          "send_secrets_and_variables": false,
+          "send_write_tokens_to_workflows": false
+        }
+      }
+    }
+  },
   "repos": {
     "P1": {
       "metadata": {
