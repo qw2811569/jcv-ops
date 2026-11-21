@@ -43,16 +43,23 @@ def history_actual_triggers(snapshot):
             continue
         if unit['LoadState'] != 'loaded':
             raise RuntimeError('history_timer_load_state')
-        # systemctl prints a human duration for the monotonic property. Read
-        # systemd's raw microsecond counters together, without a locale parser.
+        # One D-Bus GetAll samples LastTrigger and both next timers together.
+        # busctl get-property with multiple names issues separate requests.
         escaped = re.sub(r'[^A-Za-z0-9]', lambda m: f'_{ord(m[0]):02x}', name)
-        code, stdout = command(['/usr/bin/busctl', '--system', 'get-property', 'org.freedesktop.systemd1',
-                                '/org/freedesktop/systemd1/unit/' + escaped, 'org.freedesktop.systemd1.Timer',
-                                'LastTriggerUSec', 'NextElapseUSecRealtime', 'NextElapseUSecMonotonic'])
-        rows = stdout.splitlines()
-        if code != 0 or len(rows) != 3 or any(not re.fullmatch(r't [0-9]+', row) for row in rows):
+        code, stdout = command(['/usr/bin/busctl', '--system', '--json=short', 'call',
+                                'org.freedesktop.systemd1', '/org/freedesktop/systemd1/unit/' + escaped,
+                                'org.freedesktop.DBus.Properties', 'GetAll', 's', 'org.freedesktop.systemd1.Timer'])
+        if code != 0:
             raise RuntimeError('history_actual_trigger')
-        last, calendar, monotonic = (int(row[2:]) for row in rows)
+        response = json.loads(stdout)
+        if response['type'] != 'a{sv}' or len(response['data']) != 1:
+            raise RuntimeError('history_actual_trigger')
+        props = response['data'][0]
+        rows = [props[key] for key in ('LastTriggerUSec', 'NextElapseUSecRealtime', 'NextElapseUSecMonotonic')]
+        if any(prop['type'] != 't' or type(prop['data']) is not int
+               or not 0 <= prop['data'] < 1 << 64 for prop in rows):
+            raise RuntimeError('history_actual_trigger')
+        last, calendar, monotonic = (prop['data'] for prop in rows)
         omit = {0, (1 << 64) - 1}
         for realtime in (last, calendar):
             if realtime not in omit:
@@ -63,6 +70,18 @@ def history_actual_triggers(snapshot):
             for clock_us in clocks:
                 triggers.append(wall + timedelta(microseconds=monotonic - clock_us))
     return triggers
+
+
+def history_guard(began, snapshot):
+    history_window(began, actual_triggers=history_actual_triggers(snapshot))
+    # The initial inspection only supplies timer inventory. A producer can
+    # start while timer properties are inspected, so read its state again.
+    services = units(name for name in PRODUCER_UNITS if name.endswith('.service'))
+    for service in services.values():
+        if (service.get('ActiveState') not in {'inactive', 'failed'}
+                or service.get('MainPID') not in {'', '0', None}
+                or service.get('ControlPID') not in {'', '0', None}):
+            raise HistoryWait('producer_busy')
 
 
 def history_time(text):
@@ -186,14 +205,7 @@ def history_main():
         history_window(began)
         set_deadline(time.monotonic() + SAFE_SECONDS)
         snapshot = inspect()
-        history_window(began, actual_triggers=history_actual_triggers(snapshot))
-        if any(snapshot['units'][u].get('ActiveState') in {'active', 'activating', 'deactivating'}
-               for u in PRODUCER_UNITS if u.endswith('.service')):
-            raise HistoryWait('producer_busy')
-        if any(snapshot['units'][u].get('MainPID') not in {'', '0', None}
-               or snapshot['units'][u].get('ControlPID') not in {'', '0', None}
-               for u in PRODUCER_UNITS if u.endswith('.service')):
-            raise HistoryWait('producer_pid_busy')
+        history_guard(began, snapshot)
         projected = project_attempts()
         monitor = project_outbox()
         print(json.dumps({'status': 'OPS38_STOP_HISTORY_READ_ONLY', 'at': snapshot['at'],

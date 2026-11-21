@@ -21,6 +21,13 @@ CONTROL = {'__name__': 'ops38_test_control', 'INSPECT': INSPECT}
 exec(compile(FILES['control.py'] + b'\n' + FILES['sender/native.py'], 'native.py', 'exec'), CONTROL)
 
 
+def timer_getall(last=0, calendar=0, monotonic=0):
+    props = {name: {'type': 't', 'data': value} for name, value in
+             (('LastTriggerUSec', last), ('NextElapseUSecRealtime', calendar),
+              ('NextElapseUSecMonotonic', monotonic))}
+    return [0, json.dumps({'type': 'a{sv}', 'data': [props]})]
+
+
 class SenderControl(unittest.TestCase):
     def test_seal_validates_every_action_without_ssh(self):
         pin = OPERATE['sha'](OPERATE['MANIFEST'].read_bytes())
@@ -67,7 +74,9 @@ class SenderControl(unittest.TestCase):
             for action in ['inspect', 'backup', 'stage', 'activate']:
                 with self.subTest(action=action):
                     with self.assertRaisesRegex(RuntimeError, 'approved_broker_socket_unavailable'):
-                        CONTROL['apply'](action, datetime.fromisoformat('2026-11-22T01:14:00+08:00'))
+                        with patch.dict(INSPECT, units=lambda names: {name: {'ActiveState': 'inactive'}
+                                                                    for name in names}):
+                            CONTROL['apply'](action, datetime.fromisoformat('2026-11-22T01:14:00+08:00'))
 
     def test_live_scope_cannot_accept_extra_bind_or_missing_reader(self):
         fields = {'liveFlagsPresent': True, 'ExecStartPreCount': 0, 'TemporaryFileSystem': '/run:ro',
@@ -98,7 +107,7 @@ class SenderControl(unittest.TestCase):
         INSPECT['history_window'](started)
         rows = {name: {'LoadState': 'not-found'} for name in INSPECT['PRODUCER_UNITS']}
         rows['jcv-imap.timer'] = {'LoadState': 'loaded'}
-        with patch.dict(INSPECT, command=lambda argv: [0, f't {int(actual.timestamp()) * 1_000_000}\nt 0\nt 0\n']):
+        with patch.dict(INSPECT, command=lambda argv: timer_getall(last=int(actual.timestamp()) * 1_000_000)):
             effective = INSPECT['history_actual_triggers']({'units': rows})
         self.assertEqual(effective, [actual])
         with self.assertRaises(INSPECT['HistoryWait']):
@@ -108,8 +117,10 @@ class SenderControl(unittest.TestCase):
         rows['jcv-imap-ledger-export.timer'] = {'LoadState': 'loaded'}
 
         def timers(argv):
-            self.assertTrue(argv[4].endswith('jcv_2dimap_2dledger_2dexport_2etimer'))
-            return [0, 't 0\nt 0\nt 720000000\n']
+            self.assertTrue(argv[5].endswith('jcv_2dimap_2dledger_2dexport_2etimer'))
+            self.assertEqual(argv[6:], ['org.freedesktop.DBus.Properties', 'GetAll', 's',
+                                        'org.freedesktop.systemd1.Timer'])
+            return timer_getall(monotonic=720_000_000)
 
         counters = SimpleNamespace(monotonic_ns=lambda: 600_000_000_000,
                                    clock_gettime_ns=lambda clock: 600_000_000_000, CLOCK_BOOTTIME=7)
@@ -119,6 +130,27 @@ class SenderControl(unittest.TestCase):
         self.assertEqual(effective[0].timestamp() - started.timestamp(), 120)
         with self.assertRaises(INSPECT['HistoryWait']):
             INSPECT['history_window'](started, actual_triggers=effective)
+
+    def test_history_checks_fresh_service_state_after_timer_snapshot(self):
+        started = datetime.fromisoformat('2026-11-22T01:14:00+08:00')
+        rows = {name: {'LoadState': 'not-found', 'ActiveState': 'inactive'} for name in INSPECT['PRODUCER_UNITS']}
+        rows['jcv-imap-ledger-export.timer']['LoadState'] = 'loaded'
+        calls = []
+
+        def timer(argv):
+            self.assertIn('GetAll', argv)
+            calls.append('timer')
+            return timer_getall()
+
+        def services(names):
+            calls.append('services')
+            return {name: {'ActiveState': 'activating' if name == 'jcv-imap-ledger-export.service' else 'inactive'}
+                    for name in names}
+
+        with patch.dict(INSPECT, command=timer, units=services):
+            with self.assertRaisesRegex(INSPECT['HistoryWait'], 'producer_busy'):
+                INSPECT['history_guard'](started, {'units': rows})
+        self.assertEqual(calls, ['timer', 'services'])
 
     def test_preflight_and_partial_rollback_use_the_actual_injected_unit_bytes(self):
         wrapper = OPERATE['native_wrapper'](FILES, 'activate', 'test-seal')
@@ -133,17 +165,19 @@ class SenderControl(unittest.TestCase):
                 (root / name).write_text(asset)
                 (root / name).chmod(0o644)
             clock = datetime.fromisoformat('2026-11-22T01:14:00+08:00')
-            producers = {name: {'LoadState': 'not-found'} for name in inspected['PRODUCER_UNITS']}
+            producers = {name: {'LoadState': 'not-found', 'ActiveState': 'inactive'}
+                         for name in inspected['PRODUCER_UNITS']}
             calls = []
-            active_timers = True
+            active_timers = set(ctl['TIMERS'])
+            deadlines = []
 
             def systemctl(*args):
-                nonlocal active_timers
                 calls.append(args)
+                deadlines.append(ctl['OPERATION_DEADLINE'])
                 if args[:2] == ('systemctl', 'stop'):
-                    active_timers = False
+                    active_timers.difference_update(args[2:])
                 elif args[:2] == ('systemctl', 'start'):
-                    active_timers = True
+                    active_timers.update(args[2:])
 
             def monitor_status(name):
                 heartbeat = 'heartbeat' in name
@@ -156,8 +190,8 @@ class SenderControl(unittest.TestCase):
                     'User': 'jcv-imap-monitor', 'Group': 'jcv-imap-monitor',
                     'ReadWritePaths': str(ctl['HEARTBEAT'] if heartbeat else ctl['STATE']),
                     'InaccessiblePaths': '/var/lib/jcv-imap /srv/jcv-imap/site',
-                    'UnitFileState': 'enabled', 'ActiveState': 'active' if active_timers else 'inactive',
-                    'NextElapseUSecRealtime': 'fixture next trigger' if active_timers else 'n/a',
+                    'UnitFileState': 'enabled', 'ActiveState': 'active' if name in active_timers else 'inactive',
+                    'NextElapseUSecRealtime': 'fixture next trigger' if name in active_timers else 'n/a',
                 }
                 if name == 'jcv-imap-reader.service':
                     service.update(User='root', Group='jcv-imap-readers', ReadWritePaths='/run/jcv-imap-reader')
@@ -181,7 +215,8 @@ class SenderControl(unittest.TestCase):
                             wait_monitor_idle=lambda: None, real_directory=lambda *_args: None,
                             run=systemctl, save=lambda *_args: None,
                             load=lambda *_args: intent), patch.object(Path, 'lstat', modeled_root_owner), \
-                    patch.dict(inspected, units=lambda names: {name: monitor_status(name) for name in names}):
+                    patch.dict(inspected, units=lambda names: {
+                        name: monitor_status(name) if name in ctl['UNITS'] else producers[name] for name in names}):
                 intent['createdDropinDirs'] = [str(ctl['dropin'](name).parent) for name in ctl['MONITORS']]
                 self.assertEqual(ctl['apply']('inspect', clock)[0], 'SENDER_PREFLIGHT_READ_ONLY')
 
@@ -191,24 +226,25 @@ class SenderControl(unittest.TestCase):
                 systemctl('systemctl', 'stop', *ctl['TIMERS'])
                 with patch.dict(ctl, wait_monitor_idle=busy):
                     ctl['restore_disabled'](snapshot())
-                self.assertTrue(active_timers)
+                self.assertEqual(active_timers, set(ctl['TIMERS']))
                 self.assertEqual(calls[-1], ('systemctl', 'start', *ctl['TIMERS']))
 
-                partial = ctl['dropin'](ctl['MONITORS'][0])
-                partial.parent.mkdir()
-                partial.write_bytes(ctl['CANDIDATE'][ctl['MONITORS'][0]])
-                partial.chmod(0o644)
-                waits = iter([True, False])
-
-                def temporarily_busy():
-                    if next(waits):
-                        busy()
-
-                with patch.dict(ctl, wait_monitor_idle=temporarily_busy, OPERATION_DEADLINE=time.monotonic() + 5):
-                    ctl['restore_disabled'](snapshot())
-                self.assertFalse(partial.parent.exists())
-                self.assertTrue(active_timers)
-                self.assertEqual(calls[-1], ('systemctl', 'start', *ctl['TIMERS']))
+                for timers_before in [ctl['TIMERS'][:1], ctl['TIMERS']]:
+                    with self.subTest(timers_before=timers_before):
+                        active_timers.intersection_update(timers_before)
+                        partial = ctl['dropin'](ctl['MONITORS'][0])
+                        partial.parent.mkdir()
+                        partial.write_bytes(ctl['CANDIDATE'][ctl['MONITORS'][0]])
+                        partial.chmod(0o644)
+                        calls.clear()
+                        deadlines.clear()
+                        deadline = time.monotonic() + 10
+                        with patch.dict(ctl, wait_monitor_idle=busy, OPERATION_DEADLINE=deadline):
+                            ctl['restore_disabled'](snapshot())
+                        self.assertFalse(partial.parent.exists())
+                        self.assertEqual(active_timers, set(ctl['TIMERS']))
+                        self.assertEqual(calls, [('systemctl', 'daemon-reload'), ('systemctl', 'start', *ctl['TIMERS'])])
+                        self.assertEqual(deadlines, [deadline - ctl['TIMER_RESTART_RESERVE'], deadline])
 
     def test_cutover_failure_after_timer_stop_reports_recovery_instead_of_wait(self):
         calls = []

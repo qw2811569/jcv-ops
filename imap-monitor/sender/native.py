@@ -10,6 +10,7 @@ CANDIDATE_BASENAME = '90-ops38-sender.conf'
 MUTATION_STARTED = False
 CUTOVER_STARTED = False
 OUTBOX_LIMIT = 16 * 1024 * 1024
+TIMER_RESTART_RESERVE = 8
 
 
 def dropin(unit):
@@ -93,15 +94,6 @@ def wait_monitor_idle():
         if (show(unit, 'ActiveState') in {'active', 'activating', 'deactivating'}
                 or show(unit, 'MainPID') not in {'', '0'} or show(unit, 'ControlPID') not in {'', '0'}):
             raise WindowWait('monitor_poll_in_progress')
-
-
-def drain_monitors():
-    while True:
-        try:
-            wait_monitor_idle()
-            return
-        except WindowWait:
-            time.sleep(min(0.25, remaining_seconds()))
 
 
 def assert_timers(snapshot):
@@ -317,6 +309,7 @@ def live_poll_readback(snapshot):
 
 
 def restore_disabled(snapshot):
+    global OPERATION_DEADLINE
     verify_baseline(snapshot)
     scope(snapshot, allow_applied=True)
     intent = load(POINT, 'activation-intent.json')
@@ -326,31 +319,41 @@ def restore_disabled(snapshot):
         raise RuntimeError('already_rolled_back')
     changed = any(dropin(u).parent.exists() or snapshot['units'][u]['liveFlagsPresent']
                   or snapshot['units'][u].get('DropInPaths') for u in MONITORS)
+    # Rollback changes the settings for future invocations. An already
+    # started poll may finish, so never stop its timers or wait for the poll.
+    # Keep the last part of the window for restarting any paused timers.
     if changed:
-        run('systemctl', 'stop', *TIMERS)
-        drain_monitors()
-        scope(current_snapshot(), allow_applied=True)
-        for unit in MONITORS:
-            config = dropin(unit)
-            if config.exists():
-                config.unlink()
-            if config.parent.exists():
-                config.parent.rmdir()
-        run('systemctl', 'daemon-reload')
-        snapshot = current_snapshot()
-    scope(snapshot)
-    verify_baseline(snapshot)
-    # No changed config means any in-flight invocation still uses the old
-    # sender-disabled service. The timers can be restored while it finishes.
+        deadline = OPERATION_DEADLINE
+        if deadline is not None:
+            OPERATION_DEADLINE = deadline - TIMER_RESTART_RESERVE
+            INSPECT['set_deadline'](OPERATION_DEADLINE)
+        try:
+            for unit in MONITORS:
+                check_deadline()
+                config = dropin(unit)
+                if config.exists():
+                    config.unlink()
+                if config.parent.exists():
+                    config.parent.rmdir()
+            run('systemctl', 'daemon-reload')
+            scope({'units': INSPECT['units'](UNITS)})
+        finally:
+            OPERATION_DEADLINE = deadline
+            INSPECT['set_deadline'](deadline)
+    else:
+        scope(snapshot)
     run('systemctl', 'start', *TIMERS)
-    assert_timers(current_snapshot())
+    assert_timers({'units': INSPECT['units'](TIMERS)})
+    restored = current_snapshot()
+    scope(restored)
+    verify_baseline(restored)
     save(POINT, 'rolled-back.json', {'controlSha256': SEAL})
 
 
 def apply(action, began):
     global MUTATION_STARTED, CUTOVER_STARTED
     snapshot = current_snapshot()
-    INSPECT['history_window'](began, actual_triggers=INSPECT['history_actual_triggers'](snapshot))
+    INSPECT['history_guard'](began, snapshot)
     if action in {'inspect', 'backup', 'stage', 'activate'}:
         scope(snapshot)
         assert_timers(snapshot)
