@@ -24,7 +24,7 @@ fi
 
 app="$HOME/app"
 if [[ -L "$app" ]]; then
-    printf '~/app 是連結，請確認實體目錄後再下載。\n' >&2
+    printf '%s/app 是連結，請確認實體目錄後再下載。\n' '~' >&2
     exit 1
 fi
 mkdir -p -- "$app"
