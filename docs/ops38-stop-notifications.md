@@ -71,7 +71,7 @@ python3 -B scripts/check.py
 從已審查版本的 repo root 逐條執行。每步都驗 exit 0 與表中的最後非空 JSON 行。收據寫開發機 `.tmp/ops38-sender-receipts/`。
 
 ```sh
-pin=b4e787659ce945165b0254a9a525e36fbcfef0697c93a1a6cfe92d8981b82c60
+pin=e1942ecbf3f5fa9e62c69559bb8d8ec2121dae8567b1e11b16db27d10d3215c9
 python3 -B imap-monitor/sender/operate.py inspect --expected-control-sha "$pin" --deployment-approved-new-events-only
 python3 -B imap-monitor/sender/operate.py backup --expected-control-sha "$pin" --deployment-approved-new-events-only
 python3 -B imap-monitor/sender/operate.py stage --expected-control-sha "$pin" --deployment-approved-new-events-only
@@ -85,10 +85,10 @@ python3 -B imap-monitor/sender/operate.py rollback-check --expected-control-sha 
 | inspect | `SENDER_PREFLIGHT_READ_ONLY` | 核現役監看、有效權限、套件和原 P3 入口。以監看帳號連 socket，僅查設定 |
 | backup | `SENDER_BASELINE_BACKED_UP` | 封存固定回復點 `/opt/jcv-imap-monitor/backups/ops38-sender-v1` 的保護指紋 |
 | stage | `SENDER_CANDIDATE_STAGED` | 在回復點放兩份候選設定，核清單指紋。排程照常 |
-| activate | `SENDER_ENABLED_AWAIT_NATURAL_POLL` | 暫停兩個監看 timer，兩份 outbox 的原始 bytes 與權限、雜湊先寫入回復點並讀回核對。標記已入列的待送事件，再啟用兩份設定並恢復 timer |
+| activate | `SENDER_ENABLED_AWAIT_NATURAL_POLL` | 取得兩個監看既有的待送清單鎖。備份並核對兩份 outbox，標記已入列的待送事件，再啟用兩份通知設定。排程照常 |
 | verify | `SENDER_LIVE_POLL_CONFIRMED` | 等兩個監看都自然跑一輪。核正式套件、實際生效設定、broker 回覆、最新 journal 與是否還有通知未確認 |
 | rollback-check | `SENDER_ROLLBACK_CHECKED_READ_ONLY` | 核原監看設定、完整原始 outbox 備份與回復點，確認可撤回的檔案只屬本案 |
 
-啟用中途失敗時，回復只撤掉本案的通知設定，並為恢復兩個 timer 保留時間。已在跑的監看可以照原設定收尾，回復不等它，也不再停 timer。若剩餘時間不足或 systemd 回錯誤，按收據查現場。`STOP`／2 的 `recovery=disabled_monitor_restored` 表示原監看排程已讀回。`rollback_check_required` 或連線中斷時，先用 `rollback-check` 查正式現場，勿重跑 `activate`。若尚未換過 outbox 且備份中斷，預期 `SENDER_INTERRUPTED_ACTIVATION_CHECKED_READ_ONLY`、`backupStatus=interrupted_before_outbox_replacement`，表示可檢查原設定回復，仍缺完整備份。只有完整備份通過雜湊才回正常 `SENDER_ROLLBACK_CHECKED_READ_ONLY`。
+啟用前如果有監看正在跑，或其中一份待送清單鎖已被占用，這步回 `WAIT_WINDOW`，不寫啟用意圖也不更新清單。啟用與自動回復期間保持兩個 timer 運作，碰到鎖的當輪監看依既有規則跳過，下一輪仍會照排程啟動。若啟用中途失敗，自動回復會嘗試撤掉通知設定並讀回兩個排程，期間仍持有清單鎖。`STOP`／2 的 `recovery=disabled_monitor_restored` 表示原設定及排程已讀回。`rollback_check_required` 或連線中斷時，先用 `rollback-check` 查正式現場，勿重跑 `activate`。若尚未換過 outbox 且備份中斷，預期 `SENDER_INTERRUPTED_ACTIVATION_CHECKED_READ_ONLY`、`backupStatus=interrupted_before_outbox_replacement`。只有完整備份通過雜湊才回正常 `SENDER_ROLLBACK_CHECKED_READ_ONLY`。
 
-有正式回復授權時，先新跑一次 `rollback-check`，再照同一清單 SHA 跑 `rollback`。預期 `SENDER_DISABLED_RESTORED`。撤除這兩份 drop-in 後，只開回先前暫停的 timer，現有排程保持運作。接下來的新一輪使用原本的關閉通知設定。已在跑的一輪可能照先前設定送出最後一則。送過的 ID、活躍事故及目前 outbox 都保留。用本案回復收據和下一次自然監看讀回查證。OPS-17 的舊驗收要求從未送出或未確認，已不適合驗切換後的保留狀態。六步完成仍需額外的核准測試訊息和本人手機實收，才能確認有人收到。
+有正式回復授權時，先新跑一次 `rollback-check`，再照同一清單 SHA 跑 `rollback`。預期 `SENDER_DISABLED_RESTORED`。回復撤除兩份通知設定，兩個 timer 照常。接下來的新一輪使用原本的關閉通知設定。已在跑的一輪可能照先前設定送出最後一則。送過的 ID、活躍事故及目前 outbox 都保留。用本案回復收據和下一次自然監看讀回查證。OPS-17 的舊驗收要求從未送出或未確認，已不適合驗切換後的保留狀態。六步完成仍需額外的核准測試訊息和本人手機實收，才能確認有人收到。

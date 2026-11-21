@@ -10,7 +10,6 @@ CANDIDATE_BASENAME = '90-ops38-sender.conf'
 MUTATION_STARTED = False
 CUTOVER_STARTED = False
 OUTBOX_LIMIT = 16 * 1024 * 1024
-TIMER_RESTART_RESERVE = 8
 
 
 def dropin(unit):
@@ -223,31 +222,25 @@ def preactivation_queues():
 
 
 def install_candidate():
-    wait_monitor_idle()
-    run('systemctl', 'stop', *TIMERS)
-    wait_monitor_idle()
-    fds = lock_outboxes()
-    try:
-        account, queues = preactivation_queues()
-        for path, (state, count) in queues.items():
-            if count:
-                atomic_state(path, state, account.pw_uid, account.pw_gid)
-        for unit in MONITORS:
-            config = dropin(unit)
-            real_directory(config.parent, 0o755, create=True)
-            require(not config.exists() and not config.is_symlink(), 'sender_dropin_exists')
-            atomic(config, CANDIDATE[unit], 0o644)
-        run('systemctl', 'daemon-reload')
-        snapshot = current_snapshot()
-        verify_baseline(snapshot)
-        effective_candidate(snapshot)
-        broker_check(snapshot)
-        save(POINT, 'activated.json', {'controlSha256': SEAL, 'at': datetime.now(timezone.utc).isoformat(),
-                                       'historicalNotReplayed': sum(count for _, count in queues.values())})
-    finally:
-        for fd in fds:
-            os.close(fd)
-    run('systemctl', 'start', *TIMERS)
+    # The caller holds both monitor.flock files through cutover and recovery.
+    # A conflicting poll skips its turn; both timers stay scheduled.
+    account, queues = preactivation_queues()
+    for path, (state, count) in queues.items():
+        if count:
+            atomic_state(path, state, account.pw_uid, account.pw_gid)
+    for unit in MONITORS:
+        config = dropin(unit)
+        real_directory(config.parent, 0o755, create=True)
+        require(not config.exists() and not config.is_symlink(), 'sender_dropin_exists')
+        atomic(config, CANDIDATE[unit], 0o644)
+    run('systemctl', 'daemon-reload')
+    snapshot = current_snapshot()
+    verify_baseline(snapshot)
+    effective_candidate(snapshot)
+    assert_timers(snapshot)
+    broker_check(snapshot)
+    save(POINT, 'activated.json', {'controlSha256': SEAL, 'at': datetime.now(timezone.utc).isoformat(),
+                                   'historicalNotReplayed': sum(count for _, count in queues.values())})
     return load(POINT, 'activated.json')
 
 
@@ -309,7 +302,6 @@ def live_poll_readback(snapshot):
 
 
 def restore_disabled(snapshot):
-    global OPERATION_DEADLINE
     verify_baseline(snapshot)
     scope(snapshot, allow_applied=True)
     intent = load(POINT, 'activation-intent.json')
@@ -319,38 +311,25 @@ def restore_disabled(snapshot):
         raise RuntimeError('already_rolled_back')
     changed = any(dropin(u).parent.exists() or snapshot['units'][u]['liveFlagsPresent']
                   or snapshot['units'][u].get('DropInPaths') for u in MONITORS)
-    # Rollback changes the settings for future invocations. An already
-    # started poll may finish, so never stop its timers or wait for the poll.
-    # Keep the last part of the window for restarting any paused timers.
+    # Rollback only changes future service invocations. It never changes
+    # timer state and does not wait for polls that are already running.
     if changed:
-        deadline = OPERATION_DEADLINE
-        if deadline is not None:
-            OPERATION_DEADLINE = deadline - TIMER_RESTART_RESERVE
-            INSPECT['set_deadline'](OPERATION_DEADLINE)
-        try:
-            for unit in MONITORS:
-                check_deadline()
-                config = dropin(unit)
-                if config.exists():
-                    config.unlink()
-                if config.parent.exists():
-                    config.parent.rmdir()
-            run('systemctl', 'daemon-reload')
-            scope({'units': INSPECT['units'](UNITS)})
-        finally:
-            OPERATION_DEADLINE = deadline
-            INSPECT['set_deadline'](deadline)
-    else:
-        scope(snapshot)
-    run('systemctl', 'start', *TIMERS)
-    assert_timers({'units': INSPECT['units'](TIMERS)})
-    restored = current_snapshot()
+        for unit in MONITORS:
+            check_deadline()
+            config = dropin(unit)
+            if config.exists():
+                config.unlink()
+            if config.parent.exists():
+                config.parent.rmdir()
+        run('systemctl', 'daemon-reload')
+    restored = current_snapshot() if changed else snapshot
     scope(restored)
     verify_baseline(restored)
+    assert_timers(restored)
     save(POINT, 'rolled-back.json', {'controlSha256': SEAL})
 
 
-def apply(action, began):
+def apply(action, began, fds):
     global MUTATION_STARTED, CUTOVER_STARTED
     snapshot = current_snapshot()
     INSPECT['history_guard'](began, snapshot)
@@ -389,6 +368,9 @@ def apply(action, began):
                     and candidate.read_bytes() == raw, 'staged_candidate_drift')
         wait_monitor_idle()
         require(not (POINT / 'activation-intent.json').exists(), 'activation_intent_exists_recovery_required')
+        # Lock both outboxes before recording intent. If a poll owns either
+        # lock the mutation has not started and the Assistant can retry.
+        fds.extend(lock_outboxes())
         MUTATION_STARTED = True
         save(POINT, 'activation-intent.json', {'controlSha256': SEAL, 'replayExistingOutbox': False,
                                               'createdDropinDirs': [str(dropin(u).parent) for u in MONITORS]})
@@ -432,7 +414,7 @@ def sender_main(action):
             OPERATION_DEADLINE -= 25
             INSPECT['set_deadline'](OPERATION_DEADLINE)
         try:
-            status, detail = apply(action, began)
+            status, detail = apply(action, began, fds)
         except Exception:
             if CUTOVER_STARTED:
                 OPERATION_DEADLINE = final_deadline
