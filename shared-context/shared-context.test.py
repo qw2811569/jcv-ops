@@ -157,6 +157,28 @@ class SharedContextTest(unittest.TestCase):
         self.assertIn(f'- native 證據：{self.receipt}', page)
         self.assertIn('誰以 native receipt 執行 refresh，再跑 check', page)
 
+    def test_refresh_renders_unavailable_inventory_on_the_project_and_billing_rows(self):
+        billing_note = '保留帳單：已確認 fixture-stage 解除連結，完整關聯清單未取得'
+        vm_note = 'VM 清單回 0 筆，停計費使逐台查詢被拒，VM 現況未確認'
+        self.native['billingLinkedProjects'] = []
+        self.native['billingLinkedProjectsNote'] = billing_note
+        self.native['projects'][1].update(billingEnabled=False, billingAccountName='',
+                                          nativeComputeCount=None, nativeComputeQueryNote=vm_note)
+        next_receipt = self.base / 'native-billing.json'
+        self.write_json(next_receipt, self.native)
+        result = self.cli('refresh', '--receipt', str(next_receipt))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        page = (self.root / 'AI_CONTEXT.md').read_text()
+        self.assertIn(f'- {billing_note}。', page)
+        self.assertIn(f'- fixture-stage：owner@example.test；計費 未啟用；帳單 ``；{vm_note}。', page)
+        self.assertNotIn('native VM 0', page)
+        self.assertEqual(self.cli('check').returncode, 0)
+
+        state = json.loads((self.root / 'state.json').read_text())
+        state['billing']['linkedProjectsNote'] = '缺少收據的說法'
+        self.write_json(self.root / 'state.json', state)
+        self.assertEqual(self.cli('check').returncode, 3)
+
     def enable_layout(self):
         self.ci_source = self.base / 'ci-native-source.json'
         self.write_json(self.ci_source, {'fixture': '隔離 CI 原始證據'})
