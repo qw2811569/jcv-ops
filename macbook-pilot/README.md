@@ -18,6 +18,8 @@
 
 ## 0．讀筆電規格
 
+這台 MacBook 已實測 macOS 27.0（26A8425）、`arm64`、32 GiB。根碟 926 GiB，當時剩 691 GiB，高於本檔建議保留的 250 GiB。**這輪用 4 vCPU／12 GiB 的 CI VM，一次跑一個 job。** 貼下列命令確認試跑當天的數字。
+
 在平常的「終端機」貼上。
 
 ```bash
@@ -32,7 +34,7 @@ df -h /
 | Mac 記憶體 | `hw.memsize` | 本次 CI VM | 建議可用 SSD |
 |---|---:|---|---:|
 | 24 GB | 25769803776 | 3 vCPU／8 GiB，一次一個 job | 220 GiB |
-| 32 GB | 34359738368 | 4 vCPU／12 GiB，一次一個 job | 250 GiB |
+| **32 GB（這台 MacBook）** | 34359738368 | **4 vCPU／12 GiB，一次一個 job** | 250 GiB |
 | 48 GB（OPS-36 的容量比較） | 51539607552 | 6 vCPU／20 GiB。首次仍只跑一個 job | 400 GiB |
 
 包內腳本會再讀一次規格並套用表列數字。若到手機器是 16 GB 或表外規格，把這四行輸出回傳 Assistant，先確認配置。選型與限制見 [OPS-36](../docs/ci/macbook-pro-ci-staging-feasibility.md)。
@@ -49,18 +51,20 @@ id ops39pilot
 
 ## 2．準備固定版本，先跑 GitHub 基準
 
-以下都在**平常的 Mac 帳號**做。若 `git --version` 或 `python3 --version` 跳出 Apple 安裝視窗，完成安裝再繼續。若沒有 `gh`，從 [GitHub CLI 官方版本頁](https://github.com/cli/cli/releases/latest) 裝 Mac 的簽署套件。確認 Git、Python 3.9 以上和新版 `gh` 都能印出版本。
+以下都在**平常的 Mac 帳號**做。這台已裝 Xcode CLT 和 `gh` 2.88.1。Git 一律用 `/usr/bin/git`，因為目前 `PATH` 最前面是 `~/.blameprompt/bin/git` 包裝器。`gh repo clone` 也會先從 `/usr/bin` 找 Git。確認 Git、Python 3.9 以上和 `gh` 都能印出版本。若換機後才需要安裝 `gh`，可從官方版本頁下載 Mac 的簽署套件。 [GitHub CLI 官方版本頁](https://github.com/cli/cli/releases/latest)
 
 ```bash
-git --version
+/usr/bin/git --version
 python3 --version
 gh --version
-gh auth login --hostname github.com --git-protocol https --web
+PATH="/usr/bin:$PATH" gh auth login --hostname github.com --git-protocol https --web
 ```
 
 用有 jcv-ops 管理權的帳號完成瀏覽器授權。需要讓 Git 用同一個登入時選 Yes。GitHub 登入留在平常的 Mac 帳號。
 
 先在 GitHub Billing 確認還有至少 **20 分鐘標準 Linux 託管的免費額度**、超額支出維持 US$0。這給基準工作最多 10 分鐘，也留 10 分鐘給既有 push 檢查。建立 tag 可能觸發原本的 push 檢查，仍照它的既有路由。有其他工作同時用額度時，先預留足夠的免費餘額。若 GitHub 顯示會收費或免費用量無法確認，停在這裡。 [GitHub Actions 計費說明](https://docs.github.com/en/billing/concepts/product-billing/github-actions)
+
+第一次先在 [OPS-39 Actions 頁](https://github.com/qw2811569/jcv-ops/actions/workflows/ops36-pilot.yml) 建立空白派工紀錄。按 **Run workflow**，分支保留 **main**、目標保留 **hosted**，`expected_sha`、`expected_tree`、`request_id` 三欄都填 `init`，`runner_name` 留空，再按 **Run workflow**。等這筆紀錄結束。工作只接受固定 tag，這筆在 `main` 會顯示 `skipped`，不配置執行器。已有一筆結束的紀錄就跳過這步。
 
 貼下面這段，按提示輸入 Assistant 給的合併後完整 SHA。請確認終端機列出的 repo 寫入者都是可信維護者，已約好這段期間不派其他試跑工作、不改路由或 runner 標籤。輸入 `YES` 後才會建立一個新的 tag。tag 是指向這個固定版本的名字。腳本只建一次，兩個工作都用它。
 
@@ -70,15 +74,15 @@ gh auth login --hostname github.com --git-protocol https --web
   printf '輸入 Assistant 給的合併後完整 SHA：'
   IFS= read -r ops39_sha
   [[ "$ops39_sha" =~ ^[0-9a-f]{40}$ ]]
-  gh repo clone qw2811569/jcv-ops "$HOME/ops39-source"
+  PATH="/usr/bin:$PATH" gh repo clone qw2811569/jcv-ops "$HOME/ops39-source"
   cd "$HOME/ops39-source"
-  git switch --detach "$ops39_sha"
+  /usr/bin/git switch --detach "$ops39_sha"
   python3 -B macbook-pilot/control.py prepare "$ops39_sha"
-  python3 -B macbook-pilot/control.py hosted
   ops39_kit=$(mktemp -d /Users/Shared/ops39-kit.XXXXXX)
-  git archive "$ops39_sha" macbook-pilot | tar -xf - -C "$ops39_kit"
+  /usr/bin/git archive "$ops39_sha" macbook-pilot | tar -xf - -C "$ops39_kit"
   chmod 755 "$ops39_kit"
   printf '這是試跑包的位置，請記下：%s\n' "$ops39_kit"
+  python3 -B macbook-pilot/control.py hosted
 )
 ```
 
@@ -86,7 +90,7 @@ gh auth login --hostname github.com --git-protocol https --web
 
 ```bash
 cd "$HOME/ops39-source"
-python3 -B macbook-pilot/control.py pre-register
+python3 -B macbook-pilot/control.py baseline
 ```
 
 ## 3．建 Ubuntu 虛擬機，驗證隔離
@@ -139,39 +143,43 @@ bash "$HOME/ops39-kit/vm.sh" network "$ops39_ip" "$ops39_probe"
 
 只有看到最後的 `PASS 網路對照與 runner 下載完成` 才繼續。如果 443 一開始就連不到，這輪沒有「套規則才擋住」的證據。換網、重開機或換 VM 後不能沿用剛才的 PASS。 [Lima user-mode 網路](https://lima-vm.io/docs/config/network/user/) · [Lima 2.3.0](https://github.com/lima-vm/lima/releases/tag/v2.3.0) · [官方 Linux ARM64 runner 指紋](https://github.com/actions/runner/releases/tag/v2.338.2)
 
-## 4．登記一次性 runner，派 Mac 工作
+## 4．先派 Mac 工作，再登記一次性 runner
 
-先在**平常的 Mac 帳號**再次執行 `pre-register`。它會重新核對基準、試跑標籤空著和現役 CI 的設定。
+第 3 段隔離檢查全過後，在**平常的 Mac 帳號**貼這段，輸入剛才的完整 clone 名稱。工具會核對 GitHub 基準、現役 CI 和目前排隊的試跑工作，然後只為本輪名字派出一筆工作。預期得到 `mac run ID` 和 GitHub 網址。
+
+```bash
+cd "$HOME/ops39-source"
+printf '輸入本輪 ops39-… clone 名稱：'
+IFS= read -r ops39_name
+python3 -B macbook-pilot/control.py mac "$ops39_name"
+```
+
+工作會先在 GitHub 等候。貼下面這段核對只有這筆工作在等，標籤對得上同一台 clone。若網頁有 run，但程式說 job 還沒進入待領狀態，等幾秒重跑 `pre-register`，派工命令留給原先那一次。
 
 ```bash
 cd "$HOME/ops39-source"
 python3 -B macbook-pilot/control.py pre-register
 ```
 
-成功後，讓兩個 Mac 帳號都保持登入。留在平常帳號的桌面，另開終端機貼下面這行，輸入 `ops39pilot` 的 Mac 密碼。這會把終端機切成標準帳號。
+看到「可登記」及本輪 run ID 後，讓兩個 Mac 帳號都保持登入。留在平常帳號的桌面，另開終端機貼下面這行，輸入 `ops39pilot` 的 Mac 密碼。這會把終端機切成標準帳號。
 
 ```bash
 /usr/bin/su -l ops39pilot
 ```
 
-接著在同一個視窗貼這行，等輸入短效 token 的提示。
+接著在同一個視窗貼下面這段，輸入 `pre-register` 顯示「可登記」後面的完整 clone 名稱。它必須對上目前的 VM，才會出現輸入短效 token 的提示。
 
 ```bash
-caffeinate -i bash "$HOME/ops39-kit/vm.sh" runner
-```
-
-看到提示後，開 [jcv-ops 的 Actions runner 管理頁](https://github.com/qw2811569/jcv-ops/settings/actions/runners)，按 **New self-hosted runner → Linux → ARM64**。只把畫面上 `config.sh` 指令中 `--token` 後面的值貼進提示，按 Enter。網頁的指令本身不用執行。輸入不會顯示，token 只經管線進入當次註冊程式的環境，用完即丟。清掉剪貼簿中的 token。預期看到 `已註冊 ops39-…` 並等工作，GitHub 清單顯示同名 runner 在線、只有 `ops36-m6-check` 標籤。標籤是 GitHub 選執行器時用來比對的名字。這台執行器跑完一個 job 就會解除登記。套件和 checkout 都在當次新 VM。runner 視窗先留著，工作結束後再輸入 `exit` 回平常帳號。
-
-用**平常的 Mac 帳號**另開終端機，貼這段。輸入剛才 `ops39-…` 的完整名稱。工具只會在確認同一台 runner 在線、無其他工作且只掛專用標籤時派工。
-
-```bash
-cd "$HOME/ops39-source"
-printf '輸入本輪 ops39-… runner 名稱：'
+printf '輸入 pre-register 顯示可以登記的 clone 名稱：'
 IFS= read -r ops39_name
-python3 -B macbook-pilot/control.py mac "$ops39_name"
+caffeinate -i bash "$HOME/ops39-kit/vm.sh" runner "$ops39_name"
 ```
 
-預期有 `mac run ID` 和 GitHub 網址。看 GitHub 0 到 10 分鐘內的工作結果。如果派工提示不明、工作等不到或失敗，先記下 run ID 及結果，走第 6 段。基準已存在，這輪不用另開付費工作。故意觸發失敗、闔蓋喚醒、更新後重啟和跨 repo 搬遷留待後續真機驗收。
+看到提示後，開 [jcv-ops 的 Actions runner 管理頁](https://github.com/qw2811569/jcv-ops/settings/actions/runners)，按 **New self-hosted runner → Linux → ARM64**。只把畫面上 `config.sh` 指令中 `--token` 後面的值貼進提示，按 Enter。網頁的指令本身不用執行。輸入不會顯示，token 只經管線進入當次註冊程式的環境，用完即丟。清掉剪貼簿中的 token。
+
+預期看到 `已註冊 ops39-…`，原本排隊的 job 會接到這台 runner。GitHub 只應顯示一個以 `ops36-m6-check-` 開頭、末尾是本輪 clone 名稱的標籤。標籤是 GitHub 選執行器時用的名稱。這台執行器跑完一個 job 就會解除登記。runner 視窗留到工作結束，再輸入 `exit` 回平常帳號。
+
+在原本的 run 網址看結果。工作上限為 10 分鐘。若派工提示不明、工作等不到或失敗，先記下 run ID 和結果，再走第 6 段。故意觸發失敗、闔蓋喚醒、更新後重啟和跨 repo 搬遷留待後續真機驗收。
 
 ## 5．拿回兩邊的時間與結果
 
@@ -192,6 +200,8 @@ python3 -B macbook-pilot/control.py receipt
 
 ## 6．停機、確認原 CI、刪除本輪資料
 
+無論試跑成功或失敗，先回平常帳號開測試服務的視窗按 Ctrl+C，讓 Mac 停止監聽 443 和 18091。若還沒開測試服務，直接做下一步。
+
 如果 Mac 工作還在排隊或執行，先在 runner 視窗按 Ctrl+C，再在 **`ops39pilot`** 貼下面這行。等看到 `PASS … 已停機` 才繼續。
 
 ```bash
@@ -204,18 +214,27 @@ bash "$HOME/ops39-kit/vm.sh" stop
 LIMA_HOME="$HOME/.ops39/lima" "$HOME/.ops39/tool/bin/limactl" stop ops39-base
 ```
 
-到**平常的 Mac 帳號**，打開已記下的 Mac run 頁面。若仍是排隊／執行，只取消本輪 run，等 GitHub 顯示 `Cancelled` 或其他已結束的結果。若派工請求中斷、終端機沒顯示 run ID，到 [Actions](https://github.com/qw2811569/jcv-ops/actions) 依工作名稱、固定 tag 和派工時間確認是否存在，先確認終局，別重送。
-
-在平常的帳號執行下面這段，輸入同一個 runner 名稱。
+到**平常的 Mac 帳號**，打開已記下的 run 頁面。若要中止且仍在排隊或執行，只取消本輪 run，等 GitHub 顯示結束。若派工請求中斷、終端機沒顯示 run ID，到 [Actions](https://github.com/qw2811569/jcv-ops/actions) 找到程式在送出前印的完整標題 `OPS-39 hosted …` 或 `OPS-39 mac …`，核對 tag 後從網址取 run ID。貼這段補回本機收據，這一步只對 GitHub 做讀取。
 
 ```bash
 cd "$HOME/ops39-source"
-printf '輸入本輪 ops39-… runner 名稱：'
-IFS= read -r ops39_name
-python3 -B macbook-pilot/control.py close "$ops39_name"
+printf '輸入遺失回應的 hosted 或 mac：'
+IFS= read -r ops39_lane
+printf '輸入 Actions 網址末尾的 run ID：'
+IFS= read -r ops39_run
+python3 -B macbook-pilot/control.py recover "$ops39_lane" "$ops39_run"
 ```
 
-預期顯示現役 CI 檔案、開關、fork 設定和原 runner 登記與試跑前一致。若本輪 runner 還在清單，但已離線，記下印出的 ID 讓 GitHub 自動清理。之後重跑 `close` 確認 ID 已消失，才能再用這個專用標籤。如果顯示還在線或仍有工作，先確認 VM 已停與 GitHub run 的終局。不要移除現役 runner。 [GitHub 一次性 runner](https://docs.github.com/en/actions/reference/runners/self-hosted-runners) · [GitHub 清理登記說明](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/remove-runners)
+若繼續試跑，hosted 回第 2 段查 `baseline`，mac 回第 4 段查 `pre-register`，兩種都沿同一筆 run。找不到本輪的標題就暫停派工與登記，保留畫面請 Assistant 核對。
+
+若已經跑過 `prepare`，在平常的帳號執行下面這段。它會讀取本輪派工記下的 clone 名稱，還沒建 clone 就核對沒有試跑 runner。
+
+```bash
+cd "$HOME/ops39-source"
+python3 -B macbook-pilot/control.py close
+```
+
+預期顯示現役 CI 檔案、workflow 啟用狀態、路由開關、fork 設定和原 runner 登記與試跑前一致。若本輪 runner 還在清單，但已離線，記下印出的 ID 讓 GitHub 自動清理。之後重跑 `close` 確認 ID 已消失。如果顯示還在線或仍有工作，先確認 VM 已停與 GitHub run 的終局。保留現役 runner。 [GitHub 一次性 runner](https://docs.github.com/en/actions/reference/runners/self-hosted-runners) · [GitHub 清理登記說明](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/remove-runners)
 
 核完 GitHub 後，在 **`ops39pilot`** 貼下面這行。它只刪本輪停機的 clone 和基礎 VM。預期清單沒有兩台試跑 VM。
 

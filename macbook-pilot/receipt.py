@@ -9,7 +9,7 @@ import sys
 
 REPO = "qw2811569/jcv-ops"
 WORKFLOW = ".github/workflows/ops36-pilot.yml"
-LABEL = "ops36-m6-check"
+LABEL_PREFIX = "ops36-m6-check-"
 HOSTED_LABEL = "ubuntu-24.04"
 SHA = r"[0-9a-f]{40}"
 RUNNER = r"ops39-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
@@ -23,6 +23,11 @@ class ReceiptError(ValueError):
 def need(condition, message):
     if not condition:
         raise ReceiptError(message)
+
+
+def runner_label(name):
+    need(name and re.fullmatch(RUNNER, name), "runner 名稱格式不符")
+    return LABEL_PREFIX + name
 
 
 def api_get(endpoint, paginate=False, raw=False):
@@ -66,14 +71,25 @@ def job_evidence(log):
     }
 
 
-def read_lane(get, lane, run_id, sha, tree, tag, runner_name=None, runner_id=None):
+def get_run(get, lane, run_id, sha, tag, request_id=None):
     run = get(f"actions/runs/{run_id}")
     need(run["id"] == run_id and run["head_sha"] == sha and run.get("head_branch") in (None, tag)
          and run["event"] == "workflow_dispatch" and run["path"].split("@", 1)[0] == WORKFLOW
          and run["run_attempt"] == 1, f"{lane} run 的版本、觸發方式或重跑次數不符")
-    need(run["status"] == "completed", f"{lane} run 尚未結束")
+    if request_id is not None:
+        need(run["display_title"] == f"OPS-39 {lane} {request_id}", "run 與本輪派工識別不符")
+    return run
+
+
+def get_jobs(get, run_id):
     pages = get(f"actions/runs/{run_id}/attempts/1/jobs?per_page=100", paginate=True)
-    jobs = [job for page in pages for job in page["jobs"]]
+    return [job for page in pages for job in page["jobs"]]
+
+
+def read_lane(get, lane, run_id, sha, tree, tag, runner_name=None, runner_id=None, request_id=None):
+    run = get_run(get, lane, run_id, sha, tag, request_id)
+    need(run["status"] == "completed", f"{lane} run 尚未結束")
+    jobs = get_jobs(get, run_id)
     need(len(jobs) <= 1, f"{lane} 應只有一個 job")
     result = {"runId": run_id, "runConclusion": run["conclusion"],
               "headSha": run["head_sha"], "workflowRef": tag, "verified": False}
@@ -86,11 +102,12 @@ def read_lane(get, lane, run_id, sha, tree, tag, runner_name=None, runner_id=Non
 
     labels = job["labels"]
     assigned = bool(job.get("runner_name"))
-    expected_labels = [HOSTED_LABEL] if lane == "hosted" else [LABEL]
+    expected_labels = [HOSTED_LABEL] if lane == "hosted" else [runner_label(runner_name)]
     need((not assigned and not labels) or [label.lower() for label in labels] == expected_labels,
          f"{lane} job 標籤不符")
     if lane == "mac" and assigned:
-        need(job["runner_name"] == runner_name and job["runner_id"] == runner_id,
+        need(job["runner_name"] == runner_name and job["runner_id"] > 0
+             and (runner_id is None or job["runner_id"] == runner_id),
              "Mac job 接單的 runner 與本輪登記不符")
     result.update({
         "jobId": job["id"],
@@ -123,11 +140,13 @@ def read_lane(get, lane, run_id, sha, tree, tag, runner_name=None, runner_id=Non
     return result
 
 
-def compare(get, sha, tree, tag, hosted_id, mac_id, runner_name, runner_id):
-    need(hosted_id > 0 and mac_id > 0 and hosted_id != mac_id and runner_id > 0,
+def compare(get, sha, tree, tag, hosted_id, mac_id, runner_name, runner_id=None,
+            hosted_request=None, mac_request=None):
+    need(hosted_id > 0 and mac_id > 0 and hosted_id != mac_id
+         and (runner_id is None or runner_id > 0),
          "run ID 或 runner ID 不符")
-    hosted = read_lane(get, "hosted", hosted_id, sha, tree, tag)
-    mac = read_lane(get, "mac", mac_id, sha, tree, tag, runner_name, runner_id)
+    hosted = read_lane(get, "hosted", hosted_id, sha, tree, tag, request_id=hosted_request)
+    mac = read_lane(get, "mac", mac_id, sha, tree, tag, runner_name, runner_id, mac_request)
     counts = ("syntaxFiles", "pythonTests", "nodeTests", "pythonSkipped", "nodeSkipped")
     return {
         "repo": REPO,

@@ -26,7 +26,7 @@ if [[ "${1:-}" == configure ]]; then
   [[ "$ACTIONS_RUNNER_INPUT_TOKEN" =~ ^[a-zA-Z0-9_-]{10,255}$ ]] || die '短效 token 格式不符'
   export ACTIONS_RUNNER_INPUT_TOKEN
   if ! ./config.sh --unattended --ephemeral --no-default-labels --disableupdate \
-       --url https://github.com/qw2811569/jcv-ops --name "$2" --labels ops36-m6-check \
+       --url https://github.com/qw2811569/jcv-ops --name "$2" --labels "ops36-m6-check-$2" \
        --work _work >/dev/null 2>&1; then
     die '註冊失敗。先在 GitHub 看本輪 runner 名稱是否已有登記。'
   fi

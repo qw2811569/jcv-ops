@@ -168,6 +168,7 @@ case "$step" in
     ;;
   runner)
     read_clone
+    [[ $# == 2 && "$2" == "$vm" ]] || die '請輸入 pre-register 顯示的本輪 clone 名稱'
     [[ "$(cat "$state/verified-lan")" == "$(primary_ip)" ]] ||
       die 'Mac 網路已改變，停止並用新 clone 重做隔離檢查'
     check_config "$vm"

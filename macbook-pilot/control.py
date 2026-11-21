@@ -7,14 +7,20 @@ import platform
 import re
 import subprocess
 import sys
+import uuid
 
-from receipt import LABEL, REPO, RUNNER, SHA, WORKFLOW, ReceiptError, api_get, compare, need, read_lane
+from receipt import (
+    LABEL_PREFIX, REPO, SHA, WORKFLOW, ReceiptError, api_get, compare, get_jobs, get_run,
+    need, read_lane, runner_label,
+)
 
 STATE = Path.home() / ".ops39-control"
+PILOT_FILE = Path(WORKFLOW).name
+PILOT_RUNS = f"actions/workflows/{PILOT_FILE}/runs"
 
 
 def local_git(*args):
-    return subprocess.check_output(["git", *args], text=True, stderr=subprocess.DEVNULL).strip()
+    return subprocess.check_output(["/usr/bin/git", *args], text=True, stderr=subprocess.DEVNULL).strip()
 
 
 def api_post(endpoint, body):
@@ -45,6 +51,10 @@ def labels(runner):
     return sorted(label["name"].lower() for label in runner["labels"])
 
 
+def pilot_runner(runner):
+    return any(label == LABEL_PREFIX.rstrip("-") or label.startswith(LABEL_PREFIX) for label in labels(runner))
+
+
 def snapshot(exclude_id=None):
     repo = api_get("")
     need(repo["private"] and repo["full_name"] == REPO and repo["default_branch"] == "main"
@@ -59,9 +69,12 @@ def snapshot(exclude_id=None):
                for page in api_get("collaborators?affiliation=all&per_page=100", paginate=True)
                for item in page if item["permissions"]["push"]}
     writers.add(repo["owner"]["login"])
+    check_workflow = api_get("actions/workflows/check.yml")
+    need(check_workflow["path"] == ".github/workflows/check.yml", "現役 workflow 檔名不符")
     # The repo variable's value is never copied to the receipt.
     return {
         "checkWorkflowBlob": api_get("contents/.github/workflows/check.yml?ref=main")["sha"],
+        "checkWorkflowState": check_workflow["state"],
         "checkHostedSwitch": route,
         "forkWorkflowsEnabled": False,
         "writeUsers": sorted(writers),
@@ -75,7 +88,7 @@ def snapshot(exclude_id=None):
 def check_tag(state):
     tag = api_get(f"git/ref/tags/{state['tag']}")
     need(tag["object"]["type"] == "commit" and tag["object"]["sha"] == state["sha"], "固定 tag 已漂移")
-    workflow = api_get(f"actions/workflows/{Path(WORKFLOW).name}")
+    workflow = api_get(f"actions/workflows/{PILOT_FILE}")
     need(workflow["path"] == WORKFLOW and workflow["state"] == "active",
          "手動試跑 workflow 尚未在 main 啟用")
 
@@ -87,8 +100,10 @@ def prepare(sha):
          "指定提交尚未進 main")
     tree = local_git("rev-parse", f"{sha}^{{tree}}")
     local_git("cat-file", "-e", f"{sha}:{WORKFLOW}")
+    initial = api_get(f"{PILOT_RUNS}?event=workflow_dispatch&status=completed&per_page=1")
+    need(initial["total_count"] > 0, "請先依第 2 段建立預設分支的空白派工紀錄")
     before = snapshot()
-    need(all(LABEL not in item["labels"] for item in before["existingRunners"]),
+    need(not any(pilot_runner(item) for item in runners()),
          "已有試跑標籤的 runner，先查清它的 ID")
     print("有 repo 寫權的帳號：" + ", ".join(before["writeUsers"]))
     answer = input("確認這些人可信、試跑期間已協調暫停派工或改 CI，且免費額度足夠，請輸入 YES：")
@@ -103,14 +118,19 @@ def prepare(sha):
 
 def dispatch(state, lane, record):
     check_tag(state)
-    guard = f"{lane}-requested.json"
-    write_once(guard, record)
-    response = api_post(f"actions/workflows/{Path(WORKFLOW).name}/dispatches", {
+    record = {**record, "requestId": uuid.uuid4().hex}
+    write_once(f"{lane}-requested.json", record)
+    print(f"本輪 Actions 標題：OPS-39 {lane} {record['requestId']}", flush=True)
+    response = api_post(f"actions/workflows/{PILOT_FILE}/dispatches", {
         "ref": state["tag"],
-        "inputs": {"target": lane, "expected_sha": state["sha"], "expected_tree": state["tree"]},
+        "inputs": {"target": lane, "expected_sha": state["sha"], "expected_tree": state["tree"],
+                   "request_id": record["requestId"], "runner_name": record.get("runnerName", "")},
     })
-    run_id = response["workflow_run_id"]
-    need(type(run_id) is int and run_id > 0, "GitHub 未回有效 run ID，請上網核對，勿重送")
+    remember_run(lane, record, response["workflow_run_id"])
+
+
+def remember_run(lane, record, run_id):
+    need(type(run_id) is int and run_id > 0, "缺少有效 run ID，請上網核對，勿重送")
     write_once(f"{lane}.json", {**record, "runId": run_id})
     print(f"{lane} run ID = {run_id}")
     print(f"https://github.com/{REPO}/actions/runs/{run_id}")
@@ -118,32 +138,77 @@ def dispatch(state, lane, record):
 
 def valid_baseline(state):
     check_tag(state)
-    hosted = read_lane(api_get, "hosted", load("hosted.json")["runId"],
-                       state["sha"], state["tree"], state["tag"])
+    record = load("hosted.json")
+    hosted = read_lane(api_get, "hosted", record["runId"], state["sha"], state["tree"],
+                       state["tag"], request_id=record["requestId"])
     print(json.dumps(hosted, ensure_ascii=False))
     need(hosted["verified"], "hosted 結果未證實，保持 Mac runner 停止")
 
 
+def pending_runs():
+    pages = api_get(f"{PILOT_RUNS}?event=workflow_dispatch&per_page=100", paginate=True)
+    return {run["id"] for page in pages for run in page["workflow_runs"] if run["status"] != "completed"}
+
+
 def mac_dispatch(state, name):
-    need(re.fullmatch(RUNNER, name), "請貼上當次 clone 的完整名稱")
-    eligible = [item for item in runners() if LABEL in labels(item) or item["name"] == name]
-    need(len(eligible) == 1, "試跑 runner 必須只有一筆")
-    item = eligible[0]
-    need(item["name"] == name and labels(item) == [LABEL] and
-         item["status"] == "online" and not item["busy"], "試跑 runner 名稱、標籤或狀態不符")
-    need(snapshot(exclude_id=item["id"]) == state["before"], "現役 CI 設定或 runner 清單已變動")
-    dispatch(state, "mac", {"runnerName": name, "runnerId": item["id"]})
+    label = runner_label(name)
+    need(not pending_runs(), "已有未完的試跑工作，先查 run ID")
+    need(snapshot() == state["before"], "現役 CI 設定或 runner 清單已變動")
+    need(not any(item["name"] == name or pilot_runner(item) for item in runners()),
+         "試跑 runner 已存在，暫停派工")
+    dispatch(state, "mac", {"runnerName": name, "runnerLabel": label})
+
+
+def matching_mac_jobs(state, record, run_id):
+    jobs = get_jobs(api_get, run_id)
+    need(len(jobs) <= 1, "Mac run 應只有一個 job")
+    for job in jobs:
+        assigned = bool(job.get("runner_name"))
+        job_labels = [value.lower() for value in job["labels"]]
+        unassigned_terminal = job["status"] == "completed" and not assigned and not job_labels
+        need(job["run_id"] == run_id and job["head_sha"] == state["sha"] and job["name"] == "OPS check (mac)"
+             and (job_labels == [record["runnerLabel"]] or unassigned_terminal)
+             and job.get("runner_name") in (None, "", record["runnerName"]),
+             "Mac job 版本、runner 或專用標籤不符")
+    return jobs
+
+
+def pre_register(state):
+    record = load("mac.json")
+    run_id = record["runId"]
+    run = get_run(api_get, "mac", run_id, state["sha"], state["tag"], record["requestId"])
+    need(run["status"] != "completed" and pending_runs() == {run_id},
+         "只接受本輪這筆尚未結束的待領工作")
+    jobs = matching_mac_jobs(state, record, run_id)
+    need(len(jobs) == 1 and jobs[0]["status"] == "queued" and not jobs[0].get("runner_name"),
+         "本輪指定 job 尚未進入待領狀態，稍後再查")
+    need(snapshot() == state["before"], "現役 CI 設定或 runner 清單已變動")
+    print(f"可登記 {record['runnerName']}，待領 run ID {run_id}，標籤 {record['runnerLabel']}。")
+
+
+def recover(state, lane, run_id):
+    need(lane in {"hosted", "mac"} and run_id > 0, "請提供 hosted／mac 及正確 run ID")
+    check_tag(state)
+    record = load(f"{lane}-requested.json")
+    get_run(api_get, lane, run_id, state["sha"], state["tag"], record["requestId"])
+    if lane == "mac":
+        matching_mac_jobs(state, record, run_id)
+    remember_run(lane, record, run_id)
 
 
 def closeread(state, name):
-    need(re.fullmatch(RUNNER, name), "請貼上當次 clone 的完整名稱")
     request = STATE / "mac-requested.json"
-    runner_id = load(request.name)["runnerId"] if request.exists() else None
-    active = [item for item in runners()
-              if item["name"] == name or item["id"] == runner_id or LABEL in labels(item)]
+    if request.exists():
+        expected_name = load(request.name)["runnerName"]
+        need(not name or name == expected_name, "請使用本輪派工所記的 clone 名稱")
+        name = expected_name
+    label = runner_label(name) if name else None
+    close_runs = pending_runs()
+    need(not close_runs, f"仍有未完試跑 run {sorted(close_runs)}，先確認本輪取消已生效")
+    active = [item for item in runners() if item["name"] == name or pilot_runner(item)]
+    need(len(active) <= 1, "發現多台試跑 runner，請保留 ID 查清")
     for item in active:
-        need(item["name"] == name and (runner_id is None or runner_id == item["id"])
-             and labels(item) == [LABEL], "發現另一台試跑 runner，請保留 ID 查清")
+        need(item["name"] == name and labels(item) == [label], "發現另一台試跑 runner，請保留 ID 查清")
         print(f"尚有登記 ID {item['id']}，狀態 {item['status']}。請記下 ID 並等 GitHub 自動清理。")
         need(item["status"] == "offline" and not item["busy"], "runner 還能接單或仍有工作")
     exclude_id = active[0]["id"] if len(active) == 1 else None
@@ -157,8 +222,10 @@ def closeread(state, name):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("step", choices=("prepare", "hosted", "pre-register", "mac", "receipt", "close"))
+    parser.add_argument("step", choices=("prepare", "hosted", "baseline", "pre-register", "mac", "recover",
+                                         "receipt", "close"))
     parser.add_argument("value", nargs="?")
+    parser.add_argument("run_id", nargs="?", type=int)
     args = parser.parse_args()
     try:
         need(platform.system() == "Darwin" and platform.machine() == "arm64",
@@ -170,18 +237,23 @@ def main():
         if args.step == "hosted":
             need(snapshot() == state["before"], "試跑前快照已漂移")
             dispatch(state, "hosted", {})
-        elif args.step == "pre-register":
+        elif args.step == "baseline":
             valid_baseline(state)
-            need(snapshot() == state["before"], "試跑前快照已漂移")
-            print("可去 GitHub 取短效註冊 token。")
+        elif args.step == "pre-register":
+            check_tag(state)
+            pre_register(state)
         elif args.step == "mac":
             valid_baseline(state)
             mac_dispatch(state, args.value or "")
+        elif args.step == "recover":
+            recover(state, args.value, args.run_id or 0)
         elif args.step == "receipt":
             check_tag(state)
             mac = load("mac.json")
+            hosted = load("hosted.json")
             data = compare(api_get, state["sha"], state["tree"], state["tag"],
-                           load("hosted.json")["runId"], mac["runId"], mac["runnerName"], mac["runnerId"])
+                           hosted["runId"], mac["runId"], mac["runnerName"],
+                           hosted_request=hosted["requestId"], mac_request=mac["requestId"])
             print(json.dumps(data, indent=2, ensure_ascii=False))
             return 0 if data["verified"] else 1
         else:

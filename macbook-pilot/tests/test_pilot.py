@@ -11,11 +11,14 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import probe
 import receipt
+import control
 
 SHA = "a" * 40
 TREE = "b" * 40
 TAG = f"ops39-pilot-{SHA[:12]}"
 NAME = "ops39-01234567-89ab-4def-8123-456789abcdef"
+LABEL = receipt.runner_label(NAME)
+REQUEST_ID = "3" * 32
 
 
 class WorkflowReceipt(unittest.TestCase):
@@ -23,7 +26,7 @@ class WorkflowReceipt(unittest.TestCase):
         self.responses = {}
         for run_id, lane, label, machine, name, runner_id in (
             (1, "hosted", receipt.HOSTED_LABEL, "x86_64", "GitHub Actions 1", 0),
-            (2, "mac", receipt.LABEL, "aarch64", NAME, 45),
+            (2, "mac", LABEL, "aarch64", NAME, 45),
         ):
             # Keep the fixture independent of the real GitHub API and never use its credentials.
             self.responses[f"actions/runs/{run_id}"] = {
@@ -31,6 +34,7 @@ class WorkflowReceipt(unittest.TestCase):
                 "path": f"{receipt.WORKFLOW}@refs/tags/{TAG}",
                 "event": "workflow_dispatch", "run_attempt": 1, "status": "completed",
                 "conclusion": "success", "created_at": "2026-11-22T03:00:00Z",
+                "display_title": f"OPS-39 {lane} {REQUEST_ID}",
             }
             self.responses[f"actions/runs/{run_id}/attempts/1/jobs?per_page=100"] = [
                 {"jobs": [{
@@ -83,7 +87,8 @@ class WorkflowReceipt(unittest.TestCase):
                 self.assertFalse(self.result()["verified"])
 
     def test_wrong_runner_or_routing_is_rejected(self):
-        for field, value in (("runner_id", 50), ("labels", ["self-hosted", receipt.LABEL])):
+        for field, value in (("runner_id", 50), ("labels", ["self-hosted", LABEL]),
+                             ("labels", [receipt.LABEL_PREFIX.rstrip("-")])):
             with self.subTest(field=field):
                 job = self.mac_job()
                 original = job[field]
@@ -122,6 +127,68 @@ class WorkflowReceipt(unittest.TestCase):
         path = "actions/jobs/102/logs"
         self.responses[path] += f"\nOPS39_IDENTITY {SHA} {SHA} {TREE} aarch64"
         self.assertFalse(self.result()["verified"])
+
+    def test_recovers_sent_request_using_readback_without_posting_again(self):
+        state = {"sha": SHA, "tree": TREE, "tag": TAG}
+        records = {
+            "mac": {"requestId": REQUEST_ID, "runnerName": NAME, "runnerLabel": LABEL},
+            "hosted": {"requestId": REQUEST_ID},
+        }
+        for lane, run_id in (("hosted", 1), ("mac", 2)):
+            record = records[lane]
+            with (self.subTest(lane=lane),
+                  patch.object(control, "api_get", self.get),
+                  patch.object(control, "check_tag"),
+                  patch.object(control, "load", return_value=record),
+                  patch.object(control, "remember_run") as save,
+                  patch.object(control, "api_post") as post):
+                control.recover(state, lane, run_id)
+                save.assert_called_once_with(lane, record, run_id)
+                post.assert_not_called()
+                with self.assertRaises(receipt.ReceiptError):
+                    control.recover(state, lane, 3 - run_id)
+
+    def test_pre_register_requires_just_this_queued_unassigned_job(self):
+        state = {"sha": SHA, "tree": TREE, "tag": TAG, "before": {}}
+        record = {"requestId": REQUEST_ID, "runnerName": NAME, "runnerLabel": LABEL, "runId": 2}
+        self.responses["actions/runs/2"]["status"] = "queued"
+        self.mac_job().update({"runner_name": None, "status": "queued"})
+        with (patch.object(control, "api_get", self.get),
+              patch.object(control, "load", return_value=record),
+              patch.object(control, "snapshot", return_value={}),
+              patch.object(control, "pending_runs", return_value={2}) as pending,
+              contextlib.redirect_stdout(StringIO())):
+            control.pre_register(state)
+            pending.return_value = {2, 91}
+            with self.assertRaises(receipt.ReceiptError):
+                control.pre_register(state)
+            pending.return_value = {2}
+            self.mac_job()["labels"] = [receipt.LABEL_PREFIX.rstrip("-")]
+            with self.assertRaises(receipt.ReceiptError):
+                control.pre_register(state)
+
+
+class LiveCIRouting(unittest.TestCase):
+    def test_snapshot_detects_disabled_current_workflow_and_close_without_clone(self):
+        responses = {
+            "": {"private": True, "full_name": receipt.REPO, "default_branch": "main",
+                 "owner": {"login": "owner", "type": "User"}},
+            "actions/permissions/fork-pr-workflows-private-repos": {"run_workflows_from_fork_pull_requests": False},
+            "actions/variables?per_page=100": [{"variables": []}],
+            "collaborators?affiliation=all&per_page=100": [[]],
+            "actions/workflows/check.yml": {"path": ".github/workflows/check.yml", "state": "active"},
+            "contents/.github/workflows/check.yml?ref=main": {"sha": SHA},
+        }
+        with (patch.object(control, "api_get", side_effect=lambda endpoint, **_: responses[endpoint]),
+              patch.object(control, "runners", return_value=[]),
+              patch.object(control, "pending_runs", return_value=set()),
+              patch.object(control, "STATE", Path("/dev/null")),
+              contextlib.redirect_stdout(StringIO())):
+            state = {"before": control.snapshot()}
+            control.closeread(state, "")
+            responses["actions/workflows/check.yml"]["state"] = "disabled_manually"
+            with self.assertRaises(receipt.ReceiptError):
+                control.closeread(state, "")
 
 
 class NetworkProbe(unittest.TestCase):
