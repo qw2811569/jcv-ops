@@ -91,6 +91,10 @@ class HostedMonth(unittest.TestCase):
             with redirect_stdout(io.StringIO()) as stdout:
                 MONTH.print_report(result)
             self.assertTrue(stdout.getvalue().startswith(warning))
+            self.assertIn('本月建立的 CI run 已用', stdout.getvalue().splitlines()[0])
+            self.assertIn('上月以前建立的 run 即使本月重跑也未納入', stdout.getvalue())
+            self.assertFalse(result['coverage']['includesEarlierRunsRerunThisMonth'])
+            self.assertFalse(result['coverage']['isAccountBillingTotal'])
             self.assertEqual(result['projectedMinutes'], (minutes * 3 + 1) // 2)
         sample['hostedJobs'] = [job(labels=['windows-latest'])]
         self.assertIsNone(MONTH.report({'OPS': sample}, START, END, NEXT)['estimatedPercent'])

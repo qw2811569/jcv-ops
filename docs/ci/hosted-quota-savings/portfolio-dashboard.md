@@ -25,7 +25,7 @@ diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
 +          - self-hosted
            - hosted
 -          - self-hosted
- 
+
        raw_number_closure:
          description: '明確要求 #941 全 C closure 驗證；PR-1 pending 時預期失敗'
 ```

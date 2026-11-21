@@ -159,12 +159,17 @@ def report(repos, start, end, next_month):
     )
     incomplete = any(repo['counts'].get(reason) for repo in repos.values()
                      for reason in ('unknownRunner', 'invalidTiming'))
-    alert = (f'警告｜已用免費額度約 {percent:.1f}%'
+    alert = (f'警告｜本月建立的 run 約用免費額度 {percent:.1f}%'
              if comparable and percent >= 80 else None)
     if not comparable or incomplete:
         alert = '警告｜跑機類型或工時有未分類資料，請核對帳單'
     return {
         'alert': alert,
+        'coverage': {
+            'basis': 'jobs completed by the cutoff in runs created this UTC month',
+            'includesEarlierRunsRerunThisMonth': False,
+            'isAccountBillingTotal': False,
+        },
         'windowStartUtc': utc_string(start),
         'cutoffUtc': utc_string(end),
         'projectionEndUtc': utc_string(next_month),
@@ -185,10 +190,10 @@ def print_report(result):
         level = f'警告（已達 {90 if percent >= 90 else 80}%）｜'
     elif result['alert']:
         level = result['alert'] + '｜'
-    print(f'{level}本月雲端 CI 已用 {minutes:,} 分鐘{quota}，'
-          f'按本月平均速度估月底 {result["projectedMinutes"]:,} 分鐘。')
+    print(f'{level}本月建立的 CI run 已用 {minutes:,} 雲端分鐘{quota}，'
+          f'按同一口徑估月底 {result["projectedMinutes"]:,} 分鐘。')
     print(f'UTC {result["windowStartUtc"]} 至 {result["cutoffUtc"]}。'
-          '按五庫已完成工作的時間估算，帳期暫以每月 1 日為起點。')
+          '按五庫已完成工作的時間估算。上月以前建立的 run 即使本月重跑也未納入，完整用量請核對帳單。')
     for key, repo in sorted(result['repos'].items(), key=lambda item: -item[1]['minutes']):
         print(f'  {key:<3} {repo["minutes"]:>6,} 分鐘  {repo["repo"]}')
 
