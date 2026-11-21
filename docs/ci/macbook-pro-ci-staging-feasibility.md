@@ -77,14 +77,14 @@ P1 接入 Mac 前，要一併改隊列監看。現行 `check-ci-queue-slo.mjs` �
 ## 安全與遠端交付
 
 - 首次試跑只在確認所有有寫入權限者可信、private fork workflow 不會排到本機的 repo 做。若這兩項無法驗證，先建單一管理者的獨立私有試跑 repo，以受審版本攜入相同 OPS job。GitHub 官方建議自架 runner 幾乎只用在 private repo，private 仍有有權寫入者、fork 及殘留工作風險。P3／P4 的現行路由涵蓋 fork PR 走 hosted，RS 預設分支所有工作都走 hosted。OPS 本輪 API 讀到 private fork PR workflows 停用，後續在試跑前重讀，P1／RS 研究分支逐條驗或維持 fork 禁用。對 fork PR 走 hosted、最小 `contents: read`、無非必要 secret，`pull_request_target` 不 checkout 或執行 fork 程式。自架 job 的標籤只是分派條件，私庫有寫權的人也能修改 workflow 指定標籤。 [GitHub secure use][gh-secure] · [GitHub runner labels][gh-label]
-- Mac 建立獨立的標準帳號，停用 iCloud／Keychain 同步，runner 在 Linux guest 的獨立無 sudo 使用者下執行。停用 macOS HOME、剪貼簿、Docker socket、憑證及資料夾分享。CI guest 要明示關閉 host loopback 與自動轉送，並用 guest 內 root 管的出站規則擋 Mac LAN、staging 管理口及其他私人網段。僅關閉轉送擋不住 guest 主動連 Mac。證明 runner 帳號拒連本機和區網後才註冊。 [Lima user-mode 網路][lima-net]每 job 以唯讀基礎映像建立乾淨 guest，收 log 到 guest 外核准位置，結束後銷毀當次 guest，因為 GitHub 的 ephemeral 只解除註冊。工具映像貼版本與 SHA256，定期追 runner 更新要求。 [GitHub 自架安全與單次 runner][gh-self]
+- Mac 建立獨立的標準帳號，停用 iCloud／Keychain 同步，runner 在 Linux guest 的獨立無 sudo 使用者下執行。停用 macOS HOME、剪貼簿、Docker socket、憑證及資料夾分享。CI guest 要明示關閉 host loopback 與自動轉送，並用 guest 內 root 管的出站規則擋 Mac LAN、staging 管理口及其他私人網段。僅關閉轉送擋不住 guest 主動連 Mac。證明 runner 帳號拒連本機和區網後才註冊。每 job 以唯讀基礎映像建立乾淨 guest，收 log 到 guest 外核准位置，結束後銷毀當次 guest，因為 GitHub 的 ephemeral 只解除註冊。工具映像貼版本與 SHA256，定期追 runner 更新要求。 [Lima user-mode 網路][lima-net] · [GitHub 自架安全與單次 runner][gh-self]
 - 一次性註冊 token 只經本人 GitHub Settings 取得，一小時失效，不寫檔、log 或 shell history。手動試點不持久保存 PAT。要自動擴量才讓只管指定 repo 的 GitHub App／外部管理程式發短效 token，App 私鑰留機外的密鑰儲存，runner guest 只能拿一次性註冊資料。workflow 用 GitHub 一次性的 `GITHUB_TOKEN` 和最少權限。staging 專用的 TLS、測試帳號、read-only 取件授權交 staging 端獨立保存，與正式憑證分開。GitHub Environment 的私庫功能有方案限制，未驗可用前用單一可信寫者的獨立私庫與本機接收者限制，不能把一個 job 的 `if` 當權限隔離。 [GitHub 註冊 token API][gh-token] · [GitHub Environments 與方案][gh-env]
 
-Mac mini 把候選提交放到 GitHub 私庫，先走既有 CI。通過後，受權人從 GitHub 選同一 SHA 的 staging 部署，由 GitHub workflow 打包並上傳有 manifest 的私有 artifact。批准的接收者在 MacBook Pro 的 staging VM 取件。建議先用人工批准的 staging 專用讀取程式，核 repo、workflow run/job、SHA、SHA256、允許目錄和前一版，再原子切換並做 HTTPS／版本／回退讀回。它只把 `staging-result.json` 留在 guest，欄位限來源 SHA、包 SHA256、原 GitHub run/job、release 指標、驗收與回退結果，不給取件身分寫權，也不在回執放帳密、金鑰與原始日誌。
+Mac mini 把候選提交放到 GitHub 私庫，先走既有 CI。通過後，受權人從 GitHub 選同一 SHA 的 staging 部署，由 GitHub workflow 打包並上傳有 manifest 的私有 artifact。批准的接收者在 MacBook Pro 的 staging VM 取件。建議先用人工批准的 staging 專用讀取程式，核 repo、workflow run/job、SHA、SHA256、允許目錄和前一版，再原子切換並做 HTTPS／版本／回退讀回。每次部署前由受權的 Mac mini 操作者建立新的 UUID 拿來當部署嘗試號，連同待部署 SHA、包 SHA256、原 run/job ID、測試環境與有效期寫進該私有 Release 的部署請求。Mac mini 保留自己送出的嘗試號。staging guest 從已核准的請求讀取它，拒絕重複使用、過期或包指紋不符的請求，用新的嘗試專屬目錄執行。只有讀完本次實際狀態與驗收結果後，guest 才用暫存檔原子寫入該目錄的 `staging-result.json`。其中必填 `deploymentAttemptId`、來源 SHA、包 SHA256、原 GitHub run/job、release 指標、驗收與回退結果。若中途失敗且沒有當次回執，結果仍是待驗。取件身分維持唯讀，回執不放帳密、金鑰與原始日誌。
 
-首輪由有該私庫 Release 寫權的維護者在 MacBook Pro 透過既有 guest 管理通道取回 `staging-result.json`。他核對 SHA、包 SHA256、讀回結果和附件自己的 SHA256，將它上傳到對應提交的私有 Release，使用「原 run ID＋部署嘗試 ID」區分附件，保留已存在的收據。Mac mini 的開發者用私庫讀權從該 Release 下載回執，把包 SHA256 和來源 SHA 對回原 Actions run，再讀 staging 結論。如果缺件、來源不合或回覆過期，仍標待驗。試穩後，可由專用部署 workflow 在 MacBook 的 staging runner 內取件、驗證並用 GitHub 該 job 的 artifact 和 `GITHUB_STEP_SUMMARY` 回傳，跟一般 PR runner 分開，只有批准的包能部署。兩種方式都先驗 Mac mini 能讀回同一個提交和部署結果。全程不經 `jcv-code-dev`，staging 管理埠不放上公網。筆電離線時顯示待部署，醒來重查同一批准仍有效才取一次。Hosted CI 綠燈無法替代真 staging 結果。
+首輪由有該私庫 Release 寫權的維護者在 MacBook Pro 透過既有 guest 管理通道取回 `staging-result.json`。他核對 SHA、包 SHA256、讀回結果和附件自己的 SHA256，將它上傳到對應提交的私有 Release，使用「原 run ID＋部署嘗試 ID」區分附件，保留已存在的收據。Mac mini 的開發者用私庫讀權從該 Release 下載回執，先把回執內的 `deploymentAttemptId` 對回自己送出的請求，再把包 SHA256 和來源 SHA 對回原 Actions run。檔名符合但內文嘗試號不符、同包的舊回執或本次回執缺席，都留待驗。試穩後，可由專用部署 workflow 在 MacBook 的 staging runner 內取件、驗證並用 GitHub 該 job 的 artifact 和 `GITHUB_STEP_SUMMARY` 回傳，跟一般 PR runner 分開，只有批准的包能部署。兩種方式都先驗 Mac mini 能讀回同一個提交和部署結果。全程不經 `jcv-code-dev`，staging 管理埠不放上公網。筆電離線時顯示待部署，醒來重查同一批准仍有效才取一次。Hosted CI 綠燈無法替代真 staging 結果。
 
-人工首輪沿已批准、指向該提交的私有 Release。先在 MacBook 將回執存成包含原 run ID／部署嘗試 ID 的檔名，指定已驗的 `deployment_repo`、`approved_tag` 和 `receipt_path`，維護者用 `gh release upload "$approved_tag" "$receipt_path" --repo "$deployment_repo"` 上傳。Mac mini 在空目錄用 `gh release download "$approved_tag" --repo "$deployment_repo" --pattern "$receipt_name"` 取同名回執，沒有同名檔或查不到相同原 run 都保留待驗。兩端用 `shasum -a 256` 比對回執指紋，Mac mini 再對原候選 manifest 的包指紋與來源 SHA。既有回執不以 `--clobber` 替換。 [GitHub CLI 上傳][gh-release-put] · [GitHub CLI 下載][gh-release-get]
+人工首輪沿已批准、指向該提交的私有 Release。先在 MacBook 將回執存成包含原 run ID／部署嘗試 ID 的檔名，指定已驗的 `deployment_repo`、`approved_tag` 和 `receipt_path`，維護者用 `gh release upload "$approved_tag" "$receipt_path" --repo "$deployment_repo"` 上傳。Mac mini 在空目錄用 `gh release download "$approved_tag" --repo "$deployment_repo" --pattern "$receipt_name"` 取同名回執，找不到同名檔、內文的嘗試號或原 run 不合，一律留待驗。兩端用 `shasum -a 256` 比對回執指紋，Mac mini 再核對原候選 manifest 的包指紋與來源 SHA。回退試跑要另外用同一包送第二次請求，刻意在產生回執前停止，再確認第一個回執無法填補第二次的結果。既有回執不以 `--clobber` 替換。 [GitHub CLI 上傳][gh-release-put] · [GitHub CLI 下載][gh-release-get]
 
 只有要親手看手機頁或下遠端 shell 時才上私網。可比較 Tailscale：Mac mini 到 staging VM，只授核准人 SSH／HTTPS，MFA、短期身分和存取規則鎖指定 VM，禁止連 CI VM 或 Mac 主機帳號。直接開公網 SSH／443 會多維護暴露面和憑證，本案沒有這個需要。個人方案和商用方案依當下授權判斷，費用模型先採用 GitHub 取件、因此不計 Tailscale。筆電睡眠或 FileVault 待解鎖時，私網也不能讓 guest 憑空上線。 [Tailscale SSH][tailscale] · [Tailscale 方案][tailscale-price]
 
@@ -126,7 +126,7 @@ A 保留原 hosted 量，B 用原始表逐 job 扣 239 分鐘，C 是 1,906＋23
 
 ## 後續試跑與本人照貼草稿
 
-一律在另票核准後執行。第一輪指定 **OPS `check.yml / check` 的原測試內容**。後續票先審查下面的獨立 `ops36-pilot.yml` 草稿，只收 `workflow_dispatch`，使用專用 label `ops36-m6-check`，保持既有 PR／push 路由。受審版要出現在試跑私庫的預設分支，將 `APPROVED_SHA` 填為本輪批准測試且可在該庫 checkout 的完整提交。先依下節完成隔離，才註冊並派 Mac 的工作。取同一 checkout SHA 分別跑 Linux x64 hosted 和 Mac 的 Linux ARM64，首輪不放 secrets、不部署。
+一律在另票核准後執行。第一輪指定 **OPS `check.yml / check` 的原測試內容**。後續票先審查下面的獨立 `ops36-pilot.yml` 草稿，只收 `workflow_dispatch`，使用專用 label `ops36-m6-check`，保持既有 PR／push 路由。受審版要出現在試跑私庫的預設分支，將 `APPROVED_SHA` 填為本輪批准測試且可在該庫 checkout 的完整提交。先依下節完成隔離，才註冊並派 Mac 的工作。在試跑私庫替受審的 workflow 提交建立固定輕量 tag，基準、Mac、負件和離線回退全用這個 tag。Linux x64 hosted 與 Mac/Linux ARM64 測同一份 checkout，兩端都核 workflow SHA。首輪不放 secrets、不部署。
 
 | 次序 | 成功證據 | 失敗時 |
 |---|---|---|
@@ -134,7 +134,7 @@ A 保留原 hosted 量，B 用原始表逐 job 扣 239 分鐘，C 是 1,906＋23
 | 2．先證明環境退得掉 | 跑一個預期紅的受控負件。確認舊 Mac 工作離線排隊、控制端完成取消、同 SHA hosted 實跑、NA／額度不足仍不給綠。完成一次闔蓋、喚醒、更新／重啟和排空演練，確定下一個工作拿到乾淨 VM。 | hosted 不可用就停接新工作和合併。舊開發機 runner 僅在仍有明確授權時暫留。不喚醒舊 CI VM。 |
 | 3．擴到 P3／RS／P4，再碰 P1 | P3 要正常 PR 的 `fast` 和真正觸發的 Python 3.13、RS 要 PR＋main registry 及 FFmpeg witness、P4 要受信任 PR／hosted dispatch／相關路徑真跑 IMAP 及 staging 兩輪 HTTPS／回退。P1 最後驗 light、完整 label、visual、main push／值守，以及故意失敗被合併工具拒絕。 | 每庫回既有已驗 runner 與原變數，保留失敗收據，重新觸發同一當前 head。P1 主責確定 watcher 仍健康並完成原 repin。Staging 還原前包，停止新部署。 |
 
-**供另票審查的 GitHub 派工草稿。** 此 workflow 另存 `.github/workflows/ops36-pilot.yml`。把批准的 40 碼提交填入標記位置，雙方都用同一值，保留原本的 `check.yml`。
+**供另票審查的 GitHub 派工草稿。** 此 workflow 另存 `.github/workflows/ops36-pilot.yml`。把批准測試的 40 碼 checkout SHA 填入標記位置，保留原本的 `check.yml`。含此 YAML 的受審提交是另一個 workflow SHA。由維護者在另票建立直接指向它的 `ops36-pilot-…` 輕量 tag，試跑期間不移動。
 
 ```yaml
 name: OPS-36 pilot
@@ -146,6 +146,9 @@ on:
         options: [hosted, mac]
         required: true
       checkout_sha:
+        type: string
+        required: true
+      workflow_sha:
         type: string
         required: true
       negative_test:
@@ -163,9 +166,16 @@ jobs:
     env:
       APPROVED_SHA: 'REPLACE_WITH_REVIEWED_40_HEX_SHA'
       REQUESTED_SHA: ${{ inputs.checkout_sha }}
+      EXPECTED_WORKFLOW_SHA: ${{ inputs.workflow_sha }}
     steps:
-      - name: Reject unapproved checkout
+      - name: Reject workflow or checkout drift
         run: |
+          if [[ ! "$EXPECTED_WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ||
+                "$GITHUB_WORKFLOW_SHA" != "$EXPECTED_WORKFLOW_SHA" ]]; then
+            printf '%s\n' 'workflow 提交不符，停止測試。' >&2
+            exit 1
+          fi
+          printf 'workflow_sha=%s\n' "$GITHUB_WORKFLOW_SHA"
           [[ "$REQUESTED_SHA" =~ ^[0-9a-f]{40}$ && "$REQUESTED_SHA" == "$APPROVED_SHA" ]]
       - uses: actions/checkout@v4
         with:
@@ -188,19 +198,32 @@ jobs:
         run: exit 1
 ```
 
-本人或受權維護者登入 GitHub。從已登入的 Bash 終端貼以下草稿，先 dispatch hosted 基準，真機隔離和 runner 登記均驗過才 dispatch Mac。若另開隔離私庫，先更新 `pilot_repo`、`pilot_ref`，使用已核准該庫實際有的受審提交。每次由 Actions 頁面記 run／job ID、工作版本、實際 checkout SHA／tree 和結論。
+本人或受權維護者登入 GitHub。從已登入的 Bash 終端貼以下草稿，先 dispatch hosted 基準，真機隔離和 runner 登記均驗過才 dispatch Mac。若另開隔離私庫，先更新 `pilot_repo`。三組比對都使用已審的同一個 tag 和 workflow SHA。每次先讀 tag 的 commit，工作內也要核 `GITHUB_WORKFLOW_SHA`。維護者從 Actions 頁面記 run／job ID、workflow SHA、實際 checkout SHA／tree 和結論，並核 GitHub 原生 run 的 `headSha` 等於預期 workflow SHA。任何一項不符或沒有讀回，這組結果就不可比較。
 
 ```bash
 # 請在已登入 GitHub 的 Bash 終端貼上
 pilot_repo='qw2811569/jcv-ops'
-pilot_ref='main'
-printf '貼上與試跑 workflow APPROVED_SHA 同一個提交：'
+printf '輸入另票已審的 ops36-pilot-… 輕量 tag：'
+read -r pilot_tag
+printf '貼上與該 tag 相符、已審的 workflow 提交：'
+read -r pilot_workflow_sha
+printf '貼上與試跑 workflow APPROVED_SHA 相符的測試提交：'
 read -r approved_sha
 
 dispatch_pilot() {
+  local tag_sha
+  [[ "$pilot_tag" =~ ^ops36-pilot-[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 2
+  [[ "$pilot_workflow_sha" =~ ^[0-9a-f]{40}$ ]] || return 2
   [[ "$approved_sha" =~ ^[0-9a-f]{40}$ ]] || return 2
-  gh workflow run ops36-pilot.yml --repo "$pilot_repo" --ref "$pilot_ref" \
-    -f runner="$1" -f checkout_sha="$approved_sha" -f negative_test="$2"
+  tag_sha="$(gh api --method GET "repos/$pilot_repo/git/ref/tags/$pilot_tag" \
+    --jq 'select(.object.type == "commit") | .object.sha')" || return 1
+  if [[ "$tag_sha" != "$pilot_workflow_sha" ]]; then
+    printf '%s\n' '已審 tag 缺席或提交不符，停止派工。' >&2
+    return 1
+  fi
+  gh workflow run ops36-pilot.yml --repo "$pilot_repo" --ref "$pilot_tag" \
+    -f runner="$1" -f checkout_sha="$approved_sha" \
+    -f workflow_sha="$pilot_workflow_sha" -f negative_test="$2"
 }
 
 dispatch_pilot hosted false
@@ -212,9 +235,9 @@ dispatch_pilot hosted false
 dispatch_pilot mac false
 ```
 
-[GitHub CLI 手動派工][gh-workflow-run]
+[GitHub CLI 手動派工][gh-workflow-run] · [GitHub workflow 提交欄位][gh-vars]
 
-確定測試結果真會紅，另跑 `dispatch_pilot hosted true`，預期先完成專案檢查，最後一個步驟故意失敗。驗離線改派時，另用 `dispatch_pilot mac false` 在 runner 停止後看排隊，取消並讀回終局，再用 `dispatch_pilot hosted false` 確認同 SHA 在雲端實跑。測試真紅不得用換機重跑改為綠燈。
+確定測試結果真會紅，另跑 `dispatch_pilot hosted true`，預期先完成專案檢查，最後一個步驟故意失敗。驗離線改派時，另用 `dispatch_pilot mac false` 在 runner 停止後看排隊，取消並讀回終局，再用 `dispatch_pilot hosted false` 確認同一 workflow SHA 和 checkout SHA 在雲端實跑。測試真紅不得用換機重跑改為綠燈。
 
 **本人在 macOS 操作。** 到系統設定「使用者與群組」新增標準帳號 `ops-ci`，用該帳號在筆電登入，保持本人工作帳號與 iCloud 在另一邊。先確認 Homebrew 由管理者按官方方式裝好，專用帳號可執行 Lima 2.3 或以上的 `limactl`。缺 Homebrew 時本人用管理者安裝 `lima`，完成後回到 `ops-ci`，不給它管理者權限。Lima 無授權費。第一台只試 CI，先留 staging 停機。管理者先執行 `brew install lima`。 [Lima 使用手冊][lima-start] · [Homebrew 安裝][brew]
 
@@ -237,23 +260,37 @@ limactl start --name=ops36-ci-base --vm-type=vz --arch=aarch64 \
   --set='.networkOpts.hostLoopback=false' \
   --set='.hostResolver.enabled=false' --dns=1.1.1.1 \
   --set='.propagateProxyEnv=false' \
+  --set='.env={"ftp_proxy":"","FTP_PROXY":"","http_proxy":"","HTTP_PROXY":"","https_proxy":"","HTTPS_PROXY":"","no_proxy":"","NO_PROXY":""}' \
   --set='.portForwards=[{"guestIP":"0.0.0.0","guestPortRange":[1,65535],"guestIPMustBeZero":false,"proto":"any","ignore":true}]' \
   template:ubuntu-24.04
 limactl shell --preserve-env=false ops36-ci-base
 )
 ```
 
-在 guest 的管理身分先檢查，將官方 runner 依賴裝進基礎映像。Lima 自身的維護 SSH 通道只供專用帳號，VM guest 內應查無主機目錄掛載，並從實機證明無意外服務轉送。這個試跑用預設 user-mode VZ 網路，不加共享網卡。DNS 用公開的 1.1.1.1，所以不向 Mac 取得區網或 VPN 的解析。另在建機時關閉 Lima 預設的 proxy 環境傳遞。這與登入時不帶主機環境是兩個設定。若該網路無法使用，先保持 hosted 並查原因。以下只裝在新 VM。 [Lima 預設設定與 proxy 欄位][lima-template]
+在 guest 的管理身分先檢查，將官方 runner 依賴裝進基礎映像。Lima 自身的維護 SSH 通道只供專用帳號，VM guest 內應查無主機目錄掛載，並從實機證明無意外服務轉送。這個試跑用預設 user-mode VZ 網路，不加共享網卡。DNS 用公開的 1.1.1.1，所以不向 Mac 取得區網或 VPN 的解析。建機草稿對兩種代理來源都設了限制。`propagateProxyEnv=false` 擋 limactl 的程序環境。Lima 2.3.0 仍會讀 macOS 系統代理，因此另用 `env` 將它處理的 FTP／HTTP／HTTPS／NO_PROXY 大小寫鍵覆寫為空。這些鍵在 Lima 產生 guest 環境前會被移除。若 Mac 需依賴公司 proxy 或直接網路不通，保留 hosted，先不要啟動試跑。進入新 guest 後，在 `apt-get` 之前再核一次。 [Lima 2.3.0 合併與清空代理的原始碼][lima-proxy-source] · [Lima 預設設定][lima-template]
 
 ```bash
-# Linux Ubuntu guest
+# Linux Ubuntu guest，執行成功後再 exit 回 macOS
+(
+set -e
 uname -m
 ps -p 1 -o comm=
-findmnt -t virtiofs,9p,fuse.sshfs
+if findmnt -t virtiofs,9p,fuse.sshfs; then
+  printf '%s\n' 'guest 有主機共享掛載，停止安裝。' >&2
+  exit 1
+fi
+proxy_keys='(ftp|http|https|all|no)_proxy'
+[[ ! -e /etc/environment || -r /etc/environment ]]
+if env | cut -d= -f1 | grep -qiE "^$proxy_keys$" ||
+   grep -qiE "^[[:space:]]*$proxy_keys[[:space:]]*=" /etc/environment 2>/dev/null ||
+   apt-config dump | grep -qiE '^Acquire::(http|https|ftp)::Proxy([[:space:]]|::)'; then
+  printf '%s\n' 'guest 有代理設定，停止安裝。' >&2
+  exit 1
+fi
 sudo apt-get update
 sudo apt-get install -y ca-certificates curl git libicu74 nftables netcat-openbsd
 sudo adduser --disabled-password --gecos '' ops36-runner
-exit
+)
 ```
 
 完成基礎映像的套件安裝後，回 macOS 專用帳號執行 `limactl stop ops36-ci-base`，以 `limactl list` 確認已停機。下次試跑沿用的基礎 VM 必須保持停機、沒有註冊狀態或憑證。每次 clone 都取新名稱，建立失敗就結束，不開舊 guest。
@@ -355,7 +392,7 @@ sudo -iu ops36-runner
 
 ## 查證界線
 
-本輪只做來源與 GitHub GET 盤點、官方文件查價及研究交付。任務工作樹及主 repo 未找到 CLAUDE.md／AGENTS.md 檔案，讀工作區 CLAUDE.md、任務指示、共用環境頁及 CI_ACCEPTANCE.md 作業。待 Assistant 外層代跑 `python3 /home/chenkuichen/.config/jcv-development/shared-context.py check`，回報 exit、revision 與 state SHA。本輪讀到 revision 143，沙箱外收據尚待回。Mac 真機、runner 註冊、設定變更、備援與部署、當期帳單、舊磁碟內容均未驗。查閱外部連結的日期均為 2026-11-21。GitHub 原始用量取台北 10/22 22:00 到 11/21 22:00 半開區間，詳細欄位與重算規則在 [原始 JSON](macbook-pro-ci-usage.json)。
+本輪只做來源與 GitHub GET 盤點、官方文件查價及研究交付。任務工作樹及主 repo 未找到 CLAUDE.md／AGENTS.md 檔案，讀工作區 CLAUDE.md、任務指示、共用環境頁及 CI_ACCEPTANCE.md 作業。Assistant 外層代跑 `python3 /home/chenkuichen/.config/jcv-development/shared-context.py check`，回報 exit 0、PASS、revision 143、state SHA256 `a3740b12bc2b29526af3c7f5032d0f034dd7e81e8b73d1f7cbd70619bf5e9f49`。我核對與環境頁相符。Mac 真機、runner 註冊、設定變更、備援與部署、當期帳單、舊磁碟內容均未驗。查閱外部連結的日期均為 2026-11-21。GitHub 原始用量取台北 10/22 22:00 到 11/21 22:00 半開區間，詳細欄位與重算規則在 [原始 JSON](macbook-pro-ci-usage.json)。
 
 ## 附表　每支 workflow 的路由與時長
 
@@ -440,6 +477,7 @@ sudo -iu ops36-runner
 [nft]: https://manpages.ubuntu.com/manpages/noble/en/man8/nft.8.html
 [lima-vz]: https://lima-vm.io/docs/config/vmtype/vz/
 [lima-arch]: https://lima-vm.io/docs/config/multi-arch/#rosetta
+[lima-proxy-source]: https://raw.githubusercontent.com/lima-vm/lima/v2.3.0/pkg/cidata/cidata.go
 [lima-template]: https://raw.githubusercontent.com/lima-vm/lima/master/templates/default.yaml
 [lima-start]: https://lima-vm.io/docs/reference/limactl_start/
 [lima-clone]: https://lima-vm.io/docs/reference/limactl_clone/
