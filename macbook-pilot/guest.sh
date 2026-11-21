@@ -70,7 +70,9 @@ check_runner() {
 }
 
 check_mounts() {
-  if findmnt -rn -t virtiofs,9p,fuse.sshfs,fuse.lima >/dev/null; then
+  local types
+  types=$(findmnt -rn -o FSTYPE) || die '讀取 guest 掛載失敗'
+  if grep -Eq '^(virtiofs|9p|fuse\.sshfs|fuse\.lima)$' <<< "$types"; then
     die 'guest 有主機掛載'
   fi
   [[ ! -S /run/host-services/ssh-auth.sock ]] || die 'guest 有 SSH agent socket'
@@ -86,10 +88,12 @@ public_https() {
 }
 
 clean_rules() {
-  [[ -z "$(nft list tables)" ]] || die 'guest 預先存在 nftables 規則，無法做前後對照'
+  local tables save rules
+  tables=$(nft list tables) || die '無法讀取 guest 的 nftables 規則'
+  [[ -z "$tables" ]] || die 'guest 預先存在 nftables 規則，無法做前後對照'
   for save in iptables-legacy-save ip6tables-legacy-save; do
     if command -v "$save" >/dev/null; then
-      rules=$("$save")
+      rules=$("$save") || die '無法讀取 guest 的 legacy iptables 規則'
       [[ "$rules" != *"-A "* && "$rules" != *" DROP "* && "$rules" != *" REJECT "* ]] ||
         die 'guest 預先存在 legacy iptables 封鎖'
     fi
@@ -107,7 +111,9 @@ print(items[0])'
 }
 
 check_current_rules() {
-  [[ "$(nft list tables)" == 'table inet ops39' ]] || die 'guest 防火牆表已變動'
+  local tables
+  tables=$(nft list tables) || die '無法讀取 guest 的 nftables 規則'
+  [[ "$tables" == 'table inet ops39' ]] || die 'guest 防火牆表已變動'
   nft --stateless list table inet ops39 | cmp -s "$root/firewall.live" - ||
     die 'guest 防火牆內容已變動'
   [[ "$(cat /proc/sys/kernel/random/boot_id)" == "$(cat "$root/verified-boot")" ]] ||

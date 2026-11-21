@@ -4,9 +4,11 @@ from io import StringIO
 import json
 from pathlib import Path
 import socket
+import stat
 import sys
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest.mock import mock_open, patch
 
@@ -293,6 +295,33 @@ class NetworkProbe(unittest.TestCase):
             opened.assert_called_with(".runner", encoding="utf-8-sig")
             with self.assertRaises(ValueError):
                 probe.registration_id("other")
+
+    def test_confirmation_requires_root_read_only_file_for_this_clone(self):
+        path = "/private/tmp/ops39-confirm.xyzAB123"
+        data = {"runnerId": 45, "runnerName": NAME, "runId": 2, "requestId": REQUEST_ID}
+        for uid, permissions, name, valid in (
+            (0, 0o444, NAME, True),
+            (501, 0o444, NAME, False),
+            (0, 0o644, NAME, False),
+            (0, 0o444, "other", False),
+        ):
+            with self.subTest(uid=uid, permissions=permissions, name=name):
+                file = StringIO(json.dumps({**data, "runnerName": name}))
+                with (patch.object(probe.os, "open", return_value=9) as opened,
+                      patch.object(file, "fileno", return_value=9),
+                      patch.object(probe.os, "fdopen", return_value=file),
+                      patch.object(probe.os, "fstat",
+                                   return_value=SimpleNamespace(st_mode=stat.S_IFREG | permissions,
+                                                                st_uid=uid))):
+                    if valid:
+                        self.assertEqual(probe.confirmed_runner(path, NAME), (2, 45))
+                    else:
+                        with self.assertRaises(ValueError):
+                            probe.confirmed_runner(path, NAME)
+                    opened.assert_called_once_with(path, probe.os.O_RDONLY | probe.os.O_NOFOLLOW
+                                                  | probe.os.O_NONBLOCK)
+        with self.assertRaises(ValueError):
+            probe.confirmed_runner("45", NAME)
 
     def test_apt_blocks_default_host_specific_and_both_auto_config_spellings(self):
         permitted = ['Acquire::http::Proxy "";', 'Acquire::https::Proxy::github.com "DIRECT";']

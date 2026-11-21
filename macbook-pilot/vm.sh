@@ -272,9 +272,13 @@ case "$step" in
       guest "$vm" sudo -n /bin/bash "$guest_entry" register "$vm" | cat
     ;;
   runner)
-    [[ $# == 3 && "$3" =~ ^[1-9][0-9]*$ ]] || die '請輸入核對後的本輪 clone 名稱及 GitHub runner ID'
+    [[ $# == 3 ]] || die '請輸入本輪 clone 名稱和管理員交付的確認檔'
+    read_clone
+    confirmation=$(python3 -IB "$here/probe.py" confirmed-runner "$3" "$vm")
+    IFS=' ' read -r confirmed_run_id confirmed_runner_id <<< "$confirmation"
     runner_vm "$2"
-    root_guest runner "$vm" "$3"
+    printf '已核對 GitHub run %s 與 runner %s，開始接單。\n' "$confirmed_run_id" "$confirmed_runner_id"
+    root_guest runner "$vm" "$confirmed_runner_id"
     ;;
   metrics)
     read_clone
@@ -316,7 +320,7 @@ case "$step" in
       fi
     fi
     rm -f "$state/base-ready" "$state/$base-start-requested"
-    lima list
+    if [[ -x "$tool" ]]; then lima list; fi
     printf '本輪 VM 已清除，可登出並刪除 ops39pilot。\n'
     ;;
   *) die '使用 hardware／base／clone／network／register／runner／metrics／stop／stop-base／delete' ;;

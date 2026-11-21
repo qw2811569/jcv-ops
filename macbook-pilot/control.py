@@ -237,7 +237,7 @@ def confirm_runner(state, value):
         save_record("runner.json", registration)
     except FileExistsError:
         need(load("runner.json") == registration, "已有不同的登記收據，先保留原檔")
-    print(f"已核對登記 ID {runner_id}，可啟動 {mac['runnerName']} 接單。")
+    print(f"已核對登記 ID {runner_id}，請交付 {mac['runnerName']} 的唯讀確認檔。")
 
 
 def recorded_runner_id(mac):

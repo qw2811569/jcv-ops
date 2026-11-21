@@ -8,6 +8,7 @@ import os
 import re
 import selectors
 import socket
+import stat
 import sys
 import uuid
 
@@ -111,6 +112,24 @@ def registration_id(name, path=".runner"):
     return runner_id
 
 
+def confirmed_runner(path, name):
+    if not re.fullmatch(r"/private/tmp/ops39-confirm\.[A-Za-z0-9]{8}", path):
+        raise ValueError("請使用核對後印出的確認檔位置")
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, "r", encoding="utf-8") as file:
+        info = os.fstat(file.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o222:
+            raise ValueError("確認檔須由管理員交付且唯讀")
+        confirmation = json.load(file)
+    if confirmation["runnerName"] != name:
+        raise ValueError("確認檔與本輪 clone 名稱不符")
+    run_id, runner_id = confirmation["runId"], confirmation["runnerId"]
+    if (type(run_id) is not int or run_id <= 0 or type(runner_id) is not int or runner_id <= 0
+            or not re.fullmatch(r"[0-9a-f]{32}", confirmation["requestId"])):
+        raise ValueError("確認檔缺少有效的派工或 runner 識別")
+    return run_id, runner_id
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -126,6 +145,9 @@ def main():
     registration = commands.add_parser("runner-id")
     registration.add_argument("name")
     registration.add_argument("path", nargs="?", default=".runner")
+    confirmation = commands.add_parser("confirmed-runner")
+    confirmation.add_argument("path")
+    confirmation.add_argument("name")
     for name in ("proxy-env", "apt-proxy", "system-proxy", "host-ips"):
         commands.add_parser(name)
     args = parser.parse_args()
@@ -144,6 +166,8 @@ def main():
             check_system_env(sys.stdin)
         elif args.command == "runner-id":
             print(registration_id(args.name, args.path))
+        elif args.command == "confirmed-runner":
+            print(*confirmed_runner(args.path, args.name))
         else:
             check_host_ips(sys.stdin)
     except (OSError, ValueError, KeyError, TypeError) as error:

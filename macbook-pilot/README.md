@@ -10,9 +10,9 @@
 | 1 建試跑帳號 | 平常的 Mac 管理員帳號 | 不需要 | 系統設定會要求管理員授權 | 無 |
 | 2 下載受審版本、跑 hosted | 平常的 Mac 帳號 | 需要 repo 管理權 | 初裝 Apple 命令列工具或 GitHub CLI 時可能要求授權 | 用帳期內免費額度 |
 | 3 準備和檢查虛擬機 | `ops39pilot`。測試服務另在平常的帳號啟動 | 不需要 | Mac 的 `sudo` 只用來開測試用的 443 埠。安裝 Ubuntu 套件用 guest 裡的 `sudo` | 無 |
-| 4 登記和派工 | `ops39pilot` 啟動 runner，平常的帳號派工 | 平常的帳號需要 repo 管理權 | Mac 不用。guest 的 `sudo` 只負責切到無 sudo 的 runner 帳號 | 自架運算無費用 |
+| 4 登記和派工 | `ops39pilot` 啟動 runner，平常的帳號派工 | 平常的帳號需要 repo 管理權 | Mac 管理員用 `sudo` 交付唯讀確認檔。guest 的 `sudo` 負責切到無 sudo 的 runner 帳號 | 自架運算無費用 |
 | 5 取收據 | 平常帳號取 GitHub 收據。`ops39pilot` 讀效能 | 取收據要登入 | 不需要 | 無 |
-| 6 收尾 | 平常的帳號取消或讀回 GitHub，`ops39pilot` 停機。兩邊可獨立做 | 確認登記和 CI 時需要 | 刪 Mac 帳號需要管理員授權 | 無 |
+| 6 收尾 | 平常的帳號取消或讀回 GitHub，`ops39pilot` 停機。兩邊可獨立做 | 確認登記和 CI 時需要 | 刪確認檔用 `sudo`。刪 Mac 帳號需要管理員授權 | 無 |
 
 任一步顯示錯誤，先留住畫面上的錯誤訊息。如果已建 VM 或已送 GitHub 工作，照第 6 段停止和讀回。遇到付款、額度不足、權限不足、VPN 或隔離對照失敗就暫停，先留原設定。插電、開蓋，在自己管理的私人網路操作。關閉 VPN 和遠端入口才開始，確認 Mac 沒有透過路由器對外公開服務。整輪保持同一條網路。
 
@@ -177,21 +177,31 @@ bash "$HOME/ops39-kit/vm.sh" register "$ops39_name"
 
 看到提示後，開 [jcv-ops 的 Actions runner 管理頁](https://github.com/qw2811569/jcv-ops/settings/actions/runners)，按 **New self-hosted runner → Linux → ARM64**。只把畫面上 `config.sh` 指令中 `--token` 後面的值貼進提示，按 Enter。網頁的指令本身不用執行。輸入不會顯示，token 只經管線進入當次註冊程式的環境，用完即丟。清掉剪貼簿中的 token。
 
-預期看到 `已登記 ops39-…` 和 GitHub 核發的數字 ID。此時 runner 會先保持離線。用**平常的 Mac 帳號**另開終端機，輸入這個 ID。程式會從 GitHub 讀回同一個 ID、名稱和標籤，保存後用來核對實跑與清理。
+預期看到 `已登記 ops39-…` 和 GitHub 核發的數字 ID。此時 runner 會先保持離線。用**平常的 Mac 管理員帳號**另開終端機，輸入這個 ID。程式會從 GitHub 讀回同一個 ID、名稱和標籤。讀回成功後才用 `sudo` 交付專用帳號可讀的確認檔。檔內只有 run、clone 和 runner 的登記資訊，沒有 token。
 
 ```bash
-cd "$HOME/ops39-source"
-printf '輸入 guest 顯示的 GitHub runner ID：'
-IFS= read -r ops39_runner_id
-python3 -B macbook-pilot/control.py confirm-runner "$ops39_runner_id"
+(
+  set -euo pipefail
+  cd "$HOME/ops39-source"
+  printf '輸入 guest 顯示的 GitHub runner ID：'
+  IFS= read -r ops39_runner_id
+  python3 -B macbook-pilot/control.py confirm-runner "$ops39_runner_id"
+  ops39_confirmation=$(sudo /usr/bin/mktemp /private/tmp/ops39-confirm.XXXXXXXX)
+  if ! sudo /usr/bin/install -o root -g wheel -m 444 \
+      "$HOME/.ops39-control/runner.json" "$ops39_confirmation"; then
+    sudo /bin/rm -f "$ops39_confirmation"
+    exit 1
+  fi
+  printf '請記下確認檔位置：%s\n' "$ops39_confirmation"
+)
 ```
 
-看到 `已核對登記 ID` 後，回**剛才切到 `ops39pilot` 的終端機**。它已記住前面輸入的 clone 名稱。貼這段並再輸入已核對的數字 ID。這時 runner 才會上線接本輪工作。
+看到「請記下確認檔位置」後，回**剛才切到 `ops39pilot` 的終端機**。它已記住前面輸入的 clone 名稱。貼這段並輸入確認檔位置。啟動程式會查確認檔的擁有者、讀取權限、派工和 clone，再和 guest 內的登記 ID 核對。通過後才會上線接單。
 
 ```bash
-printf '輸入剛核對的 GitHub runner ID：'
-IFS= read -r ops39_runner_id
-caffeinate -i bash "$HOME/ops39-kit/vm.sh" runner "$ops39_name" "$ops39_runner_id"
+printf '輸入管理員印出的確認檔位置：'
+IFS= read -r ops39_confirmation
+caffeinate -i bash "$HOME/ops39-kit/vm.sh" runner "$ops39_name" "$ops39_confirmation"
 ```
 
 GitHub 只應顯示一個以 `ops36-m6-check-` 開頭、末尾是本輪 clone 名稱的標籤。標籤是 GitHub 選執行器時用的名稱。這台執行器跑完一個 job 就會解除登記。runner 視窗留到工作結束，再輸入 `exit` 回平常帳號。
@@ -257,6 +267,16 @@ python3 -B macbook-pilot/control.py close
 
 ```bash
 bash "$HOME/ops39-kit/vm.sh" delete
+```
+
+如果第 4 段已印出確認檔位置，用**平常的 Mac 管理員帳號**貼這段，輸入同一個位置，移除本輪確認檔。
+
+```bash
+printf '輸入本輪確認檔位置：'
+IFS= read -r ops39_confirmation
+if [[ "$ops39_confirmation" =~ ^/private/tmp/ops39-confirm[.][A-Za-z0-9]{8}$ ]]; then
+  sudo /bin/rm -f "$ops39_confirmation"
+fi
 ```
 
 登出 `ops39pilot`。平常的管理員回「系統設定 → 使用者與群組」，選 `ops39pilot`，選刪除使用者及其家目錄。保留平常帳號裡的收據和 GitHub tag，供核對兩邊測的是哪一版。`/Users/Shared` 的試跑包資料夾只含這份工具，可用 Finder 丟到垃圾桶。
