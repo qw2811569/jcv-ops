@@ -84,7 +84,7 @@ Mac mini 把候選提交放到 GitHub 私庫，先走既有 CI。通過後，受
 
 首輪由有該私庫 Release 寫權的維護者在 MacBook Pro 透過既有 guest 管理通道取回 `staging-result.json`。他核對 SHA、包 SHA256、讀回結果和附件自己的 SHA256，將它上傳到對應提交的私有 Release，使用「原 run ID＋部署嘗試 ID」區分附件，保留已存在的收據。Mac mini 的開發者用私庫讀權從該 Release 下載回執，先把回執內的 `deploymentAttemptId` 對回自己送出的請求，再把包 SHA256 和來源 SHA 對回原 Actions run。檔名符合但內文嘗試號不符、同包的舊回執或本次回執缺席，都留待驗。試穩後，可由專用部署 workflow 在 MacBook 的 staging runner 內取件、驗證並用 GitHub 該 job 的 artifact 和 `GITHUB_STEP_SUMMARY` 回傳，跟一般 PR runner 分開，只有批准的包能部署。兩種方式都先驗 Mac mini 能讀回同一個提交和部署結果。全程不經 `jcv-code-dev`，staging 管理埠不放上公網。筆電離線時顯示待部署，醒來重查同一批准仍有效才取一次。Hosted CI 綠燈無法替代真 staging 結果。
 
-人工首輪沿已批准、指向該提交的私有 Release。先在 MacBook 將回執存成包含原 run ID／部署嘗試 ID 的檔名，指定已驗的 `deployment_repo`、`approved_tag` 和 `receipt_path`，維護者用 `gh release upload "$approved_tag" "$receipt_path" --repo "$deployment_repo"` 上傳。Mac mini 在空目錄用 `gh release download "$approved_tag" --repo "$deployment_repo" --pattern "$receipt_name"` 取同名回執，找不到同名檔、內文的嘗試號或原 run 不合，一律留待驗。兩端用 `shasum -a 256` 比對回執指紋，Mac mini 再核對原候選 manifest 的包指紋與來源 SHA。回退試跑要另外用同一包送第二次請求，刻意在產生回執前停止，再確認第一個回執無法填補第二次的結果。既有回執不以 `--clobber` 替換。 [GitHub CLI 上傳][gh-release-put] · [GitHub CLI 下載][gh-release-get]
+人工首輪沿已批准、指向該提交的私有 Release。先在 MacBook 將回執存成包含原 run ID／部署嘗試 ID 的檔名，指定已驗的 `deployment_repo`、`approved_tag` 和 `receipt_path`，維護者用 `gh release upload "$approved_tag" "$receipt_path" --repo "$deployment_repo"` 上傳。Mac mini 在空目錄用 `gh release download "$approved_tag" --repo "$deployment_repo" --pattern "$receipt_name"` 取同名回執，找不到同名檔、內文的嘗試號或原 run 不合，一律留待驗。兩端用 `shasum -a 256` 比對回執指紋，Mac mini 再核對原候選 manifest 的包指紋與來源 SHA。回退試跑要用同一包送第二次請求並在產生回執前停止，確認第二次仍待驗。另做內文負件，在本機用測試副本把第一次的 JSON 存成第二次預期檔名，交同一讀回程式驗證。即使檔名、包指紋、來源 SHA 和原 run 都符合，內文的 `deploymentAttemptId` 與第二次請求不符，仍須拒收。既有回執不以 `--clobber` 替換。 [GitHub CLI 上傳][gh-release-put] · [GitHub CLI 下載][gh-release-get]
 
 只有要親手看手機頁或下遠端 shell 時才上私網。可比較 Tailscale：Mac mini 到 staging VM，只授核准人 SSH／HTTPS，MFA、短期身分和存取規則鎖指定 VM，禁止連 CI VM 或 Mac 主機帳號。直接開公網 SSH／443 會多維護暴露面和憑證，本案沒有這個需要。個人方案和商用方案依當下授權判斷，費用模型先採用 GitHub 取件、因此不計 Tailscale。筆電睡眠或 FileVault 待解鎖時，私網也不能讓 guest 憑空上線。 [Tailscale SSH][tailscale] · [Tailscale 方案][tailscale-price]
 
@@ -267,24 +267,41 @@ limactl shell --preserve-env=false ops36-ci-base
 )
 ```
 
-在 guest 的管理身分先檢查，將官方 runner 依賴裝進基礎映像。Lima 自身的維護 SSH 通道只供專用帳號，VM guest 內應查無主機目錄掛載，並從實機證明無意外服務轉送。這個試跑用預設 user-mode VZ 網路，不加共享網卡。DNS 用公開的 1.1.1.1，所以不向 Mac 取得區網或 VPN 的解析。建機草稿對兩種代理來源都設了限制。`propagateProxyEnv=false` 擋 limactl 的程序環境。Lima 2.3.0 仍會讀 macOS 系統代理，因此另用 `env` 將它處理的 FTP／HTTP／HTTPS／NO_PROXY 大小寫鍵覆寫為空。這些鍵在 Lima 產生 guest 環境前會被移除。若 Mac 需依賴公司 proxy 或直接網路不通，保留 hosted，先不要啟動試跑。進入新 guest 後，在 `apt-get` 之前再核一次。 [Lima 2.3.0 合併與清空代理的原始碼][lima-proxy-source] · [Lima 預設設定][lima-template]
+在 guest 的管理身分先檢查，將官方 runner 依賴裝進基礎映像。Lima 自身的維護 SSH 通道只供專用帳號，VM guest 內應查無主機目錄掛載，並從實機證明無意外服務轉送。這個試跑用預設 user-mode VZ 網路，不加共享網卡。DNS 用公開的 1.1.1.1，所以不向 Mac 取得區網或 VPN 的解析。建機草稿對兩種代理來源都設了限制。`propagateProxyEnv=false` 擋 limactl 的程序環境。Lima 2.3.0 仍會讀 macOS 系統代理，因此另用 `env` 將它處理的 FTP／HTTP／HTTPS／NO_PROXY 大小寫鍵覆寫為空。這些鍵在 Lima 產生 guest 環境前會被移除。若 Mac 需依賴公司 proxy 或直接網路不通，保留 hosted，先不要啟動試跑。進入新 guest 後，在 `apt-get` 之前，用安裝時相同的 sudo 身分讀 APT 生效的設定，並確認登入環境及 `/etc/environment`。固定、分主機和自動偵測的代理都會暫停安裝。代理檢查只回報原因，不印設定值或設定原文。 [Lima 2.3.0 合併與清空代理的原始碼][lima-proxy-source] · [Lima 預設設定][lima-template] · [Ubuntu 的 APT 代理欄位][apt-proxy]
 
 ```bash
-# Linux Ubuntu guest，執行成功後再 exit 回 macOS
+# Linux Ubuntu guest 的 Bash，執行成功後再 exit 回 macOS
 (
-set -e
+set -e -o pipefail
 uname -m
 ps -p 1 -o comm=
 if findmnt -t virtiofs,9p,fuse.sshfs; then
   printf '%s\n' 'guest 有主機共享掛載，停止安裝。' >&2
   exit 1
 fi
-proxy_keys='(ftp|http|https|all|no)_proxy'
-[[ ! -e /etc/environment || -r /etc/environment ]]
-if env | cut -d= -f1 | grep -qiE "^$proxy_keys$" ||
-   grep -qiE "^[[:space:]]*$proxy_keys[[:space:]]*=" /etc/environment 2>/dev/null ||
-   apt-config dump | grep -qiE '^Acquire::(http|https|ftp)::Proxy([[:space:]]|::)'; then
-  printf '%s\n' 'guest 有代理設定，停止安裝。' >&2
+no_proxy_environment='BEGIN {
+  for (key in ENVIRON) {
+    if (tolower(key) ~ /^(ftp|http|https|all|no)_proxy$/) exit 1
+  }
+}'
+if ! awk "$no_proxy_environment" </dev/null ||
+   ! sudo awk "$no_proxy_environment" </dev/null 2>/dev/null; then
+  printf '%s\n' 'guest 或 sudo 環境有代理變數，或無法核對。停止安裝。' >&2
+  exit 1
+fi
+if [[ -e /etc/environment ]] && ! awk '
+  tolower($0) ~ /^[[:space:]]*(export[[:space:]]+)?(ftp|http|https|all|no)_proxy[[:space:]]*=/ { found = 1 }
+  END { if (found) exit 1 }
+' /etc/environment 2>/dev/null; then
+  printf '%s\n' 'guest 的環境設定有代理，或無法核對。停止安裝。' >&2
+  exit 1
+fi
+if ! sudo apt-config dump 2>/dev/null | awk '
+  NF { seen = 1 }
+  tolower($1) ~ /^acquire::(http|https|ftp)::proxy(-auto-detect|autodetect)?($|::)/ { found = 1 }
+  END { if (!seen || found) exit 1 }
+'; then
+  printf '%s\n' 'APT 生效設定有代理，或無法讀取。停止安裝。' >&2
   exit 1
 fi
 sudo apt-get update
@@ -308,7 +325,11 @@ sudo adduser --disabled-password --gecos '' ops36-runner
 )
 ```
 
-先在 clone 的 Linux 管理身分加出站限制。規則只套到這次可丟棄的 CI guest。允許 guest 內部服務、既有連線回覆、取 IPv4 租約、指定 DNS 及公網 HTTP／HTTPS。區網端口要先用本人控制的空白測試服務取得正向對照。若 Mac、LAN 或 staging 另有對 CI guest 可達的公開 IPv4，先補進 `blocked4` 並測拒絕，或改用沒有這些入口的測試網路。
+先驗 Lima 的 host loopback。**此步做在套用 guest 的 nftables 規則之前，runner 也還未註冊。** 在 Mac 本機的 `127.0.0.1:18091` 用本人控制的空白測試服務做正向對照，由 Mac 本機確認服務當下可達。再讀 CI clone 的 Lima 設定，確認關閉 host loopback，並用 `sudo nft list ruleset` 確定尚無會遮住此測試的 guest 出站規則。從 clone 用 `sudo -iu ops36-runner -- nc -z -w 2 192.168.5.2 18091` 測，預期連不上。同步確認 runner 身分仍能連 GitHub HTTPS。若正向對照未成立、其他規則已擋住測試，或回報無法判斷，記為待驗，不註冊 runner。
+
+再驗私人網段的出站規則。先填 `mac_lan_test_ip` 為本人控制、確實有測試服務監聽的 Mac LAN IPv4。使用 TCP 443，因為這是下方規則允許的連接埠。套規則前先從同一 guest、同一帳號跑 `sudo -iu ops36-runner -- nc -z -w 2 "$mac_lan_test_ip" 443`，要得到退出碼 0，保留所測 IP、連接埠及結果。沒有可從這條路徑連通的安全對照服務就先停，因為套用後連不上也無法證明規則生效。
+
+兩個對照成立後，在 clone 的管理身分套出站限制。規則只套到這次可丟棄的 CI guest。允許 guest 內部服務、既有連線回覆、取 IPv4 租約、指定 DNS 及公網 HTTP／HTTPS。若 Mac、LAN 或 staging 另有對 CI guest 可達的公開 IPv4，先補進 `blocked4` 並測拒絕，或改用沒有這些入口的測試網路。
 
 ```bash
 # Linux CI clone 管理身分
@@ -336,13 +357,14 @@ table inet ops36_ci {
 }
 NFT
 sudo nft list table inet ops36_ci
-sudo -iu ops36-runner
 )
 ```
 
-在 `ops36-runner` 身分下，在讀取任何註冊資料前核對 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`、`FTP_PROXY`、`NO_PROXY` 及小寫版都未設定。下個程式區塊會再次確認，發現設定只回報變數名稱並停止。guest 環境曾收到不應有的變數時，先從乾淨、核對過 proxy 設定的 base 重建 clone。
+套用後，從同一個 Linux 管理終端重做 `sudo -iu ops36-runner -- nc -z -w 2 "$mac_lan_test_ip" 443`。Mac 上的同一測試服務須仍在監聽，guest 這次應拒連。用 `sudo -iu ops36-runner -- curl -fsS -o /dev/null https://github.com/` 和套件站 HTTPS 驗允許的出站仍有效。記錄套用前後的退出碼。Lima 的 loopback 驗證採套規則前的獨立結果。
 
-接著用 `curl -fsS -o /dev/null https://github.com/` 和套件站 HTTPS 證明可出站。用 `nc -z -w 2 192.168.5.2 18091` 試 Mac loopback 的實驗埠，再用實際 Mac LAN IP 對同樣已驗能通的空白 LAN 埠做一次。預期都拒連。只用已從允許端核對正在監聽的測試埠，關掉服務不算通過。首輪不開 staging。兩 VM 要共存前，再由同一 runner 帳號驗 staging 管理埠也拒連，並重驗 GitHub 和套件站成功。任一負件能連上、正件連不上或結果不明，都停在未註冊狀態。新 clone 或重開機後規則需重新套用、讀回及重跑正負件。 [Lima user-mode 網路][lima-net] · [Ubuntu nftables 指令][nft]
+首輪不開 staging。兩 VM 要共存前，在 staging 的測試私網，用 TCP 443 的受控服務確認核准的 Mac mini 或管理端可到達，並從 runner 帳號證實同一端點遭拒。若要把拒絕歸因於 guest 防火牆，另外要有同一路徑在受控規則套用前可達的對照。若路徑在拓撲上原已隔離，只記整體隔離結果，防火牆單層的證據仍待驗。兩種試驗都只對本人控制的測試服務做，不對正式服務試連。任一應拒連的測試成功、正向對照不成立或結果不明，都停在未註冊狀態。新 clone 或重開機後先讀設定、重做規則前的對照，重套規則並重做規則後的正負件。 [Lima user-mode 網路][lima-net] · [Ubuntu nftables 指令][nft]
+
+上述正負件通過後，再以 `sudo -iu ops36-runner` 切到 runner 身分。下個程式區塊會在讀取任何註冊資料前，核對 proxy 相關變數都未設定。發現設定只回報變數名稱並停止。guest 環境曾收到不應有的變數時，先從乾淨、核對過 proxy 設定的 base 重建 clone。
 
 **本人要登入 GitHub。** 在批准的 repo 開 Settings → Actions → Runners → New self-hosted runner，選 Linux、ARM64。取官方 release 的下載網址和 SHA256，另從畫面取得一次性 registration token，只貼到遮蔽輸入。在 clone 裡用 `ops36-runner` 執行。此處的 repo 是試跑目標，若用隔離私庫，先替換 `repo_url`。腳本不讀 macOS 金鑰，也不使用舊 label。 [GitHub 新增 runner][gh-add] · [GitHub Runner releases][gh-releases]
 
@@ -475,6 +497,7 @@ sudo -iu ops36-runner
 [lima-auto]: https://lima-vm.io/docs/usage/autostart/
 [lima-net]: https://lima-vm.io/docs/config/network/user/
 [nft]: https://manpages.ubuntu.com/manpages/noble/en/man8/nft.8.html
+[apt-proxy]: https://manpages.ubuntu.com/manpages/noble/en/man1/apt-transport-http.1.html
 [lima-vz]: https://lima-vm.io/docs/config/vmtype/vz/
 [lima-arch]: https://lima-vm.io/docs/config/multi-arch/#rosetta
 [lima-proxy-source]: https://raw.githubusercontent.com/lima-vm/lima/v2.3.0/pkg/cidata/cidata.go
