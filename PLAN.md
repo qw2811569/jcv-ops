@@ -104,6 +104,11 @@ files: [imap-monitor/**, docs/ops17-monitor.md, scripts/check.py]
   tech: v2 已半安裝但未啟動；21:13兩monitor preflight=true/Count2、timer disabled。5523612 checks PASS，R8指出共同finish漏identities及續作漏user排他，已record8/8且未正式續作。本輪修兩項並實跑共同finish的隔離流程，46/46通過；新HEAD待外層checks/R9，再同點v2 activate→verify。
 - [ ] recipe proof、手機桌面預覽與 Herdr ready {#imap-monitor-proof}
 
+- [x] OPS-38 唯讀回查 11/19–11/21 STOP 與正式監看事件 {#imap-monitor-ops38-readback}
+  tech: Assistant 11/22 01:14 外層代跑。7 場完整版 STOP，6 場有對應事件；週六場未追加，週五 G-DATA-05 顯示未記錄。正式 sender 關閉，broker socket 缺失。
+- [x] OPS-38 交 P4 修法、建議通知管道並封存離線草稿 {#imap-monitor-ops38-candidate}
+  tech: 報告對回 7 場 STOP 與事件，提供週六場次追加及 G-DATA-05 修法。建議 P3 既有 Telegram。正式缺轉送入口，六步及回復是候選草稿，啟用票須重審，不可直接執行。正式收訊未驗。
+
 ## OPS-23 decisions
 - OPS-34 JC-96 準備部署。U1 在 `imap-carry/` 新增 JC-96 pin 與控制清單，沿用封存的 OPS-28 transport、正式 helper 和政策。拿 JC-93 與 JC-96 tar 離線重算 27 條原例外、0 條新增，用實際 helper 驗兩包及例外改 bytes 的負件。U2 用固定命令交付 inspect 到 rollback-check，從新 backup 收據綁定 restore point，沿用正式閒置、鎖及寫入時段護欄。U3 沿用 OPS-32 journal 場次讀回，釘住週一 11/23 的自然完整版，核發布與既定市場／財報證據，帳本沿原讀回。持久交接依 `docs/deploy/ops34-jc96.md`，Assistant 合併並更新主線後代跑。正式部署、發布及回退實跑需要各自的正式收據。
 - OPS-34 R1 接受 1 blocker、3 major。正式端擋 JP-58 保留窗，備份回應先落原件再封交接並可重續，1589 可讀發布前序的下市證據，2883 接受已公布的 2026Q3。

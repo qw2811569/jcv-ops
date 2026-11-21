@@ -1,0 +1,339 @@
+"""OPS-38 local control tests. Do not run the compiled remote wrapper."""
+from datetime import datetime
+from contextlib import redirect_stdout
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+HERE = Path(__file__).resolve().parent
+OPERATE = {'__file__': str(HERE / 'operate.py'), '__name__': 'ops38_test_operate'}
+exec(compile((HERE / 'operate.py').read_bytes(), 'operate.py', 'exec'), OPERATE)
+FILES = OPERATE['source_bytes']()
+INSPECT = {'__name__': 'ops38_test_inspect'}
+exec(compile(FILES['inspect.py'] + b'\n' + FILES['stop-history.py'], 'inspect.py', 'exec'), INSPECT)
+CONTROL = {'__name__': 'ops38_test_control', 'INSPECT': INSPECT}
+exec(compile(FILES['control.py'] + b'\n' + FILES['sender/native.py'], 'native.py', 'exec'), CONTROL)
+
+
+def timer_getall(last=0, calendar=0, monotonic=0):
+    props = {name: {'type': 't', 'data': value} for name, value in
+             (('LastTriggerUSec', last), ('NextElapseUSecRealtime', calendar),
+              ('NextElapseUSecMonotonic', monotonic))}
+    return [0, json.dumps({'type': 'a{sv}', 'data': [props]})]
+
+
+class SenderControl(unittest.TestCase):
+    def test_seal_validates_every_action_without_ssh(self):
+        pin = OPERATE['sha'](OPERATE['MANIFEST'].read_bytes())
+        files = OPERATE['pinned'](pin)
+        for action in OPERATE['ACTIONS']:
+            with self.subTest(action=action):
+                wrapper = OPERATE['native_wrapper'](files, action, pin)
+                compile(wrapper, 'ssh-wrapper', 'exec')
+                self.assertIn(f"controller['sender_main']({action!r})", wrapper)
+                self.assertLess(len(wrapper.encode()), 120_000)
+        with tempfile.TemporaryDirectory() as root:
+            manifest = Path(root) / 'drifted.manifest'
+            manifest.write_bytes(OPERATE['MANIFEST'].read_bytes() + b' ')
+            with patch.dict(OPERATE, MANIFEST=manifest):
+                with self.assertRaisesRegex(ValueError, 'control_manifest_or_sources_drift'):
+                    OPERATE['pinned'](pin)
+
+    def test_cutoff_does_not_rewrite_ids_text_or_already_closed_results(self):
+        state = {'schema': 'imap.monitor/v1', 'outbox': [
+            {'state': 'disabled', 'id': 'old', 'text': 'old text', 'attempts': 4},
+            {'state': 'dispatching', 'id': 'uncertain', 'text': 'in flight'},
+            {'state': 'sent', 'id': 'done', 'text': 'confirmed'},
+        ], 'namespace': 'unchanged'}
+        self.assertEqual(CONTROL['preserve_queue'](state), 2)
+        self.assertEqual(CONTROL['preserve_queue'](state), 0)
+        self.assertEqual(state['unconfirmed'], 2)
+        self.assertEqual(state['namespace'], 'unchanged')
+        self.assertEqual(state['outbox'], [
+            {'state': 'unconfirmed', 'id': 'old', 'text': 'old text', 'attempts': 4,
+             'ops38DeliveryDisposition': 'preactivation_not_replayed'},
+            {'state': 'unconfirmed', 'id': 'uncertain', 'text': 'in flight',
+             'ops38DeliveryDisposition': 'preactivation_delivery_unconfirmed'},
+            {'state': 'sent', 'id': 'done', 'text': 'confirmed'},
+        ])
+
+    def test_no_stage_or_activate_when_broker_check_fails(self):
+        def offline(_):
+            raise RuntimeError('approved_broker_socket_unavailable')
+
+        snapshot = {'units': {name: {'LoadState': 'not-found'} for name in INSPECT['PRODUCER_UNITS']}}
+        with patch.dict(CONTROL, current_snapshot=lambda: snapshot, scope=lambda _: None,
+                        assert_timers=lambda _: None, broker_check=offline,
+                        save=lambda *args: self.fail('no writes without broker')):
+            for action in ['inspect', 'backup', 'stage', 'activate']:
+                with self.subTest(action=action):
+                    with self.assertRaisesRegex(RuntimeError, 'approved_broker_socket_unavailable'):
+                        with patch.dict(INSPECT, units=lambda names: {name: {'ActiveState': 'inactive'}
+                                                                    for name in names}):
+                            CONTROL['apply'](action, datetime.fromisoformat('2026-11-22T01:14:00+08:00'), [])
+
+    def test_live_scope_cannot_accept_extra_bind_or_missing_reader(self):
+        fields = {'liveFlagsPresent': True, 'ExecStartPreCount': 0, 'TemporaryFileSystem': '/run:ro',
+                  'RestrictAddressFamilies': 'AF_UNIX'}
+        main, heartbeat = CONTROL['MONITORS']
+        units = {
+            main: {**fields, 'DropInPaths': str(CONTROL['dropin'](main)),
+                   'BindReadOnlyPaths': '/run/jcv-imap-reader:/run/jcv-imap-reader:rbind /run/jcv-imap-alert'},
+            heartbeat: {**fields, 'DropInPaths': str(CONTROL['dropin'](heartbeat)),
+                        'BindReadOnlyPaths': '-/run/jcv-imap-alert:/run/jcv-imap-alert:rbind'},
+        }
+        with patch.dict(CONTROL, scope=lambda *_args, **_kwargs: None):
+            CONTROL['effective_candidate']({'units': units})
+            for binds in ['/run/jcv-imap-alert', '/run/jcv-imap-reader /run/jcv-imap-alert /run/anything-else']:
+                units[main]['BindReadOnlyPaths'] = binds
+                with self.assertRaisesRegex(RuntimeError, 'sender_effective_scope'):
+                    CONTROL['effective_candidate']({'units': units})
+
+    def test_history_windows_cover_weekend_and_evening_publishers(self):
+        for when in ('2026-11-22T01:14:00+08:00', '2026-11-23T18:44:00+08:00'):
+            INSPECT['history_window'](datetime.fromisoformat(when))
+        for when in ('2026-11-22T10:05:00+08:00', '2026-11-23T18:24:00+08:00',
+                     '2026-11-22T01:26:45+08:00', '2026-11-23T15:44:00+08:00'):
+            with self.subTest(when=when), self.assertRaises(INSPECT['HistoryWait']):
+                INSPECT['history_window'](datetime.fromisoformat(when))
+        started = datetime.fromisoformat('2026-11-23T15:21:00+08:00')
+        actual = datetime.fromisoformat('2026-11-23T15:16:00+08:00')
+        INSPECT['history_window'](started)
+        rows = {name: {'LoadState': 'not-found'} for name in INSPECT['PRODUCER_UNITS']}
+        rows['jcv-imap.timer'] = {'LoadState': 'loaded'}
+        with patch.dict(INSPECT, command=lambda argv: timer_getall(last=int(actual.timestamp()) * 1_000_000)):
+            effective = INSPECT['history_actual_triggers']({'units': rows})
+        self.assertEqual(effective, [actual])
+        with self.assertRaises(INSPECT['HistoryWait']):
+            INSPECT['history_window'](started, actual_triggers=effective)
+        started = datetime.fromisoformat('2026-11-22T01:14:00+08:00')
+        rows['jcv-imap.timer'] = {'LoadState': 'not-found'}
+        rows['jcv-imap-ledger-export.timer'] = {'LoadState': 'loaded'}
+
+        def timers(argv):
+            self.assertTrue(argv[5].endswith('jcv_2dimap_2dledger_2dexport_2etimer'))
+            self.assertEqual(argv[6:], ['org.freedesktop.DBus.Properties', 'GetAll', 's',
+                                        'org.freedesktop.systemd1.Timer'])
+            return timer_getall(monotonic=720_000_000)
+
+        counters = SimpleNamespace(monotonic_ns=lambda: 600_000_000_000,
+                                   clock_gettime_ns=lambda clock: 600_000_000_000, CLOCK_BOOTTIME=7)
+        sample = SimpleNamespace(now=lambda tz: started.astimezone(tz))
+        with patch.dict(INSPECT, command=timers, time=counters, datetime=sample):
+            effective = INSPECT['history_actual_triggers']({'units': rows})
+        self.assertEqual(effective[0].timestamp() - started.timestamp(), 120)
+        with self.assertRaises(INSPECT['HistoryWait']):
+            INSPECT['history_window'](started, actual_triggers=effective)
+
+    def test_history_checks_fresh_service_state_after_timer_snapshot(self):
+        started = datetime.fromisoformat('2026-11-22T01:14:00+08:00')
+        rows = {name: {'LoadState': 'not-found', 'ActiveState': 'inactive'} for name in INSPECT['PRODUCER_UNITS']}
+        rows['jcv-imap-ledger-export.timer']['LoadState'] = 'loaded'
+        calls = []
+
+        def timer(argv):
+            self.assertIn('GetAll', argv)
+            calls.append('timer')
+            return timer_getall()
+
+        def services(names):
+            calls.append('services')
+            return {name: {'ActiveState': 'activating' if name == 'jcv-imap-ledger-export.service' else 'inactive'}
+                    for name in names}
+
+        with patch.dict(INSPECT, command=timer, units=services):
+            with self.assertRaisesRegex(INSPECT['HistoryWait'], 'producer_busy'):
+                INSPECT['history_guard'](started, {'units': rows})
+        self.assertEqual(calls, ['timer', 'services'])
+
+    def test_preflight_and_partial_rollback_use_the_actual_injected_unit_bytes(self):
+        wrapper = OPERATE['native_wrapper'](FILES, 'activate', 'test-seal')
+        namespace = {}
+        exec(wrapper.rsplit("controller['sender_main']", 1)[0], namespace)
+        ctl, inspected = namespace['controller'], namespace['INSPECT']
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            point = root / 'point'
+            point.mkdir()
+            for name, asset in namespace['ASSETS'].items():
+                (root / name).write_text(asset)
+                (root / name).chmod(0o644)
+            clock = datetime.fromisoformat('2026-11-22T01:14:00+08:00')
+            producers = {name: {'LoadState': 'not-found', 'ActiveState': 'inactive'}
+                         for name in inspected['PRODUCER_UNITS']}
+            calls = []
+            active_timers = set(ctl['TIMERS'])
+            failure = None
+
+            def systemctl(*args):
+                calls.append(args)
+                if args[:2] == ('systemctl', 'stop'):
+                    active_timers.difference_update(args[2:])
+                elif args[:2] == ('systemctl', 'start'):
+                    active_timers.update(args[2:])
+                elif args == ('systemctl', 'daemon-reload') and failure == 'reload':
+                    raise ctl['WindowWait']('operation_deadline')
+
+            def monitor_status(name):
+                heartbeat = 'heartbeat' in name
+                service = {
+                    'FragmentPath': str(root / name), 'DropInPaths': '',
+                    'liveFlagsPresent': False, 'WorkingDirectory': str(ctl['ROOT'] / 'current'),
+                    'ProtectSystem': 'strict', 'ProtectHome': 'yes', 'NoNewPrivileges': 'yes',
+                    'TemporaryFileSystem': '/run:ro', 'senderPathPreflight': True, 'namespacePreflight': True,
+                    'BindReadOnlyPaths': '' if heartbeat else '/run/jcv-imap-reader',
+                    'User': 'jcv-imap-monitor', 'Group': 'jcv-imap-monitor',
+                    'ReadWritePaths': str(ctl['HEARTBEAT'] if heartbeat else ctl['STATE']),
+                    'InaccessiblePaths': '/var/lib/jcv-imap /srv/jcv-imap/site',
+                    'UnitFileState': 'enabled', 'ActiveState': 'active' if name in active_timers else 'inactive',
+                    'NextElapseUSecRealtime': 'fixture next trigger' if name in active_timers else 'n/a',
+                }
+                if name == 'jcv-imap-reader.service':
+                    service.update(User='root', Group='jcv-imap-readers', ReadWritePaths='/run/jcv-imap-reader')
+                path = ctl['dropin'](name)
+                if path.exists():
+                    service.update(DropInPaths=str(path), liveFlagsPresent=True, ExecStartPreCount=0,
+                                   RestrictAddressFamilies='AF_UNIX',
+                                   BindReadOnlyPaths=(service['BindReadOnlyPaths'] + ' /run/jcv-imap-alert').strip())
+                return service
+
+            def snapshot():
+                if failure == 'readback' and ('systemctl', 'daemon-reload') in calls:
+                    raise ctl['WindowWait']('operation_deadline')
+                return {'units': {**producers, **{unit: monitor_status(unit) for unit in ctl['UNITS']}}}
+
+            def directory(path, *_args, create=False):
+                if create:
+                    path.mkdir()
+
+            def write_config(path, raw, mode):
+                path.write_bytes(raw)
+                path.chmod(mode)
+
+            lstat = Path.lstat
+
+            def modeled_root_owner(path):
+                actual = lstat(path)
+                return SimpleNamespace(st_mode=actual.st_mode, st_uid=0)
+
+            intent = {'controlSha256': 'test-seal'}
+            staged = {'controlSha256': 'test-seal',
+                      'dropinSha256': {name: inspected['sha'](raw) for name, raw in ctl['CANDIDATE'].items()}}
+            receipts = []
+
+            def lock_outboxes():
+                receipts.append('outbox-locks')
+                return []
+
+            for name, raw in ctl['CANDIDATE'].items():
+                write_config(point / (name + '.conf'), raw, 0o600)
+            with patch.dict(ctl, SYSTEM=root, POINT=point, current_snapshot=snapshot,
+                            broker_check=lambda _: None, verify_baseline=lambda _: None,
+                            wait_monitor_idle=lambda: None, lock_outboxes=lock_outboxes,
+                            preactivation_queues=lambda: (None, {}), real_directory=directory, atomic=write_config,
+                            run=systemctl, save=lambda _, name, _data: receipts.append(name),
+                            load=lambda _, name: staged if name == 'staged.json' else intent), \
+                    patch.object(Path, 'lstat', modeled_root_owner), \
+                    patch.dict(inspected, units=lambda names: {
+                        name: monitor_status(name) if name in ctl['UNITS'] else producers[name] for name in names}):
+                intent['createdDropinDirs'] = [str(ctl['dropin'](name).parent) for name in ctl['MONITORS']]
+                self.assertEqual(ctl['apply']('inspect', clock, [])[0], 'SENDER_PREFLIGHT_READ_ONLY')
+
+                def held_by_poll():
+                    raise BlockingIOError('outbox_busy')
+
+                with patch.dict(ctl, lock_outboxes=held_by_poll):
+                    with self.assertRaisesRegex(BlockingIOError, 'outbox_busy'):
+                        ctl['apply']('activate', clock, [])
+                self.assertEqual(calls, [])
+                self.assertEqual(receipts, [])
+                self.assertEqual(ctl['apply']('activate', clock, [])[0], 'SENDER_ENABLED_AWAIT_NATURAL_POLL')
+                self.assertEqual(receipts, ['outbox-locks', 'activation-intent.json', 'activated.json'])
+                self.assertEqual(calls, [('systemctl', 'daemon-reload')])
+                self.assertEqual(active_timers, set(ctl['TIMERS']))
+
+                def busy():
+                    raise ctl['WindowWait']('monitor_poll_in_progress')
+
+                calls.clear()
+                with patch.dict(ctl, wait_monitor_idle=busy):
+                    ctl['restore_disabled'](snapshot())
+                    self.assertEqual(calls, [('systemctl', 'daemon-reload')])
+                    self.assertEqual(active_timers, set(ctl['TIMERS']))
+
+                    for phase in ['reload', 'readback']:
+                        with self.subTest(phase=phase):
+                            calls.clear()
+                            partial = ctl['dropin'](ctl['MONITORS'][0])
+                            partial.parent.mkdir()
+                            write_config(partial, ctl['CANDIDATE'][ctl['MONITORS'][0]], 0o644)
+                            failure = phase
+                            with self.assertRaisesRegex(ctl['WindowWait'], 'operation_deadline'):
+                                ctl['restore_disabled'](snapshot())
+                            self.assertFalse(partial.parent.exists())
+                            self.assertEqual(active_timers, set(ctl['TIMERS']))
+                            self.assertEqual(calls, [('systemctl', 'daemon-reload')])
+
+    def test_cutover_failure_holds_outbox_fds_until_after_recovery(self):
+        with tempfile.TemporaryFile() as lock:
+            fd = os.dup(lock.fileno())
+            calls = []
+
+            def break_after_cutover(_action, _began, fds):
+                fds.append(fd)
+                CONTROL.update(MUTATION_STARTED=True, CUTOVER_STARTED=True)
+                calls.append('cutover-attempted')
+                raise CONTROL['WindowWait']('operation_deadline')
+
+            def restore(_snapshot):
+                os.fstat(fd)
+                calls.append('recovery-attempted')
+
+            output = io.StringIO()
+            with patch.dict(CONTROL, operational_guard=lambda _: ('', []), apply=break_after_cutover,
+                            current_snapshot=dict, restore_disabled=restore), \
+                    patch.dict(INSPECT, history_window=lambda _: None), redirect_stdout(output):
+                with self.assertRaises(SystemExit) as raised:
+                    CONTROL['sender_main']('activate')
+            with self.assertRaises(OSError):
+                os.fstat(fd)
+            self.assertEqual(raised.exception.code, 2)
+            self.assertEqual(calls, ['cutover-attempted', 'recovery-attempted'])
+            self.assertEqual(json.loads(output.getvalue()), {'status': 'STOP', 'reason': 'operation_deadline',
+                                                            'mutationStarted': True,
+                                                            'recovery': 'disabled_monitor_restored'})
+
+    def test_rollback_check_distinguishes_incomplete_or_drifted_raw_backup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            point = Path(directory)
+            with patch.dict(CONTROL, POINT=point, SYSTEM=point):
+                self.assertEqual(CONTROL['queue_backup_status'](), 'interrupted_before_outbox_replacement')
+                marker = point / 'queues-backed-up.json'
+                marker.touch()
+                names = {root.name for root in CONTROL['OUTBOXES']}
+                expected = {name: {'sha256': 'original', 'size': 42} for name in names}
+                with patch.dict(CONTROL, load=lambda *_: expected,
+                                read_outbox_file=lambda *_args, **_kwargs: (b'', {'sha256': 'different', 'size': 42})):
+                    with self.assertRaisesRegex(RuntimeError, 'outbox_backup_drift'):
+                        CONTROL['queue_backup_status']()
+                with patch.dict(CONTROL, load=lambda *_: expected,
+                                read_outbox_file=lambda *_args, **_kwargs: (b'', {'sha256': 'original', 'size': 42})):
+                    self.assertEqual(CONTROL['queue_backup_status'](), 'complete_verified')
+                raw = b'{ "schema" : "imap.monitor/v1" }\n'
+                outbox = point / 'outbox.json'
+                outbox.write_bytes(raw)
+                outbox.chmod(0o600)
+                with patch.dict(CONTROL, OPERATION_DEADLINE=None):
+                    actual, meta = CONTROL['read_outbox_file'](outbox, uid=os.getuid(), gid=os.getgid())
+                self.assertEqual(actual, raw)
+                self.assertEqual(meta['sha256'], INSPECT['sha'](raw))
+                self.assertEqual(meta['mode'], '0600')
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)
