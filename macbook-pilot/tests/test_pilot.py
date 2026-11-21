@@ -8,7 +8,7 @@ import sys
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import mock_open, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import probe
@@ -113,7 +113,7 @@ class WorkflowReceipt(unittest.TestCase):
         self.responses["actions/runs/2"]["conclusion"] = "cancelled"
         self.mac_job().update({"runner_name": None, "runner_id": None, "labels": [],
                                "conclusion": "cancelled"})
-        result = self.result()
+        result = receipt.compare(self.get, SHA, TREE, TAG, 1, 2, NAME)
         self.assertFalse(result["verified"])
         self.assertEqual(result["mac"]["jobConclusion"], "cancelled")
         self.assertIsNone(result["mac"]["jobSeconds"])
@@ -168,6 +168,47 @@ class WorkflowReceipt(unittest.TestCase):
             self.mac_job()["labels"] = [receipt.LABEL_PREFIX.rstrip("-")]
             with self.assertRaises(receipt.ReceiptError):
                 control.pre_register(state)
+
+    def test_pilot_receipt_entry_point_requires_the_registered_id(self):
+        state = {"sha": SHA, "tree": TREE, "tag": TAG}
+        mac = {"requestId": REQUEST_ID, "runnerName": NAME, "runnerLabel": LABEL, "runId": 2}
+        local = {
+            "before.json": state,
+            "hosted.json": {"requestId": REQUEST_ID, "runId": 1},
+            "mac.json": mac,
+            "runner.json": {**mac, "runnerId": 45},
+        }
+        with (patch.object(sys, "argv", ["control.py", "receipt"]),
+              patch.object(control.platform, "system", return_value="Darwin"),
+              patch.object(control.platform, "machine", return_value="arm64"),
+              patch.object(control, "check_tag"),
+              patch.object(control, "api_get", self.get),
+              patch.object(control, "load", side_effect=local.__getitem__),
+              contextlib.redirect_stdout(StringIO()) as stdout,
+              contextlib.redirect_stderr(StringIO())):
+            self.assertEqual(control.main(), 0)
+            self.assertTrue(json.loads(stdout.getvalue())["verified"])
+            self.mac_job()["runner_id"] = 50
+            self.assertEqual(control.main(), 1)
+        with self.assertRaises(receipt.ReceiptError):
+            receipt.compare(self.get, SHA, TREE, TAG, 1, 2, NAME)
+
+    def test_confirm_runner_reads_back_offline_registration_before_recording(self):
+        mac = {"requestId": REQUEST_ID, "runnerName": NAME, "runnerLabel": LABEL, "runId": 2}
+        runner = {"id": 45, "name": NAME, "labels": [{"name": LABEL}], "status": "offline", "busy": False}
+        state = {"sha": SHA, "tree": TREE, "tag": TAG, "before": {}}
+        with (patch.object(control, "queued_mac", return_value=mac) as queue,
+              patch.object(control, "api_get", return_value=runner) as get,
+              patch.object(control, "save_record") as save,
+              contextlib.redirect_stdout(StringIO())):
+            control.confirm_runner(state, "45")
+            queue.assert_called_once_with(state, exclude_runner_id=45)
+            get.assert_called_once_with("actions/runners/45")
+            save.assert_called_once_with("runner.json", {"runnerId": 45, "runnerName": NAME,
+                                                        "runId": 2, "requestId": REQUEST_ID})
+            runner["id"] = 50
+            with self.assertRaises(receipt.ReceiptError):
+                control.confirm_runner(state, "45")
 
 
 class LiveCIRouting(unittest.TestCase):
@@ -245,6 +286,14 @@ class DispatchState(unittest.TestCase):
 
 
 class NetworkProbe(unittest.TestCase):
+    def test_guest_reads_id_from_registration_for_the_expected_name(self):
+        content = json.dumps({"agentId": 45, "agentName": NAME})
+        with patch("builtins.open", mock_open(read_data=content)) as opened:
+            self.assertEqual(probe.registration_id(NAME), 45)
+            opened.assert_called_with(".runner", encoding="utf-8-sig")
+            with self.assertRaises(ValueError):
+                probe.registration_id("other")
+
     def test_apt_blocks_default_host_specific_and_both_auto_config_spellings(self):
         permitted = ['Acquire::http::Proxy "";', 'Acquire::https::Proxy::github.com "DIRECT";']
         probe.check_apt(permitted)

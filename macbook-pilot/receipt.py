@@ -106,8 +106,8 @@ def read_lane(get, lane, run_id, sha, tree, tag, runner_name=None, runner_id=Non
     need((not assigned and not labels) or [label.lower() for label in labels] == expected_labels,
          f"{lane} job 標籤不符")
     if lane == "mac" and assigned:
-        need(job["runner_name"] == runner_name and job["runner_id"] > 0
-             and (runner_id is None or job["runner_id"] == runner_id),
+        need(runner_id is not None, "缺少 GitHub 登記 ID 收據，無法確認 Mac 接單身分")
+        need(job["runner_name"] == runner_name and job["runner_id"] == runner_id,
              "Mac job 接單的 runner 與本輪登記不符")
     result.update({
         "jobId": job["id"],

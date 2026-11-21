@@ -204,7 +204,7 @@ def matching_mac_jobs(state, record, run_id):
     return jobs
 
 
-def pre_register(state):
+def queued_mac(state, exclude_runner_id=None):
     record = load("mac.json")
     run_id = record["runId"]
     run = get_run(api_get, "mac", run_id, state["sha"], state["tag"], record["requestId"])
@@ -213,8 +213,39 @@ def pre_register(state):
     jobs = matching_mac_jobs(state, record, run_id)
     need(len(jobs) == 1 and jobs[0]["status"] == "queued" and not jobs[0].get("runner_name"),
          "本輪指定 job 尚未進入待領狀態，稍後再查")
-    need(snapshot() == state["before"], "現役 CI 設定或 runner 清單已變動")
+    need(snapshot(exclude_id=exclude_runner_id) == state["before"], "現役 CI 設定或 runner 清單已變動")
+    return record
+
+
+def pre_register(state):
+    record = queued_mac(state)
+    run_id = record["runId"]
     print(f"可登記 {record['runnerName']}，待領 run ID {run_id}，標籤 {record['runnerLabel']}。")
+
+
+def confirm_runner(state, value):
+    need(re.fullmatch(r"[1-9][0-9]*", value), "請輸入 guest 顯示的 GitHub runner ID")
+    runner_id = int(value)
+    mac = queued_mac(state, exclude_runner_id=runner_id)
+    runner = api_get(f"actions/runners/{runner_id}")
+    need(runner["id"] == runner_id and runner["name"] == mac["runnerName"]
+         and labels(runner) == [mac["runnerLabel"]] and runner["status"] == "offline"
+         and runner["busy"] is False, "GitHub 登記 ID、名稱、標籤或狀態不符")
+    registration = {"runnerId": runner_id, "runnerName": mac["runnerName"],
+                    "runId": mac["runId"], "requestId": mac["requestId"]}
+    try:
+        save_record("runner.json", registration)
+    except FileExistsError:
+        need(load("runner.json") == registration, "已有不同的登記收據，先保留原檔")
+    print(f"已核對登記 ID {runner_id}，可啟動 {mac['runnerName']} 接單。")
+
+
+def recorded_runner_id(mac):
+    runner = load("runner.json")
+    keys = ("runnerName", "runId", "requestId")
+    need(all(runner[key] == mac[key] for key in keys) and type(runner["runnerId"]) is int
+         and runner["runnerId"] > 0, "runner 登記收據與本輪派工不符")
+    return runner["runnerId"]
 
 
 def recover(state, lane, run_id):
@@ -234,12 +265,16 @@ def closeread(state, name):
         need(not name or name == expected_name, "請使用本輪派工所記的 clone 名稱")
         name = expected_name
     label = runner_label(name) if name else None
+    runner_id = recorded_runner_id(load("mac.json")) if (STATE / "runner.json").exists() else None
     close_runs = pending_runs()
     need(not close_runs, f"仍有未完試跑 run {sorted(close_runs)}，先確認本輪取消已生效")
-    active = [item for item in runners() if item["name"] == name or pilot_runner(item)]
+    active = [item for item in runners() if item["name"] == name or item["id"] == runner_id
+              or pilot_runner(item)]
     need(len(active) <= 1, "發現多台試跑 runner，請保留 ID 查清")
     for item in active:
-        need(item["name"] == name and labels(item) == [label], "發現另一台試跑 runner，請保留 ID 查清")
+        need(item["name"] == name and labels(item) == [label]
+             and (runner_id is None or item["id"] == runner_id),
+             "試跑 runner 與本輪登記不符，請保留 ID 查清")
         print(f"尚有登記 ID {item['id']}，狀態 {item['status']}。請記下 ID 並等 GitHub 自動清理。")
         need(item["status"] == "offline" and not item["busy"], "runner 還能接單或仍有工作")
     exclude_id = active[0]["id"] if len(active) == 1 else None
@@ -254,8 +289,8 @@ def closeread(state, name):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("step", choices=("prepare", "hosted", "baseline", "pre-register", "mac", "recover",
-                                         "receipt", "close"))
+    parser.add_argument("step", choices=("prepare", "hosted", "baseline", "pre-register", "confirm-runner",
+                                         "mac", "recover", "receipt", "close"))
     parser.add_argument("value", nargs="?")
     parser.add_argument("run_id", nargs="?", type=int)
     args = parser.parse_args()
@@ -274,6 +309,9 @@ def main():
         elif args.step == "pre-register":
             check_tag(state)
             pre_register(state)
+        elif args.step == "confirm-runner":
+            check_tag(state)
+            confirm_runner(state, args.value or "")
         elif args.step == "mac":
             valid_baseline(state)
             mac_dispatch(state, args.value or "")
@@ -283,8 +321,12 @@ def main():
             check_tag(state)
             mac = load("mac.json")
             hosted = load("hosted.json")
+            try:
+                runner_id = recorded_runner_id(mac)
+            except FileNotFoundError:
+                runner_id = None
             data = compare(api_get, state["sha"], state["tree"], state["tag"],
-                           hosted["runId"], mac["runId"], mac["runnerName"],
+                           hosted["runId"], mac["runId"], mac["runnerName"], runner_id,
                            hosted_request=hosted["requestId"], mac_request=mac["requestId"])
             print(json.dumps(data, indent=2, ensure_ascii=False))
             return 0 if data["verified"] else 1

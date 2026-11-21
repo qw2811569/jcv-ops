@@ -23,6 +23,33 @@ base_dir=$state/lima/$base
 tool=$state/tool/bin/limactl
 guest_entry=/opt/ops39/guest.sh
 
+lock_lifecycle() {
+  if [[ "${OPS39_VM_LOCK:-}" != "$state" ]]; then
+    mkdir -p "$state"
+    exec python3 -IB -c '
+import fcntl
+import os
+import sys
+root, *command = sys.argv[1:]
+with open(root + "/vm-operation.lock", "a") as lock:
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit("另一個試跑 VM 操作還在進行，先等它結束")
+    if lock.fileno() != 9:
+        os.dup2(lock.fileno(), 9, inheritable=True)
+    else:
+        os.set_inheritable(9, True)
+    os.environ["OPS39_VM_LOCK"] = root
+    os.execv("/bin/bash", ["/bin/bash", *command])
+' "$state" "$here/vm.sh" "$@"
+  fi
+}
+
+case "$step" in
+  base|clone|stop|stop-base|delete) lock_lifecycle "$@" ;;
+esac
+
 size_vm() {
   local bytes gib available
   bytes=$(sysctl -n hw.memsize)
@@ -45,7 +72,7 @@ lima() {
   [[ ! -e "$state/lima/_config/default.yaml" && ! -e "$state/lima/_config/override.yaml" ]] ||
     die '發現 Lima 全域覆寫'
   /usr/bin/env -i HOME="$HOME" USER="$account" LOGNAME="$account" LIMA_HOME="$state/lima" \
-    PATH="$state/tool/bin:/usr/bin:/bin:/usr/sbin:/sbin" "$tool" "$@"
+    PATH="$state/tool/bin:/usr/bin:/bin:/usr/sbin:/sbin" "$tool" "$@" 9>&-
 }
 
 guest() {
@@ -71,8 +98,33 @@ vm_stopped() {
   [[ "$status" == Stopped || "$status" == Uninitialized ]]
 }
 
+no_lima_process() {
+  local result
+  if /usr/bin/pgrep -u "$(id -u)" -f "^$tool([[:space:]]|$)" >/dev/null; then
+    return 1
+  else
+    result=$?
+    [[ "$result" == 1 ]]
+  fi
+}
+
+preserve_partial_vm() {
+  local name=$1 dir destination
+  dir=$state/lima/$name
+  [[ -d "$dir" && ! -L "$dir" && ! -e "$dir/lima.yaml" && ! -L "$dir/lima.yaml" ]] || return 1
+  [[ ! -e "$state/$name-start-requested" ]] || die '這台 VM 曾要求啟動，保留缺少設定的目錄'
+  no_lima_process || die '仍有試跑 Lima 程序，等它結束再收尾'
+  if compgen -G "$dir/*.pid" >/dev/null || compgen -G "$dir/*.sock" >/dev/null; then
+    die '目錄有 Lima 程序或通訊紀錄，先保留現場'
+  fi
+  destination=$(mktemp -d "$state/partial-$name.XXXXXX") || die '無法建立保留目錄'
+  mv "$dir" "$destination/" || die '無法保留半建 VM'
+  printf '本輪 VM 尚未啟動，半建目錄已保留在 %s。\n' "$destination"
+}
+
 stop_vm() {
   local name=$1 status
+  if preserve_partial_vm "$name"; then return; fi
   status=$(vm_status "$name") || die '無法確認本輪 VM 狀態'
   case "$status" in
     Running) lima stop "$name" || lima stop --force "$name" ;;
@@ -86,6 +138,7 @@ stop_vm() {
 
 delete_vm() {
   local name=$1 status
+  if preserve_partial_vm "$name"; then return; fi
   status=$(vm_status "$name") || die '無法確認本輪 VM 狀態'
   case "$status" in
     Stopped) lima delete "$name" ;;
@@ -130,6 +183,15 @@ host_endpoints() {
   python3 -B "$here/probe.py" check "$1" 443 "$2"
 }
 
+runner_vm() {
+  read_clone
+  [[ "$1" == "$vm" ]] || die '請輸入 GitHub 讀回核對的本輪 clone 名稱'
+  [[ "$(cat "$state/verified-lan")" == "$(primary_ip)" ]] ||
+    die 'Mac 網路已改變，停止並用新 clone 重做隔離檢查'
+  check_config "$vm"
+  root_guest verify
+}
+
 case "$step" in
   hardware)
     sw_vers
@@ -157,6 +219,7 @@ case "$step" in
     { printf 'cpus: %s\nmemory: %sGiB\n' "$cpus" "$memory"; cat "$here/lima.yml"; } > "$state/base.yml"
     lima validate "$state/base.yml"
     lima create --tty=false --name="$base" "$state/base.yml"
+    touch "$state/$base-start-requested"
     lima start --tty=false "$base"
     guest "$base" sudo -n install -d -m 755 /opt/ops39 </dev/null
     for file in guest.sh probe.py; do
@@ -177,6 +240,7 @@ case "$step" in
     vm=ops39-$(uuidgen | tr '[:upper:]' '[:lower:]')
     (set -o noclobber; printf '%s\n' "$vm" > "$state/clone")
     lima clone --tty=false "$base" "$vm"
+    touch "$state/$vm-start-requested"
     lima start --tty=false "$vm"
     check_config "$vm"
     printf '本輪 VM／runner 名稱 %s\n' "$vm"
@@ -195,13 +259,9 @@ case "$step" in
     printf '%s\n' "$lan" > "$state/verified-lan"
     printf 'PASS 網路對照與 runner 下載完成，可關閉 Mac 上的測試服務。\n'
     ;;
-  runner)
-    read_clone
-    [[ $# == 2 && "$2" == "$vm" ]] || die '請輸入 pre-register 顯示的本輪 clone 名稱'
-    [[ "$(cat "$state/verified-lan")" == "$(primary_ip)" ]] ||
-      die 'Mac 網路已改變，停止並用新 clone 重做隔離檢查'
-    check_config "$vm"
-    root_guest verify
+  register)
+    [[ $# == 2 ]] || die '請輸入 pre-register 顯示的本輪 clone 名稱'
+    runner_vm "$2"
     unset registration_token
     IFS= read -r -s -p '貼 GitHub 短效註冊 token，畫面不會顯示，按 Enter：' registration_token
     printf '\n' >&2
@@ -209,7 +269,12 @@ case "$step" in
     # The secret reaches config.sh only through its process environment in the guest.
     # Piping stdout also makes Lima use SSH without a TTY, so stdin cannot be echoed.
     printf '%s\n' "$registration_token" |
-      guest "$vm" sudo -n /bin/bash "$guest_entry" runner "$vm" | cat
+      guest "$vm" sudo -n /bin/bash "$guest_entry" register "$vm" | cat
+    ;;
+  runner)
+    [[ $# == 3 && "$3" =~ ^[1-9][0-9]*$ ]] || die '請輸入核對後的本輪 clone 名稱及 GitHub runner ID'
+    runner_vm "$2"
+    root_guest runner "$vm" "$3"
     ;;
   metrics)
     read_clone
@@ -241,15 +306,18 @@ case "$step" in
       if [[ -d "$state/lima/$vm" ]]; then
         delete_vm "$vm"
       fi
-      rm -f "$state/clone" "$state/verified-lan"
+      rm -f "$state/clone" "$state/verified-lan" "$state/$vm-start-requested"
     fi
     if [[ -d "$base_dir" ]]; then
-      vm_stopped "$base" || die '基礎 VM 尚未停機'
-      if [[ "$(lima list --format '{{.Protected}}' "$base")" == true ]]; then lima unprotect "$base"; fi
-      delete_vm "$base"
+      if ! preserve_partial_vm "$base"; then
+        vm_stopped "$base" || die '基礎 VM 尚未停機'
+        if [[ "$(lima list --format '{{.Protected}}' "$base")" == true ]]; then lima unprotect "$base"; fi
+        delete_vm "$base"
+      fi
     fi
+    rm -f "$state/base-ready" "$state/$base-start-requested"
     lima list
     printf '本輪 VM 已清除，可登出並刪除 ops39pilot。\n'
     ;;
-  *) die '使用 hardware／base／clone／network／runner／metrics／stop／stop-base／delete' ;;
+  *) die '使用 hardware／base／clone／network／register／runner／metrics／stop／stop-base／delete' ;;
 esac

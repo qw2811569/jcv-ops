@@ -12,7 +12,7 @@
 | 3 準備和檢查虛擬機 | `ops39pilot`。測試服務另在平常的帳號啟動 | 不需要 | Mac 的 `sudo` 只用來開測試用的 443 埠。安裝 Ubuntu 套件用 guest 裡的 `sudo` | 無 |
 | 4 登記和派工 | `ops39pilot` 啟動 runner，平常的帳號派工 | 平常的帳號需要 repo 管理權 | Mac 不用。guest 的 `sudo` 只負責切到無 sudo 的 runner 帳號 | 自架運算無費用 |
 | 5 取收據 | 平常帳號取 GitHub 收據。`ops39pilot` 讀效能 | 取收據要登入 | 不需要 | 無 |
-| 6 收尾 | 先用 `ops39pilot` 停機，再回平常的帳號 | 確認登記和 CI 時需要 | 刪 Mac 帳號需要管理員授權 | 無 |
+| 6 收尾 | 平常的帳號取消或讀回 GitHub，`ops39pilot` 停機。兩邊可獨立做 | 確認登記和 CI 時需要 | 刪 Mac 帳號需要管理員授權 | 無 |
 
 任一步顯示錯誤，先留住畫面上的錯誤訊息。如果已建 VM 或已送 GitHub 工作，照第 6 段停止和讀回。遇到付款、額度不足、權限不足、VPN 或隔離對照失敗就暫停，先留原設定。插電、開蓋，在自己管理的私人網路操作。關閉 VPN 和遠端入口才開始，確認 Mac 沒有透過路由器對外公開服務。整輪保持同一條網路。
 
@@ -143,7 +143,7 @@ bash "$HOME/ops39-kit/vm.sh" network "$ops39_ip" "$ops39_probe"
 
 只有看到最後的 `PASS 網路對照與 runner 下載完成` 才繼續。如果 443 一開始就連不到，這輪沒有「套規則才擋住」的證據。換網、重開機或換 VM 後不能沿用剛才的 PASS。 [Lima user-mode 網路](https://lima-vm.io/docs/config/network/user/) · [Lima 2.3.0](https://github.com/lima-vm/lima/releases/tag/v2.3.0) · [官方 Linux ARM64 runner 指紋](https://github.com/actions/runner/releases/tag/v2.338.2)
 
-## 4．先派 Mac 工作，再登記一次性 runner
+## 4．先派 Mac 工作，讀回登記後才接單
 
 第 3 段隔離檢查全過後，在**平常的 Mac 帳號**貼這段，輸入剛才的完整 clone 名稱。工具會核對 GitHub 基準、現役 CI 和目前排隊的試跑工作，然後只為本輪名字派出一筆工作。預期得到 `mac run ID` 和 GitHub 網址。
 
@@ -172,12 +172,29 @@ python3 -B macbook-pilot/control.py pre-register
 ```bash
 printf '輸入 pre-register 顯示可以登記的 clone 名稱：'
 IFS= read -r ops39_name
-caffeinate -i bash "$HOME/ops39-kit/vm.sh" runner "$ops39_name"
+bash "$HOME/ops39-kit/vm.sh" register "$ops39_name"
 ```
 
 看到提示後，開 [jcv-ops 的 Actions runner 管理頁](https://github.com/qw2811569/jcv-ops/settings/actions/runners)，按 **New self-hosted runner → Linux → ARM64**。只把畫面上 `config.sh` 指令中 `--token` 後面的值貼進提示，按 Enter。網頁的指令本身不用執行。輸入不會顯示，token 只經管線進入當次註冊程式的環境，用完即丟。清掉剪貼簿中的 token。
 
-預期看到 `已註冊 ops39-…`，原本排隊的 job 會接到這台 runner。GitHub 只應顯示一個以 `ops36-m6-check-` 開頭、末尾是本輪 clone 名稱的標籤。標籤是 GitHub 選執行器時用的名稱。這台執行器跑完一個 job 就會解除登記。runner 視窗留到工作結束，再輸入 `exit` 回平常帳號。
+預期看到 `已登記 ops39-…` 和 GitHub 核發的數字 ID。此時 runner 會先保持離線。用**平常的 Mac 帳號**另開終端機，輸入這個 ID。程式會從 GitHub 讀回同一個 ID、名稱和標籤，保存後用來核對實跑與清理。
+
+```bash
+cd "$HOME/ops39-source"
+printf '輸入 guest 顯示的 GitHub runner ID：'
+IFS= read -r ops39_runner_id
+python3 -B macbook-pilot/control.py confirm-runner "$ops39_runner_id"
+```
+
+看到 `已核對登記 ID` 後，回**剛才切到 `ops39pilot` 的終端機**。它已記住前面輸入的 clone 名稱。貼這段並再輸入已核對的數字 ID。這時 runner 才會上線接本輪工作。
+
+```bash
+printf '輸入剛核對的 GitHub runner ID：'
+IFS= read -r ops39_runner_id
+caffeinate -i bash "$HOME/ops39-kit/vm.sh" runner "$ops39_name" "$ops39_runner_id"
+```
+
+GitHub 只應顯示一個以 `ops36-m6-check-` 開頭、末尾是本輪 clone 名稱的標籤。標籤是 GitHub 選執行器時用的名稱。這台執行器跑完一個 job 就會解除登記。runner 視窗留到工作結束，再輸入 `exit` 回平常帳號。
 
 在原本的 run 網址看結果。工作上限為 10 分鐘。若派工提示不明、工作等不到或失敗，先記下 run ID 和結果，再走第 6 段。故意觸發失敗、闔蓋喚醒、更新後重啟和跨 repo 搬遷留待後續真機驗收。
 
@@ -202,7 +219,7 @@ python3 -B macbook-pilot/control.py receipt
 
 無論試跑成功或失敗，先回平常帳號開測試服務的視窗按 Ctrl+C，讓 Mac 停止監聽 443 和 18091。若還沒開測試服務，直接做下一步。
 
-到**平常的 Mac 帳號**，打開已記下的 run 頁面。若要中止且仍在排隊或執行，在 GitHub 先取消本輪 run，等它顯示結束。取消可以在 VM 停機前獨立完成。若派工請求中斷或本機收據讀取失敗，到 [Actions](https://github.com/qw2811569/jcv-ops/actions) 找到程式在送出前印的完整標題 `OPS-39 hosted …` 或 `OPS-39 mac …`，核對 tag 後從網址取 run ID。貼這段補回收據，這一步只對 GitHub 做讀取。程式會先核對本輪派工，再補寫完整資料，原本寫到一半的檔案也會保留。
+到**平常的 Mac 帳號**，打開已記下的 run 頁面。若要中止且仍在排隊或執行，在 GitHub 取消本輪 run，等它顯示結束。取消和 VM 停機可以各自做。若 GitHub 暫時連不到，先按下方步驟停本機，連線恢復後查 run 終局，再刪除。若派工請求中斷或本機收據讀取失敗，到 [Actions](https://github.com/qw2811569/jcv-ops/actions) 找到程式在送出前印的完整標題 `OPS-39 hosted …` 或 `OPS-39 mac …`，核對 tag 後從網址取 run ID。貼這段補回收據，這一步只對 GitHub 做讀取。程式會先核對本輪派工，再補寫完整資料，原本寫到一半的檔案也會保留。
 
 ```bash
 cd "$HOME/ops39-source"
@@ -215,7 +232,7 @@ python3 -B macbook-pilot/control.py recover "$ops39_lane" "$ops39_run"
 
 若繼續試跑，hosted 回第 2 段查 `baseline`，mac 回第 4 段查 `pre-register`，兩種都沿同一筆 run。找不到本輪的標題就暫停派工與登記，保留畫面請 Assistant 核對。
 
-如果 runner 視窗仍在工作，按 Ctrl+C，再在 **`ops39pilot`** 貼下面這行。它只處理本輪的 clone。Lima 若顯示 `Broken` 或卡在啟動，腳本會用本輪 VM 的強制停機，再重新讀取狀態。看到 `PASS … 已停止` 或確認未建立 clone 才做刪除。若仍無法讀回停機，保留 VM 和錯誤訊息。
+如果 runner 視窗仍在工作，按 Ctrl+C，再在 **`ops39pilot`** 貼下面這行。它只處理本輪的 clone。請先讓上一個 VM 操作退出。Lima 若顯示 `Broken` 或卡在啟動，腳本會用本輪 VM 的強制停機，再重新讀取狀態。若 clone 只建了目錄、設定還沒寫入，程式會先查啟動紀錄和 Lima 程序，再把半建目錄移出 Lima 管理位置留證。看到 `PASS … 已停止` 或確認 VM 未啟動而目錄已保留，才做後續清理。若仍無法判斷停機，保留 VM 和錯誤訊息。
 
 ```bash
 bash "$HOME/ops39-kit/vm.sh" stop

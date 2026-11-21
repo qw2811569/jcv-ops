@@ -3,6 +3,7 @@
 import argparse
 import errno
 import ipaddress
+import json
 import os
 import re
 import selectors
@@ -101,6 +102,15 @@ def check_host_ips(lines):
         raise ValueError("Mac 的 IPv4 介面超出本輪私人網段範圍")
 
 
+def registration_id(name, path=".runner"):
+    with open(path, encoding="utf-8-sig") as file:
+        registration = json.load(file)
+    runner_id = registration["agentId"]
+    if registration["agentName"] != name or type(runner_id) is not int or runner_id <= 0:
+        raise ValueError("runner 登記讀回不符")
+    return runner_id
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -113,6 +123,9 @@ def main():
     client.add_argument("port", type=int)
     client.add_argument("stamp", type=uuid.UUID)
     client.add_argument("--blocked", action="store_true")
+    registration = commands.add_parser("runner-id")
+    registration.add_argument("name")
+    registration.add_argument("path", nargs="?", default=".runner")
     for name in ("proxy-env", "apt-proxy", "system-proxy", "host-ips"):
         commands.add_parser(name)
     args = parser.parse_args()
@@ -129,9 +142,11 @@ def main():
             check_apt(sys.stdin)
         elif args.command == "system-proxy":
             check_system_env(sys.stdin)
+        elif args.command == "runner-id":
+            print(registration_id(args.name, args.path))
         else:
             check_host_ips(sys.stdin)
-    except (OSError, ValueError, KeyError) as error:
+    except (OSError, ValueError, KeyError, TypeError) as error:
         print(str(error), file=sys.stderr)
         return 1
     except KeyboardInterrupt:

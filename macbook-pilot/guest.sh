@@ -31,7 +31,14 @@ if [[ "${1:-}" == configure ]]; then
     die '註冊失敗。先在 GitHub 看本輪 runner 名稱是否已有登記。'
   fi
   unset ACTIONS_RUNNER_INPUT_TOKEN
-  printf '已註冊 %s，現在等待這一個 job。\n' "$2"
+  agent_id=$(python3 -IB "$probe" runner-id "$2")
+  printf '已登記 %s，GitHub runner ID %s。等待 GitHub 讀回後再開始接單。\n' "$2" "$agent_id"
+  exit 0
+fi
+
+if [[ "${1:-}" == listen ]]; then
+  [[ "$(id -un)" == "$runner" && $# == 1 ]] || die 'runner 啟動身分不符'
+  cd "$runner_home/runner"
   exec ./run.sh
 fi
 
@@ -192,13 +199,21 @@ DOWNLOAD
     check_runner
     public_https
     ;;
-  runner)
+  register)
     check_current_rules
     [[ -f "$runner_home/runner/config.sh" && ! -e "$runner_home/runner/.runner" ]] ||
       die 'runner 檔案缺少或已註冊，不重用此 clone'
+    mkdir "$root/registration-attempt" || die '本輪已嘗試登記，請先到 GitHub 確認結果'
     exec runuser -u "$runner" -- env -i HOME="$runner_home" USER="$runner" LOGNAME="$runner" \
       PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 \
       bash "$root/guest.sh" configure "$2"
+    ;;
+  runner)
+    check_current_rules
+    agent_id=$(as_runner python3 -IB "$probe" runner-id "$2" "$runner_home/runner/.runner")
+    [[ "$agent_id" == "$3" ]] || die '確認的 GitHub runner ID 與本輪 guest 不符'
+    mkdir "$root/listener-attempt" || die '本輪已啟動過 runner，不再接工'
+    as_runner bash "$root/guest.sh" listen
     ;;
   *) die '未知 guest 步驟' ;;
 esac
