@@ -21,6 +21,7 @@
 | `jcv-mac-ci-jcv-self-media` | `jcv-code-dev-ci`, `jcv-mac-ci` | `/home/runner/runner-jcv-mac-ci-jcv-self-media` |
 | `jcv-mac-ci-portfolio-dashboard` | `jcv-code-dev-ci`, `jcv-mac-ci` | `/home/runner/runner-jcv-mac-ci-portfolio-dashboard` |
 | `jcv-mac-ci-portfolio-dashboard-2` | `jcv-code-dev-ci`, `jcv-mac-ci` | `/home/runner/runner-jcv-mac-ci-portfolio-dashboard-2` |
+| `jcv-mac-ci-jcv-agent-bridge` | `jcv-code-dev-ci`, `jcv-mac-ci` | `/home/runner/runner-jcv-mac-ci-jcv-agent-bridge` |
 
 # 日常操作
 先在 Mac 終端機設定（每次開新視窗都要）：
