@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import tempfile
 import sys
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -60,7 +61,8 @@ class TransportTests(unittest.TestCase):
         args = argparse.Namespace(action='verify', control_manifest=path, expected_control_sha=digest,
                                   dry_run=True, restore_point='/opt/jcv-imap/backups/ops23-OFFLINE',
                                   approve_new_quarter_rows=True)
-        with self.assertRaisesRegex(RuntimeError, 'approval_flag_only_for_install'):
+        with patch.object(self.module.os, 'uname', return_value=SimpleNamespace(nodename='jcv-code-dev.example')), \
+                self.assertRaisesRegex(RuntimeError, 'approval_flag_only_for_install'):
             self.module.perform(args, self.root, {'sent': False})
 
     def test_dry_run_never_dispatches_or_checks_outside_workspace(self):
@@ -68,12 +70,24 @@ class TransportTests(unittest.TestCase):
         args = argparse.Namespace(action='inspect', control_manifest=path,
                                   expected_control_sha=digest, dry_run=True)
         dispatch = {'sent': False}
-        with patch.object(self.module, 'shared_check', side_effect=AssertionError('unexpected check')), \
+        with patch.object(self.module.os, 'uname', return_value=SimpleNamespace(nodename='jcv-code-dev.example')), \
+                patch.object(self.module, 'shared_check', side_effect=AssertionError('unexpected check')), \
                 patch.object(self.module.subprocess, 'run', side_effect=AssertionError('unexpected dispatch')):
             self.assertEqual(self.module.perform(args, self.root, dispatch), 0)
         self.assertFalse(dispatch['sent'])
         receipt = json.loads((self.root / 'transport.json').read_bytes())
         self.assertEqual(receipt['status'], 'PREPARED_NOT_DISPATCHED')
+
+    def test_non_development_host_is_rejected_before_preparing_or_dispatching(self):
+        args = argparse.Namespace(action='inspect', dry_run=True)
+        dispatch = {'sent': False}
+        with patch.object(self.module.os, 'uname', return_value=SimpleNamespace(nodename='mac-ci.example')), \
+                patch.object(self.module, 'sources') as sources:
+            with self.assertRaisesRegex(RuntimeError, 'development_host_required'):
+                self.module.perform(args, self.root, dispatch)
+        sources.assert_not_called()
+        self.assertFalse(dispatch['sent'])
+        self.assertEqual(list(self.root.iterdir()), [])
 
     def test_data_reader_rejects_symlink_parent_and_final(self):
         common = load('ops23_common', 'common.py')

@@ -2,6 +2,7 @@
 import importlib.util
 from datetime import datetime
 import json
+import os
 from pathlib import Path
 import tempfile
 import tracemalloc
@@ -15,7 +16,7 @@ spec.loader.exec_module(module)
 
 class ExportBoundary(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1] / '.tmp')
+        self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.data = Path(self.tmp.name) / 'data'
         self.ledger = self.data / 'prediction-ledger'
@@ -125,8 +126,11 @@ class ExportBoundary(unittest.TestCase):
             rows = original(*args)
             if calls == 1:
                 marker = self.ledger / '.writer'
+                previous = self.ledger.stat()
                 marker.mkdir()
                 marker.rmdir()
+                # Both writes can land in one filesystem timestamp tick.
+                os.utime(self.ledger, ns=(previous.st_atime_ns, previous.st_mtime_ns - 1_000_000_000))
             return rows
         with patch.object(module, 'collect', changing):
             with self.assertRaisesRegex(RuntimeError, 'source_changed_retry_after_writer'):

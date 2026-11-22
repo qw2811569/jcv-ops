@@ -58,6 +58,9 @@ links: [context, sync, ci, maintenance]
 - [x] 查本月雲端用量並省掉任務分支的重複檢查 {#checks-hosted-quota}
   by: codex
   tech: OPS-37。按 UTC 重算五庫，實際 1,906 分鐘。OPS 保留 PR 檢查並去掉任務分支 push 的重複工作，離線驗 Herdr 紅燈判斷。真 PR 走 ready，外層審核未放行獨立測試分支。四庫 diff 與原始數字見 docs/ci/hosted-quota-savings/README.md。
+- [x] 讓其他 Linux 主機也能跑完維運測試 {#checks-linux-portable}
+  by: codex
+  tech: OPS-40。九支測試用暫存檔、合成封包和主機模擬。開發機歷史案例需明確指定測試類別。完整檢查在開發機與模擬缺少專用路徑的環境均通過。Mac ARM64 由 PR #43 重跑驗收。
 
 ## 說明安裝位置與來源 {#docs}
   kind: knowledge

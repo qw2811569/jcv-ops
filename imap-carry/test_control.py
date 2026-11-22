@@ -38,10 +38,13 @@ class ControlTests(unittest.TestCase):
                 self.n['window'](datetime.fromisoformat(at).replace(tzinfo=ZoneInfo('Asia/Taipei')), 'stage')
 
     def test_command_time_output_satisfies_real_timer_parser_utc_contract(self):
-        raw = self.n['command']([sys.executable, '-I', '-B', '-c',
-                                "import time;print(time.strftime('%a %Y-%m-%d %H:%M:%S %Z', time.localtime(time.time()+900)))"])
+        at = datetime(2026, 11, 18, 9, tzinfo=ZoneInfo('UTC'))
+        with patch.dict(os.environ, {'TZ': 'Asia/Taipei'}):
+            raw = self.n['command']([sys.executable, '-I', '-B', '-c',
+                                    "import sys, time; print(time.strftime('%a %Y-%m-%d %H:%M:%S %Z', "
+                                    "time.localtime(int(sys.argv[1]) + 900)))", str(int(at.timestamp()))])
         parsed = datetime.strptime(raw.strip(), '%a %Y-%m-%d %H:%M:%S UTC').replace(tzinfo=ZoneInfo('UTC'))
-        self.assertGreater((parsed - datetime.now(ZoneInfo('UTC'))).total_seconds(), 890)
+        self.assertEqual((parsed - at).total_seconds(), 900)
 
     def test_rollback_still_avoids_natural_publisher(self):
         for at in ['2026-11-18T15:14', '2026-11-18T18:26', '2026-11-18T19:56', '2026-11-18T22:44']:

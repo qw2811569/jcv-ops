@@ -1,6 +1,7 @@
-"""Development-only integration: actual merged unit command through current."""
+"""Offline unit and candidate checks, plus opt-in development integration."""
 from datetime import datetime, timedelta
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -16,6 +17,26 @@ HERE = Path(__file__).resolve().parent
 
 
 PRE_ENTRY_FIX_SOURCE = '4c98f3a2defe9b652a281ae5484b23968e1825fa'
+DOMAIN = 'lecture/新手投資講座/industry-map/'
+QA_MODULES = ['ledger/daily.mjs', 'pipeline/run-live.mjs', 'pipeline/market-lineage.mjs']
+
+# The approved daily.mjs comes from the P4 release, outside this repository.
+# This stand-in exercises both launchers and supplies a real on-disk event to the OPS exporter.
+DAILY_FIXTURE = b"""import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+const args = process.argv.slice(2);
+assert.deepEqual(args, JSON.parse(process.env.OPS40_EXPECTED_ARGS));
+assert.equal(process.cwd(), process.env.OPS40_EXPECTED_CWD);
+const root = args[args.indexOf('--root') + 1];
+const daily = join(args[args.indexOf('--ledger-root') + 1], 'daily');
+const raw = readFileSync(join(root, 'fixture-report.json'));
+const sha256 = createHash('sha256').update(raw).digest('hex');
+mkdirSync(daily, { recursive: true });
+writeFileSync(join(daily, sha256 + '.json'), raw, { mode: 0o600 });
+console.log(JSON.stringify({ ...JSON.parse(raw), sha256 }));
+"""
 
 
 def approved_qa_root(path, expected_source):
@@ -30,9 +51,8 @@ def approved_qa_root(path, expected_source):
     if source != expected_source:
         raise ValueError('qa_source_commit_mismatch')
     rows = {row['path']: row for row in manifest['files']}
-    required = ['ledger/daily.mjs', 'pipeline/run-live.mjs', 'pipeline/market-lineage.mjs']
-    for relative in required:
-        name = 'lecture/新手投資講座/industry-map/' + relative
+    for relative in QA_MODULES:
+        name = DOMAIN + relative
         if name not in rows:
             raise ValueError('qa_required_module_missing')
         candidate = root / name
@@ -52,6 +72,27 @@ def unit_settings():
                 key, value = line.split('=', 1)
                 settings[key] = value
     return settings
+
+
+def assert_previous_day_report(test, result, ledger):
+    test.assertEqual(result.returncode, 0, result.stderr.decode()[-1000:])
+    report = json.loads(result.stdout)
+    test.assertEqual(report['schema'], 'imap.daily-blindspot/v1')
+    test.assertEqual(report['reportStatus'], 'interrupted')
+    generated = datetime.fromisoformat(report['generatedAt'].replace('Z', '+00:00'))
+    expected_date = (generated.astimezone(ZoneInfo('Asia/Taipei')).date() - timedelta(days=1)).isoformat()
+    test.assertEqual(report['asOfDate'], expected_date)
+    test.assertEqual(report['externalCalls'], {'ai': 0, 'finmind': 0, 'other': 0})
+    paths = list((ledger / 'daily').glob('*.json'))
+    test.assertEqual(len(paths), 1)
+    path = paths[0]
+    raw = path.read_bytes()
+    test.assertEqual(path.stem, hashlib.sha256(raw).hexdigest())
+    test.assertEqual(json.loads(raw), {key: value for key, value in report.items() if key != 'sha256'})
+    if 'sha256' in report:
+        test.assertEqual(report['sha256'], path.stem)
+    test.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+    return path
 
 
 class UnitConfigurationBoundary(unittest.TestCase):
@@ -77,21 +118,80 @@ class CandidateBindingBoundary(unittest.TestCase):
                 approved_qa_root(HERE, source)
 
     def test_different_runtime_source_is_rejected(self):
-        with tempfile.TemporaryDirectory(dir=HERE.parent / '.tmp') as temporary:
+        with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             (root / 'bundle-manifest.json').write_text(json.dumps({'sourceCommit': 'a' * 40, 'files': []}))
             with self.assertRaisesRegex(ValueError, 'qa_source_commit_mismatch'):
                 approved_qa_root(root, 'b' * 40)
 
     def test_missing_runtime_module_is_rejected(self):
-        with tempfile.TemporaryDirectory(dir=HERE.parent / '.tmp') as temporary:
+        with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             (root / 'bundle-manifest.json').write_text(json.dumps({'sourceCommit': 'b' * 40, 'files': []}))
             with self.assertRaisesRegex(ValueError, 'qa_required_module_missing'):
                 approved_qa_root(root, 'b' * 40)
 
+    def test_relative_and_absolute_entries_write_previous_day_report_readable_by_exporter(self):
+        spec = importlib.util.spec_from_file_location('cli_export_events', HERE / 'export-events.py')
+        exporter = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(exporter)
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary)
+            release = home / 'release'
+            rows = []
+            for relative in QA_MODULES:
+                name = DOMAIN + relative
+                path = release / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                raw = DAILY_FIXTURE if relative == 'ledger/daily.mjs' else b'// synthetic dependency\n'
+                path.write_bytes(raw)
+                rows.append({'path': name, 'sha256': hashlib.sha256(raw).hexdigest(), 'bytes': len(raw)})
+            expected_source = 'b' * 40
+            (release / 'bundle-manifest.json').write_text(json.dumps({'runtimeSourceCommit': expected_source,
+                                                                      'files': rows}))
+            current = home / 'current'
+            current.symlink_to(approved_qa_root(release, expected_source), target_is_directory=True)
+            settings = unit_settings()
+            sample = {'schema': 'imap.daily-blindspot/v1', 'asOfDate': '2026-11-16',
+                      'generatedAt': '2026-11-16T16:05:00Z', 'reportStatus': 'interrupted',
+                      'externalCalls': {'ai': 0, 'finmind': 0, 'other': 0}}
+            now = datetime.fromisoformat('2026-11-17T00:06:00+08:00')
+            for entry in ('relative-unit', 'absolute-current'):
+                with self.subTest(entry=entry):
+                    data = home / entry
+                    data.mkdir()
+                    raw = (json.dumps(sample) + '\n').encode()
+                    (data / 'fixture-report.json').write_bytes(raw)
+                    ledger = data / 'prediction-ledger'
+                    paths = ['--root', str(data), '--ledger-root', str(ledger)]
+                    if entry == 'relative-unit':
+                        command = shlex.split(settings['ExecStart'])
+                        expected_args = ['--close-previous-day', *paths]
+                    else:
+                        expected_args = [*paths, '--close-previous-day']
+                        command = ['node', str(current / DOMAIN / 'ledger/daily.mjs'), *expected_args]
+                    environment = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'LANG': 'C.UTF-8',
+                                   'IMAP_DATA_ROOT': str(data), 'IMAP_LEDGER_ROOT': str(ledger),
+                                   'OPS40_EXPECTED_ARGS': json.dumps(expected_args),
+                                   'OPS40_EXPECTED_CWD': str(release.resolve())}
+                    self.assertFalse(exporter.daily_ready(ledger, now))
+                    result = subprocess.run(command, cwd=current, env=environment, capture_output=True,
+                                            timeout=30, umask=int(settings['UMask'], 8))
+                    report_path = assert_previous_day_report(self, result, ledger)
+                    self.assertEqual(report_path.read_bytes(), raw)
+                    self.assertTrue(exporter.daily_ready(ledger, now))
+                    self.assertFalse(exporter.daily_ready(ledger, now + timedelta(days=1)))
+                    receipt = exporter.export(ledger, data, data / 'exports')
+                    self.assertEqual(receipt['eventCount'], 1)
+                    exported = Path(receipt['directory']) / 'events/daily' / report_path.name
+                    self.assertEqual(exported.read_bytes(), raw)
+                    report_path.write_bytes(raw + b'\n')
+                    with self.assertRaisesRegex(RuntimeError, 'source_hash_mismatch'):
+                        exporter.daily_ready(ledger, now)
+
 
 class UnitCliBoundary(unittest.TestCase):
+    """Run explicitly by name on the development host with an approved QA tree."""
     def test_current_symlink_unit_command_writes_real_previous_day_report(self):
         if os.uname().nodename.split('.')[0] != 'jcv-code-dev':
             raise RuntimeError('development host required')
@@ -100,7 +200,7 @@ class UnitCliBoundary(unittest.TestCase):
         command = settings['ExecStart']
         self.assertEqual(settings['WorkingDirectory'], '/opt/jcv-imap/current')
         self.assertEqual(settings['TimeoutStartSec'], '30min')
-        with tempfile.TemporaryDirectory(dir=HERE.parent / '.tmp') as temporary:
+        with tempfile.TemporaryDirectory() as temporary:
             home = Path(temporary)
             current = home / 'current'
             current.symlink_to(qa, target_is_directory=True)
@@ -111,30 +211,13 @@ class UnitCliBoundary(unittest.TestCase):
                            'IMAP_FINMIND_ENV_FILE': str(home / 'no-credential.env')}
             result = subprocess.run(shlex.split(command), cwd=current, env=environment,
                                     capture_output=True, timeout=30, umask=int(settings['UMask'], 8))
-            self.assertEqual(result.returncode, 0, result.stderr.decode()[-1000:])
-            report = json.loads(result.stdout)
-            self.assertEqual(report['schema'], 'imap.daily-blindspot/v1')
-            self.assertEqual(report['reportStatus'], 'interrupted')
-            generated = datetime.fromisoformat(report['generatedAt'].replace('Z', '+00:00'))
-            expected_date = (generated.astimezone(ZoneInfo('Asia/Taipei')).date() - timedelta(days=1)).isoformat()
-            self.assertEqual(report['asOfDate'], expected_date)
-            self.assertEqual(report['externalCalls'], {'ai': 0, 'finmind': 0, 'other': 0})
-            paths = list((data / 'prediction-ledger/daily').glob('*.json'))
-            self.assertEqual(len(paths), 1)
-            raw = paths[0].read_bytes()
-            self.assertEqual(paths[0].stem, hashlib.sha256(raw).hexdigest())
-            persisted = json.loads(raw)
-            self.assertEqual(persisted, {key: value for key, value in report.items() if key != 'sha256'})
-            if 'sha256' in report:
-                self.assertEqual(report['sha256'], paths[0].stem)
-            self.assertEqual(stat.S_IMODE(paths[0].stat().st_mode), 0o600)
-
+            assert_previous_day_report(self, result, data / 'prediction-ledger')
 
     def test_jc58_current_absolute_entry_also_writes_report(self):
         if os.uname().nodename.split('.')[0] != 'jcv-code-dev':
             raise RuntimeError('development host required')
         qa = approved_qa_root(os.environ['OPS11_QA_ROOT'], os.environ.get('OPS11_SOURCE_COMMIT'))
-        with tempfile.TemporaryDirectory(dir=HERE.parent / '.tmp') as temporary:
+        with tempfile.TemporaryDirectory() as temporary:
             home = Path(temporary)
             current = home / 'current'
             current.symlink_to(qa, target_is_directory=True)
@@ -150,6 +233,12 @@ class UnitCliBoundary(unittest.TestCase):
             self.assertEqual(report['schema'], 'imap.daily-blindspot/v1')
             self.assertEqual(report['externalCalls'], {'ai': 0, 'finmind': 0, 'other': 0})
             self.assertEqual(len(list((data / 'prediction-ledger/daily').glob('*.json'))), 1)
+
+
+def load_tests(loader, tests, pattern):
+    # Unittest loads explicitly named classes directly (also used by outer-checks.py).
+    return unittest.TestSuite(loader.loadTestsFromTestCase(case) for case in
+                              (CandidateBindingBoundary, UnitConfigurationBoundary))
 
 
 if __name__ == '__main__':
