@@ -1,0 +1,9 @@
+# Reproducible junk only. Credentials ARE copied (by request, 2026-11-22); this archive is chmod 700.
+node_modules/
+.cache/
+__pycache__/
+.pytest_cache/
+.venv/
+venv/
+.next/
+.turbo/
