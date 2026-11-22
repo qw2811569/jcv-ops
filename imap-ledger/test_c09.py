@@ -25,7 +25,7 @@ class ClientBoundary(unittest.TestCase):
     def test_ssh_uncertainty_and_receipt_failure_never_claim_no_change(self):
         import subprocess
         for failure in ['timeout', 'receipt']:
-            with self.subTest(failure=failure), tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent.parent / '.tmp') as temporary:
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary) / 'imap-ledger'
                 root.mkdir()
                 output = io.StringIO()
@@ -51,7 +51,7 @@ class ClientBoundary(unittest.TestCase):
 
     def test_all_local_preflight_failures_keep_receipt_without_ssh(self):
         for failure in ['host', 'arguments', 'source', 'archive']:
-            with self.subTest(failure=failure), tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent.parent / '.tmp') as temporary:
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary) / 'imap-ledger'
                 root.mkdir()
                 tar = Path(temporary) / 'corrupt.tar'
@@ -79,7 +79,7 @@ class ClientBoundary(unittest.TestCase):
                 alert.assert_called_once()
 
     def test_manifest_source_drift_and_unknown_paths_are_rejected(self):
-        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent.parent / '.tmp') as temporary:
+        with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             rows = []
             for name in outer.CONTROL_NAMES:
@@ -102,7 +102,7 @@ class ClientBoundary(unittest.TestCase):
     def test_failed_environment_check_has_receipt_without_dispatch(self):
         import contextlib
         from types import SimpleNamespace
-        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent.parent / '.tmp') as temporary:
+        with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary) / 'imap-ledger'
             root.mkdir()
             output = io.StringIO()
@@ -123,7 +123,9 @@ class ClientBoundary(unittest.TestCase):
 
 
 class CandidateArchiveBoundary(unittest.TestCase):
+    """Run explicitly by name on the development host."""
     def test_final_c09_archive_and_all_four_differences(self):
+        self.assertEqual(os.uname().nodename.split('.')[0], 'jcv-code-dev')
         candidate = Path('/home/chenkuichen/.local/share/jcv-imap-candidates-20261116/c09/code.tar').read_bytes()
         baseline = Path('/home/chenkuichen/.local/share/jcv-imap-v351-20261029/pipeline-code-r2.tar').read_bytes()
         files, links, result = package.verify_pair(candidate, baseline)
@@ -135,6 +137,69 @@ class CandidateArchiveBoundary(unittest.TestCase):
 
 
 class PackageBoundary(unittest.TestCase):
+    def test_synthetic_c09_pair_accepts_only_the_four_expected_differences(self):
+        run_live = package.DOMAIN + 'pipeline/run-live.mjs'
+        lineage = package.DOMAIN + 'pipeline/market-lineage.mjs'
+        source = 'source-metadata/candidate-source.json'
+        baseline_entry = b"""import { validateMarket, admitOfficialMarket } from './market-ingest.mjs';
+    let officialInputs = null; let admittedFilings = null;
+      officialInputs = await admitOfficialMarket({
+        baselineLineage: fullMarketLineage, root, fetchImpl: marketFetch });
+    validateMarket({ baselineLineage: fullMarketLineage, root, token, fetchImpl: budget.fetch, officialInputs });
+"""
+        candidate_entry = b"""import { validateMarket, admitOfficialMarket } from './market-ingest.mjs';
+import { admissionLineage } from './market-lineage.mjs';
+    let officialInputs = null; let admittedFilings = null;
+    let fullAdmissionLineage = fullMarketLineage;
+      fullAdmissionLineage = admissionLineage({ baseline: fullMarketBaseline, lineage: fullMarketLineage, tradeDate: date, root, calendar });
+      officialInputs = await admitOfficialMarket({
+        baselineLineage: fullAdmissionLineage, root, fetchImpl: marketFetch });
+    validateMarket({ baselineLineage: fullAdmissionLineage, root, token, fetchImpl: budget.fetch, officialInputs });
+"""
+        before = {f'fixture/{i}.txt': b'' for i in range(1363)}
+        before.update({'node_modules/playwright/cli.js': b'', 'node_modules/playwright-core/cli.js': b'',
+                       run_live: baseline_entry})
+        after = {**before, run_live: candidate_entry, lineage: b'// synthetic lineage\n', source: b'{}\n'}
+
+        def seal(files):
+            manifest = json.dumps({'schema': 'imap.deployment-bundle/v1', 'sourceCommit': 'a' * 40,
+                                   'files': [{'path': name, 'bytes': len(raw), 'sha256': package.sha(raw)}
+                                             for name, raw in files.items()]}).encode()
+            stream = io.BytesIO()
+            with tarfile.open(fileobj=stream, mode='w') as archive:
+                for name, raw in {**files, 'bundle-manifest.json': manifest}.items():
+                    member = tarfile.TarInfo(name)
+                    member.size = len(raw)
+                    archive.addfile(member, io.BytesIO(raw))
+                for name, target in package.LINKS.items():
+                    member = tarfile.TarInfo(name)
+                    member.type = tarfile.SYMTYPE
+                    member.linkname = target
+                    archive.addfile(member)
+            return stream.getvalue(), package.sha(manifest)
+
+        old, old_manifest = seal(before)
+        for entry, expected_error in [(candidate_entry, None), (baseline_entry, 'c09_delta_scope'),
+                                      (candidate_entry + b'// unintended change\n', 'five_hooks_not_exact')]:
+            with self.subTest(expected_error=expected_error):
+                new, new_manifest = seal({**after, run_live: entry})
+                with patch.multiple(package, BASE=package.sha(old), BASE_MANIFEST=old_manifest,
+                                    CANDIDATE=package.sha(new), MANIFEST=new_manifest, TAR_BYTES=len(new),
+                                    MODULE_SHA=package.sha(after[lineage])):
+                    if expected_error:
+                        with self.assertRaisesRegex(RuntimeError, expected_error):
+                            package.verify_pair(new, old)
+                        continue
+                    files, links, receipt = package.verify_pair(new, old)
+                self.assertEqual(receipt['files'], 1368)
+                self.assertEqual({row['path']: row['change'] for row in receipt['delta']},
+                                 {'bundle-manifest.json': 'changed', run_live: 'changed',
+                                  lineage: 'added', source: 'added'})
+                self.assertEqual(len(receipt['delta']), 4)
+                self.assertFalse(receipt['ledgerEnabled'])
+                self.assertEqual(links, package.LINKS)
+                self.assertNotIn(package.DOMAIN + 'ledger/daily.mjs', files)
+
     def test_corrupt_candidate_is_rejected(self):
         with self.assertRaisesRegex(RuntimeError, 'archive_sha_or_size'):
             package.unpack(b'corrupt', package.CANDIDATE, package.MANIFEST, 1368)
@@ -202,7 +267,7 @@ class WindowBoundary(unittest.TestCase):
 
 class LifecycleBoundary(unittest.TestCase):
     def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent.parent / '.tmp')
+        self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name) / 'opt'
         self.data = Path(self.temporary.name) / 'data'
@@ -500,6 +565,11 @@ class LifecycleBoundary(unittest.TestCase):
                 os.close(fd)
         self.assertTrue((self.root / '.deployment.lock').exists())
         self.assertTrue((self.data / 'state/run.lock').exists())
+
+def load_tests(loader, tests, pattern):
+    # Unittest loads explicitly named classes directly (also used by c09_checks.py).
+    return unittest.TestSuite(loader.loadTestsFromTestCase(case) for case in
+                              (ClientBoundary, PackageBoundary, WindowBoundary, LifecycleBoundary))
 
 
 if __name__ == '__main__':

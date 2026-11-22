@@ -56,7 +56,8 @@ class WorkflowSource(unittest.TestCase):
         return source.install(self.repo, self.config, apply=apply, entries=[self.entry], **kwargs)
 
     def test_dry_run_does_not_create_release_backup_or_lock(self):
-        result = self.install()
+        with patch.object(source.socket, 'gethostname', return_value='mac-ci.example'):
+            result = self.install()
         self.assertTrue(result['pass_'])
         self.assertFalse(result['applied'])
         self.assertEqual(list(self.config.parent.iterdir()), [self.config])
@@ -122,9 +123,11 @@ class WorkflowSource(unittest.TestCase):
         self.assertEqual(self.config.read_bytes(), installed)
 
     def test_non_development_host_and_symlink_refuse(self):
-        with patch.object(source.socket, 'gethostname', return_value='jcv-dev'):
-            with self.assertRaisesRegex(ValueError, 'development_host_required'):
-                self.install(apply=True)
+        for hostname in ('jcv-dev', 'mac-ci.example'):
+            with self.subTest(hostname=hostname), patch.object(source.socket, 'gethostname', return_value=hostname):
+                with self.assertRaisesRegex(ValueError, 'development_host_required'):
+                    self.install(apply=True)
+                self.assertEqual(list(self.config.parent.iterdir()), [self.config])
         linked = self.root / 'linked.json'
         linked.symlink_to(self.config)
         with self.assertRaisesRegex(ValueError, 'symlink_refused'):

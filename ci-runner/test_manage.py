@@ -12,7 +12,7 @@ import tarfile
 import tempfile
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 import receipt
 
 SPEC = importlib.util.spec_from_file_location('runner_manage', Path(__file__).with_name('manage.py'))
@@ -296,8 +296,12 @@ class RunnerTests(unittest.TestCase):
         with patch.object(m, 'owned'), patch.object(m, 'account', return_value=self.record), \
                 patch.object(m, 'run', return_value='SYNTHETIC probe output'), \
                 patch.object(m.subprocess, 'run', return_value=types.SimpleNamespace(returncode=1)), \
+                patch.object(m.os, 'getgrouplist', return_value=[self.record.pw_gid]), \
+                patch.object(m.shutil, 'disk_usage', side_effect=[types.SimpleNamespace(free=30 * 1024**3),
+                                                                 types.SimpleNamespace(free=20 * 1024**3)]) as usage, \
                 contextlib.redirect_stdout(io.StringIO()) as output:
             m.inspect()
+        self.assertEqual(usage.call_args_list, [call('/'), call('/mnt/data')])
         identity = next(line.removeprefix('runner_identity=') for line in output.getvalue().splitlines()
                         if line.startswith('runner_identity='))
         self.assertEqual(json.loads(identity)['runnerId'], 7)

@@ -20,7 +20,7 @@ spec.loader.exec_module(stage)
 
 class RetainedCandidateBoundary(unittest.TestCase):
     def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory(dir=HERE.parent / '.tmp')
+        self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
         for name in ['incoming', 'releases', 'accepted']:
@@ -131,71 +131,162 @@ class RetainedCandidateBoundary(unittest.TestCase):
         self.assertFalse(self.candidate.exists())
         self.assertEqual(tar.read_bytes(),b'wrong')
 
+    def test_synthetic_package_resumes_after_allowlist_write_failure(self):
+        sha = stage.sha
+        lineage = b'// synthetic retained lineage\n'
+        ledger = stage.DOMAIN + 'ledger/daily.mjs'
+        added = b'// synthetic daily entry\n'
+        delta = json.dumps([{'path': ledger, 'beforeSha256': None, 'afterSha256': sha(added)}],
+                           sort_keys=True, separators=(',', ':')).encode()
+        # Only these two historical fingerprints are hard-coded inside perform_stage.
+        synthetic_pins = {
+            sha(lineage): 'ed25fd361294f1936d8a2786072419ff54d3f607a8d6afd3a71975cc16e24f5a',
+            sha(delta): '1ae4f0f3c89c6f98d8600eb1327ecb7890e2b95062cc6e8a09830b8eab245317',
+        }
+
+        def digest(raw):
+            value = sha(raw)
+            return synthetic_pins.get(value, value)
+
+        files = {f'fixture/{index}.txt': b'' for index in range(1392)}
+        files[stage.DOMAIN + 'pipeline/market-lineage.mjs'] = lineage
+        baseline, _ = archive_bytes(files, digest)
+        final, manifest = archive_bytes({**files, ledger: added}, digest)
+        helper = b"""def bundle_path(name):
+ return name == 'bundle-manifest.json'
+
+def verify_manifest(root):
+ import json
+ for row in json.loads((root / 'bundle-manifest.json').read_bytes())['files']:
+  if row['path'].endswith('/ledger/daily.mjs'):
+   assert bundle_path(row['path']) and (root / row['path']).is_file()
+
+if __name__ == '__main__':
+ raise AssertionError('the CLI must not run when importing the helper')
+"""
+        with patch.multiple(stage, BASE=sha(baseline), CANDIDATE=sha(final), MANIFEST=sha(manifest), sha=digest):
+            assert_resume_after_allowlist_write_failure(self, baseline, final, helper)
+
+
+def assert_resume_after_allowlist_write_failure(self, baseline, final, helper):
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        data = root / 'data'
+        for name in ('incoming', 'releases', 'accepted', 'bin', 'backups', 'data/state'):
+            (root / name).mkdir(parents=True)
+        old = root / 'releases' / stage.BASE
+        old.mkdir()
+        with tarfile.open(fileobj=io.BytesIO(baseline), mode='r:') as archive:
+            for member in archive.getmembers():
+                target = old / member.name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if member.isfile():
+                    target.write_bytes(archive.extractfile(member).read())
+                elif member.issym():
+                    target.symlink_to(member.linkname)
+                else:
+                    raise AssertionError('unexpected archive entry')
+        current = root / 'current'
+        current.symlink_to(old)
+        point = root / 'backups/ops11-ledger-synthetic'
+        point.mkdir()
+        point.chmod(0o700)
+        (point / 'program').mkdir()
+        (point / 'program/bundle-manifest.json').write_bytes((old / 'bundle-manifest.json').read_bytes())
+        (point / 'receipt.json').write_text(json.dumps({'previousBundleSha256': stage.BASE, 'runtimeChanged': False}))
+        approved = (json.dumps({'schema': 'imap.approved-program/v1', 'bundleSha256': [stage.BASE]}) + '\n').encode()
+        approved_path = root / 'approved-bundles.json'
+        helper_path = root / 'bin/imap-admin'
+        for relative, raw, mode in [('bin/imap-admin', helper, 0o755), ('approved-bundles.json', approved, 0o600)]:
+            live = root / relative
+            live.write_bytes(raw)
+            live.chmod(mode)
+            backup = point / 'files/opt/jcv-imap' / relative
+            backup.parent.mkdir(parents=True, exist_ok=True)
+            backup.write_bytes(raw)
+        for name in ['finmind-calls.json', 'finmind-quota.json']:
+            (data / 'state' / name).write_bytes(b'{}')
+
+        def output(argv, **kwargs):
+            if argv == [str(root / 'runtime/bin/node'), '--version']:
+                return 'v24.13.1\n'
+            if argv == ['systemd-analyze', '--version']:
+                return 'systemd 252\n'
+            if argv[-1] == '--property=NextElapseUSecRealtime':
+                return 'Mon 2099-11-16 07:10:00 UTC'
+            if argv[-1] == '--property=TimeoutStartUSec':
+                return '30min'
+            raise AssertionError('unexpected subprocess')
+
+        original_stat = Path.stat
+
+        def point_stat(path, *args, **kwargs):
+            meta = original_stat(path, *args, **kwargs)
+            return SimpleNamespace(st_uid=0, st_mode=meta.st_mode) if path == point else meta
+
+        atomic = stage.atomic
+
+        def fail_approved(path, raw, mode):
+            if path == approved_path:
+                raise OSError('synthetic allowlist failure')
+            return atomic(path, raw, mode)
+
+        args = SimpleNamespace(restore_point=point, reuse_staged=False)
+        with patch.multiple(stage, ROOT=root, DATA=data, DEPLOYMENT_DATE=date(2026, 11, 17),
+                            MUTATION_STARTED=False, GUARD_WRITERS=None), \
+                patch.object(stage.os, 'chown'), patch.object(stage.subprocess, 'check_output', output), \
+                patch.object(stage.shutil, 'disk_usage', return_value=SimpleNamespace(free=4 * 1024**3)), \
+                patch.object(Path, 'stat', point_stat), contextlib.redirect_stdout(io.StringIO()):
+            with patch.object(stage.sys, 'stdin', SimpleNamespace(buffer=io.BytesIO(final))), \
+                    patch.object(stage, 'atomic', fail_approved):
+                with self.assertRaisesRegex(OSError, 'synthetic allowlist'):
+                    stage.perform_stage(args)
+            self.assertEqual(approved_path.read_bytes(), approved)
+            self.assertNotEqual(helper_path.read_bytes(), helper)
+            tar = root / 'accepted' / stage.CANDIDATE / 'bundle.tar'
+            manifest = root / 'releases' / stage.CANDIDATE / 'bundle-manifest.json'
+            before = (tar.stat().st_ino, manifest.stat().st_ino)
+            args.reuse_staged = True
+            with patch.object(stage.sys, 'stdin', SimpleNamespace(buffer=io.BytesIO(final))):
+                stage.perform_stage(args)
+            self.assertEqual(before, (tar.stat().st_ino, manifest.stat().st_ino))
+            result = json.loads((point / 'staged.json').read_bytes())
+            self.assertEqual(result['status'], 'STAGED_PINNED_NOT_ACTIVATED')
+            self.assertEqual(result['candidate'], stage.CANDIDATE)
+            self.assertTrue(result['reusedCandidate'])
+            self.assertEqual(current.resolve(), old)
+            self.assertEqual(stage.sha(tar.read_bytes()), stage.CANDIDATE)
+
+
+def archive_bytes(files, digest):
+    manifest = json.dumps({'sourceCommit': '3b0a86db66401162299c3823e4683941f4f2048e',
+                           'files': [{'path': name, 'sha256': digest(raw), 'bytes': len(raw)}
+                                     for name, raw in files.items()]}).encode()
+    stream = io.BytesIO()
+    with tarfile.open(fileobj=stream, mode='w') as archive:
+        for name, raw in {**files, 'bundle-manifest.json': manifest}.items():
+            member = tarfile.TarInfo(name)
+            member.size = len(raw)
+            archive.addfile(member, io.BytesIO(raw))
+    return stream.getvalue(), manifest
+
 
 class ActualStageBoundary(unittest.TestCase):
-    """Explicit development-only case; project checks select the portable class."""
+    """Run explicitly by name on the development host."""
     def test_exact_final_package_resumes_after_allowlist_write_failure(self):
-        source=Path('/home/chenkuichen/.local/share/jcv-imap-candidates-20261116')
-        baseline=(source/'c09/code.tar').read_bytes()
-        final=(source/'final-3b0a86d/mainline-ledger/code.tar').read_bytes()
-        self.assertEqual(stage.sha(baseline),stage.BASE)
-        self.assertEqual(stage.sha(final),stage.CANDIDATE)
-        helper=Path('/home/chenkuichen/.local/share/jcv-imap-r031-20261029/continue1/imap-admin-before.py').read_bytes()
-        self.assertEqual(stage.sha(helper),'0e6de078e2b4a06ebdc16d4e970f7eba922b6af947d240517591f343ec89c577')
-        with tempfile.TemporaryDirectory(dir=HERE.parent/'.tmp') as temp:
-            root=Path(temp);data=root/'data'
-            for name in ['incoming','releases','accepted','bin','backups/ops11-ledger-synthetic','data/state']:
-                (root/name).mkdir(parents=True)
-            old=root/'releases'/stage.BASE;old.mkdir()
-            with tarfile.open(fileobj=io.BytesIO(baseline),mode='r:') as archive:
-                for member in archive.getmembers():
-                    target=old/member.name;target.parent.mkdir(parents=True,exist_ok=True)
-                    if member.isfile():target.write_bytes(archive.extractfile(member).read())
-                    elif member.issym():target.symlink_to(member.linkname)
-                    else:raise AssertionError('unexpected archive entry')
-            (root/'current').symlink_to(old)
-            point=root/'backups/ops11-ledger-synthetic';point.chmod(0o700)
-            (point/'program').mkdir();(point/'program/bundle-manifest.json').write_bytes((old/'bundle-manifest.json').read_bytes())
-            (point/'receipt.json').write_text(json.dumps({'previousBundleSha256':stage.BASE,'runtimeChanged':False}))
-            approved=(json.dumps({'schema':'imap.approved-program/v1','bundleSha256':[stage.BASE]})+'\n').encode()
-            (root/'bin/imap-admin').write_bytes(helper);(root/'bin/imap-admin').chmod(0o755)
-            (root/'approved-bundles.json').write_bytes(approved);(root/'approved-bundles.json').chmod(0o600)
-            for name,raw in [('imap-admin',helper),('approved-bundles.json',approved)]:
-                dest=point/'files/opt/jcv-imap'/('bin/imap-admin' if name=='imap-admin' else name)
-                dest.parent.mkdir(parents=True,exist_ok=True);dest.write_bytes(raw)
-            for name in ['finmind-calls.json','finmind-quota.json']:(data/'state'/name).write_bytes(b'{}')
-            def output(argv,**kwargs):
-                if argv[-1]=='--version':return 'v24.13.1\n' if str(argv[0]).endswith('/node') else 'systemd 252\n'
-                if 'systemctl' in argv[0]:return 'Mon 2099-11-16 07:10:00 UTC' if argv[-1].endswith('NextElapseUSecRealtime') else '30min'
-                raise AssertionError('unexpected subprocess')
-            original_stat=Path.stat
-            def point_stat(path,*args,**kwargs):
-                meta=original_stat(path,*args,**kwargs)
-                return SimpleNamespace(st_uid=0,st_mode=meta.st_mode) if path==point else meta
-            atomic=stage.atomic
-            def fail_approved(path,raw,mode):
-                if path==root/'approved-bundles.json':raise OSError('synthetic allowlist failure')
-                return atomic(path,raw,mode)
-            args=SimpleNamespace(restore_point=point,reuse_staged=False)
-            with patch.object(stage,'ROOT',root),patch.object(stage,'DATA',data),patch.object(stage,'DEPLOYMENT_DATE',date(2026,11,17)), \
-                 patch.object(stage,'GUARD_WRITERS',None),patch.object(stage.os,'chown'),patch.object(stage.subprocess,'check_output',output), \
-                 patch.object(Path,'stat',point_stat),contextlib.redirect_stdout(io.StringIO()):
-                with patch.object(stage.sys,'stdin',SimpleNamespace(buffer=io.BytesIO(final))),patch.object(stage,'atomic',fail_approved):
-                    with self.assertRaisesRegex(OSError,'synthetic allowlist'):
-                        stage.perform_stage(args)
-                self.assertEqual((root/'approved-bundles.json').read_bytes(),approved)
-                self.assertNotEqual((root/'bin/imap-admin').read_bytes(),helper)
-                tar=root/'accepted'/stage.CANDIDATE/'bundle.tar'
-                before=(tar.stat().st_ino,(root/'releases'/stage.CANDIDATE/'bundle-manifest.json').stat().st_ino)
-                args.reuse_staged=True
-                with patch.object(stage.sys,'stdin',SimpleNamespace(buffer=io.BytesIO(final))):stage.perform_stage(args)
-                self.assertEqual(before,(tar.stat().st_ino,(root/'releases'/stage.CANDIDATE/'bundle-manifest.json').stat().st_ino))
-                result=json.loads((point/'staged.json').read_bytes())
-                self.assertEqual(result['status'],'STAGED_PINNED_NOT_ACTIVATED')
-                self.assertEqual(result['candidate'],stage.CANDIDATE)
-                self.assertTrue(result['reusedCandidate'])
-                self.assertEqual((root/'current').resolve(),old)
-                self.assertEqual(stage.sha(tar.read_bytes()),stage.CANDIDATE)
+        self.assertEqual(os.uname().nodename.split('.')[0], 'jcv-code-dev')
+        source = Path('/home/chenkuichen/.local/share/jcv-imap-candidates-20261116')
+        baseline = (source / 'c09/code.tar').read_bytes()
+        final = (source / 'final-3b0a86d/mainline-ledger/code.tar').read_bytes()
+        self.assertEqual(stage.sha(baseline), stage.BASE)
+        self.assertEqual(stage.sha(final), stage.CANDIDATE)
+        helper = Path('/home/chenkuichen/.local/share/jcv-imap-r031-20261029/continue1/imap-admin-before.py').read_bytes()
+        self.assertEqual(stage.sha(helper), '0e6de078e2b4a06ebdc16d4e970f7eba922b6af947d240517591f343ec89c577')
+        assert_resume_after_allowlist_write_failure(self, baseline, final, helper)
+
+def load_tests(loader, tests, pattern):
+    # Unittest loads explicitly named classes directly (also used by outer-checks.py).
+    return loader.loadTestsFromTestCase(RetainedCandidateBoundary)
 
 
 if __name__ == '__main__':

@@ -67,7 +67,7 @@ class UniverseRemovalTests(unittest.TestCase):
         self.site = self.root / 'physical-site'
         self.n['SITE'] = self.site
         self.n['taipei_now'] = lambda: self.at(18, 44)
-        self.n['trusted_probe_node'] = lambda: Path(shutil.which('node'))
+        self.n['trusted_probe_node'] = lambda: self.root / 'synthetic-node'
         self.n['identity'] = lambda: {'instance/name': 'SYNTHETIC'}
         self.n['check_publishers_idle'] = lambda: None
 
@@ -438,6 +438,10 @@ class UniverseRemovalTests(unittest.TestCase):
                 outer.perform(args, self.root, receipt)
 
     def test_synthetic_data_unchanged_and_temporary_archive_removed(self):
+        node = shutil.which('node')
+        if node is None:
+            self.fail('Node.js 22 or newer must be on PATH for the real permission test')
+        self.n['trusted_probe_node'] = lambda: Path(node).absolute()
         path = self.fixture()
         opening = {'releaseId': '20261119-1510-12345678', 'source': 'unchanged-current-pointer'}
         self.n['baseline_from_unchanged_current'] = lambda finish: opening.copy()
