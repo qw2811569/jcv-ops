@@ -46,5 +46,5 @@ export PATH=~/ci-mac/tool/bin:$PATH
 # 這個資料夾的檔案
 - `setup-vm.sh`、`add-runner.sh`：建 VM、註冊 runner（VM 設定取自 `macbook-pilot/lima.yml`，原本從 `/Users/Shared/ops39-kit.*` 讀，重建時改指到本 repo 的 `macbook-pilot/`）。
 - `watch-runs.sh`、`wait-run.sh`：等 CI 跑完並列出每個 job 的結果與 runner。
-- `sync-dev-data.sh`、`rsync-excludes.txt`、`home-filter.args`、`build-index.py`：把開發機資料增量複製到 Mac 的 `~/jcv-archive`（可中斷、重跑即續傳），並產生 `INDEX.md` 索引。順序：家目錄的憑證與工具設定（`~/.ssh`、`~/.gnupg`、`~/.config`、`~/.claude`、`~/.codex` 等）→ `~/app`（不含 .git、worktree）→ `~/.local` 資料 → `/mnt/data` → `~/app` 的 `.tmp` → 對話紀錄。**憑證會一起複製**（只排除 node_modules 與快取），所以 `~/jcv-archive` 必須維持 `chmod 700`，不可上傳或分享。
+- `sync-dev-data.sh`、`rsync-excludes.txt`、`home-filter.args`、`build-index.py`：把開發機資料增量複製到 Mac 的 `~/jcv-archive`（可中斷、重跑即續傳），並產生 `INDEX.md` 索引。順序：家目錄的憑證與工具設定（`~/.ssh`、`~/.gnupg`、`~/.config`、`~/.claude`、`~/.codex` 等）→ `~/app`（不含 .git、worktree）→ `~/.local` 資料 → `/mnt/data` → `~/app` 的 `.tmp`。原始 AI 對話紀錄不複製（精華已抽到 `/mnt/data/conversation-digest`，隨 `/mnt/data` 一起複製）。macOS 內建 openrsync 開 `-z` 長時間傳輸會卡死，所以不壓縮；`/mnt/data/lost+found` 只有 root 可讀，排除。**憑證會一起複製**（只排除 node_modules 與快取），所以 `~/jcv-archive` 必須維持 `chmod 700`，不可上傳或分享。
 - `jcv-backup-refs.sh`：在開發機上執行，把沒推上 GitHub 的分支、stash、未提交變動推到各 repo 的 `refs/backup/...`（不改任何分支，跳過疑似密碼與 >20MB 檔）。還原：`git fetch origin 'refs/backup/<名稱>/*:refs/remotes/backup/*'`。
