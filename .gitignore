@@ -36,6 +36,3 @@ secrets/
 node_modules/
 .venv/
 recipe.json
-
-# BlamePrompt staging (auto-generated)
-.blameprompt/
