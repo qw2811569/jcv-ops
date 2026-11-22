@@ -1,0 +1,33 @@
+# Credentials and secrets (never copied)
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+id_ecdsa*
+.ssh/
+.gnupg/
+.netrc
+.npmrc
+.pypirc
+auth.json
+credentials*.json
+*credentials*
+*secret*
+*token*.json
+.git-credentials
+cookies*.sqlite
+Cookies
+Login Data
+# Reproducible junk
+node_modules/
+.cache/
+__pycache__/
+.pytest_cache/
+.venv/
+venv/
+.next/
+.turbo/
