@@ -9,7 +9,7 @@ permissions:
   contents: read
 jobs:
   check:
-    runs-on: ${{ vars.CI_HOSTED_AVAILABLE == 'true' && 'ubuntu-latest' || fromJSON('["self-hosted","jcv-code-dev-ci"]') }}
+    runs-on: ${{ vars.CI_HOSTED_AVAILABLE == 'true' && 'ubuntu-latest' || fromJSON('["self-hosted","jcv-mac-ci"]') }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
