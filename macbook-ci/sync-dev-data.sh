@@ -5,7 +5,7 @@
 #  1. home     : credentials + tool config (~/.ssh ~/.gnupg ~/.config ~/.claude ~/.codex ...)
 #  2. app      : ~/app without .git, worktrees and .tmp (ignored/untracked data, PLAN.md, discuss/ ...)
 #  3. local    : ~/.local data (work orders, imap evidence, receipts) minus reinstallable tools
-#  4. mnt_data : /mnt/data (~160GB, minus gh-runner)
+#  4. mnt_data : /mnt/data (~16GB after the 2026-11-22 cleanup), streamed by sync-mnt-data-tar.sh
 #  5. app      : second pass adding ~/app/**/.tmp and .retired (one-off outputs, ~60GB)
 #  Raw AI conversation logs are NOT copied: their useful part is extracted to /mnt/data/conversation-digest (copied with mnt_data).
 set -u
@@ -25,6 +25,7 @@ umask 077
 run home "$H/" $(cat "$HOME/jcv-archive/home-filter.args")
 run app "$H/app/" "${APP_EX[@]}" --exclude=.tmp/ --exclude=/.retired/
 run local "$H/.local/" --exclude=/share/pipx/ --exclude=/share/claude/ --exclude='/share/node-v*/' --exclude=/share/shepherdr/worktrees/ --exclude=/share/NuGet/ --exclude=/share/man/
-run mnt_data /mnt/data/ --exclude=/lost+found/ --exclude=/gh-runner/ --exclude=/ght/ --exclude='*.img' --exclude=/release-staging/ --exclude=/conversation-archives/ --exclude=/archive/codex-sessions/ --exclude=/cold/home/chenkuichen/.local/share/jcv-chat-import/ --exclude='/mac-archives/*/conversations/'
+# /mnt/data: ~100k small files; per-file openrsync is far too slow and stalled with -z, so stream it as one zstd tar.
+"$HOME/jcv-archive/sync-mnt-data-tar.sh"
 run app "$H/app/" "${APP_EX[@]}"
 echo "== ALL DONE $(date '+%F %T')"

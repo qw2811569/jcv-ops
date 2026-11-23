@@ -22,8 +22,9 @@ def kind(d):
 order = sorted(size, key=lambda k: -size[k])
 gb = lambda b: f"{b/1e9:.2f} GB" if b >= 1e8 else f"{b/1e6:.1f} MB"
 out = ["# 開發機 /mnt/data 備份索引", "",
-       "來源：jcv-code-dev 的 `/mnt/data`（2026-11-22 建立）。備份位置：本資料夾的 `mnt_data/`。",
-       "不含：憑證與金鑰類檔案（.env、*.pem、*.key、credentials、token、.ssh 等）、node_modules、各種快取，以及 gh-runner（CI runner，已改由 Mac 跑）。",
+       "來源：jcv-code-dev 的 `/mnt/data`，2026-11-22 清理後的內容（2026-11-23 複製並逐檔核對：檔案數與大小和開發機一致）。備份位置：本資料夾的 `mnt_data/`。",
+       "同層還有：`home/`（家目錄的憑證與工具設定）、`app/`（各 repo 未進 git 的檔案與 .tmp）、`local/`（~/.local 的資料）。有用的非 git 資料也放在各 repo 的 GitHub Release `data-archive-20261122`；刪掉的項目列在 `~/jcv-archive/cleanup-20261122-deleted.txt`。",
+       "**含憑證**（.ssh、.env、token 等都在），所以 `~/jcv-archive` 必須維持 chmod 700，不可上傳或分享。不含：node_modules、各種快取、gh-runner／ght（CI runner）、lost+found。",
        "完整檔案清單：`mnt_data.files.tsv.gz`（路徑、大小、修改日；`zcat < mnt_data.files.tsv.gz | grep 關鍵字` 可搜尋）。",
        "搬到 Mac mini：整個 `~/jcv-archive` 資料夾複製過去即可，路徑都是相對的。", "",
        f"共 {len(order)} 個資料夾、{sum(count.values()):,} 個檔案、{gb(sum(size.values()))}。", "",
