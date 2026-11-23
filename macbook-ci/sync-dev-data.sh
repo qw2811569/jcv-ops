@@ -24,7 +24,7 @@ APP_EX=(--exclude=.git --exclude='/*.worktrees/' --exclude='/jcv-podcast.*-wt/' 
 umask 077
 run home "$H/" $(cat "$HOME/jcv-archive/home-filter.args")
 run app "$H/app/" "${APP_EX[@]}" --exclude=.tmp/ --exclude=/.retired/
-run local "$H/.local/" --exclude=/share/pipx/ --exclude=/share/claude/ --exclude='/share/node-v*/' --exclude=/share/shepherdr/worktrees/ --exclude=/share/NuGet/ --exclude=/share/man/
+run local "$H/.local/" --exclude=oracle/socket --exclude=root.sock --exclude=/share/pipx/ --exclude=/share/claude/ --exclude='/share/node-v*/' --exclude=/share/shepherdr/worktrees/ --exclude=/share/NuGet/ --exclude=/share/man/
 # /mnt/data: ~100k small files; per-file openrsync is far too slow and stalled with -z, so stream it as one zstd tar.
 "$HOME/jcv-archive/sync-mnt-data-tar.sh"
 run app "$H/app/" "${APP_EX[@]}"
