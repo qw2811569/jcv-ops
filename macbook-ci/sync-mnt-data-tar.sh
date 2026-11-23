@@ -19,3 +19,4 @@ ssh -o BatchMode=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=10 jcv-cod
 rc=$?
 [ $rc = 0 ] && echo "$START" > "$STAMP"
 echo "== rc=$rc $(date '+%F %T') $(du -sh "$DEST" | cut -f1) files=$(find "$DEST" -type f | wc -l)"
+exit $rc
