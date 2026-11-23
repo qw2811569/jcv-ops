@@ -3,7 +3,7 @@
 
 # 架構
 - **虛擬機 (VM)**: 使用 Lima 2.3.0 VZ Linux (Ubuntu 24.04 ARM64)。
-- **配置**: 8 CPU, 16 GiB RAM, 60 GiB 磁碟。
+- **配置**: 8 CPU, 8 GiB RAM, 60 GiB 磁碟。原本 16 GiB，但 VM 內平常只用約 1 GiB，其餘被拿去當檔案快取；加上本機 Gemma 模型約 16 GB，32 GB 的 Mac 被吃滿、swap 用到 24 GB。2026-11-23 降為 8 GiB 後，Gemma 產生速度由 36 提高到 52 tok/s。
 - **啟動方式**: 透過 launchd agent `io.lima-vm.autostart.jcv-mac-ci` 在登入時自動啟動。
 - **環境**: `LIMA_HOME=~/ci-mac/lima`，使用 `~/ci-mac/tool/bin/limactl` 管理。
 - **網路與存取**: VM 與 Mac 之間無資料夾掛載 (folder mounts) 與回環網路 (loopback)，因此 CI 無法直接存取 Mac 本機檔案。

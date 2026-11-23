@@ -21,7 +21,7 @@ fi
 
 if ! "$LIMACTL" list -q 2>/dev/null | grep -qx "$VM"; then
   echo "== 建立 VM $VM"
-  { printf 'cpus: 4\nmemory: 12GiB\n'; cat "$KIT/lima.yml"; } > "$ROOT/vm.yml"
+  { printf 'cpus: 8\nmemory: 8GiB\n'; cat "$KIT/lima.yml"; } > "$ROOT/vm.yml"
   "$LIMACTL" validate "$ROOT/vm.yml"
   "$LIMACTL" create --tty=false --name="$VM" "$ROOT/vm.yml"
 fi
