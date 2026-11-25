@@ -252,7 +252,7 @@ def execute(target):
     output = {name: journal(name, '--since=' + since)[-14:] for name in [COLLECT, SERVICE]}
     lines = output[SERVICE]
     good = code == 0 and any(l.startswith('remote verified ') for l in lines)
-    quiet = any(l.startswith('no change (') for l in lines) and any(l.startswith('ledger no change') for l in lines)
+    quiet = 'pushed 0 commit(s)' in lines
     return {'status': ('RUN_OK_NO_CHANGE' if quiet else 'RUN_OK_PUSHED') if good else 'RUN_FAILED', 'startExit': code, 'output': output}
 
 
@@ -270,20 +270,22 @@ def verify(target):
             and timer['NextElapseUSecRealtime'] not in ('', '0', 'n/a'), 'timer_not_scheduled')
     require(show(SERVICE, 'ActiveState')['ActiveState'] != 'failed' and last_verified(), 'last_run_not_verified')
     return {'status': 'RUNNING', 'target': target, 'timer': timer, 'lastLines': journal(SERVICE, '-n', '8'),
-            'commits': repo_git('log', '-3', '--format=%H %cI %s').splitlines()}
+            'commits': repo_git('log', '-3', '--format=%H %an %cI %s').splitlines()}
 
 
 def rollback(target):
     """停掉並移除本案的 unit 與程式；保留帳號、state（含未推的 commit）與金鑰檔。"""
-    run('systemctl', 'disable', '--now', TIMER, codes=(0, 1))
+    # 先確認三個 unit 都是本案的才動手；別人的同名 timer 不得先被停掉。
+    for name in UNITS:
+        row = facts(SYSTEM / name)
+        require(row is None or (row['type'] == 'file' and b'P4 IMAP' in (SYSTEM / name).read_bytes()), 'foreign_unit:' + name)
+    if (SYSTEM / TIMER).exists():
+        run('systemctl', 'disable', '--now', TIMER)
     for name in [SERVICE, COLLECT]:
         if show(name, 'ActiveState')['ActiveState'] in ('activating', 'active'):
             run('systemctl', 'stop', name)
     for name in UNITS:
-        row = facts(SYSTEM / name)
-        if row:
-            require(row['type'] == 'file' and b'P4 IMAP' in (SYSTEM / name).read_bytes(), 'foreign_unit:' + name)
-            (SYSTEM / name).unlink()
+        (SYSTEM / name).unlink(missing_ok=True)
     run('systemctl', 'daemon-reload')
     run('systemctl', 'reset-failed', *UNITS, codes=None)
     if PROGRAM.exists():

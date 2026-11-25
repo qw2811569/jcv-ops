@@ -262,6 +262,78 @@ class Push(Case):
         with self.assertRaisesRegex(RuntimeError, 'remote_not_allowed'):
             self.app.push()
 
+    def test_unpushed_commit_survives_the_other_machine_pushing_the_same_release(self):
+        # 金鑰失效期間本機已 commit；另一台先推了同一版、但 status.json 不同。
+        self.run_once()
+        self.release('2026-11-25', '20261125-1510-aaaaaaaa', '{"b":1}\n')
+        moved = self.root / 'offline.git'
+        self.remote.rename(moved)
+        self.assertEqual(self.run_once()[0], 1)
+        moved.rename(self.remote)
+        other = self.root / 'dev'
+        self.git('clone', '-q', '--branch', self.app.BRANCH, str(self.remote), str(other))
+        folder = other / 'daily/2026-11-25/20261125-1510-aaaaaaaa'
+        folder.mkdir(parents=True)
+        for name in ['latest', 'packet', 'release', 'status']:
+            (folder / (name + '.json')).write_text('{"from":"dev","watchdogAt":"x"}\n')
+        (folder / 'SHA256SUMS').write_text('dev\n')
+        self.git('add', 'daily', cwd=other)
+        self.git('commit', '-q', '-m', 'dev backup', cwd=other)
+        self.git('push', '-q', 'origin', 'HEAD:' + self.app.BRANCH, cwd=other)
+        code, problem, out = self.run_once()
+        self.assertEqual((code, problem), (0, ''))
+        self.assertIn('pushed 1 commit(s)', out)
+        self.assertEqual(self.log()[:2], ['data(imap): backup 2026-11-25 release 20261125-1510-aaaaaaaa', 'dev backup'])
+        self.assertEqual(self.show('daily/2026-11-25/20261125-1510-aaaaaaaa/packet.json'), b'{"b":1}\n')
+
+    def test_remote_ledger_batch_is_never_overwritten(self):
+        self.batch()
+        moved = self.root / 'offline.git'
+        self.run_once()
+        self.release('2026-11-25', '20261125-1510-aaaaaaaa', '{"b":1}\n')
+        new = self.batch('20261126T001500', 'cccccccc')
+        self.remote.rename(moved)
+        self.assertEqual(self.run_once()[0], 1)
+        moved.rename(self.remote)
+        other = self.root / 'dev'
+        self.git('clone', '-q', '--branch', self.app.BRANCH, str(self.remote), str(other))
+        (other / 'ledger' / new.name).mkdir()
+        (other / 'ledger' / new.name / 'manifest.json').write_text('foreign\n')
+        self.git('add', 'ledger', cwd=other)
+        self.git('commit', '-q', '-m', 'foreign batch', cwd=other)
+        self.git('push', '-q', 'origin', 'HEAD:' + self.app.BRANCH, cwd=other)
+        code, problem, _ = self.run_once()
+        self.assertEqual((code, problem), (1, 'ledger_overwrite_refused'))
+        self.assertEqual(self.show('ledger/' + new.name + '/manifest.json'), b'foreign\n')
+        self.assertEqual(len(list(self.app.STATE.glob('repo.retired-*'))), 1)
+        # 下一輪自己恢復：每日照推，只有那一批被拒收。
+        code, problem, out = self.run_once()
+        self.assertEqual((code, problem), (1, 'ledger_rejected'))
+        self.assertIn('remote_batch_differs', out)
+        self.assertEqual(self.log()[0], 'data(imap): backup 2026-11-25 release 20261125-1510-aaaaaaaa')
+        self.assertEqual(self.show('ledger/' + new.name + '/manifest.json'), b'foreign\n')
+
+    def test_label_follows_what_was_pushed_not_what_was_committed(self):
+        self.assertIn('pushed 1 commit(s)', self.run_once()[2])
+        self.assertIn('pushed 0 commit(s)', self.run_once()[2])
+
+    def test_changed_destination_keeps_old_clone_and_starts_fresh(self):
+        self.run_once()
+        second = self.root / 'second.git'
+        self.git('clone', '-q', '--bare', str(self.remote), str(second))
+        self.app.REMOTES.add(str(second))
+        os.environ['IMAP_BACKUP_REMOTE'] = str(second)
+        self.release('2026-11-25', '20261125-1510-aaaaaaaa', '{"b":1}\n')
+        self.assertEqual(self.run_once()[0], 0)
+        self.assertEqual(len(list(self.app.STATE.glob('repo.retired-*'))), 1)
+        self.assertIn('20261125-1510-aaaaaaaa', self.git('log', '-1', '--format=%s', self.app.BRANCH, cwd=second))
+
+    def test_leftover_locks_do_not_block(self):
+        self.run_once()
+        (self.app.STATE / 'repo/.git/index.lock').write_text('')
+        self.release('2026-11-25', '20261125-1510-aaaaaaaa', '{"b":1}\n')
+        self.assertEqual(self.run_once()[0], 0)
+
     def test_half_written_worktree_is_repaired(self):
         self.run_once()
         repo = self.app.STATE / 'repo'

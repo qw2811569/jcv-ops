@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -80,11 +81,12 @@ class Backup(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             c.SYSTEM = Path(temporary)
             (c.SYSTEM / c.SERVICE).write_text('[Unit]\nDescription=someone else\n')
-            c.run = lambda *a, **k: None
+            (c.SYSTEM / c.TIMER).write_text('[Unit]\nDescription=P4 IMAP daily backup after early and full runs\n')
+            c.run = lambda *a, **k: self.fail('must not touch systemd before checking every unit')
             c.show = lambda *a: {'ActiveState': 'inactive'}
             with self.assertRaisesRegex(RuntimeError, 'foreign_unit'):
                 c.rollback('courses')
-            self.assertTrue((c.SYSTEM / c.SERVICE).exists())
+            self.assertTrue((c.SYSTEM / c.SERVICE).exists() and (c.SYSTEM / c.TIMER).exists())
 
 
 class Jc106(unittest.TestCase):
@@ -101,6 +103,54 @@ class Jc106(unittest.TestCase):
             self.jc.quiesce()
         self.assertEqual([c[0] for c in self.calls], ['stop', 'start'])
         self.assertEqual(self.calls[1][1:], tuple(self.jc.TIMERS))
+
+    def test_running_publisher_means_retry_before_anything_stops(self):
+        self.jc.check_units, self.jc.tree, self.jc.pointer = lambda: None, lambda _: None, lambda: 'old'
+        self.jc.timer_facts = lambda: {t: {'ActiveState': 'active', 'UnitFileState': 'enabled'} for t in self.jc.TIMERS}
+        self.jc.compat = lambda *_: None
+        self.jc.show = lambda unit, prop: '7' if (unit, prop) == ('jcv-imap.service', 'MainPID') else '0'
+        with tempfile.TemporaryDirectory() as temporary:
+            self.jc.ROOT = Path(temporary)
+            with self.assertRaisesRegex(self.jc.Busy, 'producer_running:jcv-imap.service'):
+                self.jc.switch()
+        self.assertEqual(self.calls, [])
+
+    def failing_reader(self, current):
+        self.jc.pointer = lambda: current
+        self.jc.show = lambda unit, prop: 'failed' if prop == 'ActiveState' else '0'
+        with tempfile.TemporaryDirectory() as temporary:
+            self.jc.ROOT, self.jc.SOCKET = Path(temporary), Path(temporary) / 'sock'
+            with self.assertRaisesRegex(RuntimeError, 'reader_not_ready'):
+                self.jc.move(current)
+
+    def test_reader_failure_on_current_release_restores_reader_and_timers(self):
+        self.failing_reader('old')
+        self.assertEqual(self.calls[-2:], [('start', self.jc.READER), ('start', *self.jc.TIMERS)])
+
+    def test_reader_failure_on_new_release_stays_for_rollback(self):
+        self.failing_reader('new')
+        self.assertNotIn(('start', *self.jc.TIMERS), self.calls)
+
+    def test_transient_reader_unavailable_is_polled_again(self):
+        stamp = '2099-01-01T00:00:00.000Z'
+        states = iter([['reader-unavailable'], ['reader-unavailable'], [], []])
+        self.jc.state_report = lambda: {str(self.jc.STATE): {'active': next(states)}, 'heartbeat': {'checkedAt': stamp}}
+        self.assertFalse(self.jc.poll_once('new')['readerUnavailable'])
+        self.jc.state_report = lambda: {str(self.jc.STATE): {'active': ['reader-unavailable']}, 'heartbeat': {'checkedAt': stamp}}
+        with self.assertRaisesRegex(RuntimeError, 'reader_unavailable'):
+            self.jc.poll_once('new')
+        self.assertTrue(self.jc.poll_once('old')['readerUnavailable'])
+
+    def test_symlinked_state_file_is_refused(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary) / 's'
+            base.mkdir(mode=0o700)
+            self.jc.pwd = type('P', (), {'getpwnam': staticmethod(lambda _: type('U', (), {'pw_uid': os.geteuid()}))})
+            secret = Path(temporary) / 'secret'
+            secret.write_text('{}')
+            (base / 'outbox.json').symlink_to(secret)
+            with self.assertRaises(OSError):
+                self.jc.outbox(base)
 
     def test_rollback_checks_compatibility_before_touching_services(self):
         self.jc.check_units, self.jc.pointer, self.jc.tree = lambda: None, lambda: 'new', lambda _: None
@@ -127,7 +177,8 @@ class Jc106(unittest.TestCase):
             base = Path(temporary)
             self.jc.STATE, self.jc.HEARTBEAT, point = base / 'a', base / 'b', base / 'p'
             for d in (self.jc.STATE, self.jc.HEARTBEAT, point):
-                d.mkdir()
+                d.mkdir(mode=0o700)
+            self.jc.outbox = lambda d: ((d / 'outbox.json').read_bytes(), json.loads((d / 'outbox.json').read_bytes()))
             event = {'id': '1', 'type': 'consecutive-stops', 'text': '原文', 'createdAt': 't', 'firstAttemptId': 'x', 'state': 'disabled'}
             for d in (self.jc.STATE, self.jc.HEARTBEAT):
                 (d / 'outbox.json').write_text(json.dumps({'outbox': [{**event, 'stopObservation': {}}]}))
@@ -154,10 +205,28 @@ class Remote(unittest.TestCase):
                 (root / 'batch-x').mkdir(parents=True)
                 (root / 'batch-x/manifest.json').write_text('{}')
             env = {**os.environ, 'GIT_CONFIG_GLOBAL': '/dev/null'}
-            for argv in (['init', '-q', '-b', 'data/imap-daily'], ['add', '-A'],
-                         ['-c', 'user.name=jcv-imap-backup', '-c', 'user.email=a@b', 'commit', '-q', '-m', 'data(imap): backup 2026-11-24 release x']):
+
+            def commit(author):
+                subprocess.run(['git', '-c', 'user.name=' + author, '-c', 'user.email=a@b', 'commit', '-q', '--allow-empty', '-m',
+                                'data(imap): backup 2026-11-24 release ' + day.name], cwd=repo, check=True, env=env)
+            for argv in (['init', '-q', '-b', 'data/imap-daily'], ['add', '-A']):
                 subprocess.run(['git', *argv], cwd=repo, check=True, env=env)
-            self.assertEqual(check.check('file://' + str(repo), inbox)['status'], 'PASS')
+            commit('qw2811569')
+            # 只有開發機做過的備份：不能當成正式機驗收過。
+            self.assertEqual(check.check('file://' + str(repo), inbox)['status'], 'WAIT_PRODUCTION_DAILY')
+            subprocess.run(['git', 'clone', '-q', '--bare', str(repo), str(base / 'previous')], check=True, env=env)
+            commit('jcv-imap-backup')
+            self.assertEqual(check.check('file://' + str(repo), inbox, 'file://' + str(base / 'previous'))['status'], 'PASS')
+            (repo / 'daily/2026-11-25').mkdir()
+            (repo / 'daily/2026-11-25/lost.json').write_text('{}')
+            subprocess.run(['git', 'clone', '-q', str(repo), str(base / 'ahead')], check=True, env=env)
+            (base / 'ahead/daily/2026-11-25').mkdir()
+            (base / 'ahead/daily/2026-11-25/only-old.json').write_text('{}')
+            subprocess.run(['git', 'add', '-A'], cwd=base / 'ahead', check=True, env=env)
+            subprocess.run(['git', '-c', 'user.name=x', '-c', 'user.email=a@b', 'commit', '-q', '-m', 'dev'], cwd=base / 'ahead', check=True, env=env)
+            shutil.rmtree(repo / 'daily/2026-11-25')
+            lost = check.check('file://' + str(repo), inbox, 'file://' + str(base / 'ahead'))
+            self.assertEqual((lost['problems'], lost['historyMissing']), (['history'], ['daily/2026-11-25/only-old.json']))
             (inbox / 'batch-x/manifest.json').write_text('{"changed":1}')
             (inbox / 'batch-y').mkdir()
             result = check.check('file://' + str(repo), inbox)

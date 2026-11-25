@@ -32,6 +32,7 @@ OLD_TAR, OLD_MANIFEST = ('f22e38ab7308a11ada603a58f006d8028a2d61992fb11af23e4ee7
                          'bde444035e44aad56eeea9c9023ac1788b5a93a0155d492f0478641e88420c87')
 NEW_TAR, NEW_MANIFEST = ('a9eb8d72f4e86b0e736f71a8eff06c431d543d7d4561d5a64917cd17ad36e7ae',
                          '4c7b1fbd058536809be1adbd21751fb115f150d6c5b2eda0328db5a4262cb8e5')
+PRODUCERS = ['jcv-imap.service', 'jcv-imap-watchdog.service']
 IDENTITY_FIELDS = ['id', 'type', 'text', 'createdAt', 'firstAttemptId', 'attemptId', 'startedAt']
 # 只讀舊程式能不能吃現在的 outbox 副本；reader 一律失敗、sender 停用、只寫副本。
 COMPAT = ("const {productionMonitor}=await import(process.argv[1]);"
@@ -84,8 +85,21 @@ def check_units():
             require('--enable-live-socket' not in entry and '--deployment-approved' not in entry, 'sender_must_stay_disabled')
 
 
+def private_bytes(path, limit=8_000_000):
+    """root 讀監看帳號的檔案：不跟符號連結，只收該帳號自己的 0600 一般檔（沿 OPS-17）。"""
+    uid = pwd.getpwnam('jcv-imap-monitor').pw_uid
+    parent = path.parent.lstat()
+    require(stat.S_ISDIR(parent.st_mode) and parent.st_uid == uid and stat.S_IMODE(parent.st_mode) == 0o700, 'private_state_directory')
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as stream:
+        meta = os.fstat(stream.fileno())
+        require(stat.S_ISREG(meta.st_mode) and meta.st_uid == uid and stat.S_IMODE(meta.st_mode) == 0o600
+                and meta.st_size <= limit, 'private_state_file')
+        return stream.read(limit + 1)
+
+
 def outbox(directory):
-    raw = (directory / 'outbox.json').read_bytes()
+    raw = private_bytes(directory / 'outbox.json')
     return raw, json.loads(raw)
 
 
@@ -102,7 +116,7 @@ def state_report():
         result[str(directory)] = {'sha256': sha(raw), 'checkedAt': state['checkedAt'], 'active': state['active'], 'events': len(state['outbox']),
                                   'stops': [{k: e.get(k) for k in ['id', 'firstAttemptId', 'state', 'stopObservation']}
                                             for e in state['outbox'] if e['type'] == 'consecutive-stops'][-6:]}
-    result['heartbeat'] = json.loads((STATE / 'heartbeat.json').read_bytes())
+    result['heartbeat'] = json.loads(private_bytes(STATE / 'heartbeat.json', 4096))
     return result
 
 
@@ -129,8 +143,8 @@ def compat(which, label):
             copy = base / source.name
             copy.mkdir(mode=0o700)
             for name in ['outbox.json', 'heartbeat.json']:
-                if (source / name).exists():
-                    shutil.copyfile(source / name, copy / name)
+                if name == 'outbox.json' or source == STATE:
+                    (copy / name).write_bytes(private_bytes(source / name))
                     os.chmod(copy / name, 0o600)
                     os.chown(copy / name, account.pw_uid, account.pw_gid)
             os.chown(copy, account.pw_uid, account.pw_gid)
@@ -196,6 +210,13 @@ def wait_idle(limit=240):
         time.sleep(2)
 
 
+def producers_idle():
+    # 發布中切換，新版第一輪會讀到一半在變的檔案，記成 reader-unavailable 而被判失敗。
+    busy = [n for n in PRODUCERS if show(n, 'MainPID') not in {'', '0'} or show(n, 'ControlPID') not in {'', '0'}]
+    if busy:
+        raise Busy('producer_running:' + ','.join(busy))
+
+
 def quiesce():
     """停兩個排程的下一次觸發並等當輪收尾；等不到就把排程還原，不留停擺狀態。"""
     run('systemctl', 'stop', *TIMERS)
@@ -206,38 +227,56 @@ def quiesce():
         raise
 
 
-def move(which):
-    """前提：已 quiesce。換指標後先 reader、主監看，心跳與排程最後。"""
-    run('systemctl', 'stop', READER)
-    require(show(READER, 'MainPID') in {'', '0'}, 'reader_still_running')
-    if SOCKET.exists():
-        # 正常停止會自己移除；殘留 socket 會讓新 reader 拒絕啟動。
-        require(stat.S_ISSOCK(SOCKET.lstat().st_mode), 'reader_socket_type')
-        SOCKET.unlink()
-    temporary = ROOT / '.jc106-current'
-    if temporary.is_symlink():
-        temporary.unlink()
-    temporary.symlink_to(ROOT / 'releases' / (NEW_TAR if which == 'new' else OLD_TAR))
-    os.replace(temporary, ROOT / 'current')
-    require(pointer() == which, 'pointer_readback')
-    run('systemctl', 'start', READER)
-    deadline = time.monotonic() + 15
-    while not (SOCKET.exists() and stat.S_IMODE(SOCKET.lstat().st_mode) == 0o660):
-        require(show(READER, 'ActiveState') == 'active' and time.monotonic() < deadline, 'reader_not_ready')
-        time.sleep(0.2)
-    try:
-        started = datetime.now(timezone.utc)
-        for name in [MAIN, BEAT]:
-            run('systemctl', 'start', name)
-            require(show(name, 'Result') == 'success', 'poll_failed:' + name)
+def poll_once(which, attempts=3, pause=15):
+    """主監看先跑、心跳後跑。讀到正在變的檔案會暫時 reader-unavailable，重跑幾次再判。"""
+    started = datetime.now(timezone.utc)
+    for attempt in range(attempts):
+        if attempt:
+            time.sleep(pause)
+        run('systemctl', 'start', MAIN)
         state = state_report()
-        beat = datetime.fromisoformat(state['heartbeat']['checkedAt'].replace('Z', '+00:00'))
-        require(beat >= started, 'heartbeat_not_written_by_this_release')
-        require('reader-unavailable' not in state[str(STATE)]['active'], 'reader_unavailable')
+        if 'reader-unavailable' not in state[str(STATE)]['active']:
+            break
+    beat = datetime.fromisoformat(state['heartbeat']['checkedAt'].replace('Z', '+00:00'))
+    require(beat >= started, 'heartbeat_not_written_by_this_release')
+    run('systemctl', 'start', BEAT)
+    state = state_report()
+    state['readerUnavailable'] = 'reader-unavailable' in state[str(STATE)]['active']
+    # 退回現役版不因主流程剛好在寫檔而算失敗，只如實標出；換新版才嚴格。
+    require(which == 'old' or not state['readerUnavailable'], 'reader_unavailable')
+    return state
+
+
+def move(which, prepare=None):
+    """前提：已 quiesce。換指標後先 reader、主監看，心跳與排程最後。
+
+    任何一步失敗：指標在現役版就把 reader 與排程開回來；指標在新版則停在原地等 rollback。
+    """
+    try:
+        if prepare:
+            prepare()
+        run('systemctl', 'stop', READER)
+        require(show(READER, 'MainPID') in {'', '0'}, 'reader_still_running')
+        if SOCKET.exists():
+            # 正常停止會自己移除；殘留 socket 會讓新 reader 拒絕啟動。
+            require(stat.S_ISSOCK(SOCKET.lstat().st_mode), 'reader_socket_type')
+            SOCKET.unlink()
+        temporary = ROOT / '.jc106-current'
+        if temporary.is_symlink():
+            temporary.unlink()
+        temporary.symlink_to(ROOT / 'releases' / (NEW_TAR if which == 'new' else OLD_TAR))
+        os.replace(temporary, ROOT / 'current')
+        require(pointer() == which, 'pointer_readback')
+        run('systemctl', 'start', READER)
+        deadline = time.monotonic() + 15
+        while not (SOCKET.exists() and stat.S_IMODE(SOCKET.lstat().st_mode) == 0o660):
+            require(show(READER, 'ActiveState') == 'active' and time.monotonic() < deadline, 'reader_not_ready')
+            time.sleep(0.2)
+        state = poll_once(which)
     except Exception:
-        # 回到現役版後，就算當輪驗收不過也要讓監看繼續排程；新版驗收不過則停在原地等 rollback。
-        if which == 'old':
-            run('systemctl', 'start', *TIMERS)
+        if pointer() == 'old':
+            run('systemctl', 'start', READER, codes=None)
+            run('systemctl', 'start', *TIMERS, codes=None)
         raise
     run('systemctl', 'start', *TIMERS)
     return state
@@ -245,6 +284,8 @@ def move(which):
 
 def retained(point):
     """切換前的每個事件：ID、原文、型別、時間都還在，順序不變。"""
+    if not point.exists():
+        return None
     for directory in [STATE, HEARTBEAT]:
         before = events(json.loads((point / (directory.name + '.outbox.json')).read_bytes()))
         after = events(outbox(directory)[1])
@@ -262,12 +303,20 @@ def switch():
     compat('new', 'switch')
     point = point_path()
     require(not point.exists(), 'restore_point_exists_use_another_point')
+    producers_idle()
     quiesce()
-    point.mkdir(mode=0o700)
-    for directory in [STATE, HEARTBEAT]:
-        save(point, directory.name + '.outbox.json', (directory / 'outbox.json').read_bytes())
-    save(point, 'baseline.txt', (json.dumps({'timers': timers, 'current': 'old'}) + '\n').encode())
-    state = move('new')
+
+    def baseline():
+        # 先寫在旁邊再改名：回復點要嘛完整、要嘛不存在。
+        partial = point.with_name('.' + point.name)
+        if partial.exists():
+            shutil.rmtree(partial)
+        partial.mkdir(mode=0o700)
+        for directory in [STATE, HEARTBEAT]:
+            save(partial, directory.name + '.outbox.json', outbox(directory)[0])
+        save(partial, 'baseline.txt', (json.dumps({'timers': timers, 'current': 'old'}) + '\n').encode())
+        os.rename(partial, point)
+    state = move('new', baseline)
     return {'status': 'SWITCHED_SENDER_DISABLED', 'restorePoint': str(point), 'current': pointer(), 'eventsRetained': retained(point),
             'timers': timer_facts(), 'state': state}
 
@@ -276,7 +325,9 @@ def verify():
     check_units()
     require(pointer() == 'new', 'current_is_not_jc106')
     wait_idle()
-    result = {'status': 'RUNNING_JC106_SENDER_DISABLED', 'release': tree('new'), 'eventsRetained': retained(point_path()), 'timers': timer_facts()}
+    kept = retained(point_path())
+    require(kept, 'restore_point_missing')
+    result = {'status': 'RUNNING_JC106_SENDER_DISABLED', 'release': tree('new'), 'eventsRetained': kept, 'timers': timer_facts()}
     require(all(t['ActiveState'] == 'active' and t['UnitFileState'] == 'enabled' and t['Next'] not in {'', '0', 'n/a'}
                 for t in result['timers'].values()), 'timer_not_scheduled')
     result['state'] = state_report()
@@ -308,7 +359,7 @@ def rollback():
     quiesce()
     state = move('old')
     return {'status': 'ROLLED_BACK_TO_F22E38AB', 'current': pointer(), 'oldReadsOutbox': checked,
-            'eventsRetained': retained(point_path()) if point_path().exists() else None, 'timers': timer_facts(), 'state': state}
+            'eventsRetained': retained(point_path()), 'timers': timer_facts(), 'state': state}
 
 
 def main():

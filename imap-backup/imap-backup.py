@@ -256,8 +256,22 @@ def git(*args, cwd=None, codes=(0,)):
     return result
 
 
+class Retired(RuntimeError):
+    """本機 clone 已改名留存；這一輪中止，下一輪重新 clone。"""
+
+
+def retire(repo):
+    name = STATE / ('repo.retired-' + time.strftime('%Y%m%dT%H%M%S'))
+    while name.exists():
+        name = name.with_name(name.name + 'x')
+    os.rename(repo, name)
+
+
 def repository(remote):
     repo = STATE / 'repo'
+    if repo.exists() and git('remote', 'get-url', 'origin', cwd=repo).stdout.strip() != remote:
+        # 換了備份目的地：舊的整份留著（可能有沒推出去的 commit），重新 clone 新的。
+        retire(repo)
     if not repo.exists():
         fresh = STATE / 'repo.new'
         shutil.rmtree(fresh, ignore_errors=True)
@@ -265,7 +279,9 @@ def repository(remote):
         rename_new(fresh, repo)
     require(git('remote', 'get-url', 'origin', cwd=repo).stdout.strip() == remote, 'remote_mismatch')
     require(git('symbolic-ref', '--short', 'HEAD', cwd=repo).stdout.strip() == BRANCH, 'branch_mismatch')
-    # 上一輪中途被砍會留下半份未 commit 的檔案；outbox 才是來源，重抄即可。
+    # 上一輪中途被砍會留下鎖檔與半份未 commit 的檔案。這個 repo 只有本服務在寫，outbox 才是來源，重抄即可。
+    for lock in (repo / '.git').rglob('*.lock'):
+        lock.unlink()
     git('rebase', '--abort', cwd=repo, codes=(0, 1, 128))
     git('reset', '--quiet', '--hard', 'HEAD', cwd=repo)
     git('clean', '--quiet', '-fdx', cwd=repo)
@@ -275,9 +291,18 @@ def repository(remote):
 def integrate(repo):
     """把遠端新 commit 併進來；本機有上次沒推成的 commit 就接在後面，不丟。"""
     git('fetch', '--quiet', 'origin', '+refs/heads/' + BRANCH + ':refs/remotes/origin/' + BRANCH, cwd=repo)
-    if git('rebase', '--quiet', 'origin/' + BRANCH, cwd=repo, codes=(0, 1, 128)).returncode != 0:
+    # 同一版每日檔兩邊都備份過（例如開發機先推）：以本機這次收集為準，另一份仍在 git 歷史。
+    if git('rebase', '--quiet', '-X', 'theirs', 'origin/' + BRANCH, cwd=repo, codes=(0, 1, 128)).returncode != 0:
         git('rebase', '--abort', cwd=repo, codes=(0, 1, 128))
-        raise RuntimeError('rebase_conflict')
+        retire(repo)
+        raise Retired('rebase_conflict')
+    # 帳本只增不改：接上遠端之後不得動到遠端已有的批次，不推、留存、下一輪以遠端為準並把那批列拒收。
+    touched = git('diff', '--name-only', '--no-renames', '--diff-filter=MDT', 'origin/' + BRANCH, 'HEAD', '--', 'ledger', cwd=repo).stdout
+    added = git('diff', '--name-only', '--no-renames', '--diff-filter=A', 'origin/' + BRANCH, 'HEAD', '--', 'ledger', cwd=repo).stdout
+    known = set(git('ls-tree', '--name-only', 'origin/' + BRANCH, 'ledger/', cwd=repo).stdout.splitlines())
+    if touched.strip() or any('/'.join(p.split('/')[:2]) in known for p in added.splitlines()):
+        retire(repo)
+        raise Retired('ledger_overwrite_refused')
 
 
 def inside(repo, relative):
@@ -332,6 +357,7 @@ def commit_ledger(repo, outbox, summary):
 
 def publish(repo, attempts=3):
     for attempt in range(attempts):
+        ahead = git('rev-list', '--count', 'origin/' + BRANCH + '..HEAD', cwd=repo).stdout.strip()
         result = git('push', '--quiet', 'origin', 'HEAD:refs/heads/' + BRANCH, cwd=repo, codes=(0, 1, 128))
         if result.returncode == 0:
             break
@@ -343,6 +369,7 @@ def publish(repo, attempts=3):
     head = git('rev-parse', 'HEAD', cwd=repo).stdout.strip()
     remote = git('ls-remote', 'origin', 'refs/heads/' + BRANCH, cwd=repo).stdout.split()
     require(remote and remote[0] == head, 'remote_readback_mismatch')
+    print(f'pushed {ahead} commit(s)', flush=True)
     print(f'remote verified {head}', flush=True)
 
 
@@ -357,6 +384,8 @@ def push():
     repo = repository(remote)
     try:
         integrate(repo)
+    except Retired:
+        raise
     except (RuntimeError, subprocess.TimeoutExpired) as error:
         # 連不上先在本機 commit，下一輪一起推；推送失敗仍會讓本輪回報失敗。
         sys.stderr.write('integrate: ' + reason(error) + '\n')

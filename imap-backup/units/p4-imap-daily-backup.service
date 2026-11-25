@@ -30,6 +30,9 @@ ProtectKernelModules=yes
 ProtectControlGroups=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
+SystemCallArchitectures=native
+# 擋掉用檔案代號直接開檔，白名單才繞不過去。
+SystemCallFilter=~open_by_handle_at
 TemporaryFileSystem=/var/lib:ro /srv:ro
 BindPaths=/var/lib/jcv-imap-backup
 InaccessiblePaths=-/etc/jcv-imap.env -/opt/jcv-imap -/etc/jcv-imap-backup -/etc/nginx -/etc/letsencrypt

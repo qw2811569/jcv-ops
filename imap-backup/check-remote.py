@@ -7,11 +7,13 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 
 INBOX = Path('/home/chenkuichen/.local/share/jcv-imap-ledger-inbox')
 REPOS = {'courses': 'https://github.com/qw2811569/jcv-courses.git', 'dedicated': 'https://github.com/qw2811569/jcv-imap-backup.git'}
+BRANCH = 'data/imap-daily'
 EXPECTED = ['SHA256SUMS', 'latest.json', 'packet.json', 'release.json', 'status.json']
 
 
@@ -23,21 +25,32 @@ def tree(path):
     return {p.relative_to(path).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in path.rglob('*') if p.is_file()}
 
 
-def check(url, inbox):
+def daily_problems(folder):
+    if not folder.is_dir():
+        return ['daily_missing']
+    problems = []
+    sums = dict(reversed(l.split('  ')) for l in (folder / 'SHA256SUMS').read_text().splitlines())
+    if sorted(p.name for p in folder.iterdir()) != EXPECTED or sums != {n: h for n, h in tree(folder).items() if n != 'SHA256SUMS'}:
+        problems.append('daily_format')
+    latest = json.loads((folder / 'latest.json').read_bytes())
+    if (latest['marketTradeDate'], latest['releaseId']) != (folder.parent.name, folder.name):
+        problems.append('daily_identity')
+    return problems
+
+
+def check(url, inbox, previous=None):
     with tempfile.TemporaryDirectory(prefix='p4-backup-check-') as temporary:
         repo = Path(temporary) / 'repo'
-        git('clone', '--quiet', '--single-branch', '--branch', 'data/imap-daily', url, str(repo))
+        git('clone', '--quiet', '--single-branch', '--branch', BRANCH, url, str(repo))
         problems = []
-        row = next((l for l in git('log', '--format=%H\t%an\t%cI\t%s', cwd=repo).splitlines()
-                    if l.split('\t')[1] == 'jcv-imap-backup' and l.split('\t')[3].startswith('data(imap): backup ')), None)
         newest = sorted(p for p in (repo / 'daily').glob('*/*') if p.is_dir())[-1]
-        names = sorted(p.name for p in newest.iterdir())
-        sums = dict(reversed(l.split('  ')) for l in (newest / 'SHA256SUMS').read_text().splitlines())
-        if names != EXPECTED or sums != {n: h for n, h in tree(newest).items() if n != 'SHA256SUMS'}:
-            problems.append('newest_daily_format')
-        latest = json.loads((newest / 'latest.json').read_bytes())
-        if (latest['marketTradeDate'], latest['releaseId']) != (newest.parent.name, newest.name):
-            problems.append('newest_daily_identity')
+        problems += daily_problems(newest)
+        # 驗收要看到「正式機自己做的」每日 commit：作者不同，所以分得出來。
+        produced = [l.split('\t') for l in git('log', '--format=%H\t%an\t%cI\t%s', cwd=repo).splitlines()]
+        produced = [row for row in produced if row[1] == 'jcv-imap-backup' and row[3].startswith('data(imap): backup ')]
+        if produced:
+            day, release = re.fullmatch(r'data\(imap\): backup (\S+) release (\S+)', produced[0][3]).groups()
+            problems += daily_problems(repo / 'daily' / day / release)
         remote = {p.name for p in (repo / 'ledger').glob('batch-*')}
         missing, differs = [], []
         for batch in sorted(inbox.glob('batch-*')):
@@ -47,19 +60,28 @@ def check(url, inbox):
                 differs.append(batch.name)
         if missing or differs:
             problems.append('ledger')
-        return {'status': 'PASS' if not problems else 'FAIL', 'problems': problems, 'head': git('rev-parse', 'HEAD', cwd=repo).strip(),
-                'newestDaily': newest.relative_to(repo).as_posix(), 'productionCommit': row.split('\t') if row else None,
+        history = []
+        if previous:
+            # 專用 repo：舊分支備份過的每個檔都要在。
+            git('fetch', '--quiet', previous, BRANCH, cwd=repo)
+            paths = lambda ref: set(git('ls-tree', '-r', '--name-only', ref, 'daily/', cwd=repo).splitlines())
+            history = sorted(paths('FETCH_HEAD') - paths('HEAD'))
+            if history:
+                problems.append('history')
+        status = 'FAIL' if problems else 'PASS' if produced else 'WAIT_PRODUCTION_DAILY'
+        return {'status': status, 'problems': sorted(set(problems)), 'head': git('rev-parse', 'HEAD', cwd=repo).strip(),
+                'newestDaily': newest.relative_to(repo).as_posix(), 'productionCommit': produced[0] if produced else None,
                 'ledgerBatches': len(remote), 'newestBatch': max(remote, default=None),
-                'inboxBatchesMissing': missing, 'inboxBatchesDiffer': differs}
+                'inboxBatchesMissing': missing, 'inboxBatchesDiffer': differs, 'historyMissing': history[:10]}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--target', choices=sorted(REPOS), required=True)
     args = parser.parse_args()
-    result = check(REPOS[args.target], INBOX)
+    result = check(REPOS[args.target], INBOX, REPOS['courses'] if args.target == 'dedicated' else None)
     print(json.dumps(result, ensure_ascii=False, indent=2))
-    return 0 if result['status'] == 'PASS' else 1
+    return {'PASS': 0, 'WAIT_PRODUCTION_DAILY': 2}.get(result['status'], 1)
 
 
 if __name__ == '__main__':
