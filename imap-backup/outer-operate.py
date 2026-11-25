@@ -22,7 +22,8 @@ MONITOR = ['jcv-imap-reader.service', 'jcv-imap-monitor.service', 'jcv-imap-moni
            'jcv-imap-monitor-heartbeat.service', 'jcv-imap-monitor-heartbeat.timer']
 BACKUP_FILES = ['imap-backup/imap-backup.py', 'imap-backup/known_hosts.github'] + ['imap-backup/units/' + n for n in UNITS]
 JC106_FILES = ['imap-monitor/inspect.py', 'imap-monitor/package.py'] + ['imap-monitor/assets/' + n for n in MONITOR]
-PINNED = sorted(['imap-backup/outer-operate.py', 'imap-backup/control.py', 'imap-monitor/jc106.py'] + BACKUP_FILES + JC106_FILES)
+PINNED = sorted(['imap-backup/outer-operate.py', 'imap-backup/control.py', 'imap-backup/check-remote.py',
+                 'imap-backup/sync-history.py', 'imap-monitor/jc106.py'] + BACKUP_FILES + JC106_FILES)
 CANDIDATE = Path('/home/chenkuichen/.local/share/jcv-monitor-candidates-20261122/round-5/program.tar')
 TAR_SHA = 'a9eb8d72f4e86b0e736f71a8eff06c431d543d7d4561d5a64917cd17ad36e7ae'
 ACTIONS = {'backup': ['inspect', 'install', 'run', 'enable', 'verify', 'rollback'],

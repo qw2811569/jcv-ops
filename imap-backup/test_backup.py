@@ -270,21 +270,27 @@ class Push(Case):
         self.remote.rename(moved)
         self.assertEqual(self.run_once()[0], 1)
         moved.rename(self.remote)
+        # 現役版已換下一版：不會再重寫那個資料夾，所以合併結果必須整檔是其中一份、跟 SHA256SUMS 對得上。
+        self.release('2026-11-25', '20261125-2240-bbbbbbbb', '{"c":1}\n')
         other = self.root / 'dev'
         self.git('clone', '-q', '--branch', self.app.BRANCH, str(self.remote), str(other))
         folder = other / 'daily/2026-11-25/20261125-1510-aaaaaaaa'
         folder.mkdir(parents=True)
         for name in ['latest', 'packet', 'release', 'status']:
-            (folder / (name + '.json')).write_text('{"from":"dev","watchdogAt":"x"}\n')
+            # 多行 JSON 只改最前面一行：逐行合併會拼出兩邊都沒有的檔。
+            (folder / (name + '.json')).write_text('{\n  "from": "dev",\n' + '  "k": 1,\n' * 30 + '  "z": 0\n}\n')
         (folder / 'SHA256SUMS').write_text('dev\n')
         self.git('add', 'daily', cwd=other)
         self.git('commit', '-q', '-m', 'dev backup', cwd=other)
         self.git('push', '-q', 'origin', 'HEAD:' + self.app.BRANCH, cwd=other)
         code, problem, out = self.run_once()
         self.assertEqual((code, problem), (0, ''))
-        self.assertIn('pushed 1 commit(s)', out)
-        self.assertEqual(self.log()[:2], ['data(imap): backup 2026-11-25 release 20261125-1510-aaaaaaaa', 'dev backup'])
-        self.assertEqual(self.show('daily/2026-11-25/20261125-1510-aaaaaaaa/packet.json'), b'{"b":1}\n')
+        self.assertIn('pushed 2 commit(s)', out)
+        self.assertEqual(self.log()[1:3], ['data(imap): backup 2026-11-25 release 20261125-1510-aaaaaaaa', 'dev backup'])
+        base = 'daily/2026-11-25/20261125-1510-aaaaaaaa/'
+        self.assertEqual(self.show(base + 'packet.json'), b'{"b":1}\n')
+        for line in self.show(base + 'SHA256SUMS').decode().splitlines():
+            self.assertEqual(line.split('  ')[0], sha(self.show(base + line.split('  ')[1])))
 
     def test_remote_ledger_batch_is_never_overwritten(self):
         self.batch()
@@ -327,6 +333,33 @@ class Push(Case):
         self.assertEqual(self.run_once()[0], 0)
         self.assertEqual(len(list(self.app.STATE.glob('repo.retired-*'))), 1)
         self.assertIn('20261125-1510-aaaaaaaa', self.git('log', '-1', '--format=%s', self.app.BRANCH, cwd=second))
+
+    def test_interrupted_rebase_is_recovered(self):
+        self.run_once()
+        repo = self.app.STATE / 'repo'
+        self.git('checkout', '-q', '--detach', cwd=repo)
+        (repo / '.git/rebase-merge').mkdir()
+        (repo / '.git/rebase-merge/head-name').write_text('refs/heads/' + self.app.BRANCH)
+        self.release('2026-11-25', '20261125-1510-aaaaaaaa', '{"b":1}\n')
+        self.assertEqual(self.run_once()[0], 0)
+        self.assertIn('20261125-1510-aaaaaaaa', self.log()[0])
+
+    def test_corrupt_clone_is_retired_and_recloned(self):
+        self.run_once()
+        repo = self.app.STATE / 'repo'
+        shutil.rmtree(repo / '.git/objects')
+        self.release('2026-11-25', '20261125-1510-aaaaaaaa', '{"b":1}\n')
+        self.assertEqual(self.run_once()[0], 0)
+        self.assertEqual(len(list(self.app.STATE.glob('repo.retired-*'))), 1)
+
+    def test_guard_failure_never_pushes(self):
+        self.run_once()
+        self.release('2026-11-25', '20261125-1510-aaaaaaaa', '{"b":1}\n')
+        original = self.app.git
+        self.app.git = lambda *a, **k: (_ for _ in ()).throw(RuntimeError('git_lstree_failed')) if a[0] == 'ls-tree' else original(*a, **k)
+        before = self.log()
+        self.assertEqual(self.run_once()[1], 'git_lstree_failed')
+        self.assertEqual(self.log(), before)
 
     def test_leftover_locks_do_not_block(self):
         self.run_once()

@@ -43,7 +43,7 @@ P 'sudo -n cat /etc/jcv-imap-backup/deploy_key.pub'
 
 ```sh
 cd /home/chenkuichen/app/jcv-ops
-C=ca2442ce0f0f916b27545bb51bd444bc802c9ddf97f2d0aef97d895453bd3360
+C=fdb4cee3ed091e980bac7715b5c3bb32f4ee54968c09b1560156a50a784bfd81
 T=dedicated      # 甲=dedicated，乙=courses
 OP="python3 -B imap-backup/outer-operate.py"
 ```
@@ -72,13 +72,13 @@ OP="python3 -B imap-backup/outer-operate.py"
 | B1 | `$OP backup inspect --target $T --expected-control-sha $C` | `"status": "READY"`，`blockers` 空的。這步只讀 | `BLOCKED`：看 `blockers`，見下方對照表。正式機沒有任何變更，不用回退 |
 | B2 | `$OP backup install --target $T --expected-control-sha $C` | `"status": "INSTALLED_TIMER_OFF"` | `STOP foreign_*`／`unreviewed_dropin`／`other_target_installed`：沒有動到既有的東西，**不要跑 B-回退**，停，回報。其他 `STOP`：跑 B-回退 |
 | B3 | `systemctl --user stop p4-imap-daily-backup.timer` | 沒有輸出；`systemctl --user is-active p4-imap-daily-backup.timer` 印 `inactive` | 這只是**暫停**，不是退役。下面任何一步走不下去，就 `systemctl --user start p4-imap-daily-backup.timer`，漏掉的場次會立刻自動補跑 |
-| B4（只有甲） | `git -C /mnt/data/worktrees/jcv-courses-data push https://github.com/qw2811569/jcv-imap-backup.git data/imap-daily:refs/heads/data/imap-daily` | `* [new branch] … -> data/imap-daily` | 第 0 段的 repo 沒建好；建好再跑。只寫新 repo，不影響舊的 |
-| B5 | `$OP backup run --target $T --expected-control-sha $C` | `"status": "RUN_OK_PUSHED"`，`output` 有 `ledger backed up N:` 和 `remote verified <40碼>`。現役那一版若開發機已備份過，每日那行是 `no change (…)`，正常 | `RUN_FAILED`：看 `output`，見對照表。修好再跑一次就好，不會重複 |
+| B4（只有甲） | `python3 -B imap-backup/sync-history.py` | 第一次 `"status": "PUSHED_NEW"`；回退後重來會是 `MERGED` 或 `ALREADY`，都算過 | 失敗多半是第 0 段的 repo 沒建好；建好再跑。只寫新 repo、不 force、不改 jcv-courses，可重跑 |
+| B5 | `$OP backup run --target $T --expected-control-sha $C` | `"status": "RUN_OK_PUSHED"`，`output` 有 `pushed N commit(s)`（N 大於 0）和 `remote verified <40碼>`。第一次會有 `ledger backed up N:`；上次推不出去、這次補推的話會是 `ledger no change`。現役那一版若開發機已備份過，每日那行是 `no change (…)`，正常 | `RUN_FAILED`：看 `output`，見對照表。修好再跑一次就好，不會重複 |
 | B6 | `$OP backup run --target $T --expected-control-sha $C` | `"status": "RUN_OK_NO_CHANGE"`，`output` 有 `pushed 0 commit(s)`。若剛好跨過 :05／:35，watchdog 改了 `status.json`，會是 `RUN_OK_PUSHED`，再跑一次即可 | 同 B5 |
-| B7 | `python3 -B imap-backup/check-remote.py --target $T` | `"status": "WAIT_PRODUCTION_DAILY"`（結束碼 2）或 `"PASS"`，`problems` 空的。它從 GitHub 重新下載，核五個檔的格式與指紋、帳本每一批跟開發機收件匣逐檔相同；甲還會核舊分支備份過的檔案都在 | `FAIL`：不要 enable，貼輸出回報；跑 B-回退，再照 B3 把開發機 timer start 回來 |
-| B8 | `$OP backup enable --target $T --expected-control-sha $C` | `"status": "RUNNING"`，`NextElapseUSecRealtime` 是下一個 17:05／23:20 | `STOP run_before_enable`：回 B5。其他 `STOP`：跑 B-回退＋start 開發機 timer |
-| B9（下一個 17:05 或 23:20 之後） | `$OP backup verify --target $T --expected-control-sha $C` | `"status": "RUNNING"`，`LastTriggerUSec` 是剛才那場，`commits` 最上面是 `jcv-imap-backup … data(imap): backup …` | `STOP last_run_not_verified`：跑 B5 看原因；修不好跑 B-回退＋start 開發機 timer |
-| B10 | `python3 -B imap-backup/check-remote.py --target $T` | `"status": "PASS"`，`productionCommit` 有值。**這是准許停開發機的門檻**：看到正式機自己做的每日 commit，格式與指紋都對 | 還是 `WAIT_PRODUCTION_DAILY`：那場沒有新版（例如休市），等下一場再跑；開發機先不要退役 |
+| B7 | `python3 -B imap-backup/check-remote.py --target $T` | `"status": "WAIT_PRODUCTION_DAILY"`（結束碼 2）或 `"PASS"`，`problems` 空的。它從 GitHub 重新下載，核五個檔的格式與指紋、帳本每一批跟開發機收件匣逐檔相同；甲還會核舊分支備份過的檔案都在 | `FAIL`：不要 enable。`history`：重跑 B4 再重跑 B7。其他：貼輸出回報；跑 B-回退，再照 B3 把開發機 timer start 回來 |
+| B8 | `$OP backup enable --target $T --expected-control-sha $C` | `"status": "RUNNING"`，`NextElapseUSecRealtime` 是下一個 17:05／23:20。如果是回退後再 enable，會先補跑一次漏掉的場次，指令會等它跑完 | `STOP run_before_enable`：回 B5。其他 `STOP`：跑 B-回退＋start 開發機 timer |
+| B9（下一個 17:05 或 23:20 之後） | `$OP backup verify --target $T --expected-control-sha $C` | `"status": "RUNNING"`，`LastTriggerUSec` 是剛才那場，`commits` 三筆裡有 `jcv-imap-backup` 做的 `data(imap): backup …`（同一場先每日、後帳本，所以最上面常是 `ledger`） | `STOP last_run_not_verified`：跑 B5 看原因；修不好跑 B-回退＋start 開發機 timer |
+| B10 | `python3 -B imap-backup/check-remote.py --target $T` | `"status": "PASS"`，`productionCommit` 有值。**這是准許停開發機的門檻**：看到正式機自己做的每日 commit，格式與指紋都對。`inboxBatchesPending` 有東西是正常的：那是正式機上次備份之後才匯出的批次，下一場會帶上 | `WAIT_PRODUCTION_DAILY`：那場沒有新版（例如休市），等下一場再跑。`FAIL`：先跑一次 B5 再跑本步；還是 `FAIL` 就貼輸出回報，**不要退掉正式機、也不要退役開發機**，把開發機 timer start 回來並存即可 |
 
 **B-回退**：`$OP backup rollback --target $T --expected-control-sha $C`，預期 `"status": "ROLLED_BACK"`，三個 unit 都是 `not-found`。會停掉並移除 unit 與程式，保留 `/var/lib/jcv-imap-backup`（裡面可能有還沒推的 commit）、金鑰和帳號。已經推上 GitHub 的 commit 不用動。接著 `systemctl --user start p4-imap-daily-backup.timer`（已經 D1 停用的話照 D1 的回退）。
 
@@ -98,7 +98,9 @@ OP="python3 -B imap-backup/outer-operate.py"
 | `daily_snapshot_racing`、`daily_packet_sha_mismatch`、`daily_reader_denied_*` | 剛好在發布或讀不到。再跑一次 B5；連續三次就回報 |
 | `ledger_rejected` | 某一批帳本格式或指紋不對，只有那批沒備份，其他都已推。貼 `ledgerRejected` 回報 |
 | `remote_batch_differs`、`same_name_different_bytes` | 同名批次內容不同，程式不覆寫。貼輸出回報 |
-| `ledger_overwrite_refused`、`rebase_conflict` | 本機沒推出去的 commit 跟遠端衝突。程式沒推，舊 clone 已改名 `repo.retired-*` 留存。再跑一次 B5 會重新 clone；貼輸出回報 |
+| `ledger_overwrite_refused`、`git_rebase_failed`、`git_diff_failed`、`git_lstree_failed` | 本機沒推出去的 commit 跟遠端接不起來。程式沒推，舊 clone 已改名 `repo.retired-*` 留存。再跑一次 B5 會重新 clone；貼輸出回報 |
+| `export_root_permissions`、`git_reset_failed` 等表上沒有的 | 貼整段輸出回報。多個原因會用 `:` 串在一起 |
+| `backup_still_running` | 備份還在跑，過幾分鐘重跑同一條 |
 | `repository_symlink` | 備份分支裡被放了符號連結。停，回報 |
 | `foreign_*`、`unreviewed_dropin` | 正式機上有同名但不是本案的東西。不要跑 B-回退，停，回報 |
 
@@ -119,12 +121,12 @@ OP="python3 -B imap-backup/outer-operate.py"
 | C1 | `(cd /home/chenkuichen/.local/share/jcv-monitor-candidates-20261122/round-5 && sha256sum -c SHA256SUMS)` | 兩行 `OK` | 停，包被動過 |
 | C2 | `$OP jc106 inspect --expected-control-sha $C` | `"status": "READ_ONLY"`、`"current": "old"`、兩個 timer `active`／`enabled` | `STOP`：只讀步驟，沒有變更。`installed_unit_drift`／`unreviewed_dropin`／`sender_must_stay_disabled` 表示監看被改過，停，回報 |
 | C3 | `$OP jc106 stage --expected-control-sha $C` | `"status": "STAGED"`、`"files": 564`、`"current": "old"`，`newReadsCurrentOutbox` 兩份都有 | `STOP`：服務沒動；可重跑。多出的 release 目錄留著無害 |
-| C4 | `$OP jc106 switch --expected-control-sha $C` | `"status": "SWITCHED_SENDER_DISABLED"`、`"current": "new"`、`"eventsRetained": true` | 結束碼 75 `BUSY_RETRY`：`producer_running` 是主流程正在跑、`poll_still_running` 是當輪監看沒收尾、`deployment_lock_busy` 是有人在部署。都沒有換版、排程照常，等它跑完再重跑同一條。`STOP`：看輸出的 `current`——`old` 代表沒換成、reader 與排程已開回來；`new` 就跑 C-回退 |
-| C5（等過一個整十分，例如 :10） | `$OP jc106 verify --expected-control-sha $C` | `"status": "RUNNING_JC106_SENDER_DISABLED"`、兩份 `reports` 都 `"sender": "disabled"`、`eventsRetained` 為 `true`。`state` 的 `checkedAt` 晚於 C4 | `STOP`：跑 C-回退 |
+| C4 | `$OP jc106 switch --expected-control-sha $C` | `"status": "SWITCHED_SENDER_DISABLED"`、`"current": "new"`、`"eventsRetained": true` | 結束碼 75 `BUSY_RETRY`：`producer_running` 是主流程正在跑、`poll_still_running` 是當輪監看沒收尾、`deployment_lock_busy` 是有人在部署。都沒有換版、排程照常，等它跑完再重跑同一條。`STOP`：看輸出——`current` 是 `old` 且兩個 timer、`reader` 都 `active`，代表沒換成、監看照舊；其他情況（`new`，或有任何一個不是 `active`）就跑 C-回退 |
+| C5（等過一個整十分，例如 :10） | `$OP jc106 verify --expected-control-sha $C` | `"status": "RUNNING_JC106_SENDER_DISABLED"`、兩份 `reports` 都 `"sender": "disabled"`、`eventsRetained` 為 `true`。`state` 的 `checkedAt` 晚於 C4 | 結束碼 75：過一分鐘重跑。`STOP`：跑 C-回退 |
 
 C5 的 `stops` 會列出連續 STOP 事件。`stopObservation` 要等唯讀服務讀到「同一個首場起算的連續 STOP」收據才會補上；當下沒有就不是失敗，等有收據那天再對場次與原因碼。
 
-**C-回退**：`$OP jc106 rollback --expected-control-sha $C`，預期 `"status": "ROLLED_BACK_TO_F22E38AB"`、`"current": "old"`。切換前、切到一半、切換後都能跑，可重跑。它先拿 outbox 副本確認舊版讀得懂才動服務，事件、送達紀錄、心跳與鎖檔都保留。之後要再裝一次，C4、C5 加 `--point jc106-v2`（回復點不能重名）。若 `compat_failed`：舊版讀不了現在的狀態，什麼都沒動，停在新版，回報。其他 `STOP`：看輸出的 `current` 與 `timers`，再跑一次 C-回退；第二次還 `STOP` 就貼輸出回報。只要 `current` 是 `old`，程式會把 reader 和兩個排程都開回來。輸出的 `readerUnavailable: true` 代表那一輪剛好讀到主流程在寫檔，下一個整十分會自己恢復，用 C2 複查。
+**C-回退**：`$OP jc106 rollback --expected-control-sha $C`，預期 `"status": "ROLLED_BACK_TO_F22E38AB"`、`"current": "old"`。切換前、切到一半、切換後都能跑，可重跑。它先拿 outbox 副本確認舊版讀得懂才動服務，事件、送達紀錄、心跳與鎖檔都保留。之後要再裝一次，C4、C5 加 `--point jc106-v2`（回復點不能重名）。若 `compat_failed`：舊版讀不了現在的狀態，什麼都沒動，停在新版，回報。其他 `STOP`：看輸出的 `current` 與 `timers`，再跑一次 C-回退；第二次還 `STOP` 就貼輸出回報。結束碼 75 就過一分鐘重跑。判斷監看有沒有在跑看 `current`、`timers`、`reader` 三個欄位，不要只看 `current`。輸出的 `readerUnavailable: true` 代表那一輪剛好讀到主流程在寫檔，下一個整十分會自己恢復，用 C2 複查。
 
 切換時監看會停一兩分鐘，發布主程式、網站、帳本照常跑。
 

@@ -219,11 +219,11 @@ def producers_idle():
 
 def quiesce():
     """停兩個排程的下一次觸發並等當輪收尾；等不到就把排程還原，不留停擺狀態。"""
-    run('systemctl', 'stop', *TIMERS)
     try:
+        run('systemctl', 'stop', *TIMERS)
         wait_idle()
-    except Busy:
-        run('systemctl', 'start', *TIMERS)
+    except Exception:
+        run('systemctl', 'start', *TIMERS, codes=None)
         raise
 
 

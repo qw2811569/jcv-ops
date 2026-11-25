@@ -97,6 +97,16 @@ class Jc106(unittest.TestCase):
         self.jc.run = lambda *a, **k: self.calls.append(a[1:]) or ''
         self.jc.time = type('T', (), {'monotonic': staticmethod(iter(range(0, 10000, 100)).__next__), 'sleep': staticmethod(lambda _: None)})
 
+    def test_any_quiesce_failure_puts_timers_back(self):
+        def run(*a, **k):
+            self.calls.append(a[1:])
+            if a[1] == 'stop':
+                raise RuntimeError('command_failed')
+        self.jc.run = run
+        with self.assertRaisesRegex(RuntimeError, 'command_failed'):
+            self.jc.quiesce()
+        self.assertEqual(self.calls[-1], ('start', *self.jc.TIMERS))
+
     def test_busy_poll_puts_timers_back(self):
         self.jc.show = lambda unit, prop: '42'
         with self.assertRaises(self.jc.Busy):
@@ -227,10 +237,60 @@ class Remote(unittest.TestCase):
             shutil.rmtree(repo / 'daily/2026-11-25')
             lost = check.check('file://' + str(repo), inbox, 'file://' + str(base / 'ahead'))
             self.assertEqual((lost['problems'], lost['historyMissing']), (['history'], ['daily/2026-11-25/only-old.json']))
+            # 正式機最後一次 commit 之後才出現的批次只算待備份；之前的漏了才算失敗。
+            (inbox / 'batch-20990101T001500+0800-aaaaaaaa').mkdir()
+            result = check.check('file://' + str(repo), inbox)
+            self.assertEqual((result['status'], result['inboxBatchesPending']), ('PASS', ['batch-20990101T001500+0800-aaaaaaaa']))
+            (inbox / 'batch-20200101T001500+0800-aaaaaaaa').mkdir()
+            self.assertEqual(check.check('file://' + str(repo), inbox)['inboxBatchesMissing'], ['batch-20200101T001500+0800-aaaaaaaa'])
+            (inbox / 'batch-20200101T001500+0800-aaaaaaaa').rmdir()
             (inbox / 'batch-x/manifest.json').write_text('{"changed":1}')
             (inbox / 'batch-y').mkdir()
             result = check.check('file://' + str(repo), inbox)
             self.assertEqual((result['status'], result['inboxBatchesDiffer'], result['inboxBatchesMissing']), ('FAIL', ['batch-x'], ['batch-y']))
+
+
+class History(unittest.TestCase):
+    def test_new_then_rerun_then_merge_after_rollback(self):
+        history = load(HERE / 'sync-history.py', 'ops41_history')
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            env = {**os.environ, 'GIT_CONFIG_GLOBAL': '/dev/null'}
+
+            def git(*argv, cwd=None):
+                return subprocess.run(['git', '-c', 'user.name=x', '-c', 'user.email=a@b', *argv], cwd=cwd, check=True,
+                                      capture_output=True, text=True, env=env).stdout.strip()
+
+            def commit(url, path, content):
+                work = base / 'work'
+                git('clone', '-q', '--branch', history.BRANCH, url, str(work))
+                (work / path).parent.mkdir(parents=True, exist_ok=True)
+                (work / path).write_text(content)
+                git('add', '-A', cwd=work)
+                git('commit', '-q', '-m', path, cwd=work)
+                git('push', '-q', 'origin', 'HEAD:' + history.BRANCH, cwd=work)
+                shutil.rmtree(work)
+            seed, old, new = base / 'seed', 'file://' + str(base / 'old.git'), 'file://' + str(base / 'new.git')
+            git('init', '-q', '-b', history.BRANCH, str(seed))
+            (seed / 'a').write_text('a')
+            git('add', '-A', cwd=seed)
+            git('commit', '-q', '-m', 'seed', cwd=seed)
+            git('clone', '-q', '--bare', str(seed), str(base / 'old.git'))
+            git('init', '-q', '--bare', '-b', history.BRANCH, str(base / 'new.git'))
+            first = history.sync(old, new)
+            self.assertEqual((first['status'], first['source']), ('PUSHED_NEW', first['remote']))
+            self.assertEqual(history.sync(old, new)['status'], 'ALREADY')
+            # 回退後重來：兩邊各有對方沒有的 commit，同名檔以新 repo 為準。
+            lines = ['l%d' % i for i in range(40)]
+            commit(new, 'daily/same.json', '\n'.join(['new'] + lines))
+            commit(new, 'ledger/batch', 'prod')
+            commit(old, 'daily/same.json', '\n'.join(lines + ['old']))
+            commit(old, 'daily/only-old.json', 'dev')
+            self.assertEqual(history.sync(old, new)['status'], 'MERGED')
+            show = lambda path: git('show', history.BRANCH + ':' + path, cwd=base / 'new.git')
+            self.assertEqual((show('daily/only-old.json'), show('ledger/batch')), ('dev', 'prod'))
+            self.assertEqual(show('daily/same.json'), '\n'.join(['new'] + lines))
+            self.assertEqual(history.sync(old, new)['status'], 'ALREADY')
 
 
 if __name__ == '__main__':

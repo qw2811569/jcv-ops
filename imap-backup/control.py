@@ -265,6 +265,11 @@ def enable(target):
 
 def verify(target):
     require(installed_target() == target and not drift(target), 'not_installed_or_drift')
+    # enable 若剛好補跑漏掉的場次，備份正在進行；等它跑完再讀，不然會讀到一半。
+    deadline = time.monotonic() + 700
+    while any(show(n, 'ActiveState')['ActiveState'] in ('activating', 'active') for n in (COLLECT, SERVICE)):
+        require(time.monotonic() < deadline, 'backup_still_running')
+        time.sleep(2)
     timer = show(TIMER, 'ActiveState', 'UnitFileState', 'NextElapseUSecRealtime', 'LastTriggerUSec')
     require(timer['ActiveState'] == 'active' and timer['UnitFileState'] == 'enabled'
             and timer['NextElapseUSecRealtime'] not in ('', '0', 'n/a'), 'timer_not_scheduled')

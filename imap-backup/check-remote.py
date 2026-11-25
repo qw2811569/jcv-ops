@@ -4,6 +4,7 @@
 只 clone 到暫存目錄，不寫任何既有 repo。用開發機既有 gh 登入讀私有 repo。
 """
 import argparse
+from datetime import datetime
 import hashlib
 import json
 from pathlib import Path
@@ -52,10 +53,15 @@ def check(url, inbox, previous=None):
             day, release = re.fullmatch(r'data\(imap\): backup (\S+) release (\S+)', produced[0][3]).groups()
             problems += daily_problems(repo / 'daily' / day / release)
         remote = {p.name for p in (repo / 'ledger').glob('batch-*')}
-        missing, differs = [], []
+        # 收件匣 00:40 就拿到新批次，正式機 17:05 才備份：比正式機最後一次 commit 還新的批次只算待備份。
+        last = next((datetime.fromisoformat(l.split('\t')[1]) for l in git('log', '--format=%an\t%cI', cwd=repo).splitlines()
+                     if l.split('\t')[0] == 'jcv-imap-backup'), None)
+        missing, differs, pending = [], [], []
         for batch in sorted(inbox.glob('batch-*')):
             if batch.name not in remote:
-                missing.append(batch.name)
+                stamp = re.match(r'batch-(\d{8}T\d{6}\+0800)-', batch.name)
+                newer = last and stamp and datetime.strptime(stamp.group(1), '%Y%m%dT%H%M%S%z') > last
+                (pending if newer else missing).append(batch.name)
             elif tree(batch) != tree(repo / 'ledger' / batch.name):
                 differs.append(batch.name)
         if missing or differs:
@@ -72,7 +78,8 @@ def check(url, inbox, previous=None):
         return {'status': status, 'problems': sorted(set(problems)), 'head': git('rev-parse', 'HEAD', cwd=repo).strip(),
                 'newestDaily': newest.relative_to(repo).as_posix(), 'productionCommit': produced[0] if produced else None,
                 'ledgerBatches': len(remote), 'newestBatch': max(remote, default=None),
-                'inboxBatchesMissing': missing, 'inboxBatchesDiffer': differs, 'historyMissing': history[:10]}
+                'inboxBatchesMissing': missing, 'inboxBatchesDiffer': differs, 'inboxBatchesPending': pending,
+                'historyMissing': history[:10]}
 
 
 def main():
