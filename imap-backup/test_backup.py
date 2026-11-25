@@ -1,0 +1,307 @@
+#!/usr/bin/env python3
+"""隔離測試：假 reader、假匯出目錄、本機 bare repo；不連 GitHub、不碰正式機。"""
+import contextlib
+import hashlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = Path(__file__).resolve().parent
+GATE = '''import json,sys
+from pathlib import Path
+site = Path(sys.argv[0]).parent / 'site'
+command = sys.stdin.readline().strip()
+if command in ('status', 'latest'):
+    sys.stdout.buffer.write((site / (command + '.json')).read_bytes())
+else:
+    kind, release = command.split(' ')
+    sys.stdout.buffer.write((site / release / (kind + '.json')).read_bytes())
+counter = site / 'race'
+if command == 'release ' + json.loads((site / 'latest.json').read_bytes())['releaseId'] and counter.exists():
+    left = int(counter.read_text())
+    if left:
+        counter.write_text(str(left - 1))
+        (site / 'status.json').write_text(json.dumps({'status': 'normal', 'tick': left}))
+'''
+
+
+def sha(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def load():
+    spec = importlib.util.spec_from_file_location('imap_backup', HERE / 'imap-backup.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class Case(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix='p4-backup-')
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.app = load()
+        self.app.STATE = self.root / 'state'
+        self.app.STATE.mkdir(mode=0o700)
+        self.app.GATE = self.root / 'gate.py'
+        self.app.GATE.write_text(GATE)
+        self.app.EXPORTS = self.root / 'exports'
+        self.app.EXPORTS.mkdir(mode=0o700)
+        self.site = self.root / 'site'
+        self.remote = self.root / 'remote.git'
+        self.app.REMOTES = {str(self.remote)}
+        real_sleep = self.app.time.sleep
+        self.addCleanup(setattr, self.app.time, 'sleep', real_sleep)
+        self.app.time.sleep = lambda _: None
+        self.old = dict(os.environ)
+        self.addCleanup(lambda: (os.environ.clear(), os.environ.update(self.old)))
+        os.environ.update({'IMAP_BACKUP_REMOTE': str(self.remote), 'CREDENTIALS_DIRECTORY': str(self.root)})
+        seed = self.root / 'seed'
+        self.git('init', '-q', '--bare', '-b', self.app.BRANCH, str(self.remote))
+        self.git('init', '-q', '-b', self.app.BRANCH, str(seed))
+        (seed / 'README.md').write_text('seed\n')
+        self.git('add', 'README.md', cwd=seed)
+        self.git('commit', '-q', '-m', 'seed', cwd=seed)
+        self.git('push', '-q', str(self.remote), self.app.BRANCH, cwd=seed)
+        self.release('2026-11-24', '20261124-2240-531138f3')
+
+    def git(self, *args, cwd=None):
+        return subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'core.hooksPath=/dev/null', *args],
+                              cwd=cwd, check=True, capture_output=True, text=True,
+                              env={'PATH': os.environ['PATH'], 'HOME': str(self.root), 'GIT_CONFIG_NOSYSTEM': '1'}).stdout.strip()
+
+    def release(self, day, name, body='{"a":1}\n'):
+        folder = self.site / name
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / 'packet.json').write_text(body)
+        (folder / 'release.json').write_text('{"r":1}\n')
+        (self.site / 'status.json').write_text('{\n  "status": "normal"\n}\n')
+        (self.site / 'latest.json').write_text(json.dumps({'releaseId': name, 'packetSha256': sha(body.encode()),
+                                                           'marketTradeDate': day, 'status': 'normal'}) + '\n')
+
+    def batch(self, stamp='20261125T001529', tail='494e4724', events=({'n': 1},)):
+        path = self.app.EXPORTS / f'batch-{stamp}+0800-{tail}'
+        (path / 'events').mkdir(parents=True, mode=0o700)
+        rows = []
+        for event in events:
+            raw = json.dumps(event).encode()
+            target = path / 'events/daily' / (sha(raw) + '.json')
+            target.parent.mkdir(mode=0o700, exist_ok=True)
+            target.write_bytes(raw)
+            rows.append({'path': 'daily/' + target.name, 'sha256': sha(raw), 'bytes': len(raw)})
+        manifest = json.dumps({'schema': 'imap.ledger-export/v1', 'date': '2026-11-25', 'files': rows}).encode()
+        (path / 'manifest.json').write_bytes(manifest)
+        (path / 'receipt.json').write_text(json.dumps({'manifestSha256': sha(manifest), 'eventCount': len(rows),
+                                                       'bytes': sum(r['bytes'] for r in rows), 'sourceStable': True}))
+        for item in [path, *path.rglob('*')]:
+            item.chmod(0o700 if item.is_dir() else 0o600)
+        return path
+
+    def run_once(self):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.app.collect()
+            code, problem = 0, ''
+            try:
+                self.app.push()
+            except RuntimeError as error:
+                code, problem = 1, str(error)
+        return code, problem, out.getvalue()
+
+    def log(self):
+        return self.git('log', '--format=%s', self.app.BRANCH, cwd=self.remote).splitlines()
+
+    def show(self, path):
+        return subprocess.run(['git', 'show', f'{self.app.BRANCH}:{path}'], cwd=self.remote, check=True, capture_output=True).stdout
+
+
+class Daily(Case):
+    def test_layout_message_and_second_run_is_no_change(self):
+        code, problem, out = self.run_once()
+        self.assertEqual((code, problem), (0, ''))
+        self.assertIn('backed up 2026-11-24 20261124-2240-531138f3', out)
+        self.assertEqual(self.log()[0], 'data(imap): backup 2026-11-24 release 20261124-2240-531138f3')
+        base = 'daily/2026-11-24/20261124-2240-531138f3/'
+        names = self.git('ls-tree', '--name-only', self.app.BRANCH, base, cwd=self.remote).splitlines()
+        self.assertEqual([n[len(base):] for n in names], ['SHA256SUMS', 'latest.json', 'packet.json', 'release.json', 'status.json'])
+        lines = self.show(base + 'SHA256SUMS').decode().splitlines()
+        self.assertEqual([l.split('  ')[1] for l in lines], ['status.json', 'latest.json', 'packet.json', 'release.json'])
+        for line in lines:
+            self.assertEqual(line.split('  ')[0], sha(self.show(base + line.split('  ')[1])))
+        self.assertEqual(self.show(base + 'packet.json'), b'{"a":1}\n')
+        before = self.log()
+        code, _, out = self.run_once()
+        self.assertEqual(code, 0)
+        self.assertIn('no change (2026-11-24 20261124-2240-531138f3)', out)
+        self.assertEqual(self.log(), before)
+
+    def test_race_is_retried_then_consistent(self):
+        (self.site / 'race').write_text('2')
+        code, problem, _ = self.run_once()
+        self.assertEqual((code, problem), (0, ''))
+        self.assertEqual(json.loads(self.show('daily/2026-11-24/20261124-2240-531138f3/status.json')), {'status': 'normal', 'tick': 1})
+
+    def test_endless_race_fails_but_ledger_still_pushed(self):
+        (self.site / 'race').write_text('99')
+        self.batch()
+        code, problem, out = self.run_once()
+        self.assertEqual((code, problem), (1, 'daily_snapshot_racing'))
+        self.assertIn('ledger backed up 1', out)
+        self.assertEqual(self.log()[0], 'data(imap): ledger 1 batch(es) through batch-20261125T001529+0800-494e4724')
+
+    def test_bad_release_id_and_packet_hash_are_refused(self):
+        (self.site / 'latest.json').write_text('{"releaseId":"../../etc","marketTradeDate":"2026-11-24"}')
+        self.assertEqual(self.run_once()[1], 'daily_bad_release_id')
+        self.release('2026-11-24', '20261124-2240-531138f3')
+        (self.site / '20261124-2240-531138f3/packet.json').write_text('{"tampered":1}')
+        self.assertEqual(self.run_once()[1], 'daily_packet_sha_mismatch')
+        self.assertEqual(self.log(), ['seed'])
+
+
+class Ledger(Case):
+    def test_batches_keep_bytes_and_pending_is_skipped(self):
+        path = self.batch()
+        empty = self.batch('20261125T101500', 'aaaaaaaa', events=())
+        (self.app.EXPORTS / '.pending-x').mkdir()
+        code, problem, out = self.run_once()
+        self.assertEqual((code, problem), (0, ''))
+        self.assertIn('ledger backed up 2', out)
+        for item in [p for root in (path, empty) for p in root.rglob('*') if p.is_file()]:
+            self.assertEqual(self.show('ledger/' + item.relative_to(self.app.EXPORTS).as_posix()), item.read_bytes())
+        self.assertIn('ledger no change (2 batches)', self.run_once()[2])
+
+    def test_bad_batch_rejected_daily_and_good_batch_still_pushed(self):
+        good = self.batch()
+        bad = self.batch('20261125T101500', 'bbbbbbbb')
+        next((bad / 'events/daily').iterdir()).write_bytes(b'{"n":2}')
+        code, problem, out = self.run_once()
+        self.assertEqual((code, problem), (1, 'ledger_rejected'))
+        self.assertIn('event_hash_or_bytes', out)
+        self.assertIn('backed up 2026-11-24', out)
+        self.assertEqual(self.git('ls-tree', '--name-only', self.app.BRANCH, 'ledger/', cwd=self.remote), 'ledger/' + good.name)
+
+    def test_symlink_mode_and_changed_bytes_are_refused(self):
+        link = self.batch()
+        target = next((link / 'events/daily').iterdir())
+        raw = target.read_bytes()
+        target.unlink()
+        outside = self.root / 'secret.json'
+        outside.write_bytes(raw)
+        target.symlink_to(outside)
+        self.assertEqual(self.run_once()[1], 'ledger_rejected')
+        target.unlink()
+        target.write_bytes(raw)
+        target.chmod(0o644)
+        self.assertIn('private_mode_required', self.run_once()[2])
+        target.chmod(0o600)
+        self.assertEqual(self.run_once()[0], 0)
+        # 同名批次事後被改成另一份合法內容：拒收，不覆寫已備份的。
+        shutil.rmtree(link)
+        self.batch(events=({'n': 9},))
+        code, problem, out = self.run_once()
+        self.assertEqual((code, problem), (1, 'ledger_rejected'))
+        self.assertIn('same_name_different_bytes', out)
+
+
+class Push(Case):
+    def test_offline_commit_is_kept_and_pushed_next_time(self):
+        self.run_once()
+        moved = self.root / 'offline.git'
+        self.remote.rename(moved)
+        self.release('2026-11-25', '20261125-1510-aaaaaaaa', '{"b":1}\n')
+        code, problem, _ = self.run_once()
+        self.assertEqual((code, problem), (1, 'git_fetch_failed'))
+        moved.rename(self.remote)
+        self.release('2026-11-25', '20261125-2240-bbbbbbbb', '{"c":1}\n')
+        self.assertEqual(self.run_once()[0], 0)
+        self.assertEqual(self.log()[:2], ['data(imap): backup 2026-11-25 release 20261125-2240-bbbbbbbb',
+                                          'data(imap): backup 2026-11-25 release 20261125-1510-aaaaaaaa'])
+
+    def other_writer(self, name):
+        other = self.root / ('other-' + name)
+        self.git('clone', '-q', '--branch', self.app.BRANCH, str(self.remote), str(other))
+        (other / name).write_text('x\n')
+        self.git('add', name, cwd=other)
+        self.git('commit', '-q', '-m', name, cwd=other)
+        self.git('push', '-q', 'origin', 'HEAD:' + self.app.BRANCH, cwd=other)
+
+    def test_other_writer_commits_are_kept(self):
+        self.run_once()
+        self.other_writer('dev.txt')
+        self.release('2026-11-25', '20261125-1510-aaaaaaaa', '{"b":1}\n')
+        self.assertEqual(self.run_once()[0], 0)
+        self.assertEqual(self.log()[:2], ['data(imap): backup 2026-11-25 release 20261125-1510-aaaaaaaa', 'dev.txt'])
+
+    def test_push_race_rebases_and_retries(self):
+        self.run_once()
+        self.release('2026-11-25', '20261125-1510-aaaaaaaa', '{"b":1}\n')
+        original, fired = self.app.integrate, []
+
+        def racing(repo):
+            original(repo)
+            if not fired:
+                fired.append(1)
+                self.other_writer('late.txt')
+        self.app.integrate = racing
+        self.assertEqual(self.run_once()[0], 0)
+        self.assertEqual(self.log()[:2], ['data(imap): backup 2026-11-25 release 20261125-1510-aaaaaaaa', 'late.txt'])
+
+    def test_stale_collect_is_never_reused_and_remote_is_fixed(self):
+        self.run_once()
+        with self.assertRaises(FileNotFoundError):
+            self.app.push()
+        os.environ['IMAP_BACKUP_REMOTE'] = 'git@github.com:someone/else.git'
+        with self.assertRaisesRegex(RuntimeError, 'remote_not_allowed'):
+            self.app.push()
+
+    def test_half_written_worktree_is_repaired(self):
+        self.run_once()
+        repo = self.app.STATE / 'repo'
+        (repo / 'daily/2026-11-24/20261124-2240-531138f3/packet.json').write_text('half')
+        (repo / 'junk').write_text('x')
+        code, _, out = self.run_once()
+        self.assertEqual(code, 0)
+        self.assertIn('no change', out)
+        self.assertFalse((repo / 'junk').exists())
+
+    def test_repository_symlink_is_refused(self):
+        self.run_once()
+        other = self.root / 'evil'
+        self.git('clone', '-q', '--branch', self.app.BRANCH, str(self.remote), str(other))
+        (other / 'ledger').symlink_to('/etc')
+        self.git('add', 'ledger', cwd=other)
+        self.git('commit', '-q', '-m', 'evil', cwd=other)
+        self.git('push', '-q', 'origin', 'HEAD:' + self.app.BRANCH, cwd=other)
+        self.batch()
+        self.assertEqual(self.run_once()[1], 'repository_symlink')
+
+
+class Units(unittest.TestCase):
+    def test_boundaries(self):
+        read = lambda name: (HERE / 'units' / name).read_text()
+        collect, push, timer = (read('p4-imap-daily-backup' + s) for s in ['-collect.service', '.service', '.timer'])
+        self.assertIn('PrivateNetwork=yes', collect)
+        self.assertIn('CapabilityBoundingSet=CAP_DAC_READ_SEARCH\n', collect)
+        self.assertNotIn('deploy_key', collect)
+        self.assertIn('CapabilityBoundingSet=\n', push)
+        self.assertNotIn('/srv/jcv-imap/site', push.split('InaccessiblePaths')[0])
+        self.assertIn('LoadCredential=deploy_key:', push)
+        for text in (collect, push):
+            self.assertIn('UMask=0077', text)
+            self.assertIn('User=jcv-imap-backup', text)
+            self.assertIn('AssertHost=jcv-dev*', text)
+        self.assertIn('OnCalendar=*-*-* 17:05:00 Asia/Taipei', timer)
+        self.assertIn('OnCalendar=*-*-* 23:20:00 Asia/Taipei', timer)
+        self.assertIn('Persistent=true', timer)
+
+
+if __name__ == '__main__':
+    unittest.main()

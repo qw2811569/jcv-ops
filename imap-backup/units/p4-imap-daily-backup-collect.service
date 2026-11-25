@@ -1,0 +1,36 @@
+# 第一段：專用帳號＋只讀能力（CAP_DAC_READ_SEARCH），沒有網路，只能寫自己的 state。
+[Unit]
+Description=P4 IMAP daily backup: read-only collect (no network)
+AssertHost=jcv-dev*
+
+[Service]
+Type=oneshot
+User=jcv-imap-backup
+Group=jcv-imap-backup
+UMask=0077
+StateDirectory=jcv-imap-backup
+StateDirectoryMode=0700
+ExecStart=/usr/bin/python3 -IB /opt/jcv-imap-backup/imap-backup.py collect
+TimeoutStartSec=3min
+KillMode=control-group
+PrivateNetwork=yes
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX
+AmbientCapabilities=CAP_DAC_READ_SEARCH
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+# 白名單檔案系統：讀取能力只用得到這幾個路徑，看不到其他 /etc、/opt、/run、/var 的秘密。
+TemporaryFileSystem=/etc:ro /opt:ro /run:ro /srv:ro /var:ro /mnt:ro
+BindReadOnlyPaths=-/etc/ld.so.cache -/etc/passwd -/etc/group -/etc/localtime
+BindReadOnlyPaths=/opt/jcv-imap/bin /opt/jcv-imap-backup
+BindReadOnlyPaths=/var/lib/jcv-imap/ledger-exports /srv/jcv-imap/site
+BindPaths=/var/lib/jcv-imap-backup
