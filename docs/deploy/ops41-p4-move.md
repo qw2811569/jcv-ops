@@ -91,7 +91,7 @@ OP="python3 -B imap-backup/outer-operate.py"
 | `ledger_exports_unexpected` | 帳本匯出目錄不存在或權限不是 0700。停，回報 |
 | `hostname_assert_would_fail` | 主機名不是 `jcv-dev` 開頭，unit 會拒絕啟動。停，回報 |
 | `timer_active_disable_first` | 已經 enable 過又重裝。要改版先跑 B-回退再從 B1 走 |
-| `other_target_installed` | 已經裝了另一個目的地。先 `$OP backup rollback --target <原本的>`，再從 B1 走；舊目的地的本機 clone 會自動改名留存 |
+| `other_target_installed` | 已經裝了另一個目的地。先 `$OP backup rollback --target <原本的>`，再請本人照第 0 段收回舊金鑰、重新產生並加到新 repo（GitHub 一把金鑰只能配一個 repo），然後從 B1 走；舊目的地的本機 clone 會自動改名留存 |
 | `git_clone_failed` | 第一次連 GitHub 就失敗：金鑰沒加到對的 repo。還沒有本機 commit，修好重跑 B5 |
 | `git_fetch_failed`、`git_push_failed` | 網路問題，或金鑰沒勾 Allow write。commit 已留在本機，修好再跑 B5 會一起推 |
 | `remote_readback_mismatch` | 推上去之後讀回不是同一個 commit（有別人同時在推）。再跑一次 B5 |
