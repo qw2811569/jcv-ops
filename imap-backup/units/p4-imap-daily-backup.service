@@ -1,0 +1,38 @@
+# 第二段：同一專用帳號、零特權、有網路；看不到正式資料，金鑰由 systemd 以 credential 交付。
+[Unit]
+Description=P4 IMAP production daily data backup to GitHub (data/imap-daily)
+AssertHost=jcv-dev*
+Requires=p4-imap-daily-backup-collect.service
+Wants=network-online.target
+After=p4-imap-daily-backup-collect.service network-online.target
+
+[Service]
+Type=oneshot
+User=jcv-imap-backup
+Group=jcv-imap-backup
+UMask=0077
+StateDirectory=jcv-imap-backup
+StateDirectoryMode=0700
+EnvironmentFile=/etc/jcv-imap-backup/backup.conf
+LoadCredential=deploy_key:/etc/jcv-imap-backup/deploy_key
+ExecStart=/usr/bin/python3 -IB /opt/jcv-imap-backup/imap-backup.py push
+TimeoutStartSec=10min
+KillMode=control-group
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+# 擋掉用檔案代號直接開檔，白名單才繞不過去。
+SystemCallFilter=~open_by_handle_at
+TemporaryFileSystem=/var/lib:ro /srv:ro
+BindPaths=/var/lib/jcv-imap-backup
+InaccessiblePaths=-/etc/jcv-imap.env -/opt/jcv-imap -/etc/jcv-imap-backup -/etc/nginx -/etc/letsencrypt

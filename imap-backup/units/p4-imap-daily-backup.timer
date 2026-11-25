@@ -1,0 +1,11 @@
+[Unit]
+Description=P4 IMAP daily backup after early and full runs
+
+[Timer]
+OnCalendar=*-*-* 17:05:00 Asia/Taipei
+OnCalendar=*-*-* 23:20:00 Asia/Taipei
+Persistent=true
+Unit=p4-imap-daily-backup.service
+
+[Install]
+WantedBy=timers.target
