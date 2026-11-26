@@ -1,5 +1,6 @@
 # P2 JAB-5 03c75a14dc03e0fe7d7412c2d7e20b9991b65ee4
 # path	sha256	gitBlob
 workflow/AGENTS.shared.md	603807c552a1e5e39ed2bfad785ab530e6454df1089489e2e5b66b9107a1b1ce	fce99c0ad5af453190625ca1318d30f713e9fae1
-workflow/review-policy.md	150e3bf7e0578cb939d2273559193e406ef4092ddda0993df4b81111f94a9781	f5ed8eac5be1a8cd858f8927b85326015b840e15
+# OPS-46 更新 review-policy.md 的 pin；JAB-5 為原始收錄基線。
+workflow/review-policy.md	4d6a3395a3984f49d08503ea8689c656c9aab00cd4e88f286a010a200b62e911	1c37217873b36e03c053eb575caa3d953a8781b0
 scripts/sync-work-order-rules.mjs	f050e52b0ae67fd92e5f4499302578dad95e6a9d17f970b3213479cec5bd0a6f	e6754bd2681aaeaa0b1ef63e39051b77fde94c0d
