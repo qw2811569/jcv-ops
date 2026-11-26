@@ -8,10 +8,18 @@ lock_error() { lock_log "exit=75 cannot acquire daily-sync lock: $LOCK" >&2; exi
 process_identity() { TZ=UTC0 LC_ALL=C /bin/ps -ww -p "$1" -o lstart= -o command=; }
 
 daily_sync_command() {
-  local command=$1 script=$2 shell
+  local command=$1 script=$2 shell option
   shell=${command%% *}
   [[ ${script##*/} == daily-sync.sh && ${shell##*/} == bash ]] || return 1
-  [[ $command == "$shell $script" || $command == "$shell $script "* ]]
+  command=${command#"$shell "}
+  while [[ $command == [-+]* ]]; do
+    option=${command%% *}
+    command=${command#"$option "}
+    [[ $option == -- ]] && break
+    # Options taking operands (notably -c) are not script invocations here.
+    [[ $option =~ ^[-+][abefhkmnptuvxBCHP]+$ ]] || return 1
+  done
+  [[ $command == "$script" || $command == "$script "* ]]
 }
 
 identity_command() {
@@ -36,18 +44,42 @@ live_owner() {
   fi
 }
 
+# A boot stamp prevents locks left on disk across a reboot matching an old PGID.
+boot_stamp() {
+  if [[ -r /proc/sys/kernel/random/boot_id ]]; then
+    cat /proc/sys/kernel/random/boot_id
+  elif [[ -x /usr/sbin/sysctl ]]; then
+    local value
+    value=$(/usr/sbin/sysctl -n kern.boottime) || return 1
+    [[ $value == *'}'* ]] || return 1
+    printf '%s\n' "${value%%\}*}}"
+  fi
+}
+
+group_has_workers() {
+  local processes
+  # Put the scanner outside the group so it cannot count itself as a worker.
+  processes=$(LC_ALL=C exec /usr/bin/perl -MPOSIX=setpgid -e '
+    defined(setpgid(0, 0)) or exit 2;
+    exec "/bin/ps", "-ax", "-o", "pid=", "-o", "pgid=", "-o", "stat=" or exit 2;
+  ') || return 2
+  /usr/bin/awk -v group="$1" -v orphan_only="$2" '
+    $2 == group && $3 !~ /^Z/ { if ($1 == group) leader=1; else worker=1 }
+    END { exit(!(worker && (!orphan_only || !leader))) }
+  ' <<< "$processes"
+}
+
 orphaned_backup() {
-  local pid=$1 identity=$2 script=$3 command processes
+  local pid=$1 identity=$2 script=$3 command status
   [[ $pid =~ ^[1-9][0-9]*$ && -n $script ]] || return 1
   command=$(identity_command "$identity")
   daily_sync_command "$command" "$script" || return 1
   # A live but different leader means this ID was reused. Ignore zombies: they
   # cannot write and may linger after an interrupted backup (notably on Linux).
-  processes=$(LC_ALL=C /bin/ps -ax -o pid= -o pgid= -o stat=) || lock_error
-  /usr/bin/awk -v group="$pid" '
-    $2 == group && $3 !~ /^Z/ { if ($1 == group) leader=1; else worker=1 }
-    END { exit(!(worker && !leader)) }
-  ' <<< "$processes"
+  group_has_workers "$pid" 1 && return 0
+  status=$?
+  [[ $status == 1 ]] || lock_error
+  return 1
 }
 
 reap_staging() {
@@ -72,8 +104,10 @@ pgid=$(/bin/ps -p "$$" -o pgid=) || lock_error
 if [[ ${pgid//[[:space:]]/} != "$$" ]]; then
   exec /usr/bin/perl -MPOSIX=setpgid -e '
     defined(setpgid(0, 0)) or die "daily-sync: setpgid: $!\n";
-    exec "/bin/bash", @ARGV or die "daily-sync: exec bash: $!\n";
-  ' "$0" "$@"
+    my $trace = shift;
+    exec "/bin/bash", ($trace eq "yes" ? "-x" : ()), "--", @ARGV
+      or die "daily-sync: exec bash: $!\n";
+  ' "$( [[ $- == *x* ]] && echo yes )" "$0" "$@"
 fi
 set +m
 reap_staging
@@ -93,8 +127,9 @@ cleanup_lock() {
 trap cleanup_lock EXIT
 identity=$(process_identity "$$") || lock_error
 daily_sync_command "$(identity_command "$identity")" "$0" || lock_error
+current_boot=$(boot_stamp) || current_boot=
 # The script path denotes the process-group-aware record format.
-printf '%s\n%s\n%s\n' "$$" "$identity" "$0" >"$stage/$marker" || lock_error
+printf '%s\n%s\n%s\n%s\n' "$$" "$identity" "$0" "$current_boot" >"$stage/$marker" || lock_error
 
 acquired=0
 for ((attempt=0; attempt<10; attempt++)); do
@@ -111,15 +146,17 @@ for ((attempt=0; attempt<10; attempt++)); do
   reaped=0
   for owner in "$LOCK"/pid.* "$LOCK"/pid; do
     [[ -f $owner && ! -L $owner ]] || continue
-    pid= identity= script=
-    { IFS= read -r pid; IFS= read -r identity; IFS= read -r script; } 2>/dev/null <"$owner" || :
-    if live_owner "$pid" "$identity" "$script"; then
-      lock_log "exit=75 daily-sync already running (pid=$pid), skip"
-      exit 75
-    fi
-    if orphaned_backup "$pid" "$identity" "$script"; then
-      lock_log "exit=75 daily-sync backup workers still running (pgid=$pid), skip"
-      exit 75
+    pid= identity= script= boot=
+    { IFS= read -r pid; IFS= read -r identity; IFS= read -r script; IFS= read -r boot; } 2>/dev/null <"$owner" || :
+    if [[ -z $boot || -z $current_boot || $boot == "$current_boot" ]]; then
+      if live_owner "$pid" "$identity" "$script"; then
+        lock_log "exit=75 daily-sync already running (pid=$pid), skip"
+        exit 75
+      fi
+      if orphaned_backup "$pid" "$identity" "$script"; then
+        lock_log "exit=75 daily-sync backup workers still running (pgid=$pid), skip"
+        exit 75
+      fi
     fi
     if rm "$owner" 2>/dev/null; then
       reaped=1
@@ -132,6 +169,25 @@ for ((attempt=0; attempt<10; attempt++)); do
   fi
 done
 [[ $acquired == 1 ]] || lock_error
+
+stop_backup() {
+  local signal=$1 status=$2 scan
+  # Ignore the signal sent back to this group leader, and keep the lock even
+  # if a worker traps the signal or needs extra time to finish shutting down.
+  trap '' TERM HUP INT
+  kill -s "$signal" -- "-$$" 2>/dev/null || :
+  while :; do
+    group_has_workers "$$" 0
+    scan=$?
+    [[ $scan == 1 ]] && break
+    sleep 0.2
+  done
+  exit "$status"
+}
+trap 'stop_backup TERM 143' TERM
+trap 'stop_backup HUP 129' HUP
+trap 'stop_backup INT 130' INT
+
 LOG=$HOME/jcv-archive/logs/sync-$(date +%F).log
 HOST=${SYNC_HOST:-jcv-code-dev}
 # The Mac may have just woken up or lost its network: wait for dev, up to WAIT_TRIES x WAIT_SECS (default 12 x 5 min).
@@ -141,7 +197,11 @@ until ssh -o BatchMode=yes -o ConnectTimeout=15 "$HOST" true 2>>"$LOG"; do
   [ $n -ge "${WAIT_TRIES:-12}" ] && { echo "$(date '+%F %T') exit=75 dev unreachable after $n tries log=$LOG"; exit 75; }
   sleep "${WAIT_SECS:-300}"
 done
-"$HOME/jcv-archive/sync-dev-data.sh" >>"$LOG" 2>&1
+# An explicit wait lets Bash run traps promptly. Bash starts asynchronous
+# commands with SIGINT ignored, so restore the default before exec.
+/usr/bin/perl -e '$SIG{INT} = "DEFAULT"; exec {$ARGV[0]} @ARGV or die "daily-sync: exec sync: $!\n"' \
+  "$HOME/jcv-archive/sync-dev-data.sh" >>"$LOG" 2>&1 &
+wait "$!"
 rc=$?
 echo "$(date '+%F %T') exit=$rc $(tail -1 "$LOG" | grep -o 'failed=.*') log=$LOG"
 find "$HOME/jcv-archive/logs" -name 'sync-*.log' -mtime +30 -delete

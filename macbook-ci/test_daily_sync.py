@@ -33,11 +33,19 @@ class DailySyncTest(unittest.TestCase):
         self.sync_calls = home / 'sync-calls'
         self.release = home / 'release'
         self.worker_pid = home / 'worker-pid'
+        self.worker_signal = home / 'worker-signal'
         sync = self.archive / 'sync-dev-data.sh'
         sync.write_text('''#!/bin/bash
 echo sync >> "$HOME/sync-calls"
 if [[ -n $HOLD_SYNC ]]; then
-  printf '%s\n' "$$" > "$HOME/worker-pid.tmp"
+  received() {
+    printf '%s\\n' "$1" > "$HOME/worker-signal.tmp"
+    mv "$HOME/worker-signal.tmp" "$HOME/worker-signal"
+  }
+  trap 'received TERM' TERM
+  trap 'received HUP' HUP
+  trap 'received INT' INT
+  printf '%s\\n' "$$" > "$HOME/worker-pid.tmp"
   mv "$HOME/worker-pid.tmp" "$HOME/worker-pid"
   until [[ -e $HOME/release ]]; do sleep 0.05; done
 fi
@@ -46,15 +54,15 @@ echo failed=0
         sync.chmod(0o700)
 
     def stop(self, process):
-        if process.poll() is None:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                process.kill()  # The script may not have made its own group yet.
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            process.kill()  # The script may not have made its own group yet.
         process.communicate(timeout=5)
 
-    def start(self, hold=False, new_session=True):
-        process = subprocess.Popen(self.argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    def start(self, hold=False, new_session=True, options=()):
+        argv = [self.argv[0], *options, self.argv[1]]
+        process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                    env={**self.env, 'HOLD_SYNC': '1' if hold else ''},
                                    text=True, start_new_session=new_session)
         self.addCleanup(self.stop, process)
@@ -133,6 +141,59 @@ echo failed=0
         self.result(self.start(), 0, 'cleared stale daily-sync lock')
         self.assertFalse(self.lock.exists())
         self.assertEqual(self.sync_calls.read_text().splitlines(), ['sync', 'sync'])
+
+    def check_parent_signal(self, sig):
+        owner = self.start(hold=True)
+        self.wait_for(self.worker_pid.exists)
+        owner.send_signal(sig)
+        # The worker traps the forwarded signal but remains alive until released.
+        self.wait_for(self.worker_signal.exists)
+        self.assertEqual(self.worker_signal.read_text().strip(), sig.name[3:])
+        self.result(self.start(), 75, f'already running (pid={owner.pid}), skip')
+        self.assertTrue(self.lock.is_dir())
+        self.release.touch()
+        output, _ = owner.communicate(timeout=10)
+        self.assertEqual(owner.returncode, 128 + sig, output)
+        self.assert_one_backup()
+
+    def test_parent_only_term_waits_for_worker(self):
+        self.check_parent_signal(signal.SIGTERM)
+
+    def test_parent_only_hup_waits_for_worker(self):
+        self.check_parent_signal(signal.SIGHUP)
+
+    def test_parent_only_int_waits_for_worker(self):
+        self.check_parent_signal(signal.SIGINT)
+
+    def test_stale_boot_stamp_ignores_reused_pgid(self):
+        owner = self.start(hold=True)
+        self.wait_for(self.worker_pid.exists)
+        worker = int(self.worker_pid.read_text())
+        marker, = self.lock.glob('pid.*')
+        fields = marker.read_text().splitlines()
+        self.assertTrue(fields[3], 'expected a boot stamp on macOS and Linux')
+        owner.kill()
+        self.assertEqual(owner.wait(timeout=5), -signal.SIGKILL)
+        self.assertEqual(os.getpgid(worker), owner.pid)
+        # Model a lock from a previous boot whose PGID now has unrelated members.
+        fields[3] = 'previous-boot'
+        marker.write_text('\n'.join(fields) + '\n')
+        self.result(self.start(), 0, 'cleared stale daily-sync lock')
+        self.assertFalse(self.lock.exists())
+
+    def check_bash_options(self, options):
+        owner = self.start(hold=True, options=options)
+        self.wait_for(self.worker_pid.exists)
+        self.result(self.start(), 75, f'already running (pid={owner.pid}), skip')
+        self.release.touch()
+        self.result(owner, 0, 'exit=0')
+        self.assert_one_backup()
+
+    def test_bash_x_invocation(self):
+        self.check_bash_options(('-x',))
+
+    def test_bash_double_dash_invocation(self):
+        self.check_bash_options(('--',))
 
     def test_pid_reused_by_unrelated_process(self):
         self.lock.mkdir()
