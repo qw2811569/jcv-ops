@@ -3,7 +3,6 @@
 set -euo pipefail
 ROOT=$HOME/ci-mac
 export LIMA_HOME=$ROOT/lima
-KIT=/Users/Shared/ops39-kit.3BB9ke/macbook-pilot
 VM=jcv-mac-ci
 LIMACTL=$ROOT/tool/bin/limactl
 RUNNER_VER=2.338.2
@@ -20,8 +19,14 @@ fi
 "$LIMACTL" --version
 
 if ! "$LIMACTL" list -q 2>/dev/null | grep -qx "$VM"; then
+  script_dir=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+  template="$script_dir/../macbook-pilot/lima.yml"
+  if [[ ! -f "$template" || ! -r "$template" ]]; then
+    printf '錯誤：找不到或無法讀取 repo 的 Lima 設定：%s\n' "$template" >&2
+    exit 1
+  fi
   echo "== 建立 VM $VM"
-  { printf 'cpus: 8\nmemory: 8GiB\n'; cat "$KIT/lima.yml"; } > "$ROOT/vm.yml"
+  { printf 'cpus: 8\nmemory: 8GiB\n'; cat "$template"; } > "$ROOT/vm.yml"
   "$LIMACTL" validate "$ROOT/vm.yml"
   "$LIMACTL" create --tty=false --name="$VM" "$ROOT/vm.yml"
 fi
