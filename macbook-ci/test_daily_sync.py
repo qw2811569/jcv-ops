@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+"""Isolated daily-sync locking tests, using the system Bash on macOS and Linux."""
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import tempfile
+import time
+import unittest
+
+
+class DailySyncTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix='daily sync ')
+        self.addCleanup(temporary.cleanup)
+        home = Path(temporary.name)
+        self.archive = home / 'jcv-archive'
+        (self.archive / 'logs').mkdir(parents=True)
+        self.lock = self.archive / '.daily-sync.lock'
+        script = self.archive / 'daily-sync.sh'
+        shutil.copyfile(Path(__file__).with_name(script.name), script)
+        self.argv = ['/bin/bash', str(script)]
+        # The production entry point resets PATH, so define the SSH stub in BASH_ENV.
+        init = home / 'test-init.sh'
+        init.write_text('ssh() { echo ssh >> "$HOME/ssh-calls"; }\n')
+        self.env = {
+            'HOME': str(home), 'BASH_ENV': str(init), 'WAIT_TRIES': '1',
+            # If the stub is not loaded, real ssh rejects this option without connecting.
+            'SYNC_HOST': '-?',
+        }
+        self.ssh_calls = home / 'ssh-calls'
+        self.sync_calls = home / 'sync-calls'
+        self.release = home / 'release'
+        sync = self.archive / 'sync-dev-data.sh'
+        sync.write_text('''#!/bin/bash
+echo sync >> "$HOME/sync-calls"
+if [[ -n $HOLD_SYNC ]]; then
+  until [[ -e $HOME/release ]]; do sleep 0.05; done
+fi
+echo failed=0
+''')
+        sync.chmod(0o700)
+
+    def stop(self, process):
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
+        process.communicate(timeout=5)
+
+    def start(self, hold=False):
+        process = subprocess.Popen(self.argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                   env={**self.env, 'HOLD_SYNC': '1' if hold else ''},
+                                   text=True, start_new_session=True)
+        self.addCleanup(self.stop, process)
+        return process
+
+    def result(self, process, status, message):
+        output, _ = process.communicate(timeout=10)
+        self.assertEqual(process.returncode, status, output)
+        self.assertIn(message, output)
+
+    def assert_one_backup(self):
+        self.assertEqual(self.ssh_calls.read_text().splitlines(), ['ssh'])
+        self.assertEqual(self.sync_calls.read_text().splitlines(), ['sync'])
+        self.assertFalse(self.lock.exists())
+
+    def wait_for(self, condition):
+        deadline = time.monotonic() + 10
+        while not condition():
+            if time.monotonic() >= deadline:
+                self.fail('timed out waiting for fixture')
+            time.sleep(0.02)
+
+    def test_no_lock(self):
+        self.result(self.start(), 0, 'exit=0')
+        self.assert_one_backup()
+
+    def test_recovers_dead_pid(self):
+        owner = self.start(hold=True)
+        self.wait_for(self.sync_calls.exists)
+        marker, = self.lock.glob('pid.*')
+        self.assertEqual(marker.read_text().splitlines()[0], str(owner.pid))
+        self.stop(owner)
+        self.assertEqual(owner.returncode, -signal.SIGKILL)
+        self.assertTrue(marker.exists())
+        self.ssh_calls.unlink()
+        self.sync_calls.unlink()
+        self.result(self.start(), 0, 'cleared stale daily-sync lock')
+        self.assert_one_backup()
+
+    def test_recovers_legacy_empty_lock(self):
+        self.lock.mkdir()
+        self.result(self.start(), 0, 'removed stale empty daily-sync lock')
+        self.assert_one_backup()
+
+    def test_live_owner_returns_75(self):
+        owner = self.start(hold=True)
+        self.wait_for(self.sync_calls.exists)
+        self.result(self.start(), 75, f'already running (pid={owner.pid}), skip')
+        self.assertTrue(self.lock.is_dir())
+        self.release.touch()
+        self.result(owner, 0, 'exit=0')
+        self.assert_one_backup()
+
+    def test_pid_reused_by_unrelated_process(self):
+        self.lock.mkdir()
+        (self.lock / 'pid').write_text(f'{os.getpid()}\n')
+        self.result(self.start(), 0, 'cleared stale daily-sync lock')
+        self.assert_one_backup()
+
+    def test_concurrent_recovery_has_one_winner(self):
+        self.lock.mkdir()
+        (self.lock / 'pid').write_text('999999999\n')
+        contenders = [self.start(hold=True) for _ in range(6)]
+        self.wait_for(lambda: sum(p.poll() is None for p in contenders) <= 1)
+        winner, = [p for p in contenders if p.poll() is None]
+        self.assertTrue(self.lock.is_dir())
+        for process in contenders:
+            if process is not winner:
+                self.result(process, 75, f'already running (pid={winner.pid}), skip')
+        self.release.touch()
+        self.result(winner, 0, 'exit=0')
+        self.assert_one_backup()
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)
