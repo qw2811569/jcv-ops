@@ -28,7 +28,11 @@ SYSTEM = Path('/etc/systemd/system')
 KEY = CONFIG / 'deploy_key'
 COLLECT, SERVICE, TIMER = ('p4-imap-daily-backup-collect.service', 'p4-imap-daily-backup.service', 'p4-imap-daily-backup.timer')
 UNITS = [COLLECT, SERVICE, TIMER]
-JOB_HANDOFF_US = 1_000_000
+COLLECT_HANDOFF_US = 1_000_000
+PUSH_HANDOFF_US = 180_000_000  # push 還要等 network-online；三分鐘是驗收上限，不是 systemd timeout。
+STDOUT_GRACE_US = 2_000_000
+SOURCE_WARNING = ('systemd 249 無法從歷史 journal 證明啟動來源；排程紀錄缺失且手動啟動落在判讀時間窗內，'
+                  '可能被誤認為排程。排程前後各 10 分鐘內不要手動跑 B5／B6。')
 TARGETS = {'courses': 'git@github.com:qw2811569/jcv-courses.git',
            'dedicated': 'git@github.com:qw2811569/jcv-imap-backup.git'}
 GATE = Path('/opt/jcv-imap/bin/imap-reader-gate.py')
@@ -237,15 +241,15 @@ def repo_git(*args):
     return run('runuser', '-u', USER, '--', '/usr/bin/git', '-C', str(STATE / 'repo'), *args).stdout
 
 
-def verified_head(lines):
+def last_verified_sha(lines):
     rows = [m[1] for line in lines if (m := re.fullmatch(r'remote verified ([0-9a-f]{40})', line))]
-    head = repo_git('rev-parse', 'HEAD').strip() if rows and (STATE / 'repo').exists() else None
-    return head if rows and rows[-1] == head else None
+    return rows[-1] if rows else None
 
 
 def last_verified():
     """enable 前確認手動推送過；不用這份不限時間的證據驗收 timer。"""
-    return verified_head(journal(SERVICE, '-n', '400'))
+    verified = last_verified_sha(journal(SERVICE, '-n', '400'))
+    return verified and (STATE / 'repo').exists() and verified == repo_git('rev-parse', 'HEAD').strip()
 
 
 def execute(target):
@@ -308,11 +312,11 @@ def job_failed(rows):
                or row.get('EXIT_STATUS') not in (None, '0') for row in rows)
 
 
-def scheduled_job(events, after):
+def scheduled_job(events, after, max_gap):
     # 249 不提供歷史觸發來源。只認緊接 timer／collect 的第一個 PID 1 start job；
     # 不往後找成功場次。用 v249 已有的 JOB_ID 配對開始與結束，不用 INVOCATION_ID。
     jobs = [row for row in events if row.get('JOB_TYPE') == 'start']
-    require(jobs and 0 <= monotonic_stamp(jobs[0]) - after <= JOB_HANDOFF_US, 'scheduled_run_not_found')
+    require(jobs and 0 <= monotonic_stamp(jobs[0]) - after <= max_gap, 'scheduled_run_not_found')
     start = jobs[0]
     require(start.get('JOB_ID') and 'JOB_RESULT' not in start, 'scheduled_run_not_found')
     end = jobs[1] if len(jobs) > 1 else {}
@@ -327,6 +331,21 @@ def check_job(events, start, end, state, code):
     done = end.get('JOB_RESULT') == 'done'
     require((done or state != 'failed') and not job_failed(rows), code)
     require(done, 'this_run_not_verified')
+
+
+def push_output(rows, started, finished):
+    begin, end = monotonic_stamp(started), monotonic_stamp(finished)
+    invocation = finished.get('INVOCATION_ID')
+    for row in rows:
+        if row.get('_SYSTEMD_UNIT') != SERVICE or not isinstance(row.get('MESSAGE'), str):
+            continue
+        stamp = monotonic_stamp(row)
+        source = row.get('_SYSTEMD_INVOCATION_ID')
+        if invocation and source and source != invocation:
+            continue
+        # stdout 和 PID 1 分開送入 journal。超過結束事件只接受身分相符的輸出。
+        if begin <= stamp <= end or (end < stamp <= end + STDOUT_GRACE_US and invocation and source == invocation):
+            yield row['MESSAGE']
 
 
 def verify(target):
@@ -348,7 +367,8 @@ def verify(target):
     realtime, monotonic = trigger
     if not realtime:
         require(timer_trigger() == trigger, 'timer_trigger_changed')
-        return {'status': 'WAIT_FIRST_RUN', 'reasonCode': 'no_timer_run_yet', 'target': target, 'timer': timer}
+        return {'status': 'WAIT_FIRST_RUN', 'reasonCode': 'no_timer_run_yet', 'target': target, 'timer': timer,
+                'triggerSourceWarning': SOURCE_WARNING}
 
     boot = systemd_usec('', 'Manager', 'UserspaceTimestamp')
     # Persistent stamp 跨 boot 只恢復 realtime；沒有同 boot 的 monotonic 觸發就不能驗收。
@@ -356,25 +376,25 @@ def verify(target):
     run('journalctl', '--sync')
     collect_log, push_log = (run_journal(n, realtime, monotonic) for n in (COLLECT, SERVICE))
     collect_events, push_events = manager_events(collect_log), manager_events(push_log)
-    collect_start, collect_end = scheduled_job(collect_events, monotonic)
+    collect_start, collect_end = scheduled_job(collect_events, monotonic, COLLECT_HANDOFF_US)
     dependency = next((row for row in push_events if row.get('JOB_TYPE') == 'start'), {})
     require(not (dependency.get('JOB_RESULT') == 'dependency'
-                 and 0 <= monotonic_stamp(dependency) - monotonic_stamp(collect_end or collect_start) <= JOB_HANDOFF_US),
+                 and 0 <= monotonic_stamp(dependency) - monotonic_stamp(collect_end or collect_start) <= PUSH_HANDOFF_US),
             'collect_failed')
     check_job(collect_events, collect_start, collect_end, collect['ActiveState'], 'collect_failed')
-    started, finished = scheduled_job(push_events, monotonic_stamp(collect_end))
+    started, finished = scheduled_job(push_events, monotonic_stamp(collect_end), PUSH_HANDOFF_US)
     require(not any(row.get('JOB_TYPE') == 'start' and 'JOB_RESULT' not in row
                     and monotonic_stamp(collect_end) < monotonic_stamp(row) <= monotonic_stamp(started)
                     for row in collect_events), 'scheduled_run_not_found')
     check_job(push_events, started, finished, push['ActiveState'], 'push_failed')
-    # manager 與服務的 journal 欄位不必帶同一個 invocation；只讀這個 oneshot 執行區間的 stdout。
-    lines = [row['MESSAGE'] for row in push_log if row.get('_SYSTEMD_UNIT') == SERVICE
-             and monotonic_stamp(started) <= monotonic_stamp(row) <= monotonic_stamp(finished)
-             and isinstance(row.get('MESSAGE'), str)]
-    require(verified_head(lines), 'this_run_not_verified')
-    commits = repo_git('log', '-3', '--format=%H %an %cI %s').splitlines()
+    lines = list(push_output(push_log, started, finished))
+    verified = last_verified_sha(lines)
+    require(verified and (STATE / 'repo').exists(), 'this_run_not_verified')
+    commits = repo_git('log', '-3', '--format=%H %an %cI %s', 'HEAD').splitlines()
+    require(commits and commits[0].partition(' ')[0] == verified, 'this_run_not_verified')
     require(timer_trigger() == trigger, 'timer_trigger_changed')
-    return {'status': 'RUNNING', 'target': target, 'timer': timer, 'lastLines': lines[-8:], 'commits': commits}
+    return {'status': 'RUNNING', 'target': target, 'timer': timer, 'lastLines': lines[-8:], 'commits': commits,
+            'triggerSourceWarning': SOURCE_WARNING}
 
 
 def rollback(target):

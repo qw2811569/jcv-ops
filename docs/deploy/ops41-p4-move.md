@@ -26,7 +26,7 @@ ARCHIVE_SHARE="$HOME/jcv-archive/jcv-code-dev/local/share"
 CANDIDATE_DIR="$ARCHIVE_SHARE/jcv-monitor-candidates-20261122/round-5"
 INBOX="$ARCHIVE_SHARE/jcv-imap-ledger-inbox"
 T=courses
-C=50130e56ee61e6d53de0355bf5edc2fd657cb1a0156f377d86c03e12a412cac1
+C=5c37d76627de881e4a7a5b709c0bc876ab1268ac35c58bcd3f59cfa58a43816a
 OP() { python3 -B imap-backup/outer-operate.py "$@" --candidate-dir "$CANDIDATE_DIR"; }
 
 cd "$OPS_REPO" && test "$(git branch --show-current)" = main &&
@@ -54,14 +54,16 @@ OP control-sha && test "$(OP control-sha)" = "$C" &&
 | B2 | `OP backup install --target "$T" --expected-control-sha "$C"` | `INSTALLED_TIMER_OFF` | `STOP foreign_*`／`unreviewed_dropin`／`other_target_installed`：不要跑 B-回退，停下回報。其他 `STOP`：跑 B-回退後回報 |
 | B3 | 跳過 | 開發機 timer 已隨停機停止，不用再停 | 不啟動開發機 |
 | B4 | 跳過 | 只有甲案才搬舊歷史 | 不建 repo、不跑 `sync-history.py` |
-| B5 | `OP backup run --target "$T" --expected-control-sha "$C"` | `RUN_OK_PUSHED`，`output` 有 `pushed N commit(s)`（N > 0）和 `remote verified <40碼>`。帳本首推會有 `ledger backed up N:`，補推時可見 `ledger no change`；現役每日版本已備份則每日那行 `no change (…)` 正常 | `RUN_FAILED`：看 `output`，據歷史 B 段訊息表判讀後修正重跑；仍做不下去，跑 B-回退後回報 |
-| B6 | `OP backup run --target "$T" --expected-control-sha "$C"` | `RUN_OK_NO_CHANGE`，`pushed 0 commit(s)`。若碰到 :05／:35 watchdog 改了 `status.json` 而 `RUN_OK_PUSHED`，再跑一次 | 同 B5 |
+| B5（排程前後各 10 分鐘內不要手動跑） | `OP backup run --target "$T" --expected-control-sha "$C"` | `RUN_OK_PUSHED`，`output` 有 `pushed N commit(s)`（N > 0）和 `remote verified <40碼>`。帳本首推會有 `ledger backed up N:`，補推時可見 `ledger no change`；現役每日版本已備份則每日那行 `no change (…)` 正常 | `RUN_FAILED`：看 `output`，據歷史 B 段訊息表判讀後修正重跑；仍做不下去，跑 B-回退後回報 |
+| B6（排程前後各 10 分鐘內不要手動跑） | `OP backup run --target "$T" --expected-control-sha "$C"` | `RUN_OK_NO_CHANGE`，`pushed 0 commit(s)`。若碰到 :05／:35 watchdog 改了 `status.json` 而 `RUN_OK_PUSHED`，避開上述時段再跑一次 | 同 B5 |
 | B7 | `python3 -B imap-backup/check-remote.py --target "$T" --inbox "$INBOX"` | JSON 的 `status` 是 `WAIT_PRODUCTION_DAILY`（結束碼 2）或 `PASS`（結束碼 0），且 `problems` 是 `[]`，才進 B8。這步會從 GitHub 重新取回資料，核五個每日檔的格式與指紋，並逐檔比對帳本批次 | JSON 的 `status` 為 `FAIL`：不要 enable，跑 B-回退後回報。乙案不跑 B4。路徑錯誤或無有效 JSON：照上方驗收門處理 |
 | B8 | `OP backup enable --target "$T" --expected-control-sha "$C"` | `WAIT_FIRST_RUN`（`no_timer_run_yet`）表示 B5／B6 的手動推送已驗證、timer 已啟用，但還沒跑第一場。若有補跑，會等它結束，只有本場驗證成功才回 `RUNNING`。確認 `timer.NextElapseUSecRealtime` 是下個 17:05／23:20（台北時間） | `STOP run_before_enable`：回 B5。其他 `STOP` 依 B9 的原因處理，不當作驗收成功 |
 | B9（下個 17:05 或 23:20 之後） | `OP backup verify --target "$T" --expected-control-sha "$C"` | `RUNNING` 且 `timer.LastTriggerUSec` 是剛才那場，才進 B10。`verify` 只認本次開機中緊接觸發的收集／推送，且推送的 `remote verified` 要與本機 HEAD 相符。每日檔沒變不會建立每日 commit，`commits` 只是最近三筆 | `WAIT_FIRST_RUN`（`no_timer_run_yet`）／`STOP trigger_before_boot`：等本次開機的下一場再跑 B9。`scheduled_run_not_found`：找不到緊接觸發的 job，貼收據回報，不跑 B10 或 B-回退。`collect_failed`／`push_failed`／`this_run_not_verified`：照下方處理。`backup_still_running`／`timer_trigger_changed`：等這場結束再跑 B9。`timer_trigger_unavailable`／`timer_not_scheduled`／其他 `STOP`：停下回報，不進 B10 |
 | B10 | `python3 -B imap-backup/check-remote.py --target "$T" --inbox "$INBOX"` | JSON 的 `status` 是 `PASS`（結束碼 0）、`problems` 是 `[]`、`productionCommit` 有值，才算正式機每日備份驗收完成 | JSON 的 `status` 為 `WAIT_PRODUCTION_DAILY`（結束碼 2）：遠端分支尚無正式機寫入的每日備份 commit；`problems` 是 `[]` 就等下一場（17:05／23:20），**先重跑 B9，通過後再跑 B10**。連續兩場仍是此狀態就回報。JSON 的 `status` 為 `FAIL`：先跑 B5 再跑本步，仍是 `FAIL` 就跑 B-回退後回報。路徑錯誤或無有效 JSON：照上方驗收門處理 |
 
-**B9 查失敗**：`collect_failed` 是收集失敗，`push_failed` 是推送失敗，`this_run_not_verified` 是本場缺成功結束或與 HEAD 相符的驗證。若第一次 B9 回 `this_run_not_verified`，但 journal 裡有本場的 `remote verified`，停下貼收據回報，**不要跑 B-回退**。其他情況可在排程場次之外跑 B5 查原因，修好後等下一場再跑 B9；手動補推不能算排程驗收。確認是備份失敗且修不好，才跑 B-回退後回報。不要在排程觸發前後同時手動啟動備份。
+**B9 觸發來源限制**：systemd 249 的歷史 journal 無法證明是哪一方啟動工作；若本次開機的排程紀錄缺失，時間接近的手動工作仍可能被誤判成排程，收據會以 `triggerSourceWarning` 提醒。**排程前後各 10 分鐘內不要手動跑 B5／B6**。若已在這段時間手動跑過，即使 B9 回 `RUNNING` 也不進 B10；等下一場再驗。
+
+**B9 查失敗**：`collect_failed` 是收集失敗，`push_failed` 是推送失敗，`this_run_not_verified` 是本場缺成功結束或與 HEAD 相符的驗證。若第一次 B9 回 `this_run_not_verified`，但 journal 裡有本場的 `remote verified`，停下貼收據回報，**不要跑 B-回退**。其他情況可避開上述時段跑 B5 查原因，修好後等下一場再跑 B9；手動補推不能算排程驗收。確認是備份失敗且修不好，才跑 B-回退後回報。
 
 **B-回退**：`OP backup rollback --target "$T" --expected-control-sha "$C"`。預期 `ROLLED_BACK`，三個 unit 都是 `not-found`。會停掉並移除本案 unit 與程式，保留 `/var/lib/jcv-imap-backup`（可能有尚未推送的 commit）、金鑰和帳號。已推到 GitHub 的 commit 不動。開發機已停，沒有備援；貼結果回報。遇到外來 unit、未審 drop-in 或已裝其他目的地時，仍遵守 B1／B2 的停止條件，不強行回退或改目的地。
 

@@ -151,7 +151,7 @@ class VerifyBackup(unittest.TestCase):
         (c.STATE / 'repo').mkdir()
         c.installed_target, c.drift, c.identity = lambda: 'courses', lambda _: [], lambda: None
         c.TARGET, c.ACTION = 'courses', 'verify'
-        c.repo_git = lambda *a: self.HEAD if a[0] == 'rev-parse' else 'recent commits\n'
+        c.repo_git = lambda *a: self.HEAD if a[0] == 'rev-parse' else self.HEAD + ' recent commit\n'
         self.trigger = self.TRIGGER
         self.monotonic = self.MONOTONIC
         self.boot = self.TRIGGER - self.MONOTONIC
@@ -232,6 +232,64 @@ class VerifyBackup(unittest.TestCase):
         self.marker()
         result = self.control.verify('courses')
         self.assertEqual((result['status'], result['lastLines']), ('RUNNING', ['remote verified ' + self.HEAD]))
+
+    def test_push_can_wait_for_network_online(self):
+        for delay in (1_200_000, 45_000_000):
+            with self.subTest(delay=delay):
+                base = self.TRIGGER + 2 + delay
+                self.rows[self.control.SERVICE].clear()
+                self.push_job(stamp=base)
+                self.marker(stamp=base + 1)
+                self.push_job('done', base + 2)
+                self.assertEqual(self.control.verify('courses')['status'], 'RUNNING')
+
+    def test_push_outside_network_wait_is_not_attributed(self):
+        base = self.TRIGGER + 2 + 180_000_001
+        self.push_job(stamp=base)
+        self.marker(stamp=base + 1)
+        self.push_job('done', base + 2)
+        with self.assertRaisesRegex(RuntimeError, '^scheduled_run_not_found$'):
+            self.control.verify('courses')
+
+    def test_receipt_warns_when_nearby_manual_run_is_indistinguishable(self):
+        self.successful_job()
+        self.marker()
+        for rows in self.rows.values():
+            for row in rows:
+                for key in ('__REALTIME_TIMESTAMP', '__MONOTONIC_TIMESTAMP'):
+                    row[key] = str(int(row[key]) + 600_000)
+        result = self.control.verify('courses')
+        self.assertEqual(result['status'], 'RUNNING')
+        self.assertIn('可能被誤認為排程', result['triggerSourceWarning'])
+        self.assertIn('10 分鐘', result['triggerSourceWarning'])
+
+    def test_delayed_stdout_from_same_invocation_is_verified(self):
+        self.successful_job()
+        self.marker(stamp=self.TRIGGER + 500_007)
+        self.assertEqual(self.control.verify('courses')['status'], 'RUNNING')
+
+    def test_delayed_stdout_requires_same_invocation_and_service(self):
+        self.successful_job()
+        self.marker(stamp=self.TRIGGER + 8, invocation='manual')
+        self.event(self.control.SERVICE, 'remote verified ' + self.HEAD, self.TRIGGER + 9,
+                   _SYSTEMD_UNIT=self.control.COLLECT, _SYSTEMD_INVOCATION_ID='first')
+        with self.assertRaisesRegex(RuntimeError, '^this_run_not_verified$'):
+            self.control.verify('courses')
+
+    def test_delayed_stdout_outside_grace_is_not_verified(self):
+        self.successful_job()
+        self.marker(stamp=self.TRIGGER + 3_000_008)
+        with self.assertRaisesRegex(RuntimeError, '^this_run_not_verified$'):
+            self.control.verify('courses')
+
+    def test_receipt_uses_one_git_snapshot(self):
+        self.successful_job()
+        self.marker()
+        c = self.control
+        commit = self.HEAD + ' author timestamp subject'
+        c.repo_git = Mock(side_effect=lambda *args: self.HEAD if args[0] == 'rev-parse' else commit + '\n')
+        self.assertEqual(c.verify('courses')['commits'], [commit])
+        c.repo_git.assert_called_once_with('log', '-3', '--format=%H %an %cI %s', 'HEAD')
 
     def test_marker_at_trigger_is_not_after_it(self):
         self.successful_job()
@@ -350,6 +408,27 @@ class VerifyBackup(unittest.TestCase):
         result = self.control.enable('courses')
         self.assertEqual((result['status'], result['reasonCode']), ('WAIT_FIRST_RUN', 'no_timer_run_yet'))
         self.control.run.assert_any_call('systemctl', 'enable', '--now', self.control.TIMER)
+
+    def test_enable_waits_for_queued_catchup_before_verifying(self):
+        c = self.control
+        show = c.show
+        pending = True
+
+        def unit_state(unit, *props):
+            result = show(unit, *props)
+            if unit == c.SERVICE and pending:
+                result['Job'] = '42'
+            return result
+
+        def complete(_):
+            nonlocal pending
+            pending = False
+            self.successful_job()
+            self.marker()
+
+        with patch.object(c, 'show', side_effect=unit_state), patch.object(c.time, 'sleep', side_effect=complete) as wait:
+            self.assertEqual(c.enable('courses')['status'], 'RUNNING')
+        wait.assert_called_once_with(2)
 
 
 class Jc106(unittest.TestCase):
