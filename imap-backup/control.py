@@ -29,8 +29,14 @@ KEY = CONFIG / 'deploy_key'
 COLLECT, SERVICE, TIMER = ('p4-imap-daily-backup-collect.service', 'p4-imap-daily-backup.service', 'p4-imap-daily-backup.timer')
 UNITS = [COLLECT, SERVICE, TIMER]
 COLLECT_HANDOFF_US = 1_000_000
-PUSH_HANDOFF_US = 180_000_000  # push 還要等 network-online；三分鐘是驗收上限，不是 systemd timeout。
-STDOUT_GRACE_US = 2_000_000
+# 兩個受控 unit 的 TimeoutStartSec 不包含等依賴排隊的時間。network-online 沒有本案設定的
+# job timeout，另給 5 分鐘作為驗收的排隊預算；18 分鐘總等待仍低於外層 SSH 的 20 分鐘。
+COLLECT_START_SEC = 3 * 60
+PUSH_START_SEC = 10 * 60
+NETWORK_QUEUE_SEC = 5 * 60
+PUSH_HANDOFF_US = NETWORK_QUEUE_SEC * 1_000_000
+VERIFY_WAIT_SEC = COLLECT_START_SEC + PUSH_START_SEC + NETWORK_QUEUE_SEC
+STDOUT_GRACE_US = 30_000_000  # PID 1 和 stdout 分開入 journal；給忙碌的 journald 短暫收錄餘裕。
 SOURCE_WARNING = ('systemd 249 無法從歷史 journal 證明啟動來源；排程紀錄缺失且手動啟動落在判讀時間窗內，'
                   '可能被誤認為排程。排程前後各 10 分鐘內不要手動跑 B5／B6。')
 TARGETS = {'courses': 'git@github.com:qw2811569/jcv-courses.git',
@@ -335,7 +341,11 @@ def check_job(events, start, end, state, code):
 
 def push_output(rows, started, finished):
     begin, end = monotonic_stamp(started), monotonic_stamp(finished)
-    invocation = finished.get('INVOCATION_ID')
+    invocation = finished.get('INVOCATION_ID') or started.get('INVOCATION_ID')
+    next_start = min((monotonic_stamp(row) for row in manager_events(rows)
+                      if row.get('JOB_TYPE') == 'start' and 'JOB_RESULT' not in row
+                      and row.get('JOB_ID') and row['JOB_ID'] != started['JOB_ID']
+                      and monotonic_stamp(row) >= end), default=end + STDOUT_GRACE_US + 1)
     for row in rows:
         if row.get('_SYSTEMD_UNIT') != SERVICE or not isinstance(row.get('MESSAGE'), str):
             continue
@@ -343,15 +353,15 @@ def push_output(rows, started, finished):
         source = row.get('_SYSTEMD_INVOCATION_ID')
         if invocation and source and source != invocation:
             continue
-        # stdout 和 PID 1 分開送入 journal。超過結束事件只接受身分相符的輸出。
-        if begin <= stamp <= end or (end < stamp <= end + STDOUT_GRACE_US and invocation and source == invocation):
+        # JOB_ID 已配對開始與結束；缺 invocation 時，以該區間與下一個 job 的開始為界。
+        if begin <= stamp <= end + STDOUT_GRACE_US and (stamp < next_start or invocation and source == invocation):
             yield row['MESSAGE']
 
 
 def verify(target):
     require(installed_target() == target and not drift(target), 'not_installed_or_drift')
     # 補跑時 push job 可能還在等 collect，ActiveState 尚未變為 activating。
-    deadline = time.monotonic() + 700
+    deadline = time.monotonic() + VERIFY_WAIT_SEC
     while True:
         trigger = timer_trigger()
         collect, push = (show(n, 'ActiveState', 'Job') for n in (COLLECT, SERVICE))
