@@ -189,8 +189,8 @@ def validate_state(state):
             ({'P1', 'P2', 'P3', 'P4', 'P5'}, {'P1', 'P2', 'P3', 'P4', 'P5', 'RS'}))
     for repo in state['repos']:
         if repo.get('status') == 'retired':
-            require(repo['id'] == 'P5' and repo['path'] is None and repo['alias'] is None,
-                    '退役 P5 不得保留工作入口路徑')
+            require(repo['id'] in ('P2', 'P5') and repo['path'] is None and repo['alias'] is None,
+                    '退役 repo 只限 P2／P5，且不得保留工作入口路徑')
 
 
 
