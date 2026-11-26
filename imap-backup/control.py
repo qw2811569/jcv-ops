@@ -28,6 +28,18 @@ SYSTEM = Path('/etc/systemd/system')
 KEY = CONFIG / 'deploy_key'
 COLLECT, SERVICE, TIMER = ('p4-imap-daily-backup-collect.service', 'p4-imap-daily-backup.service', 'p4-imap-daily-backup.timer')
 UNITS = [COLLECT, SERVICE, TIMER]
+COLLECT_HANDOFF_US = 1_000_000
+# 兩個受控 unit 的 TimeoutStartSec 不包含等依賴排隊的時間。network-online 沒有本案設定的
+# job timeout，另給 5 分鐘排隊預算。timer 到 collect 最多 1 秒，另留 4 秒供輪詢及排程抖動。
+COLLECT_START_SEC = 3 * 60
+PUSH_START_SEC = 10 * 60
+NETWORK_QUEUE_SEC = 5 * 60
+PUSH_HANDOFF_US = NETWORK_QUEUE_SEC * 1_000_000
+VERIFY_WAIT_SEC = COLLECT_START_SEC + PUSH_START_SEC + NETWORK_QUEUE_SEC + COLLECT_HANDOFF_US // 1_000_000 + 4
+STDOUT_GRACE_US = 30_000_000  # PID 1 和 stdout 分開入 journal；給忙碌的 journald 短暫收錄餘裕。
+JOURNAL_RETRY_SEC = 6  # 審查重現 stdout 晚 5 秒入 journal，多留 1 秒後只重讀一次。
+SOURCE_WARNING = ('systemd 249 無法從歷史 journal 證明啟動來源；排程紀錄缺失且手動啟動落在判讀時間窗內，'
+                  '可能被誤認為排程。排程前後各 10 分鐘內不要手動跑 B5／B6。')
 TARGETS = {'courses': 'git@github.com:qw2811569/jcv-courses.git',
            'dedicated': 'git@github.com:qw2811569/jcv-imap-backup.git'}
 GATE = Path('/opt/jcv-imap/bin/imap-reader-gate.py')
@@ -236,11 +248,15 @@ def repo_git(*args):
     return run('runuser', '-u', USER, '--', '/usr/bin/git', '-C', str(STATE / 'repo'), *args).stdout
 
 
+def last_verified_sha(lines):
+    rows = [m[1] for line in lines if (m := re.fullmatch(r'remote verified ([0-9a-f]{40})', line))]
+    return rows[-1] if rows else None
+
+
 def last_verified():
-    """最後一次成功推送的 commit，且本機 HEAD 就是它。"""
-    rows = [l.split()[-1] for l in journal(SERVICE, '-n', '400') if l.startswith('remote verified ')]
-    head = repo_git('rev-parse', 'HEAD').strip() if (STATE / 'repo').exists() else None
-    return head if rows and rows[-1] == head else None
+    """enable 前確認手動推送過；不用這份不限時間的證據驗收 timer。"""
+    verified = last_verified_sha(journal(SERVICE, '-n', '400'))
+    return verified and (STATE / 'repo').exists() and verified == repo_git('rev-parse', 'HEAD').strip()
 
 
 def execute(target):
@@ -263,19 +279,143 @@ def enable(target):
     return verify(target)
 
 
+def systemd_usec(path, interface, prop):
+    base = 'org.freedesktop.systemd1'
+    try:
+        result = run('busctl', 'get-property', base, '/org/freedesktop/systemd1' + path,
+                     base + '.' + interface, prop, codes=None, timeout=20)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise RuntimeError('timer_trigger_unavailable') from error
+    match = re.fullmatch(r't ([0-9]+)', result.stdout.strip())
+    require(result.returncode == 0 and match, 'timer_trigger_unavailable')
+    return int(match[1])
+
+
+def timer_trigger():
+    # systemctl show 的人讀日期不含微秒，不能用它作為 journal 界線。
+    path = '/unit/' + TIMER.replace('-', '_2d').replace('.', '_2e')
+    return tuple(systemd_usec(path, 'Timer', prop) for prop in ('LastTriggerUSec', 'LastTriggerUSecMonotonic'))
+
+
+def monotonic_stamp(row):
+    return int(row['__MONOTONIC_TIMESTAMP'])
+
+
+def run_journal(unit, trigger, monotonic):
+    # 只查當前 boot；CLI 先以整秒縮小範圍，再用 journal 微秒欄位嚴格比較。
+    result = run('journalctl', '--unit=' + unit, '--no-pager', '-b', '-o', 'json',
+                 '--since=@' + str(trigger // 1_000_000))
+    rows = (json.loads(line) for line in result.stdout.splitlines())
+    return [row for row in rows if int(row['__REALTIME_TIMESTAMP']) > trigger and monotonic_stamp(row) > monotonic]
+
+
+def manager_events(rows):
+    return [row for row in rows if row.get('_PID') == '1']
+
+
+def job_failed(rows):
+    return any(row.get('JOB_RESULT') not in (None, 'done')
+               or row.get('UNIT_RESULT') not in (None, 'success')
+               or row.get('EXIT_STATUS') not in (None, '0') for row in rows)
+
+
+def scheduled_job(events, after, max_gap):
+    # 249 不提供歷史觸發來源。只認緊接 timer／collect 的第一個 PID 1 start job；
+    # 不往後找成功場次。用 v249 已有的 JOB_ID 配對開始與結束，不用 INVOCATION_ID。
+    jobs = [row for row in events if row.get('JOB_TYPE') == 'start']
+    require(jobs and 0 <= monotonic_stamp(jobs[0]) - after <= max_gap, 'scheduled_run_not_found')
+    start = jobs[0]
+    require(start.get('JOB_ID') and 'JOB_RESULT' not in start, 'scheduled_run_not_found')
+    end = jobs[1] if len(jobs) > 1 else {}
+    if end.get('JOB_ID') != start['JOB_ID'] or 'JOB_RESULT' not in end:
+        end = {}
+    return start, end
+
+
+def check_job(events, start, end, state, code):
+    rows = [row for row in events if monotonic_stamp(row) >= monotonic_stamp(start)
+            and (not end or monotonic_stamp(row) <= monotonic_stamp(end))]
+    done = end.get('JOB_RESULT') == 'done'
+    require((done or state != 'failed') and not job_failed(rows), code)
+    require(done, 'this_run_not_verified')
+
+
+def push_output(rows, started, finished):
+    begin, end = monotonic_stamp(started), monotonic_stamp(finished)
+    invocation = finished.get('INVOCATION_ID') or started.get('INVOCATION_ID')
+    for row in rows:
+        if row.get('_SYSTEMD_UNIT') != SERVICE or not isinstance(row.get('MESSAGE'), str):
+            continue
+        stamp = monotonic_stamp(row)
+        source = row.get('_SYSTEMD_INVOCATION_ID')
+        if invocation and source and source != invocation:
+            continue
+        # 晚到的 stdout 必須帶 journald 附上的本場 invocation；不從下一場的時間猜歸屬。
+        if begin <= stamp <= end or (end < stamp <= end + STDOUT_GRACE_US and invocation and source == invocation):
+            yield row['MESSAGE']
+
+
 def verify(target):
     require(installed_target() == target and not drift(target), 'not_installed_or_drift')
-    # enable 若剛好補跑漏掉的場次，備份正在進行；等它跑完再讀，不然會讀到一半。
-    deadline = time.monotonic() + 700
-    while any(show(n, 'ActiveState')['ActiveState'] in ('activating', 'active') for n in (COLLECT, SERVICE)):
-        require(time.monotonic() < deadline, 'backup_still_running')
-        time.sleep(2)
+    # 補跑時 push job 可能還在等 collect，ActiveState 尚未變為 activating。
+    deadline = time.monotonic() + VERIFY_WAIT_SEC
+    while True:
+        trigger = timer_trigger()
+        collect, push = (show(n, 'ActiveState', 'Job') for n in (COLLECT, SERVICE))
+        if not any(row['ActiveState'] in ('activating', 'active', 'deactivating')
+                   or row.get('Job') not in (None, '', '0') for row in (collect, push)):
+            break
+        remaining = deadline - time.monotonic()
+        require(remaining > 0, 'backup_still_running')
+        time.sleep(min(2, remaining))
+    # 等補跑結束再讀人讀時間與下次排程。
     timer = show(TIMER, 'ActiveState', 'UnitFileState', 'NextElapseUSecRealtime', 'LastTriggerUSec')
     require(timer['ActiveState'] == 'active' and timer['UnitFileState'] == 'enabled'
             and timer['NextElapseUSecRealtime'] not in ('', '0', 'n/a'), 'timer_not_scheduled')
-    require(show(SERVICE, 'ActiveState')['ActiveState'] != 'failed' and last_verified(), 'last_run_not_verified')
-    return {'status': 'RUNNING', 'target': target, 'timer': timer, 'lastLines': journal(SERVICE, '-n', '8'),
-            'commits': repo_git('log', '-3', '--format=%H %an %cI %s').splitlines()}
+    realtime, monotonic = trigger
+    if not realtime:
+        require(timer_trigger() == trigger, 'timer_trigger_changed')
+        return {'status': 'WAIT_FIRST_RUN', 'reasonCode': 'no_timer_run_yet', 'target': target, 'timer': timer,
+                'triggerSourceWarning': SOURCE_WARNING}
+
+    boot = systemd_usec('', 'Manager', 'UserspaceTimestamp')
+    # Persistent stamp 跨 boot 只恢復 realtime；沒有同 boot 的 monotonic 觸發就不能驗收。
+    require(boot and monotonic and realtime >= boot, 'trigger_before_boot')
+    run('journalctl', '--sync')
+    try:
+        lines, commits = verify_journal(realtime, monotonic, collect, push)
+    except RuntimeError as error:
+        if str(error) != 'this_run_not_verified':
+            raise
+        run('journalctl', '--sync')
+        time.sleep(JOURNAL_RETRY_SEC)
+        require(timer_trigger() == trigger, 'timer_trigger_changed')
+        lines, commits = verify_journal(realtime, monotonic, collect, push)
+    require(timer_trigger() == trigger, 'timer_trigger_changed')
+    return {'status': 'RUNNING', 'target': target, 'timer': timer, 'lastLines': lines[-8:], 'commits': commits,
+            'triggerSourceWarning': SOURCE_WARNING}
+
+
+def verify_journal(realtime, monotonic, collect, push):
+    collect_log, push_log = (run_journal(n, realtime, monotonic) for n in (COLLECT, SERVICE))
+    collect_events, push_events = manager_events(collect_log), manager_events(push_log)
+    collect_start, collect_end = scheduled_job(collect_events, monotonic, COLLECT_HANDOFF_US)
+    dependency = next((row for row in push_events if row.get('JOB_TYPE') == 'start'), {})
+    require(not (dependency.get('JOB_RESULT') == 'dependency'
+                 and 0 <= monotonic_stamp(dependency) - monotonic_stamp(collect_end or collect_start) <= PUSH_HANDOFF_US),
+            'collect_failed')
+    check_job(collect_events, collect_start, collect_end, collect['ActiveState'], 'collect_failed')
+    started, finished = scheduled_job(push_events, monotonic_stamp(collect_end), PUSH_HANDOFF_US)
+    require(not any(row.get('JOB_TYPE') == 'start' and 'JOB_RESULT' not in row
+                    and monotonic_stamp(collect_end) < monotonic_stamp(row) <= monotonic_stamp(started)
+                    for row in collect_events), 'scheduled_run_not_found')
+    check_job(push_events, started, finished, push['ActiveState'], 'push_failed')
+    lines = list(push_output(push_log, started, finished))
+    verified = last_verified_sha(lines)
+    require(verified and (STATE / 'repo').exists(), 'this_run_not_verified')
+    commits = repo_git('log', '-3', '--format=%H %an %cI %s', 'HEAD').splitlines()
+    require(commits and commits[0].partition(' ')[0] == verified, 'this_run_not_verified')
+    return lines, commits
 
 
 def rollback(target):
