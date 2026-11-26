@@ -236,11 +236,15 @@ def repo_git(*args):
     return run('runuser', '-u', USER, '--', '/usr/bin/git', '-C', str(STATE / 'repo'), *args).stdout
 
 
-def last_verified():
-    """最後一次成功推送的 commit，且本機 HEAD 就是它。"""
-    rows = [l.split()[-1] for l in journal(SERVICE, '-n', '400') if l.startswith('remote verified ')]
-    head = repo_git('rev-parse', 'HEAD').strip() if (STATE / 'repo').exists() else None
+def verified_head(lines):
+    rows = [m[1] for line in lines if (m := re.fullmatch(r'remote verified ([0-9a-f]{40})', line))]
+    head = repo_git('rev-parse', 'HEAD').strip() if rows and (STATE / 'repo').exists() else None
     return head if rows and rows[-1] == head else None
+
+
+def last_verified():
+    """enable 前確認手動推送過；不用這份不限時間的證據驗收 timer。"""
+    return verified_head(journal(SERVICE, '-n', '400'))
 
 
 def execute(target):
@@ -263,18 +267,80 @@ def enable(target):
     return verify(target)
 
 
+def timer_trigger():
+    # systemctl show 的人讀日期不含微秒，不能用它作為 journal 界線。
+    path = '/org/freedesktop/systemd1/unit/' + TIMER.replace('-', '_2d').replace('.', '_2e')
+    try:
+        result = run('busctl', 'get-property', 'org.freedesktop.systemd1', path,
+                     'org.freedesktop.systemd1.Timer', 'LastTriggerUSec', codes=None, timeout=20)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise RuntimeError('timer_trigger_unavailable') from error
+    match = re.fullmatch(r't ([0-9]+)', result.stdout.strip())
+    require(result.returncode == 0 and match, 'timer_trigger_unavailable')
+    return int(match[1])
+
+
+def run_journal(unit, trigger):
+    # 只查當前 boot；CLI 先以整秒縮小範圍，再用 journal 微秒欄位嚴格比較。
+    result = run('journalctl', '--unit=' + unit, '--no-pager', '-b', '-o', 'json',
+                 '--since=@' + str(trigger // 1_000_000))
+    rows = (json.loads(line) for line in result.stdout.splitlines())
+    return [row for row in rows if int(row['__REALTIME_TIMESTAMP']) > trigger]
+
+
+def manager_events(rows):
+    return [row for row in rows if row.get('_PID') == '1']
+
+
+def job_failed(rows):
+    return any(row.get('JOB_RESULT') not in (None, 'done')
+               or row.get('UNIT_RESULT') not in (None, 'success')
+               or row.get('EXIT_STATUS') not in (None, '0') for row in rows)
+
+
 def verify(target):
     require(installed_target() == target and not drift(target), 'not_installed_or_drift')
-    # enable 若剛好補跑漏掉的場次，備份正在進行；等它跑完再讀，不然會讀到一半。
+    # 補跑時 push job 可能還在等 collect，ActiveState 尚未變為 activating。
     deadline = time.monotonic() + 700
-    while any(show(n, 'ActiveState')['ActiveState'] in ('activating', 'active') for n in (COLLECT, SERVICE)):
+    while True:
+        trigger = timer_trigger()
+        collect, push = (show(n, 'ActiveState', 'Job') for n in (COLLECT, SERVICE))
+        if not any(row['ActiveState'] in ('activating', 'active', 'deactivating')
+                   or row.get('Job') not in (None, '', '0') for row in (collect, push)):
+            break
         require(time.monotonic() < deadline, 'backup_still_running')
         time.sleep(2)
+    # 等補跑結束再讀人讀時間與下次排程。
     timer = show(TIMER, 'ActiveState', 'UnitFileState', 'NextElapseUSecRealtime', 'LastTriggerUSec')
     require(timer['ActiveState'] == 'active' and timer['UnitFileState'] == 'enabled'
             and timer['NextElapseUSecRealtime'] not in ('', '0', 'n/a'), 'timer_not_scheduled')
-    require(show(SERVICE, 'ActiveState')['ActiveState'] != 'failed' and last_verified(), 'last_run_not_verified')
-    return {'status': 'RUNNING', 'target': target, 'timer': timer, 'lastLines': journal(SERVICE, '-n', '8'),
+    if not trigger:
+        require(timer_trigger() == trigger, 'timer_trigger_changed')
+        return {'status': 'WAIT_FIRST_RUN', 'reasonCode': 'no_timer_run_yet', 'target': target, 'timer': timer}
+
+    run('journalctl', '--sync')
+    collect_log, push_log = (run_journal(n, trigger) for n in (COLLECT, SERVICE))
+    require(timer_trigger() == trigger, 'timer_trigger_changed')
+    collect_events, push_events = manager_events(collect_log), manager_events(push_log)
+    # 第一個 push start job 才屬於這場。後來手動補跑的 marker 不能替代它。
+    jobs = [row for row in push_events if row.get('JOB_TYPE') == 'start']
+    started = next((row for row in jobs if 'JOB_RESULT' not in row), {})
+    finished = next((row for row in jobs if 'JOB_RESULT' in row), {})
+    invocation = started.get('INVOCATION_ID')
+    done = bool(invocation and finished.get('JOB_RESULT') == 'done' and finished.get('INVOCATION_ID') == invocation)
+    if finished:
+        end = int(finished['__REALTIME_TIMESTAMP'])
+        collect_events = [row for row in collect_events if int(row['__REALTIME_TIMESTAMP']) <= end]
+        push_events = [row for row in push_events if int(row['__REALTIME_TIMESTAMP']) <= end]
+    require((done or collect['ActiveState'] != 'failed') and not job_failed(collect_events)
+            and not any(row.get('JOB_RESULT') == 'dependency'
+                        or str(row.get('MESSAGE', '')).startswith('Dependency failed for ')
+                        for row in push_events), 'collect_failed')
+    require((done or push['ActiveState'] != 'failed') and not job_failed(push_events), 'push_failed')
+    lines = [row['MESSAGE'] for row in push_log if row.get('_SYSTEMD_UNIT') == SERVICE
+             and row.get('_SYSTEMD_INVOCATION_ID') == invocation and isinstance(row.get('MESSAGE'), str)]
+    require(done and verified_head(lines), 'this_run_not_verified')
+    return {'status': 'RUNNING', 'target': target, 'timer': timer, 'lastLines': lines[-8:],
             'commits': repo_git('log', '-3', '--format=%H %an %cI %s').splitlines()}
 
 

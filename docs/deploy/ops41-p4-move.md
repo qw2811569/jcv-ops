@@ -26,7 +26,7 @@ ARCHIVE_SHARE="$HOME/jcv-archive/jcv-code-dev/local/share"
 CANDIDATE_DIR="$ARCHIVE_SHARE/jcv-monitor-candidates-20261122/round-5"
 INBOX="$ARCHIVE_SHARE/jcv-imap-ledger-inbox"
 T=courses
-C=9bc60030120d77a88de8587987bb33ef0fc0e556d369e65f47c319f667219b6d
+C=59a4954dd4c3dab903aa09bab16522f47aabd0c63c14d3f9c5914cb9505903d1
 OP() { python3 -B imap-backup/outer-operate.py "$@" --candidate-dir "$CANDIDATE_DIR"; }
 
 cd "$OPS_REPO" && test "$(git branch --show-current)" = main &&
@@ -57,9 +57,9 @@ OP control-sha && test "$(OP control-sha)" = "$C" &&
 | B5 | `OP backup run --target "$T" --expected-control-sha "$C"` | `RUN_OK_PUSHED`，`output` 有 `pushed N commit(s)`（N > 0）和 `remote verified <40碼>`。帳本首推會有 `ledger backed up N:`，補推時可見 `ledger no change`；現役每日版本已備份則每日那行 `no change (…)` 正常 | `RUN_FAILED`：看 `output`，據歷史 B 段訊息表判讀後修正重跑；仍做不下去，跑 B-回退後回報 |
 | B6 | `OP backup run --target "$T" --expected-control-sha "$C"` | `RUN_OK_NO_CHANGE`，`pushed 0 commit(s)`。若碰到 :05／:35 watchdog 改了 `status.json` 而 `RUN_OK_PUSHED`，再跑一次 | 同 B5 |
 | B7 | `python3 -B imap-backup/check-remote.py --target "$T" --inbox "$INBOX"` | JSON 的 `status` 是 `WAIT_PRODUCTION_DAILY`（結束碼 2）或 `PASS`（結束碼 0），且 `problems` 是 `[]`，才進 B8。這步會從 GitHub 重新取回資料，核五個每日檔的格式與指紋，並逐檔比對帳本批次 | JSON 的 `status` 為 `FAIL`：不要 enable，跑 B-回退後回報。乙案不跑 B4。路徑錯誤或無有效 JSON：照上方驗收門處理 |
-| B8 | `OP backup enable --target "$T" --expected-control-sha "$C"` | `RUNNING`，`NextElapseUSecRealtime` 是下個 17:05／23:20（台北時間）。回退後再 enable 會等漏掉的場次補跑完 | `STOP run_before_enable`：回 B5。其他 `STOP`：跑 B-回退後回報 |
-| B9（下個 17:05 或 23:20 之後） | `OP backup verify --target "$T" --expected-control-sha "$C"` | `status` 是 `RUNNING` 且 `timer.LastTriggerUSec` 是剛才那場，才進 B10。每日檔沒變就不會建立每日 commit；`commits` 只是最近三筆，即使沒有本場的 `data(imap): backup …` 也可進 B10。每日備份由 B10 驗收；若連續兩場仍是 `WAIT_PRODUCTION_DAILY`，照 B10 回報 | `STOP last_run_not_verified`：跑 B5 找原因。修不好就跑 B-回退後回報 |
-| B10 | `python3 -B imap-backup/check-remote.py --target "$T" --inbox "$INBOX"` | JSON 的 `status` 是 `PASS`（結束碼 0）、`problems` 是 `[]`、`productionCommit` 有值，才算正式機每日備份驗收完成 | JSON 的 `status` 為 `WAIT_PRODUCTION_DAILY`（結束碼 2）：遠端分支尚無正式機寫入的每日備份 commit；`problems` 是 `[]` 就等下一場（17:05／23:20）再跑本步，連續兩場仍是此狀態就回報。JSON 的 `status` 為 `FAIL`：先跑 B5 再跑本步，仍是 `FAIL` 就跑 B-回退後回報。路徑錯誤或無有效 JSON：照上方驗收門處理 |
+| B8 | `OP backup enable --target "$T" --expected-control-sha "$C"` | `WAIT_FIRST_RUN`（`no_timer_run_yet`）表示 B5／B6 的手動推送已驗證、timer 已啟用，但還沒跑第一場。若有補跑，會等它結束，只有本場驗證成功才回 `RUNNING`。確認 `timer.NextElapseUSecRealtime` 是下個 17:05／23:20（台北時間） | `STOP run_before_enable`：回 B5。其他 `STOP` 依 B9 的原因處理，不當作驗收成功 |
+| B9（下個 17:05 或 23:20 之後） | `OP backup verify --target "$T" --expected-control-sha "$C"` | `RUNNING` 且 `timer.LastTriggerUSec` 是剛才那場，才進 B10。`verify` 只認觸發後且與本機 HEAD 相符的 `remote verified`；每日檔沒變不會建立每日 commit，`commits` 只是最近三筆，不是本場的驗收依據 | `WAIT_FIRST_RUN`（`no_timer_run_yet`）：等第一場結束再跑 B9。`STOP collect_failed`／`push_failed`／`this_run_not_verified`：分別表示收集失敗、推送失敗、或本場沒有與 HEAD 相符的驗證（包括推送沒起來）；跑 B5 查原因，修好後等下一場再跑 B9，不能拿手動補跑當排程驗收。修不好就跑 B-回退後回報。`backup_still_running`／`timer_trigger_changed`：等這場結束再跑 B9。`timer_trigger_unavailable`／`timer_not_scheduled`／其他 `STOP`：停下回報，不進 B10 |
+| B10 | `python3 -B imap-backup/check-remote.py --target "$T" --inbox "$INBOX"` | JSON 的 `status` 是 `PASS`（結束碼 0）、`problems` 是 `[]`、`productionCommit` 有值，才算正式機每日備份驗收完成 | JSON 的 `status` 為 `WAIT_PRODUCTION_DAILY`（結束碼 2）：遠端分支尚無正式機寫入的每日備份 commit；`problems` 是 `[]` 就等下一場（17:05／23:20），**先重跑 B9，通過後再跑 B10**。連續兩場仍是此狀態就回報。JSON 的 `status` 為 `FAIL`：先跑 B5 再跑本步，仍是 `FAIL` 就跑 B-回退後回報。路徑錯誤或無有效 JSON：照上方驗收門處理 |
 
 **B-回退**：`OP backup rollback --target "$T" --expected-control-sha "$C"`。預期 `ROLLED_BACK`，三個 unit 都是 `not-found`。會停掉並移除本案 unit 與程式，保留 `/var/lib/jcv-imap-backup`（可能有尚未推送的 commit）、金鑰和帳號。已推到 GitHub 的 commit 不動。開發機已停，沒有備援；貼結果回報。遇到外來 unit、未審 drop-in 或已裝其他目的地時，仍遵守 B1／B2 的停止條件，不強行回退或改目的地。
 
