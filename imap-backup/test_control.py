@@ -138,6 +138,367 @@ class Backup(unittest.TestCase):
             self.assertTrue((c.SYSTEM / c.SERVICE).exists() and (c.SYSTEM / c.TIMER).exists())
 
 
+class VerifyBackup(unittest.TestCase):
+    TRIGGER = 1795799100123456
+    MONOTONIC = 9_000_000
+    HEAD = 'a' * 40
+
+    def setUp(self):
+        c = self.control = load(HERE / 'control.py', 'ops42_control')
+        self.sleep = Mock()
+        c.time = SimpleNamespace(monotonic=c.time.monotonic, sleep=self.sleep)
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        c.STATE = Path(temporary.name)
+        (c.STATE / 'repo').mkdir()
+        c.installed_target, c.drift, c.identity = lambda: 'courses', lambda _: [], lambda: None
+        c.TARGET, c.ACTION = 'courses', 'verify'
+        c.repo_git = lambda *a: self.HEAD if a[0] == 'rev-parse' else self.HEAD + ' recent commit\n'
+        self.trigger = self.TRIGGER
+        self.monotonic = self.MONOTONIC
+        self.boot = self.TRIGGER - self.MONOTONIC
+        self.states = {unit: 'inactive' for unit in (c.COLLECT, c.SERVICE)}
+        self.rows = {c.COLLECT: [], c.SERVICE: []}
+        self.event(c.COLLECT, 'Starting collect', self.TRIGGER + 1, _PID='1', JOB_TYPE='start', JOB_ID='1')
+        self.event(c.COLLECT, 'Finished collect', self.TRIGGER + 2, _PID='1', JOB_TYPE='start', JOB_ID='1', JOB_RESULT='done')
+        self.marker(stamp=self.TRIGGER - 1)
+        c.run = Mock(side_effect=self.command)
+
+    def marker(self, head=HEAD, stamp=None, invocation='first'):
+        service = self.control.SERVICE
+        self.event(service, 'remote verified ' + head, self.TRIGGER + 4 if stamp is None else stamp,
+                   _SYSTEMD_UNIT=service, _SYSTEMD_INVOCATION_ID=invocation)
+
+    def push_job(self, result=None, stamp=None, invocation='first'):
+        fields = {} if result is None else {'JOB_RESULT': result}
+        self.event(self.control.SERVICE, 'start job', self.TRIGGER + 3 if stamp is None else stamp,
+                   _PID='1', JOB_TYPE='start', JOB_ID='2' if invocation == 'first' else '3', INVOCATION_ID=invocation, **fields)
+
+    def successful_job(self):
+        self.push_job()
+        self.push_job('done', self.TRIGGER + 7)
+
+    def event(self, unit, message, stamp=None, **fields):
+        stamp = self.TRIGGER + 1 if stamp is None else stamp
+        self.rows[unit].append({'__REALTIME_TIMESTAMP': str(stamp),
+                                '__MONOTONIC_TIMESTAMP': str(self.MONOTONIC + stamp - self.TRIGGER),
+                                'MESSAGE': message, **fields})
+
+    def command(self, *args, **kwargs):
+        if args[:2] == ('systemctl', 'show'):
+            unit = args[2]
+            props = ({'ActiveState': 'active', 'UnitFileState': 'enabled', 'NextElapseUSecRealtime': 'next',
+                      'LastTriggerUSec': 'last' if self.trigger else 'n/a'} if unit == self.control.TIMER
+                     else {'ActiveState': self.states[unit], 'Job': '0'})
+            text = '\n'.join(f'{k}={v}' for k, v in props.items() if k in args[-1].split('=', 1)[1].split(','))
+        elif args[0] == 'busctl':
+            return SimpleNamespace(stdout=self.bus_output(args[-1]), returncode=0)
+        elif args[:2] == ('systemctl', 'enable') or args == ('journalctl', '--sync'):
+            text = ''
+        elif args[0] == 'journalctl':
+            rows = self.rows[args[1].split('=', 1)[1]]
+            text = '\n'.join(json.dumps(r) if 'json' in args else r['MESSAGE'] for r in
+                             sorted(rows, key=lambda r: int(r['__MONOTONIC_TIMESTAMP'])))
+        else:
+            self.fail(f'unexpected command: {args}')
+        return SimpleNamespace(stdout=text, returncode=0)
+
+    def bus_output(self, prop):
+        value = {'LastTriggerUSec': self.trigger, 'LastTriggerUSecMonotonic': self.monotonic,
+                 'UserspaceTimestamp': self.boot}[prop]
+        return f't {value}\n'
+
+    def test_collect_failed(self):
+        c = self.control
+        self.states[c.COLLECT] = 'failed'
+        self.rows[c.COLLECT][-1]['JOB_RESULT'] = 'failed'
+        self.event(c.SERVICE, 'Dependency failed for backup.', self.TRIGGER + 3, _PID='1', JOB_TYPE='start', JOB_RESULT='dependency')
+        with self.assertRaisesRegex(RuntimeError, '^collect_failed$'):
+            c.verify('courses')
+
+    def test_push_failed(self):
+        c = self.control
+        self.states[c.SERVICE] = 'failed'
+        self.push_job()
+        self.push_job('failed', self.TRIGGER + 5)
+        with self.assertRaisesRegex(RuntimeError, '^push_failed$'):
+            c.verify('courses')
+
+    def test_previous_success_is_not_this_run(self):
+        self.successful_job()
+        with self.assertRaisesRegex(RuntimeError, '^this_run_not_verified$'):
+            self.control.verify('courses')
+
+    def test_this_run_verified(self):
+        self.successful_job()
+        self.marker()
+        result = self.control.verify('courses')
+        self.assertEqual((result['status'], result['lastLines']), ('RUNNING', ['remote verified ' + self.HEAD]))
+
+    def test_push_can_wait_for_network_online(self):
+        for delay in (1_200_000, 45_000_000, 181_000_000, 299_999_999, 300_000_000):
+            with self.subTest(delay=delay):
+                base = self.TRIGGER + 2 + delay
+                self.rows[self.control.SERVICE].clear()
+                self.push_job(stamp=base)
+                self.marker(stamp=base + 1)
+                self.push_job('done', base + 2)
+                self.assertEqual(self.control.verify('courses')['status'], 'RUNNING')
+
+    def test_push_outside_network_wait_is_not_attributed(self):
+        base = self.TRIGGER + 2 + 300_000_001
+        self.push_job(stamp=base)
+        self.marker(stamp=base + 1)
+        self.push_job('done', base + 2)
+        with self.assertRaisesRegex(RuntimeError, '^scheduled_run_not_found$'):
+            self.control.verify('courses')
+
+    def test_receipt_warns_when_nearby_manual_run_is_indistinguishable(self):
+        self.successful_job()
+        self.marker()
+        for rows in self.rows.values():
+            for row in rows:
+                for key in ('__REALTIME_TIMESTAMP', '__MONOTONIC_TIMESTAMP'):
+                    row[key] = str(int(row[key]) + 600_000)
+        result = self.control.verify('courses')
+        self.assertEqual(result['status'], 'RUNNING')
+        self.assertIn('可能被誤認為排程', result['triggerSourceWarning'])
+        self.assertIn('10 分鐘', result['triggerSourceWarning'])
+
+    def test_delayed_stdout_from_same_invocation_is_verified(self):
+        self.successful_job()
+        self.marker(stamp=self.TRIGGER + 500_007)
+        self.assertEqual(self.control.verify('courses')['status'], 'RUNNING')
+
+    def test_delayed_stdout_uses_job_window_when_completion_has_no_invocation(self):
+        c = self.control
+        for start_id in (None, 'first'):
+            for delay in (500_000, 5_000_000):
+                with self.subTest(start_id=start_id, delay=delay):
+                    self.rows[c.SERVICE].clear()
+                    self.successful_job()
+                    start, finish = self.rows[c.SERVICE]
+                    if start_id is None:
+                        start.pop('INVOCATION_ID')
+                    finish.pop('INVOCATION_ID')
+                    self.marker(stamp=self.TRIGGER + 7 + delay, invocation=start_id)
+                    if start_id:
+                        self.assertEqual(c.verify('courses')['status'], 'RUNNING')
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, '^this_run_not_verified$'):
+                            c.verify('courses')
+
+    def test_manual_marker_logged_before_its_start_is_not_attributed_to_timer(self):
+        c = self.control
+        self.successful_job()
+        for row in self.rows[c.SERVICE]:
+            row.pop('INVOCATION_ID', None)
+        self.marker(stamp=self.TRIGGER + 8, invocation='manual')
+        self.push_job(stamp=self.TRIGGER + 9, invocation='manual')
+        with self.assertRaisesRegex(RuntimeError, '^this_run_not_verified$'):
+            c.verify('courses')
+
+    def test_marker_arriving_after_first_journal_snapshot_is_retried(self):
+        c = self.control
+        self.successful_job()
+
+        def arrive(seconds):
+            self.assertEqual(seconds, 6)
+            calls = [call.args for call in c.run.call_args_list]
+            self.assertEqual(sum(args == ('journalctl', '--sync') for args in calls), 2)
+            self.assertEqual(sum('--unit=' + c.SERVICE in args for args in calls), 1)
+            self.marker(stamp=self.TRIGGER + 5_000_007)
+
+        self.sleep.side_effect = arrive
+        self.assertEqual(c.verify('courses')['status'], 'RUNNING')
+        self.sleep.assert_called_once_with(6)
+
+    def test_delayed_stdout_requires_same_invocation_and_service(self):
+        self.successful_job()
+        self.marker(stamp=self.TRIGGER + 8, invocation='manual')
+        self.event(self.control.SERVICE, 'remote verified ' + self.HEAD, self.TRIGGER + 9,
+                   _SYSTEMD_UNIT=self.control.COLLECT, _SYSTEMD_INVOCATION_ID='first')
+        with self.assertRaisesRegex(RuntimeError, '^this_run_not_verified$'):
+            self.control.verify('courses')
+
+    def test_delayed_stdout_outside_grace_is_not_verified(self):
+        self.successful_job()
+        self.marker(stamp=self.TRIGGER + 30_000_008)
+        with self.assertRaisesRegex(RuntimeError, '^this_run_not_verified$'):
+            self.control.verify('courses')
+
+    def test_receipt_uses_one_git_snapshot(self):
+        self.successful_job()
+        self.marker()
+        c = self.control
+        commit = self.HEAD + ' author timestamp subject'
+        c.repo_git = Mock(side_effect=lambda *args: self.HEAD if args[0] == 'rev-parse' else commit + '\n')
+        self.assertEqual(c.verify('courses')['commits'], [commit])
+        c.repo_git.assert_called_once_with('log', '-3', '--format=%H %an %cI %s', 'HEAD')
+
+    def test_marker_at_trigger_is_not_after_it(self):
+        self.successful_job()
+        self.marker(stamp=self.TRIGGER)
+        with self.assertRaisesRegex(RuntimeError, '^this_run_not_verified$'):
+            self.control.verify('courses')
+
+    def test_marker_must_match_head(self):
+        self.successful_job()
+        self.marker(head='b' * 40)
+        with self.assertRaisesRegex(RuntimeError, '^this_run_not_verified$'):
+            self.control.verify('courses')
+
+    def test_old_failure_is_not_from_this_run(self):
+        self.event(self.control.COLLECT, 'Failed to start', self.TRIGGER - 1, _PID='1', JOB_RESULT='failed')
+        self.successful_job()
+        self.marker()
+        self.assertEqual(self.control.verify('courses')['status'], 'RUNNING')
+
+    def test_later_manual_push_cannot_replace_missing_timer_marker(self):
+        self.successful_job()
+        self.push_job(stamp=self.TRIGGER + 8, invocation='manual')
+        self.marker(stamp=self.TRIGGER + 9, invocation='manual')
+        self.push_job('done', self.TRIGGER + 10, invocation='manual')
+        with self.assertRaisesRegex(RuntimeError, '^this_run_not_verified$'):
+            self.control.verify('courses')
+
+    def test_dependency_failure_even_if_both_units_are_inactive(self):
+        self.event(self.control.SERVICE, 'Job failed', self.TRIGGER + 3, _PID='1', JOB_TYPE='start', JOB_RESULT='dependency')
+        self.marker(stamp=self.TRIGGER + 4)  # 後續手動補推不會洗掉本場失敗
+        with self.assertRaisesRegex(RuntimeError, '^collect_failed$'):
+            self.control.verify('courses')
+
+    def test_collect_exit_failure_survives_unit_unload(self):
+        self.rows[self.control.COLLECT].pop()
+        self.event(self.control.COLLECT, 'Main process exited', self.TRIGGER + 2, _PID='1', EXIT_STATUS='1')
+        with self.assertRaisesRegex(RuntimeError, '^collect_failed$'):
+            self.control.verify('courses')
+
+    def test_push_exit_failure_even_after_marker(self):
+        self.push_job()
+        self.marker()
+        self.event(self.control.SERVICE, 'Main process exited', self.TRIGGER + 5, _PID='1', EXIT_STATUS='1')
+        self.push_job('failed', self.TRIGGER + 6)
+        with self.assertRaisesRegex(RuntimeError, '^push_failed$'):
+            self.control.verify('courses')
+
+    def test_timer_trigger_changes_during_verification(self):
+        c = self.control
+        self.successful_job()
+        self.marker()
+        repo_git = c.repo_git
+
+        def git(*args):
+            if args[0] == 'log':
+                self.trigger += 2
+            return repo_git(*args)
+
+        c.repo_git = git
+        with self.assertRaisesRegex(RuntimeError, '^timer_trigger_changed$'):
+            c.verify('courses')
+
+    def test_persistent_trigger_before_boot_cannot_adopt_manual_job(self):
+        self.boot = self.TRIGGER + 1
+        self.monotonic = 0
+        self.successful_job()  # 目前 boot 的 journal 只有後來成功的手動 B5
+        self.marker()
+        with self.assertRaisesRegex(RuntimeError, '^trigger_before_boot$'):
+            self.control.verify('courses')
+
+    def test_missing_scheduled_job_cannot_adopt_late_manual_job(self):
+        self.successful_job()
+        self.marker()
+        for rows in self.rows.values():
+            for row in rows:
+                for key in ('__REALTIME_TIMESTAMP', '__MONOTONIC_TIMESTAMP'):
+                    row[key] = str(int(row[key]) + 20_000_000)
+        with self.assertRaisesRegex(RuntimeError, '^scheduled_run_not_found$'):
+            self.control.verify('courses')
+
+    def test_native_systemd_255(self):
+        fixture = json.loads((HERE / 'test-systemd-255.json').read_text())
+        c = self.control
+        for name, case in fixture['cases'].items():
+            for drop_invocation in (False, True):
+                with self.subTest(name=name, drop_invocation=drop_invocation):
+                    c.COLLECT, c.SERVICE, c.TIMER = case['units']
+                    self.states = {unit: 'inactive' for unit in (c.COLLECT, c.SERVICE)}
+                    self.rows = {unit: [dict(r) for r in rows] for unit, rows in case['journal'].items()}
+                    if drop_invocation:
+                        for rows in self.rows.values():
+                            for row in rows:
+                                row.pop('INVOCATION_ID', None)
+                                row.pop('_SYSTEMD_INVOCATION_ID', None)
+                    bus = {'LastTriggerUSec': case['trigger'], 'LastTriggerUSecMonotonic': case['triggerMonotonic'],
+                           'UserspaceTimestamp': fixture['userspace']}
+                    with patch.object(self, 'bus_output', side_effect=bus.__getitem__):
+                        if name == 'success':
+                            self.assertEqual(c.verify('courses')['status'], 'RUNNING')
+                        else:
+                            with self.assertRaisesRegex(RuntimeError, '^' + name + '$'):
+                                c.verify('courses')
+
+    def test_unavailable_trigger_is_not_first_run(self):
+        def unavailable(*args, **kwargs):
+            if args[0] == 'busctl':
+                return SimpleNamespace(stdout='', returncode=1)
+            return self.command(*args, **kwargs)
+
+        self.control.run.side_effect = unavailable
+        with self.assertRaisesRegex(RuntimeError, '^timer_trigger_unavailable$'):
+            self.control.verify('courses')
+
+    def test_enable_before_first_timer_run(self):
+        self.trigger = 0
+        result = self.control.enable('courses')
+        self.assertEqual((result['status'], result['reasonCode']), ('WAIT_FIRST_RUN', 'no_timer_run_yet'))
+        self.control.run.assert_any_call('systemctl', 'enable', '--now', self.control.TIMER)
+
+    def test_enable_waits_for_queued_catchup_before_verifying(self):
+        c = self.control
+        show = c.show
+        elapsed = 0
+
+        def unit_state(unit, *props):
+            result = show(unit, *props)
+            if unit == c.SERVICE and elapsed < 1080.7:
+                result['Job'] = '42'
+            return result
+
+        def advance(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+            if elapsed == 1082:
+                self.successful_job()
+                self.marker()
+
+        with patch.object(c, 'show', side_effect=unit_state), patch.object(c, 'time', SimpleNamespace(
+                monotonic=lambda: elapsed, sleep=advance)):
+            self.assertEqual(c.enable('courses')['status'], 'RUNNING')
+        self.assertEqual(elapsed, 1082)
+
+    def test_enable_stops_waiting_at_catchup_budget(self):
+        c = self.control
+        show = c.show
+        elapsed = 0
+
+        def unit_state(unit, *props):
+            result = show(unit, *props)
+            if unit == c.SERVICE:
+                result['Job'] = '42'
+            return result
+
+        def advance(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+        with patch.object(c, 'show', side_effect=unit_state), patch.object(c, 'time', SimpleNamespace(
+                monotonic=lambda: elapsed, sleep=advance)):
+            with self.assertRaisesRegex(RuntimeError, '^backup_still_running$'):
+                c.enable('courses')
+        self.assertEqual(elapsed, 1085)
+
+
 class Jc106(unittest.TestCase):
     def setUp(self):
         self.jc = load(HERE.parent / 'imap-monitor/jc106.py', 'ops41_jc106', INSPECT={}, OLD={}, NEW={}, ASSETS={},

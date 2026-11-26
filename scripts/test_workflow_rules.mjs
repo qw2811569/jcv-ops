@@ -8,8 +8,8 @@ import { SOURCE_ROOT, commonRules, hash, renderRules } from './sync-work-order-r
 import { audit, PINNED_FILES, renderExisting, verifySources } from './audit-workflow-rules.mjs'
 
 const PINS = {
-  'workflow/AGENTS.shared.md': '8c208cde39eab534ea5effbe27d7f1c8f7daaa00ee9f3b0433fb76cc8d982d9c',
-  'workflow/review-policy.md': '8b72f8213cbce4736bebea239ceeda747246b7c2a4ba27250d869b76df1944b7',
+  'workflow/AGENTS.shared.md': 'aa40ab973b6b441181ad7fcf03d84a5da3898574f8ed60620f3fd1c2ed3c8771',
+  'workflow/review-policy.md': '067a77787330b108c4a8585de2c08e412008f6701ecfff23efbd0f47b2c231c4',
   'scripts/sync-work-order-rules.mjs': 'f050e52b0ae67fd92e5f4499302578dad95e6a9d17f970b3213479cec5bd0a6f'
 }
 const BEGIN = '<!-- jcv-work-order:begin -->', END = '<!-- jcv-work-order:end -->'
@@ -36,7 +36,7 @@ function fixture(t) {
 test('三個來源檔與獨立固定 SHA 相等；trimEnd hash 另算', () => {
   for (const [file, expected] of Object.entries(PINS)) assert.equal(hash(fs.readFileSync(path.join(SOURCE_ROOT, file))), expected)
   assert.equal(verifySources(SOURCE_ROOT).length, 3)
-  assert.equal(hash(common), '8c006a586bd0fafe116eafe8a5436326d4e88fb655ba15ea53c02c99d7816143')
+  assert.equal(hash(common), 'a66ae6e8f556437c67fca4107d58dc7fb98a1a305a18a49e26a227924c1e1011')
   assert.match(fs.readFileSync(path.join(SOURCE_ROOT, 'workflow/review-policy.md'), 'utf8'), /JCV-REVIEW-20261127-v2/)
 })
 

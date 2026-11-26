@@ -58,10 +58,10 @@ L2 每累積五張交付，由管理者抽一張作非阻塞抽查；沒有可�
 
 1. 助理先執行 `gh pr update-branch <N>`。更新失敗（例如衝突、權限不足）就停止，不合併。
 2. 只採用該 head SHA 的完整 CI、必要證據及適用的審查結果。head 一旦變更，重跑完整 CI，並重做該級必要審查；L1/L2 仍免逐票 Codex 審查。
-3. 合併前立刻重新 fetch，確認最新 `origin/main` 是該 PR head SHA 的祖先。up-to-date 檢查上線前，仍須確認祖先關係、同 head CI 全綠，並通過適用審查與原驗收門。上線後，同 head 的 CI up-to-date 檢查也必須為綠，不得跳過缺少或未通過的檢查。
-4. 若無法確認祖先關係，或上線後 up-to-date 檢查缺少或未通過，不合併。先執行 `gh pr update-branch <N>`，更新成功後再驗證上述條件。所有條件通過才執行 `gh pr merge <N> --squash --match-head-commit <sha>`。
+3. 合併前立刻重新 fetch，確認最新 base 分支（多數 repo 是 `origin/main`）是該 PR head SHA 的祖先，且同一 head 的 CI 全綠、適用審查與原驗收門均通過。若該 repo 的 CI 已有 up-to-date 檢查，同一 head 的這項檢查也必須為綠。不得跳過任何已有但缺少結果或未通過的檢查。
+4. 上述條件都通過才執行 `gh pr merge <N> --squash --match-head-commit <sha>`；否則不合併，先執行 `gh pr update-branch <N>`，更新成功後再驗證。
 
-伺服器端沒有分支保護，從確認到合併之間，`main` 仍可能前進。
+伺服器端沒有分支保護，從確認到合併之間，base 分支仍可能前進。
 
 合併授權不含部署、force push、關閉驗收門或擴大 scope；原部署門仍須保留。
 
