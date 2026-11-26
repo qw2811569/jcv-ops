@@ -32,10 +32,13 @@ class DailySyncTest(unittest.TestCase):
         self.ssh_calls = home / 'ssh-calls'
         self.sync_calls = home / 'sync-calls'
         self.release = home / 'release'
+        self.worker_pid = home / 'worker-pid'
         sync = self.archive / 'sync-dev-data.sh'
         sync.write_text('''#!/bin/bash
 echo sync >> "$HOME/sync-calls"
 if [[ -n $HOLD_SYNC ]]; then
+  printf '%s\n' "$$" > "$HOME/worker-pid.tmp"
+  mv "$HOME/worker-pid.tmp" "$HOME/worker-pid"
   until [[ -e $HOME/release ]]; do sleep 0.05; done
 fi
 echo failed=0
@@ -44,13 +47,16 @@ echo failed=0
 
     def stop(self, process):
         if process.poll() is None:
-            os.killpg(process.pid, signal.SIGKILL)
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                process.kill()  # The script may not have made its own group yet.
         process.communicate(timeout=5)
 
-    def start(self, hold=False):
+    def start(self, hold=False, new_session=True):
         process = subprocess.Popen(self.argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                    env={**self.env, 'HOLD_SYNC': '1' if hold else ''},
-                                   text=True, start_new_session=True)
+                                   text=True, start_new_session=new_session)
         self.addCleanup(self.stop, process)
         return process
 
@@ -102,10 +108,56 @@ echo failed=0
         self.result(owner, 0, 'exit=0')
         self.assert_one_backup()
 
+    def test_parent_only_sigkill_keeps_lock_until_worker_exits(self):
+        # Start in the caller's group to also exercise manual invocations.
+        owner = self.start(hold=True, new_session=False)
+        self.addCleanup(self.release.touch)
+        self.wait_for(self.worker_pid.exists)
+        worker = int(self.worker_pid.read_text())
+        self.assertEqual(os.getpgid(worker), owner.pid)
+        owner.kill()
+        self.assertEqual(owner.wait(timeout=5), -signal.SIGKILL)
+        os.kill(worker, 0)
+        self.result(self.start(), 75, f'backup workers still running (pgid={owner.pid}), skip')
+        self.assertTrue(self.lock.is_dir())
+        self.assertEqual(self.ssh_calls.read_text().splitlines(), ['ssh'])
+        self.assertEqual(self.sync_calls.read_text().splitlines(), ['sync'])
+        self.release.touch()
+
+        def worker_exited():
+            state = subprocess.run(['/bin/ps', '-p', str(worker), '-o', 'stat='],
+                                   capture_output=True, text=True)
+            return state.returncode != 0 or state.stdout.lstrip().startswith('Z')
+
+        self.wait_for(worker_exited)
+        self.result(self.start(), 0, 'cleared stale daily-sync lock')
+        self.assertFalse(self.lock.exists())
+        self.assertEqual(self.sync_calls.read_text().splitlines(), ['sync', 'sync'])
+
     def test_pid_reused_by_unrelated_process(self):
         self.lock.mkdir()
-        (self.lock / 'pid').write_text(f'{os.getpid()}\n')
+        pid = os.getpid()
+        identity = subprocess.check_output(
+            ['/bin/ps', '-ww', '-p', str(pid), '-o', 'lstart=', '-o', 'command='],
+            env={'TZ': 'UTC0', 'LC_ALL': 'C'}, text=True,
+        )
+        (self.lock / f'pid.{pid}.abcdefghij').write_text(f'{pid}\n{identity}{self.argv[1]}\n')
         self.result(self.start(), 0, 'cleared stale daily-sync lock')
+        self.assert_one_backup()
+
+    def test_reaps_only_dead_staging_directories(self):
+        dead = subprocess.Popen(['/usr/bin/true'])
+        dead.wait(timeout=5)
+        empty = self.archive / f'{self.lock.name}.{dead.pid}.abcdefghij'
+        populated = self.archive / f'{self.lock.name}.{dead.pid}.klmnopqrst'
+        live = self.archive / f'{self.lock.name}.{os.getpid()}.abcdefghij'
+        for stage in (empty, populated, live):
+            stage.mkdir()
+        (populated / f'pid.{dead.pid}.klmnopqrst').write_text(f'{dead.pid}\n')
+        self.result(self.start(), 0, 'removed stale daily-sync staging directory')
+        self.assertFalse(empty.exists())
+        self.assertFalse(populated.exists())
+        self.assertTrue(live.is_dir())
         self.assert_one_backup()
 
     def test_concurrent_recovery_has_one_winner(self):
