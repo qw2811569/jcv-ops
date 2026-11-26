@@ -1,5 +1,91 @@
 # OPS-41 操作卡：P4 每日備份搬正式機、裝 JC-106 監看修正、開發機排程退役
 
+## 11/27 起：開發機已停，由 MacBook 執行（乙案）
+
+**以本段為準。** 下方舊卡僅留作歷史，不要照舊卡的主機、指令或回退流程操作。`jcv-code-dev` 已於 11/25 16:26 停機。本人 11/27 選乙：沿用 `qw2811569/jcv-courses` 的 `data/imap-daily`，並授權 B（正式機裝備份）、C（正式機裝 JC-106）。正式機步驟由 **MacBook 上的 Home Assistant** 執行；每步核對預期結果再往下，不符就看該步的失敗處理。
+
+### 0. 本人加乙案的 deploy key（B 段之前）
+
+在 **MacBook 終端機**（不是開發機）的同一個視窗貼下列指令。只做乙，不建新 repo。金鑰在正式機上產生，私鑰不離開正式機；第二條 `P` 只印公鑰。若產生金鑰的指令失敗，先停下確認，不覆蓋既有金鑰。
+
+```sh
+P() { ssh -F /dev/null -i "$HOME/.ssh/google_compute_engine" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o HostKeyAlias=compute.6713727124463636319 -o "UserKnownHostsFile=$HOME/.ssh/google_compute_known_hosts" -o GlobalKnownHostsFile=/dev/null chenkuichen@34.80.207.76 "$@"; }
+P 'sudo -n sh -c "set -e; umask 077; mkdir -p /etc/jcv-imap-backup; test ! -e /etc/jcv-imap-backup/deploy_key; ssh-keygen -q -t ed25519 -N \"\" -C jcv-dev-imap-backup -f /etc/jcv-imap-backup/deploy_key"' &&
+  P 'sudo -n cat /etc/jcv-imap-backup/deploy_key.pub'
+```
+
+由**本人**在 <https://github.com/qw2811569/jcv-courses/settings/keys/new> 貼上公鑰，Title 填 `jcv-dev-imap-backup`，**勾 Allow write access**，再按 Add key。不要用 `gh repo deploy-key add`。乙案的寫入金鑰可觸及整個 `jcv-courses` repo（包括 CI 設定），不只備份分支。本人確認已加好再跑 B。
+
+### A. MacBook 前置（不碰正式機）
+
+A1 原本查開發機 shared-context；開發機已停機，此次跳過，不為此開機。A2 主線合併後，Home Assistant 在 MacBook 的乾淨 `main` clone 填入下列兩個實際路徑，再貼到同一個終端機（新視窗要重新設定）。`ARCHIVE_SHARE` 要指向 MacBook 上開發機備份的 `local/share`。
+
+```sh
+OPS_REPO="$HOME/app/jcv-ops"
+ARCHIVE_SHARE="$HOME/jcv-archive/jcv-code-dev/local/share"
+CANDIDATE_DIR="$ARCHIVE_SHARE/jcv-monitor-candidates-20261122/round-5"
+INBOX="$ARCHIVE_SHARE/jcv-imap-ledger-inbox"
+T=courses
+C=9bc60030120d77a88de8587987bb33ef0fc0e556d369e65f47c319f667219b6d
+OP() { python3 -B imap-backup/outer-operate.py "$@" --candidate-dir "$CANDIDATE_DIR"; }
+
+cd "$OPS_REPO" && test "$(git branch --show-current)" = main &&
+  test -z "$(git status --porcelain)" && git pull --ff-only
+```
+
+A2 必須是 `Fast-forward` 或 `Already up to date`；失敗就停，不要強蓋。成功後，A3 和 A4 貼下面這段；指紋不等於 `C` 或測試最後不是 `OK` 就停、回報，不跑 B 或 C。
+
+```sh
+OP control-sha && test "$(OP control-sha)" = "$C" &&
+  python3 -B imap-backup/test_control.py
+```
+
+開跑前確認 `$HOME/.ssh/google_compute_engine` 與 `$HOME/.ssh/google_compute_known_hosts` 已存在，不要印出內容。B7／B10 要能用 MacBook 既有的 GitHub 認證讀私有 repo，並確認 `$INBOX` 是備份副本（16 批，最後 `batch-20261125T001529+0800-494e4724`），不是新建的空目錄。`OP` 的收據仍落在此 clone 的 `.tmp/ops-p4-move/receipts/`。
+
+### B. 每日備份搬到正式機（乙）
+
+**IMAP 每日備份自 11/24 23:20 之後就沒有新備份；B 段沒裝好之前，缺口會一直變大。** 開發機已停，沒有備援。下表若要求回退，跑 **B-回退** 後回報，不要嘗試啟動開發機 timer。B7／B10 的收件匣是停機時的副本，不會再新增批次；`inboxBatchesPending` 非空是正常的（已有的批次比正式機最後一筆備份 commit 新），但 `problems` 必須是空的。
+
+| 步 | 指令 | 預期 | 失敗 → 怎麼辦 |
+|---|---|---|---|
+| B1 | `OP backup inspect --target "$T" --expected-control-sha "$C"` | `READY`、`blockers` 空；這步唯讀 | `BLOCKED`：據下方歷史 B 段的「訊息／意思與處理」表判讀，停下回報。不變更目的地、不回退 |
+| B2 | `OP backup install --target "$T" --expected-control-sha "$C"` | `INSTALLED_TIMER_OFF` | `STOP foreign_*`／`unreviewed_dropin`／`other_target_installed`：不要跑 B-回退，停下回報。其他 `STOP`：跑 B-回退後回報 |
+| B3 | 跳過 | 開發機 timer 已隨停機停止，不用再停 | 不啟動開發機 |
+| B4 | 跳過 | 只有甲案才搬舊歷史 | 不建 repo、不跑 `sync-history.py` |
+| B5 | `OP backup run --target "$T" --expected-control-sha "$C"` | `RUN_OK_PUSHED`，`output` 有 `pushed N commit(s)`（N > 0）和 `remote verified <40碼>`。帳本首推會有 `ledger backed up N:`，補推時可見 `ledger no change`；現役每日版本已備份則每日那行 `no change (…)` 正常 | `RUN_FAILED`：看 `output`，據歷史 B 段訊息表判讀後修正重跑；仍做不下去，跑 B-回退後回報 |
+| B6 | `OP backup run --target "$T" --expected-control-sha "$C"` | `RUN_OK_NO_CHANGE`，`pushed 0 commit(s)`。若碰到 :05／:35 watchdog 改了 `status.json` 而 `RUN_OK_PUSHED`，再跑一次 | 同 B5 |
+| B7 | `python3 -B imap-backup/check-remote.py --target "$T" --inbox "$INBOX"` | `WAIT_PRODUCTION_DAILY`（結束碼 2）或 `PASS`，且 `problems` 空。它從 GitHub 重新取回資料，核五個每日檔的格式與指紋，並逐檔比對帳本批次 | `FAIL`：不要 enable，跑 B-回退後回報。乙案不跑 B4 |
+| B8 | `OP backup enable --target "$T" --expected-control-sha "$C"` | `RUNNING`，`NextElapseUSecRealtime` 是下個 17:05／23:20（台北時間）。回退後再 enable 會等漏掉的場次補跑完 | `STOP run_before_enable`：回 B5。其他 `STOP`：跑 B-回退後回報 |
+| B9（下個 17:05 或 23:20 之後） | `OP backup verify --target "$T" --expected-control-sha "$C"` | `RUNNING`、`LastTriggerUSec` 是剛才那場。`commits` 三筆有 `jcv-imap-backup` 做的 `data(imap): backup …`；同一場有帳本時最上面常是 `ledger` | `STOP last_run_not_verified`：跑 B5 找原因。修不好就跑 B-回退後回報 |
+| B10 | `python3 -B imap-backup/check-remote.py --target "$T" --inbox "$INBOX"` | `PASS`、`productionCommit` 有值，才算正式機每日備份驗收完成 | `WAIT_PRODUCTION_DAILY`：那場沒有新版（例如休市），等下一場。`FAIL`：先跑 B5 再跑本步，仍失敗就跑 B-回退後回報 |
+
+**B-回退**：`OP backup rollback --target "$T" --expected-control-sha "$C"`。預期 `ROLLED_BACK`，三個 unit 都是 `not-found`。會停掉並移除本案 unit 與程式，保留 `/var/lib/jcv-imap-backup`（可能有尚未推送的 commit）、金鑰和帳號。已推到 GitHub 的 commit 不動。開發機已停，沒有備援；貼結果回報。遇到外來 unit、未審 drop-in 或已裝其他目的地時，仍遵守 B1／B2 的停止條件，不強行回退或改目的地。
+
+### C. 裝 JC-106 監看（可與 B 對調先後）
+
+只用 MacBook 備份副本的 round-5。JC-106 只換監看指標、重啟唯讀服務，通知發送維持停用。指紋與 OPS-38 先後限制見下方歷史 C 段的說明；**操作指令以這張表為準**。
+
+| 步 | 指令 | 預期 | 失敗 → 怎麼辦 |
+|---|---|---|---|
+| C1 | `(cd "$CANDIDATE_DIR" && shasum -a 256 -c SHA256SUMS)` | 兩行 `OK` | 停，回報。C3 仍會另外核對程式釘死的 tar 指紋 |
+| C2 | `OP jc106 inspect --expected-control-sha "$C"` | `READ_ONLY`、`current: old`、兩個 timer `active`／`enabled` | `STOP`：唯讀，沒有變更。`installed_unit_drift`／`unreviewed_dropin`／`sender_must_stay_disabled`：停，回報 |
+| C3 | `OP jc106 stage --expected-control-sha "$C"` | `STAGED`、`files: 564`、`current: old`，`newReadsCurrentOutbox` 兩份都有 | `STOP`：服務沒動，可重跑；多出的 release 目錄留著 |
+| C4 | `OP jc106 switch --expected-control-sha "$C"` | `SWITCHED_SENDER_DISABLED`、`current: new`、`eventsRetained: true` | 結束碼 75 `BUSY_RETRY`：沒換版、排程照常，等主流程或當輪監看結束、或部署鎖釋放後重跑。`STOP`：若 `current` 還是 `old` 且兩個 timer、`reader` 都 `active`，監看照舊，停下回報；否則跑 C-回退 |
+| C5（等過一個整十分，例如 :10） | `OP jc106 verify --expected-control-sha "$C"` | `RUNNING_JC106_SENDER_DISABLED`、兩份 `reports` 都 `sender: disabled`、`eventsRetained: true`；`state.checkedAt` 晚於 C4 | 結束碼 75：一分鐘後重跑。`STOP`：跑 C-回退 |
+
+C5 的 `stops` 會列出連續 STOP 事件。`stopObservation` 要等唯讀服務收到同一個首場起算的連續 STOP 收據才會補上；當下沒有不算失敗。
+
+**C-回退**：`OP jc106 rollback --expected-control-sha "$C"`。預期 `ROLLED_BACK_TO_F22E38AB`、`current: old`。切換前後都可跑；會先拿 outbox 副本確認舊版讀得懂才動服務，並保留事件、送達紀錄、心跳與鎖檔。要再裝一次，C4、C5 都加 `--point jc106-v2`（回復點不能重名）。若 `compat_failed`，舊版讀不了現況，服務沒動，停下回報；其他 `STOP` 看 `current`、`timers`、`reader`，重跑一次，還是 `STOP` 就回報。結束碼 75 等一分鐘再跑。`readerUnavailable: true` 表示那輪可能遇到主流程寫檔，待下個整十分再用 C2 複查。切換時監看會停一兩分鐘，發布、網站與帳本照常工作。
+
+### D. 開發機已停，不做退役指令
+
+- D1、D3、D4 的 timer 已隨開發機停機停止，不需操作；D5 也不用開機查。
+- D2（把收件匣封存到 release）之後另案處理，不在本次授權內，不上傳、不建 release。
+
+---
+
+## 歷史操作卡（11/27 前，勿照跑）
+
 需求權威：`/home/chenkuichen/.local/share/jcv-p4-handoff-20261125/ops-dev-services-and-jc106.md`。
 本頁正本在 repo `docs/deploy/ops41-p4-move.md`；`.tmp/ops-p4-move/RUNBOOK.md` 是同一份的副本。
 正式機步驟由 app Assistant（t1h0）代跑。每步一條指令，對到「預期」才走下一步，對不到就照「失敗」那一格做。
@@ -43,7 +129,7 @@ P 'sudo -n cat /etc/jcv-imap-backup/deploy_key.pub'
 
 ```sh
 cd /home/chenkuichen/app/jcv-ops
-C=fdb4cee3ed091e980bac7715b5c3bb32f4ee54968c09b1560156a50a784bfd81
+C=9bc60030120d77a88de8587987bb33ef0fc0e556d369e65f47c319f667219b6d
 T=dedicated      # 甲=dedicated，乙=courses
 OP="python3 -B imap-backup/outer-operate.py"
 ```

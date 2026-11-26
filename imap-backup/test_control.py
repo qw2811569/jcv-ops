@@ -9,7 +9,9 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
 HERE = Path(__file__).resolve().parent
 
@@ -25,32 +27,79 @@ def load(path, name, **injected):
 class Transport(unittest.TestCase):
     def setUp(self):
         self.outer = load(HERE / 'outer-operate.py', 'ops41_outer')
+        self.run_ssh = Mock(side_effect=AssertionError('must not call ssh'))
+        self.outer.subprocess = SimpleNamespace(run=self.run_ssh)
+        self.outer.os = SimpleNamespace(uname=lambda: SimpleNamespace(nodename='macbook.local', sysname='Darwin'))
+        root = tempfile.TemporaryDirectory(prefix='ops41-transport-')
+        self.addCleanup(root.cleanup)
+        self.home = Path(root.name)
+        self.ssh_dir = self.home / '.ssh'
+        self.ssh_dir.mkdir()
+        home_patch = patch.object(Path, 'home', return_value=self.home)
+        home_patch.start()
+        self.addCleanup(home_patch.stop)
+        self.key = self.ssh_dir / 'google_compute_engine'
+        self.known_hosts = self.ssh_dir / 'google_compute_known_hosts'
+        self.key.touch()
+        self.known_hosts.touch()
+
+    def operate(self, *argv):
+        _, sha = self.outer.pinned()
+        return self.outer.main([*argv, '--expected-control-sha', sha])
 
     def test_every_action_payload_compiles_and_carries_only_pinned_bytes(self):
         files, _ = self.outer.pinned()
-        self.outer.CANDIDATE = Path(tempfile.mkstemp(prefix='ops41-tar-')[1])
-        self.addCleanup(self.outer.CANDIDATE.unlink)
-        self.outer.CANDIDATE.write_bytes(b'tar')
+        (self.home / 'program.tar').write_bytes(b'tar')
         self.outer.TAR_SHA = self.outer.hashlib.sha256(b'tar').hexdigest()
         for scope, actions in self.outer.ACTIONS.items():
             for action in actions:
-                compile(self.outer.program(scope, action, 'courses', 'jc106-v1', files), scope + action, 'exec')
-        self.outer.CANDIDATE.write_bytes(b'other')
+                compile(self.outer.program(scope, action, 'courses', 'jc106-v1', files, self.home), scope + action, 'exec')
+
+    def test_cli_refuses_wrong_candidate_sha_before_ssh(self):
+        candidate = self.home / 'candidate copy'
+        candidate.mkdir()
+        (candidate / 'program.tar').write_bytes(b'wrong archive')
         with self.assertRaisesRegex(ValueError, 'candidate_archive_drift'):
-            self.outer.program('jc106', 'stage', None, 'jc106-v1', files)
+            self.operate('jc106', 'stage', '--candidate-dir', str(candidate))
+        self.run_ssh.assert_not_called()
+
+    def test_only_development_and_non_production_mac_are_allowed(self):
+        for name, os_name in [('macbook.local', 'Darwin'), ('jcv-code-dev.example', 'Linux')]:
+            with self.subTest(name=name, os_name=os_name):
+                self.outer.require_executor(SimpleNamespace(nodename=name, sysname=os_name))
+        for name, os_name, reason in [('jcv-dev', 'Linux', 'production_host_forbidden'),
+                                      ('JCV-DEV-replica.local', 'Darwin', 'production_host_forbidden'),
+                                      ('unrelated.local', 'Linux', 'development_or_mac_host_required')]:
+            with self.subTest(name=name, os_name=os_name):
+                self.outer.os.uname = lambda: SimpleNamespace(nodename=name, sysname=os_name)
+                with self.assertRaisesRegex(SystemExit, reason):
+                    self.operate('backup', 'inspect', '--target', 'courses')
+        self.run_ssh.assert_not_called()
+
+    def test_missing_ssh_files_refuse_before_ssh(self):
+        for path, reason in [(self.key, 'ssh_key_missing'), (self.known_hosts, 'ssh_known_hosts_missing')]:
+            with self.subTest(path=path.name):
+                path.unlink()
+                with self.assertRaisesRegex(SystemExit, reason + ': ' + str(path)):
+                    self.operate('backup', 'inspect', '--target', 'courses')
+                path.touch()
+        self.run_ssh.assert_not_called()
 
     def test_wrong_sha_never_connects(self):
-        called = []
-        self.outer.subprocess = type('S', (), {'run': lambda *a, **k: called.append(a)})
         for argv in (['backup', 'inspect', '--target', 'courses'], ['jc106', 'switch', '--expected-control-sha', '0' * 64]):
             with self.assertRaisesRegex(SystemExit, 'control_sha_drift'):
                 self.outer.main(argv)
-        self.assertEqual(called, [])
+        self.run_ssh.assert_not_called()
 
     def test_destination_is_fixed(self):
-        self.assertIn('chenkuichen@34.80.207.76', self.outer.SSH)
-        self.assertIn('HostKeyAlias=compute.6713727124463636319', self.outer.SSH)
-        self.assertIn('StrictHostKeyChecking=yes', self.outer.SSH)
+        self.assertEqual(self.outer.ssh_command(), [
+            'ssh', '-F', '/dev/null', '-i', str(self.key),
+            '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'StrictHostKeyChecking=yes',
+            '-o', 'HostKeyAlias=compute.6713727124463636319',
+            '-o', f'UserKnownHostsFile={self.known_hosts}',
+            '-o', 'GlobalKnownHostsFile=/dev/null', '-o', 'ConnectTimeout=15',
+            '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=4',
+            '-o', 'ClearAllForwardings=yes', 'chenkuichen@34.80.207.76', 'sudo -n /usr/bin/python3 -I -B -'])
 
 
 class Backup(unittest.TestCase):
@@ -200,6 +249,16 @@ class Jc106(unittest.TestCase):
 
 
 class Remote(unittest.TestCase):
+    def test_cli_refuses_missing_inbox_before_git(self):
+        check = load(HERE / 'check-remote.py', 'ops41_check')
+        with tempfile.TemporaryDirectory() as temporary, patch.object(check, 'git') as git:
+            output = io.StringIO()
+            with contextlib.redirect_stderr(output), self.assertRaises(SystemExit) as error:
+                check.main(['--target', 'courses', '--inbox', str(Path(temporary) / 'missing')])
+            self.assertEqual(error.exception.code, 2)
+            self.assertIn('inbox directory not found', output.getvalue())
+            git.assert_not_called()
+
     def test_check_remote_passes_and_detects_difference(self):
         check = load(HERE / 'check-remote.py', 'ops41_check')
         with tempfile.TemporaryDirectory() as temporary:
@@ -227,6 +286,15 @@ class Remote(unittest.TestCase):
             subprocess.run(['git', 'clone', '-q', '--bare', str(repo), str(base / 'previous')], check=True, env=env)
             commit('jcv-imap-backup')
             self.assertEqual(check.check('file://' + str(repo), inbox, 'file://' + str(base / 'previous'))['status'], 'PASS')
+
+            def check_cli():
+                output = io.StringIO()
+                with patch.dict(check.REPOS, courses=repo.as_uri()), contextlib.redirect_stdout(output):
+                    code = check.main(['--target', 'courses', '--inbox', str(inbox)])
+                return code, json.loads(output.getvalue())
+
+            code, result = check_cli()
+            self.assertEqual((code, result['status'], result['ledgerBatches']), (0, 'PASS', 1))
             (repo / 'daily/2026-11-25').mkdir()
             (repo / 'daily/2026-11-25/lost.json').write_text('{}')
             subprocess.run(['git', 'clone', '-q', str(repo), str(base / 'ahead')], check=True, env=env)
@@ -246,8 +314,9 @@ class Remote(unittest.TestCase):
             (inbox / 'batch-20200101T001500+0800-aaaaaaaa').rmdir()
             (inbox / 'batch-x/manifest.json').write_text('{"changed":1}')
             (inbox / 'batch-y').mkdir()
-            result = check.check('file://' + str(repo), inbox)
-            self.assertEqual((result['status'], result['inboxBatchesDiffer'], result['inboxBatchesMissing']), ('FAIL', ['batch-x'], ['batch-y']))
+            code, result = check_cli()
+            self.assertEqual((code, result['status'], result['inboxBatchesDiffer'], result['inboxBatchesMissing']),
+                             (1, 'FAIL', ['batch-x'], ['batch-y']))
 
 
 class History(unittest.TestCase):
