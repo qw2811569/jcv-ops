@@ -1,3 +1,5 @@
+> **已退役（OPS-45）**：請勿照下方歷史步驟派工；試跑 workflow 已移除，Lima 設定仍供 [`macbook-ci` 重建 VM](../macbook-ci/README.md) 使用。
+
 # 在 MacBook Pro 上試跑一次 OPS check
 
 在新筆電照 0 到 6 共七段操作，預留約 45 分鐘。第一次要下載 Ubuntu 映像和試跑工具，網路慢時會多花時間。先用 GitHub 的 Ubuntu 24.04 x64 跑一遍當基準，再讓筆電裡的 Ubuntu 24.04 ARM64 跑同一份檢查。現役 CI 照原工作流及原設定執行。
