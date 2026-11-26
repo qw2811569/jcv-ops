@@ -1,5 +1,5 @@
-# P2 JAB-5 03c75a14dc03e0fe7d7412c2d7e20b9991b65ee4 為原始收錄基線；OPS-43 僅更新 AGENTS.shared.md 的 pin。
+# P2 JAB-5 03c75a14dc03e0fe7d7412c2d7e20b9991b65ee4 為原始收錄基線；OPS-43／OPS-48 更新 AGENTS.shared.md 的 pin，OPS-46 更新共用規則與審查政策的 pin。
 # path	sha256	gitBlob
-workflow/AGENTS.shared.md	aa40ab973b6b441181ad7fcf03d84a5da3898574f8ed60620f3fd1c2ed3c8771	46d6c6f05d1d1c50a998a4234007528f54f543fd
-workflow/review-policy.md	150e3bf7e0578cb939d2273559193e406ef4092ddda0993df4b81111f94a9781	f5ed8eac5be1a8cd858f8927b85326015b840e15
+workflow/AGENTS.shared.md	f1fdcd30b2115ffb285d9efc17a17d3b7eb64f6044bfa20dd5edfa81116f2003	1da420340bd04514c36fe220baacaae59bd886b0
+workflow/review-policy.md	3689e62b618f94d5a4e5d35c380dd743dbf20d831a7b27a2225bd1344e17bee8	11d9c306ccd37f673bda3e39bf38642094dd490b
 scripts/sync-work-order-rules.mjs	f050e52b0ae67fd92e5f4499302578dad95e6a9d17f970b3213479cec5bd0a6f	e6754bd2681aaeaa0b1ef63e39051b77fde94c0d
