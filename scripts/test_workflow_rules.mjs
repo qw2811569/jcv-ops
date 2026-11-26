@@ -8,7 +8,7 @@ import { SOURCE_ROOT, commonRules, hash, renderRules } from './sync-work-order-r
 import { audit, PINNED_FILES, renderExisting, verifySources } from './audit-workflow-rules.mjs'
 
 const PINS = {
-  'workflow/AGENTS.shared.md': '603807c552a1e5e39ed2bfad785ab530e6454df1089489e2e5b66b9107a1b1ce',
+  'workflow/AGENTS.shared.md': 'd22d954817cc8d2d9a2c7815fde65d154910ae296b40956c84050530827f0a11',
   'workflow/review-policy.md': '150e3bf7e0578cb939d2273559193e406ef4092ddda0993df4b81111f94a9781',
   'scripts/sync-work-order-rules.mjs': 'f050e52b0ae67fd92e5f4499302578dad95e6a9d17f970b3213479cec5bd0a6f'
 }
@@ -33,10 +33,10 @@ function fixture(t) {
   return { root, entries }
 }
 
-test('JAB-5 三個原件與獨立固定 SHA 相等；trimEnd hash 另算', () => {
+test('三個來源檔與獨立固定 SHA 相等；trimEnd hash 另算', () => {
   for (const [file, expected] of Object.entries(PINS)) assert.equal(hash(fs.readFileSync(path.join(SOURCE_ROOT, file))), expected)
   assert.equal(verifySources(SOURCE_ROOT).length, 3)
-  assert.equal(hash(common), '0c642bcb72affdef683db23e78d77895ddf773cf5fb42b4238598c4fec385209')
+  assert.equal(hash(common), '969a45f1b265dc84bd7cd8398453240f19ff727aba30a2eeaa8e140d2357d97c')
   assert.match(fs.readFileSync(path.join(SOURCE_ROOT, 'workflow/review-policy.md'), 'utf8'), /JCV-REVIEW-20261104-v1/)
 })
 
@@ -56,7 +56,8 @@ test('兩種現役包裝產生結果相同；不改任何入口 bytes 或 mtime'
 
 test('正文、宣告 hash、額外空白漂移皆拒絕且不寫回', t => {
   const { root, entries } = fixture(t)
-  for (const changed of [block.replace('唯一互動', '另一互動'), block.replace(hash(common), 'a'.repeat(64)), block.replace(END, `\n${END}`)]) {
+  for (const changed of [block.replace('Codex 只讀審查', 'Codex 審查'), block.replace(hash(common), 'a'.repeat(64)), block.replace(END, `\n${END}`)]) {
+    assert.notEqual(changed, block)
     fs.writeFileSync(entries[0], changed)
     assert.equal(audit({ root, entries }).pass, false)
     assert.equal(fs.readFileSync(entries[0], 'utf8'), changed)

@@ -94,7 +94,10 @@ class WorkflowSource(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'uncommitted_source'):
             self.install(apply=True)
         policy.write_bytes((source.ROOT / 'workflow/review-policy.md').read_bytes())
-        self.entry.write_bytes(self.entry.read_bytes().replace('唯一互動'.encode(), b'changed'))
+        original_entry = self.entry.read_bytes()
+        changed_entry = original_entry.replace('Codex 只讀審查'.encode(), b'changed')
+        self.assertNotEqual(changed_entry, original_entry)
+        self.entry.write_bytes(changed_entry)
         with self.assertRaisesRegex(ValueError, 'rule_audit_failed'):
             self.install(apply=True)
         self.assertEqual(self.config.read_bytes(), self.original)
