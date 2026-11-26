@@ -35,6 +35,16 @@ python3 -B scripts/check.py
 
 P3／P4 VM lane 已依 OPS-8 永久停用，包含舊 P4 wake 入口；公開庫即使排到 self-hosted 工作，也不會由 host 控制器喚醒或重新登記。開發端登記 wrapper 是指紋錨點／未來部署範本，CI guest wrapper 未重新部署，不能把 host 測試當成 guest 證據。P1／P2 保留原路由。操作與公開前待辦見 [P3／P4 安全前置](docs/p3-p4-public-prereqs.md)。
 
+### PR 是否跟上 base 分支
+
+`up-to-date` 只在 `pull_request` 執行。它抓取當下最新的 base 分支，檢查該版本是否為 PR head 的祖先。落後時先跑 `gh pr update-branch`，再等新 CI 結果。事件資料缺少 PR head SHA 時，檢查直接失敗，不會改用 GitHub 產生的合併提交。
+
+如果 main 在 CI 跑完後才前進，綠燈不會自動變紅。助理合併前仍要抓取最新 main，對即將合併的 PR head SHA 再檢查一次祖先關係。可在有完整 Git 歷史且包含該 PR head 的 checkout 執行：
+
+```sh
+bash scripts/check-up-to-date.sh main "$PR_HEAD_SHA"
+```
+
 ## 從 repo 安裝回原位置
 
 以下是日後獲准更新或復原時的步驟，這次沒有執行安裝：
