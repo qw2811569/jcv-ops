@@ -148,6 +148,36 @@ class SharedContextTest(unittest.TestCase):
         self.write_json(self.root / 'state.json', self.state)
         self.assertNotEqual(self.cli('render').returncode, 0)
 
+    def test_retired_p2_drops_deleted_checkout_and_keeps_github_history(self):
+        url = 'https://github.com/qw2811569/jcv-agent-bridge/blob/migration/standalone-20261007/docs/reviews/2026-10-08-gcp-architecture.md'
+        retired = dict(id='P2', status='retired', path=None, alias=None,
+            purpose='已退役；本機資料夾 2026-11-24 已刪；歷史在 GitHub')
+        self.state['repos'][1] = retired
+        self.state['architecture'] = url
+        self.state['revision'] += 1
+        self.write_json(self.root / 'state.json', self.state)
+        result = self.cli('render')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        page = self.cli('emit').stdout
+        self.assertIn('| P2 | — | — | — | 已退役；本機資料夾 2026-11-24 已刪', page)
+        self.assertIn('改版前）：' + url, page)
+        self.assertNotIn('None', page)
+        self.assertEqual(self.cli('check').returncode, 0)
+
+        # 退役列仍不得留本機路徑；P2／P5 以外的 repo 不得標退役。
+        good = (self.root / 'AI_CONTEXT.md').read_bytes()
+        self.state['revision'] += 1
+        for index, row in [(1, dict(retired, path=str(self.cwd))), (1, dict(retired, alias=str(self.cwd))),
+                           (0, dict(retired, id='P1')), (2, dict(retired, id='P3')), (3, dict(retired, id='P4'))]:
+            with self.subTest(row=row):
+                state = json.loads(json.dumps(self.state))
+                state['repos'][index] = row
+                self.write_json(self.root / 'state.json', state)
+                refused = self.cli('render')
+                self.assertEqual(refused.returncode, 3)
+                self.assertIn('退役', refused.stderr)
+                self.assertEqual((self.root / 'AI_CONTEXT.md').read_bytes(), good)
+
     def test_herdr_handoff_preserves_environment_receipts_and_acceptance(self):
         page = (self.root / 'AI_CONTEXT.md').read_text()
         self.assertIn('一件事一個 Herdr 任務；交接寫在 ready 的 details 與 proof，不另寫交接檔（環境變更照 AI_CONTEXT 寫收據與交接）。', page)
