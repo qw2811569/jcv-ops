@@ -37,7 +37,7 @@ A2 必須是 `Fast-forward` 或 `Already up to date`；失敗就停，不要強�
 
 ```sh
 OP control-sha && test "$(OP control-sha)" = "$C" &&
-  python3 -B imap-backup/test_control.py
+  GIT_ALLOW_PROTOCOL=file python3 -B imap-backup/test_control.py
 ```
 
 開跑前確認 `$HOME/.ssh/google_compute_engine` 與 `$HOME/.ssh/google_compute_known_hosts` 已存在，不要印出內容。B7／B10 要能用 MacBook 既有的 GitHub 認證讀私有 repo，並確認 `$INBOX` 是備份副本（16 批，最後 `batch-20261125T001529+0800-494e4724`），不是新建的空目錄。`OP` 的收據仍落在此 clone 的 `.tmp/ops-p4-move/receipts/`。
@@ -45,6 +45,8 @@ OP control-sha && test "$(OP control-sha)" = "$C" &&
 ### B. 每日備份搬到正式機（乙）
 
 **IMAP 每日備份自 11/24 23:20 之後就沒有新備份；B 段沒裝好之前，缺口會一直變大。** 開發機已停，沒有備援。下表若要求回退，跑 **B-回退** 後回報，不要嘗試啟動開發機 timer。B7／B10 的收件匣是停機時的副本，不會再新增批次；`inboxBatchesPending` 非空是正常的（已有的批次比正式機最後一筆備份 commit 新），但 `problems` 必須是空的。
+
+**B7／B10 驗收門**：stdout 必須有有效的 JSON，含該步「預期」欄指定的 `status` 和 `"problems": []`，才能通過；不能只看結束碼。結束碼 2 若伴隨 stderr 的 `inbox directory not found`、stdout 無 JSON，是 `--inbox` 路徑錯誤，不是 `WAIT_PRODUCTION_DAILY`。停下，修正 `$INBOX` 指向現有的收件匣備份副本，再重跑原步；找不到副本就回報。其他無有效 JSON、缺 `status`／`problems` 或表中未列的結果，也先停下回報。未取得合格結果前，B7 不進 B8，B10 不算驗收完成。
 
 | 步 | 指令 | 預期 | 失敗 → 怎麼辦 |
 |---|---|---|---|
@@ -54,10 +56,10 @@ OP control-sha && test "$(OP control-sha)" = "$C" &&
 | B4 | 跳過 | 只有甲案才搬舊歷史 | 不建 repo、不跑 `sync-history.py` |
 | B5 | `OP backup run --target "$T" --expected-control-sha "$C"` | `RUN_OK_PUSHED`，`output` 有 `pushed N commit(s)`（N > 0）和 `remote verified <40碼>`。帳本首推會有 `ledger backed up N:`，補推時可見 `ledger no change`；現役每日版本已備份則每日那行 `no change (…)` 正常 | `RUN_FAILED`：看 `output`，據歷史 B 段訊息表判讀後修正重跑；仍做不下去，跑 B-回退後回報 |
 | B6 | `OP backup run --target "$T" --expected-control-sha "$C"` | `RUN_OK_NO_CHANGE`，`pushed 0 commit(s)`。若碰到 :05／:35 watchdog 改了 `status.json` 而 `RUN_OK_PUSHED`，再跑一次 | 同 B5 |
-| B7 | `python3 -B imap-backup/check-remote.py --target "$T" --inbox "$INBOX"` | `WAIT_PRODUCTION_DAILY`（結束碼 2）或 `PASS`，且 `problems` 空。它從 GitHub 重新取回資料，核五個每日檔的格式與指紋，並逐檔比對帳本批次 | `FAIL`：不要 enable，跑 B-回退後回報。乙案不跑 B4 |
+| B7 | `python3 -B imap-backup/check-remote.py --target "$T" --inbox "$INBOX"` | JSON 的 `status` 是 `WAIT_PRODUCTION_DAILY`（結束碼 2）或 `PASS`（結束碼 0），且 `problems` 是 `[]`，才進 B8。這步會從 GitHub 重新取回資料，核五個每日檔的格式與指紋，並逐檔比對帳本批次 | JSON 的 `status` 為 `FAIL`：不要 enable，跑 B-回退後回報。乙案不跑 B4。路徑錯誤或無有效 JSON：照上方驗收門處理 |
 | B8 | `OP backup enable --target "$T" --expected-control-sha "$C"` | `RUNNING`，`NextElapseUSecRealtime` 是下個 17:05／23:20（台北時間）。回退後再 enable 會等漏掉的場次補跑完 | `STOP run_before_enable`：回 B5。其他 `STOP`：跑 B-回退後回報 |
 | B9（下個 17:05 或 23:20 之後） | `OP backup verify --target "$T" --expected-control-sha "$C"` | `RUNNING`、`LastTriggerUSec` 是剛才那場。`commits` 三筆有 `jcv-imap-backup` 做的 `data(imap): backup …`；同一場有帳本時最上面常是 `ledger` | `STOP last_run_not_verified`：跑 B5 找原因。修不好就跑 B-回退後回報 |
-| B10 | `python3 -B imap-backup/check-remote.py --target "$T" --inbox "$INBOX"` | `PASS`、`productionCommit` 有值，才算正式機每日備份驗收完成 | `WAIT_PRODUCTION_DAILY`：那場沒有新版（例如休市），等下一場。`FAIL`：先跑 B5 再跑本步，仍失敗就跑 B-回退後回報 |
+| B10 | `python3 -B imap-backup/check-remote.py --target "$T" --inbox "$INBOX"` | JSON 的 `status` 是 `PASS`（結束碼 0）、`problems` 是 `[]`、`productionCommit` 有值，才算正式機每日備份驗收完成 | JSON 的 `status` 為 `WAIT_PRODUCTION_DAILY`（結束碼 2）且 `problems` 是 `[]`：那場沒有新版（例如休市），等下一場再驗。JSON 的 `status` 為 `FAIL`：先跑 B5 再跑本步，仍是 `FAIL` 就跑 B-回退後回報。路徑錯誤或無有效 JSON：照上方驗收門處理 |
 
 **B-回退**：`OP backup rollback --target "$T" --expected-control-sha "$C"`。預期 `ROLLED_BACK`，三個 unit 都是 `not-found`。會停掉並移除本案 unit 與程式，保留 `/var/lib/jcv-imap-backup`（可能有尚未推送的 commit）、金鑰和帳號。已推到 GitHub 的 commit 不動。開發機已停，沒有備援；貼結果回報。遇到外來 unit、未審 drop-in 或已裝其他目的地時，仍遵守 B1／B2 的停止條件，不強行回退或改目的地。
 
@@ -65,17 +67,19 @@ OP control-sha && test "$(OP control-sha)" = "$C" &&
 
 只用 MacBook 備份副本的 round-5。JC-106 只換監看指標、重啟唯讀服務，通知發送維持停用。指紋與 OPS-38 先後限制見下方歷史 C 段的說明；**操作指令以這張表為準**。
 
+第一次切換在 C4 前貼 `JC106_POINT=jc106-v1`；回退後再裝要選未用過的回復點，例如 `JC106_POINT=jc106-v2`。記下當輪的值：C4、C5 與 C-回退必須用同一個 `--point`。換終端機時先設定成當輪 C4 用的值（可從成功的 C4 收據 `restorePoint` 末段確認）；不確定就停下回報，不要用預設值代替。
+
 | 步 | 指令 | 預期 | 失敗 → 怎麼辦 |
 |---|---|---|---|
 | C1 | `(cd "$CANDIDATE_DIR" && shasum -a 256 -c SHA256SUMS)` | 兩行 `OK` | 停，回報。C3 仍會另外核對程式釘死的 tar 指紋 |
 | C2 | `OP jc106 inspect --expected-control-sha "$C"` | `READ_ONLY`、`current: old`、兩個 timer `active`／`enabled` | `STOP`：唯讀，沒有變更。`installed_unit_drift`／`unreviewed_dropin`／`sender_must_stay_disabled`：停，回報 |
 | C3 | `OP jc106 stage --expected-control-sha "$C"` | `STAGED`、`files: 564`、`current: old`，`newReadsCurrentOutbox` 兩份都有 | `STOP`：服務沒動，可重跑；多出的 release 目錄留著 |
-| C4 | `OP jc106 switch --expected-control-sha "$C"` | `SWITCHED_SENDER_DISABLED`、`current: new`、`eventsRetained: true` | 結束碼 75 `BUSY_RETRY`：沒換版、排程照常，等主流程或當輪監看結束、或部署鎖釋放後重跑。`STOP`：若 `current` 還是 `old` 且兩個 timer、`reader` 都 `active`，監看照舊，停下回報；否則跑 C-回退 |
-| C5（等過一個整十分，例如 :10） | `OP jc106 verify --expected-control-sha "$C"` | `RUNNING_JC106_SENDER_DISABLED`、兩份 `reports` 都 `sender: disabled`、`eventsRetained: true`；`state.checkedAt` 晚於 C4 | 結束碼 75：一分鐘後重跑。`STOP`：跑 C-回退 |
+| C4 | `OP jc106 switch --expected-control-sha "$C" --point "${JC106_POINT:?}"` | `SWITCHED_SENDER_DISABLED`、`current: new`、`eventsRetained: true` | 結束碼 75 `BUSY_RETRY`：沒換版、排程照常，等主流程或當輪監看結束、或部署鎖釋放後重跑。`STOP`：若 `current` 還是 `old` 且兩個 timer、`reader` 都 `active`，監看照舊，停下回報；否則跑 C-回退 |
+| C5（等過一個整十分，例如 :10） | `OP jc106 verify --expected-control-sha "$C" --point "${JC106_POINT:?}"` | `RUNNING_JC106_SENDER_DISABLED`、兩份 `reports` 都 `sender: disabled`、`eventsRetained: true`；C5 的 `state.heartbeat.checkedAt` 要晚於 C4 收據中的同一欄位 | 結束碼 75：一分鐘後重跑。`STOP`：跑 C-回退。若其餘核對通過但心跳時間沒更新，先不算驗收完成，等下一輪再查；仍未更新就回報 |
 
 C5 的 `stops` 會列出連續 STOP 事件。`stopObservation` 要等唯讀服務收到同一個首場起算的連續 STOP 收據才會補上；當下沒有不算失敗。
 
-**C-回退**：`OP jc106 rollback --expected-control-sha "$C"`。預期 `ROLLED_BACK_TO_F22E38AB`、`current: old`。切換前後都可跑；會先拿 outbox 副本確認舊版讀得懂才動服務，並保留事件、送達紀錄、心跳與鎖檔。要再裝一次，C4、C5 都加 `--point jc106-v2`（回復點不能重名）。若 `compat_failed`，舊版讀不了現況，服務沒動，停下回報；其他 `STOP` 看 `current`、`timers`、`reader`，重跑一次，還是 `STOP` 就回報。結束碼 75 等一分鐘再跑。`readerUnavailable: true` 表示那輪可能遇到主流程寫檔，待下個整十分再用 C2 複查。切換時監看會停一兩分鐘，發布、網站與帳本照常工作。
+**C-回退**：`OP jc106 rollback --expected-control-sha "$C" --point "${JC106_POINT:?}"`。`JC106_POINT` 必須是當輪 C4 用的值，例如當輪用 `jc106-v2`，回退就用 `--point jc106-v2`。預期 `ROLLED_BACK_TO_F22E38AB`、`current: old`。切換前後都可跑；會先拿 outbox 副本確認舊版讀得懂才動服務，並保留事件、送達紀錄、心跳與鎖檔。若 `compat_failed`，舊版讀不了現況，服務沒動，停下回報；其他 `STOP` 看 `current`、`timers`、`reader`，重跑一次，還是 `STOP` 就回報。結束碼 75 等一分鐘再跑。`readerUnavailable: true` 表示那輪可能遇到主流程寫檔，待下個整十分再用 C2 複查。切換時監看會停一兩分鐘，發布、網站與帳本照常工作。
 
 ### D. 開發機已停，不做退役指令
 
