@@ -43,6 +43,7 @@ def main():
     run([sys.executable, '-B', str(ROOT / 'macmini/tests/test_macmini.py')])
     run(['node', '--test', str(ROOT / 'scripts/test_workflow_rules.mjs')])
     run([sys.executable, '-B', str(ROOT / 'scripts/test_workflow_source.py')])
+    run([sys.executable, '-B', str(ROOT / 'scripts/test_check_up_to_date.py')])
     run([sys.executable, '-B', str(ROOT / 'ci-control/test_ci_control.py')])
     run([sys.executable, '-B', str(ROOT / 'ci-control/test_public_lanes.py')])
     run([sys.executable, '-B', str(ROOT / 'ci-control/test_ops30_disable_ci_wake.py')])
