@@ -1,0 +1,291 @@
+{
+  "cases": {
+    "collect_failed": {
+      "journal": {
+        "ops42-r1-57446-collect-failed-collect.service": [
+          {
+            "INVOCATION_ID": "080f3797b4cc47b4912ffe7dd29c0623",
+            "JOB_ID": "4081",
+            "JOB_TYPE": "start",
+            "MESSAGE": "Starting ops42-r1-57446-collect-failed-collect.service...",
+            "MESSAGE_ID": "7d4958e842da4a758f6c1cdc7b36dcc5",
+            "UNIT": "ops42-r1-57446-collect-failed-collect.service",
+            "_PID": "1",
+            "_SYSTEMD_UNIT": "init.scope",
+            "__MONOTONIC_TIMESTAMP": "3895013612",
+            "__REALTIME_TIMESTAMP": "1795724054017614"
+          },
+          {
+            "EXIT_CODE": "exited",
+            "EXIT_STATUS": "1",
+            "INVOCATION_ID": "080f3797b4cc47b4912ffe7dd29c0623",
+            "MESSAGE": "ops42-r1-57446-collect-failed-collect.service: Main process exited, code=exited, status=1/FAILURE",
+            "MESSAGE_ID": "98e322203f7a4ed290d09fe03c09fe15",
+            "UNIT": "ops42-r1-57446-collect-failed-collect.service",
+            "_PID": "1",
+            "_SYSTEMD_UNIT": "init.scope",
+            "__MONOTONIC_TIMESTAMP": "3895014143",
+            "__REALTIME_TIMESTAMP": "1795724054018145"
+          },
+          {
+            "INVOCATION_ID": "080f3797b4cc47b4912ffe7dd29c0623",
+            "MESSAGE": "ops42-r1-57446-collect-failed-collect.service: Failed with result 'exit-code'.",
+            "MESSAGE_ID": "d9b373ed55a64feb8242e02dbe79a49c",
+            "UNIT": "ops42-r1-57446-collect-failed-collect.service",
+            "UNIT_RESULT": "exit-code",
+            "_PID": "1",
+            "_SYSTEMD_UNIT": "init.scope",
+            "__MONOTONIC_TIMESTAMP": "3895014210",
+            "__REALTIME_TIMESTAMP": "1795724054018212"
+          },
+          {
+            "INVOCATION_ID": "080f3797b4cc47b4912ffe7dd29c0623",
+            "JOB_ID": "4081",
+            "JOB_RESULT": "failed",
+            "JOB_TYPE": "start",
+            "MESSAGE": "Failed to start ops42-r1-57446-collect-failed-collect.service.",
+            "MESSAGE_ID": "be02cf6855d2428ba40df7e9d022f03d",
+            "UNIT": "ops42-r1-57446-collect-failed-collect.service",
+            "_PID": "1",
+            "_SYSTEMD_UNIT": "init.scope",
+            "__MONOTONIC_TIMESTAMP": "3895014301",
+            "__REALTIME_TIMESTAMP": "1795724054018303"
+          }
+        ],
+        "ops42-r1-57446-collect-failed.service": [
+          {
+            "INVOCATION_ID": "",
+            "JOB_ID": "3966",
+            "JOB_RESULT": "dependency",
+            "JOB_TYPE": "start",
+            "MESSAGE": "Dependency failed for ops42-r1-57446-collect-failed.service.",
+            "MESSAGE_ID": "be02cf6855d2428ba40df7e9d022f03d",
+            "UNIT": "ops42-r1-57446-collect-failed.service",
+            "_PID": "1",
+            "_SYSTEMD_UNIT": "init.scope",
+            "__MONOTONIC_TIMESTAMP": "3895014402",
+            "__REALTIME_TIMESTAMP": "1795724054018405"
+          },
+          {
+            "JOB_RESULT": "dependency",
+            "JOB_TYPE": "start",
+            "MESSAGE": "ops42-r1-57446-collect-failed.service: Job ops42-r1-57446-collect-failed.service/start failed with result 'dependency'.",
+            "UNIT": "ops42-r1-57446-collect-failed.service",
+            "_PID": "1",
+            "_SYSTEMD_UNIT": "init.scope",
+            "__MONOTONIC_TIMESTAMP": "3895015949",
+            "__REALTIME_TIMESTAMP": "1795724054019951"
+          }
+        ]
+      },
+      "trigger": "t 1795724054006458\n",
+      "triggerMonotonic": "t 3895002456\n",
+      "units": [
+        "ops42-r1-57446-collect-failed-collect.service",
+        "ops42-r1-57446-collect-failed.service",
+        "ops42-r1-57446-collect-failed.timer"
+      ]
+    },
+    "push_failed": {
+      "journal": {
+        "ops42-r1-57446-push-failed-collect.service": [
+          {
+            "INVOCATION_ID": "2b0d3808edd04ed38f171bda9cd4761d",
+            "JOB_ID": "4313",
+            "JOB_TYPE": "start",
+            "MESSAGE": "Starting ops42-r1-57446-push-failed-collect.service...",
+            "MESSAGE_ID": "7d4958e842da4a758f6c1cdc7b36dcc5",
+            "UNIT": "ops42-r1-57446-push-failed-collect.service",
+            "_PID": "1",
+            "_SYSTEMD_UNIT": "init.scope",
+            "__MONOTONIC_TIMESTAMP": "3897092570",
+            "__REALTIME_TIMESTAMP": "1795724056096572"
+          },
+          {
+            "INVOCATION_ID": "2b0d3808edd04ed38f171bda9cd4761d",
+            "MESSAGE": "ops42-r1-57446-push-failed-collect.service: Deactivated successfully.",
+            "MESSAGE_ID": "7ad2d189f7e94e70a38c781354912448",
+            "UNIT": "ops42-r1-57446-push-failed-collect.service",
+            "_PID": "1",
+            "_SYSTEMD_UNIT": "init.scope",
+            "__MONOTONIC_TIMESTAMP": "3897093103",
+            "__REALTIME_TIMESTAMP": "1795724056097105"
+          },
+          {
+            "INVOCATION_ID": "2b0d3808edd04ed38f171bda9cd4761d",
+            "JOB_ID": "4313",
+            "JOB_RESULT": "done",
+            "JOB_TYPE": "start",
+            "MESSAGE": "Finished ops42-r1-57446-push-failed-collect.service.",
+            "MESSAGE_ID": "39f53479d3a045ac8e11786248231fbf",
+            "UNIT": "ops42-r1-57446-push-failed-collect.service",
+            "_PID": "1",
+            "_SYSTEMD_UNIT": "init.scope",
+            "__MONOTONIC_TIMESTAMP": "3897093179",
+            "__REALTIME_TIMESTAMP": "1795724056097181"
+          }
+        ],
+        "ops42-r1-57446-push-failed.service": [
+          {
+            "INVOCATION_ID": "45077f23b80b4915910154e081f99fad",
+            "JOB_ID": "4198",
+            "JOB_TYPE": "start",
+            "MESSAGE": "Starting ops42-r1-57446-push-failed.service...",
+            "MESSAGE_ID": "7d4958e842da4a758f6c1cdc7b36dcc5",
+            "UNIT": "ops42-r1-57446-push-failed.service",
+            "_PID": "1",
+            "_SYSTEMD_UNIT": "init.scope",
+            "__MONOTONIC_TIMESTAMP": "3897094136",
+            "__REALTIME_TIMESTAMP": "1795724056098138"
+          },
+          {
+            "MESSAGE": "remote verified aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "_PID": "57915",
+            "_SYSTEMD_INVOCATION_ID": "45077f23b80b4915910154e081f99fad",
+            "_SYSTEMD_UNIT": "ops42-r1-57446-push-failed.service",
+            "__MONOTONIC_TIMESTAMP": "3897095710",
+            "__REALTIME_TIMESTAMP": "1795724056099712"
+          },
+          {
+            "EXIT_CODE": "exited",
+            "EXIT_STATUS": "1",
+            "INVOCATION_ID": "45077f23b80b4915910154e081f99fad",
+            "MESSAGE": "ops42-r1-57446-push-failed.service: Main process exited, code=exited, status=1/FAILURE",
+            "MESSAGE_ID": "98e322203f7a4ed290d09fe03c09fe15",
+            "UNIT": "ops42-r1-57446-push-failed.service",
+            "_PID": "1",
+            "_SYSTEMD_UNIT": "init.scope",
+            "__MONOTONIC_TIMESTAMP": "3897304284",
+            "__REALTIME_TIMESTAMP": "1795724056308286"
+          },
+          {
+            "INVOCATION_ID": "45077f23b80b4915910154e081f99fad",
+            "MESSAGE": "ops42-r1-57446-push-failed.service: Failed with result 'exit-code'.",
+            "MESSAGE_ID": "d9b373ed55a64feb8242e02dbe79a49c",
+            "UNIT": "ops42-r1-57446-push-failed.service",
+            "UNIT_RESULT": "exit-code",
+            "_PID": "1",
+            "_SYSTEMD_UNIT": "init.scope",
+            "__MONOTONIC_TIMESTAMP": "3897304478",
+            "__REALTIME_TIMESTAMP": "1795724056308481"
+          },
+          {
+            "INVOCATION_ID": "45077f23b80b4915910154e081f99fad",
+            "JOB_ID": "4198",
+            "JOB_RESULT": "failed",
+            "JOB_TYPE": "start",
+            "MESSAGE": "Failed to start ops42-r1-57446-push-failed.service.",
+            "MESSAGE_ID": "be02cf6855d2428ba40df7e9d022f03d",
+            "UNIT": "ops42-r1-57446-push-failed.service",
+            "_PID": "1",
+            "_SYSTEMD_UNIT": "init.scope",
+            "__MONOTONIC_TIMESTAMP": "3897304539",
+            "__REALTIME_TIMESTAMP": "1795724056308541"
+          }
+        ]
+      },
+      "trigger": "t 1795724056079558\n",
+      "triggerMonotonic": "t 3897075555\n",
+      "units": [
+        "ops42-r1-57446-push-failed-collect.service",
+        "ops42-r1-57446-push-failed.service",
+        "ops42-r1-57446-push-failed.timer"
+      ]
+    },
+    "success": {
+      "journal": {
+        "ops42-r1-57446-success-collect.service": [
+          {
+            "INVOCATION_ID": "c585f5cfe3ec4c1fa9db12c1ae4bb9d5",
+            "JOB_ID": "3735",
+            "JOB_TYPE": "start",
+            "MESSAGE": "Starting ops42-r1-57446-success-collect.service...",
+            "MESSAGE_ID": "7d4958e842da4a758f6c1cdc7b36dcc5",
+            "UNIT": "ops42-r1-57446-success-collect.service",
+            "_PID": "1",
+            "_SYSTEMD_UNIT": "init.scope",
+            "__MONOTONIC_TIMESTAMP": "3892920587",
+            "__REALTIME_TIMESTAMP": "1795724051924589"
+          },
+          {
+            "INVOCATION_ID": "c585f5cfe3ec4c1fa9db12c1ae4bb9d5",
+            "MESSAGE": "ops42-r1-57446-success-collect.service: Deactivated successfully.",
+            "MESSAGE_ID": "7ad2d189f7e94e70a38c781354912448",
+            "UNIT": "ops42-r1-57446-success-collect.service",
+            "_PID": "1",
+            "_SYSTEMD_UNIT": "init.scope",
+            "__MONOTONIC_TIMESTAMP": "3892921463",
+            "__REALTIME_TIMESTAMP": "1795724051925465"
+          },
+          {
+            "INVOCATION_ID": "c585f5cfe3ec4c1fa9db12c1ae4bb9d5",
+            "JOB_ID": "3735",
+            "JOB_RESULT": "done",
+            "JOB_TYPE": "start",
+            "MESSAGE": "Finished ops42-r1-57446-success-collect.service.",
+            "MESSAGE_ID": "39f53479d3a045ac8e11786248231fbf",
+            "UNIT": "ops42-r1-57446-success-collect.service",
+            "_PID": "1",
+            "_SYSTEMD_UNIT": "init.scope",
+            "__MONOTONIC_TIMESTAMP": "3892921554",
+            "__REALTIME_TIMESTAMP": "1795724051925557"
+          }
+        ],
+        "ops42-r1-57446-success.service": [
+          {
+            "INVOCATION_ID": "d568475f2f914368b19803a4d885a696",
+            "JOB_ID": "3734",
+            "JOB_TYPE": "start",
+            "MESSAGE": "Starting ops42-r1-57446-success.service...",
+            "MESSAGE_ID": "7d4958e842da4a758f6c1cdc7b36dcc5",
+            "UNIT": "ops42-r1-57446-success.service",
+            "_PID": "1",
+            "_SYSTEMD_UNIT": "init.scope",
+            "__MONOTONIC_TIMESTAMP": "3892922458",
+            "__REALTIME_TIMESTAMP": "1795724051926460"
+          },
+          {
+            "MESSAGE": "remote verified aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "_PID": "57539",
+            "_SYSTEMD_INVOCATION_ID": "d568475f2f914368b19803a4d885a696",
+            "_SYSTEMD_UNIT": "ops42-r1-57446-success.service",
+            "__MONOTONIC_TIMESTAMP": "3892924238",
+            "__REALTIME_TIMESTAMP": "1795724051928240"
+          },
+          {
+            "INVOCATION_ID": "d568475f2f914368b19803a4d885a696",
+            "MESSAGE": "ops42-r1-57446-success.service: Deactivated successfully.",
+            "MESSAGE_ID": "7ad2d189f7e94e70a38c781354912448",
+            "UNIT": "ops42-r1-57446-success.service",
+            "_PID": "1",
+            "_SYSTEMD_UNIT": "init.scope",
+            "__MONOTONIC_TIMESTAMP": "3893130317",
+            "__REALTIME_TIMESTAMP": "1795724052134320"
+          },
+          {
+            "INVOCATION_ID": "d568475f2f914368b19803a4d885a696",
+            "JOB_ID": "3734",
+            "JOB_RESULT": "done",
+            "JOB_TYPE": "start",
+            "MESSAGE": "Finished ops42-r1-57446-success.service.",
+            "MESSAGE_ID": "39f53479d3a045ac8e11786248231fbf",
+            "UNIT": "ops42-r1-57446-success.service",
+            "_PID": "1",
+            "_SYSTEMD_UNIT": "init.scope",
+            "__MONOTONIC_TIMESTAMP": "3893130408",
+            "__REALTIME_TIMESTAMP": "1795724052134411"
+          }
+        ]
+      },
+      "trigger": "t 1795724051916070\n",
+      "triggerMonotonic": "t 3892912068\n",
+      "units": [
+        "ops42-r1-57446-success-collect.service",
+        "ops42-r1-57446-success.service",
+        "ops42-r1-57446-success.timer"
+      ]
+    }
+  },
+  "systemd": "systemd 255 (255.4-1ubuntu8.18)",
+  "userspace": "t 1795720195889349\n"
+}

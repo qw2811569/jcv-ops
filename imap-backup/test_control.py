@@ -140,6 +140,7 @@ class Backup(unittest.TestCase):
 
 class VerifyBackup(unittest.TestCase):
     TRIGGER = 1795799100123456
+    MONOTONIC = 9_000_000
     HEAD = 'a' * 40
 
     def setUp(self):
@@ -152,25 +153,33 @@ class VerifyBackup(unittest.TestCase):
         c.TARGET, c.ACTION = 'courses', 'verify'
         c.repo_git = lambda *a: self.HEAD if a[0] == 'rev-parse' else 'recent commits\n'
         self.trigger = self.TRIGGER
+        self.monotonic = self.MONOTONIC
+        self.boot = self.TRIGGER - self.MONOTONIC
         self.states = {unit: 'inactive' for unit in (c.COLLECT, c.SERVICE)}
         self.rows = {c.COLLECT: [], c.SERVICE: []}
+        self.event(c.COLLECT, 'Starting collect', self.TRIGGER + 1, _PID='1', JOB_TYPE='start', JOB_ID='1')
+        self.event(c.COLLECT, 'Finished collect', self.TRIGGER + 2, _PID='1', JOB_TYPE='start', JOB_ID='1', JOB_RESULT='done')
         self.marker(stamp=self.TRIGGER - 1)
         c.run = Mock(side_effect=self.command)
 
     def marker(self, head=HEAD, stamp=None, invocation='first'):
         service = self.control.SERVICE
-        self.event(service, 'remote verified ' + head, stamp, _SYSTEMD_UNIT=service, _SYSTEMD_INVOCATION_ID=invocation)
+        self.event(service, 'remote verified ' + head, self.TRIGGER + 4 if stamp is None else stamp,
+                   _SYSTEMD_UNIT=service, _SYSTEMD_INVOCATION_ID=invocation)
 
     def push_job(self, result=None, stamp=None, invocation='first'):
         fields = {} if result is None else {'JOB_RESULT': result}
-        self.event(self.control.SERVICE, 'start job', stamp, _PID='1', JOB_TYPE='start', INVOCATION_ID=invocation, **fields)
+        self.event(self.control.SERVICE, 'start job', self.TRIGGER + 3 if stamp is None else stamp,
+                   _PID='1', JOB_TYPE='start', JOB_ID='2' if invocation == 'first' else '3', INVOCATION_ID=invocation, **fields)
 
     def successful_job(self):
         self.push_job()
-        self.push_job('done', self.TRIGGER + 3)
+        self.push_job('done', self.TRIGGER + 7)
 
     def event(self, unit, message, stamp=None, **fields):
-        self.rows[unit].append({'__REALTIME_TIMESTAMP': str(self.TRIGGER + 1 if stamp is None else stamp),
+        stamp = self.TRIGGER + 1 if stamp is None else stamp
+        self.rows[unit].append({'__REALTIME_TIMESTAMP': str(stamp),
+                                '__MONOTONIC_TIMESTAMP': str(self.MONOTONIC + stamp - self.TRIGGER),
                                 'MESSAGE': message, **fields})
 
     def command(self, *args, **kwargs):
@@ -181,30 +190,40 @@ class VerifyBackup(unittest.TestCase):
                      else {'ActiveState': self.states[unit], 'Job': '0'})
             text = '\n'.join(f'{k}={v}' for k, v in props.items() if k in args[-1].split('=', 1)[1].split(','))
         elif args[0] == 'busctl':
-            text = f't {self.trigger}\n'
+            return SimpleNamespace(stdout=self.bus_output(args[-1]), returncode=0)
         elif args[:2] == ('systemctl', 'enable') or args == ('journalctl', '--sync'):
             text = ''
         elif args[0] == 'journalctl':
             rows = self.rows[args[1].split('=', 1)[1]]
-            text = '\n'.join(json.dumps(r) if 'json' in args else r['MESSAGE'] for r in rows)
+            text = '\n'.join(json.dumps(r) if 'json' in args else r['MESSAGE'] for r in
+                             sorted(rows, key=lambda r: int(r['__MONOTONIC_TIMESTAMP'])))
         else:
             self.fail(f'unexpected command: {args}')
         return SimpleNamespace(stdout=text, returncode=0)
 
+    def bus_output(self, prop):
+        value = {'LastTriggerUSec': self.trigger, 'LastTriggerUSecMonotonic': self.monotonic,
+                 'UserspaceTimestamp': self.boot}[prop]
+        return f't {value}\n'
+
     def test_collect_failed(self):
         c = self.control
         self.states[c.COLLECT] = 'failed'
-        self.event(c.SERVICE, 'Dependency failed for backup.', _PID='1', JOB_RESULT='dependency')
+        self.rows[c.COLLECT][-1]['JOB_RESULT'] = 'failed'
+        self.event(c.SERVICE, 'Dependency failed for backup.', self.TRIGGER + 3, _PID='1', JOB_TYPE='start', JOB_RESULT='dependency')
         with self.assertRaisesRegex(RuntimeError, '^collect_failed$'):
             c.verify('courses')
 
     def test_push_failed(self):
         c = self.control
         self.states[c.SERVICE] = 'failed'
+        self.push_job()
+        self.push_job('failed', self.TRIGGER + 5)
         with self.assertRaisesRegex(RuntimeError, '^push_failed$'):
             c.verify('courses')
 
     def test_previous_success_is_not_this_run(self):
+        self.successful_job()
         with self.assertRaisesRegex(RuntimeError, '^this_run_not_verified$'):
             self.control.verify('courses')
 
@@ -234,37 +253,87 @@ class VerifyBackup(unittest.TestCase):
 
     def test_later_manual_push_cannot_replace_missing_timer_marker(self):
         self.successful_job()
-        self.push_job(stamp=self.TRIGGER + 4, invocation='manual')
-        self.marker(stamp=self.TRIGGER + 5, invocation='manual')
-        self.push_job('done', self.TRIGGER + 6, invocation='manual')
+        self.push_job(stamp=self.TRIGGER + 8, invocation='manual')
+        self.marker(stamp=self.TRIGGER + 9, invocation='manual')
+        self.push_job('done', self.TRIGGER + 10, invocation='manual')
         with self.assertRaisesRegex(RuntimeError, '^this_run_not_verified$'):
             self.control.verify('courses')
 
     def test_dependency_failure_even_if_both_units_are_inactive(self):
-        self.event(self.control.SERVICE, 'Job failed', _PID='1', JOB_RESULT='dependency')
-        self.marker(stamp=self.TRIGGER + 2)  # 後續手動補推不會洗掉本場失敗
+        self.event(self.control.SERVICE, 'Job failed', self.TRIGGER + 3, _PID='1', JOB_TYPE='start', JOB_RESULT='dependency')
+        self.marker(stamp=self.TRIGGER + 4)  # 後續手動補推不會洗掉本場失敗
         with self.assertRaisesRegex(RuntimeError, '^collect_failed$'):
             self.control.verify('courses')
 
     def test_collect_exit_failure_survives_unit_unload(self):
-        self.event(self.control.COLLECT, 'Main process exited', _PID='1', EXIT_STATUS='1')
+        self.rows[self.control.COLLECT].pop()
+        self.event(self.control.COLLECT, 'Main process exited', self.TRIGGER + 2, _PID='1', EXIT_STATUS='1')
         with self.assertRaisesRegex(RuntimeError, '^collect_failed$'):
             self.control.verify('courses')
 
     def test_push_exit_failure_even_after_marker(self):
         self.push_job()
         self.marker()
-        self.event(self.control.SERVICE, 'Main process exited', self.TRIGGER + 2, _PID='1', EXIT_STATUS='1')
-        self.push_job('failed', self.TRIGGER + 3)
+        self.event(self.control.SERVICE, 'Main process exited', self.TRIGGER + 5, _PID='1', EXIT_STATUS='1')
+        self.push_job('failed', self.TRIGGER + 6)
         with self.assertRaisesRegex(RuntimeError, '^push_failed$'):
             self.control.verify('courses')
 
     def test_timer_trigger_changes_during_verification(self):
         c = self.control
+        self.successful_job()
         self.marker()
-        with patch.object(c, 'timer_trigger', side_effect=[self.TRIGGER, self.TRIGGER + 2]):
-            with self.assertRaisesRegex(RuntimeError, '^timer_trigger_changed$'):
-                c.verify('courses')
+        repo_git = c.repo_git
+
+        def git(*args):
+            if args[0] == 'log':
+                self.trigger += 2
+            return repo_git(*args)
+
+        c.repo_git = git
+        with self.assertRaisesRegex(RuntimeError, '^timer_trigger_changed$'):
+            c.verify('courses')
+
+    def test_persistent_trigger_before_boot_cannot_adopt_manual_job(self):
+        self.boot = self.TRIGGER + 1
+        self.monotonic = 0
+        self.successful_job()  # 目前 boot 的 journal 只有後來成功的手動 B5
+        self.marker()
+        with self.assertRaisesRegex(RuntimeError, '^trigger_before_boot$'):
+            self.control.verify('courses')
+
+    def test_missing_scheduled_job_cannot_adopt_late_manual_job(self):
+        self.successful_job()
+        self.marker()
+        for rows in self.rows.values():
+            for row in rows:
+                for key in ('__REALTIME_TIMESTAMP', '__MONOTONIC_TIMESTAMP'):
+                    row[key] = str(int(row[key]) + 20_000_000)
+        with self.assertRaisesRegex(RuntimeError, '^scheduled_run_not_found$'):
+            self.control.verify('courses')
+
+    def test_native_systemd_255(self):
+        fixture = json.loads((HERE / 'test-systemd-255.json').read_text())
+        c = self.control
+        for name, case in fixture['cases'].items():
+            for drop_invocation in (False, True):
+                with self.subTest(name=name, drop_invocation=drop_invocation):
+                    c.COLLECT, c.SERVICE, c.TIMER = case['units']
+                    self.states = {unit: 'inactive' for unit in (c.COLLECT, c.SERVICE)}
+                    self.rows = {unit: [dict(r) for r in rows] for unit, rows in case['journal'].items()}
+                    if drop_invocation:
+                        for rows in self.rows.values():
+                            for row in rows:
+                                row.pop('INVOCATION_ID', None)
+                                row.pop('_SYSTEMD_INVOCATION_ID', None)
+                    bus = {'LastTriggerUSec': case['trigger'], 'LastTriggerUSecMonotonic': case['triggerMonotonic'],
+                           'UserspaceTimestamp': fixture['userspace']}
+                    with patch.object(self, 'bus_output', side_effect=bus.__getitem__):
+                        if name == 'success':
+                            self.assertEqual(c.verify('courses')['status'], 'RUNNING')
+                        else:
+                            with self.assertRaisesRegex(RuntimeError, '^' + name + '$'):
+                                c.verify('courses')
 
     def test_unavailable_trigger_is_not_first_run(self):
         def unavailable(*args, **kwargs):
