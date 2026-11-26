@@ -145,6 +145,8 @@ class VerifyBackup(unittest.TestCase):
 
     def setUp(self):
         c = self.control = load(HERE / 'control.py', 'ops42_control')
+        self.sleep = Mock()
+        c.time = SimpleNamespace(monotonic=c.time.monotonic, sleep=self.sleep)
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         c.STATE = Path(temporary.name)
@@ -280,17 +282,36 @@ class VerifyBackup(unittest.TestCase):
                         start.pop('INVOCATION_ID')
                     finish.pop('INVOCATION_ID')
                     self.marker(stamp=self.TRIGGER + 7 + delay, invocation=start_id)
-                    self.assertEqual(c.verify('courses')['status'], 'RUNNING')
+                    if start_id:
+                        self.assertEqual(c.verify('courses')['status'], 'RUNNING')
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, '^this_run_not_verified$'):
+                            c.verify('courses')
 
-    def test_delayed_stdout_without_invocation_cannot_come_from_next_job(self):
+    def test_manual_marker_logged_before_its_start_is_not_attributed_to_timer(self):
         c = self.control
         self.successful_job()
         for row in self.rows[c.SERVICE]:
             row.pop('INVOCATION_ID', None)
-        self.push_job(stamp=self.TRIGGER + 8, invocation='manual')
-        self.marker(stamp=self.TRIGGER + 9, invocation=None)
+        self.marker(stamp=self.TRIGGER + 8, invocation='manual')
+        self.push_job(stamp=self.TRIGGER + 9, invocation='manual')
         with self.assertRaisesRegex(RuntimeError, '^this_run_not_verified$'):
             c.verify('courses')
+
+    def test_marker_arriving_after_first_journal_snapshot_is_retried(self):
+        c = self.control
+        self.successful_job()
+
+        def arrive(seconds):
+            self.assertEqual(seconds, 6)
+            calls = [call.args for call in c.run.call_args_list]
+            self.assertEqual(sum(args == ('journalctl', '--sync') for args in calls), 2)
+            self.assertEqual(sum('--unit=' + c.SERVICE in args for args in calls), 1)
+            self.marker(stamp=self.TRIGGER + 5_000_007)
+
+        self.sleep.side_effect = arrive
+        self.assertEqual(c.verify('courses')['status'], 'RUNNING')
+        self.sleep.assert_called_once_with(6)
 
     def test_delayed_stdout_requires_same_invocation_and_service(self):
         self.successful_job()
@@ -440,21 +461,21 @@ class VerifyBackup(unittest.TestCase):
 
         def unit_state(unit, *props):
             result = show(unit, *props)
-            if unit == c.SERVICE and elapsed < 1078:
+            if unit == c.SERVICE and elapsed < 1080.7:
                 result['Job'] = '42'
             return result
 
         def advance(seconds):
             nonlocal elapsed
             elapsed += seconds
-            if elapsed == 1078:
+            if elapsed == 1082:
                 self.successful_job()
                 self.marker()
 
         with patch.object(c, 'show', side_effect=unit_state), patch.object(c, 'time', SimpleNamespace(
                 monotonic=lambda: elapsed, sleep=advance)):
             self.assertEqual(c.enable('courses')['status'], 'RUNNING')
-        self.assertEqual(elapsed, 1078)
+        self.assertEqual(elapsed, 1082)
 
     def test_enable_stops_waiting_at_catchup_budget(self):
         c = self.control
@@ -475,7 +496,7 @@ class VerifyBackup(unittest.TestCase):
                 monotonic=lambda: elapsed, sleep=advance)):
             with self.assertRaisesRegex(RuntimeError, '^backup_still_running$'):
                 c.enable('courses')
-        self.assertEqual(elapsed, 1080)
+        self.assertEqual(elapsed, 1085)
 
 
 class Jc106(unittest.TestCase):

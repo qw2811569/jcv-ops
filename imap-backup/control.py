@@ -30,13 +30,14 @@ COLLECT, SERVICE, TIMER = ('p4-imap-daily-backup-collect.service', 'p4-imap-dail
 UNITS = [COLLECT, SERVICE, TIMER]
 COLLECT_HANDOFF_US = 1_000_000
 # 兩個受控 unit 的 TimeoutStartSec 不包含等依賴排隊的時間。network-online 沒有本案設定的
-# job timeout，另給 5 分鐘作為驗收的排隊預算；18 分鐘總等待仍低於外層 SSH 的 20 分鐘。
+# job timeout，另給 5 分鐘排隊預算。timer 到 collect 最多 1 秒，另留 4 秒供輪詢及排程抖動。
 COLLECT_START_SEC = 3 * 60
 PUSH_START_SEC = 10 * 60
 NETWORK_QUEUE_SEC = 5 * 60
 PUSH_HANDOFF_US = NETWORK_QUEUE_SEC * 1_000_000
-VERIFY_WAIT_SEC = COLLECT_START_SEC + PUSH_START_SEC + NETWORK_QUEUE_SEC
+VERIFY_WAIT_SEC = COLLECT_START_SEC + PUSH_START_SEC + NETWORK_QUEUE_SEC + COLLECT_HANDOFF_US // 1_000_000 + 4
 STDOUT_GRACE_US = 30_000_000  # PID 1 和 stdout 分開入 journal；給忙碌的 journald 短暫收錄餘裕。
+JOURNAL_RETRY_SEC = 6  # 審查重現 stdout 晚 5 秒入 journal，多留 1 秒後只重讀一次。
 SOURCE_WARNING = ('systemd 249 無法從歷史 journal 證明啟動來源；排程紀錄缺失且手動啟動落在判讀時間窗內，'
                   '可能被誤認為排程。排程前後各 10 分鐘內不要手動跑 B5／B6。')
 TARGETS = {'courses': 'git@github.com:qw2811569/jcv-courses.git',
@@ -342,10 +343,6 @@ def check_job(events, start, end, state, code):
 def push_output(rows, started, finished):
     begin, end = monotonic_stamp(started), monotonic_stamp(finished)
     invocation = finished.get('INVOCATION_ID') or started.get('INVOCATION_ID')
-    next_start = min((monotonic_stamp(row) for row in manager_events(rows)
-                      if row.get('JOB_TYPE') == 'start' and 'JOB_RESULT' not in row
-                      and row.get('JOB_ID') and row['JOB_ID'] != started['JOB_ID']
-                      and monotonic_stamp(row) >= end), default=end + STDOUT_GRACE_US + 1)
     for row in rows:
         if row.get('_SYSTEMD_UNIT') != SERVICE or not isinstance(row.get('MESSAGE'), str):
             continue
@@ -353,8 +350,8 @@ def push_output(rows, started, finished):
         source = row.get('_SYSTEMD_INVOCATION_ID')
         if invocation and source and source != invocation:
             continue
-        # JOB_ID 已配對開始與結束；缺 invocation 時，以該區間與下一個 job 的開始為界。
-        if begin <= stamp <= end + STDOUT_GRACE_US and (stamp < next_start or invocation and source == invocation):
+        # 晚到的 stdout 必須帶 journald 附上的本場 invocation；不從下一場的時間猜歸屬。
+        if begin <= stamp <= end or (end < stamp <= end + STDOUT_GRACE_US and invocation and source == invocation):
             yield row['MESSAGE']
 
 
@@ -368,8 +365,9 @@ def verify(target):
         if not any(row['ActiveState'] in ('activating', 'active', 'deactivating')
                    or row.get('Job') not in (None, '', '0') for row in (collect, push)):
             break
-        require(time.monotonic() < deadline, 'backup_still_running')
-        time.sleep(2)
+        remaining = deadline - time.monotonic()
+        require(remaining > 0, 'backup_still_running')
+        time.sleep(min(2, remaining))
     # 等補跑結束再讀人讀時間與下次排程。
     timer = show(TIMER, 'ActiveState', 'UnitFileState', 'NextElapseUSecRealtime', 'LastTriggerUSec')
     require(timer['ActiveState'] == 'active' and timer['UnitFileState'] == 'enabled'
@@ -384,6 +382,21 @@ def verify(target):
     # Persistent stamp 跨 boot 只恢復 realtime；沒有同 boot 的 monotonic 觸發就不能驗收。
     require(boot and monotonic and realtime >= boot, 'trigger_before_boot')
     run('journalctl', '--sync')
+    try:
+        lines, commits = verify_journal(realtime, monotonic, collect, push)
+    except RuntimeError as error:
+        if str(error) != 'this_run_not_verified':
+            raise
+        run('journalctl', '--sync')
+        time.sleep(JOURNAL_RETRY_SEC)
+        require(timer_trigger() == trigger, 'timer_trigger_changed')
+        lines, commits = verify_journal(realtime, monotonic, collect, push)
+    require(timer_trigger() == trigger, 'timer_trigger_changed')
+    return {'status': 'RUNNING', 'target': target, 'timer': timer, 'lastLines': lines[-8:], 'commits': commits,
+            'triggerSourceWarning': SOURCE_WARNING}
+
+
+def verify_journal(realtime, monotonic, collect, push):
     collect_log, push_log = (run_journal(n, realtime, monotonic) for n in (COLLECT, SERVICE))
     collect_events, push_events = manager_events(collect_log), manager_events(push_log)
     collect_start, collect_end = scheduled_job(collect_events, monotonic, COLLECT_HANDOFF_US)
@@ -402,9 +415,7 @@ def verify(target):
     require(verified and (STATE / 'repo').exists(), 'this_run_not_verified')
     commits = repo_git('log', '-3', '--format=%H %an %cI %s', 'HEAD').splitlines()
     require(commits and commits[0].partition(' ')[0] == verified, 'this_run_not_verified')
-    require(timer_trigger() == trigger, 'timer_trigger_changed')
-    return {'status': 'RUNNING', 'target': target, 'timer': timer, 'lastLines': lines[-8:], 'commits': commits,
-            'triggerSourceWarning': SOURCE_WARNING}
+    return lines, commits
 
 
 def rollback(target):
