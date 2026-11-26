@@ -20,3 +20,16 @@ jobs:
         with:
           node-version: '22'
       - run: python3 -B scripts/check.py
+  up-to-date:
+    if: github.event_name == 'pull_request'
+    runs-on: ${{ vars.CI_HOSTED_AVAILABLE == 'true' && 'ubuntu-latest' || fromJSON('["self-hosted","jcv-mac-ci"]') }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check PR head against latest base
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: bash scripts/check-up-to-date.sh "$BASE_REF" "$PR_HEAD_SHA"
