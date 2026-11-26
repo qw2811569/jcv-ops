@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""開發機唯讀驗收：從 GitHub 重新取回備份分支，核最新一筆的格式與指紋、帳本批次與開發機收件匣逐檔相同。
+"""唯讀驗收：從 GitHub 重新取回備份分支，核最新一筆的格式與指紋、帳本批次與指定收件匣逐檔相同。
 
-只 clone 到暫存目錄，不寫任何既有 repo。用開發機既有 gh 登入讀私有 repo。
+只 clone 到暫存目錄，不寫任何既有 repo。用執行機既有 GitHub 認證讀私有 repo。
 """
 import argparse
 from datetime import datetime
@@ -82,11 +82,14 @@ def check(url, inbox, previous=None):
                 'historyMissing': history[:10]}
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--target', choices=sorted(REPOS), required=True)
-    args = parser.parse_args()
-    result = check(REPOS[args.target], INBOX, REPOS['courses'] if args.target == 'dedicated' else None)
+    parser.add_argument('--inbox', type=Path, default=INBOX, help='ledger inbox directory (or its backup copy)')
+    args = parser.parse_args(argv)
+    if not args.inbox.is_dir():
+        parser.error(f'inbox directory not found: {args.inbox}')
+    result = check(REPOS[args.target], args.inbox, REPOS['courses'] if args.target == 'dedicated' else None)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return {'PASS': 0, 'WAIT_PRODUCTION_DAILY': 2}.get(result['status'], 1)
 
