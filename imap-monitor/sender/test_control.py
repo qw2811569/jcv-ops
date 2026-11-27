@@ -173,7 +173,8 @@ class SenderControl(unittest.TestCase):
              'ops38DeliveryDisposition': 'incident_time_unproven_not_sent'},
         ]
         delivery = []
-        row = {'status': 'checked', 'sender': 'live', 'active': [], 'delivery': delivery}
+        poll = '12345678-1234-4234-8234-123456789abc'
+        row = {'status': 'checked', 'sender': 'live', 'active': [], 'delivery': delivery, 'ops49PollId': poll}
         units = {u: {'ExecMainStartTimestamp': start, 'ExecMainExitTimestamp': end,
                      'Result': 'success', 'ExecMainStatus': '2'} for u in CONTROL['MONITORS']}
 
@@ -181,7 +182,7 @@ class SenderControl(unittest.TestCase):
             return json.dumps(row) if argv[0] == 'journalctl' else '20'
 
         def read(*a, **kw):
-            return json.dumps({'schema': 'imap.monitor/v1', 'outbox': events}).encode(), {}
+            return json.dumps({'schema': 'imap.monitor/v1', 'outbox': events, 'ops49PollId': poll}).encode(), {}
 
         record = {'controlSha256': 'test', 'incidentCutoffUnixMs': cutoff, 'at': '1970-01-01T00:00:11+00:00'}
         with patch.dict(CONTROL, SEAL='test', load=lambda *_: record, assert_timers=lambda _: None, run=run,
@@ -201,6 +202,74 @@ class SenderControl(unittest.TestCase):
             events.pop()
             delivery.append({'status': 'unconfirmed'})
             self.assertEqual(status(reports(), True), 'SENDER_NEW_DELIVERY_UNCONFIRMED')
+            row['ops49PollId'] = '87654321-1234-4234-8234-123456789abc'
+            with self.assertRaisesRegex(RuntimeError, 'journal_outbox_poll_mismatch'):
+                reports()
+
+    def test_verify_samples_after_locks_and_rejects_latest_exit_code_failure(self):
+        from copy import deepcopy
+
+        actions = []
+        units = {name: {'ActiveState': 'inactive', 'MainPID': '0', 'ControlPID': '0', 'Result': 'success',
+                        'ExecMainStatus': '0', 'ExecMainStartTimestamp': 'prior-start',
+                        'ExecMainExitTimestamp': 'prior-end'} for name in CONTROL['MONITORS']}
+        main = CONTROL['MONITORS'][0]
+        fds = []
+
+        def wait_idle():
+            actions.append('idle')
+            # Simulate a newer invocation completing while acquiring the locks.
+            units[main].update(ActiveState='failed', Result='exit-code', ExecMainStatus='1',
+                               ExecMainStartTimestamp='latest-start', ExecMainExitTimestamp='latest-end')
+
+        def lock():
+            self.assertEqual(actions, ['identity', 'idle'])
+            actions.append('locks')
+            return [23, 24]
+
+        def snapshot():
+            self.assertEqual(fds, [23, 24])
+            self.assertEqual(actions, ['identity', 'idle', 'locks'])
+            actions.append('snapshot')
+            return {'units': deepcopy(units)}
+
+        def run(*argv):
+            self.assertEqual(argv, ('date', '--date=latest-start', '+%s'))
+            actions.append('latest')
+            return '20'
+
+        record = {'controlSha256': 'test', 'incidentCutoffUnixMs': 1, 'at': '1970-01-01T00:00:11+00:00'}
+        with patch.dict(INSPECT, identity=lambda: actions.append('identity'), history_guard=lambda *_: None), \
+                patch.dict(CONTROL, SEAL='test', load=lambda *_: record, run=run, current_snapshot=snapshot,
+                           wait_monitor_idle=wait_idle, lock_outboxes=lock, real_directory=lambda *_: None,
+                           assert_timers=lambda _: None, verify_baseline=lambda _: None, verify_intent=lambda: 1,
+                           effective_candidate=lambda *_: None, queue_backup_status=lambda: 'complete_verified'):
+            with self.assertRaisesRegex(RuntimeError, 'live_poll_failed:' + main):
+                CONTROL['apply']('verify', datetime.now(), fds)
+        self.assertEqual(actions, ['identity', 'idle', 'locks', 'snapshot', 'latest'])
+
+    def test_verify_rechecks_unit_after_journal_even_while_outboxes_locked(self):
+        names = CONTROL['MONITORS']
+        units = {name: {'ActiveState': 'inactive', 'MainPID': '0', 'ControlPID': '0',
+                        'Result': 'success', 'ExecMainStartTimestamp': 'sampled'} for name in names}
+        fds = []
+
+        def live_poll_snapshot(snapshot, _):
+            self.assertEqual(fds, [23, 24])
+            self.assertEqual(CONTROL['poll_identity'](snapshot['units']), CONTROL['poll_identity'](units))
+            # A new service can fail before acquiring flock.
+            units[names[0]] = {**units[names[0]], 'ActiveState': 'failed', 'Result': 'exit-code',
+                               'ExecMainStartTimestamp': 'later'}
+            return {}
+
+        with patch.dict(INSPECT, history_guard=lambda *_: None, units=lambda _: units), \
+                patch.dict(CONTROL, current_snapshot=lambda: {'units': dict(units)}, wait_monitor_idle=lambda: None,
+                           lock_outboxes=lambda: [23, 24], real_directory=lambda *_: None,
+                           verify_baseline=lambda _: None, verify_intent=lambda: 1, effective_candidate=lambda *_: None,
+                           queue_backup_status=lambda: 'complete_verified', broker_check=lambda _: None,
+                           live_poll_readback=live_poll_snapshot):
+            with self.assertRaisesRegex(CONTROL['WindowWait'], 'monitor_poll_changed_during_verify'):
+                CONTROL['verify_live'](datetime.now(), fds)
 
     def test_cutoff_does_not_rewrite_ids_text_or_already_closed_results(self):
         state = {'schema': 'imap.monitor/v1', 'outbox': [

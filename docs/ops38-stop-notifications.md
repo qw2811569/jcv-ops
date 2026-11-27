@@ -10,7 +10,7 @@ Home Assistant 在 MacBook 的 `jcv-ops` checkout 執行。先等 OPS-49 的同�
 - 本人與 Home Assistant 在正式機放置 `/home/chenkuichen/app/jcv-podcast/podcast/data/production-notify/telegram-channel.json`，設 `enabled: true`，`env_file` 指向 P3 可讀的 0600 env 檔絕對路徑。env 檔放 `TELEGRAM_BOT_TOKEN`、`TELEGRAM_CHAT_ID`，使用現有 Podcast 告警的同一個聊天室。憑證不進 repo、不貼進工單或收據。
 - 先跑下表的第 1 至 3 步。第 4 步之前，由 Home Assistant 依 JP-98 的方式，經正式 broker 實送一則**經本人核准的測試訊息**，用獨立測試 ID，文字標明測試。本人確認手機在既有 Podcast 聊天室收到後才啟用。未收到就停，不製造 STOP、不拿舊事件試送，也不要用新 ID 盲目重送。
 - 執行端沿用 OPS-41 的 SSH 門檻：檢查 `~/.ssh/google_compute_engine`、`~/.ssh/google_compute_known_hosts` 存在，連線時仍須讓正式機驗金鑰、讓 MacBook 核對固定的主機金鑰。目前只在獲准的 MacBook 放這組檔案。程式會擋非 macOS，但不靠可改名的主機名稱綁定硬體；不能把這組檔案複製到其他機器執行。
-- `activate` 取得兩把 outbox 鎖後，先記下切換時間 `incidentCutoffUnixMs`。要送通知，事件入列及事故起點都須晚於這個時間。單場 STOP 看該次發布收據的開始時間，連續 STOP 看第一場。舊事故就算晚入列也不補送；無法證明事故起點的事件留在 outbox，不送。這個限制預設生效，與是否帶 `--deployment-approved-new-events-only` 無關。
+- `activate` 取得兩把 outbox 鎖後，先記下切換時間 `incidentCutoffUnixMs`。要送通知，事件入列及下表的事故起點（或更早的保守界線）都須嚴格晚於切換時間。舊事故晚入列也不補送；起點不明只留在 outbox。這個限制預設生效，與是否帶 `--deployment-approved-new-events-only` 無關。
 - 兩個監看只在記憶體套用受審的通知規則，不改 JC-106 release。若 broker 未掛上或連線明確遭拒，主監看和心跳照跑，已證明為新事故的待送事件按原退避重試。若送出後失去回覆，記為未確認，不自動重送。
 
 ### 六步操作
@@ -18,7 +18,7 @@ Home Assistant 在 MacBook 的 `jcv-ops` checkout 執行。先等 OPS-49 的同�
 在 repo 根目錄貼下面的設定。指紋須和通過審查的 PR 一致，不要用本機算出的其他值替代。
 
 ```sh
-pin='d4b64f711dcc227320ac4af9e15bda16dab6098cfdceeac2461e4e5db28d50d8'
+pin='697900abd8e59748343613627159f08995a2161017bdbe3cbaa0139680b60123'
 ops38() {
   python3 -B imap-monitor/sender/operate.py "$1" --expected-control-sha "$pin"
 }
@@ -39,9 +39,33 @@ ops38() {
 
 ### 判讀通知收據
 
+- `verify` 等兩個服務空閒、拿到兩把 outbox 鎖才讀 unit、journal 與 outbox。journal 和 outbox 的輪詢 ID 須一致，較新的失敗輪詢不能沿用前一輪成功的結果。讀回期間若有新輪詢，依 `WAIT_WINDOW` 說明重試。
 - `historicalHeld` 是保留但不補送的舊事件；`timeUnprovenHeld` 是起點無法證明而未送的事件。兩者不算新通知失敗。
 - `SENDER_NEW_DELIVERY_PENDING`／exit 3：留收據。看 `brokerReady` 與 `newPending`。請 P3 處理未就緒的 broker，待下次自然輪詢後再 verify；不要手動補送。
 - `SENDER_NEW_DELIVERY_UNCONFIRMED`／exit 2：留收據，核對 `newUnconfirmed` 與 `latestPollUnconfirmed`。請本人確認手機、請 P3 對 broker 收據；不要用新 ID 重送。跑 `rollback-check` 評估是否回退。其他讀回失敗也先保留收據、查回復點。
+
+### JC-106 各類告警的事故起點
+
+下表以封存包 `scripts/imap/production-monitor.mjs` 的 15 種告警為準。每種告警只用自己的來源，不借用同輪其他告警的時間。首次發現、寫入 outbox 或觀察到恢復的時間都不能代替事故起點。
+
+| JC-106 告警 | 判定依據 |
+| --- | --- |
+| `single-failure` | 已驗證的單場 STOP 開始收據；只有 status 計數時，須能對到該輪 STOP 的開始與完成收據、失敗時間與原因，且計數為 1。 |
+| `consecutive-stops` | 已驗證連續 STOP 序列的第一場開始時間，不用最後一場。 |
+| `attempt-unfinished` | 該次排程的開始收據，不用 30 分鐘後發現未完成的時間。 |
+| `stale-release` | 目前發布地圖之後首個缺少的交易日，保守取台北 00:00。 |
+| `stale-full` | 最近一份可驗證完整版之後首個缺少的交易日，保守取台北 00:00；找不到完整版就不送。 |
+| `missing-early` | 現行地圖及可驗證完整版中，較新資料日之後首個缺少的交易日，台北 16:45。 |
+| `missing-full` | 最近可驗證完整版之後首個缺少的交易日，台北 19:30；找不到完整版就不送。 |
+| `deadline-missed` | status 仍為 normal 且有已到期的明確期限時，保守用該次期限前的最後成功時間。若 status 已 stale 或 stopped，不能用 watchdog 寫入時間當事故起點，留存不送。 |
+| `daily-budget-low` | 有當日用量紀錄時，保守取該台北日 00:00；不拿其他日的額度紀錄推算。 |
+| `monitor-heartbeat-missed` | 最後一份可驗證的心跳時間；缺少或讀不到心跳時不送。 |
+| `consecutive-failures` | status 只有累計數和最後一次失敗，不能證明整串起點，留存不送。 |
+| `early-mismatch` | status 的比對旗標沒有可信的首次不符時間，留存不送。 |
+| `reader-unavailable` | 當輪讀取失敗無法證明中斷何時開始，留存不送。 |
+| `account-quota-low` | 最近一次額度快照無法證明首次低於門檻的時間，留存不送。 |
+| `quota-unverified` | 舊的額度紀錄無法證明未驗證狀態何時開始，留存不送。 |
+| `recovered` | 沿用本次連續異常期間保留的最早來源時間，包括被 JC-106 合併而未另行入列的異常。只要有任一來源在切換前或起點不明，這次恢復也不送。 |
 
 ### 回復
 

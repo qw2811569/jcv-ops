@@ -340,11 +340,12 @@ def effective_candidate(snapshot, cutoff):
                 and binds == expected, 'sender_effective_scope')
 
 
-def queue_delivery(root, cutoff):
+def queue_delivery(root, cutoff, poll_id):
     account = pwd.getpwnam('jcv-imap-monitor')
     raw, _ = read_outbox_file(root / 'outbox.json', uid=account.pw_uid, gid=account.pw_gid)
     state = json.loads(raw)
     require(state.get('schema') == 'imap.monitor/v1' and isinstance(state.get('outbox'), list), 'outbox_schema')
+    require(state.get('ops49PollId') == poll_id, 'journal_outbox_poll_mismatch')
     counts = {'historicalHeld': 0, 'timeUnprovenHeld': 0, 'newUnconfirmed': 0,
               'newPending': 0, 'newSent': 0}
     for event in state['outbox']:
@@ -381,6 +382,8 @@ def live_poll_readback(snapshot, cutoff):
         start = int(run('date', '--date=' + started, '+%s').strip())
         if start <= int(since_at.timestamp()):
             raise WindowWait('wait_for_natural_monitor_poll')
+        require(unit.get('Result') == 'success' and unit.get('ExecMainStatus') in {'0', '2'},
+                'live_poll_failed:' + name)
         end = int(run('date', '--date=' + finished, '+%s').strip())
         output = run('journalctl', '--unit=' + name, f'--since=@{start}', f'--until=@{end + 1}',
                      '--no-pager', '-o', 'cat', '-n', '60')
@@ -390,17 +393,55 @@ def live_poll_readback(snapshot, cutoff):
                 row = json.loads(line)
                 if row.get('status') == 'checked':
                     reports.append(row)
-        if unit.get('Result') != 'success':
-            raise RuntimeError('live_poll_failed:' + name)
         if not reports:
             raise WindowWait('wait_for_natural_monitor_poll')
         row = reports[-1]
-        require(len(reports) == 1 and unit.get('Result') == 'success' and unit.get('ExecMainStatus') in {'0', '2'}
-                and row.get('sender') == 'live' and 'reader-unavailable' not in row.get('active', []),
+        poll_id = row.get('ops49PollId')
+        require(len(reports) == 1 and row.get('sender') == 'live' and 'reader-unavailable' not in row.get('active', [])
+                and isinstance(poll_id, str) and re.fullmatch(r'[0-9a-f-]{36}', poll_id),
                 'live_poll_failed')
-        pending[name] = queue_delivery(root, cutoff)
+        pending[name] = queue_delivery(root, cutoff, poll_id)
         pending[name]['latestPollUnconfirmed'] = sum(item.get('status') == 'unconfirmed' for item in row['delivery'])
     return pending
+
+
+def poll_identity(units):
+    fields = ('ActiveState', 'SubState', 'MainPID', 'ControlPID', 'Result', 'ExecMainCode',
+              'ExecMainStatus', 'ExecMainStartTimestamp', 'ExecMainExitTimestamp')
+    identities = {}
+    for name in MONITORS:
+        unit = units[name]
+        if (unit['ActiveState'] not in {'inactive', 'failed'}
+                or any(unit[key] != '0' for key in ('MainPID', 'ControlPID'))):
+            raise WindowWait('monitor_poll_in_progress')
+        identities[name] = tuple(unit.get(key) for key in fields)
+    return identities
+
+
+def verify_live(began, fds):
+    wait_monitor_idle()
+    fds.extend(lock_outboxes())
+    # Only use snapshots taken after both locks. systemd can still launch a
+    # poll that fails before reaching flock, so confirm the readback did not
+    # race an invocation while we inspected the journal and queue.
+    snapshot = current_snapshot()
+    before = poll_identity(snapshot['units'])
+    INSPECT['history_guard'](began, snapshot)
+    real_directory(POINT, 0o700)
+    verify_baseline(snapshot)
+    cutoff = verify_intent()
+    effective_candidate(snapshot, cutoff)
+    require(queue_backup_status() == 'complete_verified', 'outbox_backup_incomplete')
+    reports = live_poll_readback(snapshot, cutoff)
+    try:
+        broker_check(snapshot)
+    except RuntimeError:
+        ready = False
+    else:
+        ready = True
+    if poll_identity(INSPECT['units'](MONITORS)) != before:
+        raise WindowWait('monitor_poll_changed_during_verify')
+    return verification_status(reports, ready), {'reports': reports, 'brokerReady': ready}
 
 
 def verify_intent():
@@ -471,6 +512,11 @@ def stage_candidate():
 
 def apply(action, began, fds):
     global MUTATION_STARTED, CUTOVER_STARTED
+    if action == 'verify':
+        # Check host identity before opening the lock paths; don't read unit
+        # status or journal for verdict until the locks are held.
+        INSPECT['identity']()
+        return verify_live(began, fds)
     snapshot = current_snapshot()
     INSPECT['history_guard'](began, snapshot)
     if action in {'inspect', 'backup', 'stage', 'activate'}:
@@ -509,20 +555,6 @@ def apply(action, began, fds):
                                               'createdDropinDirs': [str(dropin(u).parent) for u in MONITORS]})
         CUTOVER_STARTED = True
         return 'SENDER_ENABLED_AWAIT_NATURAL_POLL', install_candidate(cutoff)
-    if action == 'verify':
-        cutoff = verify_intent()
-        wait_monitor_idle()
-        fds.extend(lock_outboxes())
-        effective_candidate(snapshot, cutoff)
-        require(queue_backup_status() == 'complete_verified', 'outbox_backup_incomplete')
-        reports = live_poll_readback(snapshot, cutoff)
-        try:
-            broker_check(snapshot)
-        except RuntimeError:
-            ready = False
-        else:
-            ready = True
-        return verification_status(reports, ready), {'reports': reports, 'brokerReady': ready}
     cutoff = verify_intent()
     scope(snapshot, allow_applied=True, cutoff=cutoff)
     backup = queue_backup_status()
