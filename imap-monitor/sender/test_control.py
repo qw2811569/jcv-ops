@@ -27,6 +27,19 @@ def timer_getall(last=0, calendar=0, monotonic=0):
     return [0, json.dumps({'type': 'a{sv}', 'data': [props]})]
 
 
+TRIGGER = (19_100_000, 7_100_000)
+
+
+def journal_row(unit, offset, *, job=None, report=None, **fields):
+    wall, mono = TRIGGER
+    row = {'__REALTIME_TIMESTAMP': str(wall + offset), '__MONOTONIC_TIMESTAMP': str(mono + offset)}
+    if report is not None:
+        row.update(_SYSTEMD_UNIT=unit, MESSAGE=json.dumps(report), _SYSTEMD_INVOCATION_ID='invocation')
+    else:
+        row.update(_PID='1', UNIT=unit, JOB_TYPE='start', JOB_ID=job, INVOCATION_ID='invocation')
+    return {**row, **fields}
+
+
 class SenderControl(unittest.TestCase):
     def test_seal_validates_every_action_without_ssh(self):
         pin = OPERATE['sha'](OPERATE['MANIFEST'].read_bytes())
@@ -171,6 +184,8 @@ class SenderControl(unittest.TestCase):
              'ops38DeliveryDisposition': 'preactivation_incident_not_replayed'},
             {'createdAt': '1970-01-01T00:00:11Z', 'state': 'unconfirmed',
              'ops38DeliveryDisposition': 'incident_time_unproven_not_sent'},
+            {'createdAt': '1970-01-01T00:00:11Z', 'state': 'unconfirmed',
+             'ops38DeliveryDisposition': 'not_single_stop_local_only'},
         ]
         delivery = []
         poll = '12345678-1234-4234-8234-123456789abc'
@@ -179,7 +194,14 @@ class SenderControl(unittest.TestCase):
                      'Result': 'success', 'ExecMainStatus': '2'} for u in CONTROL['MONITORS']}
 
         def run(*argv):
-            return json.dumps(row) if argv[0] == 'journalctl' else '20'
+            if argv[0] != 'journalctl':
+                return '20'
+            unit = argv[1].split('=', 1)[1]
+            self.assertIn('-b', argv)
+            self.assertIn('--since=@19', argv)
+            return '\n'.join(map(json.dumps, [journal_row(unit, 500, job='1'),
+                                             journal_row(unit, 1_000_000, report=row),
+                                             journal_row(unit, 1_500_000, job='1', JOB_RESULT='done')]))
 
         def read(*a, **kw):
             return json.dumps({'schema': 'imap.monitor/v1', 'outbox': events, 'ops49PollId': poll}).encode(), {}
@@ -188,11 +210,13 @@ class SenderControl(unittest.TestCase):
         with patch.dict(CONTROL, SEAL='test', load=lambda *_: record, assert_timers=lambda _: None, run=run,
                         read_outbox_file=read), patch.object(CONTROL['pwd'], 'getpwnam',
                                                             return_value=SimpleNamespace(pw_uid=1, pw_gid=1)):
-            reports = lambda: CONTROL['live_poll_readback']({'units': units}, cutoff)
+            triggers = dict.fromkeys(CONTROL['TIMERS'], TRIGGER)
+            reports = lambda: CONTROL['live_poll_readback']({'units': units}, cutoff, triggers)
             status = CONTROL['verification_status']
             self.assertEqual(status(reports(), True), 'SENDER_LIVE_POLL_CONFIRMED')
             self.assertEqual(next(iter(reports().values()))['historicalHeld'], 2)
             self.assertEqual(next(iter(reports().values()))['timeUnprovenHeld'], 1)
+            self.assertEqual(next(iter(reports().values()))['outOfScopeHeld'], 1)
             self.assertEqual(status(reports(), False), 'SENDER_NEW_DELIVERY_PENDING')
             events.append({'createdAt': '1970-01-01T00:00:12Z', 'state': 'retry'})
             self.assertEqual(status(reports(), True), 'SENDER_NEW_DELIVERY_PENDING')
@@ -205,6 +229,59 @@ class SenderControl(unittest.TestCase):
             row['ops49PollId'] = '87654321-1234-4234-8234-123456789abc'
             with self.assertRaisesRegex(RuntimeError, 'journal_outbox_poll_mismatch'):
                 reports()
+
+    def test_timer_dbus_reads_both_clock_properties(self):
+        seen = []
+
+        def run(*argv):
+            self.assertEqual(argv[:5], ('/usr/bin/busctl', '--system', '--json=short', 'call', 'org.freedesktop.systemd1'))
+            self.assertEqual(argv[6:], ('org.freedesktop.DBus.Properties', 'GetAll', 's', 'org.freedesktop.systemd1.Timer'))
+            seen.append(argv[5])
+            fields = dict(zip(('LastTriggerUSec', 'LastTriggerUSecMonotonic'), TRIGGER))
+            return json.dumps({'type': 'a{sv}', 'data': [{key: {'type': 't', 'data': n} for key, n in fields.items()}]})
+
+        with patch.dict(CONTROL, run=run):
+            self.assertEqual(CONTROL['timer_triggers'](), dict.fromkeys(CONTROL['TIMERS'], TRIGGER))
+        self.assertEqual(len(set(seen)), 2)
+        self.assertTrue(all(path.endswith('_2etimer') for path in seen))
+
+    def test_latest_timer_dependency_failure_does_not_reuse_previous_success(self):
+        first = CONTROL['MONITORS'][0]
+        units = {name: {'ActiveState': 'inactive', 'MainPID': '0', 'ControlPID': '0', 'Result': 'success',
+                        'ExecMainStatus': '0', 'ExecMainStartTimestamp': 'old-start',
+                        'ExecMainExitTimestamp': 'old-end'} for name in CONTROL['MONITORS']}
+        record = {'controlSha256': 'test', 'incidentCutoffUnixMs': 1, 'at': '1970-01-01T00:00:11+00:00'}
+        report = {'status': 'checked', 'sender': 'live', 'active': [], 'delivery': [],
+                  'ops49PollId': '12345678-1234-4234-8234-123456789abc'}
+        old = [journal_row(first, -70_000, job='1'), journal_row(first, -50_000, report=report),
+               journal_row(first, -30_000, job='1', JOB_RESULT='done')]
+        failure = journal_row(first, 500, job='2', JOB_RESULT='dependency')
+        later = [journal_row(first, 800, job='3'), journal_row(first, 1_000, report=report),
+                 journal_row(first, 1_500, job='3', JOB_RESULT='done')]
+
+        for current in ([], [failure], [failure, *later]):
+            with self.subTest(current=current):
+                def run(*argv):
+                    if argv[0] == 'date':
+                        return '19'
+                    self.assertEqual(argv[1], '--unit=' + first)
+                    self.assertIn('--since=@19', argv)
+                    return '\n'.join(map(json.dumps, old + current))
+
+                with patch.dict(INSPECT, history_guard=lambda *_: None), \
+                        patch.dict(CONTROL, SEAL='test', load=lambda *_: record, run=run,
+                                   current_snapshot=lambda: {'units': units}, wait_monitor_idle=lambda: None,
+                                   lock_outboxes=lambda: [23, 24], real_directory=lambda *_: None,
+                                   verify_baseline=lambda _: None, verify_intent=lambda: 1, effective_candidate=lambda *_: None,
+                                   assert_timers=lambda _: None, queue_backup_status=lambda: 'complete_verified',
+                                   timer_triggers=lambda: dict.fromkeys(CONTROL['TIMERS'], TRIGGER),
+                                   queue_delivery=lambda *_: self.fail('unproved job must not reuse an earlier outbox')):
+                    if current:
+                        with self.assertRaisesRegex(RuntimeError, 'scheduled_monitor_job_failed:' + first):
+                            CONTROL['verify_live'](datetime.now(), [])
+                    else:
+                        with self.assertRaisesRegex(CONTROL['WindowWait'], 'wait_for_scheduled_monitor_job'):
+                            CONTROL['verify_live'](datetime.now(), [])
 
     def test_verify_samples_after_locks_and_rejects_latest_exit_code_failure(self):
         from copy import deepcopy
@@ -242,6 +319,7 @@ class SenderControl(unittest.TestCase):
         with patch.dict(INSPECT, identity=lambda: actions.append('identity'), history_guard=lambda *_: None), \
                 patch.dict(CONTROL, SEAL='test', load=lambda *_: record, run=run, current_snapshot=snapshot,
                            wait_monitor_idle=wait_idle, lock_outboxes=lock, real_directory=lambda *_: None,
+                           timer_triggers=lambda: dict.fromkeys(CONTROL['TIMERS'], TRIGGER),
                            assert_timers=lambda _: None, verify_baseline=lambda _: None, verify_intent=lambda: 1,
                            effective_candidate=lambda *_: None, queue_backup_status=lambda: 'complete_verified'):
             with self.assertRaisesRegex(RuntimeError, 'live_poll_failed:' + main):
@@ -254,7 +332,7 @@ class SenderControl(unittest.TestCase):
                         'Result': 'success', 'ExecMainStartTimestamp': 'sampled'} for name in names}
         fds = []
 
-        def live_poll_snapshot(snapshot, _):
+        def live_poll_snapshot(snapshot, _, _triggers):
             self.assertEqual(fds, [23, 24])
             self.assertEqual(CONTROL['poll_identity'](snapshot['units']), CONTROL['poll_identity'](units))
             # A new service can fail before acquiring flock.
@@ -266,6 +344,7 @@ class SenderControl(unittest.TestCase):
                 patch.dict(CONTROL, current_snapshot=lambda: {'units': dict(units)}, wait_monitor_idle=lambda: None,
                            lock_outboxes=lambda: [23, 24], real_directory=lambda *_: None,
                            verify_baseline=lambda _: None, verify_intent=lambda: 1, effective_candidate=lambda *_: None,
+                           timer_triggers=lambda: dict.fromkeys(CONTROL['TIMERS'], TRIGGER),
                            queue_backup_status=lambda: 'complete_verified', broker_check=lambda _: None,
                            live_poll_readback=live_poll_snapshot):
             with self.assertRaisesRegex(CONTROL['WindowWait'], 'monitor_poll_changed_during_verify'):

@@ -15,7 +15,10 @@ MUTATION_STARTED = False
 CUTOVER_STARTED = False
 OUTBOX_LIMIT = 16 * 1024 * 1024
 WITHHELD = {'preactivation_not_replayed', 'preactivation_delivery_unconfirmed',
-            'preactivation_incident_not_replayed', 'incident_time_unproven_not_sent'}
+            'preactivation_incident_not_replayed', 'incident_time_unproven_not_sent',
+            'not_single_stop_local_only'}
+TIMER_JOB_HANDOFF_US = 30_000_000
+JOURNAL_STDOUT_GRACE_US = 30_000_000
 
 
 def dropin(unit):
@@ -346,7 +349,7 @@ def queue_delivery(root, cutoff, poll_id):
     state = json.loads(raw)
     require(state.get('schema') == 'imap.monitor/v1' and isinstance(state.get('outbox'), list), 'outbox_schema')
     require(state.get('ops49PollId') == poll_id, 'journal_outbox_poll_mismatch')
-    counts = {'historicalHeld': 0, 'timeUnprovenHeld': 0, 'newUnconfirmed': 0,
+    counts = {'historicalHeld': 0, 'timeUnprovenHeld': 0, 'outOfScopeHeld': 0, 'newUnconfirmed': 0,
               'newPending': 0, 'newSent': 0}
     for event in state['outbox']:
         status, mark = event['state'], event.get('ops38DeliveryDisposition')
@@ -359,6 +362,8 @@ def queue_delivery(root, cutoff, poll_id):
             counts['historicalHeld'] += status == 'unconfirmed'
         elif mark == 'incident_time_unproven_not_sent':
             counts['timeUnprovenHeld'] += 1
+        elif mark == 'not_single_stop_local_only':
+            counts['outOfScopeHeld'] += 1
         elif status == 'unconfirmed' or status == 'dispatching':
             counts['newUnconfirmed'] += 1
         elif status == 'sent':
@@ -368,36 +373,93 @@ def queue_delivery(root, cutoff, poll_id):
     return counts
 
 
-def live_poll_readback(snapshot, cutoff):
+def timer_triggers():
+    result = {}
+    for timer in TIMERS:
+        escaped = re.sub(r'[^A-Za-z0-9]', lambda m: f'_{ord(m[0]):02x}', timer)
+        row = json.loads(run('/usr/bin/busctl', '--system', '--json=short', 'call',
+                             'org.freedesktop.systemd1', '/org/freedesktop/systemd1/unit/' + escaped,
+                             'org.freedesktop.DBus.Properties', 'GetAll', 's', 'org.freedesktop.systemd1.Timer'))
+        require(row['type'] == 'a{sv}' and len(row['data']) == 1, 'timer_trigger_unavailable')
+        values = []
+        for key in ('LastTriggerUSec', 'LastTriggerUSecMonotonic'):
+            prop = row['data'][0][key]
+            require(prop['type'] == 't' and type(prop['data']) is int and 0 <= prop['data'] < (1 << 64) - 1,
+                    'timer_trigger_unavailable')
+            values.append(prop['data'])
+        result[timer] = tuple(values)
+    return result
+
+
+def scheduled_poll_report(unit, trigger, exec_start, exec_end):
+    # OPS-42: v249 has no authoritative historical timer source. Restrict to
+    # this boot and bind the first PID 1 start job after BOTH trigger clocks.
+    wall, mono = trigger
+    output = run('journalctl', '--unit=' + unit, '--no-pager', '-b', '-o', 'json',
+                 '--since=@' + str(wall // 1_000_000))
+    rows = [json.loads(line) for line in output.splitlines()]
+    rows = [row for row in rows if int(row['__REALTIME_TIMESTAMP']) > wall
+            and int(row['__MONOTONIC_TIMESTAMP']) > mono]
+    manager = [row for row in rows if row.get('_PID') == '1' and row.get('UNIT') == unit]
+    # A dependency failure can be a completion with no start and no ExecMain
+    # update. Do not scan onward for a later (possibly manual) successful job.
+    require(not any(row.get('JOB_RESULT') not in {None, 'done'}
+                    or row.get('UNIT_RESULT') not in {None, 'success'} for row in manager),
+            'scheduled_monitor_job_failed:' + unit)
+    jobs = [row for row in manager if row.get('JOB_TYPE') == 'start' or row.get('JOB_RESULT') is not None]
+    if len(jobs) < 2:
+        raise WindowWait('wait_for_scheduled_monitor_job')
+    begin, end = jobs[:2]
+    require(len(jobs) == 2 and begin.get('JOB_TYPE') == end.get('JOB_TYPE') == 'start'
+            and begin.get('JOB_ID') and end.get('JOB_ID') == begin['JOB_ID']
+            and 'JOB_RESULT' not in begin and end.get('JOB_RESULT') == 'done'
+            and int(begin['__MONOTONIC_TIMESTAMP']) - mono <= TIMER_JOB_HANDOFF_US,
+            'scheduled_monitor_job_unproven:' + unit)
+    lo, hi = (int(item['__MONOTONIC_TIMESTAMP']) for item in (begin, end))
+    require(exec_start is not None and exec_end is not None and lo <= hi
+            and int(begin['__REALTIME_TIMESTAMP']) // 1_000_000 <= exec_start <= exec_end
+            <= int(end['__REALTIME_TIMESTAMP']) // 1_000_000,
+            'scheduled_monitor_exec_mismatch:' + unit)
+    invocation = end.get('INVOCATION_ID') or begin.get('INVOCATION_ID')
+    reports = []
+    for row in rows:
+        if row.get('_SYSTEMD_UNIT') != unit or not isinstance(row.get('MESSAGE'), str):
+            continue
+        stamp = int(row['__MONOTONIC_TIMESTAMP'])
+        source = row.get('_SYSTEMD_INVOCATION_ID')
+        if (invocation and source and source != invocation
+                or not (lo <= stamp <= hi or hi < stamp <= hi + JOURNAL_STDOUT_GRACE_US
+                        and invocation and source == invocation)):
+            continue
+        if row['MESSAGE'].startswith('{'):
+            report = json.loads(row['MESSAGE'])
+            if report.get('status') == 'checked':
+                reports.append(report)
+    if not reports:
+        raise WindowWait('wait_for_scheduled_monitor_journal')
+    require(len(reports) == 1, 'scheduled_monitor_journal_ambiguous:' + unit)
+    return reports[0]
+
+
+def live_poll_readback(snapshot, cutoff, triggers):
     record = load(POINT, 'activated.json')
     require(record['controlSha256'] == SEAL and record['incidentCutoffUnixMs'] == cutoff, 'activation_required')
     assert_timers(snapshot)
     pending = {}
     since_at = datetime.fromisoformat(record['at'])
-    for name, root in zip(MONITORS, OUTBOXES):
+    for name, timer, root in zip(MONITORS, TIMERS, OUTBOXES):
         unit = snapshot['units'][name]
+        trigger = triggers[timer]
+        if not all(trigger) or trigger[0] <= int(since_at.timestamp() * 1_000_000):
+            raise WindowWait('wait_for_natural_monitor_poll')
         started, finished = unit.get('ExecMainStartTimestamp'), unit.get('ExecMainExitTimestamp')
-        if not started or started == 'n/a' or not finished or finished == 'n/a':
-            raise WindowWait('wait_for_natural_monitor_poll')
-        start = int(run('date', '--date=' + started, '+%s').strip())
-        if start <= int(since_at.timestamp()):
-            raise WindowWait('wait_for_natural_monitor_poll')
+        start = int(run('date', '--date=' + started, '+%s').strip()) if started not in {None, '', 'n/a'} else None
         require(unit.get('Result') == 'success' and unit.get('ExecMainStatus') in {'0', '2'},
                 'live_poll_failed:' + name)
-        end = int(run('date', '--date=' + finished, '+%s').strip())
-        output = run('journalctl', '--unit=' + name, f'--since=@{start}', f'--until=@{end + 1}',
-                     '--no-pager', '-o', 'cat', '-n', '60')
-        reports = []
-        for line in output.splitlines():
-            if line.startswith('{'):
-                row = json.loads(line)
-                if row.get('status') == 'checked':
-                    reports.append(row)
-        if not reports:
-            raise WindowWait('wait_for_natural_monitor_poll')
-        row = reports[-1]
+        end = int(run('date', '--date=' + finished, '+%s').strip()) if finished not in {None, '', 'n/a'} else None
+        row = scheduled_poll_report(name, trigger, start, end)
         poll_id = row.get('ops49PollId')
-        require(len(reports) == 1 and row.get('sender') == 'live' and 'reader-unavailable' not in row.get('active', [])
+        require(row.get('sender') == 'live' and 'reader-unavailable' not in row.get('active', [])
                 and isinstance(poll_id, str) and re.fullmatch(r'[0-9a-f-]{36}', poll_id),
                 'live_poll_failed')
         pending[name] = queue_delivery(root, cutoff, poll_id)
@@ -424,6 +486,7 @@ def verify_live(began, fds):
     # Only use snapshots taken after both locks. systemd can still launch a
     # poll that fails before reaching flock, so confirm the readback did not
     # race an invocation while we inspected the journal and queue.
+    triggers = timer_triggers()
     snapshot = current_snapshot()
     before = poll_identity(snapshot['units'])
     INSPECT['history_guard'](began, snapshot)
@@ -432,14 +495,14 @@ def verify_live(began, fds):
     cutoff = verify_intent()
     effective_candidate(snapshot, cutoff)
     require(queue_backup_status() == 'complete_verified', 'outbox_backup_incomplete')
-    reports = live_poll_readback(snapshot, cutoff)
+    reports = live_poll_readback(snapshot, cutoff, triggers)
     try:
         broker_check(snapshot)
     except RuntimeError:
         ready = False
     else:
         ready = True
-    if poll_identity(INSPECT['units'](MONITORS)) != before:
+    if poll_identity(INSPECT['units'](MONITORS)) != before or timer_triggers() != triggers:
         raise WindowWait('monitor_poll_changed_during_verify')
     return verification_status(reports, ready), {'reports': reports, 'brokerReady': ready}
 
