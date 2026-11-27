@@ -1,6 +1,9 @@
 """Assistant-only sender change on the JC-106 monitor release."""
+import base64
+
 POINT = ROOT / 'backups/ops38-sender-jc106-v1'
 SOCKET = '/run/jcv-imap-alert/sender.sock'
+BROKER_DIR = '/run/jcv-imap-alert'
 BROKER_UNIT = 'jcv-imap-alert-broker.service'
 MONITORS = UNITS[1], UNITS[3]
 OUTBOXES = STATE, HEARTBEAT
@@ -11,26 +14,41 @@ CANDIDATE_BASENAME = '90-ops38-sender.conf'
 MUTATION_STARTED = False
 CUTOVER_STARTED = False
 OUTBOX_LIMIT = 16 * 1024 * 1024
+WITHHELD = {'preactivation_not_replayed', 'preactivation_delivery_unconfirmed',
+            'preactivation_incident_not_replayed', 'incident_time_unproven_not_sent'}
 
 
 def dropin(unit):
     return SYSTEM / f'{unit}.d' / CANDIDATE_BASENAME
 
 
+def applied_bytes(unit, cutoff):
+    require(type(cutoff) is int and 0 < cutoff < 2**53, 'activation_cutoff')
+    return (CANDIDATE[unit].replace(b'@POLICY@', base64.b64encode(POLICY))
+            .replace(b'@CUTOFF@', str(cutoff).encode()).replace(b'@MONITOR_SHA@', MONITOR_SHA.encode()))
+
+
 def current_snapshot():
     # P3 owns this unit. Neither its configuration bytes nor its loaded state
     # are a dependency of disabling OPS-38. Probe only the socket contract.
-    discover = INSPECT['discover']
+    discover, metadata = INSPECT['discover'], INSPECT['metadata']
 
     def discover_without_broker(prefix=None):
         names, facts = discover(prefix)
         return (names - {BROKER_UNIT} if prefix is None else names), facts
 
     INSPECT['discover'] = discover_without_broker
+    # Don't enumerate a directory owned and replaced by P3. Probe the two
+    # known paths via lstat after the normal snapshot, without following files.
+    INSPECT['metadata'] = lambda path, *args, **kwargs: (
+        {'exists': False} if str(path) == BROKER_DIR else metadata(path, *args, **kwargs))
     try:
         snapshot = INSPECT['inspect']()
     finally:
         INSPECT['discover'] = discover
+        INSPECT['metadata'] = metadata
+    for path in [BROKER_DIR, SOCKET]:
+        snapshot['runtime'][path] = metadata(path, hash_regular=False)
     assert_no_user_monitor(snapshot)
     require(snapshot['producerAcl']['exitCode'] == 0 and snapshot['monitorRuntime']['trusted'], 'baseline_probe_failed')
     assert_release()
@@ -74,7 +92,21 @@ with socket.socket(socket.AF_UNIX) as sock:
         raise RuntimeError('approved_broker_check_not_ready') from None
 
 
-def scope(snapshot, allow_applied=False, require_applied=False):
+def scoped_temps(directory, expected):
+    result = []
+    for path in sorted(directory.iterdir()):
+        if path == directory / CANDIDATE_BASENAME:
+            continue
+        require(re.fullmatch(r'\.ops17-[a-z0-9_]{8}', path.name), 'foreign_dropin_directory')
+        info = path.lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == info.st_gid == 0 and info.st_nlink == 1
+                and stat.S_IMODE(info.st_mode) in {0o600, 0o644} and info.st_size <= len(expected)
+                and expected.startswith(path.read_bytes()), 'foreign_sender_temp')
+        result.append(path)
+    return result
+
+
+def scope(snapshot, allow_applied=False, require_applied=False, cutoff=None):
     """Check the installed base units, effective drop-in set and task-owned bytes."""
     for unit in UNITS:
         path = SYSTEM / unit
@@ -92,7 +124,7 @@ def scope(snapshot, allow_applied=False, require_applied=False):
             require(allow_applied and unit in MONITORS, 'unexpected_sender_dropin')
             info = config.lstat()
             require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and stat.S_IMODE(info.st_mode) == 0o644
-                    and config.read_bytes() == CANDIDATE[unit], 'foreign_sender_dropin')
+                    and config.read_bytes() == applied_bytes(unit, cutoff), 'foreign_sender_dropin')
         # A partial activation may have written the file before daemon-reload.
         allowed = [[], [str(config)]] if allow_applied and unit in MONITORS else [[]]
         require(effective in allowed, 'unexpected_effective_dropin')
@@ -100,7 +132,11 @@ def scope(snapshot, allow_applied=False, require_applied=False):
             directory = config.parent
             if directory.exists() or directory.is_symlink():
                 real_directory(directory, 0o755)
-                require(set(directory.iterdir()) <= ({config} if allow_applied else set()), 'foreign_dropin_directory')
+                if allow_applied:
+                    temps = scoped_temps(directory, applied_bytes(unit, cutoff))
+                    require(not require_applied or not temps, 'sender_temp_unexpected')
+                else:
+                    require(not any(directory.iterdir()), 'foreign_dropin_directory')
     if not allow_applied:
         assert_unit_files()
 
@@ -259,7 +295,7 @@ def reload_and_readback(phase, check_config):
     return snapshot
 
 
-def install_candidate():
+def install_candidate(cutoff):
     # The caller holds both monitor.flock files through cutover and recovery.
     # A conflicting poll skips its turn; both timers stay scheduled.
     account, queues = preactivation_queues()
@@ -270,28 +306,33 @@ def install_candidate():
         config = dropin(unit)
         real_directory(config.parent, 0o755, create=True)
         require(not config.exists() and not config.is_symlink(), 'sender_dropin_exists')
-        atomic(config, CANDIDATE[unit], 0o644)
-    snapshot = reload_and_readback('activation', effective_candidate)
+        atomic(config, applied_bytes(unit, cutoff), 0o644)
+    snapshot = reload_and_readback('activation', lambda snap: effective_candidate(snap, cutoff))
     broker_check(snapshot)
     save(POINT, 'activated.json', {'controlSha256': SEAL, 'at': datetime.now(timezone.utc).isoformat(),
+                                   'incidentCutoffUnixMs': cutoff,
                                    'historicalNotReplayed': sum(count for _, count in queues.values())})
     return load(POINT, 'activated.json')
 
 
-def effective_candidate(snapshot):
-    scope(snapshot, allow_applied=True, require_applied=True)
+def effective_candidate(snapshot, cutoff):
+    scope(snapshot, allow_applied=True, require_applied=True, cutoff=cutoff)
     for unit in MONITORS:
         unit_data = snapshot['units'][unit]
         binds = set()
         for token in unit_data.get('BindReadOnlyPaths', '').split():
+            flag = '-' if token.startswith('-') else ''
             bind = token.removeprefix('-').split(':')
             require(len(bind) == 1 or (len(bind) == 3 and bind[0] == bind[1] and bind[2] == 'rbind'),
                     'unexpected_bind_mapping')
-            binds.add(bind[0])
-        expected = {'/run/jcv-imap-alert'}
+            binds.add(flag + bind[0])
+        expected = {'-' + BROKER_DIR}
         if unit == MONITORS[0]:
             expected.add('/run/jcv-imap-reader')
-        require(unit_data.get('liveFlagsPresent') is True and unit_data.get('ExecStartPreCount') == 1
+        empty_preflight = (unit_data.get('ExecStartPreCount') == 0 or
+                           unit_data.get('ExecStartPreCount') == 1
+                           and unit_data.get('ExecStartPreAllSha256') == INSPECT['sha'](b''))
+        require(unit_data.get('liveFlagsPresent') is True and empty_preflight
                 and not unit_data.get('senderPathPreflight') and not unit_data.get('namespacePreflight')
                 and unit_data.get('TemporaryFileSystem') == '/run:ro'
                 and unit_data.get('RestrictAddressFamilies') == 'AF_UNIX'
@@ -299,13 +340,40 @@ def effective_candidate(snapshot):
                 and binds == expected, 'sender_effective_scope')
 
 
-def live_poll_readback(snapshot):
+def queue_delivery(root, cutoff):
+    account = pwd.getpwnam('jcv-imap-monitor')
+    raw, _ = read_outbox_file(root / 'outbox.json', uid=account.pw_uid, gid=account.pw_gid)
+    state = json.loads(raw)
+    require(state.get('schema') == 'imap.monitor/v1' and isinstance(state.get('outbox'), list), 'outbox_schema')
+    counts = {'historicalHeld': 0, 'timeUnprovenHeld': 0, 'newUnconfirmed': 0,
+              'newPending': 0, 'newSent': 0}
+    for event in state['outbox']:
+        status, mark = event['state'], event.get('ops38DeliveryDisposition')
+        require(status in PENDING | TERMINAL and (mark is None or mark in WITHHELD), 'unknown_delivery_state')
+        if mark is not None:
+            require(status == 'unconfirmed', 'withheld_state_drift')
+        created = datetime.fromisoformat(event['createdAt'].replace('Z', '+00:00'))
+        require(created.tzinfo is not None, 'outbox_created_time')
+        if created.timestamp() * 1000 <= cutoff or (mark and mark.startswith('preactivation_')):
+            counts['historicalHeld'] += status == 'unconfirmed'
+        elif mark == 'incident_time_unproven_not_sent':
+            counts['timeUnprovenHeld'] += 1
+        elif status == 'unconfirmed' or status == 'dispatching':
+            counts['newUnconfirmed'] += 1
+        elif status == 'sent':
+            counts['newSent'] += 1
+        else:
+            counts['newPending'] += 1
+    return counts
+
+
+def live_poll_readback(snapshot, cutoff):
     record = load(POINT, 'activated.json')
-    require(record['controlSha256'] == SEAL and not (POINT / 'rolled-back.json').exists(), 'activation_required')
+    require(record['controlSha256'] == SEAL and record['incidentCutoffUnixMs'] == cutoff, 'activation_required')
     assert_timers(snapshot)
     pending = {}
     since_at = datetime.fromisoformat(record['at'])
-    for name in MONITORS:
+    for name, root in zip(MONITORS, OUTBOXES):
         unit = snapshot['units'][name]
         started, finished = unit.get('ExecMainStartTimestamp'), unit.get('ExecMainExitTimestamp')
         if not started or started == 'n/a' or not finished or finished == 'n/a':
@@ -322,29 +390,35 @@ def live_poll_readback(snapshot):
                 row = json.loads(line)
                 if row.get('status') == 'checked':
                     reports.append(row)
+        if unit.get('Result') != 'success':
+            raise RuntimeError('live_poll_failed:' + name)
         if not reports:
             raise WindowWait('wait_for_natural_monitor_poll')
         row = reports[-1]
         require(len(reports) == 1 and unit.get('Result') == 'success' and unit.get('ExecMainStatus') in {'0', '2'}
                 and row.get('sender') == 'live' and 'reader-unavailable' not in row.get('active', []),
                 'live_poll_failed')
-        pending[name] = {'notificationPending': row['notificationPending'], 'unconfirmed': row['unconfirmed'],
-                         'confirmedBrokerAcceptances': sum(item.get('status') == 'sent' for item in row['delivery'])}
+        pending[name] = queue_delivery(root, cutoff)
+        pending[name]['latestPollUnconfirmed'] = sum(item.get('status') == 'unconfirmed' for item in row['delivery'])
     return pending
 
 
 def verify_intent():
     intent = load(POINT, 'activation-intent.json')
+    cutoff = intent.get('incidentCutoffUnixMs')
     require(intent == {'controlSha256': SEAL, 'replayExistingOutbox': False,
+                       'incidentCutoffUnixMs': cutoff,
                        'createdDropinDirs': [str(dropin(u).parent) for u in MONITORS]}, 'rollback_intent')
+    require(type(cutoff) is int and 0 < cutoff < 2**53, 'activation_cutoff')
     require(not (POINT / 'rolled-back.json').exists() and not (POINT / 'rolled-back.json').is_symlink(),
             'already_rolled_back')
+    return cutoff
 
 
 def restore_disabled(snapshot):
     verify_baseline(snapshot)
-    scope(snapshot, allow_applied=True)
-    verify_intent()
+    cutoff = verify_intent()
+    scope(snapshot, allow_applied=True, cutoff=cutoff)
     # Rollback only changes future service invocations. It never changes
     # timer state and does not wait for polls that are already running.
     for unit in MONITORS:
@@ -353,13 +427,16 @@ def restore_disabled(snapshot):
         if config.exists():
             config.unlink()
         if config.parent.exists():
+            for temporary in scoped_temps(config.parent, applied_bytes(unit, cutoff)):
+                temporary.unlink()
             config.parent.rmdir()
     reload_and_readback('rollback', scope)
     save(POINT, 'rolled-back.json', {'controlSha256': SEAL})
 
 
 def staged_record():
-    return {'controlSha256': SEAL, 'dropinSha256': {u: INSPECT['sha'](raw) for u, raw in CANDIDATE.items()}}
+    return {'controlSha256': SEAL, 'policySha256': INSPECT['sha'](POLICY),
+            'dropinTemplateSha256': {u: INSPECT['sha'](raw) for u, raw in CANDIDATE.items()}}
 
 
 def candidate_missing():
@@ -400,6 +477,9 @@ def apply(action, began, fds):
         scope(snapshot)
         assert_timers(snapshot)
         broker_check(snapshot)
+        require(run(INSPECT['MONITOR_NODE'], '--input-type=module', '-e',
+                    "import {register} from 'node:module'; if(typeof register!=='function')process.exit(1);") == '',
+                'monitor_node_loader_unavailable')
     if action == 'inspect':
         return 'SENDER_PREFLIGHT_READ_ONLY', {}
     if action == 'backup':
@@ -422,19 +502,29 @@ def apply(action, began, fds):
         # Lock both outboxes before recording intent. If a poll owns either
         # lock the mutation has not started and the Assistant can retry.
         fds.extend(lock_outboxes())
+        cutoff = time.time_ns() // 1_000_000
         MUTATION_STARTED = True
         save(POINT, 'activation-intent.json', {'controlSha256': SEAL, 'replayExistingOutbox': False,
+                                              'incidentCutoffUnixMs': cutoff,
                                               'createdDropinDirs': [str(dropin(u).parent) for u in MONITORS]})
         CUTOVER_STARTED = True
-        return 'SENDER_ENABLED_AWAIT_NATURAL_POLL', install_candidate()
+        return 'SENDER_ENABLED_AWAIT_NATURAL_POLL', install_candidate(cutoff)
     if action == 'verify':
+        cutoff = verify_intent()
         wait_monitor_idle()
-        effective_candidate(snapshot)
-        broker_check(snapshot)
+        fds.extend(lock_outboxes())
+        effective_candidate(snapshot, cutoff)
         require(queue_backup_status() == 'complete_verified', 'outbox_backup_incomplete')
-        return 'SENDER_LIVE_POLL_CONFIRMED', {'reports': live_poll_readback(snapshot)}
-    verify_intent()
-    scope(snapshot, allow_applied=True)
+        reports = live_poll_readback(snapshot, cutoff)
+        try:
+            broker_check(snapshot)
+        except RuntimeError:
+            ready = False
+        else:
+            ready = True
+        return verification_status(reports, ready), {'reports': reports, 'brokerReady': ready}
+    cutoff = verify_intent()
+    scope(snapshot, allow_applied=True, cutoff=cutoff)
     backup = queue_backup_status()
     if action == 'rollback-check':
         status = ('SENDER_ROLLBACK_CHECKED_READ_ONLY' if backup == 'complete_verified'
@@ -443,6 +533,14 @@ def apply(action, began, fds):
     MUTATION_STARTED = True
     restore_disabled(snapshot)
     return 'SENDER_DISABLED_RESTORED', {'backupStatus': backup}
+
+
+def verification_status(reports, broker_ready):
+    if any(row['newUnconfirmed'] or row['latestPollUnconfirmed'] for row in reports.values()):
+        return 'SENDER_NEW_DELIVERY_UNCONFIRMED'
+    if not broker_ready or any(row['newPending'] for row in reports.values()):
+        return 'SENDER_NEW_DELIVERY_PENDING'
+    return 'SENDER_LIVE_POLL_CONFIRMED'
 
 
 def sender_main(action):
@@ -478,6 +576,10 @@ def sender_main(action):
             raise
         print(json.dumps({'status': status, 'restorePoint': str(POINT),
                           'mutationStarted': MUTATION_STARTED, **detail}, separators=(',', ':')))
+        if status == 'SENDER_NEW_DELIVERY_UNCONFIRMED':
+            raise SystemExit(2)
+        if status == 'SENDER_NEW_DELIVERY_PENDING':
+            raise SystemExit(3)
     except (INSPECT['HistoryWait'], WindowWait, BlockingIOError) as error:
         if not MUTATION_STARTED:
             print(json.dumps({'status': 'WAIT_WINDOW', 'reason': str(error), 'mutationStarted': False}))

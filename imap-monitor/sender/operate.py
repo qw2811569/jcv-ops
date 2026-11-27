@@ -20,9 +20,10 @@ UNITS = ('jcv-imap-reader.service', 'jcv-imap-monitor.service', 'jcv-imap-monito
 MONITORS = (UNITS[1], UNITS[3])
 JC106_TAR = 'a9eb8d72f4e86b0e736f71a8eff06c431d543d7d4561d5a64917cd17ad36e7ae'
 JC106_MANIFEST = '4c7b1fbd058536809be1adbd21751fb115f150d6c5b2eda0328db5a4262cb8e5'
+JC106_MONITOR = 'f16f90420c5cd45a1c86206fa7375d849623878530b9688c2a706fdba6d040a0'
 FILES = ('control.py', 'inspect.py', 'package.py', 'stop-history.py',
          'sender/operate.py', 'sender/native.py', 'sender/offline-check.py', 'sender/offline.test.mjs',
-         'sender/test_control.py',
+         'sender/test_control.py', 'sender/live-policy.mjs',
          *(f'assets/{unit}' for unit in UNITS), *(f'sender/{unit}.conf' for unit in MONITORS))
 
 
@@ -71,15 +72,20 @@ def native_wrapper(files, action, expected):
         ('CANDIDATE', {unit: files[f'sender/{unit}.conf'].decode() for unit in MONITORS}),
     ]:
         wrapper += f'{var}=json.loads(base64.b64decode({quoted(json.dumps(contents).encode())}))\n'
+    wrapper += f"POLICY=base64.b64decode({quoted(files['sender/live-policy.mjs'])})\n"
+    wrapper += f"MONITOR_SHA={JC106_MONITOR!r}\n"
     wrapper += f'SEAL={expected!r}\n'
     wrapper += "controller={'__name__':'ops38_control','INSPECT':INSPECT,'PACKAGE':PACKAGE," \
-               "'ASSETS':ASSETS,'CANDIDATE':{u:v.encode() for u,v in CANDIDATE.items()},'SEAL':SEAL}\n"
+               "'ASSETS':ASSETS,'CANDIDATE':{u:v.encode() for u,v in CANDIDATE.items()}," \
+               "'POLICY':POLICY,'MONITOR_SHA':MONITOR_SHA,'SEAL':SEAL}\n"
     wrapper += inject(files['control.py'] + b'\n' + files['sender/native.py'], '<ops38-control>', 'controller')
     wrapper += f"controller['sender_main']({action!r})\n"
     return wrapper
 
 
 def require_executor(host):
+    # OS guard only. The actual deployment gate is the approved SSH identity
+    # and pinned host key, not a mutable local hostname.
     if host.nodename.split('.')[0].lower().startswith('jcv-dev'):
         raise SystemExit('production_host_forbidden')
     if host.sysname != 'Darwin':
@@ -133,7 +139,7 @@ def main():
     parser.add_argument('action', choices=('seal', *ACTIONS))
     parser.add_argument('--expected-control-sha')
     parser.add_argument('--deployment-approved-new-events-only', action='store_true',
-                        help='compatibility flag: new events only is always enforced; no replay option')
+                        help='compatibility flag: only proven post-cutover incidents can send; no replay option')
     parser.add_argument('--offline-validate', action='store_true')
     args = parser.parse_args()
     if args.action == 'seal':

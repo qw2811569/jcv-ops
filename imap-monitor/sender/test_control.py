@@ -16,7 +16,7 @@ exec(compile((HERE / 'operate.py').read_bytes(), 'operate.py', 'exec'), OPERATE)
 FILES = OPERATE['source_bytes']()
 INSPECT = {'__name__': 'ops38_test_inspect'}
 exec(compile(FILES['inspect.py'] + b'\n' + FILES['stop-history.py'], 'inspect.py', 'exec'), INSPECT)
-CONTROL = {'__name__': 'ops38_test_control', 'INSPECT': INSPECT}
+CONTROL = {'__name__': 'ops38_test_control', 'INSPECT': INSPECT, 'POLICY': FILES['sender/live-policy.mjs']}
 exec(compile(FILES['control.py'] + b'\n' + FILES['sender/native.py'], 'native.py', 'exec'), CONTROL)
 
 
@@ -129,6 +129,79 @@ class SenderControl(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'approved_broker_socket_unavailable:install_JP98_first'):
             CONTROL['broker_check']({'runtime': {}})
 
+    def test_rollback_paths_dont_enumerate_disappearing_broker_directory(self):
+        broker_dir, socket = CONTROL['BROKER_DIR'], CONTROL['SOCKET']
+        read = CONTROL['current_snapshot']
+        with tempfile.TemporaryDirectory() as directory:
+            # Model inspect's real lstat/iterdir sequence. The path vanishes
+            # after the parent stat, before the socket lstat.
+            point = Path(directory)
+            probes = []
+
+            def metadata(path, **_kwargs):
+                probes.append(str(path))
+                return {'type': 'directory'} if str(path) == broker_dir else {'exists': False}
+
+            def inspect():
+                summary = INSPECT['metadata'](broker_dir, hash_regular=False)
+                if summary.get('type') == 'directory':
+                    raise FileNotFoundError('would enumerate disappearing broker directory')
+                return {'producerAcl': {'exitCode': 0}, 'monitorRuntime': {'trusted': True}, 'runtime': {}}
+
+            restored = []
+            with patch.dict(INSPECT, metadata=metadata, inspect=inspect, history_guard=lambda *_: None), \
+                    patch.dict(CONTROL, POINT=point, assert_no_user_monitor=lambda _: None,
+                               assert_release=lambda: None, real_directory=lambda *_: None,
+                               verify_baseline=lambda _: None, verify_intent=lambda: 1, scope=lambda *a, **kw: None,
+                               queue_backup_status=lambda: 'complete_verified',
+                               restore_disabled=lambda snap: restored.append(snap)):
+                self.assertEqual(read()['runtime'][socket], {'exists': False})
+                for action, expected in [('rollback-check', 'SENDER_ROLLBACK_CHECKED_READ_ONLY'),
+                                         ('rollback', 'SENDER_DISABLED_RESTORED')]:
+                    self.assertEqual(CONTROL['apply'](action, datetime.now(), [])[0], expected)
+            self.assertEqual(probes, [broker_dir, socket] * 3)
+            self.assertEqual(len(restored), 1)
+
+    def test_verify_distinguishes_historical_holds_from_current_and_prior_failures(self):
+        start, end = 'fixture-start', 'fixture-end'
+        cutoff = 10_000
+        events = [
+            {'createdAt': '1970-01-01T00:00:09Z', 'state': 'unconfirmed'},
+            {'createdAt': '1970-01-01T00:00:11Z', 'state': 'unconfirmed',
+             'ops38DeliveryDisposition': 'preactivation_incident_not_replayed'},
+            {'createdAt': '1970-01-01T00:00:11Z', 'state': 'unconfirmed',
+             'ops38DeliveryDisposition': 'incident_time_unproven_not_sent'},
+        ]
+        delivery = []
+        row = {'status': 'checked', 'sender': 'live', 'active': [], 'delivery': delivery}
+        units = {u: {'ExecMainStartTimestamp': start, 'ExecMainExitTimestamp': end,
+                     'Result': 'success', 'ExecMainStatus': '2'} for u in CONTROL['MONITORS']}
+
+        def run(*argv):
+            return json.dumps(row) if argv[0] == 'journalctl' else '20'
+
+        def read(*a, **kw):
+            return json.dumps({'schema': 'imap.monitor/v1', 'outbox': events}).encode(), {}
+
+        record = {'controlSha256': 'test', 'incidentCutoffUnixMs': cutoff, 'at': '1970-01-01T00:00:11+00:00'}
+        with patch.dict(CONTROL, SEAL='test', load=lambda *_: record, assert_timers=lambda _: None, run=run,
+                        read_outbox_file=read), patch.object(CONTROL['pwd'], 'getpwnam',
+                                                            return_value=SimpleNamespace(pw_uid=1, pw_gid=1)):
+            reports = lambda: CONTROL['live_poll_readback']({'units': units}, cutoff)
+            status = CONTROL['verification_status']
+            self.assertEqual(status(reports(), True), 'SENDER_LIVE_POLL_CONFIRMED')
+            self.assertEqual(next(iter(reports().values()))['historicalHeld'], 2)
+            self.assertEqual(next(iter(reports().values()))['timeUnprovenHeld'], 1)
+            self.assertEqual(status(reports(), False), 'SENDER_NEW_DELIVERY_PENDING')
+            events.append({'createdAt': '1970-01-01T00:00:12Z', 'state': 'retry'})
+            self.assertEqual(status(reports(), True), 'SENDER_NEW_DELIVERY_PENDING')
+            events[-1]['state'] = 'unconfirmed'
+            self.assertEqual(status(reports(), True), 'SENDER_NEW_DELIVERY_UNCONFIRMED')
+            self.assertEqual(next(iter(reports().values()))['newUnconfirmed'], 1)
+            events.pop()
+            delivery.append({'status': 'unconfirmed'})
+            self.assertEqual(status(reports(), True), 'SENDER_NEW_DELIVERY_UNCONFIRMED')
+
     def test_cutoff_does_not_rewrite_ids_text_or_already_closed_results(self):
         state = {'schema': 'imap.monitor/v1', 'outbox': [
             {'state': 'disabled', 'id': 'old', 'text': 'old text', 'attempts': 4},
@@ -163,21 +236,22 @@ class SenderControl(unittest.TestCase):
                             CONTROL['apply'](action, datetime.fromisoformat('2026-11-22T01:14:00+08:00'), [])
 
     def test_live_scope_cannot_accept_extra_bind_or_missing_reader(self):
-        fields = {'liveFlagsPresent': True, 'ExecStartPreCount': 1, 'TemporaryFileSystem': '/run:ro',
+        fields = {'liveFlagsPresent': True, 'ExecStartPreCount': 0, 'TemporaryFileSystem': '/run:ro',
                   'RestrictAddressFamilies': 'AF_UNIX'}
         main, heartbeat = CONTROL['MONITORS']
         units = {
             main: {**fields, 'DropInPaths': str(CONTROL['dropin'](main)),
-                   'BindReadOnlyPaths': '/run/jcv-imap-reader:/run/jcv-imap-reader:rbind /run/jcv-imap-alert'},
+                   'BindReadOnlyPaths': '/run/jcv-imap-reader:/run/jcv-imap-reader:rbind -/run/jcv-imap-alert'},
             heartbeat: {**fields, 'DropInPaths': str(CONTROL['dropin'](heartbeat)),
                         'BindReadOnlyPaths': '-/run/jcv-imap-alert:/run/jcv-imap-alert:rbind'},
         }
         with patch.dict(CONTROL, scope=lambda *_args, **_kwargs: None):
-            CONTROL['effective_candidate']({'units': units})
-            for binds in ['/run/jcv-imap-alert', '/run/jcv-imap-reader /run/jcv-imap-alert /run/anything-else']:
+            CONTROL['effective_candidate']({'units': units}, 1)
+            for binds in ['-/run/jcv-imap-alert', '/run/jcv-imap-reader /run/jcv-imap-alert',
+                          '/run/jcv-imap-reader -/run/jcv-imap-alert /run/anything-else']:
                 units[main]['BindReadOnlyPaths'] = binds
                 with self.assertRaisesRegex(RuntimeError, 'sender_effective_scope'):
-                    CONTROL['effective_candidate']({'units': units})
+                    CONTROL['effective_candidate']({'units': units}, 1)
 
     def test_history_windows_cover_weekend_and_evening_publishers(self):
         for when in ('2026-11-22T01:14:00+08:00', '2026-11-23T18:44:00+08:00'):
@@ -256,6 +330,8 @@ class SenderControl(unittest.TestCase):
             failure = None
 
             def systemctl(*args):
+                if args[0] == inspected['MONITOR_NODE']:
+                    return ''
                 calls.append(args)
                 if args[:2] == ('systemctl', 'stop'):
                     active_timers.difference_update(args[2:])
@@ -282,10 +358,10 @@ class SenderControl(unittest.TestCase):
                     service.update(User='root', Group='jcv-imap-readers', ReadWritePaths='/run/jcv-imap-reader')
                 path = ctl['dropin'](name)
                 if path.exists():
-                    service.update(DropInPaths=str(path), liveFlagsPresent=True, ExecStartPreCount=1,
+                    service.update(DropInPaths=str(path), liveFlagsPresent=True, ExecStartPreCount=0,
                                    senderPathPreflight=False, namespacePreflight=False,
                                    RestrictAddressFamilies='AF_UNIX',
-                                   BindReadOnlyPaths=(service['BindReadOnlyPaths'] + ' /run/jcv-imap-alert').strip())
+                                   BindReadOnlyPaths=(service['BindReadOnlyPaths'] + ' -/run/jcv-imap-alert').strip())
                 return service
 
             def snapshot():
@@ -305,12 +381,17 @@ class SenderControl(unittest.TestCase):
 
             def modeled_root_owner(path):
                 actual = lstat(path)
-                return SimpleNamespace(st_mode=actual.st_mode, st_uid=0)
+                return SimpleNamespace(st_mode=actual.st_mode, st_uid=0, st_gid=0,
+                                       st_nlink=actual.st_nlink, st_size=actual.st_size)
 
-            intent = {'controlSha256': 'test-seal', 'replayExistingOutbox': False}
-            staged = {'controlSha256': 'test-seal',
-                      'dropinSha256': {name: inspected['sha'](raw) for name, raw in ctl['CANDIDATE'].items()}}
+            intent = {'controlSha256': 'test-seal', 'replayExistingOutbox': False, 'incidentCutoffUnixMs': 1}
+            staged = ctl['staged_record']()
             receipts = []
+
+            def save(_, name, data):
+                receipts.append(name)
+                if name == 'activation-intent.json':
+                    intent.update(data)
 
             def lock_outboxes():
                 receipts.append('outbox-locks')
@@ -322,8 +403,9 @@ class SenderControl(unittest.TestCase):
                             broker_check=lambda _: None, verify_baseline=lambda _: None,
                             wait_monitor_idle=lambda: None, lock_outboxes=lock_outboxes,
                             preactivation_queues=lambda: (None, {}), real_directory=directory, atomic=write_config,
-                            run=systemctl, save=lambda _, name, _data: receipts.append(name),
-                            load=lambda _, name: staged if name == 'staged.json' else intent), \
+                            run=systemctl, save=save,
+                            load=lambda _, name: staged if name == 'staged.json' else intent,
+                            queue_backup_status=lambda: 'complete_verified'), \
                     patch.object(Path, 'lstat', modeled_root_owner), \
                     patch.dict(inspected, units=lambda names: {
                         name: monitor_status(name) if name in ctl['UNITS'] else producers[name] for name in names}):
@@ -348,7 +430,18 @@ class SenderControl(unittest.TestCase):
 
                 calls.clear()
                 with patch.dict(ctl, wait_monitor_idle=busy):
+                    partial = ctl['dropin'](ctl['MONITORS'][0])
+                    leftover = partial.parent / '.ops17-a0bc_123'
+                    alien = partial.parent / '.ops17-deadbeef'
+                    write_config(leftover, partial.read_bytes()[:40], 0o600)
+                    write_config(alien, b'foreign', 0o600)
+                    with self.assertRaisesRegex(RuntimeError, 'foreign_sender_temp'):
+                        ctl['apply']('rollback-check', clock, [])
+                    alien.unlink()
+                    self.assertEqual(ctl['apply']('rollback-check', clock, [])[0], 'SENDER_ROLLBACK_CHECKED_READ_ONLY')
+                    self.assertTrue(leftover.exists())
                     ctl['restore_disabled'](snapshot())
+                    self.assertFalse(leftover.exists())
                     self.assertEqual(calls, [('systemctl', 'daemon-reload')])
                     self.assertEqual(active_timers, set(ctl['TIMERS']))
 
@@ -357,7 +450,7 @@ class SenderControl(unittest.TestCase):
                             calls.clear()
                             partial = ctl['dropin'](ctl['MONITORS'][0])
                             partial.parent.mkdir()
-                            write_config(partial, ctl['CANDIDATE'][ctl['MONITORS'][0]], 0o644)
+                            write_config(partial, ctl['applied_bytes'](ctl['MONITORS'][0], intent['incidentCutoffUnixMs']), 0o644)
                             failure = phase
                             with self.assertRaisesRegex(RuntimeError, f'rollback_{phase}_timeout'):
                                 ctl['restore_disabled'](snapshot())

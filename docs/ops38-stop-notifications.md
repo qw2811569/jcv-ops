@@ -9,14 +9,16 @@ Home Assistant 在 MacBook 的 `jcv-ops` checkout 執行。先等 OPS-49 的同�
 - 先按 JP-98 在正式機裝好 P3 broker。確認 `/run/jcv-imap-alert/sender.sock` 可由 `imap-alert-callers` 使用，且 `{"action":"check"}` 回 `status=ready`、`available=true`。`check` 只驗設定，不會傳 Telegram。
 - 本人與 Home Assistant 在正式機放置 `/home/chenkuichen/app/jcv-podcast/podcast/data/production-notify/telegram-channel.json`，設 `enabled: true`，`env_file` 指向 P3 可讀的 0600 env 檔絕對路徑。env 檔放 `TELEGRAM_BOT_TOKEN`、`TELEGRAM_CHAT_ID`，使用現有 Podcast 告警的同一個聊天室。憑證不進 repo、不貼進工單或收據。
 - 先跑下表的第 1 至 3 步。第 4 步之前，由 Home Assistant 依 JP-98 的方式，經正式 broker 實送一則**經本人核准的測試訊息**，用獨立測試 ID，文字標明測試。本人確認手機在既有 Podcast 聊天室收到後才啟用。未收到就停，不製造 STOP、不拿舊事件試送，也不要用新 ID 盲目重送。
-- MacBook 須已備妥 OPS-41 使用的 `~/.ssh/google_compute_engine`、`~/.ssh/google_compute_known_hosts`，並能非互動連線。無論是否帶 `--deployment-approved-new-events-only`，程式都只允許送切換後新入列的事件。切換前已入列的待送事件保留為 `unconfirmed`，不補送；舊事故如果到切換後才被監看首次發現並入列，仍可能通知。
+- 執行端沿用 OPS-41 的 SSH 門檻：檢查 `~/.ssh/google_compute_engine`、`~/.ssh/google_compute_known_hosts` 存在，連線時仍須讓正式機驗金鑰、讓 MacBook 核對固定的主機金鑰。目前只在獲准的 MacBook 放這組檔案。程式會擋非 macOS，但不靠可改名的主機名稱綁定硬體；不能把這組檔案複製到其他機器執行。
+- `activate` 取得兩把 outbox 鎖後，先記下切換時間 `incidentCutoffUnixMs`。要送通知，事件入列及事故起點都須晚於這個時間。單場 STOP 看該次發布收據的開始時間，連續 STOP 看第一場。舊事故就算晚入列也不補送；無法證明事故起點的事件留在 outbox，不送。這個限制預設生效，與是否帶 `--deployment-approved-new-events-only` 無關。
+- 兩個監看只在記憶體套用受審的通知規則，不改 JC-106 release。若 broker 未掛上或連線明確遭拒，主監看和心跳照跑，已證明為新事故的待送事件按原退避重試。若送出後失去回覆，記為未確認，不自動重送。
 
 ### 六步操作
 
 在 repo 根目錄貼下面的設定。指紋須和通過審查的 PR 一致，不要用本機算出的其他值替代。
 
 ```sh
-pin='91b0279d3f348ce8b7baf8ede35c4c5188110bad46e4e9938a84b0ee05f01154'
+pin='d4b64f711dcc227320ac4af9e15bda16dab6098cfdceeac2461e4e5db28d50d8'
 ops38() {
   python3 -B imap-monitor/sender/operate.py "$1" --expected-control-sha "$pin"
 }
@@ -24,20 +26,28 @@ ops38() {
 
 一次只跑一條，核對狀態再往下。每步會留下 repo 內 `.tmp/ops38-sender-receipts/` 的收據。
 
+六步若回 `WAIT_WINDOW`／exit 75 且 `mutationStarted=false`，等安全時窗、鎖釋放或自然輪詢完成，再用同一指紋重跑原步驟。逾時斷線且無完整收據時，不當作 exit 75。
+
 | 步驟 | 指令 | 預期 | 沒達到預期時 |
 | --- | --- | --- | --- |
 | 1. 檢查 | `ops38 inspect` | `SENDER_PREFLIGHT_READ_ONLY`。確認 JC-106、原有 unit、timer 與 broker。 | broker 不在會回 `approved_broker_socket_unavailable:install_JP98_first`；介面存在但未就緒會回 `approved_broker_check_not_ready`。請 P3 查設定後重跑。其他差異先停，不寫入。 |
 | 2. 備份基準 | `ops38 backup` | `SENDER_BASELINE_BACKED_UP`。備份基準，不改通知設定。兩份 outbox 原件到啟用時才備份。 | 目錄已存在、寫入失敗或斷線，保留收據回報。不刪原目錄，不跳到 stage。 |
 | 3. 備妥 drop-in | `ops38 stage` | `SENDER_CANDIDATE_STAGED`。只寫本案備份目錄，沒有安裝到 systemd。 | 部分寫入或斷線可用同一指紋重跑；只接受內容與權限正確的檔案。若回漂移錯誤，保留現場並停下，不覆蓋。 |
 | 4. 啟用 | `ops38 activate` | `SENDER_ENABLED_AWAIT_NATURAL_POLL`。兩份 outbox 已備份及排除舊佇列，兩個 timer 繼續運作。 | `WAIT_WINDOW` 且 `mutationStarted=false` 可換時段重試。寫入後失敗或連線中斷時不可重跑 activate，照下方回復說明。 |
-| 5. 讀回 | `ops38 verify` | `SENDER_LIVE_POLL_CONFIRMED`。兩個服務各有一輪啟用後的自然輪詢；沒有新事件時可為零則。 | 等自然輪詢後重試 `WAIT_WINDOW`，不要手動啟動監看。若讀回失敗、broker 不就緒，或新事件未確認，留收據，跑 rollback-check 評估回退。 |
+| 5. 讀回 | `ops38 verify` | `SENDER_LIVE_POLL_CONFIRMED`。兩個服務各有一輪正常的自然輪詢、broker 就緒，且沒有新事件待送或未確認；本輪可為零則。 | 不要手動啟動監看。其他狀態依下段處理。 |
 | 6. 確認可回復 | `ops38 rollback-check` | `SENDER_ROLLBACK_CHECKED_READ_ONLY`。核對本案 drop-in、回復意圖與 outbox 備份，不依賴 broker。 | 中斷在 outbox 替換前可能回 `SENDER_INTERRUPTED_ACTIVATION_CHECKED_READ_ONLY`，仍可按下段處理。若有其他設定漂移，停下回報，不手動刪檔。 |
+
+### 判讀通知收據
+
+- `historicalHeld` 是保留但不補送的舊事件；`timeUnprovenHeld` 是起點無法證明而未送的事件。兩者不算新通知失敗。
+- `SENDER_NEW_DELIVERY_PENDING`／exit 3：留收據。看 `brokerReady` 與 `newPending`。請 P3 處理未就緒的 broker，待下次自然輪詢後再 verify；不要手動補送。
+- `SENDER_NEW_DELIVERY_UNCONFIRMED`／exit 2：留收據，核對 `newUnconfirmed` 與 `latestPollUnconfirmed`。請本人確認手機、請 P3 對 broker 收據；不要用新 ID 重送。跑 `rollback-check` 評估是否回退。其他讀回失敗也先保留收據、查回復點。
 
 ### 回復
 
 若啟用失敗回 `recovery=disabled_monitor_restored`，已撤除通知設定並讀回原 unit 和 timer，不要再跑 activate。若回 `rollback_check_required`、SSH 斷線或未取得完整收據，先跑 `ops38 rollback-check`。若檢查顯示啟用尚未寫入意圖或已回復，先回報確認，不手動補檔。
 
-取得回復授權且 `rollback-check` 通過後，貼 `ops38 rollback`，預期 `SENDER_DISABLED_RESTORED`。回復只移除本案 drop-in 並重載，保留現有 outbox、事件 ID 及兩個 timer。若重載或讀回逾時，不能當作已回復；再跑 `ops38 rollback-check`，通過才重跑 rollback。已啟動的一輪仍可能完成最後一次發送。以收據及下一輪自然輪詢確認通知已停用，不還原舊 outbox，不切回 JC-53。
+取得回復授權且 `rollback-check` 通過後，貼 `ops38 rollback`，預期 `SENDER_DISABLED_RESTORED`。回復只移除本案 drop-in 及可辨識的暫存殘檔，再重載；保留現有 outbox、事件 ID 及兩個 timer。若重載或讀回逾時，不能當作已回復；再跑 `ops38 rollback-check`，通過才重跑 rollback。已啟動的一輪仍可能完成最後一次發送。以收據及下一輪自然輪詢確認通知已停用，不還原舊 outbox，不切回 JC-53。
 
 ## 歷史紀錄（11/22 盤點與舊草稿，請勿照跑）
 
