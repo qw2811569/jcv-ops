@@ -8,8 +8,8 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 
-const program = process.argv[2];
-assert(program, 'pinned extracted program required');
+const program = process.env.OPS38_VERIFIED_PROGRAM;
+assert(program, 'run offline-check.py to verify and extract the pinned program');
 const { productionMonitor, requestUnix } = await import(pathToFileURL(resolve(program, 'scripts/imap/production-monitor.mjs')));
 const at = minutes => new Date(Date.UTC(2026, 10, 20, 15, minutes));
 

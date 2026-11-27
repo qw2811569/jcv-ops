@@ -36,13 +36,98 @@ class SenderControl(unittest.TestCase):
                 wrapper = OPERATE['native_wrapper'](files, action, pin)
                 compile(wrapper, 'ssh-wrapper', 'exec')
                 self.assertIn(f"controller['sender_main']({action!r})", wrapper)
-                self.assertLess(len(wrapper.encode()), 120_000)
+                self.assertIn(OPERATE['JC106_TAR'], wrapper)
         with tempfile.TemporaryDirectory() as root:
             manifest = Path(root) / 'drifted.manifest'
             manifest.write_bytes(OPERATE['MANIFEST'].read_bytes() + b' ')
             with patch.dict(OPERATE, MANIFEST=manifest):
                 with self.assertRaisesRegex(ValueError, 'control_manifest_or_sources_drift'):
                     OPERATE['pinned'](pin)
+
+    def test_mac_executor_and_ssh_paths(self):
+        require_executor = OPERATE['require_executor']
+        require_executor(SimpleNamespace(nodename='macbook.local', sysname='Darwin'))
+        for name, system, message in [('JCV-DEV.local', 'Darwin', 'production_host_forbidden'),
+                                      ('jcv-code-dev', 'Linux', 'mac_executor_required')]:
+            with self.subTest(name=name), self.assertRaisesRegex(SystemExit, message):
+                require_executor(SimpleNamespace(nodename=name, sysname=system))
+        home = Path('/fixture/a home')
+        with patch.object(Path, 'home', return_value=home), patch.object(Path, 'is_file', return_value=True):
+            args = OPERATE['ssh_command']()
+            self.assertIn(str(home / '.ssh/google_compute_engine'), args)
+            self.assertIn(f'UserKnownHostsFile={home}/.ssh/google_compute_known_hosts', args)
+            self.assertIn('StrictHostKeyChecking=yes', args)
+            self.assertEqual(args[-1], 'sudo -n /usr/bin/python3 -I -B -')
+        with patch.object(Path, 'is_file', return_value=False):
+            with self.assertRaisesRegex(SystemExit, 'ssh_key_missing'):
+                OPERATE['ssh_command']()
+
+    def test_partial_stage_reuses_only_checked_bytes_and_is_idempotent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            point = Path(directory)
+            candidate = {'a.service': b'a', 'b.service': b'b'}
+            writes = []
+
+            def atomic(path, raw):
+                writes.append(path.name)
+                if writes == ['a.service.conf', 'b.service.conf']:
+                    raise OSError('interrupted write')
+                path.write_bytes(raw)
+                path.chmod(0o600)
+
+            def root_stat(path):
+                return SimpleNamespace(st_uid=0, st_mode=lstat(path).st_mode)
+
+            lstat = Path.lstat
+            with patch.dict(CONTROL, POINT=point, CANDIDATE=candidate, SEAL='test', atomic=atomic,
+                            OPERATION_DEADLINE=None), patch.object(Path, 'lstat', root_stat):
+                with self.assertRaisesRegex(OSError, 'interrupted write'):
+                    CONTROL['stage_candidate']()
+                self.assertFalse((point / 'staged.json').exists())
+                staged = point / 'a.service.conf'
+                with staged.open('wb') as stream:
+                    stream.write(b'foreign')
+                with self.assertRaisesRegex(RuntimeError, 'staged_candidate_drift'):
+                    CONTROL['stage_candidate']()
+                staged.write_bytes(b'a')
+                CONTROL['stage_candidate']()
+                CONTROL['stage_candidate']()
+                self.assertEqual(writes, ['a.service.conf', 'b.service.conf', 'b.service.conf', 'staged.json'])
+                staged.unlink()
+                with self.assertRaisesRegex(RuntimeError, 'staged_receipt_drift'):
+                    CONTROL['stage_candidate']()
+
+    def test_second_queue_lock_contention_releases_first(self):
+        with tempfile.TemporaryDirectory() as directory:
+            roots = [Path(directory) / name for name in ['main', 'heartbeat']]
+            for root in roots:
+                root.mkdir()
+                (root / 'monitor.flock').touch(mode=0o600)
+            flock = CONTROL['fcntl'].flock
+            with (roots[1] / 'monitor.flock').open('rb') as held:
+                flock(held, CONTROL['fcntl'].LOCK_EX | CONTROL['fcntl'].LOCK_NB)
+                with patch.dict(CONTROL, OUTBOXES=roots), \
+                        patch.object(CONTROL['pwd'], 'getpwnam', return_value=SimpleNamespace(pw_uid=os.getuid())):
+                    with self.assertRaisesRegex(CONTROL['WindowWait'], 'monitor_outbox_busy:heartbeat'):
+                        CONTROL['lock_outboxes']()
+                    with (roots[0] / 'monitor.flock').open('rb') as available:
+                        flock(available, CONTROL['fcntl'].LOCK_EX | CONTROL['fcntl'].LOCK_NB)
+
+    def test_broker_drift_ignored_but_other_units_remain_protected(self):
+        broker = CONTROL['BROKER_UNIT']
+        protected = {'sender': {'inode': 1}, 'senderSocket': {}, 'otherUnits': {
+            broker: {'ExecStartSha256': 'p3-a'}, 'jcv-imap-unrelated.service': {'ExecStartSha256': 'a'}}}
+        with patch.dict(CONTROL, protected=lambda snap, stable: {**snap, 'otherUnits': dict(snap['otherUnits'])}):
+            baseline = CONTROL['baseline'](protected)
+            protected['sender'] = {'inode': 2}
+            protected['otherUnits'][broker]['ExecStartSha256'] = 'p3-b'
+            self.assertEqual(CONTROL['baseline'](protected), baseline)
+            protected['otherUnits']['jcv-imap-unrelated.service'] = {'ExecStartSha256': 'b'}
+            self.assertNotEqual(CONTROL['baseline'](protected), baseline)
+
+    def test_no_broker_socket_reports_jp98_prerequisite(self):
+        with self.assertRaisesRegex(RuntimeError, 'approved_broker_socket_unavailable:install_JP98_first'):
+            CONTROL['broker_check']({'runtime': {}})
 
     def test_cutoff_does_not_rewrite_ids_text_or_already_closed_results(self):
         state = {'schema': 'imap.monitor/v1', 'outbox': [
@@ -78,7 +163,7 @@ class SenderControl(unittest.TestCase):
                             CONTROL['apply'](action, datetime.fromisoformat('2026-11-22T01:14:00+08:00'), [])
 
     def test_live_scope_cannot_accept_extra_bind_or_missing_reader(self):
-        fields = {'liveFlagsPresent': True, 'ExecStartPreCount': 0, 'TemporaryFileSystem': '/run:ro',
+        fields = {'liveFlagsPresent': True, 'ExecStartPreCount': 1, 'TemporaryFileSystem': '/run:ro',
                   'RestrictAddressFamilies': 'AF_UNIX'}
         main, heartbeat = CONTROL['MONITORS']
         units = {
@@ -197,7 +282,8 @@ class SenderControl(unittest.TestCase):
                     service.update(User='root', Group='jcv-imap-readers', ReadWritePaths='/run/jcv-imap-reader')
                 path = ctl['dropin'](name)
                 if path.exists():
-                    service.update(DropInPaths=str(path), liveFlagsPresent=True, ExecStartPreCount=0,
+                    service.update(DropInPaths=str(path), liveFlagsPresent=True, ExecStartPreCount=1,
+                                   senderPathPreflight=False, namespacePreflight=False,
                                    RestrictAddressFamilies='AF_UNIX',
                                    BindReadOnlyPaths=(service['BindReadOnlyPaths'] + ' /run/jcv-imap-alert').strip())
                 return service
@@ -221,7 +307,7 @@ class SenderControl(unittest.TestCase):
                 actual = lstat(path)
                 return SimpleNamespace(st_mode=actual.st_mode, st_uid=0)
 
-            intent = {'controlSha256': 'test-seal'}
+            intent = {'controlSha256': 'test-seal', 'replayExistingOutbox': False}
             staged = {'controlSha256': 'test-seal',
                       'dropinSha256': {name: inspected['sha'](raw) for name, raw in ctl['CANDIDATE'].items()}}
             receipts = []
@@ -273,11 +359,16 @@ class SenderControl(unittest.TestCase):
                             partial.parent.mkdir()
                             write_config(partial, ctl['CANDIDATE'][ctl['MONITORS'][0]], 0o644)
                             failure = phase
-                            with self.assertRaisesRegex(ctl['WindowWait'], 'operation_deadline'):
+                            with self.assertRaisesRegex(RuntimeError, f'rollback_{phase}_timeout'):
                                 ctl['restore_disabled'](snapshot())
                             self.assertFalse(partial.parent.exists())
                             self.assertEqual(active_timers, set(ctl['TIMERS']))
                             self.assertEqual(calls, [('systemctl', 'daemon-reload')])
+                            # The next attempt must reload even if both files and
+                            # the stale effective live settings are already gone.
+                            failure = None
+                            ctl['restore_disabled'](snapshot())
+                            self.assertEqual(calls, [('systemctl', 'daemon-reload')] * 2)
 
     def test_cutover_failure_holds_outbox_fds_until_after_recovery(self):
         with tempfile.TemporaryFile() as lock:
