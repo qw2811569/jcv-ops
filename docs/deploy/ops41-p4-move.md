@@ -65,7 +65,7 @@ OP control-sha && test "$(OP control-sha)" = "$C" &&
 
 **B9 觸發來源限制**：systemd 249 的歷史 journal 無法證明是哪一方啟動工作；若本次開機的排程紀錄缺失，時間接近的手動工作仍可能被誤判成排程，收據會以 `triggerSourceWarning` 提醒。**排程前後各 10 分鐘內不要手動跑 B5／B6**。若已在這段時間手動跑過，即使 B9 回 `RUNNING` 也不進 B10；等下一場再驗。
 
-**B9 查失敗**：`collect_failed` 是收集失敗，`push_failed` 是推送失敗，`this_run_not_verified` 是本場缺成功結束或與 HEAD 相符的驗證。驗收未通過時，程式會同步 journal、等 6 秒再重讀一次；晚到的 `remote verified` 只有帶本場推送的 `_SYSTEMD_INVOCATION_ID` 才採用。若第一次 B9 回 `this_run_not_verified`，但 journal 裡有本場的 `remote verified`，停下貼收據回報，**不要跑 B-回退**。其他情況可避開上述時段跑 B5 查原因，修好後等下一場再跑 B9；手動補推不能算排程驗收。確認是備份失敗且修不好，才跑 B-回退後回報。
+**B9 查失敗**：`collect_failed` 是收集失敗，`push_failed` 是推送失敗，`this_run_not_verified` 是本場缺成功結束或與 HEAD 相符的驗證。只有初次判定為 `this_run_not_verified` 時，程式才會同步 journal、等 6 秒再重讀一次；`collect_failed`／`push_failed` 不重讀，直接回傳該原因。晚到的 `remote verified` 只有帶本場推送的 `_SYSTEMD_INVOCATION_ID` 才採用。若第一次 B9 回 `this_run_not_verified`，但 journal 裡有本場的 `remote verified`，停下貼收據回報，**不要跑 B-回退**。其他情況可避開上述時段跑 B5 查原因，修好後等下一場再跑 B9；手動補推不能算排程驗收。確認是備份失敗且修不好，才跑 B-回退後回報。
 
 **B-回退**：`OP backup rollback --target "$T" --expected-control-sha "$C"`。預期 `ROLLED_BACK`，三個 unit 都是 `not-found`。會停掉並移除本案 unit 與程式，保留 `/var/lib/jcv-imap-backup`（可能有尚未推送的 commit）、金鑰和帳號。已推到 GitHub 的 commit 不動。開發機已停，沒有備援；貼結果回報。遇到外來 unit、未審 drop-in 或已裝其他目的地時，仍遵守 B1／B2 的停止條件，不強行回退或改目的地。
 
