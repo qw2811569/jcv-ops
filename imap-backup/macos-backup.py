@@ -176,10 +176,21 @@ def file_sha(path):
 
 # ---- 設定 --------------------------------------------------------------------
 
+# 路徑字元白名單：不含引號、反斜線、`%`、`~`、`,`、`#`、`=`，所以 shell 與 OpenSSH 的引號解析都不會改寫路徑。
+PATH_CHARS = r'[A-Za-z0-9 ._/+@-]{2,400}'
+
+
 def canonical(value, code):
     require(isinstance(value, str) and value.startswith('/') and os.path.normpath(value) == value
-            and re.fullmatch(r'[A-Za-z0-9 ._/+@-]{2,400}', value) and os.path.realpath(value) == value, code)
+            and re.fullmatch(PATH_CHARS, value) and os.path.realpath(value) == value, code)
     return Path(value)
+
+
+def ssh_file_option(name, path, code):
+    """OPS-52：OpenSSH 會把 UserKnownHostsFile 的值依空白拆成多檔；包一層雙引號留給 OpenSSH，外層再由 shlex.quote 保護。"""
+    path = str(path)
+    require(path.startswith('/') and re.fullmatch(PATH_CHARS, path), code)
+    return name + '="' + path + '"'
 
 
 def inside(child, parent):
@@ -665,9 +676,11 @@ class Pusher:
     def __init__(self, config, run_id):
         self.config, self.state, self.url, self.run_id = config, config['state'], config['remote'], run_id
         self.preserved, self.integrations = [], 0
+        known = ssh_file_option('UserKnownHostsFile', config['knownHosts'], 'config_path_knownHosts')
+        require(re.fullmatch(PATH_CHARS, str(config['key'])), 'config_path_key')
         ssh = [SSH, '-F', '/dev/null', '-i', str(config['key'])]
         for option in ['BatchMode=yes', 'IdentitiesOnly=yes', 'IdentityAgent=none', 'StrictHostKeyChecking=yes',
-                       'ConnectTimeout=15', 'GlobalKnownHostsFile=/dev/null', 'UserKnownHostsFile=' + str(config['knownHosts']),
+                       'ConnectTimeout=15', 'GlobalKnownHostsFile=/dev/null', known,
                        'ClearAllForwardings=yes', 'UpdateHostKeys=no']:
             ssh += ['-o', option]
         self.env = {'PATH': '/usr/bin:/bin', 'HOME': str(self.state), 'LANG': 'C.UTF-8', 'GIT_CONFIG_GLOBAL': '/dev/null',
