@@ -1038,16 +1038,77 @@ class SameUser(Case):
 
 
 class SshCommand(Case):
-    def test_paths_with_spaces_stay_one_argument(self):
-        folder = self.root / 'Application Support'
+    RUN_ID = '20261201T170500+0800-aaaaaaaa'
+
+    def pusher(self, folder_name):
+        folder = self.root / folder_name
         folder.mkdir()
+        (folder / 'deploy_key').write_text('')
+        (folder / 'known_hosts').write_text('')
         config = self.app.load_config(self.config(key=str(folder / 'deploy_key'),
                                                   knownHosts=str(folder / 'known_hosts')))
+        return folder, self.app.Pusher(config, self.RUN_ID).env['GIT_SSH_COMMAND']
+
+    def test_paths_with_spaces_stay_one_argument(self):
         import shlex
-        argv = shlex.split(self.app.Pusher(config, '20261201T170500+0800-aaaaaaaa').env['GIT_SSH_COMMAND'])
+        folder, command = self.pusher('Application Support')
+        argv = shlex.split(command)
         self.assertEqual(argv[:4], ['/usr/bin/ssh', '-F', '/dev/null', '-i'])
         self.assertEqual(argv[4], str(folder / 'deploy_key'))
-        self.assertIn('UserKnownHostsFile=' + str(folder / 'known_hosts'), argv)
+        self.assertIn('UserKnownHostsFile="' + str(folder / 'known_hosts') + '"', argv)
+
+    def resolved(self, command):
+        """跟 git 一樣經 /bin/sh 展開 GIT_SSH_COMMAND，再用 `ssh -G` 離線印出 OpenSSH 解析後的設定（不連線）。"""
+        result = subprocess.run(['/bin/sh', '-c', command + ' -G "$@"', 'sh', 'git@github.com'],
+                                capture_output=True, text=True, timeout=30,
+                                env={'PATH': '/usr/bin:/bin', 'HOME': str(self.root / 'nohome'), 'LANG': 'C'})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = result.stdout.splitlines()
+        return lines, {line.split(' ', 1)[0]: line.split(' ', 1)[1] for line in lines if ' ' in line}
+
+    @unittest.skipUnless(os.access('/usr/bin/ssh', os.X_OK), 'no /usr/bin/ssh')
+    def test_openssh_keeps_known_hosts_one_file(self):
+        # 雙空格是關鍵：`ssh -G` 會用單一空格把多檔清單接回來，單空格案例看不出被拆檔；
+        # 舊寫法下 OpenSSH 會把「A  B」拆成兩檔，印出來縮成一格。
+        for name in ['plain', 'Application Support', 'Application  Support', 'trailing space ']:
+            with self.subTest(name=name):
+                folder, command = self.pusher(name)
+                lines, options = self.resolved(command)
+                self.assertIn('userknownhostsfile ' + str(folder / 'known_hosts'), lines)
+                self.assertEqual(options['userknownhostsfile'], str(folder / 'known_hosts'))
+                self.assertEqual(options['globalknownhostsfile'], '/dev/null')
+                self.assertEqual(options['stricthostkeychecking'], 'true')
+                self.assertEqual(options['updatehostkeys'], 'false')
+                self.assertEqual(options['batchmode'], 'yes')
+                self.assertIn('identityfile ' + str(folder / 'deploy_key'), lines)
+                self.assertEqual([l for l in lines if l.startswith('identityfile ')],
+                                 ['identityfile ' + str(folder / 'deploy_key')])
+
+    @unittest.skipUnless(os.access('/usr/bin/ssh', os.X_OK), 'no /usr/bin/ssh')
+    def test_regression_unquoted_value_splits(self):
+        """證明測試抓得到 OPS-52：只做 shell 層引號時，OpenSSH 會把雙空格路徑拆掉。"""
+        import shlex
+        folder, command = self.pusher('Application  Support')
+        known = str(folder / 'known_hosts')
+        old = command.replace(shlex.quote('UserKnownHostsFile="' + known + '"'),
+                              shlex.quote('UserKnownHostsFile=' + known))
+        self.assertNotEqual(old, command)
+        self.assertNotEqual(self.resolved(old)[1]['userknownhostsfile'], known)
+
+    def test_unsupported_path_characters_stop(self):
+        for char in ['"', "'", '\\', '%', '~', ',', '#', '=', '$', '`', '\n', '\t']:
+            with self.subTest(char=char):
+                bad = str(self.root / ('Application' + char + 'Support') / 'known_hosts')
+                self.assertEqual(self.run_app('audit', '--config', str(self.config(knownHosts=bad)))[1]['reasonCode'],
+                                 'config_path_knownHosts')
+                config = self.app.load_config(self.config())
+                config['knownHosts'] = self.app.Path(bad)
+                with self.assertRaisesRegex(RuntimeError, '^config_path_knownHosts$'):
+                    self.app.Pusher(config, self.RUN_ID)
+        config = self.app.load_config(self.config())
+        config['knownHosts'] = self.app.Path('known_hosts')
+        with self.assertRaisesRegex(RuntimeError, '^config_path_knownHosts$'):
+            self.app.Pusher(config, self.RUN_ID)
 
 
 class Platform(Case):

@@ -44,10 +44,15 @@ CONF="$PROG/config.json"; KEY="$PROG/keys/deploy_key"; LOCK="$PROG/run.lock"
 LOGDIR=/Users/chenkuichen/Library/Logs/jcv-imap-backup
 AGENT=/Users/chenkuichen/Library/LaunchAgents/tw.jcv.imap-backup.plist
 RUN() { /usr/bin/python3 -IB "$PROG/macos-backup.py" "$@" --config "$CONF"; }
-G() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$STATE" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
-  GIT_SSH_COMMAND="/usr/bin/ssh -F /dev/null -i '$KEY' -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o 'UserKnownHostsFile=$PROG/known_hosts'" \
+G() { case "$PROG$KEY" in *[!A-Za-z0-9\ ._/+@-]*) echo PATH_UNSUPPORTED >&2; return 64;; esac
+  /usr/bin/env -i PATH=/usr/bin:/bin HOME="$STATE" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+  GIT_SSH_COMMAND="/usr/bin/ssh -F /dev/null -i '$KEY' -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o 'UserKnownHostsFile=\"$PROG/known_hosts\"'" \
   /usr/bin/git -C "$STATE/repo" "$@"; }
 ```
+
+**`G()` 的路徑引號（OPS-52）。** OpenSSH 會把 `UserKnownHostsFile` 的值依空白拆成多個檔案；`Application Support` 會被拆成 `…/Application` 和 `Support/known_hosts` 兩檔，嚴格檢查就讀不到真正的 known_hosts。所以這裡包兩層引號：外層單引號讓 git 呼叫的 shell 把整個 `-o` 值當一個參數，內層雙引號留給 OpenSSH，讓整條路徑仍是一個檔。程式 `Pusher` 用同樣的兩層引號（`UserKnownHostsFile="…"` 再經 `shlex.quote`），用的也是設定 `knownHosts` 指的同一個檔（`$PROG/known_hosts`）。路徑只准 `A-Z a-z 0-9`、空白和 `._/+@-`（與程式的設定白名單相同）；`$PROG` 或 `$KEY` 含其他字元（引號、反斜線、`$`、`%`、`~`、`,`、`#`、`=` 等）時，`G()` 印 `PATH_UNSUPPORTED` 並停（回 64），程式則在跑 Git 之前回 `config_path_knownHosts`／`config_path_key`。嚴格檢查選項不放寬：程式仍帶 `StrictHostKeyChecking=yes`、`GlobalKnownHostsFile=/dev/null`、`UpdateHostKeys=no`，`G()` 原有選項也不變。
+
+**現役繞法照舊（到 M7 為止）。** HA 目前在 mac-mini 現役用的是「無空白路徑」繞法（實機 M4b 證實 `Application Support` 會被 OpenSSH 拆檔後採用），有效，**繼續保持到 M7 自然排程驗收通過為止**。本修正只改 repo 裡的程式、測試和本卡；不更新現役安裝的程式、設定或排程，也不搬 known_hosts。M7 之後要不要把現役改回 `Application Support` 路徑、換上這版程式，另開單處理。
 
 ## M1 前置檢查（唯讀）
 
