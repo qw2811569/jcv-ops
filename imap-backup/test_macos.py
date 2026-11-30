@@ -485,10 +485,32 @@ class M1Destination(Case):
                 self.batch('20261125T001529', 'a%07x' % len(key))
                 code, _, out = self.run_once()
                 self.assertEqual(code, 0, out)
-                self.assertIn('clone retired: repo_config_unsafe', out)
+                self.assertIn('clone retired: repo_untrusted:config:local:', out)
                 self.assertEqual(len(list(self.state.glob('repo.retired-*'))), 1)   # 原 clone 整份留存
                 self.assertEqual(git('for-each-ref', cwd=evil).stdout, '')          # 冒用目的地完全沒收到東西
                 shutil.rmtree(self.exports / ('batch-20261125T001529+0800-a%07x' % len(key)))
+
+    def test_any_config_outside_whitelist_or_worktree_scope_retires_clone(self):
+        cases = {
+            'worktree': (['config', 'core.repositoryformatversion', '1'], ['config', 'extensions.worktreeConfig', 'true'],
+                         ['config', '--worktree', 'user.name', 'someone']),
+            'include': (['config', 'include.path', 'extra.cfg'],),
+            'benign_extra_key': (['config', 'user.name', 'someone'],),
+        }
+        for label, commands in cases.items():
+            with self.subTest(label=label):
+                shutil.rmtree(self.state / 'repo', ignore_errors=True)
+                repo = self.carried_clone()
+                head = git('rev-parse', 'HEAD', cwd=repo).stdout.strip()
+                for command in commands:
+                    git(*command, cwd=repo)
+                why = self.app.Pusher(self.app.load_config(self.config()), '20261201T170500+0800-aaaaaaaa').trust(repo)
+                self.assertIsNotNone(why)
+                self.assertEqual(git('rev-parse', 'HEAD', cwd=repo).stdout.strip(), head)
+        repo = self.state / 'repo'
+        shutil.rmtree(repo)
+        repo = self.carried_clone()
+        self.assertIsNone(self.app.Pusher(self.app.load_config(self.config()), '20261201T170500+0800-aaaaaaaa').trust(repo))
 
     def test_tags_are_never_pushed(self):
         self.batch()
@@ -542,6 +564,30 @@ class M2Preserve(Case):
         receipt = json.loads((self.state / 'receipts' / (run_id + '.json')).read_bytes())
         self.assertEqual(receipt['preserved'][0], {'ref': f'refs/jcv-preserve/{run_id}-0', 'commit': head})
         self.assertNotIn('refs/jcv-preserve', git('for-each-ref', cwd=self.remote).stdout)   # 保全 ref 不推
+
+    def test_assume_unchanged_edit_is_still_preserved(self):
+        self.batch()
+        self.assertEqual(self.run_once()[0], 0)
+        repo = self.state / 'repo'
+        (repo / 'README.md').write_text('hidden local edit\n')
+        for flag in ['--assume-unchanged', '--skip-worktree']:
+            git('update-index', flag, 'README.md', cwd=repo)
+            self.assertEqual(git('status', '--porcelain', cwd=repo).stdout, '')      # git status 看不到
+            git('update-index', flag.replace('--', '--no-'), 'README.md', cwd=repo)
+        git('update-index', '--assume-unchanged', 'README.md', cwd=repo)
+        code, last, out = self.run_once()
+        self.assertEqual(code, 0, out)
+        kept = self.state / 'preserved' / (last['runId'] + '-repo')
+        self.assertIn('worktree_differs', out)
+        self.assertEqual((kept / 'README.md').read_text(), 'hidden local edit\n')
+
+    def test_clean_clone_is_not_copied(self):
+        self.batch()
+        self.assertEqual(self.run_once()[0], 0)
+        code, last, out = self.run_once()
+        self.assertEqual(code, 0, out)
+        self.assertFalse((self.state / 'preserved' / (last['runId'] + '-repo')).exists())
+        self.assertIn(f'preserved refs/jcv-preserve/{last["runId"]}-0', out)
 
     def test_equivalent_commit_dropped_by_rebase_stays_pinned(self):
         self.batch()
@@ -638,6 +684,43 @@ class M3CandidateBlob(Case):
                                                        'bytes': len(raw), 'sourceStable': True}))
         return path, name, raw
 
+    def test_replace_refs_retire_carried_clone(self):
+        self.batch()
+        self.assertEqual(self.run_once()[0], 0)
+        repo = self.state / 'repo'
+        readme = git('rev-parse', 'HEAD:README.md', cwd=repo).stdout.strip()
+        other = subprocess.run(['git', 'hash-object', '-w', '--stdin'], input='other\n', cwd=repo, capture_output=True,
+                               text=True, check=True).stdout.strip()
+        git('replace', readme, other, cwd=repo)
+        self.batch('20261126T001529', 'cccccccc')
+        code, _, out = self.run_once()
+        self.assertEqual(code, 0, out)
+        self.assertIn('clone retired: repo_untrusted:replace_refs', out)
+        self.assertEqual(self.show('README.md'), b'seed\n')
+        self.assertNotIn('refs/replace', git('for-each-ref', cwd=self.remote).stdout)
+
+    def test_replace_ref_appearing_before_push_blocks_push(self):
+        self.batch()
+        run_id = '20261201T170500+0800-aaaaaaaa'
+        config = self.collect(run_id)
+        real = self.app.publish
+
+        def sneaky(pusher, repo, expected, attempts=3):
+            blob = git('rev-parse', 'HEAD:README.md', cwd=repo).stdout.strip()
+            other = subprocess.run(['git', 'hash-object', '-w', '--stdin'], input='x\n', cwd=repo,
+                                   capture_output=True, text=True, check=True).stdout.strip()
+            git('replace', blob, other, cwd=repo)
+            return real(pusher, repo, expected, attempts)
+        self.app.publish = sneaky
+        self.addCleanup(setattr, self.app, 'publish', real)
+        with self.assertRaisesRegex(RuntimeError, 'repo_untrusted_before_push:replace_refs'):
+            self.push(config, run_id)
+        self.assertEqual(self.log(), ['seed'])
+
+    def test_git_reads_original_objects(self):
+        pusher = self.app.Pusher(self.app.load_config(self.config()), '20261201T170500+0800-aaaaaaaa')
+        self.assertEqual(pusher.env['GIT_NO_REPLACE_OBJECTS'], '1')
+
     def test_remote_gitattributes_cannot_convert_bytes(self):
         path, name, raw = self.crlf_batch_under_remote_attributes()
         code, _, out = self.run_once()
@@ -699,43 +782,101 @@ class M4Gate(Case):
 
 
 class M5Timeout(Case):
-    """審查 major 5：逾時要停掉整個 process group（含 git／ssh 孫程序），確認停了才放鎖；確認不了就標記並擋後續。"""
+    """審查 major 5：整個 process group（含 git／ssh 孫程序）確認結束才放鎖；確認不了就持鎖等；
+    標記先寫才送 go，寫不進去就不讓子程序動。"""
 
-    def test_timeout_kills_grandchildren(self):
-        code, out, err, timed, stopped, pgid = self.app.spawn(
-            ['/bin/sh', '-c', 'sleep 60 & echo $!; wait'], {'PATH': '/usr/bin:/bin'}, 1)
-        self.assertEqual((code, timed, stopped), (124, True, True))
-        grandchild = int(out.split()[0])
+    def spawn(self, argv, timeout=30):
+        marker = self.root / 'active'
+        return self.app.spawn(argv, {'PATH': '/usr/bin:/bin'}, timeout, marker, {'phase': 'test'}), marker
+
+    def test_timeout_kills_grandchildren_and_clears_marker(self):
+        (code, out, err, timed, pgid), marker = self.spawn(['/bin/sh', '-c', 'sleep 60 & echo $!; wait'], timeout=1)
+        self.assertEqual((code, timed), (124, True))
         with self.assertRaises(ProcessLookupError):
-            os.kill(grandchild, 0)
+            os.kill(int(out.split()[0]), 0)
         self.assertFalse(self.app.group_alive(pgid))
+        self.assertFalse(marker.exists())
 
     def test_lingering_grandchild_after_normal_exit_is_stopped(self):
-        code, out, err, timed, stopped, pgid = self.app.spawn(
-            ['/bin/sh', '-c', 'trap "" TERM; (trap "" TERM; sleep 60) </dev/null >/dev/null 2>&1 & echo $!'],
-            {'PATH': '/usr/bin:/bin'}, 30)
-        self.assertEqual((code, timed, stopped), (0, False, True))
+        (code, out, err, timed, pgid), _ = self.spawn(
+            ['/bin/sh', '-c', 'trap "" TERM; (trap "" TERM; sleep 60) </dev/null >/dev/null 2>&1 & echo $!'])
+        self.assertEqual((code, timed), (0, False))
         with self.assertRaises(ProcessLookupError):
             os.kill(int(out.split()[0]), 0)
 
-    def test_unconfirmed_writer_blocks_later_runs_until_gone(self):
+    def test_unconfirmed_stop_keeps_lock_until_group_is_gone(self):
         self.batch()
-        real_spawn, real_alive = self.app.spawn, self.app.group_alive
-        self.app.spawn = lambda argv, env, timeout: (124, '', '', True, False, 424242)
-        alive = {'value': True}
-        self.app.group_alive = lambda pgid: alive['value'] if pgid == 424242 else real_alive(pgid)
-        self.addCleanup(setattr, self.app, 'spawn', real_spawn)
+        real_alive, real_sleep = self.app.group_alive, self.app.time.sleep
+        state = {'pgid': None, 'checks': 0, 'lock_held_while_waiting': []}
+
+        def alive(pgid):
+            if real_alive(pgid):
+                return True
+            if state['checks'] < 4:                    # 假裝前幾次都確認不了
+                state['checks'] += 1
+                fd = os.open(self.root / 'lock/run.lock', os.O_RDONLY)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    state['lock_held_while_waiting'].append(False)
+                except BlockingIOError:
+                    state['lock_held_while_waiting'].append(True)
+                finally:
+                    os.close(fd)
+                return True
+            return False
+        real_stop = self.app.stop_group
+        self.app.stop_group = lambda proc, **k: (real_stop(proc), False)[1]   # 真的停了，但回報「確認不了」
+        self.addCleanup(setattr, self.app, 'stop_group', real_stop)
+        self.app.group_alive = alive
+        self.app.time.sleep = lambda _: None
         self.addCleanup(setattr, self.app, 'group_alive', real_alive)
-        self.assertEqual(self.run_once()[1]['reasonCode'], 'writer_still_running:collect')
-        self.assertTrue((self.root / 'lock/run.lock.unsafe').exists())
-        self.app.spawn = real_spawn
+        self.addCleanup(setattr, self.app.time, 'sleep', real_sleep)
+        code, last, out = self.run_once()
+        self.assertEqual((code, last['status']), (0, 'RUN_OK'), out)
+        self.assertIn('writer_still_running', out)
+        self.assertIn('writer_stopped', out)
+        self.assertEqual(state['lock_held_while_waiting'], [True] * 4)
+
+    def test_marker_write_failure_never_lets_child_start(self):
+        flag = self.root / 'started'
+        real = self.app.write_replace
+        calls = {'n': 0}
+
+        def failing(path, raw):
+            calls['n'] += 1
+            if calls['n'] == 2:                          # 啟動後寫 pgid 失敗
+                raise OSError(28, 'No space left on device')
+            return real(path, raw)
+        self.app.write_replace = failing
+        self.addCleanup(setattr, self.app, 'write_replace', real)
+        with self.assertRaisesRegex(RuntimeError, 'writer_marker_failed'):
+            self.spawn(['/bin/sh', '-c', f'read go; echo started > {flag}'])
+        time.sleep(0.3)
+        self.assertFalse(flag.exists())
+        calls['n'] = 0
+        self.app.write_replace = lambda path, raw: (_ for _ in ()).throw(OSError(28, 'No space left on device'))
+        with self.assertRaises(OSError):                 # 連「即將啟動」標記都寫不進去：根本不啟動
+            self.spawn(['/bin/sh', '-c', f'echo started > {flag}'])
+        self.assertFalse(flag.exists())
+
+    def test_marker_from_killed_run_blocks_until_group_gone(self):
+        self.batch()
+        (self.root / 'lock').mkdir(mode=0o700, exist_ok=True)
+        sleeper = subprocess.Popen(['/bin/sleep', '60'], start_new_session=True)
+        self.addCleanup(lambda: (sleeper.kill(), sleeper.wait()))
+        marker = self.root / 'lock/run.lock.active'
+        marker.write_text(json.dumps({'phase': 'push', 'runId': 'x', 'pgid': sleeper.pid}))
+        self.assertEqual(self.run_once()[1]['reasonCode'], 'previous_writer_unconfirmed')
+        marker.write_text(json.dumps({'phase': 'push', 'runId': 'x', 'pgid': None}))   # run 在寫 pgid 前就被殺
         self.assertEqual(self.run_once()[1]['reasonCode'], 'previous_writer_unconfirmed')
         self.assertEqual((self.sealed(), self.log()), ([], ['seed']))
-        alive['value'] = False
+        marker.write_text(json.dumps({'phase': 'push', 'runId': 'x', 'pgid': sleeper.pid}))
+        sleeper.kill()
+        sleeper.wait()
         code, last, out = self.run_once()
         self.assertEqual((code, last['status']), (0, 'RUN_OK'), out)
         self.assertIn('previous_writer_stopped', out)
-        self.assertFalse((self.root / 'lock/run.lock.unsafe').exists())
+        self.assertFalse(marker.exists())
 
 
 class Audit(Case):
@@ -792,9 +933,9 @@ class SameUser(Case):
         config = self.app.load_config(self.config())
         seen = []
 
-        def fake_spawn(argv, env, timeout):
+        def fake_spawn(argv, env, timeout, marker, info):
             seen.append((argv, env))
-            return 0, '', '', False, True, 1
+            return 0, '', '', False, 1
         with mock.patch.object(self.app, 'spawn', side_effect=fake_spawn):
             self.app.child('collect', config, self.root / 'config.json', '20261201T170500+0800-aaaaaaaa')
             self.app.child('push', config, self.root / 'config.json', '20261201T170500+0800-aaaaaaaa')

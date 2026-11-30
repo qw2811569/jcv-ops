@@ -13,6 +13,8 @@
 審查修正（OPS-51 R1 五項 major）：只推固定網址的唯一分支、不推 tag；每次推前核候選 commit 的 blob；
 任何改寫前先保全未推提交與未提交內容（不行就停）；collect／push 只准由持鎖的當輪 run 觸發；
 逾時停掉整個 process group，確認停了才放鎖，確認不了就標記並擋後續。
+R2：clone 先過白名單可信檢查（全 scope 設定、無 replace／graft／shallow）才用，且 GIT_NO_REPLACE_OBJECTS；
+工作樹差異由本程式逐檔算 blob 判斷（不靠 git status）；確認不了寫入者停止就持鎖等，標記先寫才送 go。
 
 隔離界線：sandbox 只是同一 UID 底下的行程分段（防誤用、防意外連網），不是帳號級權限隔離；
 同 UID 的任何行程仍能讀金鑰與來源。
@@ -355,6 +357,9 @@ def profile(kind, config, run_id=None):
     return '\n'.join(lines)
 
 
+WAIT_STEP = 5
+
+
 def group_alive(pgid):
     try:
         os.killpg(pgid, 0)
@@ -366,7 +371,7 @@ def group_alive(pgid):
 
 
 def stop_group(proc, grace=10, hard=20):
-    """子程序自成一個 process group；收尾時把整組（含 git、ssh 孫程序）停掉，確認全數結束才回 True。"""
+    """子程序自成一個 process group；把整組（含 git、ssh 孫程序）停掉，確認全數結束才回 True。"""
     pgid = proc.pid
     for signal_number, wait in [(None, 0), (15, grace), (9, hard)]:
         proc.poll()
@@ -388,30 +393,64 @@ def stop_group(proc, grace=10, hard=20):
     return not group_alive(pgid)
 
 
-def spawn(argv, env, timeout):
-    """回傳 (結束碼, stdout, stderr, 逾時, 整組已停, pgid)。"""
-    proc = subprocess.Popen(argv, env=env, cwd='/', stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                            start_new_session=True)
+def ensure_stopped(proc, kind):
+    """確認整組停了才返回；停不了就一直持鎖等（每輪再送 KILL），絕不讓下一輪在寫入者還活著時開始。"""
+    if stop_group(proc):
+        return
+    emit({'phase': 'writer_still_running', 'stage': kind, 'pgid': proc.pid, 'lock': 'held'})
+    while True:
+        time.sleep(WAIT_STEP)
+        try:
+            os.killpg(proc.pid, 9)
+        except ProcessLookupError:
+            pass
+        proc.poll()
+        if not group_alive(proc.pid):
+            emit({'phase': 'writer_stopped', 'stage': kind, 'pgid': proc.pid})
+            return
+
+
+def active_path(config):
+    return config['lock'].with_name(config['lock'].name + '.active')
+
+
+def spawn(argv, env, timeout, marker, info):
+    """回傳 (結束碼, stdout, stderr, 逾時, pgid)；返回時整個 process group 一定已經結束。
+
+    順序：先寫「即將啟動」標記 → 啟動（子程序在讀到 go 之前不做任何事）→ 把 pgid 寫進標記
+    → 送 go。任何一次標記寫不進去都不送 go，停掉整組再失敗。整組確認結束後才刪標記；
+    run 若在中途被殺，標記留著，下一輪先確認那組已結束才開始。"""
+    write_replace(marker, (json.dumps({**info, 'pgid': None}) + '\n').encode())
+    proc = subprocess.Popen(argv, env=env, cwd='/', stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, start_new_session=True)
+    try:
+        write_replace(marker, (json.dumps({**info, 'pgid': proc.pid}) + '\n').encode())
+    except OSError:
+        ensure_stopped(proc, info.get('phase', 'child'))
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            pipe.close()
+        raise RuntimeError('writer_marker_failed')
     timed = False
     try:
-        out, err = proc.communicate(timeout=timeout)
+        out, err = proc.communicate(input=b'G', timeout=timeout)
     except subprocess.TimeoutExpired:
-        timed, out, err = True, '', ''
-    stopped = stop_group(proc)
+        timed, out, err = True, b'', b''
+    ensure_stopped(proc, info.get('phase', 'child'))
     if timed:
         try:
             out, err = proc.communicate(timeout=5)
-        except subprocess.TimeoutExpired:
+        except (subprocess.TimeoutExpired, ValueError):
             pass
-    return (124 if timed else proc.returncode), out or '', err or '', timed, stopped, proc.pid
+    try:
+        marker.unlink()
+    except OSError:
+        pass        # 留著也安全：下一輪會確認該組已結束再清掉
+    decode = lambda raw: (raw or b'').decode('utf-8', 'replace')
+    return (124 if timed else proc.returncode), decode(out), decode(err), timed, proc.pid
 
 
 def gate_path(config):
     return config['lock'].with_name(config['lock'].name + '.gate')
-
-
-def unsafe_path(config):
-    return config['lock'].with_name(config['lock'].name + '.unsafe')
 
 
 def require_gate(config, run_id, phase):
@@ -439,19 +478,16 @@ def require_gate(config, run_id, phase):
 
 
 def child(kind, config, config_path, run_id):
-    argv = [PYTHON, '-IB', str(Path(__file__).resolve()), kind, '--config', str(config_path), '--run', run_id]
+    argv = [PYTHON, '-IB', str(Path(__file__).resolve()), kind, '--config', str(config_path), '--run', run_id,
+            '--await-go']
     if darwin():
         argv = [SANDBOX, '-p', profile(kind, config, run_id)] + argv
     home = config['spool'] if kind == 'collect' else config['state']
     env = {'PATH': '/usr/bin:/bin:/usr/sbin:/sbin', 'LANG': 'C.UTF-8', 'HOME': str(home), 'TMPDIR': str(home),
            'TZ': 'Asia/Taipei'}
-    code, out, err, timed, stopped, pgid = spawn(argv, env, TIMEOUT[kind])
+    code, out, err, timed, _ = spawn(argv, env, TIMEOUT[kind], active_path(config), {'phase': kind, 'runId': run_id})
     sys.stdout.write(out)
     sys.stderr.write(err[-4000:])
-    if not stopped:
-        # 寫入程序沒確認停下：留下標記，之後每一輪都先確認該組已結束才准繼續。
-        write_replace(unsafe_path(config), (json.dumps({'pgid': pgid, 'phase': kind, 'runId': run_id}) + '\n').encode())
-        raise RuntimeError('writer_still_running:' + kind)
     if timed:
         return 124, kind + '_timeout', out
     last = {}
@@ -463,13 +499,18 @@ def child(kind, config, config_path, run_id):
     return code, (last.get('reasonCode') if isinstance(last, dict) else None) or 'unknown', out
 
 
-def clear_unsafe(config):
-    path = unsafe_path(config)
+def check_previous(config):
+    """上一輪留下的寫入者標記：pgid 不明或那組還活著就不開始；確認已結束才清掉。"""
+    path = active_path(config)
     if not path.exists():
         return
-    marker = json.loads(read_small(path, 4096))
-    require(isinstance(marker.get('pgid'), int) and not group_alive(marker['pgid']), 'previous_writer_unconfirmed')
-    emit({'phase': 'previous_writer_stopped', 'pgid': marker['pgid'], 'runId': marker.get('runId')})
+    try:
+        marker = json.loads(read_small(path, 4096))
+    except (OSError, ValueError, RuntimeError):
+        raise RuntimeError('previous_writer_unconfirmed')
+    pgid = marker.get('pgid') if isinstance(marker, dict) else None
+    require(type(pgid) is int and pgid > 1 and not group_alive(pgid), 'previous_writer_unconfirmed')
+    emit({'phase': 'previous_writer_stopped', 'pgid': pgid, 'runId': marker.get('runId')})
     path.unlink()
 
 
@@ -487,7 +528,7 @@ def run(config_path):
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise RuntimeError('overlap_refused')
-        clear_unsafe(config)
+        check_previous(config)
         gate_path(config).unlink(missing_ok=True)
         check_mounts(config)
         for key in ['spool', 'state']:
@@ -575,11 +616,19 @@ class Retired(RuntimeError):
     """本機 clone 已改名留存（未推 commit 仍在）；本輪中止，下一輪重新 clone。"""
 
 
-# 搬入的 clone 若帶這些 local 設定，可能改寫推送目的地、多推 ref、或轉換檔案位元：一律不用這份 clone。
-UNSAFE_CONFIG = re.compile(r'(url\..*|remote\..*\.(pushurl|push|mirror|receivepack|uploadpack|proxy|vcs)'
-                           r'|push\..*|include\..*|includeif\..*|credential\..*|filter\..*|http\..*'
-                           r'|core\.(sshcommand|gitproxy|hookspath|fsmonitor|attributesfile|askpass|worktree|autocrlf|eol)'
-                           r'|remote\.(?!origin\.).*)')
+# 可信 clone 的設定白名單：Git 實際載入的每一筆設定（不分檔案、不分 scope）都必須在這裡、值也要相符。
+# 其餘任何鍵、任何 worktree／include 來源、replace／graft／alternates／shallow 都視為不可信：整份改名留存、不用它。
+def trusted_keys(url):
+    return {'core.repositoryformatversion': {'0'}, 'core.filemode': {'true', 'false'}, 'core.bare': {'false'},
+            'core.logallrefupdates': {'true'}, 'core.ignorecase': {'true', 'false'},
+            'core.precomposeunicode': {'true', 'false'}, 'remote.origin.url': {url},
+            'remote.origin.fetch': {f'+refs/heads/{BRANCH}:refs/remotes/origin/{BRANCH}'},
+            'remote.origin.tagopt': {'--no-tags'}, f'branch.{BRANCH}.remote': {'origin'},
+            f'branch.{BRANCH}.merge': {f'refs/heads/{BRANCH}'}}
+
+
+UNTRUSTED_FILES = ['config.worktree', 'commondir', 'objects/info/alternates', 'objects/info/http-alternates',
+                   'info/grafts', 'shallow', 'worktrees']
 ATTRIBUTES = '* -merge -text -filter -ident -eol -working-tree-encoding\n'
 PRESERVE = 'refs/jcv-preserve/'
 
@@ -595,7 +644,7 @@ class Pusher:
             ssh += ['-o', option]
         self.env = {'PATH': '/usr/bin:/bin', 'HOME': str(self.state), 'LANG': 'C.UTF-8', 'GIT_CONFIG_GLOBAL': '/dev/null',
                     'GIT_CONFIG_NOSYSTEM': '1', 'GIT_TERMINAL_PROMPT': '0', 'GIT_SSH_COMMAND': ' '.join(shlex.quote(part) for part in ssh),
-                    'TMPDIR': str(self.state)}
+                    'TMPDIR': str(self.state), 'GIT_NO_REPLACE_OBJECTS': '1'}
 
     def git(self, *args, cwd=None, codes=(0,), binary=False):
         result = subprocess.run([GIT, '-c', 'core.hooksPath=/dev/null', '-c', 'gc.autoDetach=false',
@@ -617,17 +666,43 @@ class Pusher:
             name = name.with_name(name.name + 'x')
         os.rename(repo, name)
 
-    def preserve(self, repo):
-        """任何 reset／clean／rebase 之前先保全：有未提交內容（含 ignored、半場 rebase、殘留鎖）就整份複製並逐檔核對；
-        HEAD 釘到 refs/jcv-preserve/<本輪>-0。任何一步做不到就停，不往下改。"""
+    def trust(self, repo):
+        """只讀設定、不執行任何會跑外部程式的 Git 指令；不可信就回原因字串。"""
         git_dir = repo / '.git'
+        if git_dir.is_symlink() or not git_dir.is_dir():
+            return 'gitdir_not_directory'
+        for name in UNTRUSTED_FILES:
+            if os.path.lexists(git_dir / name):
+                return 'untrusted_file:' + name.replace('/', '.')
+        replace = git_dir / 'refs/replace'
+        if replace.exists() and any(replace.rglob('*')):
+            return 'replace_refs'
         try:
-            status = self.git('--no-optional-locks', 'status', '--porcelain=v1', '-z', '--ignored',
-                              '--untracked-files=all', cwd=repo, binary=True).stdout
-        except RuntimeError:
-            status = b'unreadable'
-        busy = any((git_dir / n).exists() for n in ['rebase-merge', 'rebase-apply', 'MERGE_HEAD', 'CHERRY_PICK_HEAD'])
-        if status or busy or any(git_dir.rglob('*.lock')):
+            packed = (git_dir / 'packed-refs').read_bytes() if (git_dir / 'packed-refs').exists() else b''
+            listing = self.git('config', '--list', '--show-scope', '-z', cwd=repo, binary=True).stdout
+        except (OSError, RuntimeError):
+            return 'config_unreadable'
+        if b' refs/replace/' in packed:
+            return 'replace_refs'
+        allowed, seen = trusted_keys(self.url), set()
+        fields = listing.split(b'\0')
+        for scope, entry in zip(fields[0::2], fields[1::2]):
+            scope, (key, _, value) = scope.decode(), entry.decode().partition('\n')
+            if scope == 'command':
+                continue
+            if scope != 'local' or key not in allowed or value not in allowed[key] or key in seen:
+                return 'config:' + scope + ':' + re.sub(r'[^a-z0-9_.-]', '_', key.lower())[:60]
+            seen.add(key)
+        if seen < {'remote.origin.url', 'remote.origin.fetch'}:
+            return 'config_incomplete'
+        return None
+
+    def preserve(self, repo):
+        """reset／clean／rebase 之前先保全。工作樹與 index 是否等於 HEAD 由本程式逐檔算 blob 判斷，
+        不依賴 git status（assume-unchanged／skip-worktree 等旗標影響不了）；只要有任何差異、
+        殘留鎖或半場操作，就整份複製並逐檔核對。HEAD 釘到 refs/jcv-preserve/<本輪>-0。做不到就停。"""
+        why = worktree_differs(self, repo)
+        if why:
             target = self.state / 'preserved' / (self.run_id + '-repo')
             try:
                 target.parent.mkdir(mode=0o700, exist_ok=True)
@@ -635,7 +710,7 @@ class Pusher:
                 require(tree_listing(repo) == tree_listing(target), 'preserve_copy_mismatch')
             except (OSError, shutil.Error, RuntimeError) as error:
                 raise RuntimeError('preserve_failed:' + reason(error))
-            print(f'preserved worktree {target.name}', flush=True)
+            print(f'preserved worktree {target.name} ({why})', flush=True)
         self.pin(repo)
 
     def pin(self, repo):
@@ -650,9 +725,8 @@ class Pusher:
         print(f'preserved {ref} {head}', flush=True)
 
     def clean(self, repo):
-        names = self.git('config', '--local', '--list', '--name-only', cwd=repo).stdout.lower().split()
-        require(not [n for n in names if UNSAFE_CONFIG.fullmatch(n)], 'repo_config_unsafe')
-        require(self.git('remote', cwd=repo).stdout.split() == ['origin'], 'repo_config_unsafe')
+        why = self.trust(repo)
+        require(why is None, 'repo_untrusted:' + str(why))
         for lock in (repo / '.git').rglob('*.lock'):
             lock.unlink()
         self.git('rebase', '--abort', cwd=repo, codes=(0, 1, 128))
@@ -667,6 +741,12 @@ class Pusher:
 
     def repository(self):
         repo = self.state / 'repo'
+        if repo.exists():
+            why = self.trust(repo)
+            if why:
+                # 不可信的 clone 一個 Git 指令都不跑：整份改名留存（未推 commit、未提交內容都在），改用全新 clone。
+                print('clone retired: repo_untrusted:' + why, flush=True)
+                self.retire(repo)
         if repo.exists():
             self.preserve(repo)            # 保全失敗會直接中止，不進 clean。
             try:
@@ -700,6 +780,59 @@ class Pusher:
         except (RuntimeError, subprocess.TimeoutExpired) as error:
             self.retire(repo)
             raise Retired(reason(error))
+
+
+def worktree_differs(pusher, repo):
+    """回傳差異原因；None 表示工作樹與 index 都逐檔等於 HEAD，reset --hard／clean -fdx 不會丟任何東西。"""
+    git_dir = repo / '.git'
+    for name in ['rebase-merge', 'rebase-apply', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG',
+                 'sequencer']:
+        if os.path.lexists(git_dir / name):
+            return 'in_progress'
+    if any(git_dir.rglob('*.lock')):
+        return 'lock_files'
+    try:
+        form = pusher.git('rev-parse', '--show-object-format', cwd=repo).stdout.strip()
+        head = {}
+        for entry in pusher.git('ls-tree', '-r', '-z', '--full-tree', 'HEAD', cwd=repo, binary=True).stdout.split(b'\0'):
+            if entry:
+                meta, path = entry.split(b'\t', 1)
+                mode, kind, oid = meta.decode().split()
+                head[path.decode('utf-8', 'surrogateescape')] = (mode, oid)
+        index = {}
+        for entry in pusher.git('ls-files', '-s', '-z', cwd=repo, binary=True).stdout.split(b'\0'):
+            if entry:
+                meta, path = entry.split(b'\t', 1)
+                mode, oid, stage = meta.decode().split()
+                if stage != '0':
+                    return 'index_conflict'
+                index[path.decode('utf-8', 'surrogateescape')] = (mode, oid)
+    except (RuntimeError, ValueError):
+        return 'git_state_unreadable'
+    if index != head:
+        return 'index_differs'
+    tracked_dirs = {str(PurePosixPath(p).parent) for p in head} | {'.'}
+    tracked_dirs |= {str(q) for p in head for q in PurePosixPath(p).parents}
+    found = {}
+    for path in repo.rglob('*'):
+        relative = path.relative_to(repo).as_posix()
+        if relative == '.git' or relative.startswith('.git/'):
+            continue
+        info = os.lstat(path)
+        if stat.S_ISDIR(info.st_mode):
+            if relative not in tracked_dirs:
+                return 'untracked_directory'
+            continue
+        if stat.S_ISLNK(info.st_mode):
+            target = os.fsencode(os.readlink(path))
+            digest = hashlib.new(form)
+            digest.update(b'blob %d\0' % len(target) + target)
+            found[relative] = ('120000', digest.hexdigest())
+        elif stat.S_ISREG(info.st_mode):
+            found[relative] = ('100755' if info.st_mode & 0o111 else '100644', git_blob(path, info.st_size, form))
+        else:
+            return 'unexpected_file_type'
+    return None if found == head else 'worktree_differs'
 
 
 def tree_listing(root):
@@ -830,7 +963,10 @@ def push_once(pusher, repo, head):
 
 def publish(pusher, repo, expected, attempts=3):
     for attempt in range(attempts):
+        why = pusher.trust(repo)
+        require(why is None, 'repo_untrusted_before_push:' + str(why))
         head = pusher.git('rev-parse', '--verify', 'HEAD^{commit}', cwd=repo).stdout.strip()
+        # GIT_NO_REPLACE_OBJECTS＋無 replace／graft／shallow：這裡讀到的就是傳輸會送出的原始物件。
         verify_tree(pusher, repo, head, expected, 'candidate')      # 推之前先核候選 commit 的每個 blob
         ahead = pusher.git('rev-list', '--count', 'origin/' + BRANCH + '..' + head, cwd=repo).stdout.strip()
         result = push_once(pusher, repo, head)
@@ -926,13 +1062,17 @@ def audit(config):
 
 def main(argv):
     os.umask(0o077)
-    require(len(argv) in (3, 5) and argv[1] == '--config' and argv[0] in ('run', 'collect', 'push', 'audit'), 'usage')
+    require(len(argv) in (3, 5, 6) and argv[1] == '--config' and argv[0] in ('run', 'collect', 'push', 'audit'), 'usage')
     config_path = canonical(argv[2], 'config_path')
     if argv[0] in ('run', 'audit'):
         require(len(argv) == 3, 'usage')
         return run(config_path) if argv[0] == 'run' else audit(load_config(config_path))
-    require(len(argv) == 5 and argv[3] == '--run', 'usage')
-    return {'collect': collect, 'push': push}[argv[0]](load_config(config_path), argv[4])
+    require(len(argv) in (5, 6) and argv[3] == '--run' and argv[6:] == [] and argv[5:] in ([], ['--await-go']), 'usage')
+    config = load_config(config_path)
+    if argv[5:] == ['--await-go']:
+        # run 先記下這組的 pgid 才送 go；沒收到就什麼都不做。
+        require(sys.stdin.buffer.read(1) == b'G', 'go_missing')
+    return {'collect': collect, 'push': push}[argv[0]](config, argv[4])
 
 
 if __name__ == '__main__':

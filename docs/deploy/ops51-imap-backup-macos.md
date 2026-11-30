@@ -18,12 +18,12 @@
 - `collect`：每一批先只看 fstat 核對上限，再以不跟隨 symlink 的方式串流複製、核 sha256、再走一次 stat 核對來源沒變，合約與 Linux `validate` 相同。全部批次都通過，才用 `renamex_np(RENAME_EXCL)` 把 `.partial-<ID>` 封成 `run-<ID>`（原子 no-clobber）。**任何一批失敗，整輪就不封存、不推。**
 - **只能由持鎖的當輪 run 觸發。** `collect`、`push` 開始時都要確認兩件事：`run.lock` 正由別的行程持有，且閘門檔 `run.lock.gate` 指名本輪 ID、本階段，並且是父程序 run 寫的。run 只有在當輪 collect 成功、封存包的 `runId` 相符之後，才把閘門切到 push。單獨執行 `collect`／`push`，或拿舊包、別輪的包，都會被拒絕（`run_lock_not_held`／`run_gate_mismatch`）。同一輪再推一次回 `replay_refused`。HA 只用 `RUN run`。
 - `push`：金鑰必須是本人擁有的 `0600` 檔。重驗本輪包後，只推 `git@github.com:qw2811569/jcv-courses.git` 的 `data/imap-daily`：
-  - **目的地鎖死**：fetch、push、ls-remote 一律用設定裡固定的網址，不經 `origin` 的 `pushurl`／`insteadOf`。refspec 只有 `<commit>:refs/heads/data/imap-daily`，加 `--no-follow-tags`、不 force、不推 tag；`--porcelain` 回報若出現其他 ref，就回 `push_ref_unexpected`。搬入的 clone 若帶 `pushurl`、`url.*`、`push.*`、`filter.*`、`include*` 等會改目的地或改位元的本機設定，這份 clone 會整份改名成 `repo.retired-*` 保存，改用全新 clone，不會用它推送。
-  - **推之前先核 blob**：每次推（含重試）之前，先核候選 commit 裡本輪每個檔的 Git blob 雜湊，要等於封存包；不符回 `candidate_blob_mismatch`／`candidate_tree_mismatch`，不推。`.git/info/attributes` 固定為 `-text -filter -ident -eol`，遠端的 `.gitattributes` 改不了位元。
+  - **目的地鎖死**：fetch、push、ls-remote 一律用設定裡固定的網址，不經 `origin` 的 `pushurl`／`insteadOf`。refspec 只有 `<commit>:refs/heads/data/imap-daily`，加 `--no-follow-tags`、不 force、不推 tag；`--porcelain` 回報若出現其他 ref，就回 `push_ref_unexpected`。clone 要先通過可信檢查才會被使用：Git 實際載入的所有設定（不分檔案和 scope，含 `config.worktree`、include）只能是 M4b 列出的白名單鍵值，而且不能有 `refs/replace`、grafts、alternates、shallow 或額外 worktree。沒過的 clone 一個 Git 指令都不跑，直接整份改名成 `repo.retired-*` 保存（輸出 `clone retired: repo_untrusted:<原因>`），改用全新 clone。每次推之前也會再檢查一次，沒過就回 `repo_untrusted_before_push`，不推。
+  - **推之前先核原始物件**：所有 Git 指令都帶 `GIT_NO_REPLACE_OBJECTS=1`，再加上前面的可信檢查（無 replace、graft、shallow），讀到的就是傳輸實際會送出的原始 commit 與 blob。每次推（含重試）之前，先核候選 commit 裡本輪每個檔的 Git blob 雜湊，要等於封存包；不符回 `candidate_blob_mismatch`／`candidate_tree_mismatch`，不推。`.git/info/attributes` 固定為 `-text -filter -ident -eol`，遠端的 `.gitattributes` 改不了位元。
   - 推完再讀回遠端驗證：commit 要等於本輪 HEAD，blob 再核一次；沒有變更也照驗。收據寫在 `state/receipts/<ID>.json`。
-- **改寫前先保全**：在任何 reset、clean、rebase 之前，把當時的 HEAD 釘到 `refs/jcv-preserve/<runId>-0`（重試時再釘 `-1`、`-2`），這些 ref 不推。若 clone 有未提交內容（含 untracked、ignored、半場 rebase、殘留鎖），先整份複製到 `state/preserved/<runId>-repo` 並逐檔核對。任何一步失敗就回 `preserve_failed` 停下，不往下改。保全的 ref 和路徑會記在收據的 `preserved`。
+- **改寫前先保全**：在任何 reset、clean、rebase 之前，把當時的 HEAD 釘到 `refs/jcv-preserve/<runId>-0`（重試時再釘 `-1`、`-2`），這些 ref 不推。工作樹和 index 是否等於 HEAD，由程式自己逐檔算 blob 判斷，不靠 `git status`，所以 `assume-unchanged`／`skip-worktree` 藏住的修改也會被發現。只要有任何差異（含 untracked、ignored、空目錄、index 不同、半場 rebase、殘留鎖），就先整份複製到 `state/preserved/<runId>-repo` 並逐檔核對。任何一步失敗就回 `preserve_failed` 停下，不往下改。保全的 ref 和路徑會記在收據的 `preserved`。
 - 斷網時 commit 留在 `state/repo`，下一輪一起推；接不上遠端時，整份 clone 改名成 `repo.retired-*` 保存。
-- **逾時處理**：collect、push 各自是獨立的 process group。結束或逾時後，run 會停掉整組（含 git、ssh 孫程序：先 TERM，再 KILL），確認整組都結束了才放鎖。確認不了就寫 `run.lock.unsafe` 並回 `writer_still_running:<階段>`；之後每一輪都先檢查那組是否已結束，還沒結束就回 `previous_writer_unconfirmed`，不收集也不推。
+- **逾時處理**：collect、push 各自是獨立的 process group。啟動前先寫標記 `run.lock.active`；子程序啟動後要先等 run 把 pgid 寫進標記、送出 go 才開始動作；標記寫不進去就不送 go，停掉整組後回 `writer_marker_failed`。結束或逾時後，run 會停掉整組（含 git、ssh 孫程序：先 TERM，再 KILL），**確認整組都結束了才刪標記、放鎖**。確認不了時，run 會持續持鎖、每 5 秒再送一次 KILL，直到確認結束為止（log 會出現 `writer_still_running`，結束後出現 `writer_stopped`）；這段期間其他輪次會回 `overlap_refused`。若 run 本身中途被殺，標記會留著；下一輪若發現標記中的 pgid 不明或那組還活著，就回 `previous_writer_unconfirmed`，不收集也不推。
 - `audit`：唯讀，核對帳本 hash、既有匯出 manifest／receipt 和已匯出集合，不寫游標。
 - **單檔上限**：macOS 一律 64 MiB（低於 GitHub 100 MiB 的硬上限），批次 128 MiB、項目數 40000 與 Linux 相同。11/28 那一檔 44,205,650 bytes 會完整保留。超過上限整輪失敗，不跳過、不截斷。Linux 版仍是 16 MiB。還原時從 `data/imap-daily` 的 `ledger/batch-…/` 取原檔，交給 P4 `ledger-export-intake.mjs`（沒有單檔上限）；不要用有 16 MiB 上限的 `read-exports.py`／`pull-exports.py`。
 - **每日 reader 尚未移植**：設定的 `dailyGate` 必須是 `null`，這版只備份帳本批次，以及 state 裡 Linux 留下的未推 commit。**這套排程跑成功，不代表上游資料已經恢復更新。**
@@ -146,7 +146,15 @@ R=$(G ls-remote origin refs/heads/data/imap-daily | cut -f1); G cat-file -e "$R^
 
 - `REMOTE_IS_ANCESTOR`：最單純的情況。
 - `REMOTE_HAS_NEW_COMMITS`／`REMOTE_DIVERGED`：遠端有本機沒有的 commit。M5 會先把目前的 HEAD 釘成 `refs/jcv-preserve/<runId>-0`，再 fetch，把未推的 commit rebase 接上去；接不上就把 clone 改名保存、不推。**任何情況都不要 force push、不要 `reset`。**
-- `G status --porcelain` 有輸出，代表有未提交內容。M5 會先整份複製到 `$STATE/preserved/<runId>-repo` 再清理。記下這裡的輸出，M5 後要拿來核對。
+- `G status --porcelain` 有輸出，代表有未提交內容。不管 `git status` 有沒有顯示，M5 都會自己逐檔比對；只要有差異，就先整份複製到 `$STATE/preserved/<runId>-repo` 再清理。記下這裡的輸出，M5 後要拿來核對。
+
+**可信設定預檢（必做）**：搬來的 clone 只要沒通過可信檢查，M5 就會整份改名保存並改用全新 clone，那麼 Linux 留下的未推 commit 就不會自動推出去。所以先看清楚：
+
+```sh
+G config --list --show-scope; ls "$STATE/repo/.git"; G for-each-ref refs/replace
+```
+
+設定只能是 `local` scope，鍵也只能是以下幾個：`core.repositoryformatversion=0`、`core.filemode`、`core.bare=false`、`core.logallrefupdates=true`、`core.ignorecase`、`core.precomposeunicode`、`remote.origin.url=git@github.com:qw2811569/jcv-courses.git`、`remote.origin.fetch=+refs/heads/data/imap-daily:refs/remotes/origin/data/imap-daily`、`remote.origin.tagopt=--no-tags`（可以沒有）、`branch.data/imap-daily.remote=origin`、`branch.data/imap-daily.merge=refs/heads/data/imap-daily`。另外 `.git` 底下不能有 `config.worktree`、`commondir`、`shallow`、`worktrees`、`info/grafts`、`objects/info/alternates`，`refs/replace` 必須是空的。只要有任何一項不符，而 4b 的未推數又大於 0，就停下回報，不要跑 M5。
 - `ls-remote` 連不上：金鑰或網路有問題，先停下回報。
 
 ## M5 手動跑兩場（推送；17:05／23:20 前後 10 分鐘內不要跑）
@@ -184,11 +192,14 @@ ls "$STATE/preserved" 2>/dev/null
 |---|---|
 | `mount_missing`、`mount_identity_mismatch` | 加密卷沒掛上，或掛錯卷。掛好再跑；這種情況沒收集也沒推送 |
 | `overlap_refused`（結束碼 75） | 已經有另一場在跑。等它跑完再試 |
-| `writer_still_running:<階段>`、`previous_writer_unconfirmed` | 上一場逾時後，有寫入程序沒能確認停下。跑 `cat "$LOCK.unsafe"` 取 `pgid`，再跑 `ps -o pid,command -g <pgid>` 看還有誰。等它們結束（程式下一場會自動確認並清掉標記）；不要手動刪標記，也不要刪 `.git/*.lock`。一直不結束就回報 |
+| `previous_writer_unconfirmed` | 上一場的 run 被中途殺掉，沒能確認寫入程序已停。跑 `cat "$LOCK.active"` 取 `pgid`：若是數字，再跑 `ps -o pid,command -g <pgid>` 看還有哪些程序，等它們結束（程式下一場會自動確認並清掉標記）；若 `pgid` 是 `null`，或程序一直不結束，就回報。不要手動刪標記，也不要刪 `.git/*.lock` |
 | `run_lock_not_held`、`run_gate_missing`、`run_gate_mismatch` | 有人單獨執行了 `collect`／`push`，或拿舊包、別輪的包來推。這種情況沒推送；只用 `RUN run` |
 | `push_failed:preserve_failed:<原因>` | 改寫前沒能保全未推提交或未提交內容（例如空間不足），所以停下沒動 clone。補空間後再跑；仍失敗就回報 |
 | `push_failed:candidate_blob_mismatch`、`push_failed:candidate_tree_mismatch` | 推之前發現候選 commit 的位元跟封存包不同，所以沒推。本機 commit 留在 `state/repo`，貼回報，不要重跑硬推 |
 | `push_failed:push_ref_unexpected` | push 回報動到固定分支以外的 ref。貼回報 |
+| `push_failed:repo_untrusted_before_push:<原因>` | 推之前發現 clone 不再通過可信檢查，所以沒推。貼回報 |
+| `push_failed:writer_marker_failed` | 寫不進寫入者標記（例如空間不足），子程序沒有開始動作。補空間後再跑 |
+| log 出現 `writer_still_running` 但還沒有 `writer_stopped` | run 正持鎖等寫入程序結束，不是失敗。不要殺 run，也不要刪鎖；超過 10 分鐘仍沒有 `writer_stopped` 就回報 |
 | `root_refused`、`program_or_config_not_private`、`spool_owner_or_mode`、`state_owner_or_mode` | 用錯帳號，或檔案權限不對。回 M3 |
 | `timezone_not_taipei` | 回 M1 |
 | `collect_failed:<原因>:<批次>` | 收集失敗，本輪沒有推送。`batch_size_limit` 表示有檔案超過 64 MiB，或整批超過 128 MiB；其他原因也一樣貼回報，不要刪除或修改批次 |
