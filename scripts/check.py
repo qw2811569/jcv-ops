@@ -66,6 +66,7 @@ def main():
     run([sys.executable, '-B', str(ROOT / 'imap-ledger/test_pull_exports.py')])
     run([sys.executable, '-B', str(ROOT / 'imap-backup/test_backup.py')])
     run([sys.executable, '-B', str(ROOT / 'imap-backup/test_control.py')])
+    run([sys.executable, '-B', str(ROOT / 'imap-backup/test_macos.py')])
     run([sys.executable, '-B', str(ROOT / 'shared-context/shared-context.test.py')])
     run([sys.executable, '-B', str(ROOT / 'retention/test_retention.py')])
     # 這些既有案例只用隔離 fixture；不跑需要現役 profile 的歷史驗收案例。
