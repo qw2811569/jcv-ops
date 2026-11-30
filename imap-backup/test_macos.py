@@ -14,6 +14,7 @@ from pathlib import Path
 import platform
 import plistlib
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -581,6 +582,25 @@ class M2Preserve(Case):
         self.assertIn('worktree_differs', out)
         self.assertEqual((kept / 'README.md').read_text(), 'hidden local edit\n')
 
+    def test_owner_exec_bit_change_is_preserved(self):
+        self.batch()
+        self.assertEqual(self.run_once()[0], 0)
+        repo = self.state / 'repo'
+        tool = repo / 'tool.sh'
+        tool.write_text('#!/bin/sh\n')
+        tool.chmod(0o755)
+        git('add', 'tool.sh', cwd=repo)
+        git('commit', '-q', '-m', 'exec file', cwd=repo)
+        git('push', '-q', 'origin', 'HEAD:data/imap-daily', cwd=repo)
+        git('fetch', '-q', 'origin', cwd=repo)
+        tool.chmod(0o655)                                # 只拿掉擁有者 x，群組／其他人仍有 x
+        self.assertIn('tool.sh', git('status', '--porcelain', cwd=repo).stdout)   # Git 認為 mode 已變
+        code, last, out = self.run_once()
+        self.assertEqual(code, 0, out)
+        self.assertIn('worktree_differs', out)
+        kept = self.state / 'preserved' / (last['runId'] + '-repo') / 'tool.sh'
+        self.assertEqual(stat.S_IMODE(kept.lstat().st_mode), 0o655)
+
     def test_clean_clone_is_not_copied(self):
         self.batch()
         self.assertEqual(self.run_once()[0], 0)
@@ -858,6 +878,77 @@ class M5Timeout(Case):
         with self.assertRaises(OSError):                 # 連「即將啟動」標記都寫不進去：根本不啟動
             self.spawn(['/bin/sh', '-c', f'echo started > {flag}'])
         self.assertFalse(flag.exists())
+
+    def marker_write_fails_once(self):
+        real = self.app.write_replace
+        calls = {'n': 0}
+
+        def failing(path, raw):
+            if path.name == 'run.lock.active':
+                calls['n'] += 1
+                if calls['n'] == 2:                      # 啟動後寫 pgid 那一次失敗
+                    raise OSError(28, 'No space left on device')
+            return real(path, raw)
+        self.app.write_replace = failing
+        self.addCleanup(setattr, self.app, 'write_replace', real)
+        return real
+
+    def test_pgid_write_failure_clears_own_marker_and_next_run_recovers(self):
+        self.batch()
+        real = self.marker_write_fails_once()
+        code, last, out = self.run_once()
+        self.assertEqual(last['reasonCode'], 'writer_marker_failed', out)
+        self.assertIn('"markerCleared": true', out)
+        self.assertIn('"groupStopped": true', out)
+        self.assertFalse((self.root / 'lock/run.lock.active').exists())
+        self.assertEqual((self.sealed(), self.log()), ([], ['seed']))   # 子程序沒開始，沒收集、沒推
+        self.app.write_replace = real                   # 「補足空間」
+        code, last, out = self.run_once()
+        self.assertEqual((code, last['status']), (0, 'RUN_OK'), out)
+
+    def test_pgid_write_failure_keeps_blocking_when_marker_cannot_be_removed(self):
+        from unittest import mock
+        self.batch()
+        real = self.marker_write_fails_once()
+        marker = self.root / 'lock/run.lock.active'
+        real_unlink = Path.unlink
+
+        def no_unlink(path, *args, **kwargs):
+            if path == marker:
+                raise PermissionError(1, 'Operation not permitted')
+            return real_unlink(path, *args, **kwargs)
+        with mock.patch.object(Path, 'unlink', no_unlink):
+            code, last, out = self.run_once()
+        self.assertEqual(last['reasonCode'], 'writer_marker_failed')
+        self.assertIn('"markerCleared": false', out)
+        self.assertEqual(json.loads(marker.read_text())['pgid'], None)
+        self.app.write_replace = real
+        for _ in range(2):                               # 刪不掉就一直擋，不自動放行
+            self.assertEqual(self.run_once()[1]['reasonCode'], 'previous_writer_unconfirmed')
+        self.assertEqual((self.sealed(), self.log()), ([], ['seed']))
+
+    def test_marker_with_other_content_is_never_removed(self):
+        marker = self.root / 'm.json'
+        marker.write_text(json.dumps({'phase': 'push', 'runId': 'other', 'nonce': 'n2', 'pgid': None}))
+        mine = {'phase': 'push', 'runId': 'mine', 'nonce': 'n1', 'pgid': None}
+        self.assertFalse(self.app.remove_own_marker(marker, [mine]))
+        self.assertTrue(marker.exists())
+        marker.write_text(json.dumps(mine))
+        self.assertTrue(self.app.remove_own_marker(marker, [mine]))
+        self.assertFalse(marker.exists())
+
+    def test_legacy_unsafe_marker_always_blocks(self):
+        self.batch()
+        (self.root / 'lock').mkdir(mode=0o700, exist_ok=True)
+        legacy = self.root / 'lock/run.lock.unsafe'
+        for content in [json.dumps({'pgid': 999999, 'phase': 'push', 'runId': 'old'}), 'garbage']:
+            legacy.write_text(content)                   # 即使 pgid 已不存在或內容讀不懂，也不自動清
+            for _ in range(2):
+                self.assertEqual(self.run_once()[1]['reasonCode'], 'previous_writer_unconfirmed:legacy_unsafe_marker')
+            self.assertTrue(legacy.exists())
+        self.assertEqual((self.sealed(), self.log()), ([], ['seed']))
+        legacy.rename(self.root / 'lock/run.lock.unsafe.cleared-by-ha')   # 照卡上的復原程序人工處理後
+        self.assertEqual(self.run_once()[1]['status'], 'RUN_OK')
 
     def test_marker_from_killed_run_blocks_until_group_gone(self):
         self.batch()

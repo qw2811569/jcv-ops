@@ -23,7 +23,10 @@
   - 推完再讀回遠端驗證：commit 要等於本輪 HEAD，blob 再核一次；沒有變更也照驗。收據寫在 `state/receipts/<ID>.json`。
 - **改寫前先保全**：在任何 reset、clean、rebase 之前，把當時的 HEAD 釘到 `refs/jcv-preserve/<runId>-0`（重試時再釘 `-1`、`-2`），這些 ref 不推。工作樹和 index 是否等於 HEAD，由程式自己逐檔算 blob 判斷，不靠 `git status`，所以 `assume-unchanged`／`skip-worktree` 藏住的修改也會被發現。只要有任何差異（含 untracked、ignored、空目錄、index 不同、半場 rebase、殘留鎖），就先整份複製到 `state/preserved/<runId>-repo` 並逐檔核對。任何一步失敗就回 `preserve_failed` 停下，不往下改。保全的 ref 和路徑會記在收據的 `preserved`。
 - 斷網時 commit 留在 `state/repo`，下一輪一起推；接不上遠端時，整份 clone 改名成 `repo.retired-*` 保存。
-- **逾時處理**：collect、push 各自是獨立的 process group。啟動前先寫標記 `run.lock.active`；子程序啟動後要先等 run 把 pgid 寫進標記、送出 go 才開始動作；標記寫不進去就不送 go，停掉整組後回 `writer_marker_failed`。結束或逾時後，run 會停掉整組（含 git、ssh 孫程序：先 TERM，再 KILL），**確認整組都結束了才刪標記、放鎖**。確認不了時，run 會持續持鎖、每 5 秒再送一次 KILL，直到確認結束為止（log 會出現 `writer_still_running`，結束後出現 `writer_stopped`）；這段期間其他輪次會回 `overlap_refused`。若 run 本身中途被殺，標記會留著；下一輪若發現標記中的 pgid 不明或那組還活著，就回 `previous_writer_unconfirmed`，不收集也不推。
+- **逾時處理**：collect、push 各自是獨立的 process group。啟動前先寫標記 `run.lock.active`，標記裡帶本輪的 nonce；子程序啟動後要先等 run 把 pgid 寫進標記、送出 go 才開始動作。結束或逾時後，run 會停掉整組（含 git、ssh 孫程序：先 TERM，再 KILL），**確認整組都結束了才刪標記、放鎖**。確認不了時，run 會持續持鎖、每 5 秒再送一次 KILL，直到確認結束為止（log 會出現 `writer_still_running`，結束後出現 `writer_stopped`）；這段期間其他輪次會回 `overlap_refused`。
+  - **寫 pgid 失敗**：不送 go，先確認整組停了。只有在標記內容確實是本輪、本 nonce 那一份時才刪掉（log 出現 `"markerCleared": true`），補好空間後下一輪就能正常跑；刪不掉或內容不符就留著（`"markerCleared": false`），之後每一輪都回 `previous_writer_unconfirmed`，要照下方「安全停點與復原」處理。
+  - **run 自己中途被殺**：標記會留著。下一輪若標記中的 pgid 是數字且那組已結束，就自動清掉標記繼續跑；pgid 不明（`null`）或那組還活著，就回 `previous_writer_unconfirmed`，不收集也不推。
+  - **舊版標記 `run.lock.unsafe`**（`ebc378a` 版留下的）：無法判斷是哪個寫入者，**永遠不會自動清除**；只要它存在，每一輪都回 `previous_writer_unconfirmed:legacy_unsafe_marker`。
 - `audit`：唯讀，核對帳本 hash、既有匯出 manifest／receipt 和已匯出集合，不寫游標。
 - **單檔上限**：macOS 一律 64 MiB（低於 GitHub 100 MiB 的硬上限），批次 128 MiB、項目數 40000 與 Linux 相同。11/28 那一檔 44,205,650 bytes 會完整保留。超過上限整輪失敗，不跳過、不截斷。Linux 版仍是 16 MiB。還原時從 `data/imap-daily` 的 `ledger/batch-…/` 取原檔，交給 P4 `ledger-export-intake.mjs`（沒有單檔上限）；不要用有 16 MiB 上限的 `read-exports.py`／`pull-exports.py`。
 - **每日 reader 尚未移植**：設定的 `dailyGate` 必須是 `null`，這版只備份帳本批次，以及 state 裡 Linux 留下的未推 commit。**這套排程跑成功，不代表上游資料已經恢復更新。**
@@ -192,13 +195,14 @@ ls "$STATE/preserved" 2>/dev/null
 |---|---|
 | `mount_missing`、`mount_identity_mismatch` | 加密卷沒掛上，或掛錯卷。掛好再跑；這種情況沒收集也沒推送 |
 | `overlap_refused`（結束碼 75） | 已經有另一場在跑。等它跑完再試 |
-| `previous_writer_unconfirmed` | 上一場的 run 被中途殺掉，沒能確認寫入程序已停。跑 `cat "$LOCK.active"` 取 `pgid`：若是數字，再跑 `ps -o pid,command -g <pgid>` 看還有哪些程序，等它們結束（程式下一場會自動確認並清掉標記）；若 `pgid` 是 `null`，或程序一直不結束，就回報。不要手動刪標記，也不要刪 `.git/*.lock` |
+| `previous_writer_unconfirmed` | 上一場的寫入程序沒能確認停止。跑 `cat "$LOCK.active"` 取 `pgid`：若是數字，再跑 `ps -o pid,command -g <pgid>` 看還有哪些程序，等它們結束（程式下一場會自動確認並清掉標記）。若 `pgid` 是 `null`、檔案讀不懂，或程序一直不結束，照「安全停點與復原」處理。不要直接刪標記，也不要刪 `.git/*.lock` |
+| `previous_writer_unconfirmed:legacy_unsafe_marker` | 有舊版留下的 `run.lock.unsafe`，程式不會自動清除。照「安全停點與復原」處理 |
 | `run_lock_not_held`、`run_gate_missing`、`run_gate_mismatch` | 有人單獨執行了 `collect`／`push`，或拿舊包、別輪的包來推。這種情況沒推送；只用 `RUN run` |
 | `push_failed:preserve_failed:<原因>` | 改寫前沒能保全未推提交或未提交內容（例如空間不足），所以停下沒動 clone。補空間後再跑；仍失敗就回報 |
 | `push_failed:candidate_blob_mismatch`、`push_failed:candidate_tree_mismatch` | 推之前發現候選 commit 的位元跟封存包不同，所以沒推。本機 commit 留在 `state/repo`，貼回報，不要重跑硬推 |
 | `push_failed:push_ref_unexpected` | push 回報動到固定分支以外的 ref。貼回報 |
 | `push_failed:repo_untrusted_before_push:<原因>` | 推之前發現 clone 不再通過可信檢查，所以沒推。貼回報 |
-| `push_failed:writer_marker_failed` | 寫不進寫入者標記（例如空間不足），子程序沒有開始動作。補空間後再跑 |
+| `writer_marker_failed` | 寫不進寫入者標記的 pgid（例如空間不足），子程序沒有開始動作，整組已確認停止。log 若是 `"markerCleared": true`，補空間後等下一場即可；若是 `false`，下一場會回 `previous_writer_unconfirmed`，照「安全停點與復原」處理 |
 | log 出現 `writer_still_running` 但還沒有 `writer_stopped` | run 正持鎖等寫入程序結束，不是失敗。不要殺 run，也不要刪鎖；超過 10 分鐘仍沒有 `writer_stopped` 就回報 |
 | `root_refused`、`program_or_config_not_private`、`spool_owner_or_mode`、`state_owner_or_mode` | 用錯帳號，或檔案權限不對。回 M3 |
 | `timezone_not_taipei` | 回 M1 |
@@ -241,6 +245,37 @@ tail -n 40 "$LOGDIR/run.log"; ls -t "$STATE/receipts" | head -3; G ls-remote ori
 預期：最新一段的 `runId` 開頭是當天的 `T1705`／`T2320`（台北時間），最後一行是 `RUN_OK`；同一個 `runId` 的收據存在，而且收據 `head` 等於 `ls-remote` 的 SHA。
 
 如果排程前後 10 分鐘內有人手動跑過，或那段時間帳號沒登入、卷沒掛上，都不算驗收，等下一場再驗。連續兩場排程都失敗，就照 M5 的表處理並回報；需要停用時跑 M8。
+
+## 安全停點與復原（`previous_writer_unconfirmed` 一直不消時）
+
+程式只會自動清掉「pgid 是數字且那組已確認結束」的 `.active` 標記。其他情況都要人工確認，步驟如下：
+
+1. **先到安全停點**：停掉排程，確保不會有新的一場開始，也確定目前沒有 run 在持鎖。
+
+   ```sh
+   launchctl bootout "gui/$(id -u)/tw.jcv.imap-backup" 2>/dev/null
+   /usr/bin/python3 -c 'import fcntl,os,sys; fd=os.open(sys.argv[1], os.O_RDONLY); fcntl.flock(fd, fcntl.LOCK_EX|fcntl.LOCK_NB); print("LOCK_FREE")' "$LOCK"
+   ```
+
+   要印出 `LOCK_FREE`。如果出現 `BlockingIOError`，代表還有 run 持鎖在等（log 會有 `writer_still_running`），等它結束，不要殺 run。
+
+2. **確認沒有寫入程序**：下面三個指令都必須沒有輸出（標記裡有 pgid 時，第三個指令把 `<pgid>` 換成實際數字）。
+
+   ```sh
+   pgrep -fl 'macos-backup.py'; pgrep -fl "git.*$STATE"
+   ps -o pid,command -g <pgid> | tail -n +2
+   ```
+
+   有任何輸出就等它們結束；一直不結束就回報，不要強殺。
+
+3. **標記改名留存**：不要刪除，改名保存，日後可以查證。
+
+   ```sh
+   for m in "$LOCK.unsafe" "$LOCK.active"; do test -e "$m" && mv "$m" "$m.cleared-$(date +%Y%m%dT%H%M%S)"; done; ls "$(dirname "$LOCK")"
+   ```
+
+4. **恢復**：先手動跑一場 `RUN run`（17:05／23:20 前後 10 分鐘以外），確認 `RUN_OK`。只有 M6 已經載入過排程的情況，才用 `launchctl bootstrap "gui/$(id -u)" "$AGENT"` 重新載入。把步驟 1–3 的輸出回報到 prod-requests。
+
 
 ## M8 回退
 

@@ -414,21 +414,47 @@ def active_path(config):
     return config['lock'].with_name(config['lock'].name + '.active')
 
 
+def legacy_unsafe_path(config):
+    """3246ca4 之前版本（ebc378a）確認不了寫入者停止時留下的標記。不知道寫入者是誰，永不自動清除。"""
+    return config['lock'].with_name(config['lock'].name + '.unsafe')
+
+
+def remove_own_marker(marker, expected):
+    """只在標記內容確實是本輪剛寫的那份（含本輪 nonce）時才刪；讀不到、內容不同或刪不掉就留著繼續擋。"""
+    try:
+        current = json.loads(read_small(marker, 4096))
+    except (OSError, ValueError, RuntimeError):
+        return False
+    if current not in expected:
+        return False
+    try:
+        marker.unlink()
+    except OSError:
+        return False
+    return True
+
+
 def spawn(argv, env, timeout, marker, info):
     """回傳 (結束碼, stdout, stderr, 逾時, pgid)；返回時整個 process group 一定已經結束。
 
     順序：先寫「即將啟動」標記 → 啟動（子程序在讀到 go 之前不做任何事）→ 把 pgid 寫進標記
     → 送 go。任何一次標記寫不進去都不送 go，停掉整組再失敗。整組確認結束後才刪標記；
     run 若在中途被殺，標記留著，下一輪先確認那組已結束才開始。"""
-    write_replace(marker, (json.dumps({**info, 'pgid': None}) + '\n').encode())
+    info = {**info, 'nonce': uuid.uuid4().hex}
+    pending = {**info, 'pgid': None}
+    write_replace(marker, (json.dumps(pending) + '\n').encode())
     proc = subprocess.Popen(argv, env=env, cwd='/', stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, start_new_session=True)
     try:
         write_replace(marker, (json.dumps({**info, 'pgid': proc.pid}) + '\n').encode())
     except OSError:
+        # 子程序還在等 go、沒做任何事。先確認整組停了（停不了就持鎖一直等），
+        # 再只刪「本輪、本 nonce」那份標記；刪不掉或內容不符就留著，下一輪繼續擋。
         ensure_stopped(proc, info.get('phase', 'child'))
         for pipe in (proc.stdin, proc.stdout, proc.stderr):
             pipe.close()
+        cleared = remove_own_marker(marker, [pending, {**info, 'pgid': proc.pid}])
+        emit({'phase': 'writer_marker_failed', 'pgid': proc.pid, 'groupStopped': True, 'markerCleared': cleared})
         raise RuntimeError('writer_marker_failed')
     timed = False
     try:
@@ -500,7 +526,9 @@ def child(kind, config, config_path, run_id):
 
 
 def check_previous(config):
-    """上一輪留下的寫入者標記：pgid 不明或那組還活著就不開始；確認已結束才清掉。"""
+    """上一輪留下的寫入者標記：舊版 .unsafe 一律擋（不自動清）；.active 的 pgid 不明或那組還活著就不開始，
+    確認已結束才清掉。"""
+    require(not os.path.lexists(legacy_unsafe_path(config)), 'previous_writer_unconfirmed:legacy_unsafe_marker')
     path = active_path(config)
     if not path.exists():
         return
@@ -829,7 +857,8 @@ def worktree_differs(pusher, repo):
             digest.update(b'blob %d\0' % len(target) + target)
             found[relative] = ('120000', digest.hexdigest())
         elif stat.S_ISREG(info.st_mode):
-            found[relative] = ('100755' if info.st_mode & 0o111 else '100644', git_blob(path, info.st_size, form))
+            # 跟 Git 一樣只看擁有者執行位元（S_IXUSR）。
+            found[relative] = ('100755' if info.st_mode & stat.S_IXUSR else '100644', git_blob(path, info.st_size, form))
         else:
             return 'unexpected_file_type'
     return None if found == head else 'worktree_differs'
