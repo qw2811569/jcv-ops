@@ -1,0 +1,1112 @@
+#!/usr/bin/env python3
+"""OPS-51：IMAP 每日備份的 macOS 版（mac-mini）。Linux 現役版 imap-backup.py 不改、不經過本檔。
+
+由一般帳號 chenkuichen 的 LaunchAgent 執行，不用 root、不用系統帳號。一場 = run → collect → push，
+同一把鎖從頭鎖到尾；三段都是同一個 UID。
+- run：拒絕 root；核程式與設定只有本人可寫、時區、取鎖、核掛載卷 UUID、發本輪 ID，再依序啟動兩段。
+- collect：sandbox-exec 禁網、只能寫 spool；全部驗過才把 .partial-<ID> 原子 no-clobber 封成 run-<ID>。
+  任何一批失敗＝本輪收集失敗，不封、不推（跟 Linux「部分成功也推」不同）。
+- push：原子領取本輪 ID 一次，只讀本輪封存包並重驗，只推固定的 data/imap-daily（不 force），
+  最後用遠端讀回的 commit 與每檔 blob 雜湊驗收，無變更也驗。
+- audit：唯讀，核帳本 hash、既有匯出 manifest／receipt 與已匯出集合；不寫游標、不匯出。
+
+審查修正（OPS-51 R1 五項 major）：只推固定網址的唯一分支、不推 tag；每次推前核候選 commit 的 blob；
+任何改寫前先保全未推提交與未提交內容（不行就停）；collect／push 只准由持鎖的當輪 run 觸發；
+逾時停掉整個 process group，確認停了才放鎖，確認不了就標記並擋後續。
+R2：clone 先過白名單可信檢查（全 scope 設定、無 replace／graft／shallow）才用，且 GIT_NO_REPLACE_OBJECTS；
+工作樹差異由本程式逐檔算 blob 判斷（不靠 git status）；確認不了寫入者停止就持鎖等，標記先寫才送 go。
+
+隔離界線：sandbox 只是同一 UID 底下的行程分段（防誤用、防意外連網），不是帳號級權限隔離；
+同 UID 的任何行程仍能讀金鑰與來源。
+
+單檔上限（OPS-51 裁決）：macOS 一律 64 MiB（低於 GitHub 100 MiB 硬上限），11/28 的 44,205,650 bytes
+事件完整保留；批次總量 128 MiB、項目數 40000 與 Linux 相同。超界整輪失敗，不跳過、不截斷。
+Linux imap-backup.py 仍是 16 MiB，不變。
+"""
+from datetime import date, datetime
+import ctypes
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import platform
+import plistlib
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import time
+import uuid
+
+BRANCH = 'data/imap-daily'
+REMOTES = {'git@github.com:qw2811569/jcv-courses.git'}
+FILES = ['status', 'latest', 'packet', 'release']
+RELEASE = re.compile(r'202[0-9]{5}-[0-9]{4}-[a-f0-9]{8}')
+BATCH = re.compile(r'batch-\d{8}T\d{6}\+0800-[a-f0-9]{8}')
+EVENT = re.compile(r'(?:[a-z][a-z0-9-]*/){1,3}[a-f0-9]{64}\.json')
+RUN = re.compile(r'\d{8}T\d{6}\+0800-[a-f0-9]{8}')
+NAME = re.compile(r'[A-Za-z0-9_.+-]{1,200}')
+# MAX_FILE 是 macOS 單檔上限（Linux 是 16 MiB）；批次與項目數上限同 Linux。
+MAX_FILE, MAX_BATCH, MAX_ENTRIES = 64 * 1024 * 1024, 128 * 1024 * 1024, 40000
+LINUX_MAX_FILE = 16 * 1024 * 1024
+CHUNK = 1024 * 1024
+KEEP_SEALED = 2
+PYTHON = '/usr/bin/python3'
+GIT, SSH, SANDBOX, DISKUTIL = '/usr/bin/git', '/usr/bin/ssh', '/usr/bin/sandbox-exec', '/usr/sbin/diskutil'
+SCHEMA, COLLECT_SCHEMA, RECEIPT_SCHEMA = ('jcv.imap-backup-macos/v1', 'jcv.imap-backup-macos-collect/v1',
+                                          'jcv.imap-backup-macos-receipt/v1')
+CONFIG_KEYS = {'schema', 'exports', 'data', 'ledger', 'mounts', 'spool', 'state', 'lock', 'key', 'knownHosts',
+               'remote', 'dailyGate'}
+TIMEOUT = {'collect': 20 * 60, 'push': 20 * 60}
+# 測試注入點；正式一律 True。
+REQUIRE_DARWIN = True
+
+
+def require(value, code):
+    if not value:
+        raise RuntimeError(code)
+
+
+def sha(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def reason(error):
+    text = str(error)
+    return text if isinstance(error, RuntimeError) and re.fullmatch(r'[A-Za-z0-9_:.+/-]{1,200}', text) else type(error).__name__
+
+
+def emit(value):
+    print(json.dumps(value, ensure_ascii=False, sort_keys=True), flush=True)
+
+
+def unique(pairs):
+    result = {}
+    for key, value in pairs:
+        require(key not in result, 'duplicate_json_key')
+        result[key] = value
+    return result
+
+
+def darwin():
+    return platform.system() == 'Darwin'
+
+
+def rename_new(source, target):
+    """同檔案系統原子改名，目標已存在就失敗（macOS renamex_np RENAME_EXCL；Linux renameat2 NOREPLACE）。"""
+    libc = ctypes.CDLL(None, use_errno=True)
+    if darwin():
+        result = libc.renamex_np(os.fsencode(str(source)), os.fsencode(str(target)), 0x00000004)
+    else:
+        result = libc.renameat2(-100, os.fsencode(str(source)), -100, os.fsencode(str(target)), 1)
+    if result != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), str(target))
+
+
+def read_small(path, limit=MAX_FILE, dir_fd=None):
+    fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    try:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode), 'not_regular_file')
+        require(info.st_size <= limit, 'file_size_limit')
+        with os.fdopen(fd, 'rb', closefd=False) as stream:
+            raw = stream.read(limit + 1)
+        require(len(raw) == info.st_size, 'source_changed')
+        return raw
+    finally:
+        os.close(fd)
+
+
+def write_new(path, raw):
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        view = memoryview(raw)
+        while view:
+            view = view[os.write(fd, view):]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def write_replace(path, raw):
+    temporary = path.with_name('.' + path.name + '.new')
+    temporary.unlink(missing_ok=True)
+    write_new(temporary, raw)
+    os.replace(temporary, path)
+
+
+def stream(fd, size, destination=None):
+    """邊讀邊算 sha256，可同時寫到 destination；長度必須剛好等於 fstat 的 size。"""
+    digest, count = hashlib.sha256(), 0
+    out = None if destination is None else os.open(str(destination), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        while True:
+            chunk = os.read(fd, CHUNK)
+            if not chunk:
+                break
+            count += len(chunk)
+            require(count <= size, 'source_changed')
+            digest.update(chunk)
+            if out is not None:
+                view = memoryview(chunk)
+                while view:
+                    view = view[os.write(out, view):]
+        require(count == size, 'source_changed')
+        if out is not None:
+            os.fsync(out)
+    finally:
+        if out is not None:
+            os.close(out)
+    return digest.hexdigest()
+
+
+def file_sha(path):
+    fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode), 'not_regular_file')
+        return stream(fd, info.st_size), info.st_size
+    finally:
+        os.close(fd)
+
+
+# ---- 設定 --------------------------------------------------------------------
+
+def canonical(value, code):
+    require(isinstance(value, str) and value.startswith('/') and os.path.normpath(value) == value
+            and re.fullmatch(r'[A-Za-z0-9 ._/+@-]{2,400}', value) and os.path.realpath(value) == value, code)
+    return Path(value)
+
+
+def inside(child, parent):
+    return child == parent or parent in child.parents
+
+
+def load_config(path):
+    config = json.loads(read_small(path, 64 * 1024), object_pairs_hook=unique)
+    require(isinstance(config, dict) and config.get('schema') == SCHEMA, 'config_schema')
+    require(set(config) == CONFIG_KEYS, 'config_keys')
+    for key in ['exports', 'data', 'ledger', 'spool', 'state', 'lock', 'key', 'knownHosts']:
+        config[key] = canonical(config[key], 'config_path_' + key)
+    require(config['dailyGate'] is None, 'daily_gate_not_supported_yet')
+    require(config['remote'] in REMOTES, 'remote_not_allowed')
+    require(isinstance(config['mounts'], list) and 1 <= len(config['mounts']) <= 4, 'config_mounts')
+    for mount in config['mounts']:
+        require(isinstance(mount, dict) and set(mount) == {'path', 'volumeUUID'}
+                and re.fullmatch(r'[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}', str(mount['volumeUUID'])),
+                'config_mounts')
+        mount['path'] = canonical(mount['path'], 'config_path_mount')
+    data, spool, state = config['data'], config['spool'], config['state']
+    require(inside(config['exports'], data) and inside(config['ledger'], data), 'config_sources_outside_data')
+    for one, other in [(spool, data), (state, data), (spool, state), (config['key'], data), (config['key'], spool),
+                       (config['lock'], data), (config['lock'], spool), (config['lock'], state)]:
+        require(not inside(one, other) and not inside(other, one), 'config_paths_overlap')
+    return config
+
+
+# ---- 批次：串流快照與契約驗證 ----------------------------------------------
+
+def stamp(info):
+    return [info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
+            info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+
+def walk_batch(path, owner=None, destination=None, read=True):
+    """不跟隨符號連結逐層開檔。回傳 rows{相對路徑: (sha, bytes)}、manifest/receipt 原文、目錄集合、版本章。
+
+    owner 給定時核 0700/0600 與擁有者（來源批次）；destination 給定時同時串流複製。
+    """
+    rows, raws, directories, versions, total = {}, {}, set(), {}, 0
+
+    def visit(parent, name, relative):
+        nonlocal total
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        try:
+            info = os.fstat(fd)
+            directory = stat.S_ISDIR(info.st_mode)
+            require(directory or stat.S_ISREG(info.st_mode), 'unexpected_file_type')
+            if owner is not None:
+                require(stat.S_IMODE(info.st_mode) == (0o700 if directory else 0o600), 'private_mode_required')
+                require((info.st_uid, info.st_gid) == owner, 'export_owner_mismatch')
+            versions[relative] = stamp(info)
+            require(len(versions) <= MAX_ENTRIES, 'batch_entry_limit')
+            if directory:
+                if relative:
+                    directories.add(relative)
+                    if destination is not None and read:
+                        os.mkdir(destination / relative, 0o700)
+                for child in sorted(os.listdir(fd)):
+                    require(NAME.fullmatch(child), 'unsafe_filename')
+                    visit(fd, child, relative + '/' + child if relative else child)
+                return
+            total += info.st_size
+            require(info.st_size <= MAX_FILE and total <= MAX_BATCH, 'batch_size_limit')
+            if not read:
+                return
+            if relative in ('manifest.json', 'receipt.json'):
+                with os.fdopen(fd, 'rb', closefd=False) as source:
+                    raw = source.read(MAX_FILE + 1)
+                require(len(raw) == info.st_size, 'source_changed')
+                raws[relative] = raw
+                rows[relative] = (sha(raw), len(raw))
+                if destination is not None:
+                    write_new(destination / relative, raw)
+            else:
+                target = None if destination is None else destination / relative
+                rows[relative] = (stream(fd, info.st_size, target), info.st_size)
+        finally:
+            os.close(fd)
+    if read:
+        # 先只看 fstat 把大小、數量界線走一遍，超界在讀任何內容之前就拒。
+        walk_batch(path, owner, read=False)
+        if destination is not None:
+            os.mkdir(destination, 0o700)
+    visit(None, str(path), '')
+    return rows, raws, directories, versions
+
+
+def validate(rows, raws, directories):
+    """跟 Linux imap-backup.validate 同一份契約，只是逐檔比的是串流算出的 (sha, bytes)。"""
+    require({'manifest.json', 'receipt.json'} <= rows.keys() and raws.keys() == {'manifest.json', 'receipt.json'},
+            'batch_incomplete')
+    manifest = json.loads(raws['manifest.json'], object_pairs_hook=unique)
+    require(manifest.get('schema') == 'imap.ledger-export/v1', 'manifest_schema')
+    date.fromisoformat(manifest['date'])
+    require(isinstance(manifest.get('files'), list), 'manifest_files')
+    wanted, total = {'manifest.json', 'receipt.json'}, 0
+    for row in manifest['files']:
+        name, hashed, size = row.get('path'), row.get('sha256'), row.get('bytes')
+        require(isinstance(name, str) and EVENT.fullmatch(name), 'manifest_path')
+        require(re.fullmatch('[a-f0-9]{64}', hashed or '') and Path(name).stem == hashed, 'event_name_hash')
+        path = 'events/' + name
+        require(path not in wanted, 'manifest_duplicate_path')
+        wanted.add(path)
+        require(type(size) is int and rows.get(path) == (hashed, size), 'event_hash_or_bytes')
+        total += size
+    require(set(rows) == wanted, 'unexpected_files')
+    needed = {'events'} | {str(p) for name in wanted for p in PurePosixPath(name).parents if str(p) != '.'}
+    require(directories == needed, 'unexpected_directories')
+    receipt = json.loads(raws['receipt.json'], object_pairs_hook=unique)
+    require(receipt.get('manifestSha256') == sha(raws['manifest.json'])
+            and receipt.get('eventCount') == len(manifest['files'])
+            and receipt.get('bytes') == total and receipt.get('sourceStable') is True, 'producer_receipt_mismatch')
+    return manifest
+
+
+def tree_sha(rows):
+    return sha(''.join(f'{rows[p][0]}  {rows[p][1]}  {p}\n' for p in sorted(rows)).encode())
+
+
+# ---- run：root 編排 ----------------------------------------------------------
+
+def volume_info(path):
+    result = subprocess.run([DISKUTIL, 'info', '-plist', str(path)], capture_output=True, timeout=60)
+    require(result.returncode == 0, 'mount_missing')
+    return plistlib.loads(result.stdout)
+
+
+def is_mount(path):
+    return os.path.ismount(str(path))
+
+
+def check_mounts(config):
+    for mount in config['mounts']:
+        path = mount['path']
+        require(path.is_dir() and not path.is_symlink() and is_mount(path), 'mount_missing')
+        info = volume_info(path)
+        require(info.get('MountPoint') == str(path), 'mount_missing')
+        require(info.get('VolumeUUID') == mount['volumeUUID'], 'mount_identity_mismatch')
+    for key in ['exports', 'state', 'spool']:
+        require(any(inside(config[key], m['path']) for m in config['mounts']) or not config[key].is_relative_to('/Volumes'),
+                'path_not_on_checked_mount')
+
+
+def taipei():
+    return os.path.realpath('/etc/localtime').endswith('/zoneinfo/Asia/Taipei') and time.strftime('%z') == '+0800'
+
+
+def trusted(path):
+    info = os.lstat(path)
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and not info.st_mode & 0o022,
+            'program_or_config_not_private')
+
+
+def quoted(path):
+    return '"' + str(path) + '"'
+
+
+def profile(kind, config, run_id=None):
+    lines = ['(version 1)', '(allow default)', '(deny file-write*)']
+    writable = [config['spool'] if kind == 'collect' else config['state']]
+    if kind == 'collect':
+        lines.append('(deny network*)')
+        lines.append(f'(deny file-read* (subpath {quoted(config["state"])}) (literal {quoted(config["key"])}))')
+    else:
+        lines.append(f'(deny file-read* (subpath {quoted(config["data"])}) (subpath {quoted(config["spool"])}))')
+        if run_id is not None:
+            # push 只看得到本輪封存包，舊包與半成品都讀不到。
+            lines.append(f'(allow file-read* (subpath {quoted(config["spool"] / ("run-" + run_id))}))')
+        if config['remote'].startswith('/'):
+            writable.append(Path(config['remote']))   # 只有測試的本機 bare repo 會走到；正式 REMOTES 沒有路徑。
+    lines.append('(allow file-write* ' + ' '.join(f'(subpath {quoted(p)})' for p in writable)
+                 + ' (literal "/dev/null") (literal "/dev/dtracehelper"))')
+    return '\n'.join(lines)
+
+
+WAIT_STEP = 5
+
+
+def group_alive(pgid):
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def stop_group(proc, grace=10, hard=20):
+    """子程序自成一個 process group；把整組（含 git、ssh 孫程序）停掉，確認全數結束才回 True。"""
+    pgid = proc.pid
+    for signal_number, wait in [(None, 0), (15, grace), (9, hard)]:
+        proc.poll()
+        if not group_alive(pgid):
+            return True
+        if signal_number is None:
+            continue
+        try:
+            os.killpg(pgid, signal_number)
+        except ProcessLookupError:
+            return True
+        deadline = time.monotonic() + wait
+        while time.monotonic() < deadline:
+            proc.poll()
+            if not group_alive(pgid):
+                return True
+            time.sleep(0.2)
+    proc.poll()
+    return not group_alive(pgid)
+
+
+def ensure_stopped(proc, kind):
+    """確認整組停了才返回；停不了就一直持鎖等（每輪再送 KILL），絕不讓下一輪在寫入者還活著時開始。"""
+    if stop_group(proc):
+        return
+    emit({'phase': 'writer_still_running', 'stage': kind, 'pgid': proc.pid, 'lock': 'held'})
+    while True:
+        time.sleep(WAIT_STEP)
+        try:
+            os.killpg(proc.pid, 9)
+        except ProcessLookupError:
+            pass
+        proc.poll()
+        if not group_alive(proc.pid):
+            emit({'phase': 'writer_stopped', 'stage': kind, 'pgid': proc.pid})
+            return
+
+
+def active_path(config):
+    return config['lock'].with_name(config['lock'].name + '.active')
+
+
+def legacy_unsafe_path(config):
+    """3246ca4 之前版本（ebc378a）確認不了寫入者停止時留下的標記。不知道寫入者是誰，永不自動清除。"""
+    return config['lock'].with_name(config['lock'].name + '.unsafe')
+
+
+def remove_own_marker(marker, expected):
+    """只在標記內容確實是本輪剛寫的那份（含本輪 nonce）時才刪；讀不到、內容不同或刪不掉就留著繼續擋。"""
+    try:
+        current = json.loads(read_small(marker, 4096))
+    except (OSError, ValueError, RuntimeError):
+        return False
+    if current not in expected:
+        return False
+    try:
+        marker.unlink()
+    except OSError:
+        return False
+    return True
+
+
+def spawn(argv, env, timeout, marker, info):
+    """回傳 (結束碼, stdout, stderr, 逾時, pgid)；返回時整個 process group 一定已經結束。
+
+    順序：先寫「即將啟動」標記 → 啟動（子程序在讀到 go 之前不做任何事）→ 把 pgid 寫進標記
+    → 送 go。任何一次標記寫不進去都不送 go，停掉整組再失敗。整組確認結束後才刪標記；
+    run 若在中途被殺，標記留著，下一輪先確認那組已結束才開始。"""
+    info = {**info, 'nonce': uuid.uuid4().hex}
+    pending = {**info, 'pgid': None}
+    write_replace(marker, (json.dumps(pending) + '\n').encode())
+    proc = subprocess.Popen(argv, env=env, cwd='/', stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, start_new_session=True)
+    try:
+        write_replace(marker, (json.dumps({**info, 'pgid': proc.pid}) + '\n').encode())
+    except OSError:
+        # 子程序還在等 go、沒做任何事。先確認整組停了（停不了就持鎖一直等），
+        # 再只刪「本輪、本 nonce」那份標記；刪不掉或內容不符就留著，下一輪繼續擋。
+        ensure_stopped(proc, info.get('phase', 'child'))
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            pipe.close()
+        cleared = remove_own_marker(marker, [pending, {**info, 'pgid': proc.pid}])
+        emit({'phase': 'writer_marker_failed', 'pgid': proc.pid, 'groupStopped': True, 'markerCleared': cleared})
+        raise RuntimeError('writer_marker_failed')
+    timed = False
+    try:
+        out, err = proc.communicate(input=b'G', timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed, out, err = True, b'', b''
+    ensure_stopped(proc, info.get('phase', 'child'))
+    if timed:
+        try:
+            out, err = proc.communicate(timeout=5)
+        except (subprocess.TimeoutExpired, ValueError):
+            pass
+    try:
+        marker.unlink()
+    except OSError:
+        pass        # 留著也安全：下一輪會確認該組已結束再清掉
+    decode = lambda raw: (raw or b'').decode('utf-8', 'replace')
+    return (124 if timed else proc.returncode), decode(out), decode(err), timed, proc.pid
+
+
+def gate_path(config):
+    return config['lock'].with_name(config['lock'].name + '.gate')
+
+
+def require_gate(config, run_id, phase):
+    """collect／push 只准由持鎖中的 run 為本輪本階段啟動：鎖要被別人持有，閘門檔要指名本輪、本階段與父程序。"""
+    try:
+        fd = os.open(str(config['lock']), os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        raise RuntimeError('run_lock_not_held')
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            pass
+        else:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            raise RuntimeError('run_lock_not_held')
+    finally:
+        os.close(fd)
+    try:
+        gate = json.loads(read_small(gate_path(config), 4096), object_pairs_hook=unique)
+    except FileNotFoundError:
+        raise RuntimeError('run_gate_missing')
+    require(gate.get('runId') == run_id and gate.get('phase') == phase and gate.get('pid') == os.getppid(),
+            'run_gate_mismatch')
+
+
+def child(kind, config, config_path, run_id):
+    argv = [PYTHON, '-IB', str(Path(__file__).resolve()), kind, '--config', str(config_path), '--run', run_id,
+            '--await-go']
+    if darwin():
+        argv = [SANDBOX, '-p', profile(kind, config, run_id)] + argv
+    home = config['spool'] if kind == 'collect' else config['state']
+    env = {'PATH': '/usr/bin:/bin:/usr/sbin:/sbin', 'LANG': 'C.UTF-8', 'HOME': str(home), 'TMPDIR': str(home),
+           'TZ': 'Asia/Taipei'}
+    code, out, err, timed, _ = spawn(argv, env, TIMEOUT[kind], active_path(config), {'phase': kind, 'runId': run_id})
+    sys.stdout.write(out)
+    sys.stderr.write(err[-4000:])
+    if timed:
+        return 124, kind + '_timeout', out
+    last = {}
+    for line in out.splitlines():
+        try:
+            last = json.loads(line)
+        except ValueError:
+            pass
+    return code, (last.get('reasonCode') if isinstance(last, dict) else None) or 'unknown', out
+
+
+def check_previous(config):
+    """上一輪留下的寫入者標記：舊版 .unsafe 一律擋（不自動清）；.active 的 pgid 不明或那組還活著就不開始，
+    確認已結束才清掉。"""
+    require(not os.path.lexists(legacy_unsafe_path(config)), 'previous_writer_unconfirmed:legacy_unsafe_marker')
+    path = active_path(config)
+    if not path.exists():
+        return
+    try:
+        marker = json.loads(read_small(path, 4096))
+    except (OSError, ValueError, RuntimeError):
+        raise RuntimeError('previous_writer_unconfirmed')
+    pgid = marker.get('pgid') if isinstance(marker, dict) else None
+    require(type(pgid) is int and pgid > 1 and not group_alive(pgid), 'previous_writer_unconfirmed')
+    emit({'phase': 'previous_writer_stopped', 'pgid': pgid, 'runId': marker.get('runId')})
+    path.unlink()
+
+
+def run(config_path):
+    require(darwin() or not REQUIRE_DARWIN, 'macos_required')
+    require(os.geteuid() != 0, 'root_refused')
+    trusted(Path(__file__).resolve())
+    trusted(config_path)
+    config = load_config(config_path)
+    require(taipei(), 'timezone_not_taipei')
+    config['lock'].parent.mkdir(mode=0o700, exist_ok=True)
+    fd = os.open(str(config['lock']), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError('overlap_refused')
+        check_previous(config)
+        gate_path(config).unlink(missing_ok=True)
+        check_mounts(config)
+        for key in ['spool', 'state']:
+            info = os.lstat(config[key])
+            require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid()
+                    and stat.S_IMODE(info.st_mode) == 0o700, key + '_owner_or_mode')
+        run_id = time.strftime('%Y%m%dT%H%M%S%z') + '-' + uuid.uuid4().hex[:8]
+        emit({'phase': 'start', 'runId': run_id})
+        try:
+            gate = {'runId': run_id, 'pid': os.getpid()}
+            write_replace(gate_path(config), json.dumps({**gate, 'phase': 'collect'}).encode())
+            code, why, _ = child('collect', config, config_path, run_id)
+            if code != 0:
+                raise RuntimeError('collect_failed:' + why)
+            sealed = config['spool'] / ('run-' + run_id) / 'collect.json'
+            require(json.loads(read_small(sealed, 16 * 1024 * 1024)).get('runId') == run_id, 'collect_failed:not_sealed')
+            # 當輪 collect 成功並封存，才把閘門切到 push。
+            write_replace(gate_path(config), json.dumps({**gate, 'phase': 'push'}).encode())
+            code, why, out = child('push', config, config_path, run_id)
+            if code != 0:
+                raise RuntimeError('push_failed:' + why)
+            require('remote verified ' in out and f'run {run_id}' in out, 'push_not_verified')
+        finally:
+            gate_path(config).unlink(missing_ok=True)
+        emit({'status': 'RUN_OK', 'runId': run_id})
+        return 0
+    finally:
+        os.close(fd)
+
+
+# ---- collect：收集帳號，無網路，只寫 spool -----------------------------------
+
+def collect(config, run_id):
+    require(RUN.fullmatch(run_id), 'bad_run_id')
+    require_gate(config, run_id, 'collect')
+    spool = config['spool']
+    info = os.lstat(spool)
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o700,
+            'spool_owner_or_mode')
+    for old in spool.iterdir():
+        if old.name.startswith('.partial-'):
+            shutil.rmtree(old)
+    partial = spool / ('.partial-' + run_id)
+    os.mkdir(partial, 0o700)
+    try:
+        summary = {'schema': COLLECT_SCHEMA, 'runId': run_id, 'at': datetime.now().astimezone().isoformat(),
+                   'daily': None, 'dailyMode': 'disabled', 'ledger': [], 'skipped': []}
+        exports = config['exports']
+        root = os.lstat(exports)
+        require(stat.S_ISDIR(root.st_mode) and stat.S_IMODE(root.st_mode) == 0o700, 'export_root_permissions')
+        owner = (root.st_uid, root.st_gid)
+        os.mkdir(partial / 'ledger', 0o700)
+        for name in sorted(os.listdir(exports)):
+            if not name.startswith('batch-'):
+                if name.startswith(('.pending-', '.partial-')):
+                    summary['skipped'].append(name)
+                continue
+            require(BATCH.fullmatch(name), 'invalid_batch_name:' + name[:80])
+            try:
+                rows, raws, directories, before = walk_batch(exports / name, owner, partial / 'ledger' / name)
+                after = walk_batch(exports / name, owner, read=False)[3]
+                require(before == after, 'source_changed')
+                validate(rows, raws, directories)
+            except (RuntimeError, OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+                raise RuntimeError(reason(error) + ':' + name)
+            summary['ledger'].append({'batch': name, 'files': len(rows), 'bytes': sum(r[1] for r in rows.values()),
+                                      'treeSha256': tree_sha(rows), 'manifestSha256': rows['manifest.json'][0]})
+        write_new(partial / 'collect.json', (json.dumps(summary, indent=2) + '\n').encode())
+        os.chmod(partial, 0o700)
+        rename_new(partial, spool / ('run-' + run_id))
+    except BaseException:
+        shutil.rmtree(partial, ignore_errors=True)
+        raise
+    sealed = sorted(p for p in spool.iterdir() if p.name.startswith('run-') and p.name != 'run-' + run_id)
+    for old in sealed[:max(0, len(sealed) - (KEEP_SEALED - 1))]:
+        shutil.rmtree(old)
+    emit({'phase': 'collect', 'status': 'SEALED', 'runId': run_id, 'batches': len(summary['ledger']),
+          'bytes': sum(b['bytes'] for b in summary['ledger']), 'skipped': summary['skipped'], 'dailyMode': 'disabled'})
+    return 0
+
+
+# ---- push：推送帳號，讀不到來源，只推固定分支 --------------------------------
+
+class Retired(RuntimeError):
+    """本機 clone 已改名留存（未推 commit 仍在）；本輪中止，下一輪重新 clone。"""
+
+
+# 可信 clone 的設定白名單：Git 實際載入的每一筆設定（不分檔案、不分 scope）都必須在這裡、值也要相符。
+# 其餘任何鍵、任何 worktree／include 來源、replace／graft／alternates／shallow 都視為不可信：整份改名留存、不用它。
+def trusted_keys(url):
+    return {'core.repositoryformatversion': {'0'}, 'core.filemode': {'true', 'false'}, 'core.bare': {'false'},
+            'core.logallrefupdates': {'true'}, 'core.ignorecase': {'true', 'false'},
+            'core.precomposeunicode': {'true', 'false'}, 'remote.origin.url': {url},
+            'remote.origin.fetch': {f'+refs/heads/{BRANCH}:refs/remotes/origin/{BRANCH}'},
+            'remote.origin.tagopt': {'--no-tags'}, f'branch.{BRANCH}.remote': {'origin'},
+            f'branch.{BRANCH}.merge': {f'refs/heads/{BRANCH}'}}
+
+
+UNTRUSTED_FILES = ['config.worktree', 'commondir', 'objects/info/alternates', 'objects/info/http-alternates',
+                   'info/grafts', 'shallow', 'worktrees']
+ATTRIBUTES = '* -merge -text -filter -ident -eol -working-tree-encoding\n'
+PRESERVE = 'refs/jcv-preserve/'
+
+
+class Pusher:
+    def __init__(self, config, run_id):
+        self.config, self.state, self.url, self.run_id = config, config['state'], config['remote'], run_id
+        self.preserved, self.integrations = [], 0
+        ssh = [SSH, '-F', '/dev/null', '-i', str(config['key'])]
+        for option in ['BatchMode=yes', 'IdentitiesOnly=yes', 'IdentityAgent=none', 'StrictHostKeyChecking=yes',
+                       'ConnectTimeout=15', 'GlobalKnownHostsFile=/dev/null', 'UserKnownHostsFile=' + str(config['knownHosts']),
+                       'ClearAllForwardings=yes', 'UpdateHostKeys=no']:
+            ssh += ['-o', option]
+        self.env = {'PATH': '/usr/bin:/bin', 'HOME': str(self.state), 'LANG': 'C.UTF-8', 'GIT_CONFIG_GLOBAL': '/dev/null',
+                    'GIT_CONFIG_NOSYSTEM': '1', 'GIT_TERMINAL_PROMPT': '0', 'GIT_SSH_COMMAND': ' '.join(shlex.quote(part) for part in ssh),
+                    'TMPDIR': str(self.state), 'GIT_NO_REPLACE_OBJECTS': '1'}
+
+    def git(self, *args, cwd=None, codes=(0,), binary=False):
+        result = subprocess.run([GIT, '-c', 'core.hooksPath=/dev/null', '-c', 'gc.autoDetach=false',
+                                 '-c', 'commit.gpgSign=false', '-c', 'user.name=jcv-imap-backup',
+                                 '-c', 'user.email=jcv-imap-backup@jcv-dev.invalid', '-c', 'core.autocrlf=false',
+                                 '-c', 'core.safecrlf=false', '-c', 'push.followTags=false', '-c', 'tag.gpgSign=false',
+                                 *args],
+                                cwd=cwd, env=self.env, capture_output=True, text=not binary, timeout=300)
+        if result.returncode not in codes:
+            error = result.stderr if not binary else result.stderr.decode(errors='replace')
+            sys.stderr.write((error.strip().splitlines() or [''])[-1][:300] + '\n')
+            name = next((a for a in args if not a.startswith('-')), 'git')
+            raise RuntimeError('git_' + re.sub('[^a-z]', '', name) + '_failed')
+        return result
+
+    def retire(self, repo):
+        name = self.state / ('repo.retired-' + time.strftime('%Y%m%dT%H%M%S'))
+        while name.exists():
+            name = name.with_name(name.name + 'x')
+        os.rename(repo, name)
+
+    def trust(self, repo):
+        """只讀設定、不執行任何會跑外部程式的 Git 指令；不可信就回原因字串。"""
+        git_dir = repo / '.git'
+        if git_dir.is_symlink() or not git_dir.is_dir():
+            return 'gitdir_not_directory'
+        for name in UNTRUSTED_FILES:
+            if os.path.lexists(git_dir / name):
+                return 'untrusted_file:' + name.replace('/', '.')
+        replace = git_dir / 'refs/replace'
+        if replace.exists() and any(replace.rglob('*')):
+            return 'replace_refs'
+        try:
+            packed = (git_dir / 'packed-refs').read_bytes() if (git_dir / 'packed-refs').exists() else b''
+            listing = self.git('config', '--list', '--show-scope', '-z', cwd=repo, binary=True).stdout
+        except (OSError, RuntimeError):
+            return 'config_unreadable'
+        if b' refs/replace/' in packed:
+            return 'replace_refs'
+        allowed, seen = trusted_keys(self.url), set()
+        fields = listing.split(b'\0')
+        for scope, entry in zip(fields[0::2], fields[1::2]):
+            scope, (key, _, value) = scope.decode(), entry.decode().partition('\n')
+            if scope == 'command':
+                continue
+            if scope != 'local' or key not in allowed or value not in allowed[key] or key in seen:
+                return 'config:' + scope + ':' + re.sub(r'[^a-z0-9_.-]', '_', key.lower())[:60]
+            seen.add(key)
+        if seen < {'remote.origin.url', 'remote.origin.fetch'}:
+            return 'config_incomplete'
+        return None
+
+    def preserve(self, repo):
+        """reset／clean／rebase 之前先保全。工作樹與 index 是否等於 HEAD 由本程式逐檔算 blob 判斷，
+        不依賴 git status（assume-unchanged／skip-worktree 等旗標影響不了）；只要有任何差異、
+        殘留鎖或半場操作，就整份複製並逐檔核對。HEAD 釘到 refs/jcv-preserve/<本輪>-0。做不到就停。"""
+        why = worktree_differs(self, repo)
+        if why:
+            target = self.state / 'preserved' / (self.run_id + '-repo')
+            try:
+                target.parent.mkdir(mode=0o700, exist_ok=True)
+                shutil.copytree(repo, target, symlinks=True)
+                require(tree_listing(repo) == tree_listing(target), 'preserve_copy_mismatch')
+            except (OSError, shutil.Error, RuntimeError) as error:
+                raise RuntimeError('preserve_failed:' + reason(error))
+            print(f'preserved worktree {target.name} ({why})', flush=True)
+        self.pin(repo)
+
+    def pin(self, repo):
+        ref = f'{PRESERVE}{self.run_id}-{len(self.preserved)}'
+        try:
+            head = self.git('rev-parse', '--verify', 'HEAD^{commit}', cwd=repo).stdout.strip()
+            self.git('update-ref', ref, head, '', cwd=repo)
+            require(self.git('rev-parse', '--verify', ref, cwd=repo).stdout.strip() == head, 'preserve_ref_mismatch')
+        except RuntimeError as error:
+            raise RuntimeError('preserve_failed:' + reason(error))
+        self.preserved.append({'ref': ref, 'commit': head})
+        print(f'preserved {ref} {head}', flush=True)
+
+    def clean(self, repo):
+        why = self.trust(repo)
+        require(why is None, 'repo_untrusted:' + str(why))
+        for lock in (repo / '.git').rglob('*.lock'):
+            lock.unlink()
+        self.git('rebase', '--abort', cwd=repo, codes=(0, 1, 128))
+        require(self.git('remote', 'get-url', 'origin', cwd=repo).stdout.strip() == self.url, 'remote_changed')
+        require(self.git('symbolic-ref', '--short', 'HEAD', cwd=repo).stdout.strip() == BRANCH, 'branch_mismatch')
+        self.git('reset', '--quiet', '--hard', 'HEAD', cwd=repo)
+        self.git('clean', '--quiet', '-fdx', cwd=repo)
+        self.git('rev-parse', '--verify', '--quiet', 'origin/' + BRANCH + '^{tree}', cwd=repo)
+        attributes = repo / '.git/info/attributes'
+        attributes.parent.mkdir(exist_ok=True)
+        attributes.write_text(ATTRIBUTES)
+
+    def repository(self):
+        repo = self.state / 'repo'
+        if repo.exists():
+            why = self.trust(repo)
+            if why:
+                # 不可信的 clone 一個 Git 指令都不跑：整份改名留存（未推 commit、未提交內容都在），改用全新 clone。
+                print('clone retired: repo_untrusted:' + why, flush=True)
+                self.retire(repo)
+        if repo.exists():
+            self.preserve(repo)            # 保全失敗會直接中止，不進 clean。
+            try:
+                self.clean(repo)
+            except (RuntimeError, OSError) as error:
+                sys.stderr.write('clone retired: ' + reason(error) + '\n')
+                self.retire(repo)
+        if not repo.exists():
+            fresh = self.state / 'repo.new'
+            shutil.rmtree(fresh, ignore_errors=True)
+            self.git('clone', '--quiet', '--no-tags', '--single-branch', '--branch', BRANCH, self.url, str(fresh))
+            self.clean(fresh)
+            rename_new(fresh, repo)
+        return repo
+
+    def fetch(self, repo):
+        self.git('fetch', '--quiet', '--no-tags', self.url, '+refs/heads/' + BRANCH + ':refs/remotes/origin/' + BRANCH, cwd=repo)
+
+    def integrate(self, repo):
+        if self.integrations:
+            self.pin(repo)                 # 重試前再釘一次目前 HEAD，才會 rebase。
+        self.integrations += 1
+        try:
+            self.git('rebase', '--quiet', '-X', 'theirs', 'origin/' + BRANCH, cwd=repo)
+            diff = ['diff', '--name-only', '--no-renames', 'origin/' + BRANCH, 'HEAD', '--', 'ledger']
+            touched = self.git(*diff[:3], '--diff-filter=MDT', *diff[3:], cwd=repo).stdout
+            added = self.git(*diff[:3], '--diff-filter=A', *diff[3:], cwd=repo).stdout
+            known = set(self.git('ls-tree', '--name-only', 'origin/' + BRANCH, 'ledger/', cwd=repo).stdout.splitlines())
+            require(not touched.strip() and not any('/'.join(p.split('/')[:2]) in known for p in added.splitlines()),
+                    'ledger_overwrite_refused')
+        except (RuntimeError, subprocess.TimeoutExpired) as error:
+            self.retire(repo)
+            raise Retired(reason(error))
+
+
+def worktree_differs(pusher, repo):
+    """回傳差異原因；None 表示工作樹與 index 都逐檔等於 HEAD，reset --hard／clean -fdx 不會丟任何東西。"""
+    git_dir = repo / '.git'
+    for name in ['rebase-merge', 'rebase-apply', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG',
+                 'sequencer']:
+        if os.path.lexists(git_dir / name):
+            return 'in_progress'
+    if any(git_dir.rglob('*.lock')):
+        return 'lock_files'
+    try:
+        form = pusher.git('rev-parse', '--show-object-format', cwd=repo).stdout.strip()
+        head = {}
+        for entry in pusher.git('ls-tree', '-r', '-z', '--full-tree', 'HEAD', cwd=repo, binary=True).stdout.split(b'\0'):
+            if entry:
+                meta, path = entry.split(b'\t', 1)
+                mode, kind, oid = meta.decode().split()
+                head[path.decode('utf-8', 'surrogateescape')] = (mode, oid)
+        index = {}
+        for entry in pusher.git('ls-files', '-s', '-z', cwd=repo, binary=True).stdout.split(b'\0'):
+            if entry:
+                meta, path = entry.split(b'\t', 1)
+                mode, oid, stage = meta.decode().split()
+                if stage != '0':
+                    return 'index_conflict'
+                index[path.decode('utf-8', 'surrogateescape')] = (mode, oid)
+    except (RuntimeError, ValueError):
+        return 'git_state_unreadable'
+    if index != head:
+        return 'index_differs'
+    tracked_dirs = {str(PurePosixPath(p).parent) for p in head} | {'.'}
+    tracked_dirs |= {str(q) for p in head for q in PurePosixPath(p).parents}
+    found = {}
+    for path in repo.rglob('*'):
+        relative = path.relative_to(repo).as_posix()
+        if relative == '.git' or relative.startswith('.git/'):
+            continue
+        info = os.lstat(path)
+        if stat.S_ISDIR(info.st_mode):
+            if relative not in tracked_dirs:
+                return 'untracked_directory'
+            continue
+        if stat.S_ISLNK(info.st_mode):
+            target = os.fsencode(os.readlink(path))
+            digest = hashlib.new(form)
+            digest.update(b'blob %d\0' % len(target) + target)
+            found[relative] = ('120000', digest.hexdigest())
+        elif stat.S_ISREG(info.st_mode):
+            # 跟 Git 一樣只看擁有者執行位元（S_IXUSR）。
+            found[relative] = ('100755' if info.st_mode & stat.S_IXUSR else '100644', git_blob(path, info.st_size, form))
+        else:
+            return 'unexpected_file_type'
+    return None if found == head else 'worktree_differs'
+
+
+def tree_listing(root):
+    rows = []
+    for path in sorted(root.rglob('*')):
+        info = os.lstat(path)
+        relative = path.relative_to(root).as_posix()
+        if stat.S_ISLNK(info.st_mode):
+            rows.append((relative, 'l', os.readlink(path)))
+        elif stat.S_ISDIR(info.st_mode):
+            rows.append((relative, 'd', ''))
+        else:
+            rows.append((relative, 'f', file_sha(path)))
+    return rows
+
+
+def checked(repo, relative):
+    path = repo / relative
+    for parent in [path, *path.parents]:
+        if parent == repo:
+            return path
+        require(not parent.is_symlink(), 'repository_symlink')
+    raise RuntimeError('repository_path')
+
+
+def git_blob(path, size, form):
+    digest = hashlib.new(form)
+    digest.update(b'blob %d\0' % size)
+    with open(path, 'rb') as source:
+        for chunk in iter(lambda: source.read(CHUNK), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def load_package(config, run_id):
+    """只讀本輪封存包；結構封閉，每批重跑同一份契約，樹雜湊要跟 collect.json 相同。"""
+    package = config['spool'] / ('run-' + run_id)
+    info = os.lstat(package)
+    require(stat.S_ISDIR(info.st_mode), 'package_missing')
+    summary = json.loads(read_small(package / 'collect.json', 16 * 1024 * 1024), object_pairs_hook=unique)
+    require(summary.get('schema') == COLLECT_SCHEMA and summary.get('runId') == run_id, 'stale_or_foreign_package')
+    require(summary.get('daily') is None and summary.get('dailyMode') == 'disabled', 'collect_schema')
+    names = [b['batch'] for b in summary['ledger']]
+    require(names == sorted(set(names)) and all(BATCH.fullmatch(n) for n in names), 'collect_schema')
+    require(sorted(os.listdir(package)) == ['collect.json', 'ledger'], 'package_unexpected_entries')
+    require(sorted(os.listdir(package / 'ledger')) == names, 'package_unexpected_entries')
+    for row in summary['ledger']:
+        rows, raws, directories, _ = walk_batch(package / 'ledger' / row['batch'])
+        validate(rows, raws, directories)
+        require(tree_sha(rows) == row['treeSha256'] and len(rows) == row['files'], 'package_changed')
+        row['rows'] = rows
+    return package, summary
+
+
+def push(config, run_id):
+    require(RUN.fullmatch(run_id), 'bad_run_id')
+    require_gate(config, run_id, 'push')
+    state = config['state']
+    info = os.lstat(state)
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid(), 'state_owner')
+    claims = state / 'claims'
+    claims.mkdir(mode=0o700, exist_ok=True)
+    try:
+        write_new(claims / run_id, b'')          # 原子領取：同一輪只推一次，重放即拒。
+    except FileExistsError:
+        raise RuntimeError('replay_refused')
+    key = os.lstat(config['key'])
+    require(stat.S_ISREG(key.st_mode) and key.st_uid == os.geteuid() and stat.S_IMODE(key.st_mode) == 0o600,
+            'deploy_key_mode')
+    package, summary = load_package(config, run_id)
+    pusher = Pusher(config, run_id)
+    repo = pusher.repository()
+    try:
+        pusher.fetch(repo)
+    except (RuntimeError, subprocess.TimeoutExpired) as error:
+        # 只容忍連不上：先在本機 commit，推不出去本輪仍算失敗，commit 留給下一輪。
+        sys.stderr.write('fetch: ' + reason(error) + '\n')
+    pusher.integrate(repo)
+    fresh, expected = [], {}
+    # 先全部比對遠端已有的同名批次；有任何不同就整輪不 commit、不推。
+    for row in summary['ledger']:
+        target = checked(repo, 'ledger/' + row['batch'])
+        for path, value in row['rows'].items():
+            expected['ledger/' + row['batch'] + '/' + path] = (package / 'ledger' / row['batch'] / path, value)
+        if target.exists():
+            have = {p.relative_to(target).as_posix(): file_sha(p) for p in target.rglob('*')
+                    if not p.is_symlink() and p.is_file()}
+            require(not any(p.is_symlink() for p in target.rglob('*')), 'repository_symlink')
+            require(have == row['rows'], 'remote_batch_differs:' + row['batch'])
+        else:
+            fresh.append(row)
+    for row in fresh:
+        for path in sorted(row['rows']):
+            source, target = package / 'ledger' / row['batch'] / path, checked(repo, f'ledger/{row["batch"]}/{path}')
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, target)
+            require(file_sha(target) == row['rows'][path], 'copy_changed')
+        pusher.git('add', '--', 'ledger/' + row['batch'], cwd=repo)
+    if fresh:
+        pusher.git('commit', '--quiet', '-m', f'data(imap): ledger {len(fresh)} batch(es) through {fresh[-1]["batch"]} '
+                   f'(macos run {run_id})', cwd=repo)
+        print(f'ledger backed up {len(fresh)}: ' + ' '.join(r['batch'] for r in fresh), flush=True)
+    else:
+        print(f'ledger no change ({len(summary["ledger"])} batches)', flush=True)
+    head = publish(pusher, repo, expected)
+    verify_remote(pusher, repo, head, expected)
+    pusher.git('update-ref', 'refs/remotes/origin/' + BRANCH, head, cwd=repo)
+    receipts = state / 'receipts'
+    receipts.mkdir(mode=0o700, exist_ok=True)
+    write_new(receipts / (run_id + '.json'), (json.dumps({
+        'schema': RECEIPT_SCHEMA, 'runId': run_id, 'head': head, 'remote': config['remote'], 'branch': BRANCH,
+        'verifiedFiles': len(expected), 'newBatches': [r['batch'] for r in fresh], 'preserved': pusher.preserved,
+        'at': datetime.now().astimezone().isoformat()}, indent=2) + '\n').encode())
+    print(f'remote verified {head} run {run_id}', flush=True)
+    return 0
+
+
+def push_once(pusher, repo, head):
+    """只推固定網址的唯一分支：明確 URL（不經 pushurl／insteadOf）、明確 refspec、不帶 tag、不 force。"""
+    result = pusher.git('push', '--porcelain', '--no-follow-tags', '--no-verify', pusher.url,
+                        head + ':refs/heads/' + BRANCH, cwd=repo, codes=(0, 1, 128))
+    refs = [line.split('\t') for line in result.stdout.splitlines() if '\t' in line]
+    for flag, *rest in refs:
+        require(len(rest) >= 1 and rest[0].split(':')[-1] == 'refs/heads/' + BRANCH
+                and flag.strip() in ('', '=', '*', '!'), 'push_ref_unexpected')
+    return result
+
+
+def publish(pusher, repo, expected, attempts=3):
+    for attempt in range(attempts):
+        why = pusher.trust(repo)
+        require(why is None, 'repo_untrusted_before_push:' + str(why))
+        head = pusher.git('rev-parse', '--verify', 'HEAD^{commit}', cwd=repo).stdout.strip()
+        # GIT_NO_REPLACE_OBJECTS＋無 replace／graft／shallow：這裡讀到的就是傳輸會送出的原始物件。
+        verify_tree(pusher, repo, head, expected, 'candidate')      # 推之前先核候選 commit 的每個 blob
+        ahead = pusher.git('rev-list', '--count', 'origin/' + BRANCH + '..' + head, cwd=repo).stdout.strip()
+        result = push_once(pusher, repo, head)
+        if result.returncode == 0:
+            break
+        if attempt == attempts - 1:
+            sys.stderr.write((result.stderr.strip().splitlines() or [''])[-1][:300] + '\n')
+            raise RuntimeError('git_push_failed')
+        time.sleep(3)
+        pusher.fetch(repo)
+        pusher.integrate(repo)
+    print(f'pushed {ahead} commit(s)', flush=True)
+    return head
+
+
+def verify_tree(pusher, repo, rev, expected, label):
+    """rev 這個 commit 內，本輪每一檔的 blob 雜湊必須等於本輪封存包，且本輪批次底下沒有多的檔。"""
+    form = pusher.git('rev-parse', '--show-object-format', cwd=repo).stdout.strip()
+    require(form in ('sha1', 'sha256'), 'object_format')
+    listing = pusher.git('ls-tree', '-r', '-z', '--full-tree', rev, '--', 'ledger', cwd=repo, binary=True).stdout
+    tree = {}
+    for entry in listing.split(b'\0'):
+        if entry:
+            meta, path = entry.split(b'\t', 1)
+            tree[path.decode()] = meta.split()
+    batches = {'/'.join(p.split('/')[:2]) for p in expected}
+    present = {p for p in tree if '/'.join(p.split('/')[:2]) in batches}
+    require(present == set(expected), label + '_tree_mismatch')
+    for path, (source, (hashed, size)) in expected.items():
+        mode, kind, blob = tree[path]
+        require(kind == b'blob' and mode == b'100644' and blob.decode() == git_blob(source, size, form),
+                label + '_blob_mismatch')
+
+
+def verify_remote(pusher, repo, head, expected):
+    """遠端讀回：固定網址的唯一分支 commit 等於本輪 HEAD，再核該 commit 的每個 blob。"""
+    remote = pusher.git('ls-remote', pusher.url, 'refs/heads/' + BRANCH, cwd=repo).stdout.split()
+    require(remote and remote[0] == head, 'remote_readback_mismatch')
+    verify_tree(pusher, repo, head, expected, 'remote')
+
+
+# ---- audit：唯讀核帳本、匯出收據與已匯出集合 ---------------------------------
+
+def audit(config):
+    exports, ledger, data = config['exports'], config['ledger'], config['data']
+    exported, oversize, batches, problems = {}, [], [], []
+    for name in sorted(os.listdir(exports)):
+        if not name.startswith('batch-'):
+            continue
+        try:
+            require(BATCH.fullmatch(name), 'invalid_batch_name')
+            rows, raws, directories, _ = walk_batch(exports / name)
+            manifest = validate(rows, raws, directories)
+            for row in manifest['files']:
+                require(row['path'] not in exported, 'exported_twice:' + row['path'])
+            for row in manifest['files']:
+                exported[row['path']] = (row, name)
+                if row['bytes'] > LINUX_MAX_FILE:
+                    oversize.append({'batch': name, 'path': row['path'], 'sha256': row['sha256'], 'bytes': row['bytes']})
+            batches.append(name)
+        except (RuntimeError, OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+            problems.append({'batch': name if BATCH.fullmatch(name) else 'invalid', 'reason': reason(error)})
+    # 帳本來源：一般事件檔名就是內容 sha256；輔助事件看 sourcePath。module-failure 會被原地替換，只核已匯出 bytes。
+    missing, mismatched = [], []
+    for path, (row, name) in sorted(exported.items()):
+        if row.get('sourcePath') == 'runs/ledger-module-failure.json' and path.startswith('runs/ledger-module-failure/'):
+            continue
+        source = data / row['sourcePath'] if 'sourcePath' in row else ledger / path
+        try:
+            require(inside(source, data) and not source.is_symlink(), 'source_path')
+            if file_sha(source) != (row['sha256'], row['bytes']):
+                mismatched.append(path)
+        except FileNotFoundError:
+            missing.append(path)
+        except (RuntimeError, OSError):
+            mismatched.append(path)
+    pending = 0
+    for kind in sorted(p.name for p in ledger.iterdir() if p.is_dir() and not p.is_symlink()) if ledger.is_dir() else []:
+        for item in (ledger / kind).iterdir():
+            if re.fullmatch(r'[a-f0-9]{64}\.json', item.name) and f'{kind}/{item.name}' not in exported:
+                pending += 1
+    problems += [{'reason': 'source_event_disappeared', 'count': len(missing)}] if missing else []
+    problems += [{'reason': 'ledger_hash_mismatch', 'count': len(mismatched)}] if mismatched else []
+    report = {'status': 'PASS' if not problems else 'FAIL', 'batches': len(batches),
+              'lastBatch': batches[-1] if batches else None, 'exportedEvents': len(exported),
+              'exportedSetSha256': sha(''.join(f'{p}\n' for p in sorted(exported)).encode()),
+              'exportedBytes': sum(r['bytes'] for r, _ in exported.values()), 'ledgerEventsNotYetExported': pending,
+              'eventsOverLinux16MiB': oversize, 'problems': problems,
+              'missingSample': missing[:5], 'mismatchedSample': mismatched[:5]}
+    emit(report)
+    return 0 if not problems else 1
+
+
+def main(argv):
+    os.umask(0o077)
+    require(len(argv) in (3, 5, 6) and argv[1] == '--config' and argv[0] in ('run', 'collect', 'push', 'audit'), 'usage')
+    config_path = canonical(argv[2], 'config_path')
+    if argv[0] in ('run', 'audit'):
+        require(len(argv) == 3, 'usage')
+        return run(config_path) if argv[0] == 'run' else audit(load_config(config_path))
+    require(len(argv) in (5, 6) and argv[3] == '--run' and argv[6:] == [] and argv[5:] in ([], ['--await-go']), 'usage')
+    config = load_config(config_path)
+    if argv[5:] == ['--await-go']:
+        # run 先記下這組的 pgid 才送 go；沒收到就什麼都不做。
+        require(sys.stdin.buffer.read(1) == b'G', 'go_missing')
+    return {'collect': collect, 'push': push}[argv[0]](config, argv[4])
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Exception as error:
+        emit({'status': 'FAILED', 'reasonCode': reason(error)})
+        sys.exit(75 if str(error) == 'overlap_refused' else 1)
