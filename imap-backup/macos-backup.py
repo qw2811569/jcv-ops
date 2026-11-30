@@ -10,6 +10,10 @@
   最後用遠端讀回的 commit 與每檔 blob 雜湊驗收，無變更也驗。
 - audit：唯讀，核帳本 hash、既有匯出 manifest／receipt 與已匯出集合；不寫游標、不匯出。
 
+審查修正（OPS-51 R1 五項 major）：只推固定網址的唯一分支、不推 tag；每次推前核候選 commit 的 blob；
+任何改寫前先保全未推提交與未提交內容（不行就停）；collect／push 只准由持鎖的當輪 run 觸發；
+逾時停掉整個 process group，確認停了才放鎖，確認不了就標記並擋後續。
+
 隔離界線：sandbox 只是同一 UID 底下的行程分段（防誤用、防意外連網），不是帳號級權限隔離；
 同 UID 的任何行程仍能讀金鑰與來源。
 
@@ -351,6 +355,89 @@ def profile(kind, config, run_id=None):
     return '\n'.join(lines)
 
 
+def group_alive(pgid):
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def stop_group(proc, grace=10, hard=20):
+    """子程序自成一個 process group；收尾時把整組（含 git、ssh 孫程序）停掉，確認全數結束才回 True。"""
+    pgid = proc.pid
+    for signal_number, wait in [(None, 0), (15, grace), (9, hard)]:
+        proc.poll()
+        if not group_alive(pgid):
+            return True
+        if signal_number is None:
+            continue
+        try:
+            os.killpg(pgid, signal_number)
+        except ProcessLookupError:
+            return True
+        deadline = time.monotonic() + wait
+        while time.monotonic() < deadline:
+            proc.poll()
+            if not group_alive(pgid):
+                return True
+            time.sleep(0.2)
+    proc.poll()
+    return not group_alive(pgid)
+
+
+def spawn(argv, env, timeout):
+    """回傳 (結束碼, stdout, stderr, 逾時, 整組已停, pgid)。"""
+    proc = subprocess.Popen(argv, env=env, cwd='/', stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                            start_new_session=True)
+    timed = False
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed, out, err = True, '', ''
+    stopped = stop_group(proc)
+    if timed:
+        try:
+            out, err = proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+    return (124 if timed else proc.returncode), out or '', err or '', timed, stopped, proc.pid
+
+
+def gate_path(config):
+    return config['lock'].with_name(config['lock'].name + '.gate')
+
+
+def unsafe_path(config):
+    return config['lock'].with_name(config['lock'].name + '.unsafe')
+
+
+def require_gate(config, run_id, phase):
+    """collect／push 只准由持鎖中的 run 為本輪本階段啟動：鎖要被別人持有，閘門檔要指名本輪、本階段與父程序。"""
+    try:
+        fd = os.open(str(config['lock']), os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        raise RuntimeError('run_lock_not_held')
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            pass
+        else:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            raise RuntimeError('run_lock_not_held')
+    finally:
+        os.close(fd)
+    try:
+        gate = json.loads(read_small(gate_path(config), 4096), object_pairs_hook=unique)
+    except FileNotFoundError:
+        raise RuntimeError('run_gate_missing')
+    require(gate.get('runId') == run_id and gate.get('phase') == phase and gate.get('pid') == os.getppid(),
+            'run_gate_mismatch')
+
+
 def child(kind, config, config_path, run_id):
     argv = [PYTHON, '-IB', str(Path(__file__).resolve()), kind, '--config', str(config_path), '--run', run_id]
     if darwin():
@@ -358,19 +445,32 @@ def child(kind, config, config_path, run_id):
     home = config['spool'] if kind == 'collect' else config['state']
     env = {'PATH': '/usr/bin:/bin:/usr/sbin:/sbin', 'LANG': 'C.UTF-8', 'HOME': str(home), 'TMPDIR': str(home),
            'TZ': 'Asia/Taipei'}
-    try:
-        result = subprocess.run(argv, env=env, cwd='/', capture_output=True, text=True, timeout=TIMEOUT[kind])
-    except subprocess.TimeoutExpired:
-        return 124, kind + '_timeout', ''
+    code, out, err, timed, stopped, pgid = spawn(argv, env, TIMEOUT[kind])
+    sys.stdout.write(out)
+    sys.stderr.write(err[-4000:])
+    if not stopped:
+        # 寫入程序沒確認停下：留下標記，之後每一輪都先確認該組已結束才准繼續。
+        write_replace(unsafe_path(config), (json.dumps({'pgid': pgid, 'phase': kind, 'runId': run_id}) + '\n').encode())
+        raise RuntimeError('writer_still_running:' + kind)
+    if timed:
+        return 124, kind + '_timeout', out
     last = {}
-    for line in result.stdout.splitlines():
+    for line in out.splitlines():
         try:
             last = json.loads(line)
         except ValueError:
             pass
-    sys.stdout.write(result.stdout)
-    sys.stderr.write(result.stderr[-4000:])
-    return result.returncode, (last.get('reasonCode') if isinstance(last, dict) else None) or 'unknown', result.stdout
+    return code, (last.get('reasonCode') if isinstance(last, dict) else None) or 'unknown', out
+
+
+def clear_unsafe(config):
+    path = unsafe_path(config)
+    if not path.exists():
+        return
+    marker = json.loads(read_small(path, 4096))
+    require(isinstance(marker.get('pgid'), int) and not group_alive(marker['pgid']), 'previous_writer_unconfirmed')
+    emit({'phase': 'previous_writer_stopped', 'pgid': marker['pgid'], 'runId': marker.get('runId')})
+    path.unlink()
 
 
 def run(config_path):
@@ -387,6 +487,8 @@ def run(config_path):
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise RuntimeError('overlap_refused')
+        clear_unsafe(config)
+        gate_path(config).unlink(missing_ok=True)
         check_mounts(config)
         for key in ['spool', 'state']:
             info = os.lstat(config[key])
@@ -394,13 +496,22 @@ def run(config_path):
                     and stat.S_IMODE(info.st_mode) == 0o700, key + '_owner_or_mode')
         run_id = time.strftime('%Y%m%dT%H%M%S%z') + '-' + uuid.uuid4().hex[:8]
         emit({'phase': 'start', 'runId': run_id})
-        code, why, _ = child('collect', config, config_path, run_id)
-        if code != 0:
-            raise RuntimeError('collect_failed:' + why)
-        code, why, out = child('push', config, config_path, run_id)
-        if code != 0:
-            raise RuntimeError('push_failed:' + why)
-        require(f'remote verified ' in out and f'run {run_id}' in out, 'push_not_verified')
+        try:
+            gate = {'runId': run_id, 'pid': os.getpid()}
+            write_replace(gate_path(config), json.dumps({**gate, 'phase': 'collect'}).encode())
+            code, why, _ = child('collect', config, config_path, run_id)
+            if code != 0:
+                raise RuntimeError('collect_failed:' + why)
+            sealed = config['spool'] / ('run-' + run_id) / 'collect.json'
+            require(json.loads(read_small(sealed, 16 * 1024 * 1024)).get('runId') == run_id, 'collect_failed:not_sealed')
+            # 當輪 collect 成功並封存，才把閘門切到 push。
+            write_replace(gate_path(config), json.dumps({**gate, 'phase': 'push'}).encode())
+            code, why, out = child('push', config, config_path, run_id)
+            if code != 0:
+                raise RuntimeError('push_failed:' + why)
+            require('remote verified ' in out and f'run {run_id}' in out, 'push_not_verified')
+        finally:
+            gate_path(config).unlink(missing_ok=True)
         emit({'status': 'RUN_OK', 'runId': run_id})
         return 0
     finally:
@@ -411,6 +522,7 @@ def run(config_path):
 
 def collect(config, run_id):
     require(RUN.fullmatch(run_id), 'bad_run_id')
+    require_gate(config, run_id, 'collect')
     spool = config['spool']
     info = os.lstat(spool)
     require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o700,
@@ -463,9 +575,19 @@ class Retired(RuntimeError):
     """本機 clone 已改名留存（未推 commit 仍在）；本輪中止，下一輪重新 clone。"""
 
 
+# 搬入的 clone 若帶這些 local 設定，可能改寫推送目的地、多推 ref、或轉換檔案位元：一律不用這份 clone。
+UNSAFE_CONFIG = re.compile(r'(url\..*|remote\..*\.(pushurl|push|mirror|receivepack|uploadpack|proxy|vcs)'
+                           r'|push\..*|include\..*|includeif\..*|credential\..*|filter\..*|http\..*'
+                           r'|core\.(sshcommand|gitproxy|hookspath|fsmonitor|attributesfile|askpass|worktree|autocrlf|eol)'
+                           r'|remote\.(?!origin\.).*)')
+ATTRIBUTES = '* -merge -text -filter -ident -eol -working-tree-encoding\n'
+PRESERVE = 'refs/jcv-preserve/'
+
+
 class Pusher:
-    def __init__(self, config):
-        self.config, self.state = config, config['state']
+    def __init__(self, config, run_id):
+        self.config, self.state, self.url, self.run_id = config, config['state'], config['remote'], run_id
+        self.preserved, self.integrations = [], 0
         ssh = [SSH, '-F', '/dev/null', '-i', str(config['key'])]
         for option in ['BatchMode=yes', 'IdentitiesOnly=yes', 'IdentityAgent=none', 'StrictHostKeyChecking=yes',
                        'ConnectTimeout=15', 'GlobalKnownHostsFile=/dev/null', 'UserKnownHostsFile=' + str(config['knownHosts']),
@@ -478,12 +600,15 @@ class Pusher:
     def git(self, *args, cwd=None, codes=(0,), binary=False):
         result = subprocess.run([GIT, '-c', 'core.hooksPath=/dev/null', '-c', 'gc.autoDetach=false',
                                  '-c', 'commit.gpgSign=false', '-c', 'user.name=jcv-imap-backup',
-                                 '-c', 'user.email=jcv-imap-backup@jcv-dev.invalid', *args],
+                                 '-c', 'user.email=jcv-imap-backup@jcv-dev.invalid', '-c', 'core.autocrlf=false',
+                                 '-c', 'core.safecrlf=false', '-c', 'push.followTags=false', '-c', 'tag.gpgSign=false',
+                                 *args],
                                 cwd=cwd, env=self.env, capture_output=True, text=not binary, timeout=300)
         if result.returncode not in codes:
             error = result.stderr if not binary else result.stderr.decode(errors='replace')
             sys.stderr.write((error.strip().splitlines() or [''])[-1][:300] + '\n')
-            raise RuntimeError('git_' + re.sub('[^a-z]', '', args[0]) + '_failed')
+            name = next((a for a in args if not a.startswith('-')), 'git')
+            raise RuntimeError('git_' + re.sub('[^a-z]', '', name) + '_failed')
         return result
 
     def retire(self, repo):
@@ -492,22 +617,58 @@ class Pusher:
             name = name.with_name(name.name + 'x')
         os.rename(repo, name)
 
+    def preserve(self, repo):
+        """任何 reset／clean／rebase 之前先保全：有未提交內容（含 ignored、半場 rebase、殘留鎖）就整份複製並逐檔核對；
+        HEAD 釘到 refs/jcv-preserve/<本輪>-0。任何一步做不到就停，不往下改。"""
+        git_dir = repo / '.git'
+        try:
+            status = self.git('--no-optional-locks', 'status', '--porcelain=v1', '-z', '--ignored',
+                              '--untracked-files=all', cwd=repo, binary=True).stdout
+        except RuntimeError:
+            status = b'unreadable'
+        busy = any((git_dir / n).exists() for n in ['rebase-merge', 'rebase-apply', 'MERGE_HEAD', 'CHERRY_PICK_HEAD'])
+        if status or busy or any(git_dir.rglob('*.lock')):
+            target = self.state / 'preserved' / (self.run_id + '-repo')
+            try:
+                target.parent.mkdir(mode=0o700, exist_ok=True)
+                shutil.copytree(repo, target, symlinks=True)
+                require(tree_listing(repo) == tree_listing(target), 'preserve_copy_mismatch')
+            except (OSError, shutil.Error, RuntimeError) as error:
+                raise RuntimeError('preserve_failed:' + reason(error))
+            print(f'preserved worktree {target.name}', flush=True)
+        self.pin(repo)
+
+    def pin(self, repo):
+        ref = f'{PRESERVE}{self.run_id}-{len(self.preserved)}'
+        try:
+            head = self.git('rev-parse', '--verify', 'HEAD^{commit}', cwd=repo).stdout.strip()
+            self.git('update-ref', ref, head, '', cwd=repo)
+            require(self.git('rev-parse', '--verify', ref, cwd=repo).stdout.strip() == head, 'preserve_ref_mismatch')
+        except RuntimeError as error:
+            raise RuntimeError('preserve_failed:' + reason(error))
+        self.preserved.append({'ref': ref, 'commit': head})
+        print(f'preserved {ref} {head}', flush=True)
+
     def clean(self, repo):
+        names = self.git('config', '--local', '--list', '--name-only', cwd=repo).stdout.lower().split()
+        require(not [n for n in names if UNSAFE_CONFIG.fullmatch(n)], 'repo_config_unsafe')
+        require(self.git('remote', cwd=repo).stdout.split() == ['origin'], 'repo_config_unsafe')
         for lock in (repo / '.git').rglob('*.lock'):
             lock.unlink()
         self.git('rebase', '--abort', cwd=repo, codes=(0, 1, 128))
-        require(self.git('remote', 'get-url', 'origin', cwd=repo).stdout.strip() == self.config['remote'], 'remote_changed')
+        require(self.git('remote', 'get-url', 'origin', cwd=repo).stdout.strip() == self.url, 'remote_changed')
         require(self.git('symbolic-ref', '--short', 'HEAD', cwd=repo).stdout.strip() == BRANCH, 'branch_mismatch')
         self.git('reset', '--quiet', '--hard', 'HEAD', cwd=repo)
         self.git('clean', '--quiet', '-fdx', cwd=repo)
         self.git('rev-parse', '--verify', '--quiet', 'origin/' + BRANCH + '^{tree}', cwd=repo)
         attributes = repo / '.git/info/attributes'
         attributes.parent.mkdir(exist_ok=True)
-        attributes.write_text('* -merge\n')
+        attributes.write_text(ATTRIBUTES)
 
     def repository(self):
         repo = self.state / 'repo'
         if repo.exists():
+            self.preserve(repo)            # 保全失敗會直接中止，不進 clean。
             try:
                 self.clean(repo)
             except (RuntimeError, OSError) as error:
@@ -516,15 +677,18 @@ class Pusher:
         if not repo.exists():
             fresh = self.state / 'repo.new'
             shutil.rmtree(fresh, ignore_errors=True)
-            self.git('clone', '--quiet', '--single-branch', '--branch', BRANCH, self.config['remote'], str(fresh))
+            self.git('clone', '--quiet', '--no-tags', '--single-branch', '--branch', BRANCH, self.url, str(fresh))
             self.clean(fresh)
             rename_new(fresh, repo)
         return repo
 
     def fetch(self, repo):
-        self.git('fetch', '--quiet', 'origin', '+refs/heads/' + BRANCH + ':refs/remotes/origin/' + BRANCH, cwd=repo)
+        self.git('fetch', '--quiet', '--no-tags', self.url, '+refs/heads/' + BRANCH + ':refs/remotes/origin/' + BRANCH, cwd=repo)
 
     def integrate(self, repo):
+        if self.integrations:
+            self.pin(repo)                 # 重試前再釘一次目前 HEAD，才會 rebase。
+        self.integrations += 1
         try:
             self.git('rebase', '--quiet', '-X', 'theirs', 'origin/' + BRANCH, cwd=repo)
             diff = ['diff', '--name-only', '--no-renames', 'origin/' + BRANCH, 'HEAD', '--', 'ledger']
@@ -536,6 +700,20 @@ class Pusher:
         except (RuntimeError, subprocess.TimeoutExpired) as error:
             self.retire(repo)
             raise Retired(reason(error))
+
+
+def tree_listing(root):
+    rows = []
+    for path in sorted(root.rglob('*')):
+        info = os.lstat(path)
+        relative = path.relative_to(root).as_posix()
+        if stat.S_ISLNK(info.st_mode):
+            rows.append((relative, 'l', os.readlink(path)))
+        elif stat.S_ISDIR(info.st_mode):
+            rows.append((relative, 'd', ''))
+        else:
+            rows.append((relative, 'f', file_sha(path)))
+    return rows
 
 
 def checked(repo, relative):
@@ -578,6 +756,7 @@ def load_package(config, run_id):
 
 def push(config, run_id):
     require(RUN.fullmatch(run_id), 'bad_run_id')
+    require_gate(config, run_id, 'push')
     state = config['state']
     info = os.lstat(state)
     require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid(), 'state_owner')
@@ -591,7 +770,7 @@ def push(config, run_id):
     require(stat.S_ISREG(key.st_mode) and key.st_uid == os.geteuid() and stat.S_IMODE(key.st_mode) == 0o600,
             'deploy_key_mode')
     package, summary = load_package(config, run_id)
-    pusher = Pusher(config)
+    pusher = Pusher(config, run_id)
     repo = pusher.repository()
     try:
         pusher.fetch(repo)
@@ -625,22 +804,36 @@ def push(config, run_id):
         print(f'ledger backed up {len(fresh)}: ' + ' '.join(r['batch'] for r in fresh), flush=True)
     else:
         print(f'ledger no change ({len(summary["ledger"])} batches)', flush=True)
-    head = publish(pusher, repo)
+    head = publish(pusher, repo, expected)
     verify_remote(pusher, repo, head, expected)
+    pusher.git('update-ref', 'refs/remotes/origin/' + BRANCH, head, cwd=repo)
     receipts = state / 'receipts'
     receipts.mkdir(mode=0o700, exist_ok=True)
     write_new(receipts / (run_id + '.json'), (json.dumps({
         'schema': RECEIPT_SCHEMA, 'runId': run_id, 'head': head, 'remote': config['remote'], 'branch': BRANCH,
-        'verifiedFiles': len(expected), 'newBatches': [r['batch'] for r in fresh],
+        'verifiedFiles': len(expected), 'newBatches': [r['batch'] for r in fresh], 'preserved': pusher.preserved,
         'at': datetime.now().astimezone().isoformat()}, indent=2) + '\n').encode())
     print(f'remote verified {head} run {run_id}', flush=True)
     return 0
 
 
-def publish(pusher, repo, attempts=3):
+def push_once(pusher, repo, head):
+    """只推固定網址的唯一分支：明確 URL（不經 pushurl／insteadOf）、明確 refspec、不帶 tag、不 force。"""
+    result = pusher.git('push', '--porcelain', '--no-follow-tags', '--no-verify', pusher.url,
+                        head + ':refs/heads/' + BRANCH, cwd=repo, codes=(0, 1, 128))
+    refs = [line.split('\t') for line in result.stdout.splitlines() if '\t' in line]
+    for flag, *rest in refs:
+        require(len(rest) >= 1 and rest[0].split(':')[-1] == 'refs/heads/' + BRANCH
+                and flag.strip() in ('', '=', '*', '!'), 'push_ref_unexpected')
+    return result
+
+
+def publish(pusher, repo, expected, attempts=3):
     for attempt in range(attempts):
-        ahead = pusher.git('rev-list', '--count', 'origin/' + BRANCH + '..HEAD', cwd=repo).stdout.strip()
-        result = pusher.git('push', '--quiet', 'origin', 'HEAD:refs/heads/' + BRANCH, cwd=repo, codes=(0, 1, 128))
+        head = pusher.git('rev-parse', '--verify', 'HEAD^{commit}', cwd=repo).stdout.strip()
+        verify_tree(pusher, repo, head, expected, 'candidate')      # 推之前先核候選 commit 的每個 blob
+        ahead = pusher.git('rev-list', '--count', 'origin/' + BRANCH + '..' + head, cwd=repo).stdout.strip()
+        result = push_once(pusher, repo, head)
         if result.returncode == 0:
             break
         if attempt == attempts - 1:
@@ -650,16 +843,14 @@ def publish(pusher, repo, attempts=3):
         pusher.fetch(repo)
         pusher.integrate(repo)
     print(f'pushed {ahead} commit(s)', flush=True)
-    return pusher.git('rev-parse', 'HEAD', cwd=repo).stdout.strip()
+    return head
 
 
-def verify_remote(pusher, repo, head, expected):
-    """遠端讀回：分支 commit 等於本機 HEAD，且該 commit 內本輪每一檔的 blob 雜湊等於本輪封存包。"""
-    remote = pusher.git('ls-remote', 'origin', 'refs/heads/' + BRANCH, cwd=repo).stdout.split()
-    require(remote and remote[0] == head, 'remote_readback_mismatch')
+def verify_tree(pusher, repo, rev, expected, label):
+    """rev 這個 commit 內，本輪每一檔的 blob 雜湊必須等於本輪封存包，且本輪批次底下沒有多的檔。"""
     form = pusher.git('rev-parse', '--show-object-format', cwd=repo).stdout.strip()
     require(form in ('sha1', 'sha256'), 'object_format')
-    listing = pusher.git('ls-tree', '-r', '-z', '--full-tree', head, '--', 'ledger', cwd=repo, binary=True).stdout
+    listing = pusher.git('ls-tree', '-r', '-z', '--full-tree', rev, '--', 'ledger', cwd=repo, binary=True).stdout
     tree = {}
     for entry in listing.split(b'\0'):
         if entry:
@@ -667,10 +858,18 @@ def verify_remote(pusher, repo, head, expected):
             tree[path.decode()] = meta.split()
     batches = {'/'.join(p.split('/')[:2]) for p in expected}
     present = {p for p in tree if '/'.join(p.split('/')[:2]) in batches}
-    require(present == set(expected), 'remote_tree_mismatch')
+    require(present == set(expected), label + '_tree_mismatch')
     for path, (source, (hashed, size)) in expected.items():
         mode, kind, blob = tree[path]
-        require(kind == b'blob' and mode == b'100644' and blob.decode() == git_blob(source, size, form), 'remote_blob_mismatch')
+        require(kind == b'blob' and mode == b'100644' and blob.decode() == git_blob(source, size, form),
+                label + '_blob_mismatch')
+
+
+def verify_remote(pusher, repo, head, expected):
+    """遠端讀回：固定網址的唯一分支 commit 等於本輪 HEAD，再核該 commit 的每個 blob。"""
+    remote = pusher.git('ls-remote', pusher.url, 'refs/heads/' + BRANCH, cwd=repo).stdout.split()
+    require(remote and remote[0] == head, 'remote_readback_mismatch')
+    verify_tree(pusher, repo, head, expected, 'remote')
 
 
 # ---- audit：唯讀核帳本、匯出收據與已匯出集合 ---------------------------------

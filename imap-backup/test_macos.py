@@ -142,6 +142,31 @@ class Case(unittest.TestCase):
         lines = [json.loads(l) for l in out.getvalue().splitlines() if l.startswith('{')]
         return code, lines[-1] if lines else {}, out.getvalue() + err.getvalue()
 
+    def collect(self, run_id):
+        config = self.app.load_config(self.config())
+        with self.hold(run_id, 'collect'), contextlib.redirect_stdout(io.StringIO()):
+            self.app.collect(config, run_id)
+        return config
+
+    def push(self, config, run_id, gate=None):
+        with self.hold(*(gate or (run_id, 'push'))), contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            return self.app.push(config, run_id)
+
+    @contextlib.contextmanager
+    def hold(self, run_id, phase, pid=None):
+        """模擬持鎖中的 run：另一個 fd 持有 run.lock，閘門檔指名本輪、本階段與父程序。"""
+        (self.root / 'lock').mkdir(mode=0o700, exist_ok=True)
+        fd = os.open(self.root / 'lock/run.lock', os.O_RDWR | os.O_CREAT, 0o600)
+        gate = self.root / 'lock/run.lock.gate'
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            gate.write_text(json.dumps({'runId': run_id, 'phase': phase, 'pid': os.getppid() if pid is None else pid}))
+            yield
+        finally:
+            gate.unlink(missing_ok=True)
+            os.close(fd)
+
     def run_once(self):
         return self.run_app('run', '--config', str(self.config()))
 
@@ -373,16 +398,6 @@ class Run(Case):
 class PushBoundary(Case):
     """push 只吃本輪 ID 的封存包：舊收據、重放、改過的包、遠端讀回不符都拒。"""
 
-    def collect(self, run_id):
-        config = self.app.load_config(self.config())
-        with contextlib.redirect_stdout(io.StringIO()):
-            self.app.collect(config, run_id)
-        return config
-
-    def push(self, config, run_id):
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            return self.app.push(config, run_id)
-
     def test_replay_stale_and_tampered_packages(self):
         path, rows = self.batch()
         first = '20261201T170500+0800-aaaaaaaa'
@@ -444,8 +459,283 @@ class PushBoundary(Case):
         real = self.app.git_blob
         self.app.git_blob = lambda *a: '0' * 40
         self.addCleanup(setattr, self.app, 'git_blob', real)
-        with self.assertRaisesRegex(RuntimeError, 'remote_blob_mismatch'):
+        with self.assertRaisesRegex(RuntimeError, 'candidate_blob_mismatch'):
             self.push(config, run_id)
+        self.assertEqual(self.log(), ['seed'])      # 推之前就擋下，遠端沒動
+
+
+class M1Destination(Case):
+    """審查 major 1：只推固定網址的唯一分支，不經 pushurl／insteadOf，不推 tag。"""
+
+    def carried_clone(self):
+        repo = self.state / 'repo'
+        git('clone', '-q', '--no-tags', '--single-branch', '--branch', 'data/imap-daily', str(self.remote), str(repo))
+        return repo
+
+    def test_pushurl_or_insteadof_clone_is_retired_and_never_used(self):
+        evil = self.root / 'evil.git'
+        git('init', '-q', '--bare', '-b', 'data/imap-daily', str(evil))
+        for key, value in [('remote.origin.pushurl', str(evil)), ('url.' + str(evil) + '.pushInsteadOf', str(self.remote))]:
+            with self.subTest(key=key):
+                shutil.rmtree(self.state / 'repo', ignore_errors=True)
+                for old in self.state.glob('repo.retired-*'):
+                    shutil.rmtree(old)
+                repo = self.carried_clone()
+                git('config', key, value, cwd=repo)
+                self.batch('20261125T001529', 'a%07x' % len(key))
+                code, _, out = self.run_once()
+                self.assertEqual(code, 0, out)
+                self.assertIn('clone retired: repo_config_unsafe', out)
+                self.assertEqual(len(list(self.state.glob('repo.retired-*'))), 1)   # 原 clone 整份留存
+                self.assertEqual(git('for-each-ref', cwd=evil).stdout, '')          # 冒用目的地完全沒收到東西
+                shutil.rmtree(self.exports / ('batch-20261125T001529+0800-a%07x' % len(key)))
+
+    def test_tags_are_never_pushed(self):
+        self.batch()
+        self.assertEqual(self.run_once()[0], 0)
+        repo = self.state / 'repo'
+        git('tag', 'v-local', cwd=repo)
+        git('tag', '-a', '-m', 'annotated', 'v-annotated', cwd=repo)
+        self.batch('20261126T001529', 'cccccccc')
+        code, _, out = self.run_once()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(git('tag', '-l', cwd=self.remote).stdout, '')
+        refs = git('for-each-ref', '--format=%(refname)', cwd=self.remote).stdout.split()
+        self.assertEqual(refs, ['refs/heads/data/imap-daily'])
+
+    def test_porcelain_reporting_other_ref_is_refused(self):
+        pusher = self.app.Pusher(self.app.load_config(self.config()), '20261201T170500+0800-aaaaaaaa')
+        fake = subprocess.CompletedProcess([], 0, 'To x\n*\trefs/tags/v1:refs/tags/v1\t[new tag]\nDone\n', '')
+        pusher.git = lambda *a, **k: fake
+        with self.assertRaisesRegex(RuntimeError, 'push_ref_unexpected'):
+            self.app.push_once(pusher, self.root, '0' * 40)
+
+
+class M2Preserve(Case):
+    """審查 major 2：reset／clean／rebase 之前先保全未推 commit 與未提交內容；保全不了就停。"""
+
+    def dirty_clone(self):
+        repo = self.state / 'repo'
+        git('clone', '-q', '--no-tags', '--single-branch', '--branch', 'data/imap-daily', str(self.remote), str(repo))
+        (repo / 'notes.md').write_text('local unpushed\n')
+        git('add', 'notes.md', cwd=repo)
+        git('commit', '-q', '-m', 'unpushed on linux', cwd=repo)
+        (repo / 'README.md').write_text('edited but not committed\n')
+        (repo / 'untracked.txt').write_text('untracked\n')
+        (repo / '.gitignore').write_text('*.ignored\n')
+        (repo / 'x.ignored').write_text('ignored\n')
+        (repo / '.git/index.lock').write_text('')
+        return repo, git('rev-parse', 'HEAD', cwd=repo).stdout.strip()
+
+    def test_dirty_clone_is_copied_and_head_pinned_before_rewrite(self):
+        repo, head = self.dirty_clone()
+        self.batch()
+        code, last, out = self.run_once()
+        self.assertEqual(code, 0, out)
+        run_id = last['runId']
+        kept = self.state / 'preserved' / (run_id + '-repo')
+        self.assertEqual((kept / 'README.md').read_text(), 'edited but not committed\n')
+        self.assertEqual((kept / 'untracked.txt').read_text(), 'untracked\n')
+        self.assertEqual((kept / 'x.ignored').read_text(), 'ignored\n')
+        self.assertTrue((kept / '.git/index.lock').exists())
+        self.assertEqual(git('rev-parse', f'refs/jcv-preserve/{run_id}-0', cwd=repo).stdout.strip(), head)
+        receipt = json.loads((self.state / 'receipts' / (run_id + '.json')).read_bytes())
+        self.assertEqual(receipt['preserved'][0], {'ref': f'refs/jcv-preserve/{run_id}-0', 'commit': head})
+        self.assertNotIn('refs/jcv-preserve', git('for-each-ref', cwd=self.remote).stdout)   # 保全 ref 不推
+
+    def test_equivalent_commit_dropped_by_rebase_stays_pinned(self):
+        self.batch()
+        self.assertEqual(self.run_once()[0], 0)
+        repo = self.state / 'repo'
+        (repo / 'same.txt').write_text('same\n')
+        git('add', 'same.txt', cwd=repo)
+        git('commit', '-q', '-m', 'local copy', cwd=repo)
+        local = git('rev-parse', 'HEAD', cwd=repo).stdout.strip()
+        other = self.root / 'other'
+        git('clone', '-q', '--branch', 'data/imap-daily', str(self.remote), str(other))
+        (other / 'same.txt').write_text('same\n')
+        git('add', 'same.txt', cwd=other)
+        git('commit', '-q', '-m', 'remote copy', cwd=other)
+        git('push', '-q', 'origin', 'data/imap-daily', cwd=other)
+        code, last, out = self.run_once()
+        self.assertEqual(code, 0, out)
+        self.assertNotIn('local copy', self.log())                     # rebase 略過了等效提交
+        self.assertEqual(git('rev-parse', f'refs/jcv-preserve/{last["runId"]}-0', cwd=repo).stdout.strip(), local)
+        self.assertEqual(git('log', '-1', '--format=%s', local, cwd=repo).stdout.strip(), 'local copy')
+
+    def test_preserve_failure_stops_before_any_rewrite(self):
+        from unittest import mock
+        repo, head = self.dirty_clone()
+        self.batch()
+        run_id = '20261201T170500+0800-aaaaaaaa'
+        config = self.collect(run_id)
+        with mock.patch.object(self.app.shutil, 'copytree', side_effect=OSError(28, 'No space left on device')):
+            with self.assertRaisesRegex(RuntimeError, 'preserve_failed'):
+                self.push(config, run_id)
+        self.assertEqual(git('rev-parse', 'HEAD', cwd=repo).stdout.strip(), head)
+        self.assertEqual((repo / 'README.md').read_text(), 'edited but not committed\n')
+        self.assertTrue((repo / 'untracked.txt').exists() and (repo / 'x.ignored').exists())
+        self.assertTrue((repo / '.git/index.lock').exists())
+        self.assertEqual(self.log(), ['seed'])
+
+
+class M3CandidateBlob(Case):
+    """審查 major 3：每次推之前先核候選 commit 的 blob；Git attributes 不得改動位元。"""
+
+    def test_candidate_mismatch_blocks_every_push_attempt(self):
+        self.batch()
+        run_id = '20261201T170500+0800-aaaaaaaa'
+        config = self.collect(run_id)
+        pushes = []
+        real_push_once = self.app.push_once
+        self.app.push_once = lambda *a: pushes.append(a) or real_push_once(*a)
+        self.addCleanup(setattr, self.app, 'push_once', real_push_once)
+        real = self.app.git_blob
+        self.app.git_blob = lambda *a: '0' * 40
+        self.addCleanup(setattr, self.app, 'git_blob', real)
+        with self.assertRaisesRegex(RuntimeError, 'candidate_blob_mismatch'):
+            self.push(config, run_id)
+        self.assertEqual((pushes, self.log()), ([], ['seed']))
+
+    def test_retry_candidate_is_verified_again(self):
+        self.batch()
+        run_id = '20261201T170500+0800-aaaaaaaa'
+        config = self.collect(run_id)
+        calls = []
+        real_verify, real_push_once = self.app.verify_tree, self.app.push_once
+        self.app.verify_tree = lambda *a: calls.append(('verify', a[2], a[4])) or real_verify(*a)
+
+        def flaky(pusher, repo, head):
+            calls.append(('push', head))
+            if len([c for c in calls if c[0] == 'push']) == 1:
+                return subprocess.CompletedProcess([], 1, '', 'rejected')
+            return real_push_once(pusher, repo, head)
+        self.app.push_once = flaky
+        self.app.time.sleep = lambda _: None
+        self.addCleanup(setattr, self.app, 'verify_tree', real_verify)
+        self.addCleanup(setattr, self.app, 'push_once', real_push_once)
+        self.assertEqual(self.push(config, run_id), 0)
+        kinds = [(c[0], c[2]) if c[0] == 'verify' else ('push',) for c in calls]
+        self.assertEqual(kinds, [('verify', 'candidate'), ('push',), ('verify', 'candidate'), ('push',), ('verify', 'remote')])
+
+    def crlf_batch_under_remote_attributes(self):
+        other = self.root / 'other'
+        git('clone', '-q', '--branch', 'data/imap-daily', str(self.remote), str(other))
+        (other / '.gitattributes').write_text('* text eol=lf\n')
+        git('add', '.gitattributes', cwd=other)
+        git('commit', '-q', '-m', 'attributes', cwd=other)
+        git('push', '-q', 'origin', 'data/imap-daily', cwd=other)
+        path, _ = self.batch(events=())
+        raw = b'{"crlf":1}\r\n'
+        name = path / 'events/daily' / (sha(raw) + '.json')
+        name.parent.mkdir(mode=0o700, exist_ok=True)
+        name.write_bytes(raw)
+        name.chmod(0o600)
+        manifest = json.dumps({'schema': 'imap.ledger-export/v1', 'date': '2026-11-25',
+                               'files': [{'path': 'daily/' + name.name, 'sha256': sha(raw), 'bytes': len(raw)}]}).encode()
+        (path / 'manifest.json').write_bytes(manifest)
+        (path / 'receipt.json').write_text(json.dumps({'manifestSha256': sha(manifest), 'eventCount': 1,
+                                                       'bytes': len(raw), 'sourceStable': True}))
+        return path, name, raw
+
+    def test_remote_gitattributes_cannot_convert_bytes(self):
+        path, name, raw = self.crlf_batch_under_remote_attributes()
+        code, _, out = self.run_once()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.show(f'ledger/{path.name}/events/daily/{name.name}'), raw)
+
+    def test_without_neutral_attributes_conversion_is_caught_before_push(self):
+        path, name, raw = self.crlf_batch_under_remote_attributes()
+        self.app.ATTRIBUTES = '* -merge\n'          # 拿掉中和設定，模擬 attributes 真的轉換了位元
+        run_id = '20261201T170500+0800-aaaaaaaa'
+        config = self.collect(run_id)
+        before = self.log()
+        with self.assertRaisesRegex(RuntimeError, 'candidate_blob_mismatch'):
+            self.push(config, run_id)
+        self.assertEqual(self.log(), before)
+
+
+class M4Gate(Case):
+    """審查 major 4：只准持鎖中的當輪 run、在 collect 成功後觸發 push；舊包與重放都拒。"""
+
+    def test_standalone_or_foreign_push_is_refused(self):
+        self.batch()
+        run_id = '20261201T170500+0800-aaaaaaaa'
+        config = self.collect(run_id)
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, 'run_lock_not_held'):
+                self.app.push(config, run_id)                       # 沒有持鎖的 run
+        for gate, code in [(('20261202T170500+0800-bbbbbbbb', 'push'), 'run_gate_mismatch'),   # 閘門指名別輪
+                           ((run_id, 'collect'), 'run_gate_mismatch')]:                         # collect 還沒成功
+            with self.assertRaisesRegex(RuntimeError, code):
+                self.push(config, run_id, gate=gate)
+        with self.hold(run_id, 'push', pid=1), self.assertRaisesRegex(RuntimeError, 'run_gate_mismatch'):
+            self.app.push(config, run_id)                           # 不是 run 這個父程序啟動的
+        self.assertFalse((self.state / 'claims' / run_id).exists())
+        self.assertEqual(self.log(), ['seed'])
+
+    def test_old_unclaimed_package_cannot_ride_a_new_run(self):
+        self.batch()
+        old = '20261201T170500+0800-aaaaaaaa'
+        config = self.collect(old)
+        new = '20261201T232000+0800-bbbbbbbb'
+        with self.assertRaisesRegex(RuntimeError, 'run_gate_mismatch'):
+            self.push(config, old, gate=(new, 'push'))
+        self.assertEqual(self.log(), ['seed'])
+
+    def test_cli_entries_refuse_without_run(self):
+        self.batch()
+        config = self.config()
+        for kind in ['collect', 'push']:
+            result = subprocess.run(['/usr/bin/python3', '-IB', str(self.program), kind, '--config', str(config),
+                                     '--run', '20261201T170500+0800-aaaaaaaa'], capture_output=True, text=True)
+            self.assertEqual(json.loads(result.stdout.splitlines()[-1])['reasonCode'], 'run_lock_not_held')
+        self.assertEqual((self.sealed(), self.log()), ([], ['seed']))
+
+    def test_run_finishes_with_gate_removed(self):
+        self.batch()
+        self.assertEqual(self.run_once()[0], 0)
+        self.assertFalse((self.root / 'lock/run.lock.gate').exists())
+
+
+class M5Timeout(Case):
+    """審查 major 5：逾時要停掉整個 process group（含 git／ssh 孫程序），確認停了才放鎖；確認不了就標記並擋後續。"""
+
+    def test_timeout_kills_grandchildren(self):
+        code, out, err, timed, stopped, pgid = self.app.spawn(
+            ['/bin/sh', '-c', 'sleep 60 & echo $!; wait'], {'PATH': '/usr/bin:/bin'}, 1)
+        self.assertEqual((code, timed, stopped), (124, True, True))
+        grandchild = int(out.split()[0])
+        with self.assertRaises(ProcessLookupError):
+            os.kill(grandchild, 0)
+        self.assertFalse(self.app.group_alive(pgid))
+
+    def test_lingering_grandchild_after_normal_exit_is_stopped(self):
+        code, out, err, timed, stopped, pgid = self.app.spawn(
+            ['/bin/sh', '-c', 'trap "" TERM; (trap "" TERM; sleep 60) </dev/null >/dev/null 2>&1 & echo $!'],
+            {'PATH': '/usr/bin:/bin'}, 30)
+        self.assertEqual((code, timed, stopped), (0, False, True))
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int(out.split()[0]), 0)
+
+    def test_unconfirmed_writer_blocks_later_runs_until_gone(self):
+        self.batch()
+        real_spawn, real_alive = self.app.spawn, self.app.group_alive
+        self.app.spawn = lambda argv, env, timeout: (124, '', '', True, False, 424242)
+        alive = {'value': True}
+        self.app.group_alive = lambda pgid: alive['value'] if pgid == 424242 else real_alive(pgid)
+        self.addCleanup(setattr, self.app, 'spawn', real_spawn)
+        self.addCleanup(setattr, self.app, 'group_alive', real_alive)
+        self.assertEqual(self.run_once()[1]['reasonCode'], 'writer_still_running:collect')
+        self.assertTrue((self.root / 'lock/run.lock.unsafe').exists())
+        self.app.spawn = real_spawn
+        self.assertEqual(self.run_once()[1]['reasonCode'], 'previous_writer_unconfirmed')
+        self.assertEqual((self.sealed(), self.log()), ([], ['seed']))
+        alive['value'] = False
+        code, last, out = self.run_once()
+        self.assertEqual((code, last['status']), (0, 'RUN_OK'), out)
+        self.assertIn('previous_writer_stopped', out)
+        self.assertFalse((self.root / 'lock/run.lock.unsafe').exists())
 
 
 class Audit(Case):
@@ -502,14 +792,14 @@ class SameUser(Case):
         config = self.app.load_config(self.config())
         seen = []
 
-        def fake_run(argv, **kwargs):
-            seen.append((argv, kwargs))
-            return subprocess.CompletedProcess(argv, 0, '', '')
-        with mock.patch.object(self.app.subprocess, 'run', side_effect=fake_run):
+        def fake_spawn(argv, env, timeout):
+            seen.append((argv, env))
+            return 0, '', '', False, True, 1
+        with mock.patch.object(self.app, 'spawn', side_effect=fake_spawn):
             self.app.child('collect', config, self.root / 'config.json', '20261201T170500+0800-aaaaaaaa')
             self.app.child('push', config, self.root / 'config.json', '20261201T170500+0800-aaaaaaaa')
-        for argv, kwargs in seen:
-            self.assertFalse({'user', 'group', 'extra_groups'} & set(kwargs))
+        for argv, env in seen:
+            self.assertNotIn('sudo', ' '.join(argv))
         if DARWIN:
             self.assertIn('(deny network*)', seen[0][0][2])
             self.assertNotIn('(deny network*)', seen[1][0][2])
@@ -522,7 +812,7 @@ class SshCommand(Case):
         config = self.app.load_config(self.config(key=str(folder / 'deploy_key'),
                                                   knownHosts=str(folder / 'known_hosts')))
         import shlex
-        argv = shlex.split(self.app.Pusher(config).env['GIT_SSH_COMMAND'])
+        argv = shlex.split(self.app.Pusher(config, '20261201T170500+0800-aaaaaaaa').env['GIT_SSH_COMMAND'])
         self.assertEqual(argv[:4], ['/usr/bin/ssh', '-F', '/dev/null', '-i'])
         self.assertEqual(argv[4], str(folder / 'deploy_key'))
         self.assertIn('UserKnownHostsFile=' + str(folder / 'known_hosts'), argv)
