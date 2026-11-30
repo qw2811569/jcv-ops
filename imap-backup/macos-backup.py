@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
 """OPS-51：IMAP 每日備份的 macOS 版（mac-mini）。Linux 現役版 imap-backup.py 不改、不經過本檔。
 
-一場 = root 編排（run）→ 收集帳號 collect → 推送帳號 push，同一把鎖從頭鎖到尾。
-- run：核時區、取鎖、核掛載身分、發本輪 ID；只降權啟動兩段子程序，自己不讀來源、不讀金鑰。
-- collect：sandbox 禁網、只能寫 spool；全部驗過才把 .partial-<ID> 原子 no-clobber 封成 run-<ID>。
+由一般帳號 chenkuichen 的 LaunchAgent 執行，不用 root、不用系統帳號。一場 = run → collect → push，
+同一把鎖從頭鎖到尾；三段都是同一個 UID。
+- run：拒絕 root；核程式與設定只有本人可寫、時區、取鎖、核掛載卷 UUID、發本輪 ID，再依序啟動兩段。
+- collect：sandbox-exec 禁網、只能寫 spool；全部驗過才把 .partial-<ID> 原子 no-clobber 封成 run-<ID>。
   任何一批失敗＝本輪收集失敗，不封、不推（跟 Linux「部分成功也推」不同）。
-- push：sandbox 讀不到來源；原子領取本輪 ID 一次，只讀本輪封存包並重驗，只推固定的
-  data/imap-daily，最後用遠端讀回的 commit 與每檔 blob 雜湊驗收，無變更也驗。
+- push：原子領取本輪 ID 一次，只讀本輪封存包並重驗，只推固定的 data/imap-daily（不 force），
+  最後用遠端讀回的 commit 與每檔 blob 雜湊驗收，無變更也驗。
 - audit：唯讀，核帳本 hash、既有匯出 manifest／receipt 與已匯出集合；不寫游標、不匯出。
 
-超大事件（OPS-51）：預設單檔上限沿用 Linux 16 MiB；只有設定檔 oversizeEvents 逐筆釘死
-（批次、路徑、sha256、bytes 全對）的事件可到 64 MiB（低於 GitHub 100 MiB 硬上限），串流複製並
-核雜湊。批次總量 128 MiB、項目數 40000 不變。不跳過、不截斷、不改寫歷史批次。
+隔離界線：sandbox 只是同一 UID 底下的行程分段（防誤用、防意外連網），不是帳號級權限隔離；
+同 UID 的任何行程仍能讀金鑰與來源。
+
+單檔上限（OPS-51 裁決）：macOS 一律 64 MiB（低於 GitHub 100 MiB 硬上限），11/28 的 44,205,650 bytes
+事件完整保留；批次總量 128 MiB、項目數 40000 與 Linux 相同。超界整輪失敗，不跳過、不截斷。
+Linux imap-backup.py 仍是 16 MiB，不變。
 """
 from datetime import date, datetime
 import ctypes
@@ -22,8 +26,8 @@ import os
 from pathlib import Path, PurePosixPath
 import platform
 import plistlib
-import pwd
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -39,9 +43,9 @@ BATCH = re.compile(r'batch-\d{8}T\d{6}\+0800-[a-f0-9]{8}')
 EVENT = re.compile(r'(?:[a-z][a-z0-9-]*/){1,3}[a-f0-9]{64}\.json')
 RUN = re.compile(r'\d{8}T\d{6}\+0800-[a-f0-9]{8}')
 NAME = re.compile(r'[A-Za-z0-9_.+-]{1,200}')
-# 與 Linux imap-backup.py 相同的界線；PINNED_EVENT 只給 oversizeEvents 逐筆釘死的事件。
-MAX_FILE, MAX_BATCH, MAX_ENTRIES = 16 * 1024 * 1024, 128 * 1024 * 1024, 40000
-PINNED_EVENT, MAX_PINNED = 64 * 1024 * 1024, 16
+# MAX_FILE 是 macOS 單檔上限（Linux 是 16 MiB）；批次與項目數上限同 Linux。
+MAX_FILE, MAX_BATCH, MAX_ENTRIES = 64 * 1024 * 1024, 128 * 1024 * 1024, 40000
+LINUX_MAX_FILE = 16 * 1024 * 1024
 CHUNK = 1024 * 1024
 KEEP_SEALED = 2
 PYTHON = '/usr/bin/python3'
@@ -49,7 +53,7 @@ GIT, SSH, SANDBOX, DISKUTIL = '/usr/bin/git', '/usr/bin/ssh', '/usr/bin/sandbox-
 SCHEMA, COLLECT_SCHEMA, RECEIPT_SCHEMA = ('jcv.imap-backup-macos/v1', 'jcv.imap-backup-macos-collect/v1',
                                           'jcv.imap-backup-macos-receipt/v1')
 CONFIG_KEYS = {'schema', 'exports', 'data', 'ledger', 'mounts', 'spool', 'state', 'lock', 'key', 'knownHosts',
-               'remote', 'dailyGate', 'collectUser', 'pushUser', 'oversizeEvents'}
+               'remote', 'dailyGate'}
 TIMEOUT = {'collect': 20 * 60, 'push': 20 * 60}
 # 測試注入點；正式一律 True。
 REQUIRE_DARWIN = True
@@ -195,21 +199,6 @@ def load_config(path):
     for one, other in [(spool, data), (state, data), (spool, state), (config['key'], data), (config['key'], spool),
                        (config['lock'], data), (config['lock'], spool), (config['lock'], state)]:
         require(not inside(one, other) and not inside(other, one), 'config_paths_overlap')
-    for name in ['collectUser', 'pushUser']:
-        require(isinstance(config[name], str) and re.fullmatch(r'_?[a-z][a-z0-9_-]{1,31}', config[name]), 'config_user')
-    require(config['collectUser'] != config['pushUser'], 'config_same_user')
-    pinned = config['oversizeEvents']
-    require(isinstance(pinned, list) and len(pinned) <= MAX_PINNED, 'config_oversize')
-    allow = {}
-    for row in pinned:
-        require(isinstance(row, dict) and set(row) == {'batch', 'path', 'sha256', 'bytes'}
-                and BATCH.fullmatch(str(row['batch'])) and EVENT.fullmatch(str(row['path']))
-                and PurePosixPath(row['path']).stem == row['sha256'] and type(row['bytes']) is int
-                and MAX_FILE < row['bytes'] <= PINNED_EVENT, 'config_oversize')
-        key = (row['batch'], 'events/' + row['path'])
-        require(key not in allow, 'config_oversize')
-        allow[key] = (row['sha256'], row['bytes'])
-    config['oversizeEvents'] = allow
     return config
 
 
@@ -220,7 +209,7 @@ def stamp(info):
             info.st_size, info.st_mtime_ns, info.st_ctime_ns]
 
 
-def walk_batch(path, batch, allow, owner=None, destination=None, read=True):
+def walk_batch(path, owner=None, destination=None, read=True):
     """不跟隨符號連結逐層開檔。回傳 rows{相對路徑: (sha, bytes)}、manifest/receipt 原文、目錄集合、版本章。
 
     owner 給定時核 0700/0600 與擁有者（來源批次）；destination 給定時同時串流複製。
@@ -249,11 +238,7 @@ def walk_batch(path, batch, allow, owner=None, destination=None, read=True):
                     visit(fd, child, relative + '/' + child if relative else child)
                 return
             total += info.st_size
-            limit = MAX_FILE
-            pinned = allow.get((batch, relative))
-            if pinned and info.st_size == pinned[1]:
-                limit = pinned[1]
-            require(info.st_size <= limit and total <= MAX_BATCH, 'batch_size_limit')
+            require(info.st_size <= MAX_FILE and total <= MAX_BATCH, 'batch_size_limit')
             if not read:
                 return
             if relative in ('manifest.json', 'receipt.json'):
@@ -267,13 +252,11 @@ def walk_batch(path, batch, allow, owner=None, destination=None, read=True):
             else:
                 target = None if destination is None else destination / relative
                 rows[relative] = (stream(fd, info.st_size, target), info.st_size)
-            if pinned and info.st_size == pinned[1]:
-                require(rows[relative][0] == pinned[0], 'oversize_not_pinned')
         finally:
             os.close(fd)
     if read:
         # 先只看 fstat 把大小、數量界線走一遍，超界在讀任何內容之前就拒。
-        walk_batch(path, batch, allow, owner, read=False)
+        walk_batch(path, owner, read=False)
         if destination is not None:
             os.mkdir(destination, 0o700)
     visit(None, str(path), '')
@@ -331,7 +314,6 @@ def check_mounts(config):
         info = volume_info(path)
         require(info.get('MountPoint') == str(path), 'mount_missing')
         require(info.get('VolumeUUID') == mount['volumeUUID'], 'mount_identity_mismatch')
-        require(info.get('GlobalPermissionsEnabled') is True, 'mount_ownership_disabled')
     for key in ['exports', 'state', 'spool']:
         require(any(inside(config[key], m['path']) for m in config['mounts']) or not config[key].is_relative_to('/Volumes'),
                 'path_not_on_checked_mount')
@@ -343,7 +325,8 @@ def taipei():
 
 def trusted(path):
     info = os.lstat(path)
-    require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022, 'program_or_config_not_root_owned')
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and not info.st_mode & 0o022,
+            'program_or_config_not_private')
 
 
 def quoted(path):
@@ -373,15 +356,10 @@ def child(kind, config, config_path, run_id):
     if darwin():
         argv = [SANDBOX, '-p', profile(kind, config, run_id)] + argv
     home = config['spool'] if kind == 'collect' else config['state']
-    options = {}
-    if os.geteuid() == 0:
-        account = pwd.getpwnam(config['collectUser' if kind == 'collect' else 'pushUser'])
-        require(account.pw_uid != 0, 'service_account_is_root')
-        options = {'user': account.pw_uid, 'group': account.pw_gid, 'extra_groups': []}
     env = {'PATH': '/usr/bin:/bin:/usr/sbin:/sbin', 'LANG': 'C.UTF-8', 'HOME': str(home), 'TMPDIR': str(home),
            'TZ': 'Asia/Taipei'}
     try:
-        result = subprocess.run(argv, env=env, cwd='/', capture_output=True, text=True, timeout=TIMEOUT[kind], **options)
+        result = subprocess.run(argv, env=env, cwd='/', capture_output=True, text=True, timeout=TIMEOUT[kind])
     except subprocess.TimeoutExpired:
         return 124, kind + '_timeout', ''
     last = {}
@@ -397,11 +375,9 @@ def child(kind, config, config_path, run_id):
 
 def run(config_path):
     require(darwin() or not REQUIRE_DARWIN, 'macos_required')
-    if os.geteuid() == 0:
-        trusted(Path(__file__).resolve())
-        trusted(config_path)
-    elif REQUIRE_DARWIN:
-        raise RuntimeError('root_required')
+    require(os.geteuid() != 0, 'root_refused')
+    trusted(Path(__file__).resolve())
+    trusted(config_path)
     config = load_config(config_path)
     require(taipei(), 'timezone_not_taipei')
     config['lock'].parent.mkdir(mode=0o700, exist_ok=True)
@@ -412,11 +388,10 @@ def run(config_path):
         except BlockingIOError:
             raise RuntimeError('overlap_refused')
         check_mounts(config)
-        if os.geteuid() == 0:
-            for key, user in [('spool', 'collectUser'), ('state', 'pushUser')]:
-                info = os.lstat(config[key])
-                require(stat.S_ISDIR(info.st_mode) and info.st_uid == pwd.getpwnam(config[user]).pw_uid
-                        and stat.S_IMODE(info.st_mode) == 0o700, key + '_owner_or_mode')
+        for key in ['spool', 'state']:
+            info = os.lstat(config[key])
+            require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid()
+                    and stat.S_IMODE(info.st_mode) == 0o700, key + '_owner_or_mode')
         run_id = time.strftime('%Y%m%dT%H%M%S%z') + '-' + uuid.uuid4().hex[:8]
         emit({'phase': 'start', 'runId': run_id})
         code, why, _ = child('collect', config, config_path, run_id)
@@ -460,9 +435,8 @@ def collect(config, run_id):
                 continue
             require(BATCH.fullmatch(name), 'invalid_batch_name:' + name[:80])
             try:
-                rows, raws, directories, before = walk_batch(exports / name, name, config['oversizeEvents'], owner,
-                                                             partial / 'ledger' / name)
-                after = walk_batch(exports / name, name, config['oversizeEvents'], owner, read=False)[3]
+                rows, raws, directories, before = walk_batch(exports / name, owner, partial / 'ledger' / name)
+                after = walk_batch(exports / name, owner, read=False)[3]
                 require(before == after, 'source_changed')
                 validate(rows, raws, directories)
             except (RuntimeError, OSError, ValueError, KeyError, TypeError, AttributeError) as error:
@@ -498,7 +472,7 @@ class Pusher:
                        'ClearAllForwardings=yes', 'UpdateHostKeys=no']:
             ssh += ['-o', option]
         self.env = {'PATH': '/usr/bin:/bin', 'HOME': str(self.state), 'LANG': 'C.UTF-8', 'GIT_CONFIG_GLOBAL': '/dev/null',
-                    'GIT_CONFIG_NOSYSTEM': '1', 'GIT_TERMINAL_PROMPT': '0', 'GIT_SSH_COMMAND': ' '.join(ssh),
+                    'GIT_CONFIG_NOSYSTEM': '1', 'GIT_TERMINAL_PROMPT': '0', 'GIT_SSH_COMMAND': ' '.join(shlex.quote(part) for part in ssh),
                     'TMPDIR': str(self.state)}
 
     def git(self, *args, cwd=None, codes=(0,), binary=False):
@@ -595,7 +569,7 @@ def load_package(config, run_id):
     require(sorted(os.listdir(package)) == ['collect.json', 'ledger'], 'package_unexpected_entries')
     require(sorted(os.listdir(package / 'ledger')) == names, 'package_unexpected_entries')
     for row in summary['ledger']:
-        rows, raws, directories, _ = walk_batch(package / 'ledger' / row['batch'], row['batch'], config['oversizeEvents'])
+        rows, raws, directories, _ = walk_batch(package / 'ledger' / row['batch'])
         validate(rows, raws, directories)
         require(tree_sha(rows) == row['treeSha256'] and len(rows) == row['files'], 'package_changed')
         row['rows'] = rows
@@ -613,6 +587,9 @@ def push(config, run_id):
         write_new(claims / run_id, b'')          # 原子領取：同一輪只推一次，重放即拒。
     except FileExistsError:
         raise RuntimeError('replay_refused')
+    key = os.lstat(config['key'])
+    require(stat.S_ISREG(key.st_mode) and key.st_uid == os.geteuid() and stat.S_IMODE(key.st_mode) == 0o600,
+            'deploy_key_mode')
     package, summary = load_package(config, run_id)
     pusher = Pusher(config)
     repo = pusher.repository()
@@ -706,20 +683,13 @@ def audit(config):
             continue
         try:
             require(BATCH.fullmatch(name), 'invalid_batch_name')
-            # audit 先不套 16 MiB：要把超大事件列出來給 HA 核對後釘進 oversizeEvents。
-            allow = {}
-            raws = {r: read_small(exports / name / r) for r in ('manifest.json', 'receipt.json')}
-            manifest = json.loads(raws['manifest.json'], object_pairs_hook=unique)
-            for row in manifest.get('files', []):
-                if isinstance(row, dict) and type(row.get('bytes')) is int and MAX_FILE < row['bytes'] <= PINNED_EVENT:
-                    allow[(name, 'events/' + str(row.get('path')))] = (row.get('sha256'), row['bytes'])
-            rows, raws, directories, _ = walk_batch(exports / name, name, allow)
+            rows, raws, directories, _ = walk_batch(exports / name)
             manifest = validate(rows, raws, directories)
             for row in manifest['files']:
                 require(row['path'] not in exported, 'exported_twice:' + row['path'])
             for row in manifest['files']:
                 exported[row['path']] = (row, name)
-                if row['bytes'] > MAX_FILE:
+                if row['bytes'] > LINUX_MAX_FILE:
                     oversize.append({'batch': name, 'path': row['path'], 'sha256': row['sha256'], 'bytes': row['bytes']})
             batches.append(name)
         except (RuntimeError, OSError, ValueError, KeyError, TypeError, AttributeError) as error:
@@ -749,7 +719,7 @@ def audit(config):
               'lastBatch': batches[-1] if batches else None, 'exportedEvents': len(exported),
               'exportedSetSha256': sha(''.join(f'{p}\n' for p in sorted(exported)).encode()),
               'exportedBytes': sum(r['bytes'] for r, _ in exported.values()), 'ledgerEventsNotYetExported': pending,
-              'oversizeEvents': oversize, 'problems': problems,
+              'eventsOverLinux16MiB': oversize, 'problems': problems,
               'missingSample': missing[:5], 'mismatchedSample': mismatched[:5]}
     emit(report)
     return 0 if not problems else 1

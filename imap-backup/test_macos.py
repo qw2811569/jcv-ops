@@ -65,7 +65,7 @@ class Case(unittest.TestCase):
         self.app.taipei = lambda: True
         self.app.is_mount = lambda path: Path(path) == self.root / 'vol'
         self.uuid = '11111111-2222-3333-4444-555555555555'
-        self.volume = {'MountPoint': str(self.root / 'vol'), 'VolumeUUID': self.uuid, 'GlobalPermissionsEnabled': True}
+        self.volume = {'MountPoint': str(self.root / 'vol'), 'VolumeUUID': self.uuid}
         self.app.volume_info = lambda path: dict(self.volume)
         vol = self.root / 'vol'
         self.data = vol / 'var/lib/jcv-imap'
@@ -76,8 +76,9 @@ class Case(unittest.TestCase):
         for path in [self.exports, self.ledger, self.spool, self.state]:
             path.mkdir(parents=True, mode=0o700)
             path.chmod(0o700)
-        (self.root / 'keys').mkdir()
-        self.pinned = []
+        (self.root / 'keys').mkdir(mode=0o700)
+        (self.root / 'keys/deploy_key').write_bytes(b'not a key\n')
+        (self.root / 'keys/deploy_key').chmod(0o600)
         git('init', '-q', '--bare', '-b', 'data/imap-daily', str(self.remote))
         seed = self.root / 'seed'
         git('init', '-q', '-b', 'data/imap-daily', str(seed))
@@ -98,11 +99,11 @@ class Case(unittest.TestCase):
                  'ledger': str(self.ledger), 'mounts': [{'path': str(self.root / 'vol'), 'volumeUUID': self.uuid}],
                  'spool': str(self.spool), 'state': str(self.state), 'lock': str(self.root / 'lock/run.lock'),
                  'key': str(self.root / 'keys/deploy_key'), 'knownHosts': str(HERE / 'known_hosts.github'),
-                 'remote': str(self.remote), 'dailyGate': None, 'collectUser': '_jcvimapcollect',
-                 'pushUser': '_jcvimappush', 'oversizeEvents': self.pinned}
+                 'remote': str(self.remote), 'dailyGate': None}
         value.update(change)
         path = self.root / 'config.json'
         path.write_text(json.dumps(value))
+        path.chmod(0o644)
         return path
 
     def batch(self, stamp='20261125T001529', tail='494e4724', events=({'n': 1},), big=None, kind='daily', ledger=True):
@@ -128,9 +129,6 @@ class Case(unittest.TestCase):
         for item in [path, *path.rglob('*')]:
             item.chmod(0o700 if item.is_dir() else 0o600)
         return path, rows
-
-    def pin(self, path, row):
-        self.pinned.append({'batch': path.name, 'path': row['path'], 'sha256': row['sha256'], 'bytes': row['bytes']})
 
     def run_app(self, *argv):
         out, err = io.StringIO(), io.StringIO()
@@ -172,7 +170,7 @@ class Contract(Case):
         except Exception as error:
             results.append(linux.reason(error))
         try:
-            rows, raws, directories, _ = self.app.walk_batch(path, path.name, {}, owner)
+            rows, raws, directories, _ = self.app.walk_batch(path, owner)
             self.app.validate(rows, raws, directories)
             results.append('ok')
         except Exception as error:
@@ -198,36 +196,28 @@ class Contract(Case):
         (path / 'receipt.json').chmod(0o644)
         self.assertEqual(self.both(path), ['private_mode_required'] * 2)
 
-    def test_big_event_linux_refuses_macos_only_when_pinned(self):
+    def test_big_event_linux_refuses_macos_keeps_whole(self):
         path, rows = self.batch(events=(), big=BIG)
-        self.assertEqual(self.both(path)[0], 'batch_size_limit')
-        self.assertEqual(self.both(path)[1], 'batch_size_limit')     # 沒釘：macOS 仍守 16 MiB
-        allow = {(path.name, 'events/' + rows[0]['path']): (rows[0]['sha256'], BIG)}
-        result, raws, directories, _ = self.app.walk_batch(path, path.name, allow, (os.getuid(), os.getgid()))
+        self.assertEqual(self.both(path), ['batch_size_limit', 'ok'])
+        result, raws, directories, _ = self.app.walk_batch(path, (os.getuid(), os.getgid()))
         self.app.validate(result, raws, directories)
         self.assertEqual(result['events/' + rows[0]['path']], (rows[0]['sha256'], BIG))
-        wrong = {key: ('0' * 64, BIG) for key in allow}
-        with self.assertRaisesRegex(RuntimeError, 'oversize_not_pinned'):
-            self.app.walk_batch(path, path.name, wrong, None)
-        other = {key: (rows[0]['sha256'], BIG + 1) for key in allow}
-        with self.assertRaisesRegex(RuntimeError, 'batch_size_limit'):
-            self.app.walk_batch(path, path.name, other, None)
 
-    def test_batch_total_and_pinned_ceiling_unchanged(self):
+    def test_single_file_and_batch_ceilings(self):
         path, rows = self.batch(events=())
         events = path / 'events/daily'
         events.mkdir(mode=0o700, exist_ok=True)
-        allow = {}
-        for index in range(3):      # 3 × 60 MiB 稀疏檔 > 128 MiB；fstat 先擋，不需真的讀
-            name = f'{index:064x}.json'
-            with open(events / name, 'wb') as handle:
-                handle.truncate(60 * 1024 * 1024)
-            allow[(path.name, 'events/daily/' + name)] = (index, 60 * 1024 * 1024)
+        over = events / ('0' * 64 + '.json')
+        with open(over, 'wb') as handle:      # 稀疏檔：fstat 先擋，不需真的讀
+            handle.truncate(64 * 1024 * 1024 + 1)
         with self.assertRaisesRegex(RuntimeError, 'batch_size_limit'):
-            self.app.walk_batch(path, path.name, allow, None)
-        self.pinned = [{'batch': path.name, 'path': 'daily/' + 'a' * 64 + '.json', 'sha256': 'a' * 64,
-                        'bytes': 64 * 1024 * 1024 + 1}]
-        self.assertEqual(self.run_app('audit', '--config', str(self.config()))[1]['reasonCode'], 'config_oversize')
+            self.app.walk_batch(path)
+        over.unlink()
+        for index in range(3):                # 3 × 60 MiB > 128 MiB
+            with open(events / f'{index:064x}.json', 'wb') as handle:
+                handle.truncate(60 * 1024 * 1024)
+        with self.assertRaisesRegex(RuntimeError, 'batch_size_limit'):
+            self.app.walk_batch(path)
 
 
 class Config(Case):
@@ -236,12 +226,12 @@ class Config(Case):
                  'remote_not_allowed': {'remote': 'git@github.com:someone/else.git'},
                  'daily_gate_not_supported_yet': {'dailyGate': '/opt/jcv-imap/bin/imap-reader-gate.py'},
                  'config_paths_overlap': {'spool': str(self.data / 'spool')},
-                 'config_same_user': {'pushUser': '_jcvimapcollect'},
                  'config_sources_outside_data': {'exports': str(self.root / 'spool')},
-                 'config_keys': {'extra': 1}}
+                 'config_keys': {'extra': 1},
+                 'config_keys ': {'collectUser': '_jcvimapcollect'}}
         for code, change in cases.items():
             with self.subTest(code=code):
-                self.assertEqual(self.run_app('audit', '--config', str(self.config(**change)))[1]['reasonCode'], code)
+                self.assertEqual(self.run_app('audit', '--config', str(self.config(**change)))[1]['reasonCode'], code.strip())
         link = self.root / 'link'
         link.symlink_to(self.spool)
         self.assertEqual(self.run_app('audit', '--config', str(self.config(spool=str(link))))[1]['reasonCode'],
@@ -249,9 +239,8 @@ class Config(Case):
 
 
 class Run(Case):
-    def test_round_trip_with_pinned_big_event_then_no_change(self):
+    def test_round_trip_with_big_event_then_no_change(self):
         big, rows = self.batch('20261128T002600', 'e903812f', events=({'k': 1},), big=BIG)
-        self.pin(big, rows[1])
         small, _ = self.batch()
         (self.exports / '.pending-abc').mkdir(mode=0o700)
         (self.exports / '.export.lock').write_bytes(b'')
@@ -288,9 +277,6 @@ class Run(Case):
         self.app.is_mount = lambda path: True
         self.volume['VolumeUUID'] = '99999999-2222-3333-4444-555555555555'
         self.assertEqual(self.run_once()[1]['reasonCode'], 'mount_identity_mismatch')
-        self.volume['VolumeUUID'] = self.uuid
-        self.volume['GlobalPermissionsEnabled'] = False
-        self.assertEqual(self.run_once()[1]['reasonCode'], 'mount_ownership_disabled')
         self.assertEqual((self.sealed(), self.log()), ([], ['seed']))
 
     def test_overlap_is_refused(self):
@@ -311,11 +297,21 @@ class Run(Case):
         self.assertEqual((self.sealed(), self.log()), ([], ['seed']))
         self.assertFalse((self.state / 'claims').exists())
 
-    def test_unpinned_big_event_fails_collect_not_skipped(self):
-        self.batch('20261128T002600', 'e903812f', big=BIG)
+    def test_over_64mib_event_fails_collect_not_skipped(self):
+        path, _ = self.batch('20261128T002600', 'e903812f')
+        over = path / 'events/daily' / ('0' * 64 + '.json')
+        with open(over, 'wb') as handle:
+            handle.truncate(64 * 1024 * 1024 + 1)
+        over.chmod(0o600)
         self.batch()
         last = self.run_once()[1]
         self.assertEqual(last['reasonCode'], 'collect_failed:batch_size_limit:batch-20261128T002600+0800-e903812f')
+        self.assertEqual((self.sealed(), self.log()), ([], ['seed']))
+
+    def test_deploy_key_must_be_0600(self):
+        self.batch()
+        (self.root / 'keys/deploy_key').chmod(0o644)
+        self.assertEqual(self.run_once()[1]['reasonCode'], 'push_failed:deploy_key_mode')
         self.assertEqual(self.log(), ['seed'])
 
     def test_unpushed_commits_survive_offline_and_go_out_next_run(self):
@@ -453,14 +449,14 @@ class PushBoundary(Case):
 
 
 class Audit(Case):
-    def test_reports_exported_set_and_oversize(self):
+    def test_reports_exported_set_and_big_events(self):
         big, rows = self.batch('20261128T002600', 'e903812f', events=({'k': 1},), big=BIG)
         self.batch()
         (self.ledger / 'daily' / ('f' * 64 + '.json')).write_bytes(b'{}')
         code, report, out = self.run_app('audit', '--config', str(self.config()))
         self.assertEqual((code, report['status']), (0, 'PASS'), out)
         self.assertEqual((report['batches'], report['exportedEvents'], report['ledgerEventsNotYetExported']), (2, 3, 1))
-        self.assertEqual(report['oversizeEvents'], [{'batch': big.name, 'path': rows[1]['path'],
+        self.assertEqual(report['eventsOverLinux16MiB'], [{'batch': big.name, 'path': rows[1]['path'],
                                                      'sha256': rows[1]['sha256'], 'bytes': BIG}])
         self.assertEqual(report['lastBatch'], 'batch-20261128T002600+0800-e903812f')
 
@@ -480,45 +476,56 @@ class Audit(Case):
         self.assertTrue(report['problems'][0]['reason'].startswith('exported_twice:'))
 
 
-class RootMode(Case):
-    """以 mock 模擬 root：子程序一定降成各自帳號、清空附加群組；設定或程式不是 root 擁有就拒。"""
+class SameUser(Case):
+    """一般帳號版：拒絕 root；程式、設定、spool、state 都要是本人擁有且別人不能寫。"""
 
-    def test_children_drop_to_separate_accounts(self):
+    def test_root_is_refused(self):
+        from unittest import mock
+        with mock.patch.object(self.app.os, 'geteuid', return_value=0):
+            self.assertEqual(self.run_once()[1]['reasonCode'], 'root_refused')
+        self.assertEqual(self.sealed(), [])
+
+    def test_writable_config_or_program_is_refused(self):
+        config = self.config()
+        config.chmod(0o666)
+        self.assertEqual(self.run_app('run', '--config', str(config))[1]['reasonCode'], 'program_or_config_not_private')
+        config.chmod(0o644)
+        self.program.chmod(0o664)
+        self.assertEqual(self.run_once()[1]['reasonCode'], 'program_or_config_not_private')
+        self.program.chmod(0o644)
+        self.spool.chmod(0o750)
+        self.assertEqual(self.run_once()[1]['reasonCode'], 'spool_owner_or_mode')
+        self.assertEqual(self.log(), ['seed'])
+
+    def test_children_run_without_account_switch(self):
         from unittest import mock
         config = self.app.load_config(self.config())
-        accounts = {'_jcvimapcollect': (461, 461), '_jcvimappush': (462, 462)}
         seen = []
 
         def fake_run(argv, **kwargs):
             seen.append((argv, kwargs))
-            return subprocess.CompletedProcess(argv, 0, '{"status": "ok"}\n', '')
-        with mock.patch.object(self.app.os, 'geteuid', return_value=0), \
-                mock.patch.object(self.app.pwd, 'getpwnam',
-                                  side_effect=lambda n: mock.Mock(pw_uid=accounts[n][0], pw_gid=accounts[n][1])), \
-                mock.patch.object(self.app.subprocess, 'run', side_effect=fake_run):
+            return subprocess.CompletedProcess(argv, 0, '', '')
+        with mock.patch.object(self.app.subprocess, 'run', side_effect=fake_run):
             self.app.child('collect', config, self.root / 'config.json', '20261201T170500+0800-aaaaaaaa')
             self.app.child('push', config, self.root / 'config.json', '20261201T170500+0800-aaaaaaaa')
-        (collect_argv, collect), (push_argv, push) = seen
-        self.assertEqual((collect['user'], collect['group'], collect['extra_groups']), (461, 461, []))
-        self.assertEqual((push['user'], push['group'], push['extra_groups']), (462, 462, []))
-        self.assertEqual(collect['env']['HOME'], str(self.spool))
-        self.assertNotIn('GIT_SSH_COMMAND', push['env'])
+        for argv, kwargs in seen:
+            self.assertFalse({'user', 'group', 'extra_groups'} & set(kwargs))
         if DARWIN:
-            self.assertEqual(collect_argv[0], '/usr/bin/sandbox-exec')
-            self.assertIn('(deny network*)', collect_argv[2])
-            self.assertNotIn('(deny network*)', push_argv[2])
-        accounts['_jcvimappush'] = (0, 0)
-        with mock.patch.object(self.app.os, 'geteuid', return_value=0), \
-                mock.patch.object(self.app.pwd, 'getpwnam',
-                                  side_effect=lambda n: mock.Mock(pw_uid=accounts[n][0], pw_gid=accounts[n][1])):
-            with self.assertRaisesRegex(RuntimeError, 'service_account_is_root'):
-                self.app.child('push', config, self.root / 'config.json', '20261201T170500+0800-aaaaaaaa')
+            self.assertIn('(deny network*)', seen[0][0][2])
+            self.assertNotIn('(deny network*)', seen[1][0][2])
 
-    def test_root_run_requires_root_owned_program_and_config(self):
-        from unittest import mock
-        with mock.patch.object(self.app.os, 'geteuid', return_value=0):
-            self.assertEqual(self.run_once()[1]['reasonCode'], 'program_or_config_not_root_owned')
-        self.assertEqual(self.sealed(), [])
+
+class SshCommand(Case):
+    def test_paths_with_spaces_stay_one_argument(self):
+        folder = self.root / 'Application Support'
+        folder.mkdir()
+        config = self.app.load_config(self.config(key=str(folder / 'deploy_key'),
+                                                  knownHosts=str(folder / 'known_hosts')))
+        import shlex
+        argv = shlex.split(self.app.Pusher(config).env['GIT_SSH_COMMAND'])
+        self.assertEqual(argv[:4], ['/usr/bin/ssh', '-F', '/dev/null', '-i'])
+        self.assertEqual(argv[4], str(folder / 'deploy_key'))
+        self.assertIn('UserKnownHostsFile=' + str(folder / 'known_hosts'), argv)
 
 
 class Platform(Case):
@@ -565,9 +572,11 @@ class Platform(Case):
         subprocess.run(['/usr/bin/plutil', '-lint', str(path)], check=True, capture_output=True)
         plist = plistlib.loads(path.read_bytes())
         self.assertEqual(plist['StartCalendarInterval'], [{'Hour': 17, 'Minute': 5}, {'Hour': 23, 'Minute': 20}])
-        self.assertEqual(plist['ProgramArguments'], ['/usr/bin/python3', '-IB', '/Library/JCV/imap-backup/macos-backup.py',
-                                                     'run', '--config', '/Library/JCV/imap-backup/config.json'])
-        self.assertEqual((plist['UserName'], plist['RunAtLoad']), ('root', False))
+        home = '/Users/chenkuichen/Library/Application Support/jcv-imap-backup/'
+        self.assertEqual(plist['ProgramArguments'], ['/usr/bin/python3', '-IB', home + 'macos-backup.py',
+                                                     'run', '--config', home + 'config.json'])
+        self.assertFalse(plist['RunAtLoad'])
+        self.assertNotIn('UserName', plist)
 
     def test_plist_static_fields_everywhere(self):
         plist = plistlib.loads((HERE / 'macos/tw.jcv.imap-backup.plist').read_bytes())
@@ -578,7 +587,7 @@ class Platform(Case):
         linux = (HERE / 'imap-backup.py').read_text()
         self.assertIn("MAX_FILE, MAX_BATCH, MAX_ENTRIES = 16 * 1024 * 1024, 128 * 1024 * 1024, 40000", linux)
         self.assertEqual((self.app.MAX_FILE, self.app.MAX_BATCH, self.app.MAX_ENTRIES),
-                         (16 * 1024 * 1024, 128 * 1024 * 1024, 40000))
+                         (64 * 1024 * 1024, 128 * 1024 * 1024, 40000))
 
 
 if __name__ == '__main__':

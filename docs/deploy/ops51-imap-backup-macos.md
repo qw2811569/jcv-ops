@@ -1,60 +1,62 @@
-# OPS-51 操作卡：mac-mini 每日備份（macOS 版，交 HA）
+# OPS-51 操作卡：mac-mini 每日備份（一般帳號 LaunchAgent，交 HA）
 
-**本卡由 HA 在 mac-mini 照抄執行。** 程式：`imap-backup/macos-backup.py`；排程：`imap-backup/macos/tw.jcv.imap-backup.plist`。Linux 版 `imap-backup.py`、systemd unit 和控制指紋 `C` 都沒改，OPS-41 卡照舊。不要拿 OPS-41 的 B9 `verify`（systemd journal）來驗 macOS，本卡用 M 段的收據驗。
+**本卡由 HA 在 mac-mini 照抄執行，全程用一般帳號 `chenkuichen`。** 不用 root、LaunchDaemon，也不建系統帳號；只有 M3 放金鑰那一步需要 `sudo` 讀快照。程式：`imap-backup/macos-backup.py`。排程：`imap-backup/macos/tw.jcv.imap-backup.plist`（`~/Library/LaunchAgents`，台北 17:05／23:20）。不需要新套件，只用 `/usr/bin/python3`、`/usr/bin/git`、`/usr/bin/ssh`、`/usr/bin/sandbox-exec`、`/usr/sbin/diskutil`。Linux 版 `imap-backup.py`、systemd unit 和控制指紋 `C` 都沒改，OPS-41 卡照舊。不要拿 OPS-41 的 B9 `verify`（systemd journal）驗 macOS。
 
-每一步都要核對預期結果，不符就停下，把收據回報到 `/Volumes/JCV-Projects/tools/prod-requests/jcv-ops-imap-daily-mac-preflight.md` 的「## 結果」，不要硬做下一步。**收據不貼資料正文、金鑰或 `.env`。**
+每一步都要核對預期結果，不符就停下，把收據回報到 `/Volumes/JCV-Projects/tools/prod-requests/jcv-ops-imap-daily-mac-preflight.md` 的「## 結果」。**收據不貼資料正文、金鑰或 `.env`。** 本卡不動快照（只讀出金鑰複製一份），也不碰 reader、monitor、ledger-export 或發布器（下一階段）。
 
-## 這版做什麼、不做什麼
+## 先講清楚：隔離界線與登入依賴
 
-- 一場備份由 root 跑 `run`，流程是：核對時區為 Asia/Taipei → 取得 `run.lock`（重疊就回 `overlap_refused`，結束碼 75）→ 核對掛載卷的 UUID 與 `GlobalPermissionsEnabled` → 產生本輪 ID → 以收集帳號跑 `collect` → 以推送帳號跑 `push`。root 只負責降權和啟動子程序，不讀來源，也不讀金鑰。
-- `collect`：用 `sandbox-exec` 禁止所有網路，只能寫 spool，也讀不到 state 和金鑰。27 批全部驗過才封存成 `run-<ID>`（同檔案系統的原子 no-clobber）。**任何一批失敗，整輪就不封存、不推**，這點跟 Linux 的「部分成功也推」不同。
-- `push`：讀不到帳本來源，也讀不到其他輪的包。先原子領取本輪 ID（重放回 `replay_refused`），重驗本輪包，只推 `jcv-courses` 的 `data/imap-daily`。推完用遠端讀回驗證：commit 要等於本機 HEAD，本輪每個檔的 blob 雜湊也要對得上。沒有變更也照樣驗證。收據寫在 `state/receipts/<ID>.json`。
-- 斷網、衝突、回退時都保留未推的 commit：斷網時 commit 留在 `state/repo`，下一輪一起推；接不上遠端時，整份 clone 改名成 `repo.retired-*` 保存。
-- **每日 reader 尚未移植**：設定的 `dailyGate` 必須是 `null`，這版只備份帳本匯出批次，以及 state 裡 Linux 留下的未推 commit。reader、monitor、ledger-export 和發布器都另案處理。**這套排程跑成功，不代表上游資料已經恢復更新。**
+- **同 UID，沒有帳號級隔離。** collect、push 和 `chenkuichen` 底下的任何程式都是同一個 UID。這個帳號能讀的東西，包括金鑰、帳本工作副本、spool 和 state，同帳號的其他行程也都能讀寫。
+- **sandbox 只是行程分段。** `sandbox-exec` 讓 collect 不能連網、只能寫 spool、讀不到 state 和金鑰；push 讀不到帳本來源和其他輪的包。這只能防誤用和意外外連，**不等於權限隔離**，同 UID 的行程一樣可以繞過。
+- **登入依賴。** LaunchAgent 掛在 `gui/<uid>`，只在 `chenkuichen` 已登入時才會跑。重開機後沒登入就不跑，登出後也停。加密卷 `/Volumes/jcv-imap-recovery` 也要登入後掛上；沒掛上時每一場都回 `mount_missing`，不推。睡眠期間錯過的場次，醒來後只會合併補跑一次。
+- **macOS 隱私權限（TCC）。** launchd 啟動的 `/usr/bin/python3` 讀 `/Volumes` 下的磁碟映像，可能被系統擋下（`Operation not permitted`）。M6 會用 launchd 實跑一場來確認。被擋就停下回報：要不要給 python3 磁碟存取權限，由本人決定，本卡不自己開。
+- **失敗不會主動通知**，要看 M7 的 log 才知道。
 
-### 超大單檔的處理（批次 `batch-20261128T002600+0800-e903812f`，單檔 44,205,650 bytes）
+## 程式行為
 
-- 預設單檔上限沿用 Linux 的 16 MiB，批次上限 128 MiB、項目數上限 40000 都不變。Linux 程式完全沒改。
-- 只有設定檔 `oversizeEvents` 中逐筆釘死的事件，可以放寬到 64 MiB，四個欄位（批次、路徑、sha256、bytes）必須全部相符。64 MiB 低於 GitHub 單檔 100 MiB 的硬上限。這類事件以串流方式複製，邊複製邊核 sha256；推上遠端後會再核 blob。數值不符時回 `oversize_not_pinned` 或 `batch_size_limit`，整輪失敗，不跳過、不截斷，也不改寫歷史批次。
-- 釘死的值只能從 M4 `audit` 回 `PASS` 的輸出抄，不能自己猜。
-- 還原路徑：直接從 `data/imap-daily` 的 `ledger/batch-…/` 取原檔 bytes，交給 P4 的 `scripts/imap/ledger-export-intake.mjs` 處理（該工具沒有單檔上限，作法見 OPS-41 卡 E 段）。舊開發機的 `read-exports.py`／`pull-exports.py` 有 16 MiB 上限，但不在這條路徑上，不要拿它們還原這一批。
+- `run`：拒絕 root；先核對程式和設定檔只有本人可寫（不能 group 或 others 可寫）；再核對時區 Asia/Taipei、取得 `run.lock`（重疊回 `overlap_refused`，結束碼 75）、核對 `/Volumes/jcv-imap-recovery` 的 VolumeUUID；最後產生本輪 ID，依序跑 collect 和 push。
+- `collect`：每一批先只看 fstat 核對上限，再以不跟隨 symlink 的方式串流複製、核 sha256、再走一次 stat 核對來源沒變，合約與 Linux `validate` 相同。全部批次都通過，才用 `renamex_np(RENAME_EXCL)` 把 `.partial-<ID>` 封成 `run-<ID>`（原子 no-clobber）。**任何一批失敗，整輪就不封存、不推。**
+- `push`：金鑰必須是本人擁有的 `0600` 檔。先原子領取本輪 ID（重放回 `replay_refused`），重驗本輪包，只推 `jcv-courses` 的 `data/imap-daily`（一般 push，不 force）。推完讀回遠端驗證：commit 要等於本機 HEAD，本輪每個檔的 blob 雜湊也要相符；沒有變更也照驗。收據寫在 `state/receipts/<ID>.json`。
+- 未推的 commit 會保留：斷網時 commit 留在 `state/repo`，下一輪一起推；接不上遠端時，整份 clone 改名成 `repo.retired-*` 保存。
+- `audit`：唯讀，核對帳本 hash、既有匯出 manifest／receipt 和已匯出集合，不寫游標。
+- **單檔上限**：macOS 一律 64 MiB（低於 GitHub 100 MiB 的硬上限），批次 128 MiB、項目數 40000 與 Linux 相同。11/28 那一檔 44,205,650 bytes 會完整保留。超過上限整輪失敗，不跳過、不截斷。Linux 版仍是 16 MiB。還原時從 `data/imap-daily` 的 `ledger/batch-…/` 取原檔，交給 P4 `ledger-export-intake.mjs`（沒有單檔上限）；不要用有 16 MiB 上限的 `read-exports.py`／`pull-exports.py`。
+- **每日 reader 尚未移植**：設定的 `dailyGate` 必須是 `null`，這版只備份帳本批次，以及 state 裡 Linux 留下的未推 commit。**這套排程跑成功，不代表上游資料已經恢復更新。**
 
-## M0 變數（每開一個新終端機都要重貼）
-
-`WORK` 填 preflight 印出的 `WORK=` 路徑，`VOL` 填它所在的加密卷掛載點。
+## M0 固定路徑（每開一個新終端機都要重貼）
 
 ```sh
 OPS_REPO=/Volumes/JCV-Projects/app/jcv-ops
-VOL='/Volumes/請填加密卷'
-WORK='/Volumes/請填加密卷/jcv-imap-daily.XXXXXXXX'
-PROG=/Library/JCV/imap-backup
-CONF=$PROG/config.json
-CU=_jcvimapcollect; PU=_jcvimappush; CUID=461; PUID=462
+VOL=/Volumes/jcv-imap-recovery
+WORK=/Volumes/jcv-imap-recovery/jcv-imap-daily.zP1JmqJl
 DATA="$WORK/var/lib/jcv-imap"; EXP="$DATA/ledger-exports"; LEDGER="$DATA/prediction-ledger"
 STATE="$WORK/var/lib/jcv-imap-backup"; SPOOL="$WORK/macos-spool"
-KEYDIR=/private/var/db/jcv-imap-backup-push; KEY=$KEYDIR/deploy_key
-LOCK=/private/var/db/jcv-imap-backup/run.lock
-RUN() { sudo /usr/bin/python3 -IB "$PROG/macos-backup.py" "$@" --config "$CONF"; }
+PROG="/Users/chenkuichen/Library/Application Support/jcv-imap-backup"
+CONF="$PROG/config.json"; KEY="$PROG/keys/deploy_key"; LOCK="$PROG/run.lock"
+LOGDIR=/Users/chenkuichen/Library/Logs/jcv-imap-backup
+AGENT=/Users/chenkuichen/Library/LaunchAgents/tw.jcv.imap-backup.plist
+RUN() { /usr/bin/python3 -IB "$PROG/macos-backup.py" "$@" --config "$CONF"; }
+G() { /usr/bin/env -i PATH=/usr/bin:/bin HOME="$STATE" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+  GIT_SSH_COMMAND="/usr/bin/ssh -F /dev/null -i '$KEY' -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o 'UserKnownHostsFile=$PROG/known_hosts'" \
+  /usr/bin/git -C "$STATE/repo" "$@"; }
 ```
 
 ## M1 前置檢查（唯讀）
 
 ```sh
+test "$(id -un)" = chenkuichen && echo USER_OK
 readlink /etc/localtime | grep -q '/zoneinfo/Asia/Taipei$' && echo TZ_OK
 /usr/bin/python3 -c 'import sys; assert sys.version_info >= (3, 9); print("PY_OK", sys.version.split()[0])'
 /usr/bin/git --version && test -x /usr/bin/sandbox-exec && echo TOOLS_OK
 /usr/sbin/diskutil info -plist "$VOL" | plutil -extract VolumeUUID raw -
-/usr/sbin/diskutil info -plist "$VOL" | plutil -extract GlobalPermissionsEnabled raw -
 test -d "$EXP" && test -d "$LEDGER" && test -d "$STATE/repo/.git" && echo PATHS_OK
-pmset -g | grep -E ' sleep '
+stat -f '%Su %Sp %N' "$STATE" "$EXP"
+test "$(find "$EXP" \( -type f -o -type d \) -exec stat -f '%u:%g' {} + | sort -u | wc -l | tr -d ' ')" = 1 && echo EXPORT_OWNER_UNIFORM
+test -z "$(find "$EXP" -type d ! -perm 0700)$(find "$EXP" -type f ! -perm 0600)" && echo EXPORT_MODE_OK
 ```
 
-預期結果：印出 `TZ_OK`、`PY_OK 3.9+`、`TOOLS_OK` 和 `PATHS_OK`，並且印出一行 UUID，記為 `VOLUUID`。
+預期結果：印出 `USER_OK`、`TZ_OK`、`PY_OK 3.9+`、`TOOLS_OK`、`PATHS_OK`、`EXPORT_OWNER_UNIFORM`、`EXPORT_MODE_OK`；印出一行 UUID，記為 `VOLUUID`；`stat` 顯示兩個目錄的擁有者都是 `chenkuichen`。
 
-- 時區不對：用 `sudo systemsetup -settimezone Asia/Taipei` 改好，再重跑 M1。
-- `GlobalPermissionsEnabled` 是 `false`：跑 `sudo diskutil enableOwnership "$VOL"` 後重跑 M1。沒開這個選項，帳號隔離就無效，程式會回 `mount_ownership_disabled`。
-- 系統睡眠（`sleep` 不是 0）會讓排程延到醒來才跑。是否要關閉睡眠由 HA 決定，但要記下目前設定。
-- 加密卷沒掛上時，每一場都會回 `mount_missing`，不會推。重開機後要記得重新掛載。
+任何一項不符就停下回報。不要 `chmod` 或 `chown` 匯出批次：collect 會核對原本的 0700／0600 與擁有者一致，改了就不是原件。時區不對時，由本人確認後再改。
 
 ## M2 拉主線、跑離線測試
 
@@ -65,126 +67,82 @@ cd "$OPS_REPO" && test "$(git branch --show-current)" = main && test -z "$(git s
 
 預期：`git pull` 回 `Fast-forward` 或 `Already up to date`；測試最後一行是 `OK`。
 
-## M3 建帳號、目錄、權限（寫入 mac-mini，排程仍關）
+## M3 放程式、目錄、金鑰、設定（只寫本機，排程仍關）
 
 ```sh
-id "$CU" 2>/dev/null || id "$PU" 2>/dev/null && { echo STOP_ACCOUNT_EXISTS; false; }
-test -z "$(dscl . -search /Users UniqueID $CUID)$(dscl . -search /Users UniqueID $PUID)$(dscl . -search /Groups PrimaryGroupID $CUID)$(dscl . -search /Groups PrimaryGroupID $PUID)" || { echo STOP_ID_TAKEN; false; }
-for spec in "$CU $CUID" "$PU $PUID"; do
-  set -- $spec
-  sudo dscl . -create /Groups/$1 && sudo dscl . -create /Groups/$1 PrimaryGroupID $2 && sudo dscl . -create /Groups/$1 Password '*' &&
-  sudo dscl . -create /Users/$1 && sudo dscl . -create /Users/$1 UniqueID $2 && sudo dscl . -create /Users/$1 PrimaryGroupID $2 &&
-  sudo dscl . -create /Users/$1 UserShell /usr/bin/false && sudo dscl . -create /Users/$1 NFSHomeDirectory /var/empty &&
-  sudo dscl . -create /Users/$1 Password '*' && sudo dscl . -create /Users/$1 IsHidden 1 || { echo STOP_DSCL; break; }
-done
+umask 077
+mkdir -p "$PROG/keys" "$LOGDIR" && chmod 0700 "$PROG" "$PROG/keys" "$LOGDIR"
+test ! -e "$PROG/macos-backup.py" && install -m 0644 "$OPS_REPO/imap-backup/macos-backup.py" "$PROG/macos-backup.py"
+test ! -e "$PROG/known_hosts" && install -m 0644 "$OPS_REPO/imap-backup/known_hosts.github" "$PROG/known_hosts"
+cmp "$OPS_REPO/imap-backup/macos-backup.py" "$PROG/macos-backup.py" && echo PROGRAM_OK
+mkdir "$SPOOL" && chmod 0700 "$SPOOL" && echo SPOOL_OK
+chmod 0700 "$STATE" && echo STATE_OK
 ```
 
-`STOP_ACCOUNT_EXISTS`：帳號已經存在，表示之前跑過。不要刪除帳號，停下回報。`STOP_ID_TAKEN`：UID 或 GID 已被占用，換成其他沒人用的 4xx 數字後重跑，並在收據裡記下實際用的值。
+`install` 若因為檔案已存在而沒執行，表示之前放過。用 `cmp` 確認內容和主線相同即可，不要覆蓋。`mkdir "$SPOOL"` 失敗表示 spool 已存在，確認是本卡建的再往下。state 是快照搬來的 Linux 備份狀態，裡面可能有未推的 commit：**只改 mode，不刪除也不重建。**
 
-```sh
-sudo install -d -o root -g wheel -m 0755 /Library/JCV "$PROG"
-sudo install -o root -g wheel -m 0644 "$OPS_REPO/imap-backup/macos-backup.py" "$PROG/macos-backup.py"
-sudo install -o root -g wheel -m 0644 "$OPS_REPO/imap-backup/known_hosts.github" "$PROG/known_hosts"
-sudo install -d -o root -g wheel -m 0700 /Library/Logs/jcv-imap-backup /private/var/db/jcv-imap-backup
-sudo install -d -o "$PU" -g "$PU" -m 0700 "$KEYDIR"
-sudo install -d -o "$CU" -g "$CU" -m 0700 "$SPOOL"
-sudo chmod +a "user:$PU allow list,search,read,readattr,readextattr,readsecurity,file_inherit,directory_inherit" "$SPOOL"
-# state 是快照搬來的 Linux 備份狀態（可能有未推 commit）：只換擁有者，不刪不重建。
-sudo chown -R "$PU:$PU" "$STATE" && sudo chmod 0700 "$STATE"
-# 匯出批次保留原本的 0700/0600，只加收集帳號的唯讀 ACL；擁有者必須一致（collect 會核）。
-test "$(sudo find "$EXP" \( -type f -o -type d \) -exec stat -f '%u:%g' {} + | sort -u | wc -l | tr -d ' ')" = 1 || echo STOP_EXPORT_OWNER_MIXED
-sudo find "$EXP" -type d -exec chmod +a "user:$CU allow list,search,readattr,readextattr,readsecurity" {} +
-sudo find "$EXP" -type f -exec chmod +a "user:$CU allow read,readattr,readextattr,readsecurity" {} +
-# 只開「穿過」上層目錄的權限，不開列目錄。
-for d in "$VOL" "$WORK" "$WORK/var" "$WORK/var/lib" "$DATA"; do sudo chmod +a "user:$CU allow search" "$d"; done
-for d in "$VOL" "$WORK" "$WORK/var" "$WORK/var/lib"; do sudo chmod +a "user:$PU allow search" "$d"; done
-```
-
-`STOP_EXPORT_OWNER_MIXED`：匯出目錄裡的擁有者不一致，停下回報。不要自己 `chown` 來源。
-
-**HA 注入私有檔**：把快照裡唯一的推送金鑰放到推送帳號的私有目錄。不要印出內容，也不要用管理者自己的 SSH 金鑰代替。
+**放推送金鑰（目的地 `$KEY`，`0600`，擁有者 chenkuichen）**：從快照複製唯一的推送金鑰。快照只讀不改；不要印出金鑰內容，也不要用自己的 SSH 金鑰代替。
 
 ```sh
 SRC_KEY=/Volumes/jcv-prod-snapshot/var-lib-etc-20261130/etc/jcv-imap-backup/deploy_key
-sudo test -f "$SRC_KEY" && sudo test ! -e "$KEY" && sudo install -o "$PU" -g "$PU" -m 0600 "$SRC_KEY" "$KEY" && echo KEY_PLACED
+test ! -e "$KEY" && sudo test -f "$SRC_KEY" && sudo /bin/cat "$SRC_KEY" | (umask 077; /bin/cat > "$KEY") &&
+  chmod 0600 "$KEY" && stat -f '%Su %Sp' "$KEY" && echo KEY_PLACED
 ```
 
-找不到來源金鑰時回報缺件，不要另外產生金鑰。`backup.conf` 不需要。
+預期印出 `chenkuichen -rw-------` 和 `KEY_PLACED`。找不到來源就回報缺件，不要另外產生金鑰。`backup.conf` 不需要。
 
-**寫設定檔**：先把 M1 印出的 UUID 填進 `VOLUUID`。`oversizeEvents` 這時先留空，等 M4 通過後再填。
+**寫設定檔**：把 M1 的 UUID 填進 `VOLUUID`。
 
 ```sh
 VOLUUID='請填M1印出的UUID'
-sudo env VOL="$VOL" VOLUUID="$VOLUUID" DATA="$DATA" EXP="$EXP" LEDGER="$LEDGER" STATE="$STATE" SPOOL="$SPOOL" \
-  KEY="$KEY" LOCK="$LOCK" PROG="$PROG" CU="$CU" PU="$PU" CONF="$CONF" /usr/bin/python3 -I -c '
+env VOL="$VOL" VOLUUID="$VOLUUID" DATA="$DATA" EXP="$EXP" LEDGER="$LEDGER" STATE="$STATE" SPOOL="$SPOOL" \
+  KEY="$KEY" LOCK="$LOCK" PROG="$PROG" CONF="$CONF" /usr/bin/python3 -I -c '
 import json, os
 e = os.environ
 c = {"schema": "jcv.imap-backup-macos/v1", "exports": e["EXP"], "data": e["DATA"], "ledger": e["LEDGER"],
      "mounts": [{"path": e["VOL"], "volumeUUID": e["VOLUUID"]}], "spool": e["SPOOL"], "state": e["STATE"],
      "lock": e["LOCK"], "key": e["KEY"], "knownHosts": e["PROG"] + "/known_hosts",
-     "remote": "git@github.com:qw2811569/jcv-courses.git", "dailyGate": None,
-     "collectUser": e["CU"], "pushUser": e["PU"], "oversizeEvents": []}
+     "remote": "git@github.com:qw2811569/jcv-courses.git", "dailyGate": None}
 fd = os.open(e["CONF"], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
-os.write(fd, (json.dumps(c, indent=2) + "\n").encode()); os.close(fd)'
-sudo chown root:wheel "$CONF" && sudo chmod 0644 "$CONF" && echo CONF_WRITTEN
+os.write(fd, (json.dumps(c, indent=2) + "\n").encode()); os.close(fd)' && chmod 0644 "$CONF" && echo CONF_WRITTEN
 ```
 
-如果 `$CONF` 已經存在會直接失敗（不覆蓋舊檔）。確認舊檔是本卡寫的才能刪掉重來。設定檔裡的路徑必須是真實路徑，不能經過 symlink：`/var` 要寫成 `/private/var`；卷名有空白可以，但不能含引號或反斜線。
+`$CONF` 已存在時會直接失敗，不會覆蓋。確認舊檔是本卡寫的才能刪掉重來。設定檔不含秘密，只有路徑。
 
-## M4 先驗帳本、匯出收據與已匯出集合（唯讀）
+## M4 先離線驗帳本與游標，再驗 Git（不推）
+
+**4a 帳本、匯出收據、已匯出集合（離線、唯讀）：**
 
 ```sh
 mkdir -p "$OPS_REPO/.tmp" && RUN audit | tee "$OPS_REPO/.tmp/ops51-audit.json"
 ```
 
-`audit` 只讀，不寫游標、不匯出、不推送，會逐檔核對 27 批的 manifest、receipt、事件 sha256，以及帳本來源的 hash。預期結果：
+預期結果：
 
 - 結束碼 0、`"status": "PASS"`、`"batches": 27`、`problems` 是 `[]`。
 - `lastBatch` 是快照中最新的一批。
-- `oversizeEvents` 只有一筆，`batch` 是 `batch-20261128T002600+0800-e903812f`，`bytes` 是 `44205650`。
-- 記下 `exportedEvents`、`exportedSetSha256` 和 `ledgerEventsNotYetExported`。日後匯出移植時，要以這組已匯出集合為基線，不能從空游標開始。
+- `eventsOverLinux16MiB` 只有一筆：`batch-20261128T002600+0800-e903812f`，`bytes` 是 `44205650`。
+- 記下 `exportedEvents`、`exportedSetSha256` 和 `ledgerEventsNotYetExported`。日後匯出移植時，要以這組已匯出集合當游標基線，不能從空游標開始。
 
-`FAIL`：不要往下做。回報 `problems`、`missingSample`、`mismatchedSample`（這些只有路徑和 hash）。不要刪除批次，也不要重建游標、`.writer` 或鎖。
+`FAIL`：不要往下做。回報 `problems`、`missingSample`、`mismatchedSample`（只有路徑和 hash）。不要刪除批次，也不要重建游標、`.writer`、鎖或未推的 commit。
 
-通過後，把那一筆原樣填進設定檔（四個欄位全部照抄）：
-
-```sh
-sudo /usr/bin/python3 -I -c '
-import json, sys
-conf, audit = sys.argv[1], json.load(open(sys.argv[2]))
-assert audit["status"] == "PASS" and len(audit["oversizeEvents"]) == 1, "STOP"
-c = json.load(open(conf)); c["oversizeEvents"] = audit["oversizeEvents"]
-open(conf + ".new", "w").write(json.dumps(c, indent=2) + "\n")' "$CONF" "$OPS_REPO/.tmp/ops51-audit.json" &&
-  sudo chown root:wheel "$CONF.new" && sudo chmod 0644 "$CONF.new" && sudo mv "$CONF.new" "$CONF" && RUN audit | tail -1
-```
-
-**核對 Git 狀態（只讀，不推）**：記錄保存下來的 HEAD、未推的 commit 數，以及遠端分支目前的 HEAD。
+**4b 保存的 Git 狀態（先離線，再讀遠端，都不推）：**
 
 ```sh
-G() { sudo -u "$PU" env HOME="$STATE" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
-  GIT_SSH_COMMAND="/usr/bin/ssh -F /dev/null -i $KEY -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile=$PROG/known_hosts" \
-  /usr/bin/git -C "$STATE/repo" "$@"; }
-G remote get-url origin; G symbolic-ref --short HEAD; G rev-parse HEAD origin/data/imap-daily
-G rev-list --count origin/data/imap-daily..HEAD; G ls-remote origin refs/heads/data/imap-daily
+G remote get-url origin; G symbolic-ref --short HEAD; G status --porcelain | head -5
+G rev-parse HEAD origin/data/imap-daily; G rev-list --count origin/data/imap-daily..HEAD
+G ls-remote origin refs/heads/data/imap-daily
+R=$(G ls-remote origin refs/heads/data/imap-daily | cut -f1); G cat-file -e "$R^{commit}" 2>/dev/null &&
+  { G merge-base --is-ancestor "$R" HEAD && echo REMOTE_IS_ANCESTOR || echo REMOTE_DIVERGED; } || echo REMOTE_HAS_NEW_COMMITS
 ```
 
-預期：`origin` 是 `git@github.com:qw2811569/jcv-courses.git`，分支是 `data/imap-daily`。記下三個 SHA 和未推數。如果 `ls-remote` 的 SHA 不是本機 `origin/data/imap-daily` 的祖先或同一個，代表遠端有新 commit，下一步 M6 會自動接上。不要 force push。
+預期：`origin` 是 `git@github.com:qw2811569/jcv-courses.git`，分支是 `data/imap-daily`。記下 HEAD、`origin/data/imap-daily`、遠端 SHA 和未推數。
 
-## M5 權限隔離驗收（唯讀）
+- `REMOTE_IS_ANCESTOR`：最單純的情況。
+- `REMOTE_HAS_NEW_COMMITS`／`REMOTE_DIVERGED`：遠端有本機沒有的 commit。M5 會先 fetch，再把未推的 commit rebase 接上去；接不上就把 clone 改名保存、不推。**任何情況都不要 force push、不要 `reset`。**
+- `ls-remote` 連不上：金鑰或網路有問題，先停下回報。
 
-```sh
-F=$(sudo find "$EXP" -name receipt.json | head -1)
-sudo -u "$CU" /bin/cat "$F" >/dev/null && echo C_READ_EXPORT_OK
-sudo -u "$PU" /bin/cat "$F" >/dev/null 2>&1 || echo P_NO_EXPORT_OK
-sudo -u "$CU" /bin/cat "$KEY" >/dev/null 2>&1 || echo C_NO_KEY_OK
-sudo -u "$CU" /bin/ls "$STATE" >/dev/null 2>&1 || echo C_NO_STATE_OK
-sudo -u "$CU" /usr/bin/touch "$EXP/.probe" 2>/dev/null && echo STOP_COLLECT_CAN_WRITE || echo C_NO_WRITE_OK
-stat -f '%Sp %Su' "$F" "$KEY" "$STATE" "$SPOOL"
-```
-
-預期會印出五個 `*_OK`，並看到 `-rw------- <原擁有者>`、`-rw------- _jcvimappush`、`drwx------ _jcvimappush` 和 `drwx------ _jcvimapcollect`。只要有任何一行不符，就是權限沒設對：先停下回報，不要靠放寬 mode 來繞過。
-
-## M6 手動跑兩場（推送；17:05／23:20 前後 10 分鐘內不要跑）
+## M5 手動跑兩場（推送；17:05／23:20 前後 10 分鐘內不要跑）
 
 ```sh
 RUN run; echo "exit=$?"
@@ -194,16 +152,15 @@ RUN run; echo "exit=$?"
 
 - `exit=0`，最後一行 `"status": "RUN_OK"`，並附上 `runId`。
 - 中間有 `"status": "SEALED"`、`"batches": 27`、`pushed N commit(s)`，以及 `remote verified <40碼> run <runId>`。
-- 第一次推送會出現 `ledger backed up …`，Linux 留下的未推 commit 也會一起推出去。
+- 第一次推送會出現 `ledger backed up …`；Linux 留下的未推 commit 也會一起推出去，N 會大於等於 4b 記下的未推數。
 
 接著核對收據：
 
 ```sh
-sudo cat "$STATE/receipts/<runId>.json"
-G ls-remote origin refs/heads/data/imap-daily
+cat "$STATE/receipts/<runId>.json"; G ls-remote origin refs/heads/data/imap-daily
 ```
 
-收據裡的 `head` 要等於 `ls-remote` 印出的 SHA。
+收據的 `head` 要等於 `ls-remote` 的 SHA，且 4b 記下的舊 HEAD 必須是它的祖先：`G merge-base --is-ancestor <4b的HEAD> <head> && echo KEPT`，要印出 `KEPT`。
 
 隔幾分鐘再跑第二場 `RUN run`。預期 `RUN_OK`、`ledger no change (27 batches)`、`pushed 0 commit(s)`，並且仍然要有 `remote verified … run <新runId>`。
 
@@ -211,51 +168,60 @@ G ls-remote origin refs/heads/data/imap-daily
 
 | reasonCode | 意思與處理 |
 |---|---|
-| `mount_missing`、`mount_identity_mismatch`、`mount_ownership_disabled` | 卷沒掛上、掛錯卷，或沒開 ownership。修好再跑；這種情況沒收集也沒推送 |
+| `mount_missing`、`mount_identity_mismatch` | 加密卷沒掛上，或掛錯卷。掛好再跑；這種情況沒收集也沒推送 |
 | `overlap_refused`（結束碼 75） | 已經有另一場在跑。等它跑完再試 |
+| `root_refused`、`program_or_config_not_private`、`spool_owner_or_mode`、`state_owner_or_mode` | 用錯帳號，或檔案權限不對。回 M3 |
 | `timezone_not_taipei` | 回 M1 |
-| `collect_failed:<原因>:<批次>` | 收集失敗，本輪沒有推送。`batch_size_limit` 或 `oversize_not_pinned` 表示超大檔沒釘、或釘的值不對，回 M4；其他原因貼回報，不要刪除批次 |
+| `collect_failed:<原因>:<批次>` | 收集失敗，本輪沒有推送。`batch_size_limit` 表示有檔案超過 64 MiB，或整批超過 128 MiB；其他原因也一樣貼回報，不要刪除或修改批次 |
+| `push_failed:deploy_key_mode` | 金鑰不是本人擁有的 0600 檔。回 M3 |
 | `push_failed:git_fetch_failed`、`push_failed:git_push_failed`、`push_failed:git_clone_failed` | 網路或金鑰有問題。commit 留在 `state/repo`，修好後下一場會一起推 |
-| `push_failed:ledger_overwrite_refused`、`push_failed:git_rebase_failed` | 本機的 commit 接不上遠端。舊 clone 已改名為 `repo.retired-*` 保存，貼回報 |
+| `push_failed:ledger_overwrite_refused`、`push_failed:git_rebase_failed` | 本機的 commit 接不上遠端。舊 clone 已改名為 `repo.retired-*` 保存，貼回報，不要 force |
 | `push_failed:remote_batch_differs:<批次>` | 遠端有同名但內容不同的批次。程式不會覆寫，貼回報 |
 | `push_failed:remote_readback_mismatch`、`remote_tree_mismatch`、`remote_blob_mismatch` | 推完讀回的結果跟本輪不符。不算成功，再跑一場；仍然不符就回報 |
 | `push_failed:replay_refused`、`stale_or_foreign_package`、`package_changed` | 包被重放或被改過。貼回報 |
 
-## M7 啟用排程（啟用門）
+## M6 載入 LaunchAgent（啟用門），並用 launchd 實跑一場
 
-以下四項**全部成立**才可以啟用：M4 回 `PASS` 且 `oversizeEvents` 已釘；M5 印出五個 `_OK`；M6 兩場都是 `RUN_OK`，且收據 `head` 等於遠端；HA 已經把收據回報到 prod-requests。
+以下四項**全部成立**才可以載入：M4a 回 `PASS`；M4b 沒有連線錯誤；M5 兩場都是 `RUN_OK`，收據 `head` 等於遠端，且印出 `KEPT`；HA 已經把收據回報到 prod-requests。
 
 ```sh
 /usr/bin/plutil -lint "$OPS_REPO/imap-backup/macos/tw.jcv.imap-backup.plist"
-sudo test ! -e /Library/LaunchDaemons/tw.jcv.imap-backup.plist &&
-  sudo install -o root -g wheel -m 0644 "$OPS_REPO/imap-backup/macos/tw.jcv.imap-backup.plist" /Library/LaunchDaemons/ &&
-  sudo launchctl bootstrap system /Library/LaunchDaemons/tw.jcv.imap-backup.plist &&
-  sudo launchctl print system/tw.jcv.imap-backup | grep -E 'state|Hour|Minute|program'
+mkdir -p /Users/chenkuichen/Library/LaunchAgents && test ! -e "$AGENT" &&
+  install -m 0644 "$OPS_REPO/imap-backup/macos/tw.jcv.imap-backup.plist" "$AGENT" &&
+  launchctl bootstrap "gui/$(id -u)" "$AGENT" &&
+  launchctl print "gui/$(id -u)/tw.jcv.imap-backup" | grep -E 'state|Hour|Minute|path'
 ```
 
-預期：plist 回 `OK`；`print` 看得到 17:05 和 23:20 兩組時間、`state = not running`。`RunAtLoad` 是 false，所以載入時不會立刻跑一場。
+預期：plist 回 `OK`；`print` 看得到 17:05 和 23:20 兩組時間。`RunAtLoad` 是 false，所以載入時不會立刻跑。
 
-## M8 自然排程驗收（下一個 17:05 或 23:20 之後）
+接著在 17:05／23:20 前後 10 分鐘以外的時段，用 launchd 實跑一場，確認 TCC 沒有擋：
 
 ```sh
-sudo tail -n 40 /Library/Logs/jcv-imap-backup/run.log
-sudo ls -t "$STATE/receipts" | head -3
-G ls-remote origin refs/heads/data/imap-daily
+launchctl kickstart "gui/$(id -u)/tw.jcv.imap-backup"; sleep 120; tail -n 20 "$LOGDIR/run.log"
 ```
 
-預期：最新一段的 `runId` 開頭是當天的 `T1705`／`T2320`（台北時間），最後一行是 `RUN_OK`。同一個 `runId` 的收據存在，而且收據 `head` 等於 `ls-remote` 的 SHA。只有手動跑的那幾場不算排程驗收；如果排程前後 10 分鐘內有人手動跑過，就等下一場再驗。連續兩場排程都失敗，就照 M6 的表處理並回報；需要停用時跑 M9。
+預期最後一行是 `RUN_OK`。如果看到 `PermissionError`、`Operation not permitted` 或 `export_root_permissions`，就是 launchd 啟動的 python3 被 TCC 擋了：跑 M8 回退並回報，由本人決定是否開磁碟存取權限。
 
-## M9 回退
+## M7 自然排程驗收（下一個 17:05 或 23:20 之後）
 
 ```sh
-sudo launchctl bootout system/tw.jcv.imap-backup; sudo rm -f /Library/LaunchDaemons/tw.jcv.imap-backup.plist
-sudo launchctl print system/tw.jcv.imap-backup 2>&1 | head -1
+tail -n 40 "$LOGDIR/run.log"; ls -t "$STATE/receipts" | head -3; G ls-remote origin refs/heads/data/imap-daily
 ```
 
-預期：最後一行顯示找不到服務（`Could not find service`）。回退只停掉本案的排程，**保留** `$STATE`（裡面可能有未推的 commit 和 `repo.retired-*`）、`$SPOOL`、金鑰、設定檔與兩個帳號。已經推到 GitHub 的 commit 不動。要收回金鑰另行開單，不在本卡範圍。
+預期：最新一段的 `runId` 開頭是當天的 `T1705`／`T2320`（台北時間），最後一行是 `RUN_OK`；同一個 `runId` 的收據存在，而且收據 `head` 等於 `ls-remote` 的 SHA。
+
+如果排程前後 10 分鐘內有人手動跑過，或那段時間帳號沒登入、卷沒掛上，都不算驗收，等下一場再驗。連續兩場排程都失敗，就照 M5 的表處理並回報；需要停用時跑 M8。
+
+## M8 回退
+
+```sh
+launchctl bootout "gui/$(id -u)/tw.jcv.imap-backup"; rm -f "$AGENT"
+launchctl print "gui/$(id -u)/tw.jcv.imap-backup" 2>&1 | head -1
+```
+
+預期：最後一行顯示找不到服務。回退只停掉本案的排程，**保留** `$STATE`（裡面可能有未推的 commit 和 `repo.retired-*`）、`$SPOOL`、`$PROG`（程式、設定、金鑰）和 log。已經推到 GitHub 的 commit 不動，也不 force 或 revert 遠端。要收回金鑰另行開單。
 
 ## 還沒證明的事
 
-- 真實 GitHub 推送和 27 批真實資料：只能由 M4／M6 在現場證明。開發時只用合成 fixture（含 44,205,650 bytes 合成檔）和本機 bare repo 測過。
-- launchd 在睡眠或關機後是否補跑：由 M8 觀察。macOS 醒來後只會合併補跑一次。
-- 失敗目前沒有主動通知，要靠 M8 查 log 才會知道。
+- 真實 GitHub 推送和 27 批真實資料，只能由 M4／M5 在現場證明。開發時只用合成 fixture（含 44,205,650 bytes 合成檔）和本機 bare repo 測過。
+- launchd 底下的 TCC 行為和睡眠後補跑，要由 M6／M7 現場觀察。
