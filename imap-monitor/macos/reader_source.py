@@ -110,6 +110,7 @@ class VerifiedSource:
         self.mount_root = mount_root
         self.poisoned = False
         self.mount_names = [part for part in self.mount_point.split('/') if part]
+        self._chain = None
 
     def _poison(self):
         self.poisoned = True
@@ -193,6 +194,7 @@ class VerifiedSource:
             directories = self._descend(chain[-1], parts, ident[2], opened)
             self._trusted(chain, directories)
             route = rb.directory_keys(directories)  # 操作前的基準
+            self._chain = chain  # 讓 action 能在同一組描述符上核整條父子鏈（同一執行緒內使用）
             value, leaf, trust_leaf = action(directories, opened)
             self._recheck(chain, directories, ident, parts, route, leaf, deadline, opened)
             if leaf is not None and trust_leaf:
@@ -252,19 +254,13 @@ class VerifiedSource:
         rb.require(not handle.closed, 'handle_closed')
         parents, name = self._split(handle.relative)
 
-        def precheck(directories, opened):
-            # 第一個 pread 之前：目前的核准路徑仍指向這個描述符（leaf 父子鏈）、描述符本身仍符合信任前提
-            # 與開檔時的 key；`_op` 會在這個 action 之後重走並核 leaf 與信任前提，通過才開始讀。
-            try:
-                rb.require(rb.file_key(os.fstat(handle.fd)) == handle.key, 'source_changed_during_read')
-            except OSError:
-                raise rb.BoundaryError('volume_changed')
-            return None, (name, handle.fd), True
-
         def action(directories, opened):
-            # 這次重開的目錄鏈（已驗信任前提）底下，名稱仍指向這個描述符，描述符仍可信，才讀。
-            rb.require(rb.linked([directories[-1]], [], (name, handle.fd)), 'source_path_changed')
-            rb.require_trusted_chain([handle.fd], self.trusted, ['source_untrusted'])
+            # 第一個 pread 之前，在這次實際使用的同一組描述符上核：`/` → 掛載根 → 卷內各層 → 這個檔案描述符
+            # 的完整父子鏈、整條鏈（含檔案）的信任前提、檔案 key 與開檔時相同。通過才讀；讀後 `_op` 再複核。
+            chain = self._chain
+            rb.require(rb.linked(chain[:-1] + directories, self.mount_names + parents, (name, handle.fd)),
+                       'source_path_changed')
+            self._trusted(chain, directories, [handle.fd])
             try:
                 rb.require(rb.file_key(os.fstat(handle.fd)) == handle.key, 'source_changed_during_read')
                 data = bytearray()
@@ -280,10 +276,7 @@ class VerifiedSource:
                 raise rb.BoundaryError('volume_changed')  # 已驗的描述符讀不到：卷被撤銷
             return bytes(data), (name, handle.fd), True
 
-        def work():
-            self._op(parents, deadline, precheck)
-            return self._op(parents, deadline, action)
-        return self._bounded(work, deadline)
+        return self._bounded(lambda: self._op(parents, deadline, action), deadline)
 
     def read(self, relative, max_bytes, deadline):
         """按路徑一次讀完（#66 SourceRoot.read）；服務的請求路徑改用 open_file＋read_open。"""

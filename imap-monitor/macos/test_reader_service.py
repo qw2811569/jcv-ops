@@ -390,7 +390,6 @@ class PeerIdentity(Harness, unittest.TestCase):
         os.chmod(self.program, 0o755)
         time.sleep(0.2)
         # 只有 reader uid 不符的那一次連上了（伺服端收不到任何 byte）；其餘都在連線前就拒絕。
-        # 第一次成功的請求之前的 __pycache__ 案例也沒有連線（results 從成功那次之後才計）。
         self.assertEqual(self.results[seen:], ['short_read'])
 
 
@@ -662,26 +661,63 @@ class WorkerIPC(unittest.TestCase):
         self.assertEqual(caught.exception.code, 'worker_timeout')
 
 
-class HelperRuntime(unittest.TestCase):
-    """reader_client.py 的 CLI 只在 `-I -B -S`、載入範圍在指定 runtime 前綴內時才連線。"""
+def entry_loader():
+    """reader_entry.pl 內嵌的 Python loader 原文（直譯器啟動後執行的第一段程式碼）。"""
+    text = (HERE / 'reader_entry.pl').read_text()
+    return text.split("<<'PYTHON';\n", 1)[1].split('\nPYTHON', 1)[0]
 
-    def run_client(self, flags, prefix_args):
+
+class HelperLoader(unittest.TestCase):
+    """loader 先核實際載入範圍，再從確切路徑讀入已驗檔案、核 SHA-256 才執行；不經名稱查找載入本地模組。"""
+
+    def setUp(self):
+        self.base = Path(os.path.realpath(tempfile.mkdtemp(prefix='o53l-')))
+        self.addCleanup(shutil.rmtree, self.base, True)
+        self.root = self.base / 'prog'
+        self.root.mkdir()
+        for name in ['reader_client.py', 'reader_protocol.py', 'reader_boundary.py']:
+            shutil.copy2(HERE / name, self.root / name)
+        self.pins = {name[:-3]: hashlib.sha256((self.root / name).read_bytes()).hexdigest()
+                     for name in ['reader_client.py', 'reader_protocol.py', 'reader_boundary.py']}
+
+    def run_loader(self, flags=('-I', '-B', '-S'), prefix=None, pins=None):
         python = os.path.realpath(sys.executable)
-        result = subprocess.run([python, *flags, str(HERE / 'reader_client.py'), *prefix_args, '--socket', '/nonexistent.sock',
-                                 '--server-uid', '0', 'status'], capture_output=True, timeout=60, env={})
-        return json.loads(result.stdout), result.stderr.decode()
+        prefix = prefix or os.path.realpath(sys.base_prefix)
+        result = subprocess.run([python, *flags, '-c', entry_loader(), 'client', str(self.root), prefix,
+                                 json.dumps(pins or self.pins), '--socket', '/nonexistent.sock', '--server-uid', '0',
+                                 'status'], capture_output=True, timeout=60, env={}, cwd=str(self.root))
+        return json.loads(result.stdout or b'{}'), result.stderr.decode().strip()
 
-    def test_runtime_scope_flags_and_prefix_are_required(self):
-        prefix = os.path.realpath(sys.base_prefix)
-        out, err = self.run_client(['-I', '-B', '-S'], ['--runtime-prefix', prefix])
-        self.assertEqual((out, err), ({'error': 'MONITOR_READER_UNAVAILABLE'}, ''))  # 通過檢查，連線失敗
-        out, err = self.run_client(['-I', '-B'], ['--runtime-prefix', prefix])
-        self.assertIn('READER_RUNTIME_REFUSED runtime_flags', err)
-        out, err = self.run_client(['-I', '-B', '-S'], ['--runtime-prefix', '/nonexistent'])
-        self.assertIn('READER_RUNTIME_REFUSED runtime_prefix', err)
-        out, err = self.run_client(['-I', '-B', '-S'], [])
-        self.assertIn('READER_RUNTIME_REFUSED runtime_prefix_missing', err)
-        self.assertEqual(out, {'error': 'MONITOR_READER_UNAVAILABLE'})
+    def test_verified_helpers_run_and_reach_the_request(self):
+        self.assertEqual(self.run_loader(), ({'error': 'MONITOR_READER_UNAVAILABLE'}, ''))  # 通過所有檢查，連線失敗
+
+    def test_flags_prefix_and_pins_are_enforced_before_any_helper_runs(self):
+        out, err = self.run_loader(flags=('-I', '-B'))
+        self.assertEqual(err, 'READER_LAUNCH_REFUSED runtime_flags')
+        out, err = self.run_loader(prefix='/nonexistent')
+        self.assertEqual(err, 'READER_LAUNCH_REFUSED runtime_prefix')
+        for name in ['reader_client', 'reader_protocol', 'reader_boundary']:
+            out, err = self.run_loader(pins={**self.pins, name: '0' * 64})
+            self.assertEqual((out, err), ({'error': 'MONITOR_READER_UNAVAILABLE'}, 'READER_LAUNCH_REFUSED program_digest_mismatch'))
+
+    def test_modules_planted_next_to_the_helpers_are_never_imported(self):
+        # 名稱查找路徑上沒有 helper 目錄（-I，cwd 也不在 sys.path）：放在旁邊的同名或標準庫名稱檔案不會被載入。
+        marker = self.base / 'imported'
+        for name in ['json.py', 'socket.py', 'base64.py']:
+            (self.root / name).write_text(f'open({str(marker)!r}, "w").write("x")\n')
+        (self.root / 'reader_boundary').mkdir()
+        (self.root / 'reader_boundary' / '__init__.py').write_text(f'open({str(marker)!r}, "w").write("x")\n')
+        self.assertEqual(self.run_loader(), ({'error': 'MONITOR_READER_UNAVAILABLE'}, ''))
+        self.assertFalse(marker.exists())
+
+    def test_symlinked_helper_is_refused(self):
+        real = self.base / 'elsewhere.py'
+        shutil.move(self.root / 'reader_protocol.py', real)
+        os.symlink(real, self.root / 'reader_protocol.py')
+        out, err = self.run_loader()
+        self.assertEqual(out, {})  # O_NOFOLLOW：開不了（例外結束，沒有任何輸出）
+        self.assertIn('OSError', err)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

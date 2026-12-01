@@ -11,7 +11,11 @@
 #   2. 要執行的 Python 檔：service 模式是 reader_bootstrap.py（SHA 等於 --bootstrap-sha256）；client 模式
 #      是 requester helper 三檔（reader_client.py、reader_protocol.py、reader_boundary.py，摘要等於
 #      --helper-digest）。本檔與這些檔的每一層路徑同樣驗信任前提。
-#   3. 驗過才 exec：<python> -I -B <檔> <參數>（環境只留 PATH=/usr/bin:/bin、LANG=C）。
+#   3. 啟動搜尋路徑與載入相依：Python 本體旁沒有 pyvenv.cfg、標準庫 landmark 在前綴內；前綴內每個 Mach-O 檔
+#      （含 Python 本體、framework dylib、extension）的 LC_LOAD_*／LC_RPATH 相依都要解析到前綴內的檔案，或系統
+#      封存卷（/usr/lib、/System/Library）。symlink 逐段解析，每一段都要在樹內。只支援 macOS（其他平台拒絕）。
+#   4. 驗過才 exec：<python> -I -B -S -c <內嵌 loader> …（環境只留 PATH=/usr/bin:/bin、LANG=C）。loader 只用
+#      標準庫，先核實際載入範圍，再從確切路徑讀入已驗檔案、核 SHA-256 後 compile／exec。
 # 任一步不符：stderr 印 `READER_LAUNCH_REFUSED <代碼>`，結束碼 2，不 exec。
 #
 # 用法：
@@ -27,6 +31,46 @@ use Fcntl qw(:mode);
 use File::Basename qw(dirname);
 
 my $HERE = dirname(realpath(__FILE__));
+
+# 直譯器啟動後第一段（也是唯一一段來自檔案以外的）程式碼：只用標準庫。先核實際載入範圍，再從確切路徑
+# 讀入已驗檔案、核 SHA-256 與本入口剛算出的值相同，才 compile／exec；不經名稱查找載入任何本地模組。
+my $LOADER = <<'PYTHON';
+import hashlib, json, os, sys, types
+mode, root, prefix, pins = sys.argv[1], sys.argv[2], sys.argv[3], json.loads(sys.argv[4])
+def refuse(code):
+    sys.stderr.write('READER_LAUNCH_REFUSED ' + code + '\n')
+    if mode == 'client':
+        print(json.dumps({'error': 'MONITOR_READER_UNAVAILABLE'}))
+    sys.exit(2)
+if not (sys.flags.isolated and sys.flags.no_site and sys.flags.dont_write_bytecode):
+    refuse('runtime_flags')
+if any(os.path.realpath(p) != prefix for p in (sys.prefix, sys.exec_prefix, sys.base_prefix, sys.base_exec_prefix)):
+    refuse('runtime_prefix')
+if any(e and not (os.path.realpath(e) + '/').startswith(prefix + '/') for e in sys.path):
+    refuse('runtime_path')
+for module in list(sys.modules.values()):
+    path = getattr(module, '__file__', None)
+    if path and not os.path.realpath(path).startswith(prefix + '/'):
+        refuse('runtime_module')
+def load(name, as_main=False):
+    path = os.path.join(root, name + '.py')
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, 'rb') as handle:
+        data = handle.read()
+    if hashlib.sha256(data).hexdigest() != pins.get(name):
+        refuse('program_digest_mismatch')
+    module = types.ModuleType('__main__' if as_main else name)
+    module.__file__ = path
+    sys.modules['__main__' if as_main else name] = module
+    exec(compile(data, path, 'exec'), module.__dict__)
+    return module
+if mode == 'client':
+    load('reader_protocol')
+    load('reader_boundary')
+    sys.exit(load('reader_client').main(sys.argv[5:]))
+sys.argv = [os.path.join(root, 'reader_bootstrap.py')] + sys.argv[5:]
+load('reader_bootstrap', as_main=True)
+PYTHON
 my @HELPERS = ('reader_client.py', 'reader_protocol.py', 'reader_boundary.py');
 my %LINUX_TYPES = map { $_ => 1 } qw(ext2 ext3 ext4 xfs btrfs tmpfs);
 
@@ -131,6 +175,159 @@ sub trusted_chain {
 
 sub sha_file { my ($path) = @_; my $d = Digest::SHA->new(256); $d->addfile($path, 'b') or refuse('runtime_invalid'); return $d->hexdigest; }
 
+# ---- symlink 逐段解析 ----------------------------------------------------------------------
+sub inside { my ($path, $root) = @_; return $path eq $root || index($path, "$root/") == 0; }
+
+# 從 $base（已在樹內）逐段走 $relative：每一段（含 `..` 之後的位置）都必須在樹內且存在；途中遇到 symlink
+# 就以 resolve_within 同樣解析（最多 16 層）。回傳最後的實際路徑。
+sub walk_within {
+    my ($root, $base, $relative, $depth) = @_;
+    for my $part (split m{/}, $relative) {
+        next if $part eq '' || $part eq '.';
+        if ($part eq '..') {
+            $base = dirname($base);
+            refuse('runtime_symlink_outside') unless inside($base, $root);
+            next;
+        }
+        my $candidate = "$base/$part";
+        refuse('runtime_symlink_outside') unless inside($candidate, $root);
+        if (-l $candidate) {
+            $base = resolve_within($root, $candidate, $depth + 1);
+        } else {
+            refuse('runtime_symlink_outside') unless -e $candidate;
+            $base = $candidate;
+        }
+    }
+    return $base;
+}
+
+# 解析 symlink $link：絕對目標必須以樹根開頭，之後從樹根逐段走；相對目標從 symlink 所在目錄逐段走。
+sub resolve_within {
+    my ($root, $link, $depth) = @_;
+    refuse('runtime_symlink_outside') if $depth > 16;
+    my $target = readlink($link) // refuse('runtime_symlink_outside');
+    if ($target =~ m{^/}) {
+        refuse('runtime_symlink_outside') unless index($target, "$root/") == 0;
+        return walk_within($root, $root, substr($target, length($root) + 1), $depth);
+    }
+    return walk_within($root, dirname($link), $target, $depth);
+}
+
+# ---- Mach-O 載入相依（exec 前封閉 runtime 的載入範圍）---------------------------------------
+our @MACHO;
+my %DYLIB_COMMANDS = map { $_ => 1 } (0xc, 0x20, 0x80000018, 0x8000001f, 0x80000023);
+my $LC_RPATH = 0x8000001c;
+
+sub read_bytes {
+    my ($fh, $offset, $length) = @_;
+    seek($fh, $offset, 0) or return undef;
+    my $got = read($fh, my $buffer, $length);
+    return defined $got && $got == $length ? $buffer : undef;
+}
+
+sub is_macho {
+    my ($path) = @_;
+    open(my $fh, '<:raw', $path) or return 0;
+    my $magic = read_bytes($fh, 0, 4);
+    close $fh;
+    return 0 unless defined $magic;
+    my $be = unpack('N', $magic);
+    my $le = unpack('V', $magic);
+    return ($be == 0xcafebabe || $be == 0xcafebabf || $le == 0xfeedface || $le == 0xfeedfacf) ? 1 : 0;
+}
+
+# 回傳（[相依路徑…], [rpath…]）；格式不認得就拒絕。
+sub macho_references {
+    my ($path) = @_;
+    open(my $fh, '<:raw', $path) or refuse('runtime_dependency_unreadable');
+    my $head = read_bytes($fh, 0, 8) // refuse('runtime_dependency_unreadable');
+    my @slices;
+    my $be = unpack('N', substr($head, 0, 4));
+    if ($be == 0xcafebabe || $be == 0xcafebabf) {
+        my $count = unpack('N', substr($head, 4, 4));
+        refuse('runtime_dependency_unreadable') if $count > 16;
+        my $size = $be == 0xcafebabe ? 20 : 32;
+        for my $i (0 .. $count - 1) {
+            my $arch = read_bytes($fh, 8 + $i * $size, $size) // refuse('runtime_dependency_unreadable');
+            my $offset = $be == 0xcafebabe ? unpack('N', substr($arch, 8, 4))
+                : unpack('N', substr($arch, 8, 4)) * 4294967296 + unpack('N', substr($arch, 12, 4));
+            push @slices, $offset;
+        }
+    } else {
+        push @slices, 0;
+    }
+    my (@deps, @rpaths, $executable_file);
+    for my $base (@slices) {
+        my $header = read_bytes($fh, $base, 32) // refuse('runtime_dependency_unreadable');
+        my $magic = unpack('V', substr($header, 0, 4));
+        refuse('runtime_dependency_unreadable') unless $magic == 0xfeedface || $magic == 0xfeedfacf;
+        my ($filetype, $ncmds, $sizeofcmds) = unpack('V V V', substr($header, 12, 12));
+        $executable_file = 1 if $filetype == 2;  # MH_EXECUTE：它自己執行時，@executable_path 指向它自己
+        refuse('runtime_dependency_unreadable') if $ncmds > 4096 || $sizeofcmds > 16 * 1024 * 1024;
+        my $at = $base + ($magic == 0xfeedfacf ? 32 : 28);
+        my $commands = read_bytes($fh, $at, $sizeofcmds) // refuse('runtime_dependency_unreadable');
+        my $position = 0;
+        for (1 .. $ncmds) {
+            refuse('runtime_dependency_unreadable') if $position + 8 > length $commands;
+            my ($cmd, $cmdsize) = unpack('V V', substr($commands, $position, 8));
+            refuse('runtime_dependency_unreadable') if $cmdsize < 8 || $position + $cmdsize > length $commands;
+            if ($DYLIB_COMMANDS{$cmd} || $cmd == $LC_RPATH) {
+                my $name_offset = unpack('V', substr($commands, $position + 8, 4));
+                refuse('runtime_dependency_unreadable') if $name_offset >= $cmdsize;
+                my $name = substr($commands, $position + $name_offset, $cmdsize - $name_offset);
+                $name =~ s/\0.*//s;
+                if ($cmd == $LC_RPATH) { push @rpaths, $name } else { push @deps, $name }
+            }
+            $position += $cmdsize;
+        }
+    }
+    close $fh;
+    return (\@deps, \@rpaths, $executable_file);
+}
+
+# 系統封存卷上的路徑（/usr/lib、/System/Library）視為作業系統的一部分；其餘一律要在 runtime 樹內、存在。
+sub system_path { my ($p) = @_; return $p =~ m{^/(usr/lib|System/Library)/} && $p !~ m{/\.\./}; }
+
+sub expand_loader_paths {
+    my ($name, $executable, $loader) = @_;
+    $name =~ s{^\@executable_path}{dirname($executable)}e;
+    $name =~ s{^\@loader_path}{dirname($loader)}e;
+    return $name;
+}
+
+sub resolve_dependency {
+    my ($root, $executable, $loader, $name, $rpaths) = @_;
+    my @candidates;
+    if ($name =~ m{^\@rpath/(.*)$}) {
+        my $rest = $1;
+        push @candidates, expand_loader_paths($_, $executable, $loader) . "/$rest" for @$rpaths;
+    } else {
+        push @candidates, expand_loader_paths($name, $executable, $loader);
+    }
+    for my $candidate (@candidates) {
+        return 1 if system_path($candidate);
+        next unless index($candidate, "$root/") == 0 && -e $candidate;
+        # 逐段走（`..` 與 symlink 也必須留在樹內），最後要是存在的一般檔。
+        my $real = walk_within($root, $root, substr($candidate, length($root) + 1), 0);
+        return 1 if -f $real && !-l $real;
+    }
+    return 0;
+}
+
+sub check_runtime_dependencies {
+    my ($root, $executable) = @_;
+    for my $file (@MACHO) {
+        my ($deps, $rpaths, $is_executable) = macho_references($file);
+        my $main = $is_executable ? $file : $executable;  # dylib／bundle 載入到核准的 Python 時，@executable_path 是它
+        for my $name (@$deps) {
+            # 自己的 install name（@rpath 指向本檔）在 LC_ID_DYLIB，不在相依清單；這裡每個相依都要解析得到。
+            next if resolve_dependency($root, $main, $file, $name, $rpaths);
+            print STDERR "READER_LAUNCH_DETAIL $file -> $name\n";
+            refuse('runtime_dependency_outside');
+        }
+    }
+}
+
 # ---- runtime 前綴摘要（與 reader_bootstrap.runtime_digest 相同）------------------------
 sub runtime_digest {
     my ($root) = @_;
@@ -150,15 +347,14 @@ sub runtime_digest {
             my $mode = $st[2];
             if (S_ISLNK($mode)) {
                 my $target = readlink($path) // refuse('runtime_untrusted');
-                # 絕對目標直接解析；相對目標相對於 symlink 所在目錄。
-                my $resolved = realpath($target =~ m{^/} ? $target : dirname($path) . '/' . $target);
-                require_that(defined $resolved && index($resolved, "$root/") == 0 && -e $resolved, 'runtime_symlink_outside');
+                resolve_within($root, $path, 0);  # 逐段解析：每一段都要在樹內、存在
                 $text .= "$relative\0link:$target\n";
             } elsif (S_ISDIR($mode)) {
                 trusted_entry($path, 0, 'runtime_untrusted');
                 $walk->($path, "$relative/");
             } elsif (S_ISREG($mode)) {
                 $text .= "$relative\0" . sha_file($path) . "\n";
+                push @MACHO, $path if is_macho($path);
             } else {
                 refuse('runtime_untrusted');
             }
@@ -177,19 +373,28 @@ sub trusted_file {
 }
 
 # ---- 驗證 -------------------------------------------------------------------------------
-if ($mode eq 'digest') {  # 安裝卡與測試用：只印 runtime 前綴摘要（同樣先驗信任前提）
-    print runtime_digest(single('--path')), "\n";
+if ($mode eq 'digest') {  # 安裝卡與測試用：只印 runtime 前綴摘要（同樣先驗信任前提；給 --python 時一併核載入相依）
+    my $digest = runtime_digest(single('--path'));
+    my @executable = values_of('--python');
+    check_runtime_dependencies(single('--path'), $executable[0]) if @executable;
+    print "$digest\n";
     exit 0;
 }
+refuse('platform_unsupported') unless $^O eq 'darwin';  # 載入相依只會判讀 Mach-O：其他平台無法證明，拒絕
 trusted_file(realpath(__FILE__), undef, 'entry_untrusted', undef);
 require_that(index($python, "$prefix/") == 0, 'runtime_invalid');
 trusted_file($python, single('--python-sha256'), 'runtime_untrusted', 'runtime_digest_mismatch');
 require_that(runtime_digest($prefix) eq single('--python-prefix-digest'), 'runtime_digest_mismatch');
+# 啟動搜尋路徑：不得有會改寫 home 的 pyvenv.cfg，標準庫 landmark 必須在前綴內。
+require_that(!-e dirname($python) . '/pyvenv.cfg' && !-e dirname(dirname($python)) . '/pyvenv.cfg', 'runtime_search_path');
+require_that(scalar(grep { -f $_ } glob("$prefix/lib/python3.*/os.py")) == 1, 'runtime_search_path');
+check_runtime_dependencies($prefix, $python);
 
-my ($script, @argv);
+my (%pins, @argv);
 if ($mode eq 'service') {
-    $script = "$HERE/reader_bootstrap.py";
+    my $script = "$HERE/reader_bootstrap.py";
     trusted_file($script, single('--bootstrap-sha256'), 'program_untrusted', 'program_digest_mismatch');
+    $pins{reader_bootstrap} = single('--bootstrap-sha256');
     @argv = @own;
     # --bootstrap-sha256 只給本入口用，不轉交。
     my @filtered;
@@ -200,7 +405,10 @@ if ($mode eq 'service') {
     for my $name (@HELPERS) {
         my $path = "$HERE/$name";
         trusted_file($path, undef, 'helper_untrusted', undef);
-        $text .= "$name\0" . sha_file($path) . "\n";
+        my $sha = sha_file($path);
+        $text .= "$name\0$sha\n";
+        (my $module = $name) =~ s/\.py$//;
+        $pins{$module} = $sha;
     }
     require_that(Digest::SHA::sha256_hex($text) eq single('--helper-digest'), 'helper_digest_mismatch');
     # helper 目錄不得有任何 bytecode 快取：直譯器只執行剛驗過的來源。
@@ -208,8 +416,9 @@ if ($mode eq 'service') {
     my @cached = grep { $_ eq '__pycache__' || /\.py[co]$/ } readdir $hd;
     closedir $hd;
     require_that(!@cached, 'helper_untrusted');
-    $script = "$HERE/reader_client.py";
-    @argv = ('--runtime-prefix', $prefix, @rest);
+    @argv = @rest;
 }
+my $pins_json = '{' . join(',', map { "\"$_\":\"$pins{$_}\"" } sort keys %pins) . '}';
 %ENV = (PATH => '/usr/bin:/bin', LANG => 'C');
-exec { $python } ($python, '-I', '-B', '-S', $script, @argv) or refuse('exec_failed');
+exec { $python } ($python, '-I', '-B', '-S', '-c', $LOADER, $mode, $HERE, $prefix, $pins_json, @argv)
+    or refuse('exec_failed');

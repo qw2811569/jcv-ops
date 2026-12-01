@@ -148,6 +148,40 @@ def _hash_fd(descriptor):
         digest.update(block)
 
 
+def _inside(path, root):
+    return path == root or path.startswith(root + '/')
+
+
+def walk_within(root, base, relative, depth):
+    """從 base（已在樹內）逐段走 relative；每一段都在樹內且存在，途中的 symlink 同樣解析。"""
+    for part in relative.split('/'):
+        if part in ('', '.'):
+            continue
+        if part == '..':
+            base = os.path.dirname(base)
+            require(_inside(base, root), 'runtime_symlink_outside')
+            continue
+        candidate = base + '/' + part
+        require(_inside(candidate, root), 'runtime_symlink_outside')
+        if os.path.islink(candidate):
+            base = resolve_within(root, candidate, depth + 1)
+        else:
+            require(os.path.exists(candidate), 'runtime_symlink_outside')
+            base = candidate
+    return base
+
+
+def resolve_within(root, link, depth):
+    """symlink 的目標：絕對目標須以樹根開頭、再從樹根逐段走；相對目標從 symlink 所在目錄逐段走（最多 16 層）。
+    與 reader_entry.pl 的 resolve_within 同一規則。"""
+    require(depth <= 16, 'runtime_symlink_outside')
+    target = os.readlink(link)
+    if target.startswith('/'):
+        require(target.startswith(root + '/'), 'runtime_symlink_outside')
+        return walk_within(root, root, target[len(root) + 1:], depth)
+    return walk_within(root, os.path.dirname(link), target, depth)
+
+
 def tree_digest(root, uids, code, allow_symlinks=False):
     """整棵樹的摘要：sha256(concat(相對路徑 NUL 內容 sha256（symlink 為 'link:'＋目標） LF))，依名稱排序。
     每個目錄與檔都驗信任前提；symlink 只在 allow_symlinks 時接受：核 owner，且實際目標存在、在樹內。
@@ -180,9 +214,8 @@ def tree_digest(root, uids, code, allow_symlinks=False):
             elif stat.S_ISLNK(info.st_mode) and allow_symlinks:
                 require(info.st_uid in uids, code)
                 target = os.readlink(name, dir_fd=directory)
-                # 實際目標必須存在且仍在同一棵樹內（因此也被本摘要涵蓋），不允許指到樹外。
-                resolved = os.path.realpath(os.path.join(root, os.path.dirname(relative), target))
-                require(resolved.startswith(root + '/') and os.path.lexists(resolved), 'runtime_symlink_outside')
+                # 逐段解析：每一段（含中途經過的 symlink 與 `..`）都必須在樹內且存在，不只看終點。
+                resolve_within(root, os.path.join(root, relative), 0)
                 lines.append(f'{relative}\0link:{target}\n')
             else:
                 raise Refused('program_tree_invalid' if not allow_symlinks else code)

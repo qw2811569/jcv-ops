@@ -375,8 +375,17 @@ def bind_endpoint(endpoint):
         raise rb.BoundaryError('socket_bind_failed')
     finally:
         os.umask(previous)
-    info = endpoint._entry()
-    rb.require(info is not None and stat.S_ISSOCK(info.st_mode), 'socket_path_changed')
+    # bind 成功後立刻登記本次 inode（停止訊號只記錄請求，不會插在 bind 與登記之間）。持 lock 且 bind 前已確認
+    # 路徑不存在，所以此刻路徑上的 socket 就是本次建立的；登記失敗時以名稱移除它再拒絕。
+    try:
+        info = endpoint._entry()
+        rb.require(info is not None and stat.S_ISSOCK(info.st_mode), 'socket_path_changed')
+    except BaseException:
+        try:
+            os.unlink(endpoint.name, dir_fd=endpoint._dir_fd)
+        except OSError:
+            pass
+        raise
     endpoint._bound = (info.st_dev, info.st_ino)
     os.chown(endpoint.name, -1, endpoint.group, dir_fd=endpoint._dir_fd, follow_symlinks=False)
     endpoint.directory_identity()
@@ -442,12 +451,14 @@ def prepare(args, probe=rb.volume_identity, timeout=60.0, program_root=HERE):
     check_layout(mount, root, site, locks, socket_dir, protected)
     check_isolation(socket_dir, protected, [mount])
 
+    checkpoint()
     rb.require(program_digest(program_root, trusted) == args.program_digest, 'program_digest_mismatch')
     pin = verify_upstream(Path(program_root) / 'upstream')
     verify_executable(node, args.node_sha256, trusted)
     verify_executable(python, args.python_sha256, trusted)
     rb.require(runtime_digest(prefix, trusted) == args.python_prefix_digest, 'runtime_digest_mismatch')
 
+    checkpoint()
     chain, ident = open_mount(mount, args.volume_uuid, deadline, probe)
     endpoint = worker = None
     try:
@@ -465,6 +476,7 @@ def prepare(args, probe=rb.volume_identity, timeout=60.0, program_root=HERE):
         service_rules = service_profile(socket_dir, mount, root, site, locks, python)
         worker_rules = worker_profile(socket_dir, mount, locks, node)
         self_check = sandbox_self_check(service_rules, python, locks, program_root)
+        checkpoint()
         worker = subprocess.Popen([SANDBOX_EXEC, '-p', worker_rules, node, str(Path(program_root) / 'reader_worker.mjs')],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd='/',
                                   env={'PATH': '/usr/bin:/bin', 'LANG': 'C'})
@@ -477,6 +489,7 @@ def prepare(args, probe=rb.volume_identity, timeout=60.0, program_root=HERE):
         rb.require(ready.get('ajv') == expected_ajv, 'worker_dependency_resolution')
         rb.require(int(str(ready.get('node', 'v0')).lstrip('v').split('.')[0]) >= 22, 'runtime_unsupported')
         rb.remaining(deadline, 'source_timeout')
+        checkpoint()
         mount_fd = chain[-1]
         for descriptor in chain[:-1]:
             os.close(descriptor)
@@ -498,67 +511,59 @@ def prepare(args, probe=rb.volume_identity, timeout=60.0, program_root=HERE):
     except BaseException:
         for descriptor in chain:
             os.close(descriptor)
-        if worker is not None:
-            worker.kill()
-            worker.wait()
-        if endpoint is not None:
-            endpoint.close()
+        finish({'worker': worker, 'endpoint': endpoint, 'mountFd': None}, None)
         raise
 
 
-def abandon(state):
-    """回收本次的 worker、端點 inode（只在仍是本次 bind 的 inode 時）、lock／目錄描述符與掛載根描述符。
-    可重複呼叫。"""
+def release_descriptors(state):
+    """只清本次 inode（仍是本次 bind 的 inode 時）、釋放 lock／目錄描述符與掛載根描述符。可重複呼叫。"""
     try:
-        if state['worker'].poll() is None:
-            state['worker'].kill()
-        state['worker'].wait()
-    finally:
-        try:
+        if state.get('endpoint') is not None:
             state['endpoint'].close()
-        finally:
-            if state.get('mountFd') is not None:
-                try:
-                    os.close(state['mountFd'])
-                except OSError:
-                    pass
-                state['mountFd'] = None
+    finally:
+        if state.get('mountFd') is not None:
+            try:
+                os.close(state['mountFd'])
+            except OSError:
+                pass
+            state['mountFd'] = None
 
 
 CLEANUP_TIMEOUT = 5.0
+STOP_GRACE = 20.0
 
 
 class Interrupted(BaseException):
-    """READY 之前收到 SIGTERM／SIGINT：走與失敗相同的回收路徑。"""
+    """收到停止請求：在安全點拋出，走與失敗相同的收尾。"""
 
 
-CONTROL = {'child': None, 'ready': False, 'stopping': False}
+CONTROL = {'child': None, 'ready': False, 'requested': None}
 
 
 def on_signal(signum, _frame):
-    """main() 一開始就安裝（在建立 worker、bind 之前）。READY 之後轉送給服務；之前則中斷啟動，
-    由各階段共用的回收路徑收尾。收尾期間再來的訊號忽略。"""
-    child = CONTROL['child']
-    if CONTROL['ready'] and child is not None and child.poll() is None:
-        child.send_signal(signum)
-        return
-    if CONTROL['stopping']:
-        return
-    CONTROL['stopping'] = True
-    raise Interrupted(signum)
+    """只記錄停止請求，不在任意位置拋例外：資源取得、inode 登記等步驟不會被切在中間。
+    啟動各步驟之間（`checkpoint()`）與等候迴圈會檢查這個請求。"""
+    if CONTROL['requested'] is None:
+        CONTROL['requested'] = signum
 
 
 def install_signal_handlers():
-    CONTROL.update(child=None, ready=False, stopping=False)
+    CONTROL.update(child=None, ready=False, requested=None)
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGINT, on_signal)
 
 
+def checkpoint():
+    """READY 之前的安全點：有停止請求就中斷（由呼叫端共用的收尾回收已取得的資源）。"""
+    if CONTROL['requested'] is not None and not CONTROL['ready']:
+        raise Interrupted(CONTROL['requested'])
+
+
 def bounded_call(work, timeout):
-    """有界地做一件可能阻塞的 I/O（清理、日誌）；逾時就放棄，不讓監督程序卡住。"""
+    """有界地做一件可能阻塞的 I/O；逾時就放棄，不讓監督程序卡住。"""
     worker = threading.Thread(target=work, daemon=True)
     worker.start()
-    worker.join(timeout)
+    worker.join(max(0.0, timeout))
     return not worker.is_alive()
 
 
@@ -593,26 +598,43 @@ class StatusPipe:
         return codes[-1] if codes else None
 
 
-def finish(state, child):
-    """READY 前後共用的收尾：結束服務子行程（若仍在跑）、回收 worker、有界地只清本次 inode。
-    收尾期間再來的停止訊號忽略（不打斷回收）。"""
-    CONTROL['stopping'] = True
-    if child is not None and child.poll() is None:
-        child.kill()
-        child.wait()
-    if not bounded_call(lambda: abandon(state), CLEANUP_TIMEOUT):
-        log('MONITOR_READER_CLEANUP_TIMEOUT')
+def finish(state, child, budget=CLEANUP_TIMEOUT):
+    """READY 前後共用的收尾，所有步驟共用同一個絕對期限：終止並等待服務子行程、終止並等待 worker、
+    只清本次 inode 並釋放描述符。逾時的資源照實記錄由哪個行程持有（例如服務子行程卡在不可中斷的 I/O
+    時仍持有 listener、lock 與掛載根描述符），不假裝已清理。可重複呼叫。"""
+    if state.get('finished'):
+        return state.get('incomplete', [])
+    state['finished'] = True
+    deadline = time.monotonic() + budget
+    incomplete = []
+    for label, process, holds in (('service', child, 'listener,lock,mount-root'),
+                                  ('worker', state.get('worker'), 'worker-pipes')):
+        if process is None:
+            continue
+        if process.poll() is None:
+            process.kill()
+        try:
+            process.wait(timeout=max(0.0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            incomplete.append(f'{label} pid={process.pid} still holds {holds}')
+    if not bounded_call(lambda: release_descriptors(state), deadline - time.monotonic()):
+        incomplete.append(f'supervisor pid={os.getpid()} socket cleanup timed out; supervisor holds lock,socket-dir until exit')
+    state['incomplete'] = incomplete
+    if incomplete:
+        log('MONITOR_READER_CLEANUP_INCOMPLETE ' + '; '.join(incomplete))
+    return incomplete
 
 
-def supervise(state, spawn=subprocess.Popen, ready_timeout=30.0):
-    """監督程序：bind（0660、核端點、不 listen）→ 在服務規則內啟動服務子行程 → 等 READY → 等服務結束。
-    socket inode 的清理一律由本程序負責（服務停止時只送狀態並立即結束）：只在仍是本次 bind 的 inode
-    時才移除，而且有界。回傳服務的結束碼。lock 由本程序與服務一起持有到結束。"""
+def supervise(state, spawn=subprocess.Popen, ready_timeout=30.0, stop_grace=STOP_GRACE):
+    """監督程序：bind（0660、核端點、不 listen，bind 後立即登記本次 inode）→ 在服務規則內啟動服務子行程
+    → 等 READY → 等服務結束。所有已取得的資源都由同一個 finally 收尾（`finish`）。停止請求：READY 前在
+    安全點中斷；READY 後轉送 SIGTERM 給服務，超過 stop_grace 仍未結束就由收尾強制結束。"""
     endpoint, worker, config = state['endpoint'], state['worker'], state['config']
     status_r = status_w = None
-    child = None
+    child = status = None
     try:
         bind_endpoint(endpoint)
+        checkpoint()
         status_r, status_w = os.pipe()
         config['bound'] = list(endpoint._bound)
         config['fds'].update({'listener': endpoint.listener.fileno(), 'socketDir': endpoint._dir_fd,
@@ -635,62 +657,66 @@ def supervise(state, spawn=subprocess.Popen, ready_timeout=30.0):
         os.close(state['mountFd'])
         state['mountFd'] = None
         status = StatusPipe(status_r)
-        deadline = time.monotonic() + ready_timeout
+        ready_deadline = time.monotonic() + ready_timeout
         while 'READY' not in status.lines():
-            if time.monotonic() >= deadline or not status.poll(min(0.2, deadline - time.monotonic())) \
+            checkpoint()
+            if time.monotonic() >= ready_deadline or not status.poll(min(0.2, ready_deadline - time.monotonic())) \
                     or (child.poll() is not None and not status.poll(0)):
                 raise rb.BoundaryError('service_not_ready')
         CONTROL['ready'] = True
-    except BaseException:
+        log('MONITOR_READER_READY')
+        stop_deadline = None
+        while child.poll() is None:
+            if CONTROL['requested'] is not None and stop_deadline is None:
+                child.send_signal(signal.SIGTERM)
+                stop_deadline = time.monotonic() + stop_grace
+            if stop_deadline is not None and time.monotonic() >= stop_deadline:
+                break  # 交給收尾強制結束
+            if not status.poll(0.2):  # 狀態 pipe EOF：服務已（或即將）結束，在收尾期限內等待
+                try:
+                    child.wait(timeout=CLEANUP_TIMEOUT)
+                except subprocess.TimeoutExpired:
+                    pass
+                break
+        status.poll(0)
+        return child.returncode if child.poll() is not None else 1
+    finally:
         CONTROL['ready'] = False
         for descriptor in (status_r, status_w):
             if descriptor is not None:
                 os.close(descriptor)
         finish(state, child)
-        raise
-    log('MONITOR_READER_READY')
-    try:
-        while child.poll() is None:
-            if not status.poll(0.5):
-                child.wait()
-                break
-        status.poll(0)
-        return child.returncode
-    finally:
-        CONTROL['ready'] = False
-        os.close(status_r)
-        finish(state, child)
-        code = status.stop_code()
+        code = status.stop_code() if status is not None else None
         if code and code != 'terminated':
             log(f'MONITOR_READER_STOPPED {code}')
 
 
 def main(argv=None, spawn=subprocess.Popen):
-    install_signal_handlers()  # 在建立 worker、bind 之前就接管停止訊號
+    install_signal_handlers()  # 在建立 worker、bind 之前就接管停止訊號（只記錄請求）
     args = parse(sys.argv[1:] if argv is None else argv)
     if sys.platform != 'darwin':
         print('READER_LAUNCH_REFUSED platform_unsupported', file=sys.stderr)
         return 2
+    state = None
     try:
-        try:
-            state = prepare(args)
-        except rb.BoundaryError as error:
-            log(f'READER_LAUNCH_REFUSED {error.code}')
-            return 2
+        state = prepare(args)
+        checkpoint()
         receipt = json.dumps(state['receipt'], ensure_ascii=False, sort_keys=True)
         if args.check_only:
             finish(state, None)
             print(receipt, flush=True)
             return 0
         log(receipt)
-        try:
-            return supervise(state, spawn)
-        except rb.BoundaryError as error:
-            log(f'READER_LAUNCH_REFUSED {error.code}')
-            return 2
+        return supervise(state, spawn)
+    except rb.BoundaryError as error:
+        log(f'READER_LAUNCH_REFUSED {error.code}')
+        return 2
     except Interrupted:
         log('READER_LAUNCH_INTERRUPTED')
         return 0
+    finally:
+        if state is not None:
+            finish(state, None)  # 任何路徑都收尾（已收尾則不重做）
 
 
 if __name__ == '__main__':

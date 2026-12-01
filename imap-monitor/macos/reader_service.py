@@ -91,6 +91,8 @@ class Worker:
             raise ServiceStop('worker_protocol')
         if not isinstance(message, dict):
             raise ServiceStop('worker_protocol')
+        if time.monotonic() >= deadline:  # 解析完、交給呼叫端派發之前再核一次
+            raise ServiceStop('worker_timeout')
         return message
 
     def send(self, message, deadline):
@@ -202,6 +204,8 @@ class Service:
                     raise ServiceStop('worker_protocol')
                 if message.get('type') != 'op':
                     raise ServiceStop('worker_protocol')
+                if time.monotonic() >= deadline:  # 派發任何來源操作之前
+                    raise ServiceStop('worker_timeout')
                 try:
                     result = {'type': 'result', 'ok': True, **self.perform(message, handles, deadline)}
                 except rb.BoundaryError as error:
