@@ -184,16 +184,30 @@ sub require_no_acl {
     my @lines = run_tool($code, '/bin/ls', @args, $path);
     # 完整驗證輸出結構：只允許長格式的項目行（權限欄後只可有 @ 表示 xattr；Linux 另可有 . 表示 SELinux），
     # 遞迴時另可有空行、total 行與目錄標頭。ACL 行（「 0: …」）、權限欄後的 +、或任何認不得的行都拒絕。
+    # 另外核對覆蓋：遞迴時回傳 ls 實際列出的項目（相對路徑；symlink 為「名稱 -> 目標」），呼叫端逐項比對走訪結果。
     my $marker = $^O eq 'darwin' ? '@?' : '[.]?';
-    my $entry = qr/^[-dlbcps][-rwxsStT]{9}$marker +\d+ +\d+ +\d+ +\d+ +\S/;
+    my $entry = qr/^[-dlbcps][-rwxsStT]{9}$marker +\d+ +\d+ +\d+ +\d+ +\S+ +\S+ +\S+ (.+)$/;
     require_that(@lines > 0, $code);
     if ($recursive) {
+        my (%listed, $current) = ();
+        $current = '';
         for my $line (@lines) {
-            require_that($line eq '' || $line =~ /^total \d+$/ || $line =~ m{^/.*:$} || $line =~ $entry, $code);
+            next if $line eq '' || $line =~ /^total \d+$/;
+            if ($line =~ m{^(/.*):$}) {
+                my $dir = $1;
+                require_that(index($dir, "$path/") == 0, $code);
+                $current = substr($dir, length($path) + 1) . '/';
+                next;
+            }
+            require_that($line =~ $entry, $code);
+            my $key = $current . $1;
+            require_that(!$listed{$key}, $code);
+            $listed{$key} = 1;
         }
-    } else {
-        require_that(@lines == 1 && $lines[0] =~ $entry, $code);
+        return \%listed;
     }
+    require_that(@lines == 1 && $lines[0] =~ $entry && $1 eq $path, $code);
+    return undef;
 }
 
 # ---- 單一項目與路徑鏈的信任前提 -------------------------------------------------------
@@ -308,14 +322,15 @@ sub macho_slices {
                 : (unpack('N', substr($arch, 8, 4)) * 4294967296 + unpack('N', substr($arch, 12, 4)),
                    unpack('N', substr($arch, 16, 4)) * 4294967296 + unpack('N', substr($arch, 20, 4)));
             refuse('runtime_dependency_unreadable') if $offset < 8 + $count * $size || $offset + $length > $file_size;
-            push @offsets, [$offset, $cpu, $subtype];
+            push @offsets, [$offset, $cpu, $subtype, $length];
         }
     } else {
-        push @offsets, [0, undef, undef];
+        push @offsets, [0, undef, undef, -s $fh];
     }
     my @slices;
     for my $item (@offsets) {
-        my ($base, $fat_cpu, $fat_subtype) = @$item;
+        my ($base, $fat_cpu, $fat_subtype, $length) = @$item;
+        refuse('runtime_dependency_unreadable') if $length < 32;
         my $header = read_bytes($fh, $base, 32) // refuse('runtime_dependency_unreadable');
         my $magic = unpack('V', substr($header, 0, 4));
         refuse('runtime_dependency_unreadable') unless $magic == 0xfeedface || $magic == 0xfeedfacf;
@@ -324,8 +339,12 @@ sub macho_slices {
         refuse('runtime_architecture') if defined $fat_cpu && ($fat_cpu != $cpu || $fat_subtype != $subtype);
         my ($filetype, $ncmds, $sizeofcmds) = unpack('V V V', substr($header, 12, 12));
         refuse('runtime_dependency_unreadable') if $ncmds > 4096 || $sizeofcmds > 16 * 1024 * 1024;
-        my $at = $base + ($magic == 0xfeedfacf ? 32 : 28);
+        my $header_size = $magic == 0xfeedfacf ? 32 : 28;
+        # header 與 load commands 必須整段落在這個 slice 的範圍內（不讀到別的 slice 或檔尾之外）。
+        refuse('runtime_dependency_unreadable') if $header_size + $sizeofcmds > $length;
+        my $at = $base + $header_size;
         my $commands = read_bytes($fh, $at, $sizeofcmds) // refuse('runtime_dependency_unreadable');
+        refuse('runtime_dependency_unreadable') unless length($commands) == $sizeofcmds;
         my %slice = (cpu => $cpu, subtype => $subtype & 0x00ffffff, filetype => $filetype, deps => [], rpaths => [],
                      dylinkers => [], environment => 0);
         my $position = 0;
@@ -387,15 +406,21 @@ sub system_present {
     #   「路徑 [arm64|arm64e]:」（每個請求的路徑恰好一次）、「    -linked_dylibs:」、「        attributes     load path」、
     #   縮排的相依清單行。
     my @lines = run_tool('runtime_dependency_unverifiable', $DYLD_INFO, '-arch', 'arm64', '-dependents', @paths);
+    # 每個路徑的區段必須完整：標頭 → 「-linked_dylibs:」→「attributes load path」→ 相依行（依序，不可缺）。
     my %requested = map { $_ => 1 } @paths;
-    my (%found, $in_section);
+    my (%found, %complete, $current, $stage);
     for my $line (@lines) {
         if ($line =~ /^(\/\S+) \[(arm64e?)\]:$/) {
             refuse('runtime_dependency_unverifiable') unless $requested{$1} && !$found{$1};
+            refuse('runtime_dependency_unverifiable') if defined $current && $stage < 2;  # 前一區段不完整
+            ($current, $stage) = ($1, 0);
             $found{$1} = 1;
-            $in_section = 1;
-        } elsif ($in_section && ($line =~ /^ {4}-linked_dylibs:$/ || $line =~ /^ {8}attributes +load path$/
-                                 || $line =~ m{^ {8}(?:re-export|upward|weak-link|delay-init)? +/\S+$})) {
+        } elsif (defined $current && $stage == 0 && $line =~ /^ {4}-linked_dylibs:$/) {
+            $stage = 1;
+        } elsif (defined $current && $stage == 1 && $line =~ /^ {8}attributes +load path$/) {
+            $stage = 2;
+            $complete{$current} = 1;
+        } elsif (defined $current && $stage == 2 && $line =~ m{^ {8}(?:re-export|upward|weak-link|delay-init)? +/\S+$}) {
             next;
         } else {
             print STDERR "READER_LAUNCH_DETAIL unexpected dyld_info output: $line\n";
@@ -403,7 +428,7 @@ sub system_present {
         }
     }
     for my $path (@paths) {
-        next if $found{$path};
+        next if $found{$path} && $complete{$path};
         print STDERR "READER_LAUNCH_DETAIL system dependency not found: $path\n";
         refuse('runtime_dependency_unverifiable');
     }
@@ -488,7 +513,8 @@ sub check_approved_configuration {
 sub runtime_digest {
     my ($root) = @_;
     trusted_chain($root, 'runtime_untrusted');
-    require_no_acl($root, 1, 'runtime_untrusted');
+    my $listed = require_no_acl($root, 1, 'runtime_untrusted');
+    my %walked;
     my $text = '';
     my $walk;
     $walk = sub {
@@ -501,8 +527,11 @@ sub runtime_digest {
             my $relative = $prefix . $name;
             my @st = trusted_entry($path, 1, 'runtime_untrusted');
             my $mode = $st[2];
+            my $target = S_ISLNK($mode) ? (readlink($path) // refuse('runtime_untrusted')) : undef;
+            my $key = defined $target ? "$relative -> $target" : $relative;
+            refuse('runtime_untrusted') unless $listed->{$key};  # ACL 查核沒涵蓋這個項目：無法證明沒有 ACL
+            $walked{$key} = 1;
             if (S_ISLNK($mode)) {
-                my $target = readlink($path) // refuse('runtime_untrusted');
                 resolve_within($root, $path, 0);  # 逐段解析：每一段都要在樹內、存在
                 $text .= "$relative\0link:$target\n";
             } elsif (S_ISDIR($mode)) {
@@ -517,6 +546,7 @@ sub runtime_digest {
         }
     };
     $walk->($root, '');
+    refuse('runtime_untrusted') unless keys(%walked) == keys(%$listed);  # 兩邊項目必須一一對應
     return Digest::SHA::sha256_hex($text);
 }
 
