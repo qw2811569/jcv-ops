@@ -1462,6 +1462,26 @@ class Reclaim(Codes, unittest.TestCase):
             else original_close(name, close)
         self.assertEqual(rl.reclaim(self.args, self.program), 1)
 
+    def test_an_io_failure_while_holding_the_lock_is_a_bounded_structured_refusal(self):
+        self.stale()
+        original_log, original_unlink = rl.log, os.unlink
+        logged = []
+        self.addCleanup(setattr, rl, 'log', original_log)
+        rl.log = lambda message, deadline=None: logged.append(message) or True
+
+        def failing_unlink(name, dir_fd=None):
+            raise PermissionError(errno.EACCES, 'denied')
+        rb.os.unlink = failing_unlink
+        self.addCleanup(setattr, rb.os, 'unlink', original_unlink)
+        self.assertEqual(rl.reclaim(self.args, self.program), 2)
+        rb.os.unlink = original_unlink
+        self.assertEqual(logged, ['READER_RECLAIM_REFUSED reclaim_io_failed:EACCES'])  # 描述符都釋放，所以沒有附加段
+        self.assertTrue((self.socket_dir / 'reader.sock').exists())
+        second = rl.ReaderEndpoint(str(self.socket_dir), os.getegid(), [ME])
+        second.open_directory()
+        second.acquire()  # 鎖已釋放
+        rl.close_registered({'endpoint': second})
+
     def test_a_stale_endpoint_is_removed_while_holding_the_lock(self):
         self.stale()
         self.assertEqual(rl.reclaim(self.args, self.program), 0)

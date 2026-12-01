@@ -419,6 +419,7 @@ macOS framework 版 Python 的 `bin/python3.x` 只是轉呼叫的 stub，要用 
 | launchd 下的行為 | 不碰 launchd | 安裝卡以真 plist 啟動後重跑拒絕項 |
 | 端點只由本案 LaunchAgent 建立、所有核准維護入口共用 reader lock | HA 12/1 裁決列為安裝驗收；同 UID 與 root 視為可信，程式不偵測非合作程序 | 安裝卡（擬稿，過審後交 HA）列出每個入口並驗收；啟用排程另請示 |
 | socket 端點的回收 | 服務與監督程序不刪端點；殘留時照上游拒絕啟動 | 只用核准設定寫明的持鎖回收呼叫（同一入口鏈加 `--reclaim`）：它持同一把 reader lock 直到回收完成；安裝卡驗收時演練一次，並確認沒有其他回收方式（不直接 `rm`） |
+| **launchd 生效設定的可靠證據（BLOCKED）** | 程式目前以 `launchctl print` 核對工作的 pid、program、arguments、path 等少數欄位。但 `launchctl(1)` 明文說 print 的輸出「NOT API in any sense at all」，不得依賴其結構或內容。macOS 也沒有公開 API 能讀出已載入工作的完整生效設定，例如觸發條件（RunAtLoad、KeepAlive、排程）、環境、umask。所以「launchd 已載入的設定等於核准內容」，尤其「回收只能手動觸發」，在既定範圍內沒有可靠證據 | 需 HA 決定：（a）在單帳號信任模型下，接受「root 保管的 plist＋安裝驗收時人工核對 `launchctl print`」作為生效設定的證據，程式只做目前的核對；或（b）改用不依賴 launchd 生效設定的設計。例如回收不經 LaunchAgent，改由 HA 在驗收程序中手動執行並人工見證；或停用回收入口、只保留拒絕。未決定前，正向放行與回收都不能視為已證明 |
 | 實際啟動來源（launchd 工作紀錄）與入口前環境 | 不碰 launchd、不建 LaunchAgent；入口前環境由核准的 `env -i` 前綴決定、入口自己核對（測試以 `env -i` 與不乾淨的環境各跑一次）；解析器以本機既有工作的唯讀查詢對照格式，判定以合成的 launchd 紀錄驗允許與拒絕；真的查詢對不存在的 label 拒絕 | 安裝卡以核准的 LaunchAgent 啟動後，確認 `launchctl print` 的 pid／arguments 與核准設定相符且送出 GO；並以手動執行同一條命令（不是 launchd 啟動）確認被拒（`launch_source_mismatch`） |
 | 核准設定的產生與保管 | 程式只驗不產生；測試只在本測試行程內把寫死的位置與保管者改指到合成 fixture；正式入口鏈（perl → bootstrap → launcher）在正式位置沒有設定時拒絕（`approved_config_untrusted`） | HA 現場驗收後在 `/Library/Application Support/jcv-ops/` 產生設定、在 `/Library/LaunchAgents/` 放 plist，兩者都由 root 保管；以缺設定、改一個欄位、改 plist、多一個參數各啟動一次，確認都不送 GO |
 | 不可中斷 I/O 的實卷演練 | 只用注入的慢速 probe 驗「期限內停止」 | 安裝卡以 launchd 監看並以實卷演練 |

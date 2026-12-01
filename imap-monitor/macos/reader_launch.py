@@ -1372,13 +1372,19 @@ def reclaim(args, program_root=HERE):
         code, message = 0, f'MONITOR_READER_RECLAIM {outcome}'
     except rb.BoundaryError as error:
         code, message = 2, f'READER_RECLAIM_REFUSED {error.code}'
-    deadline = time.monotonic() + CLEANUP_TIMEOUT
-    released = close_registered({'endpoint': endpoint, 'deadline': deadline}) if endpoint is not None else {}
-    if any(status != 'released' for status in released.values()):
-        message += '; descriptors: ' + ','.join(f'{name}={status}' for name, status in released.items())
-        code = code or 1
-    if not log(message, deadline):
-        code = code or 1
+    except OSError as error:  # 預期的 I/O 失敗（例如持鎖後移除端點失敗）：同樣是有期限、結構化的拒絕與收尾
+        code, message = 2, f'READER_RECLAIM_REFUSED reclaim_io_failed:{errno.errorcode.get(error.errno, "unknown")}'
+    finally:
+        deadline = time.monotonic() + CLEANUP_TIMEOUT
+        released = close_registered({'endpoint': endpoint, 'deadline': deadline}) if endpoint is not None else {}
+        if message is None:  # 非預期的例外仍在傳遞：至少把描述符的釋放結果有期限地記下
+            message = 'READER_RECLAIM_REFUSED reclaim_failed'
+            code = 2
+        if any(status != 'released' for status in released.values()):
+            message += '; descriptors: ' + ','.join(f'{name}={status}' for name, status in released.items())
+            code = code or 1
+        if not log(message, deadline):
+            code = code or 1
     return code
 
 
