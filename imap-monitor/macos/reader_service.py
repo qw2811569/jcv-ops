@@ -13,8 +13,9 @@ wire format 沿用上游 `monitor-reader.mjs`（見 reader_protocol.py），沒�
 4. 不論成敗，最後在同一期限內做卷檢查。
 5. 回應。
 
-停止條件（鎖存；印 `MONITOR_READER_STOPPED <代碼>`、結束碼 1、只移除本次 bind 的 socket）：卷失效、
-來源 I/O 逾期（poisoned）、worker 逾時／結束／協定錯誤、IPC 超量、整個請求超過期限（watchdog）。
+停止條件（鎖存）：卷失效、來源 I/O 逾期（poisoned）、worker 逾時／結束／協定錯誤、IPC 超量、整個請求超過
+期限（watchdog）。停止時只經非阻塞的狀態 pipe 送出 `STOP <代碼>`，立即結束行程（結束碼 1）；listener 與
+連線由核心關閉，socket inode 的清理與 `MONITOR_READER_STOPPED <代碼>` 日誌由監督程序負責。
 """
 import base64
 import json
@@ -22,7 +23,6 @@ import os
 import select
 import signal
 import socket
-import stat
 import sys
 import threading
 import time
@@ -67,6 +67,8 @@ class Worker:
         self.buffer = b''
 
     def receive(self, deadline, limit=MAX_IPC_LINE):
+        if time.monotonic() >= deadline:  # 緩衝區已有完整一行時，也不在期限後解析或派發
+            raise ServiceStop('worker_timeout')
         while b'\n' not in self.buffer:
             left = deadline - time.monotonic()
             if left <= 0 or not select.select([self.reply_fd], [], [], left)[0]:
@@ -81,6 +83,8 @@ class Worker:
             if len(self.buffer) > limit:
                 raise ServiceStop('worker_reply_too_large')
         line, self.buffer = self.buffer.split(b'\n', 1)
+        if time.monotonic() >= deadline:
+            raise ServiceStop('worker_timeout')
         try:
             message = json.loads(line)
         except ValueError:
@@ -285,29 +289,20 @@ class InheritedEndpoint(rb.SocketEndpoint):
         self._bound = tuple(bound)
 
 
-def _log(message):
-    """日誌放在可能阻塞的 I/O 之後，而且最多等 0.2 秒：stderr 卡住也不影響停止。"""
-    worker = threading.Thread(target=lambda: os.write(2, message.encode()), daemon=True)
-    worker.start()
-    worker.join(0.2)
-
-
-def emergency_cleanup(fds, bound, code):
-    """不經 Python 物件、只用描述符：先關 listener、移除本次 inode，再（有界地）寫日誌，然後立即結束。"""
+def report(fds, text):
+    """經狀態 pipe 告訴監督程序（READY／STOP <代碼>）。pipe 為非阻塞、訊息小於 PIPE_BUF：寫不進去就放棄，
+    絕不因此延後退出。"""
     try:
-        os.close(fds['listener'])
+        os.write(fds['status'], text.encode())
     except OSError:
         pass
-    try:
-        info = os.stat('reader.sock', dir_fd=fds['socketDir'], follow_symlinks=False)
-        if stat.S_ISSOCK(info.st_mode) and (info.st_dev, info.st_ino) == tuple(bound):
-            os.unlink('reader.sock', dir_fd=fds['socketDir'])
-    except OSError:
-        pass
-    try:
-        _log(f'MONITOR_READER_STOPPED {code}\n')
-    finally:
-        os._exit(1)
+
+
+def emergency_stop(fds, code, exit_code=1):
+    """停止服務：只做一次非阻塞的狀態通知，立即結束行程。listener 與已接受的連線由核心隨行程結束關閉；
+    socket inode 的清理與日誌由監督程序（有界地、只針對本次 inode）負責。"""
+    report(fds, f'STOP {code}\n')
+    os._exit(exit_code)
 
 
 class _Terminate(Exception):
@@ -315,25 +310,25 @@ class _Terminate(Exception):
 
 
 def run(config):
-    """回傳結束碼：0 收到 SIGTERM／SIGINT；1 停止條件成立或啟動失敗。
-    就緒條件：listen 之後端點仍是本次 bind 的 inode，才經 ready pipe 告知監督程序；在那之前
-    socket 的清理責任仍在監督程序。"""
-    fds, bound = config['fds'], config['bound']
+    """不返回：以 os._exit 結束（0：SIGTERM／SIGINT；1：停止條件或啟動失敗）。
+    就緒條件：listen 之後端點仍是本次 bind 的 inode，才經狀態 pipe 回報 READY；socket 的清理責任
+    始終在監督程序。"""
+    fds = config['fds']
+    try:
+        os.set_blocking(fds['status'], False)
+    except OSError:
+        os._exit(1)
     try:
         identity = config['volume']
         endpoint = InheritedEndpoint(config['socketDir'], config['socketGroup'], config['allowedUids'],
-                                     fds['listener'], fds['socketDir'], fds['lock'], bound, config['timeout'])
-    except Exception:  # noqa: BLE001 — 接手失敗：仍由本行程回收本次端點
-        emergency_cleanup(fds, bound, 'service_start_failed')
-    code, reason = 0, None
-    try:
+                                     fds['listener'], fds['socketDir'], fds['lock'], config['bound'], config['timeout'])
         source = reader_source.VerifiedSource(
             config['mount'], identity['VolumeUUID'], config['trustedUids'],
             reader_source.held_probe(fds['mount'], config['mount'], identity))
         check = reader_source.held_volume_check(fds['mount'], config['mount'], identity)
         service = Service(source, check, Worker(fds['workerIn'], fds['workerOut']), config['root'], config['site'],
                           config['logicalRoot'])
-        watchdog = Watchdog(lambda: emergency_cleanup(fds, bound, 'deadline_exceeded'))
+        watchdog = Watchdog(lambda: emergency_stop(fds, 'deadline_exceeded'))
 
         def handler(connection, deadline):
             watchdog.arm(deadline)
@@ -349,26 +344,16 @@ def run(config):
         endpoint.listener.listen(4)  # 服務接手完成才開始接受連線
         identity_now = endpoint.socket_identity()
         rb.require(identity_now.get('exists') is True, 'reader_socket_identity')
-        os.write(fds['ready'], b'READY\n')
-        os.close(fds['ready'])
+        report(fds, 'READY\n')
         while True:
             try:
                 endpoint.serve_one(handler)
             except ServiceStop as error:
-                code, reason = 1, error.code
-                break
+                emergency_stop(fds, error.code)
     except _Terminate:
-        code = 0
-    except Exception as error:  # noqa: BLE001
-        code, reason = 1, getattr(error, 'code', 'service_failed')
-    finally:
-        try:
-            endpoint.close()  # 先關 listener、移除本次 inode
-        except Exception:  # noqa: BLE001
-            code = code or 1
-    if reason:
-        _log(f'MONITOR_READER_STOPPED {reason}\n')
-    return code
+        emergency_stop(fds, 'terminated', 0)
+    except BaseException as error:  # noqa: BLE001
+        emergency_stop(fds, getattr(error, 'code', 'service_failed'))
 
 
 if __name__ == '__main__':
@@ -378,4 +363,4 @@ if __name__ == '__main__':
         configuration = json.loads(sys.argv[1])
     except ValueError:
         sys.exit(1)
-    sys.exit(run(configuration))
+    run(configuration)

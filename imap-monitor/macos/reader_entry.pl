@@ -85,14 +85,23 @@ sub require_ownership_enforced {
 }
 
 # ---- 延伸 ACL ---------------------------------------------------------------------------
-sub has_acl_lines { my ($fh) = @_; while (my $l = <$fh>) { return 1 if $l =~ /^\s*\d+: / || $l =~ /^[-dlbcps][-rwxsStT]{9}\+/; } return 0; }
+sub has_acl_lines {
+    my ($fh) = @_;
+    my ($found, $lines) = (0, 0);
+    while (my $l = <$fh>) {
+        $lines++;
+        $found = 1 if $l =~ /^\s*\d+: / || $l =~ /^[-dlbcps][-rwxsStT]{9}\+/;
+    }
+    return ($found, $lines);
+}
 sub require_no_acl {
     my ($path, $recursive, $code) = @_;
     my @args = $^O eq 'darwin' ? ($recursive ? ('-lReAn') : ('-lden')) : ($recursive ? ('-lRAn') : ('-ldn'));
     open(my $fh, '-|', '/bin/ls', @args, $path) or refuse($code);
-    my $found = has_acl_lines($fh);
-    close $fh;
-    require_that(!$found, $code);
+    my ($found, $lines) = has_acl_lines($fh);
+    my $closed = close $fh;
+    # 查不到（ls 失敗、沒有輸出）就當作無法證明沒有 ACL：拒絕。
+    require_that($closed && $? == 0 && $lines > 0 && !$found, $code);
 }
 
 # ---- 單一項目與路徑鏈的信任前提 -------------------------------------------------------
@@ -141,7 +150,8 @@ sub runtime_digest {
             my $mode = $st[2];
             if (S_ISLNK($mode)) {
                 my $target = readlink($path) // refuse('runtime_untrusted');
-                my $resolved = realpath(dirname($path) . '/' . $target);
+                # 絕對目標直接解析；相對目標相對於 symlink 所在目錄。
+                my $resolved = realpath($target =~ m{^/} ? $target : dirname($path) . '/' . $target);
                 require_that(defined $resolved && index($resolved, "$root/") == 0 && -e $resolved, 'runtime_symlink_outside');
                 $text .= "$relative\0link:$target\n";
             } elsif (S_ISDIR($mode)) {
@@ -193,8 +203,13 @@ if ($mode eq 'service') {
         $text .= "$name\0" . sha_file($path) . "\n";
     }
     require_that(Digest::SHA::sha256_hex($text) eq single('--helper-digest'), 'helper_digest_mismatch');
+    # helper 目錄不得有任何 bytecode 快取：直譯器只執行剛驗過的來源。
+    opendir(my $hd, $HERE) or refuse('helper_untrusted');
+    my @cached = grep { $_ eq '__pycache__' || /\.py[co]$/ } readdir $hd;
+    closedir $hd;
+    require_that(!@cached, 'helper_untrusted');
     $script = "$HERE/reader_client.py";
-    @argv = @rest;
+    @argv = ('--runtime-prefix', $prefix, @rest);
 }
 %ENV = (PATH => '/usr/bin:/bin', LANG => 'C');
-exec { $python } ($python, '-I', '-B', $script, @argv) or refuse('exec_failed');
+exec { $python } ($python, '-I', '-B', '-S', $script, @argv) or refuse('exec_failed');

@@ -10,7 +10,9 @@
 3. `--node` 路徑每層可信、SHA-256 等於 `--node-sha256`。
 4. 本目錄整棵程式樹（launcher、服務、worker、PIN、上游原碼、node_modules、本檔）每一層、每個檔
    都只能由信任身分修改、沒有 symlink／hard link／特殊檔，摘要等於 `--program-digest`。
-5. 以同一個直譯器 `-I -B` exec 同一棵樹裡的 `reader_launch.py`，參數原樣轉交。
+5. 直譯器以 `-I -B -S` 執行，實際載入範圍（sys.prefix 系列、sys.path、已載入模組）只在 runtime 前綴與
+   程式樹內；程式樹沒有 bytecode 快取。
+6. 以同一個直譯器 `-I -B -S` exec 同一棵樹裡的 `reader_launch.py`，參數原樣轉交。
 
 信任前提：所在檔案系統執行所有權（macOS 只收 APFS 且未設 MNT_IGNORE_OWNERSHIP）、owner 在信任
 集合、沒有延伸 ACL、group／other 不可寫（root 擁有的 sticky 目錄例外，不得是最後一層）。
@@ -158,6 +160,7 @@ def tree_digest(root, uids, code, allow_symlinks=False):
             relative = prefix + name
             info = os.stat(name, dir_fd=directory, follow_symlinks=False)
             if stat.S_ISDIR(info.st_mode):
+                require(allow_symlinks or name != '__pycache__', 'program_tree_invalid')
                 child = os.open(name, DIRECTORY_FLAGS, dir_fd=directory)
                 try:
                     trusted(child, uids, code, last=False)
@@ -165,6 +168,8 @@ def tree_digest(root, uids, code, allow_symlinks=False):
                 finally:
                     os.close(child)
             elif stat.S_ISREG(info.st_mode):
+                # 程式樹不得有 bytecode 快取：直譯器只執行已驗的來源（runtime 前綴內的 .pyc 由摘要釘選）。
+                require(allow_symlinks or not name.endswith(('.pyc', '.pyo')), 'program_tree_invalid')
                 handle = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0), dir_fd=directory)
                 try:
                     held = trusted(handle, uids, code)
@@ -183,6 +188,8 @@ def tree_digest(root, uids, code, allow_symlinks=False):
                 raise Refused('program_tree_invalid' if not allow_symlinks else code)
     try:
         walk(top, '')
+    except OSError:
+        raise Refused(code)  # 讀不到（權限、消失）就無法證明：拒絕
     finally:
         os.close(top)
     return hashlib.sha256(''.join(lines).encode()).hexdigest()
@@ -245,6 +252,23 @@ def _single(argv, name):
     return values[0]
 
 
+def loaded_runtime_problem(prefix, roots):
+    """直譯器實際的載入範圍只在已驗的 runtime 前綴內（sys.prefix 系列、sys.path、已載入模組的檔案），
+    以 `-I -B -S` 啟動（不載入 site、不讀環境、不寫 bytecode）。"""
+    if not (sys.flags.isolated and sys.flags.no_site and sys.flags.dont_write_bytecode):
+        return 'runtime_flags'
+    if any(os.path.realpath(p) != prefix for p in (sys.prefix, sys.exec_prefix, sys.base_prefix, sys.base_exec_prefix)):
+        return 'runtime_prefix'
+    if any(entry and not (os.path.realpath(entry) + '/').startswith(prefix + '/') for entry in sys.path):
+        return 'runtime_path'
+    allowed = tuple(root.rstrip('/') + '/' for root in (prefix, *roots))
+    for module in list(sys.modules.values()):
+        path = getattr(module, '__file__', None)
+        if path and not os.path.realpath(path).startswith(allowed):
+            return 'runtime_module'
+    return None
+
+
 def verify(argv, program_root=HERE):
     """回傳（python, 轉交給 launcher 的參數）。"""
     try:
@@ -255,6 +279,8 @@ def verify(argv, program_root=HERE):
     python = _single(argv, '--python')
     prefix = _single(argv, '--python-prefix')
     require(running_executable() == python, 'runtime_not_running_python')
+    problem = loaded_runtime_problem(prefix, [program_root])
+    require(problem is None, problem or 'runtime_flags')
     verify_executable(python, _single(argv, '--python-sha256'), uids)
     require(prefix.startswith('/') and os.path.realpath(prefix) == prefix and python.startswith(prefix + '/'),
             'runtime_invalid')
@@ -271,7 +297,7 @@ def main(argv=None, execve=os.execve):
     except Refused as error:
         print(f'READER_LAUNCH_REFUSED {error.code}', file=sys.stderr)
         return 2
-    command = [python, '-I', '-B', os.path.join(HERE, 'reader_launch.py'), *argv]
+    command = [python, '-I', '-B', '-S', os.path.join(HERE, 'reader_launch.py'), *argv]
     execve(python, command, {'PATH': '/usr/bin:/bin', 'LANG': 'C'})
     return 1
 

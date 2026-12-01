@@ -361,7 +361,7 @@ class PeerIdentity(Harness, unittest.TestCase):
     def test_node_requester_runs_its_helper_through_the_same_trust_chain(self):
         # helper 與入口要放在只有信任身分可改的位置：把程式樹複製到 umask 022 的暫存目錄。
         python = os.path.realpath(CLT_PYTHON)
-        prefix = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(python))))
+        prefix = os.path.realpath(os.path.join(python, '../../../../..'))  # …/Versions/3.9（Resources/Python.app/Contents/MacOS/Python 往上五層）
         self.make()
         self.program = self.base / 'prog'
         shutil.copytree(HERE, self.program, symlinks=True, ignore=shutil.ignore_patterns('__pycache__', '.tmp'))
@@ -374,6 +374,10 @@ class PeerIdentity(Harness, unittest.TestCase):
             'python': python, 'pythonSha256': hashlib.sha256(Path(python).read_bytes()).hexdigest(),
             'pythonPrefix': prefix, 'pythonPrefixDigest': boot.runtime_digest(prefix, TRUSTED), 'helperDigest': helper}
         ok = self._node_client({})
+        # helper 目錄出現 bytecode 快取：入口拒絕（直譯器只執行剛驗過的來源）。
+        (self.program / '__pycache__').mkdir()
+        self.assertEqual(self._node_client({}), {'error': 'MONITOR_READER_UNAVAILABLE'})
+        os.rmdir(self.program / '__pycache__')
         self.assertEqual(base64.b64decode(ok['data']), self.expected['status'], ok)
         seen = len(self.results)
         unavailable = {'error': 'MONITOR_READER_UNAVAILABLE'}
@@ -386,6 +390,7 @@ class PeerIdentity(Harness, unittest.TestCase):
         os.chmod(self.program, 0o755)
         time.sleep(0.2)
         # 只有 reader uid 不符的那一次連上了（伺服端收不到任何 byte）；其餘都在連線前就拒絕。
+        # 第一次成功的請求之前的 __pycache__ 案例也沒有連線（results 從成功那次之後才計）。
         self.assertEqual(self.results[seen:], ['short_read'])
 
 
@@ -457,6 +462,23 @@ class SourceBoundary(Harness, unittest.TestCase):
         handle.close()
         with self.assertRaises(rb.BoundaryError):
             self.source.read_open(handle, deadline)
+
+    def test_parent_swap_after_open_is_refused_before_the_first_pread(self):
+        from unittest import mock
+        self.make()
+        deadline = time.monotonic() + 10
+        handle = self.source.open_file('site/status.json', deadline)
+        self.addCleanup(handle.close)
+        # 上層目錄整個換掉（檔案 key 不變：舊 inode 仍在被換走的目錄裡）。
+        os.rename(self.mount / 'site', self.mount / 'site-old')
+        shutil.copytree(self.mount / 'site-old', self.mount / 'site', symlinks=True)
+        reads = []
+        real = os.pread
+        with mock.patch.object(reader_source.os, 'pread', side_effect=lambda *a: reads.append(a) or real(*a)):
+            with self.assertRaises(rb.BoundaryError) as caught:
+                self.source.read_open(handle, deadline)
+        self.assertEqual(caught.exception.code, 'source_path_changed')
+        self.assertEqual(reads, [])  # 一個 byte 都沒讀
 
     def test_verified_directory_and_symlink_operations(self):
         self.make()
@@ -592,31 +614,74 @@ class Watchdog(unittest.TestCase):
         self.assertEqual(len(fired), 1)
         self.assertGreaterEqual(fired[0] - started, rs.WATCHDOG_GRACE)
 
-    def test_emergency_cleanup_removes_only_this_inode_and_exits(self):
+    def test_emergency_stop_reports_and_exits_without_touching_the_socket(self):
+        # 緊急停止只送一次非阻塞狀態並立即結束；socket inode 留給監督程序清（只清本次 inode）。
         base = Path(os.path.realpath(tempfile.mkdtemp(prefix='o53w-')))
         self.addCleanup(shutil.rmtree, base, True)
         script = (
-            'import os, socket, sys, json; sys.path.insert(0, %r); import reader_service as rs\n'
-            'd = %r; s = socket.socket(socket.AF_UNIX); s.bind(d + "/reader.sock")\n'
-            'info = os.stat(d + "/reader.sock"); fd = os.open(d, os.O_RDONLY)\n'
-            'rs.emergency_cleanup({"listener": s.fileno(), "socketDir": fd}, [info.st_dev, info.st_ino], "deadline_exceeded")\n'
-        ) % (str(HERE), str(base))
-        result = subprocess.run([sys.executable, '-B', '-c', script], capture_output=True, timeout=30)
-        self.assertEqual(result.returncode, 1)
-        self.assertIn(b'MONITOR_READER_STOPPED deadline_exceeded', result.stderr)
-        self.assertFalse((base / 'reader.sock').exists())
-        # 換成別的 inode：不刪。
-        other = socket.socket(socket.AF_UNIX)
-        other.bind(str(base / 'reader.sock'))
-        self.addCleanup(other.close)
-        script = (
             'import os, socket, sys; sys.path.insert(0, %r); import reader_service as rs\n'
-            'fd = os.open(%r, os.O_RDONLY); s = socket.socket(socket.AF_UNIX)\n'
-            'rs.emergency_cleanup({"listener": s.fileno(), "socketDir": fd}, [0, 0], "deadline_exceeded")\n'
-        ) % (str(HERE), str(base))
-        self.assertEqual(subprocess.run([sys.executable, '-B', '-c', script], capture_output=True, timeout=30).returncode, 1)
-        self.assertTrue((base / 'reader.sock').exists())
+            's = socket.socket(socket.AF_UNIX); s.bind(%r); s.listen(1)\n'
+            'r, w = os.pipe(); os.set_blocking(w, False)\n'
+            'os.write(w, b"x" * 65536 if False else b"")\n'
+            'pid = os.fork()\n'
+            'if pid == 0:\n'
+            '    os.close(r); rs.emergency_stop({"status": w}, "deadline_exceeded")\n'
+            'os.close(w); _, status = os.waitpid(pid, 0)\n'
+            'print(os.read(r, 100).decode().strip(), os.waitstatus_to_exitcode(status) if hasattr(os, "waitstatus_to_exitcode") else status >> 8)\n'
+        ) % (str(HERE), str(base / 'reader.sock'))
+        result = subprocess.run([sys.executable, '-B', '-c', script], capture_output=True, timeout=30)
+        self.assertEqual(result.stdout.decode().split(), ['STOP', 'deadline_exceeded', '1'], result.stderr)
+        self.assertTrue(stat.S_ISSOCK(os.lstat(base / 'reader.sock').st_mode))
 
+    def test_emergency_stop_does_not_wait_when_the_status_pipe_is_full(self):
+        script = (
+            'import os, sys, time; sys.path.insert(0, %r); import reader_service as rs\n'
+            'r, w = os.pipe(); os.set_blocking(w, False)\n'
+            'try:\n'
+            '    while True: os.write(w, b"x" * 4096)\n'
+            'except BlockingIOError: pass\n'
+            'start = time.monotonic(); pid = os.fork()\n'
+            'if pid == 0: rs.emergency_stop({"status": w}, "deadline_exceeded")\n'
+            'os.waitpid(pid, 0); print(round(time.monotonic() - start, 3))\n'
+        ) % str(HERE)
+        result = subprocess.run([sys.executable, '-B', '-c', script], capture_output=True, timeout=30)
+        self.assertLess(float(result.stdout.decode()), 1.0, result.stderr)
+
+
+class WorkerIPC(unittest.TestCase):
+    def test_a_buffered_line_is_not_dispatched_after_the_deadline(self):
+        request_r, request_w = os.pipe()
+        reply_r, reply_w = os.pipe()
+        self.addCleanup(lambda: [os.close(fd) for fd in (request_r, request_w, reply_r, reply_w)])
+        os.write(reply_w, b'{"type":"op","op":"lstat","path":"/x"}\n{"type":"done","error":"X"}\n')
+        worker = rs.Worker(request_w, reply_r)
+        self.assertEqual(worker.receive(time.monotonic() + 5)['type'], 'op')  # 第二行留在緩衝區
+        self.assertIn(b'"done"', worker.buffer)
+        with self.assertRaises(rs.ServiceStop) as caught:
+            worker.receive(time.monotonic() - 0.001)
+        self.assertEqual(caught.exception.code, 'worker_timeout')
+
+
+class HelperRuntime(unittest.TestCase):
+    """reader_client.py 的 CLI 只在 `-I -B -S`、載入範圍在指定 runtime 前綴內時才連線。"""
+
+    def run_client(self, flags, prefix_args):
+        python = os.path.realpath(sys.executable)
+        result = subprocess.run([python, *flags, str(HERE / 'reader_client.py'), *prefix_args, '--socket', '/nonexistent.sock',
+                                 '--server-uid', '0', 'status'], capture_output=True, timeout=60, env={})
+        return json.loads(result.stdout), result.stderr.decode()
+
+    def test_runtime_scope_flags_and_prefix_are_required(self):
+        prefix = os.path.realpath(sys.base_prefix)
+        out, err = self.run_client(['-I', '-B', '-S'], ['--runtime-prefix', prefix])
+        self.assertEqual((out, err), ({'error': 'MONITOR_READER_UNAVAILABLE'}, ''))  # 通過檢查，連線失敗
+        out, err = self.run_client(['-I', '-B'], ['--runtime-prefix', prefix])
+        self.assertIn('READER_RUNTIME_REFUSED runtime_flags', err)
+        out, err = self.run_client(['-I', '-B', '-S'], ['--runtime-prefix', '/nonexistent'])
+        self.assertIn('READER_RUNTIME_REFUSED runtime_prefix', err)
+        out, err = self.run_client(['-I', '-B', '-S'], [])
+        self.assertIn('READER_RUNTIME_REFUSED runtime_prefix_missing', err)
+        self.assertEqual(out, {'error': 'MONITOR_READER_UNAVAILABLE'})
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

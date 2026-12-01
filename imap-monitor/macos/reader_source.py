@@ -252,7 +252,19 @@ class VerifiedSource:
         rb.require(not handle.closed, 'handle_closed')
         parents, name = self._split(handle.relative)
 
+        def precheck(directories, opened):
+            # 第一個 pread 之前：目前的核准路徑仍指向這個描述符（leaf 父子鏈）、描述符本身仍符合信任前提
+            # 與開檔時的 key；`_op` 會在這個 action 之後重走並核 leaf 與信任前提，通過才開始讀。
+            try:
+                rb.require(rb.file_key(os.fstat(handle.fd)) == handle.key, 'source_changed_during_read')
+            except OSError:
+                raise rb.BoundaryError('volume_changed')
+            return None, (name, handle.fd), True
+
         def action(directories, opened):
+            # 這次重開的目錄鏈（已驗信任前提）底下，名稱仍指向這個描述符，描述符仍可信，才讀。
+            rb.require(rb.linked([directories[-1]], [], (name, handle.fd)), 'source_path_changed')
+            rb.require_trusted_chain([handle.fd], self.trusted, ['source_untrusted'])
             try:
                 rb.require(rb.file_key(os.fstat(handle.fd)) == handle.key, 'source_changed_during_read')
                 data = bytearray()
@@ -267,7 +279,11 @@ class VerifiedSource:
             except OSError:
                 raise rb.BoundaryError('volume_changed')  # 已驗的描述符讀不到：卷被撤銷
             return bytes(data), (name, handle.fd), True
-        return self._bounded(lambda: self._op(parents, deadline, action), deadline)
+
+        def work():
+            self._op(parents, deadline, precheck)
+            return self._op(parents, deadline, action)
+        return self._bounded(work, deadline)
 
     def read(self, relative, max_bytes, deadline):
         """按路徑一次讀完（#66 SourceRoot.read）；服務的請求路徑改用 open_file＋read_open。"""

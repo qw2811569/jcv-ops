@@ -56,7 +56,7 @@ Node 取不到 kernel peer UID，也沒有 `openat`，在上游 Node 程式內�
 1. accept 後核 peer UID。
 2. 期限內收一行，用上游判定解析。
 3. worker 用上游 `createLocalReader` 執行指令。上游每發出一個檔案系統呼叫，服務就做那一個 fd-relative 操作，結果經 IPC 傳回：
-   - `open`：開檔、核身分，不讀內容；描述符以 handle 留在請求內。之後的 `stat`／`readFile` 都用同一個描述符，讀前讀後 key 不變，讀後再核路徑仍指向它；`close` 或請求結束時釋放。
+   - `open`：開檔、核身分，不讀內容；描述符以 handle 留在請求內。之後的 `stat`／`readFile` 都用同一個描述符。`readFile` 先核兩件事，才讀第一個 byte：從 `/` 重走的核准路徑仍指向這個描述符（含 leaf 父子鏈），描述符仍符合信任前提與開檔時的 key。讀後再核一次。`close` 或請求結束時釋放。
    - `opendir`：只開目錄，之後每次 `next` 只讀一筆；上游拒絕某一筆時停止迭代並 `closedir`；列完時再核目錄未變。
    - `readdir`（上游先收完整清單才驗）：有界地一次列出。
 4. 不論成敗，在同一期限內做卷檢查。
@@ -69,7 +69,8 @@ Node 取不到 kernel peer UID，也沒有 `openat`，在上游 Node 程式內�
 同時最多開 4 個描述符。
 
 **IPC 期限**：服務端的 IPC 兩端都設為非阻塞，以 64 KiB 為單位分段收送；每一段都以同一個絕對期限
-計算剩餘時間。worker 不消耗 pipe 或不回應時，在期限到時停止，不會卡在單次 read／write。
+計算剩餘時間。緩衝區已有完整一行時，解析、派發之前也核期限。worker 不消耗 pipe 或不回應時，在期限
+到時停止，不會卡在單次 read／write。
 
 **沿用上游的**：
 - wire format：一行 `{"command"}` 進、一行 `{"data": base64}` 出、錯誤回 `{"error":"READER_UNAVAILABLE"}`、
@@ -85,40 +86,45 @@ Node 取不到 kernel peer UID，也沒有 `openat`，在上游 Node 程式內�
 - 服務一次處理一個連線（上游最多 16 個並行）；每個連線共用從 accept 起算的 20 秒絕對期限。
 - 上游 client 不核 reader 身分；macOS requester 要用 `reader_client.*`。
 
-**停止條件**：服務遇到下列任一情況就印 `MONITOR_READER_STOPPED <代碼>`，以結束碼 1 停止，只移除本次
-bind 的 socket。停止狀態會鎖存。
+**停止條件**：服務遇到下列任一情況就停止，停止狀態會鎖存。
 - 卷失效：來源操作回報卷變動、掛載不見或身分不符，或最後的卷檢查不符；
 - 來源 I/O 逾期（poisoned）；
 - 最後卷檢查逾期；
 - worker 逾時、結束、協定錯誤或操作過多；
-- 整個請求超過期限加 0.5 秒寬限：watchdog 先只用描述符關 listener、移除本次 inode，再寫日誌（另一執行緒，
-  最多等 0.2 秒），然後立即結束。
+- 整個請求超過期限加 0.5 秒寬限（watchdog）。
 
-一般停止也是先關 listener、移除 inode，再寫日誌。
+停止時，服務只經非阻塞的狀態 pipe 送一次 `STOP <代碼>`（寫不進去就放棄），然後立即 `os._exit(1)`。
+listener 和已接受的連線由核心隨行程結束關閉。服務本身不做任何清理或日誌 I/O，所以不會卡在那裡。
+socket inode 的清理（只在仍是本次 bind 的 inode 時）與 `MONITOR_READER_STOPPED <代碼>` 日誌由監督程序
+負責，兩者都有界（清理最多 5 秒，日誌最多 0.5 秒）。
 
-SIGTERM／SIGINT 時結束碼是 0。
+服務收到 SIGTERM／SIGINT 時同樣立即結束，結束碼 0。
 
 ### 啟動邊界
 
 正式入口鏈由安裝卡的 root 擁有 plist 啟動：
 `/usr/bin/perl reader_entry.pl service <參數> --bootstrap-sha256 <sha>`。
 
-1. **`reader_entry.pl`**（任何 Python 程式碼載入之前）依序驗：
+1. **`reader_entry.pl`**（任何 Python 程式碼載入之前）依序驗；任何一項查證失敗（例如 `ls` 失敗或沒有輸出、
+   讀不到某個項目）都當作無法證明，直接拒絕：
    - 入口檔本身、`--python` 本體、`reader_bootstrap.py` 的每一層路徑；
    - `--python-prefix` 整棵樹的每一項：owner 在信任集合、group／other 不可寫、沒有延伸 ACL；
    - 所在檔案系統執行所有權：macOS 要 apfs 且沒有 noowners，Linux 要 ext2-4／xfs／btrfs／tmpfs；
-   - symlink 的實際目標存在且在樹內；
+   - symlink 的實際目標存在且在樹內：絕對目標直接解析，相對目標相對於 symlink 所在目錄；
    - 前綴摘要等於 `--python-prefix-digest`；
    - Python 本體 SHA 等於 `--python-sha256`，bootstrap SHA 等於 `--bootstrap-sha256`。
 
-   驗過才 exec `<python> -I -B reader_bootstrap.py`。摘要與 `reader_bootstrap.runtime_digest` 同一演算法，
+   驗過才 exec `<python> -I -B -S reader_bootstrap.py`：`-S` 不載入 site。client 模式另外拒絕 helper 目錄裡的
+   `__pycache__`／`.pyc`，並把 `--runtime-prefix` 交給 helper。摘要與 `reader_bootstrap.runtime_digest` 同一演算法，
    測試逐例比對；`reader_entry.pl digest --trusted-uid … --path <前綴>` 可替安裝卡算出釘選值。
    延伸 ACL 用 `ls -e` 判定，因為 macOS 的 `ls -l` 在檔案有 xattr 時只顯示 `@`、不顯示 `+`。
 2. **`reader_bootstrap.py`** 以 fd 再驗一次：
    - 執行中的直譯器（`proc_pidpath`）等於 `--python`，SHA 相符；
+   - 實際載入範圍：`-I -B -S` 三個旗標都生效；`sys.prefix` 系列等於 `--python-prefix`；`sys.path` 全在前綴內；
+     已載入模組的檔案都在前綴或程式樹內；
    - runtime 前綴整棵樹，含 `acl_get_fd_np`、`fstatfs` 與 symlink 目標；
    - `--node` 的 SHA；
-   - 整棵程式樹的信任前提與 `--program-digest`。
+   - 整棵程式樹的信任前提與 `--program-digest`；程式樹不得有 `__pycache__`／`.pyc`，直譯器只執行已驗的來源。
 
    驗過才 exec `reader_launch.py`。
 
@@ -138,12 +144,14 @@ macOS framework 版 Python 的 `bin/python3.x` 只是轉呼叫的 stub，要用 
 7. 在 worker 規則內啟動 worker，核三件事：Node 版本 >= 22、ajv 實際解析位置在本樹，以及上游確實
    拿到檔案系統替身（worker 啟動時的自我測試）。
 8. `umask 0o117` 直接 bind 成 0660；核端點型別、owner、group、mode、inode；不 listen。
-9. launcher 留下當監督程序，在服務規則內啟動 `reader_service.py` 子行程，交下描述符。服務 listen，
-   並確認端點仍是本次 inode（`exists=True`）之後，經 ready pipe 回報 READY；監督程序這時才印
-   `MONITOR_READER_READY`。READY 之前的失敗由監督程序回收本次 inode、描述符與 worker，包括：spawn 失敗、
-   sandbox-exec 或直譯器在進入 `run()` 前就結束、逾時。READY 之後，監督程序轉送 SIGTERM／SIGINT；
-   服務結束時再做一次只針對本次 inode 的清理（服務已清就不動），回傳服務的結束碼。lock 由監督程序
-   與服務一起持有到結束。
+9. launcher 留下當監督程序，以 `-I -B -S` 在服務規則內啟動 `reader_service.py` 子行程，交下描述符。
+   服務 listen，並確認端點仍是本次 inode（`exists=True`）之後，經狀態 pipe 回報 READY；監督程序這時才印
+   `MONITOR_READER_READY`。
+   - SIGTERM／SIGINT 的處理在 `main()` 一開始就安裝，早於建立 worker 與 bind。READY 之前收到時，
+     中斷啟動，走與失敗相同的收尾；READY 之後則轉送給服務。
+   - READY 前後共用同一個收尾：結束服務子行程（若仍在跑）、回收 worker、有界地只清本次 inode。
+     收尾期間再來的訊號忽略。
+   - lock 由監督程序與服務一起持有到結束。
 
 **sandbox 規則**
 - 服務：全面禁寫，只留 socket 目錄；網路只收 socket 目錄內的 Unix 連線（實測 socket 目錄內 bind
@@ -172,12 +180,12 @@ macOS framework 版 Python 的 `bin/python3.x` 只是轉呼叫的 stub，要用 
 | `test_reader_port.mjs` | macOS、Linux | 釘選與閉包；上游原 client／server 的參考行為；worker 的替身確實生效、14 個指令經 IPC 回上游 bytes、broker 全部拒絕時每個指令都失敗（worker 不直接碰檔案系統）、上游拒絕後不再開檔、`latest` 最後是 status 再 current、每個 open 之後是同一 handle 的 read 與 close、opendir 第一筆不合格就只讀一筆並 closedir |
 | `test_reader_service.py` `Protocol` | macOS、Linux | 經 peer-checked client 拿到上游 bytes；上游原 client 相容；30 筆原始請求與上游 `startReader` 逐 byte 相同；白名單與上游 `validCommand` 逐例相同，含全形與阿拉伯數字 |
 | `ReadOrder` | macOS、Linux | 服務實際執行的操作清單：UUID 不是 v4 時只做 `lstat(root)`；status 不合 schema 時不碰 manifest／release／packet；`latest` 依上游最後讀回順序；上游重讀發現 status 被改就拒絕；路徑在根外、無效 handle、不允許的操作都拒絕，來源不變；每個 read 都接在同一路徑的 open 之後、之後 close；attempt-files 第一筆不合格時只讀一筆就 closedir |
-| `PeerIdentity` | macOS、Linux | 未授權 requester 拿不到任何 byte、不觸發請求；reader uid 不符時一個 byte 都不送；Node requester 經 `reader_entry.pl client` 走同一條信任鏈（macOS＋CLT Python）：helper 摘要、入口 SHA、Python SHA、runtime 前綴摘要或路徑不符、程式目錄群組可寫時都在連線前拒絕。**同一 uid 模擬** |
-| `SourceBoundary` | macOS、Linux | symlink、hard link（open 階段就拒絕、不讀內容）、他人可寫、缺檔都拒絕且服務繼續；清單超量立即拒絕；檔案超過上限時上游依 open 回報的大小拒絕、不讀內容；open 之後檔案被換成新 inode 或就地改寫時，從已驗描述符的讀取都拒絕；全掃兩輪唯讀。**卷身分與掛載根判斷是注入的 fake** |
-| `StopConditions`／`Watchdog` | macOS、Linux | 讀取失敗時，卷正常就繼續，卷失效就停止；最後卷檢查卡住時在期限內停止；來源 I/O 卡住時在期限內停止；來源回報卷變動後鎖存停止；worker 不回應、結束、操作過多、協定錯誤都停止；worker 不再消耗 pipe（4 MiB 回覆）時在期限內停止；慢速 requester 被切斷；watchdog 在期限加寬限後才觸發、可解除；緊急清理只移除本次 inode |
-| `test_reader_launch.py` `UpstreamPin`／`ProgramTree`／`Bootstrap`／`Entry`／`Layout`／`Isolation`／`ReadScope`／`LaunchArguments` | macOS、Linux | 釘選；程式樹與 runtime 摘要；bootstrap 只匯入標準庫、拒絕非釘選直譯器、拒絕指到樹外的 symlink；perl 入口的摘要與 bootstrap 逐例相同，樹外或懸空的 symlink、可寫項目、非信任 owner、延伸 ACL（含被 xattr 遮住 `+` 的情況，macOS）、noowners 卷（macOS）都拒絕；字串層與身分層隔離（含大小寫別名，檔案系統區分大小寫時 skip）；規則內容；參數錯誤在碰卷前拒絕 |
+| `PeerIdentity` | macOS、Linux | 未授權 requester 拿不到任何 byte、不觸發請求；reader uid 不符時一個 byte 都不送；Node requester 經 `reader_entry.pl client` 走同一條信任鏈（macOS＋CLT Python）：helper 摘要、入口 SHA、Python SHA、runtime 前綴摘要或路徑不符、程式目錄群組可寫、helper 目錄有 `__pycache__` 時都在連線前拒絕。**同一 uid 模擬** |
+| `SourceBoundary` | macOS、Linux | symlink、hard link（open 階段就拒絕、不讀內容）、他人可寫、缺檔都拒絕且服務繼續；清單超量立即拒絕；檔案超過上限時上游依 open 回報的大小拒絕、不讀內容；open 之後檔案被換成新 inode 或就地改寫時，從已驗描述符的讀取都拒絕；上層目錄整個被換走時，在第一個 `pread` 之前就拒絕（一個 byte 都沒讀）；全掃兩輪唯讀。**卷身分與掛載根判斷是注入的 fake** |
+| `StopConditions`／`Watchdog`／`WorkerIPC`／`HelperRuntime` | macOS、Linux | 讀取失敗時，卷正常就繼續，卷失效就停止；最後卷檢查卡住時在期限內停止；來源 I/O 卡住時在期限內停止；來源回報卷變動後鎖存停止；worker 不回應、結束、操作過多、協定錯誤都停止；worker 不再消耗 pipe（4 MiB 回覆）時在期限內停止；慢速 requester 被切斷；watchdog 在期限加寬限後才觸發、可解除；緊急停止只送狀態、不碰 socket、狀態 pipe 滿時也立即結束；緩衝區裡的完整一行在期限後不派發；helper CLI 缺 `-S`、前綴不符或沒給前綴時拒絕 |
+| `test_reader_launch.py` `UpstreamPin`／`ProgramTree`／`Bootstrap`／`Entry`／`Layout`／`Isolation`／`ReadScope`／`LaunchArguments` | macOS、Linux | 釘選；程式樹與 runtime 摘要；bootstrap 只匯入標準庫、拒絕非釘選直譯器、拒絕指到樹外的 symlink；perl 入口的摘要與 bootstrap 逐例相同（含絕對路徑的 symlink）；樹外或懸空的 symlink、可寫項目、非信任 owner、讀不到的項目（ACL 無法查證）、延伸 ACL（含被 xattr 遮住 `+` 的情況，macOS）、noowners 卷（macOS）都拒絕；bootstrap 缺 `-S`／`-I`、前綴不符、程式樹有 bytecode 快取時拒絕；字串層與身分層隔離（含大小寫別名，檔案系統區分大小寫時 skip）；規則內容；參數錯誤在碰卷前拒絕 |
 | `MacOSSandbox` | macOS | 真 `sandbox-exec`。服務規則：範圍內可讀；範圍外讀／stat、lock 讀寫、寫來源、寫程式樹、寫 socket 目錄以外的任何位置、其他位置 bind、對外 Unix 連線、TCP、spawn 都得 EPERM；繼承的 listener 可 accept。worker 規則：讀卷、讀 socket 目錄、寫入、TCP、spawn 都得 EPERM。自我檢查在規則放寬時拒絕；lock 不存在或是 symlink 時拒絕 |
-| `DiskImageReader` | macOS＋`OPS53_DISK_IMAGE=1` | 程式樹複製到暫存 APFS 目錄；runtime 用 root 擁有的 CLT Python（前綴整棵驗）與複製到可信暫存目錄的 node；由正式入口鏈（perl 入口 → bootstrap → launcher）真啟動。驗了：`--check-only` 收據；14 個指令；`release-path` 邏輯根；上游原 client 相容；requester uid 不符拒送；未授權 requester 被丟棄；第二個啟動者；一般卸載被拒；SIGTERM 後 socket 與 worker 都清掉；來源與 lock 未變；執行中強制卸載或換卷都停止；缺卷、同名普通目錄、他卷、忽略所有權、程式摘要、runtime 摘要、bootstrap 摘要、非釘選直譯器、殘留 socket 都拒絕；服務在 READY 前就結束（模擬 sandbox-exec／直譯器在接手前退出）或 spawn 失敗時，bind 了但連不上、監督程序回收 inode 與 worker、之後可正常重啟 |
+| `DiskImageReader` | macOS＋`OPS53_DISK_IMAGE=1` | 程式樹複製到暫存 APFS 目錄；runtime 用 root 擁有的 CLT Python（前綴整棵驗）與複製到可信暫存目錄的 node；由正式入口鏈（perl 入口 → bootstrap → launcher）真啟動。驗了：`--check-only` 收據；14 個指令；`release-path` 邏輯根；上游原 client 相容；requester uid 不符拒送；未授權 requester 被丟棄；第二個啟動者；一般卸載被拒；SIGTERM 後 socket 與 worker 都清掉；來源與 lock 未變；執行中強制卸載或換卷都停止；缺卷、同名普通目錄、他卷、忽略所有權、程式摘要、runtime 摘要、bootstrap 摘要、非釘選直譯器、殘留 socket 都拒絕；服務在 READY 前就結束（模擬 sandbox-exec／直譯器在接手前退出）、spawn 失敗、READY 前收到 SIGTERM 時，bind 了但連不上、監督程序回收服務子行程、inode 與 worker、之後可正常重啟 |
 
 **開發機 runtime 的實測結果**：nvm 的 node 在家目錄下，家目錄有 ACL；Homebrew Python 的 Cellar 群組可寫。
 兩者都被正確地以 `runtime_untrusted` 拒絕。正式安裝要把 runtime 放在只有信任身分能改的位置。

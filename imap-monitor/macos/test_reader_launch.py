@@ -25,6 +25,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -243,6 +244,34 @@ class Bootstrap(Codes, unittest.TestCase):
             boot.runtime_digest(str(prefix), TRUSTED)
         self.assertEqual(caught.exception.code, 'runtime_untrusted')
 
+    def test_bootstrap_requires_isolated_no_site_runtime_inside_the_pinned_prefix(self):
+        python = rl.direct_python()
+        prefix = os.path.realpath(sys.base_prefix)
+        argv = ['--trusted-uid', str(ME), '--python', python, '--python-prefix', prefix, '--python-sha256', '0',
+                '--python-prefix-digest', '0', '--node', '/x', '--node-sha256', '0', '--program-digest', '0']
+        for flags, code in [(['-I', '-B'], 'runtime_flags'), (['-B', '-S'], 'runtime_flags')]:
+            result = subprocess.run([python, *flags, str(HERE / 'reader_bootstrap.py'), *argv], capture_output=True,
+                                    timeout=60, env={})
+            self.assertEqual(result.stderr.decode().strip(), f'READER_LAUNCH_REFUSED {code}', flags)
+        wrong = list(argv)
+        wrong[wrong.index('--python-prefix') + 1] = os.path.dirname(prefix)
+        result = subprocess.run([python, '-I', '-B', '-S', str(HERE / 'reader_bootstrap.py'), *wrong], capture_output=True,
+                                timeout=60, env={})
+        self.assertEqual(result.stderr.decode().strip(), 'READER_LAUNCH_REFUSED runtime_prefix')
+        self.assertIsNone(boot.loaded_runtime_problem(prefix, [str(HERE)]) if sys.flags.no_site else None)
+
+    def test_program_tree_with_bytecode_caches_is_refused(self):
+        tree = self.base / 'prog'
+        (tree / '__pycache__').mkdir(parents=True)
+        (tree / 'a.py').write_text('a')
+        with self.assertRaises(boot.Refused) as caught:
+            boot.program_digest(str(tree), TRUSTED)
+        self.assertEqual(caught.exception.code, 'program_tree_invalid')
+        os.rmdir(tree / '__pycache__')
+        (tree / 'a.pyc').write_bytes(b'x')
+        with self.assertRaises(boot.Refused):
+            boot.program_digest(str(tree), TRUSTED)
+
     def test_verify_refuses_when_the_running_interpreter_is_not_the_pinned_one(self):
         argv = ['--trusted-uid', str(ME), '--python', '/opt/not-this/python', '--python-prefix', '/opt/not-this',
                 '--python-sha256', '0', '--python-prefix-digest', '0', '--node', '/x', '--node-sha256', '0',
@@ -281,10 +310,26 @@ class Entry(Codes, unittest.TestCase):
     def digest(self, path):
         result = subprocess.run([PERL, str(HERE / 'reader_entry.pl'), 'digest', '--trusted-uid', '0',
                                  '--trusted-uid', str(ME), '--path', str(path)], capture_output=True, timeout=60)
-        return result.returncode, (result.stdout or result.stderr).decode().strip()
+        text = (result.stdout or result.stderr).decode().strip().splitlines()
+        return result.returncode, text[-1] if text else ''
 
     def test_perl_digest_matches_the_bootstrap_digest(self):
         self.assertEqual(self.digest(self.prefix), (0, boot.runtime_digest(str(self.prefix), TRUSTED)))
+        # 絕對路徑的 symlink：以它本身的目標判定（在樹內即接受，兩邊摘要相同）。
+        os.symlink(str(self.prefix / 'lib/a.py'), self.prefix / 'bin/absolute')
+        self.assertEqual(self.digest(self.prefix), (0, boot.runtime_digest(str(self.prefix), TRUSTED)))
+
+    def test_unreadable_entries_cannot_prove_acl_absence_and_are_refused(self):
+        if ME == 0:
+            self.skipTest('root 不受目錄權限限制')
+        locked = self.prefix / 'lib/locked'
+        locked.mkdir()
+        os.chmod(locked, 0o000)
+        self.addCleanup(os.chmod, locked, 0o755)
+        code, message = self.digest(self.prefix)
+        self.assertEqual((code, message), (2, 'READER_LAUNCH_REFUSED runtime_untrusted'))
+        with self.assertRaises(boot.Refused):
+            boot.runtime_digest(str(self.prefix), TRUSTED)
 
     def test_symlink_targets_outside_the_tree_or_missing_are_refused_by_both(self):
         for target in ['/etc/hosts', '../../outside', 'missing']:
@@ -663,7 +708,7 @@ class DiskImageReader(Codes, unittest.TestCase):
         self.node = str(runtime / 'node')
         shutil.copy2(NODE, self.node)
         self.digest = rl.program_digest(str(self.program), TRUSTED)
-        self.prefix = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(self.python))))
+        self.prefix = os.path.realpath(os.path.join(self.python, '../../../../..'))  # …/Versions/3.9
         self.prefix_digest = rl.runtime_digest(self.prefix, TRUSTED)
         self.attached = []
         self.addCleanup(self.detach_all)
@@ -854,6 +899,33 @@ class DiskImageReader(Codes, unittest.TestCase):
         self.assertEqual(self.refused(mount, uuid), 'READER_LAUNCH_REFUSED runtime_digest_mismatch')
         self.assertFalse(self.socket.exists())
 
+    def test_stop_signal_before_ready_runs_the_same_cleanup(self):
+        mount, uuid = self.attach(self.image('first'))
+        write_fixture(Path(mount))
+        previous = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT))
+        self.addCleanup(lambda: (signal.signal(signal.SIGTERM, previous[0]), signal.signal(signal.SIGINT, previous[1])))
+        rl.install_signal_handlers()  # main() 在 prepare 之前就安裝
+        state = rl.prepare(rl.parse(self.launcher_args(mount, uuid)), program_root=self.program)
+        worker = state['worker']
+        children = []
+
+        def stalled_service(command, **options):  # 拿到描述符但永遠不回報 READY
+            child = subprocess.Popen([self.python, '-I', '-B', '-S', '-c', 'import time; time.sleep(60)'], **options)
+            children.append(child)
+            return child
+        timer = threading.Timer(1.0, os.kill, (os.getpid(), signal.SIGTERM))
+        timer.start()
+        with self.assertRaises(rl.Interrupted):
+            rl.supervise(state, spawn=stalled_service, ready_timeout=30)
+        timer.cancel()
+        self.assertIsNotNone(children[0].poll())   # 服務子行程已結束
+        self.assertIsNotNone(worker.poll())        # worker 已回收
+        self.assertFalse(self.socket.exists())     # 本次 inode 已清
+        child = self.launch(mount, uuid)           # 沒有殘留端點或 lock
+        child.send_signal(signal.SIGTERM)
+        child.communicate(timeout=30)
+        self.assertEqual(child.returncode, 0)
+
     def test_service_that_dies_before_ready_is_cleaned_up_by_the_supervisor(self):
         mount, uuid = self.attach(self.image('first'))
         write_fixture(Path(mount))
@@ -874,7 +946,7 @@ class DiskImageReader(Codes, unittest.TestCase):
             finally:
                 probe.close()
             # 模擬 sandbox-exec／直譯器在進入 reader_service.run() 前就結束（拿得到 fd 但不回報 READY）。
-            return subprocess.Popen([self.python, '-I', '-B', '-c', 'import sys; sys.exit(3)'], **options)
+            return subprocess.Popen([self.python, '-I', '-B', '-S', '-c', 'import sys; sys.exit(3)'], **options)
         with self.assertRaises(rb.BoundaryError) as caught:
             rl.supervise(state, spawn=dying_service, ready_timeout=10)
         self.assertEqual(caught.exception.code, 'service_not_ready')
