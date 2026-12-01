@@ -19,9 +19,12 @@
 由信任身分修改。`SourceRoot(trusted_uids=...)` 是信任集合，預設只有 root，正式值由安裝卡決定
 （例如加上 producer 的 uid）。每一層都要符合：
 
-- 所在檔案系統確實執行 owner／mode：用已開啟的 fd 做 `fstatfs`。macOS 類型須為 `apfs`／`hfs`，
+- 所在檔案系統確實執行 owner／mode：用已開啟的 fd 做 `fstatfs`。macOS 一期**只接受 APFS**，
   且掛載旗標不得有 `MNT_IGNORE_OWNERSHIP`（忽略所有權時 `st_uid` 是合成值，權限判斷不看
-  owner）；Linux（只供離線測試）類型須為 ext2–4／xfs／btrfs／tmpfs。判定不了就拒絕，回
+  owner）。HFS+ 即使啟用所有權，磁碟上存成 `_unknown` 的 owner 仍可能浮動（`hdiutil(1)`），
+  從 fd 無法可靠排除，所以 HFS+ 與其他類型一律拒絕；不提供 HFS+ 支援。信任集合也不得含
+  `_unknown`（uid 99）。Linux（只供離線測試）類型白名單為 ext2–4／xfs／btrfs／tmpfs，但實測
+  只在 ext4 上跑過，其餘類型的權限行為未經實測。判定不了就拒絕，回
   `ownership_not_enforced`。這條先驗，因為下面幾條只有在所有權生效時才有意義；
 - owner 屬於信任集合；
 - 沒有延伸 ACL（macOS `acl_get_fd_np`、Linux `system.posix_acl_*`；判斷不了就當作有）；
@@ -112,7 +115,7 @@ Unix socket。
 | 組 | 平台 | 證據 |
 |---|---|---|
 | `SourceBoundary` | macOS、Linux | 卷探測與掛載判斷用注入的 fake（**mock**），只驗邏輯：描述符綁定、換掛載點／換檔／換上層、ctime、hard link、symlink、期限與 poisoned。信任前提用真實所有權與 mode：owner 不在信任集合、上層或卷內可被他人寫 → **讀前拒絕**、不讀資料；最終複核期間權限放寬（資料已讀完）→ **讀後不回傳**。ACL 與「檔案系統不執行所有權」那幾案用注入的 `has_acl`／`ownership_semantics`（**mock**），都是讀前拒絕，沒有改任何 ACL |
-| `TrustPrimitives` | macOS、Linux | 新建暫存目錄真偵測為「無 ACL」且「執行所有權」；fd 無效或平台不明時判定為不執行（fail closed）。macOS 旗標／類型規則（`MNT_IGNORE_OWNERSHIP`、msdos／exfat／smbfs）用注入的 statfs 驗。macOS 只讀偵測家目錄既有的 ACL（沒有就 skip）。sticky 例外規則用注入的 stat 驗 |
+| `TrustPrimitives` | macOS、Linux | 新建暫存目錄真偵測為「無 ACL」且「執行所有權」；fd 無效或平台不明時判定為不執行（fail closed）。macOS 旗標／類型規則（只收 APFS；HFS+、`MNT_IGNORE_OWNERSHIP`、msdos／exfat／smbfs 拒絕）用注入的 statfs 驗；HFS+ 沒有真卷實測（一期不支援，只驗拒絕）。macOS 只讀偵測家目錄既有的 ACL（沒有就 skip）。sticky 例外規則用注入的 stat 驗 |
 | `SocketBoundary` | macOS、Linux | 真 Unix socket、同一 uid；未授權用「核准集合不含自己」模擬 |
 | `ProfileBoundary` | macOS、Linux | 規則產生器的範圍與重疊檢查 |
 | `MacOSSandbox` | macOS | 真 `sandbox-exec`，假卷：讀未核准檔／stat、寫來源、lock、IPv4／IPv6 TCP、UDP、socket 目錄外 Unix bind 全 `EPERM`；有非 sandbox 對照 |

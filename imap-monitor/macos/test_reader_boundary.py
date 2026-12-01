@@ -272,6 +272,8 @@ class SourceBoundary(Codes, unittest.TestCase):
             self.assertCode('mount_ancestor_untrusted', self.fake.root(trusted_uids=(0,)).read,
                             'site/current/status.json')
         self.assertCode('trusted_uids_missing', rb.SourceRoot, str(self.volume), UUID, APPROVED, trusted_uids=())
+        self.assertCode('trusted_uids_invalid', rb.SourceRoot, str(self.volume), UUID, APPROVED,
+                        trusted_uids=(0, rb.UNKNOWN_UID))
 
     def test_mount_ancestor_modifiable_by_others_rejected(self):
         ancestor = self.base / 'Volumes'
@@ -512,7 +514,9 @@ class TrustPrimitives(Codes, unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == 'darwin', 'macOS statfs flags')
     def test_darwin_ignore_ownership_flag_and_type_rules(self):
-        cases = [(b'apfs', 0, True), (b'hfs', 0, True), (b'apfs', rb.MNT_IGNORE_OWNERSHIP, False),
+        # 白名單只有 apfs；HFS+ 即使旗標正常也拒絕（一期不支援，浮動 owner 無法從 fd 排除）。
+        cases = [(b'apfs', 0, True), (b'apfs', 0x4909218, True), (b'hfs', 0, False),
+                 (b'apfs', rb.MNT_IGNORE_OWNERSHIP, False), (b'apfs', 0x4b09218, False),
                  (b'hfs', rb.MNT_IGNORE_OWNERSHIP | 0x1, False), (b'msdos', 0, False), (b'exfat', 0, False),
                  (b'smbfs', 0, False), (b'', 0, False)]
         for kind, flags, expected in cases:

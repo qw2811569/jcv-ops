@@ -144,7 +144,10 @@ def fstatfs(descriptor):
 # ---- 檔案系統的所有權語義 -----------------------------------------------------
 
 MNT_IGNORE_OWNERSHIP = 0x00200000  # macOS <sys/mount.h>；同值 MNT_UNKNOWNPERMISSIONS
-DARWIN_OWNERSHIP_TYPES = frozenset({'apfs', 'hfs'})
+# 一期只收 APFS。HFS+ 即使啟用所有權，磁碟上存成 _unknown 的 owner 仍可能浮動（hdiutil(1)），
+# 從 fd 無法可靠排除，所以 HFS+ 與其他類型一律拒絕。
+DARWIN_OWNERSHIP_TYPES = frozenset({'apfs'})
+UNKNOWN_UID = 99  # macOS _unknown；浮動 owner 的磁碟值，不得列入信任集合
 # Linux f_type（<linux/magic.h>）：只收真正保存並執行 POSIX owner／mode 的本機檔案系統。
 LINUX_OWNERSHIP_TYPES = frozenset({0xEF53, 0x58465342, 0x9123683E, 0x01021994})  # ext2-4、xfs、btrfs、tmpfs
 
@@ -152,7 +155,7 @@ LINUX_OWNERSHIP_TYPES = frozenset({0xEF53, 0x58465342, 0x9123683E, 0x01021994}) 
 def ownership_semantics(descriptor):
     """描述符所在檔案系統的（類型, 是否執行 owner／mode）。無法判定時回（None, False）。
 
-    macOS：類型須為 apfs／hfs，且掛載旗標沒有 MNT_IGNORE_OWNERSHIP（忽略所有權時 st_uid
+    macOS：類型須為 apfs（HFS+ 與其他類型拒絕），且掛載旗標沒有 MNT_IGNORE_OWNERSHIP（忽略所有權時 st_uid
     是合成值，權限判斷不看 owner）。Linux 只供離線測試：類型須在白名單。其他平台不判定。
     """
     try:
@@ -321,6 +324,7 @@ class SourceRoot:
         self.mount_point = canonical_absolute(mount_point, 'mount_point_not_canonical')
         self.trusted_uids = frozenset(trusted_uids)
         require(self.trusted_uids, 'trusted_uids_missing')
+        require(UNKNOWN_UID not in self.trusted_uids, 'trusted_uids_invalid')
         require(isinstance(volume_uuid, str) and volume_uuid, 'volume_uuid_missing')
         self.volume_uuid = volume_uuid
         self.approved = frozenset(approved)
