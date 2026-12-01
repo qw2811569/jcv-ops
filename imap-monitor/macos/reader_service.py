@@ -372,6 +372,7 @@ def run(config):
         # 監督程序證明端點身分、確認沒有停止請求後才送 GO；之前不派發任何請求（連線只在 backlog 等候）。
         if not wait_for_go(fds['control'], GO_TIMEOUT):
             emergency_stop(fds, 'endpoint_not_confirmed')
+        report(fds, 'SERVING\n')  # 收到 GO 才開始派發；監督程序收到這行才對外宣告 READY
         while True:
             try:
                 endpoint.serve_one(handler)

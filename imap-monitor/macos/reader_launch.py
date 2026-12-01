@@ -21,6 +21,7 @@ bootstrap）→ `reader_bootstrap.py`（只用標準庫，驗直譯器、runtime
 """
 import argparse
 import errno
+import fcntl
 import hashlib
 import json
 import os
@@ -34,6 +35,7 @@ import subprocess
 import sys
 import threading
 import time
+import warnings
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -470,8 +472,8 @@ def prepare(args, probe=rb.volume_identity, timeout=60.0, program_root=HERE, sta
         checked = check_trusted_tree(chain, relatives, trusted)
         check_locks_exist(chain, [f'{lock}' for lock in locks_rel])
         kind, enforced = rb.ownership_semantics(chain[-1])
-        endpoint = rb.SocketEndpoint(socket_dir, args.socket_group, args.allowed_uid, name=SOCKET_NAME,
-                                     timeout=SERVICE_TIMEOUT)
+        endpoint = ReaderEndpoint(socket_dir, args.socket_group, args.allowed_uid, name=SOCKET_NAME,
+                                  timeout=SERVICE_TIMEOUT)
         state['endpoint'] = endpoint
         endpoint.open_directory()
         check_isolation(socket_dir, protected, [mount])  # 建立後以實際目錄身分再核一次
@@ -516,6 +518,14 @@ def prepare(args, probe=rb.volume_identity, timeout=60.0, program_root=HERE, sta
         raise
 
 
+def _close_once(name, close):
+    try:
+        close()
+        return 'released'
+    except Exception as error:  # noqa: BLE001
+        return f'release-failed:{type(error).__name__}; state unknown'
+
+
 def close_registered(state, which='all'):
     """逐一關閉 state 登記的描述符，每一個各自 try（任一個失敗不影響其他），結果累積在 state['released']：
     'released'，或 'release-failed:<錯誤>'（關閉失敗時該描述符的狀態未知，不再重試以免關到重用的號碼）。
@@ -552,23 +562,32 @@ def close_registered(state, which='all'):
             closers.append((name, lambda d=descriptor: os.close(d)))
         state['extraFds'] = {}
     deadline = state.get('deadline')
-
-    def run():
-        for name, close in closers:
-            try:
-                close()
-                results[name] = 'released'
-            except Exception as error:  # noqa: BLE001
-                results[name] = f'release-failed:{type(error).__name__}; state unknown'
     if deadline is None:
-        run()
-    elif not bounded_call(run, deadline - time.monotonic()):
-        for name, _ in closers:  # 期限到時仍未完成的關閉：狀態未知
-            results.setdefault(name, 'not confirmed before cleanup deadline; state unknown')
-    return results
+        for name, close in closers:
+            results[name] = _close_once(name, close)
+        return dict(results)
+    # 每個關閉各自一個執行緒、全部在期限前啟動：一個卡住不拖住其他。期限後不再啟動任何工作；
+    # 結果在期限當下固定（寫進 results），之後才完成的關閉只寫各自的私有格子，不改寫已固定的結果。
+    pending = []
+    for name, close in closers:
+        if time.monotonic() >= deadline:
+            results[name] = 'not attempted before cleanup deadline; state unknown'
+            continue
+        box = {}
+        worker = threading.Thread(target=lambda n=name, c=close, b=box: b.setdefault('outcome', _close_once(n, c)),
+                                  daemon=True)
+        worker.start()
+        pending.append((name, worker, box))
+    for name, worker, box in pending:
+        worker.join(max(0.0, deadline - time.monotonic()))
+    for name, worker, box in pending:
+        outcome = None if worker.is_alive() else box.get('outcome')
+        results[name] = outcome or 'not confirmed before cleanup deadline; state unknown'
+    return dict(results)
 
 
 CLEANUP_TIMEOUT = 5.0
+SERVING_TIMEOUT = 5.0
 STOP_GRACE = 20.0
 
 
@@ -577,9 +596,10 @@ class Interrupted(BaseException):
 
 
 CONTROL = {'child': None, 'ready': False, 'requested': None}
+STOP_SIGNALS = {signal.SIGTERM, signal.SIGINT}
 
 
-def on_signal(signum, _frame):
+def on_signal(signum, _frame=None):
     """只記錄停止請求，不在任意位置拋例外：資源取得、bind 與身分取樣等步驟不會被切在中間。
     啟動各步驟之間（`checkpoint()`）與等候迴圈會檢查這個請求。"""
     if CONTROL['requested'] is None:
@@ -598,20 +618,155 @@ def checkpoint():
         raise Interrupted(CONTROL['requested'])
 
 
-def bounded_call(work, timeout):
-    """有界地做一件可能阻塞的 I/O；逾時就放棄，不讓監督程序卡住。"""
-    worker = threading.Thread(target=work, daemon=True)
-    worker.start()
-    worker.join(max(0.0, timeout))
-    return not worker.is_alive()
+def commit_go(control_fd):
+    """單一放行提交點。停止訊號先擋下，最後檢查一次停止請求、再寫 GO：檢查與寫入之間不會插入訊號處理。
+    提交前已記錄的停止請求優先（不寫 GO）；提交之後才送達的訊號在解除遮罩時記錄，屬於提交後的停止，
+    由監督迴圈轉送給服務。"""
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+    try:
+        checkpoint()
+        os.write(control_fd, b'GO\n')
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+
+
+# ---- 端點信任模型（HA 12/1 裁決：單帳號 LaunchAgent）---------------------------------------
+# 同 UID 的程序與 root 視為可信；reader lock（flock）只約束合作程序，本程式不宣稱能偵測非合作程序。
+# 「本案 LaunchAgent 與所有核准維護入口都走同一把鎖」列為安裝驗收（程式無法驗）。程式可驗、而且每次放行前
+# 都必須通過的條件由 verify_endpoint_premise 檢查；任一不符就不送 GO、不宣告 READY。這裡沒有旗標可以略過。
+READER_DIR_MODE = 0o700
+
+
+class ReaderEndpoint(rb.SocketEndpoint):
+    """socket 目錄改為 0700、owner 是本身分（單帳號模型）；其餘沿用 #66 SocketEndpoint。"""
+
+    def open_directory(self):
+        if self._dir_fd is not None:
+            return self.directory_identity()
+        parent_path, base = os.path.split(self.directory)
+        if parent_path == '/':
+            parent = os.open('/', rb.DIRECTORY_FLAGS)
+            try:
+                rb.trusted_ancestor(parent)
+            except BaseException:
+                os.close(parent)
+                raise
+        else:
+            grand, parent = rb.walk_directories(parent_path, 'socket_parent_untrusted', 'socket_parent_untrusted',
+                                                check=rb.trusted_ancestor)
+            os.close(grand)
+        try:
+            created = False
+            try:
+                os.mkdir(base, READER_DIR_MODE, dir_fd=parent)
+                created = True
+            except FileExistsError:
+                pass
+            directory = rb.open_component(base, rb.DIRECTORY_FLAGS, parent, 'socket_dir_missing', 'socket_dir_symlink')
+            try:
+                if created:
+                    os.fchown(directory, -1, self.group)
+                    os.fchmod(directory, READER_DIR_MODE)
+                self._dir_fd = directory
+                return self.directory_identity()
+            except BaseException:
+                self._dir_fd = None
+                os.close(directory)
+                raise
+        finally:
+            os.close(parent)
+
+    def directory_identity(self):
+        rb.require(self._dir_fd is not None, 'socket_dir_missing')
+        info = os.fstat(self._dir_fd)
+        rb.require(stat.S_ISDIR(info.st_mode) and info.st_uid == self.owner == os.geteuid() and info.st_gid == self.group
+                   and stat.S_IMODE(info.st_mode) == READER_DIR_MODE, 'socket_dir_identity')
+        rb.require(not rb.has_acl(self._dir_fd), 'socket_dir_identity')
+        rb.require_ownership_enforced(self._dir_fd, 'socket_dir_identity')
+        try:
+            named = os.stat(self.directory, follow_symlinks=False)
+        except FileNotFoundError:
+            raise rb.BoundaryError('socket_dir_changed')
+        rb.require((named.st_dev, named.st_ino) == (info.st_dev, info.st_ino), 'socket_dir_changed')
+        return {'type': 'directory', 'uid': info.st_uid, 'gid': info.st_gid, 'mode': rb.mode_text(info.st_mode)}
+
+
+def lock_is_held(endpoint):
+    """reader lock 由本程序持有：持有的描述符仍指向目錄裡那個 lock 檔（owner 是本身分、一般檔、單一連結），
+    而且另開一個描述符以 LOCK_NB 取鎖會失敗（flock 對不同的開檔描述會互斥）。"""
+    if endpoint._lock_fd is None or endpoint._dir_fd is None:
+        return False
+    try:
+        held = os.fstat(endpoint._lock_fd)
+        named = os.stat(endpoint.lock_name, dir_fd=endpoint._dir_fd, follow_symlinks=False)
+        if not (stat.S_ISREG(held.st_mode) and held.st_uid == os.geteuid() and held.st_nlink == 1
+                and (held.st_dev, held.st_ino) == (named.st_dev, named.st_ino)):
+            return False
+        probe = os.open(endpoint.lock_name, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0),
+                        dir_fd=endpoint._dir_fd)
+        try:
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        else:
+            fcntl.flock(probe, fcntl.LOCK_UN)
+            return False
+        finally:
+            os.close(probe)
+    except OSError:
+        return False
+
+
+def verify_endpoint_premise(state, endpoint_expected):
+    """單帳號模型下程式可驗的放行條件，任一不符就拋 BoundaryError（呼叫端因此不送 GO、不宣告 READY）：
+    - socket 目錄：owner 是本身分、0700、無 ACL、所有權生效、路徑仍指向同一目錄；
+    - reader lock：由本程序持有；
+    - 端點（endpoint_expected 為真時）：名稱上是本次取樣的 socket，owner 是本身分、mode 0660；
+      沒有端點時（bind 之前）名稱上不得有任何殘留項目。
+    端點身分（LOCAL_PEERPID）另由 confirm_endpoint 證明。"""
+    endpoint = state['endpoint']
+    try:
+        endpoint.directory_identity()
+    except rb.BoundaryError:
+        raise rb.BoundaryError('endpoint_premise_directory')
+    if not lock_is_held(endpoint):
+        raise rb.BoundaryError('endpoint_premise_lock')
+    entry = endpoint._entry()
+    if not endpoint_expected:
+        rb.require(entry is None, 'socket_exists')
+        return
+    rb.require(entry is not None and stat.S_ISSOCK(entry.st_mode) and entry.st_uid == os.geteuid()
+               and stat.S_IMODE(entry.st_mode) == rb.SOCKET_MODE
+               and (entry.st_dev, entry.st_ino) == tuple(endpoint._bound or ()), 'endpoint_premise_endpoint')
 
 
 def log(message, deadline):
-    """寫一行日誌，最多等到 deadline（收尾共用的絕對期限）；期限已過就不啟動寫入，回傳 False。"""
-    left = deadline - time.monotonic()
-    if left <= 0:
+    """寫一行日誌，受 deadline（收尾共用的絕對期限）約束：期限已過就不啟動；寫入在獨立的短命子行程裡進行，
+    期限到時仍未完成就以 SIGKILL 結束它，所以不會在期限後才寫出。回傳是否確認寫完。"""
+    if deadline - time.monotonic() <= 0:
         return False
-    return bounded_call(lambda: os.write(2, (message + '\n').encode()), left)
+    data = (message + '\n').encode()
+    with warnings.catch_warnings():  # 多執行緒下 fork 的提醒：子行程只做一次 write 與 _exit，不碰鎖
+        warnings.simplefilter('ignore', DeprecationWarning)
+        try:
+            pid = os.fork()
+        except OSError:
+            return False
+    if pid == 0:
+        code = 1
+        try:
+            code = 0 if os.write(2, data) == len(data) else 1
+        finally:
+            os._exit(code)
+    while True:
+        done, status = os.waitpid(pid, os.WNOHANG)
+        if done:
+            return os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
+        if time.monotonic() >= deadline:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+            return False
+        time.sleep(0.005)
 
 
 class StatusPipe:
@@ -728,6 +883,8 @@ def supervise(state, spawn=subprocess.Popen, ready_timeout=30.0, stop_grace=STOP
     endpoint, worker, config = state['endpoint'], state['worker'], state['config']
     child = status = None
     try:
+        # 放行條件先在 bind 之前核一次（目錄、持鎖、沒有殘留端點）；不符就不建立端點、不啟動服務。
+        verify_endpoint_premise(state, endpoint_expected=False)
         bind_endpoint(endpoint)
         checkpoint()
         extra = state.setdefault('extraFds', {})
@@ -767,11 +924,18 @@ def supervise(state, spawn=subprocess.Popen, ready_timeout=30.0, stop_grace=STOP
         # 而且確認期間沒有停止請求，才放行並對外宣告就緒；否則拒絕、保留名稱（服務收不到 GO 就自行停止）。
         if not confirm_endpoint(endpoint, child):
             raise rb.BoundaryError('endpoint_identity_unconfirmed')
-        checkpoint()
+        verify_endpoint_premise(state, endpoint_expected=True)  # 送 GO 前再核：仍持鎖、目錄與端點 owner／mode 相符
         state['endpointConfirmed'] = time.strftime('%Y-%m-%dT%H:%M:%S%z')
-        os.write(state['extraFds']['control-write'], b'GO\n')
-        CONTROL['ready'] = True
-        log('MONITOR_READER_READY', time.monotonic() + 0.5)
+        commit_go(state['extraFds']['control-write'])
+        state['committed'] = time.strftime('%Y-%m-%dT%H:%M:%S%z')
+        # 服務收到 GO 後回報 SERVING，監督程序才對外宣告 READY；期限內沒有回報就收尾。
+        serving_deadline = time.monotonic() + SERVING_TIMEOUT
+        while 'SERVING' not in status.lines() and CONTROL['requested'] is None:
+            if time.monotonic() >= serving_deadline or not status.poll(min(0.2, serving_deadline - time.monotonic())):
+                raise rb.BoundaryError('service_not_serving')
+        CONTROL['ready'] = True  # 已提交：之後的停止請求由下面的迴圈轉送給服務
+        if CONTROL['requested'] is None:  # 提交後、服務確認前就收到停止請求：不對外宣告就緒
+            log('MONITOR_READER_READY', time.monotonic() + 0.5)
         stop_deadline = None
         while child.poll() is None:
             if CONTROL['requested'] is not None and stop_deadline is None:

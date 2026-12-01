@@ -379,7 +379,8 @@ class Entry(Codes, unittest.TestCase):
             self.assertEqual(result.returncode, 2, argv)
 
 
-def macho(dependencies, rpaths=(), fat=False, environment=(), dylinker=None, extra_slice=None):
+def macho(dependencies, rpaths=(), fat=False, environment=(), dylinker=None, extra_slice=None, subtype=0,
+          fat_subtype=None):
     """合成最小的 64-bit Mach-O（LC_LOAD_DYLIB／LC_RPATH／LC_DYLD_ENVIRONMENT／LC_LOAD_DYLINKER），驗入口的判讀。
     extra_slice：fat 檔的第二個 slice（同樣格式的 kwargs）。"""
     import struct
@@ -397,14 +398,14 @@ def macho(dependencies, rpaths=(), fat=False, environment=(), dylinker=None, ext
             body = struct.pack('<III', kind, size, header)
         commands += (body + name).ljust(size, b'\0')
     count = len(entries)
-    thin = struct.pack('<IIIIIIII', 0xfeedfacf, 0x0100000c, 0, 6, count, len(commands), 0, 0) + commands
+    thin = struct.pack('<IIIIIIII', 0xfeedfacf, 0x0100000c, subtype, 6, count, len(commands), 0, 0) + commands
     if not fat and extra_slice is None:
         return thin
     slices = [thin] + ([macho(**extra_slice)] if extra_slice is not None else [])
     header = struct.pack('>II', 0xcafebabe, len(slices))
     body, offset = b'', 4096
     for item in slices:
-        header += struct.pack('>IIIII', 0x0100000c, 0, offset, len(item), 12)
+        header += struct.pack('>IIIII', 0x0100000c, subtype if fat_subtype is None else fat_subtype, offset, len(item), 12)
         body += item.ljust(4096, b'\0')
         offset += 4096
     return header.ljust(4096, b'\0') + body
@@ -486,6 +487,27 @@ class EntryDependencies(Codes, unittest.TestCase):
         # 系統封存卷路徑若在磁碟與 shared cache 都找不到，dyld 會改找 fallback 目錄：拒絕。
         code, output = self.check(['/usr/lib/libops53-does-not-exist.dylib'])
         self.assertEqual((code, output), (2, 'READER_LAUNCH_REFUSED runtime_dependency_unverifiable'))
+
+    def test_slice_must_be_loadable_arm64_and_match_the_fat_table(self):
+        # arm64e（subtype 2）不是一般 arm64 行程可載入的 slice；fat 表記載與 slice header 不一致也拒絕。
+        for data in [macho(['/usr/lib/libSystem.B.dylib'], subtype=2),
+                     macho(['/usr/lib/libSystem.B.dylib'], fat=True, fat_subtype=2)]:
+            self.python.write_bytes(data)
+            result = subprocess.run([PERL, str(HERE / 'reader_entry.pl'), 'digest', '--trusted-uid', '0', '--trusted-uid',
+                                     str(ME), '--path', str(self.prefix), '--python', str(self.python)],
+                                    capture_output=True, timeout=60)
+            self.assertEqual(result.stderr.decode().strip(), 'READER_LAUNCH_REFUSED runtime_architecture')
+        (self.prefix / 'lib/libe.dylib').write_bytes(macho(['/usr/lib/libSystem.B.dylib'], subtype=2))
+        self.assertEqual(self.check(['@executable_path/../lib/libe.dylib']), (2, 'READER_LAUNCH_REFUSED runtime_architecture'))
+
+    def test_fat_slice_outside_the_file_is_refused(self):
+        data = bytearray(macho(['/usr/lib/libSystem.B.dylib'], fat=True))
+        data[8 + 12:8 + 16] = (1 << 20).to_bytes(4, 'big')  # 第一個 slice 的長度超出檔案
+        self.python.write_bytes(bytes(data))
+        result = subprocess.run([PERL, str(HERE / 'reader_entry.pl'), 'digest', '--trusted-uid', '0', '--trusted-uid',
+                                 str(ME), '--path', str(self.prefix), '--python', str(self.python)],
+                                capture_output=True, timeout=60)
+        self.assertEqual(result.stderr.decode().strip(), 'READER_LAUNCH_REFUSED runtime_dependency_unreadable')
 
     def test_truncated_or_unknown_mach_o_is_refused(self):
         self.python.write_bytes(macho(['/usr/lib/libSystem.B.dylib'])[:40])
@@ -621,10 +643,10 @@ class SupervisorCleanup(Codes, unittest.TestCase):
         self.assertLess(time.monotonic() - started, 1.6)  # 含日誌，整個收尾都在同一期限內
         self.assertIn('service pid=424242 not reaped by deadline; descriptors passed at spawn (current holding unknown): '
                       'listener,lock,mount,socketDir,status,workerIn,workerOut', report)
-        # 期限已被等待服務用完：描述符關閉不再被等待，如實記成狀態未知；日誌也不啟動。
-        self.assertIn('supervisor descriptors: listener=not confirmed before cleanup deadline; state unknown,'
-                      'lock=not confirmed before cleanup deadline; state unknown,'
-                      'socket-dir=not confirmed before cleanup deadline; state unknown', report)
+        # 期限已被等待服務用完：期限後不再啟動任何關閉，如實記成狀態未知；日誌也不啟動。
+        self.assertIn('supervisor descriptors: listener=not attempted before cleanup deadline; state unknown,'
+                      'lock=not attempted before cleanup deadline; state unknown,'
+                      'socket-dir=not attempted before cleanup deadline; state unknown', report)
         self.assertEqual(logged, [])
         self.assertEqual(rl.finish(state, Stuck()), report)  # 重複呼叫不重做
 
@@ -734,16 +756,61 @@ class SupervisorCleanup(Codes, unittest.TestCase):
 
     def test_log_is_not_started_after_the_deadline(self):
         started = []
-        original = rl.threading.Thread
-
-        class Recording(original):
-            def __init__(self, *args, **kwargs):
-                started.append(1)
-                super().__init__(*args, **kwargs)
-        rl.threading.Thread = Recording
-        self.addCleanup(setattr, rl.threading, 'Thread', original)
+        original = rl.os.fork
+        rl.os.fork = lambda: started.append(1) or original()
+        self.addCleanup(setattr, rl.os, 'fork', original)
         self.assertFalse(rl.log('late', time.monotonic() - 0.01))
         self.assertEqual(started, [])
+
+    def test_a_blocked_log_write_is_ended_at_the_deadline_and_reported_unconfirmed(self):
+        # stderr 接到已滿、沒人讀的 pipe：寫入的子行程在期限當下被結束，之後不會再寫出；回傳未確認。
+        script = (
+            'import os, sys, time; sys.path.insert(0, %r); import reader_launch as rl\n'
+            'r, w = os.pipe(); os.set_blocking(w, False)\n'
+            'try:\n'
+            '    while True: os.write(w, b"x" * 4096)\n'
+            'except BlockingIOError: pass\n'
+            'os.set_blocking(w, True); saved = os.dup(2); os.dup2(w, 2)\n'
+            'start = time.monotonic(); ok = rl.log("blocked line", time.monotonic() + 0.4)\n'
+            'elapsed = time.monotonic() - start\n'
+            'os.set_blocking(r, False)\n'
+            'drained = b""\n'
+            'while True:\n'
+            '    try:\n'
+            '        block = os.read(r, 65536)\n'
+            '    except BlockingIOError: break\n'
+            '    if not block: break\n'
+            '    drained += block\n'
+            'time.sleep(0.3)\n'
+            'try: late = os.read(r, 65536)\n'
+            'except BlockingIOError: late = b""\n'
+            'os.write(saved, ("%%s %%.3f %%s\\n" %% (ok, elapsed, b"blocked line" in drained + late)).encode())\n'
+        ) % str(HERE)
+        result = subprocess.run([sys.executable, '-B', '-c', script], capture_output=True, timeout=60)
+        ok, elapsed, written = result.stderr.decode().split()
+        self.assertEqual((ok, written), ('False', 'False'))
+        self.assertLess(float(elapsed), 0.9)
+
+    def test_a_stuck_close_does_not_hold_up_the_others_and_results_are_fixed_at_the_deadline(self):
+        original = rl._close_once
+        release = threading.Event()
+
+        def slow(name, close):
+            if name == 'lock':
+                release.wait(5)
+            return original(name, close)
+        rl._close_once = slow
+        self.addCleanup(setattr, rl, '_close_once', original)
+        self.addCleanup(release.set)
+        state = {'endpoint': self.endpoint, 'deadline': time.monotonic() + 0.4}
+        started = time.monotonic()
+        results = rl.close_registered(state)
+        self.assertLess(time.monotonic() - started, 0.9)
+        self.assertEqual(results, {'listener': 'released', 'socket-dir': 'released',
+                                   'lock': 'not confirmed before cleanup deadline; state unknown'})
+        release.set()
+        time.sleep(0.2)  # 卡住的關閉在期限後才完成：不改寫期限當下已固定的結果
+        self.assertEqual(state['released']['lock'], 'not confirmed before cleanup deadline; state unknown')
 
 
 @unittest.skipUnless(sys.platform == 'darwin', 'macOS LOCAL_PEERPID')
@@ -798,6 +865,238 @@ class EndpointConfirmation(Codes, unittest.TestCase):
     def test_socket_group_comes_from_the_directory_at_creation(self):
         info = os.lstat(self.base / 'r/reader.sock')
         self.assertEqual((info.st_gid, stat.S_IMODE(info.st_mode)), (os.getegid(), 0o660))
+
+
+class EndpointPremise(Codes, unittest.TestCase):
+    """單帳號信任模型下程式可驗的放行條件：socket 目錄 owner 是本身分且 0700、持有 reader lock、
+    端點 owner／mode／身分相符、bind 前沒有殘留。任一不符都拒絕（合成 fixture，不碰真卷）。"""
+
+    def setUp(self):
+        self.base = Path(os.path.realpath(tempfile.mkdtemp(prefix='o53p-')))
+        self.addCleanup(shutil.rmtree, self.base, True)
+        os.chmod(self.base, 0o755)
+        self.endpoint = rl.ReaderEndpoint(str(self.base / 'r'), os.getegid(), [ME])
+        self.endpoint.open_directory()
+        self.endpoint.acquire()
+        self.addCleanup(self.release)
+        self.state = {'endpoint': self.endpoint}
+
+    def release(self):
+        rl.close_registered({'endpoint': self.endpoint})
+
+    def refused(self, expected_bound):
+        with self.assertRaises(rb.BoundaryError) as caught:
+            rl.verify_endpoint_premise(self.state, endpoint_expected=expected_bound)
+        return caught.exception.code
+
+    def test_owner_only_directory_held_lock_and_matching_endpoint_pass(self):
+        self.assertEqual(stat.S_IMODE(os.lstat(self.base / 'r').st_mode), 0o700)
+        rl.verify_endpoint_premise(self.state, endpoint_expected=False)
+        rl.bind_endpoint(self.endpoint)
+        rl.verify_endpoint_premise(self.state, endpoint_expected=True)
+
+    def test_directory_mode_or_owner_mismatch_is_refused(self):
+        os.chmod(self.base / 'r', 0o750)
+        self.assertEqual(self.refused(False), 'endpoint_premise_directory')
+        os.chmod(self.base / 'r', 0o700)
+        other = rl.ReaderEndpoint(str(self.base / 'r'), os.getegid(), [ME], owner=ME + 1)
+        other._dir_fd, other._lock_fd = self.endpoint._dir_fd, self.endpoint._lock_fd
+        with self.assertRaises(rb.BoundaryError) as caught:
+            rl.verify_endpoint_premise({'endpoint': other}, endpoint_expected=False)
+        self.assertEqual(caught.exception.code, 'endpoint_premise_directory')
+
+    def test_lock_not_held_or_replaced_is_refused_and_a_second_holder_is_refused(self):
+        second = rl.ReaderEndpoint(str(self.base / 'r'), os.getegid(), [ME])
+        second.open_directory()
+        self.addCleanup(lambda: rl.close_registered({'endpoint': second}))
+        with self.assertRaises(rb.BoundaryError) as caught:
+            second.acquire()  # 未持鎖的第二個寫入者拿不到鎖
+        self.assertEqual(caught.exception.code, 'socket_endpoint_live')
+        self.assertEqual(self._code({'endpoint': second}), 'endpoint_premise_lock')
+        # lock 檔被換掉：持有的描述符不再指向目錄裡的 lock
+        (self.base / 'r/replacement').write_text('')
+        os.chmod(self.base / 'r/replacement', 0o600)
+        os.replace(self.base / 'r/replacement', self.base / 'r/reader.sock.lock')
+        self.assertEqual(self.refused(False), 'endpoint_premise_lock')
+
+    def _code(self, state):
+        with self.assertRaises(rb.BoundaryError) as caught:
+            rl.verify_endpoint_premise(state, endpoint_expected=False)
+        return caught.exception.code
+
+    def test_leftover_endpoint_before_bind_is_refused(self):
+        stale = socket.socket(socket.AF_UNIX)
+        stale.bind(str(self.base / 'r/reader.sock'))
+        stale.close()
+        self.assertEqual(self.refused(False), 'socket_exists')
+
+    def test_endpoint_mode_owner_or_identity_mismatch_after_bind_is_refused(self):
+        rl.bind_endpoint(self.endpoint)
+        os.chmod(self.base / 'r/reader.sock', 0o666)
+        self.assertEqual(self.refused(True), 'endpoint_premise_endpoint')
+        os.chmod(self.base / 'r/reader.sock', 0o660)
+        real = self.endpoint._entry()
+        forged = os.stat_result((real.st_mode, real.st_ino, real.st_dev, real.st_nlink, ME + 1, real.st_gid,
+                                 real.st_size, 0, 0, 0))
+        self.endpoint._entry = lambda: forged  # owner 不符（非 root 無法真的 chown，以注入的取樣驗判定）
+        self.assertEqual(self.refused(True), 'endpoint_premise_endpoint')
+        del self.endpoint._entry
+        os.unlink(self.base / 'r/reader.sock')
+        other = socket.socket(socket.AF_UNIX)
+        old = os.umask(0o117)
+        try:
+            other.bind(str(self.base / 'r/reader.sock'))  # 同 owner／mode、不同 inode
+        finally:
+            os.umask(old)
+        self.addCleanup(other.close)
+        self.assertEqual(self.refused(True), 'endpoint_premise_endpoint')
+
+    def test_there_is_no_flag_or_argument_that_skips_the_premise(self):
+        import inspect
+        self.assertEqual(list(inspect.signature(rl.verify_endpoint_premise).parameters), ['state', 'endpoint_expected'])
+        source = inspect.getsource(rl.parse) + inspect.getsource(rl.supervise)
+        for word in ('accept', 'premise', 'exclusiv', 'skip', 'force'):
+            self.assertNotIn(f'--{word}', source)
+        self.assertNotIn('exclusivity_accepted', source)
+
+
+FAKE_SERVICE = r"""
+import json, os, signal, socket, sys, time
+config = json.loads(sys.argv[1]); mode = sys.argv[2]; fds = config['fds']
+signal.signal(signal.SIGTERM, signal.SIG_IGN)  # 合成服務不理 SIGTERM：由監督程序的寬限與收尾強制結束
+s = socket.socket(fileno=fds['listener']); s.listen(4)
+os.write(fds['status'], b'READY\n')
+data = b''
+deadline = time.monotonic() + 10
+while not data.endswith(b'\n') and time.monotonic() < deadline:
+    block = os.read(fds['control'], 16)
+    if not block:
+        break
+    data += block
+with open(sys.argv[3], 'w') as out:
+    out.write(data.decode())
+if data != b'GO\n':
+    sys.exit(4)
+if mode == 'serving':
+    os.write(fds['status'], b'SERVING\n')
+    time.sleep(0.3)
+    sys.exit(0)
+time.sleep(30)
+"""
+
+
+class SupervisorHandover(Codes, unittest.TestCase):
+    """READY 交接：bind 前核放行條件；確認後在單一提交點送 GO（提交前的停止優先）；服務回報 SERVING 後
+    才宣告 READY。服務以合成的子行程代替（同 UID、暫存目錄），不碰真卷、不經 sandbox。"""
+
+    def setUp(self):
+        self.base = Path(os.path.realpath(tempfile.mkdtemp(prefix='o53h-')))
+        self.addCleanup(shutil.rmtree, self.base, True)
+        os.chmod(self.base, 0o755)
+        self.endpoint = rl.ReaderEndpoint(str(self.base / 'r'), os.getegid(), [ME])
+        self.endpoint.open_directory()
+        self.endpoint.acquire()
+        self.worker = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],
+                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.addCleanup(lambda: (self.worker.poll() is None and self.worker.kill(), self.worker.wait(),
+                                 self.worker.stdin.close(), self.worker.stdout.close()))
+        self.state = {'endpoint': self.endpoint, 'worker': self.worker, 'mountFd': None, 'config': {'fds': {}},
+                      'serviceRules': '', 'python': sys.executable, 'programRoot': str(HERE)}
+        self.logged = []
+        original_log = rl.log
+        rl.log = lambda message, deadline=None: self.logged.append(message) or True
+        self.addCleanup(setattr, rl, 'log', original_log)
+        previous = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT))
+        self.addCleanup(lambda: (signal.signal(signal.SIGTERM, previous[0]), signal.signal(signal.SIGINT, previous[1])))
+        rl.install_signal_handlers()
+        self.addCleanup(rl.CONTROL.update, child=None, ready=False, requested=None)
+        self.received = self.base / 'received'
+        self.spawned = []
+        if sys.platform != 'darwin':  # LOCAL_PEERPID 只在 macOS；其他平台以注入的確認代替
+            original = rl.confirm_endpoint
+            rl.confirm_endpoint = lambda endpoint, child, timeout=5.0: True
+            self.addCleanup(setattr, rl, 'confirm_endpoint', original)
+
+    def spawn(self, mode):
+        def run(command, **options):
+            child = subprocess.Popen([sys.executable, '-I', '-B', '-c', FAKE_SERVICE, command[-1], mode,
+                                      str(self.received)], **options)
+            self.spawned.append(child)
+            self.addCleanup(lambda: child.poll() is None and (child.kill(), child.wait()))
+            return child
+        return run
+
+    def got(self):
+        return self.received.read_text() if self.received.exists() else None
+
+    def test_ready_is_declared_only_after_the_service_acknowledges_go(self):
+        code = rl.supervise(self.state, spawn=self.spawn('serving'))
+        self.assertEqual(code, 0)
+        self.assertEqual(self.got(), 'GO\n')
+        self.assertEqual(self.logged[0], 'MONITOR_READER_READY')
+        self.assertTrue(self.state.get('committed'))
+
+    def test_go_without_acknowledgement_never_declares_ready(self):
+        with self.assertRaises(rb.BoundaryError) as caught:
+            rl.supervise(self.state, spawn=self.spawn('silent'))
+        self.assertEqual(caught.exception.code, 'service_not_serving')
+        self.assertNotIn('MONITOR_READER_READY', self.logged)
+        self.assertIsNotNone(self.spawned[0].poll())  # 收尾已結束服務
+
+    def test_stop_request_before_the_commit_point_wins(self):
+        original = rl.confirm_endpoint
+
+        def confirm_then_stop(endpoint, child, timeout=5.0):
+            result = original(endpoint, child, timeout)
+            os.kill(os.getpid(), signal.SIGTERM)  # 真的送訊號：在提交點之前記錄
+            time.sleep(0.05)
+            return result
+        rl.confirm_endpoint = confirm_then_stop
+        self.addCleanup(setattr, rl, 'confirm_endpoint', original)
+        with self.assertRaises(rl.Interrupted):
+            rl.supervise(self.state, spawn=self.spawn('serving'))
+        self.assertNotEqual(self.got(), 'GO\n')  # 服務沒收到 GO（拿到 EOF）
+        self.assertNotIn('MONITOR_READER_READY', self.logged)
+        self.assertNotIn('committed', self.state)
+
+    def test_a_signal_during_the_commit_is_held_until_after_go_and_then_stops_without_ready(self):
+        original = rl.os.write
+
+        def write_with_signal(fd, data):
+            if data == b'GO\n':
+                os.kill(os.getpid(), signal.SIGTERM)  # 提交中送達：被遮罩擋到 GO 寫出之後才記錄
+                self.assertIsNone(rl.CONTROL['requested'])
+            return original(fd, data)
+        rl.os.write = write_with_signal
+        self.addCleanup(setattr, rl.os, 'write', original)
+        rl.supervise(self.state, spawn=self.spawn('silent'), stop_grace=0.5)
+        rl.os.write = original
+        self.assertEqual(self.got(), 'GO\n')
+        self.assertEqual(rl.CONTROL['requested'], signal.SIGTERM)
+        self.assertNotIn('MONITOR_READER_READY', self.logged)  # 提交後、確認前收到停止：不對外宣告就緒
+
+    def test_premise_failure_before_bind_never_creates_the_endpoint_or_spawns(self):
+        os.chmod(self.base / 'r', 0o750)
+        with self.assertRaises(rb.BoundaryError) as caught:
+            rl.supervise(self.state, spawn=self.spawn('serving'))
+        self.assertEqual(caught.exception.code, 'endpoint_premise_directory')
+        self.assertEqual(self.spawned, [])
+        self.assertFalse((self.base / 'r/reader.sock').exists())
+
+    def test_premise_failure_after_confirmation_sends_no_go(self):
+        original = rl.confirm_endpoint
+
+        def confirm_then_loosen(endpoint, child, timeout=5.0):
+            result = original(endpoint, child, timeout)
+            os.chmod(self.base / 'r/reader.sock', 0o666)
+            return result
+        rl.confirm_endpoint = confirm_then_loosen
+        self.addCleanup(setattr, rl, 'confirm_endpoint', original)
+        with self.assertRaises(rb.BoundaryError) as caught:
+            rl.supervise(self.state, spawn=self.spawn('serving'))
+        self.assertEqual(caught.exception.code, 'endpoint_premise_endpoint')
+        self.assertNotEqual(self.got(), 'GO\n')
+        self.assertNotIn('MONITOR_READER_READY', self.logged)
 
 
 class ServiceGate(unittest.TestCase):
@@ -1251,7 +1550,7 @@ class DiskImageReader(Codes, unittest.TestCase):
         child = self.launch(mount, uuid)
         info, directory = os.lstat(self.socket), os.lstat(self.socket_dir)
         self.assertEqual((stat.S_IMODE(info.st_mode), info.st_gid), (0o660, os.getegid()))
-        self.assertEqual((stat.S_IMODE(directory.st_mode), directory.st_gid), (0o750, os.getegid()))
+        self.assertEqual((stat.S_IMODE(directory.st_mode), directory.st_gid), (0o700, os.getegid()))  # 單帳號模型：0700
         for command, data in expected.items():
             self.assertEqual(self.ask(command), data, command)
         self.assertEqual(json.loads(self.ask(f'release-path {RELEASE_ID}'))['path'], f'{LOGICAL}/site/releases/{RELEASE_ID}')
@@ -1416,7 +1715,7 @@ class DiskImageReader(Codes, unittest.TestCase):
         with self.assertRaises(rl.Interrupted):
             rl.supervise(state)
         self.assertFalse(rl.CONTROL['ready'])
-        self.assertTrue(any('identity never confirmed' in item for item in state['report']), state['report'])
+        self.assertNotIn('committed', state)  # 身分已確認，但停止請求在提交點之前：沒有送 GO
         self.reclaim()
 
     def test_stop_signal_before_ready_runs_the_same_cleanup(self):

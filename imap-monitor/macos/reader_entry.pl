@@ -34,6 +34,9 @@ use Cwd qw(realpath);
 use Digest::SHA;
 use Fcntl qw(:mode);
 use File::Basename qw(dirname);
+use IO::Select;
+use IPC::Open3 qw(open3);
+use Symbol qw(gensym);
 
 %ENV = (PATH => '/usr/bin:/bin', LANG => 'C');  # 入口自己呼叫的系統工具也不受呼叫端環境影響
 my $HERE = dirname(realpath(__FILE__));
@@ -96,7 +99,9 @@ my @HELPERS = ('reader_client.py', 'reader_protocol.py', 'reader_boundary.py');
 my %LINUX_TYPES = map { $_ => 1 } qw(ext2 ext3 ext4 xfs btrfs tmpfs);
 
 sub refuse { print STDERR "READER_LAUNCH_REFUSED $_[0]\n"; exit 2; }
-sub require_that { refuse($_[1]) unless $_[0]; }
+# 原型 ($$) 讓條件一律在純量語境求值：否則「… && $x =~ /re/」比對失敗時在串列語境回傳空串列，
+# 錯誤代碼會被當成條件而誤判為成立。
+sub require_that ($$) { refuse($_[1]) unless $_[0]; }
 
 # ---- 參數 -----------------------------------------------------------------------------
 my $mode = shift @ARGV // '';
@@ -123,18 +128,25 @@ unless ($mode eq 'digest') {
 # ---- 外部工具：stdout 與 stderr 一起收，必須正常結束（結束碼 0）；否則以 $code 拒絕 --------------------
 sub run_tool {
     my ($code, @command) = @_;
-    my $pid = open(my $fh, '-|');
-    refuse($code) unless defined $pid;
-    if ($pid == 0) {
-        open(STDERR, '>&', \*STDOUT) or exit 127;
-        exec { $command[0] } @command;
-        exit 127;
+    my ($out, $err) = (gensym(), gensym());
+    my $pid = eval { open3(my $in, $out, $err, @command) };
+    refuse($code) unless $pid;
+    my $select = IO::Select->new($out, $err);
+    my (%buffer, $deadline) = ();
+    $deadline = time + 60;
+    while ($select->count) {
+        refuse($code) if time > $deadline;
+        for my $handle ($select->can_read(5)) {
+            my $got = sysread($handle, my $chunk, 65536);
+            if (!$got) { $select->remove($handle); next; }
+            $buffer{$handle == $out ? 'out' : 'err'} .= $chunk;
+        }
     }
-    my @lines = <$fh>;
-    my $closed = close $fh;
-    refuse($code) unless $closed && $? == 0;
-    chomp @lines;
-    return @lines;
+    waitpid($pid, 0);
+    my $status = $?;
+    # 診斷（stderr）與結果（stdout）分開收：結束碼不是 0、或 stderr 有任何內容，都視為工具失敗。
+    refuse($code) unless $status == 0 && ($buffer{err} // '') eq '';
+    return split /\n/, ($buffer{out} // '');
 }
 
 # ---- 檔案系統所有權 -----------------------------------------------------------------
@@ -170,8 +182,18 @@ sub require_no_acl {
     my @args = $^O eq 'darwin' ? ($recursive ? ('-lReAn') : ('-lden')) : ($recursive ? ('-lRAn') : ('-ldn'));
     # 查不到（ls 失敗或有錯誤輸出、沒有輸出）就當作無法證明沒有 ACL：拒絕。
     my @lines = run_tool($code, '/bin/ls', @args, $path);
-    my $found = grep { /^\s*\d+: / || /^[-dlbcps][-rwxsStT]{9}\+/ || /^ls: / } @lines;
-    require_that(@lines > 0 && !$found, $code);
+    # 完整驗證輸出結構：只允許長格式的項目行（權限欄後只可有 @ 表示 xattr；Linux 另可有 . 表示 SELinux），
+    # 遞迴時另可有空行、total 行與目錄標頭。ACL 行（「 0: …」）、權限欄後的 +、或任何認不得的行都拒絕。
+    my $marker = $^O eq 'darwin' ? '@?' : '[.]?';
+    my $entry = qr/^[-dlbcps][-rwxsStT]{9}$marker +\d+ +\d+ +\d+ +\d+ +\S/;
+    require_that(@lines > 0, $code);
+    if ($recursive) {
+        for my $line (@lines) {
+            require_that($line eq '' || $line =~ /^total \d+$/ || $line =~ m{^/.*:$} || $line =~ $entry, $code);
+        }
+    } else {
+        require_that(@lines == 1 && $lines[0] =~ $entry, $code);
+    }
 }
 
 # ---- 單一項目與路徑鏈的信任前提 -------------------------------------------------------
@@ -278,25 +300,34 @@ sub macho_slices {
         my $count = unpack('N', substr($head, 4, 4));
         refuse('runtime_dependency_unreadable') if $count < 1 || $count > 16;
         my $size = $be == 0xcafebabe ? 20 : 32;
+        my $file_size = -s $fh;
         for my $i (0 .. $count - 1) {
             my $arch = read_bytes($fh, 8 + $i * $size, $size) // refuse('runtime_dependency_unreadable');
-            push @offsets, $be == 0xcafebabe ? unpack('N', substr($arch, 8, 4))
-                : unpack('N', substr($arch, 8, 4)) * 4294967296 + unpack('N', substr($arch, 12, 4));
+            my ($cpu, $subtype) = unpack('N N', substr($arch, 0, 8));
+            my ($offset, $length) = $be == 0xcafebabe ? unpack('N N', substr($arch, 8, 8))
+                : (unpack('N', substr($arch, 8, 4)) * 4294967296 + unpack('N', substr($arch, 12, 4)),
+                   unpack('N', substr($arch, 16, 4)) * 4294967296 + unpack('N', substr($arch, 20, 4)));
+            refuse('runtime_dependency_unreadable') if $offset < 8 + $count * $size || $offset + $length > $file_size;
+            push @offsets, [$offset, $cpu, $subtype];
         }
     } else {
-        push @offsets, 0;
+        push @offsets, [0, undef, undef];
     }
     my @slices;
-    for my $base (@offsets) {
+    for my $item (@offsets) {
+        my ($base, $fat_cpu, $fat_subtype) = @$item;
         my $header = read_bytes($fh, $base, 32) // refuse('runtime_dependency_unreadable');
         my $magic = unpack('V', substr($header, 0, 4));
         refuse('runtime_dependency_unreadable') unless $magic == 0xfeedface || $magic == 0xfeedfacf;
-        my ($cpu) = unpack('V', substr($header, 4, 4));
+        my ($cpu, $subtype) = unpack('V V', substr($header, 4, 8));
+        # fat 表記載的架構必須與 slice 本身的 header 一致。
+        refuse('runtime_architecture') if defined $fat_cpu && ($fat_cpu != $cpu || $fat_subtype != $subtype);
         my ($filetype, $ncmds, $sizeofcmds) = unpack('V V V', substr($header, 12, 12));
         refuse('runtime_dependency_unreadable') if $ncmds > 4096 || $sizeofcmds > 16 * 1024 * 1024;
         my $at = $base + ($magic == 0xfeedfacf ? 32 : 28);
         my $commands = read_bytes($fh, $at, $sizeofcmds) // refuse('runtime_dependency_unreadable');
-        my %slice = (cpu => $cpu, filetype => $filetype, deps => [], rpaths => [], dylinkers => [], environment => 0);
+        my %slice = (cpu => $cpu, subtype => $subtype & 0x00ffffff, filetype => $filetype, deps => [], rpaths => [],
+                     dylinkers => [], environment => 0);
         my $position = 0;
         for (1 .. $ncmds) {
             refuse('runtime_dependency_unreadable') if $position + 8 > length $commands;
@@ -364,7 +395,7 @@ sub system_present {
             $found{$1} = 1;
             $in_section = 1;
         } elsif ($in_section && ($line =~ /^ {4}-linked_dylibs:$/ || $line =~ /^ {8}attributes +load path$/
-                                 || $line =~ /^ {8,}\S/)) {
+                                 || $line =~ m{^ {8}(?:re-export|upward|weak-link|delay-init)? +/\S+$})) {
             next;
         } else {
             print STDERR "READER_LAUNCH_DETAIL unexpected dyld_info output: $line\n";
@@ -385,7 +416,7 @@ sub require_arm64_dylib {
     return if $TARGET_CHECKED{$path};
     refuse('runtime_architecture') unless is_macho($path);
     my @arm64 = grep { $_->{cpu} == 0x0100000c } @{ macho_slices($path) };
-    refuse('runtime_architecture') unless @arm64 == 1 && $arm64[0]{filetype} == 6;
+    refuse('runtime_architecture') unless @arm64 == 1 && $arm64[0]{filetype} == 6 && $arm64[0]{subtype} <= 1;
     $TARGET_CHECKED{$path} = 1;
 }
 
@@ -413,7 +444,8 @@ sub check_runtime_dependencies {
             }
         }
         # 每個 Mach-O 都要恰好一個 arm64 slice（核准配置在 arm64 上執行；extension 也由 arm64 行程載入）。
-        refuse('runtime_architecture') unless (grep { $_->{cpu} == 0x0100000c } @{ macho_slices($file) }) == 1;
+        refuse('runtime_architecture') unless (grep { $_->{cpu} == 0x0100000c && $_->{subtype} <= 1 } @{ macho_slices($file) }) == 1
+            && (grep { $_->{cpu} == 0x0100000c } @{ macho_slices($file) }) == 1;
     }
     system_present(sort keys %system) if $verify_system;
     return \%references;
