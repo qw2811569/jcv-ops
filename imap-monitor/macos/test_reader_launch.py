@@ -379,11 +379,15 @@ class Entry(Codes, unittest.TestCase):
             self.assertEqual(result.returncode, 2, argv)
 
 
-def macho(dependencies, rpaths=(), fat=False):
-    """合成最小的 64-bit Mach-O（只含 LC_LOAD_DYLIB／LC_RPATH），用來驗入口的載入相依判讀。"""
+def macho(dependencies, rpaths=(), fat=False, environment=(), dylinker=None, extra_slice=None):
+    """合成最小的 64-bit Mach-O（LC_LOAD_DYLIB／LC_RPATH／LC_DYLD_ENVIRONMENT／LC_LOAD_DYLINKER），驗入口的判讀。
+    extra_slice：fat 檔的第二個 slice（同樣格式的 kwargs）。"""
     import struct
     commands = b''
-    for kind, text in [(0xc, d) for d in dependencies] + [(0x8000001c, r) for r in rpaths]:
+    entries = [(0xc, d) for d in dependencies] + [(0x8000001c, r) for r in rpaths] + [(0x27, e) for e in environment]
+    if dylinker:
+        entries.append((0xe, dylinker))
+    for kind, text in entries:
         name = text.encode() + b'\0'
         header = 24 if kind == 0xc else 12
         size = (header + len(name) + 7) // 8 * 8
@@ -392,12 +396,18 @@ def macho(dependencies, rpaths=(), fat=False):
         else:
             body = struct.pack('<III', kind, size, header)
         commands += (body + name).ljust(size, b'\0')
-    count = len(dependencies) + len(rpaths)
+    count = len(entries)
     thin = struct.pack('<IIIIIIII', 0xfeedfacf, 0x0100000c, 0, 6, count, len(commands), 0, 0) + commands
-    if not fat:
+    if not fat and extra_slice is None:
         return thin
-    return struct.pack('>II', 0xcafebabe, 1) + struct.pack('>IIIII', 0x0100000c, 0, 4096, len(thin), 12) \
-        + b'\0' * (4096 - 28) + thin
+    slices = [thin] + ([macho(**extra_slice)] if extra_slice is not None else [])
+    header = struct.pack('>II', 0xcafebabe, len(slices))
+    body, offset = b'', 4096
+    for item in slices:
+        header += struct.pack('>IIIII', 0x0100000c, 0, offset, len(item), 12)
+        body += item.ljust(4096, b'\0')
+        offset += 4096
+    return header.ljust(4096, b'\0') + body
 
 
 @unittest.skipUnless(os.path.exists(PERL), '需要系統 perl')
@@ -426,8 +436,6 @@ class EntryDependencies(Codes, unittest.TestCase):
     def test_dependencies_inside_the_tree_or_on_the_sealed_system_volume_are_accepted(self):
         for case in [(['/usr/lib/libSystem.B.dylib', '/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation'],),
                      (['@executable_path/../lib/libok.dylib'],), (['@loader_path/../lib/libok.dylib'],),
-                     (['@rpath/libok.dylib'], ['@executable_path/../lib']),
-                     (['@rpath/libok.dylib'], ['@executable_path/../bin', '@executable_path/../lib']),  # 第一個不存在就用下一個
                      (['@executable_path/../lib/libok.dylib'], (), True)]:
             code, output = self.check(*case)
             self.assertEqual(code, 0, (case, output))
@@ -441,21 +449,37 @@ class EntryDependencies(Codes, unittest.TestCase):
             self.assertEqual(code, 2, case)
             self.assertIn(output, {'READER_LAUNCH_REFUSED runtime_dependency_outside',
                                    'READER_LAUNCH_REFUSED runtime_symlink_outside',
-                                   'READER_LAUNCH_REFUSED runtime_rpath_outside'}, case)
+                                   'READER_LAUNCH_REFUSED runtime_rpath_present'}, case)
 
-    def test_every_rpath_must_stay_in_the_tree_even_if_unused(self):
-        # dyld 可能沿任何一個 LC_RPATH 找候選：樹外的 rpath 即使這次用不到也拒絕。
-        for rpaths in [['@executable_path/../lib', '/usr/local/lib'], ['@loader_path/../../outside'], ['@executable_path/../missing']]:
-            code, output = self.check(['@rpath/libok.dylib'], rpaths)
-            self.assertEqual((code, output), (2, 'READER_LAUNCH_REFUSED runtime_rpath_outside'), rpaths)
+    def test_any_runpath_or_rpath_dependency_is_refused(self):
+        # 固定 runtime 不需要 runpath：任何 LC_RPATH（即使指向樹內、即使用不到）或 @rpath 相依都拒絕，
+        # 這樣就不必模擬依賴鏈上的 runpath 搜尋。
+        for dependencies, rpaths in [(['/usr/lib/libSystem.B.dylib'], ['@executable_path/../lib']),
+                                     (['@rpath/libok.dylib'], ['@executable_path/../lib']),
+                                     (['@rpath/libok.dylib'], [])]:
+            self.assertEqual(self.check(dependencies, rpaths), (2, 'READER_LAUNCH_REFUSED runtime_rpath_present'))
 
-    def test_every_existing_rpath_candidate_is_checked_not_only_the_first(self):
-        # 兩個 rpath 都有同名檔：第二個是指到樹外的 symlink。dyld 依搜尋鏈可能選到任一個，所以要拒絕。
-        (self.prefix / 'alt').mkdir()
-        os.symlink(str(self.base / 'evil.dylib'), self.prefix / 'alt/libok.dylib')
-        (self.base / 'evil.dylib').write_bytes(b'x')
-        code, output = self.check(['@rpath/libok.dylib'], ['@executable_path/../lib', '@executable_path/../alt'])
-        self.assertEqual(code, 2)
+    def test_every_architecture_is_checked(self):
+        # fat 檔的第二個 slice 才有問題：一樣拒絕。
+        for extra, code in [({'dependencies': ['/usr/lib/libSystem.B.dylib'], 'rpaths': ['@executable_path/../lib']}, 'runtime_rpath_present'),
+                            ({'dependencies': ['/usr/local/lib/libx.dylib']}, 'runtime_dependency_outside'),
+                            ({'dependencies': [], 'environment': ['DYLD_INSERT_LIBRARIES=/tmp/x.dylib']}, 'runtime_dyld_environment')]:
+            self.python.write_bytes(macho(['/usr/lib/libSystem.B.dylib'], extra_slice=extra))
+            result = subprocess.run([PERL, str(HERE / 'reader_entry.pl'), 'digest', '--trusted-uid', '0', '--trusted-uid',
+                                     str(ME), '--path', str(self.prefix), '--python', str(self.python)],
+                                    capture_output=True, timeout=60)
+            self.assertEqual(result.stderr.decode().strip().splitlines()[-1], f'READER_LAUNCH_REFUSED {code}', extra)
+
+    def test_dyld_environment_and_foreign_dylinker_are_refused(self):
+        self.python.write_bytes(macho(['/usr/lib/libSystem.B.dylib'], environment=['DYLD_LIBRARY_PATH=/usr/local/lib']))
+        result = subprocess.run([PERL, str(HERE / 'reader_entry.pl'), 'digest', '--trusted-uid', '0', '--trusted-uid',
+                                 str(ME), '--path', str(self.prefix), '--python', str(self.python)], capture_output=True, timeout=60)
+        self.assertEqual(result.stderr.decode().strip().splitlines()[-1], 'READER_LAUNCH_REFUSED runtime_dyld_environment')
+        self.python.write_bytes(macho(['/usr/lib/libSystem.B.dylib'], dylinker='/usr/local/lib/dyld'))
+        result = subprocess.run([PERL, str(HERE / 'reader_entry.pl'), 'digest', '--trusted-uid', '0', '--trusted-uid',
+                                 str(ME), '--path', str(self.prefix), '--python', str(self.python)], capture_output=True, timeout=60)
+        self.assertEqual(result.stderr.decode().strip().splitlines()[-1], 'READER_LAUNCH_REFUSED runtime_dylinker')
+        self.assertEqual(self.check(['/usr/lib/libSystem.B.dylib'])[0], 0)
 
     @unittest.skipUnless(sys.platform == 'darwin', 'macOS dyld shared cache')
     def test_system_dependencies_must_be_found_by_dyld(self):
@@ -524,7 +548,14 @@ class ApprovedRuntime(Codes, unittest.TestCase):
                 (lambda: (self.python.parent / 'pyvenv.cfg').write_text('home = /usr/local\n'),
                  lambda: (self.python.parent / 'pyvenv.cfg').unlink()),
                 (lambda: (self.prefix / 'lib/python39.zip').write_bytes(b'PK'), lambda: (self.prefix / 'lib/python39.zip').unlink()),
-                (lambda: (self.prefix / 'lib/python3.10').mkdir(), lambda: (self.prefix / 'lib/python3.10').rmdir())]:
+                (lambda: (self.prefix / 'lib/python3.10').mkdir(), lambda: (self.prefix / 'lib/python3.10').rmdir()),
+                # getpath 以已載入的 framework dylib 所在目錄（前綴）為基準：前綴與上一層也不得改寫搜尋。
+                (lambda: (self.prefix / 'pyvenv.cfg').write_text('home = /usr/local\n'), lambda: (self.prefix / 'pyvenv.cfg').unlink()),
+                (lambda: (self.prefix.parent / 'pyvenv.cfg').write_text('home = /usr/local\n'),
+                 lambda: (self.prefix.parent / 'pyvenv.cfg').unlink()),
+                (lambda: (self.prefix / 'pybuilddir.txt').write_text('/usr/local/lib\n'), lambda: (self.prefix / 'pybuilddir.txt').unlink()),
+                (lambda: ((self.prefix / 'Modules').mkdir(), (self.prefix / 'Modules/Setup.local').write_text('')),
+                 lambda: shutil.rmtree(self.prefix / 'Modules'))]:
             change()
             self.assertEqual(self.refusal(), (2, 'READER_LAUNCH_REFUSED runtime_not_approved'))
             undo()
@@ -550,6 +581,13 @@ class SupervisorCleanup(Codes, unittest.TestCase):
         self.worker = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
         self.addCleanup(lambda: self.worker.poll() is None and self.worker.kill())
 
+    def capture_log(self):
+        logged = []
+        original = rl.log
+        rl.log = lambda message, deadline=None: logged.append(message)
+        self.addCleanup(setattr, rl, 'log', original)
+        return logged
+
     def test_unreapable_service_cannot_extend_the_shared_deadline(self):
         class Stuck:
             pid = 424242
@@ -563,78 +601,75 @@ class SupervisorCleanup(Codes, unittest.TestCase):
             def wait(self, timeout=None):
                 time.sleep(timeout or 0)
                 raise subprocess.TimeoutExpired('service', timeout)
-        logged = []
-        original = rl.log
-        rl.log = logged.append
-        self.addCleanup(setattr, rl, 'log', original)
-        state = {'worker': self.worker, 'endpoint': self.endpoint, 'mountFd': None}
+        logged = self.capture_log()
+        state = {'worker': self.worker, 'endpoint': self.endpoint, 'mountFd': None,
+                 'passed': ['listener', 'lock', 'mount', 'socketDir', 'status', 'workerIn', 'workerOut']}
         started = time.monotonic()
-        incomplete = rl.finish(state, Stuck(), deadline=time.monotonic() + 1.0)
-        self.assertLess(time.monotonic() - started, 1.6)
-        self.assertTrue(any(item.startswith('timeout: service pid=424242 not reaped; still holds listener,lock,socket-dir,mount-root')
-                            for item in incomplete), incomplete)
+        report = rl.finish(state, Stuck(), deadline=time.monotonic() + 1.0)
+        self.assertLess(time.monotonic() - started, 1.6)  # 含日誌，整個收尾都在同一期限內
+        self.assertIn('service pid=424242 not reaped by deadline; still holds what was passed at spawn: '
+                      'listener,lock,mount,socketDir,status,workerIn,workerOut', report)
         self.assertTrue(logged and logged[0].startswith('MONITOR_READER_CLEANUP_INCOMPLETE'))
-        self.assertEqual(rl.finish(state, Stuck()), incomplete)  # 重複呼叫不重做
+        self.assertTrue(any(item.startswith('supervisor descriptors: listener=released,lock=released,socket-dir=released')
+                            for item in report), report)  # 未回收的行程不影響監督程序自己的描述符釋放
+        self.assertEqual(rl.finish(state, Stuck()), report)  # 重複呼叫不重做
 
-    def test_normal_finish_reaps_and_removes_only_this_inode(self):
+    def test_normal_finish_reaps_releases_descriptors_and_keeps_the_endpoint(self):
+        self.capture_log()
         state = {'worker': self.worker, 'endpoint': self.endpoint, 'mountFd': None}
         child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
-        self.assertEqual(rl.finish(state, child, deadline=time.monotonic() + 5.0), [])
+        observed = self.endpoint._bound
+        report = rl.finish(state, child, deadline=time.monotonic() + 5.0)
         self.assertIsNotNone(child.poll())
         self.assertIsNotNone(self.worker.poll())
-        self.assertFalse((self.base / 'r/reader.sock').exists())
+        self.assertEqual(report[:2], [f'service pid={child.pid} reaped; descriptors passed to it released by exit',
+                                      f'worker pid={self.worker.pid} reaped; descriptors passed to it released by exit'])
+        self.assertIn(f'endpoint kept at {self.base}/r/reader.sock (observed inode {observed}); removal is not provable, '
+                      'reclaim manually per install card', report)
+        self.assertTrue((self.base / 'r/reader.sock').exists())  # 端點不由程式刪除
 
-    def test_cleanup_failure_is_reported_separately_from_timeout(self):
-        if ME == 0:
-            self.skipTest('root 不受目錄權限限制')
-        logged = []
-        original = rl.log
-        rl.log = logged.append
-        self.addCleanup(setattr, rl, 'log', original)
-        os.chmod(self.base / 'r', 0o550)  # 無法 unlink：清理「失敗」（不是逾時）
-        self.addCleanup(os.chmod, self.base / 'r', 0o750)
+    def test_a_failed_descriptor_release_is_reported_and_the_others_are_still_released(self):
+        logged = self.capture_log()
+        directory_fd = self.endpoint._dir_fd
+        self.endpoint._lock_fd, real_lock = 987654, self.endpoint._lock_fd  # 無效描述符：關閉會失敗
+        self.addCleanup(lambda: os.close(real_lock))
         state = {'worker': self.worker, 'endpoint': self.endpoint, 'mountFd': None}
-        incomplete = rl.finish(state, None, deadline=time.monotonic() + 5.0)
-        self.assertEqual(len(incomplete), 1, incomplete)
-        self.assertTrue(incomplete[0].startswith('failed: socket cleanup raised PermissionError; endpoint inode ('), incomplete)
-        self.assertTrue((self.base / 'r/reader.sock').exists())
+        report = rl.finish(state, None, deadline=time.monotonic() + 5.0)
+        self.assertIn('supervisor descriptors: listener=released,lock=release-failed:OSError,socket-dir=released', report)
+        with self.assertRaises(OSError):
+            os.fstat(directory_fd)  # 查核出錯也照樣關閉其他描述符
+        self.assertTrue(logged[0].startswith('MONITOR_READER_CLEANUP_INCOMPLETE'))
 
-    def test_replaced_endpoint_is_kept_and_reported(self):
+    def test_a_replaced_endpoint_is_left_untouched(self):
+        self.capture_log()
         os.unlink(self.base / 'r/reader.sock')
         other = socket.socket(socket.AF_UNIX)
-        other.bind(str(self.base / 'r/reader.sock'))  # 別的程序換上的端點（不同 inode）
+        other.bind(str(self.base / 'r/reader.sock'))  # 不遵守 lock 的程序換上的端點（不同 inode）
         self.addCleanup(other.close)
-        logged = []
-        original = rl.log
-        rl.log = logged.append
-        self.addCleanup(setattr, rl, 'log', original)
-        bound = self.endpoint._bound
+        other_inode = os.lstat(self.base / 'r/reader.sock').st_ino
         state = {'worker': self.worker, 'endpoint': self.endpoint, 'mountFd': None}
-        incomplete = rl.finish(state, None, deadline=time.monotonic() + 5.0)
-        self.assertEqual(incomplete, [f'kept: endpoint name left in place (replaced-kept); not proven to be inode {bound}'])
-        self.assertTrue((self.base / 'r/reader.sock').exists())
+        rl.finish(state, None, deadline=time.monotonic() + 5.0)
+        self.assertEqual(os.lstat(self.base / 'r/reader.sock').st_ino, other_inode)
 
     def test_unregistered_endpoint_is_never_unlinked_by_name(self):
         endpoint = rb.SocketEndpoint(str(self.base / 'r2'), os.getegid(), [ME])
         endpoint.open_directory()
         endpoint.acquire()
-        endpoint._entry = lambda: None  # 模擬 bind 之後無法確認端點身分
+        endpoint._entry = lambda: None  # 模擬 bind 之後無法取樣端點身分
         with self.assertRaises(rb.BoundaryError) as caught:
             rl.bind_endpoint(endpoint)
         self.assertEqual(caught.exception.code, 'socket_registration_failed')
         self.assertIsNone(endpoint.listener)
-        self.assertTrue((self.base / 'r2/reader.sock').exists())  # 保留名稱，不以名稱刪除
-        logged = []
-        original = rl.log
-        rl.log = logged.append
-        self.addCleanup(setattr, rl, 'log', original)
+        self.assertTrue((self.base / 'r2/reader.sock').exists())
+        self.capture_log()
         state = {'worker': None, 'endpoint': endpoint, 'mountFd': None}
-        incomplete = rl.finish(state, None, deadline=time.monotonic() + 5.0)
-        self.assertEqual(incomplete, ['kept: endpoint name left in place (unregistered-kept); not proven to be inode None'])
+        report = rl.finish(state, None, deadline=time.monotonic() + 5.0)
+        self.assertIn(f'endpoint kept at {self.base}/r2/reader.sock (observed inode None); removal is not provable, '
+                      'reclaim manually per install card', report)
         self.assertTrue((self.base / 'r2/reader.sock').exists())
 
-    def test_bind_registers_the_inode_before_any_stop_request_is_honoured(self):
-        # 停止請求在 bind 前就已記錄：bind 與 inode 登記照常完成，之後的安全點才中斷，收尾能清掉本次 inode。
+    def test_stop_request_before_bind_is_honoured_only_after_bind_completes(self):
+        # 停止請求在 bind 前就已記錄：bind 與取樣照常完成，之後的安全點才中斷，收尾釋放描述符、保留端點。
         rl.install_signal_handlers()
         self.addCleanup(rl.install_signal_handlers)
         self.addCleanup(lambda: (signal.signal(signal.SIGTERM, signal.SIG_DFL), signal.signal(signal.SIGINT, signal.default_int_handler)))
@@ -642,9 +677,11 @@ class SupervisorCleanup(Codes, unittest.TestCase):
         rl.on_signal(signal.SIGTERM, None)
         with self.assertRaises(rl.Interrupted):
             rl.checkpoint()
+        self.capture_log()
         state = {'worker': self.worker, 'endpoint': self.endpoint, 'mountFd': None}
-        self.assertEqual(rl.finish(state, None), [])
-        self.assertFalse((self.base / 'r/reader.sock').exists())
+        report = rl.finish(state, None)
+        self.assertTrue(any(item.startswith('endpoint kept at') for item in report))
+        self.assertIsNone(self.endpoint._lock_fd)
 
 
 # ---- 配置、讀取範圍與規則 -------------------------------------------------------------
@@ -1043,6 +1080,11 @@ class DiskImageReader(Codes, unittest.TestCase):
         self.assertEqual(result.returncode, 2, result.stderr)
         return result.stderr.decode().strip().splitlines()[-1]
 
+    def reclaim(self):
+        """端點一律保留（程式不依名稱刪除）；測試以人工回收模擬安裝卡步驟，才能再次啟動。"""
+        self.assertTrue(stat.S_ISSOCK(os.lstat(self.socket).st_mode))
+        os.unlink(self.socket)
+
     def ask(self, command, server_uid=ME):
         try:
             return reader_client.request(str(self.socket), command, server_uid, timeout=20)
@@ -1082,9 +1124,10 @@ class DiskImageReader(Codes, unittest.TestCase):
         busy = subprocess.run([HDIUTIL, 'detach', '-quiet', mount], capture_output=True, timeout=120)
         self.assertNotEqual(busy.returncode, 0)  # 服務持有掛載根描述符
         child.send_signal(signal.SIGTERM)
-        child.communicate(timeout=30)
+        _, err = child.communicate(timeout=30)
         self.assertEqual(child.returncode, 0)
-        self.assertFalse(self.socket.exists())
+        self.assertIn('endpoint kept at', err.decode())  # 端點不由程式刪除
+        self.reclaim()
         time.sleep(0.5)
         self.assertEqual(self.workers_alive(), [])
         self.assertEqual(fingerprint(mount), before)
@@ -1110,7 +1153,7 @@ class DiskImageReader(Codes, unittest.TestCase):
         _, err = child.communicate(timeout=30)
         self.assertEqual(child.returncode, 1)
         self.assertRegex(err.decode(), r'MONITOR_READER_STOPPED (volume_changed|mount_missing|mount_identity_mismatch)')
-        self.assertFalse(self.socket.exists())
+        self.reclaim()
         if not os.path.exists(mount):
             os.mkdir(mount)
         write_fixture(Path(mount))
@@ -1181,7 +1224,7 @@ class DiskImageReader(Codes, unittest.TestCase):
             rl.supervise(state, spawn=lambda *a, **k: spawned.append(1))
         self.assertEqual(spawned, [])           # bind 之後的安全點就中斷，沒有啟動服務
         self.assertIsNotNone(worker.poll())
-        self.assertFalse(self.socket.exists())  # bind 後已登記的本次 inode 已清
+        self.reclaim()                          # 端點保留（不依名稱刪除），以人工回收模擬安裝卡步驟
 
     def test_stop_signal_before_ready_runs_the_same_cleanup(self):
         mount, uuid = self.attach(self.image('first'))
@@ -1204,8 +1247,8 @@ class DiskImageReader(Codes, unittest.TestCase):
         timer.cancel()
         self.assertIsNotNone(children[0].poll())   # 服務子行程已結束
         self.assertIsNotNone(worker.poll())        # worker 已回收
-        self.assertFalse(self.socket.exists())     # 本次 inode 已清
-        child = self.launch(mount, uuid)           # 沒有殘留端點或 lock
+        self.reclaim()                             # 端點保留；人工回收後
+        child = self.launch(mount, uuid)           # lock 已釋放，可以重新啟動
         child.send_signal(signal.SIGTERM)
         child.communicate(timeout=30)
         self.assertEqual(child.returncode, 0)
@@ -1235,7 +1278,7 @@ class DiskImageReader(Codes, unittest.TestCase):
             rl.supervise(state, spawn=dying_service, ready_timeout=10)
         self.assertEqual(caught.exception.code, 'service_not_ready')
         self.assertEqual(seen, {'socket': True, 'connect': 'refused'})
-        self.assertFalse(self.socket.exists())
+        self.reclaim()
         self.assertIsNotNone(worker.poll())
         # spawn 本身失敗也一樣回收。
         state = rl.prepare(args, program_root=self.program)
@@ -1245,13 +1288,13 @@ class DiskImageReader(Codes, unittest.TestCase):
         with self.assertRaises(rb.BoundaryError) as caught:
             rl.supervise(state, spawn=failing_spawn)
         self.assertEqual(caught.exception.code, 'service_spawn_failed')
-        self.assertFalse(self.socket.exists())
-        # 之後可以正常重新啟動（沒有殘留端點或 lock）。
+        self.reclaim()
+        # 人工回收端點後可以重新啟動（lock 已釋放）。
         child = self.launch(mount, uuid)
         child.send_signal(signal.SIGTERM)
         child.communicate(timeout=30)
         self.assertEqual(child.returncode, 0)
-        self.assertFalse(self.socket.exists())
+        self.assertTrue(self.socket.exists())
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

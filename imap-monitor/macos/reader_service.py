@@ -15,7 +15,7 @@ wire format 沿用上游 `monitor-reader.mjs`（見 reader_protocol.py），沒�
 
 停止條件（鎖存）：卷失效、來源 I/O 逾期（poisoned）、worker 逾時／結束／協定錯誤、IPC 超量、整個請求超過
 期限（watchdog）。停止時只經非阻塞的狀態 pipe 送出 `STOP <代碼>`，立即結束行程（結束碼 1）；listener 與
-連線由核心關閉，socket inode 的清理與 `MONITOR_READER_STOPPED <代碼>` 日誌由監督程序負責。
+連線由核心關閉；收尾紀錄與 `MONITOR_READER_STOPPED <代碼>` 日誌由監督程序負責，socket 端點一律保留。
 """
 import base64
 import json
@@ -283,7 +283,7 @@ class Watchdog:
 
 
 class InheritedEndpoint(rb.SocketEndpoint):
-    """launcher 已 bind（尚未 listen）的端點；沿用 SocketEndpoint 的授權、期限與只移除本次 inode 的清理。"""
+    """launcher 已 bind（尚未 listen）的端點；沿用 SocketEndpoint 的授權與期限。服務從不呼叫 close()（不刪端點）。"""
 
     def __init__(self, directory, group, allowed_uids, listener_fd, dir_fd, lock_fd, bound, timeout):
         super().__init__(directory, group, allowed_uids, name='reader.sock', timeout=timeout)
@@ -304,7 +304,7 @@ def report(fds, text):
 
 def emergency_stop(fds, code, exit_code=1):
     """停止服務：只做一次非阻塞的狀態通知，立即結束行程。listener 與已接受的連線由核心隨行程結束關閉；
-    socket inode 的清理與日誌由監督程序（有界地、只針對本次 inode）負責。"""
+    收尾紀錄與日誌由監督程序（同一期限內）負責；socket 端點一律保留。"""
     report(fds, f'STOP {code}\n')
     os._exit(exit_code)
 
@@ -315,7 +315,7 @@ class _Terminate(Exception):
 
 def run(config):
     """不返回：以 os._exit 結束（0：SIGTERM／SIGINT；1：停止條件或啟動失敗）。
-    就緒條件：listen 之後端點仍是本次 bind 的 inode，才經狀態 pipe 回報 READY；socket 的清理責任
+    就緒條件：listen 之後端點仍符合 bind 後取樣的身分，才經狀態 pipe 回報 READY；收尾責任
     始終在監督程序。"""
     fds = config['fds']
     try:

@@ -98,23 +98,27 @@ listener 和已接受的連線由核心隨行程結束關閉。服務本身不�
 socket inode 的清理（只在仍是本次 bind 的 inode 時）與 `MONITOR_READER_STOPPED <代碼>` 日誌由監督程序
 負責。
 
-監督程序的收尾只用一個 5 秒的絕對期限，從狀態 pipe EOF、寬限到期或失敗的那一刻起算：
-1. 先向仍在跑的服務子行程與 worker 送出 SIGKILL，不等待。EOF 時，服務最多可在這個期限內用 0.5 秒自行結束，
-   以保留它的結束碼。
+**socket 端點一律保留，不由程式刪除。** 在 macOS 上，「核對 inode」與「依名稱 unlink」無法合成一個不可分割
+的操作；reader lock 只約束遵守它的程序，也無法證明所有能改動端點的程序都共用同一個排他機制。因此
+「刪掉的就是本次的 inode」無法證明，服務與監督程序都不刪端點。下次啟動時若端點仍在，沿用上游行為
+拒絕啟動（`socket_exists`），由安裝卡定義的人工回收步驟處理。bind 後取樣到的身分只用於就緒檢查與回報，
+不宣稱就是 listener 建立的 inode。requester 不依賴路徑身分，而是以 kernel peer UID 核對 reader。
+
+監督程序的收尾只用一個 5 秒的絕對期限，日誌也在內。期限從狀態 pipe EOF、寬限到期或失敗的那一刻起算：
+1. 先向仍在跑的服務子行程與 worker 送 SIGKILL，不等待。EOF 時，服務最多可在同一期限內用 0.5 秒自行
+   結束，以保留它的結束碼。
 2. 以剩餘時間回收兩者。
-3. 以剩餘時間只清本次 inode：先在持鎖的目錄 fd 底下核對本次登記的 `(dev, ino)`，相符才刪。
+3. 逐一關閉監督程序仍持有的描述符；任一個失敗都不影響其他。端點保留不動。
+4. 以剩餘時間寫一行收尾紀錄（`MONITOR_READER_CLEANUP` 或 `MONITOR_READER_CLEANUP_INCOMPLETE`），到期就放棄。
+   STOP 日誌同樣用這個期限。
 
-結果分成四種，都記錄在 `MONITOR_READER_CLEANUP_INCOMPLETE`：
-- **逾時**：寫明哪個 pid 仍持有哪些資源。這依描述符實際交接情況：交接後服務持有 listener、lock、
-  socket 目錄、掛載根與 worker pipe，監督程序持有 lock 與 socket 目錄。
-- **失敗**：清理拋錯，寫明錯誤類型，以及哪個端點 inode 可能殘留。
-- **名稱指向別的項目**：保留不動並註明。
-- **從未登記成功**：保留不動並註明。
+紀錄逐項寫出實際狀態：
+- 子行程：已回收（交給它的描述符隨結束釋放）、期限內未回收（仍持有 spawn 時交給它的描述符，逐一列名），
+  或狀態無法確認；
+- 監督程序的每個描述符：`released` 或 `release-failed:<錯誤>`；
+- 端點保留的位置與取樣到的 inode。
 
-監督程序不假裝已清理。日誌最多等 0.5 秒。
-
-bind 成功後若無法登記或確認端點身分，就關閉 listener，保留該名稱，不以名稱刪除任何東西。lock 只約束
-遵守它的程序，所以無法證明該名稱就是本次建立的端點。
+bind 成功後若無法取樣端點身分，就關閉 listener，保留名稱，並在紀錄中標成未登記。
 
 服務收到 SIGTERM／SIGINT 時同樣立即結束，結束碼 0。
 
@@ -136,18 +140,21 @@ bind 成功後若無法登記或確認端點身分，就關閉 listener，保留
    - 核准配置（啟動搜尋路徑在 exec 前由此確定）。不符就回 `runtime_not_approved`：
      - 前綴的目錄名是 `3.9`；
      - 直譯器本體位於 `Resources/Python.app/Contents/MacOS/Python`；
-     - 本體只連結三個相依：CoreFoundation、`@executable_path/../../../../Python3`、libSystem；
+     - **每個架構**的本體都只連結三個相依：CoreFoundation、`@executable_path/../../../../Python3`、libSystem；
+       framework dylib `Python3` 每個架構都只連結 CoreFoundation 與 libSystem；
      - 前綴內恰好一個標準庫目錄 `lib/python3.9`，裡面有 `os.py` 與 `lib-dynload`；
      - 沒有 `lib/python39.zip`；
-     - 本體旁與上一層都沒有 `pyvenv.cfg`。
-   - 載入相依（依 dyld 規則），逐一檢查前綴內每個 Mach-O 檔：
-     - 每個 `LC_RPATH` 都必須逐段留在樹內、是存在的目錄。用不到的也一樣，否則回 `runtime_rpath_outside`。
-     - `@rpath` 相依依序試 loader 與主執行檔的 rpath；**每一個存在的候選**都要逐段留在樹內、是一般檔。
-       所以不論 dyld 選中哪一個，都是已驗的檔案。
-     - 其他相依要逐段解析到樹內存在的一般檔，或是系統封存卷路徑（`/usr/lib/`、`/System/Library/`）。
+     - CPython 3.9 `Modules/getpath.c` 會看的位置都沒有 `pyvenv.cfg`、`Modules/Setup.local`、`pybuilddir.txt`：
+       本體所在目錄與上一層、已載入的 framework dylib 所在目錄（前綴）與上一層。
+   - 載入相依：逐一檢查前綴內每個 Mach-O 檔的**每個架構**：
+     - 固定 runtime 不需要 runpath，所以任何 `LC_RPATH` 或 `@rpath` 相依都拒絕（`runtime_rpath_present`），
+       也就不必模擬依賴鏈上的 runpath 搜尋；
+     - 任何 `LC_DYLD_ENVIRONMENT` 都拒絕；dylinker 必須是 `/usr/lib/dyld`。
+     - 剩下的相依解析是確定的：`@loader_path` 依宣告它的映像本身展開，`@executable_path` 對可執行檔是它自己、
+       對 dylib／bundle 是核准的 Python。展開後要逐段解析到樹內存在的一般檔，或是系統封存卷路徑
+       （`/usr/lib/`、`/System/Library/`）。
      - 系統路徑要經 Command Line Tools 的 `dyld_info`（先驗它的路徑信任前提）證明在磁碟或 dyld shared cache
-       找得到。找不到時 dyld 會改用 fallback 目錄（例如 `/usr/local/lib`），所以拒絕：`runtime_dependency_unverifiable`。
-     - `@executable_path` 對可執行檔是它自己，對 dylib／bundle 是核准的 Python。
+       找得到。找不到時 dyld 會改用 fallback 目錄，所以拒絕：`runtime_dependency_unverifiable`。
      - 格式不認得或截斷都拒絕。
    - 入口一開始就把自己的環境清成 `PATH=/usr/bin:/bin`、`LANG=C`，它呼叫的系統工具不受呼叫端環境影響。
 
@@ -196,7 +203,8 @@ macOS framework 版 Python 的 `bin/python3.x` 只是轉呼叫的 stub，要用 
      之前就中斷啟動；READY 之後則轉送 SIGTERM 給服務，20 秒內未結束就由收尾強制結束。
    - 所有已取得的資源由同一個 `finally` 收尾（見上方「停止條件」的期限與逾時紀錄）；`main()` 的
      `finally` 也會收尾 `prepare()` 回傳之後的任何路徑。
-   - bind 成功後立刻登記本次 inode；登記失敗時保留名稱並記錄（見上方「停止條件」）。
+   - bind 成功後立刻取樣端點身分；取樣失敗時保留名稱並記錄（見上方「停止條件」）。端點在任何情況下都不由
+     程式刪除。
    - lock 由監督程序與服務一起持有到結束。
 
 **sandbox 規則**
@@ -229,9 +237,9 @@ macOS framework 版 Python 的 `bin/python3.x` 只是轉呼叫的 stub，要用 
 | `PeerIdentity` | macOS、Linux | 未授權 requester 拿不到任何 byte、不觸發請求；reader uid 不符時一個 byte 都不送；Node requester 經 `reader_entry.pl client` 走同一條信任鏈（macOS＋CLT Python）：helper 摘要、入口 SHA、Python SHA、runtime 前綴摘要或路徑不符、程式目錄群組可寫、helper 目錄有 `__pycache__` 時都在連線前拒絕。**同一 uid 模擬** |
 | `SourceBoundary` | macOS、Linux | symlink、hard link（open 階段就拒絕、不讀內容）、他人可寫、缺檔都拒絕且服務繼續；清單超量立即拒絕；檔案超過上限時上游依 open 回報的大小拒絕、不讀內容；open 之後檔案被換成新 inode 或就地改寫時，從已驗描述符的讀取都拒絕；上層目錄整個被換走時，在第一個 `pread` 之前就拒絕（一個 byte 都沒讀；檢查在實際讀取的同一組描述符上）；全掃兩輪唯讀。**卷身分與掛載根判斷是注入的 fake** |
 | `StopConditions`／`Watchdog`／`WorkerIPC`／`HelperLoader` | macOS、Linux | 讀取失敗時，卷正常就繼續，卷失效就停止；最後卷檢查卡住時在期限內停止；來源 I/O 卡住時在期限內停止；來源回報卷變動後鎖存停止；worker 不回應、結束、操作過多、協定錯誤都停止；worker 不再消耗 pipe（4 MiB 回覆）時在期限內停止；慢速 requester 被切斷；watchdog 在期限加寬限後才觸發、可解除；緊急停止只送狀態、不碰 socket、狀態 pipe 滿時也立即結束；緩衝區裡的完整一行在期限後不派發；入口內嵌 loader 缺 `-S`、前綴不符、任一 helper 的 SHA 不符時拒絕；helper 旁放的 `json.py`、`socket.py`、同名套件都不會被載入；symlink 的 helper 開不了 |
-| `test_reader_launch.py` `UpstreamPin`／`ProgramTree`／`Bootstrap`／`Entry`／`EntryDependencies`／`ApprovedRuntime`（macOS＋CLT）／`SupervisorCleanup`／`Layout`／`Isolation`／`ReadScope`／`LaunchArguments` | macOS、Linux | 釘選；程式樹與 runtime 摘要；bootstrap 只匯入標準庫、拒絕非釘選直譯器、拒絕指到樹外的 symlink；perl 入口的摘要與 bootstrap 逐例相同（含絕對路徑的 symlink）；中途經過樹外的 symlink 兩邊都拒絕；合成 Mach-O 的相依：樹內、`@executable_path`／`@loader_path`／`@rpath`、系統封存卷、fat 檔都接受，樹外、`..` 走出樹、`@rpath` 無解、檔案不存在、`/usr/lib/../local` 都拒絕，截斷的 Mach-O 拒絕；樹外的 rpath 即使用不到也拒絕；同名候選中任一個指到樹外就拒絕（不只檢查第一個）；系統路徑在磁碟與 shared cache 都找不到時拒絕（macOS）；CLT Python 的原樣複本通過核准配置，加了 `pyvenv.cfg`、`python39.zip`、第二個標準庫目錄、或改了版本目錄名都在 exec 前拒絕（macOS＋CLT）；收尾在服務收不回時仍守住單一期限並記錄持有者、重複呼叫不重做、正常收尾只清本次 inode；清理失敗（無法 unlink）與逾時分開記錄；端點被換掉或從未登記成功時保留名稱並記錄；停止請求在 bind 前已到時，bind 與 inode 登記照常完成，之後的安全點才中斷並清掉；樹外或懸空的 symlink、可寫項目、非信任 owner、讀不到的項目（ACL 無法查證）、延伸 ACL（含被 xattr 遮住 `+` 的情況，macOS）、noowners 卷（macOS）都拒絕；bootstrap 缺 `-S`／`-I`、前綴不符、程式樹有 bytecode 快取時拒絕；字串層與身分層隔離（含大小寫別名，檔案系統區分大小寫時 skip）；規則內容；參數錯誤在碰卷前拒絕 |
+| `test_reader_launch.py` `UpstreamPin`／`ProgramTree`／`Bootstrap`／`Entry`／`EntryDependencies`／`ApprovedRuntime`（macOS＋CLT）／`SupervisorCleanup`／`Layout`／`Isolation`／`ReadScope`／`LaunchArguments` | macOS、Linux | 釘選；程式樹與 runtime 摘要；bootstrap 只匯入標準庫、拒絕非釘選直譯器、拒絕指到樹外的 symlink；perl 入口的摘要與 bootstrap 逐例相同（含絕對路徑的 symlink）；中途經過樹外的 symlink 兩邊都拒絕；合成 Mach-O 的相依：樹內、`@executable_path`／`@loader_path`／`@rpath`、系統封存卷、fat 檔都接受，樹外、`..` 走出樹、`@rpath` 無解、檔案不存在、`/usr/lib/../local` 都拒絕，截斷的 Mach-O 拒絕；任何 runpath 或 `@rpath` 相依都拒絕；fat 檔第二個架構才有問題時一樣拒絕；`LC_DYLD_ENVIRONMENT` 與非 `/usr/lib/dyld` 的 dylinker 拒絕；系統路徑在磁碟與 shared cache 都找不到時拒絕（macOS）；CLT Python 的原樣複本通過核准配置；在本體旁、上一層、前綴、前綴上一層加 `pyvenv.cfg`，或加 `pybuilddir.txt`、`Modules/Setup.local`、`python39.zip`、第二個標準庫目錄、改版本目錄名，都在 exec 前拒絕（macOS＋CLT）；收尾在服務收不回時（含日誌）仍守住單一期限，並列出它實際持有的描述符；重複呼叫不重做；正常收尾回收行程、釋放描述符、保留端點；某個描述符釋放失敗時照實記錄，其他照樣釋放；被換掉或未登記的端點不被動到；停止請求在 bind 前已到時，bind 與 inode 登記照常完成，之後的安全點才中斷並清掉；樹外或懸空的 symlink、可寫項目、非信任 owner、讀不到的項目（ACL 無法查證）、延伸 ACL（含被 xattr 遮住 `+` 的情況，macOS）、noowners 卷（macOS）都拒絕；bootstrap 缺 `-S`／`-I`、前綴不符、程式樹有 bytecode 快取時拒絕；字串層與身分層隔離（含大小寫別名，檔案系統區分大小寫時 skip）；規則內容；參數錯誤在碰卷前拒絕 |
 | `MacOSSandbox` | macOS | 真 `sandbox-exec`。服務規則：範圍內可讀；範圍外讀／stat、lock 讀寫、寫來源、寫程式樹、寫 socket 目錄以外的任何位置、其他位置 bind、對外 Unix 連線、TCP、spawn 都得 EPERM；繼承的 listener 可 accept。worker 規則：讀卷、讀 socket 目錄、寫入、TCP、spawn 都得 EPERM。自我檢查在規則放寬時拒絕；lock 不存在或是 symlink 時拒絕 |
-| `DiskImageReader` | macOS＋`OPS53_DISK_IMAGE=1` | 程式樹複製到暫存 APFS 目錄；runtime 用 root 擁有的 CLT Python（前綴整棵驗）與複製到可信暫存目錄的 node；由正式入口鏈（perl 入口 → bootstrap → launcher）真啟動。驗了：`--check-only` 收據；14 個指令；`release-path` 邏輯根；上游原 client 相容；requester uid 不符拒送；未授權 requester 被丟棄；第二個啟動者；一般卸載被拒；SIGTERM 後 socket 與 worker 都清掉；來源與 lock 未變；執行中強制卸載或換卷都停止；缺卷、同名普通目錄、他卷、忽略所有權、程式摘要、runtime 摘要、bootstrap 摘要、非釘選直譯器、殘留 socket 都拒絕；服務在 READY 前就結束（模擬 sandbox-exec／直譯器在接手前退出）、spawn 失敗、READY 前收到 SIGTERM、`prepare()` 之後立刻有停止請求時，bind 了但連不上、監督程序回收服務子行程、inode 與 worker、之後可正常重啟 |
+| `DiskImageReader` | macOS＋`OPS53_DISK_IMAGE=1` | 程式樹複製到暫存 APFS 目錄；runtime 用 root 擁有的 CLT Python（前綴整棵驗）與複製到可信暫存目錄的 node；由正式入口鏈（perl 入口 → bootstrap → launcher）真啟動。驗了：`--check-only` 收據；14 個指令；`release-path` 邏輯根；上游原 client 相容；requester uid 不符拒送；未授權 requester 被丟棄；第二個啟動者；一般卸載被拒；SIGTERM 後 worker 結束、端點保留並記錄（人工回收後才能再啟動）；來源與 lock 未變；執行中強制卸載或換卷都停止；缺卷、同名普通目錄、他卷、忽略所有權、程式摘要、runtime 摘要、bootstrap 摘要、非釘選直譯器、殘留 socket 都拒絕；服務在 READY 前就結束（模擬 sandbox-exec／直譯器在接手前退出）、spawn 失敗、READY 前收到 SIGTERM、`prepare()` 之後立刻有停止請求時，bind 了但連不上、監督程序回收服務子行程與 worker、釋放描述符、保留端點；人工回收端點後可重新啟動 |
 
 **開發機 runtime 的實測結果**：nvm 的 node 在家目錄下，家目錄有 ACL；Homebrew Python 的 Cellar 群組可寫。
 兩者都被正確地以 `runtime_untrusted` 拒絕。正式安裝要把 runtime 放在只有信任身分能改的位置。
@@ -247,7 +255,7 @@ macOS framework 版 Python 的 `bin/python3.x` 只是轉呼叫的 stub，要用 
 | `/usr/bin/perl`、`/bin/ls`、`/bin/df`、`/sbin/mount` 本身 | 系統卷封存的系統程式，視為作業系統的一部分 | 安裝卡確認 SIP／系統卷封存啟用 |
 | 卷外讀取的最小權限 | sandbox 對卷外讀取採預設允許 | 安裝卡以正式身分與規則驗 |
 | launchd 下的行為 | 不碰 launchd | 安裝卡以真 plist 啟動後重跑拒絕項 |
-| 殘留 socket 的回收 | 照上游拒絕啟動、不自動清 | 安裝卡定義人工回收步驟 |
+| socket 端點的回收 | 程式一律不刪端點（核對 inode 與 unlink 無法不可分割，也無法證明所有能改動端點的程序共用排他機制）；殘留時照上游拒絕啟動 | 安裝卡定義人工回收步驟（停止後、確認沒有 reader 行程持有 lock 再刪） |
 | 不可中斷 I/O 的實卷演練 | 只用注入的慢速 probe 驗「期限內停止」 | 安裝卡以 launchd 監看並以實卷演練 |
 | 正式實卷熱插拔、網路卷 | 只用暫存映像 | 現場以實卷演練 |
 | producer 真實鎖語義 | 只用合成 lock 檔驗「讀不到、改不了、不變」 | ledger producer 原碼與鎖語義取得後驗證 |

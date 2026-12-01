@@ -12,10 +12,12 @@
 #      是 requester helper 三檔（reader_client.py、reader_protocol.py、reader_boundary.py，摘要等於
 #      --helper-digest）。本檔與這些檔的每一層路徑同樣驗信任前提。
 #   3. 核准配置與載入相依（只支援 macOS 與唯一核准的 runtime：CLT Python 3.9 framework，見 %APPROVED）：
-#      直譯器本體位置、連結的三個相依、前綴內唯一的標準庫目錄與 landmark、沒有 python39.zip 與 pyvenv.cfg，
-#      因此啟動搜尋路徑在 exec 前就確定。前綴內每個 Mach-O 的 LC_RPATH 都必須在樹內；每個相依依 dyld 規則
-#      解析（@rpath 取第一個存在的候選），必須是樹內一般檔，或系統封存卷路徑且經 CLT dyld_info 證明在磁碟或
-#      shared cache 中找得到（找不到時 dyld 會改用 fallback 目錄）。symlink 逐段解析，每一段都要在樹內。
+#      直譯器本體位置、每個架構連結的固定相依、前綴內唯一的標準庫目錄與 landmark、沒有 python39.zip，
+#      getpath 會看的位置（本體與 framework dylib 所在目錄及其上一層）都沒有 pyvenv.cfg／Modules/Setup.local／
+#      pybuilddir.txt，因此啟動搜尋路徑在 exec 前就確定。前綴內每個 Mach-O 的每個架構都不得有 LC_RPATH、
+#      @rpath 相依、LC_DYLD_ENVIRONMENT，dylinker 必須是 /usr/lib/dyld；其餘相依依宣告它的映像展開後，
+#      必須是樹內一般檔，或系統封存卷路徑且經 CLT dyld_info 證明在磁碟或 shared cache 中找得到。
+#      symlink 逐段解析，每一段都要在樹內。
 #   4. 驗過才 exec：<python> -I -B -S -c <內嵌 loader> …（環境只留 PATH=/usr/bin:/bin、LANG=C）。loader 只用
 #      標準庫，先核實際載入範圍，再從確切路徑讀入已驗檔案、核 SHA-256 後 compile／exec。
 # 任一步不符：stderr 印 `READER_LAUNCH_REFUSED <代碼>`，結束碼 2，不 exec。
@@ -35,15 +37,18 @@ use File::Basename qw(dirname);
 %ENV = (PATH => '/usr/bin:/bin', LANG => 'C');  # 入口自己呼叫的系統工具也不受呼叫端環境影響
 my $HERE = dirname(realpath(__FILE__));
 
-# 唯一核准的 runtime 配置（最小可驗）：Command Line Tools 的 Python 3.9 framework。啟動搜尋路徑在 exec 前
-# 由這個配置決定：直譯器本體位於前綴內固定位置、只連結固定三個相依（其中 framework dylib 是前綴內的
-# Python3）；前綴內恰好一個標準庫目錄 lib/python3.9（含 landmark os.py 與 lib-dynload），沒有 python39.zip；
-# 本體旁與上一層沒有 pyvenv.cfg。不符就拒絕，不支援其他 runtime。
+# 唯一核准的 runtime 配置（最小可驗）：Command Line Tools 的 Python 3.9 framework。啟動搜尋路徑與載入相依在
+# exec 前由這個配置決定：直譯器本體位於前綴內固定位置；每個架構都只連結固定三個相依（其中 framework dylib
+# 是前綴內的 Python3），Python3 每個架構只連結固定兩個系統相依；任何 Mach-O 都沒有 runpath；前綴內恰好一個
+# 標準庫目錄 lib/python3.9（含 landmark os.py 與 lib-dynload），沒有 python39.zip；getpath 會看的位置都沒有
+# pyvenv.cfg／Modules/Setup.local／pybuilddir.txt。不符就拒絕，不支援其他 runtime。
 my %APPROVED = (
     version    => '3.9',
     executable => 'Resources/Python.app/Contents/MacOS/Python',
     dependencies => join("\n", sort(('/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation',
                                       '@executable_path/../../../../Python3', '/usr/lib/libSystem.B.dylib'))),
+    framework_dependencies => join("\n", sort(('/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation',
+                                                '/usr/lib/libSystem.B.dylib'))),
 );
 my $DYLD_INFO = '/Library/Developer/CommandLineTools/usr/bin/dyld_info';
 
@@ -229,9 +234,14 @@ sub resolve_within {
 }
 
 # ---- Mach-O 載入相依（exec 前封閉 runtime 的載入範圍）---------------------------------------
+# 固定 runtime 不需要 runpath：核准配置的任何 Mach-O、任何架構都不得有 LC_RPATH、@rpath 相依或
+# LC_DYLD_ENVIRONMENT，dylinker 必須是 /usr/lib/dyld。這樣 dyld 的解析只剩 @executable_path／@loader_path
+# 與絕對路徑，不需要模擬依賴鏈上的 runpath 搜尋。每個架構（fat 檔的每個 slice）分開判讀。
 our @MACHO;
 my %DYLIB_COMMANDS = map { $_ => 1 } (0xc, 0x20, 0x80000018, 0x8000001f, 0x80000023);
 my $LC_RPATH = 0x8000001c;
+my $LC_LOAD_DYLINKER = 0xe;
+my $LC_DYLD_ENVIRONMENT = 0x27;
 
 sub read_bytes {
     my ($fh, $offset, $length) = @_;
@@ -251,53 +261,57 @@ sub is_macho {
     return ($be == 0xcafebabe || $be == 0xcafebabf || $le == 0xfeedface || $le == 0xfeedfacf) ? 1 : 0;
 }
 
-# 回傳（[相依路徑…], [rpath…]）；格式不認得就拒絕。
-sub macho_references {
+# 回傳每個 slice 的 { cpu, filetype, deps => [...], rpaths => [...], dylinkers => [...], environment => N }。
+sub macho_slices {
     my ($path) = @_;
     open(my $fh, '<:raw', $path) or refuse('runtime_dependency_unreadable');
     my $head = read_bytes($fh, 0, 8) // refuse('runtime_dependency_unreadable');
-    my @slices;
+    my @offsets;
     my $be = unpack('N', substr($head, 0, 4));
     if ($be == 0xcafebabe || $be == 0xcafebabf) {
         my $count = unpack('N', substr($head, 4, 4));
-        refuse('runtime_dependency_unreadable') if $count > 16;
+        refuse('runtime_dependency_unreadable') if $count < 1 || $count > 16;
         my $size = $be == 0xcafebabe ? 20 : 32;
         for my $i (0 .. $count - 1) {
             my $arch = read_bytes($fh, 8 + $i * $size, $size) // refuse('runtime_dependency_unreadable');
-            my $offset = $be == 0xcafebabe ? unpack('N', substr($arch, 8, 4))
+            push @offsets, $be == 0xcafebabe ? unpack('N', substr($arch, 8, 4))
                 : unpack('N', substr($arch, 8, 4)) * 4294967296 + unpack('N', substr($arch, 12, 4));
-            push @slices, $offset;
         }
     } else {
-        push @slices, 0;
+        push @offsets, 0;
     }
-    my (@deps, @rpaths, $executable_file);
-    for my $base (@slices) {
+    my @slices;
+    for my $base (@offsets) {
         my $header = read_bytes($fh, $base, 32) // refuse('runtime_dependency_unreadable');
         my $magic = unpack('V', substr($header, 0, 4));
         refuse('runtime_dependency_unreadable') unless $magic == 0xfeedface || $magic == 0xfeedfacf;
+        my ($cpu) = unpack('V', substr($header, 4, 4));
         my ($filetype, $ncmds, $sizeofcmds) = unpack('V V V', substr($header, 12, 12));
-        $executable_file = 1 if $filetype == 2;  # MH_EXECUTE：它自己執行時，@executable_path 指向它自己
         refuse('runtime_dependency_unreadable') if $ncmds > 4096 || $sizeofcmds > 16 * 1024 * 1024;
         my $at = $base + ($magic == 0xfeedfacf ? 32 : 28);
         my $commands = read_bytes($fh, $at, $sizeofcmds) // refuse('runtime_dependency_unreadable');
+        my %slice = (cpu => $cpu, filetype => $filetype, deps => [], rpaths => [], dylinkers => [], environment => 0);
         my $position = 0;
         for (1 .. $ncmds) {
             refuse('runtime_dependency_unreadable') if $position + 8 > length $commands;
             my ($cmd, $cmdsize) = unpack('V V', substr($commands, $position, 8));
             refuse('runtime_dependency_unreadable') if $cmdsize < 8 || $position + $cmdsize > length $commands;
-            if ($DYLIB_COMMANDS{$cmd} || $cmd == $LC_RPATH) {
+            if ($DYLIB_COMMANDS{$cmd} || $cmd == $LC_RPATH || $cmd == $LC_LOAD_DYLINKER || $cmd == $LC_DYLD_ENVIRONMENT) {
                 my $name_offset = unpack('V', substr($commands, $position + 8, 4));
                 refuse('runtime_dependency_unreadable') if $name_offset >= $cmdsize;
                 my $name = substr($commands, $position + $name_offset, $cmdsize - $name_offset);
                 $name =~ s/\0.*//s;
-                if ($cmd == $LC_RPATH) { push @rpaths, $name } else { push @deps, $name }
+                if ($cmd == $LC_RPATH) { push @{ $slice{rpaths} }, $name }
+                elsif ($cmd == $LC_LOAD_DYLINKER) { push @{ $slice{dylinkers} }, $name }
+                elsif ($cmd == $LC_DYLD_ENVIRONMENT) { $slice{environment}++ }
+                else { push @{ $slice{deps} }, $name }
             }
             $position += $cmdsize;
         }
+        push @slices, \%slice;
     }
     close $fh;
-    return (\@deps, \@rpaths, $executable_file);
+    return \@slices;
 }
 
 # 系統封存卷上的路徑（/usr/lib、/System/Library）視為作業系統的一部分；其餘一律要在 runtime 樹內、存在。
@@ -306,49 +320,21 @@ sub system_path { my ($p) = @_; return $p =~ m{^/(usr/lib|System/Library)/} && $
 sub expand_loader_paths {
     my ($name, $executable, $loader) = @_;
     $name =~ s{^\@executable_path}{dirname($executable)}e;
-    $name =~ s{^\@loader_path}{dirname($loader)}e;
+    $name =~ s{^\@loader_path}{dirname($loader)}e;   # 宣告該相依的映像本身所在目錄
     return $name;
 }
 
-# 依 dyld 的實際規則解析一個相依；回傳（類型, 路徑）：('system', 路徑)、('tree', 實際路徑)，或拒絕。
-#   - @rpath：依序試 loader 自己的 LC_RPATH、再試主執行檔的 LC_RPATH，dyld 選第一個存在的候選；
-#     那一個必須逐段留在樹內、是一般檔。所有 LC_RPATH 本身都已核過在樹內（check_rpaths）。
-#   - 系統封存卷路徑（/usr/lib/、/System/Library/）：交給 system_present 證明 dyld 找得到（否則 dyld 會改用
-#     預設的 fallback 目錄，例如 /usr/local/lib）。
-#   - 其他絕對路徑或展開後的路徑：必須逐段留在樹內、存在、是一般檔。
+# 沒有 runpath 時，dyld 的解析是確定的：@executable_path／@loader_path 展開後的單一路徑，或絕對路徑。
+# 回傳 ('system', 路徑) 或 ('tree', 實際路徑)；其餘拒絕。
 sub resolve_dependency {
-    my ($root, $executable, $loader, $name, $rpaths) = @_;
-    my @candidates;
-    if ($name =~ m{^\@rpath/(.*)$}) {
-        my $rest = $1;
-        push @candidates, expand_loader_paths($_, $executable, $loader) . "/$rest" for @$rpaths;
-    } else {
-        push @candidates, expand_loader_paths($name, $executable, $loader);
-    }
-    # 每一個存在的候選都要通過查核（不只我們排在第一個的那個），所以不論 dyld 的搜尋鏈選中哪一個，都是已驗的檔案。
-    my $chosen;
-    for my $candidate (@candidates) {
-        if (system_path($candidate)) {
-            refuse('runtime_dependency_outside') if $name =~ m{^\@rpath/};  # rpath 都在樹內，不會展開成系統路徑
-            return ('system', $candidate);
-        }
-        next unless -e $candidate;  # dyld 跳過不存在的候選
-        refuse('runtime_dependency_outside') unless index($candidate, "$root/") == 0;
-        my $real = walk_within($root, $root, substr($candidate, length($root) + 1), 0);
-        refuse('runtime_dependency_outside') unless -f $real && !-l $real;
-        $chosen //= $real;
-    }
-    return defined $chosen ? ('tree', $chosen) : ('missing', $name);
-}
-
-sub check_rpaths {
-    my ($root, $executable, $loader, $rpaths) = @_;
-    for my $rpath (@$rpaths) {
-        my $expanded = expand_loader_paths($rpath, $executable, $loader);
-        refuse('runtime_rpath_outside') unless index($expanded, "$root/") == 0 && $expanded !~ m{\@} && -d $expanded;
-        my $real = walk_within($root, $root, substr($expanded, length($root) + 1), 0);
-        refuse('runtime_rpath_outside') unless -d $real;
-    }
+    my ($root, $executable, $loader, $name) = @_;
+    refuse('runtime_rpath_present') if $name =~ m{^\@rpath/};
+    my $candidate = expand_loader_paths($name, $executable, $loader);
+    return ('system', $candidate) if system_path($candidate);
+    refuse('runtime_dependency_outside') unless index($candidate, "$root/") == 0 && -e $candidate;
+    my $real = walk_within($root, $root, substr($candidate, length($root) + 1), 0);
+    refuse('runtime_dependency_outside') unless -f $real && !-l $real;
+    return ('tree', $real);
 }
 
 # 以 Command Line Tools 的 dyld_info 證明每個系統相依在磁碟或 dyld shared cache 裡找得到（工具本身先驗信任前提）。
@@ -369,36 +355,40 @@ sub system_present {
     }
 }
 
+# 回傳 { 檔案 => [每個 slice 排序後的相依清單（以 \n 連接）] }，供核准配置逐架構比對。
 sub check_runtime_dependencies {
     my ($root, $executable, $verify_system) = @_;
     my (%system, %references);
-    my $main_rpaths = [];
-    (undef, $main_rpaths) = macho_references($executable) if defined $executable && -f $executable && is_macho($executable);
     for my $file (@MACHO) {
-        my ($deps, $rpaths, $is_executable) = macho_references($file);
-        my $main = $is_executable ? $file : $executable;  # dylib／bundle 載入到核准的 Python 時，@executable_path 是它
-        check_rpaths($root, $main, $file, $rpaths);
-        my @search = $is_executable ? @$rpaths : (@$rpaths, @$main_rpaths);
-        my %unique = map { $_ => 1 } @$deps;  # fat 檔每個 slice 各列一次
-        $references{$file} = [sort keys %unique];
-        for my $name (@$deps) {
-            my ($kind, $path) = resolve_dependency($root, $main, $file, $name, \@search);
-            if ($kind eq 'missing') {
-                print STDERR "READER_LAUNCH_DETAIL $file -> $name\n";
-                refuse('runtime_dependency_outside');
+        for my $slice (@{ macho_slices($file) }) {
+            refuse('runtime_rpath_present') if @{ $slice->{rpaths} };
+            refuse('runtime_dyld_environment') if $slice->{environment};
+            refuse('runtime_dylinker') if (grep { $_ ne '/usr/lib/dyld' } @{ $slice->{dylinkers} });
+            # MH_EXECUTE：它自己執行時 @executable_path 指向它自己；dylib／bundle 載入到核准的 Python 時是它。
+            my $main = $slice->{filetype} == 2 ? $file : $executable;
+            my %unique = map { $_ => 1 } @{ $slice->{deps} };
+            push @{ $references{$file} }, join("\n", sort keys %unique);
+            for my $name (sort keys %unique) {
+                my ($kind, $path) = resolve_dependency($root, $main, $file, $name);
+                $system{$path} = 1 if $kind eq 'system';
             }
-            $system{$path} = 1 if $kind eq 'system';
         }
     }
     system_present(sort keys %system) if $verify_system;
     return \%references;
 }
 
+# CPython 3.9 framework 的啟動搜尋（Modules/getpath.c）只看這些位置：已載入的 framework dylib 所在目錄
+# （前綴）與直譯器本體所在目錄，以及它們的上一層。這些位置都不得有 pyvenv.cfg、Modules/Setup.local、
+# pybuilddir.txt；標準庫 landmark 與 lib-dynload 在前綴內，沒有 python39.zip。
 sub check_approved_configuration {
     my ($prefix, $python, $references) = @_;
     my $version = $APPROVED{version};
     require_that((File::Basename::basename($prefix) eq $version) && $python eq "$prefix/$APPROVED{executable}", 'runtime_not_approved');
-    require_that(join("\n", @{ $references->{$python} || [] }) eq $APPROVED{dependencies}, 'runtime_not_approved');
+    my @executable_slices = @{ $references->{$python} || [] };
+    require_that(@executable_slices && !(grep { $_ ne $APPROVED{dependencies} } @executable_slices), 'runtime_not_approved');
+    my @dylib_slices = @{ $references->{"$prefix/Python3"} || [] };
+    require_that(@dylib_slices && !(grep { $_ ne $APPROVED{framework_dependencies} } @dylib_slices), 'runtime_not_approved');
     require_that(-f "$prefix/Python3" && !-l "$prefix/Python3", 'runtime_not_approved');
     opendir(my $lib, "$prefix/lib") or refuse('runtime_not_approved');
     my @stdlib = grep { /^python[0-9]/ } readdir $lib;
@@ -407,7 +397,11 @@ sub check_approved_configuration {
     require_that(-f "$prefix/lib/python$version/os.py" && -d "$prefix/lib/python$version/lib-dynload", 'runtime_not_approved');
     (my $zip = "python$version") =~ s/\.//;
     require_that(!-e "$prefix/lib/$zip.zip", 'runtime_not_approved');
-    require_that(!-e dirname($python) . '/pyvenv.cfg' && !-e dirname(dirname($python)) . '/pyvenv.cfg', 'runtime_not_approved');
+    for my $directory (dirname($python), dirname(dirname($python)), $prefix, dirname($prefix)) {
+        for my $name ('pyvenv.cfg', 'Modules/Setup.local', 'pybuilddir.txt') {
+            require_that(!-e "$directory/$name" && !-l "$directory/$name", 'runtime_not_approved');
+        }
+    }
 }
 
 # ---- runtime 前綴摘要（與 reader_bootstrap.runtime_digest 相同）------------------------
