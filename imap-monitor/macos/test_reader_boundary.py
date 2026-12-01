@@ -250,6 +250,61 @@ class SourceBoundary(Codes, unittest.TestCase):
             self.assertCode('source_path_changed', self.fake.root().read, 'site/current/status.json')
         self.assertEqual(len(seen), 2)
 
+    def test_mount_ancestor_replaced_during_post_read_recheck_rejected(self):
+        real_open = rb.open_component
+        seen = []
+
+        def swap_ancestor_on_second_walk(name, flags, directory, missing, symlink):
+            if name == 'status.json':
+                seen.append(True)
+                if len(seen) == 2:
+                    # 重走已持有掛載點上層 fd 時，把卷外的上層整個換掉（卷內不動）。
+                    os.rename(self.base / 'Volumes', self.base / 'Volumes.old')
+                    build_source(self.base / 'Volumes' / 'PUB')
+            return real_open(name, flags, directory, missing, symlink)
+        with mock.patch.object(rb, 'open_component', side_effect=swap_ancestor_on_second_walk):
+            self.assertCode('source_path_changed', self.fake.root().read, 'site/current/status.json')
+        self.assertEqual(len(seen), 2)
+
+    def test_directory_sampling_errors_become_source_refusals(self):
+        descriptor = os.open(str(self.volume), rb.DIRECTORY_FLAGS)
+        os.close(descriptor)
+        self.assertCode('source_path_changed', rb.directory_keys, [descriptor])
+        parent = os.open(str(self.volume.parent), rb.DIRECTORY_FLAGS)
+        try:
+            self.assertFalse(rb.linked([parent, descriptor], ['PUB']))
+        finally:
+            os.close(parent)
+
+    def test_unexpected_worker_error_becomes_source_refusal(self):
+        root = self.fake.root()
+        with mock.patch.object(root, 'read', side_effect=OSError(errno.EIO, 'fixture')):
+            self.assertCode('source_unreadable', root.read_bounded, 'site/current/status.json', time.monotonic() + 1)
+        self.assertFalse(root._poisoned)
+
+    def test_worker_result_after_deadline_is_not_used(self):
+        root = self.fake.root()
+
+        class LateThread:
+            # worker 已結束（帶錯誤或成功結果），但完成時已過同一個期限。
+            def __init__(self, target, daemon):
+                self.target = target
+
+            def start(self):
+                self.target()
+                time.sleep(0.15)
+
+            def join(self, timeout):
+                pass
+
+            def is_alive(self):
+                return False
+        for outcome in [rb.BoundaryError('path_symlink'), None]:
+            with mock.patch.object(rb.threading, 'Thread', LateThread), \
+                 mock.patch.object(root, 'read', side_effect=outcome, return_value=b'late'):
+                self.assertCode('source_timeout', root.read_bounded, 'site/current/status.json', time.monotonic() + 0.1)
+        self.assertFalse(root._poisoned)
+
     def test_path_directory_change_during_read_fails_closed(self):
         # 沿途目錄有任何增刪（含 producer 寫入同層新檔）都拒絕，由呼叫端重試。
         done = []

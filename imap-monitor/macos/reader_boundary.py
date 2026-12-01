@@ -79,8 +79,9 @@ def open_component(name, flags, directory, missing, symlink):
         raise BoundaryError(missing if flags & os.O_DIRECTORY else 'source_unreadable')
 
 
-def walk_directories(path, missing, symlink, check=None):
-    """從 `/` 逐層 O_NOFOLLOW 開目錄；回傳（上一層 fd, 最後一層 fd）。check(info) 套用到每一層。"""
+def walk_directories(path, missing, symlink, check=None, keep_all=False):
+    """從 `/` 逐層 O_NOFOLLOW 開目錄；回傳（上一層 fd, 最後一層 fd）。check(info) 套用到每一層。
+    keep_all=True 時回傳從 `/` 起的全部 fd（呼叫端負責關閉），供讀後複核父子關係。"""
     path = canonical_absolute(path, symlink)
     parts = [part for part in path.split('/') if part]
     require(parts, symlink)
@@ -92,6 +93,8 @@ def walk_directories(path, missing, symlink, check=None):
             descriptors.append(open_component(part, DIRECTORY_FLAGS, descriptors[-1], missing, symlink))
             if check:
                 check(os.fstat(descriptors[-1]))
+        if keep_all:
+            return descriptors
         for descriptor in descriptors[:-2]:
             os.close(descriptor)
         return descriptors[-2], descriptors[-1]
@@ -177,9 +180,30 @@ def file_key(info):
 
 
 def directory_keys(descriptors):
-    """沿途目錄（含掛載根）的身分與變更；rename、增刪項目都會動到 mtime／ctime。"""
-    return [(info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
-            for info in map(os.fstat, descriptors)]
+    """卷內沿途目錄（含掛載根）的身分與變更；rename、增刪項目都會動到 mtime／ctime。
+    取樣失敗一律視為路徑已變。"""
+    try:
+        return [(info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
+                for info in map(os.fstat, descriptors)]
+    except OSError:
+        raise BoundaryError('source_path_changed')
+
+
+def linked(descriptors, names, leaf=None):
+    """以手上的 fd 核父子關係：每個父 fd 底下的名稱，現在仍指向下一層 fd 的同一 inode。
+    祖先被換走時，舊父 fd 底下的名稱會指到別的 inode（或不存在）。leaf=(名稱, fd) 再核最後一檔。"""
+    try:
+        pairs = list(zip(descriptors[:-1], names, descriptors[1:]))
+        if leaf is not None:
+            pairs.append((descriptors[-1], leaf[0], leaf[1]))
+        for parent, name, child in pairs:
+            named = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            held = os.fstat(child)
+            if (named.st_dev, named.st_ino) != (held.st_dev, held.st_ino):
+                return False
+        return True
+    except OSError:
+        return False
 
 
 class SourceRoot:
@@ -201,7 +225,9 @@ class SourceRoot:
         self._poisoned = False
 
     def _open_mount(self, deadline):
-        parent, mount = walk_directories(self.mount_point, 'mount_missing', 'mount_point_symlink')
+        """回傳（從 `/` 到掛載根的全部 fd, 卷身分）；fd 由呼叫端關閉。"""
+        chain = walk_directories(self.mount_point, 'mount_missing', 'mount_point_symlink', keep_all=True)
+        parent, mount = chain[-2], chain[-1]
         try:
             # 卸載後留在原處的同名普通目錄不是掛載根。
             require(self._mount_root(mount, parent), 'mount_missing')
@@ -209,12 +235,11 @@ class SourceRoot:
             require(facts.get('MountPoint') == self.mount_point, 'mount_missing')
             require(facts.get('VolumeUUID') == self.volume_uuid, 'mount_identity_mismatch')
             info = os.fstat(mount)
-            return mount, (facts['VolumeUUID'], facts.get('fsid'), info.st_dev, info.st_ino)
+            return chain, (facts['VolumeUUID'], facts.get('fsid'), info.st_dev, info.st_ino)
         except BaseException:
-            os.close(mount)
+            for descriptor in chain:
+                os.close(descriptor)
             raise
-        finally:
-            os.close(parent)
 
     def _open_file(self, mount, parts, device, opened, max_bytes):
         """回傳（檔 fd, 檔 stat, 沿途目錄 fd 清單；第一個是掛載根）。"""
@@ -236,8 +261,9 @@ class SourceRoot:
 
     def identity(self, deadline=None):
         """供呼叫端單獨檢查卷；回傳綁在描述符上的身分。"""
-        mount, ident = self._open_mount(deadline or time.monotonic() + DEFAULT_TIMEOUT)
-        os.close(mount)
+        chain, ident = self._open_mount(deadline or time.monotonic() + DEFAULT_TIMEOUT)
+        for descriptor in chain:
+            os.close(descriptor)
         return ident
 
     def read(self, relative, deadline=None, max_bytes=16 * 1024 * 1024, chunk=65536, between_chunks=None):
@@ -246,8 +272,11 @@ class SourceRoot:
         require(relative in self.approved, 'path_not_approved')
         deadline = deadline or time.monotonic() + DEFAULT_TIMEOUT
         remaining(deadline, 'source_timeout')
-        mount, ident = self._open_mount(deadline)
-        opened = [mount]
+        first_chain, ident = self._open_mount(deadline)
+        mount = first_chain[-1]
+        opened = list(first_chain)
+        mount_names = [part for part in self.mount_point.split('/') if part]
+        names = mount_names + parts[:-1]
         try:
             handle, before, first_dirs = self._open_file(mount, parts, ident[2], opened, max_bytes)
             route = directory_keys(first_dirs)
@@ -287,21 +316,29 @@ class SourceRoot:
                     and facts.get('MountPoint') == self.mount_point, 'volume_changed')
             # 從 `/` 重走：核准路徑必須仍指向同一卷、同一檔。
             try:
-                again, ident_again = self._open_mount(deadline)
+                second_chain, ident_again = self._open_mount(deadline)
             except BoundaryError as error:
                 if error.code == 'source_timeout':
                     raise
                 raise BoundaryError('volume_changed') from error
-            opened.append(again)
+            opened.extend(second_chain)
+            again = second_chain[-1]
             require(ident_again == ident, 'volume_changed')
             try:
-                _, now, second_dirs = self._open_file(again, parts, ident[2], opened, max_bytes)
+                again_file, now, second_dirs = self._open_file(again, parts, ident[2], opened, max_bytes)
             except BoundaryError as error:
                 raise BoundaryError('source_path_changed') from error
             require(file_key(now) == file_key(before), 'source_path_changed')
             # 重走的每一層與第一次相同，且在重走「結束後」兩組 fd 都未被改名或改內容：
             # 複核途中換掉某層，舊 fd 的 ctime 會變。
             require(directory_keys(second_dirs) == route and directory_keys(first_dirs) == route,
+                    'source_path_changed')
+            # 最後以兩組手上的 fd 核整條父子鏈：`/` → 掛載根 → 卷內各層 → 核准檔。
+            # 掛載點上層（卷外）的目錄常有無關增刪，只核父子 inode，不核時間戳。
+            require([key[:2] for key in directory_keys(second_chain[:-1])]
+                    == [key[:2] for key in directory_keys(first_chain[:-1])], 'source_path_changed')
+            require(linked(first_chain[:-1] + first_dirs, names, (parts[-1], handle))
+                    and linked(second_chain[:-1] + second_dirs, names, (parts[-1], again_file)),
                     'source_path_changed')
             remaining(deadline, 'source_timeout')
             return bytes(data)
@@ -318,18 +355,21 @@ class SourceRoot:
         def work():
             try:
                 result['data'] = self.read(relative, deadline=deadline, **options)
-            except BaseException as error:  # noqa: BLE001 — 轉交呼叫端
+            except BoundaryError as error:
                 result['error'] = error
+            except Exception:  # noqa: BLE001 — 非預期錯誤一律轉成來源拒絕碼
+                result['error'] = BoundaryError('source_unreadable')
         worker = threading.Thread(target=work, daemon=True)
         worker.start()
         worker.join(max(0.0, deadline - time.monotonic()))
         if worker.is_alive():
             self._poisoned = True
             raise BoundaryError('source_timeout')
+        # 不論成功或失敗，結果都要在同一個絕對期限內取得才採用。
+        remaining(deadline, 'source_timeout')
         if 'error' in result:
             raise result['error']
-        # 結果要在同一個絕對期限內取得才可用。
-        remaining(deadline, 'source_timeout')
+        require('data' in result, 'source_unreadable')
         return result['data']
 
 
