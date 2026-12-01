@@ -50,6 +50,17 @@ SERVICE = HERE / 'reader_service.py'
 WORKER = HERE / 'reader_worker.mjs'
 SANDBOX_EXEC = '/usr/bin/sandbox-exec'
 ENTRY_INTERPRETER = '/usr/bin/perl'
+# 核准的執行入口：launchd 先執行系統卷上的 /usr/bin/env -i，清空 launchd 帶來的所有環境（含 launchctl setenv 的
+# 全域變數、PERL5OPT／PERL5LIB／DYLD_* 等），只留下固定的 PATH 與 LANG，才 exec perl 入口。入口在執行任何檢查前
+# 先核對自己的環境恰好是這兩個值（否則拒絕），所以入口前生效的環境由核准參數決定，而不是取樣。
+ENTRY_ENVIRONMENT = ['PATH=/usr/bin:/bin', 'LANG=C']
+
+
+def entry_prefix(program_root):
+    return ['/usr/bin/env', '-i', *ENTRY_ENVIRONMENT, ENTRY_INTERPRETER, str(Path(program_root) / 'reader_entry.pl'),
+            'service']
+
+
 SOCKET_NAME = 'reader.sock'  # 上游 READER_SOCKET 的檔名
 SUN_PATH_MAX = 103           # macOS sockaddr_un.sun_path 104 bytes（含結尾 NUL）
 SERVICE_TIMEOUT = 20.0       # 上游 socket／client 的 20 秒
@@ -447,7 +458,10 @@ APPROVED_KEYS = frozenset({'schema', 'account', 'launchAgent', 'socketDir', 'end
 ACCEPTANCE_ITEMS = frozenset({'account', 'socketDirectory', 'endpointCreator', 'sharedLock', 'maintenanceEntries',
                               'manualReclaim'})
 PLIST_KEYS = frozenset({'Label', 'ProgramArguments', 'RunAtLoad', 'KeepAlive', 'ProcessType', 'StandardOutPath',
-                        'StandardErrorPath', 'WorkingDirectory', 'ThrottleInterval', 'LimitLoadToSessionType'})
+                        'StandardErrorPath', 'ThrottleInterval', 'LimitLoadToSessionType'})
+# 維護（持鎖回收）的 LaunchAgent 只能手動 kickstart：不可 RunAtLoad／KeepAlive（不是排程）
+RECLAIM_PLIST_KEYS = frozenset({'Label', 'ProgramArguments', 'ProcessType', 'StandardOutPath', 'StandardErrorPath',
+                                'LimitLoadToSessionType'})
 APPROVED_MAX = 64 * 1024
 APPROVED_ACCOUNT = 'chenkuichen'  # HA 12/1 裁決：單帳號 LaunchAgent 的唯一核准帳號（寫死，不取自設定或參數）
 LAUNCHCTL = '/bin/launchctl'
@@ -559,7 +573,7 @@ def parse_launch_job(text, label, uid):
                 depth = 1
                 continue
             key, sep, value = stripped.partition(' = ')
-            if sep and key in ('path', 'type', 'state', 'program', 'pid', 'domain'):
+            if sep and key in ('path', 'type', 'state', 'program', 'pid', 'domain', 'working directory'):
                 rb.require(key not in fields, 'launch_source_unverifiable')
                 fields[key] = value
             continue
@@ -571,7 +585,8 @@ def parse_launch_job(text, label, uid):
             continue
         rb.require(line == '', 'launch_source_unverifiable')
     rb.require(depth == 0 and not in_arguments and arguments is not None
-               and set(fields) == {'path', 'type', 'state', 'program', 'pid', 'domain'}, 'launch_source_unverifiable')
+               and set(fields) - {'working directory'} == {'path', 'type', 'state', 'program', 'pid', 'domain'},
+               'launch_source_unverifiable')
     return fields, arguments
 
 
@@ -587,7 +602,26 @@ def verify_launch_source(label, program, uid):
                and fields['path'] == f'{LAUNCH_AGENTS_DIR}/{label}.plist'
                and fields['domain'].split(' ')[0] == f'gui/{uid}'
                and fields['program'] == program[0] and arguments == program
-               and fields['pid'] == str(pid), 'launch_source_mismatch')
+               and fields['pid'] == str(pid) and 'working directory' not in fields, 'launch_source_mismatch')
+
+
+def _verify_agent(agent, allowed_keys, mismatch, untrusted):
+    """核對一個核准的 LaunchAgent：root 保管的 /Library/LaunchAgents/<label>.plist、整份摘要固定、鍵集合受限、
+    Label 與 ProgramArguments 逐字。回傳 (plist 摘要, 身分)。"""
+    rb.require(isinstance(agent, dict) and set(agent) == {'label', 'plistSha256', 'programArguments'}
+               and isinstance(agent['label'], str) and LABEL_PATTERN.match(agent['label']) is not None
+               and isinstance(agent['plistSha256'], str) and SHA_PATTERN.match(agent['plistSha256']) is not None
+               and isinstance(agent['programArguments'], list)
+               and all(isinstance(item, str) for item in agent['programArguments']), mismatch)
+    data, identity = read_root_held(f"{LAUNCH_AGENTS_DIR}/{agent['label']}.plist", untrusted, agent['plistSha256'],
+                                    mismatch)
+    try:
+        plist = plistlib.loads(data)
+    except Exception:  # noqa: BLE001
+        raise rb.BoundaryError(mismatch)
+    rb.require(isinstance(plist, dict) and set(plist) <= allowed_keys and plist.get('Label') == agent['label']
+               and plist.get('ProgramArguments') == agent['programArguments'], mismatch)
+    return _sha(data), identity
 
 
 def verify_acceptance(args, program_root):
@@ -612,45 +646,42 @@ def verify_acceptance(args, program_root):
     rb.require(record['socketDir'] == socket_dir and record['endpoint'] == f'{socket_dir}/{SOCKET_NAME}'
                and record['lock'] == f'{socket_dir}/{SOCKET_NAME}.lock', 'approved_endpoint_mismatch')
     rb.require(record['programDigest'] == args.program_digest, 'approved_program_mismatch')
-    # 完整 LaunchAgent 設定：root 保管、摘要固定、鍵集合受限、執行入口與參數逐字
+    # 完整 LaunchAgent 設定：root 保管、摘要固定、鍵集合受限、執行入口（含入口前環境）與參數逐字
+    prefix = entry_prefix(program_root)
     agent = record['launchAgent']
-    rb.require(isinstance(agent, dict) and set(agent) == {'label', 'plistSha256', 'programArguments'}
-               and isinstance(agent['label'], str) and LABEL_PATTERN.match(agent['label']) is not None
-               and isinstance(agent['plistSha256'], str) and SHA_PATTERN.match(agent['plistSha256']) is not None,
-               'approved_launch_agent_mismatch')
-    plist_data, plist_identity = read_root_held(f"{LAUNCH_AGENTS_DIR}/{agent['label']}.plist",
-                                                'approved_launch_agent_untrusted', agent['plistSha256'],
-                                                'approved_launch_agent_mismatch')
-    try:
-        plist = plistlib.loads(plist_data)
-    except Exception:  # noqa: BLE001
-        raise rb.BoundaryError('approved_launch_agent_mismatch')
+    plist_digest, plist_identity = _verify_agent(agent, PLIST_KEYS, 'approved_launch_agent_mismatch',
+                                                 'approved_launch_agent_untrusted')
     program = agent['programArguments']
-    entry = [ENTRY_INTERPRETER, str(Path(program_root) / 'reader_entry.pl'), 'service']
-    rb.require(isinstance(plist, dict) and set(plist) <= PLIST_KEYS and plist.get('Label') == agent['label']
-               and isinstance(program, list) and all(isinstance(item, str) for item in program)
-               and plist.get('ProgramArguments') == program and program[:3] == entry
-               and '--reclaim' not in program and '--check-only' not in program, 'approved_launch_agent_mismatch')
-    # 核准的維護呼叫方式：只有持鎖回收，argv 必須是同一條入口鏈加 --reclaim
+    rb.require(program[:len(prefix)] == prefix and '--reclaim' not in program and '--check-only' not in program,
+               'approved_launch_agent_mismatch')
+    # 核准的維護呼叫方式：只有持鎖回收；它有自己的 root 保管、只能手動 kickstart 的 LaunchAgent，argv 必須是
+    # 同一條入口鏈（含入口前環境與 bootstrap 釘選）加 --reclaim
     maintenance = record['maintenance']
     rb.require(isinstance(maintenance, list) and len(maintenance) == 1 and isinstance(maintenance[0], dict)
-               and maintenance[0] == {'name': RECLAIM_ENTRY, 'programArguments': program + ['--reclaim']},
-               'approved_maintenance_mismatch')
+               and set(maintenance[0]) == {'name', 'label', 'plistSha256', 'programArguments'}
+               and maintenance[0]['name'] == RECLAIM_ENTRY and maintenance[0]['label'] != agent['label']
+               and maintenance[0]['programArguments'] == program + ['--reclaim'], 'approved_maintenance_mismatch')
+    reclaim_agent = {key: maintenance[0][key] for key in ('label', 'plistSha256', 'programArguments')}
+    reclaim_digest, reclaim_identity = _verify_agent(reclaim_agent, RECLAIM_PLIST_KEYS, 'approved_maintenance_mismatch',
+                                                     'approved_maintenance_untrusted')
     # 實際收到的參數：必須與核准的 LaunchAgent（或核准的維護呼叫）逐字相同
-    launched = _strip_bootstrap_pin(program[3:])
+    launched = _strip_bootstrap_pin(program[len(prefix):])
     invocation = getattr(args, 'invocation', None)
-    # 另外接受核准的持鎖回收呼叫（＋--reclaim）與只驗不啟動的檢查（＋--check-only，不 bind、不送 GO）
+    # 另外接受核准的持鎖回收呼叫（＋--reclaim）與只驗不啟動的檢查（＋--check-only，不 bind、不送 GO、不動端點）
     rb.require(invocation is not None
                and invocation in (launched, launched + ['--reclaim'], launched + ['--check-only']),
                'approved_invocation_mismatch')
-    # 實際啟動來源：會送 GO 的呼叫，必須正是 launchd 依核准的 LaunchAgent 啟動的那個工作（同一個 pid）
+    # 實際啟動來源（launchd 生效中的工作紀錄）：會送 GO 的呼叫與會動端點的回收呼叫，都必須正是 launchd 依核准
+    # 設定啟動的那個工作（同一個 pid、完整入口與釘選逐字）
     if invocation == launched:
         verify_launch_source(agent['label'], program, euid)
+    elif invocation == launched + ['--reclaim']:
+        verify_launch_source(reclaim_agent['label'], reclaim_agent['programArguments'], euid)
     rb.require(isinstance(record['acceptance'], dict) and set(record['acceptance']) == ACCEPTANCE_ITEMS
                and all(value == 'pass' for value in record['acceptance'].values())
                and all(isinstance(record[key], str) and record[key].strip() for key in ('acceptedBy', 'acceptedAt')),
                'acceptance_incomplete')
-    return (_sha(data), identity, _sha(plist_data), plist_identity, agent['label'])
+    return (_sha(data), identity, plist_digest, plist_identity, reclaim_digest, reclaim_identity, agent['label'])
 
 
 def prepare(args, probe=rb.volume_identity, timeout=60.0, program_root=HERE, state=None):
@@ -713,7 +744,7 @@ def prepare(args, probe=rb.volume_identity, timeout=60.0, program_root=HERE, sta
         self_check = sandbox_self_check(service_rules, python, locks, program_root)
         checkpoint()
         worker = subprocess.Popen([SANDBOX_EXEC, '-p', worker_rules, node, str(Path(program_root) / 'reader_worker.mjs')],
-                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd='/',
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, cwd='/',
                                   env={'PATH': '/usr/bin:/bin', 'LANG': 'C'})
         state['worker'] = worker
         try:
@@ -993,29 +1024,68 @@ def verify_endpoint_premise(state, endpoint_expected):
                and (entry.st_dev, entry.st_ino) == tuple(endpoint._bound or ()), 'endpoint_premise_endpoint')
 
 
-COMMIT_CHUNK = 512  # POSIX PIPE_BUF 的下限；select 回報可寫後，這個大小的寫入不會阻塞（macOS 要求剩餘空間 >= PIPE_BUF）
+def own_stderr():
+    """監督程序是 stderr 的唯一使用者（服務與 worker 的 stderr 都接到 /dev/null），所以可以把它設成非阻塞：
+    之後每一次寫入都不會阻塞，期限才真的執行得了。"""
+    try:
+        os.set_blocking(2, False)
+    except OSError:
+        pass
 
 
-def log(message, deadline, fd=2):
-    """單一狀態提交機制：READY、收尾紀錄、拒絕／中斷訊息都由監督程序在本行程內依序寫出（沒有獨立的寫入者）。
-    每一段寫入前都核同一個絕對期限並以 select 等可寫（最多等到期限），每段不超過 COMMIT_CHUNK，所以不會在期限後
-    才寫出，也不會卡住。只有整行在期限前寫完才回傳 True；期限內沒寫完（含寫了一部分）回傳 False，由呼叫端
-    當作未確認（非成功結束）。"""
-    data = (message + '\n').encode()
+def _chunk_limit(fd):
+    """一次寫入的上限：pipe、socket、終端機等會因對端不讀而阻塞的目標，在 select 回報可寫後只寫 PIPE_BUF 下限
+    （512 bytes；macOS pipe 要剩 PIPE_BUF 以上才回報可寫，Linux 要有一整頁），所以即使描述符是阻塞的也不會卡住；
+    一般檔案的寫入不等對端，不需限制。"""
+    try:
+        mode = os.fstat(fd).st_mode
+    except OSError:
+        return None
+    return None if stat.S_ISREG(mode) else 512
+
+
+def write_by(fd, data, deadline):
+    """在 deadline 前把 data 整段寫進 fd：每次寫入前核期限、以 select 確認可寫，再寫至多一個不會阻塞的區段；每次
+    寫完再核完成時間。全部在期限內寫完才回傳 True；否則 False（可能寫了一部分，呼叫端記為未確認）。"""
+    limit = _chunk_limit(fd)
     written = 0
     while written < len(data):
         left = deadline - time.monotonic()
         if left <= 0:
             return False
         try:
-            if not select.select([], [fd], [], left)[1]:
+            if not select.select([], [fd], [], left)[1] or time.monotonic() >= deadline:
                 return False
-            if time.monotonic() >= deadline:
-                return False
-            written += os.write(fd, data[written:written + COMMIT_CHUNK])
+            end = len(data) if limit is None else written + limit
+            written += os.write(fd, data[written:end])
+        except BlockingIOError:
+            continue
         except (OSError, ValueError):
             return False
+        if time.monotonic() > deadline:
+            return False
     return True
+
+
+def log(message, deadline, fd=2):
+    """單一狀態提交機制：READY、收尾紀錄、拒絕／中斷訊息都由監督程序在本行程內依序寫出（沒有獨立的寫入者）。
+    寫入是非阻塞的，每次寫入前後都核同一個絕對期限；只有整行在期限內寫完才回傳 True。"""
+    return write_by(fd, (message + '\n').encode(), deadline)
+
+
+def try_commit(message, fd=2):
+    """READY 的提交：只做一次非阻塞寫入，不等待。整行一次寫完回傳 True；寫不進去（EAGAIN）回傳 None，由呼叫端
+    在遮罩外等可寫、回來後重新裁決；寫了一部分（理論上不會：短於 PIPE_BUF 的 pipe 寫入是全有或全無）回傳 False。"""
+    data = (message + '\n').encode()
+    try:
+        if not select.select([], [fd], [], 0)[1]:
+            return None
+        count = os.write(fd, data)  # 一行 READY 遠短於 PIPE_BUF：可寫時一次寫完、不會阻塞，pipe 上也不會只寫一部分
+    except BlockingIOError:
+        return None
+    except (OSError, ValueError):
+        return False
+    return count == len(data)
 
 
 class StatusPipe:
@@ -1083,18 +1153,22 @@ def finish(state, child, deadline=None, stop_code=None, extra=()):
             pass
     passed = {'service': ','.join(state.get('passed', [])) or 'none',
               'worker': 'its own ends of the worker pipes'}
+    processes_confirmed = True
     for label, process in processes:
         try:
             process.wait(timeout=max(0.0, deadline - time.monotonic()))
             if time.monotonic() <= deadline:
                 report.append(f'{label} pid={process.pid} reaped; descriptors passed to it released by exit')
             else:  # 期限後才觀察到結束：不算期限內確認
+                processes_confirmed = False
                 report.append(f'{label} pid={process.pid} exit not confirmed before cleanup deadline; descriptors '
                               f'passed at spawn (holding at deadline unknown): {passed[label]}')
         except subprocess.TimeoutExpired:
+            processes_confirmed = False
             report.append(f'{label} pid={process.pid} not reaped by deadline; descriptors passed at spawn '
                           f'(current holding unknown): {passed[label]}')
         except OSError as error:
+            processes_confirmed = False
             report.append(f'{label} pid={process.pid} state unknown ({type(error).__name__}); '
                           f'descriptors passed at spawn: {passed[label]}')
     released = close_registered(state, 'all')
@@ -1111,8 +1185,9 @@ def finish(state, child, deadline=None, stop_code=None, extra=()):
     state['report'] = report
     if state.get('ready') == 'published-then-stopped':
         report.append('ready published, then the service stopped during publication')
-    incomplete = any('not reaped' in item or 'unknown' in item or 'release-failed' in item or 'not confirmed' in item
-                     for item in report)
+    # 依結構化結果判定（不從已格式化的文字搜尋）：行程都在期限內確認回收、描述符都 released
+    descriptors_confirmed = all(status == 'released' for status in released.values())
+    incomplete = not (processes_confirmed and descriptors_confirmed)
     logged = log(('MONITOR_READER_CLEANUP_INCOMPLETE ' if incomplete else 'MONITOR_READER_CLEANUP ') + '; '.join(report),
                  deadline)
     # 資源收尾與紀錄送達都確認，才算收尾成功；否則呼叫端以非成功結束（期限耗盡、紀錄沒送出時這是唯一的訊號）
@@ -1161,29 +1236,35 @@ def _service_stopped(status, child):
     return None
 
 
-def await_serving_and_publish(status, child, deadline):
-    """GO 之後的單一狀態轉移，停止、退出與 READY 發布共用同一個絕對期限 deadline：
-    1. 每一輪先核期限，再在擋下停止訊號的狀態下讀完狀態 pipe：已停止（STOP、EOF、退出、停止請求）→ 回傳
-       'stopped'（不宣告 READY）；已收到 SERVING → 進入發布；
-    2. 發布：READY 由監督程序在同一個遮罩區間內、以同一個 deadline 直接寫出（單一狀態提交機制，沒有獨立的
-       寫入者；寫入前核期限）；期限內未確認寫完 → 拋 ready_not_published（收尾結束服務、不算就緒）；
-    3. 寫完後立刻再讀一次：發布期間服務已回報停止或退出時，回傳 'published-then-stopped'，由監督迴圈收尾，
-       收尾紀錄如實寫明（READY 之後隨即停止）。
-    提交點是步驟 2 開始寫入的那一刻：之前的停止一律優先；之後的停止屬於 READY 之後的停止，不會被吞掉。"""
+def await_serving_and_publish(status, child, deadline, fd=2):
+    """GO 之後的單一狀態轉移，停止、退出與 READY 發布共用同一個絕對期限 deadline，而且裁決與寫入之間沒有等待：
+    每一輪在擋下停止訊號的狀態下：先核期限 → 讀完狀態 pipe → 已停止（STOP、EOF、退出、停止請求）就回傳
+    'stopped' → 已收到 SERVING 就立刻做一次非阻塞寫入（提交點）：一次寫完即 'published'；寫不進去就不算提交，
+    解除遮罩後等 fd 可寫（最多到期限），回來重新從頭裁決（期間的停止仍優先）；寫了一部分 → ready_not_published。
+    寫完後再核完成時間，逾期即 ready_not_published。期限到仍未提交 → service_not_serving。"""
     while True:
-        if time.monotonic() >= deadline:
-            raise rb.BoundaryError('service_not_serving')
         previous = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+        wait_for = None
         try:
+            if time.monotonic() >= deadline:
+                raise rb.BoundaryError('service_not_serving')
             if _service_stopped(status, child) is not None:
                 return 'stopped'
             if 'SERVING' in status.lines():
-                if not log('MONITOR_READER_READY', deadline):
+                outcome = try_commit('MONITOR_READER_READY', fd)
+                if outcome is None:
+                    wait_for = 'write'
+                elif outcome is False or time.monotonic() > deadline:
                     raise rb.BoundaryError('ready_not_published')
-                return 'published-then-stopped' if _service_stopped(status, child) is not None else 'published'
+                else:
+                    return 'published-then-stopped' if _service_stopped(status, child) is not None else 'published'
         finally:
             signal.pthread_sigmask(signal.SIG_SETMASK, previous)
-        select.select([status.fd], [], [], max(0.0, min(0.2, deadline - time.monotonic())))
+        left = max(0.0, min(0.2, deadline - time.monotonic()))
+        if wait_for == 'write':
+            select.select([status.fd], [fd], [], left)
+        else:
+            select.select([status.fd], [], [], left)
 
 
 def supervise(state, spawn=subprocess.Popen, ready_timeout=30.0, stop_grace=STOP_GRACE):
@@ -1209,6 +1290,7 @@ def supervise(state, spawn=subprocess.Popen, ready_timeout=30.0, stop_grace=STOP
                    str(Path(state['programRoot']) / 'reader_service.py'), json.dumps(config)]
         try:
             child = spawn(command, pass_fds=tuple(config['fds'].values()), env={'PATH': '/usr/bin:/bin', 'LANG': 'C'},
+                          stderr=subprocess.DEVNULL,
                           cwd='/', umask=0o077)
         except OSError:
             raise rb.BoundaryError('service_spawn_failed')
@@ -1270,10 +1352,13 @@ def supervise(state, spawn=subprocess.Popen, ready_timeout=30.0, stop_grace=STOP
 
 
 def reclaim(args, program_root=HERE):
-    """持鎖回收（安裝驗收列出的維護入口）：驗程式摘要與驗收紀錄 → 取得同一把 reader lock（有 reader 在跑就拒絕）
-    → 端點必須是 socket、owner／group／mode 相符、連線被拒，才在持鎖狀態下移除 → 釋放。任何不符都不動端點。"""
+    """持鎖回收（核准設定裡的維護入口，只能由它專用的 LaunchAgent 手動 kickstart）：驗程式摘要、核准設定與實際
+    啟動來源（launchd 工作、完整入口與釘選）→ 取得同一把 reader lock（有 reader 在跑就拒絕）→ 端點必須是 socket、
+    owner／group／mode 相符、連線被拒，才在持鎖狀態下移除 → 釋放。任何不符都不動端點。
+    結束碼：回收完成、描述符都確認釋放、紀錄在期限內送達才是 0；否則非 0。"""
     trusted = frozenset(args.trusted_uid)
     endpoint = None
+    code, message = 2, None
     try:
         rb.require(trusted and rb.UNKNOWN_UID not in trusted, 'trusted_uids_invalid')
         rb.require(program_digest(str(program_root), trusted) == args.program_digest, 'program_digest_mismatch')
@@ -1284,14 +1369,17 @@ def reclaim(args, program_root=HERE):
         endpoint.open_directory()
         endpoint.acquire()
         outcome = endpoint.clear_stale()
-        print(f'MONITOR_READER_RECLAIM {outcome}', file=sys.stderr)
-        return 0
+        code, message = 0, f'MONITOR_READER_RECLAIM {outcome}'
     except rb.BoundaryError as error:
-        print(f'READER_RECLAIM_REFUSED {error.code}', file=sys.stderr)
-        return 2
-    finally:
-        if endpoint is not None:
-            close_registered({'endpoint': endpoint})
+        code, message = 2, f'READER_RECLAIM_REFUSED {error.code}'
+    deadline = time.monotonic() + CLEANUP_TIMEOUT
+    released = close_registered({'endpoint': endpoint, 'deadline': deadline}) if endpoint is not None else {}
+    if any(status != 'released' for status in released.values()):
+        message += '; descriptors: ' + ','.join(f'{name}={status}' for name, status in released.items())
+        code = code or 1
+    if not log(message, deadline):
+        code = code or 1
+    return code
 
 
 def main(argv=None, spawn=subprocess.Popen):
@@ -1300,6 +1388,7 @@ def main(argv=None, spawn=subprocess.Popen):
     if sys.platform != 'darwin':
         print('READER_LAUNCH_REFUSED platform_unsupported', file=sys.stderr)
         return 2
+    own_stderr()
     if args.reclaim:
         return reclaim(args)
     state = {}

@@ -51,6 +51,7 @@ ATTEMPT = '00000000-0000-4000-a000-000000000001'
 ROOT_REL, SITE_REL = 'producer', 'site'
 LOGICAL = '/var/lib/jcv-imap'
 PERL = '/usr/bin/perl'
+CLEAN = ['/usr/bin/env', '-i', 'PATH=/usr/bin:/bin', 'LANG=C']  # 正式入口前的環境（同核准的 LaunchAgent）
 CLT_PYTHON = '/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python'
 
 
@@ -96,7 +97,7 @@ def enforced(path):
 
 
 def make_approved(base, socket_dir, program_root, program_digest, invocation, change=None, items=None,
-                  plist_change=None, bootstrap_sha='0' * 64):
+                  plist_change=None, bootstrap_sha='0' * 64, reclaim_plist_change=None):
     """隔離的合成核准設定（只給測試用）：在暫存目錄裡模擬「root 保管的設定目錄」與「LaunchAgents 目錄」。
     測試以 use_approved() 把程式裡寫死的位置與保管者暫時指到這裡（不經參數）；正式設定由 HA 驗收後產生。
     invocation 是 launcher 實際收到的參數；LaunchAgent 的 ProgramArguments 是完整的入口鏈。回傳設定位置。"""
@@ -105,21 +106,27 @@ def make_approved(base, socket_dir, program_root, program_digest, invocation, ch
     for directory in (base, config_dir, agents_dir):
         directory.mkdir(parents=True, exist_ok=True)
         os.chmod(directory, 0o755)
-    label = 'test.ops53.reader'
-    program = [rl.ENTRY_INTERPRETER, str(Path(program_root) / 'reader_entry.pl'), 'service', *invocation,
-               '--bootstrap-sha256', bootstrap_sha]
+    label, reclaim_label = 'test.ops53.reader', 'test.ops53.reader-reclaim'
+    program = [*rl.entry_prefix(program_root), *invocation, '--bootstrap-sha256', bootstrap_sha]
     agent = {'Label': label, 'ProgramArguments': program, 'RunAtLoad': True}
     agent.update(plist_change or {})
     plist_bytes = plistlib.dumps(agent)
     (agents_dir / f'{label}.plist').write_bytes(plist_bytes)
     os.chmod(agents_dir / f'{label}.plist', 0o644)
+    reclaim_agent = {'Label': reclaim_label, 'ProgramArguments': program + ['--reclaim']}
+    reclaim_agent.update(reclaim_plist_change or {})
+    reclaim_bytes = plistlib.dumps(reclaim_agent)
+    (agents_dir / f'{reclaim_label}.plist').write_bytes(reclaim_bytes)
+    os.chmod(agents_dir / f'{reclaim_label}.plist', 0o644)
     socket_dir = str(socket_dir)
     record = {'schema': rl.APPROVED_SCHEMA, 'account': {'uid': ME, 'name': pwd.getpwuid(ME).pw_name},
               'launchAgent': {'label': label, 'plistSha256': hashlib.sha256(plist_bytes).hexdigest(),
                               'programArguments': program},
               'socketDir': socket_dir, 'endpoint': f'{socket_dir}/reader.sock', 'lock': f'{socket_dir}/reader.sock.lock',
               'programDigest': program_digest,
-              'maintenance': [{'name': rl.RECLAIM_ENTRY, 'programArguments': program + ['--reclaim']}],
+              'maintenance': [{'name': rl.RECLAIM_ENTRY, 'label': reclaim_label,
+                               'plistSha256': hashlib.sha256(reclaim_bytes).hexdigest(),
+                               'programArguments': program + ['--reclaim']}],
               'acceptance': items or {name: 'pass' for name in rl.ACCEPTANCE_ITEMS},
               'acceptedBy': 'synthetic-fixture', 'acceptedAt': '2026-12-01T00:00:00+0800'}
     record.update(change or {})
@@ -127,7 +134,8 @@ def make_approved(base, socket_dir, program_root, program_digest, invocation, ch
     config.write_bytes(json.dumps(record, sort_keys=True).encode())
     os.chmod(config, 0o644)
     return {'config': str(config), 'agents': str(agents_dir), 'owners': sorted({0, ME}), 'label': label,
-            'program': program, 'account': pwd.getpwuid(ME).pw_name}
+            'program': program, 'account': pwd.getpwuid(ME).pw_name,
+            'programs': {label: program, reclaim_label: program + ['--reclaim']}}
 
 
 def launch_job_text(label, uid, program, pid, path=None, kind='LaunchAgent', state='running', extra=''):
@@ -140,6 +148,7 @@ def launch_job_text(label, uid, program, pid, path=None, kind='LaunchAgent', sta
 
 
 ORIGINAL_QUERY, ORIGINAL_IDENTITY = rl.query_launch_job, rl.process_identity
+ORIGINAL_COMMIT = rl.try_commit
 SEAMS = ('APPROVED_CONFIG', 'LAUNCH_AGENTS_DIR', 'APPROVED_OWNERS', 'APPROVED_ACCOUNT', 'query_launch_job',
          'process_identity')
 
@@ -152,7 +161,7 @@ def use_approved(test, location):
     rl.APPROVED_OWNERS = frozenset(location['owners'])
     rl.APPROVED_ACCOUNT = location['account']
     rl.process_identity = lambda: (os.getpid(), 1)
-    rl.query_launch_job = lambda label, uid: launch_job_text(label, uid, location['program'], os.getpid())
+    rl.query_launch_job = lambda label, uid: launch_job_text(label, uid, location['programs'][label], os.getpid())
     test.addCleanup(lambda: [setattr(rl, name, value) for name, value in saved.items()])
 
 
@@ -444,9 +453,19 @@ class Entry(Codes, unittest.TestCase):
                                  str(ME), '--path', str(HERE / 'upstream')], capture_output=True, timeout=60)
         self.assertEqual(result.stderr.decode().strip(), 'READER_LAUNCH_REFUSED ownership_not_enforced')
 
+    def test_service_mode_requires_exactly_the_cleared_environment(self):
+        base = [PERL, str(HERE / 'reader_entry.pl'), 'service', '--trusted-uid', '0']
+        for env in [{'PATH': '/usr/bin:/bin', 'LANG': 'C', 'PERL5OPT': ''}, {'PATH': '/usr/bin:/bin'},
+                    {'PATH': '/usr/local/bin:/usr/bin:/bin', 'LANG': 'C'}, {'PATH': '/usr/bin:/bin', 'LANG': 'C', 'HOME': '/'}]:
+            result = subprocess.run(base, capture_output=True, timeout=60, env=env)
+            self.assertEqual((result.returncode, result.stderr.decode().strip()),
+                             (2, 'READER_LAUNCH_REFUSED environment_not_clean'), env)
+        result = subprocess.run([*CLEAN, *base], capture_output=True, timeout=60)
+        self.assertNotEqual(result.stderr.decode().strip(), 'READER_LAUNCH_REFUSED environment_not_clean')
+
     def test_service_mode_refuses_before_running_python_when_pins_do_not_match(self):
         python = os.path.realpath(sys.executable)
-        result = subprocess.run([PERL, str(HERE / 'reader_entry.pl'), 'service', '--trusted-uid', '0', '--trusted-uid',
+        result = subprocess.run([*CLEAN, PERL, str(HERE / 'reader_entry.pl'), 'service', '--trusted-uid', '0', '--trusted-uid',
                                  str(ME), '--python', python, '--python-prefix', '/nonexistent', '--python-sha256', '0',
                                  '--python-prefix-digest', '0', '--bootstrap-sha256', '0'], capture_output=True, timeout=60)
         self.assertEqual(result.returncode, 2)
@@ -625,6 +644,27 @@ class EntryDependencies(Codes, unittest.TestCase):
                                 capture_output=True, timeout=60)
         self.assertEqual(result.stderr.decode().strip(), 'READER_LAUNCH_REFUSED runtime_dependency_unreadable')
 
+    def test_known_but_unsupported_mach_o_formats_are_refused_not_skipped(self):
+        import struct
+        thin = macho(['/usr/lib/libSystem.B.dylib'])
+        swapped = bytearray(thin)                       # MH_CIGAM_64：反位元組序的 64-bit Mach-O
+        swapped[0:4] = struct.pack('>I', 0xcffaedfe)[::-1][::-1] if False else bytes.fromhex('feedfacf')
+        fat_cigam = bytearray(macho(['/usr/lib/libSystem.B.dylib'], fat=True))  # FAT_CIGAM
+        fat_cigam[0:4] = bytes.fromhex('bebafeca')
+        cigam32 = bytearray(thin)                      # MH_CIGAM
+        cigam32[0:4] = bytes.fromhex('feedface')
+        for data in [swapped, fat_cigam, cigam32]:
+            self.python.write_bytes(bytes(data))
+            result = subprocess.run([PERL, str(HERE / 'reader_entry.pl'), 'digest', '--trusted-uid', '0', '--trusted-uid',
+                                     str(ME), '--path', str(self.prefix), '--python', str(self.python)],
+                                    capture_output=True, timeout=60)
+            self.assertEqual(result.stderr.decode().strip(), 'READER_LAUNCH_REFUSED runtime_architecture', bytes(data[:4]))
+        # 不是可執行檔的樹內檔案若是這些格式，也不會被當成一般檔跳過（相依查核一樣拒絕）
+        (self.prefix / 'lib/odd.dylib').write_bytes(bytes(swapped))
+        self.python.write_bytes(macho(['/usr/lib/libSystem.B.dylib']))
+        code, output = self.check(['/usr/lib/libSystem.B.dylib'])
+        self.assertEqual((code, output), (2, 'READER_LAUNCH_REFUSED runtime_architecture'))
+
     def test_truncated_or_unknown_mach_o_is_refused(self):
         self.python.write_bytes(macho(['/usr/lib/libSystem.B.dylib'])[:40])
         result = subprocess.run([PERL, str(HERE / 'reader_entry.pl'), 'digest', '--trusted-uid', '0', '--trusted-uid',
@@ -670,7 +710,7 @@ class ApprovedRuntime(Codes, unittest.TestCase):
 
     def refusal(self, digest=None):
         digest = digest or boot.runtime_digest(str(self.prefix), TRUSTED)
-        result = subprocess.run([PERL, str(self.program / 'reader_entry.pl'), 'service', '--trusted-uid', '0', '--trusted-uid',
+        result = subprocess.run([*CLEAN, PERL, str(self.program / 'reader_entry.pl'), 'service', '--trusted-uid', '0', '--trusted-uid',
                                  str(ME), '--python', str(self.python), '--python-prefix', str(self.prefix),
                                  '--python-sha256', sha_file(self.python), '--python-prefix-digest', digest,
                                  '--bootstrap-sha256', '0' * 64], capture_output=True, timeout=120)
@@ -908,6 +948,18 @@ class SupervisorCleanup(Codes, unittest.TestCase):
         self.assertFalse(rl.log('blocked line', time.monotonic() + 0.3, fd=w))
         self.assertLess(time.monotonic() - started, 0.8)
         self.assertEqual(forks, [])
+
+    def test_cleanup_outcome_is_structured_not_read_from_the_record_text(self):
+        endpoint = rb.SocketEndpoint(str(self.base / 'r-unknown'), os.getegid(), [ME])
+        endpoint.open_directory()
+        endpoint.acquire()
+        rl.bind_endpoint(endpoint)
+        self.addCleanup(setattr, rl, 'log', rl.log)
+        rl.log = lambda message, deadline=None: True
+        state = {'worker': None, 'endpoint': endpoint, 'mountFd': None}
+        report = rl.finish(state, None, deadline=time.monotonic() + 5.0)
+        self.assertTrue(any('r-unknown' in item for item in report))
+        self.assertTrue(state['cleanupConfirmed'])  # 端點路徑含這些字，但資源都已釋放、紀錄送達
 
     def test_unconfirmed_cleanup_or_record_is_never_a_successful_exit(self):
         self.capture_log()
@@ -1264,9 +1316,22 @@ class ApprovedConfig(Codes, unittest.TestCase):
             rl.query_launch_job = lambda l, u, t=text: t
             rl.process_identity = lambda: (pid, 1)
             self.assertEqual(self.refused(), 'launch_source_unverifiable', text[:40])
-        # 回收與檢查呼叫不送 GO：只核設定與完整呼叫，不要求 launchd 出處
+        # 只驗不啟動的檢查不送 GO、不動端點：不查 launchd
         rl.query_launch_job = lambda l, u: (_ for _ in ()).throw(AssertionError('not queried'))
+        self.check(invocation=self.invocation + ['--check-only'])
+        # 回收會動端點：一樣要 launchd 出處（它自己的 LaunchAgent、完整入口與釘選）
+        rl.query_launch_job = lambda l, u: launch_job_text(l, u, location['programs'][l], pid)
+        rl.process_identity = lambda: (pid, 4242)
+        self.assertEqual(self.refused(invocation=self.invocation + ['--reclaim']), 'launch_source_mismatch')
+        rl.process_identity = lambda: (pid, 1)
+        rl.query_launch_job = lambda l, u: launch_job_text(l, u, location['programs'][label], pid)  # 服務的參數冒充
+        self.assertEqual(self.refused(invocation=self.invocation + ['--reclaim']), 'launch_source_mismatch')
+        rl.query_launch_job = lambda l, u: launch_job_text(l, u, location['programs'][l], pid)
         self.check(invocation=self.invocation + ['--reclaim'])
+        # launchd 生效設定帶了工作目錄：不是核准設定
+        rl.query_launch_job = lambda l, u: launch_job_text(l, u, location['programs'][l], pid,
+                                                           extra='\tworking directory = /tmp\n')
+        self.assertEqual(self.refused(), 'launch_source_mismatch')
 
     def test_the_real_launchd_query_refuses_when_no_approved_job_exists(self):
         # 正式路徑：本測試行程不是 launchd 啟動的工作，也不存在這個 label（唯讀查詢）；一律拒絕
@@ -1328,14 +1393,28 @@ class ApprovedConfig(Codes, unittest.TestCase):
         self.assertEqual(caught.exception.code, 'approved_invocation_mismatch')
 
     def test_only_the_approved_locked_reclaim_call_is_a_maintenance_entry(self):
-        program = [rl.ENTRY_INTERPRETER, str(HERE / 'reader_entry.pl'), 'service', *self.invocation,
-                   '--bootstrap-sha256', '0' * 64]
-        for maintenance in [[], [{'name': rl.RECLAIM_ENTRY, 'programArguments': program}],
-                            [{'name': rl.RECLAIM_ENTRY, 'programArguments': ['/bin/rm', '-f', 'x']}],
-                            [{'name': rl.RECLAIM_ENTRY, 'programArguments': program + ['--reclaim']},
-                             {'name': 'extra', 'programArguments': ['/bin/sh']}]]:
+        location = self.build()
+        good = json.loads(Path(location['config']).read_text())['maintenance'][0]
+        program = location['program']
+        for maintenance in [[], [{**good, 'programArguments': program}],
+                            [{**good, 'programArguments': ['/bin/rm', '-f', 'x']}],
+                            [{**good, 'label': 'test.ops53.reader'}],
+                            [{k: v for k, v in good.items() if k != 'plistSha256'}],
+                            [good, {**good, 'name': 'extra'}]]:
             self.build(change={'maintenance': maintenance})
             self.assertEqual(self.refused(), 'approved_maintenance_mismatch', maintenance)
+        for change in [{'RunAtLoad': True}, {'KeepAlive': True}, {'EnvironmentVariables': {'A': 'b'}}]:
+            self.build(reclaim_plist_change=change)  # 回收入口只能手動 kickstart，不能是排程
+            self.assertEqual(self.refused(), 'approved_maintenance_mismatch', change)
+
+    def test_the_entry_must_start_from_a_cleared_environment(self):
+        location = self.build()
+        record = json.loads(Path(location['config']).read_text())
+        for program in [location['program'][4:], ['/usr/bin/env', *location['program'][2:]],
+                        ['/usr/bin/env', '-i', 'PATH=/usr/bin:/bin', 'LANG=C', 'PERL5OPT=-Mx', *location['program'][4:]]]:
+            record['launchAgent']['programArguments'] = program
+            Path(location['config']).write_text(json.dumps(record))
+            self.assertIn(self.refused(), {'approved_launch_agent_mismatch', 'approved_maintenance_mismatch'}, program[:6])
 
 
 class Reclaim(Codes, unittest.TestCase):
@@ -1369,6 +1448,19 @@ class Reclaim(Codes, unittest.TestCase):
         rl.close_registered({'endpoint': self.endpoint})  # 釋放 listener 與 lock，端點名稱留下（模擬異常結束）
         self.endpoint = rl.ReaderEndpoint(str(self.socket_dir), os.getegid(), [ME])
         self.endpoint.open_directory()
+
+    def test_reclaim_exit_reflects_descriptor_release_and_record_delivery(self):
+        self.stale()
+        original_log, original_close = rl.log, rl._close_once
+        self.addCleanup(setattr, rl, 'log', original_log)
+        self.addCleanup(setattr, rl, '_close_once', original_close)
+        rl.log = lambda message, deadline=None: False  # 紀錄沒送達
+        self.assertEqual(rl.reclaim(self.args, self.program), 1)
+        self.stale()
+        rl.log = lambda message, deadline=None: True
+        rl._close_once = lambda name, close: (close(), 'release-failed:OSError; state unknown')[1] if name == 'lock' \
+            else original_close(name, close)
+        self.assertEqual(rl.reclaim(self.args, self.program), 1)
 
     def test_a_stale_endpoint_is_removed_while_holding_the_lock(self):
         self.stale()
@@ -1443,9 +1535,11 @@ class SupervisorHandover(Codes, unittest.TestCase):
                       'serviceRules': '', 'python': sys.executable, 'programRoot': str(HERE),
                       **acceptance_state(self, self.base, self.base / 'r')}
         self.logged = []
-        original_log = rl.log
+        original_log, original_commit = rl.log, rl.try_commit
         rl.log = lambda message, deadline=None: self.logged.append(message) or True
+        rl.try_commit = lambda message, fd=2: self.logged.append(message) or True
         self.addCleanup(setattr, rl, 'log', original_log)
+        self.addCleanup(setattr, rl, 'try_commit', original_commit)
         previous = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT))
         self.addCleanup(lambda: (signal.signal(signal.SIGTERM, previous[0]), signal.signal(signal.SIGINT, previous[1])))
         rl.install_signal_handlers()
@@ -1552,13 +1646,55 @@ class SupervisorHandover(Codes, unittest.TestCase):
         class Alive:
             def poll(self):
                 return None
-        rl.log = lambda message, deadline=None: False  # 期限內沒確認寫完
+        original = rl.try_commit
+        rl.try_commit = lambda message, fd=2: False  # 只寫了一部分
+        self.addCleanup(setattr, rl, 'try_commit', original)
         with self.assertRaises(rb.BoundaryError) as caught:
             rl.await_serving_and_publish(status, Alive(), time.monotonic() + 1)
         self.assertEqual(caught.exception.code, 'ready_not_published')
         with self.assertRaises(rb.BoundaryError) as caught:  # 期限已過：先核期限，不發布
             rl.await_serving_and_publish(status, Alive(), time.monotonic() - 0.01)
         self.assertEqual(caught.exception.code, 'service_not_serving')
+
+    def test_a_stop_while_waiting_to_write_ready_wins(self):
+        # READY 寫不進去（對端不讀）時不算提交；等待期間服務回報停止 → 重新裁決為停止，READY 從未寫出
+        rl.try_commit = ORIGINAL_COMMIT
+        status_r, status_w = os.pipe()
+        log_r, log_w = os.pipe()
+        for fd in (status_r, status_w, log_r, log_w):
+            self.addCleanup(os.close, fd)
+        os.set_blocking(log_w, False)
+        try:
+            while True:
+                os.write(log_w, b'x' * 4096)
+        except BlockingIOError:
+            pass
+        os.write(status_w, b'SERVING\n')
+        status = rl.StatusPipe(status_r)
+
+        class Alive:
+            def poll(self):
+                return None
+
+        def later():
+            time.sleep(0.3)
+            os.write(status_w, b'STOP terminated\n')
+            time.sleep(0.2)
+            os.set_blocking(log_r, False)
+            try:
+                while os.read(log_r, 65536):
+                    pass
+            except BlockingIOError:
+                pass
+        threading.Thread(target=later, daemon=True).start()
+        self.assertEqual(rl.await_serving_and_publish(status, Alive(), time.monotonic() + 3, fd=log_w), 'stopped')
+        time.sleep(0.3)
+        os.set_blocking(log_r, False)
+        try:
+            rest = os.read(log_r, 65536)
+        except BlockingIOError:
+            rest = b''
+        self.assertNotIn(b'MONITOR_READER_READY', rest)
 
     def test_a_stop_reported_during_publication_is_recorded(self):
         r, w = os.pipe()
@@ -1571,11 +1707,13 @@ class SupervisorHandover(Codes, unittest.TestCase):
             def poll(self):
                 return None
 
-        def publish(message, deadline=None):
+        def publish(message, fd=2):
             self.logged.append(message)
-            os.write(w, b'STOP terminated\n')  # 發布期間服務回報停止
+            os.write(w, b'STOP terminated\n')  # 提交（寫入）之後服務才回報停止
             return True
-        rl.log = publish
+        original = rl.try_commit
+        rl.try_commit = publish
+        self.addCleanup(setattr, rl, 'try_commit', original)
         self.assertEqual(rl.await_serving_and_publish(status, Alive(), time.monotonic() + 1), 'published-then-stopped')
 
     def test_child_exit_or_stop_request_before_serving_never_publishes(self):
@@ -1960,12 +2098,13 @@ rl.APPROVED_OWNERS = frozenset(settings['owners'])
 rl.APPROVED_ACCOUNT = settings['account']
 # 合成的 launchd 紀錄：本行程就是核准 LaunchAgent 的工作（真卷測試不碰 launchd）
 import os
-args = ''.join('\t\t%s\n' % item for item in settings['program'])
-text = ('gui/%d/%s = {\n\tpath = %s/%s.plist\n\ttype = LaunchAgent\n\tstate = running\n\tprogram = %s\n'
-        '\targuments = {\n%s\t}\n\tdomain = gui/%d [1]\n\tpid = %d\n}\n'
-        % (os.geteuid(), settings['label'], settings['agents'], settings['label'], settings['program'][0], args,
-           os.geteuid(), os.getpid()))
-rl.query_launch_job = lambda label, uid: text
+def job(label):
+    program = settings['programs'][label]
+    args = ''.join('\t\t%s\n' % item for item in program)
+    return ('gui/%d/%s = {\n\tpath = %s/%s.plist\n\ttype = LaunchAgent\n\tstate = running\n\tprogram = %s\n'
+            '\targuments = {\n%s\t}\n\tdomain = gui/%d [1]\n\tpid = %d\n}\n'
+            % (os.geteuid(), label, settings['agents'], label, program[0], args, os.geteuid(), os.getpid()))
+rl.query_launch_job = lambda label, uid: job(label)
 rl.process_identity = lambda: (os.getpid(), 1)
 sys.exit(rl.main(sys.argv[2:]))
 """
@@ -2057,7 +2196,7 @@ class DiskImageReader(Codes, unittest.TestCase):
         if chain:
             # 正式入口鏈：/usr/bin/perl reader_entry.pl（直譯器啟動前）→ reader_bootstrap.py → reader_launch.py；
             # 核准設定讀的是寫死的正式位置（root 保管），合成設定不在那裡。
-            return [PERL, str(self.program / 'reader_entry.pl'), 'service', *arguments_,
+            return [*CLEAN, PERL, str(self.program / 'reader_entry.pl'), 'service', *arguments_,
                     '--bootstrap-sha256', bootstrap_sha or sha_file(self.program / 'reader_bootstrap.py')]
         # 其餘真卷測試：以同一個核准 runtime 直接執行 launcher，只把核准設定的位置與保管者指向合成 fixture。
         return [self.python, '-I', '-B', '-S', '-c', LAUNCH_WRAPPER,

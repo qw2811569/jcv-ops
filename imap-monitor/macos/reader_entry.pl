@@ -38,6 +38,16 @@ use IO::Select;
 use IPC::Open3 qw(open3);
 use Symbol qw(gensym);
 
+# service 模式（正式入口）：核准的 LaunchAgent 以 `/usr/bin/env -i PATH=/usr/bin:/bin LANG=C` 啟動本入口，
+# 所以 launchd 帶來的環境（含 launchctl setenv、PERL5*、DYLD_*）在 perl 啟動前就被清掉。這裡先核對環境恰好是
+# 這兩個值，否則拒絕：入口前生效的環境由核准參數決定、在這裡被證明，而不是取樣。
+if (@ARGV && $ARGV[0] eq 'service') {
+    my @keys = sort keys %ENV;
+    unless (@keys == 2 && $keys[0] eq 'LANG' && $keys[1] eq 'PATH' && $ENV{LANG} eq 'C' && $ENV{PATH} eq '/usr/bin:/bin') {
+        print STDERR "READER_LAUNCH_REFUSED environment_not_clean\n";
+        exit 2;
+    }
+}
 %ENV = (PATH => '/usr/bin:/bin', LANG => 'C');  # 入口自己呼叫的系統工具也不受呼叫端環境影響
 my $HERE = dirname(realpath(__FILE__));
 
@@ -311,9 +321,11 @@ sub is_macho {
     }
     close $fh;
     return 0 if $want < 4;   # 不到 4 bytes：確定不是 Mach-O
+    # SDK（mach-o/loader.h、mach-o/fat.h）定義的所有 magic 都算 Mach-O（含反位元組序的 MH_CIGAM／MH_CIGAM_64、
+    # FAT_CIGAM／FAT_CIGAM_64）；macho_slices 只解析核准配置會出現的格式，其餘已知格式在那裡拒絕，不會被跳過。
     my $be = unpack('N', $magic);
-    my $le = unpack('V', $magic);
-    return ($be == 0xcafebabe || $be == 0xcafebabf || $le == 0xfeedface || $le == 0xfeedfacf) ? 1 : 0;
+    return (grep { $be == $_ } 0xcafebabe, 0xcafebabf, 0xbebafeca, 0xbfbafeca,
+                               0xfeedface, 0xfeedfacf, 0xcefaedfe, 0xcffaedfe) ? 1 : 0;
 }
 
 # 回傳每個 slice 的 { cpu, filetype, deps => [...], rpaths => [...], dylinkers => [...], environment => N }。
@@ -323,6 +335,8 @@ sub macho_slices {
     my $head = read_bytes($fh, 0, 8) // refuse('runtime_dependency_unreadable');
     my @offsets;
     my $be = unpack('N', substr($head, 0, 4));
+    # 已知但不支援的格式（反位元組序的 fat 標頭）：無法照核准格式解析，拒絕
+    refuse('runtime_architecture') if $be == 0xbebafeca || $be == 0xbfbafeca;
     if ($be == 0xcafebabe || $be == 0xcafebabf) {
         my $count = unpack('N', substr($head, 4, 4));
         refuse('runtime_dependency_unreadable') if $count < 1 || $count > 16;
@@ -346,6 +360,8 @@ sub macho_slices {
         refuse('runtime_dependency_unreadable') if $length < 32;
         my $header = read_bytes($fh, $base, 32) // refuse('runtime_dependency_unreadable');
         my $magic = unpack('V', substr($header, 0, 4));
+        # 反位元組序（big-endian）的 Mach-O：已知但不支援，拒絕（Apple Silicon 的映像都是 little-endian）
+        refuse('runtime_architecture') if $magic == 0xcefaedfe || $magic == 0xcffaedfe;
         refuse('runtime_dependency_unreadable') unless $magic == 0xfeedface || $magic == 0xfeedfacf;
         my ($cpu, $subtype) = unpack('V V', substr($header, 4, 8));
         # fat 表記載的架構必須與 slice 本身的 header 一致。
