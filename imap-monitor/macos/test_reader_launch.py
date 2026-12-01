@@ -530,8 +530,8 @@ class ApprovedRuntime(Codes, unittest.TestCase):
         for name in ['reader_entry.pl', 'reader_bootstrap.py']:
             shutil.copy2(HERE / name, self.program / name)
 
-    def refusal(self):
-        digest = boot.runtime_digest(str(self.prefix), TRUSTED)
+    def refusal(self, digest=None):
+        digest = digest or boot.runtime_digest(str(self.prefix), TRUSTED)
         result = subprocess.run([PERL, str(self.program / 'reader_entry.pl'), 'service', '--trusted-uid', '0', '--trusted-uid',
                                  str(ME), '--python', str(self.python), '--python-prefix', str(self.prefix),
                                  '--python-sha256', sha_file(self.python), '--python-prefix-digest', digest,
@@ -559,6 +559,15 @@ class ApprovedRuntime(Codes, unittest.TestCase):
             change()
             self.assertEqual(self.refusal(), (2, 'READER_LAUNCH_REFUSED runtime_not_approved'))
             undo()
+
+    def test_writable_startup_search_directories_are_refused(self):
+        # 啟動設定的查詢目錄必須只能由信任身分寫入（不適用 sticky 例外）。
+        digest = boot.runtime_digest(str(self.prefix), TRUSTED)
+        for directory in [self.prefix, self.prefix.parent, self.python.parent, self.python.parent.parent]:
+            os.chmod(directory, 0o1777 if directory == self.prefix.parent else 0o775)
+            self.assertIn(self.refusal(digest), {(2, 'READER_LAUNCH_REFUSED runtime_search_path_writable'),
+                                           (2, 'READER_LAUNCH_REFUSED runtime_untrusted')}, directory)
+            os.chmod(directory, 0o755)
 
     def test_other_runtime_layouts_are_refused(self):
         renamed = self.base / 'Versions' / '3.9-custom'
@@ -607,7 +616,7 @@ class SupervisorCleanup(Codes, unittest.TestCase):
         started = time.monotonic()
         report = rl.finish(state, Stuck(), deadline=time.monotonic() + 1.0)
         self.assertLess(time.monotonic() - started, 1.6)  # 含日誌，整個收尾都在同一期限內
-        self.assertIn('service pid=424242 not reaped by deadline; still holds what was passed at spawn: '
+        self.assertIn('service pid=424242 not reaped by deadline; descriptors passed at spawn (current holding unknown): '
                       'listener,lock,mount,socketDir,status,workerIn,workerOut', report)
         self.assertTrue(logged and logged[0].startswith('MONITOR_READER_CLEANUP_INCOMPLETE'))
         self.assertTrue(any(item.startswith('supervisor descriptors: listener=released,lock=released,socket-dir=released')
@@ -624,8 +633,8 @@ class SupervisorCleanup(Codes, unittest.TestCase):
         self.assertIsNotNone(self.worker.poll())
         self.assertEqual(report[:2], [f'service pid={child.pid} reaped; descriptors passed to it released by exit',
                                       f'worker pid={self.worker.pid} reaped; descriptors passed to it released by exit'])
-        self.assertIn(f'endpoint kept at {self.base}/r/reader.sock (observed inode {observed}); removal is not provable, '
-                      'reclaim manually per install card', report)
+        self.assertIn(f'endpoint kept at {self.base}/r/reader.sock (sampled inode {observed}; identity not confirmed); '
+                      'not removed by this program, reclaim manually per install card', report)
         self.assertTrue((self.base / 'r/reader.sock').exists())  # 端點不由程式刪除
 
     def test_a_failed_descriptor_release_is_reported_and_the_others_are_still_released(self):
@@ -635,10 +644,44 @@ class SupervisorCleanup(Codes, unittest.TestCase):
         self.addCleanup(lambda: os.close(real_lock))
         state = {'worker': self.worker, 'endpoint': self.endpoint, 'mountFd': None}
         report = rl.finish(state, None, deadline=time.monotonic() + 5.0)
-        self.assertIn('supervisor descriptors: listener=released,lock=release-failed:OSError,socket-dir=released', report)
+        self.assertIn('supervisor descriptors: listener=released,lock=release-failed:OSError; state unknown,socket-dir=released', report)
         with self.assertRaises(OSError):
             os.fstat(directory_fd)  # 查核出錯也照樣關閉其他描述符
         self.assertTrue(logged[0].startswith('MONITOR_READER_CLEANUP_INCOMPLETE'))
+
+    def test_blocked_stderr_cannot_extend_the_shared_deadline(self):
+        # 真的讓日誌阻塞：stderr 接到一個已滿、沒人讀的 pipe。收尾（含日誌）仍在期限內結束。
+        script = (
+            'import os, sys, time, subprocess; sys.path.insert(0, %r); import reader_launch as rl\n'
+            'r, w = os.pipe(); os.set_blocking(w, False)\n'
+            'try:\n'
+            '    while True: os.write(w, b"x" * 4096)\n'
+            'except BlockingIOError: pass\n'
+            'os.set_blocking(w, True); os.dup2(w, 2)\n'
+            'worker = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])\n'
+            'start = time.monotonic()\n'
+            'report = rl.finish({"worker": worker, "endpoint": None, "mountFd": None}, None, deadline=time.monotonic() + 1.0)\n'
+            'rl.log("another line", time.monotonic() + 0.3)\n'
+            'print(round(time.monotonic() - start, 3), len(report))\n'
+        ) % str(HERE)
+        result = subprocess.run([sys.executable, '-B', '-c', script], capture_output=True, timeout=60)
+        elapsed, items = result.stdout.decode().split()
+        self.assertLess(float(elapsed), 1.6, result.stderr)
+        self.assertEqual(items, '1')
+
+    def test_handover_is_recorded_before_parent_copies_are_closed(self):
+        self.capture_log()
+        status_r, status_w = os.pipe()
+        state = {'worker': self.worker, 'endpoint': self.endpoint, 'mountFd': None,
+                 'extraFds': {'status-read': status_r, 'status-write': status_w}}
+        state['handedOver'] = True
+        state['passed'] = ['listener', 'lock']
+        os.close(status_w)  # 模擬「已關」的號碼：再關會失敗，必須記成狀態未知，且不影響其他描述符
+        report = rl.finish(state, None, deadline=time.monotonic() + 5.0)
+        line = next(item for item in report if item.startswith('supervisor descriptors:'))
+        self.assertIn('status-write=release-failed:OSError; state unknown', line)
+        self.assertIn('status-read=released', line)
+        self.assertIn('lock=released', line)
 
     def test_a_replaced_endpoint_is_left_untouched(self):
         self.capture_log()
@@ -664,8 +707,8 @@ class SupervisorCleanup(Codes, unittest.TestCase):
         self.capture_log()
         state = {'worker': None, 'endpoint': endpoint, 'mountFd': None}
         report = rl.finish(state, None, deadline=time.monotonic() + 5.0)
-        self.assertIn(f'endpoint kept at {self.base}/r2/reader.sock (observed inode None); removal is not provable, '
-                      'reclaim manually per install card', report)
+        self.assertIn(f'endpoint kept at {self.base}/r2/reader.sock (sampled inode None; identity not confirmed); '
+                      'not removed by this program, reclaim manually per install card', report)
         self.assertTrue((self.base / 'r2/reader.sock').exists())
 
     def test_stop_request_before_bind_is_honoured_only_after_bind_completes(self):
@@ -682,6 +725,60 @@ class SupervisorCleanup(Codes, unittest.TestCase):
         report = rl.finish(state, None)
         self.assertTrue(any(item.startswith('endpoint kept at') for item in report))
         self.assertIsNone(self.endpoint._lock_fd)
+
+
+@unittest.skipUnless(sys.platform == 'darwin', 'macOS LOCAL_PEERPID')
+class EndpointConfirmation(Codes, unittest.TestCase):
+    """就緒前證明路徑上的端點就是本次服務 listen 的那個（LOCAL_PEERPID 等於服務 pid，取樣區間內同一 inode）。"""
+
+    def setUp(self):
+        self.base = Path(os.path.realpath(tempfile.mkdtemp(prefix='o53e-')))
+        self.addCleanup(shutil.rmtree, self.base, True)
+        os.chmod(self.base, 0o755)
+        self.endpoint = rb.SocketEndpoint(str(self.base / 'r'), os.getegid(), [ME])
+        self.endpoint.open_directory()
+        self.endpoint.acquire()
+        rl.bind_endpoint(self.endpoint)
+        self.addCleanup(lambda: self.endpoint.listener and self.endpoint.listener.close())
+
+    def listen_in_child(self, fd):
+        # 由子行程 listen（與正式流程相同：supervisor bind、服務 listen）
+        code = ('import os, socket, sys, time; s = socket.socket(fileno=int(sys.argv[1])); s.listen(4); '
+                'print("L", flush=True); c, _ = s.accept(); c.close(); time.sleep(5)')
+        child = subprocess.Popen([sys.executable, '-c', code, str(fd)], pass_fds=(fd,), stdout=subprocess.PIPE)
+        self.addCleanup(lambda: (child.kill(), child.wait()))
+        self.assertEqual(child.stdout.readline().strip(), b'L')
+        return child
+
+    def test_the_listening_service_is_confirmed(self):
+        child = self.listen_in_child(self.endpoint.listener.fileno())
+        self.assertTrue(rl.confirm_endpoint(self.endpoint, child))
+
+    def test_a_different_listener_at_the_same_name_is_not_confirmed(self):
+        child = self.listen_in_child(self.endpoint.listener.fileno())
+        os.unlink(self.base / 'r/reader.sock')
+        impostor = socket.socket(socket.AF_UNIX)
+        old = os.umask(0o117)
+        try:
+            impostor.bind(str(self.base / 'r/reader.sock'))
+        finally:
+            os.umask(old)
+        impostor.listen(1)
+        self.addCleanup(impostor.close)
+        self.assertFalse(rl.confirm_endpoint(self.endpoint, child))  # 名稱指向別的 socket（另一個 inode／listener）
+
+    def test_wrong_pid_or_missing_endpoint_is_not_confirmed(self):
+        child = self.listen_in_child(self.endpoint.listener.fileno())
+
+        class Other:
+            pid = child.pid + 100000
+        self.assertFalse(rl.confirm_endpoint(self.endpoint, Other()))
+        os.unlink(self.base / 'r/reader.sock')
+        self.assertFalse(rl.confirm_endpoint(self.endpoint, child))
+
+    def test_socket_group_comes_from_the_directory_at_creation(self):
+        info = os.lstat(self.base / 'r/reader.sock')
+        self.assertEqual((info.st_gid, stat.S_IMODE(info.st_mode)), (os.getegid(), 0o660))
 
 
 # ---- 配置、讀取範圍與規則 -------------------------------------------------------------
@@ -1127,6 +1224,7 @@ class DiskImageReader(Codes, unittest.TestCase):
         _, err = child.communicate(timeout=30)
         self.assertEqual(child.returncode, 0)
         self.assertIn('endpoint kept at', err.decode())  # 端點不由程式刪除
+        self.assertIn('identity confirmed at ready', err.decode())
         self.reclaim()
         time.sleep(0.5)
         self.assertEqual(self.workers_alive(), [])

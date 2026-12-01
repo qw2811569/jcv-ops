@@ -18,7 +18,8 @@
 #      @rpath 相依、LC_DYLD_ENVIRONMENT，dylinker 必須是 /usr/lib/dyld；其餘相依依宣告它的映像展開後，
 #      必須是樹內一般檔，或系統封存卷路徑且經 CLT dyld_info 證明在磁碟或 shared cache 中找得到。
 #      symlink 逐段解析，每一段都要在樹內。
-#   4. 驗過才 exec：<python> -I -B -S -c <內嵌 loader> …（環境只留 PATH=/usr/bin:/bin、LANG=C）。loader 只用
+#   4. 驗過才 exec：/usr/bin/arch -arm64 <python> -I -B -S -c <內嵌 loader> …（只在 Apple Silicon 上；環境只留
+#      PATH=/usr/bin:/bin、LANG=C）。啟動設定的查詢目錄必須只能由信任身分寫入。loader 只用
 #      標準庫，先核實際載入範圍，再從確切路徑讀入已驗檔案、核 SHA-256 後 compile／exec。
 # 任一步不符：stderr 印 `READER_LAUNCH_REFUSED <代碼>`，結束碼 2，不 exec。
 #
@@ -338,16 +339,22 @@ sub resolve_dependency {
 }
 
 # 以 Command Line Tools 的 dyld_info 證明每個系統相依在磁碟或 dyld shared cache 裡找得到（工具本身先驗信任前提）。
+# 核准配置只在 Apple Silicon 以 arm64 執行（exec 時以 /usr/bin/arch -arm64 強制），只需證明 arm64 的相依。
+# 以 Command Line Tools 的 dyld_info（先驗它的路徑信任前提）證明每個系統相依在磁碟或 arm64 的 dyld shared cache
+# 裡找得到。dyld_info 找不到時仍以結束碼 0 結束，所以要求：管線正常關閉、結束碼 0、沒有任何錯誤行、每個路徑
+# 都有一行「路徑 [arm64 或 arm64e]:」。任何一項不成立都視為查核失敗。
 sub system_present {
     my (@paths) = @_;
     return unless @paths;
     trusted_file($DYLD_INFO, undef, 'runtime_dependency_unverifiable', undef);
-    open(my $fh, '-|', $DYLD_INFO, '-dependents', @paths) or refuse('runtime_dependency_unverifiable');
-    my %found;
+    open(my $fh, '-|', $DYLD_INFO, '-arch', 'arm64', '-dependents', @paths) or refuse('runtime_dependency_unverifiable');
+    my (%found, $errors);
     while (my $line = <$fh>) {
-        $found{$1} = 1 if $line =~ /^(\/\S+) \[[^\]]+\]:$/;
+        if ($line =~ /^(\/\S+) \[(arm64e?)\]:$/) { $found{$1} = 1 }
+        elsif ($line =~ /^\/\S+ \[/ || $line =~ /^dyld_info:/ || $line =~ /not found|error/i) { $errors++ }
     }
-    close $fh;
+    my $closed = close $fh;
+    require_that($closed && $? == 0 && !$errors, 'runtime_dependency_unverifiable');
     for my $path (@paths) {
         next if $found{$path};
         print STDERR "READER_LAUNCH_DETAIL system dependency not found: $path\n";
@@ -361,6 +368,7 @@ sub check_runtime_dependencies {
     my (%system, %references);
     for my $file (@MACHO) {
         for my $slice (@{ macho_slices($file) }) {
+            # 每個架構都不得有 runpath／dyld 環境；相依解析與系統查核只對實際執行的 arm64（CPU_TYPE_ARM64）。
             refuse('runtime_rpath_present') if @{ $slice->{rpaths} };
             refuse('runtime_dyld_environment') if $slice->{environment};
             refuse('runtime_dylinker') if (grep { $_ ne '/usr/lib/dyld' } @{ $slice->{dylinkers} });
@@ -368,6 +376,8 @@ sub check_runtime_dependencies {
             my $main = $slice->{filetype} == 2 ? $file : $executable;
             my %unique = map { $_ => 1 } @{ $slice->{deps} };
             push @{ $references{$file} }, join("\n", sort keys %unique);
+            next unless $slice->{cpu} == 0x0100000c;
+            $references{"$file\0arm64"} = join("\n", sort keys %unique);
             for my $name (sort keys %unique) {
                 my ($kind, $path) = resolve_dependency($root, $main, $file, $name);
                 $system{$path} = 1 if $kind eq 'system';
@@ -390,6 +400,7 @@ sub check_approved_configuration {
     my @dylib_slices = @{ $references->{"$prefix/Python3"} || [] };
     require_that(@dylib_slices && !(grep { $_ ne $APPROVED{framework_dependencies} } @dylib_slices), 'runtime_not_approved');
     require_that(-f "$prefix/Python3" && !-l "$prefix/Python3", 'runtime_not_approved');
+    require_that(defined $references->{"$python\0arm64"} && defined $references->{"$prefix/Python3\0arm64"}, 'runtime_not_approved');
     opendir(my $lib, "$prefix/lib") or refuse('runtime_not_approved');
     my @stdlib = grep { /^python[0-9]/ } readdir $lib;
     closedir $lib;
@@ -398,7 +409,13 @@ sub check_approved_configuration {
     (my $zip = "python$version") =~ s/\.//;
     require_that(!-e "$prefix/lib/$zip.zip", 'runtime_not_approved');
     for my $directory (dirname($python), dirname(dirname($python)), $prefix, dirname($prefix)) {
-        for my $name ('pyvenv.cfg', 'Modules/Setup.local', 'pybuilddir.txt') {
+        # 啟動設定的查詢目錄必須只能由信任身分寫入（不適用 sticky 例外），這樣「現在不存在」到 Python 啟動時
+        # 仍成立；再確認三種設定檔都不存在。
+        my @st = lstat($directory);
+        require_that(@st && S_ISDIR($st[2]) && $trusted{$st[4]} && !($st[2] & 022), 'runtime_search_path_writable');
+        require_ownership_enforced($directory, $st[0]);
+        require_no_acl($directory, 0, 'runtime_search_path_writable');
+        for my $name ('pyvenv.cfg', 'Modules', 'pybuilddir.txt') {
             require_that(!-e "$directory/$name" && !-l "$directory/$name", 'runtime_not_approved');
         }
     }
@@ -457,6 +474,13 @@ if ($mode eq 'digest') {  # 安裝卡與測試用：只印 runtime 前綴摘要�
     exit 0;
 }
 refuse('platform_unsupported') unless $^O eq 'darwin';  # 載入相依只會判讀 Mach-O：其他平台無法證明，拒絕
+{   # 核准配置只在 Apple Silicon（arm64）上、以 arm64 執行
+    open(my $uname, '-|', '/usr/bin/uname', '-m') or refuse('platform_unsupported');
+    my $machine = <$uname> // '';
+    close $uname;
+    chomp $machine;
+    refuse('platform_unsupported') unless $machine eq 'arm64' && -x '/usr/bin/arch';
+}
 trusted_file(realpath(__FILE__), undef, 'entry_untrusted', undef);
 require_that(index($python, "$prefix/") == 0, 'runtime_invalid');
 trusted_file($python, single('--python-sha256'), 'runtime_untrusted', 'runtime_digest_mismatch');
@@ -494,5 +518,5 @@ if ($mode eq 'service') {
 }
 my $pins_json = '{' . join(',', map { "\"$_\":\"$pins{$_}\"" } sort keys %pins) . '}';
 %ENV = (PATH => '/usr/bin:/bin', LANG => 'C');
-exec { $python } ($python, '-I', '-B', '-S', '-c', $LOADER, $mode, $HERE, $prefix, $pins_json, @argv)
+exec { '/usr/bin/arch' } ('/usr/bin/arch', '-arm64', $python, '-I', '-B', '-S', '-c', $LOADER, $mode, $HERE, $prefix, $pins_json, @argv)
     or refuse('exec_failed');

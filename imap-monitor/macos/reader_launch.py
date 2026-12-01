@@ -29,6 +29,7 @@ import select
 import signal
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import threading
@@ -376,7 +377,7 @@ def bind_endpoint(endpoint):
     finally:
         os.umask(previous)
     # bind 之後立刻取樣端點身分（停止訊號只記錄請求，不會插在 bind 與取樣之間）。取樣失敗時關閉 listener、
-    # 標成未登記再拒絕。端點在任何情況下都不由本程式依名稱刪除（見 release_descriptors）。
+    # 標成未登記再拒絕。端點在任何情況下都不由本程式依名稱刪除（見 close_registered）。
     try:
         info = endpoint._entry()
         rb.require(info is not None and stat.S_ISSOCK(info.st_mode), 'socket_registration_failed')
@@ -387,7 +388,8 @@ def bind_endpoint(endpoint):
         raise rb.BoundaryError('socket_registration_failed')
     # 以下記錄的是「bind 後觀察到的」身分，只用於就緒檢查與回報；無法證明它就是 listener 建立的 inode。
     endpoint._bound = (info.st_dev, info.st_ino)
-    os.chown(endpoint.name, -1, endpoint.group, dir_fd=endpoint._dir_fd, follow_symlinks=False)
+    # 群組在建立時就確定：macOS 新檔案繼承所在目錄的群組（socket 目錄建立時已以 fchown 設為 reader 群組），
+    # 所以不在 bind 後依名稱 chown（那會改到名稱當下指向的任何項目）。
     endpoint.directory_identity()
     identity = endpoint.socket_identity()
     rb.require(identity.get('exists') and identity.get('mode') == oct(rb.SOCKET_MODE), 'reader_socket_identity')
@@ -423,7 +425,7 @@ def parse(argv):
     return parser.parse_args(argv)
 
 
-def prepare(args, probe=rb.volume_identity, timeout=60.0, program_root=HERE):
+def prepare(args, probe=rb.volume_identity, timeout=60.0, program_root=HERE, state=None):
     """驗完所有前提並啟動 worker。回傳 state（含 fd、worker、endpoint、設定）；失敗即拋 BoundaryError。"""
     deadline = time.monotonic() + timeout
     mount = rb.canonical_absolute(args.mount, 'mount_point_not_canonical')
@@ -459,8 +461,10 @@ def prepare(args, probe=rb.volume_identity, timeout=60.0, program_root=HERE):
     rb.require(runtime_digest(prefix, trusted) == args.python_prefix_digest, 'runtime_digest_mismatch')
 
     checkpoint()
+    state = {} if state is None else state
+    state.update(worker=None, endpoint=None, mountFd=None, ancestors=[])
     chain, ident = open_mount(mount, args.volume_uuid, deadline, probe)
-    endpoint = worker = None
+    state['ancestors'], state['mountFd'] = list(chain[:-1]), chain[-1]  # 取得當下就登記，任何失敗都由收尾釋放
     try:
         relatives = [(args.root, True), (args.site, True)]
         relatives += [(f'{args.root}/{d}', False) for d in ROOT_DIRS] + [(f'{args.site}/{d}', False) for d in SITE_DIRS]
@@ -469,6 +473,7 @@ def prepare(args, probe=rb.volume_identity, timeout=60.0, program_root=HERE):
         kind, enforced = rb.ownership_semantics(chain[-1])
         endpoint = rb.SocketEndpoint(socket_dir, args.socket_group, args.allowed_uid, name=SOCKET_NAME,
                                      timeout=SERVICE_TIMEOUT)
+        state['endpoint'] = endpoint
         endpoint.open_directory()
         check_isolation(socket_dir, protected, [mount])  # 建立後以實際目錄身分再核一次
         endpoint.acquire()
@@ -480,6 +485,7 @@ def prepare(args, probe=rb.volume_identity, timeout=60.0, program_root=HERE):
         worker = subprocess.Popen([SANDBOX_EXEC, '-p', worker_rules, node, str(Path(program_root) / 'reader_worker.mjs')],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd='/',
                                   env={'PATH': '/usr/bin:/bin', 'LANG': 'C'})
+        state['worker'] = worker
         try:
             ready = Worker(worker.stdin.fileno(), worker.stdout.fileno()).ready(min(deadline, time.monotonic() + 30))
         except ServiceStop:
@@ -491,9 +497,7 @@ def prepare(args, probe=rb.volume_identity, timeout=60.0, program_root=HERE):
         rb.remaining(deadline, 'source_timeout')
         checkpoint()
         mount_fd = chain[-1]
-        for descriptor in chain[:-1]:
-            os.close(descriptor)
-        chain = []
+        close_registered(state, 'ancestors')
         receipt = {'upstream': pin, 'programDigest': args.program_digest, 'pythonPrefixDigest': args.python_prefix_digest,
                    'volume': {**ident, 'type': kind, 'ownershipEnforced': enforced},
                    'trustedUids': sorted(trusted), 'allowedUids': sorted(set(args.allowed_uid)),
@@ -506,46 +510,54 @@ def prepare(args, probe=rb.volume_identity, timeout=60.0, program_root=HERE):
                   'socketGroup': args.socket_group, 'allowedUids': sorted(set(args.allowed_uid)),
                   'root': args.root, 'site': args.site, 'logicalRoot': logical_root, 'timeout': SERVICE_TIMEOUT,
                   'fds': {'mount': mount_fd}}
-        return {'receipt': receipt, 'config': config, 'endpoint': endpoint, 'worker': worker,
-                'serviceRules': service_rules, 'python': python, 'mountFd': mount_fd, 'programRoot': program_root}
+        state.update(receipt=receipt, config=config, serviceRules=service_rules, python=python, programRoot=program_root)
+        return state
     except BaseException:
-        for descriptor in chain:
-            os.close(descriptor)
-        finish({'worker': worker, 'endpoint': endpoint, 'mountFd': None}, None)
+        finish(state, None)
         raise
 
 
-def release_descriptors(state):
-    """釋放監督程序仍持有的描述符，每一個各自關閉（任一個失敗不影響其他）。**不移除 socket 端點**：
-    在 macOS 上「核對 inode」與「依名稱 unlink」無法合成一個不可分割的操作，而 lock 只約束遵守它的程序，
-    所以無法證明刪掉的就是本次的 inode；端點一律保留，由安裝卡定義的人工回收步驟處理。
-    回傳 {名稱: 'released' | 'release-failed:<錯誤>'}（只列出本來就持有的）。"""
-    results = {}
+def close_registered(state, which='all'):
+    """逐一關閉 state 登記的描述符，每一個各自 try（任一個失敗不影響其他），結果累積在 state['released']：
+    'released'，或 'release-failed:<錯誤>'（關閉失敗時該描述符的狀態未知，不再重試以免關到重用的號碼）。
+    **socket 端點不移除**（見 README：無法證明刪除的就是本次 inode）。"""
+    results = state.setdefault('released', {})
     closers = []
-    endpoint = state.get('endpoint')
-    if endpoint is not None:
-        if endpoint.listener is not None:
+    if which in ('all', 'ancestors'):
+        for index, descriptor in enumerate(state.get('ancestors') or []):
+            closers.append((f'mount-ancestor-{index}', lambda d=descriptor: os.close(d)))
+        state['ancestors'] = []
+    if which in ('all', 'handover'):
+        endpoint = state.get('endpoint')
+        if endpoint is not None and endpoint.listener is not None:
             closers.append(('listener', endpoint.listener.close))
             endpoint.listener = None
-        for name, attribute in (('lock', '_lock_fd'), ('socket-dir', '_dir_fd')):
-            descriptor = getattr(endpoint, attribute)
-            if descriptor is not None:
-                closers.append((name, lambda d=descriptor: os.close(d)))
-                setattr(endpoint, attribute, None)
-    if state.get('mountFd') is not None:
-        closers.append(('mount-root', lambda d=state['mountFd']: os.close(d)))
-        state['mountFd'] = None
-    worker = state.get('worker')
-    if worker is not None:
-        for name, stream in (('worker-in', worker.stdin), ('worker-out', worker.stdout)):
-            if stream is not None and not stream.closed:
-                closers.append((name, stream.close))
+        if state.get('mountFd') is not None:
+            closers.append(('mount-root', lambda d=state['mountFd']: os.close(d)))
+            state['mountFd'] = None
+        worker = state.get('worker')
+        if worker is not None:
+            for name, attribute in (('worker-in', 'stdin'), ('worker-out', 'stdout')):
+                stream = getattr(worker, attribute)
+                if stream is not None and not stream.closed:
+                    closers.append((name, stream.close))
+    if which == 'all':
+        endpoint = state.get('endpoint')
+        if endpoint is not None:
+            for name, attribute in (('lock', '_lock_fd'), ('socket-dir', '_dir_fd')):
+                descriptor = getattr(endpoint, attribute)
+                if descriptor is not None:
+                    closers.append((name, lambda d=descriptor: os.close(d)))
+                    setattr(endpoint, attribute, None)
+        for name, descriptor in sorted((state.get('extraFds') or {}).items()):
+            closers.append((name, lambda d=descriptor: os.close(d)))
+        state['extraFds'] = {}
     for name, close in closers:
         try:
             close()
             results[name] = 'released'
         except Exception as error:  # noqa: BLE001
-            results[name] = f'release-failed:{type(error).__name__}'
+            results[name] = f'release-failed:{type(error).__name__}; state unknown'
     return results
 
 
@@ -587,10 +599,9 @@ def bounded_call(work, timeout):
     return not worker.is_alive()
 
 
-def log(message, deadline=None):
-    """寫一行日誌，最多等到 deadline（沒給時最多 0.5 秒）；到期就放棄，不延後收尾。"""
-    limit = 0.5 if deadline is None else deadline - time.monotonic()
-    bounded_call(lambda: os.write(2, (message + '\n').encode()), limit)
+def log(message, deadline):
+    """寫一行日誌，最多等到 deadline（收尾共用的絕對期限）；到期就放棄，不延後收尾。"""
+    bounded_call(lambda: os.write(2, (message + '\n').encode()), deadline - time.monotonic())
 
 
 class StatusPipe:
@@ -620,20 +631,21 @@ class StatusPipe:
         return codes[-1] if codes else None
 
 
-def finish(state, child, deadline=None, stop_code=None):
-    """READY 前後共用的收尾，所有步驟（含日誌）共用單一絕對期限，從呼叫端給的起點（狀態 pipe EOF、寬限到期、
-    失敗）或呼叫當下起算：
+def finish(state, child, deadline=None, stop_code=None, extra=()):
+    """READY 前後、成功與例外共用的收尾，所有步驟共用單一絕對期限（從呼叫端給的起點或呼叫當下起算）：
     1. 向仍在跑的服務子行程與 worker 送 SIGKILL（不等待）；
     2. 以剩餘時間回收兩者；
-    3. 逐一關閉監督程序仍持有的描述符（任一個失敗不影響其他）；socket 端點保留不動；
-    4. 以剩餘時間寫一行收尾紀錄（到期就放棄）。
-    紀錄逐項寫出實際狀態：子行程已回收（交給它的描述符隨結束釋放）、未回收（仍持有交給它的描述符）、
-    或無法確認；監督程序的每個描述符已釋放或釋放失敗；端點保留的位置。結果存在 state['report']。可重複呼叫。"""
+    3. 逐一關閉 state 登記的所有描述符（任一個失敗不影響其他）；socket 端點保留不動；
+    4. 最後才以剩餘時間寫一行紀錄（含 STOP 代碼與 extra 訊息）；到期就放棄。
+    紀錄逐項寫實際狀態：子行程已回收（交給它的描述符隨結束釋放）、未回收（交給它的描述符名單，目前是否仍持有
+    未知），或狀態無法確認；每個描述符 released 或 release-failed（狀態未知）；端點保留位置與取樣身分。
+    可重複呼叫（第二次起只回傳第一次的結果）。"""
     if state.get('finished'):
         return state.get('report', [])
     state['finished'] = True
     deadline = time.monotonic() + CLEANUP_TIMEOUT if deadline is None else deadline
-    report = []
+    state['deadline'] = deadline
+    report = list(extra)
     processes = [(label, process) for label, process in (('service', child), ('worker', state.get('worker')))
                  if process is not None]
     for label, process in processes:
@@ -650,17 +662,19 @@ def finish(state, child, deadline=None, stop_code=None):
             process.wait(timeout=max(0.0, deadline - time.monotonic()))
             report.append(f'{label} pid={process.pid} reaped; descriptors passed to it released by exit')
         except subprocess.TimeoutExpired:
-            report.append(f'{label} pid={process.pid} not reaped by deadline; still holds what was passed at spawn: {passed[label]}')
+            report.append(f'{label} pid={process.pid} not reaped by deadline; descriptors passed at spawn '
+                          f'(current holding unknown): {passed[label]}')
         except OSError as error:
-            report.append(f'{label} pid={process.pid} state unknown ({type(error).__name__}); may hold: {passed[label]}')
-    released = release_descriptors(state)
+            report.append(f'{label} pid={process.pid} state unknown ({type(error).__name__}); '
+                          f'descriptors passed at spawn: {passed[label]}')
+    released = close_registered(state, 'all')
     if released:
         report.append('supervisor descriptors: ' + ','.join(f'{name}={status}' for name, status in released.items()))
     endpoint = state.get('endpoint')
     if endpoint is not None and (getattr(endpoint, '_bound', None) is not None or getattr(endpoint, 'unregistered', False)):
-        observed = getattr(endpoint, '_bound', None)
-        report.append(f'endpoint kept at {endpoint.path} (observed inode {observed}); removal is not provable, '
-                      'reclaim manually per install card')
+        identity = 'confirmed at ready' if state.get('endpointConfirmed') else 'not confirmed'
+        report.append(f'endpoint kept at {endpoint.path} (sampled inode {getattr(endpoint, "_bound", None)}; '
+                      f'identity {identity}); not removed by this program, reclaim manually per install card')
     if stop_code:
         report.insert(0, f'stop={stop_code}')
     state['report'] = report
@@ -669,12 +683,38 @@ def finish(state, child, deadline=None, stop_code=None):
     return report
 
 
+LOCAL_PEERPID = 0x002  # macOS <sys/un.h>，SOL_LOCAL（0）
+
+
+def confirm_endpoint(endpoint, child, timeout=5.0):
+    """證明路徑上的端點就是本次服務 listen 的那個：在 [取樣, 自連線, 取樣] 的區間內，名稱指向同一個 socket
+    （型別、owner、group、mode 相符，(dev, ino) 不變），而且經由該名稱連上的對端，是核心記錄的服務子行程
+    （LOCAL_PEERPID 等於服務 pid；listen() 由服務呼叫）。任一項不成立就回 False。"""
+    try:
+        before = endpoint._entry()
+        if before is None or not stat.S_ISSOCK(before.st_mode):
+            return False
+        if (before.st_uid, before.st_gid, stat.S_IMODE(before.st_mode)) != (endpoint.owner, endpoint.group, rb.SOCKET_MODE):
+            return False
+        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        probe.settimeout(timeout)
+        try:
+            probe.connect(endpoint.path)
+            pid = struct.unpack('i', probe.getsockopt(0, LOCAL_PEERPID, 4))[0]
+        finally:
+            probe.close()
+        after = endpoint._entry()
+        return (after is not None and (after.st_dev, after.st_ino) == (before.st_dev, before.st_ino)
+                and (before.st_dev, before.st_ino) == tuple(endpoint._bound) and pid == child.pid)
+    except (OSError, rb.BoundaryError, struct.error):
+        return False
+
+
 def supervise(state, spawn=subprocess.Popen, ready_timeout=30.0, stop_grace=STOP_GRACE):
     """監督程序：bind（0660、核端點、不 listen，bind 後立即取樣端點身分）→ 在服務規則內啟動服務子行程
     → 等 READY → 等服務結束。所有已取得的資源都由同一個 finally 收尾（`finish`）。停止請求：READY 前在
     安全點中斷；READY 後轉送 SIGTERM 給服務，超過 stop_grace 仍未結束就由收尾強制結束。"""
     endpoint, worker, config = state['endpoint'], state['worker'], state['config']
-    status_r = status_w = None
     child = status = None
     try:
         bind_endpoint(endpoint)
@@ -686,31 +726,35 @@ def supervise(state, spawn=subprocess.Popen, ready_timeout=30.0, stop_grace=STOP
                               'workerOut': worker.stdout.fileno(), 'status': status_w})
         command = [SANDBOX_EXEC, '-p', state['serviceRules'], state['python'], '-I', '-B', '-S',
                    str(Path(state['programRoot']) / 'reader_service.py'), json.dumps(config)]
+        state['extraFds'] = {'status-read': status_r, 'status-write': status_w}
         try:
             child = spawn(command, pass_fds=tuple(config['fds'].values()), env={'PATH': '/usr/bin:/bin', 'LANG': 'C'},
                           cwd='/', umask=0o077)
         except OSError:
             raise rb.BoundaryError('service_spawn_failed')
+        # spawn 成功的當下就登記交接，之後才逐一關閉本程序的副本（任一個失敗只記錄，不影響其他）。
         CONTROL['child'] = child
-        os.close(status_w)
-        status_w = None
-        endpoint.listener.close()  # 本程序不再需要的描述符（服務持有自己的副本）
-        endpoint.listener = None
-        worker.stdin.close()
-        worker.stdout.close()
-        os.close(state['mountFd'])
-        state['mountFd'] = None
         state['handedOver'] = True
         state['passed'] = sorted(config['fds'])
-        status = StatusPipe(status_r)
+        try:
+            os.close(state['extraFds'].pop('status-write'))
+            state.setdefault('released', {})['status-write'] = 'released'
+        except OSError as error:
+            state.setdefault('released', {})['status-write'] = f'release-failed:{type(error).__name__}; state unknown'
+        close_registered(state, 'handover')
+        status = StatusPipe(state['extraFds']['status-read'])
         ready_deadline = time.monotonic() + ready_timeout
         while 'READY' not in status.lines():
             checkpoint()
             if time.monotonic() >= ready_deadline or not status.poll(min(0.2, ready_deadline - time.monotonic())) \
                     or (child.poll() is not None and not status.poll(0)):
                 raise rb.BoundaryError('service_not_ready')
+        # 服務已 listen；證明路徑上的端點就是它（LOCAL_PEERPID），才算就緒。無法證明就拒絕、保留名稱。
+        if not confirm_endpoint(endpoint, child):
+            raise rb.BoundaryError('endpoint_identity_unconfirmed')
+        state['endpointConfirmed'] = True
         CONTROL['ready'] = True
-        log('MONITOR_READER_READY')
+        log('MONITOR_READER_READY', time.monotonic() + 0.5)
         stop_deadline = None
         while child.poll() is None:
             if CONTROL['requested'] is not None and stop_deadline is None:
@@ -729,18 +773,15 @@ def supervise(state, spawn=subprocess.Popen, ready_timeout=30.0, stop_grace=STOP
             except subprocess.TimeoutExpired:
                 pass
         code = status.stop_code()
-        if code and code != 'terminated':
-            log(f'MONITOR_READER_STOPPED {code}', cleanup_deadline)
-        finish(state, child, cleanup_deadline, code)
+        stopped = [f'MONITOR_READER_STOPPED {code}'] if code and code != 'terminated' else []
+        finish(state, child, cleanup_deadline, code, stopped)  # 先終止與釋放，最後才在同一期限內寫紀錄
         if 'service' in state.get('killed', set()) or child.poll() is None:
             return 1
         return child.returncode
     finally:
         CONTROL['ready'] = False
-        for descriptor in (status_r, status_w):
-            if descriptor is not None:
-                os.close(descriptor)
-        finish(state, child, None, status.stop_code() if status is not None else None)  # 例外路徑（已收尾時直接返回）
+        # 例外路徑：所有登記的描述符（含狀態 pipe）都由 finish 逐一釋放；已收尾時直接返回。
+        finish(state, child, None, status.stop_code() if status is not None else None)
 
 
 def main(argv=None, spawn=subprocess.Popen):
@@ -749,26 +790,29 @@ def main(argv=None, spawn=subprocess.Popen):
     if sys.platform != 'darwin':
         print('READER_LAUNCH_REFUSED platform_unsupported', file=sys.stderr)
         return 2
-    state = None
+    state = {}
+    outcome = None
     try:
-        state = prepare(args)
+        prepare(args, state=state)
         checkpoint()
-        receipt = json.dumps(state['receipt'], ensure_ascii=False, sort_keys=True)
         if args.check_only:
-            finish(state, None)
-            print(receipt, flush=True)
+            finish(state, None, extra=[])
+            print(json.dumps(state['receipt'], ensure_ascii=False, sort_keys=True), flush=True)
             return 0
-        log(receipt)
+        log(json.dumps(state['receipt'], ensure_ascii=False, sort_keys=True), time.monotonic() + 0.5)
         return supervise(state, spawn)
     except rb.BoundaryError as error:
-        log(f'READER_LAUNCH_REFUSED {error.code}')
+        outcome = f'READER_LAUNCH_REFUSED {error.code}'
         return 2
     except Interrupted:
-        log('READER_LAUNCH_INTERRUPTED')
+        outcome = 'READER_LAUNCH_INTERRUPTED'
         return 0
     finally:
-        if state is not None:
+        if state:
             finish(state, None)  # 任何路徑都收尾（已收尾則不重做）
+        if outcome:
+            # 拒絕／中斷的訊息也只用收尾剩下的時間（沒有收尾可用時給 0.5 秒）。
+            log(outcome, state.get('deadline', time.monotonic() + 0.5) if state else time.monotonic() + 0.5)
 
 
 if __name__ == '__main__':
