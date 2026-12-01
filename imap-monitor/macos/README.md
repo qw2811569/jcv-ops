@@ -19,14 +19,22 @@
 由信任身分修改。`SourceRoot(trusted_uids=...)` 是信任集合，預設只有 root，正式值由安裝卡決定
 （例如加上 producer 的 uid）。每一層都要符合：
 
+- 所在檔案系統確實執行 owner／mode：用已開啟的 fd 做 `fstatfs`。macOS 類型須為 `apfs`／`hfs`，
+  且掛載旗標不得有 `MNT_IGNORE_OWNERSHIP`（忽略所有權時 `st_uid` 是合成值，權限判斷不看
+  owner）；Linux（只供離線測試）類型須為 ext2–4／xfs／btrfs／tmpfs。判定不了就拒絕，回
+  `ownership_not_enforced`。這條先驗，因為下面幾條只有在所有權生效時才有意義；
 - owner 屬於信任集合；
 - 沒有延伸 ACL（macOS `acl_get_fd_np`、Linux `system.posix_acl_*`；判斷不了就當作有）；
 - group／other 不可寫。唯一例外是 root 擁有的 sticky 目錄（如 Linux `/tmp`）：它不能是
   最後一層，下一層也必須由信任身分擁有。
 
-**驗證時點**：都用手上已開啟的 fd 檢查。開檔後、讀資料前驗一次；讀完重走並核完父子鏈後，
-兩組 fd 再各驗一次。任何一層不符就拒絕：卷外回 `mount_ancestor_untrusted`，卷內與核准檔回
-`source_untrusted`。驗不過一律 fail closed，不讀或不採用資料。
+**驗證時點與結果**：都用手上已開啟的 fd 檢查。
+- **讀前拒絕**：開檔後、讀任何資料前驗一次。不符就拒絕，一個 byte 都不讀。
+- **讀後不回傳**：讀完、重走並核完父子鏈後，兩組 fd 再各驗一次。不符就拒絕，已讀的資料
+  丟棄、不回傳給呼叫端。這一步是取樣，只能發現取樣當下的狀態。
+
+拒絕碼：檔案系統不執行所有權回 `ownership_not_enforced`；其他條件不符時，卷外回
+`mount_ancestor_untrusted`，卷內與核准檔回 `source_untrusted`。
 
 **保證**：前提成立時，非信任身分無法改名、替換、新增或刪除路徑上的任何一層，也無法改核准檔
 內容。所以讀取期間若路徑或內容有變，一定是信任身分做的（見「不保證」）；非信任身分無法讓
@@ -53,14 +61,14 @@ reader 讀到核准路徑以外的資料。
 5. 讀前讀後同一 fd 的 `(dev, ino, size, mtime_ns, ctime_ns, nlink)` 必須相同，讀到的量不得超過
    開檔時大小。
 6. 描述符仍開著時，用同一掛載描述符再探一次卷，身分必須相同。
-7. 從 `/` 重走掛載點與核准路徑：必須是同一卷、同一檔、同一 key。沿途目錄（含掛載根）
-   的 `(dev, ino, mtime_ns, ctime_ns)` 要在三個時點都和開檔時相同：讀完時、重走時、重走開檔
-   之後（兩組 fd 都要核）。換掛載點、換檔、換上層目錄（包括在複核途中換）都會被擋下。
-   代價是沿途目錄只要有增刪（例如 producer 在同層寫新檔），這次讀取就拒絕，由呼叫端重試。
-   最後用兩組手上的 fd 核整條父子鏈：`/` → 掛載點上層 → 掛載根 → 卷內各層 → 核准檔。
-   每個父 fd 底下的名稱，現在仍須指向下一層 fd 的同一 inode；重走途中換掉掛載點上層也會
-   被擋下。卷外上層常有無關增刪，只核父子 inode，不核時間戳。目錄取樣失敗一律回
-   `source_path_changed`。
+7. 從 `/` 重走掛載點與核准路徑，取樣比對是否同一卷、同一檔、同一 key。沿途目錄（含掛載根）
+   的 `(dev, ino, mtime_ns, ctime_ns)` 在三個時點取樣：讀完時、重走時、重走開檔之後（兩組
+   fd 都取）。最後用兩組手上的 fd 取樣整條父子鏈：`/` → 掛載點上層 → 掛載根 → 卷內各層 →
+   核准檔，每個父 fd 底下的名稱是否仍指向下一層 fd 的同一 inode。卷外上層常有無關增刪，
+   只比 inode，不比時間戳。**取樣發現任何變動就拒絕**（讀後不回傳）；取樣失敗也回
+   `source_path_changed`。這是偵測，**不是原子保證**：兩次取樣之間的變動可能漏掉，所以抵擋
+   非信任身分靠的是信任前提，不是取樣。代價是沿途目錄只要有增刪（例如 producer 在同層寫
+   新檔），這次讀取就拒絕，由呼叫端重試。
 8. 共用絕對期限：探卷（`diskutil` 的 timeout）、每個讀取區塊、複核都檢查期限。
    `read_bounded()` 只等到同一個絕對期限；不論成功或失敗，結果都要在期限內取得才採用，
    非預期錯誤轉成 `source_unreadable`。若有單一 `read()` 卡在 I/O 無法取消，就回
@@ -103,18 +111,19 @@ Unix socket。
 
 | 組 | 平台 | 證據 |
 |---|---|---|
-| `SourceBoundary` | macOS、Linux | 卷探測與掛載判斷用注入的 fake（**mock**），只驗邏輯：描述符綁定、換掛載點／換檔／換上層、ctime、hard link、symlink、期限與 poisoned。信任前提用真實所有權與 mode：owner 不在信任集合、上層或卷內可被他人寫、最終複核期間權限放寬，都拒絕且不讀資料。ACL 那幾案用注入的 `has_acl`（**mock**），沒有改任何 ACL |
-| `TrustPrimitives` | macOS、Linux | 新建暫存目錄真偵測為「無 ACL」。macOS 只讀偵測家目錄既有的 ACL（沒有就 skip）。sticky 例外規則用注入的 stat 驗 |
+| `SourceBoundary` | macOS、Linux | 卷探測與掛載判斷用注入的 fake（**mock**），只驗邏輯：描述符綁定、換掛載點／換檔／換上層、ctime、hard link、symlink、期限與 poisoned。信任前提用真實所有權與 mode：owner 不在信任集合、上層或卷內可被他人寫 → **讀前拒絕**、不讀資料；最終複核期間權限放寬（資料已讀完）→ **讀後不回傳**。ACL 與「檔案系統不執行所有權」那幾案用注入的 `has_acl`／`ownership_semantics`（**mock**），都是讀前拒絕，沒有改任何 ACL |
+| `TrustPrimitives` | macOS、Linux | 新建暫存目錄真偵測為「無 ACL」且「執行所有權」；fd 無效或平台不明時判定為不執行（fail closed）。macOS 旗標／類型規則（`MNT_IGNORE_OWNERSHIP`、msdos／exfat／smbfs）用注入的 statfs 驗。macOS 只讀偵測家目錄既有的 ACL（沒有就 skip）。sticky 例外規則用注入的 stat 驗 |
 | `SocketBoundary` | macOS、Linux | 真 Unix socket、同一 uid；未授權用「核准集合不含自己」模擬 |
 | `ProfileBoundary` | macOS、Linux | 規則產生器的範圍與重疊檢查 |
 | `MacOSSandbox` | macOS | 真 `sandbox-exec`，假卷：讀未核准檔／stat、寫來源、lock、IPv4／IPv6 TCP、UDP、socket 目錄外 Unix bind 全 `EPERM`；有非 sandbox 對照 |
-| `DiskImageVolume` | macOS＋`OPS53_DISK_IMAGE=1` | 暫存 APFS 映像（`hdiutil`，不需 sudo，掛在暫存目錄）。用真 `fstatfs`＋`diskutil` 驗錯 UUID、讀中 `detach -force`、同名普通目錄、同名不同卷，**並在 sandbox 子行程內用真卷探測服務一次請求** |
+| `DiskImageVolume` | macOS＋`OPS53_DISK_IMAGE=1` | 暫存 APFS 映像（`hdiutil`，不需 sudo，掛在暫存目錄）。用真 `fstatfs`＋`diskutil` 驗錯 UUID、讀中 `detach -force`、同名普通目錄、同名不同卷，**並在 sandbox 子行程內用真卷探測服務一次請求**。映像一律以 `hdiutil attach -owners on` 掛載（使用者掛的映像預設忽略所有權），每次掛載把 `f_fstypename`、`f_flags`、`MNT_IGNORE_OWNERSHIP` 寫進測試輸出（`[APFS receipt]`）。另以 `-owners off` 掛一個真卷：`MNT_IGNORE_OWNERSHIP` 已設，讀前拒絕 `ownership_not_enforced`，不讀資料 |
 
 ## 沒驗到的（mock 不算實機證據）
 
 | 未驗項 | 原因 | 後續驗證方式（HA 安裝卡） |
 |---|---|---|
 | 信任前提在正式路徑成立：`/Volumes` 與卷內目錄確實只由信任身分可改，非信任帳號實際改不動 | 不可 sudo、不可建帳號；fixture 都由本身分擁有，信任集合含本身分 | 安裝卡以正式 trusted_uids 對實卷跑一次讀取；以非信任帳號嘗試改名／建檔，確認得 `EACCES` |
+| 正式來源卷有開啟所有權 | 本機觀察：使用者掛的映像預設忽略所有權，本 worktree 所在的外接卷也設了 `MNT_IGNORE_OWNERSHIP`；這類卷會被拒絕 | 安裝卡確認正式卷 `fstatfs` 無 `MNT_IGNORE_OWNERSHIP`（必要時由本人以 `diskutil enableOwnership` 開啟）後再接 |
 | macOS 非 root 只能掛在自己擁有的目錄上 | 平台前提，未實證 | 安裝卡以非信任帳號嘗試 `hdiutil attach -mountpoint` 到信任目錄，確認失敗 |
 | 跨身分權限：別的帳號受 `0750`／`0660` 擋住；reader 專用身分讀不到未核准資料 | 不可 sudo、不可建帳號或改 ACL；測試都在同一 uid | 建專用帳號後以 `sudo -u <未授權帳號>` 實測 connect 得 `EACCES`、讀未核准路徑失敗 |
 | 真未授權客戶端與伺服端冒名 | 無第二個 uid | 同上 |

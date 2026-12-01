@@ -303,6 +303,18 @@ class SourceBoundary(Codes, unittest.TestCase):
                  self.no_data_read():
                 self.assertCode(code, self.fake.root().read, 'site/current/status.json')
 
+    def test_layer_without_enforced_ownership_rejected_before_read(self):
+        # 檔案系統語義以注入模擬（真忽略所有權見 DiskImageVolume）；任一層不執行所有權都拒絕。
+        for target in [self.base / 'Volumes', self.volume, self.volume / 'site/current',
+                       self.volume / 'site/current/status.json']:
+            inode = os.stat(target).st_ino
+            real = rb.ownership_semantics
+
+            def semantics(fd, inode=inode):
+                return ('apfs', False) if os.fstat(fd).st_ino == inode else real(fd)
+            with mock.patch.object(rb, 'ownership_semantics', side_effect=semantics), self.no_data_read():
+                self.assertCode('ownership_not_enforced', self.fake.root().read, 'site/current/status.json')
+
     def test_trust_lost_during_final_verification_rejected(self):
         ancestor = self.base / 'Volumes'
         self.restore_modes(ancestor)
@@ -480,11 +492,42 @@ class TrustPrimitives(Codes, unittest.TestCase):
         finally:
             os.close(descriptor)
 
+    def test_private_temporary_directory_enforces_ownership(self):
+        base = os.path.realpath(tempfile.mkdtemp(prefix='ops53-own-'))
+        self.addCleanup(shutil.rmtree, base, True)
+        descriptor = os.open(base, rb.DIRECTORY_FLAGS)
+        try:
+            kind, enforced = rb.ownership_semantics(descriptor)
+        finally:
+            os.close(descriptor)
+        self.assertTrue(enforced, kind)
+
+    def test_undeterminable_ownership_fails_closed(self):
+        descriptor = os.open(tempfile.gettempdir(), rb.DIRECTORY_FLAGS)
+        os.close(descriptor)
+        self.assertEqual(rb.ownership_semantics(descriptor), (None, False))
+        self.assertCode('ownership_not_enforced', rb.require_ownership_enforced, descriptor)
+        with mock.patch.object(rb.sys, 'platform', 'freebsd14'):
+            self.assertEqual(rb.ownership_semantics(0), (None, False))
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'macOS statfs flags')
+    def test_darwin_ignore_ownership_flag_and_type_rules(self):
+        cases = [(b'apfs', 0, True), (b'hfs', 0, True), (b'apfs', rb.MNT_IGNORE_OWNERSHIP, False),
+                 (b'hfs', rb.MNT_IGNORE_OWNERSHIP | 0x1, False), (b'msdos', 0, False), (b'exfat', 0, False),
+                 (b'smbfs', 0, False), (b'', 0, False)]
+        for kind, flags, expected in cases:
+            fake = mock.Mock(f_fstypename=kind, f_flags=flags)
+            with mock.patch.object(rb, '_darwin_statfs', return_value=fake):
+                self.assertEqual(rb.ownership_semantics(0)[1], expected, (kind, flags))
+        with mock.patch.object(rb, '_darwin_statfs', side_effect=rb.BoundaryError('ownership_not_enforced')):
+            self.assertEqual(rb.ownership_semantics(0), (None, False))
+
     def test_sticky_exception_only_for_root_owned_non_final_directory(self):
         def run(rows):
             infos = [mock.Mock(st_uid=uid, st_mode=stat.S_IFDIR | mode) for uid, mode in rows]
             with mock.patch.object(rb.os, 'fstat', side_effect=lambda fd: infos[fd]), \
-                 mock.patch.object(rb, 'has_acl', return_value=False):
+                 mock.patch.object(rb, 'has_acl', return_value=False), \
+                 mock.patch.object(rb, 'ownership_semantics', return_value=('apfs', True)):
                 rb.require_trusted_chain(list(range(len(infos))), {0, 501}, ['bad'] * len(infos))
         run([(0, 0o755), (0, 0o1777), (501, 0o700)])  # 類似 Linux /tmp
         for rows in [[(0, 0o755), (0, 0o1777)],            # sticky 不能是最後一層
@@ -711,6 +754,19 @@ class SocketBoundary(Codes, unittest.TestCase):
         for target, code in [(self.base, 'socket_parent_untrusted'), (self.directory, 'socket_dir_identity')]:
             inode = os.stat(target).st_ino
             with mock.patch.object(rb, 'has_acl', side_effect=lambda fd: os.fstat(fd).st_ino == inode):
+                self.assertCode(code, self.endpoint().listen)
+        self.assertEqual([p.name for p in self.directory.iterdir()], [])
+
+    def test_socket_path_without_enforced_ownership_rejected(self):
+        self.directory.mkdir(mode=0o750)
+        os.chmod(self.directory, 0o750)
+        real = rb.ownership_semantics
+        for target, code in [(self.base, 'socket_parent_untrusted'), (self.directory, 'socket_dir_identity')]:
+            inode = os.stat(target).st_ino
+
+            def semantics(fd, inode=inode):
+                return ('apfs', False) if os.fstat(fd).st_ino == inode else real(fd)
+            with mock.patch.object(rb, 'ownership_semantics', side_effect=semantics):
                 self.assertCode(code, self.endpoint().listen)
         self.assertEqual([p.name for p in self.directory.iterdir()], [])
 
@@ -980,12 +1036,24 @@ class DiskImageVolume(SandboxRunner, unittest.TestCase):
                         '-volname', 'OPS53PUB', str(path)], check=True, timeout=120)
         return path
 
-    def attach(self, image):
-        result = subprocess.run([HDIUTIL, 'attach', '-nobrowse', '-noautoopen', '-mountroot', str(self.mountroot),
-                                 '-plist', str(image)], check=True, capture_output=True, timeout=120)
+    def attach(self, image, owners='on'):
+        # 所有權模式明確指定（hdiutil 對使用者掛的映像預設忽略所有權），並寫進測試輸出當收據。
+        result = subprocess.run([HDIUTIL, 'attach', '-nobrowse', '-noautoopen', '-owners', owners,
+                                 '-mountroot', str(self.mountroot), '-plist', str(image)],
+                                check=True, capture_output=True, timeout=120)
         entities = plistlib.loads(result.stdout)['system-entities']
         mount = os.path.realpath(next(e['mount-point'] for e in entities if 'mount-point' in e))
         self.attached.append(mount)
+        descriptor = os.open(mount, rb.DIRECTORY_FLAGS)
+        try:
+            raw = rb._darwin_statfs(descriptor, 'ownership_not_enforced')
+            kind, enforced = rb.ownership_semantics(descriptor)
+        finally:
+            os.close(descriptor)
+        sys.stderr.write(f'\n[APFS receipt] {image.name}: hdiutil -owners {owners}; f_fstypename={kind}; '
+                         f'f_flags={raw.f_flags:#x}; MNT_IGNORE_OWNERSHIP='
+                         f'{"set" if raw.f_flags & rb.MNT_IGNORE_OWNERSHIP else "clear"}; enforced={enforced}\n')
+        self.assertEqual(enforced, owners == 'on')
         return mount
 
     def detach(self, mount, force=False):
@@ -1042,6 +1110,28 @@ class DiskImageVolume(SandboxRunner, unittest.TestCase):
         with self.assertRaises(rb.BoundaryError) as caught:
             root.read('runs/attempts/0001.json')
         self.assertEqual(caught.exception.code, 'mount_identity_mismatch')
+
+    def test_volume_ignoring_ownership_rejected_before_read(self):
+        mount = self.attach(self.image('noowners'), owners='off')
+        build_source(Path(mount))
+        descriptor = os.open(mount, rb.DIRECTORY_FLAGS)
+        try:
+            uuid = rb.volume_identity(descriptor, mount, time.monotonic() + 30)['VolumeUUID']
+        finally:
+            os.close(descriptor)
+        before = fingerprint(mount)
+        real_read = os.read
+
+        def refuse_file_reads(fd, size):
+            # 只擋一般檔的讀取；diskutil 子行程的 pipe 照常。
+            if stat.S_ISREG(os.fstat(fd).st_mode):
+                raise AssertionError('no data read')
+            return real_read(fd, size)
+        with mock.patch.object(rb.os, 'read', side_effect=refuse_file_reads):
+            with self.assertRaises(rb.BoundaryError) as caught:
+                rb.SourceRoot(mount, uuid, APPROVED, trusted_uids=TRUSTED).read('runs/attempts/0001.json')
+        self.assertEqual(caught.exception.code, 'ownership_not_enforced')
+        self.assertEqual(fingerprint(mount), before)
 
 
 if __name__ == '__main__':

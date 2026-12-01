@@ -117,10 +117,9 @@ class _Statfs(ctypes.Structure):
                 ('f_flags_ext', ctypes.c_uint32), ('f_reserved', ctypes.c_uint32 * 7)]
 
 
-def fstatfs(descriptor):
-    """描述符所在掛載實例的掛載點、裝置與 fsid（macOS）。"""
-    require(sys.platform == 'darwin', 'volume_probe_unsupported')
-    require(ctypes.sizeof(_Statfs) == 2168, 'volume_probe_unsupported')
+def _darwin_statfs(descriptor, code):
+    require(sys.platform == 'darwin', code)
+    require(ctypes.sizeof(_Statfs) == 2168, code)
     libc = ctypes.CDLL(None, use_errno=True)
     try:
         function = libc['fstatfs$INODE64']
@@ -130,9 +129,53 @@ def fstatfs(descriptor):
     function.restype = ctypes.c_int
     result = _Statfs()
     if function(descriptor, ctypes.byref(result)) != 0:
-        raise BoundaryError('volume_changed')
+        raise BoundaryError(code)
+    return result
+
+
+def fstatfs(descriptor):
+    """描述符所在掛載實例的掛載點、裝置與 fsid（macOS）。"""
+    require(sys.platform == 'darwin', 'volume_probe_unsupported')
+    result = _darwin_statfs(descriptor, 'volume_changed')
     return {'mountPoint': os.fsdecode(result.f_mntonname), 'device': os.fsdecode(result.f_mntfromname),
             'fsid': tuple(result.f_fsid), 'type': os.fsdecode(result.f_fstypename)}
+
+
+# ---- 檔案系統的所有權語義 -----------------------------------------------------
+
+MNT_IGNORE_OWNERSHIP = 0x00200000  # macOS <sys/mount.h>；同值 MNT_UNKNOWNPERMISSIONS
+DARWIN_OWNERSHIP_TYPES = frozenset({'apfs', 'hfs'})
+# Linux f_type（<linux/magic.h>）：只收真正保存並執行 POSIX owner／mode 的本機檔案系統。
+LINUX_OWNERSHIP_TYPES = frozenset({0xEF53, 0x58465342, 0x9123683E, 0x01021994})  # ext2-4、xfs、btrfs、tmpfs
+
+
+def ownership_semantics(descriptor):
+    """描述符所在檔案系統的（類型, 是否執行 owner／mode）。無法判定時回（None, False）。
+
+    macOS：類型須為 apfs／hfs，且掛載旗標沒有 MNT_IGNORE_OWNERSHIP（忽略所有權時 st_uid
+    是合成值，權限判斷不看 owner）。Linux 只供離線測試：類型須在白名單。其他平台不判定。
+    """
+    try:
+        if sys.platform == 'darwin':
+            result = _darwin_statfs(descriptor, 'ownership_not_enforced')
+            kind = os.fsdecode(result.f_fstypename)
+            return kind, kind in DARWIN_OWNERSHIP_TYPES and not result.f_flags & MNT_IGNORE_OWNERSHIP
+        if sys.platform.startswith('linux'):
+            libc = ctypes.CDLL(None, use_errno=True)
+            buffer = ctypes.create_string_buffer(256)  # struct statfs 開頭是 f_type（long）
+            libc.fstatfs.argtypes = [ctypes.c_int, ctypes.c_void_p]
+            libc.fstatfs.restype = ctypes.c_int
+            if libc.fstatfs(descriptor, buffer) != 0:
+                return None, False
+            kind = ctypes.c_long.from_buffer(buffer).value & 0xFFFFFFFF
+            return hex(kind), kind in LINUX_OWNERSHIP_TYPES
+    except (BoundaryError, OSError, AttributeError):
+        return None, False
+    return None, False
+
+
+def require_ownership_enforced(descriptor, code='ownership_not_enforced'):
+    require(ownership_semantics(descriptor)[1], code)
 
 
 def diskutil_info(device, deadline):
@@ -241,7 +284,8 @@ def has_acl(descriptor):
 def require_trusted_chain(descriptors, trusted, codes):
     """信任前提：路徑上每一層只能由信任身分修改。
 
-    每一層：owner 屬於 trusted、沒有延伸 ACL、group／other 不可寫。唯一例外是 root 擁有
+    每一層：所在檔案系統確實執行 owner／mode（macOS 不得忽略所有權；判定不了即拒絕，
+    回 ownership_not_enforced）、owner 屬於 trusted、沒有延伸 ACL、group／other 不可寫。唯一例外是 root 擁有
     的 sticky 目錄（如 Linux /tmp）：他人可在其中建檔，但不能改名或刪除別人的項目，
     而下一層本身也必須由信任身分擁有（迴圈下一輪會檢查），且它不能是最後一層。
     codes[i] 是第 i 層不符時的拒絕碼。無法取樣即拒絕。
@@ -252,6 +296,8 @@ def require_trusted_chain(descriptors, trusted, codes):
             info = os.fstat(descriptor)
         except OSError:
             raise BoundaryError(code)
+        # owner／mode 只有在檔案系統真的執行所有權時才有意義，所以先驗。
+        require_ownership_enforced(descriptor)
         require(info.st_uid in trusted, code)
         require(not has_acl(descriptor), code)
         if info.st_mode & 0o022:
@@ -495,6 +541,7 @@ def send_all(connection, data, deadline):
 def trusted_ancestor(descriptor):
     """祖先目錄只能由 root 或本身分擁有，沒有延伸 ACL，且他人不可寫（root 擁有的 sticky 目錄除外）。"""
     info = os.fstat(descriptor)
+    require_ownership_enforced(descriptor, 'socket_parent_untrusted')
     require(stat.S_ISDIR(info.st_mode) and info.st_uid in {0, os.geteuid()}, 'socket_parent_untrusted')
     require(not has_acl(descriptor), 'socket_parent_untrusted')
     require(not info.st_mode & 0o022 or (info.st_mode & stat.S_ISVTX and info.st_uid == 0),
@@ -567,6 +614,7 @@ class SocketEndpoint:
         require(stat.S_ISDIR(info.st_mode) and info.st_uid == self.owner and info.st_gid == self.group
                 and stat.S_IMODE(info.st_mode) == SOCKET_DIR_MODE, 'socket_dir_identity')
         require(not has_acl(self._dir_fd), 'socket_dir_identity')
+        require_ownership_enforced(self._dir_fd, 'socket_dir_identity')
         try:
             named = os.stat(self.directory, follow_symlinks=False)
         except FileNotFoundError:
