@@ -1,9 +1,121 @@
-# OPS-53 第一階段：reader 在 macOS 的離線隔離驗證
+# OPS-53：reader 在 macOS 的離線驗證
 
-這裡只驗平台邊界，**不是 reader**。原 reader（`imap-monitor/assets/jcv-imap-reader.service`
-指向的 `scripts/imap/monitor-reader.mjs`）的原碼、依賴和協定測試不在本 repo，因此本階段
-不移植、不仿造 reader，也不定義 wire protocol。測試裡的 `FIXTURE_REQUEST` 只是 4 bytes
-觸發字。monitor／heartbeat、ledger-export、launchd 安裝都不在本階段。
+兩段：
+
+- **第一階段（PR #66）**：只驗平台邊界（`reader_boundary.py`），不是 reader。測試裡的
+  `FIXTURE_REQUEST` 只是 4 bytes 觸發字，不定義 wire protocol。
+- **續段（本節之後的「reader 移植」）**：按 HA 核准的固定封存，原樣收入上游 reader 原碼，
+  只換 macOS 路徑、卷查核與啟動邊界。
+
+monitor／heartbeat、ledger-export、launchd 安裝都不在這兩段。
+
+## reader 移植（續段）
+
+### 來源與釘選
+
+| 項目 | 值 |
+|---|---|
+| 來源 | HA 唯讀收據 `done-jcv-ops-ops53-source-intake.md` 點名的 monitor release `a9eb8d72…36e7ae` |
+| manifest | SHA-256 `4c7b1fbd058536809be1adbd21751fb115f150d6c5b2eda0328db5a4262cb8e5`，`imap.monitor-package/v1`，564 項 |
+| baseCommit | `6d09874ca91a5fb326236d14dd1997f5e2ae9dfe` |
+| 收入範圍 | `scripts/imap/monitor-reader.mjs` 依 manifest `imports` 的遞移閉包，共 17 檔，放在 `upstream/`，路徑與封存相同、bytes 未改 |
+| npm 依賴 | 不從封存複製 node_modules。`upstream/package-lock.json` 的版本、resolved、integrity 取自 manifest `npm`。`npm ci --ignore-scripts` 裝出的 537 檔，與 manifest 的 node_modules 項逐檔 SHA 相同（摘要寫在 `PIN.json`） |
+| 只登錄不收入 | `scripts/imap/monitor-deploy/contract.json`、`scripts/imap/units/jcv-imap-reader.service`（SHA 記在 `PIN.json` 的 `referenced`） |
+
+每份收入的檔都從封存逐層 `lstat`，不跟 symlink，確認是一般檔，再核 path、大小與 SHA。
+`reader_launch.py` 每次啟動前也重核一次（`verify_upstream`）；原碼或依賴不同就拒絕啟動。
+
+**baseCommit 的測試不能沿用**。jcv-courses `6d09874c` 沒有 `monitor-reader.mjs`；
+`production-monitor.mjs` 和多數閉包檔的 bytes 也與封存不同。`scripts/imap/{monitor,production-monitor}.test.mjs`
+測的是舊版，而且要 import 閉包外的 fixture（`test/core-fixtures.mjs`、`pipeline/assemble.mjs`、
+`pipeline/publish.mjs`）。收入這些等於擴大匯入，所以本段改用合成資料驗原契約。覆蓋差距見下。
+
+### 只換三件事
+
+| Linux（上游） | macOS（本段） |
+|---|---|
+| socket `/run/jcv-imap-reader/reader.sock`；root `/var/lib/jcv-imap`；site `/srv/jcv-imap/site` | 由 `reader_launch.py` 參數決定：socket 目錄任選（不得在卷內），root／site 是核准掛載點下的相對路徑。`reader-macos.mjs` 把它們傳給上游 `startReader({ socketFile, reader })` 與 `createLocalReader({ root, siteRoot })`；上游的 Linux 預設值沒有改，也不會被使用 |
+| systemd `ReadOnlyPaths`、`ProtectSystem=strict`、`RestrictAddressFamilies=AF_UNIX`、`IPAddressDeny=any` | `sandbox-exec` 規則 `reader_profile()`：全面禁寫，只留 socket 目錄；網路全禁，只留 socket 目錄內的 Unix socket bind／inbound；禁 fork，exec 只允許 node 本身；卷內整棵禁讀，只開放上游固定讀取範圍；producer lock 讀寫皆禁 |
+| `RuntimeDirectory=jcv-imap-reader`、`RuntimeDirectoryMode=0750`、`Group=jcv-imap-readers`、`UMask=0007` | `SocketEndpoint.open_directory()` 建立／核對 socket 目錄（祖先可信、0750、指定 group）；`umask 0o007`。macOS 新檔繼承目錄 group，所以 socket 的 group 是 reader 群組；mode 0660 由上游 `chmod` 決定 |
+| 無（Linux 不掛外接卷） | 卷查核：launcher 綁 VolumeUUID 與信任前提；reader 每個請求前後核掛載根描述符。詳見下節 |
+
+協定（一行 JSON `{"command"}` 進、一行 `{"data": base64}` 出、錯誤回 `{"error":"READER_UNAVAILABLE"}`）、
+指令白名單、讀取範圍、請求 256 bytes／回應 12 MiB 上限、20 秒逾時、16 連線上限、socket 已存在即拒絕：
+全部由上游原碼決定，本段沒有重寫。
+
+### 啟動邊界與卷查核
+
+`reader_launch.py` 依序做下面幾步，任何一步失敗都回 `READER_LAUNCH_REFUSED <代碼>`（結束碼 2），
+不建立 socket，也不 exec：
+
+1. 平台必須是 macOS。參數只收正規化路徑；socket 路徑不得超過 `sun_path` 上限
+   （`socket_path_too_long`）。
+2. `verify_upstream()`：17 檔與 node_modules 和釘選相同。
+3. 開掛載點：從 `/` 逐層 `O_NOFOLLOW`，必須是掛載根，以描述符取 VolumeUUID，與核准值比對
+   （`mount_missing`、`mount_identity_mismatch`）。
+4. 信任前提：`/` → 掛載根 → root／site，以及上游固定會開的 `state`、`runs`、`runs/attempts`、
+   `manifests`、`releases`（存在才驗）。每一層都要是執行所有權的 APFS，owner 在信任集合內、
+   沒有 ACL、他人不可寫（`ownership_not_enforced`、`mount_ancestor_untrusted`、`source_untrusted`）。
+5. socket 目錄：建立或核對，取 `reader.sock.lock`。lock 被別人持有時回 `socket_endpoint_live`。
+6. exec：`sandbox-exec -p <reader_profile> node reader-macos.mjs …`。掛載根描述符與 lock
+   描述符留給 reader，持有到結束。環境只留 `PATH=/usr/bin:/bin`、`LANG=C`。
+
+`reader-macos.mjs` 在 listen 前檢查一次；之後每個請求的讀取前後各檢查一次：
+
+- 手上的掛載根描述符 `fstat` 成功，且 `(dev, ino)` 等於 launcher 量到的值；
+- 掛載點路徑 `lstat` 是目錄、不是 symlink、同一 `(dev, ino)`；
+- 上一層的 `dev` 不同，也就是路徑仍是掛載根。
+
+不符時，該請求拒絕（讀後才發現的，資料丟棄）。reader 印出 `MONITOR_READER_VOLUME_CHANGED`，
+關閉 socket，以結束碼 1 停止；不重試，也不換來源。實測：強制卸載後，macOS 撤銷舊描述符
+（`fstat` 回 `EBADF`）；同一路徑再掛上同一或另一個卷，舊描述符也不會恢復。描述符開著時，
+一般卸載會因卷忙碌而失敗。
+
+上游 `createLocalReader` 讀檔時用逐層 `lstat`（不跟 symlink）加 `O_NOFOLLOW` 開檔，沒有
+`reader_boundary.SourceRoot` 的逐檔 fd 鏈複核。本段不改上游讀法；信任前提只在啟動時驗，
+請求時靠 sandbox 範圍與卷查核。這是沿用原協定的取捨，列在下方缺口。
+
+### reader 移植的測試與證據
+
+先在 `imap-monitor/macos/upstream` 跑 `npm ci --ignore-scripts`，再跑：
+
+- `node --test imap-monitor/macos/test_reader_port.mjs`
+- `python3 -B imap-monitor/macos/test_reader_launch.py`
+- 真卷：`OPS53_DISK_IMAGE=1 python3 -B imap-monitor/macos/test_reader_launch.py DiskImageReader`
+
+`scripts/check.py` 沒有納入這兩組（需要 `npm ci`；範圍限 `imap-monitor/macos/`）。CI 只做語法檢查。
+
+| 組 | 平台 | 證據 |
+|---|---|---|
+| `test_reader_port.mjs` 釘選 | macOS、Linux | 17 檔 bytes＝manifest；收入集合＝`monitor-reader.mjs` 的 manifest 閉包；原碼的靜態 import／re-export 與 manifest 一致，其餘相依都能對到原碼的 `new URL(...)` |
+| `test_reader_port.mjs` 協定 | macOS、Linux | 上游原 client 對上游原 server，真 Unix socket，合成資料：14 個固定指令逐 byte 相符（含要通過 packet schema 的 `latest`）；client 端拒非法指令且不連線；server 端拒非 JSON、多餘鍵、非白名單、路徑穿越、超過 256 bytes；中間層 symlink、`current` 指向非核准形式、缺檔、attempts 有不合格名稱都拒絕；範圍外的檔沒有任何指令讀得到；socket 已存在（檔或活端點）即拒絕且不刪。**這組的卷 guard 是注入的空函式**（只驗協定） |
+| `test_reader_port.mjs` 唯讀 | macOS、Linux | 掃過全部指令兩輪後，整棵合成來源的內容、mtime、ctime、mode 與 producer lock 都沒變 |
+| `test_reader_port.mjs` 卷 guard | macOS、Linux | 真 `fstat`／`lstat`：以 `/dev`（兩平台都是獨立掛載）驗通過；dev／ino 不符、描述符關閉、同名普通目錄、symlink、描述符指向別的目錄都拒絕。執行中違規：請求拒絕、只回報一次、socket 移除、卷恢復也不自動重開；讀後才違規時資料丟棄 |
+| `test_reader_launch.py` `UpstreamPin` | macOS、Linux（需 npm ci） | 釘選通過；lockfile 與 manifest `npm` 相同；原碼改 1 byte、換成 symlink、缺檔、node_modules 多檔或改檔、缺 node_modules 都拒絕 |
+| `ReadScope` | macOS、Linux | 讀取範圍剛好涵蓋上游固定讀取；鄰近路徑（`.bak`、子目錄、`notes.txt`、`latest.json`）不在範圍。規則內容；scope 重疊、lock 在範圍內、不安全字元都拒絕 |
+| `TrustedTree` | 執行所有權的檔案系統 | 真 `fstat`。測試輸出 `[TrustedTree fs]` 會印出實際的檔案系統類型；檔案系統不執行所有權時 skip，不算通過 |
+| `LaunchArguments` | macOS、Linux | 參數錯誤在探卷前拒絕；macOS 普通目錄回 `mount_missing`、不 exec；非 macOS 回 `platform_unsupported` |
+| `MacOSSandbox` | macOS | 真 `sandbox-exec`、真 `reader_profile`：上游 reader 在規則內服務全部 14 個指令；範圍外讀檔／stat、讀寫 lock、寫來源、在 socket 目錄外寫檔或 bind、TCP／TCP6／UDP、spawn 子行程都得 `EPERM`；有非 sandbox 對照 |
+| `DiskImageReader` | macOS＋`OPS53_DISK_IMAGE=1` | 暫存 APFS 映像（`-owners on`；每次掛載印 `[APFS receipt]`），經 `reader_launch.py` 真啟動：14 個指令相符、socket 0660、目錄 0750、group 正確；第二個啟動者 `socket_endpoint_live`；一般卸載被拒；SIGTERM 後結束碼 0、socket 移除；來源與 lock 未變。執行中強制卸載、執行中換第三個卷：請求拒絕、結束碼 1、`MONITOR_READER_VOLUME_CHANGED`。同名普通目錄 `mount_missing`、同路徑他卷 `mount_identity_mismatch`、不存在 `mount_missing`、`-owners off` `ownership_not_enforced`（不讀資料、不建 socket）；殘留 socket 時沿用上游拒絕啟動，且不刪它 |
+
+### reader 移植沒驗到的（mock 不算實機證據）
+
+| 未驗項 | 原因 | 後續驗證方式（HA 安裝卡） |
+|---|---|---|
+| 原 jcv-courses 協定測試 | baseCommit 的測試對應舊版原碼，且要閉包外 fixture；只用合成資料驗原契約 | 若 HA 能提供與封存 bytes 相同的測試檔與 fixture 固定來源，再補跑 |
+| 合成 attempts、`calls`、`quota`、`run` 的內容形狀 | reader 對這幾個指令只回原 bytes、不驗內容；合成內容只驗傳遞 | monitor 續段以合成舊 outbox 與 attempts 驗 monitor 端的解析 |
+| 正式身分：reader 專用帳號、客戶端群組、信任集合 | 不可 sudo、不可建帳號；測試都是同一 uid，信任集合含本身分 | 安裝卡建帳號後以 `sudo -u <未授權帳號>` 實測連線得 `EACCES`、讀範圍外失敗 |
+| 上游 reader 不核 peer uid，授權只靠 socket 0660＋目錄 0750＋group | 沿用原協定，不另加 | 安裝卡驗未授權帳號連不上 |
+| 請求時的信任前提（逐檔 fd 鏈複核） | 上游讀法沒有；啟動時驗、請求時靠 sandbox＋卷查核 | 安裝卡確認正式來源樹只由信任身分可改 |
+| launchd 下的 sandbox 與正式路徑 | 不碰 launchd | 安裝卡以真 plist 啟動後重跑拒絕項 |
+| 殘留 socket 的回收 | 上游與 Linux unit（`Restart=no`、`RuntimeDirectoryPreserve=yes`）都不自動清；本段照舊 | 安裝卡定義人工回收步驟 |
+| 單一 `read()` 卡在不可中斷 I/O | 上游沒有期限機制；本段不改 | 安裝卡以 launchd 監看並演練 |
+| 正式實卷熱插拔、網路卷 | 只用暫存映像 | 現場以實卷演練 |
+| producer 真實鎖語義 | 只用合成 lock 檔驗「讀不到、改不了、不變」 | ledger producer 原碼與鎖語義取得後驗證 |
+
+---
+
+# 第一階段（PR #66）：平台邊界
 
 | 檔案 | 用途 |
 |---|---|
@@ -135,5 +247,5 @@ Unix socket。
 | 單一 `read()` 卡在不可中斷 I/O（例如網路卷失聯） | 行程內無法取消；只做到期限內回應＋poisoned | 安裝卡以 launchd 監看 poisoned 後結束重啟，並以實卷演練 |
 | 真 `/Volumes/<卷>` 的外接或網路卷拔除、熱插拔換卷 | 不可存取真實卷；只用暫存映像 | 現場以實卷演練 |
 | launchd 下的 sandbox 與正式規則（來源樹以外的讀取未限制） | 不碰 launchd；sandbox 只用在測試子行程 | 安裝卡以真 plist 啟動後重跑拒絕項 |
-| 原 reader 協定、固定操作、資料範圍與原入口端到端 | 原碼未納入本 PR（續段） | reader 續段以原入口與原協定 fixture 重驗 |
+| 原 reader 協定、固定操作、資料範圍與原入口端到端 | 原碼未納入第一階段 | 已由上方「reader 移植（續段）」以原入口、合成資料重驗；剩餘缺口列在該節 |
 | producer 真實鎖語義 | 只用合成 lock 檔驗「讀不到、改不了、不變」 | ledger producer 原碼與鎖語義取得後驗證 |

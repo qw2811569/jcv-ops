@@ -1,0 +1,749 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "imap.packet/v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "releaseId",
+    "marketTradeDate",
+    "marketTradeDateLabel",
+    "evaluationDate",
+    "judgment",
+    "rubric",
+    "baselineRef",
+    "coverage",
+    "directions"
+  ],
+  "properties": {
+    "schema": {
+      "const": "imap.packet/v1"
+    },
+    "releaseId": {
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{4}-[0-9a-f]{8}$"
+    },
+    "marketTradeDate": {
+      "$ref": "#/$defs/date"
+    },
+    "marketTradeDateLabel": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}\\((Sun|Mon|Tue|Wed|Thu|Fri|Sat)\\)$"
+    },
+    "evaluationDate": {
+      "$ref": "#/$defs/date"
+    },
+    "judgment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "bundleId",
+        "sha256",
+        "approvedAt"
+      ],
+      "properties": {
+        "bundleId": {
+          "type": "string"
+        },
+        "sha256": {
+          "$ref": "#/$defs/hash"
+        },
+        "approvedAt": {
+          "$ref": "#/$defs/date"
+        }
+      }
+    },
+    "rubric": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "sha256"
+      ],
+      "properties": {
+        "version": {
+          "type": "string"
+        },
+        "sha256": {
+          "$ref": "#/$defs/hash"
+        }
+      }
+    },
+    "baselineRef": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "releaseId",
+            "marketTradeDate",
+            "judgmentSha256",
+            "rubricVersion"
+          ],
+          "properties": {
+            "releaseId": {
+              "type": "string"
+            },
+            "marketTradeDate": {
+              "$ref": "#/$defs/date"
+            },
+            "judgmentSha256": {
+              "$ref": "#/$defs/hash"
+            },
+            "rubricVersion": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "coverage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "directions",
+        "repriced",
+        "notRepriced"
+      ],
+      "properties": {
+        "directions": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "repriced": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "notRepriced": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "directions": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/direction"
+      }
+    }
+  },
+  "$defs": {
+    "date": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+    },
+    "hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "presented": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "exact",
+        "display"
+      ],
+      "properties": {
+        "exact": {
+          "type": "string",
+          "pattern": "^-?[0-9]+/[1-9][0-9]*$"
+        },
+        "display": {
+          "type": "string",
+          "pattern": "^-?[0-9]+\\.[0-9]{2}$"
+        }
+      }
+    },
+    "seat": {
+      "enum": [
+        "priority",
+        "watch",
+        "none"
+      ]
+    },
+    "before": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "total",
+        "rank",
+        "seat"
+      ],
+      "properties": {
+        "total": {
+          "type": "integer",
+          "minimum": -20,
+          "maximum": 100
+        },
+        "rank": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "seat": {
+          "$ref": "#/$defs/seat"
+        }
+      }
+    },
+    "threshold": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "bandPct",
+        "price",
+        "scoreAtOrBelow",
+        "scoreAbove"
+      ],
+      "properties": {
+        "bandPct": {
+          "enum": [
+            -40,
+            -30,
+            -20,
+            -10,
+            10,
+            20,
+            30,
+            40
+          ]
+        },
+        "price": {
+          "$ref": "#/$defs/presented"
+        },
+        "scoreAtOrBelow": {
+          "type": "integer",
+          "minimum": -20,
+          "maximum": 100
+        },
+        "scoreAbove": {
+          "type": "integer",
+          "minimum": -20,
+          "maximum": 100
+        }
+      }
+    },
+    "valuation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "method",
+        "quality",
+        "comparable",
+        "window",
+        "fairValue",
+        "upsidePct",
+        "bandPct",
+        "valuationScore",
+        "thresholds"
+      ],
+      "properties": {
+        "method": {
+          "enum": [
+            "pe",
+            "pb",
+            "conditional",
+            "none"
+          ]
+        },
+        "quality": {
+          "enum": [
+            "anchored",
+            "research",
+            null
+          ]
+        },
+        "comparable": {
+          "type": "boolean"
+        },
+        "window": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "fairValue": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/presented"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "upsidePct": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/presented"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "bandPct": {
+          "enum": [
+            -40,
+            -30,
+            -20,
+            -10,
+            10,
+            20,
+            30,
+            40,
+            null
+          ]
+        },
+        "valuationScore": {
+          "type": "integer",
+          "minimum": -20,
+          "maximum": 100
+        },
+        "thresholds": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/threshold"
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "method": {
+                "const": "none"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "fairValue": {
+                "type": "null"
+              },
+              "upsidePct": {
+                "type": "null"
+              },
+              "bandPct": {
+                "type": "null"
+              },
+              "valuationScore": {
+                "const": 0
+              },
+              "thresholds": {
+                "maxItems": 0
+              },
+              "comparable": {
+                "const": false
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "upsidePct": {
+                "$ref": "#/$defs/presented"
+              },
+              "fairValue": {
+                "$ref": "#/$defs/presented"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "direction": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "directionId",
+        "direction",
+        "status",
+        "representative",
+        "close",
+        "scores",
+        "seat",
+        "seatExclusions",
+        "valuation",
+        "majorGaps",
+        "factorGaps",
+        "expiry",
+        "headline",
+        "scenarios",
+        "rankingSensitivity",
+        "diff",
+        "sources",
+        "internalSourceCount"
+      ],
+      "properties": {
+        "directionId": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "direction": {
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "scored",
+            "provisional",
+            "initial"
+          ]
+        },
+        "representative": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "code",
+            "name"
+          ],
+          "properties": {
+            "code": {
+              "type": "string",
+              "pattern": "^[0-9]{4}$"
+            },
+            "name": {
+              "type": "string"
+            }
+          }
+        },
+        "close": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "value",
+            "date"
+          ],
+          "properties": {
+            "value": {
+              "type": "string",
+              "pattern": "^[0-9]+(?:\\.[0-9]+)?$"
+            },
+            "date": {
+              "$ref": "#/$defs/date"
+            }
+          }
+        },
+        "scores": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "total",
+            "rank",
+            "breakdown"
+          ],
+          "properties": {
+            "total": {
+              "type": "integer",
+              "minimum": -20,
+              "maximum": 100
+            },
+            "rank": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "breakdown": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "轉",
+                "缺",
+                "漲",
+                "財",
+                "valuation",
+                "catalyst"
+              ],
+              "properties": {
+                "轉": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 100
+                },
+                "缺": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 100
+                },
+                "漲": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 100
+                },
+                "財": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 100
+                },
+                "valuation": {
+                  "type": "integer",
+                  "minimum": -20,
+                  "maximum": 100
+                },
+                "catalyst": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 100
+                }
+              }
+            }
+          }
+        },
+        "seat": {
+          "$ref": "#/$defs/seat"
+        },
+        "seatExclusions": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "expiredEvidence",
+              "epsWindowStale"
+            ]
+          }
+        },
+        "valuation": {
+          "$ref": "#/$defs/valuation"
+        },
+        "majorGaps": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "factorGaps": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "factor",
+              "status",
+              "label"
+            ],
+            "properties": {
+              "factor": {
+                "enum": [
+                  "轉",
+                  "缺",
+                  "漲",
+                  "財"
+                ]
+              },
+              "status": {
+                "enum": [
+                  "pending",
+                  "outlook",
+                  "opposing",
+                  "not_applicable"
+                ]
+              },
+              "label": {
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "expiry": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "expired",
+            "epsWindowStale"
+          ],
+          "properties": {
+            "expired": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "epsWindowStale": {
+              "type": "boolean"
+            }
+          }
+        },
+        "headline": {
+          "type": "string",
+          "pattern": "^[^{}]*$"
+        },
+        "scenarios": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "label",
+              "purpose",
+              "adopted",
+              "fairValue",
+              "upsidePct"
+            ],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              },
+              "purpose": {
+                "enum": [
+                  "stress",
+                  "sensitivity"
+                ]
+              },
+              "adopted": {
+                "const": true
+              },
+              "fairValue": {
+                "$ref": "#/$defs/presented"
+              },
+              "upsidePct": {
+                "$ref": "#/$defs/presented"
+              }
+            }
+          }
+        },
+        "rankingSensitivity": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "versusCode",
+              "trigger",
+              "hypothetical",
+              "before",
+              "after",
+              "versusTotal",
+              "result"
+            ],
+            "properties": {
+              "versusCode": {
+                "type": "string"
+              },
+              "trigger": {
+                "type": "string"
+              },
+              "hypothetical": {
+                "type": "boolean"
+              },
+              "before": {
+                "type": "integer",
+                "minimum": -20,
+                "maximum": 100
+              },
+              "after": {
+                "type": "integer",
+                "minimum": -20,
+                "maximum": 100
+              },
+              "versusTotal": {
+                "type": "integer",
+                "minimum": -20,
+                "maximum": 100
+              },
+              "result": {
+                "enum": [
+                  "tie",
+                  "behind"
+                ]
+              }
+            }
+          }
+        },
+        "diff": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "reasons",
+            "before"
+          ],
+          "properties": {
+            "reasons": {
+              "type": "array",
+              "items": {
+                "enum": [
+                  "price",
+                  "judgment",
+                  "expiry",
+                  "new-filing",
+                  "rule"
+                ]
+              }
+            },
+            "before": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/before"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        },
+        "sources": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "scope",
+              "label",
+              "url"
+            ],
+            "properties": {
+              "scope": {
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              },
+              "url": {
+                "type": "string",
+                "pattern": "^https://"
+              }
+            }
+          }
+        },
+        "internalSourceCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "filingStatus": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "label",
+            "periodEnd",
+            "carryUntil"
+          ],
+          "properties": {
+            "label": {
+              "const": "財報：上季（新季尚未公布）"
+            },
+            "periodEnd": {
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+            },
+            "carryUntil": {
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+            }
+          }
+        }
+      }
+    }
+  }
+}
