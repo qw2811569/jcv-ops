@@ -176,6 +176,12 @@ def file_key(info):
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_nlink)
 
 
+def directory_keys(descriptors):
+    """沿途目錄（含掛載根）的身分與變更；rename、增刪項目都會動到 mtime／ctime。"""
+    return [(info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
+            for info in map(os.fstat, descriptors)]
+
+
 class SourceRoot:
     """綁定單一掛載點與 VolumeUUID 的唯讀來源；沒有替代來源參數。
 
@@ -211,10 +217,13 @@ class SourceRoot:
             os.close(parent)
 
     def _open_file(self, mount, parts, device, opened, max_bytes):
+        """回傳（檔 fd, 檔 stat, 沿途目錄 fd 清單；第一個是掛載根）。"""
         current = mount
+        directories = [mount]
         for part in parts[:-1]:
             current = open_component(part, DIRECTORY_FLAGS, current, 'source_missing', 'path_symlink')
             opened.append(current)
+            directories.append(current)
             require(os.fstat(current).st_dev == device, 'path_outside_volume')
         handle = open_component(parts[-1], os.O_RDONLY | os.O_NONBLOCK, current, 'source_missing', 'path_symlink')
         opened.append(handle)
@@ -223,7 +232,7 @@ class SourceRoot:
         require(info.st_dev == device, 'path_outside_volume')
         require(info.st_nlink == 1, 'source_hardlinked')
         require(info.st_size <= max_bytes, 'source_too_large')
-        return handle, info
+        return handle, info, directories
 
     def identity(self, deadline=None):
         """供呼叫端單獨檢查卷；回傳綁在描述符上的身分。"""
@@ -240,7 +249,8 @@ class SourceRoot:
         mount, ident = self._open_mount(deadline)
         opened = [mount]
         try:
-            handle, before = self._open_file(mount, parts, ident[2], opened, max_bytes)
+            handle, before, first_dirs = self._open_file(mount, parts, ident[2], opened, max_bytes)
+            route = directory_keys(first_dirs)
             data = bytearray()
             while True:
                 remaining(deadline, 'source_timeout')
@@ -262,6 +272,7 @@ class SourceRoot:
                 raise BoundaryError('volume_changed')
             require(len(data) == before.st_size and file_key(after) == file_key(before),
                     'source_changed_during_read')
+            require(directory_keys(first_dirs) == route, 'source_path_changed')
             # 描述符仍開啟時複核卷：同一掛載實例、同一 UUID／fsid。
             try:
                 facts = self._probe(mount, self.mount_point, deadline)
@@ -284,10 +295,14 @@ class SourceRoot:
             opened.append(again)
             require(ident_again == ident, 'volume_changed')
             try:
-                _, now = self._open_file(again, parts, ident[2], opened, max_bytes)
+                _, now, second_dirs = self._open_file(again, parts, ident[2], opened, max_bytes)
             except BoundaryError as error:
                 raise BoundaryError('source_path_changed') from error
             require(file_key(now) == file_key(before), 'source_path_changed')
+            # 重走的每一層與第一次相同，且在重走「結束後」兩組 fd 都未被改名或改內容：
+            # 複核途中換掉某層，舊 fd 的 ctime 會變。
+            require(directory_keys(second_dirs) == route and directory_keys(first_dirs) == route,
+                    'source_path_changed')
             remaining(deadline, 'source_timeout')
             return bytes(data)
         finally:
@@ -307,12 +322,14 @@ class SourceRoot:
                 result['error'] = error
         worker = threading.Thread(target=work, daemon=True)
         worker.start()
-        worker.join(max(0.0, deadline - time.monotonic()) + 0.05)
+        worker.join(max(0.0, deadline - time.monotonic()))
         if worker.is_alive():
             self._poisoned = True
             raise BoundaryError('source_timeout')
         if 'error' in result:
             raise result['error']
+        # 結果要在同一個絕對期限內取得才可用。
+        remaining(deadline, 'source_timeout')
         return result['data']
 
 
@@ -528,25 +545,36 @@ class SocketEndpoint:
             self.directory_identity()
             return self.socket_identity()
         except BaseException:
-            self.close()
+            # 清理失敗也不得蓋掉原本的初始化錯誤；close() 自己保證釋放 lock 與目錄 fd。
+            try:
+                self.close()
+            except Exception:  # noqa: BLE001
+                pass
             raise
 
     def close(self):
-        """只移除本次 bind 的 inode；釋放 lock 與目錄描述符。"""
-        if self.listener is not None:
-            self.listener.close()
-            self.listener = None
-        if self._bound is not None and self._dir_fd is not None:
-            info = self._entry()
-            if info is not None and stat.S_ISSOCK(info.st_mode) and (info.st_dev, info.st_ino) == self._bound:
-                os.unlink(self.name, dir_fd=self._dir_fd)
-        self._bound = None
-        if self._lock_fd is not None:
-            os.close(self._lock_fd)
-            self._lock_fd = None
-        if self._dir_fd is not None:
-            os.close(self._dir_fd)
-            self._dir_fd = None
+        """只移除本次 bind 的 inode；無論移除成功與否，都釋放 listener、lock 與目錄描述符。
+        移除失敗時在釋放後再拋出。"""
+        try:
+            try:
+                if self.listener is not None:
+                    self.listener.close()
+            finally:
+                self.listener = None
+            if self._bound is not None and self._dir_fd is not None:
+                info = self._entry()
+                if info is not None and stat.S_ISSOCK(info.st_mode) and (info.st_dev, info.st_ino) == self._bound:
+                    os.unlink(self.name, dir_fd=self._dir_fd)
+        finally:
+            self._bound = None
+            lock, self._lock_fd = self._lock_fd, None
+            directory, self._dir_fd = self._dir_fd, None
+            try:
+                if lock is not None:
+                    os.close(lock)
+            finally:
+                if directory is not None:
+                    os.close(directory)
 
     # 服務 -----------------------------------------------------------------
     def serve_one(self, handler):

@@ -200,8 +200,10 @@ class SourceBoundary(Codes, unittest.TestCase):
                 done.append(True)
                 os.rename(self.volume, self.base / 'Volumes' / 'PUB.old')
                 build_source(self.volume)
-        self.assertCode('volume_changed', self.fake.root().read, 'site/current/status.json',
-                        chunk=16, between_chunks=replace_mount)
+        # 舊掛載根被改名，fd 上的 ctime 先變（source_path_changed）；重走也會因 inode 不同擋下。
+        with self.assertRaises(rb.BoundaryError) as caught:
+            self.fake.root().read('site/current/status.json', chunk=16, between_chunks=replace_mount)
+        self.assertIn(caught.exception.code, {'source_path_changed', 'volume_changed'})
 
     def test_approved_path_replaced_during_read_rejected(self):
         target = self.volume / 'site/current/status.json'
@@ -229,6 +231,38 @@ class SourceBoundary(Codes, unittest.TestCase):
                 (self.volume / 'site/current/status.json').write_bytes(original)
         self.assertCode('source_path_changed', self.fake.root().read, 'site/current/status.json',
                         chunk=16, between_chunks=replace_parent)
+
+    def test_directory_replaced_during_post_read_recheck_rejected(self):
+        original = (self.volume / 'site/current/status.json').read_bytes()
+        real_open = rb.open_component
+        seen = []
+
+        def swap_on_second_walk(name, flags, directory, missing, symlink):
+            if name == 'status.json':
+                seen.append(True)
+                if len(seen) == 2:
+                    # 重走已開到上層目錄、尚未開檔時，把該層整個換掉。
+                    os.rename(self.volume / 'site/current', self.volume / 'site/old')
+                    (self.volume / 'site/current').mkdir()
+                    (self.volume / 'site/current/status.json').write_bytes(original)
+            return real_open(name, flags, directory, missing, symlink)
+        with mock.patch.object(rb, 'open_component', side_effect=swap_on_second_walk):
+            self.assertCode('source_path_changed', self.fake.root().read, 'site/current/status.json')
+        self.assertEqual(len(seen), 2)
+
+    def test_path_directory_change_during_read_fails_closed(self):
+        # 沿途目錄有任何增刪（含 producer 寫入同層新檔）都拒絕，由呼叫端重試。
+        done = []
+
+        def add_sibling():
+            if not done:
+                done.append(True)
+                time.sleep(0.01)
+                (self.volume / 'site/current/sibling.json').write_bytes(b'new\n')
+        self.assertCode('source_path_changed', self.fake.root().read, 'site/current/status.json',
+                        chunk=16, between_chunks=add_sibling)
+        self.assertEqual(self.fake.root().read('site/current/status.json'),
+                         (self.volume / 'site/current/status.json').read_bytes())
 
     def test_source_rewritten_during_read_rejected(self):
         target = self.volume / 'site/current/status.json'
@@ -301,7 +335,7 @@ class SourceBoundary(Codes, unittest.TestCase):
         # 模擬無法取消的 I/O：between_chunks 不看期限，一直卡住。
         self.assertCode('source_timeout', root.read_bounded, 'site/current/status.json',
                         time.monotonic() + 0.3, chunk=16, between_chunks=lambda: release.wait(10))
-        self.assertLess(time.monotonic() - started, 2)
+        self.assertLess(time.monotonic() - started, 0.5)  # 不超出同一個期限太多
         self.assertCode('source_poisoned', root.read, 'runs/attempts/0001.json')
         self.assertCode('source_poisoned', root.read_bounded, 'runs/attempts/0001.json', time.monotonic() + 1)
 
@@ -455,6 +489,39 @@ class SocketBoundary(Codes, unittest.TestCase):
             with self.assertRaises(PermissionError):
                 self.endpoint().listen()
         self.assertFalse(os.path.lexists(self.directory / 'reader.sock'))
+        self.assertTrue(self.endpoint().listen()['exists'])
+
+    @staticmethod
+    def open_descriptors():
+        return len(os.listdir('/dev/fd'))
+
+    def test_close_releases_lock_and_directory_even_if_unlink_fails(self):
+        endpoint = self.endpoint()
+        endpoint.listen()
+        baseline = None
+        with mock.patch.object(rb.os, 'unlink', side_effect=OSError(errno.EIO, 'fixture')):
+            with self.assertRaises(OSError):
+                endpoint.close()
+        self.assertIsNone(endpoint._lock_fd)
+        self.assertIsNone(endpoint._dir_fd)
+        self.assertIsNone(endpoint.listener)
+        baseline = self.open_descriptors()
+        # 同一行程內可立即重建；留下的舊 socket 走清舊流程。
+        again = self.endpoint()
+        self.assertTrue(again.listen()['exists'])
+        again.close()
+        self.assertEqual(self.open_descriptors(), baseline)
+
+    def test_failed_initialization_keeps_original_error_when_cleanup_also_fails(self):
+        baseline = self.open_descriptors()
+        endpoint = rb.SocketEndpoint(str(self.directory), self.gid, {self.uid})
+        with mock.patch.object(rb.os, 'chown', side_effect=PermissionError(errno.EPERM, 'init')), \
+             mock.patch.object(rb.os, 'unlink', side_effect=OSError(errno.EIO, 'cleanup')):
+            with self.assertRaises(PermissionError):
+                endpoint.listen()
+        self.assertIsNone(endpoint._lock_fd)
+        self.assertIsNone(endpoint._dir_fd)
+        self.assertEqual(self.open_descriptors(), baseline)
         self.assertTrue(self.endpoint().listen()['exists'])
 
     def test_socket_directory_identity_enforced(self):
@@ -641,33 +708,42 @@ class SandboxRunner:
         child = subprocess.Popen([SANDBOX, '-f', str(profile), sys.executable, '-B', str(Path(__file__).resolve()),
                                   CHILD, json.dumps(config)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.addCleanup(self.reap, child)
-        # READY 有期限；逾時就終止並附上 stderr。
-        selector = selectors.DefaultSelector()
-        selector.register(child.stdout, selectors.EVENT_READ)
+        # READY 有期限；失敗時 stderr 只從有界的 communicate() 取得。
         deadline = time.monotonic() + 15
         line = b''
-        while not line.endswith(b'\n'):
-            left = deadline - time.monotonic()
-            if left <= 0 or not selector.select(left):
-                self.reap(child)
-                self.fail('sandbox child not ready: ' + child.stderr.read().decode(errors='replace'))
-            block = os.read(child.stdout.fileno(), 1)
-            if not block:
-                self.reap(child)
-                self.fail('sandbox child exited: ' + child.stderr.read().decode(errors='replace'))
-            line += block
-        selector.close()
+        problem = None
+        selector = selectors.DefaultSelector()
+        try:
+            selector.register(child.stdout, selectors.EVENT_READ)
+            while not line.endswith(b'\n'):
+                left = deadline - time.monotonic()
+                if left <= 0 or not selector.select(left):
+                    problem = 'sandbox child not ready'
+                    break
+                block = os.read(child.stdout.fileno(), 1)
+                if not block:
+                    problem = 'sandbox child exited'
+                    break
+                line += block
+        finally:
+            selector.close()
+        if problem:
+            self.fail(problem + ': ' + self.reap(child).decode(errors='replace'))
         self.assertEqual(line.strip(), b'READY')
         return child, socket_dir / 'reader.sock'
 
     @staticmethod
     def reap(child):
+        """終止並回收子行程，回傳有界收集到的 stderr（收不到時為空）。"""
         if child.poll() is None:
             child.kill()
         try:
-            child.communicate(timeout=10)
-        except (ValueError, subprocess.TimeoutExpired):
-            pass
+            _, err = child.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            return b'<stderr unavailable: reap timeout>'
+        except ValueError:  # 已回收過，pipe 已關
+            return b''
+        return err or b''
 
     def finish(self, child):
         try:
