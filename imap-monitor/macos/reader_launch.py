@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """OPS-53 reader 續段：macOS 啟動邊界（只供離線驗證；不安裝、不接 launchd）。
 
-正式入口是 `reader_bootstrap.py`：它只用標準庫，先驗直譯器、runtime 前綴、node 與整棵程式樹，
-驗過才以同一直譯器 exec 本檔。本檔再依序驗，任何一步不符都回 `READER_LAUNCH_REFUSED <代碼>`
+正式入口鏈：`/usr/bin/perl reader_entry.pl service …`（直譯器啟動前先驗 Python 本體、整棵 runtime、
+bootstrap）→ `reader_bootstrap.py`（只用標準庫，驗直譯器、runtime、node、整棵程式樹）→ 本檔。本檔再依序驗，任何一步不符都回 `READER_LAUNCH_REFUSED <代碼>`
 （結束碼 2），不建 socket、不 exec：
 
 1. 參數與配置：路徑正規化；socket 目錄不得與程式樹、node／Python 前綴、來源卷互相包含（先比字串，
@@ -15,14 +15,18 @@
 6. 在 worker 規則內啟動 `reader_worker.mjs`，核 Node 版本、ajv 實際解析位置，以及上游確實拿到
    檔案系統替身（shim 自我測試）。
 7. 以 0660 直接 bind（`umask 0o117`），核端點型別、owner、group、mode、inode；**不 listen**。
-   交下描述符，在服務規則內 exec `reader_service.py`；服務接手後才 listen。交接失敗時，本檔回收
-   本次 inode、描述符與 worker。
+   本檔留下當監督程序：在服務規則內啟動 `reader_service.py` 子行程並交下描述符；服務 listen、確認
+   端點仍是本次 inode 後，經 ready pipe 回報 READY。READY 之前（含服務在接手前就結束、逾時），
+   由本檔回收本次 inode、描述符與 worker；之後轉送 SIGTERM／SIGINT，服務結束時再做一次只針對
+   本次 inode 的清理，並回傳服務的結束碼。
 """
 import argparse
 import hashlib
 import json
 import os
 import re
+import select
+import signal
 import socket
 import stat
 import subprocess
@@ -502,48 +506,95 @@ def prepare(args, probe=rb.volume_identity, timeout=60.0, program_root=HERE):
 
 
 def abandon(state):
-    """交接前（或交接失敗）回收本次的 worker、端點 inode、lock／目錄描述符與掛載根描述符。"""
+    """回收本次的 worker、端點 inode（只在仍是本次 bind 的 inode 時）、lock／目錄描述符與掛載根描述符。
+    可重複呼叫。"""
     try:
-        state['worker'].kill()
+        if state['worker'].poll() is None:
+            state['worker'].kill()
         state['worker'].wait()
     finally:
         try:
             state['endpoint'].close()
         finally:
-            try:
-                os.close(state['mountFd'])
-            except OSError:
-                pass
+            if state.get('mountFd') is not None:
+                try:
+                    os.close(state['mountFd'])
+                except OSError:
+                    pass
+                state['mountFd'] = None
 
 
-def launch(state, execve=os.execve):
-    """bind（0660、核端點、不 listen）→ 交下描述符 → 在服務規則內 exec。exec 之前任何失敗、
-    或 execve 本身失敗，都由本函式回收；exec 成功後由服務負責（服務接手失敗時同樣只移除本次 inode）。"""
+def _wait_ready(child, ready_fd, timeout):
+    """等服務經 ready pipe 送來 READY（listen 之後、端點仍是本次 inode）；服務先結束或逾時都回 False。"""
+    deadline = time.monotonic() + timeout
+    data = b''
+    while b'READY\n' not in data:
+        left = deadline - time.monotonic()
+        if left <= 0 or child.poll() is not None and not select.select([ready_fd], [], [], 0)[0]:
+            return False
+        if not select.select([ready_fd], [], [], min(left, 0.2))[0]:
+            continue
+        block = os.read(ready_fd, 64)
+        if not block:
+            return False
+        data += block
+    return True
+
+
+def supervise(state, spawn=subprocess.Popen, ready_timeout=30.0):
+    """監督程序：bind（0660、核端點、不 listen）→ 在服務規則內啟動服務子行程 → 等服務明確回報就緒。
+    就緒前（含服務在進入 run() 前就結束、sandbox-exec 或直譯器失敗、逾時），本程序負責回收本次
+    inode、描述符與 worker。就緒後轉送 SIGTERM／SIGINT，服務結束時再做一次只針對本次 inode 的清理
+    （服務已清理時不會動到任何東西），回傳服務的結束碼。lock 由本程序與服務一起持有到結束。"""
     endpoint, worker, config = state['endpoint'], state['worker'], state['config']
+    ready_r = ready_w = None
+    child = None
     try:
         bind_endpoint(endpoint)
+        ready_r, ready_w = os.pipe()
         config['bound'] = list(endpoint._bound)
         config['fds'].update({'listener': endpoint.listener.fileno(), 'socketDir': endpoint._dir_fd,
                               'lock': endpoint._lock_fd, 'workerIn': worker.stdin.fileno(),
-                              'workerOut': worker.stdout.fileno()})
-        for descriptor in config['fds'].values():
-            os.set_inheritable(descriptor, True)
+                              'workerOut': worker.stdout.fileno(), 'ready': ready_w})
         command = [SANDBOX_EXEC, '-p', state['serviceRules'], state['python'], '-I', '-B',
                    str(Path(state['programRoot']) / 'reader_service.py'), json.dumps(config)]
-        previous = os.umask(0o077)
         try:
-            execve(command[0], command, {'PATH': '/usr/bin:/bin', 'LANG': 'C'})
-        finally:
-            os.umask(previous)
-        raise rb.BoundaryError('service_exec_returned')
-    except BaseException as error:
+            child = spawn(command, pass_fds=tuple(config['fds'].values()), env={'PATH': '/usr/bin:/bin', 'LANG': 'C'},
+                          cwd='/', umask=0o077)
+        except OSError:
+            raise rb.BoundaryError('service_spawn_failed')
+        os.close(ready_w)
+        ready_w = None
+        # 本程序不再需要的描述符：listener、worker pipe、掛載根（服務已持有自己的副本）。
+        endpoint.listener.close()
+        endpoint.listener = None
+        worker.stdin.close()
+        worker.stdout.close()
+        os.close(state['mountFd'])
+        state['mountFd'] = None
+        if not _wait_ready(child, ready_r, ready_timeout):
+            raise rb.BoundaryError('service_not_ready')
+    except BaseException:
+        if child is not None and child.poll() is None:
+            child.kill()
+            child.wait()
+        for descriptor in (ready_r, ready_w):
+            if descriptor is not None:
+                os.close(descriptor)
         abandon(state)
-        if isinstance(error, OSError):
-            raise rb.BoundaryError('service_exec_failed')
         raise
+    os.close(ready_r)
+    print('MONITOR_READER_READY', file=sys.stderr, flush=True)
+    forward = lambda signum, _frame: child.poll() is None and child.send_signal(signum)  # noqa: E731
+    signal.signal(signal.SIGTERM, forward)
+    signal.signal(signal.SIGINT, forward)
+    try:
+        return child.wait()
+    finally:
+        abandon(state)
 
 
-def main(argv=None, execve=os.execve):
+def main(argv=None, spawn=subprocess.Popen):
     args = parse(sys.argv[1:] if argv is None else argv)
     if sys.platform != 'darwin':
         print('READER_LAUNCH_REFUSED platform_unsupported', file=sys.stderr)
@@ -559,7 +610,7 @@ def main(argv=None, execve=os.execve):
         abandon(state)
         return 0
     try:
-        return launch(state, execve)
+        return supervise(state, spawn)
     except rb.BoundaryError as error:
         print(f'READER_LAUNCH_REFUSED {error.code}', file=sys.stderr)
         return 2

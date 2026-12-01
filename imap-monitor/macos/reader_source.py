@@ -3,10 +3,11 @@
 
 服務只在上游原碼（worker）實際發出某個檔案系統呼叫時，才做對應的一個操作；不預讀：
 - `stat_entry`：上游的 `lstat`（只回類型與大小，不讀內容）；
-- `stat_file`：上游的 `open`＋`handle.stat()`（開檔並核身分，不讀內容）；
-- `read`：上游的 `handle.readFile()`，直接用 #66 `SourceRoot.read`，上限是上游剛核過的大小；
+- `open_file`：上游的 `open`＋`handle.stat()`（開檔並核身分，不讀內容），描述符留在請求內；
+- `read_open`：上游的 `handle.readFile()`，從同一個已驗描述符讀，上限是開檔時的大小；
 - `read_link`：上游的 `readlink`；
-- `list_directory`：上游的 `readdir`／`opendir`（只回名稱與類型）。
+- `list_directory`：上游的 `readdir`（只回名稱與類型）；
+- `open_directory`／`next_entry`：上游的 `opendir`，逐筆讀、上游拒絕即停止。
 
 每個操作都：從 `/` 逐層 `O_NOFOLLOW` 開到掛載根並確認是同一掛載實例；從掛載根逐層以描述符開到
 目標，每層同一裝置；操作前以手上 fd 驗信任前提，並取沿途目錄 key 當基準；操作後重走一次，
@@ -221,26 +222,63 @@ class VerifiedSource:
             return (_kind(before), before.st_size), None, False
         return self._bounded(lambda: self._op(parents, deadline, action), deadline)
 
-    def stat_file(self, relative, deadline):
-        """上游 open＋handle.stat()：開檔核身分（一般檔、同卷、st_nlink == 1、信任前提），不讀內容。"""
+    def open_file(self, relative, deadline):
+        """上游 open＋handle.stat()：開檔並核身分（一般檔、同卷、st_nlink == 1、信任前提），不讀內容。
+        回傳 OpenFile；之後的 read_open 一律用這個已驗的描述符（等同上游在同一 handle 上 stat 再 readFile）。"""
         parents, name = self._split(relative)
+        held = {}
 
         def action(directories, opened):
             handle = rb.open_component(name, os.O_RDONLY | os.O_NONBLOCK, directories[-1], 'source_missing',
                                        'path_symlink')
-            opened.append(handle)
+            held['fd'] = handle
             info = os.fstat(handle)
             rb.require(stat.S_ISREG(info.st_mode), 'source_not_regular_file')
             rb.require(info.st_dev == os.fstat(directories[0]).st_dev, 'path_outside_volume')
             rb.require(info.st_nlink == 1, 'source_hardlinked')
+            held['key'] = rb.file_key(info)
             return info.st_size, (name, handle), True
+        try:
+            size = self._bounded(lambda: self._op(parents, deadline, action), deadline)
+        except BaseException:
+            if 'fd' in held and not self.poisoned:
+                os.close(held['fd'])
+            raise
+        return OpenFile(relative, held['fd'], size, held['key'])
+
+    def read_open(self, handle, deadline):
+        """上游 handle.readFile()：從已驗的描述符讀，最多讀到開檔時的大小；讀前讀後 key 不變，
+        讀後再核路徑仍指向這個描述符（父子鏈、目錄基準與信任前提）。"""
+        rb.require(not handle.closed, 'handle_closed')
+        parents, name = self._split(handle.relative)
+
+        def action(directories, opened):
+            try:
+                rb.require(rb.file_key(os.fstat(handle.fd)) == handle.key, 'source_changed_during_read')
+                data = bytearray()
+                while len(data) <= handle.size:
+                    rb.remaining(deadline, 'source_timeout')
+                    block = os.pread(handle.fd, min(1 << 16, handle.size + 1 - len(data)), len(data))
+                    if not block:
+                        break
+                    data.extend(block)
+                rb.require(len(data) == handle.size, 'source_changed_during_read')
+                rb.require(rb.file_key(os.fstat(handle.fd)) == handle.key, 'source_changed_during_read')
+            except OSError:
+                raise rb.BoundaryError('volume_changed')  # 已驗的描述符讀不到：卷被撤銷
+            return bytes(data), (name, handle.fd), True
         return self._bounded(lambda: self._op(parents, deadline, action), deadline)
 
     def read(self, relative, max_bytes, deadline):
-        """上游 handle.readFile()：#66 SourceRoot.read，上限為上游剛核過的大小。"""
+        """按路徑一次讀完（#66 SourceRoot.read）；服務的請求路徑改用 open_file＋read_open。"""
         root = rb.SourceRoot(self.mount_point, self.volume_uuid, [relative], probe=self.probe,
                              mount_root=self.mount_root, trusted_uids=self.trusted)
         return self._bounded(lambda: root.read(relative, deadline=deadline, max_bytes=max_bytes), deadline)
+
+    def stat_file(self, relative, deadline):
+        handle = self.open_file(relative, deadline)
+        handle.close()
+        return handle.size
 
     def read_link(self, relative, deadline):
         """上游 readlink：symlink 本身也要由信任身分擁有，且最終父子鏈包含它。"""
@@ -270,7 +308,7 @@ class VerifiedSource:
         return self._bounded(lambda: self._op(parents, deadline, action), deadline)
 
     def list_directory(self, relative, limit, deadline):
-        """上游 readdir／opendir：排序後的（名稱, 類型）。超過 limit 項立即拒絕，不先收完整清單。"""
+        """上游 readdir（收完整清單後才驗）：排序後的（名稱, 類型）。超過 limit 項立即拒絕。"""
         parts = rb.validate_relative(relative)
 
         def action(directories, opened):
@@ -282,6 +320,72 @@ class VerifiedSource:
                     entries.append((entry.name, _kind(info)))
             return sorted(entries), None, False
         return self._bounded(lambda: self._op(parts, deadline, action), deadline)
+
+    def open_directory(self, relative, limit, deadline):
+        """上游 opendir（逐筆驗、第一筆不合格即停止）：只開目錄並核鏈，不先列任何項目。"""
+        parts = rb.validate_relative(relative)
+        held = {}
+
+        def action(directories, opened):
+            held['fd'] = os.dup(directories[-1])
+            held['key'] = rb.directory_keys([held['fd']])[0]
+            return None, None, False
+        try:
+            self._bounded(lambda: self._op(parts, deadline, action), deadline)
+        except BaseException:
+            if 'fd' in held and not self.poisoned:
+                os.close(held['fd'])
+            raise
+        return DirectoryStream(relative, held['fd'], held['key'], limit)
+
+    def next_entry(self, stream, deadline):
+        """回下一個（名稱, 類型），每次只讀一筆；列完時核目錄未變、路徑仍指向同一目錄，回 None。"""
+        rb.require(not stream.closed, 'handle_closed')
+        parts = rb.validate_relative(stream.relative)
+
+        def step():
+            if stream.iterator is None:
+                stream.iterator = os.scandir(stream.fd)
+            entry = next(stream.iterator, None)
+            if entry is not None:
+                stream.count += 1
+                rb.require(stream.count <= stream.limit, 'listing_too_large')
+                return entry.name, _kind(entry.stat(follow_symlinks=False))
+
+            def final(directories, opened):
+                rb.require(rb.directory_keys([stream.fd])[0] == stream.key, 'source_path_changed')
+                rb.require(rb.directory_keys([directories[-1]])[0][:2] == stream.key[:2], 'source_path_changed')
+                return None, None, False
+            self._op(parts, deadline, final)
+            return None
+        return self._bounded(step, deadline)
+
+
+class OpenFile:
+    """請求內的已驗檔案描述符（上游的 FileHandle）。"""
+
+    def __init__(self, relative, fd, size, key):
+        self.relative, self.fd, self.size, self.key, self.closed = relative, fd, size, key, False
+
+    def close(self):
+        if not self.closed:
+            self.closed = True
+            os.close(self.fd)
+
+
+class DirectoryStream:
+    """請求內的已驗目錄描述符（上游的 opendir 迭代器）。"""
+
+    def __init__(self, relative, fd, key, limit):
+        self.relative, self.fd, self.key, self.limit = relative, fd, key, limit
+        self.iterator, self.count, self.closed = None, 0, False
+
+    def close(self):
+        if not self.closed:
+            self.closed = True
+            if self.iterator is not None:
+                self.iterator.close()
+            os.close(self.fd)
 
 
 if __name__ == '__main__':

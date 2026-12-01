@@ -148,7 +148,8 @@ def _hash_fd(descriptor):
 
 def tree_digest(root, uids, code, allow_symlinks=False):
     """整棵樹的摘要：sha256(concat(相對路徑 NUL 內容 sha256（symlink 為 'link:'＋目標） LF))，依名稱排序。
-    每個目錄與檔都驗信任前提；symlink 只在 allow_symlinks 時接受（只核 owner，不跟隨）。"""
+    每個目錄與檔都驗信任前提；symlink 只在 allow_symlinks 時接受：核 owner，且實際目標存在、在樹內。
+    （reader_entry.pl 以同一演算法在直譯器啟動前先算一次。）"""
     top = open_trusted_directory(root, uids, code)
     lines = []
 
@@ -173,7 +174,11 @@ def tree_digest(root, uids, code, allow_symlinks=False):
                     os.close(handle)
             elif stat.S_ISLNK(info.st_mode) and allow_symlinks:
                 require(info.st_uid in uids, code)
-                lines.append(f'{relative}\0link:{os.readlink(name, dir_fd=directory)}\n')
+                target = os.readlink(name, dir_fd=directory)
+                # 實際目標必須存在且仍在同一棵樹內（因此也被本摘要涵蓋），不允許指到樹外。
+                resolved = os.path.realpath(os.path.join(root, os.path.dirname(relative), target))
+                require(resolved.startswith(root + '/') and os.path.lexists(resolved), 'runtime_symlink_outside')
+                lines.append(f'{relative}\0link:{target}\n')
             else:
                 raise Refused('program_tree_invalid' if not allow_symlinks else code)
     try:

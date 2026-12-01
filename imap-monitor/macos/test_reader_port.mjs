@@ -233,19 +233,34 @@ test('a full command sweep leaves the producer tree and the producer lock byte-f
 // 真正的服務以 fd-relative 邊界回答（test_reader_service.py）；這裡只驗 worker 端的行為。
 function localBroker(map) {
   const resolvePath = path => {
+    if (typeof path !== 'string') return null;
     for (const [virtual, real] of map) if (path === virtual || path.startsWith(virtual + '/')) return real + path.slice(virtual.length);
     return null;
   };
   const kind = info => (info.isSymbolicLink() ? 'symlink' : info.isFile() ? 'file' : info.isDirectory() ? 'dir' : 'other');
+  const handles = new Map();
   return async message => {
-    const real = resolvePath(message.path);
-    if (real === null) return { ok: false };
     try {
+      if (message.op === 'read' || message.op === 'close' || message.op === 'next' || message.op === 'closedir') {
+        const h = handles.get(message.handle);
+        if (!h) return { ok: false };
+        if (message.op === 'read') return { ok: true, data: readFileSync(h.real).toString('base64') };
+        if (message.op === 'next') return { ok: true, value: { entry: h.entries.length ? h.entries.shift() : null } };
+        handles.delete(message.handle);
+        return { ok: true, value: {} };
+      }
+      const real = resolvePath(message.path);
+      if (real === null) return { ok: false };
       if (message.op === 'lstat') { const info = lstatSync(real); return { ok: true, value: { kind: kind(info), size: info.size } }; }
-      if (message.op === 'open') { const info = lstatSync(real); if (!info.isFile()) return { ok: false }; return { ok: true, value: { size: info.size } }; }
-      if (message.op === 'read') return { ok: true, data: readFileSync(real).toString('base64') };
+      if (message.op === 'open') {
+        const info = lstatSync(real); if (!info.isFile()) return { ok: false };
+        const handle = handles.size + 100; handles.set(handle, { real });
+        return { ok: true, value: { size: info.size, handle } };
+      }
       if (message.op === 'readlink') return { ok: true, value: { target: (await import('node:fs')).readlinkSync(real) } };
-      if (message.op === 'list') return { ok: true, value: { entries: readdirSync(real, { withFileTypes: true }).map(e => [e.name, e.isSymbolicLink() ? 'symlink' : e.isFile() ? 'file' : e.isDirectory() ? 'dir' : 'other']).sort() } };
+      const entries = readdirSync(real, { withFileTypes: true }).map(e => [e.name, kind(e)]).sort();
+      if (message.op === 'list') return { ok: true, value: { entries } };
+      if (message.op === 'opendir') { const handle = handles.size + 100; handles.set(handle, { entries }); return { ok: true, value: { handle } }; }
     } catch { return { ok: false }; }
     return { ok: false };
   };
@@ -263,7 +278,7 @@ async function startWorker(t) {
     for (;;) {
       const message = await next();
       if (message.type === 'done') return { ...message, ops };
-      ops.push([message.op, message.path]);
+      ops.push([message.op, message.path ?? `#${message.handle}`]);
       child.stdin.write(JSON.stringify({ type: 'result', ...(await broker(message)) }) + '\n');
     }
   };
@@ -286,7 +301,7 @@ test('every fixed command returns the upstream bytes through IPC; release-path u
   for (const [command, data] of Object.entries(f.expected)) {
     const reply = await ask(command, LOGICAL, SITE_VIRTUAL, broker);
     assert.deepEqual(Buffer.from(reply.data, 'base64'), data, command);
-    for (const [, path] of reply.ops) assert(path === LOGICAL || path.startsWith(LOGICAL + '/') || path.startsWith(SITE_VIRTUAL), path);
+    for (const [, path] of reply.ops) assert(path.startsWith('#') || path === LOGICAL || path.startsWith(LOGICAL + '/') || path.startsWith(SITE_VIRTUAL), path);
   }
 });
 
@@ -307,10 +322,11 @@ test('upstream order: rejected steps stop further reads; latest ends with status
   const latest = await ask('latest', LOGICAL, SITE_VIRTUAL, broker);
   assert(latest.data);
   // 上游最後先重讀 status，再重查 current（currentId：lstat root／site／current 後 readlink）。
-  const reads = latest.ops.filter(op => op[0] === 'read');
-  assert.equal(reads.at(-1)[1], `${SITE_VIRTUAL}/status.json`);
+  const opens = latest.ops.filter(op => op[0] === 'open');
+  assert.equal(opens.at(-1)[1], `${SITE_VIRTUAL}/status.json`);
   assert.deepEqual(latest.ops.at(-1), ['readlink', `${SITE_VIRTUAL}/current`]);
-  assert(latest.ops.lastIndexOf(reads.at(-1)) < latest.ops.length - 1);
+  // 每次 open 之後都是 read 再 close（同一個 handle）。
+  latest.ops.forEach((op, i) => { if (op[0] === 'open') assert.deepEqual([latest.ops[i + 1][0], latest.ops[i + 2][0]], ['read', 'close']); });
   // UUID 不是 v4：上游在開檔前就拒絕，只做了 directory(root)。
   const attempt = await ask('attempt 00000000-0000-0000-0000-000000000000-start.json', LOGICAL, SITE_VIRTUAL, broker);
   assert.equal(attempt.data, undefined);
@@ -320,6 +336,16 @@ test('upstream order: rejected steps stop further reads; latest ends with status
   const broken = await ask('latest', LOGICAL, SITE_VIRTUAL, broker);
   assert.equal(broken.data, undefined);
   assert(!broken.ops.some(([, path]) => /manifests|release\.json|packet\.json/.test(path)), JSON.stringify(broken.ops));
+});
+
+test('opendir is consumed one entry at a time and closed as soon as upstream rejects an entry', async t => {
+  const f = await fixture(t, LOGICAL);
+  for (let i = 0; i < 5; i++) await writeFile(join(f.root, `runs/attempts/zz-unexpected-${i}.json`), '{}');
+  await writeFile(join(f.root, 'runs/attempts/00-unexpected.json'), '{}');  // 排序後第一筆就不合格
+  const { ask } = await startWorker(t);
+  const reply = await ask('attempt-files', LOGICAL, SITE_VIRTUAL, localBroker([[LOGICAL, f.root], [SITE_VIRTUAL, f.site]]));
+  assert.equal(reply.data, undefined);
+  assert.deepEqual(reply.ops.map(op => op[0]), ['lstat', 'lstat', 'lstat', 'opendir', 'next', 'closedir']);
 });
 
 test('worker rejects invalid commands and roots before any IPC', async t => {

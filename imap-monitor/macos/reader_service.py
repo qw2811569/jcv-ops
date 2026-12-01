@@ -35,9 +35,10 @@ import reader_source  # noqa: E402
 SITE_VIRTUAL = '/ops53-reader-site'  # 上游 siteRoot 的虛擬根；只用來對應到核准的 site 相對路徑
 MAX_ATTEMPT_FILES = 8192             # 上游 MAX_ATTEMPT_FILES
 MAX_RELEASES = 1024                  # 上游 release-ids 上限
-MAX_OPS = 64                         # 單一指令的檔案系統操作上限（latest 約 20 個）
+MAX_OPS = MAX_ATTEMPT_FILES + 64     # 單一指令的操作上限（attempt-files 逐筆列舉最多 8193 筆）
+MAX_HANDLES = 4                      # 單一指令同時開著的描述符上限
 MAX_IPC_LINE = 2 * rp.MAX_REPLY      # base64 後的單行上限
-WATCHDOG_GRACE = 2.0
+WATCHDOG_GRACE = 0.5
 
 
 class ServiceStop(Exception):
@@ -53,11 +54,16 @@ def _inside(path, base):
 
 
 class Worker:
-    """與 sandbox 內 Node worker 的 IPC；每次收送都受同一絕對期限約束。"""
+    """與 sandbox 內 Node worker 的 IPC。兩端都設為非阻塞，逐段收送；每一段都以同一個絕對期限
+    計算剩餘時間，worker 不消耗或不回應時在期限到時停止，不會卡在單次 read／write。"""
+
+    CHUNK = 1 << 16
 
     def __init__(self, request_fd, reply_fd):
         self.request_fd = request_fd
         self.reply_fd = reply_fd
+        os.set_blocking(request_fd, False)
+        os.set_blocking(reply_fd, False)
         self.buffer = b''
 
     def receive(self, deadline, limit=MAX_IPC_LINE):
@@ -65,7 +71,10 @@ class Worker:
             left = deadline - time.monotonic()
             if left <= 0 or not select.select([self.reply_fd], [], [], left)[0]:
                 raise ServiceStop('worker_timeout')
-            block = os.read(self.reply_fd, 1 << 16)
+            try:
+                block = os.read(self.reply_fd, self.CHUNK)
+            except BlockingIOError:
+                continue
             if not block:
                 raise ServiceStop('worker_exited')
             self.buffer += block
@@ -87,7 +96,9 @@ class Worker:
             if left <= 0 or not select.select([], [self.request_fd], [], left)[1]:
                 raise ServiceStop('worker_timeout')
             try:
-                view = view[os.write(self.request_fd, view):]
+                view = view[os.write(self.request_fd, view[:self.CHUNK]):]
+            except BlockingIOError:
+                continue
             except BrokenPipeError:
                 raise ServiceStop('worker_exited')
 
@@ -126,21 +137,44 @@ class Service:
             return MAX_RELEASES + 1
         raise rb.BoundaryError('path_not_approved')
 
-    def perform(self, message, opened, deadline):
-        op, path = message.get('op'), message.get('path')
-        relative = self._relative(path)
+    def _handle(self, handles, message, kind):
+        token = message.get('handle')
+        entry = handles.get(token) if isinstance(token, int) else None
+        rb.require(entry is not None and isinstance(entry, kind) and not entry.closed, 'handle_invalid')
+        return token, entry
+
+    def perform(self, message, handles, deadline):
+        op = message.get('op')
+        if op in {'read', 'close'}:
+            token, handle = self._handle(handles, message, reader_source.OpenFile)
+            self.operations.append((op, handle.relative))
+            if op == 'close':
+                handle.close()
+                return {'value': {}}
+            rb.require(message.get('size') == handle.size, 'read_size_mismatch')
+            return {'data': base64.b64encode(self.source.read_open(handle, deadline)).decode()}
+        if op in {'next', 'closedir'}:
+            token, stream = self._handle(handles, message, reader_source.DirectoryStream)
+            self.operations.append((op, stream.relative))
+            if op == 'closedir':
+                stream.close()
+                return {'value': {}}
+            entry = self.source.next_entry(stream, deadline)
+            return {'value': {'entry': list(entry) if entry else None}}
+        relative = self._relative(message.get('path'))
         self.operations.append((op, relative))
         if op == 'lstat':
             kind, size = self.source.stat_entry(relative, deadline)
             return {'value': {'kind': kind, 'size': size}}
-        if op == 'open':
-            size = self.source.stat_file(relative, deadline)
-            opened[path] = size
-            return {'value': {'size': size}}
-        if op == 'read':
-            size = message.get('size')
-            rb.require(isinstance(size, int) and opened.get(path) == size, 'read_without_open')
-            return {'data': base64.b64encode(self.source.read(relative, size, deadline)).decode()}
+        if op in {'open', 'opendir'}:
+            rb.require(sum(not h.closed for h in handles.values()) < MAX_HANDLES, 'too_many_handles')
+            if op == 'open':
+                handle = self.source.open_file(relative, deadline)
+            else:
+                handle = self.source.open_directory(relative, self._list_limit(relative), deadline)
+            token = len(handles) + 1
+            handles[token] = handle
+            return {'value': {'handle': token, **({'size': handle.size} if op == 'open' else {})}}
         if op == 'readlink':
             return {'value': {'target': self.source.read_link(relative, deadline)}}
         if op == 'list':
@@ -148,29 +182,34 @@ class Service:
         raise rb.BoundaryError('operation_not_allowed')
 
     def run_command(self, command, deadline):
-        """回傳上游產生的 bytes；上游拒絕時回 None。停止條件拋 ServiceStop。"""
+        """回傳上游產生的 bytes；上游拒絕時回 None。停止條件拋 ServiceStop。請求結束時釋放所有描述符。"""
         self.operations = []
-        opened = {}
-        self.worker.send({'type': 'request', 'command': command, 'root': self.logical_root, 'site': SITE_VIRTUAL},
-                         deadline)
-        for _ in range(MAX_OPS + 1):
-            message = self.worker.receive(deadline)
-            if message.get('type') == 'done':
-                if 'data' in message and isinstance(message['data'], str) and len(message) == 2:
-                    return base64.b64decode(message['data'], validate=True)
-                if 'error' in message and len(message) == 2:
-                    return None
-                raise ServiceStop('worker_protocol')
-            if message.get('type') != 'op':
-                raise ServiceStop('worker_protocol')
-            try:
-                result = {'type': 'result', 'ok': True, **self.perform(message, opened, deadline)}
-            except rb.BoundaryError as error:
-                if error.code in reader_source.STOP_CODES or self.source.poisoned:
-                    raise ServiceStop(error.code)
-                result = {'type': 'result', 'ok': False}
-            self.worker.send(result, deadline)
-        raise ServiceStop('worker_too_many_operations')
+        handles = {}
+        try:
+            self.worker.send({'type': 'request', 'command': command, 'root': self.logical_root, 'site': SITE_VIRTUAL},
+                             deadline)
+            for _ in range(MAX_OPS + 1):
+                message = self.worker.receive(deadline)
+                if message.get('type') == 'done':
+                    if 'data' in message and isinstance(message['data'], str) and len(message) == 2:
+                        return base64.b64decode(message['data'], validate=True)
+                    if 'error' in message and len(message) == 2:
+                        return None
+                    raise ServiceStop('worker_protocol')
+                if message.get('type') != 'op':
+                    raise ServiceStop('worker_protocol')
+                try:
+                    result = {'type': 'result', 'ok': True, **self.perform(message, handles, deadline)}
+                except rb.BoundaryError as error:
+                    if error.code in reader_source.STOP_CODES or self.source.poisoned:
+                        raise ServiceStop(error.code)
+                    result = {'type': 'result', 'ok': False}
+                self.worker.send(result, deadline)
+            raise ServiceStop('worker_too_many_operations')
+        finally:
+            if not self.source.poisoned:  # poisoned 時可能仍有執行緒卡在該描述符上，交由行程結束回收
+                for handle in handles.values():
+                    handle.close()
 
     def answer(self, command, deadline):
         """回傳要送出的整行回應；停止條件拋 ServiceStop（鎖存）。"""
@@ -246,13 +285,15 @@ class InheritedEndpoint(rb.SocketEndpoint):
         self._bound = tuple(bound)
 
 
+def _log(message):
+    """日誌放在可能阻塞的 I/O 之後，而且最多等 0.2 秒：stderr 卡住也不影響停止。"""
+    worker = threading.Thread(target=lambda: os.write(2, message.encode()), daemon=True)
+    worker.start()
+    worker.join(0.2)
+
+
 def emergency_cleanup(fds, bound, code):
-    """不經 Python 物件、只用描述符：關 listener、移除本次 inode，然後立即結束。"""
-    try:
-        sys.stderr.write(f'MONITOR_READER_STOPPED {code}\n')
-        sys.stderr.flush()
-    except Exception:  # noqa: BLE001
-        pass
+    """不經 Python 物件、只用描述符：先關 listener、移除本次 inode，再（有界地）寫日誌，然後立即結束。"""
     try:
         os.close(fds['listener'])
     except OSError:
@@ -263,7 +304,10 @@ def emergency_cleanup(fds, bound, code):
             os.unlink('reader.sock', dir_fd=fds['socketDir'])
     except OSError:
         pass
-    os._exit(1)
+    try:
+        _log(f'MONITOR_READER_STOPPED {code}\n')
+    finally:
+        os._exit(1)
 
 
 class _Terminate(Exception):
@@ -271,7 +315,9 @@ class _Terminate(Exception):
 
 
 def run(config):
-    """回傳結束碼：0 收到 SIGTERM／SIGINT；1 停止條件成立或啟動失敗。"""
+    """回傳結束碼：0 收到 SIGTERM／SIGINT；1 停止條件成立或啟動失敗。
+    就緒條件：listen 之後端點仍是本次 bind 的 inode，才經 ready pipe 告知監督程序；在那之前
+    socket 的清理責任仍在監督程序。"""
     fds, bound = config['fds'], config['bound']
     try:
         identity = config['volume']
@@ -279,7 +325,7 @@ def run(config):
                                      fds['listener'], fds['socketDir'], fds['lock'], bound, config['timeout'])
     except Exception:  # noqa: BLE001 — 接手失敗：仍由本行程回收本次端點
         emergency_cleanup(fds, bound, 'service_start_failed')
-    code = 0
+    code, reason = 0, None
     try:
         source = reader_source.VerifiedSource(
             config['mount'], identity['VolumeUUID'], config['trustedUids'],
@@ -301,26 +347,27 @@ def run(config):
         signal.signal(signal.SIGTERM, terminate)
         signal.signal(signal.SIGINT, terminate)
         endpoint.listener.listen(4)  # 服務接手完成才開始接受連線
-        endpoint.socket_identity()
-        sys.stderr.write('MONITOR_READER_READY\n')
-        sys.stderr.flush()
+        identity_now = endpoint.socket_identity()
+        rb.require(identity_now.get('exists') is True, 'reader_socket_identity')
+        os.write(fds['ready'], b'READY\n')
+        os.close(fds['ready'])
         while True:
             try:
                 endpoint.serve_one(handler)
             except ServiceStop as error:
-                sys.stderr.write(f'MONITOR_READER_STOPPED {error.code}\n')
-                code = 1
+                code, reason = 1, error.code
                 break
     except _Terminate:
         code = 0
     except Exception as error:  # noqa: BLE001
-        sys.stderr.write(f'MONITOR_READER_STOPPED {getattr(error, "code", "service_failed")}\n')
-        code = 1
+        code, reason = 1, getattr(error, 'code', 'service_failed')
     finally:
         try:
-            endpoint.close()
+            endpoint.close()  # 先關 listener、移除本次 inode
         except Exception:  # noqa: BLE001
             code = code or 1
+    if reason:
+        _log(f'MONITOR_READER_STOPPED {reason}\n')
     return code
 
 

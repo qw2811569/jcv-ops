@@ -48,6 +48,7 @@ RELEASE_ID = '20261022-1930-0a1b2c3d'
 ATTEMPT = '00000000-0000-4000-a000-000000000001'
 ROOT_REL, SITE_REL = 'producer', 'site'
 LOGICAL = '/var/lib/jcv-imap'
+PERL = '/usr/bin/perl'
 CLT_PYTHON = '/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python'
 
 
@@ -215,6 +216,14 @@ class Bootstrap(Codes, unittest.TestCase):
         if not enforced(str(self.base))[1]:
             self.skipTest('暫存目錄所在檔案系統不執行所有權')
 
+    def test_bootstrap_refuses_runtime_symlinks_that_leave_the_tree(self):
+        prefix = self.base / 'rt'
+        prefix.mkdir()
+        os.symlink('/etc/hosts', prefix / 'outside')
+        with self.assertRaises(boot.Refused) as caught:
+            boot.runtime_digest(str(prefix), TRUSTED)
+        self.assertEqual(caught.exception.code, 'runtime_symlink_outside')
+
     def test_bootstrap_imports_only_the_standard_library(self):
         source = (HERE / 'reader_bootstrap.py').read_text()
         imports = {line.split()[1].split('.')[0] for line in source.splitlines() if line.startswith(('import ', 'from '))}
@@ -245,6 +254,84 @@ class Bootstrap(Codes, unittest.TestCase):
         for bad in [argv + ['--python', '/y'], ['--trusted-uid', '99'] + argv[2:], ['--trusted-uid', 'x'] + argv[2:]]:
             with self.assertRaises(boot.Refused):
                 boot.verify(bad)
+
+
+@unittest.skipUnless(os.path.exists(PERL), '需要系統 perl')
+class Entry(Codes, unittest.TestCase):
+    """reader_entry.pl：直譯器啟動前的入口；摘要與 bootstrap 同一演算法。"""
+
+    def setUp(self):
+        fixed_umask(self)
+        self.base = Path(os.path.realpath(tempfile.mkdtemp(prefix='ops53-entry-')))
+        self.addCleanup(self._cleanup)
+        if not enforced(str(self.base))[1]:
+            self.skipTest('暫存目錄所在檔案系統不執行所有權')
+        self.prefix = self.base / 'rt'
+        (self.prefix / 'lib/sub').mkdir(parents=True)
+        (self.prefix / 'bin').mkdir()
+        (self.prefix / 'lib/a.py').write_text('a')
+        (self.prefix / 'lib/sub/b.so').write_bytes(b'\x00\x01')
+        os.symlink('../lib/a.py', self.prefix / 'bin/alias')
+
+    def _cleanup(self):
+        if sys.platform == 'darwin':
+            subprocess.run(['/bin/chmod', '-R', '-N', str(self.base)], capture_output=True)
+        shutil.rmtree(self.base, True)
+
+    def digest(self, path):
+        result = subprocess.run([PERL, str(HERE / 'reader_entry.pl'), 'digest', '--trusted-uid', '0',
+                                 '--trusted-uid', str(ME), '--path', str(path)], capture_output=True, timeout=60)
+        return result.returncode, (result.stdout or result.stderr).decode().strip()
+
+    def test_perl_digest_matches_the_bootstrap_digest(self):
+        self.assertEqual(self.digest(self.prefix), (0, boot.runtime_digest(str(self.prefix), TRUSTED)))
+
+    def test_symlink_targets_outside_the_tree_or_missing_are_refused_by_both(self):
+        for target in ['/etc/hosts', '../../outside', 'missing']:
+            os.unlink(self.prefix / 'bin/alias')
+            os.symlink(target, self.prefix / 'bin/alias')
+            self.assertEqual(self.digest(self.prefix), (2, 'READER_LAUNCH_REFUSED runtime_symlink_outside'), target)
+            with self.assertRaises(boot.Refused) as caught:
+                boot.runtime_digest(str(self.prefix), TRUSTED)
+            self.assertEqual(caught.exception.code, 'runtime_symlink_outside')
+
+    def test_writable_entries_and_untrusted_owners_are_refused(self):
+        os.chmod(self.prefix / 'lib/a.py', 0o666)
+        self.assertEqual(self.digest(self.prefix), (2, 'READER_LAUNCH_REFUSED runtime_untrusted'))
+        os.chmod(self.prefix / 'lib/a.py', 0o644)
+        result = subprocess.run([PERL, str(HERE / 'reader_entry.pl'), 'digest', '--trusted-uid', '0', '--path',
+                                 str(self.prefix)], capture_output=True, timeout=60)
+        self.assertEqual(result.stderr.decode().strip(), 'READER_LAUNCH_REFUSED runtime_untrusted')
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'macOS ACL（chmod +a）')
+    def test_extended_acl_is_refused_by_both_even_when_xattrs_hide_the_plus_sign(self):
+        target = self.prefix / 'lib/sub/b.so'
+        subprocess.run(['/usr/bin/xattr', '-w', 'com.ops53.test', 'v', str(target)], check=True)
+        subprocess.run(['/bin/chmod', '+a', 'everyone deny delete', str(target)], check=True)
+        self.assertEqual(self.digest(self.prefix), (2, 'READER_LAUNCH_REFUSED runtime_untrusted'))
+        with self.assertRaises(boot.Refused):
+            boot.runtime_digest(str(self.prefix), TRUSTED)
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'macOS mount 選項')
+    def test_file_systems_that_ignore_ownership_are_refused(self):
+        options = subprocess.run(['/sbin/mount'], capture_output=True, text=True).stdout
+        mount = subprocess.run(['/bin/df', '-P', str(HERE)], capture_output=True, text=True).stdout.splitlines()[-1].split(None, 5)[5]
+        if f' on {mount} (' not in options or 'noowners' not in options.split(f' on {mount} (')[1].split(')')[0]:
+            self.skipTest('worktree 所在卷有執行所有權（沒有 noowners 卷可驗）')
+        result = subprocess.run([PERL, str(HERE / 'reader_entry.pl'), 'digest', '--trusted-uid', '0', '--trusted-uid',
+                                 str(ME), '--path', str(HERE / 'upstream')], capture_output=True, timeout=60)
+        self.assertEqual(result.stderr.decode().strip(), 'READER_LAUNCH_REFUSED ownership_not_enforced')
+
+    def test_service_mode_refuses_before_running_python_when_pins_do_not_match(self):
+        python = os.path.realpath(sys.executable)
+        result = subprocess.run([PERL, str(HERE / 'reader_entry.pl'), 'service', '--trusted-uid', '0', '--trusted-uid',
+                                 str(ME), '--python', python, '--python-prefix', '/nonexistent', '--python-sha256', '0',
+                                 '--python-prefix-digest', '0', '--bootstrap-sha256', '0'], capture_output=True, timeout=60)
+        self.assertEqual(result.returncode, 2)
+        self.assertTrue(result.stderr.decode().startswith('READER_LAUNCH_REFUSED '), result.stderr)
+        for argv in [['nonsense'], ['service', '--trusted-uid', '99'], ['client', '--trusted-uid', 'x', '--']]:
+            result = subprocess.run([PERL, str(HERE / 'reader_entry.pl'), *argv], capture_output=True, timeout=60)
+            self.assertEqual(result.returncode, 2, argv)
 
 
 # ---- 配置、讀取範圍與規則 -------------------------------------------------------------
@@ -361,7 +448,7 @@ class LaunchArguments(Codes, unittest.TestCase):
                 '--socket-dir', '/r', '--socket-group', '0', '--allowed-uid', '0', '--trusted-uid', '0',
                 '--producer-lock', 'a/x.lock', '--node', '/x', '--node-sha256', '0', '--python', '/y', '--python-sha256', '0',
                 '--python-prefix', '/', '--python-prefix-digest', '0', '--program-digest', '0']
-        self.assertEqual(rl.main(argv, execve=lambda *a: self.fail('exec')), 2)
+        self.assertEqual(rl.main(argv, spawn=lambda *a, **k: self.fail('spawn')), 2)
 
 
 # ---- macOS sandbox ----------------------------------------------------------------------
@@ -616,9 +703,8 @@ class DiskImageReader(Codes, unittest.TestCase):
             subprocess.run([HDIUTIL, 'detach', '-quiet', '-force', mount], timeout=120)
         self.attached.clear()
 
-    def argv(self, mount, uuid, *extra, allowed=ME, digest=None, node_sha=None, entry='reader_bootstrap.py'):
-        # 正式入口：bootstrap 先驗直譯器、runtime 前綴、node 與程式樹，才 exec reader_launch.py。
-        return [self.python, '-I', '-B', str(self.program / entry), '--mount', mount, '--volume-uuid', uuid,
+    def launcher_args(self, mount, uuid, *extra, allowed=ME, digest=None, node_sha=None):
+        return ['--mount', mount, '--volume-uuid', uuid,
                 '--root', ROOT_REL, '--site', SITE_REL, '--logical-root', LOGICAL, '--socket-dir', str(self.socket_dir),
                 '--socket-group', str(os.getegid()), '--allowed-uid', str(allowed),
                 '--trusted-uid', '0', '--trusted-uid', str(ME), '--producer-lock', f'{ROOT_REL}/publisher.lock',
@@ -626,8 +712,14 @@ class DiskImageReader(Codes, unittest.TestCase):
                 '--python-sha256', sha_file(self.python), '--python-prefix', self.prefix,
                 '--python-prefix-digest', self.prefix_digest, '--program-digest', digest or self.digest, *extra]
 
+    def argv(self, mount, uuid, *extra, bootstrap_sha=None, **options):
+        # 正式入口鏈：/usr/bin/perl reader_entry.pl（直譯器啟動前）→ reader_bootstrap.py → reader_launch.py。
+        return [PERL, str(self.program / 'reader_entry.pl'), 'service', *self.launcher_args(mount, uuid, *extra, **options),
+                '--bootstrap-sha256', bootstrap_sha or sha_file(self.program / 'reader_bootstrap.py')]
+
     def launch(self, mount, uuid, **options):
-        child = subprocess.Popen(self.argv(mount, uuid, **options), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        child = subprocess.Popen(self.argv(mount, uuid, **options), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 start_new_session=True)
         self.addCleanup(reap, child)
         if not wait_ready(child):
             self.fail('reader not ready: ' + reap(child)[1].decode(errors='replace'))
@@ -739,52 +831,71 @@ class DiskImageReader(Codes, unittest.TestCase):
         write_fixture(Path(mount))
         self.assertEqual(self.refused(mount, uuid, digest='0' * 64), 'READER_LAUNCH_REFUSED program_digest_mismatch')
         self.assertEqual(self.refused(mount, uuid, node_sha='0' * 64), 'READER_LAUNCH_REFUSED runtime_digest_mismatch')
-        # 殘留 socket（前一個服務被強制結束；lock 已釋放）：沿用上游，拒絕啟動且不刪它。
+        # 殘留 socket（監督程序與服務整組被強制結束；lock 已釋放）：沿用上游，拒絕啟動且不刪它。
         child = self.launch(mount, uuid)
-        child.kill()
+        os.killpg(child.pid, signal.SIGKILL)
         child.wait(timeout=20)
+        time.sleep(0.5)
         self.assertTrue(stat.S_ISSOCK(os.lstat(self.socket).st_mode))
         self.assertEqual(self.refused(mount, uuid), 'READER_LAUNCH_REFUSED socket_exists')
         self.assertTrue(stat.S_ISSOCK(os.lstat(self.socket).st_mode))
 
-    def test_bootstrap_refuses_an_unpinned_interpreter_and_a_changed_runtime_prefix(self):
+    def test_entry_and_bootstrap_refuse_unpinned_interpreters_and_changed_runtime_or_bootstrap(self):
         mount, uuid = self.attach(self.image('first'))
         write_fixture(Path(mount))
-        argv = self.argv(mount, uuid)
-        other = [os.path.realpath(sys.executable)] + argv[1:]  # 以別的直譯器執行 bootstrap
+        # 直接以別的直譯器執行 bootstrap（略過 perl 入口）：bootstrap 自己也拒絕。
+        other = [os.path.realpath(sys.executable), '-I', '-B', str(self.program / 'reader_bootstrap.py'),
+                 *self.launcher_args(mount, uuid)]
         result = subprocess.run(other, capture_output=True, timeout=120)
         self.assertEqual((result.returncode, result.stderr.decode().strip().splitlines()[-1]),
                          (2, 'READER_LAUNCH_REFUSED runtime_not_running_python'))
+        self.assertEqual(self.refused(mount, uuid, bootstrap_sha='0' * 64), 'READER_LAUNCH_REFUSED program_digest_mismatch')
         self.prefix_digest = '0' * 64
         self.assertEqual(self.refused(mount, uuid), 'READER_LAUNCH_REFUSED runtime_digest_mismatch')
         self.assertFalse(self.socket.exists())
 
-    def test_failed_handover_reclaims_the_endpoint_descriptors_and_worker(self):
+    def test_service_that_dies_before_ready_is_cleaned_up_by_the_supervisor(self):
         mount, uuid = self.attach(self.image('first'))
         write_fixture(Path(mount))
-        args = rl.parse(self.argv(mount, uuid)[4:])
+        args = rl.parse(self.launcher_args(mount, uuid))
         state = rl.prepare(args, program_root=self.program)
         worker = state['worker']
+        seen = {}
 
-        def failing_exec(*_):
-            self.assertTrue(stat.S_ISSOCK(os.lstat(self.socket).st_mode))
+        def dying_service(command, **options):
+            seen['socket'] = stat.S_ISSOCK(os.lstat(self.socket).st_mode)
             # bind 了但尚未 listen：連不上（服務接手前不接受連線）。
             probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            with self.assertRaises(ConnectionRefusedError):
+            try:
                 probe.connect(str(self.socket))
-            probe.close()
-            raise OSError(errno.ENOEXEC, 'exec failed')
+                seen['connect'] = 'connected'
+            except ConnectionRefusedError:
+                seen['connect'] = 'refused'
+            finally:
+                probe.close()
+            # 模擬 sandbox-exec／直譯器在進入 reader_service.run() 前就結束（拿得到 fd 但不回報 READY）。
+            return subprocess.Popen([self.python, '-I', '-B', '-c', 'import sys; sys.exit(3)'], **options)
         with self.assertRaises(rb.BoundaryError) as caught:
-            rl.launch(state, execve=failing_exec)
-        self.assertEqual(caught.exception.code, 'service_exec_failed')
+            rl.supervise(state, spawn=dying_service, ready_timeout=10)
+        self.assertEqual(caught.exception.code, 'service_not_ready')
+        self.assertEqual(seen, {'socket': True, 'connect': 'refused'})
         self.assertFalse(self.socket.exists())
         self.assertIsNotNone(worker.poll())
-        # 交接失敗後可以正常重新啟動（沒有殘留端點或 lock）。
+        # spawn 本身失敗也一樣回收。
+        state = rl.prepare(args, program_root=self.program)
+
+        def failing_spawn(command, **options):
+            raise OSError(errno.ENOEXEC, 'spawn failed')
+        with self.assertRaises(rb.BoundaryError) as caught:
+            rl.supervise(state, spawn=failing_spawn)
+        self.assertEqual(caught.exception.code, 'service_spawn_failed')
+        self.assertFalse(self.socket.exists())
+        # 之後可以正常重新啟動（沒有殘留端點或 lock）。
         child = self.launch(mount, uuid)
         child.send_signal(signal.SIGTERM)
         child.communicate(timeout=30)
         self.assertEqual(child.returncode, 0)
-
+        self.assertFalse(self.socket.exists())
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
