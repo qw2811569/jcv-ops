@@ -5,14 +5,14 @@
 // test_reader_launch.py 的 DiskImageVolume。
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { closeSync, constants, lstatSync, openSync, readFileSync, readdirSync } from 'node:fs';
-import { lstat, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile, mkdir } from 'node:fs/promises';
+import { lstatSync, readFileSync, readdirSync } from 'node:fs';
+import { lstat, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { createGuardedReader, createVolumeGuard, startMacosReader, VOLUME_CHANGED } from './reader-macos.mjs';
+import { ajvResolution, serveCommand } from './reader_worker.mjs';
 import { writeProducerFixture, RELEASE_ID, ATTEMPT_ID } from './reader_port_fixture.mjs';
 import { createLocalReader } from './upstream/scripts/imap/production-monitor.mjs';
 import { createReaderClient, startReader, validCommand, READER_SOCKET } from './upstream/scripts/imap/monitor-reader.mjs';
@@ -28,16 +28,16 @@ async function temp(t) {
   return directory;
 }
 
-async function fixture(t) {
+async function fixture(t, logicalRoot) {
   const directory = await temp(t);
   const root = join(directory, 'vol/producer'), site = join(directory, 'vol/site');
-  const { expected, outside } = await writeProducerFixture(root, site);
+  const { expected, outside } = await writeProducerFixture(root, site, logicalRoot);
   return { directory, root, site, expected, outside, socketFile: join(directory, 'reader.sock') };
 }
 
-// guard 注入：這一組只驗協定與讀取範圍；卷查核另有真 fstat 測試。
-async function serve(t, f, guard = () => {}, onViolation = () => {}) {
-  const reader = createGuardedReader({ reader: createLocalReader({ root: f.root, siteRoot: f.site }), guard, onViolation });
+// 上游原 server 直接讀合成目錄（參考行為）。
+async function serve(t, f) {
+  const reader = createLocalReader({ root: f.root, siteRoot: f.site });
   const server = await startReader({ socketFile: f.socketFile, reader });
   t.after(() => server.close());
   return { server, client: createReaderClient({ socketFile: f.socketFile, timeoutMs: 5000 }) };
@@ -106,12 +106,14 @@ test('the vendored set is exactly the manifest import closure of monitor-reader.
   }
 });
 
-test('upstream Linux defaults are unchanged; macOS paths come only from startMacosReader arguments', () => {
+test('upstream Linux defaults are unchanged; the worker carries no Linux path', () => {
   assert.equal(READER_SOCKET, '/run/jcv-imap-reader/reader.sock');
   const source = readFileSync(join(UPSTREAM, 'scripts/imap/monitor-reader.mjs'), 'utf8');
   assert.match(source, /createLocalReader\(\{ siteRoot: '\/srv\/jcv-imap\/site' \}\)/);
-  const port = readFileSync(join(HERE, 'reader-macos.mjs'), 'utf8').split('\n').filter(line => !line.trimStart().startsWith('//')).join('\n');
-  assert.doesNotMatch(port, /\/srv\/jcv-imap|\/var\/lib\/jcv-imap|\/run\/jcv-imap/);
+  for (const name of ['reader_worker.mjs', 'reader_client.mjs']) {
+    const code = readFileSync(join(HERE, name), 'utf8').split('\n').filter(line => !line.trimStart().startsWith('//')).join('\n');
+    assert.doesNotMatch(code, /\/srv\/jcv-imap|\/var\/lib\/jcv-imap|\/run\/jcv-imap/, name);
+  }
 });
 
 // ---- 協定：正測 -------------------------------------------------------------------
@@ -224,85 +226,49 @@ test('a full command sweep leaves the producer tree and the producer lock byte-f
   assert.deepEqual(await readFile(f.outside.lock), lockBefore);
 });
 
-// ---- 卷查核（真 fstat／lstat） ------------------------------------------------------
+// ---- reader_worker.mjs：上游 createLocalReader 對快照執行 ------------------------------
 
-function mountRoot() {
-  // /dev 在 macOS（devfs）與 Linux（devtmpfs）都是獨立掛載；不是的平台就略過。
-  try { return lstatSync('/dev', { bigint: true }).dev !== lstatSync('/', { bigint: true }).dev ? '/dev' : null; } catch { return null; }
+// 合成目錄本身就是快照的形狀（<snapshot>/root、<snapshot>/site）。
+async function snapshotFixture(t, logicalRoot) {
+  const directory = await temp(t);
+  const snapshot = join(directory, 'snap');
+  const { expected } = await writeProducerFixture(join(snapshot, 'root'), join(snapshot, 'site'), logicalRoot);
+  return { snapshot, expected };
 }
 
-test('volume guard accepts the held mount-root descriptor only while the path still names it', { skip: mountRoot() ? false : '/dev 不是獨立掛載' }, async t => {
-  const fd = openSync('/dev', constants.O_RDONLY | constants.O_DIRECTORY);
-  t.after(() => { try { closeSync(fd); } catch {} });
-  const info = lstatSync('/dev', { bigint: true });
-  createVolumeGuard({ mountPoint: '/dev', fd, expected: { dev: info.dev, ino: info.ino } })();
-  // 身分不同（模擬換卷後的 dev／ino）。
-  assert.throws(() => createVolumeGuard({ mountPoint: '/dev', fd, expected: { dev: info.dev + 1n, ino: info.ino } })(), { message: VOLUME_CHANGED });
-  assert.throws(() => createVolumeGuard({ mountPoint: '/dev', fd, expected: { dev: info.dev, ino: info.ino + 1n } })(), { message: VOLUME_CHANGED });
-  // 描述符失效（強制卸載後 macOS 回 EBADF；這裡以關閉模擬）。
-  const guard = createVolumeGuard({ mountPoint: '/dev', fd, expected: { dev: info.dev, ino: info.ino } });
-  closeSync(fd);
-  assert.throws(guard, { message: VOLUME_CHANGED });
+test('worker returns the upstream bytes for every fixed command; release-path uses the logical root', async t => {
+  const logicalRoot = '/var/lib/jcv-imap';
+  const { snapshot, expected } = await snapshotFixture(t, logicalRoot);
+  for (const [command, data] of Object.entries(expected)) {
+    assert.deepEqual(await serveCommand({ snapshot, command, logicalRoot }), data, command);
+  }
+  assert.equal(JSON.parse(await serveCommand({ snapshot, command: `release-path ${RELEASE_ID}`, logicalRoot })).path,
+    `/var/lib/jcv-imap/site/releases/${RELEASE_ID}`);
 });
 
-test('volume guard refuses a same-name plain directory, a symlink and a descriptor for another directory', async t => {
-  const directory = await temp(t);
-  const plain = join(directory, 'vol'); await mkdir(plain);
-  const fd = openSync(plain, constants.O_RDONLY | constants.O_DIRECTORY); t.after(() => closeSync(fd));
-  const info = lstatSync(plain, { bigint: true });
-  // 同名普通目錄：與上一層同一裝置，不是掛載根。
-  assert.throws(() => createVolumeGuard({ mountPoint: plain, fd, expected: { dev: info.dev, ino: info.ino } })(), { message: VOLUME_CHANGED });
-  if (mountRoot()) {
-    const dev = lstatSync('/dev', { bigint: true });
-    const link = join(directory, 'link'); await symlink('/dev', link);
-    const devFd = openSync('/dev', constants.O_RDONLY | constants.O_DIRECTORY); t.after(() => closeSync(devFd));
-    assert.throws(() => createVolumeGuard({ mountPoint: link, fd: devFd, expected: { dev: dev.dev, ino: dev.ino } })(), { message: VOLUME_CHANGED });
-    // 路徑是真掛載根，但手上描述符是別的目錄。
-    assert.throws(() => createVolumeGuard({ mountPoint: '/dev', fd, expected: { dev: dev.dev, ino: dev.ino } })(), { message: VOLUME_CHANGED });
-  }
-  for (const bad of [{ mountPoint: 'relative', fd: 3 }, { mountPoint: '/', fd: 3 }, { mountPoint: '/a/', fd: 3 }, { mountPoint: '/a', fd: 1 }]) {
-    assert.throws(() => createVolumeGuard({ ...bad, expected: { dev: 1, ino: 1 } }), /MONITOR_READER_CONFIG_INVALID/);
+test('worker matches the upstream reader directly on the same tree (logical root = physical root)', async t => {
+  const { snapshot } = await snapshotFixture(t);
+  const direct = createLocalReader({ root: join(snapshot, 'root'), siteRoot: join(snapshot, 'site') });
+  for (const command of ['status', 'latest', 'attempt-files', 'release-ids', `release-path ${RELEASE_ID}`, `packet ${RELEASE_ID}`]) {
+    assert.deepEqual(await serveCommand({ snapshot, command, logicalRoot: join(snapshot, 'root') }), Buffer.from(await direct(command)), command);
   }
 });
 
-test('a volume violation mid-service rejects the request, reports once and stops the reader', async t => {
-  const f = await fixture(t);
-  let healthy = true, reports = 0;
-  const guard = () => { if (!healthy) throw Error(VOLUME_CHANGED); };
-  const { server, client } = await serve(t, f, guard, () => { reports++; server.close(); });
-  assert.deepEqual(await client('status'), f.expected.status);
-  healthy = false;
-  await assert.rejects(client('status'), /MONITOR_READER_UNAVAILABLE/);
-  assert.equal(reports, 1);
-  // 停止後 socket 由 Node 關閉時移除，之後任何請求都失敗；即使卷恢復也不自動重開。
-  healthy = true;
-  await assert.rejects(client('status'), /MONITOR_READER_UNAVAILABLE/);
-  await assert.rejects(lstat(f.socketFile), { code: 'ENOENT' });
+test('worker rejects invalid commands and requests, and upstream validation still applies', async t => {
+  const { snapshot } = await snapshotFixture(t);
+  const logicalRoot = '/var/lib/jcv-imap';
+  await assert.rejects(serveCommand({ snapshot, command: 'secret', logicalRoot }), /MONITOR_READER_INVALID/);
+  await assert.rejects(serveCommand({ snapshot: 'relative', command: 'status', logicalRoot }), /WORKER_REQUEST_INVALID/);
+  await assert.rejects(serveCommand({ snapshot, command: 'status', logicalRoot: '/' }), /WORKER_REQUEST_INVALID/);
+  await rm(join(snapshot, 'site/current'));
+  await symlink('../elsewhere', join(snapshot, 'site/current'));
+  await assert.rejects(serveCommand({ snapshot, command: 'latest', logicalRoot }));
+  await writeFile(join(snapshot, 'root/runs/attempts/unexpected.json'), '{}');
+  await assert.rejects(serveCommand({ snapshot, command: 'attempt-files', logicalRoot }));
 });
 
-test('a violation detected after the read discards the data', async t => {
-  const f = await fixture(t);
-  let calls = 0;
-  const guard = () => { if (++calls === 2) throw Error(VOLUME_CHANGED); };
-  const reader = createGuardedReader({ reader: createLocalReader({ root: f.root, siteRoot: f.site }), guard, onViolation: () => {} });
-  await assert.rejects(reader('status'), { message: VOLUME_CHANGED });
-  await assert.rejects(reader('status'), { message: VOLUME_CHANGED }); // 已違規：之後一律拒絕
-  assert.equal(calls, 2);
-});
-
-test('startMacosReader refuses roots outside the mount, a socket inside it and non-canonical paths', async t => {
-  const f = await fixture(t);
-  const mount = join(f.directory, 'vol');
-  const base = { socketFile: f.socketFile, mountPoint: mount, root: f.root, site: f.site, fd: 3, expected: { dev: 1, ino: 1 } };
-  for (const change of [{ root: f.directory }, { site: '/elsewhere/site' }, { root: mount }, { socketFile: join(mount, 'reader.sock') },
-    { root: f.root + '/' }, { site: 'relative' }, { socketFile: f.directory + '/../x.sock' }]) {
-    await assert.rejects(startMacosReader({ ...base, ...change }), /MONITOR_READER_CONFIG_INVALID/, JSON.stringify(change));
-  }
-  // 設定合格但掛載點不是掛載根：在 listen 之前就拒絕，不建立 socket。
-  const fd = openSync(mount, constants.O_RDONLY | constants.O_DIRECTORY); t.after(() => closeSync(fd));
-  const info = lstatSync(mount, { bigint: true });
-  await assert.rejects(startMacosReader({ ...base, fd, expected: { dev: info.dev, ino: info.ino } }), { message: VOLUME_CHANGED });
-  await assert.rejects(lstat(f.socketFile), { code: 'ENOENT' });
+test('ajv resolves to the pinned node_modules inside this program tree', () => {
+  assert.equal(ajvResolution(), join(UPSTREAM, 'node_modules/ajv/dist/2020.js'));
 });
 
 test('the fixture attempt name and release id satisfy the upstream patterns used by the sandbox scope', () => {

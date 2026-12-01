@@ -4,8 +4,9 @@
 
 - **第一階段（PR #66）**：只驗平台邊界（`reader_boundary.py`），不是 reader。測試裡的
   `FIXTURE_REQUEST` 只是 4 bytes 觸發字，不定義 wire protocol。
-- **續段（本節之後的「reader 移植」）**：按 HA 核准的固定封存，原樣收入上游 reader 原碼，
-  只換 macOS 路徑、卷查核與啟動邊界。
+- **續段（本節之後的「reader 移植」）**：按 HA 核准的固定封存，原樣收入上游 reader 原碼。
+  wire format、指令與讀取範圍沿用上游；macOS 這邊補上 #66 的防禦邊界：peer UID、fd-relative
+  來源、socket 生命週期、期限、sandbox，另外加上可信程式樹與 runtime。
 
 monitor／heartbeat、ledger-export、launchd 安裝都不在這兩段。
 
@@ -30,88 +31,128 @@ monitor／heartbeat、ledger-export、launchd 安裝都不在這兩段。
 測的是舊版，而且要 import 閉包外的 fixture（`test/core-fixtures.mjs`、`pipeline/assemble.mjs`、
 `pipeline/publish.mjs`）。收入這些等於擴大匯入，所以本段改用合成資料驗原契約。覆蓋差距見下。
 
-### 只換三件事
+**依賴範圍佐證（R1 minor）**：R0 曾讀過封存內 `node_modules/ajv/package.json` 的 `dependencies`
+欄位一次，超出施工單列明範圍；這項差異保留在 PR 紀錄。R1 改用允許來源補證、不再讀封存
+node_modules：`npm view ajv@8.20.0 dependencies dist.integrity`（registry）給出同樣四項範圍與同一
+integrity；`npm ci` 裝出的 `node_modules/ajv/package.json` SHA-256 `1f9033ee…7989`（4405 bytes）等於
+manifest 的同名項。
 
-| Linux（上游） | macOS（本段） |
+### 架構（R1）
+
+Node 取不到 kernel peer UID，也沒有 `openat`，無法在上游 Node 程式內守住 #66 的邊界。所以：
+
+| 元件 | 角色 |
 |---|---|
-| socket `/run/jcv-imap-reader/reader.sock`；root `/var/lib/jcv-imap`；site `/srv/jcv-imap/site` | 由 `reader_launch.py` 參數決定：socket 目錄任選（不得在卷內），root／site 是核准掛載點下的相對路徑。`reader-macos.mjs` 把它們傳給上游 `startReader({ socketFile, reader })` 與 `createLocalReader({ root, siteRoot })`；上游的 Linux 預設值沒有改，也不會被使用 |
-| systemd `ReadOnlyPaths`、`ProtectSystem=strict`、`RestrictAddressFamilies=AF_UNIX`、`IPAddressDeny=any` | `sandbox-exec` 規則 `reader_profile()`：全面禁寫，只留 socket 目錄；網路全禁，只留 socket 目錄內的 Unix socket bind／inbound；禁 fork，exec 只允許 node 本身；卷內整棵禁讀，只開放上游固定讀取範圍；producer lock 讀寫皆禁 |
-| `RuntimeDirectory=jcv-imap-reader`、`RuntimeDirectoryMode=0750`、`Group=jcv-imap-readers`、`UMask=0007` | `SocketEndpoint.open_directory()` 建立／核對 socket 目錄（祖先可信、0750、指定 group）；`umask 0o007`。macOS 新檔繼承目錄 group，所以 socket 的 group 是 reader 群組；mode 0660 由上游 `chmod` 決定 |
-| 無（Linux 不掛外接卷） | 卷查核：launcher 綁 VolumeUUID 與信任前提；reader 每個請求前後核掛載根描述符。詳見下節 |
+| `reader_service.py` | socket 端點與來源讀取。wire format 照上游；收送前 kernel peer UID 授權；共用絕對期限；來源只經 `reader_source.VerifiedSource` |
+| `reader_source.py` | 實際請求路徑上的 fd-relative 讀取：讀檔直接用 #66 `SourceRoot.read`，列目錄、讀 symlink、確認目錄補上同等邊界 |
+| `reader_worker.mjs` | sandbox 內的上游原碼：以上游 `createLocalReader` 對私有快照執行指令，回傳上游產生的 bytes |
+| `reader_client.py`／`reader_client.mjs` | requester 端（下一段 monitor 用）：連上後先核 reader 的 peer UID 再收送；介面與錯誤碼同上游 `createReaderClient` |
+| `reader_launch.py` | 啟動邊界：程式樹與 runtime、可寫目錄隔離、卷、socket、sandbox 自我檢查、worker 就緒，然後 exec 服務 |
 
-協定（一行 JSON `{"command"}` 進、一行 `{"data": base64}` 出、錯誤回 `{"error":"READER_UNAVAILABLE"}`）、
-指令白名單、讀取範圍、請求 256 bytes／回應 12 MiB 上限、20 秒逾時、16 連線上限、socket 已存在即拒絕：
-全部由上游原碼決定，本段沒有重寫。
+一次請求：accept → 核 peer UID → 期限內收一行 → 上游白名單 → 依指令從來源卷以 fd-relative
+讀出上游會用到的檔／清單／symlink，寫進私有工作目錄的快照 → worker 以上游原碼對快照執行
+→（`latest`）在來源上重讀比對 → 卷檢查 → 回應 → 清快照。
 
-### 啟動邊界與卷查核
+**沿用上游的**：wire format（一行 `{"command"}` 進、一行 `{"data": base64}` 出、錯誤
+`{"error":"READER_UNAVAILABLE"}`、256 bytes 請求上限、12 MiB 回應上限）、指令白名單、讀取範圍、
+指令語義與所有驗證（status、manifest、packet schema、current 指標、列舉上限）、已存在 socket
+即拒絕。`test_reader_service.py` 以同一組原始請求對照上游 `startReader`，回應逐 byte 相同。
 
-`reader_launch.py` 依序做下面幾步，任何一步失敗都回 `READER_LAUNCH_REFUSED <代碼>`（結束碼 2），
-不建立 socket，也不 exec：
+**刻意不同的**（都不改 wire format）：
+- `release-path`：上游以 root 組路徑，Linux 上 root 同時是邏輯根與讀取根。macOS 分開
+  `--logical-root`（回傳值）與 `--root`（實體讀取根，相對掛載點）。worker 先核上游輸出確是
+  「讀取根/site/releases/<id>」，再用同一個 `JSON.stringify` 換成邏輯根。
+- 服務一次處理一個連線（上游最多 16 個並行）；每個連線共用從 accept 起算的 20 秒絕對期限。
+- 上游 client 不核 reader 身分；macOS requester 要用 `reader_client.*`。上游原 client 仍能連
+  （wire 相容），但不算通過身分驗證。
 
-1. 平台必須是 macOS。參數只收正規化路徑；socket 路徑不得超過 `sun_path` 上限
-   （`socket_path_too_long`）。
-2. `verify_upstream()`：17 檔與 node_modules 和釘選相同。
-3. 開掛載點：從 `/` 逐層 `O_NOFOLLOW`，必須是掛載根，以描述符取 VolumeUUID，與核准值比對
-   （`mount_missing`、`mount_identity_mismatch`）。
-4. 信任前提：`/` → 掛載根 → root／site，以及上游固定會開的 `state`、`runs`、`runs/attempts`、
-   `manifests`、`releases`（存在才驗）。每一層都要是執行所有權的 APFS，owner 在信任集合內、
-   沒有 ACL、他人不可寫（`ownership_not_enforced`、`mount_ancestor_untrusted`、`source_untrusted`）。
-5. socket 目錄：建立或核對，取 `reader.sock.lock`。lock 被別人持有時回 `socket_endpoint_live`。
-6. exec：`sandbox-exec -p <reader_profile> node reader-macos.mjs …`。掛載根描述符與 lock
-   描述符留給 reader，持有到結束。環境只留 `PATH=/usr/bin:/bin`、`LANG=C`。
+### 啟動邊界
 
-`reader-macos.mjs` 在 listen 前檢查一次；之後每個請求的讀取前後各檢查一次：
+`reader_launch.py` 依序驗，任何一步不符都回 `READER_LAUNCH_REFUSED <代碼>`（結束碼 2），
+不建 socket、不 exec：
 
-- 手上的掛載根描述符 `fstat` 成功，且 `(dev, ino)` 等於 launcher 量到的值；
-- 掛載點路徑 `lstat` 是目錄、不是 symlink、同一 `(dev, ino)`；
-- 上一層的 `dev` 不同，也就是路徑仍是掛載根。
+1. 參數：路徑正規化；socket 路徑不超過 `sun_path`；至少一個 `--allowed-uid` 與 `--producer-lock`。
+2. 配置：socket 目錄、工作目錄互不包含，也不與程式樹、node／Python 前綴、來源卷互相包含
+   （`writable_overlap`）；lock 在卷內、不在讀取範圍（`sandbox_lock_*`）。
+3. 程式樹：本目錄從 `/` 起每一層、每個檔都要符合信任前提，不得有 symlink、hard link 或特殊檔。
+   整棵樹的摘要要等於 `--program-digest`；這個值由安裝卡記錄在外部（`program_digest_mismatch`）。
+   上游 17 檔與 node_modules 要和 `PIN.json` 相同。驗證與執行都指向同一棵樹。
+4. runtime：`--node`、`--python` 的每一層可信，檔案 SHA-256 等於 `--node-sha256`／`--python-sha256`
+   （`runtime_untrusted`、`runtime_digest_mismatch`）。macOS framework 版 Python 的 `bin/python3.x`
+   只是轉呼叫的 stub，sandbox 禁止再 exec，要用 `Python.app/Contents/MacOS/Python` 本體。
+5. 卷：掛載點從 `/` 逐層 `O_NOFOLLOW`，必須是掛載根，以描述符問 diskutil 比對 VolumeUUID；
+   root／site 與固定目錄驗信任前提。
+6. socket 目錄沿用 `SocketEndpoint`：祖先可信、0750、group，取 lock；已存在 socket 就拒絕且不刪
+   （`socket_exists`），lock 被占用回 `socket_endpoint_live`。工作目錄要是 0700 的空目錄。
+7. sandbox 自我檢查：在服務規則內實際讀寫每個 producer lock、寫程式樹，必須全部 EPERM。
+   lock 不存在時，讀取會先得 ENOENT，到不了 sandbox；建立仍必須 EPERM。
+8. 在 worker 規則內啟動 `reader_worker.mjs`，核它回報的 Node 版本（>=22）與 ajv 實際解析位置
+   （必須是本樹 `upstream/node_modules/ajv/dist/2020.js`）。
+9. `SocketEndpoint.listen()`：`umask 0o117` 直接 bind 成 0660；就緒前核端點型別、owner、group、
+   mode 與 inode。然後在服務規則內 exec `reader_service.py`，交下這些描述符：掛載根、listener、
+   socket 目錄、lock、worker pipe。
 
-不符時，該請求拒絕（讀後才發現的，資料丟棄）。reader 印出 `MONITOR_READER_VOLUME_CHANGED`，
-關閉 socket，以結束碼 1 停止；不重試，也不換來源。實測：強制卸載後，macOS 撤銷舊描述符
-（`fstat` 回 `EBADF`）；同一路徑再掛上同一或另一個卷，舊描述符也不會恢復。描述符開著時，
-一般卸載會因卷忙碌而失敗。
+**sandbox 規則**
+- 服務：全面禁寫，只留 socket 目錄與工作目錄；網路只收 socket 目錄內的 Unix 連線（實測
+  socket 目錄內 bind 也被允許，其他位置 bind 與對外連線都拒絕）；不 fork、不再 exec；卷內整棵
+  禁讀，只開放上游固定範圍；lock 讀寫皆禁。
+- worker：完全不寫、不開網路、不 fork／不再 exec；來源卷與 socket 目錄整棵禁讀。
+- 兩者對卷外的讀取都採預設允許（runtime 需要）；最小讀權由安裝卡以正式身分與規則驗。
 
-上游 `createLocalReader` 讀檔時用逐層 `lstat`（不跟 symlink）加 `O_NOFOLLOW` 開檔，沒有
-`reader_boundary.SourceRoot` 的逐檔 fd 鏈複核。本段不改上游讀法；信任前提只在啟動時驗，
-請求時靠 sandbox 範圍與卷查核。這是沿用原協定的取捨，列在下方缺口。
+**請求時的卷與停止條件**：VolumeUUID 只在啟動時用 diskutil 取得。之後每次讀取都從 `/` 重走
+到掛載根，並核兩件事：新開的掛載根與手上的掛載根描述符是同一 fsid；手上描述符的 `(dev, ino)`
+沒變。強制卸載後 macOS 會撤銷舊描述符（實測 `fstat` 得 `EBADF`），之後就算同一路徑再掛上卷
+也不會恢復。
+
+每個請求不論成敗，最後都再做一次卷檢查。服務遇到下列任一情況就印
+`MONITOR_READER_STOPPED <代碼>`，以結束碼 1 停止，只移除本次 bind 的 socket：
+- 卷失效；
+- 來源 I/O 逾期，該來源標成 poisoned；
+- worker 逾時、結束或協定錯誤；
+- 快照清不掉。
+
+SIGTERM／SIGINT 時結束碼是 0。
 
 ### reader 移植的測試與證據
 
 先在 `imap-monitor/macos/upstream` 跑 `npm ci --ignore-scripts`，再跑：
 
 - `node --test imap-monitor/macos/test_reader_port.mjs`
+- `python3 -B imap-monitor/macos/test_reader_service.py`
 - `python3 -B imap-monitor/macos/test_reader_launch.py`
 - 真卷：`OPS53_DISK_IMAGE=1 python3 -B imap-monitor/macos/test_reader_launch.py DiskImageReader`
 
-`scripts/check.py` 沒有納入這兩組（需要 `npm ci`；範圍限 `imap-monitor/macos/`）。CI 只做語法檢查。
+`scripts/check.py` 沒有納入這些（要先 `npm ci`；範圍限 `imap-monitor/macos/`）。CI 只做語法檢查。
 
 | 組 | 平台 | 證據 |
 |---|---|---|
-| `test_reader_port.mjs` 釘選 | macOS、Linux | 17 檔 bytes＝manifest；收入集合＝`monitor-reader.mjs` 的 manifest 閉包；原碼的靜態 import／re-export 與 manifest 一致，其餘相依都能對到原碼的 `new URL(...)` |
-| `test_reader_port.mjs` 協定 | macOS、Linux | 上游原 client 對上游原 server，真 Unix socket，合成資料：14 個固定指令逐 byte 相符（含要通過 packet schema 的 `latest`）；client 端拒非法指令且不連線；server 端拒非 JSON、多餘鍵、非白名單、路徑穿越、超過 256 bytes；中間層 symlink、`current` 指向非核准形式、缺檔、attempts 有不合格名稱都拒絕；範圍外的檔沒有任何指令讀得到；socket 已存在（檔或活端點）即拒絕且不刪。**這組的卷 guard 是注入的空函式**（只驗協定） |
-| `test_reader_port.mjs` 唯讀 | macOS、Linux | 掃過全部指令兩輪後，整棵合成來源的內容、mtime、ctime、mode 與 producer lock 都沒變 |
-| `test_reader_port.mjs` 卷 guard | macOS、Linux | 真 `fstat`／`lstat`：以 `/dev`（兩平台都是獨立掛載）驗通過；dev／ino 不符、描述符關閉、同名普通目錄、symlink、描述符指向別的目錄都拒絕。執行中違規：請求拒絕、只回報一次、socket 移除、卷恢復也不自動重開；讀後才違規時資料丟棄 |
-| `test_reader_launch.py` `UpstreamPin` | macOS、Linux（需 npm ci） | 釘選通過；lockfile 與 manifest `npm` 相同；原碼改 1 byte、換成 symlink、缺檔、node_modules 多檔或改檔、缺 node_modules 都拒絕 |
-| `ReadScope` | macOS、Linux | 讀取範圍剛好涵蓋上游固定讀取；鄰近路徑（`.bak`、子目錄、`notes.txt`、`latest.json`）不在範圍。規則內容；scope 重疊、lock 在範圍內、不安全字元都拒絕 |
-| `TrustedTree` | 執行所有權的檔案系統 | 真 `fstat`。測試輸出 `[TrustedTree fs]` 會印出實際的檔案系統類型；檔案系統不執行所有權時 skip，不算通過 |
-| `LaunchArguments` | macOS、Linux | 參數錯誤在探卷前拒絕；macOS 普通目錄回 `mount_missing`、不 exec；非 macOS 回 `platform_unsupported` |
-| `MacOSSandbox` | macOS | 真 `sandbox-exec`、真 `reader_profile`：上游 reader 在規則內服務全部 14 個指令；範圍外讀檔／stat、讀寫 lock、寫來源、在 socket 目錄外寫檔或 bind、TCP／TCP6／UDP、spawn 子行程都得 `EPERM`；有非 sandbox 對照 |
-| `DiskImageReader` | macOS＋`OPS53_DISK_IMAGE=1` | 暫存 APFS 映像（`-owners on`；每次掛載印 `[APFS receipt]`），經 `reader_launch.py` 真啟動：14 個指令相符、socket 0660、目錄 0750、group 正確；第二個啟動者 `socket_endpoint_live`；一般卸載被拒；SIGTERM 後結束碼 0、socket 移除；來源與 lock 未變。執行中強制卸載、執行中換第三個卷：請求拒絕、結束碼 1、`MONITOR_READER_VOLUME_CHANGED`。同名普通目錄 `mount_missing`、同路徑他卷 `mount_identity_mismatch`、不存在 `mount_missing`、`-owners off` `ownership_not_enforced`（不讀資料、不建 socket）；殘留 socket 時沿用上游拒絕啟動，且不刪它 |
+| `test_reader_port.mjs` | macOS、Linux | 釘選與閉包；上游原 client／server 的參考行為（直接讀合成目錄，沒有 macOS 邊界）；worker 對 14 個指令回上游 bytes、`release-path` 用邏輯根、與上游直讀同一棵樹結果相同、拒非法指令與請求、ajv 解析在本樹 |
+| `test_reader_service.py` `Protocol` | macOS、Linux | 經 peer-checked client 拿到 14 個指令的上游 bytes；上游原 client 可用；14 個指令加 14 個畸形請求，原始回應與上游 `startReader` 逐 byte 相同；白名單與上游 `validCommand` 逐例相同 |
+| `PeerIdentity` | macOS、Linux | 未授權 requester 拿不到任何 byte，也不觸發讀取；requester 預期的 reader uid 不符時一個 byte 都不送；Node requester wrapper 同樣核 uid。**同一 uid 模擬** |
+| `SourceBoundary` | macOS、Linux | 真 fd-relative 讀取：symlink、hard link、他人可寫、缺檔都拒絕且服務繼續；清單超過上限立即拒絕；檔案超過上限讀前拒絕；`latest` 在 worker 之後於來源重讀，內容變了就拒絕；全掃兩輪唯讀、快照清空。**卷身分與掛載根判斷是注入的 fake** |
+| `StopConditions` | macOS、Linux | 讀取失敗時，卷正常就照常服務，卷失效就停止（`volume_changed`）、socket 移除；來源 I/O 卡住時在期限內停止（`source_timeout`）；worker 不回應或結束時停止；慢速 requester 在共用期限被切斷，不觸發讀取 |
+| `test_reader_launch.py` `UpstreamPin`／`ProgramTree`／`Layout`／`ReadScope`／`LaunchArguments` | macOS、Linux | 釘選；程式樹摘要涵蓋每個檔，symlink、hard link、可寫層、非信任 owner 都拒絕；runtime 的 SHA 與信任前提；可寫目錄重疊、lock 必填與範圍；規則內容；參數錯誤在碰檔案或卷之前就拒絕 |
+| `MacOSSandbox` | macOS | 真 `sandbox-exec`。服務規則：範圍內可讀；範圍外讀／stat、lock 讀寫、寫來源、寫程式樹、寫其他位置、工作目錄 bind、對外 Unix 連線、TCP、spawn 都得 EPERM；繼承的 listener 可 accept。worker 規則：讀卷、讀 socket 目錄、任何寫入、TCP、spawn 都得 EPERM。自我檢查在規則放寬到可讀寫 lock 時拒絕 |
+| `DiskImageReader` | macOS＋`OPS53_DISK_IMAGE=1` | 程式樹複製到暫存 APFS 目錄；runtime 用 root 擁有的 CLT Python 與複製到可信暫存目錄的 node。暫存 APFS 映像經 launcher 真啟動：`--check-only` 收據、14 個指令、`release-path` 邏輯根、上游原 client 相容、requester uid 不符拒送、未授權 requester 被丟棄、第二個啟動者、一般卸載被拒、SIGTERM 後 socket／快照／worker 都清掉、來源與 lock 未變；執行中強制卸載、換卷都停止；缺卷、同名普通目錄、他卷、忽略所有權、程式摘要不符、runtime 摘要不符、殘留 socket 都拒絕 |
+
+**開發機 runtime 的實測結果**：nvm 的 node 在家目錄下，家目錄有 ACL；Homebrew Python 的 Cellar
+群組可寫。launcher 正確地以 `runtime_untrusted` 拒絕兩者。正式安裝要把 runtime 放在只有信任
+身分能改的位置。
 
 ### reader 移植沒驗到的（mock 不算實機證據）
 
 | 未驗項 | 原因 | 後續驗證方式（HA 安裝卡） |
 |---|---|---|
 | 原 jcv-courses 協定測試 | baseCommit 的測試對應舊版原碼，且要閉包外 fixture；只用合成資料驗原契約 | 若 HA 能提供與封存 bytes 相同的測試檔與 fixture 固定來源，再補跑 |
-| 合成 attempts、`calls`、`quota`、`run` 的內容形狀 | reader 對這幾個指令只回原 bytes、不驗內容；合成內容只驗傳遞 | monitor 續段以合成舊 outbox 與 attempts 驗 monitor 端的解析 |
-| 正式身分：reader 專用帳號、客戶端群組、信任集合 | 不可 sudo、不可建帳號；測試都是同一 uid，信任集合含本身分 | 安裝卡建帳號後以 `sudo -u <未授權帳號>` 實測連線得 `EACCES`、讀範圍外失敗 |
-| 上游 reader 不核 peer uid，授權只靠 socket 0660＋目錄 0750＋group | 沿用原協定，不另加 | 安裝卡驗未授權帳號連不上 |
-| 請求時的信任前提（逐檔 fd 鏈複核） | 上游讀法沒有；啟動時驗、請求時靠 sandbox＋卷查核 | 安裝卡確認正式來源樹只由信任身分可改 |
-| launchd 下的 sandbox 與正式路徑 | 不碰 launchd | 安裝卡以真 plist 啟動後重跑拒絕項 |
-| 殘留 socket 的回收 | 上游與 Linux unit（`Restart=no`、`RuntimeDirectoryPreserve=yes`）都不自動清；本段照舊 | 安裝卡定義人工回收步驟 |
-| 單一 `read()` 卡在不可中斷 I/O | 上游沒有期限機制；本段不改 | 安裝卡以 launchd 監看並演練 |
+| 跨身分：正式 reader／requester 帳號、群組、信任集合 | 不可 sudo、不可建帳號；peer UID 拒絕以同一 uid 模擬 | 安裝卡建帳號後，以 `sudo -u <未授權帳號>` 實測連線被丟棄、以錯誤 `--server-uid` 實測拒送 |
+| 正式程式樹與 runtime 的所有權、`--program-digest` 的保管位置 | 測試用暫存複本與本身分 | 安裝卡把程式樹與 runtime 裝在 root 擁有的路徑，摘要寫進 root 擁有的 launchd plist |
+| 卷外讀取的最小權限 | sandbox 對卷外讀取採預設允許 | 安裝卡以正式身分與規則驗 |
+| launchd 下的行為 | 不碰 launchd | 安裝卡以真 plist 啟動後重跑拒絕項 |
+| 殘留 socket 的回收 | 照上游拒絕啟動、不自動清 | 安裝卡定義人工回收步驟 |
+| 不可中斷 I/O 的實卷演練 | 只用注入的慢速 probe 驗「期限內停止」 | 安裝卡以 launchd 監看並以實卷演練 |
 | 正式實卷熱插拔、網路卷 | 只用暫存映像 | 現場以實卷演練 |
 | producer 真實鎖語義 | 只用合成 lock 檔驗「讀不到、改不了、不變」 | ledger producer 原碼與鎖語義取得後驗證 |
+| hard link | 沿用 #66：來源檔 `st_nlink` 必須是 1 | 若 producer 實際使用 hard link，要另議 |
 
 ---
 

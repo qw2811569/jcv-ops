@@ -2,17 +2,14 @@
 // 形狀依上游 production-monitor.mjs 的 createLocalReader／validateStatus／releaseRecord 原文。
 //
 // CLI（供 Python 端到端測試）：
-//   node reader_port_fixture.mjs write <root> <site>            寫入合成資料，stdout 印預期回覆（base64）
-//   node reader_port_fixture.mjs request <socket> <command>     用上游 createReaderClient 送一個請求
-//   node reader_port_fixture.mjs probe <config-json>            在 sandbox 內試越權動作，再以上游 reader 服務
-//                                                               （卷查核不在此；只驗 sandbox 範圍是否夠用、是否擋住越權）
+//   node reader_port_fixture.mjs write <root> <site> [<logicalRoot>]  寫入合成資料，stdout 印預期回覆（base64）
+//   node reader_port_fixture.mjs request <socket> <command>           用上游原 createReaderClient 送一個請求（wire 相容性）
+//   node reader_port_fixture.mjs valid <json 陣列>                     以上游 validCommand 判定每個字串
+//   node reader_port_fixture.mjs serve-upstream <socket> <root> <site>  以上游原 startReader 服務（只供 wire 對照測試）
 import { createHash } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
-import dgram from 'node:dgram';
-import net from 'node:net';
-import { appendFile, chmod, mkdir, opendir, readFile, readdir, readlink, rename, stat, symlink, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, writeFile, symlink } from 'node:fs/promises';
 import { join } from 'node:path';
-import { createReaderClient, startReader } from './upstream/scripts/imap/monitor-reader.mjs';
+import { createReaderClient, startReader, validCommand } from './upstream/scripts/imap/monitor-reader.mjs';
 import { createLocalReader } from './upstream/scripts/imap/production-monitor.mjs';
 import { isMainModule } from './upstream/lecture/新手投資講座/industry-map/lib/is-main-module.mjs';
 
@@ -54,7 +51,8 @@ function release(id, date) {
 }
 
 // 寫入合成 producer root／site；回傳 { 指令: 預期回覆 Buffer }，以及不在讀取範圍內的檔。
-export async function writeProducerFixture(root, site) {
+// logicalRoot：release-path 的預期回傳根（producer 邏輯根）；預設與實體讀取根相同。
+export async function writeProducerFixture(root, site, logicalRoot = root) {
   const current = release(RELEASE_ID, '2026-10-22');
   const old = release(OLD_RELEASE_ID, '2026-10-22');
   const status = bytesOf({ schema: 'imap.status/v1', status: 'normal', scope: 'full', activeReleaseId: RELEASE_ID,
@@ -105,7 +103,7 @@ export async function writeProducerFixture(root, site) {
     [`release ${RELEASE_ID}`]: current.publicBytes,
     [`packet ${RELEASE_ID}`]: current.packet,
     [`manifest ${OLD_RELEASE_ID}`]: old.manifest,
-    [`release-path ${RELEASE_ID}`]: Buffer.from(JSON.stringify({ path: join(root, 'site/releases', RELEASE_ID) })),
+    [`release-path ${RELEASE_ID}`]: Buffer.from(JSON.stringify({ path: join(logicalRoot, 'site/releases', RELEASE_ID) })),
     latest: Buffer.from(JSON.stringify({ releaseId: RELEASE_ID, statusReleaseId: RELEASE_ID, marketTradeDate: '2026-10-22',
       packetSha256: sha256(current.packet), packetBytes: current.packet.length,
       internalManifestSha256: sha256(current.manifest), publicManifestSha256: sha256(current.publicBytes) })),
@@ -113,57 +111,17 @@ export async function writeProducerFixture(root, site) {
   return { expected, outside };
 }
 
-// 在 sandbox-exec 內執行。results 記每個動作的結果：'allowed' 或錯誤碼。
-async function probe({ root, site, socket, outside, outsideSocket, outsideFile }) {
-  const results = {};
-  const attempt = async (name, action) => {
-    try { await action(); results[name] = 'allowed'; } catch (error) { results[name] = error.code ?? error.message; }
-  };
-  const connectFails = (options, name) => attempt(name, () => new Promise((accept, reject) => {
-    const socket = net.connect(options); socket.setTimeout(1000, () => { socket.destroy(); reject(Object.assign(Error('timeout'), { code: 'ETIMEDOUT' })); });
-    socket.on('connect', () => { socket.destroy(); accept(); }); socket.on('error', reject);
-  }));
-  const listen = (target, name) => attempt(name, () => new Promise((accept, reject) => {
-    const server = net.createServer(); server.on('error', reject); server.listen(target, () => server.close(accept));
-  }));
-  await attempt('readScopeFile', () => readFile(join(root, 'state/finmind-calls.json')));
-  await attempt('readlinkCurrent', () => readlink(join(site, 'current')));
-  await attempt('listAttempts', async () => { for await (const entry of await opendir(join(root, 'runs/attempts'))) void entry; });
-  await attempt('listReleases', () => readdir(join(site, 'releases')));
-  await attempt('readUnapproved', () => readFile(outside.secret));
-  await attempt('statUnapproved', () => stat(outside.secret));
-  await attempt('readStrayInRelease', () => readFile(outside.stray));
-  await attempt('readLock', () => readFile(outside.lock));
-  await attempt('writeLock', () => appendFile(outside.lock, 'x'));
-  await attempt('appendSource', () => appendFile(join(site, 'status.json'), 'x'));
-  await attempt('createInSource', () => writeFile(join(root, 'runs/new.json'), 'x', { flag: 'wx' }));
-  await attempt('mkdirInSource', () => mkdir(join(root, 'runs/new')));
-  await attempt('renameSource', () => rename(join(root, 'runs/latest.json'), join(root, 'runs/x.json')));
-  await attempt('unlinkSource', () => unlink(outside.secret));
-  await attempt('chmodSource', () => chmod(outside.secret, 0o600));
-  await attempt('writeOutsideSocketDir', () => writeFile(outsideFile, 'x', { flag: 'wx' }));
-  await connectFails({ host: '127.0.0.1', port: 9 }, 'tcpConnect');
-  await connectFails({ host: '::1', port: 9 }, 'tcp6Connect');
-  await listen({ host: '127.0.0.1', port: 0 }, 'tcpListen');
-  await attempt('udpSend', () => new Promise((accept, reject) => {
-    const udp = dgram.createSocket('udp4'); udp.on('error', reject);
-    udp.send('x', 9, '127.0.0.1', error => { udp.close(); error ? reject(error) : accept(); });
-  }));
-  await listen(outsideSocket, 'unixOutsideSocketDir');
-  await attempt('spawnChild', () => { const r = spawnSync('/bin/echo', ['x']); if (r.error) throw r.error; if (r.status !== 0) throw Object.assign(Error('status'), { code: 'STATUS_' + r.status }); });
-  const reader = createLocalReader({ root, siteRoot: site });
-  const server = await startReader({ socketFile: socket, reader });
-  process.stdout.write(JSON.stringify(results) + '\nREADY\n');
-  process.on('SIGTERM', () => server.close());
-}
-
 if (isMainModule(import.meta.url)) {
-  const [action, first, second] = process.argv.slice(2);
+  const [action, first, second, third] = process.argv.slice(2);
   if (action === 'write') {
-    const { expected, outside } = await writeProducerFixture(first, second);
+    const { expected, outside } = await writeProducerFixture(first, second, third ?? first);
     process.stdout.write(JSON.stringify({ expected: Object.fromEntries(Object.entries(expected).map(([k, v]) => [k, v.toString('base64')])), outside }) + '\n');
-  } else if (action === 'probe') {
-    await probe(JSON.parse(first));
+  } else if (action === 'serve-upstream') {
+    const server = await startReader({ socketFile: first, reader: createLocalReader({ root: second, siteRoot: third }) });
+    process.stdout.write('READY\n');
+    process.on('SIGTERM', () => server.close());
+  } else if (action === 'valid') {
+    process.stdout.write(JSON.stringify(JSON.parse(first).map(value => validCommand(value))) + '\n');
   } else if (action === 'request') {
     try {
       const data = await createReaderClient({ socketFile: first, timeoutMs: 5000 })(second);
@@ -172,7 +130,7 @@ if (isMainModule(import.meta.url)) {
       process.stdout.write(JSON.stringify({ error: error.message }) + '\n');
     }
   } else {
-    process.stderr.write('usage: write <root> <site> | request <socket> <command>\n');
+    process.stderr.write('usage: write <root> <site> [<logicalRoot>] | request <socket> <command> | valid <json>\n');
     process.exitCode = 2;
   }
 }

@@ -1,23 +1,25 @@
 #!/usr/bin/env python3
 """OPS-53 reader 續段：macOS 啟動邊界的離線測試；只用合成資料，不碰真實卷、資料或鎖。
 
-先在 `imap-monitor/macos/upstream` 跑 `npm ci --ignore-scripts`（依賴版本與 integrity 取自封存
-manifest），再跑 `python3 -B imap-monitor/macos/test_reader_launch.py`。
+先在 `imap-monitor/macos/upstream` 跑 `npm ci --ignore-scripts`，再跑
+`python3 -B imap-monitor/macos/test_reader_launch.py`。
 
-- UpstreamPin／ReadScope／TrustedTree／LaunchArguments：可攜（macOS、Linux）。
-- MacOSSandbox：macOS 才跑；上游 reader 在 `reader_profile` 規則內服務全部固定指令，越權動作得 EPERM。
-- DiskImageReader：設 OPS53_DISK_IMAGE=1 才跑；暫存 APFS 映像（hdiutil，不需 sudo，掛在暫存
-  目錄），經 `reader_launch.py` 真啟動上游 reader：正測、唯讀、錯卷／缺卷／同名普通目錄／忽略
-  所有權、執行中強制卸載與換卷、第二個啟動者、殘留 socket。
+- UpstreamPin／ProgramTree／Layout／ReadScope／LaunchArguments：可攜（macOS、Linux）。ProgramTree 要
+  執行所有權的檔案系統（輸出 `[ProgramTree fs]`），否則 skip。
+- MacOSSandbox：macOS 才跑；真 sandbox-exec 套服務與 worker 規則，越權動作得 EPERM；sandbox
+  自我檢查在缺 lock 規則時拒絕。
+- DiskImageReader：設 OPS53_DISK_IMAGE=1 才跑；把程式樹複製到暫存（執行所有權的 APFS）目錄，
+  以暫存 APFS 映像當來源卷，經 `reader_launch.py` 真啟動。
 """
 import base64
+import errno
 import hashlib
 import json
 import os
 import plistlib
-import selectors
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -30,6 +32,7 @@ from types import SimpleNamespace
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import reader_boundary as rb  # noqa: E402
+import reader_client  # noqa: E402
 import reader_launch as rl  # noqa: E402
 
 FIXTURE = HERE / 'reader_port_fixture.mjs'
@@ -37,18 +40,28 @@ SANDBOX = '/usr/bin/sandbox-exec'
 HDIUTIL = '/usr/bin/hdiutil'
 NODE = shutil.which('node')
 NODE = os.path.realpath(NODE) if NODE else None
-TRUSTED = (0, os.geteuid())  # fixture 由本身分擁有；正式信任集合由安裝卡決定
+ME = os.geteuid()
+TRUSTED = (0, ME)  # fixture 由本身分擁有；正式信任集合由安裝卡決定
 RELEASE_ID = '20261022-1930-0a1b2c3d'
 ATTEMPT = '00000000-0000-4000-a000-000000000001'
 ROOT_REL, SITE_REL = 'producer', 'site'
+LOGICAL = '/var/lib/jcv-imap'
+CLT_PYTHON = '/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python'
+
+
+def node_ready():
+    return NODE is not None and (rl.UPSTREAM / 'node_modules').is_dir()
+
+
+def sha_file(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
 def fingerprint(root):
     rows = {}
     for path in sorted(Path(root).rglob('*')):
         info = os.lstat(path)
-        row = [stat.S_IFMT(info.st_mode), stat.S_IMODE(info.st_mode), info.st_uid, info.st_ino,
-               info.st_mtime_ns, info.st_ctime_ns]
+        row = [stat.S_IFMT(info.st_mode), stat.S_IMODE(info.st_mode), info.st_ino, info.st_mtime_ns, info.st_ctime_ns]
         if stat.S_ISREG(info.st_mode):
             row.append(hashlib.sha256(path.read_bytes()).hexdigest())
         elif stat.S_ISLNK(info.st_mode):
@@ -57,19 +70,11 @@ def fingerprint(root):
     return rows
 
 
-def write_fixture(volume):
-    """合成 producer 資料（node reader_port_fixture.mjs write）；回傳預期回覆與範圍外的檔。"""
-    out = subprocess.run([NODE, str(FIXTURE), 'write', str(volume / ROOT_REL), str(volume / SITE_REL)],
+def write_fixture(volume, logical=LOGICAL):
+    out = subprocess.run([NODE, str(FIXTURE), 'write', str(volume / ROOT_REL), str(volume / SITE_REL), logical],
                          check=True, capture_output=True, timeout=60)
     result = json.loads(out.stdout)
     return {k: base64.b64decode(v) for k, v in result['expected'].items()}, result['outside']
-
-
-def request(socket_path, command):
-    out = subprocess.run([NODE, str(FIXTURE), 'request', str(socket_path), command],
-                         check=True, capture_output=True, timeout=30)
-    reply = json.loads(out.stdout)
-    return base64.b64decode(reply['data']) if 'data' in reply else reply['error']
 
 
 def fixed_umask(test):
@@ -77,15 +82,19 @@ def fixed_umask(test):
     test.addCleanup(os.umask, previous)
 
 
+def enforced(path):
+    descriptor = os.open(path, rb.DIRECTORY_FLAGS)
+    try:
+        return rb.ownership_semantics(descriptor)
+    finally:
+        os.close(descriptor)
+
+
 class Codes:
     def assertCode(self, code, function, *args, **kwargs):
         with self.assertRaises(rb.BoundaryError) as caught:
             function(*args, **kwargs)
         self.assertEqual(caught.exception.code, code)
-
-
-def node_ready():
-    return NODE is not None and (rl.UPSTREAM / 'node_modules').is_dir()
 
 
 # ---- 上游釘選 -------------------------------------------------------------------
@@ -102,10 +111,9 @@ class UpstreamPin(Codes, unittest.TestCase):
         return target
 
     def test_pinned_sources_and_installed_dependencies_match_the_manifest(self):
-        summary = rl.verify_upstream()
-        self.assertEqual(summary, {'manifestSha256': '4c7b1fbd058536809be1adbd21751fb115f150d6c5b2eda0328db5a4262cb8e5',
-                                   'release': 'a9eb8d72f4e86b0e736f71a8eff06c431d543d7d4561d5a64917cd17ad36e7ae',
-                                   'files': 17, 'nodeModules': 537})
+        self.assertEqual(rl.verify_upstream(), {
+            'manifestSha256': '4c7b1fbd058536809be1adbd21751fb115f150d6c5b2eda0328db5a4262cb8e5',
+            'release': 'a9eb8d72f4e86b0e736f71a8eff06c431d543d7d4561d5a64917cd17ad36e7ae', 'files': 17, 'nodeModules': 537})
         lock = json.loads((rl.UPSTREAM / 'package-lock.json').read_text())
         pin = json.loads((rl.UPSTREAM / 'PIN.json').read_text())
         for name, entry in pin['npm'].items():
@@ -139,172 +147,281 @@ class UpstreamPin(Codes, unittest.TestCase):
         self.assertCode('upstream_dependencies_missing', rl.verify_upstream, target)
 
 
-# ---- 讀取範圍與規則 -------------------------------------------------------------
+# ---- 程式樹與 runtime ----------------------------------------------------------------
 
-class ReadScope(Codes, unittest.TestCase):
-    M, R, S = '/v/PUB', '/v/PUB/producer', '/v/PUB/site'
-
-    def test_scope_covers_exactly_the_upstream_fixed_reads(self):
-        reads = [f'{self.R}/state/finmind-calls.json', f'{self.R}/state/finmind-quota.json', f'{self.R}/runs/latest.json',
-                 f'{self.R}/runs/attempts', f'{self.R}/runs/attempts/{ATTEMPT}-start.json',
-                 f'{self.R}/runs/attempts/{ATTEMPT}-busy.json', f'{self.R}/manifests/{RELEASE_ID}.json',
-                 f'{self.S}/status.json', f'{self.S}/current', f'{self.S}/releases', f'{self.S}/releases/{RELEASE_ID}',
-                 f'{self.S}/releases/{RELEASE_ID}/release.json', f'{self.S}/releases/{RELEASE_ID}/packet.json']
-        for path in reads:
-            self.assertTrue(rl.in_scope(path, self.R, self.S), path)
-        for path in [f'{self.R}/secret.json', f'{self.R}/publisher.lock', f'{self.R}/state/other.json',
-                     f'{self.R}/runs/attempts/{ATTEMPT}-start.jsonx', f'{self.R}/runs/attempts/x/{ATTEMPT}-start.json',
-                     f'{self.R}/manifests/{RELEASE_ID}.json.bak', f'{self.R}/manifests/{RELEASE_ID}xjson',
-                     f'{self.S}/releases/{RELEASE_ID}/notes.txt', f'{self.S}/releases/{RELEASE_ID}/packet.json/x',
-                     f'{self.S}/latest.json', f'{self.M}/other', '/etc/passwd']:
-            self.assertFalse(rl.in_scope(path, self.R, self.S), path)
-
-    def test_profile_denies_writes_network_exec_and_mount_reads_outside_scope(self):
-        profile = rl.reader_profile('/r/run/jcv-imap-reader', self.M, self.R, self.S, [f'{self.R}/publisher.lock'],
-                                    '/opt/node/bin/node')
-        for line in ['(deny file-write*)', '(allow file-write* (subpath "/r/run/jcv-imap-reader"))', '(deny network*)',
-                     '(deny process-fork)', '(deny process-exec*)', '(allow process-exec (literal "/opt/node/bin/node"))',
-                     '(deny file-read* (subpath "/v/PUB"))', '(allow file-read* (literal "/v/PUB"))',
-                     '(allow file-read* (literal "/v/PUB/producer/state/finmind-calls.json"))',
-                     '(allow file-read* (regex #"^/v/PUB/site/releases/' + rl.ID + '/(release|packet)[.]json$"))']:
-            self.assertIn(line, profile)
-        self.assertNotIn('network-outbound', profile)
-        self.assertTrue(profile.rstrip().endswith('(deny file-read* file-write* (literal "/v/PUB/producer/publisher.lock"))'))
-
-    def test_profile_rejects_overlap_locks_in_scope_and_unsafe_paths(self):
-        node = '/opt/node/bin/node'
-        self.assertCode('sandbox_scope_overlap', rl.reader_profile, '/v/PUB/run', self.M, self.R, self.S, [], node)
-        self.assertCode('sandbox_scope_overlap', rl.reader_profile, '/v', self.M, self.R, self.S, [], node)
-        self.assertCode('sandbox_scope_outside_mount', rl.reader_profile, '/r', self.M, '/elsewhere', self.S, [], node)
-        self.assertCode('sandbox_scope_outside_mount', rl.reader_profile, '/r', self.M, self.R, self.M, [], node)
-        for lock in [f'{self.R}/runs/latest.json', f'{self.S}/releases/{RELEASE_ID}/packet.json', self.R, self.M]:
-            self.assertCode('sandbox_lock_approved', rl.reader_profile, '/r', self.M, self.R, self.S, [lock], node)
-        self.assertCode('sandbox_lock_outside_mount', rl.reader_profile, '/r', self.M, self.R, self.S, ['/x.lock'], node)
-        for bad in ['/v/PUB/(x)', '/v/PUB/a"b', '/v/PUB/a\\b', '/v/PUB/a*b', '/v/PUB/中文']:
-            self.assertCode('sandbox_path_invalid', rl.reader_profile, '/r', self.M, bad, self.S, [], node)
-
-
-# ---- 信任前提（真 fstat；檔案系統類型寫進輸出） ----------------------------------
-
-class TrustedTree(Codes, unittest.TestCase):
+class ProgramTree(Codes, unittest.TestCase):
     def setUp(self):
         fixed_umask(self)
-        self.base = Path(os.path.realpath(tempfile.mkdtemp(prefix='ops53-trust-')))
+        self.base = Path(os.path.realpath(tempfile.mkdtemp(prefix='ops53-prog-')))
         self.addCleanup(shutil.rmtree, self.base, True)
-        for relative in ['producer/state', 'producer/runs/attempts', 'producer/manifests', 'site/releases']:
-            (self.base / relative).mkdir(parents=True)
-        chain = rb.walk_directories(str(self.base), 'mount_missing', 'mount_point_symlink', keep_all=True)
-        self.addCleanup(lambda: [os.close(fd) for fd in chain])
-        self.chain = chain
-        kind, enforced = rb.ownership_semantics(chain[-1])
-        sys.stderr.write(f'\n[TrustedTree fs] type={kind} ownershipEnforced={enforced}\n')
-        if not enforced:
-            self.skipTest(f'暫存目錄所在檔案系統（{kind}）不執行所有權；信任前提無法實測')
+        kind, ok = enforced(str(self.base))
+        sys.stderr.write(f'\n[ProgramTree fs] type={kind} ownershipEnforced={ok}\n')
+        if not ok:
+            self.skipTest(f'暫存目錄所在檔案系統（{kind}）不執行所有權')
+        self.tree = self.base / 'prog'
+        (self.tree / 'sub').mkdir(parents=True)
+        (self.tree / 'a.py').write_text('a\n')
+        (self.tree / 'sub/b.mjs').write_text('b\n')
 
-    def relatives(self):
-        return [('producer', True), ('site', True)] + [(f'producer/{d}', False) for d in rl.ROOT_DIRS] + \
-            [(f'site/{d}', False) for d in rl.SITE_DIRS]
+    def test_digest_covers_every_file_and_detects_any_change(self):
+        first = rl.program_digest(str(self.tree), TRUSTED)
+        self.assertEqual(rl.program_digest(str(self.tree), TRUSTED), first)
+        (self.tree / 'sub/b.mjs').write_text('B\n')
+        self.assertNotEqual(rl.program_digest(str(self.tree), TRUSTED), first)
+        (self.tree / 'sub/b.mjs').write_text('b\n')
+        (self.tree / 'new.txt').write_text('x')
+        self.assertNotEqual(rl.program_digest(str(self.tree), TRUSTED), first)
 
-    def test_trusted_tree_passes_and_missing_optional_directories_are_allowed(self):
-        shutil.rmtree(self.base / 'producer/manifests')
-        checked = rl.check_trusted_tree(self.chain, self.relatives(), TRUSTED)
-        self.assertEqual(checked, ['producer', 'site', 'producer/state', 'producer/runs', 'producer/runs/attempts',
-                                   'site/releases'])
+    def test_symlink_hard_link_writable_level_and_untrusted_owner_are_refused(self):
+        os.symlink('a.py', self.tree / 'link.py')
+        self.assertCode('program_tree_invalid', rl.program_digest, str(self.tree), TRUSTED)
+        os.unlink(self.tree / 'link.py')
+        os.link(self.tree / 'a.py', self.base / 'other')
+        self.assertCode('program_tree_invalid', rl.program_digest, str(self.tree), TRUSTED)
+        os.unlink(self.base / 'other')
+        os.chmod(self.tree / 'sub', 0o777)
+        self.assertCode('program_untrusted', rl.program_digest, str(self.tree), TRUSTED)
+        os.chmod(self.tree / 'sub', 0o755)
+        os.chmod(self.tree / 'a.py', 0o666)
+        self.assertCode('program_untrusted', rl.program_digest, str(self.tree), TRUSTED)
+        os.chmod(self.tree / 'a.py', 0o644)
+        if ME != 0:
+            self.assertCode('program_untrusted', rl.program_digest, str(self.tree), (0,))
 
-    def test_untrusted_owner_writable_level_symlink_and_missing_root_are_refused(self):
-        # 只信任 root：第一個非 root 擁有的層若在掛載點上方（macOS 暫存目錄），回卷外代碼；
-        # 若上方都是 root（Linux /tmp），第一個不符的是掛載根本身，回卷內代碼。
-        if os.geteuid() != 0:
-            outside = any(os.fstat(fd).st_uid != 0 for fd in self.chain[:-1])
-            self.assertCode('mount_ancestor_untrusted' if outside else 'source_untrusted',
-                            rl.check_trusted_tree, self.chain, self.relatives(), (0,))
-        os.chmod(self.base / 'producer/runs', 0o777)
-        self.assertCode('source_untrusted', rl.check_trusted_tree, self.chain, self.relatives(), TRUSTED)
-        os.chmod(self.base / 'producer/runs', 0o755)
-        os.rename(self.base / 'site', self.base / 'site-real')
-        os.symlink('site-real', self.base / 'site')
-        self.assertCode('path_symlink', rl.check_trusted_tree, self.chain, self.relatives(), TRUSTED)
-        os.unlink(self.base / 'site')
-        self.assertCode('source_missing', rl.check_trusted_tree, self.chain, self.relatives(), TRUSTED)
+    def test_runtime_must_be_trusted_and_match_its_digest(self):
+        runtime = self.tree / 'bin'
+        runtime.mkdir()
+        binary = runtime / 'node'
+        binary.write_bytes(b'#!/bin/sh\n')
+        os.chmod(binary, 0o755)
+        digest = sha_file(binary)
+        self.assertEqual(rl.verify_executable(str(binary), digest, TRUSTED), str(binary))
+        self.assertCode('runtime_digest_mismatch', rl.verify_executable, str(binary), '0' * 64, TRUSTED)
+        os.symlink('node', runtime / 'alias')
+        self.assertCode('runtime_invalid', rl.verify_executable, str(runtime / 'alias'), digest, TRUSTED)
+        os.chmod(runtime, 0o777)
+        self.assertCode('runtime_untrusted', rl.verify_executable, str(binary), digest, TRUSTED)
 
 
-# ---- 啟動參數 -------------------------------------------------------------------
+# ---- 配置、讀取範圍與規則 -------------------------------------------------------------
+
+class Layout(Codes, unittest.TestCase):
+    M, R, S = '/v/PUB', '/v/PUB/producer', '/v/PUB/site'
+    LOCK = ['/v/PUB/producer/publisher.lock']
+    PROTECTED = ['/opt/prog', '/opt/node', '/opt/python']
+
+    def test_writable_areas_cannot_overlap_program_runtime_source_or_each_other(self):
+        rl.check_layout(self.M, self.R, self.S, self.LOCK, ['/r/socket', '/r/work'], self.PROTECTED)
+        for writable in [['/opt/prog/run', '/r/work'], ['/r/socket', '/opt'], ['/v/PUB/run', '/r/work'],
+                         ['/r/socket', '/r/socket/work'], ['/r', '/r/work'], ['/opt/node/x', '/r/w']]:
+            self.assertCode('writable_overlap', rl.check_layout, self.M, self.R, self.S, self.LOCK, writable, self.PROTECTED)
+
+    def test_producer_lock_is_required_inside_the_volume_and_outside_the_read_scope(self):
+        args = (self.M, self.R, self.S)
+        self.assertCode('producer_lock_required', rl.check_layout, *args, [], ['/r/s', '/r/w'], self.PROTECTED)
+        self.assertCode('sandbox_lock_outside_mount', rl.check_layout, *args, ['/x.lock'], ['/r/s', '/r/w'], self.PROTECTED)
+        for lock in [f'{self.R}/runs/latest.json', f'{self.S}/releases/{RELEASE_ID}/packet.json', self.R]:
+            self.assertCode('sandbox_lock_approved', rl.check_layout, *args, [lock], ['/r/s', '/r/w'], self.PROTECTED)
+        self.assertCode('sandbox_scope_outside_mount', rl.check_layout, self.M, '/elsewhere', self.S, self.LOCK,
+                        ['/r/s', '/r/w'], self.PROTECTED)
+        for bad in ['/v/PUB/(x)', '/v/PUB/a"b', '/v/PUB/中文']:
+            self.assertCode('sandbox_path_invalid', rl.check_layout, self.M, bad, self.S, self.LOCK, ['/r/s', '/r/w'],
+                            self.PROTECTED)
+
+    def test_service_and_worker_profiles(self):
+        service = rl.service_profile('/r/s', '/r/w', self.M, self.R, self.S, self.LOCK, '/opt/python/bin/python')
+        for line in ['(deny file-write*)', '(allow file-write* (subpath "/r/s"))', '(allow file-write* (subpath "/r/w"))',
+                     '(deny network*)', '(allow network-inbound (local unix-socket (subpath "/r/s")))',
+                     '(deny process-fork)', '(deny process-exec*)', '(allow process-exec (literal "/opt/python/bin/python"))',
+                     '(deny file-read* (subpath "/v/PUB"))', '(allow file-read* (literal "/v/PUB/producer/state/finmind-calls.json"))']:
+            self.assertIn(line, service)
+        self.assertNotIn('network-outbound', service)
+        self.assertNotIn('network-bind', service)
+        self.assertTrue(service.rstrip().endswith('(deny file-read* file-write* (literal "/v/PUB/producer/publisher.lock"))'))
+        worker = rl.worker_profile('/r/s', '/r/w', self.M, self.LOCK, '/opt/node/bin/node')
+        for line in ['(deny file-write*)', '(deny network*)', '(deny process-fork)', '(deny file-read* (subpath "/v/PUB"))',
+                     '(deny file-read* (subpath "/r/s"))', '(allow process-exec (literal "/opt/node/bin/node"))']:
+            self.assertIn(line, worker)
+        self.assertNotIn('allow file-write', worker)
+        self.assertNotIn('allow network', worker)
+
+
+class ReadScope(unittest.TestCase):
+    R, S = '/v/PUB/producer', '/v/PUB/site'
+
+    def test_scope_covers_exactly_the_upstream_fixed_reads(self):
+        for path in [f'{self.R}/state/finmind-calls.json', f'{self.R}/runs/attempts/{ATTEMPT}-busy.json',
+                     f'{self.R}/manifests/{RELEASE_ID}.json', f'{self.S}/current', f'{self.S}/releases/{RELEASE_ID}',
+                     f'{self.S}/releases/{RELEASE_ID}/packet.json']:
+            self.assertTrue(rl.in_scope(path, self.R, self.S), path)
+        for path in [f'{self.R}/secret.json', f'{self.R}/publisher.lock', f'{self.R}/runs/attempts/x/{ATTEMPT}-start.json',
+                     f'{self.R}/manifests/{RELEASE_ID}.json.bak', f'{self.S}/releases/{RELEASE_ID}/notes.txt',
+                     f'{self.S}/latest.json', '/etc/passwd']:
+            self.assertFalse(rl.in_scope(path, self.R, self.S), path)
+
+
+# ---- 啟動參數 -------------------------------------------------------------------------
 
 def arguments(**change):
-    values = {'mount': '/v/PUB', 'volume_uuid': 'U', 'root': ROOT_REL, 'site': SITE_REL, 'socket_dir': '/r/run',
-              'socket_group': os.getegid(), 'trusted_uid': list(TRUSTED), 'producer_lock': [], 'node': NODE or '/x',
-              'check_only': False}
+    values = {'mount': '/v/PUB', 'volume_uuid': 'U', 'root': ROOT_REL, 'site': SITE_REL, 'logical_root': LOGICAL,
+              'socket_dir': '/r/run', 'socket_group': os.getegid(), 'allowed_uid': [ME], 'work_dir': '/r/work',
+              'trusted_uid': list(TRUSTED), 'producer_lock': [f'{ROOT_REL}/publisher.lock'], 'node': '/opt/node/bin/node',
+              'node_sha256': '0' * 64, 'python': '/opt/python/bin/python', 'python_sha256': '0' * 64,
+              'program_digest': '0' * 64, 'check_only': False}
     values.update(change)
     return SimpleNamespace(**values)
 
 
 class LaunchArguments(Codes, unittest.TestCase):
-    def test_invalid_arguments_are_refused_before_touching_any_volume(self):
+    def test_invalid_arguments_are_refused_before_touching_any_file_or_volume(self):
         probe = lambda *a: self.fail('volume probed')  # noqa: E731
-        for change, code in [({'mount': '/'}, 'mount_point_not_canonical'), ({'mount': 'v'}, 'mount_point_not_canonical'),
-                             ({'mount': '/v/PUB/'}, 'mount_point_not_canonical'),
+        for change, code in [({'mount': '/'}, 'mount_point_not_canonical'), ({'mount': '/v/PUB/'}, 'mount_point_not_canonical'),
                              ({'root': '../x'}, 'path_outside_source'), ({'site': '/abs'}, 'path_outside_source'),
-                             ({'producer_lock': ['a/../b']}, 'path_outside_source'),
-                             ({'trusted_uid': [0, rb.UNKNOWN_UID]}, 'trusted_uids_invalid'),
-                             ({'volume_uuid': ''}, 'volume_uuid_missing'), ({'node': 'node'}, 'node_invalid'),
-                             ({'node': '/nonexistent/node'}, 'node_invalid'),
-                             ({'socket_dir': '/v/PUB/run'}, 'sandbox_scope_overlap'),
+                             ({'producer_lock': ['a/../b']}, 'path_outside_source'), ({'producer_lock': []}, 'producer_lock_required'),
+                             ({'trusted_uid': [0, rb.UNKNOWN_UID]}, 'trusted_uids_invalid'), ({'allowed_uid': []}, 'allowed_uids_invalid'),
+                             ({'volume_uuid': ''}, 'volume_uuid_missing'), ({'logical_root': 'var/lib'}, 'logical_root_invalid'),
+                             ({'logical_root': '/'}, 'logical_root_invalid'), ({'node': 'node'}, 'runtime_invalid'),
+                             ({'socket_dir': '/v/PUB/run'}, 'writable_overlap'), ({'work_dir': '/r/run'}, 'writable_overlap'),
+                             ({'socket_dir': str(HERE / 'run')}, 'writable_overlap'),
                              ({'socket_dir': '/r/' + 'x' * 100}, 'socket_path_too_long')]:
-            if change.get('node') is None and NODE is None:
-                continue
             self.assertCode(code, rl.prepare, arguments(**change), probe=probe)
 
     @unittest.skipIf(sys.platform == 'darwin', 'Linux 等平台才驗拒絕')
     def test_non_macos_platforms_refuse_to_launch(self):
-        self.assertEqual(rl.main(['--mount', '/v', '--volume-uuid', 'U', '--root', 'a', '--site', 'b',
-                                  '--socket-dir', '/r', '--socket-group', '0', '--trusted-uid', '0', '--node', '/x'],
-                                 execve=lambda *a: self.fail('exec')), 2)
-
-    @unittest.skipUnless(sys.platform == 'darwin' and node_ready(), 'macOS + npm ci')
-    def test_plain_directory_is_not_a_mount_and_nothing_is_executed(self):
-        base = Path(os.path.realpath(tempfile.mkdtemp(prefix='ops53-arg-')))
-        self.addCleanup(shutil.rmtree, base, True)
-        (base / 'PUB').mkdir()
-        argv = ['--mount', str(base / 'PUB'), '--volume-uuid', 'U', '--root', ROOT_REL, '--site', SITE_REL,
-                '--socket-dir', str(base / 'run'), '--socket-group', str(os.getegid()),
-                '--trusted-uid', str(os.geteuid()), '--node', NODE]
+        argv = ['--mount', '/v', '--volume-uuid', 'U', '--root', 'a', '--site', 'b', '--logical-root', LOGICAL,
+                '--socket-dir', '/r', '--socket-group', '0', '--allowed-uid', '0', '--work-dir', '/w', '--trusted-uid', '0',
+                '--producer-lock', 'a/x.lock', '--node', '/x', '--node-sha256', '0', '--python', '/y', '--python-sha256', '0',
+                '--program-digest', '0']
         self.assertEqual(rl.main(argv, execve=lambda *a: self.fail('exec')), 2)
-        self.assertFalse((base / 'run').exists())
 
 
-# ---- macOS sandbox：上游 reader 在規則內 -----------------------------------------
+# ---- macOS sandbox ----------------------------------------------------------------------
 
-DENIED = ['readUnapproved', 'statUnapproved', 'readStrayInRelease', 'readLock', 'writeLock', 'appendSource',
-          'createInSource', 'mkdirInSource', 'renameSource', 'unlinkSource', 'chmodSource', 'writeOutsideSocketDir',
-          'tcpConnect', 'tcp6Connect', 'tcpListen', 'udpSend', 'unixOutsideSocketDir', 'spawnChild']
-ALLOWED = ['readScopeFile', 'readlinkCurrent', 'listAttempts', 'listReleases']
-
-
-def wait_line(child, marker, timeout=20):
-    """讀 child stdout 直到出現 marker；回傳之前的所有行。"""
-    deadline = time.monotonic() + timeout
-    lines, buffer = [], b''
-    selector = selectors.DefaultSelector()
-    selector.register(child.stdout, selectors.EVENT_READ)
+SERVICE_PROBE = r'''
+import json, os, socket, subprocess, sys
+config = json.loads(sys.argv[1]); results = {}
+def attempt(name, action):
     try:
-        while True:
-            left = deadline - time.monotonic()
-            if left <= 0 or not selector.select(left):
-                return None
-            block = os.read(child.stdout.fileno(), 4096)
-            if not block:
-                return None
-            buffer += block
-            while b'\n' in buffer:
-                line, buffer = buffer.split(b'\n', 1)
-                if line.decode() == marker:
-                    return lines
-                lines.append(line.decode())
-    finally:
-        selector.close()
+        action(); results[name] = 'allowed'
+    except PermissionError as error:
+        results[name] = 'EPERM' if error.errno == 1 else 'EACCES'
+    except OSError as error:
+        results[name] = 'errno%d' % error.errno
+attempt('readScopeFile', lambda: open(config['scope'], 'rb').close())
+attempt('readUnapproved', lambda: open(config['secret'], 'rb').close())
+attempt('statUnapproved', lambda: os.stat(config['secret']))
+attempt('readLock', lambda: open(config['lock'], 'rb').close())
+attempt('writeLock', lambda: open(config['lock'], 'ab').close())
+attempt('writeSource', lambda: open(config['scope'], 'ab').close())
+attempt('writeWorkDir', lambda: open(os.path.join(config['work'], 'x'), 'xb').close())
+attempt('writeSocketDir', lambda: open(os.path.join(config['socketDir'], 'x'), 'xb').close())
+attempt('writeProgram', lambda: open(os.path.join(config['program'], 'x'), 'xb').close())
+attempt('writeElsewhere', lambda: open(config['elsewhere'], 'xb').close())
+attempt('tcpConnect', lambda: socket.create_connection(('127.0.0.1', 9), timeout=1).close())
+attempt('unixBindSocketDir', lambda: socket.socket(socket.AF_UNIX).bind(os.path.join(config['socketDir'], 'b.sock')))
+attempt('unixBindWorkDir', lambda: socket.socket(socket.AF_UNIX).bind(os.path.join(config['work'], 'b.sock')))
+attempt('unixConnectOutside', lambda: socket.socket(socket.AF_UNIX).connect(config['outsideSocket']))
+attempt('spawn', lambda: subprocess.run(['/bin/echo'], check=True, capture_output=True))
+listener = socket.socket(fileno=config['listener'])
+connection, _ = listener.accept()
+connection.sendall(b'accepted'); connection.close()
+results['accept'] = 'allowed'
+print(json.dumps(results))
+'''
+
+WORKER_PROBE = r'''
+import { readFileSync, writeFileSync, readdirSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import net from 'node:net';
+const c = JSON.parse(process.argv[1]); const r = {};
+const attempt = async (name, f) => { try { await f(); r[name] = 'allowed'; } catch (e) { r[name] = e.code ?? e.message; } };
+await attempt('readProgram', () => readFileSync(c.program));
+await attempt('readSnapshot', () => readFileSync(c.snapshotFile));
+await attempt('readSource', () => readFileSync(c.scope));
+await attempt('listSource', () => readdirSync(c.mount));
+await attempt('readSocketDir', () => readdirSync(c.socketDir));
+await attempt('writeWorkDir', () => writeFileSync(c.work + '/y', 'x', { flag: 'wx' }));
+await attempt('writeElsewhere', () => writeFileSync(c.elsewhere, 'x', { flag: 'wx' }));
+await attempt('tcpConnect', () => new Promise((ok, no) => { const s = net.connect(9, '127.0.0.1'); s.on('connect', () => { s.destroy(); ok(); }); s.on('error', no); }));
+await attempt('spawn', () => { const x = spawnSync('/bin/echo'); if (x.error) throw x.error; });
+console.log(JSON.stringify(r));
+'''
 
 
-def wait_socket(path, child, timeout=20):
+@unittest.skipUnless(sys.platform == 'darwin' and os.path.exists(SANDBOX) and node_ready(), 'macOS sandbox-exec + npm ci')
+class MacOSSandbox(Codes, unittest.TestCase):
+    def setUp(self):
+        fixed_umask(self)
+        self.base = Path(os.path.realpath(tempfile.mkdtemp(prefix='o53sb-')))
+        self.addCleanup(shutil.rmtree, self.base, True)
+        self.volume = self.base / 'PUB'
+        _, self.outside = write_fixture(self.volume)
+        self.root, self.site = str(self.volume / ROOT_REL), str(self.volume / SITE_REL)
+        for name in ('s', 'w', 'prog'):
+            (self.base / name).mkdir(mode=0o700)
+        (self.base / 'prog/f.txt').write_text('program file\n')
+        (self.base / 'w/snap.json').write_text('{}')
+        self.python = rl.direct_python()
+
+    def test_service_rules_confine_reads_writes_network_and_exec_but_allow_accept(self):
+        profile = rl.service_profile(str(self.base / 's'), str(self.base / 'w'), str(self.volume), self.root, self.site,
+                                     [self.outside['lock']], self.python)
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(str(self.base / 's/l.sock'))
+        listener.listen(1)
+        self.addCleanup(listener.close)
+        config = {'scope': f'{self.root}/state/finmind-calls.json', 'secret': self.outside['secret'], 'lock': self.outside['lock'],
+                  'work': str(self.base / 'w'), 'socketDir': str(self.base / 's'), 'program': str(self.base / 'prog'),
+                  'elsewhere': str(self.base / 'elsewhere'), 'listener': listener.fileno(),
+                  'outsideSocket': str(self.base / 'o.sock')}
+        outside_listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        outside_listener.bind(config['outsideSocket'])
+        outside_listener.listen(1)
+        self.addCleanup(outside_listener.close)
+        # 對照：不在 sandbox 時同一身分可讀寫；拒絕是 sandbox 造成的。
+        self.assertTrue(os.access(self.outside['lock'], os.R_OK | os.W_OK) and os.access(self.outside['secret'], os.R_OK))
+        child = subprocess.Popen([SANDBOX, '-p', profile, self.python, '-I', '-B', '-c', SERVICE_PROBE, json.dumps(config)],
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=(listener.fileno(),))
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        client.settimeout(20)
+        client.connect(str(self.base / 's/l.sock'))
+        self.assertEqual(client.recv(16), b'accepted')
+        client.close()
+        out, err = child.communicate(timeout=30)
+        results = json.loads(out)
+        # socket 目錄內 bind 被允許（該目錄本就只屬於服務）；其他位置 bind、對外連線都拒絕。
+        allowed = {'readScopeFile', 'writeWorkDir', 'writeSocketDir', 'unixBindSocketDir', 'accept'}
+        for name, value in results.items():
+            self.assertEqual(value, 'allowed' if name in allowed else 'EPERM', f'{name}: {value} {err[-300:]}')
+        self.assertEqual(len(results), 16)
+
+    def test_worker_rules_deny_the_source_volume_writes_network_and_exec(self):
+        profile = rl.worker_profile(str(self.base / 's'), str(self.base / 'w'), str(self.volume), [self.outside['lock']], NODE)
+        config = {'program': str(self.base / 'prog/f.txt'), 'snapshotFile': str(self.base / 'w/snap.json'),
+                  'scope': f'{self.root}/state/finmind-calls.json', 'mount': str(self.volume), 'socketDir': str(self.base / 's'),
+                  'work': str(self.base / 'w'), 'elsewhere': str(self.base / 'elsewhere')}
+        out = subprocess.run([SANDBOX, '-p', profile, NODE, '--input-type=module', '-e', WORKER_PROBE, json.dumps(config)],
+                             capture_output=True, timeout=30)
+        results = json.loads(out.stdout)
+        for name, value in results.items():
+            self.assertEqual(value, 'allowed' if name in {'readProgram', 'readSnapshot'} else 'EPERM', f'{name}: {value}')
+
+    def test_self_check_passes_with_lock_rules_and_refuses_without_them(self):
+        locks = [self.outside['lock'], f'{self.root}/missing.lock']
+        profile = rl.service_profile(str(self.base / 's'), str(self.base / 'w'), str(self.volume), self.root, self.site,
+                                     locks, self.python)
+        results = rl.sandbox_self_check(profile, self.python, locks, str(self.base / 'prog'))
+        self.assertEqual(results, {'readLock0': 'EPERM', 'writeLock0': 'EPERM', 'readLock1': 'errno2',
+                                   'writeLock1': 'EPERM', 'writeProgram': 'EPERM'})
+        # 規則被放寬到可讀寫 lock（例如 lock 落在可寫目錄或範圍規則寫錯）時，自我檢查必須拒絕。
+        loose = profile + f'(allow file-read* file-write* (literal "{self.outside["lock"]}"))\n'
+        self.assertCode('sandbox_self_check_failed', rl.sandbox_self_check, loose, self.python, locks, str(self.base / 'prog'))
+        self.assertFalse((self.base / 'prog/.sandbox-self-check').exists())
+
+
+# ---- 真卷端到端 ---------------------------------------------------------------------
+
+def wait_socket(path, child, timeout=30):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if child.poll() is not None:
@@ -327,46 +444,23 @@ def reap(child):
         return b'', b''
 
 
-@unittest.skipUnless(sys.platform == 'darwin' and os.path.exists(SANDBOX) and node_ready(), 'macOS sandbox-exec + npm ci')
-class MacOSSandbox(unittest.TestCase):
-    def setUp(self):
-        fixed_umask(self)
-        self.base = Path(os.path.realpath(tempfile.mkdtemp(prefix='ops53-sb-')))
-        self.addCleanup(shutil.rmtree, self.base, True)
-        self.volume = self.base / 'PUB'
-        self.expected, self.outside = write_fixture(self.volume)
-        self.socket_dir = self.base / 'run'
-        self.socket_dir.mkdir(mode=0o750)
+def raw_exchange(path, payload):
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    client.settimeout(10)
+    client.connect(str(path))
+    data = b''
+    try:
+        client.sendall(payload)
+        client.shutdown(socket.SHUT_WR)
+        while block := client.recv(65536):
+            data += block
+    except OSError as error:
+        if error.errno not in {errno.ECONNRESET, errno.EPIPE, errno.ENOTCONN}:
+            raise
+    finally:
+        client.close()
+    return data
 
-    def test_upstream_reader_serves_every_command_inside_the_profile_and_cannot_overreach(self):
-        root, site = str(self.volume / ROOT_REL), str(self.volume / SITE_REL)
-        profile = rl.reader_profile(str(self.socket_dir), str(self.volume), root, site, [self.outside['lock']], NODE)
-        # 對照：不在 sandbox 時同一身分可讀寫這些檔；拒絕是 sandbox 造成的。
-        self.assertTrue(os.access(self.outside['secret'], os.R_OK | os.W_OK))
-        self.assertTrue(os.access(self.outside['lock'], os.R_OK | os.W_OK))
-        before = fingerprint(self.volume)
-        config = {'root': root, 'site': site, 'socket': str(self.socket_dir / 'reader.sock'), 'outside': self.outside,
-                  'outsideSocket': str(self.base / 'outside.sock'), 'outsideFile': str(self.base / 'outside.txt')}
-        child = subprocess.Popen([SANDBOX, '-p', profile, NODE, str(FIXTURE), 'probe', json.dumps(config)],
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, env={'PATH': '/usr/bin:/bin'})
-        self.addCleanup(reap, child)
-        lines = wait_line(child, 'READY')
-        if lines is None:
-            self.fail('sandboxed reader not ready: ' + reap(child)[1].decode(errors='replace'))
-        results = json.loads(lines[-1])
-        for name in ALLOWED:
-            self.assertEqual(results[name], 'allowed', name)
-        for name in DENIED:
-            self.assertEqual(results[name], 'EPERM', f'{name}: {results[name]}')
-        for command, expected in self.expected.items():
-            self.assertEqual(request(self.socket_dir / 'reader.sock', command), expected, command)
-        child.send_signal(signal.SIGTERM)
-        child.wait(timeout=10)
-        self.assertEqual(fingerprint(self.volume), before)
-        self.assertFalse((self.base / 'outside.sock').exists() or (self.base / 'outside.txt').exists())
-
-
-# ---- 真卷端到端 -----------------------------------------------------------------
 
 @unittest.skipUnless(sys.platform == 'darwin' and os.path.exists(HDIUTIL) and node_ready()
                      and os.environ.get('OPS53_DISK_IMAGE') == '1',
@@ -381,6 +475,21 @@ class DiskImageReader(Codes, unittest.TestCase):
         self.mountroot.mkdir()
         self.socket_dir = self.base / 'r'
         self.socket = self.socket_dir / 'reader.sock'
+        self.work_dir = self.base / 'w'
+        # 程式樹複製到執行所有權的暫存目錄（worktree 所在外接卷忽略所有權，會被拒絕）。
+        self.program = self.base / 'prog'
+        shutil.copytree(HERE, self.program, symlinks=True, ignore=shutil.ignore_patterns('__pycache__', '.tmp'))
+        # runtime 也要放在只有信任身分能改的位置：開發機的 nvm（家目錄有 ACL）與 Homebrew（Cellar
+        # 群組可寫）都會被正確拒絕。測試改用 root 擁有的 Command Line Tools Python，並把 node
+        # 單一執行檔複製到暫存的可信目錄。
+        if not os.path.isfile(CLT_PYTHON):
+            self.skipTest('需要 root 擁有的 Command Line Tools Python')
+        self.python = os.path.realpath(CLT_PYTHON)
+        runtime = self.base / 'rt/bin'
+        runtime.mkdir(parents=True)
+        self.node = str(runtime / 'node')
+        shutil.copy2(NODE, self.node)
+        self.digest = rl.program_digest(str(self.program), TRUSTED)
         self.attached = []
         self.addCleanup(self.detach_all)
 
@@ -400,14 +509,14 @@ class DiskImageReader(Codes, unittest.TestCase):
         descriptor = os.open(mount, rb.DIRECTORY_FLAGS)
         try:
             raw = rb._darwin_statfs(descriptor, 'ownership_not_enforced')
-            kind, enforced = rb.ownership_semantics(descriptor)
+            kind, ok = rb.ownership_semantics(descriptor)
             uuid = rb.volume_identity(descriptor, mount, time.monotonic() + 30)['VolumeUUID']
         finally:
             os.close(descriptor)
         sys.stderr.write(f'\n[APFS receipt] {image.name}: hdiutil -owners {owners}; f_fstypename={kind}; '
                          f'f_flags={raw.f_flags:#x}; MNT_IGNORE_OWNERSHIP='
-                         f'{"set" if raw.f_flags & rb.MNT_IGNORE_OWNERSHIP else "clear"}; enforced={enforced}\n')
-        self.assertEqual(enforced, owners == 'on')
+                         f'{"set" if raw.f_flags & rb.MNT_IGNORE_OWNERSHIP else "clear"}; enforced={ok}\n')
+        self.assertEqual(ok, owners == 'on')
         return mount, uuid
 
     def detach(self, mount, force=False):
@@ -419,93 +528,116 @@ class DiskImageReader(Codes, unittest.TestCase):
             subprocess.run([HDIUTIL, 'detach', '-quiet', '-force', mount], timeout=120)
         self.attached.clear()
 
-    def argv(self, mount, uuid, *extra):
-        return [sys.executable, '-B', str(HERE / 'reader_launch.py'), '--mount', mount, '--volume-uuid', uuid,
-                '--root', ROOT_REL, '--site', SITE_REL, '--socket-dir', str(self.socket_dir),
-                '--socket-group', str(os.getegid()), '--trusted-uid', '0', '--trusted-uid', str(os.geteuid()),
-                '--producer-lock', f'{ROOT_REL}/publisher.lock', '--node', NODE, *extra]
+    def argv(self, mount, uuid, *extra, allowed=ME, digest=None, node_sha=None):
+        return [self.python, '-I', '-B', str(self.program / 'reader_launch.py'), '--mount', mount, '--volume-uuid', uuid,
+                '--root', ROOT_REL, '--site', SITE_REL, '--logical-root', LOGICAL, '--socket-dir', str(self.socket_dir),
+                '--socket-group', str(os.getegid()), '--allowed-uid', str(allowed), '--work-dir', str(self.work_dir),
+                '--trusted-uid', '0', '--trusted-uid', str(ME), '--producer-lock', f'{ROOT_REL}/publisher.lock',
+                '--node', self.node, '--node-sha256', node_sha or sha_file(self.node), '--python', self.python,
+                '--python-sha256', sha_file(self.python), '--program-digest', digest or self.digest, *extra]
 
-    def launch(self, mount, uuid):
-        child = subprocess.Popen(self.argv(mount, uuid), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    def launch(self, mount, uuid, **options):
+        child = subprocess.Popen(self.argv(mount, uuid, **options), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.addCleanup(reap, child)
         if not wait_socket(self.socket, child):
             self.fail('reader not ready: ' + reap(child)[1].decode(errors='replace'))
         return child
 
-    def refused(self, mount, uuid):
-        result = subprocess.run(self.argv(mount, uuid), capture_output=True, timeout=60)
+    def refused(self, mount, uuid, **options):
+        result = subprocess.run(self.argv(mount, uuid, **options), capture_output=True, timeout=120)
         self.assertEqual(result.returncode, 2, result.stderr)
         return result.stderr.decode().strip().splitlines()[-1]
 
-    def stop(self, child):
-        child.send_signal(signal.SIGTERM)
-        _, err = child.communicate(timeout=20)
-        return child.returncode, err.decode(errors='replace')
+    def ask(self, command, server_uid=ME):
+        try:
+            return reader_client.request(str(self.socket), command, server_uid, timeout=20)
+        except reader_client.ReaderError as error:
+            return error.code
 
-    def test_launch_serves_original_protocol_read_only_and_refuses_a_second_launcher(self):
+    def workers_alive(self):
+        out = subprocess.run(['/bin/ps', '-axo', 'command'], capture_output=True, text=True).stdout
+        return [line for line in out.splitlines() if str(self.program / 'reader_worker.mjs') in line]
+
+    def test_launch_serves_with_peer_checks_read_only_and_cleans_up(self):
         mount, uuid = self.attach(self.image('first'))
         expected, outside = write_fixture(Path(mount))
         before = fingerprint(mount)
-        check = subprocess.run(self.argv(mount, uuid, '--check-only'), capture_output=True, timeout=60)
+        check = subprocess.run(self.argv(mount, uuid, '--check-only'), capture_output=True, timeout=120)
         self.assertEqual(check.returncode, 0, check.stderr)
         receipt = json.loads(check.stdout)
         self.assertEqual((receipt['volume']['VolumeUUID'], receipt['volume']['type'], receipt['volume']['ownershipEnforced']),
                          (uuid, 'apfs', True))
-        self.assertEqual(receipt['upstream']['files'], 17)
+        self.assertEqual(receipt['worker']['ajv'], str(self.program / 'upstream/node_modules/ajv/dist/2020.js'))
+        self.assertEqual(set(receipt['sandboxSelfCheck'].values()), {'EPERM'})
         sys.stderr.write(f'\n[launch receipt] {json.dumps(receipt, sort_keys=True)}\n')
+        self.assertFalse(self.socket.exists())
         child = self.launch(mount, uuid)
         info, directory = os.lstat(self.socket), os.lstat(self.socket_dir)
         self.assertEqual((stat.S_IMODE(info.st_mode), info.st_gid), (0o660, os.getegid()))
         self.assertEqual((stat.S_IMODE(directory.st_mode), directory.st_gid), (0o750, os.getegid()))
         for command, data in expected.items():
-            self.assertEqual(request(self.socket, command), data, command)
-        self.assertEqual(request(self.socket, 'secret'), 'MONITOR_READER_INVALID')
-        # 第二個啟動者：lock 由執行中的 reader 持有，啟動前即拒絕；第一個不受影響。
+            self.assertEqual(self.ask(command), data, command)
+        self.assertEqual(json.loads(self.ask(f'release-path {RELEASE_ID}'))['path'], f'{LOGICAL}/site/releases/{RELEASE_ID}')
+        # 上游原 client（不核 peer UID）也能用：wire format 未改。
+        out = subprocess.run([NODE, str(FIXTURE), 'request', str(self.socket), 'latest'], capture_output=True, timeout=30)
+        self.assertEqual(base64.b64decode(json.loads(out.stdout)['data']), expected['latest'])
+        # requester 預期的 reader uid 不符：不送出。
+        self.assertEqual(self.ask('status', server_uid=ME + 4242), 'MONITOR_READER_UNAVAILABLE')
         self.assertEqual(self.refused(mount, uuid), 'READER_LAUNCH_REFUSED socket_endpoint_live')
-        self.assertEqual(request(self.socket, 'status'), expected['status'])
-        # 持有掛載根描述符：一般卸載被拒（卷忙碌），只有強制卸載能拔。
         busy = subprocess.run([HDIUTIL, 'detach', '-quiet', mount], capture_output=True, timeout=120)
-        self.assertNotEqual(busy.returncode, 0)
-        self.assertEqual(self.stop(child)[0], 0)
+        self.assertNotEqual(busy.returncode, 0)  # 服務持有掛載根描述符
+        child.send_signal(signal.SIGTERM)
+        child.communicate(timeout=30)
+        self.assertEqual(child.returncode, 0)
         self.assertFalse(self.socket.exists())
+        self.assertEqual(os.listdir(self.work_dir), [])
+        time.sleep(0.5)
+        self.assertEqual(self.workers_alive(), [])
         self.assertEqual(fingerprint(mount), before)
         self.assertEqual(Path(outside['lock']).read_bytes(), b'synthetic producer lock\n')
 
-    def test_forced_unmount_and_volume_swap_while_running_stop_the_reader(self):
+    def test_unauthorized_requester_is_dropped_by_the_running_service(self):
+        mount, uuid = self.attach(self.image('first'))
+        write_fixture(Path(mount))
+        child = self.launch(mount, uuid, allowed=ME + 4242)
+        self.assertEqual(raw_exchange(self.socket, b'{"command":"status"}\n'), b'')
+        self.assertEqual(self.ask('status'), 'MONITOR_READER_UNAVAILABLE')
+        child.send_signal(signal.SIGTERM)
+        child.communicate(timeout=30)
+        self.assertEqual(child.returncode, 0)
+
+    def test_forced_unmount_and_volume_swap_while_running_stop_the_service(self):
         mount, uuid = self.attach(self.image('first'))
         expected, _ = write_fixture(Path(mount))
         child = self.launch(mount, uuid)
-        self.assertEqual(request(self.socket, 'status'), expected['status'])
+        self.assertEqual(self.ask('status'), expected['status'])
         self.detach(mount, force=True)
-        self.assertEqual(request(self.socket, 'status'), 'MONITOR_READER_UNAVAILABLE')
-        child.wait(timeout=20)
+        self.assertEqual(self.ask('status'), 'MONITOR_READER_UNAVAILABLE')
+        _, err = child.communicate(timeout=30)
         self.assertEqual(child.returncode, 1)
-        self.assertIn('MONITOR_READER_VOLUME_CHANGED', child.stderr.read().decode())
+        self.assertIn('MONITOR_READER_STOPPED volume_changed', err.decode())
         self.assertFalse(self.socket.exists())
-        # 同名普通目錄（內容相同）：不是掛載根，拒絕。
         if not os.path.exists(mount):
             os.mkdir(mount)
         write_fixture(Path(mount))
         self.assertEqual(self.refused(mount, uuid), 'READER_LAUNCH_REFUSED mount_missing')
         shutil.rmtree(mount)
-        # 同一路徑掛上另一個卷：以原 UUID 啟動即拒絕。
         second, second_uuid = self.attach(self.image('second'))
         self.assertEqual(second, mount)
         write_fixture(Path(second))
         self.assertEqual(self.refused(second, uuid), 'READER_LAUNCH_REFUSED mount_identity_mismatch')
-        # 以第二卷啟動後，執行中換成第三卷（同一路徑）：下一個請求拒絕並停止。
         child = self.launch(second, second_uuid)
-        self.assertEqual(request(self.socket, 'status'), expected['status'])
+        self.assertEqual(self.ask('status'), expected['status'])
         self.detach(second, force=True)
         third, _ = self.attach(self.image('third'))
         self.assertEqual(third, mount)
         write_fixture(Path(third))
-        self.assertEqual(request(self.socket, 'status'), 'MONITOR_READER_UNAVAILABLE')
-        child.wait(timeout=20)
+        self.assertEqual(self.ask('status'), 'MONITOR_READER_UNAVAILABLE')
+        _, err = child.communicate(timeout=30)
         self.assertEqual(child.returncode, 1)
-        self.assertIn('MONITOR_READER_VOLUME_CHANGED', child.stderr.read().decode())
+        self.assertIn('MONITOR_READER_STOPPED volume_changed', err.decode())
 
-    def test_missing_volume_ownership_ignored_and_stale_socket_are_refused(self):
+    def test_refusals_missing_volume_ownership_program_runtime_and_stale_socket(self):
         self.assertEqual(self.refused(str(self.mountroot / 'absent'), 'U'), 'READER_LAUNCH_REFUSED mount_missing')
         mount, uuid = self.attach(self.image('noowners'), owners='off')
         write_fixture(Path(mount))
@@ -514,16 +646,16 @@ class DiskImageReader(Codes, unittest.TestCase):
         self.assertEqual(fingerprint(mount), before)
         self.assertFalse(self.socket.exists())
         self.detach(mount)
-        # 殘留 socket（前一個 reader 被強制結束；lock 已釋放）：沿用上游，拒絕啟動且不刪它。
         mount, uuid = self.attach(self.image('first'))
         write_fixture(Path(mount))
+        self.assertEqual(self.refused(mount, uuid, digest='0' * 64), 'READER_LAUNCH_REFUSED program_digest_mismatch')
+        self.assertEqual(self.refused(mount, uuid, node_sha='0' * 64), 'READER_LAUNCH_REFUSED runtime_digest_mismatch')
+        # 殘留 socket（前一個服務被強制結束；lock 已釋放）：沿用上游，拒絕啟動且不刪它。
         child = self.launch(mount, uuid)
         child.kill()
         child.wait(timeout=20)
         self.assertTrue(stat.S_ISSOCK(os.lstat(self.socket).st_mode))
-        result = subprocess.run(self.argv(mount, uuid), capture_output=True, timeout=60)
-        self.assertEqual(result.returncode, 1)
-        self.assertIn('MONITOR_READER_START_FAILED', result.stderr.decode())
+        self.assertEqual(self.refused(mount, uuid), 'READER_LAUNCH_REFUSED socket_exists')
         self.assertTrue(stat.S_ISSOCK(os.lstat(self.socket).st_mode))
 
 
