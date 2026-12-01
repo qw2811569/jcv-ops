@@ -1,0 +1,275 @@
+#!/usr/bin/env python3
+"""OPS-53 reader 續段：唯一啟動入口。只用標準庫、不載入任何本地模組；驗完才把控制交給程式樹。
+
+正式由 root 擁有的 launchd plist 以 `<核准 Python> -I -B reader_bootstrap.py <參數>` 啟動（安裝卡）。
+依序驗，任一步不符即印 `READER_LAUNCH_REFUSED <代碼>`、結束碼 2：
+
+1. 目前執行中的直譯器（kernel 回報的執行檔路徑）就是 `--python`；其 SHA-256 等於 `--python-sha256`。
+2. `--python-prefix`（含直譯器本體、標準庫、extension）整棵樹每一層、每個項目都只能由信任身分
+   修改，且摘要等於 `--python-prefix-digest`。
+3. `--node` 路徑每層可信、SHA-256 等於 `--node-sha256`。
+4. 本目錄整棵程式樹（launcher、服務、worker、PIN、上游原碼、node_modules、本檔）每一層、每個檔
+   都只能由信任身分修改、沒有 symlink／hard link／特殊檔，摘要等於 `--program-digest`。
+5. 以同一個直譯器 `-I -B` exec 同一棵樹裡的 `reader_launch.py`，參數原樣轉交。
+
+信任前提：所在檔案系統執行所有權（macOS 只收 APFS 且未設 MNT_IGNORE_OWNERSHIP）、owner 在信任
+集合、沒有延伸 ACL、group／other 不可寫（root 擁有的 sticky 目錄例外，不得是最後一層）。
+"""
+import ctypes
+import errno
+import hashlib
+import os
+import stat
+import sys
+
+DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0)
+UNKNOWN_UID = 99
+MNT_IGNORE_OWNERSHIP = 0x00200000
+LINUX_OWNERSHIP_TYPES = frozenset({0xEF53, 0x58465342, 0x9123683E, 0x01021994})
+HERE = os.path.dirname(os.path.realpath(__file__))
+
+
+class Refused(RuntimeError):
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+def require(condition, code):
+    if not condition:
+        raise Refused(code)
+
+
+# ---- 信任前提（與 reader_boundary 同一套規則；這裡獨立實作，避免驗證前載入本地模組）--------------
+
+class _Statfs(ctypes.Structure):
+    _fields_ = [('f_bsize', ctypes.c_uint32), ('f_iosize', ctypes.c_int32), ('f_blocks', ctypes.c_uint64),
+                ('f_bfree', ctypes.c_uint64), ('f_bavail', ctypes.c_uint64), ('f_files', ctypes.c_uint64),
+                ('f_ffree', ctypes.c_uint64), ('f_fsid', ctypes.c_int32 * 2), ('f_owner', ctypes.c_uint32),
+                ('f_type', ctypes.c_uint32), ('f_flags', ctypes.c_uint32), ('f_fssubtype', ctypes.c_uint32),
+                ('f_fstypename', ctypes.c_char * 16), ('f_mntonname', ctypes.c_char * 1024),
+                ('f_mntfromname', ctypes.c_char * 1024), ('f_flags_ext', ctypes.c_uint32),
+                ('f_reserved', ctypes.c_uint32 * 7)]
+
+
+def ownership_enforced(descriptor):
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        if sys.platform == 'darwin':
+            if ctypes.sizeof(_Statfs) != 2168:
+                return False
+            try:
+                function = libc['fstatfs$INODE64']
+            except AttributeError:
+                function = libc.fstatfs
+            function.argtypes = [ctypes.c_int, ctypes.POINTER(_Statfs)]
+            result = _Statfs()
+            if function(descriptor, ctypes.byref(result)) != 0:
+                return False
+            return os.fsdecode(result.f_fstypename) == 'apfs' and not result.f_flags & MNT_IGNORE_OWNERSHIP
+        if sys.platform.startswith('linux'):
+            buffer = ctypes.create_string_buffer(256)
+            libc.fstatfs.argtypes = [ctypes.c_int, ctypes.c_void_p]
+            if libc.fstatfs(descriptor, buffer) != 0:
+                return False
+            return ctypes.c_long.from_buffer(buffer).value & 0xFFFFFFFF in LINUX_OWNERSHIP_TYPES
+    except (OSError, AttributeError):
+        return False
+    return False
+
+
+def has_acl(descriptor):
+    if sys.platform == 'darwin':
+        libc = ctypes.CDLL(None, use_errno=True)
+        get = libc.acl_get_fd_np
+        get.argtypes = [ctypes.c_int, ctypes.c_int]
+        get.restype = ctypes.c_void_p
+        ctypes.set_errno(0)
+        acl = get(descriptor, 0x00000100)
+        if acl:
+            libc.acl_free.argtypes = [ctypes.c_void_p]
+            libc.acl_free(acl)
+            return True
+        return ctypes.get_errno() != errno.ENOENT
+    if sys.platform.startswith('linux'):
+        absent = {getattr(errno, 'ENODATA', errno.ENOENT), errno.ENOTSUP, getattr(errno, 'EOPNOTSUPP', errno.ENOTSUP)}
+        for name in ('system.posix_acl_access', 'system.posix_acl_default'):
+            try:
+                os.getxattr(descriptor, name)
+                return True
+            except OSError as error:
+                if error.errno not in absent:
+                    return True
+        return False
+    return True
+
+
+def trusted(descriptor, uids, code, last=True):
+    try:
+        info = os.fstat(descriptor)
+    except OSError:
+        raise Refused(code)
+    require(ownership_enforced(descriptor), code)
+    require(info.st_uid in uids and not has_acl(descriptor), code)
+    if info.st_mode & 0o022:
+        require(stat.S_ISDIR(info.st_mode) and info.st_mode & stat.S_ISVTX and info.st_uid == 0 and not last, code)
+    return info
+
+
+def open_trusted_directory(path, uids, code):
+    """從 `/` 逐層 O_NOFOLLOW 開到 path，每層驗信任前提；回傳最後一層 fd。"""
+    require(path.startswith('/') and os.path.normpath(path) == path and '\0' not in path, code)
+    current = os.open('/', DIRECTORY_FLAGS)
+    try:
+        parts = [part for part in path.split('/') if part]
+        trusted(current, uids, code, last=not parts)
+        for index, part in enumerate(parts):
+            try:
+                child = os.open(part, DIRECTORY_FLAGS, dir_fd=current)
+            except OSError:
+                raise Refused(code)
+            os.close(current)
+            current = child
+            trusted(current, uids, code, last=index == len(parts) - 1)
+        return current
+    except BaseException:
+        os.close(current)
+        raise
+
+
+def _hash_fd(descriptor):
+    digest = hashlib.sha256()
+    while True:
+        block = os.read(descriptor, 1 << 20)
+        if not block:
+            return digest.hexdigest()
+        digest.update(block)
+
+
+def tree_digest(root, uids, code, allow_symlinks=False):
+    """整棵樹的摘要：sha256(concat(相對路徑 NUL 內容 sha256（symlink 為 'link:'＋目標） LF))，依名稱排序。
+    每個目錄與檔都驗信任前提；symlink 只在 allow_symlinks 時接受（只核 owner，不跟隨）。"""
+    top = open_trusted_directory(root, uids, code)
+    lines = []
+
+    def walk(directory, prefix):
+        for name in sorted(os.listdir(directory)):
+            relative = prefix + name
+            info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            if stat.S_ISDIR(info.st_mode):
+                child = os.open(name, DIRECTORY_FLAGS, dir_fd=directory)
+                try:
+                    trusted(child, uids, code, last=False)
+                    walk(child, relative + '/')
+                finally:
+                    os.close(child)
+            elif stat.S_ISREG(info.st_mode):
+                handle = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0), dir_fd=directory)
+                try:
+                    held = trusted(handle, uids, code)
+                    require(held.st_nlink == 1 or allow_symlinks, 'program_tree_invalid')
+                    lines.append(f'{relative}\0{_hash_fd(handle)}\n')
+                finally:
+                    os.close(handle)
+            elif stat.S_ISLNK(info.st_mode) and allow_symlinks:
+                require(info.st_uid in uids, code)
+                lines.append(f'{relative}\0link:{os.readlink(name, dir_fd=directory)}\n')
+            else:
+                raise Refused('program_tree_invalid' if not allow_symlinks else code)
+    try:
+        walk(top, '')
+    finally:
+        os.close(top)
+    return hashlib.sha256(''.join(lines).encode()).hexdigest()
+
+
+def program_digest(root, uids):
+    return tree_digest(root, uids, 'program_untrusted')
+
+
+def runtime_digest(prefix, uids):
+    """runtime 前綴（例如 Python framework 的版本目錄）：允許樹內 symlink（不跟隨）。"""
+    return tree_digest(prefix, uids, 'runtime_untrusted', allow_symlinks=True)
+
+
+def verify_executable(path, expected_sha, uids):
+    require(path.startswith('/') and os.path.realpath(path) == path, 'runtime_invalid')
+    parent = open_trusted_directory(os.path.dirname(path), uids, 'runtime_untrusted')
+    try:
+        try:
+            handle = os.open(os.path.basename(path), os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0),
+                             dir_fd=parent)
+        except OSError:
+            raise Refused('runtime_invalid')
+    finally:
+        os.close(parent)
+    try:
+        info = trusted(handle, uids, 'runtime_untrusted')
+        require(stat.S_ISREG(info.st_mode) and info.st_mode & 0o111, 'runtime_invalid')
+        require(_hash_fd(handle) == expected_sha, 'runtime_digest_mismatch')
+    finally:
+        os.close(handle)
+    return path
+
+
+def running_executable():
+    """kernel 回報的目前行程執行檔（不信任 sys.executable 或環境變數）。"""
+    if sys.platform == 'darwin':
+        libproc = ctypes.CDLL('/usr/lib/libproc.dylib', use_errno=True)
+        buffer = ctypes.create_string_buffer(4096)
+        libproc.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+        length = libproc.proc_pidpath(os.getpid(), buffer, ctypes.sizeof(buffer))
+        require(length > 0, 'runtime_invalid')
+        return os.path.realpath(os.fsdecode(buffer.value))
+    return os.path.realpath(os.readlink('/proc/self/exe'))
+
+
+# ---- 入口 ------------------------------------------------------------------------------
+
+def _values(argv, name):
+    out = []
+    for index, value in enumerate(argv[:-1]):
+        if value == name:
+            out.append(argv[index + 1])
+    return out
+
+
+def _single(argv, name):
+    values = _values(argv, name)
+    require(len(values) == 1, 'arguments_invalid')
+    return values[0]
+
+
+def verify(argv, program_root=HERE):
+    """回傳（python, 轉交給 launcher 的參數）。"""
+    try:
+        uids = frozenset(int(value) for value in _values(argv, '--trusted-uid'))
+    except ValueError:
+        raise Refused('arguments_invalid')
+    require(uids and UNKNOWN_UID not in uids, 'trusted_uids_invalid')
+    python = _single(argv, '--python')
+    prefix = _single(argv, '--python-prefix')
+    require(running_executable() == python, 'runtime_not_running_python')
+    verify_executable(python, _single(argv, '--python-sha256'), uids)
+    require(prefix.startswith('/') and os.path.realpath(prefix) == prefix and python.startswith(prefix + '/'),
+            'runtime_invalid')
+    require(runtime_digest(prefix, uids) == _single(argv, '--python-prefix-digest'), 'runtime_digest_mismatch')
+    verify_executable(_single(argv, '--node'), _single(argv, '--node-sha256'), uids)
+    require(program_digest(program_root, uids) == _single(argv, '--program-digest'), 'program_digest_mismatch')
+    return python
+
+
+def main(argv=None, execve=os.execve):
+    argv = sys.argv[1:] if argv is None else argv
+    try:
+        python = verify(argv)
+    except Refused as error:
+        print(f'READER_LAUNCH_REFUSED {error.code}', file=sys.stderr)
+        return 2
+    command = [python, '-I', '-B', os.path.join(HERE, 'reader_launch.py'), *argv]
+    execve(python, command, {'PATH': '/usr/bin:/bin', 'LANG': 'C'})
+    return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

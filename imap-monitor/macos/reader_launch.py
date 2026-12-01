@@ -1,29 +1,29 @@
 #!/usr/bin/env python3
 """OPS-53 reader 續段：macOS 啟動邊界（只供離線驗證；不安裝、不接 launchd）。
 
-依序驗，任何一步不符都回 `READER_LAUNCH_REFUSED <代碼>`（結束碼 2），不建 socket、不 exec：
+正式入口是 `reader_bootstrap.py`：它只用標準庫，先驗直譯器、runtime 前綴、node 與整棵程式樹，
+驗過才以同一直譯器 exec 本檔。本檔再依序驗，任何一步不符都回 `READER_LAUNCH_REFUSED <代碼>`
+（結束碼 2），不建 socket、不 exec：
 
-1. 程式樹：本檔所在目錄（launcher、服務、worker、PIN、上游原碼、node_modules）從 `/` 起每一層、
-   每個檔都只能由信任身分修改（APFS 執行所有權、owner 在信任集合、無 ACL、他人不可寫、
-   沒有 symlink），整棵樹的摘要等於 `--program-digest`（由安裝卡記錄的外部值），上游 17 檔與
-   node_modules 與 `upstream/PIN.json` 相同。驗證與執行都指向這同一棵樹。
-2. runtime：`--node`、Python（目前直譯器）的路徑每層可信、檔案 SHA-256 等於核准值。
-3. 可寫目錄（socket 目錄、工作目錄）不得與程式樹、runtime 前綴或來源卷重疊；至少一個 producer
-   lock，且不得在讀取範圍內。
-4. 卷：掛載點從 `/` 逐層 `O_NOFOLLOW`、是掛載根、VolumeUUID 相符（以描述符問 diskutil）；
-   root／site 與固定目錄的信任前提。
-5. socket 目錄（`SocketEndpoint`：祖先可信、0750、group）與 lock；已存在 socket 即拒絕、不刪
-   （沿用上游）。工作目錄 0700。
-6. sandbox 自我檢查：在服務規則內實際嘗試讀寫每個 producer lock 與寫程式樹，必須全部 EPERM。
-7. 在 worker 規則內啟動 `reader_worker.mjs`，核對它回報的 Node 版本與 ajv 實際解析位置。
-8. `SocketEndpoint.listen()`：0660 直接 bind、就緒前核端點；再於服務規則內 exec `reader_service.py`，
-   交下掛載根、listener、socket 目錄、lock 與 worker pipe 的描述符。
+1. 參數與配置：路徑正規化；socket 目錄不得與程式樹、node／Python 前綴、來源卷互相包含（先比字串，
+   再以可信 fd 鏈的檔案系統身分 (dev, ino) 核對）；至少一個 producer lock，在卷內、不在讀取範圍、
+   而且確實存在。
+2. 程式樹摘要、上游釘選、runtime（與 bootstrap 同一套實作，重核一次）。
+3. 卷：掛載點從 `/` 逐層 `O_NOFOLLOW`、是掛載根、VolumeUUID 相符；root／site 與固定目錄的信任前提。
+4. socket 目錄（`SocketEndpoint`：祖先可信、0750、group）與 lock；已存在 socket 即拒絕、不刪。
+5. sandbox 自我檢查：在服務規則內實際讀寫每個 producer lock 與寫程式樹，必須全部 EPERM。
+6. 在 worker 規則內啟動 `reader_worker.mjs`，核 Node 版本、ajv 實際解析位置，以及上游確實拿到
+   檔案系統替身（shim 自我測試）。
+7. 以 0660 直接 bind（`umask 0o117`），核端點型別、owner、group、mode、inode；**不 listen**。
+   交下描述符，在服務規則內 exec `reader_service.py`；服務接手後才 listen。交接失敗時，本檔回收
+   本次 inode、描述符與 worker。
 """
 import argparse
 import hashlib
 import json
 import os
 import re
+import socket
 import stat
 import subprocess
 import sys
@@ -31,8 +31,9 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import reader_bootstrap as boot  # noqa: E402
 import reader_boundary as rb  # noqa: E402
-from reader_service import Worker, ServiceStop  # noqa: E402
+from reader_service import SITE_VIRTUAL, Worker, ServiceStop  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 UPSTREAM = HERE / 'upstream'
@@ -108,86 +109,27 @@ def verify_upstream(base=UPSTREAM):
             'files': len(pin['files']), 'nodeModules': len(lines)}
 
 
-# ---- 程式樹與 runtime ---------------------------------------------------------------
+# ---- 程式樹與 runtime（與 bootstrap 同一套實作）-----------------------------------------
 
-def _trusted_path(path, trusted, code):
-    """從 `/` 逐層開到 path（目錄），每層信任前提；回傳最後一層 fd（呼叫端關閉）。"""
-    chain = rb.walk_directories(path, code, code, keep_all=True)
+def program_digest(root, trusted):
     try:
-        rb.require_trusted_chain(chain, trusted, [code] * len(chain))
-    except BaseException:
-        for descriptor in chain:
-            os.close(descriptor)
-        raise
-    for descriptor in chain[:-1]:
-        os.close(descriptor)
-    return chain[-1]
+        return boot.program_digest(str(root), trusted)
+    except boot.Refused as error:
+        raise rb.BoundaryError(error.code)
 
 
-def program_digest(root, trusted, code='program_untrusted'):
-    """整棵程式樹（每層可信、無 symlink／特殊檔）的摘要：sha256(concat(相對路徑 NUL sha256 LF))。"""
-    root = rb.canonical_absolute(str(root), code)
-    top = _trusted_path(root, trusted, code)
-    lines = []
-
-    def walk(directory, prefix):
-        with os.scandir(directory) as iterator:
-            entries = sorted(iterator, key=lambda e: e.name)
-        for entry in entries:
-            relative = f'{prefix}{entry.name}'
-            info = os.stat(entry.name, dir_fd=directory, follow_symlinks=False)
-            if stat.S_ISDIR(info.st_mode):
-                child = rb.open_component(entry.name, rb.DIRECTORY_FLAGS, directory, code, 'program_tree_invalid')
-                try:
-                    rb.require_trusted_chain([child], trusted, [code])
-                    walk(child, relative + '/')
-                finally:
-                    os.close(child)
-            elif stat.S_ISREG(info.st_mode):
-                handle = rb.open_component(entry.name, os.O_RDONLY, directory, code, 'program_tree_invalid')
-                try:
-                    rb.require_trusted_chain([handle], trusted, [code])
-                    rb.require(os.fstat(handle).st_nlink == 1, 'program_tree_invalid')
-                    digest = hashlib.sha256()
-                    while True:
-                        block = os.read(handle, 1 << 20)
-                        if not block:
-                            break
-                        digest.update(block)
-                    lines.append(f'{relative}\0{digest.hexdigest()}\n')
-                finally:
-                    os.close(handle)
-            else:
-                raise rb.BoundaryError('program_tree_invalid')
+def runtime_digest(prefix, trusted):
     try:
-        walk(top, '')
-    finally:
-        os.close(top)
-    return _sha(''.join(lines).encode())
+        return boot.runtime_digest(prefix, trusted)
+    except boot.Refused as error:
+        raise rb.BoundaryError(error.code)
 
 
 def verify_executable(path, expected_sha, trusted):
-    path = rb.canonical_absolute(path, 'runtime_invalid')
-    rb.require(os.path.realpath(path) == path, 'runtime_invalid')
-    parent = _trusted_path(os.path.dirname(path), trusted, 'runtime_untrusted')
     try:
-        handle = rb.open_component(os.path.basename(path), os.O_RDONLY, parent, 'runtime_invalid', 'runtime_invalid')
-    finally:
-        os.close(parent)
-    try:
-        info = os.fstat(handle)
-        rb.require(stat.S_ISREG(info.st_mode) and info.st_mode & 0o111, 'runtime_invalid')
-        rb.require_trusted_chain([handle], trusted, ['runtime_untrusted'])
-        digest = hashlib.sha256()
-        while True:
-            block = os.read(handle, 1 << 20)
-            if not block:
-                break
-            digest.update(block)
-    finally:
-        os.close(handle)
-    rb.require(digest.hexdigest() == expected_sha, 'runtime_digest_mismatch')
-    return path
+        return boot.verify_executable(path, expected_sha, trusted)
+    except boot.Refused as error:
+        raise rb.BoundaryError(error.code)
 
 
 # ---- 讀取範圍與 sandbox --------------------------------------------------------------
@@ -222,9 +164,9 @@ def _ancestors(path, mount):
     return out
 
 
-def check_layout(mount, root, site, locks, writable, protected):
-    """可寫目錄與程式樹／runtime／來源卷互不包含；lock 必填、在卷內、不在讀取範圍。"""
-    for path in [mount, root, site, *locks, *writable]:  # 會寫進 sandbox 規則的路徑
+def check_layout(mount, root, site, locks, socket_dir, protected):
+    """字串層：socket 目錄與程式樹／runtime／來源卷互不包含；lock 必填、在卷內、不在讀取範圍。"""
+    for path in [mount, root, site, *locks, socket_dir]:  # 會寫進 sandbox 規則的路徑
         rb.canonical_absolute(path, 'sandbox_path_invalid')
         _escape(path)
     for path in protected:
@@ -236,11 +178,37 @@ def check_layout(mount, root, site, locks, writable, protected):
         rb.require(_inside(lock, mount) and lock != mount, 'sandbox_lock_outside_mount')
         rb.require(not in_scope(lock, root, site) and lock not in _ancestors(root, mount) + _ancestors(site, mount),
                    'sandbox_lock_approved')
-    for index, area in enumerate(writable):
-        for other in writable[index + 1:]:
-            rb.require(not _inside(area, other) and not _inside(other, area), 'writable_overlap')
-        for other in [mount, *protected]:
-            rb.require(not _inside(area, other) and not _inside(other, area), 'writable_overlap')
+    for other in [mount, *protected]:
+        rb.require(not _inside(socket_dir, other) and not _inside(other, socket_dir), 'writable_overlap')
+
+
+def _chain_identities(path):
+    """從 `/` 以 O_NOFOLLOW 逐層開到 path，回傳每一層的 (dev, ino)；path 不存在時回 None。"""
+    try:
+        chain = rb.walk_directories(path, 'missing', 'missing', keep_all=True)
+    except rb.BoundaryError:
+        return None
+    try:
+        return [(info.st_dev, info.st_ino) for info in map(os.fstat, chain)]
+    finally:
+        for descriptor in chain:
+            os.close(descriptor)
+
+
+def check_isolation(socket_dir, protected, optional=()):
+    """檔案系統身分層（大小寫不敏感、別名路徑也成立）：socket 目錄不在任何受保護樹之內，
+    受保護樹也不在 socket 目錄之內。socket 目錄尚不存在時，以其上層鏈核前者。"""
+    target = _chain_identities(socket_dir)
+    above = target if target is not None else _chain_identities(os.path.dirname(socket_dir))
+    rb.require(above is not None, 'socket_parent_untrusted')
+    for path in [*protected, *optional]:
+        chain = _chain_identities(path)
+        if chain is None and path in optional:
+            continue  # 例如尚未掛載的來源卷：之後 open_mount 會以 mount_missing 拒絕
+        rb.require(chain is not None, 'protected_path_missing')
+        rb.require(chain[-1] not in above, 'writable_overlap')
+        if target is not None:
+            rb.require(target[-1] not in chain, 'writable_overlap')
 
 
 def _mount_rules(mount, root, site, locks):
@@ -254,15 +222,14 @@ def _mount_rules(mount, root, site, locks):
     return lines
 
 
-def service_profile(socket_dir, work_dir, mount, root, site, locks, python):
-    """服務：只寫 socket 目錄與工作目錄；網路只收 socket 目錄內的 Unix 連線；不 fork／不再 exec；
+def service_profile(socket_dir, mount, root, site, locks, python):
+    """服務：只寫 socket 目錄；網路只收 socket 目錄內的 Unix 連線；不 fork／不再 exec；
     卷內只讀上游固定範圍；producer lock 讀寫皆禁。"""
     q = rb._quoted
     return '\n'.join([
         '(version 1)', '(allow default)',
         '(deny file-write*)',
         f'(allow file-write* (subpath {q(socket_dir)}))',
-        f'(allow file-write* (subpath {q(work_dir)}))',
         '(deny network*)',
         f'(allow network-inbound (local unix-socket (subpath {q(socket_dir)})))',
         '(deny process-fork)', '(deny process-exec*)',
@@ -271,7 +238,7 @@ def service_profile(socket_dir, work_dir, mount, root, site, locks, python):
     ]) + '\n'
 
 
-def worker_profile(socket_dir, work_dir, mount, locks, node):
+def worker_profile(socket_dir, mount, locks, node):
     """worker：完全不寫、不開網路、不 fork／不再 exec；來源卷與 socket 目錄整棵禁讀。"""
     q = rb._quoted
     return '\n'.join([
@@ -312,10 +279,9 @@ def sandbox_self_check(profile, python, locks, program_root, timeout=30):
         results = json.loads(result.stdout)
     except ValueError:
         raise rb.BoundaryError('sandbox_self_check_failed')
-    # 不存在的 lock 讀取會先因查無檔案（ENOENT）失敗，到不了 sandbox；建立（寫）仍必須 EPERM。
+    # lock 已確認存在（producer_lock_missing），所以讀寫都必須真的被 sandbox 擋下。
     rb.require(result.returncode == 0 and len(results) == 2 * len(locks) + 1
-               and all(value == 'EPERM' or (name.startswith('readLock') and value == 'errno2')
-                       for name, value in results.items()), 'sandbox_self_check_failed')
+               and all(value == 'EPERM' for value in results.values()), 'sandbox_self_check_failed')
     return results
 
 
@@ -370,30 +336,48 @@ def check_trusted_tree(chain, relatives, trusted):
     return checked
 
 
-def prepare_work_dir(path):
-    """私有工作目錄：祖先可信、本身分擁有、0700、無 ACL、空的。"""
-    parent_path, base = os.path.split(rb.canonical_absolute(path, 'work_dir_invalid'))
-    grand, parent = rb.walk_directories(parent_path, 'work_dir_untrusted', 'work_dir_untrusted', check=rb.trusted_ancestor)
-    os.close(grand)
-    try:
+def check_locks_exist(chain, locks_rel):
+    """每個 producer lock 都要是卷內的一般檔（fd-relative、不跟 symlink）；不存在即拒絕。"""
+    device = os.fstat(chain[-1]).st_dev
+    for relative in locks_rel:
+        parts = rb.validate_relative(relative)
+        opened = []
         try:
-            os.mkdir(base, 0o700, dir_fd=parent)
-        except FileExistsError:
-            pass
-        directory = rb.open_component(base, rb.DIRECTORY_FLAGS, parent, 'work_dir_invalid', 'work_dir_invalid')
-    finally:
-        os.close(parent)
+            current = chain[-1]
+            for part in parts[:-1]:
+                current = rb.open_component(part, rb.DIRECTORY_FLAGS, current, 'producer_lock_missing',
+                                            'producer_lock_missing')
+                opened.append(current)
+            try:
+                info = os.stat(parts[-1], dir_fd=current, follow_symlinks=False)
+            except OSError:
+                raise rb.BoundaryError('producer_lock_missing')
+            rb.require(stat.S_ISREG(info.st_mode) and info.st_dev == device, 'producer_lock_missing')
+        finally:
+            for descriptor in opened:
+                os.close(descriptor)
+
+
+def bind_endpoint(endpoint):
+    """#66 SocketEndpoint.listen() 的前半：lock 已持有、清舊端點（只接受不存在）、0660 直接 bind、
+    chown、核端點身分；不 listen（服務接手後才 listen）。"""
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    endpoint.listener = listener
+    previous = os.umask(0o117)
     try:
-        info = os.fstat(directory)
-        rb.require(info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o700 and not rb.has_acl(directory),
-                   'work_dir_invalid')
-        rb.require_ownership_enforced(directory, 'work_dir_invalid')
-        rb.require(not os.listdir(directory), 'work_dir_not_empty')
+        listener.bind(endpoint.path)
+    except OSError:
+        raise rb.BoundaryError('socket_bind_failed')
     finally:
-        os.close(directory)
+        os.umask(previous)
+    info = endpoint._entry()
+    rb.require(info is not None and stat.S_ISSOCK(info.st_mode), 'socket_path_changed')
+    endpoint._bound = (info.st_dev, info.st_ino)
+    os.chown(endpoint.name, -1, endpoint.group, dir_fd=endpoint._dir_fd, follow_symlinks=False)
+    endpoint.directory_identity()
+    identity = endpoint.socket_identity()
+    rb.require(identity.get('exists') and identity.get('mode') == oct(rb.SOCKET_MODE), 'reader_socket_identity')
 
-
-# ---- 啟動 ---------------------------------------------------------------------------
 
 def direct_python():
     """目前直譯器可直接 exec 的本體。macOS framework 版的 bin/python3.x 只是轉呼叫
@@ -412,13 +396,14 @@ def parse(argv):
     parser.add_argument('--socket-dir', required=True, help='socket 目錄（上游 /run/jcv-imap-reader）')
     parser.add_argument('--socket-group', required=True, type=int, help='reader 客戶端群組 gid')
     parser.add_argument('--allowed-uid', required=True, type=int, action='append', help='核准 requester uid，可多次')
-    parser.add_argument('--work-dir', required=True, help='私有工作目錄（快照；0700）')
     parser.add_argument('--trusted-uid', required=True, type=int, action='append', help='信任身分，可多次')
     parser.add_argument('--producer-lock', required=True, action='append', help='producer lock，相對掛載點，至少一個')
     parser.add_argument('--node', required=True, help='node 執行檔（實際路徑，>=22）')
     parser.add_argument('--node-sha256', required=True)
     parser.add_argument('--python', required=True, help='Python 直譯器本體（實際路徑；macOS framework 版要用 Python.app 內的執行檔）')
     parser.add_argument('--python-sha256', required=True)
+    parser.add_argument('--python-prefix', required=True, help='Python runtime 前綴（含標準庫與 extension；實際路徑）')
+    parser.add_argument('--python-prefix-digest', required=True)
     parser.add_argument('--program-digest', required=True, help='本程式樹摘要（安裝卡記錄的外部值）')
     parser.add_argument('--check-only', action='store_true', help='只驗（含 sandbox 自我檢查與 worker 就緒），不啟動')
     return parser.parse_args(argv)
@@ -436,23 +421,27 @@ def prepare(args, probe=rb.volume_identity, timeout=60.0, program_root=HERE):
     rb.validate_relative(args.root)
     rb.validate_relative(args.site)
     logical_root = rb.canonical_absolute(args.logical_root, 'logical_root_invalid')
-    rb.require(logical_root != '/', 'logical_root_invalid')
+    rb.require(logical_root != '/' and not _inside(logical_root, SITE_VIRTUAL) and not _inside(SITE_VIRTUAL, logical_root),
+               'logical_root_invalid')
     root, site = f'{mount}/{args.root}', f'{mount}/{args.site}'
-    locks = [f'{mount}/{"/".join(rb.validate_relative(lock))}' for lock in args.producer_lock]
+    locks_rel = ['/'.join(rb.validate_relative(lock)) for lock in args.producer_lock]
+    locks = [f'{mount}/{lock}' for lock in locks_rel]
     socket_dir = rb.canonical_absolute(args.socket_dir, 'socket_dir_not_canonical')
     rb.require(len(os.fsencode(f'{socket_dir}/{SOCKET_NAME}')) <= SUN_PATH_MAX, 'socket_path_too_long')
-    work_dir = rb.canonical_absolute(args.work_dir, 'work_dir_invalid')
     node = rb.canonical_absolute(args.node, 'runtime_invalid')
     python = rb.canonical_absolute(args.python, 'runtime_invalid')
+    prefix = rb.canonical_absolute(args.python_prefix, 'runtime_invalid')
+    rb.require(_inside(python, prefix) and python != prefix, 'runtime_invalid')
     program_root = str(program_root)
-    protected = [program_root, os.path.dirname(os.path.dirname(node)), os.path.dirname(os.path.dirname(python)),
-                 os.path.realpath(sys.base_prefix)]
-    check_layout(mount, root, site, locks, [socket_dir, work_dir], protected)
+    protected = [program_root, os.path.dirname(os.path.dirname(node)), prefix]
+    check_layout(mount, root, site, locks, socket_dir, protected)
+    check_isolation(socket_dir, protected, [mount])
 
     rb.require(program_digest(program_root, trusted) == args.program_digest, 'program_digest_mismatch')
     pin = verify_upstream(Path(program_root) / 'upstream')
     verify_executable(node, args.node_sha256, trusted)
     verify_executable(python, args.python_sha256, trusted)
+    rb.require(runtime_digest(prefix, trusted) == args.python_prefix_digest, 'runtime_digest_mismatch')
 
     chain, ident = open_mount(mount, args.volume_uuid, deadline, probe)
     endpoint = worker = None
@@ -460,40 +449,43 @@ def prepare(args, probe=rb.volume_identity, timeout=60.0, program_root=HERE):
         relatives = [(args.root, True), (args.site, True)]
         relatives += [(f'{args.root}/{d}', False) for d in ROOT_DIRS] + [(f'{args.site}/{d}', False) for d in SITE_DIRS]
         checked = check_trusted_tree(chain, relatives, trusted)
+        check_locks_exist(chain, [f'{lock}' for lock in locks_rel])
         kind, enforced = rb.ownership_semantics(chain[-1])
         endpoint = rb.SocketEndpoint(socket_dir, args.socket_group, args.allowed_uid, name=SOCKET_NAME,
                                      timeout=SERVICE_TIMEOUT)
         endpoint.open_directory()
+        check_isolation(socket_dir, protected, [mount])  # 建立後以實際目錄身分再核一次
         endpoint.acquire()
         rb.require(endpoint._entry() is None, 'socket_exists')  # 沿用上游：殘留端點拒絕啟動、不刪
-        prepare_work_dir(work_dir)
-        service_rules = service_profile(socket_dir, work_dir, mount, root, site, locks, python)
-        worker_rules = worker_profile(socket_dir, work_dir, mount, locks, node)
+        service_rules = service_profile(socket_dir, mount, root, site, locks, python)
+        worker_rules = worker_profile(socket_dir, mount, locks, node)
         self_check = sandbox_self_check(service_rules, python, locks, program_root)
         worker = subprocess.Popen([SANDBOX_EXEC, '-p', worker_rules, node, str(Path(program_root) / 'reader_worker.mjs')],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd='/',
                                   env={'PATH': '/usr/bin:/bin', 'LANG': 'C'})
         try:
             ready = Worker(worker.stdin.fileno(), worker.stdout.fileno()).ready(min(deadline, time.monotonic() + 30))
-        except (ServiceStop, ValueError):
+        except ServiceStop:
             raise rb.BoundaryError('worker_not_ready')
         expected_ajv = str(Path(program_root) / 'upstream/node_modules/ajv/dist/2020.js')
-        rb.require(ready.get('ready') is True and ready.get('ajv') == expected_ajv, 'worker_dependency_resolution')
+        rb.require(ready.get('type') == 'ready' and ready.get('shim') is True, 'worker_shim_not_active')
+        rb.require(ready.get('ajv') == expected_ajv, 'worker_dependency_resolution')
         rb.require(int(str(ready.get('node', 'v0')).lstrip('v').split('.')[0]) >= 22, 'runtime_unsupported')
         rb.remaining(deadline, 'source_timeout')
         mount_fd = chain[-1]
         for descriptor in chain[:-1]:
             os.close(descriptor)
         chain = []
-        receipt = {'upstream': pin, 'programDigest': args.program_digest,
+        receipt = {'upstream': pin, 'programDigest': args.program_digest, 'pythonPrefixDigest': args.python_prefix_digest,
                    'volume': {**ident, 'type': kind, 'ownershipEnforced': enforced},
                    'trustedUids': sorted(trusted), 'allowedUids': sorted(set(args.allowed_uid)),
                    'trustedDirectories': checked, 'socket': f'{socket_dir}/{SOCKET_NAME}',
                    'socketDirectory': endpoint.directory_identity(), 'logicalRoot': logical_root,
-                   'worker': {'node': ready['node'], 'ajv': ready['ajv']}, 'sandboxSelfCheck': self_check,
+                   'worker': {'node': ready['node'], 'ajv': ready['ajv'], 'shim': ready['shim']},
+                   'sandboxSelfCheck': self_check,
                    'serviceProfileSha256': _sha(service_rules.encode()), 'workerProfileSha256': _sha(worker_rules.encode())}
         config = {'mount': mount, 'volume': ident, 'trustedUids': sorted(trusted), 'socketDir': socket_dir,
-                  'socketGroup': args.socket_group, 'allowedUids': sorted(set(args.allowed_uid)), 'workDir': work_dir,
+                  'socketGroup': args.socket_group, 'allowedUids': sorted(set(args.allowed_uid)),
                   'root': args.root, 'site': args.site, 'logicalRoot': logical_root, 'timeout': SERVICE_TIMEOUT,
                   'fds': {'mount': mount_fd}}
         return {'receipt': receipt, 'config': config, 'endpoint': endpoint, 'worker': worker,
@@ -509,30 +501,46 @@ def prepare(args, probe=rb.volume_identity, timeout=60.0, program_root=HERE):
         raise
 
 
+def abandon(state):
+    """交接前（或交接失敗）回收本次的 worker、端點 inode、lock／目錄描述符與掛載根描述符。"""
+    try:
+        state['worker'].kill()
+        state['worker'].wait()
+    finally:
+        try:
+            state['endpoint'].close()
+        finally:
+            try:
+                os.close(state['mountFd'])
+            except OSError:
+                pass
+
+
 def launch(state, execve=os.execve):
-    """listen（0660 直接 bind、就緒前核端點），交下描述符，在服務規則內 exec。"""
+    """bind（0660、核端點、不 listen）→ 交下描述符 → 在服務規則內 exec。exec 之前任何失敗、
+    或 execve 本身失敗，都由本函式回收；exec 成功後由服務負責（服務接手失敗時同樣只移除本次 inode）。"""
     endpoint, worker, config = state['endpoint'], state['worker'], state['config']
     try:
-        endpoint.listen()
-        info = endpoint.socket_identity()
-        rb.require(info.get('exists') and info.get('mode') == oct(rb.SOCKET_MODE), 'reader_socket_identity')
-    except BaseException:
-        worker.kill()
-        worker.wait()
-        endpoint.close()
-        os.close(state['mountFd'])
+        bind_endpoint(endpoint)
+        config['bound'] = list(endpoint._bound)
+        config['fds'].update({'listener': endpoint.listener.fileno(), 'socketDir': endpoint._dir_fd,
+                              'lock': endpoint._lock_fd, 'workerIn': worker.stdin.fileno(),
+                              'workerOut': worker.stdout.fileno()})
+        for descriptor in config['fds'].values():
+            os.set_inheritable(descriptor, True)
+        command = [SANDBOX_EXEC, '-p', state['serviceRules'], state['python'], '-I', '-B',
+                   str(Path(state['programRoot']) / 'reader_service.py'), json.dumps(config)]
+        previous = os.umask(0o077)
+        try:
+            execve(command[0], command, {'PATH': '/usr/bin:/bin', 'LANG': 'C'})
+        finally:
+            os.umask(previous)
+        raise rb.BoundaryError('service_exec_returned')
+    except BaseException as error:
+        abandon(state)
+        if isinstance(error, OSError):
+            raise rb.BoundaryError('service_exec_failed')
         raise
-    config['bound'] = list(endpoint._bound)
-    config['fds'].update({'listener': endpoint.listener.fileno(), 'socketDir': endpoint._dir_fd,
-                          'lock': endpoint._lock_fd, 'workerIn': worker.stdin.fileno(),
-                          'workerOut': worker.stdout.fileno()})
-    for descriptor in config['fds'].values():
-        os.set_inheritable(descriptor, True)
-    os.umask(0o077)
-    command = [SANDBOX_EXEC, '-p', state['serviceRules'], state['python'], '-I', '-B',
-               str(Path(state['programRoot']) / 'reader_service.py'), json.dumps(config)]
-    execve(command[0], command, {'PATH': '/usr/bin:/bin', 'LANG': 'C'})
-    return 1
 
 
 def main(argv=None, execve=os.execve):
@@ -548,10 +556,7 @@ def main(argv=None, execve=os.execve):
     print(json.dumps(state['receipt'], ensure_ascii=False, sort_keys=True), file=sys.stderr if not args.check_only else sys.stdout,
           flush=True)
     if args.check_only:
-        state['worker'].kill()
-        state['worker'].wait()
-        state['endpoint'].close()
-        os.close(state['mountFd'])
+        abandon(state)
         return 0
     try:
         return launch(state, execve)

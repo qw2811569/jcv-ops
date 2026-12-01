@@ -21,7 +21,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import reader_boundary as rb  # noqa: E402
-from reader_service import MAX_REPLY, valid_command  # noqa: E402
+from reader_protocol import MAX_REPLY, valid_command  # noqa: E402
 
 
 class ReaderError(RuntimeError):

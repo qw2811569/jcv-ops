@@ -12,7 +12,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { ajvResolution, serveCommand } from './reader_worker.mjs';
+import { spawn } from 'node:child_process';
+import { createInterface } from 'node:readline';
 import { writeProducerFixture, RELEASE_ID, ATTEMPT_ID } from './reader_port_fixture.mjs';
 import { createLocalReader } from './upstream/scripts/imap/production-monitor.mjs';
 import { createReaderClient, startReader, validCommand, READER_SOCKET } from './upstream/scripts/imap/monitor-reader.mjs';
@@ -110,7 +111,7 @@ test('upstream Linux defaults are unchanged; the worker carries no Linux path', 
   assert.equal(READER_SOCKET, '/run/jcv-imap-reader/reader.sock');
   const source = readFileSync(join(UPSTREAM, 'scripts/imap/monitor-reader.mjs'), 'utf8');
   assert.match(source, /createLocalReader\(\{ siteRoot: '\/srv\/jcv-imap\/site' \}\)/);
-  for (const name of ['reader_worker.mjs', 'reader_client.mjs']) {
+  for (const name of ['reader_worker.mjs', 'reader_client.mjs', 'reader_fs_shim.mjs', 'reader_fs_hook.mjs']) {
     const code = readFileSync(join(HERE, name), 'utf8').split('\n').filter(line => !line.trimStart().startsWith('//')).join('\n');
     assert.doesNotMatch(code, /\/srv\/jcv-imap|\/var\/lib\/jcv-imap|\/run\/jcv-imap/, name);
   }
@@ -226,49 +227,107 @@ test('a full command sweep leaves the producer tree and the producer lock byte-f
   assert.deepEqual(await readFile(f.outside.lock), lockBefore);
 });
 
-// ---- reader_worker.mjs：上游 createLocalReader 對快照執行 ------------------------------
+// ---- reader_worker.mjs：上游原碼的檔案系統呼叫全部經 IPC ----------------------------------
 
-// 合成目錄本身就是快照的形狀（<snapshot>/root、<snapshot>/site）。
-async function snapshotFixture(t, logicalRoot) {
-  const directory = await temp(t);
-  const snapshot = join(directory, 'snap');
-  const { expected } = await writeProducerFixture(join(snapshot, 'root'), join(snapshot, 'site'), logicalRoot);
-  return { snapshot, expected };
+// 測試用 broker：把上游路徑（邏輯根／虛擬 site 根）對應到合成目錄，用真檔案系統回答。
+// 真正的服務以 fd-relative 邊界回答（test_reader_service.py）；這裡只驗 worker 端的行為。
+function localBroker(map) {
+  const resolvePath = path => {
+    for (const [virtual, real] of map) if (path === virtual || path.startsWith(virtual + '/')) return real + path.slice(virtual.length);
+    return null;
+  };
+  const kind = info => (info.isSymbolicLink() ? 'symlink' : info.isFile() ? 'file' : info.isDirectory() ? 'dir' : 'other');
+  return async message => {
+    const real = resolvePath(message.path);
+    if (real === null) return { ok: false };
+    try {
+      if (message.op === 'lstat') { const info = lstatSync(real); return { ok: true, value: { kind: kind(info), size: info.size } }; }
+      if (message.op === 'open') { const info = lstatSync(real); if (!info.isFile()) return { ok: false }; return { ok: true, value: { size: info.size } }; }
+      if (message.op === 'read') return { ok: true, data: readFileSync(real).toString('base64') };
+      if (message.op === 'readlink') return { ok: true, value: { target: (await import('node:fs')).readlinkSync(real) } };
+      if (message.op === 'list') return { ok: true, value: { entries: readdirSync(real, { withFileTypes: true }).map(e => [e.name, e.isSymbolicLink() ? 'symlink' : e.isFile() ? 'file' : e.isDirectory() ? 'dir' : 'other']).sort() } };
+    } catch { return { ok: false }; }
+    return { ok: false };
+  };
 }
 
-test('worker returns the upstream bytes for every fixed command; release-path uses the logical root', async t => {
-  const logicalRoot = '/var/lib/jcv-imap';
-  const { snapshot, expected } = await snapshotFixture(t, logicalRoot);
-  for (const [command, data] of Object.entries(expected)) {
-    assert.deepEqual(await serveCommand({ snapshot, command, logicalRoot }), data, command);
+async function startWorker(t) {
+  const child = spawn(process.execPath, [join(HERE, 'reader_worker.mjs')], { stdio: ['pipe', 'pipe', 'inherit'] });
+  t.after(() => child.kill());
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  const next = async () => JSON.parse((await lines.next()).value);
+  const ready = await next();
+  const ask = async (command, root, site, broker) => {
+    const ops = [];
+    child.stdin.write(JSON.stringify({ type: 'request', command, root, site }) + '\n');
+    for (;;) {
+      const message = await next();
+      if (message.type === 'done') return { ...message, ops };
+      ops.push([message.op, message.path]);
+      child.stdin.write(JSON.stringify({ type: 'result', ...(await broker(message)) }) + '\n');
+    }
+  };
+  return { ready, ask };
+}
+
+const LOGICAL = '/var/lib/jcv-imap', SITE_VIRTUAL = '/ops53-reader-site';
+
+test('worker reports an active fs shim and the pinned ajv', async t => {
+  const { ready } = await startWorker(t);
+  assert.equal(ready.type, 'ready');
+  assert.equal(ready.shim, true);
+  assert.equal(ready.ajv, join(UPSTREAM, 'node_modules/ajv/dist/2020.js'));
+});
+
+test('every fixed command returns the upstream bytes through IPC; release-path uses the logical root', async t => {
+  const f = await fixture(t, LOGICAL);
+  const { ask } = await startWorker(t);
+  const broker = localBroker([[LOGICAL, f.root], [SITE_VIRTUAL, f.site]]);
+  for (const [command, data] of Object.entries(f.expected)) {
+    const reply = await ask(command, LOGICAL, SITE_VIRTUAL, broker);
+    assert.deepEqual(Buffer.from(reply.data, 'base64'), data, command);
+    for (const [, path] of reply.ops) assert(path === LOGICAL || path.startsWith(LOGICAL + '/') || path.startsWith(SITE_VIRTUAL), path);
   }
-  assert.equal(JSON.parse(await serveCommand({ snapshot, command: `release-path ${RELEASE_ID}`, logicalRoot })).path,
-    `/var/lib/jcv-imap/site/releases/${RELEASE_ID}`);
 });
 
-test('worker matches the upstream reader directly on the same tree (logical root = physical root)', async t => {
-  const { snapshot } = await snapshotFixture(t);
-  const direct = createLocalReader({ root: join(snapshot, 'root'), siteRoot: join(snapshot, 'site') });
-  for (const command of ['status', 'latest', 'attempt-files', 'release-ids', `release-path ${RELEASE_ID}`, `packet ${RELEASE_ID}`]) {
-    assert.deepEqual(await serveCommand({ snapshot, command, logicalRoot: join(snapshot, 'root') }), Buffer.from(await direct(command)), command);
+test('the worker never reads the file system directly: a refusing broker fails every command', async t => {
+  const f = await fixture(t, LOGICAL);
+  const { ask } = await startWorker(t);
+  for (const command of Object.keys(f.expected)) {
+    const reply = await ask(command, f.root, f.site, async () => ({ ok: false }));
+    assert.equal(reply.data, undefined, command);
+    assert(reply.ops.length >= 1, command);
   }
 });
 
-test('worker rejects invalid commands and requests, and upstream validation still applies', async t => {
-  const { snapshot } = await snapshotFixture(t);
-  const logicalRoot = '/var/lib/jcv-imap';
-  await assert.rejects(serveCommand({ snapshot, command: 'secret', logicalRoot }), /MONITOR_READER_INVALID/);
-  await assert.rejects(serveCommand({ snapshot: 'relative', command: 'status', logicalRoot }), /WORKER_REQUEST_INVALID/);
-  await assert.rejects(serveCommand({ snapshot, command: 'status', logicalRoot: '/' }), /WORKER_REQUEST_INVALID/);
-  await rm(join(snapshot, 'site/current'));
-  await symlink('../elsewhere', join(snapshot, 'site/current'));
-  await assert.rejects(serveCommand({ snapshot, command: 'latest', logicalRoot }));
-  await writeFile(join(snapshot, 'root/runs/attempts/unexpected.json'), '{}');
-  await assert.rejects(serveCommand({ snapshot, command: 'attempt-files', logicalRoot }));
+test('upstream order: rejected steps stop further reads; latest ends with status then current', async t => {
+  const f = await fixture(t, LOGICAL);
+  const { ask } = await startWorker(t);
+  const broker = localBroker([[LOGICAL, f.root], [SITE_VIRTUAL, f.site]]);
+  const latest = await ask('latest', LOGICAL, SITE_VIRTUAL, broker);
+  assert(latest.data);
+  // 上游最後先重讀 status，再重查 current（currentId：lstat root／site／current 後 readlink）。
+  const reads = latest.ops.filter(op => op[0] === 'read');
+  assert.equal(reads.at(-1)[1], `${SITE_VIRTUAL}/status.json`);
+  assert.deepEqual(latest.ops.at(-1), ['readlink', `${SITE_VIRTUAL}/current`]);
+  assert(latest.ops.lastIndexOf(reads.at(-1)) < latest.ops.length - 1);
+  // UUID 不是 v4：上游在開檔前就拒絕，只做了 directory(root)。
+  const attempt = await ask('attempt 00000000-0000-0000-0000-000000000000-start.json', LOGICAL, SITE_VIRTUAL, broker);
+  assert.equal(attempt.data, undefined);
+  assert.deepEqual(attempt.ops.map(op => op[0]), ['lstat']);
+  // status 不合 schema：不讀 manifest／release／packet。
+  await writeFile(join(f.site, 'status.json'), JSON.stringify({ schema: 'imap.status/v1', status: 'bogus' }));
+  const broken = await ask('latest', LOGICAL, SITE_VIRTUAL, broker);
+  assert.equal(broken.data, undefined);
+  assert(!broken.ops.some(([, path]) => /manifests|release\.json|packet\.json/.test(path)), JSON.stringify(broken.ops));
 });
 
-test('ajv resolves to the pinned node_modules inside this program tree', () => {
-  assert.equal(ajvResolution(), join(UPSTREAM, 'node_modules/ajv/dist/2020.js'));
+test('worker rejects invalid commands and roots before any IPC', async t => {
+  const { ask } = await startWorker(t);
+  const broker = async () => assert.fail('no fs call expected');
+  assert.equal((await ask('secret', LOGICAL, SITE_VIRTUAL, broker)).error, 'MONITOR_READER_INVALID');
+  assert.equal((await ask('status', 'relative', SITE_VIRTUAL, broker)).error, 'WORKER_REQUEST_INVALID');
+  assert.equal((await ask('status', LOGICAL, '/', broker)).error, 'WORKER_REQUEST_INVALID');
 });
 
 test('the fixture attempt name and release id satisfy the upstream patterns used by the sandbox scope', () => {

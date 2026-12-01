@@ -6,8 +6,8 @@
 
 證據等級：
 - 卷身分與掛載根判斷在這裡是注入的 fake（mock；暫存目錄不是掛載根）。真卷在
-  test_reader_launch.py 的 DiskImageReader。其餘都是真的：fd-relative 讀取與信任前提、kernel
-  peer UID、共用期限、worker（上游原碼）、快照清理。
+  test_reader_launch.py 的 DiskImageReader。其餘都是真的：fd-relative 操作與信任前提、kernel
+  peer UID、共用期限、worker（上游原碼，檔案系統呼叫經 IPC）。
 - peer UID 的「未授權」以「核准集合不含本身分」與「requester 預期的 reader uid 不是本身分」
   模擬（同一 uid，不能建第二個帳號）。
 """
@@ -31,6 +31,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import reader_boundary as rb  # noqa: E402
 import reader_client  # noqa: E402
+import reader_protocol as rp  # noqa: E402
 import reader_service as rs  # noqa: E402
 import reader_source  # noqa: E402
 
@@ -42,6 +43,7 @@ ME = os.geteuid()
 LOGICAL = '/var/lib/jcv-imap'
 RELEASE_ID = '20261022-1930-0a1b2c3d'
 UUID = '11111111-2222-3333-4444-555555555555'
+CLT_PYTHON = '/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python'
 
 
 def ready():
@@ -61,12 +63,10 @@ def fingerprint(root):
     return rows
 
 
-def fake_probe(mount):
+def fake_probe(fd, mount_point, deadline):
     """mock：暫存目錄不是掛載根，以固定身分代替 diskutil／fstatfs。"""
-    def probe(fd, mount_point, deadline):
-        rb.remaining(deadline, 'source_timeout')
-        return {'MountPoint': mount_point, 'VolumeUUID': UUID, 'fsid': (1, 2)}
-    return probe
+    rb.remaining(deadline, 'source_timeout')
+    return {'MountPoint': mount_point, 'VolumeUUID': UUID, 'fsid': (1, 2)}
 
 
 def raw_exchange(path, payload, timeout=10):
@@ -90,8 +90,39 @@ def raw_exchange(path, payload, timeout=10):
     return data
 
 
+class FakeWorker:
+    """模擬異常 worker：依腳本送出 IPC 行（用來驗服務端的上限與拒絕）。"""
+
+    def __init__(self, test, lines):
+        request_r, self.request_w = os.pipe()
+        self.reply_r, reply_w = os.pipe()
+        self.received = []
+
+        def run():
+            reader = os.fdopen(request_r, 'rb')
+            writer = os.fdopen(reply_w, 'wb')
+            reader.readline()  # request
+            for line in lines:
+                writer.write(json.dumps(line).encode() + b'\n')
+                writer.flush()
+                if line.get('type') == 'op':
+                    self.received.append(json.loads(reader.readline()))
+            time.sleep(30)
+        threading.Thread(target=run, daemon=True).start()
+        test.addCleanup(lambda: [os.close(fd) for fd in (self.request_w, self.reply_r) if not _closed(fd)])
+        self.worker = rs.Worker(self.request_w, self.reply_r)
+
+
+def _closed(fd):
+    try:
+        os.fstat(fd)
+        return False
+    except OSError:
+        return True
+
+
 class Harness:
-    """建合成來源、真 worker、真 SocketEndpoint，服務在背景執行緒。"""
+    """合成來源、真 worker、真 SocketEndpoint，服務在背景執行緒。"""
 
     def make(self, logical=LOGICAL, allowed=(ME,), timeout=3.0, volume_check=None, worker=None, probe=None):
         os.umask(0o022)
@@ -103,9 +134,7 @@ class Harness:
         result = json.loads(out.stdout)
         self.expected = {k: base64.b64decode(v) for k, v in result['expected'].items()}
         self.outside = result['outside']
-        self.work = self.base / 'w'
-        self.work.mkdir(mode=0o700)
-        self.source = reader_source.VerifiedSource(str(self.mount), UUID, TRUSTED, probe or fake_probe(self.mount),
+        self.source = reader_source.VerifiedSource(str(self.mount), UUID, TRUSTED, probe or fake_probe,
                                                    mount_root=lambda fd, parent: True)
         if worker is None:
             process = subprocess.Popen([NODE, str(HERE / 'reader_worker.mjs')], stdin=subprocess.PIPE,
@@ -113,16 +142,16 @@ class Harness:
             self.addCleanup(lambda: (process.kill(), process.wait()))
             worker = rs.Worker(process.stdin.fileno(), process.stdout.fileno())
             hello = worker.ready(time.monotonic() + 30)
-            self.assertEqual(hello['ajv'], str(HERE / 'upstream/node_modules/ajv/dist/2020.js'))
-        self.calls = []
-        real_call = worker.call
+            self.assertEqual((hello['type'], hello['shim']), ('ready', True))
+        self.requests = []
+        real_run = rs.Service.run_command
 
-        def counted(*args):
-            self.calls.append(args[1])
-            return real_call(*args)
-        worker.call = counted
-        self.service = rs.Service(self.source, volume_check or (lambda: None), worker, str(self.work),
-                                  'producer', 'site', logical or str(self.mount / 'producer'), timeout=timeout)
+        def counted(service, command, deadline):
+            self.requests.append(command)
+            return real_run(service, command, deadline)
+        self.service = rs.Service(self.source, volume_check or (lambda: None), worker, 'producer', 'site',
+                                  logical or str(self.mount / 'producer'))
+        self.service.run_command = lambda command, deadline: counted(self.service, command, deadline)
         self.endpoint = rb.SocketEndpoint(str(self.base / 'r'), os.getegid(), allowed, timeout=timeout)
         self.endpoint.listen()
         self.socket = self.base / 'r' / 'reader.sock'
@@ -154,6 +183,9 @@ class Harness:
         self.thread.join(timeout)
         self.assertFalse(self.thread.is_alive())
 
+    def kinds(self):
+        return [op for op, _ in self.service.operations]
+
 
 @unittest.skipUnless(ready(), 'run npm ci --ignore-scripts in imap-monitor/macos/upstream first')
 class Protocol(Harness, unittest.TestCase):
@@ -163,9 +195,7 @@ class Protocol(Harness, unittest.TestCase):
         for command, data in self.expected.items():
             self.assertEqual(self.ask(command), data, command)
         self.assertEqual(json.loads(self.ask(f'release-path {RELEASE_ID}'))['path'], f'{LOGICAL}/site/releases/{RELEASE_ID}')
-        self.assertEqual(os.listdir(self.work), [])  # 每次請求後快照都清掉
-        info = os.lstat(self.socket)
-        self.assertEqual(stat.S_IMODE(info.st_mode), 0o660)
+        self.assertEqual(stat.S_IMODE(os.lstat(self.socket).st_mode), 0o660)
 
     def test_upstream_original_client_is_wire_compatible(self):
         self.make()
@@ -188,18 +218,78 @@ class Protocol(Harness, unittest.TestCase):
                    b'{"command":"attempt ../../secret.json"}\n', b'{"command":"status"}\njunk', b'NaN\n', b'"command"\n',
                    b'{"command":"status","command":"calls"}\n', b' {"command" : "status"} \n', b'\xff\xfe\n',
                    b'{"command":"' + b'x' * 300 + b'"}\n', b'{"command":7}\n', b'[]\n',
-                   json.dumps({'command': f'manifest {RELEASE_ID[:-1]}z'}).encode() + b'\n']
+                   json.dumps({'command': f'manifest {RELEASE_ID[:-1]}z'}).encode() + b'\n',
+                   json.dumps({'command': 'manifest ２０２６１０２２-1930-0a1b2c3d'}).encode() + b'\n',
+                   json.dumps({'command': 'attempt 00000000-0000-0000-0000-000000000000-start.json'}).encode() + b'\n']
         for payload in corpus:
             self.assertEqual(raw_exchange(self.socket, payload), raw_exchange(upstream_socket, payload), payload[:60])
 
-    def test_command_whitelist_matches_upstream_validCommand(self):
+    def test_command_whitelist_matches_upstream_validCommand_including_non_ascii_digits(self):
         self.make()
         corpus = list(self.expected) + ['', 'status ', ' status', 'Status', 'latest\n', 'attempt x-start.json',
                                         'attempt ' + 'a' * 36 + '-start.json', 'attempt ' + 'g' * 36 + '-start.json',
-                                        f'manifest {RELEASE_ID}x', f'release-path {RELEASE_ID}', f'packet {RELEASE_ID.upper()}',
-                                        'release-ids ', 'manifest 20261322-9999-0a1b2c3d']
+                                        f'manifest {RELEASE_ID}x', f'packet {RELEASE_ID.upper()}', 'release-ids ',
+                                        'manifest 20261322-9999-0a1b2c3d', 'manifest ٢٠٢٦١٠٢٢-١٩٣٠-0a1b2c3d',
+                                        'packet ２０２６１０２２-1930-0a1b2c3d', 'release-path 2026102２-1930-0a1b2c3d']
         out = subprocess.run([NODE, str(FIXTURE), 'valid', json.dumps(corpus)], check=True, capture_output=True, timeout=30)
-        self.assertEqual([rs.valid_command(c) for c in corpus], json.loads(out.stdout))
+        self.assertEqual([rp.valid_command(c) for c in corpus], json.loads(out.stdout))
+
+
+@unittest.skipUnless(ready(), 'run npm ci --ignore-scripts in imap-monitor/macos/upstream first')
+class ReadOrder(Harness, unittest.TestCase):
+    """服務只在上游發出呼叫時操作；上游拒絕的那一步之後不再開檔。"""
+
+    def test_rejected_attempt_name_opens_nothing(self):
+        self.make()
+        self.assertEqual(self.ask('attempt 00000000-0000-0000-0000-000000000000-start.json'), 'MONITOR_READER_UNAVAILABLE')
+        self.assertEqual(self.service.operations, [('lstat', 'producer')])
+
+    def test_invalid_status_stops_latest_before_any_release_file(self):
+        self.make()
+        (self.mount / 'site/status.json').write_text(json.dumps({'schema': 'imap.status/v1', 'status': 'bogus'}))
+        self.assertEqual(self.ask('latest'), 'MONITOR_READER_UNAVAILABLE')
+        touched = [path for _, path in self.service.operations]
+        self.assertIn('site/status.json', touched)
+        self.assertFalse([path for path in touched if 'manifests' in path or path.endswith(('release.json', 'packet.json'))],
+                         self.service.operations)
+
+    def test_latest_keeps_upstream_final_order_status_then_current(self):
+        self.make()
+        self.assertEqual(self.ask('latest'), self.expected['latest'])
+        operations = self.service.operations
+        reads = [index for index, (op, _) in enumerate(operations) if op == 'read']
+        self.assertEqual(operations[reads[-1]], ('read', 'site/status.json'))
+        self.assertEqual(operations[-1], ('readlink', 'site/current'))
+        self.assertLess(reads[-1], len(operations) - 1)
+
+    def test_release_switch_during_latest_is_refused_by_upstream_reread(self):
+        self.make()
+        real_read = self.source.read
+        count = {'status': 0}
+
+        def racing(relative, max_bytes, deadline):
+            data = real_read(relative, max_bytes, deadline)
+            if relative == 'site/status.json':
+                count['status'] += 1
+                if count['status'] == 1:  # 上游第一次讀 status 之後，producer 改了 status
+                    path = self.mount / 'site/status.json'
+                    path.write_bytes(path.read_bytes().replace(b'"OK"', b'"OX"'))
+            return data
+        self.source.read = racing
+        self.assertEqual(self.ask('latest'), 'MONITOR_READER_UNAVAILABLE')
+
+    def test_paths_outside_the_roots_and_reads_without_open_are_refused_without_touching_the_source(self):
+        fake = FakeWorker(self, [{'type': 'op', 'op': 'lstat', 'path': '/etc'},
+                                 {'type': 'op', 'op': 'read', 'path': f'{LOGICAL}/runs/latest.json', 'size': 10},
+                                 {'type': 'op', 'op': 'lstat', 'path': f'{LOGICAL}/../etc'},
+                                 {'type': 'op', 'op': 'unlink', 'path': f'{LOGICAL}/runs/latest.json'},
+                                 {'type': 'done', 'error': 'MONITOR_INPUT_INVALID'}])
+        self.make(worker=fake.worker)
+        before = fingerprint(self.mount)
+        self.assertEqual(self.ask('status'), 'MONITOR_READER_UNAVAILABLE')
+        self.assertEqual([message['ok'] for message in fake.received], [False, False, False, False])
+        self.assertEqual(self.service.operations, [('read', 'producer/runs/latest.json'), ('unlink', 'producer/runs/latest.json')])
+        self.assertEqual(fingerprint(self.mount), before)
 
 
 @unittest.skipUnless(ready(), 'run npm ci --ignore-scripts in imap-monitor/macos/upstream first')
@@ -209,7 +299,7 @@ class PeerIdentity(Harness, unittest.TestCase):
         self.assertEqual(raw_exchange(self.socket, b'{"command":"status"}\n'), b'')
         self.assertEqual(self.ask('status'), 'MONITOR_READER_UNAVAILABLE')
         time.sleep(0.2)
-        self.assertEqual(self.calls, [])
+        self.assertEqual(self.requests, [])
         self.assertEqual(self.results[:2], ['unauthorized', 'unauthorized'])
 
     def test_requester_refuses_a_reader_with_an_unexpected_uid_before_sending(self):
@@ -218,41 +308,57 @@ class PeerIdentity(Harness, unittest.TestCase):
             reader_client.request(str(self.socket), 'status', ME + 4242, timeout=5)
         self.assertEqual(caught.exception.code, 'MONITOR_READER_UNAVAILABLE')
         time.sleep(0.2)
-        self.assertEqual(self.calls, [])
+        self.assertEqual(self.requests, [])
         self.assertEqual(self.results, ['short_read'])  # 伺服端連一個 byte 都沒收到
 
     def test_client_rejects_invalid_commands_without_connecting(self):
-        with self.assertRaises(reader_client.ReaderError) as caught:
-            reader_client.request('/nonexistent/reader.sock', 'cat /etc/passwd', ME)
-        self.assertEqual(caught.exception.code, 'MONITOR_READER_INVALID')
+        for command in ['cat /etc/passwd', 'manifest ２０２６１０２２-1930-0a1b2c3d']:
+            with self.assertRaises(reader_client.ReaderError) as caught:
+                reader_client.request('/nonexistent/reader.sock', command, ME)
+            self.assertEqual(caught.exception.code, 'MONITOR_READER_INVALID')
 
-    def test_node_requester_wrapper_checks_reader_uid(self):
-        self.make()
+    def _node_client(self, python, overrides):
+        pins = {name: hashlib.sha256((HERE / name).read_bytes()).hexdigest()
+                for name in ['reader_client.py', 'reader_protocol.py', 'reader_boundary.py']}
+        options = {'socketFile': str(self.socket), 'serverUid': ME, 'python': python,
+                   'pythonSha256': hashlib.sha256(Path(python).read_bytes()).hexdigest(), 'helperSha256': pins,
+                   'trustedUids': list(TRUSTED)}
+        options.update(overrides)
         script = ("import { createVerifiedReaderClient } from %s;"
-                  "const ok = createVerifiedReaderClient({ socketFile: %s, serverUid: %d, python: %s });"
-                  "const bad = createVerifiedReaderClient({ socketFile: %s, serverUid: %d, python: %s });"
-                  "const out = { status: (await ok('status')).toString('base64') };"
-                  "try { await bad('status'); out.bad = 'accepted'; } catch (e) { out.bad = e.message; }"
-                  "try { await ok('secret'); } catch (e) { out.invalid = e.message; }"
-                  "console.log(JSON.stringify(out));") % (
-            json.dumps((HERE / 'reader_client.mjs').as_uri()), json.dumps(str(self.socket)), ME, json.dumps(sys.executable),
-            json.dumps(str(self.socket)), ME + 4242, json.dumps(sys.executable))
-        out = json.loads(subprocess.run([NODE, '--input-type=module', '-e', script], check=True, capture_output=True,
-                                        timeout=60).stdout)
-        self.assertEqual(base64.b64decode(out['status']), self.expected['status'])
-        self.assertEqual((out['bad'], out['invalid']), ('MONITOR_READER_UNAVAILABLE', 'MONITOR_READER_INVALID'))
+                  "const client = createVerifiedReaderClient(%s);"
+                  "try { console.log(JSON.stringify({ data: (await client('status')).toString('base64') })); }"
+                  "catch (e) { console.log(JSON.stringify({ error: e.message })); }") % (
+            json.dumps((HERE / 'reader_client.mjs').as_uri()), json.dumps(options))
+        return json.loads(subprocess.run([NODE, '--input-type=module', '-e', script], check=True, capture_output=True,
+                                         timeout=60).stdout)
+
+    def test_node_requester_pins_its_helper_and_checks_reader_uid(self):
+        python = CLT_PYTHON if os.path.isfile(CLT_PYTHON) else os.path.realpath(sys.executable)
+        python = os.path.realpath(python)
+        self.make()
+        ok = self._node_client(python, {})
+        if ok.get('error') == 'MONITOR_READER_UNAVAILABLE' and not os.path.isfile(CLT_PYTHON):
+            self.skipTest('本機 Python 不在只有信任身分可改的位置（helper 信任檢查正確拒絕）')
+        self.assertEqual(base64.b64decode(ok['data']), self.expected['status'])
+        seen = len(self.results)
+        self.assertEqual(self._node_client(python, {'serverUid': ME + 4242}), {'error': 'MONITOR_READER_UNAVAILABLE'})
+        bad_pin = {'helperSha256': {'reader_client.py': '0' * 64, 'reader_protocol.py': '0' * 64, 'reader_boundary.py': '0' * 64}}
+        self.assertEqual(self._node_client(python, bad_pin), {'error': 'MONITOR_READER_UNAVAILABLE'})
+        self.assertEqual(self._node_client(python, {'pythonSha256': '0' * 64}), {'error': 'MONITOR_READER_UNAVAILABLE'})
+        time.sleep(0.2)
+        # 釘選不符的兩次連線都沒有發生；uid 不符的一次伺服端收不到任何 byte。
+        self.assertEqual(self.results[seen:], ['short_read'])
 
 
 @unittest.skipUnless(ready(), 'run npm ci --ignore-scripts in imap-monitor/macos/upstream first')
 class SourceBoundary(Harness, unittest.TestCase):
-    def test_full_sweep_is_read_only_and_leaves_no_snapshot(self):
+    def test_full_sweep_is_read_only(self):
         self.make()
         before = fingerprint(self.mount)
         for _ in range(2):
             for command in self.expected:
                 self.ask(command)
         self.assertEqual(fingerprint(self.mount), before)
-        self.assertEqual(os.listdir(self.work), [])
 
     def test_symlink_hard_link_untrusted_mode_and_missing_files_are_refused_without_stopping(self):
         self.make()
@@ -262,12 +368,13 @@ class SourceBoundary(Harness, unittest.TestCase):
         self.assertEqual(self.ask('calls'), 'MONITOR_READER_UNAVAILABLE')
         os.link(producer / f'manifests/{RELEASE_ID}.json', self.base / 'extra-link')
         self.assertEqual(self.ask(f'manifest {RELEASE_ID}'), 'MONITOR_READER_UNAVAILABLE')
+        self.assertNotIn('read', self.kinds())  # hard link 在 open 階段就拒絕，不讀內容
         os.chmod(producer / 'runs', 0o777)
         self.assertEqual(self.ask('run'), 'MONITOR_READER_UNAVAILABLE')
         os.chmod(producer / 'runs', 0o755)
         os.unlink(producer / 'runs/latest.json')
         self.assertEqual(self.ask('run'), 'MONITOR_READER_UNAVAILABLE')
-        self.assertEqual(self.ask('status'), self.expected['status'])  # 拒絕不影響其他請求
+        self.assertEqual(self.ask('status'), self.expected['status'])
         self.assertEqual(self.stopped, [])
 
     def test_listing_and_file_sizes_are_bounded(self):
@@ -279,38 +386,25 @@ class SourceBoundary(Harness, unittest.TestCase):
         with self.assertRaises(rb.BoundaryError) as caught:
             self.source.list_directory('site/releases', 3, time.monotonic() + 10)
         self.assertEqual(caught.exception.code, 'listing_too_large')
-        status = self.mount / 'site/status.json'
-        status.write_bytes(b' ' * (rs.MAX_FILE + 1))
+        (self.mount / 'site/status.json').write_bytes(b' ' * (8 * 1024 * 1024 + 1))
         self.assertEqual(self.ask('status'), 'MONITOR_READER_UNAVAILABLE')
+        self.assertNotIn('read', self.kinds())  # 上游依 open 回報的大小拒絕，不讀內容
 
-    def test_latest_is_reverified_on_the_source_after_the_worker(self):
-        self.make()
-        real_call = self.service.worker.call
-        status = self.mount / 'site/status.json'
-
-        def racing(*args):
-            data = real_call(*args)
-            if args[1] == 'latest':
-                content = status.read_bytes()
-                status.write_bytes(content.replace(b'"OK"', b'"OX"'))  # 同長度、不同內容
-            return data
-        self.service.worker.call = racing
-        self.assertEqual(self.ask('latest'), 'MONITOR_READER_UNAVAILABLE')
-
-    def test_verified_directory_and_symlink_reads(self):
+    def test_verified_directory_and_symlink_operations(self):
         self.make()
         deadline = time.monotonic() + 10
         self.assertEqual(self.source.read_link('site/current', deadline), f'releases/{RELEASE_ID}')
         with self.assertRaises(rb.BoundaryError) as caught:
             self.source.read_link('site/status.json', deadline)
         self.assertEqual(caught.exception.code, 'source_not_symlink')
+        self.assertEqual(self.source.stat_entry('site/current', deadline), ('symlink', len(f'releases/{RELEASE_ID}')))
+        self.assertEqual(self.source.stat_file('site/status.json', deadline), len(self.expected['status']))
         os.symlink('/etc', self.mount / 'site/releases/20261023-1930-0a1b2c3d')
-        entries = dict(self.source.list_directory('site/releases', 10, deadline))
-        self.assertEqual(entries['20261023-1930-0a1b2c3d'], 'other')
+        self.assertEqual(dict(self.source.list_directory('site/releases', 10, deadline))['20261023-1930-0a1b2c3d'], 'symlink')
         os.rename(self.mount / 'site', self.mount / 'site-real')
         os.symlink('site-real', self.mount / 'site')
         with self.assertRaises(rb.BoundaryError) as caught:
-            self.source.require_directory('site', deadline)
+            self.source.stat_file('site/status.json', deadline)
         self.assertEqual(caught.exception.code, 'path_symlink')
 
 
@@ -329,13 +423,20 @@ class StopConditions(Harness, unittest.TestCase):
         self.assertEqual(self.ask('run'), 'MONITOR_READER_UNAVAILABLE')  # 讀取失敗、卷失效：停止
         self.wait_stopped()
         self.assertEqual(self.stopped, ['volume_changed'])
-        self.assertFalse(self.socket.exists())  # 只移除本次 bind 的端點
-        self.assertEqual(os.listdir(self.work), [])
+        self.assertFalse(self.socket.exists())
+
+    def test_hung_final_volume_check_stops_within_the_deadline(self):
+        self.make(timeout=1.5, volume_check=lambda: time.sleep(10))
+        started = time.monotonic()
+        self.assertEqual(self.ask('status'), 'MONITOR_READER_UNAVAILABLE')
+        self.wait_stopped()
+        self.assertLess(time.monotonic() - started, 4)
+        self.assertEqual(self.stopped, ['source_timeout'])
 
     def test_hung_source_io_poisons_and_stops_within_the_deadline(self):
         def slow_probe(fd, mount_point, deadline):
-            time.sleep(4)
-            return {'MountPoint': mount_point, 'VolumeUUID': UUID, 'fsid': (1, 2)}
+            time.sleep(10)
+            return fake_probe(fd, mount_point, deadline)
         self.make(timeout=1.5, probe=slow_probe)
         started = time.monotonic()
         self.assertEqual(self.ask('status'), 'MONITOR_READER_UNAVAILABLE')
@@ -343,21 +444,37 @@ class StopConditions(Harness, unittest.TestCase):
         self.assertLess(time.monotonic() - started, 4)
         self.assertEqual(self.stopped, ['source_timeout'])
 
-    def test_silent_and_exited_workers_stop_the_service(self):
-        for code, close_reply in [('worker_timeout', False), ('worker_exited', True)]:
+    def test_volume_change_reported_by_a_source_operation_is_latched(self):
+        calls = {'n': 0}
+
+        def flaky(fd, mount_point, deadline):
+            calls['n'] += 1
+            if calls['n'] > 3:
+                raise rb.BoundaryError('volume_changed')
+            return fake_probe(fd, mount_point, deadline)
+        self.make(probe=flaky)
+        self.assertEqual(self.ask('latest'), 'MONITOR_READER_UNAVAILABLE')
+        self.wait_stopped()
+        self.assertEqual(self.stopped, ['volume_changed'])
+
+    def test_silent_exited_and_runaway_workers_stop_the_service(self):
+        for code, lines in [('worker_timeout', []), ('worker_too_many_operations',
+                                                     [{'type': 'op', 'op': 'lstat', 'path': LOGICAL}] * (rs.MAX_OPS + 1)),
+                            ('worker_protocol', [{'type': 'bogus'}])]:
             with self.subTest(code=code):
-                request_r, request_w = os.pipe()
-                reply_r, reply_w = os.pipe()
-                self.addCleanup(lambda fds=(request_r, request_w, reply_r): [os.close(fd) for fd in fds])
-                if close_reply:
-                    os.close(reply_w)
-                else:
-                    self.addCleanup(os.close, reply_w)
-                self.make(timeout=1.5, worker=rs.Worker(request_w, reply_r))
+                fake = FakeWorker(self, lines)
+                self.make(timeout=1.5, worker=fake.worker)
                 self.assertEqual(self.ask('status'), 'MONITOR_READER_UNAVAILABLE')
                 self.wait_stopped()
                 self.assertEqual(self.stopped, [code])
-                self.assertEqual(os.listdir(self.work), [])
+        request_r, request_w = os.pipe()
+        reply_r, reply_w = os.pipe()
+        os.close(reply_w)
+        self.addCleanup(lambda: [os.close(fd) for fd in (request_r, request_w, reply_r)])
+        self.make(timeout=1.5, worker=rs.Worker(request_w, reply_r))
+        self.assertEqual(self.ask('status'), 'MONITOR_READER_UNAVAILABLE')
+        self.wait_stopped()
+        self.assertEqual(self.stopped, ['worker_exited'])
 
     def test_slow_requester_is_cut_off_at_the_shared_deadline(self):
         self.make(timeout=1.0)
@@ -371,7 +488,47 @@ class StopConditions(Harness, unittest.TestCase):
         client.close()
         time.sleep(0.1)
         self.assertEqual(self.results, ['request_timeout'])
-        self.assertEqual(self.calls, [])
+        self.assertEqual(self.requests, [])
+
+
+class Watchdog(unittest.TestCase):
+    def test_watchdog_fires_only_after_deadline_plus_grace_and_can_be_disarmed(self):
+        fired = []
+        dog = rs.Watchdog(lambda: fired.append(time.monotonic()))
+        dog.arm(time.monotonic() + 0.1)
+        dog.disarm()
+        time.sleep(rs.WATCHDOG_GRACE + 0.3)
+        self.assertEqual(fired, [])
+        started = time.monotonic()
+        dog.arm(started + 0.1)
+        time.sleep(rs.WATCHDOG_GRACE + 0.5)
+        self.assertEqual(len(fired), 1)
+        self.assertGreaterEqual(fired[0] - started, rs.WATCHDOG_GRACE)
+
+    def test_emergency_cleanup_removes_only_this_inode_and_exits(self):
+        base = Path(os.path.realpath(tempfile.mkdtemp(prefix='o53w-')))
+        self.addCleanup(shutil.rmtree, base, True)
+        script = (
+            'import os, socket, sys, json; sys.path.insert(0, %r); import reader_service as rs\n'
+            'd = %r; s = socket.socket(socket.AF_UNIX); s.bind(d + "/reader.sock")\n'
+            'info = os.stat(d + "/reader.sock"); fd = os.open(d, os.O_RDONLY)\n'
+            'rs.emergency_cleanup({"listener": s.fileno(), "socketDir": fd}, [info.st_dev, info.st_ino], "deadline_exceeded")\n'
+        ) % (str(HERE), str(base))
+        result = subprocess.run([sys.executable, '-B', '-c', script], capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b'MONITOR_READER_STOPPED deadline_exceeded', result.stderr)
+        self.assertFalse((base / 'reader.sock').exists())
+        # 換成別的 inode：不刪。
+        other = socket.socket(socket.AF_UNIX)
+        other.bind(str(base / 'reader.sock'))
+        self.addCleanup(other.close)
+        script = (
+            'import os, socket, sys; sys.path.insert(0, %r); import reader_service as rs\n'
+            'fd = os.open(%r, os.O_RDONLY); s = socket.socket(socket.AF_UNIX)\n'
+            'rs.emergency_cleanup({"listener": s.fileno(), "socketDir": fd}, [0, 0], "deadline_exceeded")\n'
+        ) % (str(HERE), str(base))
+        self.assertEqual(subprocess.run([sys.executable, '-B', '-c', script], capture_output=True, timeout=30).returncode, 1)
+        self.assertTrue((base / 'reader.sock').exists())
 
 
 if __name__ == '__main__':
