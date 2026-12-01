@@ -147,7 +147,13 @@ RunAtLoad／KeepAlive），參數是同一條入口鏈（含 `env -i`、入口�
   `--bootstrap-sha256`）逐字相同；另外只接受核准的持鎖回收呼叫（再加 `--reclaim`）與只驗不啟動的檢查（再加
   `--check-only`，不 bind、不送 GO）。多一個、少一個、順序不同都拒絕（`approved_invocation_mismatch`）。所以
   `--trusted-uid` 等所有參數都由 root 保管的設定決定。
-- **實際啟動來源**（會送 GO 的服務呼叫，以及會動端點的回收呼叫）：磁碟上的 plist 與參數相符還不夠，還要向 launchd 唯讀查詢
+- **完整生效設定的證據（目前一律拒絕）**：送 GO 的服務呼叫與會動端點的回收呼叫，都先要求「launchd 已載入的
+  完整設定等於核准內容」的可靠證據（`effective_configuration_proven`）。macOS 沒有公開 API 能讀出它，
+  `launchctl print` 依 launchctl(1) 明文不是 API，磁碟 plist 只證明磁碟內容，所以這一步**一律回傳未證明**：
+  正式入口在 HA 裁決驗收方式或替代設計之前，**一定拒絕送 GO 與持鎖回收**（`effective_configuration_unverifiable`）。
+  這不是參數或旗標，沒有略過的方法；只驗不啟動的檢查（`--check-only`）不受影響。下面的 launchd 部分欄位核對
+  只是額外的拒絕條件，不構成放行證據。測試只在本測試行程內替換這一步，以驗其餘判定。
+- **實際啟動來源**（額外的拒絕條件；會送 GO 的服務呼叫，以及會動端點的回收呼叫）：磁碟上的 plist 與參數相符還不夠，還要向 launchd 唯讀查詢
   `launchctl print gui/<uid>/<label>`（`/bin/launchctl`，stdout／stderr 分開收、10 秒期限；結束碼不是 0、stderr
   有內容、最後一行不完整都拒絕），嚴格解析頂層欄位（`path`、`type`、`state`、`program`、`pid`、`domain` 各恰好
   一次，`arguments` 區塊恰好一個；標頭、括號、重複欄位不符都拒絕：`launch_source_unverifiable`），並要求：
@@ -189,18 +195,16 @@ chown。服務 listen 後，**在收到監督程序的 GO 之前不派發任何�
 2. 再核一次上面的放行條件；
 3. **單一提交點**（`commit_go`）：先擋下 SIGTERM／SIGINT，最後檢查一次停止請求，沒有才寫 `GO`，之後解除遮罩。
    提交前已記錄的停止請求優先，不送 GO；檢查與寫入之間不會插入訊號處理。提交時記錄 `committed`；
-4. GO 之後只走一個狀態轉移（`await_serving_and_publish`），停止、退出與 READY 發布**共用同一個 5 秒絕對期限**：
-   - 每一輪**先核期限**，過了就收尾（`service_not_serving`），不發布；
-   - 再擋下停止訊號、讀完狀態 pipe 已到的資料，依序判斷：已收到 `STOP`、狀態 pipe EOF、服務子行程已退出、或有
-     停止請求 → 不宣告 READY，交給監督迴圈轉送停止並收尾。同時已有 `SERVING` 與 `STOP` 時，停止優先；
-   - 已收到 `SERVING`（服務收到 GO 才開始派發並回報）→ 在同一個遮罩區間內、**裁決後立刻**做一次不等待的寫入
-     （`try_commit`：先以零逾時的 `select` 確認可寫，再一次寫出整行 READY；一行遠短於 PIPE_BUF，pipe 上全有或
-     全無）。這次寫入就是提交點。寫不進去就**不算提交**：解除遮罩、等 fd 可寫（最多到期限），回來**重新從頭裁決**，
-     等待期間到達的停止、退出一律優先。所以裁決與寫入之間沒有任何等待。只寫了一部分或寫完時已逾期
-     （`ready_not_published`），就當作沒有就緒，收尾結束服務；
-   - 寫完後立刻再讀一次狀態：發布期間服務已回報停止或退出時，READY 之後隨即停止，收尾紀錄多一段
-     `ready published, then the service stopped during publication`。READY 的意思是「在提交點那一刻服務正在
-     服務」；之後的停止與退出依序出現在同一個監督程序的紀錄裡，不會被吞掉，讀紀錄的人不能只看 READY 那一行。
+4. **READY 由服務自己提交**（`reader_service.publish_ready`），監督程序只觀察（`await_service_commit`）。GO 帶著
+   共同的 5 秒絕對期限（`GO <期限>`，系統共用的 monotonic 時鐘）。服務收到 GO 後，在**同一個行程、同一段擋下
+   停止訊號的區間內**：核期限 → 對紀錄通道（非阻塞 pipe）做一次不等待的寫入（一行短於 PIPE_BUF，全有或全無）
+   → 成功才回報 `SERVING`、開始派發。期限已過、通道滿了、通道不是非阻塞 pipe，都不提交，服務以
+   `ready_not_published` 停止。停止與退出也在這個行程裡依序處理：遮罩期間到達的停止，在提交之後才處理；提交
+   之前就停止（或行程死掉），READY 不會出現。所以 READY 對外可見，**若且唯若服務在停止之前、期限之內提交了
+   它**；READY 的意思是「提交那一刻服務正在服務」。監督程序依服務回報的先後判讀：
+   - `SERVING` → `published`；之後若也看到 `STOP`、EOF 或子行程退出 → `published-then-stopped`，收尾紀錄如實寫明；
+   - 先看到 `STOP`、EOF 或退出 → `stopped`；監督程序收到停止請求 → 轉送給服務；
+   - 期限加 0.5 秒回報寬限仍無結果 → `service_not_serving`，收尾結束服務（服務自己在期限到時也拒絕提交）。
 
 **GO 之前**任何一步失敗都不送 GO：服務 30 秒內收不到 GO 就自行停止（`endpoint_not_confirmed`），監督程序拒絕
 啟動（`approved_*`、`acceptance_incomplete`、`endpoint_identity_unconfirmed`、`endpoint_premise_*` 或中斷），
@@ -219,13 +223,16 @@ kernel peer UID 核對 reader。
    不會被記成 `released`。結果只有四種：`released`（期限內完成）、`release-failed:<錯誤>; state unknown`、
    `not confirmed before cleanup deadline; state unknown`（已開始、期限內未完成）、
    `not attempted before cleanup deadline; state unknown`（期限已過，沒有 close）。端點保留不動。
-4. 最後才以剩餘時間寫一行收尾紀錄。READY、收尾紀錄、拒絕／中斷訊息都走同一個狀態提交機制，由監督程序在
-   本行程內依序寫出，沒有獨立的寫入者行程（`write_by`）：
-   - 監督程序是 stderr 的唯一使用者：服務與 worker 的 stderr 都接到 `/dev/null`，launcher 一開始就把 stderr 設成
-     非阻塞；
-   - 每次寫入前核期限、以 `select` 確認可寫（最多等到期限）；寫入 pipe、socket、終端機時每次至多 512 bytes
-     （可寫時不會阻塞，即使描述符是阻塞的）；一般檔案（plist 的 `StandardErrorPath`）寫入不等讀取端；
-   - 每次寫完再核完成時間；只有整行在期限內寫完才算送達，否則（含只寫了一部分）記為未確認。
+4. 最後才以剩餘時間寫一行收尾紀錄。READY、收尾紀錄、拒絕／中斷訊息都只寫**紀錄通道**（`log`／`write_by`），
+   它是可證有界的：
+   - launcher 一開始建立一條 pipe，寫入端設成非阻塞；讀取端交給短小的**中繼行程**，由它把紀錄寫到 stderr
+     （launchd 的一般檔案）。一般檔案的 I/O 因此完全不在提交與收尾路徑上；中繼卡住只會讓 pipe 寫滿，寫入方在
+     期限內得到「未確認」；
+   - 寫入只接受非阻塞的 pipe（一般檔案、阻塞的描述符、沒有通道都不寫、回傳未確認）；每次寫入前核期限、至多
+     512 bytes；寫不進去就以 `select` 等到期限；每次寫完再核完成時間。整行在期限內寫進通道才算送達；
+   - 通道建立失敗時 launcher 直接以 2 結束（不能提交、也不能收尾紀錄）；
+   - 「送達」指寫進紀錄通道；中繼寫進一般檔案的時間不在期限保證內（這是把一般檔案 I/O 移出提交與收尾路徑的
+     代價）。
 
 **結束碼反映收尾是否確認**：資源收尾（子行程回收、描述符釋放）與收尾紀錄送達都確認，才算收尾成功。判定用
 結構化結果（每個行程是否在期限內確認回收、每個描述符是否 `released`、紀錄是否送達），不從已格式化的紀錄文字
@@ -399,7 +406,7 @@ macOS framework 版 Python 的 `bin/python3.x` 只是轉呼叫的 stub，要用 
 | `PeerIdentity` | macOS、Linux | 未授權 requester 拿不到任何 byte、不觸發請求；reader uid 不符時一個 byte 都不送；Node requester 經 `reader_entry.pl client` 走同一條信任鏈（macOS＋CLT Python）：helper 摘要、入口 SHA、Python SHA、runtime 前綴摘要或路徑不符、程式目錄群組可寫、helper 目錄有 `__pycache__` 時都在連線前拒絕。**同一 uid 模擬** |
 | `SourceBoundary` | macOS、Linux | symlink、hard link（open 階段就拒絕、不讀內容）、他人可寫、缺檔都拒絕且服務繼續；清單超量立即拒絕；檔案超過上限時上游依 open 回報的大小拒絕、不讀內容；open 之後檔案被換成新 inode 或就地改寫時，從已驗描述符的讀取都拒絕；上層目錄整個被換走時，在第一個 `pread` 之前就拒絕（一個 byte 都沒讀；檢查在實際讀取的同一組描述符上）；全掃兩輪唯讀。**卷身分與掛載根判斷是注入的 fake** |
 | `StopConditions`／`Watchdog`／`WorkerIPC`／`HelperLoader` | macOS、Linux | 讀取失敗時，卷正常就繼續，卷失效就停止；最後卷檢查卡住時在期限內停止；來源 I/O 卡住時在期限內停止；來源回報卷變動後鎖存停止；worker 不回應、結束、操作過多、協定錯誤都停止；worker 不再消耗 pipe（4 MiB 回覆）時在期限內停止；慢速 requester 被切斷；watchdog 在期限加寬限後才觸發、可解除；緊急停止只送狀態、不碰 socket、狀態 pipe 滿時也立即結束；緩衝區裡的完整一行在期限後不派發；入口內嵌 loader 缺 `-S`、前綴不符、任一 helper 的 SHA 不符時拒絕；helper 旁放的 `json.py`、`socket.py`、同名套件都不會被載入；symlink 的 helper 開不了 |
-| `test_reader_launch.py` `UpstreamPin`／`ProgramTree`／`Bootstrap`／`Entry`／`EntryDependencies`／`ApprovedRuntime`（macOS＋CLT）／`SupervisorCleanup`／`Layout`／`Isolation`／`ReadScope`／`LaunchArguments` | macOS、Linux | 釘選；程式樹與 runtime 摘要；bootstrap 只匯入標準庫、拒絕非釘選直譯器、拒絕指到樹外的 symlink；perl 入口的摘要與 bootstrap 逐例相同（含絕對路徑的 symlink）；中途經過樹外的 symlink 兩邊都拒絕；合成 Mach-O 的相依：樹內、`@executable_path`／`@loader_path`、系統封存卷、fat 檔都接受；樹外、`..` 走出樹、檔案不存在、`/usr/lib/../local`、任何 runpath 或 `@rpath` 相依都拒絕，截斷的 Mach-O 拒絕；fat 檔第二個架構才有問題時一樣拒絕；`LC_DYLD_ENVIRONMENT` 與非 `/usr/lib/dyld` 的 dylinker 拒絕；系統路徑在磁碟與 shared cache 都找不到時拒絕（macOS）；CLT Python 的原樣複本通過核准配置；在本體旁、上一層、前綴、前綴上一層加 `pyvenv.cfg`，或加 `pybuilddir.txt`、`Modules/Setup.local`、`python39.zip`、第二個標準庫目錄、改版本目錄名，都在 exec 前拒絕（macOS＋CLT）；收尾在服務收不回時（含日誌）仍守住單一期限，並列出交給它的描述符（持有狀態未知）；stderr 真的阻塞（接到已滿的 pipe）時收尾與日誌仍在期限內結束；重複呼叫不重做；正常收尾回收行程、釋放描述符、保留端點；某個描述符釋放失敗時記成狀態未知，其他照樣釋放；被換掉或未登記的端點不被動到；停止請求在 bind 前已到時，bind 與取樣照常完成，之後的安全點才中斷；期限已過時不啟動日誌寫入；日誌寫入卡住時在期限當下結束、不會之後寫出；一個描述符關閉卡住不拖住其他，期限當下的結果之後不被改寫；`ServiceGate`：只有 GO 才放行，EOF、其他內容、逾時都不派發；`ApprovedConfig`：正式位置、保管者（root）與核准帳號（`chenkuichen`）寫死；入口不是 `env -i` 開頭、`env` 沒有 `-i`、`env -i` 多帶一個變數都拒絕；回收呼叫也要 launchd 出處（父行程不是 launchd、launchd 記錄的是服務的參數都拒絕）；launchd 生效設定帶工作目錄時拒絕；回收的 LaunchAgent 有 RunAtLoad／KeepAlive／EnvironmentVariables、label 與服務相同、少 `plistSha256` 都拒絕；帳號不是核准帳號時拒絕；實際啟動來源：父行程不是 launchd、launchd 的工作是別的 pid、launchd 記錄的參數少一個或多一個、plist 位置不同、不是 LaunchAgent、不在執行、重複欄位、空輸出、亂碼、截斷、參數區塊格式不符都拒絕；只驗不啟動的檢查呼叫不查 launchd；真的 launchd 查詢對不存在的 label 拒絕；完整相符的合成設定對服務、回收、檢查三種呼叫都通過；保管者只有 root 時本身分擁有的設定被拒、他人可寫、直屬目錄他人可寫、第二個連結、設定不存在都拒絕；帳號／端點／lock／程式摘要不符、多鍵或 schema 不同、任一驗收項不是 pass 或缺項、`acceptedBy` 空白都拒絕；plist 的 Label、ProgramArguments、多出 `EnvironmentVariables`／`UserName`／`Program`、任何位元組改動、他人可寫、執行入口不是 perl 入口都拒絕；實際參數少一個、多一個（含自填 `--trusted-uid`）、順序不同、沒有參數紀錄都拒絕；維護呼叫不是恰好「同一入口鏈＋`--reclaim`」都拒絕；`Reclaim`：紀錄沒送達或描述符未確認釋放時回收以非 0 結束；殘留端點在持鎖下移除、沒有殘留時不做事；有 reader 持鎖、端點仍可連線、不是核准的回收呼叫、設定不是 root 保管時都不動端點；收尾：判定用結構化結果，端點路徑含 `unknown` 時仍判定成功；紀錄在本行程內寫出、不 fork 寫入者、期限後不寫、對端不讀時在期限內回傳未確認；紀錄沒送達或資源未確認時 `cleanupConfirmed` 為假；期限後才觀察到結束的行程不記成已回收；收尾：期限前開始、期限後才完成的關閉記成未確認，期限後才開始的執行緒不 close；`EndpointPremise`：沒有核准設定、設定在啟動後被換成另一份都拒絕；owner 本身分且 0700 的目錄、持鎖、相符端點通過；目錄 mode／owner 不符、未持鎖或 lock 檔被換、第二個寫入者、bind 前殘留、端點 mode／owner 不符或換成別的 inode 都拒絕；沒有略過條件的參數；`SupervisorHandover`（合成服務子行程）：READY 寫不進去時不算提交，等待期間服務回報停止就裁決為停止、READY 從未寫出；沒有核准設定時不 bind、不啟動服務；服務正常結束但收尾紀錄沒送達時 `supervise` 回傳非 0；共同期限已過時不發布、期限內沒確認寫完 READY 時不算就緒；發布期間服務回報停止時如實記錄；狀態 pipe 同時有 SERVING 與 STOP 時停止優先、不宣告；SERVING 前子行程已退出或有停止請求時不宣告；服務回報 SERVING 才宣告 READY；送 GO 後沒回報就收尾、不宣告；確認後、提交點前送來的真訊號優先（不送 GO）；提交中送達的訊號被擋到 GO 寫出後才記錄，之後不宣告 READY、停止服務；bind 前放行條件不符時不建立端點、不啟動服務；確認後端點被放寬時不送 GO；arm64e slice、fat 表與 slice header 不一致、slice 超出檔案、`MH_CIGAM_64`／`MH_CIGAM`／`FAT_CIGAM` 拒絕、樹內 dylib 是反位元組序時也拒絕（不跳過）；load commands 超出所屬 slice、`sizeofcmds` 與逐條總長不符、`cmdsize` 未對齊、名稱沒有 NUL 結尾、名稱位移落在固定欄位內、樹內相依是 arm64e 都拒絕；名稱含換行（ACL 查核無法逐項對應）時拒絕；啟動設定的查詢目錄可被他人寫入（含 sticky）時在 exec 前拒絕（macOS＋CLT）；`EndpointConfirmation`（macOS）：子行程 listen 的端點通過證明，同名換成別的 listener、pid 不符、名稱不存在都不通過，群組在建立時就繼承自目錄；service 模式的環境不是恰好 `PATH`／`LANG` 固定值時拒絕；樹外或懸空的 symlink、可寫項目、非信任 owner、讀不到的項目（ACL 無法查證）、延伸 ACL（含被 xattr 遮住 `+` 的情況，macOS）、noowners 卷（macOS）都拒絕；bootstrap 缺 `-S`／`-I`、前綴不符、程式樹有 bytecode 快取時拒絕；字串層與身分層隔離（含大小寫別名，檔案系統區分大小寫時 skip）；規則內容；參數錯誤在碰卷前拒絕 |
+| `test_reader_launch.py` `UpstreamPin`／`ProgramTree`／`Bootstrap`／`Entry`／`EntryDependencies`／`ApprovedRuntime`（macOS＋CLT）／`SupervisorCleanup`／`Layout`／`Isolation`／`ReadScope`／`LaunchArguments` | macOS、Linux | 釘選；程式樹與 runtime 摘要；bootstrap 只匯入標準庫、拒絕非釘選直譯器、拒絕指到樹外的 symlink；perl 入口的摘要與 bootstrap 逐例相同（含絕對路徑的 symlink）；中途經過樹外的 symlink 兩邊都拒絕；合成 Mach-O 的相依：樹內、`@executable_path`／`@loader_path`、系統封存卷、fat 檔都接受；樹外、`..` 走出樹、檔案不存在、`/usr/lib/../local`、任何 runpath 或 `@rpath` 相依都拒絕，截斷的 Mach-O 拒絕；fat 檔第二個架構才有問題時一樣拒絕；`LC_DYLD_ENVIRONMENT` 與非 `/usr/lib/dyld` 的 dylinker 拒絕；系統路徑在磁碟與 shared cache 都找不到時拒絕（macOS）；CLT Python 的原樣複本通過核准配置；在本體旁、上一層、前綴、前綴上一層加 `pyvenv.cfg`，或加 `pybuilddir.txt`、`Modules/Setup.local`、`python39.zip`、第二個標準庫目錄、改版本目錄名，都在 exec 前拒絕（macOS＋CLT）；收尾在服務收不回時（含日誌）仍守住單一期限，並列出交給它的描述符（持有狀態未知）；stderr 真的阻塞（接到已滿的 pipe）時收尾與日誌仍在期限內結束；重複呼叫不重做；正常收尾回收行程、釋放描述符、保留端點；某個描述符釋放失敗時記成狀態未知，其他照樣釋放；被換掉或未登記的端點不被動到；停止請求在 bind 前已到時，bind 與取樣照常完成，之後的安全點才中斷；期限已過時不啟動日誌寫入；日誌寫入卡住時在期限當下結束、不會之後寫出；一個描述符關閉卡住不拖住其他，期限當下的結果之後不被改寫；`ServiceGate`：只有 `GO <期限>` 才放行，`GO` 沒帶期限、EOF、其他內容、逾時都不派發；服務在期限內把 READY 寫進紀錄通道後才回報 SERVING；期限已過、通道滿、一般檔案、阻塞描述符都不提交；提交中送達的停止訊號在提交後才處理；`ApprovedConfig`：完整生效設定沒有可靠證據時（正式入口），服務呼叫與回收呼叫一律拒絕、檢查呼叫不受影響；正式位置、保管者（root）與核准帳號（`chenkuichen`）寫死；入口不是 `env -i` 開頭、`env` 沒有 `-i`、`env -i` 多帶一個變數都拒絕；回收呼叫也要 launchd 出處（父行程不是 launchd、launchd 記錄的是服務的參數都拒絕）；launchd 生效設定帶工作目錄時拒絕；回收的 LaunchAgent 有 RunAtLoad／KeepAlive／EnvironmentVariables、label 與服務相同、少 `plistSha256` 都拒絕；帳號不是核准帳號時拒絕；實際啟動來源：父行程不是 launchd、launchd 的工作是別的 pid、launchd 記錄的參數少一個或多一個、plist 位置不同、不是 LaunchAgent、不在執行、重複欄位、空輸出、亂碼、截斷、參數區塊格式不符都拒絕；只驗不啟動的檢查呼叫不查 launchd；真的 launchd 查詢對不存在的 label 拒絕；完整相符的合成設定對服務、回收、檢查三種呼叫都通過；保管者只有 root 時本身分擁有的設定被拒、他人可寫、直屬目錄他人可寫、第二個連結、設定不存在都拒絕；帳號／端點／lock／程式摘要不符、多鍵或 schema 不同、任一驗收項不是 pass 或缺項、`acceptedBy` 空白都拒絕；plist 的 Label、ProgramArguments、多出 `EnvironmentVariables`／`UserName`／`Program`、任何位元組改動、他人可寫、執行入口不是 perl 入口都拒絕；實際參數少一個、多一個（含自填 `--trusted-uid`）、順序不同、沒有參數紀錄都拒絕；維護呼叫不是恰好「同一入口鏈＋`--reclaim`」都拒絕；`Reclaim`：紀錄沒送達或描述符未確認釋放時回收以非 0 結束；殘留端點在持鎖下移除、沒有殘留時不做事；有 reader 持鎖、端點仍可連線、不是核准的回收呼叫、設定不是 root 保管時都不動端點；收尾：判定用結構化結果，端點路徑含 `unknown` 時仍判定成功；紀錄只寫非阻塞 pipe（一般檔案、阻塞描述符、沒有通道都不寫）、期限後不寫、中繼卡住（pipe 滿）時在期限內回傳未確認；中繼行程把紀錄寫到一般檔案，監督程序自己的 stderr 不動；紀錄沒送達或資源未確認時 `cleanupConfirmed` 為假；期限後才觀察到結束的行程不記成已回收；收尾：期限前開始、期限後才完成的關閉記成未確認，期限後才開始的執行緒不 close；`EndpointPremise`：沒有核准設定、設定在啟動後被換成另一份都拒絕；owner 本身分且 0700 的目錄、持鎖、相符端點通過；目錄 mode／owner 不符、未持鎖或 lock 檔被換、第二個寫入者、bind 前殘留、端點 mode／owner 不符或換成別的 inode 都拒絕；沒有略過條件的參數；`SupervisorHandover`（合成服務子行程）：READY 由服務寫進紀錄通道、GO 帶共同期限；監督程序只依服務回報判讀（SERVING、SERVING 後停止、先停止、子行程退出、停止請求、逾期）；沒有核准設定時不 bind、不啟動服務；服務正常結束但收尾紀錄沒送達時 `supervise` 回傳非 0；服務回報 SERVING 才宣告 READY；送 GO 後沒回報就收尾、不宣告；確認後、提交點前送來的真訊號優先（不送 GO）；提交中送達的訊號被擋到 GO 寫出後才記錄，之後不宣告 READY、停止服務；bind 前放行條件不符時不建立端點、不啟動服務；確認後端點被放寬時不送 GO；arm64e slice、fat 表與 slice header 不一致、slice 超出檔案、`MH_CIGAM_64`／`MH_CIGAM`／`FAT_CIGAM` 拒絕、樹內 dylib 是反位元組序時也拒絕（不跳過）；load commands 超出所屬 slice、`sizeofcmds` 與逐條總長不符、`cmdsize` 未對齊、名稱沒有 NUL 結尾、名稱位移落在固定欄位內、樹內相依是 arm64e 都拒絕；名稱含換行（ACL 查核無法逐項對應）時拒絕；啟動設定的查詢目錄可被他人寫入（含 sticky）時在 exec 前拒絕（macOS＋CLT）；`EndpointConfirmation`（macOS）：子行程 listen 的端點通過證明，同名換成別的 listener、pid 不符、名稱不存在都不通過，群組在建立時就繼承自目錄；service 模式的環境不是恰好 `PATH`／`LANG` 固定值時拒絕；樹外或懸空的 symlink、可寫項目、非信任 owner、讀不到的項目（ACL 無法查證）、延伸 ACL（含被 xattr 遮住 `+` 的情況，macOS）、noowners 卷（macOS）都拒絕；bootstrap 缺 `-S`／`-I`、前綴不符、程式樹有 bytecode 快取時拒絕；字串層與身分層隔離（含大小寫別名，檔案系統區分大小寫時 skip）；規則內容；參數錯誤在碰卷前拒絕 |
 | `MacOSSandbox` | macOS | 真 `sandbox-exec`。服務規則：範圍內可讀；範圍外讀／stat、lock 讀寫、寫來源、寫程式樹、寫 socket 目錄以外的任何位置、其他位置 bind、對外 Unix 連線、TCP、spawn 都得 EPERM；繼承的 listener 可 accept。worker 規則：讀卷、讀 socket 目錄、寫入、TCP、spawn 都得 EPERM。自我檢查在規則放寬時拒絕；lock 不存在或是 symlink 時拒絕 |
 | `DiskImageReader` | macOS＋`OPS53_DISK_IMAGE=1` | 程式樹複製到暫存 APFS 目錄；runtime 用 root 擁有的 CLT Python（前綴整棵驗）與複製到可信暫存目錄的 node；入口鏈的釘選與拒絕由正式入口鏈（perl 入口 → bootstrap → launcher）驗；需要真的服務的項目，以同一個核准 runtime 直接執行 launcher，只在該行程內把寫死的核准設定位置、保管者、核准帳號與 launchd 工作紀錄指向合成 fixture（正式入口沒有這條路；這些成功案例不證明 launchd 出處）。驗了：`--check-only` 收據；14 個指令；`release-path` 邏輯根；上游原 client 相容；requester uid 不符拒送；未授權 requester 被丟棄；第二個啟動者；一般卸載被拒；SIGTERM 後 worker 結束、端點保留並記錄（`identity confirmed at <時間>`；持鎖回收或測試的人工回收後才能再啟動）；socket 目錄是 owner 本身分的 `0700`；來源與 lock 未變；執行中強制卸載或換卷都停止；缺卷、同名普通目錄、他卷、忽略所有權、程式摘要、runtime 摘要、bootstrap 摘要、非釘選直譯器、實際參數多一個（自填信任身分）、殘留 socket 都拒絕；正式入口鏈在正式位置沒有 root 保管的設定時拒絕（`approved_config_untrusted`，同時證明入口鏈的釘選都通過）；以核准的回收呼叫持鎖回收殘留端點後可重新啟動，reader 在跑時回收被拒（`socket_endpoint_live`）；端點未通過確認時，已授權的請求在 backlog 拿不到任何回覆、服務停止；確認期間收到停止請求時不送 GO、不宣告就緒；服務在 READY 前就結束（模擬 sandbox-exec／直譯器在接手前退出）、spawn 失敗、READY 前收到 SIGTERM、`prepare()` 之後立刻有停止請求時，bind 了但連不上、監督程序回收服務子行程與 worker、釋放描述符、保留端點；人工回收端點後可重新啟動 |
 
@@ -419,7 +426,7 @@ macOS framework 版 Python 的 `bin/python3.x` 只是轉呼叫的 stub，要用 
 | launchd 下的行為 | 不碰 launchd | 安裝卡以真 plist 啟動後重跑拒絕項 |
 | 端點只由本案 LaunchAgent 建立、所有核准維護入口共用 reader lock | HA 12/1 裁決列為安裝驗收；同 UID 與 root 視為可信，程式不偵測非合作程序 | 安裝卡（擬稿，過審後交 HA）列出每個入口並驗收；啟用排程另請示 |
 | socket 端點的回收 | 服務與監督程序不刪端點；殘留時照上游拒絕啟動 | 只用核准設定寫明的持鎖回收呼叫（同一入口鏈加 `--reclaim`）：它持同一把 reader lock 直到回收完成；安裝卡驗收時演練一次，並確認沒有其他回收方式（不直接 `rm`） |
-| **launchd 生效設定的可靠證據（BLOCKED）** | 程式目前以 `launchctl print` 核對工作的 pid、program、arguments、path 等少數欄位。但 `launchctl(1)` 明文說 print 的輸出「NOT API in any sense at all」，不得依賴其結構或內容。macOS 也沒有公開 API 能讀出已載入工作的完整生效設定，例如觸發條件（RunAtLoad、KeepAlive、排程）、環境、umask。所以「launchd 已載入的設定等於核准內容」，尤其「回收只能手動觸發」，在既定範圍內沒有可靠證據 | 需 HA 決定：（a）在單帳號信任模型下，接受「root 保管的 plist＋安裝驗收時人工核對 `launchctl print`」作為生效設定的證據，程式只做目前的核對；或（b）改用不依賴 launchd 生效設定的設計。例如回收不經 LaunchAgent，改由 HA 在驗收程序中手動執行並人工見證；或停用回收入口、只保留拒絕。未決定前，正向放行與回收都不能視為已證明 |
+| **launchd 生效設定的可靠證據（BLOCKED）** | 程式目前以 `launchctl print` 核對工作的 pid、program、arguments、path 等少數欄位。但 `launchctl(1)` 明文說 print 的輸出「NOT API in any sense at all」，不得依賴其結構或內容。macOS 也沒有公開 API 能讀出已載入工作的完整生效設定，例如觸發條件（RunAtLoad、KeepAlive、排程）、環境、umask。所以「launchd 已載入的設定等於核准內容」，尤其「回收只能手動觸發」，在既定範圍內沒有可靠證據 | 程式端已改為缺證一律拒絕：正式入口不送 GO、不執行持鎖回收（`effective_configuration_unverifiable`）。需 HA 決定：（a）在單帳號信任模型下，接受「root 保管的 plist＋安裝驗收時人工核對 `launchctl print`」作為生效設定的證據，程式只做目前的核對；或（b）改用不依賴 launchd 生效設定的設計。例如回收不經 LaunchAgent，改由 HA 在驗收程序中手動執行並人工見證；或停用回收入口、只保留拒絕。未決定前，正向放行與回收都不能視為已證明，也不能安裝啟用 |
 | 實際啟動來源（launchd 工作紀錄）與入口前環境 | 不碰 launchd、不建 LaunchAgent；入口前環境由核准的 `env -i` 前綴決定、入口自己核對（測試以 `env -i` 與不乾淨的環境各跑一次）；解析器以本機既有工作的唯讀查詢對照格式，判定以合成的 launchd 紀錄驗允許與拒絕；真的查詢對不存在的 label 拒絕 | 安裝卡以核准的 LaunchAgent 啟動後，確認 `launchctl print` 的 pid／arguments 與核准設定相符且送出 GO；並以手動執行同一條命令（不是 launchd 啟動）確認被拒（`launch_source_mismatch`） |
 | 核准設定的產生與保管 | 程式只驗不產生；測試只在本測試行程內把寫死的位置與保管者改指到合成 fixture；正式入口鏈（perl → bootstrap → launcher）在正式位置沒有設定時拒絕（`approved_config_untrusted`） | HA 現場驗收後在 `/Library/Application Support/jcv-ops/` 產生設定、在 `/Library/LaunchAgents/` 放 plist，兩者都由 root 保管；以缺設定、改一個欄位、改 plist、多一個參數各啟動一次，確認都不送 GO |
 | 不可中斷 I/O 的實卷演練 | 只用注入的慢速 probe 驗「期限內停止」 | 安裝卡以 launchd 監看並以實卷演練 |

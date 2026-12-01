@@ -590,11 +590,22 @@ def parse_launch_job(text, label, uid):
     return fields, arguments
 
 
+def effective_configuration_proven(label, program, uid):
+    """launchd 已載入（生效中）的完整設定是否可靠地證明等於核准內容（含觸發條件、環境、執行入口）。
+    macOS 沒有公開 API 能讀出已載入工作的完整生效設定；`launchctl print` 的輸出依 launchctl(1) 明文不是 API，
+    磁碟上的 plist 只證明磁碟內容。所以這裡一律回傳 False：正式入口在 HA 裁決驗收方式或替代設計之前，
+    **一定拒絕送 GO 與持鎖回收**。這不是參數或旗標，沒有略過的方法；測試只在本測試行程內替換它來驗其餘判定。"""
+    return False
+
+
 def verify_launch_source(label, program, uid):
     """證明目前行程就是 launchd 依核准的 LaunchAgent 啟動的工作：launchd 記錄的工作（gui/<uid>/<label>）是
     LaunchAgent、正在執行、plist 位置是核准的 root 保管路徑、program 與完整 arguments 與核准的
     ProgramArguments 逐字相同，而且它的 pid 就是本行程（入口 → bootstrap → launcher 全程 exec、同一個 pid），
     父行程是 launchd（pid 1）。任一項無法證明就拒絕。"""
+    # 先要求完整生效設定的可靠證據；目前沒有可靠來源，所以正式入口在這裡一定拒絕（下面的部分欄位核對只是
+    # 額外的拒絕條件，不構成放行的證據）。
+    rb.require(effective_configuration_proven(label, program, uid), 'effective_configuration_unverifiable')
     pid, ppid = process_identity()
     rb.require(ppid == 1, 'launch_source_mismatch')
     fields, arguments = parse_launch_job(query_launch_job(label, uid), label, uid)
@@ -897,14 +908,14 @@ def checkpoint():
         raise Interrupted(CONTROL['requested'])
 
 
-def commit_go(control_fd):
+def commit_go(control_fd, deadline):
     """單一放行提交點。停止訊號先擋下，最後檢查一次停止請求、再寫 GO：檢查與寫入之間不會插入訊號處理。
     提交前已記錄的停止請求優先（不寫 GO）；提交之後才送達的訊號在解除遮罩時記錄，屬於提交後的停止，
-    由監督迴圈轉送給服務。"""
+    由監督迴圈轉送給服務。GO 帶著共同的絕對期限（系統共用的 monotonic 時鐘），服務以它裁決 READY 的提交。"""
     previous = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
     try:
         checkpoint()
-        os.write(control_fd, b'GO\n')
+        os.write(control_fd, f'GO {deadline:.6f}\n'.encode())
     finally:
         signal.pthread_sigmask(signal.SIG_SETMASK, previous)
 
@@ -1024,41 +1035,58 @@ def verify_endpoint_premise(state, endpoint_expected):
                and (entry.st_dev, entry.st_ino) == tuple(endpoint._bound or ()), 'endpoint_premise_endpoint')
 
 
-def own_stderr():
-    """監督程序是 stderr 的唯一使用者（服務與 worker 的 stderr 都接到 /dev/null），所以可以把它設成非阻塞：
-    之後每一次寫入都不會阻塞，期限才真的執行得了。"""
-    try:
-        os.set_blocking(2, False)
-    except OSError:
-        pass
+RECORD_FD = None  # 紀錄通道的寫入端（非阻塞 pipe）；由 start_record_relay() 建立
+RELAY_PROGRAM = """
+import os
+while True:
+    block = os.read(0, 65536)
+    if not block:
+        break
+    view = memoryview(block)
+    while view:
+        view = view[os.write(2, view):]
+"""
 
 
-def _chunk_limit(fd):
-    """一次寫入的上限：pipe、socket、終端機等會因對端不讀而阻塞的目標，在 select 回報可寫後只寫 PIPE_BUF 下限
-    （512 bytes；macOS pipe 要剩 PIPE_BUF 以上才回報可寫，Linux 要有一整頁），所以即使描述符是阻塞的也不會卡住；
-    一般檔案的寫入不等對端，不需限制。"""
+def start_record_relay(python=None):
+    """建立紀錄通道：一條非阻塞 pipe，讀取端交給短小的中繼行程，由它把紀錄寫到 stderr（launchd 的一般檔案）。
+    提交與收尾只寫這條 pipe（可證有界：非阻塞、每次至多 PIPE_BUF），一般檔案的 I/O 完全移到中繼行程，
+    卡住也只會讓 pipe 寫滿，寫入方在期限內得到「未確認」，不會被拖住。"""
+    global RECORD_FD
+    read_end, write_end = os.pipe()
     try:
-        mode = os.fstat(fd).st_mode
+        relay = subprocess.Popen([python or sys.executable, '-I', '-B', '-S', '-c', RELAY_PROGRAM], stdin=read_end,
+                                 stdout=subprocess.DEVNULL, cwd='/', env={'PATH': '/usr/bin:/bin', 'LANG': 'C'})
     except OSError:
+        os.close(read_end)
+        os.close(write_end)
         return None
-    return None if stat.S_ISREG(mode) else 512
+    os.close(read_end)
+    os.set_blocking(write_end, False)
+    RECORD_FD = write_end
+    return relay
 
 
 def write_by(fd, data, deadline):
-    """在 deadline 前把 data 整段寫進 fd：每次寫入前核期限、以 select 確認可寫，再寫至多一個不會阻塞的區段；每次
-    寫完再核完成時間。全部在期限內寫完才回傳 True；否則 False（可能寫了一部分，呼叫端記為未確認）。"""
-    limit = _chunk_limit(fd)
+    """在 deadline 前把 data 整段寫進紀錄通道（非阻塞 pipe）：每次寫入前核期限、至多寫 PIPE_BUF 下限（512 bytes，
+    pipe 上全有或全無）；寫不進去就以 select 等到期限；每次寫完再核完成時間。全部在期限內寫完才回傳 True。
+    只接受 pipe：一般檔案的寫入無法以期限約束，所以不寫（回傳 False）。"""
+    try:
+        if not stat.S_ISFIFO(os.fstat(fd).st_mode) or os.get_blocking(fd):
+            return False
+    except (OSError, ValueError):
+        return False
     written = 0
     while written < len(data):
-        left = deadline - time.monotonic()
-        if left <= 0:
+        if time.monotonic() >= deadline:
             return False
         try:
-            if not select.select([], [fd], [], left)[1] or time.monotonic() >= deadline:
-                return False
-            end = len(data) if limit is None else written + limit
-            written += os.write(fd, data[written:end])
+            written += os.write(fd, data[written:written + 512])
         except BlockingIOError:
+            try:
+                select.select([], [fd], [], max(0.0, deadline - time.monotonic()))
+            except (OSError, ValueError):
+                return False
             continue
         except (OSError, ValueError):
             return False
@@ -1067,25 +1095,12 @@ def write_by(fd, data, deadline):
     return True
 
 
-def log(message, deadline, fd=2):
-    """單一狀態提交機制：READY、收尾紀錄、拒絕／中斷訊息都由監督程序在本行程內依序寫出（沒有獨立的寫入者）。
-    寫入是非阻塞的，每次寫入前後都核同一個絕對期限；只有整行在期限內寫完才回傳 True。"""
-    return write_by(fd, (message + '\n').encode(), deadline)
-
-
-def try_commit(message, fd=2):
-    """READY 的提交：只做一次非阻塞寫入，不等待。整行一次寫完回傳 True；寫不進去（EAGAIN）回傳 None，由呼叫端
-    在遮罩外等可寫、回來後重新裁決；寫了一部分（理論上不會：短於 PIPE_BUF 的 pipe 寫入是全有或全無）回傳 False。"""
-    data = (message + '\n').encode()
-    try:
-        if not select.select([], [fd], [], 0)[1]:
-            return None
-        count = os.write(fd, data)  # 一行 READY 遠短於 PIPE_BUF：可寫時一次寫完、不會阻塞，pipe 上也不會只寫一部分
-    except BlockingIOError:
-        return None
-    except (OSError, ValueError):
+def log(message, deadline, fd=None):
+    """單一狀態提交機制的紀錄：只寫紀錄通道（有界的 pipe）。沒有通道、寫不完或逾期都回傳 False（未確認）。"""
+    fd = RECORD_FD if fd is None else fd
+    if fd is None:
         return False
-    return count == len(data)
+    return write_by(fd, (message + '\n').encode(), deadline)
 
 
 class StatusPipe:
@@ -1236,35 +1251,36 @@ def _service_stopped(status, child):
     return None
 
 
-def await_serving_and_publish(status, child, deadline, fd=2):
-    """GO 之後的單一狀態轉移，停止、退出與 READY 發布共用同一個絕對期限 deadline，而且裁決與寫入之間沒有等待：
-    每一輪在擋下停止訊號的狀態下：先核期限 → 讀完狀態 pipe → 已停止（STOP、EOF、退出、停止請求）就回傳
-    'stopped' → 已收到 SERVING 就立刻做一次非阻塞寫入（提交點）：一次寫完即 'published'；寫不進去就不算提交，
-    解除遮罩後等 fd 可寫（最多到期限），回來重新從頭裁決（期間的停止仍優先）；寫了一部分 → ready_not_published。
-    寫完後再核完成時間，逾期即 ready_not_published。期限到仍未提交 → service_not_serving。"""
+SERVING_GRACE = 0.5
+
+
+def record_channel():
+    rb.require(RECORD_FD is not None, 'record_channel_unavailable')
+    return RECORD_FD
+
+
+def await_service_commit(status, child, deadline):
+    """GO 之後，READY 由服務自己提交（見 reader_service.publish_ready）：服務在同一個行程、同一段擋下停止訊號的
+    區間內，先核共同期限，再把 READY 寫進紀錄通道，然後回報 SERVING；停止也在同一個行程裡依序處理。所以
+    READY 對外可見，若且唯若服務在停止之前、期限之內提交了它。監督程序只觀察結果：
+      SERVING（之後若也有 STOP／EOF／退出 → 'published-then-stopped'）→ 'published'；
+      先看到 STOP、EOF 或子行程退出 → 'stopped'；監督程序收到停止請求 → 'stop-requested'（交給監督迴圈轉送）；
+      期限加上回報寬限仍無結果 → service_not_serving（服務自己也會在期限到時拒絕提交）。"""
+    limit = deadline + SERVING_GRACE
     while True:
-        previous = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
-        wait_for = None
-        try:
-            if time.monotonic() >= deadline:
-                raise rb.BoundaryError('service_not_serving')
-            if _service_stopped(status, child) is not None:
-                return 'stopped'
-            if 'SERVING' in status.lines():
-                outcome = try_commit('MONITOR_READER_READY', fd)
-                if outcome is None:
-                    wait_for = 'write'
-                elif outcome is False or time.monotonic() > deadline:
-                    raise rb.BoundaryError('ready_not_published')
-                else:
-                    return 'published-then-stopped' if _service_stopped(status, child) is not None else 'published'
-        finally:
-            signal.pthread_sigmask(signal.SIG_SETMASK, previous)
-        left = max(0.0, min(0.2, deadline - time.monotonic()))
-        if wait_for == 'write':
-            select.select([status.fd], [fd], [], left)
-        else:
-            select.select([status.fd], [], [], left)
+        eof = status.drain()
+        lines = status.lines()
+        stopped = status.stop_code() is not None or eof or child.poll() is not None
+        if 'SERVING' in lines:
+            return 'published-then-stopped' if stopped else 'published'
+        if stopped:
+            return 'stopped'
+        if CONTROL['requested'] is not None:
+            return 'stop-requested'
+        left = limit - time.monotonic()
+        if left <= 0:
+            raise rb.BoundaryError('service_not_serving')
+        select.select([status.fd], [], [], min(0.2, left))
 
 
 def supervise(state, spawn=subprocess.Popen, ready_timeout=30.0, stop_grace=STOP_GRACE):
@@ -1285,7 +1301,7 @@ def supervise(state, spawn=subprocess.Popen, ready_timeout=30.0, stop_grace=STOP
         config['fds'].update({'listener': endpoint.listener.fileno(), 'socketDir': endpoint._dir_fd,
                               'lock': endpoint._lock_fd, 'workerIn': worker.stdin.fileno(),
                               'workerOut': worker.stdout.fileno(), 'status': extra['status-write'],
-                              'control': extra['control-read']})
+                              'control': extra['control-read'], 'record': record_channel()})
         command = [SANDBOX_EXEC, '-p', state['serviceRules'], state['python'], '-I', '-B', '-S',
                    str(Path(state['programRoot']) / 'reader_service.py'), json.dumps(config)]
         try:
@@ -1318,10 +1334,11 @@ def supervise(state, spawn=subprocess.Popen, ready_timeout=30.0, stop_grace=STOP
             raise rb.BoundaryError('endpoint_identity_unconfirmed')
         verify_endpoint_premise(state, endpoint_expected=True)  # 送 GO 前再核：仍持鎖、目錄與端點 owner／mode 相符
         state['endpointConfirmed'] = time.strftime('%Y-%m-%dT%H:%M:%S%z')
-        commit_go(state['extraFds']['control-write'])
+        serving_deadline = time.monotonic() + SERVING_TIMEOUT
+        commit_go(state['extraFds']['control-write'], serving_deadline)
         state['committed'] = time.strftime('%Y-%m-%dT%H:%M:%S%z')
         CONTROL['ready'] = True  # 已提交：之後的停止請求不再中斷啟動，而是轉送給服務
-        state['ready'] = await_serving_and_publish(status, child, time.monotonic() + SERVING_TIMEOUT)
+        state['ready'] = await_service_commit(status, child, serving_deadline)
         stop_deadline = None
         while child.poll() is None:
             if CONTROL['requested'] is not None and stop_deadline is None:
@@ -1394,7 +1411,8 @@ def main(argv=None, spawn=subprocess.Popen):
     if sys.platform != 'darwin':
         print('READER_LAUNCH_REFUSED platform_unsupported', file=sys.stderr)
         return 2
-    own_stderr()
+    if start_record_relay() is None:  # 沒有有界的紀錄通道：不能提交、也不能收尾紀錄，直接拒絕
+        return 2
     if args.reclaim:
         return reclaim(args)
     state = {}

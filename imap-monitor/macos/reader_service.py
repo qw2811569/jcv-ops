@@ -20,9 +20,11 @@ wire format 沿用上游 `monitor-reader.mjs`（見 reader_protocol.py），沒�
 import base64
 import json
 import os
+import re
 import select
 import signal
 import socket
+import stat
 import sys
 import threading
 import time
@@ -316,21 +318,55 @@ class _Terminate(Exception):
 GO_TIMEOUT = 30.0
 
 
+GO_PATTERN = re.compile(rb'^GO ([0-9]{1,12}\.[0-9]{6})\n$')
+STOP_SIGNALS = {signal.SIGTERM, signal.SIGINT}
+
+
 def wait_for_go(fd, timeout):
-    """等監督程序送來一行 GO；逾時、EOF、其他內容都回 False。"""
+    """等監督程序送來一行 `GO <共同期限>`；回傳期限（系統共用的 monotonic 時鐘），逾時、EOF、其他內容都回 None。"""
     deadline = time.monotonic() + timeout
     data = b''
     while not data.endswith(b'\n'):
         left = deadline - time.monotonic()
         if left <= 0 or not select.select([fd], [], [], left)[0]:
-            return False
-        block = os.read(fd, 16)
+            return None
+        block = os.read(fd, 32)
         if not block:
-            return False
+            return None
         data += block
-        if len(data) > 16:
+        if len(data) > 32:
+            return None
+    match = GO_PATTERN.match(data)
+    return float(match.group(1)) if match else None
+
+
+READY_LINE = b'MONITOR_READER_READY\n'
+
+
+def publish_ready(fds, deadline):
+    """READY 的提交（服務自己做）：擋下停止訊號，核共同期限，對紀錄通道（非阻塞 pipe）做一次不等待的寫入
+    （一行短於 PIPE_BUF，全有或全無），成功才回報 SERVING。停止與退出也在這個行程裡依序處理：遮罩期間到達的
+    停止在提交之後才處理；提交前就停止（或行程死掉）則 READY 不會出現。期限已過、通道不是非阻塞 pipe、寫不進去
+    都不提交，回傳 False。"""
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+    try:
+        fd = fds.get('record')
+        try:
+            if fd is None or not stat.S_ISFIFO(os.fstat(fd).st_mode) or os.get_blocking(fd):
+                return False
+        except OSError:
             return False
-    return data == b'GO\n'
+        if time.monotonic() >= deadline:
+            return False
+        try:
+            if os.write(fd, READY_LINE) != len(READY_LINE):
+                return False
+        except OSError:
+            return False
+        report(fds, 'SERVING\n')
+        return True
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
 
 
 def run(config):
@@ -370,9 +406,11 @@ def run(config):
         rb.require(identity_now.get('exists') is True, 'reader_socket_identity')
         report(fds, 'READY\n')
         # 監督程序證明端點身分、確認沒有停止請求後才送 GO；之前不派發任何請求（連線只在 backlog 等候）。
-        if not wait_for_go(fds['control'], GO_TIMEOUT):
+        go_deadline = wait_for_go(fds['control'], GO_TIMEOUT)
+        if go_deadline is None:
             emergency_stop(fds, 'endpoint_not_confirmed')
-        report(fds, 'SERVING\n')  # 收到 GO 才開始派發；監督程序收到這行才對外宣告 READY
+        if not publish_ready(fds, go_deadline):  # 期限內沒提交 READY：不派發，停止
+            emergency_stop(fds, 'ready_not_published')
         while True:
             try:
                 endpoint.serve_one(handler)

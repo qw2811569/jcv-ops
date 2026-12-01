@@ -148,9 +148,32 @@ def launch_job_text(label, uid, program, pid, path=None, kind='LaunchAgent', sta
 
 
 ORIGINAL_QUERY, ORIGINAL_IDENTITY = rl.query_launch_job, rl.process_identity
-ORIGINAL_COMMIT = rl.try_commit
+ORIGINAL_PROVEN = rl.effective_configuration_proven
+
+
+def record_pipe(test):
+    """測試用的紀錄通道（非阻塞 pipe），等同 start_record_relay 建立的寫入端；回傳讀取端（非阻塞）。"""
+    r, w = os.pipe()
+    os.set_blocking(w, False)
+    os.set_blocking(r, False)
+    saved = rl.RECORD_FD
+    rl.RECORD_FD = w
+    test.addCleanup(lambda: (setattr(rl, 'RECORD_FD', saved), os.close(w), os.close(r)))
+    return r
+
+
+def drain(fd):
+    data = b''
+    while True:
+        try:
+            block = os.read(fd, 65536)
+        except BlockingIOError:
+            return data
+        if not block:
+            return data
+        data += block
 SEAMS = ('APPROVED_CONFIG', 'LAUNCH_AGENTS_DIR', 'APPROVED_OWNERS', 'APPROVED_ACCOUNT', 'query_launch_job',
-         'process_identity')
+         'process_identity', 'effective_configuration_proven')
 
 
 def use_approved(test, location):
@@ -162,6 +185,8 @@ def use_approved(test, location):
     rl.APPROVED_ACCOUNT = location['account']
     rl.process_identity = lambda: (os.getpid(), 1)
     rl.query_launch_job = lambda label, uid: launch_job_text(label, uid, location['programs'][label], os.getpid())
+    # 完整生效設定的證據：正式入口沒有可靠來源、一律拒絕；合成測試在本行程內假設已證明，以驗其餘判定
+    rl.effective_configuration_proven = lambda label, program, uid: True
     test.addCleanup(lambda: [setattr(rl, name, value) for name, value in saved.items()])
 
 
@@ -930,6 +955,7 @@ class SupervisorCleanup(Codes, unittest.TestCase):
         r, w = os.pipe()
         self.addCleanup(os.close, r)
         self.addCleanup(os.close, w)
+        os.set_blocking(w, False)
         forks = []
         original = rl.os.fork
         rl.os.fork = lambda: forks.append(1) or original()
@@ -937,17 +963,41 @@ class SupervisorCleanup(Codes, unittest.TestCase):
         self.assertTrue(rl.log('ok line', time.monotonic() + 1, fd=w))
         self.assertEqual(os.read(r, 100), b'ok line\n')
         self.assertFalse(rl.log('late line', time.monotonic() - 0.01, fd=w))
-        os.set_blocking(w, False)
         try:
             while True:
                 os.write(w, b'x' * 4096)
         except BlockingIOError:
             pass
-        os.set_blocking(w, True)
         started = time.monotonic()
-        self.assertFalse(rl.log('blocked line', time.monotonic() + 0.3, fd=w))
+        self.assertFalse(rl.log('blocked line', time.monotonic() + 0.3, fd=w))  # 中繼卡住：pipe 滿 → 期限內未確認
         self.assertLess(time.monotonic() - started, 0.8)
         self.assertEqual(forks, [])
+        # 提交與收尾只寫可證有界的通道：一般檔案、阻塞的描述符、沒有通道，一律不寫、回傳未確認
+        with tempfile.TemporaryFile() as regular:
+            self.assertFalse(rl.log('to a regular file', time.monotonic() + 1, fd=regular.fileno()))
+            regular.seek(0)
+            self.assertEqual(regular.read(), b'')
+        os.set_blocking(w, True)
+        self.assertFalse(rl.log('blocking', time.monotonic() + 1, fd=w))
+        saved = rl.RECORD_FD
+        rl.RECORD_FD = None
+        self.addCleanup(setattr, rl, 'RECORD_FD', saved)
+        self.assertFalse(rl.log('no channel', time.monotonic() + 1))
+
+    def test_the_record_relay_moves_regular_file_io_out_of_the_bounded_path(self):
+        script = (
+            'import os, sys, time; sys.path.insert(0, %r); import reader_launch as rl\n'
+            'relay = rl.start_record_relay()\n'
+            'ok = rl.log("relayed line", time.monotonic() + 1)\n'
+            'os.close(rl.RECORD_FD)\n'
+            'relay.wait(5)\n'
+            'print(ok, os.get_blocking(2))\n'
+        ) % str(HERE)
+        with tempfile.TemporaryFile() as sink:
+            result = subprocess.run([sys.executable, '-B', '-c', script], stdout=subprocess.PIPE, stderr=sink, timeout=60)
+            sink.seek(0)
+            self.assertEqual(sink.read(), b'relayed line\n')  # 一般檔案由中繼行程寫
+        self.assertEqual(result.stdout.decode().split(), ['True', 'True'])  # 監督程序自己的 stderr 不動
 
     def test_cleanup_outcome_is_structured_not_read_from_the_record_text(self):
         endpoint = rb.SocketEndpoint(str(self.base / 'r-unknown'), os.getegid(), [ME])
@@ -1333,6 +1383,16 @@ class ApprovedConfig(Codes, unittest.TestCase):
                                                            extra='\tworking directory = /tmp\n')
         self.assertEqual(self.refused(), 'launch_source_mismatch')
 
+    def test_without_reliable_effective_configuration_evidence_go_and_reclaim_are_always_refused(self):
+        # 正式入口：完整生效設定沒有可靠證據（launchctl print 不是 API、磁碟 plist 只證明磁碟），所以即使
+        # 核准設定、launchd 的部分欄位都相符，送 GO 的服務呼叫與回收呼叫一律拒絕；只驗不啟動的檢查不受影響
+        self.build()
+        rl.effective_configuration_proven = ORIGINAL_PROVEN
+        self.assertEqual(self.refused(), 'effective_configuration_unverifiable')
+        self.assertEqual(self.refused(invocation=self.invocation + ['--reclaim']), 'effective_configuration_unverifiable')
+        self.check(invocation=self.invocation + ['--check-only'])
+        self.assertFalse(ORIGINAL_PROVEN('test.ops53.reader', ['/usr/bin/env'], ME))
+
     def test_the_real_launchd_query_refuses_when_no_approved_job_exists(self):
         # 正式路徑：本測試行程不是 launchd 啟動的工作，也不存在這個 label（唯讀查詢）；一律拒絕
         saved = (rl.query_launch_job, rl.process_identity)
@@ -1340,6 +1400,8 @@ class ApprovedConfig(Codes, unittest.TestCase):
         self.build()
         rl.query_launch_job, rl.process_identity = ORIGINAL_QUERY, ORIGINAL_IDENTITY
         self.assertIn(self.refused(), {'launch_source_mismatch', 'launch_source_unverifiable'})
+        rl.effective_configuration_proven = ORIGINAL_PROVEN
+        self.assertEqual(self.refused(), 'effective_configuration_unverifiable')
         with self.assertRaises(rb.BoundaryError) as caught:
             rl.query_launch_job('test.ops53.reader.does-not-exist', ME)
         self.assertEqual(caught.exception.code, 'launch_source_unverifiable')
@@ -1440,6 +1502,7 @@ class Reclaim(Codes, unittest.TestCase):
                                          self.invocation))
         self.args = arguments(socket_dir=str(self.socket_dir), program_digest=self.digest,
                               invocation=self.invocation + ['--reclaim'])
+        self.records = record_pipe(self)
         self.addCleanup(lambda: rl.close_registered({'endpoint': self.endpoint}))
 
     def stale(self):
@@ -1526,9 +1589,10 @@ while not data.endswith(b'\n') and time.monotonic() < deadline:
     data += block
 with open(sys.argv[3], 'w') as out:
     out.write(data.decode())
-if data != b'GO\n':
+if not data.startswith(b'GO '):
     sys.exit(4)
-if mode == 'serving':
+if mode == 'serving':  # 與 reader_service.publish_ready 同序：先把 READY 寫進紀錄通道，再回報 SERVING
+    os.write(fds['record'], b'MONITOR_READER_READY\n')
     os.write(fds['status'], b'SERVING\n')
     time.sleep(0.3)
     sys.exit(0)
@@ -1555,11 +1619,10 @@ class SupervisorHandover(Codes, unittest.TestCase):
                       'serviceRules': '', 'python': sys.executable, 'programRoot': str(HERE),
                       **acceptance_state(self, self.base, self.base / 'r')}
         self.logged = []
-        original_log, original_commit = rl.log, rl.try_commit
+        self.records = record_pipe(self)
+        original_log = rl.log
         rl.log = lambda message, deadline=None: self.logged.append(message) or True
-        rl.try_commit = lambda message, fd=2: self.logged.append(message) or True
         self.addCleanup(setattr, rl, 'log', original_log)
-        self.addCleanup(setattr, rl, 'try_commit', original_commit)
         previous = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT))
         self.addCleanup(lambda: (signal.signal(signal.SIGTERM, previous[0]), signal.signal(signal.SIGINT, previous[1])))
         rl.install_signal_handlers()
@@ -1583,23 +1646,27 @@ class SupervisorHandover(Codes, unittest.TestCase):
     def got(self):
         return self.received.read_text() if self.received.exists() else None
 
+    def ready_published(self):
+        return b'MONITOR_READER_READY' in drain(self.records)
+
     def test_ready_is_declared_only_after_the_service_acknowledges_go(self):
         code = rl.supervise(self.state, spawn=self.spawn('serving'))
         self.assertEqual(code, 0)
-        self.assertEqual(self.got(), 'GO\n')
-        self.assertEqual(self.logged[0], 'MONITOR_READER_READY')
+        self.assertRegex(self.got(), r'^GO [0-9]+\.[0-9]{6}\n$')  # GO 帶著共同的絕對期限
+        self.assertTrue(self.ready_published())
+        self.assertEqual(self.state['ready'], 'published')
         self.assertTrue(self.state.get('committed'))
 
     def test_a_clean_service_exit_is_not_success_when_the_cleanup_record_is_unconfirmed(self):
         rl.log = lambda message, deadline=None: self.logged.append(message) or not message.startswith('MONITOR_READER_CLEANUP')
         self.assertEqual(rl.supervise(self.state, spawn=self.spawn('serving')), 1)
-        self.assertIn('MONITOR_READER_READY', self.logged)
+        self.assertTrue(self.ready_published())
 
     def test_go_without_acknowledgement_never_declares_ready(self):
         with self.assertRaises(rb.BoundaryError) as caught:
             rl.supervise(self.state, spawn=self.spawn('silent'))
         self.assertEqual(caught.exception.code, 'service_not_serving')
-        self.assertNotIn('MONITOR_READER_READY', self.logged)
+        self.assertFalse(self.ready_published())
         self.assertIsNotNone(self.spawned[0].poll())  # 收尾已結束服務
 
     def test_stop_request_before_the_commit_point_wins(self):
@@ -1614,15 +1681,15 @@ class SupervisorHandover(Codes, unittest.TestCase):
         self.addCleanup(setattr, rl, 'confirm_endpoint', original)
         with self.assertRaises(rl.Interrupted):
             rl.supervise(self.state, spawn=self.spawn('serving'))
-        self.assertNotEqual(self.got(), 'GO\n')  # 服務沒收到 GO（拿到 EOF）
-        self.assertNotIn('MONITOR_READER_READY', self.logged)
+        self.assertFalse((self.got() or '').startswith('GO '))  # 服務沒收到 GO（拿到 EOF）
+        self.assertFalse(self.ready_published())
         self.assertNotIn('committed', self.state)
 
     def test_a_signal_during_the_commit_is_held_until_after_go_and_then_stops_without_ready(self):
         original = rl.os.write
 
         def write_with_signal(fd, data):
-            if data == b'GO\n':
+            if data.startswith(b'GO '):
                 os.kill(os.getpid(), signal.SIGTERM)  # 提交中送達：被遮罩擋到 GO 寫出之後才記錄
                 self.assertIsNone(rl.CONTROL['requested'])
             return original(fd, data)
@@ -1630,9 +1697,9 @@ class SupervisorHandover(Codes, unittest.TestCase):
         self.addCleanup(setattr, rl.os, 'write', original)
         rl.supervise(self.state, spawn=self.spawn('silent'), stop_grace=0.5)
         rl.os.write = original
-        self.assertEqual(self.got(), 'GO\n')
+        self.assertTrue(self.got().startswith('GO '))
         self.assertEqual(rl.CONTROL['requested'], signal.SIGTERM)
-        self.assertNotIn('MONITOR_READER_READY', self.logged)  # 提交後、確認前收到停止：不對外宣告就緒
+        self.assertFalse(self.ready_published())  # 服務沒有提交 READY；停止被轉送
 
     def test_without_an_approved_config_nothing_is_bound_or_spawned(self):
         del self.state['acceptanceCheck']
@@ -1642,121 +1709,32 @@ class SupervisorHandover(Codes, unittest.TestCase):
         self.assertEqual(self.spawned, [])
         self.assertFalse((self.base / 'r/reader.sock').exists())
 
-    def test_stop_reported_with_serving_wins_over_ready(self):
-        # 狀態 pipe 同時已有 SERVING 與 STOP：同一個狀態轉移裡先看到 STOP，不宣告 READY。
-        r, w = os.pipe()
-        self.addCleanup(os.close, r)
-        os.write(w, b'READY\nSERVING\nSTOP terminated\n')
-        os.close(w)
-        status = rl.StatusPipe(r)
-
-        class Alive:
-            def poll(self):
-                return None
-        self.assertEqual(rl.await_serving_and_publish(status, Alive(), time.monotonic() + 1), 'stopped')
-        self.assertNotIn('MONITOR_READER_READY', self.logged)
-
-    def test_ready_not_written_by_the_shared_deadline_stops_without_ready(self):
+    def observe(self, payload, child_code=None, deadline=1.0):
         r, w = os.pipe()
         self.addCleanup(os.close, r)
         self.addCleanup(lambda: os.close(w))
-        os.write(w, b'SERVING\n')
+        if payload:
+            os.write(w, payload)
         status = rl.StatusPipe(r)
 
-        class Alive:
+        class Child:
             def poll(self):
-                return None
-        original = rl.try_commit
-        rl.try_commit = lambda message, fd=2: False  # 只寫了一部分
-        self.addCleanup(setattr, rl, 'try_commit', original)
-        with self.assertRaises(rb.BoundaryError) as caught:
-            rl.await_serving_and_publish(status, Alive(), time.monotonic() + 1)
-        self.assertEqual(caught.exception.code, 'ready_not_published')
-        with self.assertRaises(rb.BoundaryError) as caught:  # 期限已過：先核期限，不發布
-            rl.await_serving_and_publish(status, Alive(), time.monotonic() - 0.01)
-        self.assertEqual(caught.exception.code, 'service_not_serving')
+                return child_code
+        return rl.await_service_commit(status, Child(), time.monotonic() + deadline)
 
-    def test_a_stop_while_waiting_to_write_ready_wins(self):
-        # READY 寫不進去（對端不讀）時不算提交；等待期間服務回報停止 → 重新裁決為停止，READY 從未寫出
-        rl.try_commit = ORIGINAL_COMMIT
-        status_r, status_w = os.pipe()
-        log_r, log_w = os.pipe()
-        for fd in (status_r, status_w, log_r, log_w):
-            self.addCleanup(os.close, fd)
-        os.set_blocking(log_w, False)
-        try:
-            while True:
-                os.write(log_w, b'x' * 4096)
-        except BlockingIOError:
-            pass
-        os.write(status_w, b'SERVING\n')
-        status = rl.StatusPipe(status_r)
-
-        class Alive:
-            def poll(self):
-                return None
-
-        def later():
-            time.sleep(0.3)
-            os.write(status_w, b'STOP terminated\n')
-            time.sleep(0.2)
-            os.set_blocking(log_r, False)
-            try:
-                while os.read(log_r, 65536):
-                    pass
-            except BlockingIOError:
-                pass
-        threading.Thread(target=later, daemon=True).start()
-        self.assertEqual(rl.await_serving_and_publish(status, Alive(), time.monotonic() + 3, fd=log_w), 'stopped')
-        time.sleep(0.3)
-        os.set_blocking(log_r, False)
-        try:
-            rest = os.read(log_r, 65536)
-        except BlockingIOError:
-            rest = b''
-        self.assertNotIn(b'MONITOR_READER_READY', rest)
-
-    def test_a_stop_reported_during_publication_is_recorded(self):
-        r, w = os.pipe()
-        self.addCleanup(os.close, r)
-        self.addCleanup(lambda: os.close(w))
-        os.write(w, b'SERVING\n')
-        status = rl.StatusPipe(r)
-
-        class Alive:
-            def poll(self):
-                return None
-
-        def publish(message, fd=2):
-            self.logged.append(message)
-            os.write(w, b'STOP terminated\n')  # 提交（寫入）之後服務才回報停止
-            return True
-        original = rl.try_commit
-        rl.try_commit = publish
-        self.addCleanup(setattr, rl, 'try_commit', original)
-        self.assertEqual(rl.await_serving_and_publish(status, Alive(), time.monotonic() + 1), 'published-then-stopped')
-
-    def test_child_exit_or_stop_request_before_serving_never_publishes(self):
-        r, w = os.pipe()
-        self.addCleanup(os.close, r)
-        self.addCleanup(lambda: os.close(w))
-        status = rl.StatusPipe(r)
-        os.write(w, b'SERVING\n')
-
-        class Exited:
-            def poll(self):
-                return 3
-        self.assertEqual(rl.await_serving_and_publish(status, Exited(), time.monotonic() + 1), 'stopped')
-
-        class Alive:
-            def poll(self):
-                return None
+    def test_the_supervisor_only_observes_the_service_commit(self):
+        # READY 由服務提交；監督程序依服務回報的先後判讀，不自行寫 READY
+        self.assertEqual(self.observe(b'READY\nSERVING\n'), 'published')
+        self.assertEqual(self.observe(b'READY\nSERVING\nSTOP terminated\n'), 'published-then-stopped')
+        self.assertEqual(self.observe(b'READY\nSTOP terminated\n'), 'stopped')
+        self.assertEqual(self.observe(b'READY\n', child_code=3), 'stopped')
         rl.on_signal(signal.SIGTERM)
-        self.assertEqual(rl.await_serving_and_publish(status, Alive(), time.monotonic() + 1), 'stopped')
-        self.assertNotIn('MONITOR_READER_READY', self.logged)
+        self.assertEqual(self.observe(b'READY\n'), 'stop-requested')
         rl.CONTROL['requested'] = None
-        self.assertEqual(rl.await_serving_and_publish(status, Alive(), time.monotonic() + 1), 'published')
-        self.assertEqual(self.logged, ['MONITOR_READER_READY'])
+        with self.assertRaises(rb.BoundaryError) as caught:
+            self.observe(b'READY\n', deadline=0.1)
+        self.assertEqual(caught.exception.code, 'service_not_serving')
+        self.assertFalse(self.ready_published())
 
     def test_premise_failure_before_bind_never_creates_the_endpoint_or_spawns(self):
         os.chmod(self.base / 'r', 0o750)
@@ -1778,17 +1756,19 @@ class SupervisorHandover(Codes, unittest.TestCase):
         with self.assertRaises(rb.BoundaryError) as caught:
             rl.supervise(self.state, spawn=self.spawn('serving'))
         self.assertEqual(caught.exception.code, 'endpoint_premise_endpoint')
-        self.assertNotEqual(self.got(), 'GO\n')
-        self.assertNotIn('MONITOR_READER_READY', self.logged)
+        self.assertFalse((self.got() or '').startswith('GO '))
+        self.assertFalse(self.ready_published())
 
 
 class ServiceGate(unittest.TestCase):
-    """服務 listen 後要等監督程序送 GO 才派發；其他情況都不派發。"""
+    """服務 listen 後要等監督程序送 `GO <期限>` 才可能提交 READY；READY 由服務在擋下停止訊號的區間內、核期限後
+    以不等待的寫入提交到紀錄通道，成功才回報 SERVING。"""
 
-    def test_go_is_required_and_anything_else_refuses(self):
+    def test_go_with_a_deadline_is_required_and_anything_else_refuses(self):
         import reader_service as rs
-        for payload, close, expected in [(b'GO\n', False, True), (b'', True, False), (b'NO\n', False, False),
-                                         (b'GO', True, False), (b'G' * 40, False, False)]:
+        for payload, close, expected in [(b'GO 123.456789\n', False, 123.456789), (b'', True, None), (b'GO\n', False, None),
+                                         (b'NO\n', False, None), (b'GO 1.5\n', False, None), (b'GO 123.456789', True, None),
+                                         (b'G' * 40, False, None)]:
             r, w = os.pipe()
             if payload:
                 os.write(w, payload)
@@ -1800,10 +1780,68 @@ class ServiceGate(unittest.TestCase):
                 os.close(w)
         r, w = os.pipe()
         started = time.monotonic()
-        self.assertFalse(rs.wait_for_go(r, 0.3))  # 逾時
+        self.assertIsNone(rs.wait_for_go(r, 0.3))  # 逾時
         self.assertLess(time.monotonic() - started, 1.0)
         os.close(r)
         os.close(w)
+
+    def channels(self):
+        record_r, record_w = os.pipe()
+        status_r, status_w = os.pipe()
+        for fd in (record_r, record_w, status_r, status_w):
+            self.addCleanup(os.close, fd)
+        os.set_blocking(record_w, False)
+        os.set_blocking(record_r, False)
+        os.set_blocking(status_w, False)
+        os.set_blocking(status_r, False)
+        return {'record': record_w, 'status': status_w}, record_r, status_r
+
+    def test_ready_is_committed_by_the_service_before_the_deadline_then_serving_is_reported(self):
+        import reader_service as rs
+        fds, record_r, status_r = self.channels()
+        self.assertTrue(rs.publish_ready(fds, time.monotonic() + 1))
+        self.assertEqual((drain(record_r), drain(status_r)), (b'MONITOR_READER_READY\n', b'SERVING\n'))
+
+    def test_no_commit_after_the_deadline_into_a_full_or_unbounded_channel(self):
+        import reader_service as rs
+        fds, record_r, status_r = self.channels()
+        self.assertFalse(rs.publish_ready(fds, time.monotonic() - 0.01))  # 期限已過
+        self.assertEqual((drain(record_r), drain(status_r)), (b'', b''))
+        try:
+            while True:
+                os.write(fds['record'], b'x' * 4096)
+        except BlockingIOError:
+            pass
+        self.assertFalse(rs.publish_ready(fds, time.monotonic() + 1))  # 通道滿了：不等待、不提交
+        self.assertNotIn(b'MONITOR_READER_READY', drain(record_r))
+        self.assertEqual(drain(status_r), b'')
+        with tempfile.TemporaryFile() as regular:  # 一般檔案不是可證有界的通道
+            self.assertFalse(rs.publish_ready({**fds, 'record': regular.fileno()}, time.monotonic() + 1))
+        os.set_blocking(fds['record'], True)
+        drain(record_r)
+        self.assertFalse(rs.publish_ready(fds, time.monotonic() + 1))  # 阻塞的描述符也拒絕
+        self.assertEqual(drain(status_r), b'')
+
+    def test_a_stop_signal_during_the_commit_is_handled_after_it(self):
+        import reader_service as rs
+        fds, record_r, status_r = self.channels()
+        seen = []
+        previous = signal.signal(signal.SIGUSR1, lambda *_: seen.append(len(drain(record_r))))
+        self.addCleanup(signal.signal, signal.SIGUSR1, previous)
+        original = rs.STOP_SIGNALS
+        rs.STOP_SIGNALS = {signal.SIGUSR1}
+        self.addCleanup(setattr, rs, 'STOP_SIGNALS', original)
+        original_write = rs.os.write
+
+        def write(fd, data):
+            if data == rs.READY_LINE:
+                os.kill(os.getpid(), signal.SIGUSR1)  # 提交中送達：被遮罩擋到提交完成之後
+            return original_write(fd, data)
+        rs.os.write = write
+        self.addCleanup(setattr, rs.os, 'write', original_write)
+        self.assertTrue(rs.publish_ready(fds, time.monotonic() + 1))
+        rs.os.write = original_write
+        self.assertEqual(seen, [len(rs.READY_LINE)])  # 停止處理時 READY 已經提交（且只提交一次）
 
 
 # ---- 配置、讀取範圍與規則 -------------------------------------------------------------
@@ -2125,6 +2163,7 @@ def job(label):
             '\targuments = {\n%s\t}\n\tdomain = gui/%d [1]\n\tpid = %d\n}\n'
             % (os.geteuid(), label, settings['agents'], label, program[0], args, os.geteuid(), os.getpid()))
 rl.query_launch_job = lambda label, uid: job(label)
+rl.effective_configuration_proven = lambda label, program, uid: True  # 合成：正式入口沒有可靠證據、一律拒絕
 rl.process_identity = lambda: (os.getpid(), 1)
 sys.exit(rl.main(sys.argv[2:]))
 """
@@ -2136,6 +2175,7 @@ sys.exit(rl.main(sys.argv[2:]))
 class DiskImageReader(Codes, unittest.TestCase):
     def setUp(self):
         fixed_umask(self)
+        self.records = record_pipe(self)  # 本行程內直接呼叫 supervise() 的案例也走有界的紀錄通道
         # macOS 的 Unix socket 路徑上限 104 bytes：暫存路徑要短。
         self.base = Path(os.path.realpath(tempfile.mkdtemp(prefix='o53-')))
         self.addCleanup(shutil.rmtree, self.base, True)
