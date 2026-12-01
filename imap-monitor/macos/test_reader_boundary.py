@@ -39,6 +39,8 @@ FIXTURE_REQUEST = b'READ'  # 測試用觸發字，非正式協定
 SANDBOX = '/usr/bin/sandbox-exec'
 HDIUTIL = '/usr/bin/hdiutil'
 CHILD = '--sandbox-child'
+# fixture 都建在本身分擁有的暫存目錄；信任集合 = root＋本身分（正式值由安裝卡決定）。
+TRUSTED = (0, os.geteuid())
 
 
 def fingerprint(root):
@@ -87,6 +89,11 @@ def receive_all(client):
         data += block
 
 
+def fixed_umask(test):
+    previous = os.umask(0o022)
+    test.addCleanup(os.umask, previous)
+
+
 class FakeVolume:
     """模擬描述符層級的卷探測與掛載判斷；記錄每次探測的描述符身分。"""
 
@@ -107,9 +114,9 @@ class FakeVolume:
     def mount_root(self, mount_fd, parent_fd):
         return self.mounted
 
-    def root(self, approved=APPROVED, mount_point=None):
+    def root(self, approved=APPROVED, mount_point=None, trusted_uids=TRUSTED):
         return rb.SourceRoot(mount_point or self.mount_point, UUID, approved,
-                             probe=self.probe, mount_root=self.mount_root)
+                             probe=self.probe, mount_root=self.mount_root, trusted_uids=trusted_uids)
 
 
 class Codes:
@@ -121,6 +128,7 @@ class Codes:
 
 class SourceBoundary(Codes, unittest.TestCase):
     def setUp(self):
+        fixed_umask(self)  # 信任前提要求 group／other 不可寫；不受執行環境 umask 影響
         self.base = Path(os.path.realpath(tempfile.mkdtemp(prefix='ops53-src-')))
         self.addCleanup(shutil.rmtree, self.base, True)
         self.volume = self.base / 'Volumes' / 'PUB'
@@ -249,6 +257,62 @@ class SourceBoundary(Codes, unittest.TestCase):
         with mock.patch.object(rb, 'open_component', side_effect=swap_on_second_walk):
             self.assertCode('source_path_changed', self.fake.root().read, 'site/current/status.json')
         self.assertEqual(len(seen), 2)
+
+    def no_data_read(self):
+        return mock.patch.object(rb.os, 'read', side_effect=AssertionError('no data read when trust fails'))
+
+    def restore_modes(self, *paths):
+        for path in paths:
+            mode = stat.S_IMODE(os.stat(path).st_mode)
+            self.addCleanup(os.chmod, path, mode)
+
+    def test_trust_requires_owner_in_trusted_set(self):
+        # 真實所有權（fixture 由本身分擁有）；信任集合只有 root 時拒絕，且不讀任何資料。
+        with self.no_data_read():
+            self.assertCode('mount_ancestor_untrusted', self.fake.root(trusted_uids=(0,)).read,
+                            'site/current/status.json')
+        self.assertCode('trusted_uids_missing', rb.SourceRoot, str(self.volume), UUID, APPROVED, trusted_uids=())
+
+    def test_mount_ancestor_modifiable_by_others_rejected(self):
+        ancestor = self.base / 'Volumes'
+        self.restore_modes(ancestor)
+        for mode in [0o777, 0o775, 0o757, 0o1777]:  # 0o1777 但非 root 擁有：sticky 例外不適用
+            os.chmod(ancestor, mode)
+            with self.no_data_read():
+                self.assertCode('mount_ancestor_untrusted', self.fake.root().read, 'site/current/status.json')
+        os.chmod(ancestor, 0o755)
+        self.assertTrue(self.fake.root().read('runs/attempts/0001.json'))
+
+    def test_volume_path_modifiable_by_others_rejected(self):
+        targets = [self.volume, self.volume / 'site', self.volume / 'site/current',
+                   self.volume / 'site/current/status.json']
+        self.restore_modes(*targets)
+        for target in targets:
+            original = stat.S_IMODE(os.stat(target).st_mode)
+            os.chmod(target, original | 0o022)
+            with self.no_data_read():
+                self.assertCode('source_untrusted', self.fake.root().read, 'site/current/status.json')
+            os.chmod(target, original)
+
+    def test_extended_acl_on_path_rejected(self):
+        # ACL 偵測以注入模擬（不改任何 ACL）；真偵測另見 TrustPrimitives。
+        for target, code in [(self.base / 'Volumes', 'mount_ancestor_untrusted'),
+                             (self.volume / 'site', 'source_untrusted')]:
+            inode = os.stat(target).st_ino
+            with mock.patch.object(rb, 'has_acl', side_effect=lambda fd: os.fstat(fd).st_ino == inode), \
+                 self.no_data_read():
+                self.assertCode(code, self.fake.root().read, 'site/current/status.json')
+
+    def test_trust_lost_during_final_verification_rejected(self):
+        ancestor = self.base / 'Volumes'
+        self.restore_modes(ancestor)
+        real_linked = rb.linked
+
+        def loosen_then_link(*args, **kwargs):
+            os.chmod(ancestor, 0o777)  # 最終複核進行中，上層變成他人可改
+            return real_linked(*args, **kwargs)
+        with mock.patch.object(rb, 'linked', side_effect=loosen_then_link):
+            self.assertCode('mount_ancestor_untrusted', self.fake.root().read, 'site/current/status.json')
 
     def test_mount_ancestor_replaced_during_post_read_recheck_rejected(self):
         real_open = rb.open_component
@@ -393,6 +457,41 @@ class SourceBoundary(Codes, unittest.TestCase):
         self.assertLess(time.monotonic() - started, 0.5)  # 不超出同一個期限太多
         self.assertCode('source_poisoned', root.read, 'runs/attempts/0001.json')
         self.assertCode('source_poisoned', root.read_bounded, 'runs/attempts/0001.json', time.monotonic() + 1)
+
+
+class TrustPrimitives(Codes, unittest.TestCase):
+    def test_fresh_private_directory_has_no_acl(self):
+        base = os.path.realpath(tempfile.mkdtemp(prefix='ops53-acl-'))
+        self.addCleanup(shutil.rmtree, base, True)
+        descriptor = os.open(base, rb.DIRECTORY_FLAGS)
+        try:
+            self.assertFalse(rb.has_acl(descriptor))
+        finally:
+            os.close(descriptor)
+
+    @unittest.skipUnless(sys.platform == 'darwin' and ' 0: ' in subprocess.run(
+        ['/bin/ls', '-lde', os.path.expanduser('~')], capture_output=True, text=True).stdout,
+        'macOS home directory without an existing ACL')
+    def test_existing_acl_is_detected(self):
+        # 只讀偵測家目錄既有的 ACL，不新增或修改任何 ACL。
+        descriptor = os.open(os.path.expanduser('~'), rb.DIRECTORY_FLAGS)
+        try:
+            self.assertTrue(rb.has_acl(descriptor))
+        finally:
+            os.close(descriptor)
+
+    def test_sticky_exception_only_for_root_owned_non_final_directory(self):
+        def run(rows):
+            infos = [mock.Mock(st_uid=uid, st_mode=stat.S_IFDIR | mode) for uid, mode in rows]
+            with mock.patch.object(rb.os, 'fstat', side_effect=lambda fd: infos[fd]), \
+                 mock.patch.object(rb, 'has_acl', return_value=False):
+                rb.require_trusted_chain(list(range(len(infos))), {0, 501}, ['bad'] * len(infos))
+        run([(0, 0o755), (0, 0o1777), (501, 0o700)])  # 類似 Linux /tmp
+        for rows in [[(0, 0o755), (0, 0o1777)],            # sticky 不能是最後一層
+                     [(0, 0o755), (501, 0o1777), (501, 0o700)],  # sticky 但非 root 擁有
+                     [(0, 0o777), (501, 0o700)],           # 他人可寫、非 sticky
+                     [(0, 0o755), (0, 0o1777), (777, 0o700)]]:  # sticky 底下的下一層非信任
+            self.assertCode('bad', run, rows)
 
 
 class SocketBoundary(Codes, unittest.TestCase):
@@ -606,6 +705,15 @@ class SocketBoundary(Codes, unittest.TestCase):
         self.assertCode('socket_parent_untrusted', self.endpoint(directory=self.base / 'alias' / 'run').listen)
         self.assertEqual(list(real.iterdir()), [])
 
+    def test_acl_on_socket_ancestor_or_directory_rejected(self):
+        self.directory.mkdir(mode=0o750)
+        os.chmod(self.directory, 0o750)
+        for target, code in [(self.base, 'socket_parent_untrusted'), (self.directory, 'socket_dir_identity')]:
+            inode = os.stat(target).st_ino
+            with mock.patch.object(rb, 'has_acl', side_effect=lambda fd: os.fstat(fd).st_ino == inode):
+                self.assertCode(code, self.endpoint().listen)
+        self.assertEqual([p.name for p in self.directory.iterdir()], [])
+
     def test_wrong_socket_mode_rejected(self):
         endpoint = self.endpoint()
         endpoint.listen()
@@ -704,7 +812,7 @@ def sandbox_child(config):
     """在 sandbox-exec 內扮演 reader：讀核准檔、試圖越權，然後服務一個授權客戶端。"""
     volume = Path(config['volume'])
     if config.get('uuid'):
-        root = rb.SourceRoot(str(volume), config['uuid'], APPROVED)  # 真 fstatfs＋diskutil
+        root = rb.SourceRoot(str(volume), config['uuid'], APPROVED, trusted_uids=TRUSTED)  # 真 fstatfs＋diskutil
     else:
         root = FakeVolume(volume).root()
     results = {}
@@ -831,6 +939,7 @@ class SandboxRunner:
 @unittest.skipUnless(sys.platform == 'darwin' and os.path.exists(SANDBOX), 'macOS sandbox-exec only')
 class MacOSSandbox(SandboxRunner, unittest.TestCase):
     def setUp(self):
+        fixed_umask(self)  # 信任前提要求 group／other 不可寫；不受執行環境 umask 影響
         self.base = Path(os.path.realpath(tempfile.mkdtemp(prefix='ops53-sb-')))
         self.addCleanup(shutil.rmtree, self.base, True)
         self.volume = self.base / 'PUB'
@@ -857,6 +966,7 @@ class DiskImageVolume(SandboxRunner, unittest.TestCase):
     """暫存 APFS 映像：真卷身分、同名錯卷、開檔後強制卸載、sandbox 內真卷探測。"""
 
     def setUp(self):
+        fixed_umask(self)  # 信任前提要求 group／other 不可寫；不受執行環境 umask 影響
         self.base = Path(os.path.realpath(tempfile.mkdtemp(prefix='ops53-img-')))
         self.addCleanup(shutil.rmtree, self.base, True)
         self.mountroot = self.base / 'mnt'
@@ -898,12 +1008,12 @@ class DiskImageVolume(SandboxRunner, unittest.TestCase):
             os.close(descriptor)
         uuid = facts['VolumeUUID']
         self.assertTrue(uuid)
-        root = rb.SourceRoot(first, uuid, APPROVED)
+        root = rb.SourceRoot(first, uuid, APPROVED, trusted_uids=TRUSTED)
         before = fingerprint(first)
         self.assertEqual(root.read('runs/attempts/0001.json'), b'{"fixture": "attempt"}\n')
         self.assertEqual(fingerprint(first), before)
         with self.assertRaises(rb.BoundaryError) as caught:
-            rb.SourceRoot(first, OTHER_UUID, APPROVED).read('runs/attempts/0001.json')
+            rb.SourceRoot(first, OTHER_UUID, APPROVED, trusted_uids=TRUSTED).read('runs/attempts/0001.json')
         self.assertEqual(caught.exception.code, 'mount_identity_mismatch')
 
         # 真卷探測＋sandbox 合併：子行程用真 fstatfs／diskutil 讀並服務一次。

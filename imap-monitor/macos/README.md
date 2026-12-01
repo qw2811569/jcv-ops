@@ -13,9 +13,35 @@
 `scripts/check.py` 沒有納入這組測試（本階段範圍限 `imap-monitor/macos/`），CI 只做語法檢查。
 要手動跑：`python3 -B imap-monitor/macos/test_reader_boundary.py`。
 
+## 信任模型（來源讀取的保證只在這個前提下成立）
+
+**前提**：從 `/` 到核准檔的每一層（掛載點上層、掛載根、卷內各層目錄、核准檔本身），都只能
+由信任身分修改。`SourceRoot(trusted_uids=...)` 是信任集合，預設只有 root，正式值由安裝卡決定
+（例如加上 producer 的 uid）。每一層都要符合：
+
+- owner 屬於信任集合；
+- 沒有延伸 ACL（macOS `acl_get_fd_np`、Linux `system.posix_acl_*`；判斷不了就當作有）；
+- group／other 不可寫。唯一例外是 root 擁有的 sticky 目錄（如 Linux `/tmp`）：它不能是
+  最後一層，下一層也必須由信任身分擁有。
+
+**驗證時點**：都用手上已開啟的 fd 檢查。開檔後、讀資料前驗一次；讀完重走並核完父子鏈後，
+兩組 fd 再各驗一次。任何一層不符就拒絕：卷外回 `mount_ancestor_untrusted`，卷內與核准檔回
+`source_untrusted`。驗不過一律 fail closed，不讀或不採用資料。
+
+**保證**：前提成立時，非信任身分無法改名、替換、新增或刪除路徑上的任何一層，也無法改核准檔
+內容。所以在讀取期間，核准路徑指向的就是讀到的那個檔。
+
+**不保證**：
+- 信任身分本身的動作。root 可以做任何事；producer 在讀取期間的並行寫入只能偵測，不能阻止。
+- 下方第 5–7 條的逐層取樣（fd key、ctime、重走、父子鏈）只用來偵測信任身分的並行變動，
+  偵測到就拒絕、由呼叫端重試。它**不是原子保證**：信任身分在取樣之間的變動可能漏掉。
+- 卸載、重新掛載也屬於信任身分（root／DiskArbitration）的動作，由卷身分檢查偵測。非 root
+  使用者在 macOS 只能掛在自己擁有的目錄上，這是平台前提，本 PR 未實證。
+
 ## 不變條件
 
 **來源（`SourceRoot.read`）**
+0. 信任前提（見上節）在讀資料前與最後各驗一次；不符即拒絕。
 1. 掛載點從 `/` 逐層 `O_NOFOLLOW|O_DIRECTORY` 開啟；任何一層是 symlink 即拒絕。
 2. 掛載判斷用描述符：掛載根與上一層 `st_dev` 不同。
 3. 卷身分綁在已開啟的掛載點描述符上：`fstatfs(fd)` 取裝置與掛載點，再用裝置問
@@ -42,7 +68,8 @@
 
 **socket（`SocketEndpoint`、`connect`）**
 1. socket 父目錄的每一層祖先都從 `/` 逐層 `O_NOFOLLOW` 開啟。每層只能由 root 或本身分
-   擁有，且他人不可寫（root 擁有的 sticky 目錄除外）。
+   擁有，沒有延伸 ACL，且他人不可寫（root 擁有的 sticky 目錄除外）。socket 目錄本身也不得有
+   延伸 ACL。
 2. socket 目錄以描述符建立與檢查（`mkdirat`、`fchown`、`fchmod`、`fstat`）：owner、group、
    `0o750`；並確認路徑仍指向同一個目錄。
 3. 啟停以 `<name>.lock`（`flock`）序列化，持鎖者才可清舊端點、bind、關閉。清舊端點的條件是：
@@ -75,7 +102,8 @@ Unix socket。
 
 | 組 | 平台 | 證據 |
 |---|---|---|
-| `SourceBoundary` | macOS、Linux | 卷探測與掛載判斷用注入的 fake（**mock**），只驗邏輯：描述符綁定、換掛載點／換檔／換上層、ctime、hard link、symlink、期限與 poisoned |
+| `SourceBoundary` | macOS、Linux | 卷探測與掛載判斷用注入的 fake（**mock**），只驗邏輯：描述符綁定、換掛載點／換檔／換上層、ctime、hard link、symlink、期限與 poisoned。信任前提用真實所有權與 mode：owner 不在信任集合、上層或卷內可被他人寫、最終複核期間權限放寬，都拒絕且不讀資料。ACL 那幾案用注入的 `has_acl`（**mock**），沒有改任何 ACL |
+| `TrustPrimitives` | macOS、Linux | 新建暫存目錄真偵測為「無 ACL」。macOS 只讀偵測家目錄既有的 ACL（沒有就 skip）。sticky 例外規則用注入的 stat 驗 |
 | `SocketBoundary` | macOS、Linux | 真 Unix socket、同一 uid；未授權用「核准集合不含自己」模擬 |
 | `ProfileBoundary` | macOS、Linux | 規則產生器的範圍與重疊檢查 |
 | `MacOSSandbox` | macOS | 真 `sandbox-exec`，假卷：讀未核准檔／stat、寫來源、lock、IPv4／IPv6 TCP、UDP、socket 目錄外 Unix bind 全 `EPERM`；有非 sandbox 對照 |
@@ -85,6 +113,8 @@ Unix socket。
 
 | 未驗項 | 原因 | 後續驗證方式（HA 安裝卡） |
 |---|---|---|
+| 信任前提在正式路徑成立：`/Volumes` 與卷內目錄確實只由信任身分可改，非信任帳號實際改不動 | 不可 sudo、不可建帳號；fixture 都由本身分擁有，信任集合含本身分 | 安裝卡以正式 trusted_uids 對實卷跑一次讀取；以非信任帳號嘗試改名／建檔，確認得 `EACCES` |
+| macOS 非 root 只能掛在自己擁有的目錄上 | 平台前提，未實證 | 安裝卡以非信任帳號嘗試 `hdiutil attach -mountpoint` 到信任目錄，確認失敗 |
 | 跨身分權限：別的帳號受 `0750`／`0660` 擋住；reader 專用身分讀不到未核准資料 | 不可 sudo、不可建帳號或改 ACL；測試都在同一 uid | 建專用帳號後以 `sudo -u <未授權帳號>` 實測 connect 得 `EACCES`、讀未核准路徑失敗 |
 | 真未授權客戶端與伺服端冒名 | 無第二個 uid | 同上 |
 | socket 由 root 或 reader 專用帳號擁有 | 不可 chown 給他人 | 安裝後以 `stat` 核對，與 `wait_reader()` 條件對照 |

@@ -80,7 +80,7 @@ def open_component(name, flags, directory, missing, symlink):
 
 
 def walk_directories(path, missing, symlink, check=None, keep_all=False):
-    """從 `/` 逐層 O_NOFOLLOW 開目錄；回傳（上一層 fd, 最後一層 fd）。check(info) 套用到每一層。
+    """從 `/` 逐層 O_NOFOLLOW 開目錄；回傳（上一層 fd, 最後一層 fd）。check(fd) 套用到每一層。
     keep_all=True 時回傳從 `/` 起的全部 fd（呼叫端負責關閉），供讀後複核父子關係。"""
     path = canonical_absolute(path, symlink)
     parts = [part for part in path.split('/') if part]
@@ -88,11 +88,11 @@ def walk_directories(path, missing, symlink, check=None, keep_all=False):
     descriptors = [os.open('/', DIRECTORY_FLAGS)]
     try:
         if check:
-            check(os.fstat(descriptors[-1]))
+            check(descriptors[-1])
         for part in parts:
             descriptors.append(open_component(part, DIRECTORY_FLAGS, descriptors[-1], missing, symlink))
             if check:
-                check(os.fstat(descriptors[-1]))
+                check(descriptors[-1])
         if keep_all:
             return descriptors
         for descriptor in descriptors[:-2]:
@@ -206,15 +206,75 @@ def linked(descriptors, names, leaf=None):
         return False
 
 
+# ---- 信任前提：路徑只能由信任身分修改 ----------------------------------------
+
+ACL_TYPE_EXTENDED = 0x00000100
+
+
+def has_acl(descriptor):
+    """物件是否帶延伸 ACL（可能把修改權授給 mode 以外的身分）。無法判定時回 True（fail closed）。"""
+    if sys.platform == 'darwin':
+        libc = ctypes.CDLL(None, use_errno=True)
+        get = libc.acl_get_fd_np
+        get.argtypes = [ctypes.c_int, ctypes.c_int]
+        get.restype = ctypes.c_void_p
+        ctypes.set_errno(0)
+        acl = get(descriptor, ACL_TYPE_EXTENDED)
+        if acl:
+            libc.acl_free.argtypes = [ctypes.c_void_p]
+            libc.acl_free(acl)
+            return True
+        return ctypes.get_errno() != errno.ENOENT
+    if sys.platform.startswith('linux'):
+        absent = {getattr(errno, 'ENODATA', errno.ENOENT), errno.ENOTSUP, getattr(errno, 'EOPNOTSUPP', errno.ENOTSUP)}
+        for name in ('system.posix_acl_access', 'system.posix_acl_default'):
+            try:
+                os.getxattr(descriptor, name)
+                return True
+            except OSError as error:
+                if error.errno not in absent:
+                    return True
+        return False
+    return True
+
+
+def require_trusted_chain(descriptors, trusted, codes):
+    """信任前提：路徑上每一層只能由信任身分修改。
+
+    每一層：owner 屬於 trusted、沒有延伸 ACL、group／other 不可寫。唯一例外是 root 擁有
+    的 sticky 目錄（如 Linux /tmp）：他人可在其中建檔，但不能改名或刪除別人的項目，
+    而下一層本身也必須由信任身分擁有（迴圈下一輪會檢查），且它不能是最後一層。
+    codes[i] 是第 i 層不符時的拒絕碼。無法取樣即拒絕。
+    """
+    for index, descriptor in enumerate(descriptors):
+        code = codes[index]
+        try:
+            info = os.fstat(descriptor)
+        except OSError:
+            raise BoundaryError(code)
+        require(info.st_uid in trusted, code)
+        require(not has_acl(descriptor), code)
+        if info.st_mode & 0o022:
+            require(stat.S_ISDIR(info.st_mode) and info.st_mode & stat.S_ISVTX and info.st_uid == 0
+                    and index + 1 < len(descriptors), code)
+
+
 class SourceRoot:
     """綁定單一掛載點與 VolumeUUID 的唯讀來源；沒有替代來源參數。
+
+    信任前提（見 README「信任模型」）：從 `/` 到核准檔的每一層只能由 trusted_uids 修改。
+    驗不過就拒絕；保證只在這個前提下成立。逐層取樣只用來偵測信任身分自己的並行變動，
+    不是原子保證。
 
     hard link 條件：核准檔必須 st_nlink == 1。同卷的其他名稱可能指向同一 inode，
     這裡不信任；若原 reader 需要 hard link，要等原碼與契約再議。
     """
 
-    def __init__(self, mount_point, volume_uuid, approved, probe=volume_identity, mount_root=is_mount_root):
+    def __init__(self, mount_point, volume_uuid, approved, probe=volume_identity, mount_root=is_mount_root,
+                 trusted_uids=(0,)):
         self.mount_point = canonical_absolute(mount_point, 'mount_point_not_canonical')
+        self.trusted_uids = frozenset(trusted_uids)
+        require(self.trusted_uids, 'trusted_uids_missing')
         require(isinstance(volume_uuid, str) and volume_uuid, 'volume_uuid_missing')
         self.volume_uuid = volume_uuid
         self.approved = frozenset(approved)
@@ -259,6 +319,13 @@ class SourceRoot:
         require(info.st_size <= max_bytes, 'source_too_large')
         return handle, info, directories
 
+    def _require_trusted(self, chain, directories, handle):
+        """chain：`/`…掛載根；directories：掛載根…核准檔上層；handle：核准檔。"""
+        descriptors = chain[:-1] + directories + [handle]
+        ancestors = len(chain) - 1
+        codes = ['mount_ancestor_untrusted'] * ancestors + ['source_untrusted'] * (len(descriptors) - ancestors)
+        require_trusted_chain(descriptors, self.trusted_uids, codes)
+
     def identity(self, deadline=None):
         """供呼叫端單獨檢查卷；回傳綁在描述符上的身分。"""
         chain, ident = self._open_mount(deadline or time.monotonic() + DEFAULT_TIMEOUT)
@@ -279,6 +346,7 @@ class SourceRoot:
         names = mount_names + parts[:-1]
         try:
             handle, before, first_dirs = self._open_file(mount, parts, ident[2], opened, max_bytes)
+            self._require_trusted(first_chain, first_dirs, handle)
             route = directory_keys(first_dirs)
             data = bytearray()
             while True:
@@ -340,6 +408,9 @@ class SourceRoot:
             require(linked(first_chain[:-1] + first_dirs, names, (parts[-1], handle))
                     and linked(second_chain[:-1] + second_dirs, names, (parts[-1], again_file)),
                     'source_path_changed')
+            # 信任前提在最後再核一次（兩組 fd）：讀取期間任何一層變成非信任身分可改，就拒絕。
+            self._require_trusted(second_chain, second_dirs, again_file)
+            self._require_trusted(first_chain, first_dirs, handle)
             remaining(deadline, 'source_timeout')
             return bytes(data)
         finally:
@@ -421,9 +492,11 @@ def send_all(connection, data, deadline):
         view = view[sent:]
 
 
-def trusted_ancestor(info):
-    """祖先目錄只能由 root 或本身分擁有，且他人不可寫（root 擁有的 sticky 目錄除外）。"""
+def trusted_ancestor(descriptor):
+    """祖先目錄只能由 root 或本身分擁有，沒有延伸 ACL，且他人不可寫（root 擁有的 sticky 目錄除外）。"""
+    info = os.fstat(descriptor)
     require(stat.S_ISDIR(info.st_mode) and info.st_uid in {0, os.geteuid()}, 'socket_parent_untrusted')
+    require(not has_acl(descriptor), 'socket_parent_untrusted')
     require(not info.st_mode & 0o022 or (info.st_mode & stat.S_ISVTX and info.st_uid == 0),
             'socket_parent_untrusted')
 
@@ -458,7 +531,11 @@ class SocketEndpoint:
         parent_path, base = os.path.split(self.directory)
         if parent_path == '/':
             parent = os.open('/', DIRECTORY_FLAGS)
-            trusted_ancestor(os.fstat(parent))
+            try:
+                trusted_ancestor(parent)
+            except BaseException:
+                os.close(parent)
+                raise
         else:
             grand, parent = walk_directories(parent_path, 'socket_parent_untrusted', 'socket_parent_untrusted',
                                              check=trusted_ancestor)
@@ -489,6 +566,7 @@ class SocketEndpoint:
         info = os.fstat(self._dir_fd)
         require(stat.S_ISDIR(info.st_mode) and info.st_uid == self.owner and info.st_gid == self.group
                 and stat.S_IMODE(info.st_mode) == SOCKET_DIR_MODE, 'socket_dir_identity')
+        require(not has_acl(self._dir_fd), 'socket_dir_identity')
         try:
             named = os.stat(self.directory, follow_symlinks=False)
         except FileNotFoundError:
