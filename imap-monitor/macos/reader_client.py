@@ -80,4 +80,3 @@ def main(argv=None):
     except ReaderError as error:
         print(json.dumps({'error': error.code}))
     return 0
-

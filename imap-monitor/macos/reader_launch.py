@@ -375,17 +375,17 @@ def bind_endpoint(endpoint):
         raise rb.BoundaryError('socket_bind_failed')
     finally:
         os.umask(previous)
-    # bind 成功後立刻登記本次 inode（停止訊號只記錄請求，不會插在 bind 與登記之間）。持 lock 且 bind 前已確認
-    # 路徑不存在，所以此刻路徑上的 socket 就是本次建立的；登記失敗時以名稱移除它再拒絕。
+    # bind 成功後立刻登記本次 inode（停止訊號只記錄請求，不會插在 bind 與登記之間）。無法登記或確認身分時，
+    # 不以名稱刪除任何東西（lock 只約束遵守它的程序，路徑上的項目可能已不是本次建立的）：關閉 listener、
+    # 保留該名稱、記錄未完成，再拒絕。
     try:
         info = endpoint._entry()
-        rb.require(info is not None and stat.S_ISSOCK(info.st_mode), 'socket_path_changed')
+        rb.require(info is not None and stat.S_ISSOCK(info.st_mode), 'socket_registration_failed')
     except BaseException:
-        try:
-            os.unlink(endpoint.name, dir_fd=endpoint._dir_fd)
-        except OSError:
-            pass
-        raise
+        listener.close()
+        endpoint.listener = None
+        endpoint.unregistered = True
+        raise rb.BoundaryError('socket_registration_failed')
     endpoint._bound = (info.st_dev, info.st_ino)
     os.chown(endpoint.name, -1, endpoint.group, dir_fd=endpoint._dir_fd, follow_symlinks=False)
     endpoint.directory_identity()
@@ -516,10 +516,24 @@ def prepare(args, probe=rb.volume_identity, timeout=60.0, program_root=HERE):
 
 
 def release_descriptors(state):
-    """只清本次 inode（仍是本次 bind 的 inode 時）、釋放 lock／目錄描述符與掛載根描述符。可重複呼叫。"""
+    """只清本次 inode（仍是持鎖目錄 fd 底下、本次登記的 (dev, ino) 時）、釋放 lock／目錄描述符與掛載根描述符。
+    回傳端點的處置結果：'removed'、'absent'、'replaced-kept'（名稱已指向別的項目，保留不動）、
+    'unregistered-kept'（從未登記成功，保留不動）、'none'。移除失敗時拋出（描述符照樣釋放）。"""
+    outcome = 'none'
     try:
-        if state.get('endpoint') is not None:
-            state['endpoint'].close()
+        endpoint = state.get('endpoint')
+        if endpoint is not None:
+            if getattr(endpoint, 'unregistered', False):
+                outcome = 'unregistered-kept'
+            elif endpoint._bound is not None and endpoint._dir_fd is not None:
+                current = endpoint._entry()
+                if current is None:
+                    outcome = 'absent'
+                elif (current.st_dev, current.st_ino) == tuple(endpoint._bound):
+                    outcome = 'removed'
+                else:
+                    outcome = 'replaced-kept'
+            endpoint.close()  # 只在仍是本次 inode 時才 unlink；失敗時釋放描述符後拋出
     finally:
         if state.get('mountFd') is not None:
             try:
@@ -527,6 +541,7 @@ def release_descriptors(state):
             except OSError:
                 pass
             state['mountFd'] = None
+    return outcome
 
 
 CLEANUP_TIMEOUT = 5.0
@@ -598,27 +613,57 @@ class StatusPipe:
         return codes[-1] if codes else None
 
 
-def finish(state, child, budget=CLEANUP_TIMEOUT):
-    """READY 前後共用的收尾，所有步驟共用同一個絕對期限：終止並等待服務子行程、終止並等待 worker、
-    只清本次 inode 並釋放描述符。逾時的資源照實記錄由哪個行程持有（例如服務子行程卡在不可中斷的 I/O
-    時仍持有 listener、lock 與掛載根描述符），不假裝已清理。可重複呼叫。"""
+def _holdings(state, label):
+    """依描述符實際交接情況，回報某個行程仍持有的資源。"""
+    if label == 'service':
+        return 'listener,lock,socket-dir,mount-root,worker-pipes'
+    if label == 'worker':
+        return 'its own ends of the worker pipes'
+    held = ['lock', 'socket-dir']
+    if not state.get('handedOver'):
+        held += ['listener', 'mount-root', 'worker-pipes']
+    return ','.join(held)
+
+
+def finish(state, child, deadline=None):
+    """READY 前後共用的收尾。從呼叫當下（或呼叫端給的起點，例如狀態 pipe EOF、強制收尾開始）起算單一絕對期限：
+    1. 先向仍在跑的服務子行程與 worker 送出 SIGKILL（不等待）；
+    2. 以剩餘時間回收兩者；
+    3. 以剩餘時間只清本次 inode 並釋放描述符。
+    逾時與失敗分開記錄，並依描述符實際交接情況寫明哪個 pid 仍持有哪些資源、端點是否可能殘留；不假裝已清理。
+    可重複呼叫（第二次起直接回傳第一次的結果）。"""
     if state.get('finished'):
         return state.get('incomplete', [])
     state['finished'] = True
-    deadline = time.monotonic() + budget
+    deadline = time.monotonic() + CLEANUP_TIMEOUT if deadline is None else deadline
     incomplete = []
-    for label, process, holds in (('service', child, 'listener,lock,mount-root'),
-                                  ('worker', state.get('worker'), 'worker-pipes')):
-        if process is None:
-            continue
+    processes = [(label, process) for label, process in (('service', child), ('worker', state.get('worker')))
+                 if process is not None]
+    for label, process in processes:
         if process.poll() is None:
             process.kill()
+            state.setdefault('killed', set()).add(label)
+    for label, process in processes:
         try:
             process.wait(timeout=max(0.0, deadline - time.monotonic()))
         except subprocess.TimeoutExpired:
-            incomplete.append(f'{label} pid={process.pid} still holds {holds}')
-    if not bounded_call(lambda: release_descriptors(state), deadline - time.monotonic()):
-        incomplete.append(f'supervisor pid={os.getpid()} socket cleanup timed out; supervisor holds lock,socket-dir until exit')
+            incomplete.append(f'timeout: {label} pid={process.pid} not reaped; still holds {_holdings(state, label)}')
+    endpoint = state.get('endpoint')
+    bound = getattr(endpoint, '_bound', None) if endpoint is not None else None
+    result = {}
+
+    def cleanup():
+        try:
+            result['outcome'] = release_descriptors(state)
+        except BaseException as error:  # noqa: BLE001
+            result['error'] = type(error).__name__
+    supervisor = f'supervisor pid={os.getpid()} holds {_holdings(state, "supervisor")} until exit'
+    if not bounded_call(cleanup, deadline - time.monotonic()):
+        incomplete.append(f'timeout: socket cleanup did not finish; {supervisor}; endpoint inode {bound} may remain')
+    elif 'error' in result:
+        incomplete.append(f'failed: socket cleanup raised {result["error"]}; endpoint inode {bound} may remain')
+    elif result.get('outcome') in {'replaced-kept', 'unregistered-kept'}:
+        incomplete.append(f'kept: endpoint name left in place ({result["outcome"]}); not proven to be inode {bound}')
     state['incomplete'] = incomplete
     if incomplete:
         log('MONITOR_READER_CLEANUP_INCOMPLETE ' + '; '.join(incomplete))
@@ -656,6 +701,7 @@ def supervise(state, spawn=subprocess.Popen, ready_timeout=30.0, stop_grace=STOP
         worker.stdout.close()
         os.close(state['mountFd'])
         state['mountFd'] = None
+        state['handedOver'] = True
         status = StatusPipe(status_r)
         ready_deadline = time.monotonic() + ready_timeout
         while 'READY' not in status.lines():
@@ -671,21 +717,27 @@ def supervise(state, spawn=subprocess.Popen, ready_timeout=30.0, stop_grace=STOP
                 child.send_signal(signal.SIGTERM)
                 stop_deadline = time.monotonic() + stop_grace
             if stop_deadline is not None and time.monotonic() >= stop_deadline:
-                break  # 交給收尾強制結束
-            if not status.poll(0.2):  # 狀態 pipe EOF：服務已（或即將）結束，在收尾期限內等待
-                try:
-                    child.wait(timeout=CLEANUP_TIMEOUT)
-                except subprocess.TimeoutExpired:
-                    pass
-                break
+                break  # 寬限到期：收尾從這裡開始計單一期限，強制結束
+            if not status.poll(0.2):
+                break  # 狀態 pipe EOF：服務行程已結束或正在結束；收尾從這裡開始計單一期限
         status.poll(0)
-        return child.returncode if child.poll() is not None else 1
+        cleanup_deadline = time.monotonic() + CLEANUP_TIMEOUT
+        if stop_deadline is None or time.monotonic() < stop_deadline:
+            # EOF 代表服務正在結束：在同一期限內最多給它 0.5 秒自行結束（保留它的結束碼），之後收尾送 SIGKILL。
+            try:
+                child.wait(timeout=min(0.5, max(0.0, cleanup_deadline - time.monotonic())))
+            except subprocess.TimeoutExpired:
+                pass
+        finish(state, child, cleanup_deadline)
+        if 'service' in state.get('killed', set()) or child.poll() is None:
+            return 1
+        return child.returncode
     finally:
         CONTROL['ready'] = False
         for descriptor in (status_r, status_w):
             if descriptor is not None:
                 os.close(descriptor)
-        finish(state, child)
+        finish(state, child)  # 例外路徑（或已收尾時直接返回）
         code = status.stop_code() if status is not None else None
         if code and code != 'terminated':
             log(f'MONITOR_READER_STOPPED {code}')

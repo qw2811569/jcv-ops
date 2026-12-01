@@ -424,9 +424,11 @@ class EntryDependencies(Codes, unittest.TestCase):
         return result.returncode, (result.stdout or result.stderr).decode().strip().splitlines()[-1]
 
     def test_dependencies_inside_the_tree_or_on_the_sealed_system_volume_are_accepted(self):
-        for case in [(['/usr/lib/libSystem.B.dylib', '/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation'],),
+        for case in [(['/usr/lib/libSystem.B.dylib', '/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation'],),
                      (['@executable_path/../lib/libok.dylib'],), (['@loader_path/../lib/libok.dylib'],),
-                     (['@rpath/libok.dylib'], ['@executable_path/../lib']), (['@executable_path/../lib/libok.dylib'], (), True)]:
+                     (['@rpath/libok.dylib'], ['@executable_path/../lib']),
+                     (['@rpath/libok.dylib'], ['@executable_path/../bin', '@executable_path/../lib']),  # 第一個不存在就用下一個
+                     (['@executable_path/../lib/libok.dylib'], (), True)]:
             code, output = self.check(*case)
             self.assertEqual(code, 0, (case, output))
 
@@ -438,7 +440,28 @@ class EntryDependencies(Codes, unittest.TestCase):
             code, output = self.check(*case)
             self.assertEqual(code, 2, case)
             self.assertIn(output, {'READER_LAUNCH_REFUSED runtime_dependency_outside',
-                                   'READER_LAUNCH_REFUSED runtime_symlink_outside'}, case)
+                                   'READER_LAUNCH_REFUSED runtime_symlink_outside',
+                                   'READER_LAUNCH_REFUSED runtime_rpath_outside'}, case)
+
+    def test_every_rpath_must_stay_in_the_tree_even_if_unused(self):
+        # dyld 可能沿任何一個 LC_RPATH 找候選：樹外的 rpath 即使這次用不到也拒絕。
+        for rpaths in [['@executable_path/../lib', '/usr/local/lib'], ['@loader_path/../../outside'], ['@executable_path/../missing']]:
+            code, output = self.check(['@rpath/libok.dylib'], rpaths)
+            self.assertEqual((code, output), (2, 'READER_LAUNCH_REFUSED runtime_rpath_outside'), rpaths)
+
+    def test_every_existing_rpath_candidate_is_checked_not_only_the_first(self):
+        # 兩個 rpath 都有同名檔：第二個是指到樹外的 symlink。dyld 依搜尋鏈可能選到任一個，所以要拒絕。
+        (self.prefix / 'alt').mkdir()
+        os.symlink(str(self.base / 'evil.dylib'), self.prefix / 'alt/libok.dylib')
+        (self.base / 'evil.dylib').write_bytes(b'x')
+        code, output = self.check(['@rpath/libok.dylib'], ['@executable_path/../lib', '@executable_path/../alt'])
+        self.assertEqual(code, 2)
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'macOS dyld shared cache')
+    def test_system_dependencies_must_be_found_by_dyld(self):
+        # 系統封存卷路徑若在磁碟與 shared cache 都找不到，dyld 會改找 fallback 目錄：拒絕。
+        code, output = self.check(['/usr/lib/libops53-does-not-exist.dylib'])
+        self.assertEqual((code, output), (2, 'READER_LAUNCH_REFUSED runtime_dependency_unverifiable'))
 
     def test_truncated_or_unknown_mach_o_is_refused(self):
         self.python.write_bytes(macho(['/usr/lib/libSystem.B.dylib'])[:40])
@@ -462,6 +485,55 @@ class EntryDependencies(Codes, unittest.TestCase):
         os.symlink('../lib/libok.dylib', self.prefix / 'bin/inside')
         self.assertEqual(self.check(['/usr/lib/libSystem.B.dylib'])[0], 0)
         self.assertEqual(self.check(['/usr/lib/libSystem.B.dylib'])[1], boot.runtime_digest(str(self.prefix), TRUSTED))
+
+
+@unittest.skipUnless(sys.platform == 'darwin' and os.path.exists(PERL) and os.path.isfile(CLT_PYTHON),
+                     '需要 macOS 與 Command Line Tools Python 3.9（唯一核准的 runtime 配置）')
+class ApprovedRuntime(Codes, unittest.TestCase):
+    """service／client 只接受唯一核准的 runtime 配置；啟動搜尋路徑在 exec 前由配置決定。"""
+
+    def setUp(self):
+        fixed_umask(self)
+        self.base = Path(os.path.realpath(tempfile.mkdtemp(prefix='ops53-rt-')))
+        self.addCleanup(shutil.rmtree, self.base, True)
+        source = os.path.realpath(os.path.join(os.path.realpath(CLT_PYTHON), '../../../../..'))
+        self.prefix = self.base / 'Versions' / '3.9'
+        shutil.copytree(source, self.prefix, symlinks=True)
+        self.python = self.prefix / 'Resources/Python.app/Contents/MacOS/Python'
+        # 入口檔本身也要在只有信任身分能改的位置（worktree 所在卷忽略所有權）。
+        self.program = self.base / 'prog'
+        self.program.mkdir()
+        for name in ['reader_entry.pl', 'reader_bootstrap.py']:
+            shutil.copy2(HERE / name, self.program / name)
+
+    def refusal(self):
+        digest = boot.runtime_digest(str(self.prefix), TRUSTED)
+        result = subprocess.run([PERL, str(self.program / 'reader_entry.pl'), 'service', '--trusted-uid', '0', '--trusted-uid',
+                                 str(ME), '--python', str(self.python), '--python-prefix', str(self.prefix),
+                                 '--python-sha256', sha_file(self.python), '--python-prefix-digest', digest,
+                                 '--bootstrap-sha256', '0' * 64], capture_output=True, timeout=120)
+        lines = result.stderr.decode().strip().splitlines()
+        return result.returncode, lines[-1] if lines else ''
+
+    def test_pristine_copy_passes_the_runtime_checks(self):
+        # 核准配置通過；之後才因 bootstrap 釘選不符而停在 exec 之前。
+        self.assertEqual(self.refusal(), (2, 'READER_LAUNCH_REFUSED program_digest_mismatch'))
+
+    def test_search_path_changes_are_refused_before_exec(self):
+        for change, undo in [
+                (lambda: (self.python.parent / 'pyvenv.cfg').write_text('home = /usr/local\n'),
+                 lambda: (self.python.parent / 'pyvenv.cfg').unlink()),
+                (lambda: (self.prefix / 'lib/python39.zip').write_bytes(b'PK'), lambda: (self.prefix / 'lib/python39.zip').unlink()),
+                (lambda: (self.prefix / 'lib/python3.10').mkdir(), lambda: (self.prefix / 'lib/python3.10').rmdir())]:
+            change()
+            self.assertEqual(self.refusal(), (2, 'READER_LAUNCH_REFUSED runtime_not_approved'))
+            undo()
+
+    def test_other_runtime_layouts_are_refused(self):
+        renamed = self.base / 'Versions' / '3.9-custom'
+        os.rename(self.prefix, renamed)
+        self.prefix, self.python = renamed, renamed / 'Resources/Python.app/Contents/MacOS/Python'
+        self.assertEqual(self.refusal(), (2, 'READER_LAUNCH_REFUSED runtime_not_approved'))
 
 
 class SupervisorCleanup(Codes, unittest.TestCase):
@@ -497,19 +569,69 @@ class SupervisorCleanup(Codes, unittest.TestCase):
         self.addCleanup(setattr, rl, 'log', original)
         state = {'worker': self.worker, 'endpoint': self.endpoint, 'mountFd': None}
         started = time.monotonic()
-        incomplete = rl.finish(state, Stuck(), budget=1.0)
+        incomplete = rl.finish(state, Stuck(), deadline=time.monotonic() + 1.0)
         self.assertLess(time.monotonic() - started, 1.6)
-        self.assertTrue(any('service pid=424242 still holds listener,lock,mount-root' in item for item in incomplete), incomplete)
+        self.assertTrue(any(item.startswith('timeout: service pid=424242 not reaped; still holds listener,lock,socket-dir,mount-root')
+                            for item in incomplete), incomplete)
         self.assertTrue(logged and logged[0].startswith('MONITOR_READER_CLEANUP_INCOMPLETE'))
         self.assertEqual(rl.finish(state, Stuck()), incomplete)  # 重複呼叫不重做
 
     def test_normal_finish_reaps_and_removes_only_this_inode(self):
         state = {'worker': self.worker, 'endpoint': self.endpoint, 'mountFd': None}
         child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
-        self.assertEqual(rl.finish(state, child, budget=5.0), [])
+        self.assertEqual(rl.finish(state, child, deadline=time.monotonic() + 5.0), [])
         self.assertIsNotNone(child.poll())
         self.assertIsNotNone(self.worker.poll())
         self.assertFalse((self.base / 'r/reader.sock').exists())
+
+    def test_cleanup_failure_is_reported_separately_from_timeout(self):
+        if ME == 0:
+            self.skipTest('root 不受目錄權限限制')
+        logged = []
+        original = rl.log
+        rl.log = logged.append
+        self.addCleanup(setattr, rl, 'log', original)
+        os.chmod(self.base / 'r', 0o550)  # 無法 unlink：清理「失敗」（不是逾時）
+        self.addCleanup(os.chmod, self.base / 'r', 0o750)
+        state = {'worker': self.worker, 'endpoint': self.endpoint, 'mountFd': None}
+        incomplete = rl.finish(state, None, deadline=time.monotonic() + 5.0)
+        self.assertEqual(len(incomplete), 1, incomplete)
+        self.assertTrue(incomplete[0].startswith('failed: socket cleanup raised PermissionError; endpoint inode ('), incomplete)
+        self.assertTrue((self.base / 'r/reader.sock').exists())
+
+    def test_replaced_endpoint_is_kept_and_reported(self):
+        os.unlink(self.base / 'r/reader.sock')
+        other = socket.socket(socket.AF_UNIX)
+        other.bind(str(self.base / 'r/reader.sock'))  # 別的程序換上的端點（不同 inode）
+        self.addCleanup(other.close)
+        logged = []
+        original = rl.log
+        rl.log = logged.append
+        self.addCleanup(setattr, rl, 'log', original)
+        bound = self.endpoint._bound
+        state = {'worker': self.worker, 'endpoint': self.endpoint, 'mountFd': None}
+        incomplete = rl.finish(state, None, deadline=time.monotonic() + 5.0)
+        self.assertEqual(incomplete, [f'kept: endpoint name left in place (replaced-kept); not proven to be inode {bound}'])
+        self.assertTrue((self.base / 'r/reader.sock').exists())
+
+    def test_unregistered_endpoint_is_never_unlinked_by_name(self):
+        endpoint = rb.SocketEndpoint(str(self.base / 'r2'), os.getegid(), [ME])
+        endpoint.open_directory()
+        endpoint.acquire()
+        endpoint._entry = lambda: None  # 模擬 bind 之後無法確認端點身分
+        with self.assertRaises(rb.BoundaryError) as caught:
+            rl.bind_endpoint(endpoint)
+        self.assertEqual(caught.exception.code, 'socket_registration_failed')
+        self.assertIsNone(endpoint.listener)
+        self.assertTrue((self.base / 'r2/reader.sock').exists())  # 保留名稱，不以名稱刪除
+        logged = []
+        original = rl.log
+        rl.log = logged.append
+        self.addCleanup(setattr, rl, 'log', original)
+        state = {'worker': None, 'endpoint': endpoint, 'mountFd': None}
+        incomplete = rl.finish(state, None, deadline=time.monotonic() + 5.0)
+        self.assertEqual(incomplete, ['kept: endpoint name left in place (unregistered-kept); not proven to be inode None'])
+        self.assertTrue((self.base / 'r2/reader.sock').exists())
 
     def test_bind_registers_the_inode_before_any_stop_request_is_honoured(self):
         # 停止請求在 bind 前就已記錄：bind 與 inode 登記照常完成，之後的安全點才中斷，收尾能清掉本次 inode。
