@@ -318,7 +318,8 @@ class PeerIdentity(Harness, unittest.TestCase):
             self.assertEqual(caught.exception.code, 'MONITOR_READER_INVALID')
 
     def _node_client(self, python, overrides):
-        pins = {name: hashlib.sha256((HERE / name).read_bytes()).hexdigest()
+        program = self.program
+        pins = {name: hashlib.sha256((program / name).read_bytes()).hexdigest()
                 for name in ['reader_client.py', 'reader_protocol.py', 'reader_boundary.py']}
         options = {'socketFile': str(self.socket), 'serverUid': ME, 'python': python,
                    'pythonSha256': hashlib.sha256(Path(python).read_bytes()).hexdigest(), 'helperSha256': pins,
@@ -328,25 +329,32 @@ class PeerIdentity(Harness, unittest.TestCase):
                   "const client = createVerifiedReaderClient(%s);"
                   "try { console.log(JSON.stringify({ data: (await client('status')).toString('base64') })); }"
                   "catch (e) { console.log(JSON.stringify({ error: e.message })); }") % (
-            json.dumps((HERE / 'reader_client.mjs').as_uri()), json.dumps(options))
+            json.dumps((program / 'reader_client.mjs').as_uri()), json.dumps(options))
         return json.loads(subprocess.run([NODE, '--input-type=module', '-e', script], check=True, capture_output=True,
                                          timeout=60).stdout)
 
     def test_node_requester_pins_its_helper_and_checks_reader_uid(self):
-        python = CLT_PYTHON if os.path.isfile(CLT_PYTHON) else os.path.realpath(sys.executable)
-        python = os.path.realpath(python)
+        # helper 要放在只有信任身分可改的位置：把程式樹複製到 umask 022 的暫存目錄（worktree 或
+        # VM 同步目錄可能群組可寫，會被正確拒絕）。
+        python = os.path.realpath(CLT_PYTHON if os.path.isfile(CLT_PYTHON) else sys.executable)
         self.make()
+        self.program = self.base / 'prog'
+        shutil.copytree(HERE, self.program, symlinks=True, ignore=shutil.ignore_patterns('__pycache__', '.tmp'))
+        sys.stderr.write(f'\n[node requester] python={python}\n')
         ok = self._node_client(python, {})
         if ok.get('error') == 'MONITOR_READER_UNAVAILABLE' and not os.path.isfile(CLT_PYTHON):
-            self.skipTest('本機 Python 不在只有信任身分可改的位置（helper 信任檢查正確拒絕）')
+            self.skipTest(f'本機 Python（{python}）所在路徑不只由信任身分可改（helper 信任檢查正確拒絕）')
         self.assertEqual(base64.b64decode(ok['data']), self.expected['status'])
         seen = len(self.results)
         self.assertEqual(self._node_client(python, {'serverUid': ME + 4242}), {'error': 'MONITOR_READER_UNAVAILABLE'})
         bad_pin = {'helperSha256': {'reader_client.py': '0' * 64, 'reader_protocol.py': '0' * 64, 'reader_boundary.py': '0' * 64}}
         self.assertEqual(self._node_client(python, bad_pin), {'error': 'MONITOR_READER_UNAVAILABLE'})
         self.assertEqual(self._node_client(python, {'pythonSha256': '0' * 64}), {'error': 'MONITOR_READER_UNAVAILABLE'})
+        os.chmod(self.program, 0o775)  # helper 所在目錄群組可寫：不信任
+        self.assertEqual(self._node_client(python, {}), {'error': 'MONITOR_READER_UNAVAILABLE'})
+        os.chmod(self.program, 0o755)
         time.sleep(0.2)
-        # 釘選不符的兩次連線都沒有發生；uid 不符的一次伺服端收不到任何 byte。
+        # 釘選或路徑不符的三次連線都沒有發生；uid 不符的一次伺服端收不到任何 byte。
         self.assertEqual(self.results[seen:], ['short_read'])
 
 
