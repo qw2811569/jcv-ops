@@ -4,30 +4,40 @@
 本檔不是 reader，也不定義 reader 的 wire protocol。它只把兩件平台邊界寫成
 可測的程式：
 
-1. 來源固定在核准掛載點、卷身分（VolumeUUID）與核准相對路徑；缺卷、錯卷、
-   同名普通目錄、讀取中換卷、symlink 或路徑越界一律拒絕，且不退回其他來源。
-2. Unix socket 端點：私有父目錄、端點型別、owner／group／mode、核准客戶端
-   （kernel 回報的 peer uid）與有限逾時。只用 AF_UNIX，不開 TCP。
+1. 來源固定在核准掛載點、卷身分（VolumeUUID）與核准相對路徑。掛載點從 `/`
+   逐層以 `O_NOFOLLOW` 開啟，卷身分綁在「已開啟的掛載點描述符」上
+   （`fstatfs` 取裝置 → `diskutil` 取 UUID → 再 `fstatfs` 確認未變）。讀完後在
+   描述符仍開啟時複核卷，並從 `/` 重走一次路徑，確認核准路徑仍指向同一檔。
+   缺卷、錯卷、同名普通目錄、讀取中換卷或換檔、symlink、hard link、越界一律
+   拒絕，且不退回其他來源。
+2. Unix socket 端點：可信祖先目錄、私有父目錄（以描述符操作）、端點型別與
+   owner／group／mode、核准客戶端與伺服端的 kernel 憑證、以 lock 序列化的
+   啟停（只回收自己建立的端點）、共用絕對期限。只用 AF_UNIX，不開 TCP。
 
-`sandbox_profile()` 產生 macOS sandbox-exec 規則，讓測試以 OS 層拒絕寫入來源、
-讀取 producer lock 和非 Unix socket 網路。正式安裝、launchd、帳號與 ACL 不在此。
+`sandbox_profile()` 產生 macOS sandbox-exec 規則：全面禁寫（只留 socket 目錄）、
+來源只開放核准檔與其上層目錄、producer lock 連讀都禁、網路只留 socket 目錄
+的 Unix socket。正式安裝、launchd、帳號與 ACL 不在此。
 """
+import ctypes
 import errno
+import fcntl
 import os
 import plistlib
 import posixpath
-import select
 import socket
 import stat
 import struct
 import subprocess
 import sys
+import threading
 import time
 
 DISKUTIL = '/usr/sbin/diskutil'
 SOCKET_DIR_MODE = 0o750
 SOCKET_MODE = 0o660
 MAX_RELATIVE_PARTS = 16
+DEFAULT_TIMEOUT = 30.0
+DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0)
 
 
 class BoundaryError(RuntimeError):
@@ -43,19 +53,114 @@ def require(condition, code):
         raise BoundaryError(code)
 
 
-# ---- 來源：掛載點、卷身分、相對路徑 ------------------------------------------
+def remaining(deadline, code):
+    """距絕對期限（time.monotonic）的秒數；已過期即拒絕。"""
+    left = deadline - time.monotonic()
+    require(left > 0, code)
+    return left
 
-def diskutil_probe(path):
-    """回傳 diskutil 對掛載點的身分；失敗即缺卷。"""
+
+def canonical_absolute(path, code):
+    path = str(path)
+    require(path.startswith('/') and '\x00' not in path and os.path.normpath(path) == path
+            and not path.startswith('//'), code)
+    return path
+
+
+def open_component(name, flags, directory, missing, symlink):
     try:
-        result = subprocess.run([DISKUTIL, 'info', '-plist', str(path)],
-                                capture_output=True, timeout=30)
-    except (OSError, subprocess.TimeoutExpired):
+        return os.open(name, flags | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0), dir_fd=directory)
+    except OSError as error:
+        # 該層是 symlink 時 macOS 回 ELOOP（最後一層）或 ENOTDIR（配 O_DIRECTORY）。
+        if error.errno in {errno.ELOOP, errno.EMLINK, errno.ENOTDIR}:
+            raise BoundaryError(symlink)
+        if error.errno == errno.ENOENT:
+            raise BoundaryError(missing)
+        raise BoundaryError(missing if flags & os.O_DIRECTORY else 'source_unreadable')
+
+
+def walk_directories(path, missing, symlink, check=None):
+    """從 `/` 逐層 O_NOFOLLOW 開目錄；回傳（上一層 fd, 最後一層 fd）。check(info) 套用到每一層。"""
+    path = canonical_absolute(path, symlink)
+    parts = [part for part in path.split('/') if part]
+    require(parts, symlink)
+    descriptors = [os.open('/', DIRECTORY_FLAGS)]
+    try:
+        if check:
+            check(os.fstat(descriptors[-1]))
+        for part in parts:
+            descriptors.append(open_component(part, DIRECTORY_FLAGS, descriptors[-1], missing, symlink))
+            if check:
+                check(os.fstat(descriptors[-1]))
+        for descriptor in descriptors[:-2]:
+            os.close(descriptor)
+        return descriptors[-2], descriptors[-1]
+    except BaseException:
+        for descriptor in descriptors:
+            os.close(descriptor)
+        raise
+
+
+# ---- 卷身分：綁在已開啟的描述符 -------------------------------------------------
+
+class _Statfs(ctypes.Structure):
+    # macOS <sys/mount.h> 64-bit inode 版 struct statfs（2168 bytes）。
+    _fields_ = [('f_bsize', ctypes.c_uint32), ('f_iosize', ctypes.c_int32),
+                ('f_blocks', ctypes.c_uint64), ('f_bfree', ctypes.c_uint64), ('f_bavail', ctypes.c_uint64),
+                ('f_files', ctypes.c_uint64), ('f_ffree', ctypes.c_uint64), ('f_fsid', ctypes.c_int32 * 2),
+                ('f_owner', ctypes.c_uint32), ('f_type', ctypes.c_uint32), ('f_flags', ctypes.c_uint32),
+                ('f_fssubtype', ctypes.c_uint32), ('f_fstypename', ctypes.c_char * 16),
+                ('f_mntonname', ctypes.c_char * 1024), ('f_mntfromname', ctypes.c_char * 1024),
+                ('f_flags_ext', ctypes.c_uint32), ('f_reserved', ctypes.c_uint32 * 7)]
+
+
+def fstatfs(descriptor):
+    """描述符所在掛載實例的掛載點、裝置與 fsid（macOS）。"""
+    require(sys.platform == 'darwin', 'volume_probe_unsupported')
+    require(ctypes.sizeof(_Statfs) == 2168, 'volume_probe_unsupported')
+    libc = ctypes.CDLL(None, use_errno=True)
+    try:
+        function = libc['fstatfs$INODE64']
+    except AttributeError:
+        function = libc.fstatfs
+    function.argtypes = [ctypes.c_int, ctypes.POINTER(_Statfs)]
+    function.restype = ctypes.c_int
+    result = _Statfs()
+    if function(descriptor, ctypes.byref(result)) != 0:
+        raise BoundaryError('volume_changed')
+    return {'mountPoint': os.fsdecode(result.f_mntonname), 'device': os.fsdecode(result.f_mntfromname),
+            'fsid': tuple(result.f_fsid), 'type': os.fsdecode(result.f_fstypename)}
+
+
+def diskutil_info(device, deadline):
+    try:
+        result = subprocess.run([DISKUTIL, 'info', '-plist', device], capture_output=True,
+                                timeout=min(30.0, remaining(deadline, 'source_timeout')))
+    except subprocess.TimeoutExpired:
+        raise BoundaryError('source_timeout')
+    except OSError:
         raise BoundaryError('mount_missing')
     require(result.returncode == 0, 'mount_missing')
-    info = plistlib.loads(result.stdout)
-    return {'MountPoint': info.get('MountPoint'), 'VolumeUUID': info.get('VolumeUUID')}
+    return plistlib.loads(result.stdout)
 
+
+def volume_identity(mount_fd, mount_point, deadline):
+    """UUID 取自描述符所在的掛載實例：fstatfs → diskutil（依裝置）→ 再 fstatfs 不變。"""
+    first = fstatfs(mount_fd)
+    require(first['mountPoint'] == mount_point, 'mount_missing')
+    info = diskutil_info(first['device'], deadline)
+    require(info.get('DeviceNode') == first['device'] and info.get('MountPoint') == mount_point, 'mount_missing')
+    require(fstatfs(mount_fd) == first, 'volume_changed')
+    return {'MountPoint': mount_point, 'VolumeUUID': info.get('VolumeUUID'), 'fsid': first['fsid'],
+            'device': first['device']}
+
+
+def is_mount_root(mount_fd, parent_fd):
+    """描述符層級的掛載判斷：掛載根與上一層不在同一裝置。"""
+    return os.fstat(mount_fd).st_dev != os.fstat(parent_fd).st_dev
+
+
+# ---- 來源 ---------------------------------------------------------------------
 
 def validate_relative(relative):
     """核准相對路徑只能是正規化的 POSIX 子路徑。"""
@@ -67,58 +172,78 @@ def validate_relative(relative):
     return parts
 
 
-class SourceRoot:
-    """綁定單一掛載點與 VolumeUUID 的唯讀來源；沒有替代來源參數。"""
+def file_key(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_nlink)
 
-    def __init__(self, mount_point, volume_uuid, approved, probe=diskutil_probe, ismount=os.path.ismount):
-        mount_point = str(mount_point)
-        require(mount_point.startswith('/') and os.path.normpath(mount_point) == mount_point,
-                'mount_point_not_canonical')
+
+class SourceRoot:
+    """綁定單一掛載點與 VolumeUUID 的唯讀來源；沒有替代來源參數。
+
+    hard link 條件：核准檔必須 st_nlink == 1。同卷的其他名稱可能指向同一 inode，
+    這裡不信任；若原 reader 需要 hard link，要等原碼與契約再議。
+    """
+
+    def __init__(self, mount_point, volume_uuid, approved, probe=volume_identity, mount_root=is_mount_root):
+        self.mount_point = canonical_absolute(mount_point, 'mount_point_not_canonical')
         require(isinstance(volume_uuid, str) and volume_uuid, 'volume_uuid_missing')
-        self.mount_point = mount_point
         self.volume_uuid = volume_uuid
         self.approved = frozenset(approved)
         for relative in self.approved:
             validate_relative(relative)
         self._probe = probe
-        self._ismount = ismount
+        self._mount_root = mount_root
+        self._poisoned = False
 
-    def identity(self):
-        """確認掛載點存在、是真掛載、不經 symlink，且卷身分相符；回傳 st_dev。"""
+    def _open_mount(self, deadline):
+        parent, mount = walk_directories(self.mount_point, 'mount_missing', 'mount_point_symlink')
         try:
-            info = os.lstat(self.mount_point)
-        except FileNotFoundError:
-            raise BoundaryError('mount_missing')
-        require(not stat.S_ISLNK(info.st_mode), 'mount_point_symlink')
-        require(stat.S_ISDIR(info.st_mode), 'mount_missing')
-        # realpath 不同表示路徑某一層是 symlink（例如 /Volumes/X -> 別處）。
-        require(os.path.realpath(self.mount_point) == self.mount_point, 'mount_point_symlink')
-        # 卸載後留在原處的同名普通目錄不是掛載點。
-        require(self._ismount(self.mount_point), 'mount_missing')
-        facts = self._probe(self.mount_point)
-        require(facts.get('MountPoint') == self.mount_point, 'mount_missing')
-        require(facts.get('VolumeUUID') == self.volume_uuid, 'mount_identity_mismatch')
-        return info.st_dev
+            # 卸載後留在原處的同名普通目錄不是掛載根。
+            require(self._mount_root(mount, parent), 'mount_missing')
+            facts = self._probe(mount, self.mount_point, deadline)
+            require(facts.get('MountPoint') == self.mount_point, 'mount_missing')
+            require(facts.get('VolumeUUID') == self.volume_uuid, 'mount_identity_mismatch')
+            info = os.fstat(mount)
+            return mount, (facts['VolumeUUID'], facts.get('fsid'), info.st_dev, info.st_ino)
+        except BaseException:
+            os.close(mount)
+            raise
+        finally:
+            os.close(parent)
 
-    def read(self, relative, max_bytes=16 * 1024 * 1024, chunk=65536, between_chunks=None):
-        """只讀核准檔；逐層 O_NOFOLLOW 開啟，讀前讀後核對卷身分與檔案身分。"""
+    def _open_file(self, mount, parts, device, opened, max_bytes):
+        current = mount
+        for part in parts[:-1]:
+            current = open_component(part, DIRECTORY_FLAGS, current, 'source_missing', 'path_symlink')
+            opened.append(current)
+            require(os.fstat(current).st_dev == device, 'path_outside_volume')
+        handle = open_component(parts[-1], os.O_RDONLY | os.O_NONBLOCK, current, 'source_missing', 'path_symlink')
+        opened.append(handle)
+        info = os.fstat(handle)
+        require(stat.S_ISREG(info.st_mode), 'source_not_regular_file')
+        require(info.st_dev == device, 'path_outside_volume')
+        require(info.st_nlink == 1, 'source_hardlinked')
+        require(info.st_size <= max_bytes, 'source_too_large')
+        return handle, info
+
+    def identity(self, deadline=None):
+        """供呼叫端單獨檢查卷；回傳綁在描述符上的身分。"""
+        mount, ident = self._open_mount(deadline or time.monotonic() + DEFAULT_TIMEOUT)
+        os.close(mount)
+        return ident
+
+    def read(self, relative, deadline=None, max_bytes=16 * 1024 * 1024, chunk=65536, between_chunks=None):
+        require(not self._poisoned, 'source_poisoned')
         parts = validate_relative(relative)
         require(relative in self.approved, 'path_not_approved')
-        device = self.identity()
-        opened = []
+        deadline = deadline or time.monotonic() + DEFAULT_TIMEOUT
+        remaining(deadline, 'source_timeout')
+        mount, ident = self._open_mount(deadline)
+        opened = [mount]
         try:
-            current = self._open(self.mount_point, os.O_RDONLY | os.O_DIRECTORY, None, opened)
-            require(os.fstat(current).st_dev == device, 'volume_changed')
-            for part in parts[:-1]:
-                current = self._open(part, os.O_RDONLY | os.O_DIRECTORY, current, opened)
-                require(os.fstat(current).st_dev == device, 'path_outside_volume')
-            handle = self._open(parts[-1], os.O_RDONLY | os.O_NONBLOCK, current, opened)
-            before = os.fstat(handle)
-            require(stat.S_ISREG(before.st_mode), 'source_not_regular_file')
-            require(before.st_dev == device, 'path_outside_volume')
-            require(before.st_size <= max_bytes, 'source_too_large')
+            handle, before = self._open_file(mount, parts, ident[2], opened, max_bytes)
             data = bytearray()
             while True:
+                remaining(deadline, 'source_timeout')
                 try:
                     block = os.read(handle, chunk)
                 except OSError:
@@ -127,7 +252,7 @@ class SourceRoot:
                 if not block:
                     break
                 data.extend(block)
-                # 讀到超過開檔時的大小即表示檔案被改寫；不跟著無限增長。
+                # 讀到超過開檔時的大小即表示被改寫；不跟著無限增長。
                 require(len(data) <= before.st_size, 'source_changed_during_read')
                 if between_chunks is not None:
                     between_chunks()
@@ -135,35 +260,60 @@ class SourceRoot:
                 after = os.fstat(handle)
             except OSError:
                 raise BoundaryError('volume_changed')
-            require(len(data) == before.st_size
-                    and (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
-                    == (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns),
+            require(len(data) == before.st_size and file_key(after) == file_key(before),
                     'source_changed_during_read')
+            # 描述符仍開啟時複核卷：同一掛載實例、同一 UUID／fsid。
+            try:
+                facts = self._probe(mount, self.mount_point, deadline)
+                info = os.fstat(mount)
+            except BoundaryError as error:
+                if error.code == 'source_timeout':
+                    raise
+                raise BoundaryError('volume_changed') from error
+            except OSError:
+                raise BoundaryError('volume_changed')
+            require((facts.get('VolumeUUID'), facts.get('fsid'), info.st_dev, info.st_ino) == ident
+                    and facts.get('MountPoint') == self.mount_point, 'volume_changed')
+            # 從 `/` 重走：核准路徑必須仍指向同一卷、同一檔。
+            try:
+                again, ident_again = self._open_mount(deadline)
+            except BoundaryError as error:
+                if error.code == 'source_timeout':
+                    raise
+                raise BoundaryError('volume_changed') from error
+            opened.append(again)
+            require(ident_again == ident, 'volume_changed')
+            try:
+                _, now = self._open_file(again, parts, ident[2], opened, max_bytes)
+            except BoundaryError as error:
+                raise BoundaryError('source_path_changed') from error
+            require(file_key(now) == file_key(before), 'source_path_changed')
+            remaining(deadline, 'source_timeout')
+            return bytes(data)
         finally:
             for descriptor in reversed(opened):
                 os.close(descriptor)
-        # 讀完再核一次卷：途中被換卷或卸載都不放行。
-        try:
-            require(self.identity() == device, 'volume_changed')
-        except BoundaryError as error:
-            raise BoundaryError('volume_changed') from error
-        return bytes(data)
 
-    @staticmethod
-    def _open(name, flags, directory, opened):
-        try:
-            descriptor = os.open(name, flags | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0), dir_fd=directory)
-        except OSError as error:
-            if error.errno in {errno.ELOOP, errno.EMLINK}:
-                raise BoundaryError('path_symlink')
-            if error.errno == errno.ENOTDIR:
-                # 中間層若是 symlink，O_DIRECTORY|O_NOFOLLOW 在 macOS 回 ENOTDIR。
-                raise BoundaryError('path_symlink')
-            if error.errno == errno.ENOENT:
-                raise BoundaryError('source_missing')
-            raise BoundaryError('source_unreadable')
-        opened.append(descriptor)
-        return descriptor
+    def read_bounded(self, relative, deadline, **options):
+        """期限內一定回來。單一 read() 卡在 I/O 時無法取消：此時回 source_timeout，
+        並把本來源標成 poisoned，之後全部拒絕，交由上層結束行程回收。"""
+        require(not self._poisoned, 'source_poisoned')
+        result = {}
+
+        def work():
+            try:
+                result['data'] = self.read(relative, deadline=deadline, **options)
+            except BaseException as error:  # noqa: BLE001 — 轉交呼叫端
+                result['error'] = error
+        worker = threading.Thread(target=work, daemon=True)
+        worker.start()
+        worker.join(max(0.0, deadline - time.monotonic()) + 0.05)
+        if worker.is_alive():
+            self._poisoned = True
+            raise BoundaryError('source_timeout')
+        if 'error' in result:
+            raise result['error']
+        return result['data']
 
 
 # ---- Unix socket 端點 ---------------------------------------------------------
@@ -173,7 +323,7 @@ def mode_text(mode):
 
 
 def peer_uid(connection):
-    """回傳 kernel 記錄的對端 uid；不信任客戶端自報身分。"""
+    """回傳 kernel 記錄的對端 uid；不信任對端自報身分。"""
     if sys.platform == 'darwin':
         # struct xucred { u_int cr_version; uid_t cr_uid; short cr_ngroups; gid_t cr_groups[16]; }
         raw = connection.getsockopt(0, socket.LOCAL_PEERCRED, struct.calcsize('IIh2x16I'))
@@ -187,12 +337,10 @@ def peer_uid(connection):
 
 
 def recv_exact(connection, size, deadline):
-    """在期限內收滿 size bytes；短讀或逾時都拒絕。不規定內容格式。"""
+    """在絕對期限內收滿 size bytes；短讀或逾時都拒絕。不規定內容格式。"""
     data = bytearray()
     while len(data) < size:
-        remaining = deadline - time.monotonic()
-        require(remaining > 0, 'request_timeout')
-        connection.settimeout(remaining)
+        connection.settimeout(remaining(deadline, 'request_timeout'))
         try:
             block = connection.recv(size - len(data))
         except socket.timeout:
@@ -202,64 +350,145 @@ def recv_exact(connection, size, deadline):
     return bytes(data)
 
 
+def send_all(connection, data, deadline):
+    """在同一個絕對期限內送完；對端不收即逾時。"""
+    view = memoryview(data)
+    while view:
+        connection.settimeout(remaining(deadline, 'response_timeout'))
+        try:
+            sent = connection.send(view)
+        except socket.timeout:
+            raise BoundaryError('response_timeout')
+        except (BrokenPipeError, ConnectionResetError):
+            raise BoundaryError('peer_closed')
+        view = view[sent:]
+
+
+def trusted_ancestor(info):
+    """祖先目錄只能由 root 或本身分擁有，且他人不可寫（root 擁有的 sticky 目錄除外）。"""
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid in {0, os.geteuid()}, 'socket_parent_untrusted')
+    require(not info.st_mode & 0o022 or (info.st_mode & stat.S_ISVTX and info.st_uid == 0),
+            'socket_parent_untrusted')
+
+
 class SocketEndpoint:
-    """單一 Unix socket 端點；父目錄 0750、socket 0660、owner/group 固定。"""
+    """單一 Unix socket 端點；父目錄 0750、socket 0660、owner/group 固定。
+
+    啟停以同目錄的 `<name>.lock`（flock）序列化：持鎖者才清舊端點、bind、關閉；
+    關閉或失敗時只移除本次 bind 的那個 inode。lock 檔不刪，避免換檔競態。
+    """
 
     def __init__(self, directory, group, allowed_uids, name='reader.sock', owner=None, timeout=5.0):
-        directory = str(directory)
-        require(directory.startswith('/') and os.path.normpath(directory) == directory, 'socket_dir_not_canonical')
+        self.directory = canonical_absolute(directory, 'socket_dir_not_canonical')
         require('/' not in name and name not in {'', '.', '..'}, 'socket_name_invalid')
         require(0 < timeout <= 60, 'timeout_invalid')
-        self.directory = directory
-        self.path = os.path.join(directory, name)
+        self.name = name
+        self.lock_name = name + '.lock'
+        self.path = os.path.join(self.directory, name)
         self.group = group
         self.owner = os.geteuid() if owner is None else owner
         self.allowed_uids = frozenset(allowed_uids)
         self.timeout = timeout
         self.listener = None
+        self._dir_fd = None
+        self._lock_fd = None
+        self._bound = None
+
+    # 目錄 ---------------------------------------------------------------
+    def open_directory(self):
+        if self._dir_fd is not None:
+            return self.directory_identity()
+        parent_path, base = os.path.split(self.directory)
+        if parent_path == '/':
+            parent = os.open('/', DIRECTORY_FLAGS)
+            trusted_ancestor(os.fstat(parent))
+        else:
+            grand, parent = walk_directories(parent_path, 'socket_parent_untrusted', 'socket_parent_untrusted',
+                                             check=trusted_ancestor)
+            os.close(grand)
+        try:
+            created = False
+            try:
+                os.mkdir(base, SOCKET_DIR_MODE, dir_fd=parent)
+                created = True
+            except FileExistsError:
+                pass
+            directory = open_component(base, DIRECTORY_FLAGS, parent, 'socket_dir_missing', 'socket_dir_symlink')
+            try:
+                if created:
+                    os.fchown(directory, -1, self.group)
+                    os.fchmod(directory, SOCKET_DIR_MODE)
+                self._dir_fd = directory
+                return self.directory_identity()
+            except BaseException:
+                self._dir_fd = None
+                os.close(directory)
+                raise
+        finally:
+            os.close(parent)
 
     def directory_identity(self):
-        try:
-            info = os.lstat(self.directory)
-        except FileNotFoundError:
-            raise BoundaryError('socket_dir_missing')
-        require(stat.S_ISDIR(info.st_mode), 'socket_dir_identity')
-        require(os.path.realpath(self.directory) == self.directory, 'socket_dir_symlink')
-        require(info.st_uid == self.owner and info.st_gid == self.group
+        require(self._dir_fd is not None, 'socket_dir_missing')
+        info = os.fstat(self._dir_fd)
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid == self.owner and info.st_gid == self.group
                 and stat.S_IMODE(info.st_mode) == SOCKET_DIR_MODE, 'socket_dir_identity')
+        try:
+            named = os.stat(self.directory, follow_symlinks=False)
+        except FileNotFoundError:
+            raise BoundaryError('socket_dir_changed')
+        require((named.st_dev, named.st_ino) == (info.st_dev, info.st_ino), 'socket_dir_changed')
         return {'type': 'directory', 'uid': info.st_uid, 'gid': info.st_gid, 'mode': mode_text(info.st_mode)}
 
-    def socket_identity(self):
+    def _entry(self):
         try:
-            info = os.lstat(self.path)
+            return os.stat(self.name, dir_fd=self._dir_fd, follow_symlinks=False)
         except FileNotFoundError:
+            return None
+
+    def socket_identity(self):
+        info = self._entry()
+        if info is None:
             return {'exists': False}
         require(stat.S_ISSOCK(info.st_mode), 'socket_path_not_socket')
         require(info.st_uid == self.owner and info.st_gid == self.group
                 and stat.S_IMODE(info.st_mode) == SOCKET_MODE, 'reader_socket_identity')
+        if self._bound is not None:
+            require((info.st_dev, info.st_ino) == self._bound, 'socket_path_changed')
         return {'exists': True, 'type': 'socket', 'uid': info.st_uid, 'gid': info.st_gid,
                 'mode': mode_text(info.st_mode)}
 
-    def prepare_directory(self):
-        parent = os.path.dirname(self.directory)
-        require(os.path.isdir(parent) and not os.path.islink(parent)
-                and os.path.realpath(parent) == parent, 'socket_parent_untrusted')
+    # 生命週期 -------------------------------------------------------------
+    def acquire(self):
+        require(self._dir_fd is not None, 'socket_dir_missing')
+        if self._lock_fd is not None:
+            return
         try:
-            os.mkdir(self.directory, SOCKET_DIR_MODE)
-        except FileExistsError:
-            pass
-        else:
-            os.chown(self.directory, -1, self.group)
-            os.chmod(self.directory, SOCKET_DIR_MODE)
-        return self.directory_identity()
+            descriptor = os.open(self.lock_name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0),
+                                 0o600, dir_fd=self._dir_fd)
+        except OSError:
+            raise BoundaryError('socket_lock_identity')
+        try:
+            info = os.fstat(descriptor)
+            require(stat.S_ISREG(info.st_mode) and info.st_uid == self.owner and info.st_nlink == 1,
+                    'socket_lock_identity')
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise BoundaryError('socket_endpoint_live')
+        except BaseException:
+            os.close(descriptor)
+            raise
+        self._lock_fd = descriptor
 
     def clear_stale(self):
-        """既有路徑：非 socket 拒絕；活端點拒絕且不動它；拒連的舊 socket 才移除。"""
-        try:
-            info = os.lstat(self.path)
-        except FileNotFoundError:
+        """持鎖才可清：非 socket、身分不符、仍可連線都拒絕；拒連且身分相符的才移除。"""
+        require(self._lock_fd is not None, 'socket_lock_not_held')
+        info = self._entry()
+        if info is None:
             return 'absent'
         require(stat.S_ISSOCK(info.st_mode), 'socket_path_not_socket')
+        require(info.st_uid == self.owner and info.st_gid == self.group
+                and stat.S_IMODE(info.st_mode) == SOCKET_MODE, 'stale_socket_identity')
         probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         probe.settimeout(min(self.timeout, 1.0))
         try:
@@ -272,65 +501,82 @@ class SocketEndpoint:
             raise BoundaryError('socket_endpoint_live')
         finally:
             probe.close()
-        again = os.lstat(self.path)
-        require((again.st_dev, again.st_ino) == (info.st_dev, info.st_ino), 'socket_path_changed')
-        os.unlink(self.path)
+        again = self._entry()
+        require(again is not None and (again.st_dev, again.st_ino) == (info.st_dev, info.st_ino), 'socket_path_changed')
+        os.unlink(self.name, dir_fd=self._dir_fd)
         return 'stale_removed'
 
     def listen(self, backlog=4):
-        self.prepare_directory()
-        self.clear_stale()
-        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        require(listener.family == socket.AF_UNIX, 'tcp_forbidden')
-        previous = os.umask(0o177)
         try:
-            listener.bind(self.path)
-        except OSError:
-            listener.close()
-            raise BoundaryError('socket_bind_failed')
-        finally:
-            os.umask(previous)
-        os.chown(self.path, -1, self.group)
-        os.chmod(self.path, SOCKET_MODE)
-        listener.listen(backlog)
-        self.listener = listener
-        self.directory_identity()
-        return self.socket_identity()
+            self.open_directory()
+            self.acquire()
+            self.clear_stale()
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.listener = listener
+            previous = os.umask(0o117)  # bind 直接建立 0660，不留 chmod 前的空窗
+            try:
+                listener.bind(self.path)
+            except OSError:
+                raise BoundaryError('socket_bind_failed')
+            finally:
+                os.umask(previous)
+            info = self._entry()
+            require(info is not None and stat.S_ISSOCK(info.st_mode), 'socket_path_changed')
+            self._bound = (info.st_dev, info.st_ino)
+            os.chown(self.name, -1, self.group, dir_fd=self._dir_fd, follow_symlinks=False)
+            listener.listen(backlog)
+            self.directory_identity()
+            return self.socket_identity()
+        except BaseException:
+            self.close()
+            raise
 
+    def close(self):
+        """只移除本次 bind 的 inode；釋放 lock 與目錄描述符。"""
+        if self.listener is not None:
+            self.listener.close()
+            self.listener = None
+        if self._bound is not None and self._dir_fd is not None:
+            info = self._entry()
+            if info is not None and stat.S_ISSOCK(info.st_mode) and (info.st_dev, info.st_ino) == self._bound:
+                os.unlink(self.name, dir_fd=self._dir_fd)
+        self._bound = None
+        if self._lock_fd is not None:
+            os.close(self._lock_fd)
+            self._lock_fd = None
+        if self._dir_fd is not None:
+            os.close(self._dir_fd)
+            self._dir_fd = None
+
+    # 服務 -----------------------------------------------------------------
     def serve_one(self, handler):
-        """接一個連線；未授權 uid 直接關閉。回傳結果代碼，不拋給呼叫端。"""
+        """接一個連線（accept 有界）；未授權 uid 直接關閉。handler(conn, deadline) 與
+        本函式共用同一個絕對期限。回傳結果代碼，不拋給呼叫端。"""
         require(self.listener is not None, 'not_listening')
-        ready, _, _ = select.select([self.listener], [], [], self.timeout)
-        if not ready:
-            return 'accept_timeout'
-        connection, _ = self.listener.accept()
+        self.listener.settimeout(self.timeout)
         try:
-            uid = peer_uid(connection)
+            connection, _ = self.listener.accept()
+        except socket.timeout:
+            return 'accept_timeout'
+        deadline = time.monotonic() + self.timeout
+        try:
+            try:
+                uid = peer_uid(connection)
+            except OSError:
+                return 'peer_closed'
             if uid not in self.allowed_uids:
                 return 'unauthorized'
-            deadline = time.monotonic() + self.timeout
             try:
                 handler(connection, deadline)
             except BoundaryError as error:
                 return error.code
-            return 'served'
+            return 'served' if time.monotonic() <= deadline else 'deadline_exceeded'
         finally:
             connection.close()
 
-    def close(self):
-        if self.listener is not None:
-            self.listener.close()
-            self.listener = None
-            try:
-                info = os.lstat(self.path)
-            except FileNotFoundError:
-                return
-            if stat.S_ISSOCK(info.st_mode):
-                os.unlink(self.path)
 
-
-def connect(path, timeout):
-    """客戶端：只接受 AF_UNIX，連線與收發都有限逾時。"""
+def connect(path, timeout, server_uid):
+    """客戶端：只用 AF_UNIX；連上後先核 kernel 回報的伺服端 uid，再交易。"""
     client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     client.settimeout(timeout)
     try:
@@ -341,31 +587,65 @@ def connect(path, timeout):
     except OSError:
         client.close()
         raise BoundaryError('reader_unavailable')
+    try:
+        try:
+            uid = peer_uid(client)
+        except OSError:
+            raise BoundaryError('reader_unavailable')
+        require(uid == server_uid, 'server_identity')
+    except BaseException:
+        client.close()
+        raise
     return client
 
 
 # ---- macOS sandbox 規則 -------------------------------------------------------
 
 def _quoted(path):
-    path = str(path)
-    require(path.startswith('/') and '"' not in path and '\\' not in path, 'sandbox_path_invalid')
+    path = canonical_absolute(path, 'sandbox_path_invalid')
+    require('"' not in path and '\\' not in path, 'sandbox_path_invalid')
     return '"' + path + '"'
 
 
-def sandbox_profile(socket_dir, locks):
-    """reader 子行程規則：全面禁寫，只留 socket 目錄；禁網路，只留該目錄的 Unix socket；
-    producer lock 連讀都禁止。路徑須為 realpath（sandbox 依實際路徑比對）。"""
-    socket_dir = _quoted(socket_dir)
+def _inside(child, parent):
+    return child == parent or child.startswith(parent.rstrip('/') + '/')
+
+
+def sandbox_profile(socket_dir, source_mount, approved, locks):
+    """reader 子行程規則。路徑須為 realpath（sandbox 依實際路徑比對）。
+
+    - 全面禁寫，只留 socket 目錄；socket 目錄與來源樹不得互相包含。
+    - 來源整棵禁讀，只開放核准檔與其上層目錄（上層目錄可列名稱，不可讀其他檔）。
+    - producer lock 讀寫皆禁，且不得在核准清單內。
+    - 網路全禁，只留 socket 目錄內的 Unix socket。
+    來源樹以外的讀取不在本規則限制內（runtime 需要），由安裝卡的專用身分處理。
+    """
+    socket_dir = canonical_absolute(socket_dir, 'sandbox_path_invalid')
+    source_mount = canonical_absolute(source_mount, 'sandbox_path_invalid')
+    require(not _inside(socket_dir, source_mount) and not _inside(source_mount, socket_dir), 'sandbox_scope_overlap')
+    readable = {source_mount}
+    files = []
+    for relative in sorted(approved):
+        parts = validate_relative(relative)
+        for index in range(1, len(parts)):
+            readable.add(posixpath.join(source_mount, *parts[:index]))
+        files.append(posixpath.join(source_mount, relative))
+    lock_paths = [canonical_absolute(lock, 'sandbox_path_invalid') for lock in locks]
+    require(not set(lock_paths) & (set(files) | readable), 'sandbox_lock_approved')
+    s = _quoted(socket_dir)
     lines = [
         '(version 1)',
         '(allow default)',
         '(deny file-write*)',
-        f'(allow file-write* (subpath {socket_dir}))',
+        f'(allow file-write* (subpath {s}))',
         '(deny network*)',
-        f'(allow network-bind (local unix-socket (subpath {socket_dir})))',
-        f'(allow network-inbound (local unix-socket (subpath {socket_dir})))',
-        f'(allow network-outbound (remote unix-socket (subpath {socket_dir})))',
+        f'(allow network-bind (local unix-socket (subpath {s})))',
+        f'(allow network-inbound (local unix-socket (subpath {s})))',
+        f'(allow network-outbound (remote unix-socket (subpath {s})))',
+        f'(deny file-read* (subpath {_quoted(source_mount)}))',
     ]
-    for lock in locks:
+    for path in sorted(readable) + files:
+        lines.append(f'(allow file-read* (literal {_quoted(path)}))')
+    for lock in lock_paths:
         lines.append(f'(deny file-read* file-write* (literal {_quoted(lock)}))')
     return '\n'.join(lines) + '\n'

@@ -7,53 +7,82 @@
 
 | 檔案 | 用途 |
 |---|---|
-| `reader_boundary.py` | 來源綁定（`SourceRoot`）、Unix socket 端點（`SocketEndpoint`）、sandbox 規則（`sandbox_profile`） |
+| `reader_boundary.py` | 來源綁定（`SourceRoot`）、Unix socket 端點（`SocketEndpoint`、`connect`）、sandbox 規則（`sandbox_profile`） |
 | `test_reader_boundary.py` | 合成 fixture 的離線測試 |
+
+`scripts/check.py` 沒有納入這組測試（本階段範圍限 `imap-monitor/macos/`），CI 只做語法檢查。
+要手動跑：`python3 -B imap-monitor/macos/test_reader_boundary.py`。
+
+## 不變條件
+
+**來源（`SourceRoot.read`）**
+1. 掛載點從 `/` 逐層 `O_NOFOLLOW|O_DIRECTORY` 開啟；任何一層是 symlink 即拒絕。
+2. 掛載判斷用描述符：掛載根與上一層 `st_dev` 不同。
+3. 卷身分綁在已開啟的掛載點描述符上：`fstatfs(fd)` 取裝置與掛載點，再用裝置問
+   `diskutil` 拿 `VolumeUUID`（`DeviceNode`、`MountPoint` 都要相符），最後再 `fstatfs(fd)`
+   確認沒變。身分包含 UUID、fsid、`st_dev`、`st_ino`。
+4. 核准檔：從掛載描述符逐層 `O_NOFOLLOW` 開啟，每層同一 `st_dev`；必須是一般檔，
+   `st_nlink == 1`（不信任 hard link；若原 reader 需要，要等原碼與契約再議），大小有上限。
+5. 讀前讀後同一 fd 的 `(dev, ino, size, mtime_ns, ctime_ns, nlink)` 必須相同，讀到的量不得超過
+   開檔時大小。
+6. 描述符仍開著時，用同一掛載描述符再探一次卷，身分必須相同。
+7. 從 `/` 重走掛載點與核准路徑：必須是同一卷、同一檔、同一 key。換掛載點、換檔、換上層
+   目錄都會被擋下。
+8. 共用絕對期限：探卷（`diskutil` 的 timeout）、每個讀取區塊、複核都檢查期限。
+   `read_bounded()` 一定在期限內返回。若有單一 `read()` 卡在 I/O 無法取消，就回
+   `source_timeout`，並把該來源標成 poisoned，之後一律拒絕，交由上層結束行程回收。
+9. 沒有替代來源參數；任何拒絕都不會改讀別處。
+
+**socket（`SocketEndpoint`、`connect`）**
+1. socket 父目錄的每一層祖先都從 `/` 逐層 `O_NOFOLLOW` 開啟。每層只能由 root 或本身分
+   擁有，且他人不可寫（root 擁有的 sticky 目錄除外）。
+2. socket 目錄以描述符建立與檢查（`mkdirat`、`fchown`、`fchmod`、`fstat`）：owner、group、
+   `0o750`；並確認路徑仍指向同一個目錄。
+3. 啟停以 `<name>.lock`（`flock`）序列化，持鎖者才可清舊端點、bind、關閉。清舊端點的條件是：
+   必須是 socket、owner／group／mode 相符、連線被拒。活端點、身分不符或非 socket 都拒絕，
+   且不動它。
+4. `bind` 時 `umask 0o117`，直接建立 `0o660`。記下本次的 `(dev, ino)`；關閉或初始化失敗時，
+   只移除該 inode，也會釋放 lock。lock 檔不刪。
+5. 伺服端用 kernel 回報的 peer uid 授權；客戶端 `connect()` 連上後先核伺服端 uid，再交易。
+6. `accept` 有界；handler、`recv_exact`、`send_all` 共用從 accept 起算的同一個絕對期限，
+   超過回 `deadline_exceeded`。
+7. 只建立 `AF_UNIX`。
+
+**sandbox（`sandbox_profile`）**：全面禁寫，只留 socket 目錄；socket 目錄與來源樹不得互相
+包含。來源整棵禁讀，只開放核准檔與其上層目錄（上層目錄可列名稱，讀不到其他檔，連 stat
+都不行）。producer lock 讀寫皆禁，且不得在核准清單內。網路全禁，只留 socket 目錄內的
+Unix socket。
 
 ## 對照 Linux 基線
 
 | Linux（`jcv-imap-reader.service`、`control.py::wait_reader()`） | 本階段 macOS 對應 |
 |---|---|
-| `ReadOnlyPaths=/var/lib/jcv-imap /srv/jcv-imap/site …` | `sandbox_profile()`：`(deny file-write*)`，只留 socket 目錄可寫 |
+| `ReadOnlyPaths=…`、`ProtectSystem=strict` | `sandbox_profile()` 禁寫、來源只讀核准範圍 |
 | `RestrictAddressFamilies=AF_UNIX`、`IPAddressDeny=any` | 程式只建 `AF_UNIX`；sandbox `(deny network*)`，只留 socket 目錄的 Unix socket |
-| `RuntimeDirectoryMode=0750`、group `jcv-imap-readers` | `SocketEndpoint`：父目錄 owner／group 固定、mode `0o750`，不可為 symlink |
-| socket `uid 0`、group readers、mode `0o660`（`0o770` 是初始化過渡） | socket owner 由參數指定（正式身分 HA 另卡決定），group 固定、mode `0o660` |
-| `reader_failed_before_ready`、`reader_readiness_timeout` | 客戶端 `connect()` 有限逾時；`serve_one()` 的 accept／request 逾時與短讀都拒絕 |
-| 資料目錄在 Linux 固定路徑 | `SourceRoot`：掛載點＋`VolumeUUID`＋核准相對路徑；沒有替代來源參數 |
+| `RuntimeDirectoryMode=0750`、group `jcv-imap-readers` | 父目錄 `0o750`、group 固定、祖先可信 |
+| socket `uid 0`、group readers、`0o660` | socket owner 由參數指定（正式身分由 HA 另卡決定），`0o660` |
+| `reader_failed_before_ready`、`reader_readiness_timeout` | 客戶端連線逾時、伺服端身分核對；伺服端 accept／request／response 共用期限 |
 
-## 驗了什麼
+## 測試組與證據等級
 
-`python3 -B imap-monitor/macos/test_reader_boundary.py`（macOS、Linux 都可跑；Linux 上
-sandbox 與磁碟映像兩組會 skip）。
-
-- **來源（`SourceBoundary`，卷身分用注入的 probe 模擬）**：正確卷＋核准路徑可讀，讀前後
-  來源樹與 producer lock 指紋不變；未核准、絕對、`..`、非正規路徑拒絕；缺卷、同名普通
-  目錄、錯 UUID、`diskutil` 回報的掛載點不符拒絕，且拒絕後不開任何檔；讀取中換卷、
-  卸載、檔案被改寫（含同大小改寫）拒絕；檔案或中間目錄是 symlink、掛載點是 symlink 拒絕；
-  非一般檔、超量拒絕。
-- **socket（`SocketBoundary`，真 Unix socket，同一身分）**：父目錄與 socket 的 type／owner／
-  group／mode；核准 uid 可取得回應；kernel 回報的 peer uid 不在核准集合時，handler 不執行
-  即關閉；同路徑是普通檔或 symlink 拒絕且不動它；活端點衝突拒絕且活端點照常服務；拒連的
-  舊 socket 才移除；目錄 mode／group 錯或是 symlink 拒絕；accept 逾時、request 逾時、短讀
-  都在期限內結束；沒有端點時客戶端失敗；只建立 `AF_UNIX`。
-- **OS 層（`MacOSSandbox`，macOS 才跑）**：reader 子行程在 `sandbox-exec` 內，讀核准檔並
-  服務一個授權客戶端；同一子行程寫來源、建檔、改名、刪檔、chmod、讀或寫或改名 producer
-  lock、在來源旁建 lock、TCP connect／bind、在 socket 目錄外 bind Unix socket，全部得到
-  `EPERM`。對照：不在 sandbox 時同一身分可寫這些檔，所以拒絕來自 sandbox。前後指紋相同。
-  另一子行程只核准別的 uid，授權客戶端被拒。
-- **真卷（`DiskImageVolume`，`OPS53_DISK_IMAGE=1` 才跑）**：用 `hdiutil` 建暫存 APFS 映像，
-  掛在暫存目錄（`-mountroot`、`-nobrowse`，不掛 `/Volumes`，不需 sudo）。用真 `diskutil` 讀
-  `VolumeUUID`：正確卷可讀、錯 UUID 拒絕；讀到一半 `hdiutil detach -force` 拒絕；卸載後
-  留同名普通目錄拒絕；另一個同 volname 的映像掛到同一路徑，UUID 不符拒絕。
+| 組 | 平台 | 證據 |
+|---|---|---|
+| `SourceBoundary` | macOS、Linux | 卷探測與掛載判斷用注入的 fake（**mock**），只驗邏輯：描述符綁定、換掛載點／換檔／換上層、ctime、hard link、symlink、期限與 poisoned |
+| `SocketBoundary` | macOS、Linux | 真 Unix socket、同一 uid；未授權用「核准集合不含自己」模擬 |
+| `ProfileBoundary` | macOS、Linux | 規則產生器的範圍與重疊檢查 |
+| `MacOSSandbox` | macOS | 真 `sandbox-exec`，假卷：讀未核准檔／stat、寫來源、lock、IPv4／IPv6 TCP、UDP、socket 目錄外 Unix bind 全 `EPERM`；有非 sandbox 對照 |
+| `DiskImageVolume` | macOS＋`OPS53_DISK_IMAGE=1` | 暫存 APFS 映像（`hdiutil`，不需 sudo，掛在暫存目錄）。用真 `fstatfs`＋`diskutil` 驗錯 UUID、讀中 `detach -force`、同名普通目錄、同名不同卷，**並在 sandbox 子行程內用真卷探測服務一次請求** |
 
 ## 沒驗到的（mock 不算實機證據）
 
 | 未驗項 | 原因 | 後續驗證方式（HA 安裝卡） |
 |---|---|---|
-| 跨身分權限：別的帳號因目錄 `0750`／socket `0660` 連不到 socket；reader 專用身分讀不到未核准資料 | 不可 sudo、不可建帳號或改 ACL；測試都在同一 uid | 建 reader 與 monitor 專用帳號後，以 `sudo -u <未授權帳號>` 實測 connect 得 `EACCES`、讀未核准路徑失敗 |
-| peer uid 授權用的是「設定成不含自己的 uid」來模擬未授權客戶端 | 同上，無第二個 uid | 同上，以真未授權帳號連線 |
-| socket owner 為 root 或 reader 專用帳號、group 為 readers group | 不可 chown 給他人 | 安裝後以 `stat` 核對，與 `wait_reader()` 條件對照 |
-| 真 `/Volumes/<卷>` 的外接或網路卷拔除、熱插拔換卷 | 不可存取真實卷；只用暫存映像驗卸載 | 現場以實卷做拔除／換卷演練 |
-| launchd 啟動、`sandbox-exec` 在 launchd 下的實際規則 | 不碰 launchd；sandbox 只在測試子行程 | 安裝卡以真 plist 啟動後重跑寫入、lock、TCP 拒絕 |
-| 原 reader 協定、固定操作、資料範圍與原入口端到端 | 原碼未取得 | 收到固定原碼後，以原入口與原協定 fixture 重驗 |
-| producer 真實的鎖語義 | 只用合成 lock 檔驗「讀不到、改不了、不變」 | ledger producer 原碼與鎖語義取得後驗證 |
+| 跨身分權限：別的帳號受 `0750`／`0660` 擋住；reader 專用身分讀不到未核准資料 | 不可 sudo、不可建帳號或改 ACL；測試都在同一 uid | 建專用帳號後以 `sudo -u <未授權帳號>` 實測 connect 得 `EACCES`、讀未核准路徑失敗 |
+| 真未授權客戶端與伺服端冒名 | 無第二個 uid | 同上 |
+| socket 由 root 或 reader 專用帳號擁有 | 不可 chown 給他人 | 安裝後以 `stat` 核對，與 `wait_reader()` 條件對照 |
+| 不合作的同 uid 行程：不取 lock、bind 後尚未 listen 的 socket，身分又相符時，仍可能被當成舊端點清掉 | lock 只約束合作的端點；同 uid 行程本來就能刪改該目錄 | 正式環境 socket 目錄只給 reader 專用身分，安裝卡驗證 |
+| 單一 `read()` 卡在不可中斷 I/O（例如網路卷失聯） | 行程內無法取消；只做到期限內回應＋poisoned | 安裝卡以 launchd 監看 poisoned 後結束重啟，並以實卷演練 |
+| 真 `/Volumes/<卷>` 的外接或網路卷拔除、熱插拔換卷 | 不可存取真實卷；只用暫存映像 | 現場以實卷演練 |
+| launchd 下的 sandbox 與正式規則（來源樹以外的讀取未限制） | 不碰 launchd；sandbox 只用在測試子行程 | 安裝卡以真 plist 啟動後重跑拒絕項 |
+| 原 reader 協定、固定操作、資料範圍與原入口端到端 | 原碼未納入本 PR（續段） | reader 續段以原入口與原協定 fixture 重驗 |
+| producer 真實鎖語義 | 只用合成 lock 檔驗「讀不到、改不了、不變」 | ledger producer 原碼與鎖語義取得後驗證 |
