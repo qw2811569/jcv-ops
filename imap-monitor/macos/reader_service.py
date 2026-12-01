@@ -24,7 +24,6 @@ import re
 import select
 import signal
 import socket
-import stat
 import sys
 import threading
 import time
@@ -340,33 +339,25 @@ def wait_for_go(fd, timeout):
     return float(match.group(1)) if match else None
 
 
-READY_LINE = b'MONITOR_READER_READY\n'
+COMMIT_GRACE = 1.0
 
 
-def publish_ready(fds, deadline):
-    """READY 的提交（服務自己做）：擋下停止訊號，核共同期限，對紀錄通道（非阻塞 pipe）做一次不等待的寫入
-    （一行短於 PIPE_BUF，全有或全無），成功才回報 SERVING。停止與退出也在這個行程裡依序處理：遮罩期間到達的
-    停止在提交之後才處理；提交前就停止（或行程死掉）則 READY 不會出現。期限已過、通道不是非阻塞 pipe、寫不進去
-    都不提交，回傳 False。"""
-    previous = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
-    try:
-        fd = fds.get('record')
-        try:
-            if fd is None or not stat.S_ISFIFO(os.fstat(fd).st_mode) or os.get_blocking(fd):
-                return False
-        except OSError:
+def wait_for_commit(fd, deadline):
+    """ARMED 之後等監督程序的 `COMMIT`（就緒由接收端裁決）：最多等到共同期限加寬限；逾時、EOF、其他內容都回 False。
+    收到 COMMIT 之前不派發任何請求。"""
+    data = b''
+    limit = deadline + COMMIT_GRACE
+    while not data.endswith(b'\n'):
+        left = limit - time.monotonic()
+        if left <= 0 or not select.select([fd], [], [], left)[0]:
             return False
-        if time.monotonic() >= deadline:
+        block = os.read(fd, 16)
+        if not block:
             return False
-        try:
-            if os.write(fd, READY_LINE) != len(READY_LINE):
-                return False
-        except OSError:
+        data += block
+        if len(data) > 16:
             return False
-        report(fds, 'SERVING\n')
-        return True
-    finally:
-        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+    return data == b'COMMIT\n'
 
 
 def run(config):
@@ -409,8 +400,11 @@ def run(config):
         go_deadline = wait_for_go(fds['control'], GO_TIMEOUT)
         if go_deadline is None:
             emergency_stop(fds, 'endpoint_not_confirmed')
-        if not publish_ready(fds, go_deadline):  # 期限內沒提交 READY：不派發，停止
-            emergency_stop(fds, 'ready_not_published')
+        # 就緒只經狀態 pipe（單一有界通道）回報一行 ARMED，由監督程序依共同期限與停止／退出狀態裁決；
+        # 收到 COMMIT 才派發，收不到就停止
+        report(fds, 'ARMED\n')
+        if not wait_for_commit(fds['control'], go_deadline):
+            emergency_stop(fds, 'ready_not_committed')
         while True:
             try:
                 endpoint.serve_one(handler)

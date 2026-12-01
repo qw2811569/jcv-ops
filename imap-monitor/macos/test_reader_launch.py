@@ -152,14 +152,46 @@ ORIGINAL_PROVEN = rl.effective_configuration_proven
 
 
 def record_pipe(test):
-    """測試用的紀錄通道（非阻塞 pipe），等同 start_record_relay 建立的寫入端；回傳讀取端（非阻塞）。"""
+    """測試用的紀錄通道，與 start_record_relay 相同的介面：非阻塞寫入端、送達回報的讀取端；由一個執行緒扮演
+    中繼（每收到一行就記下並回報 '.'）。回傳收到的紀錄清單。"""
     r, w = os.pipe()
+    ack_r, ack_w = os.pipe()
     os.set_blocking(w, False)
-    os.set_blocking(r, False)
-    saved = rl.RECORD_FD
-    rl.RECORD_FD = w
-    test.addCleanup(lambda: (setattr(rl, 'RECORD_FD', saved), os.close(w), os.close(r)))
-    return r
+    os.set_blocking(ack_r, False)
+    lines = []
+
+    def relay():
+        pending = b''
+        while True:
+            block = os.read(r, 65536)
+            if not block:
+                break
+            pending += block
+            while b'\n' in pending:
+                line, pending = pending.split(b'\n', 1)
+                lines.append(line.decode())
+                os.write(ack_w, b'.')
+        os.close(r)
+        os.close(ack_w)
+    worker = threading.Thread(target=relay, daemon=True)
+    worker.start()
+    saved = (rl.RECORD_FD, rl.RECORD_ACK, rl.RELAY, dict(rl.RECORD_COUNTERS))
+    rl.RECORD_FD, rl.RECORD_ACK, rl.RELAY = w, ack_r, None
+    rl.RECORD_COUNTERS.update(sent=0, acked=0, failed=False, unconfirmed=0)
+
+    def restore():
+        for fd in (rl.RECORD_FD, rl.RECORD_ACK):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        worker.join(2)
+        rl.RECORD_FD, rl.RECORD_ACK, rl.RELAY = saved[:3]
+        rl.RECORD_COUNTERS.clear()
+        rl.RECORD_COUNTERS.update(saved[3])
+    test.addCleanup(restore)
+    return lines
 
 
 def drain(fd):
@@ -984,20 +1016,53 @@ class SupervisorCleanup(Codes, unittest.TestCase):
         self.addCleanup(setattr, rl, 'RECORD_FD', saved)
         self.assertFalse(rl.log('no channel', time.monotonic() + 1))
 
-    def test_the_record_relay_moves_regular_file_io_out_of_the_bounded_path(self):
-        script = (
-            'import os, sys, time; sys.path.insert(0, %r); import reader_launch as rl\n'
-            'relay = rl.start_record_relay()\n'
-            'ok = rl.log("relayed line", time.monotonic() + 1)\n'
-            'os.close(rl.RECORD_FD)\n'
-            'relay.wait(5)\n'
-            'print(ok, os.get_blocking(2))\n'
-        ) % str(HERE)
+    RELAY_SCRIPT = (
+        'import os, sys, time; sys.path.insert(0, %r); import reader_launch as rl\n'
+        'relay = rl.start_record_relay()\n'
+        'start = time.monotonic()\n'
+        'ok = rl.log("relayed line", time.monotonic() + 0.5)\n'
+        'shut = rl.shutdown_record_relay(time.monotonic() + 0.5)\n'
+        'print(ok, shut, relay.poll() is not None, round(time.monotonic() - start, 2), os.get_blocking(2))\n'
+    )
+
+    def run_relay(self, stderr):
+        result = subprocess.run([sys.executable, '-B', '-c', self.RELAY_SCRIPT % str(HERE)], stdout=subprocess.PIPE,
+                                stderr=stderr, timeout=60)
+        ok, shut, ended, elapsed, blocking = result.stdout.decode().split()
+        return ok, shut, ended, float(elapsed), blocking
+
+    def test_the_record_relay_confirms_delivery_and_is_shut_down_within_the_deadline(self):
         with tempfile.TemporaryFile() as sink:
-            result = subprocess.run([sys.executable, '-B', '-c', script], stdout=subprocess.PIPE, stderr=sink, timeout=60)
+            ok, shut, ended, elapsed, blocking = self.run_relay(sink)
             sink.seek(0)
-            self.assertEqual(sink.read(), b'relayed line\n')  # 一般檔案由中繼行程寫
-        self.assertEqual(result.stdout.decode().split(), ['True', 'True'])  # 監督程序自己的 stderr 不動
+            self.assertEqual(sink.read(), b'relayed line\n')  # 一般檔案由中繼行程寫，寫完才回報送達
+        self.assertEqual((ok, shut, ended, blocking), ('True', 'True', 'True', 'True'))
+
+    def test_a_stuck_or_failing_relay_is_unconfirmed_and_bounded(self):
+        # 中繼的 stderr 卡住（接到已滿、沒人讀的 pipe）：送達回報等不到，期限內回傳未確認；收尾時中繼被結束
+        r, w = os.pipe()
+        os.set_blocking(w, False)
+        try:
+            while True:
+                os.write(w, b'x' * 4096)
+        except BlockingIOError:
+            pass
+        os.set_blocking(w, True)
+        try:
+            ok, shut, ended, elapsed, _ = self.run_relay(w)
+        finally:
+            os.close(w)
+            os.close(r)
+        self.assertEqual((ok, shut, ended), ('False', 'False', 'True'))
+        self.assertLess(elapsed, 1.6)
+        # 中繼寫 stderr 失敗（stderr 已關閉）：回報失敗，不算送達
+        ok, shut, ended, elapsed, _ = self.run_relay(subprocess.DEVNULL if False else open(os.devnull, 'rb'))
+        self.assertEqual((ok, shut), ('False', 'False'))
+
+    def test_partial_relay_initialization_failure_leaves_nothing_behind(self):
+        before = set(os.listdir('/dev/fd'))
+        self.assertIsNone(rl.start_record_relay(python='/nonexistent/python'))
+        self.assertEqual(set(os.listdir('/dev/fd')), before)
 
     def test_cleanup_outcome_is_structured_not_read_from_the_record_text(self):
         endpoint = rb.SocketEndpoint(str(self.base / 'r-unknown'), os.getegid(), [ME])
@@ -1010,6 +1075,15 @@ class SupervisorCleanup(Codes, unittest.TestCase):
         report = rl.finish(state, None, deadline=time.monotonic() + 5.0)
         self.assertTrue(any('r-unknown' in item for item in report))
         self.assertTrue(state['cleanupConfirmed'])  # 端點路徑含這些字，但資源都已釋放、紀錄送達
+
+    def test_records_without_delivery_confirmation_are_counted_unconfirmed(self):
+        lines = record_pipe(self)
+        self.assertTrue(rl.log('first', time.monotonic() + 1))
+        self.assertTrue(rl.records_confirmed())
+        rl.RECORD_COUNTERS['failed'] = True  # 中繼回報寫入失敗
+        self.assertFalse(rl.log('second', time.monotonic() + 1))
+        self.assertFalse(rl.records_confirmed())
+        self.assertEqual(lines, ['first'])
 
     def test_unconfirmed_cleanup_or_record_is_never_a_successful_exit(self):
         self.capture_log()
@@ -1591,8 +1665,16 @@ with open(sys.argv[3], 'w') as out:
     out.write(data.decode())
 if not data.startswith(b'GO '):
     sys.exit(4)
-if mode == 'serving':  # 與 reader_service.publish_ready 同序：先把 READY 寫進紀錄通道，再回報 SERVING
-    os.write(fds['record'], b'MONITOR_READER_READY\n')
+if mode == 'serving':  # 與 reader_service 同序：回報 ARMED，等 COMMIT 才服務
+    os.write(fds['status'], b'ARMED\n')
+    commit = b''
+    while not commit.endswith(b'\n') and time.monotonic() < deadline:
+        block = os.read(fds['control'], 16)
+        if not block:
+            break
+        commit += block
+    if commit != b'COMMIT\n':
+        sys.exit(5)
     os.write(fds['status'], b'SERVING\n')
     time.sleep(0.3)
     sys.exit(0)
@@ -1647,7 +1729,7 @@ class SupervisorHandover(Codes, unittest.TestCase):
         return self.received.read_text() if self.received.exists() else None
 
     def ready_published(self):
-        return b'MONITOR_READER_READY' in drain(self.records)
+        return 'MONITOR_READER_READY' in self.logged
 
     def test_ready_is_declared_only_after_the_service_acknowledges_go(self):
         code = rl.supervise(self.state, spawn=self.spawn('serving'))
@@ -1709,10 +1791,11 @@ class SupervisorHandover(Codes, unittest.TestCase):
         self.assertEqual(self.spawned, [])
         self.assertFalse((self.base / 'r/reader.sock').exists())
 
-    def observe(self, payload, child_code=None, deadline=1.0):
+    def adjudicate(self, payload, child_code=None, deadline=1.0):
         r, w = os.pipe()
-        self.addCleanup(os.close, r)
-        self.addCleanup(lambda: os.close(w))
+        cr, cw = os.pipe()
+        for fd in (r, w, cr, cw):
+            self.addCleanup(os.close, fd)
         if payload:
             os.write(w, payload)
         status = rl.StatusPipe(r)
@@ -1720,20 +1803,25 @@ class SupervisorHandover(Codes, unittest.TestCase):
         class Child:
             def poll(self):
                 return child_code
-        return rl.await_service_commit(status, Child(), time.monotonic() + deadline)
+        try:
+            return rl.await_armed_and_commit(status, Child(), cw, time.monotonic() + deadline)
+        finally:
+            os.set_blocking(cr, False)
+            self.committed = drain(cr)
 
-    def test_the_supervisor_only_observes_the_service_commit(self):
-        # READY 由服務提交；監督程序依服務回報的先後判讀，不自行寫 READY
-        self.assertEqual(self.observe(b'READY\nSERVING\n'), 'published')
-        self.assertEqual(self.observe(b'READY\nSERVING\nSTOP terminated\n'), 'published-then-stopped')
-        self.assertEqual(self.observe(b'READY\nSTOP terminated\n'), 'stopped')
-        self.assertEqual(self.observe(b'READY\n', child_code=3), 'stopped')
+    def test_readiness_is_adjudicated_by_the_receiver_on_one_bounded_channel(self):
+        # 服務只回報 ARMED；監督程序依共同期限、STOP 與退出狀態裁決，提交才寫 COMMIT；稽核紀錄不是訊號
+        self.assertEqual((self.adjudicate(b'READY\nARMED\n'), self.committed), ('published', b'COMMIT\n'))
+        for payload, child_code in [(b'READY\nARMED\nSTOP terminated\n', None), (b'READY\nSTOP terminated\n', None),
+                                    (b'READY\nARMED\n', 3)]:
+            self.assertEqual((self.adjudicate(payload, child_code), self.committed), ('stopped', b''), payload)
         rl.on_signal(signal.SIGTERM)
-        self.assertEqual(self.observe(b'READY\n'), 'stop-requested')
+        self.assertEqual((self.adjudicate(b'READY\nARMED\n'), self.committed), ('stop-requested', b''))
         rl.CONTROL['requested'] = None
-        with self.assertRaises(rb.BoundaryError) as caught:
-            self.observe(b'READY\n', deadline=0.1)
-        self.assertEqual(caught.exception.code, 'service_not_serving')
+        for payload, deadline in [(b'READY\nARMED\n', -0.01), (b'READY\n', 0.1)]:  # 逾期才 ARMED／一直沒 ARMED
+            with self.assertRaises(rb.BoundaryError) as caught:
+                self.adjudicate(payload, deadline=deadline)
+            self.assertEqual((caught.exception.code, self.committed), ('service_not_serving', b''))
         self.assertFalse(self.ready_published())
 
     def test_premise_failure_before_bind_never_creates_the_endpoint_or_spawns(self):
@@ -1785,63 +1873,25 @@ class ServiceGate(unittest.TestCase):
         os.close(r)
         os.close(w)
 
-    def channels(self):
-        record_r, record_w = os.pipe()
-        status_r, status_w = os.pipe()
-        for fd in (record_r, record_w, status_r, status_w):
-            self.addCleanup(os.close, fd)
-        os.set_blocking(record_w, False)
-        os.set_blocking(record_r, False)
-        os.set_blocking(status_w, False)
-        os.set_blocking(status_r, False)
-        return {'record': record_w, 'status': status_w}, record_r, status_r
-
-    def test_ready_is_committed_by_the_service_before_the_deadline_then_serving_is_reported(self):
+    def test_the_service_dispatches_only_after_a_commit_within_the_deadline(self):
         import reader_service as rs
-        fds, record_r, status_r = self.channels()
-        self.assertTrue(rs.publish_ready(fds, time.monotonic() + 1))
-        self.assertEqual((drain(record_r), drain(status_r)), (b'MONITOR_READER_READY\n', b'SERVING\n'))
-
-    def test_no_commit_after_the_deadline_into_a_full_or_unbounded_channel(self):
-        import reader_service as rs
-        fds, record_r, status_r = self.channels()
-        self.assertFalse(rs.publish_ready(fds, time.monotonic() - 0.01))  # 期限已過
-        self.assertEqual((drain(record_r), drain(status_r)), (b'', b''))
-        try:
-            while True:
-                os.write(fds['record'], b'x' * 4096)
-        except BlockingIOError:
-            pass
-        self.assertFalse(rs.publish_ready(fds, time.monotonic() + 1))  # 通道滿了：不等待、不提交
-        self.assertNotIn(b'MONITOR_READER_READY', drain(record_r))
-        self.assertEqual(drain(status_r), b'')
-        with tempfile.TemporaryFile() as regular:  # 一般檔案不是可證有界的通道
-            self.assertFalse(rs.publish_ready({**fds, 'record': regular.fileno()}, time.monotonic() + 1))
-        os.set_blocking(fds['record'], True)
-        drain(record_r)
-        self.assertFalse(rs.publish_ready(fds, time.monotonic() + 1))  # 阻塞的描述符也拒絕
-        self.assertEqual(drain(status_r), b'')
-
-    def test_a_stop_signal_during_the_commit_is_handled_after_it(self):
-        import reader_service as rs
-        fds, record_r, status_r = self.channels()
-        seen = []
-        previous = signal.signal(signal.SIGUSR1, lambda *_: seen.append(len(drain(record_r))))
-        self.addCleanup(signal.signal, signal.SIGUSR1, previous)
-        original = rs.STOP_SIGNALS
-        rs.STOP_SIGNALS = {signal.SIGUSR1}
-        self.addCleanup(setattr, rs, 'STOP_SIGNALS', original)
-        original_write = rs.os.write
-
-        def write(fd, data):
-            if data == rs.READY_LINE:
-                os.kill(os.getpid(), signal.SIGUSR1)  # 提交中送達：被遮罩擋到提交完成之後
-            return original_write(fd, data)
-        rs.os.write = write
-        self.addCleanup(setattr, rs.os, 'write', original_write)
-        self.assertTrue(rs.publish_ready(fds, time.monotonic() + 1))
-        rs.os.write = original_write
-        self.assertEqual(seen, [len(rs.READY_LINE)])  # 停止處理時 READY 已經提交（且只提交一次）
+        for payload, close, deadline, expected in [(b'COMMIT\n', False, 1, True), (b'', True, 1, False),
+                                                   (b'NO\n', False, 1, False), (b'COMMIT', True, 1, False)]:
+            r, w = os.pipe()
+            if payload:
+                os.write(w, payload)
+            if close:
+                os.close(w)
+            self.assertEqual(rs.wait_for_commit(r, time.monotonic() + deadline), expected, payload)
+            os.close(r)
+            if not close:
+                os.close(w)
+        r, w = os.pipe()
+        started = time.monotonic()
+        self.assertFalse(rs.wait_for_commit(r, time.monotonic() - rs.COMMIT_GRACE + 0.2))  # 期限＋寬限到了：不派發
+        self.assertLess(time.monotonic() - started, 1.0)
+        os.close(r)
+        os.close(w)
 
 
 # ---- 配置、讀取範圍與規則 -------------------------------------------------------------
