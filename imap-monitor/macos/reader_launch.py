@@ -50,6 +50,7 @@ UPSTREAM = HERE / 'upstream'
 SERVICE = HERE / 'reader_service.py'
 WORKER = HERE / 'reader_worker.mjs'
 SANDBOX_EXEC = '/usr/bin/sandbox-exec'
+ENTRY_INTERPRETER = '/usr/bin/perl'
 SOCKET_NAME = 'reader.sock'  # 上游 READER_SOCKET 的檔名
 SUN_PATH_MAX = 103           # macOS sockaddr_un.sun_path 104 bytes（含結尾 NUL）
 SERVICE_TIMEOUT = 20.0       # 上游 socket／client 的 20 秒
@@ -424,36 +425,43 @@ def parse(argv):
     parser.add_argument('--python-prefix', required=True, help='Python runtime 前綴（含標準庫與 extension；實際路徑）')
     parser.add_argument('--python-prefix-digest', required=True)
     parser.add_argument('--program-digest', required=True, help='本程式樹摘要（安裝卡記錄的外部值）')
-    parser.add_argument('--acceptance-record', required=True,
-                        help='受保護的安裝驗收紀錄（實際路徑；HA 驗收後產生，見 README「安裝驗收紀錄」）')
-    parser.add_argument('--acceptance-sha256', required=True, help='驗收紀錄的 SHA-256（由受保護的 plist 帶入）')
     parser.add_argument('--check-only', action='store_true', help='只驗（含 sandbox 自我檢查與 worker 就緒），不啟動')
     parser.add_argument('--reclaim', action='store_true',
                         help='維護入口：持同一把 reader lock 回收殘留端點（仍可連線、身分不符都拒絕），不啟動')
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    args.invocation = list(argv)  # 實際收到的完整參數（入口已去掉 --bootstrap-sha256）；與核准設定逐字比對
+    return args
 
 
-# ---- 安裝驗收紀錄（HA 12/1 單帳號裁決）------------------------------------------------------
-# 正式入口只在讀到「受保護、綁定核准帳號／端點／共同鎖／維護入口」的驗收紀錄後才可能送 GO。紀錄由 HA 驗收後
-# 產生並放在受保護位置；程式只驗證，不產生、不補寫。紀錄缺失、讀不到、摘要不符、內容不符或任何一項驗收不是
-# pass，一律拒絕。沒有略過驗證的參數。
-ACCEPTANCE_SCHEMA = 'ops53-reader-acceptance/1'
-ACCEPTANCE_KEYS = frozenset({'schema', 'account', 'launchAgent', 'socketDir', 'endpoint', 'lock', 'programDigest',
-                             'maintenanceEntries', 'acceptance', 'acceptedBy', 'acceptedAt'})
+# ---- 核准設定（HA 12/1 單帳號裁決；獨立、由 root 保管）-------------------------------------------
+# 正式入口只在讀到「固定路徑、root 保管」的核准設定，且實際啟動與它逐字相符時，才可能送 GO。核准設定的位置與
+# 保管者寫死在程式裡（不取自參數，也不用 --trusted-uid）：從 `/` 起每一層目錄與檔案本身都必須由 root 擁有、
+# 他人不可寫、無延伸 ACL、所有權生效。設定綁定：核准帳號、完整 LaunchAgent plist（root 保管、摘要固定、
+# 鍵集合受限、ProgramArguments 逐字）、實際收到的參數、端點、共同鎖、程式摘要，以及核准的維護呼叫方式
+# （持鎖回收的完整 argv）。缺證、不符或無法驗證一律拒絕；本程式與測試都不產生正式設定。
+APPROVED_CONFIG = '/Library/Application Support/jcv-ops/ops53-reader-approved.json'
+APPROVED_OWNERS = frozenset({0})
+LAUNCH_AGENTS_DIR = '/Library/LaunchAgents'
+APPROVED_SCHEMA = 'ops53-reader-approved/1'
+APPROVED_KEYS = frozenset({'schema', 'account', 'launchAgent', 'socketDir', 'endpoint', 'lock', 'programDigest',
+                           'maintenance', 'acceptance', 'acceptedBy', 'acceptedAt'})
 ACCEPTANCE_ITEMS = frozenset({'account', 'socketDirectory', 'endpointCreator', 'sharedLock', 'maintenanceEntries',
                               'manualReclaim'})
-ACCEPTANCE_MAX = 64 * 1024
+PLIST_KEYS = frozenset({'Label', 'ProgramArguments', 'RunAtLoad', 'KeepAlive', 'ProcessType', 'StandardOutPath',
+                        'StandardErrorPath', 'WorkingDirectory', 'ThrottleInterval', 'LimitLoadToSessionType'})
+APPROVED_MAX = 64 * 1024
 RECLAIM_ENTRY = 'reader-reclaim'
 LABEL_PATTERN = re.compile(r'^[A-Za-z0-9][A-Za-z0-9.-]{0,127}$')
 SHA_PATTERN = re.compile(r'^[0-9a-f]{64}$')
 
 
-def read_protected(path, trusted, code, expected_sha=None, mismatch=None):
-    """讀一個受保護的小檔：實際路徑；從 `/` 起每層目錄與檔案本身都要由信任身分擁有、他人不可寫、無延伸 ACL、
-    所有權生效；一般檔、單一連結、不超過上限。給了 expected_sha 就核摘要。回傳 (內容, (dev, ino))。"""
+def read_root_held(path, code, expected_sha=None, mismatch=None):
+    """讀一個 root 保管的小檔：固定的實際路徑；從 `/` 起每層目錄與檔案都由 APPROVED_OWNERS 擁有、他人不可寫、
+    無延伸 ACL、所有權生效；一般檔、單一連結、不超過上限、讀到的長度等於檔案大小。回傳 (內容, (dev, ino))。"""
+    owners = APPROVED_OWNERS
     rb.require(isinstance(path, str) and path.startswith('/') and os.path.realpath(path) == path, code)
     try:
-        parent = boot.open_trusted_directory(os.path.dirname(path), trusted, code)
+        parent = boot.open_trusted_directory(os.path.dirname(path), owners, code)
     except boot.Refused as error:
         raise rb.BoundaryError(error.code)
     try:
@@ -462,18 +470,24 @@ def read_protected(path, trusted, code, expected_sha=None, mismatch=None):
                              dir_fd=parent)
         except OSError:
             raise rb.BoundaryError(code)
+        try:
+            parent_info = boot.trusted(parent, owners, code)
+        except boot.Refused as error:
+            os.close(handle)
+            raise rb.BoundaryError(error.code)
+        rb.require(not parent_info.st_mode & 0o022, code)  # 直屬目錄也不可由他人寫（不接受 sticky 例外）
     finally:
         os.close(parent)
     try:
         try:
-            info = boot.trusted(handle, trusted, code)
+            info = boot.trusted(handle, owners, code)
         except boot.Refused as error:
             raise rb.BoundaryError(error.code)
-        rb.require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size <= ACCEPTANCE_MAX
+        rb.require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size <= APPROVED_MAX
                    and not info.st_mode & 0o022, code)
         data = b''
-        while len(data) <= ACCEPTANCE_MAX:
-            block = os.read(handle, ACCEPTANCE_MAX + 1 - len(data))
+        while len(data) <= APPROVED_MAX:
+            block = os.read(handle, APPROVED_MAX + 1 - len(data))
             if not block:
                 break
             data += block
@@ -485,72 +499,77 @@ def read_protected(path, trusted, code, expected_sha=None, mismatch=None):
     return data, (info.st_dev, info.st_ino)
 
 
-def _contains(sequence, pair):
-    return any(sequence[i:i + 2] == pair for i in range(len(sequence) - 1))
+def _strip_bootstrap_pin(arguments):
+    """入口只把 --bootstrap-sha256 留給自己；其餘參數原樣交給 launcher。"""
+    out, skip = [], False
+    for item in arguments:
+        if skip:
+            skip = False
+            continue
+        if item == '--bootstrap-sha256':
+            skip = True
+            continue
+        out.append(item)
+    return out
 
 
-def verify_acceptance(args, program_root, trusted):
-    """核對安裝驗收紀錄；任一不符拋 BoundaryError。回傳 {'sha', 'identity', 'label'}。"""
-    rb.require(isinstance(args.acceptance_sha256, str) and SHA_PATTERN.match(args.acceptance_sha256) is not None,
-               'acceptance_record_invalid')
-    data, identity = read_protected(args.acceptance_record, trusted, 'acceptance_record_untrusted',
-                                    args.acceptance_sha256, 'acceptance_record_mismatch')
+def verify_acceptance(args, program_root):
+    """核對 root 保管的核准設定與實際啟動；任一不符拋 BoundaryError。回傳不可變的核對摘要。"""
+    data, identity = read_root_held(APPROVED_CONFIG, 'approved_config_untrusted')
     try:
         record = json.loads(data.decode('utf-8'))
     except (UnicodeDecodeError, ValueError):
-        raise rb.BoundaryError('acceptance_record_invalid')
-    rb.require(isinstance(record, dict) and set(record) == ACCEPTANCE_KEYS and record['schema'] == ACCEPTANCE_SCHEMA,
-               'acceptance_record_invalid')
-    # 帳號：單帳號模型的核准帳號，就是執行本程式的身分
-    account = record['account']
+        raise rb.BoundaryError('approved_config_invalid')
+    rb.require(isinstance(record, dict) and set(record) == APPROVED_KEYS and record['schema'] == APPROVED_SCHEMA,
+               'approved_config_invalid')
+    # 實際帳號：執行身分（real 與 effective 都要）就是核准帳號
     euid = os.geteuid()
     try:
         name = pwd.getpwuid(euid).pw_name
     except KeyError:
-        raise rb.BoundaryError('acceptance_account_mismatch')
-    rb.require(account == {'uid': euid, 'name': name}, 'acceptance_account_mismatch')
-    # 端點與共同鎖
+        raise rb.BoundaryError('approved_account_mismatch')
+    rb.require(record['account'] == {'uid': euid, 'name': name} and os.getuid() == euid, 'approved_account_mismatch')
+    # 端點、共同鎖、程式摘要
     socket_dir = rb.canonical_absolute(args.socket_dir, 'socket_dir_not_canonical')
     rb.require(record['socketDir'] == socket_dir and record['endpoint'] == f'{socket_dir}/{SOCKET_NAME}'
-               and record['lock'] == f'{socket_dir}/{SOCKET_NAME}.lock', 'acceptance_endpoint_mismatch')
-    rb.require(record['programDigest'] == args.program_digest, 'acceptance_program_mismatch')
-    # 唯一建立端點的 LaunchAgent：受保護的 plist，Label 相符，ProgramArguments 帶著這份紀錄與它的摘要
+               and record['lock'] == f'{socket_dir}/{SOCKET_NAME}.lock', 'approved_endpoint_mismatch')
+    rb.require(record['programDigest'] == args.program_digest, 'approved_program_mismatch')
+    # 完整 LaunchAgent 設定：root 保管、摘要固定、鍵集合受限、執行入口與參數逐字
     agent = record['launchAgent']
-    rb.require(isinstance(agent, dict) and set(agent) == {'label', 'plist'} and isinstance(agent['label'], str)
-               and LABEL_PATTERN.match(agent['label']) is not None, 'acceptance_launch_agent_mismatch')
-    plist_data, _ = read_protected(agent['plist'], trusted, 'acceptance_launch_agent_untrusted')
+    rb.require(isinstance(agent, dict) and set(agent) == {'label', 'plistSha256', 'programArguments'}
+               and isinstance(agent['label'], str) and LABEL_PATTERN.match(agent['label']) is not None
+               and isinstance(agent['plistSha256'], str) and SHA_PATTERN.match(agent['plistSha256']) is not None,
+               'approved_launch_agent_mismatch')
+    plist_data, plist_identity = read_root_held(f"{LAUNCH_AGENTS_DIR}/{agent['label']}.plist",
+                                                'approved_launch_agent_untrusted', agent['plistSha256'],
+                                                'approved_launch_agent_mismatch')
     try:
         plist = plistlib.loads(plist_data)
     except Exception:  # noqa: BLE001
-        raise rb.BoundaryError('acceptance_launch_agent_mismatch')
-    arguments = plist.get('ProgramArguments') if isinstance(plist, dict) else None
-    rb.require(isinstance(plist, dict) and plist.get('Label') == agent['label'] and isinstance(arguments, list)
-               and all(isinstance(item, str) for item in arguments)
-               and _contains(arguments, ['--acceptance-record', args.acceptance_record])
-               and _contains(arguments, ['--acceptance-sha256', args.acceptance_sha256])
-               and _contains(arguments, ['--socket-dir', socket_dir])
-               and _contains(arguments, ['--program-digest', args.program_digest]), 'acceptance_launch_agent_mismatch')
-    # 維護入口：每一個都存在且內容相符；必須包含本程式的持鎖回收入口
-    entries = record['maintenanceEntries']
-    rb.require(isinstance(entries, list) and entries, 'acceptance_maintenance_mismatch')
-    names = set()
-    for entry in entries:
-        rb.require(isinstance(entry, dict) and set(entry) == {'name', 'path', 'sha256'}
-                   and isinstance(entry['name'], str) and entry['name'] and entry['name'] not in names
-                   and isinstance(entry['sha256'], str) and SHA_PATTERN.match(entry['sha256']) is not None,
-                   'acceptance_maintenance_mismatch')
-        names.add(entry['name'])
-        read_protected(entry['path'], trusted, 'acceptance_maintenance_untrusted', entry['sha256'],
-                       'acceptance_maintenance_mismatch')
-    launcher = str(Path(program_root) / 'reader_launch.py')
-    rb.require(any(entry['name'] == RECLAIM_ENTRY and entry['path'] == launcher for entry in entries),
-               'acceptance_maintenance_mismatch')
-    # 每一項驗收都要是 pass，並記錄由誰、何時驗收
+        raise rb.BoundaryError('approved_launch_agent_mismatch')
+    program = agent['programArguments']
+    entry = [ENTRY_INTERPRETER, str(Path(program_root) / 'reader_entry.pl'), 'service']
+    rb.require(isinstance(plist, dict) and set(plist) <= PLIST_KEYS and plist.get('Label') == agent['label']
+               and isinstance(program, list) and all(isinstance(item, str) for item in program)
+               and plist.get('ProgramArguments') == program and program[:3] == entry
+               and '--reclaim' not in program and '--check-only' not in program, 'approved_launch_agent_mismatch')
+    # 核准的維護呼叫方式：只有持鎖回收，argv 必須是同一條入口鏈加 --reclaim
+    maintenance = record['maintenance']
+    rb.require(isinstance(maintenance, list) and len(maintenance) == 1 and isinstance(maintenance[0], dict)
+               and maintenance[0] == {'name': RECLAIM_ENTRY, 'programArguments': program + ['--reclaim']},
+               'approved_maintenance_mismatch')
+    # 實際收到的參數：必須與核准的 LaunchAgent（或核准的維護呼叫）逐字相同
+    launched = _strip_bootstrap_pin(program[3:])
+    invocation = getattr(args, 'invocation', None)
+    # 另外接受核准的持鎖回收呼叫（＋--reclaim）與只驗不啟動的檢查（＋--check-only，不 bind、不送 GO）
+    rb.require(invocation is not None
+               and invocation in (launched, launched + ['--reclaim'], launched + ['--check-only']),
+               'approved_invocation_mismatch')
     rb.require(isinstance(record['acceptance'], dict) and set(record['acceptance']) == ACCEPTANCE_ITEMS
                and all(value == 'pass' for value in record['acceptance'].values())
                and all(isinstance(record[key], str) and record[key].strip() for key in ('acceptedBy', 'acceptedAt')),
                'acceptance_incomplete')
-    return {'sha': args.acceptance_sha256, 'identity': identity, 'label': agent['label']}
+    return (_sha(data), identity, _sha(plist_data), plist_identity, agent['label'])
 
 
 def prepare(args, probe=rb.volume_identity, timeout=60.0, program_root=HERE, state=None):
@@ -583,7 +602,7 @@ def prepare(args, probe=rb.volume_identity, timeout=60.0, program_root=HERE, sta
 
     checkpoint()
     rb.require(program_digest(program_root, trusted) == args.program_digest, 'program_digest_mismatch')
-    acceptance = verify_acceptance(args, program_root, trusted)  # 驗收紀錄缺失或不符：在碰卷與端點之前就拒絕
+    acceptance = verify_acceptance(args, program_root)  # 核准設定缺失或不符：在碰卷與端點之前就拒絕
     pin = verify_upstream(Path(program_root) / 'upstream')
     verify_executable(node, args.node_sha256, trusted)
     verify_executable(python, args.python_sha256, trusted)
@@ -592,7 +611,7 @@ def prepare(args, probe=rb.volume_identity, timeout=60.0, program_root=HERE, sta
     checkpoint()
     state = {} if state is None else state
     state.update(worker=None, endpoint=None, mountFd=None, ancestors=[], acceptance=acceptance,
-                 acceptanceCheck=(args, program_root, trusted))
+                 acceptanceCheck=(args, program_root))
     chain, ident = open_mount(mount, args.volume_uuid, deadline, probe)
     state['ancestors'], state['mountFd'] = list(chain[:-1]), chain[-1]  # 取得當下就登記，任何失敗都由收尾釋放
     try:
@@ -871,12 +890,12 @@ def verify_endpoint_premise(state, endpoint_expected):
     - reader lock：由本程序持有；
     - 端點（endpoint_expected 為真時）：名稱上是本次取樣的 socket，owner 是本身分、mode 0660；
       沒有端點時（bind 之前）名稱上不得有任何殘留項目。
-    另外每次都重新核對安裝驗收紀錄（同一份、內容仍相符）；沒有紀錄或不符就拒絕（`acceptance_*`）。
+    另外每次都重新核對 root 保管的核准設定（同一份、內容與 plist 仍相符）；沒有或不符就拒絕。
     端點身分（LOCAL_PEERPID）另由 confirm_endpoint 證明。"""
     check = state.get('acceptanceCheck')
-    rb.require(check is not None and state.get('acceptance') is not None, 'acceptance_record_missing')
+    rb.require(check is not None and state.get('acceptance') is not None, 'approved_config_missing')
     again = verify_acceptance(*check)
-    rb.require(again == state['acceptance'], 'acceptance_record_changed')
+    rb.require(again == state['acceptance'], 'approved_config_changed')
     endpoint = state['endpoint']
     try:
         endpoint.directory_identity()
@@ -933,14 +952,20 @@ def log(message, deadline):
     while True:
         done, status = os.waitpid(pid, os.WNOHANG)
         if done:
-            return not killed and os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
+            # 只有在期限前觀察到「自行寫完並正常結束」才算確認
+            return not killed and time.monotonic() <= deadline and os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
         now = time.monotonic()
+        if now >= kill_at and not killed:
+            # 不論是準時到達終止時點，還是父行程延遲到期限後才再次執行，都先終止未完成的寫入者
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            killed = True
+            continue
         if now >= deadline:
             UNREAPED_LOG_WRITERS.append(pid)
             return False
-        if now >= kill_at and not killed:
-            os.kill(pid, signal.SIGKILL)
-            killed = True
         time.sleep(0.002)
 
 
@@ -1012,7 +1037,11 @@ def finish(state, child, deadline=None, stop_code=None, extra=()):
     for label, process in processes:
         try:
             process.wait(timeout=max(0.0, deadline - time.monotonic()))
-            report.append(f'{label} pid={process.pid} reaped; descriptors passed to it released by exit')
+            if time.monotonic() <= deadline:
+                report.append(f'{label} pid={process.pid} reaped; descriptors passed to it released by exit')
+            else:  # 期限後才觀察到結束：不算期限內確認
+                report.append(f'{label} pid={process.pid} exit not confirmed before cleanup deadline; descriptors '
+                              f'passed at spawn (holding at deadline unknown): {passed[label]}')
         except subprocess.TimeoutExpired:
             report.append(f'{label} pid={process.pid} not reaped by deadline; descriptors passed at spawn '
                           f'(current holding unknown): {passed[label]}')
@@ -1031,7 +1060,10 @@ def finish(state, child, deadline=None, stop_code=None, extra=()):
     if stop_code:
         report.insert(0, f'stop={stop_code}')
     state['report'] = report
-    incomplete = any('not reaped' in item or 'unknown' in item or 'release-failed' in item for item in report)
+    if state.get('ready') == 'published-then-stopped':
+        report.append('ready published, then the service stopped during publication')
+    incomplete = any('not reaped' in item or 'unknown' in item or 'release-failed' in item or 'not confirmed' in item
+                     for item in report)
     log(('MONITOR_READER_CLEANUP_INCOMPLETE ' if incomplete else 'MONITOR_READER_CLEANUP ') + '; '.join(report), deadline)
     return report
 
@@ -1063,28 +1095,43 @@ def confirm_endpoint(endpoint, child, timeout=5.0):
         return False
 
 
+def _service_stopped(status, child):
+    """不等待地讀完狀態 pipe，回傳停止的原因（STOP 行、EOF、子行程退出、停止請求），沒有則 None。"""
+    eof = status.drain()
+    if status.stop_code() is not None:
+        return 'stop-reported'
+    if eof:
+        return 'status-closed'
+    if child.poll() is not None:
+        return 'service-exited'
+    if CONTROL['requested'] is not None:
+        return 'stop-requested'
+    return None
+
+
 def await_serving_and_publish(status, child, deadline):
-    """GO 之後的單一狀態轉移：服務確認（SERVING）、停止（STOP 行、停止請求、子行程退出）與 READY 發布。
-    每一輪都在擋下停止訊號的狀態下，先讀完狀態 pipe 已到的資料，再依序判斷：
-      已收到 STOP、子行程已退出、或有停止請求 → 'stopped'（不宣告 READY，由監督迴圈轉送停止與收尾）；
-      已收到 SERVING → 在同一個遮罩區間內發布 READY，回傳 'published'（日誌未確認寫出時回傳 'published-unconfirmed'）；
-      期限到仍兩者皆無 → 拋 service_not_serving（GO 已送出：收尾結束服務，不宣告 READY）。
-    發布與判斷之間不會插入訊號處理；遮罩解除後才記錄的停止請求屬於 READY 之後的停止。"""
+    """GO 之後的單一狀態轉移，停止、退出與 READY 發布共用同一個絕對期限 deadline：
+    1. 每一輪先核期限，再在擋下停止訊號的狀態下讀完狀態 pipe：已停止（STOP、EOF、退出、停止請求）→ 回傳
+       'stopped'（不宣告 READY）；已收到 SERVING → 進入發布；
+    2. 發布：READY 由有界的寫入者在同一個 deadline 內寫出（不另給時間）；期限內未確認寫完 → 拋
+       ready_not_published（收尾結束服務、不算就緒）；
+    3. 寫完後立刻再讀一次：發布期間服務已回報停止或退出時，回傳 'published-then-stopped'，由監督迴圈收尾，
+       收尾紀錄如實寫明（READY 之後隨即停止）。
+    提交點是步驟 2 開始寫入的那一刻：之前的停止一律優先；之後的停止屬於 READY 之後的停止，不會被吞掉。"""
     while True:
+        if time.monotonic() >= deadline:
+            raise rb.BoundaryError('service_not_serving')
         previous = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
         try:
-            eof = status.drain()
-            lines = status.lines()
-            if status.stop_code() is not None or eof or child.poll() is not None or CONTROL['requested'] is not None:
+            if _service_stopped(status, child) is not None:
                 return 'stopped'
-            if 'SERVING' in lines:
-                return 'published' if log('MONITOR_READER_READY', time.monotonic() + 0.5) else 'published-unconfirmed'
+            if 'SERVING' in status.lines():
+                if not log('MONITOR_READER_READY', deadline):
+                    raise rb.BoundaryError('ready_not_published')
+                return 'published-then-stopped' if _service_stopped(status, child) is not None else 'published'
         finally:
             signal.pthread_sigmask(signal.SIG_SETMASK, previous)
-        left = deadline - time.monotonic()
-        if left <= 0:
-            raise rb.BoundaryError('service_not_serving')
-        select.select([status.fd], [], [], min(0.2, left))
+        select.select([status.fd], [], [], max(0.0, min(0.2, deadline - time.monotonic())))
 
 
 def supervise(state, spawn=subprocess.Popen, ready_timeout=30.0, stop_grace=STOP_GRACE):
@@ -1178,7 +1225,8 @@ def reclaim(args, program_root=HERE):
     try:
         rb.require(trusted and rb.UNKNOWN_UID not in trusted, 'trusted_uids_invalid')
         rb.require(program_digest(str(program_root), trusted) == args.program_digest, 'program_digest_mismatch')
-        verify_acceptance(args, str(program_root), trusted)
+        rb.require(args.invocation and args.invocation[-1] == '--reclaim', 'approved_invocation_mismatch')
+        verify_acceptance(args, str(program_root))
         endpoint = ReaderEndpoint(rb.canonical_absolute(args.socket_dir, 'socket_dir_not_canonical'), args.socket_group,
                                   args.allowed_uid, name=SOCKET_NAME, timeout=SERVICE_TIMEOUT)
         endpoint.open_directory()

@@ -134,19 +134,23 @@ sub run_tool {
     my $select = IO::Select->new($out, $err);
     my (%buffer, $deadline) = ();
     $deadline = time + 60;
+    my $fail = sub { kill 'KILL', $pid; waitpid($pid, 0); refuse($code); };
     while ($select->count) {
-        refuse($code) if time > $deadline;
+        $fail->() if time > $deadline;
         for my $handle ($select->can_read(5)) {
             my $got = sysread($handle, my $chunk, 65536);
-            if (!$got) { $select->remove($handle); next; }
+            $fail->() unless defined $got;   # 讀取錯誤不是 EOF：輸出不完整，拒絕
+            if ($got == 0) { $select->remove($handle); next; }
             $buffer{$handle == $out ? 'out' : 'err'} .= $chunk;
         }
     }
-    waitpid($pid, 0);
+    refuse($code) unless waitpid($pid, 0) == $pid;
     my $status = $?;
     # 診斷（stderr）與結果（stdout）分開收：結束碼不是 0、或 stderr 有任何內容，都視為工具失敗。
     refuse($code) unless $status == 0 && ($buffer{err} // '') eq '';
-    return split /\n/, ($buffer{out} // '');
+    my $text = $buffer{out} // '';
+    refuse($code) unless $text eq '' || substr($text, -1) eq "\n";  # 最後一行不完整：輸出被截斷
+    return split /\n/, $text;
 }
 
 # ---- 檔案系統所有權 -----------------------------------------------------------------
@@ -349,15 +353,20 @@ sub macho_slices {
         my %slice = (cpu => $cpu, subtype => $subtype & 0x00ffffff, filetype => $filetype, deps => [], rpaths => [],
                      dylinkers => [], environment => 0);
         my $position = 0;
+        my $align = $magic == 0xfeedfacf ? 8 : 4;
         for (1 .. $ncmds) {
             refuse('runtime_dependency_unreadable') if $position + 8 > length $commands;
             my ($cmd, $cmdsize) = unpack('V V', substr($commands, $position, 8));
-            refuse('runtime_dependency_unreadable') if $cmdsize < 8 || $position + $cmdsize > length $commands;
+            # 每條 load command：至少 8 bytes、依架構對齊、完整落在 sizeofcmds 內
+            refuse('runtime_dependency_unreadable')
+                if $cmdsize < 8 || $cmdsize % $align || $position + $cmdsize > length $commands;
             if ($DYLIB_COMMANDS{$cmd} || $cmd == $LC_RPATH || $cmd == $LC_LOAD_DYLINKER || $cmd == $LC_DYLD_ENVIRONMENT) {
+                my $minimum = $DYLIB_COMMANDS{$cmd} ? 24 : 12;  # dylib_command／其餘含字串的指令的固定欄位長度
+                refuse('runtime_dependency_unreadable') if $cmdsize < $minimum;
                 my $name_offset = unpack('V', substr($commands, $position + 8, 4));
-                refuse('runtime_dependency_unreadable') if $name_offset >= $cmdsize;
+                refuse('runtime_dependency_unreadable') if $name_offset < $minimum || $name_offset >= $cmdsize;
                 my $name = substr($commands, $position + $name_offset, $cmdsize - $name_offset);
-                $name =~ s/\0.*//s;
+                refuse('runtime_dependency_unreadable') unless $name =~ s/\0.*//s && length $name;  # 必須在指令內以 NUL 結尾
                 if ($cmd == $LC_RPATH) { push @{ $slice{rpaths} }, $name }
                 elsif ($cmd == $LC_LOAD_DYLINKER) { push @{ $slice{dylinkers} }, $name }
                 elsif ($cmd == $LC_DYLD_ENVIRONMENT) { $slice{environment}++ }
@@ -365,6 +374,7 @@ sub macho_slices {
             }
             $position += $cmdsize;
         }
+        refuse('runtime_dependency_unreadable') unless $position == $sizeofcmds;  # 逐條消耗的總長必須恰好等於 sizeofcmds
         push @slices, \%slice;
     }
     close $fh;
@@ -413,16 +423,16 @@ sub system_present {
     for my $line (@lines) {
         if ($line =~ /^(\/\S+) \[(arm64e?)\]:$/) {
             refuse('runtime_dependency_unverifiable') unless $requested{$1} && !$found{$1};
-            refuse('runtime_dependency_unverifiable') if defined $current && $stage < 2;  # 前一區段不完整
+            refuse('runtime_dependency_unverifiable') if defined $current && $stage < 3;  # 前一區段不完整
             ($current, $stage) = ($1, 0);
             $found{$1} = 1;
         } elsif (defined $current && $stage == 0 && $line =~ /^ {4}-linked_dylibs:$/) {
             $stage = 1;
         } elsif (defined $current && $stage == 1 && $line =~ /^ {8}attributes +load path$/) {
             $stage = 2;
+        } elsif (defined $current && $stage >= 2 && $line =~ m{^ {8}(?:re-export|upward|weak-link|delay-init)? +/\S+$}) {
+            $stage = 3;                 # 至少一行相依才算完整（每個系統映像至少連到 libSystem 的組成）
             $complete{$current} = 1;
-        } elsif (defined $current && $stage == 2 && $line =~ m{^ {8}(?:re-export|upward|weak-link|delay-init)? +/\S+$}) {
-            next;
         } else {
             print STDERR "READER_LAUNCH_DETAIL unexpected dyld_info output: $line\n";
             refuse('runtime_dependency_unverifiable');

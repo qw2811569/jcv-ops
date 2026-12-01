@@ -95,49 +95,56 @@ def enforced(path):
         os.close(descriptor)
 
 
-def make_acceptance(base, socket_dir, program_root, program_digest, change=None, items=None, plist_change=None):
-    """隔離的合成驗收紀錄（只給測試用，放在暫存目錄、由本身分擁有）：plist、紀錄與維護入口。
-    回傳 (紀錄路徑, 摘要)。正式紀錄由 HA 驗收後產生，本程式與測試都不產生。"""
+def make_approved(base, socket_dir, program_root, program_digest, invocation, change=None, items=None,
+                  plist_change=None, bootstrap_sha='0' * 64):
+    """隔離的合成核准設定（只給測試用）：在暫存目錄裡模擬「root 保管的設定目錄」與「LaunchAgents 目錄」。
+    測試以 use_approved() 把程式裡寫死的位置與保管者暫時指到這裡（不經參數）；正式設定由 HA 驗收後產生。
+    invocation 是 launcher 實際收到的參數；LaunchAgent 的 ProgramArguments 是完整的入口鏈。回傳設定位置。"""
     base = Path(base)
-    base.mkdir(parents=True, exist_ok=True)
-    os.chmod(base, 0o755)  # 受保護：他人不可寫（不依賴執行環境的 umask）
-    record_path = base / 'acceptance.json'
-    plist_path = base / 'agent.plist'
+    config_dir, agents_dir = base / 'config', base / 'agents'
+    for directory in (base, config_dir, agents_dir):
+        directory.mkdir(parents=True, exist_ok=True)
+        os.chmod(directory, 0o755)
+    label = 'test.ops53.reader'
+    program = [rl.ENTRY_INTERPRETER, str(Path(program_root) / 'reader_entry.pl'), 'service', *invocation,
+               '--bootstrap-sha256', bootstrap_sha]
+    agent = {'Label': label, 'ProgramArguments': program, 'RunAtLoad': True}
+    agent.update(plist_change or {})
+    plist_bytes = plistlib.dumps(agent)
+    (agents_dir / f'{label}.plist').write_bytes(plist_bytes)
+    os.chmod(agents_dir / f'{label}.plist', 0o644)
     socket_dir = str(socket_dir)
-    launcher = str(Path(program_root) / 'reader_launch.py')
-    record = {'schema': rl.ACCEPTANCE_SCHEMA, 'account': {'uid': ME, 'name': pwd.getpwuid(ME).pw_name},
-              'launchAgent': {'label': 'test.ops53.reader', 'plist': str(plist_path)},
+    record = {'schema': rl.APPROVED_SCHEMA, 'account': {'uid': ME, 'name': pwd.getpwuid(ME).pw_name},
+              'launchAgent': {'label': label, 'plistSha256': hashlib.sha256(plist_bytes).hexdigest(),
+                              'programArguments': program},
               'socketDir': socket_dir, 'endpoint': f'{socket_dir}/reader.sock', 'lock': f'{socket_dir}/reader.sock.lock',
               'programDigest': program_digest,
-              'maintenanceEntries': [{'name': rl.RECLAIM_ENTRY, 'path': launcher, 'sha256': sha_file(launcher)}],
+              'maintenance': [{'name': rl.RECLAIM_ENTRY, 'programArguments': program + ['--reclaim']}],
               'acceptance': items or {name: 'pass' for name in rl.ACCEPTANCE_ITEMS},
               'acceptedBy': 'synthetic-fixture', 'acceptedAt': '2026-12-01T00:00:00+0800'}
     record.update(change or {})
-    data = json.dumps(record, sort_keys=True).encode()
-    record_path.write_bytes(data)
-    os.chmod(record_path, 0o644)
-    digest = hashlib.sha256(data).hexdigest()
-    agent = {'Label': 'test.ops53.reader',
-             'ProgramArguments': ['/usr/bin/perl', 'reader_entry.pl', 'service', '--socket-dir', socket_dir,
-                                  '--program-digest', program_digest, '--acceptance-record', str(record_path),
-                                  '--acceptance-sha256', digest]}
-    agent.update(plist_change or {})
-    plist_path.write_bytes(plistlib.dumps(agent))
-    os.chmod(plist_path, 0o644)
-    return str(record_path), digest
+    config = config_dir / 'approved.json'
+    config.write_bytes(json.dumps(record, sort_keys=True).encode())
+    os.chmod(config, 0o644)
+    return {'config': str(config), 'agents': str(agents_dir), 'owners': sorted({0, ME})}
 
 
-def acceptance_state(base, endpoint_dir, digest='0' * 64, **options):
-    """EndpointPremise／SupervisorHandover 用：程式根是暫存目錄裡的 reader_launch.py 複本。"""
-    program = Path(base) / 'prog'
-    program.mkdir(parents=True, exist_ok=True)
-    os.chmod(program, 0o755)
-    shutil.copy2(HERE / 'reader_launch.py', program / 'reader_launch.py')
-    os.chmod(program / 'reader_launch.py', 0o644)
-    record, sha = make_acceptance(Path(base) / 'accept', endpoint_dir, program, digest, **options)
-    args = SimpleNamespace(acceptance_record=record, acceptance_sha256=sha, socket_dir=str(endpoint_dir),
-                           program_digest=digest)
-    check = (args, str(program), frozenset(TRUSTED))
+def use_approved(test, location):
+    """把寫死的核准設定位置與保管者，在本測試行程內暫時指向合成 fixture（不是參數；正式入口沒有這條路）。"""
+    saved = (rl.APPROVED_CONFIG, rl.LAUNCH_AGENTS_DIR, rl.APPROVED_OWNERS)
+    rl.APPROVED_CONFIG, rl.LAUNCH_AGENTS_DIR = location['config'], location['agents']
+    rl.APPROVED_OWNERS = frozenset(location['owners'])
+    test.addCleanup(lambda: (setattr(rl, 'APPROVED_CONFIG', saved[0]), setattr(rl, 'LAUNCH_AGENTS_DIR', saved[1]),
+                             setattr(rl, 'APPROVED_OWNERS', saved[2])))
+
+
+def acceptance_state(test, base, endpoint_dir, digest='0' * 64):
+    """EndpointPremise／SupervisorHandover 用：核准設定指向合成 fixture，回傳已核對的 state 片段。"""
+    invocation = ['--socket-dir', str(endpoint_dir), '--program-digest', digest]
+    location = make_approved(Path(base) / 'approved', endpoint_dir, HERE, digest, invocation)
+    use_approved(test, location)
+    args = SimpleNamespace(socket_dir=str(endpoint_dir), program_digest=digest, invocation=invocation)
+    check = (args, str(HERE))
     return {'acceptance': rl.verify_acceptance(*check), 'acceptanceCheck': check}
 
 
@@ -563,6 +570,34 @@ class EntryDependencies(Codes, unittest.TestCase):
                                 capture_output=True, timeout=60)
         self.assertEqual(result.stderr.decode().strip(), 'READER_LAUNCH_REFUSED runtime_dependency_unreadable')
 
+    def test_load_command_structure_and_total_length_are_verified(self):
+        import struct
+        base = bytearray(macho(['/usr/lib/libSystem.B.dylib']))
+        ncmds, sizeofcmds = struct.unpack_from('<II', base, 16)
+        cmdsize = struct.unpack_from('<I', base, 32 + 4)[0]
+        cases = []
+        longer = bytearray(base) + b'\0' * 8   # sizeofcmds 比逐條消耗的總長多
+        struct.pack_into('<I', longer, 20, sizeofcmds + 8)
+        cases.append(longer)
+        misaligned = bytearray(base)             # cmdsize 不是 8 的倍數
+        struct.pack_into('<I', misaligned, 32 + 4, cmdsize - 4)
+        struct.pack_into('<I', misaligned, 20, cmdsize - 4)
+        cases.append(misaligned[:32 + cmdsize - 4])
+        unterminated = bytearray(base)           # 相依名稱在指令內沒有 NUL 結尾
+        name_start = 32 + 24
+        unterminated[name_start:32 + cmdsize] = b'A' * (cmdsize - 24)
+        cases.append(unterminated)
+        short_offset = bytearray(base)           # 名稱位移落在固定欄位內
+        struct.pack_into('<I', short_offset, 32 + 8, 8)
+        cases.append(short_offset)
+        for data in cases:
+            self.python.write_bytes(bytes(data))
+            result = subprocess.run([PERL, str(HERE / 'reader_entry.pl'), 'digest', '--trusted-uid', '0', '--trusted-uid',
+                                     str(ME), '--path', str(self.prefix), '--python', str(self.python)],
+                                    capture_output=True, timeout=60)
+            self.assertEqual(result.stderr.decode().strip(), 'READER_LAUNCH_REFUSED runtime_dependency_unreadable')
+        self.assertEqual(ncmds, 1)
+
     def test_fat_slice_outside_the_file_is_refused(self):
         data = bytearray(macho(['/usr/lib/libSystem.B.dylib'], fat=True))
         data[8 + 12:8 + 16] = (1 << 20).to_bytes(4, 'big')  # 第一個 slice 的長度超出檔案
@@ -832,6 +867,61 @@ class SupervisorCleanup(Codes, unittest.TestCase):
         time.sleep(0.5)
         self.assertEqual(state['released']['lock'], rl.NOT_CONFIRMED)
 
+    def test_a_late_supervisor_still_kills_the_unfinished_log_writer(self):
+        # 父行程延遲到期限之後才再次檢查：仍先終止寫入者，再以剩下的（零）時間回收。
+        killed = []
+        original_kill, original_sleep = rl.os.kill, rl.time.sleep
+        rl.os.kill = lambda pid, sig: (killed.append(sig), original_kill(pid, sig))
+        rl.time.sleep = lambda seconds: original_sleep(0.6)  # 模擬父行程被延遲
+        self.addCleanup(setattr, rl.os, 'kill', original_kill)
+        self.addCleanup(setattr, rl.time, 'sleep', original_sleep)
+        r, w = os.pipe()
+        os.set_blocking(w, False)
+        try:
+            while True:
+                os.write(w, b'x' * 4096)
+        except BlockingIOError:
+            pass
+        os.set_blocking(w, True)
+        saved = os.dup(2)
+        os.dup2(w, 2)
+        try:
+            ok = rl.log('blocked', time.monotonic() + 0.3)
+        finally:
+            os.dup2(saved, 2)
+            os.close(saved)
+            os.close(w)
+            os.close(r)
+        rl.os.kill, rl.time.sleep = original_kill, original_sleep
+        self.assertFalse(ok)
+        self.assertIn(signal.SIGKILL, killed)
+        for _ in range(100):
+            rl._reap_log_writers()
+            if not rl.UNREAPED_LOG_WRITERS:
+                break
+            time.sleep(0.01)
+        self.assertEqual(rl.UNREAPED_LOG_WRITERS, [])
+
+    def test_a_process_reaped_after_the_deadline_is_not_reported_reaped(self):
+        class Late:
+            pid = 4343
+
+            def poll(self):
+                return 0
+
+            def kill(self):
+                pass
+
+            def wait(self, timeout=None):
+                time.sleep(0.3)  # 觀察到結束時已過期限
+                return 0
+        self.capture_log()
+        state = {'worker': None, 'endpoint': None, 'mountFd': None}
+        report = rl.finish(state, Late(), deadline=time.monotonic() + 0.1)
+        self.assertTrue(any(item.startswith('service pid=4343 exit not confirmed before cleanup deadline') for item in report),
+                        report)
+        self.assertFalse(any('pid=4343 reaped' in item for item in report))
+
     def test_a_close_thread_that_starts_after_the_deadline_does_not_close(self):
         box = {}
         closed = []
@@ -963,7 +1053,7 @@ class EndpointPremise(Codes, unittest.TestCase):
         self.endpoint.open_directory()
         self.endpoint.acquire()
         self.addCleanup(self.release)
-        self.state = {'endpoint': self.endpoint, **acceptance_state(self.base, self.base / 'r')}
+        self.state = {'endpoint': self.endpoint, **acceptance_state(self, self.base, self.base / 'r')}
 
     def release(self):
         rl.close_registered({'endpoint': self.endpoint})
@@ -1035,25 +1125,28 @@ class EndpointPremise(Codes, unittest.TestCase):
         self.addCleanup(other.close)
         self.assertEqual(self.refused(True), 'endpoint_premise_endpoint')
 
-    def test_missing_or_changed_acceptance_record_is_refused(self):
-        self.assertEqual(self._code({'endpoint': self.endpoint}), 'acceptance_record_missing')
-        args = self.state['acceptanceCheck'][0]
-        record = Path(args.acceptance_record)
-        record.write_bytes(record.read_bytes() + b' ')  # 啟動後紀錄被改：摘要不符
-        self.assertEqual(self.refused(False), 'acceptance_record_mismatch')
+    def test_missing_or_changed_approved_config_is_refused(self):
+        self.assertEqual(self._code({'endpoint': self.endpoint}), 'approved_config_missing')
+        config = Path(rl.APPROVED_CONFIG)
+        record = json.loads(config.read_text())
+        record['acceptedAt'] = '2026-12-02T00:00:00+0800'  # 啟動後設定被換成另一份（仍合法）：不是同一份
+        config.write_text(json.dumps(record))
+        self.assertEqual(self.refused(False), 'approved_config_changed')
 
     def test_there_is_no_flag_or_argument_that_skips_the_premise(self):
         import inspect
         self.assertEqual(list(inspect.signature(rl.verify_endpoint_premise).parameters), ['state', 'endpoint_expected'])
         source = inspect.getsource(rl.parse) + inspect.getsource(rl.supervise)
-        for word in ('accepted', 'premise', 'exclusiv', 'skip', 'force', 'no-acceptance', 'insecure'):
+        for word in ('accepted', 'premise', 'exclusiv', 'skip', 'force', 'no-acceptance', 'insecure', 'approved',
+                     'acceptance', 'config'):
             self.assertNotIn(f'--{word}', source)
         self.assertNotIn('exclusivity_accepted', source)
 
 
-class AcceptanceRecord(Codes, unittest.TestCase):
-    """安裝驗收紀錄：受保護、綁定核准帳號／端點／共同鎖／LaunchAgent／維護入口，每項驗收都是 pass 才接受。
-    只用隔離的合成 fixture；不產生正式紀錄。"""
+class ApprovedConfig(Codes, unittest.TestCase):
+    """root 保管的核准設定：寫死的位置與保管者；綁定實際帳號、完整 LaunchAgent（摘要、鍵集合、執行入口與參數
+    逐字）、實際收到的參數、端點、共同鎖、程式摘要、持鎖回收的呼叫方式；每項驗收都是 pass 才接受。
+    只用隔離的合成 fixture（位置與保管者在測試行程內暫時改指）；不產生正式設定。"""
 
     def setUp(self):
         fixed_umask(self)
@@ -1063,80 +1156,110 @@ class AcceptanceRecord(Codes, unittest.TestCase):
         if not enforced(str(self.base))[1]:
             self.skipTest('暫存目錄所在檔案系統不執行所有權')
         self.socket_dir = self.base / 'r'
-        self.program = self.base / 'prog'
-        self.program.mkdir()
-        shutil.copy2(HERE / 'reader_launch.py', self.program / 'reader_launch.py')
-        os.chmod(self.program / 'reader_launch.py', 0o644)
+        self.invocation = ['--socket-dir', str(self.socket_dir), '--program-digest', '0' * 64]
 
-    def check(self, record=None, sha=None, digest='0' * 64, socket_dir=None):
-        if record is None:
-            record, sha = make_acceptance(self.base / 'a', self.socket_dir, self.program, digest)
-        args = SimpleNamespace(acceptance_record=record, acceptance_sha256=sha,
-                               socket_dir=str(socket_dir or self.socket_dir), program_digest=digest)
-        return rl.verify_acceptance(args, str(self.program), frozenset(TRUSTED))
+    def build(self, invocation=None, **options):
+        location = make_approved(self.base / 'approved', self.socket_dir, HERE, '0' * 64,
+                                 invocation if invocation is not None else self.invocation, **options)
+        use_approved(self, location)
+        return location
+
+    def check(self, invocation=None, digest='0' * 64):
+        args = SimpleNamespace(socket_dir=str(self.socket_dir), program_digest=digest,
+                               invocation=invocation if invocation is not None else list(self.invocation))
+        return rl.verify_acceptance(args, str(HERE))
 
     def refused(self, **kwargs):
         with self.assertRaises(rb.BoundaryError) as caught:
             self.check(**kwargs)
         return caught.exception.code
 
-    def build(self, **options):
-        return make_acceptance(self.base / 'a', self.socket_dir, self.program, '0' * 64, **options)
+    def test_a_complete_matching_config_is_accepted_for_the_service_and_the_reclaim_call(self):
+        self.build()
+        self.assertEqual(self.check()[-1], 'test.ops53.reader')
+        self.check(invocation=self.invocation + ['--reclaim'])
+        self.check(invocation=self.invocation + ['--check-only'])
 
-    def test_a_complete_matching_record_is_accepted(self):
-        result = self.check()
-        self.assertEqual(result['label'], 'test.ops53.reader')
+    def test_the_production_location_and_custodian_are_fixed(self):
+        self.assertEqual(rl.APPROVED_CONFIG, '/Library/Application Support/jcv-ops/ops53-reader-approved.json')
+        self.assertEqual(rl.APPROVED_OWNERS, frozenset({0}))
+        self.assertEqual(rl.LAUNCH_AGENTS_DIR, '/Library/LaunchAgents')
 
-    def test_missing_unprotected_or_mismatched_record_is_refused(self):
-        record, sha = self.build()
-        self.assertEqual(self.refused(record=str(self.base / 'missing.json'), sha=sha), 'acceptance_record_untrusted')
-        self.assertEqual(self.refused(record=record, sha='0' * 64), 'acceptance_record_mismatch')
-        self.assertEqual(self.refused(record=record, sha='not-a-sha'), 'acceptance_record_invalid')
-        os.chmod(record, 0o666)  # 他人可寫：不受保護
-        self.assertEqual(self.refused(record=record, sha=sha), 'acceptance_record_untrusted')
-        os.chmod(record, 0o644)
-        link = self.base / 'link.json'
-        link.symlink_to(record)
-        self.assertEqual(self.refused(record=str(link), sha=sha), 'acceptance_record_untrusted')
-        hard = self.base / 'a' / 'hard.json'
-        os.link(record, hard)  # 第二個連結：不是單一、受控的紀錄
-        self.assertEqual(self.refused(record=record, sha=sha), 'acceptance_record_untrusted')
+    def test_config_not_held_by_the_custodian_or_unprotected_is_refused(self):
+        location = self.build()
+        rl.APPROVED_OWNERS = frozenset({0})  # 合成檔由本身分擁有：保管者只有 root 時一律拒絕（呼叫者無法自填）
+        if ME != 0:
+            self.assertEqual(self.refused(), 'approved_config_untrusted')
+        rl.APPROVED_OWNERS = frozenset(location['owners'])
+        os.chmod(location['config'], 0o666)
+        self.assertEqual(self.refused(), 'approved_config_untrusted')
+        os.chmod(location['config'], 0o644)
+        os.chmod(Path(location['config']).parent, 0o775)  # 直屬目錄他人可寫
+        self.assertEqual(self.refused(), 'approved_config_untrusted')
+        os.chmod(Path(location['config']).parent, 0o755)
+        os.link(location['config'], Path(location['config']).parent / 'second')
+        self.assertEqual(self.refused(), 'approved_config_untrusted')
+        os.unlink(Path(location['config']).parent / 'second')
+        os.unlink(location['config'])
+        self.assertEqual(self.refused(), 'approved_config_untrusted')
 
-    def test_wrong_account_endpoint_lock_or_program_is_refused(self):
-        for change, code in [({'account': {'uid': ME + 1, 'name': 'someone'}}, 'acceptance_account_mismatch'),
-                             ({'socketDir': '/elsewhere'}, 'acceptance_endpoint_mismatch'),
-                             ({'endpoint': f'{self.socket_dir}/other.sock'}, 'acceptance_endpoint_mismatch'),
-                             ({'lock': f'{self.socket_dir}/other.lock'}, 'acceptance_endpoint_mismatch'),
-                             ({'programDigest': '1' * 64}, 'acceptance_program_mismatch'),
-                             ({'schema': 'other'}, 'acceptance_record_invalid'),
-                             ({'extra': 1}, 'acceptance_record_invalid')]:
-            record, sha = self.build(change=change)
-            self.assertEqual(self.refused(record=record, sha=sha), code, change)
+    def test_wrong_account_endpoint_lock_program_or_shape_is_refused(self):
+        for change, code in [({'account': {'uid': ME + 1, 'name': 'someone'}}, 'approved_account_mismatch'),
+                             ({'socketDir': '/elsewhere'}, 'approved_endpoint_mismatch'),
+                             ({'endpoint': f'{self.socket_dir}/other.sock'}, 'approved_endpoint_mismatch'),
+                             ({'lock': f'{self.socket_dir}/other.lock'}, 'approved_endpoint_mismatch'),
+                             ({'programDigest': '1' * 64}, 'approved_program_mismatch'),
+                             ({'schema': 'other'}, 'approved_config_invalid'),
+                             ({'extra': 1}, 'approved_config_invalid')]:
+            self.build(change=change)
+            self.assertEqual(self.refused(), code, change)
 
     def test_incomplete_acceptance_is_refused(self):
         for items in [{**{name: 'pass' for name in rl.ACCEPTANCE_ITEMS}, 'sharedLock': 'pending'},
                       {name: 'pass' for name in rl.ACCEPTANCE_ITEMS if name != 'manualReclaim'}]:
-            record, sha = self.build(items=items)
-            self.assertEqual(self.refused(record=record, sha=sha), 'acceptance_incomplete')
-        record, sha = self.build(change={'acceptedBy': ' '})
-        self.assertEqual(self.refused(record=record, sha=sha), 'acceptance_incomplete')
+            self.build(items=items)
+            self.assertEqual(self.refused(), 'acceptance_incomplete')
+        self.build(change={'acceptedBy': ' '})
+        self.assertEqual(self.refused(), 'acceptance_incomplete')
 
-    def test_launch_agent_must_be_protected_and_bound_to_this_record(self):
-        for plist_change in [{'Label': 'other.label'}, {'ProgramArguments': ['/usr/bin/perl']}]:
-            record, sha = self.build(plist_change=plist_change)
-            self.assertEqual(self.refused(record=record, sha=sha), 'acceptance_launch_agent_mismatch')
-        record, sha = self.build()
-        os.chmod(self.base / 'a/agent.plist', 0o666)
-        self.assertEqual(self.refused(record=record, sha=sha), 'acceptance_launch_agent_untrusted')
+    def test_the_whole_launch_agent_is_pinned_and_bound_to_the_entry(self):
+        for plist_change in [{'Label': 'other.label'}, {'ProgramArguments': ['/usr/bin/perl']},
+                             {'EnvironmentVariables': {'X': '1'}}, {'UserName': 'root'}, {'Program': '/bin/sh'}]:
+            self.build(plist_change=plist_change)
+            self.assertEqual(self.refused(), 'approved_launch_agent_mismatch', plist_change)
+        location = self.build()
+        plist = Path(location['agents']) / 'test.ops53.reader.plist'
+        plist.write_bytes(plist.read_bytes().replace(b'<true/>', b'<false/>'))  # 任何改動：摘要不符
+        self.assertEqual(self.refused(), 'approved_launch_agent_mismatch')
+        location = self.build()
+        os.chmod(Path(location['agents']) / 'test.ops53.reader.plist', 0o666)
+        self.assertEqual(self.refused(), 'approved_launch_agent_untrusted')
+        # 執行入口不是 /usr/bin/perl reader_entry.pl service
+        location = self.build()
+        record = json.loads(Path(location['config']).read_text())
+        record['launchAgent']['programArguments'][0] = '/bin/sh'
+        Path(location['config']).write_text(json.dumps(record))
+        self.assertEqual(self.refused(), 'approved_launch_agent_mismatch')
 
-    def test_maintenance_entries_must_exist_match_and_include_the_reclaim_entry(self):
-        launcher = str(self.program / 'reader_launch.py')
-        for entries in [[], [{'name': 'other', 'path': launcher, 'sha256': sha_file(launcher)}],
-                        [{'name': rl.RECLAIM_ENTRY, 'path': launcher, 'sha256': '0' * 64}],
-                        [{'name': rl.RECLAIM_ENTRY, 'path': str(self.base / 'nope'), 'sha256': '0' * 64}]]:
-            record, sha = self.build(change={'maintenanceEntries': entries})
-            self.assertIn(self.refused(record=record, sha=sha),
-                          {'acceptance_maintenance_mismatch', 'acceptance_maintenance_untrusted'}, entries)
+    def test_the_actual_invocation_must_match_the_approved_arguments_exactly(self):
+        self.build()
+        for invocation in [self.invocation[:-1], self.invocation + ['--trusted-uid', str(ME)],
+                           ['--trusted-uid', str(ME)] + self.invocation, self.invocation + ['--reclaim', '--check-only']]:
+            self.assertEqual(self.refused(invocation=invocation), 'approved_invocation_mismatch', invocation)
+        args = SimpleNamespace(socket_dir=str(self.socket_dir), program_digest='0' * 64)  # 沒有實際參數紀錄
+        with self.assertRaises(rb.BoundaryError) as caught:
+            rl.verify_acceptance(args, str(HERE))
+        self.assertEqual(caught.exception.code, 'approved_invocation_mismatch')
+
+    def test_only_the_approved_locked_reclaim_call_is_a_maintenance_entry(self):
+        program = [rl.ENTRY_INTERPRETER, str(HERE / 'reader_entry.pl'), 'service', *self.invocation,
+                   '--bootstrap-sha256', '0' * 64]
+        for maintenance in [[], [{'name': rl.RECLAIM_ENTRY, 'programArguments': program}],
+                            [{'name': rl.RECLAIM_ENTRY, 'programArguments': ['/bin/rm', '-f', 'x']}],
+                            [{'name': rl.RECLAIM_ENTRY, 'programArguments': program + ['--reclaim']},
+                             {'name': 'extra', 'programArguments': ['/bin/sh']}]]:
+            self.build(change={'maintenance': maintenance})
+            self.assertEqual(self.refused(), 'approved_maintenance_mismatch', maintenance)
 
 
 class Reclaim(Codes, unittest.TestCase):
@@ -1157,9 +1280,11 @@ class Reclaim(Codes, unittest.TestCase):
         self.socket_dir = self.base / 'r'
         self.endpoint = rl.ReaderEndpoint(str(self.socket_dir), os.getegid(), [ME])
         self.endpoint.open_directory()
-        record, sha = make_acceptance(self.base / 'accept', self.socket_dir, self.program, self.digest)
-        self.args = arguments(socket_dir=str(self.socket_dir), program_digest=self.digest, acceptance_record=record,
-                              acceptance_sha256=sha)
+        self.invocation = ['--socket-dir', str(self.socket_dir), '--program-digest', self.digest]
+        use_approved(self, make_approved(self.base / 'approved', self.socket_dir, self.program, self.digest,
+                                         self.invocation))
+        self.args = arguments(socket_dir=str(self.socket_dir), program_digest=self.digest,
+                              invocation=self.invocation + ['--reclaim'])
         self.addCleanup(lambda: rl.close_registered({'endpoint': self.endpoint}))
 
     def stale(self):
@@ -1187,10 +1312,14 @@ class Reclaim(Codes, unittest.TestCase):
         self.assertEqual(rl.reclaim(self.args, self.program), 2)
         self.assertTrue((self.socket_dir / 'reader.sock').exists())
 
-    def test_without_a_matching_acceptance_record_nothing_is_touched(self):
+    def test_without_a_matching_approved_call_nothing_is_touched(self):
         self.stale()
-        bad = arguments(**{**vars(self.args), 'acceptance_sha256': '1' * 64})
-        self.assertEqual(rl.reclaim(bad, self.program), 2)
+        for invocation in [self.invocation, self.invocation + ['--reclaim', '--x']]:  # 不是核准的回收呼叫
+            bad = arguments(**{**vars(self.args), 'invocation': invocation})
+            self.assertEqual(rl.reclaim(bad, self.program), 2)
+        rl.APPROVED_OWNERS = frozenset({0})
+        if ME != 0:
+            self.assertEqual(rl.reclaim(self.args, self.program), 2)  # 設定不是 root 保管
         self.assertTrue((self.socket_dir / 'reader.sock').exists())
 
 
@@ -1236,7 +1365,7 @@ class SupervisorHandover(Codes, unittest.TestCase):
                                  self.worker.stdin.close(), self.worker.stdout.close()))
         self.state = {'endpoint': self.endpoint, 'worker': self.worker, 'mountFd': None, 'config': {'fds': {}},
                       'serviceRules': '', 'python': sys.executable, 'programRoot': str(HERE),
-                      **acceptance_state(self.base, self.base / 'r')}
+                      **acceptance_state(self, self.base, self.base / 'r')}
         self.logged = []
         original_log = rl.log
         rl.log = lambda message, deadline=None: self.logged.append(message) or True
@@ -1310,11 +1439,11 @@ class SupervisorHandover(Codes, unittest.TestCase):
         self.assertEqual(rl.CONTROL['requested'], signal.SIGTERM)
         self.assertNotIn('MONITOR_READER_READY', self.logged)  # 提交後、確認前收到停止：不對外宣告就緒
 
-    def test_without_an_acceptance_record_nothing_is_bound_or_spawned(self):
+    def test_without_an_approved_config_nothing_is_bound_or_spawned(self):
         del self.state['acceptanceCheck']
         with self.assertRaises(rb.BoundaryError) as caught:
             rl.supervise(self.state, spawn=self.spawn('serving'))
-        self.assertEqual(caught.exception.code, 'acceptance_record_missing')
+        self.assertEqual(caught.exception.code, 'approved_config_missing')
         self.assertEqual(self.spawned, [])
         self.assertFalse((self.base / 'r/reader.sock').exists())
 
@@ -1331,6 +1460,42 @@ class SupervisorHandover(Codes, unittest.TestCase):
                 return None
         self.assertEqual(rl.await_serving_and_publish(status, Alive(), time.monotonic() + 1), 'stopped')
         self.assertNotIn('MONITOR_READER_READY', self.logged)
+
+    def test_ready_not_written_by_the_shared_deadline_stops_without_ready(self):
+        r, w = os.pipe()
+        self.addCleanup(os.close, r)
+        self.addCleanup(lambda: os.close(w))
+        os.write(w, b'SERVING\n')
+        status = rl.StatusPipe(r)
+
+        class Alive:
+            def poll(self):
+                return None
+        rl.log = lambda message, deadline=None: False  # 期限內沒確認寫完
+        with self.assertRaises(rb.BoundaryError) as caught:
+            rl.await_serving_and_publish(status, Alive(), time.monotonic() + 1)
+        self.assertEqual(caught.exception.code, 'ready_not_published')
+        with self.assertRaises(rb.BoundaryError) as caught:  # 期限已過：先核期限，不發布
+            rl.await_serving_and_publish(status, Alive(), time.monotonic() - 0.01)
+        self.assertEqual(caught.exception.code, 'service_not_serving')
+
+    def test_a_stop_reported_during_publication_is_recorded(self):
+        r, w = os.pipe()
+        self.addCleanup(os.close, r)
+        self.addCleanup(lambda: os.close(w))
+        os.write(w, b'SERVING\n')
+        status = rl.StatusPipe(r)
+
+        class Alive:
+            def poll(self):
+                return None
+
+        def publish(message, deadline=None):
+            self.logged.append(message)
+            os.write(w, b'STOP terminated\n')  # 發布期間服務回報停止
+            return True
+        rl.log = publish
+        self.assertEqual(rl.await_serving_and_publish(status, Alive(), time.monotonic() + 1), 'published-then-stopped')
 
     def test_child_exit_or_stop_request_before_serving_never_publishes(self):
         r, w = os.pipe()
@@ -1489,8 +1654,7 @@ def arguments(**change):
               'trusted_uid': list(TRUSTED), 'producer_lock': [f'{ROOT_REL}/publisher.lock'], 'node': '/opt/node/bin/node',
               'node_sha256': '0' * 64, 'python': '/opt/python/bin/python', 'python_sha256': '0' * 64,
               'python_prefix': '/opt/python', 'python_prefix_digest': '0' * 64,
-              'program_digest': '0' * 64, 'check_only': False, 'reclaim': False,
-              'acceptance_record': '/nonexistent/acceptance.json', 'acceptance_sha256': '0' * 64}
+              'program_digest': '0' * 64, 'check_only': False, 'reclaim': False, 'invocation': []}
     values.update(change)
     return SimpleNamespace(**values)
 
@@ -1516,8 +1680,7 @@ class LaunchArguments(Codes, unittest.TestCase):
         argv = ['--mount', '/v', '--volume-uuid', 'U', '--root', 'a', '--site', 'b', '--logical-root', LOGICAL,
                 '--socket-dir', '/r', '--socket-group', '0', '--allowed-uid', '0', '--trusted-uid', '0',
                 '--producer-lock', 'a/x.lock', '--node', '/x', '--node-sha256', '0', '--python', '/y', '--python-sha256', '0',
-                '--python-prefix', '/', '--python-prefix-digest', '0', '--program-digest', '0',
-                '--acceptance-record', '/nonexistent', '--acceptance-sha256', '0']
+                '--python-prefix', '/', '--python-prefix-digest', '0', '--program-digest', '0']
         self.assertEqual(rl.main(argv, spawn=lambda *a, **k: self.fail('spawn')), 2)
 
 
@@ -1706,6 +1869,17 @@ def raw_exchange(path, payload):
     return data
 
 
+LAUNCH_WRAPPER = """
+import json, sys
+settings = json.loads(sys.argv[1])
+sys.path.insert(0, settings['program'])
+import reader_launch as rl
+rl.APPROVED_CONFIG, rl.LAUNCH_AGENTS_DIR = settings['config'], settings['agents']
+rl.APPROVED_OWNERS = frozenset(settings['owners'])
+sys.exit(rl.main(sys.argv[2:]))
+"""
+
+
 @unittest.skipUnless(sys.platform == 'darwin' and os.path.exists(HDIUTIL) and node_ready()
                      and os.environ.get('OPS53_DISK_IMAGE') == '1',
                      'set OPS53_DISK_IMAGE=1 on macOS (after npm ci) to attach temporary disk images')
@@ -1774,23 +1948,29 @@ class DiskImageReader(Codes, unittest.TestCase):
         self.attached.clear()
 
     def launcher_args(self, mount, uuid, *extra, allowed=ME, digest=None, node_sha=None):
-        return ['--mount', mount, '--volume-uuid', uuid,
+        """launcher 收到的參數；同時寫出與這組參數（不含 --reclaim／--check-only）逐字相符的合成核准設定。"""
+        base = ['--mount', mount, '--volume-uuid', uuid,
                 '--root', ROOT_REL, '--site', SITE_REL, '--logical-root', LOGICAL, '--socket-dir', str(self.socket_dir),
                 '--socket-group', str(os.getegid()), '--allowed-uid', str(allowed),
                 '--trusted-uid', '0', '--trusted-uid', str(ME), '--producer-lock', f'{ROOT_REL}/publisher.lock',
                 '--node', self.node, '--node-sha256', node_sha or sha_file(self.node), '--python', self.python,
                 '--python-sha256', sha_file(self.python), '--python-prefix', self.prefix,
-                '--python-prefix-digest', self.prefix_digest, '--program-digest', digest or self.digest,
-                *self.acceptance_args(digest or self.digest), *extra]
+                '--python-prefix-digest', self.prefix_digest, '--program-digest', digest or self.digest]
+        self.approved = make_approved(self.base / 'approved', self.socket_dir, self.program, digest or self.digest, base,
+                                      bootstrap_sha=sha_file(self.program / 'reader_bootstrap.py'))
+        use_approved(self, self.approved)  # 本測試行程內的 prepare()/supervise() 也看同一份合成設定
+        return base + list(extra)
 
-    def acceptance_args(self, digest):
-        record, sha = make_acceptance(self.base / 'accept', self.socket_dir, self.program, digest)
-        return ['--acceptance-record', record, '--acceptance-sha256', sha]
-
-    def argv(self, mount, uuid, *extra, bootstrap_sha=None, **options):
-        # 正式入口鏈：/usr/bin/perl reader_entry.pl（直譯器啟動前）→ reader_bootstrap.py → reader_launch.py。
-        return [PERL, str(self.program / 'reader_entry.pl'), 'service', *self.launcher_args(mount, uuid, *extra, **options),
-                '--bootstrap-sha256', bootstrap_sha or sha_file(self.program / 'reader_bootstrap.py')]
+    def argv(self, mount, uuid, *extra, bootstrap_sha=None, chain=False, **options):
+        arguments_ = self.launcher_args(mount, uuid, *extra, **options)
+        if chain:
+            # 正式入口鏈：/usr/bin/perl reader_entry.pl（直譯器啟動前）→ reader_bootstrap.py → reader_launch.py；
+            # 核准設定讀的是寫死的正式位置（root 保管），合成設定不在那裡。
+            return [PERL, str(self.program / 'reader_entry.pl'), 'service', *arguments_,
+                    '--bootstrap-sha256', bootstrap_sha or sha_file(self.program / 'reader_bootstrap.py')]
+        # 其餘真卷測試：以同一個核准 runtime 直接執行 launcher，只把核准設定的位置與保管者指向合成 fixture。
+        return [self.python, '-I', '-B', '-S', '-c', LAUNCH_WRAPPER,
+                json.dumps({'program': str(self.program), **self.approved}), *arguments_]
 
     def launch(self, mount, uuid, **options):
         child = subprocess.Popen(self.argv(mount, uuid, **options), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -1913,11 +2093,11 @@ class DiskImageReader(Codes, unittest.TestCase):
         write_fixture(Path(mount))
         self.assertEqual(self.refused(mount, uuid, digest='0' * 64), 'READER_LAUNCH_REFUSED program_digest_mismatch')
         self.assertEqual(self.refused(mount, uuid, node_sha='0' * 64), 'READER_LAUNCH_REFUSED runtime_digest_mismatch')
-        # 驗收紀錄缺失或摘要不符：正式入口鏈在碰卷與端點之前就拒絕（後給的參數覆蓋前面的）。
-        self.assertEqual(self.refused(mount, uuid, '--acceptance-sha256', '0' * 64),
-                         'READER_LAUNCH_REFUSED acceptance_record_mismatch')
-        self.assertEqual(self.refused(mount, uuid, '--acceptance-record', str(self.base / 'missing.json')),
-                         'READER_LAUNCH_REFUSED acceptance_record_untrusted')
+        # 正式入口鏈（perl 入口 → bootstrap → launcher）：寫死的正式位置沒有 root 保管的核准設定，在碰卷與端點之前
+        # 就拒絕；這也證明入口鏈的釘選檢查都通過、確實走到 launcher。
+        self.assertEqual(self.refused(mount, uuid, chain=True), 'READER_LAUNCH_REFUSED approved_config_untrusted')
+        # 合成設定存在但實際參數多一個（呼叫者自填信任身分）：拒絕。
+        self.assertEqual(self.refused(mount, uuid, '--trusted-uid', '1'), 'READER_LAUNCH_REFUSED approved_invocation_mismatch')
         self.assertFalse(self.socket.exists())
         # 殘留 socket（監督程序與服務整組被強制結束；lock 已釋放）：沿用上游，拒絕啟動且不刪它。
         child = self.launch(mount, uuid)
@@ -1949,9 +2129,10 @@ class DiskImageReader(Codes, unittest.TestCase):
         result = subprocess.run(other, capture_output=True, timeout=120)
         self.assertEqual((result.returncode, result.stderr.decode().strip().splitlines()[-1]),
                          (2, 'READER_LAUNCH_REFUSED runtime_not_running_python'))
-        self.assertEqual(self.refused(mount, uuid, bootstrap_sha='0' * 64), 'READER_LAUNCH_REFUSED program_digest_mismatch')
+        self.assertEqual(self.refused(mount, uuid, bootstrap_sha='0' * 64, chain=True),
+                         'READER_LAUNCH_REFUSED program_digest_mismatch')
         self.prefix_digest = '0' * 64
-        self.assertEqual(self.refused(mount, uuid), 'READER_LAUNCH_REFUSED runtime_digest_mismatch')
+        self.assertEqual(self.refused(mount, uuid, chain=True), 'READER_LAUNCH_REFUSED runtime_digest_mismatch')
         self.assertFalse(self.socket.exists())
 
     def test_stop_requested_right_after_prepare_is_cleaned_up_after_bind(self):
