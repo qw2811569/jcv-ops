@@ -298,11 +298,19 @@ sub read_bytes {
 }
 
 sub is_macho {
+    # 三種結果分開：確定是 Mach-O（1）、確定不是（0）；開檔、讀取失敗或短讀（讀到的少於應有的）無法分類，直接拒絕。
     my ($path) = @_;
-    open(my $fh, '<:raw', $path) or return 0;
-    my $magic = read_bytes($fh, 0, 4);
+    open(my $fh, '<:raw', $path) or refuse('runtime_dependency_unreadable');
+    my $size = -s $fh;
+    refuse('runtime_dependency_unreadable') unless defined $size;
+    my $want = $size < 4 ? $size : 4;
+    my $magic = '';
+    if ($want > 0) {
+        my $got = sysread($fh, $magic, $want);
+        refuse('runtime_dependency_unreadable') unless defined $got && $got == $want;
+    }
     close $fh;
-    return 0 unless defined $magic;
+    return 0 if $want < 4;   # 不到 4 bytes：確定不是 Mach-O
     my $be = unpack('N', $magic);
     my $le = unpack('V', $magic);
     return ($be == 0xcafebabe || $be == 0xcafebabf || $le == 0xfeedface || $le == 0xfeedfacf) ? 1 : 0;
@@ -413,33 +421,28 @@ sub system_present {
     my (@paths) = @_;
     return unless @paths;
     trusted_file($DYLD_INFO, undef, 'runtime_dependency_unverifiable', undef);
-    # stdout 與 stderr 一起收，結束碼必須是 0；輸出只允許下列格式，其餘任何一行都視為無法完整判讀：
-    #   「路徑 [arm64|arm64e]:」（每個請求的路徑恰好一次）、「    -linked_dylibs:」、「        attributes     load path」、
-    #   縮排的相依清單行。
-    my @lines = run_tool('runtime_dependency_unverifiable', $DYLD_INFO, '-arch', 'arm64', '-dependents', @paths);
-    # 每個路徑的區段必須完整：標頭 → 「-linked_dylibs:」→「attributes load path」→ 相依行（依序，不可缺）。
+    # 只需要證明「dyld 找得到每個系統路徑」（在磁碟或 shared cache），所以查固定格式的 -platform 區段，而不是
+    # 長度不定的相依清單：每個請求的路徑恰好一段、每段恰好四行，可逐段確認完成：
+    #   「路徑 [arm64|arm64e]:」「    -platform:」「        platform     minOS      sdk」「 <macOS 平台> <版本> <版本>」
+    # 下一段的標頭或輸出結尾（工具結束碼 0、讀到 EOF、最後一行完整）才算該段結束。其餘任何一行都拒絕。
+    my @lines = run_tool('runtime_dependency_unverifiable', $DYLD_INFO, '-arch', 'arm64', '-platform', @paths);
     my %requested = map { $_ => 1 } @paths;
-    my (%found, %complete, $current, $stage);
-    for my $line (@lines) {
-        if ($line =~ /^(\/\S+) \[(arm64e?)\]:$/) {
-            refuse('runtime_dependency_unverifiable') unless $requested{$1} && !$found{$1};
-            refuse('runtime_dependency_unverifiable') if defined $current && $stage < 3;  # 前一區段不完整
-            ($current, $stage) = ($1, 0);
-            $found{$1} = 1;
-        } elsif (defined $current && $stage == 0 && $line =~ /^ {4}-linked_dylibs:$/) {
-            $stage = 1;
-        } elsif (defined $current && $stage == 1 && $line =~ /^ {8}attributes +load path$/) {
-            $stage = 2;
-        } elsif (defined $current && $stage >= 2 && $line =~ m{^ {8}(?:re-export|upward|weak-link|delay-init)? +/\S+$}) {
-            $stage = 3;                 # 至少一行相依才算完整（每個系統映像至少連到 libSystem 的組成）
-            $complete{$current} = 1;
-        } else {
-            print STDERR "READER_LAUNCH_DETAIL unexpected dyld_info output: $line\n";
+    my %found;
+    refuse('runtime_dependency_unverifiable') unless @lines % 4 == 0;
+    for (my $i = 0; $i < @lines; $i += 4) {
+        my ($head, $label, $columns, $value) = @lines[$i .. $i + 3];
+        my $ok = $head =~ /^(\/\S+) \[(arm64e?)\]:$/ && $requested{$1} && !$found{$1};
+        my $path = $1;
+        $ok &&= $label eq '    -platform:' && $columns =~ /^ {8}platform +minOS +sdk$/
+            && $value =~ m{^ *(?:macOS|zippered\(macOS/Catalyst\)) +\d+(?:\.\d+)* +\d+(?:\.\d+)* *$};
+        unless ($ok) {
+            print STDERR "READER_LAUNCH_DETAIL unexpected dyld_info output near line " . ($i + 1) . "\n";
             refuse('runtime_dependency_unverifiable');
         }
+        $found{$path} = 1;
     }
     for my $path (@paths) {
-        next if $found{$path} && $complete{$path};
+        next if $found{$path};
         print STDERR "READER_LAUNCH_DETAIL system dependency not found: $path\n";
         refuse('runtime_dependency_unverifiable');
     }

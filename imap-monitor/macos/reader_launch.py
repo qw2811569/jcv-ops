@@ -37,7 +37,6 @@ import subprocess
 import sys
 import threading
 import time
-import warnings
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -450,6 +449,9 @@ ACCEPTANCE_ITEMS = frozenset({'account', 'socketDirectory', 'endpointCreator', '
 PLIST_KEYS = frozenset({'Label', 'ProgramArguments', 'RunAtLoad', 'KeepAlive', 'ProcessType', 'StandardOutPath',
                         'StandardErrorPath', 'WorkingDirectory', 'ThrottleInterval', 'LimitLoadToSessionType'})
 APPROVED_MAX = 64 * 1024
+APPROVED_ACCOUNT = 'chenkuichen'  # HA 12/1 裁決：單帳號 LaunchAgent 的唯一核准帳號（寫死，不取自設定或參數）
+LAUNCHCTL = '/bin/launchctl'
+LAUNCHCTL_TIMEOUT = 10.0
 RECLAIM_ENTRY = 'reader-reclaim'
 LABEL_PATTERN = re.compile(r'^[A-Za-z0-9][A-Za-z0-9.-]{0,127}$')
 SHA_PATTERN = re.compile(r'^[0-9a-f]{64}$')
@@ -513,6 +515,81 @@ def _strip_bootstrap_pin(arguments):
     return out
 
 
+def process_identity():
+    return os.getpid(), os.getppid()
+
+
+def query_launch_job(label, uid):
+    """向 launchd 查詢 gui/<uid>/<label> 工作的現況（唯讀）。stdout 與 stderr 分開收、有期限；結束碼不是 0、stderr
+    有內容、逾時、輸出最後一行不完整都拒絕。"""
+    try:
+        result = subprocess.run([LAUNCHCTL, 'print', f'gui/{uid}/{label}'], capture_output=True,
+                                timeout=LAUNCHCTL_TIMEOUT, env={'PATH': '/usr/bin:/bin', 'LANG': 'C'}, cwd='/')
+    except (OSError, subprocess.TimeoutExpired):
+        raise rb.BoundaryError('launch_source_unverifiable')
+    rb.require(result.returncode == 0 and result.stderr == b'' and result.stdout.endswith(b'\n'),
+               'launch_source_unverifiable')
+    try:
+        return result.stdout.decode('utf-8')
+    except UnicodeDecodeError:
+        raise rb.BoundaryError('launch_source_unverifiable')
+
+
+def parse_launch_job(text, label, uid):
+    """嚴格解析 `launchctl print` 的頂層欄位：path、type、state、program、pid、domain 各恰好一次，arguments 區塊
+    恰好一個（每行一個參數）。巢狀區塊依括號深度略過；結構不符（標頭、括號、重複欄位）就拒絕。"""
+    lines = text.split('\n')[:-1]
+    rb.require(lines and lines[0] == f'gui/{uid}/{label} = {{' and lines[-1] == '}', 'launch_source_unverifiable')
+    fields, arguments, depth, in_arguments = {}, None, 0, False
+    for line in lines[1:-1]:
+        if in_arguments:
+            if line == '\t}':
+                in_arguments = False
+                continue
+            rb.require(line.startswith('\t\t') and line[2:] and not line[2:].startswith('\t'), 'launch_source_unverifiable')
+            arguments.append(line[2:])
+            continue
+        stripped = line.strip('\t')
+        if depth == 0 and line.startswith('\t') and not line.startswith('\t\t'):
+            if stripped == 'arguments = {':
+                rb.require(arguments is None, 'launch_source_unverifiable')
+                arguments, in_arguments = [], True
+                continue
+            if stripped.endswith('= {'):
+                depth = 1
+                continue
+            key, sep, value = stripped.partition(' = ')
+            if sep and key in ('path', 'type', 'state', 'program', 'pid', 'domain'):
+                rb.require(key not in fields, 'launch_source_unverifiable')
+                fields[key] = value
+            continue
+        if depth > 0:
+            if stripped.endswith('= {') or stripped == '{':
+                depth += 1
+            elif stripped == '}':
+                depth -= 1
+            continue
+        rb.require(line == '', 'launch_source_unverifiable')
+    rb.require(depth == 0 and not in_arguments and arguments is not None
+               and set(fields) == {'path', 'type', 'state', 'program', 'pid', 'domain'}, 'launch_source_unverifiable')
+    return fields, arguments
+
+
+def verify_launch_source(label, program, uid):
+    """證明目前行程就是 launchd 依核准的 LaunchAgent 啟動的工作：launchd 記錄的工作（gui/<uid>/<label>）是
+    LaunchAgent、正在執行、plist 位置是核准的 root 保管路徑、program 與完整 arguments 與核准的
+    ProgramArguments 逐字相同，而且它的 pid 就是本行程（入口 → bootstrap → launcher 全程 exec、同一個 pid），
+    父行程是 launchd（pid 1）。任一項無法證明就拒絕。"""
+    pid, ppid = process_identity()
+    rb.require(ppid == 1, 'launch_source_mismatch')
+    fields, arguments = parse_launch_job(query_launch_job(label, uid), label, uid)
+    rb.require(fields['type'] == 'LaunchAgent' and fields['state'] == 'running'
+               and fields['path'] == f'{LAUNCH_AGENTS_DIR}/{label}.plist'
+               and fields['domain'].split(' ')[0] == f'gui/{uid}'
+               and fields['program'] == program[0] and arguments == program
+               and fields['pid'] == str(pid), 'launch_source_mismatch')
+
+
 def verify_acceptance(args, program_root):
     """核對 root 保管的核准設定與實際啟動；任一不符拋 BoundaryError。回傳不可變的核對摘要。"""
     data, identity = read_root_held(APPROVED_CONFIG, 'approved_config_untrusted')
@@ -528,7 +605,8 @@ def verify_acceptance(args, program_root):
         name = pwd.getpwuid(euid).pw_name
     except KeyError:
         raise rb.BoundaryError('approved_account_mismatch')
-    rb.require(record['account'] == {'uid': euid, 'name': name} and os.getuid() == euid, 'approved_account_mismatch')
+    rb.require(name == APPROVED_ACCOUNT and record['account'] == {'uid': euid, 'name': APPROVED_ACCOUNT}
+               and os.getuid() == euid, 'approved_account_mismatch')
     # 端點、共同鎖、程式摘要
     socket_dir = rb.canonical_absolute(args.socket_dir, 'socket_dir_not_canonical')
     rb.require(record['socketDir'] == socket_dir and record['endpoint'] == f'{socket_dir}/{SOCKET_NAME}'
@@ -565,6 +643,9 @@ def verify_acceptance(args, program_root):
     rb.require(invocation is not None
                and invocation in (launched, launched + ['--reclaim'], launched + ['--check-only']),
                'approved_invocation_mismatch')
+    # 實際啟動來源：會送 GO 的呼叫，必須正是 launchd 依核准的 LaunchAgent 啟動的那個工作（同一個 pid）
+    if invocation == launched:
+        verify_launch_source(agent['label'], program, euid)
     rb.require(isinstance(record['acceptance'], dict) and set(record['acceptance']) == ACCEPTANCE_ITEMS
                and all(value == 'pass' for value in record['acceptance'].values())
                and all(isinstance(record[key], str) and record[key].strip() for key in ('acceptedBy', 'acceptedAt')),
@@ -912,61 +993,29 @@ def verify_endpoint_premise(state, endpoint_expected):
                and (entry.st_dev, entry.st_ino) == tuple(endpoint._bound or ()), 'endpoint_premise_endpoint')
 
 
-LOG_MARGIN = 0.05
-UNREAPED_LOG_WRITERS = []
+COMMIT_CHUNK = 512  # POSIX PIPE_BUF 的下限；select 回報可寫後，這個大小的寫入不會阻塞（macOS 要求剩餘空間 >= PIPE_BUF）
 
 
-def _reap_log_writers():
-    for pid in list(UNREAPED_LOG_WRITERS):
-        try:
-            done, _ = os.waitpid(pid, os.WNOHANG)
-        except ChildProcessError:
-            done = pid
-        if done:
-            UNREAPED_LOG_WRITERS.remove(pid)
-
-
-def log(message, deadline):
-    """寫一行日誌，受 deadline（收尾共用的絕對期限）約束：期限已過就不啟動；寫入在獨立的短命子行程裡進行，
-    期限到時仍未完成就以 SIGKILL 結束它，所以不會在期限後才寫出。回傳是否確認寫完。"""
-    _reap_log_writers()
-    if deadline - time.monotonic() <= LOG_MARGIN:
-        return False
+def log(message, deadline, fd=2):
+    """單一狀態提交機制：READY、收尾紀錄、拒絕／中斷訊息都由監督程序在本行程內依序寫出（沒有獨立的寫入者）。
+    每一段寫入前都核同一個絕對期限並以 select 等可寫（最多等到期限），每段不超過 COMMIT_CHUNK，所以不會在期限後
+    才寫出，也不會卡住。只有整行在期限前寫完才回傳 True；期限內沒寫完（含寫了一部分）回傳 False，由呼叫端
+    當作未確認（非成功結束）。"""
     data = (message + '\n').encode()
-    with warnings.catch_warnings():  # 多執行緒下 fork 的提醒：子行程只做一次 write 與 _exit，不碰鎖
-        warnings.simplefilter('ignore', DeprecationWarning)
-        try:
-            pid = os.fork()
-        except OSError:
+    written = 0
+    while written < len(data):
+        left = deadline - time.monotonic()
+        if left <= 0:
             return False
-    if pid == 0:
-        code = 1
         try:
-            code = 0 if os.write(2, data) == len(data) else 1
-        finally:
-            os._exit(code)
-    # 寫入最多到 (期限 - LOG_MARGIN)；之後 SIGKILL，並以剩下的時間有界地回收。到期仍未回收就記下 pid、回傳
-    # 未確認，留待之後的呼叫順手回收；不會為了回收越過期限。
-    kill_at = deadline - LOG_MARGIN
-    killed = False
-    while True:
-        done, status = os.waitpid(pid, os.WNOHANG)
-        if done:
-            # 只有在期限前觀察到「自行寫完並正常結束」才算確認
-            return not killed and time.monotonic() <= deadline and os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
-        now = time.monotonic()
-        if now >= kill_at and not killed:
-            # 不論是準時到達終止時點，還是父行程延遲到期限後才再次執行，都先終止未完成的寫入者
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            killed = True
-            continue
-        if now >= deadline:
-            UNREAPED_LOG_WRITERS.append(pid)
+            if not select.select([], [fd], [], left)[1]:
+                return False
+            if time.monotonic() >= deadline:
+                return False
+            written += os.write(fd, data[written:written + COMMIT_CHUNK])
+        except (OSError, ValueError):
             return False
-        time.sleep(0.002)
+    return True
 
 
 class StatusPipe:
@@ -1064,7 +1113,10 @@ def finish(state, child, deadline=None, stop_code=None, extra=()):
         report.append('ready published, then the service stopped during publication')
     incomplete = any('not reaped' in item or 'unknown' in item or 'release-failed' in item or 'not confirmed' in item
                      for item in report)
-    log(('MONITOR_READER_CLEANUP_INCOMPLETE ' if incomplete else 'MONITOR_READER_CLEANUP ') + '; '.join(report), deadline)
+    logged = log(('MONITOR_READER_CLEANUP_INCOMPLETE ' if incomplete else 'MONITOR_READER_CLEANUP ') + '; '.join(report),
+                 deadline)
+    # 資源收尾與紀錄送達都確認，才算收尾成功；否則呼叫端以非成功結束（期限耗盡、紀錄沒送出時這是唯一的訊號）
+    state['cleanupConfirmed'] = logged and not incomplete
     return report
 
 
@@ -1113,8 +1165,8 @@ def await_serving_and_publish(status, child, deadline):
     """GO 之後的單一狀態轉移，停止、退出與 READY 發布共用同一個絕對期限 deadline：
     1. 每一輪先核期限，再在擋下停止訊號的狀態下讀完狀態 pipe：已停止（STOP、EOF、退出、停止請求）→ 回傳
        'stopped'（不宣告 READY）；已收到 SERVING → 進入發布；
-    2. 發布：READY 由有界的寫入者在同一個 deadline 內寫出（不另給時間）；期限內未確認寫完 → 拋
-       ready_not_published（收尾結束服務、不算就緒）；
+    2. 發布：READY 由監督程序在同一個遮罩區間內、以同一個 deadline 直接寫出（單一狀態提交機制，沒有獨立的
+       寫入者；寫入前核期限）；期限內未確認寫完 → 拋 ready_not_published（收尾結束服務、不算就緒）；
     3. 寫完後立刻再讀一次：發布期間服務已回報停止或退出時，回傳 'published-then-stopped'，由監督迴圈收尾，
        收尾紀錄如實寫明（READY 之後隨即停止）。
     提交點是步驟 2 開始寫入的那一刻：之前的停止一律優先；之後的停止屬於 READY 之後的停止，不會被吞掉。"""
@@ -1208,7 +1260,7 @@ def supervise(state, spawn=subprocess.Popen, ready_timeout=30.0, stop_grace=STOP
         code = status.stop_code()
         stopped = [f'MONITOR_READER_STOPPED {code}'] if code and code != 'terminated' else []
         finish(state, child, cleanup_deadline, code, stopped)  # 先終止與釋放，最後才在同一期限內寫紀錄
-        if 'service' in state.get('killed', set()) or child.poll() is None:
+        if 'service' in state.get('killed', set()) or child.poll() is None or not state.get('cleanupConfirmed'):
             return 1
         return child.returncode
     finally:
@@ -1252,27 +1304,34 @@ def main(argv=None, spawn=subprocess.Popen):
         return reclaim(args)
     state = {}
     outcome = None
+    code = 1
+    recorded = True
     try:
         prepare(args, state=state)
         checkpoint()
         if args.check_only:
             finish(state, None, extra=[])
             print(json.dumps(state['receipt'], ensure_ascii=False, sort_keys=True), flush=True)
-            return 0
-        log(json.dumps(state['receipt'], ensure_ascii=False, sort_keys=True), time.monotonic() + 0.5)
-        return supervise(state, spawn)
+            code = 0
+        else:
+            log(json.dumps(state['receipt'], ensure_ascii=False, sort_keys=True), time.monotonic() + 0.5)
+            code = supervise(state, spawn)
     except rb.BoundaryError as error:
         outcome = f'READER_LAUNCH_REFUSED {error.code}'
-        return 2
+        code = 2
     except Interrupted:
         outcome = 'READER_LAUNCH_INTERRUPTED'
-        return 0
+        code = 0
     finally:
         if state:
             finish(state, None)  # 任何路徑都收尾（已收尾則不重做）
         if outcome:
             # 拒絕／中斷的訊息也只用收尾剩下的時間（沒有收尾可用時給 0.5 秒）。
-            log(outcome, state.get('deadline', time.monotonic() + 0.5) if state else time.monotonic() + 0.5)
+            recorded = log(outcome, state.get('deadline', time.monotonic() + 0.5) if state else time.monotonic() + 0.5)
+    # 收尾或紀錄任一未確認：不可回報成功
+    if code == 0 and ((state and not state.get('cleanupConfirmed')) or not recorded):
+        code = 1
+    return code
 
 
 if __name__ == '__main__':

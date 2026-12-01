@@ -126,16 +126,34 @@ def make_approved(base, socket_dir, program_root, program_digest, invocation, ch
     config = config_dir / 'approved.json'
     config.write_bytes(json.dumps(record, sort_keys=True).encode())
     os.chmod(config, 0o644)
-    return {'config': str(config), 'agents': str(agents_dir), 'owners': sorted({0, ME})}
+    return {'config': str(config), 'agents': str(agents_dir), 'owners': sorted({0, ME}), 'label': label,
+            'program': program, 'account': pwd.getpwuid(ME).pw_name}
+
+
+def launch_job_text(label, uid, program, pid, path=None, kind='LaunchAgent', state='running', extra=''):
+    """合成的 `launchctl print gui/<uid>/<label>` 輸出（格式取自本機唯讀查詢的實際樣式）。"""
+    arguments = ''.join(f'\t\t{item}\n' for item in program)
+    return (f'gui/{uid}/{label} = {{\n\tactive count = 1\n\tpath = {path or rl.LAUNCH_AGENTS_DIR + "/" + label + ".plist"}\n'
+            f'\ttype = {kind}\n\tstate = {state}\n\n\tprogram = {program[0]}\n\targuments = {{\n{arguments}\t}}\n\n'
+            f'\tenvironment = {{\n\t\tXPC_SERVICE_NAME => {label}\n\t}}\n\n\tdomain = gui/{uid} [100002]\n'
+            f'\tpid = {pid}\n{extra}\tresource coalition = {{\n\t\tID = 1\n\t\tstate = active\n\t}}\n}}\n')
+
+
+ORIGINAL_QUERY, ORIGINAL_IDENTITY = rl.query_launch_job, rl.process_identity
+SEAMS = ('APPROVED_CONFIG', 'LAUNCH_AGENTS_DIR', 'APPROVED_OWNERS', 'APPROVED_ACCOUNT', 'query_launch_job',
+         'process_identity')
 
 
 def use_approved(test, location):
-    """把寫死的核准設定位置與保管者，在本測試行程內暫時指向合成 fixture（不是參數；正式入口沒有這條路）。"""
-    saved = (rl.APPROVED_CONFIG, rl.LAUNCH_AGENTS_DIR, rl.APPROVED_OWNERS)
+    """在本測試行程內，把寫死的核准設定位置、保管者、核准帳號，以及 launchd 查詢與行程身分，暫時指向合成 fixture
+    （不是參數；正式入口沒有這條路）。合成的 launchd 紀錄說「本行程就是核准 LaunchAgent 啟動的工作」。"""
+    saved = {name: getattr(rl, name) for name in SEAMS}
     rl.APPROVED_CONFIG, rl.LAUNCH_AGENTS_DIR = location['config'], location['agents']
     rl.APPROVED_OWNERS = frozenset(location['owners'])
-    test.addCleanup(lambda: (setattr(rl, 'APPROVED_CONFIG', saved[0]), setattr(rl, 'LAUNCH_AGENTS_DIR', saved[1]),
-                             setattr(rl, 'APPROVED_OWNERS', saved[2])))
+    rl.APPROVED_ACCOUNT = location['account']
+    rl.process_identity = lambda: (os.getpid(), 1)
+    rl.query_launch_job = lambda label, uid: launch_job_text(label, uid, location['program'], os.getpid())
+    test.addCleanup(lambda: [setattr(rl, name, value) for name, value in saved.items()])
 
 
 def acceptance_state(test, base, endpoint_dir, digest='0' * 64):
@@ -867,15 +885,18 @@ class SupervisorCleanup(Codes, unittest.TestCase):
         time.sleep(0.5)
         self.assertEqual(state['released']['lock'], rl.NOT_CONFIRMED)
 
-    def test_a_late_supervisor_still_kills_the_unfinished_log_writer(self):
-        # 父行程延遲到期限之後才再次檢查：仍先終止寫入者，再以剩下的（零）時間回收。
-        killed = []
-        original_kill, original_sleep = rl.os.kill, rl.time.sleep
-        rl.os.kill = lambda pid, sig: (killed.append(sig), original_kill(pid, sig))
-        rl.time.sleep = lambda seconds: original_sleep(0.6)  # 模擬父行程被延遲
-        self.addCleanup(setattr, rl.os, 'kill', original_kill)
-        self.addCleanup(setattr, rl.time, 'sleep', original_sleep)
+    def test_records_are_written_in_process_and_never_after_the_deadline(self):
+        # 單一狀態提交機制：沒有獨立的寫入者行程；期限已過不寫，寫不完（對端不讀）就回傳未確認
         r, w = os.pipe()
+        self.addCleanup(os.close, r)
+        self.addCleanup(os.close, w)
+        forks = []
+        original = rl.os.fork
+        rl.os.fork = lambda: forks.append(1) or original()
+        self.addCleanup(setattr, rl.os, 'fork', original)
+        self.assertTrue(rl.log('ok line', time.monotonic() + 1, fd=w))
+        self.assertEqual(os.read(r, 100), b'ok line\n')
+        self.assertFalse(rl.log('late line', time.monotonic() - 0.01, fd=w))
         os.set_blocking(w, False)
         try:
             while True:
@@ -883,24 +904,33 @@ class SupervisorCleanup(Codes, unittest.TestCase):
         except BlockingIOError:
             pass
         os.set_blocking(w, True)
-        saved = os.dup(2)
-        os.dup2(w, 2)
-        try:
-            ok = rl.log('blocked', time.monotonic() + 0.3)
-        finally:
-            os.dup2(saved, 2)
-            os.close(saved)
-            os.close(w)
-            os.close(r)
-        rl.os.kill, rl.time.sleep = original_kill, original_sleep
-        self.assertFalse(ok)
-        self.assertIn(signal.SIGKILL, killed)
-        for _ in range(100):
-            rl._reap_log_writers()
-            if not rl.UNREAPED_LOG_WRITERS:
-                break
-            time.sleep(0.01)
-        self.assertEqual(rl.UNREAPED_LOG_WRITERS, [])
+        started = time.monotonic()
+        self.assertFalse(rl.log('blocked line', time.monotonic() + 0.3, fd=w))
+        self.assertLess(time.monotonic() - started, 0.8)
+        self.assertEqual(forks, [])
+
+    def test_unconfirmed_cleanup_or_record_is_never_a_successful_exit(self):
+        self.capture_log()
+        rl.log = lambda message, deadline=None: not message.startswith('MONITOR_READER_CLEANUP')  # 紀錄沒送達
+        state = {'worker': self.worker, 'endpoint': self.endpoint, 'mountFd': None}
+        rl.finish(state, None, deadline=time.monotonic() + 5.0)
+        self.assertFalse(state['cleanupConfirmed'])
+        rl.log = lambda message, deadline=None: True
+        state = {'worker': None, 'endpoint': None, 'mountFd': None, 'passed': ['x']}
+
+        class Stuck:
+            pid = 4545
+
+            def poll(self):
+                return None
+
+            def kill(self):
+                pass
+
+            def wait(self, timeout=None):
+                raise subprocess.TimeoutExpired('service', timeout)
+        rl.finish(state, Stuck(), deadline=time.monotonic() + 0.1)
+        self.assertFalse(state['cleanupConfirmed'])  # 資源未確認：即使紀錄送達也不算成功
 
     def test_a_process_reaped_after_the_deadline_is_not_reported_reaped(self):
         class Late:
@@ -929,12 +959,12 @@ class SupervisorCleanup(Codes, unittest.TestCase):
         self.assertEqual((box, closed), ({'attempted': False}, []))
 
     def test_log_is_not_started_after_the_deadline(self):
-        started = []
-        original = rl.os.fork
-        rl.os.fork = lambda: started.append(1) or original()
-        self.addCleanup(setattr, rl.os, 'fork', original)
+        writes = []
+        original = rl.os.write
+        rl.os.write = lambda fd, data: writes.append(data) or original(fd, data)
+        self.addCleanup(setattr, rl.os, 'write', original)
         self.assertFalse(rl.log('late', time.monotonic() - 0.01))
-        self.assertEqual(started, [])
+        self.assertEqual(writes, [])
 
     def test_a_blocked_log_write_is_ended_at_the_deadline_and_reported_unconfirmed(self):
         # stderr 接到已滿、沒人讀的 pipe：寫入的子行程在期限當下被結束，之後不會再寫出；回傳未確認。
@@ -1181,6 +1211,7 @@ class ApprovedConfig(Codes, unittest.TestCase):
         self.check(invocation=self.invocation + ['--check-only'])
 
     def test_the_production_location_and_custodian_are_fixed(self):
+        self.assertEqual(rl.APPROVED_ACCOUNT, 'chenkuichen')
         self.assertEqual(rl.APPROVED_CONFIG, '/Library/Application Support/jcv-ops/ops53-reader-approved.json')
         self.assertEqual(rl.APPROVED_OWNERS, frozenset({0}))
         self.assertEqual(rl.LAUNCH_AGENTS_DIR, '/Library/LaunchAgents')
@@ -1202,6 +1233,51 @@ class ApprovedConfig(Codes, unittest.TestCase):
         os.unlink(Path(location['config']).parent / 'second')
         os.unlink(location['config'])
         self.assertEqual(self.refused(), 'approved_config_untrusted')
+
+    def test_an_account_other_than_the_approved_one_is_refused(self):
+        self.build()
+        rl.APPROVED_ACCOUNT = 'someone-else'  # 設定與執行身分一致，但不是裁決的核准帳號
+        self.assertEqual(self.refused(), 'approved_account_mismatch')
+
+    def test_the_actual_launch_source_must_be_the_approved_launch_agent_job(self):
+        location = self.build()
+        program, label, pid = location['program'], location['label'], os.getpid()
+        for text_change, identity, code in [
+                ({}, (pid, 4242), 'launch_source_mismatch'),                       # 父行程不是 launchd
+                ({'pid': pid + 1}, (pid, 1), 'launch_source_mismatch'),            # launchd 的工作是別的行程
+                ({'program': program[:-1]}, (pid, 1), 'launch_source_mismatch'),   # 實際參數少一個
+                ({'program': program + ['--x']}, (pid, 1), 'launch_source_mismatch'),
+                ({'path': '/Users/x/Library/LaunchAgents/test.ops53.reader.plist'}, (pid, 1), 'launch_source_mismatch'),
+                ({'kind': 'LaunchDaemon'}, (pid, 1), 'launch_source_mismatch'),
+                ({'state': 'not running'}, (pid, 1), 'launch_source_mismatch'),
+                ({'extra': '\tpid = 1\n'}, (pid, 1), 'launch_source_unverifiable'),  # 重複欄位
+        ]:
+            options = {'pid': pid, 'program': program, **text_change}
+            rl.query_launch_job = lambda l, u, o=options: launch_job_text(l, u, o['program'], o['pid'], path=o.get('path'),
+                                                                          kind=o.get('kind', 'LaunchAgent'),
+                                                                          state=o.get('state', 'running'),
+                                                                          extra=o.get('extra', ''))
+            rl.process_identity = lambda i=identity: i
+            self.assertEqual(self.refused(), code, text_change or identity)
+        for text in ['', 'garbage\n', launch_job_text(label, ME, program, pid)[:-2] + '\n',
+                     launch_job_text(label, ME, program, pid).replace('\targuments = {\n', '\targuments = {\n\t\t\tx\n')]:
+            rl.query_launch_job = lambda l, u, t=text: t
+            rl.process_identity = lambda: (pid, 1)
+            self.assertEqual(self.refused(), 'launch_source_unverifiable', text[:40])
+        # 回收與檢查呼叫不送 GO：只核設定與完整呼叫，不要求 launchd 出處
+        rl.query_launch_job = lambda l, u: (_ for _ in ()).throw(AssertionError('not queried'))
+        self.check(invocation=self.invocation + ['--reclaim'])
+
+    def test_the_real_launchd_query_refuses_when_no_approved_job_exists(self):
+        # 正式路徑：本測試行程不是 launchd 啟動的工作，也不存在這個 label（唯讀查詢）；一律拒絕
+        saved = (rl.query_launch_job, rl.process_identity)
+        self.addCleanup(lambda: (setattr(rl, 'query_launch_job', saved[0]), setattr(rl, 'process_identity', saved[1])))
+        self.build()
+        rl.query_launch_job, rl.process_identity = ORIGINAL_QUERY, ORIGINAL_IDENTITY
+        self.assertIn(self.refused(), {'launch_source_mismatch', 'launch_source_unverifiable'})
+        with self.assertRaises(rb.BoundaryError) as caught:
+            rl.query_launch_job('test.ops53.reader.does-not-exist', ME)
+        self.assertEqual(caught.exception.code, 'launch_source_unverifiable')
 
     def test_wrong_account_endpoint_lock_program_or_shape_is_refused(self):
         for change, code in [({'account': {'uid': ME + 1, 'name': 'someone'}}, 'approved_account_mismatch'),
@@ -1399,6 +1475,11 @@ class SupervisorHandover(Codes, unittest.TestCase):
         self.assertEqual(self.got(), 'GO\n')
         self.assertEqual(self.logged[0], 'MONITOR_READER_READY')
         self.assertTrue(self.state.get('committed'))
+
+    def test_a_clean_service_exit_is_not_success_when_the_cleanup_record_is_unconfirmed(self):
+        rl.log = lambda message, deadline=None: self.logged.append(message) or not message.startswith('MONITOR_READER_CLEANUP')
+        self.assertEqual(rl.supervise(self.state, spawn=self.spawn('serving')), 1)
+        self.assertIn('MONITOR_READER_READY', self.logged)
 
     def test_go_without_acknowledgement_never_declares_ready(self):
         with self.assertRaises(rb.BoundaryError) as caught:
@@ -1869,13 +1950,23 @@ def raw_exchange(path, payload):
     return data
 
 
-LAUNCH_WRAPPER = """
+LAUNCH_WRAPPER = r"""
 import json, sys
 settings = json.loads(sys.argv[1])
-sys.path.insert(0, settings['program'])
+sys.path.insert(0, settings['root'])
 import reader_launch as rl
 rl.APPROVED_CONFIG, rl.LAUNCH_AGENTS_DIR = settings['config'], settings['agents']
 rl.APPROVED_OWNERS = frozenset(settings['owners'])
+rl.APPROVED_ACCOUNT = settings['account']
+# 合成的 launchd 紀錄：本行程就是核准 LaunchAgent 的工作（真卷測試不碰 launchd）
+import os
+args = ''.join('\t\t%s\n' % item for item in settings['program'])
+text = ('gui/%d/%s = {\n\tpath = %s/%s.plist\n\ttype = LaunchAgent\n\tstate = running\n\tprogram = %s\n'
+        '\targuments = {\n%s\t}\n\tdomain = gui/%d [1]\n\tpid = %d\n}\n'
+        % (os.geteuid(), settings['label'], settings['agents'], settings['label'], settings['program'][0], args,
+           os.geteuid(), os.getpid()))
+rl.query_launch_job = lambda label, uid: text
+rl.process_identity = lambda: (os.getpid(), 1)
 sys.exit(rl.main(sys.argv[2:]))
 """
 
@@ -1970,7 +2061,7 @@ class DiskImageReader(Codes, unittest.TestCase):
                     '--bootstrap-sha256', bootstrap_sha or sha_file(self.program / 'reader_bootstrap.py')]
         # 其餘真卷測試：以同一個核准 runtime 直接執行 launcher，只把核准設定的位置與保管者指向合成 fixture。
         return [self.python, '-I', '-B', '-S', '-c', LAUNCH_WRAPPER,
-                json.dumps({'program': str(self.program), **self.approved}), *arguments_]
+                json.dumps({**self.approved, 'root': str(self.program)}), *arguments_]
 
     def launch(self, mount, uuid, **options):
         child = subprocess.Popen(self.argv(mount, uuid, **options), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
