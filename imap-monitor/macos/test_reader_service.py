@@ -450,7 +450,7 @@ class SourceBoundary(Harness, unittest.TestCase):
         handle.close()
         handle = self.source.open_file('site/status.json', deadline)
         self.addCleanup(handle.close)
-        with open(status, 'r+b') as writer:  # 同一 inode 就地改寫
+        with open(status, 'ab') as writer:  # 同一 inode 就地改寫（附加；Linux 的粗粒度時間戳可能看不出同長度改寫）
             writer.write(b' ')
         with self.assertRaises(rb.BoundaryError) as caught:
             self.source.read_open(handle, deadline)
