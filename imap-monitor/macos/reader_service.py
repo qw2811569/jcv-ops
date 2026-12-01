@@ -339,25 +339,32 @@ def wait_for_go(fd, timeout):
     return float(match.group(1)) if match else None
 
 
-COMMIT_GRACE = 1.0
-
-
-def wait_for_commit(fd, deadline):
-    """ARMED 之後等監督程序的 `COMMIT`（就緒由接收端裁決）：最多等到共同期限加寬限；逾時、EOF、其他內容都回 False。
-    收到 COMMIT 之前不派發任何請求。"""
-    data = b''
-    limit = deadline + COMMIT_GRACE
-    while not data.endswith(b'\n'):
-        left = limit - time.monotonic()
-        if left <= 0 or not select.select([fd], [], [], left)[0]:
+def accept_commit(fds, deadline):
+    """ARMED 之後的提交接受（服務端）：擋下停止訊號，在共同絕對期限內（沒有寬限）等監督程序的 `COMMIT`；讀到後
+    在同一段遮罩內再核一次：期限未過、沒有待處理的停止訊號，才回報 `ACCEPTED`（短於 PIPE_BUF，非阻塞、全有
+    或全無）並回傳 True，之後才派發。逾期、EOF、其他內容、停止訊號已到、回報寫不出去，都回傳 False（不派發）。
+    遮罩期間到達的停止訊號在解除遮罩後照常處理。"""
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+    try:
+        data = b''
+        while not data.endswith(b'\n'):
+            left = deadline - time.monotonic()
+            if left <= 0 or not select.select([fds['control']], [], [], left)[0]:
+                return False
+            block = os.read(fds['control'], 16)
+            if not block:
+                return False
+            data += block
+            if len(data) > 16:
+                return False
+        if data != b'COMMIT\n' or time.monotonic() >= deadline or signal.sigpending() & STOP_SIGNALS:
             return False
-        block = os.read(fd, 16)
-        if not block:
+        try:
+            return os.write(fds['status'], b'ACCEPTED\n') == len(b'ACCEPTED\n')
+        except OSError:
             return False
-        data += block
-        if len(data) > 16:
-            return False
-    return data == b'COMMIT\n'
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
 
 
 def run(config):
@@ -403,7 +410,7 @@ def run(config):
         # 就緒只經狀態 pipe（單一有界通道）回報一行 ARMED，由監督程序依共同期限與停止／退出狀態裁決；
         # 收到 COMMIT 才派發，收不到就停止
         report(fds, 'ARMED\n')
-        if not wait_for_commit(fds['control'], go_deadline):
+        if not accept_commit(fds, go_deadline):  # 同一個絕對期限、停止優先；未接受就不派發
             emergency_stop(fds, 'ready_not_committed')
         while True:
             try:

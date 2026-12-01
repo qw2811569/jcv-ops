@@ -1065,7 +1065,7 @@ os._exit(0)
 """
 
 
-def start_record_relay(python=None):
+def start_record_relay(python=None, deadline=None):
     """建立紀錄通道：非阻塞 pipe 的讀取端交給短小的中繼行程，由它把每一行寫到 stderr（launchd 的一般檔案），
     寫完整行才經另一條 pipe 回報送達（'.'）；寫入失敗回 'E' 後結束。提交與收尾只寫通道、只等送達回報，兩者都
     受期限約束；一般檔案 I/O 只在中繼行程裡。任何一步失敗都把已建立的描述符與行程收掉，回傳 None。"""
@@ -1086,6 +1086,8 @@ def start_record_relay(python=None):
         os.set_blocking(write_end, False)
         os.set_blocking(ack_read, False)
     except OSError:
+        # 中繼已啟動後才失敗：同樣在期限內收掉（SIGKILL＋有界回收），不做無期限的 wait
+        deadline = time.monotonic() + CLEANUP_TIMEOUT if deadline is None else deadline
         for fd in opened:
             try:
                 os.close(fd)
@@ -1093,7 +1095,10 @@ def start_record_relay(python=None):
                 pass
         if relay is not None:
             relay.kill()
-            relay.wait()
+            try:
+                relay.wait(timeout=max(0.001, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                pass
         return None
     RECORD_FD, RECORD_ACK, RELAY = write_end, ack_read, relay
     RECORD_COUNTERS.update(sent=0, acked=0, failed=False, unconfirmed=0)
@@ -1131,7 +1136,7 @@ def shutdown_record_relay(deadline):
         RECORD_FD = None
     relay = RELAY
     if relay is not None:
-        kill_at = deadline - 0.1  # 留一點時間在期限內回收被結束的中繼
+        kill_at = deadline - 0.05  # 留一點時間在期限內回收被結束的中繼
         while relay.poll() is None and time.monotonic() < kill_at:
             _collect_acks(min(0.05, max(0.0, kill_at - time.monotonic())))
         if relay.poll() is None:
@@ -1363,30 +1368,37 @@ def _service_stopped(status, child):
 
 
 def await_armed_and_commit(status, child, control_fd, deadline):
-    """GO 之後的就緒裁決，由接收端（監督程序）在共同期限內做：服務只經狀態 pipe（單一有界通道）回報一行
-    `ARMED`，而且在收到 `COMMIT` 之前不派發任何請求。監督程序每一輪在擋下停止訊號的狀態下讀完狀態 pipe：
-      已有 STOP、EOF 或子行程已退出 → 'stopped'；監督程序有停止請求 → 'stop-requested'（不提交，交給監督迴圈）；
-      已有 ARMED → 核期限（未逾期）後立刻寫 `COMMIT`（短於 PIPE_BUF，非阻塞、全有或全無）→ 'published'；
-      期限到仍未提交 → service_not_serving（服務收不到 COMMIT 也會自行停止）。
-    就緒狀態只由這個裁決決定；稽核檔裡的 MONITOR_READER_READY 是裁決之後寫的紀錄，不是就緒訊號。"""
+    """GO 之後的就緒提交，三方都用同一個絕對期限 deadline（沒有寬限、沒有另開的時鐘）：
+    1. 服務只經狀態 pipe 回報 `ARMED`；監督程序在遮罩下讀完狀態：已有 STOP、EOF 或退出 → 'stopped'；有停止請求
+       → 'stop-requested'；逾期 → service_not_serving；ARMED → 在同一段遮罩內寫 `COMMIT`（非阻塞控制通道）。
+    2. 服務在接受提交的那一刻（同一個期限、沒有待處理的停止）才回報 `ACCEPTED` 並開始派發；否則不派發、停止。
+    3. 監督程序收到 `ACCEPTED`（而且在它之前沒有 STOP）才判定 'published'，之後才寫 READY 稽核紀錄。期限到時再
+       讀一次；仍沒有 ACCEPTED 就 service_not_serving（服務在期限後也不會接受）。"""
+    committed = False
     while True:
         previous = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
         try:
             eof = status.drain()
+            lines = status.lines()
+            if committed and 'ACCEPTED' in lines:
+                accepted_at = lines.index('ACCEPTED')
+                if not any(line.startswith('STOP ') for line in lines[:accepted_at]):
+                    return 'published'
             if status.stop_code() is not None or eof or child.poll() is not None:
                 return 'stopped'
-            if CONTROL['requested'] is not None:
+            if not committed and CONTROL['requested'] is not None:
                 return 'stop-requested'
             if time.monotonic() >= deadline:
                 raise rb.BoundaryError('service_not_serving')
-            if 'ARMED' in status.lines():
+            if not committed and 'ARMED' in lines:
                 try:
                     written = os.write(control_fd, b'COMMIT\n')
                 except OSError:
                     raise rb.BoundaryError('service_not_serving')
                 if written != len(b'COMMIT\n'):
                     raise rb.BoundaryError('service_not_serving')
-                return 'published'
+                committed = True
+                continue
         finally:
             signal.pthread_sigmask(signal.SIG_SETMASK, previous)
         select.select([status.fd], [], [], max(0.0, min(0.2, deadline - time.monotonic())))
@@ -1406,6 +1418,7 @@ def supervise(state, spawn=subprocess.Popen, ready_timeout=30.0, stop_grace=STOP
         extra = state.setdefault('extraFds', {})
         extra['status-read'], extra['status-write'] = os.pipe()    # 取得當下就登記
         extra['control-read'], extra['control-write'] = os.pipe()  # 監督程序 → 服務：確認後才放行
+        os.set_blocking(extra['control-write'], False)  # 控制通道非阻塞：GO／COMMIT 的寫入不會等待
         config['bound'] = list(endpoint._bound)
         config['fds'].update({'listener': endpoint.listener.fileno(), 'socketDir': endpoint._dir_fd,
                               'lock': endpoint._lock_fd, 'workerIn': worker.stdin.fileno(),
@@ -1448,8 +1461,8 @@ def supervise(state, spawn=subprocess.Popen, ready_timeout=30.0, stop_grace=STOP
         state['committed'] = time.strftime('%Y-%m-%dT%H:%M:%S%z')
         CONTROL['ready'] = True  # 已提交：之後的停止請求不再中斷啟動，而是轉送給服務
         state['ready'] = await_armed_and_commit(status, child, state['extraFds']['control-write'], serving_deadline)
-        if state['ready'] == 'published':
-            log('MONITOR_READER_READY', serving_deadline + SERVING_TIMEOUT)  # 稽核紀錄，不是就緒訊號
+        if state['ready'] == 'published':  # 收到服務的有效接受確認之後才記（稽核紀錄，不是就緒訊號）
+            log('MONITOR_READER_READY', serving_deadline + SERVING_TIMEOUT)
         stop_deadline = None
         while child.poll() is None:
             if CONTROL['requested'] is not None and stop_deadline is None:
@@ -1479,7 +1492,7 @@ def supervise(state, spawn=subprocess.Popen, ready_timeout=30.0, stop_grace=STOP
         finish(state, child, None, status.stop_code() if status is not None else None)
 
 
-def reclaim(args, program_root=HERE):
+def reclaim(args, program_root=HERE, cleanup=None):
     """持鎖回收（核准設定裡的維護入口，只能由它專用的 LaunchAgent 手動 kickstart）：驗程式摘要、核准設定與實際
     啟動來源（launchd 工作、完整入口與釘選）→ 取得同一把 reader lock（有 reader 在跑就拒絕）→ 端點必須是 socket、
     owner／group／mode 相符、連線被拒，才在持鎖狀態下移除 → 釋放。任何不符都不動端點。
@@ -1503,7 +1516,9 @@ def reclaim(args, program_root=HERE):
     except OSError as error:  # 預期的 I/O 失敗（例如持鎖後移除端點失敗）：同樣是有期限、結構化的拒絕與收尾
         code, message = 2, f'READER_RECLAIM_REFUSED reclaim_io_failed:{errno.errorcode.get(error.errno, "unknown")}'
     finally:
-        deadline = time.monotonic() + CLEANUP_TIMEOUT
+        # 收尾期限在這裡定一次，記在 cleanup 裡，呼叫端的中繼收尾沿用同一個期限（不延長、不另開）
+        cleanup = {} if cleanup is None else cleanup
+        deadline = cleanup.setdefault('deadline', time.monotonic() + CLEANUP_TIMEOUT)
         released = close_registered({'endpoint': endpoint, 'deadline': deadline}) if endpoint is not None else {}
         if message is None:  # 非預期的例外仍在傳遞：至少把描述符的釋放結果有期限地記下
             message = 'READER_RECLAIM_REFUSED reclaim_failed'
@@ -1524,26 +1539,23 @@ def main(argv=None, spawn=subprocess.Popen):
         return 2
     if start_record_relay() is None:  # 沒有有界的紀錄通道：不能提交、也不能收尾紀錄，直接拒絕
         return 2
-    if args.reclaim:
-        code = reclaim(args)
-        # 中繼與它的描述符一併在期限內收尾；任何紀錄未確認送達都不得成功結束
-        if not shutdown_record_relay(time.monotonic() + CLEANUP_TIMEOUT) and code == 0:
-            code = 1
-        return code
     state = {}
     outcome = None
     code = 1
     recorded = True
     try:
-        prepare(args, state=state)
-        checkpoint()
-        if args.check_only:
-            finish(state, None, extra=[])
-            print(json.dumps(state['receipt'], ensure_ascii=False, sort_keys=True), flush=True)
-            code = 0
+        if args.reclaim:
+            code = reclaim(args, cleanup=state)
         else:
-            log(json.dumps(state['receipt'], ensure_ascii=False, sort_keys=True), time.monotonic() + 0.5)
-            code = supervise(state, spawn)
+            prepare(args, state=state)
+            checkpoint()
+            if args.check_only:
+                finish(state, None, extra=[])
+                print(json.dumps(state['receipt'], ensure_ascii=False, sort_keys=True), flush=True)
+                code = 0
+            else:
+                log(json.dumps(state['receipt'], ensure_ascii=False, sort_keys=True), time.monotonic() + 0.5)
+                code = supervise(state, spawn)
     except rb.BoundaryError as error:
         outcome = f'READER_LAUNCH_REFUSED {error.code}'
         code = 2
@@ -1551,16 +1563,17 @@ def main(argv=None, spawn=subprocess.Popen):
         outcome = 'READER_LAUNCH_INTERRUPTED'
         code = 0
     finally:
-        if state:
+        # 共同收尾期限：收尾開始時定一次（finish 或 reclaim 已定的就沿用），之後的拒絕訊息、紀錄送達確認、
+        # 中繼與它的描述符收尾全部用這同一個期限，不延長、不另開時鐘；未預期的例外也走這裡
+        if not args.reclaim and 'worker' in state:
             finish(state, None)  # 任何路徑都收尾（已收尾則不重做）
+        deadline = state.setdefault('deadline', time.monotonic() + CLEANUP_TIMEOUT)
         if outcome:
-            # 拒絕／中斷的訊息也只用收尾剩下的時間（沒有收尾可用時給 0.5 秒）。
-            recorded = log(outcome, state.get('deadline', time.monotonic() + 0.5) if state else time.monotonic() + 0.5)
-    # 中繼與紀錄描述符納入共同期限的收尾；紀錄全部在期限內確認送達才算數
-    relay_deadline = state.get('deadline', time.monotonic() + CLEANUP_TIMEOUT) if state else time.monotonic() + CLEANUP_TIMEOUT
-    relayed = shutdown_record_relay(max(relay_deadline, time.monotonic() + 0.5))
+            recorded = log(outcome, deadline)
+        relayed = shutdown_record_relay(deadline)
     # 收尾或紀錄任一未確認：不可回報成功
-    if code == 0 and ((state and not state.get('cleanupConfirmed')) or not recorded or not relayed):
+    cleanup_ok = args.reclaim or 'worker' not in state or state.get('cleanupConfirmed')
+    if code == 0 and (not cleanup_ok or not recorded or not relayed):
         code = 1
     return code
 
