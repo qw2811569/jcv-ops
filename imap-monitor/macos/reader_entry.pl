@@ -195,6 +195,7 @@ sub require_no_acl {
             next if $line eq '' || $line =~ /^total \d+$/;
             if ($line =~ m{^(/.*):$}) {
                 my $dir = $1;
+                if ($dir eq $path) { $current = ''; next; }  # GNU ls 也為起點目錄印標頭
                 require_that(index($dir, "$path/") == 0, $code);
                 $current = substr($dir, length($path) + 1) . '/';
                 next;

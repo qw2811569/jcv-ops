@@ -100,6 +100,7 @@ def make_acceptance(base, socket_dir, program_root, program_digest, change=None,
     回傳 (紀錄路徑, 摘要)。正式紀錄由 HA 驗收後產生，本程式與測試都不產生。"""
     base = Path(base)
     base.mkdir(parents=True, exist_ok=True)
+    os.chmod(base, 0o755)  # 受保護：他人不可寫（不依賴執行環境的 umask）
     record_path = base / 'acceptance.json'
     plist_path = base / 'agent.plist'
     socket_dir = str(socket_dir)
@@ -130,6 +131,7 @@ def acceptance_state(base, endpoint_dir, digest='0' * 64, **options):
     """EndpointPremise／SupervisorHandover 用：程式根是暫存目錄裡的 reader_launch.py 複本。"""
     program = Path(base) / 'prog'
     program.mkdir(parents=True, exist_ok=True)
+    os.chmod(program, 0o755)
     shutil.copy2(HERE / 'reader_launch.py', program / 'reader_launch.py')
     os.chmod(program / 'reader_launch.py', 0o644)
     record, sha = make_acceptance(Path(base) / 'accept', endpoint_dir, program, digest, **options)
@@ -393,12 +395,12 @@ class Entry(Codes, unittest.TestCase):
                                  str(self.prefix)], capture_output=True, timeout=60)
         self.assertEqual(result.stderr.decode().strip(), 'READER_LAUNCH_REFUSED runtime_untrusted')
 
-    @unittest.skipUnless(sys.platform == 'darwin', 'macOS ACL（chmod +a）')
     def test_entries_the_acl_listing_cannot_represent_exactly_are_refused(self):
         # 名稱含換行：ls 的輸出無法逐項對應走訪結果，ACL 查核覆蓋無法證明，拒絕。
         (self.prefix / 'lib/odd\nname').write_text('x')
         self.assertEqual(self.digest(self.prefix), (2, 'READER_LAUNCH_REFUSED runtime_untrusted'))
 
+    @unittest.skipUnless(sys.platform == 'darwin', 'macOS ACL（chmod +a）')
     def test_extended_acl_is_refused_by_both_even_when_xattrs_hide_the_plus_sign(self):
         target = self.prefix / 'lib/sub/b.so'
         subprocess.run(['/usr/bin/xattr', '-w', 'com.ops53.test', 'v', str(target)], check=True)
@@ -1514,7 +1516,8 @@ class LaunchArguments(Codes, unittest.TestCase):
         argv = ['--mount', '/v', '--volume-uuid', 'U', '--root', 'a', '--site', 'b', '--logical-root', LOGICAL,
                 '--socket-dir', '/r', '--socket-group', '0', '--allowed-uid', '0', '--trusted-uid', '0',
                 '--producer-lock', 'a/x.lock', '--node', '/x', '--node-sha256', '0', '--python', '/y', '--python-sha256', '0',
-                '--python-prefix', '/', '--python-prefix-digest', '0', '--program-digest', '0']
+                '--python-prefix', '/', '--python-prefix-digest', '0', '--program-digest', '0',
+                '--acceptance-record', '/nonexistent', '--acceptance-sha256', '0']
         self.assertEqual(rl.main(argv, spawn=lambda *a, **k: self.fail('spawn')), 2)
 
 
