@@ -610,7 +610,10 @@ class SupervisorCleanup(Codes, unittest.TestCase):
             def wait(self, timeout=None):
                 time.sleep(timeout or 0)
                 raise subprocess.TimeoutExpired('service', timeout)
-        logged = self.capture_log()
+        logged = []
+        original = rl.log
+        rl.log = lambda message, deadline: deadline - time.monotonic() > 0 and logged.append(message)
+        self.addCleanup(setattr, rl, 'log', original)
         state = {'worker': self.worker, 'endpoint': self.endpoint, 'mountFd': None,
                  'passed': ['listener', 'lock', 'mount', 'socketDir', 'status', 'workerIn', 'workerOut']}
         started = time.monotonic()
@@ -618,9 +621,11 @@ class SupervisorCleanup(Codes, unittest.TestCase):
         self.assertLess(time.monotonic() - started, 1.6)  # 含日誌，整個收尾都在同一期限內
         self.assertIn('service pid=424242 not reaped by deadline; descriptors passed at spawn (current holding unknown): '
                       'listener,lock,mount,socketDir,status,workerIn,workerOut', report)
-        self.assertTrue(logged and logged[0].startswith('MONITOR_READER_CLEANUP_INCOMPLETE'))
-        self.assertTrue(any(item.startswith('supervisor descriptors: listener=released,lock=released,socket-dir=released')
-                            for item in report), report)  # 未回收的行程不影響監督程序自己的描述符釋放
+        # 期限已被等待服務用完：描述符關閉不再被等待，如實記成狀態未知；日誌也不啟動。
+        self.assertIn('supervisor descriptors: listener=not confirmed before cleanup deadline; state unknown,'
+                      'lock=not confirmed before cleanup deadline; state unknown,'
+                      'socket-dir=not confirmed before cleanup deadline; state unknown', report)
+        self.assertEqual(logged, [])
         self.assertEqual(rl.finish(state, Stuck()), report)  # 重複呼叫不重做
 
     def test_normal_finish_reaps_releases_descriptors_and_keeps_the_endpoint(self):
@@ -633,8 +638,8 @@ class SupervisorCleanup(Codes, unittest.TestCase):
         self.assertIsNotNone(self.worker.poll())
         self.assertEqual(report[:2], [f'service pid={child.pid} reaped; descriptors passed to it released by exit',
                                       f'worker pid={self.worker.pid} reaped; descriptors passed to it released by exit'])
-        self.assertIn(f'endpoint kept at {self.base}/r/reader.sock (sampled inode {observed}; identity not confirmed); '
-                      'not removed by this program, reclaim manually per install card', report)
+        self.assertIn(f'endpoint at {self.base}/r/reader.sock not removed by this program (identity never confirmed); '
+                      'reclaim manually per install card', report)
         self.assertTrue((self.base / 'r/reader.sock').exists())  # 端點不由程式刪除
 
     def test_a_failed_descriptor_release_is_reported_and_the_others_are_still_released(self):
@@ -702,13 +707,14 @@ class SupervisorCleanup(Codes, unittest.TestCase):
         with self.assertRaises(rb.BoundaryError) as caught:
             rl.bind_endpoint(endpoint)
         self.assertEqual(caught.exception.code, 'socket_registration_failed')
-        self.assertIsNone(endpoint.listener)
+        self.assertTrue(endpoint.unregistered)  # 先標記，listener 交給共同收尾關閉
         self.assertTrue((self.base / 'r2/reader.sock').exists())
         self.capture_log()
         state = {'worker': None, 'endpoint': endpoint, 'mountFd': None}
         report = rl.finish(state, None, deadline=time.monotonic() + 5.0)
-        self.assertIn(f'endpoint kept at {self.base}/r2/reader.sock (sampled inode None; identity not confirmed); '
-                      'not removed by this program, reclaim manually per install card', report)
+        self.assertIn(f'endpoint at {self.base}/r2/reader.sock not removed by this program (identity never confirmed); '
+                      'reclaim manually per install card', report)
+        self.assertIsNone(endpoint.listener)  # listener 由共同收尾關閉
         self.assertTrue((self.base / 'r2/reader.sock').exists())
 
     def test_stop_request_before_bind_is_honoured_only_after_bind_completes(self):
@@ -723,8 +729,21 @@ class SupervisorCleanup(Codes, unittest.TestCase):
         self.capture_log()
         state = {'worker': self.worker, 'endpoint': self.endpoint, 'mountFd': None}
         report = rl.finish(state, None)
-        self.assertTrue(any(item.startswith('endpoint kept at') for item in report))
+        self.assertTrue(any(item.startswith('endpoint at ') and 'not removed by this program' in item for item in report))
         self.assertIsNone(self.endpoint._lock_fd)
+
+    def test_log_is_not_started_after_the_deadline(self):
+        started = []
+        original = rl.threading.Thread
+
+        class Recording(original):
+            def __init__(self, *args, **kwargs):
+                started.append(1)
+                super().__init__(*args, **kwargs)
+        rl.threading.Thread = Recording
+        self.addCleanup(setattr, rl.threading, 'Thread', original)
+        self.assertFalse(rl.log('late', time.monotonic() - 0.01))
+        self.assertEqual(started, [])
 
 
 @unittest.skipUnless(sys.platform == 'darwin', 'macOS LOCAL_PEERPID')
@@ -779,6 +798,30 @@ class EndpointConfirmation(Codes, unittest.TestCase):
     def test_socket_group_comes_from_the_directory_at_creation(self):
         info = os.lstat(self.base / 'r/reader.sock')
         self.assertEqual((info.st_gid, stat.S_IMODE(info.st_mode)), (os.getegid(), 0o660))
+
+
+class ServiceGate(unittest.TestCase):
+    """服務 listen 後要等監督程序送 GO 才派發；其他情況都不派發。"""
+
+    def test_go_is_required_and_anything_else_refuses(self):
+        import reader_service as rs
+        for payload, close, expected in [(b'GO\n', False, True), (b'', True, False), (b'NO\n', False, False),
+                                         (b'GO', True, False), (b'G' * 40, False, False)]:
+            r, w = os.pipe()
+            if payload:
+                os.write(w, payload)
+            if close:
+                os.close(w)
+            self.assertEqual(rs.wait_for_go(r, 0.5), expected, payload)
+            os.close(r)
+            if not close:
+                os.close(w)
+        r, w = os.pipe()
+        started = time.monotonic()
+        self.assertFalse(rs.wait_for_go(r, 0.3))  # 逾時
+        self.assertLess(time.monotonic() - started, 1.0)
+        os.close(r)
+        os.close(w)
 
 
 # ---- 配置、讀取範圍與規則 -------------------------------------------------------------
@@ -1223,8 +1266,8 @@ class DiskImageReader(Codes, unittest.TestCase):
         child.send_signal(signal.SIGTERM)
         _, err = child.communicate(timeout=30)
         self.assertEqual(child.returncode, 0)
-        self.assertIn('endpoint kept at', err.decode())  # 端點不由程式刪除
-        self.assertIn('identity confirmed at ready', err.decode())
+        self.assertIn('MONITOR_READER_CLEANUP stop=terminated; ', err.decode())  # 端點不由程式刪除
+        self.assertIn('not removed by this program (identity confirmed at ', err.decode())
         self.reclaim()
         time.sleep(0.5)
         self.assertEqual(self.workers_alive(), [])
@@ -1323,6 +1366,58 @@ class DiskImageReader(Codes, unittest.TestCase):
         self.assertEqual(spawned, [])           # bind 之後的安全點就中斷，沒有啟動服務
         self.assertIsNotNone(worker.poll())
         self.reclaim()                          # 端點保留（不依名稱刪除），以人工回收模擬安裝卡步驟
+
+    def test_unconfirmed_endpoint_never_serves_and_stops(self):
+        mount, uuid = self.attach(self.image('first'))
+        expected, _ = write_fixture(Path(mount))
+        previous = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT))
+        self.addCleanup(lambda: (signal.signal(signal.SIGTERM, previous[0]), signal.signal(signal.SIGINT, previous[1])))
+        rl.install_signal_handlers()
+        state = rl.prepare(rl.parse(self.launcher_args(mount, uuid)), program_root=self.program)
+        observed = {}
+        original = rl.confirm_endpoint
+
+        def refusing(endpoint, child, timeout=5.0):
+            # 服務已 listen、尚未收到 GO：已授權的請求只會在 backlog 等候，拿不到任何回覆。
+            client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            client.settimeout(1.0)
+            client.connect(str(self.socket))
+            client.sendall(b'{"command":"status"}\n')
+            try:
+                observed['reply'] = client.recv(100)
+            except socket.timeout:
+                observed['reply'] = 'timeout'
+            client.close()
+            return False
+        rl.confirm_endpoint = refusing
+        self.addCleanup(setattr, rl, 'confirm_endpoint', original)
+        with self.assertRaises(rb.BoundaryError) as caught:
+            rl.supervise(state)
+        self.assertEqual(caught.exception.code, 'endpoint_identity_unconfirmed')
+        self.assertEqual(observed['reply'], 'timeout')
+        self.assertTrue(any('identity never confirmed' in item for item in state['report']), state['report'])
+        self.reclaim()
+
+    def test_stop_request_during_confirmation_prevents_ready(self):
+        mount, uuid = self.attach(self.image('first'))
+        write_fixture(Path(mount))
+        previous = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT))
+        self.addCleanup(lambda: (signal.signal(signal.SIGTERM, previous[0]), signal.signal(signal.SIGINT, previous[1])))
+        rl.install_signal_handlers()
+        state = rl.prepare(rl.parse(self.launcher_args(mount, uuid)), program_root=self.program)
+        original = rl.confirm_endpoint
+
+        def confirming_then_stop(endpoint, child, timeout=5.0):
+            result = original(endpoint, child, timeout)
+            rl.on_signal(signal.SIGTERM, None)  # 確認期間收到停止請求
+            return result
+        rl.confirm_endpoint = confirming_then_stop
+        self.addCleanup(setattr, rl, 'confirm_endpoint', original)
+        with self.assertRaises(rl.Interrupted):
+            rl.supervise(state)
+        self.assertFalse(rl.CONTROL['ready'])
+        self.assertTrue(any('identity never confirmed' in item for item in state['report']), state['report'])
+        self.reclaim()
 
     def test_stop_signal_before_ready_runs_the_same_cleanup(self):
         mount, uuid = self.attach(self.image('first'))

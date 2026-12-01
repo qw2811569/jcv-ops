@@ -378,14 +378,13 @@ def bind_endpoint(endpoint):
         os.umask(previous)
     # bind 之後立刻取樣端點身分（停止訊號只記錄請求，不會插在 bind 與取樣之間）。取樣失敗時關閉 listener、
     # 標成未登記再拒絕。端點在任何情況下都不由本程式依名稱刪除（見 close_registered）。
+    endpoint.unregistered = True  # 先標記：取樣完成前的任何失敗，都由共同收尾以「未確認」回報並關閉 listener
     try:
         info = endpoint._entry()
         rb.require(info is not None and stat.S_ISSOCK(info.st_mode), 'socket_registration_failed')
     except BaseException:
-        listener.close()
-        endpoint.listener = None
-        endpoint.unregistered = True
         raise rb.BoundaryError('socket_registration_failed')
+    endpoint.unregistered = False
     # 以下記錄的是「bind 後觀察到的」身分，只用於就緒檢查與回報；無法證明它就是 listener 建立的 inode。
     endpoint._bound = (info.st_dev, info.st_ino)
     # 群組在建立時就確定：macOS 新檔案繼承所在目錄的群組（socket 目錄建立時已以 fchown 設為 reader 群組），
@@ -552,12 +551,20 @@ def close_registered(state, which='all'):
         for name, descriptor in sorted((state.get('extraFds') or {}).items()):
             closers.append((name, lambda d=descriptor: os.close(d)))
         state['extraFds'] = {}
-    for name, close in closers:
-        try:
-            close()
-            results[name] = 'released'
-        except Exception as error:  # noqa: BLE001
-            results[name] = f'release-failed:{type(error).__name__}; state unknown'
+    deadline = state.get('deadline')
+
+    def run():
+        for name, close in closers:
+            try:
+                close()
+                results[name] = 'released'
+            except Exception as error:  # noqa: BLE001
+                results[name] = f'release-failed:{type(error).__name__}; state unknown'
+    if deadline is None:
+        run()
+    elif not bounded_call(run, deadline - time.monotonic()):
+        for name, _ in closers:  # 期限到時仍未完成的關閉：狀態未知
+            results.setdefault(name, 'not confirmed before cleanup deadline; state unknown')
     return results
 
 
@@ -600,8 +607,11 @@ def bounded_call(work, timeout):
 
 
 def log(message, deadline):
-    """寫一行日誌，最多等到 deadline（收尾共用的絕對期限）；到期就放棄，不延後收尾。"""
-    bounded_call(lambda: os.write(2, (message + '\n').encode()), deadline - time.monotonic())
+    """寫一行日誌，最多等到 deadline（收尾共用的絕對期限）；期限已過就不啟動寫入，回傳 False。"""
+    left = deadline - time.monotonic()
+    if left <= 0:
+        return False
+    return bounded_call(lambda: os.write(2, (message + '\n').encode()), left)
 
 
 class StatusPipe:
@@ -644,7 +654,7 @@ def finish(state, child, deadline=None, stop_code=None, extra=()):
         return state.get('report', [])
     state['finished'] = True
     deadline = time.monotonic() + CLEANUP_TIMEOUT if deadline is None else deadline
-    state['deadline'] = deadline
+    state['deadline'] = deadline  # 關閉描述符與日誌都受這個期限約束
     report = list(extra)
     processes = [(label, process) for label, process in (('service', child), ('worker', state.get('worker')))
                  if process is not None]
@@ -672,9 +682,10 @@ def finish(state, child, deadline=None, stop_code=None, extra=()):
         report.append('supervisor descriptors: ' + ','.join(f'{name}={status}' for name, status in released.items()))
     endpoint = state.get('endpoint')
     if endpoint is not None and (getattr(endpoint, '_bound', None) is not None or getattr(endpoint, 'unregistered', False)):
-        identity = 'confirmed at ready' if state.get('endpointConfirmed') else 'not confirmed'
-        report.append(f'endpoint kept at {endpoint.path} (sampled inode {getattr(endpoint, "_bound", None)}; '
-                      f'identity {identity}); not removed by this program, reclaim manually per install card')
+        confirmed = state.get('endpointConfirmed')
+        identity = f'identity confirmed at {confirmed}' if confirmed else 'identity never confirmed'
+        report.append(f'endpoint at {endpoint.path} not removed by this program ({identity}); '
+                      'reclaim manually per install card')
     if stop_code:
         report.insert(0, f'stop={stop_code}')
     state['report'] = report
@@ -719,14 +730,16 @@ def supervise(state, spawn=subprocess.Popen, ready_timeout=30.0, stop_grace=STOP
     try:
         bind_endpoint(endpoint)
         checkpoint()
-        status_r, status_w = os.pipe()
+        extra = state.setdefault('extraFds', {})
+        extra['status-read'], extra['status-write'] = os.pipe()    # 取得當下就登記
+        extra['control-read'], extra['control-write'] = os.pipe()  # 監督程序 → 服務：確認後才放行
         config['bound'] = list(endpoint._bound)
         config['fds'].update({'listener': endpoint.listener.fileno(), 'socketDir': endpoint._dir_fd,
                               'lock': endpoint._lock_fd, 'workerIn': worker.stdin.fileno(),
-                              'workerOut': worker.stdout.fileno(), 'status': status_w})
+                              'workerOut': worker.stdout.fileno(), 'status': extra['status-write'],
+                              'control': extra['control-read']})
         command = [SANDBOX_EXEC, '-p', state['serviceRules'], state['python'], '-I', '-B', '-S',
                    str(Path(state['programRoot']) / 'reader_service.py'), json.dumps(config)]
-        state['extraFds'] = {'status-read': status_r, 'status-write': status_w}
         try:
             child = spawn(command, pass_fds=tuple(config['fds'].values()), env={'PATH': '/usr/bin:/bin', 'LANG': 'C'},
                           cwd='/', umask=0o077)
@@ -736,11 +749,12 @@ def supervise(state, spawn=subprocess.Popen, ready_timeout=30.0, stop_grace=STOP
         CONTROL['child'] = child
         state['handedOver'] = True
         state['passed'] = sorted(config['fds'])
-        try:
-            os.close(state['extraFds'].pop('status-write'))
-            state.setdefault('released', {})['status-write'] = 'released'
-        except OSError as error:
-            state.setdefault('released', {})['status-write'] = f'release-failed:{type(error).__name__}; state unknown'
+        for name in ('status-write', 'control-read'):
+            try:
+                os.close(state['extraFds'].pop(name))
+                state.setdefault('released', {})[name] = 'released'
+            except OSError as error:
+                state.setdefault('released', {})[name] = f'release-failed:{type(error).__name__}; state unknown'
         close_registered(state, 'handover')
         status = StatusPipe(state['extraFds']['status-read'])
         ready_deadline = time.monotonic() + ready_timeout
@@ -749,10 +763,13 @@ def supervise(state, spawn=subprocess.Popen, ready_timeout=30.0, stop_grace=STOP
             if time.monotonic() >= ready_deadline or not status.poll(min(0.2, ready_deadline - time.monotonic())) \
                     or (child.poll() is not None and not status.poll(0)):
                 raise rb.BoundaryError('service_not_ready')
-        # 服務已 listen；證明路徑上的端點就是它（LOCAL_PEERPID），才算就緒。無法證明就拒絕、保留名稱。
+        # 服務已 listen，但在收到 GO 之前不派發任何請求。證明路徑上的端點就是它（LOCAL_PEERPID），
+        # 而且確認期間沒有停止請求，才放行並對外宣告就緒；否則拒絕、保留名稱（服務收不到 GO 就自行停止）。
         if not confirm_endpoint(endpoint, child):
             raise rb.BoundaryError('endpoint_identity_unconfirmed')
-        state['endpointConfirmed'] = True
+        checkpoint()
+        state['endpointConfirmed'] = time.strftime('%Y-%m-%dT%H:%M:%S%z')
+        os.write(state['extraFds']['control-write'], b'GO\n')
         CONTROL['ready'] = True
         log('MONITOR_READER_READY', time.monotonic() + 0.5)
         stop_deadline = None

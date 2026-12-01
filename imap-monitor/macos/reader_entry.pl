@@ -120,25 +120,40 @@ unless ($mode eq 'digest') {
     $prefix = single('--python-prefix');
 }
 
+# ---- 外部工具：stdout 與 stderr 一起收，必須正常結束（結束碼 0）；否則以 $code 拒絕 --------------------
+sub run_tool {
+    my ($code, @command) = @_;
+    my $pid = open(my $fh, '-|');
+    refuse($code) unless defined $pid;
+    if ($pid == 0) {
+        open(STDERR, '>&', \*STDOUT) or exit 127;
+        exec { $command[0] } @command;
+        exit 127;
+    }
+    my @lines = <$fh>;
+    my $closed = close $fh;
+    refuse($code) unless $closed && $? == 0;
+    chomp @lines;
+    return @lines;
+}
+
 # ---- 檔案系統所有權 -----------------------------------------------------------------
 my %mounts;    # 掛載點 => [類型, 選項]
 {
     my $tool = -x '/sbin/mount' ? '/sbin/mount' : '/bin/mount';
-    open(my $fh, '-|', $tool) or refuse('ownership_not_enforced');
-    while (my $line = <$fh>) {
-        chomp $line;
+    for my $line (run_tool('ownership_not_enforced', $tool)) {
         if ($^O eq 'darwin' && $line =~ /^.* on (.*) \(([^,)]+)((?:, [^)]*)?)\)$/) { $mounts{$1} = [$2, $3]; }
         elsif ($line =~ /^\S+ on (.*) type (\S+) \(([^)]*)\)$/) { $mounts{$1} = [$2, $3]; }
+        else { refuse('ownership_not_enforced'); }  # 認不得的輸出：無法完整判讀
     }
-    close $fh;
+    refuse('ownership_not_enforced') unless %mounts;
 }
 my %fs_checked;
 sub require_ownership_enforced {
     my ($path, $dev) = @_;
     return if $fs_checked{$dev};
-    open(my $fh, '-|', '/bin/df', '-P', $path) or refuse('ownership_not_enforced');
-    my @lines = <$fh>;
-    close $fh;
+    my @lines = run_tool('ownership_not_enforced', '/bin/df', '-P', $path);
+    refuse('ownership_not_enforced') unless @lines == 2 && $lines[0] =~ /^Filesystem\s/;
     my @fields = split /\s+/, $lines[-1] // '', 6;
     my $mount = $fields[5] // '';
     chomp $mount;
@@ -150,23 +165,13 @@ sub require_ownership_enforced {
 }
 
 # ---- 延伸 ACL ---------------------------------------------------------------------------
-sub has_acl_lines {
-    my ($fh) = @_;
-    my ($found, $lines) = (0, 0);
-    while (my $l = <$fh>) {
-        $lines++;
-        $found = 1 if $l =~ /^\s*\d+: / || $l =~ /^[-dlbcps][-rwxsStT]{9}\+/;
-    }
-    return ($found, $lines);
-}
 sub require_no_acl {
     my ($path, $recursive, $code) = @_;
     my @args = $^O eq 'darwin' ? ($recursive ? ('-lReAn') : ('-lden')) : ($recursive ? ('-lRAn') : ('-ldn'));
-    open(my $fh, '-|', '/bin/ls', @args, $path) or refuse($code);
-    my ($found, $lines) = has_acl_lines($fh);
-    my $closed = close $fh;
-    # 查不到（ls 失敗、沒有輸出）就當作無法證明沒有 ACL：拒絕。
-    require_that($closed && $? == 0 && $lines > 0 && !$found, $code);
+    # 查不到（ls 失敗或有錯誤輸出、沒有輸出）就當作無法證明沒有 ACL：拒絕。
+    my @lines = run_tool($code, '/bin/ls', @args, $path);
+    my $found = grep { /^\s*\d+: / || /^[-dlbcps][-rwxsStT]{9}\+/ || /^ls: / } @lines;
+    require_that(@lines > 0 && !$found, $code);
 }
 
 # ---- 單一項目與路徑鏈的信任前提 -------------------------------------------------------
@@ -347,19 +352,41 @@ sub system_present {
     my (@paths) = @_;
     return unless @paths;
     trusted_file($DYLD_INFO, undef, 'runtime_dependency_unverifiable', undef);
-    open(my $fh, '-|', $DYLD_INFO, '-arch', 'arm64', '-dependents', @paths) or refuse('runtime_dependency_unverifiable');
-    my (%found, $errors);
-    while (my $line = <$fh>) {
-        if ($line =~ /^(\/\S+) \[(arm64e?)\]:$/) { $found{$1} = 1 }
-        elsif ($line =~ /^\/\S+ \[/ || $line =~ /^dyld_info:/ || $line =~ /not found|error/i) { $errors++ }
+    # stdout 與 stderr 一起收，結束碼必須是 0；輸出只允許下列格式，其餘任何一行都視為無法完整判讀：
+    #   「路徑 [arm64|arm64e]:」（每個請求的路徑恰好一次）、「    -linked_dylibs:」、「        attributes     load path」、
+    #   縮排的相依清單行。
+    my @lines = run_tool('runtime_dependency_unverifiable', $DYLD_INFO, '-arch', 'arm64', '-dependents', @paths);
+    my %requested = map { $_ => 1 } @paths;
+    my (%found, $in_section);
+    for my $line (@lines) {
+        if ($line =~ /^(\/\S+) \[(arm64e?)\]:$/) {
+            refuse('runtime_dependency_unverifiable') unless $requested{$1} && !$found{$1};
+            $found{$1} = 1;
+            $in_section = 1;
+        } elsif ($in_section && ($line =~ /^ {4}-linked_dylibs:$/ || $line =~ /^ {8}attributes +load path$/
+                                 || $line =~ /^ {8,}\S/)) {
+            next;
+        } else {
+            print STDERR "READER_LAUNCH_DETAIL unexpected dyld_info output: $line\n";
+            refuse('runtime_dependency_unverifiable');
+        }
     }
-    my $closed = close $fh;
-    require_that($closed && $? == 0 && !$errors, 'runtime_dependency_unverifiable');
     for my $path (@paths) {
         next if $found{$path};
         print STDERR "READER_LAUNCH_DETAIL system dependency not found: $path\n";
         refuse('runtime_dependency_unverifiable');
     }
+}
+
+# 樹內相依的目標也要能被 arm64 的映像載入：必須是有 arm64 slice 的 Mach-O dylib（MH_DYLIB）。
+my %TARGET_CHECKED;
+sub require_arm64_dylib {
+    my ($path) = @_;
+    return if $TARGET_CHECKED{$path};
+    refuse('runtime_architecture') unless is_macho($path);
+    my @arm64 = grep { $_->{cpu} == 0x0100000c } @{ macho_slices($path) };
+    refuse('runtime_architecture') unless @arm64 == 1 && $arm64[0]{filetype} == 6;
+    $TARGET_CHECKED{$path} = 1;
 }
 
 # 回傳 { 檔案 => [每個 slice 排序後的相依清單（以 \n 連接）] }，供核准配置逐架構比對。
@@ -368,8 +395,9 @@ sub check_runtime_dependencies {
     my (%system, %references);
     for my $file (@MACHO) {
         for my $slice (@{ macho_slices($file) }) {
-            # 每個架構都不得有 runpath／dyld 環境；相依解析與系統查核只對實際執行的 arm64（CPU_TYPE_ARM64）。
-            refuse('runtime_rpath_present') if @{ $slice->{rpaths} };
+            # 每個架構都不得有 runpath、@rpath 相依、dyld 環境、外來 dylinker；相依目標的解析與系統查核只對
+            # 實際執行的 arm64（CPU_TYPE_ARM64）。
+            refuse('runtime_rpath_present') if @{ $slice->{rpaths} } || (grep { m{^\@rpath/} } @{ $slice->{deps} });
             refuse('runtime_dyld_environment') if $slice->{environment};
             refuse('runtime_dylinker') if (grep { $_ ne '/usr/lib/dyld' } @{ $slice->{dylinkers} });
             # MH_EXECUTE：它自己執行時 @executable_path 指向它自己；dylib／bundle 載入到核准的 Python 時是它。
@@ -381,8 +409,11 @@ sub check_runtime_dependencies {
             for my $name (sort keys %unique) {
                 my ($kind, $path) = resolve_dependency($root, $main, $file, $name);
                 $system{$path} = 1 if $kind eq 'system';
+                require_arm64_dylib($path) if $kind eq 'tree';
             }
         }
+        # 每個 Mach-O 都要恰好一個 arm64 slice（核准配置在 arm64 上執行；extension 也由 arm64 行程載入）。
+        refuse('runtime_architecture') unless (grep { $_->{cpu} == 0x0100000c } @{ macho_slices($file) }) == 1;
     }
     system_present(sort keys %system) if $verify_system;
     return \%references;
@@ -475,11 +506,8 @@ if ($mode eq 'digest') {  # 安裝卡與測試用：只印 runtime 前綴摘要�
 }
 refuse('platform_unsupported') unless $^O eq 'darwin';  # 載入相依只會判讀 Mach-O：其他平台無法證明，拒絕
 {   # 核准配置只在 Apple Silicon（arm64）上、以 arm64 執行
-    open(my $uname, '-|', '/usr/bin/uname', '-m') or refuse('platform_unsupported');
-    my $machine = <$uname> // '';
-    close $uname;
-    chomp $machine;
-    refuse('platform_unsupported') unless $machine eq 'arm64' && -x '/usr/bin/arch';
+    my @machine = run_tool('platform_unsupported', '/usr/bin/uname', '-m');
+    refuse('platform_unsupported') unless @machine == 1 && $machine[0] eq 'arm64' && -x '/usr/bin/arch';
 }
 trusted_file(realpath(__FILE__), undef, 'entry_untrusted', undef);
 require_that(index($python, "$prefix/") == 0, 'runtime_invalid');

@@ -313,6 +313,26 @@ class _Terminate(Exception):
     pass
 
 
+GO_TIMEOUT = 30.0
+
+
+def wait_for_go(fd, timeout):
+    """等監督程序送來一行 GO；逾時、EOF、其他內容都回 False。"""
+    deadline = time.monotonic() + timeout
+    data = b''
+    while not data.endswith(b'\n'):
+        left = deadline - time.monotonic()
+        if left <= 0 or not select.select([fd], [], [], left)[0]:
+            return False
+        block = os.read(fd, 16)
+        if not block:
+            return False
+        data += block
+        if len(data) > 16:
+            return False
+    return data == b'GO\n'
+
+
 def run(config):
     """不返回：以 os._exit 結束（0：SIGTERM／SIGINT；1：停止條件或啟動失敗）。
     就緒條件：listen 之後端點仍符合 bind 後取樣的身分，才經狀態 pipe 回報 READY；收尾責任
@@ -349,6 +369,9 @@ def run(config):
         identity_now = endpoint.socket_identity()
         rb.require(identity_now.get('exists') is True, 'reader_socket_identity')
         report(fds, 'READY\n')
+        # 監督程序證明端點身分、確認沒有停止請求後才送 GO；之前不派發任何請求（連線只在 backlog 等候）。
+        if not wait_for_go(fds['control'], GO_TIMEOUT):
+            emergency_stop(fds, 'endpoint_not_confirmed')
         while True:
             try:
                 endpoint.serve_one(handler)
