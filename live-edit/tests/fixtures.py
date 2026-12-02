@@ -40,10 +40,47 @@ def make_repo(root, files):
 ADAPTER = textwrap.dedent('''
     import json, os, sys
     request = json.loads(sys.stdin.read())
-    root = request["content_root"]
-    log = os.environ.get("FIXTURE_ADAPTER_LOG")
-    with open(os.path.join(os.path.dirname(__file__), "calls.log"), "a") as h:
+    here = os.path.dirname(__file__)
+    # 子程序實際收到的 fd：哪些（0/1/2 以外）指向全域鎖檔
+    lock_path = open(os.path.join(here, "lock-path.txt")).read().strip()
+    try:
+        lock_stat = os.stat(lock_path)
+        lock_id = (lock_stat.st_dev, lock_stat.st_ino)
+    except OSError:
+        lock_id = None
+    inherited = []
+    for name in os.listdir("/dev/fd"):
+        fd = int(name)
+        if fd < 3:
+            continue
+        try:
+            info = os.fstat(fd)
+        except OSError:
+            continue
+        if lock_id and (info.st_dev, info.st_ino) == lock_id:
+            inherited.append(fd)
+    with open(os.path.join(here, "calls.log"), "a") as h:
         h.write(json.dumps(request) + "\\n")
+    # 測試用探測：父程序（Ops）此刻是否持有全域鎖（只動自己新開的 fd，探完即放）
+    import fcntl
+    parent_holds = None
+    if lock_id:
+        probe = os.open(lock_path, os.O_RDONLY)
+        try:
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(probe, fcntl.LOCK_UN)
+            parent_holds = False
+        except BlockingIOError:
+            parent_holds = True
+        finally:
+            os.close(probe)
+    with open(os.path.join(here, "fds.log"), "a") as h:
+        h.write(json.dumps({"op": request["op"], "lock_fds": inherited, "parent_holds": parent_holds}) + "\\n")
+    # 與 #153 09c3fe42 相同的欄位規則：只有 publish 可多帶 lock_fd
+    allowed = {"version", "op", "target", "content_root"} | ({"lock_fd"} if request.get("op") == "publish" else set())
+    if set(request) - allowed:
+        print(json.dumps({"ok": False, "error": "bad_request"})); sys.exit(2)
+    root = request["content_root"]
     target = request["target"]
     if target == "boom":
         print(json.dumps({"ok": False, "error": "generator_failed"})); sys.exit(2)

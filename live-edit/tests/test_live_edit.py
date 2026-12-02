@@ -183,10 +183,8 @@ class Adapter(StoreBase):
         result = self.store.run_adapter('courses', 'build', 'slides')
         self.assertEqual(result['artifacts'], ['dist/slides.html'])
         request = json.loads(self.ws.adapter_log.read_text().splitlines()[-1])
-        lock_fd = request.pop('lock_fd')
-        self.assertTrue(isinstance(lock_fd, int) and lock_fd >= 3)  # 只是號碼；授權來自繼承的上鎖 fd
         self.assertEqual(request, {'version': 1, 'op': 'build', 'target': 'slides',
-                                   'content_root': str(self.ws.courses.resolve())})
+                                   'content_root': str(self.ws.courses.resolve())})  # 只有四欄
         self.assertClean(self.ws.courses)
 
     def test_publish_and_qr_return_public_urls(self):
@@ -584,6 +582,59 @@ class HaFix(StoreBase):
         config['repos']['courses']['adapter_python'] = '/usr/bin/python3'
         with self.assertRaises(ValueError):
             store.Store(config)  # 不允許第二個 interpreter
+
+
+class PerOpHandoff(StoreBase):
+    """三種 op 都由 Ops 父程序持同一把全域鎖；只有 publish 把鎖 fd 交給子程序。"""
+
+    def fd_log(self):
+        path = self.ws.adapter_log.parent / 'fds.log'
+        return [json.loads(line) for line in path.read_text().splitlines()]
+
+    def last_request(self):
+        return json.loads(self.ws.adapter_log.read_text().splitlines()[-1])
+
+    def test_build_and_qr_send_four_fields_and_inherit_no_fd_while_parent_holds_lock(self):
+        for op, target in (('build', 'slides'), ('qr', 'v2')):
+            with self.subTest(op=op):
+                self.store.run_adapter('courses', op, target)
+                self.assertEqual(sorted(self.last_request()), ['content_root', 'op', 'target', 'version'])
+                record = self.fd_log()[-1]
+                self.assertEqual(record['op'], op)
+                self.assertEqual(record['lock_fds'], [])         # 子程序沒有繼承任何鎖 fd
+                self.assertIs(record['parent_holds'], True)       # 但父程序全程持鎖
+
+    def test_publish_explicitly_passes_the_same_locked_fd(self):
+        result = self.store.run_adapter('courses', 'publish', 'site')
+        request = self.last_request()
+        self.assertEqual(sorted(request), ['content_root', 'lock_fd', 'op', 'target', 'version'])
+        record = self.fd_log()[-1]
+        self.assertEqual(record['lock_fds'], [request['lock_fd']])  # 子程序只拿到指定的那一個
+        self.assertIs(record['parent_holds'], True)
+        self.assertEqual(result['release_id'], 'rel-0001')
+
+    def test_contract_against_fixed_p4_153_adapter_parser(self):
+        """離線核對 #153 09c3fe42 的 parse()：Ops 實際送出的三種 request 都被接受；舊的 build+lock_fd 會被拒。"""
+        import importlib.util
+        snapshot = Path(__file__).resolve().parent / 'p4-153-adapter-09c3fe42.py.snapshot'
+        spec = importlib.util.spec_from_loader('p4_153_adapter', loader=None)
+        module = importlib.util.module_from_spec(spec)
+        module.__file__ = str(snapshot)  # 只用 parse()，不執行 build／delegate
+        exec(compile(snapshot.read_text(encoding='utf-8'), str(snapshot), 'exec'), module.__dict__)
+        self.store.run_adapter('courses', 'build', 'slides')
+        self.store.run_adapter('courses', 'qr', 'v2')
+        self.store.run_adapter('courses', 'publish', 'site')
+        requests = [json.loads(line) for line in self.ws.adapter_log.read_text().splitlines()]
+        holder = os.open(self.ws.lock_path, os.O_RDONLY)  # 讓 publish 的 lock_fd 在本程序也是開著的 fd
+        self.addCleanup(os.close, holder)
+        for request in requests:
+            if 'lock_fd' in request:
+                request = dict(request, lock_fd=holder)
+            with self.subTest(op=request['op']):
+                parsed, error = module.parse(json.dumps(request).encode())
+                self.assertIsNone(error)
+        old = dict(requests[0], lock_fd=holder)  # 335ebf3d 的錯誤形狀
+        self.assertEqual(module.parse(json.dumps(old).encode())[1], 'bad_request')
 
 
 class LockHandoff(unittest.TestCase):

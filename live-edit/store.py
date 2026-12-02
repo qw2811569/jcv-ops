@@ -883,10 +883,16 @@ class Store:
                'LC_ALL': 'C.UTF-8', 'PYTHONDONTWRITEBYTECODE': '1'}
         published_problem = None
         with r.transaction() as lock_fd:
-            # 可信交接：把已上鎖的全域鎖 fd 繼承給 adapter；lock_fd 只告知號碼，授權來自 fd 本身。
-            request = json.dumps({'version': 1, 'op': op, 'target': target,
-                                  'content_root': str(r.root), 'lock_fd': lock_fd}).encode()
-            proc = self._run_adapter_process(r, adapter, request, env, lock_fd, op)
+            # 三種 op 都由 Ops 父程序持同一把全域鎖。只有 publish 把鎖交給子程序：JSON 附 lock_fd、
+            # pass_fds=(lock_fd,)；build／qr 只送 version/op/target/content_root 四欄、不繼承任何 fd
+            # （#153 09c3fe42 對 build／qr 多欄位一律 bad_request）。
+            fields = {'version': 1, 'op': op, 'target': target, 'content_root': str(r.root)}
+            inherit = ()
+            if op == 'publish':
+                fields['lock_fd'] = lock_fd
+                inherit = (lock_fd,)
+            request = json.dumps(fields).encode()
+            proc = self._run_adapter_process(r, adapter, request, env, inherit, op)
             try:
                 reply = json.loads(proc.stdout[:1024 * 1024].decode('utf-8'))
             except (ValueError, UnicodeDecodeError):
@@ -937,13 +943,13 @@ class Store:
             extra['rollback'] = 'undo/restore the content to the target step, then publish again for a new release_id'
         return self._done(result, extra)
 
-    def _run_adapter_process(self, r, adapter, request, env, lock_fd, op):
-        """同步執行 adapter；只顯式傳本次的鎖 fd（close_fds 維持預設）。逾時就結束整個程序群組，
+    def _run_adapter_process(self, r, adapter, request, env, inherit, op):
+        """同步執行 adapter；inherit 只在 publish 時是本次的鎖 fd，其餘為空（close_fds 維持預設）。逾時就結束整個程序群組，
         確認全部結束才讓交易收尾放鎖；仍有存活者就保留鎖、停寫，交 HA。"""
         try:
             proc = subprocess.Popen([r.adapter_python, '-B', str(adapter)], stdin=subprocess.PIPE,
                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, cwd=str(adapter.parent),
-                                    env=env, pass_fds=(lock_fd,), start_new_session=True)
+                                    env=env, pass_fds=inherit, start_new_session=True)
         except OSError:
             raise ToolError('adapter_not_installed')
         try:

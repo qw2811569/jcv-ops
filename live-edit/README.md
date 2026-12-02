@@ -20,7 +20,7 @@
 - 全服務一把全域鎖：內容修改、`undo`、build／publish／qr 都要非阻塞取得，取不到回 `busy_try_later`，不排隊、不背景執行、不自動重試。讀取（guide/list/search/read/history）不取鎖。
 - 修改前要乾淨工作樹；失敗回到交易起點 commit，只清本次觸及的路徑。`move` 是 `git mv`＋commit，失敗用 `git restore` 還原；確認不了就回 `move_restore_unconfirmed` 並停寫。symlink／gitlink 不得進 commit（含 `undo`）。
 - 唯一 interpreter：`server.python`（已解析絕對路徑）。launchd、設定驗證、adapter 執行都用它；服務啟動時若實際 interpreter 不同就拒絕。
-- adapter 以 `pass_fds` 只收到本次的上鎖 fd（`lock_fd`）；Ops 持鎖到 adapter 整個程序群組結束、commit／失敗收尾完成才放。逾時結束整個群組；仍有存活者就保留鎖並停寫。
+- build／publish／qr 都由 Ops 父程序持同一把全域鎖，直到 adapter 整個程序群組結束、commit／失敗收尾完成才放。只有 `publish` 把鎖交給子程序：JSON 附 `lock_fd`、`pass_fds=(lock_fd,)`；`build`／`qr` 只送 `version/op/target/content_root` 四欄、不繼承任何 fd（對齊 P4 #153 `09c3fe42`）。逾時結束整個群組；仍有存活者就保留鎖並停寫。
 - `publish` 回 adapter 給的 `release_id` 原值；adapter 回成功卻沒有有效版號時，回 `release_id_missing`（可能已發布、內容已 commit）。回退＝`undo` 到目標步驟後再 `publish`。
 - 本版**沒有**自動推 GitHub `live` 的功能；兩 repo 助理需要時手動從正式內容 git 取回。
 - 記錄：MCP 只記工具名、repo、結果代碼、耗時；路由只記 route ID、方法、狀態碼、耗時。
