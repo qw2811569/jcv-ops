@@ -5,6 +5,7 @@
   "mcp_token_file": "~/.config/jcv-live-edit/mcp-token",
   "max_body_bytes": 8388608,
   "upstream_timeout": 60,
+  "upstream_timeouts": {"courses": 60, "mcp": 960},
   "login": {"credentials_file": null},
   "upstreams": {
     "courses": "127.0.0.1:18201",

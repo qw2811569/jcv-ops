@@ -1,6 +1,7 @@
 """共用 fixture：暫存內容 git、合成 adapter、loopback 小服務。全部只在暫存目錄，不碰正式內容。"""
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -74,14 +75,32 @@ ADAPTER = textwrap.dedent('''
     open(os.path.join(root, "dist", target + ".html"), "w").write("<p>built</p>")
     if target == "slow":
         import time
-        time.sleep(float(os.environ.get("FIXTURE_SLOW_SECONDS", "1.5")))
+        time.sleep(1.5)
+    if target == "hang":
+        import subprocess, time
+        # 留一個孫程序（同一程序群組），模擬仍會切版的下一層
+        subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+        time.sleep(120)
     paths = []
     reply = {"ok": True, "artifacts": ["dist/" + target + ".html"]}
     if request["op"] == "publish":
-        # 第二個路徑代表 P4 有產物但外層 18200 沒開（例如 9/29 延伸頁）
+        # 模擬 P4：切版前驗證 Ops 交來的全域鎖（合成；P4 真程式由 P4 實作）
+        here = os.path.dirname(__file__)
+        sys.path.insert(0, here)
+        import lock_handoff
+        lock_path = open(os.path.join(here, "lock-path.txt")).read().strip()
+        problem = lock_handoff.verify_inherited_lock(request.get("lock_fd"), lock_path)
+        if problem:
+            print(json.dumps({"ok": False, "error": problem})); sys.exit(3)
+        site_log = os.path.join(here, "site-switches.log")
+        count = len(open(site_log).read().splitlines()) if os.path.exists(site_log) else 0
+        release = "rel-%04d" % (count + 1)
+        with open(site_log, "a") as h:
+            h.write(release + "\\n")  # 「切版」
         paths = ["/invest-class/materials/course-hub.html", "/invest-class/materials/extension-0929.html"]
-        reply["release_id"] = "rel-20261204-01"
-        open(os.path.join(root, "dist", target + ".html"), "a").write(str(len(open(os.path.join(os.path.dirname(__file__), "calls.log")).read())))
+        if target != "norelease":
+            reply["release_id"] = release
+        open(os.path.join(root, "dist", target + ".html"), "a").write(release)
     reply["public_paths"] = paths
     print(json.dumps(reply))
 ''')
@@ -110,21 +129,27 @@ class Workspace:
         media_adapter.mkdir(parents=True)
         (media_adapter / 'adapter.py').write_text(ADAPTER)
         self.adapter_log = adapter_dir / 'calls.log'
+        self.site_log = adapter_dir / 'site-switches.log'
+        self.lock_path = self.root / 'state' / 'locks' / 'global.lock'
+        for directory in (adapter_dir, media_adapter):
+            shutil.copy(LIVE_EDIT / 'lock_handoff.py', directory / 'lock_handoff.py')
+            (directory / 'lock-path.txt').write_text(str(self.lock_path))
         self.config = {
             'server': {'listen': '127.0.0.1', 'port': 18209, 'token_file': str(self.root / 'token'),
+                       'python': os.path.realpath(sys.executable),
                        'state_dir': str(self.root / 'state'), 'routes_file': str(self.root / 'routes.json'),
                        'public_origin': 'https://mac-mini.taila0e378.ts.net'},
             'repos': {
                 'courses': {'root': str(self.courses), 'public': True,
                             'public_prefixes': ['/invest-class/', '/industry-map/'],
-                            'adapter_python': sys.executable, 'adapter': str(adapter_dir / 'adapter.py'),
+                            'adapter': str(adapter_dir / 'adapter.py'),
                             'adapter_timeout': 30, 'adapter_path_env': '/usr/bin:/bin',
-                            'targets': {'build': ['slides', 'boom', 'half', 'escape', 'slow'],
-                                        'publish': ['site', 'badurl', 'slow'],
+                            'targets': {'build': ['slides', 'boom', 'half', 'escape', 'slow', 'hang'],
+                                        'publish': ['site', 'badurl', 'slow', 'norelease', 'hang'],
                                         'qr': {'v2': '/invest-class/game-929/real-v2/player.html',
                                                'ext': '/invest-class/materials/extension-0929.html'}}},
                 'self-media': {'root': str(self.media), 'public': False,
-                               'adapter_python': sys.executable, 'adapter': str(media_adapter / 'adapter.py'),
+                               'adapter': str(media_adapter / 'adapter.py'),
                                'adapter_timeout': 30, 'targets': {'build': ['wafer-report', 'leak', 'env']}},
             },
         }

@@ -19,10 +19,13 @@ import stat
 import subprocess
 import sys
 import tempfile
-import threading
+import signal
 import time
 from contextlib import contextmanager
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import lock_handoff  # noqa: E402
 
 REPO_IDS = ('courses', 'self-media')
 ADAPTER_OPS = ('build', 'publish', 'qr')
@@ -53,6 +56,10 @@ LOCAL_CONFIG_ALLOW = (
 )
 SHA_RE = re.compile(r'^[0-9a-f]{4,64}$')
 ALLOWED_MODES = ('000000', '100644', '100755')  # 刪除、一般檔、可執行檔
+GLOBAL_LOCK_NAME = 'global.lock'
+HELD_LOCKS = []  # 逾時後仍有子程序存活時保留的上鎖 fd（不釋放）
+KILL_GRACE_SECONDS = 5
+BUSY_HINT = 'another change, build or publish is running; try again later (nothing was done)'
 RELEASE_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:-]{0,95}$')
 
 
@@ -120,8 +127,20 @@ def load_config(path):
     return data
 
 
+def resolve_interpreter(value):
+    """唯一受信 interpreter：設定值必須是已解析（不含 symlink）的絕對路徑、可執行的一般檔。"""
+    if not isinstance(value, str) or not value.startswith('/'):
+        raise ValueError('server.python must be an absolute path')
+    if os.path.realpath(value) != value:
+        raise ValueError('server.python must already be resolved (realpath, no symlinks)')
+    info = os.stat(value)
+    if not stat.S_ISREG(info.st_mode) or not os.access(value, os.X_OK):
+        raise ValueError('server.python must be an executable regular file')
+    return value
+
+
 class Repo:
-    def __init__(self, name, spec, state_dir, public_origin):
+    def __init__(self, name, spec, state_dir, public_origin, python=None, lock_path=None):
         if name not in REPO_IDS:
             raise ValueError('unknown repo id')
         self.name = name
@@ -157,7 +176,9 @@ class Repo:
                 if not isinstance(target, str) or not re.fullmatch(r'[a-z0-9][a-z0-9._-]{0,63}', target):
                     raise ValueError('invalid target id')
             self.targets[op] = tuple(ids)
-        self.adapter_python = spec.get('adapter_python')
+        if 'adapter_python' in spec:
+            raise ValueError('adapter_python is gone; adapters run with the single server.python')
+        self.adapter_python = python
         self.adapter = spec.get('adapter')
         if self.adapter:
             self.adapter = os.path.realpath(os.path.expanduser(self.adapter))
@@ -166,13 +187,15 @@ class Repo:
         self.adapter_timeout = int(spec.get('adapter_timeout', 600))
         self.adapter_path_env = spec.get('adapter_path_env', SAFE_PATH)
         self.state_dir = Path(state_dir)
-        self.lock_path = self.state_dir / 'locks' / f'{name}.lock'
+        # 全服務單一全域鎖（所有 repo 共用同一個檔）；P4 adapter 依此驗證 publish 經 Ops。
+        self.lock_path = Path(lock_path) if lock_path else self.state_dir / 'locks' / GLOBAL_LOCK_NAME
         self.hooks_dir = self.state_dir / 'empty-hooks'
         self.git_home = self.state_dir / 'git-home'
         for directory in (self.lock_path.parent, self.hooks_dir, self.git_home):
             directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.thread_lock = threading.Lock()
         self.frozen = False
+        self.hold_lock_request = False
+        self.held_forever = HELD_LOCKS  # 全服務共用：任何一個卡住，所有 repo 都停寫
 
     # ---- git -----------------------------------------------------------
     def git_env(self):
@@ -222,14 +245,18 @@ class Repo:
         result = self.git('rev-parse', '--verify', '-q', 'HEAD', check=False)
         return result.stdout.decode().strip() if result.returncode == 0 else None
 
-    def rollback(self, start):
-        """回到交易起點（含撤掉這次已建立但未承認的 commit），並查驗結果；回不去就凍結寫入。"""
+    def rollback(self, start, paths=None):
+        """回到交易起點（含撤掉這次已建立但未承認的 commit），並查驗結果；回不去就凍結寫入。
+        paths 給定時只清理本次觸及的路徑，不掃除無關檔。"""
         if start:
             self.git('reset', '-q', '--hard', start, check=False)
         else:
             self.git('update-ref', '-d', 'HEAD', check=False)
             self.git('rm', '-r', '-q', '--cached', '--ignore-unmatch', '.', check=False)
-        self.git('clean', '-f', '-d', '-q', check=False)
+        if paths is None:
+            self.git('clean', '-f', '-d', '-q', check=False)
+        elif paths:
+            self.git('clean', '-f', '-d', '-q', '--', *paths, check=False)
         try:
             restored = self.head() == start and self.is_clean()
         except ToolError:
@@ -240,19 +267,36 @@ class Repo:
 
     @contextmanager
     def locked(self):
-        with self.thread_lock:
-            fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        """非阻塞取得全域鎖；被占就回 busy_try_later，不排隊。yield 已上鎖的 fd（可交給 adapter 驗證）。"""
+        if self.held_forever:
+            raise ToolError('repo_needs_attention')
+        fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        keep = False
+        try:
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX)
-                yield
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise ToolError('busy_try_later')
+            lock_handoff.stamp(fd)  # 不變式：先持鎖才 stamp
+            try:
+                yield fd
             finally:
-                fcntl.flock(fd, fcntl.LOCK_UN)
+                if self.hold_lock_request:
+                    # 發布子程序可能仍在跑：不清 marker、不解鎖，保留 fd，整個服務停寫等 HA。
+                    keep = True
+                    self.held_forever.append(fd)
+                    self.frozen = True
+                else:
+                    lock_handoff.clear(fd)  # 不變式：先清 marker 才解鎖
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            if not keep:
                 os.close(fd)
 
     @contextmanager
-    def transaction(self):
-        """序列化＋乾淨工作樹前提；例外時回到交易起點 commit，不留半套更新或未承認的 commit。"""
-        with self.locked():
+    def transaction(self, paths=None):
+        """全域鎖＋乾淨工作樹前提；例外時回到交易起點 commit，不留半套更新或未承認的 commit。"""
+        with self.locked() as fd:
             if self.frozen:
                 raise ToolError('repo_needs_attention')
             self.verify_git_config()
@@ -260,9 +304,9 @@ class Repo:
                 raise ToolError('worktree_dirty')
             start = self.head()
             try:
-                yield
+                yield fd
             except BaseException:
-                self.rollback(start)
+                self.rollback(start, paths)
                 raise
 
     def commit_staged(self, message):
@@ -418,8 +462,10 @@ class Store:
         state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.state_dir = state_dir
         self.public_origin = server.get('public_origin', 'https://mac-mini.taila0e378.ts.net')
-        # enabled:false 的 repo（例如 P5 HOLD）完全不載入：工具回 unknown_repo，不建 adapter／同步。
-        self.repos = {name: Repo(name, spec, state_dir, self.public_origin)
+        self.python = resolve_interpreter(server.get('python'))
+        self.lock_path = state_dir / 'locks' / GLOBAL_LOCK_NAME
+        # enabled:false 的 repo（例如 P5 HOLD）完全不載入：工具回 unknown_repo，不建 adapter。
+        self.repos = {name: Repo(name, spec, state_dir, self.public_origin, self.python, self.lock_path)
                       for name, spec in config['repos'].items() if spec.get('enabled', True) is not False}
         validate_deployment(config, self.repos)
         self.public_paths = load_public_paths(server.get('routes_file'))
@@ -586,10 +632,9 @@ class Store:
                 '--format=%h %ad %s', '--shortstat']
         if path:
             args += ['--', check_relative(path)]
-        with r.locked():
-            if not r.head():
-                return 'no commits'
-            text = r.git(*args).stdout.decode('utf-8', 'replace')
+        if not r.head():
+            return 'no commits'
+        text = r.git(*args).stdout.decode('utf-8', 'replace')
         rows = []
         for line in text.splitlines():
             line = line.strip()
@@ -666,7 +711,7 @@ class Store:
         if len(data) > MAX_WRITE_BYTES:
             raise ToolError('content_too_large')
         rel, full = r.resolve(path, must_exist=False)
-        with r.transaction():
+        with r.transaction(paths=[rel.split('/')[0]]):
             existed = full.exists()
             if existed and not full.is_file():
                 raise ToolError('not_a_file')
@@ -689,7 +734,7 @@ class Store:
         if not isinstance(old, str) or not old or not isinstance(new, str):
             raise ToolError('invalid_content')
         rel, full = r.resolve(path)
-        with r.transaction():
+        with r.transaction(paths=[rel]):
             if not full.is_file():
                 raise ToolError('not_a_file')
             r.ensure_not_ignored(rel)  # 被忽略的未追蹤檔改了也不會進 commit：改前就拒絕
@@ -719,25 +764,57 @@ class Store:
         dst_rel, dst = r.resolve(destination, must_exist=False)
         if dst_rel == src_rel or dst_rel.startswith(src_rel + '/'):
             raise ToolError('invalid_path')
-        with r.transaction():
+        with r.locked():
+            if r.frozen:
+                raise ToolError('repo_needs_attention')
+            r.verify_git_config()
+            if not r.is_clean():
+                raise ToolError('worktree_dirty')
             if dst.exists() or os.path.islink(dst):
                 raise ToolError('already_exists')
-            r.subtree_guard(src_rel, src)
-            r.ensure_not_ignored(src_rel)
+            if r.git('ls-files', '--error-unmatch', '--', src_rel, check=False).returncode != 0:
+                raise ToolError('not_tracked')
+            start = r.head()
             created = self._make_parents(r, dst_rel)
             try:
-                r.ensure_not_ignored(dst_rel)
-            except ToolError:
-                self._remove_dirs(created)
+                if r.git('mv', '-k', '--', src_rel, dst_rel, check=False).returncode != 0 or not dst.exists():
+                    raise ToolError('move_failed')
+                result = r.commit_staged(_commit_message('move', f'{src_rel} -> {dst_rel}', message))
+            except BaseException:
+                self._undo_move(r, start, src_rel, dst_rel, created)
                 raise
-            os.rename(src, dst)
-            result = r.commit_staged(_commit_message('move', f'{src_rel} -> {dst_rel}', message))
         return self._done(result)
+
+    def _undo_move(self, r, start, src_rel, dst_rel, created):
+        """git mv＋commit 失敗：撤掉本次 commit（若有），以 git restore 還原來源、移除目的；不掃其他檔。"""
+        if r.head() != start and start:
+            r.git('reset', '-q', '--soft', start, check=False)
+        r.git('restore', '--source=HEAD', '--staged', '--worktree', '--', src_rel, check=False)
+        r.git('rm', '-r', '-q', '--cached', '--ignore-unmatch', '--', dst_rel, check=False)
+        dst = r.root / dst_rel
+        if dst.is_dir() and not dst.is_symlink():
+            for directory, dirs, files in os.walk(dst, topdown=False):
+                for name in files:
+                    os.unlink(os.path.join(directory, name))
+                for name in dirs:
+                    os.rmdir(os.path.join(directory, name))
+            os.rmdir(dst)
+        elif os.path.lexists(dst):
+            os.unlink(dst)
+        self._remove_dirs(created)
+        try:
+            restored = r.head() == start and r.is_clean()
+        except ToolError:
+            restored = False
+        if not restored:
+            r.frozen = True
+            print(json.dumps({'event': 'move_restore_unconfirmed', 'repo': r.name}), file=sys.stderr, flush=True)
+            raise ToolError('move_restore_unconfirmed')
 
     def delete(self, repo, path, recursive=False, message=None):
         r = self.repo(repo)
         rel, full = r.resolve(path)
-        with r.transaction():
+        with r.transaction(paths=[rel]):
             r.subtree_guard(rel, full)
             if full.is_dir():
                 if not recursive:
@@ -759,7 +836,7 @@ class Store:
             raise ToolError('invalid_commit')
         if mode not in ('revert', 'restore'):
             raise ToolError('invalid_mode')
-        with r.transaction():
+        with r.transaction(paths=[]):
             found = r.git('rev-parse', '--verify', '-q', commit.lower() + '^{commit}', check=False)
             if found.returncode != 0:
                 raise ToolError('unknown_commit')
@@ -802,19 +879,14 @@ class Store:
         adapter = Path(r.adapter)
         if adapter.is_symlink() or not adapter.is_file():
             raise ToolError('adapter_not_installed')
-        request = json.dumps({'version': 1, 'op': op, 'target': target,
-                              'content_root': str(r.root)}).encode()
         env = {'PATH': r.adapter_path_env, 'HOME': os.path.expanduser('~'), 'LANG': 'C.UTF-8',
                'LC_ALL': 'C.UTF-8', 'PYTHONDONTWRITEBYTECODE': '1'}
-        with r.transaction():
-            try:
-                proc = subprocess.run([r.adapter_python, '-B', str(adapter)], input=request,
-                                      cwd=str(adapter.parent), env=env, stdout=subprocess.PIPE,
-                                      stderr=subprocess.DEVNULL, timeout=r.adapter_timeout)
-            except subprocess.TimeoutExpired:
-                raise ToolError('adapter_timeout')
-            except OSError:
-                raise ToolError('adapter_not_installed')
+        published_problem = None
+        with r.transaction() as lock_fd:
+            # 可信交接：把已上鎖的全域鎖 fd 繼承給 adapter；lock_fd 只告知號碼，授權來自 fd 本身。
+            request = json.dumps({'version': 1, 'op': op, 'target': target,
+                                  'content_root': str(r.root), 'lock_fd': lock_fd}).encode()
+            proc = self._run_adapter_process(r, adapter, request, env, lock_fd, op)
             try:
                 reply = json.loads(proc.stdout[:1024 * 1024].decode('utf-8'))
             except (ValueError, UnicodeDecodeError):
@@ -847,18 +919,74 @@ class Store:
             if op == 'qr' and (public_paths != [r.qr_targets[target]] or not_public):
                 raise ToolError('adapter_bad_reply')
             release_id = reply.get('release_id')
-            if release_id is not None and (not isinstance(release_id, str) or not RELEASE_RE.fullmatch(release_id)):
-                raise ToolError('adapter_bad_reply')
-            result = r.commit_staged(f'live-edit: {op} {target}')
+            if op == 'publish' and (not isinstance(release_id, str) or not RELEASE_RE.fullmatch(release_id)):
+                # adapter 說成功但沒有有效版號：內容照實 commit，明示狀態，不假報成功
+                published_problem = 'release_id_missing'
+            result = r.commit_staged(f'live-edit: {op} {target}' + (f' release {release_id}' if
+                                                                     op == 'publish' and not published_problem else ''))
+        if published_problem:
+            commit = result[0][:12] if result else 'none'
+            raise ToolError(published_problem, f'publish reported ok without a valid release_id; content commit {commit}; '
+                                               'check the public page before any retry')
         extra = {'op': op, 'target': target, 'artifacts': clean_artifacts, 'urls': urls}
         if not_public:
             extra['not_public'] = not_public
             extra['note'] = 'not_public paths were produced by the course repo but are not served by the public entry'
-        if op in ('publish', 'qr'):
+        if op == 'publish':
             extra['release_id'] = release_id
-            extra['public_rollback'] = ('withdraw via the course repo release rollback for this release_id; '
-                                        'content-git undo does not change the public site')
+            extra['rollback'] = 'undo/restore the content to the target step, then publish again for a new release_id'
         return self._done(result, extra)
+
+    def _run_adapter_process(self, r, adapter, request, env, lock_fd, op):
+        """同步執行 adapter；只顯式傳本次的鎖 fd（close_fds 維持預設）。逾時就結束整個程序群組，
+        確認全部結束才讓交易收尾放鎖；仍有存活者就保留鎖、停寫，交 HA。"""
+        try:
+            proc = subprocess.Popen([r.adapter_python, '-B', str(adapter)], stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, cwd=str(adapter.parent),
+                                    env=env, pass_fds=(lock_fd,), start_new_session=True)
+        except OSError:
+            raise ToolError('adapter_not_installed')
+        try:
+            stdout, _ = proc.communicate(request, timeout=r.adapter_timeout)
+        except subprocess.TimeoutExpired:
+            gone = self._end_group(proc)
+            if not gone:
+                r.hold_lock_request = True
+                raise ToolError('adapter_still_running', 'lock kept; service stopped writing; hand to HA')
+            raise ToolError('publish_result_unknown' if op == 'publish' else 'adapter_timeout',
+                            'check history and the public page before any retry' if op == 'publish' else None)
+        if not self._group_gone(proc.pid):
+            # adapter 回了，但留下仍在跑的子程序（可能還會切版）：同樣不放鎖
+            if not self._end_group(proc):
+                r.hold_lock_request = True
+                raise ToolError('adapter_still_running', 'lock kept; service stopped writing; hand to HA')
+        return subprocess.CompletedProcess(proc.args, proc.returncode, stdout, None)
+
+    @staticmethod
+    def _group_gone(pgid):
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return False
+        return False
+
+    def _end_group(self, proc):
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(proc.pid, sig)
+            except ProcessLookupError:
+                pass
+            deadline = time.monotonic() + KILL_GRACE_SECONDS
+            while time.monotonic() < deadline:
+                try:
+                    proc.wait(timeout=0.1)
+                except subprocess.TimeoutExpired:
+                    pass
+                if self._group_gone(proc.pid):
+                    return True
+        return self._group_gone(proc.pid)
 
     def artifact_image(self, repo, rel):
         """QR 圖若是小 PNG，回 base64 供客戶端直接顯示。"""

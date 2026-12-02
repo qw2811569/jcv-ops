@@ -4,12 +4,14 @@
 子命令：
   init-token PATH            產生高熵 MCP 路徑 token，0600 O_EXCL 寫檔；只印路徑，不印值。
   add-login FILE USER        新增路由層登入帳號（密碼由 stdin 讀；檔案 0600，存 PBKDF2 雜湊）。
-  render-launchd ...         產生三個 LaunchAgent plist 到指定資料夾（不放秘密、不 load）。
+  render-launchd ...         產生兩個 LaunchAgent plist（mcp、router）到指定資料夾；interpreter 取自 config 的
+                             server.python（已解析絕對路徑），不放秘密、不 load。
   check-plists DIR           靜態驗證 plist（標籤、loopback、無秘密、路徑在安裝目錄）。
   check-config CONFIG        載入連接器設定，逐一核對內容 git（本地設定白名單、乾淨工作樹、adapter 位置）。
   smoke-mcp CONFIG           經本機路由打 initialize＋tools/list；只印狀態碼、協定版本、工具數，不印網址或 token。
-  funnel-on / funnel-off / funnel-status --tailscale PATH
-                             即時讀狀態才動 443：讀不到／未知／不是本案就不動並回非 0；事後核對。
+  funnel-status --tailscale PATH
+                             唯讀：即時讀 serve status，只印各埠指紋與 443 是否只屬本案。本工具不開、不關 Funnel；
+                             443 的開關由 HA 手動執行（見操作卡）。
   preflight --expect-443     安裝後核對 443 只有 / → http://127.0.0.1:18200（其他埠只比指紋）。
   preflight ...              讀 `tailscale serve status --json` 的輸出，判斷 443 是否可安全新增；
                              只印非秘密摘要與既有設定指紋（含 8443），未知格式或已占用即停。
@@ -33,7 +35,6 @@ import public_router  # noqa: E402
 LABELS = {
     'mcp': 'com.jcv.live-edit.mcp',
     'router': 'com.jcv.live-edit.router',
-    'sync': 'com.jcv.live-edit.sync',
 }
 FUNNEL_PORT = '443'
 ENTRY = 'http://127.0.0.1:18200'
@@ -70,7 +71,7 @@ def add_login(path, user, password):
     print(f'login user {user} stored in {path} (hash only)')
 
 
-def launch_agents(python, install_dir, config, routes, log_dir, sync_hour=23, sync_minute=30):
+def launch_agents(python, install_dir, config, routes, log_dir):
     env = {'PATH': '/opt/homebrew/bin:/usr/bin:/bin', 'LANG': 'en_US.UTF-8', 'PYTHONDONTWRITEBYTECODE': '1'}
 
     def agent(key, script, extra_args, keep_alive):
@@ -84,24 +85,22 @@ def launch_agents(python, install_dir, config, routes, log_dir, sync_hour=23, sy
             'ProcessType': 'Background',
             'Umask': 0o077,
         }
-        if keep_alive:
-            plist.update({'RunAtLoad': True, 'KeepAlive': True, 'ThrottleInterval': 10})
-        else:
-            plist.update({'RunAtLoad': False,
-                          'StartCalendarInterval': {'Hour': sync_hour, 'Minute': sync_minute}})
+        plist.update({'RunAtLoad': True, 'KeepAlive': True, 'ThrottleInterval': 10})
         return plist
 
     return {
         'mcp': agent('mcp', 'mcp_server.py', ['--config', config], True),
         'router': agent('router', 'public_router.py', ['--config', routes], True),
-        'sync': agent('sync', 'daily_sync.py', ['--config', config], False),
     }
 
 
 def render_launchd(args):
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    agents = launch_agents(args.python, args.install_dir, args.config, args.routes, args.log_dir)
+    import store
+    # 唯一 interpreter：從設定讀出並驗過（已解析絕對路徑），launchd、驗證與 adapter 執行都用它。
+    python = store.resolve_interpreter(store.load_config(args.config).get('server', {}).get('python'))
+    agents = launch_agents(python, args.install_dir, args.config, args.routes, args.log_dir)
     for key, plist in agents.items():
         target = out / (LABELS[key] + '.plist')
         if target.exists():
@@ -114,7 +113,7 @@ def render_launchd(args):
 SECRET_HINT = re.compile(r'/mcp/[A-Za-z0-9_-]{8,}|token=|password|secret', re.I)
 
 
-def check_plists(directory, install_dir=None):
+def check_plists(directory, install_dir=None, python=None):
     problems = []
     for key, label in LABELS.items():
         path = Path(directory) / (label + '.plist')
@@ -132,13 +131,12 @@ def check_plists(directory, install_dir=None):
             problems.append(f'{label}: ProgramArguments must be [python, -B, script, ...]')
         elif install_dir and not argv[2].startswith(install_dir.rstrip('/') + '/'):
             problems.append(f'{label}: script outside install dir')
+        if python and (not argv or argv[0] != python):
+            problems.append(f'{label}: interpreter differs from server.python')
         if SECRET_HINT.search(raw):
             problems.append(f'{label}: looks like it contains a secret')
-        if key in ('mcp', 'router'):
-            if plist.get('KeepAlive') is not True or plist.get('RunAtLoad') is not True:
-                problems.append(f'{label}: long-running service needs RunAtLoad+KeepAlive')
-        elif 'StartCalendarInterval' not in plist or plist.get('KeepAlive'):
-            problems.append(f'{label}: sync must be a calendar job without KeepAlive')
+        if plist.get('KeepAlive') is not True or plist.get('RunAtLoad') is not True:
+            problems.append(f'{label}: long-running service needs RunAtLoad+KeepAlive')
         for log_key in ('StandardOutPath', 'StandardErrorPath'):
             if not str(plist.get(log_key, '')).startswith('/'):
                 problems.append(f'{label}: {log_key} must be absolute')
@@ -173,8 +171,8 @@ def check_config(path):
                 problems.append('router mcp_token_file and connector token_file differ')
     except (OSError, ValueError) as error:
         problems.append(f'routes: {type(error).__name__}: {error}')
-    if 'file' in ((config.get('sync') or {}).get('allowed_protocols') or []):
-        problems.append('sync.allowed_protocols must not include file (tests only)')
+    if config.get('sync'):
+        problems.append('sync section is not supported in this version (no automatic GitHub push)')
     for name, spec in config['repos'].items():
         if spec.get('enabled', True) is False:
             print(f'{name}: disabled (not loaded, no adapter, no sync)')
@@ -319,79 +317,6 @@ def read_status(tailscale):
     return data
 
 
-def other_fingerprints(summary):
-    return {port: value for port, value in summary.get('fingerprints', {}).items() if port != FUNNEL_PORT}
-
-
-def run_tailscale(tailscale, *args):
-    try:
-        return subprocess.run([tailscale, *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                              timeout=60).returncode
-    except (OSError, subprocess.TimeoutExpired):
-        return -1
-
-
-def funnel_on(tailscale, host, entry=('127.0.0.1', 18200)):
-    """開 443：即時狀態可讀、443 確定空、入口已在聽才動手；事後核對 443 只屬本案且其他埠不變。"""
-    report = {'action': 'funnel-on'}
-    try:
-        before = read_status(tailscale)
-    except StatusError as error:
-        return 3, dict(report, result='stopped', reason=str(error))
-    safe, summary = analyze_serve_status(before, host)
-    report['before'] = summary
-    if not safe:
-        return 3, dict(report, result='stopped', reason='443_not_free_or_unknown')
-    if _port_free(*entry):
-        return 3, dict(report, result='stopped', reason='entry_18200_not_listening')
-    rc = run_tailscale(tailscale, 'funnel', '--bg', '--https=443', ENTRY)
-    if rc != 0:
-        return 4, dict(report, result='enable_failed', reason=f'funnel_command_exit:{rc}',
-                       next='run funnel-status; do not run off unless it reports 443 is only ours')
-    try:
-        after = read_status(tailscale)
-    except StatusError as error:
-        return 5, dict(report, result='post_check_failed', reason=str(error),
-                       next='stop the router LaunchAgent and hand to HA; do not run off')
-    ok, reason = check_443_target(after, host)
-    _, after_summary = analyze_serve_status(after, host)
-    report['after'] = after_summary
-    if not ok:
-        return 5, dict(report, result='post_check_failed', reason=reason,
-                       next='stop the router LaunchAgent and hand to HA; do not run off')
-    if other_fingerprints(after_summary) != other_fingerprints(summary):
-        return 5, dict(report, result='post_check_failed', reason='other_ports_changed',
-                       next='stop the router LaunchAgent and hand to HA; do not run off')
-    return 0, dict(report, result='enabled', check=reason)
-
-
-def funnel_off(tailscale, host):
-    """關 443：只有即時狀態證明 443 仍只屬本案才執行 off；事後核對 443 已撤、其他埠不變。"""
-    report = {'action': 'funnel-off'}
-    try:
-        current = read_status(tailscale)
-    except StatusError as error:
-        return 3, dict(report, result='stopped', reason=str(error), next='stop the router LaunchAgent; hand to HA')
-    ok, reason = check_443_target(current, host)
-    _, summary = analyze_serve_status(current, host)
-    report['before'] = summary
-    if not ok:
-        return 3, dict(report, result='stopped', reason='443_not_only_ours:' + reason,
-                       next='stop the router LaunchAgent; hand to HA; do not run off')
-    rc = run_tailscale(tailscale, 'funnel', '--https=443', 'off')
-    if rc != 0:
-        return 4, dict(report, result='disable_failed', reason=f'funnel_command_exit:{rc}')
-    try:
-        after = read_status(tailscale)
-    except StatusError as error:
-        return 5, dict(report, result='post_check_failed', reason=str(error))
-    free, after_summary = analyze_serve_status(after, host)
-    report['after'] = after_summary
-    if not free or other_fingerprints(after_summary) != other_fingerprints(summary):
-        return 5, dict(report, result='post_check_failed', reason='443_still_present_or_other_ports_changed')
-    return 0, dict(report, result='disabled')
-
-
 def funnel_status(tailscale, host):
     try:
         data = read_status(tailscale)
@@ -440,7 +365,6 @@ def main(argv=None):
     p.add_argument('file')
     p.add_argument('user')
     p = sub.add_parser('render-launchd')
-    p.add_argument('--python', required=True)
     p.add_argument('--install-dir', required=True)
     p.add_argument('--config', required=True)
     p.add_argument('--routes', required=True)
@@ -449,6 +373,7 @@ def main(argv=None):
     p = sub.add_parser('check-plists')
     p.add_argument('directory')
     p.add_argument('--install-dir')
+    p.add_argument('--config', help='核對 ProgramArguments[0] 等於 server.python')
     p = sub.add_parser('check-config')
     p.add_argument('config')
     p = sub.add_parser('smoke-mcp')
@@ -456,10 +381,9 @@ def main(argv=None):
     p.add_argument('--router', default='127.0.0.1:18200')
     p.add_argument('--token-file', help='改用另一個 token 檔（例如換 token 後驗舊端點）')
     p.add_argument('--expect-rejected', action='store_true', help='預期該端點被路由拒絕（404）')
-    for name in ('funnel-on', 'funnel-off', 'funnel-status'):
-        p = sub.add_parser(name)
-        p.add_argument('--tailscale', required=True, help='tailscale CLI 絕對路徑')
-        p.add_argument('--host', default='mac-mini.taila0e378.ts.net')
+    p = sub.add_parser('funnel-status', help='唯讀：即時讀 serve status，只印指紋與 443 歸屬判斷')
+    p.add_argument('--tailscale', required=True, help='tailscale CLI 絕對路徑')
+    p.add_argument('--host', default='mac-mini.taila0e378.ts.net')
     p = sub.add_parser('preflight')
     p.add_argument('--serve-json', default='-')
     p.add_argument('--host', default='mac-mini.taila0e378.ts.net')
@@ -478,12 +402,16 @@ def main(argv=None):
             password = sys.stdin.readline().rstrip('\n')
         add_login(args.file, args.user, password)
     elif args.command == 'render-launchd':
-        for value in (args.python, args.install_dir, args.config, args.routes, args.log_dir):
+        for value in (args.install_dir, args.config, args.routes, args.log_dir):
             if not value.startswith('/'):
                 raise SystemExit('all paths must be absolute (launchd does not expand ~)')
         render_launchd(args)
     elif args.command == 'check-plists':
-        problems = check_plists(args.directory, args.install_dir)
+        python = None
+        if args.config:
+            import store
+            python = store.resolve_interpreter(store.load_config(args.config).get('server', {}).get('python'))
+        problems = check_plists(args.directory, args.install_dir, python)
         print('\n'.join(problems) if problems else 'plists OK')
         return 1 if problems else 0
     elif args.command == 'check-config':
@@ -495,13 +423,12 @@ def main(argv=None):
         print(json.dumps(results))
         if args.expect_rejected:
             return 0 if results and all(r.get('status') == 404 for r in results) else 1
-        ok = len(results) == 2 and all(r.get('status') == 200 for r in results) and results[1].get('tools') == 14
+        ok = len(results) == 2 and all(r.get('status') == 200 for r in results) and results[1].get('tools') == 13
         return 0 if ok else 1
-    elif args.command in ('funnel-on', 'funnel-off', 'funnel-status'):
+    elif args.command == 'funnel-status':
         if not args.tailscale.startswith('/'):
             raise SystemExit('--tailscale must be an absolute path')
-        action = {'funnel-on': funnel_on, 'funnel-off': funnel_off, 'funnel-status': funnel_status}[args.command]
-        code, report = action(args.tailscale, args.host)
+        code, report = funnel_status(args.tailscale, args.host)
         print(json.dumps(report, indent=1, sort_keys=True))
         return code
     elif args.command == 'preflight':

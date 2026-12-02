@@ -227,6 +227,9 @@ def load_routes(data):
             'mcp_token_file': data.get('mcp_token_file'),
             'max_body': int(data.get('max_body_bytes', 8 * 1024 * 1024)),
             'timeout': float(data.get('upstream_timeout', 60)),
+            # MCP 的 build／publish 同步執行：等待上限要大於 adapter 逾時（courses 600、self-media 900 秒）
+            'timeouts': {name: float(value) for name, value in (data.get('upstream_timeouts') or {}).items()
+                         if name in ('courses', 'mcp')},
             'credentials_file': (data.get('login') or {}).get('credentials_file')}
 
 
@@ -397,7 +400,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def forward(self, route, raw_path, body):
         host, port = route.upstream
-        connection = http.client.HTTPConnection(host, port, timeout=self.server.table['timeout'])
+        timeout = self.server.table['timeouts'].get(route.upstream_name, self.server.table['timeout'])
+        connection = http.client.HTTPConnection(host, port, timeout=timeout)
         try:
             connection.putrequest(self.command, raw_path, skip_host=True, skip_accept_encoding=True)
             for key, value in self.upstream_headers(route, body):

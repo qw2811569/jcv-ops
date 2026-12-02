@@ -422,6 +422,7 @@ class RouteConfigValidation(unittest.TestCase):
 
     def test_template_is_valid_and_summary_has_no_secret_or_banned_port(self):
         table = public_router.load_routes(self.base())
+        self.assertEqual(table['timeouts'], {'courses': 60.0, 'mcp': 960.0})  # MCP 同步 build／publish 等得到結果
         summary = public_router.summarize(table)
         self.assertIn('/mcp/<secret>', summary)
         self.assertIn('/invest-class/game-929/real-v2/api/guess\tPOST\tapp\t127.0.0.1:18201', summary)

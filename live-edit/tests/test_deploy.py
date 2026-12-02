@@ -15,174 +15,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fixtures import Workspace, git  # noqa: E402
 
-import daily_sync  # noqa: E402
 import deploy  # noqa: E402
-
-
-class Sync(unittest.TestCase):
-    def setUp(self):
-        self.ws = Workspace()
-        self.addCleanup(self.ws.cleanup)
-        self.remote = self.ws.root / 'remotes' / 'fixture' / 'courses.git'
-        self.remote.parent.mkdir(parents=True)
-        git(self.remote.parent, 'init', '-q', '--bare', '-b', 'main', str(self.remote))
-        # 遠端 main 代表開發端，與正式內容無關；同步不得改它。
-        dev = self.ws.root / 'dev'
-        git(self.ws.root, 'clone', '-q', str(self.remote), str(dev))
-        (dev / 'README.md').write_text('dev main\n')
-        git(dev, 'add', '-A')
-        git(dev, 'commit', '-q', '-m', 'dev')
-        git(dev, 'push', '-q', 'origin', 'HEAD:refs/heads/main')
-        self.main_before = self.remote_ref('main')
-        self.url = 'file://' + str(self.remote)
-        git(self.ws.courses, 'remote', 'add', 'live-github', self.url)
-        self.visibility = self.ws.root / 'visibility.sh'
-        self.set_visibility('echo PRIVATE')
-        self.sync_spec = {'enabled': True, 'remote_name': 'live-github', 'remote_url': self.url,
-                          'github_repo': 'fixture/courses', 'allow_create_live': True, 'exclude_globs': []}
-
-    def set_visibility(self, body):
-        self.visibility.write_text('#!/bin/sh\n' + body + '\n')
-        self.visibility.chmod(0o755)
-
-    def remote_ref(self, name):
-        result = git(self.remote, 'rev-parse', '--verify', '-q', f'refs/heads/{name}', check=False)
-        return result.stdout.decode().strip() or None
-
-    def head(self):
-        return git(self.ws.courses, 'rev-parse', 'HEAD').stdout.decode().strip()
-
-    def run_sync(self, **overrides):
-        spec = dict(self.sync_spec, **overrides)
-        config = dict(self.ws.config)
-        config['sync'] = {'allowed_protocols': ['file'], 'visibility_command': [str(self.visibility), '{repo}'],
-                          'repos': {'courses': spec, 'self-media': {'enabled': False}}}
-        with contextlib.redirect_stderr(io.StringIO()) as err:
-            report, failed = daily_sync.run_all(config)
-        self.assertNotIn('private/notes.md', err.getvalue())  # 告警不列內容路徑
-        return report['courses'], failed, report
-
-    def commit(self, rel, text):
-        (self.ws.courses / rel).parent.mkdir(parents=True, exist_ok=True)
-        (self.ws.courses / rel).write_text(text)
-        git(self.ws.courses, 'add', '-A')
-        git(self.ws.courses, 'commit', '-q', '-m', 'edit')
-
-    def test_creates_then_fast_forwards_live_without_touching_main(self):
-        result, failed, report = self.run_sync()
-        self.assertEqual((result['result'], failed), ('pushed', False))
-        self.assertEqual(report['self-media'], {'result': 'disabled'})
-        self.assertEqual(self.remote_ref('live'), self.head())
-        self.commit('slides/day9.md', 'new')
-        self.assertEqual(self.run_sync()[0]['result'], 'pushed')
-        self.assertEqual(self.remote_ref('live'), self.head())
-        self.assertEqual(self.run_sync()[0]['result'], 'up_to_date')
-        self.assertEqual(self.remote_ref('main'), self.main_before)
-        tags = git(self.remote, 'tag').stdout
-        self.assertEqual(tags, b'')
-        status = json.loads((Path(self.ws.config['server']['state_dir']) / 'sync-status.json').read_text())
-        self.assertEqual(status['repos']['courses']['result'], 'up_to_date')
-
-    def test_missing_live_without_permission_and_divergence_keep_local_commits(self):
-        result, failed, _ = self.run_sync(allow_create_live=False)
-        self.assertEqual((result, failed), ({'result': 'alert', 'code': 'live_missing'}, True))
-        self.assertIsNone(self.remote_ref('live'))
-        self.run_sync()
-        other = self.ws.root / 'other'
-        git(self.ws.root, 'clone', '-q', '-b', 'live', str(self.remote), str(other))
-        (other / 'x.md').write_text('elsewhere')
-        git(other, 'add', '-A')
-        git(other, 'commit', '-q', '-m', 'elsewhere')
-        git(other, 'push', '-q', 'origin', 'HEAD:refs/heads/live')
-        remote_live = self.remote_ref('live')
-        self.commit('slides/local.md', 'local')
-        local = self.head()
-        self.assertEqual(self.run_sync()[0], {'result': 'alert', 'code': 'diverged'})
-        self.assertEqual(self.remote_ref('live'), remote_live)  # 不 force
-        self.assertEqual(self.head(), local)  # 本地提交保留
-
-    def test_mapping_visibility_and_private_files_block_push(self):
-        self.assertEqual(self.run_sync(remote_url='file:///elsewhere.git')[0]['code'], 'mapping_mismatch')
-        self.assertEqual(self.run_sync(github_repo='OWNER/COURSES-REPO')[0]['code'], 'mapping_unclear')
-        self.assertEqual(self.run_sync(remote_name='nope')[0]['code'], 'mapping_mismatch')
-        self.set_visibility('echo PUBLIC')
-        self.assertEqual(self.run_sync()[0]['code'], 'remote_not_private')
-        self.set_visibility('exit 4')
-        self.assertEqual(self.run_sync()[0]['code'], 'visibility_unknown')
-        self.set_visibility('echo PRIVATE')
-        self.assertEqual(self.run_sync(exclude_globs=['private/*'])[0]['code'], 'private_path_not_for_remote')
-        self.assertIsNone(self.remote_ref('live'))
-
-    def test_offline_remote_and_forbidden_history_alert(self):
-        git(self.ws.courses, 'remote', 'set-url', 'live-github', 'file:///nonexistent/fixture/courses.git')
-        self.assertEqual(self.run_sync(remote_url='file:///nonexistent/fixture/courses.git')[0]['code'],
-                         'remote_unreachable')
-        git(self.ws.courses, 'remote', 'set-url', 'live-github', self.url)
-        self.commit('.env', 'X=1')
-        git(self.ws.courses, 'rm', '-q', '.env')
-        git(self.ws.courses, 'commit', '-q', '-m', 'remove')
-        self.assertEqual(self.run_sync()[0]['code'], 'forbidden_path_in_history')
-        self.assertIsNone(self.remote_ref('live'))
-
-    def test_r1_m7_destination_must_be_the_approved_private_repo(self):
-        self.assertEqual(self.run_sync(github_repo='fixture/other')[0]['code'], 'mapping_mismatch')
-        self.assertEqual(self.run_sync(remote_url='https://gitlab.example/fixture/courses.git')[0]['code'],
-                         'mapping_mismatch')
-        # 全域 insteadOf／pushInsteadOf 改寫實際目的地：任何傳輸前就停
-        decoy = self.ws.root / 'remotes' / 'fixture' / 'decoy.git'
-        git(self.ws.root, 'init', '-q', '--bare', str(decoy))
-        for key in ('pushInsteadOf', 'insteadOf'):
-            global_config = self.ws.root / f'global-{key}'
-            global_config.write_text(f'[url "file://{decoy}"]\n\t{key} = {self.url}\n')
-            with unittest.mock.patch.dict(os.environ, {'GIT_CONFIG_GLOBAL': str(global_config)}):
-                with self.subTest(key=key):
-                    self.assertEqual(self.run_sync()[0]['code'], 'effective_url_mismatch')
-        self.assertIsNone(self.remote_ref('live'))
-        self.assertEqual(git(decoy, 'for-each-ref').stdout, b'')
-
-    def test_r1_m8_private_file_only_inside_an_intermediate_merge_tree_blocks_push(self):
-        base = self.head()
-        git(self.ws.courses, 'checkout', '-q', '-b', 'side2')
-        self.commit('slides/side2.md', 'side2')
-        git(self.ws.courses, 'checkout', '-q', '-b', 'side', base)
-        self.commit('slides/side.md', 'side')
-        git(self.ws.courses, 'checkout', '-q', 'main')
-        self.commit('slides/main.md', 'main')
-        git(self.ws.courses, 'merge', '-q', '--no-ff', '--no-commit', 'side')
-        (self.ws.courses / 'drafts').mkdir()
-        (self.ws.courses / 'drafts' / 'private.md').write_text('私稿')
-        git(self.ws.courses, 'add', '-A')
-        git(self.ws.courses, 'commit', '-q', '-m', 'merge with evil addition')
-        # 移除也藏在另一個 merge 裡：git log --name-only 兩邊都不列
-        git(self.ws.courses, 'merge', '-q', '--no-ff', '--no-commit', 'side2')
-        git(self.ws.courses, 'rm', '-q', 'drafts/private.md')
-        git(self.ws.courses, 'commit', '-q', '-m', 'merge side2, drop it')
-        self.assertNotIn(b'drafts', git(self.ws.courses, 'ls-tree', '-r', 'HEAD').stdout)
-        names = git(self.ws.courses, 'log', '--format=', '--name-only', f'{base}..HEAD').stdout
-        self.assertNotIn(b'drafts/private.md', names)  # 舊做法看不到
-        result = self.run_sync(exclude_globs=['drafts/*'])[0]
-        self.assertEqual(result['code'], 'private_path_not_for_remote')
-        self.assertIsNone(self.remote_ref('live'))
-
-    def test_p5_hold_repo_disabled_never_syncs(self):
-        config = dict(self.ws.config)
-        config['repos'] = dict(config['repos'], courses=dict(config['repos']['courses'], enabled=False))
-        config['sync'] = {'allowed_protocols': ['file'], 'visibility_command': [str(self.visibility), '{repo}'],
-                          'repos': {'courses': self.sync_spec}}
-        with contextlib.redirect_stderr(io.StringIO()):
-            report, failed = daily_sync.run_all(config)
-        self.assertEqual((report['courses'], failed), ({'result': 'disabled'}, False))
-        self.assertIsNone(self.remote_ref('live'))
-
-    def test_untrusted_config_and_hooks(self):
-        marker = self.ws.root / 'push-hook-ran'
-        hook = self.ws.courses / '.git' / 'hooks' / 'pre-push'
-        hook.write_text(f'#!/bin/sh\ntouch {marker}\n')
-        hook.chmod(0o755)
-        self.assertEqual(self.run_sync()[0]['result'], 'pushed')
-        self.assertFalse(marker.exists())
-        git(self.ws.courses, 'config', 'remote.live-github.pushurl', 'file:///elsewhere.git')
-        self.assertEqual(self.run_sync()[0]['code'], 'git_config_untrusted')
 
 
 class Deploy(unittest.TestCase):
@@ -222,24 +55,34 @@ class Deploy(unittest.TestCase):
         self.assertNotIn(password, text + out)
         self.assertTrue(text.startswith('speaker:pbkdf2_sha256$'))
 
-    def test_render_and_check_launchd(self):
+    def test_render_and_check_launchd_use_the_single_resolved_interpreter(self):
         out = self.ws.root / 'agents'
         install = '/Users/example/.local/share/jcv-live-edit/app'
-        code, _ = self.run_main('render-launchd', '--python', '/opt/homebrew/bin/python3', '--install-dir', install,
-                                '--config', '/Users/example/.config/jcv-live-edit/config.json',
+        config = str(self.ws.write_config())
+        python = os.path.realpath(sys.executable)
+        code, _ = self.run_main('render-launchd', '--install-dir', install, '--config', config,
                                 '--routes', '/Users/example/.config/jcv-live-edit/routes.json',
                                 '--log-dir', '/Users/example/Library/Logs/jcv-live-edit', '--out', str(out))
         self.assertEqual(code, 0)
-        self.assertEqual(deploy.check_plists(out, install), [])
+        self.assertEqual(sorted(p.name for p in out.iterdir()),
+                         ['com.jcv.live-edit.mcp.plist', 'com.jcv.live-edit.router.plist'])  # 沒有 sync
+        self.assertEqual(deploy.check_plists(out, install, python), [])
+        self.assertEqual(self.run_main('check-plists', str(out), '--install-dir', install, '--config', config)[0], 0)
         with open(out / 'com.jcv.live-edit.mcp.plist', 'rb') as handle:
             mcp = plistlib.load(handle)
-        self.assertEqual(mcp['ProgramArguments'][2], install + '/mcp_server.py')
+        self.assertEqual(mcp['ProgramArguments'][:3], [python, '-B', install + '/mcp_server.py'])
         self.assertTrue(mcp['KeepAlive'] and mcp['RunAtLoad'])
-        with open(out / 'com.jcv.live-edit.sync.plist', 'rb') as handle:
-            self.assertIn('StartCalendarInterval', plistlib.load(handle))
         with self.assertRaises(SystemExit):  # 不覆蓋既有檔
-            self.run_main('render-launchd', '--python', '/x', '--install-dir', install, '--config', '/c',
+            self.run_main('render-launchd', '--install-dir', install, '--config', config,
                           '--routes', '/r', '--log-dir', '/l', '--out', str(out))
+        with self.assertRaises(SystemExit):  # 舊旗標已移除
+            self.run_main('render-launchd', '--python', '/x', '--install-dir', install, '--config', config,
+                          '--routes', '/r', '--log-dir', '/l', '--out', str(self.ws.root / 'agents2'))
+        other = dict(mcp, ProgramArguments=['/usr/bin/python3'] + mcp['ProgramArguments'][1:])
+        with open(out / 'com.jcv.live-edit.mcp.plist', 'wb') as handle:
+            plistlib.dump(other, handle)
+        self.assertIn('com.jcv.live-edit.mcp: interpreter differs from server.python',
+                      deploy.check_plists(out, install, python))
         tampered = dict(mcp, ProgramArguments=['/x', '-B', install + '/mcp_server.py', '/mcp/' + 'A' * 40])
         with open(out / 'com.jcv.live-edit.mcp.plist', 'wb') as handle:
             plistlib.dump(tampered, handle)
@@ -275,6 +118,9 @@ class CheckConfig(unittest.TestCase):
             problems = deploy.check_config(str(held))
         self.assertNotIn('self-media: adapter not installed', problems)  # P5 HOLD：不裝 adapter 也不報錯
         self.assertIn('self-media: disabled', out.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()):
+            problems = deploy.check_config(str(ws.write_config({'sync': {'repos': {}}})))
+        self.assertIn('sync section is not supported in this version (no automatic GitHub push)', problems)
 
 
 class SmokeMcp(unittest.TestCase):
@@ -306,7 +152,7 @@ class SmokeMcp(unittest.TestCase):
                                     f'127.0.0.1:{router.server_address[1]}'])
         self.assertEqual(code, 0)
         self.assertNotIn(token, out.getvalue())
-        self.assertIn('"tools": 14', out.getvalue())
+        self.assertIn('"tools": 13', out.getvalue())
         # M10：換 token 後舊端點必須被路由拒絕（不從 log 取值；用備份的舊 token 檔）
         old_file = ws.root / 'old-token'
         old_file.write_text(secrets.token_urlsafe(32) + '\n')
@@ -468,80 +314,38 @@ class FunnelGuard(unittest.TestCase):
     def run_guard(self, action, mode=''):
         env = {'FAKE_TS_STATE': str(self.state), 'FAKE_TS_LOG': str(self.log), 'FAKE_TS_MODE': mode}
         with unittest.mock.patch.dict(os.environ, env):
-            if action == 'on':
-                return deploy.funnel_on(str(self.cli), self.HOST, entry=self.entry_addr)
-            if action == 'off':
-                return deploy.funnel_off(str(self.cli), self.HOST)
             return deploy.funnel_status(str(self.cli), self.HOST)
 
     def mutations(self):
         return [c for c in self.calls() if c.startswith('funnel')]
 
-    def test_enable_then_disable_only_ours_keeps_8443(self):
-        before = json.loads(self.state.read_text())['Web']['mac-mini.taila0e378.ts.net:8443']
-        code, report = self.run_guard('on')
-        self.assertEqual((code, report['result']), (0, 'enabled'))
-        self.assertEqual(self.mutations(), ['funnel --bg --https=443 http://127.0.0.1:18200'])
-        self.assertNotIn('FAKEq002', json.dumps(report))
-        status_code, status = self.run_guard('status')
-        self.assertEqual((status_code, status['443_only_ours']), (0, True))
-        code, report = self.run_guard('off')
-        self.assertEqual((code, report['result']), (0, 'disabled'))
-        after = json.loads(self.state.read_text())
-        self.assertNotIn('443', after['TCP'])
-        self.assertEqual(after['Web']['mac-mini.taila0e378.ts.net:8443'], before)
-
-    def test_unreadable_or_unknown_status_never_changes_funnel(self):
+    def test_status_is_read_only_and_reports_ownership(self):
+        code, status = self.run_guard('status')
+        self.assertEqual((code, status['state'], status['443_only_ours']), (0, 'free', False))
+        ours = json.loads(json.dumps(SERVE_8443))
+        ours['TCP']['443'] = {'HTTPS': True}
+        ours['Web']['mac-mini.taila0e378.ts.net:443'] = {'Handlers': {'/': {'Proxy': 'http://127.0.0.1:18200'}}}
+        ours['AllowFunnel']['mac-mini.taila0e378.ts.net:443'] = True
+        self.set_state(ours)
+        code, status = self.run_guard('status')
+        self.assertEqual((code, status['443_only_ours']), (0, True))
+        self.assertNotIn('FAKEq002', json.dumps(status))
         for mode in ('status-fail', 'status-empty', 'status-garbage'):
-            for action in ('on', 'off'):
-                with self.subTest(mode=mode, action=action):
-                    code, report = self.run_guard(action, mode)
-                    self.assertEqual(code, 3)
-                    self.assertEqual(report['result'], 'stopped')
-        self.set_state({'Weird': True})
-        self.assertEqual(self.run_guard('on')[0], 3)
-        self.assertEqual(self.mutations(), [])
-
-    def test_enable_refuses_when_443_taken_or_entry_down(self):
-        taken = json.loads(json.dumps(SERVE_8443))
-        taken['TCP']['443'] = {'HTTPS': True}
-        taken['Web']['mac-mini.taila0e378.ts.net:443'] = {'Handlers': {'/': {'Proxy': 'http://127.0.0.1:3000'}}}
-        self.set_state(taken)
-        self.assertEqual(self.run_guard('on')[1]['reason'], '443_not_free_or_unknown')
-        self.set_state(SERVE_8443)
-        self.entry.close()
-        self.assertEqual(self.run_guard('on')[1]['reason'], 'entry_18200_not_listening')
-        self.assertEqual(self.mutations(), [])
-
-    def test_failed_or_hijacked_enable_reports_and_never_runs_off(self):
-        for mode, code in (('enable-fail', 4), ('hijack', 5), ('touch-8443', 5), ('post-status-fail', 5)):
             with self.subTest(mode=mode):
-                self.set_state(SERVE_8443)
-                self.log.write_text('')
-                result, report = self.run_guard('on', mode)
-                self.assertEqual(result, code)
-                self.assertNotIn('funnel --https=443 off', self.calls())
-                self.assertIn('do not run off', report.get('next', 'do not run off'))
+                self.assertEqual(self.run_guard('status', mode)[0], 3)
+        self.assertEqual([c for c in self.calls() if not c.startswith('serve status')], [])  # 只讀
 
-    def test_disable_refuses_when_443_is_not_only_ours(self):
-        shared = json.loads(json.dumps(SERVE_8443))
-        shared['TCP']['443'] = {'HTTPS': True}
-        shared['Web']['mac-mini.taila0e378.ts.net:443'] = {'Handlers': {
-            '/': {'Proxy': 'http://127.0.0.1:18200'}, '/other': {'Proxy': 'http://127.0.0.1:9000'}}}
-        shared['AllowFunnel']['mac-mini.taila0e378.ts.net:443'] = True
-        self.set_state(shared)
-        code, report = self.run_guard('off')
-        self.assertEqual(code, 3)
-        self.assertTrue(report['reason'].startswith('443_not_only_ours'))
-        self.assertEqual(self.mutations(), [])
-        self.assertIn('/other', self.state.read_text())
-
-    def test_cli_keeps_real_exit_code(self):
-        env = {'FAKE_TS_STATE': str(self.state), 'FAKE_TS_LOG': str(self.log), 'FAKE_TS_MODE': 'status-fail'}
-        with unittest.mock.patch.dict(os.environ, env), contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(deploy.main(['funnel-off', '--tailscale', str(self.cli)]), 3)
-            with self.assertRaises(SystemExit):
-                deploy.main(['funnel-on', '--tailscale', 'tailscale'])
+    def test_no_automatic_funnel_switch_remains(self):
+        self.assertFalse(hasattr(deploy, 'funnel_on') or hasattr(deploy, 'funnel_off') or hasattr(deploy, 'run_tailscale'))
+        for command in ('funnel-on', 'funnel-off'):
+            with self.subTest(command=command), self.assertRaises(SystemExit), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                deploy.main([command, '--tailscale', str(self.cli)])
+        root = Path(deploy.__file__).resolve().parent
+        for path in root.glob('*.py'):
+            text = path.read_text(encoding='utf-8')
+            self.assertNotIn("'funnel', '--bg'", text)
+            self.assertNotIn("'--https=443', 'off'", text)
 
 
 class Docs(unittest.TestCase):

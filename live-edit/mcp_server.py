@@ -10,9 +10,7 @@ import hmac
 import json
 import os
 import re
-import secrets
 import sys
-import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -31,8 +29,6 @@ FORBIDDEN_PORTS = frozenset({18080, 18081, 3000, 8088, 8443})
 TOKEN_RE = re.compile(r'^[A-Za-z0-9_-]{32,256}$')
 # 有 Origin（瀏覽器發起）時只收核准來源；伺服器對伺服器的正常協定呼叫沒有 Origin，照常可用。
 DEFAULT_ALLOWED_ORIGINS = ('https://claude.ai', 'https://chatgpt.com', 'https://chat.openai.com')
-JOB_WAIT_SECONDS = 20   # 小於外層 60 秒上游逾時；超過就回工作 ID
-JOB_REUSE_SECONDS = 3600
 
 REPO = {'type': 'string', 'enum': list(store_module.REPO_IDS),
         'description': 'courses = 課程（可公開部分）; self-media = 自媒體（全私有）'}
@@ -88,14 +84,14 @@ TOOLS = [
          '都會留下新 commit，不抹歷史。',
          {'repo': REPO, 'commit': {'type': 'string', 'description': 'history 列出的 commit'},
           'mode': {'type': 'string', 'enum': ['revert', 'restore']}}, ['repo', 'commit']),
-    tool('build', '用固定產生器重新產出成品（投影片、PDF、地圖、報告）；target 見 guide。',
+    tool('build', '用固定產生器重新產出成品（投影片、PDF、地圖、報告）；target 見 guide。同步執行；'
+         '別的修改／建置進行中會回 busy_try_later。逾時或結果不明時先看 history，不要直接重試。',
          {'repo': REPO, 'target': {'type': 'string'}}, ['repo', 'target']),
-    tool('publish', '讓已改好的課程公開頁／遊戲／地圖在公開網址生效（只限 courses）。',
+    tool('publish', '讓已改好的課程公開頁／遊戲／地圖在公開網址生效（只限 courses），回本次 release_id。'
+         '回退＝undo 到目標步驟後再 publish。忙碌回 busy_try_later；結果不明時先查，不要直接重試。',
          {'repo': {'type': 'string', 'enum': ['courses']}, 'target': {'type': 'string'}}, ['repo', 'target']),
     tool('qr', '產生指向公開網址的 QR 圖（只限 courses；只限外層已開放的落點）。',
          {'repo': {'type': 'string', 'enum': ['courses']}, 'target': {'type': 'string'}}, ['repo', 'target']),
-    tool('job', '查 build／publish／qr 的工作狀態與結果（超過 20 秒的工作會先回 job_id）。',
-         {'job_id': {'type': 'string'}}, ['job_id'], read_only=True),
 ]
 TOOL_NAMES = {t['name'] for t in TOOLS}
 ALLOWED_ARGS = {t['name']: set(t['inputSchema']['properties']) for t in TOOLS}
@@ -126,74 +122,6 @@ def validate_args(name, args):
             raise ToolError('invalid_arguments', key)
 
 
-class Jobs:
-    """build／publish／qr 背景工作：同 repo+op+target 進行中只跑一份；同內容版本成功過就直接回前次結果。"""
-
-    def __init__(self, store, wait=JOB_WAIT_SECONDS):
-        self.store, self.wait = store, wait
-        self.lock = threading.Lock()
-        self.jobs = {}
-
-    def run(self, repo, op, target):
-        r = self.store.repo(repo)
-        head = r.head()
-        key = (repo, op, target)
-        with self.lock:
-            for job in self.jobs.values():
-                if job['key'] == key and job['state'] == 'running':
-                    return self.wait_for(job)
-                if (job['key'] == key and job['state'] == 'ok' and job['head_after'] == head
-                        and time.time() - job['finished'] < JOB_REUSE_SECONDS):
-                    return dict(job['result'], reused_job=job['id'])  # 客戶端重試不重複發布
-            job = {'id': secrets.token_hex(8), 'key': key, 'state': 'running', 'result': None,
-                   'head_after': None, 'finished': None, 'done': threading.Event()}
-            self.jobs[job['id']] = job
-        threading.Thread(target=self.execute, args=(job,), daemon=True).start()
-        return self.wait_for(job)
-
-    def execute(self, job):
-        repo, op, target = job['key']
-        started = time.monotonic()
-        try:
-            job['result'] = self.store.run_adapter(repo, op, target)
-            job['state'] = 'ok'
-            code = 'ok'
-        except ToolError as error:
-            job['result'] = {'ok': False, 'error': error.code, 'detail': error.detail}
-            job['state'] = 'failed'
-            code = error.code
-        except Exception as error:  # noqa: BLE001 - 不外洩細節
-            job['result'] = {'ok': False, 'error': 'internal_error'}
-            job['state'] = 'failed'
-            code = 'internal_error:' + type(error).__name__
-        try:
-            job['head_after'] = self.store.repo(repo).head()
-        except ToolError:
-            job['head_after'] = None
-        job['finished'] = time.time()
-        log('job', tool=op, repo=repo, result=code, ms=int((time.monotonic() - started) * 1000))
-        job['done'].set()
-
-    def wait_for(self, job):
-        if job['done'].wait(self.wait):
-            return self.public(job)
-        return {'ok': True, 'job_id': job['id'], 'state': 'running',
-                'hint': 'still running; call job(job_id) later instead of re-running'}
-
-    def public(self, job):
-        if job['state'] == 'failed':
-            raise ToolError(job['result']['error'], job['result'].get('detail'))
-        return dict(job['result'], job_id=job['id'])
-
-    def status(self, job_id):
-        job = self.jobs.get(job_id)
-        if job is None:
-            raise ToolError('unknown_job')
-        if job['state'] == 'running':
-            return {'ok': True, 'job_id': job_id, 'state': 'running'}
-        return self.public(job)
-
-
 class RpcError(Exception):
     def __init__(self, code, message):
         super().__init__(message)
@@ -206,9 +134,8 @@ def log(event, **fields):
 
 
 class Connector:
-    def __init__(self, store, job_wait=JOB_WAIT_SECONDS):
+    def __init__(self, store):
         self.store = store
-        self.jobs = Jobs(store, job_wait)
 
     def call_tool(self, name, args):
         if name not in TOOL_NAMES:
@@ -239,9 +166,7 @@ class Connector:
             return s.history(repo, args.get('path'), args.get('limit', 20), args.get('offset', 0))
         if name == 'undo':
             return s.undo(repo, args['commit'], args.get('mode', 'revert'))
-        if name == 'job':
-            return self.jobs.status(args['job_id'])
-        return self.jobs.run(repo, name, args['target'])
+        return s.run_adapter(repo, name, args['target'])
 
     def tool_result(self, name, args):
         started = time.monotonic()
@@ -427,7 +352,7 @@ class Handler(BaseHTTPRequestHandler):
         return self.send_json(200, reply)
 
 
-def make_server(config, token, port=None, job_wait=JOB_WAIT_SECONDS):
+def make_server(config, token, port=None):
     """正式只聽 127.0.0.1:18209（與路由 mcp 上游配對）；port 參數只供離線測試接臨時埠，CLI 不提供。"""
     server_cfg = config.get('server', {})
     if server_cfg.get('listen', '127.0.0.1') != '127.0.0.1':
@@ -443,7 +368,7 @@ def make_server(config, token, port=None, job_wait=JOB_WAIT_SECONDS):
     httpd.daemon_threads = True
     httpd.token = token
     httpd.allowed_origins = frozenset(origins)
-    httpd.connector = Connector(store_module.Store(config), job_wait)
+    httpd.connector = Connector(store_module.Store(config))
     return httpd
 
 
@@ -453,6 +378,9 @@ def main(argv=None):
     args = parser.parse_args(argv)
     os.umask(0o077)
     config = store_module.load_config(args.config)
+    expected = store_module.resolve_interpreter(config.get('server', {}).get('python'))
+    if os.path.realpath(sys.executable) != expected:
+        raise SystemExit('refuse: running interpreter differs from server.python')
     token = load_token(config['server']['token_file'])
     httpd = make_server(config, token)
     log('start', listen=f'{httpd.server_address[0]}:{httpd.server_address[1]}', repos=sorted(config['repos']))

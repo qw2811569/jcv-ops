@@ -7,6 +7,9 @@ import json
 import os
 import secrets
 import sys
+import fcntl
+import subprocess
+import tempfile
 import threading
 import time
 import unittest
@@ -155,19 +158,23 @@ class Mutations(StoreBase):
         self.assertClean(self.ws.courses)
         self.assertCode('unknown_commit', self.store.undo, 'courses', 'deadbeef')
 
-    def test_concurrent_writes_are_serialized(self):
-        errors = []
+    def test_concurrent_writes_either_succeed_or_report_busy(self):
+        errors, done = [], []
 
         def worker(n):
             try:
                 self.store.write('courses', f'concurrent/{n}.md', str(n))
+                done.append(n)
             except ToolError as error:
                 errors.append(error.code)
         threads = [threading.Thread(target=worker, args=(n,)) for n in range(8)]
         [t.start() for t in threads]
         [t.join() for t in threads]
-        self.assertEqual(errors, [])
-        self.assertEqual(len(list((self.ws.courses / 'concurrent').iterdir())), 8)
+        self.assertTrue(done)
+        self.assertEqual(set(errors) - {'busy_try_later'}, set())  # 不排隊：忙就明說
+        files = sorted(p.name for p in (self.ws.courses / 'concurrent').iterdir())
+        self.assertEqual(files, sorted(f'{n}.md' for n in done))  # 忙碌的那些沒有任何副作用
+        self.assertEqual(self.commits(self.ws.courses), 1 + len(done))
         self.assertClean(self.ws.courses)
 
 
@@ -176,6 +183,8 @@ class Adapter(StoreBase):
         result = self.store.run_adapter('courses', 'build', 'slides')
         self.assertEqual(result['artifacts'], ['dist/slides.html'])
         request = json.loads(self.ws.adapter_log.read_text().splitlines()[-1])
+        lock_fd = request.pop('lock_fd')
+        self.assertTrue(isinstance(lock_fd, int) and lock_fd >= 3)  # 只是號碼；授權來自繼承的上鎖 fd
         self.assertEqual(request, {'version': 1, 'op': 'build', 'target': 'slides',
                                    'content_root': str(self.ws.courses.resolve())})
         self.assertClean(self.ws.courses)
@@ -190,8 +199,8 @@ class Adapter(StoreBase):
         published = self.store.run_adapter('courses', 'publish', 'site')
         self.assertEqual(published['not_public'], ['/invest-class/materials/extension-0929.html'])
         self.assertNotIn('extension-0929', json.dumps(published['urls']))
-        self.assertEqual(published['release_id'], 'rel-20261204-01')
-        self.assertIn('content-git undo does not change the public site', published['public_rollback'])
+        self.assertEqual(published['release_id'], 'rel-0001')
+        self.assertIn('then publish again', published['rollback'])
         calls = len(self.ws.adapter_log.read_text().splitlines())
         self.assertCode('target_not_public', self.store.run_adapter, 'courses', 'qr', 'ext')
         self.assertEqual(len(self.ws.adapter_log.read_text().splitlines()), calls)  # 沒有生成 QR
@@ -292,8 +301,7 @@ class McpHttp(unittest.TestCase):
         self.assertEqual(negotiated['result']['protocolVersion'], mcp_server.SUPPORTED_VERSIONS[0])
         tools = self.rpc('tools/list', headers={'MCP-Protocol-Version': '2025-06-18'})['result']['tools']
         self.assertEqual({t['name'] for t in tools}, {'guide', 'list', 'search', 'read', 'replace', 'write', 'move',
-                                                      'delete', 'history', 'undo', 'build', 'publish', 'qr',
-                                                      'job'})
+                                                      'delete', 'history', 'undo', 'build', 'publish', 'qr'})
         self.assertIn('課程內容地圖', self.call('guide', repo='courses')['content'][0]['text'])
         hit = self.call('search', repo='courses', query='台積電', context=0)['content'][0]['text']
         self.assertIn('slides/day1.md:3', hit)
@@ -375,7 +383,7 @@ class R1Regressions(StoreBase):
         self.assertCode('path_ignored', self.store.write, 'courses', 'dist-ignored/old.html', 'new')
         with self.assertRaises(ToolError) as caught:
             self.store.move('courses', 'dist-ignored/old.html', 'moved.html')
-        self.assertIn(caught.exception.code, ('path_ignored', 'has_ignored_files'))
+        self.assertIn(caught.exception.code, ('path_ignored', 'has_ignored_files', 'not_tracked'))
         self.assertEqual(target.read_bytes(), b'<p>old</p>')
         self.assertEqual(self.commits(self.ws.courses), 1)
 
@@ -460,41 +468,211 @@ class R1Regressions(StoreBase):
         self.assertCode('unknown_repo', held.run_adapter, 'self-media', 'build', 'wafer-report')
 
 
-class Jobs(StoreBase):
-    def calls(self, op, target):
-        return [line for line in self.ws.adapter_log.read_text().splitlines()
-                if f'"op": "{op}"' in line and f'"target": "{target}"' in line] if self.ws.adapter_log.exists() else []
+class HaFix(StoreBase):
+    """HA 裁決後：全域鎖同步執行、git mv、單一 interpreter、publish 版號與可信交接。"""
 
-    def test_m3_slow_publish_returns_job_id_then_result_without_duplicate_runs(self):
-        connector = mcp_server.Connector(self.store, job_wait=0.2)
-        first = connector.call_tool('publish', {'repo': 'courses', 'target': 'slow'})
-        self.assertEqual(first['state'], 'running')
-        retry = connector.call_tool('publish', {'repo': 'courses', 'target': 'slow'})  # 客戶端重試
-        self.assertEqual(retry['job_id'], first['job_id'])
-        deadline = time.time() + 20
-        status = connector.call_tool('job', {'job_id': first['job_id']})
-        while status.get('state') == 'running' and time.time() < deadline:
-            time.sleep(0.1)
-            status = connector.call_tool('job', {'job_id': first['job_id']})
-        self.assertEqual(status['release_id'], 'rel-20261204-01')
-        self.assertTrue(status['commit'])
-        again = connector.call_tool('publish', {'repo': 'courses', 'target': 'slow'})  # 結果出來後又重試
-        self.assertEqual(again['reused_job'], first['job_id'])
-        self.assertEqual(len(self.calls('publish', 'slow')), 1)
-        with self.assertRaises(ToolError):
-            connector.call_tool('job', {'job_id': 'nope'})
+    def hold_global_lock(self):
+        fd = os.open(self.ws.lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.addCleanup(os.close, fd)
+        return fd
 
-    def test_m3_job_survives_client_disconnect_and_failure_is_reported(self):
-        connector = mcp_server.Connector(self.store, job_wait=0.05)
-        started = connector.call_tool('build', {'repo': 'courses', 'target': 'slow'})
-        self.assertEqual(started['state'], 'running')
-        # 客戶端走掉：工作照跑完、commit 可查
-        job = connector.jobs.jobs[started['job_id']]
-        self.assertTrue(job['done'].wait(20))
-        self.assertEqual(connector.call_tool('job', {'job_id': started['job_id']})['artifacts'], ['dist/slow.html'])
-        connector.jobs.wait = 20
-        failed = connector.tool_result('build', {'repo': 'courses', 'target': 'boom'})
-        self.assertEqual(failed['content'][0]['text'], 'error: adapter_failed (generator_failed)')
+    def switches(self):
+        return self.ws.site_log.read_text().splitlines() if self.ws.site_log.exists() else []
+
+    def test_m3_busy_global_lock_means_no_side_effect_for_any_repo(self):
+        fd = self.hold_global_lock()
+        before = (self.commits(self.ws.courses), self.commits(self.ws.media))
+        for call in (lambda: self.store.write('courses', 'x.md', 'x'),
+                     lambda: self.store.replace('courses', 'slides/day1.md', '開場', '改'),
+                     lambda: self.store.move('courses', 'slides/day1.md', 'slides/moved.md'),
+                     lambda: self.store.delete('courses', 'slides/day2.md'),
+                     lambda: self.store.undo('courses', 'deadbeef'),
+                     lambda: self.store.write('self-media', 'y.md', 'y'),
+                     lambda: self.store.run_adapter('courses', 'publish', 'site'),
+                     lambda: self.store.run_adapter('self-media', 'build', 'wafer-report')):
+            with self.assertRaises(ToolError) as caught:
+                call()
+            self.assertEqual(caught.exception.code, 'busy_try_later')
+        self.assertEqual((self.commits(self.ws.courses), self.commits(self.ws.media)), before)
+        self.assertEqual(self.switches(), [])
+        self.assertFalse(self.ws.adapter_log.exists())
+        self.assertIn('Day 1', self.store.read('courses', 'slides/day1.md'))  # 讀取不受鎖影響
+        self.assertIn('seed', self.store.history('courses'))
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        self.store.write('courses', 'x.md', 'x')
+
+    def test_m3_publish_while_slow_publish_runs_is_busy_and_switches_once(self):
+        results = {}
+
+        def slow():
+            results['slow'] = self.store.run_adapter('courses', 'publish', 'slow')
+        thread = threading.Thread(target=slow)
+        thread.start()
+        deadline = time.time() + 10
+        while not self.ws.adapter_log.exists() and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertCode('busy_try_later', self.store.run_adapter, 'courses', 'publish', 'slow')
+        self.assertCode('busy_try_later', self.store.write, 'courses', 'z.md', 'z')
+        thread.join(20)
+        self.assertEqual(results['slow']['release_id'], 'rel-0001')
+        self.assertEqual(self.switches(), ['rel-0001'])  # 只有一次切版
+        self.assertEqual(len(self.ws.adapter_log.read_text().splitlines()), 1)
+
+    def test_m9_release_id_passthrough_and_missing_is_explicit(self):
+        first = self.store.run_adapter('courses', 'publish', 'site')
+        self.assertEqual(first['release_id'], 'rel-0001')
+        self.assertIn('release rel-0001', git(self.ws.courses, 'log', '-1', '--format=%s').stdout.decode())
+        with self.assertRaises(ToolError) as caught:
+            self.store.run_adapter('courses', 'publish', 'norelease')
+        self.assertEqual(caught.exception.code, 'release_id_missing')
+        self.assertIn('check the public page before any retry', caught.exception.detail)
+        self.assertEqual(self.switches(), ['rel-0001', 'rel-0002'])  # 已切版：照實說，不假報成功
+        self.assertClean(self.ws.courses)  # 內容照實 commit
+
+    def test_m9_rollback_is_undo_then_publish_with_new_release(self):
+        edit = self.store.replace('courses', 'slides/day1.md', '開場', '新開場')
+        self.assertEqual(self.store.run_adapter('courses', 'publish', 'site')['release_id'], 'rel-0001')
+        self.store.undo('courses', edit['commit'])
+        again = self.store.run_adapter('courses', 'publish', 'site')
+        self.assertEqual(again['release_id'], 'rel-0002')
+        self.assertIn('開場', (self.ws.courses / 'slides/day1.md').read_text())
+        self.assertNotIn('新開場', (self.ws.courses / 'slides/day1.md').read_text())
+
+    def test_m3_timeout_kills_whole_group_before_releasing_lock(self):
+        self.store.repo('courses').adapter_timeout = 1
+        started = time.time()
+        with self.assertRaises(ToolError) as caught:
+            self.store.run_adapter('courses', 'publish', 'hang')
+        self.assertEqual(caught.exception.code, 'publish_result_unknown')
+        self.assertLess(time.time() - started, 20)
+        self.assertFalse(self.store.repo('courses').held_forever)
+        self.store.write('courses', 'after.md', 'x')  # 鎖已放、服務可用
+        self.assertClean(self.ws.courses)
+
+    def test_m5_move_uses_git_mv_and_restores_on_failure(self):
+        result = self.store.move('courses', 'slides/day1.md', 'archive/day1.md')
+        self.assertTrue(result['commit'])
+        status = git(self.ws.courses, 'show', '--stat', '--format=', 'HEAD', '-M').stdout.decode()
+        self.assertIn('=>', status)  # git 視為改名
+        repo = self.store.repo('courses')
+        start = repo.head()
+        original = repo.commit_staged
+
+        def boom(message):
+            raise ToolError('injected')
+        repo.commit_staged = boom
+        try:
+            self.assertCode('injected', self.store.move, 'courses', 'archive/day1.md', 'slides/back.md')
+        finally:
+            repo.commit_staged = original
+        self.assertEqual(repo.head(), start)
+        self.assertTrue((self.ws.courses / 'archive/day1.md').exists())
+        self.assertFalse((self.ws.courses / 'slides/back.md').exists())
+        self.assertClean(self.ws.courses)
+        self.assertCode('not_found', self.store.move, 'courses', 'missing.md', 'x.md')
+
+    def test_m6_interpreter_must_be_resolved_absolute_executable(self):
+        link = self.ws.root / 'py-link'
+        os.symlink(os.path.realpath(sys.executable), link)
+        for value in ('python3', str(link), str(self.ws.root / 'missing'), str(self.ws.root)):
+            config = json.loads(json.dumps(self.ws.config))
+            config['server']['python'] = value
+            with self.subTest(value=value), self.assertRaises((ValueError, OSError)):
+                store.Store(config)
+        config = json.loads(json.dumps(self.ws.config))
+        config['repos']['courses']['adapter_python'] = '/usr/bin/python3'
+        with self.assertRaises(ValueError):
+            store.Store(config)  # 不允許第二個 interpreter
+
+
+class LockHandoff(unittest.TestCase):
+    """契約 v1：先驗持鎖＋同一開檔實體；驗證不呼叫 flock、不讀寫繼承 fd。"""
+
+    def setUp(self):
+        import lock_handoff
+        self.lh = lock_handoff
+        tmp = tempfile.TemporaryDirectory(prefix='ops54-lock-')
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / 'global.lock'
+
+    def ops_hold(self):
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.lh.stamp(fd)
+        self.addCleanup(os.close, fd)
+        return fd
+
+    def child_verify(self, fd=None, passed=None):
+        """真的開子程序，只顯式傳指定 fd（close_fds 預設），模擬 adapter 端驗證。"""
+        code = ('import json, sys; sys.path.insert(0, sys.argv[1]); import lock_handoff;'
+                'print(json.dumps(lock_handoff.verify_inherited_lock(json.loads(sys.argv[2]), sys.argv[3])))')
+        proc = subprocess.run([sys.executable, '-B', '-c', code, str(Path(store.__file__).parent), json.dumps(fd),
+                               str(self.path)], pass_fds=tuple(passed or ()), capture_output=True, check=True)
+        return json.loads(proc.stdout)
+
+    def test_ops_holding_and_passing_its_fd_is_accepted_without_changing_lock_or_offset(self):
+        fd = self.ops_hold()
+        offset = os.lseek(fd, 0, os.SEEK_CUR)
+        self.assertIsNone(self.child_verify(fd, [fd]))
+        self.assertEqual(os.lseek(fd, 0, os.SEEK_CUR), offset)  # 不動共用 offset
+        other = os.open(self.path, os.O_RDONLY)
+        try:
+            with self.assertRaises(BlockingIOError):
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)  # 父鎖仍在
+        finally:
+            os.close(other)
+
+    def test_direct_run_without_fd_is_refused(self):
+        self.ops_hold()
+        for value in (None, 0, 1, 2, True, 'x', 999):
+            with self.subTest(value=value):
+                self.assertIsNotNone(self.child_verify(value))
+
+    def test_same_inode_but_unlocked_is_refused_and_never_locked_by_verifier(self):
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, fd)
+        self.assertEqual(self.child_verify(fd, [fd]), 'lock_not_held')
+        # 連 marker 偽成 0 offset 也一樣；驗證後檔案仍沒有人持鎖（驗證者沒有取得鎖）
+        probe = os.open(self.path, os.O_RDONLY)
+        try:
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(probe, fcntl.LOCK_UN)
+        finally:
+            os.close(probe)
+        # 有過期 marker（Ops 當掉沒清）但沒人持鎖：自己新開的 fd offset 對不上
+        os.pwrite(fd, b'12345\n', 0)
+        self.assertEqual(self.child_verify(fd, [fd]), 'not_same_open_file')
+
+    def test_other_holder_present_is_not_mistaken_for_ops(self):
+        self.ops_hold()  # 別人（例如另一個 Ops 操作）持鎖
+        mine = os.open(self.path, os.O_RDONLY)
+        self.addCleanup(os.close, mine)
+        self.assertEqual(self.child_verify(mine, [mine]), 'not_same_open_file')
+        wrong = Path(self.path.parent) / 'other.lock'
+        wrong.write_text('1\n')
+        other_fd = os.open(wrong, os.O_RDONLY)
+        self.addCleanup(os.close, other_fd)
+        self.assertEqual(self.child_verify(other_fd, [other_fd]), 'not_via_ops_lock')
+
+    def test_after_ops_releases_old_fd_is_refused(self):
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.lh.stamp(fd)
+        self.lh.clear(fd)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        self.assertEqual(self.child_verify(fd, [fd]), 'lock_not_held')
+
+    def test_direct_adapter_publish_is_refused_before_switch(self):
+        ws = Workspace()
+        self.addCleanup(ws.cleanup)
+        adapter = ws.root / 'adapters' / 'courses' / 'live-edit' / 'adapter.py'
+        request = {'version': 1, 'op': 'publish', 'target': 'site', 'content_root': str(ws.courses)}
+        proc = subprocess.run([sys.executable, '-B', str(adapter)], input=json.dumps(request).encode(),
+                              capture_output=True)
+        self.assertEqual((proc.returncode, json.loads(proc.stdout)['error']), (3, 'not_via_ops_lock'))
+        self.assertFalse(ws.site_log.exists())  # 沒有切版
 
 
 class McpPort(unittest.TestCase):
