@@ -97,7 +97,15 @@ python3 -B "$APP/deploy.py" check-config "$CONF/config.json"; echo "exit=$?"    
 python3 -B "$APP/public_router.py" --config "$CONF/routes.json" --check | tee "$BK/routes-summary.txt"
 ```
 
-`routes-summary.txt` 逐行對 `tools/handoff/live-edit-ops-contract-20261203.md` 的 Courses 路由表；任何不符就停。MCP 只顯示 `/mcp/<secret>`。
+`routes-summary.txt` 逐行對 `tools/handoff/live-edit-ops-contract-20261203.md` 的 Courses 路由表；MCP 只顯示 `/mcp/<secret>`。再用 P4 已部署 SHA 的外層表機器比對，exit 必須 0（任何差異就停）：
+
+```sh
+P4SHA=<P4 已部署 commit>
+git -C /Volumes/JCV-Projects/app/jcv-courses show "$P4SHA":scripts/course-live/site/outer-routes.json > "$BK/p4-outer-routes.json"
+python3 -B "$STAGE/live-edit/tests/compare_p4_routes.py" "$CONF/routes.json" "$BK/p4-outer-routes.json" > "$BK/p4-diff.txt"; echo "exit=$?"; cat "$BK/p4-diff.txt"
+```
+
+本 PR 範本已與 P4 `d4947cf7` 的表逐 path＋method 一致（快照 `live-edit/tests/p4-outer-routes-d4947cf7.json.snapshot`）：含招生 PDF `/invest-class/materials/brochure-2026-09-20.pdf` 的 GET／HEAD 公開；講者 `deck.html`、`notes.html` 只 GET（P4 原程式不處理 HEAD）。
 
 ## 3. LaunchAgent
 
@@ -121,6 +129,8 @@ for p in / /invest-class/ /api/pen-game/state /api/ /mcp/ /mcp/not-the-token /pr
   printf '%s %s\n' "$(curl -s -o /dev/null -w '%{http_code}' -H "$H" "http://127.0.0.1:18200$p")" "$p"; done   # 全部 404
 curl -s -o /dev/null -w '%{http_code}\n' -H "$H" http://127.0.0.1:18200/invest-class/game-929/real-v2/player.html  # 200
 curl -s -o /dev/null -w '%{http_code}\n' -H "$H" http://127.0.0.1:18200/invest-class/api/pen-game/state           # 200
+curl -s -o /dev/null -w '%{http_code}\n' -H "$H" http://127.0.0.1:18200/invest-class/materials/brochure-2026-09-20.pdf  # 200
+curl -s -o /dev/null -w '%{http_code}\n' -I -H "$H" http://127.0.0.1:18200/invest-class/presenter-sync/deck.html   # HEAD：405（不送 P4）
 curl -s -o /dev/null -w '%{http_code}\n' -H "$H" http://127.0.0.1:18200/invest-class/game-929/real-v2/api/host    # 匿名：P4 拒絕
 python3 -B "$APP/deploy.py" smoke-mcp "$CONF/config.json"; echo "exit=$?"   # 兩步 200、tools 14；不印 token
 tail -n 5 ~/Library/Logs/jcv-live-edit/router.err.log                    # 只有 route/method/status/ms
@@ -143,10 +153,10 @@ python3 -B "$APP/deploy.py" funnel-on --tailscale "$TS" > "$BK/funnel-on.txt"; e
 
 外網驗證（手機關 Wi-Fi 用行動網路）：
 
-- 200：`/invest-class/game-929/real-v2/player.html`、`/invest-class/game-929/player.html`、`/invest-class/materials/pen-market-game.html`、`/invest-class/api/pen-game/state`。
+- 200：`/invest-class/game-929/real-v2/player.html`、`/invest-class/game-929/player.html`、`/invest-class/materials/pen-market-game.html`、`/invest-class/api/pen-game/state`、`/invest-class/materials/brochure-2026-09-20.pdf`（GET 與 HEAD）。
 - 404：`/`、`/invest-class/`、`/api/pen-game/state`、`/api/`、`/mcp/`、兩個 `host.html`、`/invest-class/materials/pen-game-control.html`、`/industry-map/`、私稿或自媒體路徑。
 - 匿名被 P4 拒絕：`/invest-class/presenter-sync/deck.html`、`/invest-class/game-929/real-v2/api/host`；帶 P4 認證可用。
-- 錯方法：`curl -X POST .../invest-class/game-929/api/state` → 405。
+- 錯方法：`curl -X POST .../invest-class/game-929/api/state` → 405；`curl -I .../invest-class/presenter-sync/deck.html` → 405。
 
 ## 5. 連接器（HA 代本人）
 

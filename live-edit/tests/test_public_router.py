@@ -227,6 +227,36 @@ class Router(unittest.TestCase):
                 self.assertEqual(self.req(method, path, body)[0], 403)  # 匿名：origin 拒絕
                 self.assertEqual(self.req(method, path, body, {'Cookie': 'course-auth=ok'})[0], 200)
 
+    def test_p4_pair_brochure_pdf_get_head_forwarded_neighbors_closed(self):
+        pdf = '/invest-class/materials/brochure-2026-09-20.pdf'
+        for method in ('GET', 'HEAD'):
+            before = len(self.origin.seen)
+            self.assertEqual(self.req(method, pdf)[0], 200)
+            self.assertEqual(len(self.origin.seen), before + 1)
+            self.assertEqual((self.origin.seen[-1]['method'], self.origin.seen[-1]['path']), (method, pdf))
+        status, _, response = self.req('POST', pdf, b'')
+        self.assertEqual((status, response.getheader('Allow')), (405, 'GET, HEAD'))
+        hits = len(self.origin.seen)
+        for path in ('/invest-class/materials/brochure-2026-09-21.pdf', '/invest-class/materials/brochure.pdf',
+                     '/invest-class/materials/brochure-2026-09-20.pdf.bak', '/invest-class/materials/brochure-2026-09-20.PDF',
+                     '/invest-class/materials/brochure-2026-09-20.pdf/', '/invest-class/materials/', '/invest-class/brochure-2026-09-20.pdf',
+                     '/invest-class/materials/%E6%8B%9B%E7%94%9F.pdf'):
+            for method in ('GET', 'HEAD'):
+                with self.subTest(path=path, method=method):
+                    self.assertEqual(self.req(method, path)[0], 404)
+        self.assertEqual(len(self.origin.seen), hits)  # 鄰近未知檔都不轉交
+
+    def test_p4_pair_presenter_pages_get_needs_auth_head_not_sent(self):
+        for page in ('deck.html', 'notes.html'):
+            path = '/invest-class/presenter-sync/' + page
+            with self.subTest(page=page):
+                self.assertEqual(self.req('GET', path)[0], 403)                           # 匿名：origin 拒絕
+                self.assertEqual(self.req('GET', path, headers={'Cookie': 'course-auth=ok'})[0], 200)
+                hits = len(self.origin.seen)
+                status, _, response = self.req('HEAD', path, headers={'Cookie': 'course-auth=ok'})
+                self.assertEqual((status, response.getheader('Allow')), (405, 'GET'))
+                self.assertEqual(len(self.origin.seen), hits)                            # HEAD 不送 P4
+
     def test_r1_m1_host_pages_are_not_public_on_18200(self):
         hits = len(self.origin.seen)
         for path in ('/invest-class/game-929/host.html', '/invest-class/game-929/real-v2/host.html'):
@@ -344,6 +374,37 @@ class Router(unittest.TestCase):
             public_router.make_server(data, port=0)
         with self.assertRaises(public_router.ConfigError):
             public_router.make_server(self.data, port=0, _test_upstreams={'courses': ('10.0.0.1', 18201)})
+
+
+class P4PairedTable(unittest.TestCase):
+    """與 P4 d4947cf7 的 scripts/course-live/site/outer-routes.json 快照逐 path＋method 比對。"""
+
+    SNAPSHOT = Path(__file__).resolve().parent / 'p4-outer-routes-d4947cf7.json.snapshot'
+
+    def test_template_matches_fixed_p4_outer_routes_exactly(self):
+        import compare_p4_routes
+        diffs, n_ops, n_p4 = compare_p4_routes.compare(TEMPLATE, self.SNAPSHOT)
+        self.assertEqual(diffs, [])
+        self.assertEqual(n_ops, n_p4)
+        snapshot = json.loads(self.SNAPSHOT.read_text(encoding='utf-8'))
+        self.assertIn('c118d15c', snapshot['basedOn'])
+
+    def test_compare_tool_reports_the_four_known_gaps_on_old_template(self):
+        import compare_p4_routes
+        old = json.loads(TEMPLATE.read_text(encoding='utf-8'))
+        old['routes'] = [r for r in old['routes'] if r['id'] != 'materials-brochure']
+        for route in old['routes']:
+            if route['id'] == 'presenter-pages':
+                route['methods'] = ['GET', 'HEAD']
+        with tempfile.NamedTemporaryFile('w', suffix='.json', delete=False) as handle:
+            json.dump(old, handle)
+        self.addCleanup(os.unlink, handle.name)
+        diffs, _, _ = compare_p4_routes.compare(handle.name, self.SNAPSHOT)
+        self.assertEqual(sorted(diffs), sorted([
+            ('GET', '/invest-class/materials/brochure-2026-09-20.pdf', None, 'public'),
+            ('HEAD', '/invest-class/materials/brochure-2026-09-20.pdf', None, 'public'),
+            ('HEAD', '/invest-class/presenter-sync/deck.html', 'app', None),
+            ('HEAD', '/invest-class/presenter-sync/notes.html', 'app', None)]))
 
 
 class RouteConfigValidation(unittest.TestCase):

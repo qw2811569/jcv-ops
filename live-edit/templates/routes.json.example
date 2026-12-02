@@ -38,8 +38,8 @@
      "_comment": "原 path 轉 18201；舊 /api/pen-game/state 映射只在 P4 內部",
      "paths": ["/invest-class/api/pen-game/state"]},
 
-    {"id": "presenter-pages", "upstream": "courses", "base": "/invest-class/presenter-sync/", "methods": ["GET", "HEAD"], "access": "app",
-     "_comment": "限講者；由課程 origin 驗",
+    {"id": "presenter-pages", "upstream": "courses", "base": "/invest-class/presenter-sync/", "methods": ["GET"], "access": "app",
+     "_comment": "限講者；由課程 origin 驗（講者 Basic）。只 GET：原程式不處理 HEAD（P4 d4947cf7）",
      "paths": ["deck.html", "notes.html"]},
     {"id": "presenter-state", "upstream": "courses", "base": "/invest-class/presenter-sync/", "methods": ["GET", "PUT"], "access": "app", "paths": ["api/state"]},
     {"id": "presenter-notes", "upstream": "courses", "base": "/invest-class/presenter-sync/", "methods": ["GET"], "access": "app", "paths": ["api/notes"]},
@@ -47,6 +47,9 @@
     {"id": "materials", "upstream": "courses", "base": "/invest-class/materials/", "methods": ["GET", "HEAD"], "access": "public",
      "_comment": "9/29 延伸頁／必要資產待 P4 受信逐檔清單補齊後再加",
      "paths": ["course-hub.html", "classroom.html", "after-class.html", "market-observer.html", "arrival.html", "valuation-ai-ccl.html"]},
+    {"id": "materials-brochure", "upstream": "courses", "methods": ["GET", "HEAD"], "access": "public",
+     "_comment": "招生 PDF；依 P4 d4947cf7 outer-routes.json 精確放行",
+     "paths": ["/invest-class/materials/brochure-2026-09-20.pdf"]},
     {"id": "industry-map", "upstream": "courses", "methods": ["GET", "HEAD"], "access": "closed",
      "_comment": "僅核可靜態副本＋登入（由課程 origin 驗）；資料未備維持關閉，P4 確認就緒後改 app",
      "paths": ["/industry-map/"]}
