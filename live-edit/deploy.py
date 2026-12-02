@@ -8,6 +8,8 @@
   check-plists DIR           靜態驗證 plist（標籤、loopback、無秘密、路徑在安裝目錄）。
   check-config CONFIG        載入連接器設定，逐一核對內容 git（本地設定白名單、乾淨工作樹、adapter 位置）。
   smoke-mcp CONFIG           經本機路由打 initialize＋tools/list；只印狀態碼、協定版本、工具數，不印網址或 token。
+  funnel-on / funnel-off / funnel-status --tailscale PATH
+                             即時讀狀態才動 443：讀不到／未知／不是本案就不動並回非 0；事後核對。
   preflight --expect-443     安裝後核對 443 只有 / → http://127.0.0.1:18200（其他埠只比指紋）。
   preflight ...              讀 `tailscale serve status --json` 的輸出，判斷 443 是否可安全新增；
                              只印非秘密摘要與既有設定指紋（含 8443），未知格式或已占用即停。
@@ -21,6 +23,7 @@ import plistlib
 import re
 import secrets
 import socket
+import subprocess
 import sys
 from pathlib import Path
 
@@ -155,6 +158,26 @@ def check_config(path):
         content = store.Store(config)
     except (ValueError, OSError) as error:
         return [f'config: {error}']
+    server = config.get('server', {})
+    try:
+        if server.get('port', 18209) != 18209 or server.get('listen', '127.0.0.1') != '127.0.0.1':
+            problems.append('server must be 127.0.0.1:18209')
+        routes_file = server.get('routes_file')
+        if not routes_file:
+            problems.append('server.routes_file missing (publish/qr need the public allowlist)')
+        else:
+            with open(os.path.expanduser(routes_file), encoding='utf-8') as handle:
+                routes = json.load(handle)
+            public_router.load_routes(routes)
+            if os.path.realpath(os.path.expanduser(routes.get('mcp_token_file', ''))) != os.path.realpath(token_file):
+                problems.append('router mcp_token_file and connector token_file differ')
+    except (OSError, ValueError) as error:
+        problems.append(f'routes: {type(error).__name__}: {error}')
+    if 'file' in ((config.get('sync') or {}).get('allowed_protocols') or []):
+        problems.append('sync.allowed_protocols must not include file (tests only)')
+    for name, spec in config['repos'].items():
+        if spec.get('enabled', True) is False:
+            print(f'{name}: disabled (not loaded, no adapter, no sync)')
     for name, repo in content.repos.items():
         try:
             repo.verify_git_config()
@@ -171,11 +194,11 @@ def check_config(path):
     return problems
 
 
-def smoke_mcp(config_path, router='127.0.0.1:18200', host='mac-mini.taila0e378.ts.net'):
+def smoke_mcp(config_path, router='127.0.0.1:18200', host='mac-mini.taila0e378.ts.net', token_file=None):
     import http.client
     import store
     config = store.load_config(config_path)
-    token_file = os.path.expanduser(config['server']['token_file'])
+    token_file = os.path.expanduser(token_file or config['server']['token_file'])
     store._same_owner_private(token_file)
     with open(token_file, encoding='ascii') as handle:
         token = handle.read().strip()
@@ -227,8 +250,6 @@ def fingerprint(value):
 
 def analyze_serve_status(data, host):
     """回傳 (safe, summary)；summary 不含 handler 路徑或 proxy 目標（Q002 的路徑含秘密）。"""
-    if data in (None, {}):
-        data = {}
     if not isinstance(data, dict) or set(data) - {'TCP', 'Web', 'AllowFunnel', 'Services', 'Foreground', 'ETag'}:
         return False, {'state': 'unknown_format'}
     tcp, web, funnel = data.get('TCP') or {}, data.get('Web') or {}, data.get('AllowFunnel') or {}
@@ -273,10 +294,119 @@ def check_443_target(data, host):
     return True, '443 -> 127.0.0.1:18200 only'
 
 
+class StatusError(Exception):
+    pass
+
+
+def read_status(tailscale):
+    """即時讀 `tailscale serve status --json`：命令成功、非空、可解析成物件才算數。"""
+    try:
+        proc = subprocess.run([tailscale, 'serve', 'status', '--json'], stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        raise StatusError('status_command_failed')
+    if proc.returncode != 0:
+        raise StatusError(f'status_command_failed:{proc.returncode}')
+    text = proc.stdout.decode('utf-8', 'replace').strip()
+    if not text:
+        raise StatusError('status_empty')
+    try:
+        data = json.loads(text)
+    except ValueError:
+        raise StatusError('status_unparseable')
+    if not isinstance(data, dict):
+        raise StatusError('status_unparseable')
+    return data
+
+
+def other_fingerprints(summary):
+    return {port: value for port, value in summary.get('fingerprints', {}).items() if port != FUNNEL_PORT}
+
+
+def run_tailscale(tailscale, *args):
+    try:
+        return subprocess.run([tailscale, *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              timeout=60).returncode
+    except (OSError, subprocess.TimeoutExpired):
+        return -1
+
+
+def funnel_on(tailscale, host, entry=('127.0.0.1', 18200)):
+    """開 443：即時狀態可讀、443 確定空、入口已在聽才動手；事後核對 443 只屬本案且其他埠不變。"""
+    report = {'action': 'funnel-on'}
+    try:
+        before = read_status(tailscale)
+    except StatusError as error:
+        return 3, dict(report, result='stopped', reason=str(error))
+    safe, summary = analyze_serve_status(before, host)
+    report['before'] = summary
+    if not safe:
+        return 3, dict(report, result='stopped', reason='443_not_free_or_unknown')
+    if _port_free(*entry):
+        return 3, dict(report, result='stopped', reason='entry_18200_not_listening')
+    rc = run_tailscale(tailscale, 'funnel', '--bg', '--https=443', ENTRY)
+    if rc != 0:
+        return 4, dict(report, result='enable_failed', reason=f'funnel_command_exit:{rc}',
+                       next='run funnel-status; do not run off unless it reports 443 is only ours')
+    try:
+        after = read_status(tailscale)
+    except StatusError as error:
+        return 5, dict(report, result='post_check_failed', reason=str(error),
+                       next='stop the router LaunchAgent and hand to HA; do not run off')
+    ok, reason = check_443_target(after, host)
+    _, after_summary = analyze_serve_status(after, host)
+    report['after'] = after_summary
+    if not ok:
+        return 5, dict(report, result='post_check_failed', reason=reason,
+                       next='stop the router LaunchAgent and hand to HA; do not run off')
+    if other_fingerprints(after_summary) != other_fingerprints(summary):
+        return 5, dict(report, result='post_check_failed', reason='other_ports_changed',
+                       next='stop the router LaunchAgent and hand to HA; do not run off')
+    return 0, dict(report, result='enabled', check=reason)
+
+
+def funnel_off(tailscale, host):
+    """關 443：只有即時狀態證明 443 仍只屬本案才執行 off；事後核對 443 已撤、其他埠不變。"""
+    report = {'action': 'funnel-off'}
+    try:
+        current = read_status(tailscale)
+    except StatusError as error:
+        return 3, dict(report, result='stopped', reason=str(error), next='stop the router LaunchAgent; hand to HA')
+    ok, reason = check_443_target(current, host)
+    _, summary = analyze_serve_status(current, host)
+    report['before'] = summary
+    if not ok:
+        return 3, dict(report, result='stopped', reason='443_not_only_ours:' + reason,
+                       next='stop the router LaunchAgent; hand to HA; do not run off')
+    rc = run_tailscale(tailscale, 'funnel', '--https=443', 'off')
+    if rc != 0:
+        return 4, dict(report, result='disable_failed', reason=f'funnel_command_exit:{rc}')
+    try:
+        after = read_status(tailscale)
+    except StatusError as error:
+        return 5, dict(report, result='post_check_failed', reason=str(error))
+    free, after_summary = analyze_serve_status(after, host)
+    report['after'] = after_summary
+    if not free or other_fingerprints(after_summary) != other_fingerprints(summary):
+        return 5, dict(report, result='post_check_failed', reason='443_still_present_or_other_ports_changed')
+    return 0, dict(report, result='disabled')
+
+
+def funnel_status(tailscale, host):
+    try:
+        data = read_status(tailscale)
+    except StatusError as error:
+        return 3, {'action': 'funnel-status', 'result': 'unreadable', 'reason': str(error)}
+    _, summary = analyze_serve_status(data, host)
+    ok, reason = check_443_target(data, host)
+    summary.update({'action': 'funnel-status', '443_only_ours': ok, '443_check': reason})
+    return (0 if summary.get('state') in ('free', 'occupied') else 3), summary
+
+
 def preflight(args):
     raw = sys.stdin.read() if args.serve_json == '-' else Path(args.serve_json).read_text(encoding='utf-8')
     try:
-        data = json.loads(raw) if raw.strip() else {}
+        data = json.loads(raw) if raw.strip() else 'empty'  # 空輸入＝讀不到狀態，不是「沒有設定」
     except ValueError:
         data = 'invalid'
     host = args.host
@@ -324,6 +454,12 @@ def main(argv=None):
     p = sub.add_parser('smoke-mcp')
     p.add_argument('config')
     p.add_argument('--router', default='127.0.0.1:18200')
+    p.add_argument('--token-file', help='改用另一個 token 檔（例如換 token 後驗舊端點）')
+    p.add_argument('--expect-rejected', action='store_true', help='預期該端點被路由拒絕（404）')
+    for name in ('funnel-on', 'funnel-off', 'funnel-status'):
+        p = sub.add_parser(name)
+        p.add_argument('--tailscale', required=True, help='tailscale CLI 絕對路徑')
+        p.add_argument('--host', default='mac-mini.taila0e378.ts.net')
     p = sub.add_parser('preflight')
     p.add_argument('--serve-json', default='-')
     p.add_argument('--host', default='mac-mini.taila0e378.ts.net')
@@ -355,10 +491,19 @@ def main(argv=None):
         print('\n'.join(problems) if problems else 'config OK')
         return 1 if problems else 0
     elif args.command == 'smoke-mcp':
-        results = smoke_mcp(args.config, args.router)
+        results = smoke_mcp(args.config, args.router, token_file=args.token_file)
         print(json.dumps(results))
-        ok = len(results) == 2 and all(r.get('status') == 200 for r in results) and results[1].get('tools') == 13
+        if args.expect_rejected:
+            return 0 if results and all(r.get('status') == 404 for r in results) else 1
+        ok = len(results) == 2 and all(r.get('status') == 200 for r in results) and results[1].get('tools') == 14
         return 0 if ok else 1
+    elif args.command in ('funnel-on', 'funnel-off', 'funnel-status'):
+        if not args.tailscale.startswith('/'):
+            raise SystemExit('--tailscale must be an absolute path')
+        action = {'funnel-on': funnel_on, 'funnel-off': funnel_off, 'funnel-status': funnel_status}[args.command]
+        code, report = action(args.tailscale, args.host)
+        print(json.dumps(report, indent=1, sort_keys=True))
+        return code
     elif args.command == 'preflight':
         return preflight(args)
     return 0

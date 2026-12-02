@@ -17,6 +17,7 @@ import os
 import re
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -51,6 +52,8 @@ LOCAL_CONFIG_ALLOW = (
     r'branch\.[A-Za-z0-9_./-]+\.(remote|merge)',
 )
 SHA_RE = re.compile(r'^[0-9a-f]{4,64}$')
+ALLOWED_MODES = ('000000', '100644', '100755')  # 刪除、一般檔、可執行檔
+RELEASE_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:-]{0,95}$')
 
 
 class ToolError(Exception):
@@ -113,6 +116,7 @@ def load_config(path):
     for name in repos:
         if name not in REPO_IDS:
             raise ValueError('unknown repo id in config')
+    data['_config_path'] = str(path)
     return data
 
 
@@ -135,10 +139,20 @@ class Repo:
         self.public_origin = public_origin.rstrip('/')
         targets = spec.get('targets', {}) or {}
         self.targets = {}
+        self.qr_targets, self.qr_unavailable = {}, set()
         for op in ADAPTER_OPS:
-            ids = targets.get(op, []) or []
+            ids = targets.get(op) or ({} if op == 'qr' else [])
             if op != 'build' and not self.public and ids:
                 raise ValueError(f'{name}: {op} is not allowed for a private repo')
+            if op == 'qr':
+                # qr target 必須事先綁定一個公開路徑，生成前就能對照外層清單。
+                if not isinstance(ids, dict):
+                    raise ValueError('qr targets must map target id -> public path')
+                for target, path in ids.items():
+                    if not isinstance(path, str) or not path.startswith(self.public_prefixes or ('\x00',)):
+                        raise ValueError('qr target path must be under a public prefix')
+                self.qr_targets = dict(ids)
+                ids = list(ids)
             for target in ids:
                 if not isinstance(target, str) or not re.fullmatch(r'[a-z0-9][a-z0-9._-]{0,63}', target):
                     raise ValueError('invalid target id')
@@ -158,6 +172,7 @@ class Repo:
         for directory in (self.lock_path.parent, self.hooks_dir, self.git_home):
             directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.thread_lock = threading.Lock()
+        self.frozen = False
 
     # ---- git -----------------------------------------------------------
     def git_env(self):
@@ -207,12 +222,21 @@ class Repo:
         result = self.git('rev-parse', '--verify', '-q', 'HEAD', check=False)
         return result.stdout.decode().strip() if result.returncode == 0 else None
 
-    def rollback(self):
-        if self.head():
-            self.git('reset', '-q', '--hard', 'HEAD', check=False)
+    def rollback(self, start):
+        """回到交易起點（含撤掉這次已建立但未承認的 commit），並查驗結果；回不去就凍結寫入。"""
+        if start:
+            self.git('reset', '-q', '--hard', start, check=False)
         else:
+            self.git('update-ref', '-d', 'HEAD', check=False)
             self.git('rm', '-r', '-q', '--cached', '--ignore-unmatch', '.', check=False)
         self.git('clean', '-f', '-d', '-q', check=False)
+        try:
+            restored = self.head() == start and self.is_clean()
+        except ToolError:
+            restored = False
+        if not restored:
+            self.frozen = True
+            print(json.dumps({'event': 'repo_frozen', 'repo': self.name}), file=sys.stderr, flush=True)
 
     @contextmanager
     def locked(self):
@@ -227,33 +251,47 @@ class Repo:
 
     @contextmanager
     def transaction(self):
-        """序列化＋乾淨工作樹前提；例外時回到 HEAD，不留半套更新。"""
+        """序列化＋乾淨工作樹前提；例外時回到交易起點 commit，不留半套更新或未承認的 commit。"""
         with self.locked():
+            if self.frozen:
+                raise ToolError('repo_needs_attention')
             self.verify_git_config()
             if not self.is_clean():
                 raise ToolError('worktree_dirty')
+            start = self.head()
             try:
                 yield
             except BaseException:
-                self.rollback()
+                self.rollback(start)
                 raise
 
     def commit_staged(self, message):
         """暫存全部異動、檢查每個異動路徑，再 commit；沒有異動回 None。"""
         self.git('add', '-A', '--', '.')
-        names = self.git('diff', '--cached', '--name-only', '-z', '--no-renames').stdout
-        changed = [n.decode('utf-8', 'surrogateescape') for n in names.split(b'\x00') if n]
-        for name in changed:
+        raw = self.git('diff', '--cached', '--raw', '-z', '--no-renames', '--no-abbrev').stdout.split(b'\x00')
+        changed = []
+        for meta, name in zip(raw[0::2], raw[1::2]):
+            if not meta:
+                break
+            fields = meta.decode('ascii', 'replace').lstrip(':').split()
+            new_mode = fields[1] if len(fields) > 1 else ''
+            if new_mode not in ALLOWED_MODES:
+                raise ToolError('denied_file_type')  # symlink（120000）、gitlink（160000）等一律拒絕
+            path = name.decode('utf-8', 'surrogateescape')
             try:
-                check_relative(name)
+                check_relative(path)
             except ToolError:
                 raise ToolError('denied_path')
+            changed.append(path)
         if not changed:
             return None
         self.git('commit', '-q', '--no-verify', '-m', message)
+        self.after_commit_check()
+        return self.head(), changed
+
+    def after_commit_check(self):
         if not self.is_clean():
             raise ToolError('commit_incomplete')
-        return self.head(), changed
 
     # ---- 路徑 ----------------------------------------------------------
     def resolve(self, rel, allow_root=False, must_exist=True):
@@ -333,14 +371,62 @@ def _commit_message(tool, rel, note):
     return message
 
 
+def _inside(path, root):
+    return path == root or path.startswith(root.rstrip('/') + '/')
+
+
+def validate_deployment(config, repos):
+    """整個部署的信任邊界：內容根互不重疊；受信執行檔與控制檔不在任何可編內容根內。"""
+    roots = [str(r.root) for r in repos.values()]
+    for i, a in enumerate(roots):
+        for b in roots[i + 1:]:
+            if _inside(a, b) or _inside(b, a):
+                raise ValueError('content roots must be distinct and must not contain each other')
+    server = config.get('server', {})
+    trusted = []
+    for r in repos.values():
+        for value in (r.adapter, r.adapter_python):
+            if value:
+                trusted.append(os.path.realpath(os.path.expanduser(value)))
+    for key in ('token_file', 'state_dir', 'routes_file'):
+        if server.get(key):
+            trusted.append(os.path.realpath(os.path.expanduser(server[key])))
+    if config.get('_config_path'):
+        trusted.append(os.path.realpath(config['_config_path']))
+    for path in trusted:
+        for root in roots:
+            if _inside(path, root):
+                raise ValueError('trusted executables and control files must live outside every content root')
+
+
+def load_public_paths(routes_file):
+    """外層 18200 實際開放的 GET 精確路徑（public／app、上游非 null）；publish／qr 只回這些網址。"""
+    if not routes_file:
+        return frozenset()
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import public_router
+    with open(os.path.expanduser(routes_file), encoding='utf-8') as handle:
+        table = public_router.load_routes(json.load(handle))
+    return frozenset(path for (path, method), route in table['exact'].items()
+                     if method == 'GET' and route.access in ('public', 'app') and route.upstream is not None)
+
+
 class Store:
     def __init__(self, config):
         server = config.get('server', {})
         state_dir = Path(os.path.expanduser(server.get('state_dir', '~/.local/state/jcv-live-edit')))
         state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.state_dir = state_dir
         self.public_origin = server.get('public_origin', 'https://mac-mini.taila0e378.ts.net')
+        # enabled:false 的 repo（例如 P5 HOLD）完全不載入：工具回 unknown_repo，不建 adapter／同步。
         self.repos = {name: Repo(name, spec, state_dir, self.public_origin)
-                      for name, spec in config['repos'].items()}
+                      for name, spec in config['repos'].items() if spec.get('enabled', True) is not False}
+        validate_deployment(config, self.repos)
+        self.public_paths = load_public_paths(server.get('routes_file'))
+        for r in self.repos.values():
+            for target, path in r.qr_targets.items():
+                if path not in self.public_paths:
+                    r.qr_unavailable.add(target)
 
     def repo(self, name):
         if name not in self.repos:
@@ -475,15 +561,21 @@ class Store:
         lines = data.decode('utf-8', 'replace').splitlines()
         start = max(1, int(start_line or 1))
         end = len(lines) if end_line is None else min(len(lines), int(end_line))
-        out, used, last = [], 0, start - 1
+        out, used, last, note = [], 0, start - 1, ''
         for n in range(start, end + 1):
             row = f'{n}| {lines[n - 1]}'
             if used + len(row) > MAX_READ_CHARS:
+                if not out:
+                    # 單行就超過上限（常見於產生的 HTML）：回有界片段並保證前進。
+                    out.append(row[:MAX_READ_CHARS])
+                    last = n
+                    note = (f'; line {n} truncated at {MAX_READ_CHARS} of {len(lines[n - 1])} chars,'
+                            ' use search with a short query to locate text inside it')
                 break
             out.append(row)
             used += len(row) + 1
             last = n
-        footer = f'[{rel} lines {start}-{last} of {len(lines)}'
+        footer = f'[{rel} lines {start}-{last} of {len(lines)}{note}'
         footer += f'; continue with start_line={last + 1}]' if last < len(lines) else ']'
         return '\n'.join(out) + ('\n' if out else '') + footer
 
@@ -600,6 +692,7 @@ class Store:
         with r.transaction():
             if not full.is_file():
                 raise ToolError('not_a_file')
+            r.ensure_not_ignored(rel)  # 被忽略的未追蹤檔改了也不會進 commit：改前就拒絕
             data = full.read_bytes()
             if not _is_text(data):
                 raise ToolError('binary_file')
@@ -630,6 +723,7 @@ class Store:
             if dst.exists() or os.path.islink(dst):
                 raise ToolError('already_exists')
             r.subtree_guard(src_rel, src)
+            r.ensure_not_ignored(src_rel)
             created = self._make_parents(r, dst_rel)
             try:
                 r.ensure_not_ignored(dst_rel)
@@ -701,6 +795,8 @@ class Store:
             raise ToolError('repo_not_public')
         if not isinstance(target, str) or target not in r.targets.get(op, ()):
             raise ToolError('unknown_target')
+        if op == 'qr' and target in r.qr_unavailable:
+            raise ToolError('target_not_public')  # 外層 18200 沒開這個落點：不生成 QR
         if not r.adapter or not r.adapter_python:
             raise ToolError('adapter_not_installed')
         adapter = Path(r.adapter)
@@ -739,16 +835,30 @@ class Store:
                     clean_artifacts.append(check_relative(item))
                 except ToolError:
                     raise ToolError('adapter_bad_reply')
-            urls = []
+            urls, not_public = [], []
             for item in public_paths[:50]:
                 if (not r.public or not isinstance(item, str) or '..' in item or '?' in item
                         or '#' in item or '//' in item or not item.startswith(r.public_prefixes or ('\x00',))):
                     raise ToolError('adapter_bad_reply')
-                urls.append(r.public_origin + item)
+                if item in self.public_paths:
+                    urls.append(r.public_origin + item)
+                else:
+                    not_public.append(item)  # P4 有產物，但 18200 沒開：不給網址
+            if op == 'qr' and (public_paths != [r.qr_targets[target]] or not_public):
+                raise ToolError('adapter_bad_reply')
+            release_id = reply.get('release_id')
+            if release_id is not None and (not isinstance(release_id, str) or not RELEASE_RE.fullmatch(release_id)):
+                raise ToolError('adapter_bad_reply')
             result = r.commit_staged(f'live-edit: {op} {target}')
-        payload = self._done(result, {'op': op, 'target': target,
-                                      'artifacts': clean_artifacts, 'urls': urls})
-        return payload
+        extra = {'op': op, 'target': target, 'artifacts': clean_artifacts, 'urls': urls}
+        if not_public:
+            extra['not_public'] = not_public
+            extra['note'] = 'not_public paths were produced by the course repo but are not served by the public entry'
+        if op in ('publish', 'qr'):
+            extra['release_id'] = release_id
+            extra['public_rollback'] = ('withdraw via the course repo release rollback for this release_id; '
+                                        'content-git undo does not change the public site')
+        return self._done(result, extra)
 
     def artifact_image(self, repo, rel):
         """QR 圖若是小 PNG，回 base64 供客戶端直接顯示。"""

@@ -25,6 +25,9 @@ from store import ToolError  # noqa: E402
 
 
 SYNC_ALLOWED_DOTFILES = ('.gitignore', '.gitattributes')
+GITHUB_SSH = re.compile(r'git@github\.com:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)\.git')
+GITHUB_SSH_URL = re.compile(r'ssh://git@github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)\.git')
+GITHUB_HTTPS = re.compile(r'https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)\.git')
 
 
 class SyncAlert(Exception):
@@ -65,26 +68,41 @@ class Syncer:
             raise SyncAlert('remote_unreachable' if network else 'git_failed')
         return result
 
+    def url_slug(self, url):
+        """只認正式 GitHub URL 形狀，回 (協定, owner/repo)；file:// 只在測試設定允許時接受。"""
+        for scheme, pattern in (('ssh', GITHUB_SSH), ('ssh', GITHUB_SSH_URL), ('https', GITHUB_HTTPS)):
+            match = pattern.fullmatch(url)
+            if match:
+                return scheme, match.group(1)
+        if 'file' in self.protocols and url.startswith('file:///') and url.endswith('.git'):
+            parts = url[len('file://'):-len('.git')].split('/')
+            return 'file', '/'.join(parts[-2:])
+        raise SyncAlert('mapping_mismatch')
+
     def check_mapping(self):
+        """remote 名稱、設定 URL、git 實際會用的 fetch／push URL（含 insteadOf 改寫）與 github_repo 綁成同一個 repo。"""
         name, url = self.spec.get('remote_name'), self.spec.get('remote_url')
-        if not (isinstance(name, str) and re.fullmatch(r'[A-Za-z0-9_.-]{1,64}', name) and isinstance(url, str) and url):
+        slug = self.spec.get('github_repo')
+        if not (isinstance(name, str) and re.fullmatch(r'[A-Za-z0-9_.-]{1,64}', name) and isinstance(url, str) and url
+                and isinstance(slug, str) and re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', slug)):
             raise SyncAlert('mapping_unclear')
-        if 'OWNER/' in url or 'OWNER/' in str(self.spec.get('github_repo', '')):
+        if 'OWNER/' in url or slug.startswith('OWNER/'):
             raise SyncAlert('mapping_unclear')
+        scheme, url_repo = self.url_slug(url)
+        if scheme not in self.protocols or url_repo.lower() != slug.lower():
+            raise SyncAlert('mapping_mismatch')
         actual = self.git('config', '--get-all', f'remote.{name}.url', check=False).stdout.decode().split()
         if actual != [url]:
             raise SyncAlert('mapping_mismatch')
         if self.git('config', '--get-all', f'remote.{name}.pushurl', check=False).stdout.strip():
             raise SyncAlert('mapping_mismatch')
-        scheme = 'ssh' if re.match(r'^[\w.-]+@[\w.-]+:', url) else url.split('://', 1)[0] if '://' in url else ''
-        if scheme not in self.protocols:
-            raise SyncAlert('mapping_mismatch')
-        return name
+        for extra in ((), ('--push',)):
+            effective = self.git('remote', 'get-url', '--all', *extra, name, check=False)
+            if effective.returncode != 0 or effective.stdout.decode().split() != [url]:
+                raise SyncAlert('effective_url_mismatch')  # 例如全域 url.*.insteadOf／pushInsteadOf 改寫了目的地
+        return name, slug
 
-    def check_visibility(self):
-        slug = self.spec.get('github_repo')
-        if not isinstance(slug, str) or not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', slug):
-            raise SyncAlert('mapping_unclear')
+    def check_visibility(self, slug):
         if not self.visibility_command:
             raise SyncAlert('visibility_unknown')
         argv = [part.replace('{repo}', slug) for part in self.visibility_command]
@@ -97,6 +115,22 @@ class Syncer:
             raise SyncAlert('visibility_unknown')
         if value != 'PRIVATE':
             raise SyncAlert('remote_not_private')
+
+    def check_trees(self, revisions):
+        seen = set()
+        for revision in revisions:
+            tree = self.git('rev-parse', '--verify', '-q', revision + '^{tree}').stdout.decode().strip()
+            if tree in seen:
+                continue
+            seen.add(tree)
+            listing = self.git('ls-tree', '-r', '-z', '--full-tree', tree).stdout
+            names = []
+            for entry in filter(None, listing.split(b'\x00')):
+                meta, _, path = entry.partition(b'\t')
+                if meta.split(b' ', 1)[0] not in (b'100644', b'100755'):
+                    raise SyncAlert('forbidden_path_in_history')  # symlink／gitlink 不推
+                names.append(path.decode('utf-8', 'surrogateescape'))
+            self.check_paths(names)
 
     def check_paths(self, names):
         excludes = self.spec.get('exclude_globs') or []
@@ -123,10 +157,9 @@ class Syncer:
             if not head:
                 raise SyncAlert('no_commits')
             warnings = [] if r.is_clean() else ['worktree_dirty']
-            name = self.check_mapping()
-            self.check_visibility()
-            tree = self.git('ls-tree', '-r', '-z', '--name-only', 'HEAD').stdout
-            self.check_paths([n.decode('utf-8', 'surrogateescape') for n in tree.split(b'\x00') if n])
+            name, slug = self.check_mapping()
+            self.check_visibility(slug)
+            self.check_trees(['HEAD'])
             listing = self.git('ls-remote', '--heads', name, 'refs/heads/live', network=True).stdout.decode().split()
             remote_sha = listing[0] if listing else None
             if remote_sha:
@@ -136,13 +169,14 @@ class Syncer:
                          '+refs/heads/live:refs/live-edit/remote-live', network=True)
                 if self.git('merge-base', '--is-ancestor', remote_sha, head, check=False).returncode != 0:
                     raise SyncAlert('diverged')
-                span = f'{remote_sha}..{head}'
+                span = [head, '^' + remote_sha]
             else:
                 if not self.spec.get('allow_create_live'):
                     raise SyncAlert('live_missing')
-                span = head
-            changed = self.git('log', '--format=', '--name-only', '-z', '--no-renames', span).stdout
-            self.check_paths([n.decode('utf-8', 'surrogateescape') for n in changed.replace(b'\n', b'\x00').split(b'\x00') if n])
+                span = [head]
+            # 逐一檢查這次新增可達的每個 commit 樹（含 merge 中間樹），依樹去重。
+            commits = self.git('rev-list', *span).stdout.decode().split()
+            self.check_trees(commits)
             pushed = self.git('push', '--porcelain', '--no-verify', name, f'{head}:refs/heads/live',
                               check=False, network=True)
             if pushed.returncode != 0:
@@ -163,8 +197,8 @@ def run_all(config, only=None):
             report[name] = {'result': 'alert', 'code': 'unknown_repo'}
             failed = True
             continue
-        if not spec.get('enabled'):
-            report[name] = {'result': 'disabled'}
+        if not spec.get('enabled') or (config.get('repos', {}).get(name) or {}).get('enabled', True) is False:
+            report[name] = {'result': 'disabled'}  # 含整個 repo 停用（例如 P5 HOLD）
             continue
         try:
             repo_spec = config['repos'][name]

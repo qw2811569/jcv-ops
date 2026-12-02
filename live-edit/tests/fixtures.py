@@ -72,8 +72,18 @@ ADAPTER = textwrap.dedent('''
         sys.exit(0)
     os.makedirs(os.path.join(root, "dist"), exist_ok=True)
     open(os.path.join(root, "dist", target + ".html"), "w").write("<p>built</p>")
-    paths = ["/invest-class/materials/course-hub.html"] if request["op"] == "publish" else []
-    print(json.dumps({"ok": True, "artifacts": ["dist/" + target + ".html"], "public_paths": paths}))
+    if target == "slow":
+        import time
+        time.sleep(float(os.environ.get("FIXTURE_SLOW_SECONDS", "1.5")))
+    paths = []
+    reply = {"ok": True, "artifacts": ["dist/" + target + ".html"]}
+    if request["op"] == "publish":
+        # 第二個路徑代表 P4 有產物但外層 18200 沒開（例如 9/29 延伸頁）
+        paths = ["/invest-class/materials/course-hub.html", "/invest-class/materials/extension-0929.html"]
+        reply["release_id"] = "rel-20261204-01"
+        open(os.path.join(root, "dist", target + ".html"), "a").write(str(len(open(os.path.join(os.path.dirname(__file__), "calls.log")).read())))
+    reply["public_paths"] = paths
+    print(json.dumps(reply))
 ''')
 
 
@@ -101,21 +111,27 @@ class Workspace:
         (media_adapter / 'adapter.py').write_text(ADAPTER)
         self.adapter_log = adapter_dir / 'calls.log'
         self.config = {
-            'server': {'listen': '127.0.0.1', 'port': 0, 'token_file': str(self.root / 'token'),
-                       'state_dir': str(self.root / 'state'),
+            'server': {'listen': '127.0.0.1', 'port': 18209, 'token_file': str(self.root / 'token'),
+                       'state_dir': str(self.root / 'state'), 'routes_file': str(self.root / 'routes.json'),
                        'public_origin': 'https://mac-mini.taila0e378.ts.net'},
             'repos': {
                 'courses': {'root': str(self.courses), 'public': True,
                             'public_prefixes': ['/invest-class/', '/industry-map/'],
                             'adapter_python': sys.executable, 'adapter': str(adapter_dir / 'adapter.py'),
                             'adapter_timeout': 30, 'adapter_path_env': '/usr/bin:/bin',
-                            'targets': {'build': ['slides', 'boom', 'half', 'escape'],
-                                        'publish': ['site', 'badurl'], 'qr': ['v2']}},
+                            'targets': {'build': ['slides', 'boom', 'half', 'escape', 'slow'],
+                                        'publish': ['site', 'badurl', 'slow'],
+                                        'qr': {'v2': '/invest-class/game-929/real-v2/player.html',
+                                               'ext': '/invest-class/materials/extension-0929.html'}}},
                 'self-media': {'root': str(self.media), 'public': False,
                                'adapter_python': sys.executable, 'adapter': str(media_adapter / 'adapter.py'),
                                'adapter_timeout': 30, 'targets': {'build': ['wafer-report', 'leak', 'env']}},
             },
         }
+
+        routes = json.loads((LIVE_EDIT / 'templates' / 'routes.json.example').read_text(encoding='utf-8'))
+        routes['mcp_token_file'] = str(self.root / 'token')
+        (self.root / 'routes.json').write_text(json.dumps(routes))
 
     def write_config(self, extra=None):
         data = dict(self.config)

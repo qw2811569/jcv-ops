@@ -216,7 +216,7 @@ class Router(unittest.TestCase):
         self.assertEqual(self.internal['pen'].seen, [('GET', '/api/pen-game/state')])
 
     def test_host_presenter_and_player_auth_stays_with_origin(self):
-        for method, path in (('GET', '/invest-class/game-929/host.html'), ('GET', '/invest-class/game-929/api/host'),
+        for method, path in (('GET', '/invest-class/game-929/api/host'),
                              ('POST', '/invest-class/game-929/real-v2/api/host/action'),
                              ('GET', '/invest-class/presenter-sync/deck.html'),
                              ('PUT', '/invest-class/presenter-sync/api/state'),
@@ -226,6 +226,26 @@ class Router(unittest.TestCase):
                 body = b'{}' if method in ('POST', 'PUT') else None
                 self.assertEqual(self.req(method, path, body)[0], 403)  # 匿名：origin 拒絕
                 self.assertEqual(self.req(method, path, body, {'Cookie': 'course-auth=ok'})[0], 200)
+
+    def test_r1_m1_host_pages_are_not_public_on_18200(self):
+        hits = len(self.origin.seen)
+        for path in ('/invest-class/game-929/host.html', '/invest-class/game-929/real-v2/host.html'):
+            for headers in (None, {'Cookie': 'course-auth=ok'}):
+                with self.subTest(path=path, headers=headers):
+                    self.assertEqual(self.req('GET', path, headers=headers)[0], 404)
+        self.assertEqual(len(self.origin.seen), hits)
+
+    def test_r1_m10_token_rotation_needs_router_reload_and_old_endpoint_stops(self):
+        old = self.token
+        new = secrets.token_urlsafe(32)
+        Path(self.data['mcp_token_file']).write_text(new + '\n')
+        reloaded = self.make_router(self.data)  # 卡片：換檔後重載 router 與 MCP
+        hits = len(self.mcp.seen)
+        self.assertEqual(self.req('POST', f'/mcp/{old}', b'{}', router=reloaded)[0], 404)
+        self.assertEqual(len(self.mcp.seen), hits)  # 舊端點不再轉交
+        self.assertEqual(self.req('POST', f'/mcp/{new}', b'{}', router=reloaded)[0], 200)
+        # 未重載的舊 router 仍拿舊值：證明卡片必須重載
+        self.assertEqual(self.req('POST', f'/mcp/{new}', b'{}')[0], 404)
 
     def test_preserves_host_origin_authorization_and_strips_identity_spoofing(self):
         status, body, _ = self.req('POST', '/invest-class/game-929/api/order', b'{"q":1}', {
@@ -380,6 +400,24 @@ class RouteConfigValidation(unittest.TestCase):
         data = self.base()
         data['listen']['host'] = '0.0.0.0'
         self.assertRejected(data)
+
+    def test_r1_m2_internal_pages_listener_and_mcp_upstream_are_locked(self):
+        for path in ('/invest-class/api/pen-game/control', '/invest-class/api/pen-game/action',
+                     '/invest-class/materials/pen-game-control.html', '/invest-class/game-929/host.html',
+                     '/invest-class/game-929/real-v2/host.html', '/invest-class/api/pen-game/control/x'):
+            for access in ('public', 'app', 'login'):
+                with self.subTest(path=path, access=access):
+                    self.assertRejected(self.route(paths=[path], access=access, methods=['GET', 'POST']))
+        for value in ('127.0.0.1:8793', '127.0.0.1:18210', '127.0.0.1:9999', 'localhost:18209'):
+            data = self.base()
+            data['upstreams']['mcp'] = value
+            with self.subTest(mcp=value):
+                self.assertRejected(data)
+        for host in ('::1', 'localhost', '0.0.0.0'):
+            data = self.base()
+            data['listen']['host'] = host
+            with self.subTest(host=host):
+                self.assertRejected(data)
 
     def test_forbidden_ports_cannot_be_upstream_entry_or_mcp(self):
         for port in (18080, 18081, 3000, 8088, 8443, 18200, 18201):

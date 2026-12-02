@@ -10,7 +10,9 @@ import hmac
 import json
 import os
 import re
+import secrets
 import sys
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -27,7 +29,10 @@ ENTRY_PORT = 18200
 COURSE_ORIGIN_PORT = 18201
 FORBIDDEN_PORTS = frozenset({18080, 18081, 3000, 8088, 8443})
 TOKEN_RE = re.compile(r'^[A-Za-z0-9_-]{32,256}$')
-LOOPBACK_ORIGIN_RE = re.compile(r'^https?://(localhost|127\.\d+\.\d+\.\d+|\[::1\])(:\d+)?$', re.I)
+# 有 Origin（瀏覽器發起）時只收核准來源；伺服器對伺服器的正常協定呼叫沒有 Origin，照常可用。
+DEFAULT_ALLOWED_ORIGINS = ('https://claude.ai', 'https://chatgpt.com', 'https://chat.openai.com')
+JOB_WAIT_SECONDS = 20   # 小於外層 60 秒上游逾時；超過就回工作 ID
+JOB_REUSE_SECONDS = 3600
 
 REPO = {'type': 'string', 'enum': list(store_module.REPO_IDS),
         'description': 'courses = 課程（可公開部分）; self-media = 自媒體（全私有）'}
@@ -87,12 +92,106 @@ TOOLS = [
          {'repo': REPO, 'target': {'type': 'string'}}, ['repo', 'target']),
     tool('publish', '讓已改好的課程公開頁／遊戲／地圖在公開網址生效（只限 courses）。',
          {'repo': {'type': 'string', 'enum': ['courses']}, 'target': {'type': 'string'}}, ['repo', 'target']),
-    tool('qr', '產生指向公開網址的 QR 圖（只限 courses）。',
+    tool('qr', '產生指向公開網址的 QR 圖（只限 courses；只限外層已開放的落點）。',
          {'repo': {'type': 'string', 'enum': ['courses']}, 'target': {'type': 'string'}}, ['repo', 'target']),
+    tool('job', '查 build／publish／qr 的工作狀態與結果（超過 20 秒的工作會先回 job_id）。',
+         {'job_id': {'type': 'string'}}, ['job_id'], read_only=True),
 ]
 TOOL_NAMES = {t['name'] for t in TOOLS}
 ALLOWED_ARGS = {t['name']: set(t['inputSchema']['properties']) for t in TOOLS}
 REQUIRED_ARGS = {t['name']: set(t['inputSchema']['required']) for t in TOOLS}
+SCHEMAS = {t['name']: t['inputSchema']['properties'] for t in TOOLS}
+
+
+def validate_args(name, args):
+    """依 inputSchema 嚴格驗型別、enum、範圍；不通過就在碰 worktree 前拒絕。"""
+    if not isinstance(args, dict) or set(args) - ALLOWED_ARGS[name] or REQUIRED_ARGS[name] - set(args):
+        raise ToolError('invalid_arguments')
+    for key, value in args.items():
+        spec = SCHEMAS[name][key]
+        kind = spec['type']
+        if kind == 'string':
+            ok = isinstance(value, str)
+        elif kind == 'integer':
+            ok = isinstance(value, int) and not isinstance(value, bool)
+        elif kind == 'boolean':
+            ok = isinstance(value, bool)
+        else:
+            ok = False
+        if not ok:
+            raise ToolError('invalid_arguments', key)
+        if 'enum' in spec and value not in spec['enum']:
+            raise ToolError('invalid_arguments', key)
+        if kind == 'integer' and (value < spec.get('minimum', value) or value > spec.get('maximum', value)):
+            raise ToolError('invalid_arguments', key)
+
+
+class Jobs:
+    """build／publish／qr 背景工作：同 repo+op+target 進行中只跑一份；同內容版本成功過就直接回前次結果。"""
+
+    def __init__(self, store, wait=JOB_WAIT_SECONDS):
+        self.store, self.wait = store, wait
+        self.lock = threading.Lock()
+        self.jobs = {}
+
+    def run(self, repo, op, target):
+        r = self.store.repo(repo)
+        head = r.head()
+        key = (repo, op, target)
+        with self.lock:
+            for job in self.jobs.values():
+                if job['key'] == key and job['state'] == 'running':
+                    return self.wait_for(job)
+                if (job['key'] == key and job['state'] == 'ok' and job['head_after'] == head
+                        and time.time() - job['finished'] < JOB_REUSE_SECONDS):
+                    return dict(job['result'], reused_job=job['id'])  # 客戶端重試不重複發布
+            job = {'id': secrets.token_hex(8), 'key': key, 'state': 'running', 'result': None,
+                   'head_after': None, 'finished': None, 'done': threading.Event()}
+            self.jobs[job['id']] = job
+        threading.Thread(target=self.execute, args=(job,), daemon=True).start()
+        return self.wait_for(job)
+
+    def execute(self, job):
+        repo, op, target = job['key']
+        started = time.monotonic()
+        try:
+            job['result'] = self.store.run_adapter(repo, op, target)
+            job['state'] = 'ok'
+            code = 'ok'
+        except ToolError as error:
+            job['result'] = {'ok': False, 'error': error.code, 'detail': error.detail}
+            job['state'] = 'failed'
+            code = error.code
+        except Exception as error:  # noqa: BLE001 - 不外洩細節
+            job['result'] = {'ok': False, 'error': 'internal_error'}
+            job['state'] = 'failed'
+            code = 'internal_error:' + type(error).__name__
+        try:
+            job['head_after'] = self.store.repo(repo).head()
+        except ToolError:
+            job['head_after'] = None
+        job['finished'] = time.time()
+        log('job', tool=op, repo=repo, result=code, ms=int((time.monotonic() - started) * 1000))
+        job['done'].set()
+
+    def wait_for(self, job):
+        if job['done'].wait(self.wait):
+            return self.public(job)
+        return {'ok': True, 'job_id': job['id'], 'state': 'running',
+                'hint': 'still running; call job(job_id) later instead of re-running'}
+
+    def public(self, job):
+        if job['state'] == 'failed':
+            raise ToolError(job['result']['error'], job['result'].get('detail'))
+        return dict(job['result'], job_id=job['id'])
+
+    def status(self, job_id):
+        job = self.jobs.get(job_id)
+        if job is None:
+            raise ToolError('unknown_job')
+        if job['state'] == 'running':
+            return {'ok': True, 'job_id': job_id, 'state': 'running'}
+        return self.public(job)
 
 
 class RpcError(Exception):
@@ -107,14 +206,14 @@ def log(event, **fields):
 
 
 class Connector:
-    def __init__(self, store):
+    def __init__(self, store, job_wait=JOB_WAIT_SECONDS):
         self.store = store
+        self.jobs = Jobs(store, job_wait)
 
     def call_tool(self, name, args):
         if name not in TOOL_NAMES:
             raise RpcError(-32602, 'unknown tool')
-        if not isinstance(args, dict) or set(args) - ALLOWED_ARGS[name] or REQUIRED_ARGS[name] - set(args):
-            raise ToolError('invalid_arguments')
+        validate_args(name, args)
         s = self.store
         repo = args.get('repo')
         if name == 'guide':
@@ -140,7 +239,9 @@ class Connector:
             return s.history(repo, args.get('path'), args.get('limit', 20), args.get('offset', 0))
         if name == 'undo':
             return s.undo(repo, args['commit'], args.get('mode', 'revert'))
-        return s.run_adapter(repo, name, args['target'])
+        if name == 'job':
+            return self.jobs.status(args['job_id'])
+        return self.jobs.run(repo, name, args['target'])
 
     def tool_result(self, name, args):
         started = time.monotonic()
@@ -296,9 +397,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.path_ok():
             return self.send_bytes(404)
-        origin = self.headers.get('Origin')
-        if origin and LOOPBACK_ORIGIN_RE.match(origin):
-            return self.send_bytes(403)  # DNS rebinding 防護：瀏覽器從本機來源打過來的一律拒絕。
+        origins = self.headers.get_all('Origin') or []
+        if origins and (len(origins) != 1 or origins[0] not in self.server.allowed_origins):
+            return self.send_bytes(403)  # 有 Origin 只收核准來源（含拒絕 null／本機來源）
         version = self.headers.get('MCP-Protocol-Version')
         if version and version not in SUPPORTED_VERSIONS:
             return self.send_json(400, {'jsonrpc': '2.0', 'id': None,
@@ -326,18 +427,23 @@ class Handler(BaseHTTPRequestHandler):
         return self.send_json(200, reply)
 
 
-def make_server(config, token, port=None):
+def make_server(config, token, port=None, job_wait=JOB_WAIT_SECONDS):
+    """正式只聽 127.0.0.1:18209（與路由 mcp 上游配對）；port 參數只供離線測試接臨時埠，CLI 不提供。"""
     server_cfg = config.get('server', {})
-    host = server_cfg.get('listen', '127.0.0.1')
-    if host not in ('127.0.0.1', '::1', 'localhost'):
-        raise ValueError('MCP server must listen on loopback only')
-    configured = int(server_cfg.get('port', DEFAULT_PORT))
-    if configured in FORBIDDEN_PORTS or configured in (ENTRY_PORT, COURSE_ORIGIN_PORT):
-        raise ValueError('MCP port must not be a PD / Q002 port, the entry 18200 or the course origin 18201')
-    httpd = ThreadingHTTPServer((host, configured if port is None else port), Handler)
+    if server_cfg.get('listen', '127.0.0.1') != '127.0.0.1':
+        raise ValueError('MCP server must listen on 127.0.0.1')
+    configured = server_cfg.get('port', DEFAULT_PORT)
+    if configured != DEFAULT_PORT:
+        raise ValueError('MCP server port is fixed at 18209 (paired with the router mcp upstream)')
+    origins = server_cfg.get('allowed_origins', list(DEFAULT_ALLOWED_ORIGINS))
+    if not isinstance(origins, list) or not all(isinstance(o, str) and re.fullmatch(r'https://[a-z0-9.-]+', o)
+                                                  for o in origins):
+        raise ValueError('allowed_origins must be a list of https://host origins')
+    httpd = ThreadingHTTPServer(('127.0.0.1', configured if port is None else port), Handler)
     httpd.daemon_threads = True
     httpd.token = token
-    httpd.connector = Connector(store_module.Store(config))
+    httpd.allowed_origins = frozenset(origins)
+    httpd.connector = Connector(store_module.Store(config), job_wait)
     return httpd
 
 

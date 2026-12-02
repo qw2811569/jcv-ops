@@ -1,5 +1,5 @@
 {
-  "_comment": "OPS-54 公開路由 v1。Funnel 443 唯一目的地是本路由 127.0.0.1:18200；核准的課程路徑／方法一律原 path 轉給 P4 唯一課程 origin 127.0.0.1:18201（P4 #154 8b2d850d），879x、舊路徑映射與課程授權都由 P4 在 18201 內處理，本路由不直連、不改寫、不 fallback。只放行明列項；其他（含根 /api/*、pen control/action）一律 404。PD（18080、18081、3000）、Q002（8088、8443）禁作上游，載入即拒。MCP 只轉確切的 /mcp/<token> 到獨立連接器（不經 18201），token 由 mcp_token_file 載入，值不在此檔。",
+  "_comment": "OPS-54 公開路由 v1。Funnel 443 唯一目的地是本路由 127.0.0.1:18200；核准的課程路徑／方法一律原 path 轉給 P4 唯一課程 origin 127.0.0.1:18201（P4 #154 8b2d850d），879x、舊路徑映射與課程授權都由 P4 在 18201 內處理，本路由不直連、不改寫、不 fallback。只放行明列項；其他（含根 /api/*、pen control/action、兩個 host.html）一律 404；主持 API 仍由 P4 驗 Bearer。PD（18080、18081、3000）、Q002（8088、8443）禁作上游，載入即拒。MCP 只轉確切的 /mcp/<token> 到獨立連接器（不經 18201），token 由 mcp_token_file 載入，值不在此檔。",
   "public_origin": "https://mac-mini.taila0e378.ts.net",
   "listen": {"host": "127.0.0.1", "port": 18200},
   "mcp_token_file": "~/.config/jcv-live-edit/mcp-token",
@@ -15,9 +15,6 @@
 
     {"id": "game929-pages", "upstream": "courses", "base": "/invest-class/game-929/", "methods": ["GET", "HEAD"], "access": "public",
      "paths": ["", "player.html", "projection.html", "game.css", "game.js", "join-qr.svg"]},
-    {"id": "game929-host-page", "upstream": "courses", "base": "/invest-class/game-929/", "methods": ["GET", "HEAD"], "access": "app",
-     "_comment": "限主持入口；由課程 origin 驗主持",
-     "paths": ["host.html"]},
     {"id": "game929-state", "upstream": "courses", "base": "/invest-class/game-929/", "methods": ["GET"], "access": "public", "paths": ["api/state"]},
     {"id": "game929-join", "upstream": "courses", "base": "/invest-class/game-929/", "methods": ["POST"], "access": "public", "paths": ["api/join"]},
     {"id": "game929-me", "upstream": "courses", "base": "/invest-class/game-929/", "methods": ["GET"], "access": "app", "paths": ["api/me"]},
@@ -28,8 +25,6 @@
 
     {"id": "v2-pages", "upstream": "courses", "base": "/invest-class/game-929/real-v2/", "methods": ["GET", "HEAD"], "access": "public",
      "paths": ["", "player.html", "projection.html", "game.css", "game.js", "join-qr.svg"]},
-    {"id": "v2-host-page", "upstream": "courses", "base": "/invest-class/game-929/real-v2/", "methods": ["GET", "HEAD"], "access": "app",
-     "paths": ["host.html"]},
     {"id": "v2-state", "upstream": "courses", "base": "/invest-class/game-929/real-v2/", "methods": ["GET"], "access": "public", "paths": ["api/state"]},
     {"id": "v2-join", "upstream": "courses", "base": "/invest-class/game-929/real-v2/", "methods": ["POST"], "access": "public", "paths": ["api/join"]},
     {"id": "v2-me", "upstream": "courses", "base": "/invest-class/game-929/real-v2/", "methods": ["GET"], "access": "app", "paths": ["api/me"]},

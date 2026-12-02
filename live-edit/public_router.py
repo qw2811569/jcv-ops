@@ -35,7 +35,13 @@ ACCESS = ('public', 'app', 'login', 'closed')
 MCP_PREFIX = '/mcp/'
 ENTRY_PORT = 18200  # Funnel 443 的唯一目的地（HA 12/3 更正）
 COURSE_ORIGIN = '127.0.0.1:18201'  # P4 #154：18200 後唯一的課程 origin
-RESERVED_FOR_MCP_DENY = frozenset({ENTRY_PORT, 18201})
+MCP_UPSTREAM = '127.0.0.1:18209'   # 與 mcp_server 固定 listener 配對
+# 不論設定怎麼寫都不准進公開清單：P4 內部主持／控制頁與 API（沒有受控主持頁前，host.html 也不開）。
+DENIED_PUBLIC = (
+    re.compile(r'/host\.html$'),
+    re.compile(r'pen-game-control'),
+    re.compile(r'/pen-game/(control|action)(/|$)'),
+)
 # PD 靜態（18080）、PD 區網登入（18081）、PD API（3000）、Q002 bridge（8088）、Funnel 8443：永不公開、不轉送。
 FORBIDDEN_PORTS = frozenset({18080, 18081, 3000, 8088, 8443})
 PUBLIC_PREFIXES = ('/invest-class/', '/industry-map/')
@@ -152,8 +158,8 @@ def load_routes(data):
         raise ConfigError('public_origin must be https://host')
     listen = data.get('listen', {})
     listen_host, listen_port = listen.get('host', '127.0.0.1'), int(listen.get('port', ENTRY_PORT))
-    if listen_host not in LOOPBACK_HOSTS:
-        raise ConfigError('router must listen on loopback only')
+    if listen_host != '127.0.0.1':
+        raise ConfigError('router must listen on 127.0.0.1 (the Funnel 443 target)')
     if listen_port != ENTRY_PORT:
         raise ConfigError('router must listen on 127.0.0.1:18200 (the only Funnel 443 target)')
     declared = data.get('upstreams') or {}
@@ -163,9 +169,9 @@ def load_routes(data):
     for name, value in declared.items():
         if name == 'courses' and value not in (None, COURSE_ORIGIN):
             raise ConfigError('courses upstream must be exactly 127.0.0.1:18201 (or null = closed)')
+        if name == 'mcp' and value not in (None, MCP_UPSTREAM):
+            raise ConfigError('mcp upstream must be exactly 127.0.0.1:18209 (or null = closed)')
         parsed = parse_upstream(value)
-        if name == 'mcp' and parsed and parsed[1] in RESERVED_FOR_MCP_DENY:
-            raise ConfigError('MCP must not use 18200 (entry) or 18201 (course origin)')
         upstreams[name] = parsed
     exact, mcp_route, ids = {}, None, set()
     for entry in data.get('routes', []):
@@ -205,6 +211,8 @@ def load_routes(data):
             full = base + suffix if isinstance(suffix, str) and isinstance(base, str) else None
             if not _clean_path(full) or not full.startswith(PUBLIC_PREFIXES):
                 raise ConfigError(f'{rid}: public paths must be exact paths under /invest-class/ or /industry-map/')
+            if any(pattern.search(full) for pattern in DENIED_PUBLIC) and access != 'closed':
+                raise ConfigError(f'{rid}: host/control pages and APIs are never public on 18200')
             for method in methods:
                 key = (full, method)
                 if key in exact:
