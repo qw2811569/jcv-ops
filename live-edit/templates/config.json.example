@@ -1,0 +1,53 @@
+{
+  "_comment": "OPS-54 連接器設定。安裝到 ~/.config/jcv-live-edit/config.json（0600）。不含 token 值，只寫 token 檔路徑。server.python 是唯一受信 interpreter：填已解析的絕對路徑（deploy 卡用 realpath 取得），launchd、驗證與 adapter 執行都用它。adapter 由 HA 從各 repo 已審版本的 live-edit/adapter.py 安裝到內容樹外。courses target ID 待 P4 LIVE-GUIDE 定稿後填；self-media build target 依 P5 RS-73 #117 回報（只 build、產物私有）；P5 未過複核前 enabled:false。qr target 必須對應 routes.json 已開放的 GET 路徑，格式為 target ID 對應 /invest-class/ 底下的精確路徑。本版沒有自動推 GitHub 的同步功能。",
+  "server": {
+    "listen": "127.0.0.1",
+    "port": 18209,
+    "python": "/opt/homebrew/Cellar/python@3.14/3.14.5/Frameworks/Python.framework/Versions/3.14/bin/python3.14",
+    "token_file": "~/.config/jcv-live-edit/mcp-token",
+    "routes_file": "~/.config/jcv-live-edit/routes.json",
+    "allowed_origins": [
+      "https://claude.ai",
+      "https://chatgpt.com",
+      "https://chat.openai.com"
+    ],
+    "state_dir": "~/.local/state/jcv-live-edit",
+    "public_origin": "https://mac-mini.taila0e378.ts.net"
+  },
+  "repos": {
+    "courses": {
+      "root": "~/app/jcv-live/courses",
+      "public": true,
+      "public_prefixes": [
+        "/invest-class/",
+        "/industry-map/"
+      ],
+      "adapter": "~/.local/share/jcv-live-edit/adapters/courses/live-edit/adapter.py",
+      "adapter_timeout": 600,
+      "adapter_path_env": "/usr/bin:/bin",
+      "targets": {
+        "build": [],
+        "publish": [],
+        "qr": {}
+      }
+    },
+    "self-media": {
+      "enabled": false,
+      "root": "~/app/jcv-live/self-media",
+      "public": false,
+      "adapter": "~/.local/share/jcv-live-edit/adapters/self-media/live-edit/adapter.py",
+      "adapter_timeout": 900,
+      "adapter_path_env": "/usr/bin:/bin",
+      "targets": {
+        "build": [
+          "wafer-report",
+          "wafer-social",
+          "ase-3711-report",
+          "innolux-3481-report",
+          "sanjirui-6862-report",
+          "power-inductor-sector-report"
+        ]
+      }
+    }
+  }
+}
