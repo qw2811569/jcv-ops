@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""OPS-54 公開入口：Funnel 443 → 本路由 127.0.0.1:18200 → 逐路徑＋方法轉到課程 loopback 服務。
+"""OPS-54 公開入口：Funnel 443 → 本路由 127.0.0.1:18200 → 逐路徑＋方法「原 path」轉給 P4 唯一課程 origin 127.0.0.1:18201。
+
+課程 879x 等內部上游、舊路徑映射與課程授權全由 P4 在 18201 處理；本路由不直連、不改寫 path、不 fallback。
 
 預設拒絕：只有路由表明列的「精確路徑＋方法」才轉送，公開路徑只能在 /invest-class/ 或 /industry-map/ 底下；
 MCP 只轉「確切的」/mcp/<token>（路由載入同一個 token 檔比對），其他 /mcp/ 子路徑一律 404。
@@ -32,6 +34,8 @@ METHODS = ('GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS')
 ACCESS = ('public', 'app', 'login', 'closed')
 MCP_PREFIX = '/mcp/'
 ENTRY_PORT = 18200  # Funnel 443 的唯一目的地（HA 12/3 更正）
+COURSE_ORIGIN = '127.0.0.1:18201'  # P4 #154：18200 後唯一的課程 origin
+RESERVED_FOR_MCP_DENY = frozenset({ENTRY_PORT, 18201})
 # PD 靜態（18080）、PD 區網登入（18081）、PD API（3000）、Q002 bridge（8088）、Funnel 8443：永不公開、不轉送。
 FORBIDDEN_PORTS = frozenset({18080, 18081, 3000, 8088, 8443})
 PUBLIC_PREFIXES = ('/invest-class/', '/industry-map/')
@@ -99,9 +103,9 @@ def check_basic(header, users):
 
 
 class Route:
-    def __init__(self, rid, path, methods, access, upstream, upstream_path=None, is_mcp=False):
+    def __init__(self, rid, path, methods, access, upstream, upstream_name, is_mcp=False):
         self.id, self.path, self.methods, self.access = rid, path, tuple(methods), access
-        self.upstream, self.upstream_path, self.is_mcp = upstream, upstream_path or path, is_mcp
+        self.upstream, self.upstream_name, self.is_mcp = upstream, upstream_name, is_mcp
 
 
 def load_token(path):
@@ -152,11 +156,16 @@ def load_routes(data):
         raise ConfigError('router must listen on loopback only')
     if listen_port != ENTRY_PORT:
         raise ConfigError('router must listen on 127.0.0.1:18200 (the only Funnel 443 target)')
+    declared = data.get('upstreams') or {}
+    if not isinstance(declared, dict) or set(declared) - {'courses', 'mcp'}:
+        raise ConfigError('only two upstreams exist: courses (P4 origin 127.0.0.1:18201) and mcp')
     upstreams = {}
-    for name, value in (data.get('upstreams') or {}).items():
+    for name, value in declared.items():
+        if name == 'courses' and value not in (None, COURSE_ORIGIN):
+            raise ConfigError('courses upstream must be exactly 127.0.0.1:18201 (or null = closed)')
         parsed = parse_upstream(value)
-        if parsed and parsed[1] == listen_port:
-            raise ConfigError('upstream must not point back at the router')
+        if name == 'mcp' and parsed and parsed[1] in RESERVED_FOR_MCP_DENY:
+            raise ConfigError('MCP must not use 18200 (entry) or 18201 (course origin)')
         upstreams[name] = parsed
     exact, mcp_route, ids = {}, None, set()
     for entry in data.get('routes', []):
@@ -182,7 +191,7 @@ def load_routes(data):
             if upstream_name != 'mcp' or mcp_route is not None or 'paths' in entry or 'base' in entry \
                     or access != 'public' and upstream is not None:
                 raise ConfigError('exactly one mcp_endpoint route to the mcp upstream is allowed')
-            mcp_route = Route(rid, MCP_PREFIX + '<secret>', methods, access, upstream, is_mcp=True)
+            mcp_route = Route(rid, MCP_PREFIX + '<secret>', methods, access, upstream, 'mcp', is_mcp=True)
             continue
         if upstream_name == 'mcp':
             raise ConfigError('mcp upstream is only reachable through the mcp_endpoint route')
@@ -190,9 +199,8 @@ def load_routes(data):
         paths = entry.get('paths') or []
         if not paths:
             raise ConfigError(f'{rid}: paths required')
-        upstream_path = entry.get('upstream_path')
-        if upstream_path is not None and (len(paths) != 1 or not _clean_path(upstream_path)):
-            raise ConfigError(f'{rid}: upstream_path needs exactly one public path and a clean absolute path')
+        if 'upstream_path' in entry:
+            raise ConfigError(f'{rid}: path rewriting is not allowed; P4 maps paths inside 18201')
         for suffix in paths:
             full = base + suffix if isinstance(suffix, str) and isinstance(base, str) else None
             if not _clean_path(full) or not full.startswith(PUBLIC_PREFIXES):
@@ -201,7 +209,7 @@ def load_routes(data):
                 key = (full, method)
                 if key in exact:
                     raise ConfigError(f'{rid}: path+method already routed by {exact[key].id}')
-                exact[key] = Route(rid, full, methods, access, upstream, upstream_path)
+                exact[key] = Route(rid, full, methods, access, upstream, upstream_name)
     accept_hosts = data.get('accept_hosts') or [parts.hostname.lower()]
     if not all(isinstance(h, str) and re.fullmatch(r'[a-z0-9.-]+', h) for h in accept_hosts):
         raise ConfigError('accept_hosts must be plain host names')
@@ -219,8 +227,6 @@ def summarize(table):
     rows = {}
     for (path, method), route in table['exact'].items():
         target = '-' if route.upstream is None else '%s:%d' % route.upstream
-        if route.upstream is not None and route.upstream_path != route.path:
-            target += route.upstream_path
         rows.setdefault((route.id, path, route.access, target), []).append(method)
     lines = [f'{rid}\t{path}\t{",".join(sorted(methods))}\t{access}\t{up}'
              for (rid, path, access, up), methods in sorted(rows.items(), key=lambda kv: kv[0][1])]
@@ -316,8 +322,7 @@ class Handler(BaseHTTPRequestHandler):
             body = self.read_request_body()
         except ValueError as error:
             return self.plain(error.args[0], route.id)
-        target = (path if route.is_mcp else route.upstream_path) + ('?' + query if query else '')
-        self.forward(route, target, body)
+        self.forward(route, raw, body)  # 原 path＋query，不改寫
 
     def read_request_body(self):
         transfer = [v.strip().lower() for v in self.headers.get_all('Transfer-Encoding') or []]
@@ -439,9 +444,15 @@ class Handler(BaseHTTPRequestHandler):
     do_GET = do_HEAD = do_POST = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = dispatch
 
 
-def make_server(data, port=None):
-    """port 只供離線測試用臨時埠；正式設定一律 18200。"""
+def make_server(data, port=None, _test_upstreams=None):
+    """port／_test_upstreams 只供離線測試接臨時埠（CLI 不提供）；正式設定一律 18200 → 18201。"""
     table = load_routes(data)
+    if _test_upstreams:
+        if set(_test_upstreams) - {'courses', 'mcp'} or any(h != '127.0.0.1' for h, _ in _test_upstreams.values()):
+            raise ConfigError('test upstreams must be loopback courses/mcp only')
+        for route in list(table['exact'].values()) + ([table['mcp']] if table['mcp'] else []):
+            if route.upstream is not None and route.upstream_name in _test_upstreams:
+                route.upstream = _test_upstreams[route.upstream_name]
     mcp_token = None
     if table['mcp'] is not None and table['mcp'].upstream is not None:
         if not table['mcp_token_file']:

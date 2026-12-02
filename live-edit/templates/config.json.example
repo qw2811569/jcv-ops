@@ -1,8 +1,8 @@
 {
-  "_comment": "OPS-54 連接器＋日同步設定。安裝到 ~/.config/jcv-live-edit/config.json（0600）。不含 token 值，只寫 token 檔路徑。adapter 由 HA 從各 repo 已審版本的 live-edit/adapter.py 安裝到內容樹外。target ID 待 courses／self-media 助理的 LIVE-GUIDE 定稿後填。",
+  "_comment": "OPS-54 連接器＋日同步設定。安裝到 ~/.config/jcv-live-edit/config.json（0600）。不含 token 值，只寫 token 檔路徑。adapter 由 HA 從各 repo 已審版本的 live-edit/adapter.py 安裝到內容樹外。courses target ID 待 P4 LIVE-GUIDE 定稿後填；self-media build target 依 P5 RS-73 #117 回報（只 build、產物私有）。adapter 自行解析固定 Node，Ops 不擴大 PATH。",
   "server": {
     "listen": "127.0.0.1",
-    "port": 18201,
+    "port": 18209,
     "token_file": "~/.config/jcv-live-edit/mcp-token",
     "state_dir": "~/.local/state/jcv-live-edit",
     "public_origin": "https://mac-mini.taila0e378.ts.net"
@@ -15,7 +15,7 @@
       "adapter_python": "/opt/homebrew/bin/python3",
       "adapter": "~/.local/share/jcv-live-edit/adapters/courses/live-edit/adapter.py",
       "adapter_timeout": 600,
-      "adapter_path_env": "/opt/homebrew/bin:/usr/bin:/bin",
+      "adapter_path_env": "/usr/bin:/bin",
       "targets": {"build": [], "publish": [], "qr": []}
     },
     "self-media": {
@@ -24,8 +24,8 @@
       "adapter_python": "/opt/homebrew/bin/python3",
       "adapter": "~/.local/share/jcv-live-edit/adapters/self-media/live-edit/adapter.py",
       "adapter_timeout": 900,
-      "adapter_path_env": "/opt/homebrew/bin:/usr/bin:/bin",
-      "targets": {"build": []}
+      "adapter_path_env": "/usr/bin:/bin",
+      "targets": {"build": ["wafer-report", "wafer-social", "ase-3711-report", "innolux-3481-report", "sanjirui-6862-report", "power-inductor-sector-report"]}
     }
   },
   "sync": {

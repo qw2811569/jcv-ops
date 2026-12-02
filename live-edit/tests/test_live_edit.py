@@ -197,6 +197,19 @@ class Adapter(StoreBase):
         self.assertFalse((self.ws.courses / 'half-written.txt').exists())  # 失敗回到 HEAD
         self.assertClean(self.ws.courses)
 
+    def test_self_media_build_artifacts_stay_private(self):
+        result = self.store.run_adapter('self-media', 'build', 'wafer-report')
+        self.assertEqual((result['artifacts'], result['urls']), (['dist/wafer-report.html'], []))
+        self.assertCode('adapter_bad_reply', self.store.run_adapter, 'self-media', 'build', 'leak')
+        self.assertFalse((self.ws.media / 'dist' / 'leak.html').exists())  # 壞回覆整筆回滾
+        request = json.loads((self.ws.root / 'adapters' / 'self-media' / 'live-edit' / 'calls.log').read_text().splitlines()[0])
+        self.assertEqual(request['op'], 'build')
+
+    def test_adapter_gets_fixed_minimal_path(self):
+        self.store.run_adapter('self-media', 'build', 'env')
+        seen = (self.ws.media / 'dist' / 'env.html').read_text()
+        self.assertEqual(seen, '/usr/bin:/bin')  # Ops 不擴大 PATH；adapter 自行解析固定 Node
+
     def test_self_media_cannot_be_configured_public(self):
         bad = json.loads(json.dumps(self.ws.config))
         bad['repos']['self-media']['public'] = True
@@ -319,7 +332,7 @@ class McpPort(unittest.TestCase):
     def test_mcp_refuses_pd_q002_and_entry_ports(self):
         ws = Workspace()
         self.addCleanup(ws.cleanup)
-        for port in (18080, 18081, 3000, 8088, 8443, 18200):
+        for port in (18080, 18081, 3000, 8088, 8443, 18200, 18201):
             config = json.loads(json.dumps(ws.config))
             config['server']['port'] = port
             with self.subTest(port=port), self.assertRaises(ValueError):

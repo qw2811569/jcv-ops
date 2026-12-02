@@ -51,6 +51,15 @@ ADAPTER = textwrap.dedent('''
         print(json.dumps({"ok": False, "error": "Traceback /secret/path"})); sys.exit(1)
     if target == "escape":
         print(json.dumps({"ok": True, "artifacts": ["../outside"], "public_paths": []})); sys.exit(0)
+    if target == "leak":
+        os.makedirs(os.path.join(root, "dist"), exist_ok=True)
+        open(os.path.join(root, "dist", "leak.html"), "w").write("x")
+        print(json.dumps({"ok": True, "artifacts": ["dist/leak.html"],
+                          "public_paths": ["/invest-class/leak.html"]})); sys.exit(0)
+    if target == "env":
+        os.makedirs(os.path.join(root, "dist"), exist_ok=True)
+        open(os.path.join(root, "dist", "env.html"), "w").write(os.environ.get("PATH", ""))
+        print(json.dumps({"ok": True, "artifacts": ["dist/env.html"], "public_paths": []})); sys.exit(0)
     if target == "badurl":
         print(json.dumps({"ok": True, "artifacts": [], "public_paths": ["https://evil.example/"]})); sys.exit(0)
     if request["op"] == "qr":
@@ -104,7 +113,7 @@ class Workspace:
                                         'publish': ['site', 'badurl'], 'qr': ['v2']}},
                 'self-media': {'root': str(self.media), 'public': False,
                                'adapter_python': sys.executable, 'adapter': str(media_adapter / 'adapter.py'),
-                               'adapter_timeout': 30, 'targets': {'build': ['wafer-report']}},
+                               'adapter_timeout': 30, 'targets': {'build': ['wafer-report', 'leak', 'env']}},
             },
         }
 

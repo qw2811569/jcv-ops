@@ -5,10 +5,10 @@
 | 檔案 | 作用 |
 |---|---|
 | `store.py` | 內容操作層：路徑規則、隔離 git、每 repo 序列化、每次修改一個 commit、受信 adapter 呼叫 |
-| `mcp_server.py` | `127.0.0.1:18201`，無狀態 Streamable HTTP MCP（`POST /mcp/<token>`），工具 `guide/list/search/read/replace/write/move/delete/history/undo/build/publish/qr` |
-| `public_router.py` | Funnel 443 唯一目的地 `127.0.0.1:18200`：逐「精確路徑＋方法」轉課程 loopback 服務，只轉確切 `/mcp/<token>`，其餘 404；拒絕 PD／Q002 埠（18080、18081、3000、8088、8443）作上游 |
+| `mcp_server.py` | `127.0.0.1:18209`（不可占 18200／18201），無狀態 Streamable HTTP MCP（`POST /mcp/<token>`），工具 `guide/list/search/read/replace/write/move/delete/history/undo/build/publish/qr` |
+| `public_router.py` | Funnel 443 唯一目的地 `127.0.0.1:18200`：逐「精確路徑＋方法」原 path 轉 P4 唯一課程 origin `127.0.0.1:18201`（不直連 879x、不改寫、不 fallback），只轉確切 `/mcp/<token>` 到連接器，其餘 404；拒絕 PD／Q002 埠（18080、18081、3000、8088、8443）作上游 |
 | `daily_sync.py` | 各內容 git 只 fast-forward 推到自己 GitHub repo 的 `refs/heads/live` |
-| `deploy.py` | `init-token`、`add-login`、`render-launchd`、`check-plists`、`check-config`、`preflight` |
+| `deploy.py` | `init-token`、`add-login`、`render-launchd`、`check-plists`、`check-config`、`smoke-mcp`、`preflight` |
 | `templates/` | `config.json.example`（連接器＋同步）、`routes.json.example`（依 Courses 路由表） |
 | `tests/` | 純 fixture 離線測試；`scripts/check.py` 會跑 |
 

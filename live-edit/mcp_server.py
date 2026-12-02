@@ -22,8 +22,9 @@ from store import ToolError  # noqa: E402
 SUPPORTED_VERSIONS = ('2025-06-18', '2025-03-26', '2024-11-05')
 SERVER_INFO = {'name': 'jcv-live-edit', 'version': '1.0.0'}
 MAX_BODY = 6 * 1024 * 1024
-DEFAULT_PORT = 18201  # 課程預留 18200–18209；18200 是公開入口
+DEFAULT_PORT = 18209  # 18200＝公開入口、18201＝P4 課程 origin；MCP 不可占用兩者
 ENTRY_PORT = 18200
+COURSE_ORIGIN_PORT = 18201
 FORBIDDEN_PORTS = frozenset({18080, 18081, 3000, 8088, 8443})
 TOKEN_RE = re.compile(r'^[A-Za-z0-9_-]{32,256}$')
 LOOPBACK_ORIGIN_RE = re.compile(r'^https?://(localhost|127\.\d+\.\d+\.\d+|\[::1\])(:\d+)?$', re.I)
@@ -331,8 +332,8 @@ def make_server(config, token, port=None):
     if host not in ('127.0.0.1', '::1', 'localhost'):
         raise ValueError('MCP server must listen on loopback only')
     configured = int(server_cfg.get('port', DEFAULT_PORT))
-    if configured in FORBIDDEN_PORTS or configured == ENTRY_PORT:
-        raise ValueError('MCP port must not be a PD / Q002 port or the public entry 18200')
+    if configured in FORBIDDEN_PORTS or configured in (ENTRY_PORT, COURSE_ORIGIN_PORT):
+        raise ValueError('MCP port must not be a PD / Q002 port, the entry 18200 or the course origin 18201')
     httpd = ThreadingHTTPServer((host, configured if port is None else port), Handler)
     httpd.daemon_threads = True
     httpd.token = token

@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""OPS-54 公開路由離線測試：臨時 loopback 假上游＋實際路由範本（埠換成動態埠）。"""
+"""OPS-54 公開路由離線測試（雙層 fixture）。
+
+第一層：本路由（正式角色 127.0.0.1:18200）。
+第二層：假 P4 課程 origin（正式角色 127.0.0.1:18201）——自己驗主持／講者／玩家授權，
+        並在內部把 /invest-class/api/pen-game/state 映射到假 879x 的舊路徑 /api/pen-game/state。
+路由只認識 origin，不知道 879x 的埠；測試核對送到 origin 的是原 path、認證原樣保留。
+全部臨時 loopback 埠，不碰實機。
+"""
 import base64
 import contextlib
 import http.client
@@ -20,29 +27,68 @@ import public_router  # noqa: E402
 
 TEMPLATE = fixtures.LIVE_EDIT / 'templates' / 'routes.json.example'
 HOST = 'mac-mini.taila0e378.ts.net'
+RESTRICTED = ('host.html', '/api/host', '/api/host/action', '/presenter-sync/', '/api/me', '/api/order',
+              '/api/judgment', '/api/main/choice', '/api/guess')
 
 
-class Echo(BaseHTTPRequestHandler):
+def start(server):
+    threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.05}, daemon=True).start()
+    return server
+
+
+class Recorder(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, handler, name):
+        super().__init__(('127.0.0.1', 0), handler)
+        self.name, self.seen = name, []
+
+
+class Base(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
 
     def log_message(self, *args):
         pass
 
-    def handle_any(self):
-        self.server.hits = getattr(self.server, 'hits', 0) + 1
+    def reply(self, status, payload, extra=()):
+        data = json.dumps(payload).encode()
+        self.send_response(status)
+        for key, value in extra:
+            self.send_header(key, value)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(data)))
+        self.end_headers()
+        if self.command != 'HEAD':
+            self.wfile.write(data)
+
+    def body(self):
         length = int(self.headers.get('Content-Length') or 0)
-        body = self.rfile.read(length) if length else b''
-        if self.path.endswith('/api/host'):
-            # 模擬應用自己的主持驗證：沒有正確 cookie 就 403。
-            if self.headers.get('Cookie') != 'host=ok':
-                return self.reply(403, {'error': 'host only'})
-        if self.path.split('?')[0].endswith('player.html') and 'redirect=1' in self.path:
-            self.send_response(302)
-            self.send_header('Location', f'http://127.0.0.1:{self.server.server_address[1]}/invest-class/game-929/')
-            self.send_header('Content-Length', '0')
-            self.end_headers()
-            return
-        if self.path.split('?')[0].endswith('api/state') and 'stream=1' in self.path:
+        return self.rfile.read(length) if length else b''
+
+
+class Internal(Base):
+    """假 879x：只有課程 origin 會打到這裡。"""
+
+    def handle_any(self):
+        self.server.seen.append((self.command, self.path))
+        self.reply(200, {'internal': self.server.name, 'path': self.path})
+
+    do_GET = do_HEAD = do_POST = do_PUT = handle_any
+
+
+class CourseOrigin(Base):
+    """假 P4 唯一課程 origin（18201 角色）。"""
+
+    def handle_any(self):
+        body = self.body()
+        headers = {k.lower(): v for k, v in self.headers.items()}
+        self.server.seen.append({'method': self.command, 'path': self.path, 'headers': headers})
+        path = self.path.split('?')[0]
+        if any(marker in path for marker in RESTRICTED) and headers.get('cookie') != 'course-auth=ok':
+            return self.reply(403, {'origin': 'courses', 'error': 'course auth required'})
+        if path.endswith('player.html') and 'redirect=1' in self.path:
+            return self.reply(302, {}, [('Location', f'http://127.0.0.1:{self.server.server_address[1]}/invest-class/game-929/')])
+        if path.endswith('/api/state') and 'stream=1' in self.path:
             self.send_response(200)
             self.send_header('Content-Type', 'text/plain')
             self.send_header('Transfer-Encoding', 'chunked')
@@ -51,46 +97,48 @@ class Echo(BaseHTTPRequestHandler):
                 self.wfile.write(b'%x\r\n%s\r\n' % (len(piece), piece))
             self.wfile.write(b'0\r\n\r\n')
             return
-        self.reply(200, {'upstream': self.server.name, 'method': self.command, 'path': self.path,
-                         'headers': {k.lower(): v for k, v in self.headers.items()},
-                         'body': body.decode('utf-8', 'replace')})
-
-    def reply(self, status, payload):
-        data = json.dumps(payload).encode()
-        self.send_response(status)
-        self.send_header('Content-Type', 'application/json')
-        self.send_header('Content-Length', str(len(data)))
-        self.end_headers()
-        if self.command != 'HEAD':
-            self.wfile.write(data)
+        internal = None
+        if path == '/invest-class/api/pen-game/state':
+            # P4 內部映射到舊路徑；Ops 路由完全不知道這段。
+            pen = self.server.internal['pen']
+            connection = http.client.HTTPConnection('127.0.0.1', pen.server_address[1], timeout=5)
+            connection.request('GET', '/api/pen-game/state')
+            internal = json.loads(connection.getresponse().read())
+            connection.close()
+        self.reply(200, {'origin': 'courses', 'method': self.command, 'path': self.path, 'headers': headers,
+                         'body': body.decode('utf-8', 'replace'), 'internal': internal})
 
     do_GET = do_HEAD = do_POST = do_PUT = do_DELETE = handle_any
 
 
-def start(server):
-    threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.05}, daemon=True).start()
-    return server
+class Mcp(Base):
+    def handle_any(self):
+        self.body()
+        self.server.seen.append((self.command, self.path))
+        self.reply(200, {'origin': 'mcp', 'path': self.path})
+
+    do_GET = do_POST = do_PUT = do_DELETE = handle_any
 
 
 class Router(unittest.TestCase):
+    def serve(self, server):
+        start(server)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server
+
     def setUp(self):
-        self.upstreams = {}
-        for name in ('mcp', 'game929', 'game929v2', 'pen', 'presenter', 'materials'):
-            server = start(ThreadingHTTPServer(('127.0.0.1', 0), Echo))
-            server.name = name
-            self.addCleanup(server.server_close)
-            self.addCleanup(server.shutdown)
-            self.upstreams[name] = server
-        data = json.loads(TEMPLATE.read_text(encoding='utf-8'))
-        for name, server in self.upstreams.items():
-            if name in data['upstreams'] and (data['upstreams'][name] is not None):
-                data['upstreams'][name] = f'127.0.0.1:{server.server_address[1]}'
+        self.internal = {name: self.serve(Recorder(Internal, name)) for name in ('pen', 'game929', 'presenter')}
+        self.origin = self.serve(Recorder(CourseOrigin, 'courses'))
+        self.origin.internal = self.internal
+        self.mcp = self.serve(Recorder(Mcp, 'mcp'))
         self.tmp = tempfile.TemporaryDirectory(prefix='ops54-router-')
         self.addCleanup(self.tmp.cleanup)
         self.token = secrets.token_urlsafe(32)  # 測試用隨機值
         token_file = Path(self.tmp.name) / 'mcp-token'
         token_file.write_text(self.token + '\n')
         token_file.chmod(0o600)
+        data = json.loads(TEMPLATE.read_text(encoding='utf-8'))
         data['mcp_token_file'] = str(token_file)
         self.data = data
         self.stderr = io.StringIO()
@@ -100,11 +148,10 @@ class Router(unittest.TestCase):
         self.router = self.make_router(data)
 
     def make_router(self, data):
-        server = public_router.make_server(data, port=0)
-        start(server)
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
-        return server
+        server = public_router.make_server(data, port=0, _test_upstreams={
+            'courses': ('127.0.0.1', self.origin.server_address[1]),
+            'mcp': ('127.0.0.1', self.mcp.server_address[1])})
+        return self.serve(server)
 
     def req(self, method, path, body=None, headers=None, router=None):
         router = router or self.router
@@ -121,80 +168,94 @@ class Router(unittest.TestCase):
             payload = raw
         return response.status, payload, response
 
-    def test_student_pages_and_polling_are_public(self):
-        status, body, _ = self.req('GET', '/invest-class/game-929/player.html')
-        self.assertEqual((status, body['upstream'], body['path']), (200, 'game929', '/invest-class/game-929/player.html'))
-        status, body, _ = self.req('GET', '/invest-class/game-929/real-v2/player.html?room=1')
-        self.assertEqual((status, body['upstream'], body['path']), (200, 'game929v2', '/invest-class/game-929/real-v2/player.html?room=1'))
-        self.assertEqual(self.req('HEAD', '/invest-class/game-929/real-v2/')[0], 200)
-        status, body, _ = self.req('POST', '/invest-class/game-929/real-v2/api/join', b'{"name":"a"}',
-                                   {'Content-Type': 'application/json'})
-        self.assertEqual((status, body['upstream'], body['body']), (200, 'game929v2', '{"name":"a"}'))
-        status, body, _ = self.req('GET', '/invest-class/api/pen-game/state?room=2')
-        self.assertEqual((status, body['upstream'], body['path']), (200, 'pen', '/api/pen-game/state?room=2'))
-        self.assertEqual(self.req('GET', '/invest-class/materials/pen-market-game.html')[0], 200)
+    def internal_hits(self):
+        return sum(len(server.seen) for server in self.internal.values())
 
-    def test_preserves_host_origin_and_app_auth_but_strips_identity_headers(self):
-        status, body, _ = self.req('POST', '/invest-class/game-929/api/order', b'{}', {
-            'Cookie': 'player=abc', 'Authorization': 'Bearer player-token', 'Origin': f'https://{HOST}',
+    def test_template_matches_p4_interface(self):
+        self.assertEqual(self.data['upstreams'], {'courses': '127.0.0.1:18201', 'mcp': '127.0.0.1:18209'})
+        table = public_router.load_routes(self.data)
+        self.assertEqual(table['listen'], ('127.0.0.1', 18200))
+        self.assertEqual({r.upstream for r in table['exact'].values()}, {('127.0.0.1', 18201)})
+        paths = {p for p, _ in table['exact']}
+        self.assertIn('/invest-class/api/pen-game/state', paths)
+        for banned in ('/api/pen-game/state', '/api/pen-game/control', '/api/pen-game/action',
+                       '/invest-class/materials/pen-game-control.html', '/invest-class/api/pen-game/control',
+                       '/invest-class/api/pen-game/action'):
+            self.assertNotIn(banned, paths)
+        self.assertEqual(table['mcp'].upstream, ('127.0.0.1', 18209))
+
+    def test_every_listed_path_reaches_origin_with_original_path(self):
+        table = public_router.load_routes(self.data)
+        auth = {'Cookie': 'course-auth=ok'}
+        for (path, method), route in sorted(table['exact'].items()):
+            if route.access == 'closed':
+                continue
+            with self.subTest(path=path, method=method):
+                before = len(self.origin.seen)
+                status, _, _ = self.req(method, path + '?q=1', b'{}' if method in ('POST', 'PUT') else None, auth)
+                self.assertEqual(status, 200)
+                self.assertEqual(len(self.origin.seen), before + 1)
+                seen = self.origin.seen[-1]
+                self.assertEqual((seen['method'], seen['path']), (method, path + '?q=1'))  # 原 path、不改寫
+                self.assertEqual(seen['headers']['cookie'], 'course-auth=ok')
+
+    def test_pen_state_goes_through_origin_not_directly_to_internal(self):
+        status, body, _ = self.req('GET', '/invest-class/api/pen-game/state?room=2')
+        self.assertEqual(status, 200)
+        self.assertEqual((body['origin'], body['path']), ('courses', '/invest-class/api/pen-game/state?room=2'))
+        self.assertEqual(body['internal'], {'internal': 'pen', 'path': '/api/pen-game/state'})  # 映射只在 P4 內
+        self.assertEqual(self.internal['pen'].seen, [('GET', '/api/pen-game/state')])
+        hits = len(self.origin.seen)
+        for path in ('/api/pen-game/state', '/api/pen-game/control', '/api/pen-game/action', '/api/',
+                     '/invest-class/api/pen-game/control', '/invest-class/api/pen-game/action',
+                     '/invest-class/materials/pen-game-control.html'):
+            for method in ('GET', 'POST'):
+                with self.subTest(path=path, method=method):
+                    self.assertEqual(self.req(method, path, b'' if method == 'POST' else None)[0], 404)
+        self.assertEqual(len(self.origin.seen), hits)
+        self.assertEqual(self.internal['pen'].seen, [('GET', '/api/pen-game/state')])
+
+    def test_host_presenter_and_player_auth_stays_with_origin(self):
+        for method, path in (('GET', '/invest-class/game-929/host.html'), ('GET', '/invest-class/game-929/api/host'),
+                             ('POST', '/invest-class/game-929/real-v2/api/host/action'),
+                             ('GET', '/invest-class/presenter-sync/deck.html'),
+                             ('PUT', '/invest-class/presenter-sync/api/state'),
+                             ('GET', '/invest-class/game-929/real-v2/api/me'),
+                             ('POST', '/invest-class/game-929/api/order')):
+            with self.subTest(path=path):
+                body = b'{}' if method in ('POST', 'PUT') else None
+                self.assertEqual(self.req(method, path, body)[0], 403)  # 匿名：origin 拒絕
+                self.assertEqual(self.req(method, path, body, {'Cookie': 'course-auth=ok'})[0], 200)
+
+    def test_preserves_host_origin_authorization_and_strips_identity_spoofing(self):
+        status, body, _ = self.req('POST', '/invest-class/game-929/api/order', b'{"q":1}', {
+            'Cookie': 'course-auth=ok', 'Authorization': 'Bearer player-token', 'Origin': f'https://{HOST}',
             'Tailscale-User-Login': 'spoof@example.com', 'X-Forwarded-For': '1.2.3.4', 'Content-Type': 'application/json'})
         headers = body['headers']
         self.assertEqual(status, 200)
+        self.assertEqual(body['body'], '{"q":1}')
         self.assertEqual(headers['host'], HOST)
         self.assertEqual(headers['origin'], f'https://{HOST}')
-        self.assertEqual(headers['cookie'], 'player=abc')
-        self.assertEqual(headers['authorization'], 'Bearer player-token')  # app 模式由應用自己驗
+        self.assertEqual(headers['authorization'], 'Bearer player-token')
         self.assertEqual(headers['x-forwarded-proto'], 'https')
         self.assertNotIn('tailscale-user-login', headers)
         self.assertNotIn('x-forwarded-for', headers)
-        self.assertEqual(self.req('GET', '/invest-class/game-929/api/host')[0], 403)  # 主持驗證留給應用
-        self.assertEqual(self.req('GET', '/invest-class/game-929/api/host', headers={'Cookie': 'host=ok'})[0], 200)
 
     def test_wrong_method_unknown_path_and_prefix_fallthrough_are_refused(self):
         status, _, response = self.req('POST', '/invest-class/game-929/api/state')
         self.assertEqual((status, response.getheader('Allow')), (405, 'GET'))
         self.assertEqual(self.req('DELETE', '/invest-class/game-929/player.html')[0], 405)
+        self.assertEqual(self.req('PUT', '/invest-class/presenter-sync/api/notes', b'{}')[0], 405)
+        hits = len(self.origin.seen)
         for path in ('/', '/invest-class/', '/invest-class/game-929/live/', '/invest-class/game-929/real/',
                      '/invest-class/game-929/player.html/../host.html', '/invest-class/game-929/%2e%2e/x',
-                     '/invest-class/game-929//player.html', '/invest-class/materials/', '/api/',
+                     '/invest-class/game-929//player.html', '/invest-class/materials/', '/api/', '/api/x',
                      '/invest-class/game-929/player.htm', '/private/notes.md', '/self-media/', '/.git/config',
-                     '/invest-class/game-929', '/api/pen-game/state', '/api/pen-game/control',
-                     '/invest-class/api/', '/invest-class/api/pen-game/control', '/api/x', '/industry'):
+                     '/invest-class/game-929', '/invest-class/api/', '/industry', '/industry-map/',
+                     '/invest-class/materials/secret-draft.md'):
             with self.subTest(path=path):
                 self.assertEqual(self.req('GET', path)[0], 404)
-
-    def test_internal_closed_and_unprepared_routes_are_404(self):
-        for method, path in (('GET', '/invest-class/materials/pen-game-control.html'),
-                             ('GET', '/api/pen-game/control'), ('POST', '/api/pen-game/action'),
-                             ('POST', '/invest-class/api/pen-game/action'),
-                             ('GET', '/invest-class/materials/course-hub.html'), ('GET', '/industry-map/')):
-            with self.subTest(path=path):
-                self.assertEqual(self.req(method, path, b'' if method == 'POST' else None)[0], 404)
-
-    def test_login_routes_fail_closed_then_require_credentials(self):
-        self.assertEqual(self.req('GET', '/invest-class/presenter-sync/deck.html')[0], 404)
-        credentials = Path(self.tmp.name) / 'logins'
-        password = secrets.token_urlsafe(16)
-        credentials.write_text('speaker:' + public_router.hash_password(password, iterations=1000) + '\n')
-        credentials.chmod(0o600)
-        data = json.loads(json.dumps(self.data))
-        data['login']['credentials_file'] = str(credentials)
-        router = self.make_router(data)
-        status, _, response = self.req('GET', '/invest-class/presenter-sync/deck.html', router=router)
-        self.assertEqual(status, 401)
-        self.assertIn('Basic', response.getheader('WWW-Authenticate'))
-        wrong = base64.b64encode(b'speaker:nope').decode()
-        self.assertEqual(self.req('GET', '/invest-class/presenter-sync/deck.html',
-                                  headers={'Authorization': 'Basic ' + wrong}, router=router)[0], 401)
-        good = base64.b64encode(f'speaker:{password}'.encode()).decode()
-        status, body, _ = self.req('GET', '/invest-class/presenter-sync/notes.html',
-                                   headers={'Authorization': 'Basic ' + good}, router=router)
-        self.assertEqual((status, body['upstream']), (200, 'presenter'))
-        self.assertNotIn('authorization', body['headers'])  # 路由層登入不外送密碼
-        self.assertEqual(self.req('GET', '/invest-class/game-929/host.html', router=router)[0], 401)
-        # 狀態／講稿 API 由應用驗房間，路由只放行列出的方法
-        self.assertEqual(self.req('PUT', '/invest-class/presenter-sync/api/state', b'{}', router=router)[0], 200)
-        self.assertEqual(self.req('PUT', '/invest-class/presenter-sync/api/notes', b'{}', router=router)[0], 405)
+        self.assertEqual(len(self.origin.seen), hits)  # 未列路徑不轉交
 
     def test_misdirected_host_redirect_rewrite_and_streaming(self):
         self.assertEqual(self.req('GET', '/invest-class/game-929/player.html', headers={'Host': 'evil.example'})[0], 421)
@@ -206,30 +267,51 @@ class Router(unittest.TestCase):
         self.assertEqual(self.req('GET', '/invest-class/game-929/player.html',
                                   headers={'Upgrade': 'websocket', 'Connection': 'Upgrade'})[0], 400)
 
-    def test_only_exact_mcp_endpoint_is_forwarded_and_logs_no_secret(self):
+    def test_only_exact_mcp_endpoint_is_forwarded_and_never_to_course_origin(self):
         token = self.token
         status, body, _ = self.req('POST', f'/mcp/{token}', b'{}', {'Content-Type': 'application/json'})
-        self.assertEqual((status, body['upstream'], body['path']), (200, 'mcp', f'/mcp/{token}'))
-        hits = self.upstreams['mcp'].hits
+        self.assertEqual((status, body['origin'], body['path']), (200, 'mcp', f'/mcp/{token}'))
+        mcp_hits, origin_hits = len(self.mcp.seen), len(self.origin.seen)
         self.assertEqual(self.req('PUT', f'/mcp/{token}', b'{}')[0], 405)
         for path in (f'/mcp/{token}?q=leak', f'/mcp/{token}/x', f'/mcp/{token}x', '/mcp/', '/mcp/other-' + 'a' * 40,
                      f'/mcp/{token[:-1]}', '/mcp'):
             with self.subTest(path=path[:12]):
                 self.assertEqual(self.req('POST', path, b'{}')[0], 404)
-        self.assertEqual(self.upstreams['mcp'].hits, hits)  # 不是確切端點就不轉交
+        self.assertEqual((len(self.mcp.seen), len(self.origin.seen)), (mcp_hits, origin_hits))
         self.req('GET', '/invest-class/game-929/player.html?student=secret-query-value')
         logged = self.stderr.getvalue()
         self.assertIn('"route":"mcp"', logged)
         for leak in (token, '/mcp/', 'secret-query-value', 'player.html', 'invest-class'):
             self.assertNotIn(leak, logged)
 
-    def test_upstream_down_is_502(self):
+    def test_login_mode_still_fails_closed_then_requires_credentials(self):
         data = json.loads(json.dumps(self.data))
-        data['upstreams']['pen'] = '127.0.0.1:1'
+        for route in data['routes']:
+            if route['id'] == 'presenter-pages':
+                route['access'] = 'login'
+        self.assertEqual(self.req('GET', '/invest-class/presenter-sync/deck.html', router=self.make_router(data))[0], 404)
+        credentials = Path(self.tmp.name) / 'logins'
+        password = secrets.token_urlsafe(16)
+        credentials.write_text('speaker:' + public_router.hash_password(password, iterations=1000) + '\n')
+        credentials.chmod(0o600)
+        data['login']['credentials_file'] = str(credentials)
         router = self.make_router(data)
-        self.assertEqual(self.req('GET', '/invest-class/api/pen-game/state', router=router)[0], 502)
+        status, _, response = self.req('GET', '/invest-class/presenter-sync/deck.html', router=router)
+        self.assertEqual(status, 401)
+        self.assertIn('Basic', response.getheader('WWW-Authenticate'))
+        good = base64.b64encode(f'speaker:{password}'.encode()).decode()
+        status, body, _ = self.req('GET', '/invest-class/presenter-sync/notes.html', router=router,
+                                   headers={'Authorization': 'Basic ' + good, 'Cookie': 'course-auth=ok'})
+        self.assertEqual(status, 200)
+        self.assertNotIn('authorization', body['headers'])  # 路由層登入不外送密碼；課程 cookie 照轉
 
-    def test_mcp_route_without_token_file_refuses_to_start(self):
+    def test_origin_down_is_502_without_fallback(self):
+        router = self.serve(public_router.make_server(self.data, port=0, _test_upstreams={
+            'courses': ('127.0.0.1', 1), 'mcp': ('127.0.0.1', self.mcp.server_address[1])}))
+        self.assertEqual(self.req('GET', '/invest-class/api/pen-game/state', router=router)[0], 502)
+        self.assertEqual(self.internal_hits(), 0)
+
+    def test_mcp_route_without_valid_token_file_refuses_to_start(self):
         data = json.loads(json.dumps(self.data))
         data.pop('mcp_token_file')
         with self.assertRaises(public_router.ConfigError):
@@ -240,6 +322,8 @@ class Router(unittest.TestCase):
         data['mcp_token_file'] = str(token_file)
         with self.assertRaises(public_router.ConfigError):
             public_router.make_server(data, port=0)
+        with self.assertRaises(public_router.ConfigError):
+            public_router.make_server(self.data, port=0, _test_upstreams={'courses': ('10.0.0.1', 18201)})
 
 
 class RouteConfigValidation(unittest.TestCase):
@@ -250,68 +334,69 @@ class RouteConfigValidation(unittest.TestCase):
         with self.assertRaises(public_router.ConfigError):
             public_router.load_routes(data)
 
-    def test_template_is_valid_and_summary_has_no_secret(self):
+    def route(self, **entry):
+        data = self.base()
+        data['routes'].append(dict({'id': 'extra', 'upstream': 'courses', 'methods': ['GET'], 'access': 'public'}, **entry))
+        return data
+
+    def test_template_is_valid_and_summary_has_no_secret_or_banned_port(self):
         table = public_router.load_routes(self.base())
         summary = public_router.summarize(table)
         self.assertIn('/mcp/<secret>', summary)
-        self.assertIn('/invest-class/game-929/real-v2/api/guess\tPOST\tapp', summary)
-        self.assertIn('/invest-class/materials/pen-game-control.html\tGET,HEAD,POST\tclosed', summary)
-        self.assertIn('/invest-class/api/pen-game/state\tGET\tpublic\t127.0.0.1:8793/api/pen-game/state', summary)
+        self.assertIn('/invest-class/game-929/real-v2/api/guess\tPOST\tapp\t127.0.0.1:18201', summary)
+        self.assertIn('/invest-class/api/pen-game/state\tGET\tpublic\t127.0.0.1:18201', summary)
+        self.assertIn('/industry-map/\tGET,HEAD\tclosed', summary)
         self.assertNotIn('\t/api/', summary)
-        self.assertEqual(table['listen'], ('127.0.0.1', 18200))
-        for port in ('18080', '18081', ':3000', '8088', '8443'):
+        for port in ('18080', '18081', ':3000', '8088', '8443', ':879'):
             self.assertNotIn(port, summary)
-        self.assertIn('/industry-map/\tGET,HEAD\tclosed\t-', summary)
 
-    def test_rejects_catch_all_prefixes_non_loopback_and_mcp_misuse(self):
-        data = self.base()
-        data['routes'].append({'id': 'all', 'upstream': 'pen', 'methods': ['GET'], 'access': 'public', 'paths': ['/']})
-        self.assertRejected(data)
-        data = self.base()
-        data['routes'].append({'id': 'pfx', 'upstream': 'pen', 'methods': ['GET'], 'access': 'public', 'prefix': '/invest-class/'})
-        self.assertRejected(data)
-        for path in ('/api/pen-game/state', '/api/', '/other/x', '/invest-class', '/mcp/x'):
+    def test_course_upstream_must_be_p4_origin_only(self):
+        for value in ('127.0.0.1:8793', '127.0.0.1:8794', '127.0.0.1:8797', '127.0.0.1:8798', '127.0.0.1:18202',
+                      'localhost:18201', '127.0.0.1:18200'):
             data = self.base()
-            data['routes'].append({'id': 'rootapi', 'upstream': 'pen', 'methods': ['GET'], 'access': 'public', 'paths': [path]})
-            self.assertRejected(data)  # 公開路徑只能在 /invest-class/ 或 /industry-map/ 底下
+            data['upstreams']['courses'] = value
+            with self.subTest(value=value):
+                self.assertRejected(data)
+        for name in ('pen', 'game929', 'fallback', 'static'):
+            data = self.base()
+            data['upstreams'][name] = '127.0.0.1:8793'
+            with self.subTest(name=name):
+                self.assertRejected(data)  # 不准另宣告直連上游或 fallback
         data = self.base()
-        data['routes'].append({'id': 'multi', 'upstream': 'pen', 'methods': ['GET'], 'access': 'public',
-                               'paths': ['/invest-class/a', '/invest-class/b'], 'upstream_path': '/api/x'})
-        self.assertRejected(data)
-        data = self.base()
-        data['routes'].append({'id': 'mcp2', 'mcp_endpoint': True, 'upstream': 'mcp', 'methods': ['POST'], 'access': 'public'})
-        self.assertRejected(data)
-        data = self.base()
-        data['upstreams']['pen'] = '10.0.0.5:8793'
-        self.assertRejected(data)
+        data['upstreams']['courses'] = None
+        table = public_router.load_routes(data)
+        self.assertEqual({r.access for r in table['exact'].values()}, {'closed'})
+
+    def test_rejects_catch_all_prefix_root_api_rewrite_and_mcp_misuse(self):
+        self.assertRejected(self.route(paths=['/']))
+        self.assertRejected(self.route(prefix='/invest-class/'))
+        for path in ('/api/pen-game/state', '/api/', '/other/x', '/invest-class', '/mcp/x'):
+            with self.subTest(path=path):
+                self.assertRejected(self.route(paths=[path]))
+        self.assertRejected(self.route(paths=['/invest-class/x'], upstream_path='/api/pen-game/state'))
+        self.assertRejected(self.route(mcp_endpoint=True, upstream='mcp', methods=['POST']))
+        self.assertRejected(self.route(upstream='mcp', paths=['/invest-class/x']))
+        self.assertRejected(self.route(paths=['/invest-class/api/pen-game/state']))  # 重複
         data = self.base()
         data['listen']['host'] = '0.0.0.0'
         self.assertRejected(data)
-        data = self.base()
-        data['routes'].append({'id': 'mcp3', 'upstream': 'mcp', 'methods': ['GET'], 'access': 'public', 'paths': ['/invest-class/x']})
-        self.assertRejected(data)
-        data = self.base()
-        data['routes'].append({'id': 'dup', 'upstream': 'pen', 'methods': ['GET'], 'access': 'public',
-                               'paths': ['/invest-class/api/pen-game/state']})
-        self.assertRejected(data)
-        data = self.base()
-        data['upstreams']['pen'] = '127.0.0.1:18200'
-        self.assertRejected(data)  # 不可指回自己
 
-    def test_forbidden_ports_cannot_be_upstream_or_entry(self):
-        for port in (18080, 18081, 3000, 8088, 8443):
-            for name in ('pen', 'mcp', 'materials'):
-                with self.subTest(port=port, name=name):
-                    data = self.base()
-                    data['upstreams'][name] = f'127.0.0.1:{port}'
-                    self.assertRejected(data)
+    def test_forbidden_ports_cannot_be_upstream_entry_or_mcp(self):
+        for port in (18080, 18081, 3000, 8088, 8443, 18200, 18201):
             data = self.base()
-            data['upstreams']['pd'] = f'localhost:{port}'
-            self.assertRejected(data)  # 就算沒有路由引用也不准宣告
-        for port in (18080, 18470, 8443, 0):
+            data['upstreams']['mcp'] = f'127.0.0.1:{port}'
+            with self.subTest(mcp=port):
+                self.assertRejected(data)
+        for port in (18080, 18081, 3000, 8088, 8443):
+            data = self.base()
+            data['upstreams']['courses'] = f'127.0.0.1:{port}'
+            with self.subTest(courses=port):
+                self.assertRejected(data)
+        for port in (18080, 18201, 18470, 8443, 0):
             data = self.base()
             data['listen']['port'] = port
-            self.assertRejected(data)  # 入口只能是 18200
+            with self.subTest(listen=port):
+                self.assertRejected(data)  # 入口只能是 18200
 
     def test_credentials_file_must_be_private(self):
         with tempfile.TemporaryDirectory() as directory:
