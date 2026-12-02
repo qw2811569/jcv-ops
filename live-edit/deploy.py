@@ -324,6 +324,8 @@ def funnel_status(tailscale, host):
         return 3, {'action': 'funnel-status', 'result': 'unreadable', 'reason': str(error)}
     _, summary = analyze_serve_status(data, host)
     ok, reason = check_443_target(data, host)
+    if summary.get('state') not in ('free', 'occupied'):
+        ok, reason = False, 'unknown_format'  # 格式不明時不報正向歸屬
     summary.update({'action': 'funnel-status', '443_only_ours': ok, '443_check': reason})
     return (0 if summary.get('state') in ('free', 'occupied') else 3), summary
 

@@ -330,6 +330,11 @@ class FunnelGuard(unittest.TestCase):
         code, status = self.run_guard('status')
         self.assertEqual((code, status['443_only_ours']), (0, True))
         self.assertNotIn('FAKEq002', json.dumps(status))
+        weird = json.loads(json.dumps(ours))
+        weird['Foreground'] = {'x': 1}  # 未知欄位＝格式不明：即使 443 看起來是本案，也不報正向歸屬
+        self.set_state(weird)
+        code, status = self.run_guard('status')
+        self.assertEqual((code, status['443_only_ours'], status['443_check']), (3, False, 'unknown_format'))
         for mode in ('status-fail', 'status-empty', 'status-garbage'):
             with self.subTest(mode=mode):
                 self.assertEqual(self.run_guard('status', mode)[0], 3)

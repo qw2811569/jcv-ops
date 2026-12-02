@@ -5,7 +5,7 @@
 ## 啟用門檻（兩條獨立）
 
 - **入口＋課程（courses）**：OPS-54 PR 通過獨立複核並合併；P4 #154 的課程 origin 已審過並由 HA 部署在 `127.0.0.1:18201`。缺一就不部署本卡。
-- **課程 publish**：另需 P4 的 adapter 依「Ops→P4 publish 可信交接 v1」（共用契約）驗證 Ops 交來的鎖 fd、回本次 `release_id`，且通過複核。未交付前不安裝該 adapter（或 `targets.publish`／`qr` 留空），課程只開放內容讀改與 `build`。
+- **課程 publish**：P4 adapter 依「Ops→P4 publish 可信交接 v1」（共用契約）驗證 Ops 交來的鎖 fd、回本次 `release_id`。HA 12/3 06:0x 裁決以三方隔離收據（Ops `83294989`＋#153 `09c3fe42`＋#154 `d4f8f5fc`）視為已驗；安裝時只用 HA 指定的固定 P4 版本，版本不符就把 `targets.publish`／`qr` 留空，課程只開放內容讀改與 `build`。
 - **自媒體（self-media）**：P5 #117（或之後的新 SHA）通過複核前維持 **HOLD**——config 的 `repos.self-media.enabled` 保持 `false`、不安裝 P5 adapter、不建 `~/app/jcv-live/self-media`。HOLD 不影響入口與課程啟用；`check-config` 對停用的 repo 不檢查 adapter。
 - 本版**沒有**自動推 GitHub `live`：沒有同步程式、排程、plist 或設定。兩 repo 助理需要時，自己從正式內容 git（`~/app/jcv-live/<repo>`）手動取回；Ops 不替任何 repo 推送或改正式資料。
 - P4／P5 若換 head，先對回最終審過版。
@@ -177,11 +177,18 @@ python3 -B "$APP/deploy.py" funnel-status --tailscale "$TS" > "$BK/funnel-after.
 
 兩邊各測：`guide courses` → `search` → `replace` 測試字 → `history` → `undo` 該 commit。修改／build／publish 碰到 `busy_try_later` 表示另一件正在跑、這次什麼都沒做，稍後再試即可。
 
+一次請求只做一件事：JSON-RPC batch（陣列）一律在派發前整批拒絕（400，`batch requests are not supported`），不會執行其中任何一筆。`move` 只能改名／搬移**已追蹤的一般檔**，目錄一律拒絕（`move_regular_files_only`）。
+
 `publish`（P4 交付可信交接版之後才開）：
 
 - 回 `release_id`（P4 真實產生器給的原值）、`urls`（只列 18200 實際開放的落點）、`not_public`（P4 有產物但公開站沒開的路徑，不給網址）。
-- `release_id_missing`／`publish_result_unknown`：可能已發布、內容可能已 commit；先看 `history` 與公開頁，**不要直接重試**。
-- 回退：`undo`（或 `undo mode=restore`）把內容退回目標步驟，再 `publish` 一次，取得新的 `release_id`。內容 git 退回本身不改已發布網站。QR 只指固定的已核准網址。
+- **發布回任何錯誤**（含 `release_id_missing`、`publish_result_unknown`、逾時、`internal_error`、一般 adapter 錯誤）：先開公開網頁（或用 `qr` 掃到網頁）核對目前內容與版本，再決定要不要重發；**不要直接重試**。這條也寫在 AI 開工時 `guide` 回傳的文字裡（courses 有 publish／qr target 時顯示 `PUBLISH RULES`），AI 看得到。
+- **回退**（不新增回退 API）：在沒有人改稿的時段做——
+  1. `undo mode=restore` 把整個內容退回目標步驟（或 `undo` 撤單一步），記下回傳的 commit；
+  2. 對要回退的落點逐一 `build` 所需 target，確認 build 後內容 HEAD 就是第 1 步的 commit（`history` 第一筆）、P4 收據的來源 commit 相符；
+  3. `publish`；
+  4. 開網頁讀回內容是舊版、記下新的 `release_id`。
+  內容 git 退回本身不改已發布網站。QR 只指固定的已核准網址。
 
 換 token（外洩或撤銷；router 與 MCP 都要重載）：
 
@@ -212,27 +219,67 @@ python3 -B "$APP/deploy.py" smoke-mcp "$CONF/config.json" --token-file "$BK/mcp-
 
 ## 8. 回退（只撤本案）
 
+### 8a 唯讀核對（只讀，不改任何東西）
+
 ```sh
-# 8a 先確認 443 仍只屬本案（唯讀）
 python3 -B "$APP/deploy.py" funnel-status --tailscale "$TS" > "$BK/funnel-rollback.txt"; echo "exit=$?"; cat "$BK/funnel-rollback.txt"
-# 8b 只有在上一步 exit 0 且 "443_only_ours": true 時，HA 手動關 443（寫進收據）
-"$TS" funnel --https=443 off; echo "exit=$?"
-# 8c 停服務並移走 plist（不刪，移到備份）
+```
+
+繼續 8b 的條件：exit 0、`"state": "occupied"`、`"443_only_ours": true`、`443_check` 為 `443 -> 127.0.0.1:18200 only`，且 8443 與其他埠指紋和安裝前相同。任何一項不符就**停**：不做 8b，直接跳 8c 停 router（公開路徑變 502），把摘要交 HA。不關別人的 443、不 reset、不動 8443。
+
+### 8b HA 手動關 443（獨立步驟，寫進收據）
+
+這個區塊自己會再讀一次狀態，不符就不執行 off：
+
+```sh
+python3 -B "$APP/deploy.py" funnel-status --tailscale "$TS" > "$BK/funnel-before-off.txt"; rc=$?
+if [ "$rc" -eq 0 ] && grep -q '"443_only_ours": true' "$BK/funnel-before-off.txt"; then
+  "$TS" funnel --https=443 off; echo "off exit=$?"
+else
+  echo "STOP: status exit=$rc 或 443 不是只屬本案；不執行 off，改做 8c 並交 HA"
+fi
+```
+
+之後再跑一次 8a，確認 `"state": "free"`、其他埠指紋不變。
+
+### 8c 停服務並移走 plist（不刪，移到備份）
+
+```sh
 for l in router mcp; do launchctl bootout gui/$(id -u)/com.jcv.live-edit.$l 2>/dev/null; \
   mv ~/Library/LaunchAgents/com.jcv.live-edit.$l.plist "$BK/" 2>/dev/null; done
 ```
 
-- 8a 不是 exit 0 或 `443_only_ours` 不是 true：**不要執行 8b**。只做 8c 停 router（公開路徑變 502），把摘要交 HA 處理；不關別人的 443、不 reset、不動 8443。
-- 8b 之後再跑一次 `funnel-status`，確認 443 已撤、其他埠指紋不變。
+### 其他回退與變更規則
+
 - 內容 git、設定、token 檔保留不刪（要撤銷連接器就把 token 檔移到 `$BK` 並重載兩個服務）。
 - 只撤 MCP、保留遊戲公開：只 `bootout com.jcv.live-edit.mcp`；router 對確切端點回 502，其他 `/mcp/` 路徑仍 404。
-- 只撤某條公開路由：把 `routes.json` 該路由 `access` 改 `closed`（全部課程一起撤：`upstreams.courses` 設 `null`），`launchctl kickstart -k gui/$(id -u)/com.jcv.live-edit.router`。
-- 公開站內容回退：`undo` 到目標步驟再 `publish`（見第 5 節）。
+- **改路由表（撤或加路由）後，MCP 與 router 兩個服務都要從同一份設定重啟並核對**（MCP 啟動時快取公開清單與 QR 可用性，只重啟 router 會讓連接器仍給舊網址／QR）：
+
+  ```sh
+  launchctl bootout gui/$(id -u)/com.jcv.live-edit.mcp      # 改表期間先停 MCP，不讓它給舊網址
+  # 編輯 "$CONF/routes.json"：該路由 access 改 closed（全部課程一起撤：upstreams.courses 設 null）
+  python3 -B "$APP/public_router.py" --config "$CONF/routes.json" --check; echo "exit=$?"
+  launchctl kickstart -k gui/$(id -u)/com.jcv.live-edit.router
+  launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.jcv.live-edit.mcp.plist
+  python3 -B "$APP/deploy.py" check-config "$CONF/config.json"; echo "exit=$?"
+  python3 -B "$APP/deploy.py" smoke-mcp "$CONF/config.json"; echo "exit=$?"
+  ```
+
+  核對：撤掉的路徑經 18200 回 404；若它是某個 `qr` target 的落點，該 target 會回 `target_not_public`；`publish` 回覆的 `urls` 不再含它。
+- 公開站內容回退：照第 5 節「回退」四步（沒人改稿的時段：undo → build → publish → 讀回網頁與新 release_id）。
 - 若 MCP 回 `adapter_still_running`：發布子程序逾時後仍有存活者，服務保留全域鎖並停寫。由 HA 查明並結束該程序後，`launchctl kickstart -k gui/$(id -u)/com.jcv.live-edit.mcp`。
+
+## 已知風險（不加自動復原；發生時停寫交 HA）
+
+- **極端情況：子程序在結束程序群組後仍存活，或子程序／磁碟出現非預期 I/O 錯誤**（R3 第 2 項）。例如程序卡在核心 I/O、磁碟滿或檔案系統錯誤。
+  - 可能後果：Ops 的收尾（git reset／clean）可能與仍在寫內容的程序重疊，或在不能確認群組已結束時就放鎖。
+  - 症狀：MCP 回 `adapter_still_running`、`repo_needs_attention`、`move_restore_unconfirmed` 或 `internal_error`；`git -C ~/app/jcv-live/<repo> status` 不乾淨；`ps -g <pgid>` 仍有 adapter 子程序；系統 log 有磁碟或 I/O 錯誤。
+  - 操作：停止使用連接器 → `launchctl bootout gui/$(id -u)/com.jcv.live-edit.mcp` → 由 HA 確認 adapter 子程序全部結束、磁碟正常 → 以 `git status`／`history` 核對內容（必要時 `git restore` 到最後一個已知 commit，不刪 git 管不到的檔）→ 重新 `bootstrap` MCP。若涉及 publish，再照第 5 節開網頁核對版本。
+  - 正常完成與一般逾時（群組已被結束）不受影響，見測試 `test_m3_timeout_kills_whole_group_before_releasing_lock`。
 
 ## 未驗證的部署前提（待 HA／跨 repo）
 
-- **P4 publish 可信交接與 release_id**：P4 真 adapter 尚未實作／作證契約 v1 的鎖驗證與 release_id 透傳；Ops 端只以合成 adapter 測過。P4 交付並通過複核前，正式 publish 不開（直接 publish 必須被 P4 adapter 拒絕）。
+- **P4 publish 可信交接與 release_id**：依 HA 12/3 06:0x 裁決，三方隔離收據（Ops `83294989`＋#153 `09c3fe42`＋#154 `d4f8f5fc`）已驗過持鎖發布與真實 release_id，本前提視為已滿足（該收據不在本 PR 內重跑）。正式啟用仍以 HA 安裝的固定版本為準。
 - Funnel 轉送時的 `Host` 標頭、tailscaled 自身是否記錄請求路徑、Funnel 對長時間同步請求（build／publish 最長約 10–15 分鐘）的等待上限。
 - `tailscale serve status --json` 在無設定時的實際輸出（`funnel-status` 只接受成功且非空的 JSON；空輸出回 exit 3）。
 - P4 origin 對每條核准路徑的實際授權與內部映射：雙真入口隔離驗由 P4 另交。

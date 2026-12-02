@@ -18,7 +18,9 @@
 - 可讀寫只限內容根；拒絕 `..`、絕對路徑、symlink、`.git*`、`.github`、`.env*`、金鑰／憑證類檔名。
 - git 不讀系統／全域設定、hooks 指到空目錄、禁止網路協定；內容 git 的本地設定只接受白名單鍵。
 - 全服務一把全域鎖：內容修改、`undo`、build／publish／qr 都要非阻塞取得，取不到回 `busy_try_later`，不排隊、不背景執行、不自動重試。讀取（guide/list/search/read/history）不取鎖。
-- 修改前要乾淨工作樹；失敗回到交易起點 commit，只清本次觸及的路徑。`move` 是 `git mv`＋commit，失敗用 `git restore` 還原；確認不了就回 `move_restore_unconfirmed` 並停寫。symlink／gitlink 不得進 commit（含 `undo`）。
+- 一次請求只做一件事：JSON-RPC batch 在派發前整批拒絕。
+- 修改前要乾淨工作樹；失敗回到交易起點 commit，只清本次觸及的路徑。`move` 只准**已追蹤的一般檔**（目錄在任何變更前就拒絕），做法是 `git mv`＋commit，失敗用 `git restore` 還原；確認不了就回 `move_restore_unconfirmed` 並停寫。
+- `guide` 對有 publish／qr 的 repo 會顯示 `PUBLISH RULES`：發布出錯先開網頁（或掃 QR）核對，不盲目重試；回退＝沒人改稿時 undo → build → publish → 讀回。symlink／gitlink 不得進 commit（含 `undo`）。
 - 唯一 interpreter：`server.python`（已解析絕對路徑）。launchd、設定驗證、adapter 執行都用它；服務啟動時若實際 interpreter 不同就拒絕。
 - build／publish／qr 都由 Ops 父程序持同一把全域鎖，直到 adapter 整個程序群組結束、commit／失敗收尾完成才放。只有 `publish` 把鎖交給子程序：JSON 附 `lock_fd`、`pass_fds=(lock_fd,)`；`build`／`qr` 只送 `version/op/target/content_root` 四欄、不繼承任何 fd（對齊 P4 #153 `09c3fe42`）。逾時結束整個群組；仍有存活者就保留鎖並停寫。
 - `publish` 回 adapter 給的 `release_id` 原值；adapter 回成功卻沒有有效版號時，回 `release_id_missing`（可能已發布、內容已 commit）。回退＝`undo` 到目標步驟後再 `publish`。

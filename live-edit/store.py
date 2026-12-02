@@ -57,6 +57,12 @@ LOCAL_CONFIG_ALLOW = (
 SHA_RE = re.compile(r'^[0-9a-f]{4,64}$')
 ALLOWED_MODES = ('000000', '100644', '100755')  # 刪除、一般檔、可執行檔
 GLOBAL_LOCK_NAME = 'global.lock'
+PUBLISH_RULES = (
+    'PUBLISH RULES: if publish returns ANY error (including timeout, release_id_missing, publish_result_unknown, '
+    'internal_error), do NOT retry blindly. First open the public page (or scan the QR to reach it) and check the '
+    'current content/version, then decide whether to publish again. Rollback = in a window when nobody else is '
+    'editing: undo (mode=restore to the target step) -> build the needed targets -> publish -> read the page back '
+    'and note the new release_id.')
 HELD_LOCKS = []  # 逾時後仍有子程序存活時保留的上鎖 fd（不釋放）
 KILL_GRACE_SECONDS = 5
 BUSY_HINT = 'another change, build or publish is running; try again later (nothing was done)'
@@ -487,7 +493,10 @@ class Store:
             if r.targets.get(op):
                 head.append(f'{op} targets: {", ".join(r.targets[op])}')
         head.append('tools: list/search/read for lookup; replace for small edits (old text must be unique); '
-                    'write/move/delete; every change is one git commit; history + undo to go back.')
+                    'write/move/delete (move: tracked regular files only, no folders); every change is one git commit; '
+                    'history + undo to go back. One change at a time: busy_try_later means nothing was done, try later.')
+        if r.targets.get('publish') or r.targets.get('qr'):
+            head.append(PUBLISH_RULES)
         guide = r.root / GUIDE_FILE
         if guide.is_file() and not guide.is_symlink():
             text = guide.read_text(encoding='utf-8', errors='replace')
@@ -764,6 +773,9 @@ class Store:
         dst_rel, dst = r.resolve(destination, must_exist=False)
         if dst_rel == src_rel or dst_rel.startswith(src_rel + '/'):
             raise ToolError('invalid_path')
+        # 只搬已追蹤的一般檔：目錄（可能含 git 管不到的忽略檔）在任何 git mv 或變更前就拒絕。
+        if not stat.S_ISREG(os.lstat(src).st_mode):
+            raise ToolError('move_regular_files_only')
         with r.locked():
             if r.frozen:
                 raise ToolError('repo_needs_attention')
@@ -772,7 +784,10 @@ class Store:
                 raise ToolError('worktree_dirty')
             if dst.exists() or os.path.islink(dst):
                 raise ToolError('already_exists')
-            if r.git('ls-files', '--error-unmatch', '--', src_rel, check=False).returncode != 0:
+            entries = r.git('ls-files', '-s', '-z', '--', src_rel).stdout.split(b'\x00')
+            entries = [e for e in entries if e]
+            if (len(entries) != 1 or entries[0].split(b'\t', 1)[-1].decode('utf-8', 'surrogateescape') != src_rel
+                    or entries[0].split(b' ', 1)[0] not in (b'100644', b'100755')):
                 raise ToolError('not_tracked')
             start = r.head()
             created = self._make_parents(r, dst_rel)
@@ -792,15 +807,8 @@ class Store:
         r.git('restore', '--source=HEAD', '--staged', '--worktree', '--', src_rel, check=False)
         r.git('rm', '-r', '-q', '--cached', '--ignore-unmatch', '--', dst_rel, check=False)
         dst = r.root / dst_rel
-        if dst.is_dir() and not dst.is_symlink():
-            for directory, dirs, files in os.walk(dst, topdown=False):
-                for name in files:
-                    os.unlink(os.path.join(directory, name))
-                for name in dirs:
-                    os.rmdir(os.path.join(directory, name))
-            os.rmdir(dst)
-        elif os.path.lexists(dst):
-            os.unlink(dst)
+        if os.path.lexists(dst) and not dst.is_dir():
+            os.unlink(dst)  # 只會是本次 git mv 搬過去的那一個一般檔
         self._remove_dirs(created)
         try:
             restored = r.head() == start and r.is_clean()

@@ -8,6 +8,7 @@ import os
 import secrets
 import sys
 import fcntl
+import io
 import subprocess
 import tempfile
 import threading
@@ -46,9 +47,15 @@ class ReadTools(StoreBase):
         text = self.store.guide('courses')
         self.assertIn('課程內容地圖', text)
         self.assertIn('build targets: slides', text)
+        # AI 開工叫 guide 就看得到：發布出錯先開網頁／掃 QR 核對，不盲目重試；回退步驟
+        self.assertIn('do NOT retry blindly', text)
+        self.assertIn('open the public page (or scan the QR', text)
+        self.assertIn('undo (mode=restore to the target step) -> build the needed targets -> publish', text)
+        self.assertIn('move: tracked regular files only', text)
         media = self.store.guide('self-media')
         self.assertIn('public: no', media)
         self.assertIn('stock-reports: 1 files', media)  # 沒有 LIVE-GUIDE 時給目錄摘要
+        self.assertNotIn('PUBLISH RULES', media)  # 自媒體不發布
 
     def test_list_hides_git_and_pages(self):
         text = self.store.list('courses', '', depth=2)
@@ -341,7 +348,7 @@ class McpHttp(unittest.TestCase):
             self.assertEqual(self.request('POST', f'/mcp/{self.token}', ping, {'Origin': origin})[0], 200)
         status, body, _ = self.request('POST', f'/mcp/{self.token}', [
             {'jsonrpc': '2.0', 'id': 7, 'method': 'ping'}, {'jsonrpc': '2.0', 'method': 'notifications/cancelled'}])
-        self.assertEqual((status, body), (200, [{'jsonrpc': '2.0', 'id': 7, 'result': {}}]))
+        self.assertEqual((status, body['error']['code']), (400, -32600))  # 不收 batch
         self.assertEqual(self.request('GET', '/healthz')[0], 200)
 
     def test_logs_never_contain_token_paths_or_content(self):
@@ -635,6 +642,75 @@ class PerOpHandoff(StoreBase):
                 self.assertIsNone(error)
         old = dict(requests[0], lock_fd=holder)  # 335ebf3d 的錯誤形狀
         self.assertEqual(module.parse(json.dumps(old).encode())[1], 'bad_request')
+
+
+class HaFinal(StoreBase):
+    """06:0x 裁決：不收 batch、move 只准已追蹤一般檔；兩項負件都證明沒有副作用。"""
+
+    def snapshot(self):
+        tree = sorted(str(p.relative_to(self.ws.courses)) for p in self.ws.courses.rglob('*') if '.git' not in p.parts)
+        return (git(self.ws.courses, 'rev-parse', 'HEAD').stdout, tree,
+                git(self.ws.courses, 'status', '--porcelain', '--ignored').stdout)
+
+    def test_batch_with_write_and_long_operation_is_rejected_before_any_dispatch(self):
+        token = secrets.token_urlsafe(32)
+        with contextlib.redirect_stderr(io.StringIO()):
+            httpd = mcp_server.make_server(self.ws.config, token, port=0)
+        threading.Thread(target=httpd.serve_forever, kwargs={'poll_interval': 0.05}, daemon=True).start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        dispatched = []
+        original = httpd.connector.handle
+        httpd.connector.handle = lambda message: dispatched.append(message) or original(message)
+        before = self.snapshot()
+        batch = json.dumps([
+            {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
+             'params': {'name': 'write', 'arguments': {'repo': 'courses', 'path': 'batch.md', 'content': 'x'}}},
+            {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call',
+             'params': {'name': 'publish', 'arguments': {'repo': 'courses', 'target': 'slow'}}},
+            {'jsonrpc': '2.0', 'id': 3, 'method': 'ping'}]).encode()
+        connection = http.client.HTTPConnection('127.0.0.1', httpd.server_address[1], timeout=30)
+        connection.request('POST', f'/mcp/{token}', body=batch, headers={'Content-Type': 'application/json'})
+        response = connection.getresponse()
+        body = json.loads(response.read())
+        connection.close()
+        self.assertEqual((response.status, body['error']['code']), (400, -32600))
+        self.assertEqual(body['error']['message'], 'batch requests are not supported')
+        self.assertEqual(dispatched, [])                       # 沒有任何元素被派發
+        self.assertFalse(self.ws.adapter_log.exists())          # 長操作沒有啟動
+        self.assertEqual(self.snapshot(), before)               # 內容、HEAD、忽略檔都沒變
+
+    def test_single_request_still_works_after_batch_rejection(self):
+        connector = mcp_server.Connector(self.store)
+        reply = connector.handle({'jsonrpc': '2.0', 'id': 9, 'method': 'tools/call',
+                                  'params': {'name': 'write', 'arguments': {'repo': 'courses', 'path': 'one.md',
+                                                                            'content': 'ok'}}})
+        self.assertFalse(reply['result']['isError'])
+        self.assertTrue((self.ws.courses / 'one.md').exists())
+
+    def test_move_rejects_directory_before_any_change_and_keeps_ignored_files(self):
+        notes = self.ws.courses / 'slides' / 'dist-ignored'
+        notes.mkdir()
+        (notes / 'local-note.html').write_text('not in git')     # 被 .gitignore 忽略的本機檔
+        before = self.snapshot()
+        for source in ('slides', 'slides/dist-ignored'):
+            with self.subTest(source=source):
+                self.assertCode('move_regular_files_only', self.store.move, 'courses', source, 'archive')
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual((notes / 'local-note.html').read_text(), 'not in git')
+        self.assertFalse((self.ws.courses / 'archive').exists())
+
+    def test_move_rejects_untracked_or_ignored_regular_files_and_renames_tracked_file(self):
+        (self.ws.courses / 'dist-ignored').mkdir()
+        (self.ws.courses / 'dist-ignored' / 'x.html').write_text('ignored')
+        before = self.snapshot()
+        self.assertCode('not_tracked', self.store.move, 'courses', 'dist-ignored/x.html', 'x.html')
+        self.assertEqual(self.snapshot(), before)
+        result = self.store.move('courses', 'slides/day2.md', 'slides/day-two.md')  # 相鄰正件
+        self.assertTrue(result['commit'])
+        self.assertTrue((self.ws.courses / 'slides/day-two.md').exists())
+        self.assertFalse((self.ws.courses / 'slides/day2.md').exists())
+        self.assertEqual((self.ws.courses / 'dist-ignored' / 'x.html').read_text(), 'ignored')
 
 
 class LockHandoff(unittest.TestCase):

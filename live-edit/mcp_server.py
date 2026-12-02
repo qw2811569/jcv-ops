@@ -88,7 +88,7 @@ TOOLS = [
          '別的修改／建置進行中會回 busy_try_later。逾時或結果不明時先看 history，不要直接重試。',
          {'repo': REPO, 'target': {'type': 'string'}}, ['repo', 'target']),
     tool('publish', '讓已改好的課程公開頁／遊戲／地圖在公開網址生效（只限 courses），回本次 release_id。'
-         '回退＝undo 到目標步驟後再 publish。忙碌回 busy_try_later；結果不明時先查，不要直接重試。',
+         '回錯誤時先開網頁（或掃 QR）核對目前內容／版本，不要直接重試；回退＝沒人改稿時 undo → build → publish。忙碌回 busy_try_later。',
          {'repo': {'type': 'string', 'enum': ['courses']}, 'target': {'type': 'string'}}, ['repo', 'target']),
     tool('qr', '產生指向公開網址的 QR 圖（只限 courses；只限外層已開放的落點）。',
          {'repo': {'type': 'string', 'enum': ['courses']}, 'target': {'type': 'string'}}, ['repo', 'target']),
@@ -342,10 +342,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(400, {'jsonrpc': '2.0', 'id': None, 'error': {'code': -32700, 'message': 'parse error'}})
         connector = self.server.connector
         if isinstance(message, list):
-            if not message or len(message) > 50:
-                return self.send_json(400, {'jsonrpc': '2.0', 'id': None, 'error': {'code': -32600, 'message': 'invalid batch'}})
-            replies = [r for r in (connector.handle(m) for m in message) if r is not None]
-            return self.send_json(200, replies) if replies else self.send_bytes(202)
+            # 不收 batch：一次請求只做一件事；整批在派發任何元素之前就拒絕。
+            return self.send_json(400, {'jsonrpc': '2.0', 'id': None,
+                                        'error': {'code': -32600, 'message': 'batch requests are not supported'}})
         reply = connector.handle(message)
         if reply is None:
             return self.send_bytes(202)
