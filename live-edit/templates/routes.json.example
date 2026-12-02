@@ -1,0 +1,62 @@
+{
+  "_comment": "OPS-54 公開路由 v1。依 live-edit-ops-contract-20261203.md 的 Courses 路由表（jcv-courses@ed718bca，待測非實機）逐路徑＋方法填寫。只放行明列項；上游 null = 未備，整條關閉。loopback 埠為原服務預期，安裝前由 HA 核實。秘密 MCP 只寫 /mcp/ 前綴，token 不在此檔。",
+  "public_origin": "https://mac-mini.taila0e378.ts.net",
+  "listen": {"host": "127.0.0.1", "port": 18470},
+  "max_body_bytes": 8388608,
+  "upstream_timeout": 60,
+  "login": {"credentials_file": null},
+  "upstreams": {
+    "mcp": "127.0.0.1:18471",
+    "game929": "127.0.0.1:8794",
+    "game929v2": "127.0.0.1:8797",
+    "pen": "127.0.0.1:8793",
+    "presenter": "127.0.0.1:8798",
+    "materials": null,
+    "industry_map": null
+  },
+  "routes": [
+    {"id": "mcp", "prefix": "/mcp/", "upstream": "mcp", "methods": ["POST", "GET", "DELETE"], "access": "public"},
+
+    {"id": "game929-pages", "upstream": "game929", "base": "/invest-class/game-929/", "methods": ["GET", "HEAD"], "access": "public",
+     "paths": ["", "player.html", "projection.html", "game.css", "game.js", "join-qr.svg"]},
+    {"id": "game929-host-page", "upstream": "game929", "base": "/invest-class/game-929/", "methods": ["GET", "HEAD"], "access": "login",
+     "paths": ["host.html"]},
+    {"id": "game929-state", "upstream": "game929", "base": "/invest-class/game-929/", "methods": ["GET"], "access": "public", "paths": ["api/state"]},
+    {"id": "game929-join", "upstream": "game929", "base": "/invest-class/game-929/", "methods": ["POST"], "access": "public", "paths": ["api/join"]},
+    {"id": "game929-me", "upstream": "game929", "base": "/invest-class/game-929/", "methods": ["GET"], "access": "app", "paths": ["api/me"]},
+    {"id": "game929-player-post", "upstream": "game929", "base": "/invest-class/game-929/", "methods": ["POST"], "access": "app",
+     "paths": ["api/order", "api/judgment"]},
+    {"id": "game929-host-api", "upstream": "game929", "base": "/invest-class/game-929/", "methods": ["GET"], "access": "app", "paths": ["api/host"]},
+    {"id": "game929-host-action", "upstream": "game929", "base": "/invest-class/game-929/", "methods": ["POST"], "access": "app", "paths": ["api/host/action"]},
+
+    {"id": "v2-pages", "upstream": "game929v2", "base": "/invest-class/game-929/real-v2/", "methods": ["GET", "HEAD"], "access": "public",
+     "paths": ["", "player.html", "projection.html", "game.css", "game.js", "join-qr.svg"]},
+    {"id": "v2-host-page", "upstream": "game929v2", "base": "/invest-class/game-929/real-v2/", "methods": ["GET", "HEAD"], "access": "login",
+     "paths": ["host.html"]},
+    {"id": "v2-state", "upstream": "game929v2", "base": "/invest-class/game-929/real-v2/", "methods": ["GET"], "access": "public", "paths": ["api/state"]},
+    {"id": "v2-join", "upstream": "game929v2", "base": "/invest-class/game-929/real-v2/", "methods": ["POST"], "access": "public", "paths": ["api/join"]},
+    {"id": "v2-me", "upstream": "game929v2", "base": "/invest-class/game-929/real-v2/", "methods": ["GET"], "access": "app", "paths": ["api/me"]},
+    {"id": "v2-player-post", "upstream": "game929v2", "base": "/invest-class/game-929/real-v2/", "methods": ["POST"], "access": "app",
+     "paths": ["api/order", "api/main/choice", "api/guess"]},
+    {"id": "v2-host-api", "upstream": "game929v2", "base": "/invest-class/game-929/real-v2/", "methods": ["GET"], "access": "app", "paths": ["api/host"]},
+    {"id": "v2-host-action", "upstream": "game929v2", "base": "/invest-class/game-929/real-v2/", "methods": ["POST"], "access": "app", "paths": ["api/host/action"]},
+
+    {"id": "pen-page", "upstream": "pen", "methods": ["GET", "HEAD"], "access": "public", "paths": ["/invest-class/materials/pen-market-game.html"]},
+    {"id": "pen-state", "upstream": "pen", "methods": ["GET"], "access": "public", "paths": ["/api/pen-game/state"]},
+    {"id": "pen-control-internal", "upstream": "pen", "methods": ["GET", "HEAD", "POST"], "access": "closed",
+     "_comment": "上游只檢同源，未有受控主持入口前只限內部",
+     "paths": ["/invest-class/materials/pen-game-control.html", "/api/pen-game/control", "/api/pen-game/action"]},
+
+    {"id": "presenter-pages", "upstream": "presenter", "base": "/invest-class/presenter-sync/", "methods": ["GET", "HEAD"], "access": "login",
+     "paths": ["deck.html", "notes.html"]},
+    {"id": "presenter-state", "upstream": "presenter", "base": "/invest-class/presenter-sync/", "methods": ["GET", "PUT"], "access": "app", "paths": ["api/state"]},
+    {"id": "presenter-notes", "upstream": "presenter", "base": "/invest-class/presenter-sync/", "methods": ["GET"], "access": "app", "paths": ["api/notes"]},
+
+    {"id": "materials", "upstream": "materials", "base": "/invest-class/materials/", "methods": ["GET", "HEAD"], "access": "public",
+     "_comment": "靜態發布根與 9/29 延伸頁清單待 P4 交付；上游 null 期間關閉",
+     "paths": ["course-hub.html", "classroom.html", "after-class.html", "market-observer.html", "arrival.html", "valuation-ai-ccl.html"]},
+    {"id": "industry-map", "upstream": "industry_map", "methods": ["GET", "HEAD"], "access": "login",
+     "_comment": "僅核可靜態副本＋登入；資料未備維持關閉",
+     "paths": ["/industry-map/"]}
+  ]
+}

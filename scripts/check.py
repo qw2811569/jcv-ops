@@ -69,6 +69,10 @@ def main():
     run([sys.executable, '-B', str(ROOT / 'imap-backup/test_macos.py')])
     run([sys.executable, '-B', str(ROOT / 'shared-context/shared-context.test.py')])
     run([sys.executable, '-B', str(ROOT / 'retention/test_retention.py')])
+    # OPS-54：只用暫存內容 git、本地 bare remote 與 loopback 假服務，不碰正式內容／launchd／Funnel。
+    run([sys.executable, '-B', str(ROOT / 'live-edit/tests/test_live_edit.py')])
+    run([sys.executable, '-B', str(ROOT / 'live-edit/tests/test_public_router.py')])
+    run([sys.executable, '-B', str(ROOT / 'live-edit/tests/test_sync_deploy.py')])
     # 這些既有案例只用隔離 fixture；不跑需要現役 profile 的歷史驗收案例。
     run([sys.executable, '-B', '-m', 'unittest', '-v',
          'test_autosync.AtomicMirror',
