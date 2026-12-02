@@ -315,6 +315,21 @@ class McpHttp(unittest.TestCase):
             self.assertNotIn(leak, logged)
 
 
+class McpPort(unittest.TestCase):
+    def test_mcp_refuses_pd_q002_and_entry_ports(self):
+        ws = Workspace()
+        self.addCleanup(ws.cleanup)
+        for port in (18080, 18081, 3000, 8088, 8443, 18200):
+            config = json.loads(json.dumps(ws.config))
+            config['server']['port'] = port
+            with self.subTest(port=port), self.assertRaises(ValueError):
+                mcp_server.make_server(config, 'x' * 40)
+        config = json.loads(json.dumps(ws.config))
+        config['server']['listen'] = '0.0.0.0'
+        with self.assertRaises(ValueError):
+            mcp_server.make_server(config, 'x' * 40, port=0)
+
+
 class TokenFile(unittest.TestCase):
     def test_token_file_must_be_private_and_valid(self):
         ws = Workspace()

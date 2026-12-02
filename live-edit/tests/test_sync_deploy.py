@@ -231,6 +231,7 @@ class SmokeMcp(unittest.TestCase):
             self.addCleanup(mcp.shutdown)
             routes = json.loads((Path(deploy.__file__).parent / 'templates' / 'routes.json.example').read_text())
             routes['upstreams']['mcp'] = f'127.0.0.1:{mcp.server_address[1]}'
+            routes['mcp_token_file'] = str(token_file)
             router = public_router.make_server(routes, port=0)
             threading.Thread(target=router.serve_forever, kwargs={'poll_interval': 0.05}, daemon=True).start()
             self.addCleanup(router.server_close)
@@ -242,6 +243,9 @@ class SmokeMcp(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertNotIn(token, out.getvalue())
         self.assertIn('"tools": 13', out.getvalue())
+        for target in ('127.0.0.1:18080', '127.0.0.1:3000', '127.0.0.1:8088', '10.0.0.1:18200'):
+            with self.assertRaises(SystemExit):
+                deploy.smoke_mcp(str(ws.write_config()), target)
 
 
 SERVE_8443 = {
@@ -271,12 +275,38 @@ class Preflight(unittest.TestCase):
         self.assertNotIn('8088', out)
         after = json.loads(json.dumps(SERVE_8443))
         after['TCP']['443'] = {'HTTPS': True}
-        after['Web']['mac-mini.taila0e378.ts.net:443'] = {'Handlers': {'/': {'Proxy': 'http://127.0.0.1:18470'}}}
+        after['Web']['mac-mini.taila0e378.ts.net:443'] = {'Handlers': {'/': {'Proxy': 'http://127.0.0.1:18200'}}}
         after['AllowFunnel']['mac-mini.taila0e378.ts.net:443'] = True
         code_after, out_after = self.run_preflight(after)
         after_summary = json.loads(out_after)
         self.assertEqual((code_after, after_summary['state']), (3, 'occupied'))
         self.assertEqual(after_summary['fingerprints']['8443'], summary['fingerprints']['8443'])
+        code_expect, out_expect = self.run_preflight(after, '--expect-443')
+        self.assertEqual((code_expect, json.loads(out_expect)['443_check']), (0, '443 -> 127.0.0.1:18200 only'))
+        self.assertNotIn('FAKEq002', out_expect)
+
+    def test_expect_443_rejects_pd_targets_extra_paths_and_missing_funnel(self):
+        def state(handlers, funnel=True):
+            data = json.loads(json.dumps(SERVE_8443))
+            data['TCP']['443'] = {'HTTPS': True}
+            data['Web']['mac-mini.taila0e378.ts.net:443'] = {'Handlers': handlers}
+            if funnel:
+                data['AllowFunnel']['mac-mini.taila0e378.ts.net:443'] = True
+            return data
+        for handlers in ({'/': {'Proxy': 'http://127.0.0.1:18080'}}, {'/': {'Proxy': 'http://127.0.0.1:3000'}},
+                         {'/': {'Proxy': 'http://127.0.0.1:8088'}}, {'/': {'Proxy': 'http://127.0.0.1:18081'}},
+                         {'/': {'Proxy': 'http://127.0.0.1:18200'}, '/pd': {'Proxy': 'http://127.0.0.1:18080'}},
+                         {'/': {'Path': '/Users'}}):
+            with self.subTest(handlers=handlers):
+                self.assertEqual(self.run_preflight(state(handlers), '--expect-443')[0], 3)
+        self.assertEqual(self.run_preflight(state({'/': {'Proxy': 'http://127.0.0.1:18200'}}, funnel=False),
+                                            '--expect-443')[0], 3)
+        self.assertEqual(self.run_preflight(SERVE_8443, '--expect-443')[0], 3)
+
+    def test_never_probes_pd_or_q002_ports(self):
+        for port in (18080, 18081, 3000, 8088, 8443):
+            with self.assertRaises(SystemExit):
+                self.run_preflight({}, '--port', f'127.0.0.1:{port}')
 
     def test_unknown_or_occupied_or_busy_port_stops(self):
         self.assertEqual(self.run_preflight('not json')[0], 3)

@@ -2,7 +2,7 @@
   "_comment": "OPS-54 連接器＋日同步設定。安裝到 ~/.config/jcv-live-edit/config.json（0600）。不含 token 值，只寫 token 檔路徑。adapter 由 HA 從各 repo 已審版本的 live-edit/adapter.py 安裝到內容樹外。target ID 待 courses／self-media 助理的 LIVE-GUIDE 定稿後填。",
   "server": {
     "listen": "127.0.0.1",
-    "port": 18471,
+    "port": 18201,
     "token_file": "~/.config/jcv-live-edit/mcp-token",
     "state_dir": "~/.local/state/jcv-live-edit",
     "public_origin": "https://mac-mini.taila0e378.ts.net"

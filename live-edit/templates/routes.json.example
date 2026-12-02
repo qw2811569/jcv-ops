@@ -1,12 +1,13 @@
 {
-  "_comment": "OPS-54 公開路由 v1。依 live-edit-ops-contract-20261203.md 的 Courses 路由表（jcv-courses@ed718bca，待測非實機）逐路徑＋方法填寫。只放行明列項；上游 null = 未備，整條關閉。loopback 埠為原服務預期，安裝前由 HA 核實。秘密 MCP 只寫 /mcp/ 前綴，token 不在此檔。",
+  "_comment": "OPS-54 公開路由 v1。依 live-edit-ops-contract-20261203.md 的 Courses 路由表（jcv-courses@ed718bca，待測非實機）逐路徑＋方法填寫。只放行明列項；上游 null = 未備，整條關閉。loopback 埠為原服務預期，安裝前由 HA 核實。Funnel 443 唯一目的地是本路由 127.0.0.1:18200；PD（18080、18081、3000）、Q002（8088、8443）禁作上游，載入即拒。MCP 只轉確切的 /mcp/<token>，token 由 mcp_token_file 載入，值不在此檔。",
   "public_origin": "https://mac-mini.taila0e378.ts.net",
-  "listen": {"host": "127.0.0.1", "port": 18470},
+  "listen": {"host": "127.0.0.1", "port": 18200},
+  "mcp_token_file": "~/.config/jcv-live-edit/mcp-token",
   "max_body_bytes": 8388608,
   "upstream_timeout": 60,
   "login": {"credentials_file": null},
   "upstreams": {
-    "mcp": "127.0.0.1:18471",
+    "mcp": "127.0.0.1:18201",
     "game929": "127.0.0.1:8794",
     "game929v2": "127.0.0.1:8797",
     "pen": "127.0.0.1:8793",
@@ -15,7 +16,7 @@
     "industry_map": null
   },
   "routes": [
-    {"id": "mcp", "prefix": "/mcp/", "upstream": "mcp", "methods": ["POST", "GET", "DELETE"], "access": "public"},
+    {"id": "mcp", "mcp_endpoint": true, "upstream": "mcp", "methods": ["POST", "GET", "DELETE"], "access": "public"},
 
     {"id": "game929-pages", "upstream": "game929", "base": "/invest-class/game-929/", "methods": ["GET", "HEAD"], "access": "public",
      "paths": ["", "player.html", "projection.html", "game.css", "game.js", "join-qr.svg"]},
@@ -42,10 +43,12 @@
     {"id": "v2-host-action", "upstream": "game929v2", "base": "/invest-class/game-929/real-v2/", "methods": ["POST"], "access": "app", "paths": ["api/host/action"]},
 
     {"id": "pen-page", "upstream": "pen", "methods": ["GET", "HEAD"], "access": "public", "paths": ["/invest-class/materials/pen-market-game.html"]},
-    {"id": "pen-state", "upstream": "pen", "methods": ["GET"], "access": "public", "paths": ["/api/pen-game/state"]},
+    {"id": "pen-state", "upstream": "pen", "methods": ["GET"], "access": "public",
+     "_comment": "P4 公開頁用新同源路徑；定點映射到課程內部舊路徑 /api/pen-game/state。根 /api/* 不公開",
+     "paths": ["/invest-class/api/pen-game/state"], "upstream_path": "/api/pen-game/state"},
     {"id": "pen-control-internal", "upstream": "pen", "methods": ["GET", "HEAD", "POST"], "access": "closed",
-     "_comment": "上游只檢同源，未有受控主持入口前只限內部",
-     "paths": ["/invest-class/materials/pen-game-control.html", "/api/pen-game/control", "/api/pen-game/action"]},
+     "_comment": "上游只檢同源，未有受控主持入口前只限內部；根 /api/pen-game/control、action 不在表＝404",
+     "paths": ["/invest-class/materials/pen-game-control.html"]},
 
     {"id": "presenter-pages", "upstream": "presenter", "base": "/invest-class/presenter-sync/", "methods": ["GET", "HEAD"], "access": "login",
      "paths": ["deck.html", "notes.html"]},

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""OPS-54 公開入口：Funnel 443 → 本路由（loopback）→ 逐路徑＋方法轉到各 loopback 服務。
+"""OPS-54 公開入口：Funnel 443 → 本路由 127.0.0.1:18200 → 逐路徑＋方法轉到課程 loopback 服務。
 
-預設拒絕：只有路由表明列的「精確路徑＋方法」才轉送；唯一前綴路由是 /mcp/，只能轉到 MCP。
-不兜底任何整個前綴或 /；不占用、不替換 18080。
+預設拒絕：只有路由表明列的「精確路徑＋方法」才轉送，公開路徑只能在 /invest-class/ 或 /industry-map/ 底下；
+MCP 只轉「確切的」/mcp/<token>（路由載入同一個 token 檔比對），其他 /mcp/ 子路徑一律 404。
+不兜底任何前綴或 /。PD（18080、18081、3000）、Q002（8088、8443）不得作為上游，設定載入時即拒絕。
 
 存取模式：
 - public：公開（學生頁、輪詢狀態、加入遊戲）。
@@ -30,6 +31,11 @@ from urllib.parse import urlsplit
 METHODS = ('GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS')
 ACCESS = ('public', 'app', 'login', 'closed')
 MCP_PREFIX = '/mcp/'
+ENTRY_PORT = 18200  # Funnel 443 的唯一目的地（HA 12/3 更正）
+# PD 靜態（18080）、PD 區網登入（18081）、PD API（3000）、Q002 bridge（8088）、Funnel 8443：永不公開、不轉送。
+FORBIDDEN_PORTS = frozenset({18080, 18081, 3000, 8088, 8443})
+PUBLIC_PREFIXES = ('/invest-class/', '/industry-map/')
+TOKEN_RE = re.compile(r'^[A-Za-z0-9_-]{32,256}$')
 HOP_BY_HOP = {'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te',
               'trailer', 'trailers', 'transfer-encoding', 'upgrade', 'proxy-connection'}
 LOOPBACK_HOSTS = ('127.0.0.1', '::1', 'localhost')
@@ -93,9 +99,23 @@ def check_basic(header, users):
 
 
 class Route:
-    def __init__(self, rid, path, methods, access, upstream, is_prefix=False):
+    def __init__(self, rid, path, methods, access, upstream, upstream_path=None, is_mcp=False):
         self.id, self.path, self.methods, self.access = rid, path, tuple(methods), access
-        self.upstream, self.is_prefix = upstream, is_prefix
+        self.upstream, self.upstream_path, self.is_mcp = upstream, upstream_path or path, is_mcp
+
+
+def load_token(path):
+    try:
+        info = os.lstat(path)
+    except OSError:
+        raise ConfigError('MCP token file missing')
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ConfigError('MCP token file must be a 0600 regular file owned by this user')
+    with open(path, encoding='ascii') as handle:
+        token = handle.read().strip()
+    if not TOKEN_RE.fullmatch(token):
+        raise ConfigError('MCP token file content is not a valid token')
+    return token
 
 
 def parse_upstream(value):
@@ -107,7 +127,15 @@ def parse_upstream(value):
     port = int(port)
     if not 0 < port < 65536:
         raise ConfigError('bad upstream port')
+    if port in FORBIDDEN_PORTS or port == ENTRY_PORT:
+        raise ConfigError('upstream port is forbidden (PD / Q002 / entry itself)')
     return host.strip('[]'), port
+
+
+def _clean_path(full):
+    return (isinstance(full, str) and full.startswith('/') and '//' not in full and '/./' not in full
+            and '/../' not in full and not full.endswith('/..') and not full.endswith('/.')
+            and PATH_CHARS.match(full) is not None and '%' not in full)
 
 
 def load_routes(data):
@@ -119,16 +147,18 @@ def load_routes(data):
     if parts.scheme != 'https' or not parts.hostname or parts.path not in ('', '/'):
         raise ConfigError('public_origin must be https://host')
     listen = data.get('listen', {})
-    listen_host, listen_port = listen.get('host', '127.0.0.1'), int(listen.get('port', 18470))
+    listen_host, listen_port = listen.get('host', '127.0.0.1'), int(listen.get('port', ENTRY_PORT))
     if listen_host not in LOOPBACK_HOSTS:
         raise ConfigError('router must listen on loopback only')
+    if listen_port != ENTRY_PORT:
+        raise ConfigError('router must listen on 127.0.0.1:18200 (the only Funnel 443 target)')
     upstreams = {}
     for name, value in (data.get('upstreams') or {}).items():
         parsed = parse_upstream(value)
         if parsed and parsed[1] == listen_port:
             raise ConfigError('upstream must not point back at the router')
         upstreams[name] = parsed
-    exact, prefixes, ids = {}, [], set()
+    exact, mcp_route, ids = {}, None, set()
     for entry in data.get('routes', []):
         rid = entry.get('id')
         if not isinstance(rid, str) or not re.fullmatch(r'[a-z0-9][a-z0-9._-]{0,63}', rid) or rid in ids:
@@ -147,33 +177,38 @@ def load_routes(data):
         if upstream is None:
             access = 'closed'
         if 'prefix' in entry:
-            if entry['prefix'] != MCP_PREFIX or upstream_name != 'mcp' or 'paths' in entry:
-                raise ConfigError('only the /mcp/ prefix route is allowed; everything else must be exact paths')
-            prefixes.append(Route(rid, MCP_PREFIX, methods, access, upstream, True))
+            raise ConfigError(f'{rid}: prefix routes are not allowed; list exact paths')
+        if entry.get('mcp_endpoint') is True:
+            if upstream_name != 'mcp' or mcp_route is not None or 'paths' in entry or 'base' in entry \
+                    or access != 'public' and upstream is not None:
+                raise ConfigError('exactly one mcp_endpoint route to the mcp upstream is allowed')
+            mcp_route = Route(rid, MCP_PREFIX + '<secret>', methods, access, upstream, is_mcp=True)
             continue
+        if upstream_name == 'mcp':
+            raise ConfigError('mcp upstream is only reachable through the mcp_endpoint route')
         base = entry.get('base', '')
         paths = entry.get('paths') or []
         if not paths:
             raise ConfigError(f'{rid}: paths required')
-        if upstream_name == 'mcp':
-            raise ConfigError('mcp upstream is only reachable through the /mcp/ prefix route')
+        upstream_path = entry.get('upstream_path')
+        if upstream_path is not None and (len(paths) != 1 or not _clean_path(upstream_path)):
+            raise ConfigError(f'{rid}: upstream_path needs exactly one public path and a clean absolute path')
         for suffix in paths:
-            full = base + suffix
-            if (not isinstance(full, str) or not full.startswith('/') or full == '/'
-                    or full.startswith(MCP_PREFIX) or '//' in full or '/./' in full or '/../' in full
-                    or full.endswith('/..') or not PATH_CHARS.match(full) or '%' in full):
-                raise ConfigError(f'{rid}: bad path')
+            full = base + suffix if isinstance(suffix, str) and isinstance(base, str) else None
+            if not _clean_path(full) or not full.startswith(PUBLIC_PREFIXES):
+                raise ConfigError(f'{rid}: public paths must be exact paths under /invest-class/ or /industry-map/')
             for method in methods:
                 key = (full, method)
                 if key in exact:
                     raise ConfigError(f'{rid}: path+method already routed by {exact[key].id}')
-                exact[key] = Route(rid, full, methods, access, upstream)
+                exact[key] = Route(rid, full, methods, access, upstream, upstream_path)
     accept_hosts = data.get('accept_hosts') or [parts.hostname.lower()]
     if not all(isinstance(h, str) and re.fullmatch(r'[a-z0-9.-]+', h) for h in accept_hosts):
         raise ConfigError('accept_hosts must be plain host names')
     return {'origin': origin.rstrip('/'), 'host': parts.hostname.lower(), 'accept_hosts': set(accept_hosts),
             'listen': (listen_host, listen_port),
-            'exact': exact, 'prefixes': prefixes,
+            'exact': exact, 'mcp': mcp_route,
+            'mcp_token_file': data.get('mcp_token_file'),
             'max_body': int(data.get('max_body_bytes', 8 * 1024 * 1024)),
             'timeout': float(data.get('upstream_timeout', 60)),
             'credentials_file': (data.get('login') or {}).get('credentials_file')}
@@ -183,12 +218,15 @@ def summarize(table):
     """非秘密路由摘要（給操作卡核對；MCP 只寫前綴）。"""
     rows = {}
     for (path, method), route in table['exact'].items():
-        rows.setdefault((route.id, path, route.access,
-                         '-' if route.upstream is None else '%s:%d' % route.upstream), []).append(method)
+        target = '-' if route.upstream is None else '%s:%d' % route.upstream
+        if route.upstream is not None and route.upstream_path != route.path:
+            target += route.upstream_path
+        rows.setdefault((route.id, path, route.access, target), []).append(method)
     lines = [f'{rid}\t{path}\t{",".join(sorted(methods))}\t{access}\t{up}'
              for (rid, path, access, up), methods in sorted(rows.items(), key=lambda kv: kv[0][1])]
-    for route in table['prefixes']:
-        lines.append(f'{route.id}\t{route.path}<secret>\t{",".join(route.methods)}\t{route.access}\t'
+    route = table['mcp']
+    if route:
+        lines.append(f'{route.id}\t{route.path}\t{",".join(route.methods)}\t{route.access}\t'
                      + ('-' if route.upstream is None else '%s:%d' % route.upstream))
     return '\n'.join(lines)
 
@@ -227,9 +265,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def match(self, path):
         table = self.server.table
-        for route in table['prefixes']:
-            if path.startswith(route.path) and len(path) > len(route.path):
+        if path.startswith(MCP_PREFIX):
+            route, token = table['mcp'], self.server.mcp_token
+            if route is None or token is None:
+                return None, ()
+            if hmac.compare_digest(path.encode(), (MCP_PREFIX + token).encode()):
                 return route, route.methods
+            return None, ()
         candidates = [r for (p, m), r in table['exact'].items() if p == path]
         if not candidates:
             return None, ()
@@ -260,7 +302,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.plain(404, route.id)
         if self.command not in route.methods:
             return self.plain(405, route.id, [('Allow', ', '.join(route.methods))])
-        if route.is_prefix and query:
+        if route.is_mcp and query:
             return self.plain(404, route.id)
         if (self.headers.get('Upgrade') or '').strip():
             return self.plain(400, route.id)  # 路由表沒有 WebSocket；一律不升級。
@@ -274,7 +316,8 @@ class Handler(BaseHTTPRequestHandler):
             body = self.read_request_body()
         except ValueError as error:
             return self.plain(error.args[0], route.id)
-        self.forward(route, raw, body)
+        target = (path if route.is_mcp else route.upstream_path) + ('?' + query if query else '')
+        self.forward(route, target, body)
 
     def read_request_body(self):
         transfer = [v.strip().lower() for v in self.headers.get_all('Transfer-Encoding') or []]
@@ -397,7 +440,13 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def make_server(data, port=None):
+    """port 只供離線測試用臨時埠；正式設定一律 18200。"""
     table = load_routes(data)
+    mcp_token = None
+    if table['mcp'] is not None and table['mcp'].upstream is not None:
+        if not table['mcp_token_file']:
+            raise ConfigError('mcp_endpoint route needs mcp_token_file')
+        mcp_token = load_token(os.path.expanduser(table['mcp_token_file']))
     users = None
     if table['credentials_file']:
         users = load_credentials(os.path.expanduser(table['credentials_file']))
@@ -409,7 +458,7 @@ def make_server(data, port=None):
         daemon_threads = True
 
     httpd = Server((host, listen_port if port is None else port), Handler)
-    httpd.table, httpd.users = table, users
+    httpd.table, httpd.users, httpd.mcp_token = table, users, mcp_token
     return httpd
 
 
@@ -423,6 +472,9 @@ def main(argv=None):
     if args.check:
         table = load_routes(data)
         print(summarize(table))
+        if table['mcp'] is not None and table['mcp'].upstream is not None:
+            load_token(os.path.expanduser(table['mcp_token_file'] or '/nonexistent'))
+            print('mcp: exact endpoint only (token file ok; value not printed)')
         credentials = table['credentials_file']
         if credentials:
             load_credentials(os.path.expanduser(credentials))
@@ -430,7 +482,7 @@ def main(argv=None):
         return
     httpd = make_server(data)
     log(route='-', event='start', listen='%s:%d' % httpd.server_address[:2],
-        routes=len({r.id for r in httpd.table['exact'].values()}) + len(httpd.table['prefixes']))
+        routes=len({r.id for r in httpd.table['exact'].values()}) + (1 if httpd.table['mcp'] else 0))
     httpd.serve_forever()
 
 

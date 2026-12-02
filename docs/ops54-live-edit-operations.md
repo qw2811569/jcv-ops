@@ -4,7 +4,9 @@
 
 - 時段：不要在 12/4 15:00–16:30（台北）安裝、重啟或跑重工作。
 - 前提：OPS-54 PR 已通過 CI 與獨立審查並合併；記下合併後 commit `$SHA`。
-- 不動：Funnel 8443（Q002）、`127.0.0.1:18080` 共用入口、Podcast、IMAP、PD。不用 `tailscale funnel reset`、`tailscale serve reset`。
+- 公開入口（HA 12/3 更正）：Funnel 443 的**唯一**目的地是本案路由 `127.0.0.1:18200`。`18080` 是 PD 靜態服務，不是共用入口。
+- 禁止：`18080`、`18081`、`3000`、`8088` 不得作 Funnel 目的地或路由上游，也不對它們做任何探測（`curl`、`lsof`、`nc` 都不做）；程式在載入設定時就拒絕這些埠與 8443。
+- 不動：Funnel 8443（Q002）、Podcast、IMAP、PD。不用 `tailscale funnel reset`、`tailscale serve reset`。
 - 秘密：MCP token 只在 `~/.config/jcv-live-edit/mcp-token`（0600）。不要 `cat` 到對話、收據、log 或截圖；收據只寫路徑。`tailscale serve status --json` 的原始輸出含 Q002 秘密路徑，只存進 0700 備份資料夾，不貼出；要比對時用 `deploy.py preflight` 的指紋摘要。
 
 ## 0. 固定名稱與位置
@@ -21,7 +23,7 @@
 | adapter | `~/.local/share/jcv-live-edit/adapters/{courses,self-media}/`（各 repo 已審 SHA 的匯出；入口 `live-edit/adapter.py`） |
 | 內容 git | `~/app/jcv-live/courses`、`~/app/jcv-live/self-media`（由 courses／self-media 助理建立） |
 | launchd label | `com.jcv.live-edit.mcp`、`com.jcv.live-edit.router`、`com.jcv.live-edit.sync` |
-| loopback 映射 | Funnel 443 → `127.0.0.1:18470`（router）；router `/mcp/` → `127.0.0.1:18471`（MCP）；課程各路徑 → 路由表的上游埠（8794／8797／8793／8798，安裝前核實） |
+| loopback 映射 | Funnel 443 → `127.0.0.1:18200`（router，唯一目的地）；router 只把確切的 `/mcp/<token>` → `127.0.0.1:18201`（MCP）；課程各路徑 → 路由表的上游埠（8794／8797／8793／8798，安裝前核實）；`/invest-class/api/pen-game/state` 定點映射到 8793 的 `/api/pen-game/state`。其餘一律 404，根 `/api/*` 不公開 |
 
 LaunchAgent 跑在使用者 GUI 工作階段（`gui/<uid>`）：mac-mini 重開後要**該帳號登入**（自動登入）才會起來。Funnel 用 `--bg` 設定會由 tailscaled 保存，重開後仍在；router 沒起來時公開路徑回 502。
 
@@ -47,14 +49,13 @@ tailscale funnel --help 2>&1 | grep -E -- '--https|--bg'
 # 1c 現有 serve/funnel 設定：原始檔只進備份；摘要不含路徑
 tailscale serve status --json > "$BK/serve-before.json"; chmod 600 "$BK/serve-before.json"
 python3 -B "$STAGE/live-edit/deploy.py" preflight --serve-json "$BK/serve-before.json" \
-  --port 127.0.0.1:18470 --port 127.0.0.1:18471 | tee "$BK/preflight-before.txt"
+  --port 127.0.0.1:18200 --port 127.0.0.1:18201 | tee "$BK/preflight-before.txt"
 ```
 
-`preflight` 結果必須 `"safe_to_add_443": true`、`"state": "free"`、兩個本案埠 `free`；記下 `fingerprints`（含 `8443`）。退出碼 3（443 已有設定、格式不明、埠被占用）就停，不要覆蓋。
+`preflight` 結果必須 `"safe_to_add_443": true`、`"state": "free"`、兩個本案埠 `free`；記下 `fingerprints`（含 `8443`）。退出碼 3（443 已有設定、格式不明、18200／18201 被占用）就停，不要覆蓋。`--port` 只接受本案埠，給 PD／Q002 埠會直接拒絕。
 
 ```sh
-# 1d 既有服務現況（只看有沒有在聽，不改）
-/usr/sbin/lsof -nP -iTCP:18080 -sTCP:LISTEN | tee "$BK/lsof-18080-before.txt"
+# 1d 課程上游現況（只看課程服務埠；不碰 PD／Q002 的埠）
 for p in 8793 8794 8797 8798; do /usr/sbin/lsof -nP -iTCP:$p -sTCP:LISTEN >/dev/null && echo "$p listening" || echo "$p NOT listening"; done
 ```
 
@@ -74,11 +75,12 @@ python3 -B "$APP/deploy.py" init-token "$CONF/mcp-token"     # 只印路徑
 
 編輯 `config.json`：
 
+- `server.port` 保持 `18201`（程式拒絕 18200 與 PD／Q002 埠）。
 - `repos.*.adapter`：指向各 repo 已審 SHA 匯出後的 `live-edit/adapter.py`（放在內容樹外；程式會拒絕內容樹內的 adapter）。
 - `repos.*.targets`：照各 repo `LIVE-GUIDE.md` 的 build／publish／qr target ID 填；自媒體只能填 `build`。
 - `sync.repos.*`：見第 6 節；首次安裝保持 `enabled: false`。
 
-編輯 `routes.json`：只改 `upstreams` 的埠（依 1d 核實）。素材頁與 `/industry-map/` 的上游維持 `null`（整條關閉），等 P4 交靜態發布根與產物清單、HA 確認後再填。不要新增前綴或 `/`；程式會拒絕。
+編輯 `routes.json`：只改課程 `upstreams` 的埠（依 1d 核實）；`listen` 固定 `127.0.0.1:18200`、`mcp_token_file` 指向上面的 token 檔（路由只拿來比對確切端點，不記錄）。素材頁與 `/industry-map/` 的上游維持 `null`（整條關閉），等 P4 交靜態發布根與產物清單、HA 確認後再填。程式會拒絕：前綴路由、`/`、不在 `/invest-class/`／`/industry-map/` 底下的公開路徑（含根 `/api/*`）、非 loopback 上游、18080／18081／3000／8088／8443 上游、18200 以外的監聽埠。
 
 路由層登入（講者頁 `deck.html`、`notes.html`，兩款遊戲 `host.html`，日後地圖）：沒設定帳號檔時這些路徑一律 404。要開時：
 
@@ -87,7 +89,7 @@ python3 -B "$APP/deploy.py" add-login "$CONF/logins" speaker   # 互動輸入密
 # 再把 routes.json 的 "login": {"credentials_file": "~/.config/jcv-live-edit/logins"}
 ```
 
-pen-game 主持控制（`pen-game-control.html`、`/api/pen-game/control`、`/api/pen-game/action`）在範本裡是 `closed`；有受控主持入口前不要改。
+pen-game 主持控制頁 `pen-game-control.html` 在範本裡是 `closed`，`/api/pen-game/control`、`/api/pen-game/action` 根本不在表上（404）；有受控主持入口前不要改。
 
 核對：
 
@@ -96,7 +98,7 @@ python3 -B "$APP/deploy.py" check-config "$CONF/config.json"      # 要 config O
 python3 -B "$APP/public_router.py" --config "$CONF/routes.json" --check | tee "$BK/routes-summary.txt"
 ```
 
-`routes-summary.txt` 逐行對 `tools/handoff/live-edit-ops-contract-20261203.md` 的 Courses 路由表（路徑、方法、權限、上游）；MCP 只顯示 `/mcp/<secret>`。
+`routes-summary.txt` 逐行對 `tools/handoff/live-edit-ops-contract-20261203.md` 的 Courses 路由表（路徑、方法、權限、上游）；MCP 只顯示 `/mcp/<secret>`，摘要裡不應出現 18080／18081／3000／8088／8443。
 
 ## 3. LaunchAgent
 
@@ -114,11 +116,13 @@ for l in mcp router sync; do launchctl bootstrap gui/$(id -u) ~/Library/LaunchAg
 本機驗證（尚未開 Funnel）：
 
 ```sh
-curl -s http://127.0.0.1:18471/healthz                                   # {"ok":true}
+curl -s http://127.0.0.1:18201/healthz                                   # {"ok":true}
 H='Host: mac-mini.taila0e378.ts.net'
-for p in / /invest-class/ /private/notes.md /self-media/ /invest-class/materials/pen-game-control.html; do
-  printf '%s %s\n' "$(curl -s -o /dev/null -w '%{http_code}' -H "$H" "http://127.0.0.1:18470$p")" "$p"; done   # 全部 404
-curl -s -o /dev/null -w '%{http_code}\n' -H "$H" http://127.0.0.1:18470/invest-class/game-929/real-v2/player.html  # 上游有跑時 200
+for p in / /invest-class/ /api/pen-game/state /api/ /mcp/ /mcp/not-the-token /private/notes.md /self-media/ \
+         /invest-class/materials/pen-game-control.html /invest-class/game-929/host.html; do
+  printf '%s %s\n' "$(curl -s -o /dev/null -w '%{http_code}' -H "$H" "http://127.0.0.1:18200$p")" "$p"; done   # 全部 404（host.html 設帳號後 401）
+curl -s -o /dev/null -w '%{http_code}\n' -H "$H" http://127.0.0.1:18200/invest-class/game-929/real-v2/player.html  # 上游有跑時 200
+curl -s -o /dev/null -w '%{http_code}\n' -H "$H" http://127.0.0.1:18200/invest-class/api/pen-game/state           # 上游有跑時 200
 python3 -B "$APP/deploy.py" smoke-mcp "$CONF/config.json"                # 兩步 200、tools 13；不印 token
 tail -n 5 ~/Library/Logs/jcv-live-edit/router.err.log                    # 只有 route/method/status/ms
 ```
@@ -128,17 +132,18 @@ tail -n 5 ~/Library/Logs/jcv-live-edit/router.err.log                    # 只�
 只有第 1 節 `state: free` 時才做：
 
 ```sh
-tailscale funnel --bg --https=443 http://127.0.0.1:18470
+tailscale funnel --bg --https=443 http://127.0.0.1:18200
 tailscale serve status --json > "$BK/serve-after.json"; chmod 600 "$BK/serve-after.json"
-python3 -B "$APP/deploy.py" preflight --serve-json "$BK/serve-after.json" --allow-busy | tee "$BK/preflight-after.txt"
+python3 -B "$APP/deploy.py" preflight --serve-json "$BK/serve-after.json" --expect-443 --allow-busy \
+  --port 127.0.0.1:18200 --port 127.0.0.1:18201 | tee "$BK/preflight-after.txt"
 ```
 
-`preflight-after` 應是 `state: occupied`（443 現在是本案），而 `fingerprints` 裡 8443 及其他既有埠的值必須與 `preflight-before` **完全相同**；不同就立刻走第 8 節回退並回報。`lsof` 18080 結果也應與安裝前一致。
+`preflight-after` 退出碼要 0，`443_check` 要是 `443 -> 127.0.0.1:18200 only`（443 只有 `/` 一條、目的地正是 18200、Funnel 已開）；`fingerprints` 裡 8443 及其他既有埠的值必須與 `preflight-before` **完全相同**。任何一項不符就立刻走第 8 節回退並回報。
 
 外網驗證（手機關 Wi-Fi 用行動網路）：
 
-- 200：`/invest-class/game-929/real-v2/player.html`、`/invest-class/game-929/player.html`、`/invest-class/materials/pen-market-game.html`、`/api/pen-game/state`。
-- 404：`/`、`/invest-class/`、`/invest-class/materials/pen-game-control.html`、`/industry-map/`（資料未備）、任一私稿路徑。
+- 200：`/invest-class/game-929/real-v2/player.html`、`/invest-class/game-929/player.html`、`/invest-class/materials/pen-market-game.html`、`/invest-class/api/pen-game/state`。
+- 404：`/`、`/invest-class/`、`/api/pen-game/state`、`/api/`、`/mcp/`、`/invest-class/materials/pen-game-control.html`、`/industry-map/`（資料未備）、任一私稿或自媒體路徑。
 - 401（設了帳號檔後）：`/invest-class/presenter-sync/deck.html`；登入後 200。未設帳號檔則 404。
 - 錯方法：`curl -X POST .../invest-class/game-929/api/state` → 405。
 
@@ -169,7 +174,7 @@ python3 -B "$APP/deploy.py" preflight --serve-json "$BK/serve-after.json" --allo
 - 公開課程網址（實測可開的清單）與 404／401／405 抽測結果。
 - launchd label 三個與 `launchctl print` 狀態（running／last exit）。
 - token 檔**路徑**（不是值）；登入帳號檔路徑（若有）。
-- `preflight-before`／`preflight-after` 的 8443 與其他埠指紋是否一致；18080 前後一致。
+- `preflight-after` 的 `443_check` 結果；`preflight-before`／`preflight-after` 的 8443 與其他埠指紋是否一致。
 - claude.ai、ChatGPT 各自的實際測試步驟與結果。
 - 多支手機同時掃 QR 遊玩一次（人數、v2／第一版、有無錯誤）。
 - 需登入頁：匿名被拒、登入可開；私稿與自媒體路徑 404。
@@ -191,7 +196,7 @@ for l in sync router mcp; do launchctl bootout gui/$(id -u)/com.jcv.live-edit.$l
 
 - 若 443 在安裝前就不是 free，本案根本不該安裝；不要用 `off` 或 reset 去動別人的設定。
 - 內容 git、設定、token 檔保留不刪（要撤銷連接器就把 token 檔移到 `$BK`）。
-- 只撤 MCP、保留遊戲公開：只 `bootout com.jcv.live-edit.mcp`；router 對 `/mcp/` 會回 502。
+- 只撤 MCP、保留遊戲公開：只 `bootout com.jcv.live-edit.mcp`；router 對確切端點回 502，其他 `/mcp/` 路徑仍 404。
 - 只撤某條公開路由：把 `routes.json` 該上游設 `null`（整條關閉）後 `launchctl kickstart -k gui/$(id -u)/com.jcv.live-edit.router`。
 
 ## 未驗證的部署前提（待 HA）
@@ -200,4 +205,4 @@ for l in sync router mcp; do launchctl bootout gui/$(id -u)/com.jcv.live-edit.$l
 - tailscaled 自身是否記錄請求路徑（本案程式不記；Tailscale 端未實測）。
 - 課程各上游埠、登入／房間驗證在真實服務上的行為；多手機同時遊玩。
 - 兩個客戶端對無狀態 Streamable HTTP（JSON 回應、無 SSE）的實際相容性。
-- `18080` 共用入口：本案不經過也不修改它；若日後要把公開路由併入 18080，需要它能做到逐路徑＋方法、預設拒絕、記錄不含路徑，另案交整合需求。
+- 18200／18201 在安裝當下仍空（12/3 04:0x HA 查過 18200–18209 全空；以 1c 的 `preflight` 為準）。

@@ -5,8 +5,8 @@
 | 檔案 | 作用 |
 |---|---|
 | `store.py` | 內容操作層：路徑規則、隔離 git、每 repo 序列化、每次修改一個 commit、受信 adapter 呼叫 |
-| `mcp_server.py` | 無狀態 Streamable HTTP MCP（`POST /mcp/<token>`），工具 `guide/list/search/read/replace/write/move/delete/history/undo/build/publish/qr` |
-| `public_router.py` | Funnel 443 後面的公開路由：逐「精確路徑＋方法」轉到 loopback 服務，預設拒絕 |
+| `mcp_server.py` | `127.0.0.1:18201`，無狀態 Streamable HTTP MCP（`POST /mcp/<token>`），工具 `guide/list/search/read/replace/write/move/delete/history/undo/build/publish/qr` |
+| `public_router.py` | Funnel 443 唯一目的地 `127.0.0.1:18200`：逐「精確路徑＋方法」轉課程 loopback 服務，只轉確切 `/mcp/<token>`，其餘 404；拒絕 PD／Q002 埠（18080、18081、3000、8088、8443）作上游 |
 | `daily_sync.py` | 各內容 git 只 fast-forward 推到自己 GitHub repo 的 `refs/heads/live` |
 | `deploy.py` | `init-token`、`add-login`、`render-launchd`、`check-plists`、`check-config`、`preflight` |
 | `templates/` | `config.json.example`（連接器＋同步）、`routes.json.example`（依 Courses 路由表） |

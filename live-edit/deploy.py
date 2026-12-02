@@ -8,6 +8,7 @@
   check-plists DIR           靜態驗證 plist（標籤、loopback、無秘密、路徑在安裝目錄）。
   check-config CONFIG        載入連接器設定，逐一核對內容 git（本地設定白名單、乾淨工作樹、adapter 位置）。
   smoke-mcp CONFIG           經本機路由打 initialize＋tools/list；只印狀態碼、協定版本、工具數，不印網址或 token。
+  preflight --expect-443     安裝後核對 443 只有 / → http://127.0.0.1:18200（其他埠只比指紋）。
   preflight ...              讀 `tailscale serve status --json` 的輸出，判斷 443 是否可安全新增；
                              只印非秘密摘要與既有設定指紋（含 8443），未知格式或已占用即停。
 """
@@ -32,6 +33,7 @@ LABELS = {
     'sync': 'com.jcv.live-edit.sync',
 }
 FUNNEL_PORT = '443'
+ENTRY = 'http://127.0.0.1:18200'
 
 
 def init_token(path):
@@ -169,7 +171,7 @@ def check_config(path):
     return problems
 
 
-def smoke_mcp(config_path, router='127.0.0.1:18470', host='mac-mini.taila0e378.ts.net'):
+def smoke_mcp(config_path, router='127.0.0.1:18200', host='mac-mini.taila0e378.ts.net'):
     import http.client
     import store
     config = store.load_config(config_path)
@@ -178,6 +180,8 @@ def smoke_mcp(config_path, router='127.0.0.1:18470', host='mac-mini.taila0e378.t
     with open(token_file, encoding='ascii') as handle:
         token = handle.read().strip()
     address, _, port = router.rpartition(':')
+    if int(port) in public_router.FORBIDDEN_PORTS or address not in ('127.0.0.1', 'localhost'):
+        raise SystemExit('refuse: smoke target must be the loopback entry, never PD / Q002 ports')
     results = []
     for message in ({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize',
                      'params': {'protocolVersion': '2025-06-18', 'capabilities': {},
@@ -252,6 +256,23 @@ def analyze_serve_status(data, host):
     return not occupied, summary
 
 
+def check_443_target(data, host):
+    """安裝後核對：443 只有本案一條 / → http://127.0.0.1:18200，且已開 Funnel；不印其他埠內容。"""
+    if not isinstance(data, dict):
+        return False, 'unknown_format'
+    tcp = (data.get('TCP') or {}).get(FUNNEL_PORT)
+    web = {k: v for k, v in (data.get('Web') or {}).items() if isinstance(k, str) and k.endswith(':' + FUNNEL_PORT)}
+    funnel = {k: v for k, v in (data.get('AllowFunnel') or {}).items() if isinstance(k, str) and k.endswith(':' + FUNNEL_PORT)}
+    if not isinstance(tcp, dict) or not tcp.get('HTTPS') or set(tcp) - {'HTTPS'}:
+        return False, '443_tcp_not_plain_https'
+    if list(web) != [f'{host}:{FUNNEL_PORT}'] or funnel != {f'{host}:{FUNNEL_PORT}': True}:
+        return False, '443_host_or_funnel_mismatch'
+    handlers = (web[f'{host}:{FUNNEL_PORT}'] or {}).get('Handlers')
+    if handlers != {'/': {'Proxy': ENTRY}}:
+        return False, '443_target_not_entry_18200'
+    return True, '443 -> 127.0.0.1:18200 only'
+
+
 def preflight(args):
     raw = sys.stdin.read() if args.serve_json == '-' else Path(args.serve_json).read_text(encoding='utf-8')
     try:
@@ -263,10 +284,18 @@ def preflight(args):
     ports = {}
     for spec in args.port or []:
         h, _, p = spec.rpartition(':')
+        if h not in ('127.0.0.1', '::1') or not p.isdigit() or int(p) in public_router.FORBIDDEN_PORTS:
+            raise SystemExit('refuse: only this project\'s loopback ports may be checked (never PD / Q002)')
         ports[spec] = 'free' if _port_free(h, int(p)) else 'busy'
         if ports[spec] == 'busy' and not args.allow_busy:
             safe = False
     summary['loopback_ports'] = ports
+    if args.expect_443:
+        ok, reason = check_443_target(data, host)
+        summary['443_check'] = reason
+        summary.pop('safe_to_add_443', None)
+        print(json.dumps(summary, indent=1, sort_keys=True))
+        return 0 if ok and all(v == 'free' or args.allow_busy for v in ports.values()) else 3
     summary['safe_to_add_443'] = bool(safe)
     print(json.dumps(summary, indent=1, sort_keys=True))
     return 0 if safe else 3
@@ -294,12 +323,13 @@ def main(argv=None):
     p.add_argument('config')
     p = sub.add_parser('smoke-mcp')
     p.add_argument('config')
-    p.add_argument('--router', default='127.0.0.1:18470')
+    p.add_argument('--router', default='127.0.0.1:18200')
     p = sub.add_parser('preflight')
     p.add_argument('--serve-json', default='-')
     p.add_argument('--host', default='mac-mini.taila0e378.ts.net')
     p.add_argument('--port', action='append', help='loopback host:port 須未被占用（安裝前）')
     p.add_argument('--allow-busy', action='store_true', help='安裝後重驗時允許本案埠已在聽')
+    p.add_argument('--expect-443', action='store_true', help='安裝後：核對 443 只指向 127.0.0.1:18200')
     args = parser.parse_args(argv)
     if args.command == 'init-token':
         init_token(args.path)
