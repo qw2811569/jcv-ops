@@ -793,7 +793,7 @@ def _close_once(name, close):
     try:
         close()
         return 'released'
-    except Exception as error:  # noqa: BLE001
+    except BaseException as error:  # noqa: BLE001  任何例外都只記在這一項，不中斷其他項
         return f'release-failed:{type(error).__name__}; state unknown'
 
 
@@ -837,18 +837,37 @@ def close_registered(state, which='all'):
         for name, close in closers:
             results[name] = _close_once(name, close)
         return dict(results)
-    # 每個關閉各自一個執行緒、全部在期限前啟動：一個卡住不拖住其他。期限後不再啟動任何工作；
-    # 結果在期限當下固定（寫進 results），之後才完成的關閉只寫各自的私有格子，不改寫已固定的結果。
-    # 執行緒裡在真正 close 之前再核一次期限；結果依完成時間判定，期限後才完成的一律記成未確認。
+    pending = start_closes(closers, deadline, results, state.setdefault('retained', {}))
+    settle_closes(pending, deadline, results)
+    return dict(results)
+
+
+def start_closes(closers, deadline, results, retained):
+    """每個關閉各自一個執行緒、全部在期限前啟動：一個卡住不拖住其他，主執行緒不做任何可能卡住的 close。
+    逐項各自隔離：期限已過的不啟動（NOT_ATTEMPTED）；執行緒建立失敗的也不在主執行緒改做同步 close（可能無界卡住），
+    記為 THREAD_NOT_STARTED、把關閉責任留在 retained（名稱 → closer，狀態未知、之後由呼叫端記錄），然後**繼續**處理
+    其餘項目。回傳已啟動的 (name, thread, box)，由 settle_closes 在同一期限內收結果。"""
     pending = []
     for name, close in closers:
         if time.monotonic() >= deadline:
             results[name] = NOT_ATTEMPTED
+            retained[name] = close
             continue
         box = {}
-        worker = threading.Thread(target=_timed_close, args=(name, close, deadline, box), daemon=True)
-        worker.start()
+        try:
+            worker = threading.Thread(target=_timed_close, args=(name, close, deadline, box), daemon=True)
+            worker.start()
+        except BaseException as error:  # noqa: BLE001  例如 RuntimeError: can't start new thread
+            results[name] = f'{THREAD_NOT_STARTED}:{type(error).__name__}; state unknown'
+            retained[name] = close
+            continue
         pending.append((name, worker, box))
+    return pending
+
+
+def settle_closes(pending, deadline, results):
+    """只以期限的剩餘時間等已啟動的關閉；結果在期限當下取快照固定，之後才完成的只寫各自的私有格子、不改寫結果。
+    執行緒裡在真正 close 之前再核一次期限；結果依完成時間判定，期限後才完成的一律記成未確認。"""
     for name, worker, box in pending:
         worker.join(max(0.0, deadline - time.monotonic()))
     for name, worker, box in pending:
@@ -859,9 +878,9 @@ def close_registered(state, which='all'):
             results[name] = snapshot['outcome']
         else:
             results[name] = NOT_CONFIRMED
-    return dict(results)
 
 
+THREAD_NOT_STARTED = 'cleanup thread not started'
 NOT_ATTEMPTED = 'not attempted before cleanup deadline; state unknown'
 NOT_CONFIRMED = 'not confirmed before cleanup deadline; state unknown'
 
@@ -1065,6 +1084,27 @@ os._exit(0)
 """
 
 
+RELAY_INIT_CLEANUP = {}  # 中繼初始化失敗時的逐項處置結果（測試與診斷用）
+
+
+def _kill_relay(relay, deadline):
+    """SIGKILL 中繼並只以期限的剩餘時間回收；回傳 'reaped'（期限內回收）或狀態未確認的描述。任何例外只記錄。"""
+    try:
+        if relay.returncode is None:  # 尚未回收：pid 仍屬於它（殭屍也不會被重用），直接送 SIGKILL，不經可能失敗的 poll
+            os.kill(relay.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except BaseException as error:  # noqa: BLE001
+        return f'kill-failed:{type(error).__name__}; state unknown'
+    try:
+        relay.wait(timeout=max(0.0, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        return 'not reaped before cleanup deadline; state unknown'
+    except BaseException as error:  # noqa: BLE001
+        return f'reap-failed:{type(error).__name__}; state unknown'
+    return 'reaped' if time.monotonic() <= deadline else 'reaped after cleanup deadline; not confirmed'
+
+
 def start_record_relay(python=None, deadline=None):
     """建立紀錄通道：非阻塞 pipe 的讀取端交給短小的中繼行程，由它把每一行寫到 stderr（launchd 的一般檔案），
     寫完整行才經另一條 pipe 回報送達（'.'）；寫入失敗回 'E' 後結束。提交與收尾只寫通道、只等送達回報，兩者都
@@ -1086,23 +1126,23 @@ def start_record_relay(python=None, deadline=None):
         os.set_blocking(write_end, False)
         os.set_blocking(ack_read, False)
     except BaseException as error:
-        # 任何一步失敗（含非 OSError）：描述符一律關閉；中繼已啟動就 SIGKILL，只以期限的剩餘時間回收（期限已用完
-        # 只做一次不等待的回收），不做無期限的 wait。非 OSError 收完後照常往外拋。
+        # 任何一步失敗（含非 OSError）：每項資源各自處置、互不影響。中繼已啟動就先 SIGKILL 並只以期限的剩餘時間
+        # 回收（期限已用完只做一次不等待的回收）；描述符交給各自的關閉執行緒（主執行緒不做可能卡住的 close），
+        # 同一期限內收結果。任何一項清理本身失敗都只記在 RELAY_INIT_CLEANUP，不跳過其他項。非 OSError 收完後照常往外拋。
         deadline = time.monotonic() + CLEANUP_TIMEOUT if deadline is None else deadline
-        for fd in opened:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+        report = {}
         if relay is not None:
-            try:
-                relay.kill()
-            except OSError:
-                pass
-            try:
-                relay.wait(timeout=max(0.0, deadline - time.monotonic()))
-            except subprocess.TimeoutExpired:
-                pass
+            report['relay'] = _kill_relay(relay, deadline)
+        results, retained = {}, {}
+        try:
+            pending = start_closes([(f'relay-init-fd-{fd}', lambda d=fd: os.close(d)) for fd in opened],
+                                   deadline, results, retained)
+            settle_closes(pending, deadline, results)
+        except BaseException as cleanup_error:  # noqa: BLE001
+            results['relay-init-fds'] = f'cleanup-failed:{type(cleanup_error).__name__}; state unknown'
+        report.update(results)
+        RELAY_INIT_CLEANUP.clear()
+        RELAY_INIT_CLEANUP.update(report, retained=sorted(retained))
         if not isinstance(error, OSError):
             raise
         return None
@@ -1133,64 +1173,61 @@ def _collect_acks(timeout, deadline=None):
     RECORD_COUNTERS['acked'] += data.count(b'.')
 
 
+RELAY_SHUTDOWN = {}  # 最近一次中繼收尾的逐項結果（測試與診斷用）
+
+
 def shutdown_record_relay(deadline):
-    """把中繼與它的描述符納入共同期限的收尾：關閉寫入端（中繼讀到 EOF 後結束），在期限內等它結束並收完送達
-    回報；快到期限仍未結束就 SIGKILL，只以剩餘時間回收（期限已用完只做一次不等待的回收）。
-    每一步都有完成時間：描述符關閉、觀察到中繼結束、讀到送達回報，任何一項在期限之後才完成都算「期限內無法確認」。
-    不論前面哪一步失敗或拋例外，後面的資源（另一個描述符、中繼行程）照樣處理（try/finally）。
-    回傳是否「所有入列的紀錄都在期限內確認送達、中繼在期限內正常結束、兩個描述符都在期限內關閉」。"""
+    """把中繼與它的兩個描述符納入共同期限的收尾，逐項各自處置、互不影響：
+    1. 紀錄 pipe 的寫入端交給關閉執行緒（不在主執行緒同步 close；中繼在它關閉後讀到 EOF）；
+    2. 主執行緒在期限前等中繼結束並收送達回報（期限後才讀到的回報不算）；快到期限仍未結束、或等待途中拋出任何
+       例外，都 SIGKILL 並只以剩餘時間回收（期限已用完只做一次不等待的回收）；
+    3. 回報 pipe 也交給關閉執行緒；兩個關閉只以剩餘時間等，結果依完成時間判定。
+    每一步都有完成時間；任何一項在期限之後才完成、未完成或失敗，都算期限內無法確認（資源仍照樣處置）。
+    回傳是否「所有入列的紀錄都在期限內確認送達、中繼在期限內正常結束並回收、兩個描述符都在期限內關閉」；
+    逐項結果放在 RELAY_SHUTDOWN。本函式不往外拋例外。"""
     global RECORD_FD, RECORD_ACK, RELAY
-    outcome = {'confirmed': True}
-
-    def close_by(fd):
-        try:
-            os.close(fd)
-        except OSError:
-            outcome['confirmed'] = False
-        if time.monotonic() > deadline:  # 關閉在期限後才完成：資源已釋放，但不算期限內確認
-            outcome['confirmed'] = False
-
+    results, retained, pending = {}, {}, []
+    record_fd, RECORD_FD = RECORD_FD, None
+    relay, RELAY = RELAY, None
     try:
-        if RECORD_FD is not None:
-            fd, RECORD_FD = RECORD_FD, None
-            close_by(fd)
-    finally:
-        relay, RELAY = RELAY, None
+        if record_fd is not None:
+            pending += start_closes([('record-pipe', lambda: os.close(record_fd))], deadline, results, retained)
+    except BaseException as error:  # noqa: BLE001
+        results['record-pipe'] = f'cleanup-failed:{type(error).__name__}; state unknown'
+    if relay is not None:
         try:
-            if relay is not None:
-                _stop_relay(relay, deadline, outcome)
-        finally:
-            if RECORD_ACK is not None:
-                fd, RECORD_ACK = RECORD_ACK, None
-                close_by(fd)
-    return outcome['confirmed'] and records_confirmed()
+            results['relay'] = _stop_relay(relay, deadline)
+        except BaseException as error:  # noqa: BLE001  等候途中的任何例外：保底結束中繼
+            results['relay'] = f'wait-failed:{type(error).__name__}; ' + _kill_relay(relay, deadline)
+    ack_fd, RECORD_ACK = RECORD_ACK, None
+    try:
+        if ack_fd is not None:
+            pending += start_closes([('ack-pipe', lambda: os.close(ack_fd))], deadline, results, retained)
+        settle_closes(pending, deadline, results)
+    except BaseException as error:  # noqa: BLE001
+        results['ack-pipe'] = f'cleanup-failed:{type(error).__name__}; state unknown'
+    RELAY_SHUTDOWN.clear()
+    RELAY_SHUTDOWN.update(results, retained=sorted(retained))
+    resources = all(status in ('released', 'exited 0') for name, status in results.items())
+    return resources and not retained and records_confirmed()
 
 
-def _stop_relay(relay, deadline, outcome):
-    exited_in_time = False
+def _stop_relay(relay, deadline):
+    """等中繼自行結束（期限前 0.05 秒為止）並收送達回報；回傳 'exited 0' 或未確認的描述。"""
     kill_at = deadline - 0.05  # 留一點時間在期限內回收被結束的中繼
     while True:
         code = relay.poll()
         observed = time.monotonic()  # 結束是在這之前觀察到的
         if code is not None:
-            exited_in_time = observed <= deadline
-            break
+            _collect_acks(0, deadline)  # 期限後才讀到的回報不算送達
+            if observed > deadline:
+                return f'exit {code} observed after cleanup deadline; not confirmed'
+            return 'exited 0' if code == 0 else f'exited {code}'
         if observed >= kill_at:
             break
         _collect_acks(min(0.05, kill_at - observed), deadline)
-    if relay.returncode is None:
-        outcome['confirmed'] = False
-        try:
-            relay.kill()
-        except OSError:
-            pass
-        try:
-            relay.wait(timeout=max(0.0, deadline - time.monotonic()))
-        except subprocess.TimeoutExpired:
-            pass
-    elif not exited_in_time or relay.returncode != 0:
-        outcome['confirmed'] = False
-    _collect_acks(0, deadline)  # 期限後才讀到的回報不算送達
+    _collect_acks(0, deadline)
+    return 'killed: ' + _kill_relay(relay, deadline)
 
 
 def records_confirmed():
@@ -1339,6 +1376,8 @@ def finish(state, child, deadline=None, stop_code=None, extra=()):
     released = close_registered(state, 'all')
     if released:
         report.append('supervisor descriptors: ' + ','.join(f'{name}={status}' for name, status in released.items()))
+    if state.get('retained'):
+        report.append('descriptors not closed by this program (state unknown): ' + ','.join(sorted(state['retained'])))
     endpoint = state.get('endpoint')
     if endpoint is not None and (getattr(endpoint, '_bound', None) is not None or getattr(endpoint, 'unregistered', False)):
         confirmed = state.get('endpointConfirmed')
@@ -1419,34 +1458,58 @@ def disarm_stop_wakeup(previous):
         signal.set_wakeup_fd(-1)
 
 
-def await_armed_and_commit(status, child, control_fd, deadline):
-    """GO 之後的就緒提交，三方都用同一個絕對期限 deadline（沒有寬限、沒有另開的時鐘）。
+ACCEPTED_PATTERN = re.compile(r'^ACCEPTED ([0-9]{1,12}\.[0-9]{6})$')
 
-    接受點在服務端（reader_service.accept_commit）：服務讀到恰好一行 `COMMIT`、而且控制 pipe 上沒有後續資料或 EOF
-    的那一刻；監督程序的停止在送達當下經 wakeup fd 寫進同一條控制 pipe（arm_stop_wakeup），所以接受點之前的停止
-    一定被服務看到。服務只在接受點之後讀的時鐘早於期限時才回報 `ACCEPTED`，回報寫完之後的時鐘也早於期限才派發。
-    監督程序這裡不遮罩訊號（遮罩會延後 wakeup 位元組）：
-    1. 狀態已有 STOP、EOF 或退出 → 'stopped'；未提交前有停止請求 → 'stop-requested'；ARMED → 寫 `COMMIT`
-       （非阻塞）。檢查與寫入之間到達的停止會排在 `COMMIT` 前面，服務因此拒絕。
-    2. 收到 `ACCEPTED`（而且在它之前沒有 STOP）才判定 'published'。
-    3. 每輪先記下時間再讀狀態 pipe；只有在「讀取開始時已過期限」的那一輪仍沒有 ACCEPTED，才判 service_not_serving。
-       服務派發 ⇒ ACCEPTED 在期限前寫入 ⇒ 這一輪必定讀到；所以判逾期時服務不會派發（收尾隨後結束它）。"""
+
+def accepted_fact(lines, deadline):
+    """讀到的狀態行裡，決定就緒的唯一事實（服務的 `ACCEPTED <接受點時鐘>`）：
+    - 'accepted'：有 ACCEPTED、它之前沒有 STOP、格式正確、接受點時鐘早於共同期限；
+    - 'invalid'：有 ACCEPTED 但前面有 STOP、格式不符或接受點不在期限內（不算就緒）；
+    - None：還沒有 ACCEPTED。"""
+    for index, line in enumerate(lines):
+        if not line.startswith('ACCEPTED'):
+            continue
+        if any(earlier.startswith('STOP ') for earlier in lines[:index]):
+            return 'invalid'
+        match = ACCEPTED_PATTERN.match(line)
+        return 'accepted' if match and float(match.group(1)) < deadline else 'invalid'
+    return None
+
+
+def await_armed_and_commit(status, child, control_fd, deadline, settle_deadline):
+    """GO 之後的就緒提交。決定就緒的**唯一事實**是服務寫進狀態 pipe 的 `ACCEPTED <接受點時鐘>`
+    （reader_service.accept_commit）：服務只在接受點（控制 pipe 上恰好一行 `COMMIT`、之後沒有資料或 EOF；監督程序的
+    停止在送達當下經 wakeup fd 寫進同一條控制 pipe）通過、本身沒有待處理的停止、接受點時鐘早於共同期限之後才寫；
+    寫入後服務**不再改判**、直接派發；沒寫就不派發。所以：pipe 裡有它 ⇔ 有效接受（期限內、接受前沒有可觀測的停止）。
+    監督程序只憑這個事實宣告 READY，讀到的時間早晚不影響事實本身：
+    1. 狀態已有 STOP、EOF 或退出（先記退出、再讀 pipe：退出的服務寫過的都已在 pipe 裡）而沒有事實 → 'stopped'；
+       未提交前有停止請求 → 'stop-requested'；ARMED → 寫 `COMMIT`（非阻塞，不遮罩訊號：檢查與寫入之間到達的停止，
+       位元組排在 `COMMIT` 前面，服務因此拒絕）。
+    2. 讀到事實 → 'published'（之後的 STOP 是接受後的停止）。
+    3. 讀取開始時已過期限仍沒有事實：服務還可能正要寫（接受點在期限內、寫入被延後）。先 SIGKILL 服務，在
+       settle_deadline 前回收；回收後把狀態 pipe 讀完（服務已不在，它寫過的都在 pipe 裡）再裁決：有事實 →
+       'published-killed'（有效接受，之後被監督程序結束；派發只可能發生在寫入之後、被結束之前）；沒有 →
+       service_not_serving（服務從未接受，也從未派發）。回收不到 → service_acceptance_unknown（不宣告 READY）。
+    事實格式不符、在 STOP 之後或接受點不在期限內 → service_acceptance_invalid（不宣告 READY）。"""
     committed = False
     while True:
-        started = time.monotonic()  # 本輪判讀的起點：之後才讀狀態 pipe
+        exited = child.poll() is not None  # 先記退出再讀：已退出的服務寫過的資料都已在 pipe 裡
+        started = time.monotonic()           # 本輪判讀的起點：之後才讀狀態 pipe
         eof = status.drain()
-        lines = status.lines()
-        if committed and 'ACCEPTED' in lines:
-            accepted_at = lines.index('ACCEPTED')
-            if not any(line.startswith('STOP ') for line in lines[:accepted_at]):
-                return 'published'
-        if status.stop_code() is not None or eof or child.poll() is not None:
+        fact = accepted_fact(status.lines(), deadline) if committed else None
+        if fact == 'accepted':
+            return 'published'
+        if fact == 'invalid':
+            raise rb.BoundaryError('service_acceptance_invalid')
+        if status.stop_code() is not None or eof or exited:
             return 'stopped'
         if not committed and CONTROL['requested'] is not None:
             return 'stop-requested'
         if started >= deadline:
-            raise rb.BoundaryError('service_not_serving')
-        if not committed and 'ARMED' in lines:
+            if not committed:
+                raise rb.BoundaryError('service_not_serving')  # 沒寫 COMMIT：服務不可能接受
+            return _settle_after_deadline(status, child, deadline, settle_deadline)
+        if not committed and 'ARMED' in status.lines():
             try:
                 written = os.write(control_fd, b'COMMIT\n')
             except OSError:
@@ -1456,6 +1519,27 @@ def await_armed_and_commit(status, child, control_fd, deadline):
             committed = True
             continue
         select.select([status.fd], [], [], max(0.0, min(0.2, deadline - time.monotonic())))
+
+
+def _settle_after_deadline(status, child, deadline, settle_deadline):
+    try:
+        child.kill()
+    except OSError:
+        pass
+    try:
+        child.wait(timeout=max(0.0, settle_deadline - time.monotonic()))
+        reaped = time.monotonic() <= settle_deadline
+    except subprocess.TimeoutExpired:
+        reaped = False
+    if not reaped:  # 服務可能仍會寫入：事實無法裁決，不宣告 READY
+        raise rb.BoundaryError('service_acceptance_unknown')
+    status.drain()
+    fact = accepted_fact(status.lines(), deadline)
+    if fact == 'accepted':
+        return 'published-killed'
+    if fact == 'invalid':
+        raise rb.BoundaryError('service_acceptance_invalid')
+    raise rb.BoundaryError('service_not_serving')
 
 
 def supervise(state, spawn=subprocess.Popen, ready_timeout=30.0, stop_grace=STOP_GRACE):
@@ -1517,7 +1601,12 @@ def supervise(state, spawn=subprocess.Popen, ready_timeout=30.0, stop_grace=STOP
             commit_go(control_write, serving_deadline)
             state['committed'] = time.strftime('%Y-%m-%dT%H:%M:%S%z')
             CONTROL['ready'] = True  # 已提交：之後的停止請求不再中斷啟動，而是轉送給服務
-            state['ready'] = await_armed_and_commit(status, child, control_write, serving_deadline)
+            verdict = await_armed_and_commit(status, child, control_write, serving_deadline,
+                                             serving_deadline + SERVING_TIMEOUT)
+            state['ready'] = 'published' if verdict.startswith('published') else verdict
+            if verdict == 'published-killed':  # 有效接受、事實在期限後才讀到；服務已被監督程序結束
+                state.setdefault('killed', set()).add('service')
+                state['acceptedThenKilled'] = True
         finally:
             disarm_stop_wakeup(wakeup)  # 控制 pipe 由收尾關閉之前先解除，不讓訊號寫到已關閉或重用的描述符
         stop_deadline = None
@@ -1545,6 +1634,8 @@ def supervise(state, spawn=subprocess.Popen, ready_timeout=30.0, stop_grace=STOP
                 pass
         code = status.stop_code()
         stopped = [f'MONITOR_READER_STOPPED {code}'] if code and code != 'terminated' else []
+        if state.get('acceptedThenKilled'):
+            stopped.append('MONITOR_READER_STOPPED accepted_report_read_after_deadline_service_killed')
         finish(state, child, cleanup_deadline, code, stopped)  # 先終止與釋放，最後才在同一期限內寫紀錄
         if 'service' in state.get('killed', set()) or child.poll() is None or not state.get('cleanupConfirmed'):
             return 1

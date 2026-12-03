@@ -341,7 +341,12 @@ def wait_for_go(fd, timeout):
 
 
 COMMIT = b'COMMIT\n'
-ACCEPTED = b'ACCEPTED\n'
+ACCEPTED = b'ACCEPTED'
+
+
+def accepted_line(checked_at):
+    """`ACCEPTED <接受點之後讀的時鐘>`（與 GO 同一個 monotonic 時鐘、同格式）：讓監督程序與紀錄都能核對接受點在期限內。"""
+    return ACCEPTED + f' {checked_at:.6f}\n'.encode()
 
 
 def accept_commit(fds, deadline):
@@ -356,9 +361,13 @@ def accept_commit(fds, deadline):
     1. 期限內讀到恰好 `COMMIT\\n`（前面或同一次讀到多的位元組＝停止已先到 → 拒絕）；
     2. 接受點：控制 pipe 沒有後續資料、沒有 EOF；
     3. 接受點之後才查：本身沒有待處理的停止訊號；接受點之後才讀的時鐘仍早於期限（接受點因此必定在期限內）；
-    4. 回報 `ACCEPTED`（短於 PIPE_BUF、非阻塞、全有或全無）；寫完之後才讀的時鐘仍早於期限才派發。監督程序最後
-       一次判讀在期限之後才讀狀態 pipe，所以服務派發 ⇒ 回報必在期限前寫入 ⇒ 監督程序必定讀到並宣告 READY。
-       回報寫入但時鐘已過期限：不派發、以停止結束（監督程序記為接受後停止；派發不會發生）。
+    4. 回報 `ACCEPTED <3 讀到的時鐘>`（短於 PIPE_BUF、非阻塞、全有或全無）。
+
+    **決定就緒的唯一事實：`ACCEPTED` 這一行進入狀態 pipe。** 它只在 1–3 都成立（接受點在期限內、之前沒有可觀測的
+    停止）之後才寫；一旦寫入，服務**不再**改判（不做寫後的時鐘檢查），回傳 True 並派發。寫入失敗（全有或全無）
+    回 False、不派發。所以 pipe 裡有 `ACCEPTED` ⇔ 服務接受了、接受點在期限內；沒有 ⇔ 服務沒有、也不會在這行
+    之前派發。監督程序憑讀到這一行（不論何時讀到）宣告 READY；期限到仍沒讀到時，它先結束並回收服務，再把狀態
+    pipe 讀完才裁決（服務已不在，它寫過的都已在 pipe 裡），見 reader_launch.await_armed_and_commit。
     任一條件不成立都回傳 False（不派發）。遮罩期間到達的停止訊號在解除遮罩後照常處理。"""
     previous = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
     try:
@@ -376,14 +385,14 @@ def accept_commit(fds, deadline):
                 return False
         if select.select([control], [], [], 0)[0]:  # 接受點：之後若有任何資料或 EOF，就是停止已先到
             return False
-        if signal.sigpending() & STOP_SIGNALS or time.monotonic() >= deadline:
+        checked_at = time.monotonic()
+        if signal.sigpending() & STOP_SIGNALS or checked_at >= deadline:
             return False
+        line = accepted_line(checked_at)
         try:
-            if os.write(fds['status'], ACCEPTED) != len(ACCEPTED):
-                return False
+            return os.write(fds['status'], line) == len(line)  # 寫入即生效，不再改判
         except OSError:
             return False
-        return time.monotonic() < deadline
     finally:
         signal.pthread_sigmask(signal.SIG_SETMASK, previous)
 

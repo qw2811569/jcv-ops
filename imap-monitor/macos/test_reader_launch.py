@@ -1130,46 +1130,72 @@ class SupervisorCleanup(Codes, unittest.TestCase):
         self.addCleanup(lambda: rl.RECORD_COUNTERS.update(sent=0, acked=0, failed=False, unconfirmed=0, late=0))
         return relay, before
 
+    def cleanup_receipt(self, case, ok, elapsed, items, exit_status=None):
+        print(f'[cleanup receipt] {case}: confirmed={ok} waited={elapsed:.3f}s exit={exit_status} items={items}',
+              file=sys.stderr)
+
     def test_relay_exit_observed_after_the_deadline_is_not_confirmed(self):
-        # 紀錄都已送達，但中繼的結束在期限後才觀察到：不算確認；描述符與行程照樣收掉
+        # 紀錄都已送達，但中繼的結束在期限後才觀察到：不算確認；回報 pipe 的關閉在期限後不再啟動，留下責任並記錄
         relay, before = self.relay_under_test()
         self.assertTrue(rl.log('delivered', time.monotonic() + 2))
-        original_poll = relay.poll
+        ack_fd, original_poll = rl.RECORD_ACK, relay.poll
         state = {'n': 0}
 
         def late_poll():
             state['n'] += 1
             if state['n'] == 1:
-                time.sleep(0.4)  # 第一次觀察就落在期限之後
+                time.sleep(0.4)  # 第一次觀察就落在期限之後（注入；正常的 poll 不等待）
             return original_poll()
         relay.poll = late_poll
         started = time.monotonic()
-        self.assertFalse(rl.shutdown_record_relay(time.monotonic() + 0.2))
-        self.assertLess(time.monotonic() - started, 0.8)
-        relay.wait(2)
-        self.assertIsNone(rl.RELAY)
+        ok = rl.shutdown_record_relay(time.monotonic() + 0.2)
+        elapsed = time.monotonic() - started
+        self.cleanup_receipt('late relay exit', ok, elapsed, dict(rl.RELAY_SHUTDOWN), relay.returncode)
+        self.assertFalse(ok)
+        self.assertLess(elapsed, 0.6)  # 注入的 0.4 秒之外沒有再等
+        self.assertIn('observed after cleanup deadline', rl.RELAY_SHUTDOWN['relay'])
+        self.assertEqual(rl.RELAY_SHUTDOWN['ack-pipe'], rl.NOT_ATTEMPTED)
+        self.assertEqual(rl.RELAY_SHUTDOWN['retained'], ['ack-pipe'])  # 責任保留、狀態未知，不算已處理
+        os.fstat(ack_fd)  # 確實沒有關閉
+        os.close(ack_fd)
+        self.assertIsNotNone(relay.poll())
         self.assertEqual(set(os.listdir('/dev/fd')), before)
 
-    def test_a_descriptor_closed_after_the_deadline_is_not_confirmed_and_the_rest_is_still_released(self):
-        relay, before = self.relay_under_test()
-        self.assertTrue(rl.log('delivered', time.monotonic() + 2))
-        record_fd, original_close = rl.RECORD_FD, rl.os.close
+    def test_a_slow_or_stuck_close_does_not_hold_up_the_relay_or_the_other_descriptor(self):
+        for case, stuck_first in (('close finishes after deadline', False), ('close stuck past deadline', True)):
+            relay, before = self.relay_under_test()
+            self.assertTrue(rl.log('delivered', time.monotonic() + 2))
+            record_fd, original_close = rl.RECORD_FD, os.close
+            release = threading.Event()
 
-        def slow_close(fd):
-            original_close(fd)
-            if fd == record_fd:
-                time.sleep(0.3)  # 關閉在期限後才完成
-        rl.os.close = slow_close
-        self.addCleanup(setattr, rl.os, 'close', original_close)
-        self.assertFalse(rl.shutdown_record_relay(time.monotonic() + 0.2))
-        rl.os.close = original_close
-        self.assertIsNotNone(relay.poll())  # 中繼仍被結束並回收
-        self.assertEqual((rl.RECORD_FD, rl.RECORD_ACK, rl.RELAY), (None, None, None))
-        self.assertEqual(set(os.listdir('/dev/fd')), before)
+            def slow_close(fd, record_fd=record_fd, stuck_first=stuck_first):
+                if fd == record_fd and stuck_first:
+                    release.wait(3)       # 卡住：中繼收不到 EOF，必須被結束
+                original_close(fd)
+                if fd == record_fd and not stuck_first:
+                    time.sleep(0.4)       # 關閉在期限後才回來
+            rl.os.close = slow_close
+            self.addCleanup(setattr, rl.os, 'close', original_close)
+            started = time.monotonic()
+            ok = rl.shutdown_record_relay(time.monotonic() + 0.3)
+            elapsed = time.monotonic() - started
+            items = dict(rl.RELAY_SHUTDOWN)
+            self.cleanup_receipt(case, ok, elapsed, items, relay.returncode)
+            self.assertFalse(ok)
+            self.assertLess(elapsed, 0.45)  # 主執行緒只等到期限
+            self.assertEqual(items['record-pipe'], rl.NOT_CONFIRMED)
+            self.assertEqual(items['ack-pipe'], 'released')
+            self.assertIsNotNone(relay.returncode)  # 中繼已結束並回收（卡住時被 SIGKILL）
+            if stuck_first:
+                self.assertTrue(items['relay'].startswith('killed: reaped'), items)
+            release.set()
+            time.sleep(0.5)
+            rl.os.close = original_close
+            self.assertEqual(set(os.listdir('/dev/fd')), before)
 
     def test_an_exception_while_closing_does_not_skip_the_relay_or_the_other_descriptor(self):
         relay, before = self.relay_under_test()
-        record_fd, original_close = rl.RECORD_FD, rl.os.close
+        record_fd, original_close = rl.RECORD_FD, os.close
 
         def failing_close(fd):
             if fd == record_fd:
@@ -1178,12 +1204,141 @@ class SupervisorCleanup(Codes, unittest.TestCase):
             return original_close(fd)
         rl.os.close = failing_close
         self.addCleanup(setattr, rl.os, 'close', original_close)
-        with self.assertRaises(RuntimeError):
-            rl.shutdown_record_relay(time.monotonic() + 1)
+        started = time.monotonic()
+        ok = rl.shutdown_record_relay(time.monotonic() + 1)
+        self.cleanup_receipt('close raises', ok, time.monotonic() - started, dict(rl.RELAY_SHUTDOWN), relay.returncode)
         rl.os.close = original_close
+        self.assertFalse(ok)
+        self.assertTrue(rl.RELAY_SHUTDOWN['record-pipe'].startswith('release-failed:RuntimeError'))
+        self.assertEqual(rl.RELAY_SHUTDOWN['ack-pipe'], 'released')
         self.assertIsNotNone(relay.poll())
         self.assertEqual((rl.RECORD_FD, rl.RECORD_ACK, rl.RELAY), (None, None, None))
         self.assertEqual(set(os.listdir('/dev/fd')), before)
+
+    def test_an_exception_while_waiting_for_the_relay_still_kills_and_reaps_it(self):
+        relay, before = self.relay_under_test()
+
+        def broken_poll():
+            raise RuntimeError('unexpected while waiting')
+        relay.poll = broken_poll
+        started = time.monotonic()
+        ok = rl.shutdown_record_relay(time.monotonic() + 1)
+        elapsed = time.monotonic() - started
+        del relay.poll
+        self.cleanup_receipt('relay wait raises', ok, elapsed, dict(rl.RELAY_SHUTDOWN), relay.returncode)
+        self.assertFalse(ok)
+        self.assertTrue(rl.RELAY_SHUTDOWN['relay'].startswith('wait-failed:RuntimeError; '), rl.RELAY_SHUTDOWN)
+        self.assertEqual(rl.RELAY_SHUTDOWN['ack-pipe'], 'released')
+        self.assertIsNotNone(relay.returncode)
+        self.assertEqual(set(os.listdir('/dev/fd')), before)
+
+    def failing_thread(self, refuse):
+        """threading.Thread 的替身：args[0]（關閉項名稱）符合 refuse 時 start() 失敗，模擬無法建立清理執行緒。"""
+        original = rl.threading.Thread
+
+        class Thread(original):
+            def start(self):
+                if refuse(self._args[0] if self._args else None):
+                    raise RuntimeError("can't start new thread")
+                return super().start()
+        rl.threading.Thread = Thread
+        self.addCleanup(setattr, rl.threading, 'Thread', original)
+
+    def test_a_cleanup_thread_that_cannot_start_keeps_its_responsibility_and_the_others_are_released(self):
+        lock_fd = self.endpoint._lock_fd
+        self.failing_thread(lambda name: name == 'lock')
+        state = {'endpoint': self.endpoint, 'deadline': time.monotonic() + 0.5}
+        started = time.monotonic()
+        results = rl.close_registered(state)
+        elapsed = time.monotonic() - started
+        self.cleanup_receipt('thread start fails (lock)', None, elapsed, results)
+        self.assertEqual(results['listener'], 'released')
+        self.assertEqual(results['socket-dir'], 'released')
+        self.assertTrue(results['lock'].startswith(rl.THREAD_NOT_STARTED + ':RuntimeError'), results)
+        self.assertEqual(list(state['retained']), ['lock'])  # 責任保留，沒有當成已處理
+        os.fstat(lock_fd)       # 沒有在主執行緒同步關閉
+        state['retained']['lock']()  # 測試自己收掉
+        self.assertLess(elapsed, 0.3)
+
+    def test_finish_with_one_stuck_close_and_one_unstartable_thread_is_unconfirmed_within_the_budget(self):
+        logged = self.capture_log()
+        rl.log = lambda message, deadline=None: logged.append(message) or True
+        dir_fd = self.endpoint._dir_fd
+        self.failing_thread(lambda name: name == 'socket-dir')
+        original, release = rl._close_once, threading.Event()
+
+        def slow(name, close):
+            if name == 'lock':
+                release.wait(3)
+            return original(name, close)
+        rl._close_once = slow
+        self.addCleanup(setattr, rl, '_close_once', original)
+        self.addCleanup(release.set)
+        state = {'worker': self.worker, 'endpoint': self.endpoint, 'mountFd': None}
+        started = time.monotonic()
+        report = rl.finish(state, None, deadline=time.monotonic() + 0.4)
+        elapsed = time.monotonic() - started
+        self.cleanup_receipt('finish: lock stuck + socket-dir thread fails', state['cleanupConfirmed'], elapsed,
+                             dict(state['released']), self.worker.returncode)
+        self.assertLess(elapsed, 0.6)
+        self.assertFalse(state['cleanupConfirmed'])
+        self.assertEqual(state['released']['listener'], 'released')
+        self.assertEqual(state['released']['lock'], rl.NOT_CONFIRMED)
+        self.assertTrue(state['released']['socket-dir'].startswith(rl.THREAD_NOT_STARTED))
+        self.assertTrue(any(item.startswith('descriptors not closed by this program') and 'socket-dir' in item
+                            for item in report), report)
+        self.assertIsNotNone(self.worker.returncode)  # worker 照樣回收
+        self.assertTrue(logged and logged[-1].startswith('MONITOR_READER_CLEANUP_INCOMPLETE'))
+        os.close(dir_fd)
+
+    def test_partial_relay_initialization_with_failing_cleanup_handles_every_resource_within_the_deadline(self):
+        started_relays, original_popen = [], rl.subprocess.Popen
+        original_blocking, original_close = rl.os.set_blocking, os.close
+        calls, release = [], threading.Event()
+
+        def popen(*args, **kwargs):
+            child = original_popen(*args, **kwargs)
+            started_relays.append(child)
+            return child
+
+        def failing_blocking(fd, flag):
+            raise OSError(errno.EBADF, 'simulated')
+        leaked = []
+
+        def failing_close(fd):
+            if threading.current_thread() is threading.main_thread():
+                return original_close(fd)  # 初始化本身的 close（交出讀取端）照常
+            calls.append(fd)
+            if len(calls) == 1:
+                leaked.append(fd)
+                raise RuntimeError('cleanup close raised')
+            if len(calls) == 2:
+                release.wait(3)  # 卡住到期限之後
+            return original_close(fd)
+        rl.subprocess.Popen, rl.os.set_blocking = popen, failing_blocking
+        self.addCleanup(setattr, rl.subprocess, 'Popen', original_popen)
+        self.addCleanup(setattr, rl.os, 'set_blocking', original_blocking)
+        self.addCleanup(setattr, rl.os, 'close', original_close)
+        self.addCleanup(release.set)
+        rl.os.close = failing_close
+        begin = time.monotonic()
+        result = rl.start_record_relay(deadline=time.monotonic() + 0.5)
+        elapsed = time.monotonic() - begin
+        rl.os.close = original_close
+        items = dict(rl.RELAY_INIT_CLEANUP)
+        self.cleanup_receipt('partial init + cleanup close raises/stuck', None, elapsed, items,
+                             started_relays[0].returncode)
+        self.assertIsNone(result)
+        self.assertLess(elapsed, 0.8)
+        self.assertEqual(items['relay'], 'reaped')
+        statuses = sorted(value for key, value in items.items() if key.startswith('relay-init-fd-'))
+        self.assertEqual(len(statuses), 2)  # 交出讀取端後還在本程序的兩個描述符都各自有處置結果
+        self.assertTrue(any(value.startswith('release-failed:RuntimeError') for value in statuses), statuses)
+        self.assertTrue(any(value == rl.NOT_CONFIRMED for value in statuses), statuses)
+        release.set()
+        time.sleep(0.2)
+        for fd in leaked:
+            original_close(fd)
 
     def test_acks_read_after_the_deadline_do_not_count(self):
         r, w = os.pipe()
@@ -1891,6 +2046,35 @@ class Reclaim(Codes, unittest.TestCase):
             else original_close(name, close)
         self.assertEqual(rl.reclaim(self.args, self.program), 1)
 
+    def test_reclaim_with_an_unstartable_cleanup_thread_is_not_success_and_names_the_descriptor(self):
+        self.stale()
+        logged, original_log, original_thread = [], rl.log, rl.threading.Thread
+        self.addCleanup(setattr, rl, 'log', original_log)
+        rl.log = lambda message, deadline=None: logged.append(message) or True
+
+        class Thread(original_thread):
+            def start(self):
+                if self._args and self._args[0] == 'lock':
+                    raise RuntimeError("can't start new thread")
+                return super().start()
+        rl.threading.Thread = Thread
+        self.addCleanup(setattr, rl.threading, 'Thread', original_thread)
+        lock_fd = []
+        original_acquire = self.endpoint.acquire
+        self.endpoint.acquire = lambda: (original_acquire(), lock_fd.append(self.endpoint._lock_fd))[0]
+        rl.ReaderEndpoint, saved = (lambda *a, **k: self.endpoint), rl.ReaderEndpoint
+        self.addCleanup(setattr, rl, 'ReaderEndpoint', saved)
+        started = time.monotonic()
+        code = rl.reclaim(self.args, self.program)
+        elapsed = time.monotonic() - started
+        print(f'[cleanup receipt] reclaim: lock close thread fails: exit={code} waited={elapsed:.3f}s '
+              f'record={logged[-1]!r}', file=sys.stderr)
+        self.assertEqual(code, 1)
+        self.assertIn('lock=cleanup thread not started:RuntimeError', logged[-1])
+        self.assertLess(elapsed, 1.0)
+        for fd in lock_fd:
+            os.close(fd)
+
     def test_an_io_failure_while_holding_the_lock_is_a_bounded_structured_refusal(self):
         self.stale()
         original_log, original_unlink = rl.log, os.unlink
@@ -1967,7 +2151,7 @@ if mode == 'serving':  # 與 reader_service 同序：回報 ARMED，等 COMMIT �
         commit += block
     if commit != b'COMMIT\n':
         sys.exit(5)
-    os.write(fds['status'], b'ACCEPTED\n')
+    os.write(fds['status'], b'ACCEPTED %.6f\n' % time.monotonic())
     time.sleep(0.3)
     sys.exit(0)
 if mode.startswith('accept'):
@@ -2002,7 +2186,7 @@ if mode.startswith('accept'):
         original_write = rs.os.write
 
         def write(fd, payload):
-            if payload == rs.ACCEPTED:
+            if payload.startswith(rs.ACCEPTED):
                 pause()
             return original_write(fd, payload)
         rs.os.write = write
@@ -2136,7 +2320,10 @@ class SupervisorHandover(Codes, unittest.TestCase):
                 time.sleep(0.005)
             if paused.exists():
                 action()
-            resume.touch()
+            try:
+                resume.touch()
+            except FileNotFoundError:  # 測試已結束、暫存目錄已移除
+                pass
         helper = threading.Thread(target=run, daemon=True)
         helper.start()
         self.addCleanup(helper.join, 5)
@@ -2193,6 +2380,33 @@ class SupervisorHandover(Codes, unittest.TestCase):
         self.assertFalse(self.ready_published())
         self.assertNotIn('DISPATCH', self.outcome())
         self.assertIsNotNone(self.spawned[0].poll())
+
+    def test_real_handshake_report_after_the_final_read_but_before_the_kill_is_still_the_fact(self):
+        # 接受點在期限內通過、ACCEPTED 拖到監督程序期限後最後一次讀取之後、SIGKILL 之前才寫入：監督程序回收服務後把
+        # 狀態 pipe 讀完，看到事實 → 判 published（有效接受、之後被結束），服務也確實接受了（DISPATCH）
+        original = rl.SERVING_TIMEOUT
+        rl.SERVING_TIMEOUT = 0.6
+        self.addCleanup(setattr, rl, 'SERVING_TIMEOUT', original)
+        outcome = Path(str(self.received) + '.outcome')
+
+        def spawn(command, **options):
+            child = self.spawn('accept-pause-report')(command, **options)
+            kill = child.kill
+
+            def kill_after_report():
+                Path(str(self.received) + '.resume').touch()  # 放服務寫 ACCEPTED（已過期限）
+                until = time.monotonic() + 5
+                while 'DISPATCH' not in (outcome.read_text() if outcome.exists() else '') and time.monotonic() < until:
+                    time.sleep(0.005)
+                kill()
+            child.kill = kill_after_report
+            return child
+        code = rl.supervise(self.state, spawn=spawn)
+        self.assertEqual(self.state['ready'], 'published')
+        self.assertTrue(self.state.get('acceptedThenKilled'))
+        self.assertTrue(self.ready_published())
+        self.assertIn('DISPATCH', self.outcome())  # 兩端同判：服務接受了
+        self.assertEqual(code, 1)  # 服務被監督程序結束：不是成功結束
 
     def test_real_handshake_stop_after_ready_is_forwarded(self):
         self.at_pause(self.stop_supervisor)
@@ -2259,20 +2473,34 @@ class SupervisorHandover(Codes, unittest.TestCase):
         class Child:
             def poll(self):
                 return child_code
+
+            def kill(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 0
         try:
-            return rl.await_armed_and_commit(status, Child(), cw, time.monotonic() + deadline)
+            start = time.monotonic()
+            return rl.await_armed_and_commit(status, Child(), cw, start + deadline, start + deadline + 1)
         finally:
             os.set_blocking(cr, False)
             self.committed = drain(cr)
 
     def test_readiness_is_adjudicated_by_the_receiver_on_one_bounded_channel(self):
         # 服務回報 ARMED → 監督程序（同一期限、停止優先）寫 COMMIT → 服務接受後回報 ACCEPTED → 才算 published
-        self.assertEqual((self.adjudicate(b'READY\nARMED\nACCEPTED\n'), self.committed), ('published', b'COMMIT\n'))
+        self.assertEqual((self.adjudicate(b'READY\nARMED\nACCEPTED 1.000000\n'), self.committed),
+                         ('published', b'COMMIT\n'))
         for payload, child_code, committed in [(b'READY\nARMED\nSTOP terminated\n', None, b''),
                                                (b'READY\nSTOP terminated\n', None, b''),
-                                               (b'READY\nARMED\n', 3, b''),
-                                               (b'READY\nARMED\nSTOP terminated\nACCEPTED\n', None, b'')]:
+                                               (b'READY\nARMED\n', 3, b'')]:
             self.assertEqual((self.adjudicate(payload, child_code), self.committed), ('stopped', committed), payload)
+        # 不是有效事實：STOP 之後的 ACCEPTED、沒有接受點時鐘、接受點時鐘不在期限內 → 不宣告就緒
+        self.assertEqual(self.adjudicate(b'READY\nARMED\nSTOP terminated\nACCEPTED 1.000000\n'), 'stopped')
+        self.assertEqual(rl.accepted_fact(['ARMED', 'STOP terminated', 'ACCEPTED 1.000000'], 10.0), 'invalid')
+        for payload in (b'READY\nARMED\nACCEPTED\n', b'READY\nARMED\nACCEPTED 999999999.000000\n'):
+            with self.assertRaises(rb.BoundaryError) as caught:
+                self.adjudicate(payload)
+            self.assertEqual(caught.exception.code, 'service_acceptance_invalid', payload)
         rl.on_signal(signal.SIGTERM)
         self.assertEqual((self.adjudicate(b'READY\nARMED\n'), self.committed), ('stop-requested', b''))
         rl.CONTROL['requested'] = None
@@ -2301,7 +2529,7 @@ class SupervisorHandover(Codes, unittest.TestCase):
             calls.append(1)
             if len(calls) == 2:  # COMMIT 已寫；這一輪的讀取在期限前完成
                 time.sleep(max(0.0, deadline - time.monotonic() - 0.02))
-                os.write(w, b'ACCEPTED\n')  # 期限前寫入，但在本輪讀取之後
+                os.write(w, b'ACCEPTED %.6f\n' % time.monotonic())  # 期限前寫入，但在本輪讀取之後
                 time.sleep(0.05)              # 本輪的期限檢查發生在期限之後
             return eof
         status.drain = drain
@@ -2309,7 +2537,7 @@ class SupervisorHandover(Codes, unittest.TestCase):
         class Child:
             def poll(self):
                 return None
-        self.assertEqual(rl.await_armed_and_commit(status, Child(), cw, deadline), 'published')
+        self.assertEqual(rl.await_armed_and_commit(status, Child(), cw, deadline, deadline + 1), 'published')
 
     def test_premise_failure_before_bind_never_creates_the_endpoint_or_spawns(self):
         os.chmod(self.base / 'r', 0o750)
@@ -2373,8 +2601,11 @@ class ServiceGate(unittest.TestCase):
         import reader_service as rs
         fds, control_w, status_r = self.accept_fixture()
         os.write(control_w, b'COMMIT\n')
-        self.assertTrue(rs.accept_commit(fds, time.monotonic() + 1))
-        self.assertEqual(drain(status_r), b'ACCEPTED\n')
+        deadline = time.monotonic() + 1
+        self.assertTrue(rs.accept_commit(fds, deadline))
+        line = drain(status_r)
+        self.assertRegex(line, rb'^ACCEPTED [0-9]+\.[0-9]{6}\n$')  # 帶接受點時鐘，早於期限
+        self.assertLess(float(line.split()[1]), deadline)
         for payload, deadline in [(b'COMMIT\n', -0.01), (b'NO\n', 1), (b'', 0.2)]:  # 逾期（沒有寬限）、內容不符、逾時
             fds, control_w, status_r = self.accept_fixture()
             if payload:
@@ -2418,7 +2649,7 @@ class ServiceGate(unittest.TestCase):
         rs.os.read = original_read
         self.assertEqual(drain(status_r), b'')
 
-    def test_acceptance_crossing_the_deadline_never_dispatches(self):
+    def test_acceptance_is_decided_before_the_report_and_never_revised(self):
         import reader_service as rs
         # 讀完 COMMIT 後被拖過期限：接受點之後讀的時鐘已過期限 → 不接受、不回報
         fds, control_w, status_r = self.accept_fixture()
@@ -2434,20 +2665,22 @@ class ServiceGate(unittest.TestCase):
         self.assertFalse(rs.accept_commit(fds, time.monotonic() + 0.15))
         rs.os.read = original_read
         self.assertEqual(drain(status_r), b'')
-        # 回報 ACCEPTED 寫完時已過期限：回報已寫出（監督程序可能讀到而記為接受後停止），但服務不派發
+        # ACCEPTED 已寫入，之後才被拖過期限：事實已成立，服務不再改判（回 True、派發），回報裡的接受點時鐘早於期限
         fds, control_w, status_r = self.accept_fixture()
         os.write(control_w, b'COMMIT\n')
 
         def slow_write(fd, data):
             written = original_write(fd, data)
-            if data == rs.ACCEPTED:
+            if data.startswith(rs.ACCEPTED):
                 time.sleep(0.25)
             return written
         rs.os.write = slow_write
         self.addCleanup(setattr, rs.os, 'write', original_write)
-        self.assertFalse(rs.accept_commit(fds, time.monotonic() + 0.15))
+        deadline = time.monotonic() + 0.15
+        self.assertTrue(rs.accept_commit(fds, deadline))
         rs.os.write = original_write
-        self.assertEqual(drain(status_r), b'ACCEPTED\n')
+        self.assertGreater(time.monotonic(), deadline)
+        self.assertLess(float(drain(status_r).split()[1]), deadline)
 
     def test_a_stop_pending_at_acceptance_wins_and_is_handled_afterwards(self):
         import reader_service as rs
@@ -2469,6 +2702,164 @@ class ServiceGate(unittest.TestCase):
         rs.os.read = original_read
         self.assertEqual(drain(status_r), b'')  # 停止優先：不接受、不派發
         self.assertEqual(handled, [1])          # 解除遮罩後照常處理停止
+
+
+class AcceptanceFact(unittest.TestCase):
+    """決定就緒的唯一事實（服務寫進狀態 pipe 的 `ACCEPTED <接受點時鐘>`）：兩端都跑真的判定邏輯
+    （reader_service.accept_commit 在執行緒裡、reader_launch.await_armed_and_commit 在主執行緒），共用真 pipe；
+    寫入與讀取的時點以事件控制，逐項驗：晚寫入的確認、與後續 STOP 同批、先寫入後跨期限、寫入前跨期限。"""
+
+    def setUp(self):
+        import reader_service as rs
+        self.rs = rs
+        control_r, self.control_w = os.pipe()
+        status_r, self.status_w = os.pipe()
+        for fd in (control_r, self.control_w, status_r, self.status_w):
+            self.addCleanup(os.close, fd)
+        os.set_blocking(self.status_w, False)
+        os.set_blocking(self.control_w, False)
+        self.fds = {'control': control_r, 'status': self.status_w}
+        self.status = rl.StatusPipe(status_r)
+        os.write(self.status_w, b'ARMED\n')  # 與 reader_service.run 同序
+        self.original_write, self.original_read = os.write, os.read
+        self.addCleanup(setattr, rs.os, 'write', self.original_write)
+        self.addCleanup(setattr, rs.os, 'read', self.original_read)
+        self.saved_control = dict(rl.CONTROL)
+        rl.CONTROL['requested'] = None
+        self.addCleanup(rl.CONTROL.update, self.saved_control)
+
+    class Child:
+        def __init__(self):
+            self.killed = threading.Event()
+
+        def poll(self):
+            return -9 if self.killed.is_set() else None
+
+        def kill(self):
+            self.killed.set()
+
+        def wait(self, timeout=None):
+            return -9
+
+    def serve(self, deadline):
+        box = {}
+
+        def run():
+            box['accepted'] = self.rs.accept_commit(self.fds, deadline)
+            box['returned'] = time.monotonic()
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        self.addCleanup(worker.join, 5)
+        return worker, box
+
+    def hook_report(self, before=None, after=None):
+        original = self.original_write
+
+        def write(fd, data):
+            if fd == self.status_w and data.startswith(self.rs.ACCEPTED):
+                if before:
+                    before()
+                written = original(fd, data)
+                self.written_at = time.monotonic()
+                if after:
+                    after()
+                return written
+            return original(fd, data)
+        self.rs.os.write = write
+
+    def verdict(self, deadline, drain_hook=None):
+        if drain_hook:
+            original = self.status.drain
+            self.status.drain = lambda: drain_hook(original)
+        child = self.Child()
+        try:
+            return rl.await_armed_and_commit(self.status, child, self.control_w, deadline, deadline + 2), child
+        except rb.BoundaryError as error:
+            return error.code, child
+
+    def receipt(self, case, verdict, box, deadline):
+        print(f'[acceptance receipt] {case}: supervisor={verdict} service_accepted={box.get("accepted")} '
+              f'report_written_after_deadline={getattr(self, "written_at", 0) > deadline}', file=sys.stderr)
+
+    def test_a_report_written_after_the_deadline_before_the_final_read_is_the_same_fact_on_both_ends(self):
+        deadline = time.monotonic() + 0.4
+        go, written = threading.Event(), threading.Event()
+        self.hook_report(before=lambda: go.wait(5), after=written.set)
+        worker, box = self.serve(deadline)
+
+        def drain(original):
+            if time.monotonic() >= deadline and not go.is_set():
+                go.set()            # 期限已過才放服務寫 ACCEPTED
+                written.wait(5)     # 寫入在監督程序這次（最後一次）讀取之前完成
+            return original()
+        verdict, child = self.verdict(deadline, drain)
+        worker.join(5)
+        self.receipt('late report before final read', verdict, box, deadline)
+        self.assertGreater(self.written_at, deadline)
+        self.assertEqual((verdict, box['accepted']), ('published', True))  # 兩端同判：有效接受
+        line = [item for item in self.status.lines() if item.startswith('ACCEPTED')][0]
+        self.assertLess(float(line.split()[1]), deadline)  # 事實本身在期限內生效
+        self.assertFalse(child.killed.is_set())
+
+    def test_a_late_report_batched_with_a_following_stop_is_still_an_accepted_then_stopped_service(self):
+        deadline = time.monotonic() + 0.4
+        go, written = threading.Event(), threading.Event()
+
+        def stop_after_report():  # 接受後才停止（例如收到轉送的 SIGTERM）：與 reader_service.emergency_stop 同格式
+            self.original_write(self.status_w, b'STOP terminated\n')
+            written.set()
+        self.hook_report(before=lambda: go.wait(5), after=stop_after_report)
+        worker, box = self.serve(deadline)
+
+        def drain(original):
+            if time.monotonic() >= deadline and not go.is_set():
+                go.set()
+                written.wait(5)  # ACCEPTED 與 STOP 同一批讀到
+            return original()
+        verdict, child = self.verdict(deadline, drain)
+        worker.join(5)
+        self.receipt('late report + STOP same batch', verdict, box, deadline)
+        self.assertEqual(self.status.lines()[-2:][1], 'STOP terminated')
+        self.assertEqual((verdict, box['accepted']), ('published', True))
+
+    def test_a_report_enqueued_before_the_deadline_whose_writer_then_crosses_it_is_not_revised(self):
+        deadline = time.monotonic() + 0.3
+        self.hook_report(after=lambda: time.sleep(0.5))  # 寫入後被拖過期限：服務不再改判
+        worker, box = self.serve(deadline)
+        verdict, child = self.verdict(deadline)
+        worker.join(5)
+        self.receipt('report before deadline, writer crosses deadline', verdict, box, deadline)
+        self.assertLess(self.written_at, deadline)
+        self.assertGreater(box['returned'], deadline)
+        self.assertEqual((verdict, box['accepted']), ('published', True))
+
+    def test_a_service_that_crosses_the_deadline_before_its_report_neither_accepts_nor_is_declared_ready(self):
+        deadline = time.monotonic() + 0.3
+        original = self.original_read
+
+        def slow_read(fd, size):
+            data = original(fd, size)
+            if fd == self.fds['control']:
+                time.sleep(0.5)  # 讀完 COMMIT、接受點檢查之前就過了期限
+            return data
+        self.rs.os.read = slow_read
+        worker, box = self.serve(deadline)
+        verdict, child = self.verdict(deadline)
+        worker.join(5)
+        self.receipt('service crosses deadline before report', verdict, box, deadline)
+        self.assertEqual((verdict, box['accepted']), ('service_not_serving', False))  # 兩端同判：沒有接受
+        self.assertTrue(child.killed.is_set())
+        self.assertFalse(any(item.startswith('ACCEPTED') for item in self.status.lines()))
+
+    def test_a_normal_acceptance_is_published_without_waiting_for_the_deadline(self):
+        deadline = time.monotonic() + 2
+        worker, box = self.serve(deadline)
+        started = time.monotonic()
+        verdict, child = self.verdict(deadline)
+        worker.join(5)
+        self.receipt('normal', verdict, box, deadline)
+        self.assertEqual((verdict, box['accepted']), ('published', True))
+        self.assertLess(time.monotonic() - started, 1.0)
 
 
 # ---- 配置、讀取範圍與規則 -------------------------------------------------------------
