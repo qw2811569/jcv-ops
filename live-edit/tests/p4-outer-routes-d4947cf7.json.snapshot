@@ -1,0 +1,292 @@
+{
+ "_comment": "P4 提議的外層（Ops 18200）逐方法公開清單，格式同 Ops routes.json 的 routes。與內層 site-config.json 分開：內層另有一支筆主持台、control／action 與舊中文 PDF 路徑，只在 18201 內部，不列在這裡。access：public＝公開；app＝原 path 轉 18201，由課程端驗（玩家／主持 token、講者 Basic、房間金鑰）；closed＝外層 404。以 Ops c118d15c 範本為底：多 materials-brochure；拿掉兩個萬海 host.html（Ops #68 R1 決定公網不提供，主持頁只走本機 18201 內部入口；主持 API 仍是 app，由原程式驗 HOST_TOKEN）。 presenter-pages 只留 GET（原程式不處理 HEAD）。",
+ "basedOn": "jcv-ops c118d15cde44667130e37ab0f166eab642bfe15b live-edit/templates/routes.json.example",
+ "routes": [
+  {
+   "id": "game929-pages",
+   "upstream": "courses",
+   "base": "/invest-class/game-929/",
+   "methods": [
+    "GET",
+    "HEAD"
+   ],
+   "access": "public",
+   "paths": [
+    "",
+    "player.html",
+    "projection.html",
+    "game.css",
+    "game.js",
+    "join-qr.svg"
+   ]
+  },
+  {
+   "id": "game929-state",
+   "upstream": "courses",
+   "base": "/invest-class/game-929/",
+   "methods": [
+    "GET"
+   ],
+   "access": "public",
+   "paths": [
+    "api/state"
+   ]
+  },
+  {
+   "id": "game929-join",
+   "upstream": "courses",
+   "base": "/invest-class/game-929/",
+   "methods": [
+    "POST"
+   ],
+   "access": "public",
+   "paths": [
+    "api/join"
+   ]
+  },
+  {
+   "id": "game929-me",
+   "upstream": "courses",
+   "base": "/invest-class/game-929/",
+   "methods": [
+    "GET"
+   ],
+   "access": "app",
+   "paths": [
+    "api/me"
+   ]
+  },
+  {
+   "id": "game929-player-post",
+   "upstream": "courses",
+   "base": "/invest-class/game-929/",
+   "methods": [
+    "POST"
+   ],
+   "access": "app",
+   "paths": [
+    "api/order",
+    "api/judgment"
+   ]
+  },
+  {
+   "id": "game929-host-api",
+   "upstream": "courses",
+   "base": "/invest-class/game-929/",
+   "methods": [
+    "GET"
+   ],
+   "access": "app",
+   "paths": [
+    "api/host"
+   ]
+  },
+  {
+   "id": "game929-host-action",
+   "upstream": "courses",
+   "base": "/invest-class/game-929/",
+   "methods": [
+    "POST"
+   ],
+   "access": "app",
+   "paths": [
+    "api/host/action"
+   ]
+  },
+  {
+   "id": "v2-pages",
+   "upstream": "courses",
+   "base": "/invest-class/game-929/real-v2/",
+   "methods": [
+    "GET",
+    "HEAD"
+   ],
+   "access": "public",
+   "paths": [
+    "",
+    "player.html",
+    "projection.html",
+    "game.css",
+    "game.js",
+    "join-qr.svg"
+   ]
+  },
+  {
+   "id": "v2-state",
+   "upstream": "courses",
+   "base": "/invest-class/game-929/real-v2/",
+   "methods": [
+    "GET"
+   ],
+   "access": "public",
+   "paths": [
+    "api/state"
+   ]
+  },
+  {
+   "id": "v2-join",
+   "upstream": "courses",
+   "base": "/invest-class/game-929/real-v2/",
+   "methods": [
+    "POST"
+   ],
+   "access": "public",
+   "paths": [
+    "api/join"
+   ]
+  },
+  {
+   "id": "v2-me",
+   "upstream": "courses",
+   "base": "/invest-class/game-929/real-v2/",
+   "methods": [
+    "GET"
+   ],
+   "access": "app",
+   "paths": [
+    "api/me"
+   ]
+  },
+  {
+   "id": "v2-player-post",
+   "upstream": "courses",
+   "base": "/invest-class/game-929/real-v2/",
+   "methods": [
+    "POST"
+   ],
+   "access": "app",
+   "paths": [
+    "api/order",
+    "api/main/choice",
+    "api/guess"
+   ]
+  },
+  {
+   "id": "v2-host-api",
+   "upstream": "courses",
+   "base": "/invest-class/game-929/real-v2/",
+   "methods": [
+    "GET"
+   ],
+   "access": "app",
+   "paths": [
+    "api/host"
+   ]
+  },
+  {
+   "id": "v2-host-action",
+   "upstream": "courses",
+   "base": "/invest-class/game-929/real-v2/",
+   "methods": [
+    "POST"
+   ],
+   "access": "app",
+   "paths": [
+    "api/host/action"
+   ]
+  },
+  {
+   "id": "pen-page",
+   "upstream": "courses",
+   "methods": [
+    "GET",
+    "HEAD"
+   ],
+   "access": "public",
+   "paths": [
+    "/invest-class/materials/pen-market-game.html"
+   ]
+  },
+  {
+   "id": "pen-state",
+   "upstream": "courses",
+   "methods": [
+    "GET"
+   ],
+   "access": "public",
+   "paths": [
+    "/invest-class/api/pen-game/state"
+   ]
+  },
+  {
+   "id": "presenter-pages",
+   "upstream": "courses",
+   "base": "/invest-class/presenter-sync/",
+   "methods": [
+    "GET"
+   ],
+   "access": "app",
+   "paths": [
+    "deck.html",
+    "notes.html"
+   ]
+  },
+  {
+   "id": "presenter-state",
+   "upstream": "courses",
+   "base": "/invest-class/presenter-sync/",
+   "methods": [
+    "GET",
+    "PUT"
+   ],
+   "access": "app",
+   "paths": [
+    "api/state"
+   ]
+  },
+  {
+   "id": "presenter-notes",
+   "upstream": "courses",
+   "base": "/invest-class/presenter-sync/",
+   "methods": [
+    "GET"
+   ],
+   "access": "app",
+   "paths": [
+    "api/notes"
+   ]
+  },
+  {
+   "id": "materials",
+   "upstream": "courses",
+   "base": "/invest-class/materials/",
+   "methods": [
+    "GET",
+    "HEAD"
+   ],
+   "access": "public",
+   "paths": [
+    "course-hub.html",
+    "classroom.html",
+    "after-class.html",
+    "market-observer.html",
+    "arrival.html",
+    "valuation-ai-ccl.html"
+   ]
+  },
+  {
+   "id": "materials-brochure",
+   "upstream": "courses",
+   "methods": [
+    "GET",
+    "HEAD"
+   ],
+   "access": "public",
+   "paths": [
+    "/invest-class/materials/brochure-2026-09-20.pdf"
+   ]
+  },
+  {
+   "id": "industry-map",
+   "upstream": "courses",
+   "methods": [
+    "GET",
+    "HEAD"
+   ],
+   "access": "closed",
+   "paths": [
+    "/industry-map/"
+   ]
+  }
+ ]
+}

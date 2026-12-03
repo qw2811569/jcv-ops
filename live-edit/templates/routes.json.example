@@ -1,0 +1,58 @@
+{
+  "_comment": "OPS-54 公開路由 v1。Funnel 443 唯一目的地是本路由 127.0.0.1:18200；核准的課程路徑／方法一律原 path 轉給 P4 唯一課程 origin 127.0.0.1:18201（P4 #154 8b2d850d），879x、舊路徑映射與課程授權都由 P4 在 18201 內處理，本路由不直連、不改寫、不 fallback。只放行明列項；其他（含根 /api/*、pen control/action、兩個 host.html）一律 404；主持 API 仍由 P4 驗 Bearer。PD（18080、18081、3000）、Q002（8088、8443）禁作上游，載入即拒。MCP 只轉確切的 /mcp/<token> 到獨立連接器（不經 18201），token 由 mcp_token_file 載入，值不在此檔。",
+  "public_origin": "https://mac-mini.taila0e378.ts.net",
+  "listen": {"host": "127.0.0.1", "port": 18200},
+  "mcp_token_file": "~/.config/jcv-live-edit/mcp-token",
+  "max_body_bytes": 8388608,
+  "upstream_timeout": 60,
+  "upstream_timeouts": {"courses": 60, "mcp": 960},
+  "login": {"credentials_file": null},
+  "upstreams": {
+    "courses": "127.0.0.1:18201",
+    "mcp": "127.0.0.1:18209"
+  },
+  "routes": [
+    {"id": "mcp", "mcp_endpoint": true, "upstream": "mcp", "methods": ["POST", "GET", "DELETE"], "access": "public"},
+
+    {"id": "game929-pages", "upstream": "courses", "base": "/invest-class/game-929/", "methods": ["GET", "HEAD"], "access": "public",
+     "paths": ["", "player.html", "projection.html", "game.css", "game.js", "join-qr.svg"]},
+    {"id": "game929-state", "upstream": "courses", "base": "/invest-class/game-929/", "methods": ["GET"], "access": "public", "paths": ["api/state"]},
+    {"id": "game929-join", "upstream": "courses", "base": "/invest-class/game-929/", "methods": ["POST"], "access": "public", "paths": ["api/join"]},
+    {"id": "game929-me", "upstream": "courses", "base": "/invest-class/game-929/", "methods": ["GET"], "access": "app", "paths": ["api/me"]},
+    {"id": "game929-player-post", "upstream": "courses", "base": "/invest-class/game-929/", "methods": ["POST"], "access": "app",
+     "paths": ["api/order", "api/judgment"]},
+    {"id": "game929-host-api", "upstream": "courses", "base": "/invest-class/game-929/", "methods": ["GET"], "access": "app", "paths": ["api/host"]},
+    {"id": "game929-host-action", "upstream": "courses", "base": "/invest-class/game-929/", "methods": ["POST"], "access": "app", "paths": ["api/host/action"]},
+
+    {"id": "v2-pages", "upstream": "courses", "base": "/invest-class/game-929/real-v2/", "methods": ["GET", "HEAD"], "access": "public",
+     "paths": ["", "player.html", "projection.html", "game.css", "game.js", "join-qr.svg"]},
+    {"id": "v2-state", "upstream": "courses", "base": "/invest-class/game-929/real-v2/", "methods": ["GET"], "access": "public", "paths": ["api/state"]},
+    {"id": "v2-join", "upstream": "courses", "base": "/invest-class/game-929/real-v2/", "methods": ["POST"], "access": "public", "paths": ["api/join"]},
+    {"id": "v2-me", "upstream": "courses", "base": "/invest-class/game-929/real-v2/", "methods": ["GET"], "access": "app", "paths": ["api/me"]},
+    {"id": "v2-player-post", "upstream": "courses", "base": "/invest-class/game-929/real-v2/", "methods": ["POST"], "access": "app",
+     "paths": ["api/order", "api/main/choice", "api/guess"]},
+    {"id": "v2-host-api", "upstream": "courses", "base": "/invest-class/game-929/real-v2/", "methods": ["GET"], "access": "app", "paths": ["api/host"]},
+    {"id": "v2-host-action", "upstream": "courses", "base": "/invest-class/game-929/real-v2/", "methods": ["POST"], "access": "app", "paths": ["api/host/action"]},
+
+    {"id": "pen-page", "upstream": "courses", "methods": ["GET", "HEAD"], "access": "public", "paths": ["/invest-class/materials/pen-market-game.html"]},
+    {"id": "pen-state", "upstream": "courses", "methods": ["GET"], "access": "public",
+     "_comment": "原 path 轉 18201；舊 /api/pen-game/state 映射只在 P4 內部",
+     "paths": ["/invest-class/api/pen-game/state"]},
+
+    {"id": "presenter-pages", "upstream": "courses", "base": "/invest-class/presenter-sync/", "methods": ["GET"], "access": "app",
+     "_comment": "限講者；由課程 origin 驗（講者 Basic）。只 GET：原程式不處理 HEAD（P4 d4947cf7）",
+     "paths": ["deck.html", "notes.html"]},
+    {"id": "presenter-state", "upstream": "courses", "base": "/invest-class/presenter-sync/", "methods": ["GET", "PUT"], "access": "app", "paths": ["api/state"]},
+    {"id": "presenter-notes", "upstream": "courses", "base": "/invest-class/presenter-sync/", "methods": ["GET"], "access": "app", "paths": ["api/notes"]},
+
+    {"id": "materials", "upstream": "courses", "base": "/invest-class/materials/", "methods": ["GET", "HEAD"], "access": "public",
+     "_comment": "9/29 延伸頁／必要資產待 P4 受信逐檔清單補齊後再加",
+     "paths": ["course-hub.html", "classroom.html", "after-class.html", "market-observer.html", "arrival.html", "valuation-ai-ccl.html"]},
+    {"id": "materials-brochure", "upstream": "courses", "methods": ["GET", "HEAD"], "access": "public",
+     "_comment": "招生 PDF；依 P4 d4947cf7 outer-routes.json 精確放行",
+     "paths": ["/invest-class/materials/brochure-2026-09-20.pdf"]},
+    {"id": "industry-map", "upstream": "courses", "methods": ["GET", "HEAD"], "access": "closed",
+     "_comment": "僅核可靜態副本＋登入（由課程 origin 驗）；資料未備維持關閉，P4 確認就緒後改 app",
+     "paths": ["/industry-map/"]}
+  ]
+}
