@@ -2515,6 +2515,218 @@ time.sleep(30)
 """
 
 
+class ProcessTable:
+    """假的程序表：PID → 目前佔用它的物件。子行程被回收後，同一個數字 PID 立即改代表另一個物件（模擬重用；不碰真程序）。
+    任何「送到 PID」的訊號都記下實際打到誰。"""
+
+    def __init__(self):
+        self.owners, self.hits = {}, []
+
+    def signal(self, pid, signum, via):
+        self.hits.append((pid, signum, self.owners.get(pid), via, threading.current_thread().name))
+
+
+class FakeChild:
+    """記錄每次呼叫（呼叫名、執行緒）的假子行程；語意比照 Popen：wait／poll 觀察到結束就回收（returncode 定下、
+    PID 交回程序表給「另一個物件」），kill／send_signal 先 poll、已回收就不送。exits_after：第幾次被等待時自行結束。"""
+
+    def __init__(self, table, pid, exits_on=None, reaped=False, wait_blocks=False):
+        self.table, self.pid, self.calls = table, pid, []
+        self.returncode = 0 if reaped else None
+        self.alive = not reaped
+        self.exits_on, self.waits, self.wait_blocks = exits_on, 0, wait_blocks
+        table.owners[pid] = 'unrelated-process' if reaped else self
+
+    def _record(self, name):
+        self.calls.append((name, threading.current_thread().name))
+
+    def _reap(self, code):
+        self.returncode, self.alive = code, False
+        self.table.owners[self.pid] = 'unrelated-process'  # PID 重用：同一數字現在屬於別的程序
+
+    def poll(self):
+        self._record('poll')
+        if self.returncode is None and not self.alive:
+            self._reap(-9)
+        return self.returncode
+
+    def wait(self, timeout=None):
+        self._record('wait')
+        self.waits += 1
+        if self.returncode is not None:
+            return self.returncode
+        if self.returncode is None and self.exits_on is not None and self.waits >= self.exits_on:
+            self.alive = False
+        if self.returncode is None and not self.alive:
+            self._reap(0 if self.exits_on else -9)
+            return self.returncode
+        if self.wait_blocks:
+            time.sleep(timeout or 0)
+        raise subprocess.TimeoutExpired('fake', timeout)
+
+    def send_signal(self, signum):
+        self._record('send_signal')
+        if self.poll() is not None:
+            return  # 已回收：不送
+        self.table.signal(self.pid, signum, 'object')
+        if signum == signal.SIGKILL:
+            self.alive = False
+
+    def kill(self):
+        self.send_signal(signal.SIGKILL)
+
+
+class SingleChildOwner(unittest.TestCase):
+    """R22 第 3 項：子行程的等待／送訊號／回收只由一個負責者做；回收後不再對該 PID 送訊號；不用數值 PID 送訊號。
+    驗實際的 start_reaper／settle_reapers／finish（以假子行程與假程序表），與真 supervise（以記錄代理包住真 Popen）。"""
+
+    def setUp(self):
+        self.table = ProcessTable()
+        original = rl.os.kill
+        self.raw_kills = []
+        rl.os.kill = lambda pid, sig: self.raw_kills.append((pid, sig))  # 產品碼若用數值 PID 送訊號就會被記下
+        self.addCleanup(setattr, rl.os, 'kill', original)
+        self.addCleanup(setattr, rl, 'log', rl.log)
+        rl.log = lambda message, deadline=None: True
+
+    def assert_no_signal_after_reap(self, child):
+        hits_on_others = [hit for hit in self.table.hits if hit[2] is not child]
+        self.assertEqual(hits_on_others, [], '回收後的 PID 收到訊號（打到別的程序）')
+        self.assertEqual(self.raw_kills, [], '產品碼用數值 PID 呼叫了 os.kill')
+
+    def owners_after_handover(self, child):
+        threads = [thread for _, thread in child.calls]
+        return set(threads)
+
+    def run_finish(self, child, deadline=1.0, grace=0.0):
+        state = {'worker': None, 'endpoint': None, 'mountFd': None}
+        report = rl.finish(state, child, deadline=time.monotonic() + deadline, grace=grace)
+        return state, report
+
+    def test_a_child_that_exits_during_the_grace_wait_is_never_signalled(self):
+        child = FakeChild(self.table, 4242, exits_on=1)
+        state, report = self.run_finish(child, grace=0.5)
+        self.assertEqual(state['reaped']['service'], {'confirmed': True, 'killed': False, 'returncode': 0,
+                                                      'detail': 'exited 0'})
+        self.assertEqual(self.table.hits, [])
+        self.assert_no_signal_after_reap(child)
+        self.assertEqual(self.owners_after_handover(child) & {'MainThread'}, set())  # 主執行緒沒碰它
+
+    def test_an_already_reaped_child_whose_pid_now_belongs_to_another_process_is_not_signalled(self):
+        child = FakeChild(self.table, 4243, reaped=True)
+        state, report = self.run_finish(child)
+        self.assertEqual(self.table.hits, [])
+        self.assert_no_signal_after_reap(child)
+        self.assertTrue(state['reaped']['service']['confirmed'])
+        self.assertFalse(state['reaped']['service']['killed'])
+
+    def test_a_live_child_is_signalled_once_through_the_object_and_never_after_it_is_reaped(self):
+        child = FakeChild(self.table, 4244)
+        state, report = self.run_finish(child)
+        self.assertEqual([(pid, sig, owner is child, via) for pid, sig, owner, via, _ in self.table.hits],
+                         [(4244, signal.SIGKILL, True, 'object')])
+        self.assertEqual(self.table.owners[4244], 'unrelated-process')  # 已回收、PID 已重用
+        self.assert_no_signal_after_reap(child)
+        self.assertEqual(state['reaped']['service'], {'confirmed': True, 'killed': True, 'returncode': -9,
+                                                      'detail': 'killed; reaped'})
+        self.assertEqual(self.owners_after_handover(child) & {'MainThread'}, set())
+
+    def test_an_unconfirmed_reap_stays_with_the_reaper_and_the_caller_only_reads_the_published_result(self):
+        # 回收執行緒在期限內等不到結束（假子行程不死）：finish 回傳時責任仍在回收執行緒；呼叫端只讀發佈的結果
+        child = FakeChild(self.table, 4245, wait_blocks=True)
+        child.send_signal = lambda signum, child=child: child._record('send_signal')  # 收到也不死
+        state, report = self.run_finish(child, deadline=0.3)
+        calls_at_return = len(child.calls)
+        self.assertEqual(state['reaped']['service']['confirmed'], False)
+        self.assertIsNone(state['reaped']['service']['returncode'])
+        self.assertFalse(state['cleanupConfirmed'])
+        time.sleep(0.3)
+        self.assertEqual(self.owners_after_handover(child) & {'MainThread'}, set())
+        self.assertGreaterEqual(len(child.calls), calls_at_return)
+        self.assertEqual(self.raw_kills, [])
+
+    def test_when_the_reaper_thread_cannot_start_the_caller_signals_once_through_the_object_and_stops(self):
+        original = rl.threading.Thread
+
+        class Thread(original):
+            def start(self):
+                if getattr(self._target, '__name__', '') == 'run':
+                    raise RuntimeError("can't start new thread")
+                return super().start()
+        rl.threading.Thread = Thread
+        self.addCleanup(setattr, rl.threading, 'Thread', original)
+        child = FakeChild(self.table, 4246)
+        state, report = self.run_finish(child)
+        rl.threading.Thread = original
+        self.assertEqual([(owner is child, via) for _, _, owner, via, _ in self.table.hits], [(True, 'object')])
+        self.assertEqual(state['reaped']['service']['confirmed'], False)
+        self.assertIn(rl.THREAD_NOT_STARTED, state['reaped']['service']['detail'])
+        names = [name for name, _ in child.calls]
+        self.assertEqual(names, ['poll', 'send_signal', 'poll'])  # 一次確認、一次送出（送前 poll），之後不再碰
+        self.assert_no_signal_after_reap(child)
+
+    def test_a_reap_error_kills_only_while_unreaped(self):
+        child = FakeChild(self.table, 4247)
+        original_wait = child.wait
+
+        def wait(timeout=None):
+            result = None
+            try:
+                result = original_wait(timeout)
+            except subprocess.TimeoutExpired:
+                pass
+            if child.returncode is not None:
+                raise OSError(errno.EIO, 'synthetic')  # 已回收之後才出錯
+            return result
+        child.wait = wait
+        state, report = self.run_finish(child)
+        self.assert_no_signal_after_reap(child)
+        self.assertEqual(state['reaped']['service']['confirmed'], False)
+        self.assertEqual(len(self.table.hits), 1)  # 只有回收前那一次
+
+
+class NoRawPidSignal(unittest.TestCase):
+    def test_the_launcher_never_sends_a_signal_by_numeric_pid(self):
+        import ast
+        import inspect
+        tree = ast.parse(inspect.getsource(rl))
+        calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                 and node.func.attr in ('kill', 'killpg') and isinstance(node.func.value, ast.Name)
+                 and node.func.value.id == 'os']
+        self.assertEqual(calls, [])
+
+
+class RecordingChild:
+    """包住真 Popen 的記錄代理：記下每次 poll／wait／kill／send_signal／returncode 讀取與執行緒，再原樣轉給真物件。"""
+
+    def __init__(self, real):
+        self._real, self.calls, self.pid = real, [], real.pid
+
+    def _record(self, name):
+        self.calls.append((name, threading.current_thread().name))
+
+    @property
+    def returncode(self):
+        self._record('returncode')
+        return self._real.returncode
+
+    def poll(self):
+        self._record('poll')
+        return self._real.poll()
+
+    def wait(self, timeout=None):
+        self._record('wait')
+        return self._real.wait(timeout)
+
+    def send_signal(self, signum):
+        self._record('send_signal')
+        return self._real.send_signal(signum)
+
+    def kill(self):
+        self._record('kill')
+        return self._real.kill()
+
+
 class SupervisorHandover(Codes, unittest.TestCase):
     """READY 交接：bind 前核放行條件；確認後在單一提交點送 GO（提交前的停止優先）；服務回報 SERVING 後
     才宣告 READY。服務以合成的子行程代替（同 UID、暫存目錄），不碰真卷、不經 sandbox。"""
@@ -2571,6 +2783,61 @@ class SupervisorHandover(Codes, unittest.TestCase):
         self.assertTrue(self.ready_published())
         self.assertEqual(self.state['ready'], 'published')
         self.assertTrue(self.state.get('committed'))
+
+    def recording_spawn(self, mode):
+        recorded = []
+
+        def run(command, **options):
+            child = RecordingChild(self.spawn(mode)(command, **options))
+            recorded.append(child)
+            return child
+        return run, recorded
+
+    def assert_single_owner(self, child):
+        """交接（第一次由非主執行緒碰它）之後，主執行緒不再碰子行程；送往服務的訊號都經子行程物件
+        （send_signal／kill，Popen 會先 poll、已回收就不送），沒有對服務的 PID 直接 os.kill。"""
+        threads = [thread for _, thread in child.calls]
+        handed = next((index for index, thread in enumerate(threads) if thread != 'MainThread'), None)
+        self.assertIsNotNone(handed, child.calls)
+        self.assertEqual([call for call in child.calls[handed:] if call[1] == 'MainThread'], [], child.calls)
+        via_object = sum(1 for name, _ in child.calls if name in ('kill', 'send_signal'))
+        raw_to_service = [hit for hit in self.raw_kills if hit[0] == child.pid]
+        # 每一次對服務 PID 的 os.kill 都必須來自子行程物件的 kill／send_signal（Popen 內部），不能多出來
+        self.assertLessEqual(len(raw_to_service), via_object, (child.calls, self.raw_kills))
+
+    def watch_raw_kills(self):
+        original = rl.os.kill
+        self.raw_kills = []
+
+        def record(pid, sig):
+            self.raw_kills.append((pid, sig))
+            return original(pid, sig)
+        rl.os.kill = record
+        self.addCleanup(setattr, rl.os, 'kill', original)
+
+    def test_supervise_normal_stop_hands_the_service_to_one_owner_and_returns_its_published_code(self):
+        self.watch_raw_kills()
+        spawn, recorded = self.recording_spawn('serving')
+        code = rl.supervise(self.state, spawn=spawn)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.state['reaped']['service']['returncode'], 0)
+        self.assert_single_owner(recorded[0])
+
+    def test_supervise_with_unconfirmed_cleanup_is_non_zero_and_still_single_owner(self):
+        self.watch_raw_kills()
+        rl.log = lambda message, deadline=None: self.logged.append(message) or not message.startswith('MONITOR_READER_CLEANUP')
+        spawn, recorded = self.recording_spawn('serving')
+        self.assertEqual(rl.supervise(self.state, spawn=spawn), 1)
+        self.assert_single_owner(recorded[0])
+
+    def test_supervise_failure_path_hands_the_service_to_one_owner(self):
+        self.watch_raw_kills()
+        spawn, recorded = self.recording_spawn('silent')  # 不回 ARMED：GO 後 service_not_serving，例外路徑收尾
+        with self.assertRaises(rb.BoundaryError):
+            rl.supervise(self.state, spawn=spawn)
+        self.assert_single_owner(recorded[0])
+        self.assertTrue(self.state['reaped']['service']['confirmed'])
+        self.assertTrue(self.state['reaped']['service']['killed'])
 
     def test_a_clean_service_exit_is_not_success_when_the_cleanup_record_is_unconfirmed(self):
         rl.log = lambda message, deadline=None: self.logged.append(message) or not message.startswith('MONITOR_READER_CLEANUP')

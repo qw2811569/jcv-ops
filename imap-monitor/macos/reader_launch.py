@@ -994,24 +994,22 @@ def _timed_close(name, close, deadline, box):
     box['outcome'] = outcome
 
 
-_POPEN_TYPE = subprocess.Popen  # 匯入時固定：之後替換 subprocess.Popen（例如測試）不影響型別判斷
-
-
 def start_reaper(label, process, deadline, natural=0.0):
-    """在獨立執行緒回收一個子行程，主執行緒不等它：先最多等 natural 秒讓它自行結束（保留結束碼；不超過期限），
-    仍在跑就 SIGKILL（直接對尚未回收的 pid 送，不經可能失敗的 poll），再以期限的剩餘時間回收。逐步記在 box：
-    killed、ended（觀察到結束的時間）、returncode、error。執行緒建立失敗時，在主執行緒只送 SIGKILL（不等待，
-    不會卡住），記 THREAD_NOT_STARTED，回收狀態未知。回傳 (label, process, thread 或 None, box)。"""
+    """把一個子行程的**唯一負責權**交給一個回收執行緒，主執行緒不等它。
+
+    所有權規則：呼叫這個函式之後，只有這個執行緒會對 process 做 poll／wait／送訊號／回收；交出的一方（主執行緒）
+    不再碰 process，只讀這裡發佈的結果（box）。送訊號只經子行程物件本身（`process.kill()`；`Popen.send_signal` 先在
+    同一執行緒 poll，已回收就不送），不用數值 PID 呼叫 os.kill——子行程一旦被回收，它的 PID 可能已屬於別的程序。
+    步驟：先最多等 natural 秒讓它自行結束（保留結束碼；不超過期限），仍在跑就 SIGKILL，再以期限的剩餘時間回收。
+    box 依序發佈：killed（送出 SIGKILL 時它仍未回收）、ended（觀察到結束的時間）、returncode、error。
+    執行緒建立失敗時，沒有交接：主執行緒仍是負責者，只做一次不等待的 SIGKILL（同樣經物件），記 THREAD_NOT_STARTED、
+    回收狀態未知；之後也不再碰它。回傳 (label, process, thread 或 None, box)。"""
     box = {}
 
     def kill():
         try:
-            if getattr(process, 'returncode', None) is None:
-                pid = getattr(process, 'pid', None)
-                if isinstance(pid, int) and pid > 0 and isinstance(process, _POPEN_TYPE):
-                    os.kill(pid, signal.SIGKILL)
-                else:
-                    process.kill()
+            if getattr(process, 'returncode', None) is None and process.poll() is None:
+                process.kill()  # 經子行程物件；本執行緒剛確認它尚未回收（未回收的 PID 不會被重用）
                 box['killed'] = True
         except ProcessLookupError:
             pass
@@ -1025,17 +1023,15 @@ def start_reaper(label, process, deadline, natural=0.0):
                     process.wait(timeout=max(0.0, min(natural, deadline - time.monotonic())))
                 except subprocess.TimeoutExpired:
                     pass
-            if getattr(process, 'returncode', None) is None and process.poll() is None:
-                kill()
+            kill()
             process.wait(timeout=max(0.0, deadline - time.monotonic()))
-            box['ended'] = time.monotonic()
             box['returncode'] = process.returncode
+            box['ended'] = time.monotonic()
         except subprocess.TimeoutExpired:
             pass
         except BaseException as error:  # noqa: BLE001
             box['error'] = type(error).__name__
-            if getattr(process, 'returncode', None) is None:
-                kill()  # 等候途中出錯：保底結束
+            kill()  # 等候途中出錯：保底結束（kill 自己會先確認尚未回收）
 
     try:
         worker = threading.Thread(target=run, daemon=True)
@@ -1054,7 +1050,7 @@ def settle_reapers(reapers, deadline):
             worker.join(max(0.0, deadline - time.monotonic()))
     outcome = {}
     for label, process, worker, box in reapers:
-        snapshot = dict(box)
+        snapshot = dict(box)  # 只讀負責執行緒發佈的結果，不碰子行程
         if 'ended' in snapshot and snapshot['ended'] <= deadline and 'error' not in snapshot:
             outcome[label] = (True, 'killed; reaped' if snapshot.get('killed') else f'exited {snapshot["returncode"]}')
         elif 'ended' in snapshot:
@@ -1540,10 +1536,15 @@ def finish(state, child, deadline=None, stop_code=None, extra=(), grace=0.0):
         passed = {'service': ','.join(state.get('passed', [])) or 'none',
                   'worker': 'its own ends of the worker pipes'}
         processes_confirmed = True
+        reaped = state.setdefault('reaped', {})
         for label, process, worker, box in reapers:
             confirmed, text = outcomes[label]
-            if box.get('killed'):
+            snapshot = dict(box)
+            if snapshot.get('killed'):
                 state.setdefault('killed', set()).add(label)
+            # 發佈給呼叫端的結果（呼叫端只讀這裡，不再碰子行程）
+            reaped[label] = {'confirmed': confirmed, 'killed': bool(snapshot.get('killed')),
+                             'returncode': snapshot.get('returncode') if confirmed else None, 'detail': text}
             pid = getattr(process, 'pid', '?')
             if confirmed:
                 report.append(f'{label} pid={pid} reaped; descriptors passed to it released by exit')
@@ -1844,9 +1845,12 @@ def supervise(state, spawn=subprocess.Popen, ready_timeout=30.0, stop_grace=STOP
         if state.get('acceptedThenKilled'):
             stopped.append('MONITOR_READER_STOPPED accepted_report_read_after_deadline_service_killed')
         finish(state, child, cleanup_deadline, code, stopped, grace=grace)  # 先終止與釋放，最後才寫紀錄
-        if 'service' in state.get('killed', set()) or child.poll() is None or not state.get('cleanupConfirmed'):
-            return 1
-        return child.returncode
+        # 服務子行程的負責權已交給 finish 的回收執行緒：這裡只讀它發佈的結果，不再 poll／wait／送訊號。
+        service = state.get('reaped', {}).get('service', {})
+        if ('service' in state.get('killed', set()) or not service.get('confirmed')
+                or not state.get('cleanupConfirmed')):
+            return 1  # 被結束、回收未確認或收尾未確認：一律非 0
+        return service['returncode']
     finally:
         CONTROL['ready'] = False
         # 例外路徑：所有登記的描述符（含狀態 pipe）都由 finish 逐一釋放；已收尾時直接返回。
