@@ -317,13 +317,13 @@ class _Terminate(Exception):
 GO_TIMEOUT = 30.0
 
 
-GO_PATTERN = re.compile(rb'^GO ([0-9]{1,12}\.[0-9]{6})\n$')
+GO_PATTERN = re.compile(rb'^GO ([0-9]{1,20})\n$')  # 共同期限：monotonic 整數奈秒（兩端同一整數比較，不取整）
 STOP_SIGNALS = {signal.SIGTERM, signal.SIGINT}
 
 
 def wait_for_go(fd, timeout):
-    """等監督程序送來一行 `GO <共同期限>`；回傳期限（系統共用的 monotonic 時鐘），逾時、EOF、其他內容都回 None。
-    讀到第一個換行就判定：換行後還有資料（例如監督程序的停止位元組）也算內容不符，立即回 None。"""
+    """等監督程序送來一行 `GO <共同期限>`；回傳期限（`time.monotonic_ns()` 時基的整數奈秒），逾時、EOF、其他內容都回
+    None。讀到第一個換行就判定：換行後還有資料（例如監督程序的停止位元組）也算內容不符，立即回 None。"""
     deadline = time.monotonic() + timeout
     data = b''
     while b'\n' not in data:
@@ -337,62 +337,71 @@ def wait_for_go(fd, timeout):
         if len(data) > 32:
             return None
     match = GO_PATTERN.match(data)
-    return float(match.group(1)) if match else None
+    return int(match.group(1)) if match else None
 
 
 COMMIT = b'COMMIT\n'
+ACK = b'ACK\n'
 ACCEPTED = b'ACCEPTED'
+NOT_ACCEPTED, ACCEPTED_DISPATCH, ACCEPTED_UNREPORTED = 'not-accepted', 'accepted', 'accepted-unreported'
 
 
-def accepted_line(checked_at):
-    """`ACCEPTED <接受點之後讀的時鐘>`（與 GO 同一個 monotonic 時鐘、同格式）：讓監督程序與紀錄都能核對接受點在期限內。"""
-    return ACCEPTED + f' {checked_at:.6f}\n'.encode()
+def accepted_line(proven_ns):
+    """`ACCEPTED <t2>`：t2 是 `ACK` 寫完之後才讀的 monotonic 整數奈秒，證明 `ACK` 在 t2 之前已入列。"""
+    return ACCEPTED + b' %d\n' % proven_ns
 
 
-def accept_commit(fds, deadline):
-    """ARMED 之後的提交接受（服務端），只用共同的絕對期限（沒有寬限）。
+def _write_all_or_nothing(fd, line):
+    try:
+        return os.write(fd, line) == len(line)
+    except OSError:
+        return False
 
-    控制 pipe 是監督程序與服務共用的唯一排序點（核心依寫入先後排序）：監督程序只寫 `COMMIT`；它收到的停止訊號
-    在送達當下由 C 層的 wakeup fd 寫一個位元組進同一條 pipe（不經 Python 層、不受遮罩延後）；它結束或關閉時
-    pipe 會 EOF。所以「接受點」定義為：服務讀完恰好一行 `COMMIT` 之後，以不等待的 select 確認 pipe 上**沒有**
-    任何後續資料或 EOF 的那一刻。之前寫進 pipe 的停止都會被看到，之後的才是接受後的停止。
 
-    接受條件（全部在擋下本身停止訊號的區間內）：
-    1. 期限內讀到恰好 `COMMIT\\n`（前面或同一次讀到多的位元組＝停止已先到 → 拒絕）；
-    2. 接受點：控制 pipe 沒有後續資料、沒有 EOF；
-    3. 接受點之後才查：本身沒有待處理的停止訊號；接受點之後才讀的時鐘仍早於期限（接受點因此必定在期限內）；
-    4. 回報 `ACCEPTED <3 讀到的時鐘>`（短於 PIPE_BUF、非阻塞、全有或全無）。
+def accept_commit(fds, deadline_ns):
+    """ARMED 之後的提交接受（服務端；只有服務能接受）。共同期限 deadline_ns 是 monotonic 整數奈秒，沒有寬限。
 
-    **決定就緒的唯一事實：`ACCEPTED` 這一行進入狀態 pipe。** 它只在 1–3 都成立（接受點在期限內、之前沒有可觀測的
-    停止）之後才寫；一旦寫入，服務**不再**改判（不做寫後的時鐘檢查），回傳 True 並派發。寫入失敗（全有或全無）
-    回 False、不派發。所以 pipe 裡有 `ACCEPTED` ⇔ 服務接受了、接受點在期限內；沒有 ⇔ 服務沒有、也不會在這行
-    之前派發。監督程序憑讀到這一行（不論何時讀到）宣告 READY；期限到仍沒讀到時，它先結束並回收服務，再把狀態
-    pipe 讀完才裁決（服務已不在，它寫過的都已在 pipe 裡），見 reader_launch.await_armed_and_commit。
-    任一條件不成立都回傳 False（不派發）。遮罩期間到達的停止訊號在解除遮罩後照常處理。"""
+    控制 pipe 是監督程序與服務共用的排序點：監督程序只寫 `COMMIT`；它收到的停止訊號在送達當下由 C 層 wakeup fd
+    寫一個位元組進同一條 pipe；它結束時 pipe 會 EOF。檢查（全部在擋下本身停止訊號的區間內）：
+    1. 期限內讀到恰好 `COMMIT\\n`（前面或同一次讀到多的位元組＝停止已先到 → 不接受）；
+    2. 接受點：不等待的 select 確認控制 pipe 上沒有後續資料、沒有 EOF（之前寫進 pipe 的停止都會被看到）；
+    3. 之後本身沒有待處理的停止訊號、時鐘仍早於期限。
+    這些都只是**檢查**，還不是接受。
+
+    **有效接受（不可逆）**：服務把 `ACK` 寫進狀態 pipe（可觀測、核心排序、全有或全無），**寫完之後**才讀
+    `t2 = monotonic_ns()`；`t2 < deadline_ns`（整數比較）就證明 `ACK` 在期限前已入列——接受在此成立，之後不再改判。
+    `t2 >= deadline_ns`：無法證明 `ACK` 在期限前入列 → 不接受（NOT_ACCEPTED），不派發。
+    接受成立後寫證據 `ACCEPTED <t2>`；寫入成功才派發（ACCEPTED_DISPATCH）。證據寫不出去（ACCEPTED_UNREPORTED）：
+    接受已發生但監督程序看不到，服務不派發、停止（監督程序記為證據不足，不宣告 READY）。
+    監督程序只憑 `ACK` 之後、`t2 < 期限` 的 `ACCEPTED <t2>` 宣告 READY，讀到的早晚不影響；見
+    reader_launch.await_armed_and_commit。遮罩期間到達的停止訊號在解除遮罩後照常處理（屬接受後的停止）。"""
     previous = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
     try:
         control = fds['control']
         data = b''
         while len(data) < len(COMMIT):
-            left = deadline - time.monotonic()
+            left = (deadline_ns - time.monotonic_ns()) / 1e9
             if left <= 0 or not select.select([control], [], [], left)[0]:
-                return False
+                return NOT_ACCEPTED
             block = os.read(control, 64)
             if not block:
-                return False
+                return NOT_ACCEPTED
             data += block
             if data != COMMIT[:len(data)]:  # 多讀到或內容不符（含停止位元組）：不接受
-                return False
+                return NOT_ACCEPTED
         if select.select([control], [], [], 0)[0]:  # 接受點：之後若有任何資料或 EOF，就是停止已先到
-            return False
-        checked_at = time.monotonic()
-        if signal.sigpending() & STOP_SIGNALS or checked_at >= deadline:
-            return False
-        line = accepted_line(checked_at)
-        try:
-            return os.write(fds['status'], line) == len(line)  # 寫入即生效，不再改判
-        except OSError:
-            return False
+            return NOT_ACCEPTED
+        if signal.sigpending() & STOP_SIGNALS or time.monotonic_ns() >= deadline_ns:
+            return NOT_ACCEPTED
+        if not _write_all_or_nothing(fds['status'], ACK):
+            return NOT_ACCEPTED
+        proven_ns = time.monotonic_ns()  # ACK 寫完之後才讀：ACK 入列時間的上界
+        if proven_ns >= deadline_ns:
+            return NOT_ACCEPTED          # 無法證明在期限前入列：不接受
+        # ---- 接受在此成立（不可逆）；以下只是回報與派發的前提 ----
+        if not _write_all_or_nothing(fds['status'], accepted_line(proven_ns)):
+            return ACCEPTED_UNREPORTED
+        return ACCEPTED_DISPATCH
     finally:
         signal.pthread_sigmask(signal.SIG_SETMASK, previous)
 
@@ -440,8 +449,11 @@ def run(config):
         # 就緒只經狀態 pipe（單一有界通道）回報一行 ARMED，由監督程序依共同期限與停止／退出狀態裁決；
         # 收到 COMMIT 才派發，收不到就停止
         report(fds, 'ARMED\n')
-        if not accept_commit(fds, go_deadline):  # 同一個絕對期限、停止優先；未接受就不派發
+        outcome = accept_commit(fds, go_deadline)  # 同一個絕對期限、停止優先；只有接受且證據已寫出才派發
+        if outcome == NOT_ACCEPTED:
             emergency_stop(fds, 'ready_not_committed')
+        if outcome != ACCEPTED_DISPATCH:
+            emergency_stop(fds, 'accepted_report_failed')
         while True:
             try:
                 endpoint.serve_one(handler)

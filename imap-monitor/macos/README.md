@@ -196,7 +196,8 @@ chown。服務 listen 後，**在收到監督程序的 GO 之前不派發任何�
 3. **單一提交點**（`commit_go`）：先擋下 SIGTERM／SIGINT，最後檢查一次停止請求，沒有才寫 `GO`，之後解除遮罩。
    提交前已記錄的停止請求優先，不送 GO；檢查與寫入之間不會插入訊號處理。提交時記錄 `committed`；
 4. **就緒提交**（`await_armed_and_commit`／`reader_service.accept_commit`），三方都用 GO 帶來的同一個 5 秒絕對
-   期限（`GO <期限>`，系統共用的 monotonic 時鐘；**沒有寬限、不另開時鐘**），控制與狀態通道都是非阻塞 pipe：
+   期限（`GO <期限>`：`time.monotonic_ns()` 時基的**整數奈秒**，兩端同一整數比較、不因格式取整而分歧；**沒有寬限、
+   不另開時鐘**），控制與狀態通道都是非阻塞 pipe：
    - **共同排序點是控制 pipe**（監督程序 → 服務；核心依寫入先後排序）。從 GO 之前到裁決完成，監督程序以
      `signal.set_wakeup_fd` 把控制 pipe 設為 wakeup fd（`arm_stop_wakeup`）：它收到的 SIGTERM／SIGINT 在**送達當下**
      由 CPython 的 C 層訊號處理寫一個位元組進控制 pipe，不等 Python 層的 handler、不受遮罩延後（這段期間監督程序
@@ -205,21 +206,24 @@ chown。服務 listen 後，**在收到監督程序的 GO 之前不派發任何�
    - 服務只經狀態 pipe 回報 `ARMED`，之後不派發；
    - 監督程序讀狀態 pipe：已有 STOP、EOF 或退出 → `stopped`；未提交前有停止請求 → 不提交；有 `ARMED` → 寫
      `COMMIT`（非阻塞）。檢查與寫入之間到達的停止，位元組排在 `COMMIT` 前面；
-   - **接受點**（服務端）：服務擋下本身的停止訊號，期限內讀到**恰好**一行 `COMMIT`（前面或同一次讀到多的位元組
-     ＝停止已先到 → 拒絕），然後以不等待的 `select` 確認控制 pipe 上**沒有**後續資料、也沒有 EOF——就是這一刻。
-     接受點之前寫進控制 pipe 的停止一定被看到；之後到的才是接受後的停止（轉送 SIGTERM 處理）。接受點**之後**才查：
-     沒有待處理的本身停止訊號、讀到的時鐘 `t` 仍早於期限（所以接受點必在期限內）。都成立才寫 `ACCEPTED <t>`；
-   - **決定就緒的唯一事實：`ACCEPTED <t>` 這一行進入狀態 pipe**（pipe 寫入全有或全無）。服務只在上述條件都成立後
-     才寫；寫入之後**不再改判**（沒有寫後的時鐘檢查），直接派發；沒寫（條件不成立、寫入失敗、寫之前被結束）就不
-     派發。所以 pipe 裡有這一行 ⇔ 服務有效接受（接受點在期限內、之前沒有可觀測的停止），也是派發的必要前提。
-     監督程序憑這一行宣告 READY：讀到的時間早晚不影響事實；`t` 必須早於期限、格式正確、前面沒有 STOP，否則
-     `service_acceptance_invalid`。允許有效接受後停止（不需要有客戶端請求）；
-   - 監督程序每一輪**先記退出狀態、再記時間、再讀**狀態 pipe；讀到事實就判 `published`（同批後面的 STOP 是接受後
-     的停止）。讀取開始時已過期限仍沒有事實：服務可能正要寫（接受點在期限內、寫入被延後），所以先 SIGKILL 服務、
-     在 `期限 + 5 秒` 前回收，回收後把狀態 pipe 讀完（服務已不在，它寫過的都在 pipe 裡）再裁決：有事實 →
-     `published`，並記 `MONITOR_READER_STOPPED accepted_report_read_after_deadline_service_killed`、以非 0 結束；
-     沒有 → `service_not_serving`（服務從未接受，也從未派發）；回收不到 → `service_acceptance_unknown`（不宣告
-     READY、非 0）。兩端因此對同一個事實同判，不會出現「服務拒絕而監督程序宣告 READY」；
+   - **檢查**（服務端，`reader_service.accept_commit`；這些都只是檢查，還不是接受）：擋下本身的停止訊號，期限內讀到
+     **恰好**一行 `COMMIT`（前面或同一次讀到多的位元組＝停止已先到 → 不接受），以不等待的 `select` 確認控制 pipe
+     上**沒有**後續資料、也沒有 EOF（之前寫進控制 pipe 的停止一定被看到），之後本身沒有待處理的停止、時鐘早於期限；
+   - **有效接受（不可逆）只有一個事件、只有服務決定**：服務把 `ACK` 寫進狀態 pipe（可觀測、核心排序、全有或全無），
+     **寫完之後**才讀 `t2 = monotonic_ns()`。`t2 < 期限` 就證明 `ACK` 在期限前已入列——接受在此成立、之後不再改判；
+     `t2 >= 期限` 就無法證明，**不接受**、不派發、以 `ready_not_committed` 停止。所以期限前只有檢查；`ACK` 在期限後
+     才入列（不論寫入前被延後，或寫後的時鐘已過期限）都不是有效接受。接受成立後寫證據 `ACCEPTED <t2>`，寫出才派發；
+     證據寫不出去（`accepted_report_failed`）：接受已發生但不可觀測，服務不派發、停止；
+   - 監督程序**不能**用自己讀到 `ACK` 的時間當證據（它在期限前讀到 `ACK`、而服務的 `t2 >= 期限` 時兩端會不同判），只認
+     `ACK` 之後的 `ACCEPTED <t2>`、`t2 < 期限`（`accepted_fact`）；讀到的早晚不影響（期限內已生效，之後才看到證據）。
+     `ACCEPTED` 前沒有 `ACK`、`ACK` 前有 STOP、格式不符或 `t2 >= 期限` → `service_acceptance_invalid`；
+   - 監督程序每一輪**先記退出狀態、再記時間、再讀**狀態 pipe；讀到有效接受就判 `published`（同批後面的 STOP 是接受後
+     的停止）。讀取開始時已過期限仍沒有：SIGKILL 服務，只在 `期限 + 5 秒` 前回收——這段**只觀察與回收**，不是接受時段：
+     能被採信的證據都帶期限前的 `t2`。回收後把狀態 pipe 讀完（服務已不在）再裁決：有效接受 → `published`、記
+     `MONITOR_READER_STOPPED accepted_report_read_after_deadline_service_killed`、非 0；只有 `ACK`（服務可能判定無法
+     證明、或接受後在寫證據前被結束——兩者都沒派發）→ `service_acceptance_unproven`；什麼都沒有 →
+     `service_not_serving`；回收逾時或出錯 → `service_acceptance_unknown`（`SETTLE` 記 kill／reap 實況）。後三者與
+     invalid 都不宣告 READY，`main()` 以拒絕（2）結束；
    - `published` 時若已有停止請求（接受點之後才到），**先**轉送 SIGTERM，再寫稽核用的 `MONITOR_READER_READY`
      （不是就緒訊號）。
    - 剩餘限制：wakeup 位元組由 CPython 的 C 層訊號處理寫出，所以「監督程序收到停止」的時點是核心把訊號遞送給
@@ -233,13 +237,21 @@ kernel peer UID 核對 reader。
 
 監督程序的收尾在成功、失敗、中斷、例外各條路徑上都相同，只用一個 5 秒的絕對期限，日誌也在內。期限從
 狀態 pipe EOF、寬限到期或失敗的那一刻起算：
-1. 先向仍在跑的服務子行程與 worker 送 SIGKILL，不等待。EOF 時，服務最多可在同一期限內用 0.5 秒自行結束，
-   以保留它的結束碼。
-2. 以剩餘時間回收兩者；在期限之後才觀察到結束的，記成 `exit not confirmed before cleanup deadline`，
-   不記成已回收。
+0. **資源依賴**：服務與 worker 的回收、各描述符的關閉彼此沒有依賴——交給服務的 lock／listener 是同一個開檔描述
+   的副本，監督程序關掉自己那份不會提早放掉 flock（服務那份在它結束前仍持有）；回收路徑上的端點只在持鎖時移除，
+   之後 lock 與目錄的關閉才開始。收尾紀錄依賴前面的結果，中繼依賴紀錄送達。所以同一期限分成兩段：資源處置等到
+   `期限 − 尾段`（`tail_reserve`：min(0.5 秒, 總長 1/4)），尾段的前半給收尾紀錄、後半給中繼收尾——不是新期限。
+1. 服務與 worker 各自交給**回收執行緒**（`start_reaper`）：服務在 EOF 時最多可用 0.5 秒自行結束以保留結束碼（這段
+   等待也在執行緒裡，不先佔用收尾期限），之後 SIGKILL；主執行緒不呼叫可能卡住的 wait。回收執行緒建立失敗時，主執行緒
+   只送 SIGKILL（不等待）並記狀態未知。
+2. **同時**把描述符交給關閉執行緒（下一點）；主執行緒只等到 `期限 − 尾段`，結果在那一刻依完成時間固定：期限內未觀察到
+   結束的記 `not reaped by deadline` 或 `exit not confirmed before cleanup deadline`，不記成已回收。`finish` 每一步
+   各自隔離，任何一步拋例外只記在 `cleanup steps failed`，其餘照做；`finished` 只在全部步驟走完才設。
 3. 關閉 state 登記的所有描述符：掛載點祖先、掛載根、listener、worker pipe、狀態與控制 pipe、lock、socket 目錄。
    這些都在取得當下就登記。每個關閉各自一個執行緒（`start_closes`／`settle_closes`），一個卡住不拖住其他，
-   主執行緒不做可能卡住的 close；執行緒在**真正 close 之前**再核一次期限，過了就不 close。逐項各自隔離：某一項的
+   主執行緒不做可能卡住的 close；執行緒在**真正 close 之前**再核一次期限，過了就不 close。所有權只落在一方：結果
+   固定時，尚未開始 close 的執行緒被收回（`NOT_ATTEMPTED`，closer 放進 `retained`），它之後看到標記就不 close；
+   已開始的歸執行緒（`NOT_CONFIRMED`，不放進 `retained`，不會被處置兩次）。逐項各自隔離：某一項的
    清理執行緒**建立失敗**時，不改在主執行緒同步關閉，記為 `cleanup thread not started:<錯誤>; state unknown`、把
    關閉責任留在 `state['retained']`（收尾紀錄列出 `descriptors not closed by this program`），然後繼續處理其餘
    項目。結果依**完成時間**判定，並在期限當下取快照固定：期限後才完成的關閉一律記成未確認，不會被記成
@@ -258,14 +270,14 @@ kernel peer UID 核對 reader。
    - 中繼與它的描述符納入**同一個**收尾期限（`shutdown_record_relay`）：服務、檢查、回收、拒絕與未預期的例外都經
      `main()` 的 `finally`；期限在收尾開始時定一次（`finish` 或回收收尾已定的就沿用），之後的拒絕訊息、送達確認、
      關閉紀錄 pipe、等中繼結束全部用它，不延長、不另開時鐘。期限前 0.05 秒中繼仍未結束就 SIGKILL 並在期限內回收；
-   - 中繼啟動後才發生的初始化失敗（含非 `OSError` 的例外，收完照常往外拋）：先 SIGKILL 中繼並只以期限的剩餘時間
-     回收（`_kill_relay`：直接對未回收的 pid 送 SIGKILL，不經可能失敗的 `poll()`），再把已建立的描述符交給各自的
-     關閉執行緒；任一項清理拋錯或卡住只記在該項（`RELAY_INIT_CLEANUP`），不跳過其他項；期限已用完就只做一次
-     不等待的回收，不做無期限或「至少再等一下」的 wait；
+   - 中繼啟動後才發生的初始化失敗（含非 `OSError` 的例外，收完照常往外拋）：中繼交給回收執行緒（SIGKILL、剩餘時間
+     回收），**同時**把仍在本程序的描述符交給各自的關閉執行緒；交給中繼的兩端在各自 close 的當下就移出責任清單，
+     不會被處置兩次。任一項清理拋錯、卡住或回收佔滿時段只記在該項（`RELAY_INIT_CLEANUP`）；沒處置的 closer 交回
+     `RETAINED_CLOSERS`；
    - `shutdown_record_relay` 逐項各自處置、本身不往外拋例外（逐項結果在 `RELAY_SHUTDOWN`）：紀錄 pipe 的寫入端
-     交給關閉執行緒（中繼在它關閉後讀到 EOF）；主執行緒等中繼結束到期限前 0.05 秒，等待途中拋任何例外或仍未結束都
-     SIGKILL 並以剩餘時間回收；回報 pipe 也交給關閉執行緒；兩個關閉只以剩餘時間等。紀錄 pipe 的關閉卡住或拋錯時，
-     中繼照樣被結束回收、回報 pipe 照樣關閉；
+     交給關閉執行緒（中繼在它關閉後讀到 EOF）；中繼交給回收執行緒（最多等到期限前 0.05 秒自行結束，之後 SIGKILL；
+     等候途中拋錯也保底 SIGKILL）；主執行緒只讀回報 pipe 到中繼結束或期限前 0.05 秒，**之後不論中繼是否已回收**都
+     把回報 pipe 交給關閉執行緒。中繼回收卡住、紀錄 pipe 關閉卡住或拋錯，都不影響其他項；
    - 每一步都依**完成時間**判定：兩個描述符的關閉、觀察到中繼結束（`poll()` 之後讀的時鐘）、讀到送達回報
      （`_collect_acks(..., deadline)`：期限後才讀到的 `.` 不計入送達），任一項在期限之後才完成、未完成或失敗都算
      未確認；期限後才輪到的關閉不啟動、責任保留並記錄；
@@ -448,7 +460,7 @@ macOS framework 版 Python 的 `bin/python3.x` 只是轉呼叫的 stub，要用 
 | `PeerIdentity` | macOS、Linux | 未授權 requester 拿不到任何 byte、不觸發請求；reader uid 不符時一個 byte 都不送；Node requester 經 `reader_entry.pl client` 走同一條信任鏈（macOS＋CLT Python）：helper 摘要、入口 SHA、Python SHA、runtime 前綴摘要或路徑不符、程式目錄群組可寫、helper 目錄有 `__pycache__` 時都在連線前拒絕。**同一 uid 模擬** |
 | `SourceBoundary` | macOS、Linux | symlink、hard link（open 階段就拒絕、不讀內容）、他人可寫、缺檔都拒絕且服務繼續；清單超量立即拒絕；檔案超過上限時上游依 open 回報的大小拒絕、不讀內容；open 之後檔案被換成新 inode 或就地改寫時，從已驗描述符的讀取都拒絕；上層目錄整個被換走時，在第一個 `pread` 之前就拒絕（一個 byte 都沒讀；檢查在實際讀取的同一組描述符上）；全掃兩輪唯讀。**卷身分與掛載根判斷是注入的 fake** |
 | `StopConditions`／`Watchdog`／`WorkerIPC`／`HelperLoader` | macOS、Linux | 讀取失敗時，卷正常就繼續，卷失效就停止；最後卷檢查卡住時在期限內停止；來源 I/O 卡住時在期限內停止；來源回報卷變動後鎖存停止；worker 不回應、結束、操作過多、協定錯誤都停止；worker 不再消耗 pipe（4 MiB 回覆）時在期限內停止；慢速 requester 被切斷；watchdog 在期限加寬限後才觸發、可解除；緊急停止只送狀態、不碰 socket、狀態 pipe 滿時也立即結束；緩衝區裡的完整一行在期限後不派發；入口內嵌 loader 缺 `-S`、前綴不符、任一 helper 的 SHA 不符時拒絕；helper 旁放的 `json.py`、`socket.py`、同名套件都不會被載入；symlink 的 helper 開不了 |
-| `test_reader_launch.py` `UpstreamPin`／`ProgramTree`／`Bootstrap`／`Entry`／`EntryDependencies`／`ApprovedRuntime`（macOS＋CLT）／`SupervisorCleanup`／`Layout`／`Isolation`／`ReadScope`／`LaunchArguments` | macOS、Linux | 釘選；程式樹與 runtime 摘要；bootstrap 只匯入標準庫、拒絕非釘選直譯器、拒絕指到樹外的 symlink；perl 入口的摘要與 bootstrap 逐例相同（含絕對路徑的 symlink）；中途經過樹外的 symlink 兩邊都拒絕；合成 Mach-O 的相依：樹內、`@executable_path`／`@loader_path`、系統封存卷、fat 檔都接受；樹外、`..` 走出樹、檔案不存在、`/usr/lib/../local`、任何 runpath 或 `@rpath` 相依都拒絕，截斷的 Mach-O 拒絕；fat 檔第二個架構才有問題時一樣拒絕；`LC_DYLD_ENVIRONMENT` 與非 `/usr/lib/dyld` 的 dylinker 拒絕；系統路徑在磁碟與 shared cache 都找不到時拒絕（macOS）；CLT Python 的原樣複本通過核准配置；在本體旁、上一層、前綴、前綴上一層加 `pyvenv.cfg`，或加 `pybuilddir.txt`、`Modules/Setup.local`、`python39.zip`、第二個標準庫目錄、改版本目錄名，都在 exec 前拒絕（macOS＋CLT）；收尾在服務收不回時（含日誌）仍守住單一期限，並列出交給它的描述符（持有狀態未知）；stderr 真的阻塞（接到已滿的 pipe）時收尾與日誌仍在期限內結束；重複呼叫不重做；正常收尾回收行程、釋放描述符、保留端點；某個描述符釋放失敗時記成狀態未知，其他照樣釋放；被換掉或未登記的端點不被動到；停止請求在 bind 前已到時，bind 與取樣照常完成，之後的安全點才中斷；期限已過時不啟動日誌寫入；日誌寫入卡住時在期限當下結束、不會之後寫出；一個描述符關閉卡住不拖住其他，期限當下的結果之後不被改寫；`ServiceGate`：只有 `GO <期限>` 才放行，`GO` 沒帶期限、EOF、其他內容、逾時都不派發；服務只在同一期限內（沒有寬限）接受 `COMMIT` 並回報 ACCEPTED，逾期、內容不符、逾時都不接受；接受途中到達的停止優先（不接受），解除遮罩後照常處理；控制 pipe 上 `COMMIT` 之前、同一次讀到或接受點之前到達的停止位元組、`COMMIT` 後 EOF 或多一行都不接受；讀完 `COMMIT` 後被拖過期限不接受；`ACCEPTED <接受點時鐘>` 寫入後即使被拖過期限也不改判（事實已成立）；`GO` 行後多出位元組立即拒絕；`ApprovedConfig`：完整生效設定沒有可靠證據時（正式入口），服務呼叫與回收呼叫一律拒絕、檢查呼叫不受影響；正式位置、保管者（root）與核准帳號（`chenkuichen`）寫死；入口不是 `env -i` 開頭、`env` 沒有 `-i`、`env -i` 多帶一個變數都拒絕；回收呼叫也要 launchd 出處（父行程不是 launchd、launchd 記錄的是服務的參數都拒絕）；launchd 生效設定帶工作目錄時拒絕；回收的 LaunchAgent 有 RunAtLoad／KeepAlive／EnvironmentVariables、label 與服務相同、少 `plistSha256` 都拒絕；帳號不是核准帳號時拒絕；實際啟動來源：父行程不是 launchd、launchd 的工作是別的 pid、launchd 記錄的參數少一個或多一個、plist 位置不同、不是 LaunchAgent、不在執行、重複欄位、空輸出、亂碼、截斷、參數區塊格式不符都拒絕；只驗不啟動的檢查呼叫不查 launchd；真的 launchd 查詢對不存在的 label 拒絕；完整相符的合成設定對服務、回收、檢查三種呼叫都通過；保管者只有 root 時本身分擁有的設定被拒、他人可寫、直屬目錄他人可寫、第二個連結、設定不存在都拒絕；帳號／端點／lock／程式摘要不符、多鍵或 schema 不同、任一驗收項不是 pass 或缺項、`acceptedBy` 空白都拒絕；plist 的 Label、ProgramArguments、多出 `EnvironmentVariables`／`UserName`／`Program`、任何位元組改動、他人可寫、執行入口不是 perl 入口都拒絕；實際參數少一個、多一個（含自填 `--trusted-uid`）、順序不同、沒有參數紀錄都拒絕；維護呼叫不是恰好「同一入口鏈＋`--reclaim`」都拒絕；`Reclaim`：紀錄沒送達或描述符未確認釋放時回收以非 0 結束；殘留端點在持鎖下移除、沒有殘留時不做事；有 reader 持鎖、端點仍可連線、不是核准的回收呼叫、設定不是 root 保管時都不動端點；收尾：判定用結構化結果，端點路徑含 `unknown` 時仍判定成功；紀錄只寫非阻塞 pipe（一般檔案、阻塞描述符、沒有通道都不寫）、期限後不寫、中繼卡住（pipe 滿）時在期限內回傳未確認；中繼寫完整行才回報送達、在期限內收尾；中繼的 stderr 卡住或寫入失敗時紀錄未確認、中繼在期限內被結束；中繼建立失敗不留下描述符；中繼啟動後才失敗時在期限內結束並回收中繼；`main()` 的拒絕訊息與中繼收尾用同一個期限、未預期例外也收掉中繼、回收沿用自己的收尾期限且中繼未確認時不以 0 結束（macOS）；中繼回報失敗後的紀錄一律未確認；紀錄沒送達或資源未確認時 `cleanupConfirmed` 為假；期限後才觀察到結束的行程不記成已回收；中繼在期限後才觀察到結束、紀錄 pipe 在期限後才關閉都不算確認且其餘資源照樣釋放；關閉時拋例外仍結束中繼並關閉另一個描述符；期限後才讀到的送達回報不計入；期限已用完時（中繼卡住、部分初始化）不再等待；紀錄 pipe 的關閉慢或卡住時主執行緒只等到期限、中繼照樣結束回收、回報 pipe 照樣關閉；等中繼途中拋錯仍 SIGKILL 並回收；清理執行緒建立失敗的那一項保留責任並記錄、其餘照樣關閉（`close_registered`、`finish`、回收都驗）；部分初始化時清理的 close 一個拋錯一個卡住，中繼照樣回收、兩項各自有結果、在期限內返回；中繼初始化的非 `OSError` 例外收乾淨後往外拋；`main()` 的 `finish()`／`log()` 拋錯時中繼仍收尾、中斷路徑不以 0 結束；`--check-only` 收據在中繼收尾之後、同一期限內輸出，stdout 卡住時在期限內以非 0 結束（macOS）；收尾：期限前開始、期限後才完成的關閉記成未確認，期限後才開始的執行緒不 close；`EndpointPremise`：沒有核准設定、設定在啟動後被換成另一份都拒絕；owner 本身分且 0700 的目錄、持鎖、相符端點通過；目錄 mode／owner 不符、未持鎖或 lock 檔被換、第二個寫入者、bind 前殘留、端點 mode／owner 不符或換成別的 inode 都拒絕；沒有略過條件的參數；`SupervisorHandover`（合成服務子行程）：ARMED 且未逾期才寫 COMMIT，收到 ACCEPTED（之前沒有 STOP）才 published；ARMED 後有 STOP、STOP 在 ACCEPTED 之前、子行程退出、停止請求、逾期才 ARMED、COMMIT 後期限內沒有 ACCEPTED、一直沒 ARMED 都不算就緒；沒有核准設定時不 bind、不啟動服務；服務正常結束但收尾紀錄沒送達時 `supervise` 回傳非 0；服務回報 SERVING 才宣告 READY；送 GO 後沒回報就收尾、不宣告；確認後、提交點前送來的真訊號優先（不送 GO）；提交中送達的訊號被擋到 GO 寫出後才記錄，之後不宣告 READY、停止服務；bind 前放行條件不符時不建立端點、不啟動服務；確認後端點被放寬時不送 GO；**真交握**（合成服務跑 `reader_service.accept_commit`，以檔案同步點暫停）：正常接受才派發並宣告 READY；`COMMIT` 已寫、服務尚未到接受點時監督程序收到真 SIGTERM → 服務不接受、不派發、不宣告 READY；監督程序查完停止請求、`COMMIT` 還沒寫時收到訊號 → 停止位元組排在前面、服務不接受；接受點檢查通過但回報被拖到 SIGKILL 之後 → 監督程序回收服務後讀完狀態 pipe、沒有事實 → `service_not_serving`、沒有派發；回報寫在監督程序期限後最後一次讀取之後、SIGKILL 之前 → 回收後讀到事實 → `published`、服務確實接受、以非 0 結束；接受點之後、監督程序讀到 `ACCEPTED` 之前的停止 → 判 `published`、先轉送 SIGTERM 再寫 READY；READY 之後的停止轉送給服務；wakeup fd 裝不上時不送 GO；裁決後 wakeup fd 已解除；監督程序在期限前最後一次讀取之後才到的 `ACCEPTED`（期限前寫入）在期限後那一輪仍讀到；`AcceptanceFact`（兩端真判定邏輯、真 pipe、事件控制時點）：回報在期限後、監督程序最後讀取前入列 → 兩端同判已接受；回報與後續 STOP 同批 → 已接受後停止；回報在期限前入列、服務之後才跨期限 → 不改判；服務在回報前跨期限 → 兩端同判未接受、服務被結束；正常接受不等期限；arm64e slice、fat 表與 slice header 不一致、slice 超出檔案、`MH_CIGAM_64`／`MH_CIGAM`／`FAT_CIGAM` 拒絕、樹內 dylib 是反位元組序時也拒絕（不跳過）；load commands 超出所屬 slice、`sizeofcmds` 與逐條總長不符、`cmdsize` 未對齊、名稱沒有 NUL 結尾、名稱位移落在固定欄位內、樹內相依是 arm64e 都拒絕；名稱含換行（ACL 查核無法逐項對應）時拒絕；啟動設定的查詢目錄可被他人寫入（含 sticky）時在 exec 前拒絕（macOS＋CLT）；`EndpointConfirmation`（macOS）：子行程 listen 的端點通過證明，同名換成別的 listener、pid 不符、名稱不存在都不通過，群組在建立時就繼承自目錄；service 模式的環境不是恰好 `PATH`／`LANG` 固定值時拒絕；樹外或懸空的 symlink、可寫項目、非信任 owner、讀不到的項目（ACL 無法查證）、延伸 ACL（含被 xattr 遮住 `+` 的情況，macOS）、noowners 卷（macOS）都拒絕；bootstrap 缺 `-S`／`-I`、前綴不符、程式樹有 bytecode 快取時拒絕；字串層與身分層隔離（含大小寫別名，檔案系統區分大小寫時 skip）；規則內容；參數錯誤在碰卷前拒絕 |
+| `test_reader_launch.py` `UpstreamPin`／`ProgramTree`／`Bootstrap`／`Entry`／`EntryDependencies`／`ApprovedRuntime`（macOS＋CLT）／`SupervisorCleanup`／`Layout`／`Isolation`／`ReadScope`／`LaunchArguments` | macOS、Linux | 釘選；程式樹與 runtime 摘要；bootstrap 只匯入標準庫、拒絕非釘選直譯器、拒絕指到樹外的 symlink；perl 入口的摘要與 bootstrap 逐例相同（含絕對路徑的 symlink）；中途經過樹外的 symlink 兩邊都拒絕；合成 Mach-O 的相依：樹內、`@executable_path`／`@loader_path`、系統封存卷、fat 檔都接受；樹外、`..` 走出樹、檔案不存在、`/usr/lib/../local`、任何 runpath 或 `@rpath` 相依都拒絕，截斷的 Mach-O 拒絕；fat 檔第二個架構才有問題時一樣拒絕；`LC_DYLD_ENVIRONMENT` 與非 `/usr/lib/dyld` 的 dylinker 拒絕；系統路徑在磁碟與 shared cache 都找不到時拒絕（macOS）；CLT Python 的原樣複本通過核准配置；在本體旁、上一層、前綴、前綴上一層加 `pyvenv.cfg`，或加 `pybuilddir.txt`、`Modules/Setup.local`、`python39.zip`、第二個標準庫目錄、改版本目錄名，都在 exec 前拒絕（macOS＋CLT）；收尾在服務收不回時（含日誌）仍守住單一期限，並列出交給它的描述符（持有狀態未知）；stderr 真的阻塞（接到已滿的 pipe）時收尾與日誌仍在期限內結束；重複呼叫不重做；正常收尾回收行程、釋放描述符、保留端點；某個描述符釋放失敗時記成狀態未知，其他照樣釋放；被換掉或未登記的端點不被動到；停止請求在 bind 前已到時，bind 與取樣照常完成，之後的安全點才中斷；期限已過時不啟動日誌寫入；日誌寫入卡住時在期限當下結束、不會之後寫出；一個描述符關閉卡住不拖住其他，期限當下的結果之後不被改寫；`ServiceGate`：只有 `GO <期限>` 才放行，`GO` 沒帶期限、EOF、其他內容、逾時都不派發；服務只在同一期限內（沒有寬限）接受 `COMMIT` 並回報 ACCEPTED，逾期、內容不符、逾時都不接受；接受途中到達的停止優先（不接受），解除遮罩後照常處理；控制 pipe 上 `COMMIT` 之前、同一次讀到或接受點之前到達的停止位元組、`COMMIT` 後 EOF 或多一行都不接受；讀完 `COMMIT` 後被拖過期限不接受；`GO` 只收整數奈秒（舊的小數格式拒絕）、行後多出位元組立即拒絕；受控時鐘：`ACK` 寫後時鐘 = 期限 −1 奈秒接受、= 期限或 +1 奈秒不接受，監督端同一整數比較同判；舊版取整反例（期限 100.0000000、t2 99.9999998）兩端同判；`ACK` 寫入前被延到期限後、或寫後時鐘跨期限都不接受；證據行寫不出去不派發；接受成立後證據晚寫不改判；`ApprovedConfig`：完整生效設定沒有可靠證據時（正式入口），服務呼叫與回收呼叫一律拒絕、檢查呼叫不受影響；正式位置、保管者（root）與核准帳號（`chenkuichen`）寫死；入口不是 `env -i` 開頭、`env` 沒有 `-i`、`env -i` 多帶一個變數都拒絕；回收呼叫也要 launchd 出處（父行程不是 launchd、launchd 記錄的是服務的參數都拒絕）；launchd 生效設定帶工作目錄時拒絕；回收的 LaunchAgent 有 RunAtLoad／KeepAlive／EnvironmentVariables、label 與服務相同、少 `plistSha256` 都拒絕；帳號不是核准帳號時拒絕；實際啟動來源：父行程不是 launchd、launchd 的工作是別的 pid、launchd 記錄的參數少一個或多一個、plist 位置不同、不是 LaunchAgent、不在執行、重複欄位、空輸出、亂碼、截斷、參數區塊格式不符都拒絕；只驗不啟動的檢查呼叫不查 launchd；真的 launchd 查詢對不存在的 label 拒絕；完整相符的合成設定對服務、回收、檢查三種呼叫都通過；保管者只有 root 時本身分擁有的設定被拒、他人可寫、直屬目錄他人可寫、第二個連結、設定不存在都拒絕；帳號／端點／lock／程式摘要不符、多鍵或 schema 不同、任一驗收項不是 pass 或缺項、`acceptedBy` 空白都拒絕；plist 的 Label、ProgramArguments、多出 `EnvironmentVariables`／`UserName`／`Program`、任何位元組改動、他人可寫、執行入口不是 perl 入口都拒絕；實際參數少一個、多一個（含自填 `--trusted-uid`）、順序不同、沒有參數紀錄都拒絕；維護呼叫不是恰好「同一入口鏈＋`--reclaim`」都拒絕；`Reclaim`：紀錄沒送達或描述符未確認釋放時回收以非 0 結束；殘留端點在持鎖下移除、沒有殘留時不做事；有 reader 持鎖、端點仍可連線、不是核准的回收呼叫、設定不是 root 保管時都不動端點；收尾：判定用結構化結果，端點路徑含 `unknown` 時仍判定成功；紀錄只寫非阻塞 pipe（一般檔案、阻塞描述符、沒有通道都不寫）、期限後不寫、中繼卡住（pipe 滿）時在期限內回傳未確認；中繼寫完整行才回報送達、在期限內收尾；中繼的 stderr 卡住或寫入失敗時紀錄未確認、中繼在期限內被結束；中繼建立失敗不留下描述符；中繼啟動後才失敗時在期限內結束並回收中繼；`main()` 的拒絕訊息與中繼收尾用同一個期限、未預期例外也收掉中繼、回收沿用自己的收尾期限且中繼未確認時不以 0 結束（macOS）；中繼回報失敗後的紀錄一律未確認；紀錄沒送達或資源未確認時 `cleanupConfirmed` 為假；期限後才觀察到結束的行程不記成已回收；中繼在期限後才觀察到結束、紀錄 pipe 在期限後才關閉都不算確認且其餘資源照樣釋放；關閉時拋例外仍結束中繼並關閉另一個描述符；期限後才讀到的送達回報不計入；期限已用完時（中繼卡住、部分初始化）不再等待；紀錄 pipe 的關閉慢或卡住時主執行緒只等到期限、中繼照樣結束回收、回報 pipe 照樣關閉；等中繼途中拋錯仍 SIGKILL；中繼回收佔滿時段時回報 pipe 與紀錄 pipe 仍在期限內關閉；部分初始化時中繼回收佔滿時段，描述符仍各自處置；尚未開始的關閉執行緒在結果固定時被收回、之後不會 close（責任只交回一次）；整條 launcher（真中繼、真 finish）：正常 `--check-only` 回 0 且紀錄送達；worker 回收佔滿時段時描述符全部釋放、收尾紀錄 INCOMPLETE、中繼兩端釋放、回 1；登記資源後拒絕、worker 回收卡住時描述符全釋放、拒絕紀錄送達、回 2；回收執行緒無法建立時主執行緒仍 SIGKILL、描述符全釋放、回 1；`finish` 中一步拋錯時描述符照樣釋放、回 1；持鎖回收時 lock 的關閉執行緒建立失敗 → 回 1、責任交回呼叫端的 `cleanup['retained']`；清理執行緒建立失敗的那一項保留責任並記錄、其餘照樣關閉（`close_registered`、`finish`、回收都驗）；部分初始化時清理的 close 一個拋錯一個卡住，中繼照樣回收、兩項各自有結果、在期限內返回；中繼初始化的非 `OSError` 例外收乾淨後往外拋；`main()` 的 `finish()`／`log()` 拋錯時中繼仍收尾、中斷路徑不以 0 結束；`--check-only` 收據在中繼收尾之後、同一期限內輸出，stdout 卡住時在期限內以非 0 結束（macOS）；收尾：期限前開始、期限後才完成的關閉記成未確認，期限後才開始的執行緒不 close；`EndpointPremise`：沒有核准設定、設定在啟動後被換成另一份都拒絕；owner 本身分且 0700 的目錄、持鎖、相符端點通過；目錄 mode／owner 不符、未持鎖或 lock 檔被換、第二個寫入者、bind 前殘留、端點 mode／owner 不符或換成別的 inode 都拒絕；沒有略過條件的參數；`SupervisorHandover`（合成服務子行程）：ARMED 且未逾期才寫 COMMIT，收到 ACCEPTED（之前沒有 STOP）才 published；ARMED 後有 STOP、STOP 在 ACCEPTED 之前、子行程退出、停止請求、逾期才 ARMED、COMMIT 後期限內沒有 ACCEPTED、一直沒 ARMED 都不算就緒；沒有核准設定時不 bind、不啟動服務；服務正常結束但收尾紀錄沒送達時 `supervise` 回傳非 0；服務回報 SERVING 才宣告 READY；送 GO 後沒回報就收尾、不宣告；確認後、提交點前送來的真訊號優先（不送 GO）；提交中送達的訊號被擋到 GO 寫出後才記錄，之後不宣告 READY、停止服務；bind 前放行條件不符時不建立端點、不啟動服務；確認後端點被放寬時不送 GO；**真交握**（合成服務跑 `reader_service.accept_commit`，以檔案同步點暫停）：正常接受才派發並宣告 READY；`COMMIT` 已寫、服務尚未到接受點時監督程序收到真 SIGTERM → 服務不接受、不派發、不宣告 READY；監督程序查完停止請求、`COMMIT` 還沒寫時收到訊號 → 停止位元組排在前面、服務不接受；接受已成立、證據被拖到 SIGKILL 之後 → 回收後只有 `ACK` → `service_acceptance_unproven`、沒有派發、不記 READY；證據寫在監督程序期限後最後一次讀取之後、SIGKILL 之前 → 回收後讀到 → `published`、服務確實接受、非 0；檢查通過但 `ACK` 拖到最後讀取之後、SIGKILL 之前 → 服務不接受、`service_acceptance_unproven`；期限後回收逾時 → `service_acceptance_unknown`、不記 READY、收尾 INCOMPLETE；接受點之後、監督程序讀到 `ACCEPTED` 之前的停止 → 判 `published`、先轉送 SIGTERM 再寫 READY；READY 之後的停止轉送給服務；wakeup fd 裝不上時不送 GO；裁決後 wakeup fd 已解除；監督程序在期限前最後一次讀取之後才到的 `ACCEPTED`（期限前寫入）在期限後那一輪仍讀到；`AcceptanceFact`（兩端真判定邏輯、真 pipe、事件控制時點）：`ACK` 在期限後、最後讀取前入列 → 兩端同判未接受（unproven）；與服務的 STOP 同批 → stopped；`ACK` 在最後讀取後、kill 前入列 → 未接受；`ACK` 在期限前入列但寫後時鐘跨期限 → 未接受；期限內已接受、證據在期限後才到 → 兩端同判已接受（published）；證據在最後讀取後才到 → 回收後讀到（published-killed）；回收逾時或出錯 → unknown、不記 READY；正常接受不等期限；arm64e slice、fat 表與 slice header 不一致、slice 超出檔案、`MH_CIGAM_64`／`MH_CIGAM`／`FAT_CIGAM` 拒絕、樹內 dylib 是反位元組序時也拒絕（不跳過）；load commands 超出所屬 slice、`sizeofcmds` 與逐條總長不符、`cmdsize` 未對齊、名稱沒有 NUL 結尾、名稱位移落在固定欄位內、樹內相依是 arm64e 都拒絕；名稱含換行（ACL 查核無法逐項對應）時拒絕；啟動設定的查詢目錄可被他人寫入（含 sticky）時在 exec 前拒絕（macOS＋CLT）；`EndpointConfirmation`（macOS）：子行程 listen 的端點通過證明，同名換成別的 listener、pid 不符、名稱不存在都不通過，群組在建立時就繼承自目錄；service 模式的環境不是恰好 `PATH`／`LANG` 固定值時拒絕；樹外或懸空的 symlink、可寫項目、非信任 owner、讀不到的項目（ACL 無法查證）、延伸 ACL（含被 xattr 遮住 `+` 的情況，macOS）、noowners 卷（macOS）都拒絕；bootstrap 缺 `-S`／`-I`、前綴不符、程式樹有 bytecode 快取時拒絕；字串層與身分層隔離（含大小寫別名，檔案系統區分大小寫時 skip）；規則內容；參數錯誤在碰卷前拒絕 |
 | `MacOSSandbox` | macOS | 真 `sandbox-exec`。服務規則：範圍內可讀；範圍外讀／stat、lock 讀寫、寫來源、寫程式樹、寫 socket 目錄以外的任何位置、其他位置 bind、對外 Unix 連線、TCP、spawn 都得 EPERM；繼承的 listener 可 accept。worker 規則：讀卷、讀 socket 目錄、寫入、TCP、spawn 都得 EPERM。自我檢查在規則放寬時拒絕；lock 不存在或是 symlink 時拒絕 |
 | `DiskImageReader` | macOS＋`OPS53_DISK_IMAGE=1` | 程式樹複製到暫存 APFS 目錄；runtime 用 root 擁有的 CLT Python（前綴整棵驗）與複製到可信暫存目錄的 node；入口鏈的釘選與拒絕由正式入口鏈（perl 入口 → bootstrap → launcher）驗；需要真的服務的項目，以同一個核准 runtime 直接執行 launcher，只在該行程內把寫死的核准設定位置、保管者、核准帳號與 launchd 工作紀錄指向合成 fixture（正式入口沒有這條路；這些成功案例不證明 launchd 出處）。驗了：`--check-only` 收據；14 個指令；`release-path` 邏輯根；上游原 client 相容；requester uid 不符拒送；未授權 requester 被丟棄；第二個啟動者；一般卸載被拒；SIGTERM 後 worker 結束、端點保留並記錄（`identity confirmed at <時間>`；持鎖回收或測試的人工回收後才能再啟動）；socket 目錄是 owner 本身分的 `0700`；來源與 lock 未變；執行中強制卸載或換卷都停止；缺卷、同名普通目錄、他卷、忽略所有權、程式摘要、runtime 摘要、bootstrap 摘要、非釘選直譯器、實際參數多一個（自填信任身分）、殘留 socket 都拒絕；正式入口鏈在正式位置沒有 root 保管的設定時拒絕（`approved_config_untrusted`，同時證明入口鏈的釘選都通過）；以核准的回收呼叫持鎖回收殘留端點後可重新啟動，reader 在跑時回收被拒（`socket_endpoint_live`）；端點未通過確認時，已授權的請求在 backlog 拿不到任何回覆、服務停止；確認期間收到停止請求時不送 GO、不宣告就緒；服務在 READY 前就結束（模擬 sandbox-exec／直譯器在接手前退出）、spawn 失敗、READY 前收到 SIGTERM、`prepare()` 之後立刻有停止請求時，bind 了但連不上、監督程序回收服務子行程與 worker、釋放描述符、保留端點；人工回收端點後可重新啟動 |
 

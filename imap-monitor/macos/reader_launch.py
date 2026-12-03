@@ -837,8 +837,10 @@ def close_registered(state, which='all'):
         for name, close in closers:
             results[name] = _close_once(name, close)
         return dict(results)
-    pending = start_closes(closers, deadline, results, state.setdefault('retained', {}))
-    settle_closes(pending, deadline, results)
+    retained = state.setdefault('retained', {})
+    pending = start_closes(closers, deadline, results, retained)
+    # 只等到 settleBy（同一期限內、留給收尾紀錄與中繼的尾段之前）；結果在這一刻固定
+    settle_closes(pending, min(deadline, state.get('settleBy', deadline)), results, retained)
     return dict(results)
 
 
@@ -853,7 +855,7 @@ def start_closes(closers, deadline, results, retained):
             results[name] = NOT_ATTEMPTED
             retained[name] = close
             continue
-        box = {}
+        box = {'lock': threading.Lock()}
         try:
             worker = threading.Thread(target=_timed_close, args=(name, close, deadline, box), daemon=True)
             worker.start()
@@ -861,19 +863,26 @@ def start_closes(closers, deadline, results, retained):
             results[name] = f'{THREAD_NOT_STARTED}:{type(error).__name__}; state unknown'
             retained[name] = close
             continue
-        pending.append((name, worker, box))
+        pending.append((name, worker, box, close))
     return pending
 
 
-def settle_closes(pending, deadline, results):
+def settle_closes(pending, deadline, results, retained):
     """只以期限的剩餘時間等已啟動的關閉；結果在期限當下取快照固定，之後才完成的只寫各自的私有格子、不改寫結果。
-    執行緒裡在真正 close 之前再核一次期限；結果依完成時間判定，期限後才完成的一律記成未確認。"""
-    for name, worker, box in pending:
+    執行緒裡在真正 close 之前再核一次期限；結果依完成時間判定，期限後才完成的一律記成未確認。
+    三種狀態分開記：未啟動（NOT_ATTEMPTED／THREAD_NOT_STARTED，關閉責任在 retained）、已啟動未確認
+    （NOT_CONFIRMED，責任在仍在跑的那個執行緒，它會自己 close；不放進 retained，避免同一 fd 被處置兩次）、
+    已釋放（released）。執行緒太晚才被排程而放棄（attempted=False）時，它沒有 close，責任交回 retained。"""
+    for name, worker, box, close in pending:
         worker.join(max(0.0, deadline - time.monotonic()))
-    for name, worker, box in pending:
-        snapshot = dict(box)  # 期限當下的快照；之後執行緒再寫入也不影響
-        if snapshot.get('attempted') is False:
+    for name, worker, box, close in pending:
+        with box['lock']:  # 與執行緒的「開始 close」互斥：所有權只會落在一方
+            if 'attempted' not in box:
+                box['attempted'] = False  # 執行緒還沒開始：責任收回，之後它看到這個標記就不 close
+            snapshot = dict(box)  # 期限當下的快照；之後執行緒再寫入也不影響
+        if snapshot['attempted'] is False:
             results[name] = NOT_ATTEMPTED
+            retained[name] = close
         elif 'outcome' in snapshot and snapshot['finished'] <= deadline:
             results[name] = snapshot['outcome']
         else:
@@ -886,13 +895,90 @@ NOT_CONFIRMED = 'not confirmed before cleanup deadline; state unknown'
 
 
 def _timed_close(name, close, deadline, box):
-    if time.monotonic() >= deadline:
-        box['attempted'] = False
-        return
-    box['attempted'] = True
-    outcome = _close_once(name, close)
+    lock = box.get('lock') or threading.Lock()
+    with lock:
+        if 'attempted' in box or time.monotonic() >= deadline:  # 已被收回，或期限已過：不 close
+            box['attempted'] = False
+            return
+        box['attempted'] = True
+    try:
+        outcome = _close_once(name, close)
+    except BaseException as error:  # noqa: BLE001  任何例外都只落在這一項
+        outcome = f'release-failed:{type(error).__name__}; state unknown'
     box['finished'] = time.monotonic()
     box['outcome'] = outcome
+
+
+_POPEN_TYPE = subprocess.Popen  # 匯入時固定：之後替換 subprocess.Popen（例如測試）不影響型別判斷
+
+
+def start_reaper(label, process, deadline, natural=0.0):
+    """在獨立執行緒回收一個子行程，主執行緒不等它：先最多等 natural 秒讓它自行結束（保留結束碼；不超過期限），
+    仍在跑就 SIGKILL（直接對尚未回收的 pid 送，不經可能失敗的 poll），再以期限的剩餘時間回收。逐步記在 box：
+    killed、ended（觀察到結束的時間）、returncode、error。執行緒建立失敗時，在主執行緒只送 SIGKILL（不等待，
+    不會卡住），記 THREAD_NOT_STARTED，回收狀態未知。回傳 (label, process, thread 或 None, box)。"""
+    box = {}
+
+    def kill():
+        try:
+            if getattr(process, 'returncode', None) is None:
+                pid = getattr(process, 'pid', None)
+                if isinstance(pid, int) and pid > 0 and isinstance(process, _POPEN_TYPE):
+                    os.kill(pid, signal.SIGKILL)
+                else:
+                    process.kill()
+                box['killed'] = True
+        except ProcessLookupError:
+            pass
+        except BaseException as error:  # noqa: BLE001
+            box['killError'] = type(error).__name__
+
+    def run():
+        try:
+            if natural > 0:
+                try:
+                    process.wait(timeout=max(0.0, min(natural, deadline - time.monotonic())))
+                except subprocess.TimeoutExpired:
+                    pass
+            if getattr(process, 'returncode', None) is None and process.poll() is None:
+                kill()
+            process.wait(timeout=max(0.0, deadline - time.monotonic()))
+            box['ended'] = time.monotonic()
+            box['returncode'] = process.returncode
+        except subprocess.TimeoutExpired:
+            pass
+        except BaseException as error:  # noqa: BLE001
+            box['error'] = type(error).__name__
+            if getattr(process, 'returncode', None) is None:
+                kill()  # 等候途中出錯：保底結束
+
+    try:
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+    except BaseException as error:  # noqa: BLE001
+        box['error'] = f'{THREAD_NOT_STARTED}:{type(error).__name__}'
+        kill()
+        return label, process, None, box
+    return label, process, worker, box
+
+
+def settle_reapers(reapers, deadline):
+    """只以期限的剩餘時間等各回收執行緒；回傳 {label: (confirmed, 描述)}，依觀察到結束的時間判定。"""
+    for label, process, worker, box in reapers:
+        if worker is not None:
+            worker.join(max(0.0, deadline - time.monotonic()))
+    outcome = {}
+    for label, process, worker, box in reapers:
+        snapshot = dict(box)
+        if 'ended' in snapshot and snapshot['ended'] <= deadline and 'error' not in snapshot:
+            outcome[label] = (True, 'killed; reaped' if snapshot.get('killed') else f'exited {snapshot["returncode"]}')
+        elif 'ended' in snapshot:
+            outcome[label] = (False, 'exit observed after cleanup deadline; not confirmed')
+        elif 'error' in snapshot:
+            outcome[label] = (False, f'reap-failed:{snapshot["error"]}; state unknown')
+        else:
+            outcome[label] = (False, 'not reaped before cleanup deadline; state unknown')
+    return outcome
 
 
 CLEANUP_TIMEOUT = 5.0
@@ -934,7 +1020,7 @@ def commit_go(control_fd, deadline):
     previous = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
     try:
         checkpoint()
-        os.write(control_fd, f'GO {deadline:.6f}\n'.encode())
+        os.write(control_fd, b'GO %d\n' % deadline)  # 整數奈秒：兩端同一整數比較，不因格式取整而分歧
     finally:
         signal.pthread_sigmask(signal.SIG_SETMASK, previous)
 
@@ -1087,28 +1173,14 @@ os._exit(0)
 RELAY_INIT_CLEANUP = {}  # 中繼初始化失敗時的逐項處置結果（測試與診斷用）
 
 
-def _kill_relay(relay, deadline):
-    """SIGKILL 中繼並只以期限的剩餘時間回收；回傳 'reaped'（期限內回收）或狀態未確認的描述。任何例外只記錄。"""
-    try:
-        if relay.returncode is None:  # 尚未回收：pid 仍屬於它（殭屍也不會被重用），直接送 SIGKILL，不經可能失敗的 poll
-            os.kill(relay.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    except BaseException as error:  # noqa: BLE001
-        return f'kill-failed:{type(error).__name__}; state unknown'
-    try:
-        relay.wait(timeout=max(0.0, deadline - time.monotonic()))
-    except subprocess.TimeoutExpired:
-        return 'not reaped before cleanup deadline; state unknown'
-    except BaseException as error:  # noqa: BLE001
-        return f'reap-failed:{type(error).__name__}; state unknown'
-    return 'reaped' if time.monotonic() <= deadline else 'reaped after cleanup deadline; not confirmed'
+RETAINED_CLOSERS = {}  # 中繼相關、期限內沒有處置的描述符：名稱 → closer（所有權交回這裡，不再由別處關閉）
 
 
 def start_record_relay(python=None, deadline=None):
     """建立紀錄通道：非阻塞 pipe 的讀取端交給短小的中繼行程，由它把每一行寫到 stderr（launchd 的一般檔案），
     寫完整行才經另一條 pipe 回報送達（'.'）；寫入失敗回 'E' 後結束。提交與收尾只寫通道、只等送達回報，兩者都
-    受期限約束；一般檔案 I/O 只在中繼行程裡。任何一步失敗都把已建立的描述符與行程收掉，回傳 None。"""
+    受期限約束；一般檔案 I/O 只在中繼行程裡。任何一步失敗都把已建立的描述符與行程收掉，回傳 None。
+    每個描述符在自己 close 成功（或 close 失敗、狀態未知、不再重試）的當下就移出 opened，不會被處置兩次。"""
     global RECORD_FD, RECORD_ACK, RELAY
     opened = []
     relay = None
@@ -1120,27 +1192,36 @@ def start_record_relay(python=None, deadline=None):
         relay = subprocess.Popen([python or sys.executable, '-I', '-B', '-S', '-c', RELAY_PROGRAM, str(ack_write)],
                                  stdin=read_end, stdout=subprocess.DEVNULL, pass_fds=(ack_write,), cwd='/',
                                  env={'PATH': '/usr/bin:/bin', 'LANG': 'C'})
-        os.close(read_end)
-        os.close(ack_write)
-        opened = [write_end, ack_read]
+        for fd in (read_end, ack_write):  # 交給中繼的那兩端：本程序的副本逐一關閉、逐一移交責任
+            opened.remove(fd)
+            os.close(fd)
         os.set_blocking(write_end, False)
         os.set_blocking(ack_read, False)
     except BaseException as error:
-        # 任何一步失敗（含非 OSError）：每項資源各自處置、互不影響。中繼已啟動就先 SIGKILL 並只以期限的剩餘時間
-        # 回收（期限已用完只做一次不等待的回收）；描述符交給各自的關閉執行緒（主執行緒不做可能卡住的 close），
-        # 同一期限內收結果。任何一項清理本身失敗都只記在 RELAY_INIT_CLEANUP，不跳過其他項。非 OSError 收完後照常往外拋。
+        # 任何一步失敗（含非 OSError）：中繼（若已啟動）交給回收執行緒（SIGKILL、只以剩餘時間回收），**同時**把
+        # 仍在本程序的描述符交給各自的關閉執行緒；主執行緒只以剩餘時間等這兩批。回收卡住或拋錯不影響描述符，
+        # 反之亦然。逐項結果在 RELAY_INIT_CLEANUP；沒處置的描述符責任交回 RETAINED_CLOSERS。非 OSError 收完後往外拋。
         deadline = time.monotonic() + CLEANUP_TIMEOUT if deadline is None else deadline
-        report = {}
+        report, results, retained, pending, reapers = {}, {}, {}, [], []
         if relay is not None:
-            report['relay'] = _kill_relay(relay, deadline)
-        results, retained = {}, {}
+            try:
+                reapers.append(start_reaper('relay', relay, deadline))
+            except BaseException as cleanup_error:  # noqa: BLE001
+                report['relay'] = f'cleanup-failed:{type(cleanup_error).__name__}; state unknown'
+        closers = [(f'relay-init-fd-{fd}', lambda d=fd: os.close(d)) for fd in opened]
+        opened = []
         try:
-            pending = start_closes([(f'relay-init-fd-{fd}', lambda d=fd: os.close(d)) for fd in opened],
-                                   deadline, results, retained)
-            settle_closes(pending, deadline, results)
+            pending = start_closes(closers, deadline, results, retained)
         except BaseException as cleanup_error:  # noqa: BLE001
             results['relay-init-fds'] = f'cleanup-failed:{type(cleanup_error).__name__}; state unknown'
+        try:
+            settle_closes(pending, deadline, results, retained)
+        except BaseException as cleanup_error:  # noqa: BLE001
+            results['relay-init-settle'] = f'cleanup-failed:{type(cleanup_error).__name__}; state unknown'
+        for label, (confirmed, text) in settle_reapers(reapers, deadline).items():
+            report[label] = text
         report.update(results)
+        RETAINED_CLOSERS.update(retained)
         RELAY_INIT_CLEANUP.clear()
         RELAY_INIT_CLEANUP.update(report, retained=sorted(retained))
         if not isinstance(error, OSError):
@@ -1177,57 +1258,54 @@ RELAY_SHUTDOWN = {}  # 最近一次中繼收尾的逐項結果（測試與診斷
 
 
 def shutdown_record_relay(deadline):
-    """把中繼與它的兩個描述符納入共同期限的收尾，逐項各自處置、互不影響：
-    1. 紀錄 pipe 的寫入端交給關閉執行緒（不在主執行緒同步 close；中繼在它關閉後讀到 EOF）；
-    2. 主執行緒在期限前等中繼結束並收送達回報（期限後才讀到的回報不算）；快到期限仍未結束、或等待途中拋出任何
-       例外，都 SIGKILL 並只以剩餘時間回收（期限已用完只做一次不等待的回收）；
-    3. 回報 pipe 也交給關閉執行緒；兩個關閉只以剩餘時間等，結果依完成時間判定。
-    每一步都有完成時間；任何一項在期限之後才完成、未完成或失敗，都算期限內無法確認（資源仍照樣處置）。
-    回傳是否「所有入列的紀錄都在期限內確認送達、中繼在期限內正常結束並回收、兩個描述符都在期限內關閉」；
-    逐項結果放在 RELAY_SHUTDOWN。本函式不往外拋例外。"""
+    """把中繼與它的兩個描述符納入共同期限的收尾，逐項各自處置、互不影響，本函式不往外拋例外。
+    依賴：中繼要讀到紀錄 pipe 的 EOF 才會自行結束；送達回報要在回報 pipe 關閉前讀完。除此之外互不依賴：
+    1. 紀錄 pipe 的寫入端交給關閉執行緒；
+    2. 中繼交給回收執行緒（最多等到期限前 0.05 秒讓它自行結束，之後 SIGKILL、以剩餘時間回收）——主執行緒不呼叫
+       可能卡住的 poll／wait；
+    3. 主執行緒只讀回報 pipe（每次最多等 0.05 秒），直到中繼結束或到期限前 0.05 秒；之後**不論中繼是否已回收**，
+       都把回報 pipe 交給關閉執行緒（主執行緒已不再讀它）；
+    4. 只以剩餘時間等這三件。每一項依完成時間判定；期限內未完成或失敗都算未確認；期限內沒處置的描述符責任交回
+       RETAINED_CLOSERS。回傳是否「入列紀錄都在期限內確認送達、中繼在期限內正常結束、兩個描述符都在期限內關閉」；
+    逐項結果放在 RELAY_SHUTDOWN。"""
     global RECORD_FD, RECORD_ACK, RELAY
-    results, retained, pending = {}, {}, []
+    results, retained, pending, reapers = {}, {}, [], []
     record_fd, RECORD_FD = RECORD_FD, None
     relay, RELAY = RELAY, None
+    kill_at = deadline - 0.05
     try:
         if record_fd is not None:
             pending += start_closes([('record-pipe', lambda: os.close(record_fd))], deadline, results, retained)
     except BaseException as error:  # noqa: BLE001
         results['record-pipe'] = f'cleanup-failed:{type(error).__name__}; state unknown'
-    if relay is not None:
-        try:
-            results['relay'] = _stop_relay(relay, deadline)
-        except BaseException as error:  # noqa: BLE001  等候途中的任何例外：保底結束中繼
-            results['relay'] = f'wait-failed:{type(error).__name__}; ' + _kill_relay(relay, deadline)
+    try:
+        if relay is not None:
+            reapers.append(start_reaper('relay', relay, deadline, natural=max(0.0, kill_at - time.monotonic())))
+    except BaseException as error:  # noqa: BLE001
+        results['relay'] = f'cleanup-failed:{type(error).__name__}; state unknown'
+    try:
+        while reapers and reapers[0][2] is not None and reapers[0][2].is_alive() and time.monotonic() < kill_at:
+            _collect_acks(min(0.05, max(0.0, kill_at - time.monotonic())), deadline)
+        _collect_acks(0, deadline)  # 期限後才讀到的回報不算送達
+    except BaseException as error:  # noqa: BLE001
+        results['acks'] = f'collect-failed:{type(error).__name__}'
     ack_fd, RECORD_ACK = RECORD_ACK, None
     try:
         if ack_fd is not None:
             pending += start_closes([('ack-pipe', lambda: os.close(ack_fd))], deadline, results, retained)
-        settle_closes(pending, deadline, results)
     except BaseException as error:  # noqa: BLE001
         results['ack-pipe'] = f'cleanup-failed:{type(error).__name__}; state unknown'
+    try:
+        settle_closes(pending, deadline, results, retained)
+    except BaseException as error:  # noqa: BLE001
+        results['settle'] = f'cleanup-failed:{type(error).__name__}; state unknown'
+    for label, (confirmed, text) in settle_reapers(reapers, deadline).items():
+        results[label] = text
+    RETAINED_CLOSERS.update(retained)
     RELAY_SHUTDOWN.clear()
     RELAY_SHUTDOWN.update(results, retained=sorted(retained))
     resources = all(status in ('released', 'exited 0') for name, status in results.items())
     return resources and not retained and records_confirmed()
-
-
-def _stop_relay(relay, deadline):
-    """等中繼自行結束（期限前 0.05 秒為止）並收送達回報；回傳 'exited 0' 或未確認的描述。"""
-    kill_at = deadline - 0.05  # 留一點時間在期限內回收被結束的中繼
-    while True:
-        code = relay.poll()
-        observed = time.monotonic()  # 結束是在這之前觀察到的
-        if code is not None:
-            _collect_acks(0, deadline)  # 期限後才讀到的回報不算送達
-            if observed > deadline:
-                return f'exit {code} observed after cleanup deadline; not confirmed'
-            return 'exited 0' if code == 0 else f'exited {code}'
-        if observed >= kill_at:
-            break
-        _collect_acks(min(0.05, kill_at - observed), deadline)
-    _collect_acks(0, deadline)
-    return 'killed: ' + _kill_relay(relay, deadline)
 
 
 def records_confirmed():
@@ -1329,73 +1407,102 @@ class StatusPipe:
         return codes[-1] if codes else None
 
 
-def finish(state, child, deadline=None, stop_code=None, extra=()):
-    """READY 前後、成功與例外共用的收尾，所有步驟共用單一絕對期限（從呼叫端給的起點或呼叫當下起算）：
-    1. 向仍在跑的服務子行程與 worker 送 SIGKILL（不等待）；
-    2. 以剩餘時間回收兩者；
-    3. 逐一關閉 state 登記的所有描述符（任一個失敗不影響其他）；socket 端點保留不動；
-    4. 最後才以剩餘時間寫一行紀錄（含 STOP 代碼與 extra 訊息）；到期就放棄。
-    紀錄逐項寫實際狀態：子行程已回收（交給它的描述符隨結束釋放）、未回收（交給它的描述符名單，目前是否仍持有
-    未知），或狀態無法確認；每個描述符 released 或 release-failed（狀態未知）；端點保留位置與取樣身分。
-    可重複呼叫（第二次起只回傳第一次的結果）。"""
+def tail_reserve(start, deadline):
+    """同一期限的尾段（不是新期限）：留給收尾紀錄與中繼收尾，因為它們依賴前面的結果（紀錄要寫結果；中繼要等紀錄
+    送達才關）。資源處置只等到 deadline - 尾段；尾段 = min(0.5 秒, 總長的四分之一)。"""
+    return min(0.5, 0.25 * max(0.0, deadline - start))
+
+
+def finish(state, child, deadline=None, stop_code=None, extra=(), grace=0.0):
+    """READY 前後、成功與例外共用的收尾，所有步驟共用單一絕對期限（從呼叫端給的起點或呼叫當下起算）。
+    資源依賴：服務與 worker 的回收、各描述符的關閉彼此沒有依賴——交給服務的 lock／listener 等是同一個開檔描述
+    的副本，監督程序關掉自己的副本不會提早放掉 flock（服務那一份在它結束前仍持有）；紀錄只在最後寫。所以：
+    1. 服務與 worker 各自交給回收執行緒（服務可先有 grace 秒自行結束以保留結束碼，之後 SIGKILL）；
+    2. **同時**把所有登記的描述符交給各自的關閉執行緒；主執行緒只以剩餘時間等待這兩批，誰卡住都不影響其他；
+    3. 最後才以剩餘時間寫一行紀錄（含 STOP 代碼與 extra）。
+    每一步各自隔離：任何一步拋例外只記在該步，不中斷其他步。結果逐項記實際狀態；`finished` 在全部步驟都走過之後
+    才設（中途若仍有例外逃出，下次呼叫會重做尚未完成的部分：已處置的登記項目已移出，不會重複處置）。
+    可重複呼叫（完成後只回傳第一次的結果）。"""
     if state.get('finished'):
         return state.get('report', [])
-    state['finished'] = True
-    deadline = time.monotonic() + CLEANUP_TIMEOUT if deadline is None else deadline
+    started = time.monotonic()
+    deadline = started + CLEANUP_TIMEOUT if deadline is None else deadline
     state['deadline'] = deadline  # 關閉描述符與日誌都受這個期限約束
+    reserve = tail_reserve(started, deadline)
+    state['settleBy'] = settle_by = deadline - reserve  # 回收與關閉只等到這裡；之後是紀錄與中繼的尾段
     report = list(extra)
-    processes = [(label, process) for label, process in (('service', child), ('worker', state.get('worker')))
-                 if process is not None]
-    for label, process in processes:
+    failures = []
+    try:
+        processes = [(label, process) for label, process in (('service', child), ('worker', state.get('worker')))
+                     if process is not None]
+        reapers = []
+        for label, process in processes:
+            try:
+                reapers.append(start_reaper(label, process, deadline, grace if label == 'service' else 0.0))
+            except BaseException as error:  # noqa: BLE001
+                failures.append(f'{label}-reap:{type(error).__name__}')
         try:
-            if process.poll() is None:
-                process.kill()
+            released = close_registered(state, 'all')
+        except BaseException as error:  # noqa: BLE001
+            released = dict(state.get('released', {}))
+            failures.append(f'descriptors:{type(error).__name__}')
+        try:
+            outcomes = settle_reapers(reapers, settle_by)
+        except BaseException as error:  # noqa: BLE001
+            failures.append(f'reap-settle:{type(error).__name__}')
+            outcomes = {label: (False, f'reap-failed:{type(error).__name__}; state unknown')
+                        for label, process, worker, box in reapers}
+        passed = {'service': ','.join(state.get('passed', [])) or 'none',
+                  'worker': 'its own ends of the worker pipes'}
+        processes_confirmed = True
+        for label, process, worker, box in reapers:
+            confirmed, text = outcomes[label]
+            if box.get('killed'):
                 state.setdefault('killed', set()).add(label)
-        except OSError:
-            pass
-    passed = {'service': ','.join(state.get('passed', [])) or 'none',
-              'worker': 'its own ends of the worker pipes'}
-    processes_confirmed = True
-    for label, process in processes:
-        try:
-            process.wait(timeout=max(0.0, deadline - time.monotonic()))
-            if time.monotonic() <= deadline:
-                report.append(f'{label} pid={process.pid} reaped; descriptors passed to it released by exit')
-            else:  # 期限後才觀察到結束：不算期限內確認
-                processes_confirmed = False
-                report.append(f'{label} pid={process.pid} exit not confirmed before cleanup deadline; descriptors '
+            pid = getattr(process, 'pid', '?')
+            if confirmed:
+                report.append(f'{label} pid={pid} reaped; descriptors passed to it released by exit')
+                continue
+            processes_confirmed = False
+            if text.startswith('exit observed after'):  # 期限後才觀察到結束：不算期限內確認
+                report.append(f'{label} pid={pid} exit not confirmed before cleanup deadline; descriptors '
                               f'passed at spawn (holding at deadline unknown): {passed[label]}')
-        except subprocess.TimeoutExpired:
-            processes_confirmed = False
-            report.append(f'{label} pid={process.pid} not reaped by deadline; descriptors passed at spawn '
-                          f'(current holding unknown): {passed[label]}')
-        except OSError as error:
-            processes_confirmed = False
-            report.append(f'{label} pid={process.pid} state unknown ({type(error).__name__}); '
-                          f'descriptors passed at spawn: {passed[label]}')
-    released = close_registered(state, 'all')
-    if released:
-        report.append('supervisor descriptors: ' + ','.join(f'{name}={status}' for name, status in released.items()))
-    if state.get('retained'):
-        report.append('descriptors not closed by this program (state unknown): ' + ','.join(sorted(state['retained'])))
-    endpoint = state.get('endpoint')
-    if endpoint is not None and (getattr(endpoint, '_bound', None) is not None or getattr(endpoint, 'unregistered', False)):
-        confirmed = state.get('endpointConfirmed')
-        identity = f'identity confirmed at {confirmed}' if confirmed else 'identity never confirmed'
-        report.append(f'endpoint at {endpoint.path} not removed by this program ({identity}); '
-                      'reclaim manually per install card')
-    if stop_code:
-        report.insert(0, f'stop={stop_code}')
-    state['report'] = report
-    if state.get('ready') == 'published-then-stopped':
-        report.append('ready published, then the service stopped during publication')
-    # 依結構化結果判定（不從已格式化的文字搜尋）：行程都在期限內確認回收、描述符都 released
-    descriptors_confirmed = all(status == 'released' for status in released.values())
-    incomplete = not (processes_confirmed and descriptors_confirmed)
-    logged = log(('MONITOR_READER_CLEANUP_INCOMPLETE ' if incomplete else 'MONITOR_READER_CLEANUP ') + '; '.join(report),
-                 deadline)
-    # 資源收尾與紀錄送達都確認，才算收尾成功；否則呼叫端以非成功結束（期限耗盡、紀錄沒送出時這是唯一的訊號）
-    state['cleanupConfirmed'] = logged and not incomplete
+            elif text.startswith('not reaped'):
+                report.append(f'{label} pid={pid} not reaped by deadline; descriptors passed at spawn '
+                              f'(current holding unknown): {passed[label]}')
+            else:
+                report.append(f'{label} pid={pid} state unknown ({text}); descriptors passed at spawn: {passed[label]}')
+        if released:
+            report.append('supervisor descriptors: ' + ','.join(f'{name}={status}' for name, status in released.items()))
+        if state.get('retained'):
+            report.append('descriptors not closed by this program (state unknown): ' + ','.join(sorted(state['retained'])))
+        endpoint = state.get('endpoint')
+        if endpoint is not None and (getattr(endpoint, '_bound', None) is not None
+                                     or getattr(endpoint, 'unregistered', False)):
+            confirmed_at = state.get('endpointConfirmed')
+            identity = f'identity confirmed at {confirmed_at}' if confirmed_at else 'identity never confirmed'
+            report.append(f'endpoint at {endpoint.path} not removed by this program ({identity}); '
+                          'reclaim manually per install card')
+        if failures:
+            report.append('cleanup steps failed (state unknown): ' + ','.join(failures))
+        if stop_code:
+            report.insert(0, f'stop={stop_code}')
+        if state.get('ready') == 'published-then-stopped':
+            report.append('ready published, then the service stopped during publication')
+        # 依結構化結果判定（不從已格式化的文字搜尋）：行程都在期限內確認回收、描述符都 released、沒有失敗的步驟
+        descriptors_confirmed = all(status == 'released' for status in released.values())
+        incomplete = not (processes_confirmed and descriptors_confirmed) or bool(failures)
+        state['report'] = report
+        try:
+            logged = log(('MONITOR_READER_CLEANUP_INCOMPLETE ' if incomplete else 'MONITOR_READER_CLEANUP ')
+                         + '; '.join(report), deadline - reserve / 2)  # 尾段的前半；後半留給中繼收尾
+        except BaseException:  # noqa: BLE001
+            logged = False
+        # 資源收尾與紀錄送達都確認，才算收尾成功；否則呼叫端以非成功結束
+        state['cleanupConfirmed'] = logged and not incomplete
+        state['finished'] = True
+    finally:
+        state.setdefault('cleanupConfirmed', False)
     return report
 
 
@@ -1458,45 +1565,47 @@ def disarm_stop_wakeup(previous):
         signal.set_wakeup_fd(-1)
 
 
-ACCEPTED_PATTERN = re.compile(r'^ACCEPTED ([0-9]{1,12}\.[0-9]{6})$')
+ACCEPTED_PATTERN = re.compile(r'^ACCEPTED ([0-9]{1,20})$')
 
 
-def accepted_fact(lines, deadline):
-    """讀到的狀態行裡，決定就緒的唯一事實（服務的 `ACCEPTED <接受點時鐘>`）：
-    - 'accepted'：有 ACCEPTED、它之前沒有 STOP、格式正確、接受點時鐘早於共同期限；
-    - 'invalid'：有 ACCEPTED 但前面有 STOP、格式不符或接受點不在期限內（不算就緒）；
-    - None：還沒有 ACCEPTED。"""
-    for index, line in enumerate(lines):
-        if not line.startswith('ACCEPTED'):
-            continue
-        if any(earlier.startswith('STOP ') for earlier in lines[:index]):
-            return 'invalid'
-        match = ACCEPTED_PATTERN.match(line)
-        return 'accepted' if match and float(match.group(1)) < deadline else 'invalid'
-    return None
+def accepted_fact(lines, deadline_ns):
+    """依讀到的狀態行判斷服務是否**有效接受**（見 reader_service.accept_commit）：
+    - 'accepted'：`ACK` 之後有 `ACCEPTED <t2>`，t2 是整數奈秒且 t2 < deadline_ns（同一整數時基）；`ACK` 之前沒有 STOP。
+      t2 是服務在 `ACK` 寫完之後讀的時鐘，所以 `ACK` 必在期限前入列：接受在期限內成立；
+    - 'invalid'：`ACCEPTED` 前沒有 `ACK`、`ACK` 前有 STOP、格式不符，或 t2 不早於期限（不算就緒）；
+    - 'pending'：只有 `ACK`，還沒有證據（服務可能正要寫，或已判定無法證明而停止）；
+    - None：還沒有 `ACK`。
+    監督程序的讀取時間不當證據：只認服務的 t2，兩端才不會不同判。"""
+    try:
+        ack = lines.index('ACK')
+    except ValueError:
+        return 'invalid' if any(line.startswith('ACCEPTED') for line in lines) else None
+    if any(line.startswith('STOP ') or line.startswith('ACCEPTED') for line in lines[:ack]):
+        return 'invalid'
+    for line in lines[ack + 1:]:
+        if line.startswith('ACCEPTED'):
+            match = ACCEPTED_PATTERN.match(line)
+            return 'accepted' if match and int(match.group(1)) < deadline_ns else 'invalid'
+        if line.startswith('STOP '):
+            return 'pending'  # ACK 之後先 STOP：服務沒有接受（無法證明或其他停止）
+    return 'pending'
 
 
-def await_armed_and_commit(status, child, control_fd, deadline, settle_deadline):
-    """GO 之後的就緒提交。決定就緒的**唯一事實**是服務寫進狀態 pipe 的 `ACCEPTED <接受點時鐘>`
-    （reader_service.accept_commit）：服務只在接受點（控制 pipe 上恰好一行 `COMMIT`、之後沒有資料或 EOF；監督程序的
-    停止在送達當下經 wakeup fd 寫進同一條控制 pipe）通過、本身沒有待處理的停止、接受點時鐘早於共同期限之後才寫；
-    寫入後服務**不再改判**、直接派發；沒寫就不派發。所以：pipe 裡有它 ⇔ 有效接受（期限內、接受前沒有可觀測的停止）。
-    監督程序只憑這個事實宣告 READY，讀到的時間早晚不影響事實本身：
-    1. 狀態已有 STOP、EOF 或退出（先記退出、再讀 pipe：退出的服務寫過的都已在 pipe 裡）而沒有事實 → 'stopped'；
-       未提交前有停止請求 → 'stop-requested'；ARMED → 寫 `COMMIT`（非阻塞，不遮罩訊號：檢查與寫入之間到達的停止，
-       位元組排在 `COMMIT` 前面，服務因此拒絕）。
-    2. 讀到事實 → 'published'（之後的 STOP 是接受後的停止）。
-    3. 讀取開始時已過期限仍沒有事實：服務還可能正要寫（接受點在期限內、寫入被延後）。先 SIGKILL 服務，在
-       settle_deadline 前回收；回收後把狀態 pipe 讀完（服務已不在，它寫過的都在 pipe 裡）再裁決：有事實 →
-       'published-killed'（有效接受，之後被監督程序結束；派發只可能發生在寫入之後、被結束之前）；沒有 →
-       service_not_serving（服務從未接受，也從未派發）。回收不到 → service_acceptance_unknown（不宣告 READY）。
-    事實格式不符、在 STOP 之後或接受點不在期限內 → service_acceptance_invalid（不宣告 READY）。"""
+def await_armed_and_commit(status, child, control_fd, deadline_ns, settle_deadline_ns):
+    """GO 之後的就緒裁決（時間都是 monotonic 整數奈秒）。只有服務能接受；監督程序只讀證據：
+    1. 狀態已有 STOP、EOF 或退出（先記退出、再讀 pipe）而沒有有效接受 → 'stopped'；未提交前有停止請求 →
+       'stop-requested'；ARMED → 寫 `COMMIT`（非阻塞、不遮罩訊號：檢查與寫入之間到達的停止，位元組排在 `COMMIT` 前面）。
+    2. 讀到有效接受（accepted_fact == 'accepted'）→ 'published'：接受在期限內成立，讀到得晚只是晚看到證據。
+    3. 讀取開始時已過期限仍沒有：SIGKILL 服務，只在 settle_deadline_ns 前回收（這段只觀察與回收，不是接受時段：
+       能被採信的證據都帶期限前的 t2），回收後把狀態 pipe 讀完再裁決：有效接受 → 'published-killed'；只有 `ACK`
+       → service_acceptance_unproven；什麼都沒有 → service_not_serving；回收不明 → service_acceptance_unknown。
+    證據無效 → service_acceptance_invalid。除 'published*' 外都不宣告 READY。"""
     committed = False
     while True:
         exited = child.poll() is not None  # 先記退出再讀：已退出的服務寫過的資料都已在 pipe 裡
-        started = time.monotonic()           # 本輪判讀的起點：之後才讀狀態 pipe
+        started = time.monotonic_ns()      # 本輪判讀的起點：之後才讀狀態 pipe
         eof = status.drain()
-        fact = accepted_fact(status.lines(), deadline) if committed else None
+        fact = accepted_fact(status.lines(), deadline_ns) if committed else None
         if fact == 'accepted':
             return 'published'
         if fact == 'invalid':
@@ -1505,10 +1614,10 @@ def await_armed_and_commit(status, child, control_fd, deadline, settle_deadline)
             return 'stopped'
         if not committed and CONTROL['requested'] is not None:
             return 'stop-requested'
-        if started >= deadline:
+        if started >= deadline_ns:
             if not committed:
                 raise rb.BoundaryError('service_not_serving')  # 沒寫 COMMIT：服務不可能接受
-            return _settle_after_deadline(status, child, deadline, settle_deadline)
+            return _settle_after_deadline(status, child, deadline_ns, settle_deadline_ns)
         if not committed and 'ARMED' in status.lines():
             try:
                 written = os.write(control_fd, b'COMMIT\n')
@@ -1518,27 +1627,42 @@ def await_armed_and_commit(status, child, control_fd, deadline, settle_deadline)
                 raise rb.BoundaryError('service_not_serving')
             committed = True
             continue
-        select.select([status.fd], [], [], max(0.0, min(0.2, deadline - time.monotonic())))
+        select.select([status.fd], [], [], max(0.0, min(0.2, (deadline_ns - time.monotonic_ns()) / 1e9)))
 
 
-def _settle_after_deadline(status, child, deadline, settle_deadline):
+SETTLE = {}  # 最近一次期限後收束的觀察結果（診斷用）
+
+
+def _settle_after_deadline(status, child, deadline_ns, settle_deadline_ns):
+    SETTLE.clear()
     try:
         child.kill()
-    except OSError:
-        pass
+        SETTLE['kill'] = 'sent'
+    except ProcessLookupError:
+        SETTLE['kill'] = 'already exited'
+    except BaseException as error:  # noqa: BLE001
+        SETTLE['kill'] = f'failed:{type(error).__name__}'
     try:
-        child.wait(timeout=max(0.0, settle_deadline - time.monotonic()))
-        reaped = time.monotonic() <= settle_deadline
+        child.wait(timeout=max(0.0, (settle_deadline_ns - time.monotonic_ns()) / 1e9))
+        reaped = time.monotonic_ns() <= settle_deadline_ns
+        SETTLE['reap'] = 'reaped' if reaped else 'reaped after settle deadline'
     except subprocess.TimeoutExpired:
         reaped = False
-    if not reaped:  # 服務可能仍會寫入：事實無法裁決，不宣告 READY
+        SETTLE['reap'] = 'not reaped'
+    except BaseException as error:  # noqa: BLE001
+        reaped = False
+        SETTLE['reap'] = f'failed:{type(error).__name__}'
+    if not reaped:  # 服務可能仍會寫入：無法裁決，不宣告 READY
         raise rb.BoundaryError('service_acceptance_unknown')
     status.drain()
-    fact = accepted_fact(status.lines(), deadline)
+    fact = accepted_fact(status.lines(), deadline_ns)
+    SETTLE['fact'] = fact
     if fact == 'accepted':
         return 'published-killed'
     if fact == 'invalid':
         raise rb.BoundaryError('service_acceptance_invalid')
+    if fact == 'pending':
+        raise rb.BoundaryError('service_acceptance_unproven')
     raise rb.BoundaryError('service_not_serving')
 
 
@@ -1594,15 +1718,16 @@ def supervise(state, spawn=subprocess.Popen, ready_timeout=30.0, stop_grace=STOP
             raise rb.BoundaryError('endpoint_identity_unconfirmed')
         verify_endpoint_premise(state, endpoint_expected=True)  # 送 GO 前再核：仍持鎖、目錄與端點 owner／mode 相符
         state['endpointConfirmed'] = time.strftime('%Y-%m-%dT%H:%M:%S%z')
-        serving_deadline = time.monotonic() + SERVING_TIMEOUT
+        serving_deadline_ns = time.monotonic_ns() + int(SERVING_TIMEOUT * 1e9)
+        serving_deadline = serving_deadline_ns / 1e9
         control_write = state['extraFds']['control-write']
         wakeup = arm_stop_wakeup(control_write)  # 從 GO 之前到裁決完成：停止一送達就進控制 pipe
         try:
-            commit_go(control_write, serving_deadline)
+            commit_go(control_write, serving_deadline_ns)
             state['committed'] = time.strftime('%Y-%m-%dT%H:%M:%S%z')
             CONTROL['ready'] = True  # 已提交：之後的停止請求不再中斷啟動，而是轉送給服務
-            verdict = await_armed_and_commit(status, child, control_write, serving_deadline,
-                                             serving_deadline + SERVING_TIMEOUT)
+            verdict = await_armed_and_commit(status, child, control_write, serving_deadline_ns,
+                                             serving_deadline_ns + int(SERVING_TIMEOUT * 1e9))
             state['ready'] = 'published' if verdict.startswith('published') else verdict
             if verdict == 'published-killed':  # 有效接受、事實在期限後才讀到；服務已被監督程序結束
                 state.setdefault('killed', set()).add('service')
@@ -1626,17 +1751,14 @@ def supervise(state, spawn=subprocess.Popen, ready_timeout=30.0, stop_grace=STOP
                 break  # 狀態 pipe EOF：服務行程已結束或正在結束；收尾從這裡開始計單一期限
         status.poll(0)
         cleanup_deadline = time.monotonic() + CLEANUP_TIMEOUT
-        if stop_deadline is None or time.monotonic() < stop_deadline:
-            # EOF 代表服務正在結束：在同一期限內最多給它 0.5 秒自行結束（保留它的結束碼），之後收尾送 SIGKILL。
-            try:
-                child.wait(timeout=min(0.5, max(0.0, cleanup_deadline - time.monotonic())))
-            except subprocess.TimeoutExpired:
-                pass
+        # EOF 代表服務正在結束：在同一期限內最多給它 0.5 秒自行結束（保留它的結束碼），之後 SIGKILL。這段等待在
+        # finish 的回收執行緒裡，與描述符的關閉同時進行，不先佔用收尾期限。寬限已到期的停止則直接 SIGKILL。
+        grace = 0.5 if stop_deadline is None or time.monotonic() < stop_deadline else 0.0
         code = status.stop_code()
         stopped = [f'MONITOR_READER_STOPPED {code}'] if code and code != 'terminated' else []
         if state.get('acceptedThenKilled'):
             stopped.append('MONITOR_READER_STOPPED accepted_report_read_after_deadline_service_killed')
-        finish(state, child, cleanup_deadline, code, stopped)  # 先終止與釋放，最後才在同一期限內寫紀錄
+        finish(state, child, cleanup_deadline, code, stopped, grace=grace)  # 先終止與釋放，最後才寫紀錄
         if 'service' in state.get('killed', set()) or child.poll() is None or not state.get('cleanupConfirmed'):
             return 1
         return child.returncode
@@ -1672,15 +1794,29 @@ def reclaim(args, program_root=HERE, cleanup=None):
     finally:
         # 收尾期限在這裡定一次，記在 cleanup 裡，呼叫端的中繼收尾沿用同一個期限（不延長、不另開）
         cleanup = {} if cleanup is None else cleanup
-        deadline = cleanup.setdefault('deadline', time.monotonic() + CLEANUP_TIMEOUT)
-        released = close_registered({'endpoint': endpoint, 'deadline': deadline}) if endpoint is not None else {}
+        now = time.monotonic()
+        deadline = cleanup.setdefault('deadline', now + CLEANUP_TIMEOUT)
+        reserve = tail_reserve(now, deadline)
+        cleanup['settleBy'] = deadline - reserve  # 關閉只等到這裡；尾段留給紀錄與中繼
+        # 依賴：端點只在持鎖狀態下移除（上面已完成），之後 lock 與 socket 目錄的關閉互不依賴，交給各自的關閉執行緒。
+        # 用呼叫端的 cleanup 當 state：沒處置的描述符責任（retained）留在呼叫端手上，不隨區域變數丟失。
+        released = {}
+        if endpoint is not None:
+            cleanup['endpoint'] = endpoint
+            try:
+                released = close_registered(cleanup, 'all')
+            except BaseException as error:  # noqa: BLE001
+                released = dict(cleanup.get('released', {}), descriptors=f'cleanup-failed:{type(error).__name__}')
         if message is None:  # 非預期的例外仍在傳遞：至少把描述符的釋放結果有期限地記下
             message = 'READER_RECLAIM_REFUSED reclaim_failed'
             code = 2
         if any(status != 'released' for status in released.values()):
             message += '; descriptors: ' + ','.join(f'{name}={status}' for name, status in released.items())
             code = code or 1
-        if not log(message, deadline):
+        try:
+            if not log(message, deadline - reserve / 2):
+                code = code or 1
+        except BaseException:  # noqa: BLE001
             code = code or 1
     return code
 
@@ -1753,7 +1889,8 @@ def main(argv=None, spawn=subprocess.Popen):
         deadline = state.setdefault('deadline', time.monotonic() + CLEANUP_TIMEOUT)
         if outcome:
             try:
-                recorded = log(outcome, deadline)
+                # 拒絕／中斷紀錄也在同一期限內，但留最後一小段（≤0.1 秒）給中繼收尾：中繼要在紀錄之後才關
+                recorded = log(outcome, deadline - min(0.1, max(0.0, deadline - time.monotonic()) / 2))
             except BaseException:  # noqa: BLE001
                 recorded = False
         else:
