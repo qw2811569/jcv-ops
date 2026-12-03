@@ -1038,7 +1038,7 @@ def verify_endpoint_premise(state, endpoint_expected):
 RECORD_FD = None   # 紀錄通道的寫入端（非阻塞 pipe）；由 start_record_relay() 建立
 RECORD_ACK = None  # 中繼回報送達的讀取端（非阻塞 pipe）：每寫完一行回一個 '.'，寫入失敗回 'E' 後結束
 RELAY = None
-RECORD_COUNTERS = {'sent': 0, 'acked': 0, 'failed': False, 'unconfirmed': 0}
+RECORD_COUNTERS = {'sent': 0, 'acked': 0, 'failed': False, 'unconfirmed': 0, 'late': 0}
 RELAY_PROGRAM = """
 import os, sys
 ack = int(sys.argv[1])
@@ -1085,8 +1085,9 @@ def start_record_relay(python=None, deadline=None):
         opened = [write_end, ack_read]
         os.set_blocking(write_end, False)
         os.set_blocking(ack_read, False)
-    except OSError:
-        # 中繼已啟動後才失敗：同樣在期限內收掉（SIGKILL＋有界回收），不做無期限的 wait
+    except BaseException as error:
+        # 任何一步失敗（含非 OSError）：描述符一律關閉；中繼已啟動就 SIGKILL，只以期限的剩餘時間回收（期限已用完
+        # 只做一次不等待的回收），不做無期限的 wait。非 OSError 收完後照常往外拋。
         deadline = time.monotonic() + CLEANUP_TIMEOUT if deadline is None else deadline
         for fd in opened:
             try:
@@ -1094,19 +1095,25 @@ def start_record_relay(python=None, deadline=None):
             except OSError:
                 pass
         if relay is not None:
-            relay.kill()
             try:
-                relay.wait(timeout=max(0.001, deadline - time.monotonic()))
+                relay.kill()
+            except OSError:
+                pass
+            try:
+                relay.wait(timeout=max(0.0, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
                 pass
+        if not isinstance(error, OSError):
+            raise
         return None
     RECORD_FD, RECORD_ACK, RELAY = write_end, ack_read, relay
-    RECORD_COUNTERS.update(sent=0, acked=0, failed=False, unconfirmed=0)
+    RECORD_COUNTERS.update(sent=0, acked=0, failed=False, unconfirmed=0, late=0)
     return relay
 
 
-def _collect_acks(timeout):
-    """讀取中繼的送達回報（最多等 timeout）。"""
+def _collect_acks(timeout, deadline=None):
+    """讀取中繼的送達回報（最多等 timeout）。給了 deadline 時，讀取在期限之後才完成的回報不算送達確認
+    （回報本身可能早已寫出，但期限內無法確認）。"""
     if RECORD_ACK is None:
         return
     try:
@@ -1120,43 +1127,70 @@ def _collect_acks(timeout):
         return
     if b'E' in data:  # 中繼回報寫入失敗（EOF 本身不是失敗：未回報的紀錄仍算未送達）
         RECORD_COUNTERS['failed'] = True
+    if deadline is not None and time.monotonic() > deadline:
+        RECORD_COUNTERS['late'] = RECORD_COUNTERS.get('late', 0) + data.count(b'.')
+        return
     RECORD_COUNTERS['acked'] += data.count(b'.')
 
 
 def shutdown_record_relay(deadline):
     """把中繼與它的描述符納入共同期限的收尾：關閉寫入端（中繼讀到 EOF 後結束），在期限內等它結束並收完送達
-    回報；期限到仍未結束就 SIGKILL。回傳是否「所有入列的紀錄都在期限內確認送達、中繼正常結束、描述符都關閉」。"""
+    回報；快到期限仍未結束就 SIGKILL，只以剩餘時間回收（期限已用完只做一次不等待的回收）。
+    每一步都有完成時間：描述符關閉、觀察到中繼結束、讀到送達回報，任何一項在期限之後才完成都算「期限內無法確認」。
+    不論前面哪一步失敗或拋例外，後面的資源（另一個描述符、中繼行程）照樣處理（try/finally）。
+    回傳是否「所有入列的紀錄都在期限內確認送達、中繼在期限內正常結束、兩個描述符都在期限內關閉」。"""
     global RECORD_FD, RECORD_ACK, RELAY
-    confirmed = True
-    if RECORD_FD is not None:
+    outcome = {'confirmed': True}
+
+    def close_by(fd):
         try:
-            os.close(RECORD_FD)
+            os.close(fd)
         except OSError:
-            confirmed = False
-        RECORD_FD = None
-    relay = RELAY
-    if relay is not None:
-        kill_at = deadline - 0.05  # 留一點時間在期限內回收被結束的中繼
-        while relay.poll() is None and time.monotonic() < kill_at:
-            _collect_acks(min(0.05, max(0.0, kill_at - time.monotonic())))
-        if relay.poll() is None:
+            outcome['confirmed'] = False
+        if time.monotonic() > deadline:  # 關閉在期限後才完成：資源已釋放，但不算期限內確認
+            outcome['confirmed'] = False
+
+    try:
+        if RECORD_FD is not None:
+            fd, RECORD_FD = RECORD_FD, None
+            close_by(fd)
+    finally:
+        relay, RELAY = RELAY, None
+        try:
+            if relay is not None:
+                _stop_relay(relay, deadline, outcome)
+        finally:
+            if RECORD_ACK is not None:
+                fd, RECORD_ACK = RECORD_ACK, None
+                close_by(fd)
+    return outcome['confirmed'] and records_confirmed()
+
+
+def _stop_relay(relay, deadline, outcome):
+    exited_in_time = False
+    kill_at = deadline - 0.05  # 留一點時間在期限內回收被結束的中繼
+    while True:
+        code = relay.poll()
+        observed = time.monotonic()  # 結束是在這之前觀察到的
+        if code is not None:
+            exited_in_time = observed <= deadline
+            break
+        if observed >= kill_at:
+            break
+        _collect_acks(min(0.05, kill_at - observed), deadline)
+    if relay.returncode is None:
+        outcome['confirmed'] = False
+        try:
             relay.kill()
-            confirmed = False
-            try:
-                relay.wait(timeout=max(0.001, deadline - time.monotonic()))
-            except subprocess.TimeoutExpired:
-                pass
-        elif relay.returncode != 0:
-            confirmed = False
-        _collect_acks(0)
-        RELAY = None
-    if RECORD_ACK is not None:
-        try:
-            os.close(RECORD_ACK)
         except OSError:
-            confirmed = False
-        RECORD_ACK = None
-    return confirmed and records_confirmed()
+            pass
+        try:
+            relay.wait(timeout=max(0.0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            pass
+    elif not exited_in_time or relay.returncode != 0:
+        outcome['confirmed'] = False
+    _collect_acks(0, deadline)  # 期限後才讀到的回報不算送達
 
 
 def records_confirmed():
@@ -1367,40 +1401,60 @@ def _service_stopped(status, child):
     return None
 
 
+def arm_stop_wakeup(control_fd):
+    """把監督程序的停止接到控制 pipe：停止訊號一送達，CPython 的 C 層訊號處理就把一個位元組寫進控制 pipe
+    （wakeup fd；不等 Python 層的 handler，也不經遮罩）。控制 pipe 因此是監督程序與服務共用的唯一排序點：
+    停止位元組排在 `COMMIT` 之前或在服務的接受點之前到達，服務就不接受、不派發。回傳先前的 wakeup fd。
+    裝不上（例如不在主執行緒）就無法保證接受前的停止會被看到：拒絕、不送 GO。"""
+    try:
+        return signal.set_wakeup_fd(control_fd, warn_on_full_buffer=False)
+    except (ValueError, OSError):
+        raise rb.BoundaryError('stop_channel_unavailable')
+
+
+def disarm_stop_wakeup(previous):
+    try:
+        signal.set_wakeup_fd(previous)
+    except (ValueError, OSError):
+        signal.set_wakeup_fd(-1)
+
+
 def await_armed_and_commit(status, child, control_fd, deadline):
-    """GO 之後的就緒提交，三方都用同一個絕對期限 deadline（沒有寬限、沒有另開的時鐘）：
-    1. 服務只經狀態 pipe 回報 `ARMED`；監督程序在遮罩下讀完狀態：已有 STOP、EOF 或退出 → 'stopped'；有停止請求
-       → 'stop-requested'；逾期 → service_not_serving；ARMED → 在同一段遮罩內寫 `COMMIT`（非阻塞控制通道）。
-    2. 服務在接受提交的那一刻（同一個期限、沒有待處理的停止）才回報 `ACCEPTED` 並開始派發；否則不派發、停止。
-    3. 監督程序收到 `ACCEPTED`（而且在它之前沒有 STOP）才判定 'published'，之後才寫 READY 稽核紀錄。期限到時再
-       讀一次；仍沒有 ACCEPTED 就 service_not_serving（服務在期限後也不會接受）。"""
+    """GO 之後的就緒提交，三方都用同一個絕對期限 deadline（沒有寬限、沒有另開的時鐘）。
+
+    接受點在服務端（reader_service.accept_commit）：服務讀到恰好一行 `COMMIT`、而且控制 pipe 上沒有後續資料或 EOF
+    的那一刻；監督程序的停止在送達當下經 wakeup fd 寫進同一條控制 pipe（arm_stop_wakeup），所以接受點之前的停止
+    一定被服務看到。服務只在接受點之後讀的時鐘早於期限時才回報 `ACCEPTED`，回報寫完之後的時鐘也早於期限才派發。
+    監督程序這裡不遮罩訊號（遮罩會延後 wakeup 位元組）：
+    1. 狀態已有 STOP、EOF 或退出 → 'stopped'；未提交前有停止請求 → 'stop-requested'；ARMED → 寫 `COMMIT`
+       （非阻塞）。檢查與寫入之間到達的停止會排在 `COMMIT` 前面，服務因此拒絕。
+    2. 收到 `ACCEPTED`（而且在它之前沒有 STOP）才判定 'published'。
+    3. 每輪先記下時間再讀狀態 pipe；只有在「讀取開始時已過期限」的那一輪仍沒有 ACCEPTED，才判 service_not_serving。
+       服務派發 ⇒ ACCEPTED 在期限前寫入 ⇒ 這一輪必定讀到；所以判逾期時服務不會派發（收尾隨後結束它）。"""
     committed = False
     while True:
-        previous = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
-        try:
-            eof = status.drain()
-            lines = status.lines()
-            if committed and 'ACCEPTED' in lines:
-                accepted_at = lines.index('ACCEPTED')
-                if not any(line.startswith('STOP ') for line in lines[:accepted_at]):
-                    return 'published'
-            if status.stop_code() is not None or eof or child.poll() is not None:
-                return 'stopped'
-            if not committed and CONTROL['requested'] is not None:
-                return 'stop-requested'
-            if time.monotonic() >= deadline:
+        started = time.monotonic()  # 本輪判讀的起點：之後才讀狀態 pipe
+        eof = status.drain()
+        lines = status.lines()
+        if committed and 'ACCEPTED' in lines:
+            accepted_at = lines.index('ACCEPTED')
+            if not any(line.startswith('STOP ') for line in lines[:accepted_at]):
+                return 'published'
+        if status.stop_code() is not None or eof or child.poll() is not None:
+            return 'stopped'
+        if not committed and CONTROL['requested'] is not None:
+            return 'stop-requested'
+        if started >= deadline:
+            raise rb.BoundaryError('service_not_serving')
+        if not committed and 'ARMED' in lines:
+            try:
+                written = os.write(control_fd, b'COMMIT\n')
+            except OSError:
                 raise rb.BoundaryError('service_not_serving')
-            if not committed and 'ARMED' in lines:
-                try:
-                    written = os.write(control_fd, b'COMMIT\n')
-                except OSError:
-                    raise rb.BoundaryError('service_not_serving')
-                if written != len(b'COMMIT\n'):
-                    raise rb.BoundaryError('service_not_serving')
-                committed = True
-                continue
-        finally:
-            signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+            if written != len(b'COMMIT\n'):
+                raise rb.BoundaryError('service_not_serving')
+            committed = True
+            continue
         select.select([status.fd], [], [], max(0.0, min(0.2, deadline - time.monotonic())))
 
 
@@ -1457,13 +1511,22 @@ def supervise(state, spawn=subprocess.Popen, ready_timeout=30.0, stop_grace=STOP
         verify_endpoint_premise(state, endpoint_expected=True)  # 送 GO 前再核：仍持鎖、目錄與端點 owner／mode 相符
         state['endpointConfirmed'] = time.strftime('%Y-%m-%dT%H:%M:%S%z')
         serving_deadline = time.monotonic() + SERVING_TIMEOUT
-        commit_go(state['extraFds']['control-write'], serving_deadline)
-        state['committed'] = time.strftime('%Y-%m-%dT%H:%M:%S%z')
-        CONTROL['ready'] = True  # 已提交：之後的停止請求不再中斷啟動，而是轉送給服務
-        state['ready'] = await_armed_and_commit(status, child, state['extraFds']['control-write'], serving_deadline)
+        control_write = state['extraFds']['control-write']
+        wakeup = arm_stop_wakeup(control_write)  # 從 GO 之前到裁決完成：停止一送達就進控制 pipe
+        try:
+            commit_go(control_write, serving_deadline)
+            state['committed'] = time.strftime('%Y-%m-%dT%H:%M:%S%z')
+            CONTROL['ready'] = True  # 已提交：之後的停止請求不再中斷啟動，而是轉送給服務
+            state['ready'] = await_armed_and_commit(status, child, control_write, serving_deadline)
+        finally:
+            disarm_stop_wakeup(wakeup)  # 控制 pipe 由收尾關閉之前先解除，不讓訊號寫到已關閉或重用的描述符
+        stop_deadline = None
+        if state['ready'] == 'published' and CONTROL['requested'] is not None:
+            # 停止在接受點之後才到（之前到的會讓服務拒絕）：立即轉送，不等 READY 紀錄
+            child.send_signal(signal.SIGTERM)
+            stop_deadline = time.monotonic() + stop_grace
         if state['ready'] == 'published':  # 收到服務的有效接受確認之後才記（稽核紀錄，不是就緒訊號）
             log('MONITOR_READER_READY', serving_deadline + SERVING_TIMEOUT)
-        stop_deadline = None
         while child.poll() is None:
             if CONTROL['requested'] is not None and stop_deadline is None:
                 child.send_signal(signal.SIGTERM)
@@ -1531,49 +1594,87 @@ def reclaim(args, program_root=HERE, cleanup=None):
     return code
 
 
+def emit_by(text, deadline, fd=1):
+    """--check-only 的輸出：在收尾全部完成之後才寫，而且只在共同期限內等它寫完。寫入由背景執行緒做（stdout 可能是
+    滿的 pipe、tty 或一般檔案，無法用非阻塞旗標約束而不影響共用它的其他程序）；期限內寫完才回傳 True。
+    期限已過就不寫。"""
+    if time.monotonic() >= deadline:
+        return False
+    box = {}
+
+    def write():
+        try:
+            view = memoryview(text.encode())
+            while view:
+                view = view[os.write(fd, view):]
+            box['finished'] = time.monotonic()
+        except OSError:
+            box['failed'] = True
+    worker = threading.Thread(target=write, daemon=True)
+    worker.start()
+    worker.join(max(0.0, deadline - time.monotonic()))
+    snapshot = dict(box)
+    return 'finished' in snapshot and snapshot['finished'] <= deadline
+
+
 def main(argv=None, spawn=subprocess.Popen):
     install_signal_handlers()  # 在建立 worker、bind 之前就接管停止訊號（只記錄請求）
     args = parse(sys.argv[1:] if argv is None else argv)
     if sys.platform != 'darwin':
         print('READER_LAUNCH_REFUSED platform_unsupported', file=sys.stderr)
         return 2
-    if start_record_relay() is None:  # 沒有有界的紀錄通道：不能提交、也不能收尾紀錄，直接拒絕
+    if start_record_relay() is None:  # 沒有有界的紀錄通道：不能提交、也不能收尾紀錄，直接拒絕（已自行收乾淨）
         return 2
     state = {}
-    outcome = None
+    outcome = receipt = None
     code = 1
-    recorded = True
+    recorded = relayed = False
+    cleanup_failed = False
     try:
-        if args.reclaim:
-            code = reclaim(args, cleanup=state)
-        else:
-            prepare(args, state=state)
-            checkpoint()
-            if args.check_only:
-                finish(state, None, extra=[])
-                print(json.dumps(state['receipt'], ensure_ascii=False, sort_keys=True), flush=True)
-                code = 0
+        try:
+            if args.reclaim:
+                code = reclaim(args, cleanup=state)
             else:
-                log(json.dumps(state['receipt'], ensure_ascii=False, sort_keys=True), time.monotonic() + 0.5)
-                code = supervise(state, spawn)
-    except rb.BoundaryError as error:
-        outcome = f'READER_LAUNCH_REFUSED {error.code}'
-        code = 2
-    except Interrupted:
-        outcome = 'READER_LAUNCH_INTERRUPTED'
-        code = 0
+                prepare(args, state=state)
+                checkpoint()
+                if args.check_only:
+                    finish(state, None, extra=[])
+                    receipt = json.dumps(state['receipt'], ensure_ascii=False, sort_keys=True) + '\n'  # 收尾後才輸出
+                    code = 0
+                else:
+                    log(json.dumps(state['receipt'], ensure_ascii=False, sort_keys=True), time.monotonic() + 0.5)
+                    code = supervise(state, spawn)
+        except rb.BoundaryError as error:
+            outcome = f'READER_LAUNCH_REFUSED {error.code}'
+            code = 2
+        except Interrupted:
+            outcome = 'READER_LAUNCH_INTERRUPTED'
+            code = 0
     finally:
         # 共同收尾期限：收尾開始時定一次（finish 或 reclaim 已定的就沿用），之後的拒絕訊息、紀錄送達確認、
-        # 中繼與它的描述符收尾全部用這同一個期限，不延長、不另開時鐘；未預期的例外也走這裡
+        # 中繼與它的描述符收尾全部用這同一個期限，不延長、不另開時鐘。每一步各自隔離：前一步（含 finish、log）
+        # 拋出任何例外，後面的中繼收尾仍然執行；拋例外的步驟記為未確認。未預期的例外收完後照常往外拋。
         if not args.reclaim and 'worker' in state:
-            finish(state, None)  # 任何路徑都收尾（已收尾則不重做）
+            try:
+                finish(state, None)  # 任何路徑都收尾（已收尾則不重做）
+            except BaseException:  # noqa: BLE001
+                cleanup_failed = True
         deadline = state.setdefault('deadline', time.monotonic() + CLEANUP_TIMEOUT)
         if outcome:
-            recorded = log(outcome, deadline)
-        relayed = shutdown_record_relay(deadline)
-    # 收尾或紀錄任一未確認：不可回報成功
+            try:
+                recorded = log(outcome, deadline)
+            except BaseException:  # noqa: BLE001
+                recorded = False
+        else:
+            recorded = True
+        try:
+            relayed = shutdown_record_relay(deadline)
+        except BaseException:  # noqa: BLE001
+            relayed = False
+    printed = receipt is None or emit_by(receipt, deadline)
+    # 收尾、紀錄、中繼、輸出任一未在期限內確認：不可回報成功
     cleanup_ok = args.reclaim or 'worker' not in state or state.get('cleanupConfirmed')
-    if code == 0 and (not cleanup_ok or not recorded or not relayed):
+    if code == 0 and (not cleanup_ok or cleanup_failed or not recorded or not relayed or not printed):
         code = 1
     return code
 

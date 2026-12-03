@@ -322,10 +322,11 @@ STOP_SIGNALS = {signal.SIGTERM, signal.SIGINT}
 
 
 def wait_for_go(fd, timeout):
-    """等監督程序送來一行 `GO <共同期限>`；回傳期限（系統共用的 monotonic 時鐘），逾時、EOF、其他內容都回 None。"""
+    """等監督程序送來一行 `GO <共同期限>`；回傳期限（系統共用的 monotonic 時鐘），逾時、EOF、其他內容都回 None。
+    讀到第一個換行就判定：換行後還有資料（例如監督程序的停止位元組）也算內容不符，立即回 None。"""
     deadline = time.monotonic() + timeout
     data = b''
-    while not data.endswith(b'\n'):
+    while b'\n' not in data:
         left = deadline - time.monotonic()
         if left <= 0 or not select.select([fd], [], [], left)[0]:
             return None
@@ -339,30 +340,50 @@ def wait_for_go(fd, timeout):
     return float(match.group(1)) if match else None
 
 
+COMMIT = b'COMMIT\n'
+ACCEPTED = b'ACCEPTED\n'
+
+
 def accept_commit(fds, deadline):
-    """ARMED 之後的提交接受（服務端）：擋下停止訊號，在共同絕對期限內（沒有寬限）等監督程序的 `COMMIT`；讀到後
-    在同一段遮罩內再核一次：期限未過、沒有待處理的停止訊號，才回報 `ACCEPTED`（短於 PIPE_BUF，非阻塞、全有
-    或全無）並回傳 True，之後才派發。逾期、EOF、其他內容、停止訊號已到、回報寫不出去，都回傳 False（不派發）。
-    遮罩期間到達的停止訊號在解除遮罩後照常處理。"""
+    """ARMED 之後的提交接受（服務端），只用共同的絕對期限（沒有寬限）。
+
+    控制 pipe 是監督程序與服務共用的唯一排序點（核心依寫入先後排序）：監督程序只寫 `COMMIT`；它收到的停止訊號
+    在送達當下由 C 層的 wakeup fd 寫一個位元組進同一條 pipe（不經 Python 層、不受遮罩延後）；它結束或關閉時
+    pipe 會 EOF。所以「接受點」定義為：服務讀完恰好一行 `COMMIT` 之後，以不等待的 select 確認 pipe 上**沒有**
+    任何後續資料或 EOF 的那一刻。之前寫進 pipe 的停止都會被看到，之後的才是接受後的停止。
+
+    接受條件（全部在擋下本身停止訊號的區間內）：
+    1. 期限內讀到恰好 `COMMIT\\n`（前面或同一次讀到多的位元組＝停止已先到 → 拒絕）；
+    2. 接受點：控制 pipe 沒有後續資料、沒有 EOF；
+    3. 接受點之後才查：本身沒有待處理的停止訊號；接受點之後才讀的時鐘仍早於期限（接受點因此必定在期限內）；
+    4. 回報 `ACCEPTED`（短於 PIPE_BUF、非阻塞、全有或全無）；寫完之後才讀的時鐘仍早於期限才派發。監督程序最後
+       一次判讀在期限之後才讀狀態 pipe，所以服務派發 ⇒ 回報必在期限前寫入 ⇒ 監督程序必定讀到並宣告 READY。
+       回報寫入但時鐘已過期限：不派發、以停止結束（監督程序記為接受後停止；派發不會發生）。
+    任一條件不成立都回傳 False（不派發）。遮罩期間到達的停止訊號在解除遮罩後照常處理。"""
     previous = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
     try:
+        control = fds['control']
         data = b''
-        while not data.endswith(b'\n'):
+        while len(data) < len(COMMIT):
             left = deadline - time.monotonic()
-            if left <= 0 or not select.select([fds['control']], [], [], left)[0]:
+            if left <= 0 or not select.select([control], [], [], left)[0]:
                 return False
-            block = os.read(fds['control'], 16)
+            block = os.read(control, 64)
             if not block:
                 return False
             data += block
-            if len(data) > 16:
+            if data != COMMIT[:len(data)]:  # 多讀到或內容不符（含停止位元組）：不接受
                 return False
-        if data != b'COMMIT\n' or time.monotonic() >= deadline or signal.sigpending() & STOP_SIGNALS:
+        if select.select([control], [], [], 0)[0]:  # 接受點：之後若有任何資料或 EOF，就是停止已先到
+            return False
+        if signal.sigpending() & STOP_SIGNALS or time.monotonic() >= deadline:
             return False
         try:
-            return os.write(fds['status'], b'ACCEPTED\n') == len(b'ACCEPTED\n')
+            if os.write(fds['status'], ACCEPTED) != len(ACCEPTED):
+                return False
         except OSError:
             return False
+        return time.monotonic() < deadline
     finally:
         signal.pthread_sigmask(signal.SIG_SETMASK, previous)
 
