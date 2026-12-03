@@ -1,0 +1,206 @@
+{
+  "schema": "ops53.reader-upstream-pin/v1",
+  "source": {
+    "kind": "approved monitor release (HA 唯讀收據 done-jcv-ops-ops53-source-intake.md)",
+    "release": "a9eb8d72f4e86b0e736f71a8eff06c431d543d7d4561d5a64917cd17ad36e7ae",
+    "manifestSha256": "4c7b1fbd058536809be1adbd21751fb115f150d6c5b2eda0328db5a4262cb8e5",
+    "manifestSchema": "imap.monitor-package/v1",
+    "manifestFiles": 564,
+    "baseCommit": "6d09874ca91a5fb326236d14dd1997f5e2ae9dfe"
+  },
+  "entry": "scripts/imap/monitor-reader.mjs",
+  "files": {
+    "lecture/新手投資講座/industry-map/lib/core-data.mjs": {
+      "sha256": "740a02b50061ceb470f7b93fe9ffcceca01a83c61629cb15a868f6559b2da29e",
+      "bytes": 1398
+    },
+    "lecture/新手投資講座/industry-map/lib/is-main-module.mjs": {
+      "sha256": "c797eca1abba2fbd1e7042745428a5e47e3f1fd977f9e0ab18674be2bb40ab2e",
+      "bytes": 382
+    },
+    "lecture/新手投資講座/industry-map/lib/packet-projector.mjs": {
+      "sha256": "0aa77642aad73934cba2d5a52d694ca26cda5e5d8d5fa9e8fac918227e667257",
+      "bytes": 9450
+    },
+    "lecture/新手投資講座/industry-map/lib/packet-validation.mjs": {
+      "sha256": "836c2fcf36f860f1563534add65a9e0b7fda98d7a0cd76845f4bb140eab5b3c8",
+      "bytes": 656
+    },
+    "lecture/新手投資講座/industry-map/lib/snapshot-validation.mjs": {
+      "sha256": "02c127abc7ca450567fa3706e54fc27dac21ffd61a389997410b47b632f54a3e",
+      "bytes": 1050
+    },
+    "lecture/新手投資講座/industry-map/pipeline/calendar.mjs": {
+      "sha256": "03076ba324ef5f03281106fb3da57eb9faf11195095c4356e2c03a0443974e45",
+      "bytes": 7387
+    },
+    "lecture/新手投資講座/industry-map/pipeline/finmind-policy.mjs": {
+      "sha256": "f7fb0945c9b904a408b4449ae11c6fc6444f27537141761996861dcf0ddf6f46",
+      "bytes": 93
+    },
+    "lecture/新手投資講座/industry-map/pipeline/recover-lock.mjs": {
+      "sha256": "41b40bbda10d0a1a78d5506c15cc46947de881c7bb94e5ea1cd91c6b093629b4",
+      "bytes": 1526
+    },
+    "lecture/新手投資講座/industry-map/pipeline/run-lock.mjs": {
+      "sha256": "2c88d00c2940cba171ba47baf56b74472c8f9636ca55aae12c38ea3d1cfccea1",
+      "bytes": 4639
+    },
+    "lecture/新手投資講座/industry-map/pipeline/run-mode.mjs": {
+      "sha256": "4946885fdbed00b771ed0cdbbbaa71e8a812decd41cdeede363190da17a21392",
+      "bytes": 1264
+    },
+    "lecture/新手投資講座/industry-map/pipeline/stop-checks.mjs": {
+      "sha256": "2bd38b1f1313962c45474d6cc99ac6bbfcbf60a451d55a90e5d2b88addb0be7d",
+      "bytes": 9359
+    },
+    "lecture/新手投資講座/industry-map/pipeline/stop-detail.mjs": {
+      "sha256": "2f9d469c18638a6e572e6717567cf9156d1f1ccf2efa4c2287ae03d4b4a9720b",
+      "bytes": 5860
+    },
+    "lecture/新手投資講座/industry-map/research/calendar/2026.json": {
+      "sha256": "a3bfd9f91eab39979fbc2f252a7248229813189e314e39f9b1ef07d7bf93ee73",
+      "bytes": 23842
+    },
+    "lecture/新手投資講座/industry-map/schema/packet-v1.schema.json": {
+      "sha256": "16de38512e35c377dd3552b554de423ee36f5b560fa8eab55ba4015d50d244d1",
+      "bytes": 16764
+    },
+    "scripts/imap/monitor-health.mjs": {
+      "sha256": "2dc99db488573c237d22091c46aa020514df4597692e1c5199006af468ef79ce",
+      "bytes": 4831
+    },
+    "scripts/imap/monitor-reader.mjs": {
+      "sha256": "cb12eb497cccdcff49b6861c3ed1bc52e541feb1289101fc9d7c593025fc76dd",
+      "bytes": 3992
+    },
+    "scripts/imap/production-monitor.mjs": {
+      "sha256": "f16f90420c5cd45a1c86206fa7375d849623878530b9688c2a706fdba6d040a0",
+      "bytes": 51736
+    }
+  },
+  "imports": {
+    "lecture/新手投資講座/industry-map/lib/core-data.mjs": [
+      "lecture/新手投資講座/industry-map/lib/packet-projector.mjs",
+      "node:crypto"
+    ],
+    "lecture/新手投資講座/industry-map/lib/is-main-module.mjs": [
+      "node:fs",
+      "node:url"
+    ],
+    "lecture/新手投資講座/industry-map/lib/packet-projector.mjs": [
+      "node:crypto"
+    ],
+    "lecture/新手投資講座/industry-map/lib/packet-validation.mjs": [
+      "ajv/dist/2020.js",
+      "lecture/新手投資講座/industry-map/lib/core-data.mjs",
+      "lecture/新手投資講座/industry-map/schema/packet-v1.schema.json",
+      "node:fs"
+    ],
+    "lecture/新手投資講座/industry-map/lib/snapshot-validation.mjs": [
+      "ajv/dist/2020.js",
+      "lecture/新手投資講座/industry-map/lib/core-data.mjs",
+      "node:fs"
+    ],
+    "lecture/新手投資講座/industry-map/pipeline/calendar.mjs": [
+      "lecture/新手投資講座/industry-map/lib/core-data.mjs",
+      "lecture/新手投資講座/industry-map/lib/snapshot-validation.mjs",
+      "lecture/新手投資講座/industry-map/research/calendar/2026.json",
+      "node:fs",
+      "node:path",
+      "node:url"
+    ],
+    "lecture/新手投資講座/industry-map/pipeline/finmind-policy.mjs": [],
+    "lecture/新手投資講座/industry-map/pipeline/recover-lock.mjs": [
+      "node:fs",
+      "node:path"
+    ],
+    "lecture/新手投資講座/industry-map/pipeline/run-lock.mjs": [
+      "lecture/新手投資講座/industry-map/lib/core-data.mjs",
+      "lecture/新手投資講座/industry-map/pipeline/recover-lock.mjs",
+      "node:async_hooks",
+      "node:child_process",
+      "node:fs/promises",
+      "node:path",
+      "node:url"
+    ],
+    "lecture/新手投資講座/industry-map/pipeline/run-mode.mjs": [
+      "lecture/新手投資講座/industry-map/lib/core-data.mjs",
+      "lecture/新手投資講座/industry-map/pipeline/calendar.mjs"
+    ],
+    "lecture/新手投資講座/industry-map/pipeline/stop-checks.mjs": [],
+    "lecture/新手投資講座/industry-map/pipeline/stop-detail.mjs": [
+      "lecture/新手投資講座/industry-map/lib/core-data.mjs",
+      "lecture/新手投資講座/industry-map/pipeline/stop-checks.mjs"
+    ],
+    "scripts/imap/monitor-health.mjs": [
+      "lecture/新手投資講座/industry-map/lib/core-data.mjs",
+      "lecture/新手投資講座/industry-map/pipeline/calendar.mjs",
+      "lecture/新手投資講座/industry-map/pipeline/stop-checks.mjs",
+      "lecture/新手投資講座/industry-map/pipeline/stop-detail.mjs"
+    ],
+    "scripts/imap/monitor-reader.mjs": [
+      "lecture/新手投資講座/industry-map/lib/is-main-module.mjs",
+      "node:fs/promises",
+      "node:net",
+      "scripts/imap/production-monitor.mjs"
+    ],
+    "scripts/imap/production-monitor.mjs": [
+      "lecture/新手投資講座/industry-map/lib/core-data.mjs",
+      "lecture/新手投資講座/industry-map/lib/is-main-module.mjs",
+      "lecture/新手投資講座/industry-map/lib/packet-validation.mjs",
+      "lecture/新手投資講座/industry-map/pipeline/calendar.mjs",
+      "lecture/新手投資講座/industry-map/pipeline/finmind-policy.mjs",
+      "lecture/新手投資講座/industry-map/pipeline/run-lock.mjs",
+      "lecture/新手投資講座/industry-map/pipeline/run-mode.mjs",
+      "node:crypto",
+      "node:fs",
+      "node:fs/promises",
+      "node:net",
+      "node:path",
+      "scripts/imap/monitor-health.mjs"
+    ]
+  },
+  "npm": {
+    "ajv": {
+      "integrity": "sha512-Thbli+OlOj+iMPYFBVBfJ3OmCAnaSyNn4M1vz9T6Gka5Jt9ba/HIR56joy65tY6kx/FCF5VXNB819Y7/GUrBGA==",
+      "resolved": "https://registry.npmjs.org/ajv/-/ajv-8.20.0.tgz",
+      "version": "8.20.0"
+    },
+    "fast-deep-equal": {
+      "integrity": "sha512-f3qQ9oQy9j2AhBe/H9VC91wLmKBCCU/gDOnKNAYG5hswO7BLKj09Hc5HYNz9cGI++xlpDCIgDaitVs03ATR84Q==",
+      "resolved": "https://registry.npmjs.org/fast-deep-equal/-/fast-deep-equal-3.1.3.tgz",
+      "version": "3.1.3"
+    },
+    "fast-uri": {
+      "integrity": "sha512-GZMtZUTNRpOVIECoXwLNZS5xUGE+mVNbTB8h/7Rwh2TFWcBQiPzTgyZi05BF9UMZKkLJv8XBRJTlU7zg8+ZfMg==",
+      "resolved": "https://registry.npmjs.org/fast-uri/-/fast-uri-3.1.8.tgz",
+      "version": "3.1.8"
+    },
+    "json-schema-traverse": {
+      "integrity": "sha512-NM8/P9n3XjXhIZn1lLhkFaACTOURQXjWhV4BA/RnOv8xvgqtqpAX9IO4mRQxSx1Rlo4tqzeqb0sOlruaOy3dug==",
+      "resolved": "https://registry.npmjs.org/json-schema-traverse/-/json-schema-traverse-1.0.0.tgz",
+      "version": "1.0.0"
+    },
+    "require-from-string": {
+      "integrity": "sha512-Xf0nWe6RseziFMu+Ap9biiUbmplq6S9/p+7w7YXP/JBHhrUDDUhwa+vANyubuqfZWTveU//DYVGsDG7RKL/vEw==",
+      "resolved": "https://registry.npmjs.org/require-from-string/-/require-from-string-2.0.2.tgz",
+      "version": "2.0.2"
+    }
+  },
+  "nodeModules": {
+    "files": 537,
+    "digest": "b0b7d779751e02a33918561858dc8b6ec460ed84a47fb6314e10d8cec42d5a8d",
+    "digestRule": "sha256 of concat(path NUL sha256 LF) over manifest node_modules/ entries sorted by path"
+  },
+  "referenced": {
+    "scripts/imap/monitor-deploy/contract.json": {
+      "sha256": "2de5efd0483743d7609a834b677fd40e0ba184d2e6464484fcd991d891c51e8f",
+      "bytes": 2478
+    },
+    "scripts/imap/units/jcv-imap-reader.service": {
+      "sha256": "d77c56991188fff0258a149088344a59486065792f39e3684b2492450ef143d1",
+      "bytes": 838
+    }
+  }
+}

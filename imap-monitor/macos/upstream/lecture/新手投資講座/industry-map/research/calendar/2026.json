@@ -1,0 +1,146 @@
+{
+  "schema": "imap.calendar/v1",
+  "year": 2026,
+  "status": "source-verified",
+  "source": {
+    "url": "https://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule?response=json&queryYear=115",
+    "acquiredOn": "2026-10-09",
+    "sha256": "7fefe785ea7155a5004a2eb74486ad865ea5c4b5f02ee0cffbbdacb1ca2ea390",
+    "bytes": "{\"stat\":\"ok\",\"date\":\"20260101\",\"title\":\"115 年市場開休市日期\",\"fields\":[\"日期\",\"名稱\",\"說明\"],\"data\":[[\"2026-01-01\",\"中華民國開國紀念日\",\"依規定放假1日。\"],[\"2026-01-02\",\"國曆新年開始交易日\",\"國曆新年開始交易。\"],[\"2026-02-11\",\"農曆春節前最後交易日\",\"農曆春節前最後交易。\\r\\n\"],[\"2026-02-12\",\"市場無交易，僅辦理結算交割作業\",\"\"],[\"2026-02-13\",\"市場無交易，僅辦理結算交割作業\",\"\"],[\"2026-02-15\",\"農曆除夕及春節\",\"依規定於2月15日至2月19日放假5日。2月15日適逢星期日，於2月20日（星期五）補假。\"],[\"2026-02-16\",\"農曆除夕及春節\",\"依規定於2月15日至2月19日放假5日。2月15日適逢星期日，於2月20日（星期五）補假。\"],[\"2026-02-17\",\"農曆除夕及春節\",\"依規定於2月15日至2月19日放假5日。2月15日適逢星期日，於2月20日（星期五）補假。\\r\\n\\r\\n\\r\\n\"],[\"2026-02-18\",\"農曆除夕及春節\",\"依規定於2月15日至2月19日放假5日。2月15日適逢星期日，於2月20日（星期五）補假。\"],[\"2026-02-19\",\"農曆除夕及春節\",\"依規定於2月15日至2月19日放假5日。2月15日適逢星期日，於2月20日（星期五）補假。\"],[\"2026-02-20\",\"農曆除夕及春節\",\"依規定於2月15日至2月19日放假5日。2月15日適逢星期日，於2月20日（星期五）補假。\"],[\"2026-02-23\",\"農曆春節後開始交易日\",\"農曆春節後開始交易。\"],[\"2026-02-27\",\"和平紀念日\",\"和平紀念日為2月28日適逢星期六，於2月27日（星期五）補假。\"],[\"2026-02-28\",\"和平紀念日\",\"依規定放假1日。\"],[\"2026-04-03\",\"兒童節及民族掃墓節\",\"兒童節為4月4日適逢星期六，於4月3日（星期五）補假。\"],[\"2026-04-04\",\"兒童節及民族掃墓節\",\"依規定放假1日。\"],[\"2026-04-05\",\"兒童節及民族掃墓節\",\"依規定放假1日。\"],[\"2026-04-06\",\"兒童節及民族掃墓節\",\"民族掃墓節為4月5日適逢星期日，於4月6日（星期一）補假。\"],[\"2026-05-01\",\"勞動節\",\"依規定放假1日。\"],[\"2026-06-19\",\"端午節\",\"依規定放假1日。\"],[\"2026-09-25\",\"中秋節\",\"依規定放假1日。\"],[\"2026-09-28\",\"孔子誕辰紀念日/ 教師節\",\"依規定放假1日。\"],[\"2026-10-09\",\"國慶日\",\"國慶日為10月10日適逢星期六，於10月9日（星期五）補假。\"],[\"2026-10-10\",\"國慶日\",\"依規定放假1日。\"],[\"2026-10-25\",\"臺灣光復暨金門古寧頭大捷紀念日\",\"依規定放假1日。\"],[\"2026-10-26\",\"臺灣光復暨金門古寧頭大捷紀念日\",\"臺灣光復暨金門古寧頭大捷紀念日為10月25日適逢星期日，於10月26日（星期一）補假。\"],[\"2026-12-25\",\"行憲紀念日\",\"依規定放假1日。\"]],\"queryYear\":2026,\"total\":27}"
+  },
+  "holidays": [
+    {
+      "date": "2026-01-01",
+      "label": "2026-01-01(Thu)",
+      "name": "中華民國開國紀念日"
+    },
+    {
+      "date": "2026-02-12",
+      "label": "2026-02-12(Thu)",
+      "name": "市場無交易，僅辦理結算交割作業"
+    },
+    {
+      "date": "2026-02-13",
+      "label": "2026-02-13(Fri)",
+      "name": "市場無交易，僅辦理結算交割作業"
+    },
+    {
+      "date": "2026-02-15",
+      "label": "2026-02-15(Sun)",
+      "name": "農曆除夕及春節"
+    },
+    {
+      "date": "2026-02-16",
+      "label": "2026-02-16(Mon)",
+      "name": "農曆除夕及春節"
+    },
+    {
+      "date": "2026-02-17",
+      "label": "2026-02-17(Tue)",
+      "name": "農曆除夕及春節"
+    },
+    {
+      "date": "2026-02-18",
+      "label": "2026-02-18(Wed)",
+      "name": "農曆除夕及春節"
+    },
+    {
+      "date": "2026-02-19",
+      "label": "2026-02-19(Thu)",
+      "name": "農曆除夕及春節"
+    },
+    {
+      "date": "2026-02-20",
+      "label": "2026-02-20(Fri)",
+      "name": "農曆除夕及春節"
+    },
+    {
+      "date": "2026-02-27",
+      "label": "2026-02-27(Fri)",
+      "name": "和平紀念日"
+    },
+    {
+      "date": "2026-02-28",
+      "label": "2026-02-28(Sat)",
+      "name": "和平紀念日"
+    },
+    {
+      "date": "2026-04-03",
+      "label": "2026-04-03(Fri)",
+      "name": "兒童節及民族掃墓節"
+    },
+    {
+      "date": "2026-04-04",
+      "label": "2026-04-04(Sat)",
+      "name": "兒童節及民族掃墓節"
+    },
+    {
+      "date": "2026-04-05",
+      "label": "2026-04-05(Sun)",
+      "name": "兒童節及民族掃墓節"
+    },
+    {
+      "date": "2026-04-06",
+      "label": "2026-04-06(Mon)",
+      "name": "兒童節及民族掃墓節"
+    },
+    {
+      "date": "2026-05-01",
+      "label": "2026-05-01(Fri)",
+      "name": "勞動節"
+    },
+    {
+      "date": "2026-06-19",
+      "label": "2026-06-19(Fri)",
+      "name": "端午節"
+    },
+    {
+      "date": "2026-09-25",
+      "label": "2026-09-25(Fri)",
+      "name": "中秋節"
+    },
+    {
+      "date": "2026-09-28",
+      "label": "2026-09-28(Mon)",
+      "name": "孔子誕辰紀念日/ 教師節"
+    },
+    {
+      "date": "2026-10-09",
+      "label": "2026-10-09(Fri)",
+      "name": "國慶日"
+    },
+    {
+      "date": "2026-10-10",
+      "label": "2026-10-10(Sat)",
+      "name": "國慶日"
+    },
+    {
+      "date": "2026-10-25",
+      "label": "2026-10-25(Sun)",
+      "name": "臺灣光復暨金門古寧頭大捷紀念日"
+    },
+    {
+      "date": "2026-10-26",
+      "label": "2026-10-26(Mon)",
+      "name": "臺灣光復暨金門古寧頭大捷紀念日"
+    },
+    {
+      "date": "2026-12-25",
+      "label": "2026-12-25(Fri)",
+      "name": "行憲紀念日"
+    }
+  ],
+  "extraClosures": [
+    {
+      "date": "2026-10-23",
+      "label": "2026-10-23(Fri)",
+      "name": "薔琵颱風臨時休市",
+      "source": {
+        "url": "https://eshop.twse.com.tw/zh/",
+        "acquiredOn": "2026-10-23",
+        "sha256": "0bff0055acf7fcd115ef48542b6a6c11dbc845612141f4f389480ba0bdcc3b85",
+        "bytes": "<!DOCTYPE html><html lang=\"zh-Hant-tw\">\n<head>\n  \n  \n  \n  \n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0, minimum-scale=1.0, maximum-scale=1.0, user-scalable=no\">\n  <meta http-equiv=\"X-UA-Compatible\" content=\"IE=edge\">\n  <!--[if lt IE 9]><script src=\"/eshop/rsrc/lib/html5shiv.min.js\"></script><![endif]-->\n  <title>證交所網路資訊商店</title>\n  <meta name=\"keywords\" content=\"\">\n  <meta name=\"description\" content=\"\">\n  <meta name=\"base-uri\" content=\"\">\n  <meta name=\"hit-api\" content=\"/pageView/add\">\n  <meta name=\"bxn\" content=\"Unversioned directory-20261022011608\"/>\n  <link rel=\"shortcut icon\" href=\"/eshop/rsrc/img/favicon.ico\">\n  <!-- Global site tag (gtag.js) - Google Analytics -->\n  <script async src=\"https://www.googletagmanager.com/gtag/js?id=UA-5220600-13\"></script>\n  <script>\n    window.dataLayer = window.dataLayer || [];\n    function gtag(){dataLayer.push(arguments);}\n    gtag('js', new Date());\n    gtag('config', 'UA-5220600-13');\n\n  </script>\n  <link href=\"/eshop/rsrc/css/main.css?ts=20261023232221\" rel=\"stylesheet\">\n  \n  \n    <meta name=\"layout\" content=\"zh\"/>\n    \n    <link href=\"/eshop/rsrc/css/home.css?ts=20261023232221\" rel=\"stylesheet\">\n\n    <meta name=\"flash-message\" content=\"\" status=\"info\">\n\n</head>\n<body class=\"zh full\">\n<!--[if lt IE 9 ]><div id=\"top-hints\"><i></i>本站已不支援您的瀏覽器。為確保資訊安全，建議您升級瀏覽器至 <a href=\"http://www.google.com/chrome/\">Google Chrome</a>、<a href=\"http://mozilla.com.tw/firefox/\">FireFox</a>、<a href=\"http://www.apple.com/tw/safari/\">Safari</a> 或 <a href=\"https://www.microsoft.com/zh-tw/download/internet-explorer.aspx\">IE10</a> 以上。</div><![endif]-->\n  <input type=\"checkbox\" id=\"hamburger-toggle\" ><!---->\n\n   <div id=\"wrapper\">   \n    <header id=\"header\">\n      \n      <div class=\"wp\">\n        \n        <!---->\n        \n        <h1><a class=\"logo\" href=\"/\">Data E-Shop</a></h1>\n\n        \n        \n        <label id=\"hamburger\" for=\"hamburger-toggle\"><span></span></label><!---->\n        \n      </div>\n      <nav id=\"main-menu\" role=\"navigation\">\n        <div>\n          <div id=\"top-bar\">\n            <ul>\n              <li>\n                \n                  <a class=\"language\" href=\"/en/home/index\">English</a>\n                \n  \n              </li>\n              <!-- <li><a class=\"search\" href=\"/zh/home/search\">商品搜尋</a></li> -->\n              <li><a class=\"member\" href=\"/zh/member/index\">\n                  \n                      註冊/登入\n                  \n              </a></li><!---->\n                \n              <li><a class=\"cart\" href=\"/zh/member/loginCart\">購物車\n              \n              </a></li>\n  \n            </ul>\n\n            <!---->\n            <form action=\"/zh/home/search\" method=\"post\" class=\"keyword\" >\n              <input type=\"text\" name=\"q\" placeholder=\"請輸入商品關鍵字\" data-api=\"/zh/home/searchProductJs\">\n              <button type=\"submit\"><i class=\"font-icon font-icon-search\" style=\"font-size:1.38rem\"></i></button>\n            </form>\n\n          </div>\n          <ul title=\"商品\" class=\"product\">\n            <li><a href=\"/zh/category/all\" title='全部商品清單'>全部商品清單</a></li><li><a href=\"/zh/category/main/49\" title=\"臺灣指數(TIP)專區\">臺灣指數(TIP)專區</a></li><li><a href=\"/zh/category/main/1\" title=\"盤後資訊\">盤後資訊</a></li><li><a href=\"/zh/category/main/3\" title=\"指數資訊\">指數資訊</a></li><li><a href=\"/zh/category/main/5\" title=\"買賣日報表\">買賣日報表</a></li><li><a href=\"/zh/category/main/7\" title=\"歷史交易資料\">歷史交易資料</a></li>\n            <li class=\"dn\"><a href=\"/zh/member/contact\"title=\"會員客製化服務\">會員客製化服務</a></li>\n          </ul>\n          <ul title=\"會員客製化服務\" class=\"customer\">\n            <li><a href=\"/zh/member/contact\" title=\"客製化服務申請\">客製化服務申請</a></li>\n            <li><a href=\"/zh/member/contactList\" title=\"客製化需求單查詢\">客製化需求單查詢</a></li>\n            <li><a href=\"/zh/order/customerOrderList\" title=\"客製化訂單查詢\">客製化訂單查詢</a></li>\n          </ul>\n          <ul title=\"會員\" class=\"member\">\n            <li><a href=\"/zh/download/archive\" title=\"批次下載專區\">批次下載專區</a></li>\n            <li><a href=\"/zh/download/index\" title=\"下載專區\">下載專區</a></li>\n            \n              <li><a href=\"/zh/order/subscribe\" title=\"訂閱紀錄\">訂閱紀錄</a></li>\n            \n            <li><a href=\"/zh/member/account\" title=\"會員資料\">會員資料</a></li>\n            <li><a href=\"/zh/order/index\" title=\"訂單查詢\">訂單查詢</a></li>\n            \n            <li><a href=\"/zh/notice/index\" title=\"訊息通知\">訊息通知</a></li>\n            <li><a href=\"/zh/wishList/index\" title=\"下次再買清單\">下次再買清單</a></li>\n            \n          </ul>\n          <ul title=\"公開資訊觀測站主動派送服務\" class=\"public\">\n            <li><a href=\"/zh/mops/about\" title=\"簡介\">簡介</a></li>\n            <li><a href=\"/zh/mops/list\" title=\"服務內容說明\">服務內容說明</a></li>\n            <li><a href=\"/zh/mops/publicStep\" title=\"申請程序\">申請程序</a></li>\n          </ul>\n          <ul title=\"關於\" class=\"about\">\n            <li><a href=\"/zh/page/about.html\" title=\"關於我們\">關於我們</a></li>\n            <li><a href=\"/zh/page/faq.html\" title=\"常見問題\">常見問題</a></li>\n          </ul>\n          <ul title=\"債券ETF投資標的相關資訊\">\n            <li><a href=\"/insurance/index\">債券ETF投資標的相關資訊</a> </li>\n          </ul>\n        </div>\n        \n      </nav>\n    </header>\n    <div id=\"body\">\n    \t<div class=\"wp\">\n    \t\t<aside class=\"main rendering\">\n\n    \t\t  <div class=\"navigation\">\n    \t\t  </div>\n    \t\t  \n    \t\t  <div class=\"history\">\n    \t\t    <h3>最近瀏覽商品</h3>\n    \t\t    <ul>\n                  \n    \t\t    </ul>\n    \t\t  </div>\n\n    \t\t  <div class=\"contact\">\n    \t\t    <h3>聯絡我們</h3>\n                <p>提供證交所各式盤後資訊，包括官網交易資訊、發行量加權股價指數資訊…等<br>相關需求請洽證交所，我們竭誠為您服務！</p>\n                <ul class=\"block\">\n                  <li class=\"phone\"><a href=\"callto:+886281013494\"><i></i>(02)8101-3494</a></li>\n                  <li class=\"phone\"><a href=\"callto:+886281013393\"><i></i>(02)8101-3393</a></li>\n                  <li class=\"email\"><a href=\"mailto:dataeshop@twse.com.tw\"><i></i>dataeshop@twse.com.tw</a></li>\n                </ul><br><br><br><br><br><hr>\n                <p>有關[臺灣指數(TIP)專區]等需求，請洽臺灣指數公司客戶關係部：</p>\n                <ul class=\"block\">\n                  <li class=\"phone\"><a href=\"callto:+886287299002\"><i></i>(02)8729-9002</a></li>\n                  <li class=\"email\"><a href=\"mailto:TIPClient@taiwanindex.com.tw\"><i></i>TIPClient@taiwanindex.com.tw</a></li>\n                  <li class=\"site\"><a href=\"https://www.taiwanindex.com.tw/\" target=\"_blank\"><i></i>www.taiwanindex.com.tw</a></li>\n                </ul>\n    \t\t  </div>\n\n    \t\t</aside>\n    \t\t<main id=\"main\" role=\"main\">\n    \t\t  \n\n\n<!---->\n<section id=\"kv\">\n    <div class=\"swiper mySwiper\" style=\"--swiper-navigation-color: #fff; --swiper-pagination-color: #fff\">\n        <div class=\"swiper-wrapper\">\n            <div class=\"swiper-slide\">\n                <figure><img src=\"/eshop/rsrc/sample/home-banner1.jpg\" alt=\"\"></figure>\n                <div class=\"content\">\n                    <div>\n                        <h3>攜手同行邁向未來</h3>\n                        <p>PARTNERS TODAY TOMORROW AND BEYOND</p>\n                    </div>\n                </div>\n            </div>\n            <div class=\"swiper-slide\">\n                <figure><img src=\"/eshop/rsrc/sample/home-banner2.jpg\" alt=\"\"></figure>\n                <div class=\"content\">\n                    <div>\n                        <h3>多樣化資料傳遞管道</h3>\n                        <p>系統會將您訂購之資訊商品寄送至Email，也可透過API或URL的方式下載資料。</p>\n                    </div>\n                </div>\n            </div>\n            <div class=\"swiper-slide\">\n                <figure><img src=\"/eshop/rsrc/sample/home-banner3.jpg\" alt=\"\"></figure>\n                <div class=\"content\">\n                    <div>\n                        <h3>各式各樣的資訊服務</h3>\n                        <p>我們提供資訊業者、專業機構法人及一般投資大眾本公司產製之盤後資訊商品，包括盤後資訊、指數資訊、買賣日報表及歷史交易資料。</p>\n                    </div>\n                </div>\n            </div>\n        </div>\n        <div class=\"swiper-button-next\"></div>\n        <div class=\"swiper-button-prev\"></div>\n    </div>\n</section>\n\n\n<section id=\"products\">\n\n    <ul>\n        \n        \n            <li>\n                <a href=\"/zh/category/main/49\">\n                    <figure><img src=\"/eshop/rsrc/sample/products8.jpg\" alt=\"\"></figure>\n                    <div class=\"content\">\n                        <h4>臺灣指數(TIP)專區</h4>\n                        <p>提供臺灣指數公司(Taiwan Index Plus Corporation, TIP)自編指數成分股及企業活動資料、指數加值資訊等資訊服務。</p>\n                        <div class=\"more\"><i class=\"font-icon font-icon-arrow\" style=\"font-size:0.75rem\"></i>查看更多</div>\n                    </div>\n                </a>\n            </li>\n        \n        \n        \n            <li>\n                <a href=\"/zh/category/main/1\">\n                    <figure><img src=\"/eshop/rsrc/sample/products1.jpg\" alt=\"\"></figure>\n                    <div class=\"content\">\n                        <h4>盤後資訊</h4>\n                        <p>提供每日收盤行情、成交資訊…等交易資料。</p>\n                        <div class=\"more\"><i class=\"font-icon font-icon-arrow\" style=\"font-size:0.75rem\"></i>查看更多</div>\n                    </div>\n                </a>\n            </li>\n        \n        \n        \n            <li>\n                <a href=\"/zh/category/main/3\">\n                    <figure><img src=\"/eshop/rsrc/sample/products2.jpg\" alt=\"\"></figure>\n                    <div class=\"content\">\n                        <h4>指數資訊</h4>\n                        <p>提供指數盤後資訊，包含成分股檔。</p>\n                        <div class=\"more\"><i class=\"font-icon font-icon-arrow\" style=\"font-size:0.75rem\"></i>查看更多</div>\n                    </div>\n                </a>\n            </li>\n        \n        \n        \n        <li>\n            <a href=\"/zh/category/main/5\">\n                <figure><img src=\"/eshop/rsrc/sample/products3.jpg\" alt=\"\"></figure>\n                <div class=\"content\">\n                    <h4>買賣日報表</h4>\n                    <p>證券商對個股之買賣資訊，係包含證券自營部門及經紀部門受託買賣（券商客戶買賣）之合計數。</p>\n                    <div class=\"more\"><i class=\"font-icon font-icon-arrow\" style=\"font-size:0.75rem\"></i>查看更多</div>\n                </div>\n            </a>\n        </li>\n        \n        \n        \n            <li>\n                <a href=\"/zh/category/main/7\">\n                    <figure><img src=\"/eshop/rsrc/sample/products4.jpg\" alt=\"\"></figure>\n                    <div class=\"content\">\n                        <h4>歷史交易資料</h4>\n                        <p>提供委託檔、成交檔、揭示檔…等歷史交易資料。</p>\n                        <div class=\"more\"><i class=\"font-icon font-icon-arrow\" style=\"font-size:0.75rem\"></i>查看更多</div>\n                    </div>\n                </a>\n            </li>\n        \n        <li>\n            <a href=\"/zh/mops/about\">\n                <figure><img src=\"/eshop/rsrc/sample/products5.jpg\" alt=\"\"></figure>\n                <div class=\"content\">\n                    <h4>公開資訊觀測站主動派送系統</h4>\n                    <p>提供公司組織上市（櫃）公司相關資料主動派送服務。</p>\n                    <div class=\"more\"><i class=\"font-icon font-icon-arrow\" style=\"font-size:0.75rem\"></i>查看更多</div>\n                </div>\n            </a>\n        </li>\n\n        <li>\n            <a href=\"https://www.twse.com.tw/zh/products/information/information.html\" target=\"_blank\">\n                <figure><img src=\"/eshop/rsrc/sample/products6.jpg\" alt=\"\"></figure>\n                <div class=\"content\">\n                    <h4>即時/延遲交易資訊</h4>\n                    <p>提供集中交易市場交易時間中或延遲之交易資訊。</p>\n                    <div class=\"more\"><i class=\"font-icon font-icon-arrow\" style=\"font-size:0.75rem\"></i>查看更多</div>\n                </div>\n            </a>\n        </li>\n\n        <li>\n            <a href=\"/zh/news/list\">\n                <figure><img src=\"/eshop/rsrc/sample/products7.jpg\" alt=\"\"></figure>\n                <div class=\"content\">\n                    <div class=\"new\">NEW</div>\n                    <h4>公告資訊</h4>\n                    <p>提供新商品上架、檔案格式修改、系統維護公告…等訊息通知。</p>\n                    <div class=\"more\"><i class=\"font-icon font-icon-arrow\" style=\"font-size:0.75rem\"></i>查看更多</div>\n                </div>\n            </a>\n        </li>\n    </ul>\n</section>\n\n\n<!-- <section id=\"howto\">\n  <div class=\"wp\">\n    <div class=\"col1\">\n      <h3>如何購買本站商品</h3>\n      <ul class=\"block\">\n        <li>1. 加入會</li>\n        <li>2. 商品放入購物車</li>\n        <li>3. ATM、信用卡、Apple Pay</li>\n        <li>4. 接收檔案</li>\n      </ul>\n    </div>\n    <div class=\"col2\">\n      <h3>如何取得已訂購商品</h3>\n      <ul class=\"block\">\n        <li>電子郵件</li>\n        <li>下載</li>\n        <li>API</li>\n      </ul>\n    </div>\n  </div>\n</section> -->\n\n<!-- 維護popup -->\n\n    <div class=\"pop-overlay active\">\n        <div class=\"win\" style=\"background: #fff;\">\n            <a class=\"close\" href=\"#\" title=\"關閉視窗\" style=\"right: 20px;\">&times;</a>\n            <div class=\"content\" style=\"padding-top: 20px;padding-left: 30px;padding-right: 30px;max-height: 500px;overflow-y:auto \">\n                <h3 style=\"margin-top: 0;\">115.10.23颱風假休市公告</h3>\n                <hr/>\n                <p class=\"MsoNormal\"><span style=\"font-family: '微軟正黑體',sans-serif;\">因應颱風薔琵來襲，臺灣證券交易所<span lang=\"EN-US\">115</span>年<span lang=\"EN-US\">10</span>月<span lang=\"EN-US\">23</span>日休市。</span></p>\n            </div>\n        </div>\n    </div>\n\n\n\n\n\n\n    \t\t</main> \n    \t</div>\n    </div>\t\t\n    <footer id=\"footer\">\n      <div class=\"wp\">\n        <ul>\n          <li class=\"logo\"><a href=\"#\"></a></li>\n          <li class=\"info\">\n            <h2>臺灣證券交易所</h2>\n            <p>110615 台北市信義路五段7號3樓、9至12樓、19樓 <br> 電話：(02)8101-3494、(02)8101-3393 <br> E-mail信箱：dataeshop@twse.com.tw</p>\n            <!-- <span>※ 本站建議最佳瀏覽條件：螢幕解析度 1920 x 1080 以上。</span> -->\n          </li>\n          <li class=\"copy\">Copyright &copy; <b>2023</b>TWSE. All rights reserved.</li>\n          <li class=\"social\">\n            <a target=\"_blank\" href=\"//www.facebook.com/TaiwanStockExchangeCorp/\" class=\"fb\"></a>\n            <a target=\"_blank\" href=\"//www.youtube.com/channel/UCb_JzqaWz4Dw1OScrDpGxrg\" class=\"yt\"></a>\n            <a target=\"_blank\" href=\"https://www.twse.com.tw/zh/terms/rss.html\" class=\"rss\"></a>\n        </li>\n        </ul>\n      </div>\n    </footer>\n    <label for=\"hamburger-toggle\" id=\"slide-overlay\"></label>\n  </div>\n  <a href=\"#\" id=\"scroll-to-top\">Top</a>\n\n  <script src=\"/eshop/rsrc/js/i18n.js?ts=20261023232221\" type=\"text/javascript\"></script>\n  <script src=\"/eshop/rsrc/js/main.js?ts=20261023232221\" type=\"text/javascript\"></script>\n  \n    <script src=\"/eshop/rsrc/js/home.js?ts=20261023232221\" type=\"text/javascript\"></script>\n    <script>\n        //關閉 popup\n        $('.pop-overlay').find('.close').on('click',(ev)=>{\n            ev.preventDefault();\n            $(ev.target).closest('.pop-overlay').removeClass('active');\n        });\n    </script>\n\n</body>\n</html>\n"
+      }
+    }
+  ]
+}
