@@ -595,10 +595,16 @@ def parse_launch_job(text, label, uid):
 # macOS 沒有公開 API 能讀出 launchd 已載入工作的完整生效設定；HA 裁決改採安裝時人工核對：HA 核 plist 的 SHA-256，
 # 以 `launchctl print` 核 Program／ProgramArguments／RunAtLoad／KeepAlive，並確認沒有 StartInterval、
 # StartCalendarInterval、WatchPaths 這類自動觸發回收的鍵；核完由 HA 人工寫一份記錄。程式只**讀**這份記錄
-# （固定路徑、root 保管的目錄、檔案屬核准帳號、恰好 0600），記錄存在且與磁碟上的 plist（摘要）、本次的程式摘要
+# （核准帳號真實 home 下的固定位置、檔案屬核准帳號、恰好 0600），記錄存在且與磁碟上的 plist（摘要）、本次的程式摘要
 # 都相符才放行 GO／持鎖回收；缺少、不符或無法驗證一律拒絕。這是安裝時的人工核對，不是執行期證明：plist 或
 # 程式一改，摘要不再相符，就必須重新驗收。本程式沒有任何寫入這份記錄的路徑；測試只在暫存目錄合成記錄。
-HA_ACCEPTANCE = '/Library/Application Support/jcv-ops/ops53-reader-ha-acceptance.json'
+# 位置（HA 12/3 14:0x／15:0x）：<核准帳號的真實 home>/.local/state/jcv-ops-reader/ops53-reader-ha-acceptance.json。home 由
+# 系統帳號資料（pwd）依寫死的核准帳號查得，不讀 $HOME、參數或其他環境。舊位置
+# （/Library/Application Support/jcv-ops/ops53-reader-ha-acceptance.json）不再讀，沒有 fallback；只有舊位置有記錄等於缺件。
+# root 核准設定（APPROVED_CONFIG）與兩份 plist 是另外的物件，位置與 root 保管規則不變。
+HA_STATE_PARTS = ('.local', 'state', 'jcv-ops-reader')
+HA_RECORD_NAME = 'ops53-reader-ha-acceptance.json'
+HA_ABOVE_HOME_OWNERS = frozenset({0})  # home 以上各層（例如 `/`、`/Users`）的保管者
 HA_SCHEMA = 'ops53-reader-ha-acceptance/1'
 HA_KEYS = frozenset({'schema', 'account', 'service', 'reclaim', 'programDigest', 'checks', 'checkedAt', 'checkedBy'})
 HA_CHECKS = frozenset({'plistSha256', 'launchctlProgram', 'launchctlProgramArguments', 'launchctlRunAtLoad',
@@ -607,24 +613,68 @@ HA_CLOCK_SKEW = 300  # 核對時間晚於現在超過這麼多秒：記錄不可
 HA_MAX = 16 * 1024
 
 
-def read_ha_record(path, owner_uid):
-    """讀 HA 人工驗收記錄：固定的實際路徑；從 `/` 起每層目錄由 APPROVED_OWNERS（root）擁有、他人不可寫、無延伸 ACL、
-    所有權生效；檔案以 O_NOFOLLOW 開、一般檔、單一連結、owner 是核准帳號、權限恰好 0600、無延伸 ACL、不超過上限、
-    讀到的長度等於檔案大小。不存在或任一條件不符都拋 ha_acceptance_missing。只讀，不建立、不修改。"""
+def approved_home(owner_uid):
+    """核准帳號的真實 home：依寫死的 APPROVED_ACCOUNT 向系統帳號資料查（pwd），不讀 $HOME、參數或環境。該帳號的 uid
+    必須就是執行身分；home 必須是正規、不含 symlink 的絕對路徑，而且不是 `/`。不符都拋 ha_acceptance_missing。"""
     code = 'ha_acceptance_missing'
-    rb.require(isinstance(path, str) and path.startswith('/') and os.path.realpath(path) == path, code)
     try:
-        parent = boot.open_trusted_directory(os.path.dirname(path), APPROVED_OWNERS, code)
+        entry = pwd.getpwnam(APPROVED_ACCOUNT)
+    except KeyError:
+        raise rb.BoundaryError(code)
+    home = entry.pw_dir
+    rb.require(entry.pw_uid == owner_uid and isinstance(home, str) and home.startswith('/') and home != '/'
+               and os.path.normpath(home) == home and os.path.realpath(home) == home, code)
+    return home
+
+
+def ha_record_path(home):
+    return '/'.join((home, *HA_STATE_PARTS, HA_RECORD_NAME))
+
+
+def open_ha_state_directory(home, owner_uid, code):
+    """從 `/` 逐層 O_NOFOLLOW 開到 <home>/.local/state/jcv-ops-reader，每層個別驗（都要所有權生效、無延伸 ACL、
+    group／other 不可寫、不是 symlink）：home 以上各層由 HA_ABOVE_HOME_OWNERS（root）擁有（允許 root 的 sticky
+    中間層）；home、.local、.local/state 由核准帳號擁有；狀態根由核准帳號擁有、權限恰好 0700。回傳狀態根 fd。"""
+    owner = frozenset({owner_uid})
+    above = [part for part in home.split('/') if part]
+    parts = above + list(HA_STATE_PARTS)
+    current = os.open('/', rb.DIRECTORY_FLAGS)
+    try:
+        boot.trusted(current, HA_ABOVE_HOME_OWNERS, code, last=False)
+        for index, part in enumerate(parts):
+            try:
+                child = os.open(part, rb.DIRECTORY_FLAGS, dir_fd=current)
+            except OSError:
+                raise rb.BoundaryError(code)
+            os.close(current)
+            current = child
+            if index < len(above) - 1:
+                boot.trusted(current, HA_ABOVE_HOME_OWNERS, code, last=False)
+            else:
+                info = boot.trusted(current, owner, code, last=True)  # 不接受 sticky 例外
+                rb.require(stat.S_ISDIR(info.st_mode), code)
+                if index == len(parts) - 1:
+                    rb.require(stat.S_IMODE(info.st_mode) == 0o700, code)
+        return current
     except boot.Refused as error:
+        os.close(current)
         raise rb.BoundaryError(error.code)
+    except BaseException:
+        os.close(current)
+        raise
+
+
+def read_ha_record(home, owner_uid):
+    """讀 HA 人工驗收記錄：<home>/.local/state/jcv-ops-reader/ops53-reader-ha-acceptance.json。狀態根與其祖先照
+    open_ha_state_directory 逐層驗；檔案以 O_NOFOLLOW 開、一般檔、單一連結、owner 是核准帳號、權限恰好 0600、
+    無延伸 ACL、所有權生效、不超過上限、讀到的長度等於檔案大小。不存在或任一條件不符都拋 ha_acceptance_missing。
+    只讀，不建立、不修改（也不建立狀態根）。"""
+    code = 'ha_acceptance_missing'
+    rb.require(isinstance(home, str) and home.startswith('/') and home != '/' and os.path.normpath(home) == home, code)
+    parent = open_ha_state_directory(home, owner_uid, code)
     try:
         try:
-            parent_info = boot.trusted(parent, APPROVED_OWNERS, code)
-        except boot.Refused as error:
-            raise rb.BoundaryError(error.code)
-        rb.require(not parent_info.st_mode & 0o022, code)
-        try:
-            handle = os.open(os.path.basename(path), os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0),
+            handle = os.open(HA_RECORD_NAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, 'O_CLOEXEC', 0),
                              dir_fd=parent)
         except OSError:
             raise rb.BoundaryError(code)
@@ -654,7 +704,7 @@ def verify_ha_acceptance(owner_uid, service_label, service_plist_sha, reclaim_la
     """核對 HA 人工驗收記錄與目前的事實：服務與回收 LaunchAgent 的 label 和 plist 摘要（呼叫端剛從磁碟讀到、已與
     核准設定相符的那兩份）、本次的程式摘要、核准帳號都逐字相符；六項人工核對都是 pass；核對時間是帶時區的
     ISO 8601、不晚於現在（容許 HA_CLOCK_SKEW）；核對者非空白。回傳記錄摘要（每次呼叫都重讀重核）。"""
-    data = read_ha_record(HA_ACCEPTANCE, owner_uid)
+    data = read_ha_record(approved_home(owner_uid), owner_uid)
     try:
         record = json.loads(data.decode('utf-8'))
     except (UnicodeDecodeError, ValueError):
