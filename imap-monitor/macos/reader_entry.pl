@@ -23,6 +23,13 @@
 #      標準庫，先核實際載入範圍，再從確切路徑讀入已驗檔案、核 SHA-256 後 compile／exec。
 # 任一步不符：stderr 印 `READER_LAUNCH_REFUSED <代碼>`，結束碼 2，不 exec。
 #
+# 已核准的 SSD 程式樹（HA 12/3 14:0x／15:0x）：本檔所在目錄的實際路徑恰好是 $APPROVED_PROGRAM_PARENT/<40 位小寫
+# 十六進位 SHA>，而且所在卷就是以 noowners 掛載在 $APPROVED_PROGRAM_VOLUME 的 apfs 時，入口檔與 bootstrap 的路徑改照
+# approved_chain：卷以上各層照信任前提，卷內各層不是 symlink、同一個卷、無延伸 ACL、group／other 不可寫；owner 不當
+# 依據（noowners 的 owner 是合成值）。service 模式另在直譯器啟動前算整棵程式樹摘要（與
+# reader_bootstrap.program_digest 同一演算法與規則：無 symlink／hard link／特殊檔／__pycache__／.pyc），必須等於
+# --program-digest（root 保管的 plist 釘選）才繼續。其他路徑、其他卷一律照舊規則。client 模式不在本例外內。
+#
 # 用法：
 #   /usr/bin/perl reader_entry.pl service <reader_bootstrap.py 的全部參數> --bootstrap-sha256 <sha>
 #   /usr/bin/perl reader_entry.pl client --trusted-uid U... --python P --python-sha256 S --python-prefix X
@@ -50,6 +57,9 @@ if (@ARGV && $ARGV[0] eq 'service') {
 }
 %ENV = (PATH => '/usr/bin:/bin', LANG => 'C');  # 入口自己呼叫的系統工具也不受呼叫端環境影響
 my $HERE = dirname(realpath(__FILE__));
+# 已核准 SSD 程式樹的固定位置（與 reader_bootstrap.py 相同；不取自參數或環境）
+my $APPROVED_PROGRAM_VOLUME = '/Volumes/JCV-Projects';
+my $APPROVED_PROGRAM_PARENT = '/Volumes/JCV-Projects/runtime/jcv-ops';
 
 # 唯一核准的 runtime 配置（最小可驗）：Command Line Tools 的 Python 3.9 framework。啟動搜尋路徑與載入相依在
 # exec 前由這個配置決定：直譯器本體位於前綴內固定位置；每個架構都只連結固定三個相依（其中 framework dylib
@@ -248,6 +258,96 @@ sub trusted_chain {
         require_that(!S_ISLNK($st[2]), $code);
         require_no_acl($p, 0, $code);
     }
+}
+
+# ---- 已核准的 SSD 程式樹（noowners 核准卷）-------------------------------------------------
+# 位置相符且所在卷是 noowners 掛載的核准卷才回 1；位置相符但卷執行所有權時回 0（照一般規則）。
+sub approved_program_tree {
+    my ($root) = @_;
+    return 0 unless $^O eq 'darwin' && dirname($root) eq $APPROVED_PROGRAM_PARENT
+        && File::Basename::basename($root) =~ /\A[0-9a-f]{40}\z/ && (realpath($root) // '') eq $root;
+    my @lines = run_tool('program_untrusted', '/bin/df', '-P', $root);
+    refuse('program_untrusted') unless @lines == 2 && $lines[0] =~ /^Filesystem\s/;
+    my $mount = (split /\s+/, $lines[-1], 6)[5] // '';
+    my $entry = $mounts{$mount} or refuse('program_untrusted');
+    return 0 unless $mount eq $APPROVED_PROGRAM_VOLUME;
+    my ($type, $options) = @$entry;
+    return $type eq 'apfs' && $options =~ /\bnoowners\b/ ? 1 : 0;
+}
+my $APPROVED_DEV;
+sub approved_volume_dev {
+    return $APPROVED_DEV if defined $APPROVED_DEV;
+    my @st = lstat($APPROVED_PROGRAM_VOLUME) or refuse('program_untrusted');
+    require_that(S_ISDIR($st[2]), 'program_untrusted');
+    $APPROVED_DEV = $st[0];
+    return $APPROVED_DEV;
+}
+# 核准卷內一項：不是 symlink、同一個卷、group／other 不可寫（無 sticky 例外）、無延伸 ACL（由呼叫端查）。owner 不看。
+sub approved_entry {
+    my ($path, $code) = @_;
+    my @st = lstat($path) or refuse($code);
+    require_that(!S_ISLNK($st[2]) && $st[0] == approved_volume_dev() && !($st[2] & 022), $code);
+    return @st;
+}
+sub approved_chain {
+    my ($path, $code) = @_;
+    require_that($path =~ m{^/} && (realpath($path) // '') eq $path && index($path, "$APPROVED_PROGRAM_PARENT/") == 0, $code);
+    my @parts = grep { length } split m{/}, $path;
+    for my $i (0 .. scalar @parts) {
+        my $p = '/' . join('/', @parts[0 .. $i - 1]);
+        my @st;
+        if (inside($p, $APPROVED_PROGRAM_VOLUME)) {
+            @st = approved_entry($p, $code);
+            require_that($i == scalar @parts || S_ISDIR($st[2]), $code);
+        } else {
+            @st = trusted_entry($p, 0, $code);
+            require_that(!S_ISLNK($st[2]), $code);
+        }
+        require_no_acl($p, 0, $code);
+    }
+}
+sub approved_file {
+    my ($path, $sha, $code, $digest_code) = @_;
+    approved_chain($path, $code);
+    my @st = lstat($path);
+    require_that(S_ISREG($st[2]) && $st[3] == 1, $code);
+    require_that(sha_file($path) eq $sha, $digest_code) if defined $sha;
+}
+# 整棵程式樹的摘要（與 reader_bootstrap.program_digest 同一演算法）：每項走 approved_entry，只收目錄與單一連結的一般檔；
+# symlink、特殊檔、__pycache__、.pyc／.pyo、hard link 拒絕（program_tree_invalid）；ACL 由 ls 遞迴查核並逐項對應。
+sub approved_program_digest {
+    my ($root) = @_;
+    approved_chain($root, 'program_untrusted');
+    my $listed = require_no_acl($root, 1, 'program_untrusted');
+    my (%walked, $walk);
+    my $text = '';
+    $walk = sub {
+        my ($dir, $prefix) = @_;
+        opendir(my $dh, $dir) or refuse('program_untrusted');
+        my @names = sort grep { $_ ne '.' && $_ ne '..' } readdir $dh;
+        closedir $dh;
+        for my $name (@names) {
+            my $path = "$dir/$name";
+            my $relative = $prefix . $name;
+            my @l = lstat($path) or refuse('program_untrusted');
+            refuse('program_tree_invalid') if S_ISLNK($l[2]);
+            my @st = approved_entry($path, 'program_untrusted');
+            refuse('program_untrusted') unless $listed->{$relative};  # ACL 查核沒涵蓋這個項目
+            $walked{$relative} = 1;
+            if (S_ISDIR($st[2])) {
+                refuse('program_tree_invalid') if $name eq '__pycache__';
+                $walk->($path, "$relative/");
+            } elsif (S_ISREG($st[2])) {
+                refuse('program_tree_invalid') if $name =~ /\.py[co]\z/ || $st[3] != 1;
+                $text .= "$relative\0" . sha_file($path) . "\n";
+            } else {
+                refuse('program_tree_invalid');
+            }
+        }
+    };
+    $walk->($root, '');
+    refuse('program_untrusted') unless keys(%walked) == keys(%$listed);
+    return Digest::SHA::sha256_hex($text);
 }
 
 sub sha_file { my ($path) = @_; my $d = Digest::SHA->new(256); $d->addfile($path, 'b') or refuse('runtime_invalid'); return $d->hexdigest; }
@@ -601,7 +701,9 @@ refuse('platform_unsupported') unless $^O eq 'darwin';  # 載入相依只會判�
     my @machine = run_tool('platform_unsupported', '/usr/bin/uname', '-m');
     refuse('platform_unsupported') unless @machine == 1 && $machine[0] eq 'arm64' && -x '/usr/bin/arch';
 }
-trusted_file(realpath(__FILE__), undef, 'entry_untrusted', undef);
+my $APPROVED_TREE = approved_program_tree($HERE);
+if ($APPROVED_TREE) { approved_file(realpath(__FILE__), undef, 'entry_untrusted', undef); }
+else { trusted_file(realpath(__FILE__), undef, 'entry_untrusted', undef); }
 require_that(index($python, "$prefix/") == 0, 'runtime_invalid');
 trusted_file($python, single('--python-sha256'), 'runtime_untrusted', 'runtime_digest_mismatch');
 require_that(runtime_digest($prefix) eq single('--python-prefix-digest'), 'runtime_digest_mismatch');
@@ -611,7 +713,13 @@ check_approved_configuration($prefix, $python, check_runtime_dependencies($prefi
 my (%pins, @argv);
 if ($mode eq 'service') {
     my $script = "$HERE/reader_bootstrap.py";
-    trusted_file($script, single('--bootstrap-sha256'), 'program_untrusted', 'program_digest_mismatch');
+    if ($APPROVED_TREE) {
+        approved_file($script, single('--bootstrap-sha256'), 'program_untrusted', 'program_digest_mismatch');
+        # 已核准的 SSD 程式樹：owner 不是依據，直譯器啟動前先證明整棵樹（含本檔與相依）等於外部釘選。
+        require_that(approved_program_digest($HERE) eq single('--program-digest'), 'program_digest_mismatch');
+    } else {
+        trusted_file($script, single('--bootstrap-sha256'), 'program_untrusted', 'program_digest_mismatch');
+    }
     $pins{reader_bootstrap} = single('--bootstrap-sha256');
     @argv = @own;
     # --bootstrap-sha256 只給本入口用，不轉交。

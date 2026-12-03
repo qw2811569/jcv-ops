@@ -10,6 +10,9 @@
   自我檢查在缺 lock 規則時拒絕。
 - DiskImageReader：設 OPS53_DISK_IMAGE=1 才跑；把程式樹複製到暫存（執行所有權的 APFS）目錄，
   以暫存 APFS 映像當來源卷，經 `reader_launch.py` 真啟動。
+- ApprovedProgramTree／HaRecordLocation／ApprovedLayoutReader（安裝相容，HA 12/3 15:0x）：已核准 SSD 程式樹要
+  工作目錄在 noowners 掛載的 `/Volumes/JCV-Projects`（OPS53_NOOWNERS_WORK，預設 worktree 的 `.tmp/OPS-53/install-compat/noowners`）；
+  HA 記錄與 socket 目錄要 TMPDIR 在執行所有權的 APFS（例如 SSD 上的映像）。都用合成位置與合成 home。
 """
 import base64
 import errno
@@ -133,17 +136,31 @@ def make_approved(base, socket_dir, program_root, program_digest, invocation, ch
     config = config_dir / 'approved.json'
     config.write_bytes(json.dumps(record, sort_keys=True).encode())
     os.chmod(config, 0o644)
-    # 合成的 HA 人工驗收記錄（只給測試用；正式記錄只由 HA 人工寫入）：核准帳號擁有、0600
-    ha_path = config_dir / 'ha-acceptance.json'
+    # 合成的 HA 人工驗收記錄（只給測試用；正式記錄只由 HA 人工寫入）：在合成 home 的
+    # .local/state/jcv-ops-reader（核准帳號、0700）下，核准帳號擁有、0600。不碰真人 home。
+    home = make_synthetic_home(base / 'home')
+    ha_path = Path(rl.ha_record_path(str(home)))
     if ha:
         write_ha_record(ha_path, synthetic_ha_record(label, hashlib.sha256(plist_bytes).hexdigest(), reclaim_label,
                                                      hashlib.sha256(reclaim_bytes).hexdigest(), program_digest,
                                                      ha_change))
     return {'config': str(config), 'agents': str(agents_dir), 'owners': sorted({0, ME}), 'label': label,
-            'ha': str(ha_path), 'plistSha': hashlib.sha256(plist_bytes).hexdigest(),
+            'ha': str(ha_path), 'home': str(home), 'plistSha': hashlib.sha256(plist_bytes).hexdigest(),
             'reclaimPlistSha': hashlib.sha256(reclaim_bytes).hexdigest(), 'reclaimLabel': reclaim_label,
             'program': program, 'account': pwd.getpwuid(ME).pw_name,
             'programs': {label: program, reclaim_label: program + ['--reclaim']}}
+
+
+def make_synthetic_home(parent, account=None):
+    """合成的核准帳號 home（只給測試用）：<parent>/<帳號>/.local/state/jcv-ops-reader，home 與中間層 0755、
+    狀態根 0700，都由本身分擁有。回傳 home。"""
+    home = Path(parent) / (account or pwd.getpwuid(ME).pw_name)
+    state = home.joinpath(*rl.HA_STATE_PARTS)
+    state.mkdir(parents=True, exist_ok=True)
+    for directory in (Path(parent), home, home / '.local', home / '.local/state'):
+        os.chmod(directory, 0o755)
+    os.chmod(state, 0o700)
+    return Path(os.path.realpath(home))
 
 
 def synthetic_ha_record(label, plist_sha, reclaim_label, reclaim_sha, program_digest, change=None):
@@ -174,7 +191,7 @@ def launch_job_text(label, uid, program, pid, path=None, kind='LaunchAgent', sta
 
 
 ORIGINAL_QUERY, ORIGINAL_IDENTITY = rl.query_launch_job, rl.process_identity
-ORIGINAL_HA_ACCEPTANCE = rl.HA_ACCEPTANCE
+ORIGINAL_APPROVED_HOME = rl.approved_home
 
 
 def record_pipe(test):
@@ -231,7 +248,7 @@ def drain(fd):
             return data
         data += block
 SEAMS = ('APPROVED_CONFIG', 'LAUNCH_AGENTS_DIR', 'APPROVED_OWNERS', 'APPROVED_ACCOUNT', 'query_launch_job',
-         'process_identity', 'HA_ACCEPTANCE')
+         'process_identity', 'approved_home', 'HA_ABOVE_HOME_OWNERS')
 
 
 def use_approved(test, location):
@@ -243,7 +260,9 @@ def use_approved(test, location):
     rl.APPROVED_ACCOUNT = location['account']
     rl.process_identity = lambda: (os.getpid(), 1)
     rl.query_launch_job = lambda label, uid: launch_job_text(label, uid, location['programs'][label], os.getpid())
-    rl.HA_ACCEPTANCE = location['ha']  # 合成的 HA 人工驗收記錄（同樣只在本測試行程內）
+    # 合成 home 下的 HA 人工驗收記錄（同樣只在本測試行程內）；home 以上各層在暫存區由本身分擁有
+    rl.approved_home = lambda uid: location['home']
+    rl.HA_ABOVE_HOME_OWNERS = frozenset(location['owners'])
     test.addCleanup(lambda: [setattr(rl, name, value) for name, value in saved.items()])
 
 
@@ -1996,7 +2015,7 @@ class EndpointPremise(Codes, unittest.TestCase):
     def test_a_ha_acceptance_record_removed_or_changed_after_start_stops_go_and_bind(self):
         # 放行條件每次都重核 HA 記錄：bind 前與送 GO 前若記錄被移走或改成不符，就拒絕
         rl.verify_endpoint_premise(self.state, endpoint_expected=False)
-        ha = Path(rl.HA_ACCEPTANCE)
+        ha = Path(rl.ha_record_path(rl.approved_home(ME)))
         saved = ha.read_bytes()
         ha.unlink()
         self.assertEqual(self.refused(False), 'ha_acceptance_missing')
@@ -2176,9 +2195,9 @@ class ApprovedConfig(Codes, unittest.TestCase):
         ha.unlink()
         write_ha_record(ha, good)
         self.check()
-        os.chmod(ha.parent, 0o775)
-        self.assertEqual(self.refused(), 'approved_config_untrusted')  # 同一個受控目錄：設定本身先被拒
-        os.chmod(ha.parent, 0o755)
+        os.chmod(ha.parent, 0o750)  # 狀態根不是恰好 0700
+        self.assertEqual(self.refused(), 'ha_acceptance_missing')
+        os.chmod(ha.parent, 0o700)
         self.check()
 
     def test_a_changed_plist_or_program_needs_a_new_ha_acceptance(self):
@@ -2186,7 +2205,7 @@ class ApprovedConfig(Codes, unittest.TestCase):
         location = self.build()
         stale = json.loads(Path(location['ha']).read_text())
         self.build(plist_change={'ThrottleInterval': 30}, ha=False)
-        write_ha_record(rl.HA_ACCEPTANCE, stale)
+        write_ha_record(rl.ha_record_path(rl.approved_home(ME)), stale)
         self.assertEqual(self.refused(), 'ha_acceptance_mismatch')
         self.build()  # 重新驗收（新記錄帶新摘要）
         self.check()
@@ -2207,7 +2226,9 @@ class ApprovedConfig(Codes, unittest.TestCase):
         self.assertEqual(Path(location['ha']).read_bytes(), before_bytes)
         source = inspect.getsource(rl)
         # 記錄路徑只在讀取函式裡被開啟（唯讀旗標）；沒有任何寫入、建立、改名到它的程式
-        self.assertEqual(source.count('HA_ACCEPTANCE'), 2)  # 定義一次、verify_ha_acceptance 讀一次
+        # 定義一次、ha_record_path 組路徑一次、read_ha_record 唯讀開啟一次；沒有舊位置常數
+        self.assertEqual(source.count('HA_RECORD_NAME'), 3)
+        self.assertNotIn('HA_ACCEPTANCE =', source)
         reader = inspect.getsource(rl.read_ha_record)
         self.assertIn('os.O_RDONLY', reader)
         for word in ('O_WRONLY', 'O_RDWR', 'O_CREAT', 'write', 'rename', 'replace'):
@@ -2220,7 +2241,9 @@ class ApprovedConfig(Codes, unittest.TestCase):
         self.build()
         rl.query_launch_job, rl.process_identity = ORIGINAL_QUERY, ORIGINAL_IDENTITY
         self.assertIn(self.refused(), {'launch_source_mismatch', 'launch_source_unverifiable'})
-        rl.HA_ACCEPTANCE = ORIGINAL_HA_ACCEPTANCE  # 正式位置：本機沒有 HA 記錄（不建立）→ 在查 launchd 之前拒絕
+        # 合成 home 沒有記錄（不碰真人 home）→ 在查 launchd 之前拒絕
+        empty = make_synthetic_home(self.base / 'empty-home')
+        rl.approved_home = lambda uid: str(empty)
         self.assertEqual(self.refused(), 'ha_acceptance_missing')
         with self.assertRaises(rb.BoundaryError) as caught:
             rl.query_launch_job('test.ops53.reader.does-not-exist', ME)
@@ -2297,6 +2320,364 @@ class ApprovedConfig(Codes, unittest.TestCase):
             record['launchAgent']['programArguments'] = program
             Path(location['config']).write_text(json.dumps(record))
             self.assertIn(self.refused(), {'approved_launch_agent_mismatch', 'approved_maintenance_mismatch'}, program[:6])
+
+
+# ---- 安裝相容（HA 12/3 15:0x）：已核准 SSD 程式樹與內碟 HA 記錄位置 -------------------------------------
+
+NOOWNERS_WORK = Path(os.environ.get('OPS53_NOOWNERS_WORK', str(HERE.parent.parent / '.tmp/OPS-53/install-compat/noowners')))
+APPROVED_SHA = '0123456789abcdef' * 2 + '01234567'  # 合成的 40 位「核准 SHA」目錄名
+
+
+def noowners_work():
+    """核准 noowners 卷（boot.APPROVED_PROGRAM_VOLUME）上的合成工作目錄；不在 macOS 或不在該卷上回 None。"""
+    if sys.platform != 'darwin' or not str(NOOWNERS_WORK).startswith(boot.APPROVED_PROGRAM_VOLUME + '/'):
+        return None
+    try:
+        NOOWNERS_WORK.mkdir(parents=True, exist_ok=True)
+        descriptor = os.open(NOOWNERS_WORK, rb.DIRECTORY_FLAGS)
+    except OSError:
+        return None
+    try:
+        return Path(os.path.realpath(NOOWNERS_WORK)) if boot._on_approved_volume(descriptor) else None
+    finally:
+        os.close(descriptor)
+
+
+def clear_acl_and_remove(path):
+    if sys.platform == 'darwin':
+        subprocess.run(['/bin/chmod', '-R', '-N', str(path)], capture_output=True)
+    shutil.rmtree(path, True)
+
+
+def add_acl(path):
+    subprocess.run(['/bin/chmod', '+a', 'everyone deny delete', str(path)], check=True)
+
+
+def remove_acl(path):
+    subprocess.run(['/bin/chmod', '-N', str(path)], check=True)
+
+
+def approved_tree(test, prefix='o53n-'):
+    """在核准 noowners 卷上建合成的「已核准程式樹」：<工作目錄>/<暫存>/runtime/jcv-ops/<40 位 SHA>，並在本測試行程內把
+    boot.APPROVED_PROGRAM_PARENT 暫時指到合成的 runtime/jcv-ops（正式位置不建立、不讀）。回傳 (base, parent, tree)。"""
+    work = noowners_work()
+    if work is None:
+        test.skipTest('需要 macOS 且工作目錄在 noowners 掛載的核准卷上')
+    base = Path(tempfile.mkdtemp(prefix=prefix, dir=work))
+    test.addCleanup(clear_acl_and_remove, base)
+    parent = base / 'runtime/jcv-ops'
+    parent.mkdir(parents=True)
+    for directory in (base, base / 'runtime', parent):
+        os.chmod(directory, 0o755)
+    saved = boot.APPROVED_PROGRAM_PARENT
+    boot.APPROVED_PROGRAM_PARENT = str(parent)
+    test.addCleanup(setattr, boot, 'APPROVED_PROGRAM_PARENT', saved)
+    return base, parent, parent / APPROVED_SHA
+
+
+def readme_independent_digest():
+    """README 安裝說明裡「預期 programDigest 的獨立產製」程式（標記後第一個 python 區塊），逐字取出。"""
+    text = (HERE / 'README.md').read_text()
+    marker = '<!-- ops53-independent-digest -->'
+    assert text.count(marker) == 1
+    block = text.split(marker, 1)[1].split('```python\n', 1)[1].split('\n```', 1)[0]
+    return block + '\n'
+
+
+def independent_digest(root):
+    result = subprocess.run([sys.executable, '-I', '-B', '-S', '-c', readme_independent_digest(), str(root)],
+                            capture_output=True, timeout=120, check=True)
+    return result.stdout.decode().strip()
+
+
+def fs_receipt(path):
+    if sys.platform != 'darwin':
+        return f'platform={sys.platform}'
+    descriptor = os.open(path, rb.DIRECTORY_FLAGS)
+    try:
+        raw = boot._darwin_statfs(descriptor)
+        return (f'type={os.fsdecode(raw.f_fstypename)} mnt={os.fsdecode(raw.f_mntonname)} flags={raw.f_flags:#x} '
+                f'MNT_IGNORE_OWNERSHIP={"set" if raw.f_flags & boot.MNT_IGNORE_OWNERSHIP else "clear"}')
+    finally:
+        os.close(descriptor)
+
+
+class ApprovedProgramTree(Codes, unittest.TestCase):
+    """已核准 SSD 程式樹（noowners 核准卷上的固定位置）：owner 不當依據；其餘完整性規則照舊；只有這個位置與卷例外。"""
+
+    def setUp(self):
+        fixed_umask(self)
+        self.base, self.parent, self.tree = approved_tree(self)
+        (self.tree / 'sub').mkdir(parents=True)
+        (self.tree / 'node_modules/dep').mkdir(parents=True)
+        (self.tree / 'a.py').write_text('a\n')
+        (self.tree / 'sub/b.mjs').write_text('b\n')
+        (self.tree / 'node_modules/dep/package.json').write_text('{}\n')
+        (self.tree / 'node_modules/.package-lock.json').write_text('{}\n')
+        sys.stderr.write(f'\n[approved tree fs] {self.tree}: {fs_receipt(self.tree)}\n')
+
+    def digest(self, root=None, uids=TRUSTED):
+        return rl.program_digest(str(root or self.tree), uids)
+
+    def test_the_approved_tree_digest_equals_the_independent_and_the_owned_copy_digest(self):
+        self.assertTrue(boot.approved_program_tree(str(self.tree)))
+        first = self.digest()
+        self.assertEqual(independent_digest(self.tree), first)
+        self.assertEqual(self.digest(), first)
+        # 同內容放在執行所有權的暫存目錄（一般規則，owner 仍是依據）：摘要相同
+        owned = Path(os.path.realpath(tempfile.mkdtemp(prefix='o53o-')))
+        self.addCleanup(shutil.rmtree, owned, True)
+        if enforced(str(owned))[1]:
+            shutil.copytree(self.tree, owned / 'prog')
+            self.assertFalse(boot.approved_program_tree(str(owned / 'prog')))
+            self.assertEqual(self.digest(owned / 'prog'), first)
+        sys.stderr.write(f'\n[approved tree digest] {first} (independent README method equal)\n')
+
+    def test_any_change_and_invalid_entries_are_refused(self):
+        first = self.digest()
+        (self.tree / 'sub/b.mjs').write_text('B\n')
+        self.assertNotEqual(self.digest(), first)
+        (self.tree / 'sub/b.mjs').write_text('b\n')
+        (self.tree / 'node_modules/dep/package.json').write_text('{ }\n')  # 相依變更
+        self.assertNotEqual(self.digest(), first)
+        (self.tree / 'node_modules/dep/package.json').write_text('{}\n')
+        self.assertEqual(self.digest(), first)
+        os.symlink('a.py', self.tree / 'link.py')
+        self.assertCode('program_tree_invalid', self.digest)
+        os.unlink(self.tree / 'link.py')
+        os.link(self.tree / 'a.py', self.base / 'other')
+        self.assertCode('program_tree_invalid', self.digest)
+        os.unlink(self.base / 'other')
+        (self.tree / '__pycache__').mkdir()
+        self.assertCode('program_tree_invalid', self.digest)
+        os.rmdir(self.tree / '__pycache__')
+        (self.tree / 'a.pyc').write_bytes(b'x')
+        self.assertCode('program_tree_invalid', self.digest)
+        os.unlink(self.tree / 'a.pyc')
+        os.mkfifo(self.tree / 'fifo')
+        self.assertCode('program_tree_invalid', self.digest)
+        os.unlink(self.tree / 'fifo')
+        self.assertEqual(self.digest(), first)
+
+    def test_writable_or_acl_entries_and_ancestors_are_refused(self):
+        first = self.digest()
+        for target, mode, restore in [(self.tree / 'a.py', 0o664, 0o644), (self.tree / 'sub', 0o775, 0o755),
+                                      (self.tree, 0o757, 0o755), (self.parent, 0o775, 0o755),
+                                      (self.base / 'runtime', 0o777, 0o755), (self.parent, 0o1777, 0o755)]:
+            os.chmod(target, mode)
+            self.assertCode('program_untrusted', self.digest)
+            os.chmod(target, restore)
+        for target in (self.tree / 'sub/b.mjs', self.tree / 'sub', self.parent):
+            add_acl(target)
+            self.assertCode('program_untrusted', self.digest)
+            remove_acl(target)
+        self.assertEqual(self.digest(), first)
+
+    def test_only_the_approved_location_on_the_approved_volume_is_exempt(self):
+        first = self.digest()
+        # 名稱不是 40 位小寫十六進位、或不在核准的 runtime/jcv-ops 下：照一般規則（noowners 卷 → 拒絕）
+        for name in ('not-a-sha', APPROVED_SHA.upper(), APPROVED_SHA[:-1], APPROVED_SHA + '0'):
+            moved = self.parent / name
+            os.rename(self.tree, moved)
+            self.assertFalse(boot.approved_program_tree(str(moved)))
+            self.assertCode('program_untrusted', self.digest, moved)
+            os.rename(moved, self.tree)
+        elsewhere = self.base / 'elsewhere'
+        elsewhere.mkdir(mode=0o755)
+        os.rename(self.tree, elsewhere / APPROVED_SHA)
+        self.assertCode('program_untrusted', self.digest, elsewhere / APPROVED_SHA)
+        os.rename(elsewhere / APPROVED_SHA, self.tree)
+        # 核准卷名稱不符（同一位置、但程式寫死的卷不是它）：不例外
+        saved = boot.APPROVED_PROGRAM_VOLUME
+        boot.APPROVED_PROGRAM_VOLUME = '/Volumes/JCV-Projects-Other'
+        try:
+            self.assertFalse(boot.approved_program_tree(str(self.tree)))
+            self.assertCode('program_untrusted', self.digest)
+        finally:
+            boot.APPROVED_PROGRAM_VOLUME = saved
+        # 經 symlink 的別名路徑：不是實際路徑，不例外
+        alias = self.base / 'alias'
+        os.symlink(self.parent, alias)
+        self.assertCode('program_untrusted', self.digest, alias / APPROVED_SHA)
+        self.assertEqual(self.digest(), first)
+
+    def test_a_location_match_on_an_ownership_enforcing_volume_keeps_the_owner_rules(self):
+        owned = Path(os.path.realpath(tempfile.mkdtemp(prefix='o53o-')))
+        self.addCleanup(shutil.rmtree, owned, True)
+        if not enforced(str(owned))[1]:
+            self.skipTest('暫存目錄所在檔案系統不執行所有權')
+        os.chmod(owned, 0o755)
+        (owned / 'runtime/jcv-ops').mkdir(parents=True)
+        shutil.copytree(self.tree, owned / 'runtime/jcv-ops' / APPROVED_SHA)
+        boot.APPROVED_PROGRAM_PARENT = str(owned / 'runtime/jcv-ops')
+        tree = owned / 'runtime/jcv-ops' / APPROVED_SHA
+        self.assertFalse(boot.approved_program_tree(str(tree)))
+        self.assertEqual(self.digest(tree), independent_digest(tree))
+        if ME != 0:
+            self.assertCode('program_untrusted', self.digest, tree, (0,))  # owner 仍是依據
+
+    def test_shared_trust_rules_and_runtime_checks_are_not_relaxed(self):
+        descriptor = os.open(self.tree / 'a.py', os.O_RDONLY)
+        try:
+            with self.assertRaises(boot.Refused):
+                boot.trusted(descriptor, TRUSTED, 'x')  # 共用 trusted()：noowners 仍拒絕
+        finally:
+            os.close(descriptor)
+        with self.assertRaises(boot.Refused) as caught:
+            boot.runtime_digest(str(self.tree), TRUSTED)  # runtime 前綴仍要所有權
+        self.assertEqual(caught.exception.code, 'runtime_untrusted')
+        os.chmod(self.tree / 'a.py', 0o755)
+        self.assertCode('runtime_untrusted', rl.verify_executable, str(self.tree / 'a.py'), sha_file(self.tree / 'a.py'),
+                        TRUSTED)
+        with self.assertRaises(boot.Refused):
+            boot.open_trusted_directory(str(self.tree), TRUSTED, 'x')
+
+
+class HaRecordLocation(Codes, unittest.TestCase):
+    """HA 人工驗收記錄只讀 <核准帳號真實 home>/.local/state/jcv-ops-reader/ 下的 0600 記錄（合成 home；不碰真人 home）。"""
+
+    def setUp(self):
+        fixed_umask(self)
+        self.base = Path(os.path.realpath(tempfile.mkdtemp(prefix='o53h-')))
+        self.addCleanup(clear_acl_and_remove, self.base)
+        os.chmod(self.base, 0o755)
+        if not enforced(str(self.base))[1]:
+            self.skipTest('暫存目錄所在檔案系統不執行所有權')
+        self.home = make_synthetic_home(self.base / 'home')
+        self.state = self.home.joinpath(*rl.HA_STATE_PARTS)
+        self.record = Path(rl.ha_record_path(str(self.home)))
+        self.data = json.dumps({'synthetic': True}).encode()
+        write_ha_record(self.record, self.data)
+        saved = rl.HA_ABOVE_HOME_OWNERS
+        rl.HA_ABOVE_HOME_OWNERS = frozenset({0, ME})  # 暫存區的 home 以上各層由本身分擁有（正式是 root）
+        self.addCleanup(setattr, rl, 'HA_ABOVE_HOME_OWNERS', saved)
+        sys.stderr.write(f'\n[ha state fs] {self.state}: {fs_receipt(self.state)}\n')
+
+    def read(self, home=None, uid=ME):
+        return rl.read_ha_record(str(home or self.home), uid)
+
+    def test_the_record_is_read_only_from_the_state_root_under_the_home(self):
+        self.assertEqual(self.record, self.home / '.local/state/jcv-ops-reader/ops53-reader-ha-acceptance.json')
+        before = os.stat(self.record)
+        listing = sorted(os.listdir(self.state))
+        self.assertEqual(self.read(), self.data)
+        after = os.stat(self.record)
+        self.assertEqual((before.st_ino, before.st_mtime_ns, before.st_size), (after.st_ino, after.st_mtime_ns, after.st_size))
+        self.assertEqual(sorted(os.listdir(self.state)), listing)
+
+    def test_the_home_comes_from_the_account_database_not_the_environment(self):
+        saved_pwd, saved_home = rl.pwd, os.environ.get('HOME')
+        self.addCleanup(setattr, rl, 'pwd', saved_pwd)
+        self.addCleanup(lambda: os.environ.__setitem__('HOME', saved_home) if saved_home is not None
+                        else os.environ.pop('HOME', None))
+        entries = {rl.APPROVED_ACCOUNT: SimpleNamespace(pw_uid=ME, pw_dir=str(self.home))}
+
+        def getpwnam(name):
+            return entries[name]
+        rl.pwd = SimpleNamespace(getpwnam=getpwnam)
+        os.environ['HOME'] = str(self.base / 'elsewhere')
+        self.assertEqual(rl.approved_home(ME), str(self.home))  # 不看 $HOME
+        self.assertCode('ha_acceptance_missing', rl.approved_home, ME + 1)  # 核准帳號不是執行身分
+        alias = self.base / 'alias-home'
+        os.symlink(self.home, alias)
+        for bad in (str(alias), 'relative/home', str(self.home) + '/', str(self.home) + '/../home/x', '/'):
+            entries[rl.APPROVED_ACCOUNT] = SimpleNamespace(pw_uid=ME, pw_dir=bad)
+            self.assertCode('ha_acceptance_missing', rl.approved_home, ME)
+        entries.clear()
+        self.assertCode('ha_acceptance_missing', rl.approved_home, ME)  # 系統沒有核准帳號
+        import inspect
+        source = inspect.getsource(rl.approved_home) + inspect.getsource(rl.read_ha_record)
+        for word in ('environ', 'expanduser', "'HOME'", 'getenv', 'sys.argv'):
+            self.assertNotIn(word, source)
+
+    def test_a_missing_record_or_one_only_at_the_legacy_location_is_refused(self):
+        legacy = self.base / 'Library/Application Support/jcv-ops'
+        legacy.mkdir(parents=True)
+        write_ha_record(legacy / 'ops53-reader-ha-acceptance.json', self.data)
+        self.record.unlink()
+        self.assertCode('ha_acceptance_missing', self.read)
+        self.assertFalse(self.record.exists())  # 不從舊位置搬、不自行建立
+        shutil.rmtree(self.state)
+        self.assertCode('ha_acceptance_missing', self.read)
+        self.assertFalse(self.state.exists())    # 狀態根也不自行建立
+        import inspect
+        self.assertNotIn('/Library/Application Support/jcv-ops/ops53-reader-ha-acceptance.json\'',
+                         inspect.getsource(rl))
+
+    def test_wrong_owner_mode_type_symlink_or_link_is_refused(self):
+        self.assertCode('ha_acceptance_missing', self.read, uid=ME + 1)
+        for mode in (0o750, 0o755, 0o711, 0o500, 0o1700):
+            os.chmod(self.state, mode)
+            self.assertCode('ha_acceptance_missing', self.read)
+        os.chmod(self.state, 0o700)
+        for mode in (0o644, 0o640, 0o400, 0o700):
+            os.chmod(self.record, mode)
+            self.assertCode('ha_acceptance_missing', self.read)
+        os.chmod(self.record, 0o600)
+        self.assertEqual(self.read(), self.data)
+        # 狀態根、.local、home 是 symlink；home 路徑經過 symlink
+        real_state = self.state.with_name('real-reader')
+        os.rename(self.state, real_state)
+        os.symlink(real_state.name, self.state)
+        self.assertCode('ha_acceptance_missing', self.read)
+        os.unlink(self.state)
+        os.rename(real_state, self.state)
+        real_local = self.home / 'real-local'
+        os.rename(self.home / '.local', real_local)
+        os.symlink('real-local', self.home / '.local')
+        self.assertCode('ha_acceptance_missing', self.read)
+        os.unlink(self.home / '.local')
+        os.rename(real_local, self.home / '.local')
+        alias = self.base / 'alias-home'
+        os.symlink(self.home, alias)
+        self.assertCode('ha_acceptance_missing', self.read, alias)
+        # 記錄是 symlink、第二個連結、FIFO（不阻塞）、目錄
+        outside = self.base / 'outside.json'
+        write_ha_record(outside, self.data)
+        self.record.unlink()
+        os.symlink(outside, self.record)
+        self.assertCode('ha_acceptance_missing', self.read)
+        self.record.unlink()
+        os.link(outside, self.record)
+        self.assertCode('ha_acceptance_missing', self.read)
+        self.record.unlink()
+        os.mkfifo(self.record, 0o600)
+        self.assertCode('ha_acceptance_missing', self.read)
+        self.record.unlink()
+        self.record.mkdir(mode=0o700)
+        self.assertCode('ha_acceptance_missing', self.read)
+        self.record.rmdir()
+        write_ha_record(self.record, self.data)
+        self.assertEqual(self.read(), self.data)
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'macOS ACL（chmod +a）')
+    def test_untrusted_ancestors_and_extended_acls_are_refused(self):
+        rl.HA_ABOVE_HOME_OWNERS = frozenset({0})  # 正式值：home 以上各層要 root 擁有；暫存區由本身分擁有 → 拒絕
+        self.assertCode('ha_acceptance_missing', self.read)
+        rl.HA_ABOVE_HOME_OWNERS = frozenset({0, ME})
+        for target in (self.base / 'home', self.home, self.home / '.local', self.home / '.local/state'):
+            os.chmod(target, 0o775)
+            self.assertCode('ha_acceptance_missing', self.read)
+            os.chmod(target, 0o757)
+            self.assertCode('ha_acceptance_missing', self.read)
+            os.chmod(target, 0o755)
+        for target in (self.home, self.home / '.local', self.state, self.record):
+            add_acl(target)
+            self.assertCode('ha_acceptance_missing', self.read)
+            remove_acl(target)
+        self.assertEqual(self.read(), self.data)
+
+    def test_a_state_root_without_ownership_enforcement_is_refused(self):
+        work = noowners_work()
+        if work is None:
+            self.skipTest('需要 noowners 卷上的工作目錄')
+        base = Path(tempfile.mkdtemp(prefix='o53h-', dir=work))
+        self.addCleanup(clear_acl_and_remove, base)
+        os.chmod(base, 0o755)
+        home = make_synthetic_home(base / 'home')
+        write_ha_record(rl.ha_record_path(str(home)), self.data)
+        sys.stderr.write(f'\n[ha state fs noowners] {home}: {fs_receipt(home)}\n')
+        self.assertCode('ha_acceptance_missing', self.read, home)
 
 
 class Reclaim(Codes, unittest.TestCase):
@@ -3958,7 +4339,12 @@ def job(label):
             '\targuments = {\n%s\t}\n\tdomain = gui/%d [1]\n\tpid = %d\n}\n'
             % (os.geteuid(), label, settings['agents'], label, program[0], args, os.geteuid(), os.getpid()))
 rl.query_launch_job = lambda label, uid: job(label)
-rl.HA_ACCEPTANCE = settings['ha']  # 合成的 HA 人工驗收記錄（正式記錄只由 HA 人工寫入）
+# 合成 home 下的 HA 人工驗收記錄（正式記錄只由 HA 人工寫入；不碰真人 home）
+rl.approved_home = lambda uid: settings['home']
+rl.HA_ABOVE_HOME_OWNERS = frozenset(settings['owners'])
+import reader_bootstrap as boot
+if settings.get('approvedParent'):  # 合成的已核准 SSD 程式樹位置（只在本測試行程內）
+    boot.APPROVED_PROGRAM_PARENT = settings['approvedParent']
 rl.process_identity = lambda: (os.getpid(), 1)
 sys.exit(rl.main(sys.argv[2:]))
 """
@@ -4041,7 +4427,8 @@ class DiskImageReader(Codes, unittest.TestCase):
                 '--node', self.node, '--node-sha256', node_sha or sha_file(self.node), '--python', self.python,
                 '--python-sha256', sha_file(self.python), '--python-prefix', self.prefix,
                 '--python-prefix-digest', self.prefix_digest, '--program-digest', digest or self.digest]
-        self.approved = make_approved(self.base / 'approved', self.socket_dir, self.program, digest or self.digest, base,
+        self.approved = make_approved(getattr(self, 'approved_dir', self.base / 'approved'), self.socket_dir, self.program,
+                                      digest or self.digest, base,
                                       bootstrap_sha=sha_file(self.program / 'reader_bootstrap.py'))
         use_approved(self, self.approved)  # 本測試行程內的 prepare()/supervise() 也看同一份合成設定
         return base + list(extra)
@@ -4055,7 +4442,8 @@ class DiskImageReader(Codes, unittest.TestCase):
                     '--bootstrap-sha256', bootstrap_sha or sha_file(self.program / 'reader_bootstrap.py')]
         # 其餘真卷測試：以同一個核准 runtime 直接執行 launcher，只把核准設定的位置與保管者指向合成 fixture。
         return [self.python, '-I', '-B', '-S', '-c', LAUNCH_WRAPPER,
-                json.dumps({**self.approved, 'root': str(self.program)}), *arguments_]
+                json.dumps({**self.approved, 'root': str(self.program),
+                            'approvedParent': getattr(self, 'approved_parent', None)}), *arguments_]
 
     def launch(self, mount, uuid, **options):
         child = subprocess.Popen(self.argv(mount, uuid, **options), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -4357,6 +4745,188 @@ class DiskImageReader(Codes, unittest.TestCase):
         child.communicate(timeout=30)
         self.assertEqual(child.returncode, 0)
         self.assertTrue(self.socket.exists())
+
+
+class ApprovedLayoutReader(DiskImageReader):
+    """等價分盤（HA 12/3 14:0x）：程式樹是 noowners 核准卷（SSD）上「已核准 SSD 程式樹」位置的合成複本；HA 記錄與
+    socket 目錄在執行所有權的合成 APFS（SSD 上的映像）裡的合成 home 下。繼承 DiskImageReader 的全部案例（真服務、
+    來源卷、runtime、殘留端點、持鎖回收、入口鏈釘選），另加分盤專屬的正反例。
+
+    替身：入口與 bootstrap 複本裡寫死的 APPROVED_PROGRAM_PARENT 改成合成位置（只改這一行；測試行程內的 boot 同樣
+    改指）；home 以合成目錄代替真人 home；root 核准設定、plist、launchd 紀錄沿用 DiskImageReader 的合成 fixture。"""
+
+    def setUp(self):
+        super().setUp()
+        work = noowners_work()
+        if work is None:
+            self.skipTest('需要 noowners 核准卷上的工作目錄')
+        base = Path(tempfile.mkdtemp(prefix='o53p-', dir=work))
+        self.addCleanup(clear_acl_and_remove, base)
+        parent = base / 'runtime/jcv-ops'
+        parent.mkdir(parents=True)
+        for directory in (base, base / 'runtime', parent):
+            os.chmod(directory, 0o755)
+        self.approved_parent = str(parent)
+        saved = boot.APPROVED_PROGRAM_PARENT
+        boot.APPROVED_PROGRAM_PARENT = self.approved_parent
+        self.addCleanup(setattr, boot, 'APPROVED_PROGRAM_PARENT', saved)
+        self.program = parent / APPROVED_SHA
+        shutil.copytree(HERE, self.program, symlinks=True, ignore=shutil.ignore_patterns('__pycache__', '.tmp'))
+        for name in ('reader_entry.pl', 'reader_bootstrap.py'):
+            path = self.program / name
+            text = path.read_text()
+            original = "'/Volumes/JCV-Projects/runtime/jcv-ops'"
+            self.assertEqual(text.count(original), 1, name)
+            path.write_text(text.replace(original, repr(self.approved_parent)))
+        self.assertTrue(boot.approved_program_tree(str(self.program)))
+        self.digest = rl.program_digest(str(self.program), TRUSTED)
+        self.assertEqual(self.digest, independent_digest(self.program))
+        self.approved_dir = self.base / 'a'
+        self.home = self.approved_dir / 'home' / pwd.getpwuid(ME).pw_name
+        self.socket_dir = self.home.joinpath(*rl.HA_STATE_PARTS, 'socket')
+        self.socket = self.socket_dir / 'reader.sock'
+        self.assertLessEqual(len(os.fsencode(str(self.socket))), rl.SUN_PATH_MAX)
+        sys.stderr.write(f'\n[layout receipt] program={self.program}: {fs_receipt(self.program)}; '
+                         f'approved={boot.approved_program_tree(str(self.program))}; programDigest={self.digest}; '
+                         f'state base={self.base}: {fs_receipt(self.base)}\n')
+
+    def state_root(self):
+        return self.home.joinpath(*rl.HA_STATE_PARTS)
+
+    def sandboxed_chain(self, argv):
+        """在拒絕 exec /usr/bin/arch 的 sandbox 下跑正式入口鏈：perl 入口全部通過就只剩 exec 失敗（exec_failed）；
+        若 perl 入口自己拒絕，就是它的拒絕碼（證明拒絕發生在任何 Python 載入前）。"""
+        profile = '(version 1)\n(allow default)\n(deny process-exec (literal "/usr/bin/arch"))\n'
+        result = subprocess.run([SANDBOX, '-p', profile, *argv], capture_output=True, timeout=180)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        return result.stderr.decode().strip().splitlines()[-1]
+
+    def test_the_approved_layout_full_chain_and_early_perl_digest(self):
+        mount, uuid = self.attach(self.image('first'))
+        write_fixture(Path(mount))
+        before = fingerprint(mount)
+        chain = self.argv(mount, uuid, chain=True)
+        # perl → bootstrap → launcher：程式樹各關都通過，到 launcher 讀寫死的 root 核准設定才拒絕（正式位置沒有）
+        self.assertEqual(self.refused(mount, uuid, chain=True), 'READER_LAUNCH_REFUSED approved_config_untrusted')
+        self.assertEqual(self.sandboxed_chain(chain), 'READER_LAUNCH_REFUSED exec_failed')
+        launcher_args = self.launcher_args(mount, uuid)
+        direct = [self.python, '-I', '-B', '-S', str(self.program / 'reader_bootstrap.py'), *launcher_args]
+        result = subprocess.run(direct, capture_output=True, timeout=180, env={})
+        self.assertEqual(result.stderr.decode().strip().splitlines()[-1], 'READER_LAUNCH_REFUSED approved_config_untrusted')
+        cases = [('reader_service.py', lambda p: p.write_bytes(p.read_bytes() + b'\n'), 'program_digest_mismatch'),
+                 ('upstream/node_modules/fast-uri/package.json', lambda p: p.write_bytes(p.read_bytes() + b' '),
+                  'program_digest_mismatch'),
+                 ('extra.txt', lambda p: p.write_text('x'), 'program_digest_mismatch'),
+                 ('link.py', lambda p: os.symlink('reader_service.py', p), 'program_tree_invalid')]
+        for relative, mutate, code in cases:
+            path = self.program / relative
+            saved = path.read_bytes() if path.exists() else None
+            mutate(path)
+            try:
+                self.assertEqual(self.sandboxed_chain(chain), f'READER_LAUNCH_REFUSED {code}', relative)  # perl 先擋
+                result = subprocess.run(direct, capture_output=True, timeout=180, env={})
+                self.assertEqual(result.stderr.decode().strip().splitlines()[-1], f'READER_LAUNCH_REFUSED {code}', relative)
+                self.assertEqual(self.refused(mount, uuid), f'READER_LAUNCH_REFUSED {code}', relative)  # launcher 也擋
+            finally:
+                path.unlink()
+                if saved is not None:
+                    path.write_bytes(saved)
+        # bootstrap 被換（釘選不符）：perl 在 bootstrap 檔就拒絕
+        self.assertEqual(self.sandboxed_chain(self.argv(mount, uuid, chain=True, bootstrap_sha='0' * 64)),
+                         'READER_LAUNCH_REFUSED program_digest_mismatch')
+        # 釘選本身不符（plist 的 --program-digest 與樹不同）：三關都拒絕
+        self.assertEqual(self.sandboxed_chain(self.argv(mount, uuid, chain=True, digest='1' * 64)),
+                         'READER_LAUNCH_REFUSED program_digest_mismatch')
+        self.assertEqual(self.refused(mount, uuid, digest='1' * 64), 'READER_LAUNCH_REFUSED program_digest_mismatch')
+        # 程式樹搬離核准位置（同卷、名稱不是核准 SHA）：照一般規則，入口在 noowners 上拒絕
+        moved = self.program.with_name('not-approved')
+        os.rename(self.program, moved)
+        self.addCleanup(lambda: moved.exists() and os.rename(moved, self.program))
+        argv = [*CLEAN, PERL, str(moved / 'reader_entry.pl'), 'service', *launcher_args,
+                '--bootstrap-sha256', sha_file(moved / 'reader_bootstrap.py')]
+        result = subprocess.run(argv, capture_output=True, timeout=180)
+        self.assertEqual(result.stderr.decode().strip().splitlines()[-1], 'READER_LAUNCH_REFUSED ownership_not_enforced')
+        os.rename(moved, self.program)
+        self.assertFalse(self.socket_dir.exists())
+        self.assertEqual(fingerprint(mount), before)
+
+    def test_ha_record_location_and_plist_changes_refuse_before_bind_and_before_the_reclaim_lock(self):
+        mount, uuid = self.attach(self.image('first'))
+        write_fixture(Path(mount))
+        before = fingerprint(mount)
+        argv = self.argv(mount, uuid)
+        reclaim = self.argv(mount, uuid, '--reclaim')
+        record = Path(self.approved['ha'])
+        self.assertEqual(record, self.state_root() / rl.HA_RECORD_NAME)
+        good = record.read_bytes()
+        sys.stderr.write(f'\n[ha record] {record}: mode={oct(stat.S_IMODE(os.lstat(record).st_mode))} '
+                         f'state={oct(stat.S_IMODE(os.lstat(self.state_root()).st_mode))} {fs_receipt(self.state_root())}\n')
+
+        def refused(command, expected):
+            result = subprocess.run(command, capture_output=True, timeout=180)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertEqual(result.stderr.decode().strip().splitlines()[-1], expected)
+            self.assertFalse(self.socket_dir.exists())  # 沒有建立 socket 目錄、沒有取鎖、沒有 bind
+            self.assertEqual(fingerprint(mount), before)
+        # 只有舊位置（合成的 /Library 對應位置）有記錄：拒絕，不 fallback
+        legacy = self.approved_dir / 'config' / 'ops53-reader-ha-acceptance.json'
+        write_ha_record(legacy, good)
+        record.unlink()
+        refused(argv, 'READER_LAUNCH_REFUSED ha_acceptance_missing')
+        refused(reclaim, 'READER_RECLAIM_REFUSED ha_acceptance_missing')
+        # 狀態根不是 0700、記錄不是 0600、記錄是 symlink：拒絕
+        write_ha_record(record, good)
+        os.chmod(self.state_root(), 0o750)
+        refused(argv, 'READER_LAUNCH_REFUSED ha_acceptance_missing')
+        refused(reclaim, 'READER_RECLAIM_REFUSED ha_acceptance_missing')
+        os.chmod(self.state_root(), 0o700)
+        os.chmod(record, 0o640)
+        refused(argv, 'READER_LAUNCH_REFUSED ha_acceptance_missing')
+        record.unlink()
+        os.symlink(legacy, record)
+        refused(argv, 'READER_LAUNCH_REFUSED ha_acceptance_missing')
+        record.unlink()
+        # plist 改動（root 核准設定也跟著更新）但 HA 記錄是舊的：拒絕，必須重新人工驗收
+        write_ha_record(record, good)
+        config = Path(self.approved['config'])
+        saved_config = config.read_bytes()
+        plist_path = Path(self.approved['agents']) / f"{self.approved['label']}.plist"
+        saved_plist = plist_path.read_bytes()
+        changed = plistlib.loads(saved_plist)
+        changed['ThrottleInterval'] = 30
+        plist_path.write_bytes(plistlib.dumps(changed))
+        data = json.loads(saved_config)
+        data['launchAgent']['plistSha256'] = sha_file(plist_path)
+        config.write_bytes(json.dumps(data, sort_keys=True).encode())
+        refused(argv, 'READER_LAUNCH_REFUSED ha_acceptance_mismatch')
+        refused(reclaim, 'READER_RECLAIM_REFUSED ha_acceptance_mismatch')
+        plist_path.write_bytes(saved_plist)
+        config.write_bytes(saved_config)
+        # 相符：真服務在分盤下就緒、服務、停止；持鎖回收殘留端點
+        check = subprocess.run(self.argv(mount, uuid, '--check-only'), capture_output=True, timeout=180)
+        self.assertEqual(check.returncode, 0, check.stderr)
+        receipt = json.loads(check.stdout)
+        self.assertEqual(receipt['programDigest'], self.digest)
+        sys.stderr.write(f'\n[approved layout check-only receipt] {json.dumps(receipt, sort_keys=True)}\n')
+        child = self.launch(mount, uuid)
+        info, directory = os.lstat(self.socket), os.lstat(self.socket_dir)
+        self.assertEqual((stat.S_IMODE(info.st_mode), stat.S_IMODE(directory.st_mode), directory.st_uid), (0o660, 0o700, ME))
+        self.assertNotEqual(self.ask('status'), 'MONITOR_READER_UNAVAILABLE')
+        # 執行中把 HA 記錄移走：新的回收呼叫在取鎖前就拒絕，端點不動
+        record.unlink()
+        result = subprocess.run(reclaim, capture_output=True, timeout=180)
+        self.assertEqual(result.stderr.decode().strip().splitlines()[-1], 'READER_RECLAIM_REFUSED ha_acceptance_missing')
+        write_ha_record(record, good)
+        child.send_signal(signal.SIGTERM)
+        child.communicate(timeout=30)
+        self.assertEqual(child.returncode, 0)
+        self.assertTrue(stat.S_ISSOCK(os.lstat(self.socket).st_mode))
+        result = subprocess.run(reclaim, capture_output=True, timeout=180)
+        self.assertEqual((result.returncode, result.stderr.decode().strip().splitlines()[-1]),
+                         (0, 'MONITOR_READER_RECLAIM stale_removed'))
+        self.assertEqual(record.read_bytes(), good)  # 程式沒有改寫記錄
+        self.assertEqual(fingerprint(mount), before)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

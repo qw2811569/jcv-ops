@@ -16,6 +16,13 @@
 
 信任前提：所在檔案系統執行所有權（macOS 只收 APFS 且未設 MNT_IGNORE_OWNERSHIP）、owner 在信任
 集合、沒有延伸 ACL、group／other 不可寫（root 擁有的 sticky 目錄例外，不得是最後一層）。
+
+唯一例外（HA 12/3 14:0x／15:0x 裁決）：**已核准的 SSD 程式樹**——實際路徑恰好是
+`APPROVED_PROGRAM_PARENT/<40 位小寫十六進位 SHA>`，而且所在卷就是以 noowners 掛載在 `APPROVED_PROGRAM_VOLUME`
+的 APFS。只對這種程式樹，owner 不當安全依據（noowners 卷回報的 owner 是合成值）；其餘規則照舊：從 `/` 逐層
+`O_NOFOLLOW`，卷以上各層照信任前提驗，卷內每層與樹內每項都在同一個卷、無延伸 ACL、group／other 不可寫（無 sticky
+例外）、沒有 symlink／hard link／特殊檔／bytecode 快取。完整性只靠整棵樹摘要等於外部釘選的 `--program-digest`
+（root 保管的 plist；launcher 另核 root 核准設定與 HA 記錄）。不放寬 `trusted()`，也不放寬其他路徑或卷。
 """
 import ctypes
 import errno
@@ -29,6 +36,10 @@ UNKNOWN_UID = 99
 MNT_IGNORE_OWNERSHIP = 0x00200000
 LINUX_OWNERSHIP_TYPES = frozenset({0xEF53, 0x58465342, 0x9123683E, 0x01021994})
 HERE = os.path.dirname(os.path.realpath(__file__))
+# 已核准 SSD 程式樹的固定位置（HA 12/3 14:0x）：不取自參數或環境。
+APPROVED_PROGRAM_VOLUME = '/Volumes/JCV-Projects'
+APPROVED_PROGRAM_PARENT = '/Volumes/JCV-Projects/runtime/jcv-ops'
+_HEX40 = frozenset('0123456789abcdef')
 
 
 class Refused(RuntimeError):
@@ -54,19 +65,31 @@ class _Statfs(ctypes.Structure):
                 ('f_reserved', ctypes.c_uint32 * 7)]
 
 
+def _darwin_statfs(descriptor):
+    """macOS 的 fstatfs；查不到回 None（呼叫端一律當作無法證明）。"""
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        if ctypes.sizeof(_Statfs) != 2168:
+            return None
+        try:
+            function = libc['fstatfs$INODE64']
+        except AttributeError:
+            function = libc.fstatfs
+        function.argtypes = [ctypes.c_int, ctypes.POINTER(_Statfs)]
+        result = _Statfs()
+        if function(descriptor, ctypes.byref(result)) != 0:
+            return None
+        return result
+    except (OSError, AttributeError):
+        return None
+
+
 def ownership_enforced(descriptor):
     try:
         libc = ctypes.CDLL(None, use_errno=True)
         if sys.platform == 'darwin':
-            if ctypes.sizeof(_Statfs) != 2168:
-                return False
-            try:
-                function = libc['fstatfs$INODE64']
-            except AttributeError:
-                function = libc.fstatfs
-            function.argtypes = [ctypes.c_int, ctypes.POINTER(_Statfs)]
-            result = _Statfs()
-            if function(descriptor, ctypes.byref(result)) != 0:
+            result = _darwin_statfs(descriptor)
+            if result is None:
                 return False
             return os.fsdecode(result.f_fstypename) == 'apfs' and not result.f_flags & MNT_IGNORE_OWNERSHIP
         if sys.platform.startswith('linux'):
@@ -182,11 +205,97 @@ def resolve_within(root, link, depth):
     return walk_within(root, os.path.dirname(link), target, depth)
 
 
-def tree_digest(root, uids, code, allow_symlinks=False):
+# ---- 已核准的 SSD 程式樹（noowners 卷；HA 12/3 裁決）--------------------------------------------
+
+def approved_program_location(root):
+    """字串層：root 恰好是 APPROVED_PROGRAM_PARENT/<40 位小寫十六進位>。"""
+    if not (isinstance(root, str) and root.startswith('/') and os.path.normpath(root) == root):
+        return False
+    name = os.path.basename(root)
+    return os.path.dirname(root) == APPROVED_PROGRAM_PARENT and len(name) == 40 and set(name) <= _HEX40
+
+
+def _on_approved_volume(descriptor):
+    """fd 所在檔案系統就是以 noowners 掛載在 APPROVED_PROGRAM_VOLUME 的 APFS。"""
+    if sys.platform != 'darwin':
+        return False
+    result = _darwin_statfs(descriptor)
+    return (result is not None and os.fsdecode(result.f_fstypename) == 'apfs'
+            and bool(result.f_flags & MNT_IGNORE_OWNERSHIP)
+            and os.fsdecode(result.f_mntonname) == APPROVED_PROGRAM_VOLUME)
+
+
+def approved_program_tree(root):
+    """root 是否為「已核准 SSD 程式樹」：位置相符，且實際所在卷是 noowners 掛載的核准卷。只決定用哪一套驗證；
+    兩套都會從 `/` 逐層重驗。位置相符但卷有執行所有權時照一般規則（owner 仍是依據）。"""
+    if not approved_program_location(root):
+        return False
+    try:
+        descriptor = os.open(root, DIRECTORY_FLAGS)
+    except OSError:
+        return False
+    try:
+        return _on_approved_volume(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _approved_level(descriptor, volume_dev, code):
+    """核准卷內的一層或一項：同一個卷、無延伸 ACL、group／other 不可寫（不接受 sticky 例外）。owner 不看。"""
+    try:
+        info = os.fstat(descriptor)
+    except OSError:
+        raise Refused(code)
+    require(_on_approved_volume(descriptor) and info.st_dev == volume_dev, code)
+    require(not has_acl(descriptor) and not info.st_mode & 0o022, code)
+    return info
+
+
+def open_approved_program_root(root, uids, code):
+    """從 `/` 逐層 O_NOFOLLOW 開到已核准的程式樹根：核准卷以上各層照信任前提（owner、所有權、ACL、權限），
+    核准卷的掛載點與其下各層照 _approved_level。回傳（樹根 fd, 核對單項的函式）。"""
+    require(approved_program_location(root), code)
+    current = os.open('/', DIRECTORY_FLAGS)
+    volume_dev = None
+    try:
+        path = ''
+        parts = [part for part in root.split('/') if part]
+        trusted(current, uids, code, last=False)
+        for part in parts:
+            try:
+                child = os.open(part, DIRECTORY_FLAGS, dir_fd=current)
+            except OSError:
+                raise Refused(code)
+            os.close(current)
+            current = child
+            path += '/' + part
+            if path == APPROVED_PROGRAM_VOLUME:
+                require(_on_approved_volume(current), code)
+                volume_dev = os.fstat(current).st_dev
+            if volume_dev is None:
+                trusted(current, uids, code, last=False)
+            else:
+                _approved_level(current, volume_dev, code)
+        require(volume_dev is not None, code)
+    except BaseException:
+        os.close(current)
+        raise
+    return current, lambda descriptor, last: _approved_level(descriptor, volume_dev, code)
+
+
+def tree_digest(root, uids, code, allow_symlinks=False, approved=False):
     """整棵樹的摘要：sha256(concat(相對路徑 NUL 內容 sha256（symlink 為 'link:'＋目標） LF))，依名稱排序。
     每個目錄與檔都驗信任前提；symlink 只在 allow_symlinks 時接受：核 owner，且實際目標存在、在樹內。
+    approved=True（只供已核准的 SSD 程式樹，不與 allow_symlinks 併用）：改以 _approved_level 驗每一項，摘要演算法不變。
     （reader_entry.pl 以同一演算法在直譯器啟動前先算一次。）"""
-    top = open_trusted_directory(root, uids, code)
+    if approved:
+        require(not allow_symlinks, code)
+        top, check = open_approved_program_root(root, uids, code)
+    else:
+        top = open_trusted_directory(root, uids, code)
+
+        def check(descriptor, last):
+            return trusted(descriptor, uids, code, last=last)
     lines = []
 
     def walk(directory, prefix):
@@ -197,7 +306,7 @@ def tree_digest(root, uids, code, allow_symlinks=False):
                 require(allow_symlinks or name != '__pycache__', 'program_tree_invalid')
                 child = os.open(name, DIRECTORY_FLAGS, dir_fd=directory)
                 try:
-                    trusted(child, uids, code, last=False)
+                    check(child, False)
                     walk(child, relative + '/')
                 finally:
                     os.close(child)
@@ -206,7 +315,8 @@ def tree_digest(root, uids, code, allow_symlinks=False):
                 require(allow_symlinks or not name.endswith(('.pyc', '.pyo')), 'program_tree_invalid')
                 handle = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0), dir_fd=directory)
                 try:
-                    held = trusted(handle, uids, code)
+                    held = check(handle, True)
+                    require(stat.S_ISREG(held.st_mode), code)  # 開啟後的實體仍是一般檔（不是換上來的別種項目）
                     require(held.st_nlink == 1 or allow_symlinks, 'program_tree_invalid')
                     lines.append(f'{relative}\0{_hash_fd(handle)}\n')
                 finally:
@@ -229,7 +339,9 @@ def tree_digest(root, uids, code, allow_symlinks=False):
 
 
 def program_digest(root, uids):
-    return tree_digest(root, uids, 'program_untrusted')
+    """程式樹摘要。一般程式樹照信任前提（含 owner）；已核准的 SSD 程式樹（noowners 核准卷上的固定位置）改用
+    approved 規則。摘要演算法與輸出兩者相同；是否可放行仍由呼叫端與外部釘選逐字比對決定。"""
+    return tree_digest(root, uids, 'program_untrusted', approved=approved_program_tree(root))
 
 
 def runtime_digest(prefix, uids):
