@@ -20,6 +20,7 @@ bootstrap）→ `reader_bootstrap.py`（只用標準庫，驗直譯器、runtime
    逐一釋放描述符、寫收尾紀錄；服務與監督程序不刪 socket 端點（殘留只經 `--reclaim` 持鎖回收），回傳服務的結束碼。
 """
 import argparse
+import datetime
 import errno
 import fcntl
 import hashlib
@@ -590,12 +591,91 @@ def parse_launch_job(text, label, uid):
     return fields, arguments
 
 
-def effective_configuration_proven(label, program, uid):
-    """launchd 已載入（生效中）的完整設定是否可靠地證明等於核准內容（含觸發條件、環境、執行入口）。
-    macOS 沒有公開 API 能讀出已載入工作的完整生效設定；`launchctl print` 的輸出依 launchctl(1) 明文不是 API，
-    磁碟上的 plist 只證明磁碟內容。所以這裡一律回傳 False：正式入口在 HA 裁決驗收方式或替代設計之前，
-    **一定拒絕送 GO 與持鎖回收**。這不是參數或旗標，沒有略過的方法；測試只在本測試行程內替換它來驗其餘判定。"""
-    return False
+# ---- HA 人工驗收記錄（HA 12/3 裁決：launchd 生效設定採安裝時人工驗收）-----------------------------------
+# macOS 沒有公開 API 能讀出 launchd 已載入工作的完整生效設定；HA 裁決改採安裝時人工核對：HA 核 plist 的 SHA-256，
+# 以 `launchctl print` 核 Program／ProgramArguments／RunAtLoad／KeepAlive，並確認沒有 StartInterval、
+# StartCalendarInterval、WatchPaths 這類自動觸發回收的鍵；核完由 HA 人工寫一份記錄。程式只**讀**這份記錄
+# （固定路徑、root 保管的目錄、檔案屬核准帳號、恰好 0600），記錄存在且與磁碟上的 plist（摘要）、本次的程式摘要
+# 都相符才放行 GO／持鎖回收；缺少、不符或無法驗證一律拒絕。這是安裝時的人工核對，不是執行期證明：plist 或
+# 程式一改，摘要不再相符，就必須重新驗收。本程式沒有任何寫入這份記錄的路徑；測試只在暫存目錄合成記錄。
+HA_ACCEPTANCE = '/Library/Application Support/jcv-ops/ops53-reader-ha-acceptance.json'
+HA_SCHEMA = 'ops53-reader-ha-acceptance/1'
+HA_KEYS = frozenset({'schema', 'account', 'service', 'reclaim', 'programDigest', 'checks', 'checkedAt', 'checkedBy'})
+HA_CHECKS = frozenset({'plistSha256', 'launchctlProgram', 'launchctlProgramArguments', 'launchctlRunAtLoad',
+                       'launchctlKeepAlive', 'noAutoReclaimTrigger'})
+HA_CLOCK_SKEW = 300  # 核對時間晚於現在超過這麼多秒：記錄不可信（不是有效期限，記錄本身不會因時間過去而失效）
+HA_MAX = 16 * 1024
+
+
+def read_ha_record(path, owner_uid):
+    """讀 HA 人工驗收記錄：固定的實際路徑；從 `/` 起每層目錄由 APPROVED_OWNERS（root）擁有、他人不可寫、無延伸 ACL、
+    所有權生效；檔案以 O_NOFOLLOW 開、一般檔、單一連結、owner 是核准帳號、權限恰好 0600、無延伸 ACL、不超過上限、
+    讀到的長度等於檔案大小。不存在或任一條件不符都拋 ha_acceptance_missing。只讀，不建立、不修改。"""
+    code = 'ha_acceptance_missing'
+    rb.require(isinstance(path, str) and path.startswith('/') and os.path.realpath(path) == path, code)
+    try:
+        parent = boot.open_trusted_directory(os.path.dirname(path), APPROVED_OWNERS, code)
+    except boot.Refused as error:
+        raise rb.BoundaryError(error.code)
+    try:
+        try:
+            parent_info = boot.trusted(parent, APPROVED_OWNERS, code)
+        except boot.Refused as error:
+            raise rb.BoundaryError(error.code)
+        rb.require(not parent_info.st_mode & 0o022, code)
+        try:
+            handle = os.open(os.path.basename(path), os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0),
+                             dir_fd=parent)
+        except OSError:
+            raise rb.BoundaryError(code)
+    finally:
+        os.close(parent)
+    try:
+        try:
+            info = boot.trusted(handle, frozenset({owner_uid}), code)
+        except boot.Refused as error:
+            raise rb.BoundaryError(error.code)
+        rb.require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == 0o600
+                   and info.st_size <= HA_MAX, code)
+        data = b''
+        while len(data) <= HA_MAX:
+            block = os.read(handle, HA_MAX + 1 - len(data))
+            if not block:
+                break
+            data += block
+        rb.require(len(data) == info.st_size, code)
+    finally:
+        os.close(handle)
+    return data
+
+
+def verify_ha_acceptance(owner_uid, service_label, service_plist_sha, reclaim_label, reclaim_plist_sha,
+                         program_digest_value, now=None):
+    """核對 HA 人工驗收記錄與目前的事實：服務與回收 LaunchAgent 的 label 和 plist 摘要（呼叫端剛從磁碟讀到、已與
+    核准設定相符的那兩份）、本次的程式摘要、核准帳號都逐字相符；六項人工核對都是 pass；核對時間是帶時區的
+    ISO 8601、不晚於現在（容許 HA_CLOCK_SKEW）；核對者非空白。回傳記錄摘要（每次呼叫都重讀重核）。"""
+    data = read_ha_record(HA_ACCEPTANCE, owner_uid)
+    try:
+        record = json.loads(data.decode('utf-8'))
+    except (UnicodeDecodeError, ValueError):
+        raise rb.BoundaryError('ha_acceptance_invalid')
+    rb.require(isinstance(record, dict) and set(record) == HA_KEYS and record['schema'] == HA_SCHEMA
+               and isinstance(record['checks'], dict) and set(record['checks']) == HA_CHECKS
+               and all(value == 'pass' for value in record['checks'].values())
+               and isinstance(record['checkedBy'], str) and record['checkedBy'].strip()
+               and isinstance(record['checkedAt'], str), 'ha_acceptance_invalid')
+    try:
+        checked_at = datetime.datetime.fromisoformat(record['checkedAt'])
+    except ValueError:
+        raise rb.BoundaryError('ha_acceptance_invalid')
+    rb.require(checked_at.tzinfo is not None, 'ha_acceptance_invalid')
+    now = time.time() if now is None else now
+    rb.require(checked_at.timestamp() <= now + HA_CLOCK_SKEW, 'ha_acceptance_invalid')
+    rb.require(record['account'] == APPROVED_ACCOUNT
+               and record['service'] == {'label': service_label, 'plistSha256': service_plist_sha}
+               and record['reclaim'] == {'label': reclaim_label, 'plistSha256': reclaim_plist_sha}
+               and record['programDigest'] == program_digest_value, 'ha_acceptance_mismatch')
+    return _sha(data)
 
 
 def verify_launch_source(label, program, uid):
@@ -603,9 +683,7 @@ def verify_launch_source(label, program, uid):
     LaunchAgent、正在執行、plist 位置是核准的 root 保管路徑、program 與完整 arguments 與核准的
     ProgramArguments 逐字相同，而且它的 pid 就是本行程（入口 → bootstrap → launcher 全程 exec、同一個 pid），
     父行程是 launchd（pid 1）。任一項無法證明就拒絕。"""
-    # 先要求完整生效設定的可靠證據；目前沒有可靠來源，所以正式入口在這裡一定拒絕（下面的部分欄位核對只是
-    # 額外的拒絕條件，不構成放行的證據）。
-    rb.require(effective_configuration_proven(label, program, uid), 'effective_configuration_unverifiable')
+    # 生效設定由 HA 安裝時人工驗收（verify_acceptance 先核 HA 記錄）；下面的核對是額外的拒絕條件。
     pid, ppid = process_identity()
     rb.require(ppid == 1, 'launch_source_mismatch')
     fields, arguments = parse_launch_job(query_launch_job(label, uid), label, uid)
@@ -684,6 +762,12 @@ def verify_acceptance(args, program_root):
                'approved_invocation_mismatch')
     # 實際啟動來源（launchd 生效中的工作紀錄）：會送 GO 的呼叫與會動端點的回收呼叫，都必須正是 launchd 依核准
     # 設定啟動的那個工作（同一個 pid、完整入口與釘選逐字）
+    # 會送 GO 的服務呼叫與會動端點的回收呼叫：先要 HA 人工驗收記錄有效且與磁碟 plist、程式摘要相符（缺少或不符
+    # 一律拒絕，不讀 launchd 就停），再核 launchd 的工作紀錄。只驗不啟動的檢查呼叫不需要。
+    ha_digest = None
+    if invocation in (launched, launched + ['--reclaim']):
+        ha_digest = verify_ha_acceptance(euid, agent['label'], plist_digest, reclaim_agent['label'], reclaim_digest,
+                                         args.program_digest)
     if invocation == launched:
         verify_launch_source(agent['label'], program, euid)
     elif invocation == launched + ['--reclaim']:
@@ -692,7 +776,8 @@ def verify_acceptance(args, program_root):
                and all(value == 'pass' for value in record['acceptance'].values())
                and all(isinstance(record[key], str) and record[key].strip() for key in ('acceptedBy', 'acceptedAt')),
                'acceptance_incomplete')
-    return (_sha(data), identity, plist_digest, plist_identity, reclaim_digest, reclaim_identity, agent['label'])
+    return (_sha(data), identity, plist_digest, plist_identity, reclaim_digest, reclaim_identity, agent['label'],
+            ha_digest)
 
 
 def prepare(args, probe=rb.volume_identity, timeout=60.0, program_root=HERE, state=None):

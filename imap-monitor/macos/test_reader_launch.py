@@ -97,7 +97,7 @@ def enforced(path):
 
 
 def make_approved(base, socket_dir, program_root, program_digest, invocation, change=None, items=None,
-                  plist_change=None, bootstrap_sha='0' * 64, reclaim_plist_change=None):
+                  plist_change=None, bootstrap_sha='0' * 64, reclaim_plist_change=None, ha_change=None, ha=True):
     """隔離的合成核准設定（只給測試用）：在暫存目錄裡模擬「root 保管的設定目錄」與「LaunchAgents 目錄」。
     測試以 use_approved() 把程式裡寫死的位置與保管者暫時指到這裡（不經參數）；正式設定由 HA 驗收後產生。
     invocation 是 launcher 實際收到的參數；LaunchAgent 的 ProgramArguments 是完整的入口鏈。回傳設定位置。"""
@@ -133,9 +133,35 @@ def make_approved(base, socket_dir, program_root, program_digest, invocation, ch
     config = config_dir / 'approved.json'
     config.write_bytes(json.dumps(record, sort_keys=True).encode())
     os.chmod(config, 0o644)
+    # 合成的 HA 人工驗收記錄（只給測試用；正式記錄只由 HA 人工寫入）：核准帳號擁有、0600
+    ha_path = config_dir / 'ha-acceptance.json'
+    if ha:
+        write_ha_record(ha_path, synthetic_ha_record(label, hashlib.sha256(plist_bytes).hexdigest(), reclaim_label,
+                                                     hashlib.sha256(reclaim_bytes).hexdigest(), program_digest,
+                                                     ha_change))
     return {'config': str(config), 'agents': str(agents_dir), 'owners': sorted({0, ME}), 'label': label,
+            'ha': str(ha_path), 'plistSha': hashlib.sha256(plist_bytes).hexdigest(),
+            'reclaimPlistSha': hashlib.sha256(reclaim_bytes).hexdigest(), 'reclaimLabel': reclaim_label,
             'program': program, 'account': pwd.getpwuid(ME).pw_name,
             'programs': {label: program, reclaim_label: program + ['--reclaim']}}
+
+
+def synthetic_ha_record(label, plist_sha, reclaim_label, reclaim_sha, program_digest, change=None):
+    record = {'schema': rl.HA_SCHEMA, 'account': pwd.getpwuid(ME).pw_name,
+              'service': {'label': label, 'plistSha256': plist_sha},
+              'reclaim': {'label': reclaim_label, 'plistSha256': reclaim_sha},
+              'programDigest': program_digest, 'checks': {name: 'pass' for name in rl.HA_CHECKS},
+              'checkedAt': '2026-12-01T12:00:00+08:00', 'checkedBy': 'synthetic-fixture'}
+    record.update(change or {})
+    return record
+
+
+def write_ha_record(path, record, mode=0o600):
+    path = Path(path)
+    if path.exists() or path.is_symlink():
+        path.unlink()
+    path.write_bytes(json.dumps(record, sort_keys=True).encode() if isinstance(record, dict) else record)
+    os.chmod(path, mode)
 
 
 def launch_job_text(label, uid, program, pid, path=None, kind='LaunchAgent', state='running', extra=''):
@@ -148,7 +174,7 @@ def launch_job_text(label, uid, program, pid, path=None, kind='LaunchAgent', sta
 
 
 ORIGINAL_QUERY, ORIGINAL_IDENTITY = rl.query_launch_job, rl.process_identity
-ORIGINAL_PROVEN = rl.effective_configuration_proven
+ORIGINAL_HA_ACCEPTANCE = rl.HA_ACCEPTANCE
 
 
 def record_pipe(test):
@@ -205,7 +231,7 @@ def drain(fd):
             return data
         data += block
 SEAMS = ('APPROVED_CONFIG', 'LAUNCH_AGENTS_DIR', 'APPROVED_OWNERS', 'APPROVED_ACCOUNT', 'query_launch_job',
-         'process_identity', 'effective_configuration_proven')
+         'process_identity', 'HA_ACCEPTANCE')
 
 
 def use_approved(test, location):
@@ -217,8 +243,7 @@ def use_approved(test, location):
     rl.APPROVED_ACCOUNT = location['account']
     rl.process_identity = lambda: (os.getpid(), 1)
     rl.query_launch_job = lambda label, uid: launch_job_text(label, uid, location['programs'][label], os.getpid())
-    # 完整生效設定的證據：正式入口沒有可靠來源、一律拒絕；合成測試在本行程內假設已證明，以驗其餘判定
-    rl.effective_configuration_proven = lambda label, program, uid: True
+    rl.HA_ACCEPTANCE = location['ha']  # 合成的 HA 人工驗收記錄（同樣只在本測試行程內）
     test.addCleanup(lambda: [setattr(rl, name, value) for name, value in saved.items()])
 
 
@@ -1968,6 +1993,20 @@ class EndpointPremise(Codes, unittest.TestCase):
         config.write_text(json.dumps(record))
         self.assertEqual(self.refused(False), 'approved_config_changed')
 
+    def test_a_ha_acceptance_record_removed_or_changed_after_start_stops_go_and_bind(self):
+        # 放行條件每次都重核 HA 記錄：bind 前與送 GO 前若記錄被移走或改成不符，就拒絕
+        rl.verify_endpoint_premise(self.state, endpoint_expected=False)
+        ha = Path(rl.HA_ACCEPTANCE)
+        saved = ha.read_bytes()
+        ha.unlink()
+        self.assertEqual(self.refused(False), 'ha_acceptance_missing')
+        record = json.loads(saved)
+        record['checkedAt'] = '2026-12-02T13:00:00+08:00'  # 合法但不是同一份
+        write_ha_record(ha, record)
+        self.assertEqual(self.refused(False), 'approved_config_changed')
+        write_ha_record(ha, saved)
+        rl.verify_endpoint_premise(self.state, endpoint_expected=False)
+
     def test_there_is_no_flag_or_argument_that_skips_the_premise(self):
         import inspect
         self.assertEqual(list(inspect.signature(rl.verify_endpoint_premise).parameters), ['state', 'endpoint_expected'])
@@ -2011,7 +2050,7 @@ class ApprovedConfig(Codes, unittest.TestCase):
 
     def test_a_complete_matching_config_is_accepted_for_the_service_and_the_reclaim_call(self):
         self.build()
-        self.assertEqual(self.check()[-1], 'test.ops53.reader')
+        self.assertEqual(self.check()[-2], 'test.ops53.reader')
         self.check(invocation=self.invocation + ['--reclaim'])
         self.check(invocation=self.invocation + ['--check-only'])
 
@@ -2086,15 +2125,93 @@ class ApprovedConfig(Codes, unittest.TestCase):
                                                            extra='\tworking directory = /tmp\n')
         self.assertEqual(self.refused(), 'launch_source_mismatch')
 
-    def test_without_reliable_effective_configuration_evidence_go_and_reclaim_are_always_refused(self):
-        # 正式入口：完整生效設定沒有可靠證據（launchctl print 不是 API、磁碟 plist 只證明磁碟），所以即使
-        # 核准設定、launchd 的部分欄位都相符，送 GO 的服務呼叫與回收呼叫一律拒絕；只驗不啟動的檢查不受影響
-        self.build()
-        rl.effective_configuration_proven = ORIGINAL_PROVEN
-        self.assertEqual(self.refused(), 'effective_configuration_unverifiable')
-        self.assertEqual(self.refused(invocation=self.invocation + ['--reclaim']), 'effective_configuration_unverifiable')
-        self.check(invocation=self.invocation + ['--check-only'])
-        self.assertFalse(ORIGINAL_PROVEN('test.ops53.reader', ['/usr/bin/env'], ME))
+    def test_go_and_reclaim_require_a_valid_ha_acceptance_record_and_check_only_does_not(self):
+        # HA 12/3：生效設定採安裝時人工驗收。記錄有效且與磁碟 plist、程式摘要相符才放行服務與回收；缺件拒絕
+        location = self.build(ha=False)
+        for invocation in (self.invocation, self.invocation + ['--reclaim']):
+            self.assertEqual(self.refused(invocation=invocation), 'ha_acceptance_missing')
+        self.check(invocation=self.invocation + ['--check-only'])  # 只驗不啟動的檢查不需要記錄
+        self.assertFalse(Path(location['ha']).exists())           # 程式不自行製證：拒絕後仍不存在
+        write_ha_record(location['ha'], synthetic_ha_record(location['label'], location['plistSha'],
+                                                            location['reclaimLabel'], location['reclaimPlistSha'], '0' * 64))
+        self.check()
+        self.check(invocation=self.invocation + ['--reclaim'])
+
+    def test_ha_acceptance_records_that_are_unprotected_or_malformed_are_refused(self):
+        location = self.build()
+        good = synthetic_ha_record(location['label'], location['plistSha'], location['reclaimLabel'],
+                                   location['reclaimPlistSha'], '0' * 64)
+        ha = Path(location['ha'])
+        cases = [  # (內容, 權限, 預期拒絕碼)
+            (good, 0o644, 'ha_acceptance_missing'), (good, 0o640, 'ha_acceptance_missing'),
+            (good, 0o400, 'ha_acceptance_missing'), (good, 0o700, 'ha_acceptance_missing'),
+            (b'{not json', 0o600, 'ha_acceptance_invalid'), (b'', 0o600, 'ha_acceptance_invalid'),
+            (dict(good, schema='ops53-reader-ha-acceptance/0'), 0o600, 'ha_acceptance_invalid'),
+            (dict(good, extra=1), 0o600, 'ha_acceptance_invalid'),
+            ({k: v for k, v in good.items() if k != 'checkedAt'}, 0o600, 'ha_acceptance_invalid'),
+            (dict(good, checks=dict(good['checks'], noAutoReclaimTrigger='fail')), 0o600, 'ha_acceptance_invalid'),
+            (dict(good, checks={k: 'pass' for k in list(rl.HA_CHECKS)[:-1]}), 0o600, 'ha_acceptance_invalid'),
+            (dict(good, checkedBy=' '), 0o600, 'ha_acceptance_invalid'),
+            (dict(good, checkedAt='2026-12-03T12:00:00'), 0o600, 'ha_acceptance_invalid'),   # 沒有時區
+            (dict(good, checkedAt='yesterday'), 0o600, 'ha_acceptance_invalid'),
+            (dict(good, checkedAt='2999-01-01T00:00:00+00:00'), 0o600, 'ha_acceptance_invalid'),  # 未來時間
+            (dict(good, account='someone-else'), 0o600, 'ha_acceptance_mismatch'),
+            (dict(good, service=dict(good['service'], plistSha256='f' * 64)), 0o600, 'ha_acceptance_mismatch'),
+            (dict(good, reclaim=dict(good['reclaim'], plistSha256='f' * 64)), 0o600, 'ha_acceptance_mismatch'),
+            (dict(good, service=dict(good['service'], label='other.label')), 0o600, 'ha_acceptance_mismatch'),
+            (dict(good, programDigest='1' * 64), 0o600, 'ha_acceptance_mismatch'),
+        ]
+        for content, mode, code in cases:
+            write_ha_record(ha, content, mode)
+            for invocation in (self.invocation, self.invocation + ['--reclaim']):
+                self.assertEqual(self.refused(invocation=invocation), code, (content, oct(mode)))
+        # symlink、第二個連結、目錄可被他人寫：都不算受控記錄
+        write_ha_record(ha.with_name('elsewhere.json'), good)
+        ha.unlink()
+        ha.symlink_to(ha.with_name('elsewhere.json'))
+        self.assertEqual(self.refused(), 'ha_acceptance_missing')
+        ha.unlink()
+        os.link(ha.with_name('elsewhere.json'), ha)
+        self.assertEqual(self.refused(), 'ha_acceptance_missing')
+        ha.unlink()
+        write_ha_record(ha, good)
+        self.check()
+        os.chmod(ha.parent, 0o775)
+        self.assertEqual(self.refused(), 'approved_config_untrusted')  # 同一個受控目錄：設定本身先被拒
+        os.chmod(ha.parent, 0o755)
+        self.check()
+
+    def test_a_changed_plist_or_program_needs_a_new_ha_acceptance(self):
+        # plist 改動（核准設定也跟著更新）或程式改動：舊的 HA 記錄不再相符 → 拒絕，必須重新驗收
+        location = self.build()
+        stale = json.loads(Path(location['ha']).read_text())
+        self.build(plist_change={'ThrottleInterval': 30}, ha=False)
+        write_ha_record(rl.HA_ACCEPTANCE, stale)
+        self.assertEqual(self.refused(), 'ha_acceptance_mismatch')
+        self.build()  # 重新驗收（新記錄帶新摘要）
+        self.check()
+        self.assertEqual(self.refused(digest='1' * 64), 'approved_program_mismatch')  # 核准設定先擋
+        location = self.build(change={'programDigest': '1' * 64}, ha=False)
+        write_ha_record(location['ha'], stale)  # 記錄還是舊程式摘要
+        self.assertEqual(self.refused(digest='1' * 64), 'ha_acceptance_mismatch')
+
+    def test_the_program_never_writes_the_ha_acceptance_record(self):
+        import inspect
+        location = self.build()
+        before = os.stat(location['ha'])
+        before_bytes = Path(location['ha']).read_bytes()
+        self.check()
+        self.check(invocation=self.invocation + ['--reclaim'])
+        after = os.stat(location['ha'])
+        self.assertEqual((before.st_ino, before.st_mtime_ns, before.st_size), (after.st_ino, after.st_mtime_ns, after.st_size))
+        self.assertEqual(Path(location['ha']).read_bytes(), before_bytes)
+        source = inspect.getsource(rl)
+        # 記錄路徑只在讀取函式裡被開啟（唯讀旗標）；沒有任何寫入、建立、改名到它的程式
+        self.assertEqual(source.count('HA_ACCEPTANCE'), 2)  # 定義一次、verify_ha_acceptance 讀一次
+        reader = inspect.getsource(rl.read_ha_record)
+        self.assertIn('os.O_RDONLY', reader)
+        for word in ('O_WRONLY', 'O_RDWR', 'O_CREAT', 'write', 'rename', 'replace'):
+            self.assertNotIn(word, reader)
 
     def test_the_real_launchd_query_refuses_when_no_approved_job_exists(self):
         # 正式路徑：本測試行程不是 launchd 啟動的工作，也不存在這個 label（唯讀查詢）；一律拒絕
@@ -2103,8 +2220,8 @@ class ApprovedConfig(Codes, unittest.TestCase):
         self.build()
         rl.query_launch_job, rl.process_identity = ORIGINAL_QUERY, ORIGINAL_IDENTITY
         self.assertIn(self.refused(), {'launch_source_mismatch', 'launch_source_unverifiable'})
-        rl.effective_configuration_proven = ORIGINAL_PROVEN
-        self.assertEqual(self.refused(), 'effective_configuration_unverifiable')
+        rl.HA_ACCEPTANCE = ORIGINAL_HA_ACCEPTANCE  # 正式位置：本機沒有 HA 記錄（不建立）→ 在查 launchd 之前拒絕
+        self.assertEqual(self.refused(), 'ha_acceptance_missing')
         with self.assertRaises(rb.BoundaryError) as caught:
             rl.query_launch_job('test.ops53.reader.does-not-exist', ME)
         self.assertEqual(caught.exception.code, 'launch_source_unverifiable')
@@ -3574,7 +3691,7 @@ def job(label):
             '\targuments = {\n%s\t}\n\tdomain = gui/%d [1]\n\tpid = %d\n}\n'
             % (os.geteuid(), label, settings['agents'], label, program[0], args, os.geteuid(), os.getpid()))
 rl.query_launch_job = lambda label, uid: job(label)
-rl.effective_configuration_proven = lambda label, program, uid: True  # 合成：正式入口沒有可靠證據、一律拒絕
+rl.HA_ACCEPTANCE = settings['ha']  # 合成的 HA 人工驗收記錄（正式記錄只由 HA 人工寫入）
 rl.process_identity = lambda: (os.getpid(), 1)
 sys.exit(rl.main(sys.argv[2:]))
 """
