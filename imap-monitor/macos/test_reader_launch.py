@@ -15,6 +15,7 @@
   HA 記錄與 socket 目錄要 TMPDIR 在執行所有權的 APFS（例如 SSD 上的映像）。都用合成位置與合成 home。
 """
 import base64
+import ctypes
 import errno
 import hashlib
 import json
@@ -2661,8 +2662,16 @@ class HaRecordLocation(Codes, unittest.TestCase):
             os.chmod(target, 0o757)
             self.assertCode('ha_acceptance_missing', self.read)
             os.chmod(target, 0o755)
-        for target in (self.home, self.home / '.local', self.state, self.record):
+        for target in (self.state, self.record):  # 狀態根與記錄：任何延伸 ACL（含 deny）都拒絕
             add_acl(target)
+            self.assertCode('ha_acceptance_missing', self.read)
+            remove_acl(target)
+        for target in (self.home, self.home / '.local'):
+            # OPS-53／JO-4：狀態根的嚴格祖先只含 deny 項時放行；allow 項仍拒絕（完整案例見 StateAncestorAcl）
+            add_acl(target)
+            self.assertEqual(self.read(), self.data)
+            remove_acl(target)
+            subprocess.run(['/bin/chmod', '+a', 'everyone allow add_file', str(target)], check=True)
             self.assertCode('ha_acceptance_missing', self.read)
             remove_acl(target)
         self.assertEqual(self.read(), self.data)
@@ -4925,6 +4934,390 @@ class ApprovedLayoutReader(DiskImageReader):
         self.assertEqual((result.returncode, result.stderr.decode().strip().splitlines()[-1]),
                          (0, 'MONITOR_READER_RECLAIM stale_removed'))
         self.assertEqual(record.read_bytes(), good)  # 程式沒有改寫記錄
+        self.assertEqual(fingerprint(mount), before)
+
+
+# ---- OPS-53／JO-4：真 home 形狀（macOS 家目錄預設 `group:everyone deny delete`，HA 12/5 07:12）-------------------
+# 只在 TMPDIR（執行所有權的合成 APFS，SSD 上的映像）下的自建暫存樹改 ACL；不碰真人 home、正式路徑或 /Library。
+
+DEFAULT_HOME_ACE = 'everyone deny delete'  # 真 home 的預設項（`ls -led ~` 顯示 `0: group:everyone deny delete`）
+ALLOW_ACE = 'everyone allow add_file'
+ALLOW_ONLY_HARMLESS = 'user:root allow list'
+
+
+def set_acl(path, *entries):
+    """把 path 的延伸 ACL 換成恰好 entries（依序；以 `+a# <位置>` 指定順序，macOS 預設會把 deny 排到 allow 前）。"""
+    subprocess.run(['/bin/chmod', '-N', str(path)], check=True)
+    for index, entry in enumerate(entries):
+        subprocess.run(['/bin/chmod', '+a#', str(index), entry, str(path)], check=True)
+
+
+def acl_listing(path):
+    return subprocess.run(['/bin/ls', '-led', str(path)], capture_output=True, text=True, check=True).stdout.strip()
+
+
+def home_acl_receipt(label, paths):
+    sys.stderr.write(f'\n[home acl {label}]\n' + '\n'.join(acl_listing(p) for p in paths) + '\n')
+
+
+@unittest.skipUnless(sys.platform == 'darwin', 'macOS 延伸 ACL（chmod +a）')
+class StateAncestorAcl(Codes, unittest.TestCase):
+    """真 home 形狀：<base>/U（代 /Users）/<帳號>（0755、預設 deny delete）/.local/state/jcv-ops-reader（0700）。
+    S 的嚴格祖先只含 deny 項：HA 記錄與 socket 目錄放行；任何 allow、混合、未知、S 本身與以下有 ACL：照舊拒絕。"""
+
+    def setUp(self):
+        fixed_umask(self)
+        self.base = Path(os.path.realpath(tempfile.mkdtemp(prefix='o53a-')))
+        self.addCleanup(clear_acl_and_remove, self.base)
+        os.chmod(self.base, 0o755)
+        if not enforced(str(self.base))[1]:
+            self.skipTest('暫存目錄所在檔案系統不執行所有權（請把 TMPDIR 指到 -owners on 的合成 APFS）')
+        self.users = self.base / 'U'
+        self.home = make_synthetic_home(self.users)
+        self.state = self.home.joinpath(*rl.HA_STATE_PARTS)
+        self.socket_dir = self.state / 'socket'
+        self.record = Path(rl.ha_record_path(str(self.home)))
+        self.data = json.dumps({'synthetic': True}).encode()
+        write_ha_record(self.record, self.data)
+        saved = {name: getattr(rl, name) for name in ('HA_ABOVE_HOME_OWNERS', 'approved_home')}
+        self.addCleanup(lambda: [setattr(rl, name, value) for name, value in saved.items()])
+        rl.HA_ABOVE_HOME_OWNERS = frozenset({0, ME})  # 暫存區的 home 以上各層由本身分擁有（正式是 root）
+        rl.approved_home = lambda uid: str(self.home) if uid == ME else ORIGINAL_APPROVED_HOME(uid)
+        self.ancestors = [self.users, self.home, self.home / '.local', self.home / '.local/state']
+        self.endpoints = []
+        self.addCleanup(lambda: [rl.close_registered({'endpoint': e}) for e in self.endpoints])
+        sys.stderr.write(f'\n[home acl fs] {self.base}: {fs_receipt(self.base)}\n')
+
+    def read(self):
+        return rl.read_ha_record(str(self.home), ME)
+
+    def open_endpoint(self, directory=None):
+        endpoint = rl.ReaderEndpoint(str(directory or self.socket_dir), os.getegid(), [ME])
+        self.endpoints.append(endpoint)
+        return endpoint.open_directory()
+
+    def fd_kind(self, path):
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            return rl.ancestor_acl_kind(descriptor)
+        finally:
+            os.close(descriptor)
+
+    def test_classification_reads_every_entry_and_accepts_only_all_deny(self):
+        probe = self.base / 'probe'
+        probe.mkdir()
+        cases = [((), 'none'), ((DEFAULT_HOME_ACE,), 'deny-only'),
+                 (('group:staff deny add_file,file_inherit,directory_inherit', DEFAULT_HOME_ACE), 'deny-only'),
+                 ((ALLOW_ONLY_HARMLESS,), 'refuse'), ((ALLOW_ACE,), 'refuse'),
+                 ((DEFAULT_HOME_ACE, ALLOW_ONLY_HARMLESS), 'refuse'), ((ALLOW_ONLY_HARMLESS, DEFAULT_HOME_ACE), 'refuse'),
+                 ((DEFAULT_HOME_ACE, 'group:staff deny write', ALLOW_ACE), 'refuse')]
+        for entries, expected in cases:
+            set_acl(probe, *entries)
+            self.assertEqual(self.fd_kind(probe), expected, (entries, acl_listing(probe)))
+        set_acl(probe, 'everyone deny delete,file_inherit,directory_inherit')
+        (probe / 'child').mkdir()  # 繼承來的 deny（`inherited deny`）
+        self.assertEqual(self.fd_kind(probe / 'child'), 'deny-only', acl_listing(probe / 'child'))
+        leaf = self.base / 'leaf'
+        leaf.write_bytes(b'')
+        set_acl(leaf, DEFAULT_HOME_ACE)
+        self.assertEqual(self.fd_kind(leaf), 'deny-only')
+        set_acl(leaf, 'everyone allow write')
+        self.assertEqual(self.fd_kind(leaf), 'refuse')
+
+    def test_text_form_must_match_the_entry_walk_exactly(self):
+        good = b'!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:everyone:12:deny:delete\n'
+        self.assertTrue(rl.acl_text_deny_only(good, 1))
+        two = good + b'group:ABCDEFAB-CDEF-ABCD-EFAB-CDEF00000014:staff:20:deny,file_inherit:write\n'
+        self.assertTrue(rl.acl_text_deny_only(two, 2))
+        for raw, count in [(good, 2), (good, 0), (b'!#acl 1\n', 0), (b'', 0), (good.replace(b'!#acl 1', b'!#acl 2'), 1),
+                           (good.replace(b':deny:', b':allow:'), 1), (good.replace(b'everyone', b'every:one'), 1),
+                           (good.replace(b':deny:', b':denyx:'), 1), (good + b'garbage\n', 1), (b'\xff\xfe', 1),
+                           (two.replace(b'deny,file', b'allow,file'), 2)]:
+            self.assertFalse(rl.acl_text_deny_only(raw, count), (raw, count))
+
+    def test_read_failures_unknown_tags_and_empty_acls_fail_closed(self):
+        probe = self.base / 'probe'
+        probe.mkdir()
+        set_acl(probe, DEFAULT_HOME_ACE)
+        real_cdll = rl.ctypes.CDLL
+
+        class Libc:
+            def __init__(self, overrides):
+                self._real, self._overrides = real_cdll(None, use_errno=True), overrides
+
+            def __getattr__(self, name):
+                return self._overrides.get(name) or getattr(self._real, name)
+
+        def failing(code):
+            def function(*_args):
+                ctypes.set_errno(code)
+                return None
+            return function
+
+        def entry_error(acl, which, entry):
+            ctypes.set_errno(errno.EIO)
+            return -1
+
+        def unknown_tag(entry, tag):
+            tag._obj.value = 0  # ACL_UNDEFINED_TAG
+            return 0
+
+        def empty(acl, which, entry):
+            ctypes.set_errno(errno.EINVAL)
+            return -1
+        cases = {'acl_get_fd_np EACCES': {'acl_get_fd_np': failing(errno.EACCES)},
+                 'acl_get_fd_np no errno': {'acl_get_fd_np': failing(0)},
+                 'acl_get_entry EIO': {'acl_get_entry': entry_error},
+                 'unknown tag': {'acl_get_tag_type': unknown_tag},
+                 'tag read error': {'acl_get_tag_type': lambda entry, tag: -1},
+                 'zero entries': {'acl_get_entry': empty},
+                 'acl_to_text NULL': {'acl_to_text': failing(errno.ENOMEM)}}
+        self.addCleanup(setattr, rl.ctypes, 'CDLL', real_cdll)
+        for name, overrides in cases.items():
+            rl.ctypes.CDLL = lambda *_a, overrides=overrides, **_k: Libc(overrides)
+            self.assertEqual(self.fd_kind(probe), 'refuse', name)
+        rl.ctypes.CDLL = real_cdll
+        self.assertEqual(self.fd_kind(probe), 'deny-only')
+
+    def test_home_shape_before_after_and_no_acl_control_for_the_ha_record(self):
+        home_acl_receipt('no-acl control', [self.users, self.home, self.state])
+        self.assertEqual(self.read(), self.data)  # 對照：沒有 ACL
+        set_acl(self.home, DEFAULT_HOME_ACE)  # 真 home 的預設
+        home_acl_receipt('default deny on home', [self.home])
+        descriptor = os.open(self.home, rb.DIRECTORY_FLAGS)
+        try:  # 共用 helper 不放寬：同一層在一般規則下仍被拒
+            self.assertTrue(rb.has_acl(descriptor))
+            with self.assertRaises(boot.Refused):
+                boot.trusted(descriptor, frozenset({ME}), 'home_untrusted')
+            self.assertCode('socket_parent_untrusted', rb.trusted_ancestor, descriptor)
+        finally:
+            os.close(descriptor)
+        self.assertEqual(self.read(), self.data)  # 修正後：放行
+        for target in self.ancestors:  # 每個嚴格祖先都只含 deny 項（含 /Users 替身）
+            set_acl(target, DEFAULT_HOME_ACE, 'group:staff deny delete_child')
+        self.assertEqual(self.read(), self.data)
+
+    def test_any_allow_mixed_order_or_unreadable_ancestor_still_refuses_the_ha_record(self):
+        set_acl(self.home, DEFAULT_HOME_ACE)
+        for target in self.ancestors:
+            for entries in [(ALLOW_ONLY_HARMLESS,), (DEFAULT_HOME_ACE, ALLOW_ACE), (ALLOW_ACE, DEFAULT_HOME_ACE)]:
+                set_acl(target, *entries)
+                self.assertCode('ha_acceptance_missing', self.read)
+            set_acl(target, *((DEFAULT_HOME_ACE,) if target == self.home else ()))
+        self.assertEqual(self.read(), self.data)
+        os.chmod(self.home / '.local', 0o000)  # 無權開下一層
+        self.addCleanup(os.chmod, self.home / '.local', 0o755)
+        self.assertCode('ha_acceptance_missing', self.read)
+        os.chmod(self.home / '.local', 0o755)
+        real = rl.ancestor_acl_kind
+        self.addCleanup(setattr, rl, 'ancestor_acl_kind', real)
+        rl.ancestor_acl_kind = lambda descriptor: 'refuse'  # 讀不出／認不得（真 libc 失敗另見上一案）
+        self.assertCode('ha_acceptance_missing', self.read)
+
+    def test_state_root_record_and_other_constraints_are_not_relaxed(self):
+        set_acl(self.home, DEFAULT_HOME_ACE)
+        for target in (self.state, self.record):
+            set_acl(target, DEFAULT_HOME_ACE)
+            self.assertCode('ha_acceptance_missing', self.read)
+            set_acl(target)
+        self.assertEqual(self.read(), self.data)
+        for target, mode, restore in [(self.home, 0o775, 0o755), (self.home, 0o757, 0o755), (self.users, 0o777, 0o755),
+                                      (self.state, 0o750, 0o700), (self.record, 0o640, 0o600)]:
+            os.chmod(target, mode)
+            self.assertCode('ha_acceptance_missing', self.read)
+            os.chmod(target, restore)
+        rl.HA_ABOVE_HOME_OWNERS = frozenset({0})  # 正式值：/Users 替身不是 root 擁有 → 拒絕
+        self.assertCode('ha_acceptance_missing', self.read)
+        rl.HA_ABOVE_HOME_OWNERS = frozenset({0, ME})
+        self.assertCode('ha_acceptance_missing', rl.read_ha_record, str(self.home), ME + 1)
+        real_local = self.home / 'real-local'
+        os.rename(self.home / '.local', real_local)
+        os.symlink('real-local', self.home / '.local')
+        self.assertCode('ha_acceptance_missing', self.read)
+        os.unlink(self.home / '.local')
+        os.rename(real_local, self.home / '.local')
+        self.assertEqual(self.read(), self.data)
+
+    def test_socket_directory_under_the_home_shape(self):
+        set_acl(self.home, DEFAULT_HOME_ACE)
+        identity = self.open_endpoint()  # 修正後：S/socket 建立並通過
+        self.assertEqual((identity['uid'], identity['mode']), (ME, rb.mode_text(stat.S_IFDIR | 0o700)))
+        self.endpoints[-1].acquire()
+        rl.close_registered({'endpoint': self.endpoints.pop()})
+        for target in self.ancestors:
+            for entries in [(ALLOW_ONLY_HARMLESS,), (DEFAULT_HOME_ACE, ALLOW_ACE), (ALLOW_ACE, DEFAULT_HOME_ACE)]:
+                set_acl(target, *entries)
+                self.assertCode('socket_parent_untrusted', self.open_endpoint)
+            set_acl(target, *((DEFAULT_HOME_ACE,) if target == self.home else ()))
+        set_acl(self.state, DEFAULT_HOME_ACE)  # S 本身仍不得有任何 ACL
+        self.assertCode('socket_parent_untrusted', self.open_endpoint)
+        set_acl(self.state)
+        set_acl(self.socket_dir, DEFAULT_HOME_ACE)  # socket 目錄本身仍不得有任何 ACL
+        self.assertCode('socket_dir_identity', self.open_endpoint)
+        set_acl(self.socket_dir)
+        os.chmod(self.home, 0o775)  # 其他條件照舊
+        self.assertCode('socket_parent_untrusted', self.open_endpoint)
+        os.chmod(self.home, 0o755)
+        self.assertEqual(self.open_endpoint()['uid'], ME)
+
+    def test_the_exception_does_not_extend_to_other_socket_roots_or_accounts(self):
+        set_acl(self.home, DEFAULT_HOME_ACE)
+        elsewhere = self.home / '.local/state/other'
+        elsewhere.mkdir(mode=0o700)
+        self.assertCode('socket_parent_untrusted', self.open_endpoint, elsewhere / 'socket')  # 上層不是 S
+        self.assertCode('socket_parent_untrusted', self.open_endpoint, self.home / 'socket')
+        other_root = self.base / 'O'
+        other_root.mkdir(mode=0o755)
+        (other_root / 'p').mkdir(mode=0o700)
+        set_acl(other_root, DEFAULT_HOME_ACE)
+        self.assertCode('socket_parent_untrusted', self.open_endpoint, other_root / 'p' / 'socket')
+        rl.approved_home = lambda uid: (_ for _ in ()).throw(rb.BoundaryError('ha_acceptance_missing'))
+        self.assertIsNone(rl.approved_state_root())  # 執行身分不是核准帳號／查不到：不開例外
+        self.assertCode('socket_parent_untrusted', self.open_endpoint)
+        rl.approved_home = lambda uid: str(self.home) if uid == ME else ORIGINAL_APPROVED_HOME(uid)
+        self.assertEqual(rl.approved_state_root(), str(self.state))
+        self.assertIs(rl.socket_parent_check(str(elsewhere)), rb.trusted_ancestor)
+
+    def test_shared_trust_helpers_program_runtime_and_perl_stay_strict(self):
+        set_acl(self.home, DEFAULT_HOME_ACE)
+        tree = self.home / 'tree'
+        tree.mkdir(mode=0o755)
+        (tree / 'a.py').write_text('x = 1\n')
+        os.chmod(tree / 'a.py', 0o644)
+        self.assertCode('program_untrusted', rl.program_digest, str(tree), TRUSTED)
+        self.assertCode('runtime_untrusted', rl.runtime_digest, str(tree), TRUSTED)
+        with self.assertRaises(boot.Refused):
+            boot.open_trusted_directory(str(tree), frozenset(TRUSTED), 'home_untrusted')
+        chain = rb.walk_directories(str(tree), 'missing', 'missing', keep_all=True)
+        try:
+            self.assertCode('source_untrusted', rb.require_trusted_chain, chain, frozenset(TRUSTED),
+                            ['source_untrusted'] * len(chain))
+        finally:
+            for descriptor in chain:
+                os.close(descriptor)
+        if os.path.exists(PERL):
+            result = subprocess.run([*CLEAN, PERL, str(HERE / 'reader_entry.pl'), 'digest', '--trusted-uid', '0',
+                                     '--trusted-uid', str(ME), '--path', str(tree)], capture_output=True, timeout=60)
+            self.assertEqual((result.returncode, result.stderr.decode().strip()), (2, 'READER_LAUNCH_REFUSED runtime_untrusted'))
+            set_acl(self.home)
+            result = subprocess.run([*CLEAN, PERL, str(HERE / 'reader_entry.pl'), 'digest', '--trusted-uid', '0',
+                                     '--trusted-uid', str(ME), '--path', str(tree)], capture_output=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stderr)  # 對照：拿掉 ACL 才通過（perl 規則未改）
+        import inspect
+        source = inspect.getsource(boot) + inspect.getsource(rb)
+        self.assertNotIn('deny-only', source)  # 例外只在 reader_launch 的狀態根祖先
+
+
+@unittest.skipUnless(sys.platform == 'darwin', 'macOS 延伸 ACL（chmod +a）')
+class HomeAclReclaim(Codes, unittest.TestCase):
+    """持鎖回收在真 home 形狀下：預設 deny 只在 S 的祖先時回收成功；allow／S 以下有 ACL 時在正確停點拒絕、端點不動。"""
+
+    def setUp(self):
+        fixed_umask(self)
+        self.base = Path(os.path.realpath(tempfile.mkdtemp(prefix='o53b-')))
+        self.addCleanup(clear_acl_and_remove, self.base)
+        os.chmod(self.base, 0o755)
+        if not enforced(str(self.base))[1]:
+            self.skipTest('暫存目錄所在檔案系統不執行所有權（請把 TMPDIR 指到 -owners on 的合成 APFS）')
+        self.program = self.base / 'prog'
+        self.program.mkdir()
+        shutil.copy2(HERE / 'reader_launch.py', self.program / 'reader_launch.py')
+        os.chmod(self.program / 'reader_launch.py', 0o644)
+        self.digest = rl.program_digest(str(self.program), TRUSTED)
+        self.home = Path(os.path.realpath(make_synthetic_home(self.base / 'a/home')))
+        self.state = self.home.joinpath(*rl.HA_STATE_PARTS)
+        self.socket_dir = self.state / 'socket'
+        self.invocation = ['--socket-dir', str(self.socket_dir), '--program-digest', self.digest]
+        location = make_approved(self.base / 'a', self.socket_dir, self.program, self.digest, self.invocation)
+        self.assertEqual(location['home'], str(self.home))
+        use_approved(self, location)
+        self.args = arguments(socket_dir=str(self.socket_dir), program_digest=self.digest,
+                              invocation=self.invocation + ['--reclaim'])
+        self.records = record_pipe(self)
+        self.logged = []
+        original_log = rl.log
+        self.addCleanup(setattr, rl, 'log', original_log)
+        rl.log = lambda message, deadline=None: self.logged.append(message) or True
+        self.sock = self.socket_dir / 'reader.sock'
+
+    def stale(self):
+        endpoint = rl.ReaderEndpoint(str(self.socket_dir), os.getegid(), [ME])
+        endpoint.open_directory()
+        endpoint.acquire()
+        rl.bind_endpoint(endpoint)
+        rl.close_registered({'endpoint': endpoint})  # 端點名稱留下（模擬異常結束）
+        self.assertTrue(stat.S_ISSOCK(os.lstat(self.sock).st_mode))
+
+    def reclaim(self):
+        code = rl.reclaim(self.args, self.program)
+        return code, self.logged[-1]
+
+    def test_no_acl_control_and_default_home_deny_both_reclaim(self):
+        self.stale()
+        self.assertEqual(self.reclaim(), (0, 'MONITOR_READER_RECLAIM stale_removed'))  # 對照
+        self.stale()
+        set_acl(self.home, DEFAULT_HOME_ACE)
+        home_acl_receipt('reclaim', [self.home, self.state, self.socket_dir])
+        self.assertEqual(self.reclaim(), (0, 'MONITOR_READER_RECLAIM stale_removed'))
+        self.assertFalse(self.sock.exists())
+
+    def test_allow_or_acl_at_or_below_the_state_root_stops_before_touching_the_endpoint(self):
+        self.stale()
+        set_acl(self.home, DEFAULT_HOME_ACE)
+        cases = [(self.home, (DEFAULT_HOME_ACE, ALLOW_ACE), 'ha_acceptance_missing'),
+                 (self.home / '.local', (ALLOW_ONLY_HARMLESS,), 'ha_acceptance_missing'),
+                 (self.state, (DEFAULT_HOME_ACE,), 'ha_acceptance_missing'),
+                 (Path(rl.ha_record_path(str(self.home))), (DEFAULT_HOME_ACE,), 'ha_acceptance_missing'),
+                 (self.socket_dir, (DEFAULT_HOME_ACE,), 'socket_dir_identity')]  # HA 記錄過關後由端點閘擋
+        for target, entries, code in cases:
+            saved = (DEFAULT_HOME_ACE,) if target == self.home else ()
+            set_acl(target, *entries)
+            self.assertEqual(self.reclaim(), (2, f'READER_RECLAIM_REFUSED {code}'), target)
+            self.assertTrue(stat.S_ISSOCK(os.lstat(self.sock).st_mode), target)  # 端點不動
+            set_acl(target, *saved)
+        self.assertEqual(self.reclaim(), (0, 'MONITOR_READER_RECLAIM stale_removed'))
+
+
+class HomeAclLayoutReader(ApprovedLayoutReader):
+    """分盤＋真 home 形狀：繼承 ApprovedLayoutReader（因而含 DiskImageReader）全部案例，但合成 home 先帶 macOS 預設的
+    `everyone deny delete`。真服務、--check-only、入口鏈、持鎖回收都應照舊；另加 allow／S 以下 ACL 的停點反例。"""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(clear_acl_and_remove, self.base)  # 先拿掉 ACL，之後的 rmtree 才刪得掉
+        make_synthetic_home(self.approved_dir / 'home')
+        set_acl(self.home, DEFAULT_HOME_ACE)
+        home_acl_receipt('layout', [self.home, self.state_root()])
+
+    def test_home_shape_service_stop_points(self):
+        mount, uuid = self.attach(self.image('first'))
+        write_fixture(Path(mount))
+        before = fingerprint(mount)
+        check = subprocess.run(self.argv(mount, uuid, '--check-only'), capture_output=True, timeout=180)
+        self.assertEqual(check.returncode, 0, check.stderr)  # 預設 deny：放行
+        self.assertTrue(self.socket_dir.is_dir())
+        shutil.rmtree(self.socket_dir)
+        set_acl(self.home, DEFAULT_HOME_ACE, ALLOW_ACE)  # 混入 allow：服務在 HA 記錄就停（不建 socket 目錄）
+        self.assertEqual(self.refused(mount, uuid), 'READER_LAUNCH_REFUSED ha_acceptance_missing')
+        self.assertFalse(self.socket_dir.exists())
+        check = subprocess.run(self.argv(mount, uuid, '--check-only'), capture_output=True, timeout=180)
+        self.assertEqual(check.stderr.decode().strip().splitlines()[-1], 'READER_LAUNCH_REFUSED socket_parent_untrusted')
+        self.assertFalse(self.socket_dir.exists())
+        set_acl(self.home, DEFAULT_HOME_ACE)
+        set_acl(self.state_root(), DEFAULT_HOME_ACE)  # S 本身有 ACL
+        self.assertEqual(self.refused(mount, uuid), 'READER_LAUNCH_REFUSED ha_acceptance_missing')
+        check = subprocess.run(self.argv(mount, uuid, '--check-only'), capture_output=True, timeout=180)
+        self.assertEqual(check.stderr.decode().strip().splitlines()[-1], 'READER_LAUNCH_REFUSED socket_parent_untrusted')
+        set_acl(self.state_root())
+        self.socket_dir.mkdir(mode=0o700)
+        set_acl(self.socket_dir, DEFAULT_HOME_ACE)  # socket 目錄有 ACL：HA 記錄過關，端點閘擋
+        self.assertEqual(self.refused(mount, uuid), 'READER_LAUNCH_REFUSED socket_dir_identity')
+        set_acl(self.socket_dir)
+        child = self.launch(mount, uuid)
+        self.assertNotEqual(self.ask('status'), 'MONITOR_READER_UNAVAILABLE')
+        child.send_signal(signal.SIGTERM)
+        child.communicate(timeout=30)
+        self.assertEqual(child.returncode, 0)
         self.assertEqual(fingerprint(mount), before)
 
 

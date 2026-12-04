@@ -20,6 +20,7 @@ bootstrap）→ `reader_bootstrap.py`（只用標準庫，驗直譯器、runtime
    逐一釋放描述符、寫收尾紀錄；服務與監督程序不刪 socket 端點（殘留只經 `--reclaim` 持鎖回收），回傳服務的結束碼。
 """
 import argparse
+import ctypes
 import datetime
 import errno
 import fcntl
@@ -631,16 +632,158 @@ def ha_record_path(home):
     return '/'.join((home, *HA_STATE_PARTS, HA_RECORD_NAME))
 
 
+# ---- 狀態根的嚴格祖先：只含 deny 項的延伸 ACL（OPS-53／JO-4，HA 12/5 07:12）-------------------------------
+# macOS 家目錄預設帶 `group:everyone deny delete`。deny 項只會收回 mode 給的權限，不會把修改權授給 mode 以外的身分，
+# 所以只在「核准帳號真實 home 下狀態根 S 的嚴格祖先」（`/` 起到 .local/state；不含 S）這條鏈，接受「沒有延伸 ACL，
+# 或延伸 ACL 的每一項都可靠讀出是 deny」。任何 allow（不論與 deny 混合、順序如何）、未知標記、零項、讀取或解析
+# 失敗、兩種讀法不一致、非 macOS 的任何延伸 ACL，一律拒絕。S 本身、S 以下（socket 目錄、lock、端點）、HA 記錄
+# 照舊不接受任何延伸 ACL。共用的 boot.trusted、rb.trusted_ancestor、rb.has_acl 與 perl 入口都不改；程式樹、runtime、
+# 來源卷、root 核准設定、plist、其他 socket 根照舊。每層的 owner／mode／所有權生效／不是 symlink 也照舊。
+ACL_TYPE_EXTENDED = 0x00000100
+ACL_FIRST_ENTRY, ACL_NEXT_ENTRY = 0, -1
+ACL_EXTENDED_DENY = 2
+ACL_MAX_ENTRIES = 64
+ANCESTOR_ACL_ACCEPTED = frozenset({'none', 'deny-only'})
+
+
+def _darwin_acl_kind(libc, acl):
+    """已取得的 acl_t：逐項（acl_get_entry／acl_get_tag_type）與文字（acl_to_text）兩種讀法都要每項是 deny、
+    項數相同且至少一項，才回 'deny-only'；否則 'refuse'。"""
+    libc.acl_get_entry.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)]
+    libc.acl_get_entry.restype = ctypes.c_int
+    libc.acl_get_tag_type.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+    libc.acl_get_tag_type.restype = ctypes.c_int
+    libc.acl_to_text.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ssize_t)]
+    libc.acl_to_text.restype = ctypes.c_void_p
+    libc.acl_free.argtypes = [ctypes.c_void_p]
+    count = 0
+    entry = ctypes.c_void_p()
+    while True:
+        ctypes.set_errno(0)
+        if libc.acl_get_entry(acl, ACL_FIRST_ENTRY if count == 0 else ACL_NEXT_ENTRY, ctypes.byref(entry)) != 0:
+            if ctypes.get_errno() != errno.EINVAL:  # macOS 以 EINVAL 表示沒有下一項；其他錯誤：讀不完整
+                return 'refuse'
+            break
+        tag = ctypes.c_int(-1)
+        if libc.acl_get_tag_type(entry, ctypes.byref(tag)) != 0 or tag.value != ACL_EXTENDED_DENY:
+            return 'refuse'
+        count += 1
+        if count > ACL_MAX_ENTRIES:
+            return 'refuse'
+    length = ctypes.c_ssize_t(-1)
+    text = libc.acl_to_text(acl, ctypes.byref(length))
+    if not text:
+        return 'refuse'
+    try:
+        if length.value < 0:
+            return 'refuse'
+        raw = ctypes.string_at(text, length.value)
+    finally:
+        libc.acl_free(text)
+    return 'deny-only' if acl_text_deny_only(raw, count) else 'refuse'
+
+
+def acl_text_deny_only(raw, count):
+    """acl_to_text 的輸出：標頭 `!#acl 1`，之後恰好 count（≥1）行，每行 6 欄、第 5 欄的種類是 deny（可帶
+    `,file_inherit` 等旗標），例如 `group:<UUID>:everyone:12:deny:delete`。認不得的格式一律 False。"""
+    try:
+        lines = raw.decode('utf-8').split('\n')
+    except UnicodeDecodeError:
+        return False
+    if lines[-1] == '':
+        lines.pop()
+    if count < 1 or not lines or lines[0] != '!#acl 1' or len(lines) - 1 != count:
+        return False
+    for line in lines[1:]:
+        fields = line.split(':')
+        if len(fields) != 6 or fields[4].split(',')[0] != 'deny':
+            return False
+    return True
+
+
+def ancestor_acl_kind(descriptor):
+    """延伸 ACL 的種類（只取樣一次）：'none'（沒有）、'deny-only'（macOS，每一項都可靠讀出是 deny）、'refuse'（其他
+    一切，含讀取失敗）。只給狀態根的嚴格祖先用。"""
+    if sys.platform != 'darwin':
+        return 'none' if not rb.has_acl(descriptor) else 'refuse'
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        get = libc.acl_get_fd_np
+        get.argtypes = [ctypes.c_int, ctypes.c_int]
+        get.restype = ctypes.c_void_p
+        ctypes.set_errno(0)
+        acl = get(descriptor, ACL_TYPE_EXTENDED)
+        if not acl:
+            return 'none' if ctypes.get_errno() == errno.ENOENT else 'refuse'
+        try:
+            return _darwin_acl_kind(libc, acl)
+        finally:
+            libc.acl_free(acl)
+    except (OSError, AttributeError, ValueError):
+        return 'refuse'
+
+
+def _ha_state_ancestor(descriptor, uids, code, last):
+    """boot.trusted 的同一組條件，只把「無延伸 ACL」換成 ANCESTOR_ACL_ACCEPTED。只用在 HA 狀態根的嚴格祖先。"""
+    try:
+        info = os.fstat(descriptor)
+    except OSError:
+        raise rb.BoundaryError(code)
+    rb.require(boot.ownership_enforced(descriptor), code)
+    rb.require(info.st_uid in uids and ancestor_acl_kind(descriptor) in ANCESTOR_ACL_ACCEPTED, code)
+    if info.st_mode & 0o022:
+        rb.require(stat.S_ISDIR(info.st_mode) and info.st_mode & stat.S_ISVTX and info.st_uid == 0 and not last, code)
+    return info
+
+
+def approved_state_root():
+    """執行身分若是核准帳號，回傳 <真實 home>/.local/state/jcv-ops-reader；查不到或不是核准帳號回 None（不開例外）。"""
+    try:
+        home = approved_home(os.geteuid())
+    except rb.BoundaryError:
+        return None
+    return '/'.join((home, *HA_STATE_PARTS))
+
+
+def _socket_state_ancestor(descriptor):
+    """rb.trusted_ancestor 的同一組條件，只把「無延伸 ACL」換成 ANCESTOR_ACL_ACCEPTED。只用在狀態根的嚴格祖先。"""
+    info = os.fstat(descriptor)
+    rb.require_ownership_enforced(descriptor, 'socket_parent_untrusted')
+    rb.require(stat.S_ISDIR(info.st_mode) and info.st_uid in {0, os.geteuid()}, 'socket_parent_untrusted')
+    rb.require(ancestor_acl_kind(descriptor) in ANCESTOR_ACL_ACCEPTED, 'socket_parent_untrusted')
+    rb.require(not info.st_mode & 0o022 or (info.st_mode & stat.S_ISVTX and info.st_uid == 0),
+               'socket_parent_untrusted')
+
+
+def socket_parent_check(parent_path):
+    """socket 目錄上層鏈的逐層檢查。只有上層恰好是核准帳號的狀態根 S 時，`/` 到 S 的上一層改用
+    _socket_state_ancestor，S 本身仍是 rb.trusted_ancestor；其他位置一律 rb.trusted_ancestor。"""
+    if parent_path != approved_state_root():
+        return rb.trusted_ancestor
+    total = len([part for part in parent_path.split('/') if part]) + 1  # walk_directories 依序檢查 `/` 與每一層
+    seen = [0]
+
+    def check(descriptor):
+        index = seen[0]
+        seen[0] += 1
+        if index < total - 1:
+            _socket_state_ancestor(descriptor)
+        else:
+            rb.trusted_ancestor(descriptor)
+    return check
+
+
 def open_ha_state_directory(home, owner_uid, code):
-    """從 `/` 逐層 O_NOFOLLOW 開到 <home>/.local/state/jcv-ops-reader，每層個別驗（都要所有權生效、無延伸 ACL、
-    group／other 不可寫、不是 symlink）：home 以上各層由 HA_ABOVE_HOME_OWNERS（root）擁有（允許 root 的 sticky
-    中間層）；home、.local、.local/state 由核准帳號擁有；狀態根由核准帳號擁有、權限恰好 0700。回傳狀態根 fd。"""
+    """從 `/` 逐層 O_NOFOLLOW 開到 <home>/.local/state/jcv-ops-reader，每層個別驗（都要所有權生效、group／other
+    不可寫、不是 symlink）：home 以上各層由 HA_ABOVE_HOME_OWNERS（root）擁有（允許 root 的 sticky 中間層）；home、
+    .local、.local/state 由核准帳號擁有；狀態根由核准帳號擁有、權限恰好 0700。延伸 ACL：狀態根不得有；它的嚴格
+    祖先（`/` 到 .local/state）只接受沒有或只含 deny 項（ancestor_acl_kind）。回傳狀態根 fd。"""
     owner = frozenset({owner_uid})
     above = [part for part in home.split('/') if part]
     parts = above + list(HA_STATE_PARTS)
     current = os.open('/', rb.DIRECTORY_FLAGS)
     try:
-        boot.trusted(current, HA_ABOVE_HOME_OWNERS, code, last=False)
+        _ha_state_ancestor(current, HA_ABOVE_HOME_OWNERS, code, last=False)
         for index, part in enumerate(parts):
             try:
                 child = os.open(part, rb.DIRECTORY_FLAGS, dir_fd=current)
@@ -649,12 +792,13 @@ def open_ha_state_directory(home, owner_uid, code):
             os.close(current)
             current = child
             if index < len(above) - 1:
-                boot.trusted(current, HA_ABOVE_HOME_OWNERS, code, last=False)
-            else:
-                info = boot.trusted(current, owner, code, last=True)  # 不接受 sticky 例外
+                _ha_state_ancestor(current, HA_ABOVE_HOME_OWNERS, code, last=False)
+            elif index < len(parts) - 1:
+                info = _ha_state_ancestor(current, owner, code, last=True)  # 不接受 sticky 例外
                 rb.require(stat.S_ISDIR(info.st_mode), code)
-                if index == len(parts) - 1:
-                    rb.require(stat.S_IMODE(info.st_mode) == 0o700, code)
+            else:
+                info = boot.trusted(current, owner, code, last=True)  # 狀態根：不接受任何延伸 ACL
+                rb.require(stat.S_ISDIR(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o700, code)
         return current
     except boot.Refused as error:
         os.close(current)
@@ -1179,7 +1323,7 @@ class ReaderEndpoint(rb.SocketEndpoint):
                 raise
         else:
             grand, parent = rb.walk_directories(parent_path, 'socket_parent_untrusted', 'socket_parent_untrusted',
-                                                check=rb.trusted_ancestor)
+                                                check=socket_parent_check(parent_path))
             os.close(grand)
         try:
             created = False
