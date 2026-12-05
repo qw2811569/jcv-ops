@@ -293,6 +293,15 @@ class InheritedEndpoint(rb.SocketEndpoint):
         self._lock_fd = lock_fd
         self._bound = tuple(bound)
 
+    def socket_identity(self):
+        """#66 的身分檢查之外，端點名稱所指的檔案系統物件（不是 listener 的 socket fd）不得有延伸 ACL：以路徑讀 ACL，
+        讀前讀後名稱都指向 launcher 取樣的 inode、ctime 不變（OPS-53／JO-4）。"""
+        identity = super().socket_identity()
+        if identity.get('exists'):
+            rb.named_acl_absent(self._dir_fd, self.directory, self.name, self._bound, 'reader_socket_acl',
+                                'socket_path_changed')
+        return identity
+
 
 def report(fds, text):
     """經狀態 pipe 告訴監督程序（READY／STOP <代碼>）。pipe 為非阻塞、訊息小於 PIPE_BUF：寫不進去就放棄，
@@ -419,9 +428,14 @@ def run(config):
         identity = config['volume']
         endpoint = InheritedEndpoint(config['socketDir'], config['socketGroup'], config['allowedUids'],
                                      fds['listener'], fds['socketDir'], fds['lock'], config['bound'], config['timeout'])
+        exemption = config.get('sourceNoowners')
+        if exemption is not None:  # 只有 launcher 判定為核准 noowners 來源時才有；這裡再核寫死的四個位置
+            rb.require(reader_source.approved_noowners_source(config['mount'], identity['VolumeUUID'], config['root'],
+                                                              config['site'], [reader_source.APPROVED_SOURCE_LOCK]),
+                       'source_exception_invalid')
         source = reader_source.VerifiedSource(
             config['mount'], identity['VolumeUUID'], config['trustedUids'],
-            reader_source.held_probe(fds['mount'], config['mount'], identity))
+            reader_source.held_probe(fds['mount'], config['mount'], identity), noowners=exemption)
         check = reader_source.held_volume_check(fds['mount'], config['mount'], identity)
         service = Service(source, check, Worker(fds['workerIn'], fds['workerOut']), config['root'], config['site'],
                           config['logicalRoot'])

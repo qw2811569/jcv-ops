@@ -16,6 +16,8 @@
 
 信任前提：所在檔案系統執行所有權（macOS 只收 APFS 且未設 MNT_IGNORE_OWNERSHIP）、owner 在信任
 集合、沒有延伸 ACL、group／other 不可寫（root 擁有的 sticky 目錄例外，不得是最後一層）。
+核准 runtime 的嚴格祖先（HA 12/5 08:3x）：`--node` 所在目錄、`--python-prefix` 的嚴格祖先接受只含 deny 項的延伸 ACL
+（ancestor_acl_kind）；所在目錄、prefix 與其下、執行檔本體照舊。
 
 唯一例外（HA 12/3 14:0x／15:0x 裁決）：**已核准的 SSD 程式樹**——實際路徑恰好是
 `APPROVED_PROGRAM_PARENT/<40 位小寫十六進位 SHA>`，而且所在卷就是以 noowners 掛載在 `APPROVED_PROGRAM_VOLUME`
@@ -129,25 +131,127 @@ def has_acl(descriptor):
     return True
 
 
-def trusted(descriptor, uids, code, last=True):
+# ---- 嚴格祖先只含 deny 項的延伸 ACL（OPS-53／JO-4，HA 12/5 07:12、08:3x）-----------------------------------------
+# macOS 家目錄預設帶 `group:everyone deny delete`。deny 只收回 mode 給的權限，不會把修改權授給 mode 以外的身分。
+# 共用核心（本檔只用標準庫；launcher 沿用同一份）：只給呼叫端明列的核准用途——狀態根 S 的嚴格祖先（launcher）、
+# 已核准且有釘選的 --node／--python 實體執行檔所在目錄的嚴格祖先、--python-prefix 的嚴格祖先。所在目錄（含 prefix）
+# 本身、受檢子樹、執行檔本身照舊拒任何延伸 ACL。預設（deny_only_acl=False）行為不變。
+ACL_TYPE_EXTENDED = 0x00000100
+ACL_FIRST_ENTRY, ACL_NEXT_ENTRY = 0, -1
+ACL_EXTENDED_DENY = 2
+ACL_MAX_ENTRIES = 64
+ANCESTOR_ACL_ACCEPTED = frozenset({'none', 'deny-only'})
+
+
+def acl_text_deny_only(raw, count):
+    """acl_to_text 的輸出：標頭 `!#acl 1`，之後恰好 count（≥1）行，每行 6 欄、第 5 欄的種類是 deny（可帶
+    `,file_inherit` 等旗標），例如 `group:<UUID>:everyone:12:deny:delete`。認不得的格式一律 False。"""
+    try:
+        lines = raw.decode('utf-8').split('\n')
+    except UnicodeDecodeError:
+        return False
+    if lines[-1] == '':
+        lines.pop()
+    if count < 1 or not lines or lines[0] != '!#acl 1' or len(lines) - 1 != count:
+        return False
+    for line in lines[1:]:
+        fields = line.split(':')
+        if len(fields) != 6 or fields[4].split(',')[0] != 'deny':
+            return False
+    return True
+
+
+def _darwin_acl_kind(libc, acl):
+    """已取得的 acl_t：逐項（acl_get_entry／acl_get_tag_type）與文字（acl_to_text）兩種讀法都要每項是 deny、
+    項數相同且至少一項，才回 'deny-only'；否則 'refuse'。"""
+    libc.acl_get_entry.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)]
+    libc.acl_get_entry.restype = ctypes.c_int
+    libc.acl_get_tag_type.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+    libc.acl_get_tag_type.restype = ctypes.c_int
+    libc.acl_to_text.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ssize_t)]
+    libc.acl_to_text.restype = ctypes.c_void_p
+    libc.acl_free.argtypes = [ctypes.c_void_p]
+    count = 0
+    entry = ctypes.c_void_p()
+    while True:
+        ctypes.set_errno(0)
+        if libc.acl_get_entry(acl, ACL_FIRST_ENTRY if count == 0 else ACL_NEXT_ENTRY, ctypes.byref(entry)) != 0:
+            if ctypes.get_errno() != errno.EINVAL:  # macOS 以 EINVAL 表示沒有下一項；其他錯誤：讀不完整
+                return 'refuse'
+            break
+        tag = ctypes.c_int(-1)
+        if libc.acl_get_tag_type(entry, ctypes.byref(tag)) != 0 or tag.value != ACL_EXTENDED_DENY:
+            return 'refuse'
+        count += 1
+        if count > ACL_MAX_ENTRIES:
+            return 'refuse'
+    length = ctypes.c_ssize_t(-1)
+    text = libc.acl_to_text(acl, ctypes.byref(length))
+    if not text:
+        return 'refuse'
+    try:
+        if length.value < 0:
+            return 'refuse'
+        raw = ctypes.string_at(text, length.value)
+    finally:
+        libc.acl_free(text)
+    return 'deny-only' if acl_text_deny_only(raw, count) else 'refuse'
+
+
+def ancestor_acl_kind(descriptor):
+    """延伸 ACL 的種類（同一描述符只取樣一次）：'none'、'deny-only'（macOS，每一項都可靠讀出是 deny）、'refuse'
+    （其他一切，含讀取失敗、非 macOS 的任何延伸 ACL）。"""
+    if sys.platform != 'darwin':
+        return 'none' if not has_acl(descriptor) else 'refuse'
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        get = libc.acl_get_fd_np
+        get.argtypes = [ctypes.c_int, ctypes.c_int]
+        get.restype = ctypes.c_void_p
+        ctypes.set_errno(0)
+        acl = get(descriptor, ACL_TYPE_EXTENDED)
+        if not acl:
+            return 'none' if ctypes.get_errno() == errno.ENOENT else 'refuse'
+        try:
+            return _darwin_acl_kind(libc, acl)
+        finally:
+            libc.acl_free(acl)
+    except (OSError, AttributeError, ValueError):
+        return 'refuse'
+
+
+def trusted(descriptor, uids, code, last=True, deny_only_acl=False):
+    """信任前提。deny_only_acl=True 只給上面明列的嚴格祖先：延伸 ACL 改為「沒有，或每一項都是 deny」；其餘不變。"""
     try:
         info = os.fstat(descriptor)
     except OSError:
         raise Refused(code)
     require(ownership_enforced(descriptor), code)
-    require(info.st_uid in uids and not has_acl(descriptor), code)
+    acl_ok = ancestor_acl_kind(descriptor) in ANCESTOR_ACL_ACCEPTED if deny_only_acl else not has_acl(descriptor)
+    require(info.st_uid in uids and acl_ok, code)
     if info.st_mode & 0o022:
         require(stat.S_ISDIR(info.st_mode) and info.st_mode & stat.S_ISVTX and info.st_uid == 0 and not last, code)
     return info
 
 
-def open_trusted_directory(path, uids, code):
-    """從 `/` 逐層 O_NOFOLLOW 開到 path，每層驗信任前提；回傳最後一層 fd。"""
+def _relaxed_depth(path, anchor, code):
+    """anchor（path 本身或它的祖先）的層數；它的嚴格祖先（層數較小的各層）才接受 deny-only。anchor 為 None：0。"""
+    if anchor is None:
+        return 0
+    require(anchor.startswith('/') and os.path.normpath(anchor) == anchor and '\0' not in anchor
+            and (path == anchor or path.startswith(anchor.rstrip('/') + '/')), code)
+    return len([part for part in anchor.split('/') if part])
+
+
+def open_trusted_directory(path, uids, code, anchor=None):
+    """從 `/` 逐層 O_NOFOLLOW 開到 path，每層驗信任前提；回傳最後一層 fd。anchor（核准用途才給）：anchor 的
+    嚴格祖先接受只含 deny 項的延伸 ACL；anchor 本身與以下照舊。"""
     require(path.startswith('/') and os.path.normpath(path) == path and '\0' not in path, code)
+    relaxed = _relaxed_depth(path, anchor, code)
     current = os.open('/', DIRECTORY_FLAGS)
     try:
         parts = [part for part in path.split('/') if part]
-        trusted(current, uids, code, last=not parts)
+        trusted(current, uids, code, last=not parts, deny_only_acl=0 < relaxed)
         for index, part in enumerate(parts):
             try:
                 child = os.open(part, DIRECTORY_FLAGS, dir_fd=current)
@@ -155,7 +259,7 @@ def open_trusted_directory(path, uids, code):
                 raise Refused(code)
             os.close(current)
             current = child
-            trusted(current, uids, code, last=index == len(parts) - 1)
+            trusted(current, uids, code, last=index == len(parts) - 1, deny_only_acl=index + 1 < relaxed)
         return current
     except BaseException:
         os.close(current)
@@ -283,7 +387,7 @@ def open_approved_program_root(root, uids, code):
     return current, lambda descriptor, last: _approved_level(descriptor, volume_dev, code)
 
 
-def tree_digest(root, uids, code, allow_symlinks=False, approved=False):
+def tree_digest(root, uids, code, allow_symlinks=False, approved=False, relax_ancestors=False):
     """整棵樹的摘要：sha256(concat(相對路徑 NUL 內容 sha256（symlink 為 'link:'＋目標） LF))，依名稱排序。
     每個目錄與檔都驗信任前提；symlink 只在 allow_symlinks 時接受：核 owner，且實際目標存在、在樹內。
     approved=True（只供已核准的 SSD 程式樹，不與 allow_symlinks 併用）：改以 _approved_level 驗每一項，摘要演算法不變。
@@ -292,7 +396,8 @@ def tree_digest(root, uids, code, allow_symlinks=False, approved=False):
         require(not allow_symlinks, code)
         top, check = open_approved_program_root(root, uids, code)
     else:
-        top = open_trusted_directory(root, uids, code)
+        # relax_ancestors（只給 runtime 前綴）：root 的嚴格祖先接受 deny-only；root 與整棵樹照舊
+        top = open_trusted_directory(root, uids, code, anchor=root if relax_ancestors else None)
 
         def check(descriptor, last):
             return trusted(descriptor, uids, code, last=last)
@@ -346,12 +451,14 @@ def program_digest(root, uids):
 
 def runtime_digest(prefix, uids):
     """runtime 前綴（例如 Python framework 的版本目錄）：允許樹內 symlink（不跟隨）。"""
-    return tree_digest(prefix, uids, 'runtime_untrusted', allow_symlinks=True)
+    return tree_digest(prefix, uids, 'runtime_untrusted', allow_symlinks=True, relax_ancestors=True)
 
 
-def verify_executable(path, expected_sha, uids):
+def verify_executable(path, expected_sha, uids, anchor=None):
+    """釘選的執行檔（--node／--python）：父鏈與本體可信、SHA-256 等於釘選。anchor（核准用途）：node 給所在目錄、
+    python 給 --python-prefix；anchor 的嚴格祖先接受 deny-only，anchor 本身以下（所在目錄、前綴）與執行檔照舊。"""
     require(path.startswith('/') and os.path.realpath(path) == path, 'runtime_invalid')
-    parent = open_trusted_directory(os.path.dirname(path), uids, 'runtime_untrusted')
+    parent = open_trusted_directory(os.path.dirname(path), uids, 'runtime_untrusted', anchor=anchor)
     try:
         try:
             handle = os.open(os.path.basename(path), os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0),
@@ -426,11 +533,12 @@ def verify(argv, program_root=HERE):
     require(running_executable() == python, 'runtime_not_running_python')
     problem = loaded_runtime_problem(prefix, [program_root])
     require(problem is None, problem or 'runtime_flags')
-    verify_executable(python, _single(argv, '--python-sha256'), uids)
     require(prefix.startswith('/') and os.path.realpath(prefix) == prefix and python.startswith(prefix + '/'),
-            'runtime_invalid')
+            'runtime_invalid')  # 先核 prefix 與本體的關係，才拿 prefix 當 anchor
+    verify_executable(python, _single(argv, '--python-sha256'), uids, anchor=prefix)
     require(runtime_digest(prefix, uids) == _single(argv, '--python-prefix-digest'), 'runtime_digest_mismatch')
-    verify_executable(_single(argv, '--node'), _single(argv, '--node-sha256'), uids)
+    node = _single(argv, '--node')
+    verify_executable(node, _single(argv, '--node-sha256'), uids, anchor=os.path.dirname(node))
     require(program_digest(program_root, uids) == _single(argv, '--program-digest'), 'program_digest_mismatch')
     return python
 
