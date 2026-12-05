@@ -509,6 +509,9 @@ macOS framework 版 Python 的 `bin/python3.x` 只是轉呼叫的 stub，要用 
 | `StateAncestorAcl` | macOS（TMPDIR 在執行所有權的 APFS，例如 SSD 上 `-owners on` 的映像） | 真 home 形狀（`U`（代 `/Users`）／帳號 home 0755＋預設 `everyone deny delete`／`.local/state/jcv-ops-reader` 0700）：判定只收全 deny（含多項、繼承旗標、繼承來的 deny、一般檔），allow-only、deny＋allow 任一順序都拒；文字讀法項數不符、標頭不符、allow、欄位含冒號、亂碼都拒；`acl_get_fd_np` 失敗（EACCES、無 errno）、逐項讀取 EIO、未知標記、標記讀取失敗、零項、`acl_to_text` 失敗都拒（真 libc 包一層注入失敗）；HA 記錄：無 ACL 對照通過、home 預設 deny 通過、四個嚴格祖先都只含 deny 通過，同層在 `boot.trusted`／`rb.trusted_ancestor` 仍被拒；任一祖先 allow／混合拒、無權開下一層拒；`S` 或記錄帶 deny 拒、home／`/Users` 替身可他寫、`S` 0750、記錄 0640、`/Users` 替身非 root（正式值）、uid 不符、`.local` 是 symlink 都拒；socket 目錄：home 預設 deny 時 `S/socket` 建立為本身分 0700，任一祖先 allow／混合、`S` 帶 deny（`socket_parent_untrusted`）、`S/socket` 帶 deny（`socket_dir_identity`）、home 可他寫都拒；上層不是 `S`（`.local/state/other`、home）、其他 socket 根（帶 deny）、查不到核准帳號都照原規則拒；程式樹、runtime、`open_trusted_directory`、`require_trusted_chain`、perl `digest` 在 deny home 下仍拒（拿掉 ACL 的對照 perl 通過） |
 | `HomeAclReclaim` | macOS（同上） | 持鎖回收：無 ACL 對照與 home 預設 deny 都 `stale_removed`；home 混 allow、`.local` allow、`S` 或 HA 記錄帶 deny → `ha_acceptance_missing`，`S/socket` 帶 deny → HA 記錄過關後 `socket_dir_identity`，都不動端點；復原後回收成功 |
 | `HomeAclLayoutReader` | macOS＋CLT＋`OPS53_DISK_IMAGE=1` | 繼承 `ApprovedLayoutReader`（含 `DiskImageReader`）全部案例，合成 home 先帶預設 `everyone deny delete`：真服務 READY、`--check-only`、perl → bootstrap → launcher 入口鏈到讀正式 root 設定才停、持鎖回收照舊；另驗停點：home 混 allow → 服務 `ha_acceptance_missing`（不建 socket 目錄）、`--check-only` `socket_parent_untrusted`；`S` 帶 deny → 服務 `ha_acceptance_missing`、`--check-only` `socket_parent_untrusted`；`S/socket` 帶 deny → 服務 `socket_dir_identity`；復原後服務就緒 |
+| `EndpointObjectAcl` | macOS（TMPDIR 在執行所有權的 APFS） | 真 home 形狀下：lock 帶 deny／allow／混合 ACL → 取鎖 `socket_lock_acl` 且鎖已放（另一描述符取得 `LOCK_NB`），無 ACL 對照通過；取鎖後 lock 加 ACL → GO 前 `endpoint_premise_lock`；bind 後端點加 ACL → GO 前 `endpoint_premise_endpoint`、`socket_identity` `reader_socket_acl`；bind 取樣讀的是端點名稱路徑（不是 listener fd）、看到 ACL 即 `reader_socket_acl`；服務接手的 `InheritedEndpoint.socket_identity` 端點帶 allow → `reader_socket_acl`、名稱換成另一個同 owner／mode 的 socket → `socket_path_changed`；回收：殘留端點帶 deny／allow → `stale_socket_acl`、lock 帶 ACL → `socket_lock_acl`，前後 (dev, ino, ctime) 不變；讀 ACL 途中名稱被換 → `socket_path_changed`、兩個 socket 都沒刪；ACL 讀不到（libc 不可用）視為有 ACL → 拒絕；拿掉 ACL 後回收成功 |
+| `SourceApproval` | macOS、Linux | 寫死的核准來源五值；只有逐字相同才選中（recovery／snapshot 卷、錯 UUID、祖先或子目錄當 root、尾斜線、根以外 site、別的 lock、沒有 lock、多一把 lock、掛載點尾斜線或大小寫不同都不選中）；服務端掛載點不是寫死值、身分不是四層都拒絕（`source_exception_invalid`） |
+| `ApprovedNoownersSource` | macOS＋CLT＋`OPS53_DISK_IMAGE=1` | 合成 noowners APFS（`hdiutil -owners off`）代替核准卷，程式樹複本與測試行程只改寫死的掛載點／UUID 兩行：未選中時 `ownership_not_enforced`（首版行為）；選中後 `--check-only` 通過（`sourceNoowners: true`，`ownershipEnforced: false`）、真服務回應全部合成指令、停止後來源指紋不變；祖先當 root、根以外 site、別的 lock、多一把 lock、同卷兄弟樹、另一個 noowners 卷都 `ownership_not_enforced`；`data/runs`、`data/manifests` 0775 與 `data` 帶 ACL 照舊 `source_untrusted`；共同鎖為 0664 一般檔時通過；服務端：`data` 下的開檔／讀、`data` 本身通過，兄弟樹、祖先列目錄、沒有例外、`data` 身分不同、掛載性質認不得都 `ownership_not_enforced`；Node 在帶預設 deny 的真 home 形狀下 `verify_executable` 回 `runtime_untrusted`（無 ACL 對照通過） |
 | `DiskImageReader` | macOS＋`OPS53_DISK_IMAGE=1` | 程式樹複製到暫存 APFS 目錄；runtime 用 root 擁有的 CLT Python（前綴整棵驗）與複製到可信暫存目錄的 node；入口鏈的釘選與拒絕由正式入口鏈（perl 入口 → bootstrap → launcher）驗；需要真的服務的項目，以同一個核准 runtime 直接執行 launcher，只在該行程內把寫死的核准設定位置、保管者、核准帳號與 launchd 工作紀錄指向合成 fixture（正式入口沒有這條路；這些成功案例不證明 launchd 出處）。驗了：`--check-only` 收據；14 個指令；`release-path` 邏輯根；上游原 client 相容；requester uid 不符拒送；未授權 requester 被丟棄；第二個啟動者；一般卸載被拒；SIGTERM 後 worker 結束、端點保留並記錄（`identity confirmed at <時間>`；持鎖回收或測試的人工回收後才能再啟動）；socket 目錄是 owner 本身分的 `0700`；來源與 lock 未變；執行中強制卸載或換卷都停止；缺卷、同名普通目錄、他卷、忽略所有權、程式摘要、runtime 摘要、bootstrap 摘要、非釘選直譯器、實際參數多一個（自填信任身分）、殘留 socket 都拒絕；正式入口鏈在正式位置沒有 root 保管的設定時拒絕（`approved_config_untrusted`，同時證明入口鏈的釘選都通過）；以核准的回收呼叫持鎖回收殘留端點後可重新啟動，reader 在跑時回收被拒（`socket_endpoint_live`）；端點未通過確認時，已授權的請求在 backlog 拿不到任何回覆、服務停止；確認期間收到停止請求時不送 GO、不宣告就緒；服務在 READY 前就結束（模擬 sandbox-exec／直譯器在接手前退出）、spawn 失敗、READY 前收到 SIGTERM、`prepare()` 之後立刻有停止請求時，bind 了但連不上、監督程序回收服務子行程與 worker、釋放描述符、保留端點；人工回收端點後可重新啟動 |
 
 **開發機 runtime 的實測結果**：nvm 的 node 在家目錄下，家目錄有 ACL；Homebrew Python 的 Cellar 群組可寫。
@@ -628,11 +631,45 @@ worker，不能代驗 GO、READY 或回收。
   不一致、非 macOS 的任何延伸 ACL：一律拒絕。用到的兩處：HA 記錄的 `open_ha_state_directory`（`/` 到 `.local/state`；
   `S` 仍照 `boot.trusted` 不得有 ACL）、`ReaderEndpoint.open_directory`（只有 socket 目錄的上層**恰好是** `S` 時，
   `/` 到 `S` 的上一層改用同一判定，`S` 本身仍 `rb.trusted_ancestor`；其他 socket 根、執行身分不是核准帳號一律原規則）。
-  `S` 本身、socket 目錄、HA 記錄仍拒任何延伸 ACL；lock 與端點的檢查不變。owner／mode／所有權生效／不是 symlink／逐層
-  `O_NOFOLLOW` 照舊。共用的 `boot.trusted`、`rb.trusted_ancestor`、`rb.has_acl`、`rb.require_trusted_chain` 與 perl 入口
-  （`require_no_acl`）都沒有改：程式樹、runtime、`--python`／`--node`、來源卷、root 核准設定、plist 照舊拒任何延伸 ACL。
-  perl 入口與 bootstrap 不碰 `S` 這條鏈（它們只驗程式樹、runtime、直譯器與 node），所以不會在前面先拒。不改家目錄 ACL，
-  沒有旗標或寬鬆 fallback。
+  `S` 本身、socket 目錄、HA 記錄、`reader.sock.lock`、`reader.sock` 仍拒任何延伸 ACL（下一項）。owner／mode／所有權
+  生效／不是 symlink／逐層 `O_NOFOLLOW` 照舊。共用的 `boot.trusted`、`rb.trusted_ancestor`、`rb.has_acl`、
+  `rb.require_trusted_chain` 與 perl 入口（`require_no_acl`）都沒有改：程式樹、runtime、`--python`／`--node`、root 核准
+  設定、plist 照舊拒任何延伸 ACL。perl 入口與 bootstrap 不碰 `S` 這條鏈（它們只驗程式樹、runtime、直譯器與 node），
+  所以不會在前面先拒。不改家目錄 ACL，沒有旗標或寬鬆 fallback。
+- lock 與端點本身的延伸 ACL（OPS-53／JO-4 續作，HA 12/5 08:05；父目錄 `0700` 且無 ACL 不能證明子項沒有 ACL）：
+  - `reader.sock.lock`：`ReaderEndpoint.acquire()` 在 #66 的 `O_NOFOLLOW`／一般檔／owner／單一連結／`flock` 之後，以
+    **同一個持有的描述符**（就是名稱所指的 vnode）核無 ACL；有或無法判定就放鎖、關描述符、`socket_lock_acl`。正常服務
+    （`prepare`）與持鎖回收都經此。GO 前的 `lock_is_held()` 在核「持有描述符與名稱同一 inode」之後再核同一描述符無
+    ACL，不符 `endpoint_premise_lock`。
+  - `reader.sock`：Unix socket 的檔案系統物件不能 `open`，listener／連線的 socket fd 也不是那個 vnode，所以以路徑
+    `acl_get_link_np`（不跟 symlink）讀 ACL，讀前讀後核「socket 目錄名稱仍是持有的目錄 fd、端點名稱仍是本次取樣的
+    (dev, ino)、ctime 不變」（`rb.named_acl_absent`；改 ACL 會改 ctime）。用在：bind 後取樣（`bind_endpoint` →
+    `ReaderEndpoint.socket_identity`，`reader_socket_acl`）、GO 前放行條件（`endpoint_premise_endpoint`）、服務接手後
+    listen 時的身分檢查（`reader_service.InheritedEndpoint.socket_identity`，`reader_socket_acl`）。名稱被換成別的
+    物件：`socket_path_changed`。
+  - 持鎖回收（`ReaderEndpoint.clear_stale`，取代 #66 同名方法、條件不減）：取得 lock（同上）→ 殘留端點 type／owner／
+    group／mode → 連線探測前核 ACL（同一 inode、ctime 等於最初取樣）→ 探測被拒 → 移除前再核一次 → 才 `unlink`。有 ACL
+    `stale_socket_acl`、身分或 ctime 有變 `socket_path_changed`，都不動端點、照原收尾釋放描述符。
+- 核准 noowners 來源（OPS-53／JO-4 續作，HA 12/5 08:05；12/1 單帳號信任模型下 HA 接受的已知限制）：
+  `reader_source` 寫死唯一一組來源：掛載點 `/Volumes/JCV-Projects`、VolumeUUID `88DFC98B-A54D-45E4-9099-9B069B9B843A`、
+  root `runtime/imap-producer/data`、site `runtime/imap-producer/data/site`、共同鎖 `runtime/imap-producer/data/state/run.lock`
+  （producer／ledger-close 同一把；0664 一般檔，與 `reader.sock.lock` 不同鎖，reader 只核它是卷內一般檔、sandbox 讀寫皆禁）。
+  參數逐字等於這組值（`approved_noowners_source`，只有 macOS，不比前綴；lock 恰好這一把）才「選中」，參數本身不能
+  授權別的值。launcher 在已驗 UUID 的掛載根描述符上逐層 `O_NOFOLLOW` 開出 掛載根→`runtime`→`imap-producer`→`data`
+  的 (dev, ino)（`approved_source_keys`），交給服務；服務再核寫死的掛載點／UUID／root／site 才採用。只略過「所有權
+  生效」一項（`require_source_chain`）：該描述符在掛載根以下、`fstatfs` 確知是 apfs＋`MNT_IGNORE_OWNERSHIP`、掛載點正是
+  核准掛載點（`known_noowners`；讀不到或認不得照舊 `ownership_not_enforced`）、沿途每一層等於同一組目錄身分、操作目標
+  在 `data` 之下（含 `data` 本身）。祖先（`runtime`、`imap-producer`）只能作為必經路徑，不能當讀取目標；兄弟樹、其他卷
+  （含 `jcv-imap-recovery`、`jcv-prod-snapshot`）、同卷其他目錄照舊拒絕。owner（noowners 的合成值仍要在信任集合）、
+  group／other 不可寫、延伸 ACL、hard link、同一裝置、唯讀、sandbox 與鎖約束照舊。不改卷所有權。
+  `VerifiedSource.read()`（#66 `SourceRoot`，服務請求路徑不用）不在例外內，照舊拒絕。
+- **仍不成立的安裝前提（本次沒有授權放寬，照固定規則會拒絕）**：
+  - `data/runs`、`data/manifests` 現場 `0775`：`check_trusted_tree` → `require_source_chain` 的 group 可寫規則獨立於所有權，
+    在 `--check-only`／服務都回 `source_untrusted`（合成 noowners 卷實測）。
+  - Node 在帶 `group:everyone deny delete` 的真 home 下（`/Users/chenkuichen/.nvm/...`）：bootstrap 與 launcher 的
+    `verify_executable` 父鏈走 `open_trusted_directory` → `trusted`，任何延伸 ACL 都拒，回 `runtime_untrusted`（合成真 home
+    形狀實測）。這不是 `S` 祖先例外的對象。
+  - 以上兩項需另行決定（換位置、改 mode 或另授權規則），本 PR 不處理；不能據此宣稱整條入口鏈在正式環境可用。
 
 ## 信任模型（來源讀取的保證只在這個前提下成立）
 

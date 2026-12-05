@@ -44,6 +44,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import reader_bootstrap as boot  # noqa: E402
 import reader_boundary as rb  # noqa: E402
+import reader_source  # noqa: E402
 from reader_service import SITE_VIRTUAL, Worker, ServiceStop  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
@@ -326,7 +327,8 @@ def open_mount(mount, volume_uuid, deadline, probe=rb.volume_identity):
         raise
 
 
-def check_trusted_tree(chain, relatives, trusted):
+def check_trusted_tree(chain, relatives, trusted, exemption=None):
+    """root／site 與固定目錄的信任前提。exemption（核准 noowners 來源，見 reader_source）只放行「所有權生效」一項。"""
     mount = chain[-1]
     device = os.fstat(mount).st_dev
     checked = []
@@ -351,7 +353,7 @@ def check_trusted_tree(chain, relatives, trusted):
             descriptors = chain[:-1] + [mount] + opened
             ancestors = len(chain) - 1
             codes = ['mount_ancestor_untrusted'] * ancestors + ['source_untrusted'] * (len(descriptors) - ancestors)
-            rb.require_trusted_chain(descriptors, trusted, codes)
+            reader_source.require_source_chain(descriptors, trusted, codes, ancestors, exemption, parts)
             checked.append(relative)
         finally:
             for descriptor in opened:
@@ -1019,7 +1021,11 @@ def prepare(args, probe=rb.volume_identity, timeout=60.0, program_root=HERE, sta
     try:
         relatives = [(args.root, True), (args.site, True)]
         relatives += [(f'{args.root}/{d}', False) for d in ROOT_DIRS] + [(f'{args.site}/{d}', False) for d in SITE_DIRS]
-        checked = check_trusted_tree(chain, relatives, trusted)
+        exemption = None
+        if reader_source.approved_noowners_source(mount, args.volume_uuid, args.root, args.site, locks_rel):
+            # 核准 noowners 來源：參數只「選中」寫死的值；目錄身分在這裡、從已驗 UUID 的掛載根描述符開出來
+            exemption = {'keys': [list(key) for key in reader_source.approved_source_keys(chain[-1])]}
+        checked = check_trusted_tree(chain, relatives, trusted, exemption)
         check_locks_exist(chain, [f'{lock}' for lock in locks_rel])
         kind, enforced = rb.ownership_semantics(chain[-1])
         endpoint = ReaderEndpoint(socket_dir, args.socket_group, args.allowed_uid, name=SOCKET_NAME,
@@ -1052,7 +1058,8 @@ def prepare(args, probe=rb.volume_identity, timeout=60.0, program_root=HERE, sta
         receipt = {'upstream': pin, 'programDigest': args.program_digest, 'pythonPrefixDigest': args.python_prefix_digest,
                    'volume': {**ident, 'type': kind, 'ownershipEnforced': enforced},
                    'trustedUids': sorted(trusted), 'allowedUids': sorted(set(args.allowed_uid)),
-                   'trustedDirectories': checked, 'socket': f'{socket_dir}/{SOCKET_NAME}',
+                   'trustedDirectories': checked, 'sourceNoowners': exemption is not None,
+                   'socket': f'{socket_dir}/{SOCKET_NAME}',
                    'socketDirectory': endpoint.directory_identity(), 'logicalRoot': logical_root,
                    'worker': {'node': ready['node'], 'ajv': ready['ajv'], 'shim': ready['shim']},
                    'sandboxSelfCheck': self_check,
@@ -1060,7 +1067,7 @@ def prepare(args, probe=rb.volume_identity, timeout=60.0, program_root=HERE, sta
         config = {'mount': mount, 'volume': ident, 'trustedUids': sorted(trusted), 'socketDir': socket_dir,
                   'socketGroup': args.socket_group, 'allowedUids': sorted(set(args.allowed_uid)),
                   'root': args.root, 'site': args.site, 'logicalRoot': logical_root, 'timeout': SERVICE_TIMEOUT,
-                  'fds': {'mount': mount_fd}}
+                  'fds': {'mount': mount_fd}, 'sourceNoowners': exemption}
         state.update(receipt=receipt, config=config, serviceRules=service_rules, python=python, programRoot=program_root)
         return state
     except BaseException:
@@ -1360,6 +1367,59 @@ class ReaderEndpoint(rb.SocketEndpoint):
         rb.require((named.st_dev, named.st_ino) == (info.st_dev, info.st_ino), 'socket_dir_changed')
         return {'type': 'directory', 'uid': info.st_uid, 'gid': info.st_gid, 'mode': rb.mode_text(info.st_mode)}
 
+    # ---- lock 與端點本身：不接受任何延伸 ACL（OPS-53／JO-4，HA 12/5 08:05；父目錄 0700 無 ACL 不能代替逐檔檢查）----
+    def acquire(self):
+        """#66 acquire（O_NOFOLLOW 開 lock、一般檔、owner、單一連結、flock）之後，再以同一個描述符（就是名稱所指的
+        vnode）核 lock 沒有延伸 ACL；有或無法判定就放掉鎖、關閉描述符，以 socket_lock_acl 拒絕。"""
+        super().acquire()
+        if rb.has_acl(self._lock_fd):
+            lock, self._lock_fd = self._lock_fd, None
+            os.close(lock)
+            raise rb.BoundaryError('socket_lock_acl')
+
+    def socket_identity(self):
+        """#66 socket_identity 之外，端點名稱所指的檔案系統物件（不是 listener 的 socket fd）不得有延伸 ACL：
+        以路徑讀 ACL，讀前讀後名稱都指向本次取樣的 inode、ctime 不變（rb.named_acl_absent）。"""
+        identity = super().socket_identity()
+        if identity.get('exists'):
+            entry = self._entry()
+            rb.require(entry is not None, 'socket_path_changed')
+            key = tuple(self._bound) if self._bound is not None else (entry.st_dev, entry.st_ino)
+            rb.named_acl_absent(self._dir_fd, self.directory, self.name, key, 'reader_socket_acl', 'socket_path_changed')
+        return identity
+
+    def clear_stale(self):
+        """持鎖回收殘留端點（#66 clear_stale 的同一組條件），另加：端點本身沒有延伸 ACL。ACL 在連線探測前與移除前
+        各核一次，兩次都要是同一 inode、ctime 與最初取樣相同；有 ACL 就拒絕且不動端點（stale_socket_acl）。"""
+        rb.require(self._lock_fd is not None, 'socket_lock_not_held')
+        info = self._entry()
+        if info is None:
+            return 'absent'
+        rb.require(stat.S_ISSOCK(info.st_mode), 'socket_path_not_socket')
+        rb.require(info.st_uid == self.owner and info.st_gid == self.group
+                   and stat.S_IMODE(info.st_mode) == rb.SOCKET_MODE, 'stale_socket_identity')
+        key = (info.st_dev, info.st_ino)
+        first = rb.named_acl_absent(self._dir_fd, self.directory, self.name, key, 'stale_socket_acl',
+                                    'socket_path_changed')
+        rb.require(first.st_ctime_ns == info.st_ctime_ns, 'socket_path_changed')
+        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        probe.settimeout(min(self.timeout, 1.0))
+        try:
+            probe.connect(self.path)
+        except (ConnectionRefusedError, FileNotFoundError):
+            pass
+        except OSError:
+            raise rb.BoundaryError('socket_endpoint_unknown')
+        else:
+            raise rb.BoundaryError('socket_endpoint_live')
+        finally:
+            probe.close()
+        again = rb.named_acl_absent(self._dir_fd, self.directory, self.name, key, 'stale_socket_acl',
+                                    'socket_path_changed')
+        rb.require(again.st_ctime_ns == info.st_ctime_ns and stat.S_ISSOCK(again.st_mode), 'socket_path_changed')
+        os.unlink(self.name, dir_fd=self._dir_fd)
+        return 'stale_removed'
+
 
 def lock_is_held(endpoint):
     """reader lock 由本程序持有：持有的描述符仍指向目錄裡那個 lock 檔（owner 是本身分、一般檔、單一連結），
@@ -1371,6 +1431,8 @@ def lock_is_held(endpoint):
         named = os.stat(endpoint.lock_name, dir_fd=endpoint._dir_fd, follow_symlinks=False)
         if not (stat.S_ISREG(held.st_mode) and held.st_uid == os.geteuid() and held.st_nlink == 1
                 and (held.st_dev, held.st_ino) == (named.st_dev, named.st_ino)):
+            return False
+        if rb.has_acl(endpoint._lock_fd):  # 持有的描述符就是名稱所指的 lock（上面已核 inode）：不得有延伸 ACL
             return False
         probe = os.open(endpoint.lock_name, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0),
                         dir_fd=endpoint._dir_fd)
@@ -1390,8 +1452,8 @@ def lock_is_held(endpoint):
 def verify_endpoint_premise(state, endpoint_expected):
     """單帳號模型下程式可驗的放行條件，任一不符就拋 BoundaryError（呼叫端因此不送 GO、不宣告 READY）：
     - socket 目錄：owner 是本身分、0700、無 ACL、所有權生效、路徑仍指向同一目錄；
-    - reader lock：由本程序持有；
-    - 端點（endpoint_expected 為真時）：名稱上是本次取樣的 socket，owner 是本身分、mode 0660；
+    - reader lock：由本程序持有、沒有延伸 ACL；
+    - 端點（endpoint_expected 為真時）：名稱上是本次取樣的 socket，owner 是本身分、mode 0660、沒有延伸 ACL；
       沒有端點時（bind 之前）名稱上不得有任何殘留項目。
     另外每次都重新核對 root 保管的核准設定（同一份、內容與 plist 仍相符）；沒有或不符就拒絕。
     端點身分（LOCAL_PEERPID）另由 confirm_endpoint 證明。"""
@@ -1413,6 +1475,9 @@ def verify_endpoint_premise(state, endpoint_expected):
     rb.require(entry is not None and stat.S_ISSOCK(entry.st_mode) and entry.st_uid == os.geteuid()
                and stat.S_IMODE(entry.st_mode) == rb.SOCKET_MODE
                and (entry.st_dev, entry.st_ino) == tuple(endpoint._bound or ()), 'endpoint_premise_endpoint')
+    # 端點本身不得有延伸 ACL（以路徑讀；讀前讀後同一 inode、ctime 不變）
+    rb.named_acl_absent(endpoint._dir_fd, endpoint.directory, endpoint.name, tuple(endpoint._bound),
+                        'endpoint_premise_endpoint', 'endpoint_premise_endpoint')
 
 
 RECORD_FD = None   # 紀錄通道的寫入端（非阻塞 pipe）；由 start_record_relay() 建立

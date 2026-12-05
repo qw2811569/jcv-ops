@@ -17,6 +17,7 @@
 import base64
 import ctypes
 import errno
+import fcntl
 import hashlib
 import json
 import os
@@ -5320,6 +5321,376 @@ class HomeAclLayoutReader(ApprovedLayoutReader):
         self.assertEqual(child.returncode, 0)
         self.assertEqual(fingerprint(mount), before)
 
+
+# ---- OPS-53／JO-4 續作（HA 12/5 08:05）：lock 與端點本身的延伸 ACL ------------------------------------------------
+
+def object_receipt(label, path):
+    info = os.lstat(path)
+    sys.stderr.write(f'\n[object {label}] {path.name}: dev={info.st_dev} ino={info.st_ino} ctime_ns={info.st_ctime_ns} '
+                     f'type={stat.S_IFMT(info.st_mode):o} | {acl_listing(path)}\n')
+    return (info.st_dev, info.st_ino)
+
+
+@unittest.skipUnless(sys.platform == 'darwin', 'macOS 延伸 ACL（chmod +a）')
+class EndpointObjectAcl(HomeAclReclaim):
+    """reader.sock.lock 與 reader.sock 本身：任何延伸 ACL（含純 deny）都拒絕；正常服務的取鎖、bind 取樣、GO 前放行條件、
+    服務接手的身分檢查，以及持鎖回收的取鎖與移除前，都以實際使用的那個物件核（lock 用持有的描述符；socket 以路徑讀、
+    讀前讀後同一 inode、ctime 不變）。真 home 形狀（home 帶預設 deny）。"""
+
+    def setUp(self):
+        super().setUp()
+        set_acl(self.home, DEFAULT_HOME_ACE)
+        self.lock = self.socket_dir / 'reader.sock.lock'
+        self.endpoints = []
+        self.addCleanup(lambda: [rl.close_registered({'endpoint': e}) for e in self.endpoints])
+
+    def endpoint(self):
+        endpoint = rl.ReaderEndpoint(str(self.socket_dir), os.getegid(), [ME])
+        self.endpoints.append(endpoint)
+        endpoint.open_directory()
+        return endpoint
+
+    def premise_state(self, endpoint):
+        args = SimpleNamespace(socket_dir=str(self.socket_dir), program_digest=self.digest, invocation=self.invocation)
+        check = (args, str(self.program))
+        return {'acceptance': rl.verify_acceptance(*check), 'acceptanceCheck': check, 'endpoint': endpoint}
+
+    def test_lock_with_any_acl_is_refused_when_acquired_and_the_lock_is_released(self):
+        self.endpoint().acquire()  # 無 ACL 對照
+        rl.close_registered({'endpoint': self.endpoints.pop()})
+        for entries in [(DEFAULT_HOME_ACE,), (ALLOW_ONLY_HARMLESS,), (DEFAULT_HOME_ACE, ALLOW_ACE)]:
+            set_acl(self.lock, *entries)
+            before = object_receipt('lock refused', self.lock)
+            endpoint = self.endpoint()
+            self.assertCode('socket_lock_acl', endpoint.acquire)
+            self.assertIsNone(endpoint._lock_fd)
+            probe = os.open(self.lock, os.O_RDONLY)
+            try:
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)  # 鎖已放掉
+            finally:
+                os.close(probe)
+            self.assertEqual(before, object_receipt('lock after', self.lock))
+        set_acl(self.lock)
+        self.endpoint().acquire()
+
+    def test_go_premise_refuses_a_lock_or_endpoint_that_gains_an_acl(self):
+        endpoint = self.endpoint()
+        endpoint.acquire()
+        state = self.premise_state(endpoint)
+        rl.verify_endpoint_premise(state, endpoint_expected=False)
+        set_acl(self.lock, DEFAULT_HOME_ACE)
+        self.assertCode('endpoint_premise_lock', rl.verify_endpoint_premise, state, False)
+        set_acl(self.lock)
+        rl.bind_endpoint(endpoint)
+        rl.verify_endpoint_premise(state, endpoint_expected=True)  # 無 ACL 對照
+        self.assertEqual(endpoint.socket_identity()['exists'], True)
+        sock = self.socket_dir / 'reader.sock'
+        set_acl(sock, DEFAULT_HOME_ACE)
+        object_receipt('socket refused', sock)
+        self.assertCode('endpoint_premise_endpoint', rl.verify_endpoint_premise, state, True)
+        self.assertCode('reader_socket_acl', endpoint.socket_identity)
+        set_acl(sock)
+        rl.verify_endpoint_premise(state, endpoint_expected=True)
+
+    def test_bind_sampling_and_the_service_handover_check_the_named_socket(self):
+        endpoint = self.endpoint()
+        endpoint.acquire()
+        real = rb.path_has_acl
+        self.addCleanup(setattr, rb, 'path_has_acl', real)
+        seen = []
+        rb.path_has_acl = lambda path: seen.append(path) or True  # bind 後取樣時看到 ACL（或無法判定）
+        self.assertCode('reader_socket_acl', rl.bind_endpoint, endpoint)
+        self.assertEqual(seen, [str(self.socket_dir / 'reader.sock')])  # 讀的是名稱所指的物件，不是 listener fd
+        rb.path_has_acl = real
+        rl.close_registered({'endpoint': endpoint})
+        os.unlink(self.socket_dir / 'reader.sock')
+        endpoint = self.endpoint()
+        endpoint.acquire()
+        rl.bind_endpoint(endpoint)
+        import reader_service
+        inherited = reader_service.InheritedEndpoint(str(self.socket_dir), os.getegid(), [ME],
+                                                     os.dup(endpoint.listener.fileno()), endpoint._dir_fd,
+                                                     endpoint._lock_fd, endpoint._bound, 5.0)
+        self.addCleanup(inherited.listener.close)
+        self.assertTrue(inherited.socket_identity()['exists'])
+        sock = self.socket_dir / 'reader.sock'
+        set_acl(sock, ALLOW_ONLY_HARMLESS)
+        self.assertCode('reader_socket_acl', inherited.socket_identity)
+        set_acl(sock)
+        # 名稱換成另一個 socket（同 owner／mode）：身分不符，不當成已驗
+        os.rename(sock, self.socket_dir / 'moved.sock')
+        other = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(other.close)
+        previous = os.umask(0o117)
+        try:
+            other.bind(str(sock))
+        finally:
+            os.umask(previous)
+        self.assertCode('socket_path_changed', inherited.socket_identity)
+
+    def test_reclaim_refuses_an_acl_on_the_stale_endpoint_or_the_lock_and_touches_nothing(self):
+        self.stale()
+        sock = self.sock
+        for target, entries, code in [(sock, (DEFAULT_HOME_ACE,), 'stale_socket_acl'),
+                                      (sock, (ALLOW_ONLY_HARMLESS,), 'stale_socket_acl'),
+                                      (self.lock, (DEFAULT_HOME_ACE,), 'socket_lock_acl'),
+                                      (self.lock, (ALLOW_ACE, DEFAULT_HOME_ACE), 'socket_lock_acl')]:
+            set_acl(target, *entries)
+            before = (object_receipt('reclaim before', sock), os.lstat(sock).st_ctime_ns)
+            self.assertEqual(self.reclaim(), (2, f'READER_RECLAIM_REFUSED {code}'), (target, entries))
+            self.assertEqual((object_receipt('reclaim after', sock), os.lstat(sock).st_ctime_ns), before)
+            set_acl(target)
+        self.assertEqual(self.reclaim(), (0, 'MONITOR_READER_RECLAIM stale_removed'))  # 無 ACL：回收
+
+    def test_reclaim_refuses_when_the_endpoint_changes_around_the_acl_read(self):
+        self.stale()
+        real = rb.path_has_acl
+        self.addCleanup(setattr, rb, 'path_has_acl', real)
+        sock = self.sock
+
+        def swap(path):  # 讀 ACL 時名稱被換成另一個（無 ACL 的）socket
+            os.rename(sock, self.socket_dir / 'old.sock')
+            other = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            previous = os.umask(0o117)
+            try:
+                other.bind(str(sock))
+            finally:
+                os.umask(previous)
+            other.close()
+            rb.path_has_acl = real
+            return False
+        rb.path_has_acl = swap
+        self.assertEqual(self.reclaim(), (2, 'READER_RECLAIM_REFUSED socket_path_changed'))
+        self.assertTrue(stat.S_ISSOCK(os.lstat(sock).st_mode))
+        self.assertTrue(stat.S_ISSOCK(os.lstat(self.socket_dir / 'old.sock').st_mode))  # 兩者都沒被刪
+
+        rb.path_has_acl = real
+        saved_cdll = rb.ctypes.CDLL
+        rb.ctypes.CDLL = lambda *a, **k: (_ for _ in ()).throw(OSError('no libc'))  # ACL 讀不到：fail closed
+        try:
+            unreadable = rb.path_has_acl(str(sock))
+        finally:
+            rb.ctypes.CDLL = saved_cdll
+        self.assertTrue(unreadable)
+        rb.path_has_acl = lambda path: True  # 無法判定（同上的結果）時，回收拒絕且不動端點
+        self.assertEqual(self.reclaim(), (2, 'READER_RECLAIM_REFUSED stale_socket_acl'))
+        self.assertTrue(stat.S_ISSOCK(os.lstat(sock).st_mode))
+        rb.path_has_acl = real
+        self.assertEqual(self.reclaim(), (0, 'MONITOR_READER_RECLAIM stale_removed'))
+
+
+# ---- OPS-53／JO-4 續作：JC-124 指定來源的 noowners 例外（合成 noowners APFS；不碰正式卷內容）----------------------
+
+APPROVED_ROOT_REL = 'runtime/imap-producer/data'
+APPROVED_SITE_REL = APPROVED_ROOT_REL + '/site'
+APPROVED_LOCK_REL = APPROVED_ROOT_REL + '/state/run.lock'
+
+
+class SourceApproval(Codes, unittest.TestCase):
+    """寫死的核准值與「參數只能選中、不能授權」：不需要掛卷。"""
+
+    def test_the_approved_source_is_hard_coded(self):
+        import reader_source as rs
+        self.assertEqual((rs.APPROVED_SOURCE_MOUNT, rs.APPROVED_SOURCE_UUID, rs.APPROVED_SOURCE_ROOT,
+                          rs.APPROVED_SOURCE_SITE, rs.APPROVED_SOURCE_LOCK),
+                         ('/Volumes/JCV-Projects', '88DFC98B-A54D-45E4-9099-9B069B9B843A', APPROVED_ROOT_REL,
+                          APPROVED_SITE_REL, APPROVED_LOCK_REL))
+        good = ('/Volumes/JCV-Projects', '88DFC98B-A54D-45E4-9099-9B069B9B843A', APPROVED_ROOT_REL, APPROVED_SITE_REL,
+                [APPROVED_LOCK_REL])
+        self.assertEqual(rs.approved_noowners_source(*good), sys.platform == 'darwin')
+        bad = [('/Volumes/jcv-imap-recovery',) + good[1:], ('/Volumes/jcv-prod-snapshot',) + good[1:],
+               (good[0], '00000000-0000-0000-0000-000000000000') + good[2:],
+               good[:2] + ('runtime/imap-producer',) + good[3:], good[:2] + ('runtime/imap-producer/data/x',) + good[3:],
+               good[:2] + ('runtime/imap-producer/data/',) + good[3:],
+               good[:3] + ('runtime/imap-producer/site',) + good[4:], good[:3] + (APPROVED_ROOT_REL,) + good[4:],
+               good[:4] + ([APPROVED_ROOT_REL + '/state/other.lock'],), good[:4] + ([],),
+               good[:4] + ([APPROVED_LOCK_REL, APPROVED_ROOT_REL + '/publisher.lock'],),
+               ('/Volumes/JCV-Projects/',) + good[1:], ('/volumes/jcv-projects',) + good[1:]]
+        for case in bad:
+            self.assertFalse(rs.approved_noowners_source(*case), case)
+        with self.assertRaises(rb.BoundaryError) as caught:  # 服務端：掛載點／UUID 不是寫死值就不採用 launcher 交下的身分
+            rs.VerifiedSource('/Volumes/other', good[1], [ME], probe=None, noowners={'keys': [[1, 2]] * 4})
+        self.assertEqual(caught.exception.code, 'source_exception_invalid')
+        with self.assertRaises(rb.BoundaryError):
+            rs.VerifiedSource(good[0], good[1], [ME], probe=None, noowners={'keys': [[1, 2]] * 3})
+
+
+@unittest.skipUnless(sys.platform == 'darwin' and os.path.exists(HDIUTIL) and node_ready()
+                     and os.environ.get('OPS53_DISK_IMAGE') == '1',
+                     'set OPS53_DISK_IMAGE=1 on macOS (after npm ci) to attach temporary disk images')
+class ApprovedNoownersSource(DiskImageReader):
+    """核准 noowners 來源：合成的 noowners APFS 映像代替 `/Volumes/JCV-Projects`。替身只有寫死的「掛載點＋UUID」兩行
+    （程式樹複本與測試行程內各改一次，改後重算程式摘要）；root／site／lock 用正式的相對值。正式卷不讀不寫。"""
+
+    def setUp(self):
+        super().setUp()
+        import reader_source
+        self.rs = reader_source
+        self.root_rel, self.site_rel, self.lock_rel = APPROVED_ROOT_REL, APPROVED_SITE_REL, APPROVED_LOCK_REL
+        self.source_text = (self.program / 'reader_source.py').read_text()
+        saved = (reader_source.APPROVED_SOURCE_MOUNT, reader_source.APPROVED_SOURCE_UUID)
+        self.addCleanup(lambda: (setattr(reader_source, 'APPROVED_SOURCE_MOUNT', saved[0]),
+                                 setattr(reader_source, 'APPROVED_SOURCE_UUID', saved[1])))
+
+    def approve(self, mount, uuid):
+        """把程式樹複本與本行程裡寫死的核准掛載點／UUID 改指這個合成卷（只改這兩行），重算程式摘要。"""
+        text = self.source_text
+        for original, value in (("APPROVED_SOURCE_MOUNT = '/Volumes/JCV-Projects'", mount),
+                                ("APPROVED_SOURCE_UUID = '88DFC98B-A54D-45E4-9099-9B069B9B843A'", uuid)):
+            self.assertEqual(text.count(original), 1)
+            text = text.replace(original, original.split(' = ')[0] + ' = ' + repr(value))
+        (self.program / 'reader_source.py').write_text(text)
+        self.rs.APPROVED_SOURCE_MOUNT, self.rs.APPROVED_SOURCE_UUID = mount, uuid
+        self.digest = rl.program_digest(str(self.program), TRUSTED)
+
+    def layout(self, mount, root=APPROVED_ROOT_REL, site=None):
+        site = site or root + '/site'
+        out = subprocess.run([NODE, str(FIXTURE), 'write', f'{mount}/{root}', f'{mount}/{site}', LOGICAL], check=True,
+                             capture_output=True, timeout=60)
+        result = json.loads(out.stdout)
+        lock = Path(mount) / root / 'state/run.lock'
+        lock.write_bytes(b'synthetic shared producer lock\n')
+        os.chmod(lock, 0o664)  # 現場 producer 共同鎖是 0664 一般檔（與 reader.sock.lock 不同鎖）；只要求卷內一般檔
+        return {k: base64.b64decode(v) for k, v in result['expected'].items()}
+
+    def launcher_args(self, mount, uuid, *extra, allowed=ME, digest=None, node_sha=None):
+        base = ['--mount', mount, '--volume-uuid', uuid,
+                '--root', self.root_rel, '--site', self.site_rel, '--logical-root', LOGICAL,
+                '--socket-dir', str(self.socket_dir), '--socket-group', str(os.getegid()), '--allowed-uid', str(allowed),
+                '--trusted-uid', '0', '--trusted-uid', str(ME)]
+        locks = self.lock_rel if isinstance(self.lock_rel, list) else [self.lock_rel]
+        for lock in locks:
+            base += ['--producer-lock', lock]
+        base += ['--node', self.node, '--node-sha256', node_sha or sha_file(self.node), '--python', self.python,
+                 '--python-sha256', sha_file(self.python), '--python-prefix', self.prefix,
+                 '--python-prefix-digest', self.prefix_digest, '--program-digest', digest or self.digest]
+        self.approved = make_approved(getattr(self, 'approved_dir', self.base / 'approved'), self.socket_dir, self.program,
+                                      digest or self.digest, base,
+                                      bootstrap_sha=sha_file(self.program / 'reader_bootstrap.py'))
+        use_approved(self, self.approved)
+        return base + list(extra)
+
+    def check_only(self, mount, uuid):
+        result = subprocess.run(self.argv(mount, uuid, '--check-only'), capture_output=True, timeout=180)
+        return result.returncode, (json.loads(result.stdout) if result.returncode == 0
+                                   else result.stderr.decode().strip().splitlines()[-1])
+
+    def test_only_the_exact_approved_source_on_a_known_noowners_volume_is_served(self):
+        mount, uuid = self.attach(self.image('src'), owners='off')
+        expected = self.layout(mount)
+        before = fingerprint(mount)
+        # 首版行為的對照：沒有選中核准值（UUID 寫死值不同）時仍是 ownership_not_enforced
+        self.rs.APPROVED_SOURCE_MOUNT, self.rs.APPROVED_SOURCE_UUID = mount, '00000000-0000-0000-0000-000000000000'
+        self.digest = rl.program_digest(str(self.program), TRUSTED)
+        self.assertEqual(self.check_only(mount, uuid), (2, 'READER_LAUNCH_REFUSED ownership_not_enforced'))
+        self.approve(mount, uuid)
+        code, receipt = self.check_only(mount, uuid)
+        self.assertEqual(code, 0, receipt)
+        self.assertTrue(receipt['sourceNoowners'])
+        self.assertEqual((receipt['volume']['type'], receipt['volume']['ownershipEnforced']), ('apfs', False))
+        sys.stderr.write(f'\n[noowners source receipt] {json.dumps(receipt, sort_keys=True)}\n')
+        child = self.launch(mount, uuid)
+        for command, data in expected.items():
+            self.assertEqual(self.ask(command), data, command)
+        child.send_signal(signal.SIGTERM)
+        child.communicate(timeout=30)
+        self.assertEqual(child.returncode, 0)
+        self.reclaim()
+        self.assertEqual(fingerprint(mount), before)  # 唯讀
+
+    def test_wrong_volume_root_site_lock_or_unknown_ownership_still_refuse(self):
+        mount, uuid = self.attach(self.image('src'), owners='off')
+        self.layout(mount)
+        self.approve(mount, uuid)
+        self.assertEqual(self.check_only(mount, uuid)[0], 0)
+        cases = [('root', 'runtime/imap-producer', 'runtime/imap-producer/data/site', APPROVED_LOCK_REL),  # 祖先當根
+                 ('site', APPROVED_ROOT_REL, 'runtime/imap-producer/site', APPROVED_LOCK_REL),          # 根以外 site
+                 ('lock', APPROVED_ROOT_REL, APPROVED_SITE_REL, APPROVED_ROOT_REL + '/state/other.lock'),
+                 ('locks', APPROVED_ROOT_REL, APPROVED_SITE_REL, [APPROVED_LOCK_REL, APPROVED_ROOT_REL + '/secret.json'])]
+        (Path(mount) / APPROVED_ROOT_REL / 'state/other.lock').write_bytes(b'x')
+        self.layout(mount, root='runtime/imap-producer/other')  # 同卷兄弟樹
+        Path(mount, 'runtime/imap-producer/site').mkdir()
+        cases.append(('sibling', 'runtime/imap-producer/other', 'runtime/imap-producer/other/site',
+                      'runtime/imap-producer/other/state/run.lock'))
+        for name, root, site, lock in cases:
+            self.root_rel, self.site_rel, self.lock_rel = root, site, lock
+            code, out = self.check_only(mount, uuid)
+            self.assertEqual((code, out), (2, 'READER_LAUNCH_REFUSED ownership_not_enforced'), name)
+        self.root_rel, self.site_rel, self.lock_rel = APPROVED_ROOT_REL, APPROVED_SITE_REL, APPROVED_LOCK_REL
+        # 錯卷：另一個 noowners 卷（UUID 不同）用同一組相對路徑
+        other, other_uuid = self.attach(self.image('other'), owners='off')
+        self.layout(other)
+        self.assertEqual(self.check_only(other, other_uuid), (2, 'READER_LAUNCH_REFUSED ownership_not_enforced'))
+        # 其餘條件照舊：group 可寫（現場 data/runs、data/manifests 0775）、延伸 ACL
+        data = Path(mount) / APPROVED_ROOT_REL
+        for target, change, restore in [(data / 'runs', lambda p: os.chmod(p, 0o775), lambda p: os.chmod(p, 0o755)),
+                                        (data / 'manifests', lambda p: os.chmod(p, 0o775), lambda p: os.chmod(p, 0o755)),
+                                        (data, lambda p: set_acl(p, DEFAULT_HOME_ACE), lambda p: set_acl(p))]:
+            change(target)
+            self.assertEqual(self.check_only(mount, uuid), (2, 'READER_LAUNCH_REFUSED source_untrusted'), target)
+            restore(target)
+        self.assertEqual(self.check_only(mount, uuid)[0], 0)
+
+    def test_service_side_exception_is_bound_to_the_same_directories_and_targets_under_data(self):
+        mount, uuid = self.attach(self.image('src'), owners='off')
+        self.layout(mount)
+        self.layout(mount, root='runtime/imap-producer/other')
+        self.approve(mount, uuid)
+        chain = rb.walk_directories(mount, 'm', 'm', keep_all=True)
+        try:
+            keys = [list(key) for key in self.rs.approved_source_keys(chain[-1])]
+        finally:
+            for descriptor in chain:
+                os.close(descriptor)
+        deadline = lambda: time.monotonic() + 20  # noqa: E731
+        source = self.rs.VerifiedSource(mount, uuid, TRUSTED, rb.volume_identity, noowners={'keys': keys})
+        handle = source.open_file(APPROVED_ROOT_REL + '/runs/latest.json', deadline())
+        self.assertTrue(source.read_open(handle, deadline()))
+        handle.close()
+        self.assertEqual(source.stat_entry(APPROVED_ROOT_REL, deadline())[0], 'dir')  # data 本身
+        for relative in ('runtime/imap-producer/other/runs/latest.json', 'runtime/imap-producer/other'):
+            self.assertCode('ownership_not_enforced', source.stat_entry, relative, deadline())  # 兄弟樹
+        self.assertCode('ownership_not_enforced', source.list_directory, 'runtime/imap-producer', 10, deadline())  # 祖先
+        plain = self.rs.VerifiedSource(mount, uuid, TRUSTED, rb.volume_identity)  # 沒有例外：首版行為
+        self.assertCode('ownership_not_enforced', plain.stat_entry, APPROVED_ROOT_REL + '/runs/latest.json', deadline())
+        stale = [list(key) for key in keys]
+        stale[3] = [keys[3][0], keys[3][1] + 1]  # data 換成另一個目錄（身分不同）
+        moved = self.rs.VerifiedSource(mount, uuid, TRUSTED, rb.volume_identity, noowners={'keys': stale})
+        self.assertCode('ownership_not_enforced', moved.stat_entry, APPROVED_ROOT_REL + '/runs/latest.json', deadline())
+        real = self.rs.known_noowners
+        self.addCleanup(setattr, self.rs, 'known_noowners', real)
+        self.rs.known_noowners = lambda descriptor, mount_point: False  # 查不到／認不得掛載性質
+        self.assertCode('ownership_not_enforced', source.stat_entry, APPROVED_ROOT_REL + '/runs/latest.json', deadline())
+        self.rs.known_noowners = real
+        saved = self.rs.APPROVED_SOURCE_MOUNT
+        self.rs.APPROVED_SOURCE_MOUNT = '/Volumes/elsewhere'  # 掛載點不是核准值：fstatfs 的掛載點對不上
+        self.assertFalse(self.rs.known_noowners(os.open(mount, rb.DIRECTORY_FLAGS), '/Volumes/elsewhere'))
+        self.rs.APPROVED_SOURCE_MOUNT = saved
+
+    def test_node_under_a_home_with_the_default_deny_acl_is_refused_independently(self):
+        """新發現的前提（不放寬）：Node 父鏈的延伸 ACL 照 bootstrap／launcher 的 verify_executable 拒絕。"""
+        home = make_synthetic_home(self.base / 'nh')
+        target = home / '.nvm/versions/node/v24.13.1/bin'
+        target.mkdir(parents=True)
+        for directory in (home / '.nvm', home / '.nvm/versions', home / '.nvm/versions/node',
+                          home / '.nvm/versions/node/v24.13.1', target):
+            os.chmod(directory, 0o755)
+        node = target / 'node'
+        shutil.copy2(self.node, node)
+        sha = sha_file(node)
+        rl.verify_executable(str(node), sha, TRUSTED)  # 對照：無 ACL 通過
+        set_acl(home, DEFAULT_HOME_ACE)
+        self.addCleanup(set_acl, home)
+        self.assertCode('runtime_untrusted', rl.verify_executable, str(node), sha, TRUSTED)
+        with self.assertRaises(boot.Refused) as caught:
+            boot.verify_executable(str(node), sha, frozenset(TRUSTED))
+        self.assertEqual(caught.exception.code, 'runtime_untrusted')
+
+
+
+for _name in [name for name in vars(DiskImageReader) if name.startswith('test')]:
+    if _name not in vars(ApprovedNoownersSource):
+        setattr(ApprovedNoownersSource, _name, None)  # 只借 DiskImageReader 的掛卷工具，不重跑它的案例（版面不同）
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

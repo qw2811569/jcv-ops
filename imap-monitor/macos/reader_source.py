@@ -30,6 +30,88 @@ MAX_LINK = 256
 STOP_CODES = frozenset({'volume_changed', 'mount_missing', 'mount_identity_mismatch', 'mount_point_symlink',
                         'source_timeout', 'source_poisoned'})
 
+# ---- 已核准的 noowners 來源（HA 12/5 08:05，OPS-53／JO-4）---------------------------------------------------------
+# 12/1 單帳號信任模型：同 UID 視為可信、本機沒有其他寫入帳號；reader 對來源唯讀。只有 JC-124 正式 producer 新根
+# 這一個來源，可略過「來源卷不執行所有權」（ownership_not_enforced）這一項拒絕。四個位置與卷 UUID 寫死，不取自參數：
+# 參數只能「選中」這組值，不能授權別的值。實際放行還要：fstatfs 確知是 apfs＋MNT_IGNORE_OWNERSHIP、掛載點正是核准
+# 掛載點（無法查明就照舊拒絕）；VolumeUUID 由 launcher 綁在已開的掛載根描述符上；掛載根→runtime→imap-producer→data
+# 每一層的 (dev, ino) 等於 launcher 啟動時開到的同一組目錄；操作目標在 data 之下（含 data 本身）。owner／mode／
+# 延伸 ACL／hard link／同一裝置／唯讀與其他鎖約束照舊。其他卷、同卷其他目錄、recovery／snapshot 卷都照舊拒絕。
+APPROVED_SOURCE_MOUNT = '/Volumes/JCV-Projects'
+APPROVED_SOURCE_UUID = '88DFC98B-A54D-45E4-9099-9B069B9B843A'
+APPROVED_SOURCE_ROOT = 'runtime/imap-producer/data'
+APPROVED_SOURCE_SITE = APPROVED_SOURCE_ROOT + '/site'
+APPROVED_SOURCE_LOCK = APPROVED_SOURCE_ROOT + '/state/run.lock'
+
+
+def approved_noowners_source(mount, volume_uuid, root, site, locks):
+    """參數是否恰好選中核准的 noowners 來源（逐字相等；不比前綴）。只有 macOS。"""
+    return (sys.platform == 'darwin' and mount == APPROVED_SOURCE_MOUNT and volume_uuid == APPROVED_SOURCE_UUID
+            and root == APPROVED_SOURCE_ROOT and site == APPROVED_SOURCE_SITE and list(locks) == [APPROVED_SOURCE_LOCK])
+
+
+def known_noowners(descriptor, mount_point):
+    """描述符所在掛載確知是 noowners 的 apfs，且掛載點正是 mount_point。讀不到或認不得都回 False。"""
+    try:
+        raw = rb._darwin_statfs(descriptor, 'ownership_not_enforced')
+    except (rb.BoundaryError, OSError, AttributeError, ValueError):
+        return False
+    return (os.fsdecode(raw.f_fstypename) == 'apfs' and bool(raw.f_flags & rb.MNT_IGNORE_OWNERSHIP)
+            and os.fsdecode(raw.f_mntonname) == mount_point)
+
+
+def approved_source_keys(mount_fd):
+    """從已驗身分的掛載根逐層 O_NOFOLLOW 開到核准 root：回傳 [掛載根, runtime, imap-producer, data] 的 (dev, ino)。
+    每層同一裝置、是目錄。"""
+    device = os.fstat(mount_fd).st_dev
+    keys = [rb.directory_keys([mount_fd])[0][:2]]
+    current, opened = mount_fd, []
+    try:
+        for part in APPROVED_SOURCE_ROOT.split('/'):
+            current = rb.open_component(part, rb.DIRECTORY_FLAGS, current, 'source_missing', 'path_symlink')
+            opened.append(current)
+            info = os.fstat(current)
+            rb.require(info.st_dev == device and stat.S_ISDIR(info.st_mode), 'path_outside_volume')
+            keys.append((info.st_dev, info.st_ino))
+    finally:
+        for descriptor in opened:
+            os.close(descriptor)
+    return keys
+
+
+def _exempt(descriptors, index, mount_index, exemption, target):
+    if exemption is None or index < mount_index or target is None:
+        return False
+    root_parts = APPROVED_SOURCE_ROOT.split('/')
+    if list(target[:len(root_parts)]) != root_parts:
+        return False  # 操作目標不在 data 之下：祖先、兄弟樹都不是核准的讀取根
+    keys = exemption['keys']
+    for position in range(mount_index, min(index, mount_index + len(keys) - 1) + 1):
+        info = os.fstat(descriptors[position])
+        if (info.st_dev, info.st_ino) != tuple(keys[position - mount_index]):
+            return False
+    return True
+
+
+def require_source_chain(descriptors, trusted, codes, mount_index, exemption=None, target=None):
+    """rb.require_trusted_chain 的同一組條件（owner、延伸 ACL、group／other 不可寫、root sticky 例外），只有「所有權
+    生效」一項：核准來源（exemption＝{'keys': approved_source_keys(...)}）的掛載根以下各層，在 _exempt 成立且確知是
+    核准掛載點的 noowners apfs 時放行。exemption 為 None 時與 rb.require_trusted_chain 相同。"""
+    for index, descriptor in enumerate(descriptors):
+        code = codes[index]
+        try:
+            info = os.fstat(descriptor)
+        except OSError:
+            raise rb.BoundaryError(code)
+        if not rb.ownership_semantics(descriptor)[1]:
+            rb.require(_exempt(descriptors, index, mount_index, exemption, target)
+                       and known_noowners(descriptor, APPROVED_SOURCE_MOUNT), 'ownership_not_enforced')
+        rb.require(info.st_uid in trusted, code)
+        rb.require(not rb.has_acl(descriptor), code)
+        if info.st_mode & 0o022:
+            rb.require(stat.S_ISDIR(info.st_mode) and info.st_mode & stat.S_ISVTX and info.st_uid == 0
+                       and index + 1 < len(descriptors), code)
+
 
 def held_probe(held_fd, mount_point, identity):
     """SourceRoot 可用的 probe：新開的掛載根與手上的掛載根都要是同一 fsid。"""
@@ -101,9 +183,17 @@ def _kind(info):
 
 
 class VerifiedSource:
-    def __init__(self, mount_point, volume_uuid, trusted_uids, probe, mount_root=rb.is_mount_root):
+    def __init__(self, mount_point, volume_uuid, trusted_uids, probe, mount_root=rb.is_mount_root, noowners=None):
         self.mount_point = rb.canonical_absolute(mount_point, 'mount_point_not_canonical')
         self.volume_uuid = volume_uuid
+        # 核准 noowners 來源的例外：launcher 交下的目錄身分；只有掛載點與 UUID 正是寫死的核准值才採用
+        self.exemption = None
+        if noowners is not None:
+            rb.require(self.mount_point == APPROVED_SOURCE_MOUNT and volume_uuid == APPROVED_SOURCE_UUID
+                       and isinstance(noowners, dict) and len(noowners.get('keys') or ()) == 4,
+                       'source_exception_invalid')
+            self.exemption = {'keys': [tuple(key) for key in noowners['keys']]}
+        self._target = None
         self.trusted = frozenset(trusted_uids)
         rb.require(self.trusted and rb.UNKNOWN_UID not in self.trusted, 'trusted_uids_invalid')
         self.probe = probe
@@ -148,7 +238,7 @@ class VerifiedSource:
         descriptors = chain[:-1] + directories + list(extra)
         ancestors = len(chain) - 1
         codes = ['mount_ancestor_untrusted'] * ancestors + ['source_untrusted'] * (len(descriptors) - ancestors)
-        rb.require_trusted_chain(descriptors, self.trusted, codes)
+        require_source_chain(descriptors, self.trusted, codes, ancestors, self.exemption, self._target)
 
     def _recheck(self, first_chain, first_dirs, ident, parts, route, leaf, deadline, opened):
         """操作後：卷仍同一、重走同一路徑、沿途目錄 key 等於操作前基準、兩組 fd 的父子鏈
@@ -186,8 +276,10 @@ class VerifiedSource:
         self._trusted(second_chain, second_dirs)
         self._trusted(first_chain, first_dirs)
 
-    def _op(self, parts, deadline, action):
-        """action(directories, opened) -> (value, leaf 或 None, leaf 是否要驗信任前提)。"""
+    def _op(self, parts, deadline, action, target=None):
+        """action(directories, opened) -> (value, leaf 或 None, leaf 是否要驗信任前提)。target：操作目標的完整相對路徑
+        （預設就是 parts）；只用來判定核准 noowners 來源的例外。"""
+        self._target = list(parts) if target is None else list(target)
         chain, ident = self._open_mount(deadline)
         opened = list(chain)
         try:
@@ -198,7 +290,7 @@ class VerifiedSource:
             value, leaf, trust_leaf = action(directories, opened)
             self._recheck(chain, directories, ident, parts, route, leaf, deadline, opened)
             if leaf is not None and trust_leaf:
-                rb.require_trusted_chain([leaf[1]], self.trusted, ['source_untrusted'])
+                self._trusted(chain, directories, [leaf[1]])  # leaf 連同整條鏈（例外只認同一組目錄身分）
             rb.remaining(deadline, 'source_timeout')
             return value
         finally:
@@ -222,7 +314,7 @@ class VerifiedSource:
             rb.require((after.st_dev, after.st_ino, after.st_ctime_ns) == (before.st_dev, before.st_ino, before.st_ctime_ns),
                        'source_changed_during_read')
             return (_kind(before), before.st_size), None, False
-        return self._bounded(lambda: self._op(parents, deadline, action), deadline)
+        return self._bounded(lambda: self._op(parents, deadline, action, parents + [name]), deadline)
 
     def open_file(self, relative, deadline):
         """上游 open＋handle.stat()：開檔並核身分（一般檔、同卷、st_nlink == 1、信任前提），不讀內容。
@@ -241,7 +333,7 @@ class VerifiedSource:
             held['key'] = rb.file_key(info)
             return info.st_size, (name, handle), True
         try:
-            size = self._bounded(lambda: self._op(parents, deadline, action), deadline)
+            size = self._bounded(lambda: self._op(parents, deadline, action, parents + [name]), deadline)
         except BaseException:
             if 'fd' in held and not self.poisoned:
                 os.close(held['fd'])
@@ -276,7 +368,7 @@ class VerifiedSource:
                 raise rb.BoundaryError('volume_changed')  # 已驗的描述符讀不到：卷被撤銷
             return bytes(data), (name, handle.fd), True
 
-        return self._bounded(lambda: self._op(parents, deadline, action), deadline)
+        return self._bounded(lambda: self._op(parents, deadline, action, parents + [name]), deadline)
 
     def read(self, relative, max_bytes, deadline):
         """按路徑一次讀完（#66 SourceRoot.read）；服務的請求路徑改用 open_file＋read_open。"""
@@ -304,7 +396,7 @@ class VerifiedSource:
                 opened.append(link)
                 held = os.fstat(link)
                 rb.require((held.st_dev, held.st_ino) == (before.st_dev, before.st_ino), 'source_path_changed')
-                rb.require_trusted_chain([link], self.trusted, ['source_untrusted'])
+                self._trusted(self._chain, directories, [link])
                 leaf, trust_leaf = (name, link), True
             else:  # Linux（只供離線測試）：symlink 權限無意義，只核 owner
                 rb.require(before.st_uid in self.trusted, 'source_untrusted')
@@ -314,7 +406,7 @@ class VerifiedSource:
             rb.require((after.st_ino, after.st_ctime_ns, after.st_size) == (before.st_ino, before.st_ctime_ns, before.st_size),
                        'source_changed_during_read')
             return target, leaf, trust_leaf
-        return self._bounded(lambda: self._op(parents, deadline, action), deadline)
+        return self._bounded(lambda: self._op(parents, deadline, action, parents + [name]), deadline)
 
     def list_directory(self, relative, limit, deadline):
         """上游 readdir（收完整清單後才驗）：排序後的（名稱, 類型）。超過 limit 項立即拒絕。"""

@@ -284,6 +284,59 @@ def has_acl(descriptor):
     return True
 
 
+def path_has_acl(path):
+    """以路徑（不跟 symlink）讀該名稱所指物件的延伸 ACL；Unix socket 的檔案系統物件不能 open，連線用的 socket fd 也不是
+    那個 vnode，所以只能走路徑。無法判定時回 True（fail closed）。呼叫端自己要在讀前讀後核名稱身分（named_acl_absent）。"""
+    if sys.platform == 'darwin':
+        try:
+            libc = ctypes.CDLL(None, use_errno=True)
+            get = libc.acl_get_link_np
+            get.argtypes = [ctypes.c_char_p, ctypes.c_int]
+            get.restype = ctypes.c_void_p
+            ctypes.set_errno(0)
+            acl = get(os.fsencode(path), ACL_TYPE_EXTENDED)
+            if acl:
+                libc.acl_free.argtypes = [ctypes.c_void_p]
+                libc.acl_free(acl)
+                return True
+            return ctypes.get_errno() != errno.ENOENT
+        except (OSError, AttributeError, ValueError):
+            return True
+    if sys.platform.startswith('linux'):
+        absent = {getattr(errno, 'ENODATA', errno.ENOENT), errno.ENOTSUP, getattr(errno, 'EOPNOTSUPP', errno.ENOTSUP)}
+        for name in ('system.posix_acl_access', 'system.posix_acl_default'):
+            try:
+                os.getxattr(path, name, follow_symlinks=False)
+                return True
+            except OSError as error:
+                if error.errno not in absent:
+                    return True
+        return False
+    return True
+
+
+def named_acl_absent(dir_fd, directory, name, key, acl_code, changed_code):
+    """directory/name（不跟 symlink）沒有延伸 ACL，而且讀 ACL 的前後：名稱 directory 仍是 dir_fd 那個目錄、
+    名稱 name 仍是 key（(dev, ino)）那個物件且 ctime 未變（改 ACL 會改 ctime）。身分不符或讀不到以 changed_code、
+    有 ACL 或無法判定以 acl_code 拒絕。回傳讀到的 stat。"""
+    def sample():
+        try:
+            held = os.fstat(dir_fd)
+            named_dir = os.stat(directory, follow_symlinks=False)
+            entry = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        except OSError:
+            raise BoundaryError(changed_code)
+        require((named_dir.st_dev, named_dir.st_ino) == (held.st_dev, held.st_ino)
+                and (entry.st_dev, entry.st_ino) == tuple(key), changed_code)
+        return entry
+    before = sample()
+    present = path_has_acl(os.path.join(directory, name))
+    after = sample()
+    require(after.st_ctime_ns == before.st_ctime_ns, changed_code)
+    require(not present, acl_code)
+    return after
+
+
 def require_trusted_chain(descriptors, trusted, codes):
     """信任前提：路徑上每一層只能由信任身分修改。
 
