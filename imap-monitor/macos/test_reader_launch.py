@@ -5110,9 +5110,9 @@ class StateAncestorAcl(Codes, unittest.TestCase):
         self.addCleanup(os.chmod, self.home / '.local', 0o755)
         self.assertCode('ha_acceptance_missing', self.read)
         os.chmod(self.home / '.local', 0o755)
-        real = rl.ancestor_acl_kind
-        self.addCleanup(setattr, rl, 'ancestor_acl_kind', real)
-        rl.ancestor_acl_kind = lambda descriptor: 'refuse'  # 讀不出／認不得（真 libc 失敗另見上一案）
+        real = boot.ancestor_acl_kind
+        self.addCleanup(setattr, boot, 'ancestor_acl_kind', real)
+        boot.ancestor_acl_kind = lambda descriptor: 'refuse'  # 讀不出／認不得（共用核心；真 libc 失敗另見上一案）
         self.assertCode('ha_acceptance_missing', self.read)
 
     def test_state_root_record_and_other_constraints_are_not_relaxed(self):
@@ -5186,7 +5186,11 @@ class StateAncestorAcl(Codes, unittest.TestCase):
         (tree / 'a.py').write_text('x = 1\n')
         os.chmod(tree / 'a.py', 0o644)
         self.assertCode('program_untrusted', rl.program_digest, str(tree), TRUSTED)
+        # HA 12/5 08:3x：runtime 前綴的嚴格祖先改用共用 deny-only 規則；前綴本身照舊（完整案例見 RuntimeAncestorAcl）
+        self.assertEqual(rl.runtime_digest(str(tree), TRUSTED), rl.runtime_digest(str(tree), TRUSTED))
+        set_acl(tree, DEFAULT_HOME_ACE)
         self.assertCode('runtime_untrusted', rl.runtime_digest, str(tree), TRUSTED)
+        set_acl(tree)
         with self.assertRaises(boot.Refused):
             boot.open_trusted_directory(str(tree), frozenset(TRUSTED), 'home_untrusted')
         chain = rb.walk_directories(str(tree), 'missing', 'missing', keep_all=True)
@@ -5197,16 +5201,21 @@ class StateAncestorAcl(Codes, unittest.TestCase):
             for descriptor in chain:
                 os.close(descriptor)
         if os.path.exists(PERL):
-            result = subprocess.run([*CLEAN, PERL, str(HERE / 'reader_entry.pl'), 'digest', '--trusted-uid', '0',
-                                     '--trusted-uid', str(ME), '--path', str(tree)], capture_output=True, timeout=60)
+            digest = [*CLEAN, PERL, str(HERE / 'reader_entry.pl'), 'digest', '--trusted-uid', '0', '--trusted-uid', str(ME),
+                      '--path', str(tree)]
+            result = subprocess.run(digest, capture_output=True, timeout=60)  # 前綴的祖先只含 deny：perl 與 bootstrap 同判
+            self.assertEqual(result.returncode, 0, result.stderr)
+            set_acl(tree, DEFAULT_HOME_ACE)
+            result = subprocess.run(digest, capture_output=True, timeout=60)
             self.assertEqual((result.returncode, result.stderr.decode().strip()), (2, 'READER_LAUNCH_REFUSED runtime_untrusted'))
-            set_acl(self.home)
-            result = subprocess.run([*CLEAN, PERL, str(HERE / 'reader_entry.pl'), 'digest', '--trusted-uid', '0',
-                                     '--trusted-uid', str(ME), '--path', str(tree)], capture_output=True, timeout=60)
-            self.assertEqual(result.returncode, 0, result.stderr)  # 對照：拿掉 ACL 才通過（perl 規則未改）
-        import inspect
-        source = inspect.getsource(boot) + inspect.getsource(rb)
-        self.assertNotIn('deny-only', source)  # 例外只在 reader_launch 的狀態根祖先
+            set_acl(tree)
+        descriptor = os.open(self.home, rb.DIRECTORY_FLAGS)
+        try:  # 共用 trusted() 預設仍拒任何 ACL；deny-only 只在明列用途以 deny_only_acl=True 開
+            with self.assertRaises(boot.Refused):
+                boot.trusted(descriptor, frozenset(TRUSTED), 'x', last=False)
+            boot.trusted(descriptor, frozenset(TRUSTED), 'x', last=False, deny_only_acl=True)
+        finally:
+            os.close(descriptor)
 
 
 @unittest.skipUnless(sys.platform == 'darwin', 'macOS 延伸 ACL（chmod +a）')
@@ -5686,6 +5695,192 @@ class ApprovedNoownersSource(DiskImageReader):
             boot.verify_executable(str(node), sha, frozenset(TRUSTED))
         self.assertEqual(caught.exception.code, 'runtime_untrusted')
 
+
+
+# ---- OPS-53／JO-4 08:3x：核准 Node／Python 的嚴格祖先（共用 deny-only 核心）---------------------------------------
+
+@unittest.skipUnless(sys.platform == 'darwin', 'macOS 延伸 ACL（chmod +a）')
+class RuntimeAncestorAcl(Codes, unittest.TestCase):
+    """真 home 形狀下的核准 Node 與 Python：所在目錄（python 為 prefix）的嚴格祖先接受只含 deny 項；所在目錄、受檢子樹、
+    執行檔本體仍拒任何 ACL；allow／混合／未知、釘選不符照舊拒絕。perl 入口、bootstrap、launcher 各自實測。"""
+
+    def setUp(self):
+        fixed_umask(self)
+        self.base = Path(os.path.realpath(tempfile.mkdtemp(prefix='o53n-')))
+        self.addCleanup(clear_acl_and_remove, self.base)
+        os.chmod(self.base, 0o755)
+        if not enforced(str(self.base))[1]:
+            self.skipTest('暫存目錄所在檔案系統不執行所有權（請把 TMPDIR 指到 -owners on 的合成 APFS）')
+        self.users = self.base / 'U'
+        self.home = make_synthetic_home(self.users)
+        set_acl(self.home, DEFAULT_HOME_ACE)
+        # Node：<home>/.nvm/versions/node/v24.13.1/bin/node（HA 卡上的形狀；內容是合成小檔，只驗路徑與釘選）
+        self.bin = self.home / '.nvm/versions/node/v24.13.1/bin'
+        self.bin.mkdir(parents=True)
+        for directory in [*reversed(self.bin.parents[:5]), self.bin]:
+            os.chmod(directory, 0o755)
+        self.node = self.bin / 'node'
+        self.node.write_bytes(b'#!/bin/sh\nexit 0\n')
+        os.chmod(self.node, 0o755)
+        self.node_sha = sha_file(self.node)
+        self.node_ancestors = [self.users, self.home] + [self.bin.parents[i] for i in (3, 2, 1, 0)]
+
+    def node_check(self, anchor='dir'):
+        anchor = os.path.dirname(str(self.node)) if anchor == 'dir' else anchor
+        return rl.verify_executable(str(self.node), self.node_sha, TRUSTED, anchor=anchor)
+
+    def test_node_strict_ancestors_accept_only_all_deny(self):
+        home_acl_receipt('node chain', [self.home, self.bin, self.node])
+        self.assertEqual(self.node_check(), str(self.node))  # 真 home 預設 deny：放行
+        with self.assertRaises(boot.Refused):  # bootstrap 同一個函式
+            boot.verify_executable(str(self.node), self.node_sha, frozenset(TRUSTED))  # 沒給 anchor：預設照舊拒
+        self.assertEqual(boot.verify_executable(str(self.node), self.node_sha, frozenset(TRUSTED),
+                                                anchor=str(self.bin)), str(self.node))
+        for target in self.node_ancestors:  # 每個嚴格祖先都只含 deny
+            set_acl(target, DEFAULT_HOME_ACE, 'group:staff deny delete_child')
+        self.assertEqual(self.node_check(), str(self.node))
+        for target in self.node_ancestors:
+            for entries in [(ALLOW_ONLY_HARMLESS,), (DEFAULT_HOME_ACE, ALLOW_ACE), (ALLOW_ACE, DEFAULT_HOME_ACE)]:
+                set_acl(target, *entries)
+                self.assertCode('runtime_untrusted', self.node_check)
+            set_acl(target, DEFAULT_HOME_ACE)
+        self.assertEqual(self.node_check(), str(self.node))
+
+    def test_node_directory_and_binary_reject_any_acl_and_other_gates_stay(self):
+        for target in (self.bin, self.node):
+            for entries in [(DEFAULT_HOME_ACE,), (ALLOW_ONLY_HARMLESS,)]:
+                set_acl(target, *entries)
+                self.assertCode('runtime_untrusted', self.node_check)
+            set_acl(target)
+        self.assertCode('runtime_digest_mismatch', rl.verify_executable, str(self.node), '0' * 64, TRUSTED,
+                        os.path.dirname(str(self.node)))  # 釘選不符
+        os.chmod(self.home, 0o775)
+        self.assertCode('runtime_untrusted', self.node_check)  # 祖先可他寫照舊拒
+        os.chmod(self.home, 0o755)
+        self.assertCode('runtime_untrusted', self.node_check, None)  # 沒有 anchor：照舊拒
+        self.assertCode('runtime_untrusted', self.node_check, str(self.base / 'elsewhere'))  # anchor 不是祖先
+        real = boot.ancestor_acl_kind
+        self.addCleanup(setattr, boot, 'ancestor_acl_kind', real)
+        boot.ancestor_acl_kind = lambda descriptor: 'refuse'  # 讀不到／認不得
+        self.assertCode('runtime_untrusted', self.node_check)
+        boot.ancestor_acl_kind = real
+        alias = self.base / 'alias'
+        os.symlink(self.home, alias)  # 經 symlink 的路徑
+        self.assertCode('runtime_invalid', rl.verify_executable,
+                        str(alias / '.nvm/versions/node/v24.13.1/bin/node'), self.node_sha, TRUSTED,
+                        str(alias / '.nvm/versions/node/v24.13.1/bin'))
+        self.assertEqual(self.node_check(), str(self.node))
+
+
+@unittest.skipUnless(sys.platform == 'darwin' and os.path.exists(PERL) and os.path.isfile(CLT_PYTHON),
+                     '需要 macOS、系統 perl 與 CLT Python')
+class PythonAncestorAcl(Codes, unittest.TestCase):
+    """核准 Python（CLT 複本放在真 home 形狀下）：perl 入口（直譯器啟動前）、bootstrap 的 verify_executable／
+    runtime_digest 同判。prefix 的嚴格祖先只含 deny：放行；prefix、受檢子樹、MacOS 目錄、本體有任何 ACL：拒。"""
+
+    def setUp(self):
+        fixed_umask(self)
+        self.base = Path(os.path.realpath(tempfile.mkdtemp(prefix='o53p-')))
+        self.addCleanup(clear_acl_and_remove, self.base)
+        os.chmod(self.base, 0o755)
+        if not enforced(str(self.base))[1]:
+            self.skipTest('暫存目錄所在檔案系統不執行所有權（請把 TMPDIR 指到 -owners on 的合成 APFS）')
+        self.home = make_synthetic_home(self.base / 'U')
+        source = os.path.realpath(os.path.join(os.path.realpath(CLT_PYTHON), '../../../../..'))
+        self.versions = self.home / 'F' / 'Versions'
+        self.versions.mkdir(parents=True)
+        for directory in (self.home / 'F', self.versions):
+            os.chmod(directory, 0o755)
+        self.prefix = self.versions / '3.9'
+        shutil.copytree(source, self.prefix, symlinks=True)
+        self.python = self.prefix / 'Resources/Python.app/Contents/MacOS/Python'
+        self.program = self.base / 'prog'
+        self.program.mkdir()
+        for name in ['reader_entry.pl', 'reader_bootstrap.py']:
+            shutil.copy2(HERE / name, self.program / name)
+        self.digest = boot.runtime_digest(str(self.prefix), TRUSTED)  # 無 ACL 時算的釘選
+        set_acl(self.home, DEFAULT_HOME_ACE)
+
+    def perl(self, sha=None):
+        result = subprocess.run([*CLEAN, PERL, str(self.program / 'reader_entry.pl'), 'service', '--trusted-uid', '0',
+                                 '--trusted-uid', str(ME), '--python', str(self.python), '--python-prefix', str(self.prefix),
+                                 '--python-sha256', sha or sha_file(self.python), '--python-prefix-digest', self.digest,
+                                 '--bootstrap-sha256', '0' * 64], capture_output=True, timeout=180)
+        lines = result.stderr.decode().strip().splitlines()
+        return lines[-1] if lines else ''
+
+    def bootstrap(self, sha=None):
+        try:
+            boot.verify_executable(str(self.python), sha or sha_file(self.python), frozenset(TRUSTED), anchor=str(self.prefix))
+            return 'ok' if boot.runtime_digest(str(self.prefix), frozenset(TRUSTED)) == self.digest else 'digest'
+        except boot.Refused as error:
+            return error.code
+
+    PASS = 'READER_LAUNCH_REFUSED program_digest_mismatch'  # perl：runtime 各關都過，停在 bootstrap 釘選（合成值）
+
+    def test_prefix_strict_ancestors_accept_only_all_deny(self):
+        home_acl_receipt('python chain', [self.home, self.versions, self.prefix])
+        self.assertEqual((self.perl(), self.bootstrap()), (self.PASS, 'ok'))
+        set_acl(self.versions, DEFAULT_HOME_ACE)  # prefix 的上一層（也是啟動設定查詢目錄）只含 deny
+        set_acl(self.base / 'U', DEFAULT_HOME_ACE, 'group:staff deny delete_child')
+        self.assertEqual((self.perl(), self.bootstrap()), (self.PASS, 'ok'))
+        for target in (self.home, self.versions):
+            for entries in [(ALLOW_ONLY_HARMLESS,), (DEFAULT_HOME_ACE, ALLOW_ACE), (ALLOW_ACE, DEFAULT_HOME_ACE)]:
+                set_acl(target, *entries)
+                self.assertIn(self.perl(), {'READER_LAUNCH_REFUSED runtime_untrusted',
+                                            'READER_LAUNCH_REFUSED runtime_search_path_writable'}, (target, entries))
+                self.assertEqual(self.bootstrap(), 'runtime_untrusted', (target, entries))
+            set_acl(target, DEFAULT_HOME_ACE)
+        self.assertEqual((self.perl(), self.bootstrap()), (self.PASS, 'ok'))
+
+    def test_prefix_subtree_directory_and_binary_reject_any_acl_and_pins_stay(self):
+        for target in (self.prefix, self.prefix / 'lib', self.python.parent, self.python):
+            set_acl(target, DEFAULT_HOME_ACE)
+            self.assertEqual((self.perl(), self.bootstrap()),
+                             ('READER_LAUNCH_REFUSED runtime_untrusted', 'runtime_untrusted'), target)
+            set_acl(target)
+        self.assertEqual(self.perl('0' * 64), 'READER_LAUNCH_REFUSED runtime_digest_mismatch')
+        self.assertEqual(self.bootstrap('0' * 64), 'runtime_digest_mismatch')
+        self.assertEqual((self.perl(), self.bootstrap()), (self.PASS, 'ok'))
+
+
+class HomeAclNodeLayoutReader(HomeAclLayoutReader):
+    """分盤＋真 home 形狀＋核准 Node 放在帶預設 deny 的 home 下（HA 卡的 `.nvm/versions/node/<版本>/bin/node` 形狀）：
+    繼承全部案例（入口鏈、bootstrap、launcher、真服務、回收）；另驗 Node 鏈的停點。"""
+
+    def setUp(self):
+        super().setUp()
+        nested = self.home / '.nvm/versions/node/v24.13.1/bin'
+        nested.mkdir(parents=True)
+        for directory in [*reversed(nested.parents[:4]), nested]:
+            os.chmod(directory, 0o755)
+        shutil.copy2(self.node, nested / 'node')
+        self.node = str(nested / 'node')
+        self.nested = nested
+        home_acl_receipt('layout node', [self.home, nested, Path(self.node)])
+
+    def test_node_chain_stop_points_through_the_real_entries(self):
+        mount, uuid = self.attach(self.image('first'))
+        write_fixture(Path(mount))
+        check = subprocess.run(self.argv(mount, uuid, '--check-only'), capture_output=True, timeout=180)
+        self.assertEqual(check.returncode, 0, check.stderr)  # launcher：Node 祖先只含 deny 放行
+        self.assertEqual(self.refused(mount, uuid, chain=True), 'READER_LAUNCH_REFUSED approved_config_untrusted')
+        # launcher 直跑時 HA 記錄（S 鏈，也經過 home）在 node 之前核：home 混入 allow 先停在 ha_acceptance_missing
+        for target, entries, direct in [(self.home / '.nvm', (ALLOW_ACE,), 'runtime_untrusted'),
+                                        (self.home, (DEFAULT_HOME_ACE, ALLOW_ACE), 'ha_acceptance_missing'),
+                                        (self.nested, (DEFAULT_HOME_ACE,), 'runtime_untrusted'),
+                                        (Path(self.node), (DEFAULT_HOME_ACE,), 'runtime_untrusted')]:
+            saved = (DEFAULT_HOME_ACE,) if target == self.home else ()
+            set_acl(target, *entries)
+            # 正式入口鏈：perl 不驗 node，bootstrap 先擋
+            self.assertEqual(self.refused(mount, uuid, chain=True), 'READER_LAUNCH_REFUSED runtime_untrusted', target)
+            self.assertEqual(self.refused(mount, uuid), f'READER_LAUNCH_REFUSED {direct}', target)
+            set_acl(target, *saved)
+        self.assertEqual(self.refused(mount, uuid, chain=True), 'READER_LAUNCH_REFUSED approved_config_untrusted')
+
+    # 父類的停點案例在 home 混入 allow 時預期 socket_parent_untrusted；Node 也在這個 home 下時，node 鏈會更早以
+    # runtime_untrusted 停（上一案已驗）。該案例的原意由 HomeAclLayoutReader 驗，這裡不重跑。
+    test_home_shape_service_stop_points = None
 
 
 for _name in [name for name in vars(DiskImageReader) if name.startswith('test')]:

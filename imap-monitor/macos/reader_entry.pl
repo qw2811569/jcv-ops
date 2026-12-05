@@ -202,7 +202,7 @@ sub require_ownership_enforced {
 
 # ---- 延伸 ACL ---------------------------------------------------------------------------
 sub require_no_acl {
-    my ($path, $recursive, $code) = @_;
+    my ($path, $recursive, $code, $deny_only_ok) = @_;
     my @args = $^O eq 'darwin' ? ($recursive ? ('-lReAn') : ('-lden')) : ($recursive ? ('-lRAn') : ('-ldn'));
     # 查不到（ls 失敗或有錯誤輸出、沒有輸出）就當作無法證明沒有 ACL：拒絕。
     my @lines = run_tool($code, '/bin/ls', @args, $path);
@@ -231,6 +231,21 @@ sub require_no_acl {
         }
         return \%listed;
     }
+    if ($deny_only_ok && $^O eq 'darwin') {
+        # 核准用途的嚴格祖先（HA 12/5 08:3x；與 reader_bootstrap.ancestor_acl_kind 同一規則）：沒有 ACL，或 `ls -lden`
+        # 列出的每一項都是 deny。權限欄後可有 @ 或 +；項目行必須是「 <序號>: <UUID> [inherited ]deny <權限>」，序號從 0
+        # 連號；allow、認不得的行、標了 + 卻沒有項目行，都拒絕。
+        my $relaxed = qr/^[-dlbcps][-rwxsStT]{9}[\@+]? +\d+ +\d+ +\d+ +\d+ +\S+ +\S+ +\S+ (.+)$/;
+        require_that(@lines >= 1 && $lines[0] =~ $relaxed && $1 eq $path, $code);
+        my $plus = $lines[0] =~ /^\S{10}\+/;
+        my $hex = '[0-9A-Fa-f]';
+        my $ace = qr/^ (\d+): ${hex}{8}-${hex}{4}-${hex}{4}-${hex}{4}-${hex}{12} (?:inherited )?deny [a-z_,]+$/;
+        for my $index (1 .. $#lines) {
+            require_that($lines[$index] =~ $ace && $1 == $index - 1, $code);
+        }
+        require_that(!$plus || @lines > 1, $code);
+        return undef;
+    }
     require_that(@lines == 1 && $lines[0] =~ $entry && $1 eq $path, $code);
     return undef;
 }
@@ -248,15 +263,22 @@ sub trusted_entry {
     }
     return @st;
 }
+# $anchor（只給核准用途：--python 的 --python-prefix、runtime 前綴本身）：anchor 的嚴格祖先接受只含 deny 項的延伸 ACL；
+# anchor 本身與以下照舊拒任何延伸 ACL。
 sub trusted_chain {
-    my ($path, $code) = @_;
+    my ($path, $code, $anchor) = @_;
     require_that($path =~ m{^/} && (realpath($path) // '') eq $path, $code);
     my @parts = grep { length } split m{/}, $path;
+    my $relaxed = 0;
+    if (defined $anchor) {
+        require_that($anchor =~ m{^/} && ($path eq $anchor || index($path, "$anchor/") == 0), $code);
+        $relaxed = scalar(grep { length } split m{/}, $anchor);
+    }
     for my $i (0 .. scalar @parts) {
         my $p = '/' . join('/', @parts[0 .. $i - 1]);
         my @st = trusted_entry($p, $i == scalar @parts, $code);
         require_that(!S_ISLNK($st[2]), $code);
-        require_no_acl($p, 0, $code);
+        require_no_acl($p, 0, $code, $i < $relaxed);
     }
 }
 
@@ -632,7 +654,8 @@ sub check_approved_configuration {
         my @st = lstat($directory);
         require_that(@st && S_ISDIR($st[2]) && $trusted{$st[4]} && !($st[2] & 022), 'runtime_search_path_writable');
         require_ownership_enforced($directory, $st[0]);
-        require_no_acl($directory, 0, 'runtime_search_path_writable');
+        # 前綴的上一層是前綴的嚴格祖先：只含 deny 項可接受（同 trusted_chain）；其餘三處在前綴之內，照舊
+        require_no_acl($directory, 0, 'runtime_search_path_writable', $directory eq dirname($prefix));
         for my $name ('pyvenv.cfg', 'Modules', 'pybuilddir.txt') {
             require_that(!-e "$directory/$name" && !-l "$directory/$name", 'runtime_not_approved');
         }
@@ -642,7 +665,7 @@ sub check_approved_configuration {
 # ---- runtime 前綴摘要（與 reader_bootstrap.runtime_digest 相同）------------------------
 sub runtime_digest {
     my ($root) = @_;
-    trusted_chain($root, 'runtime_untrusted');
+    trusted_chain($root, 'runtime_untrusted', $root);  # 前綴的嚴格祖先可只含 deny；前綴與整棵樹照舊
     my $listed = require_no_acl($root, 1, 'runtime_untrusted');
     my %walked;
     my $text = '';
@@ -681,8 +704,8 @@ sub runtime_digest {
 }
 
 sub trusted_file {
-    my ($path, $sha, $code, $digest_code) = @_;
-    trusted_chain($path, $code);
+    my ($path, $sha, $code, $digest_code, $anchor) = @_;
+    trusted_chain($path, $code, $anchor);
     my @st = lstat($path);
     require_that(S_ISREG($st[2]), $code);
     require_that(sha_file($path) eq $sha, $digest_code) if defined $sha;
@@ -705,7 +728,7 @@ my $APPROVED_TREE = approved_program_tree($HERE);
 if ($APPROVED_TREE) { approved_file(realpath(__FILE__), undef, 'entry_untrusted', undef); }
 else { trusted_file(realpath(__FILE__), undef, 'entry_untrusted', undef); }
 require_that(index($python, "$prefix/") == 0, 'runtime_invalid');
-trusted_file($python, single('--python-sha256'), 'runtime_untrusted', 'runtime_digest_mismatch');
+trusted_file($python, single('--python-sha256'), 'runtime_untrusted', 'runtime_digest_mismatch', $prefix);
 require_that(runtime_digest($prefix) eq single('--python-prefix-digest'), 'runtime_digest_mismatch');
 # 載入相依（dyld 規則）與核准配置（啟動搜尋路徑）都在 exec 前證明。
 check_approved_configuration($prefix, $python, check_runtime_dependencies($prefix, $python, 1));

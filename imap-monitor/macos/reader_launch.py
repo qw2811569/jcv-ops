@@ -149,9 +149,9 @@ def runtime_digest(prefix, trusted):
         raise rb.BoundaryError(error.code)
 
 
-def verify_executable(path, expected_sha, trusted):
+def verify_executable(path, expected_sha, trusted, anchor=None):
     try:
-        return boot.verify_executable(path, expected_sha, trusted)
+        return boot.verify_executable(path, expected_sha, trusted, anchor=anchor)
     except boot.Refused as error:
         raise rb.BoundaryError(error.code)
 
@@ -639,103 +639,22 @@ def ha_record_path(home):
 # 所以只在「核准帳號真實 home 下狀態根 S 的嚴格祖先」（`/` 起到 .local/state；不含 S）這條鏈，接受「沒有延伸 ACL，
 # 或延伸 ACL 的每一項都可靠讀出是 deny」。任何 allow（不論與 deny 混合、順序如何）、未知標記、零項、讀取或解析
 # 失敗、兩種讀法不一致、非 macOS 的任何延伸 ACL，一律拒絕。S 本身、S 以下（socket 目錄、lock、端點）、HA 記錄
-# 照舊不接受任何延伸 ACL。共用的 boot.trusted、rb.trusted_ancestor、rb.has_acl 與 perl 入口都不改；程式樹、runtime、
+# 照舊不接受任何延伸 ACL。boot.trusted 預設、rb.trusted_ancestor、rb.has_acl 不變；同一判定另外只給已核准且有釘選的
+# --node／--python 所在目錄（python 為 prefix）的嚴格祖先（HA 12/5 08:3x，見 reader_bootstrap、reader_entry.pl）。程式樹、
 # 來源卷、root 核准設定、plist、其他 socket 根照舊。每層的 owner／mode／所有權生效／不是 symlink 也照舊。
-ACL_TYPE_EXTENDED = 0x00000100
-ACL_FIRST_ENTRY, ACL_NEXT_ENTRY = 0, -1
-ACL_EXTENDED_DENY = 2
-ACL_MAX_ENTRIES = 64
-ANCESTOR_ACL_ACCEPTED = frozenset({'none', 'deny-only'})
-
-
-def _darwin_acl_kind(libc, acl):
-    """已取得的 acl_t：逐項（acl_get_entry／acl_get_tag_type）與文字（acl_to_text）兩種讀法都要每項是 deny、
-    項數相同且至少一項，才回 'deny-only'；否則 'refuse'。"""
-    libc.acl_get_entry.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)]
-    libc.acl_get_entry.restype = ctypes.c_int
-    libc.acl_get_tag_type.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
-    libc.acl_get_tag_type.restype = ctypes.c_int
-    libc.acl_to_text.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ssize_t)]
-    libc.acl_to_text.restype = ctypes.c_void_p
-    libc.acl_free.argtypes = [ctypes.c_void_p]
-    count = 0
-    entry = ctypes.c_void_p()
-    while True:
-        ctypes.set_errno(0)
-        if libc.acl_get_entry(acl, ACL_FIRST_ENTRY if count == 0 else ACL_NEXT_ENTRY, ctypes.byref(entry)) != 0:
-            if ctypes.get_errno() != errno.EINVAL:  # macOS 以 EINVAL 表示沒有下一項；其他錯誤：讀不完整
-                return 'refuse'
-            break
-        tag = ctypes.c_int(-1)
-        if libc.acl_get_tag_type(entry, ctypes.byref(tag)) != 0 or tag.value != ACL_EXTENDED_DENY:
-            return 'refuse'
-        count += 1
-        if count > ACL_MAX_ENTRIES:
-            return 'refuse'
-    length = ctypes.c_ssize_t(-1)
-    text = libc.acl_to_text(acl, ctypes.byref(length))
-    if not text:
-        return 'refuse'
-    try:
-        if length.value < 0:
-            return 'refuse'
-        raw = ctypes.string_at(text, length.value)
-    finally:
-        libc.acl_free(text)
-    return 'deny-only' if acl_text_deny_only(raw, count) else 'refuse'
-
-
-def acl_text_deny_only(raw, count):
-    """acl_to_text 的輸出：標頭 `!#acl 1`，之後恰好 count（≥1）行，每行 6 欄、第 5 欄的種類是 deny（可帶
-    `,file_inherit` 等旗標），例如 `group:<UUID>:everyone:12:deny:delete`。認不得的格式一律 False。"""
-    try:
-        lines = raw.decode('utf-8').split('\n')
-    except UnicodeDecodeError:
-        return False
-    if lines[-1] == '':
-        lines.pop()
-    if count < 1 or not lines or lines[0] != '!#acl 1' or len(lines) - 1 != count:
-        return False
-    for line in lines[1:]:
-        fields = line.split(':')
-        if len(fields) != 6 or fields[4].split(',')[0] != 'deny':
-            return False
-    return True
-
-
-def ancestor_acl_kind(descriptor):
-    """延伸 ACL 的種類（只取樣一次）：'none'（沒有）、'deny-only'（macOS，每一項都可靠讀出是 deny）、'refuse'（其他
-    一切，含讀取失敗）。只給狀態根的嚴格祖先用。"""
-    if sys.platform != 'darwin':
-        return 'none' if not rb.has_acl(descriptor) else 'refuse'
-    try:
-        libc = ctypes.CDLL(None, use_errno=True)
-        get = libc.acl_get_fd_np
-        get.argtypes = [ctypes.c_int, ctypes.c_int]
-        get.restype = ctypes.c_void_p
-        ctypes.set_errno(0)
-        acl = get(descriptor, ACL_TYPE_EXTENDED)
-        if not acl:
-            return 'none' if ctypes.get_errno() == errno.ENOENT else 'refuse'
-        try:
-            return _darwin_acl_kind(libc, acl)
-        finally:
-            libc.acl_free(acl)
-    except (OSError, AttributeError, ValueError):
-        return 'refuse'
+# 判定核心與 bootstrap 共用（reader_bootstrap.ancestor_acl_kind／trusted(deny_only_acl=True)；只用標準庫，bootstrap 在
+# 驗證前不載入本地模組）。這裡只留別名，不另寫一份。
+ANCESTOR_ACL_ACCEPTED = boot.ANCESTOR_ACL_ACCEPTED
+acl_text_deny_only = boot.acl_text_deny_only
+ancestor_acl_kind = boot.ancestor_acl_kind
 
 
 def _ha_state_ancestor(descriptor, uids, code, last):
-    """boot.trusted 的同一組條件，只把「無延伸 ACL」換成 ANCESTOR_ACL_ACCEPTED。只用在 HA 狀態根的嚴格祖先。"""
+    """boot.trusted 的同一組條件，只把「無延伸 ACL」換成 deny-only（共用核心）。只用在 HA 狀態根的嚴格祖先。"""
     try:
-        info = os.fstat(descriptor)
-    except OSError:
-        raise rb.BoundaryError(code)
-    rb.require(boot.ownership_enforced(descriptor), code)
-    rb.require(info.st_uid in uids and ancestor_acl_kind(descriptor) in ANCESTOR_ACL_ACCEPTED, code)
-    if info.st_mode & 0o022:
-        rb.require(stat.S_ISDIR(info.st_mode) and info.st_mode & stat.S_ISVTX and info.st_uid == 0 and not last, code)
-    return info
+        return boot.trusted(descriptor, uids, code, last=last, deny_only_acl=True)
+    except boot.Refused as error:
+        raise rb.BoundaryError(error.code)
 
 
 def approved_state_root():
@@ -752,7 +671,7 @@ def _socket_state_ancestor(descriptor):
     info = os.fstat(descriptor)
     rb.require_ownership_enforced(descriptor, 'socket_parent_untrusted')
     rb.require(stat.S_ISDIR(info.st_mode) and info.st_uid in {0, os.geteuid()}, 'socket_parent_untrusted')
-    rb.require(ancestor_acl_kind(descriptor) in ANCESTOR_ACL_ACCEPTED, 'socket_parent_untrusted')
+    rb.require(boot.ancestor_acl_kind(descriptor) in ANCESTOR_ACL_ACCEPTED, 'socket_parent_untrusted')
     rb.require(not info.st_mode & 0o022 or (info.st_mode & stat.S_ISVTX and info.st_uid == 0),
                'socket_parent_untrusted')
 
@@ -1008,8 +927,8 @@ def prepare(args, probe=rb.volume_identity, timeout=60.0, program_root=HERE, sta
     rb.require(program_digest(program_root, trusted) == args.program_digest, 'program_digest_mismatch')
     acceptance = verify_acceptance(args, program_root)  # 核准設定缺失或不符：在碰卷與端點之前就拒絕
     pin = verify_upstream(Path(program_root) / 'upstream')
-    verify_executable(node, args.node_sha256, trusted)
-    verify_executable(python, args.python_sha256, trusted)
+    verify_executable(node, args.node_sha256, trusted, anchor=os.path.dirname(node))  # 核准 Node：所在目錄的嚴格祖先
+    verify_executable(python, args.python_sha256, trusted, anchor=prefix)          # 核准 Python：prefix 的嚴格祖先
     rb.require(runtime_digest(prefix, trusted) == args.python_prefix_digest, 'runtime_digest_mismatch')
 
     checkpoint()
