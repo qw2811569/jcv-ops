@@ -297,6 +297,14 @@ class VerifiedSource:
             for descriptor in reversed(opened):
                 os.close(descriptor)
 
+    def _require_root_identity(self, parents, name, info):
+        """核准 noowners 來源（HA 12/5 09:0x）：操作目標正是核准實體根 `data` 本身、而它是以「名稱」取樣（不是沿途
+        的目錄描述符）時，名稱所指的物件必須就是 launcher 啟動時開到並交下的那個目錄（同一 (dev, ino)）。只核父目錄
+        或字串不夠。不符或取不到：source_root_changed，不回成功結果。"""
+        if self.exemption is not None and list(parents) + [name] == APPROVED_SOURCE_ROOT.split('/'):
+            rb.require(info is not None and stat.S_ISDIR(info.st_mode)
+                       and (info.st_dev, info.st_ino) == tuple(self.exemption['keys'][-1]), 'source_root_changed')
+
     @staticmethod
     def _split(relative):
         parts = rb.validate_relative(relative)
@@ -310,9 +318,11 @@ class VerifiedSource:
         def action(directories, opened):
             before = os.stat(name, dir_fd=directories[-1], follow_symlinks=False)
             rb.require(before.st_dev == os.fstat(directories[0]).st_dev, 'path_outside_volume')
+            self._require_root_identity(parents, name, before)
             after = os.stat(name, dir_fd=directories[-1], follow_symlinks=False)
             rb.require((after.st_dev, after.st_ino, after.st_ctime_ns) == (before.st_dev, before.st_ino, before.st_ctime_ns),
                        'source_changed_during_read')
+            self._require_root_identity(parents, name, after)
             return (_kind(before), before.st_size), None, False
         return self._bounded(lambda: self._op(parents, deadline, action, parents + [name]), deadline)
 
@@ -388,6 +398,7 @@ class VerifiedSource:
         def action(directories, opened):
             holder = directories[-1]
             before = os.stat(name, dir_fd=holder, follow_symlinks=False)
+            self._require_root_identity(parents, name, before)  # 核准根本身不會是 symlink：被換成 symlink 也拒絕
             rb.require(stat.S_ISLNK(before.st_mode), 'source_not_symlink')
             rb.require(before.st_dev == os.fstat(holder).st_dev, 'path_outside_volume')
             leaf, trust_leaf = None, False

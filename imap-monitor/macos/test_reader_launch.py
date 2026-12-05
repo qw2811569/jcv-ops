@@ -5676,6 +5676,83 @@ class ApprovedNoownersSource(DiskImageReader):
         self.assertFalse(self.rs.known_noowners(os.open(mount, rb.DIRECTORY_FLAGS), '/Volumes/elsewhere'))
         self.rs.APPROVED_SOURCE_MOUNT = saved
 
+    # ---- HA 12/5 09:0x：release-path 只在核准實體根 data 本身仍是啟動時釘選的目錄時回成功 --------------------------
+    def swap_root(self, mount):
+        """同卷同名換根：data → data.pinned，另建一個新的 data（同 mode、同一組子目錄名，內容不同）。回傳復原函式。"""
+        data = Path(mount) / APPROVED_ROOT_REL
+        pinned = data.with_name('data.pinned')
+        os.rename(data, pinned)
+        data.mkdir(mode=0o755)
+        for name in ('state', 'runs', 'manifests', 'site'):
+            (data / name).mkdir(mode=0o755)
+
+        def restore():
+            shutil.rmtree(data)
+            os.rename(pinned, data)
+        return restore
+
+    def test_root_itself_must_be_the_pinned_directory_for_a_name_sampled_lstat(self):
+        mount, uuid = self.attach(self.image('src'), owners='off')
+        self.layout(mount)
+        self.approve(mount, uuid)
+        chain = rb.walk_directories(mount, 'm', 'm', keep_all=True)
+        try:
+            keys = [list(key) for key in self.rs.approved_source_keys(chain[-1])]
+        finally:
+            for descriptor in chain:
+                os.close(descriptor)
+        deadline = lambda: time.monotonic() + 20  # noqa: E731
+        source = self.rs.VerifiedSource(mount, uuid, TRUSTED, rb.volume_identity, noowners={'keys': keys})
+        root_info = os.stat(Path(mount) / APPROVED_ROOT_REL)
+        sys.stderr.write(f'\n[root identity] pinned={keys[-1]} named=({root_info.st_dev}, {root_info.st_ino})\n')
+        self.assertEqual(source.stat_entry(APPROVED_ROOT_REL, deadline())[0], 'dir')  # 相符：回原合法結果
+        # 不符（合成身分）：同一個實體根，但釘選的身分是另一個目錄
+        sibling = os.stat(Path(mount) / APPROVED_ROOT_REL / 'runs')
+        mismatched = [list(key) for key in keys[:-1]] + [[sibling.st_dev, sibling.st_ino]]
+        other = self.rs.VerifiedSource(mount, uuid, TRUSTED, rb.volume_identity, noowners={'keys': mismatched})
+        self.assertCode('source_root_changed', other.stat_entry, APPROVED_ROOT_REL, deadline())
+        # 不符（真的換根）：父目錄身分不變、名稱相同、新目錄 mode 相同
+        restore = self.swap_root(mount)
+        replaced = os.stat(Path(mount) / APPROVED_ROOT_REL)
+        sys.stderr.write(f'[root identity] after swap named=({replaced.st_dev}, {replaced.st_ino})\n')
+        self.assertCode('source_root_changed', source.stat_entry, APPROVED_ROOT_REL, deadline())
+        self.assertCode('ownership_not_enforced', source.stat_entry, APPROVED_ROOT_REL + '/runs', deadline())  # 子項（既有）
+        restore()
+        self.assertEqual(source.stat_entry(APPROVED_ROOT_REL, deadline())[0], 'dir')
+        # 不可確認：取不到根的身分（名稱不存在）→ 沒有成功結果
+        data = Path(mount) / APPROVED_ROOT_REL
+        os.rename(data, data.with_name('data.away'))
+        with self.assertRaises((rb.BoundaryError, OSError)):
+            source.stat_entry(APPROVED_ROOT_REL, deadline())
+        os.rename(data.with_name('data.away'), data)
+        # 根被換成指向原目錄的 symlink：仍不是釘選的目錄本身
+        os.rename(data, data.with_name('data.real'))
+        os.symlink('data.real', data)
+        self.assertCode('source_root_changed', source.stat_entry, APPROVED_ROOT_REL, deadline())
+        self.assertCode('source_root_changed', source.read_link, APPROVED_ROOT_REL, deadline())
+        os.unlink(data)
+        os.rename(data.with_name('data.real'), data)
+        self.assertEqual(source.stat_entry(APPROVED_ROOT_REL, deadline())[0], 'dir')
+
+    def test_release_path_reply_requires_the_pinned_root_through_the_real_service(self):
+        mount, uuid = self.attach(self.image('src'), owners='off')
+        expected = self.layout(mount)
+        self.approve(mount, uuid)
+        child = self.launch(mount, uuid)
+        command = f'release-path {RELEASE_ID}'
+        self.assertEqual(self.ask(command), expected[command])  # 相符：原合法路徑
+        restore = self.swap_root(mount)
+        answer = self.ask(command)
+        sys.stderr.write(f'\n[release-path after root swap] {answer!r}\n')
+        self.assertNotEqual(answer, expected[command])  # 換根：不得回成功路徑
+        self.assertIsInstance(answer, str)                # reader_client 回的是錯誤代碼，不是資料
+        restore()
+        self.assertEqual(self.ask(command), expected[command])
+        child.send_signal(signal.SIGTERM)
+        child.communicate(timeout=30)
+        self.assertEqual(child.returncode, 0)
+        self.reclaim()
+
     def test_node_under_a_home_with_the_default_deny_acl_is_refused_independently(self):
         """新發現的前提（不放寬）：Node 父鏈的延伸 ACL 照 bootstrap／launcher 的 verify_executable 拒絕。"""
         home = make_synthetic_home(self.base / 'nh')
