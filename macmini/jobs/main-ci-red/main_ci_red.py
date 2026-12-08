@@ -77,10 +77,14 @@ def check_repos_once(
     for repo in repos:
         try:
             repo_info = client.get_json(f"repos/{owner}/{repo}")
+            if not isinstance(repo_info, dict):
+                raise GitHubApiError("invalid_repo_info")
             branch = str(repo_info.get("default_branch") or "")
             if not branch:
                 raise GitHubApiError("missing_default_branch")
             commit_info = client.get_json(f"repos/{owner}/{repo}/commits/{branch}")
+            if not isinstance(commit_info, dict):
+                raise GitHubApiError("invalid_commit_info")
             sha = str(commit_info.get("sha") or "")
             if not sha:
                 raise GitHubApiError("missing_commit_sha")

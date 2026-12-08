@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shlex
 import shutil
 import subprocess
@@ -29,7 +30,7 @@ JOBS_ROOT = Path(__file__).resolve().parents[1]
 if str(JOBS_ROOT) not in sys.path:
     sys.path.insert(0, str(JOBS_ROOT))
 
-from common.alert import send_alert
+from common.alert import atomic_write_json, load_json_or_default, send_alert
 from drive_upload import DriveStop, upload_files_ignore_existing
 
 
@@ -108,15 +109,17 @@ def parse_feed_items(rss_bytes: bytes) -> dict[int, dict]:
 def convert_s2twp(lines: list[str], opencc_bin: str) -> list[str]:
     if not lines:
         return []
+    sanitized = [re.sub(r"[\r\n]+", " ", line) for line in lines]
     proc = subprocess.run(
         [opencc_bin, "-c", "s2twp.json"],
-        input="\n".join(line.replace("\n", " ") for line in lines),
+        input="\n".join(sanitized) + "\n",
         capture_output=True,
         text=True,
         check=True,
         timeout=60,
     )
-    converted = proc.stdout.rstrip("\n").split("\n")
+    out = proc.stdout[:-1] if proc.stdout.endswith("\n") else proc.stdout
+    converted = out.split("\n")
     if len(converted) != len(lines):
         raise RuntimeError("OPENCC_LINE_COUNT_MISMATCH")
     return converted
@@ -168,7 +171,7 @@ def format_for_claude(out_dir: Path, ep: int, segs: list[dict], meta: dict) -> d
 
 def _atomic_write_bytes(path: Path, data: bytes, mode: int = 0o600) -> None:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), mode)
     try:
         with os.fdopen(fd, "wb") as handle:
@@ -179,6 +182,11 @@ def _atomic_write_bytes(path: Path, data: bytes, mode: int = 0o600) -> None:
     finally:
         if tmp.exists():
             tmp.unlink()
+    dir_fd = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
 
 
 def process_episode(
@@ -271,8 +279,8 @@ def process_episode(
             for seg, tw_text in zip(segs, converted):
                 seg["text"] = tw_text
 
-        txt_out_path.write_text("\n".join(s["text"] for s in segs) + "\n", encoding="utf-8")
-        seg_out_path.write_text(json.dumps(segs, ensure_ascii=False, indent=1), encoding="utf-8")
+        _atomic_write_bytes(txt_out_path, ("\n".join(s["text"] for s in segs) + "\n").encode("utf-8"))
+        _atomic_write_bytes(seg_out_path, json.dumps(segs, ensure_ascii=False, indent=1).encode("utf-8"))
         meta = {
             "episode": ep,
             "title": item["title"],
@@ -289,7 +297,7 @@ def process_episode(
             "postprocess": "none" if skip_opencc else "OpenCC s2twp",
             "created_at": datetime.now(timezone.utc).isoformat(),
         }
-        meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
+        _atomic_write_bytes(meta_path, json.dumps(meta, ensure_ascii=False, indent=1).encode("utf-8"))
 
     claude_files = format_for_claude(out_dir, ep, segs, meta)
 
@@ -301,7 +309,7 @@ def process_episode(
 
     if authority_file.exists() and transcript_md.exists():
         pass
-    elif any((ep_dir / name).exists() for name in (*required_files, "transcript-authority.json")):
+    elif any((ep_dir / name).exists() for name in (*required_files, transcript_md.name, "transcript-authority.json")):
         raise RuntimeError(f"PARTIAL_EPISODE_STATE:{ep_code}")
     else:
         srt_bytes = claude_files["srt"].read_bytes()
@@ -379,6 +387,34 @@ def process_episode(
     }
 
 
+def _send_throttled_error_alert(
+    state_dir: Path,
+    error_key: str,
+    title: str,
+    body: str,
+    *,
+    env: dict[str, str] | None = None,
+    now_utc: datetime | None = None,
+    cooldown: int = 21600,
+) -> bool:
+    now_ts = int((now_utc or datetime.now(timezone.utc)).timestamp())
+    err_path = state_dir / "error-alert-state.json"
+    err_state = load_json_or_default(err_path, {"last_error_key": "", "last_error_alerted_at": 0})
+    if err_state.get("last_error_key") == error_key and now_ts - int(err_state.get("last_error_alerted_at", 0)) < cooldown:
+        return False
+    send_alert(state_dir, "auto-transcript", title, body, severity="error", env=env, now_utc=now_utc)
+    atomic_write_json(err_path, {"last_error_key": error_key, "last_error_alerted_at": now_ts})
+    return True
+
+
+def _clear_error_alert_state(state_dir: Path) -> None:
+    err_path = state_dir / "error-alert-state.json"
+    if err_path.exists():
+        err_state = load_json_or_default(err_path, {})
+        if err_state.get("last_error_key"):
+            atomic_write_json(err_path, {"last_error_key": "", "last_error_alerted_at": 0})
+
+
 def run_once(
     *,
     feed_url: str,
@@ -417,12 +453,11 @@ def run_once(
 
         state_ep_file = state_dir / "state-last-ep"
         if not state_ep_file.is_file():
-            send_alert(
+            _send_throttled_error_alert(
                 state_dir,
-                "auto-transcript",
+                "STATE_LAST_EP_MISSING",
                 "缺少 state-last-ep 狀態檔",
                 f"請先建立 {state_ep_file}（例如寫入已完成的最新集數 78），避免重跑全部歷史集數。",
-                severity="error",
                 env=env,
                 now_utc=now_utc,
             )
@@ -435,9 +470,11 @@ def run_once(
         rss_bytes = _fetch_bytes(feed_url, timeout=60, allow_loopback_http=allow_loopback_http, max_bytes=16 * 1024 * 1024)
         items = parse_feed_items(rss_bytes)
         if not items:
+            _clear_error_alert_state(state_dir)
             return {"status": "NO_ITEMS", "last_ep": last_ep}
         latest_ep = max(items)
         if latest_ep <= last_ep:
+            _clear_error_alert_state(state_dir)
             return {"status": "UP_TO_DATE", "last_ep": last_ep, "latest_ep": latest_ep}
 
         processed = []
@@ -465,17 +502,17 @@ def run_once(
             _atomic_write_bytes(state_ep_file, f"{ep}\n".encode("utf-8"))
             processed.append(res)
             print(f"=== auto-transcript completed ep{ep}")
+        _clear_error_alert_state(state_dir)
         return {"status": "PROCESSED", "processed": processed, "last_ep": latest_ep}
     except Exception as exc:
         err_kind = exc.code if isinstance(exc, DriveStop) else type(exc).__name__
         detail = exc.detail if isinstance(exc, DriveStop) else str(exc)[:200]
         if str(exc) != "STATE_LAST_EP_MISSING":
-            send_alert(
+            _send_throttled_error_alert(
                 state_dir,
-                "auto-transcript",
+                f"{err_kind}:{detail}",
                 "自動逐字稿執行失敗",
                 f"錯誤：{err_kind} ({detail})",
-                severity="error",
                 env=env,
                 now_utc=now_utc,
             )

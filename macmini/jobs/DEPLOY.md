@@ -38,7 +38,7 @@
 4. **確認 `auto-transcript` 依賴工具**：
    - 確認 `~/.cache/huggingface` symlink 正常解開且內含 `faster-whisper large-v3` 模型快取。
    - 確認哪個 Python 虛擬環境已安裝 `faster-whisper`（預設範本寫 `/Volumes/JCV-Projects/runtime/jcv-podcast/.venv-asr/bin/python`，請依實機路徑更新 plist 的 `JCV_WHISPER_PYTHON`）。
-   - 確認 `/opt/homebrew/bin/opencc` 與 `~/.nvm/versions/node/v24.13.1/bin/node` 存在；確認 `/Volumes/JCV-Projects/runtime/jcv-podcast/podcast` 存在。
+   - 確認 `/opt/homebrew/bin/opencc` 與 `~/.nvm/versions/node/v24.13.1/bin/node` 存在；確認 `JCV_PODCAST_RUNTIME_DIR`（範本預設 `/Volumes/JCV-Projects/runtime/jcv-podcast/podcast`，若正式根使用 `formal-N` / `current` 佈局請一併調整 plist 的 `JCV_PODCAST_RUNTIME_DIR`）存在，並確認兩份 plist 範本中的 `/Users/chenkuichen` 與 mac-mini 實際 `$HOME` 一致。
    - 確認 `~/.config/jcv/podcast-drive/oauth.json` 為 `0600`、所在目錄為 `0700`（不讀取內容）。
 
 ---
@@ -85,11 +85,20 @@
      ```bash
      /bin/bash /Volumes/JCV-Projects/runtime/jcv-ops/macmini/jobs/auto-transcript/run.sh
      ```
-   - 再以測試輸出目錄（`--out-dir /tmp/asr-bench` 等或直接用 `asr_worker.py` 對單一舊集 MP3）實測 `faster-whisper large-v3 int8` 耗時與峰值 RSS（`vmmap`/`ps -o rss`），確認 16 GB 記憶體壓力維持綠燈。
-4. 載入 mac-mini 排程前，**先停用 MacBook 上的 `local.jcv.auto-transcript`**（避免兩邊同時跑重複轉錄），再在 mac-mini 載入：
-   ```bash
-   launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/local.jcv.auto-transcript.plist
-   ```
+   - 再單獨執行 `asr_worker.py` 對單一舊集 MP3 寫到 `/tmp/asr-bench/ep78.asr-raw.json`，實測 `faster-whisper large-v3 int8` 耗時與峰值 RSS（`vmmap`/`ps -o rss`），確認 16 GB 記憶體壓力維持綠燈（此測試完全隔離，不會碰正式 `podcast` 目錄、`state-last-ep` 或 Google Drive）：
+     ```bash
+     mkdir -p /tmp/asr-bench
+     HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 \
+       <實際 JCV_WHISPER_PYTHON> -B /Volumes/JCV-Projects/runtime/jcv-ops/macmini/jobs/auto-transcript/asr_worker.py \
+       <測試用單集.mp3> /tmp/asr-bench/ep78.asr-raw.json --model large-v3 --device cpu --compute-type int8 --cpu-threads 4
+     ```
+4. **先停用 MacBook 舊排程、重同步最新 `state-last-ep`，再載入 mac-mini**：
+   - 先在 MacBook 執行第四節 `local.jcv.auto-transcript` 的 `bootout` 步驟（避免兩邊同時跑重複轉錄）。
+   - 若距離步驟 1 期間 MacBook 又跑完新集數，將 MacBook `~/jcv-jobs/transcripts/state-last-ep` 的最新數字重新同步到 mac-mini `/Volumes/JCV-Projects/runtime/jcv-ops/state/auto-transcript/state-last-ep`。
+   - 再於 mac-mini 載入：
+     ```bash
+     launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/local.jcv.auto-transcript.plist
+     ```
 
 ---
 

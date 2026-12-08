@@ -101,6 +101,7 @@ def check_once(
     stamp = now_dt.strftime("%Y-%m-%d %H:%M:%S UTC")
     state_path = state_dir / "state.json"
     state = load_json_or_default(state_path, {
+        "seen_dep": "",
         "seen_sha": "",
         "seen_at": 0,
         "alerted_at": 0,
@@ -114,7 +115,9 @@ def check_once(
     main_err = None
     try:
         dep = read_deployed_sha(target_url=target_url, manifest_file=manifest_file)
-    except (OSError, ValueError, RuntimeError, urllib.error.URLError, http.client.HTTPException) as exc:
+    except (ValueError, RuntimeError) as exc:
+        dep_err = str(exc) or type(exc).__name__
+    except (OSError, urllib.error.URLError, http.client.HTTPException) as exc:
         dep_err = type(exc).__name__
 
     try:
@@ -166,15 +169,15 @@ def check_once(
                 env=env,
                 now_utc=now_dt,
             )
-        state.update({"seen_sha": "", "seen_at": 0, "alerted_at": 0})
+        state.update({"seen_dep": "", "seen_sha": "", "seen_at": 0, "alerted_at": 0})
         atomic_write_json(state_path, state)
         print(f"{stamp} OK deployed={dep[:9]}")
         return {"status": "OK", "deployed": dep, "main": main_sha}
 
-    if state.get("seen_sha") != main_sha:
-        state["seen_sha"] = main_sha
+    if not state.get("seen_at") or state.get("seen_dep") != dep:
         state["seen_at"] = now
-        state["alerted_at"] = 0
+    state["seen_dep"] = dep
+    state["seen_sha"] = main_sha
 
     age = max(0, now - int(state.get("seen_at", now)))
     alerted_at = int(state.get("alerted_at", 0))

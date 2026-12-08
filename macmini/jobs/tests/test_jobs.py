@@ -143,6 +143,7 @@ class DeployDriftAndCiTests(unittest.TestCase):
     def test_deploy_drift_state_machine_and_recovery(self):
         sha_a = "a" * 40
         sha_b = "b" * 40
+        sha_c = "c" * 40
         state_holder = {"dep": sha_a, "main": sha_a, "dep_status": 200}
 
         class Handler(BaseHTTPRequestHandler):
@@ -165,7 +166,7 @@ class DeployDriftAndCiTests(unittest.TestCase):
                     self.end_headers()
                     self.wfile.write(json.dumps({"sha": state_holder["main"]}).encode("utf-8"))
                     return
-                if self.path == f"/repos/qw2811569/portfolio-dashboard/compare/{sha_a}...{sha_b}":
+                if self.path.startswith(f"/repos/qw2811569/portfolio-dashboard/compare/{sha_a}..."):
                     self.send_response(200)
                     self.end_headers()
                     self.wfile.write(json.dumps({"ahead_by": 3}).encode("utf-8"))
@@ -195,14 +196,21 @@ class DeployDriftAndCiTests(unittest.TestCase):
             self.assertEqual(r2["status"], "BEHIND")
             self.assertFalse(r2["alerted"])
 
-            # 3. Behind past grace -> alert once
+            # 3. Main advances to sha_c while dep stays at sha_a -> seen_at stays 2000, alerts past grace
+            state_holder["main"] = sha_c
             r3 = deploy_drift.check_once(
                 repo="qw2811569/portfolio-dashboard", branch="main", target_url=target,
                 manifest_file="", state_dir=state_dir, client=client, grace_seconds=3600, repeat_seconds=21600, now_ts=6000, env=env,
             )
             self.assertTrue(r3["alerted"])
+            self.assertEqual(r3["waited_seconds"], 4000)
 
-            # 4. Caught up -> recovery alert
+            # 4. Main advances again while still behind -> alerted_at stays >0, recovery still fires when dep catches up
+            state_holder["main"] = sha_b
+            deploy_drift.check_once(
+                repo="qw2811569/portfolio-dashboard", branch="main", target_url=target,
+                manifest_file="", state_dir=state_dir, client=client, grace_seconds=3600, repeat_seconds=21600, now_ts=6500, env=env,
+            )
             state_holder["dep"] = sha_b
             r4 = deploy_drift.check_once(
                 repo="qw2811569/portfolio-dashboard", branch="main", target_url=target,
@@ -237,6 +245,7 @@ class DeployDriftAndCiTests(unittest.TestCase):
                 "持倉看板監看恢復",
             ])
             self.assertIn("落後 3 個 commit", events[0]["body"])
+            self.assertIn("HTTP_502", events[2]["body"])
 
     def test_main_ci_red_alerts_dedupes_and_recovers(self):
         sha_red = "1" * 40
@@ -295,9 +304,10 @@ class DeployDriftAndCiTests(unittest.TestCase):
         state_base = self.root / "ops-state"
         manifest = self.root / "manifest.json"
         manifest.write_text(json.dumps({"targetSha": "a" * 40}), encoding="utf-8")
+        marker = self.root / "gh-invoked"
         bin_dir = self.root / "bin"
         bin_dir.mkdir()
-        (bin_dir / "gh").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        (bin_dir / "gh").write_text(f"#!/bin/sh\necho called >> '{marker}'\nexit 1\n", encoding="utf-8")
         os.chmod(bin_dir / "gh", 0o755)
         for tool in ("python3", "bash", "mkdir", "dirname", "cat"):
             found = shutil.which(tool)
@@ -320,6 +330,7 @@ class DeployDriftAndCiTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(proc.returncode, 1)
+        self.assertTrue(marker.is_file(), "mock bin_dir/gh was not invoked; PATH was overwritten")
         self.assertTrue((state_base / "main-ci-red" / "state.json").is_file())
         self.assertTrue((state_base / "deploy-drift" / "state.json").is_file())
 
@@ -701,6 +712,100 @@ Path(sys.argv[2]).write_text(json.dumps({
                 drive_api_base=srv.base_url, now_utc=thu_utc, allow_loopback_http=True, skip_opencc=True, env=env,
             )
             self.assertEqual(res2["status"], "UP_TO_DATE")
+
+    def test_convert_s2twp_trailing_empty_lines_and_cr(self):
+        stub = self.root / "opencc"
+        stub.write_text("#!/bin/sh\ncat\n", encoding="utf-8")
+        os.chmod(stub, 0o755)
+        result = auto_transcript.convert_s2twp(["第一行\r\n換行", "第二行", ""], str(stub))
+        self.assertEqual(result, ["第一行 換行", "第二行", ""])
+
+    def test_partial_episode_state_refuses_orphan_transcript_md_and_throttles_alert(self):
+        state_dir = self.root / "state"
+        out_dir = state_dir / "out"
+        audio_dir = state_dir / "published-audio"
+        podcast_dir = self.root / "podcast"
+        ep_dir = podcast_dir / "ep80"
+        ep_dir.mkdir(parents=True)
+        (ep_dir / "ep80-逐字稿.md").write_text("keep-me\n", encoding="utf-8")
+        state_dir.mkdir(parents=True)
+        (state_dir / "state-last-ep").write_text("79\n", encoding="utf-8")
+
+        mp3_bytes = b"ID3-ep80"
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                host = self.headers["Host"]
+                if self.path == "/rss.xml":
+                    xml_body = f"""<?xml version="1.0" encoding="UTF-8"?>
+<rss xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd" version="2.0"><channel><item>
+<title>EP.80｜部分狀態測試</title><itunes:episode>80</itunes:episode>
+<enclosure url="http://{host}/ep80.mp3" length="{len(mp3_bytes)}" type="audio/mpeg"/>
+</item></channel></rss>"""
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(xml_body.encode("utf-8"))
+                    return
+                if self.path == "/ep80.mp3":
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(mp3_bytes)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        fake_asr = self.root / "fake_asr.py"
+        fake_asr.write_text("""import json, sys
+from pathlib import Path
+Path(sys.argv[2]).write_text(json.dumps({"segments": [{"start": 0.0, "end": 1.0, "text": "測試"}]}), encoding="utf-8")
+""", encoding="utf-8")
+        env = {"JCV_OPS_DISABLE_TELEGRAM": "1", "JCV_OPS_ALERT_ENV": str(self.root / "none.env")}
+        with _LoopbackServer(Handler) as srv:
+            for offset in (0, 600):
+                with self.assertRaises(RuntimeError) as ctx:
+                    auto_transcript.run_once(
+                        feed_url=f"{srv.base_url}/rss.xml",
+                        podcast_dir=podcast_dir, state_dir=state_dir, out_dir=out_dir, audio_dir=audio_dir,
+                        drive_folder_id="1yA7vujHM3gEFxxR0d3P0OROc8j9doVuJ", whisper_python="",
+                        node_bin=shutil.which("node") or "", opencc_bin=None,
+                        asr_command=[sys.executable, str(fake_asr)], credentials_path=str(self.root / "oauth.json"),
+                        drive_api_base=srv.base_url,
+                        now_utc=datetime(2026, 12, 10, 6, offset // 60, 0, tzinfo=timezone.utc),
+                        allow_loopback_http=True, skip_opencc=True, env=env,
+                    )
+                self.assertIn("PARTIAL_EPISODE_STATE:ep80", str(ctx.exception))
+        self.assertEqual((ep_dir / "ep80-逐字稿.md").read_text(encoding="utf-8"), "keep-me\n")
+        alerts = [json.loads(l) for l in (state_dir / "alerts.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(alerts), 1)
+
+    def test_drive_client_get_fails_fast_on_token_rejection(self):
+        calls = {"token": 0}
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                calls["token"] += 1
+                self.send_response(400)
+                self.end_headers()
+                self.wfile.write(b'{"error":"invalid_grant"}')
+
+        with _LoopbackServer(Handler) as srv:
+            creds = self.root / "cfg" / "oauth.json"
+            _write_fake_oauth(creds, f"{srv.base_url}/token")
+            with self.assertRaises(drive_upload.DriveStop) as ctx:
+                drive_upload.upload_files_ignore_existing(
+                    "1yA7vujHM3gEFxxR0d3P0OROc8j9doVuJ",
+                    [],
+                    credentials_path=creds,
+                    api_base=srv.base_url,
+                )
+            self.assertEqual(ctx.exception.code, "TOKEN_REFRESH_REJECTED")
+            self.assertEqual(calls["token"], 1)
 
 
 class TemplatesAndHygieneTests(unittest.TestCase):

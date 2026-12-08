@@ -3,7 +3,7 @@
 # Runs both checks independently so one failure never skips the other.
 set -uo pipefail
 
-export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+export PATH="${PATH:+${PATH}:}/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 JOBS_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 PY="${JCV_PYTHON:-$(command -v python3)}"
@@ -14,7 +14,13 @@ LOCK_FILE="$STATE_BASE/ops-monitor.lock"
 if [[ -z "${_JCV_OPS_MONITOR_LOCKED:-}" ]]; then
   export _JCV_OPS_MONITOR_LOCKED=1
   if [[ -x /usr/bin/lockf ]]; then
-    exec /usr/bin/lockf -s -t 0 "$LOCK_FILE" "$0" "$@"
+    /usr/bin/lockf -k -s -t 0 "$LOCK_FILE" /bin/bash "$0" "$@"
+    lock_rc=$?
+    if [[ "$lock_rc" -eq 75 ]]; then
+      echo "ops-monitor already running, skip"
+      exit 0
+    fi
+    exit "$lock_rc"
   elif command -v flock >/dev/null 2>&1; then
     exec 9>"$LOCK_FILE"
     flock -n 9 || { echo "ops-monitor already running, skip"; exit 0; }

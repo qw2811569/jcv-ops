@@ -96,6 +96,8 @@ class _Http:
                 data = exc.read()
             except (OSError, http.client.HTTPException):
                 data = b""
+            finally:
+                exc.close()
             return exc.code, dict(exc.headers or {}), data
         except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as exc:
             raise DriveStop("TRANSPORT_ERROR", type(exc).__name__) from None
@@ -221,6 +223,8 @@ class DriveClient:
             try:
                 status, _, raw = self.http.request("GET", url, self.auth.auth_headers())
             except DriveStop as exc:
+                if exc.code != "TRANSPORT_ERROR":
+                    raise
                 last = exc.detail or exc.code
                 continue
             if status == 200:
