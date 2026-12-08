@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 """OPS-51：IMAP 每日備份的 macOS 版（mac-mini）。Linux 現役版 imap-backup.py 不改、不經過本檔。
 
-由一般帳號 chenkuichen 的 LaunchAgent 執行，不用 root、不用系統帳號。一場 = run → collect → push，
-同一把鎖從頭鎖到尾；三段都是同一個 UID。
-- run：拒絕 root；核程式與設定只有本人可寫、時區、取鎖、核掛載卷 UUID、發本輪 ID，再依序啟動兩段。
+由一般帳號 chenkuichen 的 LaunchAgent 執行，不用 root、不用系統帳號；支援從
+/Volumes/JCV-Projects/runtime/imap-backup/ 執行、讀取預設設定、雙卷 VolumeUUID 檢查與
+check-config 唯讀預檢。一場 = run → collect → push，同一把鎖從頭鎖到尾；三段都是同一個 UID。
+- run：拒絕 root；核程式與設定只有本人可寫、時區、持鎖前先核鎖所在掛載卷、取鎖、核所有掛載卷
+  VolumeUUID、發本輪 ID，再依序啟動兩段。
 - collect：sandbox-exec 禁網、只能寫 spool；全部驗過才把 .partial-<ID> 原子 no-clobber 封成 run-<ID>。
   任何一批失敗＝本輪收集失敗，不封、不推（跟 Linux「部分成功也推」不同）。
-- push：原子領取本輪 ID 一次，只讀本輪封存包並重驗，只推固定的 data/imap-daily（不 force），
-  最後用遠端讀回的 commit 與每檔 blob 雜湊驗收，無變更也驗。
+- push：原子領取本輪 ID 一次，只讀本輪封存包並重驗，核對 deploy_key 權限 0600 與 known_hosts 完整性，
+  只推固定的 data/imap-daily（不 force），最後用遠端讀回的 commit 與每檔 blob 雜湊驗收，無變更也驗。
 - audit：唯讀，核帳本 hash、既有匯出 manifest／receipt 與已匯出集合；不寫游標、不匯出。
+- check-config：唯讀預檢，檢查程式／設定權限、時區、雙卷 VolumeUUID、spool／state、deploy_key 0600
+  與 known_hosts 完整性，不寫鎖也不觸發備份。
 
 審查修正（OPS-51 R1 五項 major）：只推固定網址的唯一分支、不推 tag；每次推前核候選 commit 的 blob；
 任何改寫前先保全未推提交與未提交內容（不行就停）；collect／push 只准由持鎖的當輪 run 觸發；
@@ -61,8 +65,11 @@ SCHEMA, COLLECT_SCHEMA, RECEIPT_SCHEMA = ('jcv.imap-backup-macos/v1', 'jcv.imap-
 CONFIG_KEYS = {'schema', 'exports', 'data', 'ledger', 'mounts', 'spool', 'state', 'lock', 'key', 'knownHosts',
                'remote', 'dailyGate'}
 TIMEOUT = {'collect': 20 * 60, 'push': 20 * 60}
-# 測試注入點；正式一律 True。
+# 測試注入點；正式一律 True / 指向正式 runtime 目錄。
 REQUIRE_DARWIN = True
+DEFAULT_RUNTIME_DIR = Path('/Volumes/JCV-Projects/runtime/imap-backup')
+DEFAULT_CONFIG = DEFAULT_RUNTIME_DIR / 'config.json'
+VOLUMES_ROOT = Path('/Volumes')
 
 
 def require(value, code):
@@ -211,10 +218,16 @@ def load_config(path):
                 and re.fullmatch(r'[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}', str(mount['volumeUUID'])),
                 'config_mounts')
         mount['path'] = canonical(mount['path'], 'config_path_mount')
+    mount_paths = [m['path'] for m in config['mounts']]
+    require(len(set(mount_paths)) == len(mount_paths), 'config_mounts')
     data, spool, state = config['data'], config['spool'], config['state']
     require(inside(config['exports'], data) and inside(config['ledger'], data), 'config_sources_outside_data')
-    for one, other in [(spool, data), (state, data), (spool, state), (config['key'], data), (config['key'], spool),
-                       (config['lock'], data), (config['lock'], spool), (config['lock'], state)]:
+    for one, other in [(spool, data), (state, data), (spool, state),
+                       (config['key'], data), (config['key'], spool), (config['key'], state),
+                       (config['knownHosts'], data), (config['knownHosts'], spool), (config['knownHosts'], state),
+                       (config['key'], config['knownHosts']),
+                       (config['lock'], data), (config['lock'], spool), (config['lock'], state),
+                       (config['lock'], config['key']), (config['lock'], config['knownHosts'])]:
         require(not inside(one, other) and not inside(other, one), 'config_paths_overlap')
     return config
 
@@ -324,15 +337,29 @@ def is_mount(path):
     return os.path.ismount(str(path))
 
 
-def check_mounts(config):
+def check_mount(mount):
+    path = mount['path']
+    require(path.is_dir() and not path.is_symlink() and is_mount(path), 'mount_missing')
+    info = volume_info(path)
+    require(info.get('MountPoint') == str(path), 'mount_missing')
+    require(info.get('VolumeUUID') == mount['volumeUUID'], 'mount_identity_mismatch')
+
+
+def matching_mount(path, mounts):
+    candidates = mounts
+    if path.is_relative_to(VOLUMES_ROOT):
+        candidates = [m for m in mounts if m['path'] != VOLUMES_ROOT and m['path'].is_relative_to(VOLUMES_ROOT)]
+    matches = [m for m in candidates if inside(path, m['path'])]
+    return max(matches, key=lambda m: len(m['path'].parts)) if matches else None
+
+
+def check_mounts(config, extra_paths=()):
     for mount in config['mounts']:
-        path = mount['path']
-        require(path.is_dir() and not path.is_symlink() and is_mount(path), 'mount_missing')
-        info = volume_info(path)
-        require(info.get('MountPoint') == str(path), 'mount_missing')
-        require(info.get('VolumeUUID') == mount['volumeUUID'], 'mount_identity_mismatch')
-    for key in ['exports', 'state', 'spool']:
-        require(any(inside(config[key], m['path']) for m in config['mounts']) or not config[key].is_relative_to('/Volumes'),
+        check_mount(mount)
+    paths = [config[key] for key in ('exports', 'data', 'ledger', 'spool', 'state', 'lock', 'key', 'knownHosts')]
+    paths.extend(extra_paths)
+    for path in paths:
+        require(not path.is_relative_to(VOLUMES_ROOT) or matching_mount(path, config['mounts']) is not None,
                 'path_not_on_checked_mount')
 
 
@@ -344,6 +371,34 @@ def trusted(path):
     info = os.lstat(path)
     require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and not info.st_mode & 0o022,
             'program_or_config_not_private')
+
+
+def check_deploy_key(path):
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        raise RuntimeError('deploy_key_mode')
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o600,
+            'deploy_key_mode')
+
+
+def check_known_hosts(path):
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        raise RuntimeError('known_hosts_invalid')
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and not info.st_mode & 0o022,
+            'known_hosts_invalid')
+    try:
+        text = read_small(path, 64 * 1024).decode('utf-8')
+    except PermissionError:
+        raise
+    except (OSError, UnicodeDecodeError, RuntimeError):
+        raise RuntimeError('known_hosts_invalid')
+    entries = [line.strip() for line in text.splitlines()
+               if line.strip() and not line.lstrip().startswith('#')]
+    require(len(entries) >= 1 and all(len(entry.split()) >= 3 for entry in entries), 'known_hosts_invalid')
+    return len(entries)
 
 
 def quoted(path):
@@ -556,10 +611,15 @@ def check_previous(config):
 def run(config_path):
     require(darwin() or not REQUIRE_DARWIN, 'macos_required')
     require(os.geteuid() != 0, 'root_refused')
-    trusted(Path(__file__).resolve())
+    program = Path(__file__).resolve()
+    trusted(program)
     trusted(config_path)
     config = load_config(config_path)
     require(taipei(), 'timezone_not_taipei')
+    if config['lock'].is_relative_to(VOLUMES_ROOT):
+        lock_mount = matching_mount(config['lock'], config['mounts'])
+        require(lock_mount is not None, 'path_not_on_checked_mount')
+        check_mount(lock_mount)
     config['lock'].parent.mkdir(mode=0o700, exist_ok=True)
     fd = os.open(str(config['lock']), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
@@ -569,7 +629,7 @@ def run(config_path):
             raise RuntimeError('overlap_refused')
         check_previous(config)
         gate_path(config).unlink(missing_ok=True)
-        check_mounts(config)
+        check_mounts(config, extra_paths=(config_path, program))
         for key in ['spool', 'state']:
             info = os.lstat(config[key])
             require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid()
@@ -941,9 +1001,8 @@ def push(config, run_id):
         write_new(claims / run_id, b'')          # 原子領取：同一輪只推一次，重放即拒。
     except FileExistsError:
         raise RuntimeError('replay_refused')
-    key = os.lstat(config['key'])
-    require(stat.S_ISREG(key.st_mode) and key.st_uid == os.geteuid() and stat.S_IMODE(key.st_mode) == 0o600,
-            'deploy_key_mode')
+    check_deploy_key(config['key'])
+    check_known_hosts(config['knownHosts'])
     package, summary = load_package(config, run_id)
     pusher = Pusher(config, run_id)
     repo = pusher.repository()
@@ -1102,14 +1161,52 @@ def audit(config):
     return 0 if not problems else 1
 
 
+def check_config(config_path):
+    require(darwin() or not REQUIRE_DARWIN, 'macos_required')
+    require(os.geteuid() != 0, 'root_refused')
+    program = Path(__file__).resolve()
+    trusted(program)
+    trusted(config_path)
+    config = load_config(config_path)
+    require(taipei(), 'timezone_not_taipei')
+    check_mounts(config, extra_paths=(config_path, program))
+    for key in ('spool', 'state'):
+        info = os.lstat(config[key])
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid()
+                and stat.S_IMODE(info.st_mode) == 0o700, key + '_owner_or_mode')
+    check_deploy_key(config['key'])
+    known_entries = check_known_hosts(config['knownHosts'])
+    emit({
+        'status': 'CONFIG_OK',
+        'program': str(program),
+        'config': str(config_path),
+        'mounts': [str(m['path']) for m in config['mounts']],
+        'keyMode': '0600',
+        'knownHostsEntries': known_entries,
+        'remote': config['remote'],
+        'dailyGate': config['dailyGate'],
+    })
+    return 0
+
+
 def main(argv):
     os.umask(0o077)
-    require(len(argv) in (3, 5, 6) and argv[1] == '--config' and argv[0] in ('run', 'collect', 'push', 'audit'), 'usage')
+    require(len(argv) >= 1 and argv[0] in ('run', 'collect', 'push', 'audit', 'check-config'), 'usage')
+    if argv[0] in ('run', 'audit', 'check-config'):
+        if len(argv) == 1:
+            raw_config = str(DEFAULT_CONFIG)
+        else:
+            require(len(argv) == 3 and argv[1] == '--config', 'usage')
+            raw_config = argv[2]
+        config_path = canonical(raw_config, 'config_path')
+        if argv[0] == 'run':
+            return run(config_path)
+        if argv[0] == 'audit':
+            return audit(load_config(config_path))
+        return check_config(config_path)
+    require(len(argv) in (5, 6) and argv[1] == '--config' and argv[3] == '--run'
+            and argv[5:] in ([], ['--await-go']), 'usage')
     config_path = canonical(argv[2], 'config_path')
-    if argv[0] in ('run', 'audit'):
-        require(len(argv) == 3, 'usage')
-        return run(config_path) if argv[0] == 'run' else audit(load_config(config_path))
-    require(len(argv) in (5, 6) and argv[3] == '--run' and argv[6:] == [] and argv[5:] in ([], ['--await-go']), 'usage')
     config = load_config(config_path)
     if argv[5:] == ['--await-go']:
         # run 先記下這組的 pgid 才送 go；沒收到就什麼都不做。
