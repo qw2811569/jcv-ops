@@ -8,10 +8,10 @@
 	<array>
 		<string>/usr/bin/python3</string>
 		<string>-IB</string>
-		<string>/Users/chenkuichen/Library/Application Support/jcv-imap-backup/macos-backup.py</string>
+		<string>/Volumes/JCV-Projects/runtime/imap-backup/macos-backup.py</string>
 		<string>run</string>
 		<string>--config</string>
-		<string>/Users/chenkuichen/Library/Application Support/jcv-imap-backup/config.json</string>
+		<string>/Volumes/JCV-Projects/runtime/imap-backup/config.json</string>
 	</array>
 	<key>Umask</key>
 	<integer>63</integer>
