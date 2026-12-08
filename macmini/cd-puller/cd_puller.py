@@ -1,0 +1,2218 @@
+#!/usr/bin/env python3
+"""Generic pull-based CD deployer for mac-mini (CD-0).
+
+Runs safely under `/usr/bin/python3 -I` (Python 3.9+ standard library only).
+Never installs third-party packages, never prints or hashes secrets, and never
+executes shell strings (`sh -c`).
+"""
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timedelta, timezone
+import fcntl
+import hashlib
+import http.client
+import io
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import tarfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+import validate_contract as vc  # noqa: E402
+
+GIB = 1024 ** 3
+TAIPEI_TZ = timezone(timedelta(hours=8))
+SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+ENV_LINE_RE = re.compile(r"^\s*(?:export\s+)?([A-Z0-9_]+)\s*=\s*(.*?)\s*$")
+TELEGRAM_KEYS = ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "TELEGRAM_ALERT_ENABLED")
+TRUTHY_VALUES = frozenset({"1", "true", "yes", "on"})
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost"})
+
+GITHUB_API_DEFAULT = "https://api.github.com"
+TELEGRAM_API_DEFAULT = "https://api.telegram.org"
+MAX_TELEGRAM_TEXT = 3900
+MAX_TELEGRAM_RESPONSE = 64 * 1024
+MAX_API_RESPONSE = 2 * 1024 * 1024
+CONTRACT_REL_PATH = "deploy/cd.json"
+
+BUILTIN_MANUAL_GATE_PATHS = (
+    "deploy/cd.json",
+    "macmini/cd-puller/**",
+)
+
+DEFAULT_GLOBAL_BLACKOUT_WINDOWS = (
+    {
+        "kind": "weekly",
+        "weekdays": ["mon", "tue", "wed", "thu", "fri"],
+        "start": "15:00",
+        "end": "23:00",
+        "reason": "平日 15:00–23:00 防護窗",
+    },
+    {
+        "kind": "weekly",
+        "weekdays": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"],
+        "start": "00:00",
+        "end": "00:15",
+        "reason": "每日 00:00–00:15 跨日結算窗",
+    },
+    {
+        "kind": "hourly",
+        "start_minute": 2,
+        "end_minute": 8,
+        "reason": "每小時 :02–:08 整點排程防護窗",
+    },
+    {
+        "kind": "hourly",
+        "start_minute": 32,
+        "end_minute": 38,
+        "reason": "每小時 :32–:38 半點排程防護窗",
+    },
+    {
+        "kind": "weekly",
+        "weekdays": ["wed", "fri"],
+        "start": "13:00",
+        "end": "22:00",
+        "reason": "週三／週五 Podcast 放料防護窗",
+    },
+)
+
+
+class CdError(RuntimeError):
+    """Base error with machine-readable code."""
+
+    def __init__(self, code: str, detail: str = "") -> None:
+        super().__init__(detail or code)
+        self.code = code
+        self.detail = detail or code
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def format_iso_utc(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).isoformat(timespec="seconds")
+
+
+def parse_iso_dt(raw: str) -> datetime:
+    text = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+    dt = datetime.fromisoformat(text)
+    if dt.tzinfo is None:
+        raise ValueError(f"timestamp missing timezone: {raw!r}")
+    return dt
+
+
+def expand_path(raw: str | Path) -> Path:
+    return Path(os.path.expanduser(str(raw)))
+
+
+def redact_secrets(text: str, secrets_list: list[str] | tuple[str, ...]) -> str:
+    out = str(text or "")
+    for item in secrets_list:
+        if item:
+            out = out.replace(item, "[REDACTED]")
+    return out
+
+
+def allowed_endpoint(url: str, default: str) -> str:
+    normalized = str(url or "").strip().rstrip("/")
+    default_norm = default.strip().rstrip("/")
+    if not normalized:
+        return default_norm
+    if normalized == default_norm:
+        return normalized
+    parsed = urllib.parse.urlsplit(normalized)
+    if (
+        parsed.scheme == "http"
+        and parsed.hostname in LOOPBACK_HOSTS
+        and not parsed.username
+        and not parsed.password
+    ):
+        return normalized
+    raise CdError("UNSAFE_ENDPOINT", f"endpoint not allowed: {normalized}")
+
+
+def atomic_write_json(path: Path, data: object, mode: int = 0o600) -> None:
+    if path.is_symlink():
+        raise CdError("UNSAFE_SYMLINK", f"refusing to write symlink: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), mode)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(str(tmp), mode)
+        os.replace(str(tmp), str(path))
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+    dir_fd = os.open(str(path.parent), os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def atomic_symlink(target_dir: Path, link_path: Path) -> None:
+    """Atomically point `link_path` symlink at `target_dir` via sibling temp + os.replace."""
+    link_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = link_path.with_name(f".{link_path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    if tmp.exists() or tmp.is_symlink():
+        tmp.unlink()
+    os.symlink(str(target_dir), str(tmp))
+    try:
+        os.replace(str(tmp), str(link_path))
+    except BaseException:
+        if tmp.is_symlink() or tmp.exists():
+            tmp.unlink()
+        raise
+
+
+def load_json_object(path: Path, default: dict | None = None) -> dict:
+    if path.is_symlink():
+        raise CdError("UNSAFE_SYMLINK", f"refusing to read symlink: {path}")
+    if not path.exists():
+        if default is not None:
+            return default
+        raise CdError("MISSING_FILE", f"missing file: {path}")
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise CdError("INVALID_JSON_ROOT", f"expected JSON object in {path}")
+    return raw
+
+
+def default_state() -> dict:
+    return {
+        "schema": "jcv.cd-state/v1",
+        "updated_at_utc": None,
+        "repos": {},
+        "components": {},
+    }
+
+
+def load_state(state_path: Path) -> dict:
+    st = load_json_object(state_path, default=default_state())
+    if st.get("schema") != "jcv.cd-state/v1":
+        raise CdError("INVALID_STATE_SCHEMA", f"unexpected state schema: {st.get('schema')!r}")
+    st.setdefault("repos", {})
+    st.setdefault("components", {})
+    return st
+
+
+# ---------------------------------------------------------------------------
+# Telegram env & sender (matches prod_watch.py security rules)
+# ---------------------------------------------------------------------------
+
+def _parse_env_value(raw_val: str) -> str:
+    val = raw_val.strip()
+    if len(val) >= 2 and val[0] in ("'", '"'):
+        quote = val[0]
+        end = val.find(quote, 1)
+        if end != -1:
+            trailing = val[end + 1 :].strip()
+            if not trailing or trailing.startswith("#"):
+                return val[1:end]
+    return val.split("#", 1)[0].strip()
+
+
+def read_telegram_env(env_file: str | Path) -> dict:
+    """Read ONLY TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, TELEGRAM_ALERT_ENABLED without printing."""
+    path = expand_path(env_file)
+    found = {key: "" for key in TELEGRAM_KEYS}
+    try:
+        st = os.lstat(str(path))
+    except FileNotFoundError:
+        return {"status": "missing", "enabled": False, "token": "", "chat_id": "", "missing_keys": list(TELEGRAM_KEYS)}
+    except OSError:
+        return {"status": "unreadable", "enabled": False, "token": "", "chat_id": "", "missing_keys": list(TELEGRAM_KEYS)}
+
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return {"status": "unsafe_file", "enabled": False, "token": "", "chat_id": "", "missing_keys": list(TELEGRAM_KEYS)}
+
+    try:
+        fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "r", encoding="utf-8") as stream:
+            lines = stream.read(65536).splitlines()
+    except (OSError, UnicodeDecodeError):
+        return {"status": "unreadable", "enabled": False, "token": "", "chat_id": "", "missing_keys": list(TELEGRAM_KEYS)}
+
+    for raw_line in lines:
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        match = ENV_LINE_RE.match(raw_line)
+        if not match:
+            continue
+        key, raw_val = match.group(1), match.group(2)
+        if key in found:
+            found[key] = _parse_env_value(raw_val)
+
+    enabled = found["TELEGRAM_ALERT_ENABLED"].strip().lower() in TRUTHY_VALUES
+    missing = [k for k in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID") if not found[k]]
+    return {
+        "status": "ok",
+        "enabled": enabled,
+        "token": found["TELEGRAM_BOT_TOKEN"],
+        "chat_id": found["TELEGRAM_CHAT_ID"],
+        "missing_keys": missing,
+    }
+
+
+def send_telegram(api_base: str, token: str, chat_id: str, text: str, timeout: float = 10.0) -> dict:
+    if not token or not chat_id:
+        return {"ok": False, "error": "MISSING_CREDENTIALS"}
+    try:
+        base = allowed_endpoint(api_base, TELEGRAM_API_DEFAULT)
+    except CdError as exc:
+        return {"ok": False, "error": exc.code}
+    parsed = urllib.parse.urlsplit(base)
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+    base_path = parsed.path.rstrip("/")
+    req_path = f"{base_path}/bot{token}/sendMessage"
+    payload = json.dumps(
+        {
+            "chat_id": chat_id,
+            "text": text[:MAX_TELEGRAM_TEXT],
+            "disable_web_page_preview": True,
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+
+    conn = None
+    try:
+        conn = conn_cls(parsed.hostname, port, timeout=float(timeout))
+        conn.request(
+            "POST",
+            req_path,
+            body=payload,
+            headers={"Content-Type": "application/json; charset=utf-8", "Connection": "close"},
+        )
+        resp = conn.getresponse()
+        raw = resp.read(MAX_TELEGRAM_RESPONSE + 1)
+        if len(raw) > MAX_TELEGRAM_RESPONSE:
+            return {"ok": False, "error": "RESPONSE_TOO_LARGE"}
+        try:
+            body = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return {"ok": False, "error": f"HTTP_{resp.status}_INVALID_JSON"}
+        if resp.status == 200 and isinstance(body, dict) and body.get("ok") is True:
+            return {"ok": True, "status": 200}
+        return {"ok": False, "error": f"HTTP_{resp.status}_API_NOT_OK"}
+    except (TimeoutError, socket.timeout):
+        return {"ok": False, "error": "TIMEOUT"}
+    except (OSError, http.client.HTTPException) as exc:
+        return {"ok": False, "error": redact_secrets(type(exc).__name__, [token, chat_id])}
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+
+def dispatch_telegram(tg_cfg: dict, text: str) -> tuple[bool, str]:
+    env_file = tg_cfg.get("env_file", "~/.config/jcv/portfolio-dashboard/portfolio-runtime.env")
+    tg_env = read_telegram_env(env_file)
+    if tg_env["status"] != "ok":
+        return False, f"env_{tg_env['status']}"
+    if not tg_env["enabled"]:
+        return True, "disabled"
+    if tg_env["missing_keys"]:
+        return False, "missing_credentials"
+    res = send_telegram(
+        tg_cfg.get("api_base", TELEGRAM_API_DEFAULT),
+        tg_env["token"],
+        tg_env["chat_id"],
+        text,
+        timeout=float(tg_cfg.get("timeout_seconds", 10)),
+    )
+    ok = bool(res.get("ok"))
+    return ok, ("sent" if ok else res.get("error", "FAILED"))
+
+
+# ---------------------------------------------------------------------------
+# Glob matching & Blackout windows (Taipei UTC+8)
+# ---------------------------------------------------------------------------
+
+def _glob_to_regex(pattern: str) -> re.Pattern:
+    pat = pattern.lstrip("./")
+    if pat.endswith("/"):
+        return re.compile("^" + re.escape(pat.rstrip("/")) + "(?:/.*)?$")
+    parts: list[str] = ["^"]
+    i = 0
+    n = len(pat)
+    while i < n:
+        if pat.startswith("**/", i):
+            parts.append("(?:.*/)?")
+            i += 3
+        elif pat.startswith("**", i):
+            parts.append(".*")
+            i += 2
+        elif pat[i] == "*":
+            parts.append("[^/]*")
+            i += 1
+        elif pat[i] == "?":
+            parts.append("[^/]")
+            i += 1
+        else:
+            parts.append(re.escape(pat[i]))
+            i += 1
+    parts.append("$")
+    return re.compile("".join(parts))
+
+
+def match_path_pattern(rel_path: str, pattern: str) -> bool:
+    clean = rel_path.lstrip("./")
+    return _glob_to_regex(pattern).fullmatch(clean) is not None
+
+
+def _normalize_weekdays(raw_weekdays: list | None) -> set[int]:
+    if not raw_weekdays:
+        return {0, 1, 2, 3, 4, 5, 6}
+    result: set[int] = set()
+    for item in raw_weekdays:
+        if isinstance(item, str):
+            result.add(vc.WEEKDAY_NAMES[item.lower()])
+        else:
+            result.add(int(item))
+    return result
+
+
+def evaluate_blackout(now_utc: datetime, windows: list[dict], budget_sec: int) -> dict:
+    """Check whether `now_utc` falls inside any window or within `budget_sec` before one."""
+    now_utc = now_utc.astimezone(timezone.utc)
+    now_tpe = now_utc.astimezone(TAIPEI_TZ)
+    in_blackout = False
+    active_reason: str | None = None
+    min_until: float | None = None
+    upcoming_reason: str | None = None
+
+    for win in windows:
+        kind = win["kind"]
+        reason = win.get("reason") or f"{kind}_window"
+        if kind == "weekly":
+            weekdays = _normalize_weekdays(win.get("weekdays"))
+            sh, sm = (int(x) for x in win["start"].split(":"))
+            eh, em = (int(x) for x in win["end"].split(":"))
+            base_date = now_tpe.date()
+            for day_offset in (-1, 0, 1, 2):
+                day = base_date + timedelta(days=day_offset)
+                if day.weekday() not in weekdays:
+                    continue
+                start_dt = datetime(day.year, day.month, day.day, sh, sm, tzinfo=TAIPEI_TZ)
+                end_dt = datetime(day.year, day.month, day.day, eh, em, tzinfo=TAIPEI_TZ)
+                if end_dt <= start_dt:
+                    end_dt += timedelta(days=1)
+                if start_dt <= now_tpe < end_dt:
+                    in_blackout = True
+                    active_reason = reason
+                    break
+                if start_dt > now_tpe:
+                    delta = (start_dt - now_tpe).total_seconds()
+                    if min_until is None or delta < min_until:
+                        min_until = delta
+                        upcoming_reason = reason
+        elif kind == "hourly":
+            s_min = int(win["start_minute"])
+            e_min = int(win["end_minute"])
+            hour_base = now_tpe.replace(minute=0, second=0, microsecond=0)
+            for hour_offset in (0, 1):
+                base_hr = hour_base + timedelta(hours=hour_offset)
+                start_dt = base_hr + timedelta(minutes=s_min)
+                end_dt = base_hr + timedelta(minutes=e_min)
+                if start_dt <= now_tpe < end_dt:
+                    in_blackout = True
+                    active_reason = reason
+                    break
+                if start_dt > now_tpe:
+                    delta = (start_dt - now_tpe).total_seconds()
+                    if min_until is None or delta < min_until:
+                        min_until = delta
+                        upcoming_reason = reason
+        elif kind == "once":
+            start_dt = parse_iso_dt(win["start_iso"]).astimezone(timezone.utc)
+            end_dt = parse_iso_dt(win["end_iso"]).astimezone(timezone.utc)
+            if start_dt <= now_utc < end_dt:
+                in_blackout = True
+                active_reason = reason
+            elif start_dt > now_utc:
+                delta = (start_dt - now_utc).total_seconds()
+                if min_until is None or delta < min_until:
+                    min_until = delta
+                    upcoming_reason = reason
+
+        if in_blackout:
+            break
+
+    if in_blackout:
+        return {
+            "allowed": False,
+            "in_blackout": True,
+            "seconds_until_blackout": 0,
+            "window_reason": active_reason,
+        }
+    if min_until is not None and min_until <= float(budget_sec):
+        return {
+            "allowed": False,
+            "in_blackout": False,
+            "seconds_until_blackout": int(min_until),
+            "window_reason": f"即將進入禁止窗（{upcoming_reason}，剩餘 {int(min_until)}s <= budget {budget_sec}s）",
+        }
+    return {
+        "allowed": True,
+        "in_blackout": False,
+        "seconds_until_blackout": int(min_until) if min_until is not None else None,
+        "window_reason": None,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Locks & SSD Preflight
+# ---------------------------------------------------------------------------
+
+class GlobalCdLock:
+    """Non-blocking exclusive flock on `<cd_root>/cd.lock`."""
+
+    def __init__(self, lock_path: Path) -> None:
+        self.lock_path = lock_path
+        self._fd: int | None = None
+
+    def acquire(self) -> bool:
+        if self.lock_path.is_symlink():
+            raise CdError("UNSAFE_SYMLINK", f"lock path is a symlink: {self.lock_path}")
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd = os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            return False
+        self._fd = fd
+        return True
+
+    def release(self) -> None:
+        if self._fd is not None:
+            try:
+                fcntl.flock(self._fd, fcntl.LOCK_UN)
+            finally:
+                os.close(self._fd)
+                self._fd = None
+
+
+def is_external_lock_busy(lock_path_str: str) -> bool:
+    """Probe an external flock file without deleting or truncating it."""
+    path = expand_path(lock_path_str)
+    if path.is_symlink():
+        return True
+    if not path.exists():
+        return False
+    fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
+def check_ssd_and_space(
+    registry: dict,
+    *,
+    ismount_fn=os.path.ismount,
+    exists_fn=os.path.exists,
+    statvfs_fn=os.statvfs,
+) -> tuple[bool, str | None, float | None]:
+    ssd_path = str(registry.get("ssd_mount_path", "/Volumes/JCV-Projects"))
+    require_mounted = bool(registry.get("require_ssd_mounted", True))
+    min_free_gib = float(registry.get("min_free_gib", 10.0))
+
+    if require_mounted and (not exists_fn(ssd_path) or not ismount_fn(ssd_path)):
+        return False, f"SSD 未掛載：{ssd_path}", None
+    if not exists_fn(ssd_path):
+        return False, f"路徑不存在：{ssd_path}", None
+    try:
+        st = statvfs_fn(ssd_path)
+    except OSError as exc:
+        return False, f"無法讀取磁碟空間 ({type(exc).__name__}): {ssd_path}", None
+    frsize = st.f_frsize or st.f_bsize
+    free_gib = round((st.f_bavail * frsize) / GIB, 2)
+    if free_gib < min_free_gib:
+        return False, f"可用空間不足：{free_gib:.2f} GiB < {min_free_gib:.2f} GiB ({ssd_path})", free_gib
+    return True, None, free_gib
+
+
+# ---------------------------------------------------------------------------
+# Git Operations (Stage 1 ls-remote & Anti-tamper bare mirror)
+# ---------------------------------------------------------------------------
+
+def _git_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    return env
+
+
+def git_ls_remote(git_url: str, branch: str, timeout: int = 30) -> str:
+    ref = f"refs/heads/{branch}"
+    proc = subprocess.run(
+        ["git", "ls-remote", "--exit-code", git_url, ref],
+        capture_output=True,
+        text=True,
+        env=_git_env(),
+        timeout=timeout,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise CdError("GIT_LS_REMOTE_FAILED", f"git ls-remote failed ({proc.returncode}) for {ref}")
+    for line in proc.stdout.splitlines():
+        parts = line.split("\t", 1)
+        if len(parts) == 2 and parts[1].strip() == ref:
+            sha = parts[0].strip().lower()
+            if SHA40_RE.fullmatch(sha):
+                return sha
+    raise CdError("GIT_LS_REMOTE_MISSING_REF", f"ref {ref} not found in ls-remote output")
+
+
+def _assert_mirror_integrity(mirror_dir: Path) -> None:
+    if (mirror_dir / "shallow").exists():
+        raise CdError("SHALLOW_MIRROR_FORBIDDEN", f"shallow clone detected in {mirror_dir}")
+    if (mirror_dir / "info" / "grafts").exists():
+        raise CdError("GRAFTS_FORBIDDEN", f"grafts file detected in {mirror_dir}")
+    proc_shallow = subprocess.run(
+        ["git", "-C", str(mirror_dir), "rev-parse", "--is-shallow-repository"],
+        capture_output=True,
+        text=True,
+        env=_git_env(),
+        timeout=15,
+        check=False,
+    )
+    if proc_shallow.returncode != 0 or proc_shallow.stdout.strip() != "false":
+        raise CdError("SHALLOW_MIRROR_FORBIDDEN", f"mirror reported shallow: {proc_shallow.stdout.strip()!r}")
+    proc_replace = subprocess.run(
+        ["git", "-C", str(mirror_dir), "for-each-ref", "refs/replace"],
+        capture_output=True,
+        text=True,
+        env=_git_env(),
+        timeout=15,
+        check=False,
+    )
+    if proc_replace.returncode != 0 or proc_replace.stdout.strip():
+        raise CdError("REPLACE_REFS_FORBIDDEN", f"refs/replace entries forbidden in {mirror_dir}")
+
+
+def ensure_bare_mirror_and_fetch(
+    mirror_dir: Path,
+    git_url: str,
+    branch: str,
+    expected_sha: str,
+    timeout: int = 60,
+) -> None:
+    if mirror_dir.is_symlink():
+        raise CdError("UNSAFE_SYMLINK", f"mirror_dir is a symlink: {mirror_dir}")
+    if not mirror_dir.exists():
+        mirror_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
+        init_proc = subprocess.run(
+            ["git", "init", "--bare", str(mirror_dir)],
+            capture_output=True,
+            text=True,
+            env=_git_env(),
+            timeout=30,
+            check=False,
+        )
+        if init_proc.returncode != 0:
+            raise CdError("MIRROR_INIT_FAILED", init_proc.stderr.strip()[:300])
+
+    _assert_mirror_integrity(mirror_dir)
+    refspec = f"+refs/heads/{branch}:refs/remotes/cd/{branch}"
+    fetch_proc = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(mirror_dir),
+            "-c",
+            "core.hooksPath=/dev/null",
+            "fetch",
+            "--no-tags",
+            "--no-recurse-submodules",
+            git_url,
+            refspec,
+        ],
+        capture_output=True,
+        text=True,
+        env=_git_env(),
+        timeout=timeout,
+        check=False,
+    )
+    if fetch_proc.returncode != 0:
+        raise CdError("GIT_FETCH_FAILED", fetch_proc.stderr.strip()[:300])
+
+    _assert_mirror_integrity(mirror_dir)
+    rev_proc = subprocess.run(
+        ["git", "-C", str(mirror_dir), "rev-parse", "--verify", f"{expected_sha}^{{commit}}"],
+        capture_output=True,
+        text=True,
+        env=_git_env(),
+        timeout=15,
+        check=False,
+    )
+    if rev_proc.returncode != 0 or rev_proc.stdout.strip().lower() != expected_sha.lower():
+        raise CdError("FETCH_SHA_MISMATCH", f"expected {expected_sha}, got {rev_proc.stdout.strip()}")
+
+
+def git_show_file(mirror_dir: Path, sha: str, rel_path: str, timeout: int = 15) -> bytes:
+    proc = subprocess.run(
+        ["git", "-C", str(mirror_dir), "show", f"{sha}:{rel_path}"],
+        capture_output=True,
+        env=_git_env(),
+        timeout=timeout,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise CdError("CONTRACT_MISSING", f"cannot read {rel_path} at {sha}")
+    return proc.stdout
+
+
+def git_changed_files(mirror_dir: Path, prev_sha: str | None, sha: str, timeout: int = 30) -> tuple[list[str], bool]:
+    """Return (changed_paths, is_fast_forward). Empty prev_sha means initial deploy."""
+    if not prev_sha:
+        return [], True
+    if prev_sha == sha:
+        return [], True
+    anc = subprocess.run(
+        ["git", "-C", str(mirror_dir), "merge-base", "--is-ancestor", prev_sha, sha],
+        capture_output=True,
+        text=True,
+        env=_git_env(),
+        timeout=timeout,
+        check=False,
+    )
+    if anc.returncode == 1:
+        return [], False
+    if anc.returncode != 0:
+        raise CdError("GIT_DIFF_FAILED", f"merge-base failed ({anc.returncode})")
+    diff = subprocess.run(
+        ["git", "-C", str(mirror_dir), "diff", "--name-only", "-z", f"{prev_sha}..{sha}"],
+        capture_output=True,
+        env=_git_env(),
+        timeout=timeout,
+        check=False,
+    )
+    if diff.returncode != 0:
+        raise CdError("GIT_DIFF_FAILED", "git diff failed")
+    paths = [item.decode("utf-8", errors="replace") for item in diff.stdout.split(b"\x00") if item]
+    return paths, True
+
+
+def export_clean_source(mirror_dir: Path, sha: str, dest_dir: Path, timeout: int = 60) -> None:
+    """Export tracked source tree at `sha` without `.git` using validated tar extraction."""
+    if dest_dir.exists():
+        raise CdError("SOURCE_DIR_EXISTS", f"source dir already exists: {dest_dir}")
+    dest_dir.mkdir(parents=True, exist_ok=False, mode=0o755)
+    proc = subprocess.run(
+        ["git", "-C", str(mirror_dir), "archive", "--format=tar", sha],
+        capture_output=True,
+        env=_git_env(),
+        timeout=timeout,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise CdError("GIT_ARCHIVE_FAILED", "git archive failed")
+
+    dest_real = Path(os.path.realpath(dest_dir))
+    with tarfile.open(fileobj=io.BytesIO(proc.stdout), mode="r:") as archive:
+        for member in archive.getmembers():
+            raw_name = member.name.lstrip("./")
+            if not raw_name or raw_name == "pax_global_header":
+                continue
+            if member.name.startswith("/") or ".." in Path(raw_name).parts:
+                raise CdError("UNSAFE_ARCHIVE_PATH", f"unsafe tar entry: {member.name!r}")
+            if ".git" in Path(raw_name).parts:
+                raise CdError("GIT_DIR_FORBIDDEN", f".git entry in archive: {member.name!r}")
+            target = (dest_real / raw_name).resolve() if not member.issym() else (dest_real / raw_name)
+            if not member.issym():
+                try:
+                    target.relative_to(dest_real)
+                except ValueError:
+                    raise CdError("UNSAFE_ARCHIVE_PATH", f"archive path escapes root: {member.name!r}") from None
+
+            out_path = dest_real / raw_name
+            if member.isdir():
+                out_path.mkdir(parents=True, exist_ok=True, mode=0o755)
+            elif member.isreg():
+                out_path.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+                src_stream = archive.extractfile(member)
+                if src_stream is None:
+                    raise CdError("GIT_ARCHIVE_FAILED", f"unreadable tar member: {member.name}")
+                with src_stream, out_path.open("wb") as out_stream:
+                    shutil.copyfileobj(src_stream, out_stream)
+                os.chmod(str(out_path), 0o755 if (member.mode & 0o111) else 0o644)
+            elif member.issym():
+                out_path.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+                resolved_link = (out_path.parent / member.linkname).resolve()
+                try:
+                    resolved_link.relative_to(dest_real)
+                except ValueError:
+                    raise CdError("UNSAFE_ARCHIVE_SYMLINK", f"symlink escapes archive: {member.name} -> {member.linkname}") from None
+                if out_path.exists() or out_path.is_symlink():
+                    out_path.unlink()
+                os.symlink(member.linkname, str(out_path))
+            else:
+                raise CdError("UNSAFE_ARCHIVE_TYPE", f"unsupported archive entry type: {member.name}")
+
+
+# ---------------------------------------------------------------------------
+# GitHub REST API Check-Runs Client (Stage 2, with ETag)
+# ---------------------------------------------------------------------------
+
+def fetch_check_runs(
+    api_base: str,
+    repo: str,
+    sha: str,
+    *,
+    cached_etag: str | None = None,
+    cached_runs: list[dict] | None = None,
+    timeout: float = 20.0,
+) -> dict:
+    base = allowed_endpoint(api_base, GITHUB_API_DEFAULT)
+    opener = urllib.request.build_opener(_NoRedirect)
+    all_runs: list[dict] = []
+    new_etag = cached_etag
+    api_calls = 0
+
+    for page in range(1, 6):
+        url = f"{base}/repos/{repo}/commits/{sha}/check-runs?per_page=100&page={page}"
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "jcv-ops-cd-puller",
+        }
+        if page == 1 and cached_etag:
+            headers["If-None-Match"] = cached_etag
+        req = urllib.request.Request(url, method="GET", headers=headers)
+        api_calls += 1
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                resp_etag = resp.headers.get("ETag")
+                if page == 1 and resp_etag:
+                    new_etag = resp_etag
+                raw = resp.read(MAX_API_RESPONSE + 1)
+                if len(raw) > MAX_API_RESPONSE:
+                    raise CdError("GITHUB_API_RESPONSE_TOO_LARGE", "check-runs response exceeded limit")
+                data = json.loads(raw.decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            code = exc.code
+            exc.close()
+            if code == 304 and page == 1 and cached_runs is not None:
+                return {
+                    "not_modified": True,
+                    "etag": cached_etag,
+                    "check_runs": cached_runs,
+                    "api_calls": api_calls,
+                }
+            raise CdError("GITHUB_API_HTTP_ERROR", f"GitHub API HTTP {code}") from None
+        except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as exc:
+            raise CdError("GITHUB_API_NETWORK_ERROR", f"GitHub API error: {type(exc).__name__}") from None
+
+        if not isinstance(data, dict) or not isinstance(data.get("check_runs"), list):
+            raise CdError("GITHUB_API_INVALID_PAYLOAD", "missing check_runs list")
+        runs = data["check_runs"]
+        all_runs.extend(runs)
+        total_count = int(data.get("total_count", len(all_runs)))
+        if len(all_runs) >= total_count or not runs:
+            break
+
+    return {
+        "not_modified": False,
+        "etag": new_etag,
+        "check_runs": all_runs,
+        "api_calls": api_calls,
+    }
+
+
+def evaluate_required_checks(required_checks: list[str], check_runs: list[dict]) -> tuple[str, dict]:
+    """Return ('GREEN'|'PENDING'|'FAILED', detail_dict)."""
+    latest_by_name: dict[str, dict] = {}
+    for run in check_runs:
+        if not isinstance(run, dict):
+            continue
+        name = run.get("name")
+        if not isinstance(name, str) or not name:
+            continue
+        sort_key = (
+            str(run.get("completed_at") or run.get("started_at") or ""),
+            int(run.get("id") or 0),
+        )
+        prev = latest_by_name.get(name)
+        if prev is None or sort_key > prev["_sort_key"]:
+            copy_run = dict(run)
+            copy_run["_sort_key"] = sort_key
+            latest_by_name[name] = copy_run
+
+    missing: list[str] = []
+    pending: list[str] = []
+    failed: list[dict] = []
+    passed: list[str] = []
+
+    for req_name in required_checks:
+        run = latest_by_name.get(req_name)
+        if run is None:
+            missing.append(req_name)
+            continue
+        status = run.get("status")
+        conclusion = run.get("conclusion")
+        if status != "completed":
+            pending.append(req_name)
+        elif conclusion == "success":
+            passed.append(req_name)
+        else:
+            failed.append({"name": req_name, "conclusion": conclusion})
+
+    detail = {"passed": passed, "pending": pending, "missing": missing, "failed": failed}
+    if failed:
+        return "FAILED", detail
+    if missing or pending:
+        return "PENDING", detail
+    return "GREEN", detail
+
+
+# ---------------------------------------------------------------------------
+# Release Integrity, Maintenance Marker, Command Runner & Pruning
+# ---------------------------------------------------------------------------
+
+def _iter_release_files(release_dir: Path) -> list[Path]:
+    files: list[Path] = []
+    for root, dirs, filenames in os.walk(str(release_dir), followlinks=False):
+        if ".git" in dirs:
+            raise CdError("GIT_DIR_FORBIDDEN", f".git directory forbidden inside {release_dir}")
+        for name in filenames:
+            if name == ".git":
+                raise CdError("GIT_DIR_FORBIDDEN", f".git file forbidden inside {release_dir}")
+            full = Path(root) / name
+            if full.is_symlink():
+                continue
+            files.append(full)
+    files.sort()
+    return files
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while True:
+            chunk = stream.read(65536)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def ensure_release_manifest_and_sums(release_dir: Path, manifest_data: dict) -> None:
+    if not release_dir.is_dir() or release_dir.is_symlink():
+        raise CdError("RELEASE_DIR_INVALID", f"missing release directory: {release_dir}")
+    _iter_release_files(release_dir)
+
+    manifest_path = release_dir / ".jcv-release-manifest.json"
+    if not manifest_path.exists():
+        atomic_write_json(manifest_path, manifest_data, mode=0o644)
+
+    sums_path = release_dir / "SHA256SUMS"
+    if not sums_path.exists():
+        lines: list[str] = []
+        for fpath in _iter_release_files(release_dir):
+            rel = fpath.relative_to(release_dir).as_posix()
+            if rel == "SHA256SUMS":
+                continue
+            lines.append(f"{_file_sha256(fpath)}  {rel}")
+        tmp = release_dir / f".SHA256SUMS.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+        tmp.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+        os.chmod(str(tmp), 0o644)
+        os.replace(str(tmp), str(sums_path))
+
+
+def verify_sha256sums(release_dir: Path) -> tuple[bool, str]:
+    sums_path = release_dir / "SHA256SUMS"
+    if not sums_path.exists() or sums_path.is_symlink():
+        return False, "missing SHA256SUMS"
+    try:
+        lines = sums_path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError) as exc:
+        return False, f"unreadable SHA256SUMS: {type(exc).__name__}"
+
+    expected: dict[str, str] = {}
+    for idx, line in enumerate(lines, 1):
+        if not line.strip():
+            continue
+        parts = line.split("  ", 1)
+        if len(parts) != 2 or not vc.SHA256_RE.fullmatch(parts[0]):
+            return False, f"malformed SHA256SUMS line {idx}"
+        expected[parts[1]] = parts[0]
+
+    for rel, exp_hash in expected.items():
+        if ".." in Path(rel).parts or rel.startswith("/"):
+            return False, f"unsafe path in SHA256SUMS: {rel}"
+        target = release_dir / rel
+        if not target.is_file() or target.is_symlink():
+            return False, f"missing release file: {rel}"
+        actual = _file_sha256(target)
+        if actual != exp_hash:
+            return False, f"checksum mismatch: {rel}"
+
+    try:
+        actual_rels = {
+            fpath.relative_to(release_dir).as_posix()
+            for fpath in _iter_release_files(release_dir)
+            if fpath.relative_to(release_dir).as_posix() != "SHA256SUMS"
+        }
+    except CdError as exc:
+        return False, exc.detail
+    unexpected = sorted(actual_rels - set(expected.keys()))
+    if unexpected:
+        return False, f"unexpected release file(s): {', '.join(unexpected[:5])}"
+    return True, "ok"
+
+
+def prune_old_releases(releases_dir: Path, keep_count: int, protected_shas: set[str]) -> list[str]:
+    keep = max(3, int(keep_count))
+    if not releases_dir.is_dir():
+        return []
+    candidates: list[tuple[float, str, Path]] = []
+    for entry in releases_dir.iterdir():
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        if not SHA40_RE.fullmatch(entry.name):
+            continue
+        try:
+            mtime = entry.stat().st_mtime
+        except OSError:
+            continue
+        candidates.append((mtime, entry.name, entry))
+    candidates.sort(key=lambda item: (-item[0], item[1]))
+    kept = 0
+    removed: list[str] = []
+    for _, sha, path in candidates:
+        if sha in protected_shas or kept < keep:
+            kept += 1
+            continue
+        shutil.rmtree(str(path), ignore_errors=False)
+        removed.append(sha)
+    return removed
+
+
+def render_argv(raw_argv: list[str], bindings: dict[str, str], *, label: str) -> list[str]:
+    err = vc.validate_argv_command(raw_argv, label=label)
+    if err:
+        raise CdError("UNSAFE_COMMAND", "; ".join(err))
+    rendered: list[str] = []
+    for token in raw_argv:
+        out = token
+        for key, val in bindings.items():
+            out = out.replace("{" + key + "}", val)
+        for forbidden in vc.FORBIDDEN_SHELL_TOKENS:
+            if forbidden in out:
+                raise CdError("UNSAFE_RENDERED_ARG", f"forbidden token {forbidden!r} in rendered arg")
+        rendered.append(out)
+    return rendered
+
+
+def run_step_commands(
+    commands: list[list[str]],
+    bindings: dict[str, str],
+    *,
+    phase: str,
+    cwd: Path,
+    timeout_sec: int,
+    secrets_to_redact: list[str],
+) -> tuple[bool, list[dict], str]:
+    results: list[dict] = []
+    deadline = time.monotonic() + max(5, int(timeout_sec))
+    for idx, raw_cmd in enumerate(commands):
+        argv = render_argv(raw_cmd, bindings, label=f"{phase}[{idx}]")
+        remaining = max(1.0, deadline - time.monotonic())
+        t0 = time.monotonic()
+        try:
+            proc = subprocess.run(
+                argv,
+                cwd=str(cwd),
+                capture_output=True,
+                text=True,
+                timeout=remaining,
+                check=False,
+            )
+            dur = round(time.monotonic() - t0, 3)
+            rec = {
+                "phase": phase,
+                "index": idx,
+                "argv": argv,
+                "returncode": proc.returncode,
+                "duration_sec": dur,
+                "stdout_tail": redact_secrets(proc.stdout[-800:], secrets_to_redact),
+                "stderr_tail": redact_secrets(proc.stderr[-800:], secrets_to_redact),
+            }
+            results.append(rec)
+            if proc.returncode != 0:
+                return False, results, f"{phase}[{idx}] exited with {proc.returncode}"
+        except subprocess.TimeoutExpired:
+            dur = round(time.monotonic() - t0, 3)
+            results.append({
+                "phase": phase,
+                "index": idx,
+                "argv": argv,
+                "returncode": None,
+                "duration_sec": dur,
+                "error": "TIMEOUT",
+            })
+            return False, results, f"{phase}[{idx}] timed out"
+        except OSError as exc:
+            dur = round(time.monotonic() - t0, 3)
+            results.append({
+                "phase": phase,
+                "index": idx,
+                "argv": argv,
+                "returncode": None,
+                "duration_sec": dur,
+                "error": type(exc).__name__,
+            })
+            return False, results, f"{phase}[{idx}] OS error: {type(exc).__name__}"
+    return True, results, "ok"
+
+
+def write_maintenance_marker(cd_root: Path, component_id: str, sha: str, now_utc: datetime) -> Path:
+    mdir = cd_root / "maintenance"
+    mdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    mpath = mdir / f"{component_id}.json"
+    atomic_write_json(
+        mpath,
+        {
+            "schema": "jcv.cd-maintenance/v1",
+            "component": component_id,
+            "sha": sha,
+            "started_at_utc": format_iso_utc(now_utc),
+            "expires_at_utc": format_iso_utc(now_utc + timedelta(minutes=5)),
+        },
+        mode=0o600,
+    )
+    return mpath
+
+
+def remove_maintenance_marker(marker_path: Path | None) -> None:
+    if marker_path is not None and marker_path.exists() and not marker_path.is_symlink():
+        try:
+            marker_path.unlink()
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Notifications & Receipts
+# ---------------------------------------------------------------------------
+
+def write_receipt(cd_root: Path, now_utc: datetime, receipt_data: dict) -> str:
+    receipts_dir = cd_root / "receipts"
+    receipts_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    stamp = now_utc.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    comp = receipt_data.get("component") or receipt_data.get("repo", "unknown").replace("/", "_")
+    short_sha = (receipt_data.get("sha") or "none")[:12]
+    fname = f"{stamp}-{comp}-{short_sha}-{secrets.token_hex(3)}.json"
+    path = receipts_dir / fname
+    atomic_write_json(path, receipt_data, mode=0o600)
+    return str(path)
+
+
+def format_cd_telegram(
+    *,
+    outcome: str,
+    repo: str,
+    component: str,
+    sha: str,
+    prev_sha: str | None,
+    detail: str,
+    receipt_path: str | None,
+    natural_acceptance: list[str] | None = None,
+) -> str:
+    short_sha = sha[:12] if sha else "none"
+    short_prev = prev_sha[:12] if prev_sha else "none"
+    if outcome == "DEPLOYED":
+        lines = [f"[CD 成功] {repo} / {component} 已切換至 {short_sha}"]
+        lines.append(f"前版: {short_prev}")
+        if natural_acceptance:
+            lines.append("自然驗收提醒:")
+            for item in natural_acceptance:
+                lines.append(f"- {item}")
+    elif outcome == "ROLLED_BACK":
+        lines = [
+            f"[CD 回退] {repo} / {component} 部署 {short_sha} 失敗，已自動退回 {short_prev}",
+            f"原因: {detail}",
+        ]
+    elif outcome in ("ROLLED_BACK_AND_PAUSED", "ROLLBACK_FAILED", "PAUSED"):
+        lines = [
+            f"[CD 熔斷] {repo} / {component} 已暫停自動部署 ({outcome})",
+            f"目標 SHA: {short_sha} | 現行/前版: {short_prev}",
+            f"原因: {detail}",
+            f"解除指令: cd_puller.py unpause --component {component}",
+        ]
+    elif outcome == "MANUAL_GATE":
+        lines = [
+            f"[CD 人工閘門] {repo} @ {short_sha} 需人工確認，已略過自動部署",
+            f"原因: {detail}",
+        ]
+    else:
+        lines = [
+            f"[CD 失敗] {repo} / {component} ({outcome}) @ {short_sha}",
+            f"原因: {detail}",
+        ]
+    if receipt_path:
+        lines.append(f"收據: {receipt_path}")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Core Orchestration
+# ---------------------------------------------------------------------------
+
+def _secret_values_for_redaction(registry: dict) -> list[str]:
+    tg_cfg = registry.get("telegram", {})
+    env_file = tg_cfg.get("env_file")
+    if not env_file:
+        return []
+    tg_env = read_telegram_env(env_file)
+    vals: list[str] = []
+    if tg_env.get("token"):
+        vals.append(tg_env["token"])
+    if tg_env.get("chat_id"):
+        vals.append(tg_env["chat_id"])
+    return vals
+
+
+def _make_bindings(
+    repo: str,
+    branch: str,
+    comp_id: str,
+    sha: str,
+    prev_sha: str | None,
+    runtime_root: Path,
+    source_dir: Path,
+    release_dir: Path,
+    prev_release_dir: Path | None,
+) -> dict[str, str]:
+    return {
+        "sha": sha,
+        "prev_sha": prev_sha or "",
+        "release_dir": str(release_dir),
+        "prev_release_dir": str(prev_release_dir) if prev_release_dir else "",
+        "runtime_root": str(runtime_root),
+        "source_dir": str(source_dir),
+        "component_id": comp_id,
+        "current_link": str(runtime_root / "current"),
+        "repo": repo,
+        "release_branch": branch,
+    }
+
+
+def _bump_failure(comp_state: dict, sha: str, reason: str, now_utc: datetime) -> tuple[bool, str]:
+    failures = int(comp_state.get("consecutive_failures", 0) or 0) + 1
+    comp_state["consecutive_failures"] = failures
+    comp_state["last_failed_sha"] = sha
+    comp_state["last_failure_reason"] = reason
+    if failures >= 2:
+        comp_state["paused"] = True
+        comp_state["pause_reason"] = "CONSECUTIVE_FAILURES"
+        comp_state["paused_at_utc"] = format_iso_utc(now_utc)
+        return True, "PAUSED"
+    return False, "FAILED"
+
+
+def _deploy_component(
+    *,
+    registry: dict,
+    cd_root: Path,
+    mirror_dir: Path,
+    repo_entry: dict,
+    contract: dict,
+    comp: dict,
+    sha: str,
+    state: dict,
+    now_utc: datetime,
+    now_is_pinned: bool,
+    budget_sec: int,
+    dry_run: bool,
+    secrets_to_redact: list[str],
+) -> dict:
+    repo = repo_entry["repo"]
+    branch = repo_entry["release_branch"]
+    comp_id = comp["id"]
+    comp_state = state["components"].setdefault(
+        comp_id,
+        {
+            "repo": repo,
+            "current_sha": None,
+            "prev_sha": None,
+            "consecutive_failures": 0,
+            "paused": False,
+            "pause_reason": None,
+            "paused_at_utc": None,
+            "last_receipt": None,
+        },
+    )
+
+    if comp_state.get("paused"):
+        return {
+            "repo": repo,
+            "component": comp_id,
+            "sha": sha,
+            "status": "PAUSED_CIRCUIT_OPEN",
+            "detail": comp_state.get("pause_reason") or "circuit breaker open",
+            "mutated": False,
+        }
+
+    if comp.get("requires_human") is True:
+        reason = f"元件 {comp_id} 設為 requires_human=true，需人工執行"
+        if not dry_run and comp_state.get("manual_gate_notified_sha") != sha:
+            comp_state["manual_gate_notified_sha"] = sha
+            rpath = write_receipt(
+                cd_root,
+                now_utc,
+                {
+                    "schema": "jcv.cd-receipt/v1",
+                    "at_utc": format_iso_utc(now_utc),
+                    "repo": repo,
+                    "release_branch": branch,
+                    "component": comp_id,
+                    "sha": sha,
+                    "prev_sha": comp_state.get("current_sha"),
+                    "outcome": "MANUAL_GATE",
+                    "detail": reason,
+                },
+            )
+            comp_state["last_receipt"] = rpath
+            dispatch_telegram(
+                registry.get("telegram", {}),
+                format_cd_telegram(
+                    outcome="MANUAL_GATE",
+                    repo=repo,
+                    component=comp_id,
+                    sha=sha,
+                    prev_sha=comp_state.get("current_sha"),
+                    detail=reason,
+                    receipt_path=rpath,
+                ),
+            )
+        return {
+            "repo": repo,
+            "component": comp_id,
+            "sha": sha,
+            "status": "MANUAL_GATE",
+            "detail": reason,
+            "mutated": False,
+        }
+
+    runtime_root = Path(comp["runtime_root"])
+    allowed_roots = repo_entry.get("allowed_runtime_roots", [])
+    if not vc.is_path_within_prefixes(str(runtime_root), allowed_roots, resolve_symlinks=True):
+        return {
+            "repo": repo,
+            "component": comp_id,
+            "sha": sha,
+            "status": "PATH_OUT_OF_BOUNDS",
+            "detail": f"runtime_root {runtime_root} 超出白名單 {allowed_roots}",
+            "mutated": False,
+        }
+
+    for lock_file in comp.get("lock_files", []):
+        if is_external_lock_busy(lock_file):
+            return {
+                "repo": repo,
+                "component": comp_id,
+                "sha": sha,
+                "status": "WAIT_WINDOW",
+                "detail": f"外部鎖定忙碌中：{lock_file}",
+                "mutated": False,
+            }
+
+    effective_budget = min(int(comp["budget_sec"]), int(budget_sec))
+    windows = list(DEFAULT_GLOBAL_BLACKOUT_WINDOWS)
+    windows.extend(contract.get("blackout_windows", []))
+    windows.extend(comp.get("blackout_windows", []))
+    bw = evaluate_blackout(now_utc, windows, effective_budget)
+    if not bw["allowed"]:
+        return {
+            "repo": repo,
+            "component": comp_id,
+            "sha": sha,
+            "status": "WAIT_WINDOW",
+            "detail": bw["window_reason"],
+            "mutated": False,
+        }
+
+    release_dir = runtime_root / "releases" / sha
+    if release_dir.exists() or release_dir.is_symlink():
+        return {
+            "repo": repo,
+            "component": comp_id,
+            "sha": sha,
+            "status": "RELEASE_EXISTS_REFUSED",
+            "detail": f"不可變目錄已存在，拒絕覆寫：{release_dir}",
+            "mutated": False,
+        }
+
+    prev_sha = comp_state.get("current_sha")
+    prev_release_dir = (runtime_root / "releases" / prev_sha) if prev_sha else None
+
+    if dry_run:
+        return {
+            "repo": repo,
+            "component": comp_id,
+            "sha": sha,
+            "prev_sha": prev_sha,
+            "runtime_root": str(runtime_root),
+            "release_dir": str(release_dir),
+            "status": "WOULD_DEPLOY",
+            "detail": f"預計將 {comp_id} 切換至 {sha[:12]}（dry-run 未執行任何修改）",
+            "mutated": False,
+        }
+
+    staging_root = cd_root / "staging" / f"{comp_id}-{sha[:12]}-{secrets.token_hex(4)}"
+    source_dir = staging_root / "source"
+    bindings = _make_bindings(
+        repo, branch, comp_id, sha, prev_sha, runtime_root, source_dir, release_dir, prev_release_dir
+    )
+    all_steps: list[dict] = []
+    tg_cfg = registry.get("telegram", {})
+
+    def _finalize_failure(outcome: str, detail: str, *, mark_blocked: bool = True) -> dict:
+        if mark_blocked:
+            repo_state = state["repos"].setdefault(repo, {})
+            repo_state.setdefault("blocked_shas", {})[sha] = {
+                "reason": detail,
+                "at_utc": format_iso_utc(now_utc),
+            }
+        receipt_doc = {
+            "schema": "jcv.cd-receipt/v1",
+            "at_utc": format_iso_utc(now_utc),
+            "repo": repo,
+            "release_branch": branch,
+            "component": comp_id,
+            "sha": sha,
+            "prev_sha": prev_sha,
+            "outcome": outcome,
+            "detail": detail,
+            "consecutive_failures": comp_state.get("consecutive_failures", 0),
+            "paused": comp_state.get("paused", False),
+            "steps": all_steps,
+        }
+        receipt_path = write_receipt(cd_root, now_utc, receipt_doc)
+        comp_state["last_receipt"] = receipt_path
+        tg_text = format_cd_telegram(
+            outcome=outcome,
+            repo=repo,
+            component=comp_id,
+            sha=sha,
+            prev_sha=prev_sha,
+            detail=detail,
+            receipt_path=receipt_path,
+        )
+        tg_ok, tg_status = dispatch_telegram(tg_cfg, tg_text)
+        return {
+            "repo": repo,
+            "component": comp_id,
+            "sha": sha,
+            "prev_sha": prev_sha,
+            "status": outcome,
+            "detail": detail,
+            "paused": comp_state.get("paused", False),
+            "consecutive_failures": comp_state.get("consecutive_failures", 0),
+            "receipt_path": receipt_path,
+            "telegram": {"ok": tg_ok, "status": tg_status},
+            "mutated": True,
+        }
+
+    try:
+        staging_root.mkdir(parents=True, exist_ok=True, mode=0o755)
+        (runtime_root / "releases").mkdir(parents=True, exist_ok=True, mode=0o755)
+
+        # Phase 1: preflight
+        if comp.get("preflight"):
+            ok, pre_steps, err_msg = run_step_commands(
+                comp["preflight"],
+                bindings,
+                phase="preflight",
+                cwd=runtime_root,
+                timeout_sec=min(60, effective_budget),
+                secrets_to_redact=secrets_to_redact,
+            )
+            all_steps.extend(pre_steps)
+            if not ok:
+                paused_now, _ = _bump_failure(comp_state, sha, err_msg, now_utc)
+                return _finalize_failure("PAUSED" if paused_now else "PREFLIGHT_FAILED", err_msg)
+
+        # Phase 2: export clean source & prepare_release
+        try:
+            export_clean_source(mirror_dir, sha, source_dir)
+        except CdError as exc:
+            paused_now, _ = _bump_failure(comp_state, sha, exc.detail, now_utc)
+            return _finalize_failure("PAUSED" if paused_now else "PREPARE_FAILED", exc.detail)
+
+        ok, prep_steps, err_msg = run_step_commands(
+            comp["prepare_release"],
+            bindings,
+            phase="prepare_release",
+            cwd=source_dir,
+            timeout_sec=effective_budget,
+            secrets_to_redact=secrets_to_redact,
+        )
+        all_steps.extend(prep_steps)
+        if not ok:
+            if release_dir.exists() and not release_dir.is_symlink():
+                shutil.rmtree(str(release_dir), ignore_errors=True)
+            paused_now, _ = _bump_failure(comp_state, sha, err_msg, now_utc)
+            return _finalize_failure("PAUSED" if paused_now else "PREPARE_FAILED", err_msg)
+
+        # Ensure release manifest + SHA256SUMS + verify before activate
+        try:
+            ensure_release_manifest_and_sums(
+                release_dir,
+                {
+                    "schema": "jcv.release-manifest/v1",
+                    "repo": repo,
+                    "release_branch": branch,
+                    "component": comp_id,
+                    "sha": sha,
+                    "built_at_utc": format_iso_utc(now_utc),
+                },
+            )
+            sum_ok, sum_err = verify_sha256sums(release_dir)
+            if not sum_ok:
+                raise CdError("SHA256_VERIFY_FAILED", sum_err)
+        except CdError as exc:
+            if release_dir.exists() and not release_dir.is_symlink():
+                shutil.rmtree(str(release_dir), ignore_errors=True)
+            paused_now, _ = _bump_failure(comp_state, sha, exc.detail, now_utc)
+            return _finalize_failure("PAUSED" if paused_now else "VERIFY_FAILED", exc.detail)
+
+        # Re-check blackout margin right before activate (use real clock unless pinned for test)
+        pre_act_now = now_utc if now_is_pinned else utc_now()
+        bw_check = evaluate_blackout(pre_act_now, windows, min(60, effective_budget))
+        if not bw_check["allowed"]:
+            if release_dir.exists() and not release_dir.is_symlink():
+                shutil.rmtree(str(release_dir), ignore_errors=True)
+            return {
+                "repo": repo,
+                "component": comp_id,
+                "sha": sha,
+                "status": "WAIT_WINDOW",
+                "detail": bw_check["window_reason"],
+                "mutated": False,
+            }
+
+        # Phase 3: maintenance marker + activate + healthcheck
+        marker_path = None
+        if comp.get("maintenance_marker", True):
+            marker_path = write_maintenance_marker(cd_root, comp_id, sha, now_utc)
+
+        try:
+            act_ok, act_steps, act_err = run_step_commands(
+                comp["activate"],
+                bindings,
+                phase="activate",
+                cwd=release_dir,
+                timeout_sec=effective_budget,
+                secrets_to_redact=secrets_to_redact,
+            )
+            all_steps.extend(act_steps)
+
+            hc_ok = False
+            hc_err = ""
+            if act_ok:
+                hc_ok, hc_steps, hc_err = run_step_commands(
+                    comp["healthcheck"],
+                    bindings,
+                    phase="healthcheck",
+                    cwd=release_dir,
+                    timeout_sec=min(60, effective_budget),
+                    secrets_to_redact=secrets_to_redact,
+                )
+                all_steps.extend(hc_steps)
+
+            if not act_ok or not hc_ok:
+                fail_reason = act_err if not act_ok else hc_err
+                if not prev_sha or not prev_release_dir or not prev_release_dir.is_dir():
+                    comp_state["consecutive_failures"] = int(comp_state.get("consecutive_failures", 0) or 0) + 1
+                    comp_state["paused"] = True
+                    comp_state["pause_reason"] = "ROLLBACK_UNAVAILABLE"
+                    comp_state["paused_at_utc"] = format_iso_utc(now_utc)
+                    return _finalize_failure("ROLLBACK_FAILED", f"{fail_reason}（無前版可回退）")
+
+                rb_ok, rb_steps, rb_err = run_step_commands(
+                    comp["rollback"],
+                    bindings,
+                    phase="rollback",
+                    cwd=prev_release_dir,
+                    timeout_sec=max(60, effective_budget),
+                    secrets_to_redact=secrets_to_redact,
+                )
+                all_steps.extend(rb_steps)
+
+                post_hc_ok = False
+                post_hc_err = ""
+                if rb_ok:
+                    prev_bindings = _make_bindings(
+                        repo,
+                        branch,
+                        comp_id,
+                        prev_sha,
+                        prev_sha,
+                        runtime_root,
+                        source_dir,
+                        prev_release_dir,
+                        prev_release_dir,
+                    )
+                    post_hc_ok, post_hc_steps, post_hc_err = run_step_commands(
+                        comp["healthcheck"],
+                        prev_bindings,
+                        phase="rollback_healthcheck",
+                        cwd=prev_release_dir,
+                        timeout_sec=min(60, effective_budget),
+                        secrets_to_redact=secrets_to_redact,
+                    )
+                    all_steps.extend(post_hc_steps)
+
+                if not rb_ok or not post_hc_ok:
+                    rb_fail_detail = rb_err if not rb_ok else f"回退後健康檢查仍失敗：{post_hc_err}"
+                    comp_state["consecutive_failures"] = int(comp_state.get("consecutive_failures", 0) or 0) + 1
+                    comp_state["paused"] = True
+                    comp_state["pause_reason"] = "ROLLBACK_FAILED"
+                    comp_state["paused_at_utc"] = format_iso_utc(now_utc)
+                    return _finalize_failure("ROLLBACK_FAILED", f"{fail_reason}; {rb_fail_detail}")
+
+                paused_now, _ = _bump_failure(comp_state, sha, fail_reason, now_utc)
+                outcome = "ROLLED_BACK_AND_PAUSED" if paused_now else "ROLLED_BACK"
+                return _finalize_failure(outcome, fail_reason)
+        finally:
+            remove_maintenance_marker(marker_path)
+
+        # Success path
+        comp_state["prev_sha"] = prev_sha
+        comp_state["current_sha"] = sha
+        comp_state["consecutive_failures"] = 0
+        comp_state["paused"] = False
+        comp_state["pause_reason"] = None
+        comp_state["paused_at_utc"] = None
+
+        protected = {sha}
+        if prev_sha:
+            protected.add(prev_sha)
+        pruned = prune_old_releases(runtime_root / "releases", comp.get("keep_releases", 3), protected)
+
+        receipt_doc = {
+            "schema": "jcv.cd-receipt/v1",
+            "at_utc": format_iso_utc(now_utc),
+            "repo": repo,
+            "release_branch": branch,
+            "component": comp_id,
+            "sha": sha,
+            "prev_sha": prev_sha,
+            "outcome": "DEPLOYED",
+            "pruned_releases": pruned,
+            "natural_acceptance": comp.get("natural_acceptance", []),
+            "steps": all_steps,
+        }
+        receipt_path = write_receipt(cd_root, now_utc, receipt_doc)
+        comp_state["last_receipt"] = receipt_path
+
+        tg_text = format_cd_telegram(
+            outcome="DEPLOYED",
+            repo=repo,
+            component=comp_id,
+            sha=sha,
+            prev_sha=prev_sha,
+            detail="ok",
+            receipt_path=receipt_path,
+            natural_acceptance=comp.get("natural_acceptance", []),
+        )
+        tg_ok, tg_status = dispatch_telegram(tg_cfg, tg_text)
+
+        return {
+            "repo": repo,
+            "component": comp_id,
+            "sha": sha,
+            "prev_sha": prev_sha,
+            "status": "DEPLOYED",
+            "pruned_releases": pruned,
+            "receipt_path": receipt_path,
+            "telegram": {"ok": tg_ok, "status": tg_status},
+            "mutated": True,
+        }
+    finally:
+        if staging_root.exists():
+            shutil.rmtree(str(staging_root), ignore_errors=True)
+
+
+def run_once(
+    registry: dict,
+    *,
+    now_utc: datetime | None = None,
+    dry_run: bool = False,
+    budget_sec: int = 240,
+    statvfs_fn=os.statvfs,
+    ismount_fn=os.path.ismount,
+    exists_fn=os.path.exists,
+) -> dict:
+    now_is_pinned = now_utc is not None
+    now_utc = (now_utc or utc_now()).astimezone(timezone.utc)
+    reg_errors = vc.validate_registry(registry)
+    if reg_errors:
+        return {
+            "schema": "jcv.cd-run/v1",
+            "at_utc": format_iso_utc(now_utc),
+            "dry_run": dry_run,
+            "ok": False,
+            "status": "INVALID_REGISTRY",
+            "errors": reg_errors,
+            "api_calls": 0,
+            "repos": [],
+        }
+
+    cd_root = Path(registry["cd_root"])
+    state_path = cd_root / "state.json"
+    lock = GlobalCdLock(cd_root / "cd.lock")
+    if not dry_run:
+        if not lock.acquire():
+            return {
+                "schema": "jcv.cd-run/v1",
+                "at_utc": format_iso_utc(now_utc),
+                "dry_run": dry_run,
+                "ok": True,
+                "status": "LOCK_BUSY",
+                "api_calls": 0,
+                "repos": [],
+            }
+
+    try:
+        ssd_ok, ssd_err, free_gib = check_ssd_and_space(
+            registry, ismount_fn=ismount_fn, exists_fn=exists_fn, statvfs_fn=statvfs_fn
+        )
+        if not ssd_ok:
+            return {
+                "schema": "jcv.cd-run/v1",
+                "at_utc": format_iso_utc(now_utc),
+                "dry_run": dry_run,
+                "ok": False,
+                "status": "SSD_PREFLIGHT_FAILED",
+                "detail": ssd_err,
+                "free_gib": free_gib,
+                "api_calls": 0,
+                "repos": [],
+            }
+
+        state = load_state(state_path)
+        secrets_to_redact = _secret_values_for_redaction(registry)
+        api_base = registry.get("github_api_base", GITHUB_API_DEFAULT)
+        tg_cfg = registry.get("telegram", {})
+
+        total_api_calls = 0
+        deployed_one_this_tick = False
+        repo_reports: list[dict] = []
+
+        for repo_entry in registry.get("repos", []):
+            if not repo_entry.get("enabled", True):
+                continue
+            repo = repo_entry["repo"]
+            branch = repo_entry["release_branch"]
+            git_url = repo_entry["git_url"]
+            repo_state = state["repos"].setdefault(
+                repo,
+                {
+                    "last_completed_sha": None,
+                    "ci_green_sha": None,
+                    "approved_contract_sha256": None,
+                    "ci_cache": {},
+                    "blocked_shas": {},
+                    "manual_gate_shas": {},
+                },
+            )
+
+            # Stage 1: git ls-remote (0 API calls)
+            try:
+                remote_sha = git_ls_remote(git_url, branch)
+            except CdError as exc:
+                repo_reports.append({"repo": repo, "status": exc.code, "detail": exc.detail})
+                continue
+
+            if repo_state.get("last_completed_sha") == remote_sha:
+                repo_reports.append({"repo": repo, "sha": remote_sha, "status": "NO_CHANGE"})
+                continue
+
+            if remote_sha in repo_state.get("blocked_shas", {}):
+                repo_reports.append({
+                    "repo": repo,
+                    "sha": remote_sha,
+                    "status": "BLOCKED_SHA",
+                    "detail": repo_state["blocked_shas"][remote_sha].get("reason"),
+                })
+                continue
+
+            if remote_sha in repo_state.get("manual_gate_shas", {}):
+                repo_reports.append({
+                    "repo": repo,
+                    "sha": remote_sha,
+                    "status": "MANUAL_GATE",
+                    "detail": repo_state["manual_gate_shas"][remote_sha].get("reason"),
+                })
+                continue
+
+            # Stage 2: Check-runs via GitHub REST API (skip if already verified green for this SHA)
+            if repo_state.get("ci_green_sha") != remote_sha:
+                cache = repo_state.get("ci_cache", {})
+                cached_etag = cache.get("etag") if cache.get("sha") == remote_sha else None
+                cached_runs = cache.get("check_runs") if cache.get("sha") == remote_sha else None
+                try:
+                    api_res = fetch_check_runs(
+                        api_base,
+                        repo,
+                        remote_sha,
+                        cached_etag=cached_etag,
+                        cached_runs=cached_runs,
+                    )
+                    total_api_calls += api_res["api_calls"]
+                except CdError as exc:
+                    repo_reports.append({"repo": repo, "sha": remote_sha, "status": exc.code, "detail": exc.detail})
+                    continue
+
+                if not dry_run:
+                    repo_state["ci_cache"] = {
+                        "sha": remote_sha,
+                        "etag": api_res["etag"],
+                        "check_runs": api_res["check_runs"],
+                    }
+                check_runs = api_res["check_runs"]
+            else:
+                check_runs = repo_state.get("ci_cache", {}).get("check_runs", [])
+
+            # Fetch into bare mirror to inspect deploy/cd.json and changed files
+            mirror_slug = repo.replace("/", "__") + ".git"
+            mirror_dir = cd_root / "mirrors" / mirror_slug
+            try:
+                ensure_bare_mirror_and_fetch(mirror_dir, git_url, branch, remote_sha)
+                contract_bytes = git_show_file(mirror_dir, remote_sha, CONTRACT_REL_PATH)
+                contract_sha256 = hashlib.sha256(contract_bytes).hexdigest()
+                contract = json.loads(contract_bytes.decode("utf-8"))
+            except (CdError, UnicodeDecodeError, ValueError) as exc:
+                detail = exc.detail if isinstance(exc, CdError) else f"契約檔解析失敗: {exc}"
+                if not dry_run:
+                    repo_state.setdefault("blocked_shas", {})[remote_sha] = {
+                        "reason": detail,
+                        "at_utc": format_iso_utc(now_utc),
+                    }
+                repo_reports.append({"repo": repo, "sha": remote_sha, "status": "CONTRACT_INVALID", "detail": detail})
+                continue
+
+            contract_errors = vc.validate_contract(contract, registry=registry, check_filesystem=True)
+            if contract_errors:
+                detail = "; ".join(contract_errors)
+                status = "PATH_OUT_OF_BOUNDS" if "allowed_runtime_roots" in detail or "allowed_lock_roots" in detail else "CONTRACT_INVALID"
+                if not dry_run:
+                    repo_state.setdefault("blocked_shas", {})[remote_sha] = {
+                        "reason": detail,
+                        "at_utc": format_iso_utc(now_utc),
+                    }
+                repo_reports.append({"repo": repo, "sha": remote_sha, "status": status, "detail": detail})
+                continue
+
+            # Verify required_checks on exact SHA
+            ci_status, ci_detail = evaluate_required_checks(contract["required_checks"], check_runs)
+            if ci_status == "PENDING":
+                repo_reports.append({
+                    "repo": repo,
+                    "sha": remote_sha,
+                    "status": "WAIT_CI",
+                    "detail": ci_detail,
+                })
+                continue
+            if ci_status == "FAILED":
+                reason = f"CI 未通過: {ci_detail['failed']}"
+                if not dry_run:
+                    repo_state.setdefault("blocked_shas", {})[remote_sha] = {
+                        "reason": reason,
+                        "at_utc": format_iso_utc(now_utc),
+                    }
+                repo_reports.append({
+                    "repo": repo,
+                    "sha": remote_sha,
+                    "status": "CI_FAILED",
+                    "detail": ci_detail,
+                })
+                continue
+
+            if not dry_run:
+                repo_state["ci_green_sha"] = remote_sha
+
+            # Check contract approval hash & manual_gate_paths
+            approved_hash = repo_entry.get("approved_contract_sha256") or repo_state.get("approved_contract_sha256")
+            if approved_hash and contract_sha256 != approved_hash:
+                reason = f"deploy/cd.json 契約內容變更（新 SHA-256={contract_sha256[:12]}），須人工核准"
+                if not dry_run:
+                    repo_state.setdefault("manual_gate_shas", {})[remote_sha] = {
+                        "reason": reason,
+                        "at_utc": format_iso_utc(now_utc),
+                    }
+                    rpath = write_receipt(cd_root, now_utc, {
+                        "schema": "jcv.cd-receipt/v1",
+                        "at_utc": format_iso_utc(now_utc),
+                        "repo": repo,
+                        "sha": remote_sha,
+                        "outcome": "MANUAL_GATE",
+                        "detail": reason,
+                    })
+                    dispatch_telegram(tg_cfg, format_cd_telegram(
+                        outcome="MANUAL_GATE",
+                        repo=repo,
+                        component="*",
+                        sha=remote_sha,
+                        prev_sha=None,
+                        detail=reason,
+                        receipt_path=rpath,
+                    ))
+                repo_reports.append({"repo": repo, "sha": remote_sha, "status": "MANUAL_GATE", "detail": reason})
+                continue
+
+            # Determine baseline SHA for repo-level manual gate & fast-forward check
+            comp_shas_prev = [
+                state["components"].get(c["id"], {}).get("current_sha")
+                for c in contract["components"]
+                if state["components"].get(c["id"], {}).get("current_sha")
+                and state["components"].get(c["id"], {}).get("current_sha") != remote_sha
+            ]
+            baseline_sha = repo_state.get("last_completed_sha") or (comp_shas_prev[0] if comp_shas_prev else None)
+            try:
+                changed_paths, is_ff = git_changed_files(mirror_dir, baseline_sha, remote_sha)
+            except CdError as exc:
+                repo_reports.append({"repo": repo, "sha": remote_sha, "status": exc.code, "detail": exc.detail})
+                continue
+
+            if not is_ff:
+                reason = f"非快轉歷史（{str(baseline_sha)[:12]} 不是 {remote_sha[:12]} 祖先），須人工介入"
+                if not dry_run:
+                    repo_state.setdefault("manual_gate_shas", {})[remote_sha] = {
+                        "reason": reason,
+                        "at_utc": format_iso_utc(now_utc),
+                    }
+                    rpath = write_receipt(cd_root, now_utc, {
+                        "schema": "jcv.cd-receipt/v1",
+                        "at_utc": format_iso_utc(now_utc),
+                        "repo": repo,
+                        "sha": remote_sha,
+                        "outcome": "MANUAL_GATE",
+                        "detail": reason,
+                    })
+                    dispatch_telegram(tg_cfg, format_cd_telegram(
+                        outcome="MANUAL_GATE",
+                        repo=repo,
+                        component="*",
+                        sha=remote_sha,
+                        prev_sha=baseline_sha,
+                        detail=reason,
+                        receipt_path=rpath,
+                    ))
+                repo_reports.append({"repo": repo, "sha": remote_sha, "status": "MANUAL_GATE", "detail": reason})
+                continue
+
+            # Check manual gate paths (contract's + built-in cd.json & cd-puller)
+            gate_patterns = list(BUILTIN_MANUAL_GATE_PATHS) + list(contract.get("manual_gate_paths", []))
+            hit_gates: list[str] = []
+            for p in changed_paths:
+                for pat in gate_patterns:
+                    if match_path_pattern(p, pat):
+                        if p == CONTRACT_REL_PATH and approved_hash and contract_sha256 == approved_hash:
+                            continue
+                        hit_gates.append(p)
+                        break
+
+            if hit_gates:
+                reason = f"命中人工閘門路徑：{', '.join(hit_gates[:5])}"
+                if not dry_run:
+                    repo_state.setdefault("manual_gate_shas", {})[remote_sha] = {
+                        "reason": reason,
+                        "at_utc": format_iso_utc(now_utc),
+                    }
+                    rpath = write_receipt(cd_root, now_utc, {
+                        "schema": "jcv.cd-receipt/v1",
+                        "at_utc": format_iso_utc(now_utc),
+                        "repo": repo,
+                        "sha": remote_sha,
+                        "outcome": "MANUAL_GATE",
+                        "detail": reason,
+                    })
+                    dispatch_telegram(tg_cfg, format_cd_telegram(
+                        outcome="MANUAL_GATE",
+                        repo=repo,
+                        component="*",
+                        sha=remote_sha,
+                        prev_sha=baseline_sha,
+                        detail=reason,
+                        receipt_path=rpath,
+                    ))
+                repo_reports.append({"repo": repo, "sha": remote_sha, "status": "MANUAL_GATE", "detail": reason})
+                continue
+
+            # Select matching components not yet at remote_sha using each component's own baseline
+            matching_comps: list[dict] = []
+            non_ff_comp_err: str | None = None
+            for comp in contract["components"]:
+                comp_cur = state["components"].get(comp["id"], {}).get("current_sha")
+                if comp_cur == remote_sha:
+                    continue
+                if not comp_cur:
+                    matching_comps.append(comp)
+                    continue
+                comp_changed, comp_ff = git_changed_files(mirror_dir, comp_cur, remote_sha)
+                if not comp_ff:
+                    non_ff_comp_err = f"元件 {comp['id']} 非快轉歷史（{comp_cur[:12]} -> {remote_sha[:12]}）"
+                    break
+                if any(match_path_pattern(p, pat) for p in comp_changed for pat in comp["path_filters"]):
+                    matching_comps.append(comp)
+
+            if non_ff_comp_err:
+                if not dry_run:
+                    repo_state.setdefault("manual_gate_shas", {})[remote_sha] = {
+                        "reason": non_ff_comp_err,
+                        "at_utc": format_iso_utc(now_utc),
+                    }
+                repo_reports.append({"repo": repo, "sha": remote_sha, "status": "MANUAL_GATE", "detail": non_ff_comp_err})
+                continue
+
+            if not matching_comps:
+                if not dry_run:
+                    repo_state["last_completed_sha"] = remote_sha
+                    if not repo_state.get("approved_contract_sha256"):
+                        repo_state["approved_contract_sha256"] = contract_sha256
+                repo_reports.append({
+                    "repo": repo,
+                    "sha": remote_sha,
+                    "status": "NO_MATCHING_COMPONENTS",
+                })
+                continue
+
+            if deployed_one_this_tick:
+                repo_reports.append({
+                    "repo": repo,
+                    "sha": remote_sha,
+                    "status": "DEFERRED_SINGLE_COMPONENT_LIMIT",
+                    "pending_components": [c["id"] for c in matching_comps],
+                })
+                continue
+
+            target_comp = matching_comps[0]
+            comp_res = _deploy_component(
+                registry=registry,
+                cd_root=cd_root,
+                mirror_dir=mirror_dir,
+                repo_entry=repo_entry,
+                contract=contract,
+                comp=target_comp,
+                sha=remote_sha,
+                state=state,
+                now_utc=now_utc,
+                now_is_pinned=now_is_pinned,
+                budget_sec=budget_sec,
+                dry_run=dry_run,
+                secrets_to_redact=secrets_to_redact,
+            )
+            if comp_res["status"] == "DEPLOYED":
+                deployed_one_this_tick = True
+                if not repo_state.get("approved_contract_sha256"):
+                    repo_state["approved_contract_sha256"] = contract_sha256
+                if len(matching_comps) == 1:
+                    repo_state["last_completed_sha"] = remote_sha
+            elif dry_run and comp_res["status"] == "WOULD_DEPLOY":
+                deployed_one_this_tick = True
+            repo_reports.append(comp_res)
+
+        if not dry_run:
+            state["updated_at_utc"] = format_iso_utc(now_utc)
+            atomic_write_json(state_path, state, mode=0o600)
+
+        return {
+            "schema": "jcv.cd-run/v1",
+            "at_utc": format_iso_utc(now_utc),
+            "dry_run": dry_run,
+            "ok": True,
+            "free_gib": free_gib,
+            "api_calls": total_api_calls,
+            "repos": repo_reports,
+        }
+    finally:
+        if not dry_run:
+            lock.release()
+
+
+def unpause_component(registry: dict, component_id: str, now_utc: datetime | None = None) -> dict:
+    now_utc = (now_utc or utc_now()).astimezone(timezone.utc)
+    cd_root = Path(registry["cd_root"])
+    state_path = cd_root / "state.json"
+    lock = GlobalCdLock(cd_root / "cd.lock")
+    if not lock.acquire():
+        raise CdError("LOCK_BUSY", "cd.lock is currently held by another process")
+    try:
+        state = load_state(state_path)
+        comp_state = state["components"].get(component_id)
+        if not comp_state:
+            raise CdError("COMPONENT_NOT_FOUND", f"unknown component: {component_id}")
+        was_paused = bool(comp_state.get("paused"))
+        comp_state["paused"] = False
+        comp_state["pause_reason"] = None
+        comp_state["paused_at_utc"] = None
+        comp_state["consecutive_failures"] = 0
+        state["updated_at_utc"] = format_iso_utc(now_utc)
+        atomic_write_json(state_path, state, mode=0o600)
+        return {
+            "schema": "jcv.cd-unpause/v1",
+            "component": component_id,
+            "was_paused": was_paused,
+            "paused": False,
+            "at_utc": format_iso_utc(now_utc),
+        }
+    finally:
+        lock.release()
+
+
+def approve_contract(registry: dict, repo: str, sha256_hex: str, now_utc: datetime | None = None) -> dict:
+    now_utc = (now_utc or utc_now()).astimezone(timezone.utc)
+    if not vc.SHA256_RE.fullmatch(sha256_hex):
+        raise CdError("INVALID_SHA256", "sha256 must be 64-char lowercase hex")
+    cd_root = Path(registry["cd_root"])
+    state_path = cd_root / "state.json"
+    lock = GlobalCdLock(cd_root / "cd.lock")
+    if not lock.acquire():
+        raise CdError("LOCK_BUSY", "cd.lock is currently held by another process")
+    try:
+        state = load_state(state_path)
+        repo_state = state["repos"].setdefault(repo, {})
+        repo_state["approved_contract_sha256"] = sha256_hex
+        repo_state.pop("manual_gate_shas", None)
+        state["updated_at_utc"] = format_iso_utc(now_utc)
+        atomic_write_json(state_path, state, mode=0o600)
+        return {
+            "schema": "jcv.cd-approve-contract/v1",
+            "repo": repo,
+            "approved_contract_sha256": sha256_hex,
+            "at_utc": format_iso_utc(now_utc),
+        }
+    finally:
+        lock.release()
+
+
+def main(argv: list[str] | None = None) -> int:
+    args_list = list(sys.argv[1:] if argv is None else argv)
+    subcommands = {"run", "unpause", "approve-contract", "status", "validate", "atomic-link"}
+    if not args_list or (args_list[0] not in subcommands and not args_list[0].startswith("-h")):
+        args_list = ["run"] + args_list
+
+    parser = argparse.ArgumentParser(description="mac-mini pull-based CD deployer")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_run = sub.add_parser("run", help="Poll enabled repos and deploy at most one component")
+    p_run.add_argument("--registry", default="/Volumes/JCV-Projects/runtime/_cd/registry.json")
+    p_run.add_argument("--dry-run", action="store_true", help="Probe and validate only; mutate nothing")
+    p_run.add_argument("--budget-sec", type=int, default=240)
+    p_run.add_argument("--now", help="Override UTC ISO timestamp (for testing)")
+
+    p_unpause = sub.add_parser("unpause", help="Reset circuit breaker for a paused component")
+    p_unpause.add_argument("--component", required=True)
+    p_unpause.add_argument("--registry", default="/Volumes/JCV-Projects/runtime/_cd/registry.json")
+
+    p_approve = sub.add_parser("approve-contract", help="Approve a modified deploy/cd.json SHA-256")
+    p_approve.add_argument("--repo", required=True)
+    p_approve.add_argument("--sha256", required=True)
+    p_approve.add_argument("--registry", default="/Volumes/JCV-Projects/runtime/_cd/registry.json")
+
+    p_status = sub.add_parser("status", help="Print current CD state.json summary")
+    p_status.add_argument("--registry", default="/Volumes/JCV-Projects/runtime/_cd/registry.json")
+
+    p_val = sub.add_parser("validate", help="Validate a deploy/cd.json contract")
+    p_val.add_argument("contract")
+    p_val.add_argument("--registry")
+    p_val.add_argument("--check-fs", action="store_true")
+
+    p_link = sub.add_parser("atomic-link", help="Atomically point a symlink to a target directory")
+    p_link.add_argument("--target", required=True)
+    p_link.add_argument("--link", required=True)
+
+    args = parser.parse_args(args_list)
+
+    if args.command == "validate":
+        val_argv = [args.contract, "--json"]
+        if args.registry:
+            val_argv.extend(["--registry", args.registry])
+        if args.check_fs:
+            val_argv.append("--check-fs")
+        return vc.main(val_argv)
+
+    if args.command == "atomic-link":
+        atomic_symlink(Path(args.target), Path(args.link))
+        print(json.dumps({"ok": True, "link": args.link, "target": args.target}, ensure_ascii=False))
+        return 0
+
+    try:
+        registry = load_json_object(Path(args.registry))
+    except (CdError, OSError, UnicodeDecodeError, ValueError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 1
+
+    if args.command == "status":
+        cd_root = Path(registry["cd_root"])
+        st = load_state(cd_root / "state.json")
+        print(json.dumps(st, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "unpause":
+        try:
+            res = unpause_component(registry, args.component)
+            print(json.dumps(res, ensure_ascii=False))
+            return 0
+        except CdError as exc:
+            print(json.dumps({"ok": False, "code": exc.code, "detail": exc.detail}, ensure_ascii=False), file=sys.stderr)
+            return 1
+
+    if args.command == "approve-contract":
+        try:
+            res = approve_contract(registry, args.repo, args.sha256)
+            print(json.dumps(res, ensure_ascii=False))
+            return 0
+        except CdError as exc:
+            print(json.dumps({"ok": False, "code": exc.code, "detail": exc.detail}, ensure_ascii=False), file=sys.stderr)
+            return 1
+
+    now_dt = parse_iso_dt(args.now) if args.now else None
+    result = run_once(registry, now_utc=now_dt, dry_run=args.dry_run, budget_sec=args.budget_sec)
+    print(json.dumps(result, ensure_ascii=False))
+    return 0 if result.get("ok", False) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

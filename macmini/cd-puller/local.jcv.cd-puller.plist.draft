@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- DRAFT ONLY (CD-0): 供本人決定是否由試點掛載拆成獨立 LaunchAgent；CD-0 期間不安裝 -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>local.jcv.cd-puller</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>-I</string>
+    <string>/Volumes/JCV-Projects/runtime/jcv-ops/cd-puller/current/cd_puller.py</string>
+    <string>run</string>
+    <string>--registry</string>
+    <string>/Volumes/JCV-Projects/runtime/_cd/registry.json</string>
+    <string>--budget-sec</string>
+    <string>240</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>/Users/chenkuichen</string>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <key>TZ</key>
+    <string>Asia/Taipei</string>
+  </dict>
+  <key>StartInterval</key>
+  <integer>900</integer>
+  <key>RunAtLoad</key>
+  <false/>
+  <key>Nice</key>
+  <integer>5</integer>
+  <key>LowPriorityIO</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/Volumes/JCV-Projects/runtime/_cd/logs/cd-puller.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Volumes/JCV-Projects/runtime/_cd/logs/cd-puller.err.log</string>
+</dict>
+</plist>

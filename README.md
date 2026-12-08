@@ -9,6 +9,7 @@
 | `macmini/mount/` | mac-mini 外接 SSD 掛載腳本（Telegram 告警＋`jcv-imap-recovery` 紀錄）、部署手冊與隔離測試 | 現役（內碟 `~/.local/libexec/jcv/mount-jcv-projects.sh`） |
 | `macmini/toolchains/` | SSD 固定版 Node 工具鏈唯讀／冪等建置腳本與跨專案 Node＋Python 換版 Checklist | 現役（`/Volumes/JCV-Projects/runtime/_toolchains/node-v24.13.1`） |
 | `macmini/prod-watch/` | mac-mini 正式機唯讀健康巡檢、Telegram 告警與部署手冊 | 現役（`/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/`） |
+| `macmini/cd-puller/` | mac-mini 拉取式 CD 通用部署引擎、契約驗證器、試點 wrapper 與操作卡（CD-0） | 已交付程式與離線測試（待 48 小時 `--dry-run` 與 CD-1..CD-5 導入） |
 | `shared-context/` | 環境說明產生器與獨立測試 | `~/.config/jcv-development/shared-context.py` |
 | `autosync/` | （舊 Linux GCP 時期）開發機自動同步、正式端接收器、operator 與測試 | **已退役（Deprecated）**：詳見 [`autosync/DEPRECATED.md`](autosync/DEPRECATED.md)（原 `~/.config/jcv-development/autosync/`） |
 | `tools/` | `dev-cache-clean.py`（快取維護）與已退役的 `dev-boot.py`（Linux GCP 開機復原） | `dev-boot.py` **已退役（Deprecated）**：詳見 [`tools/DEPRECATED.md`](tools/DEPRECATED.md) |

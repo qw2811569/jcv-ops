@@ -1,0 +1,76 @@
+{
+  "schema": "jcv.cd-registry/v1",
+  "cd_root": "/Volumes/JCV-Projects/runtime/_cd",
+  "ssd_mount_path": "/Volumes/JCV-Projects",
+  "require_ssd_mounted": true,
+  "min_free_gib": 10.0,
+  "github_api_base": "https://api.github.com",
+  "allow_local_remotes": false,
+  "telegram": {
+    "env_file": "~/.config/jcv/portfolio-dashboard/portfolio-runtime.env",
+    "api_base": "https://api.telegram.org",
+    "timeout_seconds": 10
+  },
+  "repos": [
+    {
+      "repo": "qw2811569/jcv-ops",
+      "release_branch": "main",
+      "git_url": "https://github.com/qw2811569/jcv-ops.git",
+      "allowed_runtime_roots": [
+        "/Volumes/JCV-Projects/runtime/jcv-ops"
+      ],
+      "allowed_lock_roots": [
+        "/Volumes/JCV-Projects/runtime"
+      ],
+      "enabled": false
+    },
+    {
+      "repo": "qw2811569/portfolio-dashboard",
+      "release_branch": "main",
+      "git_url": "https://github.com/qw2811569/portfolio-dashboard.git",
+      "allowed_runtime_roots": [
+        "/Volumes/JCV-Projects/runtime/portfolio-dashboard"
+      ],
+      "allowed_lock_roots": [
+        "/Volumes/JCV-Projects/runtime"
+      ],
+      "enabled": false
+    },
+    {
+      "repo": "qw2811569/jcv-podcast",
+      "release_branch": "migration/podcast-standalone-20261007",
+      "git_url": "https://github.com/qw2811569/jcv-podcast.git",
+      "allowed_runtime_roots": [
+        "/Volumes/JCV-Projects/runtime/jcv-podcast"
+      ],
+      "allowed_lock_roots": [
+        "/Volumes/JCV-Projects/runtime"
+      ],
+      "enabled": false
+    },
+    {
+      "repo": "qw2811569/jcv-self-media",
+      "release_branch": "main",
+      "git_url": "https://github.com/qw2811569/jcv-self-media.git",
+      "allowed_runtime_roots": [
+        "/Volumes/JCV-Projects/runtime/jcv-self-media"
+      ],
+      "allowed_lock_roots": [
+        "/Volumes/JCV-Projects/runtime"
+      ],
+      "enabled": false
+    },
+    {
+      "repo": "qw2811569/jcv-courses-v2",
+      "release_branch": "migration/standalone-20261007",
+      "git_url": "https://github.com/qw2811569/jcv-courses-v2.git",
+      "allowed_runtime_roots": [
+        "/Volumes/JCV-Projects/runtime/jcv-courses-v2"
+      ],
+      "allowed_lock_roots": [
+        "/Volumes/JCV-Projects/runtime"
+      ],
+      "enabled": false
+    }
+  ]
+}
