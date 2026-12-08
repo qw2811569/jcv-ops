@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>local.jcv.ops-monitor</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>/Volumes/JCV-Projects/runtime/jcv-ops/macmini/jobs/ops-monitor/run.sh</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>/Users/chenkuichen</string>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <key>TZ</key>
+    <string>Asia/Taipei</string>
+    <key>JCV_OPS_ALERT_ENV</key>
+    <string>/Users/chenkuichen/.config/jcv-ops/alert.env</string>
+    <key>JCV_OPS_STATE_BASE</key>
+    <string>/Volumes/JCV-Projects/runtime/jcv-ops/state</string>
+    <key>DEPLOY_DRIFT_TARGET_URL</key>
+    <string>http://127.0.0.1:3000/healthz</string>
+  </dict>
+  <key>StartInterval</key>
+  <integer>900</integer>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/Volumes/JCV-Projects/runtime/jcv-ops/logs/ops-monitor.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Volumes/JCV-Projects/runtime/jcv-ops/logs/ops-monitor.log</string>
+</dict>
+</plist>

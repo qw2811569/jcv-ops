@@ -26,7 +26,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix='jcv-ops-compile-') as directory:
         for path in sorted(ROOT.rglob('*')):
             relative = path.relative_to(ROOT)
-            if any(part in {'.git', '.tmp', '.venv', 'node_modules', '__pycache__'}
+            if any(part in {'.git', '.tmp', '.venv', 'node_modules', '__pycache__', '.agy-context', '.blameprompt'}
                    for part in relative.parts) or not path.is_file():
                 continue
             if path.suffix == '.py':
@@ -43,6 +43,19 @@ def main():
     run([sys.executable, '-B', str(ROOT / 'macbook-ci/test_daily_sync.py')])
     run([sys.executable, '-B', str(ROOT / 'macmini/tests/test_macmini.py')])
     run([sys.executable, '-B', str(ROOT / 'macmini/prod-watch/test_prod_watch.py')])
+    with tempfile.TemporaryDirectory(prefix='jcv-ops-jobs-', dir=temporary_root) as jobs_tmp:
+        isolated_env = {
+            'HOME': jobs_tmp,
+            'TMPDIR': jobs_tmp,
+            'DRIVE_API_BASE': 'http://127.0.0.1:9',
+            'GITHUB_API_BASE': 'http://127.0.0.1:9',
+            'TELEGRAM_API_BASE': 'http://127.0.0.1:9',
+            'PATH': os.environ.get('PATH', ''),
+            'PYTHONDONTWRITEBYTECODE': '1',
+        }
+        print('+ env -i ... ' + str(ROOT / 'macmini/jobs/tests/test_jobs.py'), flush=True)
+        subprocess.run([sys.executable, '-B', str(ROOT / 'macmini/jobs/tests/test_jobs.py')],
+                       cwd=ROOT, check=True, env=isolated_env)
     run(['node', '--test', str(ROOT / 'scripts/test_workflow_rules.mjs')])
     run([sys.executable, '-B', str(ROOT / 'scripts/test_workflow_source.py')])
     run([sys.executable, '-B', str(ROOT / 'scripts/test_check_up_to_date.py')])
