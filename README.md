@@ -4,13 +4,17 @@
 
 維運工具的原始碼現在集中在私人 [qw2811569/jcv-ops](https://github.com/qw2811569/jcv-ops)，之後 P2 封存仍可維護。維運服務仍使用原有位置的工具與 timer（定時執行工作）；共用 Herdr 規則另外依下列入口使用固定版本來源。
 
-| 目錄 | 放什麼 | 現役安裝位置 |
+| 目錄 | 放什麼 | 狀態 / 安裝位置 |
 |---|---|---|
+| `macmini/mount/` | mac-mini 外接 SSD 掛載腳本（Telegram 告警＋`jcv-imap-recovery` 紀錄）、部署手冊與隔離測試 | 現役（內碟 `~/.local/libexec/jcv/mount-jcv-projects.sh`） |
+| `macmini/toolchains/` | SSD 固定版 Node 工具鏈唯讀／冪等建置腳本與跨專案 Node＋Python 換版 Checklist | 現役（`/Volumes/JCV-Projects/runtime/_toolchains/node-v24.13.1`） |
+| `macmini/prod-watch/` | mac-mini 正式機唯讀健康巡檢、Telegram 告警與部署手冊 | 現役（`/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/`） |
 | `shared-context/` | 環境說明產生器與獨立測試 | `~/.config/jcv-development/shared-context.py` |
-| `autosync/` | 開發機自動同步、正式端接收器、operator 與測試 | `~/.config/jcv-development/autosync/` |
-| `tools/` | 開發機快取維護工具 | `~/.config/jcv-development/tools/` |
+| `autosync/` | （舊 Linux GCP 時期）開發機自動同步、正式端接收器、operator 與測試 | **已退役（Deprecated）**：詳見 [`autosync/DEPRECATED.md`](autosync/DEPRECATED.md)（原 `~/.config/jcv-development/autosync/`） |
+| `tools/` | `dev-cache-clean.py`（快取維護）與已退役的 `dev-boot.py`（Linux GCP 開機復原） | `dev-boot.py` **已退役（Deprecated）**：詳見 [`tools/DEPRECATED.md`](tools/DEPRECATED.md) |
 | `maintenance/` | 既有環境說明拆頁工具、測試及歷史說明 | `~/.config/jcv-development/maintenance/` |
-| `ci-control/` | CI 按需喚醒、guest 控制及 runner 登記程式 | `~/.local/share/jcv-ci-control/` |
+| `ci-control/` | （舊 Linux GCP 時期）CI 按需喚醒、guest 控制及 runner 登記程式 | **已退役（Deprecated）**：詳見 [`ci-control/DEPRECATED.md`](ci-control/DEPRECATED.md)（原 `~/.local/share/jcv-ci-control/`） |
+| `ci-runner/` | （舊 Linux GCP `jcv-code-dev` 時期）Linux systemd 自架 runner 管理工具 | **已退役（Deprecated）**：詳見 [`ci-runner/DEPRECATED.md`](ci-runner/DEPRECATED.md) |
 | `workflow/` | 共用 Herdr 規則與 review-policy 原件 | `~/.config/jcv-workflow/sources/jcv-ops/<commit>/` |
 | `docs/` | 原始審查文件、歷史對照與收錄清單 | 只供閱讀，不安裝 |
 

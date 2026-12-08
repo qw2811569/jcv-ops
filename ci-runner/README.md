@@ -1,3 +1,5 @@
+> **已退役（DEPRECATED，2026-12-08）**：目標 GCP VM `jcv-code-dev` 已於 2026-11-25 停機，Linux systemd 自架 runner 工具已停止使用，請勿於任何主機照下方步驟安裝或執行。現役 CI 說明見 [`macbook-ci/README.md`](../macbook-ci/README.md) 與 [`DEPRECATED.md`](DEPRECATED.md)。
+
 # 開發機自架 CI runner
 
 這套工具把 CI 放在已付費的 `jcv-code-dev`，不新增 VM，也不使用 GitHub hosted 分鐘。**程式交付不等於已上線**；要有本次 runner／job／主機收據才可說 CI 恢復。本人不用提供或貼出 token；系統操作由 Assistant 外層代跑。

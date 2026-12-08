@@ -42,6 +42,8 @@ def main():
     print('Syntax PASS: ' + ', '.join(f'{key}={value}' for key, value in counts.items()), flush=True)
     run([sys.executable, '-B', str(ROOT / 'macbook-ci/test_daily_sync.py')])
     run([sys.executable, '-B', str(ROOT / 'macmini/tests/test_macmini.py')])
+    run([sys.executable, '-B', str(ROOT / 'macmini/mount/test_mount.py')])
+    run([sys.executable, '-B', str(ROOT / 'macmini/toolchains/test_toolchains.py')])
     run([sys.executable, '-B', str(ROOT / 'macmini/prod-watch/test_prod_watch.py')])
     with tempfile.TemporaryDirectory(prefix='jcv-ops-jobs-', dir=temporary_root) as jobs_tmp:
         isolated_env = {
