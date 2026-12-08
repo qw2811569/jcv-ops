@@ -7,7 +7,7 @@ Compatible with macOS /usr/bin/python3 -I (Python 3.9+ standard library only).
 """
 
 import argparse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import http.client
 import json
 import os
@@ -493,10 +493,13 @@ def _default_run_cmd(argv, timeout):
 
 
 def check_launchd(config, prev_keepalive_runs, uid=None, run_cmd=None):
-    run_cmd = run_cmd or _default_run_cmd
-    uid = os.getuid() if uid is None else uid
     launchd_cfg = config.get("launchd", {})
     services_cfg = launchd_cfg.get("services", [])
+    if not services_cfg:
+        return {"ok": True, "services": {}}, [], {}
+
+    run_cmd = run_cmd or _default_run_cmd
+    uid = os.getuid() if uid is None else uid
     restart_thresh = int(launchd_cfg.get("restart_delta_threshold", 2))
     prev_runs_map = prev_keepalive_runs if isinstance(prev_keepalive_runs, dict) else {}
 
@@ -696,12 +699,10 @@ def check_http(config, connection_factory=None):
                 make_issue(
                     f"http:{name}",
                     "http",
-                    f"課程網站 gateway ({host}:{port}) 健康檢查異常",
+                    f"HTTP {name} ({host}:{port}) 異常: {summary_tail}",
                     "; ".join(failed_notes),
                 )
             )
-            # Keep summary concise while retaining detail
-            issues[-1]["summary"] = f"課程網站 {name} 異常: {summary_tail}"
 
     return services_report, issues
 
@@ -789,26 +790,45 @@ def check_imap(config, launchd_report, now):
         except (OSError, ValueError):
             pass
 
+    epoch_utc = datetime.min.replace(tzinfo=timezone.utc)
     attempts_dir = data_root / "runs" / "attempts"
     scheduled_attempts = []
     if attempts_dir.exists() and not attempts_dir.is_symlink() and attempts_dir.is_dir():
-        pairs = {}
+        by_aid = {}
         try:
             with os.scandir(attempts_dir) as entries:
-                names = sorted(e.name for e in entries if not e.is_symlink() and e.is_file())[:MAX_ATTEMPT_FILES]
+                for entry in entries:
+                    if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                        continue
+                    m = ATTEMPT_RE.match(entry.name)
+                    if not m:
+                        continue
+                    try:
+                        mtime = entry.stat(follow_symlinks=False).st_mtime
+                    except OSError:
+                        continue
+                    aid, phase = m.group(1), m.group(2)
+                    item = by_aid.setdefault(aid, {"max_mtime": mtime, "files": {}})
+                    if mtime > item["max_mtime"]:
+                        item["max_mtime"] = mtime
+                    item["files"][phase] = entry.name
         except OSError:
-            names = []
-        for name in names:
-            m = ATTEMPT_RE.match(name)
-            if not m:
-                continue
-            aid, phase = m.group(1), m.group(2)
-            try:
-                doc = read_regular_json(attempts_dir / name, max_bytes=256 * 1024)
-            except (OSError, ValueError):
-                continue
-            if isinstance(doc, dict):
-                pairs.setdefault(aid, {})[phase] = doc
+            by_aid = {}
+
+        pairs = {}
+        file_count = 0
+        for aid in sorted(by_aid.keys(), key=lambda key: (-by_aid[key]["max_mtime"], key)):
+            files = by_aid[aid]["files"]
+            if file_count + len(files) > MAX_ATTEMPT_FILES and file_count > 0:
+                break
+            file_count += len(files)
+            for phase, fname in files.items():
+                try:
+                    doc = read_regular_json(attempts_dir / fname, max_bytes=256 * 1024)
+                except (OSError, ValueError):
+                    continue
+                if isinstance(doc, dict):
+                    pairs.setdefault(aid, {})[phase] = doc
 
         for aid, pair in pairs.items():
             if "start" in pair:
@@ -848,19 +868,26 @@ def check_imap(config, launchd_report, now):
                         "reasonCode": b.get("reasonCode", "IMAP_RUN_BUSY"),
                     }
                 )
-        scheduled_attempts.sort(key=lambda item: (item["startedAt"], item["attemptId"]))
+        scheduled_attempts.sort(key=lambda item: (parse_iso_utc(item["startedAt"]) or epoch_utc, item["attemptId"]))
 
     launch_records = []
     launches_dir = logs_dir / "launches"
     if launches_dir.exists() and not launches_dir.is_symlink() and launches_dir.is_dir():
+        launch_files = []
         try:
             with os.scandir(launches_dir) as entries:
-                lnames = sorted(e.name for e in entries if not e.is_symlink() and e.is_file() and e.name.endswith(".json"))
+                for entry in entries:
+                    if entry.is_symlink() or not entry.is_file(follow_symlinks=False) or not entry.name.endswith(".json"):
+                        continue
+                    try:
+                        mtime = entry.stat(follow_symlinks=False).st_mtime
+                    except OSError:
+                        continue
+                    launch_files.append((mtime, entry.name))
         except OSError:
-            lnames = []
-        if len(lnames) > MAX_LAUNCH_FILES:
-            lnames = lnames[-MAX_LAUNCH_FILES:]
-        for name in lnames:
+            launch_files = []
+        launch_files.sort(key=lambda pair: (-pair[0], pair[1]))
+        for _, name in launch_files[:MAX_LAUNCH_FILES]:
             try:
                 doc = read_regular_json(launches_dir / name, max_bytes=256 * 1024)
             except (OSError, ValueError):
@@ -876,11 +903,12 @@ def check_imap(config, launchd_report, now):
                 launch_records.append(
                     {
                         "startedAt": doc.get("startedAt") or doc.get("at") or "",
+                        "filename": name,
                         "status": doc.get("status"),
                         "reasonCode": doc.get("reasonCode"),
                     }
                 )
-        launch_records.sort(key=lambda item: item["startedAt"])
+        launch_records.sort(key=lambda item: (parse_iso_utc(item["startedAt"]) or epoch_utc, item["filename"]))
 
     latest_path = data_root / "runs" / "latest.json"
     if latest_path.exists() and not latest_path.is_symlink():
@@ -915,7 +943,24 @@ def check_imap(config, launchd_report, now):
             )
         )
 
-    attempt_stops, stop_reason = _trailing_stops(scheduled_attempts if scheduled_attempts else launch_records)
+    if scheduled_attempts:
+        latest_attempt_dt = max(
+            (parse_iso_utc(item["startedAt"]) or epoch_utc for item in scheduled_attempts),
+            default=epoch_utc,
+        )
+        newer_launches = [
+            rec
+            for rec in launch_records
+            if (parse_iso_utc(rec["startedAt"]) or epoch_utc) > latest_attempt_dt + timedelta(seconds=2)
+        ]
+        stop_timeline = scheduled_attempts + newer_launches
+        stop_timeline.sort(
+            key=lambda item: (parse_iso_utc(item["startedAt"]) or epoch_utc, item.get("attemptId", ""))
+        )
+    else:
+        stop_timeline = launch_records
+
+    attempt_stops, stop_reason = _trailing_stops(stop_timeline)
     status_consec = 0
     if status_info and isinstance(status_info.get("consecutiveFailures"), int) and not isinstance(status_info.get("consecutiveFailures"), bool):
         status_consec = max(0, status_info["consecutiveFailures"])
@@ -941,12 +986,25 @@ def check_imap(config, launchd_report, now):
     }, issues
 
 
+def _parse_env_value(raw_val):
+    val = raw_val.strip()
+    if len(val) >= 2 and val[0] in ("'", '"'):
+        quote = val[0]
+        end = val.find(quote, 1)
+        if end != -1:
+            trailing = val[end + 1:].strip()
+            if not trailing or trailing.startswith("#"):
+                return val[1:end]
+    return val.split("#", 1)[0].strip()
+
+
 def read_telegram_env(env_file):
     """Read ONLY TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, TELEGRAM_ALERT_ENABLED."""
     path = expand_path(env_file)
     found = {key: "" for key in TELEGRAM_KEYS}
     if not path.exists():
         return {
+            "status": "missing",
             "enabled": False,
             "token": "",
             "chat_id": "",
@@ -955,13 +1013,13 @@ def read_telegram_env(env_file):
         }
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return {
+            "status": "unreadable",
             "enabled": False,
             "token": "",
             "chat_id": "",
             "env_exists": True,
-            "unreadable": True,
             "missing_keys": list(TELEGRAM_KEYS),
         }
     for raw_line in lines:
@@ -971,16 +1029,15 @@ def read_telegram_env(env_file):
         match = ENV_LINE_RE.match(raw_line)
         if not match:
             continue
-        key, val = match.group(1), match.group(2)
-        if key not in found or found[key]:
+        key, raw_val = match.group(1), match.group(2)
+        if key not in found:
             continue
-        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
-            val = val[1:-1]
-        found[key] = val
+        found[key] = _parse_env_value(raw_val)
 
     enabled = found["TELEGRAM_ALERT_ENABLED"].strip().lower() in TRUTHY_VALUES
     missing = [key for key in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID") if not found[key]]
     return {
+        "status": "ok",
         "enabled": enabled,
         "token": found["TELEGRAM_BOT_TOKEN"],
         "chat_id": found["TELEGRAM_CHAT_ID"],
@@ -996,8 +1053,12 @@ def send_telegram(api_base, token, chat_id, text, timeout=10):
     parsed = urllib.parse.urlsplit(api_base)
     if parsed.scheme not in ("https", "http") or not parsed.hostname:
         return {"ok": False, "error": "INVALID_API_BASE"}
-
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    if parsed.scheme == "http" and parsed.hostname not in LOOPBACK_HOSTS:
+        return {"ok": False, "error": "INVALID_API_BASE"}
+    try:
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError:
+        return {"ok": False, "error": "INVALID_API_BASE"}
     conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
     base_path = parsed.path.rstrip("/")
     req_path = f"{base_path}/bot{token}/sendMessage"
@@ -1201,6 +1262,24 @@ def format_recovery_message(host_label, now, recoveries):
     return "\n".join(lines)
 
 
+def _dispatch_telegram(tg_env, tg_cfg, text, telegram_sender):
+    if tg_env["status"] != "ok":
+        return False, f"env_{tg_env['status']}"
+    if not tg_env["enabled"]:
+        return True, "disabled"
+    if tg_env["missing_keys"]:
+        return False, "missing_credentials"
+    res = telegram_sender(
+        tg_cfg.get("api_base", "https://api.telegram.org"),
+        tg_env["token"],
+        tg_env["chat_id"],
+        text,
+        timeout=float(tg_cfg.get("timeout_seconds", 10)),
+    )
+    ok = bool(res.get("ok"))
+    return ok, ("sent" if ok else res.get("error", "FAILED"))
+
+
 def run_once(
     config,
     now=None,
@@ -1299,22 +1378,9 @@ def run_once(
     else:
         if alerts_to_send:
             alert_text = format_alert_message(host_label, now, alerts_to_send, len(all_issues))
-            if tg_env["enabled"]:
-                if tg_env["missing_keys"]:
-                    tg_alert_status = "missing_credentials"
-                else:
-                    res = telegram_sender(
-                        tg_cfg.get("api_base", "https://api.telegram.org"),
-                        tg_env["token"],
-                        tg_env["chat_id"],
-                        alert_text,
-                        timeout=float(tg_cfg.get("timeout_seconds", 10)),
-                    )
-                    delivered_alerts = bool(res.get("ok"))
-                    tg_alert_status = "sent" if delivered_alerts else res.get("error", "FAILED")
-            else:
-                tg_alert_status = "disabled"
-                delivered_alerts = True
+            delivered_alerts, tg_alert_status = _dispatch_telegram(
+                tg_env, tg_cfg, alert_text, telegram_sender
+            )
             if desktop_enabled:
                 osascript_sender(
                     f"{host_label} 正式機告警",
@@ -1323,22 +1389,9 @@ def run_once(
 
         if recoveries_to_send:
             rec_text = format_recovery_message(host_label, now, recoveries_to_send)
-            if tg_env["enabled"]:
-                if tg_env["missing_keys"]:
-                    tg_recovery_status = "missing_credentials"
-                else:
-                    res = telegram_sender(
-                        tg_cfg.get("api_base", "https://api.telegram.org"),
-                        tg_env["token"],
-                        tg_env["chat_id"],
-                        rec_text,
-                        timeout=float(tg_cfg.get("timeout_seconds", 10)),
-                    )
-                    delivered_recoveries = bool(res.get("ok"))
-                    tg_recovery_status = "sent" if delivered_recoveries else res.get("error", "FAILED")
-            else:
-                tg_recovery_status = "disabled"
-                delivered_recoveries = True
+            delivered_recoveries, tg_recovery_status = _dispatch_telegram(
+                tg_env, tg_cfg, rec_text, telegram_sender
+            )
             if desktop_enabled:
                 osascript_sender(
                     f"{host_label} 正式機恢復",

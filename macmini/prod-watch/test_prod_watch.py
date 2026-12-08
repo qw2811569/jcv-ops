@@ -459,6 +459,60 @@ class ImapProducerTests(unittest.TestCase):
             self.assertIn("imap:producer:stale", keys3)
             self.assertIn("imap:producer:receipt_stale", keys3)
 
+    def test_imap_launch_stops_after_attempts_and_mtime_cap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            now = datetime(2026, 12, 8, 14, 0, tzinfo=timezone.utc)
+            cfg = make_base_config(root)
+            write_healthy_imap(root, now)
+            launchd_rep = {"services": {"tw.jcv.imap-backup": {"loaded": True, "last_exit_code": 0, "ok": True}}}
+
+            # Newer launcher-stage STOPs after historical LOCAL_PUBLISHED attempt must trigger consecutive_stop
+            launches = root / "imap-logs" / "launches"
+            for offset_min, code in ((30, "G-DATA-02"), (15, "G-DATA-03")):
+                ts = (now - timedelta(minutes=offset_min)).isoformat(timespec="seconds")
+                fname = ts.replace(":", "-") + f"-live-{offset_min}.json"
+                (launches / fname).write_text(
+                    json.dumps({"schema": "imap.macos-launch/v1", "mode": "live", "status": "STOP", "reasonCode": code, "startedAt": ts, "finishedAt": ts}),
+                    encoding="utf-8",
+                )
+            rep, issues = PW.check_imap(cfg, launchd_rep, now)
+            self.assertEqual(rep["consecutive_stops"], 2)
+            self.assertIn("imap:producer:consecutive_stop", [i["key"] for i in issues])
+
+            # When attempts exceed MAX_ATTEMPT_FILES, newest mtime UUIDs (e.g. ff...) must win over older 00... UUIDs
+            for f in launches.glob("*.json"):
+                f.unlink()
+            attempts = root / "imap-data" / "runs" / "attempts"
+            for f in attempts.glob("*.json"):
+                f.unlink()
+            old_aid = "00000000-0000-4000-8000-000000000001"
+            new_aid = "ffffffff-ffff-4fff-8fff-ffffffffffff"
+            old_ts = (now - timedelta(hours=80)).isoformat(timespec="seconds")
+            new_ts = (now - timedelta(hours=1)).isoformat(timespec="seconds")
+            for aid, ts, st_val, mtime_off in (
+                (old_aid, old_ts, "STOP", 1000.0),
+                (new_aid, new_ts, "LOCAL_PUBLISHED", 2000.0),
+            ):
+                p1 = attempts / f"{aid}-start.json"
+                p2 = attempts / f"{aid}-finish.json"
+                p1.write_text(json.dumps({"schema": "imap.attempt/v1", "attemptId": aid, "startedAt": ts, "state": "started", "scheduled": True, "historicalReplay": False}), encoding="utf-8")
+                p2.write_text(json.dumps({"schema": "imap.attempt/v1", "attemptId": aid, "startedAt": ts, "state": "finished", "finishedAt": ts, "report": {"status": st_val, "reasonCode": "OK"}}), encoding="utf-8")
+                os.utime(str(p1), (mtime_off, mtime_off))
+                os.utime(str(p2), (mtime_off, mtime_off))
+            (root / "imap-data" / "site" / "status.json").write_text(
+                json.dumps({"schema": "imap.status/v1", "status": "normal", "reasonCode": "OK", "consecutiveFailures": 0, "lastAttemptAt": new_ts}),
+                encoding="utf-8",
+            )
+            orig_max = PW.MAX_ATTEMPT_FILES
+            PW.MAX_ATTEMPT_FILES = 2
+            try:
+                rep2, issues2 = PW.check_imap(cfg, launchd_rep, now)
+            finally:
+                PW.MAX_ATTEMPT_FILES = orig_max
+            self.assertEqual(rep2["consecutive_stops"], 0)
+            self.assertEqual(issues2, [])
+
 
 class TelegramDedupeThrottleRecoveryAndSecurityTests(unittest.TestCase):
     def test_dedupe_6h_throttle_recovery_and_no_secret_leak(self):
@@ -657,6 +711,71 @@ class TelegramDedupeThrottleRecoveryAndSecurityTests(unittest.TestCase):
             gw_srv.shutdown()
             gw_srv.server_close()
 
+    def test_missing_env_file_retries_and_env_parsing_rules(self):
+        fake_token = "444444:ENV_RETRY_TOKEN"
+        fake_chat = "77665544"
+        tg_state = {"status": 200, "ok": True, "calls": []}
+        tg_srv, _ = start_telegram_server(fake_token, tg_state)
+        gw_srv, _ = start_gateway_server()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                cfg = make_base_config(root, port=gw_srv.server_port, api_base=f"http://127.0.0.1:{tg_srv.server_port}")
+                now = datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc)
+                write_healthy_imap(root, now)
+                vols = {
+                    str(root / "vol-data"): make_statvfs(total_gib=200, used_gib=100, avail_gib=100),
+                    str(root / "vol-projects"): make_statvfs(total_gib=500, used_gib=100, avail_gib=400),
+                }
+                broken = {
+                    "tw.jcv.course-site.gateway": {"pid": 100, "list_status": 0, "state": "running", "runs": 1, "print_pid": 100, "last_exit": "0"},
+                    "tw.jcv.imap-backup": {"pid": None, "list_status": 75, "state": "not running", "runs": 1, "last_exit": "75"},
+                }
+                # Missing env file must report env_missing (not disabled) and retry once env appears
+                r0 = PW.run_once(
+                    cfg,
+                    now=now,
+                    uid=501,
+                    run_cmd=make_fake_launchctl(broken),
+                    statvfs_fn=lambda p: vols[str(p)],
+                    ismount_fn=lambda p: True,
+                    exists_fn=lambda p: True,
+                    osascript_sender=lambda t, b: True,
+                    sample_caches_fn=lambda now=None, primary_metrics=None: {"at_utc": PW.format_iso_utc(now), "free_bytes": primary_metrics["avail_bytes"]},
+                )
+                self.assertEqual(r0["telegram"]["alert_status"], "env_missing")
+
+                # Inline comment + later override semantics
+                (root / "runtime.env").write_text(
+                    f"TELEGRAM_ALERT_ENABLED=false\n"
+                    f"TELEGRAM_ALERT_ENABLED=true # ops enabled\n"
+                    f"TELEGRAM_BOT_TOKEN='{fake_token}' # token\n"
+                    f"TELEGRAM_CHAT_ID={fake_chat} # chat\n",
+                    encoding="utf-8",
+                )
+                r1 = PW.run_once(
+                    cfg,
+                    now=now + timedelta(minutes=15),
+                    uid=501,
+                    run_cmd=make_fake_launchctl(broken),
+                    statvfs_fn=lambda p: vols[str(p)],
+                    ismount_fn=lambda p: True,
+                    exists_fn=lambda p: True,
+                    osascript_sender=lambda t, b: True,
+                    sample_caches_fn=lambda now=None, primary_metrics=None: {"at_utc": PW.format_iso_utc(now), "free_bytes": primary_metrics["avail_bytes"]},
+                )
+                self.assertEqual(r1["telegram"]["alert_status"], "sent")
+                self.assertEqual(len(tg_state["calls"]), 1)
+
+                # send_telegram rejects non-loopback http:// and malformed port
+                self.assertEqual(PW.send_telegram("http://example.com", fake_token, fake_chat, "hi")["error"], "INVALID_API_BASE")
+                self.assertEqual(PW.send_telegram("http://127.0.0.1:badport", fake_token, fake_chat, "hi")["error"], "INVALID_API_BASE")
+        finally:
+            tg_srv.shutdown()
+            tg_srv.server_close()
+            gw_srv.shutdown()
+            gw_srv.server_close()
+
     def test_telegram_disabled_still_notifies_osascript_and_tracks_state(self):
         fake_token = "555555:DISABLED_TOKEN"
         fake_chat = "99887766"
@@ -782,6 +901,7 @@ class TelegramDedupeThrottleRecoveryAndSecurityTests(unittest.TestCase):
                 )
                 self.assertEqual(run_res.returncode, 0, run_res.stderr)
                 run_data = json.loads(run_res.stdout)
+                self.assertEqual(run_data["issues"], ["imap:producer:receipt_missing"])
                 self.assertEqual(run_data["telegram"]["alert_status"], "sent")
                 self.assertEqual(len(tg_state["calls"]), 1)
                 self.assertNotIn(fake_token, run_res.stdout + run_res.stderr)

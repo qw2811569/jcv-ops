@@ -117,7 +117,7 @@ launchctl print "gui/$UID_NUM/com.jiucai.mac-disk-watch" | grep -E 'state =|runs
 
 ## 自然驗收點
 
-1. **立即唯讀驗證（不發通知）**：
+1. **立即寫入狀態驗證（不發通知）**：
    ```sh
    /usr/bin/python3 -I "$DEST/prod_watch.py" --config "$DEST/config.json" --no-notify
    ls -la "$HOME/Library/Logs/jiucai-disk-watch/prod-watch-state.json"
@@ -160,4 +160,4 @@ launchctl print "gui/$UID_NUM/com.jiucai.mac-disk-watch" | grep -E 'state =|last
 - `com.q002.mcp-bridge`：待確認是否列為正式服務的 `INTERNAL_APP`。
 - 第三方代理（Adobe、GoogleUpdater）。
 
-後續若停用或新增正式排程，直接編輯 `/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/config.json`（經 PR 審核更新），無需改動 launchd plist。
+後續若停用或新增正式排程，請先經 `jcv-ops` 的 PR 審核更新 `macmini/prod-watch/config.json`，再依換版步驟佈署到 `/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/config.json`，無需改動 launchd plist。
