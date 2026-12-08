@@ -1290,47 +1290,84 @@ class RuntimeLayout(Case):
             self.assertEqual((code, payload.get('reasonCode')), (1, 'path_not_on_checked_mount'), out)
         self.assertFalse(self.rt_lock.exists())
 
+        # '/' 被 canonical 擋下；即使 mounts 列出 VOLUMES_ROOT（如 /Volumes）或其上層目錄（如 self.root），也不得涵蓋 /Volumes/... 下的任何路徑。
+        slash_cfg = self.rt_config(mounts=[
+            {'path': str(self.recovery_vol), 'volumeUUID': self.recovery_uuid},
+            {'path': '/', 'volumeUUID': '00000000-0000-0000-0000-000000000000'},
+        ])
+        self.assertEqual(self.run_rt('check-config', '--config', str(slash_cfg))[1].get('reasonCode'), 'config_path_mount')
+
+        for ancestor in (self.root, self.volumes):
+            with self.subTest(ancestor=str(ancestor)):
+                self.mount_map[ancestor] = '00000000-0000-0000-0000-000000000000'
+                anc_cfg = self.rt_config(mounts=[
+                    {'path': str(self.recovery_vol), 'volumeUUID': self.recovery_uuid},
+                    {'path': str(ancestor), 'volumeUUID': '00000000-0000-0000-0000-000000000000'},
+                ])
+                for cmd in ('check-config', 'run'):
+                    code, payload, out = self.run_rt(cmd, '--config', str(anc_cfg))
+                    self.assertEqual((code, payload.get('reasonCode')), (1, 'path_not_on_checked_mount'), out)
+        self.assertFalse(self.rt_lock.exists())
+
         # 即使程式與設定、lock 都在內碟，只要 key 或 knownHosts 落在未納管的 /Volumes 卷下也必須拒跑。
         self.app.VOLUMES_ROOT = self.volumes
         self.app.is_mount = lambda path: Path(path) in self.mount_map
         self.app.volume_info = lambda path: {'MountPoint': str(path), 'VolumeUUID': self.mount_map[Path(path)]}
         local_lock = self.root / 'local-lock/run.lock'
+        base_local = {
+            'schema': 'jcv.imap-backup-macos/v1',
+            'exports': str(self.exports),
+            'data': str(self.data),
+            'ledger': str(self.ledger),
+            'mounts': [{'path': str(self.recovery_vol), 'volumeUUID': self.recovery_uuid}],
+            'spool': str(self.spool),
+            'state': str(self.state),
+            'lock': str(local_lock),
+            'key': str(self.root / 'keys/deploy_key'),
+            'knownHosts': str(HERE / 'known_hosts.github'),
+            'remote': str(self.remote),
+            'dailyGate': None,
+        }
         for field, value in (('key', str(self.rt_key)), ('knownHosts', str(self.rt_known))):
             with self.subTest(field=field):
                 local_cfg = self.root / f'local-{field}.json'
-                payload_cfg = {
-                    'schema': 'jcv.imap-backup-macos/v1',
-                    'exports': str(self.exports),
-                    'data': str(self.data),
-                    'ledger': str(self.ledger),
-                    'mounts': [{'path': str(self.recovery_vol), 'volumeUUID': self.recovery_uuid}],
-                    'spool': str(self.spool),
-                    'state': str(self.state),
-                    'lock': str(local_lock),
-                    'key': str(self.root / 'keys/deploy_key'),
-                    'knownHosts': str(HERE / 'known_hosts.github'),
-                    'remote': str(self.remote),
-                    'dailyGate': None,
-                }
-                payload_cfg[field] = value
+                payload_cfg = {**base_local, field: value}
                 local_cfg.write_text(json.dumps(payload_cfg))
                 local_cfg.chmod(0o644)
                 for cmd in ('check-config', 'run'):
                     code, result, out = self.run_rt(cmd, '--config', str(local_cfg), app=self.app)
                     self.assertEqual((code, result.get('reasonCode')), (1, 'path_not_on_checked_mount'), out)
 
+        # 獨立驗證 extra_paths=(config_path, program)：所有 config 欄位都安全，僅 config_path 或僅 program 位於未納管卷。
+        vol_only_cfg = self.runtime_dir / 'only-cfg.json'
+        vol_only_cfg.write_text(json.dumps(base_local))
+        vol_only_cfg.chmod(0o644)
+        for cmd in ('check-config', 'run'):
+            code, result, out = self.run_rt(cmd, '--config', str(vol_only_cfg), app=self.app)
+            self.assertEqual((code, result.get('reasonCode')), (1, 'path_not_on_checked_mount'), out)
+
+        local_only_cfg = self.root / 'all-safe-local.json'
+        local_only_cfg.write_text(json.dumps(base_local))
+        local_only_cfg.chmod(0o644)
+        for cmd in ('check-config', 'run'):
+            code, result, out = self.run_rt(cmd, '--config', str(local_only_cfg))
+            self.assertEqual((code, result.get('reasonCode')), (1, 'path_not_on_checked_mount'), out)
+
     def test_runtime_mount_missing_or_wrong_uuid_blocks_before_lock_creation(self):
         self.batch()
-        cfg = self.rt_config()
+        nested_lock = self.runtime_dir / 'nested-lock-dir/run.lock'
+        cfg = self.rt_config(lock=str(nested_lock))
         self.mount_map.pop(self.projects_vol)
         code, result, out = self.run_rt('run', '--config', str(cfg))
         self.assertEqual((code, result.get('reasonCode')), (1, 'mount_missing'), out)
-        self.assertFalse(self.rt_lock.exists())
+        self.assertFalse(nested_lock.parent.exists())
+        self.assertFalse(nested_lock.exists())
 
         self.mount_map[self.projects_vol] = '99999999-8888-7777-6666-555555555555'
         code, result, out = self.run_rt('run', '--config', str(cfg))
         self.assertEqual((code, result.get('reasonCode')), (1, 'mount_identity_mismatch'), out)
-        self.assertFalse(self.rt_lock.exists())
+        self.assertFalse(nested_lock.parent.exists())
+        self.assertFalse(nested_lock.exists())
 
     def test_known_hosts_validation_in_push_and_check_config(self):
         self.batch()
@@ -1363,6 +1400,11 @@ class RuntimeLayout(Case):
         self.rt_known.chmod(0o644)
         code, chk, out = self.run_rt('check-config', '--config', str(cfg))
         self.assertEqual((code, chk.get('status'), chk.get('knownHostsEntries')), (0, 'CONFIG_OK', 2), out)
+
+        from unittest import mock
+        with mock.patch.object(self.rt_app, 'read_small', side_effect=PermissionError(1, 'Operation not permitted')):
+            with self.assertRaises(PermissionError):
+                self.rt_app.check_known_hosts(self.rt_known)
 
     def test_config_rejects_duplicate_mounts_and_key_or_known_hosts_overlap(self):
         dup = self.rt_config(mounts=[

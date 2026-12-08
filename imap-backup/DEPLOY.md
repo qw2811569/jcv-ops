@@ -76,6 +76,8 @@ ls -la "$OLD_PROG"
 ### 3.3 確認雙卷掛載、取得兩個 `VolumeUUID` 並驗證無 symlink
 
 ```sh
+test "$(/usr/sbin/diskutil info -plist "$VOL_RECOVERY" | plutil -extract MountPoint raw -)" = "$VOL_RECOVERY" && echo RECOVERY_MOUNT_OK
+test "$(/usr/sbin/diskutil info -plist "$VOL_PROJECTS" | plutil -extract MountPoint raw -)" = "$VOL_PROJECTS" && echo PROJECTS_MOUNT_OK
 RECOVERY_UUID=$(/usr/sbin/diskutil info -plist "$VOL_RECOVERY" | plutil -extract VolumeUUID raw -)
 PROJECTS_UUID=$(/usr/sbin/diskutil info -plist "$VOL_PROJECTS" | plutil -extract VolumeUUID raw -)
 echo "RECOVERY_UUID=$RECOVERY_UUID"
@@ -83,7 +85,7 @@ echo "PROJECTS_UUID=$PROJECTS_UUID"
 test "$(/usr/bin/python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$VOL_PROJECTS/runtime")" = "$VOL_PROJECTS/runtime" && echo RUNTIME_REALPATH_OK
 ```
 
-預期：印出兩組標準 UUID（`8-4-4-4-12` 大寫十六進位）及 `RUNTIME_REALPATH_OK`。
+預期：印出 `RECOVERY_MOUNT_OK`、`PROJECTS_MOUNT_OK`、兩組標準 UUID（`8-4-4-4-12` 大寫十六進位）及 `RUNTIME_REALPATH_OK`。若 `/Volumes/...` 只是未掛載的空目錄，`MountPoint` 不會等於該路徑，必須停下掛卷。
 
 ### 3.4 唯讀檢查現行 `config.json`、`deploy_key` 權限與 `known_hosts` 完整性
 
@@ -123,7 +125,7 @@ UID_NUM=$(id -u)
 BACKUP_DIR="$LOGDIR/plist-backups"
 mkdir -p "$BACKUP_DIR"
 chmod 0700 "$BACKUP_DIR"
-cp -p "$AGENT" "$BACKUP_DIR/tw.jcv.imap-backup.plist.pre-runtime"
+test ! -e "$BACKUP_DIR/tw.jcv.imap-backup.plist.pre-runtime" && cp -p "$AGENT" "$BACKUP_DIR/tw.jcv.imap-backup.plist.pre-runtime"
 launchctl bootout "gui/$UID_NUM/tw.jcv.imap-backup"
 /usr/bin/python3 -c 'import fcntl,os,sys; fd=os.open(sys.argv[1], os.O_RDONLY); fcntl.flock(fd, fcntl.LOCK_EX|fcntl.LOCK_NB); print("OLD_LOCK_FREE")' "$OLD_PROG/run.lock"
 ```
@@ -232,7 +234,7 @@ cat "$STATE/receipts/$LATEST_RECEIPT"
 /usr/bin/plutil -lint "$OPS_REPO/imap-backup/macos/tw.jcv.imap-backup.plist"
 install -m 0644 "$OPS_REPO/imap-backup/macos/tw.jcv.imap-backup.plist" "$AGENT"
 launchctl bootstrap "gui/$UID_NUM" "$AGENT"
-launchctl print "gui/$UID_NUM/tw.jcv.imap-backup" | grep -E 'state =|program =|Hour|Minute|last exit code ='
+launchctl print "gui/$UID_NUM/tw.jcv.imap-backup" | grep -E 'state =|program =|macos-backup\.py|config\.json|Hour|Minute|last exit code ='
 ```
 
 預期：`plutil` 回 `OK`；`launchctl print` 顯示程式與設定均已指向 `/Volumes/JCV-Projects/runtime/imap-backup/`，排程仍為 `17:05` 與 `23:20`。
@@ -260,16 +262,25 @@ launchctl print "gui/$UID_NUM/tw.jcv.imap-backup" | grep -E 'state =|runs =|last
 ## 7. 自然驗收窗與舊目錄收尾
 
 1. **自然驗收窗（連續 2 場，台北時間下一個 `17:05` 與 `23:20`）**：
-   兩場過後各自檢查：
+   兩場過後各自開終端機執行（先重設變數，不依賴先前的 shell 工作階段）：
    ```sh
+   NEW_PROG=/Volumes/JCV-Projects/runtime/imap-backup
+   OLD_PROG="$HOME/Library/Application Support/jcv-imap-backup"
+   LOGDIR="$HOME/Library/Logs/jcv-imap-backup"
+   STATE=$(/usr/bin/python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$NEW_PROG/config.json")
+
    tail -n 40 "$LOGDIR/run.log"
    launchctl print "gui/$(id -u)/tw.jcv.imap-backup" | grep -E 'runs =|last exit code ='
-   ls -t "$STATE/receipts" | head -3
+   LATEST_RECEIPT=$(ls -t "$STATE/receipts" | head -1)
+   cat "$STATE/receipts/$LATEST_RECEIPT"
+   /usr/bin/env -i PATH=/usr/bin:/bin HOME="$STATE" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+     GIT_SSH_COMMAND="/usr/bin/ssh -F /dev/null -i '$NEW_PROG/keys/deploy_key' -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o 'UserKnownHostsFile=\"$NEW_PROG/known_hosts\"'" \
+     /usr/bin/git -C "$STATE/repo" ls-remote origin refs/heads/data/imap-daily
    ```
    兩場皆須符合：最新收據 `runId` 對應當天 `T1705`／`T2320`、`run.log` 結尾為 `RUN_OK`、`remote verified`、收據 `head` 等於遠端 `ls-remote` SHA、`last exit code = 0`。
 
 2. **舊目錄改名留存（不直接刪除，保留至少 7 天）**：
-   連續 2 場自然排程通過後，再將舊目錄改名封存（若有先前記錄到在 `Application Support` 外的 OPS-52 無空白 `known_hosts` 繞法檔，確認新排程已不再引用後一併移入同封存目錄或保留備查）：
+   連續 2 場自然排程通過後，再將舊目錄改名封存（若有位於 `Application Support` 外的 OPS-52 無空白 `known_hosts` 繞法檔，**7 天保留期內維持原位不動**，避免回退時舊 `config.json` 找不到該檔；期滿確認不需回退後再另行清理）：
    ```sh
    mv "$OLD_PROG" "$OLD_PROG.retired-$(date +%Y%m%d)"
    ```
@@ -294,7 +305,7 @@ pgrep -fl 'macos-backup.py' || echo NO_ACTIVE_BACKUP_PROC
 
 ```sh
 # 若第 7 節已將舊目錄改名，先移回原位
-RETIRED=$(ls -dt "$OLD_PROG".retired-* 2>/dev/null | head -1)
+RETIRED=$(find "$(dirname "$OLD_PROG")" -maxdepth 1 -type d -name 'jcv-imap-backup.retired-*' | sort -r | head -1)
 test -n "$RETIRED" && test ! -e "$OLD_PROG" && mv "$RETIRED" "$OLD_PROG"
 
 cp -p "$BACKUP_PLIST" "$AGENT"

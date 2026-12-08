@@ -346,7 +346,10 @@ def check_mount(mount):
 
 
 def matching_mount(path, mounts):
-    matches = [m for m in mounts if inside(path, m['path'])]
+    candidates = mounts
+    if path.is_relative_to(VOLUMES_ROOT):
+        candidates = [m for m in mounts if m['path'] != VOLUMES_ROOT and m['path'].is_relative_to(VOLUMES_ROOT)]
+    matches = [m for m in candidates if inside(path, m['path'])]
     return max(matches, key=lambda m: len(m['path'].parts)) if matches else None
 
 
@@ -388,6 +391,8 @@ def check_known_hosts(path):
             'known_hosts_invalid')
     try:
         text = read_small(path, 64 * 1024).decode('utf-8')
+    except PermissionError:
+        raise
     except (OSError, UnicodeDecodeError, RuntimeError):
         raise RuntimeError('known_hosts_invalid')
     entries = [line.strip() for line in text.splitlines()
