@@ -44,13 +44,13 @@ bash "$HOME/Downloads/jcv-ops-main/macmini/check.sh"
 
 `PASS` 旁會顯示版本、分支、記憶體或剩餘磁碟。基本項目出現 `MISSING` 時，依該行補裝、登入或核對分支，再跑一次。GitHub 登入會放在最後查，需要連網。若你已經在做事的分支，請先確認手上的修改，檢查只會回報分支差異。
 
-| 放在哪裡 | 預設分支 | 中文入口 |
-| --- | --- | --- |
-| `~/app/test`（持倉看板） | `main` | `~/app/持倉看板` |
-| `~/app/jcv-podcast` | `migration/podcast-standalone-20261007` | `~/app/韭菜之聲` |
-| `~/app/jcv-courses` | `migration/standalone-20261007` | `~/app/課程與互動教學` |
-| `~/app/jcv-self-media` | `main` | 直接用原目錄 |
-| `~/app/jcv-ops` | `main` | 直接用原目錄 |
+| 放在哪裡 | GitHub repo | 預設分支 | 中文入口 |
+| --- | --- | --- | --- |
+| `~/app/test`（持倉看板） | `qw2811569/portfolio-dashboard` | `main` | `~/app/持倉看板` |
+| `~/app/jcv-podcast` | `qw2811569/jcv-podcast` | `migration/podcast-standalone-20261007` | `~/app/韭菜之聲` |
+| `~/app/jcv-courses` | `qw2811569/jcv-courses-v2` | `migration/standalone-20261007` | `~/app/課程與互動教學` |
+| `~/app/jcv-self-media` | `qw2811569/jcv-self-media` | `main` | 直接用原目錄 |
+| `~/app/jcv-ops` | `qw2811569/jcv-ops` | `main` | 直接用原目錄 |
 
 P2 已封存，安裝包只下載表內五個專案。
 

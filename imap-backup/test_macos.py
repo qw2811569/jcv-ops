@@ -61,6 +61,10 @@ class Case(unittest.TestCase):
         self.program = self.root / 'program' / 'macos-backup.py'
         self.program.parent.mkdir()
         self.program.write_text(source.replace(PROD_REMOTE, 'REMOTES = {%r}' % str(self.remote)))
+        self.program.chmod(0o644)
+        self.known_hosts = self.root / 'known_hosts.github'
+        self.known_hosts.write_text((HERE / 'known_hosts.github').read_text())
+        self.known_hosts.chmod(0o644)
         self.app = load(self.program, 'macos_backup_copy')
         self.app.REQUIRE_DARWIN = False
         self.app.taipei = lambda: True
@@ -99,7 +103,7 @@ class Case(unittest.TestCase):
         value = {'schema': 'jcv.imap-backup-macos/v1', 'exports': str(self.exports), 'data': str(self.data),
                  'ledger': str(self.ledger), 'mounts': [{'path': str(self.root / 'vol'), 'volumeUUID': self.uuid}],
                  'spool': str(self.spool), 'state': str(self.state), 'lock': str(self.root / 'lock/run.lock'),
-                 'key': str(self.root / 'keys/deploy_key'), 'knownHosts': str(HERE / 'known_hosts.github'),
+                 'key': str(self.root / 'keys/deploy_key'), 'knownHosts': str(self.known_hosts),
                  'remote': str(self.remote), 'dailyGate': None}
         value.update(change)
         path = self.root / 'config.json'
@@ -1324,7 +1328,7 @@ class RuntimeLayout(Case):
             'state': str(self.state),
             'lock': str(local_lock),
             'key': str(self.root / 'keys/deploy_key'),
-            'knownHosts': str(HERE / 'known_hosts.github'),
+            'knownHosts': str(self.known_hosts),
             'remote': str(self.remote),
             'dailyGate': None,
         }
@@ -1434,6 +1438,48 @@ class RuntimeLayout(Case):
         self.assertFalse(self.rt_lock.exists())
         self.assertFalse((self.state / 'claims').exists())
         self.assertFalse((self.state / 'receipts').exists())
+
+
+class RepoLocation(Case):
+    """JO-5：repo 位於 /Volumes/<某卷>/... 底下時，隔離測試不綁 repo 位置，且正式檢查不放寬。"""
+
+    def test_repo_under_volumes_root_still_passes_without_relaxing_mount_check(self):
+        from unittest import mock
+
+        fake_volumes = self.root / 'Volumes'
+        fake_repo = fake_volumes / 'JCV-Projects' / 'app' / 'jcv-ops' / 'imap-backup'
+        fake_repo.mkdir(parents=True)
+        shutil.copyfile(HERE / 'macos-backup.py', fake_repo / 'macos-backup.py')
+        (fake_repo / 'macos-backup.py').chmod(0o644)
+        shutil.copyfile(HERE / 'known_hosts.github', fake_repo / 'known_hosts.github')
+        (fake_repo / 'known_hosts.github').chmod(0o644)
+
+        class _Probe(Case):
+            def runTest(self):
+                pass
+
+        with mock.patch.object(sys.modules[__name__], 'HERE', fake_repo):
+            probe = _Probe()
+            probe.setUp()
+            self.addCleanup(probe.doCleanups)
+            probe.app.VOLUMES_ROOT = fake_volumes
+            probe.batch()
+
+            cfg_path = probe.config()
+            cfg_data = json.loads(cfg_path.read_text())
+            self.assertFalse(Path(cfg_data['knownHosts']).is_relative_to(fake_volumes))
+            self.assertFalse(probe.program.is_relative_to(fake_volumes))
+
+            code, chk, out = probe.run_app('check-config', '--config', str(cfg_path))
+            self.assertEqual((code, chk.get('status')), (0, 'CONFIG_OK'), out)
+            code, res, out = probe.run_once()
+            self.assertEqual((code, res.get('status')), (0, 'RUN_OK'), out)
+
+            # 負面驗證：設定若指向未納管掛載卷底下的 repo 檔案，正式檢查仍必拒跑。
+            unchecked_cfg = probe.config(knownHosts=str(fake_repo / 'known_hosts.github'))
+            for cmd in ('check-config', 'run'):
+                code, payload, out = probe.run_app(cmd, '--config', str(unchecked_cfg))
+                self.assertEqual((code, payload.get('reasonCode')), (1, 'path_not_on_checked_mount'), out)
 
 
 if __name__ == '__main__':

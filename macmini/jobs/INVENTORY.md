@@ -76,7 +76,7 @@
   - `StartInterval`：`900`，`RunAtLoad`：`true`
   - 日誌：`~/jcv-jobs/logs/main-ci-red.log`
 - **呼叫腳本與動作**：
-  - `~/jcv-jobs/monitor/main-ci-red.sh`：每 15 分鐘透過 `gh api` 檢查 `qw2811569/{portfolio-dashboard,jcv-podcast,jcv-courses,jcv-self-media,jcv-ops}` 五個 repo 預設分支最新 commit 的 `push`/`workflow_dispatch` workflow 結果（區分 `RED`/`PENDING`/`NONE`/`GREEN`，同一 commit 只報一次，轉綠時報一次恢復），並額外檢查各 repo 預設分支最新一次 `completed` 的 `schedule`（夜跑）執行是否失敗。
+  - `~/jcv-jobs/monitor/main-ci-red.sh`：每 15 分鐘透過 `gh api` 檢查 `qw2811569/{portfolio-dashboard,jcv-podcast,jcv-courses,jcv-self-media,jcv-ops}` 五個 repo 預設分支最新 commit 的 `push`/`workflow_dispatch` workflow 結果（區分 `RED`/`PENDING`/`NONE`/`GREEN`，同一 commit 只報一次，轉綠時報一次恢復），並額外檢查各 repo 預設分支最新一次 `completed` 的 `schedule`（夜跑）執行是否失敗。（2026-12-09 更新：課程正本換成公開庫 `qw2811569/jcv-courses-v2`，mac-mini 正式版 `macmini/jobs/main-ci-red/main_ci_red.py` 改監控 `jcv-courses-v2`；舊私有庫 `jcv-courses` Actions 已停用，僅保留 `imap-backup` 推送 `data/imap-daily`。）
 - **讀寫路徑**：
   - 讀：GitHub API、`~/jcv-jobs/monitor/main-ci-red.state`
   - 寫：`~/jcv-jobs/monitor/main-ci-red.state`、`~/jcv-jobs/logs/main-ci-red.log`
