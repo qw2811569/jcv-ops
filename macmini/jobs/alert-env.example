@@ -1,0 +1,8 @@
+# mac-mini jcv-ops 告警與 GitHub 只讀設定範本（請勿將填好值的 .env 提交進 Git）
+# 實際正式檔請放在：~/.config/jcv-ops/alert.env（chmod 600，目錄 ~/.config/jcv-ops chmod 700）
+# 只填入鍵名與對應正式值，切勿使用個人開發帳號或測試 token。
+
+TELEGRAM_BOT_TOKEN=
+TELEGRAM_CHAT_ID=
+# 若 mac-mini 已有 gh auth login（只讀權限），GITHUB_TOKEN 可留空；若改用專用 read-only token 則填此鍵：
+GITHUB_TOKEN=
