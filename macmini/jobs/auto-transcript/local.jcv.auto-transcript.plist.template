@@ -34,7 +34,7 @@
     <key>JCV_DRIVE_CREDENTIALS</key>
     <string>/Users/chenkuichen/.config/jcv/podcast-drive/oauth.json</string>
     <key>JCV_WHISPER_PYTHON</key>
-    <string>/Volumes/JCV-Projects/runtime/jcv-podcast/.venv-asr/bin/python</string>
+    <string>/Users/chenkuichen/.whisper-venv/bin/python</string>
     <key>JCV_NODE_BIN</key>
     <string>/Users/chenkuichen/.nvm/versions/node/v24.13.1/bin/node</string>
   </dict>

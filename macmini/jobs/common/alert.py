@@ -131,10 +131,10 @@ def load_env_file(path: str | Path | None = None, *, allowed_keys: frozenset[str
 
 def load_json_or_default(path: Path, default):
     """Read JSON from path, returning default if missing."""
-    if not path.exists():
-        return default
     if path.is_symlink():
         raise ValueError(f"unsafe_symlink_state:{path}")
+    if not path.exists():
+        return default
     return json.loads(path.read_text(encoding="utf-8"))
 
 
@@ -185,6 +185,7 @@ def _send_telegram(token: str, chat_id: str, text: str, api_base: str, timeout: 
                 return "sent", None
             return "failed", f"HTTP_{resp.status}_OK_{data.get('ok') if isinstance(data, dict) else False}"
     except urllib.error.HTTPError as exc:
+        exc.close()
         return "failed", f"HTTP_{exc.code}"
     except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as exc:
         return "failed", redact_secrets(type(exc).__name__, [token])

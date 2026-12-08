@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import types
 import unittest
 import urllib.parse
 
@@ -24,7 +26,7 @@ sys.path.insert(0, str(JOBS_ROOT / "deploy-drift"))
 sys.path.insert(0, str(JOBS_ROOT / "main-ci-red"))
 sys.path.insert(0, str(JOBS_ROOT / "auto-transcript"))
 
-from common.alert import UnsafeEndpointError, UnsafeEnvFileError, allowed_endpoint, load_env_file, send_alert
+from common.alert import UnsafeEndpointError, UnsafeEnvFileError, allowed_endpoint, load_env_file, load_json_or_default, send_alert
 from common.github_api import GitHubClient
 import deploy_drift
 import main_ci_red
@@ -94,6 +96,12 @@ class AlertAndGitHubTests(unittest.TestCase):
         sym.symlink_to(env_file)
         with self.assertRaises(UnsafeEnvFileError):
             load_env_file(sym)
+
+    def test_load_json_or_default_rejects_dangling_symlink(self):
+        dangling = self.root / "dangling.json"
+        dangling.symlink_to(self.root / "does-not-exist.json")
+        with self.assertRaises(ValueError):
+            load_json_or_default(dangling, {})
 
     def test_send_alert_writes_jsonl_and_pushes_to_loopback_telegram(self):
         received = []
@@ -720,6 +728,86 @@ Path(sys.argv[2]).write_text(json.dumps({
         result = auto_transcript.convert_s2twp(["第一行\r\n換行", "第二行", ""], str(stub))
         self.assertEqual(result, ["第一行 換行", "第二行", ""])
 
+    def test_convert_s2twp_via_whisper_python_module_and_inprocess(self):
+        # 1. Subprocess via whisper_python with fake opencc supporting s2twp.json
+        pkg_dir = self.root / "py_opencc_json"
+        pkg_dir.mkdir()
+        (pkg_dir / "opencc.py").write_text(
+            "class OpenCC:\n"
+            "    def __init__(self, cfg):\n"
+            "        assert cfg == 's2twp.json'\n"
+            "    def convert(self, s):\n"
+            "        return s.replace('软件', '軟體')\n",
+            encoding="utf-8",
+        )
+        wrapper_py = self.root / "fake_whisper_python.sh"
+        wrapper_py.write_text(
+            f"#!/bin/sh\nPYTHONPATH='{pkg_dir}' exec '{sys.executable}' \"$@\"\n",
+            encoding="utf-8",
+        )
+        os.chmod(wrapper_py, 0o755)
+        res1 = auto_transcript.convert_s2twp(
+            ["软件\r\n工程", "第二行", ""],
+            None,
+            whisper_python=str(wrapper_py),
+        )
+        self.assertEqual(res1, ["軟體 工程", "第二行", ""])
+
+        # 2. Subprocess fallback from s2twp.json to s2twp
+        pkg_dir2 = self.root / "py_opencc_nojson"
+        pkg_dir2.mkdir()
+        (pkg_dir2 / "opencc.py").write_text(
+            "class OpenCC:\n"
+            "    def __init__(self, cfg):\n"
+            "        if cfg == 's2twp.json': raise FileNotFoundError(cfg)\n"
+            "        assert cfg == 's2twp'\n"
+            "    def convert(self, s):\n"
+            "        return s.replace('信息', '資訊')\n",
+            encoding="utf-8",
+        )
+        wrapper_py2 = self.root / "fake_whisper_python2.sh"
+        wrapper_py2.write_text(
+            f"#!/bin/sh\nPYTHONPATH='{pkg_dir2}' exec '{sys.executable}' \"$@\"\n",
+            encoding="utf-8",
+        )
+        os.chmod(wrapper_py2, 0o755)
+        res2 = auto_transcript.convert_s2twp(["信息"], None, whisper_python=str(wrapper_py2))
+        self.assertEqual(res2, ["資訊"])
+
+        # 3. In-process opencc module when whisper_python is empty
+        fake_mod = types.ModuleType("opencc")
+
+        class _FakeOpenCC:
+            def __init__(self, cfg):
+                self.cfg = cfg
+
+            def convert(self, s):
+                return s.replace("内存", "記憶體")
+
+        fake_mod.OpenCC = _FakeOpenCC
+        orig_mod = sys.modules.get("opencc")
+        orig_find_spec = importlib.util.find_spec
+        sys.modules["opencc"] = fake_mod
+        importlib.util.find_spec = lambda name, *a, **kw: (object() if name == "opencc" else orig_find_spec(name, *a, **kw))
+        try:
+            res3 = auto_transcript.convert_s2twp(["内存"], None, whisper_python="")
+            self.assertEqual(res3, ["記憶體"])
+        finally:
+            importlib.util.find_spec = orig_find_spec
+            if orig_mod is None:
+                sys.modules.pop("opencc", None)
+            else:
+                sys.modules["opencc"] = orig_mod
+
+        # 4. Fails closed when neither whisper_python, opencc module, nor opencc_bin exists
+        importlib.util.find_spec = lambda name, *a, **kw: (None if name == "opencc" else orig_find_spec(name, *a, **kw))
+        try:
+            with self.assertRaises(RuntimeError) as ctx:
+                auto_transcript.convert_s2twp(["測試"], None, whisper_python="")
+            self.assertEqual(str(ctx.exception), "OPENCC_UNAVAILABLE")
+        finally:
+            importlib.util.find_spec = orig_find_spec
+
     def test_partial_episode_state_refuses_orphan_transcript_md_and_throttles_alert(self):
         state_dir = self.root / "state"
         out_dir = state_dir / "out"
@@ -821,6 +909,11 @@ class TemplatesAndHygieneTests(unittest.TestCase):
                 self.assertIn("ProgramArguments", parsed)
                 if sys.platform == "darwin" and shutil.which("plutil"):
                     subprocess.run(["plutil", "-lint", str(tpl)], check=True, capture_output=True)
+                if tpl.name == "local.jcv.auto-transcript.plist.template":
+                    self.assertEqual(
+                        parsed["EnvironmentVariables"]["JCV_WHISPER_PYTHON"],
+                        "/Users/chenkuichen/.whisper-venv/bin/python",
+                    )
 
     def test_no_legacy_macbook_or_dev_paths_in_runtime_code(self):
         forbidden = ("~/jcv-jobs", "~/app/", "34-80-207-76", "jcv-code-dev", "VoiceStudio", "osascript", "hc send")

@@ -132,9 +132,15 @@ def check_repos_once(
             sched_payload = client.get_json(
                 f"repos/{owner}/{repo}/actions/runs?event=schedule&branch={branch}&status=completed&per_page=1"
             )
-            sched_runs = sched_payload.get("workflow_runs") if isinstance(sched_payload, dict) else []
+            if not isinstance(sched_payload, dict):
+                raise GitHubApiError("invalid_schedule_payload")
+            sched_runs = sched_payload.get("workflow_runs")
+            if not isinstance(sched_runs, list):
+                raise GitHubApiError("invalid_schedule_runs")
             if sched_runs:
                 latest_sched = sched_runs[0]
+                if not isinstance(latest_sched, dict):
+                    raise GitHubApiError("invalid_schedule_run_item")
                 nid = str(latest_sched.get("id") or "")
                 n_conc = str(latest_sched.get("conclusion") or "")
                 n_key = f"{repo}:{nid}"

@@ -62,6 +62,7 @@ class GitHubClient:
                     raw = resp.read()
                     return json.loads(raw.decode("utf-8"))
             except urllib.error.HTTPError as exc:
+                exc.close()
                 raise GitHubApiError(f"HTTP_{exc.code}") from None
             except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as exc:
                 raise GitHubApiError(redact_secrets(type(exc).__name__, [self.token])) from None

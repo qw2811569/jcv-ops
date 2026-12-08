@@ -37,8 +37,11 @@
    - 在 mac-mini 執行 `curl -fsS http://127.0.0.1:3000/healthz` 確認有回傳 `gitCommit`（40 碼 hex）。若實際埠號非 `3000`，在 plist 的 `DEPLOY_DRIFT_TARGET_URL` 調整為實際本機網址。
 4. **確認 `auto-transcript` 依賴工具**：
    - 確認 `~/.cache/huggingface` symlink 正常解開且內含 `faster-whisper large-v3` 模型快取。
-   - 確認哪個 Python 虛擬環境已安裝 `faster-whisper`（預設範本寫 `/Volumes/JCV-Projects/runtime/jcv-podcast/.venv-asr/bin/python`，請依實機路徑更新 plist 的 `JCV_WHISPER_PYTHON`）。
-   - 確認 `/opt/homebrew/bin/opencc` 與 `~/.nvm/versions/node/v24.13.1/bin/node` 存在；確認 `JCV_PODCAST_RUNTIME_DIR`（範本預設 `/Volumes/JCV-Projects/runtime/jcv-podcast/podcast`，若正式根使用 `formal-N` / `current` 佈局請一併調整 plist 的 `JCV_PODCAST_RUNTIME_DIR`）存在，並確認兩份 plist 範本中的 `/Users/chenkuichen` 與 mac-mini 實際 `$HOME` 一致。
+   - 確認既有 `/Users/chenkuichen/.whisper-venv/bin/python` 同時可 import `faster_whisper`（1.2.1）與 Python `opencc` 模組（mac-mini 無須安裝 `/opt/homebrew/bin/opencc` CLI 或任何新套件，範本 `JCV_WHISPER_PYTHON` 已預設為該路徑）：
+     ```bash
+     /Users/chenkuichen/.whisper-venv/bin/python -c "import faster_whisper, opencc; print('OK')"
+     ```
+   - 確認 `~/.nvm/versions/node/v24.13.1/bin/node` 存在；確認 `JCV_PODCAST_RUNTIME_DIR`（範本預設 `/Volumes/JCV-Projects/runtime/jcv-podcast/podcast`，若正式根使用 `formal-N` / `current` 佈局請一併調整 plist 的 `JCV_PODCAST_RUNTIME_DIR`）存在，並確認兩份 plist 範本中的 `/Users/chenkuichen` 與 mac-mini 實際 `$HOME` 一致。
    - 確認 `~/.config/jcv/podcast-drive/oauth.json` 為 `0600`、所在目錄為 `0700`（不讀取內容）。
 
 ---
@@ -74,7 +77,7 @@
    printf '%s\n' 78 > /Volumes/JCV-Projects/runtime/jcv-ops/state/auto-transcript/state-last-ep
    ```
    *(若在切換前 MacBook 又跑完 EP79，請改填最新完成集數)*。
-2. 安裝並依實機路徑調整 `JCV_WHISPER_PYTHON` 後檢查 plist：
+2. 複製 plist 範本並檢查格式（`JCV_WHISPER_PYTHON` 已預設 `/Users/chenkuichen/.whisper-venv/bin/python`）：
    ```bash
    cp /Volumes/JCV-Projects/runtime/jcv-ops/macmini/jobs/auto-transcript/local.jcv.auto-transcript.plist.template \
       ~/Library/LaunchAgents/local.jcv.auto-transcript.plist
@@ -89,7 +92,7 @@
      ```bash
      mkdir -p /tmp/asr-bench
      HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 \
-       <實際 JCV_WHISPER_PYTHON> -B /Volumes/JCV-Projects/runtime/jcv-ops/macmini/jobs/auto-transcript/asr_worker.py \
+       /Users/chenkuichen/.whisper-venv/bin/python -B /Volumes/JCV-Projects/runtime/jcv-ops/macmini/jobs/auto-transcript/asr_worker.py \
        <測試用單集.mp3> /tmp/asr-bench/ep78.asr-raw.json --model large-v3 --device cpu --compute-type int8 --cpu-threads 4
      ```
 4. **先停用 MacBook 舊排程、重同步最新 `state-last-ep`，再載入 mac-mini**：

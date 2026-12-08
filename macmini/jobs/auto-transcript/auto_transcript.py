@@ -10,6 +10,7 @@ import argparse
 from datetime import datetime, timezone
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -39,6 +40,16 @@ DEFAULT_PODCAST_DIR = "/Volumes/JCV-Projects/runtime/jcv-podcast/podcast"
 DEFAULT_STATE_DIR = "/Volumes/JCV-Projects/runtime/jcv-ops/state/auto-transcript"
 DEFAULT_INBOX_FOLDER_ID = "1yA7vujHM3gEFxxR0d3P0OROc8j9doVuJ"
 DEFAULT_ASR_MODEL = "large-v3"
+DEFAULT_WHISPER_PYTHON = "/Users/chenkuichen/.whisper-venv/bin/python"
+_OPENCC_PY_SCRIPT = (
+    "import json, opencc, sys\n"
+    "lines = json.loads(sys.stdin.read())\n"
+    "try:\n"
+    "    cc = opencc.OpenCC('s2twp.json')\n"
+    "except Exception:\n"
+    "    cc = opencc.OpenCC('s2twp')\n"
+    "sys.stdout.write(json.dumps([cc.convert(s) for s in lines], ensure_ascii=False))\n"
+)
 DEFAULT_PROMPT = (
     "以下是繁體中文的台灣財經節目《韭菜之聲》，主持人奎叔，內容談台股、外資、投信、"
     "八大官股、法人買賣超、族群輪動、誰先表態、選股名單、台積電、輝達、台達電、鴻海、"
@@ -106,23 +117,55 @@ def parse_feed_items(rss_bytes: bytes) -> dict[int, dict]:
     return items
 
 
-def convert_s2twp(lines: list[str], opencc_bin: str) -> list[str]:
+def convert_s2twp(lines: list[str], opencc_bin: str | None = None, *, whisper_python: str = "") -> list[str]:
     if not lines:
         return []
     sanitized = [re.sub(r"[\r\n]+", " ", line) for line in lines]
-    proc = subprocess.run(
-        [opencc_bin, "-c", "s2twp.json"],
-        input="\n".join(sanitized) + "\n",
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=60,
-    )
-    out = proc.stdout[:-1] if proc.stdout.endswith("\n") else proc.stdout
-    converted = out.split("\n")
-    if len(converted) != len(lines):
-        raise RuntimeError("OPENCC_LINE_COUNT_MISMATCH")
-    return converted
+
+    if whisper_python and Path(whisper_python).exists():
+        proc = subprocess.run(
+            [whisper_python, "-B", "-c", _OPENCC_PY_SCRIPT],
+            input=json.dumps(sanitized, ensure_ascii=False),
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"OPENCC_PYTHON_FAILED:{proc.returncode}")
+        try:
+            converted = json.loads(proc.stdout)
+        except ValueError:
+            raise RuntimeError("OPENCC_PYTHON_INVALID_JSON") from None
+        if not isinstance(converted, list) or len(converted) != len(lines) or not all(isinstance(x, str) for x in converted):
+            raise RuntimeError("OPENCC_LINE_COUNT_MISMATCH")
+        return converted
+
+    if importlib.util.find_spec("opencc") is not None:
+        import opencc  # type: ignore
+
+        try:
+            cc = opencc.OpenCC("s2twp.json")
+        except Exception:
+            cc = opencc.OpenCC("s2twp")
+        return [cc.convert(s) for s in sanitized]
+
+    if opencc_bin and Path(opencc_bin).exists():
+        proc = subprocess.run(
+            [opencc_bin, "-c", "s2twp.json"],
+            input="\n".join(sanitized) + "\n",
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=60,
+        )
+        out = proc.stdout[:-1] if proc.stdout.endswith("\n") else proc.stdout
+        converted = out.split("\n")
+        if len(converted) != len(lines):
+            raise RuntimeError("OPENCC_LINE_COUNT_MISMATCH")
+        return converted
+
+    raise RuntimeError("OPENCC_UNAVAILABLE")
 
 
 def _srt_timestamp(seconds_val: float) -> str:
@@ -273,9 +316,7 @@ def process_episode(
             for s in raw_payload["segments"]
         ]
         if not skip_opencc:
-            if not opencc_bin or not Path(opencc_bin).exists():
-                raise RuntimeError("OPENCC_BINARY_MISSING")
-            converted = convert_s2twp([s["text"] for s in segs], opencc_bin)
+            converted = convert_s2twp([s["text"] for s in segs], opencc_bin, whisper_python=whisper_python)
             for seg, tw_text in zip(segs, converted):
                 seg["text"] = tw_text
 
@@ -529,11 +570,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out-dir", default=os.environ.get("JCV_TRANSCRIPT_OUT_DIR", ""))
     parser.add_argument("--audio-dir", default=os.environ.get("JCV_TRANSCRIPT_AUDIO_DIR", ""))
     parser.add_argument("--drive-folder-id", default=os.environ.get("JCV_DRIVE_INBOX_ID", DEFAULT_INBOX_FOLDER_ID))
-    parser.add_argument("--whisper-python", default=os.environ.get("JCV_WHISPER_PYTHON", ""))
+    parser.add_argument("--whisper-python", default=os.environ.get("JCV_WHISPER_PYTHON", DEFAULT_WHISPER_PYTHON))
     parser.add_argument("--node-bin", default=os.environ.get("JCV_NODE_BIN", shutil.which("node") or ""))
     parser.add_argument(
         "--opencc-bin",
-        default=os.environ.get("JCV_OPENCC_BIN", shutil.which("opencc") or "/opt/homebrew/bin/opencc"),
+        default=os.environ.get("JCV_OPENCC_BIN", ""),
     )
     parser.add_argument("--asr-model", default=os.environ.get("JCV_ASR_MODEL", DEFAULT_ASR_MODEL))
     parser.add_argument("--asr-command", default="", help="Optional shell-split test ASR command override")
