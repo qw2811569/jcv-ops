@@ -123,14 +123,27 @@ def _is_shell_inline_invocation(argv: list[str]) -> str | None:
         idx = 1
         while idx < len(argv):
             token = argv[idx]
-            if token in ("-S", "--split-string") or token.startswith("-S"):
+            if token in ("-S", "--split-string") or token.startswith("-S") or token.startswith("--split-string="):
                 return "env -S shell splitting is forbidden"
             if token == "--":
                 idx += 1
                 break
-            if token.startswith("-"):
+            if token in ("-u", "--unset", "-P", "-C", "--chdir", "-a", "--argv0"):
+                if idx + 1 >= len(argv):
+                    return f"incomplete env flag '{token}'"
+                idx += 2
+                continue
+            if token in ("-i", "--ignore-environment", "-0", "--null", "-v", "--debug"):
                 idx += 1
                 continue
+            if token.startswith(("-u", "-P", "-C", "-a")) and len(token) > 2:
+                idx += 1
+                continue
+            if token.startswith(("--unset=", "--chdir=", "--argv0=")):
+                idx += 1
+                continue
+            if token.startswith("-"):
+                return f"unsupported env flag '{token}' is forbidden"
             if "=" in token and not token.startswith("/"):
                 idx += 1
                 continue
@@ -342,6 +355,9 @@ def validate_registry(registry: object) -> list[str]:
     cd_root = registry.get("cd_root")
     if not isinstance(cd_root, str) or _lexical_posix_norm(cd_root) is None:
         errors.append("registry.cd_root must be a clean absolute path")
+    gh_env_file = registry.get("github_env_file")
+    if gh_env_file is not None and (not isinstance(gh_env_file, str) or not gh_env_file.strip() or "\x00" in gh_env_file):
+        errors.append("registry.github_env_file must be a non-empty string")
     allow_local = bool(registry.get("allow_local_remotes", False))
     repos = registry.get("repos")
     if not isinstance(repos, list) or not repos:
@@ -380,6 +396,15 @@ def validate_registry(registry: object) -> list[str]:
                 if not isinstance(r_val, str) or _lexical_posix_norm(r_val) is None:
                     errors.append(f"{prefix}.allowed_runtime_roots[{r_idx}]: invalid absolute path {r_val!r}")
 
+        lock_roots = entry.get("allowed_lock_roots")
+        if lock_roots is not None:
+            if not isinstance(lock_roots, list) or not lock_roots:
+                errors.append(f"{prefix}.allowed_lock_roots: must be a non-empty list")
+            else:
+                for l_idx, l_val in enumerate(lock_roots):
+                    if not isinstance(l_val, str) or _lexical_posix_norm(l_val) is None:
+                        errors.append(f"{prefix}.allowed_lock_roots[{l_idx}]: invalid absolute path {l_val!r}")
+
         approved_sha256 = entry.get("approved_contract_sha256")
         if approved_sha256 is not None:
             if not isinstance(approved_sha256, str) or not SHA256_RE.fullmatch(approved_sha256):
@@ -392,6 +417,8 @@ def validate_contract(
     *,
     registry: dict | None = None,
     check_filesystem: bool = False,
+    expected_repo: str | None = None,
+    expected_branch: str | None = None,
 ) -> list[str]:
     """Validate a parsed deploy/cd.json contract against schema, command safety, and optional registry."""
     errors: list[str] = []
@@ -408,10 +435,14 @@ def validate_contract(
     repo = contract.get("repo")
     if not isinstance(repo, str) or not REPO_RE.fullmatch(repo):
         errors.append("repo must match 'owner/name'")
+    elif expected_repo is not None and repo != expected_repo:
+        errors.append(f"contract repo {repo!r} does not match expected {expected_repo!r}")
 
     branch = contract.get("release_branch")
     if not isinstance(branch, str) or not branch or "\x00" in branch or _has_parent_traversal(branch):
         errors.append("release_branch must be a non-empty branch name")
+    elif expected_branch is not None and branch != expected_branch:
+        errors.append(f"contract release_branch {branch!r} does not match expected {expected_branch!r}")
 
     req_checks = contract.get("required_checks")
     if not isinstance(req_checks, list) or not req_checks:

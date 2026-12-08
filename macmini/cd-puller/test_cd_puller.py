@@ -45,6 +45,7 @@ class FakeApiState:
         self.etag_by_sha: dict[str, str] = {}
         self.github_calls: int = 0
         self.github_304s: int = 0
+        self.auth_headers: list[str | None] = []
         self.telegram_calls: list[dict] = []
         self.telegram_fail_next: bool = False
 
@@ -60,8 +61,10 @@ def start_fake_server(state: FakeApiState) -> tuple[ThreadingHTTPServer, int]:
             if len(parts) == 6 and parts[0] == "repos" and parts[3] == "commits" and parts[5] == "check-runs":
                 sha = parts[4]
                 if_none = self.headers.get("If-None-Match")
+                auth_hdr = self.headers.get("Authorization")
                 with state.lock:
                     state.github_calls += 1
+                    state.auth_headers.append(auth_hdr)
                     etag = state.etag_by_sha.get(sha, f'"{sha[:12]}-v1"')
                     if if_none and if_none == etag:
                         state.github_304s += 1
@@ -503,6 +506,9 @@ class CdPullerUnitTests(unittest.TestCase):
             ["zsh", "-ec", "echo hi"],
             ["env", "sh", "-c", "echo hi"],
             ["env", "-S", "sh -c echo"],
+            ["env", "-u", "FOO", "sh", "-c", "id"],
+            ["env", "-u", "FOO", "sudo", "launchctl", "list"],
+            ["env", "-P", "/bin", "bash", "-lc", "id"],
             ["sudo", "launchctl", "list"],
             ["/bin/echo", "a && b"],
             ["/bin/echo", "a; b"],
@@ -533,6 +539,7 @@ class CdPullerUnitTests(unittest.TestCase):
         )
         r = cd.run_once(self.h.registry, now_utc=SAFE_NOW, dry_run=True)
         self.assertEqual(r["repos"][0]["status"], "WOULD_DEPLOY")
+        self.assertFalse(self.h.cd_root.exists())
         self.assertFalse((self.h.cd_root / "state.json").exists())
         self.assertFalse((self.h.runtime_root / "releases").exists())
         self.assertFalse((self.h.runtime_root / "current").exists())
@@ -755,6 +762,148 @@ class CdPullerUnitTests(unittest.TestCase):
         self.assertEqual(statuses[3], "ROLLED_BACK_AND_PAUSED")
         self.assertEqual(statuses[4], "PAUSED_CIRCUIT_OPEN")
         self.assertFalse(out["timeline"][5]["paused"])
+
+    def test_private_repo_github_token_header_and_no_leak(self) -> None:
+        gh_secret = "ghp_FakeSecretTokenForUnitTestOnly12345"
+        gh_env = self.root / "github.env"
+        gh_env.write_text(f"GITHUB_TOKEN={gh_secret}\n", encoding="utf-8")
+        os.chmod(str(gh_env), 0o600)
+        self.h.registry["github_env_file"] = str(gh_env)
+
+        self.h.commit_and_push(
+            {"app/ver.txt": "1", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok"},
+            contract=self.h.default_contract(),
+        )
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        with redirect_stdout(out_buf), redirect_stderr(err_buf):
+            res = cd.run_once(self.h.registry, now_utc=SAFE_NOW)
+        self.assertEqual(res["repos"][0]["status"], "DEPLOYED")
+        self.assertEqual(self.api.auth_headers[-1], f"Bearer {gh_secret}")
+
+        blobs = [out_buf.getvalue(), err_buf.getvalue(), (self.h.cd_root / "state.json").read_text(encoding="utf-8")]
+        for rec_file in (self.h.cd_root / "receipts").glob("*.json"):
+            blobs.append(rec_file.read_text(encoding="utf-8"))
+        for blob in blobs:
+            self.assertNotIn(gh_secret, blob)
+
+    def test_dotfiles_preserved_in_export_and_glob_matching(self) -> None:
+        self.assertTrue(cd.match_path_pattern(".github/workflows/ci.yml", ".github/**"))
+        self.assertFalse(cd.match_path_pattern("github/workflows/ci.yml", ".github/**"))
+        self.assertTrue(cd.match_path_pattern("./.npmrc", ".npmrc"))
+        self.assertFalse(cd.match_path_pattern("npmrc", ".npmrc"))
+
+        sha = self.h.commit_and_push(
+            {".npmrc": "registry=https://registry.npmjs.org/\n", ".github/workflows/ci.yml": "name: ci\n", "app/ver.txt": "1"},
+            contract=self.h.default_contract(),
+        )
+        mirror = self.h.cd_root / "mirrors" / "test.git"
+        cd.ensure_bare_mirror_and_fetch(mirror, str(self.h.remote), "main", sha)
+        exported = self.root / "exported_dotfiles"
+        cd.export_clean_source(mirror, sha, exported)
+        self.assertTrue((exported / ".npmrc").is_file())
+        self.assertTrue((exported / ".github" / "workflows" / "ci.yml").is_file())
+        self.assertFalse((exported / "npmrc").exists())
+
+    def test_head_of_line_starvation_avoided_for_multi_component_repo(self) -> None:
+        second_root = self.h.ssd_root / "svc-second"
+        self.h.registry["repos"][0]["allowed_runtime_roots"].append(str(second_root))
+        comp_b = {
+            "id": "svc-second",
+            "runtime_root": str(second_root),
+            "path_filters": ["other/**"],
+            "budget_sec": 120,
+            "preflight": [],
+            "prepare_release": [[sys.executable, str(self.h.ops_script), "prepare", "{source_dir}", "{release_dir}"]],
+            "activate": [[sys.executable, str(HERE / "cd_puller.py"), "atomic-link", "--target", "{release_dir}", "--link", "{current_link}"]],
+            "healthcheck": [[sys.executable, str(self.h.ops_script), "check", "{current_link}", "health_mode"]],
+            "rollback": [[sys.executable, str(HERE / "cd_puller.py"), "atomic-link", "--target", "{prev_release_dir}", "--link", "{current_link}"]],
+        }
+        c = self.h.default_contract(extra_components=[comp_b])
+        c["components"][0]["requires_human"] = True
+        sha1 = self.h.commit_and_push(
+            {"app/ver.txt": "1", "other/x.txt": "1"},
+            contract=c,
+        )
+        res = cd.run_once(self.h.registry, now_utc=SAFE_NOW)
+        self.assertEqual(res["repos"][0]["component"], "svc-second")
+        self.assertEqual(res["repos"][0]["status"], "DEPLOYED")
+        self.assertEqual(res["repos"][0]["skipped_components"][0]["status"], "MANUAL_GATE")
+        self.assertEqual((second_root / "current").resolve().name, sha1)
+
+    def test_transient_fetch_error_does_not_block_sha_and_queued_rerun_beats_old_failure(self) -> None:
+        # Queued re-run with higher id beats older completed failure
+        status, detail = cd.evaluate_required_checks(
+            ["ci/test"],
+            [
+                {"id": 100, "name": "ci/test", "status": "completed", "conclusion": "failure", "completed_at": "2026-12-12T01:00:00Z"},
+                {"id": 200, "name": "ci/test", "status": "queued", "conclusion": None, "completed_at": None, "started_at": None},
+            ],
+        )
+        self.assertEqual(status, "PENDING")
+        self.assertEqual(detail["pending"], ["ci/test"])
+
+        # Transient git fetch error must NOT permanently block SHA
+        sha1 = self.h.commit_and_push(
+            {"app/ver.txt": "1", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok"},
+            contract=self.h.default_contract(),
+        )
+        orig_url = self.h.registry["repos"][0]["git_url"]
+        # Inject a temporary bogus mirror lock/symlink or patch ensure_bare_mirror_and_fetch
+        orig_fetch = cd.ensure_bare_mirror_and_fetch
+        def _flaky_fetch(*args, **kwargs):
+            raise cd.CdError("GIT_FETCH_FAILED", "transient network error")
+        cd.ensure_bare_mirror_and_fetch = _flaky_fetch
+        try:
+            r_fail = cd.run_once(self.h.registry, now_utc=SAFE_NOW)
+            self.assertEqual(r_fail["repos"][0]["status"], "GIT_FETCH_FAILED")
+        finally:
+            cd.ensure_bare_mirror_and_fetch = orig_fetch
+            self.h.registry["repos"][0]["git_url"] = orig_url
+
+        r_ok = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(hours=1))
+        self.assertEqual(r_ok["repos"][0]["status"], "DEPLOYED")
+        self.assertEqual((self.h.runtime_root / "current").resolve().name, sha1)
+
+    def test_contract_repo_binding_component_collision_preexisting_sums_and_help(self) -> None:
+        # Mismatched contract["repo"] rejected
+        bad_repo_contract = self.h.default_contract()
+        bad_repo_contract["repo"] = "qw2811569/other-repo"
+        errs = vc.validate_contract(bad_repo_contract, registry=self.h.registry, expected_repo="qw2811569/demo")
+        self.assertTrue(any("does not match expected" in e for e in errs), errs)
+
+        # Cross-repo component ID collision rejected without touching existing component state
+        self.h.commit_and_push(
+            {"app/ver.txt": "1", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok"},
+            contract=self.h.default_contract(),
+        )
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW)["repos"][0]["status"], "DEPLOYED")
+        st = cd.load_state(self.h.cd_root / "state.json")
+        st["components"]["svc-main"]["repo"] = "qw2811569/other-repo"
+        cd.atomic_write_json(self.h.cd_root / "state.json", st)
+        sha2 = self.h.commit_and_push({"app/ver.txt": "2"})
+        r_col = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(hours=1))
+        self.assertEqual(r_col["repos"][0]["status"], "COMPONENT_ID_COLLISION")
+        self.assertNotEqual(cd.load_state(self.h.cd_root / "state.json")["components"]["svc-main"]["current_sha"], sha2)
+
+        # Pre-existing SHA256SUMS without manifest seals manifest into SHA256SUMS and verifies cleanly
+        rel_dir = self.root / "presealed_release"
+        rel_dir.mkdir()
+        (rel_dir / "payload.txt").write_text("hello\n", encoding="utf-8")
+        digest = cd._file_sha256(rel_dir / "payload.txt")
+        (rel_dir / "SHA256SUMS").write_text(f"{digest}  payload.txt\n", encoding="utf-8")
+        cd.ensure_release_manifest_and_sums(rel_dir, {"schema": "jcv.release-manifest/v1", "sha": "a" * 40})
+        ok, msg = cd.verify_sha256sums(rel_dir)
+        self.assertTrue(ok, msg)
+
+        # cd_puller.py --help exits 0 cleanly
+        proc_help = subprocess.run(
+            [sys.executable, "-I", str(HERE / "cd_puller.py"), "--help"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_help.returncode, 0, proc_help.stderr)
+        self.assertIn("unpause", proc_help.stdout)
 
 
 if __name__ == "__main__":

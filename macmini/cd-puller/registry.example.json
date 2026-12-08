@@ -5,6 +5,7 @@
   "require_ssd_mounted": true,
   "min_free_gib": 10.0,
   "github_api_base": "https://api.github.com",
+  "github_env_file": "~/.config/jcv-ops/alert.env",
   "allow_local_remotes": false,
   "telegram": {
     "env_file": "~/.config/jcv/portfolio-dashboard/portfolio-runtime.env",

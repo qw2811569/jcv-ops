@@ -24,6 +24,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -237,26 +238,33 @@ def _parse_env_value(raw_val: str) -> str:
     return val.split("#", 1)[0].strip()
 
 
-def read_telegram_env(env_file: str | Path) -> dict:
-    """Read ONLY TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, TELEGRAM_ALERT_ENABLED without printing."""
+def _strip_dot_slash(text: str) -> str:
+    out = str(text)
+    while out.startswith("./"):
+        out = out[2:]
+    return out
+
+
+def read_env_keys(env_file: str | Path, keys: tuple[str, ...]) -> tuple[str, dict[str, str]]:
+    """Read ONLY listed keys from a regular non-symlink env file without printing values."""
     path = expand_path(env_file)
-    found = {key: "" for key in TELEGRAM_KEYS}
+    found = {key: "" for key in keys}
     try:
         st = os.lstat(str(path))
     except FileNotFoundError:
-        return {"status": "missing", "enabled": False, "token": "", "chat_id": "", "missing_keys": list(TELEGRAM_KEYS)}
+        return "missing", found
     except OSError:
-        return {"status": "unreadable", "enabled": False, "token": "", "chat_id": "", "missing_keys": list(TELEGRAM_KEYS)}
+        return "unreadable", found
 
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        return {"status": "unsafe_file", "enabled": False, "token": "", "chat_id": "", "missing_keys": list(TELEGRAM_KEYS)}
+        return "unsafe_file", found
 
     try:
         fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
         with os.fdopen(fd, "r", encoding="utf-8") as stream:
             lines = stream.read(65536).splitlines()
     except (OSError, UnicodeDecodeError):
-        return {"status": "unreadable", "enabled": False, "token": "", "chat_id": "", "missing_keys": list(TELEGRAM_KEYS)}
+        return "unreadable", found
 
     for raw_line in lines:
         stripped = raw_line.strip()
@@ -269,6 +277,15 @@ def read_telegram_env(env_file: str | Path) -> dict:
         if key in found:
             found[key] = _parse_env_value(raw_val)
 
+    return "ok", found
+
+
+def read_telegram_env(env_file: str | Path) -> dict:
+    """Read ONLY TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, TELEGRAM_ALERT_ENABLED without printing."""
+    status, found = read_env_keys(env_file, TELEGRAM_KEYS)
+    if status != "ok":
+        return {"status": status, "enabled": False, "token": "", "chat_id": "", "missing_keys": list(TELEGRAM_KEYS)}
+
     enabled = found["TELEGRAM_ALERT_ENABLED"].strip().lower() in TRUTHY_VALUES
     missing = [k for k in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID") if not found[k]]
     return {
@@ -280,6 +297,18 @@ def read_telegram_env(env_file: str | Path) -> dict:
     }
 
 
+def read_github_token(registry: dict) -> str:
+    """Resolve optional read-only GitHub token from registry github_env_file or process env."""
+    env_file = registry.get("github_env_file")
+    if env_file:
+        status, found = read_env_keys(env_file, ("GITHUB_TOKEN", "GH_TOKEN"))
+        if status == "ok":
+            tok = found.get("GITHUB_TOKEN") or found.get("GH_TOKEN") or ""
+            if tok:
+                return tok
+    return os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or ""
+
+
 def send_telegram(api_base: str, token: str, chat_id: str, text: str, timeout: float = 10.0) -> dict:
     if not token or not chat_id:
         return {"ok": False, "error": "MISSING_CREDENTIALS"}
@@ -288,7 +317,10 @@ def send_telegram(api_base: str, token: str, chat_id: str, text: str, timeout: f
     except CdError as exc:
         return {"ok": False, "error": exc.code}
     parsed = urllib.parse.urlsplit(base)
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError:
+        return {"ok": False, "error": "UNSAFE_ENDPOINT"}
     conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
     base_path = parsed.path.rstrip("/")
     req_path = f"{base_path}/bot{token}/sendMessage"
@@ -358,7 +390,7 @@ def dispatch_telegram(tg_cfg: dict, text: str) -> tuple[bool, str]:
 # ---------------------------------------------------------------------------
 
 def _glob_to_regex(pattern: str) -> re.Pattern:
-    pat = pattern.lstrip("./")
+    pat = _strip_dot_slash(pattern)
     if pat.endswith("/"):
         return re.compile("^" + re.escape(pat.rstrip("/")) + "(?:/.*)?$")
     parts: list[str] = ["^"]
@@ -385,7 +417,7 @@ def _glob_to_regex(pattern: str) -> re.Pattern:
 
 
 def match_path_pattern(rel_path: str, pattern: str) -> bool:
-    clean = rel_path.lstrip("./")
+    clean = _strip_dot_slash(rel_path)
     return _glob_to_regex(pattern).fullmatch(clean) is not None
 
 
@@ -523,13 +555,16 @@ class GlobalCdLock:
 
 
 def is_external_lock_busy(lock_path_str: str) -> bool:
-    """Probe an external flock file without deleting or truncating it."""
+    """Probe an external flock file without deleting or truncating it. Fail-closed on OSError."""
     path = expand_path(lock_path_str)
-    if path.is_symlink():
+    try:
+        if path.is_symlink():
+            return True
+        if not path.exists():
+            return False
+        fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
         return True
-    if not path.exists():
-        return False
-    fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -537,6 +572,8 @@ def is_external_lock_busy(lock_path_str: str) -> bool:
             return True
         fcntl.flock(fd, fcntl.LOCK_UN)
         return False
+    except OSError:
+        return True
     finally:
         os.close(fd)
 
@@ -579,16 +616,31 @@ def _git_env() -> dict[str, str]:
     return env
 
 
+def _run_git(
+    argv: list[str],
+    *,
+    code: str,
+    timeout: int = 30,
+    text: bool = True,
+) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(
+            argv,
+            capture_output=True,
+            text=text,
+            env=_git_env(),
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise CdError(code, f"git command timed out after {timeout}s") from None
+    except OSError as exc:
+        raise CdError(code, f"git command OS error: {type(exc).__name__}") from None
+
+
 def git_ls_remote(git_url: str, branch: str, timeout: int = 30) -> str:
     ref = f"refs/heads/{branch}"
-    proc = subprocess.run(
-        ["git", "ls-remote", "--exit-code", git_url, ref],
-        capture_output=True,
-        text=True,
-        env=_git_env(),
-        timeout=timeout,
-        check=False,
-    )
+    proc = _run_git(["git", "ls-remote", "--exit-code", git_url, ref], code="GIT_LS_REMOTE_FAILED", timeout=timeout)
     if proc.returncode != 0:
         raise CdError("GIT_LS_REMOTE_FAILED", f"git ls-remote failed ({proc.returncode}) for {ref}")
     for line in proc.stdout.splitlines():
@@ -605,23 +657,17 @@ def _assert_mirror_integrity(mirror_dir: Path) -> None:
         raise CdError("SHALLOW_MIRROR_FORBIDDEN", f"shallow clone detected in {mirror_dir}")
     if (mirror_dir / "info" / "grafts").exists():
         raise CdError("GRAFTS_FORBIDDEN", f"grafts file detected in {mirror_dir}")
-    proc_shallow = subprocess.run(
+    proc_shallow = _run_git(
         ["git", "-C", str(mirror_dir), "rev-parse", "--is-shallow-repository"],
-        capture_output=True,
-        text=True,
-        env=_git_env(),
+        code="SHALLOW_MIRROR_FORBIDDEN",
         timeout=15,
-        check=False,
     )
     if proc_shallow.returncode != 0 or proc_shallow.stdout.strip() != "false":
         raise CdError("SHALLOW_MIRROR_FORBIDDEN", f"mirror reported shallow: {proc_shallow.stdout.strip()!r}")
-    proc_replace = subprocess.run(
+    proc_replace = _run_git(
         ["git", "-C", str(mirror_dir), "for-each-ref", "refs/replace"],
-        capture_output=True,
-        text=True,
-        env=_git_env(),
+        code="REPLACE_REFS_FORBIDDEN",
         timeout=15,
-        check=False,
     )
     if proc_replace.returncode != 0 or proc_replace.stdout.strip():
         raise CdError("REPLACE_REFS_FORBIDDEN", f"refs/replace entries forbidden in {mirror_dir}")
@@ -638,20 +684,13 @@ def ensure_bare_mirror_and_fetch(
         raise CdError("UNSAFE_SYMLINK", f"mirror_dir is a symlink: {mirror_dir}")
     if not mirror_dir.exists():
         mirror_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
-        init_proc = subprocess.run(
-            ["git", "init", "--bare", str(mirror_dir)],
-            capture_output=True,
-            text=True,
-            env=_git_env(),
-            timeout=30,
-            check=False,
-        )
+        init_proc = _run_git(["git", "init", "--bare", str(mirror_dir)], code="MIRROR_INIT_FAILED", timeout=30)
         if init_proc.returncode != 0:
             raise CdError("MIRROR_INIT_FAILED", init_proc.stderr.strip()[:300])
 
     _assert_mirror_integrity(mirror_dir)
     refspec = f"+refs/heads/{branch}:refs/remotes/cd/{branch}"
-    fetch_proc = subprocess.run(
+    fetch_proc = _run_git(
         [
             "git",
             "-C",
@@ -664,35 +703,28 @@ def ensure_bare_mirror_and_fetch(
             git_url,
             refspec,
         ],
-        capture_output=True,
-        text=True,
-        env=_git_env(),
+        code="GIT_FETCH_FAILED",
         timeout=timeout,
-        check=False,
     )
     if fetch_proc.returncode != 0:
         raise CdError("GIT_FETCH_FAILED", fetch_proc.stderr.strip()[:300])
 
     _assert_mirror_integrity(mirror_dir)
-    rev_proc = subprocess.run(
+    rev_proc = _run_git(
         ["git", "-C", str(mirror_dir), "rev-parse", "--verify", f"{expected_sha}^{{commit}}"],
-        capture_output=True,
-        text=True,
-        env=_git_env(),
+        code="FETCH_SHA_MISMATCH",
         timeout=15,
-        check=False,
     )
     if rev_proc.returncode != 0 or rev_proc.stdout.strip().lower() != expected_sha.lower():
         raise CdError("FETCH_SHA_MISMATCH", f"expected {expected_sha}, got {rev_proc.stdout.strip()}")
 
 
 def git_show_file(mirror_dir: Path, sha: str, rel_path: str, timeout: int = 15) -> bytes:
-    proc = subprocess.run(
+    proc = _run_git(
         ["git", "-C", str(mirror_dir), "show", f"{sha}:{rel_path}"],
-        capture_output=True,
-        env=_git_env(),
+        code="CONTRACT_MISSING",
         timeout=timeout,
-        check=False,
+        text=False,
     )
     if proc.returncode != 0:
         raise CdError("CONTRACT_MISSING", f"cannot read {rel_path} at {sha}")
@@ -705,24 +737,20 @@ def git_changed_files(mirror_dir: Path, prev_sha: str | None, sha: str, timeout:
         return [], True
     if prev_sha == sha:
         return [], True
-    anc = subprocess.run(
+    anc = _run_git(
         ["git", "-C", str(mirror_dir), "merge-base", "--is-ancestor", prev_sha, sha],
-        capture_output=True,
-        text=True,
-        env=_git_env(),
+        code="GIT_DIFF_FAILED",
         timeout=timeout,
-        check=False,
     )
     if anc.returncode == 1:
         return [], False
     if anc.returncode != 0:
         raise CdError("GIT_DIFF_FAILED", f"merge-base failed ({anc.returncode})")
-    diff = subprocess.run(
+    diff = _run_git(
         ["git", "-C", str(mirror_dir), "diff", "--name-only", "-z", f"{prev_sha}..{sha}"],
-        capture_output=True,
-        env=_git_env(),
+        code="GIT_DIFF_FAILED",
         timeout=timeout,
-        check=False,
+        text=False,
     )
     if diff.returncode != 0:
         raise CdError("GIT_DIFF_FAILED", "git diff failed")
@@ -735,12 +763,11 @@ def export_clean_source(mirror_dir: Path, sha: str, dest_dir: Path, timeout: int
     if dest_dir.exists():
         raise CdError("SOURCE_DIR_EXISTS", f"source dir already exists: {dest_dir}")
     dest_dir.mkdir(parents=True, exist_ok=False, mode=0o755)
-    proc = subprocess.run(
+    proc = _run_git(
         ["git", "-C", str(mirror_dir), "archive", "--format=tar", sha],
-        capture_output=True,
-        env=_git_env(),
+        code="GIT_ARCHIVE_FAILED",
         timeout=timeout,
-        check=False,
+        text=False,
     )
     if proc.returncode != 0:
         raise CdError("GIT_ARCHIVE_FAILED", "git archive failed")
@@ -748,7 +775,7 @@ def export_clean_source(mirror_dir: Path, sha: str, dest_dir: Path, timeout: int
     dest_real = Path(os.path.realpath(dest_dir))
     with tarfile.open(fileobj=io.BytesIO(proc.stdout), mode="r:") as archive:
         for member in archive.getmembers():
-            raw_name = member.name.lstrip("./")
+            raw_name = _strip_dot_slash(member.name)
             if not raw_name or raw_name == "pax_global_header":
                 continue
             if member.name.startswith("/") or ".." in Path(raw_name).parts:
@@ -796,6 +823,7 @@ def fetch_check_runs(
     repo: str,
     sha: str,
     *,
+    token: str = "",
     cached_etag: str | None = None,
     cached_runs: list[dict] | None = None,
     timeout: float = 20.0,
@@ -813,6 +841,8 @@ def fetch_check_runs(
             "X-GitHub-Api-Version": "2022-11-28",
             "User-Agent": "jcv-ops-cd-puller",
         }
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
         if page == 1 and cached_etag:
             headers["If-None-Match"] = cached_etag
         req = urllib.request.Request(url, method="GET", headers=headers)
@@ -838,7 +868,7 @@ def fetch_check_runs(
                 }
             raise CdError("GITHUB_API_HTTP_ERROR", f"GitHub API HTTP {code}") from None
         except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as exc:
-            raise CdError("GITHUB_API_NETWORK_ERROR", f"GitHub API error: {type(exc).__name__}") from None
+            raise CdError("GITHUB_API_NETWORK_ERROR", redact_secrets(f"GitHub API error: {type(exc).__name__}", [token])) from None
 
         if not isinstance(data, dict) or not isinstance(data.get("check_runs"), list):
             raise CdError("GITHUB_API_INVALID_PAYLOAD", "missing check_runs list")
@@ -866,8 +896,8 @@ def evaluate_required_checks(required_checks: list[str], check_runs: list[dict])
         if not isinstance(name, str) or not name:
             continue
         sort_key = (
-            str(run.get("completed_at") or run.get("started_at") or ""),
             int(run.get("id") or 0),
+            str(run.get("completed_at") or run.get("started_at") or ""),
         )
         prev = latest_by_name.get(name)
         if prev is None or sort_key > prev["_sort_key"]:
@@ -939,21 +969,37 @@ def ensure_release_manifest_and_sums(release_dir: Path, manifest_data: dict) -> 
     _iter_release_files(release_dir)
 
     manifest_path = release_dir / ".jcv-release-manifest.json"
+    sums_path = release_dir / "SHA256SUMS"
+
+    if sums_path.exists():
+        # Verify pre-existing SHA256SUMS first; if manifest is absent, write it and seal its digest into SHA256SUMS.
+        ok, err = verify_sha256sums(release_dir)
+        if not ok:
+            raise CdError("SHA256_VERIFY_FAILED", err)
+        if not manifest_path.exists():
+            atomic_write_json(manifest_path, manifest_data, mode=0o644)
+            existing_text = sums_path.read_text(encoding="utf-8")
+            prefix = existing_text if (not existing_text or existing_text.endswith("\n")) else existing_text + "\n"
+            new_line = f"{_file_sha256(manifest_path)}  .jcv-release-manifest.json\n"
+            tmp = release_dir / f".SHA256SUMS.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+            tmp.write_text(prefix + new_line, encoding="utf-8")
+            os.chmod(str(tmp), 0o644)
+            os.replace(str(tmp), str(sums_path))
+        return
+
     if not manifest_path.exists():
         atomic_write_json(manifest_path, manifest_data, mode=0o644)
 
-    sums_path = release_dir / "SHA256SUMS"
-    if not sums_path.exists():
-        lines: list[str] = []
-        for fpath in _iter_release_files(release_dir):
-            rel = fpath.relative_to(release_dir).as_posix()
-            if rel == "SHA256SUMS":
-                continue
-            lines.append(f"{_file_sha256(fpath)}  {rel}")
-        tmp = release_dir / f".SHA256SUMS.{os.getpid()}.{secrets.token_hex(4)}.tmp"
-        tmp.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
-        os.chmod(str(tmp), 0o644)
-        os.replace(str(tmp), str(sums_path))
+    lines: list[str] = []
+    for fpath in _iter_release_files(release_dir):
+        rel = fpath.relative_to(release_dir).as_posix()
+        if rel == "SHA256SUMS":
+            continue
+        lines.append(f"{_file_sha256(fpath)}  {rel}")
+    tmp = release_dir / f".SHA256SUMS.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    tmp.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+    os.chmod(str(tmp), 0o644)
+    os.replace(str(tmp), str(sums_path))
 
 
 def verify_sha256sums(release_dir: Path) -> tuple[bool, str]:
@@ -1196,17 +1242,18 @@ def format_cd_telegram(
 # Core Orchestration
 # ---------------------------------------------------------------------------
 
-def _secret_values_for_redaction(registry: dict) -> list[str]:
+def _secret_values_for_redaction(registry: dict, github_token: str = "") -> list[str]:
     tg_cfg = registry.get("telegram", {})
-    env_file = tg_cfg.get("env_file")
-    if not env_file:
-        return []
-    tg_env = read_telegram_env(env_file)
     vals: list[str] = []
-    if tg_env.get("token"):
-        vals.append(tg_env["token"])
-    if tg_env.get("chat_id"):
-        vals.append(tg_env["chat_id"])
+    env_file = tg_cfg.get("env_file")
+    if env_file:
+        tg_env = read_telegram_env(env_file)
+        if tg_env.get("token"):
+            vals.append(tg_env["token"])
+        if tg_env.get("chat_id"):
+            vals.append(tg_env["chat_id"])
+    if github_token:
+        vals.append(github_token)
     return vals
 
 
@@ -1267,6 +1314,16 @@ def _deploy_component(
     repo = repo_entry["repo"]
     branch = repo_entry["release_branch"]
     comp_id = comp["id"]
+    existing_comp = state["components"].get(comp_id)
+    if existing_comp is not None and existing_comp.get("repo") and existing_comp.get("repo") != repo:
+        return {
+            "repo": repo,
+            "component": comp_id,
+            "sha": sha,
+            "status": "COMPONENT_ID_COLLISION",
+            "detail": f"元件 ID {comp_id} 已被 {existing_comp.get('repo')} 佔用",
+            "mutated": False,
+        }
     comp_state = state["components"].setdefault(
         comp_id,
         {
@@ -1455,6 +1512,11 @@ def _deploy_component(
     try:
         staging_root.mkdir(parents=True, exist_ok=True, mode=0o755)
         (runtime_root / "releases").mkdir(parents=True, exist_ok=True, mode=0o755)
+        deploy_deadline = time.monotonic() + effective_budget
+
+        def _rem_sec(cap: int | None = None) -> int:
+            rem = max(5, int(deploy_deadline - time.monotonic()))
+            return min(cap, rem) if cap is not None else rem
 
         # Phase 1: preflight
         if comp.get("preflight"):
@@ -1463,7 +1525,7 @@ def _deploy_component(
                 bindings,
                 phase="preflight",
                 cwd=runtime_root,
-                timeout_sec=min(60, effective_budget),
+                timeout_sec=_rem_sec(60),
                 secrets_to_redact=secrets_to_redact,
             )
             all_steps.extend(pre_steps)
@@ -1483,7 +1545,7 @@ def _deploy_component(
             bindings,
             phase="prepare_release",
             cwd=source_dir,
-            timeout_sec=effective_budget,
+            timeout_sec=_rem_sec(),
             secrets_to_redact=secrets_to_redact,
         )
         all_steps.extend(prep_steps)
@@ -1517,7 +1579,8 @@ def _deploy_component(
 
         # Re-check blackout margin right before activate (use real clock unless pinned for test)
         pre_act_now = now_utc if now_is_pinned else utc_now()
-        bw_check = evaluate_blackout(pre_act_now, windows, min(60, effective_budget))
+        pre_act_margin = max(60, _rem_sec())
+        bw_check = evaluate_blackout(pre_act_now, windows, pre_act_margin)
         if not bw_check["allowed"]:
             if release_dir.exists() and not release_dir.is_symlink():
                 shutil.rmtree(str(release_dir), ignore_errors=True)
@@ -1541,7 +1604,7 @@ def _deploy_component(
                 bindings,
                 phase="activate",
                 cwd=release_dir,
-                timeout_sec=effective_budget,
+                timeout_sec=_rem_sec(),
                 secrets_to_redact=secrets_to_redact,
             )
             all_steps.extend(act_steps)
@@ -1554,7 +1617,7 @@ def _deploy_component(
                     bindings,
                     phase="healthcheck",
                     cwd=release_dir,
-                    timeout_sec=min(60, effective_budget),
+                    timeout_sec=_rem_sec(60),
                     secrets_to_redact=secrets_to_redact,
                 )
                 all_steps.extend(hc_steps)
@@ -1713,6 +1776,8 @@ def run_once(
                 "repos": [],
             }
 
+    state: dict | None = None
+    dryrun_tmp_dir: tempfile.TemporaryDirectory | None = None
     try:
         ssd_ok, ssd_err, free_gib = check_ssd_and_space(
             registry, ismount_fn=ismount_fn, exists_fn=exists_fn, statvfs_fn=statvfs_fn
@@ -1731,9 +1796,37 @@ def run_once(
             }
 
         state = load_state(state_path)
-        secrets_to_redact = _secret_values_for_redaction(registry)
+        github_token = read_github_token(registry)
+        secrets_to_redact = _secret_values_for_redaction(registry, github_token)
         api_base = registry.get("github_api_base", GITHUB_API_DEFAULT)
         tg_cfg = registry.get("telegram", {})
+        if dry_run:
+            dryrun_tmp_dir = tempfile.TemporaryDirectory(prefix="cd-dryrun-mirrors-")
+
+        def _record_manual_gate(repo_name: str, repo_st: dict, sha: str, reason: str, prev_sha: str | None = None) -> None:
+            if dry_run:
+                return
+            repo_st.setdefault("manual_gate_shas", {})[sha] = {
+                "reason": reason,
+                "at_utc": format_iso_utc(now_utc),
+            }
+            rpath = write_receipt(cd_root, now_utc, {
+                "schema": "jcv.cd-receipt/v1",
+                "at_utc": format_iso_utc(now_utc),
+                "repo": repo_name,
+                "sha": sha,
+                "outcome": "MANUAL_GATE",
+                "detail": reason,
+            })
+            dispatch_telegram(tg_cfg, format_cd_telegram(
+                outcome="MANUAL_GATE",
+                repo=repo_name,
+                component="*",
+                sha=sha,
+                prev_sha=prev_sha,
+                detail=reason,
+                receipt_path=rpath,
+            ))
 
         total_api_calls = 0
         deployed_one_this_tick = False
@@ -1796,6 +1889,7 @@ def run_once(
                         api_base,
                         repo,
                         remote_sha,
+                        token=github_token,
                         cached_etag=cached_etag,
                         cached_runs=cached_runs,
                     )
@@ -1814,11 +1908,20 @@ def run_once(
             else:
                 check_runs = repo_state.get("ci_cache", {}).get("check_runs", [])
 
-            # Fetch into bare mirror to inspect deploy/cd.json and changed files
+            # Fetch into bare mirror (isolated temp mirror during --dry-run)
             mirror_slug = repo.replace("/", "__") + ".git"
-            mirror_dir = cd_root / "mirrors" / mirror_slug
+            if dry_run and dryrun_tmp_dir is not None:
+                mirror_dir = Path(dryrun_tmp_dir.name) / mirror_slug
+            else:
+                mirror_dir = cd_root / "mirrors" / mirror_slug
             try:
                 ensure_bare_mirror_and_fetch(mirror_dir, git_url, branch, remote_sha)
+            except CdError as exc:
+                # Transient git fetch/mirror failure must NOT permanently block valid SHAs.
+                repo_reports.append({"repo": repo, "sha": remote_sha, "status": exc.code, "detail": exc.detail})
+                continue
+
+            try:
                 contract_bytes = git_show_file(mirror_dir, remote_sha, CONTRACT_REL_PATH)
                 contract_sha256 = hashlib.sha256(contract_bytes).hexdigest()
                 contract = json.loads(contract_bytes.decode("utf-8"))
@@ -1832,7 +1935,13 @@ def run_once(
                 repo_reports.append({"repo": repo, "sha": remote_sha, "status": "CONTRACT_INVALID", "detail": detail})
                 continue
 
-            contract_errors = vc.validate_contract(contract, registry=registry, check_filesystem=True)
+            contract_errors = vc.validate_contract(
+                contract,
+                registry=registry,
+                check_filesystem=True,
+                expected_repo=repo,
+                expected_branch=branch,
+            )
             if contract_errors:
                 detail = "; ".join(contract_errors)
                 status = "PATH_OUT_OF_BOUNDS" if "allowed_runtime_roots" in detail or "allowed_lock_roots" in detail else "CONTRACT_INVALID"
@@ -1876,28 +1985,7 @@ def run_once(
             approved_hash = repo_entry.get("approved_contract_sha256") or repo_state.get("approved_contract_sha256")
             if approved_hash and contract_sha256 != approved_hash:
                 reason = f"deploy/cd.json 契約內容變更（新 SHA-256={contract_sha256[:12]}），須人工核准"
-                if not dry_run:
-                    repo_state.setdefault("manual_gate_shas", {})[remote_sha] = {
-                        "reason": reason,
-                        "at_utc": format_iso_utc(now_utc),
-                    }
-                    rpath = write_receipt(cd_root, now_utc, {
-                        "schema": "jcv.cd-receipt/v1",
-                        "at_utc": format_iso_utc(now_utc),
-                        "repo": repo,
-                        "sha": remote_sha,
-                        "outcome": "MANUAL_GATE",
-                        "detail": reason,
-                    })
-                    dispatch_telegram(tg_cfg, format_cd_telegram(
-                        outcome="MANUAL_GATE",
-                        repo=repo,
-                        component="*",
-                        sha=remote_sha,
-                        prev_sha=None,
-                        detail=reason,
-                        receipt_path=rpath,
-                    ))
+                _record_manual_gate(repo, repo_state, remote_sha, reason)
                 repo_reports.append({"repo": repo, "sha": remote_sha, "status": "MANUAL_GATE", "detail": reason})
                 continue
 
@@ -1917,28 +2005,7 @@ def run_once(
 
             if not is_ff:
                 reason = f"非快轉歷史（{str(baseline_sha)[:12]} 不是 {remote_sha[:12]} 祖先），須人工介入"
-                if not dry_run:
-                    repo_state.setdefault("manual_gate_shas", {})[remote_sha] = {
-                        "reason": reason,
-                        "at_utc": format_iso_utc(now_utc),
-                    }
-                    rpath = write_receipt(cd_root, now_utc, {
-                        "schema": "jcv.cd-receipt/v1",
-                        "at_utc": format_iso_utc(now_utc),
-                        "repo": repo,
-                        "sha": remote_sha,
-                        "outcome": "MANUAL_GATE",
-                        "detail": reason,
-                    })
-                    dispatch_telegram(tg_cfg, format_cd_telegram(
-                        outcome="MANUAL_GATE",
-                        repo=repo,
-                        component="*",
-                        sha=remote_sha,
-                        prev_sha=baseline_sha,
-                        detail=reason,
-                        receipt_path=rpath,
-                    ))
+                _record_manual_gate(repo, repo_state, remote_sha, reason, prev_sha=baseline_sha)
                 repo_reports.append({"repo": repo, "sha": remote_sha, "status": "MANUAL_GATE", "detail": reason})
                 continue
 
@@ -1955,54 +2022,39 @@ def run_once(
 
             if hit_gates:
                 reason = f"命中人工閘門路徑：{', '.join(hit_gates[:5])}"
-                if not dry_run:
-                    repo_state.setdefault("manual_gate_shas", {})[remote_sha] = {
-                        "reason": reason,
-                        "at_utc": format_iso_utc(now_utc),
-                    }
-                    rpath = write_receipt(cd_root, now_utc, {
-                        "schema": "jcv.cd-receipt/v1",
-                        "at_utc": format_iso_utc(now_utc),
-                        "repo": repo,
-                        "sha": remote_sha,
-                        "outcome": "MANUAL_GATE",
-                        "detail": reason,
-                    })
-                    dispatch_telegram(tg_cfg, format_cd_telegram(
-                        outcome="MANUAL_GATE",
-                        repo=repo,
-                        component="*",
-                        sha=remote_sha,
-                        prev_sha=baseline_sha,
-                        detail=reason,
-                        receipt_path=rpath,
-                    ))
+                _record_manual_gate(repo, repo_state, remote_sha, reason, prev_sha=baseline_sha)
                 repo_reports.append({"repo": repo, "sha": remote_sha, "status": "MANUAL_GATE", "detail": reason})
                 continue
 
             # Select matching components not yet at remote_sha using each component's own baseline
             matching_comps: list[dict] = []
             non_ff_comp_err: str | None = None
+            diff_err: CdError | None = None
             for comp in contract["components"]:
                 comp_cur = state["components"].get(comp["id"], {}).get("current_sha")
                 if comp_cur == remote_sha:
                     continue
-                if not comp_cur:
+                comp_base = comp_cur or (baseline_sha if comp.get("requires_human") is True else None)
+                if not comp_base:
                     matching_comps.append(comp)
                     continue
-                comp_changed, comp_ff = git_changed_files(mirror_dir, comp_cur, remote_sha)
+                try:
+                    comp_changed, comp_ff = git_changed_files(mirror_dir, comp_base, remote_sha)
+                except CdError as exc:
+                    diff_err = exc
+                    break
                 if not comp_ff:
-                    non_ff_comp_err = f"元件 {comp['id']} 非快轉歷史（{comp_cur[:12]} -> {remote_sha[:12]}）"
+                    non_ff_comp_err = f"元件 {comp['id']} 非快轉歷史（{comp_base[:12]} -> {remote_sha[:12]}）"
                     break
                 if any(match_path_pattern(p, pat) for p in comp_changed for pat in comp["path_filters"]):
                     matching_comps.append(comp)
 
+            if diff_err is not None:
+                repo_reports.append({"repo": repo, "sha": remote_sha, "status": diff_err.code, "detail": diff_err.detail})
+                continue
+
             if non_ff_comp_err:
-                if not dry_run:
-                    repo_state.setdefault("manual_gate_shas", {})[remote_sha] = {
-                        "reason": non_ff_comp_err,
-                        "at_utc": format_iso_utc(now_utc),
-                    }
+                _record_manual_gate(repo, repo_state, remote_sha, non_ff_comp_err)
                 repo_reports.append({"repo": repo, "sha": remote_sha, "status": "MANUAL_GATE", "detail": non_ff_comp_err})
                 continue
 
@@ -2027,35 +2079,50 @@ def run_once(
                 })
                 continue
 
-            target_comp = matching_comps[0]
-            comp_res = _deploy_component(
-                registry=registry,
-                cd_root=cd_root,
-                mirror_dir=mirror_dir,
-                repo_entry=repo_entry,
-                contract=contract,
-                comp=target_comp,
-                sha=remote_sha,
-                state=state,
-                now_utc=now_utc,
-                now_is_pinned=now_is_pinned,
-                budget_sec=budget_sec,
-                dry_run=dry_run,
-                secrets_to_redact=secrets_to_redact,
-            )
-            if comp_res["status"] == "DEPLOYED":
+            non_mutating_skip_statuses = {
+                "MANUAL_GATE",
+                "PAUSED_CIRCUIT_OPEN",
+                "WAIT_WINDOW",
+                "RELEASE_EXISTS_REFUSED",
+                "PATH_OUT_OF_BOUNDS",
+                "COMPONENT_ID_COLLISION",
+            }
+            skipped_reports: list[dict] = []
+            handled_report: dict | None = None
+            for idx, target_comp in enumerate(matching_comps):
+                comp_res = _deploy_component(
+                    registry=registry,
+                    cd_root=cd_root,
+                    mirror_dir=mirror_dir,
+                    repo_entry=repo_entry,
+                    contract=contract,
+                    comp=target_comp,
+                    sha=remote_sha,
+                    state=state,
+                    now_utc=now_utc,
+                    now_is_pinned=now_is_pinned,
+                    budget_sec=budget_sec,
+                    dry_run=dry_run,
+                    secrets_to_redact=secrets_to_redact,
+                )
+                if comp_res["status"] in non_mutating_skip_statuses and idx + 1 < len(matching_comps):
+                    skipped_reports.append(comp_res)
+                    continue
+                handled_report = comp_res
+                break
+
+            assert handled_report is not None
+            if skipped_reports:
+                handled_report["skipped_components"] = skipped_reports
+            if handled_report["status"] == "DEPLOYED":
                 deployed_one_this_tick = True
                 if not repo_state.get("approved_contract_sha256"):
                     repo_state["approved_contract_sha256"] = contract_sha256
-                if len(matching_comps) == 1:
+                if len(matching_comps) == 1 and not skipped_reports:
                     repo_state["last_completed_sha"] = remote_sha
-            elif dry_run and comp_res["status"] == "WOULD_DEPLOY":
+            elif dry_run and handled_report["status"] == "WOULD_DEPLOY":
                 deployed_one_this_tick = True
-            repo_reports.append(comp_res)
-
-        if not dry_run:
-            state["updated_at_utc"] = format_iso_utc(now_utc)
-            atomic_write_json(state_path, state, mode=0o600)
+            repo_reports.append(handled_report)
 
         return {
             "schema": "jcv.cd-run/v1",
@@ -2067,6 +2134,14 @@ def run_once(
             "repos": repo_reports,
         }
     finally:
+        if dryrun_tmp_dir is not None:
+            dryrun_tmp_dir.cleanup()
+        if not dry_run and state is not None:
+            try:
+                state["updated_at_utc"] = format_iso_utc(now_utc)
+                atomic_write_json(state_path, state, mode=0o600)
+            except OSError:
+                pass
         if not dry_run:
             lock.release()
 
@@ -2105,6 +2180,13 @@ def approve_contract(registry: dict, repo: str, sha256_hex: str, now_utc: dateti
     now_utc = (now_utc or utc_now()).astimezone(timezone.utc)
     if not vc.SHA256_RE.fullmatch(sha256_hex):
         raise CdError("INVALID_SHA256", "sha256 must be 64-char lowercase hex")
+    for entry in registry.get("repos", []):
+        if entry.get("repo") == repo and entry.get("approved_contract_sha256"):
+            if entry["approved_contract_sha256"] != sha256_hex:
+                raise CdError(
+                    "PINNED_IN_REGISTRY",
+                    f"registry.json pins approved_contract_sha256 for {repo}; update registry.json instead",
+                )
     cd_root = Path(registry["cd_root"])
     state_path = cd_root / "state.json"
     lock = GlobalCdLock(cd_root / "cd.lock")
@@ -2130,7 +2212,7 @@ def approve_contract(registry: dict, repo: str, sha256_hex: str, now_utc: dateti
 def main(argv: list[str] | None = None) -> int:
     args_list = list(sys.argv[1:] if argv is None else argv)
     subcommands = {"run", "unpause", "approve-contract", "status", "validate", "atomic-link"}
-    if not args_list or (args_list[0] not in subcommands and not args_list[0].startswith("-h")):
+    if not args_list or (args_list[0] not in subcommands and args_list[0] not in ("-h", "--help")):
         args_list = ["run"] + args_list
 
     parser = argparse.ArgumentParser(description="mac-mini pull-based CD deployer")
@@ -2185,10 +2267,14 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     if args.command == "status":
-        cd_root = Path(registry["cd_root"])
-        st = load_state(cd_root / "state.json")
-        print(json.dumps(st, ensure_ascii=False, indent=2))
-        return 0
+        try:
+            cd_root = Path(registry["cd_root"])
+            st = load_state(cd_root / "state.json")
+            print(json.dumps(st, ensure_ascii=False, indent=2))
+            return 0
+        except (CdError, KeyError, OSError, UnicodeDecodeError, ValueError) as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+            return 1
 
     if args.command == "unpause":
         try:
@@ -2208,7 +2294,11 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"ok": False, "code": exc.code, "detail": exc.detail}, ensure_ascii=False), file=sys.stderr)
             return 1
 
-    now_dt = parse_iso_dt(args.now) if args.now else None
+    try:
+        now_dt = parse_iso_dt(args.now) if args.now else None
+    except ValueError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 1
     result = run_once(registry, now_utc=now_dt, dry_run=args.dry_run, budget_sec=args.budget_sec)
     print(json.dumps(result, ensure_ascii=False))
     return 0 if result.get("ok", False) else 1

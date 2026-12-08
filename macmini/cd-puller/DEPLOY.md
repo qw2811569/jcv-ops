@@ -41,6 +41,7 @@ grep -E '^(export[[:space:]]+)?(TELEGRAM_ALERT_ENABLED|TELEGRAM_BOT_TOKEN|TELEGR
 1. `/usr/bin/python3` 為 `3.9` 或以上（`cd_puller.py` 與 `validate_contract.py` 全程使用 `/usr/bin/python3 -I` 標準函式庫，無外部套件）。
 2. `/Volumes/JCV-Projects` 已掛載且可用空間 `>= 10 GiB`（低於 `10 GiB` 時 `cd_puller.py` 會直接拒跑）。
 3. `portfolio-runtime.env` 權限為 `0600` 且三個鍵名存在（**禁止印出 `.env` 內容或任何密鑰值**）。
+4. 若納管私人 repo（如 `qw2811569/jcv-ops`），另確認 `~/.config/jcv-ops/alert.env` 為 `0600` 且含唯讀 `GITHUB_TOKEN` 鍵名（不印值）。
 
 ---
 
@@ -133,26 +134,28 @@ launchctl print "gui/$UID_NUM/com.jiucai.mac-disk-watch" | grep -E 'state =|runs
 在進入 CD-1（正式開啟自動換版）前，必須維持 `CD_DRY_RUN=1` 在試點排程連續觀察 **48 小時（約 192 輪 900 秒 tick）**：
 
 1. **前置確認（第 0 小時）**：
-   - 確認 `/Volumes/JCV-Projects/runtime/_cd/registry.json` 內五庫 `enabled` 狀態符合測試計畫（CD-0 觀察期間維持 `false` 或僅針對有 `deploy/cd.json` 的測試目標開啟 `--dry-run`）。
+   - 確認 `/Volumes/JCV-Projects/runtime/_cd/registry.json` 狀態與目標一致：
+     - 若全部 repo 為 `enabled: false`（`registry.example.json` 預設），每輪輸出應為 `ok: true`、`api_calls: 0`、`repos: []`。
+     - 若已針對某個測試目標設為 `enabled: true` 且啟用 `--dry-run`，因 `--dry-run` 不寫入 `state.json`，若無既有 `state.json`，每輪會探測遠端與 CI 並輸出 `WOULD_DEPLOY`／`WAIT_WINDOW`／`WAIT_CI`／`NO_MATCHING_COMPONENTS`（僅在已有 `state.json` 且 `last_completed_sha == remote_sha` 時才回報 `NO_CHANGE` 且 `api_calls: 0`）。
    - 確認 `com.jiucai.mac-disk-watch` 在 15 分鐘後開始產出 `/Volumes/JCV-Projects/runtime/_cd/logs/cd-puller.log`，且 `prod_watch` 的 `latest.json`／`prod-watch-state.json` 仍正常更新。
 2. **第 24 小時與第 48 小時核對項目**：
    ```sh
    # 1. 排程運行計數與結束碼（應穩定遞增且 last exit code = 0）
    launchctl print "gui/$(id -u)/com.jiucai.mac-disk-watch" | grep -E 'state =|runs =|last exit code ='
 
-   # 2. 統計最近 192 筆 dry-run 紀錄，確認無錯誤、無誤切換、無誤發 API
+   # 2. 統計最近 192 筆 dry-run 紀錄，確認無錯誤、無誤切換
    tail -n 200 /Volumes/JCV-Projects/runtime/_cd/logs/cd-puller.log
 
-   # 3. 確認禁止窗（平日 15:00-23:00、每日 00:00-00:15、每小時 :02-:08 / :32-:38、週三/五 13:00-22:00）正確回報 WAIT_WINDOW
-   grep -E 'WAIT_WINDOW|NO_CHANGE|WOULD_DEPLOY|ERROR|FAILED' /Volumes/JCV-Projects/runtime/_cd/logs/cd-puller.log | tail -n 50
+   # 3. 確認禁止窗與 dry-run 計畫輸出（例如 WAIT_WINDOW、WOULD_DEPLOY、NO_CHANGE、NO_MATCHING_COMPONENTS）
+   grep -E 'WAIT_WINDOW|NO_CHANGE|NO_MATCHING_COMPONENTS|WOULD_DEPLOY|ERROR|FAILED' /Volumes/JCV-Projects/runtime/_cd/logs/cd-puller.log | tail -n 50
 
    # 4. 確認無人觸動線上目錄或 state.json
    ls -la /Volumes/JCV-Projects/runtime/_cd/
    ```
 3. **48 小時通過標準（缺一不可）**：
    - 連續 48 小時（>= 190 輪）`com.jiucai.mac-disk-watch` 的 `last exit code = 0`，`prod_watch.py` 巡檢無中斷、無延遲告警。
-   - 有新 commit 但無變動時 `api_calls = 0`（`NO_CHANGE`）；沒有任何非預期的 Telegram 告警或誤報。
-   - 落在禁止窗與 `budget_sec` 邊界內的 tick 正確輸出 `WAIT_WINDOW`。
+   - 無新 commit（`enabled: true` 且已有 `state.json` 的 `last_completed_sha == remote_sha`）或 `enabled: false` 時 `api_calls = 0`（`NO_CHANGE`）；有新 commit 但未命中元件路徑時應回報 `NO_MATCHING_COMPONENTS`；沒有任何非預期的 Telegram 告警或誤報。
+   - 落在禁止窗與 `budget_sec` 邊界內的 tick（當目標元件進入演練評估時）正確輸出 `WAIT_WINDOW`。
    - 任何 runtime `current` symlink、launchd plist 與 `state.json` 在 `--dry-run` 期間維持 **零異動**。
 
 ---
