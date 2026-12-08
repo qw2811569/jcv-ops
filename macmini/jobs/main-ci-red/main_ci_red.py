@@ -22,7 +22,7 @@ from common.github_api import GitHubApiError, GitHubClient
 
 
 DEFAULT_OWNER = "qw2811569"
-DEFAULT_REPOS = ("portfolio-dashboard", "jcv-podcast", "jcv-courses", "jcv-self-media", "jcv-ops")
+DEFAULT_REPOS = ("portfolio-dashboard", "jcv-podcast", "jcv-courses-v2", "jcv-self-media", "jcv-ops")
 DEFAULT_STATE_DIR = "/Volumes/JCV-Projects/runtime/jcv-ops/state/main-ci-red"
 BAD_CONCLUSIONS = frozenset({"failure", "timed_out", "startup_failure"})
 MAX_HISTORY = 500

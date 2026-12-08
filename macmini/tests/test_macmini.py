@@ -164,7 +164,7 @@ git -C "$4" remote add origin "$3"
         self.assertEqual(marker.read_text().splitlines(), [
             "qw2811569/portfolio-dashboard main",
             "qw2811569/jcv-podcast migration/podcast-standalone-20261007",
-            "qw2811569/jcv-courses migration/standalone-20261007",
+            "qw2811569/jcv-courses-v2 migration/standalone-20261007",
             "qw2811569/jcv-self-media main",
             "qw2811569/jcv-ops main",
         ])
