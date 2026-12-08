@@ -185,22 +185,98 @@ class ToolchainTests(unittest.TestCase):
         self.assertIn("symlink", app.stderr)
 
     def test_unmounted_volumes_jcv_projects_guard(self):
+        for mode in ("--apply", "--dry-run", "--check"):
+            with self.subTest(mode=mode):
+                cmd = [
+                    "/bin/bash",
+                    str(SCRIPT),
+                    mode,
+                    "--source",
+                    str(self.source_dir),
+                    "--dest-root",
+                    "/Volumes/JCV-Projects/runtime/_toolchains",
+                    "--mount-bin",
+                    str(self.mount_bin),
+                    "--python-bin",
+                    sys.executable,
+                ]
+                res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=15)
+                self.assertEqual(res.returncode, 1)
+                self.assertIn("/Volumes/JCV-Projects is not mounted", res.stderr)
+
+    def test_trailing_slash_normalization_and_version_validation(self):
+        self.addCleanup(self.cleanup_readonly_dest)
+        # Trailing slash on --source must still copy cleanly via cp -RPp
         cmd = [
             "/bin/bash",
             str(SCRIPT),
             "--apply",
             "--source",
-            str(self.source_dir),
+            str(self.source_dir) + "/",
             "--dest-root",
-            "/Volumes/JCV-Projects/runtime/_toolchains",
+            str(self.dest_root) + "/",
+            "--allow-unmounted-dest",
             "--mount-bin",
             str(self.mount_bin),
             "--python-bin",
             sys.executable,
         ]
         res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=15)
-        self.assertEqual(res.returncode, 1)
-        self.assertIn("/Volumes/JCV-Projects is not mounted", res.stderr)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("INSTALLED:", res.stdout)
+
+        # Symlink --dest-root with trailing slash must still be rejected
+        sym_root = self.root / "sym-root"
+        sym_root.symlink_to(self.dest_root)
+        res_sym_root = subprocess.run(
+            [
+                "/bin/bash",
+                str(SCRIPT),
+                "--check",
+                "--dest-root",
+                str(sym_root) + "/",
+                "--allow-unmounted-dest",
+                "--python-bin",
+                sys.executable,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+        self.assertEqual(res_sym_root.returncode, 1)
+        self.assertIn("symlink", res_sym_root.stderr)
+
+        # Symlink --source with trailing slash must still be rejected
+        sym_src = self.root / "sym-src"
+        sym_src.symlink_to(self.source_dir)
+        res_sym_src = subprocess.run(
+            [
+                "/bin/bash",
+                str(SCRIPT),
+                "--dry-run",
+                "--source",
+                str(sym_src) + "/",
+                "--dest-root",
+                str(self.dest_root),
+                "--allow-unmounted-dest",
+                "--python-bin",
+                sys.executable,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+        self.assertEqual(res_sym_src.returncode, 1)
+        self.assertIn("symlink", res_sym_src.stderr)
+
+        # Invalid --version values containing / or empty/.. must be rejected
+        for bad_ver in ("", "..", "v24/13"):
+            with self.subTest(bad_ver=bad_ver):
+                res_ver = self.run_tool("--check", "--version", bad_ver)
+                self.assertEqual(res_ver.returncode, 2)
+                self.assertIn("invalid --version", res_ver.stderr)
 
     def test_shell_syntax(self):
         bash_res = subprocess.run(["/bin/bash", "-n", str(SCRIPT)], capture_output=True, text=True, check=False)

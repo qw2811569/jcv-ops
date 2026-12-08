@@ -92,7 +92,29 @@ if [ -z "$PYTHON_BIN" ]; then
   fi
 fi
 
-DEST_DIR="${DEST_ROOT%/}/node-${EXPECTED_VERSION}"
+strip_trailing_slashes() {
+  local p="$1"
+  while [ "$p" != "/" ] && [ "${p%/}" != "$p" ]; do
+    p="${p%/}"
+  done
+  printf '%s' "$p"
+}
+
+SOURCE_DIR="$(strip_trailing_slashes "$SOURCE_DIR")"
+DEST_ROOT="$(strip_trailing_slashes "$DEST_ROOT")"
+
+case "$EXPECTED_VERSION" in
+  ""|"."|".."|*/*)
+    printf 'ERROR: invalid --version value: %s\n' "$EXPECTED_VERSION" >&2
+    exit 2
+    ;;
+esac
+
+if [ "$DEST_ROOT" = "/" ]; then
+  DEST_DIR="/node-${EXPECTED_VERSION}"
+else
+  DEST_DIR="${DEST_ROOT}/node-${EXPECTED_VERSION}"
+fi
 
 sha256_file() {
   local target="$1"
@@ -272,6 +294,7 @@ if [ -L "$DEST_ROOT" ]; then
 fi
 
 if [ "$MODE" = "check" ]; then
+  check_dest_mount_gate || exit 1
   if [ ! -e "$DEST_DIR" ] && [ ! -L "$DEST_DIR" ]; then
     printf 'NOT_INSTALLED: %s\n' "$DEST_DIR"
     exit 2

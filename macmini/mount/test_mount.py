@@ -257,6 +257,7 @@ class MountScriptTests(unittest.TestCase):
             self.assertEqual(len(tg_state["calls"]), 1)
             self.assertIn("[告警]", tg_state["calls"][0]["body"]["text"])
             self.assertIn("bundle_not_found", tg_state["calls"][0]["body"]["text"])
+            self.assertIn("telegram=sent", r1.stdout)
             self.assertEqual(len(self.osascript_log.read_text(encoding="utf-8").splitlines()), 1)
 
             # Secret non-leakage check
@@ -272,22 +273,28 @@ class MountScriptTests(unittest.TestCase):
             self.assertEqual(len(tg_state["calls"]), 1)
             self.assertEqual(len(self.osascript_log.read_text(encoding="utf-8").splitlines()), 1)
 
+            # Clock stepped backward before NTP sync: must not silently suppress alert
+            r_back = self.run_mount(env=self.make_env(api_base=api_base, now_epoch=base_epoch - 60))
+            self.assertEqual(r_back.returncode, 1)
+            self.assertEqual(len(tg_state["calls"]), 2)
+
             # T=+7h (past 6h throttle): alerts again
             r3 = self.run_mount(env=self.make_env(api_base=api_base, now_epoch=base_epoch + 25200))
             self.assertEqual(r3.returncode, 1)
-            self.assertEqual(len(tg_state["calls"]), 2)
-            self.assertEqual(len(self.osascript_log.read_text(encoding="utf-8").splitlines()), 2)
+            self.assertEqual(len(tg_state["calls"]), 3)
+            self.assertEqual(len(self.osascript_log.read_text(encoding="utf-8").splitlines()), 3)
 
             # T=+7h10m: SSD appears -> recovery alert once, then quiet on next run
             self.projects_bundle.mkdir(parents=True)
             r4 = self.run_mount(env=self.make_env(api_base=api_base, now_epoch=base_epoch + 25800))
             self.assertEqual(r4.returncode, 0, r4.stderr)
-            self.assertEqual(len(tg_state["calls"]), 3)
-            self.assertIn("[恢復]", tg_state["calls"][2]["body"]["text"])
+            self.assertEqual(len(tg_state["calls"]), 4)
+            self.assertIn("[恢復]", tg_state["calls"][3]["body"]["text"])
+            self.assertIn("telegram=sent", r4.stdout)
 
             r5 = self.run_mount(env=self.make_env(api_base=api_base, now_epoch=base_epoch + 26400))
             self.assertEqual(r5.returncode, 0, r5.stderr)
-            self.assertEqual(len(tg_state["calls"]), 3)
+            self.assertEqual(len(tg_state["calls"]), 4)
         finally:
             srv.shutdown()
             srv.server_close()

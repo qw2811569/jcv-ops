@@ -394,6 +394,7 @@ if ACTION == "ok":
             f"- {RECOVERY_MOUNT}: {recovery_note}"
         )
         delivered, tg_status = dispatch_telegram(tg_env, msg)
+        print(f"mount-jcv-projects: telegram={tg_status}")
         send_osascript("外接硬碟", f"JCV-Projects 已恢復掛載（jcv-imap-recovery: {'已掛載' if RECOVERY_MOUNTED else '未掛載'}）")
         if delivered:
             active.pop(ISSUE_KEY, None)
@@ -425,7 +426,7 @@ if ACTION == "failed":
     within_throttle = (
         isinstance(last_notified_epoch, int)
         and not isinstance(last_notified_epoch, bool)
-        and (epoch - last_notified_epoch) < THROTTLE_SECONDS
+        and 0 <= (epoch - last_notified_epoch) < THROTTLE_SECONDS
     )
 
     tg_status = "deduped"
@@ -437,6 +438,7 @@ if ACTION == "failed":
             f"- {RECOVERY_MOUNT}: {recovery_note}"
         )
         delivered, tg_status = dispatch_telegram(tg_env, msg)
+        print(f"mount-jcv-projects: telegram={tg_status}")
         send_osascript("外接硬碟", f"JCV-Projects 沒掛上（{reason_text}）")
         notified_count = int(prev_issue.get("notified_count", 0) or 0)
         if delivered:
@@ -493,7 +495,7 @@ if [ "$JCV_MOUNT_DRY_RUN" = "1" ]; then
   proj_flag="$(bool_flag is_mounted "$JCV_PROJECTS_MOUNT")"
   arch_flag="$(bool_flag is_mounted "$JCV_ARCHIVE_MOUNT")"
   rec_flag="$(bool_flag is_mounted "$JCV_IMAP_RECOVERY_MOUNT")"
-  run_python_helper "dry-run" "none" "$proj_flag" "$arch_flag" "$rec_flag"
+  run_python_helper "dry-run" "none" "$proj_flag" "$arch_flag" "$rec_flag" || exit 1
   if [ "$proj_flag" = "1" ] || [ -d "$JCV_PROJECTS_BUNDLE" ]; then
     exit 0
   fi
