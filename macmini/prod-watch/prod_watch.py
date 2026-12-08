@@ -1,0 +1,1483 @@
+#!/usr/bin/env python3
+"""Read-only mac-mini production health watcher with Telegram and desktop alerts.
+
+Designed to replace mac-disk-watch.py on the existing 900s com.jiucai.mac-disk-watch
+LaunchAgent without adding new schedules or third-party dependencies.
+Compatible with macOS /usr/bin/python3 -I (Python 3.9+ standard library only).
+"""
+
+import argparse
+from datetime import datetime, timedelta, timezone
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import stat
+import subprocess
+import sys
+import urllib.parse
+
+GIB = 1024 ** 3
+DEFAULT_CONFIG_PATH = Path(__file__).resolve().with_name("config.json")
+MAX_ATTEMPT_FILES = 8192
+MAX_LAUNCH_FILES = 8192
+MAX_TELEGRAM_TEXT = 3900
+MAX_TELEGRAM_RESPONSE = 64 * 1024
+TELEGRAM_KEYS = ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "TELEGRAM_ALERT_ENABLED")
+TRUTHY_VALUES = frozenset({"1", "true", "yes", "on"})
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+ATTEMPT_RE = re.compile(r"^([a-f0-9-]{36})-(start|finish|busy)\.json$")
+REASON_RE = re.compile(r"^[A-Za-z0-9_-]{1,100}$")
+TOP_LEVEL_KV_RE = re.compile(r"^\t([a-z ]+) = (.+)$")
+INT_PREFIX_RE = re.compile(r"^(-?\d+)(?:\b|:|$)")
+ENV_LINE_RE = re.compile(r"^\s*(?:export\s+)?([A-Z0-9_]+)\s*=\s*(.*?)\s*$")
+
+TRACKED_BYTES = (
+    "codex_sessions_bytes",
+    "claude_vm_bytes",
+    "claude_diff_bytes",
+    "claude_projects_bytes",
+    "claude_app_cache_bytes",
+    "chrome_cache_bytes",
+    "vscode_agent_cache_bytes",
+    "huggingface_cache_bytes",
+    "codex_runtime_cache_bytes",
+    "notion_update_cache_bytes",
+    "codex_thread_index_bytes",
+    "vscode_extensions_bytes",
+    "claude_cli_versions_bytes",
+    "private_tmp_bytes",
+)
+
+
+def expand_path(raw):
+    return Path(os.path.expanduser(str(raw)))
+
+
+def utc_now():
+    return datetime.now(timezone.utc)
+
+
+def parse_iso_utc(raw):
+    if not isinstance(raw, str) or not raw:
+        return None
+    text = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return None
+    return dt.astimezone(timezone.utc)
+
+
+def format_iso_utc(dt):
+    return dt.astimezone(timezone.utc).isoformat(timespec="seconds")
+
+
+def load_config(path):
+    raw = Path(path).read_text(encoding="utf-8")
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError("config root must be an object")
+    return data
+
+
+def read_regular_json(path, max_bytes=2 * 1024 * 1024):
+    """Read a regular non-symlink JSON file without following symlinks."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("not a regular file")
+        if info.st_size > max_bytes:
+            raise ValueError("file too large")
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            raw = stream.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            raise ValueError("file exceeded limit")
+        return json.loads(raw.decode("utf-8"))
+    finally:
+        os.close(fd)
+
+
+def allocated_bytes(path):
+    """Count allocated blocks, without following symlinks or reading contents."""
+    try:
+        info = path.lstat()
+    except OSError:
+        return 0
+    if path.is_symlink():
+        return 0
+    if not path.is_dir():
+        return info.st_blocks * 512
+    total = info.st_blocks * 512
+    try:
+        with os.scandir(path) as entries:
+            for entry in entries:
+                total += allocated_bytes(Path(entry.path))
+    except OSError:
+        pass
+    return total
+
+
+def usable_bytes(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def usable_sample(row):
+    if not isinstance(row, dict):
+        return False
+    at_utc, free = row.get("at_utc"), row.get("free_bytes")
+    if not isinstance(at_utc, str) or not usable_bytes(free):
+        return False
+    return parse_iso_utc(at_utc) is not None
+
+
+def read_history(log_path):
+    rows, skipped = [], []
+    if not log_path.exists():
+        return rows, skipped
+    try:
+        lines = log_path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return rows, [f"{log_path}: unreadable"]
+    for number, line in enumerate(lines, 1):
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            row = None
+        if usable_sample(row):
+            rows.append(row)
+        else:
+            skipped.append(f"{log_path}:{number}")
+    return rows, skipped
+
+
+def read_previous_sample(state_path):
+    if not state_path.exists():
+        return None, None
+    try:
+        row = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None, f"{state_path}: unreadable"
+    if not usable_sample(row):
+        return None, f"{state_path}: unusable"
+    return row, None
+
+
+def append_sample(log_path, row):
+    with log_path.open("ab+") as output:
+        end = output.seek(0, os.SEEK_END)
+        if end:
+            output.seek(end - 1)
+            if output.read(1) != b"\n":
+                output.write(b"\n")
+        output.write((json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8"))
+
+
+def trend(current, history):
+    now = parse_iso_utc(current["at_utc"])
+    if now is None:
+        return {"status": "no_24h_baseline", "current": current}
+    candidates = []
+    for row in history:
+        row_dt = parse_iso_utc(row["at_utc"])
+        if row_dt is not None and 0 <= (now - row_dt).total_seconds() <= 86400:
+            candidates.append(row)
+    if not candidates:
+        return {"status": "no_24h_baseline", "current": current}
+    baseline = min(
+        candidates,
+        key=lambda row: (
+            -sum(usable_bytes(row.get(key)) for key in TRACKED_BYTES),
+            row["at_utc"],
+        ),
+    )
+    return {
+        "status": "observed",
+        "baseline_at_utc": baseline["at_utc"],
+        "current_at_utc": current["at_utc"],
+        "available_delta_bytes": current["free_bytes"] - baseline["free_bytes"],
+        "baseline_missing_fields": [
+            key
+            for key in TRACKED_BYTES
+            if usable_bytes(current.get(key)) and not usable_bytes(baseline.get(key))
+        ],
+        "tracked_allocated_delta_bytes": {
+            key: current[key] - baseline[key]
+            for key in TRACKED_BYTES
+            if usable_bytes(current.get(key)) and usable_bytes(baseline.get(key))
+        },
+        "note": "分類目錄增減不等於可用空間變化的完整歸因；快取汰換和 APFS 另計。",
+    }
+
+
+def compute_statvfs_metrics(st):
+    frsize = st.f_frsize or st.f_bsize
+    total_bytes = st.f_blocks * frsize
+    used_bytes = max(0, (st.f_blocks - st.f_bfree) * frsize)
+    avail_bytes = st.f_bavail * frsize
+    denom = used_bytes + avail_bytes
+    used_pct = round((used_bytes / denom) * 100.0, 2) if denom > 0 else 100.0
+    return {
+        "total_bytes": total_bytes,
+        "used_bytes": used_bytes,
+        "avail_bytes": avail_bytes,
+        "used_pct": used_pct,
+    }
+
+
+def sample_caches(now=None, primary_metrics=None, include_system_caches=True):
+    now = now or utc_now()
+    home = Path.home()
+    row = {
+        "at_utc": format_iso_utc(now),
+        "free_bytes": primary_metrics["avail_bytes"] if primary_metrics else 0,
+        "used_bytes": primary_metrics["used_bytes"] if primary_metrics else 0,
+        "total_bytes": primary_metrics["total_bytes"] if primary_metrics else 0,
+        "used_pct": primary_metrics["used_pct"] if primary_metrics else 0.0,
+    }
+    if not include_system_caches:
+        return row
+    row.update({
+        "codex_sessions_bytes": allocated_bytes(home / ".codex/sessions"),
+        "claude_vm_bytes": allocated_bytes(home / "Library/Application Support/Claude/vm_bundles"),
+        "claude_diff_bytes": allocated_bytes(Path("/private/tmp/claude-501/bash-edit-diff")),
+        "claude_projects_bytes": allocated_bytes(home / ".claude/projects"),
+        "claude_app_cache_bytes": allocated_bytes(home / "Library/Application Support/Claude/Cache"),
+        "chrome_cache_bytes": allocated_bytes(home / "Library/Caches/Google/Chrome"),
+        "vscode_agent_cache_bytes": allocated_bytes(home / "Library/Application Support/Code/agent-host/sdk-cache"),
+        "huggingface_cache_bytes": allocated_bytes(home / ".cache/huggingface"),
+        "codex_runtime_cache_bytes": allocated_bytes(home / ".cache/codex-runtimes"),
+        "notion_update_cache_bytes": allocated_bytes(home / "Library/Caches/notion.id.ShipIt")
+        + allocated_bytes(home / "Library/Caches/notion-updater"),
+        "codex_thread_index_bytes": allocated_bytes(home / ".codex/thread_history_1.sqlite"),
+        "vscode_extensions_bytes": allocated_bytes(home / ".vscode-server/extensions"),
+        "claude_cli_versions_bytes": allocated_bytes(home / ".local/share/claude/versions"),
+        "private_tmp_bytes": allocated_bytes(Path("/private/tmp")),
+    })
+    return row
+
+
+def make_issue(key, category, summary, detail):
+    return {
+        "key": key,
+        "category": category,
+        "summary": summary,
+        "detail": detail,
+    }
+
+
+def check_disk(
+    config,
+    prev_sample,
+    history,
+    now,
+    statvfs_fn=os.statvfs,
+    ismount_fn=os.path.ismount,
+    exists_fn=os.path.exists,
+    sample_caches_fn=sample_caches,
+):
+    disk_cfg = config.get("disk", {})
+    volumes_cfg = disk_cfg.get("volumes", [])
+    issues = []
+    volumes_report = []
+    primary_metrics = None
+
+    for idx, vol in enumerate(volumes_cfg):
+        name = vol["name"]
+        path = vol["path"]
+        require_mounted = bool(vol.get("require_mounted", False))
+        entry = {"name": name, "path": path, "mounted": True}
+
+        if require_mounted and (not exists_fn(path) or not ismount_fn(path)):
+            entry["mounted"] = False
+            volumes_report.append(entry)
+            issues.append(
+                make_issue(
+                    f"disk:{name}:unmounted",
+                    "disk",
+                    f"磁碟 {name}（{path}）未掛載",
+                    f"必要磁碟卷 {path} 未掛載",
+                )
+            )
+            continue
+
+        try:
+            st = statvfs_fn(path)
+        except OSError as exc:
+            entry["mounted"] = False
+            entry["error"] = type(exc).__name__
+            volumes_report.append(entry)
+            issues.append(
+                make_issue(
+                    f"disk:{name}:stat_failed",
+                    "disk",
+                    f"磁碟 {name}（{path}）無法讀取狀態",
+                    f"statvfs 失敗: {type(exc).__name__}",
+                )
+            )
+            continue
+
+        metrics = compute_statvfs_metrics(st)
+        if idx == 0 or name == "data":
+            primary_metrics = metrics
+        avail_gib = round(metrics["avail_bytes"] / GIB, 2)
+        used_pct = metrics["used_pct"]
+        entry.update(
+            {
+                "avail_gib": avail_gib,
+                "used_pct": used_pct,
+                "used_bytes": metrics["used_bytes"],
+                "avail_bytes": metrics["avail_bytes"],
+                "total_bytes": metrics["total_bytes"],
+            }
+        )
+        volumes_report.append(entry)
+
+        warn_pct = vol.get("warn_pct")
+        if warn_pct is not None and used_pct >= float(warn_pct):
+            issues.append(
+                make_issue(
+                    f"disk:{name}:high_usage",
+                    "disk",
+                    f"磁碟 {name} 使用率 {used_pct:.1f}% 達上限（會擋 Herdr 開工）",
+                    f"{path} Herdr 使用率 used/(used+avail) = {used_pct:.2f}% >= {warn_pct}%，剩餘 {avail_gib:.1f} GiB",
+                )
+            )
+
+        low_gib = vol.get("low_gib")
+        if low_gib is not None and metrics["avail_bytes"] < float(low_gib) * GIB:
+            issues.append(
+                make_issue(
+                    f"disk:{name}:low_space",
+                    "disk",
+                    f"磁碟 {name} 可用空間只剩 {avail_gib:.1f} GiB",
+                    f"{path} 可用 {avail_gib:.1f} GiB < {low_gib} GiB",
+                )
+            )
+
+        drop_gib = vol.get("drop_gib")
+        if (
+            (idx == 0 or name == "data")
+            and drop_gib is not None
+            and prev_sample is not None
+        ):
+            drop = prev_sample["free_bytes"] - metrics["avail_bytes"]
+            if drop >= float(drop_gib) * GIB:
+                prev_dt = parse_iso_utc(prev_sample["at_utc"])
+                elapsed_s = (now - prev_dt).total_seconds() if prev_dt else 999999
+                window = "15 分鐘內" if elapsed_s <= 20 * 60 else "自上次採樣後"
+                issues.append(
+                    make_issue(
+                        f"disk:{name}:sudden_drop",
+                        "disk",
+                        f"磁碟 {name} {window}可用空間驟減 {drop / GIB:.1f} GiB",
+                        f"{path} {window}可用空間減少 {drop / GIB:.2f} GiB（剩 {avail_gib:.1f} GiB）",
+                    )
+                )
+
+    track_caches = bool(disk_cfg.get("track_caches", True))
+    if sample_caches_fn is sample_caches:
+        current_sample = sample_caches_fn(
+            now=now,
+            primary_metrics=primary_metrics,
+            include_system_caches=track_caches,
+        )
+    else:
+        current_sample = sample_caches_fn(now=now, primary_metrics=primary_metrics)
+    growth_info = None
+    codex_growth_gib = disk_cfg.get("codex_growth_gib")
+    if codex_growth_gib is not None and primary_metrics is not None:
+        try:
+            growth_info = trend(current_sample, history)
+        except Exception as exc:  # noqa: BLE001
+            growth_info = {"status": "error", "error": type(exc).__name__}
+        if isinstance(growth_info, dict) and growth_info.get("status") == "observed":
+            inc = growth_info["tracked_allocated_delta_bytes"].get("codex_sessions_bytes", 0)
+            if inc >= float(codex_growth_gib) * GIB:
+                issues.append(
+                    make_issue(
+                        "disk:data:codex_growth",
+                        "disk",
+                        f"Codex 對話紀錄近 24 小時增加 {inc / GIB:.1f} GiB",
+                        f"codex_sessions_bytes 24h delta = +{inc / GIB:.2f} GiB",
+                    )
+                )
+
+    return {
+        "volumes": volumes_report,
+        "sample": current_sample,
+        "trend": growth_info,
+    }, issues
+
+
+def parse_launchctl_list(text):
+    entries = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split("\t")
+        if len(parts) != 3:
+            parts = line.split(None, 2)
+        if len(parts) != 3:
+            continue
+        pid_str, status_str, label = parts[0].strip(), parts[1].strip(), parts[2].strip()
+        if label == "Label" and pid_str == "PID":
+            continue
+        pid = None
+        if pid_str != "-":
+            try:
+                pid = int(pid_str)
+            except ValueError:
+                pid = None
+        status = None
+        if status_str != "-":
+            try:
+                status = int(status_str)
+            except ValueError:
+                status = None
+        entries[label] = {"pid": pid, "status": status}
+    return entries
+
+
+def parse_launchctl_print(text):
+    parsed = {}
+    for line in text.splitlines():
+        match = TOP_LEVEL_KV_RE.match(line)
+        if not match:
+            continue
+        key, val = match.group(1).strip(), match.group(2).strip()
+        parsed[key] = val
+
+    state = parsed.get("state")
+    runs = None
+    if "runs" in parsed:
+        try:
+            runs = int(parsed["runs"])
+        except ValueError:
+            runs = None
+    pid = None
+    if "pid" in parsed:
+        try:
+            pid = int(parsed["pid"])
+        except ValueError:
+            pid = None
+
+    has_last_exit = "last exit code" in parsed
+    last_exit_code = None
+    if has_last_exit:
+        raw_exit = parsed["last exit code"]
+        if raw_exit != "(never exited)":
+            m = INT_PREFIX_RE.match(raw_exit)
+            if m:
+                last_exit_code = int(m.group(1))
+    return {
+        "state": state,
+        "runs": runs,
+        "pid": pid,
+        "has_last_exit": has_last_exit,
+        "last_exit_code": last_exit_code,
+    }
+
+
+def _default_run_cmd(argv, timeout):
+    return subprocess.run(argv, capture_output=True, text=True, check=False, timeout=timeout)
+
+
+def check_launchd(config, prev_keepalive_runs, uid=None, run_cmd=None):
+    launchd_cfg = config.get("launchd", {})
+    services_cfg = launchd_cfg.get("services", [])
+    if not services_cfg:
+        return {"ok": True, "services": {}}, [], {}
+
+    run_cmd = run_cmd or _default_run_cmd
+    uid = os.getuid() if uid is None else uid
+    restart_thresh = int(launchd_cfg.get("restart_delta_threshold", 2))
+    prev_runs_map = prev_keepalive_runs if isinstance(prev_keepalive_runs, dict) else {}
+
+    try:
+        res = run_cmd(["/bin/launchctl", "list"], 10)
+    except (OSError, subprocess.SubprocessError) as exc:
+        issue = make_issue(
+            "launchd:command_failed",
+            "launchd",
+            "無法執行 launchctl list",
+            f"launchctl list 失敗: {type(exc).__name__}",
+        )
+        return {"ok": False, "error": type(exc).__name__, "services": {}}, [issue], dict(prev_runs_map)
+
+    if res.returncode != 0:
+        issue = make_issue(
+            "launchd:command_failed",
+            "launchd",
+            f"launchctl list 回傳非零狀態 ({res.returncode})",
+            f"launchctl list exit={res.returncode}",
+        )
+        return {"ok": False, "error": f"exit_{res.returncode}", "services": {}}, [issue], dict(prev_runs_map)
+
+    listed = parse_launchctl_list(res.stdout)
+    issues = []
+    services_report = {}
+    new_runs_map = {}
+
+    for svc in services_cfg:
+        label = svc["label"]
+        kind = svc["kind"]
+        group = svc.get("group", "")
+        if label not in listed:
+            services_report[label] = {
+                "kind": kind,
+                "group": group,
+                "loaded": False,
+                "pid": None,
+                "state": None,
+                "runs": None,
+                "last_exit_code": None,
+                "ok": False,
+            }
+            issues.append(
+                make_issue(
+                    f"launchd:{label}:not_loaded",
+                    "launchd",
+                    f"服務 {label} 未載入 launchd",
+                    f"launchctl list 找不到 {label}（group={group}）",
+                )
+            )
+            continue
+
+        list_info = listed[label]
+        print_info = None
+        try:
+            pres = run_cmd(["/bin/launchctl", "print", f"gui/{uid}/{label}"], 5)
+            if pres.returncode == 0:
+                print_info = parse_launchctl_print(pres.stdout)
+        except (OSError, subprocess.SubprocessError):
+            print_info = None
+
+        pid = print_info["pid"] if (print_info and print_info["pid"] is not None) else list_info["pid"]
+        state = print_info["state"] if print_info else None
+        runs = print_info["runs"] if print_info else None
+        if print_info and print_info["has_last_exit"]:
+            last_exit = print_info["last_exit_code"]
+        else:
+            last_exit = list_info["status"]
+
+        svc_ok = True
+        runs_delta = 0
+
+        if kind == "keep_alive":
+            alive = pid is not None and pid > 0 and (state is None or state == "running")
+            if runs is not None:
+                new_runs_map[label] = runs
+                prev_r = prev_runs_map.get(label)
+                if isinstance(prev_r, int) and runs >= prev_r:
+                    runs_delta = runs - prev_r
+            if not alive:
+                svc_ok = False
+                issues.append(
+                    make_issue(
+                        f"launchd:{label}:not_running",
+                        "launchd",
+                        f"常駐服務 {label} 未存活",
+                        f"state={state or 'unknown'}, pid={pid}, last_exit={last_exit}, runs={runs}",
+                    )
+                )
+            allowed_restart = set(svc.get("allowed_restart_exit_codes", [0, -15, 15]))
+            is_crash_restart = runs_delta >= 1 and last_exit is not None and last_exit not in allowed_restart
+            if runs_delta >= restart_thresh or is_crash_restart:
+                svc_ok = False
+                issues.append(
+                    make_issue(
+                        f"launchd:{label}:restart_loop",
+                        "launchd",
+                        f"常駐服務 {label} 異常重啟 (+{runs_delta} 次)",
+                        f"runs_delta={runs_delta}, runs={runs}, last_exit={last_exit}, state={state}",
+                    )
+                )
+        else:
+            allowed_exits = set(svc.get("allowed_exit_codes", [0]))
+            if last_exit is not None and last_exit not in allowed_exits:
+                svc_ok = False
+                issues.append(
+                    make_issue(
+                        f"launchd:{label}:exit_nonzero",
+                        "launchd",
+                        f"排程 {label} 上次執行失敗 (exit {last_exit})",
+                        f"last_exit={last_exit}, runs={runs}, group={group}",
+                    )
+                )
+
+        services_report[label] = {
+            "kind": kind,
+            "group": group,
+            "loaded": True,
+            "pid": pid,
+            "state": state,
+            "runs": runs,
+            "runs_delta": runs_delta if kind == "keep_alive" else None,
+            "last_exit_code": last_exit,
+            "ok": svc_ok,
+        }
+
+    return {"ok": len(issues) == 0, "services": services_report}, issues, new_runs_map
+
+
+def check_http(config, connection_factory=None):
+    conn_cls = connection_factory or http.client.HTTPConnection
+    http_cfg = config.get("http_checks", [])
+    issues = []
+    services_report = []
+
+    for svc in http_cfg:
+        name = svc["name"]
+        host = svc.get("host", "127.0.0.1")
+        port = int(svc["port"])
+        timeout = float(svc.get("timeout_seconds", 5))
+        if host not in LOOPBACK_HOSTS and not svc.get("allow_non_loopback", False):
+            issues.append(
+                make_issue(
+                    f"http:{name}",
+                    "http",
+                    f"HTTP 檢查 {name} 拒絕非本機位址",
+                    f"host={host} not in loopback allowlist",
+                )
+            )
+            services_report.append({"name": name, "ok": False, "probes": []})
+            continue
+
+        probe_results = []
+        failed_notes = []
+        for probe in svc.get("probes", []):
+            path = probe["path"]
+            expected = int(probe["expected_status"])
+            conn = None
+            try:
+                conn = conn_cls(host, port, timeout=timeout)
+                conn.request("GET", path, headers={"Host": f"{host}:{port}", "Connection": "close"})
+                resp = conn.getresponse()
+                resp.read(4096)
+                status = resp.status
+                ok = status == expected
+                probe_results.append({"path": path, "expected": expected, "status": status, "ok": ok})
+                if not ok:
+                    failed_notes.append(f"{path} -> HTTP {status} (預期 {expected})")
+            except (OSError, http.client.HTTPException) as exc:
+                probe_results.append(
+                    {"path": path, "expected": expected, "status": None, "ok": False, "error": type(exc).__name__}
+                )
+                failed_notes.append(f"{path} -> {type(exc).__name__}")
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+
+        all_ok = len(failed_notes) == 0
+        services_report.append(
+            {
+                "name": name,
+                "host": host,
+                "port": port,
+                "ok": all_ok,
+                "probes": probe_results,
+            }
+        )
+        if not all_ok:
+            summary_tail = "; ".join(failed_notes[:2])
+            if len(failed_notes) > 2:
+                summary_tail += f" (+{len(failed_notes) - 2})"
+            issues.append(
+                make_issue(
+                    f"http:{name}",
+                    "http",
+                    f"HTTP {name} ({host}:{port}) 異常: {summary_tail}",
+                    "; ".join(failed_notes),
+                )
+            )
+
+    return services_report, issues
+
+
+def _sanitize_reason_code(value):
+    if isinstance(value, str) and REASON_RE.fullmatch(value):
+        return value
+    return "UNKNOWN"
+
+
+def _trailing_stops(records):
+    count = 0
+    latest_stop_reason = None
+    for rec in records:
+        status = rec.get("status")
+        if status == "STOP":
+            count += 1
+            latest_stop_reason = _sanitize_reason_code(rec.get("reasonCode"))
+        elif status in ("LOCAL_PUBLISHED", "EARLY_ALREADY_PUBLISHED", "NO_EARLY_SESSION", "PREVIEW_GATES_PASS_NOT_PUBLISHED"):
+            count = 0
+            latest_stop_reason = None
+    return count, latest_stop_reason
+
+
+def check_imap(config, launchd_report, now):
+    imap_cfg = config.get("imap", {})
+    data_root = expand_path(imap_cfg.get("data_root", "/Volumes/JCV-Projects/runtime/imap-producer/data"))
+    logs_dir = expand_path(imap_cfg.get("logs_dir", "/Volumes/JCV-Projects/runtime/imap-producer/logs"))
+    max_age_hours = float(imap_cfg.get("max_receipt_age_hours", 60))
+    stop_thresh = int(imap_cfg.get("consecutive_stop_threshold", 2))
+    backup_label = imap_cfg.get("backup_label", "tw.jcv.imap-backup")
+
+    issues = []
+    backup_svc = launchd_report.get("services", {}).get(backup_label)
+    backup_info = {
+        "label": backup_label,
+        "loaded": backup_svc["loaded"] if backup_svc else None,
+        "last_exit_code": backup_svc["last_exit_code"] if backup_svc else None,
+        "ok": backup_svc["ok"] if backup_svc else None,
+    }
+
+    if not data_root.exists() or data_root.is_symlink() or not data_root.is_dir():
+        issues.append(
+            make_issue(
+                "imap:producer:receipt_missing",
+                "imap",
+                "IMAP producer 資料根目錄不存在",
+                f"找不到 {data_root}",
+            )
+        )
+        return {
+            "data_root": str(data_root),
+            "latest_receipt_at": None,
+            "consecutive_stops": 0,
+            "backup": backup_info,
+        }, issues
+
+    timestamps = []
+    status_info = None
+    status_path = data_root / "site" / "status.json"
+    if status_path.exists() and not status_path.is_symlink():
+        try:
+            st_doc = read_regular_json(status_path)
+            if isinstance(st_doc, dict):
+                status_info = {
+                    "status": st_doc.get("status"),
+                    "reasonCode": _sanitize_reason_code(st_doc.get("reasonCode")),
+                    "consecutiveFailures": st_doc.get("consecutiveFailures"),
+                    "lastAttemptAt": st_doc.get("lastAttemptAt"),
+                    "lastSuccessAt": st_doc.get("lastSuccessAt"),
+                    "nextExpectedAt": st_doc.get("nextExpectedAt"),
+                }
+                dt_attempt = parse_iso_utc(st_doc.get("lastAttemptAt"))
+                if dt_attempt is not None:
+                    timestamps.append(dt_attempt)
+                if st_doc.get("status") == "stale" or st_doc.get("reasonCode") == "IMAP_DEADLINE_MISSED":
+                    issues.append(
+                        make_issue(
+                            "imap:producer:stale",
+                            "imap",
+                            f"IMAP 發布狀態逾期 ({status_info['reasonCode']})",
+                            f"status={st_doc.get('status')}, reasonCode={status_info['reasonCode']}, nextExpectedAt={st_doc.get('nextExpectedAt')}",
+                        )
+                    )
+        except (OSError, ValueError):
+            pass
+
+    epoch_utc = datetime.min.replace(tzinfo=timezone.utc)
+    attempts_dir = data_root / "runs" / "attempts"
+    scheduled_attempts = []
+    if attempts_dir.exists() and not attempts_dir.is_symlink() and attempts_dir.is_dir():
+        by_aid = {}
+        try:
+            with os.scandir(attempts_dir) as entries:
+                for entry in entries:
+                    if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                        continue
+                    m = ATTEMPT_RE.match(entry.name)
+                    if not m:
+                        continue
+                    try:
+                        mtime = entry.stat(follow_symlinks=False).st_mtime
+                    except OSError:
+                        continue
+                    aid, phase = m.group(1), m.group(2)
+                    item = by_aid.setdefault(aid, {"max_mtime": mtime, "files": {}})
+                    if mtime > item["max_mtime"]:
+                        item["max_mtime"] = mtime
+                    item["files"][phase] = entry.name
+        except OSError:
+            by_aid = {}
+
+        pairs = {}
+        file_count = 0
+        for aid in sorted(by_aid.keys(), key=lambda key: (-by_aid[key]["max_mtime"], key)):
+            files = by_aid[aid]["files"]
+            if file_count + len(files) > MAX_ATTEMPT_FILES and file_count > 0:
+                break
+            file_count += len(files)
+            for phase, fname in files.items():
+                try:
+                    doc = read_regular_json(attempts_dir / fname, max_bytes=256 * 1024)
+                except (OSError, ValueError):
+                    continue
+                if isinstance(doc, dict):
+                    pairs.setdefault(aid, {})[phase] = doc
+
+        for aid, pair in pairs.items():
+            if "start" in pair:
+                s = pair["start"]
+                if s.get("scheduled") is True and not s.get("historicalReplay"):
+                    s_at = s.get("startedAt") or ""
+                    if "finish" in pair and isinstance(pair["finish"].get("report"), dict):
+                        f = pair["finish"]
+                        rep = f["report"]
+                        for ts_raw in (f.get("finishedAt"), s_at):
+                            dt = parse_iso_utc(ts_raw)
+                            if dt is not None:
+                                timestamps.append(dt)
+                        scheduled_attempts.append(
+                            {
+                                "attemptId": aid,
+                                "startedAt": s_at,
+                                "status": rep.get("status"),
+                                "reasonCode": rep.get("reasonCode"),
+                            }
+                        )
+                    else:
+                        dt = parse_iso_utc(s_at)
+                        if dt is not None:
+                            timestamps.append(dt)
+            elif "busy" in pair:
+                b = pair["busy"]
+                b_at = b.get("startedAt") or ""
+                dt = parse_iso_utc(b_at)
+                if dt is not None:
+                    timestamps.append(dt)
+                scheduled_attempts.append(
+                    {
+                        "attemptId": aid,
+                        "startedAt": b_at,
+                        "status": b.get("status", "STOP"),
+                        "reasonCode": b.get("reasonCode", "IMAP_RUN_BUSY"),
+                    }
+                )
+        scheduled_attempts.sort(key=lambda item: (parse_iso_utc(item["startedAt"]) or epoch_utc, item["attemptId"]))
+
+    launch_records = []
+    launches_dir = logs_dir / "launches"
+    if launches_dir.exists() and not launches_dir.is_symlink() and launches_dir.is_dir():
+        launch_files = []
+        try:
+            with os.scandir(launches_dir) as entries:
+                for entry in entries:
+                    if entry.is_symlink() or not entry.is_file(follow_symlinks=False) or not entry.name.endswith(".json"):
+                        continue
+                    try:
+                        mtime = entry.stat(follow_symlinks=False).st_mtime
+                    except OSError:
+                        continue
+                    launch_files.append((mtime, entry.name))
+        except OSError:
+            launch_files = []
+        launch_files.sort(key=lambda pair: (-pair[0], pair[1]))
+        for _, name in launch_files[:MAX_LAUNCH_FILES]:
+            try:
+                doc = read_regular_json(launches_dir / name, max_bytes=256 * 1024)
+            except (OSError, ValueError):
+                continue
+            if not isinstance(doc, dict) or doc.get("mode") != "live":
+                continue
+            for key in ("finishedAt", "startedAt", "at"):
+                dt = parse_iso_utc(doc.get(key))
+                if dt is not None:
+                    timestamps.append(dt)
+                    break
+            if doc.get("status") != "REFUSED":
+                launch_records.append(
+                    {
+                        "startedAt": doc.get("startedAt") or doc.get("at") or "",
+                        "filename": name,
+                        "status": doc.get("status"),
+                        "reasonCode": doc.get("reasonCode"),
+                    }
+                )
+        launch_records.sort(key=lambda item: (parse_iso_utc(item["startedAt"]) or epoch_utc, item["filename"]))
+
+    latest_path = data_root / "runs" / "latest.json"
+    if latest_path.exists() and not latest_path.is_symlink():
+        try:
+            st_info = latest_path.lstat()
+            timestamps.append(datetime.fromtimestamp(st_info.st_mtime, tz=timezone.utc))
+        except OSError:
+            pass
+
+    latest_receipt_dt = max(timestamps) if timestamps else None
+    latest_receipt_str = format_iso_utc(latest_receipt_dt) if latest_receipt_dt else None
+    receipt_age_hours = (
+        round((now - latest_receipt_dt).total_seconds() / 3600.0, 2) if latest_receipt_dt else None
+    )
+
+    if latest_receipt_dt is None:
+        issues.append(
+            make_issue(
+                "imap:producer:receipt_missing",
+                "imap",
+                "IMAP producer 找不到任何 run 收據",
+                f"{data_root} 與 {launches_dir} 均無有效執行時間紀錄",
+            )
+        )
+    elif (now - latest_receipt_dt).total_seconds() > max_age_hours * 3600.0:
+        issues.append(
+            make_issue(
+                "imap:producer:receipt_stale",
+                "imap",
+                f"IMAP producer 收據過舊 ({receipt_age_hours:.1f}h > {max_age_hours:.0f}h)",
+                f"最新收據時間 {latest_receipt_str}，距今 {receipt_age_hours:.1f} 小時",
+            )
+        )
+
+    if scheduled_attempts:
+        latest_attempt_dt = max(
+            (parse_iso_utc(item["startedAt"]) or epoch_utc for item in scheduled_attempts),
+            default=epoch_utc,
+        )
+        newer_launches = [
+            rec
+            for rec in launch_records
+            if (parse_iso_utc(rec["startedAt"]) or epoch_utc) > latest_attempt_dt + timedelta(seconds=2)
+        ]
+        stop_timeline = scheduled_attempts + newer_launches
+        stop_timeline.sort(
+            key=lambda item: (parse_iso_utc(item["startedAt"]) or epoch_utc, item.get("attemptId", ""))
+        )
+    else:
+        stop_timeline = launch_records
+
+    attempt_stops, stop_reason = _trailing_stops(stop_timeline)
+    status_consec = 0
+    if status_info and isinstance(status_info.get("consecutiveFailures"), int) and not isinstance(status_info.get("consecutiveFailures"), bool):
+        status_consec = max(0, status_info["consecutiveFailures"])
+    consecutive_stops = max(attempt_stops, status_consec)
+    if consecutive_stops >= stop_thresh:
+        reason_label = stop_reason or (status_info["reasonCode"] if status_info else "UNKNOWN")
+        issues.append(
+            make_issue(
+                "imap:producer:consecutive_stop",
+                "imap",
+                f"IMAP producer 連續 STOP {consecutive_stops} 次 ({reason_label})",
+                f"consecutive_stops={consecutive_stops} >= {stop_thresh}, latest_reason={reason_label}",
+            )
+        )
+
+    return {
+        "data_root": str(data_root),
+        "latest_receipt_at": latest_receipt_str,
+        "receipt_age_hours": receipt_age_hours,
+        "consecutive_stops": consecutive_stops,
+        "status": status_info,
+        "backup": backup_info,
+    }, issues
+
+
+def _parse_env_value(raw_val):
+    val = raw_val.strip()
+    if len(val) >= 2 and val[0] in ("'", '"'):
+        quote = val[0]
+        end = val.find(quote, 1)
+        if end != -1:
+            trailing = val[end + 1:].strip()
+            if not trailing or trailing.startswith("#"):
+                return val[1:end]
+    return val.split("#", 1)[0].strip()
+
+
+def read_telegram_env(env_file):
+    """Read ONLY TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, TELEGRAM_ALERT_ENABLED."""
+    path = expand_path(env_file)
+    found = {key: "" for key in TELEGRAM_KEYS}
+    if not path.exists():
+        return {
+            "status": "missing",
+            "enabled": False,
+            "token": "",
+            "chat_id": "",
+            "env_exists": False,
+            "missing_keys": list(TELEGRAM_KEYS),
+        }
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return {
+            "status": "unreadable",
+            "enabled": False,
+            "token": "",
+            "chat_id": "",
+            "env_exists": True,
+            "missing_keys": list(TELEGRAM_KEYS),
+        }
+    for raw_line in lines:
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        match = ENV_LINE_RE.match(raw_line)
+        if not match:
+            continue
+        key, raw_val = match.group(1), match.group(2)
+        if key not in found:
+            continue
+        found[key] = _parse_env_value(raw_val)
+
+    enabled = found["TELEGRAM_ALERT_ENABLED"].strip().lower() in TRUTHY_VALUES
+    missing = [key for key in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID") if not found[key]]
+    return {
+        "status": "ok",
+        "enabled": enabled,
+        "token": found["TELEGRAM_BOT_TOKEN"],
+        "chat_id": found["TELEGRAM_CHAT_ID"],
+        "env_exists": True,
+        "missing_keys": missing,
+    }
+
+
+def send_telegram(api_base, token, chat_id, text, timeout=10):
+    """Send a single Telegram Bot API message without ever leaking token or chat_id."""
+    if not token or not chat_id:
+        return {"ok": False, "error": "MISSING_CREDENTIALS"}
+    parsed = urllib.parse.urlsplit(api_base)
+    if parsed.scheme not in ("https", "http") or not parsed.hostname:
+        return {"ok": False, "error": "INVALID_API_BASE"}
+    if parsed.scheme == "http" and parsed.hostname not in LOOPBACK_HOSTS:
+        return {"ok": False, "error": "INVALID_API_BASE"}
+    try:
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError:
+        return {"ok": False, "error": "INVALID_API_BASE"}
+    conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+    base_path = parsed.path.rstrip("/")
+    req_path = f"{base_path}/bot{token}/sendMessage"
+    payload = json.dumps(
+        {
+            "chat_id": chat_id,
+            "text": text[:MAX_TELEGRAM_TEXT],
+            "disable_web_page_preview": True,
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+
+    conn = None
+    try:
+        conn = conn_cls(parsed.hostname, port, timeout=float(timeout))
+        conn.request(
+            "POST",
+            req_path,
+            body=payload,
+            headers={"Content-Type": "application/json; charset=utf-8", "Connection": "close"},
+        )
+        resp = conn.getresponse()
+        raw = resp.read(MAX_TELEGRAM_RESPONSE + 1)
+        if len(raw) > MAX_TELEGRAM_RESPONSE:
+            return {"ok": False, "error": "RESPONSE_TOO_LARGE"}
+        try:
+            body = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return {"ok": False, "error": f"HTTP_{resp.status}_INVALID_JSON"}
+        if resp.status == 200 and isinstance(body, dict) and body.get("ok") is True:
+            return {"ok": True, "status": 200}
+        return {"ok": False, "error": f"HTTP_{resp.status}_API_NOT_OK"}
+    except (TimeoutError, socket.timeout):
+        return {"ok": False, "error": "TIMEOUT"}
+    except (OSError, http.client.HTTPException):
+        return {"ok": False, "error": "NETWORK_ERROR"}
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+
+def send_osascript(title, body, osascript_bin="/usr/bin/osascript"):
+    try:
+        res = subprocess.run(
+            [
+                osascript_bin,
+                "-e",
+                "on run argv",
+                "-e",
+                "display notification (item 1 of argv) with title (item 2 of argv)",
+                "-e",
+                "end run",
+                "--",
+                body[:500],
+                title[:100],
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+        return res.returncode == 0
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"prod-watch: osascript failed: {type(exc).__name__}", file=sys.stderr)
+        return False
+
+
+def load_watch_state(path):
+    default = {"schema": "jcv.prod-watch-state/v1", "active_issues": {}, "pending_recoveries": {}, "keepalive_runs": {}}
+    if not path.exists():
+        return default, None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return default, f"{path}: unreadable"
+    if not isinstance(data, dict):
+        return default, f"{path}: invalid"
+    return {
+        "schema": "jcv.prod-watch-state/v1",
+        "active_issues": data.get("active_issues") if isinstance(data.get("active_issues"), dict) else {},
+        "pending_recoveries": data.get("pending_recoveries") if isinstance(data.get("pending_recoveries"), dict) else {},
+        "keepalive_runs": data.get("keepalive_runs") if isinstance(data.get("keepalive_runs"), dict) else {},
+    }, None
+
+
+def save_watch_state(path, state):
+    temp = path.with_suffix(".tmp")
+    fd = os.open(str(temp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", closefd=False) as stream:
+            stream.write(json.dumps(state, ensure_ascii=False, indent=2) + "\n")
+    finally:
+        os.close(fd)
+    os.chmod(str(temp), 0o600)
+    os.replace(str(temp), str(path))
+
+
+def evaluate_notifications(prev_state, current_issues, now, throttle_seconds):
+    prev_active = prev_state.get("active_issues", {})
+    prev_pending = prev_state.get("pending_recoveries", {})
+    current_keys = {issue["key"] for issue in current_issues}
+
+    alerts_to_send = []
+    for issue in current_issues:
+        key = issue["key"]
+        prev = prev_active.get(key)
+        if not prev or prev.get("last_notified_utc") is None:
+            alerts_to_send.append(issue)
+            continue
+        last_dt = parse_iso_utc(prev.get("last_notified_utc"))
+        if last_dt is None or (now - last_dt).total_seconds() >= throttle_seconds:
+            alerts_to_send.append(issue)
+
+    recoveries_to_send = []
+    now_iso = format_iso_utc(now)
+    for key, info in prev_active.items():
+        if key not in current_keys and info.get("last_notified_utc") is not None:
+            recoveries_to_send.append(
+                {
+                    "key": key,
+                    "summary": info.get("last_summary", key),
+                    "recovered_at_utc": now_iso,
+                }
+            )
+    for key, info in prev_pending.items():
+        if key not in current_keys:
+            recoveries_to_send.append(
+                {
+                    "key": key,
+                    "summary": info.get("last_summary", key),
+                    "recovered_at_utc": info.get("recovered_at_utc", now_iso),
+                }
+            )
+    return alerts_to_send, recoveries_to_send
+
+
+def apply_delivery_outcome(
+    prev_state,
+    current_issues,
+    alerts_to_send,
+    recoveries_to_send,
+    keepalive_runs,
+    now,
+    delivered_alerts,
+    delivered_recoveries,
+):
+    prev_active = prev_state.get("active_issues", {})
+    alert_keys = {item["key"] for item in alerts_to_send}
+    now_iso = format_iso_utc(now)
+
+    new_active = {}
+    for issue in current_issues:
+        key = issue["key"]
+        prev = prev_active.get(key, {})
+        last_notified = prev.get("last_notified_utc")
+        notified_count = int(prev.get("notified_count", 0) or 0)
+        if delivered_alerts and key in alert_keys:
+            last_notified = now_iso
+            notified_count += 1
+        new_active[key] = {
+            "first_seen_utc": prev.get("first_seen_utc") or now_iso,
+            "last_seen_utc": now_iso,
+            "last_notified_utc": last_notified,
+            "last_summary": issue["summary"],
+            "notified_count": notified_count,
+        }
+
+    new_pending = {}
+    if not delivered_recoveries:
+        for rec in recoveries_to_send:
+            new_pending[rec["key"]] = {
+                "recovered_at_utc": rec["recovered_at_utc"],
+                "last_summary": rec["summary"],
+            }
+
+    return {
+        "schema": "jcv.prod-watch-state/v1",
+        "updated_at_utc": now_iso,
+        "active_issues": new_active,
+        "pending_recoveries": new_pending,
+        "keepalive_runs": keepalive_runs,
+    }
+
+
+def format_alert_message(host_label, now, issues, total_active):
+    ts = now.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    lines = [f"[告警] {host_label} 正式機巡檢異常 ({len(issues)} 項新/續報，共 {total_active} 項進行中) @ {ts}"]
+    for issue in issues:
+        lines.append(f"- {issue['summary']} ({issue['key']})")
+    return "\n".join(lines)
+
+
+def format_recovery_message(host_label, now, recoveries):
+    ts = now.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    lines = [f"[恢復] {host_label} 以下項目已恢復正常 ({len(recoveries)} 項) @ {ts}"]
+    for rec in recoveries:
+        lines.append(f"- {rec['summary']} ({rec['key']})")
+    return "\n".join(lines)
+
+
+def _dispatch_telegram(tg_env, tg_cfg, text, telegram_sender):
+    if tg_env["status"] != "ok":
+        return False, f"env_{tg_env['status']}"
+    if not tg_env["enabled"]:
+        return True, "disabled"
+    if tg_env["missing_keys"]:
+        return False, "missing_credentials"
+    res = telegram_sender(
+        tg_cfg.get("api_base", "https://api.telegram.org"),
+        tg_env["token"],
+        tg_env["chat_id"],
+        text,
+        timeout=float(tg_cfg.get("timeout_seconds", 10)),
+    )
+    ok = bool(res.get("ok"))
+    return ok, ("sent" if ok else res.get("error", "FAILED"))
+
+
+def run_once(
+    config,
+    now=None,
+    check_only=False,
+    no_notify=False,
+    uid=None,
+    run_cmd=None,
+    statvfs_fn=os.statvfs,
+    ismount_fn=os.path.ismount,
+    exists_fn=os.path.exists,
+    connection_factory=None,
+    telegram_sender=send_telegram,
+    osascript_sender=send_osascript,
+    sample_caches_fn=sample_caches,
+):
+    now = now or utc_now()
+    host_label = config.get("host_label", "mac-mini")
+    state_dir = expand_path(config.get("state_dir", "~/Library/Logs/jiucai-disk-watch"))
+    sample_state_path = state_dir / "latest.json"
+    sample_log_path = state_dir / "samples.jsonl"
+    watch_state_path = state_dir / "prod-watch-state.json"
+
+    prev_sample, prev_sample_err = read_previous_sample(sample_state_path)
+    history, skipped = read_history(sample_log_path)
+    if prev_sample_err:
+        skipped.append(prev_sample_err)
+    prev_state, prev_state_err = load_watch_state(watch_state_path)
+    if prev_state_err:
+        skipped.append(prev_state_err)
+    report_skipped(skipped)
+
+    disk_report, disk_issues = check_disk(
+        config,
+        prev_sample,
+        history,
+        now,
+        statvfs_fn=statvfs_fn,
+        ismount_fn=ismount_fn,
+        exists_fn=exists_fn,
+        sample_caches_fn=sample_caches_fn,
+    )
+    launchd_report, launchd_issues, new_keepalive_runs = check_launchd(
+        config,
+        prev_state.get("keepalive_runs", {}),
+        uid=uid,
+        run_cmd=run_cmd,
+    )
+    http_report, http_issues = check_http(config, connection_factory=connection_factory)
+    imap_report, imap_issues = check_imap(config, launchd_report, now)
+
+    all_issues = disk_issues + launchd_issues + http_issues + imap_issues
+
+    tg_cfg = config.get("telegram", {})
+    tg_env = read_telegram_env(tg_cfg.get("env_file", "~/.config/jcv/portfolio-dashboard/portfolio-runtime.env"))
+
+    if check_only:
+        return {
+            "schema": "jcv.prod-watch-check/v1",
+            "host": host_label,
+            "at_utc": format_iso_utc(now),
+            "ok": len(all_issues) == 0,
+            "issue_count": len(all_issues),
+            "issues": all_issues,
+            "disk": {
+                "volumes": disk_report["volumes"],
+                "sample": disk_report["sample"],
+            },
+            "launchd": launchd_report,
+            "http": http_report,
+            "imap": imap_report,
+            "telegram": {
+                "enabled": tg_env["enabled"],
+                "env_exists": tg_env["env_exists"],
+                "credentials_present": len(tg_env["missing_keys"]) == 0,
+                "missing_keys": tg_env["missing_keys"],
+            },
+            "skipped_records": len(skipped),
+        }
+
+    alerting_cfg = config.get("alerting", {})
+    throttle_seconds = float(alerting_cfg.get("throttle_seconds", 21600))
+    desktop_enabled = bool(alerting_cfg.get("desktop_notify", True))
+
+    alerts_to_send, recoveries_to_send = evaluate_notifications(
+        prev_state, all_issues, now, throttle_seconds
+    )
+
+    tg_alert_status = "none"
+    tg_recovery_status = "none"
+    delivered_alerts = False
+    delivered_recoveries = False
+
+    if no_notify:
+        tg_alert_status = "suppressed" if alerts_to_send else "none"
+        tg_recovery_status = "suppressed" if recoveries_to_send else "none"
+    else:
+        if alerts_to_send:
+            alert_text = format_alert_message(host_label, now, alerts_to_send, len(all_issues))
+            delivered_alerts, tg_alert_status = _dispatch_telegram(
+                tg_env, tg_cfg, alert_text, telegram_sender
+            )
+            if desktop_enabled:
+                osascript_sender(
+                    f"{host_label} 正式機告警",
+                    "；".join(item["summary"] for item in alerts_to_send[:3]),
+                )
+
+        if recoveries_to_send:
+            rec_text = format_recovery_message(host_label, now, recoveries_to_send)
+            delivered_recoveries, tg_recovery_status = _dispatch_telegram(
+                tg_env, tg_cfg, rec_text, telegram_sender
+            )
+            if desktop_enabled:
+                osascript_sender(
+                    f"{host_label} 正式機恢復",
+                    "；".join(item["summary"] for item in recoveries_to_send[:3]),
+                )
+
+    next_state = apply_delivery_outcome(
+        prev_state,
+        all_issues,
+        alerts_to_send,
+        recoveries_to_send,
+        new_keepalive_runs,
+        now,
+        delivered_alerts,
+        delivered_recoveries,
+    )
+
+    # On a full disk state writes may fail; alerts above were already attempted.
+    try:
+        state_dir.mkdir(parents=True, exist_ok=True)
+        append_sample(sample_log_path, disk_report["sample"])
+        temp_sample = sample_state_path.with_suffix(".tmp")
+        temp_sample.write_text(json.dumps(disk_report["sample"], ensure_ascii=False) + "\n", encoding="utf-8")
+        temp_sample.replace(sample_state_path)
+        save_watch_state(watch_state_path, next_state)
+    except OSError as exc:
+        print(f"prod-watch: could not record state: {type(exc).__name__}", file=sys.stderr)
+
+    data_vol = disk_report["volumes"][0] if disk_report["volumes"] else {}
+    return {
+        "schema": "jcv.prod-watch-run/v1",
+        "host": host_label,
+        "at_utc": format_iso_utc(now),
+        "ok": len(all_issues) == 0,
+        "free_gib": data_vol.get("avail_gib"),
+        "used_pct": data_vol.get("used_pct"),
+        "issue_count": len(all_issues),
+        "issues": [item["key"] for item in all_issues],
+        "alerts_due": [item["key"] for item in alerts_to_send],
+        "recoveries_due": [item["key"] for item in recoveries_to_send],
+        "telegram": {
+            "enabled": tg_env["enabled"],
+            "alert_status": tg_alert_status,
+            "recovery_status": tg_recovery_status,
+        },
+        "skipped_records": len(skipped),
+    }
+
+
+def report_skipped(skipped):
+    if skipped:
+        shown = ", ".join(skipped[:5]) + (" ..." if len(skipped) > 5 else "")
+        print(f"prod-watch: skipped {len(skipped)} unusable record(s): {shown}", file=sys.stderr)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Read-only mac-mini production watcher")
+    parser.add_argument("--config", default=str(DEFAULT_CONFIG_PATH), help="Path to config.json")
+    parser.add_argument("--check", action="store_true", help="Read-only inspection without writing state or notifying")
+    parser.add_argument("--trend", action="store_true", help="Read-only 24h disk cache trend comparison")
+    parser.add_argument("--no-notify", action="store_true", help="Write state/samples without sending notifications")
+    parser.add_argument("--fail-on-issue", action="store_true", help="Exit 1 when active issues are found with --check")
+    args = parser.parse_args(argv)
+
+    config = load_config(args.config)
+    if args.trend:
+        state_dir = expand_path(config.get("state_dir", "~/Library/Logs/jiucai-disk-watch"))
+        history, skipped = read_history(state_dir / "samples.jsonl")
+        report_skipped(skipped)
+        volumes_cfg = config.get("disk", {}).get("volumes", [])
+        primary_metrics = None
+        if volumes_cfg:
+            try:
+                primary_metrics = compute_statvfs_metrics(os.statvfs(volumes_cfg[0]["path"]))
+            except OSError:
+                primary_metrics = None
+        current = sample_caches(primary_metrics=primary_metrics)
+        print(json.dumps(trend(current, history), ensure_ascii=False))
+        return 0
+
+    result = run_once(config, check_only=args.check, no_notify=args.no_notify)
+    print(json.dumps(result, ensure_ascii=False))
+    if args.check and args.fail_on_issue and not result["ok"]:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

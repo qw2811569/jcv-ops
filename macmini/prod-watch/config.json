@@ -1,0 +1,231 @@
+{
+  "schema": "jcv.prod-watch-config/v1",
+  "host_label": "mac-mini",
+  "state_dir": "~/Library/Logs/jiucai-disk-watch",
+  "alerting": {
+    "throttle_seconds": 21600,
+    "desktop_notify": true
+  },
+  "telegram": {
+    "env_file": "~/.config/jcv/portfolio-dashboard/portfolio-runtime.env",
+    "api_base": "https://api.telegram.org",
+    "timeout_seconds": 10
+  },
+  "disk": {
+    "volumes": [
+      {
+        "name": "data",
+        "path": "/System/Volumes/Data",
+        "require_mounted": false,
+        "warn_pct": 90.0,
+        "low_gib": 20.0,
+        "drop_gib": 2.0
+      },
+      {
+        "name": "jcv-projects",
+        "path": "/Volumes/JCV-Projects",
+        "require_mounted": true,
+        "warn_pct": 90.0
+      }
+    ],
+    "codex_growth_gib": 1.0
+  },
+  "http_checks": [
+    {
+      "name": "course-site-gateway",
+      "host": "127.0.0.1",
+      "port": 18201,
+      "timeout_seconds": 5,
+      "probes": [
+        {
+          "path": "/invest-class/materials/course-hub.html",
+          "expected_status": 200
+        },
+        {
+          "path": "/invest-class/game-929/api/state",
+          "expected_status": 200
+        },
+        {
+          "path": "/invest-class/game-929/real-v2/api/state",
+          "expected_status": 200
+        },
+        {
+          "path": "/invest-class/api/pen-game/state",
+          "expected_status": 200
+        },
+        {
+          "path": "/invest-class/presenter-sync/api/state",
+          "expected_status": 403
+        }
+      ]
+    }
+  ],
+  "imap": {
+    "data_root": "/Volumes/JCV-Projects/runtime/imap-producer/data",
+    "logs_dir": "/Volumes/JCV-Projects/runtime/imap-producer/logs",
+    "max_receipt_age_hours": 60,
+    "consecutive_stop_threshold": 2,
+    "backup_label": "tw.jcv.imap-backup"
+  },
+  "launchd": {
+    "restart_delta_threshold": 2,
+    "services": [
+      {
+        "label": "com.jcv.live-edit.mcp",
+        "kind": "keep_alive",
+        "group": "live-edit",
+        "allowed_restart_exit_codes": [0, -15, 15]
+      },
+      {
+        "label": "com.jcv.live-edit.router",
+        "kind": "keep_alive",
+        "group": "live-edit",
+        "allowed_restart_exit_codes": [0, -15, 15]
+      },
+      {
+        "label": "local.jcv.pd-api",
+        "kind": "keep_alive",
+        "group": "pd",
+        "allowed_restart_exit_codes": [0, -15, 15]
+      },
+      {
+        "label": "local.jcv.pd-lan-login",
+        "kind": "keep_alive",
+        "group": "pd",
+        "allowed_restart_exit_codes": [0, -15, 15]
+      },
+      {
+        "label": "tw.jcv.course-site.gateway",
+        "kind": "keep_alive",
+        "group": "courses",
+        "allowed_restart_exit_codes": [0, -15, 15]
+      },
+      {
+        "label": "tw.jcv.course-site.game-929",
+        "kind": "keep_alive",
+        "group": "courses",
+        "allowed_restart_exit_codes": [0, -15, 15]
+      },
+      {
+        "label": "tw.jcv.course-site.game-929-v2",
+        "kind": "keep_alive",
+        "group": "courses",
+        "allowed_restart_exit_codes": [0, -15, 15]
+      },
+      {
+        "label": "tw.jcv.course-site.pen-game",
+        "kind": "keep_alive",
+        "group": "courses",
+        "allowed_restart_exit_codes": [0, -15, 15]
+      },
+      {
+        "label": "tw.jcv.course-site.presenter-sync",
+        "kind": "keep_alive",
+        "group": "courses",
+        "allowed_restart_exit_codes": [0, -15, 15]
+      },
+      {
+        "label": "com.jiucai.mac-disk-watch",
+        "kind": "scheduled",
+        "group": "ops",
+        "allowed_exit_codes": [0]
+      },
+      {
+        "label": "com.portfolio.local-server",
+        "kind": "scheduled",
+        "group": "pd",
+        "allowed_exit_codes": [0]
+      },
+      {
+        "label": "local.jcv.mount-projects",
+        "kind": "scheduled",
+        "group": "ops",
+        "allowed_exit_codes": [0]
+      },
+      {
+        "label": "jcv-podcast-blocked-data-mirror",
+        "kind": "scheduled",
+        "group": "podcast",
+        "allowed_exit_codes": [0]
+      },
+      {
+        "label": "jcv-podcast-drive-feed",
+        "kind": "scheduled",
+        "group": "podcast",
+        "allowed_exit_codes": [0]
+      },
+      {
+        "label": "jcv-podcast-weekly-market",
+        "kind": "scheduled",
+        "group": "podcast",
+        "allowed_exit_codes": [0]
+      },
+      {
+        "label": "local.jcv.podcast.biaotai-preview",
+        "kind": "scheduled",
+        "group": "podcast",
+        "allowed_exit_codes": [0]
+      },
+      {
+        "label": "local.jcv.podcast.drive-receive",
+        "kind": "scheduled",
+        "group": "podcast",
+        "allowed_exit_codes": [0]
+      },
+      {
+        "label": "local.jcv.podcast.mainline-deadline",
+        "kind": "scheduled",
+        "group": "podcast",
+        "allowed_exit_codes": [0]
+      },
+      {
+        "label": "local.jcv.podcast.postclose",
+        "kind": "scheduled",
+        "group": "podcast",
+        "allowed_exit_codes": [0]
+      },
+      {
+        "label": "local.jcv.podcast.recording-preflight",
+        "kind": "scheduled",
+        "group": "podcast",
+        "allowed_exit_codes": [0]
+      },
+      {
+        "label": "local.jcv.podcast.release",
+        "kind": "scheduled",
+        "group": "podcast",
+        "allowed_exit_codes": [0]
+      },
+      {
+        "label": "tw.jcv.imap-backup",
+        "kind": "scheduled",
+        "group": "imap",
+        "allowed_exit_codes": [0]
+      },
+      {
+        "label": "tw.jcv.imap.ledger-close",
+        "kind": "scheduled",
+        "group": "imap",
+        "allowed_exit_codes": [0]
+      },
+      {
+        "label": "tw.jcv.imap.producer-watchdog",
+        "kind": "scheduled",
+        "group": "imap",
+        "allowed_exit_codes": [0]
+      },
+      {
+        "label": "tw.jcv.imap.producer",
+        "kind": "scheduled",
+        "group": "imap",
+        "allowed_exit_codes": [0]
+      }
+    ],
+    "excluded_notes": {
+      "com.jcv.intraday.watch-2344": "已停用（loaded=false）且指向舊內碟 ~/app/test",
+      "local.jcv.podcast-weekly-market": "與正式版 jcv-podcast-weekly-market 重複的舊排程",
+      "com.q002.mcp-bridge": "待確認是否為正式服務的 INTERNAL_APP（目前指向 ~/app/q002-mcp-bridge）",
+      "third_party_agents": "排除 com.adobe.GC.Scheduler-1.0、com.adobe.ccxprocess、com.google.GoogleUpdater.wake"
+    }
+  }
+}
