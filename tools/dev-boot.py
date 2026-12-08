@@ -1,13 +1,21 @@
 #!/usr/bin/env python3
-"""APP-26 開機入口與唯讀自檢；不操作 VM，也不讀取憑證。"""
+"""[DEPRECATED / 已退役] APP-26 開機入口與唯讀自檢；目標 GCP VM 已停機。"""
 import argparse
 import datetime
 import json
 from pathlib import Path
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
+
+DEPRECATED = True
+DEPRECATION_NOTICE = (
+    'DEPRECATED: tools/dev-boot.py targets decommissioned Linux GCP VMs '
+    '(jcv-dev / jcv-code-dev) and is retired. '
+    'Pass --allow-deprecated only for historical offline inspection.'
+)
 
 HOME = Path('/home/chenkuichen')
 ROOT = HOME / 'app/.tmp/APP-26'
@@ -234,11 +242,17 @@ def check(root):
     return 0 if good else 1
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=('snapshot', 'recover', 'check'))
     parser.add_argument('--root', type=Path, default=ROOT)
-    args = parser.parse_args()
+    parser.add_argument('--allow-deprecated', action='store_true',
+                        help='Acknowledge deprecation and run anyway')
+    args = parser.parse_args(argv)
+    if not args.allow_deprecated:
+        print(DEPRECATION_NOTICE, file=sys.stderr)
+        return 2
+    print(f'WARNING: {DEPRECATION_NOTICE}', file=sys.stderr)
     args.root.mkdir(parents=True, exist_ok=True)
     if args.action == 'snapshot':
         snapshot(args.root)

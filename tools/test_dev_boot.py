@@ -84,6 +84,19 @@ class BootChecks(unittest.TestCase):
         current['serviceAccount'] = None
         self.assertEqual(boot.result_status(boot.evaluate(self.before, current), current)['resizeStatus'], 'NOT_APPLIED')
 
+    def test_deprecated_cli_refuses_by_default(self):
+        self.assertTrue(boot.DEPRECATED)
+        with tempfile.TemporaryDirectory() as directory:
+            missing_root = Path(directory) / 'should-not-create'
+            result = subprocess.run(
+                [sys.executable, '-B', str(Path(__file__).with_name('dev-boot.py')),
+                 'check', '--root', str(missing_root)],
+                capture_output=True, text=True, check=False, timeout=10,
+            )
+            self.assertEqual(result.returncode, 2)
+            self.assertIn('DEPRECATED', result.stderr)
+            self.assertFalse(missing_root.exists())
+
 
 class QuotaPreflight(unittest.TestCase):
     def check_quota(self, global_limit, regional_limit, global_usage=12):
