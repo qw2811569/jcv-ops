@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>local.jcv.auto-transcript</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>/Volumes/JCV-Projects/runtime/jcv-ops/macmini/jobs/auto-transcript/run.sh</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>/Users/chenkuichen</string>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <key>TZ</key>
+    <string>Asia/Taipei</string>
+    <key>HF_HUB_OFFLINE</key>
+    <string>1</string>
+    <key>TRANSFORMERS_OFFLINE</key>
+    <string>1</string>
+    <key>OMP_NUM_THREADS</key>
+    <string>4</string>
+    <key>MKL_NUM_THREADS</key>
+    <string>4</string>
+    <key>JCV_OPS_ALERT_ENV</key>
+    <string>/Users/chenkuichen/.config/jcv-ops/alert.env</string>
+    <key>JCV_OPS_STATE_DIR</key>
+    <string>/Volumes/JCV-Projects/runtime/jcv-ops/state/auto-transcript</string>
+    <key>JCV_PODCAST_RUNTIME_DIR</key>
+    <string>/Volumes/JCV-Projects/runtime/jcv-podcast/podcast</string>
+    <key>JCV_DRIVE_CREDENTIALS</key>
+    <string>/Users/chenkuichen/.config/jcv/podcast-drive/oauth.json</string>
+    <key>JCV_WHISPER_PYTHON</key>
+    <string>/Users/chenkuichen/.whisper-venv/bin/python</string>
+    <key>JCV_NODE_BIN</key>
+    <string>/Users/chenkuichen/.nvm/versions/node/v24.13.1/bin/node</string>
+  </dict>
+  <key>StartInterval</key>
+  <integer>1800</integer>
+  <key>RunAtLoad</key>
+  <false/>
+  <key>LowPriorityIO</key>
+  <true/>
+  <key>Nice</key>
+  <integer>15</integer>
+  <key>StandardOutPath</key>
+  <string>/Volumes/JCV-Projects/runtime/jcv-ops/logs/auto-transcript.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Volumes/JCV-Projects/runtime/jcv-ops/logs/auto-transcript.log</string>
+</dict>
+</plist>
