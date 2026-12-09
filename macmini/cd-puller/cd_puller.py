@@ -51,6 +51,7 @@ MAX_TELEGRAM_TEXT = 3900
 MAX_TELEGRAM_RESPONSE = 64 * 1024
 MAX_API_RESPONSE = 2 * 1024 * 1024
 CONTRACT_REL_PATH = "deploy/cd.json"
+MIN_PHASE_TIMEOUT_SEC = 5
 
 BUILTIN_MANUAL_GATE_PATHS = (
     "deploy/cd.json",
@@ -1145,7 +1146,7 @@ def run_step_commands(
     secrets_to_redact: list[str],
 ) -> tuple[bool, list[dict], str]:
     results: list[dict] = []
-    deadline = time.monotonic() + max(5, int(timeout_sec))
+    deadline = time.monotonic() + max(MIN_PHASE_TIMEOUT_SEC, int(timeout_sec))
     for idx, raw_cmd in enumerate(commands):
         argv = render_argv(raw_cmd, bindings, label=f"{phase}[{idx}]")
         remaining = max(1.0, deadline - time.monotonic())
@@ -1564,7 +1565,7 @@ def _deploy_component(
         deploy_deadline = time.monotonic() + effective_budget
 
         def _rem_sec(cap: int | None = None) -> int:
-            rem = max(5, int(deploy_deadline - time.monotonic()))
+            rem = max(MIN_PHASE_TIMEOUT_SEC, int(deploy_deadline - time.monotonic()))
             return min(cap, rem) if cap is not None else rem
 
         # Export clean source first so {source_dir} is available during preflight and prepare_release
@@ -1636,7 +1637,7 @@ def _deploy_component(
             return _finalize_failure("PAUSED" if paused_now else "BUDGET_EXCEEDED", "換版時間預算耗盡，已中止於切換前")
 
         pre_act_now = now_utc if now_is_pinned else utc_now()
-        bw_check = evaluate_blackout(pre_act_now, windows, max(1, int(rem_before_act)))
+        bw_check = evaluate_blackout(pre_act_now, windows, max(MIN_PHASE_TIMEOUT_SEC, int(rem_before_act)))
         if not bw_check["allowed"]:
             if release_dir.exists() and not release_dir.is_symlink():
                 shutil.rmtree(str(release_dir), ignore_errors=True)
@@ -1835,7 +1836,7 @@ def run_once(
             }
 
     state: dict | None = None
-    state_saved = False
+    state_save_attempted = False
     dryrun_tmp_dir: tempfile.TemporaryDirectory | None = None
     try:
         ssd_ok, ssd_err, free_gib = check_ssd_and_space(
@@ -1960,11 +1961,12 @@ def run_once(
                     })
                     continue
 
-            # Stage 2: Check-runs via GitHub REST API (skip if already verified green for this SHA)
-            if repo_state.get("ci_green_sha") != remote_sha:
-                cache = repo_state.get("ci_cache", {})
-                cached_etag = cache.get("etag") if cache.get("sha") == remote_sha else None
-                cached_runs = cache.get("check_runs") if cache.get("sha") == remote_sha else None
+            # Stage 2: Check-runs via GitHub REST API (skip only if already verified green and cached for this exact SHA)
+            cache = repo_state.get("ci_cache", {})
+            cache_matches_sha = cache.get("sha") == remote_sha and isinstance(cache.get("check_runs"), list)
+            if repo_state.get("ci_green_sha") != remote_sha or not cache_matches_sha:
+                cached_etag = cache.get("etag") if cache_matches_sha else None
+                cached_runs = cache.get("check_runs") if cache_matches_sha else None
                 try:
                     api_res = fetch_check_runs(
                         api_base,
@@ -1987,7 +1989,7 @@ def run_once(
                     }
                 check_runs = api_res["check_runs"]
             else:
-                check_runs = repo_state.get("ci_cache", {}).get("check_runs", [])
+                check_runs = cache["check_runs"]
 
             # Fetch into bare mirror (isolated temp mirror during --dry-run)
             mirror_slug = repo.replace("/", "__") + ".git"
@@ -2163,8 +2165,7 @@ def run_once(
                 if not dry_run:
                     repo_state["last_completed_sha"] = remote_sha
                     repo_state.pop("approved_gate_sha", None)
-                    if not repo_state.get("approved_contract_sha256"):
-                        repo_state["approved_contract_sha256"] = contract_sha256
+                    repo_state["approved_contract_sha256"] = contract_sha256
                 repo_reports.append({
                     "repo": repo,
                     "sha": remote_sha,
@@ -2218,8 +2219,7 @@ def run_once(
                 handled_report["skipped_components"] = skipped_reports
             if handled_report["status"] == "DEPLOYED":
                 deployed_one_this_tick = True
-                if not repo_state.get("approved_contract_sha256"):
-                    repo_state["approved_contract_sha256"] = contract_sha256
+                repo_state["approved_contract_sha256"] = contract_sha256
                 if len(matching_comps) == 1 and not skipped_reports:
                     repo_state["last_completed_sha"] = remote_sha
                     repo_state.pop("approved_gate_sha", None)
@@ -2228,10 +2228,10 @@ def run_once(
             repo_reports.append(handled_report)
 
         if not dry_run:
+            state_save_attempted = True
             try:
                 state["updated_at_utc"] = format_iso_utc(now_utc)
                 atomic_write_json(state_path, state, mode=0o600)
-                state_saved = True
             except (OSError, CdError) as exc:
                 err_msg = f"failed to save state.json: {exc}"
                 print(json.dumps({"ok": False, "status": "STATE_SAVE_FAILED", "detail": err_msg}, ensure_ascii=False), file=sys.stderr)
@@ -2259,7 +2259,7 @@ def run_once(
     finally:
         if dryrun_tmp_dir is not None:
             dryrun_tmp_dir.cleanup()
-        if not dry_run and state is not None and not state_saved:
+        if not dry_run and state is not None and not state_save_attempted:
             try:
                 state["updated_at_utc"] = format_iso_utc(now_utc)
                 atomic_write_json(state_path, state, mode=0o600)
