@@ -1,6 +1,8 @@
 # mac-mini 拉取式 CD 通用部署器操作卡（CD-0）
 
 > **工單範圍聲明**：本手冊屬於 **CD-0**（通用引擎、契約驗證與試點／觀察操作卡），**不碰 mac-mini 正式機、不新增或安裝 launchd 排程、不用 `sudo`、不印任何憑證內容**。CD-1～CD-5（五個 repo 的 `deploy/cd.json` 導入）為後續獨立工單。
+>
+> **卡號對應（HA 2026-12-09 22:0x 裁示）**：CD-1 `jcv-ops`、CD-2 `jcv-courses-v2`、CD-4 `jcv-podcast`、CD-5 `portfolio-dashboard`。**CD-3 `jcv-self-media` 註銷**：自媒體沒有正式執行物，研究層成果是交判斷包給課程 P4，沒有可換版的東西；registry 中 `qw2811569/jcv-self-media` 永久 `enabled=false`，不補 `deploy/cd.json`。各庫契約由該庫助理施工，jcv-ops 負責驗收與開啟 registry。
 
 ---
 
@@ -67,7 +69,7 @@ install -m 0644 "$OPS_REPO/macmini/cd-puller/cd-contract.v1.schema.json" "$REL_D
 install -m 0755 "$OPS_REPO/macmini/cd-puller/pilot-wrapper.sh" "$REL_DIR/pilot-wrapper.sh"
 /usr/bin/python3 -I "$REL_DIR/cd_puller.py" atomic-link --target "$REL_DIR" --link "$CUR_LINK"
 
-# 3. 初始化 registry.json（所有 repo 預設 enabled=false，待 CD-1..CD-5 逐一開啟）
+# 3. 初始化 registry.json（所有 repo 預設 enabled=false，待 CD-1、CD-2、CD-4、CD-5 逐一開啟；CD-3 self-media 已註銷、永久關閉）
 install -m 0644 "$OPS_REPO/macmini/cd-puller/registry.example.json" /Volumes/JCV-Projects/runtime/_cd/registry.json
 ```
 
