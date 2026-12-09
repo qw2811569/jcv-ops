@@ -1112,6 +1112,151 @@ class CdPullerUnitTests(unittest.TestCase):
         gate_alerts_after_r2 = sum(1 for c_call in self.api.telegram_calls if "[CD 人工閘門]" in c_call["payload"]["text"])
         self.assertEqual(gate_alerts_after_r2, 1)
 
+    def test_pre_activate_blackout_margin_uses_min_phase_timeout_floor(self) -> None:
+        c = self.h.default_contract()
+        c["components"][0]["preflight"] = []
+        c["components"][0]["budget_sec"] = 4
+        sha1 = self.h.commit_and_push(
+            {"app/ver.txt": "1", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok"},
+            contract=c,
+        )
+        orig_utc_now = cd.utc_now
+        orig_verify = cd.verify_sha256sums
+        # Sat 09:01:50 TPE (10s before :02 hourly blackout > budget_sec=4)
+        fake_now = datetime(2026, 12, 12, 1, 1, 50, tzinfo=timezone.utc)
+
+        def _verify_and_advance(rel_dir):
+            nonlocal fake_now
+            # Advance to Sat 09:01:56 TPE (4s before :02 blackout, while int(rem_before_act) <= 3 < 5)
+            fake_now = datetime(2026, 12, 12, 1, 1, 56, tzinfo=timezone.utc)
+            return orig_verify(rel_dir)
+
+        cd.utc_now = lambda: fake_now
+        cd.verify_sha256sums = _verify_and_advance
+        try:
+            res = cd.run_once(self.h.registry, budget_sec=4)
+        finally:
+            cd.utc_now = orig_utc_now
+            cd.verify_sha256sums = orig_verify
+
+        self.assertEqual(res["repos"][0]["status"], "WAIT_WINDOW")
+        self.assertIn("budget 5s", res["repos"][0]["detail"])
+        self.assertFalse((self.h.runtime_root / "releases" / sha1).exists())
+        self.assertFalse((self.h.runtime_root / "current").exists())
+
+    def test_registry_contract_pin_then_unpin_syncs_state_for_deployed_and_no_matching(self) -> None:
+        c1 = self.h.default_contract()
+        self.h.commit_and_push(
+            {"app/ver.txt": "1", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok"},
+            contract=c1,
+        )
+        hash_c1 = cd.hashlib.sha256((self.h.work / "deploy" / "cd.json").read_bytes()).hexdigest()
+        r1 = cd.run_once(self.h.registry, now_utc=SAFE_NOW)
+        self.assertEqual(r1["repos"][0]["status"], "DEPLOYED")
+        self.assertEqual(
+            cd.load_state(self.h.cd_root / "state.json")["repos"]["qw2811569/demo"]["approved_contract_sha256"],
+            hash_c1,
+        )
+
+        # Update pin in registry -> DEPLOYED must sync state.json approved_contract_sha256
+        c2 = self.h.default_contract()
+        c2["components"][0]["budget_sec"] = 90
+        self.h.commit_and_push({"app/ver.txt": "2"}, contract=c2)
+        hash_c2 = cd.hashlib.sha256((self.h.work / "deploy" / "cd.json").read_bytes()).hexdigest()
+        self.h.registry["repos"][0]["approved_contract_sha256"] = hash_c2
+        r2 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(hours=1))
+        self.assertEqual(r2["repos"][0]["status"], "DEPLOYED")
+        self.assertEqual(
+            cd.load_state(self.h.cd_root / "state.json")["repos"]["qw2811569/demo"]["approved_contract_sha256"],
+            hash_c2,
+        )
+
+        # Remove pin -> subsequent commit with c2 still deploys instead of reverting to hash_c1
+        self.h.registry["repos"][0].pop("approved_contract_sha256", None)
+        sha3 = self.h.commit_and_push({"app/ver.txt": "3"})
+        r3 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(hours=2))
+        self.assertEqual(r3["repos"][0]["status"], "DEPLOYED")
+        self.assertEqual((self.h.runtime_root / "current").resolve().name, sha3)
+
+        # Update pin + NO_MATCHING_COMPONENTS commit -> must also sync state.json approved_contract_sha256
+        c3 = self.h.default_contract()
+        c3["components"][0]["budget_sec"] = 85
+        self.h.commit_and_push({"docs/note.txt": "1"}, contract=c3)
+        hash_c3 = cd.hashlib.sha256((self.h.work / "deploy" / "cd.json").read_bytes()).hexdigest()
+        self.h.registry["repos"][0]["approved_contract_sha256"] = hash_c3
+        r4 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(hours=3))
+        self.assertEqual(r4["repos"][0]["status"], "NO_MATCHING_COMPONENTS")
+        self.assertEqual(
+            cd.load_state(self.h.cd_root / "state.json")["repos"]["qw2811569/demo"]["approved_contract_sha256"],
+            hash_c3,
+        )
+
+        # Remove pin again -> subsequent commit with c3 deploys cleanly
+        self.h.registry["repos"][0].pop("approved_contract_sha256", None)
+        sha5 = self.h.commit_and_push({"app/ver.txt": "4"})
+        r5 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(hours=4))
+        self.assertEqual(r5["repos"][0]["status"], "DEPLOYED")
+        self.assertEqual((self.h.runtime_root / "current").resolve().name, sha5)
+
+    def test_state_save_failed_does_not_retry_in_finally(self) -> None:
+        self.h.commit_and_push(
+            {"app/ver.txt": "1", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok"},
+            contract=self.h.default_contract(),
+        )
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW)["repos"][0]["status"], "DEPLOYED")
+        before_state = cd.load_state(self.h.cd_root / "state.json")
+
+        self.h.commit_and_push({"app/ver.txt": "2"})
+        orig_atomic = cd.atomic_write_json
+        attempts = 0
+
+        def _fail_once(path, data, mode=0o600):
+            nonlocal attempts
+            if Path(path).name == "state.json":
+                attempts += 1
+                if attempts == 1:
+                    raise OSError("simulated transient write failure")
+            return orig_atomic(path, data, mode=mode)
+
+        cd.atomic_write_json = _fail_once
+        try:
+            with redirect_stderr(io.StringIO()):
+                res = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(hours=1))
+        finally:
+            cd.atomic_write_json = orig_atomic
+
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["status"], "STATE_SAVE_FAILED")
+        self.assertEqual(attempts, 1)
+        self.assertEqual(cd.load_state(self.h.cd_root / "state.json"), before_state)
+
+    def test_ci_green_sha_revalidates_when_ci_cache_overwritten_by_reverted_commit(self) -> None:
+        self.h.commit_and_push(
+            {"app/ver.txt": "0", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok"},
+            contract=self.h.default_contract(),
+        )
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW)["repos"][0]["status"], "DEPLOYED")
+
+        # sha1 gets CI green during blackout window -> sets ci_green_sha = sha1 and waits
+        sha1 = self.h.commit_and_push({"app/ver.txt": "1"})
+        mon_1530 = datetime(2026, 12, 14, 7, 30, 0, tzinfo=timezone.utc)
+        r_wait = cd.run_once(self.h.registry, now_utc=mon_1530)
+        self.assertEqual(r_wait["repos"][0]["status"], "WAIT_WINDOW")
+
+        # sha2 fails CI -> overwrites ci_cache with sha2's failed check_runs while ci_green_sha remains sha1
+        sha2 = self.h.commit_and_push({"app/ver.txt": "2"}, mark_green=False)
+        self.h.set_ci(sha2, "completed", "failure")
+        r_fail = cd.run_once(self.h.registry, now_utc=mon_1530 + timedelta(minutes=15))
+        self.assertEqual(r_fail["repos"][0]["status"], "CI_FAILED")
+
+        # Branch reset back to sha1 -> must re-validate sha1 instead of trusting stale sha2 ci_cache
+        subprocess.run(["git", "-C", str(self.h.work), "reset", "--hard", sha1], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(self.h.work), "push", "--force", "origin", "main"], check=True, capture_output=True)
+
+        r_dep = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(days=7))
+        self.assertEqual(r_dep["repos"][0]["status"], "DEPLOYED")
+        self.assertEqual((self.h.runtime_root / "current").resolve().name, sha1)
+
 
 if __name__ == "__main__":
     unittest.main()
