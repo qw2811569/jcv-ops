@@ -45,6 +45,11 @@ def main():
     run([sys.executable, '-B', str(ROOT / 'macmini/mount/test_mount.py')])
     run([sys.executable, '-B', str(ROOT / 'macmini/toolchains/test_toolchains.py')])
     run([sys.executable, '-B', str(ROOT / 'macmini/prod-watch/test_prod_watch.py')])
+    run([sys.executable, '-B', str(ROOT / 'macmini/cd-puller/validate_contract.py'),
+         str(ROOT / 'deploy/cd.json'),
+         '--registry', str(ROOT / 'macmini/cd-puller/registry.example.json'),
+         '--json'])
+    run([sys.executable, '-B', str(ROOT / 'macmini/prod-watch/test_release_cd.py')])
     run([sys.executable, '-B', str(ROOT / 'macmini/cd-puller/test_cd_puller.py')])
     with tempfile.TemporaryDirectory(prefix='jcv-ops-jobs-', dir=temporary_root) as jobs_tmp:
         isolated_env = {
