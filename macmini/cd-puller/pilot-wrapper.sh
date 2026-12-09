@@ -5,7 +5,13 @@
 set -u
 
 PYTHON_BIN="${PYTHON_BIN:-/usr/bin/python3}"
-PROD_WATCH_SCRIPT="${PROD_WATCH_SCRIPT:-/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/prod_watch.py}"
+if [ -z "${PROD_WATCH_SCRIPT:-}" ]; then
+  if [ -L /Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/current ] || [ -f /Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/current/prod_watch.py ]; then
+    PROD_WATCH_SCRIPT="/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/current/prod_watch.py"
+  else
+    PROD_WATCH_SCRIPT="/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/prod_watch.py"
+  fi
+fi
 PROD_WATCH_CONFIG="${PROD_WATCH_CONFIG:-/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/config.json}"
 CD_PULLER_SCRIPT="${CD_PULLER_SCRIPT:-/Volumes/JCV-Projects/runtime/jcv-ops/cd-puller/current/cd_puller.py}"
 CD_REGISTRY="${CD_REGISTRY:-/Volumes/JCV-Projects/runtime/_cd/registry.json}"

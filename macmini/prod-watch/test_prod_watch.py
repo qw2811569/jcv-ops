@@ -246,6 +246,22 @@ class ConfigSanityTests(unittest.TestCase):
         self.assertEqual(cfg["http_checks"][0]["port"], 18201)
         self.assertEqual(cfg["disk"]["volumes"][0]["warn_pct"], 90.0)
 
+    def test_default_config_path_prefers_external_config_in_immutable_release(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runtime_root = root / "prod-watch"
+            rel_dir = runtime_root / "releases" / ("a" * 40)
+            rel_dir.mkdir(parents=True)
+            rel_script = rel_dir / "prod_watch.py"
+            rel_script.write_text("# stub\n", encoding="utf-8")
+            ext_cfg = runtime_root / "config.json"
+            ext_cfg.write_text('{"schema": "jcv.prod-watch-config/v1"}\n', encoding="utf-8")
+            self.assertEqual(PW._default_config_path(rel_script), ext_cfg.resolve())
+            # Sibling config.json still wins for flat or repo checkouts
+            sibling_cfg = rel_dir / "config.json"
+            sibling_cfg.write_text('{"schema": "jcv.prod-watch-config/v1"}\n', encoding="utf-8")
+            self.assertEqual(PW._default_config_path(rel_script), sibling_cfg.resolve())
+
 
 class LaunchdTests(unittest.TestCase):
     def test_healthy_keepalive_with_historical_sigterm_does_not_alert(self):

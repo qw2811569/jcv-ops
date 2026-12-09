@@ -1,0 +1,97 @@
+{
+  "schema": "jcv.cd-contract/v1",
+  "repo": "qw2811569/jcv-ops",
+  "release_branch": "main",
+  "required_checks": [
+    "check"
+  ],
+  "blackout_windows": [],
+  "manual_gate_paths": [
+    "deploy/cd.json",
+    "macmini/cd-puller/**",
+    "macmini/mount/**",
+    "imap-backup/**",
+    "macmini/toolchains/**"
+  ],
+  "components": [
+    {
+      "id": "prod-watch",
+      "runtime_root": "/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch",
+      "path_filters": [
+        "macmini/prod-watch/**"
+      ],
+      "budget_sec": 120,
+      "keep_releases": 5,
+      "maintenance_marker": true,
+      "preflight": [
+        [
+          "/usr/bin/python3",
+          "-I",
+          "-B",
+          "{source_dir}/macmini/prod-watch/release.py",
+          "preflight",
+          "--source-dir",
+          "{source_dir}",
+          "--runtime-root",
+          "{runtime_root}"
+        ]
+      ],
+      "prepare_release": [
+        [
+          "/usr/bin/python3",
+          "-I",
+          "-B",
+          "{source_dir}/macmini/prod-watch/release.py",
+          "prepare",
+          "--source-dir",
+          "{source_dir}",
+          "--release-dir",
+          "{release_dir}",
+          "--sha",
+          "{sha}"
+        ]
+      ],
+      "activate": [
+        [
+          "/usr/bin/python3",
+          "-I",
+          "-B",
+          "{release_dir}/release.py",
+          "activate",
+          "--target",
+          "{release_dir}",
+          "--link",
+          "{current_link}"
+        ]
+      ],
+      "healthcheck": [
+        [
+          "/usr/bin/python3",
+          "-I",
+          "-B",
+          "{current_link}/prod_watch.py",
+          "--config",
+          "{runtime_root}/config.json",
+          "--check"
+        ]
+      ],
+      "rollback": [
+        [
+          "/usr/bin/python3",
+          "-I",
+          "-B",
+          "{prev_release_dir}/release.py",
+          "activate",
+          "--target",
+          "{prev_release_dir}",
+          "--link",
+          "{current_link}"
+        ]
+      ],
+      "natural_acceptance": [
+        "確認 com.jiucai.mac-disk-watch 下一次 900 秒排程 last exit code = 0",
+        "確認 ~/Library/Logs/jiucai-disk-watch/latest.json 與 prod-watch-state.json 持續更新且無誤報洗版"
+      ]
+    }
+  ]
+}

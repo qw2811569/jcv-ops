@@ -19,8 +19,20 @@ import subprocess
 import sys
 import urllib.parse
 
+def _default_config_path(script_path=None):
+    script_dir = Path(script_path or __file__).resolve().parent
+    sibling = script_dir / "config.json"
+    if sibling.exists():
+        return sibling
+    if script_dir.parent.name == "releases":
+        external = script_dir.parent.parent / "config.json"
+        if external.exists():
+            return external
+    return sibling
+
+
 GIB = 1024 ** 3
-DEFAULT_CONFIG_PATH = Path(__file__).resolve().with_name("config.json")
+DEFAULT_CONFIG_PATH = _default_config_path()
 MAX_ATTEMPT_FILES = 8192
 MAX_LAUNCH_FILES = 8192
 MAX_TELEGRAM_TEXT = 3900

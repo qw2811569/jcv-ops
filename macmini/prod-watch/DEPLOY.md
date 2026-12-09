@@ -1,12 +1,28 @@
 # mac-mini 正式機健康巡檢與 Telegram 告警部署手冊（交 HA）
 
-**本手冊由 HA 在 mac-mini 以一般帳號 `chenkuichen` 執行，全程不動開發機、不新增 launchd 排程、不用 `sudo`。**
+**本手冊由 HA 在 mac-mini 以一般帳號 `chenkuichen` 執行，全程不動開發機、不新增 launchd 排程、不用 `sudo`、不印任何憑證值。**
 
-## 概述與架構
+## 概述與不可變版型架構（CD-1）
 
-本巡檢工具直接取代原有 `com.jiucai.mac-disk-watch`（每 900 秒執行一次）的磁碟監看腳本，掛在既有排程上運作，不新增任何 `.plist` 檔：
+本巡檢工具掛在既有 `com.jiucai.mac-disk-watch`（每 900 秒執行一次）的 `cd-puller/current/pilot-wrapper.sh` 上，先執行唯讀的 `prod_watch.py`，再隔離執行 `cd_puller.py`，不新增任何 `.plist` 檔。
 
-- **程式與設定**：`macmini/prod-watch/prod_watch.py` 與 `macmini/prod-watch/config.json`（只用 macOS 內建 `/usr/bin/python3 -I` 與標準函式庫，無外部套件）。
+自 CD-1 起，`prod-watch` 採用 **不可變 release 版型＋外部本機設定分離**，納管於 repo 根目錄契約 [`deploy/cd.json`](../../deploy/cd.json)：
+
+- **不可變程式目錄**：`/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/releases/<sha>/`（由 `current` symlink 原子指向現行核准版），僅含：
+  - `prod_watch.py`
+  - `release.py`（`preflight` / `prepare` / `activate` / `verify`，全程僅用 `/usr/bin/python3 -I -B` 標準函式庫）
+  - `config.default.json`（該版 repo 預設設定參考檔，唯讀）
+  - `SHA256SUMS`（檔案完整性校驗清單）
+  - `.jcv-release-manifest.json`（由 `cd_puller.py` 於自動佈署時寫入並封簽進 `SHA256SUMS`）
+- **release 外本機設定**：`/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/config.json`
+  - 沿用現有位置、留在 `releases/` 外，換版與回退均**不覆寫**本機設定。
+  - 若後續 repo 的 `macmini/prod-watch/config.json` 有新增監看項目，HA 可先以 `diff -u /Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/config.json /Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/current/config.default.json` 比對後再手動同步。
+- **部署契約（`deploy/cd.json`）**：
+  - Schema `jcv.cd-contract/v1`，只納管單一元件 `prod-watch`。
+  - `required_checks`：`["check"]`（對應 `main` 實際 check-run）。
+  - `path_filters`：`["macmini/prod-watch/**"]`。
+  - `blackout_windows`：`[]`（完全沿用 `cd_puller.py` 全域預設禁止窗）。
+  - `manual_gate_paths`：`deploy/cd.json`、`macmini/cd-puller/**`、`macmini/mount/**`、`imap-backup/**`、`macmini/toolchains/**`。
 - **唯讀巡檢項目**：
   1. **launchd 排程**：檢查 `config.json` 內 25 個正式 JCV 服務（9 個 `keep_alive` 常駐服務＋16 個 `scheduled` 定時排程）的載入狀態、`last exit code`、KeepAlive 存活（`pid` / `state`）與異常重啟次數（`runs` 增量）。常駐服務維持存活但曾有 `-15`（SIGTERM）歷史結束碼不誤報。
   2. **磁碟空間**：依 Herdr 算法計算 `used / (used + avail)`，超過 90% 即告警；另檢查 `/System/Volumes/Data` 低於 20 GiB、15 分鐘驟降 >= 2 GiB、Codex 24 小時增長 >= 1 GiB，以及 `/Volumes/JCV-Projects` 是否已掛載。
@@ -19,92 +35,104 @@
 
 ---
 
-## 前置檢查（唯讀，不印密鑰值）
+## 前置唯讀檢查（不印密鑰值）
 
-在 mac-mini 終端機執行：
+在 mac-mini 一般帳號 `chenkuichen` 終端機執行：
 
 ```sh
 test "$(id -un)" = chenkuichen && echo USER_OK
 /usr/bin/python3 --version
+OPS_REPO=/Volumes/JCV-Projects/app/jcv-ops
+RUNTIME_ROOT=/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch
 ENV_FILE="$HOME/.config/jcv/portfolio-dashboard/portfolio-runtime.env"
 stat -f '%Su %Sp %N' "$ENV_FILE"
 grep -E '^(export[[:space:]]+)?(TELEGRAM_ALERT_ENABLED|TELEGRAM_BOT_TOKEN|TELEGRAM_CHAT_ID)=' "$ENV_FILE" | cut -d= -f1
+ls -la "$RUNTIME_ROOT/config.json" /Volumes/JCV-Projects/runtime/jcv-ops/cd-puller/current/pilot-wrapper.sh
+/usr/bin/python3 -I -B /Volumes/JCV-Projects/runtime/jcv-ops/cd-puller/current/validate_contract.py \
+  "$OPS_REPO/deploy/cd.json" \
+  --registry /Volumes/JCV-Projects/runtime/_cd/registry.json \
+  --check-fs --json
 plutil -p "$HOME/Library/LaunchAgents/com.jiucai.mac-disk-watch.plist"
 ```
 
-確認以下條件全部符合再往下：
-
-1. Python 版本為 `3.9` 或以上（macOS 內建 `/usr/bin/python3`）。
-2. `portfolio-runtime.env` 擁有者為 `chenkuichen`、權限為 `0600`（`-rw-------`），且只確認上述三個鍵名存在（**禁止印出整份 `.env` 或任何密鑰值**）。
-3. `com.jiucai.mac-disk-watch.plist` 目前 `StartInterval` 為 `900`、`ProgramArguments` 指向原 `96b7ddec-copy/scripts/mac-disk-watch.py`。
+確認全部符合再往下：
+1. `/usr/bin/python3` 為 `3.9` 或以上。
+2. `portfolio-runtime.env` 擁有者為 `chenkuichen`、權限 `0600`，且只核對三個鍵名存在（**禁止印出 `.env` 內容或任何密鑰值**）。
+3. `/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/config.json` 與 `cd-puller/current/pilot-wrapper.sh` 存在。
+4. `validate_contract.py` 回傳 `"ok": true, "errors": []`。
+5. `com.jiucai.mac-disk-watch.plist` 目前 `ProgramArguments` 指向 `cd-puller/current/pilot-wrapper.sh` 且 `CD_DRY_RUN` 為 `"1"`。
 
 ---
 
-## 換版步驟
+## 階段一：第一次切換至不可變版型（HA 一次性手動操作）
 
-### 1. 取得核准版本並佈署到正式 runtime 目錄
+> **注意**：本階段保持 `CD_DRY_RUN=1` 與 `registry.json` 的 `enabled=false`。
+> 首次手動建置目錄故意命名為 `releases/bootstrap-<short_sha>`（而非 40 碼 `<sha>`），原因是讓後續階段二首次開啟 `jcv-ops` 自動 CD 時，`cd_puller.py` 不會因 `releases/<40-hex>` 已存在而回報 `RELEASE_EXISTS_REFUSED`，而是能自然建立首個正式 `releases/<40-hex>`、寫入 `state.json` 並驗證完整自動換版鏈路。
 
 假設 `/Volumes/JCV-Projects/app/jcv-ops` 已更新至核准 PR 合併後的 `main` commit：
 
+### 1. 離線測試與建立不可變 `bootstrap` release＋切換 `current`
+
 ```sh
 OPS_REPO=/Volumes/JCV-Projects/app/jcv-ops
-DEST=/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch
+RUNTIME_ROOT=/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch
 COMMIT=$(git -C "$OPS_REPO" rev-parse HEAD)
+SHORT_SHA=$(git -C "$OPS_REPO" rev-parse --short=12 HEAD)
+BOOT_DIR="$RUNTIME_ROOT/releases/bootstrap-$SHORT_SHA"
 
 git -C "$OPS_REPO" branch --contains "$COMMIT" | grep -q 'main' && echo ON_MAIN
-mkdir -p "$DEST" && chmod 0755 "$DEST"
-install -m 0755 "$OPS_REPO/macmini/prod-watch/prod_watch.py" "$DEST/prod_watch.py"
-install -m 0644 "$OPS_REPO/macmini/prod-watch/config.json" "$DEST/config.json"
-printf '%s\n' "$COMMIT" > "$DEST/.release-commit"
+
+# 1. 先跑離線單測
+/usr/bin/python3 -I -B "$OPS_REPO/macmini/prod-watch/test_prod_watch.py" -v
+/usr/bin/python3 -I -B "$OPS_REPO/macmini/prod-watch/test_release_cd.py" -v
+
+# 2. preflight -> prepare -> activate -> 唯讀健康檢查（不改寫外部 config.json）
+/usr/bin/python3 -I -B "$OPS_REPO/macmini/prod-watch/release.py" preflight \
+  --source-dir "$OPS_REPO" --runtime-root "$RUNTIME_ROOT"
+
+/usr/bin/python3 -I -B "$OPS_REPO/macmini/prod-watch/release.py" prepare \
+  --source-dir "$OPS_REPO" --release-dir "$BOOT_DIR" --sha "$COMMIT"
+
+/usr/bin/python3 -I -B "$BOOT_DIR/release.py" activate \
+  --target "$BOOT_DIR" --link "$RUNTIME_ROOT/current"
+
+/usr/bin/python3 -I -B "$RUNTIME_ROOT/current/prod_watch.py" \
+  --config "$RUNTIME_ROOT/config.json" --check
 ```
 
-先用獨立隔離模式跑一次離線單元測試與唯讀巡檢（不寫狀態、不發通知）：
+預期：`test_prod_watch.py` 與 `test_release_cd.py` 全綠；`--check` 退出碼為 `0` 且輸出 JSON 顯示 `telegram.env_exists` 與 `telegram.credentials_present` 為 `true`、`disk`/`launchd`/`http`/`imap` 均正常。
 
-```sh
-/usr/bin/python3 -I "$OPS_REPO/macmini/prod-watch/test_prod_watch.py" -v
-/usr/bin/python3 -I "$DEST/prod_watch.py" --config "$DEST/config.json" --check
-```
+### 2. 備份 plist 並將 `PROD_WATCH_SCRIPT` 指向 `current/prod_watch.py`
 
-預期：單元測試全部 `OK`；`--check` 輸出 JSON，確認 `telegram.env_exists` 與 `telegram.credentials_present` 為 `true`，`disk`、`launchd`、`http`、`imap` 均符合實機狀態。
-
-### 2. 備份原 plist 並切換 `ProgramArguments`
-
-備份現有 plist（保留於 repo 與 LaunchAgents 外）：
+雖然新版 `pilot-wrapper.sh` 會自動偵測 `prod-watch/current/prod_watch.py`，但線上 `cd-puller` 目前仍在 `08bae60`（其 `pilot-wrapper.sh` 預設路徑為舊扁平路徑）。在 `com.jiucai.mac-disk-watch.plist` 的 `EnvironmentVariables` 顯式設定 `PROD_WATCH_SCRIPT` 與 `PROD_WATCH_CONFIG` 後，無需重佈 `cd-puller` 即可立刻改跑 `current/prod_watch.py`：
 
 ```sh
 PLIST="$HOME/Library/LaunchAgents/com.jiucai.mac-disk-watch.plist"
 BACKUP_DIR="$HOME/Library/Logs/jiucai-disk-watch/plist-backups"
 mkdir -p "$BACKUP_DIR"
-cp -p "$PLIST" "$BACKUP_DIR/com.jiucai.mac-disk-watch.plist.pre-prod-watch"
-```
+cp -p "$PLIST" "$BACKUP_DIR/com.jiucai.mac-disk-watch.plist.pre-cd1-prod-watch"
 
-改寫 `ProgramArguments`（維持 `StartInterval = 900` 與其他欄位不變）：
-
-```sh
-/usr/bin/python3 -I - "$PLIST" "$DEST" <<'PY'
+/usr/bin/python3 -I - "$PLIST" <<'PY'
 import plistlib
 import sys
 from pathlib import Path
 
 plist_path = Path(sys.argv[1])
-dest = sys.argv[2]
 with plist_path.open("rb") as f:
     data = plistlib.load(f)
-data["ProgramArguments"] = [
-    "/usr/bin/python3",
-    "-I",
-    f"{dest}/prod_watch.py",
-    "--config",
-    f"{dest}/config.json",
-]
-data["StartInterval"] = 900
+env = dict(data.get("EnvironmentVariables") or {})
+env["PROD_WATCH_SCRIPT"] = "/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/current/prod_watch.py"
+env["PROD_WATCH_CONFIG"] = "/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/config.json"
+env.setdefault("CD_DRY_RUN", "1")
+env.setdefault("CD_BUDGET_SEC", "240")
+data["EnvironmentVariables"] = env
 with plist_path.open("wb") as f:
     plistlib.dump(data, f, sort_keys=True)
 PY
 plutil -lint "$PLIST"
 ```
 
-重新載入排程：
+重新載入排程並確認：
 
 ```sh
 UID_NUM=$(id -u)
@@ -113,34 +141,119 @@ launchctl bootstrap "gui/$UID_NUM" "$PLIST"
 launchctl print "gui/$UID_NUM/com.jiucai.mac-disk-watch" | grep -E 'state =|runs =|last exit code =|program ='
 ```
 
+### 3. 階段一自然驗收點
+
+- 保留原 `/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/prod_watch.py` 暫不刪除，作為緊急層級 B 回退目標。
+- 觀察至少 2 輪 900 秒排程：`launchctl print` 的 `last exit code = 0`，`~/Library/Logs/jiucai-disk-watch/latest.json` 與 `prod-watch-state.json` 正常更新，且 `/Volumes/JCV-Projects/runtime/_cd/logs/cd-puller.log` 維持穩定 dry-run。
+
 ---
 
-## 自然驗收點
+## 階段二：48 小時 `--dry-run` 結束後啟用 `jcv-ops` 自動 CD（由 HA 執行）
 
-1. **立即寫入狀態驗證（不發通知）**：
+**前置條件**：須先確認 CD-0 48 小時觀察（至 2026-12-11 09:10）全數符合 [`macmini/cd-puller/DEPLOY.md`](../cd-puller/DEPLOY.md) 第五節通過標準，並經本人核准。
+
+### 1. 備份 `registry.json` 並僅啟用 `qw2811569/jcv-ops`
+
+計算並釘選 `deploy/cd.json` 的 SHA-256，只把 `qw2811569/jcv-ops` 的 `enabled` 改為 `true`（其餘 4 個 repo 維持 `enabled: false`）：
+
+```sh
+OPS_REPO=/Volumes/JCV-Projects/app/jcv-ops
+REGISTRY=/Volumes/JCV-Projects/runtime/_cd/registry.json
+CONTRACT_SHA256=$(shasum -a 256 "$OPS_REPO/deploy/cd.json" | awk '{print $1}')
+echo "CONTRACT_SHA256=$CONTRACT_SHA256"
+
+cp -p "$REGISTRY" "${REGISTRY}.pre-cd1.$(date -u +%Y%m%dT%H%M%SZ)"
+
+/usr/bin/python3 -I - "$REGISTRY" "$CONTRACT_SHA256" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+reg_path = Path(sys.argv[1])
+sha256_hex = sys.argv[2]
+doc = json.loads(reg_path.read_text(encoding="utf-8"))
+found = False
+for entry in doc.get("repos", []):
+    if entry.get("repo") == "qw2811569/jcv-ops":
+        entry["enabled"] = True
+        entry["approved_contract_sha256"] = sha256_hex
+        found = True
+    else:
+        entry["enabled"] = False
+if not found:
+    raise SystemExit("qw2811569/jcv-ops not found in registry")
+tmp = reg_path.with_suffix(".json.tmp")
+tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+tmp.replace(reg_path)
+PY
+```
+
+### 2. 手動單次 `--dry-run` 演練
+
+```sh
+/usr/bin/python3 -I /Volumes/JCV-Projects/runtime/jcv-ops/cd-puller/current/cd_puller.py run \
+  --registry /Volumes/JCV-Projects/runtime/_cd/registry.json --dry-run
+```
+
+預期（於非禁止窗時段）：輸出 `"ok": true`、`"status": "WOULD_DEPLOY"`、`"component": "prod-watch"`（若正好在禁止窗內則回報 `"status": "WAIT_WINDOW"`）。
+
+### 3. 關閉 `CD_DRY_RUN` 正式接通自動換版（於非禁止窗時段執行）
+
+```sh
+PLIST="$HOME/Library/LaunchAgents/com.jiucai.mac-disk-watch.plist"
+/usr/bin/python3 -I - "$PLIST" <<'PY'
+import plistlib
+import sys
+from pathlib import Path
+
+plist_path = Path(sys.argv[1])
+with plist_path.open("rb") as f:
+    data = plistlib.load(f)
+env = dict(data.get("EnvironmentVariables") or {})
+env["CD_DRY_RUN"] = "0"
+data["EnvironmentVariables"] = env
+with plist_path.open("wb") as f:
+    plistlib.dump(data, f, sort_keys=True)
+PY
+plutil -lint "$PLIST"
+
+UID_NUM=$(id -u)
+launchctl bootout "gui/$UID_NUM/com.jiucai.mac-disk-watch"
+launchctl bootstrap "gui/$UID_NUM" "$PLIST"
+```
+
+### 4. 階段二自然驗收點
+
+1. 首輪非禁止窗排程跑完後，檢查：
    ```sh
-   /usr/bin/python3 -I "$DEST/prod_watch.py" --config "$DEST/config.json" --no-notify
-   ls -la "$HOME/Library/Logs/jiucai-disk-watch/prod-watch-state.json"
+   readlink /Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/current
+   /usr/bin/python3 -I /Volumes/JCV-Projects/runtime/jcv-ops/cd-puller/current/cd_puller.py status \
+     --registry /Volumes/JCV-Projects/runtime/_cd/registry.json
    ```
-   確認結束碼為 `0`，`prod-watch-state.json` 已產生且權限為 `0600`（`-rw-------`），且 `samples.jsonl` 正常附加新紀錄。
-2. **自然排程驗收（至少觀察 2 輪 900 秒＝約 30 分鐘）**：
-   ```sh
-   launchctl print "gui/$(id -u)/com.jiucai.mac-disk-watch" | grep -E 'state =|runs =|last exit code ='
-   ```
-   預期：`runs` 至少遞增 2 次且 `last exit code = 0`；`~/Library/Logs/jiucai-disk-watch/latest.json` 與 `prod-watch-state.json` 的更新時間隨排程推進，且無重複告警洗版。
-3. **（選用）受控手機告警驗證**：
-   如需確認手機實收，可複製一份暫存 `config.json`（只把 `http_checks` 的 port 暫改為未監聽埠如 `18299`、使用獨立 `state_dir`）單次執行後再刪除暫存檔，確認手機 Telegram 收到 `[告警]`，正常排程下次執行時無異常不會誤報。
+   預期：`current` 由 `bootstrap-<short>` 切換為 `/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/releases/<40-hex>`；`state.json` 記錄 `current_sha`；手機收到 `[CD 成功] qw2811569/jcv-ops / prod-watch` 通知。
+2. 下一輪 900 秒排程無新 commit 時，`/Volumes/JCV-Projects/runtime/_cd/logs/cd-puller.log` 回報 `"status": "NO_CHANGE"` 且 `"api_calls": 0`。
 
 ---
 
 ## 回退步驟
 
-若新巡檢出現異常或誤報洗版，執行以下步驟立刻退回原 `mac-disk-watch.py`（保留 `samples.jsonl` 不刪）：
+### 層級 A：暫停自動 CD／切回上一版 release（保留不可變版型）
+
+1. 先將 `registry.json` 的 `qw2811569/jcv-ops` 改回 `"enabled": false`（或將 plist 的 `CD_DRY_RUN` 設回 `"1"`）。
+2. 若需退回前一版（例如 `releases/bootstrap-<short>` 或前版 40 碼 `<prev_sha>`）：
+   ```sh
+   RUNTIME_ROOT=/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch
+   TARGET="$RUNTIME_ROOT/releases/<prev_sha_or_bootstrap>"
+   /usr/bin/python3 -I -B "$TARGET/release.py" activate --target "$TARGET" --link "$RUNTIME_ROOT/current"
+   /usr/bin/python3 -I -B "$RUNTIME_ROOT/current/prod_watch.py" --config "$RUNTIME_ROOT/config.json" --check
+   ```
+
+### 層級 B：退回 CD-1 前扁平版型（還原 plist 與舊路徑）
 
 ```sh
 UID_NUM=$(id -u)
 PLIST="$HOME/Library/LaunchAgents/com.jiucai.mac-disk-watch.plist"
-BACKUP="$HOME/Library/Logs/jiucai-disk-watch/plist-backups/com.jiucai.mac-disk-watch.plist.pre-prod-watch"
+BACKUP="$HOME/Library/Logs/jiucai-disk-watch/plist-backups/com.jiucai.mac-disk-watch.plist.pre-cd1-prod-watch"
 
 cp -p "$BACKUP" "$PLIST"
 plutil -lint "$PLIST"
@@ -148,6 +261,8 @@ launchctl bootout "gui/$UID_NUM/com.jiucai.mac-disk-watch"
 launchctl bootstrap "gui/$UID_NUM" "$PLIST"
 launchctl print "gui/$UID_NUM/com.jiucai.mac-disk-watch" | grep -E 'state =|last exit code =|program ='
 ```
+
+（若亦需退回 `cd-puller` 本身至加入試點 wrapper 前的純 `prod_watch.py`，請依 [`macmini/cd-puller/DEPLOY.md`](../cd-puller/DEPLOY.md) 第七節使用 `com.jiucai.mac-disk-watch.plist.pre-cd-puller` 還原。）
 
 ---
 
@@ -160,4 +275,4 @@ launchctl print "gui/$UID_NUM/com.jiucai.mac-disk-watch" | grep -E 'state =|last
 - `com.q002.mcp-bridge`：待確認是否列為正式服務的 `INTERNAL_APP`。
 - 第三方代理（Adobe、GoogleUpdater）。
 
-後續若停用或新增正式排程，請先經 `jcv-ops` 的 PR 審核更新 `macmini/prod-watch/config.json`，再依換版步驟佈署到 `/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/config.json`，無需改動 launchd plist。
+後續若停用或新增正式排程，請先經 `jcv-ops` 的 PR 審核更新 `macmini/prod-watch/config.json`；待程式碼經 CD 切換後，由 HA 比對 `current/config.default.json` 並更新 `/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/config.json`，無需改動 launchd plist。
