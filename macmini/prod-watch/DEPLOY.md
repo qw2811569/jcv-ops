@@ -276,3 +276,5 @@ launchctl print "gui/$UID_NUM/com.jiucai.mac-disk-watch" | grep -E 'state =|last
 - 第三方代理（Adobe、GoogleUpdater）。
 
 後續若停用或新增正式排程，請先經 `jcv-ops` 的 PR 審核更新 `macmini/prod-watch/config.json`；待程式碼經 CD 切換後，由 HA 比對 `current/config.default.json` 並更新 `/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/config.json`，無需改動 launchd plist。
+
+> **備註**：此變更僅用於驗證 Shepherdr `agy-remote` 端到端流程（JO-8），不影響任何既有部署步驟與排程設定。
