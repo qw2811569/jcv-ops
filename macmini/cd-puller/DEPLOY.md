@@ -1,0 +1,216 @@
+# mac-mini 拉取式 CD 通用部署器操作卡（CD-0）
+
+> **工單範圍聲明**：本手冊屬於 **CD-0**（通用引擎、契約驗證與試點／觀察操作卡），**不碰 mac-mini 正式機、不新增或安裝 launchd 排程、不用 `sudo`、不印任何憑證內容**。CD-1～CD-5（五個 repo 的 `deploy/cd.json` 導入）為後續獨立工單。
+
+---
+
+## 一、元件與目錄佈局
+
+正式部署到 mac-mini 時，程式碼與運行資料分離如下（全部在 `/Volumes/JCV-Projects/runtime/`，不碰 `~/app` 或 `/Volumes/JCV-Projects/app/` 開發區）：
+
+- **不可變程式目錄**：`/Volumes/JCV-Projects/runtime/jcv-ops/cd-puller/releases/<sha>/`（`current` symlink 指向現行核准版），只含：
+  - `cd_puller.py`
+  - `validate_contract.py`
+  - `cd-contract.v1.schema.json`
+  - `pilot-wrapper.sh`
+- **CD 控制狀態目錄**（`0700`）：`/Volumes/JCV-Projects/runtime/_cd/`
+  - `registry.json`：五庫白名單（固定 HTTPS URL、正式分支、`allowed_runtime_roots`）
+  - `mirrors/<owner>__<repo>.git`：唯讀 bare mirror（禁用 shallow / grafts / replace refs）
+  - `state.json`（`0600`）：各 repo 已完成 SHA、ETag 快取、封鎖 SHA，以及各元件現行/前版 SHA、連敗次數與熔斷狀態
+  - `cd.lock`（`0600`）：全域互斥鎖，五庫共用、每輪最多只切換一個元件
+  - `receipts/`（`0700` 內含 `0600` JSON）：每次換版、回退、熔斷與人工閘門收據
+  - `maintenance/`：換版中 5 分鐘短效維護標記
+  - `logs/`：`cd-puller.log`
+
+---
+
+## 二、上線前唯讀檢查（不印密鑰值）
+
+在 mac-mini 一般帳號 `chenkuichen` 終端機執行：
+
+```sh
+test "$(id -un)" = chenkuichen && echo USER_OK
+/usr/bin/python3 --version
+df -h /Volumes/JCV-Projects
+ENV_FILE="$HOME/.config/jcv/portfolio-dashboard/portfolio-runtime.env"
+stat -f '%Su %Sp %N' "$ENV_FILE"
+grep -E '^(export[[:space:]]+)?(TELEGRAM_ALERT_ENABLED|TELEGRAM_BOT_TOKEN|TELEGRAM_CHAT_ID)=' "$ENV_FILE" | cut -d= -f1
+```
+
+確認全部符合：
+1. `/usr/bin/python3` 為 `3.9` 或以上（`cd_puller.py` 與 `validate_contract.py` 全程使用 `/usr/bin/python3 -I` 標準函式庫，無外部套件）。
+2. `/Volumes/JCV-Projects` 已掛載且可用空間 `>= 10 GiB`（低於 `10 GiB` 時 `cd_puller.py` 會直接拒跑）。
+3. `portfolio-runtime.env` 權限為 `0600` 且三個鍵名存在（**禁止印出 `.env` 內容或任何密鑰值**）。
+4. 若納管私人 repo（如 `qw2811569/jcv-ops`），另確認 `~/.config/jcv-ops/alert.env` 為 `0600` 且含唯讀 `GITHUB_TOKEN` 鍵名（不印值）。
+
+---
+
+## 三、部署 `cd-puller` 引擎與初始化 `_cd`（需本人核准後由 HA 執行）
+
+假設 `/Volumes/JCV-Projects/app/jcv-ops` 已更新至審查合併後的 `main` commit：
+
+```sh
+OPS_REPO=/Volumes/JCV-Projects/app/jcv-ops
+COMMIT=$(git -C "$OPS_REPO" rev-parse HEAD)
+REL_DIR="/Volumes/JCV-Projects/runtime/jcv-ops/cd-puller/releases/$COMMIT"
+CUR_LINK="/Volumes/JCV-Projects/runtime/jcv-ops/cd-puller/current"
+
+# 1. 先跑離線單測
+/usr/bin/python3 -I "$OPS_REPO/macmini/cd-puller/test_cd_puller.py" -v
+
+# 2. 寫入不可變 release 目錄並原子切換 current symlink
+mkdir -p "$REL_DIR" /Volumes/JCV-Projects/runtime/_cd/logs
+chmod 700 /Volumes/JCV-Projects/runtime/_cd
+install -m 0755 "$OPS_REPO/macmini/cd-puller/cd_puller.py" "$REL_DIR/cd_puller.py"
+install -m 0755 "$OPS_REPO/macmini/cd-puller/validate_contract.py" "$REL_DIR/validate_contract.py"
+install -m 0644 "$OPS_REPO/macmini/cd-puller/cd-contract.v1.schema.json" "$REL_DIR/cd-contract.v1.schema.json"
+install -m 0755 "$OPS_REPO/macmini/cd-puller/pilot-wrapper.sh" "$REL_DIR/pilot-wrapper.sh"
+/usr/bin/python3 -I "$REL_DIR/cd_puller.py" atomic-link --target "$REL_DIR" --link "$CUR_LINK"
+
+# 3. 初始化 registry.json（所有 repo 預設 enabled=false，待 CD-1..CD-5 逐一開啟）
+install -m 0644 "$OPS_REPO/macmini/cd-puller/registry.example.json" /Volumes/JCV-Projects/runtime/_cd/registry.json
+```
+
+---
+
+## 四、試點排程掛載（預設方案：零新增 plist，掛在 `com.jiucai.mac-disk-watch`）
+
+試點階段**不新增 `.plist`**，透過 `pilot-wrapper.sh` 接在既有 `com.jiucai.mac-disk-watch`（每 900 秒一次）上：
+
+- **執行順序**：先跑唯讀的 `prod_watch.py`（送出巡檢告警），再以獨立子行程跑 `cd_puller.py run --budget-sec 240`。
+- **錯誤隔離**：`cd_puller.py` 任何非零結束碼只記錄 stderr，**絕不覆寫或影響 `prod_watch.py` 的結束碼**。
+
+### 1. 備份並更新 `com.jiucai.mac-disk-watch.plist`（先開啟 `CD_DRY_RUN=1`）
+
+```sh
+PLIST="$HOME/Library/LaunchAgents/com.jiucai.mac-disk-watch.plist"
+BACKUP_DIR="$HOME/Library/Logs/jiucai-disk-watch/plist-backups"
+mkdir -p "$BACKUP_DIR"
+cp -p "$PLIST" "$BACKUP_DIR/com.jiucai.mac-disk-watch.plist.pre-cd-puller"
+
+/usr/bin/python3 -I - "$PLIST" <<'PY'
+import plistlib
+import sys
+from pathlib import Path
+
+plist_path = Path(sys.argv[1])
+with plist_path.open("rb") as f:
+    data = plistlib.load(f)
+data["ProgramArguments"] = [
+    "/bin/bash",
+    "/Volumes/JCV-Projects/runtime/jcv-ops/cd-puller/current/pilot-wrapper.sh",
+]
+env = dict(data.get("EnvironmentVariables") or {})
+env["CD_DRY_RUN"] = "1"
+env["CD_BUDGET_SEC"] = "240"
+data["EnvironmentVariables"] = env
+data["StartInterval"] = 900
+with plist_path.open("wb") as f:
+    plistlib.dump(data, f, sort_keys=True)
+PY
+plutil -lint "$PLIST"
+```
+
+重新載入排程：
+
+```sh
+UID_NUM=$(id -u)
+launchctl bootout "gui/$UID_NUM/com.jiucai.mac-disk-watch"
+launchctl bootstrap "gui/$UID_NUM" "$PLIST"
+launchctl print "gui/$UID_NUM/com.jiucai.mac-disk-watch" | grep -E 'state =|runs =|last exit code =|program ='
+```
+
+### 2. 立即單次驗證
+
+```sh
+/usr/bin/python3 -I /Volumes/JCV-Projects/runtime/jcv-ops/cd-puller/current/cd_puller.py run \
+  --registry /Volumes/JCV-Projects/runtime/_cd/registry.json --dry-run
+```
+
+---
+
+## 五、mac-mini 48 小時 `--dry-run` 觀察程序
+
+在進入 CD-1（正式開啟自動換版）前，必須維持 `CD_DRY_RUN=1` 在試點排程連續觀察 **48 小時（約 192 輪 900 秒 tick）**：
+
+1. **前置確認（第 0 小時）**：
+   - 確認 `/Volumes/JCV-Projects/runtime/_cd/registry.json` 狀態與目標一致：
+     - 若全部 repo 為 `enabled: false`（`registry.example.json` 預設），每輪輸出應為 `ok: true`、`api_calls: 0`、`repos: []`。
+     - 若已針對某個測試目標設為 `enabled: true` 且啟用 `--dry-run`，因 `--dry-run` 不寫入 `state.json`，若無既有 `state.json`，每輪會探測遠端與 CI 並輸出 `WOULD_DEPLOY`／`WAIT_WINDOW`／`WAIT_CI`／`NO_MATCHING_COMPONENTS`（僅在已有 `state.json` 且 `last_completed_sha == remote_sha` 時才回報 `NO_CHANGE` 且 `api_calls: 0`）。
+   - 確認 `com.jiucai.mac-disk-watch` 在 15 分鐘後開始產出 `/Volumes/JCV-Projects/runtime/_cd/logs/cd-puller.log`，且 `prod_watch` 的 `latest.json`／`prod-watch-state.json` 仍正常更新。
+2. **第 24 小時與第 48 小時核對項目**：
+   ```sh
+   # 1. 排程運行計數與結束碼（應穩定遞增且 last exit code = 0）
+   launchctl print "gui/$(id -u)/com.jiucai.mac-disk-watch" | grep -E 'state =|runs =|last exit code ='
+
+   # 2. 統計最近 192 筆 dry-run 紀錄，確認無錯誤、無誤切換
+   tail -n 200 /Volumes/JCV-Projects/runtime/_cd/logs/cd-puller.log
+
+   # 3. 確認禁止窗與 dry-run 計畫輸出（例如 WAIT_WINDOW、WOULD_DEPLOY、NO_CHANGE、NO_MATCHING_COMPONENTS）
+   grep -E 'WAIT_WINDOW|NO_CHANGE|NO_MATCHING_COMPONENTS|WOULD_DEPLOY|ERROR|FAILED' /Volumes/JCV-Projects/runtime/_cd/logs/cd-puller.log | tail -n 50
+
+   # 4. 確認無人觸動線上目錄或 state.json
+   ls -la /Volumes/JCV-Projects/runtime/_cd/
+   ```
+3. **48 小時通過標準（缺一不可）**：
+   - 連續 48 小時（>= 190 輪）`com.jiucai.mac-disk-watch` 的 `last exit code = 0`，`prod_watch.py` 巡檢無中斷、無延遲告警。
+   - 無新 commit（`enabled: true` 且已有 `state.json` 的 `last_completed_sha == remote_sha`）或 `enabled: false` 時 `api_calls = 0`（`NO_CHANGE`）；有新 commit 但未命中元件路徑時應回報 `NO_MATCHING_COMPONENTS`；沒有任何非預期的 Telegram 告警或誤報。
+   - 落在禁止窗與 `budget_sec` 邊界內的 tick（當目標元件進入演練評估時）正確輸出 `WAIT_WINDOW`。
+   - 任何 runtime `current` symlink、launchd plist 與 `state.json` 在 `--dry-run` 期間維持 **零異動**。
+
+---
+
+## 六、備選方案：獨立 `local.jcv.cd-puller.plist` 草稿（僅供本人決定，CD-0 不安裝）
+
+本目錄另附 [`local.jcv.cd-puller.plist.draft`](local.jcv.cd-puller.plist.draft)（故意使用 `.draft` 副檔名，**CD-0 不複製進 `~/Library/LaunchAgents/`，也不載入**）。
+
+| 比較項目 | 方案 A：試點掛載 `com.jiucai.mac-disk-watch`（預設） | 方案 B：獨立 `local.jcv.cd-puller.plist`（草稿待核） |
+| --- | --- | --- |
+| 新增 LaunchAgent 數量 | 0 支 | +1 支（`StartInterval=900`、`RunAtLoad=false`、`Nice=5`、`LowPriorityIO=true`） |
+| 與 `prod_watch` 耦合 | 共用同一輪排程週期（雖有錯誤隔離，但若建置耗時 2–3 分鐘會拉長巡檢間隔） | 完全讀寫分離；`prod_watch` 維持 < 10 秒唯讀巡檢，且可把 `local.jcv.cd-puller` 納進 `prod-watch/config.json` 監看 |
+| 建議切換時機 | CD-0（48 小時 `--dry-run`）與 CD-1（純 Python `prod-watch` 試點） | CD-5 納入 `portfolio-dashboard` Vite build 前，由本人核准後啟用 |
+
+若本人日後核准改採方案 B：
+1. 將 `com.jiucai.mac-disk-watch.plist` 退回純跑 `prod_watch.py`（見下方回退步驟）。
+2. 將 `local.jcv.cd-puller.plist.draft` 複製為 `~/Library/LaunchAgents/local.jcv.cd-puller.plist`，過 `plutil -lint` 後 `launchctl bootstrap`。
+3. 透過 `jcv-ops` PR 將 `local.jcv.cd-puller` 加入 `macmini/prod-watch/config.json` 的 `scheduled` 監看清單。
+
+---
+
+## 七、日常維運與緊急處置
+
+- **各 repo CI 驗證 `deploy/cd.json`**：
+  ```sh
+  /usr/bin/python3 -I /Volumes/JCV-Projects/runtime/jcv-ops/cd-puller/current/validate_contract.py deploy/cd.json --json
+  ```
+- **查詢狀態與收據**：
+  ```sh
+  /usr/bin/python3 -I /Volumes/JCV-Projects/runtime/jcv-ops/cd-puller/current/cd_puller.py status \
+    --registry /Volumes/JCV-Projects/runtime/_cd/registry.json
+  ls -lt /Volumes/JCV-Projects/runtime/_cd/receipts/ | head -n 10
+  ```
+- **解除熔斷**（修好問題後）：
+  ```sh
+  /usr/bin/python3 -I /Volumes/JCV-Projects/runtime/jcv-ops/cd-puller/current/cd_puller.py unpause \
+    --component <component_id> --registry /Volumes/JCV-Projects/runtime/_cd/registry.json
+  ```
+- **核准修改後的 `deploy/cd.json`**（人工檢視 diff 後填入新 SHA-256）：
+  ```sh
+  /usr/bin/python3 -I /Volumes/JCV-Projects/runtime/jcv-ops/cd-puller/current/cd_puller.py approve-contract \
+    --repo <owner/name> --sha256 <64_hex_sha256> --registry /Volumes/JCV-Projects/runtime/_cd/registry.json
+  ```
+- **解除人工閘門／非快轉基線**（人工處理並確認 gated 路徑或強制推送後，將核准基線推進到該 40 碼 SHA）：
+  ```sh
+  /usr/bin/python3 -I /Volumes/JCV-Projects/runtime/jcv-ops/cd-puller/current/cd_puller.py approve-gate \
+    --repo <owner/name> --sha <40_hex_sha> --registry /Volumes/JCV-Projects/runtime/_cd/registry.json
+  ```
+- **緊急退回純 `prod_watch.py`（移除試點 wrapper）**：
+  ```sh
+  UID_NUM=$(id -u)
+  PLIST="$HOME/Library/LaunchAgents/com.jiucai.mac-disk-watch.plist"
+  BACKUP="$HOME/Library/Logs/jiucai-disk-watch/plist-backups/com.jiucai.mac-disk-watch.plist.pre-cd-puller"
+  cp -p "$BACKUP" "$PLIST"
+  plutil -lint "$PLIST"
+  launchctl bootout "gui/$UID_NUM/com.jiucai.mac-disk-watch"
+  launchctl bootstrap "gui/$UID_NUM" "$PLIST"
+  ```
