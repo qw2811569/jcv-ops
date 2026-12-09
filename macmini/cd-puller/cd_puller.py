@@ -8,6 +8,7 @@ executes shell strings (`sh -c`).
 from __future__ import annotations
 
 import argparse
+import base64
 from datetime import datetime, timedelta, timezone
 import fcntl
 import hashlib
@@ -616,33 +617,62 @@ def _git_env() -> dict[str, str]:
     return env
 
 
+def _git_auth_env(git_url: str, token: str = "") -> tuple[dict[str, str], list[str]]:
+    """Build git subprocess env, injecting HTTP Authorization header via env only when token is set."""
+    env = _git_env()
+    redact: list[str] = []
+    if token:
+        parsed = urllib.parse.urlsplit(str(git_url))
+        if parsed.scheme == "https" or (parsed.scheme == "http" and parsed.hostname in LOOPBACK_HOSTS):
+            origin = f"{parsed.scheme}://{parsed.netloc}"
+            basic_b64 = base64.b64encode(f"x-access-token:{token}".encode("utf-8")).decode("ascii")
+            env["GIT_CONFIG_COUNT"] = "1"
+            env["GIT_CONFIG_KEY_0"] = f"http.{origin}/.extraHeader"
+            env["GIT_CONFIG_VALUE_0"] = f"AUTHORIZATION: basic {basic_b64}"
+            redact.extend([token, basic_b64])
+    return env, redact
+
+
 def _run_git(
     argv: list[str],
     *,
     code: str,
     timeout: int = 30,
     text: bool = True,
+    env: dict[str, str] | None = None,
+    redact: list[str] | None = None,
 ) -> subprocess.CompletedProcess:
     try:
         return subprocess.run(
             argv,
             capture_output=True,
             text=text,
-            env=_git_env(),
+            env=env if env is not None else _git_env(),
             timeout=timeout,
             check=False,
         )
     except subprocess.TimeoutExpired:
         raise CdError(code, f"git command timed out after {timeout}s") from None
     except OSError as exc:
-        raise CdError(code, f"git command OS error: {type(exc).__name__}") from None
+        raise CdError(code, redact_secrets(f"git command OS error: {type(exc).__name__}", redact or [])) from None
 
 
-def git_ls_remote(git_url: str, branch: str, timeout: int = 30) -> str:
+def git_ls_remote(git_url: str, branch: str, timeout: int = 30, *, token: str = "") -> str:
     ref = f"refs/heads/{branch}"
-    proc = _run_git(["git", "ls-remote", "--exit-code", git_url, ref], code="GIT_LS_REMOTE_FAILED", timeout=timeout)
+    env, redact = _git_auth_env(git_url, token)
+    proc = _run_git(
+        ["git", "ls-remote", "--exit-code", git_url, ref],
+        code="GIT_LS_REMOTE_FAILED",
+        timeout=timeout,
+        env=env,
+        redact=redact,
+    )
     if proc.returncode != 0:
-        raise CdError("GIT_LS_REMOTE_FAILED", f"git ls-remote failed ({proc.returncode}) for {ref}")
+        err_tail = redact_secrets(proc.stderr.strip()[:200], redact)
+        detail = f"git ls-remote failed ({proc.returncode}) for {ref}"
+        if err_tail:
+            detail += f": {err_tail}"
+        raise CdError("GIT_LS_REMOTE_FAILED", detail)
     for line in proc.stdout.splitlines():
         parts = line.split("\t", 1)
         if len(parts) == 2 and parts[1].strip() == ref:
@@ -679,14 +709,17 @@ def ensure_bare_mirror_and_fetch(
     branch: str,
     expected_sha: str,
     timeout: int = 60,
+    *,
+    token: str = "",
 ) -> None:
     if mirror_dir.is_symlink():
         raise CdError("UNSAFE_SYMLINK", f"mirror_dir is a symlink: {mirror_dir}")
+    env, redact = _git_auth_env(git_url, token)
     if not mirror_dir.exists():
         mirror_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
         init_proc = _run_git(["git", "init", "--bare", str(mirror_dir)], code="MIRROR_INIT_FAILED", timeout=30)
         if init_proc.returncode != 0:
-            raise CdError("MIRROR_INIT_FAILED", init_proc.stderr.strip()[:300])
+            raise CdError("MIRROR_INIT_FAILED", redact_secrets(init_proc.stderr.strip()[:300], redact))
 
     _assert_mirror_integrity(mirror_dir)
     refspec = f"+refs/heads/{branch}:refs/remotes/cd/{branch}"
@@ -705,9 +738,11 @@ def ensure_bare_mirror_and_fetch(
         ],
         code="GIT_FETCH_FAILED",
         timeout=timeout,
+        env=env,
+        redact=redact,
     )
     if fetch_proc.returncode != 0:
-        raise CdError("GIT_FETCH_FAILED", fetch_proc.stderr.strip()[:300])
+        raise CdError("GIT_FETCH_FAILED", redact_secrets(fetch_proc.stderr.strip()[:300], redact))
 
     _assert_mirror_integrity(mirror_dir)
     rev_proc = _run_git(
@@ -1020,12 +1055,19 @@ def verify_sha256sums(release_dir: Path) -> tuple[bool, str]:
             return False, f"malformed SHA256SUMS line {idx}"
         expected[parts[1]] = parts[0]
 
+    release_real = release_dir.resolve()
     for rel, exp_hash in expected.items():
-        if ".." in Path(rel).parts or rel.startswith("/"):
+        if "\x00" in rel or "\\" in rel or ".." in Path(rel).parts or rel.startswith("/"):
             return False, f"unsafe path in SHA256SUMS: {rel}"
         target = release_dir / rel
         if not target.is_file() or target.is_symlink():
             return False, f"missing release file: {rel}"
+        try:
+            target_real = target.resolve()
+            if not target_real.is_relative_to(release_real):
+                return False, f"path escapes release dir: {rel}"
+        except OSError as exc:
+            return False, f"unresolvable path in SHA256SUMS ({type(exc).__name__}): {rel}"
         actual = _file_sha256(target)
         if actual != exp_hash:
             return False, f"checksum mismatch: {rel}"
@@ -1044,10 +1086,12 @@ def verify_sha256sums(release_dir: Path) -> tuple[bool, str]:
     return True, "ok"
 
 
-def prune_old_releases(releases_dir: Path, keep_count: int, protected_shas: set[str]) -> list[str]:
+def prune_old_releases(
+    releases_dir: Path, keep_count: int, protected_shas: set[str]
+) -> tuple[list[str], list[dict]]:
     keep = max(3, int(keep_count))
     if not releases_dir.is_dir():
-        return []
+        return [], []
     candidates: list[tuple[float, str, Path]] = []
     for entry in releases_dir.iterdir():
         if entry.is_symlink() or not entry.is_dir():
@@ -1062,13 +1106,17 @@ def prune_old_releases(releases_dir: Path, keep_count: int, protected_shas: set[
     candidates.sort(key=lambda item: (-item[0], item[1]))
     kept = 0
     removed: list[str] = []
+    prune_errors: list[dict] = []
     for _, sha, path in candidates:
         if sha in protected_shas or kept < keep:
             kept += 1
             continue
-        shutil.rmtree(str(path), ignore_errors=False)
-        removed.append(sha)
-    return removed
+        try:
+            shutil.rmtree(str(path), ignore_errors=False)
+            removed.append(sha)
+        except OSError as exc:
+            prune_errors.append({"sha": sha, "error": type(exc).__name__})
+    return removed, prune_errors
 
 
 def render_argv(raw_argv: list[str], bindings: dict[str, str], *, label: str) -> list[str]:
@@ -1254,6 +1302,7 @@ def _secret_values_for_redaction(registry: dict, github_token: str = "") -> list
             vals.append(tg_env["chat_id"])
     if github_token:
         vals.append(github_token)
+        vals.append(base64.b64encode(f"x-access-token:{github_token}".encode("utf-8")).decode("ascii"))
     return vals
 
 
@@ -1518,6 +1567,13 @@ def _deploy_component(
             rem = max(5, int(deploy_deadline - time.monotonic()))
             return min(cap, rem) if cap is not None else rem
 
+        # Export clean source first so {source_dir} is available during preflight and prepare_release
+        try:
+            export_clean_source(mirror_dir, sha, source_dir)
+        except CdError as exc:
+            paused_now, _ = _bump_failure(comp_state, sha, exc.detail, now_utc)
+            return _finalize_failure("PAUSED" if paused_now else "PREPARE_FAILED", exc.detail)
+
         # Phase 1: preflight
         if comp.get("preflight"):
             ok, pre_steps, err_msg = run_step_commands(
@@ -1533,13 +1589,7 @@ def _deploy_component(
                 paused_now, _ = _bump_failure(comp_state, sha, err_msg, now_utc)
                 return _finalize_failure("PAUSED" if paused_now else "PREFLIGHT_FAILED", err_msg)
 
-        # Phase 2: export clean source & prepare_release
-        try:
-            export_clean_source(mirror_dir, sha, source_dir)
-        except CdError as exc:
-            paused_now, _ = _bump_failure(comp_state, sha, exc.detail, now_utc)
-            return _finalize_failure("PAUSED" if paused_now else "PREPARE_FAILED", exc.detail)
-
+        # Phase 2: prepare_release
         ok, prep_steps, err_msg = run_step_commands(
             comp["prepare_release"],
             bindings,
@@ -1577,10 +1627,16 @@ def _deploy_component(
             paused_now, _ = _bump_failure(comp_state, sha, exc.detail, now_utc)
             return _finalize_failure("PAUSED" if paused_now else "VERIFY_FAILED", exc.detail)
 
-        # Re-check blackout margin right before activate (use real clock unless pinned for test)
+        # Re-check remaining budget and blackout margin right before activate
+        rem_before_act = deploy_deadline - time.monotonic()
+        if rem_before_act <= 0:
+            if release_dir.exists() and not release_dir.is_symlink():
+                shutil.rmtree(str(release_dir), ignore_errors=True)
+            paused_now, _ = _bump_failure(comp_state, sha, "換版時間預算耗盡，已中止於切換前", now_utc)
+            return _finalize_failure("PAUSED" if paused_now else "BUDGET_EXCEEDED", "換版時間預算耗盡，已中止於切換前")
+
         pre_act_now = now_utc if now_is_pinned else utc_now()
-        pre_act_margin = max(60, _rem_sec())
-        bw_check = evaluate_blackout(pre_act_now, windows, pre_act_margin)
+        bw_check = evaluate_blackout(pre_act_now, windows, max(1, int(rem_before_act)))
         if not bw_check["allowed"]:
             if release_dir.exists() and not release_dir.is_symlink():
                 shutil.rmtree(str(release_dir), ignore_errors=True)
@@ -1690,7 +1746,7 @@ def _deploy_component(
         protected = {sha}
         if prev_sha:
             protected.add(prev_sha)
-        pruned = prune_old_releases(runtime_root / "releases", comp.get("keep_releases", 3), protected)
+        pruned, prune_errors = prune_old_releases(runtime_root / "releases", comp.get("keep_releases", 3), protected)
 
         receipt_doc = {
             "schema": "jcv.cd-receipt/v1",
@@ -1705,6 +1761,8 @@ def _deploy_component(
             "natural_acceptance": comp.get("natural_acceptance", []),
             "steps": all_steps,
         }
+        if prune_errors:
+            receipt_doc["prune_errors"] = prune_errors
         receipt_path = write_receipt(cd_root, now_utc, receipt_doc)
         comp_state["last_receipt"] = receipt_path
 
@@ -1777,6 +1835,7 @@ def run_once(
             }
 
     state: dict | None = None
+    state_saved = False
     dryrun_tmp_dir: tempfile.TemporaryDirectory | None = None
     try:
         ssd_ok, ssd_err, free_gib = check_ssd_and_space(
@@ -1803,13 +1862,26 @@ def run_once(
         if dry_run:
             dryrun_tmp_dir = tempfile.TemporaryDirectory(prefix="cd-dryrun-mirrors-")
 
-        def _record_manual_gate(repo_name: str, repo_st: dict, sha: str, reason: str, prev_sha: str | None = None) -> None:
+        def _record_manual_gate(
+            repo_name: str,
+            repo_st: dict,
+            sha: str,
+            reason: str,
+            *,
+            prev_sha: str | None = None,
+            gate_kind: str = "PATH",
+            contract_sha256: str | None = None,
+        ) -> None:
             if dry_run:
                 return
-            repo_st.setdefault("manual_gate_shas", {})[sha] = {
+            entry: dict = {
                 "reason": reason,
+                "gate_kind": gate_kind,
                 "at_utc": format_iso_utc(now_utc),
             }
+            if contract_sha256:
+                entry["contract_sha256"] = contract_sha256
+            repo_st.setdefault("manual_gate_shas", {})[sha] = entry
             rpath = write_receipt(cd_root, now_utc, {
                 "schema": "jcv.cd-receipt/v1",
                 "at_utc": format_iso_utc(now_utc),
@@ -1852,7 +1924,7 @@ def run_once(
 
             # Stage 1: git ls-remote (0 API calls)
             try:
-                remote_sha = git_ls_remote(git_url, branch)
+                remote_sha = git_ls_remote(git_url, branch, token=github_token)
             except CdError as exc:
                 repo_reports.append({"repo": repo, "status": exc.code, "detail": exc.detail})
                 continue
@@ -1871,13 +1943,22 @@ def run_once(
                 continue
 
             if remote_sha in repo_state.get("manual_gate_shas", {}):
-                repo_reports.append({
-                    "repo": repo,
-                    "sha": remote_sha,
-                    "status": "MANUAL_GATE",
-                    "detail": repo_state["manual_gate_shas"][remote_sha].get("reason"),
-                })
-                continue
+                mg = repo_state["manual_gate_shas"][remote_sha]
+                if (
+                    mg.get("gate_kind") == "CONTRACT_CHANGED"
+                    and repo_entry.get("approved_contract_sha256")
+                    and repo_entry.get("approved_contract_sha256") == mg.get("contract_sha256")
+                ):
+                    if not dry_run:
+                        repo_state["manual_gate_shas"].pop(remote_sha, None)
+                else:
+                    repo_reports.append({
+                        "repo": repo,
+                        "sha": remote_sha,
+                        "status": "MANUAL_GATE",
+                        "detail": mg.get("reason"),
+                    })
+                    continue
 
             # Stage 2: Check-runs via GitHub REST API (skip if already verified green for this SHA)
             if repo_state.get("ci_green_sha") != remote_sha:
@@ -1915,7 +1996,7 @@ def run_once(
             else:
                 mirror_dir = cd_root / "mirrors" / mirror_slug
             try:
-                ensure_bare_mirror_and_fetch(mirror_dir, git_url, branch, remote_sha)
+                ensure_bare_mirror_and_fetch(mirror_dir, git_url, branch, remote_sha, token=github_token)
             except CdError as exc:
                 # Transient git fetch/mirror failure must NOT permanently block valid SHAs.
                 repo_reports.append({"repo": repo, "sha": remote_sha, "status": exc.code, "detail": exc.detail})
@@ -1985,7 +2066,14 @@ def run_once(
             approved_hash = repo_entry.get("approved_contract_sha256") or repo_state.get("approved_contract_sha256")
             if approved_hash and contract_sha256 != approved_hash:
                 reason = f"deploy/cd.json 契約內容變更（新 SHA-256={contract_sha256[:12]}），須人工核准"
-                _record_manual_gate(repo, repo_state, remote_sha, reason)
+                _record_manual_gate(
+                    repo,
+                    repo_state,
+                    remote_sha,
+                    reason,
+                    gate_kind="CONTRACT_CHANGED",
+                    contract_sha256=contract_sha256,
+                )
                 repo_reports.append({"repo": repo, "sha": remote_sha, "status": "MANUAL_GATE", "detail": reason})
                 continue
 
@@ -1996,7 +2084,11 @@ def run_once(
                 if state["components"].get(c["id"], {}).get("current_sha")
                 and state["components"].get(c["id"], {}).get("current_sha") != remote_sha
             ]
-            baseline_sha = repo_state.get("last_completed_sha") or (comp_shas_prev[0] if comp_shas_prev else None)
+            baseline_sha = (
+                repo_state.get("approved_gate_sha")
+                or repo_state.get("last_completed_sha")
+                or (comp_shas_prev[0] if comp_shas_prev else None)
+            )
             try:
                 changed_paths, is_ff = git_changed_files(mirror_dir, baseline_sha, remote_sha)
             except CdError as exc:
@@ -2005,7 +2097,7 @@ def run_once(
 
             if not is_ff:
                 reason = f"非快轉歷史（{str(baseline_sha)[:12]} 不是 {remote_sha[:12]} 祖先），須人工介入"
-                _record_manual_gate(repo, repo_state, remote_sha, reason, prev_sha=baseline_sha)
+                _record_manual_gate(repo, repo_state, remote_sha, reason, prev_sha=baseline_sha, gate_kind="NON_FF")
                 repo_reports.append({"repo": repo, "sha": remote_sha, "status": "MANUAL_GATE", "detail": reason})
                 continue
 
@@ -2022,7 +2114,7 @@ def run_once(
 
             if hit_gates:
                 reason = f"命中人工閘門路徑：{', '.join(hit_gates[:5])}"
-                _record_manual_gate(repo, repo_state, remote_sha, reason, prev_sha=baseline_sha)
+                _record_manual_gate(repo, repo_state, remote_sha, reason, prev_sha=baseline_sha, gate_kind="PATH")
                 repo_reports.append({"repo": repo, "sha": remote_sha, "status": "MANUAL_GATE", "detail": reason})
                 continue
 
@@ -2034,7 +2126,13 @@ def run_once(
                 comp_cur = state["components"].get(comp["id"], {}).get("current_sha")
                 if comp_cur == remote_sha:
                     continue
-                comp_base = comp_cur or (baseline_sha if comp.get("requires_human") is True else None)
+                notified_sha = state["components"].get(comp["id"], {}).get("manual_gate_notified_sha")
+                if comp.get("requires_human") is True and notified_sha == remote_sha:
+                    matching_comps.append(comp)
+                    continue
+                comp_base = comp_cur or (
+                    (notified_sha or baseline_sha) if comp.get("requires_human") is True else None
+                )
                 if not comp_base:
                     matching_comps.append(comp)
                     continue
@@ -2044,6 +2142,9 @@ def run_once(
                     diff_err = exc
                     break
                 if not comp_ff:
+                    if repo_state.get("approved_gate_sha"):
+                        matching_comps.append(comp)
+                        continue
                     non_ff_comp_err = f"元件 {comp['id']} 非快轉歷史（{comp_base[:12]} -> {remote_sha[:12]}）"
                     break
                 if any(match_path_pattern(p, pat) for p in comp_changed for pat in comp["path_filters"]):
@@ -2054,13 +2155,14 @@ def run_once(
                 continue
 
             if non_ff_comp_err:
-                _record_manual_gate(repo, repo_state, remote_sha, non_ff_comp_err)
+                _record_manual_gate(repo, repo_state, remote_sha, non_ff_comp_err, gate_kind="NON_FF")
                 repo_reports.append({"repo": repo, "sha": remote_sha, "status": "MANUAL_GATE", "detail": non_ff_comp_err})
                 continue
 
             if not matching_comps:
                 if not dry_run:
                     repo_state["last_completed_sha"] = remote_sha
+                    repo_state.pop("approved_gate_sha", None)
                     if not repo_state.get("approved_contract_sha256"):
                         repo_state["approved_contract_sha256"] = contract_sha256
                 repo_reports.append({
@@ -2120,9 +2222,30 @@ def run_once(
                     repo_state["approved_contract_sha256"] = contract_sha256
                 if len(matching_comps) == 1 and not skipped_reports:
                     repo_state["last_completed_sha"] = remote_sha
+                    repo_state.pop("approved_gate_sha", None)
             elif dry_run and handled_report["status"] == "WOULD_DEPLOY":
                 deployed_one_this_tick = True
             repo_reports.append(handled_report)
+
+        if not dry_run:
+            try:
+                state["updated_at_utc"] = format_iso_utc(now_utc)
+                atomic_write_json(state_path, state, mode=0o600)
+                state_saved = True
+            except (OSError, CdError) as exc:
+                err_msg = f"failed to save state.json: {exc}"
+                print(json.dumps({"ok": False, "status": "STATE_SAVE_FAILED", "detail": err_msg}, ensure_ascii=False), file=sys.stderr)
+                return {
+                    "schema": "jcv.cd-run/v1",
+                    "at_utc": format_iso_utc(now_utc),
+                    "dry_run": dry_run,
+                    "ok": False,
+                    "status": "STATE_SAVE_FAILED",
+                    "detail": err_msg,
+                    "free_gib": free_gib,
+                    "api_calls": total_api_calls,
+                    "repos": repo_reports,
+                }
 
         return {
             "schema": "jcv.cd-run/v1",
@@ -2136,11 +2259,11 @@ def run_once(
     finally:
         if dryrun_tmp_dir is not None:
             dryrun_tmp_dir.cleanup()
-        if not dry_run and state is not None:
+        if not dry_run and state is not None and not state_saved:
             try:
                 state["updated_at_utc"] = format_iso_utc(now_utc)
                 atomic_write_json(state_path, state, mode=0o600)
-            except OSError:
+            except (OSError, CdError):
                 pass
         if not dry_run:
             lock.release()
@@ -2180,13 +2303,15 @@ def approve_contract(registry: dict, repo: str, sha256_hex: str, now_utc: dateti
     now_utc = (now_utc or utc_now()).astimezone(timezone.utc)
     if not vc.SHA256_RE.fullmatch(sha256_hex):
         raise CdError("INVALID_SHA256", "sha256 must be 64-char lowercase hex")
-    for entry in registry.get("repos", []):
-        if entry.get("repo") == repo and entry.get("approved_contract_sha256"):
-            if entry["approved_contract_sha256"] != sha256_hex:
-                raise CdError(
-                    "PINNED_IN_REGISTRY",
-                    f"registry.json pins approved_contract_sha256 for {repo}; update registry.json instead",
-                )
+    matching = [entry for entry in registry.get("repos", []) if entry.get("repo") == repo]
+    if not matching:
+        raise CdError("REPO_NOT_FOUND", f"unknown repo in registry: {repo}")
+    entry = matching[0]
+    if entry.get("approved_contract_sha256") and entry["approved_contract_sha256"] != sha256_hex:
+        raise CdError(
+            "PINNED_IN_REGISTRY",
+            f"registry.json pins approved_contract_sha256 for {repo}; update registry.json instead",
+        )
     cd_root = Path(registry["cd_root"])
     state_path = cd_root / "state.json"
     lock = GlobalCdLock(cd_root / "cd.lock")
@@ -2209,9 +2334,38 @@ def approve_contract(registry: dict, repo: str, sha256_hex: str, now_utc: dateti
         lock.release()
 
 
+def approve_gate(registry: dict, repo: str, sha_hex: str, now_utc: datetime | None = None) -> dict:
+    """Advance repo gate baseline SHA after manual review of gated paths or non-FF history."""
+    now_utc = (now_utc or utc_now()).astimezone(timezone.utc)
+    if not SHA40_RE.fullmatch(sha_hex):
+        raise CdError("INVALID_SHA", "sha must be 40-char lowercase hex")
+    if not any(entry.get("repo") == repo for entry in registry.get("repos", [])):
+        raise CdError("REPO_NOT_FOUND", f"unknown repo in registry: {repo}")
+    cd_root = Path(registry["cd_root"])
+    state_path = cd_root / "state.json"
+    lock = GlobalCdLock(cd_root / "cd.lock")
+    if not lock.acquire():
+        raise CdError("LOCK_BUSY", "cd.lock is currently held by another process")
+    try:
+        state = load_state(state_path)
+        repo_state = state["repos"].setdefault(repo, {})
+        repo_state["approved_gate_sha"] = sha_hex
+        repo_state.pop("manual_gate_shas", None)
+        state["updated_at_utc"] = format_iso_utc(now_utc)
+        atomic_write_json(state_path, state, mode=0o600)
+        return {
+            "schema": "jcv.cd-approve-gate/v1",
+            "repo": repo,
+            "approved_gate_sha": sha_hex,
+            "at_utc": format_iso_utc(now_utc),
+        }
+    finally:
+        lock.release()
+
+
 def main(argv: list[str] | None = None) -> int:
     args_list = list(sys.argv[1:] if argv is None else argv)
-    subcommands = {"run", "unpause", "approve-contract", "status", "validate", "atomic-link"}
+    subcommands = {"run", "unpause", "approve-contract", "approve-gate", "status", "validate", "atomic-link"}
     if not args_list or (args_list[0] not in subcommands and args_list[0] not in ("-h", "--help")):
         args_list = ["run"] + args_list
 
@@ -2232,6 +2386,11 @@ def main(argv: list[str] | None = None) -> int:
     p_approve.add_argument("--repo", required=True)
     p_approve.add_argument("--sha256", required=True)
     p_approve.add_argument("--registry", default="/Volumes/JCV-Projects/runtime/_cd/registry.json")
+
+    p_gate = sub.add_parser("approve-gate", help="Approve a manual-gate baseline commit SHA (40 hex)")
+    p_gate.add_argument("--repo", required=True)
+    p_gate.add_argument("--sha", required=True)
+    p_gate.add_argument("--registry", default="/Volumes/JCV-Projects/runtime/_cd/registry.json")
 
     p_status = sub.add_parser("status", help="Print current CD state.json summary")
     p_status.add_argument("--registry", default="/Volumes/JCV-Projects/runtime/_cd/registry.json")
@@ -2288,6 +2447,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "approve-contract":
         try:
             res = approve_contract(registry, args.repo, args.sha256)
+            print(json.dumps(res, ensure_ascii=False))
+            return 0
+        except CdError as exc:
+            print(json.dumps({"ok": False, "code": exc.code, "detail": exc.detail}, ensure_ascii=False), file=sys.stderr)
+            return 1
+
+    if args.command == "approve-gate":
+        try:
+            res = approve_gate(registry, args.repo, args.sha)
             print(json.dumps(res, ensure_ascii=False))
             return 0
         except CdError as exc:

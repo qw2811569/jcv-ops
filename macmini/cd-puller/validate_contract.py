@@ -114,13 +114,12 @@ def _validate_placeholders(arg: str, *, label: str) -> list[str]:
 
 
 def _is_shell_inline_invocation(argv: list[str]) -> str | None:
-    """Detect direct or `env`-wrapped shell `-c`/`-s` invocations."""
+    """Detect direct or `env`-wrapped (including nested `env`) shell `-c`/`-s` invocations."""
     idx = 0
     if not argv:
         return None
-    head = os.path.basename(argv[0])
-    if head == "env":
-        idx = 1
+    while idx < len(argv) and os.path.basename(argv[idx]) == "env":
+        idx += 1
         while idx < len(argv):
             token = argv[idx]
             if token in ("-S", "--split-string") or token.startswith("-S") or token.startswith("--split-string="):
@@ -358,7 +357,14 @@ def validate_registry(registry: object) -> list[str]:
     gh_env_file = registry.get("github_env_file")
     if gh_env_file is not None and (not isinstance(gh_env_file, str) or not gh_env_file.strip() or "\x00" in gh_env_file):
         errors.append("registry.github_env_file must be a non-empty string")
-    allow_local = bool(registry.get("allow_local_remotes", False))
+    allow_local_raw = registry.get("allow_local_remotes", False)
+    if not isinstance(allow_local_raw, bool):
+        errors.append("registry.allow_local_remotes must be a boolean")
+        allow_local = False
+    else:
+        allow_local = allow_local_raw
+    if "require_ssd_mounted" in registry and not isinstance(registry["require_ssd_mounted"], bool):
+        errors.append("registry.require_ssd_mounted must be a boolean")
     repos = registry.get("repos")
     if not isinstance(repos, list) or not repos:
         errors.append("registry.repos must be a non-empty list")
@@ -405,6 +411,8 @@ def validate_registry(registry: object) -> list[str]:
                     if not isinstance(l_val, str) or _lexical_posix_norm(l_val) is None:
                         errors.append(f"{prefix}.allowed_lock_roots[{l_idx}]: invalid absolute path {l_val!r}")
 
+        if "enabled" in entry and not isinstance(entry["enabled"], bool):
+            errors.append(f"{prefix}.enabled: must be a boolean")
         approved_sha256 = entry.get("approved_contract_sha256")
         if approved_sha256 is not None:
             if not isinstance(approved_sha256, str) or not SHA256_RE.fullmatch(approved_sha256):

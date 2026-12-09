@@ -199,6 +199,11 @@ launchctl print "gui/$UID_NUM/com.jiucai.mac-disk-watch" | grep -E 'state =|runs
   /usr/bin/python3 -I /Volumes/JCV-Projects/runtime/jcv-ops/cd-puller/current/cd_puller.py approve-contract \
     --repo <owner/name> --sha256 <64_hex_sha256> --registry /Volumes/JCV-Projects/runtime/_cd/registry.json
   ```
+- **解除人工閘門／非快轉基線**（人工處理並確認 gated 路徑或強制推送後，將核准基線推進到該 40 碼 SHA）：
+  ```sh
+  /usr/bin/python3 -I /Volumes/JCV-Projects/runtime/jcv-ops/cd-puller/current/cd_puller.py approve-gate \
+    --repo <owner/name> --sha <40_hex_sha> --registry /Volumes/JCV-Projects/runtime/_cd/registry.json
+  ```
 - **緊急退回純 `prod_watch.py`（移除試點 wrapper）**：
   ```sh
   UID_NUM=$(id -u)

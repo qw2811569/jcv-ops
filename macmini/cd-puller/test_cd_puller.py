@@ -7,6 +7,7 @@ Never touches real GitHub, real Telegram, real credentials, or mac-mini.
 """
 from __future__ import annotations
 
+import base64
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 import fcntl
@@ -46,6 +47,9 @@ class FakeApiState:
         self.github_calls: int = 0
         self.github_304s: int = 0
         self.auth_headers: list[str | None] = []
+        self.git_auth_headers: list[str | None] = []
+        self.git_expected_auth: str | None = None
+        self.git_head_sha: str = "1" * 40
         self.telegram_calls: list[dict] = []
         self.telegram_fail_next: bool = False
 
@@ -57,6 +61,30 @@ def start_fake_server(state: FakeApiState) -> tuple[ThreadingHTTPServer, int]:
 
         def do_GET(self):
             path = self.path.split("?", 1)[0]
+            if path == "/private.git/info/refs":
+                auth_hdr = self.headers.get("Authorization")
+                with state.lock:
+                    state.git_auth_headers.append(auth_hdr)
+                    expected = state.git_expected_auth
+                    head_sha = state.git_head_sha
+                if expected and auth_hdr != expected:
+                    msg = f"unauthorized token={expected}".encode("utf-8")
+                    self.send_response(401)
+                    self.send_header("Content-Length", str(len(msg)))
+                    self.end_headers()
+                    self.wfile.write(msg)
+                    return
+                pkt1 = b"# service=git-upload-pack\n"
+                line1 = f"{len(pkt1) + 4:04x}".encode("ascii") + pkt1 + b"0000"
+                ref_payload = f"{head_sha} refs/heads/main\x00multi_ack_detailed side-band-64k agent=git/2.39.0\n".encode("utf-8")
+                line2 = f"{len(ref_payload) + 4:04x}".encode("ascii") + ref_payload + b"0000"
+                body = line1 + line2
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-git-upload-pack-advertisement")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             parts = path.strip("/").split("/")
             if len(parts) == 6 and parts[0] == "repos" and parts[3] == "commits" and parts[5] == "check-runs":
                 sha = parts[4]
@@ -157,7 +185,10 @@ class CdHarness:
             "    mode = sys.argv[3]\n"
             "    marker = cur / 'app' / f'{mode}.txt'\n"
             "    val = marker.read_text().strip() if marker.exists() else 'ok'\n"
-            "    sys.exit(0 if val == 'ok' else 1)\n",
+            "    sys.exit(0 if val == 'ok' else 1)\n"
+            "elif cmd == 'require_src':\n"
+            "    src = Path(sys.argv[2])\n"
+            "    sys.exit(0 if (src / 'app' / 'ver.txt').is_file() else 2)\n",
             encoding="utf-8",
         )
 
@@ -509,6 +540,9 @@ class CdPullerUnitTests(unittest.TestCase):
             ["env", "-u", "FOO", "sh", "-c", "id"],
             ["env", "-u", "FOO", "sudo", "launchctl", "list"],
             ["env", "-P", "/bin", "bash", "-lc", "id"],
+            ["env", "env", "sh", "-c", "echo hi"],
+            ["/usr/bin/env", "FOO=1", "/usr/bin/env", "bash", "-lc", "id"],
+            ["env", "env", "sudo", "launchctl", "list"],
             ["sudo", "launchctl", "list"],
             ["/bin/echo", "a && b"],
             ["/bin/echo", "a; b"],
@@ -904,6 +938,179 @@ class CdPullerUnitTests(unittest.TestCase):
         )
         self.assertEqual(proc_help.returncode, 0, proc_help.stderr)
         self.assertIn("unpause", proc_help.stdout)
+
+    def test_round2_git_auth_approve_gate_pinned_contract_preflight_budget_and_edge_cases(self) -> None:
+        # 1) Finding #1: Authenticated HTTP git ls-remote sends basic x-access-token and redacts secrets on error
+        tok = "ghp_GitTransportSecret98765"
+        b64 = base64.b64encode(f"x-access-token:{tok}".encode("utf-8")).decode("ascii")
+        expected_hdr = f"basic {b64}"
+        self.api.git_expected_auth = expected_hdr
+        self.api.git_head_sha = "a" * 40
+        git_http_url = f"http://127.0.0.1:{self.port}/private.git"
+        got_sha = cd.git_ls_remote(git_http_url, "main", token=tok)
+        self.assertEqual(got_sha, "a" * 40)
+        self.assertEqual(self.api.git_auth_headers[-1], expected_hdr)
+
+        # Wrong token -> 401; neither raw token nor b64 appears in CdError detail
+        with self.assertRaises(cd.CdError) as ctx:
+            cd.git_ls_remote(git_http_url, "main", token="wrong_tok")
+        self.assertNotIn("wrong_tok", ctx.exception.detail)
+        self.assertNotIn(b64, ctx.exception.detail)
+
+        # 2) Findings #2 & #13: mount/** manual_gate_paths, non-FF push, and approve-gate recovery
+        c_gate = self.h.default_contract(manual_gate_paths=["mount/**"])
+        c_gate["components"][0]["preflight"] = [[sys.executable, str(self.h.ops_script), "require_src", "{source_dir}"]]
+        sha1 = self.h.commit_and_push(
+            {"app/ver.txt": "1", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok"},
+            contract=c_gate,
+        )
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW)["repos"][0]["status"], "DEPLOYED")
+
+        # Hit manual_gate_paths (mount/**)
+        sha_mount = self.h.commit_and_push({"mount/mount-jcv-projects.sh": "#!/bin/sh\n", "app/ver.txt": "2"})
+        r_mount = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(hours=1))
+        self.assertEqual(r_mount["repos"][0]["status"], "MANUAL_GATE")
+        self.assertIn("mount/mount-jcv-projects.sh", r_mount["repos"][0]["detail"])
+
+        # Subsequent normal commit still blocked until operator runs approve-gate
+        sha3 = self.h.commit_and_push({"app/ver.txt": "3"})
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(hours=2))["repos"][0]["status"], "MANUAL_GATE")
+        cd.approve_gate(self.h.registry, "qw2811569/demo", sha_mount, now_utc=SAFE_NOW + timedelta(hours=2, minutes=1))
+        r_resumed = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(hours=2, minutes=2))
+        self.assertEqual(r_resumed["repos"][0]["status"], "DEPLOYED")
+        self.assertEqual((self.h.runtime_root / "current").resolve().name, sha3)
+
+        # Force-pushed non-FF commit triggers MANUAL_GATE and clears via approve-gate
+        subprocess.run(["git", "-C", str(self.h.work), "reset", "--hard", sha1], check=True, capture_output=True)
+        (self.h.work / "app" / "ver.txt").write_text("rebased", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.h.work), "add", "app/ver.txt"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(self.h.work), "commit", "-m", "force-push"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(self.h.work), "push", "--force", "origin", "main"], check=True, capture_output=True)
+        sha_nff = subprocess.run(["git", "-C", str(self.h.work), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+        self.h.set_ci(sha_nff, "completed", "success")
+        r_nff = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(hours=3))
+        self.assertEqual(r_nff["repos"][0]["status"], "MANUAL_GATE")
+        self.assertIn("非快轉歷史", r_nff["repos"][0]["detail"])
+
+        # 3) Finding #3: Pinned approved_contract_sha256 in registry auto-clears CONTRACT_CHANGED
+        cd.approve_gate(self.h.registry, "qw2811569/demo", sha_nff, now_utc=SAFE_NOW + timedelta(hours=3, minutes=1))
+        old_hash = cd.hashlib.sha256((self.h.work / "deploy" / "cd.json").read_bytes()).hexdigest()
+        self.h.registry["repos"][0]["approved_contract_sha256"] = old_hash
+        c_mod = self.h.default_contract(manual_gate_paths=["mount/**"])
+        c_mod["components"][0]["budget_sec"] = 77
+        sha_mod = self.h.commit_and_push({"app/ver.txt": "4"}, contract=c_mod)
+        r_mod = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(hours=4))
+        self.assertEqual(r_mod["repos"][0]["status"], "MANUAL_GATE")
+        new_hash = cd.hashlib.sha256((self.h.work / "deploy" / "cd.json").read_bytes()).hexdigest()
+        self.h.registry["repos"][0]["approved_contract_sha256"] = new_hash
+        r_unblocked = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(hours=5))
+        self.assertEqual(r_unblocked["repos"][0]["status"], "DEPLOYED")
+        self.assertEqual((self.h.runtime_root / "current").resolve().name, sha_mod)
+
+        # 4) Finding #5: budget_sec = 30 starting 45s before blackout deploys cleanly
+        c_fast = self.h.default_contract()
+        c_fast["components"][0]["budget_sec"] = 30
+        self.h.registry["repos"][0].pop("approved_contract_sha256", None)
+        sha_fast = self.h.commit_and_push({"app/ver.txt": "5"}, contract=c_fast)
+        new_fast_hash = cd.hashlib.sha256((self.h.work / "deploy" / "cd.json").read_bytes()).hexdigest()
+        cd.approve_contract(self.h.registry, "qw2811569/demo", new_fast_hash, now_utc=SAFE_NOW + timedelta(hours=5, minutes=1))
+        # Sat 09:01:15 TPE (45s before :02-:08 hourly blackout) with budget_sec=30 -> allowed
+        sat_0901_15 = datetime(2026, 12, 12, 1, 1, 15, tzinfo=timezone.utc)
+        r_fast = cd.run_once(self.h.registry, now_utc=sat_0901_15, budget_sec=30)
+        self.assertEqual(r_fast["repos"][0]["status"], "DEPLOYED")
+        self.assertEqual((self.h.runtime_root / "current").resolve().name, sha_fast)
+
+        # 5) Finding #6: State save failure returns ok=False + STATE_SAVE_FAILED
+        orig_atomic = cd.atomic_write_json
+        def _fail_state(path, data, mode=0o600):
+            if Path(path).name == "state.json":
+                raise OSError("disk full simulated")
+            return orig_atomic(path, data, mode=mode)
+        cd.atomic_write_json = _fail_state
+        try:
+            self.h.commit_and_push({"app/ver.txt": "6"})
+            with redirect_stderr(io.StringIO()):
+                r_state_fail = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(hours=6))
+            self.assertFalse(r_state_fail["ok"])
+            self.assertEqual(r_state_fail["status"], "STATE_SAVE_FAILED")
+        finally:
+            cd.atomic_write_json = orig_atomic
+
+        # 6) Finding #9, #10, #11, #12
+        # Symlinked parent directory inside release_dir rejected by verify_sha256sums
+        outside_dir = self.root / "outside_target"
+        outside_dir.mkdir()
+        (outside_dir / "secret.txt").write_text("x", encoding="utf-8")
+        bad_rel = self.root / "bad_rel_symlink"
+        bad_rel.mkdir()
+        os.symlink(str(outside_dir), str(bad_rel / "linkdir"))
+        digest = cd._file_sha256(outside_dir / "secret.txt")
+        (bad_rel / "SHA256SUMS").write_text(f"{digest}  linkdir/secret.txt\n", encoding="utf-8")
+        ok_sym, msg_sym = cd.verify_sha256sums(bad_rel)
+        self.assertFalse(ok_sym)
+        self.assertIn("escapes release dir", msg_sym)
+
+        # prune_old_releases handles OSError gracefully
+        rel_parent = self.root / "prune_test_releases"
+        rel_parent.mkdir()
+        for idx, ch in enumerate(("1", "2", "3", "4")):
+            d = rel_parent / (ch * 40)
+            d.mkdir()
+            os.utime(str(d), (1700000000 + idx * 10, 1700000000 + idx * 10))
+        orig_rmtree = cd.shutil.rmtree
+        cd.shutil.rmtree = lambda *a, **kw: (_ for _ in ()).throw(PermissionError("denied"))
+        try:
+            removed, prune_errs = cd.prune_old_releases(rel_parent, 3, set())
+            self.assertEqual(removed, [])
+            self.assertEqual(len(prune_errs), 1)
+        finally:
+            cd.shutil.rmtree = orig_rmtree
+
+        # approve_contract rejects unknown repo
+        with self.assertRaises(cd.CdError) as ctx_repo:
+            cd.approve_contract(self.h.registry, "qw2811569/nonexistent", "a" * 64)
+        self.assertEqual(ctx_repo.exception.code, "REPO_NOT_FOUND")
+
+        # validate_registry rejects string "false" booleans
+        bad_reg = json.loads(json.dumps(self.h.registry))
+        bad_reg["allow_local_remotes"] = "false"
+        bad_reg["require_ssd_mounted"] = "true"
+        bad_reg["repos"][0]["enabled"] = "false"
+        reg_errs = vc.validate_registry(bad_reg)
+        self.assertTrue(any("allow_local_remotes must be a boolean" in e for e in reg_errs), reg_errs)
+        self.assertTrue(any("require_ssd_mounted must be a boolean" in e for e in reg_errs), reg_errs)
+        self.assertTrue(any("enabled: must be a boolean" in e for e in reg_errs), reg_errs)
+
+    def test_requires_human_does_not_realert_on_unrelated_commits(self) -> None:
+        second_root = self.h.ssd_root / "svc-second-human"
+        self.h.registry["repos"][0]["allowed_runtime_roots"].append(str(second_root))
+        comp_b = {
+            "id": "svc-second",
+            "runtime_root": str(second_root),
+            "path_filters": ["other/**"],
+            "budget_sec": 120,
+            "preflight": [],
+            "prepare_release": [[sys.executable, str(self.h.ops_script), "prepare", "{source_dir}", "{release_dir}"]],
+            "activate": [[sys.executable, str(HERE / "cd_puller.py"), "atomic-link", "--target", "{release_dir}", "--link", "{current_link}"]],
+            "healthcheck": [[sys.executable, str(self.h.ops_script), "check", "{current_link}", "health_mode"]],
+            "rollback": [[sys.executable, str(HERE / "cd_puller.py"), "atomic-link", "--target", "{prev_release_dir}", "--link", "{current_link}"]],
+        }
+        c = self.h.default_contract(extra_components=[comp_b])
+        c["components"][0]["requires_human"] = True
+        self.h.commit_and_push({"app/ver.txt": "1", "other/x.txt": "1"}, contract=c)
+        r1 = cd.run_once(self.h.registry, now_utc=SAFE_NOW)
+        self.assertEqual(r1["repos"][0]["status"], "DEPLOYED")
+        self.assertEqual(r1["repos"][0]["skipped_components"][0]["status"], "MANUAL_GATE")
+        gate_alerts_after_r1 = sum(1 for c_call in self.api.telegram_calls if "[CD 人工閘門]" in c_call["payload"]["text"])
+        self.assertEqual(gate_alerts_after_r1, 1)
+
+        # Unrelated commit touching only other/** must NOT re-alert svc-main's MANUAL_GATE
+        self.h.commit_and_push({"other/x.txt": "2"})
+        r2 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(hours=1))
+        self.assertEqual(r2["repos"][0]["status"], "DEPLOYED")
+        self.assertNotIn("skipped_components", r2["repos"][0])
+        gate_alerts_after_r2 = sum(1 for c_call in self.api.telegram_calls if "[CD 人工閘門]" in c_call["payload"]["text"])
+        self.assertEqual(gate_alerts_after_r2, 1)
 
 
 if __name__ == "__main__":
