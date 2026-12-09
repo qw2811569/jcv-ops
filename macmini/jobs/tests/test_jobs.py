@@ -307,6 +307,14 @@ class DeployDriftAndCiTests(unittest.TestCase):
                 "main 恢復綠燈：jcv-ops",
             ])
 
+    def test_main_ci_red_default_repos_uses_jcv_courses_v2(self):
+        self.assertIn("jcv-courses-v2", main_ci_red.DEFAULT_REPOS)
+        self.assertNotIn("jcv-courses", main_ci_red.DEFAULT_REPOS)
+        self.assertEqual(
+            main_ci_red.DEFAULT_REPOS,
+            ("portfolio-dashboard", "jcv-podcast", "jcv-courses-v2", "jcv-self-media", "jcv-ops"),
+        )
+
     def test_ops_monitor_runner_executes_both_even_when_first_fails(self):
         # Empty/unconfigured GitHub endpoint causes main-ci-red to fail; deploy-drift must still run.
         state_base = self.root / "ops-state"
