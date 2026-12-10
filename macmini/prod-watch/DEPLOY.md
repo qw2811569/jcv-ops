@@ -24,7 +24,7 @@
   - `blackout_windows`：`[]`（完全沿用 `cd_puller.py` 全域預設禁止窗）。
   - `manual_gate_paths`：`deploy/cd.json`、`macmini/cd-puller/**`、`macmini/mount/**`、`imap-backup/**`、`macmini/toolchains/**`。
 - **唯讀巡檢項目**：
-  1. **launchd 排程**：檢查 `config.json` 內 25 個正式 JCV 服務（9 個 `keep_alive` 常駐服務＋16 個 `scheduled` 定時排程）的載入狀態、`last exit code`、KeepAlive 存活（`pid` / `state`）與異常重啟次數（`runs` 增量）。常駐服務維持存活但曾有 `-15`（SIGTERM）歷史結束碼不誤報。
+  1. **launchd 排程**：檢查 `config.json` 內 26 個正式 JCV 服務（9 個 `keep_alive` 常駐服務＋17 個 `scheduled` 定時排程）的載入狀態、`last exit code`、KeepAlive 存活（`pid` / `state`）與異常重啟次數（`runs` 增量）。常駐服務維持存活但曾有 `-15`（SIGTERM）歷史結束碼不誤報。
   2. **磁碟空間**：依 Herdr 算法計算 `used / (used + avail)`，超過 90% 即告警；另檢查 `/System/Volumes/Data` 低於 20 GiB、15 分鐘驟降 >= 2 GiB、Codex 24 小時增長 >= 1 GiB，以及 `/Volumes/JCV-Projects` 是否已掛載。
   3. **課程網站 Gateway**：探測 `127.0.0.1:18201` 的 5 條唯讀健康路徑（含 `Host: 127.0.0.1:18201` 標頭，對應 `course-site` 預期狀態碼 200／403）。
   4. **IMAP producer 與 backup**：唯讀檢查 `/Volumes/JCV-Projects/runtime/imap-producer/data` 與 `logs/launches` 的最新 run 收據時間（超過 60 小時告警）、排程連續 `STOP`（>= 2 次告警）、`site/status.json` 是否 `stale`（`IMAP_DEADLINE_MISSED`），以及 `tw.jcv.imap-backup` 的 `last exit code`。
@@ -239,7 +239,7 @@ launchctl bootstrap "gui/$UID_NUM" "$PLIST"
 
 ### 層級 A：暫停自動 CD／切回上一版 release（保留不可變版型）
 
-1. 先將 `registry.json` 的 `qw2811569/jcv-ops` 改回 `"enabled": false`（或將 plist 的 `CD_DRY_RUN` 設回 `"1"`）。
+1. 先將 `registry.json` 的 `qw2811569/jcv-ops` 改回 `"enabled": false`，或執行 `launchctl bootout "gui/$(id -u)/local.jcv.cd-puller"` 暫停獨立 CD 排程（方案 B 的 `local.jcv.cd-puller.plist` 直接執行 `cd_puller.py`，不再讀取 `CD_DRY_RUN`）。
 2. 若需退回前一版（例如 `releases/bootstrap-<short>` 或前版 40 碼 `<prev_sha>`）：
    ```sh
    RUNTIME_ROOT=/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch
@@ -249,6 +249,8 @@ launchctl bootstrap "gui/$UID_NUM" "$PLIST"
    ```
 
 ### 層級 B：退回 CD-1 前扁平版型（還原 plist 與舊路徑）
+
+> **注意**：若已啟用獨立 `local.jcv.cd-puller`，請先執行 `launchctl bootout "gui/$(id -u)/local.jcv.cd-puller"`（並依 `cd-puller/DEPLOY.md` 第六節 **e** 將 plist 移至備份夾），避免退回扁平路徑後獨立 puller 仍在背景切換 `current`。
 
 ```sh
 UID_NUM=$(id -u)
@@ -262,13 +264,13 @@ launchctl bootstrap "gui/$UID_NUM" "$PLIST"
 launchctl print "gui/$UID_NUM/com.jiucai.mac-disk-watch" | grep -E 'state =|last exit code =|program ='
 ```
 
-（若亦需退回 `cd-puller` 本身至加入試點 wrapper 前的純 `prod_watch.py`，請依 [`macmini/cd-puller/DEPLOY.md`](../cd-puller/DEPLOY.md) 第七節使用 `com.jiucai.mac-disk-watch.plist.pre-cd-puller` 還原。）
+（若亦需退出方案 B 獨立排程或移除試點 wrapper 並保留 `current/prod_watch.py`，請依 [`macmini/cd-puller/DEPLOY.md`](../cd-puller/DEPLOY.md) 第六節 **e**／**b** 與第七節處理，**切勿**還原指向舊扁平路徑的 `.pre-cd-puller` 備份。）
 
 ---
 
 ## 排除清單與設定維護
 
-`config.json` 依據 `PRODUCTION-INVENTORY.json` 收錄 25 個現役正式 JCV 排程；以下項目刻意排除（詳見 `config.json` 的 `excluded_notes`）：
+`config.json` 依據 `PRODUCTION-INVENTORY.json` 收錄 26 個現役正式 JCV 排程；以下項目刻意排除（詳見 `config.json` 的 `excluded_notes`）：
 
 - `com.jcv.intraday.watch-2344`：未載入（`loaded=false`）且指向舊內碟 `~/app/test`。
 - `local.jcv.podcast-weekly-market`：與正式版 `jcv-podcast-weekly-market` 重疊的舊排程。

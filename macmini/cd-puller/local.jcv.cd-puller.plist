@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- DRAFT ONLY (CD-0): 供本人決定是否由試點掛載拆成獨立 LaunchAgent；CD-0 期間不安裝 -->
+<!-- 方案 B（本人 2026-12-11 核准）：五庫共用一支獨立 LaunchAgent；安裝步驟見 DEPLOY.md 第六節 -->
 <plist version="1.0">
 <dict>
   <key>Label</key>
@@ -14,16 +14,18 @@
     <string>--registry</string>
     <string>/Volumes/JCV-Projects/runtime/_cd/registry.json</string>
     <string>--budget-sec</string>
-    <string>240</string>
+    <string>480</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>
     <key>HOME</key>
     <string>/Users/chenkuichen</string>
     <key>PATH</key>
-    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <string>/Volumes/JCV-Projects/runtime/_toolchains/node-v24.13.1/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
     <key>TZ</key>
     <string>Asia/Taipei</string>
+    <key>npm_config_cache</key>
+    <string>/Volumes/JCV-Projects/runtime/_cd/npm-cache</string>
   </dict>
   <key>StartInterval</key>
   <integer>900</integer>

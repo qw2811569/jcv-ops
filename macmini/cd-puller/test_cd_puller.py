@@ -684,11 +684,23 @@ class CdPullerUnitTests(unittest.TestCase):
         reg_doc = json.loads((HERE / "registry.example.json").read_text(encoding="utf-8"))
         self.assertEqual(vc.validate_registry(reg_doc), [])
 
-        # Draft plist is valid XML plist
-        plist_bytes = (HERE / "local.jcv.cd-puller.plist.draft").read_bytes()
+        # Approved Plan B plist is valid XML plist with expected schedule and env
+        plist_bytes = (HERE / "local.jcv.cd-puller.plist").read_bytes()
         plist_obj = plistlib.loads(plist_bytes)
         self.assertEqual(plist_obj["Label"], "local.jcv.cd-puller")
         self.assertEqual(plist_obj["StartInterval"], 900)
+        self.assertIs(plist_obj["RunAtLoad"], False)
+        self.assertEqual(plist_obj["Nice"], 5)
+        self.assertIs(plist_obj["LowPriorityIO"], True)
+        self.assertNotIn("KeepAlive", plist_obj)
+        prog_args = plist_obj["ProgramArguments"]
+        self.assertEqual(prog_args[-2:], ["--budget-sec", "480"])
+        self.assertNotIn("--dry-run", prog_args)
+        env_vars = plist_obj["EnvironmentVariables"]
+        self.assertEqual(env_vars["npm_config_cache"], "/Volumes/JCV-Projects/runtime/_cd/npm-cache")
+        self.assertTrue(
+            env_vars["PATH"].startswith("/Volumes/JCV-Projects/runtime/_toolchains/node-v24.13.1/bin:")
+        )
 
         # Standalone validate_contract.py CLI in -I isolated mode
         valid_contract = self.root / "valid_cd.json"
