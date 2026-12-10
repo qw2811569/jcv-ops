@@ -1,6 +1,6 @@
 # mac-mini 拉取式 CD 通用部署器操作卡（CD-0）
 
-> **工單範圍聲明**：本手冊屬於 **CD-0**（通用引擎、契約驗證與試點／觀察操作卡），**不碰 mac-mini 正式機、不新增或安裝 launchd 排程、不用 `sudo`、不印任何憑證內容**。CD-1～CD-5（五個 repo 的 `deploy/cd.json` 導入）為後續獨立工單。
+> **工單範圍聲明**：第一～五節為 **CD-0**（通用引擎、契約驗證與歷史試點／觀察操作卡），**第六節為已核准的方案 B 獨立 `local.jcv.cd-puller.plist` 安裝步驟**。全手冊嚴格遵守不動開發區、不用 `sudo`、不印任何憑證內容。CD-1～CD-5（五個 repo 的 `deploy/cd.json` 導入）為後續獨立工單。
 >
 > **卡號對應（HA 2026-12-09 22:0x 裁示）**：CD-1 `jcv-ops`、CD-2 `jcv-courses-v2`、CD-4 `jcv-podcast`、CD-5 `portfolio-dashboard`。**CD-3 `jcv-self-media` 註銷**：自媒體沒有正式執行物，研究層成果是交判斷包給課程 P4，沒有可換版的東西；registry 中 `qw2811569/jcv-self-media` 永久 `enabled=false`，不補 `deploy/cd.json`。各庫契約由該庫助理施工，jcv-ops 負責驗收與開啟 registry。
 
@@ -175,8 +175,9 @@ launchctl print "gui/$UID_NUM/com.jiucai.mac-disk-watch" | grep -E 'state =|runs
 ```sh
 PLIST="$HOME/Library/LaunchAgents/com.jiucai.mac-disk-watch.plist"
 BACKUP_DIR="$HOME/Library/Logs/jiucai-disk-watch/plist-backups"
+BACKUP="$BACKUP_DIR/com.jiucai.mac-disk-watch.plist.pre-independent-cd-puller"
 mkdir -p "$BACKUP_DIR"
-cp -p "$PLIST" "$BACKUP_DIR/com.jiucai.mac-disk-watch.plist.pre-independent-cd-puller"
+[ -e "$BACKUP" ] || cp -p "$PLIST" "$BACKUP"
 ```
 
 ### b. 改寫 `com.jiucai.mac-disk-watch.plist` 為純跑 `current/prod_watch.py` 並移除 `EnvironmentVariables`
@@ -219,12 +220,22 @@ launchctl print "gui/$UID_NUM/com.jiucai.mac-disk-watch" | grep -E 'state =|runs
 
 ### d. 安裝並載入 `local.jcv.cd-puller.plist`
 
-> **提醒**：`local.jcv.cd-puller.plist` 的 `RunAtLoad` 為 `false`，因此第一輪會在載入後約 **900 秒**才觸發。
+> **提醒**：
+> 1. `local.jcv.cd-puller.plist` **不含 `--dry-run` 旗標**；載入後只要 `/Volumes/JCV-Projects/runtime/_cd/registry.json` 中有 repo 設為 `enabled: true`，就會進入正式換版。載入前請先核對 `registry.json` 啟用清單並手動跑一次 `--dry-run` 確認。
+> 2. `RunAtLoad` 為 `false`，因此第一輪會在載入後約 **900 秒**才觸發。
 
 ```sh
 OPS_REPO=/Volumes/JCV-Projects/app/jcv-ops
 CD_PLIST="$HOME/Library/LaunchAgents/local.jcv.cd-puller.plist"
 UID_NUM=$(id -u)
+
+# 1. 載入前先確認 registry 啟用清單與單次 dry-run
+/usr/bin/python3 -I /Volumes/JCV-Projects/runtime/jcv-ops/cd-puller/current/cd_puller.py status \
+  --registry /Volumes/JCV-Projects/runtime/_cd/registry.json
+/usr/bin/python3 -I /Volumes/JCV-Projects/runtime/jcv-ops/cd-puller/current/cd_puller.py run \
+  --registry /Volumes/JCV-Projects/runtime/_cd/registry.json --dry-run
+
+# 2. 安裝並載入獨立排程
 mkdir -p /Volumes/JCV-Projects/runtime/_cd/logs /Volumes/JCV-Projects/runtime/_cd/npm-cache
 install -m 0644 "$OPS_REPO/macmini/cd-puller/local.jcv.cd-puller.plist" "$CD_PLIST"
 plutil -lint "$CD_PLIST"
@@ -232,9 +243,11 @@ launchctl bootstrap "gui/$UID_NUM" "$CD_PLIST"
 launchctl print "gui/$UID_NUM/local.jcv.cd-puller" | grep -E 'state =|runs =|last exit code =|program ='
 ```
 
+完成載入確認 `local.jcv.cd-puller` 已存在於 launchd 後，再比對 `/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/config.json` 與 `current/config.default.json`，將 `local.jcv.cd-puller` 同步納入本機 `prod-watch/config.json` 的 `launchd.services`（須在 `bootstrap` 之後才同步，避免提前觸發 `not_loaded` 告警）。
+
 ### e. 退回步驟
 
-先卸載 `local.jcv.cd-puller` 並將 plist 移入備份資料夾（**不刪除**）；需要時再把 `com.jiucai.mac-disk-watch.plist` 還原成 `.pre-independent-cd-puller` 備份並重載：
+若先前已將 `local.jcv.cd-puller` 納入本機 `/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/config.json`，請先將該筆監看項目自本機 `config.json` 移除（避免退回卸載後 `prod_watch` 誤報 `not_loaded`）；接著卸載 `local.jcv.cd-puller` 並將 plist 移入備份資料夾（**不刪除**）；需要時再把 `com.jiucai.mac-disk-watch.plist` 還原成 `.pre-independent-cd-puller` 備份並重載：
 
 ```sh
 UID_NUM=$(id -u)

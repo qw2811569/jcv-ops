@@ -239,7 +239,7 @@ launchctl bootstrap "gui/$UID_NUM" "$PLIST"
 
 ### 層級 A：暫停自動 CD／切回上一版 release（保留不可變版型）
 
-1. 先將 `registry.json` 的 `qw2811569/jcv-ops` 改回 `"enabled": false`（或將 plist 的 `CD_DRY_RUN` 設回 `"1"`）。
+1. 先將 `registry.json` 的 `qw2811569/jcv-ops` 改回 `"enabled": false`，或執行 `launchctl bootout "gui/$(id -u)/local.jcv.cd-puller"` 暫停獨立 CD 排程（方案 B 的 `local.jcv.cd-puller.plist` 直接執行 `cd_puller.py`，不再讀取 `CD_DRY_RUN`）。
 2. 若需退回前一版（例如 `releases/bootstrap-<short>` 或前版 40 碼 `<prev_sha>`）：
    ```sh
    RUNTIME_ROOT=/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch
@@ -249,6 +249,8 @@ launchctl bootstrap "gui/$UID_NUM" "$PLIST"
    ```
 
 ### 層級 B：退回 CD-1 前扁平版型（還原 plist 與舊路徑）
+
+> **注意**：若已啟用獨立 `local.jcv.cd-puller`，請先執行 `launchctl bootout "gui/$(id -u)/local.jcv.cd-puller"`（並依 `cd-puller/DEPLOY.md` 第六節 **e** 將 plist 移至備份夾），避免退回扁平路徑後獨立 puller 仍在背景切換 `current`。
 
 ```sh
 UID_NUM=$(id -u)
@@ -262,7 +264,7 @@ launchctl bootstrap "gui/$UID_NUM" "$PLIST"
 launchctl print "gui/$UID_NUM/com.jiucai.mac-disk-watch" | grep -E 'state =|last exit code =|program ='
 ```
 
-（若亦需退回 `cd-puller` 本身至加入試點 wrapper 前的純 `prod_watch.py`，請依 [`macmini/cd-puller/DEPLOY.md`](../cd-puller/DEPLOY.md) 第七節使用 `com.jiucai.mac-disk-watch.plist.pre-cd-puller` 還原。）
+（若亦需退出方案 B 獨立排程或移除試點 wrapper 並保留 `current/prod_watch.py`，請依 [`macmini/cd-puller/DEPLOY.md`](../cd-puller/DEPLOY.md) 第六節 **e**／**b** 與第七節處理，**切勿**還原指向舊扁平路徑的 `.pre-cd-puller` 備份。）
 
 ---
 
