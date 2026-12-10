@@ -75,7 +75,9 @@ install -m 0644 "$OPS_REPO/macmini/cd-puller/registry.example.json" /Volumes/JCV
 
 ---
 
-## 四、試點排程掛載（預設方案：零新增 plist，掛在 `com.jiucai.mac-disk-watch`）
+## 四、試點排程掛載（歷史方案 A：零新增 plist，掛在 `com.jiucai.mac-disk-watch`）
+
+> **歷史紀錄**：本節為 CD-0 試點期間之方案 A，已於 2026-12-11 由本人核准改採獨立 LaunchAgent 方案 B；正式安裝與切換步驟請見第六節。
 
 試點階段**不新增 `.plist`**，透過 `pilot-wrapper.sh` 接在既有 `com.jiucai.mac-disk-watch`（每 900 秒一次）上：
 
@@ -162,20 +164,97 @@ launchctl print "gui/$UID_NUM/com.jiucai.mac-disk-watch" | grep -E 'state =|runs
 
 ---
 
-## 六、備選方案：獨立 `local.jcv.cd-puller.plist` 草稿（僅供本人決定，CD-0 不安裝）
+## 六、正式排程：獨立 `local.jcv.cd-puller.plist`（已核准的方案 B）
 
-本目錄另附 [`local.jcv.cd-puller.plist.draft`](local.jcv.cd-puller.plist.draft)（故意使用 `.draft` 副檔名，**CD-0 不複製進 `~/Library/LaunchAgents/`，也不載入**）。
+本節為**已核准的方案 B**（本人於 2026-12-11 核准），使用本目錄的 [`local.jcv.cd-puller.plist`](local.jcv.cd-puller.plist) 作為五庫共用的獨立 LaunchAgent，使 `com.jiucai.mac-disk-watch` 專責唯讀巡檢、`local.jcv.cd-puller` 專責拉取式 CD，並已將 `local.jcv.cd-puller` 納進 `macmini/prod-watch/config.json` 的 `scheduled` 監看清單。
 
-| 比較項目 | 方案 A：試點掛載 `com.jiucai.mac-disk-watch`（預設） | 方案 B：獨立 `local.jcv.cd-puller.plist`（草稿待核） |
-| --- | --- | --- |
-| 新增 LaunchAgent 數量 | 0 支 | +1 支（`StartInterval=900`、`RunAtLoad=false`、`Nice=5`、`LowPriorityIO=true`） |
-| 與 `prod_watch` 耦合 | 共用同一輪排程週期（雖有錯誤隔離，但若建置耗時 2–3 分鐘會拉長巡檢間隔） | 完全讀寫分離；`prod_watch` 維持 < 10 秒唯讀巡檢，且可把 `local.jcv.cd-puller` 納進 `prod-watch/config.json` 監看 |
-| 建議切換時機 | CD-0（48 小時 `--dry-run`）與 CD-1（純 Python `prod-watch` 試點） | CD-5 納入 `portfolio-dashboard` Vite build 前，由本人核准後啟用 |
+在 mac-mini 一般帳號 `chenkuichen` 終端機依序執行以下步驟：
 
-若本人日後核准改採方案 B：
-1. 將 `com.jiucai.mac-disk-watch.plist` 退回純跑 `prod_watch.py`（見下方回退步驟）。
-2. 將 `local.jcv.cd-puller.plist.draft` 複製為 `~/Library/LaunchAgents/local.jcv.cd-puller.plist`，過 `plutil -lint` 後 `launchctl bootstrap`。
-3. 透過 `jcv-ops` PR 將 `local.jcv.cd-puller` 加入 `macmini/prod-watch/config.json` 的 `scheduled` 監看清單。
+### a. 備份 `com.jiucai.mac-disk-watch.plist`
+
+```sh
+PLIST="$HOME/Library/LaunchAgents/com.jiucai.mac-disk-watch.plist"
+BACKUP_DIR="$HOME/Library/Logs/jiucai-disk-watch/plist-backups"
+mkdir -p "$BACKUP_DIR"
+cp -p "$PLIST" "$BACKUP_DIR/com.jiucai.mac-disk-watch.plist.pre-independent-cd-puller"
+```
+
+### b. 改寫 `com.jiucai.mac-disk-watch.plist` 為純跑 `current/prod_watch.py` 並移除 `EnvironmentVariables`
+
+> **重要**：**不可直接還原 `.pre-cd-puller` 備份**，因為它指向舊的扁平路徑 `prod-watch/prod_watch.py`，而 CD 換版切的是 `current`，直接還原會導致換版不會生效。請直接執行下方腳本改寫 `ProgramArguments` 並移除整個 `EnvironmentVariables`：
+
+```sh
+PLIST="$HOME/Library/LaunchAgents/com.jiucai.mac-disk-watch.plist"
+/usr/bin/python3 -I - "$PLIST" <<'PY'
+import plistlib
+import sys
+from pathlib import Path
+
+plist_path = Path(sys.argv[1])
+with plist_path.open("rb") as f:
+    data = plistlib.load(f)
+data["ProgramArguments"] = [
+    "/usr/bin/python3",
+    "-I",
+    "/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/current/prod_watch.py",
+    "--config",
+    "/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/config.json",
+]
+data.pop("EnvironmentVariables", None)
+with plist_path.open("wb") as f:
+    plistlib.dump(data, f, sort_keys=True)
+PY
+```
+
+### c. 驗證並重載 `com.jiucai.mac-disk-watch`
+
+```sh
+UID_NUM=$(id -u)
+PLIST="$HOME/Library/LaunchAgents/com.jiucai.mac-disk-watch.plist"
+plutil -lint "$PLIST"
+launchctl bootout "gui/$UID_NUM/com.jiucai.mac-disk-watch"
+launchctl bootstrap "gui/$UID_NUM" "$PLIST"
+launchctl print "gui/$UID_NUM/com.jiucai.mac-disk-watch" | grep -E 'state =|runs =|last exit code =|program ='
+```
+
+### d. 安裝並載入 `local.jcv.cd-puller.plist`
+
+> **提醒**：`local.jcv.cd-puller.plist` 的 `RunAtLoad` 為 `false`，因此第一輪會在載入後約 **900 秒**才觸發。
+
+```sh
+OPS_REPO=/Volumes/JCV-Projects/app/jcv-ops
+CD_PLIST="$HOME/Library/LaunchAgents/local.jcv.cd-puller.plist"
+UID_NUM=$(id -u)
+mkdir -p /Volumes/JCV-Projects/runtime/_cd/logs /Volumes/JCV-Projects/runtime/_cd/npm-cache
+install -m 0644 "$OPS_REPO/macmini/cd-puller/local.jcv.cd-puller.plist" "$CD_PLIST"
+plutil -lint "$CD_PLIST"
+launchctl bootstrap "gui/$UID_NUM" "$CD_PLIST"
+launchctl print "gui/$UID_NUM/local.jcv.cd-puller" | grep -E 'state =|runs =|last exit code =|program ='
+```
+
+### e. 退回步驟
+
+先卸載 `local.jcv.cd-puller` 並將 plist 移入備份資料夾（**不刪除**）；需要時再把 `com.jiucai.mac-disk-watch.plist` 還原成 `.pre-independent-cd-puller` 備份並重載：
+
+```sh
+UID_NUM=$(id -u)
+BACKUP_DIR="$HOME/Library/Logs/jiucai-disk-watch/plist-backups"
+CD_PLIST="$HOME/Library/LaunchAgents/local.jcv.cd-puller.plist"
+mkdir -p "$BACKUP_DIR"
+launchctl bootout "gui/$UID_NUM/local.jcv.cd-puller"
+mv "$CD_PLIST" "$BACKUP_DIR/local.jcv.cd-puller.plist.disabled.$(date -u +%Y%m%dT%H%M%SZ)"
+
+# 需要時再還原 com.jiucai.mac-disk-watch.plist 至獨立化前狀態並重載：
+PLIST="$HOME/Library/LaunchAgents/com.jiucai.mac-disk-watch.plist"
+cp -p "$BACKUP_DIR/com.jiucai.mac-disk-watch.plist.pre-independent-cd-puller" "$PLIST"
+plutil -lint "$PLIST"
+launchctl bootout "gui/$UID_NUM/com.jiucai.mac-disk-watch"
+launchctl bootstrap "gui/$UID_NUM" "$PLIST"
+```
+
+### f. 注意事項（首輪自動換版無前版 SHA）
+
+某元件**第一次**自動換版時，`state.json` 還沒有前版 SHA；那一輪若 `activate` 或 `healthcheck` 失敗，引擎會回報 `ROLLBACK_FAILED`（無前版可回退）並暫停該元件，`current` 會留在壞版。所以首輪換版要有人看著，失敗就照 [`macmini/prod-watch/DEPLOY.md`](../prod-watch/DEPLOY.md) 回退層級 A 手動切回 `releases/bootstrap-*`。自第二次換版起，因 `state.json` 已有前版 SHA，才會自動退回。
 
 ---
 
@@ -207,12 +286,4 @@ launchctl print "gui/$UID_NUM/com.jiucai.mac-disk-watch" | grep -E 'state =|runs
     --repo <owner/name> --sha <40_hex_sha> --registry /Volumes/JCV-Projects/runtime/_cd/registry.json
   ```
 - **緊急退回純 `prod_watch.py`（移除試點 wrapper）**：
-  ```sh
-  UID_NUM=$(id -u)
-  PLIST="$HOME/Library/LaunchAgents/com.jiucai.mac-disk-watch.plist"
-  BACKUP="$HOME/Library/Logs/jiucai-disk-watch/plist-backups/com.jiucai.mac-disk-watch.plist.pre-cd-puller"
-  cp -p "$BACKUP" "$PLIST"
-  plutil -lint "$PLIST"
-  launchctl bootout "gui/$UID_NUM/com.jiucai.mac-disk-watch"
-  launchctl bootstrap "gui/$UID_NUM" "$PLIST"
-  ```
+  不可直接還原 `.pre-cd-puller` 備份（它會指回舊的扁平路徑 `prod-watch/prod_watch.py`，導致 CD 換版切 `current` 不會生效）；請改依第六節 **b**（並視需要配合 **a** 備份與 **c** `plutil -lint`、`bootout`/`bootstrap` 重載）將 `com.jiucai.mac-disk-watch.plist` 改回直跑 `current/prod_watch.py`。

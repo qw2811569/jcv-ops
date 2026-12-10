@@ -131,6 +131,12 @@
         "allowed_exit_codes": [0]
       },
       {
+        "label": "local.jcv.cd-puller",
+        "kind": "scheduled",
+        "group": "ops",
+        "allowed_exit_codes": [0]
+      },
+      {
         "label": "com.portfolio.local-server",
         "kind": "scheduled",
         "group": "pd",
