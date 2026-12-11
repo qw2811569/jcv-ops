@@ -258,7 +258,13 @@
       "~/.nvm",
       "~/.opencli",
       "~/.pi",
-      "~/Library"
+      "~/Desktop",
+      "~/Documents",
+      "~/Downloads",
+      "~/Library",
+      "~/Movies",
+      "~/Music",
+      "~/Pictures"
     ],
     "repo_known": [
       {

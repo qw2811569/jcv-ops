@@ -255,7 +255,7 @@ class ConfigSanityTests(unittest.TestCase):
             hygiene["repo_roots"],
             [{"path": "~/app", "max_depth": 2}, {"path": "~", "max_depth": 2}],
         )
-        for allow_p in ("~/.nvm", "~/.agents", "~/.claude", "~/.codex", "~/.gemini", "~/.local/share/TokenEconomizer", "~/Library"):
+        for allow_p in ("~/.nvm", "~/.agents", "~/.claude", "~/.codex", "~/.gemini", "~/.local/share/TokenEconomizer", "~/Library", "~/Documents", "~/Desktop"):
             self.assertIn(allow_p, hygiene["repo_allow"])
         self.assertEqual(hygiene["repo_known"][0]["path"], "~/app/jcv-podcast")
         self.assertEqual(hygiene["repo_known"][0]["until"], "2026-12-19")
@@ -1000,9 +1000,14 @@ class TelegramDedupeThrottleRecoveryAndSecurityTests(unittest.TestCase):
 
 
 def _isolated_temp_dir():
-    jcv_tmp = Path("/Volumes/JCV-Projects/tmp")
-    if jcv_tmp.exists() and not jcv_tmp.is_symlink() and jcv_tmp.is_dir() and os.access(str(jcv_tmp), os.W_OK | os.X_OK):
-        return tempfile.TemporaryDirectory(prefix="pw-hygiene-test-", dir=str(jcv_tmp))
+    repo_tmp = HERE.parents[1] / ".tmp"
+    try:
+        if not repo_tmp.exists() and not repo_tmp.is_symlink():
+            repo_tmp.mkdir(mode=0o700, exist_ok=True)
+        if not repo_tmp.is_symlink() and repo_tmp.is_dir() and os.access(str(repo_tmp), os.W_OK | os.X_OK):
+            return tempfile.TemporaryDirectory(prefix="pw-hygiene-test-", dir=str(repo_tmp))
+    except OSError:
+        pass
     return tempfile.TemporaryDirectory(prefix="pw-hygiene-test-")
 
 
@@ -1494,6 +1499,189 @@ class HygieneTests(unittest.TestCase):
                 self.assertFalse((root / "state").exists())
                 self.assertEqual(before_tree, after_tree)
         finally:
+            gw_srv.shutdown()
+            gw_srv.server_close()
+
+    def test_root_marker_stops_descending_and_ignores_node_modules_children(self):
+        with _isolated_temp_dir() as tmp:
+            root = Path(tmp)
+            app = root / "home" / "app"
+            (app / ".git").mkdir(parents=True)
+            (app / "node_modules" / "pkg").mkdir(parents=True)
+            (app / "node_modules" / "pkg" / "package.json").write_text("{}\n", encoding="utf-8")
+            (app / "nested-repo" / ".git").mkdir(parents=True)
+
+            now = datetime(2026, 12, 11, 8, 0, tzinfo=timezone.utc)
+            cfg = {
+                "hygiene": {
+                    "interval_hours": 6,
+                    "max_seconds": 30,
+                    "repo_roots": [{"path": str(app), "max_depth": 2}],
+                    "repo_allow": [],
+                    "repo_known": [],
+                    "temp_roots": [],
+                }
+            }
+            rep, issues, _, _ = PW.check_hygiene(cfg, root / "state", now, check_only=True)
+            self.assertFalse(rep["incomplete"])
+            self.assertEqual([h["path"] for h in rep["repos"]["unexpected"]], [str(app)])
+            self.assertEqual(len(issues), 1)
+            self.assertEqual(issues[0]["key"], "hygiene:internal_repos")
+
+    def test_malformed_hygiene_config_does_not_suppress_core_alerts(self):
+        gw_srv, _ = start_gateway_server()
+        try:
+            with _isolated_temp_dir() as tmp:
+                root = Path(tmp)
+                now = datetime(2026, 12, 11, 8, 0, tzinfo=timezone.utc)
+                cfg = make_base_config(root, port=gw_srv.server_port)
+                write_healthy_imap(root, now)
+                for bad_hygiene in (
+                    {"interval_hours": "6h", "repo_roots": []},
+                    {"interval_hours": 6, "repo_roots": None, "temp_roots": []},
+                ):
+                    cfg["hygiene"] = bad_hygiene
+                    vols = {
+                        str(root / "vol-data"): make_statvfs(total_gib=100, used_gib=95, avail_gib=5),
+                        str(root / "vol-projects"): make_statvfs(total_gib=500, used_gib=100, avail_gib=400),
+                    }
+                    services = {
+                        "tw.jcv.course-site.gateway": {"pid": 100, "list_status": 0, "state": "running", "runs": 1, "print_pid": 100, "last_exit": "0"},
+                        "tw.jcv.imap-backup": {"pid": None, "list_status": 0, "state": "not running", "runs": 1, "last_exit": "0"},
+                    }
+                    res = PW.run_once(
+                        cfg,
+                        now=now,
+                        uid=501,
+                        run_cmd=make_fake_launchctl(services),
+                        statvfs_fn=lambda p: vols[str(p)],
+                        ismount_fn=lambda p: True,
+                        exists_fn=lambda p: True,
+                        osascript_sender=lambda t, b: True,
+                        sample_caches_fn=lambda now=None, primary_metrics=None: {"at_utc": PW.format_iso_utc(now), "free_bytes": primary_metrics["avail_bytes"]},
+                    )
+                    self.assertIn("disk:data:high_usage", res["issues"])
+                    self.assertIn("disk:data:low_space", res["issues"])
+                    self.assertIn("hygiene:config_error", res["issues"])
+                    self.assertTrue(res["hygiene"]["incomplete"])
+        finally:
+            gw_srv.shutdown()
+            gw_srv.server_close()
+
+    def test_incomplete_merges_new_hits_recovers_corrupt_state_and_invalidates_config_change(self):
+        fake_token = "222222:MERGE_TOKEN"
+        fake_chat = "99881122"
+        tg_state = {"status": 200, "ok": True, "calls": []}
+        tg_srv, _ = start_telegram_server(fake_token, tg_state)
+        gw_srv, _ = start_gateway_server()
+        try:
+            with _isolated_temp_dir() as tmp:
+                root = Path(tmp)
+                now = datetime(2026, 12, 11, 0, 0, tzinfo=timezone.utc)
+                cfg = make_base_config(root, port=gw_srv.server_port, api_base=f"http://127.0.0.1:{tg_srv.server_port}")
+                (root / "runtime.env").write_text(
+                    f"TELEGRAM_ALERT_ENABLED=true\nTELEGRAM_BOT_TOKEN={fake_token}\nTELEGRAM_CHAT_ID={fake_chat}\n",
+                    encoding="utf-8",
+                )
+                write_healthy_imap(root, now)
+                app = root / "home" / "app"
+                repo1 = app / "repo1"
+                (repo1 / ".git").mkdir(parents=True)
+                perm_dir = app / "perm-dir"
+                perm_dir.mkdir(parents=True)
+                temp_root = root / "tmp-scan"
+                temp_root.mkdir()
+                old_ts = (now - timedelta(hours=80)).timestamp()
+                cfg["hygiene"] = {
+                    "interval_hours": 6,
+                    "max_seconds": 30,
+                    "repo_roots": [{"path": str(app), "max_depth": 2}],
+                    "repo_allow": [],
+                    "repo_known": [],
+                    "temp_roots": [{"name": "t", "path": str(temp_root), "min_idle_hours": 48, "min_mib": 1, "exclude": []}],
+                }
+
+                # T=0: complete scan finds repo1
+                r0 = self._run_with_fakes(cfg, root, now)
+                self.assertEqual(r0["issues"], ["hygiene:internal_repos"])
+                self.assertEqual(r0["hygiene"]["error_count"], 0)
+
+                # T=+1h: changing repo_allow invalidates cache immediately without waiting 6h
+                cfg["hygiene"]["repo_allow"] = [str(repo1)]
+                r1 = self._run_with_fakes(cfg, root, now + timedelta(hours=1))
+                self.assertFalse(r1["hygiene"]["cached"])
+                self.assertEqual(r1["issues"], [])
+
+                # T=+7h05m: repo1 un-allowed again, plus stale temp appears, AND perm_dir fails AND hygiene-state.json corrupt
+                cfg["hygiene"]["repo_allow"] = []
+                r_pre = self._run_with_fakes(cfg, root, now + timedelta(hours=7, minutes=5))
+                self.assertEqual(r_pre["issues"], ["hygiene:internal_repos"])
+
+                _write_real_bytes(temp_root / "stale-new" / "a.bin", 2 * 1024 * 1024)
+                _set_tree_mtime(temp_root / "stale-new", old_ts)
+                (root / "state" / "hygiene-state.json").write_text("{corrupt", encoding="utf-8")
+                orig_scandir = os.scandir
+
+                def scandir_perm(path):
+                    if os.path.normpath(str(path)) == os.path.normpath(str(perm_dir)):
+                        raise PermissionError("denied")
+                    return orig_scandir(path)
+
+                with mock.patch("os.scandir", side_effect=scandir_perm):
+                    # T=+13h06m: corrupt state + incomplete scan still carries hygiene:internal_repos from prod-watch-state.json
+                    # AND alerts on newly found hygiene:stale_temp:t!
+                    r2 = self._run_with_fakes(cfg, root, now + timedelta(hours=13, minutes=6))
+                self.assertTrue(r2["hygiene"]["incomplete"])
+                self.assertEqual(r2["hygiene"]["error_count"], 1)
+                self.assertIn(str(perm_dir), r2["hygiene"]["errors"][0])
+                self.assertIn("hygiene:internal_repos", r2["issues"])
+                self.assertIn("hygiene:stale_temp:t", r2["issues"])
+                self.assertEqual(r2["telegram"]["recovery_status"], "none")
+
+                # T=+26h: still failing past 2*interval -> hygiene:scan_stale summary includes first error path
+                with mock.patch("os.scandir", side_effect=scandir_perm):
+                    rep_stale, stale_issues, _, _ = PW.check_hygiene(
+                        cfg, root / "state", now + timedelta(hours=26), check_only=True
+                    )
+                self.assertTrue(rep_stale["incomplete"])
+                stale_map = {item["key"]: item for item in stale_issues}
+                self.assertIn("hygiene:scan_stale", stale_map)
+                self.assertIn(str(perm_dir), stale_map["hygiene:scan_stale"]["summary"])
+
+                # Active (is_recent) temp item with vanished file must NOT mark scan incomplete
+                recent_item = temp_root / "active-job"
+                _write_real_bytes(recent_item / "sub" / "fresh.txt", 4096)
+                os.utime(str(recent_item), (old_ts, old_ts))
+                vanish_sub = recent_item / "vanishing"
+                vanish_sub.mkdir()
+                os.utime(str(vanish_sub), (old_ts, old_ts))
+
+                def scandir_recent_vanish(path):
+                    if os.path.normpath(str(path)) == os.path.normpath(str(vanish_sub)):
+                        raise FileNotFoundError("vanished")
+                    return orig_scandir(path)
+
+                with mock.patch("os.scandir", side_effect=scandir_recent_vanish):
+                    rep_clean, _, _, _ = PW.check_hygiene(
+                        {
+                            "hygiene": {
+                                "interval_hours": 6,
+                                "max_seconds": 30,
+                                "repo_roots": [],
+                                "repo_allow": [],
+                                "repo_known": [],
+                                "temp_roots": [{"name": "t", "path": str(temp_root), "min_idle_hours": 48, "min_mib": 1, "exclude": []}],
+                            }
+                        },
+                        root / "state-clean",
+                        now + timedelta(hours=27),
+                        check_only=True,
+                    )
+                self.assertFalse(rep_clean["incomplete"])
+                self.assertEqual(rep_clean["error_count"], 0)
+        finally:
+            tg_srv.shutdown()
+            tg_srv.server_close()
             gw_srv.shutdown()
             gw_srv.server_close()
 
