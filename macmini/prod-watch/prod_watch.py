@@ -440,37 +440,35 @@ def _scan_repo_roots(hygiene_cfg, now, deadline, monotonic_fn=time.monotonic):
                 continue
             visited_rem_depth[cur_dir] = rem
 
+            found_markers = set()
+            subdirs = []
             try:
                 with os.scandir(cur_dir) as it:
-                    entries = list(it)
+                    for entry in it:
+                        if monotonic_fn() >= deadline:
+                            timed_out = True
+                            break
+                        is_marker = entry.name in HYGIENE_REPO_MARKERS
+                        if not is_marker and depth >= max_depth:
+                            continue
+                        try:
+                            est = entry.stat(follow_symlinks=False)
+                        except OSError as exc:
+                            error_count += 1
+                            _record_hygiene_error(errors, entry.path, exc)
+                            continue
+                        if stat.S_ISLNK(est.st_mode):
+                            continue
+                        if is_marker:
+                            found_markers.add(entry.name)
+                        if depth < max_depth and stat.S_ISDIR(est.st_mode) and est.st_dev == root_dev and not is_marker:
+                            child_norm = os.path.normpath(entry.path)
+                            if not _is_allowed_path(child_norm, allow_prefixes):
+                                subdirs.append(child_norm)
             except OSError as exc:
                 error_count += 1
                 _record_hygiene_error(errors, cur_dir, exc)
                 continue
-
-            found_markers = set()
-            subdirs = []
-            for entry in entries:
-                if monotonic_fn() >= deadline:
-                    timed_out = True
-                    break
-                is_marker = entry.name in HYGIENE_REPO_MARKERS
-                if not is_marker and depth >= max_depth:
-                    continue
-                try:
-                    est = entry.stat(follow_symlinks=False)
-                except OSError as exc:
-                    error_count += 1
-                    _record_hygiene_error(errors, entry.path, exc)
-                    continue
-                if stat.S_ISLNK(est.st_mode):
-                    continue
-                if is_marker:
-                    found_markers.add(entry.name)
-                if depth < max_depth and stat.S_ISDIR(est.st_mode) and est.st_dev == root_dev and not is_marker:
-                    child_norm = os.path.normpath(entry.path)
-                    if not _is_allowed_path(child_norm, allow_prefixes):
-                        subdirs.append(child_norm)
 
             if timed_out:
                 break
@@ -609,9 +607,91 @@ def _scan_temp_roots(hygiene_cfg, now, deadline, monotonic_fn=time.monotonic):
             continue
 
         root_dev = st_root.st_dev
+        matched_items = []
         try:
             with os.scandir(root_norm) as it:
-                top_entries = sorted(list(it), key=lambda e: e.name)
+                for entry in it:
+                    if monotonic_fn() >= deadline:
+                        timed_out = True
+                        break
+                    if excludes and any(entry.name.startswith(prefix) for prefix in excludes):
+                        continue
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError as exc:
+                        error_count += 1
+                        _record_hygiene_error(errors, entry.path, exc)
+                        continue
+                    if stat.S_ISLNK(st.st_mode) or st.st_dev != root_dev:
+                        continue
+                    if st.st_mtime >= cutoff_mtime:
+                        continue
+
+                    max_mtime = st.st_mtime
+                    seen_inodes = set()
+                    total_bytes = 0
+                    is_recent = False
+
+                    if not stat.S_ISDIR(st.st_mode) and st.st_nlink > 1:
+                        seen_inodes.add((st.st_dev, st.st_ino))
+                    total_bytes += st.st_blocks * 512
+
+                    if stat.S_ISDIR(st.st_mode):
+                        item_error_count = 0
+                        item_errors = []
+                        queue = deque([entry.path])
+                        while queue:
+                            if monotonic_fn() >= deadline:
+                                timed_out = True
+                                break
+                            cur_dir = queue.popleft()
+                            try:
+                                with os.scandir(cur_dir) as sub_it:
+                                    for se in sub_it:
+                                        if monotonic_fn() >= deadline:
+                                            timed_out = True
+                                            break
+                                        try:
+                                            sst = se.stat(follow_symlinks=False)
+                                        except OSError as exc:
+                                            item_error_count += 1
+                                            _record_hygiene_error(item_errors, se.path, exc)
+                                            continue
+                                        if stat.S_ISLNK(sst.st_mode) or sst.st_dev != root_dev:
+                                            continue
+                                        if sst.st_mtime >= cutoff_mtime:
+                                            is_recent = True
+                                            break
+                                        if sst.st_mtime > max_mtime:
+                                            max_mtime = sst.st_mtime
+                                        if not stat.S_ISDIR(sst.st_mode) and sst.st_nlink > 1:
+                                            inode_key = (sst.st_dev, sst.st_ino)
+                                            if inode_key in seen_inodes:
+                                                continue
+                                            seen_inodes.add(inode_key)
+                                        total_bytes += sst.st_blocks * 512
+                                        if stat.S_ISDIR(sst.st_mode):
+                                            queue.append(se.path)
+                            except OSError as exc:
+                                item_error_count += 1
+                                _record_hygiene_error(item_errors, cur_dir, exc)
+                            if timed_out or is_recent:
+                                break
+                        if not is_recent and item_error_count > 0:
+                            error_count += item_error_count
+                            for err_line in item_errors:
+                                if len(errors) < MAX_HYGIENE_ERRORS:
+                                    errors.append(err_line)
+
+                    if timed_out:
+                        break
+                    if not is_recent and (now_ts - max_mtime) > min_idle_seconds and total_bytes >= min_bytes:
+                        matched_items.append({
+                            "name": entry.name,
+                            "allocated_bytes": total_bytes,
+                            "mib": round(total_bytes / MIB, 1),
+                            "idle_hours": round((now_ts - max_mtime) / 3600.0, 1),
+                        })
         except OSError as exc:
             error_count += 1
             _record_hygiene_error(errors, root_norm, exc)
@@ -625,90 +705,6 @@ def _scan_temp_roots(hygiene_cfg, now, deadline, monotonic_fn=time.monotonic):
                 "top5": [],
             })
             continue
-
-        matched_items = []
-        for entry in top_entries:
-            if monotonic_fn() >= deadline:
-                timed_out = True
-                break
-            if excludes and any(entry.name.startswith(prefix) for prefix in excludes):
-                continue
-            try:
-                st = entry.stat(follow_symlinks=False)
-            except OSError as exc:
-                error_count += 1
-                _record_hygiene_error(errors, entry.path, exc)
-                continue
-            if stat.S_ISLNK(st.st_mode) or st.st_dev != root_dev:
-                continue
-            if st.st_mtime >= cutoff_mtime:
-                continue
-
-            max_mtime = st.st_mtime
-            seen_inodes = set()
-            total_bytes = 0
-            is_recent = False
-
-            if not stat.S_ISDIR(st.st_mode) and st.st_nlink > 1:
-                seen_inodes.add((st.st_dev, st.st_ino))
-            total_bytes += st.st_blocks * 512
-
-            if stat.S_ISDIR(st.st_mode):
-                item_error_count = 0
-                item_errors = []
-                queue = deque([entry.path])
-                while queue:
-                    if monotonic_fn() >= deadline:
-                        timed_out = True
-                        break
-                    cur_dir = queue.popleft()
-                    try:
-                        with os.scandir(cur_dir) as sub_it:
-                            for se in sub_it:
-                                if monotonic_fn() >= deadline:
-                                    timed_out = True
-                                    break
-                                try:
-                                    sst = se.stat(follow_symlinks=False)
-                                except OSError as exc:
-                                    item_error_count += 1
-                                    _record_hygiene_error(item_errors, se.path, exc)
-                                    continue
-                                if stat.S_ISLNK(sst.st_mode) or sst.st_dev != root_dev:
-                                    continue
-                                if sst.st_mtime >= cutoff_mtime:
-                                    is_recent = True
-                                    break
-                                if sst.st_mtime > max_mtime:
-                                    max_mtime = sst.st_mtime
-                                if not stat.S_ISDIR(sst.st_mode) and sst.st_nlink > 1:
-                                    inode_key = (sst.st_dev, sst.st_ino)
-                                    if inode_key in seen_inodes:
-                                        continue
-                                    seen_inodes.add(inode_key)
-                                total_bytes += sst.st_blocks * 512
-                                if stat.S_ISDIR(sst.st_mode):
-                                    queue.append(se.path)
-                    except OSError as exc:
-                        item_error_count += 1
-                        _record_hygiene_error(item_errors, cur_dir, exc)
-                    if timed_out or is_recent:
-                        break
-                if not is_recent and item_error_count > 0:
-                    error_count += item_error_count
-                    for err_line in item_errors:
-                        if len(errors) < MAX_HYGIENE_ERRORS:
-                            errors.append(err_line)
-
-            if timed_out:
-                break
-            if not is_recent and (now_ts - max_mtime) > min_idle_seconds and total_bytes >= min_bytes:
-                matched_items.append({
-                    "name": entry.name,
-                    "allocated_bytes": total_bytes,
-                    "mib": round(total_bytes / MIB, 1),
-                    "idle_hours": round((now_ts - max_mtime) / 3600.0, 1),
-                })
 
         if timed_out:
             roots_report.append({
