@@ -277,6 +277,7 @@ def compute_statvfs_metrics(st):
 
 
 def sample_caches(now=None, primary_metrics=None, include_system_caches=True):
+    now_was_none = now is None
     now = now or utc_now()
     home = Path.home()
     row = {
@@ -2250,7 +2251,7 @@ def _extract_task_ref(raw_task, cwd=None, coord_where=None):
     if not raw_task or not HC_TASK_LABEL_RE.fullmatch(raw_task):
         return "unknown#unknown"
     if "#" not in raw_task:
-        return raw_task if HC_REPO_RE.fullmatch(raw_task) else "unknown#unknown"
+        return f"{raw_task}#unknown" if HC_REPO_RE.fullmatch(raw_task) else "unknown#unknown"
 
     raw_prefix, ticket = raw_task.rsplit("#", 1)
     if not HC_TICKET_RE.fullmatch(ticket):
@@ -2318,8 +2319,25 @@ def _qualify_coordinator(coord_doc, ls_entry):
     return True, observed[0], "ok"
 
 
+def _is_hc_not_found(res):
+    if res.returncode == 3:
+        return True
+    for stream_text in (res.stderr, res.stdout):
+        if not isinstance(stream_text, str) or not stream_text.strip():
+            continue
+        try:
+            err_doc = json.loads(stream_text)
+        except ValueError:
+            continue
+        if isinstance(err_doc, dict):
+            err_obj = err_doc.get("error")
+            if isinstance(err_obj, dict) and err_obj.get("kind") == "not_found":
+                return True
+    return False
+
+
 def _hc_get_terminal(hc_bin, addr, cache, deadline, monotonic_fn, run_cmd):
-    if addr in cache:
+    if cache is not None and addr in cache:
         return cache[addr], None
     remaining = deadline - monotonic_fn()
     if remaining <= 0:
@@ -2332,6 +2350,8 @@ def _hc_get_terminal(hc_bin, addr, cache, deadline, monotonic_fn, run_cmd):
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         return None, f"{addr}: get_{type(exc).__name__}"
     if res.returncode != 0:
+        if _is_hc_not_found(res):
+            return None, "not_found"
         return None, f"{addr}: get_exit_{res.returncode}"
     try:
         doc = json.loads(res.stdout)
@@ -2339,7 +2359,8 @@ def _hc_get_terminal(hc_bin, addr, cache, deadline, monotonic_fn, run_cmd):
         return None, f"{addr}: get_invalid_json"
     if not isinstance(doc, dict):
         return None, f"{addr}: get_invalid_payload"
-    cache[addr] = doc
+    if cache is not None:
+        cache[addr] = doc
     return doc, None
 
 
@@ -2366,6 +2387,8 @@ def _format_ha_inbox_line(now, ev, coord_status, coord_reason_zh):
         advice = f"通知主控 {coord} 逾時（送達狀態不確定，未重送），請以 hc read {addr} 查看畫面並確認是否需處理"
     elif coord_status == "failed":
         advice = f"通知主控 {coord} 失敗（下輪將重試），請以 hc read {addr} 查看畫面並確認是否需處理"
+    elif coord_status == "deferred":
+        advice = f"通知主控 {coord} 延至下輪（本輪時間預算不足），請以 hc read {addr} 查看畫面並確認是否需處理"
     else:
         advice = f"找不到主控（{coord_reason_zh}），請以 hc read {addr} 查看畫面並確認是否需處理"
     return f"- {ts_taipei}｜prod-watch（自動）｜{ev['task']} {addr}｜{problem}｜{advice}"
@@ -2402,6 +2425,7 @@ def _coord_reason_to_zh(reason):
         "parent_cycle": "parent 鏈出現循環",
         "parent_depth_exceeded": "parent 層數超過上限",
         "parent_fetch_failed": "讀取上層終端失敗",
+        "parent_gone": "上層終端已不存在",
         "invalid_parent": "上層終端位址格式不合法",
         "not_live": "上層終端已非 live",
         "unknown_agent": "上層終端不是合格 AI 助理",
@@ -2465,11 +2489,11 @@ def detect_worker_stuck(
         if len(errors) < WORKER_STUCK_MAX_ERRORS:
             errors.append(msg)
 
+    probe_fn = core_running_fn or is_hc_core_running
     if not os.path.isfile(str(hc_bin)) or not os.access(str(hc_bin), os.X_OK):
         incomplete = True
         _add_error("hc_bin_missing_or_not_executable")
     else:
-        probe_fn = core_running_fn or is_hc_core_running
         core_state, core_err = probe_fn(socket_path)
         if core_state == "error":
             incomplete = True
@@ -2530,6 +2554,8 @@ def detect_worker_stuck(
                         doc, get_err = _hc_get_terminal(
                             hc_bin, addr, get_cache, deadline, monotonic_fn, hc_run_cmd
                         )
+                        if get_err == "not_found":
+                            continue
                         if get_err is not None:
                             incomplete = True
                             _add_error(get_err)
@@ -2573,6 +2599,9 @@ def detect_worker_stuck(
                             p_doc, p_err = _hc_get_terminal(
                                 hc_bin, cur_parent, get_cache, deadline, monotonic_fn, hc_run_cmd
                             )
+                            if p_err == "not_found":
+                                coord_reason = "parent_gone"
+                                break
                             if p_err is not None:
                                 incomplete = True
                                 _add_error(p_err)
@@ -2740,6 +2769,7 @@ def detect_worker_stuck(
             "coordinator_notified_at_utc": existing.get("coordinator_notified_at_utc"),
             "coordinator_last_outcome": existing.get("coordinator_last_outcome"),
             "ha_inbox_notified_at_utc": existing.get("ha_inbox_notified_at_utc"),
+            "ha_inbox_last_coord_outcome": existing.get("ha_inbox_last_coord_outcome"),
         }
 
     working_state = {
@@ -2802,6 +2832,8 @@ def detect_worker_stuck(
         "phase1_elapsed": phase1_elapsed,
         "budget_remaining": max(0.0, WORKER_STUCK_TOTAL_BUDGET_SECONDS - phase1_elapsed),
         "hc_bin": hc_bin,
+        "socket_path": socket_path,
+        "probe_fn": probe_fn,
         "ha_inbox_path": ha_inbox_path,
         "state_path": state_path,
         "skipped": skipped,
@@ -2830,6 +2862,8 @@ def notify_worker_stuck(ws_plan, now, check_only=False, no_notify=False, monoton
     state = ws_plan["working_state"]
     state_path = ws_plan["state_path"]
     hc_bin = ws_plan["hc_bin"]
+    socket_path = ws_plan["socket_path"]
+    probe_fn = ws_plan["probe_fn"]
     ha_inbox_path = ws_plan["ha_inbox_path"]
     now_iso = format_iso_utc(now)
     notified = []
@@ -2839,13 +2873,7 @@ def notify_worker_stuck(ws_plan, now, check_only=False, no_notify=False, monoton
 
     for ev in pending:
         remaining = deadline - monotonic_fn()
-        if remaining <= 0:
-            report["incomplete"] = True
-            if len(report["errors"]) < WORKER_STUCK_MAX_ERRORS:
-                report["errors"].append("total_budget_exceeded")
-                report["error_count"] = len(report["errors"])
-            break
-
+        will_attempt_send = bool(ev["need_coord"] and ev["coordinator_qualified"] and ev["coordinator"])
         ekey = ev["event_key"]
         ev_state = state["events"].setdefault(
             ekey,
@@ -2859,55 +2887,133 @@ def notify_worker_stuck(ws_plan, now, check_only=False, no_notify=False, monoton
                 "coordinator_notified_at_utc": None,
                 "coordinator_last_outcome": None,
                 "ha_inbox_notified_at_utc": None,
+                "ha_inbox_last_coord_outcome": None,
             },
         )
 
-        if ev["need_coord"]:
-            if ev["coordinator_qualified"] and ev["coordinator"]:
-                msg = _format_coordinator_message(ev)
-                send_timeout = min(HC_SEND_TIMEOUT_SECONDS, remaining)
-                try:
-                    res = _run_hc(
-                        hc_bin,
-                        ["send", ev["coordinator"], msg],
-                        send_timeout,
-                        run_cmd=hc_run_cmd,
-                    )
-                    if res.returncode == 0:
-                        coord_status = "sent"
-                        ev_state["coordinator_notified_at_utc"] = now_iso
-                        ev_state["coordinator_last_outcome"] = "sent"
-                    else:
-                        coord_status = "failed"
-                        ev_state["coordinator_last_outcome"] = "failed"
-                except subprocess.TimeoutExpired:
-                    coord_status = "uncertain"
-                    ev_state["coordinator_notified_at_utc"] = now_iso
-                    ev_state["coordinator_last_outcome"] = "uncertain"
-                except (OSError, subprocess.SubprocessError, ValueError):
+        if will_attempt_send and remaining < HC_SEND_TIMEOUT_SECONDS:
+            report["incomplete"] = True
+            err_tag = "total_budget_exceeded" if remaining <= 0 else "send_budget_deferred"
+            if len(report["errors"]) < WORKER_STUCK_MAX_ERRORS:
+                report["errors"].append(err_tag)
+                report["error_count"] = len(report["errors"])
+            coord_status = "deferred"
+            ev_state["coordinator_last_outcome"] = "deferred"
+        elif will_attempt_send:
+            core_state, core_err = probe_fn(socket_path)
+            if core_state == "not_running":
+                report["core_running"] = False
+                break
+            if core_state == "error":
+                report["incomplete"] = True
+                if len(report["errors"]) < WORKER_STUCK_MAX_ERRORS:
+                    report["errors"].append(f"core_socket_error:{core_err or 'OSError'}")
+                    report["error_count"] = len(report["errors"])
+                coord_status = "failed"
+                ev_state["coordinator_last_outcome"] = "failed"
+            else:
+                fresh_w, w_err = _hc_get_terminal(hc_bin, ev["address"], None, deadline, monotonic_fn, hc_run_cmd)
+                if w_err == "not_found":
+                    continue
+                if w_err is not None:
+                    report["incomplete"] = True
+                    if len(report["errors"]) < WORKER_STUCK_MAX_ERRORS:
+                        report["errors"].append(w_err)
+                        report["error_count"] = len(report["errors"])
                     coord_status = "failed"
                     ev_state["coordinator_last_outcome"] = "failed"
-            else:
-                coord_status = "no_coordinator"
-                ev_state["coordinator_last_outcome"] = "no_coordinator"
+                else:
+                    w_st = fresh_w.get("status")
+                    w_ms = fresh_w.get("status_ms")
+                    if (
+                        fresh_w.get("state") != "live"
+                        or not isinstance(w_st, dict)
+                        or w_st.get("state") != "blocked"
+                        or isinstance(w_ms, bool)
+                        or not isinstance(w_ms, (int, float))
+                        or int(w_ms) != ev["status_ms"]
+                    ):
+                        continue
+
+                    fresh_c, c_err = _hc_get_terminal(hc_bin, ev["coordinator"], None, deadline, monotonic_fn, hc_run_cmd)
+                    if c_err == "not_found":
+                        ev["coordinator"] = None
+                        ev["coordinator_qualified"] = False
+                        ev["coordinator_reason"] = "parent_gone"
+                        ev_state["coordinator"] = None
+                        coord_status = "no_coordinator"
+                        ev_state["coordinator_last_outcome"] = "no_coordinator"
+                    elif c_err is not None:
+                        report["incomplete"] = True
+                        if len(report["errors"]) < WORKER_STUCK_MAX_ERRORS:
+                            report["errors"].append(c_err)
+                            report["error_count"] = len(report["errors"])
+                        coord_status = "failed"
+                        ev_state["coordinator_last_outcome"] = "failed"
+                    else:
+                        c_ok, _, c_reason = _qualify_coordinator(fresh_c, None)
+                        if not c_ok:
+                            ev["coordinator"] = None
+                            ev["coordinator_qualified"] = False
+                            ev["coordinator_reason"] = c_reason
+                            ev_state["coordinator"] = None
+                            coord_status = "no_coordinator"
+                            ev_state["coordinator_last_outcome"] = "no_coordinator"
+                        else:
+                            msg = _format_coordinator_message(ev)
+                            try:
+                                res = _run_hc(
+                                    hc_bin,
+                                    ["send", ev["coordinator"], msg],
+                                    HC_SEND_TIMEOUT_SECONDS,
+                                    run_cmd=hc_run_cmd,
+                                )
+                                if res.returncode == 0:
+                                    coord_status = "sent"
+                                    ev_state["coordinator_notified_at_utc"] = now_iso
+                                    ev_state["coordinator_last_outcome"] = "sent"
+                                else:
+                                    coord_status = "failed"
+                                    ev_state["coordinator_last_outcome"] = "failed"
+                            except subprocess.TimeoutExpired:
+                                coord_status = "uncertain"
+                                ev_state["coordinator_notified_at_utc"] = now_iso
+                                ev_state["coordinator_last_outcome"] = "uncertain"
+                            except (OSError, subprocess.SubprocessError, ValueError):
+                                coord_status = "failed"
+                                ev_state["coordinator_last_outcome"] = "failed"
+        elif ev["need_coord"]:
+            coord_status = "no_coordinator"
+            ev_state["coordinator_last_outcome"] = "no_coordinator"
         else:
             coord_status = "already_uncertain" if ev.get("prev_coord_outcome") == "uncertain" else "already_sent"
 
-        if ev["need_ha_inbox"]:
+        force_ha_update = (
+            coord_status in ("uncertain", "no_coordinator")
+            and ev_state.get("ha_inbox_last_coord_outcome") in ("failed", "deferred")
+        )
+        should_write_ha = (ev["need_ha_inbox"] and not ev.get("parent_fetch_failed")) or force_ha_update
+        if should_write_ha:
             reason_zh = _coord_reason_to_zh(ev.get("coordinator_reason"))
             line = _format_ha_inbox_line(now, ev, coord_status, reason_zh)
             try:
                 _append_ha_inbox(ha_inbox_path, line)
                 ha_status = "appended"
                 ev_state["ha_inbox_notified_at_utc"] = now_iso
+                ev_state["ha_inbox_last_coord_outcome"] = coord_status
             except (OSError, ValueError) as exc:
                 ha_status = f"failed:{type(exc).__name__}"
+        elif ev["need_ha_inbox"] and ev.get("parent_fetch_failed"):
+            ha_status = "deferred_parent_error"
         else:
             ha_status = "already_appended"
 
+        state_save_failed = False
         try:
             save_worker_stuck_state(state_path, state)
         except OSError as exc:
+            state_save_failed = True
+            report["incomplete"] = True
             if len(report["errors"]) < WORKER_STUCK_MAX_ERRORS:
                 report["errors"].append(f"state_save_failed:{type(exc).__name__}")
                 report["error_count"] = len(report["errors"])
@@ -2921,6 +3027,8 @@ def notify_worker_stuck(ws_plan, now, check_only=False, no_notify=False, monoton
                 "ha_inbox_status": ha_status,
             }
         )
+        if state_save_failed:
+            break
 
     total_elapsed = ws_plan["phase1_elapsed"] + max(0.0, monotonic_fn() - phase2_start)
     report["elapsed_seconds"] = round(total_elapsed, 3)
@@ -2948,6 +3056,7 @@ def run_once(
     hc_run_cmd=None,
     core_running_fn=None,
 ):
+    now_was_none = now is None
     now = now or utc_now()
     host_label = config.get("host_label", "mac-mini")
     state_dir = expand_path(config.get("state_dir", "~/Library/Logs/jiucai-disk-watch"))
@@ -3014,10 +3123,11 @@ def run_once(
         }
         next_hygiene_state = None
     try:
+        ws_now = utc_now() if now_was_none else now
         ws_plan = detect_worker_stuck(
             config,
             state_dir,
-            now,
+            ws_now,
             check_only=check_only,
             no_notify=no_notify,
             monotonic_fn=monotonic_fn,
@@ -3182,9 +3292,10 @@ def run_once(
     ws_run_report = None
     if ws_plan is not None:
         try:
+            ws_notify_now = utc_now() if now_was_none else now
             ws_run_report = notify_worker_stuck(
                 ws_plan,
-                now,
+                ws_notify_now,
                 check_only=check_only,
                 no_notify=no_notify,
                 monotonic_fn=monotonic_fn,
