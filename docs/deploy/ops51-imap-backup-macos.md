@@ -326,17 +326,19 @@ EXP_NEW="$RUNTIME_BACKUP/ledger-exports"
 VOL_PROJECTS=/Volumes/JCV-Projects
 VOL_RECOVERY=/Volumes/jcv-imap-recovery
 OLD_EXP="$VOL_RECOVERY/jcv-imap-daily.zP1JmqJl/var/lib/jcv-imap/ledger-exports"
+STATE=$(/usr/bin/python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$RUNTIME_BACKUP/config.json")
 AGENT="$HOME/Library/LaunchAgents/tw.jcv.imap-backup.plist"
 ```
 
 1. **備份舊程式與舊設定，並停用排程到安全停點**：
 
    ```sh
-   pgrep -fl 'macos-backup.py' || echo NO_ACTIVE_BACKUP_PROC
-   launchctl bootout "gui/$(id -u)/tw.jcv.imap-backup" 2>/dev/null || true
-   /usr/bin/python3 -c 'import fcntl,os,sys; fd=os.open(sys.argv[1], os.O_RDONLY); fcntl.flock(fd, fcntl.LOCK_EX|fcntl.LOCK_NB); print("LOCK_FREE")' "$RUNTIME_BACKUP/run.lock"
-   cp -p "$RUNTIME_BACKUP/macos-backup.py" "$RUNTIME_BACKUP/macos-backup.py.v1.bak"
-   cp -p "$RUNTIME_BACKUP/config.json" "$RUNTIME_BACKUP/config.json.v1.bak"
+   test -z "$(pgrep -fl 'macos-backup.py')" && echo NO_ACTIVE_BACKUP_PROC &&
+     (launchctl bootout "gui/$(id -u)/tw.jcv.imap-backup" 2>/dev/null || true) &&
+     /usr/bin/python3 -c 'import fcntl,os,sys; fd=os.open(sys.argv[1], os.O_RDONLY); fcntl.flock(fd, fcntl.LOCK_EX|fcntl.LOCK_NB); print("LOCK_FREE")' "$RUNTIME_BACKUP/run.lock" &&
+     { test -e "$RUNTIME_BACKUP/macos-backup.py.v1.bak" || cp -p "$RUNTIME_BACKUP/macos-backup.py" "$RUNTIME_BACKUP/macos-backup.py.v1.bak"; } &&
+     { test -e "$RUNTIME_BACKUP/config.json.v1.bak" || cp -p "$RUNTIME_BACKUP/config.json" "$RUNTIME_BACKUP/config.json.v1.bak"; } &&
+     echo BACKUP_AND_QUIESCE_OK
    ```
 
 2. **更新程式並先以 v1 設定確認向下相容**：
@@ -359,9 +361,11 @@ AGENT="$HOME/Library/LaunchAgents/tw.jcv.imap-backup.plist"
      test ! -e "$EXP_NEW/$name" && cp -Rp "$b" "$EXP_NEW/$name"
    done
    ls "$EXP_NEW" | grep '^batch-' | wc -l
+   test "$(find "$EXP_NEW" -exec stat -f '%u:%g' {} + | sort -u | wc -l | tr -d ' ')" = 1 && echo EXPORT_OWNER_UNIFORM
+   test -z "$(find "$EXP_NEW" -type d ! -perm 0700)$(find "$EXP_NEW" -type f ! -perm 0600)" && echo EXPORT_MODE_OK
    ```
 
-   預期批次數與舊版 `audit` 一致（例如 27 批），且原 `$OLD_EXP` 完整保留不動。
+   預期批次數與舊版 `audit` 一致（例如 27 批），並印出 `EXPORT_OWNER_UNIFORM` 與 `EXPORT_MODE_OK`（代表 `$EXP_NEW` 本身及其內全部批次的 uid:gid 與 0700／0600 一致；若群組不同可對複本執行 `chgrp -R "$(id -g)" "$EXP_NEW"`），且原 `$OLD_EXP` 完整保留不動。
 
 4. **切換為 `jcv.imap-backup-macos/v2` 設定檔**：
 
@@ -403,8 +407,10 @@ AGENT="$HOME/Library/LaunchAgents/tw.jcv.imap-backup.plist"
 2. **手動第一場（首次拆批補齊）與第二場（0 新增）**：
 
    ```sh
+   STATE=$(/usr/bin/python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$RUNTIME_BACKUP/config.json")
    /usr/bin/python3 -IB "$RUNTIME_BACKUP/macos-backup.py" run --config "$RUNTIME_BACKUP/config.json"
    /usr/bin/python3 -IB "$RUNTIME_BACKUP/macos-backup.py" audit --config "$RUNTIME_BACKUP/config.json"
+   ls -t "$STATE/receipts" | head -1
    ```
 
    預期：

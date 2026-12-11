@@ -3,16 +3,19 @@
 
 由一般帳號 chenkuichen 的 LaunchAgent 執行，不用 root、不用系統帳號；支援從
 /Volumes/JCV-Projects/runtime/imap-backup/ 執行、讀取預設設定、雙卷 VolumeUUID 檢查與
-check-config 唯讀預檢。一場 = run → collect → push，同一把鎖從頭鎖到尾；三段都是同一個 UID。
+check-config 唯讀預檢。同一把鎖從頭鎖到尾；各段都是同一個 UID。
+- v1 一場 = run → collect → push（兩段）；v2 一場 = run → export → collect → push（三段，`exports` 必須在 `data` 之外，唯讀來源）。
 - run：拒絕 root；核程式與設定只有本人可寫、時區、持鎖前先核鎖所在掛載卷、取鎖、核所有掛載卷
-  VolumeUUID、發本輪 ID，再依序啟動兩段。
+  VolumeUUID、發本輪 ID，再依序啟動各段。
+- export（僅 v2）：sandbox-exec 禁網、只能寫 `exports`、讀不到金鑰／state／spool／data/state；
+  只讀新增事件檔並核對 sha256 與憑證字樣，分批（64 MiB／20,000 檔）寫 `.pending-*` 後原子封成 `batch-*`。
 - collect：sandbox-exec 禁網、只能寫 spool；全部驗過才把 .partial-<ID> 原子 no-clobber 封成 run-<ID>。
   任何一批失敗＝本輪收集失敗，不封、不推（跟 Linux「部分成功也推」不同）。
 - push：原子領取本輪 ID 一次，只讀本輪封存包並重驗，核對 deploy_key 權限 0600 與 known_hosts 完整性，
   只推固定的 data/imap-daily（不 force），最後用遠端讀回的 commit 與每檔 blob 雜湊驗收，無變更也驗。
-- audit：唯讀，核帳本 hash、既有匯出 manifest／receipt 與已匯出集合；不寫游標、不匯出。
-- check-config：唯讀預檢，檢查程式／設定權限、時區、雙卷 VolumeUUID、spool／state、deploy_key 0600
-  與 known_hosts 完整性，不寫鎖也不觸發備份。
+- audit：唯讀，核帳本 hash、既有匯出 manifest／receipt 與已匯出集合；v2 一併納入 `runs` 三項待匯出數；不寫游標、不匯出。
+- check-config：唯讀預檢，檢查程式／設定權限、時區、雙卷 VolumeUUID、spool／state（v2 含 exports／data／ledger）、
+  deploy_key 0600 與 known_hosts 完整性，不寫鎖也不觸發備份。
 
 審查修正（OPS-51 R1 五項 major）：只推固定網址的唯一分支、不推 tag；每次推前核候選 commit 的 blob；
 任何改寫前先保全未推提交與未提交內容（不行就停）；collect／push 只准由持鎖的當輪 run 觸發；
@@ -238,8 +241,8 @@ def is_v2(config):
 
 def load_config(path):
     config = json.loads(read_small(path, 64 * 1024), object_pairs_hook=unique)
-    schema = config.get('schema')
-    require(isinstance(config, dict) and schema in SCHEMAS, 'config_schema')
+    require(isinstance(config, dict) and config.get('schema') in SCHEMAS, 'config_schema')
+    schema = config['schema']
     if schema == SCHEMA_V1:
         require(set(config) == CONFIG_KEYS, 'config_keys')
     else:
@@ -725,7 +728,6 @@ def run(config_path):
             push_gate = {**gate, 'phase': 'push'}
             if export_meta is not None:
                 push_gate['pendingAfter'] = export_meta['pendingAfter']
-                push_gate['largeFiles'] = export_meta.get('largeFiles', [])
             write_replace(gate_path(config), json.dumps(push_gate).encode())
             code, why, out = child('push', config, config_path, run_id)
             if code != 0:
@@ -741,7 +743,7 @@ def run(config_path):
                     'newBatches': push_meta.get('newBatches', []),
                     'newEvents': push_meta.get('newEvents', 0),
                     'pendingAfter': pending_after,
-                    'largeFiles': export_meta.get('largeFiles', []),
+                    'largeFiles': push_meta.get('largeFiles', []),
                 })
                 return 0
         finally:
@@ -772,9 +774,7 @@ def assert_nonsecret(raw):
                 return
             seen.add(value)
             for _ in range(4):
-                require(not UNSAFE.search(value), 'secret_pattern')
-                if not value.isascii():
-                    require(not UNSAFE_ASCII.search(value), 'secret_pattern')
+                require(not UNSAFE.search(value) and not UNSAFE_ASCII.search(value), 'secret_pattern')
                 spaced = WS_NORMALIZE.sub(' ', value)
                 if spaced != value:
                     require(not UNSAFE_ASCII.search(spaced), 'secret_pattern')
@@ -837,10 +837,10 @@ def snapshot_sources(ledger, data):
     """列出並 stat 全部來源（prediction-ledger 與 runs 三項）；不可刪改 .writer。"""
     if os.path.lexists(str(ledger / '.writer')):
         raise RetryableExportError('ledger_busy')
-    data_ver = dir_version(data, required=True)
+    dir_version(data, required=True)
     ledger_ver = dir_version(ledger, required=True)
     runs_ver = dir_version(data / 'runs', required=False)
-    dir_stamps = {'data': data_ver, 'ledger': ledger_ver, 'runs': runs_ver}
+    dir_stamps = {'ledger': ledger_ver, 'runs': runs_ver}
     dot_stamps, ledger_files, aux_files = {}, {}, {}
 
     try:
@@ -1105,6 +1105,10 @@ def export_stage(config, run_id):
                 candidates.sort(key=lambda item: item[1])
 
                 if not candidates:
+                    if planned_targets is not None:
+                        for remaining in sorted(planned_targets - set(done)):
+                            if not remaining.startswith(MODULE_FAILURE_PREFIX):
+                                raise RuntimeError('source_event_disappeared')
                     _, after_fp = snapshot_sources(ledger, data)
                     if after_fp != before_fp:
                         raise RetryableExportError('source_changed_retry_after_writer')
@@ -1202,7 +1206,16 @@ def export_stage(config, run_id):
         if not sealed_batch:
             break
 
-    pending_after = count_pending_sources(ledger, data, set(done))
+    pending_after = None
+    for attempt in range(EXPORT_RETRY_LIMIT + 1):
+        if attempt > 0 and retry_delay > 0:
+            time.sleep(retry_delay)
+        try:
+            pending_after = count_pending_sources(ledger, data, set(done))
+            break
+        except RetryableExportError as err:
+            if attempt == EXPORT_RETRY_LIMIT:
+                raise RuntimeError(str(err))
     emit({
         'phase': 'export',
         'status': 'EXPORTED' if pending_after == 0 else 'PENDING_REMAINING',
@@ -1545,6 +1558,8 @@ def load_package(config, run_id):
         require(tree_sha(rows) == row['treeSha256'] and len(rows) == row['files'], 'package_changed')
         row['rows'] = rows
         row['eventCount'] = len(manifest['files'])
+        row['largeFiles'] = [{'path': f['path'], 'bytes': f['bytes']}
+                             for f in manifest['files'] if f['bytes'] > LARGE_FILE_THRESHOLD]
     return package, summary
 
 
@@ -1599,24 +1614,33 @@ def push(config, run_id):
         print(f'ledger no change ({len(summary["ledger"])} batches)', flush=True)
     head = publish(pusher, repo, expected)
     verify_remote(pusher, repo, head, expected)
+    known_on_remote = set()
+    if is_v2(config):
+        remote_tree = pusher.git('ls-tree', '--name-only', 'origin/' + BRANCH, 'ledger/', cwd=repo).stdout.splitlines()
+        known_on_remote = {p.split('/', 1)[1] for p in remote_tree if p.startswith('ledger/')}
     pusher.git('update-ref', 'refs/remotes/origin/' + BRANCH, head, cwd=repo)
     receipts = state / 'receipts'
     receipts.mkdir(mode=0o700, exist_ok=True)
     new_batches = [r['batch'] for r in fresh]
-    new_events = sum(r['eventCount'] for r in fresh)
     receipt_payload = {
         'schema': RECEIPT_SCHEMA, 'runId': run_id, 'head': head, 'remote': config['remote'], 'branch': BRANCH,
         'verifiedFiles': len(expected), 'newBatches': new_batches, 'preserved': pusher.preserved,
         'at': datetime.now().astimezone().isoformat(),
     }
     if is_v2(config):
-        receipt_payload['newEvents'] = new_events
+        pushed_new = [r for r in summary['ledger'] if r['batch'] not in known_on_remote]
+        v2_batches = [r['batch'] for r in pushed_new]
+        v2_events = sum(r['eventCount'] for r in pushed_new)
+        v2_large = sorted([lf for r in pushed_new for lf in r['largeFiles']], key=lambda item: item['path'])
+        receipt_payload['newBatches'] = v2_batches
+        receipt_payload['newEvents'] = v2_events
         receipt_payload['pendingAfter'] = gate.get('pendingAfter')
-        receipt_payload['largeFiles'] = gate.get('largeFiles', [])
+        receipt_payload['largeFiles'] = v2_large
     write_new(receipts / (run_id + '.json'), (json.dumps(receipt_payload, indent=2) + '\n').encode())
     if is_v2(config):
         emit({'phase': 'push', 'status': 'PUSHED', 'runId': run_id, 'head': head,
-              'newBatches': new_batches, 'newEvents': new_events, 'pendingAfter': gate.get('pendingAfter')})
+              'newBatches': v2_batches, 'newEvents': v2_events,
+              'pendingAfter': gate.get('pendingAfter'), 'largeFiles': v2_large})
     print(f'remote verified {head} run {run_id}', flush=True)
     return 0
 
@@ -1684,15 +1708,19 @@ def verify_remote(pusher, repo, head, expected):
 def audit(config):
     exports, ledger, data = config['exports'], config['ledger'], config['data']
     exported, oversize, batches, problems = {}, [], [], []
+    batch_names = []
     if is_v2(config):
         try:
             dir_version(data, required=True)
             dir_version(ledger, required=True)
             exp_info = os.lstat(str(exports))
             require(stat.S_ISDIR(exp_info.st_mode), 'export_root_permissions')
+            batch_names = sorted(os.listdir(exports))
         except (RuntimeError, OSError) as error:
             problems.append({'reason': reason(error)})
-    for name in sorted(os.listdir(exports)) if exports.is_dir() and not exports.is_symlink() else []:
+    else:
+        batch_names = sorted(os.listdir(exports))
+    for name in batch_names:
         if not name.startswith('batch-'):
             continue
         try:

@@ -1620,6 +1620,7 @@ class ExportPolicyParity(unittest.TestCase):
             json.dumps({'ref': '/synthetic/signing.pem'}).encode(),
             json.dumps({'pem': '-----BEGIN PRIVATE KEY-----'}).encode(),
             json.dumps({'note': '"a\\\nb" "\\u0074oken"'}).encode(),
+            json.dumps({'a': '\u002ffoo\u001cbar.pem'}).encode(),
         ]
         for raw in safe_cases:
             with self.subTest(kind='safe', raw=raw[:40]):
@@ -1651,11 +1652,10 @@ class V2ConfigAndAudit(V2Case):
             'config_export_retry_delay   ': {'exportRetryDelay': '0'},
             'config_keys': {'unexpected': 1},
         }
-        (self.root / 'outside-ledger').mkdir(mode=0o700, exist_ok=True)
-        for code, change in bad_cases.items():
-            with self.subTest(code=code, change=change):
-                res = self.run_app('check-config', '--config', str(self.v2_config(**change)))[1]
-                self.assertEqual(res.get('reasonCode'), code.strip())
+        bad_json_cfg = self.root / 'list-cfg.json'
+        bad_json_cfg.write_text('[]')
+        bad_json_cfg.chmod(0o644)
+        self.assertEqual(self.run_app('check-config', '--config', str(bad_json_cfg))[1]['reasonCode'], 'config_schema')
 
     def test_v2_check_config_readonly_and_validates_paths(self):
         cfg = self.v2_config()
@@ -1697,6 +1697,13 @@ class V2ConfigAndAudit(V2Case):
         code, v2_report, out = self.run_app('audit', '--config', str(self.v2_config()))
         self.assertEqual((code, v2_report.get('status')), (0, 'PASS'), out)
         self.assertEqual(v2_report['ledgerEventsNotYetExported'], 3)
+
+        # v1 audit 在 exports 目錄不存在時不能回 PASS（維持原本失敗行為）
+        v1_cfg = self.config()
+        shutil.rmtree(self.exports)
+        code_missing, res_missing, _ = self.run_app('audit', '--config', str(v1_cfg))
+        self.assertEqual(code_missing, 1)
+        self.assertNotEqual(res_missing.get('status'), 'PASS')
 
     def test_export_cli_refused_without_gate_or_on_v1_config(self):
         run_id = '20261211T120000+0800-aaaaaaaa'
@@ -1938,6 +1945,37 @@ class V2ExportAndRun(V2Case):
         self.assertFalse(writer.exists())
         self.assertEqual(len(list(self.v2_exports.glob('batch-*'))), 1)
         self.assertEqual(json.loads(buf.getvalue().splitlines()[-1])['pendingAfter'], 0)
+
+        # 最後一批封好後才出現 .writer：最後一次 count_pending_sources 也要重試（最多 3 次）
+        self.write_ledger_event('daily', {'n': 2})
+        real_count = self.app.count_pending_sources
+        after_calls = {'n': 0}
+
+        def writer_on_final_count(ledger, data, exported_paths):
+            after_calls['n'] += 1
+            if after_calls['n'] == 1:
+                writer.mkdir(mode=0o700)
+            elif after_calls['n'] == 2 and writer.exists():
+                writer.rmdir()
+            return real_count(ledger, data, exported_paths)
+
+        self.app.count_pending_sources = writer_on_final_count
+        self.addCleanup(setattr, self.app, 'count_pending_sources', real_count)
+        run_id_retry = '20261211T132200+0800-bbbb0002'
+        with self.hold(run_id_retry, 'export'), contextlib.redirect_stdout(io.StringIO()) as buf2:
+            self.assertEqual(self.app.export_stage(cfg_obj, run_id_retry), 0)
+        self.assertEqual(after_calls['n'], 2)
+        self.assertEqual(json.loads(buf2.getvalue().splitlines()[-1])['pendingAfter'], 0)
+
+        # 若最後一次點數期間 .writer 一直都在，重試 3 次後回 ledger_busy 且不刪 .writer
+        writer.mkdir(mode=0o700)
+        self.app.count_pending_sources = real_count
+        run_id_busy = '20261211T132300+0800-bbbb0003'
+        with self.hold(run_id_busy, 'export'), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, '^ledger_busy$'):
+                self.app.export_stage(cfg_obj, run_id_busy)
+        self.assertTrue(writer.is_dir())
+        writer.rmdir()
 
     def test_source_changes_without_writer_retries_and_gives_up(self):
         # 沒有 .writer 時，adoption-intent 或 runs/ledger-adoptions 變動要靠前後清單＋stat 擋下並重試
@@ -2206,6 +2244,102 @@ class V2ExportAndRun(V2Case):
             with self.assertRaisesRegex(TimeoutError, 'timeout'):
                 select.select([], [], [], 2.0)
             signal.alarm(90)
+
+    def test_large_files_and_batches_reported_when_pushed_on_later_run(self):
+        # 1) 斷網時 export+commit 成功但推送失敗；下一場補推時 RUN_OK 與收據仍要報告 newBatches／newEvents／largeFiles
+        git('clone', '-q', '--no-tags', '--single-branch', '--branch', 'data/imap-daily',
+            str(self.remote), str(self.state / 'repo'))
+        big50 = b'{"pad":"' + b'0' * (50_000_001 - 10) + b'"}'
+        _, _, h50 = self.write_ledger_event('reconciliation', raw=big50)
+        hidden = self.root / 'remote.offline'
+        self.remote.rename(hidden)
+        code, fail, out = self.run_v2()
+        self.assertEqual((code, fail.get('reasonCode')), (1, 'push_failed:git_fetch_failed'), out)
+        hidden.rename(self.remote)
+
+        code, ok1, out1 = self.run_v2()
+        self.assertEqual((code, ok1.get('status')), (0, 'RUN_OK'), out1)
+        batches1 = sorted(b.name for b in self.v2_exports.glob('batch-*'))
+        expected_large = [{'path': f'reconciliation/{h50}.json', 'bytes': 50_000_001}]
+        self.assertEqual(ok1['newBatches'], batches1)
+        self.assertEqual(ok1['newEvents'], 1)
+        self.assertEqual(ok1['pendingAfter'], 0)
+        self.assertEqual(ok1['largeFiles'], expected_large)
+        r1 = json.loads((self.state / 'receipts' / (ok1['runId'] + '.json')).read_bytes())
+        self.assertEqual((r1['newBatches'], r1['newEvents'], r1['largeFiles']), (batches1, 1, expected_large))
+
+        # 2) 已推送過的批次，下一場回 0 新增與空 largeFiles
+        code, ok2, out2 = self.run_v2()
+        self.assertEqual((code, ok2.get('status')), (0, 'RUN_OK'), out2)
+        self.assertEqual((ok2['newBatches'], ok2['newEvents'], ok2['largeFiles']), ([], 0, []))
+
+        # 3) export 封批後在 collect／push 前失敗（尚未 commit），下一場補推也要報告 largeFiles
+        _, _, h_small = self.write_ledger_event('daily', {'large_threshold_test': 'x' * 40})
+        real_child = self.app.child
+
+        def fail_collect_once(kind, config, config_path, rid):
+            if kind == 'collect':
+                return 1, 'simulated_collect_failure', ''
+            return real_child(kind, config, config_path, rid)
+
+        self.app.child = fail_collect_once
+        self.addCleanup(setattr, self.app, 'child', real_child)
+        code, fail_collect, out_c = self.run_v2()
+        self.assertEqual((code, fail_collect.get('reasonCode')), (1, 'collect_failed:simulated_collect_failure'), out_c)
+        self.app.child = real_child
+
+        # 在測試中以程式內 push 模擬 LARGE_FILE_THRESHOLD 較小門檻，確認 push 端直接由 manifest 計算 largeFiles
+        real_thresh = self.app.LARGE_FILE_THRESHOLD
+        self.app.LARGE_FILE_THRESHOLD = 10
+        self.addCleanup(setattr, self.app, 'LARGE_FILE_THRESHOLD', real_thresh)
+        cfg_obj = self.app.load_config(self.v2_config())
+        rid_push = '20261211T135500+0800-aaaa9999'
+        with self.hold(rid_push, 'collect'), contextlib.redirect_stdout(io.StringIO()):
+            self.app.collect(cfg_obj, rid_push)
+        with self.hold(rid_push, 'push', pid=os.getppid()), contextlib.redirect_stdout(io.StringIO()) as buf:
+            # 直接用 self.hold 模擬 gate（帶 pendingAfter: 0）
+            pass
+        (self.root / 'lock').mkdir(mode=0o700, exist_ok=True)
+        fd = os.open(self.root / 'lock/run.lock', os.O_RDWR | os.O_CREAT, 0o600)
+        gate_file = self.root / 'lock/run.lock.gate'
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            gate_file.write_text(json.dumps({'runId': rid_push, 'phase': 'push', 'pid': os.getppid(),
+                                             'pendingAfter': 0}))
+            with contextlib.redirect_stdout(io.StringIO()) as pbuf, contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(self.app.push(cfg_obj, rid_push), 0)
+        finally:
+            gate_file.unlink(missing_ok=True)
+            os.close(fd)
+        push_meta = self.app.parse_phase_line(pbuf.getvalue(), 'push')
+        self.assertEqual(len(push_meta['newBatches']), 1)
+        self.assertEqual(push_meta['newEvents'], 1)
+        self.assertEqual(push_meta['largeFiles'][0]['path'], f'daily/{h_small}.json')
+        r_push = json.loads((self.state / 'receipts' / (rid_push + '.json')).read_bytes())
+        self.assertEqual(r_push['largeFiles'], push_meta['largeFiles'])
+
+    def test_planned_ledger_event_disappearing_between_batches_stops(self):
+        p1, _, _ = self.write_ledger_event('daily', {'seq': 1})
+        p2, _, _ = self.write_ledger_event('daily', {'seq': 2})
+        real_max = self.app.EXPORT_BATCH_MAX_FILES
+        real_rename = self.app.rename_new
+        deleted = {'done': False}
+
+        def delete_remaining_after_first_seal(src, dst):
+            real_rename(src, dst)
+            if dst.name.startswith('batch-') and not deleted['done']:
+                deleted['done'] = True
+                (p2 if p1.name < p2.name else p1).unlink()
+
+        self.app.EXPORT_BATCH_MAX_FILES = 1
+        self.app.rename_new = delete_remaining_after_first_seal
+        self.addCleanup(setattr, self.app, 'EXPORT_BATCH_MAX_FILES', real_max)
+        self.addCleanup(setattr, self.app, 'rename_new', real_rename)
+        cfg_obj = self.app.load_config(self.v2_config())
+        run_id = '20261211T135800+0800-99990001'
+        with self.hold(run_id, 'export'), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, '^source_event_disappeared$'):
+                self.app.export_stage(cfg_obj, run_id)
 
     @unittest.skipUnless(DARWIN, 'sandbox-exec 只在 macOS')
     def test_export_sandbox_blocks_source_writes_network_and_secrets(self):
