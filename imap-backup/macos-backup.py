@@ -1306,7 +1306,7 @@ PRESERVE = 'refs/jcv-preserve/'
 class Pusher:
     def __init__(self, config, run_id):
         self.config, self.state, self.url, self.run_id = config, config['state'], config['remote'], run_id
-        self.preserved, self.integrations = [], 0
+        self.preserved, self.integrations, self.known_before_push = [], 0, set()
         known = ssh_file_option('UserKnownHostsFile', config['knownHosts'], 'config_path_knownHosts')
         require(re.fullmatch(PATH_CHARS, str(config['key'])), 'config_path_key')
         ssh = [SSH, '-F', '/dev/null', '-i', str(config['key'])]
@@ -1614,10 +1614,6 @@ def push(config, run_id):
         print(f'ledger no change ({len(summary["ledger"])} batches)', flush=True)
     head = publish(pusher, repo, expected)
     verify_remote(pusher, repo, head, expected)
-    known_on_remote = set()
-    if is_v2(config):
-        remote_tree = pusher.git('ls-tree', '--name-only', 'origin/' + BRANCH, 'ledger/', cwd=repo).stdout.splitlines()
-        known_on_remote = {p.split('/', 1)[1] for p in remote_tree if p.startswith('ledger/')}
     pusher.git('update-ref', 'refs/remotes/origin/' + BRANCH, head, cwd=repo)
     receipts = state / 'receipts'
     receipts.mkdir(mode=0o700, exist_ok=True)
@@ -1628,7 +1624,7 @@ def push(config, run_id):
         'at': datetime.now().astimezone().isoformat(),
     }
     if is_v2(config):
-        pushed_new = [r for r in summary['ledger'] if r['batch'] not in known_on_remote]
+        pushed_new = [r for r in summary['ledger'] if r['batch'] not in pusher.known_before_push]
         v2_batches = [r['batch'] for r in pushed_new]
         v2_events = sum(r['eventCount'] for r in pushed_new)
         v2_large = sorted([lf for r in pushed_new for lf in r['largeFiles']], key=lambda item: item['path'])
@@ -1664,6 +1660,9 @@ def publish(pusher, repo, expected, attempts=3):
         # GIT_NO_REPLACE_OBJECTS＋無 replace／graft／shallow：這裡讀到的就是傳輸會送出的原始物件。
         verify_tree(pusher, repo, head, expected, 'candidate')      # 推之前先核候選 commit 的每個 blob
         ahead = pusher.git('rev-list', '--count', 'origin/' + BRANCH + '..' + head, cwd=repo).stdout.strip()
+        if is_v2(pusher.config):
+            remote_tree = pusher.git('ls-tree', '--name-only', 'origin/' + BRANCH, 'ledger/', cwd=repo).stdout.splitlines()
+            pusher.known_before_push = {p.split('/', 1)[1] for p in remote_tree if p.startswith('ledger/')}
         result = push_once(pusher, repo, head)
         if result.returncode == 0:
             break

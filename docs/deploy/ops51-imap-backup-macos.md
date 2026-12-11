@@ -333,8 +333,8 @@ AGENT="$HOME/Library/LaunchAgents/tw.jcv.imap-backup.plist"
 1. **備份舊程式與舊設定，並停用排程到安全停點**：
 
    ```sh
-   test -z "$(pgrep -fl 'macos-backup.py')" && echo NO_ACTIVE_BACKUP_PROC &&
-     (launchctl bootout "gui/$(id -u)/tw.jcv.imap-backup" 2>/dev/null || true) &&
+   (launchctl bootout "gui/$(id -u)/tw.jcv.imap-backup" 2>/dev/null || true) &&
+     test -z "$(pgrep -fl 'macos-backup.py')" && echo NO_ACTIVE_BACKUP_PROC &&
      /usr/bin/python3 -c 'import fcntl,os,sys; fd=os.open(sys.argv[1], os.O_RDONLY); fcntl.flock(fd, fcntl.LOCK_EX|fcntl.LOCK_NB); print("LOCK_FREE")' "$RUNTIME_BACKUP/run.lock" &&
      { test -e "$RUNTIME_BACKUP/macos-backup.py.v1.bak" || cp -p "$RUNTIME_BACKUP/macos-backup.py" "$RUNTIME_BACKUP/macos-backup.py.v1.bak"; } &&
      { test -e "$RUNTIME_BACKUP/config.json.v1.bak" || cp -p "$RUNTIME_BACKUP/config.json" "$RUNTIME_BACKUP/config.json.v1.bak"; } &&

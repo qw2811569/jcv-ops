@@ -2309,9 +2309,17 @@ class V2ExportAndRun(V2Case):
         rid_push = '20261211T135500+0800-aaaa9999'
         with self.hold(rid_push, 'collect'), contextlib.redirect_stdout(io.StringIO()):
             self.app.collect(cfg_obj, rid_push)
-        with self.hold(rid_push, 'push', pid=os.getppid()), contextlib.redirect_stdout(io.StringIO()) as buf:
-            # 直接用 self.hold 模擬 gate（帶 pendingAfter: 0）
-            pass
+        # 同時模擬新版 Git 在 push_once 時就順手更新 refs/remotes/origin/data/imap-daily
+        real_push_once = self.app.push_once
+
+        def push_once_updates_tracking_ref(pusher, repo, head):
+            res = real_push_once(pusher, repo, head)
+            if res.returncode == 0:
+                pusher.git('update-ref', 'refs/remotes/origin/' + self.app.BRANCH, head, cwd=repo)
+            return res
+
+        self.app.push_once = push_once_updates_tracking_ref
+        self.addCleanup(setattr, self.app, 'push_once', real_push_once)
         (self.root / 'lock').mkdir(mode=0o700, exist_ok=True)
         fd = os.open(self.root / 'lock/run.lock', os.O_RDWR | os.O_CREAT, 0o600)
         gate_file = self.root / 'lock/run.lock.gate'
