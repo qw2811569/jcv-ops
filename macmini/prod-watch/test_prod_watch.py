@@ -2139,7 +2139,7 @@ class WorkerStuckTests(unittest.TestCase):
                     {"address": "t1j4", "agent": "antigravity", "state": "live", "status": "blocked", "parent": "t8"},
                 ]
                 get_map = {
-                    "t8": {"address": "t8", "state": "live", "parent": None, "labels": {"where": "jcv-ops / Claude Code"}, "status": {"app": "claude-code", "state": "done"}, "foreground": {"name": "2.1.340"}},
+                    "t8": {"address": "t8", "state": "live", "parent": None, "labels": {"where": "jcv-ops / Claude Code"}, "status": {"app": "claude-code", "state": "done"}, "foreground": {"name": "2.1.340", "argv": ["claude", "--model", "opus"]}},
                     "t1j4": {"address": "t1j4", "state": "live", "parent": "t8", "labels": {"herdr.task": "Volumes-JCV-Projects-app-jcv-ops#11", "herdr.agent": "agy"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission", "msg": "Run this command? rm -rf /secret"}, "status_ms": status_ms},
                 }
                 hc_cmd = self._make_fake_hc(ls_data, get_map, calls_log=calls)
@@ -2164,6 +2164,7 @@ class WorkerStuckTests(unittest.TestCase):
                 self.assertIn("15 分鐘", sent_text)
                 self.assertIn("t8", sent_text)
                 self.assertIn("hc read t1j4", sent_text)
+                self.assertNotIn("`", sent_text)
                 self.assertIn("未替它按任何選項", sent_text)
                 self.assertIn("HA-inbox", sent_text)
                 self.assertNotIn("Run this command?", sent_text)
@@ -2193,7 +2194,7 @@ class WorkerStuckTests(unittest.TestCase):
                     {"address": "t_nokind", "agent": "codex", "state": "live", "status": "blocked", "parent": "t8"},
                 ]
                 get_map = {
-                    "t8": {"address": "t8", "state": "live", "parent": None, "labels": {}, "status": {"app": "codex", "state": "idle"}},
+                    "t8": {"address": "t8", "state": "live", "parent": None, "labels": {}, "status": {"app": "codex", "state": "idle"}, "foreground": {"name": "codex", "argv": ["/opt/bin/codex"]}},
                     "t_auth": {"address": "t_auth", "state": "live", "parent": "t8", "labels": {"herdr.task": "jcv-ops#1"}, "status": {"app": "antigravity", "state": "blocked", "kind": "auth", "msg": "Sign in"}, "status_ms": old_ms},
                     "t_plan": {"address": "t_plan", "state": "live", "parent": "t8", "labels": {"herdr.task": "jcv-ops#2", "herdr.agent": "agy"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission", "msg": "Approve plan"}, "status_ms": old_ms},
                     "t_q": {"address": "t_q", "state": "live", "parent": "t8", "labels": {"herdr.task": "jcv-ops#3"}, "status": {"app": "claude-code", "state": "blocked", "kind": "question", "msg": "Pick option A/B"}, "status_ms": old_ms},
@@ -2270,8 +2271,8 @@ class WorkerStuckTests(unittest.TestCase):
                     {"address": "t_rev", "agent": "claude-code", "state": "live", "status": "blocked", "parent": "t_worker"},
                 ]
                 get_map = {
-                    "t_coord": {"address": "t_coord", "state": "live", "parent": None, "labels": {}, "status": {"app": "antigravity", "state": "idle"}},
-                    "t_zsh": {"address": "t_zsh", "state": "live", "parent": None, "labels": {}, "status": None, "foreground": {"name": "zsh"}},
+                    "t_coord": {"address": "t_coord", "state": "live", "parent": None, "labels": {}, "status": {"app": "antigravity", "state": "idle"}, "foreground": {"name": "agy", "argv": ["agy"]}},
+                    "t_zsh": {"address": "t_zsh", "state": "live", "parent": None, "labels": {}, "status": None, "foreground": {"name": "zsh", "argv": ["/bin/zsh", "-l"]}},
                     "t_cyc_a": {"address": "t_cyc_a", "state": "live", "parent": "t_cyc_b", "labels": {"herdr.task": "jcv-ops#5"}, "status": {"app": "claude-code", "state": "blocked", "kind": "permission"}, "status_ms": old_ms},
                     "t_cyc_b": {"address": "t_cyc_b", "state": "live", "parent": "t_cyc_a", "labels": {"herdr.task": "jcv-ops#5"}, "status": {"app": "claude-code", "state": "idle"}},
                     "t_under_zsh": {"address": "t_under_zsh", "state": "live", "parent": "t_zsh", "labels": {"herdr.task": "jcv-ops#6"}, "status": {"app": "claude-code", "state": "blocked", "kind": "permission"}, "status_ms": old_ms},
@@ -2318,7 +2319,7 @@ class WorkerStuckTests(unittest.TestCase):
 
                 def get_map(addr):
                     if addr == "t8":
-                        return {"address": "t8", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "done"}}
+                        return {"address": "t8", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "done"}, "foreground": {"name": "claude", "argv": ["claude"]}}
                     return {"address": "t1", "state": "live", "parent": "t8", "labels": {"herdr.task": "jcv-ops#11"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": state_ref["status_ms"]}
 
                 hc_cmd = self._make_fake_hc(ls_data, get_map, calls_log=calls)
@@ -2362,7 +2363,7 @@ class WorkerStuckTests(unittest.TestCase):
                     {"address": "t1", "agent": "antigravity", "state": "live", "status": "blocked", "parent": "t8"},
                 ]
                 get_map = {
-                    "t8": {"address": "t8", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "done"}},
+                    "t8": {"address": "t8", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "done"}, "foreground": {"name": "claude", "argv": ["claude"]}},
                     "t1": {"address": "t1", "state": "live", "parent": "t8", "labels": {"herdr.task": "jcv-ops#11"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": old_ms},
                 }
 
@@ -2452,7 +2453,7 @@ class WorkerStuckTests(unittest.TestCase):
                     {"address": "t1", "agent": "antigravity", "state": "live", "status": "blocked", "parent": "t8"},
                 ]
                 get_map = {
-                    "t8": {"address": "t8", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "done"}},
+                    "t8": {"address": "t8", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "done"}, "foreground": {"name": "claude", "argv": ["claude"]}},
                     "t1": {"address": "t1", "state": "live", "parent": "t8", "labels": {"herdr.task": "jcv-ops#11"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": old_ms},
                 }
                 hc_cmd = self._make_fake_hc(ls_data, get_map, calls_log=calls)
@@ -2529,7 +2530,7 @@ class WorkerStuckTests(unittest.TestCase):
                     {"address": "t1", "agent": "antigravity", "state": "live", "status": "blocked", "parent": "t8"},
                 ]
                 get_map = {
-                    "t8": {"address": "t8", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "done"}},
+                    "t8": {"address": "t8", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "done"}, "foreground": {"name": "claude", "argv": ["claude"]}},
                     "t1": {"address": "t1", "state": "live", "parent": "t8", "labels": {"herdr.task": "jcv-ops#11"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": old_ms},
                 }
 
@@ -2572,7 +2573,7 @@ class WorkerStuckTests(unittest.TestCase):
                     {"address": "t11", "agent": "codex", "state": "live", "status": "blocked", "parent": "t8"},
                 ]
                 get_map = {
-                    "t8": {"address": "t8", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "done"}},
+                    "t8": {"address": "t8", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "done"}, "foreground": {"name": "claude", "argv": ["claude"]}},
                     "t_missing": {"address": "t_missing", "state": "live", "parent": "t8", "labels": {"herdr.task": "jcv-ops#1"}, "status": {"app": "codex", "state": "blocked", "kind": "permission"}},
                     "t_str": {"address": "t_str", "state": "live", "parent": "t8", "labels": {"herdr.task": "jcv-ops#2"}, "status": {"app": "codex", "state": "blocked", "kind": "permission"}, "status_ms": "12345"},
                     "t_bool": {"address": "t_bool", "state": "live", "parent": "t8", "labels": {"herdr.task": "jcv-ops#3"}, "status": {"app": "codex", "state": "blocked", "kind": "permission"}, "status_ms": True},
@@ -2634,7 +2635,7 @@ class WorkerStuckTests(unittest.TestCase):
                     {"address": "t1", "agent": "antigravity", "state": "live", "status": "blocked", "parent": "t8"},
                 ]
                 get_map = {
-                    "t8": {"address": "t8", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "done"}},
+                    "t8": {"address": "t8", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "done"}, "foreground": {"name": "claude", "argv": ["claude"]}},
                     "t1": {"address": "t1", "state": "live", "parent": "t8", "labels": {"herdr.task": "jcv-ops#11"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": old_ms},
                 }
                 hc_cmd = self._make_fake_hc(ls_data, get_map)
@@ -2793,16 +2794,16 @@ class WorkerStuckTests(unittest.TestCase):
                     {"address": "t2", "agent": "antigravity", "state": "live", "status": "blocked", "parent": "t8"},
                 ]
                 get_map = {
-                    "t8": {"address": "t8", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "done"}},
+                    "t8": {"address": "t8", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "done"}, "foreground": {"name": "claude", "argv": ["claude"]}},
                     "t1": {"address": "t1", "state": "live", "parent": "t8", "labels": {"herdr.task": "jcv-ops#1"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": old_ms},
                     "t2": {"address": "t2", "state": "live", "parent": "t8", "labels": {"herdr.task": "jcv-ops#2"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": old_ms + 1000},
                 }
-                # Advance monotonic past 180s after first get
-                ticks = iter([0.0, 1.0, 2.0, 200.0, 200.0, 200.0])
+                # Advance monotonic past 30s detect budget after first get
+                ticks = iter([0.0, 1.0, 2.0, 35.0, 35.0, 35.0])
                 hc_cmd = self._make_fake_hc(ls_data, get_map)
-                res = self._run(cfg, root, now, vols, services, hc_cmd, monotonic_fn=lambda: next(ticks, 200.0))
+                res = self._run(cfg, root, now, vols, services, hc_cmd, monotonic_fn=lambda: next(ticks, 35.0))
                 self.assertTrue(res["worker_stuck"]["incomplete"])
-                self.assertIn("total_budget_exceeded", res["worker_stuck"]["errors"])
+                self.assertIn("detect_budget_exceeded", res["worker_stuck"]["errors"])
                 self.assertEqual(res["worker_stuck"]["candidates_checked"], 1)
         finally:
             gw_srv.shutdown()
@@ -2865,14 +2866,14 @@ class WorkerStuckTests(unittest.TestCase):
                     {"address": "t2", "agent": "antigravity", "state": "live", "status": "blocked", "parent": "t8"},
                 ]
                 get_map = {
-                    "t8": {"address": "t8", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "done"}},
+                    "t8": {"address": "t8", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "done"}, "foreground": {"name": "claude", "argv": ["claude"]}},
                     "t1": {"address": "t1", "state": "live", "parent": "t8", "labels": {"herdr.task": "jcv-ops#11"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": old_ms},
                     "t2": {"address": "t2", "state": "live", "parent": "t8", "labels": {"herdr.task": "jcv-ops#12"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": old_ms + 1000},
                 }
 
                 def mutate_between_phases(api_base, token, chat_id, text, timeout=10):
                     # Coordinator drops to zsh, and t2 unblocks before Phase 2!
-                    get_map["t8"] = {"address": "t8", "state": "live", "parent": None, "labels": {}, "status": None, "foreground": {"name": "zsh"}}
+                    get_map["t8"] = {"address": "t8", "state": "live", "parent": None, "labels": {}, "status": None, "foreground": {"name": "zsh", "argv": ["/bin/zsh", "-l"]}}
                     get_map["t2"]["status"] = {"app": "antigravity", "state": "working"}
                     return {"ok": True, "status": 200}
 
@@ -2903,7 +2904,7 @@ class WorkerStuckTests(unittest.TestCase):
                     {"address": "t1", "agent": "antigravity", "state": "live", "status": "blocked", "parent": "t8"},
                 ]
                 get_map = {
-                    "t8": {"address": "t8", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "done"}},
+                    "t8": {"address": "t8", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "done"}, "foreground": {"name": "claude", "argv": ["claude"]}},
                     "t1": {"address": "t1", "state": "live", "parent": "t8", "labels": {"herdr.task": "jcv-ops#11"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": old_ms},
                 }
 
@@ -2956,13 +2957,13 @@ class WorkerStuckTests(unittest.TestCase):
                     {"address": "t2", "agent": "antigravity", "state": "live", "status": "blocked", "parent": "t_err"},
                 ]
                 get_map = {
-                    "t8": {"address": "t8", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "done"}},
+                    "t8": {"address": "t8", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "done"}, "foreground": {"name": "claude", "argv": ["claude"]}},
                     "t1": {"address": "t1", "state": "live", "parent": "t8", "labels": {"herdr.task": "jcv-ops"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": old_ms},
                     "t2": {"address": "t2", "state": "live", "parent": "t_err", "labels": {"herdr.task": "jcv-ops#2"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": old_ms + 1000},
                     "t_err": subprocess.TimeoutExpired(["hc", "get"], 10),
                 }
-                # Phase 1 consumes 100s (remaining=80s < 90s)
-                ticks = iter([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 100.0, 100.0, 100.0, 100.0, 100.0])
+                # Phase 1 consumes 10s (< 30s detect budget), leaving remaining=80s < 90s in Phase 2
+                ticks = iter([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 10.0, 100.0, 100.0, 100.0, 100.0, 100.0])
                 hc_cmd = self._make_fake_hc(ls_data, get_map, calls_log=calls)
                 res = self._run(cfg, root, now, vols, services, hc_cmd, monotonic_fn=lambda: next(ticks, 100.0))
                 ws = res["worker_stuck"]
@@ -2996,57 +2997,110 @@ class WorkerStuckTests(unittest.TestCase):
                 calls = []
                 ls_data = [
                     {"address": "t_script", "agent": "claude-code", "state": "live", "status": "done"},
+                    {"address": "t_semver", "agent": "claude-code", "state": "live", "status": "done"},
+                    {"address": "t_direct", "agent": "codex", "state": "live", "status": "idle"},
                     {"address": "t_zsh", "agent": "zsh", "state": "live"},
                     {"address": "t_stale", "agent": "claude-code", "state": "live", "status": "done"},
                     {"address": "t_dashc", "agent": "claude-code", "state": "live", "status": "done"},
+                    {"address": "t_rcfile", "agent": "claude-code", "state": "live", "status": "done"},
+                    {"address": "t_initfile", "agent": "claude-code", "state": "live", "status": "done"},
+                    {"address": "t_bash_O", "agent": "claude-code", "state": "live", "status": "done"},
+                    {"address": "t_emulate", "agent": "claude-code", "state": "live", "status": "done"},
+                    {"address": "t_fish_C", "agent": "claude-code", "state": "live", "status": "done"},
+                    {"address": "t_missing_fg", "agent": "claude-code", "state": "live", "status": "done"},
+                    {"address": "t_bad_fg", "agent": "claude-code", "state": "live", "status": "done"},
+                    {"address": "t_noname", "agent": "claude-code", "state": "live", "status": "done"},
                     {"address": "t_noargv", "agent": "claude-code", "state": "live", "status": "done"},
+                    {"address": "t_ssh", "agent": "claude-code", "state": "live", "status": "done"},
+                    {"address": "t_tmux", "agent": "claude-code", "state": "live", "status": "done"},
+                    {"address": "t_py", "agent": "claude-code", "state": "live", "status": "done"},
                     {"address": "t_nostatus", "agent": "claude-code", "state": "live"},
                     {"address": "w_ok", "agent": "antigravity", "state": "live", "status": "blocked", "parent": "t_script"},
+                    {"address": "w_semver", "agent": "antigravity", "state": "live", "status": "blocked", "parent": "t_semver"},
+                    {"address": "w_direct", "agent": "antigravity", "state": "live", "status": "blocked", "parent": "t_direct"},
                     {"address": "w_zsh", "agent": "antigravity", "state": "live", "status": "blocked", "parent": "t_zsh"},
                     {"address": "w_stale", "agent": "antigravity", "state": "live", "status": "blocked", "parent": "t_stale"},
                     {"address": "w_dashc", "agent": "antigravity", "state": "live", "status": "blocked", "parent": "t_dashc"},
+                    {"address": "w_rcfile", "agent": "antigravity", "state": "live", "status": "blocked", "parent": "t_rcfile"},
+                    {"address": "w_initfile", "agent": "antigravity", "state": "live", "status": "blocked", "parent": "t_initfile"},
+                    {"address": "w_bash_O", "agent": "antigravity", "state": "live", "status": "blocked", "parent": "t_bash_O"},
+                    {"address": "w_emulate", "agent": "antigravity", "state": "live", "status": "blocked", "parent": "t_emulate"},
+                    {"address": "w_fish_C", "agent": "antigravity", "state": "live", "status": "blocked", "parent": "t_fish_C"},
+                    {"address": "w_missing_fg", "agent": "antigravity", "state": "live", "status": "blocked", "parent": "t_missing_fg"},
+                    {"address": "w_bad_fg", "agent": "antigravity", "state": "live", "status": "blocked", "parent": "t_bad_fg"},
+                    {"address": "w_noname", "agent": "antigravity", "state": "live", "status": "blocked", "parent": "t_noname"},
                     {"address": "w_noargv", "agent": "antigravity", "state": "live", "status": "blocked", "parent": "t_noargv"},
+                    {"address": "w_ssh", "agent": "antigravity", "state": "live", "status": "blocked", "parent": "t_ssh"},
+                    {"address": "w_tmux", "agent": "antigravity", "state": "live", "status": "blocked", "parent": "t_tmux"},
+                    {"address": "w_py", "agent": "antigravity", "state": "live", "status": "blocked", "parent": "t_py"},
                     {"address": "w_nostatus", "agent": "antigravity", "state": "live", "status": "blocked", "parent": "t_nostatus"},
                 ]
                 get_map = {
-                    # Real t8-t12 shape: script-wrapped bash + status.app=claude-code, state=done -> QUALIFIED
+                    # Allowed shape 1: shell + 2-elem [shell, /abs/path] (real t8-t12)
                     "t_script": {"address": "t_script", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "done"}, "foreground": {"name": "bash", "argv": ["sh", "/volumes/jcv/podcast.sh"]}},
-                    # Real t3 shape: zsh -l, status=null -> DISQUALIFIED
+                    # Allowed shape 2: semver name + argv[0] claude (real t1fy)
+                    "t_semver": {"address": "t_semver", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "done"}, "foreground": {"name": "2.1.340", "argv": ["/opt/bin/claude", "--model", "opus"]}},
+                    # Allowed shape 3: claude/codex/agy direct
+                    "t_direct": {"address": "t_direct", "state": "live", "parent": None, "labels": {}, "status": {"app": "codex", "state": "idle"}, "foreground": {"name": "codex", "argv": ["codex"]}},
+                    # Disallowed shapes
                     "t_zsh": {"address": "t_zsh", "state": "live", "parent": None, "labels": {}, "status": None, "foreground": {"name": "zsh", "argv": ["/bin/zsh", "-l"]}},
-                    # Stale status=done after returning to zsh -l -> DISQUALIFIED
                     "t_stale": {"address": "t_stale", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "done"}, "foreground": {"name": "zsh", "argv": ["/bin/zsh", "-l"]}},
-                    # sh -c / bash -lc -> DISQUALIFIED
                     "t_dashc": {"address": "t_dashc", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "done"}, "foreground": {"name": "bash", "argv": ["sh", "-c", "claude"]}},
-                    # Missing argv -> DISQUALIFIED
+                    "t_rcfile": {"address": "t_rcfile", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "done"}, "foreground": {"name": "bash", "argv": ["bash", "--rcfile", "/x/rc"]}},
+                    "t_initfile": {"address": "t_initfile", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "done"}, "foreground": {"name": "bash", "argv": ["bash", "--init-file", "/x/rc", "-i"]}},
+                    "t_bash_O": {"address": "t_bash_O", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "done"}, "foreground": {"name": "bash", "argv": ["bash", "-O", "extglob"]}},
+                    "t_emulate": {"address": "t_emulate", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "done"}, "foreground": {"name": "zsh", "argv": ["zsh", "--emulate", "sh"]}},
+                    "t_fish_C": {"address": "t_fish_C", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "done"}, "foreground": {"name": "fish", "argv": ["fish", "-C", "source x"]}},
+                    "t_missing_fg": {"address": "t_missing_fg", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "done"}},
+                    "t_bad_fg": {"address": "t_bad_fg", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "done"}, "foreground": "bash"},
+                    "t_noname": {"address": "t_noname", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "done"}, "foreground": {"argv": ["claude"]}},
                     "t_noargv": {"address": "t_noargv", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "done"}, "foreground": {"name": "bash"}},
-                    # status=None despite ls agent=claude-code -> DISQUALIFIED
+                    "t_ssh": {"address": "t_ssh", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "done"}, "foreground": {"name": "ssh", "argv": ["ssh", "host"]}},
+                    "t_tmux": {"address": "t_tmux", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "done"}, "foreground": {"name": "tmux", "argv": ["tmux"]}},
+                    "t_py": {"address": "t_py", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "done"}, "foreground": {"name": "python3", "argv": ["python3", "/tmp/x.py"]}},
                     "t_nostatus": {"address": "t_nostatus", "state": "live", "parent": None, "labels": {}, "status": None, "foreground": {"name": "bash", "argv": ["sh", "/volumes/jcv/podcast.sh"]}},
                     "w_ok": {"address": "w_ok", "state": "live", "parent": "t_script", "labels": {"herdr.task": "jcv-ops#1"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": old_ms},
-                    "w_zsh": {"address": "w_zsh", "state": "live", "parent": "t_zsh", "labels": {"herdr.task": "jcv-ops#2"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": old_ms + 1},
-                    "w_stale": {"address": "w_stale", "state": "live", "parent": "t_stale", "labels": {"herdr.task": "jcv-ops#3"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": old_ms + 2},
-                    "w_dashc": {"address": "w_dashc", "state": "live", "parent": "t_dashc", "labels": {"herdr.task": "jcv-ops#4"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": old_ms + 3},
-                    "w_noargv": {"address": "w_noargv", "state": "live", "parent": "t_noargv", "labels": {"herdr.task": "jcv-ops#5"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": old_ms + 4},
-                    "w_nostatus": {"address": "w_nostatus", "state": "live", "parent": "t_nostatus", "labels": {"herdr.task": "jcv-ops#6"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": old_ms + 5},
+                    "w_semver": {"address": "w_semver", "state": "live", "parent": "t_semver", "labels": {"herdr.task": "jcv-ops#2"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": old_ms + 1},
+                    "w_direct": {"address": "w_direct", "state": "live", "parent": "t_direct", "labels": {"herdr.task": "jcv-ops#3"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": old_ms + 2},
+                    "w_zsh": {"address": "w_zsh", "state": "live", "parent": "t_zsh", "labels": {"herdr.task": "jcv-ops#4"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": old_ms + 3},
+                    "w_stale": {"address": "w_stale", "state": "live", "parent": "t_stale", "labels": {"herdr.task": "jcv-ops#5"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": old_ms + 4},
+                    "w_dashc": {"address": "w_dashc", "state": "live", "parent": "t_dashc", "labels": {"herdr.task": "jcv-ops#6"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": old_ms + 5},
+                    "w_rcfile": {"address": "w_rcfile", "state": "live", "parent": "t_rcfile", "labels": {"herdr.task": "jcv-ops#7"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": old_ms + 6},
+                    "w_initfile": {"address": "w_initfile", "state": "live", "parent": "t_initfile", "labels": {"herdr.task": "jcv-ops#8"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": old_ms + 7},
+                    "w_bash_O": {"address": "w_bash_O", "state": "live", "parent": "t_bash_O", "labels": {"herdr.task": "jcv-ops#9"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": old_ms + 8},
+                    "w_emulate": {"address": "w_emulate", "state": "live", "parent": "t_emulate", "labels": {"herdr.task": "jcv-ops#10"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": old_ms + 9},
+                    "w_fish_C": {"address": "w_fish_C", "state": "live", "parent": "t_fish_C", "labels": {"herdr.task": "jcv-ops#11"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": old_ms + 10},
+                    "w_missing_fg": {"address": "w_missing_fg", "state": "live", "parent": "t_missing_fg", "labels": {"herdr.task": "jcv-ops#12"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": old_ms + 11},
+                    "w_bad_fg": {"address": "w_bad_fg", "state": "live", "parent": "t_bad_fg", "labels": {"herdr.task": "jcv-ops#13"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": old_ms + 12},
+                    "w_noname": {"address": "w_noname", "state": "live", "parent": "t_noname", "labels": {"herdr.task": "jcv-ops#14"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": old_ms + 13},
+                    "w_noargv": {"address": "w_noargv", "state": "live", "parent": "t_noargv", "labels": {"herdr.task": "jcv-ops#15"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": old_ms + 14},
+                    "w_ssh": {"address": "w_ssh", "state": "live", "parent": "t_ssh", "labels": {"herdr.task": "jcv-ops#16"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": old_ms + 15},
+                    "w_tmux": {"address": "w_tmux", "state": "live", "parent": "t_tmux", "labels": {"herdr.task": "jcv-ops#17"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": old_ms + 16},
+                    "w_py": {"address": "w_py", "state": "live", "parent": "t_py", "labels": {"herdr.task": "jcv-ops#18"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": old_ms + 17},
+                    "w_nostatus": {"address": "w_nostatus", "state": "live", "parent": "t_nostatus", "labels": {"herdr.task": "jcv-ops#19"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": old_ms + 18},
                 }
 
-                # Also verify direct helper edge cases
-                self.assertTrue(PW._is_shell_script_wrapper(["bash", "-e", "/tmp/run.sh"]))
-                self.assertTrue(PW._is_shell_script_wrapper(["sh", "--", "/tmp/run.sh"]))
-                self.assertFalse(PW._is_shell_script_wrapper(["bash", "-lc", "claude"]))
-                self.assertFalse(PW._is_shell_script_wrapper(["sh", "-s", "/tmp/run.sh"]))
-                self.assertFalse(PW._is_shell_script_wrapper(["sh"]))
-                self.assertFalse(PW._is_shell_script_wrapper("sh /tmp/run.sh"))
+                # Also verify strict allowlist helper edge cases
+                self.assertEqual(PW._is_allowed_coordinator_foreground({"name": "agy", "argv": ["agy"]}), (True, "ok"))
+                self.assertEqual(PW._is_allowed_coordinator_foreground({"name": "2.1.340", "argv": ["/opt/python3"]}), (False, "foreground_unrecognized"))
+                self.assertEqual(PW._is_allowed_coordinator_foreground({"name": "bash", "argv": ["bash", "-e", "/tmp/run.sh"]}), (False, "foreground_shell:bash"))
+                self.assertEqual(PW._is_allowed_coordinator_foreground({"name": "sh", "argv": ["sh", "rel.sh"]}), (False, "foreground_shell:sh"))
 
                 hc_cmd = self._make_fake_hc(ls_data, get_map, calls_log=calls)
                 res = self._run(cfg, root, now, vols, services, hc_cmd)
                 send_calls = [c for c in calls if c[0][0] == "send"]
-                self.assertEqual(len(send_calls), 1)
-                self.assertEqual(send_calls[0][0][1], "t_script")
-                self.assertIn("w_ok", send_calls[0][0][2])
+                self.assertEqual([c[0][1] for c in send_calls], ["t_script", "t_semver", "t_direct"])
+                for _, text in [c[0][1:] for c in send_calls]:
+                    self.assertNotIn("`", text)
 
                 by_addr = {item["address"]: item for item in res["worker_stuck"]["notified"]}
-                self.assertEqual(by_addr["w_ok"]["coordinator_status"], "sent")
-                for bad_worker in ("w_zsh", "w_stale", "w_dashc", "w_noargv", "w_nostatus"):
+                for ok_w in ("w_ok", "w_semver", "w_direct"):
+                    self.assertEqual(by_addr[ok_w]["coordinator_status"], "sent")
+                for bad_worker in (
+                    "w_zsh", "w_stale", "w_dashc", "w_rcfile", "w_initfile", "w_bash_O",
+                    "w_emulate", "w_fish_C", "w_missing_fg", "w_bad_fg", "w_noname",
+                    "w_noargv", "w_ssh", "w_tmux", "w_py", "w_nostatus",
+                ):
                     self.assertEqual(by_addr[bad_worker]["coordinator_status"], "no_coordinator")
 
                 # Phase 2 re-check must also run the same wrapper/shell check when t_script drops to zsh -l
@@ -3142,6 +3196,148 @@ class WorkerStuckTests(unittest.TestCase):
                 inbox_lines2 = [ln for ln in ha_inbox.read_text(encoding="utf-8").splitlines() if ln.startswith("- ")]
                 self.assertEqual(len(inbox_lines2), 3)
                 self.assertIn("主控 t8 目前也停住了（blocked", inbox_lines2[2])
+        finally:
+            gw_srv.shutdown()
+            gw_srv.server_close()
+
+    def test_r3_regressions_m1_m2_m3_m4_m6_and_fresh_now(self):
+        gw_srv, _ = start_gateway_server()
+        try:
+            with _isolated_temp_dir() as tmp:
+                root = Path(tmp)
+                t0 = datetime(2026, 12, 11, 13, 0, tzinfo=timezone.utc)
+                cfg, ha_inbox, vols, services = self._setup_env(root, t0, gw_port=gw_srv.server_port)
+                old_ms = int((t0 - timedelta(minutes=20)).timestamp() * 1000)
+
+                # m-1: Round 1 blocked coordinator -> Round 2 parent_fetch_failed must NOT write 找不到主控
+                ls_m1 = [
+                    {"address": "t8", "agent": "claude-code", "state": "live", "status": "blocked"},
+                    {"address": "t1", "agent": "antigravity", "state": "live", "status": "blocked", "parent": "t8"},
+                ]
+                get_m1 = {
+                    "t8": {"address": "t8", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "blocked", "kind": "permission"}, "foreground": {"name": "claude", "argv": ["claude"]}},
+                    "t1": {"address": "t1", "state": "live", "parent": "t8", "labels": {"herdr.task": "jcv-ops#1"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": old_ms},
+                }
+                hc_m1 = self._make_fake_hc(ls_m1, get_m1)
+                self._run(cfg, root, t0, vols, services, hc_m1)
+                get_m1["t8"] = subprocess.TimeoutExpired(["hc", "get"], 10)
+                r_m1 = self._run(cfg, root, t0 + timedelta(minutes=15), vols, services, hc_m1)
+                self.assertEqual(r_m1["worker_stuck"]["notified"][0]["coordinator_status"], "parent_fetch_failed")
+                self.assertEqual(r_m1["worker_stuck"]["notified"][0]["ha_inbox_status"], "already_appended")
+                self.assertEqual(len([ln for ln in ha_inbox.read_text(encoding="utf-8").splitlines() if ln.startswith("- ")]), 1)
+
+                # m-2: Round 1 fail -> Round 2 timeout + HA write fails -> Round 3 retries HA with 逾時/不確定 and NO extra send
+                ha_inbox.write_text("# HA Inbox\n", encoding="utf-8")
+                (root / "state" / "worker-stuck-state.json").unlink()
+                send_mode = {"mode": "fail"}
+                calls_m2 = []
+                get_m2 = {
+                    "t8": {"address": "t8", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "done"}, "foreground": {"name": "claude", "argv": ["claude"]}},
+                    "t1": {"address": "t1", "state": "live", "parent": "t8", "labels": {"herdr.task": "jcv-ops#2"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": old_ms},
+                }
+
+                def send_beh(addr, text):
+                    if send_mode["mode"] == "fail":
+                        return (1, "", "err")
+                    if send_mode["mode"] == "timeout":
+                        raise subprocess.TimeoutExpired(["hc", "send"], 90)
+                    return (0, '{"turn":1}', "")
+
+                hc_m2 = self._make_fake_hc(ls_m1, get_m2, send_behavior=send_beh, calls_log=calls_m2)
+                self._run(cfg, root, t0, vols, services, hc_m2)
+                send_mode["mode"] = "timeout"
+                ha_inbox.unlink()
+                r_m2_2 = self._run(cfg, root, t0 + timedelta(minutes=15), vols, services, hc_m2)
+                self.assertEqual(r_m2_2["worker_stuck"]["notified"][0]["coordinator_status"], "uncertain")
+                self.assertTrue(r_m2_2["worker_stuck"]["notified"][0]["ha_inbox_status"].startswith("failed:"))
+                ha_inbox.write_text("# HA Inbox\n", encoding="utf-8")
+                sends_before = len([c for c in calls_m2 if c[0][0] == "send"])
+                r_m2_3 = self._run(cfg, root, t0 + timedelta(minutes=30), vols, services, hc_m2)
+                self.assertEqual(len([c for c in calls_m2 if c[0][0] == "send"]), sends_before)
+                self.assertEqual(r_m2_3["worker_stuck"]["notified"][0]["ha_inbox_status"], "appended")
+                self.assertIn("逾時", ha_inbox.read_text(encoding="utf-8").splitlines()[-1])
+
+                # m-4: Round 1 send succeeds + HA fails -> Round 2 coord becomes zsh -> HA shows t8, NOT None
+                ha_inbox.unlink()
+                (root / "state" / "worker-stuck-state.json").unlink()
+                send_mode["mode"] = "ok"
+                self._run(cfg, root, t0, vols, services, hc_m2)
+                ha_inbox.write_text("# HA Inbox\n", encoding="utf-8")
+                get_m2["t8"] = {"address": "t8", "state": "live", "parent": None, "labels": {}, "status": None, "foreground": {"name": "zsh", "argv": ["/bin/zsh", "-l"]}}
+                self._run(cfg, root, t0 + timedelta(minutes=15), vols, services, hc_m2)
+                last_m4 = ha_inbox.read_text(encoding="utf-8").splitlines()[-1]
+                self.assertIn("先前已通知主控 t8", last_m4)
+                self.assertNotIn("None", last_m4)
+
+                # m-3: Recompute remaining budget right before hc send after Phase 2 hc get eats time
+                (root / "state" / "worker-stuck-state.json").unlink()
+                get_m2["t8"] = {"address": "t8", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "done"}, "foreground": {"name": "claude", "argv": ["claude"]}}
+                calls_m3 = []
+                hc_m3 = self._make_fake_hc(ls_m1, get_m2, calls_log=calls_m3)
+                ticks_m3 = iter([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 50.0, 50.0, 51.0, 52.0, 150.0, 150.0, 150.0])
+                r_m3 = self._run(cfg, root, t0, vols, services, hc_m3, monotonic_fn=lambda: next(ticks_m3, 150.0))
+                self.assertIn("send_budget_deferred", r_m3["worker_stuck"]["errors"])
+                self.assertFalse(any(c[0][0] == "send" for c in calls_m3))
+                self.assertEqual(r_m3["worker_stuck"]["notified"][0]["coordinator_status"], "deferred")
+
+                # m-6: Mid-loop state_save_failed stops sending subsequent events + fresh now avoids false future_status_ms
+                (root / "state" / "worker-stuck-state.json").unlink()
+                ls_m6 = [
+                    {"address": "t8", "agent": "claude-code", "state": "live", "status": "done"},
+                    {"address": "t1", "agent": "antigravity", "state": "live", "status": "blocked", "parent": "t8"},
+                    {"address": "t2", "agent": "antigravity", "state": "live", "status": "blocked", "parent": "t8"},
+                ]
+                get_m6 = {
+                    "t8": {"address": "t8", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "done"}, "foreground": {"name": "claude", "argv": ["claude"]}},
+                    "t1": {"address": "t1", "state": "live", "parent": "t8", "labels": {"herdr.task": "jcv-ops#1"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": old_ms},
+                    "t2": {"address": "t2", "state": "live", "parent": "t8", "labels": {"herdr.task": "jcv-ops#2"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": old_ms + 1000},
+                }
+                calls_m6 = []
+                hc_m6 = self._make_fake_hc(ls_m6, get_m6, calls_log=calls_m6)
+                orig_save = PW.save_worker_stuck_state
+                save_calls = {"n": 0}
+
+                def flaky_save(path, st):
+                    save_calls["n"] += 1
+                    if save_calls["n"] == 2:
+                        raise OSError("disk full")
+                    return orig_save(path, st)
+
+                with mock.patch.object(PW, "save_worker_stuck_state", side_effect=flaky_save):
+                    r_m6 = self._run(cfg, root, t0, vols, services, hc_m6)
+                self.assertEqual(len([c for c in calls_m6 if c[0][0] == "send"]), 1)
+                self.assertTrue(any(e.startswith("state_save_failed:") for e in r_m6["worker_stuck"]["errors"]))
+
+                # Fresh now=None in run_once handles status_ms created 1s after run_once started
+                (root / "state" / "worker-stuck-state.json").unlink()
+                t_start = PW.utc_now()
+                real_now_ms = int((t_start + timedelta(seconds=1)).timestamp() * 1000)
+                ls_fn = [
+                    {"address": "t8", "agent": "claude-code", "state": "live", "status": "done"},
+                    {"address": "t1", "agent": "antigravity", "state": "live", "status": "blocked", "parent": "t8"},
+                ]
+                get_fn = {
+                    "t8": {"address": "t8", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "done"}, "foreground": {"name": "claude", "argv": ["claude"]}},
+                    "t1": {"address": "t1", "state": "live", "parent": "t8", "labels": {"herdr.task": "jcv-ops#1"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": real_now_ms},
+                }
+                utc_seq = iter([t_start, t_start + timedelta(seconds=2), t_start + timedelta(seconds=2)])
+                with mock.patch.object(PW, "utc_now", side_effect=lambda: next(utc_seq, t_start + timedelta(seconds=2))):
+                    r_fn = PW.run_once(
+                        cfg,
+                        now=None,
+                        check_only=True,
+                        uid=501,
+                        run_cmd=make_fake_launchctl(services),
+                        statvfs_fn=lambda p: vols[str(p)],
+                        ismount_fn=lambda p: True,
+                        exists_fn=lambda p: True,
+                        osascript_sender=lambda t, b: True,
+                        sample_caches_fn=lambda now=None, primary_metrics=None: {"at_utc": PW.format_iso_utc(now), "free_bytes": primary_metrics["avail_bytes"]},
+                        hc_run_cmd=self._make_fake_hc(ls_fn, get_fn),
+                        core_running_fn=lambda sock: ("running", None),
+                    )
+                self.assertEqual(r_fn["worker_stuck"]["errors"], [])
+                self.assertEqual(len(r_fn["worker_stuck"]["below_threshold"]), 1)
         finally:
             gw_srv.shutdown()
             gw_srv.server_close()

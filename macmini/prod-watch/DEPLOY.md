@@ -363,11 +363,14 @@ PY
 3. **純唯讀＋動詞白名單＋AI 主控驗證**：
    - 子程序僅允許呼叫 `hc ls --json`、`hc get <address> --json`、`hc send <address> <text>`、`hc server status --json`；**禁止** `--force`、`hc keys`、`hc interrupt`、`hc kill` 等操作。
    - 只監控有 `parent` 且自己或上層有 `herdr.task` 標籤的施工／審查終端（主控本身不計）；預設 `min_minutes = 15`、`repeat_hours = 24`、`kinds = ["permission", "question"]`（亦包含沒有 `kind` 者；`auth` 與 agy `Approve plan` 只列於 `ignored` 不通知）。
-   - 沿 `parent` 往上最多 5 層（含循環防護）找到第一個無 `herdr.task` 標籤且 `state=live`、前景非 shell、且為 AI 助理（`claude-code`、`codex`、`antigravity`）之終端才以 `hc send` 通知；若為 `zsh` 等 shell 或找不到合格主控則**絕不呼叫 `hc send`**，於 `HA-inbox.md` 寫明「找不到主控」。
-   - 通知文字嚴格不放終端畫面內容、待執行指令或 `status.msg`，且位址／標籤均經白名單檢查。
+   - 沿 `parent` 往上最多 5 層（含循環防護）找到第一個無 `herdr.task` 標籤且同時符合下列白名單條件的主控終端，才以 `hc send` 通知：
+     - `state=live`，且 `status` 非 `null`、`status.app`（及若有提供的 `agent`）為 AI 助理（`claude-code`、`codex`、`antigravity`）。
+     - `foreground` 為包含非空 `name` 與全字串 `argv` 的物件，且符合三種已知形狀之一：(1) `name` 為 `claude`、`codex` 或 `agy`；(2) `name` 為 `X.Y.Z` 版本號且 `argv[0]` 檔名為 `claude`；(3) `name` 為 shell 且 `argv` 剛好兩個元素 `[shell, 絕對路徑]`（不帶任何選項、無換行）。其他前景（含互動 `zsh -l`、`-c`、`--rcfile`、`ssh`、`tmux`、`python` 或缺少 `foreground`）一律不合格。
+     - 若合格主控當下 `status.state` 為 `blocked` 或 `error`，不呼叫 `hc send`，於 `HA-inbox.md` 寫明主控也停住，待下輪主控恢復為 `idle`／`working`／`done` 時補送；若找不到合格主控則**絕不呼叫 `hc send`**，於 `HA-inbox.md` 寫明「找不到主控」。
+   - 通知文字嚴格不放終端畫面內容、待執行指令、反引號或 `status.msg`，且位址／標籤均經白名單檢查。
 4. **告警分流與失敗隔離**：
    - 卡住事件只送合格主控終端（逾時 90 秒）與 `HA-inbox.md`（使用 `O_APPEND|O_NOFOLLOW`、不加 `O_CREAT`，檔尾缺換行先補齊，台北時間格式），**不進 Telegram、不進 `issues`**。
-   - 先送完既有 disk／launchd／http／imap／hygiene 的 Telegram 與桌面通知，再執行 `hc send`，確保不被 `hc send`（最多約 60～90 秒）拖住。
+   - 先送完既有 disk／launchd／http／imap／hygiene 的 Telegram 與桌面通知，再執行 `hc send`，確保不被 `hc send`（最多約 60～90 秒）拖住；偵測階段上限為 **30 秒**（`hc` 卡住時其他告警最多延遲 30 秒），單次 `worker_stuck` 總預算為 **180 秒**。
    - 狀態獨立存於 `state_dir/worker-stuck-state.json`（`0600` 原子寫入，寫不進去則暫停送出並出 `worker_stuck:state_error`）；`hc` 連續 4 輪失敗才出 `worker_stuck:check_failed` 走既有 Telegram 告警與復原；單次巡檢總預算 180 秒。
 
 ### 正式機啟用／更新步驟（由 HA 執行）
