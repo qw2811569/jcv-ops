@@ -13,6 +13,7 @@ import io
 import json
 import os
 from pathlib import Path
+import socket
 import stat
 import subprocess
 import sys
@@ -248,6 +249,12 @@ class ConfigSanityTests(unittest.TestCase):
         self.assertIn("local.jcv.cd-puller", scheduled)
         self.assertEqual(cfg["http_checks"][0]["port"], 18201)
         self.assertEqual(cfg["disk"]["volumes"][0]["warn_pct"], 90.0)
+        ws = cfg["worker_stuck"]
+        self.assertEqual(ws["hc_bin"], "~/.local/bin/hc")
+        self.assertEqual(ws["min_minutes"], 15)
+        self.assertEqual(ws["repeat_hours"], 24)
+        self.assertEqual(ws["kinds"], ["permission", "question"])
+        self.assertEqual(ws["ha_inbox"], "/Volumes/JCV-Projects/tools/handoff/HA-inbox.md")
         hygiene = cfg["hygiene"]
         self.assertEqual(hygiene["interval_hours"], 6)
         self.assertEqual(hygiene["max_seconds"], 60)
@@ -1991,6 +1998,813 @@ class HygieneTests(unittest.TestCase):
         finally:
             tg_srv.shutdown()
             tg_srv.server_close()
+            gw_srv.shutdown()
+            gw_srv.server_close()
+
+
+class WorkerStuckTests(unittest.TestCase):
+    def _setup_env(self, root, now, tg_port=9, gw_port=18201, with_ha_inbox=True):
+        cfg = make_base_config(root, port=gw_port, api_base=f"http://127.0.0.1:{tg_port}")
+        write_healthy_imap(root, now)
+        fake_hc_bin = root / "fake-hc"
+        fake_hc_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        os.chmod(str(fake_hc_bin), 0o755)
+        ha_inbox = root / "HA-inbox.md"
+        if with_ha_inbox:
+            ha_inbox.write_text("# HA Inbox\n", encoding="utf-8")
+        cfg["worker_stuck"] = {
+            "hc_bin": str(fake_hc_bin),
+            "min_minutes": 15,
+            "repeat_hours": 24,
+            "kinds": ["permission", "question"],
+            "ha_inbox": str(ha_inbox),
+            "hc_socket": str(root / "hc-fake.sock"),
+        }
+        vols = {
+            str(root / "vol-data"): make_statvfs(total_gib=200, used_gib=100, avail_gib=100),
+            str(root / "vol-projects"): make_statvfs(total_gib=500, used_gib=100, avail_gib=400),
+        }
+        services = {
+            "tw.jcv.course-site.gateway": {"pid": 100, "list_status": 0, "state": "running", "runs": 1, "print_pid": 100, "last_exit": "0"},
+            "tw.jcv.imap-backup": {"pid": None, "list_status": 0, "state": "not running", "runs": 1, "last_exit": "0"},
+        }
+        return cfg, ha_inbox, vols, services
+
+    def _make_fake_hc(self, ls_terminals, get_map, send_behavior=None, calls_log=None):
+        def runner(argv, timeout):
+            args = argv[1:]
+            if calls_log is not None:
+                calls_log.append((list(args), timeout))
+            if args == ["ls", "--json"]:
+                payload = ls_terminals() if callable(ls_terminals) else ls_terminals
+                if isinstance(payload, Exception):
+                    raise payload
+                if isinstance(payload, tuple):
+                    rc, out, err = payload
+                    return subprocess.CompletedProcess(argv, rc, out, err)
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"hidden_finished": 0, "terminals": payload}), "")
+            if len(args) == 3 and args[0] == "get" and args[2] == "--json":
+                addr = args[1]
+                doc = get_map(addr) if callable(get_map) else get_map.get(addr)
+                if isinstance(doc, Exception):
+                    raise doc
+                if isinstance(doc, tuple):
+                    rc, out, err = doc
+                    return subprocess.CompletedProcess(argv, rc, out, err)
+                if doc is None:
+                    return subprocess.CompletedProcess(argv, 3, "", '{"error":{"kind":"not_found"}}')
+                return subprocess.CompletedProcess(argv, 0, json.dumps(doc), "")
+            if len(args) == 3 and args[0] == "send":
+                addr, text = args[1], args[2]
+                if send_behavior is not None:
+                    res = send_behavior(addr, text)
+                    if isinstance(res, Exception):
+                        raise res
+                    if isinstance(res, tuple):
+                        rc, out, err = res
+                        return subprocess.CompletedProcess(argv, rc, out, err)
+                return subprocess.CompletedProcess(argv, 0, '{"turn":1}', "")
+            raise AssertionError(f"Disallowed fake hc call: {argv}")
+
+        return runner
+
+    def _run(self, cfg, root, now, vols, services, hc_run_cmd, core_running_fn=None, check_only=False, no_notify=False, telegram_sender=None, monotonic_fn=None):
+        kwargs = {
+            "now": now,
+            "check_only": check_only,
+            "no_notify": no_notify,
+            "uid": 501,
+            "run_cmd": make_fake_launchctl(services),
+            "statvfs_fn": lambda p: vols[str(p)],
+            "ismount_fn": lambda p: True,
+            "exists_fn": lambda p: True,
+            "osascript_sender": lambda t, b: True,
+            "sample_caches_fn": lambda now=None, primary_metrics=None: {"at_utc": PW.format_iso_utc(now), "free_bytes": primary_metrics["avail_bytes"]},
+            "hc_run_cmd": hc_run_cmd,
+            "core_running_fn": core_running_fn or (lambda sock: ("running", None)),
+        }
+        if telegram_sender is not None:
+            kwargs["telegram_sender"] = telegram_sender
+        if monotonic_fn is not None:
+            kwargs["monotonic_fn"] = monotonic_fn
+        return PW.run_once(cfg, **kwargs)
+
+    def test_missing_none_or_disabled_worker_stuck_skips_completely(self):
+        gw_srv, _ = start_gateway_server()
+        try:
+            with _isolated_temp_dir() as tmp:
+                root = Path(tmp)
+                now = datetime(2026, 12, 11, 13, 0, tzinfo=timezone.utc)
+                cfg, ha_inbox, vols, services = self._setup_env(root, now, gw_port=gw_srv.server_port)
+                calls = []
+                hc_cmd = self._make_fake_hc([], {}, calls_log=calls)
+
+                # Missing block
+                cfg_missing = dict(cfg)
+                del cfg_missing["worker_stuck"]
+                r1 = self._run(cfg_missing, root, now, vols, services, hc_cmd)
+                self.assertTrue(r1["ok"])
+                self.assertNotIn("worker_stuck", r1)
+
+                # None block
+                cfg_none = dict(cfg)
+                cfg_none["worker_stuck"] = None
+                r2 = self._run(cfg_none, root, now, vols, services, hc_cmd)
+                self.assertNotIn("worker_stuck", r2)
+
+                # enabled=False
+                cfg_off = dict(cfg)
+                cfg_off["worker_stuck"] = dict(cfg["worker_stuck"], enabled=False)
+                r3 = self._run(cfg_off, root, now, vols, services, hc_cmd)
+                self.assertNotIn("worker_stuck", r3)
+
+                self.assertEqual(calls, [])
+                self.assertFalse((root / "state" / "worker-stuck-state.json").exists())
+                self.assertEqual(ha_inbox.read_text(encoding="utf-8"), "# HA Inbox\n")
+        finally:
+            gw_srv.shutdown()
+            gw_srv.server_close()
+
+    def test_threshold_14m59s_vs_15m00s_and_no_dedupe_before_trigger(self):
+        gw_srv, _ = start_gateway_server()
+        try:
+            with _isolated_temp_dir() as tmp:
+                root = Path(tmp)
+                now = datetime(2026, 12, 11, 13, 0, tzinfo=timezone.utc)
+                cfg, ha_inbox, vols, services = self._setup_env(root, now, gw_port=gw_srv.server_port)
+                status_ms = int((now - timedelta(minutes=14, seconds=59)).timestamp() * 1000)
+                calls = []
+                ls_data = [
+                    {"address": "t8", "agent": "claude-code", "state": "live", "status": "done", "where": "jcv-ops / Claude Code"},
+                    {"address": "t1j4", "agent": "antigravity", "state": "live", "status": "blocked", "parent": "t8"},
+                ]
+                get_map = {
+                    "t8": {"address": "t8", "state": "live", "parent": None, "labels": {"where": "jcv-ops / Claude Code"}, "status": {"app": "claude-code", "state": "done"}, "foreground": {"name": "2.1.340"}},
+                    "t1j4": {"address": "t1j4", "state": "live", "parent": "t8", "labels": {"herdr.task": "Volumes-JCV-Projects-app-jcv-ops#11", "herdr.agent": "agy"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission", "msg": "Run this command? rm -rf /secret"}, "status_ms": status_ms},
+                }
+                hc_cmd = self._make_fake_hc(ls_data, get_map, calls_log=calls)
+
+                # 14m59s: must NOT notify
+                r0 = self._run(cfg, root, now, vols, services, hc_cmd)
+                self.assertEqual(r0["worker_stuck"]["stuck_count"], 0)
+                self.assertEqual(len(r0["worker_stuck"]["below_threshold"]), 1)
+                self.assertFalse(any(c[0][0] == "send" for c in calls))
+                self.assertEqual(ha_inbox.read_text(encoding="utf-8"), "# HA Inbox\n")
+
+                # 15m00s: must notify both coordinator and HA-inbox, without status.msg
+                r1 = self._run(cfg, root, now + timedelta(seconds=1), vols, services, hc_cmd)
+                self.assertEqual(r1["worker_stuck"]["stuck_count"], 1)
+                send_calls = [c for c in calls if c[0][0] == "send"]
+                self.assertEqual(len(send_calls), 1)
+                self.assertEqual(send_calls[0][0][1], "t8")
+                self.assertEqual(send_calls[0][1], 90.0)
+                sent_text = send_calls[0][0][2]
+                self.assertIn("t1j4", sent_text)
+                self.assertIn("jcv-ops#11", sent_text)
+                self.assertIn("15 分鐘", sent_text)
+                self.assertIn("t8", sent_text)
+                self.assertIn("hc read t1j4", sent_text)
+                self.assertIn("未替它按任何選項", sent_text)
+                self.assertIn("HA-inbox", sent_text)
+                self.assertNotIn("Run this command?", sent_text)
+                self.assertNotIn("/secret", sent_text)
+
+                inbox_text = ha_inbox.read_text(encoding="utf-8")
+                self.assertIn("2026-12-11 21:00｜prod-watch（自動）｜jcv-ops#11 t1j4｜", inbox_text)
+                self.assertNotIn("/secret", inbox_text)
+        finally:
+            gw_srv.shutdown()
+            gw_srv.server_close()
+
+    def test_auth_and_agy_approve_plan_ignored_while_question_and_none_kind_notify(self):
+        gw_srv, _ = start_gateway_server()
+        try:
+            with _isolated_temp_dir() as tmp:
+                root = Path(tmp)
+                now = datetime(2026, 12, 11, 13, 0, tzinfo=timezone.utc)
+                cfg, ha_inbox, vols, services = self._setup_env(root, now, gw_port=gw_srv.server_port)
+                old_ms = int((now - timedelta(minutes=20)).timestamp() * 1000)
+                calls = []
+                ls_data = [
+                    {"address": "t8", "agent": "codex", "state": "live", "status": "idle"},
+                    {"address": "t_auth", "agent": "antigravity", "state": "live", "status": "blocked", "parent": "t8"},
+                    {"address": "t_plan", "agent": "antigravity", "state": "live", "status": "blocked", "parent": "t8"},
+                    {"address": "t_q", "agent": "claude-code", "state": "live", "status": "blocked", "parent": "t8"},
+                    {"address": "t_nokind", "agent": "codex", "state": "live", "status": "blocked", "parent": "t8"},
+                ]
+                get_map = {
+                    "t8": {"address": "t8", "state": "live", "parent": None, "labels": {}, "status": {"app": "codex", "state": "idle"}},
+                    "t_auth": {"address": "t_auth", "state": "live", "parent": "t8", "labels": {"herdr.task": "jcv-ops#1"}, "status": {"app": "antigravity", "state": "blocked", "kind": "auth", "msg": "Sign in"}, "status_ms": old_ms},
+                    "t_plan": {"address": "t_plan", "state": "live", "parent": "t8", "labels": {"herdr.task": "jcv-ops#2", "herdr.agent": "agy"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission", "msg": "Approve plan"}, "status_ms": old_ms},
+                    "t_q": {"address": "t_q", "state": "live", "parent": "t8", "labels": {"herdr.task": "jcv-ops#3"}, "status": {"app": "claude-code", "state": "blocked", "kind": "question", "msg": "Pick option A/B"}, "status_ms": old_ms},
+                    "t_nokind": {"address": "t_nokind", "state": "live", "parent": "t8", "labels": {"herdr.task": "jcv-ops#4"}, "status": {"app": "codex", "state": "blocked", "msg": "Waiting"}, "status_ms": old_ms},
+                }
+                hc_cmd = self._make_fake_hc(ls_data, get_map, calls_log=calls)
+                res = self._run(cfg, root, now, vols, services, hc_cmd)
+                ws = res["worker_stuck"]
+                self.assertEqual(ws["stuck_count"], 2)
+                self.assertEqual({item["address"] for item in ws["stuck"]}, {"t_q", "t_nokind"})
+                self.assertEqual(
+                    {(item["address"], item["reason"]) for item in ws["ignored"]},
+                    {("t_auth", "auth"), ("t_plan", "agy_approve_plan")},
+                )
+                send_targets = [c[0][1] for c in calls if c[0][0] == "send"]
+                self.assertEqual(send_targets, ["t8", "t8"])
+                inbox_lines = [ln for ln in ha_inbox.read_text(encoding="utf-8").splitlines() if ln.startswith("- ")]
+                self.assertEqual(len(inbox_lines), 2)
+                inbox_joined = "\n".join(inbox_lines)
+                self.assertIn("jcv-ops#3 t_q", inbox_joined)
+                self.assertIn("jcv-ops#4 t_nokind", inbox_joined)
+        finally:
+            gw_srv.shutdown()
+            gw_srv.server_close()
+
+    def test_status_changed_after_ls_and_coordinator_self_blocked_skipped(self):
+        gw_srv, _ = start_gateway_server()
+        try:
+            with _isolated_temp_dir() as tmp:
+                root = Path(tmp)
+                now = datetime(2026, 12, 11, 13, 0, tzinfo=timezone.utc)
+                cfg, ha_inbox, vols, services = self._setup_env(root, now, gw_port=gw_srv.server_port)
+                old_ms = int((now - timedelta(minutes=30)).timestamp() * 1000)
+                calls = []
+                ls_data = [
+                    {"address": "t8", "agent": "claude-code", "state": "live", "status": "blocked"},
+                    {"address": "t_changed", "agent": "antigravity", "state": "live", "status": "blocked", "parent": "t8"},
+                    {"address": "t_plain", "agent": "claude-code", "state": "live", "status": "blocked", "parent": "t8"},
+                ]
+                get_map = {
+                    # Coordinator itself blocked (no parent) -> ignored
+                    "t8": {"address": "t8", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "blocked", "kind": "permission"}, "status_ms": old_ms},
+                    # Was blocked in ls, now working in get -> skipped
+                    "t_changed": {"address": "t_changed", "state": "live", "parent": "t8", "labels": {"herdr.task": "jcv-ops#11"}, "status": {"app": "antigravity", "state": "working"}, "status_ms": old_ms},
+                    # Has parent, but no herdr.task anywhere -> skipped
+                    "t_plain": {"address": "t_plain", "state": "live", "parent": "t8", "labels": {}, "status": {"app": "claude-code", "state": "blocked", "kind": "permission"}, "status_ms": old_ms},
+                }
+                hc_cmd = self._make_fake_hc(ls_data, get_map, calls_log=calls)
+                res = self._run(cfg, root, now, vols, services, hc_cmd)
+                self.assertEqual(res["worker_stuck"]["stuck_count"], 0)
+                self.assertEqual(res["worker_stuck"]["error_count"], 0)
+                self.assertFalse(any(c[0][0] == "send" for c in calls))
+                self.assertEqual(ha_inbox.read_text(encoding="utf-8"), "# HA Inbox\n")
+        finally:
+            gw_srv.shutdown()
+            gw_srv.server_close()
+
+    def test_parent_cycle_zsh_target_and_cross_worker_reviewer_chain(self):
+        gw_srv, _ = start_gateway_server()
+        try:
+            with _isolated_temp_dir() as tmp:
+                root = Path(tmp)
+                now = datetime(2026, 12, 11, 13, 0, tzinfo=timezone.utc)
+                cfg, ha_inbox, vols, services = self._setup_env(root, now, gw_port=gw_srv.server_port)
+                old_ms = int((now - timedelta(minutes=25)).timestamp() * 1000)
+                calls = []
+                ls_data = [
+                    {"address": "t_coord", "agent": "antigravity", "state": "live", "status": "idle"},
+                    {"address": "t_zsh", "agent": "zsh", "state": "live"},
+                    {"address": "t_cyc_a", "agent": "claude-code", "state": "live", "status": "blocked", "parent": "t_cyc_b"},
+                    {"address": "t_cyc_b", "agent": "claude-code", "state": "live", "status": "idle", "parent": "t_cyc_a"},
+                    {"address": "t_under_zsh", "agent": "claude-code", "state": "live", "status": "blocked", "parent": "t_zsh"},
+                    {"address": "t_worker", "agent": "codex", "state": "live", "status": "done", "parent": "t_coord"},
+                    {"address": "t_rev", "agent": "claude-code", "state": "live", "status": "blocked", "parent": "t_worker"},
+                ]
+                get_map = {
+                    "t_coord": {"address": "t_coord", "state": "live", "parent": None, "labels": {}, "status": {"app": "antigravity", "state": "idle"}},
+                    "t_zsh": {"address": "t_zsh", "state": "live", "parent": None, "labels": {}, "status": None, "foreground": {"name": "zsh"}},
+                    "t_cyc_a": {"address": "t_cyc_a", "state": "live", "parent": "t_cyc_b", "labels": {"herdr.task": "jcv-ops#5"}, "status": {"app": "claude-code", "state": "blocked", "kind": "permission"}, "status_ms": old_ms},
+                    "t_cyc_b": {"address": "t_cyc_b", "state": "live", "parent": "t_cyc_a", "labels": {"herdr.task": "jcv-ops#5"}, "status": {"app": "claude-code", "state": "idle"}},
+                    "t_under_zsh": {"address": "t_under_zsh", "state": "live", "parent": "t_zsh", "labels": {"herdr.task": "jcv-ops#6"}, "status": {"app": "claude-code", "state": "blocked", "kind": "permission"}, "status_ms": old_ms},
+                    "t_worker": {"address": "t_worker", "state": "live", "parent": "t_coord", "labels": {"herdr.task": "Volumes-JCV-Projects-app-jcv-ops#7"}, "status": {"app": "codex", "state": "done"}},
+                    "t_rev": {"address": "t_rev", "state": "live", "parent": "t_worker", "labels": {"herdr.role": "reviewer", "herdr.task": "Volumes-JCV-Projects-app-jcv-ops#7"}, "status": {"app": "claude-code", "state": "blocked", "kind": "question"}, "status_ms": old_ms + 1000},
+                }
+                hc_cmd = self._make_fake_hc(ls_data, get_map, calls_log=calls)
+                res = self._run(cfg, root, now, vols, services, hc_cmd)
+                ws = res["worker_stuck"]
+                self.assertEqual(ws["stuck_count"], 3)
+
+                # ONLY t_rev -> t_coord should receive hc send! NEVER t_zsh!
+                send_calls = [c for c in calls if c[0][0] == "send"]
+                self.assertEqual(len(send_calls), 1)
+                self.assertEqual(send_calls[0][0][1], "t_coord")
+                self.assertIn("t_rev", send_calls[0][0][2])
+                self.assertIn("jcv-ops#7", send_calls[0][0][2])
+
+                inbox_text = ha_inbox.read_text(encoding="utf-8")
+                lines = [ln for ln in inbox_text.splitlines() if ln.startswith("- ")]
+                self.assertEqual(len(lines), 3)
+                by_addr = {ln.split("｜")[2].split()[1]: ln for ln in lines}
+                self.assertIn("找不到主控", by_addr["t_cyc_a"])
+                self.assertIn("找不到主控", by_addr["t_under_zsh"])
+                self.assertIn("已通知主控 t_coord", by_addr["t_rev"])
+        finally:
+            gw_srv.shutdown()
+            gw_srv.server_close()
+
+    def test_dedupe_24h_repeat_and_new_status_ms_resets_timer(self):
+        gw_srv, _ = start_gateway_server()
+        try:
+            with _isolated_temp_dir() as tmp:
+                root = Path(tmp)
+                t0 = datetime(2026, 12, 11, 13, 0, tzinfo=timezone.utc)
+                cfg, ha_inbox, vols, services = self._setup_env(root, t0, gw_port=gw_srv.server_port)
+                dialog1_ms = int((t0 - timedelta(minutes=16)).timestamp() * 1000)
+                state_ref = {"status_ms": dialog1_ms}
+                calls = []
+                ls_data = [
+                    {"address": "t8", "agent": "claude-code", "state": "live", "status": "done"},
+                    {"address": "t1", "agent": "antigravity", "state": "live", "status": "blocked", "parent": "t8"},
+                ]
+
+                def get_map(addr):
+                    if addr == "t8":
+                        return {"address": "t8", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "done"}}
+                    return {"address": "t1", "state": "live", "parent": "t8", "labels": {"herdr.task": "jcv-ops#11"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": state_ref["status_ms"]}
+
+                hc_cmd = self._make_fake_hc(ls_data, get_map, calls_log=calls)
+
+                # T=0: notifies
+                self._run(cfg, root, t0, vols, services, hc_cmd)
+                self.assertEqual(len([c for c in calls if c[0][0] == "send"]), 1)
+
+                # T=+15m & T=+23h59m: no duplicate
+                self._run(cfg, root, t0 + timedelta(minutes=15), vols, services, hc_cmd)
+                self._run(cfg, root, t0 + timedelta(hours=23, minutes=59), vols, services, hc_cmd)
+                self.assertEqual(len([c for c in calls if c[0][0] == "send"]), 1)
+
+                # T=+24h00m: repeats once
+                self._run(cfg, root, t0 + timedelta(hours=24), vols, services, hc_cmd)
+                self.assertEqual(len([c for c in calls if c[0][0] == "send"]), 2)
+
+                # New dialog at T=+24h10m -> restarts 15m timer
+                t_new = t0 + timedelta(hours=24, minutes=10)
+                state_ref["status_ms"] = int(t_new.timestamp() * 1000)
+                self._run(cfg, root, t_new + timedelta(minutes=14), vols, services, hc_cmd)
+                self.assertEqual(len([c for c in calls if c[0][0] == "send"]), 2)
+                self._run(cfg, root, t_new + timedelta(minutes=15), vols, services, hc_cmd)
+                self.assertEqual(len([c for c in calls if c[0][0] == "send"]), 3)
+        finally:
+            gw_srv.shutdown()
+            gw_srv.server_close()
+
+    def test_partial_delivery_failure_retries_only_failed_side_and_send_timeout_uncertain(self):
+        gw_srv, _ = start_gateway_server()
+        try:
+            with _isolated_temp_dir() as tmp:
+                root = Path(tmp)
+                t0 = datetime(2026, 12, 11, 13, 0, tzinfo=timezone.utc)
+                cfg, ha_inbox, vols, services = self._setup_env(root, t0, gw_port=gw_srv.server_port)
+                old_ms = int((t0 - timedelta(minutes=20)).timestamp() * 1000)
+                send_mode = {"mode": "fail"}
+                calls = []
+                ls_data = [
+                    {"address": "t8", "agent": "claude-code", "state": "live", "status": "done"},
+                    {"address": "t1", "agent": "antigravity", "state": "live", "status": "blocked", "parent": "t8"},
+                ]
+                get_map = {
+                    "t8": {"address": "t8", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "done"}},
+                    "t1": {"address": "t1", "state": "live", "parent": "t8", "labels": {"herdr.task": "jcv-ops#11"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": old_ms},
+                }
+
+                def send_behavior(addr, text):
+                    m = send_mode["mode"]
+                    if m == "fail":
+                        return (1, "", "error")
+                    if m == "timeout":
+                        raise subprocess.TimeoutExpired(["hc", "send"], 90)
+                    return (0, '{"turn":1}', "")
+
+                hc_cmd = self._make_fake_hc(ls_data, get_map, send_behavior=send_behavior, calls_log=calls)
+
+                # Case A: coord fails, HA-inbox succeeds -> next round retries ONLY coord
+                r0 = self._run(cfg, root, t0, vols, services, hc_cmd)
+                self.assertEqual(r0["worker_stuck"]["notified"][0]["coordinator_status"], "failed")
+                self.assertEqual(r0["worker_stuck"]["notified"][0]["ha_inbox_status"], "appended")
+                ha_count_0 = len([ln for ln in ha_inbox.read_text(encoding="utf-8").splitlines() if ln.startswith("- ")])
+                self.assertEqual(ha_count_0, 1)
+
+                send_mode["mode"] = "ok"
+                r1 = self._run(cfg, root, t0 + timedelta(minutes=15), vols, services, hc_cmd)
+                self.assertEqual(r1["worker_stuck"]["notified"][0]["coordinator_status"], "sent")
+                self.assertEqual(r1["worker_stuck"]["notified"][0]["ha_inbox_status"], "already_appended")
+                ha_count_1 = len([ln for ln in ha_inbox.read_text(encoding="utf-8").splitlines() if ln.startswith("- ")])
+                self.assertEqual(ha_count_1, 1)
+
+                # Case B: coord succeeds, HA-inbox fails (removed temporarily) -> next round retries ONLY HA-inbox
+                old_ms_2 = int((t0 + timedelta(minutes=30) - timedelta(minutes=20)).timestamp() * 1000)
+                get_map["t1"]["status_ms"] = old_ms_2
+                ha_inbox.unlink()
+                sends_before = len([c for c in calls if c[0][0] == "send"])
+                r2 = self._run(cfg, root, t0 + timedelta(minutes=30), vols, services, hc_cmd)
+                self.assertEqual(r2["worker_stuck"]["notified"][0]["coordinator_status"], "sent")
+                self.assertTrue(r2["worker_stuck"]["notified"][0]["ha_inbox_status"].startswith("failed:"))
+                self.assertFalse(ha_inbox.exists())
+
+                ha_inbox.write_text("# HA Inbox\n", encoding="utf-8")
+                r3 = self._run(cfg, root, t0 + timedelta(minutes=45), vols, services, hc_cmd)
+                self.assertEqual(r3["worker_stuck"]["notified"][0]["coordinator_status"], "already_sent")
+                self.assertEqual(r3["worker_stuck"]["notified"][0]["ha_inbox_status"], "appended")
+                self.assertEqual(len([c for c in calls if c[0][0] == "send"]), sends_before + 1)
+
+                # Case C: hc send timeout -> recorded uncertain, NOT resent, HA-inbox clearly mentions 逾時/不確定
+                old_ms_3 = int((t0 + timedelta(hours=1) - timedelta(minutes=20)).timestamp() * 1000)
+                get_map["t1"]["status_ms"] = old_ms_3
+                send_mode["mode"] = "timeout"
+                r4 = self._run(cfg, root, t0 + timedelta(hours=1), vols, services, hc_cmd)
+                self.assertEqual(r4["worker_stuck"]["notified"][0]["coordinator_status"], "uncertain")
+                self.assertEqual(r4["worker_stuck"]["notified"][0]["ha_inbox_status"], "appended")
+                last_line = ha_inbox.read_text(encoding="utf-8").splitlines()[-1]
+                self.assertIn("逾時", last_line)
+                self.assertIn("不確定", last_line)
+
+                sends_after_timeout = len([c for c in calls if c[0][0] == "send"])
+                send_mode["mode"] = "ok"
+                r5 = self._run(cfg, root, t0 + timedelta(hours=1, minutes=15), vols, services, hc_cmd)
+                self.assertEqual(r5["worker_stuck"]["notified"], [])
+                self.assertEqual(len([c for c in calls if c[0][0] == "send"]), sends_after_timeout)
+        finally:
+            gw_srv.shutdown()
+            gw_srv.server_close()
+
+    def test_unwritable_state_blocks_notify_and_emits_state_error_to_telegram(self):
+        fake_token = "111111:WS_STATE_ERR"
+        fake_chat = "10203099"
+        tg_state = {"status": 200, "ok": True, "calls": []}
+        tg_srv, _ = start_telegram_server(fake_token, tg_state)
+        gw_srv, _ = start_gateway_server()
+        state_dir = None
+        try:
+            with _isolated_temp_dir() as tmp:
+                root = Path(tmp)
+                now = datetime(2026, 12, 11, 13, 0, tzinfo=timezone.utc)
+                cfg, ha_inbox, vols, services = self._setup_env(root, now, tg_port=tg_srv.server_port, gw_port=gw_srv.server_port)
+                (root / "runtime.env").write_text(
+                    f"TELEGRAM_ALERT_ENABLED=true\nTELEGRAM_BOT_TOKEN={fake_token}\nTELEGRAM_CHAT_ID={fake_chat}\n",
+                    encoding="utf-8",
+                )
+                state_dir = root / "state"
+                state_dir.mkdir(parents=True)
+                os.chmod(str(state_dir), 0o500)
+                old_ms = int((now - timedelta(minutes=20)).timestamp() * 1000)
+                calls = []
+                ls_data = [
+                    {"address": "t8", "agent": "claude-code", "state": "live", "status": "done"},
+                    {"address": "t1", "agent": "antigravity", "state": "live", "status": "blocked", "parent": "t8"},
+                ]
+                get_map = {
+                    "t8": {"address": "t8", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "done"}},
+                    "t1": {"address": "t1", "state": "live", "parent": "t8", "labels": {"herdr.task": "jcv-ops#11"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": old_ms},
+                }
+                hc_cmd = self._make_fake_hc(ls_data, get_map, calls_log=calls)
+                res = self._run(cfg, root, now, vols, services, hc_cmd)
+                self.assertIn("worker_stuck:state_error", res["issues"])
+                self.assertEqual(res["telegram"]["alert_status"], "sent")
+                self.assertFalse(any(c[0][0] == "send" for c in calls))
+                self.assertEqual(ha_inbox.read_text(encoding="utf-8"), "# HA Inbox\n")
+        finally:
+            if state_dir is not None and state_dir.exists():
+                os.chmod(str(state_dir), 0o700)
+            tg_srv.shutdown()
+            tg_srv.server_close()
+            gw_srv.shutdown()
+            gw_srv.server_close()
+
+    def test_broken_hc_4_failures_alert_recovery_and_existing_alerts_sent_first(self):
+        fake_token = "111111:WS_FAIL_4"
+        fake_chat = "10203098"
+        tg_state = {"status": 200, "ok": True, "calls": []}
+        tg_srv, _ = start_telegram_server(fake_token, tg_state)
+        gw_srv, _ = start_gateway_server()
+        try:
+            with _isolated_temp_dir() as tmp:
+                root = Path(tmp)
+                t0 = datetime(2026, 12, 11, 13, 0, tzinfo=timezone.utc)
+                cfg, ha_inbox, vols, services = self._setup_env(root, t0, tg_port=tg_srv.server_port, gw_port=gw_srv.server_port)
+                (root / "runtime.env").write_text(
+                    f"TELEGRAM_ALERT_ENABLED=true\nTELEGRAM_BOT_TOKEN={fake_token}\nTELEGRAM_CHAT_ID={fake_chat}\n",
+                    encoding="utf-8",
+                )
+                # Rounds 1..3: missing binary, exit != 0, invalid json -> incomplete, NO Telegram issue yet
+                real_hc = cfg["worker_stuck"]["hc_bin"]
+                cfg["worker_stuck"]["hc_bin"] = str(root / "no-such-hc")
+                r1 = self._run(cfg, root, t0, vols, services, self._make_fake_hc([], {}))
+                self.assertTrue(r1["worker_stuck"]["incomplete"])
+                self.assertEqual(r1["worker_stuck"]["consecutive_failures"], 1)
+                self.assertEqual(r1["issues"], [])
+
+                cfg["worker_stuck"]["hc_bin"] = real_hc
+                r2 = self._run(cfg, root, t0 + timedelta(minutes=15), vols, services, self._make_fake_hc((1, "", "boom"), {}))
+                self.assertEqual(r2["worker_stuck"]["consecutive_failures"], 2)
+                self.assertEqual(r2["issues"], [])
+
+                r3 = self._run(cfg, root, t0 + timedelta(minutes=30), vols, services, self._make_fake_hc((0, "{bad-json", ""), {}))
+                self.assertEqual(r3["worker_stuck"]["consecutive_failures"], 3)
+                self.assertEqual(r3["issues"], [])
+                self.assertEqual(len(tg_state["calls"]), 0)
+
+                # Round 4: timeout -> 4th consecutive failure -> Telegram alert
+                r4 = self._run(cfg, root, t0 + timedelta(minutes=45), vols, services, self._make_fake_hc(subprocess.TimeoutExpired(["hc", "ls"], 10), {}))
+                self.assertEqual(r4["worker_stuck"]["consecutive_failures"], 4)
+                self.assertEqual(r4["issues"], ["worker_stuck:check_failed"])
+                self.assertEqual(r4["telegram"]["alert_status"], "sent")
+                self.assertEqual(len(tg_state["calls"]), 1)
+
+                # Round 5: hc recovers -> Telegram recovery sent, counter resets
+                r5 = self._run(cfg, root, t0 + timedelta(hours=1), vols, services, self._make_fake_hc([], {}))
+                self.assertFalse(r5["worker_stuck"]["incomplete"])
+                self.assertEqual(r5["worker_stuck"]["consecutive_failures"], 0)
+                self.assertEqual(r5["recoveries_due"], ["worker_stuck:check_failed"])
+                self.assertEqual(r5["telegram"]["recovery_status"], "sent")
+                self.assertEqual(len(tg_state["calls"]), 2)
+
+                # Ordering: existing launchd issue Telegram alert MUST be sent BEFORE hc send runs
+                event_order = []
+                broken_services = {
+                    "tw.jcv.course-site.gateway": {"pid": 100, "list_status": 0, "state": "running", "runs": 1, "print_pid": 100, "last_exit": "0"},
+                    "tw.jcv.imap-backup": {"pid": None, "list_status": 75, "state": "not running", "runs": 2, "last_exit": "75"},
+                }
+                old_ms = int((t0 + timedelta(hours=1, minutes=15) - timedelta(minutes=20)).timestamp() * 1000)
+                ls_data = [
+                    {"address": "t8", "agent": "claude-code", "state": "live", "status": "done"},
+                    {"address": "t1", "agent": "antigravity", "state": "live", "status": "blocked", "parent": "t8"},
+                ]
+                get_map = {
+                    "t8": {"address": "t8", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "done"}},
+                    "t1": {"address": "t1", "state": "live", "parent": "t8", "labels": {"herdr.task": "jcv-ops#11"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": old_ms},
+                }
+
+                def ordered_tg(api_base, token, chat_id, text, timeout=10):
+                    event_order.append("telegram")
+                    return {"ok": True, "status": 200}
+
+                def ordered_send(addr, text):
+                    event_order.append("hc_send")
+                    return (0, '{"turn":1}', "")
+
+                hc_ord = self._make_fake_hc(ls_data, get_map, send_behavior=ordered_send)
+                r6 = self._run(cfg, root, t0 + timedelta(hours=1, minutes=15), vols, broken_services, hc_ord, telegram_sender=ordered_tg)
+                self.assertIn("launchd:tw.jcv.imap-backup:exit_nonzero", r6["issues"])
+                self.assertNotIn("worker_stuck:check_failed", r6["issues"])
+                self.assertEqual(event_order, ["telegram", "hc_send"])
+        finally:
+            tg_srv.shutdown()
+            tg_srv.server_close()
+            gw_srv.shutdown()
+            gw_srv.server_close()
+
+    def test_invalid_status_ms_check_only_no_notify_and_malicious_fields(self):
+        gw_srv, _ = start_gateway_server()
+        try:
+            with _isolated_temp_dir() as tmp:
+                root = Path(tmp)
+                now = datetime(2026, 12, 11, 13, 0, tzinfo=timezone.utc)
+                cfg, ha_inbox, vols, services = self._setup_env(root, now, gw_port=gw_srv.server_port)
+                old_ms = int((now - timedelta(minutes=25)).timestamp() * 1000)
+                future_ms = int((now + timedelta(minutes=5)).timestamp() * 1000)
+                calls = []
+                ls_data = [
+                    {"address": "t8", "agent": "claude-code", "state": "live", "status": "done"},
+                    {"address": "t_missing", "agent": "codex", "state": "live", "status": "blocked", "parent": "t8"},
+                    {"address": "t_str", "agent": "codex", "state": "live", "status": "blocked", "parent": "t8"},
+                    {"address": "t_bool", "agent": "codex", "state": "live", "status": "blocked", "parent": "t8"},
+                    {"address": "t_future", "agent": "codex", "state": "live", "status": "blocked", "parent": "t8"},
+                    {"address": "t;rm", "agent": "codex", "state": "live", "status": "blocked", "parent": "t8"},
+                    {"address": "t11", "agent": "codex", "state": "live", "status": "blocked", "parent": "t8"},
+                ]
+                get_map = {
+                    "t8": {"address": "t8", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "done"}},
+                    "t_missing": {"address": "t_missing", "state": "live", "parent": "t8", "labels": {"herdr.task": "jcv-ops#1"}, "status": {"app": "codex", "state": "blocked", "kind": "permission"}},
+                    "t_str": {"address": "t_str", "state": "live", "parent": "t8", "labels": {"herdr.task": "jcv-ops#2"}, "status": {"app": "codex", "state": "blocked", "kind": "permission"}, "status_ms": "12345"},
+                    "t_bool": {"address": "t_bool", "state": "live", "parent": "t8", "labels": {"herdr.task": "jcv-ops#3"}, "status": {"app": "codex", "state": "blocked", "kind": "permission"}, "status_ms": True},
+                    "t_future": {"address": "t_future", "state": "live", "parent": "t8", "labels": {"herdr.task": "jcv-ops#4"}, "status": {"app": "codex", "state": "blocked", "kind": "permission"}, "status_ms": future_ms},
+                    "t11": {
+                        "address": "t11",
+                        "name": "badname\nrm -rf /",
+                        "state": "live",
+                        "parent": "t8",
+                        "labels": {"herdr.task": "bad;task\n#99"},
+                        "status": {"app": "codex", "state": "blocked", "kind": "permission", "msg": "SECRET_CMD $(curl evil)"},
+                        "status_ms": old_ms,
+                    },
+                }
+                hc_cmd = self._make_fake_hc(ls_data, get_map, calls_log=calls)
+
+                # check_only: zero files written, zero sends
+                rc = self._run(cfg, root, now, vols, services, hc_cmd, check_only=True)
+                self.assertEqual(rc["worker_stuck"]["stuck_count"], 1)
+                self.assertGreaterEqual(rc["worker_stuck"]["error_count"], 5)
+                self.assertFalse(any(c[0][0] == "send" for c in calls))
+                self.assertFalse((root / "state" / "worker-stuck-state.json").exists())
+                self.assertEqual(ha_inbox.read_text(encoding="utf-8"), "# HA Inbox\n")
+
+                # no_notify: zero sends, zero HA-inbox, and NOT marked as notified
+                rn = self._run(cfg, root, now, vols, services, hc_cmd, no_notify=True)
+                self.assertEqual(rn["worker_stuck"]["stuck_count"], 1)
+                self.assertFalse(any(c[0][0] == "send" for c in calls))
+                self.assertFalse((root / "state" / "worker-stuck-state.json").exists())
+                self.assertEqual(ha_inbox.read_text(encoding="utf-8"), "# HA Inbox\n")
+
+                # Real notify: MUST still send now because no_notify did not mark notified,
+                # and malicious name/task/address/msg never leak into text!
+                rr = self._run(cfg, root, now, vols, services, hc_cmd)
+                send_calls = [c for c in calls if c[0][0] == "send"]
+                self.assertEqual(len(send_calls), 1)
+                sent_text = send_calls[0][0][2]
+                inbox_text = ha_inbox.read_text(encoding="utf-8")
+                for forbidden in ("badname", "rm -rf", "SECRET_CMD", "curl", "evil", "t;rm", "bad;task"):
+                    self.assertNotIn(forbidden, sent_text)
+                    self.assertNotIn(forbidden, inbox_text)
+                self.assertIn("unknown#unknown", sent_text)
+                self.assertIn("unknown#unknown", inbox_text)
+                self.assertEqual(len(rr["worker_stuck"]["notified"]), 1)
+        finally:
+            gw_srv.shutdown()
+            gw_srv.server_close()
+
+    def test_ha_inbox_symlink_missing_and_no_trailing_newline(self):
+        gw_srv, _ = start_gateway_server()
+        try:
+            with _isolated_temp_dir() as tmp:
+                root = Path(tmp)
+                now = datetime(2026, 12, 11, 13, 0, tzinfo=timezone.utc)
+                cfg, ha_inbox, vols, services = self._setup_env(root, now, gw_port=gw_srv.server_port, with_ha_inbox=False)
+                old_ms = int((now - timedelta(minutes=20)).timestamp() * 1000)
+                ls_data = [
+                    {"address": "t8", "agent": "claude-code", "state": "live", "status": "done"},
+                    {"address": "t1", "agent": "antigravity", "state": "live", "status": "blocked", "parent": "t8"},
+                ]
+                get_map = {
+                    "t8": {"address": "t8", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "done"}},
+                    "t1": {"address": "t1", "state": "live", "parent": "t8", "labels": {"herdr.task": "jcv-ops#11"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": old_ms},
+                }
+                hc_cmd = self._make_fake_hc(ls_data, get_map)
+
+                # 1. Missing HA-inbox: MUST NOT create it
+                r0 = self._run(cfg, root, now, vols, services, hc_cmd)
+                self.assertTrue(r0["worker_stuck"]["notified"][0]["ha_inbox_status"].startswith("failed:"))
+                self.assertFalse(ha_inbox.exists())
+
+                # 2. Symlink HA-inbox: MUST refuse and leave target untouched
+                target = root / "real-target.md"
+                target.write_text("# Target\n", encoding="utf-8")
+                os.symlink(str(target), str(ha_inbox))
+                r1 = self._run(cfg, root, now + timedelta(minutes=15), vols, services, hc_cmd)
+                self.assertTrue(r1["worker_stuck"]["notified"][0]["ha_inbox_status"].startswith("failed:"))
+                self.assertEqual(target.read_text(encoding="utf-8"), "# Target\n")
+                ha_inbox.unlink()
+
+                # 3. Regular file WITHOUT trailing newline: MUST prepend \n before line
+                ha_inbox.write_text("- existing entry without newline", encoding="utf-8")
+                r2 = self._run(cfg, root, now + timedelta(minutes=30), vols, services, hc_cmd)
+                self.assertEqual(r2["worker_stuck"]["notified"][0]["ha_inbox_status"], "appended")
+                lines = ha_inbox.read_text(encoding="utf-8").splitlines()
+                self.assertEqual(len(lines), 2)
+                self.assertEqual(lines[0], "- existing entry without newline")
+                self.assertTrue(lines[1].startswith("- 2026-12-11 21:30｜prod-watch（自動）｜jcv-ops#11 t1｜"))
+        finally:
+            gw_srv.shutdown()
+            gw_srv.server_close()
+
+    def test_hc_verb_whitelist(self):
+        for valid in (
+            ["ls", "--json"],
+            ["get", "t1j4", "--json"],
+            ["get", "mac-mini/t1j4", "--json"],
+            ["send", "t8", "[prod-watch 自動通知] hello"],
+            ["server", "status", "--json"],
+        ):
+            PW.validate_hc_command(valid)
+
+        for invalid in (
+            [],
+            ["keys", "t1", "enter"],
+            ["interrupt", "t1"],
+            ["kill", "t1"],
+            ["rm", "t1"],
+            ["run", "echo", "hi"],
+            ["exec", "id"],
+            ["server", "stop"],
+            ["server", "start"],
+            ["server", "restart"],
+            ["send", "t8", "--force"],
+            ["send", "--force", "t8", "hi"],
+            ["send", "t8", "line1\nline2"],
+            ["get", "--all", "--json"],
+            ["get", "../t8", "--json"],
+            ["ls", "--all", "--json"],
+        ):
+            with self.assertRaises(ValueError, msg=f"Should reject {invalid}"):
+                PW.validate_hc_command(invalid)
+
+    def test_real_unix_socket_probe_prevents_hc_autostart_and_prunes_state(self):
+        gw_srv, _ = start_gateway_server()
+        # Use short path under /tmp for AF_UNIX 104-byte macOS limit, cleaned up by TemporaryDirectory.
+        with tempfile.TemporaryDirectory(prefix="pw-sock-", dir="/tmp") as sock_dir:
+            sock_path = Path(sock_dir) / "hc.sock"
+            try:
+                with _isolated_temp_dir() as tmp:
+                    root = Path(tmp)
+                    now = datetime(2026, 12, 11, 13, 0, tzinfo=timezone.utc)
+                    cfg, ha_inbox, vols, services = self._setup_env(root, now, gw_port=gw_srv.server_port)
+                    cfg["worker_stuck"]["hc_socket"] = str(sock_path)
+                    # Real executable script that fails loudly if invoked when core isn't running
+                    marker = root / "hc-invoked.flag"
+                    fake_exec = root / "real-exec-hc"
+                    fake_exec.write_text(
+                        f"#!/bin/sh\ntouch '{marker}'\nprintf '{{\"hidden_finished\":0,\"terminals\":[]}}\\n'\n",
+                        encoding="utf-8",
+                    )
+                    os.chmod(str(fake_exec), 0o755)
+                    cfg["worker_stuck"]["hc_bin"] = str(fake_exec)
+
+                    # 1. Socket absent -> MUST NOT invoke fake_exec at all
+                    r0 = PW.run_once(
+                        cfg,
+                        now=now,
+                        uid=501,
+                        run_cmd=make_fake_launchctl(services),
+                        statvfs_fn=lambda p: vols[str(p)],
+                        ismount_fn=lambda p: True,
+                        exists_fn=lambda p: True,
+                        osascript_sender=lambda t, b: True,
+                        sample_caches_fn=lambda now=None, primary_metrics=None: {"at_utc": PW.format_iso_utc(now), "free_bytes": primary_metrics["avail_bytes"]},
+                    )
+                    self.assertFalse(r0["worker_stuck"]["core_running"])
+                    self.assertFalse(r0["worker_stuck"]["incomplete"])
+                    self.assertFalse(marker.exists())
+
+                    # 2. Listening AF_UNIX socket -> invokes fake_exec, writes 0600 state, prunes stale resolved events
+                    state_file = root / "state" / "worker-stuck-state.json"
+                    old_state = {
+                        "schema": PW.WORKER_STUCK_STATE_SCHEMA,
+                        "updated_at_utc": PW.format_iso_utc(now - timedelta(hours=1)),
+                        "consecutive_failures": 0,
+                        "events": {
+                            "t_old:123": {"address": "t_old", "status_ms": 123, "last_seen_utc": PW.format_iso_utc(now - timedelta(hours=1))}
+                        },
+                    }
+                    PW.save_worker_stuck_state(state_file, old_state)
+
+                    srv_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    srv_sock.bind(str(sock_path))
+                    srv_sock.listen(1)
+                    try:
+                        r1 = PW.run_once(
+                            cfg,
+                            now=now + timedelta(minutes=15),
+                            uid=501,
+                            run_cmd=make_fake_launchctl(services),
+                            statvfs_fn=lambda p: vols[str(p)],
+                            ismount_fn=lambda p: True,
+                            exists_fn=lambda p: True,
+                            osascript_sender=lambda t, b: True,
+                            sample_caches_fn=lambda now=None, primary_metrics=None: {"at_utc": PW.format_iso_utc(now), "free_bytes": primary_metrics["avail_bytes"]},
+                        )
+                    finally:
+                        srv_sock.close()
+
+                    self.assertTrue(r1["worker_stuck"]["core_running"])
+                    self.assertFalse(r1["worker_stuck"]["incomplete"])
+                    self.assertTrue(marker.exists())
+                    mode = stat.S_IMODE(state_file.stat().st_mode)
+                    self.assertEqual(mode, 0o600)
+                    saved = json.loads(state_file.read_text(encoding="utf-8"))
+                    self.assertEqual(saved["events"], {})
+                    pw_state = json.loads((root / "state" / "prod-watch-state.json").read_text(encoding="utf-8"))
+                    self.assertEqual(
+                        set(pw_state.keys()),
+                        {"schema", "updated_at_utc", "active_issues", "pending_recoveries", "keepalive_runs"},
+                    )
+            finally:
+                gw_srv.shutdown()
+                gw_srv.server_close()
+
+    def test_total_180s_budget_stops_remaining_work(self):
+        gw_srv, _ = start_gateway_server()
+        try:
+            with _isolated_temp_dir() as tmp:
+                root = Path(tmp)
+                now = datetime(2026, 12, 11, 13, 0, tzinfo=timezone.utc)
+                cfg, ha_inbox, vols, services = self._setup_env(root, now, gw_port=gw_srv.server_port)
+                old_ms = int((now - timedelta(minutes=20)).timestamp() * 1000)
+                ls_data = [
+                    {"address": "t8", "agent": "claude-code", "state": "live", "status": "done"},
+                    {"address": "t1", "agent": "antigravity", "state": "live", "status": "blocked", "parent": "t8"},
+                    {"address": "t2", "agent": "antigravity", "state": "live", "status": "blocked", "parent": "t8"},
+                ]
+                get_map = {
+                    "t8": {"address": "t8", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "done"}},
+                    "t1": {"address": "t1", "state": "live", "parent": "t8", "labels": {"herdr.task": "jcv-ops#1"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": old_ms},
+                    "t2": {"address": "t2", "state": "live", "parent": "t8", "labels": {"herdr.task": "jcv-ops#2"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": old_ms + 1000},
+                }
+                # Advance monotonic past 180s after first get
+                ticks = iter([0.0, 1.0, 2.0, 200.0, 200.0, 200.0])
+                hc_cmd = self._make_fake_hc(ls_data, get_map)
+                res = self._run(cfg, root, now, vols, services, hc_cmd, monotonic_fn=lambda: next(ticks, 200.0))
+                self.assertTrue(res["worker_stuck"]["incomplete"])
+                self.assertIn("total_budget_exceeded", res["worker_stuck"]["errors"])
+                self.assertEqual(res["worker_stuck"]["candidates_checked"], 1)
+        finally:
             gw_srv.shutdown()
             gw_srv.server_close()
 

@@ -9,12 +9,15 @@ Compatible with macOS /usr/bin/python3 -I (Python 3.9+ standard library only).
 import argparse
 from collections import deque
 from datetime import date, datetime, timedelta, timezone
+import errno
 import hashlib
 import http.client
 import json
+import math
 import os
 from pathlib import Path
 import re
+import secrets
 import socket
 import stat
 import subprocess
@@ -45,6 +48,26 @@ HYGIENE_REPO_MARKERS = frozenset({".git", "node_modules", ".venv", "package.json
 HYGIENE_STATE_SCHEMA = "jcv.prod-watch-hygiene/v1"
 MAX_HYGIENE_ERRORS = 20
 DEFAULT_HYGIENE_THROTTLE_SECONDS = 86400.0
+WORKER_STUCK_STATE_SCHEMA = "jcv.prod-watch-worker-stuck/v1"
+TAIPEI_TZ = timezone(timedelta(hours=8))
+HC_ALLOWED_VERBS = frozenset({"ls", "get", "send", "server status"})
+ALLOWED_COORDINATOR_AGENTS = frozenset({"claude-code", "codex", "antigravity"})
+SHELL_PROCESS_NAMES = frozenset(
+    {"zsh", "bash", "sh", "fish", "nu", "tcsh", "csh", "ksh", "dash", "pwsh", "powershell"}
+)
+HC_LS_GET_TIMEOUT_SECONDS = 10.0
+HC_SEND_TIMEOUT_SECONDS = 90.0
+WORKER_STUCK_TOTAL_BUDGET_SECONDS = 180.0
+WORKER_STUCK_CONSECUTIVE_FAIL_THRESHOLD = 4
+WORKER_STUCK_MAX_PARENT_HOPS = 5
+WORKER_STUCK_MAX_EVENTS = 500
+WORKER_STUCK_MAX_ERRORS = 20
+HC_ADDR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}$")
+HC_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
+HC_TASK_LABEL_RE = re.compile(r"^[A-Za-z0-9._/-]{1,120}(?:#[A-Za-z0-9._-]{1,32})?$")
+HC_REPO_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+HC_TICKET_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
+HC_KIND_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
 TELEGRAM_KEYS = ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "TELEGRAM_ALERT_ENABLED")
 TRUTHY_VALUES = frozenset({"1", "true", "yes", "on"})
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
@@ -2039,6 +2062,874 @@ def _dispatch_telegram(tg_env, tg_cfg, text, telegram_sender):
     return ok, ("sent" if ok else res.get("error", "FAILED"))
 
 
+def _is_valid_hc_address(value):
+    return isinstance(value, str) and bool(HC_ADDR_RE.fullmatch(value)) and ".." not in value
+
+
+def _is_valid_hc_name(value):
+    return isinstance(value, str) and bool(HC_NAME_RE.fullmatch(value))
+
+
+def _sanitize_hc_kind(value):
+    if value is None or value == "":
+        return None
+    if isinstance(value, str) and HC_KIND_RE.fullmatch(value):
+        return value
+    return "invalid"
+
+
+def validate_hc_command(args):
+    """Enforce strict verb & argument whitelist for hc subprocess calls."""
+    if not isinstance(args, (list, tuple)) or not args:
+        raise ValueError("hc command args must be a non-empty list")
+    for item in args:
+        if not isinstance(item, str) or not item or "\x00" in item:
+            raise ValueError("hc command argument must be a non-empty string without NUL")
+
+    verb = args[0]
+    if verb == "ls":
+        if list(args) != ["ls", "--json"]:
+            raise ValueError("hc ls only permits ['ls', '--json']")
+        return ("ls",)
+    if verb == "get":
+        if len(args) != 3 or args[2] != "--json" or not _is_valid_hc_address(args[1]):
+            raise ValueError("hc get only permits ['get', '<valid-address>', '--json']")
+        return ("get", args[1])
+    if verb == "send":
+        if len(args) != 3 or not _is_valid_hc_address(args[1]):
+            raise ValueError("hc send only permits ['send', '<valid-address>', '<text>']")
+        text = args[2]
+        if text.startswith("-") or "\n" in text or "\r" in text:
+            raise ValueError("hc send text must be single-line and must not start with '-'")
+        return ("send", args[1])
+    if verb == "server":
+        if list(args) != ["server", "status", "--json"]:
+            raise ValueError("hc server only permits ['server', 'status', '--json']")
+        return ("server", "status")
+    raise ValueError(f"disallowed hc verb: {verb}")
+
+
+def _run_hc(hc_bin, args, timeout, run_cmd=None):
+    validate_hc_command(args)
+    runner = run_cmd or _default_run_cmd
+    return runner([str(hc_bin)] + list(args), timeout)
+
+
+def resolve_hc_socket_path(ws_cfg, env=None):
+    environ = env if env is not None else os.environ
+    if isinstance(ws_cfg, dict) and ws_cfg.get("hc_socket"):
+        return expand_path(ws_cfg["hc_socket"])
+    env_sock = environ.get("HC_SOCKET", "")
+    if isinstance(env_sock, str) and env_sock.strip():
+        return expand_path(env_sock.strip())
+    session = environ.get("HC_SESSION") or "default"
+    xdg_runtime = environ.get("XDG_RUNTIME_DIR", "")
+    if isinstance(xdg_runtime, str) and xdg_runtime.strip():
+        return expand_path(xdg_runtime.strip()) / "herdr-core" / f"{session}.sock"
+    xdg_state = environ.get("XDG_STATE_HOME", "")
+    state_root = expand_path(xdg_state.strip()) if isinstance(xdg_state, str) and xdg_state.strip() else Path.home() / ".local" / "state"
+    return state_root / "herdr-core" / session / f"{session}.sock"
+
+
+def is_hc_core_running(socket_path, timeout=1.0):
+    """Probe herdr-core Unix socket without invoking hc (which auto-starts core on macOS)."""
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(float(timeout))
+        sock.connect(str(socket_path))
+        return "running", None
+    except (FileNotFoundError, ConnectionRefusedError, NotADirectoryError):
+        return "not_running", None
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ECONNREFUSED, errno.ENOTSOCK, errno.ENOTDIR):
+            return "not_running", None
+        return "error", type(exc).__name__
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+def _default_worker_stuck_state():
+    return {
+        "schema": WORKER_STUCK_STATE_SCHEMA,
+        "updated_at_utc": None,
+        "consecutive_failures": 0,
+        "events": {},
+    }
+
+
+def load_worker_stuck_state(path):
+    default = _default_worker_stuck_state()
+    if not path.exists():
+        return default, None
+    try:
+        data = read_regular_json(path)
+    except (OSError, UnicodeDecodeError, ValueError):
+        return default, f"{path}: unreadable"
+    if not isinstance(data, dict) or data.get("schema") != WORKER_STUCK_STATE_SCHEMA:
+        return default, f"{path}: invalid"
+    consec = data.get("consecutive_failures", 0)
+    if isinstance(consec, bool) or not isinstance(consec, int) or consec < 0:
+        consec = 0
+    raw_events = data.get("events")
+    clean_events = {}
+    if isinstance(raw_events, dict):
+        for k, v in raw_events.items():
+            if isinstance(k, str) and isinstance(v, dict):
+                clean_events[k] = dict(v)
+    return {
+        "schema": WORKER_STUCK_STATE_SCHEMA,
+        "updated_at_utc": data.get("updated_at_utc") if isinstance(data.get("updated_at_utc"), str) else None,
+        "consecutive_failures": consec,
+        "events": clean_events,
+    }, None
+
+
+def save_worker_stuck_state(path, state):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(temp), flags, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", closefd=False) as stream:
+            stream.write(json.dumps(state, ensure_ascii=False, indent=2) + "\n")
+    except BaseException:
+        os.close(fd)
+        try:
+            temp.unlink()
+        except OSError:
+            pass
+        raise
+    os.close(fd)
+    try:
+        os.chmod(str(temp), 0o600)
+        os.replace(str(temp), str(path))
+    except BaseException:
+        try:
+            temp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _prune_worker_stuck_events(events, now, repeat_seconds, active_event_keys, prune_inactive):
+    if not isinstance(events, dict):
+        return {}
+    keep_seconds = max(float(repeat_seconds) * 2.0, 7.0 * 86400.0)
+    kept = []
+    for key, info in events.items():
+        if not isinstance(key, str) or not isinstance(info, dict):
+            continue
+        if prune_inactive:
+            if key not in active_event_keys:
+                continue
+        else:
+            seen_dt = (
+                parse_iso_utc(info.get("last_seen_utc"))
+                or parse_iso_utc(info.get("first_seen_utc"))
+                or parse_iso_utc(info.get("coordinator_notified_at_utc"))
+                or parse_iso_utc(info.get("ha_inbox_notified_at_utc"))
+            )
+            if seen_dt is None or (now - seen_dt).total_seconds() > keep_seconds:
+                continue
+        sort_dt = parse_iso_utc(info.get("last_seen_utc")) or now
+        kept.append((sort_dt, key, dict(info)))
+
+    if len(kept) > WORKER_STUCK_MAX_EVENTS:
+        kept.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        kept = kept[:WORKER_STUCK_MAX_EVENTS]
+    return {key: info for _, key, info in kept}
+
+
+def _extract_task_ref(raw_task, cwd=None, coord_where=None):
+    if not isinstance(raw_task, str):
+        return "unknown#unknown"
+    raw_task = raw_task.strip()
+    if not raw_task or not HC_TASK_LABEL_RE.fullmatch(raw_task):
+        return "unknown#unknown"
+    if "#" not in raw_task:
+        return raw_task if HC_REPO_RE.fullmatch(raw_task) else "unknown#unknown"
+
+    raw_prefix, ticket = raw_task.rsplit("#", 1)
+    if not HC_TICKET_RE.fullmatch(ticket):
+        return "unknown#unknown"
+
+    repo = None
+    if raw_prefix.startswith("Volumes-JCV-Projects-app-"):
+        candidate = raw_prefix[len("Volumes-JCV-Projects-app-"):]
+        if HC_REPO_RE.fullmatch(candidate):
+            repo = candidate
+    if repo is None and isinstance(cwd, str) and "/.worktrees/herdr/" in cwd:
+        after = cwd.split("/.worktrees/herdr/", 1)[1]
+        candidate = after.split("/", 1)[0]
+        if HC_REPO_RE.fullmatch(candidate) and (raw_prefix == candidate or raw_prefix.endswith("-" + candidate)):
+            repo = candidate
+    if repo is None and isinstance(coord_where, str) and " / " in coord_where:
+        candidate = coord_where.split(" / ", 1)[0].strip()
+        if HC_REPO_RE.fullmatch(candidate) and (raw_prefix == candidate or raw_prefix.endswith("-" + candidate)):
+            repo = candidate
+    if repo is None and HC_REPO_RE.fullmatch(raw_prefix):
+        repo = raw_prefix
+
+    if repo is None:
+        return "unknown#unknown"
+    return f"{repo}#{ticket}"
+
+
+def _is_agy_terminal(doc, ls_entry):
+    status = doc.get("status")
+    if isinstance(status, dict) and status.get("app") == "antigravity":
+        return True
+    if isinstance(ls_entry, dict) and ls_entry.get("agent") == "antigravity":
+        return True
+    labels = doc.get("labels")
+    if isinstance(labels, dict) and labels.get("herdr.agent") in ("agy", "antigravity"):
+        return True
+    return False
+
+
+def _qualify_coordinator(coord_doc, ls_entry):
+    if not isinstance(coord_doc, dict) or coord_doc.get("state") != "live":
+        return False, None, "not_live"
+    fg = coord_doc.get("foreground")
+    if isinstance(fg, dict):
+        fg_name = fg.get("name")
+        if isinstance(fg_name, str) and fg_name.strip():
+            proc = os.path.basename(fg_name.strip()).lstrip("-").lower()
+            if proc in SHELL_PROCESS_NAMES:
+                return False, None, f"foreground_shell:{proc}"
+
+    observed = []
+    for cand in (
+        coord_doc.get("agent"),
+        ls_entry.get("agent") if isinstance(ls_entry, dict) else None,
+        coord_doc["status"].get("app") if isinstance(coord_doc.get("status"), dict) else None,
+    ):
+        if isinstance(cand, str) and cand.strip():
+            observed.append(cand.strip())
+
+    if not observed:
+        return False, None, "unknown_agent"
+    for agent_name in observed:
+        if agent_name not in ALLOWED_COORDINATOR_AGENTS:
+            return False, None, "disallowed_agent"
+    return True, observed[0], "ok"
+
+
+def _hc_get_terminal(hc_bin, addr, cache, deadline, monotonic_fn, run_cmd):
+    if addr in cache:
+        return cache[addr], None
+    remaining = deadline - monotonic_fn()
+    if remaining <= 0:
+        return None, "total_budget_exceeded"
+    timeout = min(HC_LS_GET_TIMEOUT_SECONDS, remaining)
+    try:
+        res = _run_hc(hc_bin, ["get", addr, "--json"], timeout, run_cmd=run_cmd)
+    except subprocess.TimeoutExpired:
+        return None, f"{addr}: get_timeout"
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        return None, f"{addr}: get_{type(exc).__name__}"
+    if res.returncode != 0:
+        return None, f"{addr}: get_exit_{res.returncode}"
+    try:
+        doc = json.loads(res.stdout)
+    except ValueError:
+        return None, f"{addr}: get_invalid_json"
+    if not isinstance(doc, dict):
+        return None, f"{addr}: get_invalid_payload"
+    cache[addr] = doc
+    return doc, None
+
+
+def _format_coordinator_message(ev):
+    return (
+        f"[prod-watch 自動通知] 施工終端 {ev['address']}（任務 {ev['task']}）"
+        f"已卡在確認狀態約 {ev['stuck_minutes']} 分鐘（主控 {ev['coordinator']}）。"
+        f"本巡檢未替它按任何選項；請執行 `hc read {ev['address']}` 查看畫面後依主控規則處理，"
+        f"若需 HA 或本人決定請寫入 HA-inbox。"
+    )
+
+
+def _format_ha_inbox_line(now, ev, coord_status, coord_reason_zh):
+    ts_taipei = now.astimezone(TAIPEI_TZ).strftime("%Y-%m-%d %H:%M")
+    kind_label = ev["kind"] if ev["kind"] is not None else "none"
+    problem = f"施工終端卡在確認狀態約 {ev['stuck_minutes']} 分鐘（kind={kind_label}）"
+    addr = ev["address"]
+    coord = ev.get("coordinator")
+    if coord_status == "sent":
+        advice = f"已通知主控 {coord}，請以 hc read {addr} 查看畫面並確認是否需處理"
+    elif coord_status == "already_sent":
+        advice = f"先前已通知主控 {coord}，請以 hc read {addr} 查看畫面並確認是否需處理"
+    elif coord_status in ("uncertain", "already_uncertain"):
+        advice = f"通知主控 {coord} 逾時（送達狀態不確定，未重送），請以 hc read {addr} 查看畫面並確認是否需處理"
+    elif coord_status == "failed":
+        advice = f"通知主控 {coord} 失敗（下輪將重試），請以 hc read {addr} 查看畫面並確認是否需處理"
+    else:
+        advice = f"找不到主控（{coord_reason_zh}），請以 hc read {addr} 查看畫面並確認是否需處理"
+    return f"- {ts_taipei}｜prod-watch（自動）｜{ev['task']} {addr}｜{problem}｜{advice}"
+
+
+def _append_ha_inbox(path, line):
+    if "\n" in line or "\r" in line:
+        raise ValueError("ha_inbox line must be single-line")
+    flags = os.O_RDWR | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("ha_inbox is not a regular file")
+        prefix = ""
+        if st.st_size > 0:
+            last_byte = os.pread(fd, 1, st.st_size - 1)
+            if last_byte != b"\n":
+                prefix = "\n"
+        payload = (prefix + line + "\n").encode("utf-8")
+        view = memoryview(payload)
+        written_total = 0
+        while written_total < len(payload):
+            written = os.write(fd, view[written_total:])
+            if written <= 0:
+                raise OSError("short write to ha_inbox")
+            written_total += written
+    finally:
+        os.close(fd)
+
+
+def _coord_reason_to_zh(reason):
+    mapping = {
+        "parent_cycle": "parent 鏈出現循環",
+        "parent_depth_exceeded": "parent 層數超過上限",
+        "parent_fetch_failed": "讀取上層終端失敗",
+        "invalid_parent": "上層終端位址格式不合法",
+        "not_live": "上層終端已非 live",
+        "unknown_agent": "上層終端不是合格 AI 助理",
+        "disallowed_agent": "上層終端為非 AI 助理或 shell",
+    }
+    if isinstance(reason, str) and reason.startswith("foreground_shell:"):
+        return "上層終端目前在 shell 前景"
+    return mapping.get(reason, "無合格 AI 主控終端")
+
+
+def detect_worker_stuck(
+    config,
+    state_dir,
+    now,
+    check_only=False,
+    no_notify=False,
+    monotonic_fn=time.monotonic,
+    hc_run_cmd=None,
+    core_running_fn=None,
+):
+    if "worker_stuck" not in config or config["worker_stuck"] is None:
+        return None
+    ws_cfg = config["worker_stuck"]
+    if not isinstance(ws_cfg, dict):
+        raise ValueError("worker_stuck must be an object")
+    if ws_cfg.get("enabled") is False:
+        return None
+
+    hc_bin = expand_path(ws_cfg.get("hc_bin", "~/.local/bin/hc"))
+    min_minutes = float(ws_cfg.get("min_minutes", 15))
+    repeat_hours = float(ws_cfg.get("repeat_hours", 24))
+    if min_minutes < 0 or repeat_hours < 0 or not math.isfinite(min_minutes) or not math.isfinite(repeat_hours):
+        raise ValueError("worker_stuck min_minutes/repeat_hours must be non-negative finite numbers")
+    raw_kinds = ws_cfg.get("kinds", ["permission", "question"])
+    if not isinstance(raw_kinds, list):
+        raise ValueError("worker_stuck.kinds must be a list")
+    allowed_kinds = {str(k) for k in raw_kinds if isinstance(k, str) and k}
+    ha_inbox_path = expand_path(ws_cfg.get("ha_inbox", "/Volumes/JCV-Projects/tools/handoff/HA-inbox.md"))
+    socket_path = resolve_hc_socket_path(ws_cfg)
+
+    start_mono = monotonic_fn()
+    deadline = start_mono + WORKER_STUCK_TOTAL_BUDGET_SECONDS
+    state_path = state_dir / "worker-stuck-state.json"
+    prev_state, prev_err = load_worker_stuck_state(state_path)
+    skipped = [prev_err] if prev_err else []
+
+    errors = []
+    ignored = []
+    below_threshold = []
+    stuck_events = []
+    active_event_keys = set()
+    incomplete = False
+    core_running = False
+    candidates_checked = 0
+    now_ms = now.timestamp() * 1000.0
+    now_iso = format_iso_utc(now)
+    min_ms = min_minutes * 60.0 * 1000.0
+    repeat_seconds = repeat_hours * 3600.0
+
+    def _add_error(msg):
+        if len(errors) < WORKER_STUCK_MAX_ERRORS:
+            errors.append(msg)
+
+    if not os.path.isfile(str(hc_bin)) or not os.access(str(hc_bin), os.X_OK):
+        incomplete = True
+        _add_error("hc_bin_missing_or_not_executable")
+    else:
+        probe_fn = core_running_fn or is_hc_core_running
+        core_state, core_err = probe_fn(socket_path)
+        if core_state == "error":
+            incomplete = True
+            _add_error(f"core_socket_error:{core_err or 'OSError'}")
+        elif core_state == "running":
+            core_running = True
+            remaining = deadline - monotonic_fn()
+            if remaining <= 0:
+                incomplete = True
+                _add_error("total_budget_exceeded")
+            else:
+                ls_doc = None
+                try:
+                    ls_res = _run_hc(
+                        hc_bin,
+                        ["ls", "--json"],
+                        min(HC_LS_GET_TIMEOUT_SECONDS, remaining),
+                        run_cmd=hc_run_cmd,
+                    )
+                    if ls_res.returncode != 0:
+                        incomplete = True
+                        _add_error(f"hc_ls_exit_{ls_res.returncode}")
+                    else:
+                        ls_doc = json.loads(ls_res.stdout)
+                        if not isinstance(ls_doc, dict) or not isinstance(ls_doc.get("terminals"), list):
+                            incomplete = True
+                            _add_error("hc_ls_invalid_payload")
+                            ls_doc = None
+                except subprocess.TimeoutExpired:
+                    incomplete = True
+                    _add_error("hc_ls_timeout")
+                except (OSError, subprocess.SubprocessError, ValueError) as exc:
+                    incomplete = True
+                    _add_error(f"hc_ls_{type(exc).__name__}")
+
+                if ls_doc is not None:
+                    ls_by_addr = {}
+                    candidates = []
+                    for term in ls_doc["terminals"]:
+                        if not isinstance(term, dict):
+                            continue
+                        addr = term.get("address")
+                        if _is_valid_hc_address(addr):
+                            ls_by_addr[addr] = term
+                        if term.get("state") == "live" and term.get("status") == "blocked":
+                            if not _is_valid_hc_address(addr):
+                                _add_error("invalid_terminal_address")
+                                continue
+                            candidates.append(addr)
+
+                    get_cache = {}
+                    for addr in candidates:
+                        if monotonic_fn() >= deadline:
+                            incomplete = True
+                            _add_error("total_budget_exceeded")
+                            break
+                        candidates_checked += 1
+                        doc, get_err = _hc_get_terminal(
+                            hc_bin, addr, get_cache, deadline, monotonic_fn, hc_run_cmd
+                        )
+                        if get_err is not None:
+                            incomplete = True
+                            _add_error(get_err)
+                            continue
+                        if doc.get("state") != "live":
+                            continue
+                        status_obj = doc.get("status")
+                        if not isinstance(status_obj, dict) or status_obj.get("state") != "blocked":
+                            continue
+
+                        raw_parent = doc.get("parent")
+                        if not isinstance(raw_parent, str) or not raw_parent:
+                            continue
+
+                        raw_name = doc.get("name")
+                        if raw_name is not None and not _is_valid_hc_name(raw_name):
+                            _add_error(f"{addr}: invalid_terminal_name")
+
+                        labels = doc.get("labels") if isinstance(doc.get("labels"), dict) else {}
+                        raw_task = labels.get("herdr.task")
+                        seen_task = isinstance(raw_task, str) and bool(raw_task.strip())
+                        task_label_raw = raw_task.strip() if seen_task else None
+                        task_cwd = doc.get("cwd") if seen_task else None
+
+                        visited = {addr}
+                        cur_parent = raw_parent
+                        coord_addr = None
+                        coord_doc = None
+                        coord_reason = "no_coordinator"
+                        parent_fetch_failed = False
+
+                        for _ in range(WORKER_STUCK_MAX_PARENT_HOPS):
+                            if not _is_valid_hc_address(cur_parent):
+                                coord_reason = "invalid_parent"
+                                break
+                            if cur_parent in visited:
+                                coord_reason = "parent_cycle"
+                                break
+                            visited.add(cur_parent)
+
+                            p_doc, p_err = _hc_get_terminal(
+                                hc_bin, cur_parent, get_cache, deadline, monotonic_fn, hc_run_cmd
+                            )
+                            if p_err is not None:
+                                incomplete = True
+                                _add_error(p_err)
+                                coord_reason = "parent_fetch_failed"
+                                parent_fetch_failed = True
+                                break
+
+                            p_labels = p_doc.get("labels") if isinstance(p_doc.get("labels"), dict) else {}
+                            p_task = p_labels.get("herdr.task")
+                            p_has_task = isinstance(p_task, str) and bool(p_task.strip())
+                            if p_has_task:
+                                if not seen_task:
+                                    seen_task = True
+                                    task_label_raw = p_task.strip()
+                                    task_cwd = p_doc.get("cwd")
+                                next_parent = p_doc.get("parent")
+                                if not isinstance(next_parent, str) or not next_parent:
+                                    coord_reason = "no_coordinator"
+                                    break
+                                cur_parent = next_parent
+                                continue
+
+                            if seen_task:
+                                coord_addr = cur_parent
+                                coord_doc = p_doc
+                                break
+                            next_parent = p_doc.get("parent")
+                            if not isinstance(next_parent, str) or not next_parent:
+                                break
+                            cur_parent = next_parent
+                        else:
+                            if seen_task:
+                                coord_reason = "parent_depth_exceeded"
+
+                        if not seen_task:
+                            continue
+
+                        raw_kind = status_obj.get("kind")
+                        if raw_kind is None or raw_kind == "":
+                            kind_val = None
+                        elif isinstance(raw_kind, str):
+                            kind_val = raw_kind
+                        else:
+                            ignored.append({"address": addr, "reason": "kind:invalid"})
+                            continue
+
+                        if kind_val == "auth":
+                            ignored.append({"address": addr, "reason": "auth"})
+                            continue
+                        raw_msg = status_obj.get("msg")
+                        if (
+                            _is_agy_terminal(doc, ls_by_addr.get(addr))
+                            and kind_val == "permission"
+                            and isinstance(raw_msg, str)
+                            and raw_msg.strip() == "Approve plan"
+                        ):
+                            ignored.append({"address": addr, "reason": "agy_approve_plan"})
+                            continue
+                        if kind_val is not None and kind_val not in allowed_kinds:
+                            ignored.append({"address": addr, "reason": f"kind:{_sanitize_hc_kind(kind_val)}"})
+                            continue
+
+                        status_ms = doc.get("status_ms")
+                        if (
+                            isinstance(status_ms, bool)
+                            or not isinstance(status_ms, (int, float))
+                            or not math.isfinite(status_ms)
+                            or status_ms <= 0
+                        ):
+                            _add_error(f"{addr}: invalid_status_ms")
+                            continue
+                        if status_ms > now_ms:
+                            _add_error(f"{addr}: future_status_ms")
+                            continue
+
+                        elapsed_ms = now_ms - float(status_ms)
+                        stuck_minutes = int(elapsed_ms // 60000.0)
+                        if elapsed_ms < min_ms:
+                            below_threshold.append(
+                                {
+                                    "address": addr,
+                                    "kind": kind_val,
+                                    "stuck_minutes": stuck_minutes,
+                                }
+                            )
+                            continue
+
+                        status_ms_int = int(status_ms)
+                        event_key = f"{addr}:{status_ms_int}"
+                        active_event_keys.add(event_key)
+
+                        coord_where = None
+                        if isinstance(coord_doc, dict):
+                            c_labels = coord_doc.get("labels") if isinstance(coord_doc.get("labels"), dict) else {}
+                            coord_where = c_labels.get("where")
+                            if not isinstance(coord_where, str) and coord_addr in ls_by_addr:
+                                coord_where = ls_by_addr[coord_addr].get("where")
+                        task_ref = _extract_task_ref(task_label_raw, cwd=task_cwd, coord_where=coord_where)
+
+                        if coord_doc is not None:
+                            coord_qualified, coord_agent, coord_reason = _qualify_coordinator(
+                                coord_doc, ls_by_addr.get(coord_addr)
+                            )
+                        else:
+                            coord_qualified = False
+                            coord_agent = None
+
+                        prev_ev = prev_state["events"].get(event_key, {})
+                        prev_coord_dt = parse_iso_utc(prev_ev.get("coordinator_notified_at_utc"))
+                        prev_ha_dt = parse_iso_utc(prev_ev.get("ha_inbox_notified_at_utc"))
+                        need_coord = (prev_coord_dt is None) or ((now - prev_coord_dt).total_seconds() >= repeat_seconds)
+                        need_ha_inbox = (prev_ha_dt is None) or ((now - prev_ha_dt).total_seconds() >= repeat_seconds)
+
+                        stuck_events.append(
+                            {
+                                "event_key": event_key,
+                                "address": addr,
+                                "task": task_ref,
+                                "kind": kind_val,
+                                "status_ms": status_ms_int,
+                                "stuck_minutes": stuck_minutes,
+                                "coordinator": coord_addr if coord_qualified else None,
+                                "coordinator_candidate": coord_addr,
+                                "coordinator_agent": coord_agent,
+                                "coordinator_qualified": coord_qualified,
+                                "coordinator_reason": coord_reason,
+                                "parent_fetch_failed": parent_fetch_failed,
+                                "need_coord": need_coord,
+                                "need_ha_inbox": need_ha_inbox,
+                                "prev_coord_outcome": prev_ev.get("coordinator_last_outcome"),
+                            }
+                        )
+
+    consecutive_failures = (prev_state["consecutive_failures"] + 1) if incomplete else 0
+    issues = []
+    if consecutive_failures >= WORKER_STUCK_CONSECUTIVE_FAIL_THRESHOLD:
+        first_err = errors[0] if errors else "unknown"
+        issues.append(
+            make_issue(
+                "worker_stuck:check_failed",
+                "worker_stuck",
+                f"施工終端卡住巡檢已連續 {consecutive_failures} 輪失敗 ({first_err})",
+                f"consecutive_failures={consecutive_failures}, errors={'; '.join(errors[:5])}",
+            )
+        )
+
+    prune_inactive = core_running and not incomplete
+    working_events = _prune_worker_stuck_events(
+        prev_state.get("events", {}),
+        now,
+        repeat_seconds,
+        active_event_keys,
+        prune_inactive=prune_inactive,
+    )
+    for ev in stuck_events:
+        ekey = ev["event_key"]
+        existing = working_events.get(ekey, {})
+        working_events[ekey] = {
+            "address": ev["address"],
+            "status_ms": ev["status_ms"],
+            "task": ev["task"],
+            "coordinator": ev["coordinator"],
+            "first_seen_utc": existing.get("first_seen_utc") or now_iso,
+            "last_seen_utc": now_iso,
+            "coordinator_notified_at_utc": existing.get("coordinator_notified_at_utc"),
+            "coordinator_last_outcome": existing.get("coordinator_last_outcome"),
+            "ha_inbox_notified_at_utc": existing.get("ha_inbox_notified_at_utc"),
+        }
+
+    working_state = {
+        "schema": WORKER_STUCK_STATE_SCHEMA,
+        "updated_at_utc": now_iso,
+        "consecutive_failures": consecutive_failures,
+        "events": working_events,
+    }
+
+    state_writable = True
+    if not check_only and not no_notify:
+        try:
+            save_worker_stuck_state(state_path, working_state)
+        except OSError as exc:
+            state_writable = False
+            _add_error(f"state_write_failed:{type(exc).__name__}")
+            issues.append(
+                make_issue(
+                    "worker_stuck:state_error",
+                    "worker_stuck",
+                    f"worker_stuck 狀態檔無法寫入 ({type(exc).__name__})，已暫停送出卡住通知",
+                    f"path={state_path}, error={type(exc).__name__}",
+                )
+            )
+
+    phase1_elapsed = max(0.0, monotonic_fn() - start_mono)
+    report = {
+        "core_running": core_running,
+        "incomplete": incomplete,
+        "consecutive_failures": consecutive_failures,
+        "candidates_checked": candidates_checked,
+        "stuck_count": len(stuck_events),
+        "stuck": [
+            {
+                "address": ev["address"],
+                "task": ev["task"],
+                "kind": ev["kind"],
+                "stuck_minutes": ev["stuck_minutes"],
+                "coordinator": ev["coordinator"],
+                "coordinator_qualified": ev["coordinator_qualified"],
+                "coordinator_reason": ev["coordinator_reason"],
+                "need_coord": ev["need_coord"],
+                "need_ha_inbox": ev["need_ha_inbox"],
+            }
+            for ev in stuck_events
+        ],
+        "below_threshold": below_threshold,
+        "ignored": ignored,
+        "error_count": len(errors),
+        "errors": errors,
+        "elapsed_seconds": round(phase1_elapsed, 3),
+    }
+
+    return {
+        "report": report,
+        "issues": issues,
+        "stuck_events": stuck_events,
+        "working_state": working_state,
+        "state_writable": state_writable,
+        "phase1_elapsed": phase1_elapsed,
+        "budget_remaining": max(0.0, WORKER_STUCK_TOTAL_BUDGET_SECONDS - phase1_elapsed),
+        "hc_bin": hc_bin,
+        "ha_inbox_path": ha_inbox_path,
+        "state_path": state_path,
+        "skipped": skipped,
+    }
+
+
+def notify_worker_stuck(ws_plan, now, check_only=False, no_notify=False, monotonic_fn=time.monotonic, hc_run_cmd=None):
+    if ws_plan is None:
+        return None
+    report = ws_plan["report"]
+    if check_only or no_notify:
+        return {
+            **report,
+            "notified": [],
+            "notifications_suppressed": bool(no_notify),
+        }
+    if not ws_plan["state_writable"]:
+        return {
+            **report,
+            "notified": [],
+            "state_error": True,
+        }
+
+    phase2_start = monotonic_fn()
+    deadline = phase2_start + ws_plan["budget_remaining"]
+    state = ws_plan["working_state"]
+    state_path = ws_plan["state_path"]
+    hc_bin = ws_plan["hc_bin"]
+    ha_inbox_path = ws_plan["ha_inbox_path"]
+    now_iso = format_iso_utc(now)
+    notified = []
+
+    pending = [ev for ev in ws_plan["stuck_events"] if ev["need_coord"] or ev["need_ha_inbox"]]
+    pending.sort(key=lambda item: (item["status_ms"], item["address"]))
+
+    for ev in pending:
+        remaining = deadline - monotonic_fn()
+        if remaining <= 0:
+            report["incomplete"] = True
+            if len(report["errors"]) < WORKER_STUCK_MAX_ERRORS:
+                report["errors"].append("total_budget_exceeded")
+                report["error_count"] = len(report["errors"])
+            break
+
+        ekey = ev["event_key"]
+        ev_state = state["events"].setdefault(
+            ekey,
+            {
+                "address": ev["address"],
+                "status_ms": ev["status_ms"],
+                "task": ev["task"],
+                "coordinator": ev["coordinator"],
+                "first_seen_utc": now_iso,
+                "last_seen_utc": now_iso,
+                "coordinator_notified_at_utc": None,
+                "coordinator_last_outcome": None,
+                "ha_inbox_notified_at_utc": None,
+            },
+        )
+
+        if ev["need_coord"]:
+            if ev["coordinator_qualified"] and ev["coordinator"]:
+                msg = _format_coordinator_message(ev)
+                send_timeout = min(HC_SEND_TIMEOUT_SECONDS, remaining)
+                try:
+                    res = _run_hc(
+                        hc_bin,
+                        ["send", ev["coordinator"], msg],
+                        send_timeout,
+                        run_cmd=hc_run_cmd,
+                    )
+                    if res.returncode == 0:
+                        coord_status = "sent"
+                        ev_state["coordinator_notified_at_utc"] = now_iso
+                        ev_state["coordinator_last_outcome"] = "sent"
+                    else:
+                        coord_status = "failed"
+                        ev_state["coordinator_last_outcome"] = "failed"
+                except subprocess.TimeoutExpired:
+                    coord_status = "uncertain"
+                    ev_state["coordinator_notified_at_utc"] = now_iso
+                    ev_state["coordinator_last_outcome"] = "uncertain"
+                except (OSError, subprocess.SubprocessError, ValueError):
+                    coord_status = "failed"
+                    ev_state["coordinator_last_outcome"] = "failed"
+            else:
+                coord_status = "no_coordinator"
+                ev_state["coordinator_last_outcome"] = "no_coordinator"
+        else:
+            coord_status = "already_uncertain" if ev.get("prev_coord_outcome") == "uncertain" else "already_sent"
+
+        if ev["need_ha_inbox"]:
+            reason_zh = _coord_reason_to_zh(ev.get("coordinator_reason"))
+            line = _format_ha_inbox_line(now, ev, coord_status, reason_zh)
+            try:
+                _append_ha_inbox(ha_inbox_path, line)
+                ha_status = "appended"
+                ev_state["ha_inbox_notified_at_utc"] = now_iso
+            except (OSError, ValueError) as exc:
+                ha_status = f"failed:{type(exc).__name__}"
+        else:
+            ha_status = "already_appended"
+
+        try:
+            save_worker_stuck_state(state_path, state)
+        except OSError as exc:
+            if len(report["errors"]) < WORKER_STUCK_MAX_ERRORS:
+                report["errors"].append(f"state_save_failed:{type(exc).__name__}")
+                report["error_count"] = len(report["errors"])
+
+        notified.append(
+            {
+                "address": ev["address"],
+                "task": ev["task"],
+                "coordinator": ev["coordinator"],
+                "coordinator_status": coord_status,
+                "ha_inbox_status": ha_status,
+            }
+        )
+
+    total_elapsed = ws_plan["phase1_elapsed"] + max(0.0, monotonic_fn() - phase2_start)
+    report["elapsed_seconds"] = round(total_elapsed, 3)
+    return {
+        **report,
+        "notified": notified,
+    }
+
+
 def run_once(
     config,
     now=None,
@@ -2054,6 +2945,8 @@ def run_once(
     osascript_sender=send_osascript,
     sample_caches_fn=sample_caches,
     monotonic_fn=time.monotonic,
+    hc_run_cmd=None,
+    core_running_fn=None,
 ):
     now = now or utc_now()
     host_label = config.get("host_label", "mac-mini")
@@ -2120,9 +3013,36 @@ def run_once(
             "errors": [f"hygiene: {type(exc).__name__}"],
         }
         next_hygiene_state = None
+    try:
+        ws_plan = detect_worker_stuck(
+            config,
+            state_dir,
+            now,
+            check_only=check_only,
+            no_notify=no_notify,
+            monotonic_fn=monotonic_fn,
+            hc_run_cmd=hc_run_cmd,
+            core_running_fn=core_running_fn,
+        )
+        if ws_plan is not None:
+            if ws_plan["skipped"]:
+                skipped.extend(ws_plan["skipped"])
+            ws_issues = ws_plan["issues"]
+        else:
+            ws_issues = []
+    except Exception as exc:  # noqa: BLE001
+        ws_plan = None
+        ws_issues = [
+            make_issue(
+                "worker_stuck:check_failed",
+                "worker_stuck",
+                f"施工終端卡住巡檢設定或執行失敗 ({type(exc).__name__})",
+                f"detect_worker_stuck failed: {type(exc).__name__}: {exc}",
+            )
+        ]
     report_skipped(skipped)
 
-    all_issues = disk_issues + launchd_issues + http_issues + imap_issues + hygiene_issues
+    all_issues = disk_issues + launchd_issues + http_issues + imap_issues + hygiene_issues + ws_issues
 
     tg_cfg = config.get("telegram", {})
     tg_env = read_telegram_env(tg_cfg.get("env_file", "~/.config/jcv/portfolio-dashboard/portfolio-runtime.env"))
@@ -2152,6 +3072,8 @@ def run_once(
         }
         if hygiene_report is not None:
             check_result["hygiene"] = hygiene_report
+        if ws_plan is not None:
+            check_result["worker_stuck"] = ws_plan["report"]
         return check_result
 
     alerting_cfg = config.get("alerting", {})
@@ -2257,6 +3179,25 @@ def run_once(
     except OSError as exc:
         print(f"prod-watch: could not record state: {type(exc).__name__}", file=sys.stderr)
 
+    ws_run_report = None
+    if ws_plan is not None:
+        try:
+            ws_run_report = notify_worker_stuck(
+                ws_plan,
+                now,
+                check_only=check_only,
+                no_notify=no_notify,
+                monotonic_fn=monotonic_fn,
+                hc_run_cmd=hc_run_cmd,
+            )
+        except Exception as exc:  # noqa: BLE001
+            ws_run_report = {
+                **ws_plan["report"],
+                "incomplete": True,
+                "error_count": ws_plan["report"]["error_count"] + 1,
+                "errors": (ws_plan["report"]["errors"] + [f"notify_{type(exc).__name__}"])[:WORKER_STUCK_MAX_ERRORS],
+            }
+
     data_vol = disk_report["volumes"][0] if disk_report["volumes"] else {}
     run_result = {
         "schema": "jcv.prod-watch-run/v1",
@@ -2286,6 +3227,8 @@ def run_once(
             "unexpected_repos": len(hygiene_report.get("repos", {}).get("unexpected", [])),
             "known_repos": len(hygiene_report.get("repos", {}).get("known", [])),
         }
+    if ws_run_report is not None:
+        run_result["worker_stuck"] = ws_run_report
     return run_result
 
 

@@ -292,5 +292,15 @@
         ]
       }
     ]
+  },
+  "worker_stuck": {
+    "hc_bin": "~/.local/bin/hc",
+    "min_minutes": 15,
+    "repeat_hours": 24,
+    "kinds": [
+      "permission",
+      "question"
+    ],
+    "ha_inbox": "/Volumes/JCV-Projects/tools/handoff/HA-inbox.md"
   }
 }
