@@ -341,6 +341,8 @@ AGENT="$HOME/Library/LaunchAgents/tw.jcv.imap-backup.plist"
      echo BACKUP_AND_QUIESCE_OK
    ```
 
+   **必須同時印出 `NO_ACTIVE_BACKUP_PROC`、`LOCK_FREE` 與 `BACKUP_AND_QUIESCE_OK` 才可進步驟 2**；若有任何步驟失敗或無輸出就停下處理。
+
 2. **更新程式並先以 v1 設定確認向下相容**：
 
    ```sh
@@ -393,6 +395,8 @@ AGENT="$HOME/Library/LaunchAgents/tw.jcv.imap-backup.plist"
    PY
    ```
 
+   註：因 `spool` 與 `state` 仍位於 `/Volumes/jcv-imap-recovery`，`mounts` 維持保留該加密卷（其未掛載時會依既有保護回 `mount_missing`）；只有確認 `spool`／`state` 與金鑰都已不在該卷上時才可從 `mounts` 移除。
+
 ### 2. 驗收
 
 1. **唯讀預檢與審計**：
@@ -435,16 +439,15 @@ AGENT="$HOME/Library/LaunchAgents/tw.jcv.imap-backup.plist"
 若新流程異常或被 TCC 拒絕，執行以下步驟退回 v1，**嚴禁刪除任何 `batch-*`、`state`、`spool`、log，也不改動遠端任何 commit**：
 
 ```sh
-launchctl bootout "gui/$(id -u)/tw.jcv.imap-backup" 2>/dev/null || true
-pgrep -fl 'macos-backup.py' || echo NO_ACTIVE_BACKUP_PROC
-/usr/bin/python3 -c 'import fcntl,os,sys; fd=os.open(sys.argv[1], os.O_RDONLY); fcntl.flock(fd, fcntl.LOCK_EX|fcntl.LOCK_NB); print("LOCK_FREE")' "$RUNTIME_BACKUP/run.lock"
-
-cp -p "$RUNTIME_BACKUP/macos-backup.py.v1.bak" "$RUNTIME_BACKUP/macos-backup.py"
-cp -p "$RUNTIME_BACKUP/config.json.v1.bak" "$RUNTIME_BACKUP/config.json"
-chmod 0644 "$RUNTIME_BACKUP/macos-backup.py" "$RUNTIME_BACKUP/config.json"
-
-/usr/bin/python3 -IB "$RUNTIME_BACKUP/macos-backup.py" check-config --config "$RUNTIME_BACKUP/config.json"
-launchctl bootstrap "gui/$(id -u)" "$AGENT"
+(launchctl bootout "gui/$(id -u)/tw.jcv.imap-backup" 2>/dev/null || true) &&
+  test -z "$(pgrep -fl 'macos-backup.py')" && echo NO_ACTIVE_BACKUP_PROC &&
+  /usr/bin/python3 -c 'import fcntl,os,sys; fd=os.open(sys.argv[1], os.O_RDONLY); fcntl.flock(fd, fcntl.LOCK_EX|fcntl.LOCK_NB); print("LOCK_FREE")' "$RUNTIME_BACKUP/run.lock" &&
+  cp -p "$RUNTIME_BACKUP/macos-backup.py.v1.bak" "$RUNTIME_BACKUP/macos-backup.py" &&
+  cp -p "$RUNTIME_BACKUP/config.json.v1.bak" "$RUNTIME_BACKUP/config.json" &&
+  chmod 0644 "$RUNTIME_BACKUP/macos-backup.py" "$RUNTIME_BACKUP/config.json" &&
+  /usr/bin/python3 -IB "$RUNTIME_BACKUP/macos-backup.py" check-config --config "$RUNTIME_BACKUP/config.json" &&
+  launchctl bootstrap "gui/$(id -u)" "$AGENT" &&
+  echo ROLLBACK_RESTORED_OK
 ```
 
-預期：`check-config` 回 `CONFIG_OK`，排程恢復以 v1 執行（不跑 `export`）。已產生的 `$EXP_NEW` 批次與 `$STATE`、`repo` 原地保留供查因。
+預期：**必須同時看到 `NO_ACTIVE_BACKUP_PROC`、`LOCK_FREE`、`CONFIG_OK` 與 `ROLLBACK_RESTORED_OK`**；若有任何一步失敗或仍有行程存活就停下處理（勿強制寫檔），排程恢復以 v1 執行（不跑 `export`）。已產生的 `$EXP_NEW` 批次與 `$STATE`、`repo` 原地保留供查因。

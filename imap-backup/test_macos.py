@@ -1620,7 +1620,7 @@ class ExportPolicyParity(unittest.TestCase):
             json.dumps({'ref': '/synthetic/signing.pem'}).encode(),
             json.dumps({'pem': '-----BEGIN PRIVATE KEY-----'}).encode(),
             json.dumps({'note': '"a\\\nb" "\\u0074oken"'}).encode(),
-            json.dumps({'a': '\u002ffoo\u001cbar.pem'}).encode(),
+            br'{"a":"\u002ffoo\u001cbar.pem"}',
         ]
         for raw in safe_cases:
             with self.subTest(kind='safe', raw=raw[:40]):
@@ -1652,6 +1652,11 @@ class V2ConfigAndAudit(V2Case):
             'config_export_retry_delay   ': {'exportRetryDelay': '0'},
             'config_keys': {'unexpected': 1},
         }
+        (self.root / 'outside-ledger').mkdir(mode=0o700, exist_ok=True)
+        for code, change in bad_cases.items():
+            with self.subTest(code=code, change=change):
+                res = self.run_app('check-config', '--config', str(self.v2_config(**change)))[1]
+                self.assertEqual(res.get('reasonCode'), code.strip())
         bad_json_cfg = self.root / 'list-cfg.json'
         bad_json_cfg.write_text('[]')
         bad_json_cfg.chmod(0o644)
@@ -1967,13 +1972,21 @@ class V2ExportAndRun(V2Case):
         self.assertEqual(after_calls['n'], 2)
         self.assertEqual(json.loads(buf2.getvalue().splitlines()[-1])['pendingAfter'], 0)
 
-        # 若最後一次點數期間 .writer 一直都在，重試 3 次後回 ledger_busy 且不刪 .writer
-        writer.mkdir(mode=0o700)
-        self.app.count_pending_sources = real_count
+        # 若最後一次點數期間 .writer 一直都在，重試 3 次（共 4 次）後回 ledger_busy 且不刪 .writer
+        exhaust_calls = {'n': 0}
+
+        def writer_stuck_on_final_count(ledger, data, exported_paths):
+            exhaust_calls['n'] += 1
+            if exhaust_calls['n'] == 1 and not os.path.lexists(str(writer)):
+                writer.mkdir(mode=0o700)
+            return real_count(ledger, data, exported_paths)
+
+        self.app.count_pending_sources = writer_stuck_on_final_count
         run_id_busy = '20261211T132300+0800-bbbb0003'
         with self.hold(run_id_busy, 'export'), contextlib.redirect_stdout(io.StringIO()):
             with self.assertRaisesRegex(RuntimeError, '^ledger_busy$'):
                 self.app.export_stage(cfg_obj, run_id_busy)
+        self.assertEqual(exhaust_calls['n'], 4)
         self.assertTrue(writer.is_dir())
         writer.rmdir()
 
