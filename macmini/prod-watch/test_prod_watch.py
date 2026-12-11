@@ -2981,6 +2981,171 @@ class WorkerStuckTests(unittest.TestCase):
             gw_srv.shutdown()
             gw_srv.server_close()
 
+    def test_shell_wrapped_claude_coordinator_vs_shells_and_stale_status(self):
+        gw_srv, _ = start_gateway_server()
+        try:
+            with _isolated_temp_dir() as tmp:
+                root = Path(tmp)
+                now = datetime(2026, 12, 11, 13, 0, tzinfo=timezone.utc)
+                cfg, ha_inbox, vols, services = self._setup_env(root, now, gw_port=gw_srv.server_port)
+                (root / "runtime.env").write_text(
+                    "TELEGRAM_ALERT_ENABLED=true\nTELEGRAM_BOT_TOKEN=111:AAA\nTELEGRAM_CHAT_ID=123\n",
+                    encoding="utf-8",
+                )
+                old_ms = int((now - timedelta(minutes=20)).timestamp() * 1000)
+                calls = []
+                ls_data = [
+                    {"address": "t_script", "agent": "claude-code", "state": "live", "status": "done"},
+                    {"address": "t_zsh", "agent": "zsh", "state": "live"},
+                    {"address": "t_stale", "agent": "claude-code", "state": "live", "status": "done"},
+                    {"address": "t_dashc", "agent": "claude-code", "state": "live", "status": "done"},
+                    {"address": "t_noargv", "agent": "claude-code", "state": "live", "status": "done"},
+                    {"address": "t_nostatus", "agent": "claude-code", "state": "live"},
+                    {"address": "w_ok", "agent": "antigravity", "state": "live", "status": "blocked", "parent": "t_script"},
+                    {"address": "w_zsh", "agent": "antigravity", "state": "live", "status": "blocked", "parent": "t_zsh"},
+                    {"address": "w_stale", "agent": "antigravity", "state": "live", "status": "blocked", "parent": "t_stale"},
+                    {"address": "w_dashc", "agent": "antigravity", "state": "live", "status": "blocked", "parent": "t_dashc"},
+                    {"address": "w_noargv", "agent": "antigravity", "state": "live", "status": "blocked", "parent": "t_noargv"},
+                    {"address": "w_nostatus", "agent": "antigravity", "state": "live", "status": "blocked", "parent": "t_nostatus"},
+                ]
+                get_map = {
+                    # Real t8-t12 shape: script-wrapped bash + status.app=claude-code, state=done -> QUALIFIED
+                    "t_script": {"address": "t_script", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "done"}, "foreground": {"name": "bash", "argv": ["sh", "/volumes/jcv/podcast.sh"]}},
+                    # Real t3 shape: zsh -l, status=null -> DISQUALIFIED
+                    "t_zsh": {"address": "t_zsh", "state": "live", "parent": None, "labels": {}, "status": None, "foreground": {"name": "zsh", "argv": ["/bin/zsh", "-l"]}},
+                    # Stale status=done after returning to zsh -l -> DISQUALIFIED
+                    "t_stale": {"address": "t_stale", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "done"}, "foreground": {"name": "zsh", "argv": ["/bin/zsh", "-l"]}},
+                    # sh -c / bash -lc -> DISQUALIFIED
+                    "t_dashc": {"address": "t_dashc", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "done"}, "foreground": {"name": "bash", "argv": ["sh", "-c", "claude"]}},
+                    # Missing argv -> DISQUALIFIED
+                    "t_noargv": {"address": "t_noargv", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "done"}, "foreground": {"name": "bash"}},
+                    # status=None despite ls agent=claude-code -> DISQUALIFIED
+                    "t_nostatus": {"address": "t_nostatus", "state": "live", "parent": None, "labels": {}, "status": None, "foreground": {"name": "bash", "argv": ["sh", "/volumes/jcv/podcast.sh"]}},
+                    "w_ok": {"address": "w_ok", "state": "live", "parent": "t_script", "labels": {"herdr.task": "jcv-ops#1"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": old_ms},
+                    "w_zsh": {"address": "w_zsh", "state": "live", "parent": "t_zsh", "labels": {"herdr.task": "jcv-ops#2"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": old_ms + 1},
+                    "w_stale": {"address": "w_stale", "state": "live", "parent": "t_stale", "labels": {"herdr.task": "jcv-ops#3"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": old_ms + 2},
+                    "w_dashc": {"address": "w_dashc", "state": "live", "parent": "t_dashc", "labels": {"herdr.task": "jcv-ops#4"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": old_ms + 3},
+                    "w_noargv": {"address": "w_noargv", "state": "live", "parent": "t_noargv", "labels": {"herdr.task": "jcv-ops#5"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": old_ms + 4},
+                    "w_nostatus": {"address": "w_nostatus", "state": "live", "parent": "t_nostatus", "labels": {"herdr.task": "jcv-ops#6"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": old_ms + 5},
+                }
+
+                # Also verify direct helper edge cases
+                self.assertTrue(PW._is_shell_script_wrapper(["bash", "-e", "/tmp/run.sh"]))
+                self.assertTrue(PW._is_shell_script_wrapper(["sh", "--", "/tmp/run.sh"]))
+                self.assertFalse(PW._is_shell_script_wrapper(["bash", "-lc", "claude"]))
+                self.assertFalse(PW._is_shell_script_wrapper(["sh", "-s", "/tmp/run.sh"]))
+                self.assertFalse(PW._is_shell_script_wrapper(["sh"]))
+                self.assertFalse(PW._is_shell_script_wrapper("sh /tmp/run.sh"))
+
+                hc_cmd = self._make_fake_hc(ls_data, get_map, calls_log=calls)
+                res = self._run(cfg, root, now, vols, services, hc_cmd)
+                send_calls = [c for c in calls if c[0][0] == "send"]
+                self.assertEqual(len(send_calls), 1)
+                self.assertEqual(send_calls[0][0][1], "t_script")
+                self.assertIn("w_ok", send_calls[0][0][2])
+
+                by_addr = {item["address"]: item for item in res["worker_stuck"]["notified"]}
+                self.assertEqual(by_addr["w_ok"]["coordinator_status"], "sent")
+                for bad_worker in ("w_zsh", "w_stale", "w_dashc", "w_noargv", "w_nostatus"):
+                    self.assertEqual(by_addr[bad_worker]["coordinator_status"], "no_coordinator")
+
+                # Phase 2 re-check must also run the same wrapper/shell check when t_script drops to zsh -l
+                calls.clear()
+                get_map["w_ok2"] = {"address": "w_ok2", "state": "live", "parent": "t_script", "labels": {"herdr.task": "jcv-ops#7"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": old_ms + 10}
+                ls_data.append({"address": "w_ok2", "agent": "antigravity", "state": "live", "status": "blocked", "parent": "t_script"})
+                broken_services = {
+                    "tw.jcv.course-site.gateway": {"pid": 100, "list_status": 0, "state": "running", "runs": 1, "print_pid": 100, "last_exit": "0"},
+                    "tw.jcv.imap-backup": {"pid": None, "list_status": 75, "state": "not running", "runs": 2, "last_exit": "75"},
+                }
+
+                def drop_to_zsh_between_phases(api_base, token, chat_id, text, timeout=10):
+                    get_map["t_script"] = {"address": "t_script", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "done"}, "foreground": {"name": "zsh", "argv": ["/bin/zsh", "-l"]}}
+                    return {"ok": True, "status": 200}
+
+                res2 = self._run(cfg, root, now + timedelta(minutes=1), vols, broken_services, hc_cmd, telegram_sender=drop_to_zsh_between_phases)
+                self.assertFalse(any(c[0][0] == "send" for c in calls))
+                by_addr2 = {item["address"]: item for item in res2["worker_stuck"]["notified"]}
+                self.assertEqual(by_addr2["w_ok2"]["coordinator_status"], "no_coordinator")
+        finally:
+            gw_srv.shutdown()
+            gw_srv.server_close()
+
+    def test_coordinator_blocked_or_error_defers_send_and_backfills_on_recovery(self):
+        gw_srv, _ = start_gateway_server()
+        try:
+            with _isolated_temp_dir() as tmp:
+                root = Path(tmp)
+                t0 = datetime(2026, 12, 11, 13, 0, tzinfo=timezone.utc)
+                cfg, ha_inbox, vols, services = self._setup_env(root, t0, gw_port=gw_srv.server_port)
+                (root / "runtime.env").write_text(
+                    "TELEGRAM_ALERT_ENABLED=true\nTELEGRAM_BOT_TOKEN=111:AAA\nTELEGRAM_CHAT_ID=123\n",
+                    encoding="utf-8",
+                )
+                old_ms = int((t0 - timedelta(minutes=20)).timestamp() * 1000)
+                calls = []
+                ls_data = [
+                    {"address": "t8", "agent": "claude-code", "state": "live", "status": "blocked"},
+                    {"address": "t9", "agent": "claude-code", "state": "live", "status": "error"},
+                    {"address": "t1", "agent": "antigravity", "state": "live", "status": "blocked", "parent": "t8"},
+                    {"address": "t2", "agent": "antigravity", "state": "live", "status": "blocked", "parent": "t9"},
+                ]
+                get_map = {
+                    "t8": {"address": "t8", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "blocked", "kind": "permission"}, "foreground": {"name": "bash", "argv": ["sh", "/volumes/jcv/ops.sh"]}},
+                    "t9": {"address": "t9", "state": "live", "parent": None, "labels": {}, "status": {"app": "claude-code", "state": "error"}, "foreground": {"name": "bash", "argv": ["sh", "/volumes/jcv/sm.sh"]}},
+                    "t1": {"address": "t1", "state": "live", "parent": "t8", "labels": {"herdr.task": "jcv-ops#11"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": old_ms},
+                    "t2": {"address": "t2", "state": "live", "parent": "t9", "labels": {"herdr.task": "jcv-self-media#2"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": old_ms + 1000},
+                }
+                hc_cmd = self._make_fake_hc(ls_data, get_map, calls_log=calls)
+
+                # Round 1: t8 is blocked, t9 is error -> MUST NOT send hc send; HA-inbox notes coordinators stopped
+                r0 = self._run(cfg, root, t0, vols, services, hc_cmd)
+                self.assertFalse(any(c[0][0] == "send" for c in calls))
+                by_addr0 = {item["address"]: item for item in r0["worker_stuck"]["notified"]}
+                self.assertEqual(by_addr0["t1"]["coordinator_status"], "coordinator_blocked")
+                self.assertEqual(by_addr0["t2"]["coordinator_status"], "coordinator_error")
+                inbox_lines0 = [ln for ln in ha_inbox.read_text(encoding="utf-8").splitlines() if ln.startswith("- ")]
+                self.assertEqual(len(inbox_lines0), 2)
+                self.assertIn("主控 t8 目前也停住了（blocked", inbox_lines0[0])
+                self.assertIn("主控 t9 目前也停住了（error", inbox_lines0[1])
+
+                # Round 2: t8 & t9 recover to done -> MUST backfill hc send without duplicating HA-inbox!
+                get_map["t8"]["status"] = {"app": "claude-code", "state": "done"}
+                get_map["t9"]["status"] = {"app": "claude-code", "state": "working"}
+                r1 = self._run(cfg, root, t0 + timedelta(minutes=15), vols, services, hc_cmd)
+                send_targets = [c[0][1] for c in calls if c[0][0] == "send"]
+                self.assertEqual(send_targets, ["t8", "t9"])
+                by_addr1 = {item["address"]: item for item in r1["worker_stuck"]["notified"]}
+                self.assertEqual(by_addr1["t1"]["coordinator_status"], "sent")
+                self.assertEqual(by_addr1["t1"]["ha_inbox_status"], "already_appended")
+                self.assertEqual(by_addr1["t2"]["coordinator_status"], "sent")
+                self.assertEqual(by_addr1["t2"]["ha_inbox_status"], "already_appended")
+                inbox_lines1 = [ln for ln in ha_inbox.read_text(encoding="utf-8").splitlines() if ln.startswith("- ")]
+                self.assertEqual(len(inbox_lines1), 2)
+
+                # Also verify Phase 2 re-check catches coordinator becoming blocked right before send
+                calls.clear()
+                get_map["t3"] = {"address": "t3", "state": "live", "parent": "t8", "labels": {"herdr.task": "jcv-ops#12"}, "status": {"app": "antigravity", "state": "blocked", "kind": "permission"}, "status_ms": old_ms + 2000}
+                ls_data.append({"address": "t3", "agent": "antigravity", "state": "live", "status": "blocked", "parent": "t8"})
+                broken_services = {
+                    "tw.jcv.course-site.gateway": {"pid": 100, "list_status": 0, "state": "running", "runs": 1, "print_pid": 100, "last_exit": "0"},
+                    "tw.jcv.imap-backup": {"pid": None, "list_status": 75, "state": "not running", "runs": 2, "last_exit": "75"},
+                }
+
+                def block_coord_between_phases(api_base, token, chat_id, text, timeout=10):
+                    get_map["t8"]["status"] = {"app": "claude-code", "state": "blocked", "kind": "permission"}
+                    return {"ok": True, "status": 200}
+
+                r2 = self._run(cfg, root, t0 + timedelta(minutes=30), vols, broken_services, hc_cmd, telegram_sender=block_coord_between_phases)
+                self.assertFalse(any(c[0][0] == "send" for c in calls))
+                by_addr2 = {item["address"]: item for item in r2["worker_stuck"]["notified"]}
+                self.assertEqual(by_addr2["t3"]["coordinator_status"], "coordinator_blocked")
+                inbox_lines2 = [ln for ln in ha_inbox.read_text(encoding="utf-8").splitlines() if ln.startswith("- ")]
+                self.assertEqual(len(inbox_lines2), 3)
+                self.assertIn("主控 t8 目前也停住了（blocked", inbox_lines2[2])
+        finally:
+            gw_srv.shutdown()
+            gw_srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

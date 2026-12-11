@@ -52,6 +52,7 @@ WORKER_STUCK_STATE_SCHEMA = "jcv.prod-watch-worker-stuck/v1"
 TAIPEI_TZ = timezone(timedelta(hours=8))
 HC_ALLOWED_VERBS = frozenset({"ls", "get", "send", "server status"})
 ALLOWED_COORDINATOR_AGENTS = frozenset({"claude-code", "codex", "antigravity"})
+ALLOWED_COORDINATOR_STATUS_STATES = frozenset({"idle", "working", "done"})
 SHELL_PROCESS_NAMES = frozenset(
     {"zsh", "bash", "sh", "fish", "nu", "tcsh", "csh", "ksh", "dash", "pwsh", "powershell"}
 )
@@ -277,7 +278,6 @@ def compute_statvfs_metrics(st):
 
 
 def sample_caches(now=None, primary_metrics=None, include_system_caches=True):
-    now_was_none = now is None
     now = now or utc_now()
     home = Path.home()
     row = {
@@ -2291,6 +2291,44 @@ def _is_agy_terminal(doc, ls_entry):
     return False
 
 
+def _is_shell_script_wrapper(argv):
+    if not isinstance(argv, list) or len(argv) < 2:
+        return False
+    if any(not isinstance(item, str) for item in argv):
+        return False
+    if not argv[0].strip():
+        return False
+
+    idx = 1
+    while idx < len(argv):
+        arg = argv[idx]
+        if arg == "--":
+            if idx + 1 >= len(argv):
+                return False
+            script = argv[idx + 1]
+            return bool(script.strip()) and script.strip() != "-" and "\n" not in script and "\r" not in script
+        if arg in ("", "-"):
+            return False
+        if arg.startswith("-"):
+            if arg == "-c" or arg == "--command":
+                return False
+            if not arg.startswith("--") and ("c" in arg[1:] or "s" in arg[1:]):
+                return False
+            if arg == "-o":
+                idx += 2
+                continue
+            idx += 1
+            continue
+        if arg.startswith("+"):
+            if arg == "+o":
+                idx += 2
+                continue
+            idx += 1
+            continue
+        return bool(arg.strip()) and "\n" not in arg and "\r" not in arg
+    return False
+
+
 def _qualify_coordinator(coord_doc, ls_entry):
     if not isinstance(coord_doc, dict) or coord_doc.get("state") != "live":
         return False, None, "not_live"
@@ -2300,23 +2338,36 @@ def _qualify_coordinator(coord_doc, ls_entry):
         if isinstance(fg_name, str) and fg_name.strip():
             proc = os.path.basename(fg_name.strip()).lstrip("-").lower()
             if proc in SHELL_PROCESS_NAMES:
-                return False, None, f"foreground_shell:{proc}"
+                if not _is_shell_script_wrapper(fg.get("argv")):
+                    return False, None, f"foreground_shell:{proc}"
 
-    observed = []
-    for cand in (
+    status_obj = coord_doc.get("status")
+    if not isinstance(status_obj, dict):
+        return False, None, "no_status"
+
+    raw_app = status_obj.get("app")
+    status_app = raw_app.strip() if isinstance(raw_app, str) and raw_app.strip() else None
+    if status_app is None or status_app not in ALLOWED_COORDINATOR_AGENTS:
+        return False, None, "disallowed_agent"
+
+    for extra_agent in (
         coord_doc.get("agent"),
         ls_entry.get("agent") if isinstance(ls_entry, dict) else None,
-        coord_doc["status"].get("app") if isinstance(coord_doc.get("status"), dict) else None,
     ):
-        if isinstance(cand, str) and cand.strip():
-            observed.append(cand.strip())
+        if isinstance(extra_agent, str) and extra_agent.strip():
+            if extra_agent.strip() not in ALLOWED_COORDINATOR_AGENTS:
+                return False, None, "disallowed_agent"
 
-    if not observed:
-        return False, None, "unknown_agent"
-    for agent_name in observed:
-        if agent_name not in ALLOWED_COORDINATOR_AGENTS:
-            return False, None, "disallowed_agent"
-    return True, observed[0], "ok"
+    raw_state = status_obj.get("state")
+    status_state = raw_state.strip() if isinstance(raw_state, str) else None
+    if status_state == "blocked":
+        return False, status_app, "coordinator_blocked"
+    if status_state == "error":
+        return False, status_app, "coordinator_error"
+    if status_state not in ALLOWED_COORDINATOR_STATUS_STATES:
+        return False, None, "coordinator_state_invalid"
+
+    return True, status_app, "ok"
 
 
 def _is_hc_not_found(res):
@@ -2389,6 +2440,10 @@ def _format_ha_inbox_line(now, ev, coord_status, coord_reason_zh):
         advice = f"通知主控 {coord} 失敗（下輪將重試），請以 hc read {addr} 查看畫面並確認是否需處理"
     elif coord_status == "deferred":
         advice = f"通知主控 {coord} 延至下輪（本輪時間預算不足），請以 hc read {addr} 查看畫面並確認是否需處理"
+    elif coord_status in ("coordinator_blocked", "coordinator_error"):
+        target_label = ev.get("coordinator_candidate") or "上層主控"
+        state_word = "blocked" if coord_status == "coordinator_blocked" else "error"
+        advice = f"主控 {target_label} 目前也停住了（{state_word}，暫未送出，待主控恢復後下輪補送），請以 hc read {addr} 查看畫面並確認是否需處理"
     else:
         advice = f"找不到主控（{coord_reason_zh}），請以 hc read {addr} 查看畫面並確認是否需處理"
     return f"- {ts_taipei}｜prod-watch（自動）｜{ev['task']} {addr}｜{problem}｜{advice}"
@@ -2428,6 +2483,10 @@ def _coord_reason_to_zh(reason):
         "parent_gone": "上層終端已不存在",
         "invalid_parent": "上層終端位址格式不合法",
         "not_live": "上層終端已非 live",
+        "no_status": "上層終端沒有 AI 狀態回報",
+        "coordinator_blocked": "主控終端目前也停在 blocked",
+        "coordinator_error": "主控終端目前處於 error",
+        "coordinator_state_invalid": "主控終端狀態不完整",
         "unknown_agent": "上層終端不是合格 AI 助理",
         "disallowed_agent": "上層終端為非 AI 助理或 shell",
     }
@@ -2953,12 +3012,21 @@ def notify_worker_stuck(ws_plan, now, check_only=False, no_notify=False, monoton
                     else:
                         c_ok, _, c_reason = _qualify_coordinator(fresh_c, None)
                         if not c_ok:
-                            ev["coordinator"] = None
-                            ev["coordinator_qualified"] = False
-                            ev["coordinator_reason"] = c_reason
-                            ev_state["coordinator"] = None
-                            coord_status = "no_coordinator"
-                            ev_state["coordinator_last_outcome"] = "no_coordinator"
+                            if c_reason in ("coordinator_blocked", "coordinator_error"):
+                                ev["coordinator_candidate"] = ev["coordinator"]
+                                ev["coordinator"] = None
+                                ev["coordinator_qualified"] = False
+                                ev["coordinator_reason"] = c_reason
+                                ev_state["coordinator"] = None
+                                coord_status = c_reason
+                                ev_state["coordinator_last_outcome"] = c_reason
+                            else:
+                                ev["coordinator"] = None
+                                ev["coordinator_qualified"] = False
+                                ev["coordinator_reason"] = c_reason
+                                ev_state["coordinator"] = None
+                                coord_status = "no_coordinator"
+                                ev_state["coordinator_last_outcome"] = "no_coordinator"
                         else:
                             msg = _format_coordinator_message(ev)
                             try:
@@ -2983,14 +3051,19 @@ def notify_worker_stuck(ws_plan, now, check_only=False, no_notify=False, monoton
                                 coord_status = "failed"
                                 ev_state["coordinator_last_outcome"] = "failed"
         elif ev["need_coord"]:
-            coord_status = "no_coordinator"
-            ev_state["coordinator_last_outcome"] = "no_coordinator"
+            if ev.get("coordinator_reason") in ("coordinator_blocked", "coordinator_error"):
+                coord_status = ev["coordinator_reason"]
+                ev_state["coordinator_last_outcome"] = coord_status
+            else:
+                coord_status = "no_coordinator"
+                ev_state["coordinator_last_outcome"] = "no_coordinator"
         else:
             coord_status = "already_uncertain" if ev.get("prev_coord_outcome") == "uncertain" else "already_sent"
 
         force_ha_update = (
             coord_status in ("uncertain", "no_coordinator")
-            and ev_state.get("ha_inbox_last_coord_outcome") in ("failed", "deferred")
+            and ev_state.get("ha_inbox_last_coord_outcome")
+            in ("failed", "deferred", "coordinator_blocked", "coordinator_error")
         )
         should_write_ha = (ev["need_ha_inbox"] and not ev.get("parent_fetch_failed")) or force_ha_update
         if should_write_ha:
