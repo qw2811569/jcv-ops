@@ -13,7 +13,9 @@ import os
 from pathlib import Path
 import platform
 import plistlib
+import select
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -68,6 +70,7 @@ class Case(unittest.TestCase):
         self.app = load(self.program, 'macos_backup_copy')
         self.app.REQUIRE_DARWIN = False
         self.app.taipei = lambda: True
+        self.app.VOLUMES_ROOT = self.root / 'Volumes'
         self.app.is_mount = lambda path: Path(path) == self.root / 'vol'
         self.uuid = '11111111-2222-3333-4444-555555555555'
         self.volume = {'MountPoint': str(self.root / 'vol'), 'VolumeUUID': self.uuid}
@@ -1480,6 +1483,776 @@ class RepoLocation(Case):
             for cmd in ('check-config', 'run'):
                 code, payload, out = probe.run_app(cmd, '--config', str(unchecked_cfg))
                 self.assertEqual((code, payload.get('reasonCode')), (1, 'path_not_on_checked_mount'), out)
+
+
+FORBIDDEN_PROD_PREFIXES = (
+    '/Volumes/JCV-Projects/runtime',
+    '/Volumes/jcv-imap-recovery',
+    os.path.expanduser('~/Library/LaunchAgents'),
+)
+
+
+def assert_safe_test_path(testcase, path):
+    resolved = os.path.realpath(str(path))
+    for prefix in FORBIDDEN_PROD_PREFIXES:
+        prefix_resolved = os.path.realpath(prefix)
+        testcase.assertFalse(
+            resolved == prefix_resolved or resolved.startswith(prefix_resolved + '/'),
+            f'forbidden production path in test: {resolved}',
+        )
+    testcase.assertNotIn('jcv-courses', resolved)
+
+
+class V2Case(Case):
+    """JO-9 v2 隔離測試基底：exports 在 data 之外，全用暫存目錄與合成資料。"""
+
+    def setUp(self):
+        super().setUp()
+        if hasattr(signal, 'SIGALRM'):
+            def on_timeout(signum, frame):
+                raise TimeoutError('V2Case test exceeded 90s timeout')
+            old_handler = signal.signal(signal.SIGALRM, on_timeout)
+            signal.alarm(90)
+            self.addCleanup(lambda: (signal.alarm(0), signal.signal(signal.SIGALRM, old_handler)))
+        self.v2_exports = self.root / 'v2-exports'
+        self.v2_exports.mkdir(mode=0o700)
+        self.v2_exports.chmod(0o700)
+        self.data_state = self.data / 'state'
+        self.data_state.mkdir(parents=True, mode=0o700)
+        self.data_state.chmod(0o700)
+        (self.data_state / 'run.lock').write_bytes(b'')
+        (self.data_state / 'run.lock').chmod(0o600)
+        for p in (self.root, self.remote, self.data, self.ledger, self.v2_exports, self.spool, self.state):
+            assert_safe_test_path(self, p)
+
+    def v2_config(self, **change):
+        value = {
+            'schema': 'jcv.imap-backup-macos/v2',
+            'exports': str(self.v2_exports),
+            'data': str(self.data),
+            'ledger': str(self.ledger),
+            'mounts': [{'path': str(self.root / 'vol'), 'volumeUUID': self.uuid}],
+            'spool': str(self.spool),
+            'state': str(self.state),
+            'lock': str(self.root / 'lock/run.lock'),
+            'key': str(self.root / 'keys/deploy_key'),
+            'knownHosts': str(self.known_hosts),
+            'remote': str(self.remote),
+            'dailyGate': None,
+            'exportRetryDelay': 0,
+        }
+        value.update(change)
+        for key in ('exports', 'data', 'ledger', 'spool', 'state', 'lock', 'key', 'knownHosts', 'remote'):
+            if isinstance(value.get(key), str):
+                assert_safe_test_path(self, value[key])
+        path = self.root / 'config.json'
+        path.write_text(json.dumps(value))
+        path.chmod(0o644)
+        return path
+
+    def run_v2(self, **change):
+        return self.run_app('run', '--config', str(self.v2_config(**change)))
+
+    def write_ledger_event(self, kind, payload=None, raw=None):
+        if raw is None:
+            raw = (json.dumps(payload or {'kind': kind}) + '\n').encode()
+        hashed = sha(raw)
+        directory = self.ledger / kind
+        directory.mkdir(parents=True, mode=0o700, exist_ok=True)
+        path = directory / (hashed + '.json')
+        path.write_bytes(raw)
+        path.chmod(0o600)
+        return path, raw, hashed
+
+    def write_aux_event(self, subdir, name, payload=None, raw=None):
+        if raw is None:
+            raw = (json.dumps(payload or {'aux': subdir}) + '\n').encode()
+        hashed = sha(raw)
+        directory = self.data / subdir
+        directory.mkdir(parents=True, mode=0o700, exist_ok=True)
+        path = directory / name
+        path.write_bytes(raw)
+        path.chmod(0o600)
+        return path, raw, hashed
+
+    def write_module_failure(self, payload=None, raw=None):
+        if raw is None:
+            raw = (json.dumps(payload or {'reportStatus': 'ledger_failed'}) + '\n').encode()
+        hashed = sha(raw)
+        path = self.data / 'runs/ledger-module-failure.json'
+        path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        path.write_bytes(raw)
+        path.chmod(0o600)
+        return path, raw, hashed
+
+
+class ExportPolicyParity(unittest.TestCase):
+    """釘住 macos-backup.py 與 imap-ledger/export-events.py 的憑證字樣與 KINDS 規則一致。"""
+
+    def test_policy_constants_and_assert_nonsecret_match_export_events(self):
+        app = load(HERE / 'macos-backup.py', 'macos_backup_parity')
+        legacy = load(HERE.parent / 'imap-ledger/export-events.py', 'legacy_export_events')
+        self.assertEqual(app.KINDS, legacy.KINDS)
+        self.assertEqual(app.POLICY_SOURCE_SHA256, legacy.POLICY_SOURCE_SHA256)
+        self.assertEqual(app.POLICY_PATTERN_SHA256, legacy.POLICY_PATTERN_SHA256)
+        self.assertEqual((app.UNSAFE.pattern, app.UNSAFE.flags), (legacy.UNSAFE.pattern, legacy.UNSAFE.flags))
+        self.assertEqual((app.UNSAFE_ASCII.pattern, app.UNSAFE_ASCII.flags),
+                         (legacy.UNSAFE_ASCII.pattern, legacy.UNSAFE_ASCII.flags))
+
+        safe_cases = [
+            b'{"schema":"imap.daily-blindspot/v1","asOfDate":"2026-12-10","count":3}',
+            json.dumps({'note': '一般市場紀錄與中文說明', 'items': [1, 2, 3]}).encode(),
+            json.dumps({'url': 'https://example.invalid/path?a=1&b=2'}).encode(),
+        ]
+        unsafe_cases = [
+            json.dumps({'\u0074oken': 'CANARY'}).encode(),
+            json.dumps({'note': '說明sk-' + 'x' * 16}).encode(),
+            json.dumps({'note': '中文.env中文'}).encode(),
+            json.dumps({'note': '授權Bearer\u00a0synthetic'}).encode(),
+            json.dumps({'note': '授權Bearer\ufeffsynthetic'}).encode(),
+            json.dumps({'note': '代碼AKIA' + 'A' * 16}).encode(),
+            json.dumps({'note': '備註ghp_' + 'x' * 16}).encode(),
+            json.dumps({'ref': '/synthetic/.ssh/id_rsa'}).encode(),
+            json.dumps({'ref': '/synthetic/.aws/config'}).encode(),
+            json.dumps({'ref': '/synthetic/.config/gcloud/config'}).encode(),
+            json.dumps({'ref': '%2Fsynthetic%2F.ssh%2Fid_rsa'}).encode(),
+            json.dumps({'ref': r'C:\synthetic\.ssh\id_rsa'}).encode(),
+            json.dumps({'ref': '/synthetic/signing.pem'}).encode(),
+            json.dumps({'pem': '-----BEGIN PRIVATE KEY-----'}).encode(),
+            json.dumps({'note': '"a\\\nb" "\\u0074oken"'}).encode(),
+        ]
+        for raw in safe_cases:
+            with self.subTest(kind='safe', raw=raw[:40]):
+                legacy.assert_nonsecret(raw)
+                app.assert_nonsecret(raw)
+        for raw in unsafe_cases:
+            with self.subTest(kind='unsafe', raw=raw[:40]):
+                with self.assertRaisesRegex(RuntimeError, '^secret_pattern$'):
+                    legacy.assert_nonsecret(raw)
+                with self.assertRaisesRegex(RuntimeError, '^secret_pattern$'):
+                    app.assert_nonsecret(raw)
+
+
+class V2ConfigAndAudit(V2Case):
+    def test_v2_config_rejects_exports_inside_data_and_overlaps(self):
+        bad_cases = {
+            'config_exports_inside_data': {'exports': str(self.data / 'ledger-exports')},
+            'config_exports_inside_data ': {'exports': str(self.data)},
+            'config_exports_inside_data  ': {'exports': str(self.root / 'vol/var/lib')},
+            'config_paths_overlap': {'exports': str(self.spool / 'exports')},
+            'config_paths_overlap ': {'exports': str(self.state / 'exports')},
+            'config_paths_overlap  ': {'exports': str(self.root / 'keys')},
+            'config_paths_overlap   ': {'exports': str(self.root / 'lock')},
+            'config_sources_outside_data': {'ledger': str(self.root / 'outside-ledger')},
+            'config_sources_outside_data ': {'ledger': str(self.data)},
+            'config_export_retry_delay': {'exportRetryDelay': -1},
+            'config_export_retry_delay ': {'exportRetryDelay': 301},
+            'config_export_retry_delay  ': {'exportRetryDelay': True},
+            'config_export_retry_delay   ': {'exportRetryDelay': '0'},
+            'config_keys': {'unexpected': 1},
+        }
+        (self.root / 'outside-ledger').mkdir(mode=0o700, exist_ok=True)
+        for code, change in bad_cases.items():
+            with self.subTest(code=code, change=change):
+                res = self.run_app('check-config', '--config', str(self.v2_config(**change)))[1]
+                self.assertEqual(res.get('reasonCode'), code.strip())
+
+    def test_v2_check_config_readonly_and_validates_paths(self):
+        cfg = self.v2_config()
+        code, payload, out = self.run_app('check-config', '--config', str(cfg))
+        self.assertEqual((code, payload.get('status')), (0, 'CONFIG_OK'), out)
+        self.assertEqual(payload.get('schema'), 'jcv.imap-backup-macos/v2')
+        self.assertEqual(payload.get('exports'), str(self.v2_exports))
+        self.assertEqual(payload.get('data'), str(self.data))
+        self.assertEqual(payload.get('ledger'), str(self.ledger))
+        self.assertFalse((self.root / 'lock/run.lock').exists())
+
+        self.v2_exports.chmod(0o755)
+        self.assertEqual(self.run_app('check-config', '--config', str(cfg))[1]['reasonCode'], 'exports_owner_or_mode')
+        self.v2_exports.chmod(0o700)
+
+        shutil.rmtree(self.ledger)
+        self.assertEqual(self.run_app('check-config', '--config', str(cfg))[1]['reasonCode'], 'source_directory_missing')
+        self.ledger.write_text('not-a-dir')
+        self.assertEqual(self.run_app('check-config', '--config', str(cfg))[1]['reasonCode'], 'source_directory_type')
+        self.ledger.unlink()
+        self.ledger.symlink_to(self.spool)
+        self.assertEqual(self.run_app('check-config', '--config', str(cfg))[1]['reasonCode'], 'config_path_ledger')
+
+    def test_v1_run_and_audit_behavior_unchanged_with_unexported_sources(self):
+        self.write_ledger_event('daily', {'n': 1})
+        self.write_aux_event('runs/ledger-adoptions', 'a' * 64 + '.json', {'adopt': 1})
+        self.write_module_failure({'fail': 1})
+        v1_cfg = self.config()
+        code, report, out = self.run_app('audit', '--config', str(v1_cfg))
+        self.assertEqual((code, report.get('status')), (0, 'PASS'), out)
+        # v1 audit 只計 prediction-ledger，不計 runs 三項
+        self.assertEqual(report['ledgerEventsNotYetExported'], 1)
+        code, last, out = self.run_app('run', '--config', str(v1_cfg))
+        self.assertEqual((code, last.get('status')), (0, 'RUN_OK'), out)
+        self.assertEqual(set(last.keys()), {'status', 'runId'})
+        self.assertEqual(list(self.exports.glob('batch-*')), [])
+
+        # v2 audit 會把 runs 三項也算進 ledgerEventsNotYetExported
+        code, v2_report, out = self.run_app('audit', '--config', str(self.v2_config()))
+        self.assertEqual((code, v2_report.get('status')), (0, 'PASS'), out)
+        self.assertEqual(v2_report['ledgerEventsNotYetExported'], 3)
+
+    def test_export_cli_refused_without_gate_or_on_v1_config(self):
+        run_id = '20261211T120000+0800-aaaaaaaa'
+        v2_cfg = self.v2_config()
+        result = subprocess.run(['/usr/bin/python3', '-IB', str(self.program), 'export', '--config', str(v2_cfg),
+                                 '--run', run_id], capture_output=True, text=True)
+        self.assertEqual(json.loads(result.stdout.splitlines()[-1])['reasonCode'], 'run_lock_not_held')
+        with self.hold(run_id, 'collect'), self.assertRaisesRegex(RuntimeError, 'run_gate_mismatch'):
+            self.app.export_stage(self.app.load_config(v2_cfg), run_id)
+        v1_cfg = self.config()
+        with self.hold(run_id, 'export'), self.assertRaisesRegex(RuntimeError, 'export_requires_v2'):
+            self.app.export_stage(self.app.load_config(v1_cfg), run_id)
+
+
+class V2ExportAndRun(V2Case):
+    def test_first_catchup_splits_batches_with_45mb_file_then_second_run_zero_new(self):
+        # 45 MB 與 25 MB 合計超過 64 MiB，必須拆成兩批；failure 與 measurement 缺席屬正常
+        pad45 = b'{"pad":"' + b'0' * (45_000_000 - 10) + b'"}'
+        pad25 = b'{"pad":"' + b'0' * (25_000_000 - 10) + b'"}'
+        self.assertEqual((len(pad45), len(pad25)), (45_000_000, 25_000_000))
+        self.write_ledger_event('reconciliation', raw=pad45)
+        self.write_ledger_event('reconciliation', raw=pad25)
+        for kind in ('adoption', 'adoption-intent', 'adoption-link', 'prediction',
+                     'coverage', 'daily', 'snapshot', 'outbox-completed'):
+            self.write_ledger_event(kind, {'kind': kind, 'ok': True})
+
+        code, last, out = self.run_v2()
+        self.assertEqual((code, last.get('status')), (0, 'RUN_OK'), out)
+        self.assertEqual(len(last['newBatches']), 2)
+        self.assertEqual(last['newEvents'], 10)
+        self.assertEqual(last['pendingAfter'], 0)
+        self.assertEqual(last['largeFiles'], [])
+
+        batches = sorted(self.v2_exports.glob('batch-*'))
+        self.assertEqual([b.name for b in batches], sorted(last['newBatches']))
+        linux = load(HERE / 'imap-backup.py', 'imap_backup_linux_v2')
+        owner = (os.getuid(), os.getgid())
+        for batch in batches:
+            rows, raws, dirs, _ = self.app.walk_batch(batch, owner)
+            manifest = self.app.validate(rows, raws, dirs)
+            receipt = json.loads(raws['receipt.json'])
+            self.assertEqual(receipt['status'], 'EXPORTED_PENDING_P4_GITHUB_READBACK')
+            self.assertFalse(receipt['backupSuccessful'])
+            self.assertEqual(receipt['externalCalls'], 0)
+            self.assertLessEqual(sum(r['bytes'] for r in manifest['files']), 64 * 1024 * 1024)
+            if all(r['bytes'] <= 16 * 1024 * 1024 for r in manifest['files']):
+                files, ldirs, _ = linux.snapshot(batch, owner)
+                linux.validate(files, ldirs)
+
+        receipt = json.loads((self.state / 'receipts' / (last['runId'] + '.json')).read_bytes())
+        self.assertEqual(receipt['newBatches'], last['newBatches'])
+        self.assertEqual(receipt['newEvents'], 10)
+        self.assertEqual(receipt['pendingAfter'], 0)
+        self.assertEqual(receipt['largeFiles'], [])
+
+        code2, audit2, _ = self.run_app('audit', '--config', str(self.v2_config()))
+        self.assertEqual((code2, audit2['status'], audit2['ledgerEventsNotYetExported']), (0, 'PASS', 0))
+
+        # 第二場：0 新增、不產空批
+        before_log = self.log()
+        code, second, out = self.run_v2()
+        self.assertEqual((code, second.get('status')), (0, 'RUN_OK'), out)
+        self.assertEqual(second['newBatches'], [])
+        self.assertEqual(second['newEvents'], 0)
+        self.assertEqual(second['pendingAfter'], 0)
+        self.assertEqual(len(list(self.v2_exports.glob('batch-*'))), 2)
+        self.assertIn('pushed 0 commit(s)', out)
+        self.assertEqual(self.log(), before_log)
+
+        # 增量：新增 1 筆事件時，不重讀既有批次的 events/ 也不重讀已匯出的 prediction-ledger 原檔
+        inc_path, _, _ = self.write_ledger_event('daily', {'kind': 'daily', 'seq': 2})
+        read_paths = []
+        real_read_small = self.app.read_small
+
+        def spy_read(path, limit=self.app.MAX_FILE, dir_fd=None):
+            read_paths.append(os.path.realpath(str(path)))
+            return real_read_small(path, limit, dir_fd)
+
+        cfg_obj = self.app.load_config(self.v2_config())
+        inc_run = '20261211T130000+0800-11111111'
+        self.app.read_small = spy_read
+        self.addCleanup(setattr, self.app, 'read_small', real_read_small)
+        with self.hold(inc_run, 'export'), contextlib.redirect_stdout(io.StringIO()) as buf:
+            self.app.export_stage(cfg_obj, inc_run)
+        inc_meta = json.loads(buf.getvalue().splitlines()[-1])
+        self.assertEqual(inc_meta['newEvents'], 1)
+        self.assertEqual(inc_meta['pendingAfter'], 0)
+        self.assertIn(os.path.realpath(str(inc_path)), read_paths)
+        self.assertFalse(any('/events/' in p for p in read_paths))
+        self.assertFalse(any(p.startswith(os.path.realpath(str(self.ledger)) + '/')
+                             and p != os.path.realpath(str(inc_path)) for p in read_paths))
+
+    def test_over_50mb_reported_in_large_files_and_over_64mib_rejected(self):
+        big50 = b'{"pad":"' + b'0' * (50_000_001 - 10) + b'"}'
+        self.assertEqual(len(big50), 50_000_001)
+        _, _, hashed = self.write_ledger_event('reconciliation', raw=big50)
+        code, last, out = self.run_v2()
+        self.assertEqual((code, last.get('status')), (0, 'RUN_OK'), out)
+        expected_large = [{'path': f'reconciliation/{hashed}.json', 'bytes': 50_000_001}]
+        self.assertEqual(last['largeFiles'], expected_large)
+        receipt = json.loads((self.state / 'receipts' / (last['runId'] + '.json')).read_bytes())
+        self.assertEqual(receipt['largeFiles'], expected_large)
+
+        over = self.ledger / 'daily' / ('f' * 64 + '.json')
+        over.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        with open(over, 'wb') as handle:
+            handle.truncate(64 * 1024 * 1024 + 1)
+        over.chmod(0o600)
+        code, fail, out = self.run_v2()
+        self.assertEqual(code, 1)
+        self.assertTrue(fail['reasonCode'].startswith('export_failed:file_size_limit:'), out)
+
+    def test_file_count_ceiling_splits_batches(self):
+        for i in range(7):
+            self.write_ledger_event('daily', {'seq': i})
+        real_max = self.app.EXPORT_BATCH_MAX_FILES
+        self.app.EXPORT_BATCH_MAX_FILES = 3
+        self.addCleanup(setattr, self.app, 'EXPORT_BATCH_MAX_FILES', real_max)
+        cfg_obj = self.app.load_config(self.v2_config())
+        run_id = '20261211T131000+0800-22222222'
+        with self.hold(run_id, 'export'), contextlib.redirect_stdout(io.StringIO()) as buf:
+            self.app.export_stage(cfg_obj, run_id)
+        meta = json.loads(buf.getvalue().splitlines()[-1])
+        self.assertEqual(len(meta['newBatches']), 3)
+        self.assertEqual((meta['newEvents'], meta['pendingAfter']), (7, 0))
+        counts = [json.loads((self.v2_exports / b / 'receipt.json').read_text())['eventCount'] for b in meta['newBatches']]
+        self.assertEqual(counts, [3, 3, 1])
+
+    def test_runs_adoptions_failures_and_module_failure_lifecycle(self):
+        # adoptions 檔名是 outbox key（不等於內容 sha256）
+        adopt_key = '1' * 64 + '.json'
+        adopt_path, adopt_raw, adopt_sha = self.write_aux_event('runs/ledger-adoptions', adopt_key, {'adopt': 1})
+        self.assertNotEqual(adopt_path.stem, adopt_sha)
+        fail_raw = b'{"fail":1}\n'
+        fail_sha = sha(fail_raw)
+        fail_path, _, _ = self.write_aux_event('runs/ledger-failures', fail_sha + '.json', raw=fail_raw)
+        mod_path, mod_raw1, mod_sha1 = self.write_module_failure({'attempt': 1})
+
+        code, first, out = self.run_v2()
+        self.assertEqual((code, first.get('status')), (0, 'RUN_OK'), out)
+        self.assertEqual((first['newEvents'], first['pendingAfter']), (3, 0))
+        manifest = json.loads((self.v2_exports / first['newBatches'][0] / 'manifest.json').read_text())
+        by_path = {r['path']: r for r in manifest['files']}
+        self.assertEqual(by_path[f'runs/ledger-adoptions/{adopt_sha}.json']['sourcePath'],
+                         f'runs/ledger-adoptions/{adopt_key}')
+        self.assertEqual(by_path[f'runs/ledger-failures/{fail_sha}.json']['sourcePath'],
+                         f'runs/ledger-failures/{fail_sha}.json')
+        self.assertEqual(by_path[f'runs/ledger-module-failure/{mod_sha1}.json']['sourcePath'],
+                         'runs/ledger-module-failure.json')
+
+        # 第二場：0 新增
+        code, second, out = self.run_v2()
+        self.assertEqual((code, second.get('status')), (0, 'RUN_OK'), out)
+        self.assertEqual((second['newBatches'], second['newEvents'], second['pendingAfter']), ([], 0, 0))
+
+        # 同名 adoptions 內容改變時停下，不產批
+        adopt_path.write_bytes(b'{"adopt":2}\n')
+        code, fail, _ = self.run_v2()
+        self.assertEqual((code, fail['reasonCode']), (1, 'export_failed:source_event_disappeared'))
+        self.assertEqual(len(list(self.v2_exports.glob('batch-*'))), 1)
+        adopt_path.write_bytes(adopt_raw)
+
+        # module-failure 內容改變時收成新事件；消失不算錯
+        _, _, mod_sha2 = self.write_module_failure({'attempt': 2})
+        code, third, out = self.run_v2()
+        self.assertEqual((code, third.get('status')), (0, 'RUN_OK'), out)
+        self.assertEqual((third['newEvents'], third['pendingAfter']), (1, 0))
+        m3 = json.loads((self.v2_exports / third['newBatches'][0] / 'manifest.json').read_text())
+        self.assertEqual([r['path'] for r in m3['files']], [f'runs/ledger-module-failure/{mod_sha2}.json'])
+
+        mod_path.unlink()
+        code, fourth, out = self.run_v2()
+        self.assertEqual((code, fourth.get('status')), (0, 'RUN_OK'), out)
+        self.assertEqual((fourth['newBatches'], fourth['newEvents'], fourth['pendingAfter']), ([], 0, 0))
+
+        # failures 消失與內容竄改都停下
+        fail_path.write_bytes(b'{"fail":9}\n')
+        self.assertEqual(self.run_v2()[1]['reasonCode'], 'export_failed:source_hash_mismatch')
+        fail_path.unlink()
+        self.assertEqual(self.run_v2()[1]['reasonCode'], 'export_failed:source_event_disappeared')
+
+    def test_writer_busy_retries_and_never_deletes_or_renames_writer(self):
+        self.assertEqual((self.app.EXPORT_RETRY_LIMIT, self.app.EXPORT_RETRY_DELAY), (3, 60))
+        self.assertGreaterEqual(self.app.TIMEOUT['export'], 30 * 60)
+        self.write_ledger_event('daily', {'n': 1})
+        writer = self.ledger / '.writer'
+
+        # .writer 可以是目錄、一般檔或 dangling symlink，最多重試 3 次（共 4 次）後失敗且絕不刪改 .writer
+        for kind in ('dir', 'file', 'symlink'):
+            with self.subTest(kind=kind):
+                if kind == 'dir':
+                    writer.mkdir(mode=0o700)
+                elif kind == 'file':
+                    writer.write_text('busy')
+                else:
+                    writer.symlink_to('missing-lock')
+                attempts = {'n': 0}
+                real_snap = self.app.snapshot_sources
+
+                def count_snap(*a):
+                    attempts['n'] += 1
+                    return real_snap(*a)
+
+                cfg_obj = self.app.load_config(self.v2_config())
+                run_id = f'20261211T132000+0800-aaaa000{len(kind)}'
+                self.app.snapshot_sources = count_snap
+                try:
+                    with self.hold(run_id, 'export'), contextlib.redirect_stdout(io.StringIO()):
+                        with self.assertRaisesRegex(RuntimeError, '^ledger_busy$'):
+                            self.app.export_stage(cfg_obj, run_id)
+                finally:
+                    self.app.snapshot_sources = real_snap
+                self.assertEqual(attempts['n'], 4)
+                self.assertTrue(os.path.lexists(writer))
+                self.assertEqual(list(self.v2_exports.glob('batch-*')), [])
+                if kind == 'dir':
+                    writer.rmdir()
+                else:
+                    writer.unlink()
+
+        # 第 2 次重試時 .writer 目錄消失 -> 成功
+        writer.mkdir(mode=0o700)
+        seen = {'n': 0}
+        real_snap = self.app.snapshot_sources
+
+        def clear_on_retry(*a):
+            seen['n'] += 1
+            if seen['n'] == 2 and writer.exists():
+                writer.rmdir()
+            return real_snap(*a)
+
+        cfg_obj = self.app.load_config(self.v2_config())
+        run_id = '20261211T132100+0800-bbbb0001'
+        self.app.snapshot_sources = clear_on_retry
+        self.addCleanup(setattr, self.app, 'snapshot_sources', real_snap)
+        with self.hold(run_id, 'export'), contextlib.redirect_stdout(io.StringIO()) as buf:
+            self.assertEqual(self.app.export_stage(cfg_obj, run_id), 0)
+        self.assertEqual(seen['n'], 4)
+        self.assertFalse(writer.exists())
+        self.assertEqual(len(list(self.v2_exports.glob('batch-*'))), 1)
+        self.assertEqual(json.loads(buf.getvalue().splitlines()[-1])['pendingAfter'], 0)
+
+    def test_source_changes_without_writer_retries_and_gives_up(self):
+        # 沒有 .writer 時，adoption-intent 或 runs/ledger-adoptions 變動要靠前後清單＋stat 擋下並重試
+        self.write_ledger_event('adoption-intent', {'step': 1})
+        self.write_aux_event('runs/ledger-adoptions', '2' * 64 + '.json', {'adopt': 1})
+
+        real_snap = self.app.snapshot_sources
+        calls = {'n': 0}
+
+        def unstable_always(*a):
+            calls['n'] += 1
+            if calls['n'] % 2 == 0:
+                # 在 after 快照之前寫入新檔，才能測到前後快照不同
+                self.write_ledger_event('adoption-intent', {'race': calls['n']})
+            return real_snap(*a)
+
+        cfg_obj = self.app.load_config(self.v2_config())
+        run_id = '20261211T133000+0800-cccc0001'
+        self.app.snapshot_sources = unstable_always
+        try:
+            with self.hold(run_id, 'export'), contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(RuntimeError, '^source_changed_retry_after_writer$'):
+                    self.app.export_stage(cfg_obj, run_id)
+        finally:
+            self.app.snapshot_sources = real_snap
+        self.assertEqual(calls['n'], 8)
+        self.assertEqual(list(self.v2_exports.glob('batch-*')), [])
+        self.assertEqual(list(self.v2_exports.glob('.pending-*')), [])
+
+        # 變動一次後穩定下來 -> 重試成功
+        calls['n'] = 0
+
+        def unstable_once(*a):
+            calls['n'] += 1
+            if calls['n'] == 2:
+                self.write_aux_event('runs/ledger-adoptions', '3' * 64 + '.json', {'adopt': 2})
+            return real_snap(*a)
+
+        self.app.snapshot_sources = unstable_once
+        self.addCleanup(setattr, self.app, 'snapshot_sources', real_snap)
+        run_id2 = '20261211T133100+0800-cccc0002'
+        with self.hold(run_id2, 'export'), contextlib.redirect_stdout(io.StringIO()) as buf:
+            self.assertEqual(self.app.export_stage(cfg_obj, run_id2), 0)
+        self.assertEqual(calls['n'], 5)
+        self.assertEqual(json.loads(buf.getvalue().splitlines()[-1])['pendingAfter'], 0)
+
+    def test_source_contract_rejections(self):
+        # 點開頭暫存檔被安全略過，不影響正常備份
+        _, _, ok_sha = self.write_ledger_event('daily', {'ok': 1})
+        (self.ledger / 'daily/.tmp-writing').write_text('partial')
+        (self.data / 'runs/ledger-adoptions').mkdir(parents=True, exist_ok=True)
+        (self.data / 'runs/ledger-adoptions/.tmp-adopt').write_text('partial')
+        code, ok_res, out = self.run_v2()
+        self.assertEqual((code, ok_res.get('status'), ok_res.get('newEvents')), (0, 'RUN_OK', 1), out)
+
+        # 各種違約都必須停下並指出原因，且不產新批
+        cases = []
+
+        def add_case(label, expected, setup_fn, cleanup_fn):
+            cases.append((label, expected, setup_fn, cleanup_fn))
+
+        unknown = self.ledger / 'mystery_dir'
+        add_case('unknown_dir', 'export_failed:unknown_ledger_dir:mystery_dir',
+                 lambda: unknown.mkdir(), lambda: unknown.rmdir())
+
+        weird = self.ledger / 'daily/weird.json'
+        add_case('weird_name', 'export_failed:unexpected_source_name:weird.json',
+                 lambda: weird.write_text('{}'), lambda: weird.unlink())
+
+        env_file = self.ledger / 'daily/.env.local'
+        add_case('secret_filename', 'export_failed:secret_filename',
+                 lambda: env_file.write_text('X=1'), lambda: env_file.unlink())
+
+        sym_file = self.ledger / 'daily' / ('4' * 64 + '.json')
+        add_case('symlink_file', 'export_failed:source_not_regular',
+                 lambda: sym_file.symlink_to(self.ledger / 'daily' / (ok_sha + '.json')),
+                 lambda: sym_file.unlink())
+
+        sym_dir = self.ledger / 'failure'
+        add_case('symlink_dir', 'export_failed:source_directory_type',
+                 lambda: sym_dir.symlink_to(self.ledger / 'daily'),
+                 lambda: sym_dir.unlink())
+
+        bad_hash = self.ledger / 'daily' / ('5' * 64 + '.json')
+        add_case('hash_mismatch', 'export_failed:source_hash_mismatch',
+                 lambda: bad_hash.write_text('{"x":1}\n'), lambda: bad_hash.unlink())
+
+        secret_raw = json.dumps({'\u0074oken': 'CANARY'}).encode()
+        secret_file = self.ledger / 'daily' / (sha(secret_raw) + '.json')
+        add_case('secret_pattern', 'export_failed:secret_pattern',
+                 lambda: secret_file.write_bytes(secret_raw), lambda: secret_file.unlink())
+
+        empty_file = self.ledger / 'daily' / ('6' * 64 + '.json')
+        add_case('empty_file', 'export_failed:source_empty_file:' + empty_file.name,
+                 lambda: empty_file.write_bytes(b''), lambda: empty_file.unlink())
+
+        bad_json_raw = b'{not json'
+        bad_json = self.ledger / 'daily' / (sha(bad_json_raw) + '.json')
+        add_case('bad_json', 'export_failed:source_invalid_json',
+                 lambda: bad_json.write_bytes(bad_json_raw), lambda: bad_json.unlink())
+
+        for label, expected, setup_fn, cleanup_fn in cases:
+            with self.subTest(label=label):
+                setup_fn()
+                try:
+                    code, fail, out = self.run_v2()
+                    self.assertEqual((code, fail.get('reasonCode')), (1, expected), out)
+                    self.assertEqual(len(list(self.v2_exports.glob('batch-*'))), 1)
+                finally:
+                    cleanup_fn()
+
+        # 已匯出事件在來源消失也要停
+        exported_src = self.ledger / 'daily' / (ok_sha + '.json')
+        saved = exported_src.read_bytes()
+        exported_src.unlink()
+        self.assertEqual(self.run_v2()[1]['reasonCode'], 'export_failed:source_event_disappeared')
+        exported_src.write_bytes(saved)
+
+        # 既有批次 manifest / receipt 損毀也要停
+        batch = next(self.v2_exports.glob('batch-*'))
+        (batch / 'receipt.json').write_text('{"corrupt":true}\n')
+        self.assertEqual(self.run_v2()[1]['reasonCode'], 'export_failed:previous_manifest_drift')
+
+    def test_resume_after_mid_multibatch_interruption(self):
+        # 模擬第一批已原子封存，第二批寫到 .pending-* 時被殺；下次要安全清理 .pending-* 並從剩餘事件接續
+        self.write_ledger_event('daily', {'seq': 1})
+        p2, _, h2 = self.write_ledger_event('daily', {'seq': 2})
+        raw2 = p2.read_bytes()
+        p2.unlink()
+
+        code, first, out = self.run_v2()
+        self.assertEqual((code, first.get('status')), (0, 'RUN_OK'), out)
+        first_batch = self.v2_exports / first['newBatches'][0]
+
+        stale = self.v2_exports / '.pending-killed-mid-batch'
+        (stale / 'events/daily').mkdir(parents=True, mode=0o700)
+        (stale / 'events/daily' / (h2 + '.json')).write_bytes(raw2)
+        self.write_ledger_event('daily', raw=raw2)
+
+        code, resumed, out = self.run_v2()
+        self.assertEqual((code, resumed.get('status')), (0, 'RUN_OK'), out)
+        self.assertFalse(stale.exists())
+        self.assertTrue(first_batch.is_dir())
+        self.assertEqual((resumed['newEvents'], resumed['pendingAfter']), (1, 0))
+        self.assertEqual(len(list(self.v2_exports.glob('batch-*'))), 2)
+
+    def test_pending_after_nonzero_refused_and_runs_counted(self):
+        # runs 三項任一未匯出，count_pending_sources 必不為 0
+        self.write_aux_event('runs/ledger-adoptions', '7' * 64 + '.json', {'a': 1})
+        self.assertEqual(self.app.count_pending_sources(self.ledger, self.data, set()), 1)
+
+        self.write_ledger_event('daily', {'n': 1})
+        cfg_obj = self.app.load_config(self.v2_config())
+        real_count = self.app.count_pending_sources
+        self.app.count_pending_sources = lambda *a: 1
+        self.addCleanup(setattr, self.app, 'count_pending_sources', real_count)
+        run_id = '20261211T134000+0800-dddd0001'
+        with self.hold(run_id, 'export'), contextlib.redirect_stdout(io.StringIO()) as buf:
+            with self.assertRaisesRegex(RuntimeError, '^export_pending_remaining$'):
+                self.app.export_stage(cfg_obj, run_id)
+        emitted = json.loads(buf.getvalue().splitlines()[-1])
+        self.assertEqual((emitted['status'], emitted['pendingAfter']), ('PENDING_REMAINING', 1))
+
+        # 即使 export 階段回傳了非 0 pendingAfter，run() 也絕不回 RUN_OK
+        self.app.count_pending_sources = real_count
+        real_child = self.app.child
+
+        def fake_child(kind, config, config_path, rid):
+            if kind == 'export':
+                fake_out = json.dumps({'phase': 'export', 'status': 'EXPORTED', 'runId': rid,
+                                       'newBatches': [], 'newEvents': 0, 'pendingAfter': 2, 'largeFiles': []}) + '\n'
+                return 0, 'unknown', fake_out
+            return real_child(kind, config, config_path, rid)
+
+        self.app.child = fake_child
+        self.addCleanup(setattr, self.app, 'child', real_child)
+        code, fail2, out2 = self.run_v2()
+        self.assertEqual((code, fail2.get('reasonCode')), (1, 'export_pending_remaining'), out2)
+        self.assertNotEqual(fail2.get('status'), 'RUN_OK')
+
+    def test_new_file_arriving_after_batch_seal_stops_finitely_with_nonzero_pending(self):
+        # 來源每封一批就多一個新檔時，export 必須在有限批次內結束、pendingAfter > 0 且 run 不回 RUN_OK
+        for i in range(2):
+            self.write_ledger_event('daily', {'init': i})
+        real_max_files = self.app.EXPORT_BATCH_MAX_FILES
+        real_rename = self.app.rename_new
+        arrived = {'n': 0}
+
+        def rename_then_new_event(src, dst):
+            real_rename(src, dst)
+            if dst.name.startswith('batch-'):
+                arrived['n'] += 1
+                self.write_ledger_event('daily', {'arrived_after_seal': arrived['n']})
+
+        self.app.EXPORT_BATCH_MAX_FILES = 1
+        self.app.rename_new = rename_then_new_event
+        self.addCleanup(setattr, self.app, 'EXPORT_BATCH_MAX_FILES', real_max_files)
+        self.addCleanup(setattr, self.app, 'rename_new', real_rename)
+
+        cfg_path = self.v2_config()
+        cfg_obj = self.app.load_config(cfg_path)
+        run_id = '20261211T134500+0800-eeee0001'
+        with self.hold(run_id, 'export'), contextlib.redirect_stdout(io.StringIO()) as buf:
+            with self.assertRaisesRegex(RuntimeError, '^export_pending_remaining$'):
+                self.app.export_stage(cfg_obj, run_id)
+        emitted = json.loads(buf.getvalue().splitlines()[-1])
+        self.assertEqual(len(emitted['newBatches']), 2)
+        self.assertEqual(emitted['newEvents'], 2)
+        self.assertEqual(emitted['pendingAfter'], 2)
+        self.assertEqual(emitted['status'], 'PENDING_REMAINING')
+
+        # 在 run() 流程裡同樣不能回 RUN_OK，而下一場穩定後可把剩下的 2 筆接續收完
+        self.app.rename_new = real_rename
+        self.app.EXPORT_BATCH_MAX_FILES = real_max_files
+        real_child = self.app.child
+
+        def child_with_arriving_files(kind, config, config_path, rid):
+            if kind == 'export':
+                return 1, 'export_pending_remaining', buf.getvalue()
+            return real_child(kind, config, config_path, rid)
+
+        self.app.child = child_with_arriving_files
+        self.addCleanup(setattr, self.app, 'child', real_child)
+        code, fail_run, out = self.run_app('run', '--config', str(cfg_path))
+        self.assertEqual((code, fail_run.get('reasonCode')), (1, 'export_failed:export_pending_remaining'), out)
+        self.assertNotEqual(fail_run.get('status'), 'RUN_OK')
+
+        self.app.child = real_child
+        code, ok_run, out = self.run_app('run', '--config', str(cfg_path))
+        self.assertEqual((code, ok_run.get('status')), (0, 'RUN_OK'), out)
+        export_line = self.app.parse_phase_line(out, 'export')
+        self.assertEqual((export_line['newEvents'], len(export_line['newBatches'])), (2, 1))
+        self.assertEqual((ok_run['newEvents'], ok_run['pendingAfter']), (4, 0))
+        self.assertEqual(len(list(self.v2_exports.glob('batch-*'))), 3)
+
+    def test_export_batch_limit_exceeded_and_timeout_guard(self):
+        for i in range(3):
+            self.write_ledger_event('daily', {'seq': i})
+        real_max_files = self.app.EXPORT_BATCH_MAX_FILES
+        real_max_batches = self.app.EXPORT_MAX_BATCHES
+        self.app.EXPORT_BATCH_MAX_FILES = 1
+        self.app.EXPORT_MAX_BATCHES = 2
+        self.addCleanup(setattr, self.app, 'EXPORT_BATCH_MAX_FILES', real_max_files)
+        self.addCleanup(setattr, self.app, 'EXPORT_MAX_BATCHES', real_max_batches)
+
+        cfg_path = self.v2_config()
+        cfg_obj = self.app.load_config(cfg_path)
+        run_id = '20261211T135000+0800-ffff0001'
+        with self.hold(run_id, 'export'), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, '^export_batch_limit_exceeded$'):
+                self.app.export_stage(cfg_obj, run_id)
+        self.assertEqual(len(list(self.v2_exports.glob('batch-*'))), 2)
+
+        # 恢復上限後下一場接續收完第 3 筆
+        self.app.EXPORT_MAX_BATCHES = real_max_batches
+        self.app.EXPORT_BATCH_MAX_FILES = real_max_files
+        code, ok_run, out = self.run_app('run', '--config', str(cfg_path))
+        self.assertEqual((code, ok_run.get('status')), (0, 'RUN_OK'), out)
+        export_line = self.app.parse_phase_line(out, 'export')
+        self.assertEqual((export_line['newEvents'], len(export_line['newBatches'])), (1, 1))
+        self.assertEqual((ok_run['newEvents'], ok_run['pendingAfter']), (3, 0))
+
+        # 逾時保護（SIGALRM）確實能在卡住時觸發 TimeoutError（不依賴可能被其他測試暫改的 time.sleep）
+        if hasattr(signal, 'SIGALRM') and hasattr(signal, 'setitimer'):
+            signal.setitimer(signal.ITIMER_REAL, 0.1)
+            with self.assertRaisesRegex(TimeoutError, 'timeout'):
+                select.select([], [], [], 2.0)
+            signal.alarm(90)
+
+    @unittest.skipUnless(DARWIN, 'sandbox-exec 只在 macOS')
+    def test_export_sandbox_blocks_source_writes_network_and_secrets(self):
+        cfg = self.app.load_config(self.v2_config())
+        src_file, _, _ = self.write_ledger_event('daily', {'ok': 1})
+        (self.state / 'y').write_text('y')
+        (self.spool / 'z').write_text('z')
+        probe = (
+            'import socket, sys\n'
+            'def can(fn):\n'
+            '    try:\n'
+            '        fn(); return 1\n'
+            '    except OSError:\n'
+            '        return 0\n'
+            'net = int(socket.socket().connect_ex(("127.0.0.1", 1)) != 1)\n'
+            'print('
+            'net,'
+            'can(lambda: open(sys.argv[1]).read()),'
+            'can(lambda: open(sys.argv[2] + "/w", "w").write("1")),'
+            'can(lambda: open(sys.argv[3] + "/w", "w").write("1")),'
+            'can(lambda: open(sys.argv[4]).read()),'
+            'can(lambda: open(sys.argv[5]).read()),'
+            'can(lambda: open(sys.argv[6]).read()),'
+            'can(lambda: open(sys.argv[7]).read()),'
+            'can(lambda: open(sys.argv[8] + "/w", "w").write("1"))'
+            ')\n'
+        )
+        res = subprocess.run(
+            ['/usr/bin/sandbox-exec', '-p', self.app.profile('export', cfg), '/usr/bin/python3', '-IB', '-c', probe,
+             str(src_file), str(self.ledger), str(self.data_state),
+             str(self.data_state / 'run.lock'), str(self.root / 'keys/deploy_key'),
+             str(self.state / 'y'), str(self.spool / 'z'), str(self.v2_exports)],
+            capture_output=True, text=True, check=True,
+        ).stdout.split()
+        # 網路=0, 讀ledger=1, 寫ledger=0, 寫data/state=0, 讀data/state/run.lock=0, 讀key=0, 讀state=0, 讀spool=0, 寫exports=1
+        self.assertEqual(res, ['0', '1', '0', '0', '0', '0', '0', '0', '1'])
+
+        # v2 下 push 也不准讀 exports
+        (self.v2_exports / 'x').write_text('x')
+        push_read = subprocess.run(
+            ['/usr/bin/sandbox-exec', '-p', self.app.profile('push', cfg, '20261211T120000+0800-aaaaaaaa'),
+             '/usr/bin/python3', '-IB', '-c',
+             'import sys\ntry:\n open(sys.argv[1]).read(); print(1)\nexcept OSError:\n print(0)',
+             str(self.v2_exports / 'x')],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        self.assertEqual(push_read, '0')
 
 
 if __name__ == '__main__':
