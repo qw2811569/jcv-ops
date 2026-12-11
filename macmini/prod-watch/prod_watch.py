@@ -7,7 +7,9 @@ Compatible with macOS /usr/bin/python3 -I (Python 3.9+ standard library only).
 """
 
 import argparse
-from datetime import datetime, timedelta, timezone
+from collections import deque
+from datetime import date, datetime, timedelta, timezone
+import hashlib
 import http.client
 import json
 import os
@@ -17,6 +19,7 @@ import socket
 import stat
 import subprocess
 import sys
+import time
 import urllib.parse
 
 def _default_config_path(script_path=None):
@@ -31,12 +34,17 @@ def _default_config_path(script_path=None):
     return sibling
 
 
+MIB = 1024 ** 2
 GIB = 1024 ** 3
 DEFAULT_CONFIG_PATH = _default_config_path()
 MAX_ATTEMPT_FILES = 8192
 MAX_LAUNCH_FILES = 8192
 MAX_TELEGRAM_TEXT = 3900
 MAX_TELEGRAM_RESPONSE = 64 * 1024
+HYGIENE_REPO_MARKERS = frozenset({".git", "node_modules", ".venv", "package.json"})
+HYGIENE_STATE_SCHEMA = "jcv.prod-watch-hygiene/v1"
+MAX_HYGIENE_ERRORS = 20
+DEFAULT_HYGIENE_THROTTLE_SECONDS = 86400.0
 TELEGRAM_KEYS = ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "TELEGRAM_ALERT_ENABLED")
 TRUTHY_VALUES = frozenset({"1", "true", "yes", "on"})
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
@@ -275,6 +283,726 @@ def sample_caches(now=None, primary_metrics=None, include_system_caches=True):
         "private_tmp_bytes": allocated_bytes(Path("/private/tmp")),
     })
     return row
+
+
+def _normalize_path(raw):
+    return os.path.normpath(os.path.abspath(os.path.expanduser(str(raw))))
+
+
+def _path_matches_prefix(path_str, prefix_str):
+    if prefix_str == os.sep:
+        return path_str.startswith(os.sep)
+    return path_str == prefix_str or path_str.startswith(prefix_str + os.sep)
+
+
+def _is_allowed_path(path_str, allow_prefixes):
+    return any(_path_matches_prefix(path_str, prefix) for prefix in allow_prefixes)
+
+
+def _format_size_bytes(num_bytes):
+    if num_bytes >= GIB:
+        return f"{num_bytes / GIB:.2f} GiB"
+    return f"{num_bytes / MIB:.1f} MiB"
+
+
+def _slugify_temp_root(cfg_entry):
+    raw_name = cfg_entry.get("name")
+    if isinstance(raw_name, str) and raw_name.strip():
+        slug = re.sub(r"[^A-Za-z0-9._-]+", "-", raw_name.strip()).strip("-")
+        if slug:
+            return slug[:48]
+    norm_path = _normalize_path(cfg_entry.get("path", ""))
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", norm_path).strip("-")
+    if not slug:
+        return "root-" + hashlib.sha256(norm_path.encode("utf-8")).hexdigest()[:8]
+    if len(slug) <= 48:
+        return slug
+    parts = [p for p in Path(norm_path).parts if p not in ("", os.sep)]
+    tail = "-".join(parts[-2:]) if parts else "root"
+    tail_slug = re.sub(r"[^A-Za-z0-9._-]+", "-", tail).strip("-") or "root"
+    digest = hashlib.sha256(norm_path.encode("utf-8")).hexdigest()[:6]
+    return f"{tail_slug[:40]}-{digest}"
+
+
+def _is_known_expired(until_raw, now):
+    if not isinstance(until_raw, str) or not until_raw.strip():
+        return True
+    text = until_raw.strip()
+    now_utc = now.astimezone(timezone.utc)
+    if len(text) == 10 and text[4:5] == "-" and text[7:8] == "-":
+        try:
+            until_date = date.fromisoformat(text)
+        except ValueError:
+            return True
+        return now_utc.date() > until_date
+    dt = parse_iso_utc(text)
+    if dt is None:
+        return True
+    return now_utc > dt
+
+
+def _record_hygiene_error(errors, path_str, exc):
+    if len(errors) < MAX_HYGIENE_ERRORS:
+        errors.append(f"{path_str}: {type(exc).__name__}")
+
+
+def _hygiene_config_hash(hygiene_cfg):
+    payload = json.dumps(hygiene_cfg, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _require_hygiene_list(hygiene_cfg, key):
+    if key not in hygiene_cfg:
+        return []
+    val = hygiene_cfg[key]
+    if not isinstance(val, list):
+        raise ValueError(f"hygiene.{key} must be a list")
+    return val
+
+
+def _issues_from_active(prev_active_issues, exclude_keys=("hygiene:scan_stale", "hygiene:config_error")):
+    out = []
+    if not isinstance(prev_active_issues, dict):
+        return out
+    for key in sorted(prev_active_issues.keys()):
+        if not isinstance(key, str) or not key.startswith("hygiene:") or key in exclude_keys:
+            continue
+        info = prev_active_issues.get(key)
+        if isinstance(info, dict):
+            summary = info.get("last_summary")
+            out.append(
+                make_issue(
+                    key,
+                    "hygiene",
+                    summary if isinstance(summary, str) and summary else key,
+                    "carried from active_issues",
+                )
+            )
+    return out
+
+
+def _scan_repo_roots(hygiene_cfg, now, deadline, monotonic_fn=time.monotonic):
+    repo_roots = _require_hygiene_list(hygiene_cfg, "repo_roots")
+    allow_raw = _require_hygiene_list(hygiene_cfg, "repo_allow")
+    known_raw = _require_hygiene_list(hygiene_cfg, "repo_known")
+
+    allow_prefixes = tuple(sorted({_normalize_path(p) for p in allow_raw if isinstance(p, str) and p.strip()}))
+    known_entries = []
+    for item in known_raw:
+        if not isinstance(item, dict) or not item.get("path"):
+            continue
+        known_entries.append({
+            "path": _normalize_path(item["path"]),
+            "until": item.get("until", ""),
+            "reason": str(item.get("reason", "")),
+        })
+    known_entries.sort(key=lambda entry: -len(entry["path"]))
+
+    visited_rem_depth = {}
+    seen_hits = {}
+    errors = []
+    error_count = 0
+    timed_out = False
+    roots_scanned = 0
+
+    for root_spec in repo_roots:
+        if monotonic_fn() >= deadline:
+            timed_out = True
+            break
+        if not isinstance(root_spec, dict) or not root_spec.get("path"):
+            continue
+        root_norm = _normalize_path(root_spec["path"])
+        max_depth = max(0, int(root_spec.get("max_depth", root_spec.get("depth", 2))))
+        if _is_allowed_path(root_norm, allow_prefixes):
+            continue
+        try:
+            st_root = os.lstat(root_norm)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            error_count += 1
+            _record_hygiene_error(errors, root_norm, exc)
+            continue
+        if stat.S_ISLNK(st_root.st_mode) or not stat.S_ISDIR(st_root.st_mode):
+            continue
+        root_dev = st_root.st_dev
+        roots_scanned += 1
+
+        stack = [(root_norm, 0)]
+        while stack:
+            if monotonic_fn() >= deadline:
+                timed_out = True
+                break
+            cur_dir, depth = stack.pop()
+            rem = max_depth - depth
+            if visited_rem_depth.get(cur_dir, -1) >= rem:
+                continue
+            if _is_allowed_path(cur_dir, allow_prefixes):
+                continue
+            visited_rem_depth[cur_dir] = rem
+
+            found_markers = set()
+            subdirs = []
+            try:
+                with os.scandir(cur_dir) as it:
+                    for entry in it:
+                        if monotonic_fn() >= deadline:
+                            timed_out = True
+                            break
+                        is_marker = entry.name in HYGIENE_REPO_MARKERS
+                        if not is_marker and depth >= max_depth:
+                            continue
+                        try:
+                            est = entry.stat(follow_symlinks=False)
+                        except OSError as exc:
+                            error_count += 1
+                            _record_hygiene_error(errors, entry.path, exc)
+                            continue
+                        if stat.S_ISLNK(est.st_mode):
+                            continue
+                        if is_marker:
+                            found_markers.add(entry.name)
+                        if depth < max_depth and stat.S_ISDIR(est.st_mode) and est.st_dev == root_dev and not is_marker:
+                            child_norm = os.path.normpath(entry.path)
+                            if not _is_allowed_path(child_norm, allow_prefixes):
+                                subdirs.append(child_norm)
+            except OSError as exc:
+                error_count += 1
+                _record_hygiene_error(errors, cur_dir, exc)
+                continue
+
+            if timed_out:
+                break
+            if found_markers:
+                seen_hits[cur_dir] = sorted(found_markers)
+                continue
+            if depth < max_depth and subdirs:
+                for sd in sorted(subdirs, reverse=True):
+                    stack.append((sd, depth + 1))
+
+        if timed_out:
+            break
+
+    known_report = []
+    unexpected_hits = []
+    for hit_path in sorted(seen_hits.keys()):
+        markers = seen_hits[hit_path]
+        matched_known = None
+        for k_entry in known_entries:
+            if _path_matches_prefix(hit_path, k_entry["path"]):
+                matched_known = k_entry
+                break
+        if matched_known is not None:
+            expired = _is_known_expired(matched_known["until"], now)
+            known_report.append({
+                "path": hit_path,
+                "markers": markers,
+                "until": matched_known["until"],
+                "reason": matched_known["reason"],
+                "expired": expired,
+            })
+            if expired:
+                unexpected_hits.append({
+                    "path": hit_path,
+                    "markers": markers,
+                    "known_expired": True,
+                    "until": matched_known["until"],
+                })
+        else:
+            unexpected_hits.append({
+                "path": hit_path,
+                "markers": markers,
+                "known_expired": False,
+            })
+
+    issues = []
+    if unexpected_hits:
+        shown = []
+        for item in unexpected_hits[:5]:
+            tag = f" [已過期 {item['until']}]" if item["known_expired"] else ""
+            shown.append(f"{item['path']}{tag}")
+        tail = f" (+{len(unexpected_hits) - 5})" if len(unexpected_hits) > 5 else ""
+        detail_lines = []
+        for item in unexpected_hits:
+            markers_s = ",".join(item["markers"])
+            exp_note = f", known_expired_until={item['until']}" if item["known_expired"] else ""
+            detail_lines.append(f"{item['path']} ({markers_s}{exp_note})")
+        issues.append(
+            make_issue(
+                "hygiene:internal_repos",
+                "hygiene",
+                f"內碟發現 {len(unexpected_hits)} 個未列管 repo/runtime 目錄: {', '.join(shown)}{tail}",
+                "; ".join(detail_lines),
+            )
+        )
+
+    return {
+        "roots_scanned": roots_scanned,
+        "unexpected": unexpected_hits,
+        "known": known_report,
+        "error_count": error_count,
+        "errors": errors,
+        "timed_out": timed_out,
+    }, issues
+
+
+def _scan_temp_roots(hygiene_cfg, now, deadline, monotonic_fn=time.monotonic):
+    temp_roots = _require_hygiene_list(hygiene_cfg, "temp_roots")
+    now_ts = now.timestamp()
+    roots_report = []
+    issues = []
+    errors = []
+    error_count = 0
+    timed_out = False
+
+    for spec in temp_roots:
+        if monotonic_fn() >= deadline:
+            timed_out = True
+            break
+        if not isinstance(spec, dict) or not spec.get("path"):
+            continue
+        root_norm = _normalize_path(spec["path"])
+        min_idle_hours = float(spec.get("min_idle_hours", 48))
+        min_mib = float(spec.get("min_mib", 200))
+        excludes = tuple(str(x) for x in spec.get("exclude", []) if isinstance(x, str) and x)
+        slug = _slugify_temp_root(spec)
+        min_idle_seconds = min_idle_hours * 3600.0
+        cutoff_mtime = now_ts - min_idle_seconds
+        min_bytes = int(round(min_mib * MIB))
+
+        try:
+            st_root = os.lstat(root_norm)
+        except FileNotFoundError:
+            roots_report.append({
+                "name": slug,
+                "path": root_norm,
+                "exists": False,
+                "matched_count": 0,
+                "total_bytes": 0,
+                "top5": [],
+            })
+            continue
+        except OSError as exc:
+            error_count += 1
+            _record_hygiene_error(errors, root_norm, exc)
+            roots_report.append({
+                "name": slug,
+                "path": root_norm,
+                "exists": True,
+                "error": type(exc).__name__,
+                "matched_count": 0,
+                "total_bytes": 0,
+                "top5": [],
+            })
+            continue
+
+        if stat.S_ISLNK(st_root.st_mode) or not stat.S_ISDIR(st_root.st_mode):
+            roots_report.append({
+                "name": slug,
+                "path": root_norm,
+                "exists": False,
+                "matched_count": 0,
+                "total_bytes": 0,
+                "top5": [],
+            })
+            continue
+
+        root_dev = st_root.st_dev
+        matched_items = []
+        try:
+            with os.scandir(root_norm) as it:
+                for entry in it:
+                    if monotonic_fn() >= deadline:
+                        timed_out = True
+                        break
+                    if excludes and any(entry.name.startswith(prefix) for prefix in excludes):
+                        continue
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError as exc:
+                        error_count += 1
+                        _record_hygiene_error(errors, entry.path, exc)
+                        continue
+                    if stat.S_ISLNK(st.st_mode) or st.st_dev != root_dev:
+                        continue
+                    if st.st_mtime >= cutoff_mtime:
+                        continue
+
+                    max_mtime = st.st_mtime
+                    seen_inodes = set()
+                    total_bytes = 0
+                    is_recent = False
+
+                    if not stat.S_ISDIR(st.st_mode) and st.st_nlink > 1:
+                        seen_inodes.add((st.st_dev, st.st_ino))
+                    total_bytes += st.st_blocks * 512
+
+                    if stat.S_ISDIR(st.st_mode):
+                        item_error_count = 0
+                        item_errors = []
+                        queue = deque([entry.path])
+                        while queue:
+                            if monotonic_fn() >= deadline:
+                                timed_out = True
+                                break
+                            cur_dir = queue.popleft()
+                            try:
+                                with os.scandir(cur_dir) as sub_it:
+                                    for se in sub_it:
+                                        if monotonic_fn() >= deadline:
+                                            timed_out = True
+                                            break
+                                        try:
+                                            sst = se.stat(follow_symlinks=False)
+                                        except OSError as exc:
+                                            item_error_count += 1
+                                            _record_hygiene_error(item_errors, se.path, exc)
+                                            continue
+                                        if stat.S_ISLNK(sst.st_mode) or sst.st_dev != root_dev:
+                                            continue
+                                        if sst.st_mtime >= cutoff_mtime:
+                                            is_recent = True
+                                            break
+                                        if sst.st_mtime > max_mtime:
+                                            max_mtime = sst.st_mtime
+                                        if not stat.S_ISDIR(sst.st_mode) and sst.st_nlink > 1:
+                                            inode_key = (sst.st_dev, sst.st_ino)
+                                            if inode_key in seen_inodes:
+                                                continue
+                                            seen_inodes.add(inode_key)
+                                        total_bytes += sst.st_blocks * 512
+                                        if stat.S_ISDIR(sst.st_mode):
+                                            queue.append(se.path)
+                            except OSError as exc:
+                                item_error_count += 1
+                                _record_hygiene_error(item_errors, cur_dir, exc)
+                            if timed_out or is_recent:
+                                break
+                        if not is_recent and item_error_count > 0:
+                            error_count += item_error_count
+                            for err_line in item_errors:
+                                if len(errors) < MAX_HYGIENE_ERRORS:
+                                    errors.append(err_line)
+
+                    if timed_out:
+                        break
+                    if not is_recent and (now_ts - max_mtime) > min_idle_seconds and total_bytes >= min_bytes:
+                        matched_items.append({
+                            "name": entry.name,
+                            "allocated_bytes": total_bytes,
+                            "mib": round(total_bytes / MIB, 1),
+                            "idle_hours": round((now_ts - max_mtime) / 3600.0, 1),
+                        })
+        except OSError as exc:
+            error_count += 1
+            _record_hygiene_error(errors, root_norm, exc)
+            roots_report.append({
+                "name": slug,
+                "path": root_norm,
+                "exists": True,
+                "error": type(exc).__name__,
+                "matched_count": 0,
+                "total_bytes": 0,
+                "top5": [],
+            })
+            continue
+
+        if timed_out:
+            roots_report.append({
+                "name": slug,
+                "path": root_norm,
+                "exists": True,
+                "timed_out": True,
+                "matched_count": len(matched_items),
+                "total_bytes": sum(item["allocated_bytes"] for item in matched_items),
+                "top5": [],
+            })
+            break
+
+        matched_items.sort(key=lambda item: (-item["allocated_bytes"], item["name"]))
+        root_total_bytes = sum(item["allocated_bytes"] for item in matched_items)
+        top5 = matched_items[:5]
+        roots_report.append({
+            "name": slug,
+            "path": root_norm,
+            "exists": True,
+            "matched_count": len(matched_items),
+            "total_bytes": root_total_bytes,
+            "top5": top5,
+        })
+
+        if matched_items:
+            top_text = ", ".join(
+                f"{item['name']} ({_format_size_bytes(item['allocated_bytes'])})"
+                for item in top5
+            )
+            detail_items = ", ".join(
+                f"{item['name']}={_format_size_bytes(item['allocated_bytes'])}@{item['idle_hours']}h"
+                for item in top5
+            )
+            issues.append(
+                make_issue(
+                    f"hygiene:stale_temp:{slug}",
+                    "hygiene",
+                    f"暫存目錄 {root_norm} 有 {len(matched_items)} 項閒置逾 {min_idle_hours:g}h（共 {_format_size_bytes(root_total_bytes)}）; 最大: {top_text}",
+                    f"root={root_norm}, min_idle_hours={min_idle_hours:g}, min_mib={min_mib:g}, total={_format_size_bytes(root_total_bytes)}, top5=[{detail_items}]",
+                )
+            )
+
+    return {
+        "roots": roots_report,
+        "error_count": error_count,
+        "errors": errors,
+        "timed_out": timed_out,
+    }, issues
+
+
+def load_hygiene_state(path):
+    if not path.exists():
+        return None, None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None, f"{path}: unreadable"
+    if not isinstance(data, dict) or data.get("schema") != HYGIENE_STATE_SCHEMA:
+        return None, f"{path}: invalid"
+    return data, None
+
+
+def save_hygiene_state(path, state):
+    temp = path.with_suffix(".tmp")
+    fd = os.open(str(temp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", closefd=False) as stream:
+            stream.write(json.dumps(state, ensure_ascii=False, indent=2) + "\n")
+    finally:
+        os.close(fd)
+    os.chmod(str(temp), 0o600)
+    os.replace(str(temp), str(path))
+
+
+def _valid_issue_list(raw):
+    if not isinstance(raw, list):
+        return []
+    out = []
+    for item in raw:
+        if isinstance(item, dict) and isinstance(item.get("key"), str) and isinstance(item.get("summary"), str):
+            out.append({
+                "key": item["key"],
+                "category": str(item.get("category", "hygiene")),
+                "summary": item["summary"],
+                "detail": str(item.get("detail", "")),
+            })
+    return out
+
+
+def _valid_last_notified_map(raw):
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    for key, val in raw.items():
+        if isinstance(key, str) and key.startswith("hygiene:") and isinstance(val, str):
+            if parse_iso_utc(val) is not None:
+                out[key] = val
+    return out
+
+
+def _seed_hygiene_notified_from_active(prev_active_issues):
+    if not isinstance(prev_active_issues, dict):
+        return {}
+    out = {}
+    for key, info in prev_active_issues.items():
+        if isinstance(key, str) and key.startswith("hygiene:") and isinstance(info, dict):
+            raw_ts = info.get("last_notified_utc")
+            if isinstance(raw_ts, str) and parse_iso_utc(raw_ts) is not None:
+                out[key] = raw_ts
+    return out
+
+
+def _merge_last_notified_maps(base_map, extra_map):
+    merged = dict(base_map or {})
+    for key, raw_ts in (extra_map or {}).items():
+        dt_new = parse_iso_utc(raw_ts)
+        if dt_new is None:
+            continue
+        dt_old = parse_iso_utc(merged.get(key))
+        if dt_old is None or dt_new > dt_old:
+            merged[key] = raw_ts
+    return merged
+
+
+def _prune_last_notified_map(notified_map, now, keep_seconds):
+    out = {}
+    for key, raw_ts in (notified_map or {}).items():
+        dt = parse_iso_utc(raw_ts)
+        if dt is None:
+            continue
+        if (now - dt).total_seconds() <= keep_seconds:
+            out[key] = raw_ts
+    return out
+
+
+def _parse_hygiene_throttle_seconds(hygiene_cfg, strict=True):
+    if not isinstance(hygiene_cfg, dict):
+        return DEFAULT_HYGIENE_THROTTLE_SECONDS
+    raw = hygiene_cfg.get("throttle_seconds", DEFAULT_HYGIENE_THROTTLE_SECONDS)
+    if isinstance(raw, bool):
+        if strict:
+            raise ValueError("hygiene.throttle_seconds must be a number")
+        return DEFAULT_HYGIENE_THROTTLE_SECONDS
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        if strict:
+            raise ValueError("hygiene.throttle_seconds must be a number") from None
+        return DEFAULT_HYGIENE_THROTTLE_SECONDS
+    if val < 0:
+        if strict:
+            raise ValueError("hygiene.throttle_seconds must be non-negative")
+        return DEFAULT_HYGIENE_THROTTLE_SECONDS
+    return val
+
+
+def check_hygiene(config, state_dir, now, check_only=False, monotonic_fn=time.monotonic, prev_active_issues=None):
+    if "hygiene" not in config or config["hygiene"] is None:
+        return None, [], None, []
+    hygiene_cfg = config["hygiene"]
+    if not isinstance(hygiene_cfg, dict):
+        raise ValueError("hygiene must be an object")
+    if hygiene_cfg.get("enabled") is False:
+        return None, [], None, []
+
+    interval_hours = max(0.0, float(hygiene_cfg.get("interval_hours", 6)))
+    interval_seconds = interval_hours * 3600.0
+    max_seconds = max(0.0, float(hygiene_cfg.get("max_seconds", 60)))
+    hygiene_throttle = _parse_hygiene_throttle_seconds(hygiene_cfg, strict=True)
+    notified_keep_seconds = max(hygiene_throttle, DEFAULT_HYGIENE_THROTTLE_SECONDS) * 2.0
+    stale_limit_seconds = 2.0 * interval_seconds
+    cfg_hash = _hygiene_config_hash(hygiene_cfg)
+
+    state_path = state_dir / "hygiene-state.json"
+    prev_state, prev_err = load_hygiene_state(state_path)
+    skipped = [prev_err] if prev_err else []
+    now_iso = format_iso_utc(now)
+
+    if prev_state is not None:
+        prev_complete_issues = _valid_issue_list(prev_state.get("last_complete_issues"))
+        preserved_notified = _valid_last_notified_map(prev_state.get("last_notified_by_key"))
+    else:
+        prev_complete_issues = _issues_from_active(prev_active_issues)
+        preserved_notified = _seed_hygiene_notified_from_active(prev_active_issues)
+    preserved_notified = _prune_last_notified_map(preserved_notified, now, notified_keep_seconds)
+    prev_complete_at = prev_state.get("last_complete_at_utc") if prev_state else None
+    prev_first_incomplete = prev_state.get("first_incomplete_at_utc") if prev_state else None
+
+    if not check_only and prev_state is not None and prev_state.get("config_hash") == cfg_hash:
+        last_attempt_dt = parse_iso_utc(prev_state.get("last_attempt_at_utc"))
+        if last_attempt_dt is not None:
+            elapsed_since = (now - last_attempt_dt).total_seconds()
+            if 0 <= elapsed_since < interval_seconds:
+                prev_incomplete = prev_state.get("last_status") != "complete"
+                issues = list(prev_complete_issues)
+                stale_anchor = parse_iso_utc(prev_complete_at) or parse_iso_utc(prev_first_incomplete)
+                if prev_incomplete and stale_anchor is not None and (now - stale_anchor).total_seconds() > stale_limit_seconds:
+                    stale_hours = round((now - stale_anchor).total_seconds() / 3600.0, 1)
+                    prev_errors = prev_state.get("last_errors") if isinstance(prev_state.get("last_errors"), list) else []
+                    first_reason = prev_errors[0] if prev_errors else ("timeout" if prev_state.get("last_timed_out") else "unknown")
+                    issues.append(
+                        make_issue(
+                            "hygiene:scan_stale",
+                            "hygiene",
+                            f"內碟整潔掃描已超過 {stale_hours:.1f}h 未完整成功（上限 {2 * interval_hours:g}h；原因: {first_reason}）",
+                            f"last_complete_at_utc={prev_complete_at}, first_incomplete_at_utc={prev_first_incomplete}, reason={first_reason}",
+                        )
+                    )
+                cached_report = dict(prev_state.get("last_report")) if isinstance(prev_state.get("last_report"), dict) else {}
+                cached_report["cached"] = True
+                cached_report["incomplete"] = prev_incomplete
+                cached_report["checked_at_utc"] = prev_state.get("last_attempt_at_utc")
+                return cached_report, issues, None, skipped
+
+    start_mono = monotonic_fn()
+    deadline = start_mono + max_seconds
+    repo_report, repo_issues = _scan_repo_roots(hygiene_cfg, now, deadline, monotonic_fn=monotonic_fn)
+    temp_report, temp_issues = _scan_temp_roots(hygiene_cfg, now, deadline, monotonic_fn=monotonic_fn)
+    elapsed_seconds = round(max(0.0, monotonic_fn() - start_mono), 3)
+
+    timed_out = bool(repo_report["timed_out"] or temp_report["timed_out"])
+    total_error_count = repo_report["error_count"] + temp_report["error_count"]
+    all_errors = (repo_report["errors"] + temp_report["errors"])[:MAX_HYGIENE_ERRORS]
+    incomplete = timed_out or total_error_count > 0
+
+    report = {
+        "cached": False,
+        "incomplete": incomplete,
+        "timed_out": timed_out,
+        "elapsed_seconds": elapsed_seconds,
+        "checked_at_utc": now_iso,
+        "last_complete_at_utc": prev_complete_at if incomplete else now_iso,
+        "error_count": total_error_count,
+        "errors": all_errors,
+        "repos": {
+            "roots_scanned": repo_report["roots_scanned"],
+            "unexpected": repo_report["unexpected"],
+            "known": repo_report["known"],
+        },
+        "temp": {
+            "roots": temp_report["roots"],
+        },
+    }
+
+    if not incomplete:
+        scan_issues = repo_issues + temp_issues
+        next_state = {
+            "schema": HYGIENE_STATE_SCHEMA,
+            "config_hash": cfg_hash,
+            "last_attempt_at_utc": now_iso,
+            "last_complete_at_utc": now_iso,
+            "first_incomplete_at_utc": None,
+            "last_status": "complete",
+            "last_timed_out": False,
+            "last_errors": [],
+            "last_complete_issues": scan_issues,
+            "last_notified_by_key": preserved_notified,
+            "last_report": report,
+        }
+        return report, scan_issues, (None if check_only else next_state), skipped
+
+    first_incomplete_at = prev_first_incomplete if (prev_complete_at is None and prev_first_incomplete) else (
+        None if prev_complete_at is not None else now_iso
+    )
+    stale_anchor = parse_iso_utc(prev_complete_at) or parse_iso_utc(first_incomplete_at) or now
+    merged_map = {item["key"]: item for item in prev_complete_issues}
+    for item in repo_issues + temp_issues:
+        merged_map[item["key"]] = item
+    carried_issues = [merged_map[key] for key in sorted(merged_map.keys())]
+    returned_issues = list(carried_issues)
+    if (now - stale_anchor).total_seconds() > stale_limit_seconds:
+        stale_hours = round((now - stale_anchor).total_seconds() / 3600.0, 1)
+        first_reason = all_errors[0] if all_errors else ("timeout" if timed_out else "unknown")
+        returned_issues.append(
+            make_issue(
+                "hygiene:scan_stale",
+                "hygiene",
+                f"內碟整潔掃描已超過 {stale_hours:.1f}h 未完整成功（上限 {2 * interval_hours:g}h；原因: {first_reason}）",
+                f"last_complete_at_utc={prev_complete_at}, first_incomplete_at_utc={first_incomplete_at}, timed_out={timed_out}, errors={total_error_count}, first_error={first_reason}",
+            )
+        )
+
+    next_state = {
+        "schema": HYGIENE_STATE_SCHEMA,
+        "config_hash": cfg_hash,
+        "last_attempt_at_utc": now_iso,
+        "last_complete_at_utc": prev_complete_at,
+        "first_incomplete_at_utc": first_incomplete_at,
+        "last_status": "incomplete",
+        "last_timed_out": timed_out,
+        "last_errors": all_errors,
+        "last_complete_issues": carried_issues,
+        "last_notified_by_key": preserved_notified,
+        "last_report": report,
+    }
+    return report, returned_issues, (None if check_only else next_state), skipped
 
 
 def make_issue(key, category, summary, detail):
@@ -1171,20 +1899,39 @@ def save_watch_state(path, state):
     os.replace(str(temp), str(path))
 
 
-def evaluate_notifications(prev_state, current_issues, now, throttle_seconds):
+def evaluate_notifications(
+    prev_state,
+    current_issues,
+    now,
+    throttle_seconds,
+    hygiene_throttle_seconds=None,
+    hygiene_last_notified=None,
+):
     prev_active = prev_state.get("active_issues", {})
     prev_pending = prev_state.get("pending_recoveries", {})
     current_keys = {issue["key"] for issue in current_issues}
+    hyg_notified_map = hygiene_last_notified if isinstance(hygiene_last_notified, dict) else {}
 
     alerts_to_send = []
     for issue in current_issues:
         key = issue["key"]
+        is_hygiene = isinstance(key, str) and key.startswith("hygiene:")
+        eff_throttle = hygiene_throttle_seconds if (is_hygiene and hygiene_throttle_seconds is not None) else throttle_seconds
+        candidates = []
         prev = prev_active.get(key)
-        if not prev or prev.get("last_notified_utc") is None:
+        if prev and prev.get("last_notified_utc") is not None:
+            dt_prev = parse_iso_utc(prev.get("last_notified_utc"))
+            if dt_prev is not None:
+                candidates.append(dt_prev)
+        if is_hygiene and key in hyg_notified_map:
+            dt_hyg = parse_iso_utc(hyg_notified_map.get(key))
+            if dt_hyg is not None:
+                candidates.append(dt_hyg)
+        if not candidates:
             alerts_to_send.append(issue)
             continue
-        last_dt = parse_iso_utc(prev.get("last_notified_utc"))
-        if last_dt is None or (now - last_dt).total_seconds() >= throttle_seconds:
+        last_dt = max(candidates)
+        if (now - last_dt).total_seconds() >= eff_throttle:
             alerts_to_send.append(issue)
 
     recoveries_to_send = []
@@ -1306,6 +2053,7 @@ def run_once(
     telegram_sender=send_telegram,
     osascript_sender=send_osascript,
     sample_caches_fn=sample_caches,
+    monotonic_fn=time.monotonic,
 ):
     now = now or utc_now()
     host_label = config.get("host_label", "mac-mini")
@@ -1321,7 +2069,6 @@ def run_once(
     prev_state, prev_state_err = load_watch_state(watch_state_path)
     if prev_state_err:
         skipped.append(prev_state_err)
-    report_skipped(skipped)
 
     disk_report, disk_issues = check_disk(
         config,
@@ -1342,13 +2089,46 @@ def run_once(
     http_report, http_issues = check_http(config, connection_factory=connection_factory)
     imap_report, imap_issues = check_imap(config, launchd_report, now)
 
-    all_issues = disk_issues + launchd_issues + http_issues + imap_issues
+    try:
+        hygiene_report, hygiene_issues, next_hygiene_state, hygiene_skipped = check_hygiene(
+            config,
+            state_dir,
+            now,
+            check_only=check_only,
+            monotonic_fn=monotonic_fn,
+            prev_active_issues=prev_state.get("active_issues", {}),
+        )
+        if hygiene_skipped:
+            skipped.extend(hygiene_skipped)
+    except Exception as exc:  # noqa: BLE001
+        hygiene_issues = _issues_from_active(prev_state.get("active_issues", {}))
+        hygiene_issues.append(
+            make_issue(
+                "hygiene:config_error",
+                "hygiene",
+                f"內碟整潔巡檢設定或執行失敗 ({type(exc).__name__})",
+                f"check_hygiene failed: {type(exc).__name__}: {exc}",
+            )
+        )
+        hygiene_report = {
+            "cached": False,
+            "incomplete": True,
+            "timed_out": False,
+            "elapsed_seconds": 0.0,
+            "checked_at_utc": format_iso_utc(now),
+            "error_count": 1,
+            "errors": [f"hygiene: {type(exc).__name__}"],
+        }
+        next_hygiene_state = None
+    report_skipped(skipped)
+
+    all_issues = disk_issues + launchd_issues + http_issues + imap_issues + hygiene_issues
 
     tg_cfg = config.get("telegram", {})
     tg_env = read_telegram_env(tg_cfg.get("env_file", "~/.config/jcv/portfolio-dashboard/portfolio-runtime.env"))
 
     if check_only:
-        return {
+        check_result = {
             "schema": "jcv.prod-watch-check/v1",
             "host": host_label,
             "at_utc": format_iso_utc(now),
@@ -1370,14 +2150,36 @@ def run_once(
             },
             "skipped_records": len(skipped),
         }
+        if hygiene_report is not None:
+            check_result["hygiene"] = hygiene_report
+        return check_result
 
     alerting_cfg = config.get("alerting", {})
     throttle_seconds = float(alerting_cfg.get("throttle_seconds", 21600))
     desktop_enabled = bool(alerting_cfg.get("desktop_notify", True))
 
-    alerts_to_send, recoveries_to_send = evaluate_notifications(
-        prev_state, all_issues, now, throttle_seconds
-    )
+    if hygiene_report is not None:
+        hygiene_throttle_seconds = _parse_hygiene_throttle_seconds(config.get("hygiene"), strict=False)
+        prev_hyg_state, _ = load_hygiene_state(state_dir / "hygiene-state.json")
+        if prev_hyg_state is not None:
+            hyg_last_notified = _valid_last_notified_map(prev_hyg_state.get("last_notified_by_key"))
+        else:
+            hyg_last_notified = _seed_hygiene_notified_from_active(prev_state.get("active_issues", {}))
+        alerts_to_send, recoveries_to_send = evaluate_notifications(
+            prev_state,
+            all_issues,
+            now,
+            throttle_seconds,
+            hygiene_throttle_seconds=hygiene_throttle_seconds,
+            hygiene_last_notified=hyg_last_notified,
+        )
+    else:
+        hygiene_throttle_seconds = None
+        prev_hyg_state = None
+        hyg_last_notified = {}
+        alerts_to_send, recoveries_to_send = evaluate_notifications(
+            prev_state, all_issues, now, throttle_seconds
+        )
 
     tg_alert_status = "none"
     tg_recovery_status = "none"
@@ -1410,6 +2212,27 @@ def run_once(
                     "；".join(item["summary"] for item in recoveries_to_send[:3]),
                 )
 
+    if hygiene_report is not None and not no_notify and delivered_alerts:
+        delivered_hyg_keys = [item["key"] for item in alerts_to_send if item["key"].startswith("hygiene:")]
+        if delivered_hyg_keys:
+            now_iso = format_iso_utc(now)
+            updated_notified = _merge_last_notified_maps(
+                hyg_last_notified,
+                {k: now_iso for k in delivered_hyg_keys},
+            )
+            keep_seconds = max(hygiene_throttle_seconds, DEFAULT_HYGIENE_THROTTLE_SECONDS) * 2.0
+            updated_notified = _prune_last_notified_map(updated_notified, now, keep_seconds)
+            if next_hygiene_state is not None:
+                next_hygiene_state["last_notified_by_key"] = updated_notified
+            elif prev_hyg_state is not None:
+                next_hygiene_state = dict(prev_hyg_state)
+                next_hygiene_state["last_notified_by_key"] = updated_notified
+            else:
+                next_hygiene_state = {
+                    "schema": HYGIENE_STATE_SCHEMA,
+                    "last_notified_by_key": updated_notified,
+                }
+
     next_state = apply_delivery_outcome(
         prev_state,
         all_issues,
@@ -1429,11 +2252,13 @@ def run_once(
         temp_sample.write_text(json.dumps(disk_report["sample"], ensure_ascii=False) + "\n", encoding="utf-8")
         temp_sample.replace(sample_state_path)
         save_watch_state(watch_state_path, next_state)
+        if next_hygiene_state is not None:
+            save_hygiene_state(state_dir / "hygiene-state.json", next_hygiene_state)
     except OSError as exc:
         print(f"prod-watch: could not record state: {type(exc).__name__}", file=sys.stderr)
 
     data_vol = disk_report["volumes"][0] if disk_report["volumes"] else {}
-    return {
+    run_result = {
         "schema": "jcv.prod-watch-run/v1",
         "host": host_label,
         "at_utc": format_iso_utc(now),
@@ -1451,6 +2276,17 @@ def run_once(
         },
         "skipped_records": len(skipped),
     }
+    if hygiene_report is not None:
+        run_result["hygiene"] = {
+            "cached": hygiene_report["cached"],
+            "incomplete": hygiene_report["incomplete"],
+            "elapsed_seconds": hygiene_report.get("elapsed_seconds"),
+            "error_count": hygiene_report.get("error_count", 0),
+            "errors": hygiene_report.get("errors", [])[:5],
+            "unexpected_repos": len(hygiene_report.get("repos", {}).get("unexpected", [])),
+            "known_repos": len(hygiene_report.get("repos", {}).get("known", [])),
+        }
+    return run_result
 
 
 def report_skipped(skipped):
@@ -1462,7 +2298,7 @@ def report_skipped(skipped):
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Read-only mac-mini production watcher")
     parser.add_argument("--config", default=str(DEFAULT_CONFIG_PATH), help="Path to config.json")
-    parser.add_argument("--check", action="store_true", help="Read-only inspection without writing state or notifying")
+    parser.add_argument("--check", "--check-only", dest="check", action="store_true", help="Read-only inspection without writing state or notifying")
     parser.add_argument("--trend", action="store_true", help="Read-only 24h disk cache trend comparison")
     parser.add_argument("--no-notify", action="store_true", help="Write state/samples without sending notifications")
     parser.add_argument("--fail-on-issue", action="store_true", help="Exit 1 when active issues are found with --check")
