@@ -44,6 +44,7 @@ MAX_TELEGRAM_RESPONSE = 64 * 1024
 HYGIENE_REPO_MARKERS = frozenset({".git", "node_modules", ".venv", "package.json"})
 HYGIENE_STATE_SCHEMA = "jcv.prod-watch-hygiene/v1"
 MAX_HYGIENE_ERRORS = 20
+DEFAULT_HYGIENE_THROTTLE_SECONDS = 86400.0
 TELEGRAM_KEYS = ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "TELEGRAM_ALERT_ENABLED")
 TRUTHY_VALUES = frozenset({"1", "true", "yes", "on"})
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
@@ -795,6 +796,73 @@ def _valid_issue_list(raw):
     return out
 
 
+def _valid_last_notified_map(raw):
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    for key, val in raw.items():
+        if isinstance(key, str) and key.startswith("hygiene:") and isinstance(val, str):
+            if parse_iso_utc(val) is not None:
+                out[key] = val
+    return out
+
+
+def _seed_hygiene_notified_from_active(prev_active_issues):
+    if not isinstance(prev_active_issues, dict):
+        return {}
+    out = {}
+    for key, info in prev_active_issues.items():
+        if isinstance(key, str) and key.startswith("hygiene:") and isinstance(info, dict):
+            raw_ts = info.get("last_notified_utc")
+            if isinstance(raw_ts, str) and parse_iso_utc(raw_ts) is not None:
+                out[key] = raw_ts
+    return out
+
+
+def _merge_last_notified_maps(base_map, extra_map):
+    merged = dict(base_map or {})
+    for key, raw_ts in (extra_map or {}).items():
+        dt_new = parse_iso_utc(raw_ts)
+        if dt_new is None:
+            continue
+        dt_old = parse_iso_utc(merged.get(key))
+        if dt_old is None or dt_new > dt_old:
+            merged[key] = raw_ts
+    return merged
+
+
+def _prune_last_notified_map(notified_map, now, keep_seconds):
+    out = {}
+    for key, raw_ts in (notified_map or {}).items():
+        dt = parse_iso_utc(raw_ts)
+        if dt is None:
+            continue
+        if (now - dt).total_seconds() <= keep_seconds:
+            out[key] = raw_ts
+    return out
+
+
+def _parse_hygiene_throttle_seconds(hygiene_cfg, strict=True):
+    if not isinstance(hygiene_cfg, dict):
+        return DEFAULT_HYGIENE_THROTTLE_SECONDS
+    raw = hygiene_cfg.get("throttle_seconds", DEFAULT_HYGIENE_THROTTLE_SECONDS)
+    if isinstance(raw, bool):
+        if strict:
+            raise ValueError("hygiene.throttle_seconds must be a number")
+        return DEFAULT_HYGIENE_THROTTLE_SECONDS
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        if strict:
+            raise ValueError("hygiene.throttle_seconds must be a number") from None
+        return DEFAULT_HYGIENE_THROTTLE_SECONDS
+    if val < 0:
+        if strict:
+            raise ValueError("hygiene.throttle_seconds must be non-negative")
+        return DEFAULT_HYGIENE_THROTTLE_SECONDS
+    return val
+
+
 def check_hygiene(config, state_dir, now, check_only=False, monotonic_fn=time.monotonic, prev_active_issues=None):
     if "hygiene" not in config or config["hygiene"] is None:
         return None, [], None, []
@@ -807,6 +875,8 @@ def check_hygiene(config, state_dir, now, check_only=False, monotonic_fn=time.mo
     interval_hours = max(0.0, float(hygiene_cfg.get("interval_hours", 6)))
     interval_seconds = interval_hours * 3600.0
     max_seconds = max(0.0, float(hygiene_cfg.get("max_seconds", 60)))
+    hygiene_throttle = _parse_hygiene_throttle_seconds(hygiene_cfg, strict=True)
+    notified_keep_seconds = max(hygiene_throttle, DEFAULT_HYGIENE_THROTTLE_SECONDS) * 2.0
     stale_limit_seconds = 2.0 * interval_seconds
     cfg_hash = _hygiene_config_hash(hygiene_cfg)
 
@@ -817,8 +887,11 @@ def check_hygiene(config, state_dir, now, check_only=False, monotonic_fn=time.mo
 
     if prev_state is not None:
         prev_complete_issues = _valid_issue_list(prev_state.get("last_complete_issues"))
+        preserved_notified = _valid_last_notified_map(prev_state.get("last_notified_by_key"))
     else:
         prev_complete_issues = _issues_from_active(prev_active_issues)
+        preserved_notified = _seed_hygiene_notified_from_active(prev_active_issues)
+    preserved_notified = _prune_last_notified_map(preserved_notified, now, notified_keep_seconds)
     prev_complete_at = prev_state.get("last_complete_at_utc") if prev_state else None
     prev_first_incomplete = prev_state.get("first_incomplete_at_utc") if prev_state else None
 
@@ -890,6 +963,7 @@ def check_hygiene(config, state_dir, now, check_only=False, monotonic_fn=time.mo
             "last_timed_out": False,
             "last_errors": [],
             "last_complete_issues": scan_issues,
+            "last_notified_by_key": preserved_notified,
             "last_report": report,
         }
         return report, scan_issues, (None if check_only else next_state), skipped
@@ -925,6 +999,7 @@ def check_hygiene(config, state_dir, now, check_only=False, monotonic_fn=time.mo
         "last_timed_out": timed_out,
         "last_errors": all_errors,
         "last_complete_issues": carried_issues,
+        "last_notified_by_key": preserved_notified,
         "last_report": report,
     }
     return report, returned_issues, (None if check_only else next_state), skipped
@@ -1824,20 +1899,39 @@ def save_watch_state(path, state):
     os.replace(str(temp), str(path))
 
 
-def evaluate_notifications(prev_state, current_issues, now, throttle_seconds):
+def evaluate_notifications(
+    prev_state,
+    current_issues,
+    now,
+    throttle_seconds,
+    hygiene_throttle_seconds=None,
+    hygiene_last_notified=None,
+):
     prev_active = prev_state.get("active_issues", {})
     prev_pending = prev_state.get("pending_recoveries", {})
     current_keys = {issue["key"] for issue in current_issues}
+    hyg_notified_map = hygiene_last_notified if isinstance(hygiene_last_notified, dict) else {}
 
     alerts_to_send = []
     for issue in current_issues:
         key = issue["key"]
+        is_hygiene = isinstance(key, str) and key.startswith("hygiene:")
+        eff_throttle = hygiene_throttle_seconds if (is_hygiene and hygiene_throttle_seconds is not None) else throttle_seconds
+        candidates = []
         prev = prev_active.get(key)
-        if not prev or prev.get("last_notified_utc") is None:
+        if prev and prev.get("last_notified_utc") is not None:
+            dt_prev = parse_iso_utc(prev.get("last_notified_utc"))
+            if dt_prev is not None:
+                candidates.append(dt_prev)
+        if is_hygiene and key in hyg_notified_map:
+            dt_hyg = parse_iso_utc(hyg_notified_map.get(key))
+            if dt_hyg is not None:
+                candidates.append(dt_hyg)
+        if not candidates:
             alerts_to_send.append(issue)
             continue
-        last_dt = parse_iso_utc(prev.get("last_notified_utc"))
-        if last_dt is None or (now - last_dt).total_seconds() >= throttle_seconds:
+        last_dt = max(candidates)
+        if (now - last_dt).total_seconds() >= eff_throttle:
             alerts_to_send.append(issue)
 
     recoveries_to_send = []
@@ -2064,9 +2158,28 @@ def run_once(
     throttle_seconds = float(alerting_cfg.get("throttle_seconds", 21600))
     desktop_enabled = bool(alerting_cfg.get("desktop_notify", True))
 
-    alerts_to_send, recoveries_to_send = evaluate_notifications(
-        prev_state, all_issues, now, throttle_seconds
-    )
+    if hygiene_report is not None:
+        hygiene_throttle_seconds = _parse_hygiene_throttle_seconds(config.get("hygiene"), strict=False)
+        prev_hyg_state, _ = load_hygiene_state(state_dir / "hygiene-state.json")
+        if prev_hyg_state is not None:
+            hyg_last_notified = _valid_last_notified_map(prev_hyg_state.get("last_notified_by_key"))
+        else:
+            hyg_last_notified = _seed_hygiene_notified_from_active(prev_state.get("active_issues", {}))
+        alerts_to_send, recoveries_to_send = evaluate_notifications(
+            prev_state,
+            all_issues,
+            now,
+            throttle_seconds,
+            hygiene_throttle_seconds=hygiene_throttle_seconds,
+            hygiene_last_notified=hyg_last_notified,
+        )
+    else:
+        hygiene_throttle_seconds = None
+        prev_hyg_state = None
+        hyg_last_notified = {}
+        alerts_to_send, recoveries_to_send = evaluate_notifications(
+            prev_state, all_issues, now, throttle_seconds
+        )
 
     tg_alert_status = "none"
     tg_recovery_status = "none"
@@ -2098,6 +2211,27 @@ def run_once(
                     f"{host_label} 正式機恢復",
                     "；".join(item["summary"] for item in recoveries_to_send[:3]),
                 )
+
+    if hygiene_report is not None and not no_notify and delivered_alerts:
+        delivered_hyg_keys = [item["key"] for item in alerts_to_send if item["key"].startswith("hygiene:")]
+        if delivered_hyg_keys:
+            now_iso = format_iso_utc(now)
+            updated_notified = _merge_last_notified_maps(
+                hyg_last_notified,
+                {k: now_iso for k in delivered_hyg_keys},
+            )
+            keep_seconds = max(hygiene_throttle_seconds, DEFAULT_HYGIENE_THROTTLE_SECONDS) * 2.0
+            updated_notified = _prune_last_notified_map(updated_notified, now, keep_seconds)
+            if next_hygiene_state is not None:
+                next_hygiene_state["last_notified_by_key"] = updated_notified
+            elif prev_hyg_state is not None:
+                next_hygiene_state = dict(prev_hyg_state)
+                next_hygiene_state["last_notified_by_key"] = updated_notified
+            else:
+                next_hygiene_state = {
+                    "schema": HYGIENE_STATE_SCHEMA,
+                    "last_notified_by_key": updated_notified,
+                }
 
     next_state = apply_delivery_outcome(
         prev_state,

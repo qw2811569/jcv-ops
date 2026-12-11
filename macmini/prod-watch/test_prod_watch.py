@@ -251,6 +251,7 @@ class ConfigSanityTests(unittest.TestCase):
         hygiene = cfg["hygiene"]
         self.assertEqual(hygiene["interval_hours"], 6)
         self.assertEqual(hygiene["max_seconds"], 60)
+        self.assertEqual(hygiene["throttle_seconds"], 86400)
         self.assertEqual(
             hygiene["repo_roots"],
             [{"path": "~/app", "max_depth": 2}, {"path": "~", "max_depth": 2}],
@@ -1679,6 +1680,314 @@ class HygieneTests(unittest.TestCase):
                     )
                 self.assertFalse(rep_clean["incomplete"])
                 self.assertEqual(rep_clean["error_count"], 0)
+        finally:
+            tg_srv.shutdown()
+            tg_srv.server_close()
+            gw_srv.shutdown()
+            gw_srv.server_close()
+
+    def test_hygiene_24h_throttle_while_other_categories_remain_6h(self):
+        fake_token = "111111:THROTTLE_24H"
+        fake_chat = "10203040"
+        tg_state = {"status": 200, "ok": True, "calls": []}
+        tg_srv, _ = start_telegram_server(fake_token, tg_state)
+        gw_srv, _ = start_gateway_server()
+        try:
+            with _isolated_temp_dir() as tmp:
+                root = Path(tmp)
+                now = datetime(2026, 12, 11, 0, 0, tzinfo=timezone.utc)
+                cfg = make_base_config(root, port=gw_srv.server_port, api_base=f"http://127.0.0.1:{tg_srv.server_port}")
+                (root / "runtime.env").write_text(
+                    f"TELEGRAM_ALERT_ENABLED=true\nTELEGRAM_BOT_TOKEN={fake_token}\nTELEGRAM_CHAT_ID={fake_chat}\n",
+                    encoding="utf-8",
+                )
+                write_healthy_imap(root, now)
+                app = root / "home" / "app"
+                (app / "bad-repo" / ".git").mkdir(parents=True)
+                cfg["hygiene"] = {
+                    "interval_hours": 6,
+                    "max_seconds": 30,
+                    "throttle_seconds": 86400,
+                    "repo_roots": [{"path": str(app), "max_depth": 2}],
+                    "repo_allow": [],
+                    "repo_known": [],
+                    "temp_roots": [],
+                }
+                vols = {
+                    str(root / "vol-data"): make_statvfs(total_gib=200, used_gib=100, avail_gib=100),
+                    str(root / "vol-projects"): make_statvfs(total_gib=500, used_gib=100, avail_gib=400),
+                }
+                broken_services = {
+                    "tw.jcv.course-site.gateway": {"pid": 100, "list_status": 0, "state": "running", "runs": 1, "print_pid": 100, "last_exit": "0"},
+                    "tw.jcv.imap-backup": {"pid": None, "list_status": 75, "state": "not running", "runs": 2, "last_exit": "75"},
+                }
+
+                def invoke(ts):
+                    return PW.run_once(
+                        cfg,
+                        now=ts,
+                        uid=501,
+                        run_cmd=make_fake_launchctl(broken_services),
+                        statvfs_fn=lambda p: vols[str(p)],
+                        ismount_fn=lambda p: True,
+                        exists_fn=lambda p: True,
+                        osascript_sender=lambda t, b: True,
+                        sample_caches_fn=lambda now=None, primary_metrics=None: {"at_utc": PW.format_iso_utc(now), "free_bytes": primary_metrics["avail_bytes"]},
+                    )
+
+                # T=0h: both hygiene and launchd alert
+                r0 = invoke(now)
+                self.assertEqual(sorted(r0["alerts_due"]), ["hygiene:internal_repos", "launchd:tw.jcv.imap-backup:exit_nonzero"])
+                self.assertEqual(len(tg_state["calls"]), 1)
+
+                # T=+6h01m: launchd re-alerts (6h), hygiene stays suppressed (24h)
+                r1 = invoke(now + timedelta(hours=6, minutes=1))
+                self.assertEqual(r1["alerts_due"], ["launchd:tw.jcv.imap-backup:exit_nonzero"])
+                self.assertEqual(len(tg_state["calls"]), 2)
+                self.assertNotIn("hygiene:internal_repos", tg_state["calls"][-1]["body"]["text"])
+
+                # T=+23h59m: launchd re-alerts again, hygiene still suppressed (< 24h)
+                r2 = invoke(now + timedelta(hours=23, minutes=59))
+                self.assertEqual(r2["alerts_due"], ["launchd:tw.jcv.imap-backup:exit_nonzero"])
+                self.assertEqual(len(tg_state["calls"]), 3)
+
+                # T=+24h01m: >= 24h -> hygiene re-alerts
+                r3 = invoke(now + timedelta(hours=24, minutes=1))
+                self.assertIn("hygiene:internal_repos", r3["alerts_due"])
+                self.assertEqual(len(tg_state["calls"]), 4)
+                self.assertIn("hygiene:internal_repos", tg_state["calls"][-1]["body"]["text"])
+        finally:
+            tg_srv.shutdown()
+            tg_srv.server_close()
+            gw_srv.shutdown()
+            gw_srv.server_close()
+
+    def test_hygiene_reappear_within_24h_suppressed_and_no_spurious_recovery(self):
+        fake_token = "111111:REAPPEAR_24H"
+        fake_chat = "10203041"
+        tg_state = {"status": 200, "ok": True, "calls": []}
+        tg_srv, _ = start_telegram_server(fake_token, tg_state)
+        gw_srv, _ = start_gateway_server()
+        try:
+            with _isolated_temp_dir() as tmp:
+                root = Path(tmp)
+                now = datetime(2026, 12, 11, 0, 0, tzinfo=timezone.utc)
+                cfg = make_base_config(root, port=gw_srv.server_port, api_base=f"http://127.0.0.1:{tg_srv.server_port}")
+                (root / "runtime.env").write_text(
+                    f"TELEGRAM_ALERT_ENABLED=true\nTELEGRAM_BOT_TOKEN={fake_token}\nTELEGRAM_CHAT_ID={fake_chat}\n",
+                    encoding="utf-8",
+                )
+                write_healthy_imap(root, now)
+                app = root / "home" / "app"
+                bad_git = app / "bad-repo" / ".git"
+                bad_git.mkdir(parents=True)
+                cfg["hygiene"] = {
+                    "interval_hours": 6,
+                    "max_seconds": 30,
+                    "throttle_seconds": 86400,
+                    "repo_roots": [{"path": str(app), "max_depth": 2}],
+                    "repo_allow": [],
+                    "repo_known": [],
+                    "temp_roots": [],
+                }
+
+                # T=0h: alert sent
+                r0 = self._run_with_fakes(cfg, root, now)
+                self.assertEqual(r0["alerts_due"], ["hygiene:internal_repos"])
+                self.assertEqual(r0["telegram"]["alert_status"], "sent")
+                self.assertEqual(len(tg_state["calls"]), 1)
+
+                # T=+6h01m: disappears -> recovery sent, last_notified_by_key preserved in hygiene-state.json
+                bad_git.rmdir()
+                (app / "bad-repo").rmdir()
+                r1 = self._run_with_fakes(cfg, root, now + timedelta(hours=6, minutes=1))
+                self.assertEqual(r1["recoveries_due"], ["hygiene:internal_repos"])
+                self.assertEqual(r1["telegram"]["recovery_status"], "sent")
+                self.assertEqual(len(tg_state["calls"]), 2)
+                hyg_state = json.loads((root / "state" / "hygiene-state.json").read_text(encoding="utf-8"))
+                self.assertEqual(hyg_state["last_notified_by_key"].get("hygiene:internal_repos"), PW.format_iso_utc(now))
+                pw_state = json.loads((root / "state" / "prod-watch-state.json").read_text(encoding="utf-8"))
+                self.assertEqual(
+                    set(pw_state.keys()),
+                    {"schema", "updated_at_utc", "active_issues", "pending_recoveries", "keepalive_runs"},
+                )
+
+                # T=+12h02m: reappears within 24h -> suppressed (0 alerts)
+                bad_git.mkdir(parents=True)
+                r2 = self._run_with_fakes(cfg, root, now + timedelta(hours=12, minutes=2))
+                self.assertEqual(r2["issues"], ["hygiene:internal_repos"])
+                self.assertEqual(r2["alerts_due"], [])
+                self.assertEqual(r2["telegram"]["alert_status"], "none")
+                self.assertEqual(len(tg_state["calls"]), 2)
+
+                # T=+18h03m: disappears again after suppressed occurrence -> NO spurious recovery!
+                bad_git.rmdir()
+                (app / "bad-repo").rmdir()
+                r3 = self._run_with_fakes(cfg, root, now + timedelta(hours=18, minutes=3))
+                self.assertEqual(r3["issues"], [])
+                self.assertEqual(r3["recoveries_due"], [])
+                self.assertEqual(r3["telegram"]["recovery_status"], "none")
+                self.assertEqual(len(tg_state["calls"]), 2)
+
+                # T=+24h05m: reappears after 24h -> alert sent, then disappears at T=+30h06m -> recovery sent
+                bad_git.mkdir(parents=True)
+                r4 = self._run_with_fakes(cfg, root, now + timedelta(hours=24, minutes=5))
+                self.assertEqual(r4["alerts_due"], ["hygiene:internal_repos"])
+                self.assertEqual(r4["telegram"]["alert_status"], "sent")
+                self.assertEqual(len(tg_state["calls"]), 3)
+
+                bad_git.rmdir()
+                (app / "bad-repo").rmdir()
+                r5 = self._run_with_fakes(cfg, root, now + timedelta(hours=30, minutes=6))
+                self.assertEqual(r5["recoveries_due"], ["hygiene:internal_repos"])
+                self.assertEqual(r5["telegram"]["recovery_status"], "sent")
+                self.assertEqual(len(tg_state["calls"]), 4)
+        finally:
+            tg_srv.shutdown()
+            tg_srv.server_close()
+            gw_srv.shutdown()
+            gw_srv.server_close()
+
+    def test_hygiene_throttle_only_records_on_real_delivery_not_failure_no_notify_or_check_only(self):
+        fake_token = "111111:RETRY_24H"
+        fake_chat = "10203042"
+        tg_state = {"status": 500, "ok": False, "calls": []}
+        tg_srv, _ = start_telegram_server(fake_token, tg_state)
+        gw_srv, _ = start_gateway_server()
+        try:
+            with _isolated_temp_dir() as tmp:
+                root = Path(tmp)
+                now = datetime(2026, 12, 11, 0, 0, tzinfo=timezone.utc)
+                cfg = make_base_config(root, port=gw_srv.server_port, api_base=f"http://127.0.0.1:{tg_srv.server_port}")
+                (root / "runtime.env").write_text(
+                    f"TELEGRAM_ALERT_ENABLED=true\nTELEGRAM_BOT_TOKEN={fake_token}\nTELEGRAM_CHAT_ID={fake_chat}\n",
+                    encoding="utf-8",
+                )
+                write_healthy_imap(root, now)
+                app = root / "home" / "app"
+                (app / "bad-repo" / ".git").mkdir(parents=True)
+                cfg["hygiene"] = {
+                    "interval_hours": 6,
+                    "max_seconds": 30,
+                    "throttle_seconds": 86400,
+                    "repo_roots": [{"path": str(app), "max_depth": 2}],
+                    "repo_allow": [],
+                    "repo_known": [],
+                    "temp_roots": [],
+                }
+                vols = {
+                    str(root / "vol-data"): make_statvfs(total_gib=200, used_gib=100, avail_gib=100),
+                    str(root / "vol-projects"): make_statvfs(total_gib=500, used_gib=100, avail_gib=400),
+                }
+                services = {
+                    "tw.jcv.course-site.gateway": {"pid": 100, "list_status": 0, "state": "running", "runs": 1, "print_pid": 100, "last_exit": "0"},
+                    "tw.jcv.imap-backup": {"pid": None, "list_status": 0, "state": "not running", "runs": 1, "last_exit": "0"},
+                }
+
+                def invoke(ts, check_only=False, no_notify=False):
+                    return PW.run_once(
+                        cfg,
+                        now=ts,
+                        check_only=check_only,
+                        no_notify=no_notify,
+                        uid=501,
+                        run_cmd=make_fake_launchctl(services),
+                        statvfs_fn=lambda p: vols[str(p)],
+                        ismount_fn=lambda p: True,
+                        exists_fn=lambda p: True,
+                        osascript_sender=lambda t, b: True,
+                        sample_caches_fn=lambda now=None, primary_metrics=None: {"at_utc": PW.format_iso_utc(now), "free_bytes": primary_metrics["avail_bytes"]},
+                    )
+
+                # T=0: Telegram 500 failure -> must NOT record timestamp
+                r0 = invoke(now)
+                self.assertEqual(r0["telegram"]["alert_status"], "HTTP_500_API_NOT_OK")
+                hs0 = json.loads((root / "state" / "hygiene-state.json").read_text(encoding="utf-8"))
+                self.assertEqual(hs0["last_notified_by_key"], {})
+
+                # T=+15m: no_notify=True -> must NOT record timestamp
+                r1 = invoke(now + timedelta(minutes=15), no_notify=True)
+                self.assertEqual(r1["telegram"]["alert_status"], "suppressed")
+                hs1 = json.loads((root / "state" / "hygiene-state.json").read_text(encoding="utf-8"))
+                self.assertEqual(hs1["last_notified_by_key"], {})
+
+                # T=+20m: check_only=True -> zero writes, timestamp still empty
+                r2 = invoke(now + timedelta(minutes=20), check_only=True)
+                self.assertEqual(r2["issue_count"], 1)
+                hs2 = json.loads((root / "state" / "hygiene-state.json").read_text(encoding="utf-8"))
+                self.assertEqual(hs2["last_notified_by_key"], {})
+
+                # T=+30m (still inside 6h cache window): Telegram recovers -> alert succeeds & records T+30m
+                tg_state["status"] = 200
+                tg_state["ok"] = True
+                t_ok = now + timedelta(minutes=30)
+                r3 = invoke(t_ok)
+                self.assertEqual(r3["telegram"]["alert_status"], "sent")
+                hs3 = json.loads((root / "state" / "hygiene-state.json").read_text(encoding="utf-8"))
+                self.assertEqual(hs3["last_notified_by_key"].get("hygiene:internal_repos"), PW.format_iso_utc(t_ok))
+
+                # T=+6h31m: suppressed (within 24h of T+30m)
+                r4 = invoke(now + timedelta(hours=6, minutes=31))
+                self.assertEqual(r4["alerts_due"], [])
+        finally:
+            tg_srv.shutdown()
+            tg_srv.server_close()
+            gw_srv.shutdown()
+            gw_srv.server_close()
+
+    def test_hygiene_corrupt_state_does_not_spam_across_active_and_reappear(self):
+        fake_token = "111111:CORRUPT_24H"
+        fake_chat = "10203043"
+        tg_state = {"status": 200, "ok": True, "calls": []}
+        tg_srv, _ = start_telegram_server(fake_token, tg_state)
+        gw_srv, _ = start_gateway_server()
+        try:
+            with _isolated_temp_dir() as tmp:
+                root = Path(tmp)
+                now = datetime(2026, 12, 11, 0, 0, tzinfo=timezone.utc)
+                cfg = make_base_config(root, port=gw_srv.server_port, api_base=f"http://127.0.0.1:{tg_srv.server_port}")
+                (root / "runtime.env").write_text(
+                    f"TELEGRAM_ALERT_ENABLED=true\nTELEGRAM_BOT_TOKEN={fake_token}\nTELEGRAM_CHAT_ID={fake_chat}\n",
+                    encoding="utf-8",
+                )
+                write_healthy_imap(root, now)
+                app = root / "home" / "app"
+                bad_git = app / "bad-repo" / ".git"
+                bad_git.mkdir(parents=True)
+                cfg["hygiene"] = {
+                    "interval_hours": 6,
+                    "max_seconds": 30,
+                    "throttle_seconds": 86400,
+                    "repo_roots": [{"path": str(app), "max_depth": 2}],
+                    "repo_allow": [],
+                    "repo_known": [],
+                    "temp_roots": [],
+                }
+
+                # T=0: alert sent, then corrupt hygiene-state.json
+                r0 = self._run_with_fakes(cfg, root, now)
+                self.assertEqual(r0["telegram"]["alert_status"], "sent")
+                (root / "state" / "hygiene-state.json").write_text("{corrupt", encoding="utf-8")
+
+                # T=+6h01m: still active -> suppressed (seeded from prod-watch-state.json) and repairs hygiene-state.json
+                r1 = self._run_with_fakes(cfg, root, now + timedelta(hours=6, minutes=1))
+                self.assertEqual(r1["alerts_due"], [])
+                self.assertEqual(len(tg_state["calls"]), 1)
+                repaired = json.loads((root / "state" / "hygiene-state.json").read_text(encoding="utf-8"))
+                self.assertEqual(repaired["last_notified_by_key"].get("hygiene:internal_repos"), PW.format_iso_utc(now))
+
+                # T=+12h02m: resolved -> recovery sent, T0 retained
+                bad_git.rmdir()
+                (app / "bad-repo").rmdir()
+                r2 = self._run_with_fakes(cfg, root, now + timedelta(hours=12, minutes=2))
+                self.assertEqual(r2["telegram"]["recovery_status"], "sent")
+                self.assertEqual(len(tg_state["calls"]), 2)
+
+                # T=+18h03m: reappears -> still suppressed (< 24h)
+                bad_git.mkdir(parents=True)
+                r3 = self._run_with_fakes(cfg, root, now + timedelta(hours=18, minutes=3))
+                self.assertEqual(r3["alerts_due"], [])
+                self.assertEqual(len(tg_state["calls"]), 2)
         finally:
             tg_srv.shutdown()
             tg_srv.server_close()

@@ -237,6 +237,7 @@
   "hygiene": {
     "interval_hours": 6,
     "max_seconds": 60,
+    "throttle_seconds": 86400,
     "repo_roots": [
       {
         "path": "~/app",
