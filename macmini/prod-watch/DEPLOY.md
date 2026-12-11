@@ -280,3 +280,71 @@ launchctl print "gui/$UID_NUM/com.jiucai.mac-disk-watch" | grep -E 'state =|last
 後續若停用或新增正式排程，請先經 `jcv-ops` 的 PR 審核更新 `macmini/prod-watch/config.json`；待程式碼經 CD 切換後，由 HA 比對 `current/config.default.json` 並更新 `/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/config.json`，無需改動 launchd plist。
 
 > **備註**：此變更僅用於驗證 Shepherdr `agy-remote` 端到端流程（JO-8），不影響任何既有部署步驟與排程設定。
+
+---
+
+## 內碟整潔巡檢（hygiene）設定更新與退回
+
+### 行為與安全邊界
+
+1. **無設定不動作（向後相容）**：`config.json` 未包含 `hygiene` 區塊（或設為 `null`／`"enabled": false`）時，兩條檢查完全略過，輸出與狀態檔行為與既有版本完全相同。換版時因為外部 `/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/config.json` 不被覆寫，**需由 HA 手動合併設定才會啟用**。
+2. **純唯讀、絕不刪檔**：只看目錄／檔名與 `lstat`（不跟隨 symlink、不跨檔案系統、不讀檔案內容），任何情況都不會修改或刪除任何檔案。
+3. **告警 1（內碟 repo / runtime）**：掃描 `repo_roots`（預設 `~/app` 深度 2、`~` 深度 2），真實目錄內含 `.git`、`node_modules`、`.venv`、或 `package.json` 即命中並停止往該分支下探。`repo_allow` 內的前綴會在進入 `scandir` 前剪枝（避免觸發受系統保護目錄權限錯誤）；`repo_known` 在 `until`（含當日 UTC）前只列於 report 不告警，**到期後（`> until`）自動恢復告警**。
+4. **告警 2（任務結束未清暫存 — 近似判斷）**：巡檢**不查詢 Herdr 票狀態**，而是以第一層項目含所有子孫的「最新 `mtime` 超過 `min_idle_hours`」作為任務已結束的**近似判斷**，並搭配真實配置量（`st_blocks * 512`，同項目內硬連結只計一次）達 `min_mib` 才告警。每個 root 僅出一則 issue（彙整總大小與前 5 大項目）。
+5. **執行成本與失敗處理**：兩條檢查合計每 `interval_hours`（預設 `6` 小時）才實際走訪一次，期間沿用 `state_dir/hygiene-state.json`（獨立於 `prod-watch-state.json`，原子寫入 `0600`）。單次掃描總時間上限為 `max_seconds`（預設 `60` 秒）；若超時、遇權限不足或中途消失檔案，report 會標記 `"incomplete": true`、沿用上次完整掃描的 issues 而不誤發「已復原」；若超過 `2 * interval_hours` 仍未完整掃描成功，會加發 `hygiene:scan_stale` 告警。`--check`／`--check-only` 不寫任何狀態檔，每次都會即時掃描。
+
+### 正式機啟用／更新步驟（由 HA 執行）
+
+> 請先確認 `current` 已切換至包含 `hygiene` 功能的 release，且與開發端核對過 `repo_allow`（特別留意本機若存在無法由一般使用者讀取的目錄，例如 root 擁有的 `~/Documents/Library` 等，應先確認是否列入 `repo_allow` 或排除）。
+
+```sh
+RUNTIME_ROOT=/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch
+CFG="$RUNTIME_ROOT/config.json"
+DEFAULT_CFG="$RUNTIME_ROOT/current/config.default.json"
+
+# 1. 比對外部正式設定與新版預設設定
+diff -u "$CFG" "$DEFAULT_CFG" || true
+
+# 2. 備份正式 config.json（放在 runtime 目錄外或帶時間戳）
+cp -p "$CFG" "$CFG.pre-hygiene.$(date -u +%Y%m%dT%H%M%SZ)"
+
+# 3. 僅從 current/config.default.json 複製 hygiene 區塊寫入外部 config.json（原子替換，不動其他欄位）
+/usr/bin/python3 -I - "$CFG" "$DEFAULT_CFG" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+cfg_path = Path(sys.argv[1])
+def_path = Path(sys.argv[2])
+cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+default_cfg = json.loads(def_path.read_text(encoding="utf-8"))
+if "hygiene" not in default_cfg:
+    raise SystemExit("config.default.json has no hygiene block")
+cfg["hygiene"] = default_cfg["hygiene"]
+tmp = cfg_path.with_suffix(".json.tmp")
+tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+tmp.replace(cfg_path)
+PY
+
+# 4. 以唯讀 --check-only 驗證掃描耗時、errors 與報表內容（零寫入、不送通知）
+/usr/bin/python3 -I -B "$RUNTIME_ROOT/current/prod_watch.py" \
+  --config "$CFG" --check-only
+```
+
+驗收重點：
+- `hygiene.incomplete` 為 `false`、`hygiene.error_count` 為 `0`、`hygiene.elapsed_seconds` 遠小於 `60`。
+- `hygiene.repos.known` 正確列出 `~/app/jcv-podcast`（`until: 2026-12-19`、`expired: false`），且 `hygiene.repos.unexpected` 無已知第三方工具誤報。
+- 若確認新增的 `repo_allow` 項目正確，再等候下一輪 900 秒排程確認 `~/Library/Logs/jiucai-disk-watch/hygiene-state.json`（`0600`）已建立且 `prod-watch-state.json` 格式維持不變。
+
+### 退回方式（停用 hygiene 或還原設定）
+
+1. **僅停用整潔告警（保留新版程式）**：還原 `.pre-hygiene.*` 備份或移除外部 `config.json` 的 `hygiene` 區塊即可立即完全關閉（不需重開 LaunchAgent）：
+   ```sh
+   RUNTIME_ROOT=/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch
+   CFG="$RUNTIME_ROOT/config.json"
+   cp -p "$CFG.pre-hygiene.<TIMESTAMP>" "$CFG"
+   # 可選：清除暫存狀態檔
+   rm -f "$HOME/Library/Logs/jiucai-disk-watch/hygiene-state.json"
+   /usr/bin/python3 -I -B "$RUNTIME_ROOT/current/prod_watch.py" --config "$CFG" --check-only
+   ```
+2. **連同程式退回上一版 release**：依本手冊「回退步驟 → 層級 A」執行 `release.py activate` 切回上一版 release 即可。

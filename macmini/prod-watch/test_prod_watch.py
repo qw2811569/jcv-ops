@@ -13,12 +13,14 @@ import io
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import types
 import unittest
+from unittest import mock
 from contextlib import redirect_stderr, redirect_stdout
 
 HERE = Path(__file__).resolve().parent
@@ -246,6 +248,25 @@ class ConfigSanityTests(unittest.TestCase):
         self.assertIn("local.jcv.cd-puller", scheduled)
         self.assertEqual(cfg["http_checks"][0]["port"], 18201)
         self.assertEqual(cfg["disk"]["volumes"][0]["warn_pct"], 90.0)
+        hygiene = cfg["hygiene"]
+        self.assertEqual(hygiene["interval_hours"], 6)
+        self.assertEqual(hygiene["max_seconds"], 60)
+        self.assertEqual(
+            hygiene["repo_roots"],
+            [{"path": "~/app", "max_depth": 2}, {"path": "~", "max_depth": 2}],
+        )
+        for allow_p in ("~/.nvm", "~/.agents", "~/.claude", "~/.codex", "~/.gemini", "~/.local/share/TokenEconomizer", "~/Library"):
+            self.assertIn(allow_p, hygiene["repo_allow"])
+        self.assertEqual(hygiene["repo_known"][0]["path"], "~/app/jcv-podcast")
+        self.assertEqual(hygiene["repo_known"][0]["until"], "2026-12-19")
+        self.assertEqual(len(hygiene["temp_roots"]), 2)
+        self.assertEqual(hygiene["temp_roots"][0]["path"], "/private/tmp/claude-501/s")
+        self.assertEqual(hygiene["temp_roots"][0]["min_idle_hours"], 48)
+        self.assertEqual(hygiene["temp_roots"][0]["min_mib"], 200)
+        self.assertEqual(hygiene["temp_roots"][1]["path"], "/Volumes/JCV-Projects/tmp")
+        self.assertEqual(hygiene["temp_roots"][1]["min_idle_hours"], 72)
+        self.assertEqual(hygiene["temp_roots"][1]["min_mib"], 500)
+        self.assertEqual(hygiene["temp_roots"][1]["exclude"], ["worktree-archive-"])
 
     def test_default_config_path_prefers_external_config_in_immutable_release(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -974,6 +995,505 @@ class TelegramDedupeThrottleRecoveryAndSecurityTests(unittest.TestCase):
         finally:
             tg_srv.shutdown()
             tg_srv.server_close()
+            gw_srv.shutdown()
+            gw_srv.server_close()
+
+
+def _isolated_temp_dir():
+    jcv_tmp = Path("/Volumes/JCV-Projects/tmp")
+    if jcv_tmp.exists() and not jcv_tmp.is_symlink() and jcv_tmp.is_dir() and os.access(str(jcv_tmp), os.W_OK | os.X_OK):
+        return tempfile.TemporaryDirectory(prefix="pw-hygiene-test-", dir=str(jcv_tmp))
+    return tempfile.TemporaryDirectory(prefix="pw-hygiene-test-")
+
+
+def _write_real_bytes(path, num_bytes):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    chunk = b"J" * 65536
+    with path.open("wb") as stream:
+        rem = num_bytes
+        while rem > 0:
+            take = min(rem, len(chunk))
+            stream.write(chunk[:take])
+            rem -= take
+        stream.flush()
+
+
+def _set_tree_mtime(root_path, mtime_ts):
+    for cur, dirs, files in os.walk(str(root_path), topdown=False, followlinks=False):
+        for fname in files:
+            fpath = os.path.join(cur, fname)
+            if not os.path.islink(fpath):
+                os.utime(fpath, (mtime_ts, mtime_ts))
+        for dname in dirs:
+            dpath = os.path.join(cur, dname)
+            if not os.path.islink(dpath):
+                os.utime(dpath, (mtime_ts, mtime_ts))
+    if not os.path.islink(str(root_path)):
+        os.utime(str(root_path), (mtime_ts, mtime_ts))
+
+
+def _snapshot_tree(root_path):
+    entries = []
+    for cur, dirs, files in os.walk(str(root_path), topdown=True, followlinks=False):
+        dirs.sort()
+        files.sort()
+        for name in dirs + files:
+            full = os.path.join(cur, name)
+            rel = os.path.relpath(full, str(root_path))
+            st = os.lstat(full)
+            entries.append((rel, stat.S_IFMT(st.st_mode), st.st_size, st.st_mtime_ns, st.st_ino))
+    entries.sort()
+    return entries
+
+
+class HygieneTests(unittest.TestCase):
+    def _run_with_fakes(self, cfg, root, now, tg_port=9, check_only=False, monotonic_fn=None):
+        vols = {
+            str(root / "vol-data"): make_statvfs(total_gib=200, used_gib=100, avail_gib=100),
+            str(root / "vol-projects"): make_statvfs(total_gib=500, used_gib=100, avail_gib=400),
+        }
+        services = {
+            "tw.jcv.course-site.gateway": {"pid": 100, "list_status": 0, "state": "running", "runs": 1, "print_pid": 100, "last_exit": "0"},
+            "tw.jcv.imap-backup": {"pid": None, "list_status": 0, "state": "not running", "runs": 1, "last_exit": "0"},
+        }
+        kwargs = {
+            "now": now,
+            "check_only": check_only,
+            "uid": 501,
+            "run_cmd": make_fake_launchctl(services),
+            "statvfs_fn": lambda p: vols[str(p)],
+            "ismount_fn": lambda p: True,
+            "exists_fn": lambda p: True,
+            "osascript_sender": lambda t, b: True,
+            "sample_caches_fn": lambda now=None, primary_metrics=None: {"at_utc": PW.format_iso_utc(now), "free_bytes": primary_metrics["avail_bytes"]},
+        }
+        if monotonic_fn is not None:
+            kwargs["monotonic_fn"] = monotonic_fn
+        return PW.run_once(cfg, **kwargs)
+
+    def test_missing_hygiene_config_skips_completely(self):
+        gw_srv, _ = start_gateway_server()
+        try:
+            with _isolated_temp_dir() as tmp:
+                root = Path(tmp)
+                now = datetime(2026, 12, 11, 8, 0, tzinfo=timezone.utc)
+                cfg = make_base_config(root, port=gw_srv.server_port)
+                write_healthy_imap(root, now)
+                res = self._run_with_fakes(cfg, root, now)
+                self.assertTrue(res["ok"])
+                self.assertNotIn("hygiene", res)
+                self.assertFalse((root / "state" / "hygiene-state.json").exists())
+        finally:
+            gw_srv.shutdown()
+            gw_srv.server_close()
+
+    def test_repo_markers_depth_dedupe_and_stop_descending(self):
+        with _isolated_temp_dir() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            app = home / "app"
+            (app / "repo-git-dir" / ".git").mkdir(parents=True)
+            # Nested repo inside a hit must NOT also be reported (stops descending)
+            (app / "repo-git-dir" / "nested" / "sub-repo" / ".git").mkdir(parents=True)
+            (app / "repo-git-file").mkdir(parents=True)
+            (app / "repo-git-file" / ".git").write_text("gitdir: /tmp/x\n", encoding="utf-8")
+            (app / "sub" / "repo-nm" / "node_modules").mkdir(parents=True)
+            (app / "sub" / "repo-venv" / ".venv").mkdir(parents=True)
+            (home / "pkg-proj").mkdir(parents=True)
+            (home / "pkg-proj" / "package.json").write_text("{}\n", encoding="utf-8")
+            # Depth 3 under ~/app exceeds max_depth=2
+            (app / "sub" / "deep" / "too-deep" / ".git").mkdir(parents=True)
+
+            now = datetime(2026, 12, 11, 8, 0, tzinfo=timezone.utc)
+            cfg = {
+                "hygiene": {
+                    "interval_hours": 6,
+                    "max_seconds": 30,
+                    "repo_roots": [
+                        {"path": str(app), "max_depth": 2},
+                        {"path": str(home), "max_depth": 2},
+                    ],
+                    "repo_allow": [],
+                    "repo_known": [],
+                    "temp_roots": [],
+                }
+            }
+            rep, issues, _, _ = PW.check_hygiene(cfg, root / "state", now, check_only=True)
+            self.assertFalse(rep["incomplete"])
+            hit_paths = [item["path"] for item in rep["repos"]["unexpected"]]
+            self.assertEqual(
+                sorted(hit_paths),
+                sorted([
+                    str(app / "repo-git-dir"),
+                    str(app / "repo-git-file"),
+                    str(app / "sub" / "repo-nm"),
+                    str(app / "sub" / "repo-venv"),
+                    str(home / "pkg-proj"),
+                ]),
+            )
+            self.assertEqual(len(issues), 1)
+            self.assertEqual(issues[0]["key"], "hygiene:internal_repos")
+
+    def test_symlinks_ignored_in_repo_and_temp_scans(self):
+        with _isolated_temp_dir() as tmp:
+            root = Path(tmp)
+            external = root / "external"
+            (external / "real-repo" / ".git").mkdir(parents=True)
+            (external / "real-git").mkdir(parents=True)
+            _write_real_bytes(external / "huge-file.bin", 2 * 1024 * 1024)
+            old_ts = datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc).timestamp()
+            _set_tree_mtime(external, old_ts)
+
+            home = root / "home"
+            app = home / "app"
+            app.mkdir(parents=True)
+            os.symlink(str(external / "real-repo"), str(app / "link-to-repo"))
+            fake_marker_dir = app / "fake-marker"
+            fake_marker_dir.mkdir()
+            os.symlink(str(external / "real-git"), str(fake_marker_dir / ".git"))
+
+            temp_root = root / "temp"
+            temp_root.mkdir()
+            os.symlink(str(external), str(temp_root / "link-dir"))
+            small_dir = temp_root / "small-with-link"
+            small_dir.mkdir()
+            _write_real_bytes(small_dir / "tiny.txt", 4096)
+            os.symlink(str(external / "huge-file.bin"), str(small_dir / "link-to-huge"))
+            _set_tree_mtime(small_dir, old_ts)
+
+            now = datetime(2026, 12, 11, 8, 0, tzinfo=timezone.utc)
+            cfg = {
+                "hygiene": {
+                    "interval_hours": 6,
+                    "max_seconds": 30,
+                    "repo_roots": [{"path": str(app), "max_depth": 2}],
+                    "repo_allow": [],
+                    "repo_known": [],
+                    "temp_roots": [{"name": "t", "path": str(temp_root), "min_idle_hours": 48, "min_mib": 1, "exclude": []}],
+                }
+            }
+            rep, issues, _, _ = PW.check_hygiene(cfg, root / "state", now, check_only=True)
+            self.assertFalse(rep["incomplete"])
+            self.assertEqual(rep["repos"]["unexpected"], [])
+            self.assertEqual(rep["temp"]["roots"][0]["matched_count"], 0)
+            self.assertEqual(issues, [])
+
+    def test_repo_allow_prefix_boundary_and_known_expiry(self):
+        with _isolated_temp_dir() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            (home / ".nvm" / ".git").mkdir(parents=True)
+            (home / ".nvm-evil" / ".git").mkdir(parents=True)
+            locked = home / "Library" / "Accounts"
+            locked.mkdir(parents=True)
+            (home / "app" / "jcv-podcast" / ".git").mkdir(parents=True)
+            locked.chmod(0o000)
+            try:
+                cfg = {
+                    "hygiene": {
+                        "interval_hours": 6,
+                        "max_seconds": 30,
+                        "repo_roots": [{"path": str(home), "max_depth": 2}],
+                        "repo_allow": [str(home / ".nvm"), str(home / "Library")],
+                        "repo_known": [
+                            {"path": str(home / "app" / "jcv-podcast"), "until": "2026-12-19", "reason": "scheduled migration"}
+                        ],
+                        "temp_roots": [],
+                    }
+                }
+                before_exp = datetime(2026, 12, 19, 23, 59, tzinfo=timezone.utc)
+                rep1, issues1, _, _ = PW.check_hygiene(cfg, root / "state", before_exp, check_only=True)
+                self.assertFalse(rep1["incomplete"])
+                self.assertEqual([h["path"] for h in rep1["repos"]["unexpected"]], [str(home / ".nvm-evil")])
+                self.assertEqual(len(rep1["repos"]["known"]), 1)
+                self.assertFalse(rep1["repos"]["known"][0]["expired"])
+                self.assertEqual(len(issues1), 1)
+                self.assertNotIn("jcv-podcast", issues1[0]["summary"])
+
+                after_exp = datetime(2026, 12, 20, 0, 1, tzinfo=timezone.utc)
+                rep2, issues2, _, _ = PW.check_hygiene(cfg, root / "state", after_exp, check_only=True)
+                self.assertEqual(
+                    sorted(h["path"] for h in rep2["repos"]["unexpected"]),
+                    sorted([str(home / ".nvm-evil"), str(home / "app" / "jcv-podcast")]),
+                )
+                self.assertTrue(rep2["repos"]["known"][0]["expired"])
+                self.assertIn("jcv-podcast", issues2[0]["summary"])
+
+                # Invalid/malformed until must fail-safe as expired
+                cfg["hygiene"]["repo_known"][0]["until"] = "not-a-date"
+                rep3, issues3, _, _ = PW.check_hygiene(cfg, root / "state", before_exp, check_only=True)
+                self.assertTrue(rep3["repos"]["known"][0]["expired"])
+                self.assertIn("jcv-podcast", issues3[0]["summary"])
+            finally:
+                locked.chmod(0o755)
+
+    def test_temp_root_thresholds_descendant_mtime_hardlink_exclude_and_top5(self):
+        with _isolated_temp_dir() as tmp:
+            root = Path(tmp)
+            temp_root = root / "tmp-scan"
+            temp_root.mkdir()
+            now = datetime(2026, 12, 11, 12, 0, tzinfo=timezone.utc)
+            old_ts = (now - timedelta(hours=72)).timestamp()
+            recent_ts = (now - timedelta(hours=47)).timestamp()
+            very_recent_ts = (now - timedelta(hours=1)).timestamp()
+
+            # Below idle threshold (47h < 48h)
+            d_recent = temp_root / "too-recent"
+            _write_real_bytes(d_recent / "a.bin", int(1.5 * 1024 * 1024))
+            _set_tree_mtime(d_recent, recent_ts)
+
+            # Below size threshold (0.5 MiB < 1 MiB)
+            d_small = temp_root / "too-small"
+            _write_real_bytes(d_small / "a.bin", 512 * 1024)
+            _set_tree_mtime(d_small, old_ts)
+
+            # Old parent, recent descendant -> must NOT match
+            d_desc = temp_root / "recent-descendant"
+            _write_real_bytes(d_desc / "big.bin", int(1.5 * 1024 * 1024))
+            _write_real_bytes(d_desc / "sub" / "fresh.txt", 4096)
+            _set_tree_mtime(d_desc, old_ts)
+            os.utime(str(d_desc / "sub" / "fresh.txt"), (very_recent_ts, very_recent_ts))
+
+            # Hard link inside one item: 0.6 MiB linked twice = 0.6 MiB actual (< 1 MiB)
+            d_hl = temp_root / "hardlinked-below"
+            _write_real_bytes(d_hl / "orig.bin", 600 * 1024)
+            os.link(str(d_hl / "orig.bin"), str(d_hl / "alias.bin"))
+            _set_tree_mtime(d_hl, old_ts)
+
+            # Excluded prefix
+            d_excl = temp_root / "worktree-archive-20261201"
+            _write_real_bytes(d_excl / "a.bin", 2 * 1024 * 1024)
+            _set_tree_mtime(d_excl, old_ts)
+
+            # 7 qualifying items (6 dirs + 1 top-level regular file): verify single issue, total size = sum(all 7), top5 = largest 5
+            expected_total = 0
+            mib = 1024 * 1024
+            for idx in range(1, 7):
+                item_dir = temp_root / f"qual-{idx}"
+                size_b = int((1.0 + idx * 0.2) * mib)
+                _write_real_bytes(item_dir / "payload.bin", size_b)
+                _set_tree_mtime(item_dir, old_ts)
+                expected_total += PW.allocated_bytes(item_dir)
+            top_file = temp_root / "qual-7"
+            _write_real_bytes(top_file, int((1.0 + 7 * 0.2) * mib))
+            os.utime(str(top_file), (old_ts, old_ts))
+            expected_total += PW.allocated_bytes(top_file)
+
+            cfg = {
+                "hygiene": {
+                    "interval_hours": 6,
+                    "max_seconds": 30,
+                    "repo_roots": [],
+                    "repo_allow": [],
+                    "repo_known": [],
+                    "temp_roots": [
+                        {
+                            "name": "sandbox-tmp",
+                            "path": str(temp_root),
+                            "min_idle_hours": 48,
+                            "min_mib": 1,
+                            "exclude": ["worktree-archive-"],
+                        }
+                    ],
+                }
+            }
+            rep, issues, _, _ = PW.check_hygiene(cfg, root / "state", now, check_only=True)
+            self.assertFalse(rep["incomplete"])
+            root_rep = rep["temp"]["roots"][0]
+            self.assertEqual(root_rep["matched_count"], 7)
+            self.assertEqual(root_rep["total_bytes"], expected_total)
+            self.assertEqual([x["name"] for x in root_rep["top5"]], ["qual-7", "qual-6", "qual-5", "qual-4", "qual-3"])
+            self.assertEqual(len(issues), 1)
+            self.assertEqual(issues[0]["key"], "hygiene:stale_temp:sandbox-tmp")
+            for top_name in ("qual-7", "qual-6", "qual-5", "qual-4", "qual-3"):
+                self.assertIn(top_name, issues[0]["summary"])
+            self.assertNotIn("qual-1", issues[0]["summary"])
+            self.assertNotIn("qual-2", issues[0]["summary"])
+
+    def test_interval_caching_and_prod_watch_state_schema_preserved(self):
+        gw_srv, _ = start_gateway_server()
+        try:
+            with _isolated_temp_dir() as tmp:
+                root = Path(tmp)
+                now = datetime(2026, 12, 11, 8, 0, tzinfo=timezone.utc)
+                cfg = make_base_config(root, port=gw_srv.server_port)
+                write_healthy_imap(root, now)
+                home = root / "home"
+                app = home / "app"
+                app.mkdir(parents=True)
+                cfg["hygiene"] = {
+                    "interval_hours": 6,
+                    "max_seconds": 30,
+                    "repo_roots": [{"path": str(app), "max_depth": 2}],
+                    "repo_allow": [],
+                    "repo_known": [],
+                    "temp_roots": [],
+                }
+                r0 = self._run_with_fakes(cfg, root, now)
+                self.assertFalse(r0["hygiene"]["cached"])
+                self.assertEqual(r0["issues"], [])
+                hyg_state_path = root / "state" / "hygiene-state.json"
+                self.assertTrue(hyg_state_path.exists())
+                self.assertEqual(stat.S_IMODE(hyg_state_path.stat().st_mode), 0o600)
+
+                pw_state = json.loads((root / "state" / "prod-watch-state.json").read_text(encoding="utf-8"))
+                self.assertEqual(pw_state["schema"], "jcv.prod-watch-state/v1")
+                self.assertEqual(
+                    set(pw_state.keys()),
+                    {"schema", "updated_at_utc", "active_issues", "pending_recoveries", "keepalive_runs"},
+                )
+
+                # Add unexpected repo during interval window -> cached result ignores until interval expires
+                (app / "new-repo" / ".git").mkdir(parents=True)
+                r1 = self._run_with_fakes(cfg, root, now + timedelta(hours=1))
+                self.assertTrue(r1["hygiene"]["cached"])
+                self.assertEqual(r1["issues"], [])
+
+                r2 = self._run_with_fakes(cfg, root, now + timedelta(hours=6, minutes=1))
+                self.assertFalse(r2["hygiene"]["cached"])
+                self.assertIn("hygiene:internal_repos", r2["issues"])
+        finally:
+            gw_srv.shutdown()
+            gw_srv.server_close()
+
+    def test_incomplete_timeout_permission_vanished_no_false_recovery_and_stale_alert(self):
+        fake_token = "333333:HYG_TOKEN"
+        fake_chat = "1122334455"
+        tg_state = {"status": 200, "ok": True, "calls": []}
+        tg_srv, _ = start_telegram_server(fake_token, tg_state)
+        gw_srv, _ = start_gateway_server()
+        try:
+            with _isolated_temp_dir() as tmp:
+                root = Path(tmp)
+                now = datetime(2026, 12, 11, 0, 0, tzinfo=timezone.utc)
+                cfg = make_base_config(root, port=gw_srv.server_port, api_base=f"http://127.0.0.1:{tg_srv.server_port}")
+                (root / "runtime.env").write_text(
+                    f"TELEGRAM_ALERT_ENABLED=true\nTELEGRAM_BOT_TOKEN={fake_token}\nTELEGRAM_CHAT_ID={fake_chat}\n",
+                    encoding="utf-8",
+                )
+                write_healthy_imap(root, now)
+                home = root / "home"
+                app = home / "app"
+                bad_repo = app / "bad-repo"
+                (bad_repo / ".git").mkdir(parents=True)
+                perm_dir = app / "perm-dir"
+                perm_dir.mkdir(parents=True)
+                cfg["hygiene"] = {
+                    "interval_hours": 6,
+                    "max_seconds": 30,
+                    "repo_roots": [{"path": str(app), "max_depth": 2}],
+                    "repo_allow": [],
+                    "repo_known": [],
+                    "temp_roots": [],
+                }
+
+                # T=0: complete scan detects bad-repo -> Telegram alert sent
+                r0 = self._run_with_fakes(cfg, root, now)
+                self.assertEqual(r0["issues"], ["hygiene:internal_repos"])
+                self.assertEqual(r0["telegram"]["alert_status"], "sent")
+                self.assertEqual(len(tg_state["calls"]), 1)
+
+                # T=+6h01m: remove bad-repo, but timeout triggers -> incomplete, carries issue, NO recovery!
+                (bad_repo / ".git").rmdir()
+                bad_repo.rmdir()
+                ticks = iter([0.0, 0.0, 100.0])
+                r1 = self._run_with_fakes(cfg, root, now + timedelta(hours=6, minutes=1), monotonic_fn=lambda: next(ticks, 100.0))
+                self.assertTrue(r1["hygiene"]["incomplete"])
+                self.assertIn("hygiene:internal_repos", r1["issues"])
+                self.assertEqual(r1["telegram"]["recovery_status"], "none")
+                self.assertFalse(any("[恢復]" in c["body"]["text"] for c in tg_state["calls"]))
+
+                # T=+12h02m: PermissionError (chmod 0o000 when non-root, plus vanished FileNotFoundError mock)
+                # Exceeds 2 * interval_hours (12h) -> incomplete + emits hygiene:scan_stale, STILL no recovery!
+                perm_dir.chmod(0o000)
+                orig_scandir = os.scandir
+
+                def scandir_with_vanished(path):
+                    if os.path.normpath(str(path)) == os.path.normpath(str(perm_dir)):
+                        raise PermissionError("denied")
+                    return orig_scandir(path)
+
+                try:
+                    with mock.patch("os.scandir", side_effect=scandir_with_vanished):
+                        r2 = self._run_with_fakes(cfg, root, now + timedelta(hours=12, minutes=2))
+                    self.assertTrue(r2["hygiene"]["incomplete"])
+                    self.assertIn("hygiene:internal_repos", r2["issues"])
+                    self.assertIn("hygiene:scan_stale", r2["issues"])
+                    self.assertFalse(any("[恢復]" in c["body"]["text"] for c in tg_state["calls"]))
+
+                    # Also test FileNotFoundError (vanished mid-scan) at T=+18h03m
+                    def scandir_vanished(path):
+                        if os.path.normpath(str(path)) == os.path.normpath(str(perm_dir)):
+                            raise FileNotFoundError("vanished")
+                        return orig_scandir(path)
+
+                    with mock.patch("os.scandir", side_effect=scandir_vanished):
+                        r3 = self._run_with_fakes(cfg, root, now + timedelta(hours=18, minutes=3))
+                    self.assertTrue(r3["hygiene"]["incomplete"])
+                    self.assertIn("hygiene:internal_repos", r3["issues"])
+                    self.assertIn("hygiene:scan_stale", r3["issues"])
+                    self.assertFalse(any("[恢復]" in c["body"]["text"] for c in tg_state["calls"]))
+                finally:
+                    perm_dir.chmod(0o755)
+
+                # T=+24h04m: permissions restored and bad-repo gone -> complete scan -> recovery sent!
+                r4 = self._run_with_fakes(cfg, root, now + timedelta(hours=24, minutes=4))
+                self.assertFalse(r4["hygiene"]["incomplete"])
+                self.assertEqual(r4["issues"], [])
+                self.assertEqual(r4["telegram"]["recovery_status"], "sent")
+                self.assertTrue(any("[恢復]" in c["body"]["text"] for c in tg_state["calls"]))
+        finally:
+            tg_srv.shutdown()
+            tg_srv.server_close()
+            gw_srv.shutdown()
+            gw_srv.server_close()
+
+    def test_check_only_writes_zero_files_and_preserves_filesystem_tree(self):
+        gw_srv, _ = start_gateway_server()
+        try:
+            with _isolated_temp_dir() as tmp:
+                root = Path(tmp)
+                now = datetime(2026, 12, 11, 8, 0, tzinfo=timezone.utc)
+                cfg = make_base_config(root, port=gw_srv.server_port)
+                cfg["disk"]["volumes"] = [{"name": "data", "path": str(root), "require_mounted": False, "warn_pct": 99.9}]
+                cfg["disk"]["track_caches"] = False
+                cfg["launchd"]["services"] = []
+                write_healthy_imap(root, now)
+                app = root / "home" / "app"
+                (app / "sample-repo" / ".git").mkdir(parents=True)
+                temp_root = root / "temp"
+                old_ts = (now - timedelta(hours=80)).timestamp()
+                _write_real_bytes(temp_root / "leftover" / "a.bin", 2 * 1024 * 1024)
+                _set_tree_mtime(temp_root / "leftover", old_ts)
+                cfg["hygiene"] = {
+                    "interval_hours": 6,
+                    "max_seconds": 30,
+                    "repo_roots": [{"path": str(app), "max_depth": 2}],
+                    "repo_allow": [],
+                    "repo_known": [],
+                    "temp_roots": [{"name": "t", "path": str(temp_root), "min_idle_hours": 48, "min_mib": 1, "exclude": []}],
+                }
+                cfg_file = root / "cfg.json"
+                cfg_file.write_text(json.dumps(cfg), encoding="utf-8")
+
+                before_tree = _snapshot_tree(root)
+                env = {"HOME": str(root / "home"), "TMPDIR": str(root), "PATH": "/usr/bin:/bin"}
+                proc = subprocess.run(
+                    [sys.executable, "-I", "-B", str(SCRIPT), "--config", str(cfg_file), "--check-only"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                after_tree = _snapshot_tree(root)
+
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                payload = json.loads(proc.stdout)
+                self.assertEqual(payload["schema"], "jcv.prod-watch-check/v1")
+                self.assertIn("hygiene", payload)
+                self.assertFalse((root / "state").exists())
+                self.assertEqual(before_tree, after_tree)
+        finally:
             gw_srv.shutdown()
             gw_srv.server_close()
 
