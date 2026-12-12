@@ -275,26 +275,12 @@ def run_apply(target_home: Path, source_script: Path):
     st_inst = refuse_symlink(installed_script, "installed script")
     if st_inst is not None and not stat.S_ISREG(st_inst.st_mode):
         fail(f"installed script path is not a regular file: {installed_script}")
-    script_changed = False
-    if st_inst is None or installed_script.read_bytes() != source_bytes:
-        atomic_write_bytes(installed_script, source_bytes, 0o644)
-        script_changed = True
 
     st_zshenv = refuse_symlink(zshenv_path, ".zshenv")
     if st_zshenv is not None and not stat.S_ISREG(st_zshenv.st_mode):
         fail(f".zshenv is not a regular file: {zshenv_path}")
 
-    orig_snap = backup_dir / "zshenv.orig"
-    orig_absent = backup_dir / "zshenv.orig.absent"
-    refuse_symlink(orig_snap, "zshenv.orig")
-    refuse_symlink(orig_absent, "zshenv.orig.absent")
-
-    if not orig_snap.exists() and not orig_absent.exists():
-        if st_zshenv is None:
-            atomic_write_bytes(orig_absent, b"absent\n", 0o600)
-        else:
-            atomic_write_bytes(orig_snap, zshenv_path.read_bytes(), 0o600)
-
+    # Validate .zshenv markers BEFORE writing installed_script or backups so corrupted state fails closed atomically.
     if st_zshenv is None:
         orig_bytes = b""
         orig_mode = 0o644
@@ -311,10 +297,28 @@ def run_apply(target_home: Path, source_script: Path):
         else:
             new_bytes = orig_bytes + b"\n" + BLOCK_BYTES
 
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    script_changed = False
+    if st_inst is None or installed_script.read_bytes() != source_bytes:
+        if st_inst is not None:
+            atomic_write_bytes(backup_dir / f"worker-tmpdir.zsh.{ts}.bak", installed_script.read_bytes(), 0o600)
+        atomic_write_bytes(installed_script, source_bytes, 0o644)
+        script_changed = True
+
+    orig_snap = backup_dir / "zshenv.orig"
+    orig_absent = backup_dir / "zshenv.orig.absent"
+    refuse_symlink(orig_snap, "zshenv.orig")
+    refuse_symlink(orig_absent, "zshenv.orig.absent")
+
+    if not orig_snap.exists() and not orig_absent.exists():
+        if st_zshenv is None:
+            atomic_write_bytes(orig_absent, b"absent\n", 0o600)
+        else:
+            atomic_write_bytes(orig_snap, orig_bytes, 0o600)
+
     zshenv_changed = False
     if st_zshenv is None or orig_bytes != new_bytes:
         if st_zshenv is not None:
-            ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
             atomic_write_bytes(backup_dir / f"zshenv.{ts}.bak", orig_bytes, 0o600)
         atomic_write_bytes(zshenv_path, new_bytes, orig_mode)
         zshenv_changed = True

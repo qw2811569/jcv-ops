@@ -75,9 +75,10 @@ OPS_REPO="/Volumes/JCV-Projects/app/jcv-ops"
       }
    ```
 
-   補完後驗證 JSON 語法與巡檢設定：
+   補完後驗證 JSON 語法與唯讀巡檢設定：
    ```sh
    /usr/bin/python3 -m json.tool "$PROD_CFG" >/dev/null && echo JSON_OK
+   /opt/homebrew/bin/python3 -B /Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/current/prod_watch.py --config "$PROD_CFG" --check
    ```
 
 ---
@@ -98,20 +99,27 @@ OPS_REPO="/Volumes/JCV-Projects/app/jcv-ops"
    ```
    預期：`TMPDIR`、`TMP`、`TEMP` 皆為 `/Volumes/JCV-Projects/cache/tmp/jcv-ops-999/`，權限 `drwx------`（`0700`），且與 `stat` 顯示相同（未遮蔽系統 `stat`），`zsh` 啟動過程無任何多餘輸出。
 
-3. **確認 `zsh` 啟動無明顯延遲**（應在 20 ms 增量內）：
+3. **實機新開施工終端驗證**：安裝後另開一個 Herdr 施工終端，確認 `printenv HERDR_BROWSER_TASK` 與 `printenv TMPDIR` 符合預期（指到 `/Volumes/JCV-Projects/cache/tmp/<repo>-<票號>/`）。
+
+4. **確認 `zsh` 啟動延遲（比較非施工 vs 施工終端，增量應低於 20 ms）**：
    ```sh
    /usr/bin/python3 -B -c '
-   import os, subprocess, time
+   import os, statistics, subprocess, time
    def bench(env):
+       subprocess.run(["/bin/zsh", "-lic", "true"], env=env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
        vals = []
        for _ in range(10):
            t0 = time.perf_counter_ns()
            subprocess.run(["/bin/zsh", "-lic", "true"], env=env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
            vals.append((time.perf_counter_ns() - t0) / 1e6)
-       return sorted(vals)[len(vals)//2]
-   base = {k: v for k, v in os.environ.items() if k != "HERDR_BROWSER_TASK"}
-   print("non-worker median ms:", round(bench(base), 2))
+       return statistics.median(vals)
+   non_worker = {k: v for k, v in os.environ.items() if k != "HERDR_BROWSER_TASK"}
+   worker = {**non_worker, "HERDR_BROWSER_TASK": "Volumes-JCV-Projects-app-jcv-ops#999"}
+   t_base = bench(non_worker)
+   t_work = bench(worker)
+   print(f"non-worker median={t_base:.2f}ms, worker median={t_work:.2f}ms, delta={t_work - t_base:.2f}ms")
    '
+   rmdir /Volumes/JCV-Projects/cache/tmp/jcv-ops-999 2>/dev/null || true
    ```
 
 ---

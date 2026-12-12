@@ -139,16 +139,27 @@ class WorkerZshTests(WorkerTmpdirTestBase):
     def test_caller_set_eu_preserved(self):
         if ZSH_BIN is None:
             self.skipTest("zsh not available")
-        env = self.base_env(mounted=True, task="Volumes-JCV-Projects-app-jcv-ops#12")
-        res = subprocess.run(
-            [ZSH_BIN, "-f", "-c", f'set -eu; unset HERDR_BROWSER_TASK 2>/dev/null || true; source "{ZSH_SCRIPT}"; echo OK'],
-            env=env,
+        env_with = self.base_env(mounted=True, task="Volumes-JCV-Projects-app-jcv-ops#12")
+        res_with = subprocess.run(
+            [ZSH_BIN, "-f", "-c", f'set -eu; source "{ZSH_SCRIPT}"; printf "OK:%s\\n" "$TMPDIR"'],
+            env=env_with,
             capture_output=True,
             text=True,
             check=False,
         )
-        self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(res.stdout.strip(), "OK")
+        self.assertEqual(res_with.returncode, 0, res_with.stderr)
+        self.assertEqual(res_with.stdout.strip(), f"OK:{self.ssd}/cache/tmp/jcv-ops-12/")
+
+        env_without = self.base_env(mounted=True, task=None)
+        res_without = subprocess.run(
+            [ZSH_BIN, "-f", "-c", f'set -eu; unset HERDR_BROWSER_TASK 2>/dev/null || true; source "{ZSH_SCRIPT}"; echo OK'],
+            env=env_without,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_without.returncode, 0, res_without.stderr)
+        self.assertEqual(res_without.stdout.strip(), "OK")
 
     def test_malicious_and_malformed_tickets_ignored(self):
         bad_tasks = [
@@ -276,12 +287,14 @@ class WorkerZshTests(WorkerTmpdirTestBase):
         self.assertEqual(self.parse_vars(res.stdout)["TMPDIR"], str(self.orig_tmp))
         (self.ssd / "cache" / "tmp" / "jcv-podcast-37").unlink()
 
-        # 6. pre-existing 0755 dir owned by self -> tightened to 0700 and accepted
+        # 6. pre-existing loose 0755 cache/tmp and target dirs owned by self -> tightened to 0700 and accepted
+        (self.ssd / "cache" / "tmp").chmod(0o755)
         target = self.ssd / "cache" / "tmp" / "jcv-podcast-37"
         target.mkdir(mode=0o755)
         target.chmod(0o755)
         res = self.run_zsh_source(env)
         self.assertEqual(self.parse_vars(res.stdout)["TMPDIR"], f"{target}/")
+        self.assertEqual(stat.S_IMODE((self.ssd / "cache" / "tmp").stat().st_mode), 0o700)
         self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o700)
 
     def test_path_length_limit_and_collision_resistance(self):
@@ -312,6 +325,10 @@ class WorkerZshTests(WorkerTmpdirTestBase):
                 self.assertLessEqual(prod_len, 60, f"path too long ({prod_len}): {dirname}")
                 self.assertNotIn(dirname, seen_names, f"collision between {task} and {seen_names.get(dirname)}")
                 seen_names[dirname] = task
+        self.assertEqual(
+            seen_names.get("jcv-courses.bak-e9ec5354-2"),
+            "Volumes-JCV-Projects-app-jcv-courses.bak-private-20261209#2",
+        )
 
 
 class InstallScriptTests(WorkerTmpdirTestBase):
@@ -340,6 +357,7 @@ class InstallScriptTests(WorkerTmpdirTestBase):
         self.assertEqual(chk0.returncode, 2, chk0.stderr)
         self.assertIn("STATUS=NOT_INSTALLED", chk0.stdout)
         self.assertFalse((self.home / ".local").exists())
+        self.assertEqual(zshenv.read_bytes(), original)
 
         # Apply
         app1 = self.run_install("--apply")
@@ -435,6 +453,13 @@ class InstallScriptTests(WorkerTmpdirTestBase):
             res = self.run_install(mode)
             self.assertEqual(res.returncode, 1)
             self.assertEqual(target.read_text(encoding="utf-8"), "# keep\n")
+
+    def test_corrupt_markers_fail_before_installing_script(self):
+        zshenv = self.home / ".zshenv"
+        zshenv.write_text("# >>> jcv-worker-tmpdir >>>\n# missing end marker\n", encoding="utf-8")
+        res = self.run_install("--apply")
+        self.assertEqual(res.returncode, 1)
+        self.assertFalse((self.home / ".local" / "share" / "jcv-worker-tmpdir" / "worker-tmpdir.zsh").exists())
 
 
 if __name__ == "__main__":

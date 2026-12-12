@@ -144,7 +144,20 @@
   (( (_st_tmp[mode] & 8#170000) == 8#040000 )) || return 0
   [[ "${_st_tmp[device]}" == "$_ssd_dev" ]] || return 0
   (( _st_tmp[uid] == EUID )) || return 0
-  [[ -w "$_tmp_root" && -x "$_tmp_root" ]] || return 0
+  (( (_st_tmp[mode] & 8#0700) == 8#0700 )) || return 0
+  [[ -r "$_tmp_root" && -w "$_tmp_root" && -x "$_tmp_root" ]] || return 0
+  if (( (_st_tmp[mode] & 8#7777) != 8#0700 )); then
+    if (( _has_zf )); then
+      zf_chmod 0700 "$_tmp_root" 2>/dev/null || return 0
+    else
+      /bin/chmod 0700 -- "$_tmp_root" 2>/dev/null || return 0
+    fi
+    zstat -L -H _st_tmp -- "$_tmp_root" 2>/dev/null || return 0
+    (( (_st_tmp[mode] & 8#170000) == 8#040000 )) || return 0
+    [[ "${_st_tmp[device]}" == "$_ssd_dev" ]] || return 0
+    (( _st_tmp[uid] == EUID )) || return 0
+    (( (_st_tmp[mode] & 8#7777) == 8#0700 )) || return 0
+  fi
 
   local _target_dir="${_tmp_root}/${_dir_name}"
   if ! zstat -L -H _st_tgt -- "$_target_dir" 2>/dev/null; then
