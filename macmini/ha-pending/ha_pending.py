@@ -120,6 +120,7 @@ OWNER_RESOLVED_EXACT = (
     "轉本人指示",
 )
 OWNER_RESOLVED_PREFIX_RE = re.compile(r"本人已(?:回|同意|核准|准|簽|選|撤回|退回|更正|裁示)")
+OWNER_RESOLVED_PAST_SUFFIX_RE = re.compile(r"本人(?:同意|核准|准|簽|選|撤回|退回|更正|裁示)了")
 OWNER_RESOLVED_GENERIC_RE = re.compile(r"本人(?:同意|核准|退回|撤回|更正|裁示)")
 OWNER_UNFULFILLED_PREFIXES = (
     "等",
@@ -137,15 +138,28 @@ OWNER_UNFULFILLED_PREFIXES = (
     "徵",
     "若",
     "如",
-    "沒有",
-    "未獲",
-    "未經",
-    "取得",
-    "須經",
-    "需經",
-    "先問",
-    "再問",
-    "轉問",
+    "得",
+    "到",
+    "過",
+    "想",
+    "先",
+    "再",
+    "會",
+    "能",
+)
+OWNER_UNFULFILLED_SUFFIXES = (
+    "後",
+    "前",
+    "才",
+    "再",
+    "時",
+    "之",
+    "以",
+    "的話",
+    "嗎",
+    "呢",
+    "？",
+    "?",
 )
 
 AUTHOR_ALIAS_GROUPS: dict[str, tuple[str, ...]] = {
@@ -168,7 +182,7 @@ INLINE_HA_DONE_RE = re.compile(r"→\s*HA\s*已(?:處理|讀)")
 MD_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
 URL_RE = re.compile(r"https?://[^\s｜（）()「」』】、，,；;]+")
 PATH_TOKEN_RE = re.compile(
-    r"(?:~|/Volumes/[^\s｜（）()「」』】、，,；;]+|(?:\.\./|\./)?(?:tools|prod-requests|briefs|handoff|HA-inbox|docs)/[^\s｜（）()「」』】、，,；;]+)"
+    r"(?:~/[^\s｜（）()「」』】、，,；;]+|/Volumes/[^\s｜（）()「」』】、，,；;]+|(?<![\w./-])(?:\.\./|\./)?(?:tools|prod-requests|briefs|handoff|HA-inbox|docs)/[^\s｜（）()「」』】、，,；;]+)"
 )
 TRAILING_PARENS_RE = re.compile(r"(?:（[^）]*）|\([^)]*\))+\s*$")
 PLACEHOLDER_PATHS = frozenset({"", "-", "—", "(無)", "（無）", "（無檔）", "(無檔)"})
@@ -573,12 +587,16 @@ def is_waiting_for_ha(entry: InboxEntry) -> bool:
 def _has_owner_resolved(text: str) -> bool:
     if any(kw in text for kw in OWNER_RESOLVED_EXACT):
         return True
-    if OWNER_RESOLVED_PREFIX_RE.search(text):
+    if OWNER_RESOLVED_PREFIX_RE.search(text) or OWNER_RESOLVED_PAST_SUFFIX_RE.search(text):
         return True
     for m in OWNER_RESOLVED_GENERIC_RE.finditer(text):
         prefix = text[max(0, m.start() - 3) : m.start()].rstrip()
-        if not any(prefix.endswith(bad) for bad in OWNER_UNFULFILLED_PREFIXES):
-            return True
+        suffix = text[m.end() : min(len(text), m.end() + 4)].lstrip()
+        if any(prefix.endswith(bad) for bad in OWNER_UNFULFILLED_PREFIXES):
+            continue
+        if any(suffix.startswith(bad) for bad in OWNER_UNFULFILLED_SUFFIXES):
+            continue
+        return True
     return False
 
 

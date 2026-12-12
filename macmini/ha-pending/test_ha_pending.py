@@ -63,14 +63,23 @@ class HaPendingUnitTests(unittest.TestCase):
                 "2026-12-12 01:30｜HA｜https://github.com/org/repo/pull/10｜准合｜不用回",
                 "- 2026-12-12 01:40｜t8｜../briefs/beta/SPEC.md｜看規格｜請准",
                 "- 2026-12-12 01:50｜HA｜tools/briefs/beta/SPEC.md｜准了｜不用回",
+                "- 2026-12-12 02:00｜t8｜~/a.md｜查 A｜請裁",
+                "- 2026-12-12 02:05｜t8｜~/b.md｜查 B｜請裁",
+                "- 2026-12-12 02:10｜HA｜~/a.md｜已查 A｜不用回",
+                "- 2026-12-12 02:15｜t10｜jcv-courses/docs/README.md｜改文件｜請裁",
+                "- 2026-12-12 02:20｜t8｜jcv-ops/docs/README.md｜改維運文件｜請裁",
+                "- 2026-12-12 02:25｜HA｜jcv-ops/docs/README.md｜已核維運｜不用回",
             ]
         )
         now = datetime(2026, 12, 12, 12, 0, tzinfo=TZ_TAIPEI)
         res = self._analyze_text(text, now)
         cl = res["classified"]
-        self.assertEqual(len(cl["pending"]), 0)
+        self.assertEqual(
+            [it.entry.raw_path for it in cl["pending"]],
+            ["~/b.md", "jcv-courses/docs/README.md"],
+        )
         self.assertEqual(len(cl["waiting_owner"]), 0)
-        self.assertEqual(len(cl["replied"]), 3)
+        self.assertEqual(len(cl["replied"]), 5)
 
     def test_replied_by_author_and_time_variants(self):
         text = "\n".join(
@@ -120,12 +129,18 @@ class HaPendingUnitTests(unittest.TestCase):
                 "- 2026-12-12 05:45｜HA｜briefs/jc129.md｜回 t10 05:30：已轉本人，等本人同意後再合｜不用回",
                 "- 2026-12-12 05:50｜t11｜briefs/jp38.md｜12/15 裝｜請轉本人",
                 "- 2026-12-12 05:55｜HA｜briefs/jp38.md｜回 t11 05:50：已轉本人，12/15 前取本人同意｜不用回",
+                "- 2026-12-12 05:56｜t10｜briefs/jc130.md｜再問｜請轉本人",
+                "- 2026-12-12 05:57｜HA｜briefs/jc130.md｜回 t10 05:56：已轉本人，本人同意後再合｜不用回",
+                "- 2026-12-12 05:58｜t11｜briefs/jp39.md｜徵得嗎｜請轉本人",
+                "- 2026-12-12 05:59｜HA｜briefs/jp39.md｜回 t11 05:58：已轉本人，需徵得本人同意｜不用回",
                 "- 2026-12-12 06:00｜t8｜briefs/jo12.md｜清理磁碟｜請裁 A 或 B",
                 "- 2026-12-12 06:1x｜HA｜briefs/jo12.md｜回 t8 06:00：裁 A，不用等本人｜不用回",
                 "- 2026-12-12 07:00｜t9｜briefs/jsm.md｜要本人簽嗎？｜請轉本人",
                 "2026-12-12 07:30｜HA 轉本人同意｜briefs/jsm.md｜本人原話「同意」｜（告知）",
                 "- 2026-12-12 07:40｜t12｜briefs/pd22.md｜要換嗎？｜請轉本人",
                 "- 2026-12-12 07:50｜HA｜briefs/pd22.md｜回 t12 07:40：本人已同意｜不用回",
+                "- 2026-12-12 07:52｜t12｜briefs/pd23.md｜也問一下｜請轉本人",
+                "- 2026-12-12 07:55｜HA｜briefs/pd23.md｜回 t12 07:52：本人同意了｜不用回",
             ]
         )
         now = datetime(2026, 12, 12, 12, 0, tzinfo=TZ_TAIPEI)
@@ -134,9 +149,9 @@ class HaPendingUnitTests(unittest.TestCase):
         self.assertEqual(len(cl["pending"]), 0)
         self.assertEqual(
             [it.entry.raw_path for it in cl["waiting_owner"]],
-            ["briefs/jp37.md", "briefs/jc129.md", "briefs/jp38.md"],
+            ["briefs/jp37.md", "briefs/jc129.md", "briefs/jp38.md", "briefs/jc130.md", "briefs/jp39.md"],
         )
-        self.assertEqual(len(cl["replied"]), 3)
+        self.assertEqual(len(cl["replied"]), 4)
 
     def test_ignored_authors_and_non_request_lines(self):
         text = "\n".join(
