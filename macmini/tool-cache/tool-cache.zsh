@@ -48,7 +48,6 @@
   (( (directory[mode] & 8#7777) == 8#0700 )) || return 0
 
   local -a targets=(
-    XDG_CACHE_HOME:xdg
     npm_config_cache:npm
     npm_config_devdir:node-gyp
     PIP_CACHE_DIR:pip

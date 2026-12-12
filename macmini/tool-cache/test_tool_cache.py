@@ -16,7 +16,6 @@ INSTALL = HERE / "install.sh"
 BASH = "/bin/bash"
 ZSH = "/bin/zsh" if Path("/bin/zsh").is_file() else shutil.which("zsh")
 TARGETS = {
-    "XDG_CACHE_HOME": "tool/xdg",
     "npm_config_cache": "tool/npm",
     "npm_config_devdir": "tool/node-gyp",
     "PIP_CACHE_DIR": "tool/pip",
@@ -59,6 +58,12 @@ class CacheTestBase(unittest.TestCase):
         self.set_pgrep('exit 1')
         self.tmp_path = self.root / "orig-tmp"
 
+    def require_zsh(self):
+        if ZSH is None:
+            if os.environ.get("CI", "").strip().lower() in {"1", "true", "yes", "on"}:
+                self.fail("zsh is required in CI")
+            self.skipTest("zsh not installed on this runner")
+
     def set_pgrep(self, body):
         self.fake_pgrep.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
         self.fake_pgrep.chmod(0o700)
@@ -93,10 +98,10 @@ class CacheTestBase(unittest.TestCase):
         output = self.run_zsh(command, startup=startup, **env_args)
         return dict(line.split("=", 1) for line in output.splitlines())
 
-    def run_install(self, mode, *, mounted=True, ssd=None, status=0):
+    def run_install(self, mode, *, mounted=True, ssd=None, status=0, **env_args):
         result = subprocess.run(
             [BASH, str(INSTALL), mode, "--home", str(self.home), "--ssd-root", str(ssd or self.ssd)],
-            env=self.env(mounted=mounted, ssd=ssd), capture_output=True, text=True,
+            env=self.env(mounted=mounted, ssd=ssd, **env_args), capture_output=True, text=True,
             timeout=15, check=False,
         )
         self.assertEqual(result.returncode, status, f"{result.stdout}\n{result.stderr}")
@@ -108,8 +113,11 @@ class CacheTestBase(unittest.TestCase):
         (self.caches / "ms-playwright").symlink_to(self.playwright)
 
 
-@unittest.skipIf(ZSH is None, "zsh not installed on this runner")
 class FragmentTests(CacheTestBase):
+    def setUp(self):
+        self.require_zsh()
+        super().setUp()
+
     def test_unmounted_missing_and_same_device_do_not_create_or_export(self):
         missing = self.root / "missing-ssd"
         for ssd, mounted in ((missing, True), (self.ssd, False)):
@@ -133,7 +141,13 @@ class FragmentTests(CacheTestBase):
                 self.assertEqual(stat.S_IMODE(path.stat().st_mode), expected)
         self.assertEqual(stat.S_IMODE(self.tool.stat().st_mode), 0o700)
         self.assertEqual(values["TMPDIR"], str(self.tmp_path))
-        self.assertFalse({"CARGO_HOME", "RUSTUP_HOME", "GOPATH", "HF_HOME"} & values.keys())
+        self.assertFalse({"CARGO_HOME", "RUSTUP_HOME", "GOPATH"} & values.keys())
+
+    def test_fragment_leaves_xdg_and_hugging_face_token_settings_unset(self):
+        values = self.read_zsh()
+        self.assertFalse({"XDG_CACHE_HOME", "HF_HOME", "HF_TOKEN_PATH"} & values.keys())
+        self.assertEqual(values["HF_HUB_CACHE"], str(self.tool / "huggingface-hub"))
+        self.assertFalse((self.tool / "xdg").exists())
 
     def test_existing_set_and_empty_values_and_unexported_parameter_are_preserved(self):
         values = self.read_zsh(prefix="PIP_CACHE_DIR=/custom/pip\n",
@@ -189,9 +203,9 @@ class FragmentTests(CacheTestBase):
         self.assertFalse(self.cache.exists())
 
 
-@unittest.skipIf(ZSH is None, "zsh not installed on this runner")
 class InstallTests(CacheTestBase):
     def test_check_is_readonly_before_and_after_apply(self):
+        self.require_zsh()
         self.existing_playwright()
         self.zshenv.write_text("export npm_config_cache=/custom/npm\n", encoding="utf-8")
         legacy_lima = self.caches / "lima-extra.pre-jo15-example"
@@ -218,7 +232,27 @@ class InstallTests(CacheTestBase):
         self.assertIn("GOCACHE=<unset> ssd=no", result.stdout)
         self.assertFalse((self.tool / "go-build").exists())
 
+    def test_check_ignores_inherited_cache_variables_even_after_remove(self):
+        self.require_zsh()
+        self.existing_playwright()
+        self.run_install("--apply")
+        self.read_zsh(startup=True)
+        inherited = dict.fromkeys(TARGETS, str(self.lima_target))
+
+        installed = self.run_install("--check", **inherited)
+        for key, subdir in TARGETS.items():
+            with self.subTest(key=key):
+                self.assertIn(f"{key}={str(self.cache / subdir)!r} ssd=yes", installed.stdout)
+
+        self.run_install("--remove")
+        removed = self.run_install("--check", status=2, **inherited)
+        self.assertIn("STATUS=NOT_INSTALLED", removed.stdout)
+        for key in TARGETS:
+            with self.subTest(key=key):
+                self.assertIn(f"{key}=<unset> ssd=no", removed.stdout)
+
     def test_apply_idempotent_readback_remove_cleanly_and_preserve_edits(self):
+        self.require_zsh()
         self.existing_playwright()
         original = b"# user setting\n" + WORKER + b"export KEEP_ME=yes\n"
         self.zshenv.write_bytes(original)
@@ -272,6 +306,20 @@ class InstallTests(CacheTestBase):
                     self.assertFalse(self.zshenv.exists())
                 else:
                     self.assertEqual(self.zshenv.read_bytes(), raw)
+
+    def test_remove_recreates_missing_backup_parents(self):
+        original = b"export KEEP_ME=yes\n"
+        self.zshenv.write_bytes(original)
+        self.run_install("--apply")
+        current = self.zshenv.read_bytes()
+        shutil.rmtree(self.home / ".local")
+
+        result = self.run_install("--remove")
+        self.assertIn("STATUS=REMOVED", result.stdout)
+        self.assertEqual(self.zshenv.read_bytes(), original)
+        self.assertEqual([p.read_bytes() for p in self.backups.glob("zshenv.pre-remove.*.bak")], [current])
+        self.assertFalse(self.installed.exists())
+        self.assertFalse(self.cache.exists())
 
     def test_concurrent_apply_keeps_one_block_and_one_lima_backup(self):
         self.existing_playwright()
@@ -334,6 +382,7 @@ class InstallTests(CacheTestBase):
         self.assertTrue(self.lima.is_symlink())
 
     def test_existing_relative_lima_link_to_correct_place_is_untouched(self):
+        self.require_zsh()
         self.existing_playwright()
         self.tool.mkdir(mode=0o700)
         self.lima_target.mkdir(mode=0o700)

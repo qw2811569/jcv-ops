@@ -4,9 +4,15 @@
 
 ## 一、生效範圍
 
-安裝後新開的 zsh 會從 `~/.zshenv` 載入設定，包括一般終端、Claude Code、Codex、Herdr 施工終端和 SSH 登入。既有程序保留原環境，launchd 正式排程也不會讀取 `~/.zshenv`。JO-12 繼續管理 `TMPDIR`。
+安裝後新開的 zsh 會從 `~/.zshenv` 載入設定，包括一般終端、Claude Code、Codex、Herdr 施工終端和 SSH 登入。既有程序保留原環境。JO-12 繼續管理 `TMPDIR`。
+
+不經 zsh 的 launchd 工作不受這段環境變數設定影響。經 zsh 且會載入 `~/.zshenv` 的工作，在 SSD 掛載時會把尚未設定的個別工具快取導到 SSD，未掛載時沿用工具原本的位置。
+
+2026-12-13 唯讀盤點 mac-mini 上的 `~/Library/LaunchAgents/*.plist`，共 41 份。以 `ProgramArguments[0]` 為 `/bin/zsh` 或啟動腳本有 zsh shebang 為準，符合的 Label 清單為空。7 份指向當時不存在的執行檔，無法查其 shebang，另 2 份未指定啟動程式。
 
 zsh 會比對 `/Volumes/JCV-Projects` 和 `/Volumes` 的裝置號。SSD 未掛載時會沿用工具原有的快取位置，並且不會建立掛載點。快取根目錄需為本人擁有、權限 `0700` 的一般目錄。已有設定的變數（含空字串）會保留。Playwright 瀏覽器仍使用 `/Volumes/JCV-Projects/cache/ms-playwright`。
+
+片段只設定個別工具的快取變數。Hugging Face 只導向 `HF_HUB_CACHE`，保留 `XDG_CACHE_HOME`、`HF_HOME` 和 `HF_TOKEN_PATH` 的原有設定或預設值。使用預設設定時，登入 token 仍在 `~/.cache/huggingface/token`。
 
 Codex 的 `workspace-write` 沙箱本來就無法寫入 `~/.npm`。移到 SSD 之後，快取目錄仍在沙箱可寫範圍之外。
 
@@ -23,7 +29,7 @@ TOOL_CACHE="$OPS_REPO/macmini/tool-cache"
 /bin/bash "$TOOL_CACHE/install.sh" --check
 ```
 
-初次安裝預期看到 `STATUS=NOT_INSTALLED`（結束碼 `2`）和 `ssd_mount=mounted`。確認 `ms-playwright_link=match`，並從 `lima_link`、`legacy` 查看原快取位置和大小。`--check` 會用新開的 `zsh -c` 讀回每個變數，這個診斷 shell 的 JO-15 片段只讀取現有目錄。使用者自訂的 `~/.zshenv` 也會執行。
+初次安裝預期看到 `STATUS=NOT_INSTALLED`（結束碼 `2`）和 `ssd_mount=mounted`。確認 `ms-playwright_link=match`，並從 `lima_link`、`legacy` 查看原快取位置和大小。`--check` 會先從診斷 shell 的環境移除繼承的受管快取變數，再用新開的 `zsh -c` 讀回每個值。使用者自訂的 `~/.zshenv` 也會執行，JO-15 片段在這次檢查只讀取現有目錄。
 
 ## 三、安裝
 
@@ -42,7 +48,7 @@ TOOL_CACHE="$OPS_REPO/macmini/tool-cache"
 先讓一般新開的 zsh 建立各工具需要的目錄，再執行唯讀檢查。
 
 ```sh
-/bin/zsh -c 'print -r -- "$XDG_CACHE_HOME" "$npm_config_cache" "$PLAYWRIGHT_BROWSERS_PATH"'
+/bin/zsh -c 'print -r -- "$npm_config_cache" "$HF_HUB_CACHE" "$PLAYWRIGHT_BROWSERS_PATH"'
 /bin/bash "$TOOL_CACHE/install.sh" --check
 ```
 

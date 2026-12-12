@@ -36,7 +36,7 @@ SOURCE_BLOCK = (
     b"fi\n"
 )
 VARIABLES = (
-    "XDG_CACHE_HOME", "npm_config_cache", "npm_config_devdir", "PIP_CACHE_DIR",
+    "npm_config_cache", "npm_config_devdir", "PIP_CACHE_DIR",
     "UV_CACHE_DIR", "BUN_INSTALL_CACHE_DIR", "HOMEBREW_CACHE", "COREPACK_HOME",
     "YARN_CACHE_FOLDER", "npm_config_store_dir", "PUPPETEER_CACHE_DIR",
     "HF_HUB_CACHE", "GOCACHE", "PLAYWRIGHT_BROWSERS_PATH",
@@ -300,6 +300,8 @@ def zsh_values(home, ssd):
         return {}
     env = dict(os.environ, HOME=str(home), ZDOTDIR=str(home),
                JCV_TOOL_CACHE_SSD_ROOT=str(ssd), JCV_TOOL_CACHE_READONLY_CHECK="1")
+    for name in VARIABLES:
+        env.pop(name, None)
     # JO-12 does not allocate a temporary directory for this diagnostic shell.
     env.pop("HERDR_BROWSER_TASK", None)
     command = "builtin printf '%s\\0' jcv-tool-cache-values " + " ".join(
@@ -392,7 +394,8 @@ def run(args, source_path):
         if args.remove:
             if has_block:
                 require_dir(backups, lstat(backups))
-                backups.mkdir(mode=0o700, exist_ok=True)
+                for directory in (*dirs, backups):
+                    directory.mkdir(mode=0o700, exist_ok=True)
                 backup(backups, raw, "pre-remove")
                 if stripped is None:
                     zshenv.unlink()
