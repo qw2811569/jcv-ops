@@ -163,6 +163,35 @@ def verify_release_dir(release_dir: Path) -> tuple[bool, str, list[str]]:
     return True, "ok", sorted(expected.keys())
 
 
+def _assert_not_writable_by_others(path: Path) -> None:
+    """runtime_root and every directory above it: owner is this account or root, no
+    group/other write (root-owned sticky dirs like /tmp excepted), no write-granting ACL."""
+    import stat
+    import subprocess
+    d = os.path.abspath(str(path))
+    while True:
+        st = os.lstat(d)
+        if st.st_uid not in (0, os.getuid()):
+            raise ReleaseError(f"not owned by this account or root: {d}")
+        if not os.path.islink(d):
+            sticky_root = st.st_uid == 0 and st.st_mode & stat.S_ISVTX
+            if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH) and not sticky_root:
+                raise ReleaseError(f"writable by group/other: {d}")
+            if sys.platform == "darwin":
+                out = subprocess.run(["/bin/ls", "-lde", d], stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL, timeout=10, check=True).stdout.decode()
+                for line in out.splitlines()[1:]:
+                    words = line.replace(",", " ").split()
+                    if "allow" in words and set(words) & {"write", "append", "add_file", "add_subdirectory",
+                                                          "delete_child", "delete", "writeattr",
+                                                          "writeextattr", "writesecurity", "chown"}:
+                        raise ReleaseError(f"ACL grants write: {d}")
+        parent = os.path.dirname(d)
+        if parent == d:
+            return
+        d = parent
+
+
 def cmd_preflight(source_dir: Path, runtime_root: Path) -> dict:
     if sys.version_info < (3, 9):
         raise ReleaseError(f"Python 3.9+ required, got {sys.version.split()[0]}")
@@ -182,6 +211,7 @@ def cmd_preflight(source_dir: Path, runtime_root: Path) -> dict:
     _validate_python_syntax(src_release, "source release.py")
 
     _assert_real_dir(runtime_root, "runtime_root")
+    _assert_not_writable_by_others(runtime_root)
 
     return {
         "ok": True,

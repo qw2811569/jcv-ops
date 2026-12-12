@@ -32,6 +32,16 @@ elif mode == "echo":
     print(line.strip())
 elif mode == "noisy":
     print("saved");
+elif mode == "okspace":
+    print(" OK ")
+elif mode == "lockcheck":
+    import fcntl
+    fd = os.open(open(sys.argv[0] + ".lockpath").read().strip(), os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB); held = False
+    except OSError:
+        held = True
+    open(sys.argv[0] + ".held", "w").write(str(held)); print("OK")
 elif mode == "sleep":
     import time; time.sleep(5); print("OK")
 """
@@ -39,7 +49,7 @@ elif mode == "sleep":
 
 class Base(unittest.TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="podcast-login-test-"))
+        self.tmp = Path(os.path.realpath(tempfile.mkdtemp(prefix="podcast-login-test-")))
         self.addCleanup(shutil.rmtree, self.tmp, True)
 
     def setter(self, name, mode="ok"):
@@ -212,7 +222,7 @@ class SetAll(Base):
             self.assertFalse(ok)
             self.assertEqual(lines[0], "課程 OK")
             self.assertIn("不確定", lines[1])
-            self.assertIn("課程 已經是新密碼", lines[2])
+            self.assertIn("確定已改成新密碼的只有 課程", lines[2])
             self.assertIn("同一個密碼整個重跑", lines[2])
 
     def test_lock_blocks_concurrent_run(self):
@@ -230,6 +240,36 @@ class SetAll(Base):
         fcntl.flock(fd, fcntl.LOCK_UN)
         ok, _ = spp.locked_set_all(PW, (("課程", a, True),), sys.executable, lock)
         self.assertTrue(ok)
+
+    def test_ok_must_be_exact(self):
+        ok, lines = spp.set_all(PW, (("課程", self.setter("a", "okspace"), True),), sys.executable)
+        self.assertFalse(ok)
+
+    def test_setter_holds_lock_while_running(self):
+        lock = str(self.tmp / "state" / "lock")
+        a = self.setter("a", "lockcheck")
+        Path(a + ".lockpath").write_text(lock)
+        ok, lines = spp.locked_set_all(PW, (("課程", a, True),), sys.executable, lock)
+        self.assertTrue(ok, lines)
+        self.assertEqual(Path(a + ".held").read_text(), "True")
+
+    def test_current_link_must_point_into_sibling_releases(self):
+        root = self.tmp / "svc"
+        (root / "releases" / "r1").mkdir(parents=True)
+        other = self.tmp / "elsewhere"
+        other.mkdir()
+        for d in (root / "releases" / "r1", other):
+            shutil.copy(self.setter("x"), d / "s.py")
+            os.chmod(d / "s.py", 0o700)
+        os.symlink(other, root / "current")
+        ok, lines = spp.set_all(PW, (("課程", str(root / "current" / "s.py"), True),), sys.executable)
+        self.assertFalse(ok)
+        self.assertIn("releases", lines[0])
+        mid = self.tmp / "mid"
+        os.symlink(root / "releases", mid)
+        ok, lines = spp.set_all(PW, (("課程", str(mid / "r1" / "s.py"), True),), sys.executable)
+        self.assertFalse(ok)
+        self.assertIn("連結", lines[0])
 
     def test_not_installed_is_skipped_not_failed(self):
         a = self.setter("a")
@@ -269,8 +309,11 @@ class Main(Base):
 
     def test_status_and_unknown_args(self):
         rc, out = self.run_main(["--status"], targets=(("課程", str(self.tmp / "nope.py"), True),))
-        self.assertEqual(rc, 0)
+        self.assertEqual(rc, 1, "required course missing is not ready")
         self.assertIn("未裝", out)
+        rc, out = self.run_main(["--status"], targets=(("課程", self.setter("a"), True),
+                                                       ("PD", str(self.tmp / "nope.py"), False)))
+        self.assertEqual(rc, 0, out)
         rc, _ = self.run_main(["--password", PW])
         self.assertEqual(rc, 2)
 
@@ -355,6 +398,20 @@ class MacbookScript(Base):
 
 
 class Release(Base):
+    def test_preflight_refuses_writable_runtime(self):
+        src = self.tmp / "src"
+        (src / "macmini").mkdir(parents=True)
+        shutil.copytree(HERE, src / "macmini" / "podcast-login",
+                        ignore=shutil.ignore_patterns("__pycache__", "test_*.py"))
+        runtime = self.tmp / "rt"
+        runtime.mkdir()
+        os.chmod(runtime, 0o777)
+        p = subprocess.run([sys.executable, "-I", "-B", str(HERE / "release.py"), "preflight",
+                            "--source-dir", str(src), "--runtime-root", str(runtime)],
+                           capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("writable", p.stdout + p.stderr)
+
     def test_prepare_activate_verify(self):
         src = self.tmp / "src"
         (src / "macmini").mkdir(parents=True)

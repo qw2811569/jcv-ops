@@ -17,7 +17,7 @@ different passwords from one run; fix the cause and run again (re-setting is saf
 
 Usage (on mac-mini; normally fed by macbook-set-password.sh over ssh):
     printf '%s\\n' "$pw" | /usr/bin/python3 -I -B set_podcast_password.py
-    /usr/bin/python3 -I -B set_podcast_password.py --status      # which setters are installed
+    /usr/bin/python3 -I -B set_podcast_password.py --status      # read-only; exit 1 if course not usable
     /usr/bin/python3 -I -B set_podcast_password.py --self-test   # fake setters in a temp dir
 
 Exit codes: 0 no side failed and at least one set; 1 a side failed or none installed; 2 bad input.
@@ -100,6 +100,31 @@ def _acl_allows_write(path: str) -> bool:
     return False
 
 
+def _dirs_safe(d: str) -> str | None:
+    """Reason if `d` or any directory above it could be changed by another account, else None.
+
+    lstat is used, so a `current` symlink is checked as the link itself (its owner), while
+    the directories it is reached through are checked by their own chain.
+    """
+    while True:
+        try:
+            dst = os.lstat(d)
+        except OSError as exc:
+            return f"讀不到上層資料夾（{exc.strerror}）"
+        if dst.st_uid not in (0, os.getuid()):
+            return f"上層資料夾不是本帳號或 root 擁有：{d}"
+        if not stat.S_ISLNK(dst.st_mode):
+            sticky_root = dst.st_uid == 0 and dst.st_mode & stat.S_ISVTX  # e.g. /tmp
+            if dst.st_mode & (stat.S_IWGRP | stat.S_IWOTH) and not sticky_root:
+                return f"上層資料夾可被其他人改寫：{d}"
+            if _acl_allows_write(d):
+                return f"上層資料夾有允許寫入的 ACL：{d}"
+        parent = os.path.dirname(d)
+        if parent == d:
+            return None
+        d = parent
+
+
 def resolve_setter(path: str):
     """Return (real_path, None) if safe to run, (None, NOT_INSTALLED) if absent, else (None, reason).
 
@@ -118,6 +143,16 @@ def resolve_setter(path: str):
     if stat.S_ISLNK(first.st_mode):
         return None, "設定程式本身是連結（只有上層的 current 可以是連結）"
     real = os.path.realpath(path)
+    # Links are only allowed at a component named `current`, and must lead into that
+    # component's sibling `releases/` directory (the CD/live_root layout).
+    parts = path.split(os.sep)
+    if "current" in parts:
+        root = os.sep.join(parts[:parts.index("current")])
+        releases = os.path.realpath(os.path.join(root, "releases")) + os.sep
+        if not real.startswith(releases):
+            return None, "current 沒有指向同一層的 releases/ 裡"
+    elif real != os.path.normpath(path):
+        return None, "路徑中有連結（只有名為 current 的那一層可以是連結）"
     try:
         st = os.lstat(real)
     except OSError as exc:
@@ -130,23 +165,10 @@ def resolve_setter(path: str):
         return None, "設定程式可被其他人改寫"
     if _acl_allows_write(real):
         return None, "設定程式有允許寫入的 ACL"
-    d = os.path.dirname(real)
-    while True:
-        try:
-            dst = os.lstat(d)
-        except OSError as exc:
-            return None, f"讀不到上層資料夾（{exc.strerror}）"
-        if dst.st_uid not in (0, os.getuid()):
-            return None, f"上層資料夾不是本帳號或 root 擁有：{d}"
-        sticky_root = dst.st_uid == 0 and dst.st_mode & stat.S_ISVTX  # e.g. /tmp: others cannot rename our entries
-        if dst.st_mode & (stat.S_IWGRP | stat.S_IWOTH) and not sticky_root:
-            return None, f"上層資料夾可被其他人改寫：{d}"
-        if _acl_allows_write(d):
-            return None, f"上層資料夾有允許寫入的 ACL：{d}"
-        parent = os.path.dirname(d)
-        if parent == d:
-            break
-        d = parent
+    for chain_start in (os.path.dirname(path), os.path.dirname(real)):
+        reason = _dirs_safe(chain_start)
+        if reason:
+            return None, reason
     return real, None
 
 
@@ -158,7 +180,7 @@ def check_setter(path: str) -> str | None:
     return reason
 
 
-def run_setter(path: str, password: str, python: str) -> str | None:
+def run_setter(path: str, password: str, python: str, lock_fd: int | None = None) -> str | None:
     """Run one setter. Return None on success, else a short reason with the password redacted."""
     env = {"PATH": "/usr/bin:/bin", "HOME": os.environ.get("HOME", "/"), "LANG": "en_US.UTF-8"}
     try:
@@ -171,13 +193,16 @@ def run_setter(path: str, password: str, python: str) -> str | None:
             cwd="/",
             timeout=TIMEOUT_SEC,
             check=False,
+            # The setter inherits the lock, so even if this entry is killed mid-write the
+            # next run cannot start until the setter itself has exited.
+            pass_fds=() if lock_fd is None else (lock_fd,),
         )
     except subprocess.TimeoutExpired:
         return f"逾時（超過 {TIMEOUT_SEC} 秒）"
     except OSError as exc:
         return f"無法執行（{exc.strerror}）"
     out = proc.stdout.decode("utf-8", "replace")
-    if proc.returncode == 0 and out.strip() == "OK":
+    if proc.returncode == 0 and out in ("OK", "OK\n"):
         return None
     # Never relay the setter's own output: it could contain the password in some form.
     if proc.returncode == 0:
@@ -185,7 +210,8 @@ def run_setter(path: str, password: str, python: str) -> str | None:
     return f"結束碼 {proc.returncode}（詳情請在 mac-mini 直接看該設定程式）"
 
 
-def set_all(password: str, targets=TARGETS, python: str = PYTHON) -> tuple[bool, list[str]]:
+def set_all(password: str, targets=TARGETS, python: str = PYTHON,
+            lock_fd: int | None = None) -> tuple[bool, list[str]]:
     """Success means: no side failed and every required side was set.
 
     Every side is checked BEFORE any side is written, so a side that is broken, or a required
@@ -215,7 +241,7 @@ def set_all(password: str, targets=TARGETS, python: str = PYTHON) -> tuple[bool,
         if failed:
             lines.append(f"{name} 未執行（前一個失敗）")
             continue
-        err = run_setter(real, password, python)
+        err = run_setter(real, password, python, lock_fd)
         if err is None:
             written.append(name)
             lines.append(f"{name} OK")
@@ -223,8 +249,8 @@ def set_all(password: str, targets=TARGETS, python: str = PYTHON) -> tuple[bool,
             failed = True
             lines.append(f"{name} 失敗：{err}；這一邊是否已改成新密碼不確定")
     if failed and written:
-        lines.append(f"注意：{'、'.join(written)} 已經是新密碼，其他邊還沒有。請用同一個密碼整個重跑一次補齊；"
-                     "舊帳密在兩邊都照常能用。")
+        lines.append(f"注意：確定已改成新密碼的只有 {'、'.join(written)}，其他邊狀態不確定。"
+                     "請用同一個密碼整個重跑一次補齊；舊帳密在兩邊都照常能用。")
     return (not failed and bool(written)), lines
 
 
@@ -237,17 +263,21 @@ def locked_set_all(password: str, targets=TARGETS, python: str = PYTHON,
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             return False, ["沒有設定：另一次設定正在跑，等它結束再試"]
-        return set_all(password, targets, python)
+        return set_all(password, targets, python, fd)
     finally:
         os.close(fd)
 
 
-def status(targets=TARGETS) -> list[str]:
+def status(targets=TARGETS) -> tuple[bool, list[str]]:
+    """Read-only readiness: False if a required side cannot be used right now."""
     out = []
-    for name, path, _required in targets:
+    ready = True
+    for name, path, required in targets:
         reason = check_setter(path)
+        if reason is not None and (required or not reason.startswith("未裝")):
+            ready = False
         out.append(f"{name} {'已裝' if reason is None else reason}：{path}")
-    return out
+    return ready, out
 
 
 FAKE_SETTER = """import sys
@@ -262,7 +292,8 @@ print("OK")
 
 
 def self_test(python: str = sys.executable) -> bool:
-    with tempfile.TemporaryDirectory(prefix="podcast-login-selftest-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="podcast-login-selftest-") as tmp_raw:
+        tmp = os.path.realpath(tmp_raw)  # e.g. /var -> /private/var on macOS: no links in the path
         a = os.path.join(tmp, "a.py")
         b = os.path.join(tmp, "b.py")
         for p in (a, b):
@@ -290,9 +321,10 @@ def main(argv=None, stdin=None, stdout=None, targets=TARGETS, python: str = PYTH
     argv = sys.argv[1:] if argv is None else argv
     stdout = stdout or sys.stdout
     if argv == ["--status"]:
-        for line in status(targets):
+        ready, lines = status(targets)
+        for line in lines:
             print(line, file=stdout)
-        return 0
+        return 0 if ready else 1
     if argv == ["--self-test"]:
         good = self_test()
         print("self-test PASS" if good else "self-test FAIL", file=stdout)

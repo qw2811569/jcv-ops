@@ -35,7 +35,10 @@ d=$(mktemp -d) && { scp mac-mini:/Volumes/JCV-Projects/runtime/jcv-ops/podcast-l
 - 設定程式的 stdout 和 stderr 一律不轉印，只回報結束碼。
 - 設定程式本身不可以是連結，只有上層的 `current` 可以；macOS 上檔案和每層資料夾都不可以有允許寫入的 ACL。
 - 還沒解決的情況：課程寫入成功、PD 寫入時才失敗或逾時，兩邊密碼會暫時不同。兩邊的設定程式都不支援復原，所以結果會多一行「注意：課程 已經是新密碼…」，照著用同一個密碼再跑一次就會補齊；這段時間舊帳密在兩邊都照常能用。
-- CD 的 healthcheck 只跑 `--self-test`（用替身），不碰真的帳密檔。課程那邊裝好後，由 t8 用 `--status` 確認顯示「已裝」，這一步才算驗收。
+- CD 的 healthcheck 只跑 `--self-test`（用替身），不碰真的帳密檔。原因：總入口要比課程新版早上線，課程裝好之前用 `--status` 當 healthcheck，必定失敗。`--status` 只讀不寫；課程那邊不能用時結束碼是 1，PD 單純還沒裝不算。課程裝好後由 t8 跑 `--status`，結束碼 0 才算驗收。
+- 只有路徑上名為 `current` 的那一層可以是連結，而且必須指進同一層的 `releases/`。
+- 設定程式執行時會繼承鎖，所以即使總入口中途被砍，下一次也要等設定程式結束才能開始。
+- preflight 會拒絕 runtime 資料夾或它上面任何一層被其他人可寫。
 
 ## 退回
 - 程式：CD rollback 指回上一版；這是第一版，沒有上一版，要停用就刪掉 `podcast-login/current` 連結。
