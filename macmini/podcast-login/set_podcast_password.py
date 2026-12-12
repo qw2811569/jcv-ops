@@ -43,7 +43,7 @@ TARGETS = (
     ("課程", "/Volumes/JCV-Projects/runtime/live-edit/course-adapters/courses/current"
              "/scripts/course-live/site/set-podcast-login.py", True),
 )
-PD_PASSWORD_FILE = Path(".config/jcv/portfolio-dashboard/login-podcast.scrypt")
+PD_PASSWORD_FILE = Path(".config/jcv/portfolio-dashboard/login-podcast.json")
 MIN_LEN = 6        # course side's rule for the podcast user; checked here so no side is half-set
 MAX_LEN = 128
 MAX_STDIN = 4096

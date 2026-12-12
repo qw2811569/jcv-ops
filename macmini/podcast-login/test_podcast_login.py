@@ -60,7 +60,7 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(os.path.realpath(tempfile.mkdtemp(prefix="podcast-login-test-")))
         self.addCleanup(shutil.rmtree, self.tmp, True)
-        self.pd_path = self.tmp / "login-podcast.scrypt"
+        self.pd_path = self.tmp / "login-podcast.json"
         self.course_path = self.tmp / "fake-course-credential"
 
     def setter(self, name, mode="ok", password_path=None):
@@ -453,6 +453,9 @@ class SetAll(Base):
         self.assertEqual([(n, r) for n, _, r in spp.TARGETS], [("PD", False), ("課程", True)])
         for _, p, _ in spp.TARGETS:
             self.assertTrue(os.path.isabs(p))
+
+    def test_pd_password_file_path(self):
+        self.assertEqual(spp.PD_PASSWORD_FILE, Path(".config/jcv/portfolio-dashboard/login-podcast.json"))
 
 
 class Main(Base):
