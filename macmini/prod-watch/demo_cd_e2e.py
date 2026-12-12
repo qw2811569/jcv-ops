@@ -228,6 +228,9 @@ def run_demo() -> dict:
         (work / "README.md").write_text("# jcv-ops CD-1 demo\n", encoding="utf-8")
 
         demo_contract = json.loads(json.dumps(real_contract))
+        demo_contract["components"] = [
+            c for c in demo_contract["components"] if c["id"] == "prod-watch"
+        ]
         demo_contract["components"][0]["runtime_root"] = str(runtime_root)
         (work / "deploy").mkdir(parents=True, exist_ok=True)
         (work / "deploy" / "cd.json").write_text(json.dumps(demo_contract, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
