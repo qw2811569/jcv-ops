@@ -30,4 +30,4 @@ sh /tmp/podcast-set.sh        # 會跳出兩次密碼框，請本人輸入
 
 ## 退回
 - 程式：CD rollback 指回上一版；這是第一版，沒有上一版，要停用就刪掉 `podcast-login/current` 連結。
-- 帳密：照各邊自己的退回步驟。課程：用 `site-tool.mjs credential-remove --realm industry-map --user podcast` 刪掉 podcast 那一筆；PD：刪 `~/.config/jcv/portfolio-dashboard/login-podcast.scrypt`。退回後舊帳密照常能用。
+- 帳密：照各邊自己的退回步驟。課程：用 `site-tool.mjs credential-remove --realm podcast --user podcast` 刪掉 podcast 那一筆；PD：刪 `~/.config/jcv/portfolio-dashboard/login-podcast.scrypt`。退回後舊帳密照常能用。
