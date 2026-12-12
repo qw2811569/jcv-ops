@@ -298,7 +298,129 @@
         "min_mib": 500,
         "exclude": []
       }
-    ]
+    ],
+    "auto_clean": {
+      "enabled": true,
+      "dry_run": false,
+      "trigger": {
+        "volume": "data",
+        "free_below_gib": 15.0,
+        "stop_at_free_gib": 22.0
+      },
+      "receipts": "~/Library/Logs/jiucai-disk-watch/auto-clean.jsonl",
+      "rules": [
+        {
+          "name": "npm-old",
+          "kind": "cache_children",
+          "path": "~/.npm/_cacache",
+          "min_idle_hours": 24
+        },
+        {
+          "name": "pip-old",
+          "kind": "cache_children",
+          "path": "~/Library/Caches/pip",
+          "min_idle_hours": 24
+        },
+        {
+          "name": "node-gyp-old",
+          "kind": "cache_children",
+          "path": "~/Library/Caches/node-gyp",
+          "min_idle_hours": 24
+        },
+        {
+          "name": "homebrew-old",
+          "kind": "cache_children",
+          "path": "~/Library/Caches/Homebrew",
+          "min_idle_hours": 24
+        },
+        {
+          "name": "bun-old",
+          "kind": "cache_children",
+          "path": "~/.bun/install/cache",
+          "min_idle_hours": 24
+        },
+        {
+          "name": "lima-old",
+          "kind": "stale_children",
+          "path": "~/Library/Caches",
+          "min_idle_hours": 0,
+          "include": [
+            "lima.pre-jo15-*"
+          ]
+        },
+        {
+          "name": "home-cache-ticket-tmp",
+          "kind": "stale_children",
+          "path": "~/.cache",
+          "min_idle_hours": 24,
+          "include": [
+            "jp[0-9]*",
+            "p[0-9]*t",
+            "i[0-9]*",
+            "*-proof",
+            "*-shots",
+            "*-tmp"
+          ]
+        },
+        {
+          "name": "claude-scratch",
+          "kind": "cache_children",
+          "path": "/private/tmp/claude-501/s",
+          "min_idle_hours": 48
+        },
+        {
+          "name": "worktree-tmp",
+          "kind": "worktree_tmp",
+          "path": "/Volumes/JCV-Projects/app/.worktrees",
+          "min_idle_hours": 168
+        }
+      ]
+    },
+    "growth_watch": {
+      "enabled": true,
+      "roots": [
+        {
+          "path": "~",
+          "depth": 1
+        },
+        {
+          "path": "~/Library",
+          "depth": 1
+        },
+        {
+          "path": "~/Library/Caches",
+          "depth": 1
+        },
+        {
+          "path": "~/Library/Application Support",
+          "depth": 1
+        },
+        {
+          "path": "~/.cache",
+          "depth": 1
+        },
+        {
+          "path": "~/app",
+          "depth": 1
+        },
+        {
+          "path": "/private/tmp",
+          "depth": 1
+        }
+      ],
+      "alert_growth_gib": 1.0,
+      "window_hours": 24,
+      "ignore": [
+        {
+          "path": "~/Library/Application Support/Claude",
+          "reason": "本人的 Claude 桌面 App，不動"
+        },
+        {
+          "path": "~/Pictures",
+          "reason": "本人照片"
+        }
+      ]
+    }
   },
   "worker_stuck": {
     "hc_bin": "~/.local/bin/hc",
