@@ -95,13 +95,11 @@ class WorkerTmpdirTestBase(unittest.TestCase):
         return out
 
 
+@unittest.skipIf(ZSH_BIN is None, "zsh not installed on this runner")
 class WorkerZshTests(WorkerTmpdirTestBase):
-    def test_syntax_checks(self):
-        if ZSH_BIN is not None:
-            res_zsh = subprocess.run([ZSH_BIN, "-n", str(ZSH_SCRIPT)], capture_output=True, text=True, check=False)
-            self.assertEqual(res_zsh.returncode, 0, res_zsh.stderr)
-        res_bash = subprocess.run([BASH_BIN, "-n", str(INSTALL_SCRIPT)], capture_output=True, text=True, check=False)
-        self.assertEqual(res_bash.returncode, 0, res_bash.stderr)
+    def test_zsh_syntax(self):
+        res_zsh = subprocess.run([ZSH_BIN, "-n", str(ZSH_SCRIPT)], capture_output=True, text=True, check=False)
+        self.assertEqual(res_zsh.returncode, 0, res_zsh.stderr)
 
     def test_no_ticket_or_empty_keeps_original_tmpdir_and_silent(self):
         for task in (None, ""):
@@ -137,8 +135,6 @@ class WorkerZshTests(WorkerTmpdirTestBase):
         self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o700)
 
     def test_caller_set_eu_preserved(self):
-        if ZSH_BIN is None:
-            self.skipTest("zsh not available")
         env_with = self.base_env(mounted=True, task="Volumes-JCV-Projects-app-jcv-ops#12")
         res_with = subprocess.run(
             [ZSH_BIN, "-f", "-c", f'set -eu; source "{ZSH_SCRIPT}"; printf "OK:%s\\n" "$TMPDIR"'],
@@ -332,6 +328,10 @@ class WorkerZshTests(WorkerTmpdirTestBase):
 
 
 class InstallScriptTests(WorkerTmpdirTestBase):
+    def test_install_script_syntax(self):
+        res_bash = subprocess.run([BASH_BIN, "-n", str(INSTALL_SCRIPT)], capture_output=True, text=True, check=False)
+        self.assertEqual(res_bash.returncode, 0, res_bash.stderr)
+
     def run_install(self, *args):
         cmd = [
             BASH_BIN,
