@@ -267,7 +267,7 @@ class ConfigSanityTests(unittest.TestCase):
             self.assertIn(allow_p, hygiene["repo_allow"])
         self.assertEqual(hygiene["repo_known"][0]["path"], "~/app/jcv-podcast")
         self.assertEqual(hygiene["repo_known"][0]["until"], "2026-12-19")
-        self.assertEqual(len(hygiene["temp_roots"]), 2)
+        self.assertEqual(len(hygiene["temp_roots"]), 3)
         self.assertEqual(hygiene["temp_roots"][0]["path"], "/private/tmp/claude-501/s")
         self.assertEqual(hygiene["temp_roots"][0]["min_idle_hours"], 48)
         self.assertEqual(hygiene["temp_roots"][0]["min_mib"], 200)
@@ -275,6 +275,11 @@ class ConfigSanityTests(unittest.TestCase):
         self.assertEqual(hygiene["temp_roots"][1]["min_idle_hours"], 72)
         self.assertEqual(hygiene["temp_roots"][1]["min_mib"], 500)
         self.assertEqual(hygiene["temp_roots"][1]["exclude"], ["worktree-archive-"])
+        self.assertEqual(hygiene["temp_roots"][2]["name"], "worker-tmpdir")
+        self.assertEqual(hygiene["temp_roots"][2]["path"], "/Volumes/JCV-Projects/cache/tmp")
+        self.assertEqual(hygiene["temp_roots"][2]["min_idle_hours"], 72)
+        self.assertEqual(hygiene["temp_roots"][2]["min_mib"], 500)
+        self.assertEqual(hygiene["temp_roots"][2]["exclude"], [])
 
     def test_default_config_path_prefers_external_config_in_immutable_release(self):
         with tempfile.TemporaryDirectory() as tmp:
