@@ -94,7 +94,6 @@ class SetAll(Base):
         ok, lines = spp.set_all(PW, (("課程", a), ("PD", b)), sys.executable)
         self.assertFalse(ok)
         self.assertTrue(lines[0].startswith("課程 失敗：結束碼 5"), lines)
-        self.assertIn("***", lines[0])
         self.assertTrue(lines[1].startswith("PD 未執行"))
         self.assertIsNone(self.got(b))
         self.assertNotIn(PW, "\n".join(lines))
@@ -131,10 +130,13 @@ class SetAll(Base):
         a = self.setter("a")
         os.chmod(a, 0o720)
         link = self.tmp / "link.py"
-        os.symlink(self.setter("c"), link)
+        os.symlink(a, link)  # link to an unsafe file: the real file is what gets checked
+        fifo = self.tmp / "fifo.py"
+        os.mkfifo(fifo)
         cases = {
             a: "可被其他人改寫",
-            str(link): "不是一般檔案",
+            str(link): "可被其他人改寫",
+            str(fifo): "不是一般檔案",
             "relative.py": "不是絕對路徑",
         }
         for path, want in cases.items():
@@ -142,6 +144,69 @@ class SetAll(Base):
             self.assertFalse(ok)
             self.assertIn(want, lines[0])
         self.assertIsNone(self.got(a))
+
+    def test_setter_stderr_never_relayed(self):
+        a = self.setter("a", "fail")
+        for pw in ("Test\u2028pw-4821", "Test-pw\\n4821", PW):
+            ok, lines = spp.set_all(pw, (("課程", a),), sys.executable)
+            self.assertFalse(ok)
+            self.assertNotIn("boom", "\n".join(lines))
+            for part in pw.split("\u2028"):
+                self.assertNotIn(part, "\n".join(lines))
+
+    def test_broken_later_side_stops_before_any_write(self):
+        a, b = self.setter("a"), self.setter("b")
+        os.chmod(b, 0o722)
+        ok, lines = spp.set_all(PW, (("課程", a), ("PD", b)), sys.executable)
+        self.assertFalse(ok)
+        self.assertIsNone(self.got(a), "course must not be written when PD is broken")
+        self.assertIn("兩邊都沒有改", lines[-1])
+
+    def test_writable_parent_dir_refused(self):
+        sub = self.tmp / "sub"
+        sub.mkdir()
+        p = sub / "s.py"
+        shutil.copy(self.setter("x"), p)
+        os.chmod(p, 0o700)
+        os.chmod(sub, 0o777)
+        self.addCleanup(os.chmod, sub, 0o700)
+        ok, lines = spp.set_all(PW, (("課程", str(p)),), sys.executable)
+        self.assertFalse(ok)
+        self.assertIn("上層資料夾可被其他人改寫", lines[0])
+
+    def test_runs_resolved_file_through_current_link(self):
+        rel = self.tmp / "releases" / "r1"
+        rel.mkdir(parents=True)
+        real = rel / "s.py"
+        shutil.copy(self.setter("x"), real)
+        os.chmod(real, 0o700)
+        os.symlink(rel, self.tmp / "current")
+        ok, lines = spp.set_all(PW, (("課程", str(self.tmp / "current" / "s.py")),), sys.executable)
+        self.assertTrue(ok, lines)
+        self.assertEqual(self.got(str(real))["line"], PW + "\n")
+
+    def test_missing_parent_counts_as_not_installed(self):
+        f = self.tmp / "file"
+        f.write_text("x")
+        ok, lines = spp.set_all(PW, (("課程", self.setter("a")), ("PD", str(f / "child.py"))), sys.executable)
+        self.assertTrue(ok)
+        self.assertTrue(lines[1].startswith("PD 略過"))
+
+    def test_lock_blocks_concurrent_run(self):
+        import fcntl
+        lock = str(self.tmp / "state" / "lock")
+        os.makedirs(os.path.dirname(lock))
+        fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        a = self.setter("a")
+        ok, lines = spp.locked_set_all(PW, (("課程", a),), sys.executable, lock)
+        self.assertFalse(ok)
+        self.assertIn("另一次設定正在跑", lines[0])
+        self.assertIsNone(self.got(a))
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        ok, _ = spp.locked_set_all(PW, (("課程", a),), sys.executable, lock)
+        self.assertTrue(ok)
 
     def test_not_installed_is_skipped_not_failed(self):
         a = self.setter("a")
@@ -162,7 +227,8 @@ class SetAll(Base):
 class Main(Base):
     def run_main(self, argv, data=b"", targets=None):
         out = io.StringIO()
-        rc = spp.main(argv, io.BytesIO(data), out, targets or (), sys.executable)
+        rc = spp.main(argv, io.BytesIO(data), out, targets or (), sys.executable,
+                      str(self.tmp / "state" / "lock"))
         return rc, out.getvalue()
 
     def test_ok_flow(self):
@@ -239,6 +305,15 @@ class MacbookScript(Base):
         self.assertNotIn(PW, (self.tmp / "osa-args").read_text(encoding="utf-8"))
         self.assertNotIn(PW, p.stdout + p.stderr)
 
+    def test_exported_variable_not_leaked_to_ssh_env(self):
+        (self.tmp / "answers").write_text(PW + "\n" + PW + "\n", encoding="utf-8")
+        stub = (self.tmp / "ssh").read_text(encoding="utf-8").replace('echo "$@"', 'env >"{d}/ssh-env"; echo "$@"'.format(d=self.tmp))
+        (self.tmp / "ssh").write_text(stub, encoding="utf-8")
+        env = dict(os.environ, p1="inherited", p2="inherited")
+        p = subprocess.run(["/bin/sh", str(self.script)], capture_output=True, text=True, timeout=30, env=env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertNotIn(PW, (self.tmp / "ssh-env").read_text(encoding="utf-8"))
+
     def test_mismatch_or_cancel_sends_nothing(self):
         for answers in ([PW, PW + "x"], ["__CANCEL__"], [PW, "__CANCEL__"], ["", ""]):
             for f in ("n", "ssh-stdin"):
@@ -269,6 +344,14 @@ class Release(Base):
         names = sorted(x.name for x in rel.iterdir())
         self.assertEqual(names, ["SHA256SUMS", "macbook-set-password.sh", "release.py",
                                  "set_podcast_password.py"])
+        bad = runtime / "releases" / ("b" * 40)
+        shutil.copytree(rel, bad)
+        (bad / "macbook-set-password.sh").unlink()
+        lines = [ln for ln in (bad / "SHA256SUMS").read_text().splitlines() if "macbook" not in ln]
+        (bad / "SHA256SUMS").write_text("\n".join(lines) + "\n")
+        p = subprocess.run(py + ["activate", "--target", str(bad), "--link", str(runtime / "current")],
+                           capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(p.returncode, 0, "release missing the MacBook script must not activate")
         p = subprocess.run([sys.executable, "-I", "-B", str(runtime / "current" / "set_podcast_password.py"),
                             "--self-test"], capture_output=True, text=True, timeout=60)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)

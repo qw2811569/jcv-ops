@@ -25,6 +25,8 @@ Compatible with macOS /usr/bin/python3 (3.9+), standard library only.
 """
 from __future__ import annotations
 
+import errno
+import fcntl
 import os
 import stat
 import subprocess
@@ -43,6 +45,8 @@ MIN_LEN = 6        # course side's rule for the podcast user; checked here so no
 MAX_LEN = 128
 MAX_STDIN = 4096
 TIMEOUT_SEC = 60
+# One run at a time, so two runs cannot interleave and leave the sides with different passwords.
+LOCK_PATH = os.path.expanduser("~/.local/state/jcv-podcast-login.lock")
 
 
 class InputError(Exception):
@@ -75,28 +79,61 @@ def read_password(stream) -> str:
     return line
 
 
-def check_setter(path: str) -> str | None:
-    """Return None if the setter file is safe to run, else a short reason (no secrets)."""
+NOT_INSTALLED = object()
+
+
+def resolve_setter(path: str):
+    """Return (real_path, None) if safe to run, (None, NOT_INSTALLED) if absent, else (None, reason).
+
+    Safe means: the real file (after following `current` links) is a regular file owned by
+    this account, and neither it nor any directory above it can be changed by another account
+    (owner is this account or root; no group/other write bit).
+    """
     if not os.path.isabs(path):
-        return "路徑不是絕對路徑"
+        return None, "路徑不是絕對路徑"
     try:
-        st = os.lstat(path)
+        os.lstat(path)
     except FileNotFoundError:
-        return "未裝（找不到設定程式）"
+        return None, NOT_INSTALLED
     except OSError as exc:
-        return f"讀不到設定程式（{exc.strerror}）"
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        return "設定程式不是一般檔案"
+        if exc.errno == errno.ENOTDIR:
+            return None, NOT_INSTALLED
+        return None, f"讀不到設定程式（{exc.strerror}）"
+    real = os.path.realpath(path)
+    try:
+        st = os.lstat(real)
+    except OSError as exc:
+        return None, f"讀不到設定程式（{exc.strerror}）"
+    if not stat.S_ISREG(st.st_mode):
+        return None, "設定程式不是一般檔案"
     if st.st_uid != os.getuid():
-        return "設定程式不是本帳號擁有"
+        return None, "設定程式不是本帳號擁有"
     if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-        return "設定程式可被其他人改寫"
-    return None
+        return None, "設定程式可被其他人改寫"
+    d = os.path.dirname(real)
+    while True:
+        try:
+            dst = os.lstat(d)
+        except OSError as exc:
+            return None, f"讀不到上層資料夾（{exc.strerror}）"
+        if dst.st_uid not in (0, os.getuid()):
+            return None, f"上層資料夾不是本帳號或 root 擁有：{d}"
+        sticky_root = dst.st_uid == 0 and dst.st_mode & stat.S_ISVTX  # e.g. /tmp: others cannot rename our entries
+        if dst.st_mode & (stat.S_IWGRP | stat.S_IWOTH) and not sticky_root:
+            return None, f"上層資料夾可被其他人改寫：{d}"
+        parent = os.path.dirname(d)
+        if parent == d:
+            break
+        d = parent
+    return real, None
 
 
-def _redact(text: str, password: str) -> str:
-    text = text.replace(password, "***") if password else text
-    return text[:200]
+def check_setter(path: str) -> str | None:
+    """Short reason the setter cannot be used (no secrets), or None if it is safe to run."""
+    _, reason = resolve_setter(path)
+    if reason is NOT_INSTALLED:
+        return "未裝（找不到設定程式）"
+    return reason
 
 
 def run_setter(path: str, password: str, python: str) -> str | None:
@@ -118,42 +155,64 @@ def run_setter(path: str, password: str, python: str) -> str | None:
     except OSError as exc:
         return f"無法執行（{exc.strerror}）"
     out = proc.stdout.decode("utf-8", "replace")
-    err = proc.stderr.decode("utf-8", "replace")
-    if proc.returncode == 0 and out.strip() == "OK" and password not in out:
+    if proc.returncode == 0 and out.strip() == "OK":
         return None
-    last = next((ln for ln in reversed(err.strip().splitlines()) if ln.strip()), "")
-    reason = f"結束碼 {proc.returncode}"
+    # Never relay the setter's own output: it could contain the password in some form.
     if proc.returncode == 0:
-        reason = "設定程式沒有回 OK"
-    if last:
-        reason += "：" + _redact(last.strip(), password)
-    return reason
+        return "設定程式沒有回 OK"
+    return f"結束碼 {proc.returncode}（詳情請在 mac-mini 直接看該設定程式）"
 
 
 def set_all(password: str, targets=TARGETS, python: str = PYTHON) -> tuple[bool, list[str]]:
     """Success means: no side failed and at least one side was set.
 
-    A side whose setter file does not exist yet (not installed) is skipped, not failed:
-    run again after it is installed to set it too.
+    Every side is checked BEFORE any side is written, so a side that is broken (rather than
+    simply not installed yet) stops the run with nothing changed. A side whose setter does
+    not exist yet is skipped, not failed: run again after it is installed to set it too.
+    If a setter itself fails after an earlier side was written, the later sides are not run
+    and the line says so; running again with the same password is safe and repairs it.
     """
+    plan = []
+    for name, path in targets:
+        real, reason = resolve_setter(path)
+        plan.append((name, real, reason))
+    broken = [(n, r) for n, _, r in plan if r is not None and r is not NOT_INSTALLED]
+    if broken:
+        lines = [f"{n} 失敗：{r}" for n, r in broken]
+        lines.append("兩邊都沒有改（先修好上面的問題再重跑）")
+        return False, lines
     lines: list[str] = []
     failed = False
     done = 0
-    for name, path in targets:
-        if failed:
-            lines.append(f"{name} 未執行（前一個失敗；修好後整個重跑）")
-            continue
-        if os.path.isabs(path) and not os.path.lexists(path):
+    for name, real, reason in plan:
+        if reason is NOT_INSTALLED:
             lines.append(f"{name} 略過（還沒裝；裝好後整個重跑一次）")
             continue
-        reason = check_setter(path) or run_setter(path, password, python)
-        if reason is None:
+        if failed:
+            lines.append(f"{name} 未執行（前一個失敗；用同一個密碼整個重跑）")
+            continue
+        err = run_setter(real, password, python)
+        if err is None:
             done += 1
             lines.append(f"{name} OK")
         else:
             failed = True
-            lines.append(f"{name} 失敗：{reason}")
+            lines.append(f"{name} 失敗：{err}")
     return (not failed and done > 0), lines
+
+
+def locked_set_all(password: str, targets=TARGETS, python: str = PYTHON,
+                   lock_path: str = LOCK_PATH) -> tuple[bool, list[str]]:
+    os.makedirs(os.path.dirname(lock_path), mode=0o700, exist_ok=True)
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return False, ["沒有設定：另一次設定正在跑，等它結束再試"]
+        return set_all(password, targets, python)
+    finally:
+        os.close(fd)
 
 
 def status(targets=TARGETS) -> list[str]:
@@ -190,7 +249,7 @@ def self_test(python: str = sys.executable) -> bool:
             with open(p + ".got", encoding="utf-8") as fh:
                 good = good and fh.read() == "selftest-pw-9"
         ok2, lines2 = set_all("reject-me-pw", targets, python)
-        good = good and not ok2 and lines2[0].startswith("課程 失敗") and "reject-me-pw" not in lines2[0]
+        good = good and not ok2 and lines2[0].startswith("課程 失敗") and "reject-me-pw" not in "".join(lines2)
         good = good and lines2[1].startswith("PD 未執行")
         ok3, lines3 = set_all("selftest-pw-9", (("課程", a), ("PD", os.path.join(tmp, "missing.py"))), python)
         good = good and ok3 and lines3[1].startswith("PD 略過")
@@ -199,7 +258,8 @@ def self_test(python: str = sys.executable) -> bool:
     return good
 
 
-def main(argv=None, stdin=None, stdout=None, targets=TARGETS, python: str = PYTHON) -> int:
+def main(argv=None, stdin=None, stdout=None, targets=TARGETS, python: str = PYTHON,
+         lock_path: str = LOCK_PATH) -> int:
     argv = sys.argv[1:] if argv is None else argv
     stdout = stdout or sys.stdout
     if argv == ["--status"]:
@@ -220,7 +280,7 @@ def main(argv=None, stdin=None, stdout=None, targets=TARGETS, python: str = PYTH
     except InputError as exc:
         print(f"沒有設定：{exc}", file=stdout)
         return 2
-    ok, lines = set_all(password, targets, python)
+    ok, lines = locked_set_all(password, targets, python, lock_path)
     del password
     for line in lines:
         print(line, file=stdout)

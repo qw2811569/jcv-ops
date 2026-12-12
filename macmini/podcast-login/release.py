@@ -262,6 +262,8 @@ def cmd_prepare(source_dir: Path, release_dir: Path, sha: str) -> dict:
 def cmd_activate(target_dir: Path, link_path: Path) -> dict:
     _assert_real_dir(target_dir, "target release_dir")
     _assert_regular_file(target_dir / "set_podcast_password.py", "target set_podcast_password.py")
+    _assert_regular_file(target_dir / "macbook-set-password.sh", "target macbook-set-password.sh")
+    _assert_regular_file(target_dir / "release.py", "target release.py")
     _assert_regular_file(target_dir / "SHA256SUMS", "target SHA256SUMS")
 
     ok, err, verified_files = verify_release_dir(target_dir)

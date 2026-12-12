@@ -12,7 +12,7 @@
 - `release.py`：CD 用的不可變 release 工具（同 ha-pending）。
 
 ## 上線
-CD 元件 `podcast-login`，runtime 在 `/Volumes/JCV-Projects/runtime/jcv-ops/podcast-login`。`deploy/cd.json` 屬於要手動放行的路徑：合併後要更新 registry 的 contract pin，並執行 `approve-gate`。
+CD 元件 `podcast-login`，runtime 在 `/Volumes/JCV-Projects/runtime/jcv-ops/podcast-login`。第一次上線前要先建好這個資料夾：`mkdir -m 755 /Volumes/JCV-Projects/runtime/jcv-ops/podcast-login`，由 cd-puller 的執行帳號（本帳號）建。`deploy/cd.json` 屬於要手動放行的路徑：合併後要更新 registry 的 contract pin，並執行 `approve-gate`。
 
 上線後在 mac-mini 讀回（兩個指令都不讀 stdin，也不改任何帳密檔）：
 ```sh
@@ -23,10 +23,17 @@ CD 元件 `podcast-login`，runtime 在 `/Volumes/JCV-Projects/runtime/jcv-ops/p
 ## 本人設密碼（HA 在 MacBook 照跑）
 先在課程或 PD 那邊把各自的設定小程式裝好（`--status` 顯示「已裝」），再執行：
 ```sh
-scp mac-mini:/Volumes/JCV-Projects/runtime/jcv-ops/podcast-login/current/macbook-set-password.sh /tmp/podcast-set.sh
-sh /tmp/podcast-set.sh        # 會跳出兩次密碼框，請本人輸入
+d=$(mktemp -d) && scp mac-mini:/Volumes/JCV-Projects/runtime/jcv-ops/podcast-login/current/macbook-set-password.sh "$d/set.sh" && sh "$d/set.sh"; rm -rf "$d"
 ```
+會跳出兩次密碼框，請本人輸入。腳本放在 `mktemp -d` 建的私人資料夾，而且只有 scp 成功才會執行，不會跑到舊檔或別人放的檔。
 跑完應該看到 `課程 OK`；PD 還沒裝時會多一行「PD 略過」。PD 裝好以後再跑一次，兩邊就會換成同一組新密碼。
+
+## 總入口的安全檢查
+- 設定程式要用真實路徑（跟過 `current` 連結）檢查：檔案本身、它上面的每一層資料夾，都只能由本帳號或 root 擁有，而且群組和其他人都不能寫（root 擁有、有 sticky bit 的 /tmp 例外）。通過檢查後，執行的就是剛剛檢查的那個真實檔案。課程 release 目前整包都是群組可寫，安裝新 release 時要先 `chmod -R go-w`，不然總入口會拒絕。
+- 開始寫入之前，兩邊都先檢查一遍；只要有一邊是壞的（不是單純還沒裝），兩邊都不改。
+- 同時只能跑一次：鎖在 `~/.local/state/jcv-podcast-login.lock`。
+- 設定程式的 stdout 和 stderr 一律不轉印，只回報結束碼。
+- 還沒解決的情況：課程寫入成功、PD 寫入時才失敗，兩邊密碼會暫時不同。兩邊的設定程式都不支援復原，所以用同一個密碼再跑一次就會修好，結果行也會寫「用同一個密碼整個重跑」。
 
 ## 退回
 - 程式：CD rollback 指回上一版；這是第一版，沒有上一版，要停用就刪掉 `podcast-login/current` 連結。
