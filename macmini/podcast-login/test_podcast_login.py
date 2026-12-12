@@ -77,7 +77,7 @@ class ReadPassword(Base):
 class SetAll(Base):
     def test_both_ok_and_password_only_on_stdin(self):
         a, b = self.setter("a"), self.setter("b")
-        ok, lines = spp.set_all(PW, (("課程", a), ("PD", b)), sys.executable)
+        ok, lines = spp.set_all(PW, (("課程", a, True), ("PD", b, False)), sys.executable)
         self.assertTrue(ok)
         self.assertEqual(lines, ["課程 OK", "PD OK"])
         for p in (a, b):
@@ -91,7 +91,7 @@ class SetAll(Base):
 
     def test_first_failure_stops_and_redacts(self):
         a, b = self.setter("a", "fail"), self.setter("b")
-        ok, lines = spp.set_all(PW, (("課程", a), ("PD", b)), sys.executable)
+        ok, lines = spp.set_all(PW, (("課程", a, True), ("PD", b, False)), sys.executable)
         self.assertFalse(ok)
         self.assertTrue(lines[0].startswith("課程 失敗：結束碼 5"), lines)
         self.assertTrue(lines[1].startswith("PD 未執行"))
@@ -100,20 +100,20 @@ class SetAll(Base):
 
     def test_second_failure_reported(self):
         a, b = self.setter("a"), self.setter("b", "fail")
-        ok, lines = spp.set_all(PW, (("課程", a), ("PD", b)), sys.executable)
+        ok, lines = spp.set_all(PW, (("課程", a, True), ("PD", b, False)), sys.executable)
         self.assertFalse(ok)
         self.assertEqual(lines[0], "課程 OK")
         self.assertTrue(lines[1].startswith("PD 失敗"))
 
     def test_setter_echoing_password_is_failure_and_not_printed(self):
         a = self.setter("a", "echo")
-        ok, lines = spp.set_all(PW, (("課程", a),), sys.executable)
+        ok, lines = spp.set_all(PW, (("課程", a, True),), sys.executable)
         self.assertFalse(ok)
         self.assertNotIn(PW, "\n".join(lines))
 
     def test_setter_must_say_exactly_ok(self):
         a = self.setter("a", "noisy")
-        ok, lines = spp.set_all(PW, (("課程", a),), sys.executable)
+        ok, lines = spp.set_all(PW, (("課程", a, True),), sys.executable)
         self.assertFalse(ok)
         self.assertIn("沒有回 OK", lines[0])
 
@@ -122,7 +122,7 @@ class SetAll(Base):
         old = spp.TIMEOUT_SEC
         spp.TIMEOUT_SEC = 1
         self.addCleanup(setattr, spp, "TIMEOUT_SEC", old)
-        ok, lines = spp.set_all(PW, (("課程", a),), sys.executable)
+        ok, lines = spp.set_all(PW, (("課程", a, True),), sys.executable)
         self.assertFalse(ok)
         self.assertIn("逾時", lines[0])
 
@@ -135,12 +135,12 @@ class SetAll(Base):
         os.mkfifo(fifo)
         cases = {
             a: "可被其他人改寫",
-            str(link): "可被其他人改寫",
+            str(link): "本身是連結",
             str(fifo): "不是一般檔案",
             "relative.py": "不是絕對路徑",
         }
         for path, want in cases.items():
-            ok, lines = spp.set_all(PW, (("課程", path),), sys.executable)
+            ok, lines = spp.set_all(PW, (("課程", path, True),), sys.executable)
             self.assertFalse(ok)
             self.assertIn(want, lines[0])
         self.assertIsNone(self.got(a))
@@ -148,7 +148,7 @@ class SetAll(Base):
     def test_setter_stderr_never_relayed(self):
         a = self.setter("a", "fail")
         for pw in ("Test\u2028pw-4821", "Test-pw\\n4821", PW):
-            ok, lines = spp.set_all(pw, (("課程", a),), sys.executable)
+            ok, lines = spp.set_all(pw, (("課程", a, True),), sys.executable)
             self.assertFalse(ok)
             self.assertNotIn("boom", "\n".join(lines))
             for part in pw.split("\u2028"):
@@ -157,10 +157,10 @@ class SetAll(Base):
     def test_broken_later_side_stops_before_any_write(self):
         a, b = self.setter("a"), self.setter("b")
         os.chmod(b, 0o722)
-        ok, lines = spp.set_all(PW, (("課程", a), ("PD", b)), sys.executable)
+        ok, lines = spp.set_all(PW, (("課程", a, True), ("PD", b, False)), sys.executable)
         self.assertFalse(ok)
         self.assertIsNone(self.got(a), "course must not be written when PD is broken")
-        self.assertIn("兩邊都沒有改", lines[-1])
+        self.assertIn("全部都沒有改", lines[-1])
 
     def test_writable_parent_dir_refused(self):
         sub = self.tmp / "sub"
@@ -170,7 +170,7 @@ class SetAll(Base):
         os.chmod(p, 0o700)
         os.chmod(sub, 0o777)
         self.addCleanup(os.chmod, sub, 0o700)
-        ok, lines = spp.set_all(PW, (("課程", str(p)),), sys.executable)
+        ok, lines = spp.set_all(PW, (("課程", str(p), True),), sys.executable)
         self.assertFalse(ok)
         self.assertIn("上層資料夾可被其他人改寫", lines[0])
 
@@ -181,16 +181,39 @@ class SetAll(Base):
         shutil.copy(self.setter("x"), real)
         os.chmod(real, 0o700)
         os.symlink(rel, self.tmp / "current")
-        ok, lines = spp.set_all(PW, (("課程", str(self.tmp / "current" / "s.py")),), sys.executable)
+        ok, lines = spp.set_all(PW, (("課程", str(self.tmp / "current" / "s.py"), True),), sys.executable)
         self.assertTrue(ok, lines)
         self.assertEqual(self.got(str(real))["line"], PW + "\n")
 
-    def test_missing_parent_counts_as_not_installed(self):
+    def test_broken_path_is_failure_not_skip(self):
         f = self.tmp / "file"
         f.write_text("x")
-        ok, lines = spp.set_all(PW, (("課程", self.setter("a")), ("PD", str(f / "child.py"))), sys.executable)
-        self.assertTrue(ok)
-        self.assertTrue(lines[1].startswith("PD 略過"))
+        a = self.setter("a")
+        ok, lines = spp.set_all(PW, (("課程", a, True), ("PD", str(f / "child.py"), False)), sys.executable)
+        self.assertFalse(ok)
+        self.assertIsNone(self.got(a))
+
+    def test_required_course_missing_fails_and_writes_nothing(self):
+        b = self.setter("b")
+        ok, lines = spp.set_all(PW, (("課程", str(self.tmp / "nope.py"), True), ("PD", b, False)), sys.executable)
+        self.assertFalse(ok)
+        self.assertIn("一定要有", lines[0])
+        self.assertIsNone(self.got(b))
+
+    def test_partial_update_is_reported(self):
+        for mode in ("fail", "sleep"):
+            a, b = self.setter("a" + mode), self.setter("b" + mode, mode)
+            old = spp.TIMEOUT_SEC
+            spp.TIMEOUT_SEC = 1
+            try:
+                ok, lines = spp.set_all(PW, (("課程", a, True), ("PD", b, False)), sys.executable)
+            finally:
+                spp.TIMEOUT_SEC = old
+            self.assertFalse(ok)
+            self.assertEqual(lines[0], "課程 OK")
+            self.assertIn("不確定", lines[1])
+            self.assertIn("課程 已經是新密碼", lines[2])
+            self.assertIn("同一個密碼整個重跑", lines[2])
 
     def test_lock_blocks_concurrent_run(self):
         import fcntl
@@ -200,27 +223,27 @@ class SetAll(Base):
         self.addCleanup(os.close, fd)
         fcntl.flock(fd, fcntl.LOCK_EX)
         a = self.setter("a")
-        ok, lines = spp.locked_set_all(PW, (("課程", a),), sys.executable, lock)
+        ok, lines = spp.locked_set_all(PW, (("課程", a, True),), sys.executable, lock)
         self.assertFalse(ok)
         self.assertIn("另一次設定正在跑", lines[0])
         self.assertIsNone(self.got(a))
         fcntl.flock(fd, fcntl.LOCK_UN)
-        ok, _ = spp.locked_set_all(PW, (("課程", a),), sys.executable, lock)
+        ok, _ = spp.locked_set_all(PW, (("課程", a, True),), sys.executable, lock)
         self.assertTrue(ok)
 
     def test_not_installed_is_skipped_not_failed(self):
         a = self.setter("a")
         missing = str(self.tmp / "missing.py")
-        ok, lines = spp.set_all(PW, (("課程", a), ("PD", missing)), sys.executable)
+        ok, lines = spp.set_all(PW, (("課程", a, True), ("PD", missing, False)), sys.executable)
         self.assertTrue(ok)
         self.assertEqual(lines[0], "課程 OK")
         self.assertTrue(lines[1].startswith("PD 略過"))
-        ok, lines = spp.set_all(PW, (("課程", missing), ("PD", missing)), sys.executable)
+        ok, lines = spp.set_all(PW, (("課程", missing, True), ("PD", missing, False)), sys.executable)
         self.assertFalse(ok, "nothing set must not count as success")
 
     def test_targets_are_absolute_and_course_first(self):
-        self.assertEqual([n for n, _ in spp.TARGETS], ["課程", "PD"])
-        for _, p in spp.TARGETS:
+        self.assertEqual([(n, r) for n, _, r in spp.TARGETS], [("課程", True), ("PD", False)])
+        for _, p, _ in spp.TARGETS:
             self.assertTrue(os.path.isabs(p))
 
 
@@ -232,20 +255,20 @@ class Main(Base):
         return rc, out.getvalue()
 
     def test_ok_flow(self):
-        t = (("課程", self.setter("a")), ("PD", self.setter("b")))
+        t = (("課程", self.setter("a"), True), ("PD", self.setter("b"), False))
         rc, out = self.run_main([], PW.encode() + b"\n", t)
         self.assertEqual(rc, 0)
         self.assertEqual(out, "課程 OK\nPD OK\n")
 
     def test_bad_input_touches_nothing(self):
         a = self.setter("a")
-        rc, out = self.run_main([], b"abc\n", (("課程", a),))
+        rc, out = self.run_main([], b"abc\n", (("課程", a, True),))
         self.assertEqual(rc, 2)
         self.assertIn("沒有設定", out)
         self.assertIsNone(self.got(a))
 
     def test_status_and_unknown_args(self):
-        rc, out = self.run_main(["--status"], targets=(("課程", str(self.tmp / "nope.py")),))
+        rc, out = self.run_main(["--status"], targets=(("課程", str(self.tmp / "nope.py"), True),))
         self.assertEqual(rc, 0)
         self.assertIn("未裝", out)
         rc, _ = self.run_main(["--password", PW])
@@ -305,6 +328,12 @@ class MacbookScript(Base):
         self.assertNotIn(PW, (self.tmp / "osa-args").read_text(encoding="utf-8"))
         self.assertNotIn(PW, p.stdout + p.stderr)
 
+    def test_trace_mode_does_not_print_password(self):
+        (self.tmp / "answers").write_text(PW + "\n" + PW + "\n", encoding="utf-8")
+        p = subprocess.run(["/bin/sh", "-x", str(self.script)], capture_output=True, text=True, timeout=30)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertNotIn(PW, p.stdout + p.stderr)
+
     def test_exported_variable_not_leaked_to_ssh_env(self):
         (self.tmp / "answers").write_text(PW + "\n" + PW + "\n", encoding="utf-8")
         stub = (self.tmp / "ssh").read_text(encoding="utf-8").replace('echo "$@"', 'env >"{d}/ssh-env"; echo "$@"'.format(d=self.tmp))
@@ -352,6 +381,12 @@ class Release(Base):
         p = subprocess.run(py + ["activate", "--target", str(bad), "--link", str(runtime / "current")],
                            capture_output=True, text=True, timeout=60)
         self.assertNotEqual(p.returncode, 0, "release missing the MacBook script must not activate")
+        p = subprocess.run(py + ["verify", "--release-dir", str(bad)], capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(p.returncode, 0, "verify must require all three files")
+        p = subprocess.run(py + ["activate", "--target", os.path.relpath(rel), "--link", str(runtime / "cur2")],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertTrue(os.path.isabs(os.readlink(runtime / "cur2")))
         p = subprocess.run([sys.executable, "-I", "-B", str(runtime / "current" / "set_podcast_password.py"),
                             "--self-test"], capture_output=True, text=True, timeout=60)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)

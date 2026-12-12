@@ -25,7 +25,6 @@ Compatible with macOS /usr/bin/python3 (3.9+), standard library only.
 """
 from __future__ import annotations
 
-import errno
 import fcntl
 import os
 import stat
@@ -35,11 +34,12 @@ import tempfile
 
 USER = "podcast"
 PYTHON = "/usr/bin/python3"
-# (display name, absolute path of that side's setter). Order matters: course first.
+# (display name, absolute path of that side's setter, required). Order matters: course first.
+# A required side must be installed; an optional side (PD, until PD-31 ships) may be skipped.
 TARGETS = (
     ("課程", "/Volumes/JCV-Projects/runtime/live-edit/course-adapters/courses/current"
-             "/scripts/course-live/site/set-podcast-login.py"),
-    ("PD", "/Volumes/JCV-Projects/runtime/portfolio-dashboard/current/scripts/set-login-password.py"),
+             "/scripts/course-live/site/set-podcast-login.py", True),
+    ("PD", "/Volumes/JCV-Projects/runtime/portfolio-dashboard/current/scripts/set-login-password.py", False),
 )
 MIN_LEN = 6        # course side's rule for the podcast user; checked here so no side is half-set
 MAX_LEN = 128
@@ -80,6 +80,24 @@ def read_password(stream) -> str:
 
 
 NOT_INSTALLED = object()
+ACL_WRITE = ("write", "append", "add_file", "add_subdirectory", "delete_child", "delete",
+             "writeattr", "writeextattr", "writesecurity", "chown")
+
+
+def _acl_allows_write(path: str) -> bool:
+    """macOS only: True if an ACL entry grants any write-like right (or ACLs cannot be read)."""
+    if sys.platform != "darwin":
+        return False
+    try:
+        out = subprocess.run(["/bin/ls", "-lde", path], stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, timeout=10, check=True).stdout.decode("utf-8", "replace")
+    except (OSError, subprocess.SubprocessError):
+        return True
+    for line in out.splitlines()[1:]:
+        entry = line.strip()
+        if " allow " in f" {entry} " and any(r in entry.replace(",", " ").split() for r in ACL_WRITE):
+            return True
+    return False
 
 
 def resolve_setter(path: str):
@@ -92,13 +110,13 @@ def resolve_setter(path: str):
     if not os.path.isabs(path):
         return None, "路徑不是絕對路徑"
     try:
-        os.lstat(path)
+        first = os.lstat(path)
     except FileNotFoundError:
         return None, NOT_INSTALLED
     except OSError as exc:
-        if exc.errno == errno.ENOTDIR:
-            return None, NOT_INSTALLED
         return None, f"讀不到設定程式（{exc.strerror}）"
+    if stat.S_ISLNK(first.st_mode):
+        return None, "設定程式本身是連結（只有上層的 current 可以是連結）"
     real = os.path.realpath(path)
     try:
         st = os.lstat(real)
@@ -110,6 +128,8 @@ def resolve_setter(path: str):
         return None, "設定程式不是本帳號擁有"
     if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
         return None, "設定程式可被其他人改寫"
+    if _acl_allows_write(real):
+        return None, "設定程式有允許寫入的 ACL"
     d = os.path.dirname(real)
     while True:
         try:
@@ -121,6 +141,8 @@ def resolve_setter(path: str):
         sticky_root = dst.st_uid == 0 and dst.st_mode & stat.S_ISVTX  # e.g. /tmp: others cannot rename our entries
         if dst.st_mode & (stat.S_IWGRP | stat.S_IWOTH) and not sticky_root:
             return None, f"上層資料夾可被其他人改寫：{d}"
+        if _acl_allows_write(d):
+            return None, f"上層資料夾有允許寫入的 ACL：{d}"
         parent = os.path.dirname(d)
         if parent == d:
             break
@@ -164,41 +186,46 @@ def run_setter(path: str, password: str, python: str) -> str | None:
 
 
 def set_all(password: str, targets=TARGETS, python: str = PYTHON) -> tuple[bool, list[str]]:
-    """Success means: no side failed and at least one side was set.
+    """Success means: no side failed and every required side was set.
 
-    Every side is checked BEFORE any side is written, so a side that is broken (rather than
-    simply not installed yet) stops the run with nothing changed. A side whose setter does
-    not exist yet is skipped, not failed: run again after it is installed to set it too.
-    If a setter itself fails after an earlier side was written, the later sides are not run
-    and the line says so; running again with the same password is safe and repairs it.
+    Every side is checked BEFORE any side is written, so a side that is broken, or a required
+    side that is not installed, stops the run with nothing changed. An optional side whose
+    setter does not exist yet is skipped: run again after it is installed to set it too.
+    If a setter fails after an earlier side was already written, the result says which side
+    already has the new password; running again with the same password repairs it.
     """
     plan = []
-    for name, path in targets:
+    for name, path, required in targets:
         real, reason = resolve_setter(path)
+        if reason is NOT_INSTALLED and required:
+            reason = "未裝（找不到設定程式；這一邊一定要有）"
         plan.append((name, real, reason))
     broken = [(n, r) for n, _, r in plan if r is not None and r is not NOT_INSTALLED]
     if broken:
         lines = [f"{n} 失敗：{r}" for n, r in broken]
-        lines.append("兩邊都沒有改（先修好上面的問題再重跑）")
+        lines.append("全部都沒有改（先修好上面的問題再重跑）")
         return False, lines
     lines: list[str] = []
+    written: list[str] = []
     failed = False
-    done = 0
     for name, real, reason in plan:
         if reason is NOT_INSTALLED:
             lines.append(f"{name} 略過（還沒裝；裝好後整個重跑一次）")
             continue
         if failed:
-            lines.append(f"{name} 未執行（前一個失敗；用同一個密碼整個重跑）")
+            lines.append(f"{name} 未執行（前一個失敗）")
             continue
         err = run_setter(real, password, python)
         if err is None:
-            done += 1
+            written.append(name)
             lines.append(f"{name} OK")
         else:
             failed = True
-            lines.append(f"{name} 失敗：{err}")
-    return (not failed and done > 0), lines
+            lines.append(f"{name} 失敗：{err}；這一邊是否已改成新密碼不確定")
+    if failed and written:
+        lines.append(f"注意：{'、'.join(written)} 已經是新密碼，其他邊還沒有。請用同一個密碼整個重跑一次補齊；"
+                     "舊帳密在兩邊都照常能用。")
+    return (not failed and bool(written)), lines
 
 
 def locked_set_all(password: str, targets=TARGETS, python: str = PYTHON,
@@ -217,7 +244,7 @@ def locked_set_all(password: str, targets=TARGETS, python: str = PYTHON,
 
 def status(targets=TARGETS) -> list[str]:
     out = []
-    for name, path in targets:
+    for name, path, _required in targets:
         reason = check_setter(path)
         out.append(f"{name} {'已裝' if reason is None else reason}：{path}")
     return out
@@ -242,7 +269,7 @@ def self_test(python: str = sys.executable) -> bool:
             with open(p, "w", encoding="utf-8") as fh:
                 fh.write(FAKE_SETTER)
             os.chmod(p, 0o700)
-        targets = (("課程", a), ("PD", b))
+        targets = (("課程", a, True), ("PD", b, False))
         ok, lines = set_all("selftest-pw-9", targets, python)
         good = ok and lines == ["課程 OK", "PD OK"]
         for p in (a, b):
@@ -251,9 +278,9 @@ def self_test(python: str = sys.executable) -> bool:
         ok2, lines2 = set_all("reject-me-pw", targets, python)
         good = good and not ok2 and lines2[0].startswith("課程 失敗") and "reject-me-pw" not in "".join(lines2)
         good = good and lines2[1].startswith("PD 未執行")
-        ok3, lines3 = set_all("selftest-pw-9", (("課程", a), ("PD", os.path.join(tmp, "missing.py"))), python)
+        ok3, lines3 = set_all("selftest-pw-9", (("課程", a, True), ("PD", os.path.join(tmp, "missing.py"), False)), python)
         good = good and ok3 and lines3[1].startswith("PD 略過")
-        ok4, _ = set_all("selftest-pw-9", (("PD", os.path.join(tmp, "missing.py")),), python)
+        ok4, _ = set_all("selftest-pw-9", (("課程", os.path.join(tmp, "missing.py"), True),), python)
         good = good and not ok4
     return good
 

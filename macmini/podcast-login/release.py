@@ -22,6 +22,7 @@ import sys
 
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+REQUIRED_FILES = frozenset({"set_podcast_password.py", "macbook-set-password.sh", "release.py"})
 
 
 class ReleaseError(RuntimeError):
@@ -151,6 +152,10 @@ def verify_release_dir(release_dir: Path) -> tuple[bool, str, list[str]]:
     except ReleaseError as exc:
         return False, str(exc), []
 
+    missing_required = sorted(REQUIRED_FILES - set(expected.keys()))
+    if missing_required:
+        return False, f"missing required release file(s): {', '.join(missing_required)}", []
+
     unexpected = sorted(actual_rels - set(expected.keys()))
     if unexpected:
         return False, f"unexpected release file(s): {', '.join(unexpected[:5])}", []
@@ -260,6 +265,8 @@ def cmd_prepare(source_dir: Path, release_dir: Path, sha: str) -> dict:
 
 
 def cmd_activate(target_dir: Path, link_path: Path) -> dict:
+    target_dir = Path(os.path.abspath(target_dir))
+    link_path = Path(os.path.abspath(link_path))
     _assert_real_dir(target_dir, "target release_dir")
     _assert_regular_file(target_dir / "set_podcast_password.py", "target set_podcast_password.py")
     _assert_regular_file(target_dir / "macbook-set-password.sh", "target macbook-set-password.sh")

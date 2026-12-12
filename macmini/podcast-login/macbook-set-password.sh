@@ -4,6 +4,7 @@
 # 然後只印總入口回的結果行（例如「課程 OK」「PD OK」）。
 # 密碼只存在本腳本的變數裡：不進命令列參數、不寫檔、不印出；printf 是 shell 內建指令，不會出現在 ps。
 # 用法：sh macbook-set-password.sh [ssh 主機名，預設 mac-mini]
+set +x
 set -u
 set +a
 unset p1 p2 2>/dev/null

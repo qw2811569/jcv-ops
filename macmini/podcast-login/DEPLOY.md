@@ -5,7 +5,7 @@
 
 ## 檔案
 - `set_podcast_password.py`：放在 mac-mini 的總入口。從 stdin 讀一行密碼，依序交給課程、PD 各自的設定小程式（路徑寫在 `TARGETS`），每邊印一行結果。
-  - 某邊的小程式還沒裝：印「略過」，不算失敗，等它裝好後整個重跑一次。
+  - 課程那邊一定要裝好；PD 的小程式還沒裝時印「略過」，不算失敗，等它裝好後整個重跑一次。
   - 某邊失敗：後面的不跑，免得兩邊密碼不一樣。
   - 密碼不進命令列參數、環境變數、檔案或輸出。
 - `macbook-set-password.sh`：HA 在 MacBook 跑。用 macOS 隱藏輸入框請本人打兩次密碼，兩次一樣才經 ssh 的 stdin 交給總入口；HA 只看到結果行。
@@ -23,17 +23,19 @@ CD 元件 `podcast-login`，runtime 在 `/Volumes/JCV-Projects/runtime/jcv-ops/p
 ## 本人設密碼（HA 在 MacBook 照跑）
 先在課程或 PD 那邊把各自的設定小程式裝好（`--status` 顯示「已裝」），再執行：
 ```sh
-d=$(mktemp -d) && scp mac-mini:/Volumes/JCV-Projects/runtime/jcv-ops/podcast-login/current/macbook-set-password.sh "$d/set.sh" && sh "$d/set.sh"; rm -rf "$d"
+d=$(mktemp -d) && { scp mac-mini:/Volumes/JCV-Projects/runtime/jcv-ops/podcast-login/current/macbook-set-password.sh "$d/set.sh" && sh "$d/set.sh"; rc=$?; rm -rf "$d"; (exit $rc); }
 ```
 會跳出兩次密碼框，請本人輸入。腳本放在 `mktemp -d` 建的私人資料夾，而且只有 scp 成功才會執行，不會跑到舊檔或別人放的檔。
 跑完應該看到 `課程 OK`；PD 還沒裝時會多一行「PD 略過」。PD 裝好以後再跑一次，兩邊就會換成同一組新密碼。
 
 ## 總入口的安全檢查
 - 設定程式要用真實路徑（跟過 `current` 連結）檢查：檔案本身、它上面的每一層資料夾，都只能由本帳號或 root 擁有，而且群組和其他人都不能寫（root 擁有、有 sticky bit 的 /tmp 例外）。通過檢查後，執行的就是剛剛檢查的那個真實檔案。課程 release 目前整包都是群組可寫，安裝新 release 時要先 `chmod -R go-w`，不然總入口會拒絕。
-- 開始寫入之前，兩邊都先檢查一遍；只要有一邊是壞的（不是單純還沒裝），兩邊都不改。
+- 開始寫入之前，兩邊都先檢查一遍；只要有一邊是壞的（不是單純還沒裝），全部都不改。
 - 同時只能跑一次：鎖在 `~/.local/state/jcv-podcast-login.lock`。
 - 設定程式的 stdout 和 stderr 一律不轉印，只回報結束碼。
-- 還沒解決的情況：課程寫入成功、PD 寫入時才失敗，兩邊密碼會暫時不同。兩邊的設定程式都不支援復原，所以用同一個密碼再跑一次就會修好，結果行也會寫「用同一個密碼整個重跑」。
+- 設定程式本身不可以是連結，只有上層的 `current` 可以；macOS 上檔案和每層資料夾都不可以有允許寫入的 ACL。
+- 還沒解決的情況：課程寫入成功、PD 寫入時才失敗或逾時，兩邊密碼會暫時不同。兩邊的設定程式都不支援復原，所以結果會多一行「注意：課程 已經是新密碼…」，照著用同一個密碼再跑一次就會補齊；這段時間舊帳密在兩邊都照常能用。
+- CD 的 healthcheck 只跑 `--self-test`（用替身），不碰真的帳密檔。課程那邊裝好後，由 t8 用 `--status` 確認顯示「已裝」，這一步才算驗收。
 
 ## 退回
 - 程式：CD rollback 指回上一版；這是第一版，沒有上一版，要停用就刪掉 `podcast-login/current` 連結。
