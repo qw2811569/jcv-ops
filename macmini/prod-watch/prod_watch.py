@@ -7,16 +7,22 @@ Compatible with macOS /usr/bin/python3 -I (Python 3.9+ standard library only).
 """
 
 import argparse
-from datetime import datetime, timedelta, timezone
+from collections import deque
+from datetime import date, datetime, timedelta, timezone
+import errno
+import hashlib
 import http.client
 import json
+import math
 import os
 from pathlib import Path
 import re
+import secrets
 import socket
 import stat
 import subprocess
 import sys
+import time
 import urllib.parse
 
 def _default_config_path(script_path=None):
@@ -31,12 +37,41 @@ def _default_config_path(script_path=None):
     return sibling
 
 
+MIB = 1024 ** 2
 GIB = 1024 ** 3
 DEFAULT_CONFIG_PATH = _default_config_path()
 MAX_ATTEMPT_FILES = 8192
 MAX_LAUNCH_FILES = 8192
 MAX_TELEGRAM_TEXT = 3900
 MAX_TELEGRAM_RESPONSE = 64 * 1024
+HYGIENE_REPO_MARKERS = frozenset({".git", "node_modules", ".venv", "package.json"})
+HYGIENE_STATE_SCHEMA = "jcv.prod-watch-hygiene/v1"
+MAX_HYGIENE_ERRORS = 20
+DEFAULT_HYGIENE_THROTTLE_SECONDS = 86400.0
+WORKER_STUCK_STATE_SCHEMA = "jcv.prod-watch-worker-stuck/v1"
+TAIPEI_TZ = timezone(timedelta(hours=8))
+HC_ALLOWED_VERBS = frozenset({"ls", "get", "send", "server status"})
+ALLOWED_COORDINATOR_AGENTS = frozenset({"claude-code", "codex", "antigravity"})
+ALLOWED_COORDINATOR_STATUS_STATES = frozenset({"idle", "working", "done"})
+ALLOWED_COORDINATOR_FG_NAMES = frozenset({"claude", "codex", "agy"})
+SEMVER_FG_NAME_RE = re.compile(r"^\d+\.\d+\.\d+$")
+SHELL_PROCESS_NAMES = frozenset(
+    {"zsh", "bash", "sh", "fish", "nu", "tcsh", "csh", "ksh", "dash", "pwsh", "powershell"}
+)
+HC_LS_GET_TIMEOUT_SECONDS = 10.0
+HC_SEND_TIMEOUT_SECONDS = 90.0
+WORKER_STUCK_DETECT_BUDGET_SECONDS = 30.0
+WORKER_STUCK_TOTAL_BUDGET_SECONDS = 180.0
+WORKER_STUCK_CONSECUTIVE_FAIL_THRESHOLD = 4
+WORKER_STUCK_MAX_PARENT_HOPS = 5
+WORKER_STUCK_MAX_EVENTS = 500
+WORKER_STUCK_MAX_ERRORS = 20
+HC_ADDR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}$")
+HC_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
+HC_TASK_LABEL_RE = re.compile(r"^[A-Za-z0-9._/-]{1,120}(?:#[A-Za-z0-9._-]{1,32})?$")
+HC_REPO_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+HC_TICKET_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
+HC_KIND_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
 TELEGRAM_KEYS = ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "TELEGRAM_ALERT_ENABLED")
 TRUTHY_VALUES = frozenset({"1", "true", "yes", "on"})
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
@@ -275,6 +310,726 @@ def sample_caches(now=None, primary_metrics=None, include_system_caches=True):
         "private_tmp_bytes": allocated_bytes(Path("/private/tmp")),
     })
     return row
+
+
+def _normalize_path(raw):
+    return os.path.normpath(os.path.abspath(os.path.expanduser(str(raw))))
+
+
+def _path_matches_prefix(path_str, prefix_str):
+    if prefix_str == os.sep:
+        return path_str.startswith(os.sep)
+    return path_str == prefix_str or path_str.startswith(prefix_str + os.sep)
+
+
+def _is_allowed_path(path_str, allow_prefixes):
+    return any(_path_matches_prefix(path_str, prefix) for prefix in allow_prefixes)
+
+
+def _format_size_bytes(num_bytes):
+    if num_bytes >= GIB:
+        return f"{num_bytes / GIB:.2f} GiB"
+    return f"{num_bytes / MIB:.1f} MiB"
+
+
+def _slugify_temp_root(cfg_entry):
+    raw_name = cfg_entry.get("name")
+    if isinstance(raw_name, str) and raw_name.strip():
+        slug = re.sub(r"[^A-Za-z0-9._-]+", "-", raw_name.strip()).strip("-")
+        if slug:
+            return slug[:48]
+    norm_path = _normalize_path(cfg_entry.get("path", ""))
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", norm_path).strip("-")
+    if not slug:
+        return "root-" + hashlib.sha256(norm_path.encode("utf-8")).hexdigest()[:8]
+    if len(slug) <= 48:
+        return slug
+    parts = [p for p in Path(norm_path).parts if p not in ("", os.sep)]
+    tail = "-".join(parts[-2:]) if parts else "root"
+    tail_slug = re.sub(r"[^A-Za-z0-9._-]+", "-", tail).strip("-") or "root"
+    digest = hashlib.sha256(norm_path.encode("utf-8")).hexdigest()[:6]
+    return f"{tail_slug[:40]}-{digest}"
+
+
+def _is_known_expired(until_raw, now):
+    if not isinstance(until_raw, str) or not until_raw.strip():
+        return True
+    text = until_raw.strip()
+    now_utc = now.astimezone(timezone.utc)
+    if len(text) == 10 and text[4:5] == "-" and text[7:8] == "-":
+        try:
+            until_date = date.fromisoformat(text)
+        except ValueError:
+            return True
+        return now_utc.date() > until_date
+    dt = parse_iso_utc(text)
+    if dt is None:
+        return True
+    return now_utc > dt
+
+
+def _record_hygiene_error(errors, path_str, exc):
+    if len(errors) < MAX_HYGIENE_ERRORS:
+        errors.append(f"{path_str}: {type(exc).__name__}")
+
+
+def _hygiene_config_hash(hygiene_cfg):
+    payload = json.dumps(hygiene_cfg, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _require_hygiene_list(hygiene_cfg, key):
+    if key not in hygiene_cfg:
+        return []
+    val = hygiene_cfg[key]
+    if not isinstance(val, list):
+        raise ValueError(f"hygiene.{key} must be a list")
+    return val
+
+
+def _issues_from_active(prev_active_issues, exclude_keys=("hygiene:scan_stale", "hygiene:config_error")):
+    out = []
+    if not isinstance(prev_active_issues, dict):
+        return out
+    for key in sorted(prev_active_issues.keys()):
+        if not isinstance(key, str) or not key.startswith("hygiene:") or key in exclude_keys:
+            continue
+        info = prev_active_issues.get(key)
+        if isinstance(info, dict):
+            summary = info.get("last_summary")
+            out.append(
+                make_issue(
+                    key,
+                    "hygiene",
+                    summary if isinstance(summary, str) and summary else key,
+                    "carried from active_issues",
+                )
+            )
+    return out
+
+
+def _scan_repo_roots(hygiene_cfg, now, deadline, monotonic_fn=time.monotonic):
+    repo_roots = _require_hygiene_list(hygiene_cfg, "repo_roots")
+    allow_raw = _require_hygiene_list(hygiene_cfg, "repo_allow")
+    known_raw = _require_hygiene_list(hygiene_cfg, "repo_known")
+
+    allow_prefixes = tuple(sorted({_normalize_path(p) for p in allow_raw if isinstance(p, str) and p.strip()}))
+    known_entries = []
+    for item in known_raw:
+        if not isinstance(item, dict) or not item.get("path"):
+            continue
+        known_entries.append({
+            "path": _normalize_path(item["path"]),
+            "until": item.get("until", ""),
+            "reason": str(item.get("reason", "")),
+        })
+    known_entries.sort(key=lambda entry: -len(entry["path"]))
+
+    visited_rem_depth = {}
+    seen_hits = {}
+    errors = []
+    error_count = 0
+    timed_out = False
+    roots_scanned = 0
+
+    for root_spec in repo_roots:
+        if monotonic_fn() >= deadline:
+            timed_out = True
+            break
+        if not isinstance(root_spec, dict) or not root_spec.get("path"):
+            continue
+        root_norm = _normalize_path(root_spec["path"])
+        max_depth = max(0, int(root_spec.get("max_depth", root_spec.get("depth", 2))))
+        if _is_allowed_path(root_norm, allow_prefixes):
+            continue
+        try:
+            st_root = os.lstat(root_norm)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            error_count += 1
+            _record_hygiene_error(errors, root_norm, exc)
+            continue
+        if stat.S_ISLNK(st_root.st_mode) or not stat.S_ISDIR(st_root.st_mode):
+            continue
+        root_dev = st_root.st_dev
+        roots_scanned += 1
+
+        stack = [(root_norm, 0)]
+        while stack:
+            if monotonic_fn() >= deadline:
+                timed_out = True
+                break
+            cur_dir, depth = stack.pop()
+            rem = max_depth - depth
+            if visited_rem_depth.get(cur_dir, -1) >= rem:
+                continue
+            if _is_allowed_path(cur_dir, allow_prefixes):
+                continue
+            visited_rem_depth[cur_dir] = rem
+
+            found_markers = set()
+            subdirs = []
+            try:
+                with os.scandir(cur_dir) as it:
+                    for entry in it:
+                        if monotonic_fn() >= deadline:
+                            timed_out = True
+                            break
+                        is_marker = entry.name in HYGIENE_REPO_MARKERS
+                        if not is_marker and depth >= max_depth:
+                            continue
+                        try:
+                            est = entry.stat(follow_symlinks=False)
+                        except OSError as exc:
+                            error_count += 1
+                            _record_hygiene_error(errors, entry.path, exc)
+                            continue
+                        if stat.S_ISLNK(est.st_mode):
+                            continue
+                        if is_marker:
+                            found_markers.add(entry.name)
+                        if depth < max_depth and stat.S_ISDIR(est.st_mode) and est.st_dev == root_dev and not is_marker:
+                            child_norm = os.path.normpath(entry.path)
+                            if not _is_allowed_path(child_norm, allow_prefixes):
+                                subdirs.append(child_norm)
+            except OSError as exc:
+                error_count += 1
+                _record_hygiene_error(errors, cur_dir, exc)
+                continue
+
+            if timed_out:
+                break
+            if found_markers:
+                seen_hits[cur_dir] = sorted(found_markers)
+                continue
+            if depth < max_depth and subdirs:
+                for sd in sorted(subdirs, reverse=True):
+                    stack.append((sd, depth + 1))
+
+        if timed_out:
+            break
+
+    known_report = []
+    unexpected_hits = []
+    for hit_path in sorted(seen_hits.keys()):
+        markers = seen_hits[hit_path]
+        matched_known = None
+        for k_entry in known_entries:
+            if _path_matches_prefix(hit_path, k_entry["path"]):
+                matched_known = k_entry
+                break
+        if matched_known is not None:
+            expired = _is_known_expired(matched_known["until"], now)
+            known_report.append({
+                "path": hit_path,
+                "markers": markers,
+                "until": matched_known["until"],
+                "reason": matched_known["reason"],
+                "expired": expired,
+            })
+            if expired:
+                unexpected_hits.append({
+                    "path": hit_path,
+                    "markers": markers,
+                    "known_expired": True,
+                    "until": matched_known["until"],
+                })
+        else:
+            unexpected_hits.append({
+                "path": hit_path,
+                "markers": markers,
+                "known_expired": False,
+            })
+
+    issues = []
+    if unexpected_hits:
+        shown = []
+        for item in unexpected_hits[:5]:
+            tag = f" [已過期 {item['until']}]" if item["known_expired"] else ""
+            shown.append(f"{item['path']}{tag}")
+        tail = f" (+{len(unexpected_hits) - 5})" if len(unexpected_hits) > 5 else ""
+        detail_lines = []
+        for item in unexpected_hits:
+            markers_s = ",".join(item["markers"])
+            exp_note = f", known_expired_until={item['until']}" if item["known_expired"] else ""
+            detail_lines.append(f"{item['path']} ({markers_s}{exp_note})")
+        issues.append(
+            make_issue(
+                "hygiene:internal_repos",
+                "hygiene",
+                f"內碟發現 {len(unexpected_hits)} 個未列管 repo/runtime 目錄: {', '.join(shown)}{tail}",
+                "; ".join(detail_lines),
+            )
+        )
+
+    return {
+        "roots_scanned": roots_scanned,
+        "unexpected": unexpected_hits,
+        "known": known_report,
+        "error_count": error_count,
+        "errors": errors,
+        "timed_out": timed_out,
+    }, issues
+
+
+def _scan_temp_roots(hygiene_cfg, now, deadline, monotonic_fn=time.monotonic):
+    temp_roots = _require_hygiene_list(hygiene_cfg, "temp_roots")
+    now_ts = now.timestamp()
+    roots_report = []
+    issues = []
+    errors = []
+    error_count = 0
+    timed_out = False
+
+    for spec in temp_roots:
+        if monotonic_fn() >= deadline:
+            timed_out = True
+            break
+        if not isinstance(spec, dict) or not spec.get("path"):
+            continue
+        root_norm = _normalize_path(spec["path"])
+        min_idle_hours = float(spec.get("min_idle_hours", 48))
+        min_mib = float(spec.get("min_mib", 200))
+        excludes = tuple(str(x) for x in spec.get("exclude", []) if isinstance(x, str) and x)
+        slug = _slugify_temp_root(spec)
+        min_idle_seconds = min_idle_hours * 3600.0
+        cutoff_mtime = now_ts - min_idle_seconds
+        min_bytes = int(round(min_mib * MIB))
+
+        try:
+            st_root = os.lstat(root_norm)
+        except FileNotFoundError:
+            roots_report.append({
+                "name": slug,
+                "path": root_norm,
+                "exists": False,
+                "matched_count": 0,
+                "total_bytes": 0,
+                "top5": [],
+            })
+            continue
+        except OSError as exc:
+            error_count += 1
+            _record_hygiene_error(errors, root_norm, exc)
+            roots_report.append({
+                "name": slug,
+                "path": root_norm,
+                "exists": True,
+                "error": type(exc).__name__,
+                "matched_count": 0,
+                "total_bytes": 0,
+                "top5": [],
+            })
+            continue
+
+        if stat.S_ISLNK(st_root.st_mode) or not stat.S_ISDIR(st_root.st_mode):
+            roots_report.append({
+                "name": slug,
+                "path": root_norm,
+                "exists": False,
+                "matched_count": 0,
+                "total_bytes": 0,
+                "top5": [],
+            })
+            continue
+
+        root_dev = st_root.st_dev
+        matched_items = []
+        try:
+            with os.scandir(root_norm) as it:
+                for entry in it:
+                    if monotonic_fn() >= deadline:
+                        timed_out = True
+                        break
+                    if excludes and any(entry.name.startswith(prefix) for prefix in excludes):
+                        continue
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError as exc:
+                        error_count += 1
+                        _record_hygiene_error(errors, entry.path, exc)
+                        continue
+                    if stat.S_ISLNK(st.st_mode) or st.st_dev != root_dev:
+                        continue
+                    if st.st_mtime >= cutoff_mtime:
+                        continue
+
+                    max_mtime = st.st_mtime
+                    seen_inodes = set()
+                    total_bytes = 0
+                    is_recent = False
+
+                    if not stat.S_ISDIR(st.st_mode) and st.st_nlink > 1:
+                        seen_inodes.add((st.st_dev, st.st_ino))
+                    total_bytes += st.st_blocks * 512
+
+                    if stat.S_ISDIR(st.st_mode):
+                        item_error_count = 0
+                        item_errors = []
+                        queue = deque([entry.path])
+                        while queue:
+                            if monotonic_fn() >= deadline:
+                                timed_out = True
+                                break
+                            cur_dir = queue.popleft()
+                            try:
+                                with os.scandir(cur_dir) as sub_it:
+                                    for se in sub_it:
+                                        if monotonic_fn() >= deadline:
+                                            timed_out = True
+                                            break
+                                        try:
+                                            sst = se.stat(follow_symlinks=False)
+                                        except OSError as exc:
+                                            item_error_count += 1
+                                            _record_hygiene_error(item_errors, se.path, exc)
+                                            continue
+                                        if stat.S_ISLNK(sst.st_mode) or sst.st_dev != root_dev:
+                                            continue
+                                        if sst.st_mtime >= cutoff_mtime:
+                                            is_recent = True
+                                            break
+                                        if sst.st_mtime > max_mtime:
+                                            max_mtime = sst.st_mtime
+                                        if not stat.S_ISDIR(sst.st_mode) and sst.st_nlink > 1:
+                                            inode_key = (sst.st_dev, sst.st_ino)
+                                            if inode_key in seen_inodes:
+                                                continue
+                                            seen_inodes.add(inode_key)
+                                        total_bytes += sst.st_blocks * 512
+                                        if stat.S_ISDIR(sst.st_mode):
+                                            queue.append(se.path)
+                            except OSError as exc:
+                                item_error_count += 1
+                                _record_hygiene_error(item_errors, cur_dir, exc)
+                            if timed_out or is_recent:
+                                break
+                        if not is_recent and item_error_count > 0:
+                            error_count += item_error_count
+                            for err_line in item_errors:
+                                if len(errors) < MAX_HYGIENE_ERRORS:
+                                    errors.append(err_line)
+
+                    if timed_out:
+                        break
+                    if not is_recent and (now_ts - max_mtime) > min_idle_seconds and total_bytes >= min_bytes:
+                        matched_items.append({
+                            "name": entry.name,
+                            "allocated_bytes": total_bytes,
+                            "mib": round(total_bytes / MIB, 1),
+                            "idle_hours": round((now_ts - max_mtime) / 3600.0, 1),
+                        })
+        except OSError as exc:
+            error_count += 1
+            _record_hygiene_error(errors, root_norm, exc)
+            roots_report.append({
+                "name": slug,
+                "path": root_norm,
+                "exists": True,
+                "error": type(exc).__name__,
+                "matched_count": 0,
+                "total_bytes": 0,
+                "top5": [],
+            })
+            continue
+
+        if timed_out:
+            roots_report.append({
+                "name": slug,
+                "path": root_norm,
+                "exists": True,
+                "timed_out": True,
+                "matched_count": len(matched_items),
+                "total_bytes": sum(item["allocated_bytes"] for item in matched_items),
+                "top5": [],
+            })
+            break
+
+        matched_items.sort(key=lambda item: (-item["allocated_bytes"], item["name"]))
+        root_total_bytes = sum(item["allocated_bytes"] for item in matched_items)
+        top5 = matched_items[:5]
+        roots_report.append({
+            "name": slug,
+            "path": root_norm,
+            "exists": True,
+            "matched_count": len(matched_items),
+            "total_bytes": root_total_bytes,
+            "top5": top5,
+        })
+
+        if matched_items:
+            top_text = ", ".join(
+                f"{item['name']} ({_format_size_bytes(item['allocated_bytes'])})"
+                for item in top5
+            )
+            detail_items = ", ".join(
+                f"{item['name']}={_format_size_bytes(item['allocated_bytes'])}@{item['idle_hours']}h"
+                for item in top5
+            )
+            issues.append(
+                make_issue(
+                    f"hygiene:stale_temp:{slug}",
+                    "hygiene",
+                    f"暫存目錄 {root_norm} 有 {len(matched_items)} 項閒置逾 {min_idle_hours:g}h（共 {_format_size_bytes(root_total_bytes)}）; 最大: {top_text}",
+                    f"root={root_norm}, min_idle_hours={min_idle_hours:g}, min_mib={min_mib:g}, total={_format_size_bytes(root_total_bytes)}, top5=[{detail_items}]",
+                )
+            )
+
+    return {
+        "roots": roots_report,
+        "error_count": error_count,
+        "errors": errors,
+        "timed_out": timed_out,
+    }, issues
+
+
+def load_hygiene_state(path):
+    if not path.exists():
+        return None, None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None, f"{path}: unreadable"
+    if not isinstance(data, dict) or data.get("schema") != HYGIENE_STATE_SCHEMA:
+        return None, f"{path}: invalid"
+    return data, None
+
+
+def save_hygiene_state(path, state):
+    temp = path.with_suffix(".tmp")
+    fd = os.open(str(temp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", closefd=False) as stream:
+            stream.write(json.dumps(state, ensure_ascii=False, indent=2) + "\n")
+    finally:
+        os.close(fd)
+    os.chmod(str(temp), 0o600)
+    os.replace(str(temp), str(path))
+
+
+def _valid_issue_list(raw):
+    if not isinstance(raw, list):
+        return []
+    out = []
+    for item in raw:
+        if isinstance(item, dict) and isinstance(item.get("key"), str) and isinstance(item.get("summary"), str):
+            out.append({
+                "key": item["key"],
+                "category": str(item.get("category", "hygiene")),
+                "summary": item["summary"],
+                "detail": str(item.get("detail", "")),
+            })
+    return out
+
+
+def _valid_last_notified_map(raw):
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    for key, val in raw.items():
+        if isinstance(key, str) and key.startswith("hygiene:") and isinstance(val, str):
+            if parse_iso_utc(val) is not None:
+                out[key] = val
+    return out
+
+
+def _seed_hygiene_notified_from_active(prev_active_issues):
+    if not isinstance(prev_active_issues, dict):
+        return {}
+    out = {}
+    for key, info in prev_active_issues.items():
+        if isinstance(key, str) and key.startswith("hygiene:") and isinstance(info, dict):
+            raw_ts = info.get("last_notified_utc")
+            if isinstance(raw_ts, str) and parse_iso_utc(raw_ts) is not None:
+                out[key] = raw_ts
+    return out
+
+
+def _merge_last_notified_maps(base_map, extra_map):
+    merged = dict(base_map or {})
+    for key, raw_ts in (extra_map or {}).items():
+        dt_new = parse_iso_utc(raw_ts)
+        if dt_new is None:
+            continue
+        dt_old = parse_iso_utc(merged.get(key))
+        if dt_old is None or dt_new > dt_old:
+            merged[key] = raw_ts
+    return merged
+
+
+def _prune_last_notified_map(notified_map, now, keep_seconds):
+    out = {}
+    for key, raw_ts in (notified_map or {}).items():
+        dt = parse_iso_utc(raw_ts)
+        if dt is None:
+            continue
+        if (now - dt).total_seconds() <= keep_seconds:
+            out[key] = raw_ts
+    return out
+
+
+def _parse_hygiene_throttle_seconds(hygiene_cfg, strict=True):
+    if not isinstance(hygiene_cfg, dict):
+        return DEFAULT_HYGIENE_THROTTLE_SECONDS
+    raw = hygiene_cfg.get("throttle_seconds", DEFAULT_HYGIENE_THROTTLE_SECONDS)
+    if isinstance(raw, bool):
+        if strict:
+            raise ValueError("hygiene.throttle_seconds must be a number")
+        return DEFAULT_HYGIENE_THROTTLE_SECONDS
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        if strict:
+            raise ValueError("hygiene.throttle_seconds must be a number") from None
+        return DEFAULT_HYGIENE_THROTTLE_SECONDS
+    if val < 0:
+        if strict:
+            raise ValueError("hygiene.throttle_seconds must be non-negative")
+        return DEFAULT_HYGIENE_THROTTLE_SECONDS
+    return val
+
+
+def check_hygiene(config, state_dir, now, check_only=False, monotonic_fn=time.monotonic, prev_active_issues=None):
+    if "hygiene" not in config or config["hygiene"] is None:
+        return None, [], None, []
+    hygiene_cfg = config["hygiene"]
+    if not isinstance(hygiene_cfg, dict):
+        raise ValueError("hygiene must be an object")
+    if hygiene_cfg.get("enabled") is False:
+        return None, [], None, []
+
+    interval_hours = max(0.0, float(hygiene_cfg.get("interval_hours", 6)))
+    interval_seconds = interval_hours * 3600.0
+    max_seconds = max(0.0, float(hygiene_cfg.get("max_seconds", 60)))
+    hygiene_throttle = _parse_hygiene_throttle_seconds(hygiene_cfg, strict=True)
+    notified_keep_seconds = max(hygiene_throttle, DEFAULT_HYGIENE_THROTTLE_SECONDS) * 2.0
+    stale_limit_seconds = 2.0 * interval_seconds
+    cfg_hash = _hygiene_config_hash(hygiene_cfg)
+
+    state_path = state_dir / "hygiene-state.json"
+    prev_state, prev_err = load_hygiene_state(state_path)
+    skipped = [prev_err] if prev_err else []
+    now_iso = format_iso_utc(now)
+
+    if prev_state is not None:
+        prev_complete_issues = _valid_issue_list(prev_state.get("last_complete_issues"))
+        preserved_notified = _valid_last_notified_map(prev_state.get("last_notified_by_key"))
+    else:
+        prev_complete_issues = _issues_from_active(prev_active_issues)
+        preserved_notified = _seed_hygiene_notified_from_active(prev_active_issues)
+    preserved_notified = _prune_last_notified_map(preserved_notified, now, notified_keep_seconds)
+    prev_complete_at = prev_state.get("last_complete_at_utc") if prev_state else None
+    prev_first_incomplete = prev_state.get("first_incomplete_at_utc") if prev_state else None
+
+    if not check_only and prev_state is not None and prev_state.get("config_hash") == cfg_hash:
+        last_attempt_dt = parse_iso_utc(prev_state.get("last_attempt_at_utc"))
+        if last_attempt_dt is not None:
+            elapsed_since = (now - last_attempt_dt).total_seconds()
+            if 0 <= elapsed_since < interval_seconds:
+                prev_incomplete = prev_state.get("last_status") != "complete"
+                issues = list(prev_complete_issues)
+                stale_anchor = parse_iso_utc(prev_complete_at) or parse_iso_utc(prev_first_incomplete)
+                if prev_incomplete and stale_anchor is not None and (now - stale_anchor).total_seconds() > stale_limit_seconds:
+                    stale_hours = round((now - stale_anchor).total_seconds() / 3600.0, 1)
+                    prev_errors = prev_state.get("last_errors") if isinstance(prev_state.get("last_errors"), list) else []
+                    first_reason = prev_errors[0] if prev_errors else ("timeout" if prev_state.get("last_timed_out") else "unknown")
+                    issues.append(
+                        make_issue(
+                            "hygiene:scan_stale",
+                            "hygiene",
+                            f"內碟整潔掃描已超過 {stale_hours:.1f}h 未完整成功（上限 {2 * interval_hours:g}h；原因: {first_reason}）",
+                            f"last_complete_at_utc={prev_complete_at}, first_incomplete_at_utc={prev_first_incomplete}, reason={first_reason}",
+                        )
+                    )
+                cached_report = dict(prev_state.get("last_report")) if isinstance(prev_state.get("last_report"), dict) else {}
+                cached_report["cached"] = True
+                cached_report["incomplete"] = prev_incomplete
+                cached_report["checked_at_utc"] = prev_state.get("last_attempt_at_utc")
+                return cached_report, issues, None, skipped
+
+    start_mono = monotonic_fn()
+    deadline = start_mono + max_seconds
+    repo_report, repo_issues = _scan_repo_roots(hygiene_cfg, now, deadline, monotonic_fn=monotonic_fn)
+    temp_report, temp_issues = _scan_temp_roots(hygiene_cfg, now, deadline, monotonic_fn=monotonic_fn)
+    elapsed_seconds = round(max(0.0, monotonic_fn() - start_mono), 3)
+
+    timed_out = bool(repo_report["timed_out"] or temp_report["timed_out"])
+    total_error_count = repo_report["error_count"] + temp_report["error_count"]
+    all_errors = (repo_report["errors"] + temp_report["errors"])[:MAX_HYGIENE_ERRORS]
+    incomplete = timed_out or total_error_count > 0
+
+    report = {
+        "cached": False,
+        "incomplete": incomplete,
+        "timed_out": timed_out,
+        "elapsed_seconds": elapsed_seconds,
+        "checked_at_utc": now_iso,
+        "last_complete_at_utc": prev_complete_at if incomplete else now_iso,
+        "error_count": total_error_count,
+        "errors": all_errors,
+        "repos": {
+            "roots_scanned": repo_report["roots_scanned"],
+            "unexpected": repo_report["unexpected"],
+            "known": repo_report["known"],
+        },
+        "temp": {
+            "roots": temp_report["roots"],
+        },
+    }
+
+    if not incomplete:
+        scan_issues = repo_issues + temp_issues
+        next_state = {
+            "schema": HYGIENE_STATE_SCHEMA,
+            "config_hash": cfg_hash,
+            "last_attempt_at_utc": now_iso,
+            "last_complete_at_utc": now_iso,
+            "first_incomplete_at_utc": None,
+            "last_status": "complete",
+            "last_timed_out": False,
+            "last_errors": [],
+            "last_complete_issues": scan_issues,
+            "last_notified_by_key": preserved_notified,
+            "last_report": report,
+        }
+        return report, scan_issues, (None if check_only else next_state), skipped
+
+    first_incomplete_at = prev_first_incomplete if (prev_complete_at is None and prev_first_incomplete) else (
+        None if prev_complete_at is not None else now_iso
+    )
+    stale_anchor = parse_iso_utc(prev_complete_at) or parse_iso_utc(first_incomplete_at) or now
+    merged_map = {item["key"]: item for item in prev_complete_issues}
+    for item in repo_issues + temp_issues:
+        merged_map[item["key"]] = item
+    carried_issues = [merged_map[key] for key in sorted(merged_map.keys())]
+    returned_issues = list(carried_issues)
+    if (now - stale_anchor).total_seconds() > stale_limit_seconds:
+        stale_hours = round((now - stale_anchor).total_seconds() / 3600.0, 1)
+        first_reason = all_errors[0] if all_errors else ("timeout" if timed_out else "unknown")
+        returned_issues.append(
+            make_issue(
+                "hygiene:scan_stale",
+                "hygiene",
+                f"內碟整潔掃描已超過 {stale_hours:.1f}h 未完整成功（上限 {2 * interval_hours:g}h；原因: {first_reason}）",
+                f"last_complete_at_utc={prev_complete_at}, first_incomplete_at_utc={first_incomplete_at}, timed_out={timed_out}, errors={total_error_count}, first_error={first_reason}",
+            )
+        )
+
+    next_state = {
+        "schema": HYGIENE_STATE_SCHEMA,
+        "config_hash": cfg_hash,
+        "last_attempt_at_utc": now_iso,
+        "last_complete_at_utc": prev_complete_at,
+        "first_incomplete_at_utc": first_incomplete_at,
+        "last_status": "incomplete",
+        "last_timed_out": timed_out,
+        "last_errors": all_errors,
+        "last_complete_issues": carried_issues,
+        "last_notified_by_key": preserved_notified,
+        "last_report": report,
+    }
+    return report, returned_issues, (None if check_only else next_state), skipped
 
 
 def make_issue(key, category, summary, detail):
@@ -1171,20 +1926,39 @@ def save_watch_state(path, state):
     os.replace(str(temp), str(path))
 
 
-def evaluate_notifications(prev_state, current_issues, now, throttle_seconds):
+def evaluate_notifications(
+    prev_state,
+    current_issues,
+    now,
+    throttle_seconds,
+    hygiene_throttle_seconds=None,
+    hygiene_last_notified=None,
+):
     prev_active = prev_state.get("active_issues", {})
     prev_pending = prev_state.get("pending_recoveries", {})
     current_keys = {issue["key"] for issue in current_issues}
+    hyg_notified_map = hygiene_last_notified if isinstance(hygiene_last_notified, dict) else {}
 
     alerts_to_send = []
     for issue in current_issues:
         key = issue["key"]
+        is_hygiene = isinstance(key, str) and key.startswith("hygiene:")
+        eff_throttle = hygiene_throttle_seconds if (is_hygiene and hygiene_throttle_seconds is not None) else throttle_seconds
+        candidates = []
         prev = prev_active.get(key)
-        if not prev or prev.get("last_notified_utc") is None:
+        if prev and prev.get("last_notified_utc") is not None:
+            dt_prev = parse_iso_utc(prev.get("last_notified_utc"))
+            if dt_prev is not None:
+                candidates.append(dt_prev)
+        if is_hygiene and key in hyg_notified_map:
+            dt_hyg = parse_iso_utc(hyg_notified_map.get(key))
+            if dt_hyg is not None:
+                candidates.append(dt_hyg)
+        if not candidates:
             alerts_to_send.append(issue)
             continue
-        last_dt = parse_iso_utc(prev.get("last_notified_utc"))
-        if last_dt is None or (now - last_dt).total_seconds() >= throttle_seconds:
+        last_dt = max(candidates)
+        if (now - last_dt).total_seconds() >= eff_throttle:
             alerts_to_send.append(issue)
 
     recoveries_to_send = []
@@ -1292,6 +2066,1080 @@ def _dispatch_telegram(tg_env, tg_cfg, text, telegram_sender):
     return ok, ("sent" if ok else res.get("error", "FAILED"))
 
 
+def _is_valid_hc_address(value):
+    return isinstance(value, str) and bool(HC_ADDR_RE.fullmatch(value)) and ".." not in value
+
+
+def _is_valid_hc_name(value):
+    return isinstance(value, str) and bool(HC_NAME_RE.fullmatch(value))
+
+
+def _sanitize_hc_kind(value):
+    if value is None or value == "":
+        return None
+    if isinstance(value, str) and HC_KIND_RE.fullmatch(value):
+        return value
+    return "invalid"
+
+
+def validate_hc_command(args):
+    """Enforce strict verb & argument whitelist for hc subprocess calls."""
+    if not isinstance(args, (list, tuple)) or not args:
+        raise ValueError("hc command args must be a non-empty list")
+    for item in args:
+        if not isinstance(item, str) or not item or "\x00" in item:
+            raise ValueError("hc command argument must be a non-empty string without NUL")
+
+    verb = args[0]
+    if verb == "ls":
+        if list(args) != ["ls", "--json"]:
+            raise ValueError("hc ls only permits ['ls', '--json']")
+        return ("ls",)
+    if verb == "get":
+        if len(args) != 3 or args[2] != "--json" or not _is_valid_hc_address(args[1]):
+            raise ValueError("hc get only permits ['get', '<valid-address>', '--json']")
+        return ("get", args[1])
+    if verb == "send":
+        if len(args) != 3 or not _is_valid_hc_address(args[1]):
+            raise ValueError("hc send only permits ['send', '<valid-address>', '<text>']")
+        text = args[2]
+        if text.startswith("-") or "\n" in text or "\r" in text:
+            raise ValueError("hc send text must be single-line and must not start with '-'")
+        return ("send", args[1])
+    if verb == "server":
+        if list(args) != ["server", "status", "--json"]:
+            raise ValueError("hc server only permits ['server', 'status', '--json']")
+        return ("server", "status")
+    raise ValueError(f"disallowed hc verb: {verb}")
+
+
+def _run_hc(hc_bin, args, timeout, run_cmd=None):
+    validate_hc_command(args)
+    runner = run_cmd or _default_run_cmd
+    return runner([str(hc_bin)] + list(args), timeout)
+
+
+def resolve_hc_socket_path(ws_cfg, env=None):
+    environ = env if env is not None else os.environ
+    if isinstance(ws_cfg, dict) and ws_cfg.get("hc_socket"):
+        return expand_path(ws_cfg["hc_socket"])
+    env_sock = environ.get("HC_SOCKET", "")
+    if isinstance(env_sock, str) and env_sock.strip():
+        return expand_path(env_sock.strip())
+    session = environ.get("HC_SESSION") or "default"
+    xdg_runtime = environ.get("XDG_RUNTIME_DIR", "")
+    if isinstance(xdg_runtime, str) and xdg_runtime.strip():
+        return expand_path(xdg_runtime.strip()) / "herdr-core" / f"{session}.sock"
+    xdg_state = environ.get("XDG_STATE_HOME", "")
+    state_root = expand_path(xdg_state.strip()) if isinstance(xdg_state, str) and xdg_state.strip() else Path.home() / ".local" / "state"
+    return state_root / "herdr-core" / session / f"{session}.sock"
+
+
+def is_hc_core_running(socket_path, timeout=1.0):
+    """Probe herdr-core Unix socket without invoking hc (which auto-starts core on macOS)."""
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(float(timeout))
+        sock.connect(str(socket_path))
+        return "running", None
+    except (FileNotFoundError, ConnectionRefusedError, NotADirectoryError):
+        return "not_running", None
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ECONNREFUSED, errno.ENOTSOCK, errno.ENOTDIR):
+            return "not_running", None
+        return "error", type(exc).__name__
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+def _default_worker_stuck_state():
+    return {
+        "schema": WORKER_STUCK_STATE_SCHEMA,
+        "updated_at_utc": None,
+        "consecutive_failures": 0,
+        "events": {},
+    }
+
+
+def load_worker_stuck_state(path):
+    default = _default_worker_stuck_state()
+    if not path.exists():
+        return default, None
+    try:
+        data = read_regular_json(path)
+    except (OSError, UnicodeDecodeError, ValueError):
+        return default, f"{path}: unreadable"
+    if not isinstance(data, dict) or data.get("schema") != WORKER_STUCK_STATE_SCHEMA:
+        return default, f"{path}: invalid"
+    consec = data.get("consecutive_failures", 0)
+    if isinstance(consec, bool) or not isinstance(consec, int) or consec < 0:
+        consec = 0
+    raw_events = data.get("events")
+    clean_events = {}
+    if isinstance(raw_events, dict):
+        for k, v in raw_events.items():
+            if isinstance(k, str) and isinstance(v, dict):
+                clean_events[k] = dict(v)
+    return {
+        "schema": WORKER_STUCK_STATE_SCHEMA,
+        "updated_at_utc": data.get("updated_at_utc") if isinstance(data.get("updated_at_utc"), str) else None,
+        "consecutive_failures": consec,
+        "events": clean_events,
+    }, None
+
+
+def save_worker_stuck_state(path, state):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(temp), flags, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", closefd=False) as stream:
+            stream.write(json.dumps(state, ensure_ascii=False, indent=2) + "\n")
+    except BaseException:
+        os.close(fd)
+        try:
+            temp.unlink()
+        except OSError:
+            pass
+        raise
+    os.close(fd)
+    try:
+        os.chmod(str(temp), 0o600)
+        os.replace(str(temp), str(path))
+    except BaseException:
+        try:
+            temp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _prune_worker_stuck_events(events, now, repeat_seconds, active_event_keys, prune_inactive):
+    if not isinstance(events, dict):
+        return {}
+    keep_seconds = max(float(repeat_seconds) * 2.0, 7.0 * 86400.0)
+    kept = []
+    for key, info in events.items():
+        if not isinstance(key, str) or not isinstance(info, dict):
+            continue
+        if prune_inactive:
+            if key not in active_event_keys:
+                continue
+        else:
+            seen_dt = (
+                parse_iso_utc(info.get("last_seen_utc"))
+                or parse_iso_utc(info.get("first_seen_utc"))
+                or parse_iso_utc(info.get("coordinator_notified_at_utc"))
+                or parse_iso_utc(info.get("ha_inbox_notified_at_utc"))
+            )
+            if seen_dt is None or (now - seen_dt).total_seconds() > keep_seconds:
+                continue
+        sort_dt = parse_iso_utc(info.get("last_seen_utc")) or now
+        kept.append((sort_dt, key, dict(info)))
+
+    if len(kept) > WORKER_STUCK_MAX_EVENTS:
+        kept.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        kept = kept[:WORKER_STUCK_MAX_EVENTS]
+    return {key: info for _, key, info in kept}
+
+
+def _extract_task_ref(raw_task, cwd=None, coord_where=None):
+    if not isinstance(raw_task, str):
+        return "unknown#unknown"
+    raw_task = raw_task.strip()
+    if not raw_task or not HC_TASK_LABEL_RE.fullmatch(raw_task):
+        return "unknown#unknown"
+    if "#" not in raw_task:
+        return f"{raw_task}#unknown" if HC_REPO_RE.fullmatch(raw_task) else "unknown#unknown"
+
+    raw_prefix, ticket = raw_task.rsplit("#", 1)
+    if not HC_TICKET_RE.fullmatch(ticket):
+        return "unknown#unknown"
+
+    repo = None
+    if raw_prefix.startswith("Volumes-JCV-Projects-app-"):
+        candidate = raw_prefix[len("Volumes-JCV-Projects-app-"):]
+        if HC_REPO_RE.fullmatch(candidate):
+            repo = candidate
+    if repo is None and isinstance(cwd, str) and "/.worktrees/herdr/" in cwd:
+        after = cwd.split("/.worktrees/herdr/", 1)[1]
+        candidate = after.split("/", 1)[0]
+        if HC_REPO_RE.fullmatch(candidate) and (raw_prefix == candidate or raw_prefix.endswith("-" + candidate)):
+            repo = candidate
+    if repo is None and isinstance(coord_where, str) and " / " in coord_where:
+        candidate = coord_where.split(" / ", 1)[0].strip()
+        if HC_REPO_RE.fullmatch(candidate) and (raw_prefix == candidate or raw_prefix.endswith("-" + candidate)):
+            repo = candidate
+    if repo is None and HC_REPO_RE.fullmatch(raw_prefix):
+        repo = raw_prefix
+
+    if repo is None:
+        return "unknown#unknown"
+    return f"{repo}#{ticket}"
+
+
+def _is_agy_terminal(doc, ls_entry):
+    status = doc.get("status")
+    if isinstance(status, dict) and status.get("app") == "antigravity":
+        return True
+    if isinstance(ls_entry, dict) and ls_entry.get("agent") == "antigravity":
+        return True
+    labels = doc.get("labels")
+    if isinstance(labels, dict) and labels.get("herdr.agent") in ("agy", "antigravity"):
+        return True
+    return False
+
+
+def _is_allowed_coordinator_foreground(fg):
+    if not isinstance(fg, dict):
+        return False, "foreground_unrecognized"
+    fg_name = fg.get("name")
+    if not isinstance(fg_name, str) or not fg_name.strip():
+        return False, "foreground_unrecognized"
+    raw_name = fg_name.strip()
+    proc = os.path.basename(raw_name).lstrip("-").lower()
+    if not proc:
+        return False, "foreground_unrecognized"
+
+    argv = fg.get("argv")
+    if not isinstance(argv, list) or not argv or any(not isinstance(item, str) for item in argv):
+        return False, (f"foreground_shell:{proc}" if proc in SHELL_PROCESS_NAMES else "foreground_unrecognized")
+    if not argv[0].strip():
+        return False, (f"foreground_shell:{proc}" if proc in SHELL_PROCESS_NAMES else "foreground_unrecognized")
+
+    if proc in ALLOWED_COORDINATOR_FG_NAMES:
+        return True, "ok"
+    if SEMVER_FG_NAME_RE.fullmatch(raw_name) and os.path.basename(argv[0].strip()).lower() == "claude":
+        return True, "ok"
+    if (
+        proc in SHELL_PROCESS_NAMES
+        and len(argv) == 2
+        and os.path.basename(argv[0].strip()).lstrip("-").lower() in SHELL_PROCESS_NAMES
+        and argv[1].startswith("/")
+        and len(argv[1]) > 1
+        and "\n" not in argv[1]
+        and "\r" not in argv[1]
+        and "\x00" not in argv[1]
+    ):
+        return True, "ok"
+
+    if proc in SHELL_PROCESS_NAMES:
+        return False, f"foreground_shell:{proc}"
+    return False, "foreground_unrecognized"
+
+
+def _qualify_coordinator(coord_doc, ls_entry):
+    if not isinstance(coord_doc, dict) or coord_doc.get("state") != "live":
+        return False, None, "not_live"
+    fg_ok, fg_reason = _is_allowed_coordinator_foreground(coord_doc.get("foreground"))
+    if not fg_ok:
+        return False, None, fg_reason
+
+    status_obj = coord_doc.get("status")
+    if not isinstance(status_obj, dict):
+        return False, None, "no_status"
+
+    raw_app = status_obj.get("app")
+    status_app = raw_app.strip() if isinstance(raw_app, str) and raw_app.strip() else None
+    if status_app is None or status_app not in ALLOWED_COORDINATOR_AGENTS:
+        return False, None, "disallowed_agent"
+
+    for extra_agent in (
+        coord_doc.get("agent"),
+        ls_entry.get("agent") if isinstance(ls_entry, dict) else None,
+    ):
+        if isinstance(extra_agent, str) and extra_agent.strip():
+            if extra_agent.strip() not in ALLOWED_COORDINATOR_AGENTS:
+                return False, None, "disallowed_agent"
+
+    raw_state = status_obj.get("state")
+    status_state = raw_state.strip() if isinstance(raw_state, str) else None
+    if status_state == "blocked":
+        return False, status_app, "coordinator_blocked"
+    if status_state == "error":
+        return False, status_app, "coordinator_error"
+    if status_state not in ALLOWED_COORDINATOR_STATUS_STATES:
+        return False, None, "coordinator_state_invalid"
+
+    return True, status_app, "ok"
+
+
+def _is_hc_not_found(res):
+    if res.returncode == 3:
+        return True
+    for stream_text in (res.stderr, res.stdout):
+        if not isinstance(stream_text, str) or not stream_text.strip():
+            continue
+        try:
+            err_doc = json.loads(stream_text)
+        except ValueError:
+            continue
+        if isinstance(err_doc, dict):
+            err_obj = err_doc.get("error")
+            if isinstance(err_obj, dict) and err_obj.get("kind") == "not_found":
+                return True
+    return False
+
+
+def _hc_get_terminal(hc_bin, addr, cache, deadline, monotonic_fn, run_cmd, budget_err="total_budget_exceeded"):
+    if cache is not None and addr in cache:
+        return cache[addr], None
+    remaining = deadline - monotonic_fn()
+    if remaining <= 0:
+        return None, budget_err
+    timeout = min(HC_LS_GET_TIMEOUT_SECONDS, remaining)
+    try:
+        res = _run_hc(hc_bin, ["get", addr, "--json"], timeout, run_cmd=run_cmd)
+    except subprocess.TimeoutExpired:
+        return None, f"{addr}: get_timeout"
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        return None, f"{addr}: get_{type(exc).__name__}"
+    if res.returncode != 0:
+        if _is_hc_not_found(res):
+            return None, "not_found"
+        return None, f"{addr}: get_exit_{res.returncode}"
+    try:
+        doc = json.loads(res.stdout)
+    except ValueError:
+        return None, f"{addr}: get_invalid_json"
+    if not isinstance(doc, dict):
+        return None, f"{addr}: get_invalid_payload"
+    if cache is not None:
+        cache[addr] = doc
+    return doc, None
+
+
+def _format_coordinator_message(ev):
+    return (
+        f"[prod-watch 自動通知] 施工終端 {ev['address']}（任務 {ev['task']}）"
+        f"已卡在確認狀態約 {ev['stuck_minutes']} 分鐘（主控 {ev['coordinator']}）。"
+        f"本巡檢未替它按任何選項；請執行 hc read {ev['address']} 查看畫面後依主控規則處理，"
+        f"若需 HA 或本人決定請寫入 HA-inbox。"
+    )
+
+
+def _format_ha_inbox_line(now, ev, coord_status, coord_reason_zh):
+    ts_taipei = now.astimezone(TAIPEI_TZ).strftime("%Y-%m-%d %H:%M")
+    kind_label = ev["kind"] if ev["kind"] is not None else "none"
+    problem = f"施工終端卡在確認狀態約 {ev['stuck_minutes']} 分鐘（kind={kind_label}）"
+    addr = ev["address"]
+    coord = ev.get("coordinator")
+    coord_label = coord or ev.get("prev_notified_coord") or ev.get("coordinator_candidate") or "原主控"
+    if coord_status == "sent":
+        advice = f"已通知主控 {coord_label}，請以 hc read {addr} 查看畫面並確認是否需處理"
+    elif coord_status == "already_sent":
+        advice = f"先前已通知主控 {coord_label}，請以 hc read {addr} 查看畫面並確認是否需處理"
+    elif coord_status in ("uncertain", "already_uncertain"):
+        advice = f"通知主控 {coord_label} 逾時（送達狀態不確定，未重送），請以 hc read {addr} 查看畫面並確認是否需處理"
+    elif coord_status == "failed":
+        advice = f"通知主控 {coord_label} 失敗（下輪將重試），請以 hc read {addr} 查看畫面並確認是否需處理"
+    elif coord_status == "deferred":
+        advice = f"通知主控 {coord_label} 延至下輪（本輪時間預算不足），請以 hc read {addr} 查看畫面並確認是否需處理"
+    elif coord_status in ("coordinator_blocked", "coordinator_error"):
+        target_label = ev.get("coordinator_candidate") or "上層主控"
+        state_word = "blocked" if coord_status == "coordinator_blocked" else "error"
+        advice = f"主控 {target_label} 目前也停住了（{state_word}，暫未送出，待主控恢復後下輪補送），請以 hc read {addr} 查看畫面並確認是否需處理"
+    else:
+        advice = f"找不到主控（{coord_reason_zh}），請以 hc read {addr} 查看畫面並確認是否需處理"
+    return f"- {ts_taipei}｜prod-watch（自動）｜{ev['task']} {addr}｜{problem}｜{advice}"
+
+
+def _append_ha_inbox(path, line):
+    if "\n" in line or "\r" in line:
+        raise ValueError("ha_inbox line must be single-line")
+    flags = os.O_RDWR | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("ha_inbox is not a regular file")
+        prefix = ""
+        if st.st_size > 0:
+            last_byte = os.pread(fd, 1, st.st_size - 1)
+            if last_byte != b"\n":
+                prefix = "\n"
+        payload = (prefix + line + "\n").encode("utf-8")
+        view = memoryview(payload)
+        written_total = 0
+        while written_total < len(payload):
+            written = os.write(fd, view[written_total:])
+            if written <= 0:
+                raise OSError("short write to ha_inbox")
+            written_total += written
+    finally:
+        os.close(fd)
+
+
+def _coord_reason_to_zh(reason):
+    mapping = {
+        "parent_cycle": "parent 鏈出現循環",
+        "parent_depth_exceeded": "parent 層數超過上限",
+        "parent_fetch_failed": "讀取上層終端失敗",
+        "parent_gone": "上層終端已不存在",
+        "invalid_parent": "上層終端位址格式不合法",
+        "not_live": "上層終端已非 live",
+        "no_status": "上層終端沒有 AI 狀態回報",
+        "coordinator_blocked": "主控終端目前也停在 blocked",
+        "coordinator_error": "主控終端目前處於 error",
+        "coordinator_state_invalid": "主控終端狀態不完整",
+        "unknown_agent": "上層終端不是合格 AI 助理",
+        "disallowed_agent": "上層終端為非 AI 助理或 shell",
+        "foreground_unrecognized": "上層終端前景非已知 AI 助理",
+    }
+    if isinstance(reason, str) and reason.startswith("foreground_shell:"):
+        return "上層終端目前在 shell 前景"
+    return mapping.get(reason, "無合格 AI 主控終端")
+
+
+def detect_worker_stuck(
+    config,
+    state_dir,
+    now,
+    check_only=False,
+    no_notify=False,
+    monotonic_fn=time.monotonic,
+    hc_run_cmd=None,
+    core_running_fn=None,
+):
+    if "worker_stuck" not in config or config["worker_stuck"] is None:
+        return None
+    ws_cfg = config["worker_stuck"]
+    if not isinstance(ws_cfg, dict):
+        raise ValueError("worker_stuck must be an object")
+    if ws_cfg.get("enabled") is False:
+        return None
+
+    hc_bin = expand_path(ws_cfg.get("hc_bin", "~/.local/bin/hc"))
+    min_minutes = float(ws_cfg.get("min_minutes", 15))
+    repeat_hours = float(ws_cfg.get("repeat_hours", 24))
+    if min_minutes < 0 or repeat_hours < 0 or not math.isfinite(min_minutes) or not math.isfinite(repeat_hours):
+        raise ValueError("worker_stuck min_minutes/repeat_hours must be non-negative finite numbers")
+    raw_kinds = ws_cfg.get("kinds", ["permission", "question"])
+    if not isinstance(raw_kinds, list):
+        raise ValueError("worker_stuck.kinds must be a list")
+    allowed_kinds = {str(k) for k in raw_kinds if isinstance(k, str) and k}
+    ha_inbox_path = expand_path(ws_cfg.get("ha_inbox", "/Volumes/JCV-Projects/tools/handoff/HA-inbox.md"))
+    socket_path = resolve_hc_socket_path(ws_cfg)
+
+    start_mono = monotonic_fn()
+    detect_deadline = start_mono + WORKER_STUCK_DETECT_BUDGET_SECONDS
+    state_path = state_dir / "worker-stuck-state.json"
+    prev_state, prev_err = load_worker_stuck_state(state_path)
+    skipped = [prev_err] if prev_err else []
+
+    errors = []
+    ignored = []
+    below_threshold = []
+    stuck_events = []
+    active_event_keys = set()
+    incomplete = False
+    core_running = False
+    candidates_checked = 0
+    now_ms = now.timestamp() * 1000.0
+    now_iso = format_iso_utc(now)
+    min_ms = min_minutes * 60.0 * 1000.0
+    repeat_seconds = repeat_hours * 3600.0
+
+    def _add_error(msg):
+        if len(errors) < WORKER_STUCK_MAX_ERRORS:
+            errors.append(msg)
+
+    probe_fn = core_running_fn or is_hc_core_running
+    if not os.path.isfile(str(hc_bin)) or not os.access(str(hc_bin), os.X_OK):
+        incomplete = True
+        _add_error("hc_bin_missing_or_not_executable")
+    else:
+        core_state, core_err = probe_fn(socket_path)
+        if core_state == "error":
+            incomplete = True
+            _add_error(f"core_socket_error:{core_err or 'OSError'}")
+        elif core_state == "running":
+            core_running = True
+            remaining = detect_deadline - monotonic_fn()
+            if remaining <= 0:
+                incomplete = True
+                _add_error("detect_budget_exceeded")
+            else:
+                ls_doc = None
+                try:
+                    ls_res = _run_hc(
+                        hc_bin,
+                        ["ls", "--json"],
+                        min(HC_LS_GET_TIMEOUT_SECONDS, remaining),
+                        run_cmd=hc_run_cmd,
+                    )
+                    if ls_res.returncode != 0:
+                        incomplete = True
+                        _add_error(f"hc_ls_exit_{ls_res.returncode}")
+                    else:
+                        ls_doc = json.loads(ls_res.stdout)
+                        if not isinstance(ls_doc, dict) or not isinstance(ls_doc.get("terminals"), list):
+                            incomplete = True
+                            _add_error("hc_ls_invalid_payload")
+                            ls_doc = None
+                except subprocess.TimeoutExpired:
+                    incomplete = True
+                    _add_error("hc_ls_timeout")
+                except (OSError, subprocess.SubprocessError, ValueError) as exc:
+                    incomplete = True
+                    _add_error(f"hc_ls_{type(exc).__name__}")
+
+                if ls_doc is not None:
+                    ls_by_addr = {}
+                    candidates = []
+                    for term in ls_doc["terminals"]:
+                        if not isinstance(term, dict):
+                            continue
+                        addr = term.get("address")
+                        if _is_valid_hc_address(addr):
+                            ls_by_addr[addr] = term
+                        if term.get("state") == "live" and term.get("status") == "blocked":
+                            if not _is_valid_hc_address(addr):
+                                _add_error("invalid_terminal_address")
+                                continue
+                            candidates.append(addr)
+
+                    get_cache = {}
+                    for addr in candidates:
+                        if monotonic_fn() >= detect_deadline:
+                            incomplete = True
+                            _add_error("detect_budget_exceeded")
+                            break
+                        candidates_checked += 1
+                        doc, get_err = _hc_get_terminal(
+                            hc_bin, addr, get_cache, detect_deadline, monotonic_fn, hc_run_cmd, budget_err="detect_budget_exceeded"
+                        )
+                        if get_err == "not_found":
+                            continue
+                        if get_err is not None:
+                            incomplete = True
+                            _add_error(get_err)
+                            continue
+                        if doc.get("state") != "live":
+                            continue
+                        status_obj = doc.get("status")
+                        if not isinstance(status_obj, dict) or status_obj.get("state") != "blocked":
+                            continue
+
+                        raw_parent = doc.get("parent")
+                        if not isinstance(raw_parent, str) or not raw_parent:
+                            continue
+
+                        raw_name = doc.get("name")
+                        if raw_name is not None and not _is_valid_hc_name(raw_name):
+                            _add_error(f"{addr}: invalid_terminal_name")
+
+                        labels = doc.get("labels") if isinstance(doc.get("labels"), dict) else {}
+                        raw_task = labels.get("herdr.task")
+                        seen_task = isinstance(raw_task, str) and bool(raw_task.strip())
+                        task_label_raw = raw_task.strip() if seen_task else None
+                        task_cwd = doc.get("cwd") if seen_task else None
+
+                        visited = {addr}
+                        cur_parent = raw_parent
+                        coord_addr = None
+                        coord_doc = None
+                        coord_reason = "no_coordinator"
+                        parent_fetch_failed = False
+
+                        for _ in range(WORKER_STUCK_MAX_PARENT_HOPS):
+                            if not _is_valid_hc_address(cur_parent):
+                                coord_reason = "invalid_parent"
+                                break
+                            if cur_parent in visited:
+                                coord_reason = "parent_cycle"
+                                break
+                            visited.add(cur_parent)
+
+                            p_doc, p_err = _hc_get_terminal(
+                                hc_bin, cur_parent, get_cache, detect_deadline, monotonic_fn, hc_run_cmd, budget_err="detect_budget_exceeded"
+                            )
+                            if p_err == "not_found":
+                                coord_reason = "parent_gone"
+                                break
+                            if p_err is not None:
+                                incomplete = True
+                                _add_error(p_err)
+                                coord_reason = "parent_fetch_failed"
+                                parent_fetch_failed = True
+                                break
+
+                            p_labels = p_doc.get("labels") if isinstance(p_doc.get("labels"), dict) else {}
+                            p_task = p_labels.get("herdr.task")
+                            p_has_task = isinstance(p_task, str) and bool(p_task.strip())
+                            if p_has_task:
+                                if not seen_task:
+                                    seen_task = True
+                                    task_label_raw = p_task.strip()
+                                    task_cwd = p_doc.get("cwd")
+                                next_parent = p_doc.get("parent")
+                                if not isinstance(next_parent, str) or not next_parent:
+                                    coord_reason = "no_coordinator"
+                                    break
+                                cur_parent = next_parent
+                                continue
+
+                            if seen_task:
+                                coord_addr = cur_parent
+                                coord_doc = p_doc
+                                break
+                            next_parent = p_doc.get("parent")
+                            if not isinstance(next_parent, str) or not next_parent:
+                                break
+                            cur_parent = next_parent
+                        else:
+                            if seen_task:
+                                coord_reason = "parent_depth_exceeded"
+
+                        if not seen_task:
+                            continue
+
+                        raw_kind = status_obj.get("kind")
+                        if raw_kind is None or raw_kind == "":
+                            kind_val = None
+                        elif isinstance(raw_kind, str):
+                            kind_val = raw_kind
+                        else:
+                            ignored.append({"address": addr, "reason": "kind:invalid"})
+                            continue
+
+                        if kind_val == "auth":
+                            ignored.append({"address": addr, "reason": "auth"})
+                            continue
+                        raw_msg = status_obj.get("msg")
+                        if (
+                            _is_agy_terminal(doc, ls_by_addr.get(addr))
+                            and kind_val == "permission"
+                            and isinstance(raw_msg, str)
+                            and raw_msg.strip() == "Approve plan"
+                        ):
+                            ignored.append({"address": addr, "reason": "agy_approve_plan"})
+                            continue
+                        if kind_val is not None and kind_val not in allowed_kinds:
+                            ignored.append({"address": addr, "reason": f"kind:{_sanitize_hc_kind(kind_val)}"})
+                            continue
+
+                        status_ms = doc.get("status_ms")
+                        if (
+                            isinstance(status_ms, bool)
+                            or not isinstance(status_ms, (int, float))
+                            or not math.isfinite(status_ms)
+                            or status_ms <= 0
+                        ):
+                            _add_error(f"{addr}: invalid_status_ms")
+                            continue
+                        if status_ms > now_ms:
+                            _add_error(f"{addr}: future_status_ms")
+                            continue
+
+                        elapsed_ms = now_ms - float(status_ms)
+                        stuck_minutes = int(elapsed_ms // 60000.0)
+                        if elapsed_ms < min_ms:
+                            below_threshold.append(
+                                {
+                                    "address": addr,
+                                    "kind": kind_val,
+                                    "stuck_minutes": stuck_minutes,
+                                }
+                            )
+                            continue
+
+                        status_ms_int = int(status_ms)
+                        event_key = f"{addr}:{status_ms_int}"
+                        active_event_keys.add(event_key)
+
+                        coord_where = None
+                        if isinstance(coord_doc, dict):
+                            c_labels = coord_doc.get("labels") if isinstance(coord_doc.get("labels"), dict) else {}
+                            coord_where = c_labels.get("where")
+                            if not isinstance(coord_where, str) and coord_addr in ls_by_addr:
+                                coord_where = ls_by_addr[coord_addr].get("where")
+                        task_ref = _extract_task_ref(task_label_raw, cwd=task_cwd, coord_where=coord_where)
+
+                        if coord_doc is not None:
+                            coord_qualified, coord_agent, coord_reason = _qualify_coordinator(
+                                coord_doc, ls_by_addr.get(coord_addr)
+                            )
+                        else:
+                            coord_qualified = False
+                            coord_agent = None
+
+                        prev_ev = prev_state["events"].get(event_key, {})
+                        prev_coord_dt = parse_iso_utc(prev_ev.get("coordinator_notified_at_utc"))
+                        prev_ha_dt = parse_iso_utc(prev_ev.get("ha_inbox_notified_at_utc"))
+                        prev_coord_outcome = prev_ev.get("coordinator_last_outcome")
+                        prev_ha_outcome = prev_ev.get("ha_inbox_last_coord_outcome")
+                        ha_stale_for_uncertain = (
+                            prev_coord_outcome == "uncertain"
+                            and prev_ha_outcome in ("failed", "deferred", "coordinator_blocked", "coordinator_error")
+                        )
+                        need_coord = (prev_coord_dt is None) or ((now - prev_coord_dt).total_seconds() >= repeat_seconds)
+                        need_ha_inbox = (
+                            (prev_ha_dt is None)
+                            or ((now - prev_ha_dt).total_seconds() >= repeat_seconds)
+                            or ha_stale_for_uncertain
+                        )
+
+                        stuck_events.append(
+                            {
+                                "event_key": event_key,
+                                "address": addr,
+                                "task": task_ref,
+                                "kind": kind_val,
+                                "status_ms": status_ms_int,
+                                "stuck_minutes": stuck_minutes,
+                                "coordinator": coord_addr if coord_qualified else None,
+                                "coordinator_candidate": coord_addr,
+                                "coordinator_agent": coord_agent,
+                                "coordinator_qualified": coord_qualified,
+                                "coordinator_reason": coord_reason,
+                                "parent_fetch_failed": parent_fetch_failed,
+                                "need_coord": need_coord,
+                                "need_ha_inbox": need_ha_inbox,
+                                "prev_coord_outcome": prev_coord_outcome,
+                                "prev_notified_coord": prev_ev.get("coordinator_notified_addr"),
+                            }
+                        )
+
+    consecutive_failures = (prev_state["consecutive_failures"] + 1) if incomplete else 0
+    issues = []
+    if consecutive_failures >= WORKER_STUCK_CONSECUTIVE_FAIL_THRESHOLD:
+        first_err = errors[0] if errors else "unknown"
+        issues.append(
+            make_issue(
+                "worker_stuck:check_failed",
+                "worker_stuck",
+                f"施工終端卡住巡檢已連續 {consecutive_failures} 輪失敗 ({first_err})",
+                f"consecutive_failures={consecutive_failures}, errors={'; '.join(errors[:5])}",
+            )
+        )
+
+    prune_inactive = core_running and not incomplete
+    working_events = _prune_worker_stuck_events(
+        prev_state.get("events", {}),
+        now,
+        repeat_seconds,
+        active_event_keys,
+        prune_inactive=prune_inactive,
+    )
+    for ev in stuck_events:
+        ekey = ev["event_key"]
+        existing = working_events.get(ekey, {})
+        working_events[ekey] = {
+            "address": ev["address"],
+            "status_ms": ev["status_ms"],
+            "task": ev["task"],
+            "coordinator": ev["coordinator"],
+            "first_seen_utc": existing.get("first_seen_utc") or now_iso,
+            "last_seen_utc": now_iso,
+            "coordinator_notified_at_utc": existing.get("coordinator_notified_at_utc"),
+            "coordinator_last_outcome": existing.get("coordinator_last_outcome"),
+            "coordinator_notified_addr": existing.get("coordinator_notified_addr"),
+            "ha_inbox_notified_at_utc": existing.get("ha_inbox_notified_at_utc"),
+            "ha_inbox_last_coord_outcome": existing.get("ha_inbox_last_coord_outcome"),
+        }
+
+    working_state = {
+        "schema": WORKER_STUCK_STATE_SCHEMA,
+        "updated_at_utc": now_iso,
+        "consecutive_failures": consecutive_failures,
+        "events": working_events,
+    }
+
+    state_writable = True
+    if not check_only and not no_notify:
+        try:
+            save_worker_stuck_state(state_path, working_state)
+        except OSError as exc:
+            state_writable = False
+            _add_error(f"state_write_failed:{type(exc).__name__}")
+            issues.append(
+                make_issue(
+                    "worker_stuck:state_error",
+                    "worker_stuck",
+                    f"worker_stuck 狀態檔無法寫入 ({type(exc).__name__})，已暫停送出卡住通知",
+                    f"path={state_path}, error={type(exc).__name__}",
+                )
+            )
+
+    phase1_elapsed = max(0.0, monotonic_fn() - start_mono)
+    report = {
+        "core_running": core_running,
+        "incomplete": incomplete,
+        "consecutive_failures": consecutive_failures,
+        "candidates_checked": candidates_checked,
+        "stuck_count": len(stuck_events),
+        "stuck": [
+            {
+                "address": ev["address"],
+                "task": ev["task"],
+                "kind": ev["kind"],
+                "stuck_minutes": ev["stuck_minutes"],
+                "coordinator": ev["coordinator"],
+                "coordinator_qualified": ev["coordinator_qualified"],
+                "coordinator_reason": ev["coordinator_reason"],
+                "need_coord": ev["need_coord"],
+                "need_ha_inbox": ev["need_ha_inbox"],
+            }
+            for ev in stuck_events
+        ],
+        "below_threshold": below_threshold,
+        "ignored": ignored,
+        "error_count": len(errors),
+        "errors": errors,
+        "elapsed_seconds": round(phase1_elapsed, 3),
+    }
+
+    return {
+        "report": report,
+        "issues": issues,
+        "stuck_events": stuck_events,
+        "working_state": working_state,
+        "state_writable": state_writable,
+        "phase1_elapsed": phase1_elapsed,
+        "budget_remaining": max(0.0, WORKER_STUCK_TOTAL_BUDGET_SECONDS - phase1_elapsed),
+        "hc_bin": hc_bin,
+        "socket_path": socket_path,
+        "probe_fn": probe_fn,
+        "ha_inbox_path": ha_inbox_path,
+        "state_path": state_path,
+        "skipped": skipped,
+    }
+
+
+def notify_worker_stuck(ws_plan, now, check_only=False, no_notify=False, monotonic_fn=time.monotonic, hc_run_cmd=None):
+    if ws_plan is None:
+        return None
+    report = ws_plan["report"]
+    if check_only or no_notify:
+        return {
+            **report,
+            "notified": [],
+            "notifications_suppressed": bool(no_notify),
+        }
+    if not ws_plan["state_writable"]:
+        return {
+            **report,
+            "notified": [],
+            "state_error": True,
+        }
+
+    phase2_start = monotonic_fn()
+    deadline = phase2_start + ws_plan["budget_remaining"]
+    state = ws_plan["working_state"]
+    state_path = ws_plan["state_path"]
+    hc_bin = ws_plan["hc_bin"]
+    socket_path = ws_plan["socket_path"]
+    probe_fn = ws_plan["probe_fn"]
+    ha_inbox_path = ws_plan["ha_inbox_path"]
+    now_iso = format_iso_utc(now)
+    notified = []
+
+    pending = [ev for ev in ws_plan["stuck_events"] if ev["need_coord"] or ev["need_ha_inbox"]]
+    pending.sort(key=lambda item: (item["status_ms"], item["address"]))
+
+    for ev in pending:
+        remaining = deadline - monotonic_fn()
+        will_attempt_send = bool(ev["need_coord"] and ev["coordinator_qualified"] and ev["coordinator"])
+        ekey = ev["event_key"]
+        ev_state = state["events"].setdefault(
+            ekey,
+            {
+                "address": ev["address"],
+                "status_ms": ev["status_ms"],
+                "task": ev["task"],
+                "coordinator": ev["coordinator"],
+                "first_seen_utc": now_iso,
+                "last_seen_utc": now_iso,
+                "coordinator_notified_at_utc": None,
+                "coordinator_last_outcome": None,
+                "coordinator_notified_addr": ev.get("prev_notified_coord"),
+                "ha_inbox_notified_at_utc": None,
+                "ha_inbox_last_coord_outcome": None,
+            },
+        )
+
+        if will_attempt_send and remaining < HC_SEND_TIMEOUT_SECONDS:
+            report["incomplete"] = True
+            err_tag = "total_budget_exceeded" if remaining <= 0 else "send_budget_deferred"
+            if len(report["errors"]) < WORKER_STUCK_MAX_ERRORS:
+                report["errors"].append(err_tag)
+                report["error_count"] = len(report["errors"])
+            coord_status = "deferred"
+            ev_state["coordinator_last_outcome"] = "deferred"
+        elif will_attempt_send:
+            core_state, core_err = probe_fn(socket_path)
+            if core_state == "not_running":
+                report["core_running"] = False
+                break
+            if core_state == "error":
+                report["incomplete"] = True
+                if len(report["errors"]) < WORKER_STUCK_MAX_ERRORS:
+                    report["errors"].append(f"core_socket_error:{core_err or 'OSError'}")
+                    report["error_count"] = len(report["errors"])
+                coord_status = "failed"
+                ev_state["coordinator_last_outcome"] = "failed"
+            else:
+                fresh_w, w_err = _hc_get_terminal(hc_bin, ev["address"], None, deadline, monotonic_fn, hc_run_cmd)
+                if w_err == "not_found":
+                    continue
+                if w_err is not None:
+                    report["incomplete"] = True
+                    if len(report["errors"]) < WORKER_STUCK_MAX_ERRORS:
+                        report["errors"].append(w_err)
+                        report["error_count"] = len(report["errors"])
+                    coord_status = "failed"
+                    ev_state["coordinator_last_outcome"] = "failed"
+                else:
+                    w_st = fresh_w.get("status")
+                    w_ms = fresh_w.get("status_ms")
+                    if (
+                        fresh_w.get("state") != "live"
+                        or not isinstance(w_st, dict)
+                        or w_st.get("state") != "blocked"
+                        or isinstance(w_ms, bool)
+                        or not isinstance(w_ms, (int, float))
+                        or int(w_ms) != ev["status_ms"]
+                    ):
+                        continue
+
+                    fresh_c, c_err = _hc_get_terminal(hc_bin, ev["coordinator"], None, deadline, monotonic_fn, hc_run_cmd)
+                    if c_err == "not_found":
+                        ev["coordinator"] = None
+                        ev["coordinator_qualified"] = False
+                        ev["coordinator_reason"] = "parent_gone"
+                        ev_state["coordinator"] = None
+                        coord_status = "no_coordinator"
+                        ev_state["coordinator_last_outcome"] = "no_coordinator"
+                    elif c_err is not None:
+                        report["incomplete"] = True
+                        if len(report["errors"]) < WORKER_STUCK_MAX_ERRORS:
+                            report["errors"].append(c_err)
+                            report["error_count"] = len(report["errors"])
+                        coord_status = "failed"
+                        ev_state["coordinator_last_outcome"] = "failed"
+                    else:
+                        c_ok, _, c_reason = _qualify_coordinator(fresh_c, None)
+                        if not c_ok:
+                            if c_reason in ("coordinator_blocked", "coordinator_error"):
+                                ev["coordinator_candidate"] = ev["coordinator"]
+                                ev["coordinator"] = None
+                                ev["coordinator_qualified"] = False
+                                ev["coordinator_reason"] = c_reason
+                                ev_state["coordinator"] = None
+                                coord_status = c_reason
+                                ev_state["coordinator_last_outcome"] = c_reason
+                            else:
+                                ev["coordinator"] = None
+                                ev["coordinator_qualified"] = False
+                                ev["coordinator_reason"] = c_reason
+                                ev_state["coordinator"] = None
+                                coord_status = "no_coordinator"
+                                ev_state["coordinator_last_outcome"] = "no_coordinator"
+                        else:
+                            send_remaining = deadline - monotonic_fn()
+                            if send_remaining < HC_SEND_TIMEOUT_SECONDS:
+                                report["incomplete"] = True
+                                err_tag = "total_budget_exceeded" if send_remaining <= 0 else "send_budget_deferred"
+                                if len(report["errors"]) < WORKER_STUCK_MAX_ERRORS:
+                                    report["errors"].append(err_tag)
+                                    report["error_count"] = len(report["errors"])
+                                coord_status = "deferred"
+                                ev_state["coordinator_last_outcome"] = "deferred"
+                            else:
+                                msg = _format_coordinator_message(ev)
+                                try:
+                                    res = _run_hc(
+                                        hc_bin,
+                                        ["send", ev["coordinator"], msg],
+                                        HC_SEND_TIMEOUT_SECONDS,
+                                        run_cmd=hc_run_cmd,
+                                    )
+                                    if res.returncode == 0:
+                                        coord_status = "sent"
+                                        ev_state["coordinator_notified_at_utc"] = now_iso
+                                        ev_state["coordinator_last_outcome"] = "sent"
+                                        ev_state["coordinator_notified_addr"] = ev["coordinator"]
+                                    else:
+                                        coord_status = "failed"
+                                        ev_state["coordinator_last_outcome"] = "failed"
+                                except subprocess.TimeoutExpired:
+                                    coord_status = "uncertain"
+                                    ev_state["coordinator_notified_at_utc"] = now_iso
+                                    ev_state["coordinator_last_outcome"] = "uncertain"
+                                    ev_state["coordinator_notified_addr"] = ev["coordinator"]
+                                except (OSError, subprocess.SubprocessError, ValueError):
+                                    coord_status = "failed"
+                                    ev_state["coordinator_last_outcome"] = "failed"
+        elif ev["need_coord"]:
+            if ev.get("parent_fetch_failed"):
+                coord_status = "parent_fetch_failed"
+                ev_state["coordinator_last_outcome"] = "failed"
+            elif ev.get("coordinator_reason") in ("coordinator_blocked", "coordinator_error"):
+                coord_status = ev["coordinator_reason"]
+                ev_state["coordinator_last_outcome"] = coord_status
+            else:
+                coord_status = "no_coordinator"
+                ev_state["coordinator_last_outcome"] = "no_coordinator"
+        else:
+            coord_status = "already_uncertain" if ev.get("prev_coord_outcome") == "uncertain" else "already_sent"
+
+        force_ha_update = (
+            not ev.get("parent_fetch_failed")
+            and coord_status in ("uncertain", "no_coordinator")
+            and ev_state.get("ha_inbox_last_coord_outcome")
+            in ("failed", "deferred", "coordinator_blocked", "coordinator_error")
+        )
+        should_write_ha = (ev["need_ha_inbox"] and not ev.get("parent_fetch_failed")) or force_ha_update
+        if should_write_ha:
+            reason_zh = _coord_reason_to_zh(ev.get("coordinator_reason"))
+            line = _format_ha_inbox_line(now, ev, coord_status, reason_zh)
+            try:
+                _append_ha_inbox(ha_inbox_path, line)
+                ha_status = "appended"
+                ev_state["ha_inbox_notified_at_utc"] = now_iso
+                ev_state["ha_inbox_last_coord_outcome"] = coord_status
+            except (OSError, ValueError) as exc:
+                ha_status = f"failed:{type(exc).__name__}"
+        elif ev["need_ha_inbox"] and ev.get("parent_fetch_failed"):
+            ha_status = "deferred_parent_error"
+        else:
+            ha_status = "already_appended"
+
+        state_save_failed = False
+        try:
+            save_worker_stuck_state(state_path, state)
+        except OSError as exc:
+            state_save_failed = True
+            report["incomplete"] = True
+            if len(report["errors"]) < WORKER_STUCK_MAX_ERRORS:
+                report["errors"].append(f"state_save_failed:{type(exc).__name__}")
+                report["error_count"] = len(report["errors"])
+
+        notified.append(
+            {
+                "address": ev["address"],
+                "task": ev["task"],
+                "coordinator": ev["coordinator"],
+                "coordinator_status": coord_status,
+                "ha_inbox_status": ha_status,
+            }
+        )
+        if state_save_failed:
+            break
+
+    total_elapsed = ws_plan["phase1_elapsed"] + max(0.0, monotonic_fn() - phase2_start)
+    report["elapsed_seconds"] = round(total_elapsed, 3)
+    return {
+        **report,
+        "notified": notified,
+    }
+
+
 def run_once(
     config,
     now=None,
@@ -1306,7 +3154,11 @@ def run_once(
     telegram_sender=send_telegram,
     osascript_sender=send_osascript,
     sample_caches_fn=sample_caches,
+    monotonic_fn=time.monotonic,
+    hc_run_cmd=None,
+    core_running_fn=None,
 ):
+    now_was_none = now is None
     now = now or utc_now()
     host_label = config.get("host_label", "mac-mini")
     state_dir = expand_path(config.get("state_dir", "~/Library/Logs/jiucai-disk-watch"))
@@ -1321,7 +3173,6 @@ def run_once(
     prev_state, prev_state_err = load_watch_state(watch_state_path)
     if prev_state_err:
         skipped.append(prev_state_err)
-    report_skipped(skipped)
 
     disk_report, disk_issues = check_disk(
         config,
@@ -1342,13 +3193,74 @@ def run_once(
     http_report, http_issues = check_http(config, connection_factory=connection_factory)
     imap_report, imap_issues = check_imap(config, launchd_report, now)
 
-    all_issues = disk_issues + launchd_issues + http_issues + imap_issues
+    try:
+        hygiene_report, hygiene_issues, next_hygiene_state, hygiene_skipped = check_hygiene(
+            config,
+            state_dir,
+            now,
+            check_only=check_only,
+            monotonic_fn=monotonic_fn,
+            prev_active_issues=prev_state.get("active_issues", {}),
+        )
+        if hygiene_skipped:
+            skipped.extend(hygiene_skipped)
+    except Exception as exc:  # noqa: BLE001
+        hygiene_issues = _issues_from_active(prev_state.get("active_issues", {}))
+        hygiene_issues.append(
+            make_issue(
+                "hygiene:config_error",
+                "hygiene",
+                f"內碟整潔巡檢設定或執行失敗 ({type(exc).__name__})",
+                f"check_hygiene failed: {type(exc).__name__}: {exc}",
+            )
+        )
+        hygiene_report = {
+            "cached": False,
+            "incomplete": True,
+            "timed_out": False,
+            "elapsed_seconds": 0.0,
+            "checked_at_utc": format_iso_utc(now),
+            "error_count": 1,
+            "errors": [f"hygiene: {type(exc).__name__}"],
+        }
+        next_hygiene_state = None
+    try:
+        ws_now = utc_now() if now_was_none else now
+        ws_plan = detect_worker_stuck(
+            config,
+            state_dir,
+            ws_now,
+            check_only=check_only,
+            no_notify=no_notify,
+            monotonic_fn=monotonic_fn,
+            hc_run_cmd=hc_run_cmd,
+            core_running_fn=core_running_fn,
+        )
+        if ws_plan is not None:
+            if ws_plan["skipped"]:
+                skipped.extend(ws_plan["skipped"])
+            ws_issues = ws_plan["issues"]
+        else:
+            ws_issues = []
+    except Exception as exc:  # noqa: BLE001
+        ws_plan = None
+        ws_issues = [
+            make_issue(
+                "worker_stuck:check_failed",
+                "worker_stuck",
+                f"施工終端卡住巡檢設定或執行失敗 ({type(exc).__name__})",
+                f"detect_worker_stuck failed: {type(exc).__name__}: {exc}",
+            )
+        ]
+    report_skipped(skipped)
+
+    all_issues = disk_issues + launchd_issues + http_issues + imap_issues + hygiene_issues + ws_issues
 
     tg_cfg = config.get("telegram", {})
     tg_env = read_telegram_env(tg_cfg.get("env_file", "~/.config/jcv/portfolio-dashboard/portfolio-runtime.env"))
 
     if check_only:
-        return {
+        check_result = {
             "schema": "jcv.prod-watch-check/v1",
             "host": host_label,
             "at_utc": format_iso_utc(now),
@@ -1370,14 +3282,38 @@ def run_once(
             },
             "skipped_records": len(skipped),
         }
+        if hygiene_report is not None:
+            check_result["hygiene"] = hygiene_report
+        if ws_plan is not None:
+            check_result["worker_stuck"] = ws_plan["report"]
+        return check_result
 
     alerting_cfg = config.get("alerting", {})
     throttle_seconds = float(alerting_cfg.get("throttle_seconds", 21600))
     desktop_enabled = bool(alerting_cfg.get("desktop_notify", True))
 
-    alerts_to_send, recoveries_to_send = evaluate_notifications(
-        prev_state, all_issues, now, throttle_seconds
-    )
+    if hygiene_report is not None:
+        hygiene_throttle_seconds = _parse_hygiene_throttle_seconds(config.get("hygiene"), strict=False)
+        prev_hyg_state, _ = load_hygiene_state(state_dir / "hygiene-state.json")
+        if prev_hyg_state is not None:
+            hyg_last_notified = _valid_last_notified_map(prev_hyg_state.get("last_notified_by_key"))
+        else:
+            hyg_last_notified = _seed_hygiene_notified_from_active(prev_state.get("active_issues", {}))
+        alerts_to_send, recoveries_to_send = evaluate_notifications(
+            prev_state,
+            all_issues,
+            now,
+            throttle_seconds,
+            hygiene_throttle_seconds=hygiene_throttle_seconds,
+            hygiene_last_notified=hyg_last_notified,
+        )
+    else:
+        hygiene_throttle_seconds = None
+        prev_hyg_state = None
+        hyg_last_notified = {}
+        alerts_to_send, recoveries_to_send = evaluate_notifications(
+            prev_state, all_issues, now, throttle_seconds
+        )
 
     tg_alert_status = "none"
     tg_recovery_status = "none"
@@ -1410,6 +3346,27 @@ def run_once(
                     "；".join(item["summary"] for item in recoveries_to_send[:3]),
                 )
 
+    if hygiene_report is not None and not no_notify and delivered_alerts:
+        delivered_hyg_keys = [item["key"] for item in alerts_to_send if item["key"].startswith("hygiene:")]
+        if delivered_hyg_keys:
+            now_iso = format_iso_utc(now)
+            updated_notified = _merge_last_notified_maps(
+                hyg_last_notified,
+                {k: now_iso for k in delivered_hyg_keys},
+            )
+            keep_seconds = max(hygiene_throttle_seconds, DEFAULT_HYGIENE_THROTTLE_SECONDS) * 2.0
+            updated_notified = _prune_last_notified_map(updated_notified, now, keep_seconds)
+            if next_hygiene_state is not None:
+                next_hygiene_state["last_notified_by_key"] = updated_notified
+            elif prev_hyg_state is not None:
+                next_hygiene_state = dict(prev_hyg_state)
+                next_hygiene_state["last_notified_by_key"] = updated_notified
+            else:
+                next_hygiene_state = {
+                    "schema": HYGIENE_STATE_SCHEMA,
+                    "last_notified_by_key": updated_notified,
+                }
+
     next_state = apply_delivery_outcome(
         prev_state,
         all_issues,
@@ -1429,11 +3386,33 @@ def run_once(
         temp_sample.write_text(json.dumps(disk_report["sample"], ensure_ascii=False) + "\n", encoding="utf-8")
         temp_sample.replace(sample_state_path)
         save_watch_state(watch_state_path, next_state)
+        if next_hygiene_state is not None:
+            save_hygiene_state(state_dir / "hygiene-state.json", next_hygiene_state)
     except OSError as exc:
         print(f"prod-watch: could not record state: {type(exc).__name__}", file=sys.stderr)
 
+    ws_run_report = None
+    if ws_plan is not None:
+        try:
+            ws_notify_now = utc_now() if now_was_none else now
+            ws_run_report = notify_worker_stuck(
+                ws_plan,
+                ws_notify_now,
+                check_only=check_only,
+                no_notify=no_notify,
+                monotonic_fn=monotonic_fn,
+                hc_run_cmd=hc_run_cmd,
+            )
+        except Exception as exc:  # noqa: BLE001
+            ws_run_report = {
+                **ws_plan["report"],
+                "incomplete": True,
+                "error_count": ws_plan["report"]["error_count"] + 1,
+                "errors": (ws_plan["report"]["errors"] + [f"notify_{type(exc).__name__}"])[:WORKER_STUCK_MAX_ERRORS],
+            }
+
     data_vol = disk_report["volumes"][0] if disk_report["volumes"] else {}
-    return {
+    run_result = {
         "schema": "jcv.prod-watch-run/v1",
         "host": host_label,
         "at_utc": format_iso_utc(now),
@@ -1451,6 +3430,19 @@ def run_once(
         },
         "skipped_records": len(skipped),
     }
+    if hygiene_report is not None:
+        run_result["hygiene"] = {
+            "cached": hygiene_report["cached"],
+            "incomplete": hygiene_report["incomplete"],
+            "elapsed_seconds": hygiene_report.get("elapsed_seconds"),
+            "error_count": hygiene_report.get("error_count", 0),
+            "errors": hygiene_report.get("errors", [])[:5],
+            "unexpected_repos": len(hygiene_report.get("repos", {}).get("unexpected", [])),
+            "known_repos": len(hygiene_report.get("repos", {}).get("known", [])),
+        }
+    if ws_run_report is not None:
+        run_result["worker_stuck"] = ws_run_report
+    return run_result
 
 
 def report_skipped(skipped):
@@ -1462,7 +3454,7 @@ def report_skipped(skipped):
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Read-only mac-mini production watcher")
     parser.add_argument("--config", default=str(DEFAULT_CONFIG_PATH), help="Path to config.json")
-    parser.add_argument("--check", action="store_true", help="Read-only inspection without writing state or notifying")
+    parser.add_argument("--check", "--check-only", dest="check", action="store_true", help="Read-only inspection without writing state or notifying")
     parser.add_argument("--trend", action="store_true", help="Read-only 24h disk cache trend comparison")
     parser.add_argument("--no-notify", action="store_true", help="Write state/samples without sending notifications")
     parser.add_argument("--fail-on-issue", action="store_true", help="Exit 1 when active issues are found with --check")

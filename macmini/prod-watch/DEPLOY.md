@@ -280,3 +280,164 @@ launchctl print "gui/$UID_NUM/com.jiucai.mac-disk-watch" | grep -E 'state =|last
 後續若停用或新增正式排程，請先經 `jcv-ops` 的 PR 審核更新 `macmini/prod-watch/config.json`；待程式碼經 CD 切換後，由 HA 比對 `current/config.default.json` 並更新 `/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/config.json`，無需改動 launchd plist。
 
 > **備註**：此變更僅用於驗證 Shepherdr `agy-remote` 端到端流程（JO-8），不影響任何既有部署步驟與排程設定。
+
+---
+
+## 內碟整潔巡檢（hygiene）設定更新與退回
+
+### 行為與安全邊界
+
+1. **無設定不動作（向後相容）**：`config.json` 未包含 `hygiene` 區塊（或設為 `null`／`"enabled": false`）時，兩條檢查完全略過，輸出與狀態檔行為與既有版本完全相同。換版時因為外部 `/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/config.json` 不被覆寫，**需由 HA 手動合併設定才會啟用**。
+2. **純唯讀、絕不刪檔**：只看目錄／檔名與 `lstat`（不跟隨 symlink、不跨檔案系統、不讀檔案內容），任何情況都不會修改或刪除任何檔案。
+3. **告警 1（內碟 repo / runtime）**：掃描 `repo_roots`（預設 `~/app` 深度 2、`~` 深度 2），真實目錄內含 `.git`、`node_modules`、`.venv`、或 `package.json` 即命中並停止往該分支下探。`repo_allow` 內的前綴會在進入 `scandir` 前剪枝（避免觸發受系統保護目錄權限錯誤）；**為避免 macOS LaunchAgent 觸發 TCC 權限阻擋，預設 `repo_allow` 已排除 `~/Desktop`、`~/Documents`、`~/Downloads`、`~/Movies`、`~/Music`、`~/Pictures`，因此若將 repo 或 runtime 放在上述個人資料夾中，本巡檢不會發現**。`repo_known` 在 `until`（含當日 UTC）前只列於 report 不告警，**到期後（`> until`）自動恢復告警**。
+4. **告警 2（任務結束未清暫存 — 近似判斷）**：巡檢**不查詢 Herdr 票狀態**，而是以第一層項目含所有子孫的「最新 `mtime` 超過 `min_idle_hours`」作為任務已結束的**近似判斷**，並搭配真實配置量（`st_blocks * 512`，同項目內硬連結只計一次）達 `min_mib` 才告警。每個 root 僅出一則 issue（彙整總大小與前 5 大項目）。
+5. **執行成本與失敗處理**：兩條檢查合計每 `interval_hours`（預設 `6` 小時）才實際走訪一次（設定內容變更時會立即重掃），期間沿用 `state_dir/hygiene-state.json`（獨立於 `prod-watch-state.json`，原子寫入 `0600`）。單次掃描總時間上限為 `max_seconds`（預設 `60` 秒）；若超時、遇權限不足或中途消失檔案，report 會標記 `"incomplete": true`、將本輪新命中的項目併入上次完整掃描的 issues 而不誤發「已復原」；若超過 `2 * interval_hours` 仍未完整掃描成功，會加發 `hygiene:scan_stale` 告警（附帶首筆失敗原因）。`--check`／`--check-only` 不寫任何狀態檔，每次都會即時掃描。
+6. **獨立 24 小時告警節流（`hygiene.throttle_seconds`）**：所有 `key` 以 `hygiene:` 開頭的整潔告警預設套用獨立的 **`86400` 秒（24 小時）** 節流（磁碟、launchd、HTTP、IMAP 仍維持 `alerting.throttle_seconds = 21600` 即 6 小時不變）。每個 `key` 最近一次通知成功時間額外保存在 `hygiene-state.json` 的 `last_notified_by_key`（不改動 `prod-watch-state.json` 的 schema），因此**即使該項目中途消失後於 24 小時內再次出現，也不會重複發出告警**；且在 24 小時冷卻期間因節流而**未曾發出告警**的重複出現項目，後續消失時亦**不會**另外發送「已復原」通知（避免只收到復原卻沒看到告警）。只有真實送出通知成功時才會記錄時間；發送失敗會依既有規則於下一輪重試；`--check`／`--check-only` 不寫入任何檔案，`--no-notify` 不會記錄通知時間。
+
+### 正式機啟用／更新步驟（由 HA 執行）
+
+> 請先確認 `current` 已切換至包含 `hygiene` 功能的 release，且與開發端核對過 `repo_allow`（預設已含常見 TCC 個人資料夾與已知 CLI 工具目錄；若本機另有受保護或第三方目錄，請一併核對）。
+
+```sh
+RUNTIME_ROOT=/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch
+CFG="$RUNTIME_ROOT/config.json"
+DEFAULT_CFG="$RUNTIME_ROOT/current/config.default.json"
+
+# 1. 比對外部正式設定與新版預設設定
+diff -u "$CFG" "$DEFAULT_CFG" || true
+
+# 2. 備份正式 config.json（放在 runtime 目錄外或帶時間戳）
+cp -p "$CFG" "$CFG.pre-hygiene.$(date -u +%Y%m%dT%H%M%SZ)"
+
+# 3. 僅從 current/config.default.json 複製 hygiene 區塊寫入外部 config.json（原子替換並保留原權限，不動其他欄位）
+/usr/bin/python3 -I - "$CFG" "$DEFAULT_CFG" <<'PY'
+import json
+import shutil
+import sys
+from pathlib import Path
+
+cfg_path = Path(sys.argv[1])
+def_path = Path(sys.argv[2])
+cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+default_cfg = json.loads(def_path.read_text(encoding="utf-8"))
+if "hygiene" not in default_cfg:
+    raise SystemExit("config.default.json has no hygiene block")
+cfg["hygiene"] = default_cfg["hygiene"]
+tmp = cfg_path.with_suffix(".json.tmp")
+tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+shutil.copymode(str(cfg_path), str(tmp))
+tmp.replace(cfg_path)
+PY
+
+# 4. 以唯讀 --check-only 驗證掃描耗時、errors 與報表內容（零寫入、不送通知）
+/usr/bin/python3 -I -B "$RUNTIME_ROOT/current/prod_watch.py" \
+  --config "$CFG" --check-only
+```
+
+驗收重點：
+- `hygiene.incomplete` 為 `false`、`hygiene.error_count` 為 `0`、`hygiene.elapsed_seconds` 遠小於 `60`。
+- `hygiene.repos.known` 正確列出 `~/app/jcv-podcast`（`until: 2026-12-19`、`expired: false`），且 `hygiene.repos.unexpected` 無已知第三方工具誤報。
+- 等候下一輪 900 秒 LaunchAgent 排程執行完畢後，檢查 `~/Library/Logs/jiucai-disk-watch/hygiene-state.json`（權限 `0600`）內的 `"last_status"` 確實為 `"complete"` 且 `"last_errors"` 為 `[]`（確認 LaunchAgent 背景執行權限與 Terminal 一致、未觸發 macOS TCC 阻擋），並確認 `prod-watch-state.json` 格式維持不變。
+
+### 退回方式（停用 hygiene 或還原設定）
+
+1. **僅停用整潔告警（保留新版程式）**：還原 `.pre-hygiene.*` 備份或移除外部 `config.json` 的 `hygiene` 區塊即可立即完全關閉（不需重開 LaunchAgent）。**注意**：若停用當下仍有進行中的 `hygiene:*` 告警，下一輪排程會視為已清除並發出一則 `[恢復]` 通知（實際目錄並未清除）：
+   ```sh
+   RUNTIME_ROOT=/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch
+   CFG="$RUNTIME_ROOT/config.json"
+   cp -p "$CFG.pre-hygiene.<TIMESTAMP>" "$CFG"
+   # 可選：清除暫存狀態檔
+   rm -f "$HOME/Library/Logs/jiucai-disk-watch/hygiene-state.json"
+   /usr/bin/python3 -I -B "$RUNTIME_ROOT/current/prod_watch.py" --config "$CFG" --check-only
+   ```
+2. **連同程式退回上一版 release**：依本手冊「回退步驟 → 層級 A」執行 `release.py activate` 切回上一版 release 即可。
+
+---
+
+## 施工終端卡住偵測（worker_stuck）設定更新與退回
+
+### 行為與安全邊界
+
+1. **無設定不動作（向後相容）**：`config.json` 未包含 `worker_stuck` 區塊（或設為 `null`／`"enabled": false`）時完全略過，輸出、Telegram 與狀態檔行為與既有版本完全相同。換版時外部 `/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/config.json` 不被覆寫，**需由 HA 手動併入 `worker_stuck` 區塊才會啟用**。
+2. **不自動喚醒 `herdr-core`**：macOS 上直接呼叫 `hc ls` 或 `hc server status` 若 core 未啟動會自動拉起 core，因此 `prod_watch.py` 會先對 `herdr-core` Unix socket 做唯讀連線探測；未執行時視為本輪無終端可查，絕不主動啟動或重啟 core。
+3. **純唯讀＋動詞白名單＋AI 主控驗證**：
+   - 子程序僅允許呼叫 `hc ls --json`、`hc get <address> --json`、`hc send <address> <text>`、`hc server status --json`；**禁止** `--force`、`hc keys`、`hc interrupt`、`hc kill` 等操作。
+   - 只監控有 `parent` 且自己或上層有 `herdr.task` 標籤的施工／審查終端（主控本身不計）；預設 `min_minutes = 15`、`repeat_hours = 24`、`kinds = ["permission", "question"]`（亦包含沒有 `kind` 者；`auth` 與 agy `Approve plan` 只列於 `ignored` 不通知）。
+   - 沿 `parent` 往上最多 5 層（含循環防護）找到第一個無 `herdr.task` 標籤且同時符合下列白名單條件的主控終端，才以 `hc send` 通知：
+     - `state=live`，且 `status` 非 `null`、`status.app`（及若有提供的 `agent`）為 AI 助理（`claude-code`、`codex`、`antigravity`）。
+     - `foreground` 為包含非空 `name` 與全字串 `argv` 的物件，且符合三種已知形狀之一：(1) `name` 為 `claude`、`codex` 或 `agy`；(2) `name` 為 `X.Y.Z` 版本號且 `argv[0]` 檔名為 `claude`；(3) `name` 為 shell 且 `argv` 剛好兩個元素 `[shell, 絕對路徑]`（不帶任何選項、無換行）。其他前景（含互動 `zsh -l`、`-c`、`--rcfile`、`ssh`、`tmux`、`python` 或缺少 `foreground`）一律不合格。
+     - 若合格主控當下 `status.state` 為 `blocked` 或 `error`，不呼叫 `hc send`，於 `HA-inbox.md` 寫明主控也停住，待下輪主控恢復為 `idle`／`working`／`done` 時補送；若找不到合格主控則**絕不呼叫 `hc send`**，於 `HA-inbox.md` 寫明「找不到主控」。
+   - 通知文字嚴格不放終端畫面內容、待執行指令、反引號或 `status.msg`，且位址／標籤均經白名單檢查。
+4. **告警分流與失敗隔離**：
+   - 卡住事件只送合格主控終端（逾時 90 秒）與 `HA-inbox.md`（使用 `O_APPEND|O_NOFOLLOW`、不加 `O_CREAT`，檔尾缺換行先補齊，台北時間格式），**不進 Telegram、不進 `issues`**。
+   - 先送完既有 disk／launchd／http／imap／hygiene 的 Telegram 與桌面通知，再執行 `hc send`，確保不被 `hc send`（最多約 60～90 秒）拖住；偵測階段上限為 **30 秒**（`hc` 卡住時其他告警最多延遲 30 秒），單次 `worker_stuck` 總預算為 **180 秒**。
+   - 狀態獨立存於 `state_dir/worker-stuck-state.json`（`0600` 原子寫入，寫不進去則暫停送出並出 `worker_stuck:state_error`）；`hc` 連續 4 輪失敗才出 `worker_stuck:check_failed` 走既有 Telegram 告警與復原；單次巡檢總預算 180 秒。
+
+### 正式機啟用／更新步驟（由 HA 執行）
+
+> 請先確認 `current` 已切換至包含 `worker_stuck` 功能的 release，且 `/Volumes/JCV-Projects/tools/handoff/HA-inbox.md` 已存在為一般檔案。
+
+```sh
+RUNTIME_ROOT=/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch
+CFG="$RUNTIME_ROOT/config.json"
+DEFAULT_CFG="$RUNTIME_ROOT/current/config.default.json"
+
+# 1. 比對外部正式設定與新版預設設定
+diff -u "$CFG" "$DEFAULT_CFG" || true
+
+# 2. 備份正式 config.json
+cp -p "$CFG" "$CFG.pre-worker-stuck.$(date -u +%Y%m%dT%H%M%SZ)"
+
+# 3. 僅從 current/config.default.json 併入 worker_stuck 區塊（原子替換並保留原權限，不動其他欄位）
+/usr/bin/python3 -I - "$CFG" "$DEFAULT_CFG" <<'PY'
+import json
+import shutil
+import sys
+from pathlib import Path
+
+cfg_path = Path(sys.argv[1])
+def_path = Path(sys.argv[2])
+cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+default_cfg = json.loads(def_path.read_text(encoding="utf-8"))
+if "worker_stuck" not in default_cfg:
+    raise SystemExit("config.default.json has no worker_stuck block")
+cfg["worker_stuck"] = default_cfg["worker_stuck"]
+tmp = cfg_path.with_suffix(".json.tmp")
+tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+shutil.copymode(str(cfg_path), str(tmp))
+tmp.replace(cfg_path)
+PY
+
+# 4. 以唯讀 --check-only 驗證（零寫入、不送任何終端訊息、不寫 HA-inbox）
+/usr/bin/python3 -I -B "$RUNTIME_ROOT/current/prod_watch.py" \
+  --config "$CFG" --check-only
+```
+
+驗收重點：
+- `worker_stuck.incomplete` 為 `false`、`worker_stuck.error_count` 為 `0`、`worker_stuck.core_running` 與實際狀態相符。
+- 等候下一輪 900 秒 LaunchAgent 執行後，確認 `~/Library/Logs/jiucai-disk-watch/worker-stuck-state.json` 權限為 `0600`，且 `prod-watch-state.json` schema 維持不變。
+
+### 退回方式（停用 worker_stuck 或還原設定）
+
+1. **僅停用卡住偵測（保留新版程式）**：移除外部 `config.json` 的 `worker_stuck` 區塊（或還原 `.pre-worker-stuck.*` 備份）即可立即停用，無需重開 LaunchAgent：
+   ```sh
+   RUNTIME_ROOT=/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch
+   CFG="$RUNTIME_ROOT/config.json"
+   /usr/bin/python3 -I - "$CFG" <<'PY'
+   import json
+   import shutil
+   import sys
+   from pathlib import Path
+
+   cfg_path = Path(sys.argv[1])
+   cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+   cfg.pop("worker_stuck", None)
+   tmp = cfg_path.with_suffix(".json.tmp")
+   tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+   shutil.copymode(str(cfg_path), str(tmp))
+   tmp.replace(cfg_path)
+   PY
+   rm -f "$HOME/Library/Logs/jiucai-disk-watch/worker-stuck-state.json"
+   /usr/bin/python3 -I -B "$RUNTIME_ROOT/current/prod_watch.py" --config "$CFG" --check-only
+   ```
+2. **連同程式退回上一版 release**：依本手冊「回退步驟 → 層級 A」執行 `release.py activate` 切回上一版 release 即可。

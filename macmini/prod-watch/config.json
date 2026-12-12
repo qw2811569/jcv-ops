@@ -233,5 +233,81 @@
       "com.q002.mcp-bridge": "待確認是否為正式服務的 INTERNAL_APP（目前指向 ~/app/q002-mcp-bridge）",
       "third_party_agents": "排除 com.adobe.GC.Scheduler-1.0、com.adobe.ccxprocess、com.google.GoogleUpdater.wake"
     }
+  },
+  "hygiene": {
+    "interval_hours": 6,
+    "max_seconds": 60,
+    "throttle_seconds": 86400,
+    "repo_roots": [
+      {
+        "path": "~/app",
+        "max_depth": 2
+      },
+      {
+        "path": "~",
+        "max_depth": 2
+      }
+    ],
+    "repo_allow": [
+      "~/.Trash",
+      "~/.agents",
+      "~/.claude",
+      "~/.codex",
+      "~/.gemini",
+      "~/.local/share/TokenEconomizer",
+      "~/.npm",
+      "~/.nvm",
+      "~/.opencli",
+      "~/.pi",
+      "~/Desktop",
+      "~/Documents",
+      "~/Downloads",
+      "~/Library",
+      "~/Movies",
+      "~/Music",
+      "~/Pictures"
+    ],
+    "repo_known": [
+      {
+        "path": "~/app/jcv-podcast",
+        "until": "2026-12-19",
+        "reason": "舊正式執行版，已排期搬遷退役（見 macmini-internal-app-audit-20261211）"
+      }
+    ],
+    "temp_roots": [
+      {
+        "name": "claude-tmp",
+        "path": "/private/tmp/claude-501/s",
+        "min_idle_hours": 48,
+        "min_mib": 200,
+        "exclude": []
+      },
+      {
+        "name": "jcv-projects-tmp",
+        "path": "/Volumes/JCV-Projects/tmp",
+        "min_idle_hours": 72,
+        "min_mib": 500,
+        "exclude": [
+          "worktree-archive-"
+        ]
+      },
+      {
+        "name": "worker-tmpdir",
+        "path": "/Volumes/JCV-Projects/cache/tmp",
+        "min_idle_hours": 72,
+        "min_mib": 500,
+        "exclude": []
+      }
+    ]
+  },
+  "worker_stuck": {
+    "hc_bin": "~/.local/bin/hc",
+    "min_minutes": 15,
+    "repeat_hours": 24,
+    "kinds": [
+      "permission",
+      "question"
+    ],
+    "ha_inbox": "/Volumes/JCV-Projects/tools/handoff/HA-inbox.md"
   }
 }
