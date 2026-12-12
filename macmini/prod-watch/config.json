@@ -290,6 +290,13 @@
         "exclude": [
           "worktree-archive-"
         ]
+      },
+      {
+        "name": "worker-tmpdir",
+        "path": "/Volumes/JCV-Projects/cache/tmp",
+        "min_idle_hours": 72,
+        "min_mib": 500,
+        "exclude": []
       }
     ]
   },

@@ -44,6 +44,7 @@ def main():
     run([sys.executable, '-B', str(ROOT / 'macmini/tests/test_macmini.py')])
     run([sys.executable, '-B', str(ROOT / 'macmini/mount/test_mount.py')])
     run([sys.executable, '-B', str(ROOT / 'macmini/toolchains/test_toolchains.py')])
+    run([sys.executable, '-B', str(ROOT / 'macmini/worker-tmpdir/test_worker_tmpdir.py')])
     run([sys.executable, '-B', str(ROOT / 'macmini/prod-watch/test_prod_watch.py')])
     run([sys.executable, '-B', str(ROOT / 'macmini/cd-puller/validate_contract.py'),
          str(ROOT / 'deploy/cd.json'),
