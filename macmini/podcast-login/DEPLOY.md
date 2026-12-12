@@ -46,11 +46,11 @@ d=$(mktemp -d) && { scp mac-mini:/Volumes/JCV-Projects/runtime/jcv-ops/podcast-l
 
 ## 寫入失敗時
 
-- 兩邊預檢都通過後，入口在鎖內記下 PD 專用檔 `~/.config/jcv/portfolio-dashboard/login-podcast.scrypt` 的完整內容或「原本沒有檔案」。快照留在記憶體。入口拒絕 symlink、非一般檔、非本帳號擁有或有任何群組／其他人權限的檔案。PD 未裝時只跑課程，略過這項檢查。
+- 兩邊預檢都通過後，入口在鎖內記下 PD 專用檔 `~/.config/jcv/portfolio-dashboard/login-podcast.json`（PD-32 起，PBKDF2-SHA256，t12 12/12 書面確認）的完整內容或「原本沒有檔案」。快照留在記憶體。入口拒絕 symlink、非一般檔、非本帳號擁有或有任何群組／其他人權限的檔案。PD 未裝時只跑課程，略過這項檢查。
 - PD setter 結束後，入口先讀回專用檔。PD 失敗或逾時不跑課程。PD 已寫入但任一邊失敗時，只有專用檔仍符合 PD setter 結束時的內容才會還原。原本沒檔就刪除新檔，有檔則以同目錄的 `0600` 暫存檔寫回、同步後原子替換，再同步目錄並讀回。比對和替換是分開的檔案操作，請避免同時從其他入口改 PD 密碼。
 - 課程 setter 結束碼 2 表示寫入前拒絕。其他失敗（含逾時與 stdout 格式錯誤）會顯示「課程狀態不確定（可能已改成新密碼）」。入口不讀課程共用帳密檔。
 - 看到「PD 還原失敗」或「PD 狀態不確定」就交 t8。t8 先確認兩邊的 setter 都可用，並確認有沒有其他人正在設定或剛完成變更。排除衝突後請本人透過 MacBook 腳本重新輸入同一組密碼，再分別驗證兩站的 `podcast` 登入。若只有課程狀態不確定，也先驗證再認定兩邊已同步。
 
 ## 退回
 - 程式：CD rollback 指回上一版；這是第一版，沒有上一版，要停用就刪掉 `podcast-login/current` 連結。
-- 帳密：照各邊自己的退回步驟。課程：用 `site-tool.mjs credential-remove --realm podcast --user podcast` 刪掉 podcast 那一筆；PD：刪 `~/.config/jcv/portfolio-dashboard/login-podcast.scrypt`。退回後舊帳密照常能用。
+- 帳密：照各邊自己的退回步驟。課程：用 `site-tool.mjs credential-remove --realm podcast --user podcast` 刪掉 podcast 那一筆；PD：刪 `~/.config/jcv/portfolio-dashboard/login-podcast.json`。退回後舊帳密照常能用。
