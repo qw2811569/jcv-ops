@@ -113,53 +113,77 @@ FORWARD_NEGATION_PATTERNS = (
     "不需等本人",
 )
 
-OWNER_RESOLVED_EXACT = (
-    "本人原話",
-    "轉本人同意",
-    "轉本人簽核",
-    "轉本人指示",
+OWNER_RESOLVED_AUTHOR_RE = re.compile(
+    r"^HA\s*轉本人(?:同意|簽核|指示)(?:$|[^後前才再時之以嗎呢？?])"
 )
-OWNER_RESOLVED_PREFIX_RE = re.compile(r"本人已(?:回|同意|核准|准|簽|選|撤回|退回|更正|裁示)")
-OWNER_RESOLVED_PAST_SUFFIX_RE = re.compile(r"本人(?:同意|核准|准|簽|選|撤回|退回|更正|裁示)了")
-OWNER_RESOLVED_GENERIC_RE = re.compile(r"本人(?:同意|核准|退回|撤回|更正|裁示)")
-OWNER_UNFULFILLED_PREFIXES = (
+OWNER_RESOLVED_EXPLICIT_RE = re.compile(
+    r"(?:本人原話|本人已(?:回|同意|核准|准|簽|選|撤回|退回|更正|裁示)|"
+    r"本人(?:同意|核准|准|簽|選|撤回|退回|更正|裁示)了)"
+)
+OWNER_CLAUSE_SPLIT_RE = re.compile(r"[，,；;。！!｜\n：]+|:(?!\d\d)")
+OWNER_CONDITIONAL_BEFORE_CUES = (
+    "若",
+    "如果",
+    "如",
+    "一旦",
+    "萬一",
+    "假如",
+    "假設",
     "等",
-    "取",
-    "要",
     "待",
-    "請",
+    "等候",
+    "等待",
+    "徵求",
+    "徵得",
+    "請示",
+    "請問",
+    "確認",
+    "看",
     "問",
+    "是否",
+    "有無",
+    "有沒有",
     "未",
     "無",
     "沒",
     "須",
     "需",
-    "經",
-    "徵",
-    "若",
-    "如",
+    "要",
+    "取",
     "得",
     "到",
     "過",
     "想",
     "先",
-    "再",
     "會",
     "能",
 )
-OWNER_UNFULFILLED_SUFFIXES = (
-    "後",
-    "前",
-    "才",
-    "再",
-    "時",
-    "之",
-    "以",
-    "的話",
+OWNER_CONDITIONAL_AFTER_START = (
     "嗎",
     "呢",
     "？",
     "?",
+    "後",
+    "前",
+    "才",
+    "再",
+    "就",
+    "時",
+    "的話",
+    "與否",
+    "否",
+    "之",
+    "以",
+    "待",
+    "未",
+)
+OWNER_CONDITIONAL_AFTER_ANY = (
+    "嗎",
+    "呢",
+    "？",
+    "?",
+    "與否",
+    "的話",
 )
 
 AUTHOR_ALIAS_GROUPS: dict[str, tuple[str, ...]] = {
@@ -182,7 +206,7 @@ INLINE_HA_DONE_RE = re.compile(r"→\s*HA\s*已(?:處理|讀)")
 MD_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
 URL_RE = re.compile(r"https?://[^\s｜（）()「」』】、，,；;]+")
 PATH_TOKEN_RE = re.compile(
-    r"(?:~/[^\s｜（）()「」』】、，,；;]+|/Volumes/[^\s｜（）()「」』】、，,；;]+|(?<![\w./-])(?:\.\./|\./)?(?:tools|prod-requests|briefs|handoff|HA-inbox|docs)/[^\s｜（）()「」』】、，,；;]+)"
+    r"(?:~/[^\s｜（）()「」』】、，,；;]+|/Volumes/[^\s｜（）()「」』】、，,；;]+|(?<![\w./-])(?:\.\./)*(?:\./)?(?:tools|prod-requests|briefs|handoff|HA-inbox|docs)/[^\s｜（）()「」』】、，,；;]+)"
 )
 TRAILING_PARENS_RE = re.compile(r"(?:（[^）]*）|\([^)]*\))+\s*$")
 PLACEHOLDER_PATHS = frozenset({"", "-", "—", "(無)", "（無）", "（無檔）", "(無檔)"})
@@ -584,26 +608,32 @@ def is_waiting_for_ha(entry: InboxEntry) -> bool:
     return any(kw in last for kw in REQUEST_KEYWORDS)
 
 
-def _has_owner_resolved(text: str) -> bool:
-    if any(kw in text for kw in OWNER_RESOLVED_EXACT):
+def _has_owner_resolved(ha_entry: InboxEntry) -> bool:
+    if OWNER_RESOLVED_AUTHOR_RE.match(ha_entry.author.strip()):
         return True
-    if OWNER_RESOLVED_PREFIX_RE.search(text) or OWNER_RESOLVED_PAST_SUFFIX_RE.search(text):
-        return True
-    for m in OWNER_RESOLVED_GENERIC_RE.finditer(text):
-        prefix = text[max(0, m.start() - 3) : m.start()].rstrip()
-        suffix = text[m.end() : min(len(text), m.end() + 4)].lstrip()
-        if any(prefix.endswith(bad) for bad in OWNER_UNFULFILLED_PREFIXES):
+    combined = f"{ha_entry.content}｜{ha_entry.last_col}"
+    for clause in OWNER_CLAUSE_SPLIT_RE.split(combined):
+        clause_s = clause.strip()
+        if not clause_s or "?" in clause_s or "？" in clause_s:
             continue
-        if any(suffix.startswith(bad) for bad in OWNER_UNFULFILLED_SUFFIXES):
-            continue
-        return True
+        for m in OWNER_RESOLVED_EXPLICIT_RE.finditer(clause_s):
+            before = clause_s[: m.start()]
+            after = clause_s[m.end() :]
+            after_s = after.lstrip()
+            if any(cue in before for cue in OWNER_CONDITIONAL_BEFORE_CUES):
+                continue
+            if any(after_s.startswith(cue) for cue in OWNER_CONDITIONAL_AFTER_START):
+                continue
+            if any(cue in after for cue in OWNER_CONDITIONAL_AFTER_ANY):
+                continue
+            return True
     return False
 
 
 def _is_forwarded_to_owner(ha_entry: InboxEntry) -> bool:
-    text = f"{ha_entry.author} {ha_entry.content} {ha_entry.last_col}"
-    if _has_owner_resolved(text):
+    if _has_owner_resolved(ha_entry):
         return False
+    text = f"{ha_entry.author} {ha_entry.content} {ha_entry.last_col}"
     cleaned = text
     for neg in FORWARD_NEGATION_PATTERNS:
         cleaned = cleaned.replace(neg, "")

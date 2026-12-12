@@ -69,6 +69,8 @@ class HaPendingUnitTests(unittest.TestCase):
                 "- 2026-12-12 02:15｜t10｜jcv-courses/docs/README.md｜改文件｜請裁",
                 "- 2026-12-12 02:20｜t8｜jcv-ops/docs/README.md｜改維運文件｜請裁",
                 "- 2026-12-12 02:25｜HA｜jcv-ops/docs/README.md｜已核維運｜不用回",
+                "- 2026-12-12 02:30｜t8｜見 ../../tools/briefs/x.md（補件）｜多層相對路徑｜請裁",
+                "- 2026-12-12 02:35｜HA｜/Volumes/JCV-Projects/tools/briefs/x.md｜收到補件｜不用回",
             ]
         )
         now = datetime(2026, 12, 12, 12, 0, tzinfo=TZ_TAIPEI)
@@ -79,7 +81,7 @@ class HaPendingUnitTests(unittest.TestCase):
             ["~/b.md", "jcv-courses/docs/README.md"],
         )
         self.assertEqual(len(cl["waiting_owner"]), 0)
-        self.assertEqual(len(cl["replied"]), 5)
+        self.assertEqual(len(cl["replied"]), 6)
 
     def test_replied_by_author_and_time_variants(self):
         text = "\n".join(
@@ -121,18 +123,33 @@ class HaPendingUnitTests(unittest.TestCase):
         self.assertEqual(len(cl["replied"]), 2)
 
     def test_forwarded_to_owner_vs_negation_vs_owner_resolved(self):
-        text = "\n".join(
+        conditional_phrases = [
+            ("briefs/c01.md", "已轉本人，等本人同意了再合"),
+            ("briefs/c02.md", "已轉本人，若本人同意了就合"),
+            ("briefs/c03.md", "已轉本人，本人同意了嗎"),
+            ("briefs/c04.md", "已轉本人，如本人已同意就合"),
+            ("briefs/c05.md", "已轉本人，確認本人已同意？"),
+            ("briefs/c06.md", "已轉本人，如果本人同意就合"),
+            ("briefs/c07.md", "已轉本人，徵求本人同意"),
+            ("briefs/c08.md", "已轉本人，一旦本人同意"),
+            ("briefs/c09.md", "已轉本人，等候本人同意"),
+            ("briefs/c10.md", "已轉本人，請示本人同意"),
+            ("briefs/c11.md", "已轉本人，本人同意與否"),
+            ("briefs/c12.md", "待轉本人同意後再合"),
+            ("briefs/c13.md", "已轉本人；本人回了 HA 再寫一行"),
+        ]
+        lines = [
+            "- 2026-12-12 02:05｜P3 主控（t11）｜briefs/jp37.md｜4 個 major｜請回 A 或 B，最好 12/13 前",
+            "- 2026-12-12 05:0x｜HA｜briefs/jp37.md｜回 t11 02:05：HA 已轉本人並建議 A｜不用回",
+        ]
+        for idx, (path, phrase) in enumerate(conditional_phrases, 1):
+            req_t = f"05:{idx * 2:02d}"
+            ha_t = f"05:{idx * 2 + 1:02d}"
+            lines.append(f"- 2026-12-12 {req_t}｜t10｜{path}｜問案 {idx}｜請轉本人")
+            lines.append(f"- 2026-12-12 {ha_t}｜HA｜{path}｜回 t10 {req_t}：{phrase}｜不用回")
+
+        lines.extend(
             [
-                "- 2026-12-12 02:05｜P3 主控（t11）｜briefs/jp37.md｜4 個 major｜請回 A 或 B，最好 12/13 前",
-                "- 2026-12-12 05:0x｜HA｜briefs/jp37.md｜回 t11 02:05：HA 已轉本人並建議 A｜不用回",
-                "- 2026-12-12 05:30｜t10｜briefs/jc129.md｜可否合併？｜請轉本人",
-                "- 2026-12-12 05:45｜HA｜briefs/jc129.md｜回 t10 05:30：已轉本人，等本人同意後再合｜不用回",
-                "- 2026-12-12 05:50｜t11｜briefs/jp38.md｜12/15 裝｜請轉本人",
-                "- 2026-12-12 05:55｜HA｜briefs/jp38.md｜回 t11 05:50：已轉本人，12/15 前取本人同意｜不用回",
-                "- 2026-12-12 05:56｜t10｜briefs/jc130.md｜再問｜請轉本人",
-                "- 2026-12-12 05:57｜HA｜briefs/jc130.md｜回 t10 05:56：已轉本人，本人同意後再合｜不用回",
-                "- 2026-12-12 05:58｜t11｜briefs/jp39.md｜徵得嗎｜請轉本人",
-                "- 2026-12-12 05:59｜HA｜briefs/jp39.md｜回 t11 05:58：已轉本人，需徵得本人同意｜不用回",
                 "- 2026-12-12 06:00｜t8｜briefs/jo12.md｜清理磁碟｜請裁 A 或 B",
                 "- 2026-12-12 06:1x｜HA｜briefs/jo12.md｜回 t8 06:00：裁 A，不用等本人｜不用回",
                 "- 2026-12-12 07:00｜t9｜briefs/jsm.md｜要本人簽嗎？｜請轉本人",
@@ -141,17 +158,20 @@ class HaPendingUnitTests(unittest.TestCase):
                 "- 2026-12-12 07:50｜HA｜briefs/pd22.md｜回 t12 07:40：本人已同意｜不用回",
                 "- 2026-12-12 07:52｜t12｜briefs/pd23.md｜也問一下｜請轉本人",
                 "- 2026-12-12 07:55｜HA｜briefs/pd23.md｜回 t12 07:52：本人同意了｜不用回",
+                "- 2026-12-12 07:56｜t12｜briefs/pd24.md｜再問一下｜請轉本人",
+                "- 2026-12-12 07:58｜HA｜briefs/pd24.md｜回 t12 07:56：本人已回「同意」｜不用回",
             ]
         )
         now = datetime(2026, 12, 12, 12, 0, tzinfo=TZ_TAIPEI)
-        res = self._analyze_text(text, now)
+        res = self._analyze_text("\n".join(lines), now)
         cl = res["classified"]
         self.assertEqual(len(cl["pending"]), 0)
+        expected_waiting = ["briefs/jp37.md"] + [p for p, _ in conditional_phrases]
         self.assertEqual(
             [it.entry.raw_path for it in cl["waiting_owner"]],
-            ["briefs/jp37.md", "briefs/jc129.md", "briefs/jp38.md", "briefs/jc130.md", "briefs/jp39.md"],
+            expected_waiting,
         )
-        self.assertEqual(len(cl["replied"]), 4)
+        self.assertEqual(len(cl["replied"]), 5)
 
     def test_ignored_authors_and_non_request_lines(self):
         text = "\n".join(
