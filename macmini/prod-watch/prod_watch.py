@@ -10,6 +10,7 @@ import argparse
 from collections import deque
 from contextlib import contextmanager
 from contextvars import ContextVar
+from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
 import errno
 import fcntl
@@ -977,13 +978,17 @@ def _auto_clean_rules(cfg):
             ):
                 raise ValueError("stale_children requires include patterns")
             idle_hours = _nonnegative_number(spec.get("min_idle_hours"))
+            mtime_depth = spec.get("mtime_depth")
+            if "mtime_depth" in spec and (type(mtime_depth) is not int or mtime_depth < 0):
+                raise ValueError("mtime_depth must be a non-negative integer")
             if name in seen:
                 raise ValueError("duplicate rule name")
         except (ValueError, OverflowError) as exc:
             errors.append(f"{name}: config_error ({exc})")
             continue
         seen.add(name)
-        rules.append({"name": name, "path": path, "kind": kind, "include": patterns, "idle_hours": idle_hours})
+        rules.append({"name": name, "path": path, "kind": kind, "include": patterns,
+                      "idle_hours": idle_hours, "mtime_depth": mtime_depth})
     return rules, errors
 
 
@@ -1034,22 +1039,21 @@ def _open_worktree(root_fd, name):
         os.close(fd)
 
 
-def _clean_item(parent_fd, name, cutoff, dev, check_time):
+def _clean_item(parent_fd, name, cutoff, dev, check_time, mtime_depth=None):
     """Return a verified deletion manifest, or None for a recent item."""
     entries = {}
     inodes = set()
     total = 0
 
-    def visit(fd, leaf, depth):
+    def visit(fd, parent, leaf, depth):
         nonlocal total
         check_time()
         info = os.stat(leaf, dir_fd=fd, follow_symlinks=False)
-        parent = os.fstat(fd)
         if info.st_uid != os.getuid():
             raise PermissionError("entry is owned by another user")
         if info.st_dev != dev:
             raise PermissionError("entry is on another filesystem")
-        if info.st_mtime >= cutoff:
+        if (mtime_depth is None or depth <= mtime_depth) and info.st_mtime >= cutoff:
             return False
         entries[(parent.st_dev, parent.st_ino, leaf)] = info
         inode = (info.st_dev, info.st_ino)
@@ -1062,14 +1066,15 @@ def _clean_item(parent_fd, name, cutoff, dev, check_time):
             raise OSError("directory nesting exceeds inspection limit")
         child_fd = os.open(leaf, DIR_FLAGS, dir_fd=fd)
         try:
-            if not os.path.samestat(info, os.fstat(child_fd)):
+            child_dir = os.fstat(child_fd)
+            if not os.path.samestat(info, child_dir):
                 raise OSError("directory changed during inspection")
             with os.scandir(child_fd) as children:
-                return all(visit(child_fd, child.name, depth + 1) for child in children)
+                return all(visit(child_fd, child_dir, child.name, depth + 1) for child in children)
         finally:
             os.close(child_fd)
 
-    return (entries, total) if visit(parent_fd, name, 0) else None
+    return (entries, total) if visit(parent_fd, os.fstat(parent_fd), name, 0) else None
 
 
 def _guard_clean_removal(event, args):
@@ -1160,7 +1165,7 @@ def _auto_clean_receipt(path):
             os.close(fd)
 
 
-def _clean_rule(rule, report, now, check_time, select_item, deferred):
+def _clean_rule(rule, report, now, check_time, select_item, deferred, trigger_dev):
     errors = report["errors"]
     path = rule["path"]
 
@@ -1173,6 +1178,9 @@ def _clean_rule(rule, report, now, check_time, select_item, deferred):
         root = path.lstat()
         if not stat.S_ISDIR(root.st_mode) or root.st_uid != os.getuid():
             raise PermissionError("rule root must be a real directory owned by the current user")
+        if root.st_dev != trigger_dev:
+            report["skipped"] = "rule root is on another filesystem than the trigger volume"
+            return False
         with _open_directory(path) as root_fd:
             if not os.path.samestat(root, os.fstat(root_fd)):
                 raise PermissionError("rule root changed during inspection")
@@ -1186,7 +1194,7 @@ def _clean_rule(rule, report, now, check_time, select_item, deferred):
                         info = os.stat(leaf, dir_fd=fd, follow_symlinks=False)
                         if not stat.S_ISDIR(info.st_mode):
                             continue
-                    candidate = _clean_item(fd, leaf, cutoff, root.st_dev, check_time)
+                    candidate = _clean_item(fd, leaf, cutoff, trigger_dev, check_time, rule["mtime_depth"])
                     if candidate is not None and select_item(item, fd, candidate):
                         return True
                 except FileNotFoundError:
@@ -1205,7 +1213,7 @@ def _clean_rule(rule, report, now, check_time, select_item, deferred):
     return False
 
 
-def _auto_clean(config, state_dir, now, deadline, monotonic_fn, statvfs_fn, ismount_fn, plan=False):
+def _auto_clean(config, state_dir, now, monotonic_fn, statvfs_fn, ismount_fn, plan=False):
     hygiene = config.get("hygiene") or {}
     cfg = hygiene.get("auto_clean")
     report = {"enabled": False, "dry_run": False, "timed_out": False, "rules": [], "errors": [], "error_count": 0}
@@ -1223,16 +1231,18 @@ def _auto_clean(config, state_dir, now, deadline, monotonic_fn, statvfs_fn, ismo
             raise ValueError("auto_clean requires boolean enabled and dry_run")
         if not shutil.rmtree.avoids_symlink_attacks:
             raise ValueError("shutil.rmtree lacks symlink attack protection")
+        max_seconds = _nonnegative_number(cfg.get("max_seconds", 20))
         rules, config_errors = _auto_clean_rules(cfg)
         report["dry_run"] = cfg.get("dry_run", False)
+        trigger = cfg.get("trigger", {})
+        if not isinstance(trigger, dict):
+            raise ValueError("trigger must be an object")
+        volumes = [v for v in config.get("disk", {}).get("volumes", []) if v.get("name") == trigger.get("volume")]
+        if len(volumes) != 1:
+            raise ValueError("trigger.volume must match exactly one disk volume")
+        volume = volumes[0]
+        volume_path = _absolute_path(volume.get("path"))
         if not plan:
-            trigger = cfg.get("trigger", {})
-            if not isinstance(trigger, dict):
-                raise ValueError("trigger must be an object")
-            volumes = [v for v in config.get("disk", {}).get("volumes", []) if v.get("name") == trigger.get("volume")]
-            if len(volumes) != 1:
-                raise ValueError("trigger.volume must match exactly one disk volume")
-            volume = volumes[0]
             low = _nonnegative_number(trigger.get("free_below_gib"))
             stop = _nonnegative_number(trigger.get("stop_at_free_gib"))
             if stop < low:
@@ -1242,12 +1252,14 @@ def _auto_clean(config, state_dir, now, deadline, monotonic_fn, statvfs_fn, ismo
         rules = []
         config_errors.append(f"auto_clean: config_error ({exc})")
 
-    def check_time():
-        _check_deadline(monotonic_fn, deadline)
-
     started = monotonic_fn()
 
-    def scan(receipt=None):
+    def scan(trigger_dev, receipt=None):
+        deadline = started + max_seconds
+
+        def check_time():
+            _check_deadline(monotonic_fn, deadline)
+
         cooldown_path = state_dir / "auto-clean-state.json" if not plan else None
         cooldowns = {}
         deferred = {}
@@ -1315,7 +1327,7 @@ def _auto_clean(config, state_dir, now, deadline, monotonic_fn, statvfs_fn, ismo
                                 row["partial_items"] = row.get("partial_items", 0) + 1
                                 row["mib"] += sum(progress) / MIB
                                 largest.append({"path": str(path), "bytes": sum(progress)})
-                                report["free_after_gib"] = remeasure()
+                                report["free_after_gib"] = remeasure(trigger_dev)
                             raise
                         row["mib"] += sum(progress) / MIB
                         size = sum(progress)
@@ -1325,11 +1337,11 @@ def _auto_clean(config, state_dir, now, deadline, monotonic_fn, statvfs_fn, ismo
                     if not plan:
                         largest.append({"path": str(path), "bytes": size})
                     if receipt is not None:
-                        report["free_after_gib"] = remeasure()
+                        report["free_after_gib"] = remeasure(trigger_dev)
                         return report["free_after_gib"] >= stop
                     return False
 
-                if _clean_rule(rule, row, now, check_time, select_item, deferred.setdefault(name, set())):
+                if _clean_rule(rule, row, now, check_time, select_item, deferred.setdefault(name, set()), trigger_dev):
                     break
         except TimeoutError:
             report["timed_out"] = True
@@ -1352,13 +1364,18 @@ def _auto_clean(config, state_dir, now, deadline, monotonic_fn, statvfs_fn, ismo
                     cooldowns[name] = (now + timedelta(seconds=max(0, monotonic_fn() - started))).isoformat()
                 save_runtime_state()
 
-    def free_gib():
-        if volume.get("require_mounted") and not ismount_fn(volume["path"]):
+    def trigger_device():
+        if volume.get("require_mounted") and not ismount_fn(str(volume_path)):
             raise OSError("trigger volume is not mounted")
-        return compute_statvfs_metrics(statvfs_fn(volume["path"]))["avail_bytes"] / GIB
+        return volume_path.stat().st_dev
 
-    def remeasure():
+    def free_gib():
+        return compute_statvfs_metrics(statvfs_fn(str(volume_path)))["avail_bytes"] / GIB
+
+    def remeasure(trigger_dev):
         try:
+            if trigger_device() != trigger_dev:
+                raise OSError("trigger volume changed filesystems")
             return free_gib()
         except OSError as exc:
             report["free_after_gib"] = None
@@ -1366,12 +1383,13 @@ def _auto_clean(config, state_dir, now, deadline, monotonic_fn, statvfs_fn, ismo
 
     try:
         if plan and rules:
-            scan()
+            scan(trigger_device())
         elif rules or (not plan and not config_errors):
+            trigger_dev = trigger_device()
             report["free_before_gib"] = report["free_after_gib"] = free_gib()
             if report["free_before_gib"] < low and rules:
                 with _auto_clean_receipt(receipt_path) as receipt:
-                    scan(receipt)
+                    scan(trigger_dev, receipt)
     except (OSError, ValueError) as exc:
         report["errors"].append(f"auto_clean: {type(exc).__name__}: {exc}")
         report["error_count"] += 1
@@ -1407,19 +1425,32 @@ def _auto_clean(config, state_dir, now, deadline, monotonic_fn, statvfs_fn, ismo
     return report, issues
 
 
+def _growth_ignore_key(path):
+    # macOS can expose the same home directory through the Data volume and case variants.
+    return str(path).casefold().removeprefix("/system/volumes/data/").lstrip("/")
+
+
+def _growth_ignored(path, ignores):
+    key = _growth_ignore_key(path)
+    return any(not base or key == base or key.startswith(base + "/") for base in ignores)
+
+
 def _growth_inputs(cfg, auto_cfg, report):
+    ignores = [_growth_ignore_key(expand_path(path)) for path in AUTO_CLEAN_DENY]
+    ignores.extend(_growth_ignore_key(_absolute_path(item["path"])) for item in cfg.get("ignore", []))
     roots = {}
     for spec in cfg.get("roots", []):
         path = _absolute_path(spec["path"])
         depth = spec["depth"]
         if type(depth) is not int or depth < 1:
             raise ValueError("growth root depth must be a positive integer")
+        if _growth_ignored(path, ignores):
+            continue
         try:
             with _open_directory(path) as fd:
                 roots[path] = (depth, os.fstat(fd).st_dev)
         except OSError as exc:
             _record_hygiene_error(report["errors"], str(path), exc)
-    ignores = [_absolute_path(item["path"]) for item in cfg.get("ignore", [])]
     rules = []
     if isinstance(auto_cfg, dict) and auto_cfg.get("enabled") is True and shutil.rmtree.avoids_symlink_attacks:
         validated, _ = _auto_clean_rules(auto_cfg)
@@ -1433,9 +1464,7 @@ def _growth_inputs(cfg, auto_cfg, report):
     return roots, ignores, rules
 
 
-def _growth_excluded(path, info, ignores, rules):
-    if any(base == path or base in path.parents for base in ignores):
-        return True
+def _growth_covered_by_rule(path, info, rules):
     for rule in rules:
         if rule["path"] not in path.parents:
             continue
@@ -1488,15 +1517,18 @@ def _growth_sample(path, frame, info, state, now, window, threshold):
 
 
 def _growth_scan(roots, ignores, rules, state, now, window, threshold, check_time, report):
-    """Walk each filesystem once, keeping the unfinished directory stack in state."""
+    """Queue first-level directories separately and keep the unfinished stack in state."""
     progress = state["progress"]
+    scan_roots = progress["roots"]
     pending = progress["pending"]
     frames = progress["stack"]
 
     def measure(path, fd, index, dev):
         check_time()
         info = os.fstat(fd)
-        identity = [info.st_dev, info.st_ino, info.st_mtime_ns]
+        identity = [info.st_dev, info.st_ino]
+        if index:
+            identity.append(info.st_mtime_ns)
         if index == len(frames) or frames[index]["identity"] != identity or frames[index]["path"] != str(path):
             del frames[index:]
             frames.append({
@@ -1515,15 +1547,17 @@ def _growth_scan(roots, ignores, rules, state, now, window, threshold, check_tim
 
         with os.scandir(fd) as entries:
             for entry in entries:
-                check_time()
                 if entry.name in done:
                     continue
                 child = path / entry.name
+                if _growth_ignored(child, ignores):
+                    continue
+                check_time()
                 try:
                     child_info = entry.stat(follow_symlinks=False)
                     if (
                         child_info.st_dev == dev and not stat.S_ISLNK(child_info.st_mode)
-                        and not _growth_excluded(child, child_info, ignores, rules)
+                        and not _growth_covered_by_rule(child, child_info, rules)
                     ):
                         if stat.S_ISDIR(child_info.st_mode):
                             child_fd = os.open(entry.name, DIR_FLAGS, dir_fd=fd)
@@ -1553,14 +1587,47 @@ def _growth_scan(roots, ignores, rules, state, now, window, threshold, check_tim
         del frames[index:]
         return frame["bytes"], frame["incomplete"]
 
-    while pending:
+    def discover(path, fd, dev):
+        seen = set(progress["seen"])
+        with os.scandir(fd) as entries:
+            for entry in entries:
+                child = path / entry.name
+                if entry.name in seen or _growth_ignored(child, ignores):
+                    continue
+                check_time()
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                    if info.st_dev == dev and stat.S_ISDIR(info.st_mode) and not _growth_covered_by_rule(child, info, rules):
+                        pending.append([str(child), dev])
+                except OSError as exc:
+                    _record_hygiene_error(report["errors"], str(child), exc)
+                progress["seen"].append(entry.name)
+
+    while scan_roots:
         check_time()
-        path = Path(pending[0])
+        path = Path(scan_roots[0])
         try:
             with _open_directory(path) as fd:
                 info = os.fstat(fd)
-                if path in roots and info.st_dev == roots[path][1] and not _growth_excluded(path, info, ignores, rules):
-                    measure(path, fd, 0, info.st_dev)
+                if path in roots and info.st_dev == roots[path][1] and not _growth_covered_by_rule(path, info, rules):
+                    discover(path, fd, info.st_dev)
+        except TimeoutError:
+            raise
+        except OSError as exc:
+            _record_hygiene_error(report["errors"], str(path), exc)
+        scan_roots.pop(0)
+        progress["seen"].clear()
+
+    while pending:
+        check_time()
+        name, dev = pending[0]
+        path = Path(name)
+        try:
+            if not _growth_ignored(path, ignores):
+                with _open_directory(path) as fd:
+                    info = os.fstat(fd)
+                    if info.st_dev == dev and not _growth_covered_by_rule(path, info, rules):
+                        measure(path, fd, 0, dev)
         except TimeoutError:
             raise
         except OSError as exc:
@@ -1577,7 +1644,10 @@ def _growth_watch(hygiene, prior, now, deadline, monotonic_fn, start_scan):
     report = {"sampled": 0, "pending": False, "errors": []}
     try:
         auto_cfg = hygiene.get("auto_clean")
-        signature = _hygiene_config_hash({"growth": cfg, "auto_clean": auto_cfg})
+        # Old totals and alert clues may contain paths now excluded by policy.
+        signature = _hygiene_config_hash({
+            "growth": cfg, "auto_clean": auto_cfg, "deny": AUTO_CLEAN_DENY, "scan_version": 2,
+        })
         window = timedelta(hours=_nonnegative_number(cfg.get("window_hours", 24)))
         threshold = _nonnegative_number(cfg.get("alert_growth_gib", 1)) * GIB
         state = prior if isinstance(prior, dict) and prior.get("config_hash") == signature else {}
@@ -1589,7 +1659,7 @@ def _growth_watch(hygiene, prior, now, deadline, monotonic_fn, start_scan):
                 samples[path] = rows
             if not rows or parse_iso_utc(rows[-1][0]) < now - window:
                 alerts.pop(path, None)
-        progress = state.get("progress")
+        progress = deepcopy(state.get("progress"))
         state = {"config_hash": signature, "samples": samples, "alerts": alerts, "progress": progress}
 
         if start_scan or progress is not None:
@@ -1599,7 +1669,7 @@ def _growth_watch(hygiene, prior, now, deadline, monotonic_fn, start_scan):
                     str(path) for path, (_, dev) in roots.items()
                     if not any(parent in roots and roots[parent][1] == dev for parent in path.parents)
                 ]
-                progress = {"pending": paths, "stack": []}
+                progress = {"roots": paths, "seen": [], "pending": [], "stack": []}
                 state["progress"] = progress
             try:
                 _growth_scan(
@@ -1620,9 +1690,9 @@ def _growth_watch(hygiene, prior, now, deadline, monotonic_fn, start_scan):
                 deepest.append(alerts[name])
                 covered_parents.update(path.parents)
         return report, deepest, state
-    except (AttributeError, KeyError, TypeError, ValueError, OverflowError, RecursionError) as exc:
+    except (AttributeError, KeyError, OSError, TypeError, ValueError, OverflowError, RecursionError) as exc:
         report["errors"].append(f"growth_watch: {type(exc).__name__}: {exc}")
-        return report, [], None
+        return report, [], prior
 
 
 def check_hygiene(
@@ -1666,14 +1736,10 @@ def check_hygiene(
         if not issue["key"].startswith(("hygiene:auto_clean", "hygiene:growth:"))
     ]
 
-    start_mono = None
     auto_report, auto_issues = None, []
-    if any(hygiene_cfg.get(key) for key in ("auto_clean", "growth_watch")):
-        start_mono = monotonic_fn()
-        if not check_only:
-            auto_report, auto_issues = _auto_clean(
-                config, state_dir, now, start_mono + max_seconds, monotonic_fn, statvfs_fn, ismount_fn,
-            )
+    if not check_only and hygiene_cfg.get("auto_clean"):
+        auto_report, auto_issues = _auto_clean(config, state_dir, now, monotonic_fn, statvfs_fn, ismount_fn)
+    start_mono = monotonic_fn() if hygiene_cfg.get("growth_watch") else None
 
     def finish(report, issues, state):
         growth_report, growth_issues, growth_state = None, [], None
@@ -2726,6 +2792,9 @@ def evaluate_notifications(
     alerts_to_send = []
     for issue in current_issues:
         key = issue["key"]
+        if key == "hygiene:auto_clean":
+            alerts_to_send.append(issue)
+            continue
         is_hygiene = isinstance(key, str) and key.startswith("hygiene:")
         eff_throttle = hygiene_throttle_seconds if (is_hygiene and hygiene_throttle_seconds is not None) else throttle_seconds
         candidates = []
@@ -2765,6 +2834,12 @@ def evaluate_notifications(
                     "recovered_at_utc": info.get("recovered_at_utc", now_iso),
                 }
             )
+    for recovery in recoveries_to_send:
+        key = recovery["key"]
+        if key.startswith("hygiene:growth:"):
+            recovery["summary"] = "白名單外成長告警已解除"
+        elif key == "hygiene:auto_clean_insufficient":
+            recovery["summary"] = "自動清後可用空間不足的告警已解除"
     return alerts_to_send, recoveries_to_send
 
 
@@ -2829,7 +2904,9 @@ def format_recovery_message(host_label, now, recoveries):
     ts = now.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     lines = [f"[恢復] {host_label} 以下項目已恢復正常 ({len(recoveries)} 項) @ {ts}"]
     for rec in recoveries:
-        lines.append(f"- {rec['summary']} ({rec['key']})")
+        key = rec["key"]
+        suffix = "" if key.startswith("hygiene:growth:") else f" ({key})"
+        lines.append(f"- {rec['summary']}{suffix}")
     return "\n".join(lines)
 
 
@@ -4254,9 +4331,7 @@ def main(argv=None):
 
     config = load_config(args.config)
     if args.auto_clean_plan:
-        hygiene = config.get("hygiene") or {}
-        deadline = time.monotonic() + _nonnegative_number(hygiene.get("max_seconds", 60))
-        report, _ = _auto_clean(config, None, utc_now(), deadline, time.monotonic, None, None, plan=True)
+        report, _ = _auto_clean(config, None, utc_now(), time.monotonic, None, os.path.ismount, plan=True)
         print(json.dumps(report, ensure_ascii=True))
         return 0
     if args.trend:

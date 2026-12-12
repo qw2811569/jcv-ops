@@ -356,7 +356,7 @@ PY
 
 ## JO-15 自動清與成長告警
 
-`hygiene.auto_clean` 每 900 秒檢查 `disk.volumes` 中的 `data`。可用空間低於 15 GiB 才照設定順序清，每清一項就用 `statvfs` 重量。達到 22 GiB 或用完 `hygiene.max_seconds` 即停止。同一規則實際清理後至少等一小時。設 `dry_run: true` 時只找候選並記收據。設 `enabled: false` 可停用自動清。
+`hygiene.auto_clean` 每 900 秒檢查 `disk.volumes` 中的 `data`。可用空間低於 15 GiB 才照設定順序清，每清一項就用 `statvfs` 重量。達到 22 GiB 或用完 `auto_clean.max_seconds` 即停止。自動清預設有獨立的 20 秒預算。同一規則實際清理後至少等一小時，每輪實際清理都會送資訊通知。預設 `dry_run: true`，只找候選並記收據。設 `enabled: false` 可停用自動清。
 
 | 規則 | 閒置門檻 | 可重新產生的內容 |
 | --- | ---: | --- |
@@ -368,15 +368,16 @@ PY
 | `lima-old` | 0 小時 | `~/Library/Caches/lima.pre-jo15-*` 是 JO-15a 改名留下的快取，所需快取可重新建立。 |
 | `home-cache-ticket-tmp` | 24 小時 | `~/.cache` 內符合 `include` 的票務測試暫存，重跑各票測試會重建。 |
 | `claude-scratch` | 48 小時 | `/private/tmp/claude-501/s` 的 CLI 工作暫存，由 CLI 建立。 |
-| `worktree-tmp` | 168 小時 | `/Volumes/JCV-Projects/app/.worktrees/*/.tmp` 的任務暫存，由各任務的測試與工具重產。 |
 
-一般規則只選第一層項目，`stale_children` 另套用 `include`。整個候選取最新 mtime，掃不完就跳過。根目錄與上層路徑拒絕連結。候選連結只解除連結。收據在 `~/Library/Logs/jiucai-disk-watch/auto-clean.jsonl`（0600），記實測剩餘空間、各規則項目數與估計分配量，以及最多五個候選路徑。輪詢輸出會記錄跳過原因與錯誤。
+一般規則只選第一層項目，`stale_children` 另套用 `include`。省略 `mtime_depth` 時，閒置時間取候選與整個子樹的最新 mtime。JO-15a 上線後，npm、pip、node-gyp、Homebrew、Bun 的上述舊快取位置停止寫入，所以這五條用 `mtime_depth: 1`，只以候選本身及其第一層子項目的 mtime 判定閒置。所有候選仍須完成擁有者、檔案系統與分配量檢查，逾時就跳過。
 
-`hygiene.growth_watch` 每 6 小時啟動一輪，在設定的 `roots` 與 `depth` 下量資料夾。大小以分配區塊計算，排除 `ignore` 與有效清理規則涵蓋的子樹，因此上層資料夾也不會把被排除子樹的增量算進去。進度與最近 7 天樣本存在 `hygiene-state.json`，超時在下一次巡檢續掃。24 小時內增加至少 1 GiB 時走既有告警節流，同一分支只報最深的命中資料夾。設 `growth_watch.enabled: false` 可單獨停用。
+規則根目錄與上層路徑拒絕連結。規則根目錄與觸發磁碟的 `st_dev` 不同時整條跳過，因此內碟清理不包含 `/Volumes/JCV-Projects/app/.worktrees`。候選連結只解除連結。收據在 `~/Library/Logs/jiucai-disk-watch/auto-clean.jsonl`（0600），記實測剩餘空間、各規則項目數與估計分配量，以及最多五個候選路徑。輪詢輸出會記錄跳過原因與錯誤。
+
+`hygiene.growth_watch` 每 6 小時啟動一輪，在設定的 `roots` 與 `depth` 下量資料夾。以分配區塊計算，強制排除 `AUTO_CLEAN_DENY`，也排除 `ignore` 與有效清理規則涵蓋的子樹。上層資料夾的增量也排除這些子樹。Claude 桌面 App 的成長量可查既有 `sample_caches`。各第一層資料夾的待掃進度和最近 7 天的樣本存在 `hygiene-state.json`，逾時在下一次巡檢續掃。新版排除範圍啟用時重新建立成長基準。24 小時內增加至少 1 GiB 時走既有告警節流，同一分支只報最深的命中資料夾。設 `growth_watch.enabled: false` 可單獨停用。
 
 ### 正式機更新（由 HA 手動執行）
 
-先用新版程式與新版預設設定預看。此模式略過磁碟門檻，JSON 內有候選路徑、分配位元組、掃描錯誤與逾時狀態。
+先用新版程式與新版預設設定預看。此模式略過剩餘空間門檻，仍核對規則與觸發磁碟的檔案系統。JSON 內有候選路徑、分配位元組、掃描錯誤與逾時狀態。
 
 ```sh
 cd /Volumes/JCV-Projects/runtime/jcv-ops/prod-watch
@@ -384,11 +385,15 @@ cd /Volumes/JCV-Projects/runtime/jcv-ops/prod-watch
 cp -p config.json "config.json.pre-jo15.$(date +%Y%m%d%H%M%S)"
 ```
 
-把 `current/config.default.json` 的 `hygiene.auto_clean` 和 `hygiene.growth_watch` 手動合進正式 `config.json` 的 `hygiene`。以 `diff -u <備份檔> config.json` 讀回，確認只增加這兩段，再以正式設定讀回預看結果。
+把 `current/config.default.json` 的 `hygiene.auto_clean` 和 `hygiene.growth_watch` 手動合進正式 `config.json` 的 `hygiene`，先保留 `dry_run: true`。以 `diff -u <備份檔> config.json` 讀回，確認只加入這兩段，再用正式設定預看。
 
 ```sh
 /usr/bin/python3 -B current/prod_watch.py --auto-clean-plan --config config.json
 ```
+
+等至少一輪觸發門檻的 dry run，讓 t8 讀回 `auto-clean.jsonl` 中標為 `"dry_run": true` 的新收據，核對規則、候選與跳過原因。t8 確認後才把 `dry_run` 改成 `false`，再用 `diff` 讀回。尚未產生 dry-run 收據時維持原設定。
+
+要退回預看，把 `dry_run` 改回 `true`。要立即停用自動清，把 `auto_clean.enabled` 改為 `false`。要退回 JO-15 之前的設定，從備份還原這兩段，保留其他正式設定的後續變更，再用 `diff` 與 `--check-only` 讀回。
 
 ## 施工終端卡住偵測（worker_stuck）設定更新與退回
 

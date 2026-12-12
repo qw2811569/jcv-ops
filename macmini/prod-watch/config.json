@@ -301,7 +301,8 @@
     ],
     "auto_clean": {
       "enabled": true,
-      "dry_run": false,
+      "dry_run": true,
+      "max_seconds": 20,
       "trigger": {
         "volume": "data",
         "free_below_gib": 15.0,
@@ -313,31 +314,36 @@
           "name": "npm-old",
           "kind": "cache_children",
           "path": "~/.npm/_cacache",
-          "min_idle_hours": 24
+          "min_idle_hours": 24,
+          "mtime_depth": 1
         },
         {
           "name": "pip-old",
           "kind": "cache_children",
           "path": "~/Library/Caches/pip",
-          "min_idle_hours": 24
+          "min_idle_hours": 24,
+          "mtime_depth": 1
         },
         {
           "name": "node-gyp-old",
           "kind": "cache_children",
           "path": "~/Library/Caches/node-gyp",
-          "min_idle_hours": 24
+          "min_idle_hours": 24,
+          "mtime_depth": 1
         },
         {
           "name": "homebrew-old",
           "kind": "cache_children",
           "path": "~/Library/Caches/Homebrew",
-          "min_idle_hours": 24
+          "min_idle_hours": 24,
+          "mtime_depth": 1
         },
         {
           "name": "bun-old",
           "kind": "cache_children",
           "path": "~/.bun/install/cache",
-          "min_idle_hours": 24
+          "min_idle_hours": 24,
+          "mtime_depth": 1
         },
         {
           "name": "lima-old",
@@ -367,12 +373,6 @@
           "kind": "cache_children",
           "path": "/private/tmp/claude-501/s",
           "min_idle_hours": 48
-        },
-        {
-          "name": "worktree-tmp",
-          "kind": "worktree_tmp",
-          "path": "/Volumes/JCV-Projects/app/.worktrees",
-          "min_idle_hours": 168
         }
       ]
     },
@@ -392,10 +392,6 @@
           "depth": 1
         },
         {
-          "path": "~/Library/Application Support",
-          "depth": 1
-        },
-        {
           "path": "~/.cache",
           "depth": 1
         },
@@ -410,16 +406,7 @@
       ],
       "alert_growth_gib": 1.0,
       "window_hours": 24,
-      "ignore": [
-        {
-          "path": "~/Library/Application Support/Claude",
-          "reason": "本人的 Claude 桌面 App，不動"
-        },
-        {
-          "path": "~/Pictures",
-          "reason": "本人照片"
-        }
-      ]
+      "ignore": []
     }
   },
   "worker_stuck": {

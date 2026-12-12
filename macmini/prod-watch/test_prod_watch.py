@@ -2017,10 +2017,12 @@ class AutoCleanGrowthTests(unittest.TestCase):
         home_env.start()
         self.addCleanup(home_env.stop)
         self.now = datetime(2026, 12, 13, 2, tzinfo=timezone.utc)
+        self.volume = self.home.parent / "data"
+        self.volume.mkdir()
         self.state = self.home / "state"
         self.receipts = self.home / "logs/auto-clean.jsonl"
         self.config = {
-            "disk": {"volumes": [{"name": "data", "path": "/data"}]},
+            "disk": {"volumes": [{"name": "data", "path": str(self.volume)}]},
             "hygiene": {
                 "interval_hours": 6, "max_seconds": 60,
                 "auto_clean": {
@@ -2053,7 +2055,7 @@ class AutoCleanGrowthTests(unittest.TestCase):
         last = free[-1]
 
         def statvfs(path):
-            self.assertEqual(path, "/data")
+            self.assertEqual(path, str(self.volume))
             sampled = next(available, last)
             if isinstance(sampled, OSError):
                 raise sampled
@@ -2150,6 +2152,24 @@ class AutoCleanGrowthTests(unittest.TestCase):
         self.assertIn("hygiene:auto_clean", scheduled["alerts_due"])
         self.assertEqual(scheduled["hygiene"]["auto_clean"]["rules"][0]["items"], 1)
 
+    def test_each_real_cleanup_notification_bypasses_hygiene_throttle(self):
+        first = self.old(".npm/cache/first")
+        _, first_issues = self.hygiene()
+        second = self.old(".npm/cache/second")
+        now = self.now + timedelta(hours=2)
+        _, second_issues = self.hygiene(now=now)
+        key = "hygiene:auto_clean"
+        self.assertFalse(first.exists())
+        self.assertFalse(second.exists())
+        stamp = PW.format_iso_utc(self.now)
+        previous = {"active_issues": {issue["key"]: {
+            "last_notified_utc": stamp, "last_summary": issue["summary"],
+        } for issue in first_issues.values()}}
+        alerts, _ = PW.evaluate_notifications(
+            previous, list(second_issues.values()), now, 900, 86400, {key: stamp},
+        )
+        self.assertEqual([issue["key"] for issue in alerts], [key])
+
     def test_latest_descendant_mtime_and_stale_include_leave_other_items(self):
         self.config["hygiene"]["auto_clean"]["rules"] = [
             self.rule("ticket", "~/.cache", "stale_children", include=["jp[0-9]*"]),
@@ -2165,6 +2185,47 @@ class AutoCleanGrowthTests(unittest.TestCase):
         self.assertTrue(recent.exists())
         self.assertTrue(excluded.exists())
         self.assertFalse(old.parent.exists())
+
+    def test_mtime_depth_only_limits_age_checks(self):
+        auto = self.config["hygiene"]["auto_clean"]
+        auto["rules"][0]["mtime_depth"] = 1
+        deep = self.old(".npm/cache/eligible/dir/recent")
+        self.old(".npm/cache/eligible/dir", directory=True)
+        self.old(".npm/cache/eligible", directory=True)
+        shallow = self.old(".npm/cache/keep/recent")
+        self.old(".npm/cache/keep", directory=True)
+        foreign = self.old(".npm/cache/foreign/dir/child")
+        self.old(".npm/cache/foreign/dir", directory=True)
+        self.old(".npm/cache/foreign", directory=True)
+        for path in (deep, shallow):
+            os.utime(path, (self.now.timestamp(), self.now.timestamp()))
+        raw_stat = os.stat
+
+        def stat_entry(path, *args, **kwargs):
+            info = raw_stat(path, *args, **kwargs)
+            if path == foreign.name and "dir_fd" in kwargs:
+                fields = {name: getattr(info, name) for name in dir(info) if name.startswith("st_")}
+                fields["st_uid"] += 1
+                return types.SimpleNamespace(**fields)
+            return info
+
+        with mock.patch.object(PW.os, "stat", side_effect=stat_entry):
+            report, _ = self.hygiene()
+        self.assertFalse(deep.parent.parent.exists())
+        self.assertTrue(shallow.exists())
+        self.assertTrue(foreign.exists())
+        self.assertEqual(report["auto_clean"]["error_count"], 1)
+
+    def test_invalid_mtime_depth_rejects_rule(self):
+        old = self.old(".npm/cache/old")
+        self.config["hygiene"]["auto_clean"]["rules"] = [
+            self.rule(f"bad-{i}", "~/.npm/cache", mtime_depth=value)
+            for i, value in enumerate((-1, True, 1.5, "1", None))
+        ]
+        report, issues = self.hygiene()
+        self.assertTrue(old.exists())
+        self.assertEqual(report["auto_clean"]["error_count"], 5)
+        self.assertIn("hygiene:auto_clean_config_error", issues)
 
     def test_symlink_children_are_unlinked_but_their_targets_are_untouched(self):
         target = self.old("Pictures/keep")
@@ -2241,6 +2302,34 @@ class AutoCleanGrowthTests(unittest.TestCase):
             report, _ = self.hygiene()
         self.assertEqual(report["auto_clean"]["error_count"], 4)
         self.assertTrue(all(path.exists() for path in (owner, child, other_fs, root)))
+
+    def test_rule_root_on_another_device_is_skipped_in_cleanup_and_plan(self):
+        foreign = self.old(".npm/cache/foreign")
+        local = self.old(".bun/cache/local")
+        self.config["hygiene"]["auto_clean"]["rules"].append(self.rule("bun", "~/.bun/cache"))
+        config_path = self.home / "test.json"
+        config_path.write_text(json.dumps(self.config))
+        raw_lstat = Path.lstat
+
+        def lstat_entry(path):
+            info = raw_lstat(path)
+            if path != foreign.parent:
+                return info
+            fields = {name: getattr(info, name) for name in dir(info) if name.startswith("st_")}
+            fields["st_dev"] += 1
+            return types.SimpleNamespace(**fields)
+
+        with mock.patch.object(Path, "lstat", lstat_entry):
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(PW.main(["--auto-clean-plan", "--config", str(config_path)]), 0)
+            planned = json.loads(output.getvalue())
+            self.assertEqual([item["path"] for item in planned["candidates"]], [str(local)])
+            report, _ = self.hygiene()
+        for result in (report["auto_clean"], planned):
+            self.assertIn("another filesystem", result["rules"][0]["skipped"])
+            self.assertEqual(result["rules"][0]["items"], 0)
+        self.assertTrue(foreign.exists())
+        self.assertFalse(local.exists())
 
     def test_worktree_rule_only_removes_real_idle_dot_tmp_directories(self):
         self.config["hygiene"]["auto_clean"]["rules"] = [
@@ -2331,7 +2420,7 @@ class AutoCleanGrowthTests(unittest.TestCase):
         child = self.old(".npm/cache/dir/child")
         self.old(".npm/cache/dir", directory=True)
         ticks = iter(range(1000))
-        self.config["hygiene"]["max_seconds"] = 6
+        self.config["hygiene"]["auto_clean"]["max_seconds"] = 6
         report, _ = self.hygiene(clock=lambda: next(ticks))
         self.assertTrue(report["auto_clean"]["timed_out"])
         self.assertTrue(child.exists())
@@ -2344,10 +2433,10 @@ class AutoCleanGrowthTests(unittest.TestCase):
         self.config["hygiene"]["auto_clean"]["rules"].append(self.rule("bun", "~/.bun/cache"))
         raw = PW._clean_item
 
-        def size(parent, name, cutoff, dev, check_time):
+        def size(parent, name, cutoff, dev, check_time, mtime_depth):
             if name == "dir":
                 raise TimeoutError("inspection took too long")
-            return raw(parent, name, cutoff, dev, check_time)
+            return raw(parent, name, cutoff, dev, check_time, mtime_depth)
 
         with mock.patch.object(PW, "_clean_item", side_effect=size):
             first, _ = self.hygiene()
@@ -2356,6 +2445,32 @@ class AutoCleanGrowthTests(unittest.TestCase):
         self.assertFalse(second["auto_clean"]["timed_out"])
         self.assertTrue(child.exists())
         self.assertFalse(other.exists())
+
+    def test_auto_clean_budget_is_independent_of_hygiene_budget(self):
+        self.old(".npm/cache/old")
+        hygiene = self.config["hygiene"]
+        hygiene["max_seconds"] = 5
+        clock = [0]
+
+        def slow_item(parent, name, cutoff, dev, check_time, mtime_depth):
+            clock[0] = 19
+            check_time()
+            clock[0] = 20
+            check_time()
+
+        scan_repos = PW._scan_repo_roots
+
+        def repo_scan(cfg, now, deadline, monotonic_fn):
+            self.assertEqual(deadline, 25)
+            self.assertEqual(deadline - monotonic_fn(), hygiene["max_seconds"])
+            return scan_repos(cfg, now, deadline, monotonic_fn=monotonic_fn)
+
+        with mock.patch.object(PW, "_clean_item", side_effect=slow_item), \
+             mock.patch.object(PW, "_scan_repo_roots", side_effect=repo_scan) as scan:
+            report, _ = self.hygiene(clock=lambda: clock[0])
+        scan.assert_called_once()
+        self.assertTrue(report["auto_clean"]["timed_out"])
+        self.assertFalse(report["timed_out"])
 
     def test_rmtree_stops_before_an_uninspected_or_out_of_budget_mutation(self):
         child = self.old(".npm/cache/dir/child")
@@ -2448,6 +2563,43 @@ class AutoCleanGrowthTests(unittest.TestCase):
         self.assertNotIn("jp99", summary)
         self.assertNotIn("personal", summary)
 
+    def test_growth_never_opens_samples_or_alerts_on_protected_paths(self):
+        # Keep the runtime path inside the fixture along with the home-relative paths.
+        denied = (*PW.AUTO_CLEAN_DENY[:-1], "~/runtime")
+        protected = [self.old(path[2:] + f"/private-{i}/event") for i, path in enumerate(denied)]
+        safe = self.old("Library/logs/other/event")
+        roots = [("~", 1), ("~/Library", 1), ("~/documents", 1), *((path, 1) for path in denied)]
+        self.growth(*roots, ignore=("~/state",))
+        guarded = [PW.expand_path(path) for path in denied] + [PW.expand_path("~/documents")]
+        open_directory = PW._open_directory
+
+        def open_allowed(path, *args, **kwargs):
+            self.assertFalse(any(path == root or root in path.parents for root in guarded))
+            return open_directory(path, *args, **kwargs)
+
+        with mock.patch.object(PW, "AUTO_CLEAN_DENY", denied), \
+             mock.patch.object(PW, "_open_directory", side_effect=open_allowed):
+            self.hygiene(free=(30,))
+            _, issues = self.grow(*protected)
+            self.assertEqual(issues, {})
+            _, issues = self.grow(*protected, safe, hours=12)
+        summary, = [value["summary"] for value in issues.values()]
+        self.assertIn(str(safe.parent.parent), summary)
+        self.assertNotIn("private-", summary)
+        saved, _ = PW.load_hygiene_state(self.state / "hygiene-state.json")
+        self.assertEqual(set(saved["growth_watch"]["samples"]), {str(safe.parent.parent), str(safe.parent.parent.parent)})
+
+    def test_growth_recoveries_do_not_reveal_legacy_paths_or_clues(self):
+        key = "hygiene:growth:Users-test-Documents-private-name"
+        low = "hygiene:auto_clean_insufficient"
+        stamp = PW.format_iso_utc(self.now)
+        legacy = {"last_notified_utc": stamp, "last_summary": "Documents/private-name"}
+        prior = {"active_issues": {key: legacy}, "pending_recoveries": {low: legacy}}
+        _, recoveries = PW.evaluate_notifications(prior, [], self.now, 900)
+        self.assertEqual({item["key"] for item in recoveries}, {key, low})
+        self.assertNotIn("private-name", json.dumps([item["summary"] for item in recoveries]))
+        self.assertNotIn("private-name", PW.format_recovery_message("test", self.now, recoveries))
+
     def test_growth_skips_symlink_roots_and_keeps_only_deepest_alert(self):
         child = self.old("app/logs/archive/events")
         (self.home / "link").symlink_to(child.parent.parent)
@@ -2461,19 +2613,85 @@ class AutoCleanGrowthTests(unittest.TestCase):
 
     def test_growth_resumes_nested_scan_and_reads_existing_state_schema(self):
         self.growth(("~/app", 1))
-        self.old("app/logs/nested/old")
+        child = self.old("app/logs/nested/old")
         self.state.mkdir()
         PW.save_hygiene_state(self.state / "hygiene-state.json", {"schema": PW.HYGIENE_STATE_SCHEMA})
-        self.config["hygiene"]["max_seconds"] = 7
-        ticks = iter(range(1000))
-        first, _ = self.hygiene(free=(30,), clock=lambda: next(ticks))
+        clock = [0]
+        ignored = PW._growth_ignored
+
+        def pause_at_child(path, ignores):
+            if path == child:
+                clock[0] = self.config["hygiene"]["max_seconds"]
+            return ignored(path, ignores)
+
+        with mock.patch.object(PW, "_growth_ignored", side_effect=pause_at_child):
+            first, _ = self.hygiene(free=(30,), clock=lambda: clock[0])
         saved, _ = PW.load_hygiene_state(self.state / "hygiene-state.json")
         self.assertTrue(first["growth_watch"]["pending"])
-        self.assertTrue(saved["growth_watch"]["progress"]["stack"])
+        self.assertEqual(len(saved["growth_watch"]["progress"]["stack"]), 2)
         report, _ = self.hygiene(free=(30,), now=self.now + timedelta(minutes=15))
         self.assertTrue(report["cached"])
         self.assertFalse(report["growth_watch"]["pending"])
         self.assertEqual(report["growth_watch"]["sampled"], 1)
+
+    def test_growth_resumes_independent_children_after_root_mtime_changes(self):
+        self.growth(("~", 1))
+        branches = [self.old(f"{name}/first").parent for name in ("app", "other")]
+        for branch in branches:
+            self.old(f"{branch.name}/second")
+        self.config["hygiene"]["max_seconds"] = 8
+        ticks = iter(range(1000))
+        first, _ = self.hygiene(free=(30,), clock=lambda: next(ticks))
+        self.assertTrue(first["growth_watch"]["pending"])
+        saved, _ = PW.load_hygiene_state(self.state / "hygiene-state.json")
+        progress = saved["growth_watch"]["progress"]
+        self.assertEqual({name for name, _ in progress["pending"]}, {str(branch) for branch in branches})
+        frame, = progress["stack"]
+        finished, = frame["done"]
+        root = Path(frame["path"])
+        for path in (self.home, root):
+            os.utime(path, (self.now.timestamp(), self.now.timestamp()))
+        scandir = os.scandir
+
+        @contextmanager
+        def entries(fd):
+            with scandir(fd) as found:
+                for_root = os.path.samestat(os.fstat(fd), root.stat())
+
+                def check_entry(entry):
+                    if for_root and entry.name == finished:
+                        return types.SimpleNamespace(name=entry.name, stat=mock.Mock(side_effect=AssertionError("already counted")))
+                    return entry
+
+                yield (check_entry(entry) for entry in found)
+
+        with mock.patch.object(PW.os, "scandir", side_effect=entries):
+            resumed, _ = self.hygiene(free=(30,), now=self.now + timedelta(minutes=15))
+        self.assertFalse(resumed["growth_watch"]["pending"])
+        self.assertEqual(resumed["growth_watch"]["sampled"], 2)
+
+    def test_growth_exception_preserves_prior_samples_alerts_and_progress(self):
+        child = self.old("app/logs/events")
+        self.growth(("~/app", 1))
+        self.hygiene(free=(30,))
+        self.grow(child)
+        state_path = self.state / "hygiene-state.json"
+        saved, _ = PW.load_hygiene_state(state_path)
+        prior = saved["growth_watch"]
+        prior["progress"] = {"roots": [], "seen": [], "pending": [[str(child.parent), child.stat().st_dev]], "stack": []}
+        PW.save_hygiene_state(state_path, saved)
+
+        def failed_scan(roots, ignores, rules, state, now, window, threshold, check_time, report):
+            state["progress"]["pending"].clear()
+            state["samples"][str(child.parent)].clear()
+            state["alerts"].clear()
+            raise ValueError("injected scan failure")
+
+        with mock.patch.object(PW, "_growth_scan", side_effect=failed_scan):
+            report, _ = self.hygiene(free=(30,), now=self.now + timedelta(hours=12))
+        self.assertIn("injected scan failure", report["growth_watch"]["errors"][0])
+        after, _ = PW.load_hygiene_state(state_path)
+        self.assertEqual(after["growth_watch"], prior)
 
     def test_growth_samples_older_than_seven_days_are_pruned(self):
         child = self.old("app/logs/events")
