@@ -116,19 +116,27 @@ class HaPendingUnitTests(unittest.TestCase):
             [
                 "- 2026-12-12 02:05｜P3 主控（t11）｜briefs/jp37.md｜4 個 major｜請回 A 或 B，最好 12/13 前",
                 "- 2026-12-12 05:0x｜HA｜briefs/jp37.md｜回 t11 02:05：HA 已轉本人並建議 A｜不用回",
+                "- 2026-12-12 05:30｜t10｜briefs/jc129.md｜可否合併？｜請轉本人",
+                "- 2026-12-12 05:45｜HA｜briefs/jc129.md｜回 t10 05:30：已轉本人，等本人同意後再合｜不用回",
+                "- 2026-12-12 05:50｜t11｜briefs/jp38.md｜12/15 裝｜請轉本人",
+                "- 2026-12-12 05:55｜HA｜briefs/jp38.md｜回 t11 05:50：已轉本人，12/15 前取本人同意｜不用回",
                 "- 2026-12-12 06:00｜t8｜briefs/jo12.md｜清理磁碟｜請裁 A 或 B",
                 "- 2026-12-12 06:1x｜HA｜briefs/jo12.md｜回 t8 06:00：裁 A，不用等本人｜不用回",
                 "- 2026-12-12 07:00｜t9｜briefs/jsm.md｜要本人簽嗎？｜請轉本人",
                 "2026-12-12 07:30｜HA 轉本人同意｜briefs/jsm.md｜本人原話「同意」｜（告知）",
+                "- 2026-12-12 07:40｜t12｜briefs/pd22.md｜要換嗎？｜請轉本人",
+                "- 2026-12-12 07:50｜HA｜briefs/pd22.md｜回 t12 07:40：本人已同意｜不用回",
             ]
         )
         now = datetime(2026, 12, 12, 12, 0, tzinfo=TZ_TAIPEI)
         res = self._analyze_text(text, now)
         cl = res["classified"]
         self.assertEqual(len(cl["pending"]), 0)
-        self.assertEqual(len(cl["waiting_owner"]), 1)
-        self.assertEqual(cl["waiting_owner"][0].entry.raw_path, "briefs/jp37.md")
-        self.assertEqual(len(cl["replied"]), 2)
+        self.assertEqual(
+            [it.entry.raw_path for it in cl["waiting_owner"]],
+            ["briefs/jp37.md", "briefs/jc129.md", "briefs/jp38.md"],
+        )
+        self.assertEqual(len(cl["replied"]), 3)
 
     def test_ignored_authors_and_non_request_lines(self):
         text = "\n".join(
@@ -156,6 +164,7 @@ class HaPendingUnitTests(unittest.TestCase):
                 "- 2026-12-12 03:00｜t10｜cards/soon.md｜08:30 再檢查一次；02:00 那行已處理，11:15 後不用｜請裁",
                 "- 2026-12-12 04:00｜t11｜cards/mid.md｜一般問題｜請回 A 或 B，最好 12/13 前",
                 "- 2026-12-12 05:00｜t12｜cards/bare-last.md｜05:00 現況說明，08:08 換版不做｜請裁 10:30",
+                "- 2026-12-12 06:00｜t8｜cards/ratio-last.md｜進度回報｜第 1/3 輪請裁",
             ]
         )
         now = datetime(2026, 12, 12, 12, 0, tzinfo=TZ_TAIPEI)
@@ -168,7 +177,8 @@ class HaPendingUnitTests(unittest.TestCase):
                 "cards/bare-last.md",  # 10:30 (not 08:08 which says 不做)
                 "cards/mid.md",        # 12/13
                 "cards/later.md",      # 12/14 晚上
-                "cards/no-dl.md",      # no deadline last
+                "cards/no-dl.md",      # no deadline (01:00)
+                "cards/ratio-last.md", # no deadline (06:00; 1/3 is a ratio)
             ],
         )
         self.assertEqual(pending[0].deadline.label, "08:30")
@@ -176,6 +186,7 @@ class HaPendingUnitTests(unittest.TestCase):
         self.assertEqual(pending[2].deadline.label, "12/13")
         self.assertEqual(pending[3].deadline.label, "12/14 晚上")
         self.assertIsNone(pending[4].deadline)
+        self.assertIsNone(pending[5].deadline)
 
     def test_fuzzy_timestamps_halfwidth_pipe_and_malformed_lines(self):
         text = "\n".join(
@@ -207,7 +218,7 @@ class HaPendingUnitTests(unittest.TestCase):
         sha = "5d767db75e61b7d5ca5b057bbee30ccff477062a417c45a36e54a0ecb16f998c"
         text = "\n".join(
             [
-                f"- 2026-12-12 09:00｜t8｜https://example.com/view?token=SECRET_Q&id=1｜SHA {sha} token=mysecret sk-1234567890abcdef1234 ghp_abcdefghij1234567890｜請裁",
+                f"- 2026-12-12 09:00｜t8 https://x.test/a?k=auth_val token：auth_pw｜https://example.com/view?token=SECRET_Q&id=1｜SHA {sha} token=mysecret password＝fwsecret sk-1234567890abcdef1234 ghp_abcdefghij1234567890｜請裁 https://ex.com/cb?code=xyz",
             ]
         )
         now = datetime(2026, 12, 12, 12, 0, tzinfo=TZ_TAIPEI)
@@ -217,11 +228,24 @@ class HaPendingUnitTests(unittest.TestCase):
         self.assertEqual(red_path, "https://example.com/view")
         self.assertNotIn("SECRET_Q", red_path)
 
-        summary = hp.make_summary(item.entry, max_chars=200)
+        summary = hp.make_summary(item.entry, max_chars=220)
         self.assertIn(sha, summary)
+        self.assertIn("https://ex.com/cb｜SHA", summary)
+        self.assertNotIn("code=xyz", summary)
         self.assertNotIn("mysecret", summary)
+        self.assertNotIn("fwsecret", summary)
         self.assertNotIn("sk-1234567890abcdef1234", summary)
         self.assertNotIn("ghp_abcdefghij1234567890", summary)
+
+        report = hp.format_report(
+            res["classified"],
+            now_dt=now,
+            skipped_count=0,
+            inbox_path=Path("sample.md"),
+        )
+        self.assertNotIn("auth_val", report)
+        self.assertNotIn("auth_pw", report)
+        self.assertIn("https://x.test/a", report)
 
     def test_cli_self_test_and_cli_json_under_python_isolated_mode(self):
         proc = subprocess.run(

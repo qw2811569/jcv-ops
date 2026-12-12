@@ -113,18 +113,39 @@ FORWARD_NEGATION_PATTERNS = (
     "不需等本人",
 )
 
-OWNER_RESOLVED_KEYWORDS = (
+OWNER_RESOLVED_EXACT = (
     "本人原話",
-    "本人已回",
     "轉本人同意",
     "轉本人簽核",
     "轉本人指示",
-    "本人同意",
-    "本人核准",
-    "本人已准",
-    "本人退回",
-    "本人撤回",
-    "本人更正",
+)
+OWNER_RESOLVED_PREFIX_RE = re.compile(r"本人已(?:回|同意|核准|准|簽|選|撤回|退回|更正|裁示)")
+OWNER_RESOLVED_GENERIC_RE = re.compile(r"本人(?:同意|核准|退回|撤回|更正|裁示)")
+OWNER_UNFULFILLED_PREFIXES = (
+    "等",
+    "取",
+    "要",
+    "待",
+    "請",
+    "問",
+    "未",
+    "無",
+    "沒",
+    "須",
+    "需",
+    "經",
+    "徵",
+    "若",
+    "如",
+    "沒有",
+    "未獲",
+    "未經",
+    "取得",
+    "須經",
+    "需經",
+    "先問",
+    "再問",
+    "轉問",
 )
 
 AUTHOR_ALIAS_GROUPS: dict[str, tuple[str, ...]] = {
@@ -145,9 +166,9 @@ TS_RE = re.compile(
 )
 INLINE_HA_DONE_RE = re.compile(r"→\s*HA\s*已(?:處理|讀)")
 MD_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
-URL_RE = re.compile(r"https?://[^\s（）()「」』】、，,；;]+")
+URL_RE = re.compile(r"https?://[^\s｜（）()「」』】、，,；;]+")
 PATH_TOKEN_RE = re.compile(
-    r"(?:~|/Volumes/[^\s（）()「」』】、，,；;]+|(?:\.\./|\./)?(?:tools|prod-requests|briefs|handoff|HA-inbox|docs)/[^\s（）()「」』】、，,；;]+)"
+    r"(?:~|/Volumes/[^\s｜（）()「」』】、，,；;]+|(?:\.\./|\./)?(?:tools|prod-requests|briefs|handoff|HA-inbox|docs)/[^\s｜（）()「」』】、，,；;]+)"
 )
 TRAILING_PARENS_RE = re.compile(r"(?:（[^）]*）|\([^)]*\))+\s*$")
 PLACEHOLDER_PATHS = frozenset({"", "-", "—", "(無)", "（無）", "（無檔）", "(無檔)"})
@@ -225,7 +246,7 @@ SECRET_PATTERNS = (
     (re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"), "[REDACTED]"),
     (
         re.compile(
-            r"(?i)\b(token|secret|password|passwd|api[_-]?key|access[_-]?key|bearer)\s*([:=])\s*([^\s｜,;\"']+)"
+            r"(?i)\b(token|secret|password|passwd|api[_-]?key|access[_-]?key|bearer)\s*([:=：＝])\s*([^\s｜,;\"'，；）)]+)"
         ),
         r"\1\2[REDACTED]",
     ),
@@ -549,9 +570,21 @@ def is_waiting_for_ha(entry: InboxEntry) -> bool:
     return any(kw in last for kw in REQUEST_KEYWORDS)
 
 
+def _has_owner_resolved(text: str) -> bool:
+    if any(kw in text for kw in OWNER_RESOLVED_EXACT):
+        return True
+    if OWNER_RESOLVED_PREFIX_RE.search(text):
+        return True
+    for m in OWNER_RESOLVED_GENERIC_RE.finditer(text):
+        prefix = text[max(0, m.start() - 3) : m.start()].rstrip()
+        if not any(prefix.endswith(bad) for bad in OWNER_UNFULFILLED_PREFIXES):
+            return True
+    return False
+
+
 def _is_forwarded_to_owner(ha_entry: InboxEntry) -> bool:
     text = f"{ha_entry.author} {ha_entry.content} {ha_entry.last_col}"
-    if any(kw in text for kw in OWNER_RESOLVED_KEYWORDS):
+    if _has_owner_resolved(text):
         return False
     cleaned = text
     for neg in FORWARD_NEGATION_PATTERNS:
@@ -584,6 +617,8 @@ def _scan_deadlines_in_text(
     occupied_spans: list[tuple[int, int]] = []
 
     for kind, pattern in DEADLINE_PATTERNS:
+        if not require_cue and kind == "md":
+            continue
         for m in pattern.finditer(text):
             s, e = m.start(), m.end()
             if any(not (e <= os_s or s >= os_e) for os_s, os_e in occupied_spans):
@@ -596,6 +631,11 @@ def _scan_deadlines_in_text(
                 continue
             if any(before.endswith(ex) for ex in DEADLINE_BEFORE_EXCLUDE):
                 continue
+            if kind == "md":
+                if before.rstrip().endswith("第") or after_stripped.startswith(
+                    ("輪", "份", "項", "個", "格", "頁", "批", "檔")
+                ):
+                    continue
 
             if require_cue:
                 has_after = any(after_stripped.startswith(cue) for cue in DEADLINE_AFTER_CUES)
@@ -818,7 +858,7 @@ def _serialize_item(item: ClassifiedItem, now_dt: datetime) -> dict[str, object]
         "line_no": e.line_no,
         "time": e.dt.strftime("%Y-%m-%d %H:%M"),
         "time_raw": e.ts_raw,
-        "author": e.author,
+        "author": redact_text(e.author),
         "path": redact_path(e.raw_path),
         "summary": make_summary(e),
         "elapsed_hours": elapsed_hours,
@@ -868,7 +908,7 @@ def format_report(
             if item.deadline is not None:
                 dl_part = f" | 期限 {item.deadline.label}（{_format_remaining(now_dt, item.deadline.dt)}）"
             lines.append(
-                f"- {e.dt.strftime('%Y-%m-%d %H:%M')}｜{e.author}｜{redact_path(e.raw_path)}｜"
+                f"- {e.dt.strftime('%Y-%m-%d %H:%M')}｜{redact_text(e.author)}｜{redact_path(e.raw_path)}｜"
                 f"{make_summary(e)}（已過 {_format_elapsed(now_dt, e.dt)}{dl_part}）"
             )
 
@@ -886,7 +926,7 @@ def format_report(
             if item.matched_ha is not None:
                 ha_part = f"；HA {item.matched_ha.dt.strftime('%m/%d %H:%M')} 轉本人"
             lines.append(
-                f"- {e.dt.strftime('%Y-%m-%d %H:%M')}｜{e.author}｜{redact_path(e.raw_path)}｜"
+                f"- {e.dt.strftime('%Y-%m-%d %H:%M')}｜{redact_text(e.author)}｜{redact_path(e.raw_path)}｜"
                 f"{make_summary(e)}（已過 {_format_elapsed(now_dt, e.dt)}{dl_part}{ha_part}）"
             )
 

@@ -33,7 +33,9 @@
 
 ---
 
-## 初次部署／手動操作步驟（交 t8 / HA）
+## 初次部署／手動操作步驟（備案，交 t8 / HA）
+
+> **注意**：`ha-pending` 不在 `manual_gate_paths` 內。正常路徑是由 t8 在 mac-mini 執行 `cd_puller.py approve-contract` 放行 `deploy/cd.json` 後，由 `local.jcv.cd-puller` 自動完成首次佈署與後續換版。**以下手動 `bootstrap` 步驟僅於 CD 停用或失敗時作為備案使用；CD 啟用中請勿手動執行，避免與 CD 重疊。**
 
 確認 `jcv-ops` 已合併至最新 `main` 後：
 
