@@ -1,7 +1,8 @@
 #!/bin/sh
 # 在 MacBook 執行（HA 照跑）：跳出 macOS 隱藏輸入框，請本人打 podcast 帳號的新密碼兩次，
 # 兩次相同才經 ssh 的 stdin 交給 mac-mini 的總入口 set_podcast_password.py，
-# 然後只印總入口回的結果行（例如「課程 OK」「PD OK」）。
+# 然後只印總入口回的結果行。兩邊都設好後會多印「PD 登入 OK」或「PD 登入 FAIL：<原因>」。
+# 結束碼 3 表示兩邊已設好，但 PD 登入驗收失敗，兩邊都保留新密碼。
 # 密碼只存在本腳本的變數裡：不進命令列參數、不寫檔、不印出；printf 是 shell 內建指令，不會出現在 ps。
 # 用法：sh macbook-set-password.sh [ssh 主機名，預設 mac-mini]
 set +x

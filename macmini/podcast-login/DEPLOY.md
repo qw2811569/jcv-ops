@@ -28,7 +28,7 @@ CD 元件 `podcast-login`，runtime 在 `/Volumes/JCV-Projects/runtime/jcv-ops/p
 d=$(mktemp -d) && { scp mac-mini:/Volumes/JCV-Projects/runtime/jcv-ops/podcast-login/current/macbook-set-password.sh "$d/set.sh" && sh "$d/set.sh"; rc=$?; rm -rf "$d"; (exit $rc); }
 ```
 會跳出兩次密碼框，請本人輸入。腳本放在 `mktemp -d` 建的私人資料夾，而且只有 scp 成功才會執行，不會跑到舊檔或別人放的檔。
-跑完應該依序看到 `PD OK`、`課程 OK`。PD 還沒裝時會先顯示「PD 略過」。PD 裝好後再跑一次，兩邊就會換成同一組新密碼。
+兩邊都設好後會依序看到 `PD OK`、`課程 OK`，接著是 PD 登入驗收結果。PD 還沒裝時會先顯示「PD 略過」。PD 裝好後再跑一次，兩邊就會換成同一組新密碼。
 
 ## 總入口的安全檢查
 - 設定程式要用真實路徑（跟過 `current` 連結）檢查：檔案本身、它上面的每一層資料夾，都只能由本帳號或 root 擁有，而且群組和其他人都不能寫（root 擁有、有 sticky bit 的 /tmp 例外）。通過檢查後，執行的就是剛剛檢查的那個真實檔案。課程 release 目前整包都是群組可寫，安裝新 release 時要先 `chmod -R go-w`，不然總入口會拒絕。
@@ -43,6 +43,12 @@ d=$(mktemp -d) && { scp mac-mini:/Volumes/JCV-Projects/runtime/jcv-ops/podcast-l
 - 寫入任何一邊之前，兩邊的設定程式都會先讀出來編譯一次；`current` 指向不存在的版本算壞掉，不算還沒裝。
 - 設定程式逾時會連同它啟動的子程序一起停掉（整個程序群組）。
 - 課程 release 的權限：t10 已把課程安裝那一行改成 umask 022，並設定 `tar.umask=0022`，所以新版一裝好就不會群組可寫。裝完由 t8 跑 `--status`，結束碼要是 0。
+
+### PD 登入驗收
+
+PD 和課程都設好後，總入口用記憶體裡同一組密碼向本機 `127.0.0.1:3002` 送一次 `POST /api/session/bootstrap`。HTTP 200 且回應為 `{"ok":true}` 時印 `PD 登入 OK`。驗收失敗時印 `PD 登入 FAIL：<原因>`、結束碼為 3，兩邊都保留新密碼。總入口不做錯密碼測試。
+
+PD 換版時，在 PD 卡步驟 4 `reload` 之後、步驟 6 開 Serve 之前跑 MacBook 腳本。舊版 3002 不認 podcast 雜湊檔，提早跑會驗收失敗。
 
 ## 寫入失敗時
 

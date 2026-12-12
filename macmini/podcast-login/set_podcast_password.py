@@ -2,37 +2,47 @@
 """Set the shared `podcast` login password on the course site and on PD in one go.
 
 Reads ONE line (the password) from stdin, hands it on stdin to each side's own setter
-program in order (PD first, then course), and prints one short line per side:
+program in order (PD first, then course), and checks PD login once after both succeed:
 
     PD OK
     課程 OK
+    PD 登入 OK
 
 The password never goes into argv, the environment, a file, or any output. Each setter
 is run as `/usr/bin/python3 -I -B <setter> --user podcast` and must print exactly `OK`
 and exit 0 on success (interface agreed with t10 and t12, 2026-12-12).
 
-PD is skipped until its setter is installed (`PD 略過（還沒裝…）`). On failure, restore
-the old PD credential only if the file still matches what the entry observed after
-the PD setter. A failed course setter can leave the course credential changed.
+PD is skipped until its setter is installed (`PD 略過（還沒裝…）`). On setter failure,
+restore the old PD credential only if the file still matches what the entry observed
+after the PD setter. A failed course setter can leave the course credential changed.
+A failed login check prints `PD 登入 FAIL：<reason>` and keeps both new credentials.
 
 Usage (on mac-mini; normally fed by macbook-set-password.sh over ssh):
     printf '%s\\n' "$pw" | /usr/bin/python3 -I -B set_podcast_password.py
     /usr/bin/python3 -I -B set_podcast_password.py --status      # read-only; exit 1 if course not usable
     /usr/bin/python3 -I -B set_podcast_password.py --self-test   # fake setters in a temp dir
 
-Exit codes: 0 no side failed and at least one set; 1 a side failed or none installed; 2 bad input.
+Exit codes: 0 at least one setter succeeded and all attempted checks passed.
+1 a setter failed or none installed, 2 bad input, 3 both setters succeeded but PD login failed.
 Compatible with macOS /usr/bin/python3 (3.9+), standard library only.
 """
 from __future__ import annotations
 
+import base64
 import fcntl
+import hashlib
+from http.client import HTTPException
+import json
 import os
 from pathlib import Path
 import signal
+import socket
 import stat
 import subprocess
 import sys
 import tempfile
+from urllib.error import HTTPError, URLError
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 USER = "podcast"
 PYTHON = "/usr/bin/python3"
@@ -44,6 +54,9 @@ TARGETS = (
              "/scripts/course-live/site/set-podcast-login.py", True),
 )
 PD_PASSWORD_FILE = Path(".config/jcv/portfolio-dashboard/login-podcast.json")
+PD_LOGIN_URL = "http://127.0.0.1:3002/api/session/bootstrap"
+PD_LOGIN_TIMEOUT_SEC = 10
+PD_LOGIN_MAX_BODY = 64 * 1024
 MIN_LEN = 6        # course side's rule for the podcast user; checked here so no side is half-set
 MAX_LEN = 128
 MAX_STDIN = 4096
@@ -319,9 +332,57 @@ def report_pd_recovery(path: Path, previous: bytes | None, written: bytes | None
     return True, "PD 已還原成原本的密碼"
 
 
+class NoRedirect(HTTPRedirectHandler):
+    def http_error_302(self, req, fp, code, msg, headers):
+        # Leave the status to urllib's default error handler without parsing Location.
+        return None
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+def probe_pd_login(password: str, url: str = PD_LOGIN_URL,
+                   timeout: float = PD_LOGIN_TIMEOUT_SEC) -> str | None:
+    """Check PD once and return only a fixed failure reason, if any."""
+    auth = base64.b64encode(f"{USER}:{password}".encode("utf-8")).decode("ascii")
+    request = Request(url, data=b"", headers={"Authorization": f"Basic {auth}"}, method="POST")
+    opener = build_opener(ProxyHandler({}), NoRedirect())
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            if response.status != 200:
+                return f"HTTP {response.status}"
+            body = response.read(PD_LOGIN_MAX_BODY)
+            # A response without Content-Length could continue past the read limit.
+            complete = response.length == 0 or (response.length is None and len(body) < PD_LOGIN_MAX_BODY)
+    except HTTPError as exc:
+        with exc:
+            if exc.code == 401:
+                return "HTTP 401（密碼不符或 3002 還不是新版）"
+            if exc.code == 429:
+                return "HTTP 429（被鎖，15 分鐘後再試）"
+            return f"HTTP {exc.code}"
+    except URLError as exc:
+        if isinstance(exc.reason, (TimeoutError, socket.timeout)):
+            return f"逾時（超過 {timeout:g} 秒）"
+        return "連不上 127.0.0.1:3002"
+    except (TimeoutError, socket.timeout):
+        return f"逾時（超過 {timeout:g} 秒）"
+    except (OSError, HTTPException):
+        return "連不上 127.0.0.1:3002"
+
+    if complete:
+        try:
+            result = json.loads(body)
+        except (ValueError, RecursionError):
+            result = None
+        if isinstance(result, dict) and len(result) == 1 and result.get("ok") is True:
+            return None
+    return '回應不是 {"ok":true}'
+
+
 def set_all(password: str, targets=TARGETS, python: str = PYTHON,
-            lock_fd: int | None = None, *, pd_password_path: Path | None = None) -> tuple[bool, list[str]]:
-    """Preflight both setters, then set PD and course in order under the entry lock."""
+            lock_fd: int | None = None, *, pd_password_path: Path | None = None,
+            pd_probe=probe_pd_login) -> tuple[int, list[str]]:
+    """Set PD and course in order and return the exit code and result lines."""
     plan: dict[str, str] = {}
     broken = []
     lines: list[str] = []
@@ -336,7 +397,7 @@ def set_all(password: str, targets=TARGETS, python: str = PYTHON,
         else:
             plan[name] = real
     if broken:
-        return False, broken + ["全部都沒有改（先修好上面的問題再重跑）"]
+        return 1, broken + ["全部都沒有改（先修好上面的問題再重跑）"]
 
     pd_path = pd_password_path if pd_password_path is not None else Path.home() / PD_PASSWORD_FILE
     previous = written = None
@@ -344,30 +405,34 @@ def set_all(password: str, targets=TARGETS, python: str = PYTHON,
         try:
             previous = read_pd_password(pd_path)
         except OSError:
-            return False, ["PD 失敗：專用密碼檔無法安全讀取", "全部都沒有改"]
+            return 1, ["PD 失敗：專用密碼檔無法安全讀取", "全部都沒有改"]
         _, err = run_setter(plan["PD"], password, python, lock_fd)
         try:
             written = read_pd_password(pd_path)
         except OSError:
-            return False, [f"PD 失敗：{err or '專用密碼檔無法安全讀取'}，課程未執行",
-                           "PD 還原失敗：兩邊密碼可能不同，請交 t8"]
+            return 1, [f"PD 失敗：{err or '專用密碼檔無法安全讀取'}，課程未執行",
+                       "PD 還原失敗：兩邊密碼可能不同，請交 t8"]
         if err is not None:
             restored, recovery = report_pd_recovery(pd_path, previous, written)
             lines = [f"PD 失敗：{err}，課程未執行", recovery]
             if restored:
                 lines.append("全部都沒有改")
-            return False, lines
+            return 1, lines
         if written is None:
-            return False, ["PD 失敗：設定程式回 OK 後找不到專用密碼檔，課程未執行",
-                           "PD 狀態不確定，請交 t8"]
+            return 1, ["PD 失敗：設定程式回 OK 後找不到專用密碼檔，課程未執行",
+                       "PD 狀態不確定，請交 t8"]
 
     if "課程" not in plan:
-        return "PD" in plan, ["PD OK"] if "PD" in plan else lines
+        return (0, ["PD OK"]) if "PD" in plan else (1, lines)
     rc, err = run_setter(plan["課程"], password, python, lock_fd)
     if err is None:
-        if "PD" in plan:
-            lines.append("PD OK")
-        return True, lines + ["課程 OK"]
+        if "PD" not in plan:
+            return 0, lines + ["課程 OK"]
+        lines.extend(["PD OK", "課程 OK"])
+        reason = pd_probe(password)
+        if reason is not None:
+            return 3, lines + [f"PD 登入 FAIL：{reason}"]
+        return 0, lines + ["PD 登入 OK"]
 
     # The course setter only guarantees no write on exit code 2.
     course_state = "課程沒有改" if rc == 2 else "課程狀態不確定（可能已改成新密碼）"
@@ -378,20 +443,21 @@ def set_all(password: str, targets=TARGETS, python: str = PYTHON,
         lines.append(recovery)
     if rc == 2 and restored:
         lines.append("全部都沒有改")
-    return False, lines
+    return 1, lines
 
 
 def locked_set_all(password: str, targets=TARGETS, python: str = PYTHON,
                    lock_path: str = LOCK_PATH, *,
-                   pd_password_path: Path | None = None) -> tuple[bool, list[str]]:
+                   pd_password_path: Path | None = None,
+                   pd_probe=probe_pd_login) -> tuple[int, list[str]]:
     os.makedirs(os.path.dirname(lock_path), mode=0o700, exist_ok=True)
     fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
-            return False, ["沒有設定：另一次設定正在跑，等它結束再試"]
-        return set_all(password, targets, python, fd, pd_password_path=pd_password_path)
+            return 1, ["沒有設定：另一次設定正在跑，等它結束再試"]
+        return set_all(password, targets, python, fd, pd_password_path=pd_password_path, pd_probe=pd_probe)
     finally:
         os.close(fd)
 
@@ -408,15 +474,16 @@ def status(targets=TARGETS) -> tuple[bool, list[str]]:
     return ready, out
 
 
-FAKE_SETTER = """import os, sys
+FAKE_SETTER = """import hashlib, os, sys
 line = sys.stdin.readline().rstrip("\\n")
 if sys.argv[1:] != ["--user", "podcast"]:
     sys.stderr.write("bad args\\n"); sys.exit(3)
-if sys.argv[0].endswith("a.py") and line == "reject-me-pw":
+digest = hashlib.sha256(line.encode("utf-8")).hexdigest()
+if sys.argv[0].endswith("a.py") and digest == "{rejected_digest}":
     sys.stderr.write("rejected " + line + "\\n"); sys.exit(2)
 fd = os.open(sys.argv[0] + ".got", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
 with os.fdopen(fd, "w") as fh:
-    fh.write(line)
+    fh.write(digest)
 print("OK")
 """
 
@@ -426,30 +493,42 @@ def self_test(python: str = sys.executable) -> bool:
         tmp = os.path.realpath(tmp_raw)  # e.g. /var -> /private/var on macOS: no links in the path
         a = os.path.join(tmp, "a.py")
         b = os.path.join(tmp, "b.py")
+        rejected = "reject-me-pw"
+        fake_setter = FAKE_SETTER.format(rejected_digest=hashlib.sha256(rejected.encode()).hexdigest())
         for p in (a, b):
             with open(p, "w", encoding="utf-8") as fh:
-                fh.write(FAKE_SETTER)
+                fh.write(fake_setter)
             os.chmod(p, 0o700)
         targets = (("課程", a, True), ("PD", b, False))
         pd_path = Path(b + ".got")
-        ok, lines = set_all("selftest-pw-9", targets, python, pd_password_path=pd_path)
-        good = ok and lines == ["PD OK", "課程 OK"]
+        expected = hashlib.sha256(b"selftest-pw-9").hexdigest()
+
+        def fake_probe(password):
+            if password == "selftest-pw-9":
+                return None
+            return "HTTP 500"
+
+        rc, lines = set_all("selftest-pw-9", targets, python, pd_password_path=pd_path, pd_probe=fake_probe)
+        good = rc == 0 and lines == ["PD OK", "課程 OK", "PD 登入 OK"]
         for p in (a, b):
             with open(p + ".got", encoding="utf-8") as fh:
-                good = good and fh.read() == "selftest-pw-9"
-        ok2, lines2 = set_all("reject-me-pw", targets, python, pd_password_path=pd_path)
-        good = good and not ok2 and lines2[0].startswith("課程 失敗") and "reject-me-pw" not in "".join(lines2)
-        good = good and lines2[1] == "PD 已還原成原本的密碼" and pd_path.read_bytes() == b"selftest-pw-9"
+                good = good and fh.read() == expected
+        rc2, lines2 = set_all(rejected, targets, python, pd_password_path=pd_path, pd_probe=fake_probe)
+        good = good and rc2 == 1 and lines2[0].startswith("課程 失敗") and rejected not in "".join(lines2)
+        good = good and lines2[1] == "PD 已還原成原本的密碼" and pd_path.read_text() == expected
         good = good and lines2[-1] == "全部都沒有改"
-        ok3, lines3 = set_all("selftest-pw-9", (("課程", a, True), ("PD", os.path.join(tmp, "missing.py"), False)), python)
-        good = good and ok3 and lines3[0].startswith("PD 略過")
-        ok4, _ = set_all("selftest-pw-9", (("課程", os.path.join(tmp, "missing.py"), True),), python)
-        good = good and not ok4
+        rc3, lines3 = set_all("selftest-pw-9", (("課程", a, True), ("PD", os.path.join(tmp, "missing.py"), False)),
+                              python, pd_probe=fake_probe)
+        good = good and rc3 == 0 and lines3[0].startswith("PD 略過")
+        rc4, _ = set_all("selftest-pw-9", (("課程", os.path.join(tmp, "missing.py"), True),),
+                         python, pd_probe=fake_probe)
+        good = good and rc4 == 1
     return good
 
 
 def main(argv=None, stdin=None, stdout=None, targets=TARGETS, python: str = PYTHON,
-         lock_path: str = LOCK_PATH, *, pd_password_path: Path | None = None) -> int:
+         lock_path: str = LOCK_PATH, *, pd_password_path: Path | None = None,
+         pd_probe=probe_pd_login) -> int:
     argv = sys.argv[1:] if argv is None else argv
     stdout = stdout or sys.stdout
     if argv == ["--status"]:
@@ -471,11 +550,12 @@ def main(argv=None, stdin=None, stdout=None, targets=TARGETS, python: str = PYTH
     except InputError as exc:
         print(f"沒有設定：{exc}", file=stdout)
         return 2
-    ok, lines = locked_set_all(password, targets, python, lock_path, pd_password_path=pd_password_path)
+    rc, lines = locked_set_all(password, targets, python, lock_path,
+                               pd_password_path=pd_password_path, pd_probe=pd_probe)
     del password
     for line in lines:
         print(line, file=stdout)
-    return 0 if ok else 1
+    return rc
 
 
 if __name__ == "__main__":
