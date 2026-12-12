@@ -3,16 +3,19 @@
 
 由一般帳號 chenkuichen 的 LaunchAgent 執行，不用 root、不用系統帳號；支援從
 /Volumes/JCV-Projects/runtime/imap-backup/ 執行、讀取預設設定、雙卷 VolumeUUID 檢查與
-check-config 唯讀預檢。一場 = run → collect → push，同一把鎖從頭鎖到尾；三段都是同一個 UID。
+check-config 唯讀預檢。同一把鎖從頭鎖到尾；各段都是同一個 UID。
+- v1 一場 = run → collect → push（兩段）；v2 一場 = run → export → collect → push（三段，`exports` 必須在 `data` 之外，唯讀來源）。
 - run：拒絕 root；核程式與設定只有本人可寫、時區、持鎖前先核鎖所在掛載卷、取鎖、核所有掛載卷
-  VolumeUUID、發本輪 ID，再依序啟動兩段。
+  VolumeUUID、發本輪 ID，再依序啟動各段。
+- export（僅 v2）：sandbox-exec 禁網、只能寫 `exports`、讀不到金鑰／state／spool／data/state；
+  只讀新增事件檔並核對 sha256 與憑證字樣，分批（64 MiB／20,000 檔）寫 `.pending-*` 後原子封成 `batch-*`。
 - collect：sandbox-exec 禁網、只能寫 spool；全部驗過才把 .partial-<ID> 原子 no-clobber 封成 run-<ID>。
   任何一批失敗＝本輪收集失敗，不封、不推（跟 Linux「部分成功也推」不同）。
 - push：原子領取本輪 ID 一次，只讀本輪封存包並重驗，核對 deploy_key 權限 0600 與 known_hosts 完整性，
   只推固定的 data/imap-daily（不 force），最後用遠端讀回的 commit 與每檔 blob 雜湊驗收，無變更也驗。
-- audit：唯讀，核帳本 hash、既有匯出 manifest／receipt 與已匯出集合；不寫游標、不匯出。
-- check-config：唯讀預檢，檢查程式／設定權限、時區、雙卷 VolumeUUID、spool／state、deploy_key 0600
-  與 known_hosts 完整性，不寫鎖也不觸發備份。
+- audit：唯讀，核帳本 hash、既有匯出 manifest／receipt 與已匯出集合；v2 一併納入 `runs` 三項待匯出數；不寫游標、不匯出。
+- check-config：唯讀預檢，檢查程式／設定權限、時區、雙卷 VolumeUUID、spool／state（v2 含 exports／data／ledger）、
+  deploy_key 0600 與 known_hosts 完整性，不寫鎖也不觸發備份。
 
 審查修正（OPS-51 R1 五項 major）：只推固定網址的唯一分支、不推 tag；每次推前核候選 commit 的 blob；
 任何改寫前先保全未推提交與未提交內容（不行就停）；collect／push 只准由持鎖的當輪 run 觸發；
@@ -43,7 +46,9 @@ import stat
 import subprocess
 import sys
 import time
+from urllib.parse import unquote
 import uuid
+from zoneinfo import ZoneInfo
 
 BRANCH = 'data/imap-daily'
 REMOTES = {'git@github.com:qw2811569/jcv-courses.git'}
@@ -51,10 +56,15 @@ FILES = ['status', 'latest', 'packet', 'release']
 RELEASE = re.compile(r'202[0-9]{5}-[0-9]{4}-[a-f0-9]{8}')
 BATCH = re.compile(r'batch-\d{8}T\d{6}\+0800-[a-f0-9]{8}')
 EVENT = re.compile(r'(?:[a-z][a-z0-9-]*/){1,3}[a-f0-9]{64}\.json')
+EVENT_FILE = re.compile(r'^[a-f0-9]{64}\.json$')
 RUN = re.compile(r'\d{8}T\d{6}\+0800-[a-f0-9]{8}')
 NAME = re.compile(r'[A-Za-z0-9_.+-]{1,200}')
-# MAX_FILE 是 macOS 單檔上限（Linux 是 16 MiB）；批次與項目數上限同 Linux。
+# MAX_FILE 是 macOS 單檔上限（Linux 是 16 MiB）；collect 批次與項目數上限同 Linux。
 MAX_FILE, MAX_BATCH, MAX_ENTRIES = 64 * 1024 * 1024, 128 * 1024 * 1024, 40000
+EXPORT_BATCH_MAX_BYTES, EXPORT_BATCH_MAX_FILES = 64 * 1024 * 1024, 20000
+EXPORT_MAX_BATCHES = 64
+LARGE_FILE_THRESHOLD = 50_000_000
+EXPORT_RETRY_LIMIT, EXPORT_RETRY_DELAY = 3, 60
 LINUX_MAX_FILE = 16 * 1024 * 1024
 CHUNK = 1024 * 1024
 KEEP_SEALED = 2
@@ -62,9 +72,26 @@ PYTHON = '/usr/bin/python3'
 GIT, SSH, SANDBOX, DISKUTIL = '/usr/bin/git', '/usr/bin/ssh', '/usr/bin/sandbox-exec', '/usr/sbin/diskutil'
 SCHEMA, COLLECT_SCHEMA, RECEIPT_SCHEMA = ('jcv.imap-backup-macos/v1', 'jcv.imap-backup-macos-collect/v1',
                                           'jcv.imap-backup-macos-receipt/v1')
+SCHEMA_V1 = SCHEMA
+SCHEMA_V2 = 'jcv.imap-backup-macos/v2'
+SCHEMAS = {SCHEMA_V1, SCHEMA_V2}
 CONFIG_KEYS = {'schema', 'exports', 'data', 'ledger', 'mounts', 'spool', 'state', 'lock', 'key', 'knownHosts',
                'remote', 'dailyGate'}
-TIMEOUT = {'collect': 20 * 60, 'push': 20 * 60}
+V2_OPTIONAL_KEYS = {'exportRetryDelay'}
+TIMEOUT = {'export': 30 * 60, 'collect': 20 * 60, 'push': 20 * 60}
+KINDS = ('adoption', 'adoption-intent', 'adoption-link', 'prediction', 'reconciliation',
+         'coverage', 'daily', 'failure', 'snapshot', 'outbox-completed', 'measurement')
+AUXILIARY_DIRS = ('runs/ledger-adoptions', 'runs/ledger-failures')
+MODULE_FAILURE_REL = 'runs/ledger-module-failure.json'
+MODULE_FAILURE_PREFIX = 'runs/ledger-module-failure/'
+# 與 imap-ledger/export-events.py 同一份 P4 憑證字樣規則（由 test_macos.py 釘住一致）。
+POLICY_SOURCE_SHA256 = 'ced6e991d9d19880717db296b0ebf1ef310ddcd28b5458c9af7401ad520de276'
+POLICY_PATTERN_SHA256 = '900cb5726cdeb5519c29bf1dce6d4011aed2a7030cf52edacb0f0af69beb1387'
+UNSAFE = re.compile(r'''(?:api[_-]?key|(?:access[_-]?|refresh[_-]?|finmind[_-]?|host[_-]?)?token|private[_-]?key|credential|secret|password|passwd|authorization|cookie|金鑰|密碼|權杖|presenter[_-]?invite)|\.env(?:\b|\.)|-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]+|AKIA[A-Z0-9]{16})|\bBearer\s+[A-Za-z0-9._-]+|(?:^|[\/\\])(?:\.ssh|\.aws|\.config\/gcloud)(?:[\/\\]|$)|(?:\/etc\/[^\s"']*(?:\.env|credential|secret)|\/[^\s"']*\.(?:pem|key|p12|pfx))|[A-Za-z]:\\[^\n]*(?:credential|\.ssh|\.env)''', re.I)
+UNSAFE_ASCII = re.compile(UNSAFE.pattern, re.I | re.A)
+QUOTED_STR = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"')
+QUOTED_STR_S = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"', re.S)
+WS_NORMALIZE = re.compile(r'[\s\ufeff]')
 # 測試注入點；正式一律 True / 指向正式 runtime 目錄。
 REQUIRE_DARWIN = True
 DEFAULT_RUNTIME_DIR = Path('/Volumes/JCV-Projects/runtime/imap-backup')
@@ -204,10 +231,25 @@ def inside(child, parent):
     return child == parent or parent in child.parents
 
 
+def safe_token(text, limit=80):
+    return re.sub(r'[^A-Za-z0-9_.-]', '_', str(text))[:limit] or 'invalid'
+
+
+def is_v2(config):
+    return config['schema'] == SCHEMA_V2
+
+
 def load_config(path):
     config = json.loads(read_small(path, 64 * 1024), object_pairs_hook=unique)
-    require(isinstance(config, dict) and config.get('schema') == SCHEMA, 'config_schema')
-    require(set(config) == CONFIG_KEYS, 'config_keys')
+    require(isinstance(config, dict) and config.get('schema') in SCHEMAS, 'config_schema')
+    schema = config['schema']
+    if schema == SCHEMA_V1:
+        require(set(config) == CONFIG_KEYS, 'config_keys')
+    else:
+        require(CONFIG_KEYS <= set(config) <= (CONFIG_KEYS | V2_OPTIONAL_KEYS), 'config_keys')
+        if 'exportRetryDelay' in config:
+            delay = config['exportRetryDelay']
+            require(type(delay) in (int, float) and 0 <= delay <= 300, 'config_export_retry_delay')
     for key in ['exports', 'data', 'ledger', 'spool', 'state', 'lock', 'key', 'knownHosts']:
         config[key] = canonical(config[key], 'config_path_' + key)
     require(config['dailyGate'] is None, 'daily_gate_not_supported_yet')
@@ -220,14 +262,22 @@ def load_config(path):
         mount['path'] = canonical(mount['path'], 'config_path_mount')
     mount_paths = [m['path'] for m in config['mounts']]
     require(len(set(mount_paths)) == len(mount_paths), 'config_mounts')
-    data, spool, state = config['data'], config['spool'], config['state']
-    require(inside(config['exports'], data) and inside(config['ledger'], data), 'config_sources_outside_data')
-    for one, other in [(spool, data), (state, data), (spool, state),
-                       (config['key'], data), (config['key'], spool), (config['key'], state),
-                       (config['knownHosts'], data), (config['knownHosts'], spool), (config['knownHosts'], state),
-                       (config['key'], config['knownHosts']),
-                       (config['lock'], data), (config['lock'], spool), (config['lock'], state),
-                       (config['lock'], config['key']), (config['lock'], config['knownHosts'])]:
+    exports, data, ledger, spool, state = config['exports'], config['data'], config['ledger'], config['spool'], config['state']
+    if schema == SCHEMA_V1:
+        require(inside(exports, data) and inside(ledger, data), 'config_sources_outside_data')
+    else:
+        require(inside(ledger, data) and ledger != data, 'config_sources_outside_data')
+        require(not inside(exports, data) and not inside(data, exports), 'config_exports_inside_data')
+    pairs = [(spool, data), (state, data), (spool, state),
+             (config['key'], data), (config['key'], spool), (config['key'], state),
+             (config['knownHosts'], data), (config['knownHosts'], spool), (config['knownHosts'], state),
+             (config['key'], config['knownHosts']),
+             (config['lock'], data), (config['lock'], spool), (config['lock'], state),
+             (config['lock'], config['key']), (config['lock'], config['knownHosts'])]
+    if schema == SCHEMA_V2:
+        pairs.extend([(exports, spool), (exports, state), (exports, config['key']),
+                      (exports, config['knownHosts']), (exports, config['lock'])])
+    for one, other in pairs:
         require(not inside(one, other) and not inside(other, one), 'config_paths_overlap')
     return config
 
@@ -407,12 +457,17 @@ def quoted(path):
 
 def profile(kind, config, run_id=None):
     lines = ['(version 1)', '(allow default)', '(deny file-write*)']
-    writable = [config['spool'] if kind == 'collect' else config['state']]
-    if kind == 'collect':
+    writable = [{'export': config['exports'], 'collect': config['spool'], 'push': config['state']}[kind]]
+    if kind == 'export':
+        lines.append('(deny network*)')
+        lines.append(f'(deny file-read* (subpath {quoted(config["state"])}) (subpath {quoted(config["spool"])}) '
+                     f'(literal {quoted(config["key"])}) (subpath {quoted(config["data"] / "state")}))')
+    elif kind == 'collect':
         lines.append('(deny network*)')
         lines.append(f'(deny file-read* (subpath {quoted(config["state"])}) (literal {quoted(config["key"])}))')
     else:
-        lines.append(f'(deny file-read* (subpath {quoted(config["data"])}) (subpath {quoted(config["spool"])}))')
+        lines.append(f'(deny file-read* (subpath {quoted(config["data"])}) '
+                     f'(subpath {quoted(config["exports"])}) (subpath {quoted(config["spool"])}))')
         if run_id is not None:
             # push 只看得到本輪封存包，舊包與半成品都讀不到。
             lines.append(f'(allow file-read* (subpath {quoted(config["spool"] / ("run-" + run_id))}))')
@@ -567,6 +622,7 @@ def require_gate(config, run_id, phase):
         raise RuntimeError('run_gate_missing')
     require(gate.get('runId') == run_id and gate.get('phase') == phase and gate.get('pid') == os.getppid(),
             'run_gate_mismatch')
+    return gate
 
 
 def child(kind, config, config_path, run_id):
@@ -574,7 +630,7 @@ def child(kind, config, config_path, run_id):
             '--await-go']
     if darwin():
         argv = [SANDBOX, '-p', profile(kind, config, run_id)] + argv
-    home = config['spool'] if kind == 'collect' else config['state']
+    home = {'export': config['exports'], 'collect': config['spool'], 'push': config['state']}[kind]
     env = {'PATH': '/usr/bin:/bin:/usr/sbin:/sbin', 'LANG': 'C.UTF-8', 'HOME': str(home), 'TMPDIR': str(home),
            'TZ': 'Asia/Taipei'}
     code, out, err, timed, _ = spawn(argv, env, TIMEOUT[kind], active_path(config), {'phase': kind, 'runId': run_id})
@@ -608,6 +664,17 @@ def check_previous(config):
     path.unlink()
 
 
+def parse_phase_line(output, phase):
+    for line in reversed(output.splitlines()):
+        try:
+            payload = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(payload, dict) and payload.get('phase') == phase:
+            return payload
+    return {}
+
+
 def run(config_path):
     require(darwin() or not REQUIRE_DARWIN, 'macos_required')
     require(os.geteuid() != 0, 'root_refused')
@@ -630,7 +697,8 @@ def run(config_path):
         check_previous(config)
         gate_path(config).unlink(missing_ok=True)
         check_mounts(config, extra_paths=(config_path, program))
-        for key in ['spool', 'state']:
+        checked_dirs = ['spool', 'state'] + (['exports'] if is_v2(config) else [])
+        for key in checked_dirs:
             info = os.lstat(config[key])
             require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid()
                     and stat.S_IMODE(info.st_mode) == 0o700, key + '_owner_or_mode')
@@ -638,6 +706,18 @@ def run(config_path):
         emit({'phase': 'start', 'runId': run_id})
         try:
             gate = {'runId': run_id, 'pid': os.getpid()}
+            export_meta = None
+            if is_v2(config):
+                write_replace(gate_path(config), json.dumps({**gate, 'phase': 'export'}).encode())
+                code, why, export_out = child('export', config, config_path, run_id)
+                if code != 0:
+                    raise RuntimeError('export_failed:' + why)
+                export_meta = parse_phase_line(export_out, 'export')
+                require(export_meta.get('status') == 'EXPORTED'
+                        and export_meta.get('runId') == run_id
+                        and type(export_meta.get('pendingAfter')) is int
+                        and export_meta['pendingAfter'] == 0,
+                        'export_pending_remaining')
             write_replace(gate_path(config), json.dumps({**gate, 'phase': 'collect'}).encode())
             code, why, _ = child('collect', config, config_path, run_id)
             if code != 0:
@@ -645,17 +725,508 @@ def run(config_path):
             sealed = config['spool'] / ('run-' + run_id) / 'collect.json'
             require(json.loads(read_small(sealed, 16 * 1024 * 1024)).get('runId') == run_id, 'collect_failed:not_sealed')
             # 當輪 collect 成功並封存，才把閘門切到 push。
-            write_replace(gate_path(config), json.dumps({**gate, 'phase': 'push'}).encode())
+            push_gate = {**gate, 'phase': 'push'}
+            if export_meta is not None:
+                push_gate['pendingAfter'] = export_meta['pendingAfter']
+            write_replace(gate_path(config), json.dumps(push_gate).encode())
             code, why, out = child('push', config, config_path, run_id)
             if code != 0:
                 raise RuntimeError('push_failed:' + why)
             require('remote verified ' in out and f'run {run_id}' in out, 'push_not_verified')
+            if is_v2(config):
+                push_meta = parse_phase_line(out, 'push')
+                pending_after = push_meta.get('pendingAfter')
+                require(type(pending_after) is int and pending_after == 0, 'export_pending_remaining')
+                emit({
+                    'status': 'RUN_OK',
+                    'runId': run_id,
+                    'newBatches': push_meta.get('newBatches', []),
+                    'newEvents': push_meta.get('newEvents', 0),
+                    'pendingAfter': pending_after,
+                    'largeFiles': push_meta.get('largeFiles', []),
+                })
+                return 0
         finally:
             gate_path(config).unlink(missing_ok=True)
         emit({'status': 'RUN_OK', 'runId': run_id})
         return 0
     finally:
         os.close(fd)
+
+
+# ---- export：唯讀來源，只讀新檔，分批原子封存到 exports --------------------
+
+class RetryableExportError(RuntimeError):
+    """來源忙碌（.writer）或變動，可重試。"""
+
+
+def assert_nonsecret(raw):
+    try:
+        text = raw.decode('utf-8')
+        parsed = json.loads(text)
+    except (UnicodeDecodeError, ValueError):
+        raise RuntimeError('source_invalid_json')
+    seen = set()
+
+    def visit(value):
+        if isinstance(value, str):
+            if value in seen:
+                return
+            seen.add(value)
+            for _ in range(4):
+                require(not UNSAFE.search(value) and not UNSAFE_ASCII.search(value), 'secret_pattern')
+                spaced = WS_NORMALIZE.sub(' ', value)
+                if spaced != value:
+                    require(not UNSAFE_ASCII.search(spaced), 'secret_pattern')
+                matches = QUOTED_STR.findall(value)
+                if '\n' in value:
+                    matches = matches + QUOTED_STR_S.findall(value)
+                for token in dict.fromkeys(matches):
+                    try:
+                        decoded = json.loads(token)
+                    except ValueError:
+                        continue
+                    visit(decoded)
+                decoded = unquote(value)
+                if decoded == value:
+                    break
+                value = decoded
+        elif isinstance(value, dict):
+            for key, child in value.items():
+                visit(key)
+                visit(child)
+        elif isinstance(value, list):
+            for child in value:
+                visit(child)
+
+    try:
+        visit(text)
+        visit(parsed)
+    finally:
+        seen.clear()
+
+
+def dir_version(path, required=False):
+    try:
+        meta = os.lstat(str(path))
+    except FileNotFoundError:
+        require(not required, 'source_directory_missing')
+        return None
+    require(stat.S_ISDIR(meta.st_mode), 'source_directory_type')
+    return (meta.st_dev, meta.st_ino, meta.st_mtime_ns, meta.st_ctime_ns)
+
+
+def source_file_version(path):
+    meta = os.lstat(str(path))
+    require(stat.S_ISREG(meta.st_mode), 'source_not_regular')
+    require(meta.st_size > 0, 'source_empty_file:' + safe_token(path.name))
+    require(meta.st_size <= MAX_FILE, 'file_size_limit:' + safe_token(path.name))
+    return (meta.st_dev, meta.st_ino, meta.st_size, meta.st_mtime_ns, meta.st_ctime_ns)
+
+
+def dot_entry_stamp(path):
+    try:
+        meta = os.lstat(str(path))
+    except FileNotFoundError:
+        raise RetryableExportError('source_changed_retry_after_writer')
+    require(stat.S_ISREG(meta.st_mode), 'source_not_regular')
+    return (meta.st_dev, meta.st_ino, meta.st_size, meta.st_mtime_ns, meta.st_ctime_ns)
+
+
+def snapshot_sources(ledger, data):
+    """列出並 stat 全部來源（prediction-ledger 與 runs 三項）；不可刪改 .writer。"""
+    if os.path.lexists(str(ledger / '.writer')):
+        raise RetryableExportError('ledger_busy')
+    dir_version(data, required=True)
+    ledger_ver = dir_version(ledger, required=True)
+    runs_ver = dir_version(data / 'runs', required=False)
+    dir_stamps = {'ledger': ledger_ver, 'runs': runs_ver}
+    dot_stamps, ledger_files, aux_files = {}, {}, {}
+
+    try:
+        ledger_entries = sorted(os.listdir(str(ledger)))
+    except FileNotFoundError:
+        raise RetryableExportError('source_changed_retry_after_writer')
+    for name in ledger_entries:
+        if name == '.writer':
+            raise RetryableExportError('ledger_busy')
+        require(not name.startswith('.env'), 'secret_filename')
+        entry_path = ledger / name
+        if name.startswith('.'):
+            try:
+                meta = os.lstat(str(entry_path))
+            except FileNotFoundError:
+                raise RetryableExportError('source_changed_retry_after_writer')
+            if stat.S_ISDIR(meta.st_mode):
+                raise RuntimeError('unknown_ledger_dir:' + safe_token(name))
+            require(stat.S_ISREG(meta.st_mode), 'source_not_regular')
+            dot_stamps['ledger/' + name] = (meta.st_dev, meta.st_ino, meta.st_size, meta.st_mtime_ns, meta.st_ctime_ns)
+            continue
+        if name not in KINDS:
+            try:
+                meta = os.lstat(str(entry_path))
+            except FileNotFoundError:
+                raise RetryableExportError('source_changed_retry_after_writer')
+            if stat.S_ISDIR(meta.st_mode):
+                raise RuntimeError('unknown_ledger_dir:' + safe_token(name))
+            if stat.S_ISLNK(meta.st_mode):
+                raise RuntimeError('source_not_regular')
+            raise RuntimeError('unexpected_source_name:' + safe_token(name))
+        dir_stamps['ledger/' + name] = dir_version(entry_path, required=True)
+        try:
+            children = sorted(os.listdir(str(entry_path)))
+        except FileNotFoundError:
+            raise RetryableExportError('source_changed_retry_after_writer')
+        for child in children:
+            require(not child.startswith('.env'), 'secret_filename')
+            child_path = entry_path / child
+            if child.startswith('.'):
+                dot_stamps[f'{name}/{child}'] = dot_entry_stamp(child_path)
+                continue
+            require(EVENT_FILE.fullmatch(child), 'unexpected_source_name:' + safe_token(child))
+            try:
+                f_stamp = source_file_version(child_path)
+            except FileNotFoundError:
+                raise RetryableExportError('source_changed_retry_after_writer')
+            ledger_files[f'{name}/{child}'] = (child_path, f_stamp)
+
+    for prefix in AUXILIARY_DIRS:
+        directory = data / prefix
+        d_ver = dir_version(directory, required=False)
+        dir_stamps[prefix] = d_ver
+        if d_ver is None:
+            continue
+        try:
+            children = sorted(os.listdir(str(directory)))
+        except FileNotFoundError:
+            raise RetryableExportError('source_changed_retry_after_writer')
+        for child in children:
+            require(not child.startswith('.env'), 'secret_filename')
+            child_path = directory / child
+            if child.startswith('.'):
+                dot_stamps[f'{prefix}/{child}'] = dot_entry_stamp(child_path)
+                continue
+            require(EVENT_FILE.fullmatch(child), 'unexpected_source_name:' + safe_token(child))
+            try:
+                f_stamp = source_file_version(child_path)
+            except FileNotFoundError:
+                raise RetryableExportError('source_changed_retry_after_writer')
+            aux_files[f'{prefix}/{child}'] = (prefix, child_path, f_stamp)
+
+    mod_path = data / MODULE_FAILURE_REL
+    module_entry = None
+    if os.path.lexists(str(mod_path)):
+        try:
+            module_entry = (mod_path, source_file_version(mod_path))
+        except FileNotFoundError:
+            raise RetryableExportError('source_changed_retry_after_writer')
+
+    if os.path.lexists(str(ledger / '.writer')):
+        raise RetryableExportError('ledger_busy')
+
+    fingerprint = (
+        tuple(sorted(dir_stamps.items())),
+        tuple(sorted(dot_stamps.items())),
+        tuple((k, v[1]) for k, v in sorted(ledger_files.items())),
+        tuple((k, v[2]) for k, v in sorted(aux_files.items())),
+        None if module_entry is None else module_entry[1],
+    )
+    return {'ledger': ledger_files, 'aux': aux_files, 'module': module_entry}, fingerprint
+
+
+def load_existing_exports(exports, owner):
+    """既有批次只核 manifest 與 receipt 的雜湊，不重讀 events/ 內文。"""
+    done = {}
+    for name in sorted(os.listdir(str(exports))):
+        if not name.startswith('batch-'):
+            continue
+        require(BATCH.fullmatch(name), 'invalid_batch_name:' + safe_token(name))
+        batch = exports / name
+        b_info = os.lstat(str(batch))
+        require(stat.S_ISDIR(b_info.st_mode), 'previous_batch_type')
+        require(stat.S_IMODE(b_info.st_mode) == 0o700, 'private_mode_required')
+        require((b_info.st_uid, b_info.st_gid) == owner, 'export_owner_mismatch')
+        try:
+            manifest_raw = read_owned_small(batch / 'manifest.json', owner)
+            receipt_raw = read_owned_small(batch / 'receipt.json', owner)
+            manifest = json.loads(manifest_raw, object_pairs_hook=unique)
+            receipt = json.loads(receipt_raw, object_pairs_hook=unique)
+            require(isinstance(manifest, dict) and manifest.get('schema') == 'imap.ledger-export/v1', 'previous_manifest_drift')
+            date.fromisoformat(manifest['date'])
+            require(isinstance(manifest.get('files'), list), 'previous_manifest_drift')
+            require(isinstance(receipt, dict)
+                    and receipt.get('manifestSha256') == sha(manifest_raw)
+                    and receipt.get('eventCount') == len(manifest['files'])
+                    and receipt.get('sourceStable') is True,
+                    'previous_manifest_drift')
+            total = 0
+            for row in manifest['files']:
+                require(isinstance(row, dict), 'previous_manifest_drift')
+                rel, hashed, size = row.get('path'), row.get('sha256'), row.get('bytes')
+                require(isinstance(rel, str) and EVENT.fullmatch(rel), 'previous_manifest_drift')
+                require(re.fullmatch(r'[a-f0-9]{64}', hashed or '') and Path(rel).stem == hashed, 'previous_manifest_drift')
+                require(type(size) is int and 0 <= size <= MAX_FILE, 'previous_manifest_drift')
+                require(rel not in done, 'exported_twice:' + rel)
+                done[rel] = row
+                total += size
+            require(receipt.get('bytes') == total, 'previous_manifest_drift')
+        except RuntimeError as err:
+            if str(err).startswith(('exported_twice:', 'private_mode_required', 'export_owner_mismatch', 'not_regular_file')):
+                raise
+            raise RuntimeError('previous_manifest_drift')
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            raise RuntimeError('previous_manifest_drift')
+    return done
+
+
+def read_owned_small(path, owner, limit=MAX_FILE):
+    fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode), 'not_regular_file')
+        require(stat.S_IMODE(info.st_mode) == 0o600, 'private_mode_required')
+        require((info.st_uid, info.st_gid) == owner, 'export_owner_mismatch')
+        require(info.st_size <= limit, 'file_size_limit')
+        with os.fdopen(fd, 'rb', closefd=False) as stream:
+            raw = stream.read(limit + 1)
+        require(len(raw) == info.st_size, 'source_changed')
+        return raw
+    finally:
+        os.close(fd)
+
+
+def read_runs_targets(snap):
+    """runs 三項檔案少又小，每場都讀內容以內容 sha256 決定目標路徑。"""
+    aux_targets, aux_by_source, module_target = {}, {}, None
+    for source_rel, (prefix, path, f_stamp) in sorted(snap['aux'].items()):
+        try:
+            raw = read_small(path, MAX_FILE)
+            require(source_file_version(path) == f_stamp, 'source_changed')
+        except (FileNotFoundError, RuntimeError) as err:
+            if isinstance(err, FileNotFoundError) or str(err) == 'source_changed':
+                raise RetryableExportError('source_changed_retry_after_writer')
+            raise
+        hashed = sha(raw)
+        if prefix == 'runs/ledger-failures':
+            require(path.stem == hashed, 'source_hash_mismatch')
+        target = f'{prefix}/{hashed}.json'
+        row = {'path': target, 'sha256': hashed, 'bytes': len(raw), 'sourcePath': source_rel}
+        if target in aux_targets:
+            require(aux_targets[target][0]['sha256'] == hashed, 'source_collision')
+        aux_targets[target] = (row, path, f_stamp, raw)
+        aux_by_source[source_rel] = hashed
+    if snap['module'] is not None:
+        mod_path, mod_stamp = snap['module']
+        try:
+            raw = read_small(mod_path, MAX_FILE)
+            require(source_file_version(mod_path) == mod_stamp, 'source_changed')
+        except (FileNotFoundError, RuntimeError) as err:
+            if isinstance(err, FileNotFoundError) or str(err) == 'source_changed':
+                raise RetryableExportError('source_changed_retry_after_writer')
+            raise
+        hashed = sha(raw)
+        target = MODULE_FAILURE_PREFIX + hashed + '.json'
+        row = {'path': target, 'sha256': hashed, 'bytes': len(raw), 'sourcePath': MODULE_FAILURE_REL}
+        module_target = (target, row, mod_path, mod_stamp, raw)
+    return aux_targets, aux_by_source, module_target
+
+
+def verify_exported_still_present(done, snap, aux_targets, aux_by_source):
+    for rel, row in done.items():
+        if row.get('sourcePath') == MODULE_FAILURE_REL and rel.startswith(MODULE_FAILURE_PREFIX):
+            continue
+        if 'sourcePath' in row:
+            require(rel in aux_targets and aux_by_source.get(row['sourcePath']) == row['sha256'],
+                    'source_event_disappeared')
+        else:
+            require(rel in snap['ledger'], 'source_event_disappeared')
+
+
+def count_pending_sources(ledger, data, exported_paths):
+    """計算匯出後仍未在既有批次裡的所有來源目標數（prediction-ledger + runs 三項）。"""
+    snap, _ = snapshot_sources(ledger, data)
+    aux_targets, _, module_target = read_runs_targets(snap)
+    pending = {rel for rel in snap['ledger'] if rel not in exported_paths}
+    pending.update(target for target in aux_targets if target not in exported_paths)
+    if module_target is not None and module_target[0] not in exported_paths:
+        pending.add(module_target[0])
+    return len(pending)
+
+
+def clean_pending_exports(exports):
+    for item in sorted(exports.iterdir()):
+        if not item.name.startswith('.pending-'):
+            continue
+        info = os.lstat(str(item))
+        if stat.S_ISDIR(info.st_mode):
+            shutil.rmtree(item)
+        else:
+            item.unlink()
+
+
+def export_stage(config, run_id):
+    require(RUN.fullmatch(run_id), 'bad_run_id')
+    require(is_v2(config), 'export_requires_v2')
+    require_gate(config, run_id, 'export')
+    exports, ledger, data = config['exports'], config['ledger'], config['data']
+    root = os.lstat(str(exports))
+    require(stat.S_ISDIR(root.st_mode) and root.st_uid == os.geteuid()
+            and stat.S_IMODE(root.st_mode) == 0o700, 'exports_owner_or_mode')
+    owner = (root.st_uid, root.st_gid)
+    clean_pending_exports(exports)
+    done = load_existing_exports(exports, owner)
+    retry_delay = EXPORT_RETRY_DELAY if 'exportRetryDelay' not in config else config['exportRetryDelay']
+
+    created_batches, new_events, large_files = [], 0, []
+    planned_targets = None
+    while True:
+        if planned_targets is not None and not (planned_targets - set(done)):
+            break
+        sealed_batch = False
+        for attempt in range(EXPORT_RETRY_LIMIT + 1):
+            if attempt > 0 and retry_delay > 0:
+                time.sleep(retry_delay)
+            try:
+                before_snap, before_fp = snapshot_sources(ledger, data)
+                aux_targets, aux_by_source, module_target = read_runs_targets(before_snap)
+                verify_exported_still_present(done, before_snap, aux_targets, aux_by_source)
+
+                candidates = []
+                for rel, (path, f_stamp) in sorted(before_snap['ledger'].items()):
+                    if rel not in done and (planned_targets is None or rel in planned_targets):
+                        candidates.append(('ledger', rel, path, f_stamp, None, None))
+                for target, (row, path, f_stamp, raw) in sorted(aux_targets.items()):
+                    if target not in done and (planned_targets is None or target in planned_targets):
+                        candidates.append(('runs', target, path, f_stamp, row, raw))
+                if module_target is not None:
+                    target, row, path, f_stamp, raw = module_target
+                    if target not in done and (planned_targets is None or target in planned_targets):
+                        candidates.append(('runs', target, path, f_stamp, row, raw))
+                candidates.sort(key=lambda item: item[1])
+
+                if not candidates:
+                    if planned_targets is not None:
+                        for remaining in sorted(planned_targets - set(done)):
+                            if not remaining.startswith(MODULE_FAILURE_PREFIX):
+                                raise RuntimeError('source_event_disappeared')
+                    _, after_fp = snapshot_sources(ledger, data)
+                    if after_fp != before_fp:
+                        raise RetryableExportError('source_changed_retry_after_writer')
+                    sealed_batch = False
+                    break
+
+                require(len(created_batches) < EXPORT_MAX_BATCHES, 'export_batch_limit_exceeded')
+                batch_planned = {item[1] for item in candidates} if planned_targets is None else planned_targets
+
+                batch_items, batch_bytes = [], 0
+                for item in candidates:
+                    item_size = item[3][2]
+                    if batch_items and (batch_bytes + item_size > EXPORT_BATCH_MAX_BYTES
+                                        or len(batch_items) >= EXPORT_BATCH_MAX_FILES):
+                        break
+                    batch_items.append(item)
+                    batch_bytes += item_size
+
+                pending = exports / ('.pending-' + uuid.uuid4().hex)
+                pending.mkdir(mode=0o700)
+                batch_rows, batch_large = [], []
+                try:
+                    (pending / 'events').mkdir(mode=0o700)
+                    for kind, target, path, f_stamp, pre_row, pre_raw in batch_items:
+                        if kind == 'ledger':
+                            try:
+                                raw = read_small(path, MAX_FILE)
+                                require(source_file_version(path) == f_stamp, 'source_changed')
+                            except (FileNotFoundError, RuntimeError) as err:
+                                if isinstance(err, FileNotFoundError) or str(err) == 'source_changed':
+                                    raise RetryableExportError('source_changed_retry_after_writer')
+                                raise
+                            hashed = sha(raw)
+                            require(path.stem == hashed, 'source_hash_mismatch')
+                            row = {'path': target, 'sha256': hashed, 'bytes': len(raw)}
+                        else:
+                            try:
+                                require(source_file_version(path) == f_stamp, 'source_changed')
+                            except (FileNotFoundError, RuntimeError) as err:
+                                if isinstance(err, FileNotFoundError) or str(err) == 'source_changed':
+                                    raise RetryableExportError('source_changed_retry_after_writer')
+                                raise
+                            raw = pre_raw
+                            row = pre_row
+                            hashed = row['sha256']
+                        assert_nonsecret(raw)
+                        if len(raw) > LARGE_FILE_THRESHOLD:
+                            batch_large.append({'path': target, 'bytes': len(raw)})
+                        dest = pending / 'events' / target
+                        dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                        write_new(dest, raw)
+                        require(file_sha(dest) == (hashed, len(raw)), 'copy_hash')
+                        batch_rows.append(row)
+
+                    _, after_fp = snapshot_sources(ledger, data)
+                    if after_fp != before_fp:
+                        raise RetryableExportError('source_changed_retry_after_writer')
+
+                    now = datetime.now(ZoneInfo('Asia/Taipei'))
+                    manifest_raw = (json.dumps({'schema': 'imap.ledger-export/v1',
+                                                'date': now.date().isoformat(),
+                                                'files': batch_rows},
+                                               ensure_ascii=False, indent=2) + '\n').encode()
+                    write_new(pending / 'manifest.json', manifest_raw)
+                    receipt = {
+                        'status': 'EXPORTED_PENDING_P4_GITHUB_READBACK',
+                        'at': now.isoformat(),
+                        'invocationID': run_id,
+                        'eventCount': len(batch_rows),
+                        'bytes': sum(r['bytes'] for r in batch_rows),
+                        'manifestSha256': sha(manifest_raw),
+                        'sourceStable': True,
+                        'backupSuccessful': False,
+                        'externalCalls': 0,
+                    }
+                    write_new(pending / 'receipt.json', (json.dumps(receipt, indent=2) + '\n').encode())
+                    os.chmod(pending, 0o700)
+                    final = exports / ('batch-' + now.strftime('%Y%m%dT%H%M%S%z') + '-' + uuid.uuid4().hex[:8])
+                    rename_new(pending, final)
+                except BaseException:
+                    shutil.rmtree(pending, ignore_errors=True)
+                    raise
+
+                for row in batch_rows:
+                    done[row['path']] = row
+                planned_targets = batch_planned
+                created_batches.append(final.name)
+                new_events += len(batch_rows)
+                large_files.extend(batch_large)
+                sealed_batch = True
+                break
+            except RetryableExportError as err:
+                if attempt == EXPORT_RETRY_LIMIT:
+                    raise RuntimeError(str(err))
+        if not sealed_batch:
+            break
+
+    pending_after = None
+    for attempt in range(EXPORT_RETRY_LIMIT + 1):
+        if attempt > 0 and retry_delay > 0:
+            time.sleep(retry_delay)
+        try:
+            pending_after = count_pending_sources(ledger, data, set(done))
+            break
+        except RetryableExportError as err:
+            if attempt == EXPORT_RETRY_LIMIT:
+                raise RuntimeError(str(err))
+    emit({
+        'phase': 'export',
+        'status': 'EXPORTED' if pending_after == 0 else 'PENDING_REMAINING',
+        'runId': run_id,
+        'newBatches': created_batches,
+        'newEvents': new_events,
+        'pendingAfter': pending_after,
+        'largeFiles': large_files,
+    })
+    require(pending_after == 0, 'export_pending_remaining')
+    return 0
 
 
 # ---- collect：收集帳號，無網路，只寫 spool -----------------------------------
@@ -735,7 +1306,7 @@ PRESERVE = 'refs/jcv-preserve/'
 class Pusher:
     def __init__(self, config, run_id):
         self.config, self.state, self.url, self.run_id = config, config['state'], config['remote'], run_id
-        self.preserved, self.integrations = [], 0
+        self.preserved, self.integrations, self.known_before_push = [], 0, set()
         known = ssh_file_option('UserKnownHostsFile', config['knownHosts'], 'config_path_knownHosts')
         require(re.fullmatch(PATH_CHARS, str(config['key'])), 'config_path_key')
         ssh = [SSH, '-F', '/dev/null', '-i', str(config['key'])]
@@ -983,15 +1554,18 @@ def load_package(config, run_id):
     require(sorted(os.listdir(package / 'ledger')) == names, 'package_unexpected_entries')
     for row in summary['ledger']:
         rows, raws, directories, _ = walk_batch(package / 'ledger' / row['batch'])
-        validate(rows, raws, directories)
+        manifest = validate(rows, raws, directories)
         require(tree_sha(rows) == row['treeSha256'] and len(rows) == row['files'], 'package_changed')
         row['rows'] = rows
+        row['eventCount'] = len(manifest['files'])
+        row['largeFiles'] = [{'path': f['path'], 'bytes': f['bytes']}
+                             for f in manifest['files'] if f['bytes'] > LARGE_FILE_THRESHOLD]
     return package, summary
 
 
 def push(config, run_id):
     require(RUN.fullmatch(run_id), 'bad_run_id')
-    require_gate(config, run_id, 'push')
+    gate = require_gate(config, run_id, 'push')
     state = config['state']
     info = os.lstat(state)
     require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid(), 'state_owner')
@@ -1043,10 +1617,26 @@ def push(config, run_id):
     pusher.git('update-ref', 'refs/remotes/origin/' + BRANCH, head, cwd=repo)
     receipts = state / 'receipts'
     receipts.mkdir(mode=0o700, exist_ok=True)
-    write_new(receipts / (run_id + '.json'), (json.dumps({
+    new_batches = [r['batch'] for r in fresh]
+    receipt_payload = {
         'schema': RECEIPT_SCHEMA, 'runId': run_id, 'head': head, 'remote': config['remote'], 'branch': BRANCH,
-        'verifiedFiles': len(expected), 'newBatches': [r['batch'] for r in fresh], 'preserved': pusher.preserved,
-        'at': datetime.now().astimezone().isoformat()}, indent=2) + '\n').encode())
+        'verifiedFiles': len(expected), 'newBatches': new_batches, 'preserved': pusher.preserved,
+        'at': datetime.now().astimezone().isoformat(),
+    }
+    if is_v2(config):
+        pushed_new = [r for r in summary['ledger'] if r['batch'] not in pusher.known_before_push]
+        v2_batches = [r['batch'] for r in pushed_new]
+        v2_events = sum(r['eventCount'] for r in pushed_new)
+        v2_large = sorted([lf for r in pushed_new for lf in r['largeFiles']], key=lambda item: item['path'])
+        receipt_payload['newBatches'] = v2_batches
+        receipt_payload['newEvents'] = v2_events
+        receipt_payload['pendingAfter'] = gate.get('pendingAfter')
+        receipt_payload['largeFiles'] = v2_large
+    write_new(receipts / (run_id + '.json'), (json.dumps(receipt_payload, indent=2) + '\n').encode())
+    if is_v2(config):
+        emit({'phase': 'push', 'status': 'PUSHED', 'runId': run_id, 'head': head,
+              'newBatches': v2_batches, 'newEvents': v2_events,
+              'pendingAfter': gate.get('pendingAfter'), 'largeFiles': v2_large})
     print(f'remote verified {head} run {run_id}', flush=True)
     return 0
 
@@ -1070,6 +1660,9 @@ def publish(pusher, repo, expected, attempts=3):
         # GIT_NO_REPLACE_OBJECTS＋無 replace／graft／shallow：這裡讀到的就是傳輸會送出的原始物件。
         verify_tree(pusher, repo, head, expected, 'candidate')      # 推之前先核候選 commit 的每個 blob
         ahead = pusher.git('rev-list', '--count', 'origin/' + BRANCH + '..' + head, cwd=repo).stdout.strip()
+        if is_v2(pusher.config):
+            remote_tree = pusher.git('ls-tree', '--name-only', 'origin/' + BRANCH, 'ledger/', cwd=repo).stdout.splitlines()
+            pusher.known_before_push = {p.split('/', 1)[1] for p in remote_tree if p.startswith('ledger/')}
         result = push_once(pusher, repo, head)
         if result.returncode == 0:
             break
@@ -1114,7 +1707,19 @@ def verify_remote(pusher, repo, head, expected):
 def audit(config):
     exports, ledger, data = config['exports'], config['ledger'], config['data']
     exported, oversize, batches, problems = {}, [], [], []
-    for name in sorted(os.listdir(exports)):
+    batch_names = []
+    if is_v2(config):
+        try:
+            dir_version(data, required=True)
+            dir_version(ledger, required=True)
+            exp_info = os.lstat(str(exports))
+            require(stat.S_ISDIR(exp_info.st_mode), 'export_root_permissions')
+            batch_names = sorted(os.listdir(exports))
+        except (RuntimeError, OSError) as error:
+            problems.append({'reason': reason(error)})
+    else:
+        batch_names = sorted(os.listdir(exports))
+    for name in batch_names:
         if not name.startswith('batch-'):
             continue
         try:
@@ -1133,7 +1738,7 @@ def audit(config):
     # 帳本來源：一般事件檔名就是內容 sha256；輔助事件看 sourcePath。module-failure 會被原地替換，只核已匯出 bytes。
     missing, mismatched = [], []
     for path, (row, name) in sorted(exported.items()):
-        if row.get('sourcePath') == 'runs/ledger-module-failure.json' and path.startswith('runs/ledger-module-failure/'):
+        if row.get('sourcePath') == MODULE_FAILURE_REL and path.startswith(MODULE_FAILURE_PREFIX):
             continue
         source = data / row['sourcePath'] if 'sourcePath' in row else ledger / path
         try:
@@ -1145,10 +1750,16 @@ def audit(config):
         except (RuntimeError, OSError):
             mismatched.append(path)
     pending = 0
-    for kind in sorted(p.name for p in ledger.iterdir() if p.is_dir() and not p.is_symlink()) if ledger.is_dir() else []:
-        for item in (ledger / kind).iterdir():
-            if re.fullmatch(r'[a-f0-9]{64}\.json', item.name) and f'{kind}/{item.name}' not in exported:
-                pending += 1
+    if is_v2(config):
+        try:
+            pending = count_pending_sources(ledger, data, set(exported))
+        except (RuntimeError, OSError, ValueError) as error:
+            problems.append({'reason': reason(error)})
+    else:
+        for kind in sorted(p.name for p in ledger.iterdir() if p.is_dir() and not p.is_symlink()) if ledger.is_dir() else []:
+            for item in (ledger / kind).iterdir():
+                if re.fullmatch(r'[a-f0-9]{64}\.json', item.name) and f'{kind}/{item.name}' not in exported:
+                    pending += 1
     problems += [{'reason': 'source_event_disappeared', 'count': len(missing)}] if missing else []
     problems += [{'reason': 'ledger_hash_mismatch', 'count': len(mismatched)}] if mismatched else []
     report = {'status': 'PASS' if not problems else 'FAIL', 'batches': len(batches),
@@ -1174,9 +1785,19 @@ def check_config(config_path):
         info = os.lstat(config[key])
         require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid()
                 and stat.S_IMODE(info.st_mode) == 0o700, key + '_owner_or_mode')
+    if is_v2(config):
+        exp_info = os.lstat(config['exports'])
+        require(stat.S_ISDIR(exp_info.st_mode) and exp_info.st_uid == os.geteuid()
+                and stat.S_IMODE(exp_info.st_mode) == 0o700, 'exports_owner_or_mode')
+        for src_key in ('data', 'ledger'):
+            dir_version(config[src_key], required=True)
+            try:
+                os.listdir(str(config[src_key]))
+            except PermissionError:
+                raise RuntimeError('source_not_readable')
     check_deploy_key(config['key'])
     known_entries = check_known_hosts(config['knownHosts'])
-    emit({
+    report = {
         'status': 'CONFIG_OK',
         'program': str(program),
         'config': str(config_path),
@@ -1185,13 +1806,19 @@ def check_config(config_path):
         'knownHostsEntries': known_entries,
         'remote': config['remote'],
         'dailyGate': config['dailyGate'],
-    })
+    }
+    if is_v2(config):
+        report['schema'] = config['schema']
+        report['exports'] = str(config['exports'])
+        report['data'] = str(config['data'])
+        report['ledger'] = str(config['ledger'])
+    emit(report)
     return 0
 
 
 def main(argv):
     os.umask(0o077)
-    require(len(argv) >= 1 and argv[0] in ('run', 'collect', 'push', 'audit', 'check-config'), 'usage')
+    require(len(argv) >= 1 and argv[0] in ('run', 'export', 'collect', 'push', 'audit', 'check-config'), 'usage')
     if argv[0] in ('run', 'audit', 'check-config'):
         if len(argv) == 1:
             raw_config = str(DEFAULT_CONFIG)
@@ -1211,7 +1838,7 @@ def main(argv):
     if argv[5:] == ['--await-go']:
         # run 先記下這組的 pgid 才送 go；沒收到就什麼都不做。
         require(sys.stdin.buffer.read(1) == b'G', 'go_missing')
-    return {'collect': collect, 'push': push}[argv[0]](config, argv[4])
+    return {'export': export_stage, 'collect': collect, 'push': push}[argv[0]](config, argv[4])
 
 
 if __name__ == '__main__':

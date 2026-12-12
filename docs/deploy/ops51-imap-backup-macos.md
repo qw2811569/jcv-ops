@@ -295,3 +295,159 @@ launchctl print "gui/$(id -u)/tw.jcv.imap-backup" 2>&1 | head -1
 
 - 真實 GitHub 推送和 27 批真實資料，只能由 M4／M5 在現場證明。開發時只用合成 fixture（含 44,205,650 bytes 合成檔）和本機 bare repo 測過。
 - launchd 底下的 TCC 行為和睡眠後補跑，要由 M6／M7 現場觀察。
+
+---
+
+## 改讀正式資料夾（v2：補上匯出步驟）
+
+> 本節供單機切換讀取正式 `imap-producer` 唯讀資料夾，沿用既有 `tw.jcv.imap-backup` 排程（台北時間 17:05／23:20，不新增排程），全程以目前登入帳號（`$(id -un)`）執行，不印出憑證或金鑰內容。
+
+### 架構與行為重點
+
+- **設定檔 schema `jcv.imap-backup-macos/v2`**：`run` 改為依序執行 `export → collect → push`，全程共用同一把 `run.lock`、閘門檔（`run.lock.gate`）、寫入者標記（`run.lock.active`）、逾時與 process group 停止保證。v1 設定仍維持原行為（不跑 `export`），可先換程式、再切設定。
+- **唯讀來源與目錄隔離**：`data`（`/Volumes/JCV-Projects/runtime/imap-producer/data`）與 `ledger`（`.../prediction-ledger`）為唯讀來源；`exports`（例如 `/Volumes/JCV-Projects/runtime/imap-backup/ledger-exports`，權限 `0700`）必須設在 `data` 之外（備份自己的資料夾）。程式不依賴 producer 的 `releases/` 目錄，也不讀取或碰觸 `data/state/run.lock`。
+- **`export` 階段 sandbox**：`sandbox-exec` 禁止連網、僅允許寫入 `exports`，並封鎖讀取 `state`、`spool`、`key` 與 `data/state`。
+- **增量與來源契約**：
+  - 既有批次只核 `manifest.json` 與 `receipt.json` 的雜湊，不重讀已匯出事件；僅對新檔檢查「檔名＝sha256」（`prediction-ledger` 與 `runs/ledger-failures`；`runs/ledger-adoptions` 檔名為採用 key 不核檔名雜湊；`runs/ledger-module-failure.json` 覆寫時收成新事件）、跑 `assert_nonsecret` 憑證字樣檢查並複製。
+  - 支援全部 11 種 `KINDS` 與 `runs/ledger-adoptions`、`runs/ledger-failures`、`runs/ledger-module-failure.json`（缺少屬正常）；出現未知目錄、怪檔名、symlink、空檔或毀損 JSON、或已匯出事件消失（`ledger-module-failure.json` 除外）一律停下。
+  - `.writer`（目錄／檔／symlink）存在或前後兩次列表與 stat 變動時，預設等待 60 秒重試，最多 3 次（絕不刪改 `.writer`）；仍不穩則整場失敗。
+- **拆批與完成防呆**：每批上限 64 MiB、20,000 檔，單檔上限 64 MiB（超過 50,000,000 bytes 照樣備份並於 `largeFiles` 列出）；無新檔不產空批；每批先寫 `.pending-*` 再原子改名，多批中途失敗時已封存批次仍有效。`RUN_OK` 與推送收據均記錄 `newBatches`、`newEvents`、`pendingAfter`（含 `runs` 三項），`pendingAfter` 非 0 絕不回 `RUN_OK`。
+
+### 1. 安裝（避開 17:05／23:20 與整點 `:05`／`:35` 排程窗）
+
+先設定路徑變數（依實際環境核對 `VOL_PROJECTS` 與 `VOL_RECOVERY` 均已掛載）：
+
+```sh
+OPS_REPO=/Volumes/JCV-Projects/app/jcv-ops
+RUNTIME_BACKUP=/Volumes/JCV-Projects/runtime/imap-backup
+PRODUCER_DATA=/Volumes/JCV-Projects/runtime/imap-producer/data
+LEDGER_SRC="$PRODUCER_DATA/prediction-ledger"
+EXP_NEW="$RUNTIME_BACKUP/ledger-exports"
+VOL_PROJECTS=/Volumes/JCV-Projects
+VOL_RECOVERY=/Volumes/jcv-imap-recovery
+OLD_EXP="$VOL_RECOVERY/jcv-imap-daily.zP1JmqJl/var/lib/jcv-imap/ledger-exports"
+STATE=$(/usr/bin/python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$RUNTIME_BACKUP/config.json")
+AGENT="$HOME/Library/LaunchAgents/tw.jcv.imap-backup.plist"
+```
+
+1. **備份舊程式與舊設定，並停用排程到安全停點**：
+
+   ```sh
+   (launchctl bootout "gui/$(id -u)/tw.jcv.imap-backup" 2>/dev/null || true) &&
+     test -z "$(pgrep -fl 'macos-backup.py')" && echo NO_ACTIVE_BACKUP_PROC &&
+     /usr/bin/python3 -c 'import fcntl,os,sys; fd=os.open(sys.argv[1], os.O_RDONLY); fcntl.flock(fd, fcntl.LOCK_EX|fcntl.LOCK_NB); print("LOCK_FREE")' "$RUNTIME_BACKUP/run.lock" &&
+     { test -e "$RUNTIME_BACKUP/macos-backup.py.v1.bak" || cp -p "$RUNTIME_BACKUP/macos-backup.py" "$RUNTIME_BACKUP/macos-backup.py.v1.bak"; } &&
+     { test -e "$RUNTIME_BACKUP/config.json.v1.bak" || cp -p "$RUNTIME_BACKUP/config.json" "$RUNTIME_BACKUP/config.json.v1.bak"; } &&
+     echo BACKUP_AND_QUIESCE_OK
+   ```
+
+   **必須同時印出 `NO_ACTIVE_BACKUP_PROC`、`LOCK_FREE` 與 `BACKUP_AND_QUIESCE_OK` 才可進步驟 2**；若有任何步驟失敗或無輸出就停下處理。
+
+2. **更新程式並先以 v1 設定確認向下相容**：
+
+   ```sh
+   install -m 0644 "$OPS_REPO/imap-backup/macos-backup.py" "$RUNTIME_BACKUP/macos-backup.py"
+   cmp "$OPS_REPO/imap-backup/macos-backup.py" "$RUNTIME_BACKUP/macos-backup.py" && echo PROGRAM_OK
+   /usr/bin/python3 -IB "$RUNTIME_BACKUP/macos-backup.py" check-config --config "$RUNTIME_BACKUP/config.json"
+   /usr/bin/python3 -IB "$RUNTIME_BACKUP/macos-backup.py" audit --config "$RUNTIME_BACKUP/config.json"
+   ```
+
+3. **建立備份專用 `exports` 目錄並繼承既有批次游標基線（不刪舊批次）**：
+
+   ```sh
+   umask 077
+   mkdir -p "$EXP_NEW" && chmod 0700 "$EXP_NEW"
+   for b in "$OLD_EXP"/batch-*; do
+     test -d "$b" || continue
+     name=$(basename "$b")
+     test ! -e "$EXP_NEW/$name" && cp -Rp "$b" "$EXP_NEW/$name"
+   done
+   ls "$EXP_NEW" | grep '^batch-' | wc -l
+   test "$(find "$EXP_NEW" -exec stat -f '%u:%g' {} + | sort -u | wc -l | tr -d ' ')" = 1 && echo EXPORT_OWNER_UNIFORM
+   test -z "$(find "$EXP_NEW" -type d ! -perm 0700)$(find "$EXP_NEW" -type f ! -perm 0600)" && echo EXPORT_MODE_OK
+   ```
+
+   預期批次數與舊版 `audit` 一致（例如 27 批），並印出 `EXPORT_OWNER_UNIFORM` 與 `EXPORT_MODE_OK`（代表 `$EXP_NEW` 本身及其內全部批次的 uid:gid 與 0700／0600 一致；若群組不同可對複本執行 `chgrp -R "$(id -g)" "$EXP_NEW"`），且原 `$OLD_EXP` 完整保留不動。
+
+4. **切換為 `jcv.imap-backup-macos/v2` 設定檔**：
+
+   ```sh
+   env CONF="$RUNTIME_BACKUP/config.json" NEW_EXP="$EXP_NEW" \
+     DATA="$PRODUCER_DATA" LEDGER="$LEDGER_SRC" \
+     /usr/bin/python3 -I - <<'PY'
+   import json, os
+   from pathlib import Path
+   conf_path = Path(os.environ['CONF'])
+   cfg = json.loads(conf_path.read_text())
+   cfg['schema'] = 'jcv.imap-backup-macos/v2'
+   cfg['exports'] = os.environ['NEW_EXP']
+   cfg['data'] = os.environ['DATA']
+   cfg['ledger'] = os.environ['LEDGER']
+   tmp = conf_path.with_name('config.json.v2.tmp')
+   fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+   try:
+       os.write(fd, (json.dumps(cfg, indent=2) + '\n').encode())
+   finally:
+       os.close(fd)
+   os.chmod(tmp, 0o644)
+   os.replace(tmp, conf_path)
+   print('V2_CONFIG_WRITTEN')
+   PY
+   ```
+
+   註：因 `spool` 與 `state` 仍位於 `/Volumes/jcv-imap-recovery`，`mounts` 維持保留該加密卷（其未掛載時會依既有保護回 `mount_missing`）；只有確認 `spool`／`state` 與金鑰都已不在該卷上時才可從 `mounts` 移除。
+
+### 2. 驗收
+
+1. **唯讀預檢與審計**：
+
+   ```sh
+   /usr/bin/python3 -IB "$RUNTIME_BACKUP/macos-backup.py" check-config --config "$RUNTIME_BACKUP/config.json"
+   /usr/bin/python3 -IB "$RUNTIME_BACKUP/macos-backup.py" audit --config "$RUNTIME_BACKUP/config.json"
+   ```
+
+   預期：`check-config` 回 `CONFIG_OK`（`schema` 為 `jcv.imap-backup-macos/v2`）；`audit` 回 `PASS` 且 `ledgerEventsNotYetExported` 顯示待補齊的未匯出數。
+
+2. **手動第一場（首次拆批補齊）與第二場（0 新增）**：
+
+   ```sh
+   STATE=$(/usr/bin/python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["state"])' "$RUNTIME_BACKUP/config.json")
+   /usr/bin/python3 -IB "$RUNTIME_BACKUP/macos-backup.py" run --config "$RUNTIME_BACKUP/config.json"
+   /usr/bin/python3 -IB "$RUNTIME_BACKUP/macos-backup.py" audit --config "$RUNTIME_BACKUP/config.json"
+   ls -t "$STATE/receipts" | head -1
+   ```
+
+   預期：
+   - 第一場結束碼 0，最後一行 `"status": "RUN_OK"`，含非空 `newBatches`、`newEvents > 0`、`"pendingAfter": 0`；每批 `<= 64 MiB`、無 `.pending-*` 殘留。
+   - 核對最新收據（`$STATE/receipts/<runId>.json`）含 `newBatches`、`newEvents`、`"pendingAfter": 0`，且 `head` 等於遠端 `ls-remote origin refs/heads/data/imap-daily` SHA。
+   - `audit` 顯示 `"status": "PASS"` 與 `"ledgerEventsNotYetExported": 0`。
+   - 隔幾分鐘手動跑第二場 `run`：預期 `"status": "RUN_OK"`、`"newBatches": []`、`"newEvents": 0`、`"pendingAfter": 0`、`pushed 0 commit(s)`，不產空批。
+
+3. **重新載入既有 LaunchAgent 並實跑一場（驗 TCC）與自然排程**：
+
+   ```sh
+   launchctl bootstrap "gui/$(id -u)" "$AGENT"
+   launchctl kickstart "gui/$(id -u)/tw.jcv.imap-backup"
+   sleep 120
+   tail -n 30 "$HOME/Library/Logs/jcv-imap-backup/run.log"
+   ```
+
+   預期 `run.log` 結尾為 `RUN_OK` 且 `"pendingAfter": 0`；並於下一個台北時間 17:05 或 23:20 自然排程後覆核 `run.log` 與最新收據。
+
+### 3. 退回（還原舊程式與舊設定；不刪任何批次、state、遠端 commit）
+
+若新流程異常或被 TCC 拒絕，執行以下步驟退回 v1，**嚴禁刪除任何 `batch-*`、`state`、`spool`、log，也不改動遠端任何 commit**：
+
+```sh
+(launchctl bootout "gui/$(id -u)/tw.jcv.imap-backup" 2>/dev/null || true) &&
+  test -z "$(pgrep -fl 'macos-backup.py')" && echo NO_ACTIVE_BACKUP_PROC &&
+  /usr/bin/python3 -c 'import fcntl,os,sys; fd=os.open(sys.argv[1], os.O_RDONLY); fcntl.flock(fd, fcntl.LOCK_EX|fcntl.LOCK_NB); print("LOCK_FREE")' "$RUNTIME_BACKUP/run.lock" &&
+  cp -p "$RUNTIME_BACKUP/macos-backup.py.v1.bak" "$RUNTIME_BACKUP/macos-backup.py" &&
+  cp -p "$RUNTIME_BACKUP/config.json.v1.bak" "$RUNTIME_BACKUP/config.json" &&
+  chmod 0644 "$RUNTIME_BACKUP/macos-backup.py" "$RUNTIME_BACKUP/config.json" &&
+  /usr/bin/python3 -IB "$RUNTIME_BACKUP/macos-backup.py" check-config --config "$RUNTIME_BACKUP/config.json" &&
+  launchctl bootstrap "gui/$(id -u)" "$AGENT" &&
+  echo ROLLBACK_RESTORED_OK
+```
+
+預期：**必須同時看到 `NO_ACTIVE_BACKUP_PROC`、`LOCK_FREE`、`CONFIG_OK` 與 `ROLLBACK_RESTORED_OK`**；若有任何一步失敗或仍有行程存活就停下處理（勿強制寫檔），排程恢復以 v1 執行（不跑 `export`）。已產生的 `$EXP_NEW` 批次與 `$STATE`、`repo` 原地保留供查因。
