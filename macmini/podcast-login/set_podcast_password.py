@@ -157,6 +157,10 @@ def resolve_setter(path: str):
             cur = os.sep.join(parts[:parts.index("current") + 1])
             if os.path.islink(cur) and not os.path.exists(cur):
                 return None, "current 指向不存在的版本（已失效，不是還沒裝）"
+            if os.path.islink(cur):
+                releases = os.path.realpath(os.path.join(os.path.dirname(cur), "releases")) + os.sep
+                if not os.path.realpath(cur).startswith(releases):
+                    return None, "current 沒有指向同一層的 releases/ 裡"
         return None, NOT_INSTALLED
     except OSError as exc:
         return None, f"讀不到設定程式（{exc.strerror}）"
@@ -234,7 +238,14 @@ def run_setter(path: str, password: str, python: str, lock_fd: int | None = None
             os.killpg(proc.pid, signal.SIGKILL)  # the whole group, not only the direct child
         except OSError:
             pass
-        proc.communicate()
+        try:
+            proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            # Something outside the group still holds the pipes: stop waiting on them.
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe:
+                    pipe.close()
+            proc.wait(timeout=5)
         return f"逾時（超過 {TIMEOUT_SEC} 秒，已停止）"
     out = stdout.decode("utf-8", "replace")
     if proc.returncode == 0 and out in ("OK", "OK\n"):

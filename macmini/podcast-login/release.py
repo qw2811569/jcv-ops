@@ -173,7 +173,9 @@ def _assert_not_writable_by_others(path: Path) -> None:
         st = os.lstat(d)
         if st.st_uid not in (0, os.getuid()):
             raise ReleaseError(f"not owned by this account or root: {d}")
-        if not os.path.islink(d):
+        if os.path.islink(d):
+            raise ReleaseError(f"path must not go through a symlink: {d}")
+        if True:
             sticky_root = st.st_uid == 0 and st.st_mode & stat.S_ISVTX
             if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH) and not sticky_root:
                 raise ReleaseError(f"writable by group/other: {d}")

@@ -46,3 +46,7 @@ d=$(mktemp -d) && { scp mac-mini:/Volumes/JCV-Projects/runtime/jcv-ops/podcast-l
 ## 退回
 - 程式：CD rollback 指回上一版；這是第一版，沒有上一版，要停用就刪掉 `podcast-login/current` 連結。
 - 帳密：照各邊自己的退回步驟。課程：用 `site-tool.mjs credential-remove --realm podcast --user podcast` 刪掉 podcast 那一筆；PD：刪 `~/.config/jcv/portfolio-dashboard/login-podcast.scrypt`。退回後舊帳密照常能用。
+
+## 審查留下的後續（Codex 第 5 輪，沒在這張 PR 修）
+- **兩邊分階段提交或補償回復**：課程寫成功、PD 一直失敗時，兩邊的 podcast 密碼會不同。要根治，兩邊的設定程式都得支援「先準備、再一起生效」或「失敗時回復」，這要改課程和 PD 的程式，不在這張 PR 範圍。現況：結果行會明寫哪一邊已經是新密碼；PD 目前還沒裝，今晚不會發生。等 PD-31 裝上、要接 PD 時，再開單處理。
+- **CD 在雜湊驗證前就執行候選 release 裡的 `release.py`**：prod-watch、ha-pending 也是同樣做法，屬於 cd-puller 整體的設計。候選 release 是 prepare 從同一個、CI 綠過的 commit 產生的。要改就三個元件一起改，另開單。

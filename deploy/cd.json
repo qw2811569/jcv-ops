@@ -244,7 +244,7 @@
       ],
       "natural_acceptance": [
         "確認 /usr/bin/python3 -I -B /Volumes/JCV-Projects/runtime/jcv-ops/podcast-login/current/set_podcast_password.py --self-test 結束碼為 0",
-        "確認 --status 列出課程、PD 兩個設定程式的安裝狀態，且不讀 stdin、不改任何帳密檔"
+        "課程新版裝好後，確認同一支的 --status 結束碼為 0（課程顯示已裝；PD 可以是未裝），且不讀 stdin、不改任何帳密檔"
       ]
     }
   ]

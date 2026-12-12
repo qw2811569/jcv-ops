@@ -252,6 +252,19 @@ class SetAll(Base):
         self.assertIn("失效", lines[0])
         self.assertIsNone(self.got(a), "course must not be written when PD's current is dangling")
 
+    def test_current_outside_releases_with_missing_setter_is_failure(self):
+        root = self.tmp / "pd2"
+        (root / "releases").mkdir(parents=True)
+        other = self.tmp / "other"
+        other.mkdir()
+        os.symlink(other, root / "current")
+        a = self.setter("a")
+        ok, lines = spp.set_all(PW, (("課程", a, True), ("PD", str(root / "current" / "s.py"), False)),
+                                sys.executable)
+        self.assertFalse(ok)
+        self.assertIn("releases", lines[0])
+        self.assertIsNone(self.got(a))
+
     def test_setter_with_syntax_error_stops_before_any_write(self):
         a, b = self.setter("a"), self.setter("b")
         Path(b).write_text("def (:\n")
