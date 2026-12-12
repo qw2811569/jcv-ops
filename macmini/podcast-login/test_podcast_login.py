@@ -2,24 +2,31 @@
 """Tests for macmini/podcast-login (entry program, MacBook dialog script, release tool)."""
 from __future__ import annotations
 
+import base64
+from contextlib import contextmanager, suppress
+import hashlib
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import io
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import set_podcast_password as spp  # noqa: E402
 
 PW = "Test-pw-4821"
+PW_HASH = hashlib.sha256(PW.encode()).hexdigest()
 
-RECORDING_SETTER = r"""import os, sys, json
+RECORDING_SETTER = r"""import hashlib, os, sys, json
 line = sys.stdin.readline()
 rest = sys.stdin.read()
 json.dump({"argv": sys.argv[1:], "line": line, "rest": rest,
@@ -30,7 +37,8 @@ if mode == "reject":
 if password_path is not None and mode != "fail":
     fd = os.open(password_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as cred:
-        cred.write("third-party-value" if mode == "replacepd-reject" else line.strip())
+        cred.write("third-party-value" if mode == "replacepd-reject" else
+                   hashlib.sha256(line.strip().encode()).hexdigest())
 if mode == "ok":
     print("OK")
 elif mode == "replacepd-reject":
@@ -62,6 +70,10 @@ class Base(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.pd_path = self.tmp / "login-podcast.json"
         self.course_path = self.tmp / "fake-course-credential"
+        self.pd_probe = Mock(return_value=None)
+        opener = patch.object(spp, "build_opener", side_effect=AssertionError("Use a substituted PD probe"))
+        opener.start()
+        self.addCleanup(opener.stop)
 
     def setter(self, name, mode="ok", password_path=None):
         p = self.tmp / f"{name}.py"
@@ -78,7 +90,7 @@ class Base(unittest.TestCase):
     def set_both(self, course, pd):
         targets = (("課程", course, True), ("PD", pd, False))
         return spp.locked_set_all(PW, targets, sys.executable, str(self.tmp / "state" / "lock"),
-                                  pd_password_path=self.pd_path)
+                                  pd_password_path=self.pd_path, pd_probe=self.pd_probe)
 
     def seed_pd(self, value):
         self.pd_path.write_bytes(value)
@@ -105,17 +117,124 @@ class ReadPassword(Base):
         self.assertEqual(self.r(PW.encode() + b"\n\n"), PW)
 
 
+class PDLoginProbe(unittest.TestCase):
+    @contextmanager
+    def server(self, status=200, body=b'{"ok":true}', location=None, stall=None, content_length=None):
+        requests = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_POST(self):
+                data = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                requests.append((self.command, self.path, self.headers.get("Authorization"), data))
+                if stall is not None:
+                    stall.wait(5)
+                    return
+                self.send_response(status)
+                if location is not None:
+                    self.send_header("Location", location)
+                self.send_header("X-Test-Detail", PW)
+                self.send_header("Content-Length", str(len(body) if content_length is None else content_length))
+                with suppress(BrokenPipeError, ConnectionResetError):
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            do_GET = do_POST
+
+        with HTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+            thread.start()
+            try:
+                yield f"http://127.0.0.1:{server.server_port}/api/session/bootstrap", requests
+            finally:
+                if stall is not None:
+                    stall.set()
+                server.shutdown()
+                thread.join()
+
+    def test_success_sends_one_empty_authenticated_post(self):
+        with self.server() as (url, requests):
+            self.assertIsNone(spp.probe_pd_login(PW, url))
+        auth = "Basic " + base64.b64encode(f"podcast:{PW}".encode()).decode("ascii")
+        self.assertEqual(requests, [("POST", "/api/session/bootstrap", auth, b"")])
+
+    def test_http_errors_are_fixed_and_do_not_retry(self):
+        cases = {
+            401: "HTTP 401（密碼不符或 3002 還不是新版）",
+            429: "HTTP 429（被鎖，15 分鐘後再試）",
+            500: "HTTP 500",
+            201: "HTTP 201",
+        }
+        for status, expected in cases.items():
+            with self.subTest(status=status), self.server(status=status, body=PW.encode()) as (url, requests):
+                self.assertEqual(spp.probe_pd_login(PW, url), expected)
+                self.assertEqual(len(requests), 1)
+
+    def test_redirect_does_not_follow_location(self):
+        for location in ("/redirected", "http://[invalid"):
+            with self.subTest(location=location), self.server(status=302, location=location) as (url, requests):
+                self.assertEqual(spp.probe_pd_login(PW, url), "HTTP 302")
+                self.assertEqual([request[1] for request in requests], ["/api/session/bootstrap"])
+
+    def test_unexpected_bodies(self):
+        cases = (
+            b'{"ok":false}',
+            PW.encode(),
+            b'{"ok":1}',
+            b'{"ok":true,"extra":null}',
+            b'{"ok":true}' + b" " * (64 * 1024) + b"unexpected suffix",
+        )
+        for index, body in enumerate(cases):
+            with self.subTest(case=index), self.server(body=body) as (url, requests):
+                self.assertEqual(spp.probe_pd_login(PW, url), '回應不是 {"ok":true}')
+                self.assertEqual(len(requests), 1)
+
+    def test_body_limit_and_incomplete_response(self):
+        body = b'{"ok":true}'
+        with self.server(body=body.ljust(64 * 1024)) as (url, _):
+            self.assertIsNone(spp.probe_pd_login(PW, url))
+        with self.server(body=body, content_length=len(body) + 1) as (url, _):
+            self.assertEqual(spp.probe_pd_login(PW, url), '回應不是 {"ok":true}')
+
+    def test_connection_refused(self):
+        # Find a free port, then release it: on macOS a bound but non-listening socket makes
+        # connect() hang until the timeout instead of being refused.
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        url = f"http://127.0.0.1:{port}/api/session/bootstrap"
+        self.assertEqual(spp.probe_pd_login(PW, url, timeout=5), "連不上 127.0.0.1:3002")
+
+    def test_timeout(self):
+        with self.server(stall=threading.Event()) as (url, requests):
+            self.assertEqual(spp.probe_pd_login(PW, url, timeout=0.2), "逾時（超過 0.2 秒）")
+            self.assertEqual(len(requests), 1)
+
+    def test_environment_proxies_are_ignored(self):
+        proxy = "http://127.0.0.1:9"
+        with self.server() as (url, requests), patch.dict(os.environ, {
+            "http_proxy": proxy, "HTTP_PROXY": proxy, "all_proxy": proxy, "ALL_PROXY": proxy,
+            "no_proxy": "", "NO_PROXY": "",
+        }):
+            self.assertIsNone(spp.probe_pd_login(PW, url))
+            self.assertEqual(len(requests), 1)
+
+
 class SetAll(Base):
     def test_both_ok_and_password_only_on_stdin(self):
         a = self.setter("a", password_path=self.course_path)
         b = self.setter("b", password_path=self.pd_path)
         with open(a, "a", encoding="utf-8") as fh:
-            fh.write(f"\nassert open({str(self.pd_path)!r}).read() == line.strip()\n")
-        ok, lines = self.set_both(a, b)
-        self.assertTrue(ok)
-        self.assertEqual(lines, ["PD OK", "課程 OK"])
-        self.assertEqual(self.course_path.read_text(), PW)
-        self.assertEqual(self.pd_path.read_text(), PW)
+            fh.write(f"\nassert open({str(self.pd_path)!r}).read() == hashlib.sha256(line.strip().encode()).hexdigest()\n")
+        rc, lines = self.set_both(a, b)
+        self.assertEqual(rc, 0)
+        self.assertEqual(lines, ["PD OK", "課程 OK", "PD 登入 OK"])
+        self.assertEqual(self.course_path.read_text(), PW_HASH)
+        self.assertEqual(self.pd_path.read_text(), PW_HASH)
+        self.pd_probe.assert_called_once_with(PW)
+        self.assertNotIn(PW, "\n".join(lines))
         for p in (a, b):
             g = self.got(p)
             self.assertEqual(g["argv"], ["--user", "podcast"])
@@ -128,13 +247,14 @@ class SetAll(Base):
     def test_first_failure_stops_and_redacts(self):
         a, b = self.setter("a"), self.setter("b", "fail", self.pd_path)
         self.seed_pd(b"old credential")
-        ok, lines = self.set_both(a, b)
-        self.assertFalse(ok)
+        rc, lines = self.set_both(a, b)
+        self.assertEqual(rc, 1)
         self.assertIn("PD 失敗：結束碼 5，課程未執行", lines)
         self.assertIn("全部都沒有改", lines)
         self.assertIsNone(self.got(a))
         self.assertEqual(self.pd_path.read_bytes(), b"old credential")
         self.assertNotIn(PW, "\n".join(lines))
+        self.pd_probe.assert_not_called()
 
     def test_course_rejection_restores_existing_or_absent_pd_credential(self):
         self.course_path.write_bytes(b"old course credential")
@@ -144,8 +264,8 @@ class SetAll(Base):
             with self.subTest(previous=previous):
                 if previous is not None:
                     self.seed_pd(previous)
-                ok, lines = self.set_both(a, b)
-                self.assertFalse(ok)
+                rc, lines = self.set_both(a, b)
+                self.assertEqual(rc, 1)
                 self.assertIn("課程沒有改", lines[0])
                 self.assertIn("PD 已還原", lines[1])
                 self.assertIn("全部都沒有改", lines)
@@ -154,6 +274,7 @@ class SetAll(Base):
                 if previous is not None:
                     self.assertEqual(self.pd_path.stat().st_mode & 0o777, 0o600)
                 self.assertNotIn(PW, "\n".join(lines))
+        self.pd_probe.assert_not_called()
 
     def test_pd_partial_write_restored_and_course_not_run(self):
         for mode in ("writefail", "writesleep"):
@@ -165,8 +286,8 @@ class SetAll(Base):
                     a = self.setter("a")
                     b = self.setter("b", mode, self.pd_path)
                     with patch.object(spp, "TIMEOUT_SEC", 1):
-                        ok, lines = self.set_both(a, b)
-                    self.assertFalse(ok)
+                        rc, lines = self.set_both(a, b)
+                    self.assertEqual(rc, 1)
                     self.assertIn("逾時" if mode == "writesleep" else "結束碼 5", lines[0])
                     self.assertIn("課程未執行", lines[0])
                     self.assertIn("全部都沒有改", lines)
@@ -178,8 +299,8 @@ class SetAll(Base):
         self.seed_pd(b"old pd credential")
         a = self.setter("a", "replacepd-reject", self.pd_path)
         b = self.setter("b", password_path=self.pd_path)
-        ok, lines = self.set_both(a, b)
-        self.assertFalse(ok)
+        rc, lines = self.set_both(a, b)
+        self.assertEqual(rc, 1)
         self.assertEqual(self.pd_path.read_bytes(), b"third-party-value")
         self.assertIn("課程沒有改", lines[0])
         self.assertIn("PD 還原失敗：兩邊密碼可能不同，請交 t8", lines)
@@ -209,8 +330,8 @@ class SetAll(Base):
         self.pd_path.symlink_to(original)
         for kind in ("symlink", "group-readable", "fifo"):
             with self.subTest(kind=kind):
-                ok, lines = self.set_both(a, b)
-                self.assertFalse(ok)
+                rc, lines = self.set_both(a, b)
+                self.assertEqual(rc, 1)
                 self.assertIn("專用密碼檔無法安全讀取", lines[0])
                 self.assertIn("全部都沒有改", lines)
                 self.assertIsNone(self.got(a))
@@ -225,14 +346,14 @@ class SetAll(Base):
 
     def test_setter_echoing_password_is_failure_and_not_printed(self):
         a = self.setter("a", "echo")
-        ok, lines = spp.set_all(PW, (("課程", a, True),), sys.executable)
-        self.assertFalse(ok)
+        rc, lines = spp.set_all(PW, (("課程", a, True),), sys.executable)
+        self.assertEqual(rc, 1)
         self.assertNotIn(PW, "\n".join(lines))
 
     def test_setter_must_say_exactly_ok(self):
         a = self.setter("a", "noisy")
-        ok, lines = spp.set_all(PW, (("課程", a, True),), sys.executable)
-        self.assertFalse(ok)
+        rc, lines = spp.set_all(PW, (("課程", a, True),), sys.executable)
+        self.assertEqual(rc, 1)
         self.assertIn("沒有回 OK", lines[0])
 
     def test_timeout(self):
@@ -240,8 +361,8 @@ class SetAll(Base):
         old = spp.TIMEOUT_SEC
         spp.TIMEOUT_SEC = 1
         self.addCleanup(setattr, spp, "TIMEOUT_SEC", old)
-        ok, lines = spp.set_all(PW, (("課程", a, True),), sys.executable)
-        self.assertFalse(ok)
+        rc, lines = spp.set_all(PW, (("課程", a, True),), sys.executable)
+        self.assertEqual(rc, 1)
         self.assertIn("逾時", lines[0])
 
     def test_unsafe_or_missing_setters_not_run(self):
@@ -258,16 +379,16 @@ class SetAll(Base):
             "relative.py": "不是絕對路徑",
         }
         for path, want in cases.items():
-            ok, lines = spp.set_all(PW, (("課程", path, True),), sys.executable)
-            self.assertFalse(ok)
+            rc, lines = spp.set_all(PW, (("課程", path, True),), sys.executable)
+            self.assertEqual(rc, 1)
             self.assertIn(want, lines[0])
         self.assertIsNone(self.got(a))
 
     def test_setter_stderr_never_relayed(self):
         a = self.setter("a", "fail")
         for pw in ("Test\u2028pw-4821", "Test-pw\\n4821", PW):
-            ok, lines = spp.set_all(pw, (("課程", a, True),), sys.executable)
-            self.assertFalse(ok)
+            rc, lines = spp.set_all(pw, (("課程", a, True),), sys.executable)
+            self.assertEqual(rc, 1)
             self.assertNotIn("boom", "\n".join(lines))
             for part in pw.split("\u2028"):
                 self.assertNotIn(part, "\n".join(lines))
@@ -275,8 +396,8 @@ class SetAll(Base):
     def test_broken_later_side_stops_before_any_write(self):
         a, b = self.setter("a"), self.setter("b")
         os.chmod(b, 0o722)
-        ok, lines = spp.set_all(PW, (("課程", a, True), ("PD", b, False)), sys.executable)
-        self.assertFalse(ok)
+        rc, lines = spp.set_all(PW, (("課程", a, True), ("PD", b, False)), sys.executable)
+        self.assertEqual(rc, 1)
         self.assertIsNone(self.got(a), "course must not be written when PD is broken")
         self.assertIn("全部都沒有改", lines[-1])
 
@@ -288,8 +409,8 @@ class SetAll(Base):
         os.chmod(p, 0o700)
         os.chmod(sub, 0o777)
         self.addCleanup(os.chmod, sub, 0o700)
-        ok, lines = spp.set_all(PW, (("課程", str(p), True),), sys.executable)
-        self.assertFalse(ok)
+        rc, lines = spp.set_all(PW, (("課程", str(p), True),), sys.executable)
+        self.assertEqual(rc, 1)
         self.assertIn("上層資料夾可被其他人改寫", lines[0])
 
     def test_runs_resolved_file_through_current_link(self):
@@ -299,22 +420,22 @@ class SetAll(Base):
         shutil.copy(self.setter("x"), real)
         os.chmod(real, 0o700)
         os.symlink(rel, self.tmp / "current")
-        ok, lines = spp.set_all(PW, (("課程", str(self.tmp / "current" / "s.py"), True),), sys.executable)
-        self.assertTrue(ok, lines)
+        rc, lines = spp.set_all(PW, (("課程", str(self.tmp / "current" / "s.py"), True),), sys.executable)
+        self.assertEqual(rc, 0, lines)
         self.assertEqual(self.got(str(real))["line"], PW + "\n")
 
     def test_broken_path_is_failure_not_skip(self):
         f = self.tmp / "file"
         f.write_text("x")
         a = self.setter("a")
-        ok, lines = spp.set_all(PW, (("課程", a, True), ("PD", str(f / "child.py"), False)), sys.executable)
-        self.assertFalse(ok)
+        rc, lines = spp.set_all(PW, (("課程", a, True), ("PD", str(f / "child.py"), False)), sys.executable)
+        self.assertEqual(rc, 1)
         self.assertIsNone(self.got(a))
 
     def test_required_course_missing_fails_and_writes_nothing(self):
         b = self.setter("b")
-        ok, lines = spp.set_all(PW, (("課程", str(self.tmp / "nope.py"), True), ("PD", b, False)), sys.executable)
-        self.assertFalse(ok)
+        rc, lines = spp.set_all(PW, (("課程", str(self.tmp / "nope.py"), True), ("PD", b, False)), sys.executable)
+        self.assertEqual(rc, 1)
         self.assertIn("一定要有", lines[0])
         self.assertIsNone(self.got(b))
 
@@ -325,13 +446,13 @@ class SetAll(Base):
                 a = self.setter("a", mode, self.course_path)
                 b = self.setter("b", password_path=self.pd_path)
                 with patch.object(spp, "TIMEOUT_SEC", 1):
-                    ok, lines = self.set_both(a, b)
-                self.assertFalse(ok)
+                    rc, lines = self.set_both(a, b)
+                self.assertEqual(rc, 1)
                 self.assertIn("課程狀態不確定（可能已改成新密碼）", lines[0])
                 self.assertIn("PD 已還原成原本的密碼", lines)
                 self.assertNotIn("全部都沒有改", lines)
                 self.assertEqual(self.pd_path.read_bytes(), b"old pd credential")
-                self.assertEqual(self.course_path.read_text(), PW)
+                self.assertEqual(self.course_path.read_text(), PW_HASH)
                 self.assertNotIn(PW, "\n".join(lines))
 
     def test_lock_blocks_concurrent_run(self):
@@ -342,22 +463,22 @@ class SetAll(Base):
         self.addCleanup(os.close, fd)
         fcntl.flock(fd, fcntl.LOCK_EX)
         a = self.setter("a")
-        ok, lines = spp.locked_set_all(PW, (("課程", a, True),), sys.executable, lock)
-        self.assertFalse(ok)
+        rc, lines = spp.locked_set_all(PW, (("課程", a, True),), sys.executable, lock)
+        self.assertEqual(rc, 1)
         self.assertIn("另一次設定正在跑", lines[0])
         self.assertIsNone(self.got(a))
         fcntl.flock(fd, fcntl.LOCK_UN)
-        ok, _ = spp.locked_set_all(PW, (("課程", a, True),), sys.executable, lock)
-        self.assertTrue(ok)
+        rc, _ = spp.locked_set_all(PW, (("課程", a, True),), sys.executable, lock)
+        self.assertEqual(rc, 0)
 
     def test_dangling_current_is_failure_not_skip(self):
         root = self.tmp / "pd"
         (root / "releases").mkdir(parents=True)
         os.symlink(root / "releases" / "gone", root / "current")
         a = self.setter("a")
-        ok, lines = spp.set_all(PW, (("課程", a, True), ("PD", str(root / "current" / "s.py"), False)),
+        rc, lines = spp.set_all(PW, (("課程", a, True), ("PD", str(root / "current" / "s.py"), False)),
                                 sys.executable)
-        self.assertFalse(ok)
+        self.assertEqual(rc, 1)
         self.assertIn("失效", lines[0])
         self.assertIsNone(self.got(a), "course must not be written when PD's current is dangling")
 
@@ -368,17 +489,17 @@ class SetAll(Base):
         other.mkdir()
         os.symlink(other, root / "current")
         a = self.setter("a")
-        ok, lines = spp.set_all(PW, (("課程", a, True), ("PD", str(root / "current" / "s.py"), False)),
+        rc, lines = spp.set_all(PW, (("課程", a, True), ("PD", str(root / "current" / "s.py"), False)),
                                 sys.executable)
-        self.assertFalse(ok)
+        self.assertEqual(rc, 1)
         self.assertIn("releases", lines[0])
         self.assertIsNone(self.got(a))
 
     def test_setter_with_syntax_error_stops_before_any_write(self):
         a, b = self.setter("a"), self.setter("b")
         Path(b).write_text("def (:\n")
-        ok, lines = spp.set_all(PW, (("課程", a, True), ("PD", b, False)), sys.executable)
-        self.assertFalse(ok)
+        rc, lines = spp.set_all(PW, (("課程", a, True), ("PD", b, False)), sys.executable)
+        self.assertEqual(rc, 1)
         self.assertIn("語法錯誤", lines[0])
         self.assertIsNone(self.got(a))
 
@@ -392,23 +513,23 @@ class SetAll(Base):
         old = spp.TIMEOUT_SEC
         spp.TIMEOUT_SEC = 1
         self.addCleanup(setattr, spp, "TIMEOUT_SEC", old)
-        ok, lines = spp.set_all(PW, (("課程", a, True),), sys.executable)
-        self.assertFalse(ok)
+        rc, lines = spp.set_all(PW, (("課程", a, True),), sys.executable)
+        self.assertEqual(rc, 1)
         self.assertIn("逾時", lines[0])
         import time
         time.sleep(4)
         self.assertFalse(Path(late).exists(), "grandchild must be killed with the group")
 
     def test_ok_must_be_exact(self):
-        ok, lines = spp.set_all(PW, (("課程", self.setter("a", "okspace"), True),), sys.executable)
-        self.assertFalse(ok)
+        rc, lines = spp.set_all(PW, (("課程", self.setter("a", "okspace"), True),), sys.executable)
+        self.assertEqual(rc, 1)
 
     def test_setter_holds_lock_while_running(self):
         lock = str(self.tmp / "state" / "lock")
         a = self.setter("a", "lockcheck")
         Path(a + ".lockpath").write_text(lock)
-        ok, lines = spp.locked_set_all(PW, (("課程", a, True),), sys.executable, lock)
-        self.assertTrue(ok, lines)
+        rc, lines = spp.locked_set_all(PW, (("課程", a, True),), sys.executable, lock)
+        self.assertEqual(rc, 0, lines)
         self.assertEqual(Path(a + ".held").read_text(), "True")
 
     def test_current_link_must_point_into_sibling_releases(self):
@@ -420,34 +541,35 @@ class SetAll(Base):
             shutil.copy(self.setter("x"), d / "s.py")
             os.chmod(d / "s.py", 0o700)
         os.symlink(other, root / "current")
-        ok, lines = spp.set_all(PW, (("課程", str(root / "current" / "s.py"), True),), sys.executable)
-        self.assertFalse(ok)
+        rc, lines = spp.set_all(PW, (("課程", str(root / "current" / "s.py"), True),), sys.executable)
+        self.assertEqual(rc, 1)
         self.assertIn("releases", lines[0])
         (root / "current").unlink()
         os.symlink(root / "releases" / "r1", root / "current")
         sub_link = root / "releases" / "r1" / "lnk"
         os.symlink(root / "releases" / "r1", sub_link)
-        ok, lines = spp.set_all(PW, (("課程", str(root / "current" / "lnk" / "s.py"), True),), sys.executable)
-        self.assertFalse(ok, "extra link below current must be refused")
+        rc, lines = spp.set_all(PW, (("課程", str(root / "current" / "lnk" / "s.py"), True),), sys.executable)
+        self.assertEqual(rc, 1, "extra link below current must be refused")
         self.assertIn("連結", lines[0])
         mid = self.tmp / "mid"
         os.symlink(root / "releases", mid)
-        ok, lines = spp.set_all(PW, (("課程", str(mid / "r1" / "s.py"), True),), sys.executable)
-        self.assertFalse(ok)
+        rc, lines = spp.set_all(PW, (("課程", str(mid / "r1" / "s.py"), True),), sys.executable)
+        self.assertEqual(rc, 1)
         self.assertIn("連結", lines[0])
 
     def test_not_installed_is_skipped_not_failed(self):
         a = self.setter("a", password_path=self.course_path)
         self.pd_path.symlink_to(self.tmp / "absent")
         missing = str(self.tmp / "missing.py")
-        ok, lines = self.set_both(a, missing)
-        self.assertTrue(ok)
+        rc, lines = self.set_both(a, missing)
+        self.assertEqual(rc, 0)
         self.assertTrue(lines[0].startswith("PD 略過"))
         self.assertEqual(lines[1], "課程 OK")
-        self.assertEqual(self.course_path.read_text(), PW)
+        self.assertEqual(self.course_path.read_text(), PW_HASH)
         self.assertTrue(self.pd_path.is_symlink())
-        ok, lines = spp.set_all(PW, (("課程", missing, True), ("PD", missing, False)), sys.executable)
-        self.assertFalse(ok, "nothing set must not count as success")
+        self.pd_probe.assert_not_called()
+        rc, lines = spp.set_all(PW, (("課程", missing, True), ("PD", missing, False)), sys.executable)
+        self.assertEqual(rc, 1, "nothing set must not count as success")
 
     def test_targets_are_absolute_and_pd_first(self):
         self.assertEqual([(n, r) for n, _, r in spp.TARGETS], [("PD", False), ("課程", True)])
@@ -462,14 +584,38 @@ class Main(Base):
     def run_main(self, argv, data=b"", targets=None):
         out = io.StringIO()
         rc = spp.main(argv, io.BytesIO(data), out, targets or (), sys.executable,
-                      str(self.tmp / "state" / "lock"), pd_password_path=self.pd_path)
+                      str(self.tmp / "state" / "lock"), pd_password_path=self.pd_path, pd_probe=self.pd_probe)
         return rc, out.getvalue()
 
     def test_ok_flow(self):
         t = (("課程", self.setter("a"), True), ("PD", self.setter("b", password_path=self.pd_path), False))
+
+        def check_lock(password):
+            lock = str(self.tmp / "state" / "lock")
+            rc, lines = spp.locked_set_all(password, (), sys.executable, lock, pd_probe=self.pd_probe)
+            self.assertEqual(rc, 1)
+            self.assertIn("另一次設定正在跑", lines[0])
+
+        self.pd_probe.side_effect = check_lock
         rc, out = self.run_main([], PW.encode() + b"\n", t)
         self.assertEqual(rc, 0)
-        self.assertEqual(out, "PD OK\n課程 OK\n")
+        self.assertEqual(out, "PD OK\n課程 OK\nPD 登入 OK\n")
+        self.assertNotIn(PW, out)
+        self.pd_probe.assert_called_once_with(PW)
+
+    def test_probe_failure_exits_three_and_keeps_new_credentials(self):
+        self.seed_pd(b"old PD credential")
+        self.course_path.write_bytes(b"old course credential")
+        t = (("課程", self.setter("a", password_path=self.course_path), True),
+             ("PD", self.setter("b", password_path=self.pd_path), False))
+        self.pd_probe.return_value = "HTTP 500"
+        rc, out = self.run_main([], PW.encode() + b"\n", t)
+        self.assertEqual(rc, 3)
+        self.assertEqual(out, "PD OK\n課程 OK\nPD 登入 FAIL：HTTP 500\n")
+        self.pd_probe.assert_called_once_with(PW)
+        self.assertEqual(self.pd_path.read_text(), PW_HASH)
+        self.assertEqual(self.course_path.read_text(), PW_HASH)
+        self.assertNotIn(PW, out)
 
     def test_failed_run_has_exit_one_and_no_setter_output(self):
         t = (("課程", self.setter("a", "writefail", self.course_path), True),
@@ -482,6 +628,7 @@ class Main(Base):
         self.assertNotIn(PW, out + stderr.getvalue())
         self.assertNotIn("boom", out + stderr.getvalue())
         self.assertEqual(stderr.getvalue(), "")
+        self.pd_probe.assert_not_called()
 
     def test_bad_input_touches_nothing(self):
         a = self.setter("a")
