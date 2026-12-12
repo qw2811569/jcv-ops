@@ -212,6 +212,11 @@ def cmd_preflight(source_dir: Path, runtime_root: Path) -> dict:
 
     _assert_real_dir(runtime_root, "runtime_root")
     _assert_not_writable_by_others(runtime_root)
+    releases_dir = runtime_root / "releases"
+    if releases_dir.is_symlink():
+        raise ReleaseError(f"releases must not be a symlink: {releases_dir}")
+    if releases_dir.exists():
+        _assert_not_writable_by_others(releases_dir)
 
     return {
         "ok": True,
@@ -246,6 +251,7 @@ def cmd_prepare(source_dir: Path, release_dir: Path, sha: str) -> dict:
     if releases_parent.is_symlink():
         raise ReleaseError(f"releases parent directory must not be a symlink: {releases_parent}")
     releases_parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+    _assert_not_writable_by_others(releases_parent)
 
     staging_dir = releases_parent / f".staging-{sha[:12]}-{os.getpid()}-{secrets.token_hex(4)}"
     staging_dir.mkdir(parents=False, exist_ok=False, mode=0o755)
@@ -297,6 +303,7 @@ def cmd_prepare(source_dir: Path, release_dir: Path, sha: str) -> dict:
 def cmd_activate(target_dir: Path, link_path: Path) -> dict:
     target_dir = Path(os.path.abspath(target_dir))
     link_path = Path(os.path.abspath(link_path))
+    _assert_not_writable_by_others(target_dir)
     _assert_real_dir(target_dir, "target release_dir")
     _assert_regular_file(target_dir / "set_podcast_password.py", "target set_podcast_password.py")
     _assert_regular_file(target_dir / "macbook-set-password.sh", "target macbook-set-password.sh")

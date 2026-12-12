@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import fcntl
 import os
+import signal
 import stat
 import subprocess
 import sys
@@ -134,21 +135,42 @@ def resolve_setter(path: str):
     """
     if not os.path.isabs(path):
         return None, "路徑不是絕對路徑"
+    parts = path.split(os.sep)
+    # Walk every component: only a component named `current` may be a symlink.
+    prefix = os.sep
+    for comp in parts[1:]:
+        prefix = os.path.join(prefix, comp)
+        try:
+            cst = os.lstat(prefix)
+        except FileNotFoundError:
+            break
+        except OSError as exc:
+            return None, f"讀不到設定程式（{exc.strerror}）"
+        if stat.S_ISLNK(cst.st_mode) and comp != "current":
+            if prefix == path:
+                return None, "設定程式本身是連結（只有上層的 current 可以是連結）"
+            return None, f"路徑中有連結（只有名為 current 的那一層可以是連結）：{prefix}"
     try:
         first = os.lstat(path)
     except FileNotFoundError:
+        if "current" in parts:
+            cur = os.sep.join(parts[:parts.index("current") + 1])
+            if os.path.islink(cur) and not os.path.exists(cur):
+                return None, "current 指向不存在的版本（已失效，不是還沒裝）"
         return None, NOT_INSTALLED
     except OSError as exc:
         return None, f"讀不到設定程式（{exc.strerror}）"
     if stat.S_ISLNK(first.st_mode):
         return None, "設定程式本身是連結（只有上層的 current 可以是連結）"
     real = os.path.realpath(path)
-    # Links are only allowed at a component named `current`, and must lead into that
-    # component's sibling `releases/` directory (the CD/live_root layout).
-    parts = path.split(os.sep)
+    # A `current` link must lead into that component's sibling `releases/` directory
+    # (the CD/live_root layout), and `releases/` itself must not be a link.
     if "current" in parts:
         root = os.sep.join(parts[:parts.index("current")])
-        releases = os.path.realpath(os.path.join(root, "releases")) + os.sep
+        rel_dir = os.path.join(root, "releases")
+        if os.path.islink(rel_dir):
+            return None, "releases/ 是連結"
+        releases = os.path.realpath(rel_dir) + os.sep
         if not real.startswith(releases):
             return None, "current 沒有指向同一層的 releases/ 裡"
     elif real != os.path.normpath(path):
@@ -169,6 +191,13 @@ def resolve_setter(path: str):
         reason = _dirs_safe(chain_start)
         if reason:
             return None, reason
+    try:
+        with open(real, "rb") as fh:
+            compile(fh.read(), real, "exec", dont_inherit=True)
+    except OSError as exc:
+        return None, f"讀不到設定程式（{exc.strerror}）"
+    except (SyntaxError, ValueError):
+        return None, "設定程式有語法錯誤"
     return real, None
 
 
@@ -184,24 +213,30 @@ def run_setter(path: str, password: str, python: str, lock_fd: int | None = None
     """Run one setter. Return None on success, else a short reason with the password redacted."""
     env = {"PATH": "/usr/bin:/bin", "HOME": os.environ.get("HOME", "/"), "LANG": "en_US.UTF-8"}
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             [python, "-I", "-B", path, "--user", USER],
-            input=(password + "\n").encode("utf-8"),
+            stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=env,
             cwd="/",
-            timeout=TIMEOUT_SEC,
-            check=False,
-            # The setter inherits the lock, so even if this entry is killed mid-write the
-            # next run cannot start until the setter itself has exited.
+            # The setter (and anything it starts) inherits the lock, so even if this entry is
+            # killed mid-write the next run cannot start until they have all exited.
             pass_fds=() if lock_fd is None else (lock_fd,),
+            start_new_session=True,
         )
-    except subprocess.TimeoutExpired:
-        return f"逾時（超過 {TIMEOUT_SEC} 秒）"
     except OSError as exc:
         return f"無法執行（{exc.strerror}）"
-    out = proc.stdout.decode("utf-8", "replace")
+    try:
+        stdout, _ = proc.communicate((password + "\n").encode("utf-8"), timeout=TIMEOUT_SEC)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)  # the whole group, not only the direct child
+        except OSError:
+            pass
+        proc.communicate()
+        return f"逾時（超過 {TIMEOUT_SEC} 秒，已停止）"
+    out = stdout.decode("utf-8", "replace")
     if proc.returncode == 0 and out in ("OK", "OK\n"):
         return None
     # Never relay the setter's own output: it could contain the password in some form.
@@ -250,7 +285,7 @@ def set_all(password: str, targets=TARGETS, python: str = PYTHON,
             lines.append(f"{name} 失敗：{err}；這一邊是否已改成新密碼不確定")
     if failed and written:
         lines.append(f"注意：確定已改成新密碼的只有 {'、'.join(written)}，其他邊狀態不確定。"
-                     "請用同一個密碼整個重跑一次補齊；舊帳密在兩邊都照常能用。")
+                     "請用同一個密碼整個重跑一次補齊；講者／主持台等其他帳號不受影響。")
     return (not failed and bool(written)), lines
 
 

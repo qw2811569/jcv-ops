@@ -241,6 +241,42 @@ class SetAll(Base):
         ok, _ = spp.locked_set_all(PW, (("課程", a, True),), sys.executable, lock)
         self.assertTrue(ok)
 
+    def test_dangling_current_is_failure_not_skip(self):
+        root = self.tmp / "pd"
+        (root / "releases").mkdir(parents=True)
+        os.symlink(root / "releases" / "gone", root / "current")
+        a = self.setter("a")
+        ok, lines = spp.set_all(PW, (("課程", a, True), ("PD", str(root / "current" / "s.py"), False)),
+                                sys.executable)
+        self.assertFalse(ok)
+        self.assertIn("失效", lines[0])
+        self.assertIsNone(self.got(a), "course must not be written when PD's current is dangling")
+
+    def test_setter_with_syntax_error_stops_before_any_write(self):
+        a, b = self.setter("a"), self.setter("b")
+        Path(b).write_text("def (:\n")
+        ok, lines = spp.set_all(PW, (("課程", a, True), ("PD", b, False)), sys.executable)
+        self.assertFalse(ok)
+        self.assertIn("語法錯誤", lines[0])
+        self.assertIsNone(self.got(a))
+
+    def test_timeout_kills_whole_process_group(self):
+        a = self.setter("a")
+        late = a + ".late"
+        child = "import time; time.sleep(3); open(%r, 'w').write('late')" % late
+        Path(a).write_text("import subprocess, sys, time\n"
+                           "subprocess.Popen([sys.executable, '-c', %r])\n"
+                           "time.sleep(30)\n" % child)
+        old = spp.TIMEOUT_SEC
+        spp.TIMEOUT_SEC = 1
+        self.addCleanup(setattr, spp, "TIMEOUT_SEC", old)
+        ok, lines = spp.set_all(PW, (("課程", a, True),), sys.executable)
+        self.assertFalse(ok)
+        self.assertIn("逾時", lines[0])
+        import time
+        time.sleep(4)
+        self.assertFalse(Path(late).exists(), "grandchild must be killed with the group")
+
     def test_ok_must_be_exact(self):
         ok, lines = spp.set_all(PW, (("課程", self.setter("a", "okspace"), True),), sys.executable)
         self.assertFalse(ok)
@@ -265,6 +301,13 @@ class SetAll(Base):
         ok, lines = spp.set_all(PW, (("課程", str(root / "current" / "s.py"), True),), sys.executable)
         self.assertFalse(ok)
         self.assertIn("releases", lines[0])
+        (root / "current").unlink()
+        os.symlink(root / "releases" / "r1", root / "current")
+        sub_link = root / "releases" / "r1" / "lnk"
+        os.symlink(root / "releases" / "r1", sub_link)
+        ok, lines = spp.set_all(PW, (("課程", str(root / "current" / "lnk" / "s.py"), True),), sys.executable)
+        self.assertFalse(ok, "extra link below current must be refused")
+        self.assertIn("連結", lines[0])
         mid = self.tmp / "mid"
         os.symlink(root / "releases", mid)
         ok, lines = spp.set_all(PW, (("課程", str(mid / "r1" / "s.py"), True),), sys.executable)

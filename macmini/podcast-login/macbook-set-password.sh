@@ -18,7 +18,9 @@ ask() {
   /usr/bin/osascript - "$1" <<'APPLESCRIPT'
 on run argv
   set r to display dialog (item 1 of argv) default answer "" with hidden answer with title "podcast 帳號密碼（課程地圖＋持倉看板）" buttons {"取消", "確定"} default button "確定" cancel button "取消"
-  return text returned of r
+  set t to text returned of r
+  if t contains linefeed or t contains return or t contains tab then error "密碼不可以有換行或 tab" number 2
+  return t
 end run
 APPLESCRIPT
 }
