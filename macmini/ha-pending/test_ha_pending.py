@@ -1,0 +1,460 @@
+#!/usr/bin/env python3
+"""Isolated unit and contract tests for macmini/ha-pending.
+
+All temporary files are created inside `<repo>/.tmp/` and cleaned up automatically.
+Never reads `/Volumes/JCV-Projects/tools/handoff/HA-inbox.md` or touches runtime/launchd.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = Path(__file__).resolve().parent
+REPO_ROOT = HERE.parents[1]
+CD_PULLER_DIR = REPO_ROOT / "macmini" / "cd-puller"
+TEMP_BASE = REPO_ROOT / ".tmp"
+for p in (str(HERE), str(CD_PULLER_DIR)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+import ha_pending as hp  # noqa: E402
+import release  # noqa: E402
+import validate_contract as vc  # noqa: E402
+
+TZ_TAIPEI = timezone(timedelta(hours=8))
+
+
+def _ensure_temp_base() -> Path:
+    if TEMP_BASE.is_symlink():
+        raise RuntimeError(".tmp must not be a symlink")
+    TEMP_BASE.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return TEMP_BASE
+
+
+def _file_sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+class HaPendingUnitTests(unittest.TestCase):
+    def _analyze_text(self, text: str, now_dt: datetime) -> dict[str, object]:
+        with tempfile.TemporaryDirectory(prefix="ha-pending-unit-", dir=_ensure_temp_base()) as tmp:
+            inbox = Path(tmp) / "HA-inbox.md"
+            inbox.write_text(text, encoding="utf-8")
+            before_sha = _file_sha256(inbox)
+            res = hp.analyze_inbox(inbox, now_dt=now_dt)
+            after_sha = _file_sha256(inbox)
+            self.assertEqual(before_sha, after_sha)
+            return res
+
+    def test_replied_by_path_normalization_and_markdown_link(self):
+        text = "\n".join(
+            [
+                "- 2026-12-12 01:00｜asst-ops｜prod-requests/alpha.md（草稿）｜是否啟動？｜請裁",
+                "- 2026-12-12 01:15｜HA｜/Volumes/JCV-Projects/tools/prod-requests/alpha.md｜已准｜不用回",
+                "- 2026-12-12 01:20｜asst-courses｜[卡](https://github.com/org/repo/pull/10?foo=bar)｜合不合？｜請回",
+                "2026-12-12 01:30｜HA｜https://github.com/org/repo/pull/10｜准合｜不用回",
+                "- 2026-12-12 01:40｜t8｜../briefs/beta/SPEC.md｜看規格｜請准",
+                "- 2026-12-12 01:50｜HA｜tools/briefs/beta/SPEC.md｜准了｜不用回",
+                "- 2026-12-12 02:00｜t8｜~/a.md｜查 A｜請裁",
+                "- 2026-12-12 02:05｜t8｜~/b.md｜查 B｜請裁",
+                "- 2026-12-12 02:10｜HA｜~/a.md｜已查 A｜不用回",
+                "- 2026-12-12 02:15｜t10｜jcv-courses/docs/README.md｜改文件｜請裁",
+                "- 2026-12-12 02:20｜t8｜jcv-ops/docs/README.md｜改維運文件｜請裁",
+                "- 2026-12-12 02:25｜HA｜jcv-ops/docs/README.md｜已核維運｜不用回",
+                "- 2026-12-12 02:30｜t8｜見 ../../tools/briefs/x.md（補件）｜多層相對路徑｜請裁",
+                "- 2026-12-12 02:35｜HA｜/Volumes/JCV-Projects/tools/briefs/x.md｜收到補件｜不用回",
+            ]
+        )
+        now = datetime(2026, 12, 12, 12, 0, tzinfo=TZ_TAIPEI)
+        res = self._analyze_text(text, now)
+        cl = res["classified"]
+        self.assertEqual(
+            [it.entry.raw_path for it in cl["pending"]],
+            ["~/b.md", "jcv-courses/docs/README.md"],
+        )
+        self.assertEqual(len(cl["waiting_owner"]), 0)
+        self.assertEqual(len(cl["replied"]), 6)
+
+    def test_replied_by_author_and_time_variants(self):
+        text = "\n".join(
+            [
+                "- 2026-12-12 00:01｜asst-pd｜（無）｜門檻 A｜A（建議）改 10",
+                "- 2026-12-12 00:46｜jcv-self-media（t9）｜cards/r1.md｜送第 5 輪｜請准",
+                "- 2026-12-12 00:40｜jcv-courses t10｜cards/c1.md｜選 A 或 B｜請選",
+                "- 2026-12-12 00:55｜t9｜cards/r2.md｜補一句｜請回",
+                "- 2026-12-12 01:20｜t9｜cards/r3.md｜第一則｜請裁",
+                "- 2026-12-12 01:45｜t9｜cards/r4.md｜第二則｜請裁",
+                "- 2026-12-12 02:05｜jcv-courses t10｜https://github.com/org/repo/pull/162｜請放行｜請 HA 回一句放行 #162",
+                "- 2026-12-12 07:57｜asst-pd｜（無）｜門檻 B｜A（建議）改 10",
+                "- 2026-12-12 08:0x｜HA｜（無）｜回 asst-pd 00:01、07:57：裁 A｜不用回",
+                "2026-12-12 00:5x｜HA｜（無）｜回 t9 00:46、t10 00:40、t9 00:55：都准｜不用回",
+                "- 2026-12-12 02:0x｜HA｜（無）｜回 t9 01:20、01:45–01:46：收到｜不用回",
+                "- 2026-12-12 11:37｜jcv-courses t10｜https://github.com/org/repo/pull/162｜12/14 晚上前沒放行會延｜請回「准合 #162」",
+                "- 2026-12-12 12:0x｜HA｜（無）｜回 t10 02:05、11:37：准合 #162｜不用回",
+            ]
+        )
+        now = datetime(2026, 12, 12, 12, 30, tzinfo=TZ_TAIPEI)
+        res = self._analyze_text(text, now)
+        cl = res["classified"]
+        self.assertEqual(len(cl["pending"]), 0)
+        self.assertEqual(len(cl["waiting_owner"]), 0)
+        self.assertEqual(len(cl["replied"]), 9)
+
+    def test_reply_by_line_number_and_inline_legacy(self):
+        text = "\n".join(
+            [
+                "- 2026-12-11 10:00｜t8｜cards/x.md｜問一件事｜請裁",
+                "2026-12-11 10:30｜HA｜（無）｜回 1 行：照做｜不用回",
+                "- 2026-12-04 11:10｜asst-podcast｜cards/ep78.md｜EP78｜請告知收據路徑 → HA 已處理 12:0x（在這裡）",
+            ]
+        )
+        now = datetime(2026, 12, 12, 12, 0, tzinfo=TZ_TAIPEI)
+        res = self._analyze_text(text, now)
+        cl = res["classified"]
+        self.assertEqual(len(cl["pending"]), 0)
+        self.assertEqual(len(cl["replied"]), 2)
+
+    def test_forwarded_to_owner_vs_negation_vs_owner_resolved(self):
+        conditional_phrases = [
+            ("briefs/c01.md", "已轉本人，等本人同意了再合"),
+            ("briefs/c02.md", "已轉本人，若本人同意了就合"),
+            ("briefs/c03.md", "已轉本人，本人同意了嗎"),
+            ("briefs/c04.md", "已轉本人，如本人已同意就合"),
+            ("briefs/c05.md", "已轉本人，確認本人已同意？"),
+            ("briefs/c06.md", "已轉本人，如果本人同意就合"),
+            ("briefs/c07.md", "已轉本人，徵求本人同意"),
+            ("briefs/c08.md", "已轉本人，一旦本人同意"),
+            ("briefs/c09.md", "已轉本人，等候本人同意"),
+            ("briefs/c10.md", "已轉本人，請示本人同意"),
+            ("briefs/c11.md", "已轉本人，本人同意與否"),
+            ("briefs/c12.md", "待轉本人同意後再合"),
+            ("briefs/c13.md", "已轉本人；本人回了 HA 再寫一行"),
+        ]
+        lines = [
+            "- 2026-12-12 02:05｜P3 主控（t11）｜briefs/jp37.md｜4 個 major｜請回 A 或 B，最好 12/13 前",
+            "- 2026-12-12 05:0x｜HA｜briefs/jp37.md｜回 t11 02:05：HA 已轉本人並建議 A｜不用回",
+        ]
+        for idx, (path, phrase) in enumerate(conditional_phrases, 1):
+            req_t = f"05:{idx * 2:02d}"
+            ha_t = f"05:{idx * 2 + 1:02d}"
+            lines.append(f"- 2026-12-12 {req_t}｜t10｜{path}｜問案 {idx}｜請轉本人")
+            lines.append(f"- 2026-12-12 {ha_t}｜HA｜{path}｜回 t10 {req_t}：{phrase}｜不用回")
+
+        lines.extend(
+            [
+                "- 2026-12-12 06:00｜t8｜briefs/jo12.md｜清理磁碟｜請裁 A 或 B",
+                "- 2026-12-12 06:1x｜HA｜briefs/jo12.md｜回 t8 06:00：裁 A，不用等本人｜不用回",
+                "- 2026-12-12 07:00｜t9｜briefs/jsm.md｜要本人簽嗎？｜請轉本人",
+                "2026-12-12 07:30｜HA 轉本人同意｜briefs/jsm.md｜本人原話「同意」｜（告知）",
+                "- 2026-12-12 07:40｜t12｜briefs/pd22.md｜要換嗎？｜請轉本人",
+                "- 2026-12-12 07:50｜HA｜briefs/pd22.md｜回 t12 07:40：本人已同意｜不用回",
+                "- 2026-12-12 07:52｜t12｜briefs/pd23.md｜也問一下｜請轉本人",
+                "- 2026-12-12 07:55｜HA｜briefs/pd23.md｜回 t12 07:52：本人同意了｜不用回",
+                "- 2026-12-12 07:56｜t12｜briefs/pd24.md｜再問一下｜請轉本人",
+                "- 2026-12-12 07:58｜HA｜briefs/pd24.md｜回 t12 07:56：本人已回「同意」｜不用回",
+            ]
+        )
+        now = datetime(2026, 12, 12, 12, 0, tzinfo=TZ_TAIPEI)
+        res = self._analyze_text("\n".join(lines), now)
+        cl = res["classified"]
+        self.assertEqual(len(cl["pending"]), 0)
+        expected_waiting = ["briefs/jp37.md"] + [p for p, _ in conditional_phrases]
+        self.assertEqual(
+            [it.entry.raw_path for it in cl["waiting_owner"]],
+            expected_waiting,
+        )
+        self.assertEqual(len(cl["replied"]), 5)
+
+    def test_ignored_authors_and_non_request_lines(self):
+        text = "\n".join(
+            [
+                "- 2026-12-12 08:00｜agy-watcher｜cards/w.md｜告警｜請裁",
+                "- 2026-12-12 08:10｜HA｜cards/h.md｜公告｜請回",
+                "- 2026-12-12 08:20｜HAMMER｜cards/m.md｜需要審查｜請裁",
+                "- 2026-12-12 08:30｜t8｜cards/a.md｜進度回報｜不用回",
+                "- 2026-12-12 08:40｜t9｜cards/b.md｜目前不需要｜現在不用裁；有問題再說",
+                "- 2026-12-12 08:50｜t10｜cards/c.md｜進度正常｜先知會，無須回覆",
+                "- 2026-12-12 09:00｜t11｜cards/d.md｜報告｜（告知，無需裁示）",
+            ]
+        )
+        now = datetime(2026, 12, 12, 12, 0, tzinfo=TZ_TAIPEI)
+        res = self._analyze_text(text, now)
+        cl = res["classified"]
+        self.assertEqual(len(cl["pending"]), 1)
+        self.assertEqual(cl["pending"][0].entry.author, "HAMMER")
+
+    def test_deadline_extraction_sorting_and_backref_exclusion(self):
+        text = "\n".join(
+            [
+                "- 2026-12-12 01:00｜t8｜cards/no-dl.md｜沒寫期限｜請裁",
+                "- 2026-12-12 02:00｜t9｜cards/later.md｜12/14 晚上前沒裁會延｜請回",
+                "- 2026-12-12 03:00｜t10｜cards/soon.md｜08:30 再檢查一次；02:00 那行已處理，11:15 後不用｜請裁",
+                "- 2026-12-12 04:00｜t11｜cards/mid.md｜一般問題｜請回 A 或 B，最好 12/13 前",
+                "- 2026-12-12 05:00｜t12｜cards/bare-last.md｜05:00 現況說明，08:08 換版不做｜請裁 10:30",
+                "- 2026-12-12 06:00｜t8｜cards/ratio-last.md｜進度回報｜第 1/3 輪請裁",
+            ]
+        )
+        now = datetime(2026, 12, 12, 12, 0, tzinfo=TZ_TAIPEI)
+        res = self._analyze_text(text, now)
+        pending = res["classified"]["pending"]
+        self.assertEqual(
+            [it.entry.raw_path for it in pending],
+            [
+                "cards/soon.md",       # 08:30
+                "cards/bare-last.md",  # 10:30 (not 08:08 which says 不做)
+                "cards/mid.md",        # 12/13
+                "cards/later.md",      # 12/14 晚上
+                "cards/no-dl.md",      # no deadline (01:00)
+                "cards/ratio-last.md", # no deadline (06:00; 1/3 is a ratio)
+            ],
+        )
+        self.assertEqual(pending[0].deadline.label, "08:30")
+        self.assertEqual(pending[1].deadline.label, "10:30")
+        self.assertEqual(pending[2].deadline.label, "12/13")
+        self.assertEqual(pending[3].deadline.label, "12/14 晚上")
+        self.assertIsNone(pending[4].deadline)
+        self.assertIsNone(pending[5].deadline)
+
+    def test_fuzzy_timestamps_halfwidth_pipe_and_malformed_lines(self):
+        text = "\n".join(
+            [
+                "# Header",
+                "1. Numbered doc line",
+                "random plain text without bars",
+                "- bad-missing-bars",
+                "- 2026-12-12｜t8｜only-3-cols",
+                "- 12/12 09:00｜t8｜cards/nodate.md｜缺年分｜請裁",
+                "- 2026-02-30 09:00｜t8｜cards/invalid.md｜無效日期｜請裁",
+                "- 2026-12-12 08:0x｜t8｜cards/f1.md｜內容有 | 半形管線｜請裁",
+                "- 2026-12-12（六）02:5x｜t9｜cards/f2.md｜星號與管線 | 測試｜請回",
+                "- 2026-12-12 12:xx｜t10｜cards/f3.md｜整點模糊｜要你選 A 或 B",
+            ]
+        )
+        now = datetime(2026, 12, 12, 12, 30, tzinfo=TZ_TAIPEI)
+        res = self._analyze_text(text, now)
+        self.assertEqual(res["skipped_count"], 4)
+        pending = res["classified"]["pending"]
+        self.assertEqual(len(pending), 3)
+        by_path = {it.entry.raw_path: it.entry for it in pending}
+        self.assertEqual((by_path["cards/f1.md"].dt.hour, by_path["cards/f1.md"].dt.minute), (8, 0))
+        self.assertIn("|", by_path["cards/f1.md"].content)
+        self.assertEqual((by_path["cards/f2.md"].dt.hour, by_path["cards/f2.md"].dt.minute), (2, 50))
+        self.assertEqual((by_path["cards/f3.md"].dt.hour, by_path["cards/f3.md"].dt.minute), (12, 0))
+
+    def test_redaction_strips_query_params_and_secrets_preserves_sha(self):
+        sha = "5d767db75e61b7d5ca5b057bbee30ccff477062a417c45a36e54a0ecb16f998c"
+        text = "\n".join(
+            [
+                f"- 2026-12-12 09:00｜t8 https://x.test/a?k=auth_val token：auth_pw｜https://example.com/view?token=SECRET_Q&id=1｜SHA {sha} token=mysecret password＝fwsecret sk-1234567890abcdef1234 ghp_abcdefghij1234567890｜請裁 https://ex.com/cb?code=xyz",
+            ]
+        )
+        now = datetime(2026, 12, 12, 12, 0, tzinfo=TZ_TAIPEI)
+        res = self._analyze_text(text, now)
+        item = res["classified"]["pending"][0]
+        red_path = hp.redact_path(item.entry.raw_path)
+        self.assertEqual(red_path, "https://example.com/view")
+        self.assertNotIn("SECRET_Q", red_path)
+
+        summary = hp.make_summary(item.entry, max_chars=220)
+        self.assertIn(sha, summary)
+        self.assertIn("https://ex.com/cb｜SHA", summary)
+        self.assertNotIn("code=xyz", summary)
+        self.assertNotIn("mysecret", summary)
+        self.assertNotIn("fwsecret", summary)
+        self.assertNotIn("sk-1234567890abcdef1234", summary)
+        self.assertNotIn("ghp_abcdefghij1234567890", summary)
+
+        report = hp.format_report(
+            res["classified"],
+            now_dt=now,
+            skipped_count=0,
+            inbox_path=Path("sample.md"),
+        )
+        self.assertNotIn("auth_val", report)
+        self.assertNotIn("auth_pw", report)
+        self.assertIn("https://x.test/a", report)
+
+    def test_cli_self_test_and_cli_json_under_python_isolated_mode(self):
+        proc = subprocess.run(
+            [sys.executable, "-I", "-B", str(HERE / "ha_pending.py"), "--self-test"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["self_test"], "PASS")
+
+        with tempfile.TemporaryDirectory(prefix="ha-pending-cli-", dir=_ensure_temp_base()) as tmp:
+            inbox = Path(tmp) / "HA-inbox.md"
+            inbox.write_text(
+                "- 2026-12-12 08:0x｜t8｜cards/cli.md｜請裁這個 | 項目｜請裁\n",
+                encoding="utf-8",
+            )
+            before = _file_sha256(inbox)
+            proc2 = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    str(HERE / "ha_pending.py"),
+                    "--inbox",
+                    str(inbox),
+                    "--now",
+                    "2026-12-12T10:00:00+08:00",
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc2.returncode, 0, proc2.stderr)
+            self.assertEqual(before, _file_sha256(inbox))
+            out = json.loads(proc2.stdout)
+            self.assertTrue(out["ok"])
+            self.assertEqual(len(out["pending"]), 1)
+            self.assertEqual(out["pending"][0]["time"], "2026-12-12 08:00")
+
+
+class HaPendingCdContractAndReleaseTests(unittest.TestCase):
+    def test_deploy_cd_contract_includes_valid_ha_pending_component(self):
+        contract_path = REPO_ROOT / "deploy" / "cd.json"
+        registry_path = CD_PULLER_DIR / "registry.example.json"
+        contract = json.loads(contract_path.read_text(encoding="utf-8"))
+        registry = json.loads(registry_path.read_text(encoding="utf-8"))
+
+        errors = vc.validate_contract(
+            contract,
+            registry=registry,
+            expected_repo="qw2811569/jcv-ops",
+            expected_branch="main",
+        )
+        self.assertEqual(errors, [])
+
+        by_id = {c["id"]: c for c in contract["components"]}
+        self.assertIn("ha-pending", by_id)
+        comp = by_id["ha-pending"]
+        self.assertEqual(comp["runtime_root"], "/Volumes/JCV-Projects/runtime/jcv-ops/ha-pending")
+        self.assertEqual(comp["path_filters"], ["macmini/ha-pending/**"])
+        self.assertEqual(
+            comp["healthcheck"],
+            [["/usr/bin/python3", "-I", "-B", "{current_link}/ha_pending.py", "--self-test"]],
+        )
+
+    def _make_fake_source(self, src_dir: Path) -> None:
+        hp_dir = src_dir / "macmini" / "ha-pending"
+        hp_dir.mkdir(parents=True, exist_ok=True)
+        for name in ("ha_pending.py", "release.py"):
+            shutil.copy2(HERE / name, hp_dir / name)
+
+    def test_release_lifecycle_under_python_isolated_mode(self):
+        with tempfile.TemporaryDirectory(prefix="ha-pending-rel-", dir=_ensure_temp_base()) as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            runtime_root = root / "runtime" / "ha-pending"
+            runtime_root.mkdir(parents=True)
+            self._make_fake_source(src)
+
+            sha1 = "a" * 40
+            rel1 = runtime_root / "releases" / sha1
+            cur = runtime_root / "current"
+
+            for cmd in (
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    str(HERE / "release.py"),
+                    "preflight",
+                    "--source-dir",
+                    str(src),
+                    "--runtime-root",
+                    str(runtime_root),
+                ],
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    str(HERE / "release.py"),
+                    "prepare",
+                    "--source-dir",
+                    str(src),
+                    "--release-dir",
+                    str(rel1),
+                    "--sha",
+                    sha1,
+                ],
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    str(HERE / "release.py"),
+                    "verify",
+                    "--release-dir",
+                    str(rel1),
+                ],
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    str(HERE / "release.py"),
+                    "activate",
+                    "--target",
+                    str(rel1),
+                    "--link",
+                    str(cur),
+                ],
+            ):
+                proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertTrue(json.loads(proc.stdout)["ok"])
+
+            self.assertTrue(cur.is_symlink())
+            self.assertEqual(cur.resolve(), rel1.resolve())
+
+            # Healthcheck on activated current symlink passes
+            hc_proc = subprocess.run(
+                [sys.executable, "-I", "-B", str(cur / "ha_pending.py"), "--self-test"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(hc_proc.returncode, 0, hc_proc.stderr)
+            self.assertTrue(json.loads(hc_proc.stdout)["ok"])
+
+            # Immutability: re-prepare same sha fails
+            with self.assertRaises(release.ReleaseError):
+                release.cmd_prepare(src, rel1, sha1)
+
+            # Tampering fails verify and blocks activate
+            sha2 = "b" * 40
+            rel2 = runtime_root / "releases" / sha2
+            release.cmd_prepare(src, rel2, sha2)
+            (rel2 / "ha_pending.py").write_text("# tampered\n", encoding="utf-8")
+            ok2, err2, _ = release.verify_release_dir(rel2)
+            self.assertFalse(ok2)
+            self.assertIn("checksum mismatch", err2)
+            with self.assertRaises(release.ReleaseError):
+                release.cmd_activate(rel2, cur)
+
+            # Unexpected file fails verify
+            sha3 = "c" * 40
+            rel3 = runtime_root / "releases" / sha3
+            release.cmd_prepare(src, rel3, sha3)
+            (rel3 / "extra.txt").write_text("oops\n", encoding="utf-8")
+            ok3, err3, _ = release.verify_release_dir(rel3)
+            self.assertFalse(ok3)
+            self.assertIn("unexpected release file", err3)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

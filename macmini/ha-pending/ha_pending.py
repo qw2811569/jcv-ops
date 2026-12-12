@@ -1,0 +1,1150 @@
+#!/usr/bin/env python3
+"""Read-only HA-inbox pending rulings lister (JO-13).
+
+Compatible with macOS `/usr/bin/python3 -I -B` (Python 3.9+ standard library only).
+Never modifies HA-inbox.md, never adds schedules, never sends notifications,
+and redacts URL query parameters and secret-like strings from output.
+"""
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+import re
+import sys
+import tempfile
+from urllib.parse import urlsplit, urlunsplit
+
+# ---------------------------------------------------------------------------
+# Configurable keyword and alias tables (easy to extend)
+# ---------------------------------------------------------------------------
+
+DEFAULT_INBOX_PATH = Path("/Volumes/JCV-Projects/tools/handoff/HA-inbox.md")
+TZ_TAIPEI = timezone(timedelta(hours=8))
+
+IGNORED_AUTHOR_REGEX = re.compile(r"^HA(?:$|[^A-Za-z0-9_-])")
+IGNORED_AUTHOR_SUBSTRINGS = ("agy-watcher",)
+
+REQUEST_KEYWORDS = (
+    "請裁",
+    "請 HA",
+    "請HA",
+    "請回",
+    "要你選",
+    "要你准",
+    "放行",
+    "回 A 或 B",
+    "選 A 或 B",
+    "請選",
+    "請准",
+    "建議准",
+    "建議 A",
+    "A（建議）",
+    "A(建議)",
+    "建議選",
+    "請轉本人",
+    "請轉問本人",
+    "轉本人",
+    "請本人選",
+    "請本人",
+    "待本人選",
+    "待本人",
+    "請決",
+    "要裁",
+    "要不要",
+    "是否准",
+    "是否授權",
+    "是否接受",
+    "可否",
+    "准不准",
+    "請確認",
+    "請告知",
+    "請認領",
+    "等你准",
+    "等你一個字",
+    "請回「",
+    "問本人",
+)
+
+NO_REPLY_KEYWORDS = (
+    "不用回",
+    "現在不用回",
+    "無須回",
+    "無需回",
+    "不必回",
+    "不需回",
+    "不用裁",
+    "現在不用裁",
+    "不需裁",
+    "無需裁",
+    "無須裁",
+    "不必裁",
+    "先知會",
+    "不需選擇",
+    "（告知）",
+    "（告知，",
+    "(告知)",
+    "告知，無需裁示",
+)
+
+FORWARD_TO_OWNER_KEYWORDS = (
+    "轉本人",
+    "轉問本人",
+    "已轉本人",
+    "等本人",
+    "待本人",
+)
+
+FORWARD_NEGATION_PATTERNS = (
+    "不轉本人",
+    "不用轉本人",
+    "不需轉本人",
+    "不必轉本人",
+    "無須轉本人",
+    "無需轉本人",
+    "未轉本人",
+    "非轉本人",
+    "不再轉本人",
+    "不用問本人",
+    "不問本人",
+    "不用等本人",
+    "不需等本人",
+)
+
+OWNER_RESOLVED_AUTHOR_RE = re.compile(
+    r"^HA\s*轉本人(?:同意|簽核|指示)(?:$|[^後前才再時之以嗎呢？?])"
+)
+OWNER_RESOLVED_EXPLICIT_RE = re.compile(
+    r"(?:本人原話|本人已(?:回|同意|核准|准|簽|選|撤回|退回|更正|裁示)|"
+    r"本人(?:同意|核准|准|簽|選|撤回|退回|更正|裁示)了)"
+)
+OWNER_CLAUSE_SPLIT_RE = re.compile(r"[，,；;。！!｜\n：]+|:(?!\d\d)")
+OWNER_CONDITIONAL_BEFORE_CUES = (
+    "若",
+    "如果",
+    "如",
+    "一旦",
+    "萬一",
+    "假如",
+    "假設",
+    "等",
+    "待",
+    "等候",
+    "等待",
+    "徵求",
+    "徵得",
+    "請示",
+    "請問",
+    "確認",
+    "看",
+    "問",
+    "是否",
+    "有無",
+    "有沒有",
+    "未",
+    "無",
+    "沒",
+    "須",
+    "需",
+    "要",
+    "取",
+    "得",
+    "到",
+    "過",
+    "想",
+    "先",
+    "會",
+    "能",
+)
+OWNER_CONDITIONAL_AFTER_START = (
+    "嗎",
+    "呢",
+    "？",
+    "?",
+    "後",
+    "前",
+    "才",
+    "再",
+    "就",
+    "時",
+    "的話",
+    "與否",
+    "否",
+    "之",
+    "以",
+    "待",
+    "未",
+)
+OWNER_CONDITIONAL_AFTER_ANY = (
+    "嗎",
+    "呢",
+    "？",
+    "?",
+    "與否",
+    "的話",
+)
+
+AUTHOR_ALIAS_GROUPS: dict[str, tuple[str, ...]] = {
+    "ops": ("t8", "asst-ops", "jcv-ops"),
+    "selfmedia": ("t9", "asst-selfmedia", "jcv-self-media", "p5"),
+    "courses": ("t10", "asst-courses", "jcv-courses", "p4"),
+    "podcast": ("t11", "asst-podcast", "jcv-podcast", "p3"),
+    "pd": ("t12", "asst-pd", "portfolio-dashboard"),
+}
+
+# ---------------------------------------------------------------------------
+# Internal patterns
+# ---------------------------------------------------------------------------
+
+TS_RE = re.compile(
+    r"^(\d{4})-(\d{2})-(\d{2})\s*(?:[（(][^）)]*[）)])?\s*(\d{2}):(\d|x)(\d|x)",
+    re.IGNORECASE,
+)
+INLINE_HA_DONE_RE = re.compile(r"→\s*HA\s*已(?:處理|讀)")
+MD_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
+URL_RE = re.compile(r"https?://[^\s｜（）()「」』】、，,；;]+")
+PATH_TOKEN_RE = re.compile(
+    r"(?:~/[^\s｜（）()「」』】、，,；;]+|/Volumes/[^\s｜（）()「」』】、，,；;]+|(?<![\w./-])(?:\.\./)*(?:\./)?(?:tools|prod-requests|briefs|handoff|HA-inbox|docs)/[^\s｜（）()「」』】、，,；;]+)"
+)
+TRAILING_PARENS_RE = re.compile(r"(?:（[^）]*）|\([^)]*\))+\s*$")
+PLACEHOLDER_PATHS = frozenset({"", "-", "—", "(無)", "（無）", "（無檔）", "(無檔)"})
+
+REPLY_CLAUSE_RE = re.compile(r"回\s*((?:[^：。\n｜:]|:(?=[\dxX]{2}))+)")
+REPLY_LINE_RE = re.compile(r"回\s*(\d+)(?:\s*[–—~-]\s*(\d+))?\s*行")
+REPLY_ITEM_RE = re.compile(
+    r"(?:(?P<author>[A-Za-z][A-Za-z0-9_-]{0,30})\s+)?"
+    r"(?:(?P<month>\d{1,2})/(?P<day>\d{1,2})\s+)?"
+    r"(?P<h1>\d{1,2}):(?P<m1a>\d|x)(?P<m1b>\d|x)"
+    r"(?:\s*[–—~-]\s*(?P<h2>\d{1,2}):(?P<m2a>\d|x)(?P<m2b>\d|x))?",
+    re.IGNORECASE,
+)
+
+PART_OF_DAY_HOURS = {
+    "早上": 9,
+    "上午": 9,
+    "中午": 12,
+    "下午": 15,
+    "傍晚": 18,
+    "晚上": 21,
+    "晚": 21,
+}
+
+DEADLINE_PATTERNS = (
+    # (kind, regex)
+    ("ymd_hm", re.compile(r"(?<!\d)(\d{4})-(\d{2})-(\d{2})\s+(\d{1,2}):(\d{2})(?!:\d)")),
+    ("md_hm", re.compile(r"(?<!\d)(\d{1,2})/(\d{1,2})\s+(\d{1,2}):(\d{2})(?!:\d)")),
+    ("md_pod", re.compile(r"(?<!\d)(\d{1,2})/(\d{1,2})\s*(早上|上午|中午|下午|傍晚|晚上|晚)")),
+    ("md", re.compile(r"(?<!\d)(\d{1,2})/(\d{1,2})(?!\s*(?:/|\d|:))")),
+    ("hm", re.compile(r"(?<![:\d])(\d{1,2}):(\d{2})(?![:\d])")),
+)
+
+DEADLINE_AFTER_CUES = (
+    "前",
+    "以前",
+    "之前",
+    "止",
+    "截止",
+    "再檢查",
+    "重驗",
+    "沒放行",
+    "沒回",
+    "未准",
+)
+DEADLINE_BEFORE_CUES = (
+    "期限",
+    "截止",
+    "最晚",
+    "最好",
+    "預計",
+)
+DEADLINE_AFTER_EXCLUDE = (
+    "那行",
+    "那則",
+    "不做",
+    "放棄",
+    "落空",
+    "開始前",
+    "後",
+    "已",
+    "收據",
+    "完成",
+    "換版",
+)
+DEADLINE_BEFORE_EXCLUDE = ("回 ", "回")
+
+SECRET_PATTERNS = (
+    (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,})\b"), "[REDACTED]"),
+    (re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"), "[REDACTED]"),
+    (re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b"), "[REDACTED]"),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED]"),
+    (re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"), "[REDACTED]"),
+    (re.compile(r"\b\d{8,12}:[A-Za-z0-9_-]{30,}\b"), "[REDACTED]"),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"), "[REDACTED]"),
+    (
+        re.compile(
+            r"(?i)\b(token|secret|password|passwd|api[_-]?key|access[_-]?key|bearer)\s*([:=：＝])\s*([^\s｜,;\"'，；）)]+)"
+        ),
+        r"\1\2[REDACTED]",
+    ),
+)
+
+
+@dataclass(frozen=True)
+class ParsedTime:
+    dt: datetime
+    precision: str  # "exact", "10min", "hour"
+    hour: int
+    minute: int
+
+
+@dataclass(frozen=True)
+class InboxEntry:
+    line_no: int
+    raw_line: str
+    ts_raw: str
+    dt: datetime
+    ts_precision: str
+    author: str
+    raw_path: str
+    norm_paths: frozenset[str]
+    content: str
+    last_col: str
+    has_five_cols: bool
+    is_ha: bool
+    is_ignored_author: bool
+
+
+@dataclass(frozen=True)
+class Deadline:
+    dt: datetime
+    label: str
+
+
+@dataclass(frozen=True)
+class ClassifiedItem:
+    entry: InboxEntry
+    status: str  # "pending" | "waiting_owner" | "replied"
+    deadline: Deadline | None
+    matched_ha: InboxEntry | None
+
+
+def is_ha_author(author: str) -> bool:
+    return bool(IGNORED_AUTHOR_REGEX.match(author.strip()))
+
+
+def is_ignored_non_ha_author(author: str) -> bool:
+    low = author.strip().lower()
+    return any(sub.lower() in low for sub in IGNORED_AUTHOR_SUBSTRINGS)
+
+
+def parse_timestamp(raw_ts: str) -> ParsedTime | None:
+    text = raw_ts.strip()
+    m = TS_RE.match(text)
+    if not m:
+        return None
+    year, month, day = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    hour = int(m.group(4))
+    m_a, m_b = m.group(5).lower(), m.group(6).lower()
+    if m_a == "x":
+        if m_b != "x":
+            return None
+        minute = 0
+        precision = "hour"
+    elif m_b == "x":
+        minute = int(m_a) * 10
+        precision = "10min"
+    else:
+        minute = int(m_a) * 10 + int(m_b)
+        precision = "exact"
+    try:
+        dt = datetime(year, month, day, hour, minute, tzinfo=TZ_TAIPEI)
+    except ValueError:
+        return None
+    return ParsedTime(dt=dt, precision=precision, hour=hour, minute=minute)
+
+
+def _normalize_url(raw_url: str) -> str:
+    cleaned = raw_url.rstrip(".,;:!?。，；：！？）)]」』】")
+    parts = urlsplit(cleaned)
+    netloc = parts.netloc
+    if "@" in netloc:
+        netloc = netloc.split("@", 1)[1]
+    path = parts.path.rstrip("/") or "/"
+    return urlunsplit((parts.scheme.lower(), netloc.lower(), path, "", ""))
+
+
+def _normalize_file_path(raw_path: str) -> str:
+    p = raw_path.strip().rstrip(".,;:!?。，；：！？）)]」』】")
+    p = TRAILING_PARENS_RE.sub("", p).strip()
+    if p.startswith("/Volumes/JCV-Projects/tools/"):
+        p = p[len("/Volumes/JCV-Projects/tools/") :]
+    while p.startswith("../") or p.startswith("./"):
+        if p.startswith("../"):
+            p = p[3:]
+        else:
+            p = p[2:]
+    if p.startswith("tools/"):
+        p = p[len("tools/") :]
+    return p.rstrip("/")
+
+
+def extract_normalized_paths(raw_path: str) -> frozenset[str]:
+    text = raw_path.strip()
+    if text in PLACEHOLDER_PATHS:
+        return frozenset()
+    keys: set[str] = set()
+
+    for m in MD_LINK_RE.finditer(text):
+        target = m.group(1).strip()
+        if target.startswith("http://") or target.startswith("https://"):
+            keys.add(_normalize_url(target))
+        else:
+            norm = _normalize_file_path(target)
+            if norm and norm not in PLACEHOLDER_PATHS:
+                keys.add(norm)
+
+    for m in URL_RE.finditer(text):
+        keys.add(_normalize_url(m.group(0)))
+
+    for m in PATH_TOKEN_RE.finditer(text):
+        norm = _normalize_file_path(m.group(0))
+        if norm and norm not in PLACEHOLDER_PATHS:
+            keys.add(norm)
+
+    if not keys:
+        stripped = TRAILING_PARENS_RE.sub("", text).strip()
+        if stripped and stripped not in PLACEHOLDER_PATHS and not stripped.startswith("回 "):
+            norm = _normalize_file_path(stripped)
+            if norm and norm not in PLACEHOLDER_PATHS:
+                keys.add(norm)
+
+    return frozenset(keys)
+
+
+def parse_inbox_lines(lines: list[str]) -> tuple[list[InboxEntry], int]:
+    entries: list[InboxEntry] = []
+    skipped = 0
+    for idx, raw_line in enumerate(lines, 1):
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("#") or re.match(r"^\d+\.\s", stripped):
+            continue
+        has_dash = stripped.startswith("- ")
+        has_bar = "｜" in stripped
+        if not has_dash and not has_bar:
+            continue
+        body = stripped[2:].strip() if has_dash else stripped
+        if "｜" not in body:
+            skipped += 1
+            continue
+        cols = [c.strip() for c in body.split("｜")]
+        if len(cols) < 4:
+            skipped += 1
+            continue
+        ts_parsed = parse_timestamp(cols[0])
+        if ts_parsed is None:
+            skipped += 1
+            continue
+        author = cols[1]
+        raw_path = cols[2]
+        if len(cols) == 4:
+            content = cols[3]
+            last_col = cols[3]
+            has_five_cols = False
+        else:
+            content = "｜".join(cols[3:-1]).strip()
+            last_col = cols[-1]
+            has_five_cols = True
+        entries.append(
+            InboxEntry(
+                line_no=idx,
+                raw_line=stripped,
+                ts_raw=cols[0],
+                dt=ts_parsed.dt,
+                ts_precision=ts_parsed.precision,
+                author=author,
+                raw_path=raw_path,
+                norm_paths=extract_normalized_paths(raw_path),
+                content=content,
+                last_col=last_col,
+                has_five_cols=has_five_cols,
+                is_ha=is_ha_author(author),
+                is_ignored_author=is_ignored_non_ha_author(author),
+            )
+        )
+    return entries, skipped
+
+
+def _author_tokens_and_groups(author: str) -> tuple[set[str], set[str]]:
+    low = author.strip().lower()
+    raw_tokens = {tok for tok in re.findall(r"[a-z0-9]+(?:-[a-z0-9]+)*", low)}
+    groups: set[str] = set()
+    for group_name, aliases in AUTHOR_ALIAS_GROUPS.items():
+        for alias in aliases:
+            if alias in raw_tokens or alias in low:
+                groups.add(group_name)
+                break
+    return raw_tokens, groups
+
+
+def _authors_match(req_author: str, ref_author: str) -> bool:
+    ref_low = ref_author.strip().lower()
+    if not ref_low:
+        return False
+    req_tokens, req_groups = _author_tokens_and_groups(req_author)
+    ref_tokens, ref_groups = _author_tokens_and_groups(ref_low)
+    if req_groups and (req_groups & ref_groups):
+        return True
+    if req_tokens & ref_tokens:
+        return True
+    return ref_low in req_author.strip().lower()
+
+
+def _parse_hm_fuzzy(h_str: str, ma_str: str, mb_str: str) -> tuple[int, int, str] | None:
+    h = int(h_str)
+    if not (0 <= h <= 23):
+        return None
+    ma = ma_str.lower()
+    mb = mb_str.lower()
+    if ma == "x":
+        if mb != "x":
+            return None
+        return h, 0, "hour"
+    if mb == "x":
+        m = int(ma) * 10
+        if not (0 <= m <= 59):
+            return None
+        return h, m, "10min"
+    m = int(ma) * 10 + int(mb)
+    if not (0 <= m <= 59):
+        return None
+    return h, m, "exact"
+
+
+def _time_matches_request(
+    req: InboxEntry,
+    h1: int,
+    m1: int,
+    p1: str,
+    h2: int | None,
+    m2: int | None,
+) -> bool:
+    req_min_of_day = req.dt.hour * 60 + req.dt.minute
+    t1 = h1 * 60 + m1
+    if h2 is not None and m2 is not None:
+        t2 = h2 * 60 + m2
+        lo, hi = (t1, t2) if t1 <= t2 else (t2, t1)
+        if req.ts_precision == "10min":
+            return not (hi < req_min_of_day or lo > req_min_of_day + 9)
+        if req.ts_precision == "hour":
+            return not (hi < req_min_of_day or lo > req_min_of_day + 59)
+        return lo <= req_min_of_day <= hi
+
+    if p1 == "10min":
+        return req.dt.hour == h1 and (req.dt.minute // 10) == (m1 // 10)
+    if p1 == "hour":
+        return req.dt.hour == h1
+    if req.ts_precision == "10min":
+        return req.dt.hour == h1 and (m1 // 10) == (req.dt.minute // 10)
+    if req.ts_precision == "hour":
+        return req.dt.hour == h1
+    return req.dt.hour == h1 and req.dt.minute == m1
+
+
+def _ha_matches_by_reply_ref(req: InboxEntry, ha: InboxEntry) -> bool:
+    delta_sec = (ha.dt - req.dt).total_seconds()
+    # Allow minor fuzzy rounding / clock skew up to 1h backwards and 72h forward
+    if not (-3600 <= delta_sec <= 72 * 3600):
+        return False
+
+    combined = f"{ha.author}｜{ha.raw_path}｜{ha.content}"
+
+    for lm in REPLY_LINE_RE.finditer(combined):
+        start_ln = int(lm.group(1))
+        end_ln = int(lm.group(2)) if lm.group(2) else start_ln
+        if start_ln <= req.line_no <= end_ln:
+            return True
+
+    for cm in REPLY_CLAUSE_RE.finditer(combined):
+        clause = cm.group(1)
+        current_author: str | None = None
+        for im in REPLY_ITEM_RE.finditer(clause):
+            item_author = im.group("author")
+            if item_author:
+                current_author = item_author
+            if not current_author:
+                continue
+            if not _authors_match(req.author, current_author):
+                continue
+            month_s, day_s = im.group("month"), im.group("day")
+            if month_s and day_s:
+                if int(month_s) != req.dt.month or int(day_s) != req.dt.day:
+                    continue
+            t1 = _parse_hm_fuzzy(im.group("h1"), im.group("m1a"), im.group("m1b"))
+            if t1 is None:
+                continue
+            h1, m1, p1 = t1
+            h2 = m2 = None
+            if im.group("h2") is not None:
+                t2 = _parse_hm_fuzzy(im.group("h2"), im.group("m2a"), im.group("m2b"))
+                if t2 is not None:
+                    h2, m2, _ = t2
+            if _time_matches_request(req, h1, m1, p1, h2, m2):
+                return True
+    return False
+
+
+def is_waiting_for_ha(entry: InboxEntry) -> bool:
+    if entry.is_ha or entry.is_ignored_author:
+        return False
+    last = entry.last_col.strip()
+    if not last or last in ("—", "-"):
+        return False
+    if any(kw in last for kw in NO_REPLY_KEYWORDS):
+        return False
+    return any(kw in last for kw in REQUEST_KEYWORDS)
+
+
+def _has_owner_resolved(ha_entry: InboxEntry) -> bool:
+    if OWNER_RESOLVED_AUTHOR_RE.match(ha_entry.author.strip()):
+        return True
+    combined = f"{ha_entry.content}｜{ha_entry.last_col}"
+    for clause in OWNER_CLAUSE_SPLIT_RE.split(combined):
+        clause_s = clause.strip()
+        if not clause_s or "?" in clause_s or "？" in clause_s:
+            continue
+        for m in OWNER_RESOLVED_EXPLICIT_RE.finditer(clause_s):
+            before = clause_s[: m.start()]
+            after = clause_s[m.end() :]
+            after_s = after.lstrip()
+            if any(cue in before for cue in OWNER_CONDITIONAL_BEFORE_CUES):
+                continue
+            if any(after_s.startswith(cue) for cue in OWNER_CONDITIONAL_AFTER_START):
+                continue
+            if any(cue in after for cue in OWNER_CONDITIONAL_AFTER_ANY):
+                continue
+            return True
+    return False
+
+
+def _is_forwarded_to_owner(ha_entry: InboxEntry) -> bool:
+    if _has_owner_resolved(ha_entry):
+        return False
+    text = f"{ha_entry.author} {ha_entry.content} {ha_entry.last_col}"
+    cleaned = text
+    for neg in FORWARD_NEGATION_PATTERNS:
+        cleaned = cleaned.replace(neg, "")
+    return any(kw in cleaned for kw in FORWARD_TO_OWNER_KEYWORDS)
+
+
+def _infer_md_datetime(base_dt: datetime, month: int, day: int, hour: int, minute: int) -> datetime | None:
+    year = base_dt.year
+    try:
+        candidate = datetime(year, month, day, hour, minute, tzinfo=TZ_TAIPEI)
+    except ValueError:
+        return None
+    if (base_dt.date() - candidate.date()).days > 180:
+        try:
+            candidate = datetime(year + 1, month, day, hour, minute, tzinfo=TZ_TAIPEI)
+        except ValueError:
+            return None
+    return candidate
+
+
+def _scan_deadlines_in_text(
+    text: str,
+    base_dt: datetime,
+    *,
+    require_cue: bool,
+    skip_self_hm: bool,
+) -> list[Deadline]:
+    found: list[Deadline] = []
+    occupied_spans: list[tuple[int, int]] = []
+
+    for kind, pattern in DEADLINE_PATTERNS:
+        if not require_cue and kind == "md":
+            continue
+        for m in pattern.finditer(text):
+            s, e = m.start(), m.end()
+            if any(not (e <= os_s or s >= os_e) for os_s, os_e in occupied_spans):
+                continue
+            before = text[max(0, s - 10) : s]
+            after = text[e : min(len(text), e + 10)]
+
+            after_stripped = after.lstrip(" ）)」，,。")
+            if any(after_stripped.startswith(ex) for ex in DEADLINE_AFTER_EXCLUDE):
+                continue
+            if any(before.endswith(ex) for ex in DEADLINE_BEFORE_EXCLUDE):
+                continue
+            if kind == "md":
+                if before.rstrip().endswith("第") or after_stripped.startswith(
+                    ("輪", "份", "項", "個", "格", "頁", "批", "檔")
+                ):
+                    continue
+
+            if require_cue:
+                has_after = any(after_stripped.startswith(cue) for cue in DEADLINE_AFTER_CUES)
+                has_before = any(cue in before for cue in DEADLINE_BEFORE_CUES)
+                if not (has_after or has_before):
+                    continue
+
+            if kind == "ymd_hm":
+                y, mo, d, h, mi = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4)), int(m.group(5))
+                if not (0 <= h <= 23 and 0 <= mi <= 59):
+                    continue
+                try:
+                    dt = datetime(y, mo, d, h, mi, tzinfo=TZ_TAIPEI)
+                except ValueError:
+                    continue
+                label = f"{y:04d}-{mo:02d}-{d:02d} {h:02d}:{mi:02d}"
+            elif kind == "md_hm":
+                mo, d, h, mi = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
+                if not (0 <= h <= 23 and 0 <= mi <= 59):
+                    continue
+                dt = _infer_md_datetime(base_dt, mo, d, h, mi)
+                if dt is None:
+                    continue
+                label = f"{mo}/{d} {h:02d}:{mi:02d}"
+            elif kind == "md_pod":
+                mo, d, pod = int(m.group(1)), int(m.group(2)), m.group(3)
+                h = PART_OF_DAY_HOURS[pod]
+                dt = _infer_md_datetime(base_dt, mo, d, h, 0)
+                if dt is None:
+                    continue
+                label = f"{mo}/{d} {pod}"
+            elif kind == "md":
+                mo, d = int(m.group(1)), int(m.group(2))
+                dt = _infer_md_datetime(base_dt, mo, d, 23, 59)
+                if dt is None:
+                    continue
+                label = f"{mo}/{d}"
+            else:  # "hm"
+                h, mi = int(m.group(1)), int(m.group(2))
+                if not (0 <= h <= 23 and 0 <= mi <= 59):
+                    continue
+                if skip_self_hm and h == base_dt.hour and mi == base_dt.minute:
+                    continue
+                dt = datetime(base_dt.year, base_dt.month, base_dt.day, h, mi, tzinfo=TZ_TAIPEI)
+                if dt < base_dt - timedelta(minutes=1):
+                    dt += timedelta(days=1)
+                label = f"{h:02d}:{mi:02d}"
+
+            if dt >= base_dt - timedelta(minutes=1):
+                occupied_spans.append((s, e))
+                found.append(Deadline(dt=dt, label=label))
+
+    return found
+
+
+def extract_deadline(entry: InboxEntry) -> Deadline | None:
+    # Tier 1: explicit deadline cues in last_col and content
+    candidates = _scan_deadlines_in_text(
+        entry.last_col, entry.dt, require_cue=True, skip_self_hm=False
+    )
+    if entry.has_five_cols:
+        candidates.extend(
+            _scan_deadlines_in_text(
+                entry.content, entry.dt, require_cue=True, skip_self_hm=True
+            )
+        )
+    if not candidates:
+        # Tier 2: bare time/date in last_col only
+        candidates = _scan_deadlines_in_text(
+            entry.last_col, entry.dt, require_cue=False, skip_self_hm=False
+        )
+    if not candidates:
+        return None
+    candidates.sort(key=lambda d: d.dt)
+    return candidates[0]
+
+
+def redact_text(text: str) -> str:
+    def _strip_url(match: re.Match[str]) -> str:
+        return _normalize_url(match.group(0))
+
+    cleaned = URL_RE.sub(_strip_url, text)
+    for pattern, repl in SECRET_PATTERNS:
+        cleaned = pattern.sub(repl, cleaned)
+    return cleaned
+
+
+def redact_path(raw_path: str) -> str:
+    stripped = raw_path.strip()
+    if not stripped:
+        return "（無）"
+    return redact_text(stripped)
+
+
+def make_summary(entry: InboxEntry, max_chars: int = 80) -> str:
+    if entry.has_five_cols and entry.last_col:
+        raw = f"{entry.last_col}｜{entry.content}" if entry.content else entry.last_col
+    else:
+        raw = entry.content
+    text = raw.replace("**", "")
+    text = re.sub(r"\s+", " ", text).strip()
+    text = redact_text(text)
+    if len(text) <= max_chars:
+        return text
+    return text[: max_chars - 1] + "…"
+
+
+def classify_entries(
+    entries: list[InboxEntry],
+    since_dt: datetime | None = None,
+) -> dict[str, list[ClassifiedItem]]:
+    ha_entries = [e for e in entries if e.is_ha]
+    pending: list[ClassifiedItem] = []
+    waiting_owner: list[ClassifiedItem] = []
+    replied: list[ClassifiedItem] = []
+
+    for entry in entries:
+        if since_dt is not None and entry.dt < since_dt:
+            continue
+        if not is_waiting_for_ha(entry):
+            continue
+
+        if INLINE_HA_DONE_RE.search(entry.raw_line):
+            replied.append(
+                ClassifiedItem(
+                    entry=entry,
+                    status="replied",
+                    deadline=extract_deadline(entry),
+                    matched_ha=None,
+                )
+            )
+            continue
+
+        matches: list[InboxEntry] = []
+        for ha in ha_entries:
+            if ha.line_no <= entry.line_no:
+                continue
+            path_hit = bool(entry.norm_paths and ha.norm_paths and (entry.norm_paths & ha.norm_paths))
+            ref_hit = _ha_matches_by_reply_ref(entry, ha)
+            if path_hit or ref_hit:
+                matches.append(ha)
+
+        deadline = extract_deadline(entry)
+        if not matches:
+            pending.append(
+                ClassifiedItem(
+                    entry=entry,
+                    status="pending",
+                    deadline=deadline,
+                    matched_ha=None,
+                )
+            )
+        else:
+            latest_ha = matches[-1]
+            if _is_forwarded_to_owner(latest_ha):
+                waiting_owner.append(
+                    ClassifiedItem(
+                        entry=entry,
+                        status="waiting_owner",
+                        deadline=deadline,
+                        matched_ha=latest_ha,
+                    )
+                )
+            else:
+                replied.append(
+                    ClassifiedItem(
+                        entry=entry,
+                        status="replied",
+                        deadline=deadline,
+                        matched_ha=latest_ha,
+                    )
+                )
+
+    def _sort_key(item: ClassifiedItem) -> tuple[int, datetime, datetime, int]:
+        if item.deadline is not None:
+            return (0, item.deadline.dt, item.entry.dt, item.entry.line_no)
+        return (1, item.entry.dt, item.entry.dt, item.entry.line_no)
+
+    pending.sort(key=_sort_key)
+    waiting_owner.sort(key=_sort_key)
+    return {
+        "pending": pending,
+        "waiting_owner": waiting_owner,
+        "replied": replied,
+    }
+
+
+def _format_duration_hours(delta: timedelta) -> str:
+    minutes = int(round(delta.total_seconds() / 60.0))
+    sign = "-" if minutes < 0 else ""
+    minutes = abs(minutes)
+    if minutes < 60:
+        return f"{sign}{minutes}m"
+    hours = minutes / 60.0
+    if hours >= 24.0:
+        days = int(hours // 24)
+        rem_h = hours - days * 24
+        return f"{sign}{days}d{rem_h:.1f}h"
+    return f"{sign}{hours:.1f}h"
+
+
+def _format_elapsed(now_dt: datetime, entry_dt: datetime) -> str:
+    delta = now_dt - entry_dt
+    if delta.total_seconds() < 0:
+        return "0m"
+    return _format_duration_hours(delta)
+
+
+def _format_remaining(now_dt: datetime, deadline_dt: datetime) -> str:
+    delta = deadline_dt - now_dt
+    if delta.total_seconds() < 0:
+        return f"已逾 {_format_duration_hours(-delta)}"
+    return f"剩 {_format_duration_hours(delta)}"
+
+
+def _serialize_item(item: ClassifiedItem, now_dt: datetime) -> dict[str, object]:
+    e = item.entry
+    elapsed_hours = round(max(0.0, (now_dt - e.dt).total_seconds() / 3600.0), 2)
+    payload: dict[str, object] = {
+        "line_no": e.line_no,
+        "time": e.dt.strftime("%Y-%m-%d %H:%M"),
+        "time_raw": e.ts_raw,
+        "author": redact_text(e.author),
+        "path": redact_path(e.raw_path),
+        "summary": make_summary(e),
+        "elapsed_hours": elapsed_hours,
+        "elapsed_text": _format_elapsed(now_dt, e.dt),
+        "status": item.status,
+    }
+    if item.deadline is not None:
+        rem_hours = round((item.deadline.dt - now_dt).total_seconds() / 3600.0, 2)
+        payload["deadline"] = {
+            "label": item.deadline.label,
+            "iso": item.deadline.dt.isoformat(timespec="minutes"),
+            "remaining_hours": rem_hours,
+            "remaining_text": _format_remaining(now_dt, item.deadline.dt),
+        }
+    else:
+        payload["deadline"] = None
+    if item.matched_ha is not None:
+        payload["matched_ha_time"] = item.matched_ha.dt.strftime("%Y-%m-%d %H:%M")
+    return payload
+
+
+def format_report(
+    classified: dict[str, list[ClassifiedItem]],
+    *,
+    now_dt: datetime,
+    skipped_count: int,
+    inbox_path: Path,
+) -> str:
+    pending = classified["pending"]
+    waiting = classified["waiting_owner"]
+    replied = classified["replied"]
+
+    lines: list[str] = []
+    lines.append(
+        f"HA-inbox 待裁清單（基準 {now_dt.strftime('%Y-%m-%d %H:%M')} | "
+        f"未回 {len(pending)} | 等本人 {len(waiting)} | 已回 {len(replied)} | 跳過 {skipped_count}）"
+    )
+    lines.append(f"來源：{inbox_path}")
+    lines.append("")
+    lines.append(f"## 未回（{len(pending)}）")
+    if not pending:
+        lines.append("（無）")
+    else:
+        for item in pending:
+            e = item.entry
+            dl_part = ""
+            if item.deadline is not None:
+                dl_part = f" | 期限 {item.deadline.label}（{_format_remaining(now_dt, item.deadline.dt)}）"
+            lines.append(
+                f"- {e.dt.strftime('%Y-%m-%d %H:%M')}｜{redact_text(e.author)}｜{redact_path(e.raw_path)}｜"
+                f"{make_summary(e)}（已過 {_format_elapsed(now_dt, e.dt)}{dl_part}）"
+            )
+
+    lines.append("")
+    lines.append(f"## 等本人（{len(waiting)}）")
+    if not waiting:
+        lines.append("（無）")
+    else:
+        for item in waiting:
+            e = item.entry
+            dl_part = ""
+            if item.deadline is not None:
+                dl_part = f" | 期限 {item.deadline.label}（{_format_remaining(now_dt, item.deadline.dt)}）"
+            ha_part = ""
+            if item.matched_ha is not None:
+                ha_part = f"；HA {item.matched_ha.dt.strftime('%m/%d %H:%M')} 轉本人"
+            lines.append(
+                f"- {e.dt.strftime('%Y-%m-%d %H:%M')}｜{redact_text(e.author)}｜{redact_path(e.raw_path)}｜"
+                f"{make_summary(e)}（已過 {_format_elapsed(now_dt, e.dt)}{dl_part}{ha_part}）"
+            )
+
+    return "\n".join(lines)
+
+
+def analyze_inbox(
+    inbox_path: Path,
+    *,
+    now_dt: datetime,
+    since_dt: datetime | None = None,
+) -> dict[str, object]:
+    raw_text = inbox_path.read_text(encoding="utf-8", errors="replace")
+    entries, skipped = parse_inbox_lines(raw_text.splitlines())
+    classified = classify_entries(entries, since_dt=since_dt)
+    return {
+        "entries_count": len(entries),
+        "skipped_count": skipped,
+        "classified": classified,
+        "now_dt": now_dt,
+    }
+
+
+def _parse_iso_now(raw: str) -> datetime:
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    dt = datetime.fromisoformat(text)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=TZ_TAIPEI)
+    return dt.astimezone(TZ_TAIPEI)
+
+
+def _parse_since(raw: str) -> datetime:
+    dt = datetime.strptime(raw.strip(), "%Y-%m-%d")
+    return dt.replace(tzinfo=TZ_TAIPEI)
+
+
+def run_self_test() -> dict[str, object]:
+    """Run built-in isolated synthetic checks without touching any real inbox file."""
+    sample = "\n".join(
+        [
+            "# Sample HA-inbox",
+            "1. Doc rule line",
+            "- bad-line-without-enough-cols",
+            "- no-date｜t8｜cards/bad.md｜內容｜請裁",
+            "- 2026-12-12 00:01｜asst-pd｜/Volumes/JCV-Projects/tools/briefs/pd/RUN.md｜門檻問題｜A（建議）改 10；B 維持 20",
+            "- 2026-12-12 02:05｜P3 主控（t11）｜/Volumes/JCV-Projects/tools/briefs/p3/RULING.md｜JP-37｜請回 A 或 B，最好 12/13 前",
+            "- 2026-12-12 02:5x｜agy-watcher｜cards/watch.md｜監控異常｜請回",
+            "- 2026-12-12 05:0x｜HA｜/Volumes/JCV-Projects/tools/briefs/p3/RULING.md｜回 t11 02:05：已轉本人｜不用回",
+            "- 2026-12-12 07:57｜asst-pd｜/Volumes/JCV-Projects/tools/briefs/pd/RUN.md｜08:30 再檢查｜A（建議）改 10",
+            "- 2026-12-12 08:0x｜HA｜/Volumes/JCV-Projects/tools/briefs/pd/RUN.md｜回 asst-pd 00:01、07:57：裁 A｜不用回",
+            "- 2026-12-12 09:10｜t10｜https://example.com/pr/1?token=secret123｜有 pipe | 測試，最晚 12/14 晚上前｜請裁 token=abc123",
+            "- 2026-12-12 10:00｜t8｜cards/info.md｜純報告｜不用回",
+        ]
+    )
+    now_dt = datetime(2026, 12, 12, 12, 0, tzinfo=TZ_TAIPEI)
+    with tempfile.TemporaryDirectory(prefix="ha-pending-selftest-") as tmp:
+        sample_file = Path(tmp) / "HA-inbox.sample.md"
+        sample_file.write_text(sample, encoding="utf-8")
+        res = analyze_inbox(sample_file, now_dt=now_dt)
+
+    classified = res["classified"]
+    assert isinstance(classified, dict)
+    pending = classified["pending"]
+    waiting = classified["waiting_owner"]
+    replied = classified["replied"]
+
+    assert res["skipped_count"] == 2, f"expected 2 skipped, got {res['skipped_count']}"
+    assert len(pending) == 1, f"expected 1 pending, got {len(pending)}"
+    assert len(waiting) == 1, f"expected 1 waiting_owner, got {len(waiting)}"
+    assert len(replied) == 2, f"expected 2 replied, got {len(replied)}"
+
+    p0 = pending[0]
+    assert p0.entry.author == "t10"
+    assert p0.deadline is not None and p0.deadline.label == "12/14 晚上"
+    assert "secret123" not in redact_path(p0.entry.raw_path)
+    assert "abc123" not in make_summary(p0.entry)
+    assert waiting[0].entry.dt.hour == 2 and waiting[0].entry.dt.minute == 5
+
+    return {
+        "ok": True,
+        "self_test": "PASS",
+        "entries_count": res["entries_count"],
+        "skipped_count": res["skipped_count"],
+        "pending_count": len(pending),
+        "waiting_owner_count": len(waiting),
+        "replied_count": len(replied),
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Read-only HA-inbox pending rulings lister (stdlib only)"
+    )
+    parser.add_argument(
+        "--inbox",
+        default=str(DEFAULT_INBOX_PATH),
+        help=f"Path to HA-inbox markdown file (default: {DEFAULT_INBOX_PATH})",
+    )
+    parser.add_argument(
+        "--now",
+        default=None,
+        help="Override current time (ISO-8601, e.g. 2026-12-12T12:05:00+08:00)",
+    )
+    parser.add_argument(
+        "--since",
+        default=None,
+        help="Only inspect entries on or after YYYY-MM-DD (Asia/Taipei)",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON output",
+    )
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run built-in synthetic fixture self-test (does not read HA-inbox.md)",
+    )
+    args = parser.parse_args(argv)
+
+    if args.self_test:
+        try:
+            result = run_self_test()
+        except AssertionError as exc:
+            print(
+                json.dumps({"ok": False, "self_test": "FAIL", "error": str(exc)}, ensure_ascii=False),
+                file=sys.stderr,
+            )
+            return 1
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+
+    now_dt = _parse_iso_now(args.now) if args.now else datetime.now(TZ_TAIPEI)
+    since_dt = _parse_since(args.since) if args.since else None
+    inbox_path = Path(args.inbox)
+    if not inbox_path.is_file():
+        print(f"ERROR: inbox file not found: {inbox_path}", file=sys.stderr)
+        return 2
+
+    res = analyze_inbox(inbox_path, now_dt=now_dt, since_dt=since_dt)
+    classified = res["classified"]
+    assert isinstance(classified, dict)
+
+    if args.json:
+        payload = {
+            "ok": True,
+            "inbox": str(inbox_path),
+            "now": now_dt.isoformat(timespec="minutes"),
+            "since": args.since,
+            "entries_count": res["entries_count"],
+            "skipped_count": res["skipped_count"],
+            "pending": [_serialize_item(it, now_dt) for it in classified["pending"]],
+            "waiting_owner": [_serialize_item(it, now_dt) for it in classified["waiting_owner"]],
+            "replied_count": len(classified["replied"]),
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
+    print(
+        format_report(
+            classified,
+            now_dt=now_dt,
+            skipped_count=int(res["skipped_count"]),
+            inbox_path=inbox_path,
+        )
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

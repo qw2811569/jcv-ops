@@ -49,11 +49,14 @@ class ContractTests(unittest.TestCase):
         ):
             self.assertIn(required_gate, contract.get("manual_gate_paths", []))
 
-        self.assertEqual(len(contract["components"]), 1)
-        comp = contract["components"][0]
-        self.assertEqual(comp["id"], "prod-watch")
+        by_id = {c["id"]: c for c in contract["components"]}
+        self.assertEqual(set(by_id.keys()), {"prod-watch", "ha-pending"})
+        comp = by_id["prod-watch"]
         self.assertEqual(comp["runtime_root"], "/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch")
         self.assertEqual(comp["path_filters"], ["macmini/prod-watch/**"])
+        hp = by_id["ha-pending"]
+        self.assertEqual(hp["runtime_root"], "/Volumes/JCV-Projects/runtime/jcv-ops/ha-pending")
+        self.assertEqual(hp["path_filters"], ["macmini/ha-pending/**"])
 
 
 class ReleaseToolTests(unittest.TestCase):
