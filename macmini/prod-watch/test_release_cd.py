@@ -50,13 +50,30 @@ class ContractTests(unittest.TestCase):
             self.assertIn(required_gate, contract.get("manual_gate_paths", []))
 
         by_id = {c["id"]: c for c in contract["components"]}
-        self.assertEqual(set(by_id.keys()), {"prod-watch", "ha-pending"})
+        self.assertEqual(set(by_id.keys()), {"prod-watch", "ha-pending", "podcast-login"})
         comp = by_id["prod-watch"]
         self.assertEqual(comp["runtime_root"], "/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch")
         self.assertEqual(comp["path_filters"], ["macmini/prod-watch/**"])
         hp = by_id["ha-pending"]
         self.assertEqual(hp["runtime_root"], "/Volumes/JCV-Projects/runtime/jcv-ops/ha-pending")
         self.assertEqual(hp["path_filters"], ["macmini/ha-pending/**"])
+        pl = by_id["podcast-login"]
+        self.assertEqual(pl["runtime_root"], "/Volumes/JCV-Projects/runtime/jcv-ops/podcast-login")
+        self.assertEqual(pl["path_filters"], ["macmini/podcast-login/**"])
+
+    def test_podcast_login_switches_releases_with_the_exported_source_tool(self):
+        contract = json.loads((REPO_ROOT / "deploy" / "cd.json").read_text(encoding="utf-8"))
+        podcast = next(c for c in contract["components"] if c["id"] == "podcast-login")
+        for phase, target in (("activate", "{release_dir}"), ("rollback", "{prev_release_dir}")):
+            self.assertEqual(podcast[phase], [[
+                "/usr/bin/python3", "-I", "-B", "{source_dir}/macmini/podcast-login/release.py",
+                "activate", "--target", target, "--link", "{current_link}",
+            ]])
+        for phase in ("preflight", "prepare_release", "activate", "healthcheck", "rollback"):
+            for command in podcast[phase]:
+                for arg in command:
+                    self.assertFalse(arg.startswith(("{release_dir}/", "{prev_release_dir}/"))
+                                     and arg.endswith(".py"), (phase, command))
 
 
 class ReleaseToolTests(unittest.TestCase):
