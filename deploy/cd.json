@@ -169,6 +169,83 @@
         "確認 /usr/bin/python3 -I -B /Volumes/JCV-Projects/runtime/jcv-ops/ha-pending/current/ha_pending.py --self-test 結束碼為 0",
         "確認對 HA-inbox.md 執行唯讀查詢正常且不更動 HA-inbox.md"
       ]
+    },
+    {
+      "id": "podcast-login",
+      "runtime_root": "/Volumes/JCV-Projects/runtime/jcv-ops/podcast-login",
+      "path_filters": [
+        "macmini/podcast-login/**"
+      ],
+      "budget_sec": 120,
+      "keep_releases": 5,
+      "maintenance_marker": true,
+      "preflight": [
+        [
+          "/usr/bin/python3",
+          "-I",
+          "-B",
+          "{source_dir}/macmini/podcast-login/release.py",
+          "preflight",
+          "--source-dir",
+          "{source_dir}",
+          "--runtime-root",
+          "{runtime_root}"
+        ]
+      ],
+      "prepare_release": [
+        [
+          "/usr/bin/python3",
+          "-I",
+          "-B",
+          "{source_dir}/macmini/podcast-login/release.py",
+          "prepare",
+          "--source-dir",
+          "{source_dir}",
+          "--release-dir",
+          "{release_dir}",
+          "--sha",
+          "{sha}"
+        ]
+      ],
+      "activate": [
+        [
+          "/usr/bin/python3",
+          "-I",
+          "-B",
+          "{release_dir}/release.py",
+          "activate",
+          "--target",
+          "{release_dir}",
+          "--link",
+          "{current_link}"
+        ]
+      ],
+      "healthcheck": [
+        [
+          "/usr/bin/python3",
+          "-I",
+          "-B",
+          "{current_link}/set_podcast_password.py",
+          "--self-test"
+        ]
+      ],
+      "rollback": [
+        [
+          "/usr/bin/python3",
+          "-I",
+          "-B",
+          "{prev_release_dir}/release.py",
+          "activate",
+          "--target",
+          "{prev_release_dir}",
+          "--link",
+          "{current_link}"
+        ]
+      ],
+      "natural_acceptance": [
+        "確認 /usr/bin/python3 -I -B /Volumes/JCV-Projects/runtime/jcv-ops/podcast-login/current/set_podcast_password.py --self-test 結束碼為 0",
+        "確認 --status 列出課程、PD 兩個設定程式的安裝狀態，且不讀 stdin、不改任何帳密檔"
+      ]
     }
   ]
 }

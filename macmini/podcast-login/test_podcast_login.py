@@ -1,0 +1,278 @@
+#!/usr/bin/env python3
+"""Tests for macmini/podcast-login (entry program, MacBook dialog script, release tool)."""
+from __future__ import annotations
+
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import set_podcast_password as spp  # noqa: E402
+
+PW = "Test-pw-4821"
+
+RECORDING_SETTER = r"""import os, sys, json
+line = sys.stdin.readline()
+rest = sys.stdin.read()
+json.dump({"argv": sys.argv[1:], "line": line, "rest": rest,
+           "env": dict(os.environ)}, open(sys.argv[0] + ".got", "w"))
+mode = open(sys.argv[0] + ".mode").read().strip() if os.path.exists(sys.argv[0] + ".mode") else "ok"
+if mode == "ok":
+    print("OK")
+elif mode == "fail":
+    sys.stderr.write("boom while saving " + line.strip() + "\n"); sys.exit(5)
+elif mode == "echo":
+    print(line.strip())
+elif mode == "noisy":
+    print("saved");
+elif mode == "sleep":
+    import time; time.sleep(5); print("OK")
+"""
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="podcast-login-test-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def setter(self, name, mode="ok"):
+        p = self.tmp / f"{name}.py"
+        p.write_text(RECORDING_SETTER, encoding="utf-8")
+        os.chmod(p, 0o700)
+        (self.tmp / f"{name}.py.mode").write_text(mode, encoding="utf-8")
+        return str(p)
+
+    def got(self, path):
+        p = Path(path + ".got")
+        return json.loads(p.read_text(encoding="utf-8")) if p.exists() else None
+
+
+class ReadPassword(Base):
+    def r(self, data: bytes):
+        return spp.read_password(io.BytesIO(data))
+
+    def test_one_line(self):
+        self.assertEqual(self.r(PW.encode() + b"\n"), PW)
+        self.assertEqual(self.r(PW.encode()), PW)
+        self.assertEqual(self.r(PW.encode() + b"\r\n"), PW)
+        self.assertEqual(self.r("密碼一二三四".encode() + b"\n"), "密碼一二三四")
+
+    def test_rejects(self):
+        for data in (b"", b"\n", b"short\n", b"abcdef\nsecond\n", b"abc\tdef\n",
+                     b"x" * 129 + b"\n", b"x" * 5000, b"\xff\xfe\xfd\xfc\xfb\xfa\n"):
+            with self.assertRaises(spp.InputError, msg=data[:20]):
+                self.r(data)
+
+    def test_trailing_blank_lines_ok(self):
+        self.assertEqual(self.r(PW.encode() + b"\n\n"), PW)
+
+
+class SetAll(Base):
+    def test_both_ok_and_password_only_on_stdin(self):
+        a, b = self.setter("a"), self.setter("b")
+        ok, lines = spp.set_all(PW, (("課程", a), ("PD", b)), sys.executable)
+        self.assertTrue(ok)
+        self.assertEqual(lines, ["課程 OK", "PD OK"])
+        for p in (a, b):
+            g = self.got(p)
+            self.assertEqual(g["argv"], ["--user", "podcast"])
+            self.assertEqual(g["line"], PW + "\n")
+            self.assertEqual(g["rest"], "")
+            self.assertNotIn(PW, json.dumps(g["env"]))
+            self.assertEqual(set(g["env"]) - {"__CF_USER_TEXT_ENCODING", "LC_CTYPE"},
+                             {"PATH", "HOME", "LANG"})
+
+    def test_first_failure_stops_and_redacts(self):
+        a, b = self.setter("a", "fail"), self.setter("b")
+        ok, lines = spp.set_all(PW, (("課程", a), ("PD", b)), sys.executable)
+        self.assertFalse(ok)
+        self.assertTrue(lines[0].startswith("課程 失敗：結束碼 5"), lines)
+        self.assertIn("***", lines[0])
+        self.assertTrue(lines[1].startswith("PD 未執行"))
+        self.assertIsNone(self.got(b))
+        self.assertNotIn(PW, "\n".join(lines))
+
+    def test_second_failure_reported(self):
+        a, b = self.setter("a"), self.setter("b", "fail")
+        ok, lines = spp.set_all(PW, (("課程", a), ("PD", b)), sys.executable)
+        self.assertFalse(ok)
+        self.assertEqual(lines[0], "課程 OK")
+        self.assertTrue(lines[1].startswith("PD 失敗"))
+
+    def test_setter_echoing_password_is_failure_and_not_printed(self):
+        a = self.setter("a", "echo")
+        ok, lines = spp.set_all(PW, (("課程", a),), sys.executable)
+        self.assertFalse(ok)
+        self.assertNotIn(PW, "\n".join(lines))
+
+    def test_setter_must_say_exactly_ok(self):
+        a = self.setter("a", "noisy")
+        ok, lines = spp.set_all(PW, (("課程", a),), sys.executable)
+        self.assertFalse(ok)
+        self.assertIn("沒有回 OK", lines[0])
+
+    def test_timeout(self):
+        a = self.setter("a", "sleep")
+        old = spp.TIMEOUT_SEC
+        spp.TIMEOUT_SEC = 1
+        self.addCleanup(setattr, spp, "TIMEOUT_SEC", old)
+        ok, lines = spp.set_all(PW, (("課程", a),), sys.executable)
+        self.assertFalse(ok)
+        self.assertIn("逾時", lines[0])
+
+    def test_unsafe_or_missing_setters_not_run(self):
+        a = self.setter("a")
+        os.chmod(a, 0o720)
+        link = self.tmp / "link.py"
+        os.symlink(self.setter("c"), link)
+        cases = {
+            a: "可被其他人改寫",
+            str(link): "不是一般檔案",
+            "relative.py": "不是絕對路徑",
+        }
+        for path, want in cases.items():
+            ok, lines = spp.set_all(PW, (("課程", path),), sys.executable)
+            self.assertFalse(ok)
+            self.assertIn(want, lines[0])
+        self.assertIsNone(self.got(a))
+
+    def test_not_installed_is_skipped_not_failed(self):
+        a = self.setter("a")
+        missing = str(self.tmp / "missing.py")
+        ok, lines = spp.set_all(PW, (("課程", a), ("PD", missing)), sys.executable)
+        self.assertTrue(ok)
+        self.assertEqual(lines[0], "課程 OK")
+        self.assertTrue(lines[1].startswith("PD 略過"))
+        ok, lines = spp.set_all(PW, (("課程", missing), ("PD", missing)), sys.executable)
+        self.assertFalse(ok, "nothing set must not count as success")
+
+    def test_targets_are_absolute_and_course_first(self):
+        self.assertEqual([n for n, _ in spp.TARGETS], ["課程", "PD"])
+        for _, p in spp.TARGETS:
+            self.assertTrue(os.path.isabs(p))
+
+
+class Main(Base):
+    def run_main(self, argv, data=b"", targets=None):
+        out = io.StringIO()
+        rc = spp.main(argv, io.BytesIO(data), out, targets or (), sys.executable)
+        return rc, out.getvalue()
+
+    def test_ok_flow(self):
+        t = (("課程", self.setter("a")), ("PD", self.setter("b")))
+        rc, out = self.run_main([], PW.encode() + b"\n", t)
+        self.assertEqual(rc, 0)
+        self.assertEqual(out, "課程 OK\nPD OK\n")
+
+    def test_bad_input_touches_nothing(self):
+        a = self.setter("a")
+        rc, out = self.run_main([], b"abc\n", (("課程", a),))
+        self.assertEqual(rc, 2)
+        self.assertIn("沒有設定", out)
+        self.assertIsNone(self.got(a))
+
+    def test_status_and_unknown_args(self):
+        rc, out = self.run_main(["--status"], targets=(("課程", str(self.tmp / "nope.py")),))
+        self.assertEqual(rc, 0)
+        self.assertIn("未裝", out)
+        rc, _ = self.run_main(["--password", PW])
+        self.assertEqual(rc, 2)
+
+    def test_self_test_cli(self):
+        proc = subprocess.run([sys.executable, "-I", "-B", str(HERE / "set_podcast_password.py"),
+                               "--self-test"], capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("self-test PASS", proc.stdout)
+
+
+OSA_STUB = """#!/bin/sh
+cat >/dev/null
+n=$(cat "{d}/n" 2>/dev/null || echo 0); n=$((n+1)); echo $n >"{d}/n"
+echo "$@" >>"{d}/osa-args"
+a=$(sed -n "${{n}}p" "{d}/answers")
+[ "$a" = "__CANCEL__" ] && exit 1
+printf '%s\\n' "$a"
+"""
+SSH_STUB = """#!/bin/sh
+echo "$@" >"{d}/ssh-args"
+cat >"{d}/ssh-stdin"
+echo "課程 OK"; echo "PD OK"
+"""
+
+
+class MacbookScript(Base):
+    def setUp(self):
+        super().setUp()
+        d = self.tmp
+        src = (HERE / "macbook-set-password.sh").read_text(encoding="utf-8")
+        self.assertEqual(src.count("/usr/bin/osascript"), 1)
+        self.assertEqual(src.count("/usr/bin/ssh"), 1)
+        for name, body in (("osascript", OSA_STUB), ("ssh", SSH_STUB)):
+            p = d / name
+            p.write_text(body.format(d=d), encoding="utf-8")
+            os.chmod(p, 0o755)
+        src = src.replace("/usr/bin/osascript", str(d / "osascript")).replace("/usr/bin/ssh", str(d / "ssh"))
+        self.script = d / "script.sh"
+        self.script.write_text(src, encoding="utf-8")
+
+    def run_script(self, answers):
+        (self.tmp / "answers").write_text("\n".join(answers) + "\n", encoding="utf-8")
+        return subprocess.run(["/bin/sh", str(self.script)], capture_output=True, text=True, timeout=30)
+
+    def test_matching_passwords_sent_once_on_stdin(self):
+        p = self.run_script([PW, PW])
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stdout, "課程 OK\nPD OK\n")
+        self.assertEqual((self.tmp / "ssh-stdin").read_text(encoding="utf-8"), PW + "\n")
+        args = (self.tmp / "ssh-args").read_text(encoding="utf-8")
+        self.assertNotIn(PW, args)
+        self.assertIn("mac-mini", args)
+        self.assertIn("/usr/bin/python3 -I -B /Volumes/JCV-Projects/runtime/jcv-ops/podcast-login/current/"
+                      "set_podcast_password.py", args)
+        self.assertNotIn(PW, (self.tmp / "osa-args").read_text(encoding="utf-8"))
+        self.assertNotIn(PW, p.stdout + p.stderr)
+
+    def test_mismatch_or_cancel_sends_nothing(self):
+        for answers in ([PW, PW + "x"], ["__CANCEL__"], [PW, "__CANCEL__"], ["", ""]):
+            for f in ("n", "ssh-stdin"):
+                (self.tmp / f).unlink(missing_ok=True)
+            p = self.run_script(answers)
+            self.assertEqual(p.returncode, 1, answers)
+            self.assertIn("沒有改任何東西", p.stdout)
+            self.assertFalse((self.tmp / "ssh-stdin").exists(), answers)
+            self.assertNotIn(PW, p.stdout + p.stderr)
+
+
+class Release(Base):
+    def test_prepare_activate_verify(self):
+        src = self.tmp / "src"
+        (src / "macmini").mkdir(parents=True)
+        shutil.copytree(HERE, src / "macmini" / "podcast-login",
+                        ignore=shutil.ignore_patterns("__pycache__", "test_*.py"))
+        runtime = self.tmp / "runtime"
+        runtime.mkdir()
+        rel = runtime / "releases" / ("a" * 40)
+        tool = str(HERE / "release.py")
+        py = [sys.executable, "-I", "-B", tool]
+        for args in (["preflight", "--source-dir", str(src), "--runtime-root", str(runtime)],
+                     ["prepare", "--source-dir", str(src), "--release-dir", str(rel), "--sha", "a" * 40],
+                     ["activate", "--target", str(rel), "--link", str(runtime / "current")]):
+            p = subprocess.run(py + args, capture_output=True, text=True, timeout=60)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        names = sorted(x.name for x in rel.iterdir())
+        self.assertEqual(names, ["SHA256SUMS", "macbook-set-password.sh", "release.py",
+                                 "set_podcast_password.py"])
+        p = subprocess.run([sys.executable, "-I", "-B", str(runtime / "current" / "set_podcast_password.py"),
+                            "--self-test"], capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)
