@@ -188,7 +188,10 @@ class ProdCheckTests(unittest.TestCase):
                                 ({"status": "FAILED"}, "log_error"), ({"status": "RUN_OK"}, "ok")):
             with path.open("a") as stream:
                 print(json.dumps(dict(event, runId=new)), file=stream)
-            self.assertEqual(self.items()["imap-backup"]["status"], expected)
+            imap = self.items()["imap-backup"]
+            self.assertEqual(imap["status"], expected)
+            if "phase" in event:
+                self.assertIn("可能仍在執行", imap["detail"])
         self.assertEqual(self.items()["imap-backup"]["latest"], NOW.isoformat())
 
     def test_releases_and_tool_cache(self):
@@ -208,6 +211,10 @@ class ProdCheckTests(unittest.TestCase):
     def test_latest_published_numeric_episode_without_reading_audio(self):
         p = self.paths
         write(p["episodes"] / "ep101/draft", "")
+        previous = self.items()["transcripts"]
+        self.assertEqual(previous["status"], "ok")
+        self.assertIn("ep99", previous["detail"])
+        self.assertIn("無法確認 MacBook 排程", previous["detail"])
         audio = p["episodes"] / "ep100/published.mp3"
         write(audio, "", NOW - timedelta(hours=6))
         with patch.object(Path, "open", side_effect=AssertionError("metadata only")):

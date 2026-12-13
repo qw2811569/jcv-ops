@@ -173,7 +173,10 @@ def imap_check(path, now):
                                 latest = None
         except OSError:
             latest = None
-    errors = ["最後一輪未成功"] if last_id and final != "RUN_OK" else []
+    errors = []
+    if last_id and final != "RUN_OK":
+        errors.append("最後一輪尚未記錄 RUN_OK，可能仍在執行" if final in (None, "SEALED", "PUSHED")
+                      else "最後一輪未成功")
     return freshness("imap-backup", "帳本異地備份", latest, expected, errors)
 
 
@@ -225,7 +228,8 @@ def cache_check(path):
 
 
 def transcript_check(episodes, transcripts, now):
-    key, name = "transcripts", "最新一集逐字稿"
+    key, name = "transcripts", "已有音檔的最新一集逐字稿"
+    limit = "只看已落地音檔，無法確認 MacBook 排程是否運作"
     newest = None
     try:
         with os.scandir(episodes) as entries:
@@ -238,17 +242,17 @@ def transcript_check(episodes, transcripts, now):
     except OSError:
         return item(key, name, "empty", "無法讀取集數目錄")
     if not newest:
-        return item(key, name, "empty", "找不到已發布的集數")
+        return item(key, name, "empty", f"找不到已發布的集數。{limit}")
     _, episode, mtime = newest
     published = datetime.fromtimestamp(mtime, TAIPEI)
     deadline = published + timedelta(hours=6)
     transcript = regular(transcripts / (episode + ".txt"))
     if transcript:
-        return item(key, name, "ok", f"{episode} 逐字稿已產生",
+        return item(key, name, "ok", f"{episode} 逐字稿已產生。{limit}",
                     datetime.fromtimestamp(transcript.st_mtime, TAIPEI), deadline)
     late = now > deadline
     reason = "超過 6 小時仍缺逐字稿" if late else "逐字稿仍在 6 小時寬限期內"
-    return item(key, name, "stale" if late else "ok", f"{episode} 發布後{reason}", published, deadline)
+    return item(key, name, "stale" if late else "ok", f"{episode} 發布後{reason}。{limit}", published, deadline)
 
 
 def monitor_check(key, name, directory, now):
@@ -295,7 +299,7 @@ def report(paths, now):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--paths", help="JSON object overriding PATHS, or a JSON file")
+    parser.add_argument("--paths", help="JSON object or JSON file. Omitted keys use production paths!")
     parser.add_argument("--now", help="ISO timestamp (defaults to Taipei time)")
     args = parser.parse_args()
     now = datetime.now(TAIPEI) if args.now is None else parse_time(args.now, TAIPEI)

@@ -27,7 +27,11 @@ HA 每小時呼叫的 argv 如下。檢查只讀本機檔案，不連網、不�
 
 stdout 回傳一個 `jcv.prod-check/v1` JSON。檢查完成回傳 0，異常看各項的 `status`。
 `prod-watch` 涵蓋巡檢與告警流程，無法確認 Telegram 實際送達。
-離線測試請用 `--paths` 傳入 JSON 物件或檔案，覆寫 `PATHS` 全部路徑，未指定的鍵會沿用正式路徑。
+`transcripts` 只比對已有 `published.mp3` 的最大集數和該集文字檔。逐字稿流程可能先產生文字再寫入音檔。
+若 MacBook 排程停了，新集音檔也可能沒有寫入，本項即使顯示 `ok` 也只能證明上一集有逐字稿或仍在寬限期。
+`imap-backup` 依最後一個 `runId` 判斷。執行中尚未寫入 `RUN_OK` 時也會告警，沒有 `runId` 的紀錄不會單獨觸發告警。
+
+**離線測試警告**　`--paths` 未指定的鍵會讀取正式路徑。測試時務必傳入涵蓋 `PATHS` 全部鍵的 JSON 物件或 JSON 檔案。
 可用 `--now` 固定 ISO 時間，省略時區時採台北時間。
 
 ## 不可變 Release 架構與 CD 契約
