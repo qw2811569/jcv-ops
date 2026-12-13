@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+"""Exercise the report using only synthetic files under the worktree."""
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import ops_prod_check as check  # noqa: E402
+
+NOW = datetime.fromisoformat("2026-12-14T12:00:00+08:00")
+IDS = {"cd-puller", "prod-watch", "hygiene", "worker-stuck", "imap-backup", "ssd-mount",
+       "podcast-login", "ha-pending", "tool-cache", "transcripts", "main-ci-red", "deploy-drift"}
+RUN = "20261213T232000+0800-abcd1234"
+SHA = "a" * 40
+
+
+def write(path, data, at=NOW):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(data if isinstance(data, str) else json.dumps(data), encoding="utf-8")
+    os.utime(path, (at.timestamp(), at.timestamp()))
+
+
+class ProdCheckTests(unittest.TestCase):
+    def setUp(self):
+        base = HERE.parents[1] / ".tmp"
+        base.mkdir(exist_ok=True)
+        tmp = tempfile.TemporaryDirectory(dir=base)
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        p = self.paths = {key: self.root / key for key in check.PATHS}
+        for key in ("ssd", "volumes", "receipts"):
+            p[key].mkdir()
+        write(p["cd_log"], {"at_utc": "2026-12-14T04:00:00Z", "ok": True})
+        write(p["cd_err"], "")
+        write(p["receipts"] / "a.json", {"outcome": "DEPLOYED"})
+        write(p["receipts"] / "b.json", {"outcome": "NO_CHANGE"})
+        write(p["watch"], {"at_utc": NOW.isoformat()})
+        write(p["watch_err"], "old", NOW - timedelta(days=8))
+        write(p["hygiene"], {"last_complete_at_utc": NOW.isoformat(), "last_errors": []})
+        write(p["worker"], {"updated_at_utc": NOW.isoformat()})
+        write(p["imap"], json.dumps({"phase": "start", "runId": RUN}) + "\n" +
+              json.dumps({"status": "RUN_OK", "runId": RUN}) + "\n")
+        write(p["cd_state"], {"repos": {"org/jcv-ops": {"last_completed_sha": SHA}}})
+        for key, filename in (("ha-pending", "ha_pending.py"), ("podcast-login", "set_podcast_password.py")):
+            target = self.root / "releases" / key / SHA
+            write(target / filename, "# synthetic")
+            p[key].symlink_to(target)
+        write(p["zshenv"], "# >>> jcv-tool-cache >>>\n")
+        write(p["episodes"] / "ep99/published.mp3", "", NOW - timedelta(days=1))
+        write(p["transcripts"] / "ep99.txt", "")
+        for key in ("main-ci-red", "deploy-drift"):
+            write(p[key] / "old", "", NOW - timedelta(days=1))
+            write(p[key] / "new", "")
+
+    def items(self, now=NOW):
+        return {i["id"]: i for i in check.report(self.paths, now)["items"]}
+
+    def cli(self, now=NOW.isoformat(), paths=None):
+        if paths is None:
+            paths = json.dumps({k: str(v) for k, v in self.paths.items()})
+        return subprocess.run(
+            [sys.executable, "-I", "-B", str(HERE / "ops_prod_check.py"),
+             "--paths", paths, "--now", now],
+            cwd=self.root, stdin=subprocess.DEVNULL, capture_output=True, timeout=10,
+            env={"HOME": str(self.root), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+                 "LANG": "en_US.UTF-8", "TZ": "Asia/Taipei"},
+        )
+
+    def assert_contract(self, proc, now=NOW):
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, b"")
+        self.assertLessEqual(len(proc.stdout), 65536)
+        report = json.loads(proc.stdout.decode("utf-8"))
+        self.assertEqual(set(report), {"schema", "repo", "checked_at", "items"})
+        self.assertEqual(report["schema"], "jcv.prod-check/v1")
+        self.assertEqual(report["repo"], "jcv-ops")
+        self.assertEqual(report["checked_at"], now.isoformat())
+        items = report["items"]
+        self.assertCountEqual([i["id"] for i in items], IDS)
+        for i in items:
+            self.assertEqual(set(i), {"id", "name", "status", "latest", "expected", "detail"})
+            self.assertRegex(i["id"], r"^[a-z0-9-]{1,40}$")
+            self.assertRegex(i["name"], r"[一-鿿]")
+            self.assertLessEqual(len(i["name"]), 30)
+            self.assertIn(i["status"], ("ok", "empty", "stale", "log_error"))
+            for field in ("latest", "expected"):
+                if i[field] is not None:
+                    datetime.fromisoformat(i[field])
+            self.assertIsInstance(i["detail"], str)
+            self.assertLessEqual(len(i["detail"]), 200)
+        return {i["id"]: i for i in items}
+
+    def test_cli_contract_and_mount(self):
+        items = self.assert_contract(self.cli())
+        for key in IDS:
+            self.assertEqual(items[key]["status"], "empty" if key == "ssd-mount" else "ok", key)
+        # Both temp dirs live on one filesystem. Simulate only the two device numbers.
+        with patch.object(Path, "stat", side_effect=[SimpleNamespace(st_dev=2), SimpleNamespace(st_dev=1)]):
+            self.assertEqual(check.mount_check(self.paths["ssd"], self.paths["volumes"])["status"], "ok")
+
+    def test_missing_files_and_bad_options(self):
+        config = self.root / "paths.json"
+        write(config, {k: str(self.root / "absent" / k) for k in self.paths})
+        items = self.assert_contract(self.cli(paths=str(config)))
+        self.assertEqual({i["status"] for i in items.values()}, {"empty"})
+        for proc in (self.cli(now="invalid"), self.cli(paths='{"bad_key":true}')):
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertFalse(proc.stdout)
+
+    def test_cd_last_line_and_severity(self):
+        p = self.paths
+        for ok, minutes, status in ((True, 45, "ok"), (True, 46, "stale"), (False, 0, "stale"), (1, 0, "stale")):
+            dt = NOW - timedelta(minutes=minutes)
+            write(p["cd_log"], '{}\n' + json.dumps({"at_utc": dt.isoformat(), "ok": ok}) + '\n')
+            self.assertEqual(self.items()["cd-puller"]["status"], status)
+        write(p["cd_err"], "synthetic")
+        self.assertEqual(self.items()["cd-puller"]["status"], "stale")
+        write(p["cd_log"], "{broken")
+        self.assertEqual(self.items()["cd-puller"]["status"], "empty")
+
+    def test_error_logs_and_receipts(self):
+        p = self.paths
+        for key, err in (("prod-watch", "watch_err"), ("cd-puller", "cd_err")):
+            write(p[err], "x", NOW - timedelta(days=7, seconds=1))
+            self.assertEqual(self.items()[key]["status"], "ok")
+            write(p[err], "x", NOW - timedelta(days=7))
+            self.assertEqual(self.items()[key]["status"], "log_error")
+            write(p[err], "")
+            self.assertEqual(self.items()[key]["status"], "ok")
+        failed = {"outcome": "FAILED", "component": "prod-watch"}
+        write(p["receipts"] / "old.json", failed, NOW - timedelta(days=8))
+        self.assertEqual(self.items()["cd-puller"]["status"], "ok")
+        write(p["receipts"] / "new.json", failed)
+        cd = self.items()["cd-puller"]
+        self.assertEqual(cd["status"], "log_error")
+        self.assertIn("prod-watch", cd["detail"])
+        write(p["receipts"] / "gate.json", {"outcome": "MANUAL_GATE", "repo": "org/jcv-ops"})
+        self.assertIn("jcv-ops", self.items()["cd-puller"]["detail"])
+
+    def test_state_ages_and_hygiene_errors(self):
+        for key, src, field, minutes in (("prod-watch", "watch", "at_utc", 45),
+                                         ("hygiene", "hygiene", "last_complete_at_utc", 780),
+                                         ("worker-stuck", "worker", "updated_at_utc", 45)):
+            for seconds, expected in ((0, "ok"), (1, "stale")):
+                write(self.paths[src], {field: (NOW - timedelta(minutes=minutes, seconds=seconds)).isoformat()})
+                self.assertEqual(self.items()[key]["status"], expected)
+        write(self.paths["hygiene"], {"last_complete_at_utc": NOW.isoformat(), "last_errors": ["example"]})
+        self.assertEqual(self.items()["hygiene"]["status"], "log_error")
+
+    def test_no_raw_input_in_details(self):
+        bad = "https://example.invalid/?private=sample"
+        write(self.paths["hygiene"], {"last_complete_at_utc": NOW.isoformat(), "last_errors": [bad]})
+        write(self.paths["cd_err"], bad)
+        write(self.paths["receipts"] / "bad.json", {"component": bad, "outcome": bad})
+        for n in range(20):
+            write(self.paths["receipts"] / f"{n}.json", {"component": f"sample-component-{n}", "outcome": "FAIL"})
+        proc = self.cli()
+        self.assert_contract(proc)
+        self.assertNotIn(b"private", proc.stdout)
+
+    def test_imap_schedule_cli(self):
+        yesterday = "2026-12-13T23:20:00+08:00"
+        evening = "2026-12-14T17:05:00+08:00"
+        night = "2026-12-14T23:20:00+08:00"
+        for time, due in (("00:00:00", yesterday), ("17:04:59", yesterday), ("17:05:01", yesterday),
+                          ("17:44:59", yesterday), ("17:45:00", evening), ("23:19:59", evening),
+                          ("23:20:01", evening), ("23:59:59", evening), ("00:00:00", night)):
+            date = "2026-12-15" if due == night else "2026-12-14"
+            now = datetime.fromisoformat(f"{date}T{time}+08:00")
+            with self.subTest(now=now):
+                imap = self.assert_contract(self.cli(now.isoformat()), now)["imap-backup"]
+                self.assertEqual(imap["expected"], due)
+                self.assertEqual(imap["latest"], yesterday)
+                self.assertEqual(imap["status"], "ok" if due == yesterday else "stale")
+
+    def test_imap_final_status_and_timezone(self):
+        path = self.paths["imap"]
+        new = "20261214T040000+0000-98765432"
+        def append(event):
+            with path.open("a") as stream:
+                print(json.dumps(event), file=stream)
+            return self.items()["imap-backup"]
+
+        # Failures before allocating a runId must not overwrite a previous RUN_OK.
+        self.assertEqual(append({"status": "FAILED", "reasonCode": "overlap_refused"})["status"], "ok")
+        for event in ({"phase": "start"}, {"status": "EXPORTED"}, {"status": "SEALED"}):
+            imap = append(dict(event, runId=new))
+            self.assertEqual(imap["status"], "log_error")
+            self.assertIn("可能仍在執行", imap["detail"])
+        failed = append({"status": "FAILED", "reasonCode": "push_failed"})
+        self.assertEqual(failed["status"], "log_error")
+        self.assertIn("最後一輪失敗", failed["detail"])
+        self.assertNotIn("可能仍在執行", failed["detail"])
+        self.assertEqual(failed["latest"], "2026-12-13T23:20:00+08:00")
+        retry = "20261214T040000+0000-abcdabcd"
+        append({"phase": "start", "runId": retry})
+        success = append({"status": "RUN_OK", "runId": retry})
+        self.assertEqual(success["status"], "ok")
+        self.assertEqual(success["latest"], NOW.isoformat())
+
+    def test_releases_and_tool_cache(self):
+        write(self.paths["cd_state"], {"repos": {"org/jcv-ops": {"last_completed_sha": "b" * 40}}})
+        for key in ("podcast-login", "ha-pending"):
+            i = self.items()[key]
+            self.assertEqual(i["status"], "ok")
+            self.assertIn("不同", i["detail"])
+            current = self.paths[key]
+            (current / check.PROGRAMS[key]).unlink()
+            self.assertEqual(self.items()[key]["status"], "empty")
+            current.resolve().rmdir()
+            self.assertEqual(self.items()[key]["status"], "empty")
+        write(self.paths["zshenv"], "# no marker")
+        self.assertEqual(self.items()["tool-cache"]["status"], "empty")
+
+    def test_latest_published_numeric_episode_without_reading_audio(self):
+        p = self.paths
+        write(p["episodes"] / "ep101/draft", "")
+        previous = self.items()["transcripts"]
+        self.assertEqual(previous["status"], "ok")
+        self.assertIn("ep99", previous["detail"])
+        self.assertIn("無法確認 MacBook 排程", previous["detail"])
+        audio = p["episodes"] / "ep100/published.mp3"
+        write(audio, "", NOW - timedelta(hours=6))
+        with patch.object(Path, "open", side_effect=AssertionError("metadata only")):
+            exact = check.transcript_check(p["episodes"], p["transcripts"], NOW)
+            late = check.transcript_check(p["episodes"], p["transcripts"], NOW + timedelta(seconds=1))
+        self.assertEqual(exact["status"], "ok")
+        self.assertEqual(late["status"], "stale")
+        self.assertIn("ep100", late["detail"])
+        write(p["transcripts"] / "ep100.txt", "")
+        self.assertEqual(self.items(NOW + timedelta(days=1))["transcripts"]["status"], "ok")
+
+    def test_monitor_latest_regular_file(self):
+        for key in ("main-ci-red", "deploy-drift"):
+            (self.paths[key] / "subdir").mkdir()
+            self.assertEqual(self.items(NOW + timedelta(hours=2))[key]["status"], "ok")
+            i = self.items(NOW + timedelta(hours=2, seconds=1))[key]
+            self.assertEqual(i["status"], "stale")
+            self.assertEqual(i["latest"], NOW.isoformat())
+            self.assertIn("mac-mini 的 ops-monitor 還沒啟用，MacBook 上的實況讀不到", i["detail"])
+
+
+if __name__ == "__main__":
+    unittest.main()

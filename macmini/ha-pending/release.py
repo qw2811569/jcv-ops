@@ -20,6 +20,7 @@ import secrets
 import shutil
 import sys
 
+RELEASE_FILES = ("ha_pending.py", "ops_prod_check.py", "release.py")
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -158,22 +159,22 @@ def verify_release_dir(release_dir: Path) -> tuple[bool, str, list[str]]:
     return True, "ok", sorted(expected.keys())
 
 
+def _source_files(source_dir: Path) -> list[Path]:
+    _assert_real_dir(source_dir, "source_dir")
+    src_hp_dir = source_dir / "macmini" / "ha-pending"
+    _assert_real_dir(src_hp_dir, "source macmini/ha-pending")
+    files = [src_hp_dir / name for name in RELEASE_FILES]
+    for path in files:
+        _assert_regular_file(path, f"source {path.name}")
+        _validate_python_syntax(path, f"source {path.name}")
+    return files
+
+
 def cmd_preflight(source_dir: Path, runtime_root: Path) -> dict:
     if sys.version_info < (3, 9):
         raise ReleaseError(f"Python 3.9+ required, got {sys.version.split()[0]}")
 
-    _assert_real_dir(source_dir, "source_dir")
-    src_hp_dir = source_dir / "macmini" / "ha-pending"
-    _assert_real_dir(src_hp_dir, "source macmini/ha-pending")
-
-    src_script = src_hp_dir / "ha_pending.py"
-    src_release = src_hp_dir / "release.py"
-
-    _assert_regular_file(src_script, "source ha_pending.py")
-    _assert_regular_file(src_release, "source release.py")
-    _validate_python_syntax(src_script, "source ha_pending.py")
-    _validate_python_syntax(src_release, "source release.py")
-
+    _source_files(source_dir)
     _assert_real_dir(runtime_root, "runtime_root")
 
     return {
@@ -189,16 +190,7 @@ def cmd_prepare(source_dir: Path, release_dir: Path, sha: str) -> dict:
     if not SHA40_RE.fullmatch(sha):
         raise ReleaseError(f"sha must be 40-char lowercase hex, got {sha!r}")
 
-    _assert_real_dir(source_dir, "source_dir")
-    src_hp_dir = source_dir / "macmini" / "ha-pending"
-    _assert_real_dir(src_hp_dir, "source macmini/ha-pending")
-    src_script = src_hp_dir / "ha_pending.py"
-    src_release = src_hp_dir / "release.py"
-
-    _assert_regular_file(src_script, "source ha_pending.py")
-    _assert_regular_file(src_release, "source release.py")
-    _validate_python_syntax(src_script, "source ha_pending.py")
-    _validate_python_syntax(src_release, "source release.py")
+    files = _source_files(source_dir)
 
     if release_dir.is_symlink() or release_dir.exists():
         raise ReleaseError(f"immutable release_dir already exists: {release_dir}")
@@ -211,14 +203,10 @@ def cmd_prepare(source_dir: Path, release_dir: Path, sha: str) -> dict:
     staging_dir = releases_parent / f".staging-{sha[:12]}-{os.getpid()}-{secrets.token_hex(4)}"
     staging_dir.mkdir(parents=False, exist_ok=False, mode=0o755)
     try:
-        files_spec = (
-            (src_script, "ha_pending.py", 0o755),
-            (src_release, "release.py", 0o755),
-        )
-        for src_path, dest_name, mode in files_spec:
-            dst_path = staging_dir / dest_name
+        for src_path in files:
+            dst_path = staging_dir / src_path.name
             shutil.copyfile(str(src_path), str(dst_path))
-            os.chmod(str(dst_path), mode)
+            os.chmod(str(dst_path), 0o755)
 
         sum_lines: list[str] = []
         file_names: list[str] = []

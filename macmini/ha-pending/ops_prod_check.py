@@ -1,0 +1,331 @@
+#!/usr/bin/env python3
+"""Read local operational evidence for ha-pending. No probes or notifications."""
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+
+PATHS = {
+    "cd_log": "/Volumes/JCV-Projects/runtime/_cd/logs/cd-puller.log",
+    "cd_err": "/Volumes/JCV-Projects/runtime/_cd/logs/cd-puller.err.log",
+    "receipts": "/Volumes/JCV-Projects/runtime/_cd/receipts",
+    "cd_state": "/Volumes/JCV-Projects/runtime/_cd/state.json",
+    "watch": "~/Library/Logs/jiucai-disk-watch/latest.json",
+    "watch_err": "/private/tmp/com.jiucai.mac-disk-watch.err",
+    "hygiene": "~/Library/Logs/jiucai-disk-watch/hygiene-state.json",
+    "worker": "~/Library/Logs/jiucai-disk-watch/worker-stuck-state.json",
+    "imap": "~/Library/Logs/jcv-imap-backup/run.log",
+    "ssd": "/Volumes/JCV-Projects",
+    "volumes": "/Volumes",
+    "podcast-login": "/Volumes/JCV-Projects/runtime/jcv-ops/podcast-login/current",
+    "ha-pending": "/Volumes/JCV-Projects/runtime/jcv-ops/ha-pending/current",
+    "zshenv": "~/.zshenv",
+    "episodes": "/Volumes/JCV-Projects/runtime/jcv-podcast/podcast",
+    "transcripts": "/Volumes/JCV-Projects/tools/prod-requests/out/transcripts-backfill",
+    "main-ci-red": "/Volumes/JCV-Projects/runtime/jcv-ops/state/main-ci-red",
+    "deploy-drift": "/Volumes/JCV-Projects/runtime/jcv-ops/state/deploy-drift",
+}
+PROGRAMS = {"podcast-login": "set_podcast_password.py", "ha-pending": "ha_pending.py"}
+AUDIO = "published.mp3"
+TAIPEI = timezone(timedelta(hours=8))
+HEARTBEAT = timedelta(minutes=45)
+MONITOR_NOTE = "mac-mini 的 ops-monitor 還沒啟用，MacBook 上的實況讀不到。"
+
+
+def parse_time(value, default_tz=timezone.utc):
+    if not isinstance(value, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(value.removesuffix("Z") + ("+00:00" if value.endswith("Z") else ""))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=default_tz)
+        return dt.astimezone(TAIPEI)
+    except (ValueError, OverflowError):
+        return None
+
+
+def iso(dt):
+    return dt.isoformat() if dt else None
+
+
+def item(key, name, status, reason, latest=None, expected=None):
+    detail = f"最新 {iso(latest)}，{reason}" if latest else reason
+    return {"id": key, "name": name, "status": status, "latest": iso(latest),
+            "expected": iso(expected), "detail": detail[:200]}
+
+
+def freshness(key, name, latest, expected, errors=(), *, stale_reason="", note=""):
+    if latest is None:
+        status, reason = "empty", "缺少有效時間"
+    elif latest < expected or stale_reason:
+        status, reason = "stale", stale_reason or f"早於 {iso(expected)}"
+    elif errors:
+        status, reason = "log_error", ""
+    else:
+        status, reason = "ok", "時間符合要求"
+    detail = "。".join(filter(None, (reason, *errors, note)))
+    return item(key, name, status, detail, latest, expected)
+
+
+def regular(path):
+    try:
+        info = path.lstat()
+        return info if stat.S_ISREG(info.st_mode) else None
+    except OSError:
+        return None
+
+
+def object_from(raw):
+    try:
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            return data
+    except (ValueError, RecursionError):
+        pass
+    return {}
+
+
+def read_object(path):
+    try:
+        if regular(path):
+            return object_from(path.read_bytes())
+    except OSError:
+        pass
+    return {}
+
+
+def recent_error(path, since):
+    info = regular(path)
+    if info and info.st_size and info.st_mtime >= since.timestamp():
+        return [f"錯誤紀錄更新於 {datetime.fromtimestamp(info.st_mtime, TAIPEI).isoformat()}"]
+    return []
+
+
+def last_cd_run(path):
+    if not regular(path):
+        return {}
+    try:
+        with path.open("rb") as stream:
+            last = None
+            for line in stream:
+                if line.strip():
+                    last = line
+            return object_from(last) if last else {}
+    except OSError:
+        return {}
+
+
+def receipt_errors(directory, since):
+    failed = set()
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if not entry.name.endswith(".json"):
+                    continue
+                path = Path(entry.path)
+                info = regular(path)
+                if not info or info.st_mtime < since.timestamp():
+                    continue
+                doc = read_object(path)
+                at = parse_time(doc.get("at_utc"))
+                if at and at < since:
+                    continue
+                if doc.get("outcome") not in ("DEPLOYED", "NO_CHANGE"):
+                    component = doc.get("component")
+                    if not component and isinstance(doc.get("repo"), str):
+                        component = doc["repo"].rsplit("/", 1)[-1]
+                    if not isinstance(component, str) or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", component):
+                        component = "未標明元件"
+                    failed.add(component)
+    except OSError:
+        return ["無法讀取換版收據目錄"]
+    return ["換版收據異常 " + "、".join(sorted(failed))] if failed else []
+
+
+def imap_check(path, now):
+    # Shifting the clock first also handles 23:20 + 40 minutes at midnight.
+    cutoff = now - timedelta(minutes=40)
+    evening = cutoff.replace(hour=17, minute=5, second=0, microsecond=0)
+    night = evening.replace(hour=23, minute=20)
+    expected = max(t for t in (night - timedelta(days=1), evening, night) if t <= cutoff)
+    latest = last_id = final = None
+    if regular(path):
+        try:
+            with path.open("rb") as stream:
+                for line in stream:
+                    event = object_from(line)
+                    run_id = event.get("runId")
+                    if not isinstance(run_id, str) or not run_id:
+                        # macos-backup emits FAILED without a runId. Only an
+                        # unfinished run can own it, never a preceding success.
+                        if last_id and final != "RUN_OK" and event.get("status") == "FAILED":
+                            final = "FAILED"
+                        continue
+                    if run_id != last_id:
+                        last_id, final = run_id, None
+                    if "status" in event:
+                        final = event["status"]
+                        if final == "RUN_OK":
+                            # macos-backup.py uses YYYYMMDDTHHMMSS+0800-<nonce>.
+                            try:
+                                latest = datetime.strptime(run_id[:20], "%Y%m%dT%H%M%S%z").astimezone(TAIPEI)
+                            except (ValueError, OverflowError):
+                                latest = None
+        except OSError:
+            latest = None
+    errors = []
+    if last_id and final != "RUN_OK":
+        errors.append("最後一輪尚未記錄 RUN_OK，可能仍在執行" if final in (None, "EXPORTED", "SEALED", "PUSHED")
+                      else "最後一輪失敗")
+    return freshness("imap-backup", "帳本異地備份", latest, expected, errors)
+
+
+def mount_check(ssd, volumes):
+    try:
+        mounted = ssd.stat().st_dev != volumes.stat().st_dev
+    except OSError:
+        mounted = False
+    return item("ssd-mount", "外接 SSD 掛載", "ok" if mounted else "empty",
+                "已掛載" if mounted else "找不到獨立掛載的 SSD")
+
+
+def completed_sha(state):
+    repos = state.get("repos")
+    if isinstance(repos, dict):
+        for repo, data in repos.items():
+            if repo.split("/")[-1] == "jcv-ops" and isinstance(data, dict):
+                return data.get("last_completed_sha")
+    return state.get("last_completed_sha")
+
+
+def release_check(key, name, current, completed):
+    try:
+        target = current.resolve(strict=True)
+        program = regular(target / PROGRAMS[key])
+    except (OSError, RuntimeError):
+        program = None
+    if not program:
+        return item(key, name, "empty", "無法解析 current 或找不到主程式")
+    if not completed:
+        reason = "主程式存在，無 CD 完成版本可比較"
+    elif target.name != completed:
+        reason = "主程式存在，current 與 CD 最後完成的 SHA 不同"
+    else:
+        reason = "主程式存在，版本與 CD 一致"
+    return item(key, name, "ok", reason, datetime.fromtimestamp(program.st_mtime, TAIPEI))
+
+
+def cache_check(path):
+    found = False
+    if regular(path):
+        try:
+            with path.open("rb") as stream:
+                found = any(line.strip() == b"# >>> jcv-tool-cache >>>" for line in stream)
+        except OSError:
+            pass
+    return item("tool-cache", "工具快取導向", "ok" if found else "empty",
+                "已設定快取標記" if found else "找不到快取標記")
+
+
+def transcript_check(episodes, transcripts, now):
+    key, name = "transcripts", "已有音檔的最新一集逐字稿"
+    limit = "只看已落地音檔，無法確認 MacBook 排程是否運作"
+    newest = None
+    try:
+        with os.scandir(episodes) as entries:
+            for entry in entries:
+                if not re.fullmatch(r"ep[0-9]+", entry.name) or not entry.is_dir(follow_symlinks=False):
+                    continue
+                audio = regular(Path(entry.path) / AUDIO)
+                if audio and (newest is None or int(entry.name[2:]) > newest[0]):
+                    newest = int(entry.name[2:]), entry.name, audio.st_mtime
+    except OSError:
+        return item(key, name, "empty", "無法讀取集數目錄")
+    if not newest:
+        return item(key, name, "empty", f"找不到已發布的集數。{limit}")
+    _, episode, mtime = newest
+    published = datetime.fromtimestamp(mtime, TAIPEI)
+    deadline = published + timedelta(hours=6)
+    transcript = regular(transcripts / (episode + ".txt"))
+    if transcript:
+        return item(key, name, "ok", f"{episode} 逐字稿已產生。{limit}",
+                    datetime.fromtimestamp(transcript.st_mtime, TAIPEI), deadline)
+    late = now > deadline
+    reason = "超過 6 小時仍缺逐字稿" if late else "逐字稿仍在 6 小時寬限期內"
+    return item(key, name, "stale" if late else "ok", f"{episode} 發布後{reason}。{limit}", published, deadline)
+
+
+def monitor_check(key, name, directory, now):
+    latest = None
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                info = regular(Path(entry.path))
+                if info and (latest is None or info.st_mtime > latest):
+                    latest = info.st_mtime
+    except OSError:
+        latest = None
+    at = datetime.fromtimestamp(latest, TAIPEI) if latest is not None else None
+    return freshness(key, name, at, now - timedelta(hours=2), note=MONITOR_NOTE)
+
+
+def report(paths, now):
+    since = now - timedelta(days=7)
+    cd = last_cd_run(paths["cd_log"])
+    watch = read_object(paths["watch"])
+    hygiene = read_object(paths["hygiene"])
+    worker = read_object(paths["worker"])
+    sha = completed_sha(read_object(paths["cd_state"]))
+    items = [
+        freshness("cd-puller", "自動換版", parse_time(cd.get("at_utc")), now - HEARTBEAT,
+                  receipt_errors(paths["receipts"], since) + recent_error(paths["cd_err"], since),
+                  stale_reason="" if cd.get("ok") is True else "最後一輪未成功"),
+        freshness("prod-watch", "內碟巡檢與告警通知", parse_time(watch.get("at_utc")), now - HEARTBEAT,
+                  recent_error(paths["watch_err"], since)),
+        freshness("hygiene", "內碟整潔與成長告警", parse_time(hygiene.get("last_complete_at_utc")),
+                  now - timedelta(hours=13), ["清理紀錄有錯誤"] if hygiene.get("last_errors") else []),
+        freshness("worker-stuck", "施工終端卡住偵測", parse_time(worker.get("updated_at_utc")), now - HEARTBEAT),
+        imap_check(paths["imap"], now),
+        mount_check(paths["ssd"], paths["volumes"]),
+        release_check("podcast-login", "Podcast 密碼入口", paths["podcast-login"], sha),
+        release_check("ha-pending", "HA 待裁清單", paths["ha-pending"], sha),
+        cache_check(paths["zshenv"]),
+        transcript_check(paths["episodes"], paths["transcripts"], now),
+        monitor_check("main-ci-red", "主分支 CI 紅燈監看", paths["main-ci-red"], now),
+        monitor_check("deploy-drift", "看板版本落後監看", paths["deploy-drift"], now),
+    ]
+    return {"schema": "jcv.prod-check/v1", "repo": "jcv-ops", "checked_at": iso(now), "items": items}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--paths", help="JSON object or JSON file. Omitted keys use production paths!")
+    parser.add_argument("--now", help="ISO timestamp (defaults to Taipei time)")
+    args = parser.parse_args()
+    now = datetime.now(TAIPEI).replace(microsecond=0) if args.now is None else parse_time(args.now, TAIPEI)
+    if now is None:
+        parser.error("invalid --now")
+    paths = PATHS.copy()
+    if args.paths is not None:
+        try:
+            raw = args.paths if args.paths.lstrip().startswith("{") else Path(args.paths).read_bytes()
+            overrides = json.loads(raw)
+        except (OSError, ValueError, RecursionError):
+            parser.error("invalid --paths JSON")
+        if not isinstance(overrides, dict) or any(
+            k not in paths or not isinstance(v, str) or not v or "\x00" in v for k, v in overrides.items()
+        ):
+            parser.error("invalid --paths entry")
+        paths.update(overrides)
+    result = report({k: Path(v).expanduser() for k, v in paths.items()}, now)
+    sys.stdout.buffer.write((json.dumps(result, ensure_ascii=False) + "\n").encode("utf-8"))
+
+
+if __name__ == "__main__":
+    main()

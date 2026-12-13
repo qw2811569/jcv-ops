@@ -585,7 +585,7 @@ class HaPendingCdContractAndReleaseTests(unittest.TestCase):
     def _make_fake_source(self, src_dir: Path) -> None:
         hp_dir = src_dir / "macmini" / "ha-pending"
         hp_dir.mkdir(parents=True, exist_ok=True)
-        for name in ("ha_pending.py", "release.py"):
+        for name in ("ha_pending.py", "ops_prod_check.py", "release.py"):
             shutil.copy2(HERE / name, hp_dir / name)
 
     def test_release_lifecycle_under_python_isolated_mode(self):
@@ -652,6 +652,9 @@ class HaPendingCdContractAndReleaseTests(unittest.TestCase):
 
             self.assertTrue(cur.is_symlink())
             self.assertEqual(cur.resolve(), rel1.resolve())
+
+            self.assertEqual((cur / "ops_prod_check.py").read_bytes(), (HERE / "ops_prod_check.py").read_bytes())
+            self.assertIn("  ops_prod_check.py\n", (cur / "SHA256SUMS").read_text(encoding="utf-8"))
 
             # Healthcheck on activated current symlink passes
             hc_proc = subprocess.run(
