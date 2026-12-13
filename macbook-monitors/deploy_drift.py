@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 from urllib.parse import quote
@@ -55,9 +56,20 @@ def versions(raw):
     return doc["repos"]
 
 
+def gh_command():
+    # LaunchAgent PATH often omits Homebrew. Keep PATH first for custom installs.
+    return shutil.which("gh") or shutil.which("gh", path="/opt/homebrew/bin:/usr/local/bin") or "gh"
+
+
+def diagnostic(exc):
+    if isinstance(exc, subprocess.CalledProcessError):
+        return f"rc={exc.returncode}"
+    return type(exc).__name__
+
+
 def branch_head(row):
     endpoint = f"repos/{row['github']}/commits/{quote(row['branch'], safe='')}"
-    proc = subprocess.run(["gh", "api", endpoint], stdin=subprocess.DEVNULL,
+    proc = subprocess.run([gh_command(), "api", endpoint], stdin=subprocess.DEVNULL,
                           capture_output=True, check=True, timeout=20)
     data = json.loads(proc.stdout)
     return sha(data["sha"]), timestamp(data["commit"]["committer"]["date"])
@@ -67,7 +79,7 @@ def check(grace):
     try:
         rows = versions(remote("ops_prod_versions.py"))
     except ERRORS as exc:
-        return "fail", f"ssh 讀取正式版失敗 ({type(exc).__name__})"
+        return "fail", f"ssh 讀取正式版失敗 ({diagnostic(exc)})"
     errors, drift, pending = [], [], []
     for row in rows:
         if not row["compare"]:
@@ -79,7 +91,7 @@ def check(grace):
         try:
             latest, date = branch_head(row)
         except ERRORS as exc:
-            errors.append(f"{repo} gh 失敗 ({type(exc).__name__})")
+            errors.append(f"{repo} gh 失敗 ({diagnostic(exc)})")
             continue
         if latest != row["prod_sha"].lower():
             age = (datetime.now(timezone.utc) - date).total_seconds()

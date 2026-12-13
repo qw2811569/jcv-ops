@@ -7,10 +7,12 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import heartbeat_wrap
+import deploy_drift
 
 SHA = "a" * 40
 BRANCH = "deploy/map-login-on-32153c6a"
@@ -81,6 +83,11 @@ class MacBookTests(unittest.TestCase):
         self.assertNotIn("synthetic private diagnostic", self.beat["summary"])
         return proc
 
+    def test_launch_agent_homebrew_fallback(self):
+        with patch.object(deploy_drift.shutil, "which", side_effect=[None, "/opt/homebrew/bin/gh"]) as which:
+            self.assertEqual(deploy_drift.gh_command(), "/opt/homebrew/bin/gh")
+            which.assert_called_with("gh", path="/opt/homebrew/bin:/usr/local/bin")
+
     def test_equal_and_transport(self):
         self.cli()
         self.assertEqual(self.beat["status"], "ok")
@@ -115,6 +122,8 @@ class MacBookTests(unittest.TestCase):
             self.cli(fail=fail, rc=1)
             self.assertEqual(self.beat["status"], "fail")
             self.assertEqual(self.beat["consecutive_failures"], count)
+            if fail:
+                self.assertIn("rc=7", self.beat["summary"])
         self.head(SHA, 0)
         self.cli()
         self.assertEqual(self.beat["consecutive_failures"], 0)

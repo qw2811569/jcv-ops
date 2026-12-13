@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -85,6 +86,30 @@ class MonitorTests(unittest.TestCase):
             else:
                 path.write_text("bad")
             self.assertIsNone(self.rows()[repo]["prod_sha"])
+
+    def test_isolated_entry_points(self):
+        # Copy the release entry points, redirecting both fixed roots before execution.
+        for name in ("ops_prod_versions.py", "ops_heartbeat.py", "monitor_summary.py"):
+            source = (HERE / name).read_text(encoding="utf-8")
+            source = source.replace(str(versions.RUNTIME), str(self.root))
+            self.assertNotIn("/Volumes/JCV-Projects/runtime", source)
+            (self.root / name).write_text(source, encoding="utf-8")
+        cmd = [sys.executable, "-I", "-B"]
+        report = subprocess.run([*cmd, "ops_prod_versions.py"], cwd=self.root, check=True,
+                                timeout=10, capture_output=True)
+        rows = json.loads(report.stdout)["repos"]
+        self.assertEqual(len(rows), 4)
+        self.assertTrue(all(r["prod_sha"] is None and r["error"] for r in rows))
+        directory = self.root / "jcv-ops/state/macbook-monitors"
+        directory.parent.mkdir(parents=True)
+        for name, raw in (("other", json.dumps(GOOD).encode()), (NAME, b"{}"), (NAME, b" " * 4097)):
+            proc = subprocess.run([*cmd, "ops_heartbeat.py", "write", "--name", name],
+                                  cwd=self.root, input=raw, capture_output=True, timeout=10)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertFalse(directory.exists())
+        subprocess.run([*cmd, "ops_heartbeat.py", "write", "--name", NAME], cwd=self.root,
+                       input=json.dumps(GOOD).encode(), check=True, timeout=10)
+        self.assertEqual(json.loads((directory / "deploy-drift.json").read_bytes())["status"], "ok")
 
     def test_reject_before_creating_directory(self):
         raw = json.dumps(GOOD).encode()
