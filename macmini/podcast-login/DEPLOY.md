@@ -38,7 +38,7 @@ d=$(mktemp -d) && { scp mac-mini:/Volumes/JCV-Projects/runtime/jcv-ops/podcast-l
 - 設定程式本身不可以是連結，只有上層的 `current` 可以；macOS 上檔案和每層資料夾都不可以有允許寫入的 ACL。
 - CD 的 healthcheck 只跑 `--self-test`（用替身），不碰真的帳密檔。原因：總入口要比課程新版早上線，課程裝好之前用 `--status` 當 healthcheck，必定失敗。`--status` 只讀不寫；課程那邊不能用時結束碼是 1，PD 單純還沒裝不算。課程裝好後由 t8 跑 `--status`，結束碼 0 才算驗收。
 - 只有路徑上名為 `current` 的那一層可以是連結，而且必須指進同一層的 `releases/`。
-- 設定程式執行時會繼承鎖，所以即使總入口中途被砍，下一次也要等設定程式結束才能開始。
+- 設定程式執行時會繼承鎖，所以即使總入口中途被砍，下一次也要等設定程式結束才能開始。PD 設定程式（portfolio-dashboard PR #14，已合併）以 `fchmod 0600` 寫入專用密碼檔，所在資料夾權限為 `0700`。它不啟動子程序，所以不會有背景程序拿著繼承的鎖。
 - preflight、prepare、activate 都會拒絕 runtime、`releases/` 或它們上面任何一層被其他人可寫（含 ACL）。
 - 寫入任何一邊之前，兩邊的設定程式都會先讀出來編譯一次；`current` 指向不存在的版本算壞掉，不算還沒裝。
 - 設定程式逾時會連同它啟動的子程序一起停掉（整個程序群組）。

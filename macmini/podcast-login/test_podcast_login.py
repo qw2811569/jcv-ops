@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -71,9 +72,9 @@ class Base(unittest.TestCase):
         self.pd_path = self.tmp / "login-podcast.json"
         self.course_path = self.tmp / "fake-course-credential"
         self.pd_probe = Mock(return_value=None)
-        opener = patch.object(spp, "build_opener", side_effect=AssertionError("Use a substituted PD probe"))
-        opener.start()
-        self.addCleanup(opener.stop)
+        probe_socket = patch.object(spp, "_ProbeSocket", side_effect=AssertionError("Use a substituted PD probe"))
+        probe_socket.start()
+        self.addCleanup(probe_socket.stop)
 
     def setter(self, name, mode="ok", password_path=None):
         p = self.tmp / f"{name}.py"
@@ -119,7 +120,8 @@ class ReadPassword(Base):
 
 class PDLoginProbe(unittest.TestCase):
     @contextmanager
-    def server(self, status=200, body=b'{"ok":true}', location=None, stall=None, content_length=None):
+    def server(self, status=200, body=b'{"ok":true}', location=None, stall=None, content_length=None,
+               byte_interval=None):
         requests = []
 
         class Handler(BaseHTTPRequestHandler):
@@ -139,7 +141,12 @@ class PDLoginProbe(unittest.TestCase):
                 self.send_header("Content-Length", str(len(body) if content_length is None else content_length))
                 with suppress(BrokenPipeError, ConnectionResetError):
                     self.end_headers()
-                    self.wfile.write(body)
+                    if byte_interval is None:
+                        self.wfile.write(body)
+                    else:
+                        for i in range(len(body)):
+                            self.wfile.write(body[i:i + 1])
+                            time.sleep(byte_interval)
 
             do_GET = do_POST
 
@@ -221,8 +228,45 @@ class PDLoginProbe(unittest.TestCase):
             self.assertIsNone(spp.probe_pd_login(PW, url))
             self.assertEqual(len(requests), 1)
 
+    def test_slow_body_respects_total_timeout(self):
+        with self.server(body=b" " * 30, byte_interval=0.1) as (url, requests):
+            start = time.monotonic()
+            reason = spp.probe_pd_login(PW, url, timeout=0.5)
+            elapsed = time.monotonic() - start
+            self.assertEqual(reason, "逾時（超過 0.5 秒）")
+            self.assertLess(elapsed, 1.5)
+            self.assertEqual(len(requests), 1)
+
 
 class SetAll(Base):
+    def test_probe_exception_preserves_setter_results_and_redacts_detail(self):
+        course = self.setter("course", password_path=self.course_path)
+        pd = self.setter("pd", password_path=self.pd_path)
+        self.pd_probe.side_effect = RuntimeError("secret-pw")
+        rc, lines = self.set_both(course, pd)
+        self.assertEqual(rc, 3)
+        self.assertEqual(lines, ["PD OK", "課程 OK", "PD 登入 FAIL：驗收程式錯誤"])
+        self.assertNotIn("secret-pw", "\n".join(lines))
+
+    def test_course_failure_restores_default_pd_path(self):
+        path = self.tmp / ".config/jcv/portfolio-dashboard/login-podcast.json"
+        path.parent.mkdir(mode=0o700, parents=True)
+        pd = self.setter("pd", password_path=path)
+        course = self.setter("course", "reject")
+        targets = (("PD", pd, False), ("課程", course, True))
+        with patch.dict(os.environ, HOME=str(self.tmp)):
+            for previous in (None, b"original"):
+                with self.subTest(previous=previous):
+                    if previous is not None:
+                        path.write_bytes(previous)
+                        path.chmod(0o600)
+                    rc, lines = spp.set_all(PW, targets, sys.executable, pd_probe=self.pd_probe)
+                    self.assertEqual(rc, 1)
+                    self.assertIn("課程沒有改", lines[0])
+                    self.assertIn("PD 已還原", lines[1])
+                    self.assertEqual(path.read_bytes() if path.exists() else None, previous)
+        self.pd_probe.assert_not_called()
+
     def test_both_ok_and_password_only_on_stdin(self):
         a = self.setter("a", password_path=self.course_path)
         b = self.setter("b", password_path=self.pd_path)
