@@ -29,9 +29,10 @@ Compatible with macOS /usr/bin/python3 (3.9+), standard library only.
 from __future__ import annotations
 
 import base64
+from contextlib import closing
 import fcntl
 import hashlib
-from http.client import HTTPException
+from http.client import HTTPConnection, HTTPException
 import json
 import os
 from pathlib import Path
@@ -41,8 +42,8 @@ import stat
 import subprocess
 import sys
 import tempfile
-from urllib.error import HTTPError, URLError
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+import time
+from urllib.parse import urlsplit
 
 USER = "podcast"
 PYTHON = "/usr/bin/python3"
@@ -332,38 +333,59 @@ def report_pd_recovery(path: Path, previous: bytes | None, written: bytes | None
     return True, "PD 已還原成原本的密碼"
 
 
-class NoRedirect(HTTPRedirectHandler):
-    def http_error_302(self, req, fp, code, msg, headers):
-        # Leave the status to urllib's default error handler without parsing Location.
-        return None
+class _ProbeSocket(socket.socket):
+    """Apply the deadline even to reads inside HTTP header and chunk parsing."""
 
-    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+    def set_remaining_timeout(self):
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise socket.timeout()
+        self.settimeout(remaining)
+
+    def recv_into(self, *args):
+        self.set_remaining_timeout()
+        return super().recv_into(*args)
 
 
 def probe_pd_login(password: str, url: str = PD_LOGIN_URL,
                    timeout: float = PD_LOGIN_TIMEOUT_SEC) -> str | None:
     """Check PD once and return only a fixed failure reason, if any."""
+    deadline = time.monotonic() + timeout
     auth = base64.b64encode(f"{USER}:{password}".encode("utf-8")).decode("ascii")
-    request = Request(url, data=b"", headers={"Authorization": f"Basic {auth}"}, method="POST")
-    opener = build_opener(ProxyHandler({}), NoRedirect())
-    try:
-        with opener.open(request, timeout=timeout) as response:
-            if response.status != 200:
-                return f"HTTP {response.status}"
-            body = response.read(PD_LOGIN_MAX_BODY)
-            # A response without Content-Length could continue past the read limit.
-            complete = response.length == 0 or (response.length is None and len(body) < PD_LOGIN_MAX_BODY)
-    except HTTPError as exc:
-        with exc:
-            if exc.code == 401:
-                return "HTTP 401（密碼不符或 3002 還不是新版）"
-            if exc.code == 429:
-                return "HTTP 429（被鎖，15 分鐘後再試）"
-            return f"HTTP {exc.code}"
-    except URLError as exc:
-        if isinstance(exc.reason, (TimeoutError, socket.timeout)):
-            return f"逾時（超過 {timeout:g} 秒）"
+    target = urlsplit(url)
+    if target.scheme != "http" or target.hostname is None:
         return "連不上 127.0.0.1:3002"
+    path = target.path or "/"
+    if target.query:
+        path += "?" + target.query
+    body = bytearray()
+    try:
+        # The PD endpoint uses direct IPv4 HTTP. HTTPConnection neither proxies nor follows redirects.
+        with _ProbeSocket(socket.AF_INET, socket.SOCK_STREAM) as sock, closing(
+                HTTPConnection(target.hostname, target.port)) as conn:
+            sock.deadline = deadline
+            sock.set_remaining_timeout()
+            sock.connect((conn.host, conn.port))
+            conn.sock = sock
+            sock.set_remaining_timeout()
+            conn.request("POST", path, body=b"", headers={"Authorization": f"Basic {auth}"})
+            with conn.getresponse() as response:
+                sock.set_remaining_timeout()
+                if response.status == 401:
+                    return "HTTP 401（密碼不符或 3002 還不是新版）"
+                if response.status == 429:
+                    return "HTTP 429（被鎖，15 分鐘後再試）"
+                if response.status != 200:
+                    return f"HTTP {response.status}"
+                while response.length != 0 and len(body) < PD_LOGIN_MAX_BODY:
+                    sock.set_remaining_timeout()
+                    chunk = response.read1(min(4096, PD_LOGIN_MAX_BODY - len(body)))
+                    if not chunk:
+                        break
+                    body.extend(chunk)
+                complete = response.length == 0 or (response.length is None and len(body) < PD_LOGIN_MAX_BODY)
+                if time.monotonic() >= deadline:
+                    raise socket.timeout()
     except (TimeoutError, socket.timeout):
         return f"逾時（超過 {timeout:g} 秒）"
     except (OSError, HTTPException):
@@ -429,7 +451,10 @@ def set_all(password: str, targets=TARGETS, python: str = PYTHON,
         if "PD" not in plan:
             return 0, lines + ["課程 OK"]
         lines.extend(["PD OK", "課程 OK"])
-        reason = pd_probe(password)
+        try:
+            reason = pd_probe(password)
+        except Exception:
+            reason = "驗收程式錯誤"
         if reason is not None:
             return 3, lines + [f"PD 登入 FAIL：{reason}"]
         return 0, lines + ["PD 登入 OK"]
