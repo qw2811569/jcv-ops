@@ -1,6 +1,6 @@
 # HA-inbox 待裁清單（ha-pending）部署與使用手冊
 
-**本工具全程唯讀：不修改 `HA-inbox.md`、不新增 launchd 排程、不常駐、不發送通知、不讀取任何憑證或金鑰。**
+**本工具本身唯讀。** 每次執行會依設定檔呼叫各 repo 的唯讀檢查程式。各 repo 負責依 `jcv.prod-check/v1` 保證其程式只讀取資料，不讀印憑證、不發通知、不改服務狀態。本工具不修改 `HA-inbox.md`，不新增排程，也不常駐。
 
 ## HA 每次醒來執行指令
 
@@ -13,7 +13,31 @@
 - `--now <ISO 時間>`：固定基準時間（例如 `2026-12-12T12:05:00+08:00`），方便重現與測試。
 - `--since <YYYY-MM-DD>`：只檢查該日期（含）之後的請求。
 - `--json`：輸出結構化 JSON。
-- `--self-test`：只用內建合成樣本做自我檢查（不讀真實 `HA-inbox.md`），結束碼 `0` 表示通過。
+- `--prod-checks <路徑>` 指定正式機檢查設定檔。只使用可信任的設定檔，內容決定會執行哪些程式。
+- `--no-prod-checks` 完全略過正式機檢查，不讀設定、不執行指令，JSON 也省略 `prod_checks`。
+- `--self-test` 只用內建合成樣本，不讀真實 inbox 或檢查設定，不啟動外部程式。結束碼 `0` 表示通過。
+
+## 正式機異常
+
+t8 維護 `/Volumes/JCV-Projects/runtime/jcv-ops/ha-pending/prod-checks.json`。設定放在 release 外，換版或回退時會保留。初次設定可從 [五個 repo 的範例](prod-checks.example.json) 複製，所有檢查預設停用。
+
+```json
+{
+  "schema": "jcv.ha-pending.prod-checks/v1",
+  "repos": [
+    {"repo": "demo", "argv": ["/usr/bin/python3", "-I", "-B", "/example/current/check.py"]},
+    {"repo": "other", "argv": null}
+  ]
+}
+```
+
+- 新增時，在 `repos` 陣列加一筆。名稱不可重複，須與檢查輸出的 `repo` 相同。啟用時填入該 repo 提供的 `argv`，執行檔用絕對路徑，各參數分開寫。程式應指向正式版 `current`，不要使用開發目錄或夾帶憑證。
+- 停用單一 repo 時將 `argv` 改回 `null`。報告會列為「尚未提供檢查」。設定檔缺漏、格式錯誤或清單為空會顯示「正式機檢查設定讀不到」，計一項異常。
+- 按設定順序執行，不經 shell。工作目錄為 `/`，標準輸入接 `/dev/null`。只傳入 `HOME`、`PATH=/usr/bin:/bin:/usr/sbin:/sbin`、`TZ=Asia/Taipei`、`LANG=en_US.UTF-8`。
+- 每支最多 60 秒，整批共用 300 秒。逾時會終止整個程序群組。總時間耗盡後，剩餘指令標示「未執行（總時間用完）」，計入檢查失敗。
+- 每支 stdout 只接受一個 UTF-8 JSON 物件，上限 64 KiB。非零結束碼、超量或不合契約會列為檢查失敗。stderr 遮罩後只取末尾 200 字，原因和項目說明各限 200 字。
+
+文字報告先列異常項目，再列檢查失敗和未提供的 repo。全部正常時只顯示一行。日期不適用時以 `—` 表示。JSON 的 `prod_checks.repos` 依設定順序保留各 repo 的 `status`、完整 `items`、`total`、`abnormal` 和 `reason`。設定錯誤見 `prod_checks.error`。正式機異常或檢查失敗不改變原有結束碼，HA 仍可讀取待裁清單。
 
 ---
 

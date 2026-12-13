@@ -6,8 +6,10 @@ Never reads `/Volumes/JCV-Projects/tools/handoff/HA-inbox.md` or touches runtime
 """
 from __future__ import annotations
 
+from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -15,7 +17,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[1]
@@ -325,6 +329,197 @@ class HaPendingUnitTests(unittest.TestCase):
             self.assertNotIn("prod_checks", out)
             self.assertEqual(len(out["pending"]), 1)
             self.assertEqual(out["pending"][0]["time"], "2026-12-12 08:00")
+
+
+class ProdCheckTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="ha-prod-", dir=_ensure_temp_base())
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.config = self.root / "checks.json"
+        self.inbox = self.root / "inbox.md"
+        self.inbox.write_text("", encoding="utf-8")
+
+    def _script(self, body):
+        path = self.root / f"check {len(list(self.root.glob('*.py')))}.py"
+        path.write_text("import json, os, sys, time\n" + body, encoding="utf-8")
+        return [sys.executable, "-I", "-B", str(path)]
+
+    def _configure(self, **repos):
+        self.config.write_text(json.dumps({
+            "schema": "jcv.ha-pending.prod-checks/v1",
+            "repos": [{"repo": repo, "argv": argv} for repo, argv in repos.items()],
+        }), encoding="utf-8")
+
+    def _cli(self, *flags):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = hp.main(["--inbox", str(self.inbox), "--prod-checks", str(self.config), *flags])
+        self.assertEqual(code, 0)
+        return out.getvalue()
+
+    def _report(self):
+        return json.loads(self._cli("--json"))["prod_checks"]
+
+    def _payload(self, *statuses):
+        return {
+            "schema": "jcv.prod-check/v1", "repo": "demo", "checked_at": "2026-01-02T00:00:00Z",
+            "items": [
+                {"id": f"item-{i}", "name": f"範例{i}", "status": status,
+                 "latest": None if status == "empty" else "2026-01-01",
+                 "expected": "2026-01-02", "detail": "範例說明"}
+                for i, status in enumerate(statuses)
+            ],
+        }
+
+    def test_all_ok_and_command_isolation(self):
+        argv = self._script(
+            "assert os.getcwd() == '/' and sys.stdin.read() == ''\n"
+            "assert os.getpgrp() == os.getpid()\n"
+            "assert sys.argv[1:] == ['a b', '$HOME']\n"
+            "assert 'HA_TEST_ENV' not in os.environ\n"
+            "assert os.environ['PATH'] == '/usr/bin:/bin:/usr/sbin:/sbin'\n"
+            "assert os.environ['TZ'] == 'Asia/Taipei' and os.environ['LANG'] == 'en_US.UTF-8'\n"
+            f"print(json.dumps({self._payload('ok', 'ok')!r}))"
+        )
+        self._configure(demo=argv + ["a b", "$HOME"])
+        with mock.patch.dict(os.environ, HA_TEST_ENV="parent"):
+            text = self._cli()
+        self.assertTrue(text.startswith("正式機 2 項全部正常\n\nHA-inbox"), text)
+        result = self._report()["repos"][0]
+        self.assertEqual((result["status"], result["total"], result["abnormal"]), ("ok", 2, 0))
+        self.assertEqual(len(result["items"]), 2)
+
+    def test_combined_report_redacts_before_truncating(self):
+        payload = self._payload("ok", "stale", "empty", "log_error")
+        payload["items"][3]["detail"] = "token=" + "private" * 60 + "\nhttps://a.test/p?q=hidden " + "字" * 300
+        payload["items"][3]["extra"] = "hidden"
+        self._configure(
+            absent=None, bad=["relative"], demo=self._script(f"print(json.dumps({payload!r}))")
+        )
+        text = self._cli()
+        self.assertTrue(text.startswith("## 正式機異常\n"))
+        self.assertNotIn("範例0", text)
+        self.assertIn("demo｜範例1｜過期｜最新 2026-01-01／應為 2026-01-02｜範例說明", text)
+        self.assertIn("demo｜範例2｜空白｜最新 —／應為 2026-01-02｜範例說明", text)
+        self.assertIn("demo｜範例3｜log 有錯", text)
+        self.assertLess(text.index("log 有錯"), text.index("bad 檢查失敗"))
+        self.assertIn("absent 尚未提供檢查", text)
+        self.assertIn("正式機 4 項：異常 3、正常 1；檢查失敗 1 個 repo、尚未提供 1 個 repo", text)
+        report = self._report()
+        self.assertEqual([r["status"] for r in report["repos"]], ["not_provided", "failed", "abnormal"])
+        result = report["repos"][2]
+        self.assertEqual((result["total"], result["abnormal"]), (4, 3))
+        detail = result["items"][3]["detail"]
+        self.assertEqual(len(detail), 200)
+        self.assertIn("[REDACTED] https://a.test/p ", detail)
+        self.assertNotRegex(text + str(report), "private|hidden")
+
+    def test_nonzero_and_stderr_tail(self):
+        self._configure(demo=self._script(
+            "sys.stderr.write('discard ' * 20000 + 'Bearer hidden ' + json.dumps({'password': 'hidden'})"
+            " + ' token=' + 'hidden' * 100 + ' 末尾')\n"
+            "sys.exit(7)"
+        ))
+        result = self._report()["repos"][0]
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("結束碼 7", result["reason"])
+        self.assertTrue(result["reason"].endswith("token=[REDACTED] 末尾"))
+        self.assertNotIn("hidden", result["reason"])
+        self.assertLessEqual(len(result["reason"]), 200)
+
+    def test_malformed_outputs_fail_whole_repo(self):
+        good = self._payload("ok")
+        incomplete = self._payload("ok", "stale")
+        del incomplete["items"][1]["expected"]
+        for payload, expected in [
+            ([], "JSON"), (dict(good, schema="wrong"), "schema"),
+            (dict(good, repo="other"), "repo"), (dict(good, items={}), "items"),
+            (incomplete, "欄位"), (self._payload("unknown"), "status"),
+            (self._payload([]), "型別"), (dict(good, items=good["items"] * 2), "id"),
+        ]:
+            with self.subTest(expected=expected):
+                self._configure(demo=self._script(f"print(json.dumps({payload!r}))"))
+                result = self._report()["repos"][0]
+                self.assertEqual(result["status"], "failed")
+                self.assertIn(expected, result["reason"])
+                self.assertEqual(result["items"], [])
+        self._configure(demo=self._script("print('not json')"), missing=[str(self.root / "missing")])
+        text = self._cli()
+        self.assertIn("demo 檢查失敗", text)
+        self.assertIn("missing 檢查失敗", text)
+        self.assertIn("檢查失敗 2 個 repo", text)
+
+    def test_stdout_limit_in_bytes(self):
+        for size in (65536, 65537):
+            with self.subTest(size=size):
+                self._configure(demo=self._script(
+                    f"data = json.dumps({self._payload('ok')!r}, ensure_ascii=False).encode()\n"
+                    f"sys.stdout.buffer.write(data.ljust({size}))"
+                ))
+                result = self._report()["repos"][0]
+                if size == 65536:
+                    self.assertEqual(result["status"], "ok")
+                else:
+                    self.assertIn("64 KiB", result["reason"])
+
+    def test_timeout_kills_descendant_holding_pipe_after_parent_exit(self):
+        pid_file = self.root / "child.pid"
+        self._configure(demo=self._script(
+            "if os.fork() == 0:\n"
+            f"    with open({str(pid_file)!r}, 'w') as f: f.write(str(os.getpid()))\n"
+            "    time.sleep(15)\n"
+            "else:\n"
+            "    os._exit(0)\n"
+        ))
+        with mock.patch.object(hp, "PROD_TIMEOUT", 1):
+            result = self._report()["repos"][0]
+        self.assertEqual(result["reason"], "逾時")
+        child = int(pid_file.read_text())
+        for _ in range(100):
+            try:
+                os.kill(child, 0)
+            except ProcessLookupError:
+                return
+            # Minimal Linux containers may not promptly reap an orphaned zombie.
+            stat = Path(f"/proc/{child}/stat")
+            if stat.is_file() and stat.read_text().rsplit(")", 1)[1].startswith(" Z "):
+                return
+            time.sleep(0.02)
+        self.fail("逾時後子程序仍在執行")
+
+    def test_total_timeout_skips_later_checks(self):
+        marker = self.root / "unexpected"
+        self._configure(first=self._script("time.sleep(10)"),
+                        second=self._script(f"open({str(marker)!r}, 'w').close()"))
+        with mock.patch.object(hp, "PROD_TOTAL_TIMEOUT", 0.3):
+            report = self._report()
+        self.assertEqual([r["status"] for r in report["repos"]], ["failed", "skipped"])
+        self.assertIn("second 檢查失敗：未執行（總時間用完）", hp.format_prod_checks(report))
+        self.assertFalse(marker.exists())
+
+    def test_missing_or_invalid_configuration(self):
+        for content in (None, "{", "[]", '{"schema":"wrong","repos":[]}',
+                        '{"schema":"jcv.ha-pending.prod-checks/v1","repos":[{"repo":"demo"}]}'):
+            with self.subTest(content=content):
+                if content is not None:
+                    self.config.write_text(content, encoding="utf-8")
+                self.assertIn("正式機檢查設定讀不到", self._cli())
+                self.assertEqual(self._report()["abnormal"], 1)
+
+    def test_example_lists_five_inactive_repos(self):
+        self.config = HERE / "prod-checks.example.json"
+        with mock.patch.object(subprocess, "Popen", side_effect=AssertionError):
+            results = self._report()["repos"]
+        self.assertEqual(len(results), 5)
+        self.assertTrue(all(r["status"] == "not_provided" for r in results))
+
+    def test_skip_and_self_test_never_start_checks(self):
+        with mock.patch.object(hp, "_read_prod_config", side_effect=AssertionError), \
+                mock.patch.object(subprocess, "Popen", side_effect=AssertionError):
+            self.assertTrue(self._cli("--no-prod-checks").startswith("HA-inbox"))
+            self.inbox.unlink()
+            self.assertEqual(json.loads(self._cli("--self-test"))["self_test"], "PASS")
 
 
 class HaPendingCdContractAndReleaseTests(unittest.TestCase):

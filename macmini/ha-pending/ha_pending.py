@@ -1082,16 +1082,26 @@ def run_self_test() -> dict[str, object]:
 
 def _prod_text(text: str) -> str:
     """Redact before shortening. Keep each result on one printable line."""
+    # Also handle quoted fields in JSON diagnostics and HTTP authorization headers.
+    text = re.sub(
+        r"""(?i)\b(token|secret|password|passwd|api[_-]?key|access[_-]?key|bearer)["']?\s*[:=：＝]\s*(["']).*?\2""",
+        r"\1=[REDACTED]", text, flags=re.DOTALL,
+    )
+    text = re.sub(r"(?i)\bbearer\s+\S+", "Bearer [REDACTED]", text)
     try:
         text = redact_text(text)
     except ValueError:  # malformed URL
         return "[REDACTED]"
-    text = re.sub(r"(?i)\bbearer\s+\S+", "Bearer [REDACTED]", text)
     return " ".join(text.encode("utf-8", "replace").decode().split())
 
 
+def _reject_constant(value: str) -> None:
+    # Python accepts NaN and Infinity by default, but JSON does not.
+    raise ValueError("invalid JSON constant")
+
+
 def _read_prod_config(path: Path) -> list[dict]:
-    config = json.loads(path.read_text(encoding="utf-8"))
+    config = json.loads(path.read_text(encoding="utf-8"), parse_constant=_reject_constant)
     if not isinstance(config, dict) or config.get("schema") != "jcv.ha-pending.prod-checks/v1":
         raise ValueError
     repos = config.get("repos")
@@ -1193,7 +1203,7 @@ def _prod_date(value: object) -> bool:
 
 def _parse_prod_output(output: bytes, repo: str) -> list[dict]:
     try:
-        data = json.loads(output.decode("utf-8"))
+        data = json.loads(output.decode("utf-8"), parse_constant=_reject_constant)
     except (ValueError, RecursionError):
         raise ValueError("stdout 不是有效的 UTF-8 JSON 物件") from None
     if not isinstance(data, dict):

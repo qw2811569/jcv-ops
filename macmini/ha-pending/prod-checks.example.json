@@ -1,0 +1,10 @@
+{
+  "schema": "jcv.ha-pending.prod-checks/v1",
+  "repos": [
+    {"repo": "jcv-ops", "argv": null},
+    {"repo": "jcv-self-media", "argv": null},
+    {"repo": "jcv-courses-v2", "argv": null},
+    {"repo": "jcv-podcast", "argv": null},
+    {"repo": "portfolio-dashboard", "argv": null}
+  ]
+}
