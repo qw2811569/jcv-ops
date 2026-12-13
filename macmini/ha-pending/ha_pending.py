@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only HA-inbox pending rulings lister (JO-13).
+"""List pending HA-inbox rulings and run configured read-only repo checks.
 
 Compatible with macOS `/usr/bin/python3 -I -B` (Python 3.9+ standard library only).
 Never modifies HA-inbox.md, never adds schedules, never sends notifications,
@@ -11,10 +11,15 @@ import argparse
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import json
+import os
 from pathlib import Path
 import re
+import selectors
+import signal
+import subprocess
 import sys
 import tempfile
+import time
 from urllib.parse import urlsplit, urlunsplit
 
 # ---------------------------------------------------------------------------
@@ -22,6 +27,11 @@ from urllib.parse import urlsplit, urlunsplit
 # ---------------------------------------------------------------------------
 
 DEFAULT_INBOX_PATH = Path("/Volumes/JCV-Projects/tools/handoff/HA-inbox.md")
+DEFAULT_PROD_CHECKS = Path("/Volumes/JCV-Projects/runtime/jcv-ops/ha-pending/prod-checks.json")
+PROD_TIMEOUT = 60
+PROD_TOTAL_TIMEOUT = 300
+PROD_STDOUT_LIMIT = 64 * 1024
+PROD_STATUS = {"ok": "正常", "stale": "過期", "empty": "空白", "log_error": "log 有錯"}
 TZ_TAIPEI = timezone(timedelta(hours=8))
 
 IGNORED_AUTHOR_REGEX = re.compile(r"^HA(?:$|[^A-Za-z0-9_-])")
@@ -1066,6 +1076,233 @@ def run_self_test() -> dict[str, object]:
     }
 
 
+# ---------------------------------------------------------------------------
+# Read-only repo checks (jcv.prod-check/v1)
+# ---------------------------------------------------------------------------
+
+def _prod_text(text: str) -> str:
+    """Redact before shortening. Keep each result on one printable line."""
+    try:
+        text = redact_text(text)
+    except ValueError:  # malformed URL
+        return "[REDACTED]"
+    text = re.sub(r"(?i)\bbearer\s+\S+", "Bearer [REDACTED]", text)
+    return " ".join(text.encode("utf-8", "replace").decode().split())
+
+
+def _read_prod_config(path: Path) -> list[dict]:
+    config = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(config, dict) or config.get("schema") != "jcv.ha-pending.prod-checks/v1":
+        raise ValueError
+    repos = config.get("repos")
+    if not isinstance(repos, list) or not repos:
+        raise ValueError
+    seen = set()
+    for entry in repos:
+        if not isinstance(entry, dict) or "argv" not in entry:
+            raise ValueError
+        repo, argv = entry.get("repo"), entry["argv"]
+        if not isinstance(repo, str) or not repo.strip() or repo in seen:
+            raise ValueError
+        seen.add(repo)
+        if argv is not None and (
+            not isinstance(argv, list) or not argv or not all(isinstance(arg, str) for arg in argv)
+        ):
+            raise ValueError
+    return repos
+
+
+def _capture_prod_output(proc: subprocess.Popen, deadline: float) -> tuple[bytes, str]:
+    # Drain both pipes together. Do not reap the leader while a descendant
+    # might still hold a pipe open: its process group must remain addressable.
+    stdout = bytearray()
+    stderr = bytearray()
+    truncated = False
+    with selectors.DefaultSelector() as selector:
+        selector.register(proc.stdout, selectors.EVENT_READ)
+        selector.register(proc.stderr, selectors.EVENT_READ)
+        while selector.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError
+            for key, _ in selector.select(remaining):
+                is_output = key.fileobj is proc.stdout
+                # One extra byte distinguishes overflow from EOF at exactly 64 KiB.
+                size = PROD_STDOUT_LIMIT + 1 - len(stdout) if is_output else 8192
+                chunk = os.read(key.fd, size)
+                if not chunk:
+                    selector.unregister(key.fileobj)
+                elif is_output:
+                    if len(stdout) + len(chunk) > PROD_STDOUT_LIMIT:
+                        raise ValueError("stdout 超過 64 KiB")
+                    stdout.extend(chunk)
+                else:
+                    stderr.extend(chunk)
+                    # Keep enough context to redact before taking the last 200 characters.
+                    if len(stderr) > 65536:
+                        del stderr[:-32768]
+                        truncated = True
+    proc.wait(timeout=max(0, deadline - time.monotonic()))
+    diagnostic = stderr.decode("utf-8", "replace")
+    if truncated:
+        # The first word may be the suffix of a credential or URL.
+        diagnostic = re.sub(r"^\S*", "", diagnostic)
+    return bytes(stdout), _prod_text(diagnostic)[-200:]
+
+
+def _run_prod_command(argv: list[str], deadline: float) -> bytes:
+    if not os.path.isabs(argv[0]):
+        raise ValueError("執行檔須為絕對路徑")
+    if not os.path.isfile(argv[0]):
+        raise ValueError("找不到執行檔")
+    env = {
+        "HOME": str(Path.home()), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+        "TZ": "Asia/Taipei", "LANG": "en_US.UTF-8",
+    }
+    with subprocess.Popen(
+        argv, shell=False, cwd="/", env=env, start_new_session=True,
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    ) as proc:
+        try:
+            output, tail = _capture_prod_output(proc, deadline)
+        finally:
+            if proc.returncode is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        if proc.returncode:
+            reason = f"結束碼 {proc.returncode}"
+            if tail:
+                reason += "：" + tail[-(199 - len(reason)):]
+            raise ValueError(reason)
+        return output
+
+
+def _prod_date(value: object) -> bool:
+    if not isinstance(value, str) or not re.fullmatch(
+        r"\d{4}-\d\d-\d\d(?:[T ]\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d)?)?", value
+    ):
+        return False
+    try:
+        datetime.fromisoformat(value.removesuffix("Z"))
+        return True
+    except ValueError:
+        return False
+
+
+def _parse_prod_output(output: bytes, repo: str) -> list[dict]:
+    try:
+        data = json.loads(output.decode("utf-8"))
+    except (ValueError, RecursionError):
+        raise ValueError("stdout 不是有效的 UTF-8 JSON 物件") from None
+    if not isinstance(data, dict):
+        raise ValueError("stdout 不是 JSON 物件")
+    if data.get("schema") != "jcv.prod-check/v1":
+        raise ValueError("schema 不符")
+    if data.get("repo") != repo:
+        raise ValueError("repo 名稱不符")
+    if not _prod_date(data.get("checked_at")):
+        raise ValueError("checked_at 缺漏或格式錯誤")
+    if not isinstance(data.get("items"), list):
+        raise ValueError("items 不是陣列")
+
+    items = []
+    seen = set()
+    fields = ("id", "name", "status", "latest", "expected", "detail")
+    for raw in data["items"]:
+        if not isinstance(raw, dict) or not all(field in raw for field in fields):
+            raise ValueError("item 缺少必要欄位")
+        item = {field: raw[field] for field in fields}
+        if not all(isinstance(item[k], str) for k in ("id", "name", "status", "detail")):
+            raise ValueError("item 欄位型別錯誤")
+        if item["status"] not in PROD_STATUS:
+            raise ValueError("item status 不符")
+        if not re.fullmatch(r"[a-z0-9-]{1,40}", item["id"]) or item["id"] in seen:
+            raise ValueError("item id 格式錯誤或重複")
+        seen.add(item["id"])
+        if not item["name"].strip() or len(item["name"]) > 30:
+            raise ValueError("item name 格式錯誤")
+        for key in ("latest", "expected"):
+            if item[key] is not None and not _prod_date(item[key]):
+                raise ValueError(f"item {key} 格式錯誤")
+        item["name"] = _prod_text(item["name"])
+        item["detail"] = _prod_text(item["detail"])[:200]
+        items.append(item)
+    return items
+
+
+def run_prod_checks(path: Path) -> dict:
+    try:
+        repos = _read_prod_config(path)
+    except (ValueError, OSError, RecursionError):
+        return {"error": "正式機檢查設定讀不到", "repos": [], "total": 1, "abnormal": 1}
+
+    deadline = time.monotonic() + PROD_TOTAL_TIMEOUT
+    results = []
+    for entry in repos:
+        repo, argv = entry["repo"], entry["argv"]
+        start = time.monotonic()
+        items = []
+        reason = None
+        if argv is None:
+            status = "not_provided"
+        elif start >= deadline:
+            status, reason = "skipped", "未執行（總時間用完）"
+        else:
+            status = "failed"
+            try:
+                output = _run_prod_command(argv, min(deadline, start + PROD_TIMEOUT))
+                items = _parse_prod_output(output, repo)
+                status = "ok"
+            except (TimeoutError, subprocess.TimeoutExpired):
+                reason = "逾時"
+            except (OSError, subprocess.SubprocessError):
+                reason = "無法執行檢查程式"
+            except ValueError as exc:
+                reason = _prod_text(str(exc))[:200]
+        abnormal = sum(item["status"] != "ok" for item in items)
+        results.append({
+            "repo": _prod_text(repo), "status": "abnormal" if abnormal else status,
+            "total": len(items), "abnormal": abnormal, "items": items, "reason": reason,
+        })
+    return {
+        "repos": results,
+        "total": sum(r["total"] for r in results),
+        "abnormal": sum(r["abnormal"] for r in results),
+    }
+
+
+def format_prod_checks(report: dict) -> str:
+    total, abnormal = report["total"], report["abnormal"]
+    failures = []
+    missing = []
+    lines = ["## 正式機異常"]
+    if report.get("error"):
+        lines.append(report["error"])
+    for result in report["repos"]:
+        repo = result["repo"]
+        for item in result["items"]:
+            if item["status"] != "ok":
+                lines.append(
+                    f"{repo}｜{item['name']}｜{PROD_STATUS[item['status']]}｜"
+                    f"最新 {item['latest'] or '—'}／應為 {item['expected'] or '—'}｜{item['detail']}"
+                )
+        if result["status"] == "not_provided":
+            missing.append(f"{repo} 尚未提供檢查")
+        elif result["status"] in ("failed", "skipped"):
+            failures.append(f"{repo} 檢查失敗：{result['reason']}")
+    if not abnormal and not failures and not missing:
+        return f"正式機 {total} 項全部正常"
+    lines.extend(failures)
+    lines.extend(missing)
+    lines.append(
+        f"正式機 {total} 項：異常 {abnormal}、正常 {total - abnormal}；"
+        f"檢查失敗 {len(failures)} 個 repo、尚未提供 {len(missing)} 個 repo"
+    )
+    return "\n".join(lines)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Read-only HA-inbox pending rulings lister (stdlib only)"
@@ -1095,6 +1332,9 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Run built-in synthetic fixture self-test (does not read HA-inbox.md)",
     )
+    parser.add_argument("--prod-checks", type=Path, default=DEFAULT_PROD_CHECKS,
+                        help=f"Repo check configuration (default: {DEFAULT_PROD_CHECKS})")
+    parser.add_argument("--no-prod-checks", action="store_true", help="Skip repo checks entirely")
     args = parser.parse_args(argv)
 
     if args.self_test:
@@ -1120,6 +1360,7 @@ def main(argv: list[str] | None = None) -> int:
     classified = res["classified"]
     assert isinstance(classified, dict)
 
+    prod_checks = None if args.no_prod_checks else run_prod_checks(args.prod_checks)
     if args.json:
         payload = {
             "ok": True,
@@ -1132,9 +1373,13 @@ def main(argv: list[str] | None = None) -> int:
             "waiting_owner": [_serialize_item(it, now_dt) for it in classified["waiting_owner"]],
             "replied_count": len(classified["replied"]),
         }
+        if prod_checks is not None:
+            payload["prod_checks"] = prod_checks
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
 
+    if prod_checks is not None:
+        print(format_prod_checks(prod_checks), end="\n\n")
     print(
         format_report(
             classified,

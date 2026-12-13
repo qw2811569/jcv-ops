@@ -311,6 +311,7 @@ class HaPendingUnitTests(unittest.TestCase):
                     str(inbox),
                     "--now",
                     "2026-12-12T10:00:00+08:00",
+                    "--no-prod-checks",
                     "--json",
                 ],
                 capture_output=True,
@@ -321,6 +322,7 @@ class HaPendingUnitTests(unittest.TestCase):
             self.assertEqual(before, _file_sha256(inbox))
             out = json.loads(proc2.stdout)
             self.assertTrue(out["ok"])
+            self.assertNotIn("prod_checks", out)
             self.assertEqual(len(out["pending"]), 1)
             self.assertEqual(out["pending"][0]["time"], "2026-12-12 08:00")
 
