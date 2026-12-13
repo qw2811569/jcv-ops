@@ -59,8 +59,8 @@ class ProdCheckTests(unittest.TestCase):
         write(p["episodes"] / "ep99/published.mp3", "", NOW - timedelta(days=1))
         write(p["transcripts"] / "ep99.txt", "")
         for key in ("main-ci-red", "deploy-drift"):
-            write(p[key] / "old", "", NOW - timedelta(days=1))
-            write(p[key] / "new", "")
+            write(p[key], dict(status="ok", received_at=NOW.isoformat(), summary="MacBook",
+                               consecutive_failures=0, interval_seconds=3300), NOW - timedelta(days=1))
 
     def items(self, now=NOW):
         return {i["id"]: i for i in check.report(self.paths, now)["items"]}
@@ -240,14 +240,13 @@ class ProdCheckTests(unittest.TestCase):
         write(p["transcripts"] / "ep100.txt", "")
         self.assertEqual(self.items(NOW + timedelta(days=1))["transcripts"]["status"], "ok")
 
-    def test_monitor_latest_regular_file(self):
+    def test_monitor_latest_receipt_ignores_mtime(self):
         for key in ("main-ci-red", "deploy-drift"):
-            (self.paths[key] / "subdir").mkdir()
             self.assertEqual(self.items(NOW + timedelta(hours=2))[key]["status"], "ok")
             i = self.items(NOW + timedelta(hours=2, seconds=1))[key]
             self.assertEqual(i["status"], "stale")
             self.assertEqual(i["latest"], NOW.isoformat())
-            self.assertIn("mac-mini 的 ops-monitor 還沒啟用，MacBook 上的實況讀不到", i["detail"])
+            self.assertIn("MacBook", i["detail"])
 
 
 if __name__ == "__main__":
