@@ -5,12 +5,11 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
-import re
 import secrets
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from monitor_summary import PRIVATE, safe_summary
+from monitor_summary import rk_current_error, safe_summary
 
 DIRECTORY = Path("/Volumes/JCV-Projects/runtime/jcv-ops/state/macbook-monitors")
 NAMES = ("main-ci-red", "deploy-drift")
@@ -31,12 +30,8 @@ def validate_versions(versions):
     if not isinstance(rk, dict) or rk.keys() != {"current", "error"}:
         raise ValueError("invalid rk fields")
     current, error = rk["current"], rk["error"]
-    if current is not None:
-        # Use the summary redactor's pattern without normalizing or truncating the link.
-        if (not isinstance(current, str) or len(current) > 300
-                or re.search(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", current) or PRIVATE.search(current)):
-            raise ValueError("invalid rk current")
-        current.encode("utf-8")
+    if current is not None and (not isinstance(current, str) or rk_current_error(current)):
+        raise ValueError("invalid rk current")
     if error is not None:
         if not isinstance(error, str) or len(error) > 200:
             raise ValueError("invalid rk error")

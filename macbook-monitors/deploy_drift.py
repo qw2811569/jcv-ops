@@ -14,6 +14,7 @@ from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from monitor_common import JOBS, interval, record, remote
+from monitor_summary import rk_current_error
 
 COMPARE = {"portfolio-dashboard", "jcv-courses", "jcv-ops"}
 ERRORS = (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, RecursionError, OverflowError)
@@ -110,10 +111,12 @@ def check(grace):
 
 def rk_version(path):
     try:
-        return {"current": os.readlink(path), "error": None}
+        current = os.readlink(path)
     except OSError as exc:
         reason = "not a symlink" if exc.errno == errno.EINVAL else errno.errorcode.get(exc.errno, "OSError")
         return {"current": None, "error": reason}
+    error = rk_current_error(current)
+    return {"current": None if error else current, "error": error}
 
 
 def main():
