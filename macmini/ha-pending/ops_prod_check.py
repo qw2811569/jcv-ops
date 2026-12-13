@@ -11,6 +11,10 @@ import re
 import stat
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ops_heartbeat
+from monitor_summary import safe_summary
+
 PATHS = {
     "cd_log": "/Volumes/JCV-Projects/runtime/_cd/logs/cd-puller.log",
     "cd_err": "/Volumes/JCV-Projects/runtime/_cd/logs/cd-puller.err.log",
@@ -28,14 +32,13 @@ PATHS = {
     "zshenv": "~/.zshenv",
     "episodes": "/Volumes/JCV-Projects/runtime/jcv-podcast/podcast",
     "transcripts": "/Volumes/JCV-Projects/tools/prod-requests/out/transcripts-backfill",
-    "main-ci-red": "/Volumes/JCV-Projects/runtime/jcv-ops/state/main-ci-red",
-    "deploy-drift": "/Volumes/JCV-Projects/runtime/jcv-ops/state/deploy-drift",
+    "main-ci-red": str(ops_heartbeat.DIRECTORY / "main-ci-red.json"),
+    "deploy-drift": str(ops_heartbeat.DIRECTORY / "deploy-drift.json"),
 }
 PROGRAMS = {"podcast-login": "set_podcast_password.py", "ha-pending": "ha_pending.py"}
 AUDIO = "published.mp3"
 TAIPEI = timezone(timedelta(hours=8))
 HEARTBEAT = timedelta(minutes=45)
-MONITOR_NOTE = "mac-mini 的 ops-monitor 還沒啟用，MacBook 上的實況讀不到。"
 
 
 def parse_time(value, default_tz=timezone.utc):
@@ -261,18 +264,28 @@ def transcript_check(episodes, transcripts, now):
     return item(key, name, "stale" if late else "ok", f"{episode} 發布後{reason}。{limit}", published, deadline)
 
 
-def monitor_check(key, name, directory, now):
-    latest = None
+def monitor_check(key, name, path, now):
+    data = read_object(path)
+    at = parse_time(data.pop("received_at", None))
+    if at is None:
+        return item(key, name, "empty", "缺少有效的 MacBook 回報時間")
     try:
-        with os.scandir(directory) as entries:
-            for entry in entries:
-                info = regular(Path(entry.path))
-                if info and (latest is None or info.st_mtime > latest):
-                    latest = info.st_mtime
-    except OSError:
-        latest = None
-    at = datetime.fromtimestamp(latest, TAIPEI) if latest is not None else None
-    return freshness(key, name, at, now - timedelta(hours=2), note=MONITOR_NOTE)
+        ops_heartbeat.validate(data)
+        expected = now - timedelta(seconds=2 * data["interval_seconds"] + 600)
+    except (ValueError, OverflowError):
+        return item(key, name, "empty", "MacBook 回報格式錯誤", at)
+    failures = data["consecutive_failures"]
+    status = data["status"]
+    reason = f"連續失敗 {failures} 次" if status == "fail" else status
+    if at < expected:
+        result, reason = "stale", "回報過期，" + reason
+    elif status == "drift":
+        result = "stale"
+    elif status == "fail" and failures >= 2:
+        result = "log_error"
+    else:
+        result = "ok"
+    return item(key, name, result, reason + "。" + safe_summary(data["summary"]), at, expected)
 
 
 def report(paths, now):
@@ -298,7 +311,7 @@ def report(paths, now):
         cache_check(paths["zshenv"]),
         transcript_check(paths["episodes"], paths["transcripts"], now),
         monitor_check("main-ci-red", "主分支 CI 紅燈監看", paths["main-ci-red"], now),
-        monitor_check("deploy-drift", "看板版本落後監看", paths["deploy-drift"], now),
+        monitor_check("deploy-drift", "正式版落後監看", paths["deploy-drift"], now),
     ]
     return {"schema": "jcv.prod-check/v1", "repo": "jcv-ops", "checked_at": iso(now), "items": items}
 

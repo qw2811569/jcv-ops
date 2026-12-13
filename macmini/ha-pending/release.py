@@ -20,7 +20,8 @@ import secrets
 import shutil
 import sys
 
-RELEASE_FILES = ("ha_pending.py", "ops_prod_check.py", "release.py")
+RELEASE_FILES = ("ha_pending.py", "ops_prod_check.py", "ops_prod_versions.py",
+                 "ops_heartbeat.py", "monitor_summary.py", "release.py")
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 

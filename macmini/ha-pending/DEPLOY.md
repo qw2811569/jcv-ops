@@ -70,6 +70,8 @@ stdout 回傳一個 `jcv.prod-check/v1` JSON。檢查完成回傳 0，異常看�
 - **不可變程式目錄**：`/Volumes/JCV-Projects/runtime/jcv-ops/ha-pending/releases/<sha>/`（由 `current` symlink 原子切換），僅含：
   - `ha_pending.py`
   - `ops_prod_check.py`
+  - `ops_prod_versions.py`（唯讀版本查詢）
+  - `ops_heartbeat.py`（只供 MacBook 透過 SSH 寫回報）與 `monitor_summary.py`（摘要遮罩）
   - `release.py`（`preflight` / `prepare` / `activate` / `verify`，僅用 `/usr/bin/python3 -I -B` 標準函式庫）
   - `SHA256SUMS`
 - **Healthcheck**：`/usr/bin/python3 -I -B {current_link}/ha_pending.py --self-test`（只測內建樣本，不碰真實 `HA-inbox.md`）
