@@ -1082,10 +1082,15 @@ def run_self_test() -> dict[str, object]:
 
 def _prod_text(text: str) -> str:
     """Redact before shortening. Keep each result on one printable line."""
-    # Treat '_' as a key separator (e.g. access_token). Match quoted values
-    # including escaped quotes before applying the inbox redactor.
+    # Headers may contain several space- or semicolon-separated credentials.
     text = re.sub(
-        r"""(?i)(?<![a-z0-9])(token|secret|password|passwd|api[_-]?key|access[_-]?key|bearer)["']?\s*[:=：＝]\s*"""
+        r"""(?i)(authorization|cookie|credentials?)["']?[ \t]*[:=：＝][^\r\n]*""",
+        r"\1 [REDACTED]", text,
+    )
+    # Match key suffixes so access_token and accessToken are both covered.
+    # Consume escaped quotes before applying the inbox redactor.
+    text = re.sub(
+        r"""(?i)(token|secret|password|passwd|pwd|api[_-]?key|access[_-]?key|bearer|session(?:[_-]?id)?)["']?\s*[:=：＝]\s*"""
         r"""(?:"(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.)*(?:'|$)|[^\s｜,;，；）)]+)""",
         r"\1=[REDACTED]", text, flags=re.DOTALL,
     )
@@ -1094,6 +1099,7 @@ def _prod_text(text: str) -> str:
         text = redact_text(text)
     except ValueError:  # malformed URL
         return "[REDACTED]"
+    text = re.sub(r"[\x00-\x1f\x7f]", " ", text)
     return " ".join(text.encode("utf-8", "replace").decode().split())
 
 
@@ -1157,8 +1163,9 @@ def _capture_prod_output(proc: subprocess.Popen, deadline: float) -> tuple[bytes
     proc.wait(timeout=max(0, deadline - time.monotonic()))
     diagnostic = stderr.decode("utf-8", "replace")
     if truncated:
-        # The first word may be the suffix of a credential or URL.
-        diagnostic = re.sub(r"^\S*", "", diagnostic)
+        # Never expose the remainder of a header or quoted value whose key
+        # was discarded. Redact the entire partial line.
+        diagnostic = "[REDACTED]\n" + diagnostic.partition("\n")[2]
     return bytes(stdout), _prod_text(diagnostic)[-200:]
 
 
@@ -1197,7 +1204,10 @@ def _prod_date(value: object) -> bool:
     ):
         return False
     try:
-        datetime.fromisoformat(value.removesuffix("Z"))
+        # Python 3.9 accepts only 3 or 6 fractional digits. Normalize for
+        # validation only, keeping the original precision in both reports.
+        normalized = re.sub(r"\.(\d+)", lambda m: "." + m[1][:6].ljust(6, "0"), value)
+        datetime.fromisoformat(normalized.removesuffix("Z"))
         return True
     except ValueError:
         return False
@@ -1218,6 +1228,8 @@ def _parse_prod_output(output: bytes, repo: str) -> list[dict]:
         raise ValueError("checked_at 缺漏或格式錯誤")
     if not isinstance(data.get("items"), list):
         raise ValueError("items 不是陣列")
+    if not data["items"]:
+        raise ValueError("items 為空，沒有檢查項目")
 
     items = []
     seen = set()

@@ -417,7 +417,7 @@ class ProdCheckTests(unittest.TestCase):
 
     def test_nonzero_and_stderr_tail(self):
         self._configure(demo=self._script(
-            "sys.stderr.write('discard ' * 20000 + 'Bearer hidden ' + json.dumps({'password': 'hidden'})"
+            "sys.stderr.write('discard\\n' * 20000 + 'Bearer hidden ' + json.dumps({'password': 'hidden'})"
             " + ' token=' + 'hidden' * 100 + ' 末尾')\n"
             "sys.exit(7)"
         ))
@@ -429,17 +429,38 @@ class ProdCheckTests(unittest.TestCase):
         self.assertLessEqual(len(result["reason"]), 200)
 
     def test_prefixed_keys_are_masked_in_both_reports(self):
-        diagnostic = 'access_token=synthetic_marker DB_PASSWORD=synthetic_marker '
-        diagnostic += json.dumps({"client_secret": 'quoted "value" synthetic_marker'})
-        payload = self._payload("stale")
-        payload["items"][0]["detail"] = diagnostic
-        self._configure(
-            demo=self._script(f"print(json.dumps({payload!r}))"),
-            broken=self._script(f"sys.stderr.write({diagnostic!r})\nsys.exit(1)"),
-        )
-        for output in (self._cli(), self._cli("--json")):
-            self.assertNotIn("synthetic_marker", output)
-            self.assertEqual(output.count("[REDACTED]"), 6)
+        for diagnostic in (
+            'access_token=synthetic_marker DB_PASSWORD=synthetic_marker '
+            + json.dumps({"client_secret": 'quoted "value" synthetic_marker'}),
+            '{"accessToken": "synthetic_marker"} clientSecret=synthetic_marker dbPassword: synthetic_marker',
+            'APITOKEN=synthetic_marker\nAuthorization: Basic synthetic_marker\nCookie: session=synthetic_marker',
+        ):
+            with self.subTest(diagnostic=diagnostic):
+                payload = self._payload("stale")
+                payload["items"][0]["detail"] = diagnostic
+                self._configure(
+                    demo=self._script(f"print(json.dumps({payload!r}))"),
+                    broken=self._script(f"sys.stderr.write({diagnostic!r})\nsys.exit(1)"),
+                )
+                for output in (self._cli(), self._cli("--json")):
+                    self.assertNotIn("synthetic_marker", output)
+                    self.assertEqual(output.count("[REDACTED]"), 6)
+
+    def test_large_stderr_does_not_expose_partial_header(self):
+        self._configure(demo=self._script(
+            "sys.stderr.write('Cookie: ' + 'x ' * 40000 + 'synthetic_marker\\n末尾')\nsys.exit(1)"
+        ))
+        reason = self._report()["repos"][0]["reason"]
+        self.assertNotIn("synthetic_marker", reason)
+        self.assertTrue(reason.endswith("末尾"))
+
+    def test_iso_fraction_precision_is_preserved(self):
+        payload = self._payload("ok")
+        payload["checked_at"] = "2026-01-01T00:00:00.5+08:00"
+        timestamp = "2026-01-01T00:00:00.123456789Z"
+        payload["items"][0]["latest"] = timestamp
+        self._configure(demo=self._script(f"print(json.dumps({payload!r}))"))
+        self.assertEqual(self._report()["repos"][0]["items"][0]["latest"], timestamp)
 
     def test_malformed_outputs_fail_whole_repo(self):
         good = self._payload("ok")
@@ -448,6 +469,7 @@ class ProdCheckTests(unittest.TestCase):
         for payload, expected in [
             ([], "JSON"), (dict(good, schema="wrong"), "schema"),
             (dict(good, repo="other"), "repo"), (dict(good, items={}), "items"),
+            (dict(good, items=[]), "items"),
             (incomplete, "欄位"), (self._payload("unknown"), "status"),
             (self._payload([]), "型別"), (dict(good, items=good["items"] * 2), "id"),
         ]:
@@ -485,7 +507,7 @@ class ProdCheckTests(unittest.TestCase):
             "else:\n"
             "    os._exit(0)\n"
         ))
-        with mock.patch.object(hp, "PROD_TIMEOUT", 1):
+        with mock.patch.object(hp, "PROD_TIMEOUT", 2):
             result = self._report()["repos"][0]
         self.assertEqual(result["reason"], "逾時")
         child = int(pid_file.read_text())

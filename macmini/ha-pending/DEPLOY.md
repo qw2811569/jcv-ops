@@ -35,9 +35,11 @@ t8 維護 `/Volumes/JCV-Projects/runtime/jcv-ops/ha-pending/prod-checks.json`。
 - 停用單一 repo 時將 `argv` 改回 `null`。報告會列為「尚未提供檢查」。設定檔缺漏、格式錯誤或清單為空會顯示「正式機檢查設定讀不到」，計一項異常。
 - 按設定順序執行，不經 shell。工作目錄為 `/`，標準輸入接 `/dev/null`。只傳入 `HOME`、`PATH=/usr/bin:/bin:/usr/sbin:/sbin`、`TZ=Asia/Taipei`、`LANG=en_US.UTF-8`。
 - 每支最多 60 秒，整批共用 300 秒。逾時會終止整個程序群組。總時間耗盡後，剩餘指令標示「未執行（總時間用完）」，計入檢查失敗。
-- 每支 stdout 只接受一個 UTF-8 JSON 物件，上限 64 KiB。非零結束碼、超量或不合契約會列為檢查失敗。stderr 遮罩後只取末尾 200 字，原因和項目說明各限 200 字。
+- 每支 stdout 只接受一個 UTF-8 JSON 物件，上限 64 KiB。非零結束碼、超量、空的 `items` 或不合契約會列為檢查失敗。stderr 遮罩後只取末尾 200 字，原因和項目說明各限 200 字。超長診斷若截斷一行，該行殘段一律遮罩。
 
-文字報告先列異常項目，再列檢查失敗和未提供的 repo。全部正常時只顯示一行。日期不適用時以 `—` 表示。JSON 的 `prod_checks.repos` 依設定順序保留各 repo 的 `status`、完整 `items`、`total`、`abnormal` 和 `reason`。設定錯誤見 `prod_checks.error`。正式機異常或檢查失敗不改變原有結束碼，HA 仍可讀取待裁清單。
+工具成功讀取 inbox 後才會執行檢查。inbox 不存在時仍以結束碼 `2` 返回。正式機異常或檢查失敗不改變原有結束碼，HA 仍可讀取待裁清單。
+
+文字報告先列異常項目，再列檢查失敗和未提供的 repo。全部正常時只顯示一行。日期不適用時以 `—` 表示。JSON 的 `prod_checks.repos` 依設定順序保留各 repo 的 `status`、完整 `items`、`total`、`abnormal` 和 `reason`。設定錯誤見 `prod_checks.error`。
 
 ---
 
