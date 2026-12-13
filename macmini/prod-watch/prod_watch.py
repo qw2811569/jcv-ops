@@ -406,7 +406,7 @@ def _require_hygiene_list(hygiene_cfg, key):
     return val
 
 
-def _issues_from_active(prev_active_issues, exclude_keys=("hygiene:scan_stale", "hygiene:config_error")):
+def _issues_from_active(prev_active_issues, exclude_keys=("hygiene:scan_stale", "hygiene:config_error", "hygiene:auto_clean")):
     out = []
     if not isinstance(prev_active_issues, dict):
         return out
@@ -1213,6 +1213,27 @@ def _clean_rule(rule, report, now, check_time, select_item, deferred, trigger_de
     return False
 
 
+def _read_auto_clean_state(path, signature):
+    try:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise OSError("auto-clean-state.json is not a regular file")
+        saved = read_regular_json(path)
+    except FileNotFoundError:
+        return {}, {}
+    if not isinstance(saved, dict) or not isinstance(saved.get("last_clean_at"), dict):
+        raise ValueError("invalid last_clean_at")
+    cooldowns = saved["last_clean_at"]
+    if any(parse_iso_utc(stamp) is None for stamp in cooldowns.values()):
+        raise ValueError("invalid cooldown timestamp")
+    deferred = saved.get("deferred", {}) if saved.get("rules_hash") == signature else {}
+    if not isinstance(deferred, dict) or any(
+        not isinstance(paths, list) or any(not isinstance(item, str) for item in paths)
+        for paths in deferred.values()
+    ):
+        raise ValueError("invalid deferred paths")
+    return cooldowns, {name: set(paths) for name, paths in deferred.items()}
+
+
 def _auto_clean(config, state_dir, now, monotonic_fn, statvfs_fn, ismount_fn, plan=False):
     hygiene = config.get("hygiene") or {}
     cfg = hygiene.get("auto_clean")
@@ -1264,24 +1285,6 @@ def _auto_clean(config, state_dir, now, monotonic_fn, statvfs_fn, ismount_fn, pl
         cooldowns = {}
         deferred = {}
         signature = _hygiene_config_hash({"rules": cfg["rules"]}) if rules else None
-        if receipt is not None:
-            try:
-                saved = read_regular_json(cooldown_path)
-            except FileNotFoundError:
-                saved = {}
-            if not isinstance(saved, dict):
-                raise ValueError("invalid auto-clean-state.json")
-            cooldowns = saved.get("last_clean_at", {})
-            if not isinstance(cooldowns, dict) or any(parse_iso_utc(stamp) is None for stamp in cooldowns.values()):
-                raise ValueError("invalid auto-clean-state.json")
-            if saved.get("rules_hash") == signature:
-                saved_deferred = saved.get("deferred", {})
-                if not isinstance(saved_deferred, dict) or any(
-                    not isinstance(paths, list) or any(not isinstance(path, str) for path in paths)
-                    for paths in saved_deferred.values()
-                ):
-                    raise ValueError("invalid auto-clean-state.json")
-                deferred = {name: set(paths) for name, paths in saved_deferred.items()}
 
         def save_runtime_state():
             state_dir.mkdir(parents=True, exist_ok=True)
@@ -1290,6 +1293,20 @@ def _auto_clean(config, state_dir, now, monotonic_fn, statvfs_fn, ismount_fn, pl
                 "rules_hash": signature,
                 "deferred": {name: sorted(paths) for name, paths in deferred.items() if paths},
             })
+
+        if receipt is not None:
+            try:
+                cooldowns, deferred = _read_auto_clean_state(cooldown_path, signature)
+            except (ValueError, OverflowError, RecursionError) as exc:
+                suffix = now.strftime("%Y%m%dT%H%M%S%fZ") + "-" + secrets.token_hex(4)
+                backup = cooldown_path.with_name(f"{cooldown_path.name}.corrupt-{suffix}")
+                # Preserve the original inode before atomically replacing the state.
+                os.link(cooldown_path, backup, follow_symlinks=False)
+                report["errors"].append(f"{backup.name}: quarantined invalid auto-clean state ({exc})")
+                report["error_count"] += 1
+                # Lost timestamps cannot prove that a rule is outside its cooldown.
+                cooldowns = {rule["name"]: now.isoformat() for rule in rules}
+                save_runtime_state()
 
         largest = []
         attempted = set()
@@ -1394,11 +1411,15 @@ def _auto_clean(config, state_dir, now, monotonic_fn, statvfs_fn, ismount_fn, pl
         report["errors"].append(f"auto_clean: {type(exc).__name__}: {exc}")
         report["error_count"] += 1
 
-    report["error_count"] += len(config_errors) + sum(row["error_count"] for row in report["rules"])
-    report["errors"] = (config_errors + report["errors"] + [
+    runtime_errors = (report["errors"] + [
         msg for row in report["rules"] for msg in row["errors"]
     ])[:MAX_HYGIENE_ERRORS]
+    report["error_count"] += len(config_errors) + sum(row["error_count"] for row in report["rules"])
+    report["errors"] = (config_errors + runtime_errors)[:MAX_HYGIENE_ERRORS]
     if not plan:
+        if runtime_errors:
+            issues.append(make_issue("hygiene:auto_clean_error", "hygiene",
+                                     f"自動清執行錯誤：{runtime_errors[0]}", "；".join(runtime_errors)))
         if config_errors:
             issues.append(make_issue("hygiene:auto_clean_config_error", "hygiene",
                                      "自動清設定錯誤", "；".join(config_errors)))
@@ -1636,23 +1657,36 @@ def _growth_scan(roots, ignores, rules, state, now, window, threshold, check_tim
         frames.clear()
 
 
+def _deepest_growth_issues(alerts):
+    deepest = []
+    covered_parents = set()
+    for name in sorted(alerts, key=lambda name: len(Path(name).parts), reverse=True):
+        path = Path(name)
+        if path not in covered_parents:
+            deepest.append(alerts[name])
+            covered_parents.update(path.parents)
+    return deepest
+
+
 def _growth_watch(hygiene, prior, now, deadline, monotonic_fn, start_scan):
     cfg = hygiene.get("growth_watch")
     if not cfg or (isinstance(cfg, dict) and cfg.get("enabled") is False):
         return None, [], None
 
     report = {"sampled": 0, "pending": False, "errors": []}
+    prior_alerts = {}
     try:
         auto_cfg = hygiene.get("auto_clean")
         # Old totals and alert clues may contain paths now excluded by policy.
         signature = _hygiene_config_hash({
             "growth": cfg, "auto_clean": auto_cfg, "deny": AUTO_CLEAN_DENY, "scan_version": 2,
         })
+        state = prior if isinstance(prior, dict) and prior.get("config_hash") == signature else {}
+        prior_alerts = state.get("alerts", {})
         window = timedelta(hours=_nonnegative_number(cfg.get("window_hours", 24)))
         threshold = _nonnegative_number(cfg.get("alert_growth_gib", 1)) * GIB
-        state = prior if isinstance(prior, dict) and prior.get("config_hash") == signature else {}
         samples = {}
-        alerts = dict(state.get("alerts", {}))
+        alerts = dict(prior_alerts)
         for path, rows in state.get("samples", {}).items():
             rows = [row for row in rows if parse_iso_utc(row[0]) and now - timedelta(days=7) <= parse_iso_utc(row[0]) <= now]
             if rows:
@@ -1681,18 +1715,10 @@ def _growth_watch(hygiene, prior, now, deadline, monotonic_fn, start_scan):
             else:
                 state["progress"] = None
 
-        paths = sorted(alerts, key=lambda name: len(Path(name).parts), reverse=True)
-        deepest = []
-        covered_parents = set()
-        for name in paths:
-            path = Path(name)
-            if path not in covered_parents:
-                deepest.append(alerts[name])
-                covered_parents.update(path.parents)
-        return report, deepest, state
+        return report, _deepest_growth_issues(alerts), state
     except (AttributeError, KeyError, OSError, TypeError, ValueError, OverflowError, RecursionError) as exc:
         report["errors"].append(f"growth_watch: {type(exc).__name__}: {exc}")
-        return report, [], prior
+        return report, _deepest_growth_issues(prior_alerts) if isinstance(prior_alerts, dict) else [], prior
 
 
 def check_hygiene(
@@ -2891,9 +2917,17 @@ def apply_delivery_outcome(
     }
 
 
+def _alert_count(issues):
+    return sum(issue.get("severity") != "info" for issue in issues)
+
+
 def format_alert_message(host_label, now, issues, total_active):
     ts = now.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    lines = [f"[告警] {host_label} 正式機巡檢異常 ({len(issues)} 項新/續報，共 {total_active} 項進行中) @ {ts}"]
+    count = _alert_count(issues)
+    if count:
+        lines = [f"[告警] {host_label} 正式機巡檢異常 ({count} 項新/續報，共 {total_active} 項進行中) @ {ts}"]
+    else:
+        lines = [f"[資訊] {host_label} 正式機巡檢資訊 @ {ts}"]
     for issue in issues:
         prefix = "[資訊] " if issue.get("severity") == "info" else ""
         lines.append(f"- {prefix}{issue['summary']} ({issue['key']})")
@@ -4119,6 +4153,7 @@ def run_once(
     report_skipped(skipped)
 
     all_issues = disk_issues + launchd_issues + http_issues + imap_issues + hygiene_issues + ws_issues
+    issue_count = _alert_count(all_issues)
 
     tg_cfg = config.get("telegram", {})
     tg_env = read_telegram_env(tg_cfg.get("env_file", "~/.config/jcv/portfolio-dashboard/portfolio-runtime.env"))
@@ -4128,8 +4163,8 @@ def run_once(
             "schema": "jcv.prod-watch-check/v1",
             "host": host_label,
             "at_utc": format_iso_utc(now),
-            "ok": len(all_issues) == 0,
-            "issue_count": len(all_issues),
+            "ok": issue_count == 0,
+            "issue_count": issue_count,
             "issues": all_issues,
             "disk": {
                 "volumes": disk_report["volumes"],
@@ -4189,13 +4224,14 @@ def run_once(
         tg_recovery_status = "suppressed" if recoveries_to_send else "none"
     else:
         if alerts_to_send:
-            alert_text = format_alert_message(host_label, now, alerts_to_send, len(all_issues))
+            alert_text = format_alert_message(host_label, now, alerts_to_send, issue_count)
             delivered_alerts, tg_alert_status = _dispatch_telegram(
                 tg_env, tg_cfg, alert_text, telegram_sender
             )
             if desktop_enabled:
+                title = f"{host_label} 正式機告警" if _alert_count(alerts_to_send) else f"[資訊] {host_label} 正式機巡檢資訊"
                 osascript_sender(
-                    f"{host_label} 正式機告警",
+                    title,
                     "；".join(item["summary"] for item in alerts_to_send[:3]),
                 )
 
@@ -4280,10 +4316,10 @@ def run_once(
         "schema": "jcv.prod-watch-run/v1",
         "host": host_label,
         "at_utc": format_iso_utc(now),
-        "ok": len(all_issues) == 0,
+        "ok": issue_count == 0,
         "free_gib": data_vol.get("avail_gib"),
         "used_pct": data_vol.get("used_pct"),
-        "issue_count": len(all_issues),
+        "issue_count": issue_count,
         "issues": [item["key"] for item in all_issues],
         "alerts_due": [item["key"] for item in alerts_to_send],
         "recoveries_due": [item["key"] for item in recoveries_to_send],

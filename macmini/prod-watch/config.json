@@ -313,7 +313,7 @@
         {
           "name": "npm-old",
           "kind": "cache_children",
-          "path": "~/.npm/_cacache",
+          "path": "~/.npm/_cacache/content-v2/sha512",
           "min_idle_hours": 24,
           "mtime_depth": 1
         },
@@ -406,7 +406,13 @@
       ],
       "alert_growth_gib": 1.0,
       "window_hours": 24,
-      "ignore": []
+      "ignore": [
+        {"path": "~/Library/Containers"},
+        {"path": "~/Library/Group Containers"},
+        {"path": "~/Library/Mail"},
+        {"path": "~/Library/Messages"},
+        {"path": "~/Library/Mobile Documents"}
+      ]
     }
   },
   "worker_stuck": {

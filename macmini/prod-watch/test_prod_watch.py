@@ -2135,11 +2135,15 @@ class AutoCleanGrowthTests(unittest.TestCase):
         old = self.old(".npm/cache/old")
         self.config["state_dir"] = str(self.state)
         self.config["telegram"] = {"env_file": str(self.home / "no-env")}
-        self.config["alerting"] = {"desktop_notify": False}
+        desktop = mock.Mock()
+        free = iter((30, 30, 14, 22, 30))
         args = {
             "now": self.now,
-            "statvfs_fn": lambda path: make_statvfs(avail_gib=14),
-            "sample_caches_fn": lambda now, primary_metrics: {"at_utc": PW.format_iso_utc(now)},
+            "statvfs_fn": lambda path: make_statvfs(avail_gib=next(free)),
+            "osascript_sender": desktop,
+            "sample_caches_fn": lambda now, primary_metrics: {
+                "at_utc": PW.format_iso_utc(now), "free_bytes": primary_metrics["avail_bytes"],
+            },
         }
         with mock.patch.object(PW, "check_launchd", return_value=({}, [], {})), \
              mock.patch.object(PW, "check_imap", return_value=({}, [])):
@@ -2147,10 +2151,30 @@ class AutoCleanGrowthTests(unittest.TestCase):
             self.assertTrue(old.exists())
             self.assertFalse(self.receipts.exists())
             self.assertNotIn("auto_clean", checked["hygiene"])
-            scheduled = PW.run_once(self.config, no_notify=True, **args)
+            scheduled = PW.run_once(self.config, **args)
+            cleanup_title = desktop.call_args.args[0]
+            args["now"] += timedelta(minutes=15)
+            with mock.patch.object(PW, "check_hygiene", side_effect=ValueError("scan failed")):
+                failed = PW.run_once(self.config, **args)
+            self.assertEqual(failed["alerts_due"], ["hygiene:config_error"])
+            self.assertEqual(failed["recoveries_due"], [])
+        self.assertTrue(scheduled["ok"])
+        self.assertEqual(scheduled["issue_count"], 0)
+        self.assertIn("[資訊]", cleanup_title)
         self.assertFalse(old.exists())
         self.assertIn("hygiene:auto_clean", scheduled["alerts_due"])
         self.assertEqual(scheduled["hygiene"]["auto_clean"]["rules"][0]["items"], 1)
+
+    def test_format_alert_message_counts_only_alerts(self):
+        info = {"key": "hygiene:auto_clean", "severity": "info", "summary": "完成清理"}
+        error = {"key": "hygiene:auto_clean_error", "summary": "無法讀取剩餘空間"}
+        info_only = PW.format_alert_message("test", self.now, [info], 0)
+        self.assertTrue(info_only.startswith("[資訊]"))
+        mixed = PW.format_alert_message("test", self.now, [info, error], 1)
+        self.assertTrue(mixed.startswith("[告警]"))
+        self.assertIn("1 項新/續報，共 1 項進行中", mixed)
+        self.assertIn("[資訊] 完成清理", mixed)
+        self.assertIn("無法讀取剩餘空間", mixed)
 
     def test_each_real_cleanup_notification_bypasses_hygiene_throttle(self):
         first = self.old(".npm/cache/first")
@@ -2264,7 +2288,9 @@ class AutoCleanGrowthTests(unittest.TestCase):
             self.rule(f"bad-{i}", path) for i, path in enumerate(bad)
         ] + [self.rule("bad-kind", "~/.npm/cache", "anything"),
              self.rule("bad-include", "~/.npm/cache", "stale_children", include=[])]
-        report, issues = self.hygiene()
+        # The sandbox may put the temporary HOME inside a production allowlisted SSD root.
+        with mock.patch.object(PW, "AUTO_CLEAN_ALLOW", [p for p in PW.AUTO_CLEAN_ALLOW if p.startswith("~")]):
+            report, issues = self.hygiene()
         self.assertEqual(report["auto_clean"]["error_count"], len(bad) + 2)
         self.assertTrue(all("config_error" in error for error in report["auto_clean"]["errors"]))
         self.assertIn("hygiene:auto_clean_config_error", issues)
@@ -2493,7 +2519,8 @@ class AutoCleanGrowthTests(unittest.TestCase):
         first = self.old(".npm/cache/first")
         second = self.old(".bun/cache/second")
         self.config["hygiene"]["auto_clean"]["rules"].append(self.rule("bun", "~/.bun/cache"))
-        report, _ = self.hygiene(free=(14, OSError("stat failed")))
+        report, issues = self.hygiene(free=(14, OSError("stat failed")))
+        self.assertIn("hygiene:auto_clean_error", issues)
         self.assertFalse(first.exists())
         self.assertTrue(second.exists())
         self.assertIn("cannot remeasure", report["auto_clean"]["errors"][0])
@@ -2506,10 +2533,73 @@ class AutoCleanGrowthTests(unittest.TestCase):
         self.receipts.parent.mkdir()
         self.receipts.symlink_to(protected)
         before = protected.read_bytes()
-        report, _ = self.hygiene()
+        report, issues = self.hygiene()
+        self.assertIn("hygiene:auto_clean_error", issues)
         self.assertTrue(old.exists())
         self.assertEqual(protected.read_bytes(), before)
         self.assertEqual(report["auto_clean"]["error_count"], 1)
+
+    def test_runtime_error_repeats_only_after_hygiene_throttle(self):
+        old = self.old(".npm/cache/old")
+        _, issues = self.hygiene(free=(OSError("stat failed"),))
+        key = "hygiene:auto_clean_error"
+        self.assertEqual(set(issues), {key})
+        self.assertTrue(old.exists())
+        self.assertFalse(self.receipts.exists())
+        prior = {"active_issues": {key: {"last_notified_utc": PW.format_iso_utc(self.now)}}}
+        for hours, expected in ((6, []), (24, [issues[key]])):
+            alerts, recoveries = PW.evaluate_notifications(
+                prior, list(issues.values()), self.now + timedelta(hours=hours), 21600, 86400,
+            )
+            self.assertEqual(alerts, expected)
+            self.assertEqual(recoveries, [])
+
+    def test_corrupt_state_is_quarantined_rebuilt_and_cleanup_resumes(self):
+        self.state.mkdir()
+        state = self.state / "auto-clean-state.json"
+        old = self.old(".npm/cache/old")
+        for raw in ("{", '{"last_clean_at": {"npm": "invalid"}}'):
+            with self.subTest(raw=raw):
+                state.write_text(raw)
+                _, issues = self.hygiene()
+                self.assertIn("hygiene:auto_clean_error", issues)
+                backups = self.state.glob("auto-clean-state.json.*")
+                self.assertIn(raw, [path.read_text() for path in backups])
+                self.assertIsInstance(json.loads(state.read_text())["last_clean_at"], dict)
+                self.assertTrue(old.exists())
+        _, issues = self.hygiene(free=(14, 22), now=self.now + timedelta(hours=2))
+        self.assertNotIn("hygiene:auto_clean_error", issues)
+        self.assertFalse(old.exists())
+
+    def test_default_npm_plan_selects_only_content_v2_children(self):
+        auto = self.config["hygiene"]["auto_clean"]
+        defaults = PW.load_config(CONFIG_PATH)["hygiene"]["auto_clean"]
+        auto["rules"] = [rule for rule in defaults["rules"] if rule["name"] == "npm-old"]
+        root = ".npm/_cacache"
+        self.old(f"{root}/index-v5/entry")
+        self.old(f"{root}/tmp/entry")
+        leaf = self.old(f"{root}/content-v2/sha512/aa/blob")
+        for directory in (leaf.parent, leaf.parent.parent):
+            os.utime(directory, (leaf.stat().st_mtime,) * 2)
+        report, _ = PW._auto_clean(self.config, None, self.now, lambda: 0, None, os.path.ismount, plan=True)
+        self.assertEqual([item["path"] for item in report["candidates"]], [str(leaf.parent)])
+        self.assertFalse(report["timed_out"])
+
+    def test_default_growth_ignores_tcc_directories_when_scanning_home(self):
+        protected = [self.old(f"Library/{name}/entry") for name in
+                     ("Containers", "Group Containers", "Mail", "Messages", "Mobile Documents")]
+        neighbor = self.old("Library/Mail Archive/entry")
+        self.growth(("~", 1), ("~/Library", 1), ignore=("~/state",))
+        config = self.config["hygiene"]["growth_watch"]
+        config["ignore"].extend(PW.load_config(CONFIG_PATH)["hygiene"]["growth_watch"]["ignore"])
+        self.hygiene(free=(30,))
+        _, issues = self.grow(*protected)
+        self.assertEqual(issues, {})
+        saved, _ = PW.load_hygiene_state(self.state / "hygiene-state.json")
+        samples = saved["growth_watch"]["samples"]
+        self.assertIn(str(neighbor.parent), samples)
+        for item in protected:
+            self.assertNotIn(str(item.parent), samples)
 
     def test_replacement_during_rmtree_is_not_deleted(self):
         child = self.old(".npm/cache/dir/child")
@@ -2671,10 +2761,11 @@ class AutoCleanGrowthTests(unittest.TestCase):
         self.assertEqual(resumed["growth_watch"]["sampled"], 2)
 
     def test_growth_exception_preserves_prior_samples_alerts_and_progress(self):
-        child = self.old("app/logs/events")
-        self.growth(("~/app", 1))
+        child = self.old("app/logs/archive/events")
+        self.growth(("~/app", 2))
         self.hygiene(free=(30,))
-        self.grow(child)
+        _, active = self.grow(child)
+        self.assertEqual(len(active), 1)
         state_path = self.state / "hygiene-state.json"
         saved, _ = PW.load_hygiene_state(state_path)
         prior = saved["growth_watch"]
@@ -2688,7 +2779,12 @@ class AutoCleanGrowthTests(unittest.TestCase):
             raise ValueError("injected scan failure")
 
         with mock.patch.object(PW, "_growth_scan", side_effect=failed_scan):
-            report, _ = self.hygiene(free=(30,), now=self.now + timedelta(hours=12))
+            now = self.now + timedelta(hours=12)
+            report, issues = self.hygiene(free=(30,), now=now)
+        self.assertEqual(issues, active)
+        notified = {key: {"last_notified_utc": PW.format_iso_utc(self.now)} for key in active}
+        self.assertEqual(PW.evaluate_notifications({"active_issues": notified}, list(issues.values()),
+                                                   now, 21600, 86400), ([], []))
         self.assertIn("injected scan failure", report["growth_watch"]["errors"][0])
         after, _ = PW.load_hygiene_state(state_path)
         self.assertEqual(after["growth_watch"], prior)

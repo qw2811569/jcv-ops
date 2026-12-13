@@ -360,7 +360,7 @@ PY
 
 | 規則 | 閒置門檻 | 可重新產生的內容 |
 | --- | ---: | --- |
-| `npm-old` | 24 小時 | `~/.npm/_cacache` 的 npm 套件下載快取，安裝時會重新下載。 |
+| `npm-old` | 24 小時 | 分批清 `~/.npm/_cacache/content-v2/sha512/` 下的雜湊前綴目錄，安裝時會重新下載。`index-v5` 與 `tmp` 保留。 |
 | `pip-old` | 24 小時 | `~/Library/Caches/pip` 的 pip 套件與下載快取，安裝時會重新下載或建置。 |
 | `node-gyp-old` | 24 小時 | `~/Library/Caches/node-gyp` 的 Node 標頭與工具快取，原生模組重建時會重新取得。 |
 | `homebrew-old` | 24 小時 | `~/Library/Caches/Homebrew` 的下載快取，安裝或升級時會重新下載。 |
@@ -377,7 +377,7 @@ PY
 
 ### 正式機更新（由 HA 手動執行）
 
-先用新版程式與新版預設設定預看。此模式略過剩餘空間門檻，仍核對規則與觸發磁碟的檔案系統。JSON 內有候選路徑、分配位元組、掃描錯誤與逾時狀態。
+先確認 JO-15a 已上線，工具快取已導向 SSD，才可啟用實際清理。用新版程式與新版預設設定預看。此模式略過剩餘空間門檻，仍核對規則與觸發磁碟的檔案系統。JSON 內有候選路徑、分配位元組、掃描錯誤與逾時狀態。
 
 ```sh
 cd /Volumes/JCV-Projects/runtime/jcv-ops/prod-watch
@@ -391,7 +391,7 @@ cp -p config.json "config.json.pre-jo15.$(date +%Y%m%d%H%M%S)"
 /usr/bin/python3 -B current/prod_watch.py --auto-clean-plan --config config.json
 ```
 
-等至少一輪觸發門檻的 dry run，讓 t8 讀回 `auto-clean.jsonl` 中標為 `"dry_run": true` 的新收據，核對規則、候選與跳過原因。t8 確認後才把 `dry_run` 改成 `false`，再用 `diff` 讀回。尚未產生 dry-run 收據時維持原設定。
+確認正式設定的 `--auto-clean-plan` 結果為 `"timed_out": false`。若為 `true`，維持 `dry_run: true`，直到預看能在預算內完成。等至少一輪觸發門檻的 dry run，讓 t8 讀回 `auto-clean.jsonl` 中標為 `"dry_run": true` 的新收據，核對規則、候選與跳過原因。t8 確認後才把 `dry_run` 改成 `false`，再用 `diff` 讀回。尚未產生 dry-run 收據時維持原設定。
 
 要退回預看，把 `dry_run` 改回 `true`。要立即停用自動清，把 `auto_clean.enabled` 改為 `false`。要退回 JO-15 之前的設定，從備份還原這兩段，保留其他正式設定的後續變更，再用 `diff` 與 `--check-only` 讀回。
 
