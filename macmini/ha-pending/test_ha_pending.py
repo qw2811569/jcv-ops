@@ -428,6 +428,19 @@ class ProdCheckTests(unittest.TestCase):
         self.assertNotIn("hidden", result["reason"])
         self.assertLessEqual(len(result["reason"]), 200)
 
+    def test_prefixed_keys_are_masked_in_both_reports(self):
+        diagnostic = 'access_token=synthetic_marker DB_PASSWORD=synthetic_marker '
+        diagnostic += json.dumps({"client_secret": 'quoted "value" synthetic_marker'})
+        payload = self._payload("stale")
+        payload["items"][0]["detail"] = diagnostic
+        self._configure(
+            demo=self._script(f"print(json.dumps({payload!r}))"),
+            broken=self._script(f"sys.stderr.write({diagnostic!r})\nsys.exit(1)"),
+        )
+        for output in (self._cli(), self._cli("--json")):
+            self.assertNotIn("synthetic_marker", output)
+            self.assertEqual(output.count("[REDACTED]"), 6)
+
     def test_malformed_outputs_fail_whole_repo(self):
         good = self._payload("ok")
         incomplete = self._payload("ok", "stale")

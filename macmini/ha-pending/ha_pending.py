@@ -1082,9 +1082,11 @@ def run_self_test() -> dict[str, object]:
 
 def _prod_text(text: str) -> str:
     """Redact before shortening. Keep each result on one printable line."""
-    # Also handle quoted fields in JSON diagnostics and HTTP authorization headers.
+    # Treat '_' as a key separator (e.g. access_token). Match quoted values
+    # including escaped quotes before applying the inbox redactor.
     text = re.sub(
-        r"""(?i)\b(token|secret|password|passwd|api[_-]?key|access[_-]?key|bearer)["']?\s*[:=：＝]\s*(["']).*?\2""",
+        r"""(?i)(?<![a-z0-9])(token|secret|password|passwd|api[_-]?key|access[_-]?key|bearer)["']?\s*[:=：＝]\s*"""
+        r"""(?:"(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.)*(?:'|$)|[^\s｜,;，；）)]+)""",
         r"\1=[REDACTED]", text, flags=re.DOTALL,
     )
     text = re.sub(r"(?i)\bbearer\s+\S+", "Bearer [REDACTED]", text)
