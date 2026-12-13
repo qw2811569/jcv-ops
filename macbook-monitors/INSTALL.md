@@ -2,6 +2,12 @@
 
 等 mac-mini 的 ha-pending 換到本次版本、`jcv-ops/state` 實體目錄已存在，且正式機檢查設定已啟用 jcv-ops 再安裝。沿用原本的 SSH 別名、gh 登入和 LaunchAgent。確認原本週期分別是 1800、900 秒；若不同，將下方對應的 `--interval` 設為實際秒數（deploy-drift 可在腳本路徑後追加）。
 
+## 已安裝監看的 MacBook
+
+等 mac-mini 的 ha-pending 支援新欄位後，備份 `~/jcv-jobs/monitor/macbook-monitors/`，依序更新 `monitor_summary.py`、`monitor_common.py`、`deploy_drift.py`，跳過下方首次安裝與 plist 重載步驟。等下一輪回報，確認 `received_at` 已更新，若 `current` 為 `null`，查看 `macbook_versions.rk.error`。
+
+自媒體的正式機檢查從 `/Volumes/JCV-Projects/runtime/jcv-ops/state/macbook-monitors/deploy-drift.json` 讀取 `macbook_versions.rk.current` 和 `received_at`，確認 MacBook 的 rk 版本與回報接收時間。
+
 ## 先在 MacBook 備份和試連
 
 在已合併版本的 jcv-ops repo 根目錄用 zsh 執行。記下印出的備份路徑，另存一份在 `~/jcv-jobs/monitor/jo19-last-backup`。切換失敗直接回退，避免重跑覆蓋備份位置。每段都在子 shell 執行，若有錯誤就停下。

@@ -270,7 +270,7 @@ def monitor_check(key, name, path, now):
     if at is None:
         return item(key, name, "empty", "缺少有效的 MacBook 回報時間")
     try:
-        ops_heartbeat.validate(data)
+        ops_heartbeat.validate(data, key)
         expected = now - timedelta(seconds=2 * data["interval_seconds"] + 600)
     except (ValueError, OverflowError):
         return item(key, name, "empty", "MacBook 回報格式錯誤", at)

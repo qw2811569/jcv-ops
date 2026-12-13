@@ -2,7 +2,9 @@
 """Compare the deployed revisions from mac-mini with GitHub branch heads."""
 import argparse
 from datetime import datetime, timezone
+import errno
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -12,6 +14,7 @@ from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from monitor_common import JOBS, interval, record, remote
+from monitor_summary import rk_current_error
 
 COMPARE = {"portfolio-dashboard", "jcv-courses", "jcv-ops"}
 ERRORS = (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, RecursionError, OverflowError)
@@ -106,15 +109,27 @@ def check(grace):
     return "ok", "、".join(pending) + " 寬限期內" if pending else "正式版與分支一致"
 
 
+def rk_version(path):
+    try:
+        current = os.readlink(path)
+    except OSError as exc:
+        reason = "not a symlink" if exc.errno == errno.EINVAL else errno.errorcode.get(exc.errno, "OSError")
+        return {"current": None, "error": reason}
+    error = rk_current_error(current)
+    return {"current": None if error else current, "error": error}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--interval", type=interval, default=1800)
     parser.add_argument("--grace-seconds", type=int, default=3600)
+    parser.add_argument("--rk-current", type=Path, default=Path.home() / ".local/share/rk/current")
     args = parser.parse_args()
     if args.grace_seconds < 0:
         parser.error("negative grace")
     status, summary = check(args.grace_seconds)
-    data, errors = record("deploy-drift", status, summary, args.interval)
+    data, errors = record("deploy-drift", status, summary, args.interval,
+                          macbook_versions={"rk": rk_version(args.rk_current)})
     log = JOBS / "logs/deploy-drift.log"
     try:
         log.parent.mkdir(parents=True, exist_ok=True)
