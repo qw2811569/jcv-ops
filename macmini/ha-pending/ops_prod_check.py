@@ -138,6 +138,8 @@ def receipt_errors(directory, since):
                     continue
                 if doc.get("outcome") not in ("DEPLOYED", "NO_CHANGE"):
                     component = doc.get("component")
+                    if not component and isinstance(doc.get("repo"), str):
+                        component = doc["repo"].rsplit("/", 1)[-1]
                     if not isinstance(component, str) or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", component):
                         component = "未標明元件"
                     failed.add(component)
@@ -160,6 +162,10 @@ def imap_check(path, now):
                     event = object_from(line)
                     run_id = event.get("runId")
                     if not isinstance(run_id, str) or not run_id:
+                        # macos-backup emits FAILED without a runId. Only an
+                        # unfinished run can own it, never a preceding success.
+                        if last_id and final != "RUN_OK" and event.get("status") == "FAILED":
+                            final = "FAILED"
                         continue
                     if run_id != last_id:
                         last_id, final = run_id, None
@@ -175,8 +181,8 @@ def imap_check(path, now):
             latest = None
     errors = []
     if last_id and final != "RUN_OK":
-        errors.append("最後一輪尚未記錄 RUN_OK，可能仍在執行" if final in (None, "SEALED", "PUSHED")
-                      else "最後一輪未成功")
+        errors.append("最後一輪尚未記錄 RUN_OK，可能仍在執行" if final in (None, "EXPORTED", "SEALED", "PUSHED")
+                      else "最後一輪失敗")
     return freshness("imap-backup", "帳本異地備份", latest, expected, errors)
 
 
@@ -302,7 +308,7 @@ def main():
     parser.add_argument("--paths", help="JSON object or JSON file. Omitted keys use production paths!")
     parser.add_argument("--now", help="ISO timestamp (defaults to Taipei time)")
     args = parser.parse_args()
-    now = datetime.now(TAIPEI) if args.now is None else parse_time(args.now, TAIPEI)
+    now = datetime.now(TAIPEI).replace(microsecond=0) if args.now is None else parse_time(args.now, TAIPEI)
     if now is None:
         parser.error("invalid --now")
     paths = PATHS.copy()

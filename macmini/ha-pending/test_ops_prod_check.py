@@ -144,6 +144,8 @@ class ProdCheckTests(unittest.TestCase):
         cd = self.items()["cd-puller"]
         self.assertEqual(cd["status"], "log_error")
         self.assertIn("prod-watch", cd["detail"])
+        write(p["receipts"] / "gate.json", {"outcome": "MANUAL_GATE", "repo": "org/jcv-ops"})
+        self.assertIn("jcv-ops", self.items()["cd-puller"]["detail"])
 
     def test_state_ages_and_hygiene_errors(self):
         for key, src, field, minutes in (("prod-watch", "watch", "at_utc", 45),
@@ -184,15 +186,27 @@ class ProdCheckTests(unittest.TestCase):
     def test_imap_final_status_and_timezone(self):
         path = self.paths["imap"]
         new = "20261214T040000+0000-98765432"
-        for event, expected in (({"phase": "start"}, "log_error"), ({"status": "SEALED"}, "log_error"),
-                                ({"status": "FAILED"}, "log_error"), ({"status": "RUN_OK"}, "ok")):
+        def append(event):
             with path.open("a") as stream:
-                print(json.dumps(dict(event, runId=new)), file=stream)
-            imap = self.items()["imap-backup"]
-            self.assertEqual(imap["status"], expected)
-            if "phase" in event:
-                self.assertIn("可能仍在執行", imap["detail"])
-        self.assertEqual(self.items()["imap-backup"]["latest"], NOW.isoformat())
+                print(json.dumps(event), file=stream)
+            return self.items()["imap-backup"]
+
+        # Failures before allocating a runId must not overwrite a previous RUN_OK.
+        self.assertEqual(append({"status": "FAILED", "reasonCode": "overlap_refused"})["status"], "ok")
+        for event in ({"phase": "start"}, {"status": "EXPORTED"}, {"status": "SEALED"}):
+            imap = append(dict(event, runId=new))
+            self.assertEqual(imap["status"], "log_error")
+            self.assertIn("可能仍在執行", imap["detail"])
+        failed = append({"status": "FAILED", "reasonCode": "push_failed"})
+        self.assertEqual(failed["status"], "log_error")
+        self.assertIn("最後一輪失敗", failed["detail"])
+        self.assertNotIn("可能仍在執行", failed["detail"])
+        self.assertEqual(failed["latest"], "2026-12-13T23:20:00+08:00")
+        retry = "20261214T040000+0000-abcdabcd"
+        append({"phase": "start", "runId": retry})
+        success = append({"status": "RUN_OK", "runId": retry})
+        self.assertEqual(success["status"], "ok")
+        self.assertEqual(success["latest"], NOW.isoformat())
 
     def test_releases_and_tool_cache(self):
         write(self.paths["cd_state"], {"repos": {"org/jcv-ops": {"last_completed_sha": "b" * 40}}})
