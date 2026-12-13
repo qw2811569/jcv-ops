@@ -41,7 +41,7 @@ def last_failures(path):
     return 0
 
 
-def record(name, status, summary, seconds):
+def record(name, status, summary, seconds, *, macbook_versions=None):
     filename = "deploy-drift.state" if name == "deploy-drift" else "main-ci-red.hb-state"
     path = JOBS / "monitor" / filename
     failures = int(status == "fail")
@@ -57,8 +57,11 @@ def record(name, status, summary, seconds):
         errors.append("state")
     data = dict(status=status, summary=safe_summary(summary), interval_seconds=seconds,
                 consecutive_failures=failures)
+    # Keep raw link targets out of the local log, even when the receiver rejects them.
+    report = data if macbook_versions is None else dict(data, macbook_versions=macbook_versions)
     try:
-        remote("ops_heartbeat.py", "write", "--name", name, payload=json.dumps(data).encode())
-    except (OSError, subprocess.SubprocessError):
+        payload = json.dumps(report, ensure_ascii=False).encode("utf-8")
+        remote("ops_heartbeat.py", "write", "--name", name, payload=payload)
+    except (OSError, UnicodeEncodeError, subprocess.SubprocessError):
         errors.append("heartbeat")
     return data, errors

@@ -108,6 +108,8 @@ ZSH
 
 ## 首輪驗收（mac-mini）
 
+自媒體的正式機檢查從 `/Volumes/JCV-Projects/runtime/jcv-ops/state/macbook-monitors/deploy-drift.json` 讀取 `macbook_versions.rk.current` 和 `received_at`，確認 MacBook 的 rk 版本與回報接收時間。
+
 等兩個原排程各跑完一次。在 mac-mini 執行下列指令。確認兩筆時間都是切換後、摘要符合實況。正常應為 `ok`，超過寬限期的版本應為 `stale` 並列出 repo 和落後分鐘數。第一次 `fail` 尚未觸發告警，仍要查明原因。連續兩次為 `log_error`。沒收到檔案是 `empty`，超過兩個週期再加十分鐘是 `stale`。若沒有兩筆，先查 jcv-ops 檢查設定和 MacBook 本地 log。
 
 ```zsh

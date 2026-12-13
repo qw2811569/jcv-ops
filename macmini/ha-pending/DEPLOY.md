@@ -52,6 +52,7 @@ HA 每小時呼叫的 argv 如下。檢查只讀本機檔案，不連網、不�
 ```
 
 stdout 回傳一個 `jcv.prod-check/v1` JSON。檢查完成回傳 0，異常看各項的 `status`。
+自媒體的正式機檢查從 `/Volumes/JCV-Projects/runtime/jcv-ops/state/macbook-monitors/deploy-drift.json` 讀取 `macbook_versions.rk.current` 和 `received_at`，確認 MacBook 的 rk 版本與回報接收時間。
 `prod-watch` 涵蓋巡檢與告警流程，無法確認 Telegram 實際送達。
 `transcripts` 只比對已有 `published.mp3` 的最大集數和該集文字檔。逐字稿流程可能先產生文字再寫入音檔。
 若 MacBook 排程停了，新集音檔也可能沒有寫入，本項即使顯示 `ok` 也只能證明上一集有逐字稿或仍在寬限期。

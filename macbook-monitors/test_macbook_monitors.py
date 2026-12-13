@@ -91,6 +91,9 @@ class MacBookTests(unittest.TestCase):
     def test_equal_and_transport(self):
         self.cli()
         self.assertEqual(self.beat["status"], "ok")
+        rk = self.beat["macbook_versions"]["rk"]
+        self.assertIsNone(rk["current"])
+        self.assertIn("ENOENT", rk["error"])
         self.assertEqual(self.beat["interval_seconds"], 1800)
         calls = [json.loads(line) for line in (self.home / "calls").read_text().splitlines()]
         self.assertEqual(calls, [
@@ -100,6 +103,27 @@ class MacBookTests(unittest.TestCase):
             ["gh", "api", "repos/qw2811569/jcv-ops/commits/main"],
             ["ssh", *SSH, REMOTE + "/ops_heartbeat.py", "write", "--name", "deploy-drift"],
         ])
+
+    def test_rk_current_is_the_raw_link_even_on_monitor_failure(self):
+        link = self.home / ".local/share/rk/current"
+        link.parent.mkdir(parents=True)
+        target = "../releases//rk  1"
+        link.symlink_to(target)
+        self.cli(fail="ssh", rc=1)
+        self.assertEqual(self.beat["status"], "fail")
+        self.assertEqual(self.beat["macbook_versions"], {"rk": {"current": target, "error": None}})
+        self.assertNotIn(target, (self.jobs / "logs/deploy-drift.log").read_text())
+
+    def test_rk_override_and_regular_file_do_not_change_drift(self):
+        link = self.home / "custom"
+        link.write_text("not a version")
+        self.head("b" * 40, 7200)
+        self.cli("--rk-current", str(link))
+        self.assertEqual(self.beat["status"], "drift")
+        self.assertEqual(self.beat["consecutive_failures"], 0)
+        rk = self.beat["macbook_versions"]["rk"]
+        self.assertIsNone(rk["current"])
+        self.assertIn("symlink", rk["error"])
 
     def test_grace_and_drift_use_committer(self):
         self.head("b" * 40, 1800)
@@ -157,6 +181,7 @@ class MacBookTests(unittest.TestCase):
             self.assertEqual(proc.stderr, b"bad\nlast token=synthetic\n \n" +
                              (b"monitor: heartbeat failed\n" if fail else b""))
             self.assertEqual(self.beat["status"], "fail" if rc else "ok")
+            self.assertNotIn("macbook_versions", self.beat)
             self.assertEqual(self.beat["summary"], "last [REDACTED]" if rc else "result")
             self.assertEqual(self.beat["consecutive_failures"], count)
             state = json.loads((self.jobs / "monitor/main-ci-red.hb-state").read_bytes())

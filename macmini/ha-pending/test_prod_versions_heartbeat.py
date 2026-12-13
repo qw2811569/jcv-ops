@@ -127,6 +127,36 @@ class MonitorTests(unittest.TestCase):
                 hb.write(NAME, json.dumps({**GOOD, **change}).encode())
         self.assertFalse(self.directory.exists())
 
+    def test_rk_versions_round_trip_and_monitor_readback(self):
+        for current, error in (("rk  " + "版" * 296, None), (None, "x" * 200)):
+            versions = {"rk": dict(current=current, error=error)}
+            hb.write(NAME, json.dumps(dict(GOOD, macbook_versions=versions)).encode())
+            doc = json.loads(self.path.read_bytes())
+            self.assertEqual(doc["macbook_versions"], versions)
+            at = datetime.fromisoformat(doc["received_at"])
+            self.assertEqual(check.monitor_check(NAME, NAME, self.path, at)["status"], "ok")
+            self.assertEqual(check.monitor_check("main-ci-red", "CI", self.path, at)["status"], "empty")
+
+    def test_invalid_versions_never_replace_previous_report(self):
+        hb.write(NAME, json.dumps(GOOD).encode())
+        previous = self.path.read_bytes()
+        rk = dict(current="releases/1", error=None)
+        invalid = [
+            None, [], {}, {"other": rk}, {"rk": rk, "extra": {}},
+            {"rk": None}, {"rk": {"current": "1"}}, {"rk": dict(rk, extra=1)},
+            {"rk": dict(rk, error=False)}, {"rk": dict(rk, error="x" * 201)},
+        ]
+        for value in (1, "x" * 301, "a\nb", "\r", "\x00", "\x7f", "\x85", "\u2028",
+                      "x" * 210 + "/token=synthetic", "/Users/example/rk"):
+            invalid.append({"rk": dict(rk, current=value)})
+        for versions in invalid:
+            with self.subTest(versions=versions), self.assertRaises(ValueError):
+                hb.write(NAME, json.dumps(dict(GOOD, macbook_versions=versions)).encode())
+            self.assertEqual(self.path.read_bytes(), previous)
+        with self.assertRaises(ValueError):
+            hb.write("main-ci-red", json.dumps(dict(GOOD, macbook_versions={"rk": rk})).encode())
+        self.assertEqual(list(self.directory.iterdir()), [self.path])
+
     def test_atomic_write_modes_and_redaction(self):
         text = "result https://example.invalid/?private=x ghp_SYNTHETICFAKE Authorization: Bearer private"
         hb.write(NAME, json.dumps(dict(GOOD, summary=text)).encode().ljust(4096))

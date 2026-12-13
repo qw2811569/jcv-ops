@@ -5,11 +5,12 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from monitor_summary import safe_summary
+from monitor_summary import PRIVATE, safe_summary
 
 DIRECTORY = Path("/Volumes/JCV-Projects/runtime/jcv-ops/state/macbook-monitors")
 NAMES = ("main-ci-red", "deploy-drift")
@@ -23,8 +24,31 @@ def unique_fields(pairs):
     return obj
 
 
-def validate(data):
-    if (not isinstance(data, dict) or data.keys() != FIELDS
+def validate_versions(versions):
+    if not isinstance(versions, dict) or versions.keys() != {"rk"}:
+        raise ValueError("invalid macbook versions")
+    rk = versions["rk"]
+    if not isinstance(rk, dict) or rk.keys() != {"current", "error"}:
+        raise ValueError("invalid rk fields")
+    current, error = rk["current"], rk["error"]
+    if current is not None:
+        # Use the summary redactor's pattern without normalizing or truncating the link.
+        if (not isinstance(current, str) or len(current) > 300
+                or re.search(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", current) or PRIVATE.search(current)):
+            raise ValueError("invalid rk current")
+        current.encode("utf-8")
+    if error is not None:
+        if not isinstance(error, str) or len(error) > 200:
+            raise ValueError("invalid rk error")
+        error.encode("utf-8")
+
+
+def validate(data, name):
+    fields = FIELDS
+    if isinstance(data, dict) and name == "deploy-drift" and "macbook_versions" in data:
+        validate_versions(data["macbook_versions"])
+        fields = FIELDS | {"macbook_versions"}
+    if (not isinstance(data, dict) or data.keys() != fields
             or data["status"] not in ("ok", "fail", "drift")
             or not isinstance(data["summary"], str)
             or type(data["consecutive_failures"]) is not int or data["consecutive_failures"] < 0
@@ -37,7 +61,7 @@ def write(name, raw):
     if name not in NAMES or len(raw) > 4096:
         raise ValueError("invalid name or size")
     data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields)
-    validate(data)
+    validate(data, name)
     data["summary"] = safe_summary(data["summary"])
     data["received_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
     payload = (json.dumps(data, ensure_ascii=False) + "\n").encode("utf-8")
