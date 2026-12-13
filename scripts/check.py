@@ -41,6 +41,7 @@ def main():
             counts[path.suffix] += 1
     print('Syntax PASS: ' + ', '.join(f'{key}={value}' for key, value in counts.items()), flush=True)
     run([sys.executable, '-B', str(ROOT / 'macbook-ci/test_daily_sync.py')])
+    run([sys.executable, '-B', str(ROOT / 'macbook-monitors/test_macbook_monitors.py')])
     run([sys.executable, '-B', str(ROOT / 'macmini/tests/test_macmini.py')])
     run([sys.executable, '-B', str(ROOT / 'macmini/mount/test_mount.py')])
     run([sys.executable, '-B', str(ROOT / 'macmini/toolchains/test_toolchains.py')])
@@ -54,6 +55,7 @@ def main():
     run([sys.executable, '-B', str(ROOT / 'macmini/prod-watch/test_release_cd.py')])
     run([sys.executable, '-B', str(ROOT / 'macmini/ha-pending/test_ha_pending.py')])
     run([sys.executable, '-B', str(ROOT / 'macmini/ha-pending/test_ops_prod_check.py')])
+    run([sys.executable, '-B', str(ROOT / 'macmini/ha-pending/test_prod_versions_heartbeat.py')])
     run([sys.executable, '-B', str(ROOT / 'macmini/podcast-login/test_podcast_login.py')])
     run([sys.executable, '-B', str(ROOT / 'macmini/cd-puller/test_cd_puller.py')])
     with tempfile.TemporaryDirectory(prefix='jcv-ops-jobs-', dir=temporary_root) as jobs_tmp:
