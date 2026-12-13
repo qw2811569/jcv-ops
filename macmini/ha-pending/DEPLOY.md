@@ -17,6 +17,19 @@
 
 ---
 
+## jcv-ops 正式機唯讀檢查
+
+HA 每小時呼叫的 argv 如下。檢查只讀本機檔案，不連網、不發通知。
+
+```sh
+/usr/bin/python3 -I -B /Volumes/JCV-Projects/runtime/jcv-ops/ha-pending/current/ops_prod_check.py
+```
+
+stdout 回傳一個 `jcv.prod-check/v1` JSON。檢查完成回傳 0，異常看各項的 `status`。
+`prod-watch` 涵蓋巡檢與告警流程，無法確認 Telegram 實際送達。
+離線測試請用 `--paths` 傳入 JSON 物件或檔案，覆寫 `PATHS` 全部路徑，未指定的鍵會沿用正式路徑。
+可用 `--now` 固定 ISO 時間，省略時區時採台北時間。
+
 ## 不可變 Release 架構與 CD 契約
 
 `ha-pending` 納管於 repo 根目錄契約 [`deploy/cd.json`](../../deploy/cd.json)：
@@ -26,6 +39,7 @@
 - **Path filters**：`["macmini/ha-pending/**"]`
 - **不可變程式目錄**：`/Volumes/JCV-Projects/runtime/jcv-ops/ha-pending/releases/<sha>/`（由 `current` symlink 原子切換），僅含：
   - `ha_pending.py`
+  - `ops_prod_check.py`
   - `release.py`（`preflight` / `prepare` / `activate` / `verify`，僅用 `/usr/bin/python3 -I -B` 標準函式庫）
   - `SHA256SUMS`
 - **Healthcheck**：`/usr/bin/python3 -I -B {current_link}/ha_pending.py --self-test`（只測內建樣本，不碰真實 `HA-inbox.md`）
