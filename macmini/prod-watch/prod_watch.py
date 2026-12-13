@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only mac-mini production health watcher with Telegram and desktop alerts.
+"""mac-mini production health watcher with Telegram and desktop alerts.
 
 Designed to replace mac-disk-watch.py on the existing 900s com.jiucai.mac-disk-watch
 LaunchAgent without adding new schedules or third-party dependencies.
@@ -8,20 +8,28 @@ Compatible with macOS /usr/bin/python3 -I (Python 3.9+ standard library only).
 
 import argparse
 from collections import deque
+from contextlib import contextmanager
+from contextvars import ContextVar
+from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
 import errno
+import fcntl
+from fnmatch import fnmatch
 import hashlib
 import http.client
 import json
 import math
 import os
 from pathlib import Path
+import pwd
 import re
 import secrets
+import shutil
 import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 
@@ -47,6 +55,17 @@ MAX_TELEGRAM_RESPONSE = 64 * 1024
 HYGIENE_REPO_MARKERS = frozenset({".git", "node_modules", ".venv", "package.json"})
 HYGIENE_STATE_SCHEMA = "jcv.prod-watch-hygiene/v1"
 MAX_HYGIENE_ERRORS = 20
+AUTO_CLEAN_ALLOW = (
+    "~/.npm", "~/.bun", "~/.cache", "~/Library/Caches", "/private/tmp/claude-501",
+    "/Volumes/JCV-Projects/app/.worktrees", "/Volumes/JCV-Projects/cache",
+)
+AUTO_CLEAN_DENY = (
+    "~/Library/Application Support", "~/Pictures", "~/Documents", "~/Desktop", "~/Downloads",
+    "~/Movies", "~/Music", "~/.claude", "~/.codex", "~/.ssh", "~/.config", "/Volumes/JCV-Projects/runtime",
+)
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+AUTO_CLEAN_GUARD = ContextVar("auto_clean_guard", default=None)
+auto_clean_hook_installed = False
 DEFAULT_HYGIENE_THROTTLE_SECONDS = 86400.0
 WORKER_STUCK_STATE_SCHEMA = "jcv.prod-watch-worker-stuck/v1"
 TAIPEI_TZ = timezone(timedelta(hours=8))
@@ -387,7 +406,7 @@ def _require_hygiene_list(hygiene_cfg, key):
     return val
 
 
-def _issues_from_active(prev_active_issues, exclude_keys=("hygiene:scan_stale", "hygiene:config_error")):
+def _issues_from_active(prev_active_issues, exclude_keys=("hygiene:scan_stale", "hygiene:config_error", "hygiene:auto_clean")):
     out = []
     if not isinstance(prev_active_issues, dict):
         return out
@@ -797,15 +816,14 @@ def load_hygiene_state(path):
 
 
 def save_hygiene_state(path, state):
-    temp = path.with_suffix(".tmp")
-    fd = os.open(str(temp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd, temp = tempfile.mkstemp(prefix=f".{path.name}-", dir=path.parent)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", closefd=False) as stream:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
             stream.write(json.dumps(state, ensure_ascii=False, indent=2) + "\n")
+        os.replace(temp, path)
     finally:
-        os.close(fd)
-    os.chmod(str(temp), 0o600)
-    os.replace(str(temp), str(path))
+        if os.path.exists(temp):
+            os.unlink(temp)
 
 
 def _valid_issue_list(raw):
@@ -890,7 +908,823 @@ def _parse_hygiene_throttle_seconds(hygiene_cfg, strict=True):
     return val
 
 
-def check_hygiene(config, state_dir, now, check_only=False, monotonic_fn=time.monotonic, prev_active_issues=None):
+def _absolute_path(raw):
+    if not isinstance(raw, str) or not raw or "\0" in raw:
+        raise ValueError("path must be a non-empty string")
+    path = expand_path(raw)
+    if path.anchor != "/" or ".." in path.parts:
+        raise ValueError("path must be absolute and cannot contain '..'")
+    return path
+
+
+@contextmanager
+def _open_directory(path, create=False):
+    """Resolve every component without following symlinks."""
+    fd = os.open("/", DIR_FLAGS)
+    try:
+        for part in path.parts[1:]:
+            try:
+                child = os.open(part, DIR_FLAGS, dir_fd=fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                try:
+                    os.mkdir(part, mode=0o700, dir_fd=fd)
+                except FileExistsError:
+                    pass
+                child = os.open(part, DIR_FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _nonnegative_number(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+        raise ValueError("expected a finite non-negative number")
+    return value
+
+
+def _auto_clean_rules(cfg):
+    rules, errors = [], []
+    seen = set()
+    raw_rules = cfg.get("rules", [])
+    if not isinstance(raw_rules, list):
+        return rules, ["rules: config_error (expected a list)"]
+    for index, spec in enumerate(raw_rules):
+        name = f"rules[{index}]"
+        try:
+            if not isinstance(spec, dict):
+                raise ValueError("expected an object")
+            rule_name = spec.get("name")
+            if not isinstance(rule_name, str) or not re.fullmatch(r"[a-zA-Z0-9._-]{1,64}", rule_name):
+                raise ValueError("invalid rule name")
+            name = rule_name
+            path = _absolute_path(spec.get("path"))
+            if (
+                path in (Path("/"), Path.home())
+                or _is_allowed_path(str(path), [str(expand_path(p)) for p in AUTO_CLEAN_DENY])
+                or not _is_allowed_path(str(path), [str(expand_path(p)) for p in AUTO_CLEAN_ALLOW])
+            ):
+                raise ValueError("path outside the cleanup allowlist")
+            kind = spec.get("kind")
+            if kind not in ("cache_children", "stale_children", "worktree_tmp"):
+                raise ValueError("unknown rule kind")
+            patterns = spec.get("include", [])
+            if kind == "stale_children" and (
+                not isinstance(patterns, list) or not patterns
+                or any(not isinstance(pattern, str) or not pattern for pattern in patterns)
+            ):
+                raise ValueError("stale_children requires include patterns")
+            idle_hours = _nonnegative_number(spec.get("min_idle_hours"))
+            mtime_depth = spec.get("mtime_depth")
+            if "mtime_depth" in spec and (type(mtime_depth) is not int or mtime_depth < 0):
+                raise ValueError("mtime_depth must be a non-negative integer")
+            if name in seen:
+                raise ValueError("duplicate rule name")
+        except (ValueError, OverflowError) as exc:
+            errors.append(f"{name}: config_error ({exc})")
+            continue
+        seen.add(name)
+        rules.append({"name": name, "path": path, "kind": kind, "include": patterns,
+                      "idle_hours": idle_hours, "mtime_depth": mtime_depth})
+    return rules, errors
+
+
+def _rule_matches(rule, parts):
+    if not parts:
+        return False
+    if rule["kind"] == "worktree_tmp":
+        return len(parts) >= 2 and parts[1] == ".tmp"
+    if rule["kind"] == "stale_children":
+        return any(fnmatch(parts[0], pattern) for pattern in rule["include"])
+    return True
+
+
+def _check_deadline(monotonic_fn, deadline):
+    if monotonic_fn() >= deadline:
+        raise TimeoutError("hygiene time limit")
+
+
+def _clean_candidates(rule, root_fd, check_time, record):
+    with os.scandir(root_fd) as entries:
+        for entry in entries:
+            check_time()
+            if rule["kind"] != "worktree_tmp":
+                if _rule_matches(rule, (entry.name,)):
+                    yield rule["path"], root_fd, entry.name
+                continue
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+            path = rule["path"] / entry.name
+            try:
+                with _open_worktree(root_fd, entry.name) as parent_fd:
+                    yield path, parent_fd, ".tmp"
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                record(path, exc)
+
+
+@contextmanager
+def _open_worktree(root_fd, name):
+    fd = os.open(name, DIR_FLAGS, dir_fd=root_fd)
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.getuid() or info.st_dev != os.fstat(root_fd).st_dev:
+            raise PermissionError("worktree ownership or filesystem differs")
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _clean_item(parent_fd, name, cutoff, dev, check_time, mtime_depth=None):
+    """Return a verified deletion manifest, or None for a recent item."""
+    entries = {}
+    inodes = set()
+    total = 0
+
+    def visit(fd, parent, leaf, depth):
+        nonlocal total
+        check_time()
+        info = os.stat(leaf, dir_fd=fd, follow_symlinks=False)
+        if info.st_uid != os.getuid():
+            raise PermissionError("entry is owned by another user")
+        if info.st_dev != dev:
+            raise PermissionError("entry is on another filesystem")
+        if (mtime_depth is None or depth <= mtime_depth) and info.st_mtime >= cutoff:
+            return False
+        entries[(parent.st_dev, parent.st_ino, leaf)] = info
+        inode = (info.st_dev, info.st_ino)
+        if inode not in inodes:
+            inodes.add(inode)
+            total += info.st_blocks * 512
+        if not stat.S_ISDIR(info.st_mode):
+            return True
+        if depth >= 200:
+            raise OSError("directory nesting exceeds inspection limit")
+        child_fd = os.open(leaf, DIR_FLAGS, dir_fd=fd)
+        try:
+            child_dir = os.fstat(child_fd)
+            if not os.path.samestat(info, child_dir):
+                raise OSError("directory changed during inspection")
+            with os.scandir(child_fd) as children:
+                return all(visit(child_fd, child_dir, child.name, depth + 1) for child in children)
+        finally:
+            os.close(child_fd)
+
+    return (entries, total) if visit(parent_fd, os.fstat(parent_fd), name, 0) else None
+
+
+def _guard_clean_removal(event, args):
+    """Check each rmtree mutation against the inspected inodes and deadline."""
+    if event == "prod_watch.auto_clean_probe":
+        args[0].append(True)
+        return
+    guard = AUTO_CLEAN_GUARD.get()
+    if guard is None or event not in ("os.remove", "os.rmdir"):
+        return
+    entries, check_time, progress = guard
+    check_time()
+    leaf, fd = args
+    parent = os.fstat(fd) if fd >= 0 else os.stat(".")
+    expected = entries.get((parent.st_dev, parent.st_ino, leaf))
+    try:
+        current = os.stat(leaf, dir_fd=fd if fd >= 0 else None, follow_symlinks=False)
+    except OSError as exc:
+        raise PermissionError("entry became unreadable after cleanup inspection") from exc
+    if (
+        expected is None or not os.path.samestat(expected, current)
+        or current.st_uid != os.getuid() or current.st_mode != expected.st_mode
+        or (not stat.S_ISDIR(current.st_mode) and current.st_mtime_ns != expected.st_mtime_ns)
+    ):
+        raise PermissionError("entry changed after cleanup inspection")
+    progress.append(current.st_blocks * 512 if current.st_nlink <= 1 or stat.S_ISDIR(current.st_mode) else 0)
+
+
+def _delete_clean_item(parent_fd, name, entries, check_time, progress):
+    global auto_clean_hook_installed
+    if not auto_clean_hook_installed:
+        sys.addaudithook(_guard_clean_removal)
+        active = []
+        sys.audit("prod_watch.auto_clean_probe", active)
+        if not active:
+            raise PermissionError("could not install deletion guard")
+        auto_clean_hook_installed = True
+    parent = os.fstat(parent_fd)
+    expected = entries[(parent.st_dev, parent.st_ino, name)]
+    current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    if not os.path.samestat(current, expected) or current.st_mtime_ns != expected.st_mtime_ns:
+        raise OSError("candidate changed after inspection")
+
+    def onerror(operation, path, exc_info):
+        error = exc_info[1]
+        if progress and operation in (os.unlink, os.rmdir) and error.filename is not None:
+            progress.pop()
+        raise error
+
+    token = AUTO_CLEAN_GUARD.set((entries, check_time, progress))
+    try:
+        if stat.S_ISDIR(expected.st_mode):
+            # Python 3.9 rmtree has no dir_fd parameter. Anchor it to the open parent.
+            cwd = os.open(".", DIR_FLAGS)
+            try:
+                os.fchdir(parent_fd)
+                shutil.rmtree(name, onerror=onerror)
+            finally:
+                os.fchdir(cwd)
+                os.close(cwd)
+        else:
+            try:
+                os.unlink(name, dir_fd=parent_fd)
+            except OSError as exc:
+                onerror(os.unlink, name, (type(exc), exc, exc.__traceback__))
+    finally:
+        AUTO_CLEAN_GUARD.reset(token)
+
+
+@contextmanager
+def _auto_clean_receipt(path):
+    if not shutil.rmtree.avoids_symlink_attacks:
+        raise ValueError("shutil.rmtree lacks symlink attack protection")
+    if not path.name or _is_allowed_path(str(path), [str(expand_path(p)) for p in AUTO_CLEAN_DENY]):
+        raise ValueError("receipt path is protected")
+    with _open_directory(path.parent, create=True) as parent_fd:
+        flags = os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK
+        fd = os.open(path.name, flags, 0o600, dir_fd=parent_fd)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+                raise PermissionError("receipt is not a private regular file")
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8", closefd=False) as stream:
+                yield stream
+        finally:
+            os.close(fd)
+
+
+def _clean_rule(rule, report, now, check_time, select_item, deferred, trigger_dev):
+    errors = report["errors"]
+    path = rule["path"]
+
+    def record(item, exc):
+        report["error_count"] += 1
+        if len(errors) < MAX_HYGIENE_ERRORS:
+            errors.append(f"{item}: {exc.strerror or str(exc) or type(exc).__name__}")
+
+    try:
+        root = path.lstat()
+        if not stat.S_ISDIR(root.st_mode) or root.st_uid != os.getuid():
+            raise PermissionError("rule root must be a real directory owned by the current user")
+        if root.st_dev != trigger_dev:
+            report["skipped"] = "rule root is on another filesystem than the trigger volume"
+            return False
+        with _open_directory(path) as root_fd:
+            if not os.path.samestat(root, os.fstat(root_fd)):
+                raise PermissionError("rule root changed during inspection")
+            cutoff = now.timestamp() - rule["idle_hours"] * 3600
+            for parent, fd, leaf in _clean_candidates(rule, root_fd, check_time, record):
+                item = parent / leaf
+                if str(item) in deferred:
+                    continue
+                try:
+                    if rule["kind"] == "worktree_tmp":
+                        info = os.stat(leaf, dir_fd=fd, follow_symlinks=False)
+                        if not stat.S_ISDIR(info.st_mode):
+                            continue
+                    candidate = _clean_item(fd, leaf, cutoff, trigger_dev, check_time, rule["mtime_depth"])
+                    if candidate is not None and select_item(item, fd, candidate):
+                        return True
+                except FileNotFoundError:
+                    continue
+                except TimeoutError:
+                    deferred.add(str(item))
+                    raise
+                except OSError as exc:
+                    record(item, exc)
+    except FileNotFoundError:
+        pass
+    except TimeoutError:
+        raise
+    except OSError as exc:
+        record(path, exc)
+    return False
+
+
+def _read_auto_clean_state(path, signature):
+    try:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise OSError("auto-clean-state.json is not a regular file")
+        saved = read_regular_json(path)
+    except FileNotFoundError:
+        return {}, {}
+    if not isinstance(saved, dict) or not isinstance(saved.get("last_clean_at"), dict):
+        raise ValueError("invalid last_clean_at")
+    cooldowns = saved["last_clean_at"]
+    if any(parse_iso_utc(stamp) is None for stamp in cooldowns.values()):
+        raise ValueError("invalid cooldown timestamp")
+    deferred = saved.get("deferred", {}) if saved.get("rules_hash") == signature else {}
+    if not isinstance(deferred, dict) or any(
+        not isinstance(paths, list) or any(not isinstance(item, str) for item in paths)
+        for paths in deferred.values()
+    ):
+        raise ValueError("invalid deferred paths")
+    return cooldowns, {name: set(paths) for name, paths in deferred.items()}
+
+
+def _auto_clean(config, state_dir, now, monotonic_fn, statvfs_fn, ismount_fn, plan=False):
+    hygiene = config.get("hygiene") or {}
+    cfg = hygiene.get("auto_clean")
+    report = {"enabled": False, "dry_run": False, "timed_out": False, "rules": [], "errors": [], "error_count": 0}
+    if plan:
+        report["candidates"] = []
+    issues = []
+    if hygiene.get("enabled") is False or cfg is None or (isinstance(cfg, dict) and cfg.get("enabled") is False):
+        return (report if plan else None), issues
+
+    config_errors = []
+    low = 0
+    report["enabled"] = True
+    try:
+        if not isinstance(cfg, dict) or type(cfg.get("enabled")) is not bool or type(cfg.get("dry_run", False)) is not bool:
+            raise ValueError("auto_clean requires boolean enabled and dry_run")
+        if not shutil.rmtree.avoids_symlink_attacks:
+            raise ValueError("shutil.rmtree lacks symlink attack protection")
+        max_seconds = _nonnegative_number(cfg.get("max_seconds", 20))
+        rules, config_errors = _auto_clean_rules(cfg)
+        report["dry_run"] = cfg.get("dry_run", False)
+        trigger = cfg.get("trigger", {})
+        if not isinstance(trigger, dict):
+            raise ValueError("trigger must be an object")
+        volumes = [v for v in config.get("disk", {}).get("volumes", []) if v.get("name") == trigger.get("volume")]
+        if len(volumes) != 1:
+            raise ValueError("trigger.volume must match exactly one disk volume")
+        volume = volumes[0]
+        volume_path = _absolute_path(volume.get("path"))
+        if not plan:
+            low = _nonnegative_number(trigger.get("free_below_gib"))
+            stop = _nonnegative_number(trigger.get("stop_at_free_gib"))
+            if stop < low:
+                raise ValueError("stop_at_free_gib must be at least free_below_gib")
+            receipt_path = _absolute_path(cfg.get("receipts"))
+    except (ValueError, OverflowError) as exc:
+        rules = []
+        config_errors.append(f"auto_clean: config_error ({exc})")
+
+    started = monotonic_fn()
+
+    def scan(trigger_dev, receipt=None):
+        deadline = started + max_seconds
+
+        def check_time():
+            _check_deadline(monotonic_fn, deadline)
+
+        cooldown_path = state_dir / "auto-clean-state.json" if not plan else None
+        cooldowns = {}
+        deferred = {}
+        signature = _hygiene_config_hash({"rules": cfg["rules"]}) if rules else None
+
+        def save_runtime_state():
+            state_dir.mkdir(parents=True, exist_ok=True)
+            save_hygiene_state(cooldown_path, {
+                "last_clean_at": cooldowns,
+                "rules_hash": signature,
+                "deferred": {name: sorted(paths) for name, paths in deferred.items() if paths},
+            })
+
+        if receipt is not None:
+            try:
+                cooldowns, deferred = _read_auto_clean_state(cooldown_path, signature)
+            except (ValueError, OverflowError, RecursionError) as exc:
+                suffix = now.strftime("%Y%m%dT%H%M%S%fZ") + "-" + secrets.token_hex(4)
+                backup = cooldown_path.with_name(f"{cooldown_path.name}.corrupt-{suffix}")
+                # Preserve the original inode before atomically replacing the state.
+                os.link(cooldown_path, backup, follow_symlinks=False)
+                report["errors"].append(f"{backup.name}: quarantined invalid auto-clean state ({exc})")
+                report["error_count"] += 1
+                # Lost timestamps cannot prove that a rule is outside its cooldown.
+                cooldowns = {rule["name"]: now.isoformat() for rule in rules}
+                save_runtime_state()
+
+        largest = []
+        attempted = set()
+        had_deferred = any(deferred.values())
+        try:
+            for rule in rules:
+                check_time()
+                name = rule["name"]
+                row = {"name": name, "items": 0, "mib": 0.0, "error_count": 0, "errors": []}
+                report["rules"].append(row)
+                last = parse_iso_utc(cooldowns.get(name))
+                if not report["dry_run"] and last is not None and now < last + timedelta(hours=1):
+                    row["skipped"] = "cooldown"
+                    continue
+
+                def select_item(path, fd, candidate):
+                    entries, size = candidate
+                    check_time()
+                    if plan:
+                        report["candidates"].append({"rule": name, "path": str(path), "bytes": size})
+                    elif not report["dry_run"]:
+                        if name not in attempted:
+                            # Reserve the hour before the first mutation, including on a failed/aborted run.
+                            cooldowns[name] = (now + timedelta(seconds=max(0, deadline - started))).isoformat()
+                            save_runtime_state()
+                            attempted.add(name)
+                        progress = []
+                        try:
+                            with _open_directory(path.parent) as current_parent:
+                                if not os.path.samestat(os.fstat(fd), os.fstat(current_parent)):
+                                    raise OSError("candidate parent moved")
+                            _delete_clean_item(fd, path.name, entries, check_time, progress)
+                        except OSError:
+                            if progress:
+                                row["partial_items"] = row.get("partial_items", 0) + 1
+                                row["mib"] += sum(progress) / MIB
+                                largest.append({"path": str(path), "bytes": sum(progress)})
+                                report["free_after_gib"] = remeasure(trigger_dev)
+                            raise
+                        row["mib"] += sum(progress) / MIB
+                        size = sum(progress)
+                    else:
+                        row["mib"] += size / MIB
+                    row["items"] += 1
+                    if not plan:
+                        largest.append({"path": str(path), "bytes": size})
+                    if receipt is not None:
+                        report["free_after_gib"] = remeasure(trigger_dev)
+                        return report["free_after_gib"] >= stop
+                    return False
+
+                if _clean_rule(rule, row, now, check_time, select_item, deferred.setdefault(name, set()), trigger_dev):
+                    break
+        except TimeoutError:
+            report["timed_out"] = True
+        else:
+            deferred.clear()
+        finally:
+            if receipt is not None and largest:
+                receipt_row = {
+                    "at_utc": format_iso_utc(now),
+                    "dry_run": report["dry_run"],
+                    "free_before_gib": report["free_before_gib"],
+                    "free_after_gib": report["free_after_gib"],
+                    "rules": [{k: v for k, v in row.items() if k != "errors"} for row in report["rules"]],
+                    "top5": sorted(largest, key=lambda item: (-item["bytes"], item["path"]))[:5],
+                }
+                receipt.write(json.dumps(receipt_row, ensure_ascii=True) + "\n")
+                receipt.flush()
+            if receipt is not None and (attempted or had_deferred or any(deferred.values())):
+                for name in attempted:
+                    cooldowns[name] = (now + timedelta(seconds=max(0, monotonic_fn() - started))).isoformat()
+                save_runtime_state()
+
+    def trigger_device():
+        if volume.get("require_mounted") and not ismount_fn(str(volume_path)):
+            raise OSError("trigger volume is not mounted")
+        return volume_path.stat().st_dev
+
+    def free_gib():
+        return compute_statvfs_metrics(statvfs_fn(str(volume_path)))["avail_bytes"] / GIB
+
+    def remeasure(trigger_dev):
+        try:
+            if trigger_device() != trigger_dev:
+                raise OSError("trigger volume changed filesystems")
+            return free_gib()
+        except OSError as exc:
+            report["free_after_gib"] = None
+            raise ValueError(f"cannot remeasure free space: {exc}") from exc
+
+    try:
+        if plan and rules:
+            scan(trigger_device())
+        elif rules or (not plan and not config_errors):
+            trigger_dev = trigger_device()
+            report["free_before_gib"] = report["free_after_gib"] = free_gib()
+            if report["free_before_gib"] < low and rules:
+                with _auto_clean_receipt(receipt_path) as receipt:
+                    scan(trigger_dev, receipt)
+    except (OSError, ValueError) as exc:
+        report["errors"].append(f"auto_clean: {type(exc).__name__}: {exc}")
+        report["error_count"] += 1
+
+    runtime_errors = (report["errors"] + [
+        msg for row in report["rules"] for msg in row["errors"]
+    ])[:MAX_HYGIENE_ERRORS]
+    report["error_count"] += len(config_errors) + sum(row["error_count"] for row in report["rules"])
+    report["errors"] = (config_errors + runtime_errors)[:MAX_HYGIENE_ERRORS]
+    if not plan:
+        if runtime_errors:
+            issues.append(make_issue("hygiene:auto_clean_error", "hygiene",
+                                     f"自動清執行錯誤：{runtime_errors[0]}", "；".join(runtime_errors)))
+        if config_errors:
+            issues.append(make_issue("hygiene:auto_clean_config_error", "hygiene",
+                                     "自動清設定錯誤", "；".join(config_errors)))
+        rows = [row for row in report["rules"] if row["items"] or row.get("partial_items")]
+        if rows and not report["dry_run"]:
+            sizes = "、".join(f"{row['name']} {row['mib'] / 1024:.1f}" for row in rows)
+            total = sum(row["mib"] for row in rows) / 1024
+            after = report["free_after_gib"]
+            ending = f"現在剩 {after:.1f} GiB" if after is not None else "清理後無法讀取剩餘空間"
+            issue = make_issue(
+                "hygiene:auto_clean", "hygiene",
+                f"內碟剩 {report['free_before_gib']:.1f} GiB，自動清掉 {total:.1f} GiB（{sizes}），{ending}",
+                "清理大小按已分配區塊估計。實際可用空間以 statvfs 為準。",
+            )
+            issue["severity"] = "info"
+            issues.append(issue)
+        after = report.get("free_after_gib")
+        if not report["dry_run"] and after is not None and after < low:
+            issues.append(make_issue(
+                "hygiene:auto_clean_insufficient", "hygiene",
+                f"自動清檢查後，內碟可用空間仍只有 {report['free_after_gib']:.1f} GiB（門檻 {low:g} GiB）",
+                "等待下一輪可清理項目或人工處理。",
+            ))
+    return report, issues
+
+
+def _growth_ignore_key(path):
+    # macOS can expose the same home directory through the Data volume and case variants.
+    return str(path).casefold().removeprefix("/system/volumes/data/").lstrip("/")
+
+
+def _growth_ignored(path, ignores):
+    key = _growth_ignore_key(path)
+    return any(not base or key == base or key.startswith(base + "/") for base in ignores)
+
+
+def _growth_inputs(cfg, auto_cfg, report):
+    ignores = [_growth_ignore_key(expand_path(path)) for path in AUTO_CLEAN_DENY]
+    ignores.extend(_growth_ignore_key(_absolute_path(item["path"])) for item in cfg.get("ignore", []))
+    roots = {}
+    for spec in cfg.get("roots", []):
+        path = _absolute_path(spec["path"])
+        depth = spec["depth"]
+        if type(depth) is not int or depth < 1:
+            raise ValueError("growth root depth must be a positive integer")
+        if _growth_ignored(path, ignores):
+            continue
+        try:
+            with _open_directory(path) as fd:
+                roots[path] = (depth, os.fstat(fd).st_dev)
+        except OSError as exc:
+            _record_hygiene_error(report["errors"], str(path), exc)
+    rules = []
+    if isinstance(auto_cfg, dict) and auto_cfg.get("enabled") is True and shutil.rmtree.avoids_symlink_attacks:
+        validated, _ = _auto_clean_rules(auto_cfg)
+        for rule in validated:
+            try:
+                with _open_directory(rule["path"]) as fd:
+                    if os.fstat(fd).st_uid == os.getuid():
+                        rules.append(rule)
+            except OSError:
+                continue
+    return roots, ignores, rules
+
+
+def _growth_covered_by_rule(path, info, rules):
+    for rule in rules:
+        if rule["path"] not in path.parents:
+            continue
+        parts = path.relative_to(rule["path"]).parts
+        if rule["kind"] == "worktree_tmp" and len(parts) == 2 and not stat.S_ISDIR(info.st_mode):
+            continue
+        if _rule_matches(rule, parts):
+            return True
+    return False
+
+
+def _growth_timestamp(timestamp):
+    return format_iso_utc(datetime.fromtimestamp(timestamp, timezone.utc))
+
+
+def _growth_sample(path, frame, info, state, now, window, threshold):
+    name = str(path)
+    rows = state["samples"].setdefault(name, [])
+    size = frame["bytes"]
+    rows.append([format_iso_utc(now), size])
+    recent = [row for row in rows if now - window <= parse_iso_utc(row[0]) <= now]
+    alerts = state["alerts"]
+    if len(recent) < 2 or size - recent[0][1] < threshold:
+        alerts.pop(name, None)
+        return
+    growth = size - recent[0][1]
+    began = next((right[0] for left, right in zip(recent, recent[1:]) if right[1] - left[1] > 100 * MIB), None)
+    try:
+        owner = pwd.getpwuid(info.st_uid).pw_name
+    except KeyError:
+        owner = str(info.st_uid)
+    birth = getattr(info, "st_birthtime", None)
+    created = _growth_timestamp(birth) if birth is not None else "無資料"
+    clues = "、".join(
+        f"{child}（{_format_size_bytes(child_size)}，修改 {_growth_timestamp(mtime)}）"
+        for child_size, child, mtime in frame["top3"]
+    ) or "無"
+    digest = hashlib.sha256(os.fsencode(path)).hexdigest()[:16]
+    slug = f"{_slugify_temp_root({'path': name})}-{digest}"
+    summary = (
+        f"{name} 現在 {_format_size_bytes(size)}，{window.total_seconds() / 3600:g} 小時內增加 "
+        f"{_format_size_bytes(growth)}。擁有者 {owner}，建立 {created}，"
+        f"開始成長 {began or '未觀測到單次增加超過 100 MiB'}。最大子項目 {clues}"
+    )
+    alerts[name] = {
+        **make_issue(f"hygiene:growth:{slug}", "hygiene", summary, summary),
+        "growth_path": name,
+        "growth_bytes": growth,
+    }
+
+
+def _growth_scan(roots, ignores, rules, state, now, window, threshold, check_time, report):
+    """Queue first-level directories separately and keep the unfinished stack in state."""
+    progress = state["progress"]
+    scan_roots = progress["roots"]
+    pending = progress["pending"]
+    frames = progress["stack"]
+
+    def measure(path, fd, index, dev):
+        check_time()
+        info = os.fstat(fd)
+        identity = [info.st_dev, info.st_ino]
+        if index:
+            identity.append(info.st_mtime_ns)
+        if index == len(frames) or frames[index]["identity"] != identity or frames[index]["path"] != str(path):
+            del frames[index:]
+            frames.append({
+                "path": str(path), "identity": identity, "bytes": info.st_blocks * 512,
+                "done": [], "top3": [], "incomplete": False,
+            })
+        frame = frames[index]
+        done = set(frame["done"])
+
+        def add_child(name, child_size, mtime):
+            frame["bytes"] += child_size
+            if child_size:
+                frame["top3"] = sorted(
+                    frame["top3"] + [[child_size, name, mtime]], key=lambda item: (-item[0], item[1])
+                )[:3]
+
+        with os.scandir(fd) as entries:
+            for entry in entries:
+                if entry.name in done:
+                    continue
+                child = path / entry.name
+                if _growth_ignored(child, ignores):
+                    continue
+                check_time()
+                try:
+                    child_info = entry.stat(follow_symlinks=False)
+                    if (
+                        child_info.st_dev == dev and not stat.S_ISLNK(child_info.st_mode)
+                        and not _growth_covered_by_rule(child, child_info, rules)
+                    ):
+                        if stat.S_ISDIR(child_info.st_mode):
+                            child_fd = os.open(entry.name, DIR_FLAGS, dir_fd=fd)
+                            try:
+                                if not os.path.samestat(child_info, os.fstat(child_fd)):
+                                    raise OSError("growth directory changed during scan")
+                                blocks, incomplete = measure(child, child_fd, index + 1, dev)
+                            finally:
+                                os.close(child_fd)
+                            frame["incomplete"] |= incomplete
+                        else:
+                            blocks = child_info.st_blocks * 512
+                        add_child(entry.name, blocks, child_info.st_mtime)
+                except TimeoutError:
+                    raise
+                except OSError as exc:
+                    frame["incomplete"] = True
+                    _record_hygiene_error(report["errors"], str(child), exc)
+                    del frames[index + 1:]
+                frame["done"].append(entry.name)
+        if not frame["incomplete"] and any(
+            root in path.parents and 1 <= len(path.relative_to(root).parts) <= depth and root_dev == dev
+            for root, (depth, root_dev) in roots.items()
+        ):
+            _growth_sample(path, frame, info, state, now, window, threshold)
+            report["sampled"] += 1
+        del frames[index:]
+        return frame["bytes"], frame["incomplete"]
+
+    def discover(path, fd, dev):
+        seen = set(progress["seen"])
+        with os.scandir(fd) as entries:
+            for entry in entries:
+                child = path / entry.name
+                if entry.name in seen or _growth_ignored(child, ignores):
+                    continue
+                check_time()
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                    if info.st_dev == dev and stat.S_ISDIR(info.st_mode) and not _growth_covered_by_rule(child, info, rules):
+                        pending.append([str(child), dev])
+                except OSError as exc:
+                    _record_hygiene_error(report["errors"], str(child), exc)
+                progress["seen"].append(entry.name)
+
+    while scan_roots:
+        check_time()
+        path = Path(scan_roots[0])
+        try:
+            with _open_directory(path) as fd:
+                info = os.fstat(fd)
+                if path in roots and info.st_dev == roots[path][1] and not _growth_covered_by_rule(path, info, rules):
+                    discover(path, fd, info.st_dev)
+        except TimeoutError:
+            raise
+        except OSError as exc:
+            _record_hygiene_error(report["errors"], str(path), exc)
+        scan_roots.pop(0)
+        progress["seen"].clear()
+
+    while pending:
+        check_time()
+        name, dev = pending[0]
+        path = Path(name)
+        try:
+            if not _growth_ignored(path, ignores):
+                with _open_directory(path) as fd:
+                    info = os.fstat(fd)
+                    if info.st_dev == dev and not _growth_covered_by_rule(path, info, rules):
+                        measure(path, fd, 0, dev)
+        except TimeoutError:
+            raise
+        except OSError as exc:
+            _record_hygiene_error(report["errors"], str(path), exc)
+        pending.pop(0)
+        frames.clear()
+
+
+def _deepest_growth_issues(alerts):
+    deepest = []
+    covered_parents = set()
+    for name in sorted(alerts, key=lambda name: len(Path(name).parts), reverse=True):
+        path = Path(name)
+        if path not in covered_parents:
+            deepest.append(alerts[name])
+            covered_parents.update(path.parents)
+    return deepest
+
+
+def _growth_watch(hygiene, prior, now, deadline, monotonic_fn, start_scan):
+    cfg = hygiene.get("growth_watch")
+    if not cfg or (isinstance(cfg, dict) and cfg.get("enabled") is False):
+        return None, [], None
+
+    report = {"sampled": 0, "pending": False, "errors": []}
+    prior_alerts = {}
+    try:
+        auto_cfg = hygiene.get("auto_clean")
+        # Old totals and alert clues may contain paths now excluded by policy.
+        signature = _hygiene_config_hash({
+            "growth": cfg, "auto_clean": auto_cfg, "deny": AUTO_CLEAN_DENY, "scan_version": 2,
+        })
+        state = prior if isinstance(prior, dict) and prior.get("config_hash") == signature else {}
+        prior_alerts = state.get("alerts", {})
+        window = timedelta(hours=_nonnegative_number(cfg.get("window_hours", 24)))
+        threshold = _nonnegative_number(cfg.get("alert_growth_gib", 1)) * GIB
+        samples = {}
+        alerts = dict(prior_alerts)
+        for path, rows in state.get("samples", {}).items():
+            rows = [row for row in rows if parse_iso_utc(row[0]) and now - timedelta(days=7) <= parse_iso_utc(row[0]) <= now]
+            if rows:
+                samples[path] = rows
+            if not rows or parse_iso_utc(rows[-1][0]) < now - window:
+                alerts.pop(path, None)
+        progress = deepcopy(state.get("progress"))
+        state = {"config_hash": signature, "samples": samples, "alerts": alerts, "progress": progress}
+
+        if start_scan or progress is not None:
+            roots, ignores, rules = _growth_inputs(cfg, auto_cfg, report)
+            if progress is None:
+                paths = [
+                    str(path) for path, (_, dev) in roots.items()
+                    if not any(parent in roots and roots[parent][1] == dev for parent in path.parents)
+                ]
+                progress = {"roots": paths, "seen": [], "pending": [], "stack": []}
+                state["progress"] = progress
+            try:
+                _growth_scan(
+                    roots, ignores, rules, state, now, window, threshold,
+                    lambda: _check_deadline(monotonic_fn, deadline), report,
+                )
+            except TimeoutError:
+                report["pending"] = True
+            else:
+                state["progress"] = None
+
+        return report, _deepest_growth_issues(alerts), state
+    except (AttributeError, KeyError, OSError, TypeError, ValueError, OverflowError, RecursionError) as exc:
+        report["errors"].append(f"growth_watch: {type(exc).__name__}: {exc}")
+        return report, _deepest_growth_issues(prior_alerts) if isinstance(prior_alerts, dict) else [], prior
+
+
+def check_hygiene(
+    config, state_dir, now, check_only=False, monotonic_fn=time.monotonic, prev_active_issues=None,
+    statvfs_fn=os.statvfs, ismount_fn=os.path.ismount,
+):
     if "hygiene" not in config or config["hygiene"] is None:
         return None, [], None, []
     hygiene_cfg = config["hygiene"]
@@ -902,6 +1736,8 @@ def check_hygiene(config, state_dir, now, check_only=False, monotonic_fn=time.mo
     interval_hours = max(0.0, float(hygiene_cfg.get("interval_hours", 6)))
     interval_seconds = interval_hours * 3600.0
     max_seconds = max(0.0, float(hygiene_cfg.get("max_seconds", 60)))
+    if not math.isfinite(max_seconds):
+        raise ValueError("hygiene.max_seconds must be finite")
     hygiene_throttle = _parse_hygiene_throttle_seconds(hygiene_cfg, strict=True)
     notified_keep_seconds = max(hygiene_throttle, DEFAULT_HYGIENE_THROTTLE_SECONDS) * 2.0
     stale_limit_seconds = 2.0 * interval_seconds
@@ -921,6 +1757,45 @@ def check_hygiene(config, state_dir, now, check_only=False, monotonic_fn=time.mo
     preserved_notified = _prune_last_notified_map(preserved_notified, now, notified_keep_seconds)
     prev_complete_at = prev_state.get("last_complete_at_utc") if prev_state else None
     prev_first_incomplete = prev_state.get("first_incomplete_at_utc") if prev_state else None
+    prev_complete_issues = [
+        issue for issue in prev_complete_issues
+        if not issue["key"].startswith(("hygiene:auto_clean", "hygiene:growth:"))
+    ]
+
+    auto_report, auto_issues = None, []
+    if not check_only and hygiene_cfg.get("auto_clean"):
+        auto_report, auto_issues = _auto_clean(config, state_dir, now, monotonic_fn, statvfs_fn, ismount_fn)
+    start_mono = monotonic_fn() if hygiene_cfg.get("growth_watch") else None
+
+    def finish(report, issues, state):
+        growth_report, growth_issues, growth_state = None, [], None
+        previous_growth = (prev_state or {}).get("growth_watch")
+        if hygiene_cfg.get("growth_watch"):
+            growth_report, growth_issues, growth_state = _growth_watch(
+                hygiene_cfg, previous_growth, now, start_mono + max_seconds,
+                monotonic_fn, start_scan=not report["cached"],
+            )
+        if not check_only and (
+            state is not None or growth_state != previous_growth or (growth_report or {}).get("pending")
+        ):
+            if state is None:
+                state = dict(prev_state)
+            if growth_state is None:
+                state.pop("growth_watch", None)
+            else:
+                state["growth_watch"] = growth_state
+        for issue in auto_issues:
+            if issue["key"] == "hygiene:auto_clean_insufficient":
+                sources = "；".join(
+                    f"{item['growth_path']} +{_format_size_bytes(item['growth_bytes'])}" for item in growth_issues[:3]
+                )
+                issue["summary"] += f"。成長來源｜{sources or '目前無達門檻的白名單外樣本'}"
+        report = dict(report)
+        if auto_report is not None:
+            report["auto_clean"] = auto_report
+        if growth_report is not None:
+            report["growth_watch"] = growth_report
+        return report, issues + auto_issues + growth_issues, state, skipped
 
     if not check_only and prev_state is not None and prev_state.get("config_hash") == cfg_hash:
         last_attempt_dt = parse_iso_utc(prev_state.get("last_attempt_at_utc"))
@@ -946,9 +1821,10 @@ def check_hygiene(config, state_dir, now, check_only=False, monotonic_fn=time.mo
                 cached_report["cached"] = True
                 cached_report["incomplete"] = prev_incomplete
                 cached_report["checked_at_utc"] = prev_state.get("last_attempt_at_utc")
-                return cached_report, issues, None, skipped
+                return finish(cached_report, issues, None)
 
-    start_mono = monotonic_fn()
+    if start_mono is None:
+        start_mono = monotonic_fn()
     deadline = start_mono + max_seconds
     repo_report, repo_issues = _scan_repo_roots(hygiene_cfg, now, deadline, monotonic_fn=monotonic_fn)
     temp_report, temp_issues = _scan_temp_roots(hygiene_cfg, now, deadline, monotonic_fn=monotonic_fn)
@@ -993,7 +1869,7 @@ def check_hygiene(config, state_dir, now, check_only=False, monotonic_fn=time.mo
             "last_notified_by_key": preserved_notified,
             "last_report": report,
         }
-        return report, scan_issues, (None if check_only else next_state), skipped
+        return finish(report, scan_issues, None if check_only else next_state)
 
     first_incomplete_at = prev_first_incomplete if (prev_complete_at is None and prev_first_incomplete) else (
         None if prev_complete_at is not None else now_iso
@@ -1029,7 +1905,7 @@ def check_hygiene(config, state_dir, now, check_only=False, monotonic_fn=time.mo
         "last_notified_by_key": preserved_notified,
         "last_report": report,
     }
-    return report, returned_issues, (None if check_only else next_state), skipped
+    return finish(report, returned_issues, None if check_only else next_state)
 
 
 def make_issue(key, category, summary, detail):
@@ -1942,6 +2818,9 @@ def evaluate_notifications(
     alerts_to_send = []
     for issue in current_issues:
         key = issue["key"]
+        if key == "hygiene:auto_clean":
+            alerts_to_send.append(issue)
+            continue
         is_hygiene = isinstance(key, str) and key.startswith("hygiene:")
         eff_throttle = hygiene_throttle_seconds if (is_hygiene and hygiene_throttle_seconds is not None) else throttle_seconds
         candidates = []
@@ -1964,7 +2843,7 @@ def evaluate_notifications(
     recoveries_to_send = []
     now_iso = format_iso_utc(now)
     for key, info in prev_active.items():
-        if key not in current_keys and info.get("last_notified_utc") is not None:
+        if key != "hygiene:auto_clean" and key not in current_keys and info.get("last_notified_utc") is not None:
             recoveries_to_send.append(
                 {
                     "key": key,
@@ -1981,6 +2860,12 @@ def evaluate_notifications(
                     "recovered_at_utc": info.get("recovered_at_utc", now_iso),
                 }
             )
+    for recovery in recoveries_to_send:
+        key = recovery["key"]
+        if key.startswith("hygiene:growth:"):
+            recovery["summary"] = "白名單外成長告警已解除"
+        elif key == "hygiene:auto_clean_insufficient":
+            recovery["summary"] = "自動清後可用空間不足的告警已解除"
     return alerts_to_send, recoveries_to_send
 
 
@@ -2032,11 +2917,20 @@ def apply_delivery_outcome(
     }
 
 
+def _alert_count(issues):
+    return sum(issue.get("severity") != "info" for issue in issues)
+
+
 def format_alert_message(host_label, now, issues, total_active):
     ts = now.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    lines = [f"[告警] {host_label} 正式機巡檢異常 ({len(issues)} 項新/續報，共 {total_active} 項進行中) @ {ts}"]
+    count = _alert_count(issues)
+    if count:
+        lines = [f"[告警] {host_label} 正式機巡檢異常 ({count} 項新/續報，共 {total_active} 項進行中) @ {ts}"]
+    else:
+        lines = [f"[資訊] {host_label} 正式機巡檢資訊 @ {ts}"]
     for issue in issues:
-        lines.append(f"- {issue['summary']} ({issue['key']})")
+        prefix = "[資訊] " if issue.get("severity") == "info" else ""
+        lines.append(f"- {prefix}{issue['summary']} ({issue['key']})")
     return "\n".join(lines)
 
 
@@ -2044,7 +2938,9 @@ def format_recovery_message(host_label, now, recoveries):
     ts = now.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     lines = [f"[恢復] {host_label} 以下項目已恢復正常 ({len(recoveries)} 項) @ {ts}"]
     for rec in recoveries:
-        lines.append(f"- {rec['summary']} ({rec['key']})")
+        key = rec["key"]
+        suffix = "" if key.startswith("hygiene:growth:") else f" ({key})"
+        lines.append(f"- {rec['summary']}{suffix}")
     return "\n".join(lines)
 
 
@@ -3197,10 +4093,12 @@ def run_once(
         hygiene_report, hygiene_issues, next_hygiene_state, hygiene_skipped = check_hygiene(
             config,
             state_dir,
-            now,
+            utc_now() if now_was_none else now,
             check_only=check_only,
             monotonic_fn=monotonic_fn,
             prev_active_issues=prev_state.get("active_issues", {}),
+            statvfs_fn=statvfs_fn,
+            ismount_fn=ismount_fn,
         )
         if hygiene_skipped:
             skipped.extend(hygiene_skipped)
@@ -3255,6 +4153,7 @@ def run_once(
     report_skipped(skipped)
 
     all_issues = disk_issues + launchd_issues + http_issues + imap_issues + hygiene_issues + ws_issues
+    issue_count = _alert_count(all_issues)
 
     tg_cfg = config.get("telegram", {})
     tg_env = read_telegram_env(tg_cfg.get("env_file", "~/.config/jcv/portfolio-dashboard/portfolio-runtime.env"))
@@ -3264,8 +4163,8 @@ def run_once(
             "schema": "jcv.prod-watch-check/v1",
             "host": host_label,
             "at_utc": format_iso_utc(now),
-            "ok": len(all_issues) == 0,
-            "issue_count": len(all_issues),
+            "ok": issue_count == 0,
+            "issue_count": issue_count,
             "issues": all_issues,
             "disk": {
                 "volumes": disk_report["volumes"],
@@ -3325,13 +4224,14 @@ def run_once(
         tg_recovery_status = "suppressed" if recoveries_to_send else "none"
     else:
         if alerts_to_send:
-            alert_text = format_alert_message(host_label, now, alerts_to_send, len(all_issues))
+            alert_text = format_alert_message(host_label, now, alerts_to_send, issue_count)
             delivered_alerts, tg_alert_status = _dispatch_telegram(
                 tg_env, tg_cfg, alert_text, telegram_sender
             )
             if desktop_enabled:
+                title = f"{host_label} 正式機告警" if _alert_count(alerts_to_send) else f"[資訊] {host_label} 正式機巡檢資訊"
                 osascript_sender(
-                    f"{host_label} 正式機告警",
+                    title,
                     "；".join(item["summary"] for item in alerts_to_send[:3]),
                 )
 
@@ -3416,10 +4316,10 @@ def run_once(
         "schema": "jcv.prod-watch-run/v1",
         "host": host_label,
         "at_utc": format_iso_utc(now),
-        "ok": len(all_issues) == 0,
+        "ok": issue_count == 0,
         "free_gib": data_vol.get("avail_gib"),
         "used_pct": data_vol.get("used_pct"),
-        "issue_count": len(all_issues),
+        "issue_count": issue_count,
         "issues": [item["key"] for item in all_issues],
         "alerts_due": [item["key"] for item in alerts_to_send],
         "recoveries_due": [item["key"] for item in recoveries_to_send],
@@ -3440,6 +4340,9 @@ def run_once(
             "unexpected_repos": len(hygiene_report.get("repos", {}).get("unexpected", [])),
             "known_repos": len(hygiene_report.get("repos", {}).get("known", [])),
         }
+        for name in ("auto_clean", "growth_watch"):
+            if name in hygiene_report:
+                run_result["hygiene"][name] = hygiene_report[name]
     if ws_run_report is not None:
         run_result["worker_stuck"] = ws_run_report
     return run_result
@@ -3452,15 +4355,21 @@ def report_skipped(skipped):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Read-only mac-mini production watcher")
+    parser = argparse.ArgumentParser(description="mac-mini production watcher")
     parser.add_argument("--config", default=str(DEFAULT_CONFIG_PATH), help="Path to config.json")
-    parser.add_argument("--check", "--check-only", dest="check", action="store_true", help="Read-only inspection without writing state or notifying")
-    parser.add_argument("--trend", action="store_true", help="Read-only 24h disk cache trend comparison")
-    parser.add_argument("--no-notify", action="store_true", help="Write state/samples without sending notifications")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", "--check-only", dest="check", action="store_true", help="Read-only inspection without writing state or notifying")
+    mode.add_argument("--trend", action="store_true", help="Read-only 24h disk cache trend comparison")
+    mode.add_argument("--auto-clean-plan", action="store_true", help="Read-only auto-clean candidates, regardless of free space")
+    parser.add_argument("--no-notify", action="store_true", help="Run scheduled checks and configured auto-clean without sending notifications")
     parser.add_argument("--fail-on-issue", action="store_true", help="Exit 1 when active issues are found with --check")
     args = parser.parse_args(argv)
 
     config = load_config(args.config)
+    if args.auto_clean_plan:
+        report, _ = _auto_clean(config, None, utc_now(), time.monotonic, None, os.path.ismount, plan=True)
+        print(json.dumps(report, ensure_ascii=True))
+        return 0
     if args.trend:
         state_dir = expand_path(config.get("state_dir", "~/Library/Logs/jiucai-disk-watch"))
         history, skipped = read_history(state_dir / "samples.jsonl")
