@@ -19,6 +19,13 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - name: Install zsh if missing
+        if: runner.os == 'Linux'
+        run: |
+          if ! command -v zsh >/dev/null; then
+            sudo -n apt-get update
+            sudo -n apt-get install -y --no-install-recommends zsh
+          fi
       - run: python3 -B scripts/check.py
   up-to-date:
     if: github.event_name == 'pull_request'
