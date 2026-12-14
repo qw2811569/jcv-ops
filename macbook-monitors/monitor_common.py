@@ -25,8 +25,9 @@ def interval(value):
     return seconds
 
 
-def remote(script, *args, payload=b""):
-    return subprocess.run([*SSH, f"{REMOTE}/{script}", *args], input=payload,
+def remote(script, *args, payload=None):
+    stdin = {"stdin": subprocess.DEVNULL} if payload is None else {"input": payload}
+    return subprocess.run([*SSH, f"{REMOTE}/{script}", *args], **stdin,
                           capture_output=True, check=True, timeout=30).stdout
 
 

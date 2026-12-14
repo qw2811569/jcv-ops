@@ -3,6 +3,7 @@
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -29,6 +30,8 @@ if Path(sys.argv[0]).name == "gh":
     action = "gh"
 elif args[-1].endswith("ops_prod_versions.py"):
     action = "ssh"
+    if "-n" not in args and sys.stdin.buffer.read():
+        sys.exit(8)  # SSH consumed the caller's remaining commands.
 else:
     action = "send"
     (root / "heartbeat").write_bytes(sys.stdin.buffer.read())
@@ -77,7 +80,7 @@ class MacBookTests(unittest.TestCase):
         path.unlink(missing_ok=True)
         proc = subprocess.run([sys.executable, "-I", "-B", str(HERE / script), *args],
                               env=dict(self.env, FAIL=fail), cwd=self.home,
-                              stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
+                              input=b"next command\n", capture_output=True, timeout=15)
         self.assertEqual(proc.returncode, rc, proc.stderr)
         self.beat = json.loads(path.read_bytes())
         self.assertNotIn("synthetic private diagnostic", self.beat["summary"])
@@ -87,6 +90,14 @@ class MacBookTests(unittest.TestCase):
         with patch.object(deploy_drift.shutil, "which", side_effect=[None, "/opt/homebrew/bin/gh"]) as which:
             self.assertEqual(deploy_drift.gh_command(), "/opt/homebrew/bin/gh")
             which.assert_called_with("gh", path="/opt/homebrew/bin:/usr/local/bin")
+
+    def test_install_ssh_leaves_next_command_on_stdin(self):
+        card = (HERE / "INSTALL.md").read_text()
+        probe, = [line for line in card.splitlines() if line.startswith("ssh ")]
+        subprocess.run(["/bin/sh", "-ec", '"$@"\nread -r next\n[ "$next" = "next command" ]',
+                        "install", *shlex.split(probe)],
+                       env=self.env, cwd=self.home, input=b"next command\n",
+                       capture_output=True, check=True, timeout=10)
 
     def test_equal_and_transport(self):
         self.cli()
