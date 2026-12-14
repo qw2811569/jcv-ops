@@ -15,18 +15,3 @@ PRIVATE = re.compile(
 def safe_summary(text):
     line = " ".join(re.sub(r"[\x00-\x1f\x7f]", " ", text).split())
     return PRIVATE.sub("[REDACTED]", line)[:200]
-
-
-def rk_current_error(text):
-    """Check the entire link without normalizing, truncating or echoing it."""
-    if len(text) > 300:
-        return "link too long"
-    if re.search(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", text):
-        return "control character or line break"
-    try:
-        text.encode("utf-8")
-    except UnicodeEncodeError:
-        return "invalid UTF-8"
-    if PRIVATE.search(text):
-        return "masked link"
-    return None

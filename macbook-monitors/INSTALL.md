@@ -4,9 +4,20 @@
 
 ## 已安裝監看的 MacBook
 
-等 mac-mini 的 ha-pending 支援新欄位後，備份 `~/jcv-jobs/monitor/macbook-monitors/`，依序更新 `monitor_summary.py`、`monitor_common.py`、`deploy_drift.py`，跳過下方首次安裝與 plist 重載步驟。等下一輪回報，確認 `received_at` 已更新，若 `current` 為 `null`，查看 `macbook_versions.rk.error`。
+已照舊卡換過兩份 plist 的人，即使首輪因缺檔而出現 `exit 2`，也只要從新版 jcv-ops repo 根目錄複製下列四個檔案。缺少的目錄會自動建立。確認 `ls -l` 列出四個檔案，少一個就停。**不用修改或重載 plist。**
 
-自媒體的正式機檢查從 `/Volumes/JCV-Projects/runtime/jcv-ops/state/macbook-monitors/deploy-drift.json` 讀取 `macbook_versions.rk.current` 和 `received_at`，確認 MacBook 的 rk 版本與回報接收時間。
+```zsh
+/bin/zsh -e <<'ZSH'
+dest="$HOME/jcv-jobs/monitor/macbook-monitors"
+mkdir -p "$dest" "$HOME/jcv-jobs/logs"
+cp macbook-monitors/{deploy_drift,heartbeat_wrap,monitor_common}.py macmini/ha-pending/monitor_summary.py "$dest/"
+ls -l "$dest"/{deploy_drift,heartbeat_wrap,monitor_common,monitor_summary}.py
+ZSH
+```
+
+跳過下方備份試連和 plist 重載，等下一輪回報，確認 `received_at` 已更新。若 `current` 為 `null`，查看 `macbook_versions.rk.error`。
+
+自媒體的正式機檢查從 `/Volumes/JCV-Projects/runtime/jcv-ops/state/macbook-monitors/deploy-drift.json` 讀取 `macbook_versions.rk.current`（小寫 40 碼 SHA，無法取得時為 `null`）和 `received_at`（回報接收時間）。不傳送連結路徑。
 
 ## 先在 MacBook 備份和試連
 
@@ -28,14 +39,15 @@ fi
 echo "$backup" > "$monitor/jo19-last-backup"
 export PATH="/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
 command -v gh
-gh api repos/qw2811569/jcv-courses/commits/deploy%2Fmap-login-on-32153c6a --jq .sha
-ssh -o BatchMode=yes -o ConnectTimeout=10 mac-mini /usr/bin/python3 -I -B /Volumes/JCV-Projects/runtime/jcv-ops/ha-pending/current/ops_prod_versions.py
+gh api repos/qw2811569/jcv-courses/commits/deploy%2Fmap-login-on-32153c6a --jq .sha </dev/null
+ssh -n -o BatchMode=yes -o ConnectTimeout=10 mac-mini /usr/bin/python3 -I -B /Volumes/JCV-Projects/runtime/jcv-ops/ha-pending/current/ops_prod_versions.py
 mkdir -p "$dest" "$HOME/jcv-jobs/logs"
 cp macbook-monitors/{deploy_drift,heartbeat_wrap,monitor_common}.py macmini/ha-pending/monitor_summary.py "$dest/"
+ls -l "$dest"/{deploy_drift,heartbeat_wrap,monitor_common,monitor_summary}.py
 ZSH
 ```
 
-確認輸出包含課程分支 SHA 和四筆正式版資料，三個要比對的版本都可讀。
+確認輸出包含課程分支 SHA 和四筆正式版資料，三個要比對的版本都可讀。`ls -l` 必須列出四個檔案，少一個就停，不要改 plist。
 
 ## 只換 ProgramArguments 並重載
 
