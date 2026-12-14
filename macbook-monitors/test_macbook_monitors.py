@@ -115,27 +115,30 @@ class MacBookTests(unittest.TestCase):
             ["ssh", *SSH, REMOTE + "/ops_heartbeat.py", "write", "--name", "deploy-drift"],
         ])
 
-    def test_rk_current_is_the_raw_link_even_on_monitor_failure(self):
+    def test_rk_reports_only_sha_even_on_monitor_failure(self):
         link = self.home / ".local/share/rk/current"
         link.parent.mkdir(parents=True)
-        target = "../releases//rk  1"
-        link.symlink_to(target)
-        self.cli(fail="ssh", rc=1)
-        self.assertEqual(self.beat["status"], "fail")
-        self.assertEqual(self.beat["macbook_versions"], {"rk": {"current": target, "error": None}})
-        self.assertNotIn(target, (self.jobs / "logs/deploy-drift.log").read_text())
+        version = "958ca5f" + "0" * 33
+        for target in ("/Users/someone/.local/share/rk/" + version, "../releases/" + version.upper(), version):
+            with self.subTest(target=target):
+                link.unlink(missing_ok=True)
+                link.symlink_to(target)
+                self.cli(fail="ssh", rc=1)
+                self.assertEqual(self.beat["status"], "fail")
+                self.assertEqual(self.beat["macbook_versions"], {"rk": {"current": version, "error": None}})
+                self.assertNotIn(target, (self.jobs / "logs/deploy-drift.log").read_text())
 
     def test_unreportable_rk_does_not_drop_heartbeat(self):
         link = self.home / "custom"
-        for target in ("/Users/example/rk", "x" * 301, "one\ntwo"):
+        for target in ("/Users/example/rk", "x" * 301, "one\ntwo", SHA[:-1] + "g",
+                       SHA[:-1], SHA + "0", SHA + "\n", "one\ntwo/" + SHA):
             with self.subTest(target=target):
                 link.unlink(missing_ok=True)
                 link.symlink_to(target)
                 self.cli("--rk-current", str(link))
                 self.assertEqual(self.beat["status"], "ok")
                 rk = self.beat["macbook_versions"]["rk"]
-                self.assertIsNone(rk["current"])
-                self.assertTrue(rk["error"])
+                self.assertEqual(rk, {"current": None, "error": "not a sha"})
         with patch.object(deploy_drift.os, "readlink", return_value="bad\udcff"):
             self.assertIsNone(deploy_drift.rk_version(link)["current"])
 

@@ -128,11 +128,12 @@ class MonitorTests(unittest.TestCase):
         self.assertFalse(self.directory.exists())
 
     def test_rk_versions_round_trip_and_monitor_readback(self):
-        for current, error in (("rk  " + "版" * 296, None), (None, "x" * 200)):
+        for current, error in ((SHA, None), (SHA.upper(), None), (None, "x" * 200)):
             versions = {"rk": dict(current=current, error=error)}
             hb.write(NAME, json.dumps(dict(GOOD, macbook_versions=versions)).encode())
             doc = json.loads(self.path.read_bytes())
-            self.assertEqual(doc["macbook_versions"], versions)
+            expected = current.lower() if current is not None else None
+            self.assertEqual(doc["macbook_versions"], {"rk": dict(current=expected, error=error)})
             at = datetime.fromisoformat(doc["received_at"])
             self.assertEqual(check.monitor_check(NAME, NAME, self.path, at)["status"], "ok")
             self.assertEqual(check.monitor_check("main-ci-red", "CI", self.path, at)["status"], "empty")
@@ -140,14 +141,15 @@ class MonitorTests(unittest.TestCase):
     def test_invalid_versions_never_replace_previous_report(self):
         hb.write(NAME, json.dumps(GOOD).encode())
         previous = self.path.read_bytes()
-        rk = dict(current="releases/1", error=None)
+        rk = dict(current=SHA, error=None)
         invalid = [
             None, [], {}, {"other": rk}, {"rk": rk, "extra": {}},
             {"rk": None}, {"rk": {"current": "1"}}, {"rk": dict(rk, extra=1)},
             {"rk": dict(rk, error=False)}, {"rk": dict(rk, error="x" * 201)},
         ]
         for value in (1, "x" * 301, "a\nb", "\r", "\x00", "\x7f", "\x85", "\u2028",
-                      "x" * 210 + "/token=synthetic", "/Users/example/rk"):
+                      "x" * 210 + "/token=synthetic", "/Users/example/rk", "releases/" + SHA,
+                      "/Users/someone/.local/share/rk/" + SHA, SHA[:-1], SHA + "0", SHA[:-1] + "g", SHA + "\n"):
             invalid.append({"rk": dict(rk, current=value)})
         for versions in invalid:
             with self.subTest(versions=versions), self.assertRaises(ValueError):

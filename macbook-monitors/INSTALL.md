@@ -17,7 +17,7 @@ ZSH
 
 跳過下方備份試連和 plist 重載，等下一輪回報，確認 `received_at` 已更新。若 `current` 為 `null`，查看 `macbook_versions.rk.error`。
 
-自媒體的正式機檢查從 `/Volumes/JCV-Projects/runtime/jcv-ops/state/macbook-monitors/deploy-drift.json` 讀取 `macbook_versions.rk.current` 和 `received_at`，確認 MacBook 的 rk 版本與回報接收時間。
+自媒體的正式機檢查從 `/Volumes/JCV-Projects/runtime/jcv-ops/state/macbook-monitors/deploy-drift.json` 讀取 `macbook_versions.rk.current`（小寫 40 碼 SHA，無法取得時為 `null`）和 `received_at`（回報接收時間）。不傳送連結路徑。
 
 ## 先在 MacBook 備份和試連
 

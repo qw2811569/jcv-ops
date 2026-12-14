@@ -5,11 +5,12 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from monitor_summary import rk_current_error, safe_summary
+from monitor_summary import safe_summary
 
 DIRECTORY = Path("/Volumes/JCV-Projects/runtime/jcv-ops/state/macbook-monitors")
 NAMES = ("main-ci-red", "deploy-drift")
@@ -30,8 +31,10 @@ def validate_versions(versions):
     if not isinstance(rk, dict) or rk.keys() != {"current", "error"}:
         raise ValueError("invalid rk fields")
     current, error = rk["current"], rk["error"]
-    if current is not None and (not isinstance(current, str) or rk_current_error(current)):
-        raise ValueError("invalid rk current")
+    if current is not None:
+        if not isinstance(current, str) or not re.fullmatch("[a-fA-F0-9]{40}", current):
+            raise ValueError("invalid rk current")
+        rk["current"] = current.lower()
     if error is not None:
         if not isinstance(error, str) or len(error) > 200:
             raise ValueError("invalid rk error")
