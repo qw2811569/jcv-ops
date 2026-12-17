@@ -1334,6 +1334,263 @@ class HygieneTests(unittest.TestCase):
             finally:
                 locked.chmod(0o755)
 
+    def test_temp_scan_600k_files_finishes_in_three_60s_ticks(self):
+        # One top-level item alone costs 150s of stat. Change scandir order
+        # between processes so a raw directory offset cannot pass this test.
+        with _isolated_temp_dir() as tmp:
+            base = Path(tmp)
+            roots = [base / name for name in ("first", "large", "last")]
+            now = datetime(2026, 12, 17, 8, tzinfo=timezone.utc)
+            old = (now - timedelta(days=5)).timestamp()
+            for root in roots:
+                (root / "item").mkdir(parents=True)
+                os.utime(root / "item", (old, old))
+            cfg = {"hygiene": {"max_seconds": 60, "interval_hours": 6,
+                               "temp_roots": [{"path": str(p), "min_mib": 0} for p in roots]}}
+            real_scan = os.scandir
+            file_info = types.SimpleNamespace(st_dev=base.stat().st_dev, st_mode=stat.S_IFREG,
+                                              st_mtime=old, st_blocks=16, st_nlink=1)
+            visits = bytearray(600000)
+            ticks = 0
+
+            class Entry:
+                def __init__(self, parent, number, directory=False):
+                    self.number = number
+                    self.name = f"{number:06}"
+                    self.path = os.path.join(parent, self.name)
+                    self.directory = directory
+
+                def stat(self, *, follow_symlinks):
+                    nonlocal ticks
+                    if follow_symlinks:
+                        raise AssertionError("followed symlink")
+                    if self.directory:
+                        return types.SimpleNamespace(st_dev=file_info.st_dev, st_mode=stat.S_IFDIR,
+                                                     st_mtime=old, st_mtime_ns=int(old * 1e9),
+                                                     st_ino=self.number, st_blocks=0, st_nlink=2)
+                    visits[self.number] += 1
+                    ticks += 1
+                    return file_info
+
+            big = str(roots[1] / "item")
+
+            @contextmanager
+            def scan(path):
+                if path == big:
+                    yield (Entry(path, i, True) for i in range(48))
+                elif str(path).startswith(big + os.sep):
+                    offset = int(os.path.basename(path)) * 12500
+                    numbers = range(offset, offset + 12500)
+                    yield (Entry(path, i) for i in (reversed(numbers) if attempt % 2 else numbers))
+                else:
+                    with real_scan(path) as entries:
+                        yield entries
+
+            path = base / "hygiene-state.json"
+            with mock.patch.object(os, "scandir", scan):
+                for attempt in range(3):
+                    start = ticks
+                    at = now + timedelta(minutes=15 * attempt)
+                    report, issues, state, _ = PW.check_hygiene(cfg, base, at, monotonic_fn=lambda: ticks / 4000)
+                    self.assertFalse(report["cached"])
+                    self.assertLessEqual(ticks - start, 240000)
+                    self.assertLessEqual(report["elapsed_seconds"], 60)
+                    if attempt < 2:
+                        self.assertTrue(report["timed_out"])
+                        self.assertIsNone(state["last_complete_at_utc"])
+                        self.assertEqual(state["last_timeout_root"], str(roots[1]))
+                        self.assertEqual(state["consecutive_timeouts"], attempt + 1)
+                        self.assertLess(len(json.dumps(state)), 8192)
+                    PW.save_hygiene_state(path, state)
+            self.assertFalse(report["incomplete"])
+            self.assertEqual(state["last_complete_at_utc"], PW.format_iso_utc(at))
+            self.assertEqual(visits.count(1), len(visits))
+            self.assertEqual(len(issues), 3)
+            self.assertEqual(report["temp"]["roots"][1]["total_bytes"],
+                             600000 * 8192 + (roots[1] / "item").stat().st_blocks * 512)
+            self.assertEqual(state["consecutive_timeouts"], 0)
+            self.assertIsNone(state["last_timeout_root"])
+            self.assertNotIn("temp_progress", state)
+            cached, _, _, _ = PW.check_hygiene(cfg, base, at + timedelta(minutes=15))
+            self.assertTrue(cached["cached"])
+
+    def test_temp_resume_keeps_hardlinks_checks_late_mtime_and_ignores_check_only(self):
+        with _isolated_temp_dir() as tmp:
+            base = Path(tmp)
+            root = base / "temp"
+            item = root / "item"
+            now = datetime(2026, 12, 17, tzinfo=timezone.utc)
+            _write_real_bytes(item / "0", 4096)
+            _write_real_bytes(item / "a", 65536)
+            os.link(item / "a", item / "b")
+            _write_real_bytes(item / "z", 4096)
+            _set_tree_mtime(item, (now - timedelta(days=5)).timestamp())
+            cfg = {"hygiene": {"temp_roots": [{"path": str(root), "min_mib": 0}]}}
+            path = base / "hygiene-state.json"
+            expected = sum(p.stat().st_blocks * 512 for p in (item, item / "0", item / "a", item / "z"))
+            normal_entries = PW._temp_entries
+
+            def pause_before_b(directory, frame, check_time):
+                for entry in normal_entries(directory, frame, check_time):
+                    if entry.name == "b":
+                        raise TimeoutError()
+                    yield entry
+
+            with mock.patch.object(PW, "_temp_entries", pause_before_b):
+                first, _, state, _ = PW.check_hygiene(cfg, base, now)
+            self.assertTrue(first["timed_out"])
+            PW.save_hygiene_state(path, state)
+            later = now + timedelta(minutes=15)
+            resumed, issues, _, _ = PW.check_hygiene(cfg, base, later)
+            self.assertFalse(resumed["incomplete"])
+            self.assertEqual(resumed["temp"]["roots"][0]["total_bytes"], expected)
+            self.assertEqual(len(issues), 1)
+            os.utime(item / "z", (now.timestamp(), now.timestamp()))
+            _, issues, _, _ = PW.check_hygiene(cfg, base, later)
+            self.assertEqual(issues, [])
+
+            # A fresh check and a changed config must both visit the first file again.
+            os.utime(item / "z", ((now - timedelta(days=5)).timestamp(),) * 2)
+            os.utime(item / "0", (now.timestamp(), now.timestamp()))
+            _, issues, dry_state, _ = PW.check_hygiene(cfg, base, later, check_only=True)
+            self.assertIsNone(dry_state)
+            self.assertEqual(issues, [])
+            self.assertEqual(json.loads(path.read_text()), state)
+            cfg["hygiene"]["max_seconds"] = 55
+            _, issues, _, _ = PW.check_hygiene(cfg, base, later)
+            self.assertEqual(issues, [])
+
+    def test_temp_permission_error_does_not_reset_progress_or_allow_false_completion(self):
+        with _isolated_temp_dir() as tmp:
+            base = Path(tmp)
+            root = base / "temp"
+            at = datetime(2026, 12, 17, tzinfo=timezone.utc)
+            cfg = {"hygiene": {"temp_roots": [{"path": str(root), "min_mib": 0}]}}
+            for name in ("a-denied", "b", "c", "d"):
+                (root / name).mkdir(parents=True)
+            _set_tree_mtime(root, (at - timedelta(days=5)).timestamp())
+            visits = []
+            entries = PW._temp_entries
+
+            def walk(directory, frame, check_time):
+                if directory == str(root / "a-denied"):
+                    raise PermissionError()
+                for entry in entries(directory, frame, check_time):
+                    if attempt < 2 and entry.name == ("c", "d")[attempt]:
+                        raise TimeoutError()
+                    visits.append(entry.name)
+                    yield entry
+
+            with mock.patch.object(PW, "_temp_entries", walk):
+                for attempt in range(3):
+                    report, _, state, _ = PW.check_hygiene(cfg, base, at + timedelta(minutes=15 * attempt))
+                    self.assertEqual(report["timed_out"], attempt < 2)
+                    self.assertEqual(report["error_count"], 1)
+                    self.assertIn("PermissionError", state["last_errors"][0])
+                    self.assertIsNone(state["last_complete_at_utc"])
+                    PW.save_hygiene_state(base / "hygiene-state.json", state)
+            self.assertEqual(visits, ["a-denied", "b", "c", "d"])
+            self.assertTrue(report["incomplete"])
+            self.assertEqual(state["consecutive_timeouts"], 0)
+            self.assertNotIn("temp_progress", state)
+
+    def test_temp_resume_rechecks_changed_subdirectory_and_recovers_bad_cursor(self):
+        with _isolated_temp_dir() as tmp:
+            base = Path(tmp)
+            root = base / "temp"
+            sub = root / "item" / "sub"
+            at = datetime(2026, 12, 17, tzinfo=timezone.utc)
+            cfg = {"hygiene": {"temp_roots": [{"path": str(root), "min_mib": 0}]}}
+            _write_real_bytes(sub / "a", 4096)
+            _write_real_bytes(sub / "b", 8192)
+            old = (at - timedelta(days=5)).timestamp()
+            _set_tree_mtime(root, old)
+            entries = PW._temp_entries
+
+            def pause(directory, frame, check_time):
+                for entry in entries(directory, frame, check_time):
+                    if entry.name == "b":
+                        raise TimeoutError()
+                    yield entry
+
+            with mock.patch.object(PW, "_temp_entries", pause):
+                _, _, state, _ = PW.check_hygiene(cfg, base, at)
+            path = base / "hygiene-state.json"
+            PW.save_hygiene_state(path, state)
+            later = at + timedelta(minutes=15)
+            os.utime(sub, (at.timestamp(), at.timestamp()))
+            report, issues, _, _ = PW.check_hygiene(cfg, base, later)
+            self.assertFalse(report["incomplete"])
+            self.assertEqual(issues, [])
+            os.utime(sub, (old + 1, old + 1))
+            report, _, _, _ = PW.check_hygiene(cfg, base, later)
+            self.assertFalse(report["incomplete"])
+            self.assertEqual(report["temp"]["roots"][0]["total_bytes"], PW.allocated_bytes(sub.parent))
+            del state["temp_progress"]["0"]["item"]["frames"]
+            PW.save_hygiene_state(path, state)
+            report, _, _, _ = PW.check_hygiene(cfg, base, later)
+            self.assertFalse(report["incomplete"])
+            self.assertEqual(report["temp"]["roots"][0]["total_bytes"], PW.allocated_bytes(sub.parent))
+
+    def test_temp_retries_share_budget_with_growth_without_moving_its_schedule(self):
+        with _isolated_temp_dir() as tmp:
+            base = Path(tmp)
+            at = datetime(2026, 12, 17, tzinfo=timezone.utc)
+            cfg = {"hygiene": {"temp_roots": [{"path": str(base)}],
+                               "growth_watch": {"enabled": True, "roots": []}}}
+            starts, limits = [], []
+
+            def growth(config, prior, now, deadline, clock, start_scan):
+                starts.append(start_scan)
+                self.assertEqual(deadline, 60)
+                return {}, [], {"progress": {"pending": ["one"]} if prior is None else None}
+
+            def scan(config, now, deadline, monotonic_fn, progress):
+                limits.append(deadline)
+                return {"roots": [], "error_count": 0, "errors": [], "timed_out": len(limits) < 3,
+                        "timeout_root": str(base) if len(limits) < 3 else None}, []
+
+            with mock.patch.object(PW, "_growth_watch", growth), mock.patch.object(PW, "_scan_temp_roots", scan):
+                for minutes in (0, 15, 30, 45, 360):
+                    _, _, state, _ = PW.check_hygiene(cfg, base, at + timedelta(minutes=minutes),
+                                                      monotonic_fn=lambda: 0)
+                    if state:
+                        PW.save_hygiene_state(base / "hygiene-state.json", state)
+            self.assertEqual(starts, [True, False, False, False, True])
+            self.assertEqual(limits, [59.9, 29.9, 59.9, 59.9])
+
+    def test_legacy_timeout_retries_next_tick_and_tracks_repo_root(self):
+        with _isolated_temp_dir() as tmp:
+            base = Path(tmp)
+            at = datetime(2026, 12, 17, tzinfo=timezone.utc)
+            cfg = {"hygiene": {"repo_roots": [{"path": str(base)}],
+                               "temp_roots": [{"path": str(base / "other")}]}}
+            old = PW.format_iso_utc(at - timedelta(hours=14))
+            path = base / "hygiene-state.json"
+            PW.save_hygiene_state(path, {
+                "schema": PW.HYGIENE_STATE_SCHEMA, "config_hash": PW._hygiene_config_hash(cfg["hygiene"]),
+                "last_timed_out": True, "last_status": "incomplete", "last_complete_at_utc": old,
+                "last_attempt_at_utc": PW.format_iso_utc(at - timedelta(minutes=15)),
+                "last_complete_issues": [PW.make_issue("hygiene:internal_repos", "hygiene", "old", "")],
+            })
+            ticks = iter([0, 60])
+            report, issues, state, _ = PW.check_hygiene(cfg, base, at, monotonic_fn=lambda: next(ticks, 60))
+            self.assertFalse(report["cached"])
+            self.assertEqual(state["last_timeout_root"], str(base))
+            self.assertEqual(state["consecutive_timeouts"], 2)
+            self.assertEqual(state["last_complete_at_utc"], old)
+            self.assertEqual({issue["key"] for issue in issues}, {"hygiene:internal_repos", "hygiene:scan_stale"})
+            for n in range(1, 6):
+                PW.save_hygiene_state(path, state)
+                ticks = iter([0, 60])
+                _, _, state, _ = PW.check_hygiene(cfg, base, at + timedelta(minutes=n * 15),
+                                                   monotonic_fn=lambda: next(ticks, 60))
+            PW.save_hygiene_state(path, state)
+            cached, _, _, _ = PW.check_hygiene(cfg, base, at + timedelta(minutes=90))
+            self.assertTrue(cached["cached"])
+            retried, _, _, _ = PW.check_hygiene(cfg, base, at + timedelta(hours=6))
+            self.assertFalse(retried["incomplete"])
+
     def test_temp_root_thresholds_descendant_mtime_hardlink_exclude_and_top5(self):
         with _isolated_temp_dir() as tmp:
             root = Path(tmp)

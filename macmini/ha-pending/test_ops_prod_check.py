@@ -261,9 +261,39 @@ class ProdCheckTests(unittest.TestCase):
         write(self.paths["hygiene"], {"last_complete_at_utc": NOW.isoformat(), "last_errors": ["example"]})
         self.assertEqual(self.items()["hygiene"]["status"], "log_error")
 
+    def test_hygiene_timeout_detail_even_before_expiry_and_with_legacy_state(self):
+        root = "/Volumes/JCV-Projects/tmp"
+        state = {"last_timed_out": True, "last_timeout_root": root, "consecutive_timeouts": 3}
+        for age, status in ((None, "empty"), (14, "stale"), (6, "log_error")):
+            if age is not None:
+                state["last_complete_at_utc"] = (NOW - timedelta(hours=age)).isoformat()
+            write(self.paths["hygiene"], state)
+            result = self.items()["hygiene"]
+            self.assertEqual(result["status"], status)
+            self.assertIn(f"掃描逾時（根：{root}）", result["detail"])
+            self.assertIn("連續 3 次", result["detail"])
+        first = dict(state, consecutive_timeouts=1, temp_progress={"0": {"after": "a"}})
+        write(self.paths["hygiene"], first)
+        result = self.items()["hygiene"]
+        self.assertEqual(result["status"], "ok")
+        self.assertIn(f"掃描逾時（根：{root}），下輪續掃", result["detail"])
+        write(self.paths["hygiene"], dict(first, consecutive_timeouts=2))
+        self.assertEqual(self.items()["hygiene"]["status"], "log_error")
+        write(self.paths["hygiene"], {"last_timed_out": True, "last_report": {"temp": {"roots": [
+            {"path": "/other"}, {"timed_out": True, "path": root, "top5": [{"name": "private"}]},
+        ]}}})
+        detail = self.items()["hygiene"]["detail"]
+        self.assertIn(f"掃描逾時（根：{root}）", detail)
+        self.assertNotIn("private", detail)
+        write(self.paths["hygiene"], {"last_timed_out": True, "last_report": None})
+        self.assertIn("掃描逾時（根：未知）", self.items()["hygiene"]["detail"])
+        write(self.paths["hygiene"], dict(state, last_timed_out=False))
+        self.assertEqual(self.items()["hygiene"]["status"], "ok")
+
     def test_no_raw_input_in_details(self):
         bad = "https://example.invalid/?private=sample"
-        write(self.paths["hygiene"], {"last_complete_at_utc": NOW.isoformat(), "last_errors": [bad]})
+        write(self.paths["hygiene"], {"last_complete_at_utc": NOW.isoformat(), "last_errors": [bad],
+                                      "last_timed_out": True, "last_timeout_root": bad})
         write(self.paths["cd_err"], bad)
         write(self.paths["receipts"] / "bad.json", {"component": bad, "outcome": bad})
         for n in range(20):
