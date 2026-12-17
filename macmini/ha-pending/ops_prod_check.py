@@ -333,8 +333,9 @@ def monitor_check(key, name, path, now):
     return item(key, name, result, reason + "。" + safe_summary(data["summary"]), at, expected)
 
 
-def hygiene_errors(state):
+def hygiene_check(state, now):
     errors = []
+    note = ""
     if state.get("last_timed_out") is True:
         root = state.get("last_timeout_root")
         if not root:  # Older watchers recorded the root only in the partial report.
@@ -346,10 +347,15 @@ def hygiene_errors(state):
         label = safe_summary(root)[:80] if isinstance(root, str) and root.startswith(("/", "~")) else "未知"
         count = state.get("consecutive_timeouts")
         streak = f"，連續 {count} 次" if type(count) is int and count > 1 else ""
-        errors.append(f"掃描逾時（根：{label}）{streak}")
+        detail = f"掃描逾時（根：{label}）{streak}"
+        if count == 1 and state.get("temp_progress") and not state.get("stalled_timeouts"):
+            note = detail + "，下輪續掃"
+        else:
+            errors.append(detail)
     if state.get("last_errors"):
         errors.append("清理紀錄有錯誤")
-    return errors
+    return freshness("hygiene", "內碟整潔與成長告警", parse_time(state.get("last_complete_at_utc")),
+                     now - timedelta(hours=13), errors, note=note)
 
 
 def report(paths, now):
@@ -365,8 +371,7 @@ def report(paths, now):
                   stale_reason="" if cd.get("ok") is True else "最後一輪未成功"),
         freshness("prod-watch", "內碟巡檢與告警通知", parse_time(watch.get("at_utc")), now - HEARTBEAT,
                   recent_error(paths["watch_err"], since)),
-        freshness("hygiene", "內碟整潔與成長告警", parse_time(hygiene.get("last_complete_at_utc")),
-                  now - timedelta(hours=13), hygiene_errors(hygiene)),
+        hygiene_check(hygiene, now),
         freshness("worker-stuck", "施工終端卡住偵測", parse_time(worker.get("updated_at_utc")), now - HEARTBEAT),
         imap_check(paths["imap"], now),
         imap_recovery_mount_check(paths["mount_state"], now),

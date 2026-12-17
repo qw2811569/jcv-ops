@@ -272,6 +272,13 @@ class ProdCheckTests(unittest.TestCase):
             self.assertEqual(result["status"], status)
             self.assertIn(f"掃描逾時（根：{root}）", result["detail"])
             self.assertIn("連續 3 次", result["detail"])
+        first = dict(state, consecutive_timeouts=1, temp_progress={"0": {"after": "a"}})
+        write(self.paths["hygiene"], first)
+        result = self.items()["hygiene"]
+        self.assertEqual(result["status"], "ok")
+        self.assertIn(f"掃描逾時（根：{root}），下輪續掃", result["detail"])
+        write(self.paths["hygiene"], dict(first, consecutive_timeouts=2))
+        self.assertEqual(self.items()["hygiene"]["status"], "log_error")
         write(self.paths["hygiene"], {"last_timed_out": True, "last_report": {"temp": {"roots": [
             {"path": "/other"}, {"timed_out": True, "path": root, "top5": [{"name": "private"}]},
         ]}}})

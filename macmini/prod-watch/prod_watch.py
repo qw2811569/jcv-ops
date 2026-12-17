@@ -611,6 +611,10 @@ def _temp_entries(path, frame, check_time):
         frame["after"] = entry.name
 
 
+class _TempItemChanged(Exception):
+    """A saved frame no longer identifies the same subtree."""
+
+
 def _measure_temp_item(entry, info, cutoff, progress, check_time):
     """Resume a depth-first walk, including within a single large directory."""
     identity = [entry.name, info.st_dev, info.st_ino, info.st_mtime_ns]
@@ -639,7 +643,7 @@ def _measure_temp_item(entry, info, cutoff, progress, check_time):
             child = None
         if child is None:
             if len(frames) > len(stack):
-                raise OSError("unfinished directory disappeared during temp scan")
+                raise _TempItemChanged
             stack.pop()
             del frames[len(stack):]
             continue
@@ -648,16 +652,16 @@ def _measure_temp_item(entry, info, cutoff, progress, check_time):
         except OSError as exc:
             record(child.path, exc)
             continue
+        if not stat.S_ISLNK(st.st_mode) and st.st_dev == info.st_dev and st.st_mtime >= cutoff:
+            return None
         depth = len(stack)
         if depth < len(frames) and (
             not stat.S_ISDIR(st.st_mode) or st.st_dev != info.st_dev
             or frames[depth]["identity"] != [child.name, st.st_ino, st.st_mtime_ns]
         ):
-            raise OSError("directory changed during temp scan")
+            raise _TempItemChanged
         if stat.S_ISLNK(st.st_mode) or st.st_dev != info.st_dev:
             continue
-        if st.st_mtime >= cutoff:
-            return None
         item["mtime"] = max(item["mtime"], st.st_mtime)
         if stat.S_ISDIR(st.st_mode):
             if depth == len(frames):
@@ -685,8 +689,8 @@ def _scan_temp_roots(hygiene_cfg, now, deadline, monotonic_fn=time.monotonic, pr
     now_ts = now.timestamp()
     roots_report = []
     issues = []
-    errors = []
-    error_count = 0
+    errors = progress.get("errors", [])
+    error_count = progress.get("error_count", 0)
     timed_out = False
 
     for index, spec in enumerate(temp_roots):
@@ -747,7 +751,6 @@ def _scan_temp_roots(hygiene_cfg, now, deadline, monotonic_fn=time.monotonic, pr
         if cursor.get("identity") != identity:
             cursor = progress[str(index)] = {"identity": identity, "matched": []}
         matched_items = cursor["matched"]
-        errors_before = error_count
         try:
             for entry in _temp_entries(root_norm, cursor, check_time):
                 if entry.name.startswith(excludes):
@@ -758,7 +761,12 @@ def _scan_temp_roots(hygiene_cfg, now, deadline, monotonic_fn=time.monotonic, pr
                         continue
                     total_bytes, max_mtime = st.st_blocks * 512, st.st_mtime
                     if stat.S_ISDIR(st.st_mode):
-                        item = _measure_temp_item(entry, st, cutoff_mtime, cursor, check_time)
+                        try:
+                            item = _measure_temp_item(entry, st, cutoff_mtime, cursor, check_time)
+                        except _TempItemChanged:
+                            # The saved subtotal belongs to an older tree.
+                            cursor.pop("item", None)
+                            item = _measure_temp_item(entry, st, cutoff_mtime, cursor, check_time)
                         cursor.pop("item", None)
                         if item is None:
                             continue
@@ -795,10 +803,6 @@ def _scan_temp_roots(hygiene_cfg, now, deadline, monotonic_fn=time.monotonic, pr
             })
             continue
 
-        # Retry any root with skipped entries, without losing progress on
-        # other roots. An incomplete walk must never turn into a clean hit.
-        if error_count != errors_before:
-            progress.pop(str(index), None)
         if timed_out:
             roots_report.append({
                 "name": slug,
@@ -846,6 +850,10 @@ def _scan_temp_roots(hygiene_cfg, now, deadline, monotonic_fn=time.monotonic, pr
                 )
             )
 
+    # Keep errors alongside the cursor. Finish visiting the other items,
+    # but never certify a pass that skipped an unreadable entry.
+    if timed_out and error_count:
+        progress.update(error_count=error_count, errors=errors)
     return {
         "roots": roots_report,
         "error_count": error_count,
@@ -1817,9 +1825,9 @@ def check_hygiene(
     scheduled = scheduled_at is None or not 0 <= (now - scheduled_at).total_seconds() < interval_seconds
     scheduled_iso = now_iso if scheduled else format_iso_utc(scheduled_at)
     retry_timeout = same_config and prev_state.get("last_timed_out") is True
-    temp_progress = prev_state.get("temp_progress") if retry_timeout else None
-    if not isinstance(temp_progress, dict):
-        temp_progress = {}
+    stalled = prev_state.get("stalled_timeouts", 0) if retry_timeout else 0
+    if type(stalled) is not int or stalled < 0:
+        stalled = 0
     prev_complete_issues = [
         issue for issue in prev_complete_issues
         if not issue["key"].startswith(("hygiene:auto_clean", "hygiene:growth:"))
@@ -1860,7 +1868,8 @@ def check_hygiene(
             report["growth_watch"] = growth_report
         return report, issues + auto_issues + growth_issues, state, skipped
 
-    if not scheduled and not retry_timeout:
+    # Back off to scheduled ticks after six timeouts with no cursor movement.
+    if not scheduled and (not retry_timeout or stalled >= 6):
         prev_incomplete = prev_state.get("last_status") != "complete"
         issues = list(prev_complete_issues)
         stale_anchor = parse_iso_utc(prev_complete_at) or parse_iso_utc(prev_first_incomplete)
@@ -1891,9 +1900,22 @@ def check_hygiene(
     temp_deadline = deadline
     if retry_timeout and isinstance(previous_growth, dict) and previous_growth.get("progress") is not None:
         temp_deadline = min(deadline, (monotonic_fn() + deadline) / 2)
-    temp_report, temp_issues = _scan_temp_roots(
-        hygiene_cfg, now, temp_deadline, monotonic_fn=monotonic_fn, progress=temp_progress,
-    )
+    # Leave room for the last stat and reporting before the shared deadline.
+    temp_deadline -= min(0.1, max_seconds / 100)
+    saved = prev_state.get("temp_progress") if retry_timeout else None
+    temp_progress = deepcopy(saved) if isinstance(saved, dict) else {}
+    try:
+        temp_report, temp_issues = _scan_temp_roots(
+            hygiene_cfg, now, temp_deadline, monotonic_fn=monotonic_fn, progress=temp_progress,
+        )
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError, OverflowError):
+        if not saved:
+            raise
+        # A malformed checkpoint must not wedge all future attempts.
+        temp_progress = {}
+        temp_report, temp_issues = _scan_temp_roots(
+            hygiene_cfg, now, temp_deadline, monotonic_fn=monotonic_fn, progress=temp_progress,
+        )
     elapsed_seconds = round(max(0.0, monotonic_fn() - start_mono), 3)
 
     timed_out = bool(repo_report["timed_out"] or temp_report["timed_out"])
@@ -1976,6 +1998,7 @@ def check_hygiene(
         "last_timed_out": timed_out,
         "last_timeout_root": timeout_root,
         "consecutive_timeouts": previous_count + 1 if timed_out else 0,
+        "stalled_timeouts": stalled + 1 if timed_out and temp_progress == (saved or {}) else 0,
         "last_errors": all_errors,
         "last_complete_issues": carried_issues,
         "last_notified_by_key": preserved_notified,
