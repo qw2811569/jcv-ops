@@ -615,6 +615,8 @@ def is_waiting_for_ha(entry: InboxEntry) -> bool:
         return False
     if any(kw in last for kw in NO_REPLY_KEYWORDS):
         return False
+    if last.startswith("要 HA 做：") or re.match(r"要回（\d{1,2}:\d{2}", last):
+        return True
     return any(kw in last for kw in REQUEST_KEYWORDS)
 
 
