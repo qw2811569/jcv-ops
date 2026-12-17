@@ -35,6 +35,43 @@
 
 ---
 
+## 既有正式機停用登入時立即巡檢
+
+登入時 SSD 可能還沒掛好，巡檢會找不到 `current/prod_watch.py`。由 HA 在兩輪巡檢之間單獨執行本節，只把既有 plist 的 `RunAtLoad` 改為 `false`，保留每 900 秒的排程、程式路徑與環境設定。先確認巡檢和換版都已結束。
+
+```sh
+(
+  set -eu
+  LABEL=com.jiucai.mac-disk-watch
+  DOMAIN="gui/$(id -u)"
+  PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+  launchctl print "$DOMAIN/$LABEL" | grep -Eq '^[[:space:]]*state = (not running|waiting)$' ||
+    { echo "請先確認服務已載入且未執行"; exit 1; }
+  BACKUPS="$HOME/Library/Logs/jiucai-disk-watch/plist-backups"
+  mkdir -p "$BACKUPS"
+  SAVE=$(mktemp -d "$BACKUPS/pre-runatload.XXXXXX")
+  cp -p "$PLIST" "$SAVE/$LABEL.plist"
+  echo "備份 $SAVE/$LABEL.plist"
+  test "$(plutil -extract StartInterval raw "$PLIST")" = 900
+  plutil -replace RunAtLoad -bool false "$PLIST"
+  plutil -lint "$PLIST"
+  if ! launchctl bootout "$DOMAIN/$LABEL"; then
+    if launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
+      echo "原服務仍載入，請先排查 bootout 失敗原因"
+      exit 1
+    fi
+  fi
+  launchctl bootstrap "$DOMAIN" "$PLIST"
+  plutil -extract RunAtLoad raw "$PLIST"
+  plutil -extract StartInterval raw "$PLIST"
+  launchctl print "$DOMAIN/$LABEL" | grep -E 'state =|runs =|run interval =|properties ='
+)
+```
+
+讀回應依序為 `false`、`900`。確認服務已載入，沒有 `runatload` 屬性。等下一輪排程後確認 `~/Library/Logs/jiucai-disk-watch/latest.json` 已更新、`last exit code = 0`。若套用失敗，用 `cp -p` 將上方印出的備份還原至原 plist，通過 `plutil -lint` 後，已載入的服務先 `bootout`，再 `bootstrap` 並讀回。
+
+---
+
 ## 前置唯讀檢查（不印密鑰值）
 
 在 mac-mini 一般帳號 `chenkuichen` 終端機執行：

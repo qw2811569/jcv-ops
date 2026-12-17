@@ -25,6 +25,7 @@ PATHS = {
     "hygiene": "~/Library/Logs/jiucai-disk-watch/hygiene-state.json",
     "worker": "~/Library/Logs/jiucai-disk-watch/worker-stuck-state.json",
     "imap": "~/Library/Logs/jcv-imap-backup/run.log",
+    "mount_state": "~/Library/Logs/jcv-mount/mount-state.json",
     "ssd": "/Volumes/JCV-Projects",
     "volumes": "/Volumes",
     "podcast-login": "/Volumes/JCV-Projects/runtime/jcv-ops/podcast-login/current",
@@ -57,8 +58,8 @@ def iso(dt):
     return dt.isoformat() if dt else None
 
 
-def item(key, name, status, reason, latest=None, expected=None):
-    detail = f"最新 {iso(latest)}，{reason}" if latest else reason
+def item(key, name, status, reason, latest=None, expected=None, *, prefix_time=True):
+    detail = f"最新 {iso(latest)}，{reason}" if latest and prefix_time else reason
     return {"id": key, "name": name, "status": status, "latest": iso(latest),
             "expected": iso(expected), "detail": detail[:200]}
 
@@ -189,6 +190,24 @@ def imap_check(path, now):
     return freshness("imap-backup", "帳本異地備份", latest, expected, errors)
 
 
+def imap_recovery_mount_check(path, now):
+    key, name = "imap-recovery-mount", "帳本備份加密卷掛載"
+    state = read_object(path)
+    latest = parse_time(state.get("updated_at_utc"))
+    expected = now - timedelta(days=2)
+    if latest is None or latest < expected:
+        return freshness(key, name, latest, expected)
+    volumes = state.get("volumes")
+    recovery = volumes.get("jcv_imap_recovery") if isinstance(volumes, dict) else None
+    mounted = recovery.get("mounted") if isinstance(recovery, dict) else None
+    if mounted is False:
+        return item(key, name, "log_error", "加密卷沒掛，帳本備份會停；要本人用密碼掛上",
+                    latest, expected, prefix_time=False)
+    if mounted is True:
+        return item(key, name, "ok", "加密卷已掛載", latest, expected)
+    return item(key, name, "empty", "缺少有效的加密卷掛載狀態", latest, expected)
+
+
 def mount_check(ssd, volumes):
     try:
         mounted = ssd.stat().st_dev != volumes.stat().st_dev
@@ -305,6 +324,7 @@ def report(paths, now):
                   now - timedelta(hours=13), ["清理紀錄有錯誤"] if hygiene.get("last_errors") else []),
         freshness("worker-stuck", "施工終端卡住偵測", parse_time(worker.get("updated_at_utc")), now - HEARTBEAT),
         imap_check(paths["imap"], now),
+        imap_recovery_mount_check(paths["mount_state"], now),
         mount_check(paths["ssd"], paths["volumes"]),
         release_check("podcast-login", "Podcast 密碼入口", paths["podcast-login"], sha),
         release_check("ha-pending", "HA 待裁清單", paths["ha-pending"], sha),

@@ -18,7 +18,7 @@ sys.path.insert(0, str(HERE))
 import ops_prod_check as check  # noqa: E402
 
 NOW = datetime.fromisoformat("2026-12-14T12:00:00+08:00")
-IDS = {"cd-puller", "prod-watch", "hygiene", "worker-stuck", "imap-backup", "ssd-mount",
+IDS = {"cd-puller", "prod-watch", "hygiene", "worker-stuck", "imap-backup", "imap-recovery-mount", "ssd-mount",
        "podcast-login", "ha-pending", "tool-cache", "transcripts", "main-ci-red", "deploy-drift"}
 RUN = "20261213T232000+0800-abcd1234"
 SHA = "a" * 40
@@ -48,6 +48,8 @@ class ProdCheckTests(unittest.TestCase):
         write(p["watch_err"], "old", NOW - timedelta(days=8))
         write(p["hygiene"], {"last_complete_at_utc": NOW.isoformat(), "last_errors": []})
         write(p["worker"], {"updated_at_utc": NOW.isoformat()})
+        write(p["mount_state"], {"updated_at_utc": "2026-12-14T04:00:00+00:00",
+                                 "volumes": {"jcv_imap_recovery": {"mounted": True}}})
         write(p["imap"], json.dumps({"phase": "start", "runId": RUN}) + "\n" +
               json.dumps({"status": "RUN_OK", "runId": RUN}) + "\n")
         write(p["cd_state"], {"repos": {"org/jcv-ops": {"last_completed_sha": SHA}}})
@@ -167,6 +169,29 @@ class ProdCheckTests(unittest.TestCase):
         proc = self.cli()
         self.assert_contract(proc)
         self.assertNotIn(b"private", proc.stdout)
+
+    def test_imap_recovery_mount_cli(self):
+        path = self.paths["mount_state"]
+        path.unlink()
+        self.assertEqual(self.assert_contract(self.cli())["imap-recovery-mount"]["status"], "empty")
+        for stamp, mounted, status in (
+            ("2026-12-12T03:59:59Z", False, "stale"),
+            ("2026-12-12T04:00:00Z", True, "ok"),
+            ("2026-12-14T04:00:00Z", False, "log_error"),
+            ("2026-12-14T04:00:00Z", "false", "empty"),
+            ("invalid", True, "empty"),
+        ):
+            with self.subTest(stamp=stamp, mounted=mounted):
+                write(path, {"updated_at_utc": stamp, "last_outcome": "ok", "active_issues": {},
+                             "volumes": {"jcv_imap_recovery": {"mounted": mounted}}})
+                result = self.assert_contract(self.cli())["imap-recovery-mount"]
+                self.assertEqual(result["status"], status)
+                if status == "log_error":
+                    self.assertEqual(result["detail"], "加密卷沒掛，帳本備份會停；要本人用密碼掛上")
+                    self.assertEqual(result["latest"], NOW.isoformat())
+        for volumes in (None, {}, {"jcv_imap_recovery": []}):
+            write(path, {"updated_at_utc": NOW.isoformat(), "volumes": volumes})
+            self.assertEqual(self.items()["imap-recovery-mount"]["status"], "empty")
 
     def test_imap_schedule_cli(self):
         yesterday = "2026-12-13T23:20:00+08:00"
