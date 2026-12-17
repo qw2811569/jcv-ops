@@ -145,10 +145,16 @@ class HaPendingUnitTests(unittest.TestCase):
     def test_forwarding_depends_on_closure_prefix_and_negation(self):
         cases = [
             ("已結：先前已轉本人，等本人確認", "replied"),
+            ("已結案：先前已轉本人", "replied"),
+            ("已結束初審，已轉本人", "waiting_owner"),
             ("已轉本人", "waiting_owner"),
             ("前案已結，本案已轉本人", "waiting_owner"),
             ("不用再等本人", "replied"),
             ("不需再等本人", "replied"),
+            ("不要再等本人", "replied"),
+            ("毋須再轉本人", "replied"),
+            ("毋需再轉本人", "replied"),
+            ("不必再等待本人", "replied"),
             ("不必再轉本人", "replied"),
             ("無須再轉問本人", "replied"),
             ("無需再待本人裁示", "replied"),
