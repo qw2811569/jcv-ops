@@ -1064,6 +1064,88 @@ def _snapshot_tree(root_path):
     return entries
 
 
+class CdHealthCheckTests(unittest.TestCase):
+    def setUp(self):
+        tmp = _isolated_temp_dir()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.config_path = self.root / "config.json"
+        self.cfg = make_base_config(self.root, services=[])
+        self.cfg["http_checks"] = []
+        self.cfg["disk"] = {"track_caches": False}
+        self.tree = self.root / "repos"
+        self.tree.mkdir()
+        self.cfg["hygiene"] = {
+            "repo_roots": [{"path": str(self.tree), "max_depth": 2}],
+            "temp_roots": [],
+            "growth_watch": {"enabled": True, "roots": [{"path": str(self.tree), "depth": 1}]},
+            "auto_clean": {"enabled": True},
+        }
+
+    def invoke(self, *args):
+        self.config_path.write_text(json.dumps(self.cfg), encoding="utf-8")
+        with redirect_stdout(io.StringIO()) as output:
+            rc = PW.main(["--config", str(self.config_path), *args])
+        return rc, json.loads(output.getvalue())
+
+    def test_check_skips_scans_history_and_notifications(self):
+        self.cfg["disk"]["track_caches"] = True
+        with mock.patch.object(PW, "allocated_bytes", return_value=0) as measure, \
+                mock.patch.object(PW, "check_hygiene", wraps=PW.check_hygiene) as hygiene, \
+                mock.patch.object(PW, "_growth_watch", wraps=PW._growth_watch) as growth, \
+                mock.patch.object(PW, "_auto_clean") as clean, \
+                mock.patch.object(PW, "read_history", return_value=([], [])) as history, \
+                mock.patch.object(PW, "read_telegram_env", wraps=PW.read_telegram_env) as telegram:
+            rc, result = self.invoke("--check")
+        self.assertEqual(rc, 0)
+        for fn in (measure, hygiene, growth, clean, history, telegram):
+            fn.assert_not_called()
+        self.assertTrue(result["ok"])
+        self.assertTrue({"hygiene", "growth_watch", "auto_clean", "sample_caches"} <= set(result["skipped"]))
+        self.assertFalse((self.root / "state").exists())
+
+    def test_check_never_enumerates_large_tree_but_check_only_does(self):
+        for index in range(1024):
+            (self.tree / str(index)).touch()
+        with mock.patch.object(os, "scandir", wraps=os.scandir) as scan:
+            rc, _ = self.invoke("--check")
+            self.assertEqual(rc, 0)
+            scan.assert_not_called()
+            rc, full = self.invoke("--check-only", "--fail-on-issue")
+            scan.assert_any_call(str(self.tree))
+        self.assertIn("hygiene", full)
+        self.assertEqual(rc, 1)  # The fixture intentionally has no IMAP receipts.
+
+    def test_check_fails_on_unusable_state_without_overwriting_it(self):
+        state = self.root / "state"
+        state.write_text("keep", encoding="utf-8")
+        rc, result = self.invoke("--check")
+        self.assertEqual(rc, 1)
+        self.assertFalse(result["ok"])
+        self.assertEqual(state.read_text(encoding="utf-8"), "keep")
+
+    def test_check_probes_existing_state_dir_and_leaves_no_files(self):
+        state = self.root / "state"
+        state.mkdir()
+        (state / "prod-watch-state.json").write_text("{}", encoding="utf-8")
+        before = _snapshot_tree(state)
+        with mock.patch.object(tempfile, "TemporaryFile", wraps=tempfile.TemporaryFile) as probe:
+            rc, result = self.invoke("--check")
+            probe.assert_called_once_with(dir=state)
+        self.assertEqual(rc, 0)
+        self.assertEqual(result["mode"], "health")
+        self.assertEqual(_snapshot_tree(state), before)
+
+    def test_check_rejects_bad_config_before_state_probe(self):
+        self.cfg = []
+        with mock.patch.object(tempfile, "TemporaryFile") as probe:
+            rc, result = self.invoke("--check")
+            probe.assert_not_called()
+        self.assertEqual(rc, 1)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"], "invalid_config")
+
+
 class HygieneTests(unittest.TestCase):
     def _run_with_fakes(self, cfg, root, now, tg_port=9, check_only=False, monotonic_fn=None, **senders):
         vols = {
