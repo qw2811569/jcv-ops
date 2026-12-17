@@ -12,7 +12,7 @@ usage() {
 Usage: install.sh [--check | --apply | --rollback] [options]
   --check             唯讀檢查安裝狀態與 SSD 掛載（預設；不寫入任何檔案）
   --apply             備份並安裝 worker-tmpdir.zsh 至 ~/.local/share/jcv-worker-tmpdir/，更新 ~/.zshenv
-  --rollback          移除 ~/.zshenv 標記區段並移除已安裝腳本（逐 byte 還原原設定檔）
+  --rollback          退回最近一次有變更的安裝，保留標記外的使用者修改
   --home <dir>        目標 HOME 目錄（預設 $HOME，供隔離測試）
   --ssd-root <dir>    SSD 根目錄（預設 /Volumes/JCV-Projects，供檢查與測試）
   --python-bin <path> python3 執行檔路徑
@@ -93,6 +93,9 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 SOURCE_SCRIPT="${SCRIPT_DIR}/worker-tmpdir.zsh"
 
 exec "$PYTHON_BIN" -I -B - "$MODE" "$TARGET_HOME" "$SSD_ROOT" "$SOURCE_SCRIPT" <<'PY'
+from contextlib import ExitStack
+import json
+import uuid
 from datetime import datetime, timezone
 import hashlib
 import os
@@ -125,41 +128,6 @@ def refuse_symlink(path: Path, label: str):
     if stat.S_ISLNK(st.st_mode):
         fail(f"{label} must not be a symlink: {path}")
     return st
-
-
-def ensure_real_dir(path: Path, mode: int, label: str):
-    st = refuse_symlink(path, label)
-    if st is None:
-        path.mkdir(mode=mode, parents=False, exist_ok=True)
-        st = refuse_symlink(path, label)
-    if st is None or not stat.S_ISDIR(st.st_mode):
-        fail(f"{label} is not a directory: {path}")
-
-
-def ensure_parent_dirs(install_dir: Path, target_home: Path):
-    local_dir = target_home / ".local"
-    share_dir = local_dir / "share"
-    ensure_real_dir(local_dir, 0o755, ".local")
-    ensure_real_dir(share_dir, 0o755, ".local/share")
-    ensure_real_dir(install_dir, 0o755, "install dir")
-
-
-def atomic_write_bytes(dest: Path, data: bytes, mode: int):
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.tmp.", dir=str(dest.parent))
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
-        os.chmod(tmp_path, mode)
-        os.replace(tmp_path, dest)
-    except Exception:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -255,132 +223,200 @@ def run_check(target_home: Path, ssd_root: Path, source_script: Path):
     sys.exit(rc)
 
 
-def run_apply(target_home: Path, source_script: Path):
-    if not source_script.is_file() or source_script.is_symlink():
-        fail(f"source script missing or invalid: {source_script}")
-    source_bytes = source_script.read_bytes()
+def read_file(path):
+    st = refuse_symlink(path, path.name)
+    if st is None:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        fail(f"not a regular file: {path}")
+    return path.read_bytes(), stat.S_IMODE(st.st_mode)
 
-    st_home = refuse_symlink(target_home, "target home")
-    if st_home is None or not stat.S_ISDIR(st_home.st_mode):
-        fail(f"target home directory does not exist: {target_home}")
 
-    install_dir = target_home / ".local" / "share" / "jcv-worker-tmpdir"
-    installed_script = install_dir / "worker-tmpdir.zsh"
-    backup_dir = install_dir / "backups"
-    zshenv_path = target_home / ".zshenv"
+def with_block(raw):
+    lines, span = find_marked_block(raw)
+    if span is not None:
+        start, end = span
+        return b"".join(lines[:start]) + BLOCK_BYTES + b"".join(lines[end + 1:])
+    sep = b"\n" if raw and not raw.endswith(b"\n") else b""
+    return raw + sep + BLOCK_BYTES
 
-    ensure_parent_dirs(install_dir, target_home)
-    ensure_real_dir(backup_dir, 0o700, "backup dir")
 
-    st_inst = refuse_symlink(installed_script, "installed script")
-    if st_inst is not None and not stat.S_ISREG(st_inst.st_mode):
-        fail(f"installed script path is not a regular file: {installed_script}")
+def restored_env(current, original, same_file):
+    # Preserve deletions, replacements and edits outside the managed block.
+    if current is None:
+        return None
+    raw, mode = current
+    lines, span = find_marked_block(raw)
+    if span is None:
+        return current
+    start, end = span
+    if b"".join(lines[start:end + 1]) != BLOCK_BYTES:
+        fail("managed .zshenv block edited since apply")
+    before = original[0] if original else b""
+    if raw == with_block(before) and same_file:
+        return original
+    old_lines, old_span = find_marked_block(before)
+    old_block = b""
+    if old_span:
+        old_block = b"".join(old_lines[old_span[0]:old_span[1] + 1])
+    return b"".join(lines[:start]) + old_block + b"".join(lines[end + 1:]), mode
 
-    st_zshenv = refuse_symlink(zshenv_path, ".zshenv")
-    if st_zshenv is not None and not stat.S_ISREG(st_zshenv.st_mode):
-        fail(f".zshenv is not a regular file: {zshenv_path}")
 
-    # Validate .zshenv markers BEFORE writing installed_script or backups so corrupted state fails closed atomically.
-    if st_zshenv is None:
-        orig_bytes = b""
-        orig_mode = 0o644
-        new_bytes = BLOCK_BYTES
-    else:
-        orig_bytes = zshenv_path.read_bytes()
-        orig_mode = stat.S_IMODE(st_zshenv.st_mode)
-        lines, span = find_marked_block(orig_bytes)
-        if span is not None:
-            start, end = span
-            new_bytes = b"".join(lines[:start]) + BLOCK_BYTES + b"".join(lines[end + 1:])
-        elif orig_bytes == b"" or orig_bytes.endswith(b"\n"):
-            new_bytes = orig_bytes + BLOCK_BYTES
+def stage(path, data, mode, cleanup):
+    fd, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    tmp = Path(name)
+    cleanup.callback(tmp.unlink, missing_ok=True)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fchmod(f.fileno(), mode)
+        os.fsync(f.fileno())
+    return tmp
+
+
+def replace_all(changes, cleanup, staged_files=None):
+    # Stage both directions before publishing. Hard links retain the exact
+    # original inode for compensation without needing extra disk space on error.
+    prepared = []
+    for path, current, new in changes:
+        if current == new:
+            continue
+        if staged_files and path in staged_files:
+            staged = staged_files[path]
         else:
-            new_bytes = orig_bytes + b"\n" + BLOCK_BYTES
+            staged = stage(path, *new, cleanup) if new is not None else None
+        undo = None
+        if current is not None:
+            undo = path.with_name(f".{path.name}.{uuid.uuid4().hex}")
+            os.link(path, undo)
+            cleanup.callback(undo.unlink, missing_ok=True)
+        prepared.append((path, staged, undo))
 
-    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    script_changed = False
-    if st_inst is None or installed_script.read_bytes() != source_bytes:
-        if st_inst is not None:
-            atomic_write_bytes(backup_dir / f"worker-tmpdir.zsh.{ts}.bak", installed_script.read_bytes(), 0o600)
-        atomic_write_bytes(installed_script, source_bytes, 0o644)
-        script_changed = True
-
-    orig_snap = backup_dir / "zshenv.orig"
-    orig_absent = backup_dir / "zshenv.orig.absent"
-    refuse_symlink(orig_snap, "zshenv.orig")
-    refuse_symlink(orig_absent, "zshenv.orig.absent")
-
-    if not orig_snap.exists() and not orig_absent.exists():
-        if st_zshenv is None:
-            atomic_write_bytes(orig_absent, b"absent\n", 0o600)
-        else:
-            atomic_write_bytes(orig_snap, orig_bytes, 0o600)
-
-    zshenv_changed = False
-    if st_zshenv is None or orig_bytes != new_bytes:
-        if st_zshenv is not None:
-            atomic_write_bytes(backup_dir / f"zshenv.{ts}.bak", orig_bytes, 0o600)
-        atomic_write_bytes(zshenv_path, new_bytes, orig_mode)
-        zshenv_changed = True
-
-    if script_changed or zshenv_changed:
-        print(f"STATUS=APPLIED script_changed={int(script_changed)} zshenv_changed={int(zshenv_changed)}")
-    else:
-        print("STATUS=ALREADY_INSTALLED")
-    sys.exit(0)
-
-
-def run_rollback(target_home: Path):
-    install_dir = target_home / ".local" / "share" / "jcv-worker-tmpdir"
-    installed_script = install_dir / "worker-tmpdir.zsh"
-    backup_dir = install_dir / "backups"
-    zshenv_path = target_home / ".zshenv"
-
-    refuse_symlink(target_home / ".local", ".local")
-    refuse_symlink(target_home / ".local" / "share", ".local/share")
-    refuse_symlink(install_dir, "install dir")
-    st_inst = refuse_symlink(installed_script, "installed script")
-    st_zshenv = refuse_symlink(zshenv_path, ".zshenv")
-
-    zshenv_changed = False
-    if st_zshenv is not None:
-        if not stat.S_ISREG(st_zshenv.st_mode):
-            fail(f".zshenv is not a regular file: {zshenv_path}")
-        orig_bytes = zshenv_path.read_bytes()
-        lines, span = find_marked_block(orig_bytes)
-        if span is not None:
-            start, end = span
-            stripped = b"".join(lines[:start]) + b"".join(lines[end + 1:])
-
-            if backup_dir.is_dir() and not backup_dir.is_symlink():
-                ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-                atomic_write_bytes(backup_dir / f"zshenv.pre-rollback.{ts}.bak", orig_bytes, 0o600)
-
-            orig_snap = backup_dir / "zshenv.orig"
-            orig_absent = backup_dir / "zshenv.orig.absent"
-            if orig_snap.is_file() and not orig_snap.is_symlink():
-                snap_bytes = orig_snap.read_bytes()
-                if not snap_bytes.endswith(b"\n") and stripped == snap_bytes + b"\n":
-                    stripped = snap_bytes
-
-            if orig_absent.is_file() and not orig_absent.is_symlink() and stripped == b"":
-                zshenv_path.unlink()
+    with ExitStack() as restore:
+        for path, staged, undo in prepared:
+            if staged is None:
+                path.unlink()
             else:
-                atomic_write_bytes(zshenv_path, stripped, stat.S_IMODE(st_zshenv.st_mode))
-            zshenv_changed = True
+                os.replace(staged, path)
+            if undo is None:
+                restore.callback(path.unlink)
+            else:
+                restore.callback(os.replace, undo, path)
+        restore.pop_all()
 
-    script_removed = False
-    if st_inst is not None:
-        if not stat.S_ISREG(st_inst.st_mode):
-            fail(f"installed script is not a regular file: {installed_script}")
-        installed_script.unlink()
-        script_removed = True
 
-    if zshenv_changed or script_removed:
-        print(f"STATUS=ROLLED_BACK zshenv_changed={int(zshenv_changed)} script_removed={int(script_removed)}")
-    else:
-        print("STATUS=ALREADY_ABSENT")
-    sys.exit(0)
+def snapshot(backups, prefix, script, env, failed):
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    folder = Path(tempfile.mkdtemp(prefix=f"{prefix}-{stamp}-", dir=backups))
+    failed.callback(folder.rmdir)
+    for name, item in (("zshenv", env), ("script", script)):
+        path = folder / (name if item else name + ".absent")
+        with path.open("xb") as stream:
+            failed.callback(path.unlink)
+            os.fchmod(stream.fileno(), 0o600)
+            if item:
+                stream.write(item[0])
+            stream.flush()
+            os.fsync(stream.fileno())
+    return folder
+
+
+def load_original(folder, name, mode):
+    if mode is None:
+        if read_file(folder / (name + ".absent")) is None:
+            fail(f"missing absence record: {name}")
+        return None
+    item = read_file(folder / name)
+    if item is None:
+        fail(f"missing backup: {name}")
+    return item[0], mode
+
+
+def change(mode, home, source, failed, cleanup):
+    local = home / ".local"
+    install = local / "share" / "jcv-worker-tmpdir"
+    backups = install / "backups"
+    for path in (local, local / "share", install, backups):
+        st = refuse_symlink(path, path.name)
+        if st is None:
+            if mode == "apply":
+                path.mkdir(mode=0o700 if path == backups else 0o755)
+                failed.callback(path.rmdir)
+        elif not stat.S_ISDIR(st.st_mode):
+            fail(f"not a directory: {path}")
+
+    script_path = install / "worker-tmpdir.zsh"
+    env_path = home / ".zshenv"
+    active_path = backups / "last-apply.json"
+    script = read_file(script_path)
+    env = read_file(env_path)
+    active = read_file(active_path)
+    for legacy in ("zshenv.orig", "zshenv.orig.absent"):
+        refuse_symlink(backups / legacy, legacy)
+
+    if mode == "apply":
+        src = read_file(source)
+        if src is None:
+            fail(f"missing source: {source}")
+        new_script = script if script and script[0] == src[0] else (src[0], 0o644)
+        raw, permissions = env or (b"", 0o644)
+        new_env = (with_block(raw), permissions)
+        if script == new_script and env == new_env:
+            return "STATUS=ALREADY_INSTALLED"
+
+        folder = snapshot(backups, "apply", script, env, failed)
+        # Record the identity of the installed file before publication so a
+        # later user-created file is never mistaken for an absent original.
+        env_tmp = stage(env_path, *new_env, cleanup) if new_env != env else env_path
+        st = env_tmp.stat()
+        state = dict(folder=folder.name, script_mode=script and script[1],
+                     env_mode=env and env[1], env_id=[st.st_dev, st.st_ino],
+                     script_sha=sha256_bytes(new_script[0]))
+        new_active = (json.dumps(state).encode(), 0o600)
+        replace_all([(script_path, script, new_script), (env_path, env, new_env),
+                     (active_path, active, new_active)], cleanup, {env_path: env_tmp})
+        return f"STATUS=APPLIED script_changed={int(script != new_script)} zshenv_changed={int(env != new_env)}"
+
+    if active is None:
+        if script or (env and find_marked_block(env[0])[1]):
+            fail("no current apply record; inspect legacy installation before rollback")
+        return "STATUS=ALREADY_ABSENT"
+
+    state = json.loads(active[0])
+    name = state["folder"]
+    if not name.startswith("apply-") or Path(name).name != name:
+        fail("invalid apply record")
+    folder = backups / name
+    refuse_symlink(folder, "apply backup")
+    old_script = load_original(folder, "script", state["script_mode"])
+    old_env = load_original(folder, "zshenv", state["env_mode"])
+    if script and sha256_bytes(script[0]) != state["script_sha"]:
+        fail("installed script edited since apply")
+    st = env_path.stat() if env else None
+    same_file = st is not None and [st.st_dev, st.st_ino] == state["env_id"]
+    new_env = restored_env(env, old_env, same_file)
+    snapshot(backups, "pre-rollback", script, env, failed)
+    replace_all([(env_path, env, new_env), (script_path, script, old_script),
+                 (active_path, active, None)], cleanup)
+    return f"STATUS=ROLLED_BACK zshenv_changed={int(env != new_env)} script_removed={int(bool(script) and not old_script)}"
+
+
+def run_change(mode, home, source):
+    st = refuse_symlink(home, "target home")
+    if st is None or not stat.S_ISDIR(st.st_mode):
+        fail(f"target home directory does not exist: {home}")
+    lock = home / ".jcv-worker-tmpdir.lock"
+    try:
+        lock.mkdir(mode=0o700)
+    except FileExistsError:
+        fail(f"installer locked: {lock}")
+    try:
+        with ExitStack() as failed, ExitStack() as cleanup:
+            result = change(mode, home, source, failed, cleanup)
+            failed.pop_all()
+    finally:
+        lock.rmdir()
+    print(result)
 
 
 def main():
@@ -391,10 +427,8 @@ def main():
 
     if mode == "check":
         run_check(target_home, ssd_root, source_script)
-    elif mode == "apply":
-        run_apply(target_home, source_script)
-    elif mode == "rollback":
-        run_rollback(target_home)
+    elif mode in ("apply", "rollback"):
+        run_change(mode, target_home, source_script)
     else:
         fail(f"unsupported mode: {mode}", code=2)
 

@@ -786,11 +786,16 @@ def _scan_temp_roots(hygiene_cfg, now, deadline, monotonic_fn=time.monotonic):
                 f"{item['name']}={_format_size_bytes(item['allocated_bytes'])}@{item['idle_hours']}h"
                 for item in top5
             )
+            if slug == "worker-tmpdir":
+                summary = f"施工暫存 {len(matched_items)} 項（共 {_format_size_bytes(root_total_bytes)}）"
+            else:
+                summary = (f"暫存目錄 {root_norm} 有 {len(matched_items)} 項閒置逾 {min_idle_hours:g}h"
+                           f"（共 {_format_size_bytes(root_total_bytes)}）; 最大: {top_text}")
             issues.append(
                 make_issue(
                     f"hygiene:stale_temp:{slug}",
                     "hygiene",
-                    f"暫存目錄 {root_norm} 有 {len(matched_items)} 項閒置逾 {min_idle_hours:g}h（共 {_format_size_bytes(root_total_bytes)}）; 最大: {top_text}",
+                    summary,
                     f"root={root_norm}, min_idle_hours={min_idle_hours:g}, min_mib={min_mib:g}, total={_format_size_bytes(root_total_bytes)}, top5=[{detail_items}]",
                 )
             )
@@ -2802,6 +2807,22 @@ def save_watch_state(path, state):
     os.replace(str(temp), str(path))
 
 
+def _worker_temp_notification(item, recovered=False):
+    # Cached issues and pending recoveries may still hold pre-upgrade paths.
+    summary = item.get("summary") or ""
+    if item["key"] == "hygiene:stale_temp:worker-tmpdir":
+        if recovered:
+            summary = "施工暫存告警已解除"
+        else:
+            match = re.search(r"(\d+) 項(?:閒置逾 [0-9.]+h)?（共 ([0-9.]+ [MG]iB)）", summary)
+            summary = f"施工暫存 {match[1]} 項（共 {match[2]}）" if match else "施工暫存告警"
+    elif item["key"] == "hygiene:scan_stale" and "/Volumes/JCV-Projects/cache/tmp/" in summary:
+        summary = "整潔掃描逾時告警已解除" if recovered else "整潔掃描未完整成功"
+    else:
+        return item
+    return {**item, "summary": summary}
+
+
 def evaluate_notifications(
     prev_state,
     current_issues,
@@ -2866,7 +2887,8 @@ def evaluate_notifications(
             recovery["summary"] = "白名單外成長告警已解除"
         elif key == "hygiene:auto_clean_insufficient":
             recovery["summary"] = "自動清後可用空間不足的告警已解除"
-    return alerts_to_send, recoveries_to_send
+    return ([_worker_temp_notification(item) for item in alerts_to_send],
+            [_worker_temp_notification(item, recovered=True) for item in recoveries_to_send])
 
 
 def apply_delivery_outcome(

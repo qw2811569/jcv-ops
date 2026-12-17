@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[1]
@@ -21,6 +22,8 @@ TMP_BASE = REPO_ROOT / ".tmp"
 ZSH_SCRIPT = HERE / "worker-tmpdir.zsh"
 INSTALL_SCRIPT = HERE / "install.sh"
 ZSH_BIN = shutil.which("zsh") or ("/bin/zsh" if Path("/bin/zsh").is_file() else None)
+if ZSH_BIN is None and (os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS")):
+    raise RuntimeError("zsh is required for worker-tmpdir CI")
 BASH_BIN = "/bin/bash" if Path("/bin/bash").is_file() else shutil.which("bash")
 PROD_PREFIX_LEN = len("/Volumes/JCV-Projects/cache/tmp/")
 VALID_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -293,6 +296,40 @@ class WorkerZshTests(WorkerTmpdirTestBase):
         self.assertEqual(stat.S_IMODE((self.ssd / "cache" / "tmp").stat().st_mode), 0o700)
         self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o700)
 
+    def test_full_task_binding_and_reserved_hash_names(self):
+        def lookup(key):
+            res = self.run_zsh_source(self.base_env(task=key))
+            self.assertEqual((res.returncode, res.stderr), (0, ""))
+            vals = self.parse_vars(res.stdout)
+            self.assertEqual(vals["TMPDIR"], vals["TMP"])
+            self.assertEqual(vals["TMPDIR"], vals["TEMP"])
+            return Path(vals["TMPDIR"])
+
+        prefix = "Volumes-JCV-Projects-app-"
+        keys = [
+            prefix + "jcv-courses#2", "Volumes-JCV-Projects-jcv-courses#2",
+            "jcv-courses#2", "jcv-courses.bak-private-20261209#2",
+            prefix + "jcv-courses.bak-private-20261209#2",
+            prefix + "jcv-courses.bak-e9ec5354#2",
+            prefix + "JCV-COURSES#2",
+        ]
+        targets = [lookup(key) for key in keys]
+        self.assertNotIn(self.orig_tmp, targets)
+        self.assertEqual(len({t.name.lower() for t in targets}), len(keys))
+        for key, target in zip(keys, targets):
+            self.assertEqual(lookup(key), target)
+            self.assertEqual((target / ".herdr-task").read_bytes(), key.encode())
+
+        marker = targets[0] / ".herdr-task"
+        for invalid in (keys[1].encode(), keys[0].encode() + b"\n", b""):
+            marker.write_bytes(invalid)
+            self.assertEqual(lookup(keys[0]), self.orig_tmp)
+            self.assertEqual(marker.read_bytes(), invalid)
+        marker.unlink()
+        marker.symlink_to(self.root / "missing")
+        self.assertEqual(lookup(keys[0]), self.orig_tmp)
+        self.assertFalse(marker.exists())
+
     def test_path_length_limit_and_collision_resistance(self):
         tasks = [
             "Volumes-JCV-Projects-app-jcv-podcast#37",
@@ -444,6 +481,127 @@ class InstallScriptTests(WorkerTmpdirTestBase):
             f.write(b"export B=2\n")
         self.assertEqual(self.run_install("--rollback").returncode, 0)
         self.assertEqual(zshenv.read_bytes(), b"export A=1\nexport B=2\n")
+
+    def test_reinstall_after_rollback_preserves_later_user_file(self):
+        env = self.home / ".zshenv"
+        backups = self.home / ".local/share/jcv-worker-tmpdir/backups"
+        for original in (None, b"", b"export SECOND=2"):
+            if original is not None:
+                env.write_bytes(original)
+                env.chmod(0o640)
+            self.assertEqual(self.run_install("--apply").returncode, 0)
+            self.assertEqual(self.run_install("--rollback").returncode, 0)
+            if original is None:
+                self.assertFalse(env.exists())
+            else:
+                self.assertEqual(env.read_bytes(), original)
+                self.assertEqual(stat.S_IMODE(env.stat().st_mode), 0o640)
+        self.assertEqual(len(list(backups.glob("apply-*"))), 3)
+        self.assertEqual(len(list(backups.glob("pre-rollback-*"))), 3)
+
+    def test_upgrade_returns_to_previous_script_and_keeps_legacy_backups(self):
+        install = self.home / ".local/share/jcv-worker-tmpdir"
+        backups = install / "backups"
+        backups.mkdir(parents=True)
+        legacy = backups / "zshenv.orig.absent"
+        legacy.write_bytes(b"absent\n")
+        script = install / "worker-tmpdir.zsh"
+        script.write_bytes(b"# earlier version\n")
+        script.chmod(0o640)
+        env = self.home / ".zshenv"
+        env.write_bytes(self.installer()["BLOCK_BYTES"])
+        before = env.read_bytes()
+        self.assertEqual(self.run_install("--apply").returncode, 0)
+        self.assertEqual(script.read_bytes(), ZSH_SCRIPT.read_bytes())
+        self.assertEqual(self.run_install("--rollback").returncode, 0)
+        self.assertEqual(script.read_bytes(), b"# earlier version\n")
+        self.assertEqual(stat.S_IMODE(script.stat().st_mode), 0o640)
+        self.assertEqual(env.read_bytes(), before)
+        self.assertEqual(legacy.read_bytes(), b"absent\n")
+        self.assertNotEqual(self.run_install("--rollback").returncode, 0)
+        self.assertEqual(env.read_bytes(), before)
+
+    def test_replacement_after_install_is_not_removed(self):
+        self.assertEqual(self.run_install("--apply").returncode, 0)
+        env = self.home / ".zshenv"
+        replacement = self.home / "replacement"
+        replacement.write_bytes(env.read_bytes())
+        replacement.replace(env)
+        self.assertEqual(self.run_install("--rollback").returncode, 0)
+        self.assertEqual(env.read_bytes(), b"")
+
+    def test_busy_lock_and_invalid_backup_leave_script_untouched(self):
+        install = self.home / ".local/share/jcv-worker-tmpdir"
+        backups = install / "backups"
+        backups.mkdir(parents=True)
+        script = install / "worker-tmpdir.zsh"
+        script.write_bytes(b"# prior")
+        lock = self.home / ".jcv-worker-tmpdir.lock"
+        lock.mkdir()
+        for mode in ("--apply", "--rollback"):
+            result = self.run_install(mode)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("locked", result.stderr)
+            self.assertTrue(lock.is_dir())
+        lock.rmdir()
+        (backups / "zshenv.orig").symlink_to(self.home / "missing")
+        self.assertNotEqual(self.run_install("--apply").returncode, 0)
+        self.assertEqual(script.read_bytes(), b"# prior")
+        self.assertFalse((self.home / ".zshenv").exists())
+        self.assertFalse(lock.exists())
+
+    @staticmethod
+    def installer():
+        # Exercise the embedded functions without adding production fault hooks.
+        source = INSTALL_SCRIPT.read_text().split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
+        namespace = {"__name__": "installer"}
+        exec(compile(source, str(INSTALL_SCRIPT), "exec"), namespace)
+        return namespace
+
+    def test_replace_failure_restores_existing_and_absent_files(self):
+        api = self.installer()
+        replace = os.replace
+        first, second, last = [self.root / n for n in ("first", "second", "last")]
+        first.write_bytes(b"prior")
+        first.chmod(0o640)
+        original = api["read_file"](first)
+        new = (b"new", 0o600)
+
+        def reject_last(src, dest):
+            if dest == last:
+                raise OSError("injected publication failure")
+            replace(src, dest)
+
+        changes = [(first, original, new), (second, None, new), (last, None, new)]
+        with self.assertRaisesRegex(OSError, "injected"), mock.patch.object(os, "replace", reject_last):
+            with api["ExitStack"]() as cleanup:
+                api["replace_all"](changes, cleanup)
+        self.assertEqual(api["read_file"](first), original)
+        self.assertFalse(second.exists())
+        self.assertFalse(last.exists())
+
+    def test_backup_and_publication_failures_do_not_advance_restore_point(self):
+        api = self.installer()
+        self.assertEqual(self.run_install("--apply").returncode, 0)
+        install = self.home / ".local/share/jcv-worker-tmpdir"
+        env = self.home / ".zshenv"
+        env.write_bytes(b"# manual change")
+        script = install / "worker-tmpdir.zsh"
+        script.write_bytes(b"# prior")
+        previous = {p: p.read_bytes() for p in self.home.rglob("*") if p.is_file()}
+        replace = os.replace
+        for step in ("backup", ".zshenv", "last-apply.json"):
+            def reject_step(src, dest):
+                if dest.name == step:
+                    raise OSError("injected replace failure")
+                replace(src, dest)
+
+            fault = (mock.patch.object(os, "fsync", side_effect=OSError("injected backup failure"))
+                     if step == "backup" else mock.patch.object(os, "replace", reject_step))
+            with fault, self.assertRaisesRegex(OSError, "injected"):
+                api["run_change"]("apply", self.home, ZSH_SCRIPT)
+            self.assertEqual({p: p.read_bytes() for p in self.home.rglob("*") if p.is_file()}, previous)
+            self.assertFalse((self.home / ".jcv-worker-tmpdir.lock").exists())
 
     def test_refuses_symlink_zshenv(self):
         target = self.root / "real_zshenv"
