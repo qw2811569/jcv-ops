@@ -381,14 +381,14 @@ PY
 
 ```sh
 cd /Volumes/JCV-Projects/runtime/jcv-ops/prod-watch
-/usr/bin/python3 -B current/prod_watch.py --auto-clean-plan --config current/config.default.json
+/usr/bin/python3 -I -B current/prod_watch.py --auto-clean-plan --config current/config.default.json
 cp -p config.json "config.json.pre-jo15.$(date +%Y%m%d%H%M%S)"
 ```
 
 把 `current/config.default.json` 的 `hygiene.auto_clean` 和 `hygiene.growth_watch` 手動合進正式 `config.json` 的 `hygiene`，先保留 `dry_run: true`。以 `diff -u <備份檔> config.json` 讀回，確認只加入這兩段，再用正式設定預看。
 
 ```sh
-/usr/bin/python3 -B current/prod_watch.py --auto-clean-plan --config config.json
+/usr/bin/python3 -I -B current/prod_watch.py --auto-clean-plan --config config.json
 ```
 
 確認正式設定的 `--auto-clean-plan` 結果為 `"timed_out": false`。若為 `true`，維持 `dry_run: true`，直到預看能在預算內完成。等至少一輪觸發門檻的 dry run，讓 t8 讀回 `auto-clean.jsonl` 中標為 `"dry_run": true` 的新收據，核對規則、候選與跳過原因。t8 確認後才把 `dry_run` 改成 `false`，再用 `diff` 讀回。尚未產生 dry-run 收據時維持原設定。

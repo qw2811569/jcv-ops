@@ -23,121 +23,123 @@
 
 ## 二、前置檢查（唯讀）
 
-假設 `/Volumes/JCV-Projects/app/jcv-ops` 已更新至核准 PR 合併後的 `main` commit：
+完整的 `scripts/check.py` 只在隔離的 CI checkout 執行。確認核准版本的 CI 有跑 zsh 與假 HOME 的安裝測試。正式 checkout 不跑測試，不建立 `.tmp`。
 
 ```sh
 OPS_REPO="/Volumes/JCV-Projects/app/jcv-ops"
-/bin/zsh -n "$OPS_REPO/macmini/worker-tmpdir/worker-tmpdir.zsh"
+/bin/zsh -fn "$OPS_REPO/macmini/worker-tmpdir/worker-tmpdir.zsh"
 /bin/bash -n "$OPS_REPO/macmini/worker-tmpdir/install.sh"
-/usr/bin/python3 -B "$OPS_REPO/macmini/worker-tmpdir/test_worker_tmpdir.py" -v
+/bin/bash "$OPS_REPO/macmini/worker-tmpdir/install.sh" --check
+ls -la /Volumes/JCV-Projects/cache/tmp
+```
+
+- 先確認 `ssd_mount=mounted`。首次安裝預期 `STATUS=NOT_INSTALLED`。從 JO-12 升級預期 `STATUS=DRIFT`、`script=drift`、`zshenv_block=match`，兩種情形結束碼皆為 `2`。核對舊腳本確實是核准的已安裝版，其他差異先停下查明。
+- 一般 `Volumes-JCV-Projects-app-<小寫 repo>#<票號>` 沿用原名。其他前綴、含大寫、結尾像雜湊的短名及過長的名稱，以完整鍵算雜湊。舊目錄只列不刪、不搬、不合併。若有舊版不同鍵曾共用同名目錄，先確認沒有其他鍵還在使用，再開新版終端。
+- 首次使用無標記目錄會獨占建立 `.herdr-task`，內容是完整鍵。既有標記不同或無法確認時，三個暫存變數都維持原值。不要刪除或重寫標記來強制接管。
+
+## 三、安裝或升級
+
+直接用新版升級，不必先退回舊版。兩個變更命令共用 `~/.jcv-worker-tmpdir.lock`。若遇鎖就停下，確認另一個操作已結束。異常中斷時先檢查備份和現況，不可直接清鎖重跑。
+
+```sh
+/bin/bash "$OPS_REPO/macmini/worker-tmpdir/install.sh" --apply
+/bin/bash "$OPS_REPO/macmini/worker-tmpdir/install.sh" --check
+ls -l "$HOME/.local/share/jcv-worker-tmpdir/worker-tmpdir.zsh"
+```
+
+預期首次為 `STATUS=APPLIED script_changed=1 zshenv_changed=1`，標記相同的升級為 `zshenv_changed=0`。檢查應回傳 `0`，顯示 `STATUS=INSTALLED` 和 `ssd_mount=mounted`。內容未變會回報 `STATUS=ALREADY_INSTALLED`，保留前次還原點。
+
+每次有變更時，先在 `~/.local/share/jcv-worker-tmpdir/backups/apply-<時間>-<隨機碼>/` 備份腳本與啟動檔，原先不存在的用 `.absent` 記錄。確認兩份備份與待換檔都備妥才換檔，最後更新 `backups/last-apply.json`。不沿用或覆寫舊版 `zshenv.orig*`。換檔報錯時會還原已更換的檔案。斷電或強制終止無法保證自動還原。
+
+### prod-watch
+
+請先確認正式的 `current/prod_watch.py` 已包含本次通知修正。外部設定不會被自動覆寫。JO-12 已有下列項目就沿用，不要重複新增。Telegram 和桌面通知只報數量與總容量，名稱保留在本機報告。
+
+如缺少該項，由 t8 先備份再補入 `hygiene.temp_roots`，保留其他設定。
+
+```sh
+PROD_CFG="/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/config.json"
+BACKUP_DIR="$HOME/.local/share/jcv-worker-tmpdir/backups"
+CFG_COPY=$(mktemp "$BACKUP_DIR/prod-watch-config.XXXXXXXX") && cp "$PROD_CFG" "$CFG_COPY" && echo "$CFG_COPY"
+```
+
+```json
+{
+  "name": "worker-tmpdir",
+  "path": "/Volumes/JCV-Projects/cache/tmp",
+  "min_idle_hours": 72,
+  "min_mib": 500,
+  "exclude": []
+}
+```
+
+唯讀驗證用以下指令。
+
+```sh
+PROD_CFG="/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/config.json"
+/usr/bin/python3 -I -B -m json.tool "$PROD_CFG" >/dev/null && echo JSON_OK
+/opt/homebrew/bin/python3 -I -B /Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/current/prod_watch.py --config "$PROD_CFG" --check
+```
+
+## 四、驗收
+
+一般終端應維持原暫存路徑，實際新開的施工終端應指向 SSD，既有終端不用重開。以下測試用隨機專屬鍵，先獨占建立空目錄。若暫存根目錄尚未建立，先用新開的施工終端確認 SSD 導向正常。任何檢查失敗都停止，保留現場。
+
+```sh
+/usr/bin/python3 -I -B - <<'PY'
+import os, secrets, stat, statistics, subprocess, time
+from pathlib import Path
+
+ssd = Path("/Volumes/JCV-Projects")
+root = ssd / "cache/tmp"
+assert os.path.ismount(ssd)
+for path in (ssd, ssd / "cache", root):
+    assert stat.S_ISDIR(path.lstat().st_mode) and path.stat().st_dev == ssd.stat().st_dev
+assert root.stat().st_uid == os.getuid()
+slug = "verify" + secrets.token_hex(8)
+key = "Volumes-JCV-Projects-app-" + slug + "#1"
+target = root / (slug + "-1")
+target.mkdir(mode=0o700, exist_ok=False)
+created = target.lstat()
+plain = {k: v for k, v in os.environ.items() if k != "HERDR_BROWSER_TASK"}
+worker = {**plain, "HERDR_BROWSER_TASK": key}
+def shell(env, command):
+    return subprocess.run(["/bin/zsh", "-lic", command], env=env, check=True,
+                          capture_output=True, text=True, timeout=10).stdout
+probe = 'print -r -- "$TMPDIR" "$TMP" "$TEMP"'
+print("一般終端", shell(plain, probe))
+assert shell(worker, probe).strip() == " ".join([str(target) + "/"] * 3)
+assert stat.S_IMODE(target.stat().st_mode) == 0o700
+assert shell(worker, "whence -w stat").strip() == "stat: command"
+def bench(env):
+    times = []
+    for _ in range(10):
+        start = time.perf_counter_ns()
+        shell(env, "true")
+        times.append((time.perf_counter_ns() - start) / 1e6)
+    return statistics.median(times)
+base, work = bench(plain), bench(worker)
+print(f"non-worker={base:.2f}ms worker={work:.2f}ms delta={work-base:.2f}ms")
+marker = target / ".herdr-task"
+assert os.path.samestat(created, target.lstat())
+assert list(target.iterdir()) == [marker] and stat.S_ISREG(marker.lstat().st_mode)
+assert marker.read_bytes() == key.encode()
+marker.unlink()
+target.rmdir()
+PY
+```
+
+啟動延遲增量應低於 20 ms。不要清理其他票號的目錄。
+
+## 五、退回最近一次安裝
+
+核對 `backups/last-apply.json` 的 `folder`，記下對應備份，再用**新版**退回一次。沒有本版還原點時不能用舊版首次安裝快照推測原狀。
+
+```sh
+/bin/bash "$OPS_REPO/macmini/worker-tmpdir/install.sh" --rollback
 /bin/bash "$OPS_REPO/macmini/worker-tmpdir/install.sh" --check
 ```
 
-確認：
-1. `test_worker_tmpdir.py` 全數通過（`OK`）。
-2. `install.sh --check` 顯示 `STATUS=NOT_INSTALLED`、`ssd_mount=mounted (/Volumes/JCV-Projects)`，結束碼為 `2`。
-3. `~/.zshenv` 目前尚未包含 `jcv-worker-tmpdir` 標記區段，且不是 symlink。
-
----
-
-## 三、安裝步驟
-
-1. 執行冪等安裝（自動先備份原 `~/.zshenv` 至 `~/.local/share/jcv-worker-tmpdir/backups/`）：
-   ```sh
-   /bin/bash "$OPS_REPO/macmini/worker-tmpdir/install.sh" --apply
-   ```
-   預期輸出：`STATUS=APPLIED script_changed=1 zshenv_changed=1`（重複執行應輸出 `STATUS=ALREADY_INSTALLED`）。
-
-2. 立即唯讀檢查與檢視檔案類型（確認非工作樹 symlink）：
-   ```sh
-   /bin/bash "$OPS_REPO/macmini/worker-tmpdir/install.sh" --check
-   ls -l "$HOME/.local/share/jcv-worker-tmpdir/worker-tmpdir.zsh"
-   ```
-   預期：`install.sh --check` 結束碼為 `0`，輸出 `STATUS=INSTALLED`、`script=match`、`zshenv_block=match`、`ssd_mount=mounted`。
-
-3. **手動補齊正式 `prod-watch` `config.json`（必做）**：
-   正式機 `prod-watch` 的外部設定檔位於 `/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/config.json`（不會被自動覆寫）。請先比對差異，再手動於 `hygiene.temp_roots` 陣列補上以下項目（72 小時閒置、500 MiB 門檻；每個第一層目錄剛好對應一張票，現有 `prod_watch.py` 可直接巡檢，不需改程式）：
-
-   ```sh
-   PROD_CFG="/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/config.json"
-   cp -p "$PROD_CFG" "$HOME/.local/share/jcv-worker-tmpdir/backups/prod-watch-config.json.pre-worker-tmpdir"
-   ```
-
-   在 `"hygiene": { ... "temp_roots": [ ... ] }` 內新增：
-
-   ```json
-      {
-        "name": "worker-tmpdir",
-        "path": "/Volumes/JCV-Projects/cache/tmp",
-        "min_idle_hours": 72,
-        "min_mib": 500,
-        "exclude": []
-      }
-   ```
-
-   補完後驗證 JSON 語法與唯讀巡檢設定：
-   ```sh
-   /usr/bin/python3 -m json.tool "$PROD_CFG" >/dev/null && echo JSON_OK
-   /opt/homebrew/bin/python3 -B /Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/current/prod_watch.py --config "$PROD_CFG" --check
-   ```
-
----
-
-## 四、驗收步驟
-
-1. **一般終端（無 `HERDR_BROWSER_TASK`）維持原本 `TMPDIR`**：
-   ```sh
-   env -u HERDR_BROWSER_TASK /bin/zsh -lic 'print -r -- "TMPDIR=${TMPDIR:-<unset>} TMP=${TMP:-<unset>} TEMP=${TEMP:-<unset>}"'
-   ```
-   預期：`TMPDIR` 仍為原本系統暫存（如 `/var/folders/.../T/`），不應出現 `/Volumes/JCV-Projects/cache/tmp/`。
-
-2. **模擬新開的施工終端（有 `HERDR_BROWSER_TASK`）導向 SSD**：
-   ```sh
-   env HERDR_BROWSER_TASK='Volumes-JCV-Projects-app-jcv-ops#999' /bin/zsh -lic 'print -r -- "TMPDIR=$TMPDIR TMP=$TMP TEMP=$TEMP"'
-   stat -f '%Sp %Su %N' /Volumes/JCV-Projects/cache/tmp/jcv-ops-999
-   rmdir /Volumes/JCV-Projects/cache/tmp/jcv-ops-999
-   ```
-   預期：`TMPDIR`、`TMP`、`TEMP` 皆為 `/Volumes/JCV-Projects/cache/tmp/jcv-ops-999/`，權限 `drwx------`（`0700`），且與 `stat` 顯示相同（未遮蔽系統 `stat`），`zsh` 啟動過程無任何多餘輸出。
-
-3. **實機新開施工終端驗證**：安裝後另開一個 Herdr 施工終端，確認 `printenv HERDR_BROWSER_TASK` 與 `printenv TMPDIR` 符合預期（指到 `/Volumes/JCV-Projects/cache/tmp/<repo>-<票號>/`）。
-
-4. **確認 `zsh` 啟動延遲（比較非施工 vs 施工終端，增量應低於 20 ms）**：
-   ```sh
-   /usr/bin/python3 -B -c '
-   import os, statistics, subprocess, time
-   def bench(env):
-       subprocess.run(["/bin/zsh", "-lic", "true"], env=env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-       vals = []
-       for _ in range(10):
-           t0 = time.perf_counter_ns()
-           subprocess.run(["/bin/zsh", "-lic", "true"], env=env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-           vals.append((time.perf_counter_ns() - t0) / 1e6)
-       return statistics.median(vals)
-   non_worker = {k: v for k, v in os.environ.items() if k != "HERDR_BROWSER_TASK"}
-   worker = {**non_worker, "HERDR_BROWSER_TASK": "Volumes-JCV-Projects-app-jcv-ops#999"}
-   t_base = bench(non_worker)
-   t_work = bench(worker)
-   print(f"non-worker median={t_base:.2f}ms, worker median={t_work:.2f}ms, delta={t_work - t_base:.2f}ms")
-   '
-   rmdir /Volumes/JCV-Projects/cache/tmp/jcv-ops-999 2>/dev/null || true
-   ```
-
----
-
-## 五、退回步驟（Rollback）
-
-若需完整還原：
-
-1. 執行退回腳本，移除 `~/.zshenv` 標記區段並刪除已安裝的 `worker-tmpdir.zsh`：
-   ```sh
-   /bin/bash "$OPS_REPO/macmini/worker-tmpdir/install.sh" --rollback
-   /bin/bash "$OPS_REPO/macmini/worker-tmpdir/install.sh" --check
-   ```
-   預期：`--rollback` 輸出 `STATUS=ROLLED_BACK`，`--check` 回到 `STATUS=NOT_INSTALLED`（結束碼 `2`）。
-
-2. 若安裝前 `~/.zshenv` 原本存在，確認逐 byte 與備份完全一致：
-   ```sh
-   cmp -s "$HOME/.zshenv" "$HOME/.local/share/jcv-worker-tmpdir/backups/zshenv.orig" && echo BYTE_IDENTICAL
-   ```
-
-3. 如需一併退回 `prod-watch` 設定，還原備份的 `/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/config.json`（並請勿隨意刪除仍在執行中的其他終端暫存）。
+- 從 JO-12 升級再退回會恢復原腳本和標記，新版檢查預期為 `DRIFT`。用 `cmp` 與本次備份的 `script` 比對。不要再跑一次退回嘗試移除 JO-12。
+- 首次安裝再退回預期為 `NOT_INSTALLED`。兩種檢查結束碼均為 `2`。若沒有後續修改，原有啟動檔可與本次備份的 `zshenv` 逐 byte 比對。退回會保留標記外修改、後來建立的空檔，並另存 `pre-rollback-*` 備份。
+- 退回不改巡檢設定。只有本次新增設定才需對照 `CFG_COPY` 手動撤回該項，不覆蓋其他變更。保留通知去識別化修正。
