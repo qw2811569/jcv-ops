@@ -1065,7 +1065,7 @@ def _snapshot_tree(root_path):
 
 
 class HygieneTests(unittest.TestCase):
-    def _run_with_fakes(self, cfg, root, now, tg_port=9, check_only=False, monotonic_fn=None):
+    def _run_with_fakes(self, cfg, root, now, tg_port=9, check_only=False, monotonic_fn=None, **senders):
         vols = {
             str(root / "vol-data"): make_statvfs(total_gib=200, used_gib=100, avail_gib=100),
             str(root / "vol-projects"): make_statvfs(total_gib=500, used_gib=100, avail_gib=400),
@@ -1087,6 +1087,7 @@ class HygieneTests(unittest.TestCase):
         }
         if monotonic_fn is not None:
             kwargs["monotonic_fn"] = monotonic_fn
+        kwargs.update(senders)
         return PW.run_once(cfg, **kwargs)
 
     def test_missing_hygiene_config_skips_completely(self):
@@ -1327,6 +1328,69 @@ class HygieneTests(unittest.TestCase):
                 self.assertIn(top_name, issues[0]["summary"])
             self.assertNotIn("qual-1", issues[0]["summary"])
             self.assertNotIn("qual-2", issues[0]["summary"])
+
+    def test_worker_temp_notifications_only_send_totals_even_with_old_state(self):
+        with _isolated_temp_dir() as tmp:
+            root = Path(tmp)
+            now = datetime(2026, 12, 11, tzinfo=timezone.utc)
+            cfg = make_base_config(root, desktop_notify=True)
+            cfg["http_checks"] = []
+            write_healthy_imap(root, now)
+            target = root / "tmp-scan" / "private-example-98765"
+            _write_real_bytes(target / "payload", 2 * PW.MIB)
+            _set_tree_mtime(target, (now - timedelta(hours=80)).timestamp())
+            cfg["hygiene"] = {
+                "throttle_seconds": 0,
+                "temp_roots": [{"name": "worker-tmpdir", "path": str(target.parent),
+                                "min_idle_hours": 72, "min_mib": 1}],
+            }
+            telegram, desktop = [], []
+            settings = dict(status="ok", enabled=True, missing_keys=[], token=None, chat_id=None)
+
+            def capture(base, token, chat, text, timeout):
+                telegram.append(text)
+                return {"ok": True}
+
+            def notify(at):
+                with mock.patch.object(PW, "read_telegram_env", return_value=settings):
+                    self._run_with_fakes(cfg, root, at, telegram_sender=capture,
+                                         osascript_sender=lambda title, body: desktop.append(body))
+
+            notify(now)
+            cache_file = root / "state/hygiene-state.json"
+            cache = json.loads(cache_file.read_text())
+            local = cache["last_report"]["temp"]["roots"][0]
+            self.assertEqual(local["top5"][0]["name"], target.name)
+            size = PW._format_size_bytes(local["total_bytes"])
+            legacy = f"暫存目錄 {target.parent} 有 1 項閒置逾 72h（共 {size}）; 最大: {target.name} ({size})"
+            cache["last_complete_issues"][0]["summary"] = legacy
+            cache_file.write_text(json.dumps(cache))
+            notify(now + timedelta(minutes=5))
+            state_file = root / "state/prod-watch-state.json"
+            state = json.loads(state_file.read_text())
+            state["active_issues"]["hygiene:stale_temp:worker-tmpdir"]["last_summary"] = legacy
+            state_file.write_text(json.dumps(state))
+            _set_tree_mtime(target, now.timestamp())
+            notify(now + timedelta(hours=7))
+
+            for messages in (telegram, desktop):
+                self.assertEqual(len(messages), 3, messages)
+                for text in messages:
+                    for private in ("private-example", "98765", str(target.parent)):
+                        self.assertNotIn(private, text)
+                for text in messages[:2]:
+                    self.assertIn(f"施工暫存 1 項（共 {size}）", text)
+                self.assertIn("施工暫存告警已解除", messages[2])
+
+    def test_worker_scan_error_and_pending_recovery_hide_paths(self):
+        now = datetime(2026, 12, 11, tzinfo=timezone.utc)
+        path = "/Volumes/JCV-Projects/cache/tmp/example-98765"
+        stale = PW.make_issue("hygiene:scan_stale", "hygiene", f"{path}: PermissionError", path)
+        pending = {"hygiene:stale_temp:worker-tmpdir": {"last_summary": path}}
+        alerts, recoveries = PW.evaluate_notifications({"pending_recoveries": pending}, [stale], now, 0)
+        self.assertNotIn("example-98765", alerts[0]["summary"])
+        self.assertNotIn("example-98765", recoveries[0]["summary"])
+        self.assertIn(path, stale["summary"])
 
     def test_interval_caching_and_prod_watch_state_schema_preserved(self):
         gw_srv, _ = start_gateway_server()
