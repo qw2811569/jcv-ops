@@ -344,6 +344,8 @@ launchctl print "gui/$UID_NUM/com.jiucai.mac-disk-watch" | grep -E 'state =|last
 
 ## 內碟整潔巡檢（hygiene）設定更新與退回
 
+JO-26 換版後，若上輪逾時，CD 切換後第一次正常巡檢（每 15 分鐘一次，記為 T）就會補掃，不必等滿 6 小時。舊版沒有游標，T 從頭掃，若再逾時，每 15 分鐘接續進度，全部掃完才更新 `last_complete_at_utc`。以測試的 60 萬檔、每秒 4,000 次檔案 stat、每輪可用 60 秒計，第三輪（T＋30 分鐘啟動）補完。實機若有待續的成長監看，續掃時兩者平分 repo 掃描後的剩餘預算，實際完成時間以狀態檔為準。
+
 ### 行為與安全邊界
 
 1. **無設定不動作（向後相容）**：`config.json` 未包含 `hygiene` 區塊（或設為 `null`／`"enabled": false`）時，兩條檢查完全略過，輸出與狀態檔行為與既有版本完全相同。換版時因為外部 `/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/config.json` 不被覆寫，**需由 HA 手動合併設定才會啟用**。
