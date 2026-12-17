@@ -4433,6 +4433,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     if args.check:
+        if args.fail_on_issue:
+            parser.error("use --check-only --fail-on-issue for a full inspection")
         result = check_health(args.config)
         print(json.dumps(result, ensure_ascii=False))
         return 0 if result["ok"] else 1

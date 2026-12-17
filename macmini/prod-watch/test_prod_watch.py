@@ -1090,19 +1090,25 @@ class CdHealthCheckTests(unittest.TestCase):
 
     def test_check_skips_scans_history_and_notifications(self):
         self.cfg["disk"]["track_caches"] = True
-        with mock.patch.object(PW, "allocated_bytes", return_value=0) as measure, \
-                mock.patch.object(PW, "check_hygiene", wraps=PW.check_hygiene) as hygiene, \
-                mock.patch.object(PW, "_growth_watch", wraps=PW._growth_watch) as growth, \
-                mock.patch.object(PW, "_auto_clean") as clean, \
-                mock.patch.object(PW, "read_history", return_value=([], [])) as history, \
-                mock.patch.object(PW, "read_telegram_env", wraps=PW.read_telegram_env) as telegram:
+        inspections = (
+            "run_once", "read_history", "check_disk", "sample_caches", "allocated_bytes",
+            "check_launchd", "check_http", "check_imap", "check_hygiene", "_growth_watch",
+            "_auto_clean", "detect_worker_stuck", "read_telegram_env",
+        )
+        with mock.patch.multiple(PW, **dict.fromkeys(inspections, mock.DEFAULT)) as calls:
             rc, result = self.invoke("--check")
         self.assertEqual(rc, 0)
-        for fn in (measure, hygiene, growth, clean, history, telegram):
+        for fn in calls.values():
             fn.assert_not_called()
         self.assertTrue(result["ok"])
         self.assertTrue({"hygiene", "growth_watch", "auto_clean", "sample_caches"} <= set(result["skipped"]))
         self.assertFalse((self.root / "state").exists())
+
+    def test_check_rejects_fail_on_issue_instead_of_reporting_false_success(self):
+        with redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit) as exc:
+            self.invoke("--check", "--fail-on-issue")
+        self.assertEqual(exc.exception.code, 2)
+        self.assertIn("--check-only --fail-on-issue", errors.getvalue())
 
     def test_check_never_enumerates_large_tree_but_check_only_does(self):
         for index in range(1024):

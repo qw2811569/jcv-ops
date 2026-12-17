@@ -141,6 +141,12 @@ git -C "$OPS_REPO" branch --contains "$COMMIT" | grep -q 'main' && echo ON_MAIN
 
 要驗收巡檢結果，請另跑同一指令並把 `--check` 改成 `--check-only`，確認 `telegram.env_exists` 與 `telegram.credentials_present` 均為 `true`，再查看 `disk`、`launchd`、`http`、`imap`。這會執行完整唯讀巡檢，可加 `--fail-on-issue` 讓發現異常時回傳 `1`。每 900 秒的例行巡檢照舊。
 
+掛載與工具鏈手冊的 `prod-watch/prod_watch.py --check` 指向 CD 接管前的舊程式。驗收新版的掛載、服務與 HTTP 探針時，請改用以下指令。新版 `--check` 的 `ok` 只代表啟動檢查通過，搭配 `--fail-on-issue` 會回傳用法錯誤。
+
+```sh
+/usr/bin/python3 -I -B "$RUNTIME_ROOT/current/prod_watch.py" --config "$RUNTIME_ROOT/config.json" --check-only --fail-on-issue
+```
+
 ### 2. 備份 plist 並將 `PROD_WATCH_SCRIPT` 指向 `current/prod_watch.py`
 
 雖然新版 `pilot-wrapper.sh` 會自動偵測 `prod-watch/current/prod_watch.py`，但線上 `cd-puller` 目前仍在 `08bae60`（其 `pilot-wrapper.sh` 預設路徑為舊扁平路徑）。在 `com.jiucai.mac-disk-watch.plist` 的 `EnvironmentVariables` 顯式設定 `PROD_WATCH_SCRIPT` 與 `PROD_WATCH_CONFIG` 後，無需重佈 `cd-puller` 即可立刻改跑 `current/prod_watch.py`：
@@ -283,6 +289,8 @@ launchctl bootstrap "gui/$UID_NUM" "$PLIST"
 ```
 
 確認回傳 `"component": "prod-watch"`、`"paused": false`。下一輪可部署時，依上節查驗 `current` 指向新 SHA，並確認該版收據為 `DEPLOYED`。
+
+首次換版請由 HA 盯收據。若換版失敗，CD 會在退回的舊版再跑一次 `--check`，仍可能超過 60 秒。若再次出現 `ROLLBACK_FAILED`，先用 `readlink` 核對 `current`，尚未切回時再依下節層級 A 手動回退。
 
 ---
 
