@@ -149,6 +149,38 @@ class ProdCheckTests(unittest.TestCase):
         write(p["receipts"] / "gate.json", {"outcome": "MANUAL_GATE", "repo": "org/jcv-ops"})
         self.assertIn("jcv-ops", self.items()["cd-puller"]["detail"])
 
+    def test_receipt_recovery_uses_at_utc_even_when_failure_file_is_newer(self):
+        receipts = self.paths["receipts"]
+        for i, target in enumerate(({"component": "prod-watch"}, {"repo": "org/jcv-ops"})):
+            write(receipts / f"failed-{i}.json",
+                  dict(target, at_utc="2026-12-14T01:08:00Z", outcome="ROLLBACK_FAILED"))
+            write(receipts / f"deployed-{i}.json",
+                  dict(target, at_utc="2026-12-14T03:11:00Z", outcome="DEPLOYED"), NOW - timedelta(minutes=49))
+        self.assertEqual(self.items()["cd-puller"]["status"], "ok")
+
+    def test_receipt_failure_after_success(self):
+        receipts = self.paths["receipts"]
+        write(receipts / "a.json", dict(component="prod-watch", at_utc=NOW.isoformat(), outcome="FAILED"))
+        write(receipts / "b.json", dict(component="prod-watch", at_utc="2026-12-14T03:00:00Z", outcome="DEPLOYED"))
+        cd = self.items()["cd-puller"]
+        self.assertEqual(cd["status"], "log_error")
+        self.assertIn("prod-watch", cd["detail"])
+
+    def test_receipt_no_change_clears_only_its_component(self):
+        receipts = self.paths["receipts"]
+        for name in ("prod-watch", "ha-pending"):
+            write(receipts / f"{name}.json", dict(component=name, at_utc="2026-12-14T01:00:00Z", outcome="FAILED"))
+        write(receipts / "ok.json", dict(component="ha-pending", at_utc=NOW.isoformat(), outcome="NO_CHANGE"))
+        self.assertEqual(check.receipt_errors(receipts, NOW - timedelta(days=7)), ["換版收據異常 prod-watch"])
+
+    def test_receipt_bad_time_or_tied_failure_still_alerts(self):
+        receipts = self.paths["receipts"]
+        write(receipts / "ok.json", dict(component="prod-watch", at_utc=NOW.isoformat(), outcome="DEPLOYED"))
+        for at in ("invalid", NOW.isoformat()):
+            with self.subTest(at=at):
+                write(receipts / "failed.json", dict(component="prod-watch", at_utc=at, outcome="FAILED"))
+                self.assertEqual(check.receipt_errors(receipts, NOW - timedelta(days=7)), ["換版收據異常 prod-watch"])
+
     def test_state_ages_and_hygiene_errors(self):
         for key, src, field, minutes in (("prod-watch", "watch", "at_utc", 45),
                                          ("hygiene", "hygiene", "last_complete_at_utc", 780),

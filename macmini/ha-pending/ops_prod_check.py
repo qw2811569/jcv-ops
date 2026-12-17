@@ -126,6 +126,7 @@ def last_cd_run(path):
 
 
 def receipt_errors(directory, since):
+    latest = {}
     failed = set()
     try:
         with os.scandir(directory) as entries:
@@ -140,15 +141,22 @@ def receipt_errors(directory, since):
                 at = parse_time(doc.get("at_utc"))
                 if at and at < since:
                     continue
-                if doc.get("outcome") not in ("DEPLOYED", "NO_CHANGE"):
-                    component = doc.get("component")
-                    if not component and isinstance(doc.get("repo"), str):
-                        component = doc["repo"].rsplit("/", 1)[-1]
-                    if not isinstance(component, str) or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", component):
-                        component = "未標明元件"
-                    failed.add(component)
+                component = doc.get("component")
+                if not component and isinstance(doc.get("repo"), str):
+                    component = doc["repo"].rsplit("/", 1)[-1]
+                if not isinstance(component, str) or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", component):
+                    component = "未標明元件"
+                error = doc.get("outcome") not in ("DEPLOYED", "NO_CHANGE")
+                if at is None:
+                    if error:
+                        failed.add(component)
+                    continue
+                # A failure wins a timestamp tie, regardless of directory order.
+                if component not in latest or (at, error) > latest[component]:
+                    latest[component] = (at, error)
     except OSError:
         return ["無法讀取換版收據目錄"]
+    failed.update(component for component, (_, error) in latest.items() if error)
     return ["換版收據異常 " + "、".join(sorted(failed))] if failed else []
 
 
