@@ -146,32 +146,35 @@ def receipt_errors(directory, since, now):
                 repo = doc.get("repo")
                 if not isinstance(repo, str) or not repo:
                     repo = None
-                component = doc.get("component")
-                repo_scope = repo if not component else None
-                if repo_scope:
-                    component = repo_scope.rsplit("/", 1)[-1]
-                if not isinstance(component, str) or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", component):
-                    component = "未標明元件"
+                component = doc.get("component") or None
+                name = repo.rsplit("/", 1)[-1] if repo and component is None else component
                 error = doc.get("outcome") not in ("DEPLOYED", "NO_CHANGE")
+                # The fallback label cannot identify which failure was resolved.
+                if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", name):
+                    if error:
+                        failed.add("未標明元件")
+                    continue
                 if at is None or at - now > RECEIPT_CLOCK_SKEW:
                     if error:
-                        failed.add(component)
+                        failed.add(name)
                     continue
                 # A failure wins a timestamp tie, regardless of directory order.
                 result = (at, error)
-                key = (repo_scope, component)
+                key = (repo, component)
                 if key not in latest or result > latest[key]:
                     latest[key] = result
                 if repo and (repo not in latest_by_repo or result > latest_by_repo[repo]):
                     latest_by_repo[repo] = result
     except OSError:
         return ["無法讀取換版收據目錄"]
-    for (repo_scope, component), (_, error) in latest.items():
-        # After a repo gate, CD may write only component receipts for that repo.
-        if repo_scope and not latest_by_repo[repo_scope][1]:
+    for (repo, component), (_, error) in latest.items():
+        if not error:
             continue
-        if error:
+        if component is not None:
             failed.add(component)
+        # After a repo gate, CD may write only component receipts for that repo.
+        elif latest_by_repo[repo][1]:
+            failed.add(repo.rsplit("/", 1)[-1])
     return ["換版收據異常 " + "、".join(sorted(failed))] if failed else []
 
 

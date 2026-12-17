@@ -198,6 +198,33 @@ class ProdCheckTests(unittest.TestCase):
         write(receipts / "other.json", dict(repo="other/jcv-ops", at_utc=NOW.isoformat(), outcome="NO_CHANGE"))
         self.assertIn("換版收據異常 jcv-ops", self.items()["cd-puller"]["detail"])
 
+    def test_receipt_repo_gate_wins_tie_with_component_success(self):
+        receipts = self.paths["receipts"]
+        repo = "org/jcv-ops"
+        write(receipts / "gate.json", dict(repo=repo, at_utc=NOW.isoformat(), outcome="MANUAL_GATE"))
+        write(receipts / "ok.json", dict(repo=repo, component="prod-watch",
+                                         at_utc="2026-12-14T04:00:00Z", outcome="DEPLOYED"))
+        self.assertIn("換版收據異常 jcv-ops", self.items()["cd-puller"]["detail"])
+
+    def test_receipt_unnamed_success_cannot_clear_failures(self):
+        receipts = self.paths["receipts"]
+        write(receipts / "bad.json", dict(component="Bad", at_utc="2026-12-14T02:00:00Z", outcome="FAILED"))
+        write(receipts / "gate.json", dict(repo="org/jcv-ops", at_utc="2026-12-14T02:38:21Z", outcome="MANUAL_GATE"))
+        write(receipts / "unknown.json", dict(at_utc=NOW.isoformat(), outcome="DEPLOYED"))
+        write(receipts / "invalid.json", dict(repo="org/jcv-ops", component="Other",
+                                              at_utc=NOW.isoformat(), outcome="NO_CHANGE"))
+        self.assertIn("換版收據異常 jcv-ops、未標明元件", self.items()["cd-puller"]["detail"])
+
+    def test_receipt_same_component_in_different_repos(self):
+        receipts = self.paths["receipts"]
+        write(receipts / "bad.json", dict(repo="org/jcv-ops", component="prod-watch",
+                                          at_utc="2026-12-14T02:00:00Z", outcome="FAILED"))
+        for repo in ("other/jcv-ops", None, ["invalid"]):
+            with self.subTest(repo=repo):
+                write(receipts / "ok.json", dict(repo=repo, component="prod-watch",
+                                                 at_utc=NOW.isoformat(), outcome="DEPLOYED"))
+                self.assertIn("換版收據異常 prod-watch", self.items()["cd-puller"]["detail"])
+
     def test_receipt_repo_recovery_does_not_hide_component_failure(self):
         receipts = self.paths["receipts"]
         repo = "org/jcv-ops"
