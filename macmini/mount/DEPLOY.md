@@ -144,6 +144,20 @@ cat "$HOME/Library/Logs/jcv-mount/mount-state.json"
 2. `mount-state.json` 權限為 `0600`（`-rw-------`），包含 `volumes.jcv_imap_recovery.mounted` 狀態且不含任何密鑰值。
 3. `install-node-toolchain.sh --check` 回傳 `OK`；`prod_watch.py --check` 回傳 `"ok": true`。
 
+### 加密卷告警與手動掛回後的確認
+
+既有安裝由 HA 依第四節 Part A 步驟 1–3 手動更新內碟腳本。確認排程已指向新腳本後，再依第五節執行一次正常檢查。`--dry-run` 不會更新狀態。
+
+若加密卷未掛，`active_issues` 會出現 `imap_recovery_unmounted`。同一次開機持續未掛只提醒一次，Telegram 未送達會在下次檢查重試。腳本用 `kern.bootsessionuuid` 識別新開機，讀不到時沿用上次去重狀態。
+
+**本人用密碼掛回後**，請 HA 確認 SSD 已掛且掛載腳本已結束，再讓既有 LaunchAgent 重讀狀態。登入時的檢查不會自動得知後來手動掛回的結果。`imap-recovery-mount` 報 `stale` 時也用這個步驟刷新。
+
+```sh
+launchctl kickstart "gui/$(id -u)/local.jcv.mount-projects"
+```
+
+等這輪結束後，依本節讀回 `mount-state.json`，確認 `updated_at_utc` 已更新、`volumes.jcv_imap_recovery.mounted` 為 `true`，且 `active_issues` 已清除該項。先前已通知的異常會發一次恢復通知。
+
 ### 2. 受控失敗告警驗證（選用，使用暫存 state dir 不污染正式狀態）
 
 ```sh

@@ -58,6 +58,8 @@ stdout 回傳一個 `jcv.prod-check/v1` JSON。檢查完成回傳 0，異常看�
 若 MacBook 排程停了，新集音檔也可能沒有寫入，本項即使顯示 `ok` 也只能證明上一集有逐字稿或仍在寬限期。
 `imap-backup` 依最後一個 `runId` 判斷。執行中尚未寫入 `RUN_OK` 時也會告警，不含 `runId` 的 `FAILED` 只歸到尚未成功的最後一輪，不會改寫先前的成功結果。
 
+`imap-recovery-mount` 讀取 `~/Library/Logs/jcv-mount/mount-state.json`（`--paths` 的 `mount_state`）。沒有有效紀錄回報 `empty`，紀錄超過兩天回報 `stale`。有效期內，未掛回報 `log_error`，已掛回報 `ok`。這是上次執行掛載腳本的結果。手動掛回或紀錄過期時，請依[掛載手冊第五節](../mount/DEPLOY.md)刷新狀態。
+
 **離線測試警告**　`--paths` 未指定的鍵會讀取正式路徑。測試時務必傳入涵蓋 `PATHS` 全部鍵的 JSON 物件或 JSON 檔案。
 可用 `--now` 固定 ISO 時間，省略時區時採台北時間。
 

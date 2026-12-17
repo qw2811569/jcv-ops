@@ -45,6 +45,8 @@
   LABEL=com.jiucai.mac-disk-watch
   DOMAIN="gui/$(id -u)"
   PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+  launchctl print "$DOMAIN/$LABEL" | grep -Eq '^[[:space:]]*state = (not running|waiting)$' ||
+    { echo "請先確認服務已載入且未執行"; exit 1; }
   BACKUPS="$HOME/Library/Logs/jiucai-disk-watch/plist-backups"
   mkdir -p "$BACKUPS"
   SAVE=$(mktemp -d "$BACKUPS/pre-runatload.XXXXXX")
@@ -53,7 +55,12 @@
   test "$(plutil -extract StartInterval raw "$PLIST")" = 900
   plutil -replace RunAtLoad -bool false "$PLIST"
   plutil -lint "$PLIST"
-  launchctl bootout "$DOMAIN/$LABEL"
+  if ! launchctl bootout "$DOMAIN/$LABEL"; then
+    if launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
+      echo "原服務仍載入，請先排查 bootout 失敗原因"
+      exit 1
+    fi
+  fi
   launchctl bootstrap "$DOMAIN" "$PLIST"
   plutil -extract RunAtLoad raw "$PLIST"
   plutil -extract StartInterval raw "$PLIST"

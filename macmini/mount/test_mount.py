@@ -140,6 +140,7 @@ class MountScriptTests(unittest.TestCase):
             "JCV_MOUNT_THROTTLE_SECONDS": "21600",
             "TELEGRAM_API_BASE": api_base,
             "JCV_MOUNT_NOW_EPOCH": str(now_epoch),
+            "JCV_MOUNT_BOOT_SESSION": "test-boot",
             "MOCK_MOUNTS_FILE": str(self.mounts_file),
             "MOCK_HDIUTIL_LOG": str(self.hdiutil_log),
             "MOCK_OSASCRIPT_LOG": str(self.osascript_log),
@@ -240,30 +241,51 @@ class MountScriptTests(unittest.TestCase):
             self.assertEqual(len(self.osascript_log.read_text().splitlines()), count)
         self.assertFalse(self.hdiutil_log.exists())
 
+    def test_new_boot_alerts_even_if_manual_remount_was_not_observed(self):
+        self.env_file.write_text("TELEGRAM_ALERT_ENABLED=false\n")
+        self.mounts_file.write_text(f"/dev/disk5s1 on {self.projects_mount} (apfs, local)\n")
+        for step, (boot, count) in enumerate((("a", 1), ("", 1), ("a", 1), ("b", 2), ("b", 2))):
+            env = self.make_env(now_epoch=1765200000 + step * 60, extra={"JCV_MOUNT_BOOT_SESSION": boot})
+            self.assertEqual(self.run_mount(env=env).returncode, 0)
+            self.assertEqual(len(self.osascript_log.read_text().splitlines()), count)
+            state = json.loads((self.state_dir / "mount-state.json").read_text())
+            issue = state["active_issues"]["imap_recovery_unmounted"]
+            self.assertEqual(issue["boot_session"], boot or "a")
+            self.assertEqual(issue["notified_count"], 1)
+
     def test_recovery_volume_retries_telegram_without_repeating_desktop(self):
         projects = f"/dev/disk5s1 on {self.projects_mount} (apfs, local)\n"
         recovery = f"/dev/disk6s1 on {self.recovery_mount} (apfs, local)\n"
         self.mounts_file.write_text(projects)
         key = "imap_recovery_unmounted"
 
-        def run(epoch):
+        def run(epoch, status="INVALID_API_BASE"):
             res = self.run_mount(env=self.make_env(api_base="invalid", now_epoch=epoch))
             self.assertEqual(res.returncode, 0, res.stderr)
             state = json.loads((self.state_dir / "mount-state.json").read_text())
-            self.assertEqual(state["telegram_status"], "INVALID_API_BASE")
+            self.assertEqual(state["telegram_status"], status)
             return state
 
         for epoch in (1765200000, 1765200060):
             self.assertIsNone(run(epoch)["active_issues"][key]["last_notified_epoch"])
         self.assertEqual(len(self.osascript_log.read_text().splitlines()), 1)
         self.mounts_file.write_text(projects + recovery)
-        for epoch in (1765200120, 1765200180):
+        self.assertNotIn(key, run(1765200120, "none")["pending_recoveries"])
+        self.assertEqual(len(self.osascript_log.read_text().splitlines()), 2)
+
+        # Only a delivered alert should queue a Telegram recovery.
+        self.mounts_file.write_text(projects)
+        self.env_file.write_text("TELEGRAM_ALERT_ENABLED=false\n")
+        run(1765200180, "disabled")
+        self.env_file.write_text("TELEGRAM_ALERT_ENABLED=true\nTELEGRAM_BOT_TOKEN=fake\nTELEGRAM_CHAT_ID=fake\n")
+        self.mounts_file.write_text(projects + recovery)
+        for epoch in (1765200240, 1765200300):
             state = run(epoch)
             self.assertNotIn(key, state["active_issues"])
-            self.assertEqual(state["pending_recoveries"][key]["recovered_epoch"], 1765200120)
-        self.assertEqual(len(self.osascript_log.read_text().splitlines()), 2)
+            self.assertEqual(state["pending_recoveries"][key]["recovered_epoch"], 1765200240)
+        self.assertEqual(len(self.osascript_log.read_text().splitlines()), 4)
         self.mounts_file.write_text(projects)
-        self.assertNotIn(key, run(1765200240)["pending_recoveries"])
+        self.assertNotIn(key, run(1765200360)["pending_recoveries"])
 
     def test_archive_attach_failure_is_non_fatal(self):
         self.projects_bundle.mkdir(parents=True)

@@ -388,6 +388,18 @@ def previous_issue(key):
     return active[key] if isinstance(active.get(key), dict) else {}
 
 
+def boot_session():
+    if "JCV_MOUNT_BOOT_SESSION" in os.environ:
+        return os.environ["JCV_MOUNT_BOOT_SESSION"]
+    try:
+        return subprocess.check_output(
+            ["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"],
+            stderr=subprocess.DEVNULL, text=True, timeout=5,
+        ).strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
 # 同輪兩卷有變化時合併通知，各自保留告警與恢復狀態。
 alerts = {}
 recoveries = set()
@@ -417,6 +429,11 @@ else:
 imap = previous_issue(IMAP_KEY)
 if not RECOVERY_MOUNTED:
     pending.pop(IMAP_KEY, None)
+    # 登入後若沒再跑過腳本，可能漏掉上次手動掛回。新開機要重新提醒。
+    session = boot_session()
+    if session and imap.get("boot_session") and session != imap["boot_session"]:
+        active.pop(IMAP_KEY)
+        imap = {}
     # 加密卷需手動解鎖。同一次未掛載即使超過 SSD 的節流時間也不重發。
     if imap.get("last_notified_epoch") is None:
         alerts[IMAP_KEY] = IMAP_KEY
@@ -428,12 +445,12 @@ if not RECOVERY_MOUNTED:
         imap["last_seen_utc"] = now_utc
 else:
     active.pop(IMAP_KEY, None)
-    if imap or IMAP_KEY in pending:
+    if imap:
+        print(f"mount-jcv-projects: {RECOVERY_MOUNT} 已恢復掛載 @ {now_utc}")
+        desktop.append("帳本備份加密卷已恢復掛載")
+    if imap.get("last_notified_epoch") is not None or IMAP_KEY in pending:
         recoveries.add(IMAP_KEY)
         messages.append(f"[恢復] {HOST_LABEL} {RECOVERY_MOUNT} 已恢復掛載 @ {now_utc}")
-        if imap:
-            print(f"mount-jcv-projects: {RECOVERY_MOUNT} 已恢復掛載 @ {now_utc}")
-            desktop.append("帳本備份加密卷已恢復掛載")
 
 tg_status = "deduped" if active else "none"
 if messages:
@@ -441,8 +458,6 @@ if messages:
         messages.append(f"- {RECOVERY_MOUNT}: {'已掛載' if RECOVERY_MOUNTED else '未掛載（加密卷需手動掛載供 imap-backup）'}")
     delivered, tg_status = dispatch_telegram(tg_env, "\n".join(messages))
     print(f"mount-jcv-projects: telegram={tg_status}")
-    if desktop:
-        send_osascript("外接硬碟", "；".join(desktop))
     for key, reason in alerts.items():
         prev = previous_issue(key)
         active[key] = {
@@ -458,6 +473,11 @@ if messages:
             pending.pop(key, None)
         else:
             pending.setdefault(key, {"recovered_at_utc": now_utc, "recovered_epoch": epoch})
+
+if desktop:
+    send_osascript("外接硬碟", "；".join(desktop))
+if not RECOVERY_MOUNTED:
+    active[IMAP_KEY]["boot_session"] = session or imap.get("boot_session")
 
 next_state = {
     "schema": "jcv.mount-state/v1",
