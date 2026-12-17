@@ -195,6 +195,31 @@ class HaPendingUnitTests(unittest.TestCase):
         self.assertEqual(len(cl["pending"]), 1)
         self.assertEqual(cl["pending"][0].entry.author, "HAMMER")
 
+    def test_action_and_reply_prefixes_in_last_column(self):
+        text = "\n".join(
+            [
+                "2026-05-06 08:00｜alpha｜cards/a.md｜樣式｜要 HA 做：是否改成藍色？",
+                "- 2026-05-06 08:10｜beta｜cards/b.md｜活動｜場地｜要回（15:30 哪一間）",
+                "- 2026-05-06 08:20｜alpha｜cards/c.md｜配色｜要 HA 做：不用回",
+                "- 2026-05-06 08:30｜beta｜cards/d.md｜茶點｜要回（16:00 幾份）",
+                "- 2026-05-06 08:40｜HA｜cards/d.md｜三份｜不用回",
+                "2026-05-06 08:50｜alpha｜cards/e.md｜燈光｜要 HA 做：是否開燈？",
+                "2026-05-06 08:55｜HA｜—｜回 alpha 08:50：開燈｜不用回",
+            ]
+        )
+        now = datetime(2026, 5, 6, 9, 0, tzinfo=TZ_TAIPEI)
+        cl = self._analyze_text(text, now)["classified"]
+        self.assertCountEqual([it.entry.line_no for it in cl["pending"]], [1, 2])
+        self.assertEqual([it.entry.line_no for it in cl["replied"]], [4, 6])
+        self.assertEqual(cl["waiting_owner"], [])
+
+    def test_action_prefix_without_an_action(self):
+        for action in ("", "無", "（無）", "(無)", "—", "-"):
+            with self.subTest(action=action):
+                line = f"2026-05-06 08:00｜alpha｜cards/a.md｜配色｜要 HA 做：{action}"
+                entries, _ = hp.parse_inbox_lines([line])
+                self.assertFalse(hp.is_waiting_for_ha(entries[0]))
+
     def test_deadline_extraction_sorting_and_backref_exclusion(self):
         text = "\n".join(
             [
