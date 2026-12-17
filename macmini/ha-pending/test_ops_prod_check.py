@@ -171,7 +171,7 @@ class ProdCheckTests(unittest.TestCase):
         for name in ("prod-watch", "ha-pending"):
             write(receipts / f"{name}.json", dict(component=name, at_utc="2026-12-14T01:00:00Z", outcome="FAILED"))
         write(receipts / "ok.json", dict(component="ha-pending", at_utc=NOW.isoformat(), outcome="NO_CHANGE"))
-        self.assertEqual(check.receipt_errors(receipts, NOW - timedelta(days=7)), ["換版收據異常 prod-watch"])
+        self.assertEqual(check.receipt_errors(receipts, NOW - timedelta(days=7), NOW), ["換版收據異常 prod-watch"])
 
     def test_receipt_bad_time_or_tied_failure_still_alerts(self):
         receipts = self.paths["receipts"]
@@ -179,7 +179,50 @@ class ProdCheckTests(unittest.TestCase):
         for at in ("invalid", NOW.isoformat()):
             with self.subTest(at=at):
                 write(receipts / "failed.json", dict(component="prod-watch", at_utc=at, outcome="FAILED"))
-                self.assertEqual(check.receipt_errors(receipts, NOW - timedelta(days=7)), ["換版收據異常 prod-watch"])
+                self.assertEqual(check.receipt_errors(receipts, NOW - timedelta(days=7), NOW), ["換版收據異常 prod-watch"])
+
+    def test_receipt_repo_gate_cleared_by_component_deploy(self):
+        receipts = self.paths["receipts"]
+        repo = "org/jcv-ops"
+        write(receipts / "gate.json", dict(repo=repo, at_utc="2026-12-14T02:38:21Z", outcome="MANUAL_GATE"))
+        write(receipts / "ok.json", dict(repo=repo, component="prod-watch",
+                                         at_utc=NOW.isoformat(), outcome="DEPLOYED"))
+        self.assertEqual(self.items()["cd-puller"]["status"], "ok")
+
+    def test_receipt_repo_gate_needs_newer_success_in_same_repo(self):
+        receipts = self.paths["receipts"]
+        write(receipts / "gate.json", dict(repo="org/jcv-ops", at_utc="2026-12-14T02:38:21Z", outcome="MANUAL_GATE"))
+        self.assertIn("換版收據異常 jcv-ops", self.items()["cd-puller"]["detail"])
+        write(receipts / "old.json", dict(repo="org/jcv-ops", component="prod-watch",
+                                          at_utc="2026-12-14T02:00:00Z", outcome="DEPLOYED"))
+        write(receipts / "other.json", dict(repo="other/jcv-ops", at_utc=NOW.isoformat(), outcome="NO_CHANGE"))
+        self.assertIn("換版收據異常 jcv-ops", self.items()["cd-puller"]["detail"])
+
+    def test_receipt_repo_recovery_does_not_hide_component_failure(self):
+        receipts = self.paths["receipts"]
+        repo = "org/jcv-ops"
+        write(receipts / "gate.json", dict(repo=repo, at_utc="2026-12-14T02:38:21Z", outcome="MANUAL_GATE"))
+        write(receipts / "ok.json", dict(repo=repo, component="ha-pending",
+                                         at_utc="2026-12-14T03:00:00Z", outcome="NO_CHANGE"))
+        write(receipts / "bad.json", dict(repo=repo, component="prod-watch",
+                                          at_utc=NOW.isoformat(), outcome="FAILED"))
+        self.assertIn("prod-watch", self.items()["cd-puller"]["detail"])
+        write(receipts / "ok.json", dict(repo=repo, component="ha-pending",
+                                         at_utc=(NOW + timedelta(seconds=1)).isoformat(), outcome="NO_CHANGE"))
+        self.assertEqual(check.receipt_errors(receipts, NOW - timedelta(days=7), NOW), ["換版收據異常 prod-watch"])
+
+    def test_receipt_future_success_cannot_clear_component_or_repo(self):
+        receipts = self.paths["receipts"]
+        repo = "org/jcv-ops"
+        write(receipts / "gate.json", dict(repo=repo, at_utc="2026-12-14T02:38:21Z", outcome="MANUAL_GATE"))
+        write(receipts / "bad.json", dict(repo=repo, component="prod-watch",
+                                          at_utc=NOW.isoformat(), outcome="FAILED"))
+        write(receipts / "future.json", dict(repo=repo, component="prod-watch", outcome="DEPLOYED",
+                                             at_utc=(NOW + timedelta(minutes=5, seconds=1)).isoformat()))
+        self.assertIn("換版收據異常 jcv-ops、prod-watch", self.items()["cd-puller"]["detail"])
+        write(receipts / "future.json", dict(repo=repo, component="prod-watch", outcome="DEPLOYED",
+                                             at_utc=(NOW + timedelta(minutes=5)).isoformat()))
+        self.assertEqual(self.items()["cd-puller"]["status"], "ok")
 
     def test_state_ages_and_hygiene_errors(self):
         for key, src, field, minutes in (("prod-watch", "watch", "at_utc", 45),
