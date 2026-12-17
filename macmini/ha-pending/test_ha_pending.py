@@ -126,6 +126,50 @@ class HaPendingUnitTests(unittest.TestCase):
         self.assertEqual(len(cl["pending"]), 0)
         self.assertEqual(len(cl["replied"]), 2)
 
+    def test_closed_jsm45_reply_no_longer_waits_for_owner(self):
+        request = (
+            "2026-12-17 16:xx｜t9｜PR #158（JSM-45）｜回歸組小卡 Ready：head f192e0f，私有掃描 0，"
+            "紅綠對（基準 3 失敗、head 8/8），relay 整包 3 個失敗與基準相同，PR CI 和 dispatch CI 同 head 都綠，"
+            "Claude 審 0B/0M（2 minor）。證據已存 tools/briefs/strategy-brain-20261213/jsm-45-evidence/。"
+            "合併後 t9 用同一份輸入重跑 record/verify 回計數｜要 HA 做：請本人在面板 Accept JSM-45（12/18 12:00 前）"
+        )
+        reply = (
+            "- 2026-12-18 03:0x｜HA｜PR #158（JSM-45）｜已結：本人 12/17 22:0x 授權 HA 代為 Accept，"
+            "PR #158 已於 12/17 22:04 合併，不用再等本人。t9 照原排：重跑 record/verify 回報筆數。｜不用回"
+        )
+        now = datetime(2026, 12, 18, 4, 0, tzinfo=TZ_TAIPEI)
+        cl = self._analyze_text(f"{request}\n{reply}", now)["classified"]
+        self.assertEqual([it.entry.line_no for it in cl["waiting_owner"]], [])
+        self.assertEqual([it.entry.raw_line for it in cl["replied"]], [request])
+
+    def test_forwarding_depends_on_closure_prefix_and_negation(self):
+        cases = [
+            ("已結：先前已轉本人，等本人確認", "replied"),
+            ("已結案：先前已轉本人", "replied"),
+            ("已結束初審，已轉本人", "waiting_owner"),
+            ("已轉本人", "waiting_owner"),
+            ("前案已結，本案已轉本人", "waiting_owner"),
+            ("不用再等本人", "replied"),
+            ("不需再等本人", "replied"),
+            ("不要再等本人", "replied"),
+            ("毋須再轉本人", "replied"),
+            ("毋需再轉本人", "replied"),
+            ("不必再等待本人", "replied"),
+            ("不必再轉本人", "replied"),
+            ("無須再轉問本人", "replied"),
+            ("無需再待本人裁示", "replied"),
+            ("不用再等本人，另一案已轉本人", "waiting_owner"),
+        ]
+        for content, expected in cases:
+            with self.subTest(content=content):
+                entries, skipped = hp.parse_inbox_lines([
+                    "2026-12-18 02:00｜t9｜cards/a.md｜請確認｜請裁",
+                    f"- 2026-12-18 03:00｜HA｜cards/a.md｜{content}｜不用回",
+                ])
+                self.assertEqual(skipped, 0)
+                cl = hp.classify_entries(entries)
+                self.assertEqual([it.entry.line_no for it in cl[expected]], [1])
+
     def test_forwarded_to_owner_vs_negation_vs_owner_resolved(self):
         conditional_phrases = [
             ("briefs/c01.md", "已轉本人，等本人同意了再合"),

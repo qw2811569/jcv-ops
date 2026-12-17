@@ -116,13 +116,17 @@ FORWARD_NEGATION_PATTERNS = (
     "無需轉本人",
     "未轉本人",
     "非轉本人",
-    "不再轉本人",
     "不用問本人",
     "不問本人",
     "不用等本人",
     "不需等本人",
+) + tuple(
+    f"{neg}再{action}本人"
+    for neg in ("不", "不用", "不需", "不需要", "不必", "不要", "無須", "無需", "毋須", "毋需", "未")
+    for action in ("轉", "轉問", "等", "待", "等待")
 )
 
+HA_CLOSED_PREFIX_RE = re.compile(r"^已結(?:案)?(?:$|[：:，,。；;、\s（(])")
 OWNER_RESOLVED_AUTHOR_RE = re.compile(
     r"^HA\s*轉本人(?:同意|簽核|指示)(?:$|[^後前才再時之以嗎呢？?])"
 )
@@ -646,7 +650,7 @@ def _has_owner_resolved(ha_entry: InboxEntry) -> bool:
 
 
 def _is_forwarded_to_owner(ha_entry: InboxEntry) -> bool:
-    if _has_owner_resolved(ha_entry):
+    if HA_CLOSED_PREFIX_RE.match(ha_entry.content) or _has_owner_resolved(ha_entry):
         return False
     text = f"{ha_entry.author} {ha_entry.content} {ha_entry.last_col}"
     cleaned = text
