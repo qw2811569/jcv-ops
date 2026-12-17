@@ -123,7 +123,7 @@ git -C "$OPS_REPO" branch --contains "$COMMIT" | grep -q 'main' && echo ON_MAIN
 /usr/bin/python3 -I -B "$OPS_REPO/macmini/prod-watch/test_prod_watch.py" -v
 /usr/bin/python3 -I -B "$OPS_REPO/macmini/prod-watch/test_release_cd.py" -v
 
-# 2. preflight -> prepare -> activate -> 唯讀健康檢查（不改寫外部 config.json）
+# 2. preflight -> prepare -> activate -> CD 健康檢查（不改寫外部 config.json）
 /usr/bin/python3 -I -B "$OPS_REPO/macmini/prod-watch/release.py" preflight \
   --source-dir "$OPS_REPO" --runtime-root "$RUNTIME_ROOT"
 
@@ -137,7 +137,15 @@ git -C "$OPS_REPO" branch --contains "$COMMIT" | grep -q 'main' && echo ON_MAIN
   --config "$RUNTIME_ROOT/config.json" --check
 ```
 
-預期：`test_prod_watch.py` 與 `test_release_cd.py` 全綠；`--check` 退出碼為 `0` 且輸出 JSON 顯示 `telegram.env_exists` 與 `telegram.credentials_present` 為 `true`、`disk`/`launchd`/`http`/`imap` 均正常。
+兩組測試應全綠。`--check` 成功時退出碼為 `0`，JSON 會顯示 `"mode": "health"`、`"ok": true`，並在 `skipped` 列出略過的項目。它只驗證程式啟動、設定檔讀取與格式，以及 `state_dir` 存取。程式會在該目錄試寫一個隨即刪除的暫存檔。首次執行若目錄尚未建立，改在上一層試寫。設定或目錄檢查失敗時退出碼為 `1`。
+
+要驗收巡檢結果，請另跑同一指令並把 `--check` 改成 `--check-only`，確認 `telegram.env_exists` 與 `telegram.credentials_present` 均為 `true`，再查看 `disk`、`launchd`、`http`、`imap`。這會執行完整唯讀巡檢，可加 `--fail-on-issue` 讓發現異常時回傳 `1`。每 900 秒的例行巡檢照舊。
+
+掛載與工具鏈手冊的 `prod-watch/prod_watch.py --check` 指向 CD 接管前的舊程式。驗收新版的掛載、服務與 HTTP 探針時，請改用以下指令。新版 `--check` 的 `ok` 只代表啟動檢查通過，搭配 `--fail-on-issue` 會回傳用法錯誤。
+
+```sh
+/usr/bin/python3 -I -B "$RUNTIME_ROOT/current/prod_watch.py" --config "$RUNTIME_ROOT/config.json" --check-only --fail-on-issue
+```
 
 ### 2. 備份 plist 並將 `PROD_WATCH_SCRIPT` 指向 `current/prod_watch.py`
 
@@ -272,6 +280,20 @@ launchctl bootstrap "gui/$UID_NUM" "$PLIST"
 
 ---
 
+## 12/17 健康檢查逾時後恢復 CD（由 HA 執行）
+
+換版和回退時的舊 `--check` 都超過 60 秒。雖然 `current` 已指回 `01378d7`，CD 仍記錄 `ROLLBACK_FAILED`、暫停 `prod-watch` 並封鎖 `31ef333`。等修正合併到 `main` 且新 SHA 的 CI 通過後，由 HA 在 mac-mini 執行以下指令，只解除這個元件的暫停。舊 SHA 保持封鎖。
+
+```sh
+/usr/bin/python3 -I -B /Volumes/JCV-Projects/runtime/jcv-ops/cd-puller/current/cd_puller.py unpause --component prod-watch
+```
+
+確認回傳 `"component": "prod-watch"`、`"paused": false`。下一輪可部署時，依上節查驗 `current` 指向新 SHA，並確認該版收據為 `DEPLOYED`。
+
+首次換版請由 HA 盯收據。若換版失敗，CD 會在退回的舊版再跑一次 `--check`，仍可能超過 60 秒。若再次出現 `ROLLBACK_FAILED`，先用 `readlink` 核對 `current`，尚未切回時再依下節層級 A 手動回退。
+
+---
+
 ## 回退步驟
 
 ### 層級 A：暫停自動 CD／切回上一版 release（保留不可變版型）
@@ -328,8 +350,8 @@ launchctl print "gui/$UID_NUM/com.jiucai.mac-disk-watch" | grep -E 'state =|last
 2. **純唯讀、絕不刪檔**：只看目錄／檔名與 `lstat`（不跟隨 symlink、不跨檔案系統、不讀檔案內容），任何情況都不會修改或刪除任何檔案。
 3. **告警 1（內碟 repo / runtime）**：掃描 `repo_roots`（預設 `~/app` 深度 2、`~` 深度 2），真實目錄內含 `.git`、`node_modules`、`.venv`、或 `package.json` 即命中並停止往該分支下探。`repo_allow` 內的前綴會在進入 `scandir` 前剪枝（避免觸發受系統保護目錄權限錯誤）；**為避免 macOS LaunchAgent 觸發 TCC 權限阻擋，預設 `repo_allow` 已排除 `~/Desktop`、`~/Documents`、`~/Downloads`、`~/Movies`、`~/Music`、`~/Pictures`，因此若將 repo 或 runtime 放在上述個人資料夾中，本巡檢不會發現**。`repo_known` 在 `until`（含當日 UTC）前只列於 report 不告警，**到期後（`> until`）自動恢復告警**。
 4. **告警 2（任務結束未清暫存 — 近似判斷）**：巡檢**不查詢 Herdr 票狀態**，而是以第一層項目含所有子孫的「最新 `mtime` 超過 `min_idle_hours`」作為任務已結束的**近似判斷**，並搭配真實配置量（`st_blocks * 512`，同項目內硬連結只計一次）達 `min_mib` 才告警。每個 root 僅出一則 issue（彙整總大小與前 5 大項目）。
-5. **執行成本與失敗處理**：兩條檢查合計每 `interval_hours`（預設 `6` 小時）才實際走訪一次（設定內容變更時會立即重掃），期間沿用 `state_dir/hygiene-state.json`（獨立於 `prod-watch-state.json`，原子寫入 `0600`）。單次掃描總時間上限為 `max_seconds`（預設 `60` 秒）；若超時、遇權限不足或中途消失檔案，report 會標記 `"incomplete": true`、將本輪新命中的項目併入上次完整掃描的 issues 而不誤發「已復原」；若超過 `2 * interval_hours` 仍未完整掃描成功，會加發 `hygiene:scan_stale` 告警（附帶首筆失敗原因）。`--check`／`--check-only` 不寫任何狀態檔，每次都會即時掃描。
-6. **獨立 24 小時告警節流（`hygiene.throttle_seconds`）**：所有 `key` 以 `hygiene:` 開頭的整潔告警預設套用獨立的 **`86400` 秒（24 小時）** 節流（磁碟、launchd、HTTP、IMAP 仍維持 `alerting.throttle_seconds = 21600` 即 6 小時不變）。每個 `key` 最近一次通知成功時間額外保存在 `hygiene-state.json` 的 `last_notified_by_key`（不改動 `prod-watch-state.json` 的 schema），因此**即使該項目中途消失後於 24 小時內再次出現，也不會重複發出告警**；且在 24 小時冷卻期間因節流而**未曾發出告警**的重複出現項目，後續消失時亦**不會**另外發送「已復原」通知（避免只收到復原卻沒看到告警）。只有真實送出通知成功時才會記錄時間；發送失敗會依既有規則於下一輪重試；`--check`／`--check-only` 不寫入任何檔案，`--no-notify` 不會記錄通知時間。
+5. **執行成本與失敗處理**：兩條檢查合計每 `interval_hours`（預設 `6` 小時）才實際走訪一次（設定內容變更時會立即重掃），期間沿用 `state_dir/hygiene-state.json`（獨立於 `prod-watch-state.json`，原子寫入 `0600`）。單次掃描總時間上限為 `max_seconds`（預設 `60` 秒）；若超時、遇權限不足或中途消失檔案，report 會標記 `"incomplete": true`、將本輪新命中的項目併入上次完整掃描的 issues 而不誤發「已復原」；若超過 `2 * interval_hours` 仍未完整掃描成功，會加發 `hygiene:scan_stale` 告警（附帶首筆失敗原因）。`--check-only` 每次即時掃描，不寫狀態檔。`--check` 完全略過整潔掃描、成長監看和自動清理。
+6. **獨立 24 小時告警節流（`hygiene.throttle_seconds`）**：所有 `key` 以 `hygiene:` 開頭的整潔告警預設套用獨立的 **`86400` 秒（24 小時）** 節流（磁碟、launchd、HTTP、IMAP 仍維持 `alerting.throttle_seconds = 21600` 即 6 小時不變）。每個 `key` 最近一次通知成功時間額外保存在 `hygiene-state.json` 的 `last_notified_by_key`（不改動 `prod-watch-state.json` 的 schema），因此**即使該項目中途消失後於 24 小時內再次出現，也不會重複發出告警**；且在 24 小時冷卻期間因節流而**未曾發出告警**的重複出現項目，後續消失時亦**不會**另外發送「已復原」通知（避免只收到復原卻沒看到告警）。只有真實送出通知成功時才會記錄時間；發送失敗會依既有規則於下一輪重試；`--check`、`--check-only` 和 `--no-notify` 都不會記錄通知時間。
 
 ### 正式機啟用／更新步驟（由 HA 執行）
 

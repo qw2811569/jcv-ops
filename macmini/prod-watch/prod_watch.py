@@ -4376,16 +4376,68 @@ def report_skipped(skipped):
         print(f"prod-watch: skipped {len(skipped)} unusable record(s): {shown}", file=sys.stderr)
 
 
+def check_health(config_path):
+    """Probe CD startup without running any of the scheduled inspections."""
+    result = {
+        "schema": "jcv.prod-watch-check/v1",
+        "mode": "health",
+        "at_utc": format_iso_utc(utc_now()),
+        "ok": False,
+        "skipped": [
+            "history", "disk", "sample_caches", "launchd", "http", "imap",
+            "hygiene", "growth_watch", "auto_clean", "worker_stuck", "telegram", "notifications",
+        ],
+    }
+    try:
+        config = load_config(config_path)
+        if config.get("schema") != "jcv.prod-watch-config/v1":
+            raise ValueError("invalid config schema")
+        raw = config.get("state_dir", "~/Library/Logs/jiucai-disk-watch")
+        if not isinstance(raw, str) or not raw.strip():
+            raise ValueError("invalid state_dir")
+        state_dir = expand_path(raw)
+    except (OSError, ValueError):
+        result["error"] = "invalid_config"
+        return result
+
+    # The first scheduled run creates state_dir. Probe its parent on first use
+    # without creating the directory or opening any real state files.
+    try:
+        probe_dir = state_dir
+        try:
+            state_dir.lstat()
+        except FileNotFoundError:
+            probe_dir = state_dir.parent
+        if not os.access(probe_dir, os.R_OK | os.X_OK):
+            raise PermissionError("state directory is not readable")
+        with tempfile.TemporaryFile(dir=probe_dir) as probe:
+            probe.write(b"ok")
+            probe.flush()
+    except (OSError, ValueError):
+        result["error"] = "state_dir_unavailable"
+        return result
+    result["ok"] = True
+    return result
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="mac-mini production watcher")
     parser.add_argument("--config", default=str(DEFAULT_CONFIG_PATH), help="Path to config.json")
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--check", "--check-only", dest="check", action="store_true", help="Read-only inspection without writing state or notifying")
+    mode.add_argument("--check", action="store_true", help="Check CD startup, config and state access without running inspections")
+    mode.add_argument("--check-only", action="store_true", help="Full read-only inspection without writing state or notifying")
     mode.add_argument("--trend", action="store_true", help="Read-only 24h disk cache trend comparison")
     mode.add_argument("--auto-clean-plan", action="store_true", help="Read-only auto-clean candidates, regardless of free space")
     parser.add_argument("--no-notify", action="store_true", help="Run scheduled checks and configured auto-clean without sending notifications")
-    parser.add_argument("--fail-on-issue", action="store_true", help="Exit 1 when active issues are found with --check")
+    parser.add_argument("--fail-on-issue", action="store_true", help="Exit 1 when active issues are found with --check-only")
     args = parser.parse_args(argv)
+
+    if args.check:
+        if args.fail_on_issue:
+            parser.error("use --check-only --fail-on-issue for a full inspection")
+        result = check_health(args.config)
+        print(json.dumps(result, ensure_ascii=False))
+        return 0 if result["ok"] else 1
 
     config = load_config(args.config)
     if args.auto_clean_plan:
@@ -4407,9 +4459,9 @@ def main(argv=None):
         print(json.dumps(trend(current, history), ensure_ascii=False))
         return 0
 
-    result = run_once(config, check_only=args.check, no_notify=args.no_notify)
+    result = run_once(config, check_only=args.check_only, no_notify=args.no_notify)
     print(json.dumps(result, ensure_ascii=False))
-    if args.check and args.fail_on_issue and not result["ok"]:
+    if args.check_only and args.fail_on_issue and not result["ok"]:
         return 1
     return 0
 

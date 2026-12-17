@@ -78,7 +78,7 @@ CFG_COPY=$(mktemp "$BACKUP_DIR/prod-watch-config.XXXXXXXX") && cp "$PROD_CFG" "$
 ```sh
 PROD_CFG="/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/config.json"
 /usr/bin/python3 -I -B -m json.tool "$PROD_CFG" >/dev/null && echo JSON_OK
-/opt/homebrew/bin/python3 -I -B /Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/current/prod_watch.py --config "$PROD_CFG" --check
+/opt/homebrew/bin/python3 -I -B /Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/current/prod_watch.py --config "$PROD_CFG" --check-only --fail-on-issue
 ```
 
 ## 四、驗收
