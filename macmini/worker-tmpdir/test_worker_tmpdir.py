@@ -21,6 +21,8 @@ TMP_BASE = REPO_ROOT / ".tmp"
 ZSH_SCRIPT = HERE / "worker-tmpdir.zsh"
 INSTALL_SCRIPT = HERE / "install.sh"
 ZSH_BIN = shutil.which("zsh") or ("/bin/zsh" if Path("/bin/zsh").is_file() else None)
+if ZSH_BIN is None and (os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS")):
+    raise RuntimeError("zsh is required for worker-tmpdir CI")
 BASH_BIN = "/bin/bash" if Path("/bin/bash").is_file() else shutil.which("bash")
 PROD_PREFIX_LEN = len("/Volumes/JCV-Projects/cache/tmp/")
 VALID_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -292,6 +294,40 @@ class WorkerZshTests(WorkerTmpdirTestBase):
         self.assertEqual(self.parse_vars(res.stdout)["TMPDIR"], f"{target}/")
         self.assertEqual(stat.S_IMODE((self.ssd / "cache" / "tmp").stat().st_mode), 0o700)
         self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o700)
+
+    def test_full_task_binding_and_reserved_hash_names(self):
+        def lookup(key):
+            res = self.run_zsh_source(self.base_env(task=key))
+            self.assertEqual((res.returncode, res.stderr), (0, ""))
+            vals = self.parse_vars(res.stdout)
+            self.assertEqual(vals["TMPDIR"], vals["TMP"])
+            self.assertEqual(vals["TMPDIR"], vals["TEMP"])
+            return Path(vals["TMPDIR"])
+
+        prefix = "Volumes-JCV-Projects-app-"
+        keys = [
+            prefix + "jcv-courses#2", "Volumes-JCV-Projects-jcv-courses#2",
+            "jcv-courses#2", "jcv-courses.bak-private-20261209#2",
+            prefix + "jcv-courses.bak-private-20261209#2",
+            prefix + "jcv-courses.bak-e9ec5354#2",
+            prefix + "JCV-COURSES#2",
+        ]
+        targets = [lookup(key) for key in keys]
+        self.assertNotIn(self.orig_tmp, targets)
+        self.assertEqual(len({t.name.lower() for t in targets}), len(keys))
+        for key, target in zip(keys, targets):
+            self.assertEqual(lookup(key), target)
+            self.assertEqual((target / ".herdr-task").read_bytes(), key.encode())
+
+        marker = targets[0] / ".herdr-task"
+        for invalid in (keys[1].encode(), keys[0].encode() + b"\n", b""):
+            marker.write_bytes(invalid)
+            self.assertEqual(lookup(keys[0]), self.orig_tmp)
+            self.assertEqual(marker.read_bytes(), invalid)
+        marker.unlink()
+        marker.symlink_to(self.root / "missing")
+        self.assertEqual(lookup(keys[0]), self.orig_tmp)
+        self.assertFalse(marker.exists())
 
     def test_path_length_limit_and_collision_resistance(self):
         tasks = [

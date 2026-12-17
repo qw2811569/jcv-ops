@@ -39,7 +39,12 @@
   local _candidate="${_repo}-${_ticket}"
   local _dir_name=""
 
-  if (( ${#_candidate} <= _max_name )); then
+  # Reserve all hash-shaped suffixes, including t-<all numeric hash>.
+  # Only canonical lowercase app tasks keep the plain legacy spelling.
+  setopt extended_glob
+  if (( ${#_candidate} <= _max_name )) &&
+     [[ "$_slug" == Volumes-JCV-Projects-app-* && "$_repo" != *[A-Z]* &&
+        "$_repo" != *-[0-9a-f](#c8) && "$_candidate" != t-[0-9a-f](#c8) ]]; then
     _dir_name="$_candidate"
   else
     local _ch _hash
@@ -187,6 +192,22 @@
     (( _st_tgt[uid] == _expected_uid )) || return 0
     (( (_st_tgt[mode] & 8#7777) == 8#0700 )) || return 0
   fi
+
+  # Claim a new or legacy directory once. A racing claimant may win;
+  # only an exact, complete binding permits use, even on hash collisions.
+  local _marker="${_target_dir}/.herdr-task"
+  typeset -A _st_key
+  if ! zstat -L -H _st_key -- "$_marker" 2>/dev/null; then
+    zmodload -F zsh/system b:sysopen 2>/dev/null || return 0
+    local _fd
+    if sysopen -w -o creat,excl -m 0600 -u _fd -- "$_marker" 2>/dev/null; then
+      print -rn -u "$_fd" -- "$_raw" 2>/dev/null
+      exec {_fd}>&-
+    fi
+    zstat -L -H _st_key -- "$_marker" 2>/dev/null || return 0
+  fi
+  (( (_st_key[mode] & 8#170000) == 8#100000 && _st_key[size] == ${#_raw} )) || return 0
+  [[ -r "$_marker" && "$(<"$_marker")" == "$_raw" ]] || return 0
 
   export TMPDIR="${_target_dir}/"
   export TMP="${_target_dir}/"
