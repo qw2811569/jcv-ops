@@ -141,6 +141,7 @@ RECOVERY_MOUNT = sys.argv[15]
 PROJECTS_BUNDLE = sys.argv[16]
 
 ISSUE_KEY = "mount:jcv-projects:failed"
+IMAP_KEY = "imap_recovery_unmounted"
 TELEGRAM_KEYS = ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "TELEGRAM_ALERT_ENABLED")
 TRUTHY_VALUES = frozenset({"1", "true", "yes", "on"})
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
@@ -378,108 +379,101 @@ volumes_info = {
     "jcv_imap_recovery": {"path": RECOVERY_MOUNT, "mounted": RECOVERY_MOUNTED},
 }
 
-recovery_note = "已掛載" if RECOVERY_MOUNTED else "未掛載（加密卷需手動掛載供 imap-backup）"
+if ACTION not in ("ok", "failed"):
+    print(f"mount-jcv-projects: unknown helper action {ACTION}", file=sys.stderr)
+    sys.exit(2)
 
-if ACTION == "ok":
-    prev_issue = active.get(ISSUE_KEY)
-    need_recovery = (
-        (isinstance(prev_issue, dict) and prev_issue.get("last_notified_epoch") is not None)
-        or (ISSUE_KEY in pending)
-    )
-    tg_status = "none"
-    if need_recovery:
-        msg = (
-            f"[恢復] {HOST_LABEL} 外接 SSD {PROJECTS_MOUNT} 已恢復掛載 @ {now_utc}\n"
-            f"- {ARCHIVE_MOUNT}: {'已掛載' if ARCHIVE_MOUNTED else '未掛載'}\n"
-            f"- {RECOVERY_MOUNT}: {recovery_note}"
-        )
-        delivered, tg_status = dispatch_telegram(tg_env, msg)
-        print(f"mount-jcv-projects: telegram={tg_status}")
-        send_osascript("外接硬碟", f"JCV-Projects 已恢復掛載（jcv-imap-recovery: {'已掛載' if RECOVERY_MOUNTED else '未掛載'}）")
-        if delivered:
-            active.pop(ISSUE_KEY, None)
-            pending.pop(ISSUE_KEY, None)
-        else:
-            active.pop(ISSUE_KEY, None)
-            pending[ISSUE_KEY] = {"recovered_at_utc": now_utc, "recovered_epoch": epoch}
-    else:
-        active.pop(ISSUE_KEY, None)
 
-    next_state = {
-        "schema": "jcv.mount-state/v1",
-        "updated_at_utc": now_utc,
-        "last_outcome": "ok",
-        "volumes": volumes_info,
-        "active_issues": active,
-        "pending_recoveries": pending,
-        "telegram_status": tg_status,
-    }
-    try:
-        save_state(state_dir, state_path, next_state)
-    except OSError as exc:
-        print(f"mount-jcv-projects: could not save state: {type(exc).__name__}", file=sys.stderr)
-    sys.exit(0)
+def previous_issue(key):
+    return active[key] if isinstance(active.get(key), dict) else {}
 
+
+# 同輪兩卷有變化時合併通知，各自保留告警與恢復狀態。
+alerts = {}
+recoveries = set()
+messages = []
+desktop = []
+prev = previous_issue(ISSUE_KEY)
+last = prev.get("last_notified_epoch")
 if ACTION == "failed":
-    prev_issue = active.get(ISSUE_KEY) if isinstance(active.get(ISSUE_KEY), dict) else {}
-    last_notified_epoch = prev_issue.get("last_notified_epoch")
-    within_throttle = (
-        isinstance(last_notified_epoch, int)
-        and not isinstance(last_notified_epoch, bool)
-        and 0 <= (epoch - last_notified_epoch) < THROTTLE_SECONDS
-    )
-
-    tg_status = "deduped"
-    if not within_throttle:
-        reason_text = "T7 Shield 或 sparsebundle 不在" if REASON == "bundle_not_found" else "hdiutil attach 失敗"
-        msg = (
-            f"[告警] {HOST_LABEL} 外接 SSD {PROJECTS_MOUNT} 掛載失敗 ({REASON}) @ {now_utc}\n"
-            f"- 原因：{reason_text}\n"
-            f"- {RECOVERY_MOUNT}: {recovery_note}"
-        )
-        delivered, tg_status = dispatch_telegram(tg_env, msg)
-        print(f"mount-jcv-projects: telegram={tg_status}")
-        send_osascript("外接硬碟", f"JCV-Projects 沒掛上（{reason_text}）")
-        notified_count = int(prev_issue.get("notified_count", 0) or 0)
-        if delivered:
-            last_notified_epoch = epoch
-            last_notified_utc = now_utc
-            notified_count += 1
-        else:
-            last_notified_utc = prev_issue.get("last_notified_utc")
-    else:
-        notified_count = int(prev_issue.get("notified_count", 0) or 0)
-        last_notified_utc = prev_issue.get("last_notified_utc")
-        print(f"mount-jcv-projects: alert suppressed within {THROTTLE_SECONDS}s throttle window")
-
-    active[ISSUE_KEY] = {
-        "reason": REASON,
-        "first_seen_utc": prev_issue.get("first_seen_utc") or now_utc,
-        "last_seen_utc": now_utc,
-        "last_notified_epoch": last_notified_epoch,
-        "last_notified_utc": last_notified_utc,
-        "notified_count": notified_count,
-    }
     pending.pop(ISSUE_KEY, None)
+    if isinstance(last, int) and not isinstance(last, bool) and 0 <= epoch - last < THROTTLE_SECONDS:
+        active[ISSUE_KEY].update(reason=REASON, last_seen_utc=now_utc)
+        print(f"mount-jcv-projects: alert suppressed within {THROTTLE_SECONDS}s throttle window")
+    else:
+        alerts[ISSUE_KEY] = REASON
+        reason_text = "T7 Shield 或 sparsebundle 不在" if REASON == "bundle_not_found" else "hdiutil attach 失敗"
+        messages.append(f"[告警] {HOST_LABEL} 外接 SSD {PROJECTS_MOUNT} 掛載失敗 ({REASON}) @ {now_utc}\n"
+                        f"- 原因：{reason_text}")
+        desktop.append(f"JCV-Projects 沒掛上（{reason_text}）")
+else:
+    active.pop(ISSUE_KEY, None)
+    if last is not None or ISSUE_KEY in pending:
+        recoveries.add(ISSUE_KEY)
+        messages.append(f"[恢復] {HOST_LABEL} 外接 SSD {PROJECTS_MOUNT} 已恢復掛載 @ {now_utc}\n"
+                        f"- {ARCHIVE_MOUNT}: {'已掛載' if ARCHIVE_MOUNTED else '未掛載'}")
+        desktop.append("JCV-Projects 已恢復掛載")
 
-    next_state = {
-        "schema": "jcv.mount-state/v1",
-        "updated_at_utc": now_utc,
-        "last_outcome": "failed",
-        "last_reason": REASON,
-        "volumes": volumes_info,
-        "active_issues": active,
-        "pending_recoveries": pending,
-        "telegram_status": tg_status,
-    }
-    try:
-        save_state(state_dir, state_path, next_state)
-    except OSError as exc:
-        print(f"mount-jcv-projects: could not save state: {type(exc).__name__}", file=sys.stderr)
-    sys.exit(0)
+imap = previous_issue(IMAP_KEY)
+if not RECOVERY_MOUNTED:
+    pending.pop(IMAP_KEY, None)
+    # 加密卷需手動解鎖。同一次未掛載即使超過 SSD 的節流時間也不重發。
+    if imap.get("last_notified_epoch") is None:
+        alerts[IMAP_KEY] = IMAP_KEY
+        warning = "加密卷沒掛，帳本備份會停；要本人用密碼掛上"
+        messages.append(f"[告警] {HOST_LABEL} {RECOVERY_MOUNT} {warning} @ {now_utc}")
+        if not imap:
+            desktop.append(warning)
+    else:
+        imap["last_seen_utc"] = now_utc
+else:
+    active.pop(IMAP_KEY, None)
+    if imap or IMAP_KEY in pending:
+        recoveries.add(IMAP_KEY)
+        messages.append(f"[恢復] {HOST_LABEL} {RECOVERY_MOUNT} 已恢復掛載 @ {now_utc}")
+        if imap:
+            print(f"mount-jcv-projects: {RECOVERY_MOUNT} 已恢復掛載 @ {now_utc}")
+            desktop.append("帳本備份加密卷已恢復掛載")
 
-print(f"mount-jcv-projects: unknown helper action {ACTION}", file=sys.stderr)
-sys.exit(2)
+tg_status = "deduped" if active else "none"
+if messages:
+    if IMAP_KEY not in alerts and IMAP_KEY not in recoveries:
+        messages.append(f"- {RECOVERY_MOUNT}: {'已掛載' if RECOVERY_MOUNTED else '未掛載（加密卷需手動掛載供 imap-backup）'}")
+    delivered, tg_status = dispatch_telegram(tg_env, "\n".join(messages))
+    print(f"mount-jcv-projects: telegram={tg_status}")
+    if desktop:
+        send_osascript("外接硬碟", "；".join(desktop))
+    for key, reason in alerts.items():
+        prev = previous_issue(key)
+        active[key] = {
+            "reason": reason,
+            "first_seen_utc": prev.get("first_seen_utc") or now_utc,
+            "last_seen_utc": now_utc,
+            "last_notified_epoch": epoch if delivered else prev.get("last_notified_epoch"),
+            "last_notified_utc": now_utc if delivered else prev.get("last_notified_utc"),
+            "notified_count": int(prev.get("notified_count", 0) or 0) + int(delivered),
+        }
+    for key in recoveries:
+        if delivered:
+            pending.pop(key, None)
+        else:
+            pending.setdefault(key, {"recovered_at_utc": now_utc, "recovered_epoch": epoch})
+
+next_state = {
+    "schema": "jcv.mount-state/v1",
+    "updated_at_utc": now_utc,
+    "last_outcome": ACTION,
+    "volumes": volumes_info,
+    "active_issues": active,
+    "pending_recoveries": pending,
+    "telegram_status": tg_status,
+}
+if ACTION == "failed":
+    next_state["last_reason"] = REASON
+try:
+    save_state(state_dir, state_path, next_state)
+except OSError as exc:
+    print(f"mount-jcv-projects: could not save state: {type(exc).__name__}", file=sys.stderr)
 PY
 }
 

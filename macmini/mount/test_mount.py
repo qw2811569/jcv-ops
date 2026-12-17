@@ -189,26 +189,81 @@ class MountScriptTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
-    def test_cold_attach_succeeds_and_logs_unmounted_recovery_volume(self):
+    def test_cold_attach_alerts_once_until_recovery_volume_is_mounted(self):
         tg_state = {"calls": []}
         srv, _ = start_telegram_server(self.fake_token, tg_state)
         try:
             self.projects_bundle.mkdir(parents=True)
             self.archive_bundle.mkdir(parents=True)
-            res = self.run_mount(env=self.make_env(api_base=f"http://127.0.0.1:{srv.server_port}"))
+            api_base = f"http://127.0.0.1:{srv.server_port}"
+            res = self.run_mount(env=self.make_env(api_base=api_base))
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertIn("mounted (/Volumes/JCV-Projects)", res.stdout)
             self.assertIn("archive mounted (/Volumes/JCV-Archive)", res.stdout)
             self.assertIn("jcv-imap-recovery: unmounted", res.stdout)
-            self.assertEqual(len(tg_state["calls"]), 0)
+            self.assertEqual(len(tg_state["calls"]), 1)
+            self.assertIn("[告警]", tg_state["calls"][0]["body"]["text"])
+            self.assertIn("本人用密碼掛上", tg_state["calls"][0]["body"]["text"])
 
             state_doc = json.loads((self.state_dir / "mount-state.json").read_text(encoding="utf-8"))
             self.assertTrue(state_doc["volumes"]["jcv_projects"]["mounted"])
             self.assertTrue(state_doc["volumes"]["jcv_archive"]["mounted"])
             self.assertFalse(state_doc["volumes"]["jcv_imap_recovery"]["mounted"])
+            self.assertIn("imap_recovery_unmounted", state_doc["active_issues"])
+            self.assertEqual(state_doc["telegram_status"], "sent")
+
+            # Still missing after the SSD alert throttle expires.
+            self.run_mount(env=self.make_env(api_base=api_base, now_epoch=1765286400))
+            self.assertEqual(len(tg_state["calls"]), 1)
+            with self.mounts_file.open("a") as stream:
+                stream.write(f"/dev/disk6s1 on {self.recovery_mount} (apfs, local)\n")
+            for epoch in (1765286500, 1765286600):
+                self.assertEqual(self.run_mount(env=self.make_env(api_base, epoch)).returncode, 0)
+            self.assertEqual(len(tg_state["calls"]), 2)
+            self.assertIn("[恢復]", tg_state["calls"][1]["body"]["text"])
+            self.assertIn(self.recovery_mount, tg_state["calls"][1]["body"]["text"])
+            self.assertEqual(json.loads((self.state_dir / "mount-state.json").read_text())["active_issues"], {})
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_recovery_volume_desktop_alert_resets_after_remount(self):
+        self.env_file.write_text("TELEGRAM_ALERT_ENABLED=false\n")
+        projects = f"/dev/disk5s1 on {self.projects_mount} (apfs, local)\n"
+        recovery = f"/dev/disk6s1 on {self.recovery_mount} (apfs, local)\n"
+        for step, (mounted, count) in enumerate(((False, 1), (False, 1), (True, 2), (True, 2), (False, 3))):
+            self.mounts_file.write_text(projects + (recovery if mounted else ""))
+            res = self.run_mount(env=self.make_env(now_epoch=1765200000 + step * 86400))
+            self.assertEqual(res.returncode, 0, res.stderr)
+            state = json.loads((self.state_dir / "mount-state.json").read_text())
+            self.assertEqual("imap_recovery_unmounted" in state["active_issues"], not mounted)
+            self.assertEqual(len(self.osascript_log.read_text().splitlines()), count)
+        self.assertFalse(self.hdiutil_log.exists())
+
+    def test_recovery_volume_retries_telegram_without_repeating_desktop(self):
+        projects = f"/dev/disk5s1 on {self.projects_mount} (apfs, local)\n"
+        recovery = f"/dev/disk6s1 on {self.recovery_mount} (apfs, local)\n"
+        self.mounts_file.write_text(projects)
+        key = "imap_recovery_unmounted"
+
+        def run(epoch):
+            res = self.run_mount(env=self.make_env(api_base="invalid", now_epoch=epoch))
+            self.assertEqual(res.returncode, 0, res.stderr)
+            state = json.loads((self.state_dir / "mount-state.json").read_text())
+            self.assertEqual(state["telegram_status"], "INVALID_API_BASE")
+            return state
+
+        for epoch in (1765200000, 1765200060):
+            self.assertIsNone(run(epoch)["active_issues"][key]["last_notified_epoch"])
+        self.assertEqual(len(self.osascript_log.read_text().splitlines()), 1)
+        self.mounts_file.write_text(projects + recovery)
+        for epoch in (1765200120, 1765200180):
+            state = run(epoch)
+            self.assertNotIn(key, state["active_issues"])
+            self.assertEqual(state["pending_recoveries"][key]["recovered_epoch"], 1765200120)
+        self.assertEqual(len(self.osascript_log.read_text().splitlines()), 2)
+        self.mounts_file.write_text(projects)
+        self.assertNotIn(key, run(1765200240)["pending_recoveries"])
 
     def test_archive_attach_failure_is_non_fatal(self):
         self.projects_bundle.mkdir(parents=True)
@@ -291,6 +346,8 @@ class MountScriptTests(unittest.TestCase):
             self.assertEqual(len(tg_state["calls"]), 4)
             self.assertIn("[恢復]", tg_state["calls"][3]["body"]["text"])
             self.assertIn("telegram=sent", r4.stdout)
+            state = json.loads((self.state_dir / "mount-state.json").read_text())
+            self.assertEqual(set(state["active_issues"]), {"imap_recovery_unmounted"})
 
             r5 = self.run_mount(env=self.make_env(api_base=api_base, now_epoch=base_epoch + 26400))
             self.assertEqual(r5.returncode, 0, r5.stderr)
