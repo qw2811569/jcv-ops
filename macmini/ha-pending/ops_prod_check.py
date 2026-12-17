@@ -40,6 +40,7 @@ PROGRAMS = {"podcast-login": "set_podcast_password.py", "ha-pending": "ha_pendin
 AUDIO = "published.mp3"
 TAIPEI = timezone(timedelta(hours=8))
 HEARTBEAT = timedelta(minutes=45)
+RECEIPT_CLOCK_SKEW = timedelta(minutes=5)
 
 
 def parse_time(value, default_tz=timezone.utc):
@@ -125,7 +126,9 @@ def last_cd_run(path):
         return {}
 
 
-def receipt_errors(directory, since):
+def receipt_errors(directory, since, now):
+    latest = {}
+    latest_by_repo = {}
     failed = set()
     try:
         with os.scandir(directory) as entries:
@@ -140,15 +143,38 @@ def receipt_errors(directory, since):
                 at = parse_time(doc.get("at_utc"))
                 if at and at < since:
                     continue
-                if doc.get("outcome") not in ("DEPLOYED", "NO_CHANGE"):
-                    component = doc.get("component")
-                    if not component and isinstance(doc.get("repo"), str):
-                        component = doc["repo"].rsplit("/", 1)[-1]
-                    if not isinstance(component, str) or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", component):
-                        component = "未標明元件"
-                    failed.add(component)
+                repo = doc.get("repo")
+                if not isinstance(repo, str) or not repo:
+                    repo = None
+                component = doc.get("component") or None
+                name = repo.rsplit("/", 1)[-1] if repo and component is None else component
+                error = doc.get("outcome") not in ("DEPLOYED", "NO_CHANGE")
+                # The fallback label cannot identify which failure was resolved.
+                if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", name):
+                    if error:
+                        failed.add("未標明元件")
+                    continue
+                if at is None or at - now > RECEIPT_CLOCK_SKEW:
+                    if error:
+                        failed.add(name)
+                    continue
+                # A failure wins a timestamp tie, regardless of directory order.
+                result = (at, error)
+                key = (repo, component)
+                if key not in latest or result > latest[key]:
+                    latest[key] = result
+                if repo and (repo not in latest_by_repo or result > latest_by_repo[repo]):
+                    latest_by_repo[repo] = result
     except OSError:
         return ["無法讀取換版收據目錄"]
+    for (repo, component), (_, error) in latest.items():
+        if not error:
+            continue
+        if component is not None:
+            failed.add(component)
+        # After a repo gate, CD may write only component receipts for that repo.
+        elif latest_by_repo[repo][1]:
+            failed.add(repo.rsplit("/", 1)[-1])
     return ["換版收據異常 " + "、".join(sorted(failed))] if failed else []
 
 
@@ -316,7 +342,7 @@ def report(paths, now):
     sha = completed_sha(read_object(paths["cd_state"]))
     items = [
         freshness("cd-puller", "自動換版", parse_time(cd.get("at_utc")), now - HEARTBEAT,
-                  receipt_errors(paths["receipts"], since) + recent_error(paths["cd_err"], since),
+                  receipt_errors(paths["receipts"], since, now) + recent_error(paths["cd_err"], since),
                   stale_reason="" if cd.get("ok") is True else "最後一輪未成功"),
         freshness("prod-watch", "內碟巡檢與告警通知", parse_time(watch.get("at_utc")), now - HEARTBEAT,
                   recent_error(paths["watch_err"], since)),
