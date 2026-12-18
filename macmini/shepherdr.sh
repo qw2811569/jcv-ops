@@ -1,4 +1,5 @@
 #!/bin/bash
+shepherdr_python=/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14
 shepherdr_version=3.1.44
 shepherdr_service=dev.shepherdr.service
 shepherdr_service_sha=c2c0e25fab7704288830ff01ea7c5ec9cf8a0402e9da316da7139d7315f93a80
@@ -36,7 +37,7 @@ shepherdr_plist_matches() {
        ! -L "$HOME/Library" ]] || return 1
     local bun
     bun=$(command -v bun) || return 1
-    python3.12 - "$shepherdr_plist" "$shepherdr_service" "$bun" "$shepherdr_service_sha" <<'PYTHON'
+    "$shepherdr_python" - "$shepherdr_plist" "$shepherdr_service" "$bun" "$shepherdr_service_sha" <<'PYTHON'
 import hashlib
 from pathlib import Path
 import os
@@ -67,7 +68,7 @@ shepherdr_managed_service() {
 }
 
 shepherdr_home_matches() {
-    python3.12 -c '
+    "$shepherdr_python" -c '
 import os
 import pwd
 import sys
@@ -142,7 +143,7 @@ extra_launchagents() {
 
 shepherdr_private_paths_safe() {
     # Match the pinned installer's layout. Its own compatibility links are resumable.
-    python3.12 - <<'PYTHON'
+    "$shepherdr_python" - <<'PYTHON'
 import json
 import os
 from pathlib import Path
