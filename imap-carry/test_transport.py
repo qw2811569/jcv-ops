@@ -25,7 +25,7 @@ class TransportTests(unittest.TestCase):
         self.module = load('ops23_transport', 'outer-operate.py')
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()
 
     def seal(self, rows=None):
         rows = rows if rows is not None else [

@@ -26,7 +26,7 @@ class ControlTests(unittest.TestCase):
         self.n = namespace()
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()
 
     def test_deployment_starts_only_in_authorized_date_and_windows(self):
         for at in ['2026-11-18T09:14', '2026-11-18T09:26', '2026-11-18T09:44', '2026-11-18T14:56',
@@ -294,7 +294,7 @@ class ReadbackTests(unittest.TestCase):
     def test_early_and_full_slots_are_distinct_and_early_stop_is_retained(self):
         n = namespace('readback.py')
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             early = self.write_attempt(n, root, 0, '15:10', status='STOP')
             self.write_attempt(n, root, 1, '15:40', status='EARLY_ALREADY_PUBLISHED')
             full = self.write_attempt(n, root, 2, '18:30', scope='full')
@@ -311,7 +311,7 @@ class ReadbackTests(unittest.TestCase):
         for started in [True, False]:
             n = namespace('readback.py')
             with tempfile.TemporaryDirectory() as directory:
-                root = Path(directory)
+                root = Path(directory).resolve()
                 self.write_attempt(n, root, 0, '15:10')
                 if started: self.write_attempt(n, root, 1, '18:30', scope='full', finished=False)
                 self.write_attempt(n, root, 2, '20:00', scope='full')
@@ -326,7 +326,7 @@ class ReadbackTests(unittest.TestCase):
     def test_earliest_unfinished_start_still_blocks_full_phase(self):
         n = namespace('readback.py')
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             early = self.write_attempt(n, root, 0, '15:10', finished=False)
             self.write_attempt(n, root, 1, '18:30', scope='full')
             after = n['instant']('2026-11-18T09:30:00+08:00')
@@ -338,7 +338,7 @@ class ReadbackTests(unittest.TestCase):
         from types import SimpleNamespace
         n = namespace('readback.py')
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             program, data, site = root / 'program', root / 'data', root / 'site'
             release = program / 'releases' / n['NEW']
             release.mkdir(parents=True)
@@ -422,7 +422,7 @@ class ReadbackTests(unittest.TestCase):
     def test_select_first_scheduled_not_latest_or_manual(self):
         n = namespace('readback.py')
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             attempts = root / 'runs/attempts'
             attempts.mkdir(parents=True)
             n['DATA'] = root
@@ -440,7 +440,7 @@ class ReadbackTests(unittest.TestCase):
     def test_first_start_without_finish_is_not_replaced_by_later_success(self):
         n = namespace('readback.py')
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             attempts = root / 'runs/attempts'
             attempts.mkdir(parents=True)
             n['DATA'] = root

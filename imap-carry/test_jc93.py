@@ -164,7 +164,7 @@ class SlotReadbackTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='ops32-fixture-')
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()
         self.point = self.root / 'backups/ops28-20261120T114640+0800-58ad7a1f'
         self.point.mkdir(mode=0o700, parents=True)
         self.attempts = self.root / 'runs/attempts'
