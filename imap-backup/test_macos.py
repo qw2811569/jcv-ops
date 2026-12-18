@@ -1229,6 +1229,7 @@ class RuntimeLayout(Case):
         self.rt_config_path = self.runtime_dir / 'config.json'
 
         self.rt_app = load(self.rt_program, 'macos_backup_runtime')
+        self.rt_app.PYTHON = self.app.PYTHON
         self.rt_app.REQUIRE_DARWIN = False
         self.rt_app.taipei = lambda: True
         self.rt_app.VOLUMES_ROOT = self.volumes
