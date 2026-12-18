@@ -68,7 +68,7 @@ EXPORT_RETRY_LIMIT, EXPORT_RETRY_DELAY = 3, 60
 LINUX_MAX_FILE = 16 * 1024 * 1024
 CHUNK = 1024 * 1024
 KEEP_SEALED = 2
-PYTHON = '/usr/bin/python3'
+PYTHON = '/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14'
 GIT, SSH, SANDBOX, DISKUTIL = '/usr/bin/git', '/usr/bin/ssh', '/usr/bin/sandbox-exec', '/usr/sbin/diskutil'
 SCHEMA, COLLECT_SCHEMA, RECEIPT_SCHEMA = ('jcv.imap-backup-macos/v1', 'jcv.imap-backup-macos-collect/v1',
                                           'jcv.imap-backup-macos-receipt/v1')

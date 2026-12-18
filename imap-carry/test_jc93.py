@@ -226,7 +226,7 @@ class SlotReadbackTests(unittest.TestCase):
             (self.attempts / (aid + '-finish.json')).write_text(json.dumps(
                 dict(original, state='finished', finishedAt=finish, report=report)))
             row = {'_SYSTEMD_INVOCATION_ID': f'{index:032x}', 'MESSAGE': json.dumps(report)}
-            self.journal.append((datetime.datetime.fromisoformat(finish), row))
+            self.journal.append((datetime.datetime.fromisoformat(finish.replace('Z', '+00:00')), row))
         return aid
 
     def run_native(self, native, slot=None):

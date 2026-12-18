@@ -9,24 +9,57 @@ permissions:
   contents: read
 jobs:
   check:
+    # deploy/cd.json requires the exact check name on main.
+    name: ${{ matrix.job }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - job: check
+            python-version: '3.14'
+          - job: check-3.9
+            python-version: '3.9'
+            image: python:3.9-slim-bookworm
     runs-on: ${{ vars.CI_HOSTED_AVAILABLE == 'true' && 'ubuntu-latest' || fromJSON('["self-hosted","jcv-mac-ci"]') }}
+    # setup-python has no 3.9 build for hosted Ubuntu 26.04. Keep native runners unchanged.
+    container: ${{ vars.CI_HOSTED_AVAILABLE == 'true' && matrix.image || '' }}
     timeout-minutes: 10
     steps:
+      - name: Prepare Python 3.9 container
+        if: job.container.id
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            git jq libdigest-sha-perl openssh-client procps tini tzdata zsh
+          # Some fixtures use /usr/bin/python3 or a restricted PATH.
+          if [ ! -e /usr/bin/python3 ]; then
+            ln -s "$(command -v python3)" /usr/bin/python3
+          fi
+          useradd --create-home tester
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
+        if: ${{ !job.container.id }}
         with:
-          python-version: '3.12'
+          python-version: ${{ matrix.python-version }}
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
       - name: Install zsh if missing
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && !job.container.id
         run: |
           if ! command -v zsh >/dev/null; then
             sudo -n apt-get update
             sudo -n apt-get install -y --no-install-recommends zsh
           fi
-      - run: python3 -B scripts/check.py
+      - name: Run checks
+        if: ${{ !job.container.id }}
+        run: python3 -B scripts/check.py
+      - name: Run checks as a regular user (IMAP backup refuses root)
+        if: job.container.id
+        run: |
+          chown -R tester "$GITHUB_WORKSPACE"
+          # Reap orphaned grandchildren so process-group timeout tests can observe shutdown.
+          runuser -u tester -- env PATH="$PATH" tini -s -- python3 -B scripts/check.py
   up-to-date:
     if: github.event_name == 'pull_request'
     runs-on: ${{ vars.CI_HOSTED_AVAILABLE == 'true' && 'ubuntu-latest' || fromJSON('["self-hosted","jcv-mac-ci"]') }}

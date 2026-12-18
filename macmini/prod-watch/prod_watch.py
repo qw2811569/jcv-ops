@@ -3,7 +3,8 @@
 
 Designed to replace mac-disk-watch.py on the existing 900s com.jiucai.mac-disk-watch
 LaunchAgent without adding new schedules or third-party dependencies.
-Compatible with macOS /usr/bin/python3 -I (Python 3.9+ standard library only).
+Production uses pinned Python 3.14 (`/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14 -I`).
+Standard library only, still compatible with Python 3.9.
 """
 
 import argparse

@@ -615,6 +615,9 @@ class SetAll(Base):
         rc, lines = spp.set_all(PW, (("課程", missing, True), ("PD", missing, False)), sys.executable)
         self.assertEqual(rc, 1, "nothing set must not count as success")
 
+    def test_macmini_setter_python(self):
+        self.assertEqual(spp.PYTHON, "/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14")
+
     def test_targets_are_absolute_and_pd_first(self):
         self.assertEqual([(n, r) for n, _, r in spp.TARGETS], [("PD", False), ("課程", True)])
         for _, p, _ in spp.TARGETS:
@@ -799,6 +802,9 @@ class Release(Base):
         bindings = dict(source_dir=source, release_dir=new, prev_release_dir=old, current_link=link)
         activate, rollback = ([arg.format(**bindings) for arg in podcast[phase][0]]
                               for phase in ("activate", "rollback"))
+        for argv in (activate, rollback):
+            self.assertEqual(argv[0], spp.PYTHON)
+            argv[0] = sys.executable  # CI has no mac-mini runtime volume.
         for argv, target in ((activate, new), (rollback, old), (activate, new)):
             result = run(argv)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

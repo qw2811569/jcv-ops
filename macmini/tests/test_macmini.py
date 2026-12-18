@@ -31,7 +31,7 @@ class MacMini(unittest.TestCase):
             "GIT_CONFIG_NOSYSTEM": "1",
         }
         for name in ("awk", "bash", "df", "dirname", "git", "id", "jq", "ln", "mkdir",
-                     "mktemp", "mv", "python3.12", "readlink", "rm", "shasum"):
+                     "mktemp", "mv", "readlink", "rm", "shasum"):
             self.link(name)
         self.platform("Darwin", "arm64")
 
@@ -208,9 +208,9 @@ git -C "$4" remote add origin "$3"
         receipt.touch()
         self.fake("launchctl", '[ "$1" = print ] && [ "$2" = "gui/$(id -u)/dev.shepherdr.service" ]')
 
-        args = [BASH, "-ec", '. "$1/shepherdr.sh"; shepherdr_service_sha=$2; '
+        args = [BASH, "-ec", '. "$1/shepherdr.sh"; shepherdr_service_sha=$2; shepherdr_python=$3; '
                 'shepherdr_loaded; shepherdr_managed_service; extra_launchagents',
-                "fixture", str(ROOT), service_sha]
+                "fixture", str(ROOT), service_sha, sys.executable]
         good = subprocess.run(args, env=self.env, capture_output=True, text=True)
         self.assertEqual(good.returncode, 0, good.stderr)
         self.assertEqual(good.stdout, "")
@@ -220,6 +220,7 @@ git -C "$4" remote add origin "$3"
         self.assertEqual(extra.returncode, 0, extra.stderr)
         self.assertEqual(extra.stdout.strip(), "unexpected.plist")
         service.write_text("tampered synthetic service program")
+        self.assertNotEqual(subprocess.run(args, env=self.env).returncode, 0)
         bad = self.run_script("check.sh")
         self.assertIn("MISSING dev.shepherdr.service 尚未載入或服務檔未核對", bad.stdout)
         self.assertIn("dev.shepherdr.service.plist", bad.stdout)
@@ -273,8 +274,8 @@ git -C "$4" remote add origin "$3"
         target = self.home / ".local/state/shepherdr/service"
         target.mkdir(parents=True)
         (legacy / "shepherdr").symlink_to(target)
-        guard = [BASH, "-ec", '. "$1/shepherdr.sh"; shepherdr_private_paths_safe',
-                 "fixture", str(ROOT)]
+        guard = [BASH, "-ec", '. "$1/shepherdr.sh"; shepherdr_python=$2; shepherdr_private_paths_safe',
+                 "fixture", str(ROOT), sys.executable]
         journal = target.parent / "migrate.json"
         journal.write_text(json.dumps({"kinds": {"browser": "new"}}))
         self.assertEqual(subprocess.run(guard, env=self.env).returncode, 0)
@@ -336,6 +337,26 @@ git -C "$4" remote add origin "$3"
 
 
 class ShellChecks(unittest.TestCase):
+    def test_shepherdr_bootstrap_without_runtime_volume(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            script = root / "shepherdr.sh"
+            pin = "/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14"
+            script.write_text((ROOT / "shepherdr.sh").read_text().replace(pin, '"$HOME/absent"'))
+            env = {"HOME": temp, "PATH": temp}
+            guard = [BASH, "-ec", '. "$1"; if ! shepherdr_home_matches; then echo mismatch; fi',
+                     "fixture", str(script)]
+            missing = subprocess.run(guard, env=env, capture_output=True, text=True)
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn("python3.13", missing.stderr)
+            self.assertNotIn("mismatch", missing.stdout)
+
+            (root / "python3.13").symlink_to(sys.executable)
+            subprocess.run([BASH, "-ec", '. "$1"; shepherdr_private_paths_safe', "fixture", str(script)],
+                           env=env, check=True)
+            wrong_home = subprocess.run(guard, env=env, capture_output=True, text=True, check=True)
+            self.assertEqual(wrong_home.stdout.strip(), "mismatch")
+
     def test_shellcheck_if_available(self):
         shellcheck = shutil.which("shellcheck")
         if shellcheck is None:

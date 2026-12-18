@@ -13,6 +13,7 @@ import unittest
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[1]
+PINNED_PYTHON = "/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14"
 CD_PULLER_DIR = REPO_ROOT / "macmini" / "cd-puller"
 for p in (str(HERE), str(CD_PULLER_DIR)):
     if p not in sys.path:
@@ -51,6 +52,10 @@ class ContractTests(unittest.TestCase):
 
         by_id = {c["id"]: c for c in contract["components"]}
         self.assertEqual(set(by_id.keys()), {"prod-watch", "ha-pending", "podcast-login"})
+        for component in by_id.values():
+            for phase in ("preflight", "prepare_release", "activate", "healthcheck", "rollback"):
+                for command in component[phase]:
+                    self.assertEqual(command[:3], [PINNED_PYTHON, "-I", "-B"], (component["id"], phase))
         comp = by_id["prod-watch"]
         self.assertEqual(comp["runtime_root"], "/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch")
         self.assertEqual(comp["path_filters"], ["macmini/prod-watch/**"])
@@ -66,7 +71,7 @@ class ContractTests(unittest.TestCase):
         podcast = next(c for c in contract["components"] if c["id"] == "podcast-login")
         for phase, target in (("activate", "{release_dir}"), ("rollback", "{prev_release_dir}")):
             self.assertEqual(podcast[phase], [[
-                "/usr/bin/python3", "-I", "-B", "{source_dir}/macmini/podcast-login/release.py",
+                PINNED_PYTHON, "-I", "-B", "{source_dir}/macmini/podcast-login/release.py",
                 "activate", "--target", target, "--link", "{current_link}",
             ]])
         for phase in ("preflight", "prepare_release", "activate", "healthcheck", "rollback"):
@@ -184,6 +189,7 @@ class PilotWrapperAndE2ETests(unittest.TestCase):
     def test_pilot_wrapper_respects_env_and_has_current_fallback(self):
         wrapper_path = CD_PULLER_DIR / "pilot-wrapper.sh"
         content = wrapper_path.read_text(encoding="utf-8")
+        self.assertIn('PYTHON_BIN="${PYTHON_BIN:-' + PINNED_PYTHON + '}"', content)
         self.assertIn("/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/current/prod_watch.py", content)
         self.assertIn("/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/prod_watch.py", content)
 

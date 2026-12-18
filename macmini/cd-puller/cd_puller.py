@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Generic pull-based CD deployer for mac-mini (CD-0).
 
-Runs safely under `/usr/bin/python3 -I` (Python 3.9+ standard library only).
+Production uses pinned Python 3.14 (`/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14 -I`).
+Standard library only, still compatible with Python 3.9.
 Never installs third-party packages, never prints or hashes secrets, and never
 executes shell strings (`sh -c`).
 """

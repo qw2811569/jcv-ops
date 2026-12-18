@@ -802,7 +802,11 @@ class ProdCheckTests(unittest.TestCase):
                 return
             # Minimal Linux containers may not promptly reap an orphaned zombie.
             stat = Path(f"/proc/{child}/stat")
-            if stat.is_file() and stat.read_text().rsplit(")", 1)[1].startswith(" Z "):
+            try:
+                if stat.is_file() and stat.read_text().rsplit(")", 1)[1].startswith(" Z "):
+                    return
+            except (FileNotFoundError, ProcessLookupError):
+                # The child was reaped between the procfs lookup and read.
                 return
             time.sleep(0.02)
         self.fail("逾時後子程序仍在執行")
@@ -863,7 +867,7 @@ class HaPendingCdContractAndReleaseTests(unittest.TestCase):
         self.assertEqual(comp["path_filters"], ["macmini/ha-pending/**"])
         self.assertEqual(
             comp["healthcheck"],
-            [["/usr/bin/python3", "-I", "-B", "{current_link}/ha_pending.py", "--self-test"]],
+            [["/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14", "-I", "-B", "{current_link}/ha_pending.py", "--self-test"]],
         )
 
     def _make_fake_source(self, src_dir: Path) -> None:

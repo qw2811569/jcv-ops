@@ -86,7 +86,7 @@ else
     missing '家目錄所在磁碟的可用空間'
 fi
 
-for tool in brew bash git gh jq rg fnm python3.12 python3.13 claude codex moli hc bun; do
+for tool in brew bash git gh jq rg fnm python3.13 claude codex moli hc bun; do
     version required "$tool" "$tool" --version
 done
 for node_version in "${node_versions[@]}"; do

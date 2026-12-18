@@ -216,7 +216,7 @@ def run_demo() -> dict:
         _git(work, "config", "user.email", "cd1-demo@jcv.invalid")
         _git(work, "config", "user.name", "CD-1 Demo")
 
-        # Seed work repo with real prod-watch, mount path, and real contract (only runtime_root redirected to tmpdir)
+        # Seed work repo with real prod-watch, mount path, and real contract (redirect runtime and Python for the isolated demo)
         pw_work = work / "macmini" / "prod-watch"
         pw_work.mkdir(parents=True, exist_ok=True)
         for fname in ("prod_watch.py", "release.py", "config.json"):
@@ -231,7 +231,11 @@ def run_demo() -> dict:
         demo_contract["components"] = [
             c for c in demo_contract["components"] if c["id"] == "prod-watch"
         ]
-        demo_contract["components"][0]["runtime_root"] = str(runtime_root)
+        component = demo_contract["components"][0]
+        component["runtime_root"] = str(runtime_root)
+        for phase in ("preflight", "prepare_release", "activate", "healthcheck", "rollback"):
+            for command in component[phase]:
+                command[0] = sys.executable
         (work / "deploy").mkdir(parents=True, exist_ok=True)
         (work / "deploy" / "cd.json").write_text(json.dumps(demo_contract, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
