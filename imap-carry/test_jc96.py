@@ -1,6 +1,6 @@
 """Exercise OPS-34's transport assembly and natural-readback contracts without SSH."""
 from argparse import Namespace
-from contextlib import redirect_stdout
+from contextlib import ExitStack, redirect_stdout
 from datetime import datetime
 import io
 import json
@@ -97,12 +97,13 @@ class JC96Tests(unittest.TestCase):
 
     def test_backup_binding_and_follow_up_use_exact_bytes(self):
         namespace = OPS['bind_backup'].__globals__
-        with tempfile.TemporaryDirectory() as temporary:
+        with tempfile.TemporaryDirectory() as temporary, ExitStack() as cleanup:
             parent = Path(temporary)
             handoff, receipts = parent / 'handoff', parent / 'receipts'
             handoff.mkdir(mode=0o700)
             (handoff / 'restore-point.json').symlink_to(receipts / 'restore-point.json')
             handoff.chmod(0o500)
+            cleanup.callback(handoff.chmod, 0o700)
             receipts.mkdir(mode=0o700)
             directory = receipts / 'backup-receipt'
             directory.mkdir()
@@ -129,12 +130,13 @@ class JC96Tests(unittest.TestCase):
         value = {'point': POINT, 'schema': 'imap.ops34-backup/v1', 'baseline': active['OLD'],
                  'candidate': active['NEW'], 'policyBefore': {'sha256': active['PRESERVED_POLICY_SHA']},
                  'runtimeChanged': False, 'mutationStarted': True, 'status': native_status}
-        with tempfile.TemporaryDirectory() as temporary:
+        with tempfile.TemporaryDirectory() as temporary, ExitStack() as cleanup:
             parent = Path(temporary).resolve()
             handoff, receipts = parent / 'handoff', parent / 'receipts'
             handoff.mkdir(mode=0o700)
             (handoff / 'restore-point.json').symlink_to(receipts / 'restore-point.json')
             handoff.chmod(0o500)
+            cleanup.callback(handoff.chmod, 0o700)
             directory = receipts / 'timestamp'
             directory.mkdir(parents=True)
             (directory / 'backup-intent.json').write_text(json.dumps({'controlManifestSha256': PIN, 'restorePoint': None}))
