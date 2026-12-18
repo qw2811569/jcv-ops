@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Validator and security checks for JCV mac-mini CD contracts (jcv.cd-contract/v1).
 
-Compatible with Python 3.9+ standard library only (`/usr/bin/python3 -I`).
+Production uses pinned Python 3.14 (`/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14 -I`).
+Standard library only, still compatible with Python 3.9.
 Can be used standalone in each repo's CI or imported by cd_puller.py.
 """
 from __future__ import annotations

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Immutable release manager for macmini/ha-pending.
 
-Compatible with macOS `/usr/bin/python3 -I -B` (Python 3.9+ standard library only).
+Production uses pinned Python 3.14 (`/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14 -I -B`).
+Standard library only, still compatible with Python 3.9.
 Supports:
   - preflight: verify source tree and runtime_root directory
   - prepare:   atomically materialize an immutable release dir with SHA256SUMS

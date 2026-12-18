@@ -4,7 +4,7 @@
 # 2) Run cd_puller.py in an isolated subprocess; CD errors never alter prod_watch's exit code.
 set -u
 
-PYTHON_BIN="${PYTHON_BIN:-/usr/bin/python3}"
+PYTHON_BIN="${PYTHON_BIN:-/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14}"
 if [ -z "${PROD_WATCH_SCRIPT:-}" ]; then
   if [ -L /Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/current ] || [ -f /Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/current/prod_watch.py ]; then
     PROD_WATCH_SCRIPT="/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/current/prod_watch.py"

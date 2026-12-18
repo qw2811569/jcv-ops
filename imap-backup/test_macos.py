@@ -68,6 +68,10 @@ class Case(unittest.TestCase):
         self.known_hosts.write_text((HERE / 'known_hosts.github').read_text())
         self.known_hosts.chmod(0o644)
         self.app = load(self.program, 'macos_backup_copy')
+        self.assertEqual(self.app.PYTHON, '/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14')
+        if not DARWIN:
+            # Linux CI runs child stages under the same interpreter as the suite.
+            self.app.PYTHON = sys.executable
         self.app.REQUIRE_DARWIN = False
         self.app.taipei = lambda: True
         self.app.VOLUMES_ROOT = self.root / 'Volumes'
@@ -797,7 +801,7 @@ class M4Gate(Case):
         self.batch()
         config = self.config()
         for kind in ['collect', 'push']:
-            result = subprocess.run(['/usr/bin/python3', '-IB', str(self.program), kind, '--config', str(config),
+            result = subprocess.run([self.app.PYTHON, '-IB', str(self.program), kind, '--config', str(config),
                                      '--run', '20261201T170500+0800-aaaaaaaa'], capture_output=True, text=True)
             self.assertEqual(json.loads(result.stdout.splitlines()[-1])['reasonCode'], 'run_lock_not_held')
         self.assertEqual((self.sealed(), self.log()), ([], ['seed']))
@@ -1140,7 +1144,7 @@ class Platform(Case):
                  'print(net, can(lambda: open(sys.argv[1]).read()), can(lambda: open(sys.argv[2]).read()),'
                  ' can(lambda: open(sys.argv[3] + "/w", "w").write("1")), can(lambda: open(sys.argv[4] + "/w", "w").write("1")))\n')
         def check(kind):
-            return subprocess.run(['/usr/bin/sandbox-exec', '-p', self.app.profile(kind, config), '/usr/bin/python3', '-IB',
+            return subprocess.run(['/usr/bin/sandbox-exec', '-p', self.app.profile(kind, config), self.app.PYTHON, '-IB',
                                    '-c', probe, str(self.exports / 'x'), str(self.state / 'y'), str(self.spool),
                                    str(self.state)], capture_output=True, text=True, check=True).stdout.split()
         # 欄位：網路、讀匯出、讀 state、寫 spool、寫 state
@@ -1152,7 +1156,7 @@ class Platform(Case):
             (folder / 'collect.json').write_text('{}')
         reader = 'import sys\nfor p in sys.argv[1:]:\n    try:\n        open(p).read(); print(1)\n    except OSError:\n        print(0)\n'
         seen = subprocess.run(['/usr/bin/sandbox-exec', '-p', self.app.profile('push', config, '20261201T170500+0800-aaaaaaaa'),
-                               '/usr/bin/python3', '-IB', '-c', reader, str(current / 'collect.json'),
+                               self.app.PYTHON, '-IB', '-c', reader, str(current / 'collect.json'),
                                str(older / 'collect.json')], capture_output=True, text=True, check=True).stdout.split()
         self.assertEqual(seen, ['1', '0'])
 
@@ -1713,7 +1717,7 @@ class V2ConfigAndAudit(V2Case):
     def test_export_cli_refused_without_gate_or_on_v1_config(self):
         run_id = '20261211T120000+0800-aaaaaaaa'
         v2_cfg = self.v2_config()
-        result = subprocess.run(['/usr/bin/python3', '-IB', str(self.program), 'export', '--config', str(v2_cfg),
+        result = subprocess.run([self.app.PYTHON, '-IB', str(self.program), 'export', '--config', str(v2_cfg),
                                  '--run', run_id], capture_output=True, text=True)
         self.assertEqual(json.loads(result.stdout.splitlines()[-1])['reasonCode'], 'run_lock_not_held')
         with self.hold(run_id, 'collect'), self.assertRaisesRegex(RuntimeError, 'run_gate_mismatch'):
@@ -2389,7 +2393,7 @@ class V2ExportAndRun(V2Case):
             ')\n'
         )
         res = subprocess.run(
-            ['/usr/bin/sandbox-exec', '-p', self.app.profile('export', cfg), '/usr/bin/python3', '-IB', '-c', probe,
+            ['/usr/bin/sandbox-exec', '-p', self.app.profile('export', cfg), self.app.PYTHON, '-IB', '-c', probe,
              str(src_file), str(self.ledger), str(self.data_state),
              str(self.data_state / 'run.lock'), str(self.root / 'keys/deploy_key'),
              str(self.state / 'y'), str(self.spool / 'z'), str(self.v2_exports)],
@@ -2402,7 +2406,7 @@ class V2ExportAndRun(V2Case):
         (self.v2_exports / 'x').write_text('x')
         push_read = subprocess.run(
             ['/usr/bin/sandbox-exec', '-p', self.app.profile('push', cfg, '20261211T120000+0800-aaaaaaaa'),
-             '/usr/bin/python3', '-IB', '-c',
+             self.app.PYTHON, '-IB', '-c',
              'import sys\ntry:\n open(sys.argv[1]).read(); print(1)\nexcept OSError:\n print(0)',
              str(self.v2_exports / 'x')],
             capture_output=True, text=True, check=True,

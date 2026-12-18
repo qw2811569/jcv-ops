@@ -25,7 +25,7 @@
       "maintenance_marker": true,
       "preflight": [
         [
-          "/usr/bin/python3",
+          "/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14",
           "-I",
           "-B",
           "{source_dir}/macmini/prod-watch/release.py",
@@ -38,7 +38,7 @@
       ],
       "prepare_release": [
         [
-          "/usr/bin/python3",
+          "/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14",
           "-I",
           "-B",
           "{source_dir}/macmini/prod-watch/release.py",
@@ -53,7 +53,7 @@
       ],
       "activate": [
         [
-          "/usr/bin/python3",
+          "/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14",
           "-I",
           "-B",
           "{release_dir}/release.py",
@@ -66,7 +66,7 @@
       ],
       "healthcheck": [
         [
-          "/usr/bin/python3",
+          "/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14",
           "-I",
           "-B",
           "{current_link}/prod_watch.py",
@@ -77,7 +77,7 @@
       ],
       "rollback": [
         [
-          "/usr/bin/python3",
+          "/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14",
           "-I",
           "-B",
           "{prev_release_dir}/release.py",
@@ -104,7 +104,7 @@
       "maintenance_marker": true,
       "preflight": [
         [
-          "/usr/bin/python3",
+          "/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14",
           "-I",
           "-B",
           "{source_dir}/macmini/ha-pending/release.py",
@@ -117,7 +117,7 @@
       ],
       "prepare_release": [
         [
-          "/usr/bin/python3",
+          "/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14",
           "-I",
           "-B",
           "{source_dir}/macmini/ha-pending/release.py",
@@ -132,7 +132,7 @@
       ],
       "activate": [
         [
-          "/usr/bin/python3",
+          "/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14",
           "-I",
           "-B",
           "{release_dir}/release.py",
@@ -145,7 +145,7 @@
       ],
       "healthcheck": [
         [
-          "/usr/bin/python3",
+          "/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14",
           "-I",
           "-B",
           "{current_link}/ha_pending.py",
@@ -154,7 +154,7 @@
       ],
       "rollback": [
         [
-          "/usr/bin/python3",
+          "/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14",
           "-I",
           "-B",
           "{prev_release_dir}/release.py",
@@ -166,7 +166,7 @@
         ]
       ],
       "natural_acceptance": [
-        "確認 /usr/bin/python3 -I -B /Volumes/JCV-Projects/runtime/jcv-ops/ha-pending/current/ha_pending.py --self-test 結束碼為 0",
+        "確認 /Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14 -I -B /Volumes/JCV-Projects/runtime/jcv-ops/ha-pending/current/ha_pending.py --self-test 結束碼為 0",
         "確認對 HA-inbox.md 執行唯讀查詢正常且不更動 HA-inbox.md"
       ]
     },
@@ -181,7 +181,7 @@
       "maintenance_marker": true,
       "preflight": [
         [
-          "/usr/bin/python3",
+          "/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14",
           "-I",
           "-B",
           "{source_dir}/macmini/podcast-login/release.py",
@@ -194,7 +194,7 @@
       ],
       "prepare_release": [
         [
-          "/usr/bin/python3",
+          "/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14",
           "-I",
           "-B",
           "{source_dir}/macmini/podcast-login/release.py",
@@ -209,7 +209,7 @@
       ],
       "activate": [
         [
-          "/usr/bin/python3",
+          "/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14",
           "-I",
           "-B",
           "{source_dir}/macmini/podcast-login/release.py",
@@ -222,7 +222,7 @@
       ],
       "healthcheck": [
         [
-          "/usr/bin/python3",
+          "/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14",
           "-I",
           "-B",
           "{current_link}/set_podcast_password.py",
@@ -231,7 +231,7 @@
       ],
       "rollback": [
         [
-          "/usr/bin/python3",
+          "/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14",
           "-I",
           "-B",
           "{source_dir}/macmini/podcast-login/release.py",
@@ -243,7 +243,7 @@
         ]
       ],
       "natural_acceptance": [
-        "確認 /usr/bin/python3 -I -B /Volumes/JCV-Projects/runtime/jcv-ops/podcast-login/current/set_podcast_password.py --self-test 結束碼為 0",
+        "確認 /Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14 -I -B /Volumes/JCV-Projects/runtime/jcv-ops/podcast-login/current/set_podcast_password.py --self-test 結束碼為 0",
         "課程新版裝好後，確認同一支的 --status 結束碼為 0（課程顯示已裝；PD 可以是未裝），且不讀 stdin、不改任何帳密檔"
       ]
     }

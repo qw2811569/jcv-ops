@@ -863,7 +863,7 @@ class HaPendingCdContractAndReleaseTests(unittest.TestCase):
         self.assertEqual(comp["path_filters"], ["macmini/ha-pending/**"])
         self.assertEqual(
             comp["healthcheck"],
-            [["/usr/bin/python3", "-I", "-B", "{current_link}/ha_pending.py", "--self-test"]],
+            [["/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14", "-I", "-B", "{current_link}/ha_pending.py", "--self-test"]],
         )
 
     def _make_fake_source(self, src_dir: Path) -> None:

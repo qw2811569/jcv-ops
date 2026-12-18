@@ -615,6 +615,9 @@ class SetAll(Base):
         rc, lines = spp.set_all(PW, (("課程", missing, True), ("PD", missing, False)), sys.executable)
         self.assertEqual(rc, 1, "nothing set must not count as success")
 
+    def test_macmini_setter_python(self):
+        self.assertEqual(spp.PYTHON, "/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14")
+
     def test_targets_are_absolute_and_pd_first(self):
         self.assertEqual([(n, r) for n, _, r in spp.TARGETS], [("PD", False), ("課程", True)])
         for _, p, _ in spp.TARGETS:

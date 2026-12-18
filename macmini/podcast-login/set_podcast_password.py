@@ -9,7 +9,7 @@ program in order (PD first, then course), and checks PD login once after both su
     PD 登入 OK
 
 The password never goes into argv, the environment, a file, or any output. Each setter
-is run as `/usr/bin/python3 -I -B <setter> --user podcast` and must print exactly `OK`
+is run as `$PY -I -B <setter> --user podcast` and must print exactly `OK`
 and exit 0 on success (interface agreed with t10 and t12, 2026-12-12).
 
 PD is skipped until its setter is installed (`PD 略過（還沒裝…）`). On setter failure,
@@ -17,14 +17,15 @@ restore the old PD credential only if the file still matches what the entry obse
 after the PD setter. A failed course setter can leave the course credential changed.
 A failed login check prints `PD 登入 FAIL：<reason>` and keeps both new credentials.
 
-Usage (on mac-mini; normally fed by macbook-set-password.sh over ssh):
-    printf '%s\\n' "$pw" | /usr/bin/python3 -I -B set_podcast_password.py
-    /usr/bin/python3 -I -B set_podcast_password.py --status      # read-only; exit 1 if course not usable
-    /usr/bin/python3 -I -B set_podcast_password.py --self-test   # fake setters in a temp dir
+Usage on mac-mini with pinned Python 3.14 (normally fed by macbook-set-password.sh over ssh):
+    PY=/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14
+    printf '%s\\n' "$pw" | "$PY" -I -B set_podcast_password.py
+    "$PY" -I -B set_podcast_password.py --status      # read-only; exit 1 if course not usable
+    "$PY" -I -B set_podcast_password.py --self-test   # fake setters in a temp dir
 
 Exit codes: 0 at least one setter succeeded and all attempted checks passed.
 1 a setter failed or none installed, 2 bad input, 3 both setters succeeded but PD login failed.
-Compatible with macOS /usr/bin/python3 (3.9+), standard library only.
+Standard library only, still compatible with Python 3.9.
 """
 from __future__ import annotations
 
@@ -46,7 +47,7 @@ import time
 from urllib.parse import urlsplit
 
 USER = "podcast"
-PYTHON = "/usr/bin/python3"
+PYTHON = "/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14"
 # (display name, absolute path of that side's setter, required).
 # A required side must be installed; an optional side (PD, until PD-31 ships) may be skipped.
 TARGETS = (
