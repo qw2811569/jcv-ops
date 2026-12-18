@@ -7,7 +7,7 @@ python_bin="$pinned_python"
 if [[ ! -x "$python_bin" ]]; then
   python_bin=/usr/bin/python3
   if [[ ! -x "$python_bin" ]]; then
-    python_bin=$(command -v python3)
+    python_bin=$(command -v python3) || { printf 'ERROR: python3 not found\n' >&2; exit 1; }
   fi
   printf 'WARNING: %s unavailable, using %s\n' "$pinned_python" "$python_bin" >&2
 fi

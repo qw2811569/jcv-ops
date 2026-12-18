@@ -2,7 +2,8 @@
 """Isolated tests for macmini/toolchains/install-node-toolchain.sh.
 
 Uses temporary directories, fake executable bin/node scripts, and mock mount
-binaries. Never touches real ~/.nvm or /Volumes/JCV-Projects.
+binaries. The default interpreter may run from the runtime volume, but installation
+writes stay in the temporary destination.
 """
 
 import hashlib

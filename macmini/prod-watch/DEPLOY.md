@@ -19,7 +19,7 @@
   - 若後續 repo 的 `macmini/prod-watch/config.json` 有新增監看項目，HA 可先以 `diff -u /Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/config.json /Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/current/config.default.json` 比對後再手動同步。
 - **部署契約（`deploy/cd.json`）**：
   - Schema `jcv.cd-contract/v1`，只納管單一元件 `prod-watch`。
-  - `required_checks`：`["check"]`（對應 `main` 實際 check-run）。
+  - `required_checks`：`["check", "check-3.9"]`（對應 `main` 實際 check-run）。
   - `path_filters`：`["macmini/prod-watch/**"]`。
   - `blackout_windows`：`[]`（完全沿用 `cd_puller.py` 全域預設禁止窗）。
   - `manual_gate_paths`：`deploy/cd.json`、`macmini/cd-puller/**`、`macmini/mount/**`、`imap-backup/**`、`macmini/toolchains/**`。

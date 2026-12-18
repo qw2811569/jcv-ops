@@ -49,6 +49,7 @@ VOL_RECOVERY=/Volumes/jcv-imap-recovery
 VOL_PROJECTS=/Volumes/JCV-Projects
 OLD_PROG="$HOME/Library/Application Support/jcv-imap-backup"
 NEW_PROG=/Volumes/JCV-Projects/runtime/imap-backup
+PY=/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14
 LOGDIR="$HOME/Library/Logs/jcv-imap-backup"
 AGENT="$HOME/Library/LaunchAgents/tw.jcv.imap-backup.plist"
 ```
@@ -60,7 +61,7 @@ AGENT="$HOME/Library/LaunchAgents/tw.jcv.imap-backup.plist"
 ```sh
 test "$(id -un)" = chenkuichen && echo USER_OK
 readlink /etc/localtime | grep -q '/zoneinfo/Asia/Taipei$' && echo TZ_OK
-/usr/bin/python3 -c 'import sys; assert sys.version_info >= (3, 9); print("PY_OK", sys.version.split()[0])'
+test -x "$PY" && "$PY" -IB -c 'import sys; assert sys.version_info[:3] == (3, 14, 11); print("PY_OK", sys.version.split()[0])'
 /usr/bin/git --version && test -x /usr/bin/sandbox-exec && echo TOOLS_OK
 ```
 
@@ -109,7 +110,7 @@ diff -u "$OPS_REPO/imap-backup/known_hosts.github" "$OLD_KNOWN" || true
 ```sh
 cd "$OPS_REPO"
 test "$(git branch --show-current)" = main && test -z "$(git status --porcelain)" && git pull --ff-only
-/usr/bin/python3 -B imap-backup/test_macos.py
+"$PY" -B imap-backup/test_macos.py
 ```
 
 預期：`test_macos.py` 全部測試通過，最後一行印出 `OK`。
@@ -205,9 +206,9 @@ PY
 ### 5.3 切換 plist 前的三道實機驗證
 
 ```sh
-/usr/bin/python3 -IB "$NEW_PROG/macos-backup.py" check-config --config "$NEW_PROG/config.json"
-/usr/bin/python3 -IB "$NEW_PROG/macos-backup.py" audit --config "$NEW_PROG/config.json"
-/usr/bin/python3 -IB "$NEW_PROG/macos-backup.py" run --config "$NEW_PROG/config.json"
+"$PY" -IB "$NEW_PROG/macos-backup.py" check-config --config "$NEW_PROG/config.json"
+"$PY" -IB "$NEW_PROG/macos-backup.py" audit --config "$NEW_PROG/config.json"
+"$PY" -IB "$NEW_PROG/macos-backup.py" run --config "$NEW_PROG/config.json"
 ```
 
 預期：
