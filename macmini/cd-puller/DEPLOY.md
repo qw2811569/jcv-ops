@@ -283,6 +283,7 @@ launchctl bootstrap "gui/$UID_NUM" "$PLIST"
     --registry /Volumes/JCV-Projects/runtime/_cd/registry.json
   ls -lt /Volumes/JCV-Projects/runtime/_cd/receipts/ | head -n 10
   ```
+- 切換前耗盡時間預算仍計入連敗，但不封鎖該 SHA，下一輪會重試同一版。若已熔斷，先用 `unpause` 解除。
 - **解除熔斷**（修好問題後）：
   ```sh
   /usr/bin/python3 -I /Volumes/JCV-Projects/runtime/jcv-ops/cd-puller/current/cd_puller.py unpause \
