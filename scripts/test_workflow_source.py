@@ -19,7 +19,7 @@ class WorkflowSource(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix='ops13-source-')
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
+        self.root = Path(temp.name).resolve()
         self.repo = self.root / 'repo'
         self.repo.mkdir()
         for name in source.EXPORTS:
@@ -133,8 +133,9 @@ class WorkflowSource(unittest.TestCase):
                 self.assertEqual(list(self.config.parent.iterdir()), [self.config])
         linked = self.root / 'linked.json'
         linked.symlink_to(self.config)
-        with self.assertRaisesRegex(ValueError, 'symlink_refused'):
+        with self.assertRaises(ValueError) as refused:
             source.install(self.repo, linked, apply=True, entries=[self.entry])
+        self.assertEqual(str(refused.exception), f'symlink_refused:{linked}')
         self.assertEqual(self.config.read_bytes(), self.original)
 
     def test_post_switch_failure_rolls_back_and_keeps_failed_receipt(self):
