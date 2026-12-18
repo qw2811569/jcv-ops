@@ -295,19 +295,22 @@ class ControllerTests(unittest.TestCase):
 
     def test_kernel_acl_readback_preserves_actual_bytes_without_getfacl(self):
         directory = SimpleNamespace(st_mode=0o40700, st_uid=998, st_gid=998)
-        with patch.object(Path, 'lstat', return_value=directory), patch.object(inspection.os, 'getxattr', return_value=b'kernel ACL bytes'):
+        with patch.object(Path, 'lstat', return_value=directory), patch.object(
+                inspection.os, 'getxattr', create=True, return_value=b'kernel ACL bytes'):
             result = inspection.producer_acl()
         self.assertEqual(result['exitCode'], 0)
         self.assertEqual(result['paths']['/var/lib/jcv-imap']['xattrs']['system.posix_acl_access']['sha256'],
                          hashlib.sha256(b'kernel ACL bytes').hexdigest())
-        with patch.object(Path, 'lstat', return_value=directory), patch.object(inspection.os, 'getxattr', side_effect=OSError(errno.ENODATA, 'absent')):
+        with patch.object(Path, 'lstat', return_value=directory), patch.object(
+                inspection.os, 'getxattr', create=True, side_effect=OSError(errno.ENODATA, 'absent')):
             result = inspection.producer_acl()
         self.assertEqual(result['exitCode'], 0)
         self.assertFalse(result['paths']['/var/lib/jcv-imap']['xattrs']['system.posix_acl_access']['present'])
 
     def test_kernel_acl_read_error_stops(self):
         directory = SimpleNamespace(st_mode=0o40700, st_uid=998, st_gid=998)
-        with patch.object(Path, 'lstat', return_value=directory), patch.object(inspection.os, 'getxattr', side_effect=PermissionError(errno.EPERM, 'denied')):
+        with patch.object(Path, 'lstat', return_value=directory), patch.object(
+                inspection.os, 'getxattr', create=True, side_effect=PermissionError(errno.EPERM, 'denied')):
             self.assertEqual(inspection.producer_acl()['exitCode'], 1)
 
     def test_stage_rejects_node20_without_falling_back(self):

@@ -84,7 +84,9 @@ if verb not in {"show", "list-timers"}:
 
 class DisableWake(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
         self.unit = self.root / "systemd/user" / TIMER
         self.unit.parent.mkdir(parents=True)
         self.original = "[Timer]\nOnBootSec=60\n[Install]\nWantedBy=timers.target\n"
