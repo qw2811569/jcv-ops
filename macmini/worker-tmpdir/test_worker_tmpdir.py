@@ -5,6 +5,7 @@ All temporary files live strictly inside REPO_ROOT/.tmp and each test cleans up
 only its own TemporaryDirectory. Never touches real ~/.zshenv or /Volumes/JCV-Projects.
 """
 
+import math
 import os
 from pathlib import Path
 import re
@@ -27,6 +28,10 @@ if ZSH_BIN is None and (os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS")
 BASH_BIN = "/bin/bash" if Path("/bin/bash").is_file() else shutil.which("bash")
 PROD_PREFIX_LEN = len("/Volumes/JCV-Projects/cache/tmp/")
 VALID_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+# Guard against hangs without treating a busy VM as a performance failure.
+SUBPROCESS_TIMEOUT = float(os.environ.get("JCV_TEST_SUBPROCESS_TIMEOUT", "120"))
+if not math.isfinite(SUBPROCESS_TIMEOUT) or SUBPROCESS_TIMEOUT <= 0:
+    raise ValueError("JCV_TEST_SUBPROCESS_TIMEOUT must be finite and positive")
 
 
 def ensure_repo_tmp() -> Path:
@@ -87,7 +92,7 @@ class WorkerTmpdirTestBase(unittest.TestCase):
             "-c",
             f'source "{script_path}"; printf "TMPDIR=%s\\nTMP=%s\\nTEMP=%s\\n" "${{TMPDIR:-}}" "${{TMP:-}}" "${{TEMP:-}}" ; {snippet}',
         ]
-        return subprocess.run(cmd, env=env, capture_output=True, text=True, check=False, timeout=10)
+        return subprocess.run(cmd, env=env, capture_output=True, text=True, check=False, timeout=SUBPROCESS_TIMEOUT)
 
     def parse_vars(self, stdout: str) -> dict:
         out = {}
@@ -381,7 +386,7 @@ class InstallScriptTests(WorkerTmpdirTestBase):
             "--python-bin",
             sys.executable,
         ]
-        return subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=15)
+        return subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=SUBPROCESS_TIMEOUT)
 
     def test_check_apply_idempotent_and_byte_exact_rollback_with_newline(self):
         zshenv = self.home / ".zshenv"
