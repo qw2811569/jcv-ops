@@ -802,7 +802,11 @@ class ProdCheckTests(unittest.TestCase):
                 return
             # Minimal Linux containers may not promptly reap an orphaned zombie.
             stat = Path(f"/proc/{child}/stat")
-            if stat.is_file() and stat.read_text().rsplit(")", 1)[1].startswith(" Z "):
+            try:
+                if stat.is_file() and stat.read_text().rsplit(")", 1)[1].startswith(" Z "):
+                    return
+            except (FileNotFoundError, ProcessLookupError):
+                # The child was reaped between the procfs lookup and read.
                 return
             time.sleep(0.02)
         self.fail("逾時後子程序仍在執行")
