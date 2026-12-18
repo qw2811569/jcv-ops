@@ -31,7 +31,10 @@ DEFAULT_PROD_CHECKS = Path("/Volumes/JCV-Projects/runtime/jcv-ops/ha-pending/pro
 PROD_TIMEOUT = 60
 PROD_TOTAL_TIMEOUT = 300
 PROD_STDOUT_LIMIT = 64 * 1024
-PROD_STATUS = {"ok": "正常", "stale": "過期", "empty": "空白", "log_error": "log 有錯"}
+PROD_STATUS = {
+    "ok": "正常", "stale": "過期", "empty": "空白", "log_error": "log 有錯",
+    "read_error": "讀不到",
+}
 TZ_TAIPEI = timezone(timedelta(hours=8))
 
 IGNORED_AUTHOR_REGEX = re.compile(r"^HA(?:$|[^A-Za-z0-9_-])")
