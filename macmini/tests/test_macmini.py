@@ -338,6 +338,32 @@ git -C "$4" remote add origin "$3"
 
 
 class ShellChecks(unittest.TestCase):
+    def test_installers_warn_only_without_runtime_python(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            env = {"HOME": temp, "PATH": "/usr/bin:/bin"}
+            shutil.copy(ROOT / "worker-tmpdir/worker-tmpdir.zsh", root)
+            for name, args, status in (
+                ("tool-cache/install.sh", ["--help"], 0),
+                ("worker-tmpdir/install.sh", ["--check", "--ssd-root", temp], 2),
+                ("toolchains/install-node-toolchain.sh",
+                 ["--check", "--dest-root", temp, "--allow-unmounted-dest"], 2),
+            ):
+                source = (ROOT / name).read_text()
+                self.assertIn(PINNED_PYTHON, source, name)
+                script = root / "install.sh"
+                for python in (sys.executable, str(root / "absent")):
+                    with self.subTest(installer=name, python=python):
+                        script.write_text(source.replace(PINNED_PYTHON, python))
+                        result = subprocess.run([BASH, str(script), *args], env=env,
+                                                capture_output=True, text=True, timeout=15)
+                        self.assertEqual(result.returncode, status, result.stderr)
+                        warnings = [line for line in result.stderr.splitlines() if line.startswith("WARNING:")]
+                        expected = [] if python == sys.executable else [
+                            f"WARNING: {python} unavailable, using /usr/bin/python3"
+                        ]
+                        self.assertEqual(warnings, expected)
+
     def test_shepherdr_default_python(self):
         script = (ROOT / "shepherdr.sh").read_text()
         self.assertIn(f"shepherdr_python={PINNED_PYTHON}", script.splitlines())

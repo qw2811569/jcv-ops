@@ -25,7 +25,7 @@ OPS_REPO="/Volumes/JCV-Projects/app/jcv-ops"
 TOOL_CACHE="$OPS_REPO/macmini/tool-cache"
 /bin/zsh -n "$TOOL_CACHE/tool-cache.zsh"
 /bin/bash -n "$TOOL_CACHE/install.sh"
-/usr/bin/python3 -B "$TOOL_CACHE/test_tool_cache.py" -v
+/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14 -I -B "$TOOL_CACHE/test_tool_cache.py" -v
 /bin/bash "$TOOL_CACHE/install.sh" --check
 ```
 

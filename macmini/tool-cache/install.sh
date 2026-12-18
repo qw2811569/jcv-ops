@@ -2,9 +2,14 @@
 # 安裝、檢查或移除 mac-mini 的 zsh 工具快取設定。
 set -euo pipefail
 
-python_bin=/usr/bin/python3
+pinned_python="/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14"
+python_bin="$pinned_python"
 if [[ ! -x "$python_bin" ]]; then
-  python_bin=$(command -v python3)
+  python_bin=/usr/bin/python3
+  if [[ ! -x "$python_bin" ]]; then
+    python_bin=$(command -v python3)
+  fi
+  printf 'WARNING: %s unavailable, using %s\n' "$pinned_python" "$python_bin" >&2
 fi
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 exec "$python_bin" -I -B - "$script_dir/tool-cache.zsh" "$@" <<'PY'

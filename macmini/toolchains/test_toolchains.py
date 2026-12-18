@@ -52,7 +52,7 @@ class ToolchainTests(unittest.TestCase):
             npm_link.symlink_to("../lib/node_modules/npm/bin/npm-cli.js")
         return node_bin
 
-    def run_tool(self, *args, allow_unmounted=True):
+    def run_tool(self, *args, allow_unmounted=True, use_default_python=False):
         cmd = [
             "/bin/bash",
             str(SCRIPT),
@@ -63,12 +63,13 @@ class ToolchainTests(unittest.TestCase):
             str(self.dest_root),
             "--mount-bin",
             str(self.mount_bin),
-            "--python-bin",
-            sys.executable,
         ]
+        if not use_default_python:
+            cmd.extend(["--python-bin", sys.executable])
         if allow_unmounted:
             cmd.append("--allow-unmounted-dest")
-        return subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=15)
+        return subprocess.run(cmd, env=dict(os.environ, JCV_PYTHON_BIN=""),
+                              capture_output=True, text=True, check=False, timeout=15)
 
     def cleanup_readonly_dest(self):
         dest = self.dest_root / "node-v24.13.1"
@@ -93,7 +94,7 @@ class ToolchainTests(unittest.TestCase):
 
     def test_apply_is_idempotent_readonly_and_survives_source_removal(self):
         self.addCleanup(self.cleanup_readonly_dest)
-        res1 = self.run_tool("--apply")
+        res1 = self.run_tool("--apply", use_default_python=True)
         self.assertEqual(res1.returncode, 0, res1.stderr)
         self.assertIn("INSTALLED:", res1.stdout)
 

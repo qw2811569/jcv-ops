@@ -79,13 +79,14 @@ if [ -z "$TARGET_HOME" ] || [ -z "$SSD_ROOT" ]; then
 fi
 
 if [ -z "$PYTHON_BIN" ]; then
-  if [ -x "/usr/bin/python3" ]; then
+  PINNED_PYTHON="/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14"
+  PYTHON_BIN="$PINNED_PYTHON"
+  if [ ! -x "$PYTHON_BIN" ]; then
     PYTHON_BIN="/usr/bin/python3"
-  elif command -v python3 >/dev/null 2>&1; then
-    PYTHON_BIN="$(command -v python3)"
-  else
-    printf 'ERROR: python3 not found\n' >&2
-    exit 1
+    if [ ! -x "$PYTHON_BIN" ]; then
+      PYTHON_BIN="$(command -v python3)" || { printf 'ERROR: python3 not found\n' >&2; exit 1; }
+    fi
+    printf 'WARNING: %s unavailable, using %s\n' "$PINNED_PYTHON" "$PYTHON_BIN" >&2
   fi
 fi
 
