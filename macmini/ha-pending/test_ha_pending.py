@@ -459,6 +459,28 @@ class ProdCheckTests(unittest.TestCase):
         self.assertEqual((result["status"], result["total"], result["abnormal"]), ("ok", 2, 0))
         self.assertEqual(len(result["items"]), 2)
 
+    def test_read_error_keeps_other_items(self):
+        payload = self._payload("ok", "read_error", "stale")
+        payload["items"][1].update(latest=None, expected=None, detail="無法開啟檔案")
+        self._configure(demo=self._script(f"print(json.dumps({payload!r}))"))
+        report = self._report()
+        result = report["repos"][0]
+        self.assertEqual(result["status"], "abnormal")
+        self.assertEqual((result["total"], result["abnormal"]), (3, 2))
+        self.assertEqual(result["items"], payload["items"])
+        text = hp.format_prod_checks(report)
+        self.assertIn("demo｜範例1｜讀不到｜最新 —／應為 —｜無法開啟檔案", text)
+        self.assertIn("demo｜範例2｜過期", text)
+        self.assertIn("正式機 3 項：異常 2、正常 1；檢查失敗 0 個 repo", text)
+
+    def test_optional_reads_are_ignored(self):
+        payload = self._payload("ok")
+        payload["items"][0]["reads"] = [{"name": "範例資料"}]
+        self._configure(demo=self._script(f"print(json.dumps({payload!r}))"))
+        result = self._report()["repos"][0]
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["items"], self._payload("ok")["items"])
+
     def test_combined_report_redacts_before_truncating(self):
         payload = self._payload("ok", "stale", "empty", "log_error")
         payload["items"][3]["detail"] = "token=" + "private" * 60 + "\nhttps://a.test/p?q=hidden " + "字" * 300
@@ -535,11 +557,14 @@ class ProdCheckTests(unittest.TestCase):
         good = self._payload("ok")
         incomplete = self._payload("ok", "stale")
         del incomplete["items"][1]["expected"]
+        missing_status = self._payload("ok", "stale")
+        del missing_status["items"][1]["status"]
         for payload, expected in [
             ([], "JSON"), (dict(good, schema="wrong"), "schema"),
             (dict(good, repo="other"), "repo"), (dict(good, items={}), "items"),
             (dict(good, items=[]), "items"),
-            (incomplete, "欄位"), (self._payload("unknown"), "status"),
+            (incomplete, "欄位"), (missing_status, "item 缺少必要欄位"),
+            (self._payload("ok", "weird"), "item status 不符"),
             (self._payload([]), "型別"), (dict(good, items=good["items"] * 2), "id"),
         ]:
             with self.subTest(expected=expected):
