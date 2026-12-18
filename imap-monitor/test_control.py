@@ -612,7 +612,7 @@ class ControllerTests(unittest.TestCase):
 
     def test_source_manifest_rejects_drift(self):
         with tempfile.TemporaryDirectory() as directory:
-            task = Path(directory); root = task / 'imap-monitor'; root.mkdir()
+            task = Path(directory).resolve(); root = task / 'imap-monitor'; root.mkdir()
             (task / '.tmp').mkdir()
             names = ['outer-deploy.py', 'control.py', 'package.py', 'inspect.py'] + ['assets/' + n for n in control.UNITS]
             rows = []

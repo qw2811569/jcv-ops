@@ -130,7 +130,7 @@ class JC96Tests(unittest.TestCase):
                  'candidate': active['NEW'], 'policyBefore': {'sha256': active['PRESERVED_POLICY_SHA']},
                  'runtimeChanged': False, 'mutationStarted': True, 'status': native_status}
         with tempfile.TemporaryDirectory() as temporary:
-            parent = Path(temporary)
+            parent = Path(temporary).resolve()
             handoff, receipts = parent / 'handoff', parent / 'receipts'
             handoff.mkdir(mode=0o700)
             (handoff / 'restore-point.json').symlink_to(receipts / 'restore-point.json')
@@ -169,9 +169,9 @@ class JC96Tests(unittest.TestCase):
                  'manifestSha256': active['MANIFEST'], 'deltaSha256': active['DELTA_SHA'],
                  'bindings': active['BINDINGS'], 'rootGateAddedPaths': [], 'rootGateAddedPathSha256': {},
                  'controls': {helper: active['BASELINE_CONTROLS'][helper]['sha256']}, 'mutationStarted': True}
-        with tempfile.TemporaryDirectory() as temporary, patch.dict(namespace, RECEIPTS=Path(temporary),
+        with tempfile.TemporaryDirectory() as temporary, patch.dict(namespace, RECEIPTS=Path(temporary).resolve(),
                                                                    point_for=lambda *_: POINT):
-            receipts = Path(temporary)
+            receipts = namespace['RECEIPTS']
             prev, record, current = (receipts / name for name in ('backup', 'stage-before-interruption', 'retry'))
             for directory in (prev, record, current):
                 directory.mkdir()
