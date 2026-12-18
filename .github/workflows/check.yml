@@ -30,7 +30,7 @@ jobs:
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            git jq libdigest-sha-perl openssh-client procps tzdata zsh
+            git jq libdigest-sha-perl openssh-client procps tini tzdata zsh
           # Some fixtures use /usr/bin/python3 or a restricted PATH.
           if [ ! -e /usr/bin/python3 ]; then
             ln -s "$(command -v python3)" /usr/bin/python3
@@ -58,7 +58,8 @@ jobs:
         if: job.container.id
         run: |
           chown -R tester "$GITHUB_WORKSPACE"
-          runuser -u tester -- env PATH="$PATH" python3 -B scripts/check.py
+          # Reap orphaned grandchildren so process-group timeout tests can observe shutdown.
+          runuser -u tester -- env PATH="$PATH" tini -s -- python3 -B scripts/check.py
   up-to-date:
     if: github.event_name == 'pull_request'
     runs-on: ${{ vars.CI_HOSTED_AVAILABLE == 'true' && 'ubuntu-latest' || fromJSON('["self-hosted","jcv-mac-ci"]') }}
