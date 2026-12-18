@@ -41,6 +41,51 @@ IGNORED_AUTHOR_REGEX = re.compile(r"^HA(?:$|[^A-Za-z0-9_-])")
 IGNORED_AUTHOR_SUBSTRINGS = ("agy-watcher",)
 IGNORED_AUTHOR_PREFIXES = ("prod-watch",)
 
+# Only malformed lines need a keyword hint. Never gate a parsed request on this list.
+REQUEST_KEYWORDS = (
+    "請裁",
+    "請 HA",
+    "請HA",
+    "請回",
+    "要你選",
+    "要你准",
+    "放行",
+    "回 A 或 B",
+    "選 A 或 B",
+    "請選",
+    "請准",
+    "建議准",
+    "建議 A",
+    "A（建議）",
+    "A(建議)",
+    "建議選",
+    "請轉本人",
+    "請轉問本人",
+    "轉本人",
+    "請本人選",
+    "請本人",
+    "待本人選",
+    "待本人",
+    "請決",
+    "要裁",
+    "要不要",
+    "是否准",
+    "是否授權",
+    "是否接受",
+    "可否",
+    "准不准",
+    "請確認",
+    "請告知",
+    "請認領",
+    "等你准",
+    "等你一個字",
+    "請回「",
+    "問本人",
+    "要回",
+    "要 HA",
+    "等 Accept",
+)
+
 # Match the whole field so requests such as 知悉後回一行 stay visible.
 NO_REPLY_EXACT = ("知悉", "不需處理")
 
@@ -301,6 +346,17 @@ class InboxEntry:
 
 
 @dataclass(frozen=True)
+class UnparsedRequest:
+    line_no: int
+    raw_line: str
+    ts_raw: str
+    dt: datetime | None
+    ts_precision: str
+    author: str
+    content: str
+
+
+@dataclass(frozen=True)
 class Deadline:
     dt: datetime
     label: str
@@ -308,7 +364,7 @@ class Deadline:
 
 @dataclass(frozen=True)
 class ClassifiedItem:
-    entry: InboxEntry
+    entry: InboxEntry | UnparsedRequest
     status: str  # "pending" | "waiting_owner" | "replied" | "format_error"
     deadline: Deadline | None
     matched_ha: InboxEntry | None
@@ -419,8 +475,28 @@ def extract_normalized_paths(raw_path: str) -> frozenset[str]:
     return frozenset(keys)
 
 
+def _unparsed_request(line_no: int, body: str, now_dt: datetime | None) -> UnparsedRequest | None:
+    if not any(keyword in body for keyword in REQUEST_KEYWORDS):
+        return None
+    match = TS_RE.match(body) or MONTH_DAY_TS_RE.match(body)
+    ts = parse_timestamp(match.group(), now_dt) if match else None
+    if not match or not ts:
+        return UnparsedRequest(line_no, body, "—", None, "", "—", body)
+
+    # Consume at most one column separator, so an empty author stays empty.
+    rest = body[match.end():].lstrip().removeprefix("｜").lstrip()
+    # A full-width colon can also separate a secret name from its value.
+    parts = re.split(r"[：｜\s]", redact_text(rest), maxsplit=1)
+    author = parts[0]
+    content = parts[1].strip() if len(parts) > 1 else ""
+    if is_ha_author(author) or is_ignored_non_ha_author(author):
+        return None
+    return UnparsedRequest(line_no, body, match.group(), ts.dt, ts.precision, author or "—", content)
+
+
 def parse_inbox_lines(
     lines: list[str], now_dt: datetime | None = None,
+    *, unparsed: list[UnparsedRequest] | None = None,
 ) -> tuple[list[InboxEntry], int]:
     entries: list[InboxEntry] = []
     skipped = 0
@@ -435,16 +511,14 @@ def parse_inbox_lines(
         if not has_dash and not has_bar:
             continue
         body = stripped[2:].strip() if has_dash else stripped
-        if "｜" not in body:
-            skipped += 1
-            continue
         cols = [c.strip() for c in body.split("｜")]
-        if len(cols) < 4:
-            skipped += 1
-            continue
-        ts_parsed = parse_timestamp(cols[0], now_dt=now_dt)
+        ts_parsed = parse_timestamp(cols[0], now_dt=now_dt) if len(cols) >= 4 else None
         if ts_parsed is None:
             skipped += 1
+            if unparsed is not None:
+                request = _unparsed_request(idx, body, now_dt)
+                if request is not None:
+                    unparsed.append(request)
             continue
         author = cols[1]
         raw_path = cols[2]
@@ -523,7 +597,7 @@ def _parse_hm_fuzzy(h_str: str, ma_str: str, mb_str: str) -> tuple[int, int, str
 
 
 def _time_matches_request(
-    req: InboxEntry,
+    req: InboxEntry | UnparsedRequest,
     h1: int,
     m1: int,
     p1: str,
@@ -552,7 +626,7 @@ def _time_matches_request(
     return req.dt.hour == h1 and req.dt.minute == m1
 
 
-def _ha_matches_by_reply_ref(req: InboxEntry, ha: InboxEntry) -> bool:
+def _ha_matches_by_reply_ref(req: InboxEntry | UnparsedRequest, ha: InboxEntry) -> bool:
     delta_sec = (ha.dt - req.dt).total_seconds()
     # Allow minor fuzzy rounding / clock skew up to 1h backwards and 72h forward
     if not (-3600 <= delta_sec <= 72 * 3600):
@@ -795,6 +869,7 @@ def make_summary(entry: InboxEntry, max_chars: int = 80) -> str:
 def classify_entries(
     entries: list[InboxEntry],
     since_dt: datetime | None = None,
+    *, unparsed: list[UnparsedRequest] | None = None,
 ) -> dict[str, list[ClassifiedItem]]:
     ha_entries = [e for e in entries if e.is_ha]
     pending: list[ClassifiedItem] = []
@@ -864,6 +939,23 @@ def classify_entries(
                     )
                 )
 
+    if unparsed:
+        first_line = next((e.line_no for e in entries if since_dt is None or e.dt >= since_dt), None)
+        for request in unparsed:
+            if request.dt is None:
+                if first_line is None or request.line_no <= first_line:
+                    continue
+            elif since_dt is not None and request.dt < since_dt:
+                continue
+            elif request.author != "—" and (
+                INLINE_HA_DONE_RE.search(request.raw_line)
+                or any(ha.line_no > request.line_no and _ha_matches_by_reply_ref(request, ha)
+                       for ha in ha_entries)
+            ):
+                continue
+            format_errors.append(ClassifiedItem(request, "format_error", None, None))
+        format_errors.sort(key=lambda item: item.entry.line_no)
+
     def _sort_key(item: ClassifiedItem) -> tuple[int, datetime, datetime, int]:
         if item.deadline is not None:
             return (0, item.deadline.dt, item.entry.dt, item.entry.line_no)
@@ -909,6 +1001,16 @@ def _format_remaining(now_dt: datetime, deadline_dt: datetime) -> str:
 
 def _serialize_item(item: ClassifiedItem, now_dt: datetime) -> dict[str, object]:
     e = item.entry
+    if isinstance(e, UnparsedRequest):
+        return {
+            "kind": "unparsed",
+            "line_no": e.line_no,
+            "time": e.dt.strftime("%Y-%m-%d %H:%M") if e.dt else "—",
+            "time_raw": redact_text(e.ts_raw),
+            "author": redact_text(e.author),
+            "summary": redact_text(e.content)[:40],
+            "status": item.status,
+        }
     elapsed_hours = round(max(0.0, (now_dt - e.dt).total_seconds() / 3600.0), 2)
     payload: dict[str, object] = {
         "line_no": e.line_no,
@@ -921,6 +1023,8 @@ def _serialize_item(item: ClassifiedItem, now_dt: datetime) -> dict[str, object]
         "elapsed_text": _format_elapsed(now_dt, e.dt),
         "status": item.status,
     }
+    if item.status == "format_error":
+        payload["kind"] = "missing_request_col"
     if item.deadline is not None:
         rem_hours = round((item.deadline.dt - now_dt).total_seconds() / 3600.0, 2)
         payload["deadline"] = {
@@ -989,7 +1093,10 @@ def format_report(
             )
 
     lines.append("")
-    lines.append("## 格式不符（缺要求欄）")
+    if any(isinstance(item.entry, UnparsedRequest) for item in format_errors):
+        lines.append("## 格式不符（缺要求欄或跳過行含要求）")
+    else:
+        lines.append("## 格式不符（缺要求欄）")
     if not format_errors:
         lines.append("（無）")
     for item in format_errors:
@@ -1008,8 +1115,9 @@ def analyze_inbox(
     since_dt: datetime | None = None,
 ) -> dict[str, object]:
     raw_text = inbox_path.read_text(encoding="utf-8", errors="replace")
-    entries, skipped = parse_inbox_lines(raw_text.splitlines(), now_dt=now_dt)
-    classified = classify_entries(entries, since_dt=since_dt)
+    unparsed: list[UnparsedRequest] = []
+    entries, skipped = parse_inbox_lines(raw_text.splitlines(), now_dt=now_dt, unparsed=unparsed)
+    classified = classify_entries(entries, since_dt=since_dt, unparsed=unparsed)
     return {
         "entries_count": len(entries),
         "skipped_count": skipped,

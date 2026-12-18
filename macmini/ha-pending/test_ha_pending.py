@@ -48,12 +48,12 @@ def _file_sha256(path: Path) -> str:
 
 
 class HaPendingUnitTests(unittest.TestCase):
-    def _analyze_text(self, text: str, now_dt: datetime) -> dict[str, object]:
+    def _analyze_text(self, text: str, now_dt: datetime, since_dt: datetime | None = None) -> dict[str, object]:
         with tempfile.TemporaryDirectory(prefix="ha-pending-unit-", dir=_ensure_temp_base()) as tmp:
             inbox = Path(tmp) / "HA-inbox.md"
             inbox.write_text(text, encoding="utf-8")
             before_sha = _file_sha256(inbox)
-            res = hp.analyze_inbox(inbox, now_dt=now_dt)
+            res = hp.analyze_inbox(inbox, now_dt=now_dt, since_dt=since_dt)
             after_sha = _file_sha256(inbox)
             self.assertEqual(before_sha, after_sha)
             return res
@@ -294,6 +294,84 @@ class HaPendingUnitTests(unittest.TestCase):
         self.assertEqual(report.splitlines()[-2], "- 第 5 行｜2026-12-18 00:00｜t8｜不用回" + "字" * 37)
         self.assertNotIn("example123", report)
         self.assertNotIn("example456", report)
+
+    def test_inbox_line_1299_unparsed_request(self):
+        line = "- 12/18 23:4x asst-pd：**PD 補資料第二步停在 warm-institutional 11/30，daily-snapshot 12/18 沒補成，需要 HA 決定一件事。** (1) warm-price 11/28–12/17 rc=0，PD-43 有效。warm-institutional 11/30 exit 3：PD-43 只在 price 判「已無交易」，法人／股權／估值／融資遇到同一檔到期代碼仍判未知。照 HA 07:0x 選 B 的同一裁定，已開 PD-45（Herdr PD-44）把同一套證據延伸到四個資料集；合併換版後 t8 從 institutional 接著跑，t8 先不重跑。(2) daily-snapshot 22:10 exit 4：我在三份 SSD 副本上重跑（新版、舊版 d9ee7b3、模擬 22:10 當時資料狀態），全部成功，重現不出原因；持倉讀取正常（owner 20 筆）。正式補跑被我這邊權限檢查擋下，沒有繞過。日快照的 benchmark lane 只能在當天（牆上時鐘）寫：00:00 前補跑可完整寫入；過了 00:00 用 run-cron.mjs daily-snapshot --date 2026-12-18 只能補日快照本身，lane 不寫，job 會照設計回報失敗。**請 HA 定：12/18 日快照就記缺（下一個交易日 12/21 22:10 排程照跑、看是否再失敗），或另授權補跑方式。** 我傾向記缺，週一看自然跑結果，若再失敗再開除錯卡。(3) PD-44（collect-chips 符號連結）第 2 輪已交，明天審。｜要回：12/18 日快照記缺或補跑"
+        now = datetime(2026, 12, 19, 0, 30, tzinfo=TZ_TAIPEI)
+        res = self._analyze_text(line, now)
+        self.assertEqual((res["entries_count"], res["skipped_count"]), (0, 1))
+        cl = res["classified"]
+        self.assertEqual(cl["pending"], [])
+        self.assertEqual(len(cl["format_errors"]), 1)
+        item = hp._serialize_item(cl["format_errors"][0], now)
+        self.assertEqual(item["kind"], "unparsed")
+        self.assertEqual((item["time_raw"], item["author"]), ("12/18 23:4x", "asst-pd"))
+        self.assertEqual(item["summary"], line.split("：", 1)[1][:40])
+        self.assertIn(f"- 第 1 行｜12/18 23:4x｜asst-pd｜{item['summary']}",
+                      hp.format_report(cl, now_dt=now, skipped_count=1, inbox_path=Path("sample.md")))
+        for author in ("HA", "HA（代回）", "agy-watcher", "prod-watch（自動）"):
+            with self.subTest(author=author):
+                filtered = self._analyze_text(line.replace("asst-pd", author, 1), now)
+                self.assertEqual(filtered["classified"]["format_errors"], [])
+                self.assertEqual(filtered["skipped_count"], 1)
+
+    def test_unparsed_since_uses_position_only_without_time(self):
+        now = datetime(2026, 12, 19, 0, 30, tzinfo=TZ_TAIPEI)
+        since = datetime(2026, 12, 12, tzinfo=TZ_TAIPEI)
+        lines = [
+            "# 請 HA｜標頭", "1. 請 HA｜規則", "請 HA 看標題", "",
+            "- 請 HA 舊段", "12/11 23:59｜t8｜舊｜進度｜不用回",
+            "- 12/12 00:0xt8：要回", "12/12 00:01｜HA｜公告｜內容｜不用回",
+            "- 12/11 23:5x t8：請 HA 看舊案", "- 2026-12-11 23:59｜t8｜請回",
+            "- 12/18 09:00 t8：進度", "- 請 HA 看新段",
+            "2026-12-18 09:xx｜t8｜不用回，但要 HA 看", "- 12/18 10:00 t9 等 Accept",
+        ]
+        res = self._analyze_text("\n".join(lines), now, since)
+        self.assertEqual((res["entries_count"], res["skipped_count"]), (2, 8))
+        cl = res["classified"]
+        self.assertEqual([it.entry.line_no for it in cl["format_errors"]], [7, 12, 13, 14])
+        report = hp.format_report(cl, now_dt=now, skipped_count=8, inbox_path=Path("sample.md"))
+        self.assertIn("格式不符 4 | 跳過 8", report)
+        self.assertIn("第 12 行｜—｜—｜請 HA 看新段", report)
+        self.assertIn("第 13 行｜2026-12-18 09:xx｜t8｜不用回，但要 HA 看", report)
+        self.assertEqual(self._analyze_text("- 請 HA", now, since)["classified"]["format_errors"], [])
+
+    def test_unparsed_reply_requires_author_and_time(self):
+        lines = [
+            "12/18 08:00｜HA｜公告｜回 7 行｜不用回",
+            "- 12/18 09:4x asst-pd：要回", "- 12/18 10:00 t8：請回",
+            "- 12/18 10:01 t8：請回 → HA 已讀", "- 12/18 10:02｜｜請回",
+            "- 請裁 → HA 已讀", "- 12/18 10:04 t9：請回",
+            "12/18 11:00｜HA｜回 t12 12/18 09:43｜回 3–6 行｜不用回",
+        ]
+        now = datetime(2026, 12, 19, tzinfo=TZ_TAIPEI)
+        cl = self._analyze_text("\n".join(lines), now)["classified"]
+        self.assertEqual([it.entry.line_no for it in cl["format_errors"]], [5, 6, 7])
+        self.assertEqual(cl["pending"] + cl["waiting_owner"] + cl["replied"], [])
+
+    def test_unparsed_json_and_report_mask_before_truncating(self):
+        lines = [
+            "- 12/18 10:00 t9：請確認 " + "字" * 24 + " token=example1234567890",
+            "12/18 10:01｜t8｜案｜進度",
+            "- 請 HA 看 https://example.org/a?value=example999",
+        ]
+        with tempfile.TemporaryDirectory(dir=_ensure_temp_base()) as tmp:
+            inbox = Path(tmp) / "sample.md"
+            inbox.write_text("\n".join(lines), encoding="utf-8")
+            args = ["--inbox", str(inbox), "--now", "2026-12-19T00:30+08:00", "--no-prod-checks"]
+            for option in ([], ["--json"]):
+                with redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(hp.main(args + option), 0)
+                text = output.getvalue()
+                self.assertNotIn("example1", text)
+                self.assertNotIn("example999", text)
+                if option:
+                    errors = json.loads(text)["format_errors"]
+                    self.assertEqual([e["kind"] for e in errors], ["unparsed", "missing_request_col", "unparsed"])
+                    self.assertEqual((errors[2]["time_raw"], errors[2]["author"]), ("—", "—"))
+                    self.assertEqual(errors[0]["summary"], ("請確認 " + "字" * 24 + " token=[REDACTED]")[:40])
+                else:
+                    self.assertIn("格式不符 3", text.splitlines()[0])
 
     def test_inbox_line_1262_waits_for_accept(self):
         line = "2026-12-18 21:xx｜t9｜PR #162（JSM-49 B9c）｜產業分類回用之後快照卡 Ready，t9 核過：head 57d2274，只改施工單允許的檔＋HA 同意的 schema 一欄例外；私掃 0；紅綠對（base 13 失敗→head 55 全過）；隔離環境 relay 整包 456 項只有同樣 3 個舊失敗、brain 全過；PR CI 和 dispatch CI 50295004641 同 head 綠；Claude 兩輪審，第二輪 0B/0M/4 minor；MERGEABLE CLEAN。中途 t9 抓到一個計數錯（來源錯誤時會誤算成 as_of），已改成「沒用到產業指數就算 none」並補測試。合併後 t9 用新名字跑 20 張真資料回歸只回計數。證據在 jsm-49-evidence｜等 Accept"
