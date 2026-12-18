@@ -239,6 +239,56 @@ class HaPendingUnitTests(unittest.TestCase):
         self.assertEqual(len(cl["pending"]), 1)
         self.assertEqual(cl["pending"][0].entry.author, "HAMMER")
 
+    def test_inbox_line_1262_waits_for_accept(self):
+        line = "2026-12-18 21:xx｜t9｜PR #162（JSM-49 B9c）｜產業分類回用之後快照卡 Ready，t9 核過：head 57d2274，只改施工單允許的檔＋HA 同意的 schema 一欄例外；私掃 0；紅綠對（base 13 失敗→head 55 全過）；隔離環境 relay 整包 456 項只有同樣 3 個舊失敗、brain 全過；PR CI 和 dispatch CI 50295004641 同 head 綠；Claude 兩輪審，第二輪 0B/0M/4 minor；MERGEABLE CLEAN。中途 t9 抓到一個計數錯（來源錯誤時會誤算成 as_of），已改成「沒用到產業指數就算 none」並補測試。合併後 t9 用新名字跑 20 張真資料回歸只回計數。證據在 jsm-49-evidence｜等 Accept"
+        now = datetime(2026, 12, 18, 21, 30, tzinfo=TZ_TAIPEI)
+        pending = self._analyze_text(line, now)["classified"]["pending"]
+        self.assertEqual([item.entry.raw_line for item in pending], [line])
+
+    def test_default_waiting_and_explicit_exclusions(self):
+        for author, action, expected in (
+            ("t8", "要回：二選一", True),
+            ("t8", "待命", True),
+            ("t8", "知悉後回一行", True),
+            ("t8", "是否不需處理？", True),
+            ("HA", "要回：二選一", False),
+            ("agy-watcher", "要回：二選一", False),
+            ("t8", "不用回", False),
+            ("t8", "知悉", False),
+            ("t8", "不需處理", False),
+            ("t8", "—", False),
+            ("t8", "-", False),
+            ("t8", "", False),
+        ):
+            with self.subTest(author=author, action=action):
+                line = f"2026-12-18 10:00｜{author}｜主題｜內容｜{action}"
+                entries, _ = hp.parse_inbox_lines([line])
+                self.assertEqual(hp.is_waiting_for_ha(entries[0]), expected)
+
+    def test_month_day_timestamp_precision_and_year(self):
+        dec = datetime(2026, 12, 18, 21, 30, tzinfo=TZ_TAIPEI)
+        jan = datetime(2027, 1, 1, 9, 0, tzinfo=TZ_TAIPEI)
+        for stamp, now, expected, precision in (
+            ("12/18 21:05", dec, (2026, 12, 18, 21, 5), "exact"),
+            ("12/18 07:1x", dec, (2026, 12, 18, 7, 10), "10min"),
+            ("1/2 09:xx", jan, (2027, 1, 2, 9, 0), "hour"),
+            ("1/2 09:01", jan, (2026, 1, 2, 9, 1), "exact"),
+            ("12/31 23:00", jan, (2026, 12, 31, 23, 0), "exact"),
+            ("2027-12-31 23:00", jan, (2027, 12, 31, 23, 0), "exact"),
+        ):
+            with self.subTest(stamp=stamp):
+                res = self._analyze_text(f"- {stamp}｜t8｜主題｜內容｜請裁", now)
+                self.assertEqual(res["skipped_count"], 0)
+                entry = res["classified"]["pending"][0].entry
+                self.assertEqual(entry.dt, datetime(*expected, tzinfo=TZ_TAIPEI))
+                self.assertEqual(entry.ts_precision, precision)
+
+    def test_month_day_request_in_pending_list(self):
+        line = "- 12/18 10:4x｜t8（jcv-ops）｜主題｜內容｜請 HA 選 A／B"
+        now = datetime(2026, 12, 18, 21, 30, tzinfo=TZ_TAIPEI)
+        pending = self._analyze_text(line, now)["classified"]["pending"]
+        self.assertEqual([item.entry.raw_line for item in pending], [line])
+
     def test_action_and_reply_prefixes_in_last_column(self):
         text = "\n".join(
             [
@@ -305,6 +355,7 @@ class HaPendingUnitTests(unittest.TestCase):
                 "- bad-missing-bars",
                 "- 2026-12-12｜t8｜only-3-cols",
                 "- 12/12 09:00｜t8｜cards/nodate.md｜缺年分｜請裁",
+                "- 2/30 09:00｜t8｜cards/bad-day.md｜無效月日｜請裁",
                 "- 2026-02-30 09:00｜t8｜cards/invalid.md｜無效日期｜請裁",
                 "- 2026-12-12 08:0x｜t8｜cards/f1.md｜內容有 | 半形管線｜請裁",
                 "- 2026-12-12（六）02:5x｜t9｜cards/f2.md｜星號與管線 | 測試｜請回",
@@ -315,8 +366,9 @@ class HaPendingUnitTests(unittest.TestCase):
         res = self._analyze_text(text, now)
         self.assertEqual(res["skipped_count"], 4)
         pending = res["classified"]["pending"]
-        self.assertEqual(len(pending), 3)
+        self.assertEqual(len(pending), 4)
         by_path = {it.entry.raw_path: it.entry for it in pending}
+        self.assertEqual(by_path["cards/nodate.md"].dt, now.replace(hour=9, minute=0))
         self.assertEqual((by_path["cards/f1.md"].dt.hour, by_path["cards/f1.md"].dt.minute), (8, 0))
         self.assertIn("|", by_path["cards/f1.md"].content)
         self.assertEqual((by_path["cards/f2.md"].dt.hour, by_path["cards/f2.md"].dt.minute), (2, 50))

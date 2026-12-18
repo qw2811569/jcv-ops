@@ -40,46 +40,8 @@ TZ_TAIPEI = timezone(timedelta(hours=8))
 IGNORED_AUTHOR_REGEX = re.compile(r"^HA(?:$|[^A-Za-z0-9_-])")
 IGNORED_AUTHOR_SUBSTRINGS = ("agy-watcher",)
 
-REQUEST_KEYWORDS = (
-    "請裁",
-    "請 HA",
-    "請HA",
-    "請回",
-    "要你選",
-    "要你准",
-    "放行",
-    "回 A 或 B",
-    "選 A 或 B",
-    "請選",
-    "請准",
-    "建議准",
-    "建議 A",
-    "A（建議）",
-    "A(建議)",
-    "建議選",
-    "請轉本人",
-    "請轉問本人",
-    "轉本人",
-    "請本人選",
-    "請本人",
-    "待本人選",
-    "待本人",
-    "請決",
-    "要裁",
-    "要不要",
-    "是否准",
-    "是否授權",
-    "是否接受",
-    "可否",
-    "准不准",
-    "請確認",
-    "請告知",
-    "請認領",
-    "等你准",
-    "等你一個字",
-    "請回「",
-    "問本人",
-)
+# Match the whole field so requests such as 知悉後回一行 stay visible.
+NO_REPLY_EXACT = ("知悉", "不需處理")
 
 NO_REPLY_KEYWORDS = (
     "不用回",
@@ -219,6 +181,10 @@ TS_RE = re.compile(
     r"^(\d{4})-(\d{2})-(\d{2})\s*(?:[（(][^）)]*[）)])?\s*(\d{2}):(\d|x)(\d|x)",
     re.IGNORECASE,
 )
+MONTH_DAY_TS_RE = re.compile(
+    r"(\d{1,2})/(\d{1,2})\s+(\d{2}):(\d|x)(\d|x)",
+    re.IGNORECASE,
+)
 INLINE_HA_DONE_RE = re.compile(r"→\s*HA\s*已(?:處理|讀)")
 MD_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
 URL_RE = re.compile(r"https?://[^\s｜（）()「」』】、，,；;]+")
@@ -356,27 +322,37 @@ def is_ignored_non_ha_author(author: str) -> bool:
     return any(sub.lower() in low for sub in IGNORED_AUTHOR_SUBSTRINGS)
 
 
-def parse_timestamp(raw_ts: str) -> ParsedTime | None:
+def parse_timestamp(raw_ts: str, now_dt: datetime | None = None) -> ParsedTime | None:
     text = raw_ts.strip()
-    m = TS_RE.match(text)
-    if not m:
-        return None
-    year, month, day = int(m.group(1)), int(m.group(2)), int(m.group(3))
-    hour = int(m.group(4))
-    m_a, m_b = m.group(5).lower(), m.group(6).lower()
-    if m_a == "x":
-        if m_b != "x":
-            return None
-        minute = 0
-        precision = "hour"
-    elif m_b == "x":
-        minute = int(m_a) * 10
-        precision = "10min"
+    match = TS_RE.match(text)
+    if match:
+        year_text, month, day, hour_text, ma, mb = match.groups()
     else:
-        minute = int(m_a) * 10 + int(m_b)
-        precision = "exact"
+        match = MONTH_DAY_TS_RE.fullmatch(text)
+        if not match:
+            return None
+        year_text = None
+        month, day, hour_text, ma, mb = match.groups()
+
+    parsed = _parse_hm_fuzzy(hour_text, ma, mb)
+    if parsed is None:
+        return None
+    hour, minute, precision = parsed
+    if year_text is None:
+        if now_dt is None:
+            return None
+        now = now_dt.astimezone(TZ_TAIPEI)
+        year = now.year
+        # Pick the year before validating the date (Feb 29 may be last year).
+        limit = now + timedelta(days=1)
+        if (year, int(month), int(day), hour, minute) > (
+            limit.year, limit.month, limit.day, limit.hour, limit.minute
+        ):
+            year -= 1
+    else:
+        year = int(year_text)
     try:
-        dt = datetime(year, month, day, hour, minute, tzinfo=TZ_TAIPEI)
+        dt = datetime(year, int(month), int(day), hour, minute, tzinfo=TZ_TAIPEI)
     except ValueError:
         return None
     return ParsedTime(dt=dt, precision=precision, hour=hour, minute=minute)
@@ -440,7 +416,9 @@ def extract_normalized_paths(raw_path: str) -> frozenset[str]:
     return frozenset(keys)
 
 
-def parse_inbox_lines(lines: list[str]) -> tuple[list[InboxEntry], int]:
+def parse_inbox_lines(
+    lines: list[str], now_dt: datetime | None = None,
+) -> tuple[list[InboxEntry], int]:
     entries: list[InboxEntry] = []
     skipped = 0
     for idx, raw_line in enumerate(lines, 1):
@@ -461,7 +439,7 @@ def parse_inbox_lines(lines: list[str]) -> tuple[list[InboxEntry], int]:
         if len(cols) < 4:
             skipped += 1
             continue
-        ts_parsed = parse_timestamp(cols[0])
+        ts_parsed = parse_timestamp(cols[0], now_dt=now_dt)
         if ts_parsed is None:
             skipped += 1
             continue
@@ -620,14 +598,12 @@ def is_waiting_for_ha(entry: InboxEntry) -> bool:
     last = entry.last_col.strip()
     if not last or last in ("—", "-"):
         return False
-    if any(kw in last for kw in NO_REPLY_KEYWORDS):
+    if last in NO_REPLY_EXACT or any(kw in last for kw in NO_REPLY_KEYWORDS):
         return False
     if last.startswith("要 HA 做："):
         action = last.removeprefix("要 HA 做：").strip()
         return action not in ("", "無", "（無）", "(無)", "—", "-")
-    if re.match(r"要回（\d{1,2}:\d{2}", last):
-        return True
-    return any(kw in last for kw in REQUEST_KEYWORDS)
+    return True
 
 
 def _has_owner_resolved(ha_entry: InboxEntry) -> bool:
@@ -1010,7 +986,7 @@ def analyze_inbox(
     since_dt: datetime | None = None,
 ) -> dict[str, object]:
     raw_text = inbox_path.read_text(encoding="utf-8", errors="replace")
-    entries, skipped = parse_inbox_lines(raw_text.splitlines())
+    entries, skipped = parse_inbox_lines(raw_text.splitlines(), now_dt=now_dt)
     classified = classify_entries(entries, since_dt=since_dt)
     return {
         "entries_count": len(entries),
