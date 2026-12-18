@@ -3,7 +3,8 @@
   "repo": "qw2811569/jcv-ops",
   "release_branch": "main",
   "required_checks": [
-    "check"
+    "check",
+    "check-3.9"
   ],
   "blackout_windows": [],
   "manual_gate_paths": [

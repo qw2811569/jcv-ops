@@ -11,6 +11,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 BASH = "/bin/bash"
+PINNED_PYTHON = "/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14"
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "用 Linux 模擬 Mac，避免讀到實機工具")
@@ -337,12 +338,15 @@ git -C "$4" remote add origin "$3"
 
 
 class ShellChecks(unittest.TestCase):
+    def test_shepherdr_default_python(self):
+        script = (ROOT / "shepherdr.sh").read_text()
+        self.assertIn(f"shepherdr_python={PINNED_PYTHON}", script.splitlines())
+
     def test_shepherdr_bootstrap_without_runtime_volume(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             script = root / "shepherdr.sh"
-            pin = "/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14"
-            script.write_text((ROOT / "shepherdr.sh").read_text().replace(pin, '"$HOME/absent"'))
+            script.write_text((ROOT / "shepherdr.sh").read_text().replace(PINNED_PYTHON, '"$HOME/absent"'))
             env = {"HOME": temp, "PATH": temp}
             guard = [BASH, "-ec", '. "$1"; if ! shepherdr_home_matches; then echo mismatch; fi',
                      "fixture", str(script)]

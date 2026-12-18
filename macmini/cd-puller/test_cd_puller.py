@@ -761,6 +761,7 @@ class CdPullerUnitTests(unittest.TestCase):
         self.assertIs(plist_obj["LowPriorityIO"], True)
         self.assertNotIn("KeepAlive", plist_obj)
         prog_args = plist_obj["ProgramArguments"]
+        self.assertEqual(prog_args[0], "/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14")
         self.assertEqual(prog_args[-2:], ["--budget-sec", "480"])
         self.assertNotIn("--dry-run", prog_args)
         env_vars = plist_obj["EnvironmentVariables"]
