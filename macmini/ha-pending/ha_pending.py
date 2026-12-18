@@ -39,6 +39,7 @@ TZ_TAIPEI = timezone(timedelta(hours=8))
 
 IGNORED_AUTHOR_REGEX = re.compile(r"^HA(?:$|[^A-Za-z0-9_-])")
 IGNORED_AUTHOR_SUBSTRINGS = ("agy-watcher",)
+IGNORED_AUTHOR_PREFIXES = ("prod-watch",)
 
 # Match the whole field so requests such as 知悉後回一行 stay visible.
 NO_REPLY_EXACT = ("知悉", "不需處理")
@@ -308,7 +309,7 @@ class Deadline:
 @dataclass(frozen=True)
 class ClassifiedItem:
     entry: InboxEntry
-    status: str  # "pending" | "waiting_owner" | "replied"
+    status: str  # "pending" | "waiting_owner" | "replied" | "format_error"
     deadline: Deadline | None
     matched_ha: InboxEntry | None
 
@@ -319,7 +320,9 @@ def is_ha_author(author: str) -> bool:
 
 def is_ignored_non_ha_author(author: str) -> bool:
     low = author.strip().lower()
-    return any(sub.lower() in low for sub in IGNORED_AUTHOR_SUBSTRINGS)
+    return low.startswith(IGNORED_AUTHOR_PREFIXES) or any(
+        sub.lower() in low for sub in IGNORED_AUTHOR_SUBSTRINGS
+    )
 
 
 def parse_timestamp(raw_ts: str, now_dt: datetime | None = None) -> ParsedTime | None:
@@ -593,7 +596,7 @@ def _ha_matches_by_reply_ref(req: InboxEntry, ha: InboxEntry) -> bool:
 
 
 def is_waiting_for_ha(entry: InboxEntry) -> bool:
-    if entry.is_ha or entry.is_ignored_author:
+    if entry.is_ha or entry.is_ignored_author or not entry.has_five_cols:
         return False
     last = entry.last_col.strip()
     if not last or last in ("—", "-"):
@@ -797,11 +800,13 @@ def classify_entries(
     pending: list[ClassifiedItem] = []
     waiting_owner: list[ClassifiedItem] = []
     replied: list[ClassifiedItem] = []
+    format_errors: list[ClassifiedItem] = []
 
     for entry in entries:
         if since_dt is not None and entry.dt < since_dt:
             continue
-        if not is_waiting_for_ha(entry):
+        missing_request = not entry.has_five_cols and not entry.is_ha and not entry.is_ignored_author
+        if not missing_request and not is_waiting_for_ha(entry):
             continue
 
         if INLINE_HA_DONE_RE.search(entry.raw_line):
@@ -825,7 +830,11 @@ def classify_entries(
                 matches.append(ha)
 
         deadline = extract_deadline(entry)
-        if not matches:
+        if not matches and missing_request:
+            format_errors.append(
+                ClassifiedItem(entry=entry, status="format_error", deadline=None, matched_ha=None)
+            )
+        elif not matches:
             pending.append(
                 ClassifiedItem(
                     entry=entry,
@@ -866,6 +875,7 @@ def classify_entries(
         "pending": pending,
         "waiting_owner": waiting_owner,
         "replied": replied,
+        "format_errors": format_errors,
     }
 
 
@@ -903,7 +913,7 @@ def _serialize_item(item: ClassifiedItem, now_dt: datetime) -> dict[str, object]
     payload: dict[str, object] = {
         "line_no": e.line_no,
         "time": e.dt.strftime("%Y-%m-%d %H:%M"),
-        "time_raw": e.ts_raw,
+        "time_raw": redact_text(e.ts_raw),
         "author": redact_text(e.author),
         "path": redact_path(e.raw_path),
         "summary": make_summary(e),
@@ -936,11 +946,13 @@ def format_report(
     pending = classified["pending"]
     waiting = classified["waiting_owner"]
     replied = classified["replied"]
+    format_errors = classified["format_errors"]
 
     lines: list[str] = []
     lines.append(
         f"HA-inbox 待裁清單（基準 {now_dt.strftime('%Y-%m-%d %H:%M')} | "
-        f"未回 {len(pending)} | 等本人 {len(waiting)} | 已回 {len(replied)} | 跳過 {skipped_count}）"
+        f"未回 {len(pending)} | 等本人 {len(waiting)} | 已回 {len(replied)} | "
+        f"格式不符 {len(format_errors)} | 跳過 {skipped_count}）"
     )
     lines.append(f"來源：{inbox_path}")
     lines.append("")
@@ -975,6 +987,16 @@ def format_report(
                 f"- {e.dt.strftime('%Y-%m-%d %H:%M')}｜{redact_text(e.author)}｜{redact_path(e.raw_path)}｜"
                 f"{make_summary(e)}（已過 {_format_elapsed(now_dt, e.dt)}{dl_part}{ha_part}）"
             )
+
+    lines.append("")
+    lines.append("## 格式不符（缺要求欄）")
+    if not format_errors:
+        lines.append("（無）")
+    for item in format_errors:
+        e = item.entry
+        lines.append(
+            f"- 第 {e.line_no} 行｜{redact_text(e.ts_raw)}｜{redact_text(e.author)}｜{redact_text(e.content)[:40]}"
+        )
 
     return "\n".join(lines)
 
@@ -1384,6 +1406,7 @@ def main(argv: list[str] | None = None) -> int:
             "pending": [_serialize_item(it, now_dt) for it in classified["pending"]],
             "waiting_owner": [_serialize_item(it, now_dt) for it in classified["waiting_owner"]],
             "replied_count": len(classified["replied"]),
+            "format_errors": [_serialize_item(it, now_dt) for it in classified["format_errors"]],
         }
         if prod_checks is not None:
             payload["prod_checks"] = prod_checks

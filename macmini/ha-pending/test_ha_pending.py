@@ -239,6 +239,62 @@ class HaPendingUnitTests(unittest.TestCase):
         self.assertEqual(len(cl["pending"]), 1)
         self.assertEqual(cl["pending"][0].entry.author, "HAMMER")
 
+    def test_prod_watch_only_ignored_at_start_of_author(self):
+        alert = "- 2026-12-13 16:45｜prod-watch（自動）｜jcv-courses.bak-private-20261209#3 t1qp｜施工終端卡在確認狀態約 26 分鐘（kind=permission）｜已通知主控 t10，請以 hc read t1qp 查看畫面並確認是否需處理"
+        request = "2026-12-18 09:00｜t8（jcv-ops）｜監控｜prod-watch 異常｜請裁"
+        other = "2026-12-18 09:01｜t8（prod-watch）｜監控｜異常｜請裁"
+        now = datetime(2026, 12, 18, 22, 30, tzinfo=TZ_TAIPEI)
+        cl = self._analyze_text("\n".join([alert, request, other]), now)["classified"]
+        self.assertEqual([it.entry.raw_line for it in cl["pending"]], [request, other])
+        self.assertEqual(cl["format_errors"], [])
+
+    def test_inbox_line_956_missing_request_column(self):
+        line = "- 2026-12-14 10:1x｜t11（jcv-podcast）｜/Volumes/JCV-Projects/tools/prod-requests/jcv-podcast-release-swap-dfa5e9a4/README.md｜**Podcast 正式機已整版換成 dfa5e9a4，驗證通過。**"
+        now = datetime(2026, 12, 18, 22, 30, tzinfo=TZ_TAIPEI)
+        cl = self._analyze_text(line, now)["classified"]
+        self.assertEqual(cl["pending"], [])
+        self.assertEqual([it.entry.raw_line for it in cl["format_errors"]], [line])
+        self.assertFalse(hp.is_waiting_for_ha(cl["format_errors"][0].entry))
+        report = hp.format_report(cl, now_dt=now, skipped_count=0, inbox_path=Path("sample.md"))
+        self.assertIn("格式不符 1", report.splitlines()[0])
+        self.assertEqual(report.splitlines()[-2:], [
+            "## 格式不符（缺要求欄）",
+            f"- 第 1 行｜2026-12-14 10:1x｜t11（jcv-podcast）｜{line.split('｜')[-1]}",
+        ])
+
+    def test_four_columns_use_existing_ha_replies(self):
+        lines = [
+            "2026-12-18 09:00｜t8｜cards/a.md｜進度",
+            "2026-12-18 09:01｜t9｜cards/b.md｜進度",
+            "2026-12-18 09:02｜t10｜cards/c.md｜進度 → HA 已處理 09:3x",
+            "2026-12-18 09:30｜HA｜cards/a.md｜已結：先前已轉本人｜不用回",
+            "2026-12-18 09:31｜HA｜（無）｜回 2 行：已轉本人｜不用回",
+        ]
+        cl = hp.classify_entries(hp.parse_inbox_lines(lines)[0])
+        self.assertEqual(cl["pending"], [])
+        self.assertEqual(cl["format_errors"], [])
+        self.assertEqual([it.entry.line_no for it in cl["replied"]], [1, 3])
+        self.assertEqual([it.entry.line_no for it in cl["waiting_owner"]], [2])
+
+    def test_format_errors_since_authors_and_preview(self):
+        since = datetime(2026, 12, 18, tzinfo=TZ_TAIPEI)
+        lines = [
+            "2026-12-17 23:59｜t8｜舊｜進度",
+            "2026-12-18 00:00｜HA｜公告｜進度",
+            "2026-12-18 00:00｜agy-watcher｜監控｜告警",
+            "2026-12-18 00:00｜prod-watch（自動）｜監控｜告警",
+            "2026-12-18 00:00｜t8｜新｜不用回" + "字" * 38,
+            "2026-12-18 00:00 token=example456｜t9｜新｜token=example123",
+            "2026-12-18 00:00｜t10｜新｜進度｜",
+        ]
+        cl = hp.classify_entries(hp.parse_inbox_lines(lines)[0], since_dt=since)
+        self.assertEqual([it.entry.line_no for it in cl["format_errors"]], [5, 6])
+        report = hp.format_report(cl, now_dt=since, skipped_count=0, inbox_path=Path("sample.md"))
+        self.assertIn("格式不符 2", report.splitlines()[0])
+        self.assertEqual(report.splitlines()[-2], "- 第 5 行｜2026-12-18 00:00｜t8｜不用回" + "字" * 37)
+        self.assertNotIn("example123", report)
+        self.assertNotIn("example456", report)
+
     def test_inbox_line_1262_waits_for_accept(self):
         line = "2026-12-18 21:xx｜t9｜PR #162（JSM-49 B9c）｜產業分類回用之後快照卡 Ready，t9 核過：head 57d2274，只改施工單允許的檔＋HA 同意的 schema 一欄例外；私掃 0；紅綠對（base 13 失敗→head 55 全過）；隔離環境 relay 整包 456 項只有同樣 3 個舊失敗、brain 全過；PR CI 和 dispatch CI 50295004641 同 head 綠；Claude 兩輪審，第二輪 0B/0M/4 minor；MERGEABLE CLEAN。中途 t9 抓到一個計數錯（來源錯誤時會誤算成 as_of），已改成「沒用到產業指數就算 none」並補測試。合併後 t9 用新名字跑 20 張真資料回歸只回計數。證據在 jsm-49-evidence｜等 Accept"
         now = datetime(2026, 12, 18, 21, 30, tzinfo=TZ_TAIPEI)
@@ -422,7 +478,8 @@ class HaPendingUnitTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="ha-pending-cli-", dir=_ensure_temp_base()) as tmp:
             inbox = Path(tmp) / "HA-inbox.md"
             inbox.write_text(
-                "- 2026-12-12 08:0x｜t8｜cards/cli.md｜請裁這個 | 項目｜請裁\n",
+                "- 2026-12-12 08:0x｜t8｜cards/cli.md｜請裁這個 | 項目｜請裁\n"
+                "- 2026-12-12 09:00 token=example456｜t9｜cards/info.md｜回報進度\n",
                 encoding="utf-8",
             )
             before = _file_sha256(inbox)
@@ -450,6 +507,9 @@ class HaPendingUnitTests(unittest.TestCase):
             self.assertNotIn("prod_checks", out)
             self.assertEqual(len(out["pending"]), 1)
             self.assertEqual(out["pending"][0]["time"], "2026-12-12 08:00")
+            self.assertEqual([item["line_no"] for item in out["format_errors"]], [2])
+            self.assertEqual(out["format_errors"][0]["summary"], "回報進度")
+            self.assertNotIn("example456", proc2.stdout)
 
 
 class ProdCheckTests(unittest.TestCase):
