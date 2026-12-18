@@ -69,9 +69,8 @@ class Case(unittest.TestCase):
         self.known_hosts.chmod(0o644)
         self.app = load(self.program, 'macos_backup_copy')
         self.assertEqual(self.app.PYTHON, '/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14')
-        if not DARWIN:
-            # Linux CI runs child stages under the same interpreter as the suite.
-            self.app.PYTHON = sys.executable
+        # CI runners may lack the runtime volume, including on macOS.
+        self.app.PYTHON = sys.executable
         self.app.REQUIRE_DARWIN = False
         self.app.taipei = lambda: True
         self.app.VOLUMES_ROOT = self.root / 'Volumes'

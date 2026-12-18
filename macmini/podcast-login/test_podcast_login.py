@@ -802,6 +802,9 @@ class Release(Base):
         bindings = dict(source_dir=source, release_dir=new, prev_release_dir=old, current_link=link)
         activate, rollback = ([arg.format(**bindings) for arg in podcast[phase][0]]
                               for phase in ("activate", "rollback"))
+        for argv in (activate, rollback):
+            self.assertEqual(argv[0], spp.PYTHON)
+            argv[0] = sys.executable  # CI has no mac-mini runtime volume.
         for argv, target in ((activate, new), (rollback, old), (activate, new)):
             result = run(argv)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
