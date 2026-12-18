@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import fcntl
 import hashlib
@@ -1512,6 +1513,18 @@ def _deploy_component(
     all_steps: list[dict] = []
     tg_cfg = registry.get("telegram", {})
 
+    @contextmanager
+    def _timed_step(phase: str):
+        start = time.monotonic()
+        try:
+            yield
+        finally:
+            all_steps.append({
+                "phase": phase,
+                "index": 0,
+                "duration_sec": round(time.monotonic() - start, 3),
+            })
+
     def _finalize_failure(outcome: str, detail: str, *, mark_blocked: bool = True) -> dict:
         if mark_blocked:
             repo_state = state["repos"].setdefault(repo, {})
@@ -1570,7 +1583,8 @@ def _deploy_component(
 
         # Export clean source first so {source_dir} is available during preflight and prepare_release
         try:
-            export_clean_source(mirror_dir, sha, source_dir)
+            with _timed_step("export_clean_source"):
+                export_clean_source(mirror_dir, sha, source_dir)
         except CdError as exc:
             paused_now, _ = _bump_failure(comp_state, sha, exc.detail, now_utc)
             return _finalize_failure("PAUSED" if paused_now else "PREPARE_FAILED", exc.detail)
@@ -1608,20 +1622,21 @@ def _deploy_component(
 
         # Ensure release manifest + SHA256SUMS + verify before activate
         try:
-            ensure_release_manifest_and_sums(
-                release_dir,
-                {
-                    "schema": "jcv.release-manifest/v1",
-                    "repo": repo,
-                    "release_branch": branch,
-                    "component": comp_id,
-                    "sha": sha,
-                    "built_at_utc": format_iso_utc(now_utc),
-                },
-            )
-            sum_ok, sum_err = verify_sha256sums(release_dir)
-            if not sum_ok:
-                raise CdError("SHA256_VERIFY_FAILED", sum_err)
+            with _timed_step("ensure_release_manifest_and_sums"):
+                ensure_release_manifest_and_sums(
+                    release_dir,
+                    {
+                        "schema": "jcv.release-manifest/v1",
+                        "repo": repo,
+                        "release_branch": branch,
+                        "component": comp_id,
+                        "sha": sha,
+                        "built_at_utc": format_iso_utc(now_utc),
+                    },
+                )
+                sum_ok, sum_err = verify_sha256sums(release_dir)
+                if not sum_ok:
+                    raise CdError("SHA256_VERIFY_FAILED", sum_err)
         except CdError as exc:
             if release_dir.exists() and not release_dir.is_symlink():
                 shutil.rmtree(str(release_dir), ignore_errors=True)
@@ -1633,8 +1648,9 @@ def _deploy_component(
         if rem_before_act <= 0:
             if release_dir.exists() and not release_dir.is_symlink():
                 shutil.rmtree(str(release_dir), ignore_errors=True)
-            paused_now, _ = _bump_failure(comp_state, sha, "換版時間預算耗盡，已中止於切換前", now_utc)
-            return _finalize_failure("PAUSED" if paused_now else "BUDGET_EXCEEDED", "換版時間預算耗盡，已中止於切換前")
+            detail = "換版時間預算耗盡，已中止於切換前"
+            paused_now, _ = _bump_failure(comp_state, sha, detail, now_utc)
+            return _finalize_failure("PAUSED" if paused_now else "BUDGET_EXCEEDED", detail, mark_blocked=False)
 
         pre_act_now = now_utc if now_is_pinned else utc_now()
         bw_check = evaluate_blackout(pre_act_now, windows, max(MIN_PHASE_TIMEOUT_SEC, int(rem_before_act)))

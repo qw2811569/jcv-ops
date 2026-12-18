@@ -23,6 +23,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
@@ -389,6 +390,72 @@ class CdPullerUnitTests(unittest.TestCase):
         finally:
             fcntl.flock(fd, fcntl.LOCK_UN)
             os.close(fd)
+
+    def _run_over_budget(self, now: datetime) -> dict:
+        # Advance only the puller's clock while still doing the real export and verification.
+        export = cd.export_clean_source
+        verify = cd.verify_sha256sums
+        with patch.object(cd, "time") as clock:
+            clock.monotonic.return_value = 0.0
+
+            def slow_export(*args):
+                export(*args)
+                clock.monotonic.return_value += 100.0
+
+            def slow_verify(*args):
+                result = verify(*args)
+                clock.monotonic.return_value += 21.5
+                return result
+
+            with patch.object(cd, "export_clean_source", slow_export), patch.object(cd, "verify_sha256sums", slow_verify):
+                return cd.run_once(self.h.registry, now_utc=now)["repos"][0]
+
+    def test_pre_activation_budget_exhaustion_retries_same_sha(self) -> None:
+        prev = self.h.commit_and_push({"app/ver.txt": "1"}, contract=self.h.default_contract())
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW)["repos"][0]["status"], "DEPLOYED")
+        sha = self.h.commit_and_push({"app/ver.txt": "2"})
+        failed = self._run_over_budget(SAFE_NOW + timedelta(hours=1))
+        self.assertEqual(failed["status"], "BUDGET_EXCEEDED")
+        self.assertEqual((self.h.runtime_root / "current").resolve().name, prev)
+        state = cd.load_state(self.h.cd_root / "state.json")
+        self.assertEqual(state["components"]["svc-main"]["consecutive_failures"], 1)
+        retry = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(hours=2))["repos"][0]
+        self.assertEqual(retry["status"], "DEPLOYED")
+        self.assertEqual((self.h.runtime_root / "current").resolve().name, sha)
+        self.assertNotIn(sha, state["repos"]["qw2811569/demo"]["blocked_shas"])
+
+    def test_pre_activation_budget_exhaustion_pauses_until_unpause(self) -> None:
+        sha = self.h.commit_and_push({"app/ver.txt": "1"}, contract=self.h.default_contract())
+        self.assertEqual(self._run_over_budget(SAFE_NOW)["status"], "BUDGET_EXCEEDED")
+        paused = self._run_over_budget(SAFE_NOW + timedelta(hours=1))
+        self.assertEqual(paused["status"], "PAUSED")
+        self.assertEqual(paused["consecutive_failures"], 2)
+        state = cd.load_state(self.h.cd_root / "state.json")
+        self.assertNotIn(sha, state["repos"]["qw2811569/demo"]["blocked_shas"])
+        skipped = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(hours=2))
+        self.assertEqual(skipped["repos"][0]["status"], "PAUSED_CIRCUIT_OPEN")
+        cd.unpause_component(self.h.registry, "svc-main", now_utc=SAFE_NOW + timedelta(hours=2, minutes=1))
+        retry = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(hours=3))
+        self.assertEqual(retry["repos"][0]["status"], "DEPLOYED")
+        self.assertEqual((self.h.runtime_root / "current").resolve().name, sha)
+
+    def test_pre_activation_budget_receipt_times_export_and_verification(self) -> None:
+        self.h.commit_and_push({"app/ver.txt": "1"}, contract=self.h.default_contract())
+        failed = self._run_over_budget(SAFE_NOW)
+        receipt = json.loads(Path(failed["receipt_path"]).read_text(encoding="utf-8"))
+        self.assertEqual(receipt["outcome"], "BUDGET_EXCEEDED")
+        durations = {step["phase"]: step["duration_sec"] for step in receipt["steps"]}
+        self.assertEqual(durations.get("export_clean_source"), 100.0)
+        self.assertEqual(durations.get("ensure_release_manifest_and_sums"), 21.5)
+
+    def test_preflight_failure_still_blocks_sha(self) -> None:
+        sha = self.h.commit_and_push({"app/preflight_noop.txt": "fail"}, contract=self.h.default_contract())
+        failed = cd.run_once(self.h.registry, now_utc=SAFE_NOW)
+        self.assertEqual(failed["repos"][0]["status"], "PREFLIGHT_FAILED")
+        state = cd.load_state(self.h.cd_root / "state.json")
+        self.assertIn(sha, state["repos"]["qw2811569/demo"]["blocked_shas"])
+        retry = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=10))
+        self.assertEqual(retry["repos"][0]["status"], "BLOCKED_SHA")
 
     def test_activate_and_healthcheck_failure_auto_rollback_and_circuit_breaker(self) -> None:
         # Deploy v1 baseline
