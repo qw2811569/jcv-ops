@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import socket
 import subprocess
+import sys
 import tarfile
 import tempfile
 import types
@@ -19,6 +20,11 @@ import receipt
 SPEC = importlib.util.spec_from_file_location('runner_manage', Path(__file__).with_name('manage.py'))
 m = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(m)
+
+requires_tar_filter = unittest.skipIf(
+    sys.platform == 'darwin',
+    "macOS 系統 Python 3.9.6 沒有 tarfile 的 data filter，runner 只在新版 Linux Python 解壓",
+)
 
 
 class StreamHashTests(unittest.TestCase):
@@ -164,6 +170,7 @@ class RunnerTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'SHA256'):
             m.archive()
 
+    @requires_tar_filter
     def test_tar_escape_rejected(self):
         archive = self.root / 'bad.tar'
         with tarfile.open(archive, 'w') as package:
@@ -360,6 +367,7 @@ class RunnerTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, '已存在'):
                 m.install('jcv-ops')
 
+    @requires_tar_filter
     def test_install_happy_path_never_runs_runner_as_root(self):
         cached = self.root / 'runner.tar'
         with tarfile.open(cached, 'w') as package:
@@ -669,18 +677,25 @@ class TmpdirTests(unittest.TestCase):
         m.UNITS.mkdir()
         (m.CONTROL/'owner').write_text(m.MARKER+'\n')
         (m.CONTROL/'owner').chmod(0o644)
-        self.record = types.SimpleNamespace(pw_uid=os.getuid(), pw_gid=os.getgid())
+        # macOS 新目錄繼承 /tmp 的群組，可能與程序的群組不同。
+        self.record = types.SimpleNamespace(pw_uid=os.getuid(), pw_gid=self.root.stat().st_gid)
         self.calls = []
         original_stat = Path.stat
-        def root_stat(path, *args, **kwargs):
-            result = original_stat(path, *args, **kwargs)
-            root_alias = path in [m.job_tmp(i) for i in m.INSTANCES] and kwargs.get('follow_symlinks') is False
+        original_lstat = Path.lstat
+        def fixture_owner(path, result, *, root_alias=False):
             if path in (m.BASE, m.TMP_BASE) or path.is_relative_to(m.CONTROL) or path.is_relative_to(m.UNITS) or root_alias:
                 values = list(result)
                 values[4:6] = [0, 0]
                 return os.stat_result(values)
             return result
-        for p in (patch.object(Path, 'stat', new=root_stat), patch.object(m, 'account', return_value=self.record),
+        def root_stat(path, *args, **kwargs):
+            return fixture_owner(path, original_stat(path, *args, **kwargs))
+        # Path.lstat() 在部分 Python 版本不經過 Path.stat()。
+        def root_lstat(path):
+            return fixture_owner(path, original_lstat(path), root_alias=path in aliases)
+        aliases = {m.job_tmp(i) for i in m.INSTANCES}
+        for p in (patch.object(Path, 'stat', new=root_stat), patch.object(Path, 'lstat', new=root_lstat),
+                  patch.object(m, 'account', return_value=self.record),
                   patch.object(m.os, 'chown'), patch.object(m, 'stopped'),
                   patch.object(m, 'stopped_service'),
                   patch.object(m, 'run', side_effect=self.fake_run)):
