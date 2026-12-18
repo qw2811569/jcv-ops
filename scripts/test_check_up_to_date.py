@@ -18,7 +18,9 @@ def git(repo, *args):
 
 class CheckUpToDate(unittest.TestCase):
     def setUp(self):
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
         self.origin = root / 'origin'
         self.checkout = root / 'checkout'
         git(root, 'init', '-q', '-b', 'main', str(self.origin))

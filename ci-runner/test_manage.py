@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """隔離契約及失敗路徑；不使用 sudo、網路、GitHub 或現役服務。"""
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -18,6 +19,19 @@ import receipt
 SPEC = importlib.util.spec_from_file_location('runner_manage', Path(__file__).with_name('manage.py'))
 m = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(m)
+
+
+class StreamHashTests(unittest.TestCase):
+    def test_sha256_stream_matches_file_contents(self):
+        for data in (b'', b'abc', bytes(range(256)) * 4096 + b'tail'):
+            with self.subTest(size=len(data)), tempfile.TemporaryFile() as stream:
+                stream.write(data)
+                stream.seek(0)
+                actual = m.sha256_stream(stream)
+                self.assertEqual(actual, hashlib.sha256(data).hexdigest())
+                if hasattr(hashlib, 'file_digest'):
+                    stream.seek(0)
+                    self.assertEqual(actual, hashlib.file_digest(stream, 'sha256').hexdigest())
 
 
 class RunnerTests(unittest.TestCase):

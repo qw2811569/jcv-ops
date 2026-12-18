@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -13,6 +14,10 @@ SCRIPT = Path(__file__).with_name("ops30-disable-ci-wake.sh")
 TIMER = "jcv-ci-wake.timer"
 SERVICE = "jcv-ci-wake.service"
 MUTATIONS = {"stop", "start", "disable", "enable", "mask", "daemon-reload"}
+requires_linux_tools = unittest.skipIf(
+    sys.platform == "darwin",
+    "macOS: Bash 3.2 lacks exec {fd} and BSD mv lacks -T; the operator script runs on Linux only",
+)
 FAKE_SYSTEMCTL = """#!/usr/bin/env python3
 import json
 import os
@@ -136,6 +141,7 @@ class DisableWake(unittest.TestCase):
         self.assertIn("--apply requires --yes", result.stderr)
         self.assertFalse(self.snapshot.exists())
 
+    @requires_linux_tools
     def test_apply_and_rollback_are_idempotent(self):
         _, calls = self.run_script("--apply", "--yes", last="APPLY_OK timer=masked:inactive")
         self.verify_mutations(calls, [
@@ -154,12 +160,14 @@ class DisableWake(unittest.TestCase):
         _, calls = self.run_script("--rollback", last="ROLLBACK_OK timer=enabled:active snapshot=absent")
         self.verify_mutations(calls, [])
 
+    @requires_linux_tools
     def test_disabled_inactive_baseline_stays_disabled(self):
         self.change_state(enabled="disabled", active="inactive", service="inactive")
         self.run_script("--apply", "--yes")
         _, calls = self.run_script("--rollback", last="ROLLBACK_OK timer=disabled:inactive")
         self.verify_mutations(calls, [["daemon-reload"]])
 
+    @requires_linux_tools
     def test_can_resume_when_mask_fails_after_disable(self):
         self.change_state(fail="mask")
         self.run_script("--apply", "--yes", code=8)
@@ -169,6 +177,7 @@ class DisableWake(unittest.TestCase):
         _, calls = self.run_script("--apply", "--yes", last="APPLY_OK timer=masked:inactive")
         self.verify_mutations(calls, [["mask", TIMER], ["daemon-reload"]])
 
+    @requires_linux_tools
     def test_can_resume_when_rollback_enable_fails(self):
         self.run_script("--apply", "--yes")
         self.change_state(fail="enable")
@@ -178,6 +187,7 @@ class DisableWake(unittest.TestCase):
         self.change_state(fail=None)
         self.run_script("--rollback", last="ROLLBACK_OK timer=enabled:active")
 
+    @requires_linux_tools
     def test_snapshot_does_not_take_over_preexisting_mask(self):
         self.unit.unlink()
         self.unit.symlink_to("/dev/null")
@@ -189,6 +199,7 @@ class DisableWake(unittest.TestCase):
         self.assertEqual(str(self.unit.readlink()), "/dev/null")
         self.assertFalse(self.snapshot.exists())
 
+    @requires_linux_tools
     def test_rollback_rejects_changed_timer(self):
         self.run_script("--apply", "--yes")
         self.unit.unlink()

@@ -429,6 +429,14 @@ def read_token():
     return token
 
 
+def sha256_stream(stream):
+    """兩支工具各自部署，與 retention/transfer.py 保持相同的分塊讀法。"""
+    digest = hashlib.sha256()
+    while chunk := stream.read(1024 * 1024):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
 def archive():
     cached = CONTROL / ARCHIVE
     if not cached.exists():
@@ -437,13 +445,12 @@ def archive():
             with urllib.request.urlopen(URL, timeout=60) as source, part.open('wb') as target:
                 shutil.copyfileobj(source, target)
             with part.open('rb') as stream:
-                need(hashlib.file_digest(stream, 'sha256').hexdigest() == SHA256,
-                     '官方 runner SHA256 不符；不解壓、不註冊')
+                need(sha256_stream(stream) == SHA256, '官方 runner SHA256 不符；不解壓、不註冊')
             part.rename(cached)
         finally:
             part.unlink(missing_ok=True)
     with cached.open('rb') as stream:
-        need(hashlib.file_digest(stream, 'sha256').hexdigest() == SHA256, 'cache SHA256 不符')
+        need(sha256_stream(stream) == SHA256, 'cache SHA256 不符')
     return cached
 
 

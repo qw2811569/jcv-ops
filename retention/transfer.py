@@ -55,6 +55,14 @@ def sha(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
+def sha256_stream(stream):
+    """兩支工具各自部署，與 ci-runner/manage.py 保持相同的分塊讀法。"""
+    digest = hashlib.sha256()
+    while chunk := stream.read(1024 * 1024):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
 def json_object(raw):
     def unique(pairs):
         obj = dict(pairs)
@@ -88,7 +96,7 @@ def fingerprint(path):
 
 def fingerprint_stream(stream):
     before = os.fstat(stream.fileno())
-    digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+    digest = sha256_stream(stream)
     after = os.fstat(stream.fileno())
     if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
         after.st_size, after.st_mtime_ns, after.st_ctime_ns

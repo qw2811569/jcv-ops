@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """離線正負件：GitHub 為 fixture，所有檔案均為合成暫存資料。"""
 from datetime import datetime, timedelta, timezone
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -108,10 +109,24 @@ class GitHubFixture(transfer.GitHub):
                 'digest': 'sha256:' + expected['sha256']}
 
 
+class StreamHashTests(unittest.TestCase):
+    def test_sha256_stream_matches_file_contents(self):
+        for data in (b'', b'abc', bytes(range(256)) * 4096 + b'tail'):
+            with self.subTest(size=len(data)), tempfile.TemporaryFile() as stream:
+                stream.write(data)
+                stream.seek(0)
+                actual = transfer.sha256_stream(stream)
+                self.assertEqual(actual, hashlib.sha256(data).hexdigest())
+                if hasattr(hashlib, 'file_digest'):
+                    stream.seek(0)
+                    self.assertEqual(actual, hashlib.file_digest(stream, 'sha256').hexdigest())
+
+
 class DeliveryTests(unittest.TestCase):
     def setUp(self):
-        directory = self.enterContext(tempfile.TemporaryDirectory())
-        self.root = Path(directory)
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
         self.pack = self.root / 'pack'
         self.pack.mkdir()
         self.dest = self.root / 'destination'
@@ -380,7 +395,9 @@ class DeliveryTests(unittest.TestCase):
 
 class RendererTests(unittest.TestCase):
     def test_mac_verifier_rejects_each_individual_pin_and_uses_exact_git_bytes(self):
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
         repo = root / 'repository'
         repo.mkdir()
         git = ['git', '-C', str(repo)]
