@@ -337,6 +337,26 @@ git -C "$4" remote add origin "$3"
 
 
 class ShellChecks(unittest.TestCase):
+    def test_shepherdr_bootstrap_without_runtime_volume(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            script = root / "shepherdr.sh"
+            pin = "/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14"
+            script.write_text((ROOT / "shepherdr.sh").read_text().replace(pin, '"$HOME/absent"'))
+            env = {"HOME": temp, "PATH": temp}
+            guard = [BASH, "-ec", '. "$1"; if ! shepherdr_home_matches; then echo mismatch; fi',
+                     "fixture", str(script)]
+            missing = subprocess.run(guard, env=env, capture_output=True, text=True)
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn("python3.13", missing.stderr)
+            self.assertNotIn("mismatch", missing.stdout)
+
+            (root / "python3.13").symlink_to(sys.executable)
+            subprocess.run([BASH, "-ec", '. "$1"; shepherdr_private_paths_safe', "fixture", str(script)],
+                           env=env, check=True)
+            wrong_home = subprocess.run(guard, env=env, capture_output=True, text=True, check=True)
+            self.assertEqual(wrong_home.stdout.strip(), "mismatch")
+
     def test_shellcheck_if_available(self):
         shellcheck = shutil.which("shellcheck")
         if shellcheck is None:

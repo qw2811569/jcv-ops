@@ -1,5 +1,9 @@
 #!/bin/bash
 shepherdr_python=/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14
+# 新機安裝時可能還沒有外接碟。只有安裝包的檢查可用 Brewfile 提供的 Python。
+if [[ ! -x "$shepherdr_python" ]]; then
+    shepherdr_python=python3.13
+fi
 shepherdr_version=3.1.44
 shepherdr_service=dev.shepherdr.service
 shepherdr_service_sha=c2c0e25fab7704288830ff01ea7c5ec9cf8a0402e9da316da7139d7315f93a80
@@ -68,6 +72,11 @@ shepherdr_managed_service() {
 }
 
 shepherdr_home_matches() {
+    # bootstrap.sh 會把任何非零回傳值解讀成家目錄不符。
+    if ! command -v "$shepherdr_python" >/dev/null; then
+        printf '找不到 %s，請先確認 Brewfile 的 Python 已安裝。\n' "$shepherdr_python" >&2
+        exit 1
+    fi
     "$shepherdr_python" -c '
 import os
 import pwd
