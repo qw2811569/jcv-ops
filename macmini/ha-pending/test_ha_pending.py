@@ -284,7 +284,7 @@ class HaPendingUnitTests(unittest.TestCase):
             "2026-12-18 00:00｜agy-watcher｜監控｜告警",
             "2026-12-18 00:00｜prod-watch（自動）｜監控｜告警",
             "2026-12-18 00:00｜t8｜新｜不用回" + "字" * 38,
-            "2026-12-18 00:00｜t9｜新｜token=example123",
+            "2026-12-18 00:00 token=example456｜t9｜新｜token=example123",
             "2026-12-18 00:00｜t10｜新｜進度｜",
         ]
         cl = hp.classify_entries(hp.parse_inbox_lines(lines)[0], since_dt=since)
@@ -293,6 +293,7 @@ class HaPendingUnitTests(unittest.TestCase):
         self.assertIn("格式不符 2", report.splitlines()[0])
         self.assertEqual(report.splitlines()[-2], "- 第 5 行｜2026-12-18 00:00｜t8｜不用回" + "字" * 37)
         self.assertNotIn("example123", report)
+        self.assertNotIn("example456", report)
 
     def test_inbox_line_1262_waits_for_accept(self):
         line = "2026-12-18 21:xx｜t9｜PR #162（JSM-49 B9c）｜產業分類回用之後快照卡 Ready，t9 核過：head 57d2274，只改施工單允許的檔＋HA 同意的 schema 一欄例外；私掃 0；紅綠對（base 13 失敗→head 55 全過）；隔離環境 relay 整包 456 項只有同樣 3 個舊失敗、brain 全過；PR CI 和 dispatch CI 50295004641 同 head 綠；Claude 兩輪審，第二輪 0B/0M/4 minor；MERGEABLE CLEAN。中途 t9 抓到一個計數錯（來源錯誤時會誤算成 as_of），已改成「沒用到產業指數就算 none」並補測試。合併後 t9 用新名字跑 20 張真資料回歸只回計數。證據在 jsm-49-evidence｜等 Accept"
@@ -478,7 +479,7 @@ class HaPendingUnitTests(unittest.TestCase):
             inbox = Path(tmp) / "HA-inbox.md"
             inbox.write_text(
                 "- 2026-12-12 08:0x｜t8｜cards/cli.md｜請裁這個 | 項目｜請裁\n"
-                "- 2026-12-12 09:00｜t9｜cards/info.md｜回報進度\n",
+                "- 2026-12-12 09:00 token=example456｜t9｜cards/info.md｜回報進度\n",
                 encoding="utf-8",
             )
             before = _file_sha256(inbox)
@@ -508,6 +509,7 @@ class HaPendingUnitTests(unittest.TestCase):
             self.assertEqual(out["pending"][0]["time"], "2026-12-12 08:00")
             self.assertEqual([item["line_no"] for item in out["format_errors"]], [2])
             self.assertEqual(out["format_errors"][0]["summary"], "回報進度")
+            self.assertNotIn("example456", proc2.stdout)
 
 
 class ProdCheckTests(unittest.TestCase):
