@@ -38,7 +38,7 @@ class ContractTests(unittest.TestCase):
             expected_branch="main",
         )
         self.assertEqual(errors, [])
-        self.assertEqual(contract["required_checks"], ["check"])
+        self.assertEqual(contract["required_checks"], ["check", "check-3.9"])
         self.assertEqual(contract.get("blackout_windows"), [])
 
         for required_gate in (

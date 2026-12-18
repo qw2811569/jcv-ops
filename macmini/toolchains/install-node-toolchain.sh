@@ -22,7 +22,7 @@ Usage: install-node-toolchain.sh [--check | --dry-run | --apply] [options]
   --version <ver>          預期 node -v 輸出（預設 v24.13.1）
   --allow-unmounted-dest   略過 /Volumes/JCV-Projects 掛載檢查（僅供測試）
   --mount-bin <path>       mount 指令路徑（預設 /sbin/mount）
-  --python-bin <path>      python3 路徑（預設 /usr/bin/python3 或 PATH 內 python3）
+  --python-bin <path>      python3 路徑（預設固定版 Python 3.14.11，無法執行時改用系統 Python）
 EOF
 }
 
@@ -82,13 +82,14 @@ while [ "$#" -gt 0 ]; do
 done
 
 if [ -z "$PYTHON_BIN" ]; then
-  if [ -x "/usr/bin/python3" ]; then
+  PINNED_PYTHON="/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14"
+  PYTHON_BIN="$PINNED_PYTHON"
+  if [ ! -x "$PYTHON_BIN" ]; then
     PYTHON_BIN="/usr/bin/python3"
-  elif command -v python3 >/dev/null 2>&1; then
-    PYTHON_BIN="$(command -v python3)"
-  else
-    printf 'ERROR: python3 not found\n' >&2
-    exit 1
+    if [ ! -x "$PYTHON_BIN" ]; then
+      PYTHON_BIN="$(command -v python3)" || { printf 'ERROR: python3 not found\n' >&2; exit 1; }
+    fi
+    printf 'WARNING: %s unavailable, using %s\n' "$PINNED_PYTHON" "$PYTHON_BIN" >&2
   fi
 fi
 

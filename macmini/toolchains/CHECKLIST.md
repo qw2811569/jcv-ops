@@ -10,7 +10,8 @@
 | --- | --- | --- | --- |
 | Node 24.13.1 | `/Volumes/JCV-Projects/runtime/_toolchains/node-v24.13.1/bin/node` | `~/.nvm/versions/node/v24.13.1/bin/node` | 由 `install-node-toolchain.sh --apply` 從既有 nvm 唯讀複製並驗 `node -v` + SHA-256（不另行下載、不改動開發 nvm） |
 | Python 3.14（`live-edit`） | `/opt/homebrew/opt/python@3.14/bin/python3.14`（須先配合 `W2-2` 調整 `live-edit/store.py` 與 `config.json`） | `/opt/homebrew/Cellar/python@3.14/3.14.5/Frameworks/Python.framework/Versions/3.14/bin/python3.14` | 現行 `live-edit/store.py` `resolve_interpreter` 會拒絕 symlink（`realpath != value`），且 `deploy.py` 要求 plist 與 `config.json` `server.python` 一致；須先在 `W2-2` 修改 `store.py`／`config.json` 後再切換（或改用 `brew pin python@3.14` 並將 `server.python` 與 plist 同步指到同一已解析實路徑） |
-| 系統維運 Python | `/usr/bin/python3 -I` | — | macOS 內建 Python 標準庫腳本（`prod_watch.py`、`macos-backup.py`、`mount-jcv-projects.sh` 內嵌檢查）維持不變 |
+| Python 3.14.11 | `/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14` | `/usr/bin/python3` | `cd_puller.py`、`prod_watch.py`、`macos-backup.py` 排程 |
+| 系統維運 Python | `/usr/bin/python3 -I` | — | `mount-jcv-projects.sh` 掛載 SSD 前仍須使用系統 Python |
 
 ---
 

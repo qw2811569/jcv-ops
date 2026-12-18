@@ -32,7 +32,8 @@
 
 ```sh
 test "$(id -un)" = chenkuichen && echo USER_OK
-/usr/bin/python3 --version
+PY=/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14
+test -x "$PY" && "$PY" --version
 df -h /Volumes/JCV-Projects
 ENV_FILE="$HOME/.config/jcv/portfolio-dashboard/portfolio-runtime.env"
 stat -f '%Su %Sp %N' "$ENV_FILE"
@@ -40,7 +41,7 @@ grep -E '^(export[[:space:]]+)?(TELEGRAM_ALERT_ENABLED|TELEGRAM_BOT_TOKEN|TELEGR
 ```
 
 確認全部符合：
-1. `/usr/bin/python3` 為 `3.9` 或以上（`cd_puller.py` 與 `validate_contract.py` 全程使用 `/usr/bin/python3 -I` 標準函式庫，無外部套件）。
+1. `"$PY" --version` 顯示 `Python 3.14.11`。`cd_puller.py` 與 `validate_contract.py` 只用標準函式庫，仍相容 3.9。
 2. `/Volumes/JCV-Projects` 已掛載且可用空間 `>= 10 GiB`（低於 `10 GiB` 時 `cd_puller.py` 會直接拒跑）。
 3. `portfolio-runtime.env` 權限為 `0600` 且三個鍵名存在（**禁止印出 `.env` 內容或任何密鑰值**）。
 4. 若納管私人 repo（如 `qw2811569/jcv-ops`），另確認 `~/.config/jcv-ops/alert.env` 為 `0600` 且含唯讀 `GITHUB_TOKEN` 鍵名（不印值）。
@@ -58,7 +59,7 @@ REL_DIR="/Volumes/JCV-Projects/runtime/jcv-ops/cd-puller/releases/$COMMIT"
 CUR_LINK="/Volumes/JCV-Projects/runtime/jcv-ops/cd-puller/current"
 
 # 1. 先跑離線單測
-/usr/bin/python3 -I "$OPS_REPO/macmini/cd-puller/test_cd_puller.py" -v
+/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14 -I -B "$OPS_REPO/macmini/cd-puller/test_cd_puller.py" -v
 
 # 2. 寫入不可變 release 目錄並原子切換 current symlink
 mkdir -p "$REL_DIR" /Volumes/JCV-Projects/runtime/_cd/logs
@@ -67,7 +68,7 @@ install -m 0755 "$OPS_REPO/macmini/cd-puller/cd_puller.py" "$REL_DIR/cd_puller.p
 install -m 0755 "$OPS_REPO/macmini/cd-puller/validate_contract.py" "$REL_DIR/validate_contract.py"
 install -m 0644 "$OPS_REPO/macmini/cd-puller/cd-contract.v1.schema.json" "$REL_DIR/cd-contract.v1.schema.json"
 install -m 0755 "$OPS_REPO/macmini/cd-puller/pilot-wrapper.sh" "$REL_DIR/pilot-wrapper.sh"
-/usr/bin/python3 -I "$REL_DIR/cd_puller.py" atomic-link --target "$REL_DIR" --link "$CUR_LINK"
+/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14 -I "$REL_DIR/cd_puller.py" atomic-link --target "$REL_DIR" --link "$CUR_LINK"
 
 # 3. 初始化 registry.json（所有 repo 預設 enabled=false，待 CD-1、CD-2、CD-4、CD-5 逐一開啟；CD-3 self-media 已註銷、永久關閉）
 install -m 0644 "$OPS_REPO/macmini/cd-puller/registry.example.json" /Volumes/JCV-Projects/runtime/_cd/registry.json
@@ -186,7 +187,7 @@ mkdir -p "$BACKUP_DIR"
 
 ```sh
 PLIST="$HOME/Library/LaunchAgents/com.jiucai.mac-disk-watch.plist"
-/usr/bin/python3 -I - "$PLIST" <<'PY'
+/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14 -I - "$PLIST" <<'PY'
 import plistlib
 import sys
 from pathlib import Path
@@ -195,7 +196,7 @@ plist_path = Path(sys.argv[1])
 with plist_path.open("rb") as f:
     data = plistlib.load(f)
 data["ProgramArguments"] = [
-    "/usr/bin/python3",
+    "/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14",
     "-I",
     "/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/current/prod_watch.py",
     "--config",
@@ -230,9 +231,9 @@ CD_PLIST="$HOME/Library/LaunchAgents/local.jcv.cd-puller.plist"
 UID_NUM=$(id -u)
 
 # 1. 載入前先確認 registry 啟用清單與單次 dry-run
-/usr/bin/python3 -I /Volumes/JCV-Projects/runtime/jcv-ops/cd-puller/current/cd_puller.py status \
+/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14 -I /Volumes/JCV-Projects/runtime/jcv-ops/cd-puller/current/cd_puller.py status \
   --registry /Volumes/JCV-Projects/runtime/_cd/registry.json
-/usr/bin/python3 -I /Volumes/JCV-Projects/runtime/jcv-ops/cd-puller/current/cd_puller.py run \
+/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14 -I /Volumes/JCV-Projects/runtime/jcv-ops/cd-puller/current/cd_puller.py run \
   --registry /Volumes/JCV-Projects/runtime/_cd/registry.json --dry-run
 
 # 2. 安裝並載入獨立排程
@@ -275,28 +276,28 @@ launchctl bootstrap "gui/$UID_NUM" "$PLIST"
 
 - **各 repo CI 驗證 `deploy/cd.json`**：
   ```sh
-  /usr/bin/python3 -I /Volumes/JCV-Projects/runtime/jcv-ops/cd-puller/current/validate_contract.py deploy/cd.json --json
+  /Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14 -I /Volumes/JCV-Projects/runtime/jcv-ops/cd-puller/current/validate_contract.py deploy/cd.json --json
   ```
 - **查詢狀態與收據**：
   ```sh
-  /usr/bin/python3 -I /Volumes/JCV-Projects/runtime/jcv-ops/cd-puller/current/cd_puller.py status \
+  /Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14 -I /Volumes/JCV-Projects/runtime/jcv-ops/cd-puller/current/cd_puller.py status \
     --registry /Volumes/JCV-Projects/runtime/_cd/registry.json
   ls -lt /Volumes/JCV-Projects/runtime/_cd/receipts/ | head -n 10
   ```
 - 切換前耗盡時間預算仍計入連敗，但不封鎖該 SHA，下一輪會重試同一版。若已熔斷，先用 `unpause` 解除。
 - **解除熔斷**（修好問題後）：
   ```sh
-  /usr/bin/python3 -I /Volumes/JCV-Projects/runtime/jcv-ops/cd-puller/current/cd_puller.py unpause \
+  /Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14 -I /Volumes/JCV-Projects/runtime/jcv-ops/cd-puller/current/cd_puller.py unpause \
     --component <component_id> --registry /Volumes/JCV-Projects/runtime/_cd/registry.json
   ```
-- **核准修改後的 `deploy/cd.json`**（人工檢視 diff 後填入新 SHA-256）：
+- **核准修改後的 `deploy/cd.json`**。先核對合併後的契約和 SHA-256。若舊指紋存在 state，使用下列指令。若 `registry.json` 固定了舊的 `approved_contract_sha256`，需由維運人員依核准結果更新 registry，否則會收到 `PINNED_IN_REGISTRY`。若同時改到人工閘門路徑，還要執行下一步的 `approve-gate`。
   ```sh
-  /usr/bin/python3 -I /Volumes/JCV-Projects/runtime/jcv-ops/cd-puller/current/cd_puller.py approve-contract \
+  /Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14 -I /Volumes/JCV-Projects/runtime/jcv-ops/cd-puller/current/cd_puller.py approve-contract \
     --repo <owner/name> --sha256 <64_hex_sha256> --registry /Volumes/JCV-Projects/runtime/_cd/registry.json
   ```
 - **解除人工閘門／非快轉基線**（人工處理並確認 gated 路徑或強制推送後，將核准基線推進到該 40 碼 SHA）：
   ```sh
-  /usr/bin/python3 -I /Volumes/JCV-Projects/runtime/jcv-ops/cd-puller/current/cd_puller.py approve-gate \
+  /Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14 -I /Volumes/JCV-Projects/runtime/jcv-ops/cd-puller/current/cd_puller.py approve-gate \
     --repo <owner/name> --sha <40_hex_sha> --registry /Volumes/JCV-Projects/runtime/_cd/registry.json
   ```
 - **緊急退回純 `prod_watch.py`（移除試點 wrapper）**：

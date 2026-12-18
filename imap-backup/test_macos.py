@@ -24,6 +24,7 @@ import time
 import unittest
 
 HERE = Path(__file__).resolve().parent
+PINNED_PYTHON = '/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14'
 DARWIN = platform.system() == 'Darwin'
 BIG = 44_205_650          # OPS-51 實測的超大單檔大小
 PROD_REMOTE = "REMOTES = {'git@github.com:qw2811569/jcv-courses.git'}"
@@ -68,7 +69,7 @@ class Case(unittest.TestCase):
         self.known_hosts.write_text((HERE / 'known_hosts.github').read_text())
         self.known_hosts.chmod(0o644)
         self.app = load(self.program, 'macos_backup_copy')
-        self.assertEqual(self.app.PYTHON, '/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14')
+        self.assertEqual(self.app.PYTHON, PINNED_PYTHON)
         # CI runners may lack the runtime volume, including on macOS.
         self.app.PYTHON = sys.executable
         self.app.REQUIRE_DARWIN = False
@@ -1166,7 +1167,7 @@ class Platform(Case):
         plist = plistlib.loads(path.read_bytes())
         self.assertEqual(plist['StartCalendarInterval'], [{'Hour': 17, 'Minute': 5}, {'Hour': 23, 'Minute': 20}])
         runtime = '/Volumes/JCV-Projects/runtime/imap-backup/'
-        self.assertEqual(plist['ProgramArguments'], ['/usr/bin/python3', '-IB', runtime + 'macos-backup.py',
+        self.assertEqual(plist['ProgramArguments'], [PINNED_PYTHON, '-IB', runtime + 'macos-backup.py',
                                                      'run', '--config', runtime + 'config.json'])
         self.assertEqual(plist['StandardOutPath'], '/Users/chenkuichen/Library/Logs/jcv-imap-backup/run.log')
         self.assertEqual(plist['StandardErrorPath'], '/Users/chenkuichen/Library/Logs/jcv-imap-backup/run.log')
@@ -1178,7 +1179,7 @@ class Platform(Case):
         plist = plistlib.loads((HERE / 'macos/tw.jcv.imap-backup.plist').read_bytes())
         runtime = '/Volumes/JCV-Projects/runtime/imap-backup/'
         self.assertEqual(plist['Label'], 'tw.jcv.imap-backup')
-        self.assertEqual(plist['ProgramArguments'], ['/usr/bin/python3', '-IB', runtime + 'macos-backup.py',
+        self.assertEqual(plist['ProgramArguments'], [PINNED_PYTHON, '-IB', runtime + 'macos-backup.py',
                                                      'run', '--config', runtime + 'config.json'])
         self.assertEqual(plist['StandardOutPath'], '/Users/chenkuichen/Library/Logs/jcv-imap-backup/run.log')
         self.assertEqual(plist['StandardErrorPath'], '/Users/chenkuichen/Library/Logs/jcv-imap-backup/run.log')

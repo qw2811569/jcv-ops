@@ -276,7 +276,8 @@ def run_demo() -> dict:
                 with mock_state.lock:
                     mock_state.check_runs_by_sha[sha] = [
                         {"id": 1, "name": "check", "status": "completed", "conclusion": "success"},
-                        {"id": 2, "name": "up-to-date", "status": "completed", "conclusion": "skipped"},
+                        {"id": 2, "name": "check-3.9", "status": "completed", "conclusion": "success"},
+                        {"id": 3, "name": "up-to-date", "status": "completed", "conclusion": "skipped"},
                     ]
 
             timeline: list[dict] = []

@@ -23,7 +23,7 @@
 
 ## 開發與檢查
 
-需要 Python 3.12、Bash 與 Node.js 22。以下檢查只在暫存目錄使用隔離測試資料，不需要 GCP、GitHub 登入或機器上的環境 profile：
+使用 Python 3.14（仍相容 3.9）、Bash 與 Node.js 22。以下檢查只在暫存目錄使用隔離測試資料，不需要 GCP、GitHub 登入或機器上的環境 profile：
 
 ```sh
 python3 -B scripts/check.py
