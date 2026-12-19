@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 from unittest import mock
@@ -1113,7 +1114,8 @@ class CdHealthCheckTests(unittest.TestCase):
     def test_check_never_enumerates_large_tree_but_check_only_does(self):
         for index in range(1024):
             (self.tree / str(index)).touch()
-        with mock.patch.object(os, "scandir", wraps=os.scandir) as scan:
+        with mock.patch.object(os, "scandir", wraps=os.scandir) as scan, \
+             mock.patch.object(PW, "_run_scan", lambda fn, seconds, **args: fn(**args)):
             rc, _ = self.invoke("--check")
             self.assertEqual(rc, 0)
             scan.assert_not_called()
@@ -1152,7 +1154,321 @@ class CdHealthCheckTests(unittest.TestCase):
         self.assertEqual(result["error"], "invalid_config")
 
 
-class HygieneTests(unittest.TestCase):
+class BoundedScanTests(unittest.TestCase):
+    def setUp(self):
+        tmp = _isolated_temp_dir()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.home = self.root / "home"
+        self.home.mkdir()
+        home = mock.patch.dict(os.environ, {"HOME": str(self.home)})
+        home.start()
+        self.addCleanup(home.stop)
+        self.now = datetime(2026, 12, 19, 8, tzinfo=timezone.utc)
+        self.cfg = make_base_config(self.root, services=[])
+        self.cfg["http_checks"] = []
+        self.cfg["disk"] = {"track_caches": False, "volumes": [{"name": "data", "path": str(self.root)}]}
+        self.cfg["worker_stuck"] = {"hc_bin": sys.executable, "hc_socket": str(self.root / "fake")}
+        self.cfg["hygiene"] = {"max_seconds": 2}
+        self.state = self.root / "state/hygiene-state.json"
+        write_healthy_imap(self.root, self.now)
+
+    def run_tick(self, minutes=0):
+        hc = mock.Mock(return_value=subprocess.CompletedProcess([], 0, '{"terminals":[]}', ""))
+        result = PW.run_once(self.cfg, now=self.now + timedelta(minutes=minutes), no_notify=True,
+                             hc_run_cmd=hc, core_running_fn=lambda path: ("running", None))
+        hc.assert_called_once()
+        self.assertFalse(result["worker_stuck"]["incomplete"])
+        self.assertIsNotNone(result["free_gib"])
+        self.assertFalse(any(key.startswith("imap:") for key in result["issues"]))
+        return result
+
+    @contextmanager
+    def blocked(self, path, at_stat=False):
+        # Inject only in the real isolated interpreter. The marker proves the
+        # worker reached the specific scandir before the parent killed it.
+        marker = self.root / "blocked.pid"
+        worker = self.root / "blocked.py"
+        worker.write_text(f"""
+import os, runpy, shutil, threading  # Let shutil detect dir_fd support before patching.
+real_scan = os.scandir
+def maybe_block(info):
+    if info.st_ino == {path.stat().st_ino} and info.st_dev == {path.stat().st_dev}:
+        with open({str(marker)!r}, "w") as out:
+            out.write(str(os.getpid()))
+        threading.Timer(15, os._exit, args=[99]).start()  # Guard the test itself.
+        threading.Event().wait()
+def scan(path):
+    if not {at_stat!r}:
+        maybe_block(os.fstat(path) if isinstance(path, int) else os.stat(path))
+    return real_scan(path)
+if {at_stat!r}:
+    from contextlib import contextmanager
+    class Entry:
+        def __init__(self, item):
+            self.item = item
+        def __getattr__(self, name):
+            return getattr(self.item, name)
+        def stat(self, **kwargs):
+            info = self.item.stat(**kwargs)
+            maybe_block(info)
+            return info
+    @contextmanager
+    def scan(path):
+        with real_scan(path) as items:
+            yield (Entry(item) for item in items)
+os.scandir = scan
+runpy.run_path({str(SCRIPT)!r}, run_name="__main__")
+""", encoding="utf-8")
+        started = time.monotonic()
+        with mock.patch.object(PW, "WORKER_SCRIPT", str(worker)), mock.patch.object(PW, "SCAN_GRACE_SECONDS", 1):
+            yield
+        self.assertLess(time.monotonic() - started, 7)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int(marker.read_text()), 0)
+
+    def test_blocked_growth_keeps_other_checks_and_retries_on_cached_tick(self):
+        folder = self.home / "logs/unlisted"
+        folder.mkdir(parents=True)
+        self.cfg["hygiene"]["growth_watch"] = {"roots": [{"path": "~", "depth": 2}]}
+        with self.blocked(folder):
+            report = self.run_tick()["hygiene"]
+        self.assertFalse(report["incomplete"])
+        self.assertTrue(report["growth_watch"]["pending"])
+        self.assertIn("hard timeout", report["growth_watch"]["errors"][0])
+        self.assertTrue(json.loads(self.state.read_text())["growth_watch"]["retry"])
+        resumed = self.run_tick(15)["hygiene"]
+        self.assertTrue(resumed["cached"])
+        self.assertFalse(resumed["growth_watch"]["pending"])
+        self.assertEqual(resumed["growth_watch"]["sampled"], 2)
+        self.assertIn(str(folder), json.loads(self.state.read_text())["growth_watch"]["samples"])
+
+    def test_repeat_growth_hang_defers_only_bad_tree_and_keeps_history(self):
+        folder = self.home / "logs/unlisted"
+        folder.mkdir(parents=True)
+        other = self.home / "logs/other"
+        other.mkdir()
+        self.cfg["hygiene"]["growth_watch"] = {"roots": [{"path": "~", "depth": 2}]}
+        self.run_tick()
+        saved = json.loads(self.state.read_text())
+        saved["growth_watch"]["alerts"][str(other)] = {"key": "hygiene:growth:expired"}
+        PW.save_hygiene_state(self.state, saved)
+        self.cfg["hygiene"]["temp_roots"] = []
+        for tick in (1500, 1515):
+            with self.blocked(folder):
+                report = self.run_tick(tick)
+            self.assertNotIn("hygiene:growth:expired", report["issues"])
+            self.assertEqual(report["hygiene"]["growth_watch"]["last_path"], str(folder))
+        self.assertIn("hygiene:growth_scan_error", report["issues"])
+        resumed = self.run_tick(1530)["hygiene"]["growth_watch"]
+        self.assertEqual(resumed["deferred"], [str(folder)])
+        self.assertEqual(resumed["sampled"], 1)
+        samples = json.loads(self.state.read_text())["growth_watch"]["samples"]
+        self.assertEqual(len(samples[str(other)]), 2)
+        self.assertEqual(len(samples[str(folder.parent)]), 1)  # No partial total.
+        self.assertEqual(len(samples[str(folder)]), 1)
+        full = self.run_tick(1860)
+        self.assertNotIn("hygiene:growth_scan_error", full["issues"])
+        self.assertEqual(full["hygiene"]["growth_watch"]["sampled"], 3)
+
+    def test_late_cache_timeout_preserves_codex_sample(self):
+        sessions = self.home / ".codex/sessions"
+        sessions.mkdir(parents=True)
+        (sessions / "log").write_bytes(b"x" * 4096)
+        folder = self.home / "Library/Application Support/Claude/vm_bundles"
+        folder.mkdir(parents=True)
+        self.cfg["disk"]["track_caches"] = True
+        with self.blocked(folder), mock.patch.object(PW, "CACHE_SCAN_SECONDS", 1):
+            report = self.run_tick()
+        self.assertIn("disk:cache_scan_error", report["issues"])
+        sample = json.loads((self.state.parent / "latest.json").read_text())
+        self.assertEqual(sample["codex_sessions_bytes"], PW.allocated_bytes(sessions))
+        self.assertNotIn("claude_vm_bytes", sample)
+
+    def test_invalid_scan_config_alerts_immediately_in_real_worker(self):
+        for spec in ({"repo_roots": None}, {"temp_roots": [{"path": "~", "min_mib": "oops"}]}):
+            self.cfg["hygiene"] = spec
+            report = self.run_tick()
+            self.assertIn("hygiene:config_error", report["issues"])
+            self.assertFalse(report["hygiene"]["timed_out"])
+
+    def test_still_stuck_after_kill_has_bounded_wait(self):
+        proc = mock.Mock()
+        proc.communicate.side_effect = subprocess.TimeoutExpired("scan", 2)
+        proc.wait.side_effect = subprocess.TimeoutExpired("scan", 0.25)
+        with mock.patch.object(subprocess, "Popen", return_value=proc), self.assertRaises(PW._ScanFailed):
+            PW._run_scan(PW._scan_repo_roots, 2, now=self.now)
+        proc.kill.assert_called_once_with()
+        proc.wait.assert_called_once_with(timeout=0.25)
+        proc.communicate.assert_called_once()
+
+    def test_darwin_private_aliases_protect_cleanup_candidates(self):
+        with mock.patch.object(sys, "platform", "darwin"):
+            for prefix in ("tmp", "var", "etc"):
+                deny = PW._ScanDeny({"scan_deny": [f"/{prefix}/cache/keep"]}, {})
+                self.assertTrue(deny.skip(f"/private/{prefix}/cache", protect_tree=True))
+                self.assertTrue(deny.skip(f"/System/Volumes/Data/private/{prefix}/cache/keep/item"))
+                self.assertFalse(deny.skip(f"/private/{prefix}/cache/keep-other"))
+
+    def test_growth_retries_survive_six_scheduled_passes(self):
+        bad = self.home / "bad"
+        other = self.home / "good"
+        bad.mkdir()
+        other.mkdir()
+        hygiene = {"growth_watch": {"roots": [{"path": "~", "depth": 1}]}}
+        self.state.parent.mkdir()
+        # Fail at the worker boundary. The actual scheduler must supply
+        # start_scan to both the worker and its parent-side timeout fallback.
+        def tick(at, hang):
+            def run(fn, seconds, **kwargs):
+                if hang and fn is PW._growth_watch:
+                    raise PW._ScanFailed("hard timeout", True, {"path": str(bad)})
+                return fn(**kwargs)
+
+            with mock.patch.object(PW, "_run_scan", run):
+                report, issues, state, _ = PW.check_hygiene({"hygiene": hygiene}, self.state.parent, at)
+            PW.save_hygiene_state(self.state, state)
+            return report["growth_watch"], issues, state["growth_watch"]
+
+        for cycle in range(7):
+            at = self.now + timedelta(hours=6 * cycle)
+            report, _, _ = tick(at, True)
+            self.assertEqual(report["pass_failures"], 1, cycle)
+            self.assertTrue(report["pending"])
+            if cycle == 0:
+                tick(at + timedelta(minutes=15), True)
+            report, issues, state = tick(at + timedelta(minutes=30), False)
+            self.assertIn("hygiene:growth_scan_error", [item["key"] for item in issues])
+            self.assertEqual(report["sampled"], 1)
+            self.assertEqual(len(state["samples"][str(other)]), cycle + 1)
+            self.assertNotIn(str(bad), state["samples"])
+
+    def test_temp_stat_hang_records_current_child_after_finished_subtree(self):
+        folder = self.home / "tmp"
+        first = folder / "a/sub"
+        first.mkdir(parents=True)
+        child = folder / "b"
+        child.touch()
+        for path in (first, first.parent, child):
+            os.utime(path, (0, 0))
+        self.cfg["hygiene"]["temp_roots"] = [{"path": str(folder)}]
+        with self.blocked(child, at_stat=True):
+            report = self.run_tick()["hygiene"]
+        self.assertEqual(report["last_path"], str(child))
+
+    def test_growth_stat_hang_records_child_instead_of_whole_home(self):
+        child = self.home / "provider"
+        child.mkdir()
+        self.cfg["hygiene"]["growth_watch"] = {"roots": [{"path": "~", "depth": 1}]}
+        with self.blocked(child, at_stat=True):
+            growth = self.run_tick()["hygiene"]["growth_watch"]
+        self.assertEqual(growth["last_path"], str(child))
+
+    def test_blocked_cleanup_skips_candidate_on_next_tick_without_mutation(self):
+        folder = self.home / ".npm/item"
+        other = self.home / ".bun/other"
+        folder.mkdir(parents=True)
+        other.mkdir(parents=True)
+        for path in (folder, other):
+            os.utime(path, (0, 0))
+        self.cfg["hygiene"]["auto_clean"] = {
+            "enabled": True, "max_seconds": 1, "dry_run": True, "receipts": str(self.root / "receipt"),
+            "trigger": {"volume": "data", "free_below_gib": 100000000, "stop_at_free_gib": 100000001},
+            "rules": [{"name": name, "kind": "cache_children", "path": "~/." + name, "min_idle_hours": 0}
+                      for name in ("npm", "bun")],
+        }
+        with self.blocked(folder):
+            first = self.run_tick()["hygiene"]["auto_clean"]
+        self.assertEqual(first["blocked"], {"path": str(folder), "rule": "npm"})
+        second = self.run_tick(15)["hygiene"]["auto_clean"]
+        self.assertEqual([row["items"] for row in second["rules"]], [0, 1])
+        self.assertTrue(folder.exists() and other.exists())
+        self.assertNotIn("auto_blocked", json.loads(self.state.read_text()))
+
+    def test_blocked_temp_keeps_last_checkpoint_and_resumes(self):
+        folder = self.home / "tmp"
+        folder.mkdir()
+        self.cfg["hygiene"]["temp_roots"] = [{"path": str(folder), "min_mib": 0}]
+        self.run_tick()
+        saved = json.loads(self.state.read_text())
+        cursor = {"0": {"identity": [str(folder), folder.stat().st_dev, folder.stat().st_ino],
+                        "after": "already-done", "matched": []}}
+        saved.update(last_timed_out=True, temp_progress=cursor)
+        PW.save_hygiene_state(self.state, saved)
+        with self.blocked(folder):
+            report = self.run_tick(15)["hygiene"]
+        self.assertTrue(report["timed_out"])
+        self.assertTrue(report["incomplete"])
+        self.assertEqual(json.loads(self.state.read_text())["temp_progress"], cursor)
+        self.assertFalse(self.run_tick(30)["hygiene"]["incomplete"])
+        self.assertNotIn("temp_progress", json.loads(self.state.read_text()))
+
+    def test_blocked_repo_retries_and_imap_deny_is_report_only(self):
+        self.cfg["hygiene"]["repo_roots"] = [{"path": "~"}]
+        self.cfg["imap"]["logs_dir"] = "~/Downloads"
+        temp = self.root / "scratch"
+        temp.mkdir()
+        old = temp / "old"
+        old.touch()
+        os.utime(old, (0, 0))
+        self.cfg["hygiene"]["temp_roots"] = [{"path": str(temp), "min_mib": 0}]
+        for tick in (0, 15):
+            with self.blocked(self.home):
+                report = self.run_tick(tick)
+            self.assertEqual(report["hygiene"]["last_path"], str(self.home))
+            state = json.loads(self.state.read_text())
+            self.assertEqual(state["last_report"]["temp"]["roots"][0]["matched_count"], 1)
+            self.assertNotIn("temp_progress", state)
+        self.assertEqual(report["imap_skipped_paths"], [str(self.home / "Downloads")])
+        self.assertTrue(report["hygiene"]["timed_out"])
+        self.assertIn("hard timeout", report["hygiene"]["errors"][0])
+        self.assertFalse(self.run_tick(30)["hygiene"]["incomplete"])
+
+    def test_blocked_cache_keeps_disk_metrics(self):
+        folder = self.home / ".codex/sessions"
+        folder.mkdir(parents=True)
+        self.cfg["disk"]["track_caches"] = True
+        self.state.parent.mkdir()
+        watch = self.state.parent / "prod-watch-state.json"
+        active = {"disk:data:codex_growth": {"last_notified_utc": self.now.isoformat()}}
+        PW.save_watch_state(watch, {"active_issues": active})
+        with self.blocked(folder), mock.patch.object(PW, "CACHE_SCAN_SECONDS", 1):
+            report = self.run_tick()
+        self.assertIn("hard timeout", report["cache_error"])
+        self.assertEqual(report["recoveries_due"], [])
+        remaining = json.loads(watch.read_text())["active_issues"]
+        self.assertEqual(remaining.pop("disk:cache_scan_error")["last_summary"], "快取取樣未完成")
+        self.assertEqual(remaining, active)
+        self.assertNotIn("codex_sessions_bytes", json.loads((self.state.parent / "latest.json").read_text()))
+
+    def test_blocked_cleanup_plan_returns_error_and_preserves_data(self):
+        folder = self.home / ".npm"
+        folder.mkdir()
+        item = folder / "keep"
+        item.touch()
+        self.cfg["hygiene"]["auto_clean"] = {
+            "enabled": True, "max_seconds": 1, "trigger": {"volume": "data"},
+            "rules": [{"name": "npm", "kind": "cache_children", "path": "~/.npm", "min_idle_hours": 0}],
+        }
+        with self.blocked(folder):
+            report, issues = PW._clean_pass(self.cfg, None, self.now, plan=True)
+        self.assertTrue(report["timed_out"])
+        self.assertIn("hard timeout", report["errors"][0])
+        self.assertEqual(issues, [])
+        self.assertTrue(item.exists())
+        self.assertFalse(self.state.exists())
+
+
+class InProcessScanTests(unittest.TestCase):
+    """Keep injected clocks, syscall mocks and fake free space in the test process."""
+
+    def setUp(self):
+        patch = mock.patch.object(PW, "_run_scan", lambda fn, seconds, **args: fn(**args))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+
+class HygieneTests(InProcessScanTests):
     def _run_with_fakes(self, cfg, root, now, tg_port=9, check_only=False, monotonic_fn=None, **senders):
         vols = {
             str(root / "vol-data"): make_statvfs(total_gib=200, used_gib=100, avail_gib=100),
@@ -1540,7 +1856,7 @@ class HygieneTests(unittest.TestCase):
                                "growth_watch": {"enabled": True, "roots": []}}}
             starts, limits = [], []
 
-            def growth(config, prior, now, deadline, clock, start_scan):
+            def growth(hygiene, prior, now, deadline, monotonic_fn, start_scan):
                 starts.append(start_scan)
                 self.assertEqual(deadline, 60)
                 return {}, [], {"progress": {"pending": ["one"]} if prior is None else None}
@@ -1568,7 +1884,7 @@ class HygieneTests(unittest.TestCase):
             old = PW.format_iso_utc(at - timedelta(hours=14))
             path = base / "hygiene-state.json"
             PW.save_hygiene_state(path, {
-                "schema": PW.HYGIENE_STATE_SCHEMA, "config_hash": PW._hygiene_config_hash(cfg["hygiene"]),
+                "schema": PW.HYGIENE_STATE_SCHEMA, "config_hash": PW._hygiene_config_hash({"config": cfg["hygiene"], "scan_deny": PW.SCAN_DENY}),
                 "last_timed_out": True, "last_status": "incomplete", "last_complete_at_utc": old,
                 "last_attempt_at_utc": PW.format_iso_utc(at - timedelta(minutes=15)),
                 "last_complete_issues": [PW.make_issue("hygiene:internal_repos", "hygiene", "old", "")],
@@ -2416,8 +2732,9 @@ class HygieneTests(unittest.TestCase):
             gw_srv.server_close()
 
 
-class AutoCleanGrowthTests(unittest.TestCase):
+class AutoCleanGrowthTests(InProcessScanTests):
     def setUp(self):
+        super().setUp()
         directory = tempfile.TemporaryDirectory(prefix="pw-jo15-")
         self.addCleanup(directory.cleanup)
         self.home = Path(directory.name).resolve() / "home"
@@ -2691,7 +3008,7 @@ class AutoCleanGrowthTests(unittest.TestCase):
 
     def test_bad_paths_and_rule_kinds_are_config_errors(self):
         source = self.old(".npm/cache/keep")
-        forbidden = [raw + "/keep" for raw in PW.AUTO_CLEAN_DENY]
+        forbidden = [raw + "/keep" for raw in PW.AUTO_CLEAN_DENY if raw not in PW.SCAN_DENY]
         bad = forbidden + ["/", "~", ".npm/cache", "~/.npm/../Pictures", "~/.npm-evil/cache", "//tmp"]
         self.config["hygiene"]["auto_clean"]["rules"] = [
             self.rule(f"bad-{i}", path) for i, path in enumerate(bad)
@@ -2895,10 +3212,10 @@ class AutoCleanGrowthTests(unittest.TestCase):
 
         scan_repos = PW._scan_repo_roots
 
-        def repo_scan(cfg, now, deadline, monotonic_fn):
+        def repo_scan(hygiene_cfg, now, deadline, monotonic_fn):
             self.assertEqual(deadline, 25)
             self.assertEqual(deadline - monotonic_fn(), hygiene["max_seconds"])
-            return scan_repos(cfg, now, deadline, monotonic_fn=monotonic_fn)
+            return scan_repos(hygiene_cfg, now, deadline, monotonic_fn=monotonic_fn)
 
         with mock.patch.object(PW, "_clean_item", side_effect=slow_item), \
              mock.patch.object(PW, "_scan_repo_roots", side_effect=repo_scan) as scan:
@@ -2993,6 +3310,58 @@ class AutoCleanGrowthTests(unittest.TestCase):
         report, _ = PW._auto_clean(self.config, None, self.now, lambda: 0, None, os.path.ismount, plan=True)
         self.assertEqual([item["path"] for item in report["candidates"]], [str(leaf.parent)])
         self.assertFalse(report["timed_out"])
+
+    def test_scan_deny_precedes_stat_open_and_traversal_including_explicit_roots(self):
+        protected = {"Library/CloudStorage", "Library/Mobile Documents", "Documents",
+                     "Desktop", "Downloads", "Library/Extra"}
+        paths = {self.home / p for p in protected}
+        for name in protected:
+            self.old(name + "/provider/.git")
+        neighbor = self.old("Library/CloudStorage-local/file").parent
+        roots = ["~", "~/Library", "~/documents/provider", *(str(p) for p in paths)]
+        self.growth(*[(path, 1) for path in roots])
+        cfg = self.config["hygiene"]
+        cfg.update(scan_deny=["~/Library/Extra"],
+                   repo_roots=[{"path": path, "max_depth": 3} for path in roots],
+                   temp_roots=[{"path": path, "min_idle_hours": 0} for path in roots])
+        cfg["auto_clean"]["rules"] = [self.rule("skip" + str(i), str(p)) for i, p in enumerate(paths)]
+        raw_open, raw_lstat, raw_scan = os.open, os.lstat, os.scandir
+
+        def guard(fn):
+            def guarded(path, *args, **kwargs):
+                if not isinstance(path, int):
+                    self.assertNotIn(Path(path).name.casefold(), {p.name.casefold() for p in paths})
+                    self.assertFalse(any(p == Path(path) or p in Path(path).parents for p in paths))
+                return fn(path, *args, **kwargs)
+            return guarded
+
+        with mock.patch.object(os, "open", side_effect=guard(raw_open)), \
+             mock.patch.object(os, "lstat", side_effect=guard(raw_lstat)), \
+             mock.patch.object(os, "scandir", side_effect=guard(raw_scan)):
+            report, issues = self.hygiene(free=(30,))
+        self.assertEqual(issues, {})
+        self.assertFalse(report["incomplete"])
+        for section in (report, report["growth_watch"], report["auto_clean"]):
+            self.assertEqual(set(section["skipped_paths"]), {str(p) for p in paths})
+            self.assertEqual(section["errors"], [])
+        state, _ = PW.load_hygiene_state(self.state / "hygiene-state.json")
+        self.assertIn(str(neighbor), state["growth_watch"]["samples"])
+        self.assertTrue(PW._ScanDeny({}, {}).skip("/System/Volumes/Data" + str(self.home / "desktop/a")))
+
+    def test_scan_deny_protects_whole_cleanup_candidate_and_cache_subtree(self):
+        protected = self.old(".npm/cache/item/keep")
+        self.old(".npm/cache/item", directory=True)
+        other = self.old(".npm/cache/other")
+        cfg = self.config["hygiene"]
+        cfg["scan_deny"] = [str(protected), "~/.cache/huggingface"]
+        report, _ = self.hygiene(free=(14,))
+        self.assertTrue(protected.exists())
+        self.assertFalse(other.exists())
+        self.assertEqual(report["auto_clean"]["skipped_paths"], [str(protected)])
+        with mock.patch.object(Path, "lstat", side_effect=AssertionError("read denied cache")):
+            row = {}
+            PW.allocated_bytes(self.home / ".cache/huggingface", PW._ScanDeny(cfg, row))
+        self.assertEqual(row["skipped_paths"], [str(self.home / ".cache/huggingface")])
 
     def test_default_growth_ignores_tcc_directories_when_scanning_home(self):
         protected = [self.old(f"Library/{name}/entry") for name in
@@ -3181,7 +3550,7 @@ class AutoCleanGrowthTests(unittest.TestCase):
         prior["progress"] = {"roots": [], "seen": [], "pending": [[str(child.parent), child.stat().st_dev]], "stack": []}
         PW.save_hygiene_state(state_path, saved)
 
-        def failed_scan(roots, ignores, rules, state, now, window, threshold, check_time, report):
+        def failed_scan(roots, ignores, rules, state, now, window, threshold, check_time, report, deny):
             state["progress"]["pending"].clear()
             state["samples"][str(child.parent)].clear()
             state["alerts"].clear()
