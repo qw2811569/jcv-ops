@@ -250,6 +250,9 @@ class ConfigSanityTests(unittest.TestCase):
         self.assertIn("local.jcv.cd-puller", scheduled)
         self.assertEqual(cfg["http_checks"][0]["port"], 18201)
         self.assertEqual(cfg["disk"]["volumes"][0]["warn_pct"], 90.0)
+        projects = next(v for v in cfg["disk"]["volumes"] if v["name"] == "jcv-projects")
+        self.assertEqual(projects["low_gib"], 20.0)
+        self.assertEqual(projects["drop_gib"], 2.0)
         ws = cfg["worker_stuck"]
         self.assertEqual(ws["hc_bin"], "~/.local/bin/hc")
         self.assertEqual(ws["min_minutes"], 15)
@@ -381,6 +384,53 @@ class LaunchdTests(unittest.TestCase):
 
 
 class DiskHerdrTests(unittest.TestCase):
+    def test_projects_space_alert_reaches_telegram_despite_ongoing_high_usage(self):
+        with _isolated_temp_dir() as tmp:
+            root = Path(tmp)
+            cfg = make_base_config(root, services=[])
+            cfg["disk"] = PW.load_config(CONFIG_PATH)["disk"]
+            cfg["http_checks"] = []
+            now = datetime(2026, 12, 20, tzinfo=timezone.utc)
+            # Older samples contain only the internal disk's free space.
+            state = root / "state"
+            state.mkdir()
+            (state / "latest.json").write_text(json.dumps({
+                "at_utc": PW.format_iso_utc(now - timedelta(minutes=15)), "free_bytes": 50 * GIB,
+            }))
+            settings = dict(status="ok", enabled=True, missing_keys=[], token=None, chat_id=None)
+            sender = mock.Mock(return_value={"ok": True})
+
+            def poll(minutes, free):
+                vols = {
+                    "/System/Volumes/Data": make_statvfs(),
+                    "/Volumes/JCV-Projects": make_statvfs(500, 500 - free, free),
+                }
+                with mock.patch.object(PW, "read_telegram_env", return_value=settings), \
+                        mock.patch.object(PW, "_run_scan", return_value=({}, [])):
+                    return PW.run_once(
+                        cfg, now=now + timedelta(minutes=minutes), uid=501,
+                        run_cmd=make_fake_launchctl({}), telegram_sender=sender,
+                        statvfs_fn=vols.__getitem__, ismount_fn=lambda p: True, exists_fn=lambda p: True,
+                        sample_caches_fn=lambda now, primary_metrics: {
+                            "at_utc": PW.format_iso_utc(now), "free_bytes": primary_metrics["avail_bytes"],
+                        },
+                    )
+
+            high = "disk:jcv-projects:high_usage"
+            low = "disk:jcv-projects:low_space"
+            self.assertEqual(poll(0, 21)["issues"], [high])
+            sender.reset_mock()
+            self.assertEqual(poll(15, 20)["issues"], [high])
+            sender.assert_not_called()
+            result = poll(30, 19)
+            self.assertIn(low, result["issues"])
+            self.assertEqual(result["alerts_due"], [low])
+            sender.assert_called_once()
+            text = sender.call_args.args[3]
+            self.assertIn(low, text)
+            self.assertIn("剩 19.0 GiB，CD 低於 10 GiB 會停", text)
+            self.assertEqual(poll(45, 17)["alerts_due"], ["disk:jcv-projects:sudden_drop"])
+
     def test_herdr_formula_triggers_above_90_even_when_used_over_total_is_85(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
