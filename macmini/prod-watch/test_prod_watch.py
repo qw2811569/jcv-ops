@@ -601,6 +601,52 @@ class ImapAttemptTests(unittest.TestCase):
         self.assertEqual([i["key"] for i in issues], ["imap:producer:consecutive_stop"])
         self.assertIn("latest_reason=R999", issues[0]["detail"])
 
+        # Populate state through the real worker, then count reads at the same
+        # boundary in process. A read-only scan must not refresh the cache.
+        PW.run_once(self.cfg, now=self.now, no_notify=True)
+        self.assert_cached_scan(report, issues, reads=0)
+        self.write_phase(1000, "busy", startedAt=self.now.isoformat())
+        updated, updated_issues = PW.check_imap(self.cfg, {}, self.now)
+        self.assertEqual(updated["consecutive_stops"], 951)
+        self.assert_cached_scan(updated, updated_issues, reads=1)
+        self.assert_cached_scan(updated, updated_issues, reads=1)
+
+    def assert_cached_scan(self, expected, issues, reads):
+        with mock.patch.object(PW, "_run_scan", lambda fn, seconds, **args: fn(**args)), \
+             mock.patch.object(PW, "read_regular_json", wraps=PW.read_regular_json) as read:
+            result = PW.run_once(self.cfg, now=self.now, check_only=True)
+        calls = [call for call in read.call_args_list if call.args[0].parent == self.attempts]
+        self.assertEqual(result["imap"], expected)
+        self.assertEqual([i for i in result["issues"] if i["category"] == "imap"], issues)
+        self.assertEqual(len(calls), reads)
+
+    def test_cache_replacement_deletion_late_finish_and_corrupt_cache(self):
+        first = self.write_phase(1, "busy", startedAt=(self.now - timedelta(hours=1)).isoformat())
+        second = self.write_phase(2, "start", scheduled=True, startedAt=self.now.isoformat())
+        PW.run_once(self.cfg, now=self.now, no_notify=True)
+        self.assert_cached_scan(*PW.check_imap(self.cfg, {}, self.now), reads=0)
+
+        first.unlink()
+        info = second.stat()
+        replacement = self.write_phase(3, "start", scheduled=True,
+                                       startedAt=(self.now - timedelta(hours=2)).isoformat())
+        self.assertEqual(info.st_size, replacement.stat().st_size)
+        os.utime(replacement, ns=(info.st_atime_ns, info.st_mtime_ns))
+        replacement.replace(second)
+        self.write_phase(2, "finish", report={"status": "STOP", "detail": "not-for-cache"})
+        report, issues = PW.check_imap(self.cfg, {}, self.now)
+        self.assertEqual(report["consecutive_stops"], 1)
+        self.assertEqual(report["receipt_age_hours"], 2)
+        self.assert_cached_scan(report, issues, reads=2)
+        PW.run_once(self.cfg, now=self.now, no_notify=True)
+        self.assert_cached_scan(report, issues, reads=0)
+        cache = self.root / "state" / PW.IMAP_ATTEMPT_CACHE
+        self.assertNotIn("not-for-cache", cache.read_text())
+        self.assertNotIn(first.name, cache.read_text())
+        cache.write_text("{", encoding="utf-8")
+        self.assert_cached_scan(report, issues, reads=2)
+        self.assertEqual(cache.read_text(), "{")
+
     def test_busy_start_precedence_incomplete_and_ignored_attempts(self):
         old = (self.now - timedelta(hours=80)).isoformat()
         recent = self.now.isoformat()
@@ -618,6 +664,9 @@ class ImapAttemptTests(unittest.TestCase):
         self.assertEqual([i["key"] for i in issues],
                          ["imap:producer:receipt_stale", "imap:producer:consecutive_stop"])
         self.assertIn("IMAP_RUN_BUSY", issues[-1]["detail"])
+        self.assert_cached_scan(report, issues, reads=6)
+        PW.run_once(self.cfg, now=self.now, no_notify=True)
+        self.assert_cached_scan(report, issues, reads=0)
 
 
 class TelegramDedupeThrottleRecoveryAndSecurityTests(unittest.TestCase):
@@ -1338,6 +1387,22 @@ runpy.run_path({str(SCRIPT)!r}, run_name="__main__")
         sample = json.loads((self.state.parent / "latest.json").read_text())
         self.assertEqual(sample["codex_sessions_bytes"], PW.allocated_bytes(sessions))
         self.assertNotIn("claude_vm_bytes", sample)
+
+    def test_imap_hard_timeout_records_error_and_retries(self):
+        attempts = self.root / "imap-data/runs/attempts"
+        with self.blocked(attempts), mock.patch.object(PW, "IMAP_SCAN_SECONDS", 1):
+            result = PW.run_once(self.cfg, now=self.now, no_notify=True,
+                                 hc_run_cmd=mock.Mock(return_value=subprocess.CompletedProcess(
+                                     [], 0, '{"terminals":[]}', "")),
+                                 core_running_fn=lambda path: ("running", None))
+        self.assertIn("imap:scan_error", result["issues"])
+        error = {"error": "check_imap: hard timeout"}
+        self.assertEqual(result.get("imap"), error)
+        latest = self.state.parent / "latest.json"
+        self.assertEqual(json.loads(latest.read_text())["imap"], error)
+        self.assertNotIn("imap", self.run_tick(15))
+        self.assertNotIn("imap", json.loads(latest.read_text()))
+        self.assertEqual(PW.IMAP_SCAN_SECONDS, 120)
 
     def test_invalid_scan_config_alerts_immediately_in_real_worker(self):
         for spec in ({"repo_roots": None}, {"temp_roots": [{"path": "~", "min_mib": "oops"}]}):
