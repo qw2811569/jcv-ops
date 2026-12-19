@@ -348,6 +348,14 @@ JO-26 換版後，若舊版上輪逾時，CD 切換後第一次正常巡檢（�
 
 暫存結果反映各項目受檢時的狀態。首次逾時有進度時 HA 註明下輪續掃，連續逾時會列出異常、根目錄和次數。連續六輪逾時且游標都沒前進，改等下次例行巡檢再試。讀取錯誤會隨進度保留，整趟有錯就不更新完成時間。
 
+### 家目錄排除與掃描逾時
+
+內建略過 `~/Desktop`、`~/Documents`、`~/Downloads`，以及 `~/Library` 下的 `CloudStorage`、`Mobile Documents`、`Containers`、`Group Containers`、`Mail`、`Messages`。不必改正式設定。要增加排除路徑，可在 `hygiene` 加上 `"scan_deny": ["~/Library/Extra"]`，接受絕對路徑或 `~/` 開頭的路徑。空陣列仍保留內建清單。比對時忽略大小寫，也辨識 `/System/Volumes/Data` 別名。
+
+- `repo_roots`、`temp_roots`、`growth_watch`、`auto_clean`（含預看）及快取取樣在讀取前排除。若清理候選包含排除路徑，保留整個候選。IMAP 收據來源命中時跳過收據檢查。跳過只記在各項的 `skipped_paths`，不計錯誤、不發告警。排程摘要另以 `cache_skipped_paths` 和 `imap_skipped_paths` 列出快取與收據排除紀錄。
+- 各項目錄掃描分開用同一版 Python 的子程序執行。repo、暫存與成長共用原有 `hygiene.max_seconds`（預設 60 秒），清理另用 `auto_clean.max_seconds`（預設 20 秒），快取及 IMAP 各有 60、30 秒。每個子程序另留 2 秒回傳結果，超時送 SIGKILL，最多再等 0.25 秒。磁碟可用空間與施工終端仍會巡檢。
+- 一般逾時沿用游標。硬逾時會丟棄該子程序尚未回傳的結果，保留上次存好的進度。repo 和暫存記 `incomplete`，成長記 `pending` 並在下次巡檢重試。清理硬逾時會報錯，若已開始實刪，既有冷卻仍生效，該輪可能只完成部分刪除且沒有完整收據。
+
 ### 行為與安全邊界
 
 1. **無設定不動作（向後相容）**：`config.json` 未包含 `hygiene` 區塊（或設為 `null`／`"enabled": false`）時，兩條檢查完全略過，輸出與狀態檔行為與既有版本完全相同。換版時因為外部 `/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/config.json` 不被覆寫，**需由 HA 手動合併設定才會啟用**。

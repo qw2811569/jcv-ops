@@ -55,6 +55,9 @@ MAX_TELEGRAM_RESPONSE = 64 * 1024
 HYGIENE_REPO_MARKERS = frozenset({".git", "node_modules", ".venv", "package.json"})
 HYGIENE_STATE_SCHEMA = "jcv.prod-watch-hygiene/v1"
 MAX_HYGIENE_ERRORS = 20
+SCAN_GRACE_SECONDS = 2
+CACHE_SCAN_SECONDS = 60
+IMAP_SCAN_SECONDS = 30
 SCAN_DENY = (
     "~/Library/CloudStorage", "~/Library/Mobile Documents", "~/Desktop", "~/Documents", "~/Downloads",
     "~/Library/Containers", "~/Library/Group Containers", "~/Library/Mail", "~/Library/Messages",
@@ -172,6 +175,64 @@ def read_regular_json(path, max_bytes=2 * 1024 * 1024):
         return json.loads(raw.decode("utf-8"))
     finally:
         os.close(fd)
+
+
+class _ScanFailed(Exception):
+    """The worker failed to return a complete result within its hard limit."""
+
+
+def _run_scan(fn, seconds, **args):
+    """Only the parent owns the watch state. Never wait indefinitely, even after SIGKILL."""
+    # Injected clocks and filesystem doubles are process-local. Never silently
+    # substitute real disk operations (especially for auto-clean) for those.
+    for key, default in (("monotonic_fn", time.monotonic), ("statvfs_fn", os.statvfs),
+                         ("ismount_fn", os.path.ismount)):
+        if args.pop(key, default) is not default:
+            raise ValueError(f"cannot send {key} to a scan subprocess")
+    args["now"] = args["now"].isoformat()
+    if args.get("state_dir") is not None:
+        args["state_dir"] = str(args["state_dir"])
+    if "deadline" in args:
+        # A monotonic clock need not have the same epoch across Python 3.9
+        # processes on macOS. Transfer the remaining duration instead.
+        args["deadline"] = max(0, seconds)
+    payload = json.dumps(args).encode("ascii")
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, "-I", os.path.abspath(__file__), "--scan-worker", fn.__name__],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        )
+        try:
+            output, _ = proc.communicate(payload, timeout=max(0, seconds) + SCAN_GRACE_SECONDS)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            # Popen.__exit__, subprocess.run and an unbounded communicate()
+            # all wait for a syscall stuck in the kernel to actually exit.
+            try:
+                proc.wait(timeout=0.25)
+            except subprocess.TimeoutExpired:
+                pass
+            raise _ScanFailed(f"{fn.__name__}: hard timeout") from None
+        finally:
+            proc.stdin.close()
+            proc.stdout.close()
+        if proc.returncode:
+            raise _ScanFailed(f"{fn.__name__}: exit {proc.returncode}")
+        return json.loads(output)
+    except (OSError, ValueError) as exc:
+        raise _ScanFailed(f"{fn.__name__}: {type(exc).__name__}") from exc
+
+
+def _scan_worker(name):
+    scans = (sample_caches, check_imap, _auto_clean, _scan_repo_roots, _temp_pass, _growth_watch)
+    fn = next(scan for scan in scans if scan.__name__ == name)
+    args = json.load(sys.stdin)
+    args["now"] = datetime.fromisoformat(args["now"])
+    if args.get("state_dir") is not None:
+        args["state_dir"] = Path(args["state_dir"])
+    if "deadline" in args:
+        args["deadline"] += time.monotonic()
+    print(json.dumps(fn(**args)))
 
 
 def allocated_bytes(path, deny=None):
@@ -341,6 +402,18 @@ def sample_caches(now=None, primary_metrics=None, include_system_caches=True, hy
         "private_tmp_bytes": allocated_bytes(Path("/private/tmp"), deny),
     })
     return row
+
+
+def _cache_sample(now, primary_metrics, config):
+    if not config.get("disk", {}).get("track_caches", True):
+        return sample_caches(now, primary_metrics, include_system_caches=False)
+    try:
+        return _run_scan(sample_caches, CACHE_SCAN_SECONDS, now=now, primary_metrics=primary_metrics,
+                         hygiene=config.get("hygiene"))
+    except _ScanFailed as exc:
+        row = sample_caches(now, primary_metrics, include_system_caches=False)
+        row["cache_error"] = str(exc)
+        return row
 
 
 def _normalize_path(raw):
@@ -1350,7 +1423,8 @@ def _read_auto_clean_state(path, signature):
     return cooldowns, {name: set(paths) for name, paths in deferred.items()}
 
 
-def _auto_clean(config, state_dir, now, monotonic_fn, statvfs_fn, ismount_fn, plan=False):
+def _auto_clean(config, state_dir, now, monotonic_fn=time.monotonic, statvfs_fn=os.statvfs,
+                ismount_fn=os.path.ismount, plan=False):
     hygiene = config.get("hygiene") or {}
     cfg = hygiene.get("auto_clean")
     report = {"enabled": False, "dry_run": False, "timed_out": False, "rules": [], "errors": [], "error_count": 0}
@@ -1561,6 +1635,23 @@ def _auto_clean(config, state_dir, now, monotonic_fn, statvfs_fn, ismount_fn, pl
                 "等待下一輪可清理項目或人工處理。",
             ))
     return report, issues
+
+
+def _clean_pass(config, state_dir, now, monotonic_fn=time.monotonic, statvfs_fn=os.statvfs,
+                ismount_fn=os.path.ismount, plan=False):
+    cfg = (config.get("hygiene") or {}).get("auto_clean")
+    try:
+        seconds = _nonnegative_number(cfg.get("max_seconds", 20))
+    except (AttributeError, ValueError, OverflowError):
+        seconds = 0  # Let _auto_clean report the existing config error.
+    try:
+        return _run_scan(_auto_clean, seconds, config=config, state_dir=state_dir, now=now,
+                         monotonic_fn=monotonic_fn, statvfs_fn=statvfs_fn, ismount_fn=ismount_fn, plan=plan)
+    except _ScanFailed as exc:
+        report = {"timed_out": True, "errors": [str(exc)], "error_count": 1, "rules": []}
+        if plan:
+            return dict(report, candidates=[]), []
+        return report, [make_issue("hygiene:auto_clean_error", "hygiene", "自動清未完成", str(exc))]
 
 
 def _growth_ignored(path, ignores):
@@ -1784,7 +1875,7 @@ def _deepest_growth_issues(alerts):
     return deepest
 
 
-def _growth_watch(hygiene, prior, now, deadline, monotonic_fn, start_scan):
+def _growth_watch(hygiene, prior, now, deadline, monotonic_fn=time.monotonic, start_scan=False):
     cfg = hygiene.get("growth_watch")
     if not cfg or (isinstance(cfg, dict) and cfg.get("enabled") is False):
         return None, [], None
@@ -1813,7 +1904,7 @@ def _growth_watch(hygiene, prior, now, deadline, monotonic_fn, start_scan):
         progress = deepcopy(state.get("progress"))
         state = {"config_hash": signature, "samples": samples, "alerts": alerts, "progress": progress}
 
-        if start_scan or progress is not None:
+        if start_scan or progress is not None or (isinstance(prior, dict) and prior.get("retry")):
             roots, ignores, rules = _growth_inputs(cfg, auto_cfg, report, deny)
             if progress is None:
                 paths = [
@@ -1836,6 +1927,22 @@ def _growth_watch(hygiene, prior, now, deadline, monotonic_fn, start_scan):
     except (AttributeError, KeyError, OSError, TypeError, ValueError, OverflowError, RecursionError) as exc:
         report["errors"].append(f"growth_watch: {type(exc).__name__}: {exc}")
         return report, _deepest_growth_issues(prior_alerts) if isinstance(prior_alerts, dict) else [], prior
+
+
+def _temp_pass(hygiene_cfg, now, deadline, progress, monotonic_fn=time.monotonic):
+    try:
+        report, issues = _scan_temp_roots(
+            hygiene_cfg, now, deadline, monotonic_fn=monotonic_fn, progress=progress,
+        )
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError, OverflowError):
+        if not progress:
+            raise
+        # A malformed checkpoint must not wedge all future attempts.
+        progress = {}
+        report, issues = _scan_temp_roots(
+            hygiene_cfg, now, deadline, monotonic_fn=monotonic_fn, progress=progress,
+        )
+    return report, issues, progress if report["timed_out"] else {}
 
 
 def check_hygiene(
@@ -1893,17 +2000,26 @@ def check_hygiene(
 
     auto_report, auto_issues = None, []
     if not check_only and hygiene_cfg.get("auto_clean"):
-        auto_report, auto_issues = _auto_clean(config, state_dir, now, monotonic_fn, statvfs_fn, ismount_fn)
+        auto_report, auto_issues = _clean_pass(config, state_dir, now, monotonic_fn, statvfs_fn, ismount_fn)
     start_mono = monotonic_fn() if hygiene_cfg.get("growth_watch") else None
     previous_growth = (prev_state or {}).get("growth_watch")
 
     def finish(report, issues, state):
         growth_report, growth_issues, growth_state = None, [], None
         if hygiene_cfg.get("growth_watch"):
-            growth_report, growth_issues, growth_state = _growth_watch(
-                hygiene_cfg, previous_growth, now, start_mono + max_seconds,
-                monotonic_fn, start_scan=scheduled,
-            )
+            limit = start_mono + max_seconds
+            try:
+                growth_report, growth_issues, growth_state = _run_scan(
+                    _growth_watch, limit - time.monotonic(), hygiene=hygiene_cfg, prior=previous_growth,
+                    now=now, deadline=limit, monotonic_fn=monotonic_fn, start_scan=scheduled,
+                )
+            except _ScanFailed as exc:
+                # A first scan may hang before producing any frames. Retry it
+                # even on cached ticks. Never discard an existing checkpoint.
+                growth_report = {"sampled": 0, "pending": True, "errors": [str(exc)]}
+                growth_state = dict(previous_growth or {}) if same_config else {}
+                growth_state["retry"] = True
+                growth_issues = _deepest_growth_issues(growth_state.get("alerts", {}))
         if not check_only and (
             state is not None or growth_state != previous_growth or (growth_report or {}).get("pending")
         ):
@@ -1952,7 +2068,15 @@ def check_hygiene(
     if start_mono is None:
         start_mono = monotonic_fn()
     deadline = start_mono + max_seconds
-    repo_report, repo_issues = _scan_repo_roots(hygiene_cfg, now, deadline, monotonic_fn=monotonic_fn)
+    try:
+        repo_report, repo_issues = _run_scan(
+            _scan_repo_roots, deadline - time.monotonic(), hygiene_cfg=hygiene_cfg, now=now,
+            deadline=deadline, monotonic_fn=monotonic_fn,
+        )
+    except _ScanFailed as exc:
+        repo_report = {"roots_scanned": 0, "known": [], "unexpected": [], "timed_out": True,
+                       "timeout_root": "repo_roots", "errors": [str(exc)], "error_count": 1}
+        repo_issues = []
     # A retry uses a tick that formerly belonged to pending growth work.
     # Share the remaining budget so neither scan can starve the other.
     temp_deadline = deadline
@@ -1961,19 +2085,16 @@ def check_hygiene(
     # Leave room for the last stat and reporting before the shared deadline.
     temp_deadline -= min(0.1, max_seconds / 100)
     saved = prev_state.get("temp_progress") if retry_timeout else None
-    temp_progress = deepcopy(saved) if isinstance(saved, dict) else {}
+    temp_progress = saved if isinstance(saved, dict) else {}
     try:
-        temp_report, temp_issues = _scan_temp_roots(
-            hygiene_cfg, now, temp_deadline, monotonic_fn=monotonic_fn, progress=temp_progress,
+        temp_report, temp_issues, temp_progress = _run_scan(
+            _temp_pass, temp_deadline - time.monotonic(), hygiene_cfg=hygiene_cfg, now=now,
+            deadline=temp_deadline, monotonic_fn=monotonic_fn, progress=deepcopy(temp_progress),
         )
-    except (AttributeError, IndexError, KeyError, TypeError, ValueError, OverflowError):
-        if not saved:
-            raise
-        # A malformed checkpoint must not wedge all future attempts.
-        temp_progress = {}
-        temp_report, temp_issues = _scan_temp_roots(
-            hygiene_cfg, now, temp_deadline, monotonic_fn=monotonic_fn, progress=temp_progress,
-        )
+    except _ScanFailed as exc:
+        temp_report = {"roots": [], "timed_out": True, "timeout_root": "temp_roots",
+                       "errors": [str(exc)], "error_count": 1}
+        temp_issues = []
     elapsed_seconds = round(max(0.0, monotonic_fn() - start_mono), 3)
 
     timed_out = bool(repo_report["timed_out"] or temp_report["timed_out"])
@@ -2186,14 +2307,8 @@ def check_disk(
                     )
                 )
 
-    track_caches = bool(disk_cfg.get("track_caches", True))
     if sample_caches_fn is sample_caches:
-        current_sample = sample_caches_fn(
-            now=now,
-            primary_metrics=primary_metrics,
-            include_system_caches=track_caches,
-            hygiene=config.get("hygiene"),
-        )
+        current_sample = _cache_sample(now, primary_metrics, config)
     else:
         current_sample = sample_caches_fn(now=now, primary_metrics=primary_metrics)
     growth_info = None
@@ -2554,7 +2669,10 @@ def check_imap(config, launchd_report, now):
     except (ValueError, AttributeError):
         return {"error": "invalid scan policy", "backup": backup_info}, []
     # Suppressing a receipt source must not turn into a false missing-receipt alert.
-    if deny.skip(data_root, protect_tree=True) or deny.skip(logs_dir / "launches", protect_tree=True):
+    if any(deny.skip(path, protect_tree=True) for path in (
+        data_root / "site/status.json", data_root / "runs/attempts",
+        data_root / "runs/latest.json", logs_dir / "launches",
+    )):
         return {**skipped, "backup": backup_info, "data_root": str(data_root)}, []
 
     if not data_root.exists() or data_root.is_symlink() or not data_root.is_dir():
@@ -4274,7 +4392,13 @@ def run_once(
         run_cmd=run_cmd,
     )
     http_report, http_issues = check_http(config, connection_factory=connection_factory)
-    imap_report, imap_issues = check_imap(config, launchd_report, now)
+    try:
+        imap_report, imap_issues = _run_scan(
+            check_imap, IMAP_SCAN_SECONDS, config=config, launchd_report=launchd_report, now=now,
+        )
+    except _ScanFailed as exc:
+        imap_report = {"error": str(exc)}
+        imap_issues = [make_issue("imap:scan_error", "imap", "IMAP 巡檢未完成", str(exc))]
 
     try:
         hygiene_report, hygiene_issues, next_hygiene_state, hygiene_skipped = check_hygiene(
@@ -4374,6 +4498,16 @@ def run_once(
             check_result["worker_stuck"] = ws_plan["report"]
         return check_result
 
+    # A missing measurement supplies no evidence that an earlier alert cleared.
+    # Do not notify (or lose) those keys until the next actual measurement.
+    unmeasured = set()
+    if imap_report.get("error") or imap_report.get("skipped_paths"):
+        unmeasured.update(k for k in prev_state.get("active_issues", {}) if k.startswith("imap:producer:"))
+    if disk_report["sample"].get("cache_error"):
+        unmeasured.add("disk:data:codex_growth")
+    if (hygiene_report or {}).get("auto_clean", {}).get("timed_out"):
+        unmeasured.add("hygiene:auto_clean_insufficient")
+
     alerting_cfg = config.get("alerting", {})
     throttle_seconds = float(alerting_cfg.get("throttle_seconds", 21600))
     desktop_enabled = bool(alerting_cfg.get("desktop_notify", True))
@@ -4401,6 +4535,8 @@ def run_once(
             prev_state, all_issues, now, throttle_seconds
         )
 
+    unmeasured.intersection_update(prev_state["active_issues"])
+    recoveries_to_send = [item for item in recoveries_to_send if item["key"] not in unmeasured]
     tg_alert_status = "none"
     tg_recovery_status = "none"
     delivered_alerts = False
@@ -4465,6 +4601,9 @@ def run_once(
         delivered_recoveries,
     )
 
+    for key in unmeasured:
+        next_state["active_issues"].setdefault(key, prev_state["active_issues"][key])
+
     # On a full disk state writes may fail; alerts above were already attempted.
     try:
         state_dir.mkdir(parents=True, exist_ok=True)
@@ -4517,6 +4656,8 @@ def run_once(
         },
         "skipped_records": len(skipped),
     }
+    if disk_report["sample"].get("cache_error"):
+        run_result["cache_error"] = disk_report["sample"]["cache_error"]
     if imap_report.get("skipped_paths"):
         run_result["imap_skipped_paths"] = imap_report["skipped_paths"]
     if disk_report["sample"].get("skipped_paths"):
@@ -4610,7 +4751,7 @@ def main(argv=None):
 
     config = load_config(args.config)
     if args.auto_clean_plan:
-        report, _ = _auto_clean(config, None, utc_now(), time.monotonic, None, os.path.ismount, plan=True)
+        report, _ = _clean_pass(config, None, utc_now(), plan=True)
         print(json.dumps(report, ensure_ascii=True))
         return 0
     if args.trend:
@@ -4624,8 +4765,12 @@ def main(argv=None):
                 primary_metrics = compute_statvfs_metrics(os.statvfs(volumes_cfg[0]["path"]))
             except OSError:
                 primary_metrics = None
-        current = sample_caches(primary_metrics=primary_metrics, hygiene=config.get("hygiene"))
-        print(json.dumps(trend(current, history), ensure_ascii=False))
+        current = _cache_sample(utc_now(), primary_metrics, config)
+        result = trend(current, history)
+        for key in ("skipped_paths", "cache_error"):
+            if key in current:
+                result[key] = current[key]
+        print(json.dumps(result, ensure_ascii=False))
         return 0
 
     result = run_once(config, check_only=args.check_only, no_notify=args.no_notify)
@@ -4636,4 +4781,7 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    if len(sys.argv) == 3 and sys.argv[1] == "--scan-worker":
+        _scan_worker(sys.argv[2])
+    else:
+        raise SystemExit(main())
