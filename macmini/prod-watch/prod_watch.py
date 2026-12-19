@@ -55,6 +55,10 @@ MAX_TELEGRAM_RESPONSE = 64 * 1024
 HYGIENE_REPO_MARKERS = frozenset({".git", "node_modules", ".venv", "package.json"})
 HYGIENE_STATE_SCHEMA = "jcv.prod-watch-hygiene/v1"
 MAX_HYGIENE_ERRORS = 20
+SCAN_DENY = (
+    "~/Library/CloudStorage", "~/Library/Mobile Documents", "~/Desktop", "~/Documents", "~/Downloads",
+    "~/Library/Containers", "~/Library/Group Containers", "~/Library/Mail", "~/Library/Messages",
+)
 AUTO_CLEAN_ALLOW = (
     "~/.npm", "~/.bun", "~/.cache", "~/Library/Caches", "/private/tmp/claude-501",
     "/Volumes/JCV-Projects/app/.worktrees", "/Volumes/JCV-Projects/cache",
@@ -170,8 +174,10 @@ def read_regular_json(path, max_bytes=2 * 1024 * 1024):
         os.close(fd)
 
 
-def allocated_bytes(path):
+def allocated_bytes(path, deny=None):
     """Count allocated blocks, without following symlinks or reading contents."""
+    if deny is not None and deny.skip(path):
+        return 0
     try:
         info = path.lstat()
     except OSError:
@@ -184,7 +190,7 @@ def allocated_bytes(path):
     try:
         with os.scandir(path) as entries:
             for entry in entries:
-                total += allocated_bytes(Path(entry.path))
+                total += allocated_bytes(Path(entry.path), deny)
     except OSError:
         pass
     return total
@@ -299,7 +305,7 @@ def compute_statvfs_metrics(st):
     }
 
 
-def sample_caches(now=None, primary_metrics=None, include_system_caches=True):
+def sample_caches(now=None, primary_metrics=None, include_system_caches=True, hygiene=None):
     now = now or utc_now()
     home = Path.home()
     row = {
@@ -311,22 +317,28 @@ def sample_caches(now=None, primary_metrics=None, include_system_caches=True):
     }
     if not include_system_caches:
         return row
+    try:
+        deny = _ScanDeny(hygiene, row)
+    except (ValueError, AttributeError):
+        # check_hygiene reports invalid policy. Keep volume metrics without walking caches.
+        row["cache_error"] = "invalid scan policy"
+        return row
     row.update({
-        "codex_sessions_bytes": allocated_bytes(home / ".codex/sessions"),
-        "claude_vm_bytes": allocated_bytes(home / "Library/Application Support/Claude/vm_bundles"),
-        "claude_diff_bytes": allocated_bytes(Path("/private/tmp/claude-501/bash-edit-diff")),
-        "claude_projects_bytes": allocated_bytes(home / ".claude/projects"),
-        "claude_app_cache_bytes": allocated_bytes(home / "Library/Application Support/Claude/Cache"),
-        "chrome_cache_bytes": allocated_bytes(home / "Library/Caches/Google/Chrome"),
-        "vscode_agent_cache_bytes": allocated_bytes(home / "Library/Application Support/Code/agent-host/sdk-cache"),
-        "huggingface_cache_bytes": allocated_bytes(home / ".cache/huggingface"),
-        "codex_runtime_cache_bytes": allocated_bytes(home / ".cache/codex-runtimes"),
-        "notion_update_cache_bytes": allocated_bytes(home / "Library/Caches/notion.id.ShipIt")
-        + allocated_bytes(home / "Library/Caches/notion-updater"),
-        "codex_thread_index_bytes": allocated_bytes(home / ".codex/thread_history_1.sqlite"),
-        "vscode_extensions_bytes": allocated_bytes(home / ".vscode-server/extensions"),
-        "claude_cli_versions_bytes": allocated_bytes(home / ".local/share/claude/versions"),
-        "private_tmp_bytes": allocated_bytes(Path("/private/tmp")),
+        "codex_sessions_bytes": allocated_bytes(home / ".codex/sessions", deny),
+        "claude_vm_bytes": allocated_bytes(home / "Library/Application Support/Claude/vm_bundles", deny),
+        "claude_diff_bytes": allocated_bytes(Path("/private/tmp/claude-501/bash-edit-diff"), deny),
+        "claude_projects_bytes": allocated_bytes(home / ".claude/projects", deny),
+        "claude_app_cache_bytes": allocated_bytes(home / "Library/Application Support/Claude/Cache", deny),
+        "chrome_cache_bytes": allocated_bytes(home / "Library/Caches/Google/Chrome", deny),
+        "vscode_agent_cache_bytes": allocated_bytes(home / "Library/Application Support/Code/agent-host/sdk-cache", deny),
+        "huggingface_cache_bytes": allocated_bytes(home / ".cache/huggingface", deny),
+        "codex_runtime_cache_bytes": allocated_bytes(home / ".cache/codex-runtimes", deny),
+        "notion_update_cache_bytes": allocated_bytes(home / "Library/Caches/notion.id.ShipIt", deny)
+        + allocated_bytes(home / "Library/Caches/notion-updater", deny),
+        "codex_thread_index_bytes": allocated_bytes(home / ".codex/thread_history_1.sqlite", deny),
+        "vscode_extensions_bytes": allocated_bytes(home / ".vscode-server/extensions", deny),
+        "claude_cli_versions_bytes": allocated_bytes(home / ".local/share/claude/versions", deny),
+        "private_tmp_bytes": allocated_bytes(Path("/private/tmp"), deny),
     })
     return row
 
@@ -343,6 +355,32 @@ def _path_matches_prefix(path_str, prefix_str):
 
 def _is_allowed_path(path_str, allow_prefixes):
     return any(_path_matches_prefix(path_str, prefix) for prefix in allow_prefixes)
+
+
+def _scan_key(path):
+    return str(path).casefold().removeprefix("/system/volumes/data/").lstrip("/")
+
+
+class _ScanDeny:
+    """Match without resolving/statting a blocked path, including macOS Data aliases."""
+
+    def __init__(self, hygiene, report):
+        extra = _require_hygiene_list(hygiene or {}, "scan_deny")
+        paths = [expand_path(p) for p in SCAN_DENY] + [_absolute_path(p) for p in extra]
+        self.paths = {_scan_key(p): str(p) for p in paths}
+        self.report = report
+
+    def skip(self, path, protect_tree=False):
+        key = _scan_key(path)
+        blocked = False
+        for base, name in self.paths.items():
+            if (not base or _path_matches_prefix(key, base)
+                    or (protect_tree and (not key or _path_matches_prefix(base, key)))):
+                skipped = self.report.setdefault("skipped_paths", [])
+                if name not in skipped:
+                    skipped.append(name)
+                blocked = True
+        return blocked
 
 
 def _format_size_bytes(num_bytes):
@@ -428,6 +466,8 @@ def _issues_from_active(prev_active_issues, exclude_keys=("hygiene:scan_stale", 
 
 
 def _scan_repo_roots(hygiene_cfg, now, deadline, monotonic_fn=time.monotonic):
+    report = {}
+    deny = _ScanDeny(hygiene_cfg, report)
     repo_roots = _require_hygiene_list(hygiene_cfg, "repo_roots")
     allow_raw = _require_hygiene_list(hygiene_cfg, "repo_allow")
     known_raw = _require_hygiene_list(hygiene_cfg, "repo_known")
@@ -461,7 +501,7 @@ def _scan_repo_roots(hygiene_cfg, now, deadline, monotonic_fn=time.monotonic):
             continue
         root_norm = _normalize_path(root_spec["path"])
         max_depth = max(0, int(root_spec.get("max_depth", root_spec.get("depth", 2))))
-        if _is_allowed_path(root_norm, allow_prefixes):
+        if deny.skip(root_norm) or _is_allowed_path(root_norm, allow_prefixes):
             continue
         try:
             st_root = os.lstat(root_norm)
@@ -497,6 +537,8 @@ def _scan_repo_roots(hygiene_cfg, now, deadline, monotonic_fn=time.monotonic):
                         if monotonic_fn() >= deadline:
                             timed_out = True
                             break
+                        if deny.skip(entry.path):
+                            continue
                         is_marker = entry.name in HYGIENE_REPO_MARKERS
                         if not is_marker and depth >= max_depth:
                             continue
@@ -585,6 +627,7 @@ def _scan_repo_roots(hygiene_cfg, now, deadline, monotonic_fn=time.monotonic):
         )
 
     return {
+        **report,
         "roots_scanned": roots_scanned,
         "unexpected": unexpected_hits,
         "known": known_report,
@@ -616,7 +659,7 @@ class _TempItemChanged(Exception):
     """A saved frame no longer identifies the same subtree."""
 
 
-def _measure_temp_item(entry, info, cutoff, progress, check_time):
+def _measure_temp_item(entry, info, cutoff, progress, check_time, deny):
     """Resume a depth-first walk, including within a single large directory."""
     identity = [entry.name, info.st_dev, info.st_ino, info.st_mtime_ns]
     item = progress.get("item", {})
@@ -648,6 +691,8 @@ def _measure_temp_item(entry, info, cutoff, progress, check_time):
             stack.pop()
             del frames[len(stack):]
             continue
+        if deny.skip(child.path):
+            return None  # Cannot certify the whole item is idle.
         try:
             st = child.stat(follow_symlinks=False)
         except OSError as exc:
@@ -686,6 +731,8 @@ def _scan_temp_roots(hygiene_cfg, now, deadline, monotonic_fn=time.monotonic, pr
     def check_time():
         _check_deadline(monotonic_fn, deadline)
 
+    report = {}
+    deny = _ScanDeny(hygiene_cfg, report)
     temp_roots = _require_hygiene_list(hygiene_cfg, "temp_roots")
     now_ts = now.timestamp()
     roots_report = []
@@ -698,6 +745,8 @@ def _scan_temp_roots(hygiene_cfg, now, deadline, monotonic_fn=time.monotonic, pr
         if not isinstance(spec, dict) or not spec.get("path"):
             continue
         root_norm = _normalize_path(spec["path"])
+        if deny.skip(root_norm):
+            continue
         if monotonic_fn() >= deadline:
             timed_out = True
             break
@@ -754,7 +803,7 @@ def _scan_temp_roots(hygiene_cfg, now, deadline, monotonic_fn=time.monotonic, pr
         matched_items = cursor["matched"]
         try:
             for entry in _temp_entries(root_norm, cursor, check_time):
-                if entry.name.startswith(excludes):
+                if deny.skip(entry.path) or entry.name.startswith(excludes):
                     continue
                 try:
                     st = entry.stat(follow_symlinks=False)
@@ -763,11 +812,11 @@ def _scan_temp_roots(hygiene_cfg, now, deadline, monotonic_fn=time.monotonic, pr
                     total_bytes, max_mtime = st.st_blocks * 512, st.st_mtime
                     if stat.S_ISDIR(st.st_mode):
                         try:
-                            item = _measure_temp_item(entry, st, cutoff_mtime, cursor, check_time)
+                            item = _measure_temp_item(entry, st, cutoff_mtime, cursor, check_time, deny)
                         except _TempItemChanged:
                             # The saved subtotal belongs to an older tree.
                             cursor.pop("item", None)
-                            item = _measure_temp_item(entry, st, cutoff_mtime, cursor, check_time)
+                            item = _measure_temp_item(entry, st, cutoff_mtime, cursor, check_time, deny)
                         cursor.pop("item", None)
                         if item is None:
                             continue
@@ -856,6 +905,7 @@ def _scan_temp_roots(hygiene_cfg, now, deadline, monotonic_fn=time.monotonic, pr
     if timed_out and error_count:
         progress.update(error_count=error_count, errors=errors)
     return {
+        **report,
         "roots": roots_report,
         "error_count": error_count,
         "errors": errors,
@@ -1007,7 +1057,7 @@ def _nonnegative_number(value):
     return value
 
 
-def _auto_clean_rules(cfg):
+def _auto_clean_rules(cfg, deny):
     rules, errors = [], []
     seen = set()
     raw_rules = cfg.get("rules", [])
@@ -1023,6 +1073,8 @@ def _auto_clean_rules(cfg):
                 raise ValueError("invalid rule name")
             name = rule_name
             path = _absolute_path(spec.get("path"))
+            if deny.skip(path):
+                continue
             if (
                 path in (Path("/"), Path.home())
                 or _is_allowed_path(str(path), [str(expand_path(p)) for p in AUTO_CLEAN_DENY])
@@ -1068,10 +1120,12 @@ def _check_deadline(monotonic_fn, deadline):
         raise TimeoutError("hygiene time limit")
 
 
-def _clean_candidates(rule, root_fd, check_time, record):
+def _clean_candidates(rule, root_fd, check_time, record, deny):
     with os.scandir(root_fd) as entries:
         for entry in entries:
             check_time()
+            if deny.skip(rule["path"] / entry.name):
+                continue
             if rule["kind"] != "worktree_tmp":
                 if _rule_matches(rule, (entry.name,)):
                     yield rule["path"], root_fd, entry.name
@@ -1226,7 +1280,7 @@ def _auto_clean_receipt(path):
             os.close(fd)
 
 
-def _clean_rule(rule, report, now, check_time, select_item, deferred, trigger_dev):
+def _clean_rule(rule, report, now, check_time, select_item, deferred, trigger_dev, deny):
     errors = report["errors"]
     path = rule["path"]
 
@@ -1246,9 +1300,10 @@ def _clean_rule(rule, report, now, check_time, select_item, deferred, trigger_de
             if not os.path.samestat(root, os.fstat(root_fd)):
                 raise PermissionError("rule root changed during inspection")
             cutoff = now.timestamp() - rule["idle_hours"] * 3600
-            for parent, fd, leaf in _clean_candidates(rule, root_fd, check_time, record):
+            for parent, fd, leaf in _clean_candidates(rule, root_fd, check_time, record, deny):
                 item = parent / leaf
-                if str(item) in deferred:
+                # rmtree would also remove excluded descendants. Reject the entire candidate.
+                if deny.skip(item, protect_tree=True) or str(item) in deferred:
                     continue
                 try:
                     if rule["kind"] == "worktree_tmp":
@@ -1314,7 +1369,8 @@ def _auto_clean(config, state_dir, now, monotonic_fn, statvfs_fn, ismount_fn, pl
         if not shutil.rmtree.avoids_symlink_attacks:
             raise ValueError("shutil.rmtree lacks symlink attack protection")
         max_seconds = _nonnegative_number(cfg.get("max_seconds", 20))
-        rules, config_errors = _auto_clean_rules(cfg)
+        deny = _ScanDeny(hygiene, report)
+        rules, config_errors = _auto_clean_rules(cfg, deny)
         report["dry_run"] = cfg.get("dry_run", False)
         trigger = cfg.get("trigger", {})
         if not isinstance(trigger, dict):
@@ -1419,7 +1475,7 @@ def _auto_clean(config, state_dir, now, monotonic_fn, statvfs_fn, ismount_fn, pl
                         return report["free_after_gib"] >= stop
                     return False
 
-                if _clean_rule(rule, row, now, check_time, select_item, deferred.setdefault(name, set()), trigger_dev):
+                if _clean_rule(rule, row, now, check_time, select_item, deferred.setdefault(name, set()), trigger_dev, deny):
                     break
         except TimeoutError:
             report["timed_out"] = True
@@ -1507,26 +1563,21 @@ def _auto_clean(config, state_dir, now, monotonic_fn, statvfs_fn, ismount_fn, pl
     return report, issues
 
 
-def _growth_ignore_key(path):
-    # macOS can expose the same home directory through the Data volume and case variants.
-    return str(path).casefold().removeprefix("/system/volumes/data/").lstrip("/")
-
-
 def _growth_ignored(path, ignores):
-    key = _growth_ignore_key(path)
+    key = _scan_key(path)
     return any(not base or key == base or key.startswith(base + "/") for base in ignores)
 
 
-def _growth_inputs(cfg, auto_cfg, report):
-    ignores = [_growth_ignore_key(expand_path(path)) for path in AUTO_CLEAN_DENY]
-    ignores.extend(_growth_ignore_key(_absolute_path(item["path"])) for item in cfg.get("ignore", []))
+def _growth_inputs(cfg, auto_cfg, report, deny):
+    ignores = [_scan_key(expand_path(path)) for path in AUTO_CLEAN_DENY]
+    ignores.extend(_scan_key(_absolute_path(item["path"])) for item in cfg.get("ignore", []))
     roots = {}
     for spec in cfg.get("roots", []):
         path = _absolute_path(spec["path"])
         depth = spec["depth"]
         if type(depth) is not int or depth < 1:
             raise ValueError("growth root depth must be a positive integer")
-        if _growth_ignored(path, ignores):
+        if deny.skip(path) or _growth_ignored(path, ignores):
             continue
         try:
             with _open_directory(path) as fd:
@@ -1535,7 +1586,7 @@ def _growth_inputs(cfg, auto_cfg, report):
             _record_hygiene_error(report["errors"], str(path), exc)
     rules = []
     if isinstance(auto_cfg, dict) and auto_cfg.get("enabled") is True and shutil.rmtree.avoids_symlink_attacks:
-        validated, _ = _auto_clean_rules(auto_cfg)
+        validated, _ = _auto_clean_rules(auto_cfg, deny)
         for rule in validated:
             try:
                 with _open_directory(rule["path"]) as fd:
@@ -1598,7 +1649,7 @@ def _growth_sample(path, frame, info, state, now, window, threshold):
     }
 
 
-def _growth_scan(roots, ignores, rules, state, now, window, threshold, check_time, report):
+def _growth_scan(roots, ignores, rules, state, now, window, threshold, check_time, report, deny):
     """Queue first-level directories separately and keep the unfinished stack in state."""
     progress = state["progress"]
     scan_roots = progress["roots"]
@@ -1632,7 +1683,7 @@ def _growth_scan(roots, ignores, rules, state, now, window, threshold, check_tim
                 if entry.name in done:
                     continue
                 child = path / entry.name
-                if _growth_ignored(child, ignores):
+                if deny.skip(child) or _growth_ignored(child, ignores):
                     continue
                 check_time()
                 try:
@@ -1674,7 +1725,7 @@ def _growth_scan(roots, ignores, rules, state, now, window, threshold, check_tim
         with os.scandir(fd) as entries:
             for entry in entries:
                 child = path / entry.name
-                if entry.name in seen or _growth_ignored(child, ignores):
+                if deny.skip(child) or entry.name in seen or _growth_ignored(child, ignores):
                     continue
                 check_time()
                 try:
@@ -1688,6 +1739,10 @@ def _growth_scan(roots, ignores, rules, state, now, window, threshold, check_tim
     while scan_roots:
         check_time()
         path = Path(scan_roots[0])
+        if deny.skip(path) or path not in roots:
+            scan_roots.pop(0)
+            progress["seen"].clear()
+            continue
         try:
             with _open_directory(path) as fd:
                 info = os.fstat(fd)
@@ -1705,7 +1760,7 @@ def _growth_scan(roots, ignores, rules, state, now, window, threshold, check_tim
         name, dev = pending[0]
         path = Path(name)
         try:
-            if not _growth_ignored(path, ignores):
+            if not deny.skip(path) and not _growth_ignored(path, ignores):
                 with _open_directory(path) as fd:
                     info = os.fstat(fd)
                     if info.st_dev == dev and not _growth_covered_by_rule(path, info, rules):
@@ -1738,9 +1793,10 @@ def _growth_watch(hygiene, prior, now, deadline, monotonic_fn, start_scan):
     prior_alerts = {}
     try:
         auto_cfg = hygiene.get("auto_clean")
+        deny = _ScanDeny(hygiene, report)
         # Old totals and alert clues may contain paths now excluded by policy.
         signature = _hygiene_config_hash({
-            "growth": cfg, "auto_clean": auto_cfg, "deny": AUTO_CLEAN_DENY, "scan_version": 2,
+            "growth": cfg, "auto_clean": auto_cfg, "deny": AUTO_CLEAN_DENY, "scan_deny": deny.paths, "scan_version": 3,
         })
         state = prior if isinstance(prior, dict) and prior.get("config_hash") == signature else {}
         prior_alerts = state.get("alerts", {})
@@ -1758,7 +1814,7 @@ def _growth_watch(hygiene, prior, now, deadline, monotonic_fn, start_scan):
         state = {"config_hash": signature, "samples": samples, "alerts": alerts, "progress": progress}
 
         if start_scan or progress is not None:
-            roots, ignores, rules = _growth_inputs(cfg, auto_cfg, report)
+            roots, ignores, rules = _growth_inputs(cfg, auto_cfg, report, deny)
             if progress is None:
                 paths = [
                     str(path) for path, (_, dev) in roots.items()
@@ -1769,7 +1825,7 @@ def _growth_watch(hygiene, prior, now, deadline, monotonic_fn, start_scan):
             try:
                 _growth_scan(
                     roots, ignores, rules, state, now, window, threshold,
-                    lambda: _check_deadline(monotonic_fn, deadline), report,
+                    lambda: _check_deadline(monotonic_fn, deadline), report, deny,
                 )
             except TimeoutError:
                 report["pending"] = True
@@ -1794,6 +1850,7 @@ def check_hygiene(
     if hygiene_cfg.get("enabled") is False:
         return None, [], None, []
 
+    _ScanDeny(hygiene_cfg, {})  # Validate additions before cleanup or cached results.
     interval_hours = max(0.0, float(hygiene_cfg.get("interval_hours", 6)))
     interval_seconds = interval_hours * 3600.0
     max_seconds = max(0.0, float(hygiene_cfg.get("max_seconds", 60)))
@@ -1802,7 +1859,7 @@ def check_hygiene(
     hygiene_throttle = _parse_hygiene_throttle_seconds(hygiene_cfg, strict=True)
     notified_keep_seconds = max(hygiene_throttle, DEFAULT_HYGIENE_THROTTLE_SECONDS) * 2.0
     stale_limit_seconds = 2.0 * interval_seconds
-    cfg_hash = _hygiene_config_hash(hygiene_cfg)
+    cfg_hash = _hygiene_config_hash({"config": hygiene_cfg, "scan_deny": SCAN_DENY})
 
     state_path = state_dir / "hygiene-state.json"
     prev_state, prev_err = load_hygiene_state(state_path)
@@ -1937,6 +1994,7 @@ def check_hygiene(
         "last_complete_at_utc": prev_complete_at if incomplete else now_iso,
         "error_count": total_error_count,
         "errors": all_errors,
+        "skipped_paths": sorted(set(repo_report.get("skipped_paths", []) + temp_report.get("skipped_paths", []))),
         "repos": {
             "roots_scanned": repo_report["roots_scanned"],
             "unexpected": repo_report["unexpected"],
@@ -2134,6 +2192,7 @@ def check_disk(
             now=now,
             primary_metrics=primary_metrics,
             include_system_caches=track_caches,
+            hygiene=config.get("hygiene"),
         )
     else:
         current_sample = sample_caches_fn(now=now, primary_metrics=primary_metrics)
@@ -2488,6 +2547,15 @@ def check_imap(config, launchd_report, now):
         "last_exit_code": backup_svc["last_exit_code"] if backup_svc else None,
         "ok": backup_svc["ok"] if backup_svc else None,
     }
+
+    skipped = {}
+    try:
+        deny = _ScanDeny(config.get("hygiene"), skipped)
+    except (ValueError, AttributeError):
+        return {"error": "invalid scan policy", "backup": backup_info}, []
+    # Suppressing a receipt source must not turn into a false missing-receipt alert.
+    if deny.skip(data_root, protect_tree=True) or deny.skip(logs_dir / "launches", protect_tree=True):
+        return {**skipped, "backup": backup_info, "data_root": str(data_root)}, []
 
     if not data_root.exists() or data_root.is_symlink() or not data_root.is_dir():
         issues.append(
@@ -4449,6 +4517,10 @@ def run_once(
         },
         "skipped_records": len(skipped),
     }
+    if imap_report.get("skipped_paths"):
+        run_result["imap_skipped_paths"] = imap_report["skipped_paths"]
+    if disk_report["sample"].get("skipped_paths"):
+        run_result["cache_skipped_paths"] = disk_report["sample"]["skipped_paths"]
     if hygiene_report is not None:
         run_result["hygiene"] = {
             "cached": hygiene_report["cached"],
@@ -4459,7 +4531,7 @@ def run_once(
             "unexpected_repos": len(hygiene_report.get("repos", {}).get("unexpected", [])),
             "known_repos": len(hygiene_report.get("repos", {}).get("known", [])),
         }
-        for name in ("auto_clean", "growth_watch"):
+        for name in ("auto_clean", "growth_watch", "skipped_paths", "timed_out"):
             if name in hygiene_report:
                 run_result["hygiene"][name] = hygiene_report[name]
     if ws_run_report is not None:
@@ -4552,7 +4624,7 @@ def main(argv=None):
                 primary_metrics = compute_statvfs_metrics(os.statvfs(volumes_cfg[0]["path"]))
             except OSError:
                 primary_metrics = None
-        current = sample_caches(primary_metrics=primary_metrics)
+        current = sample_caches(primary_metrics=primary_metrics, hygiene=config.get("hygiene"))
         print(json.dumps(trend(current, history), ensure_ascii=False))
         return 0
 

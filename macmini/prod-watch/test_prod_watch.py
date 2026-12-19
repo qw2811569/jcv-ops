@@ -1568,7 +1568,7 @@ class HygieneTests(unittest.TestCase):
             old = PW.format_iso_utc(at - timedelta(hours=14))
             path = base / "hygiene-state.json"
             PW.save_hygiene_state(path, {
-                "schema": PW.HYGIENE_STATE_SCHEMA, "config_hash": PW._hygiene_config_hash(cfg["hygiene"]),
+                "schema": PW.HYGIENE_STATE_SCHEMA, "config_hash": PW._hygiene_config_hash({"config": cfg["hygiene"], "scan_deny": PW.SCAN_DENY}),
                 "last_timed_out": True, "last_status": "incomplete", "last_complete_at_utc": old,
                 "last_attempt_at_utc": PW.format_iso_utc(at - timedelta(minutes=15)),
                 "last_complete_issues": [PW.make_issue("hygiene:internal_repos", "hygiene", "old", "")],
@@ -2691,7 +2691,7 @@ class AutoCleanGrowthTests(unittest.TestCase):
 
     def test_bad_paths_and_rule_kinds_are_config_errors(self):
         source = self.old(".npm/cache/keep")
-        forbidden = [raw + "/keep" for raw in PW.AUTO_CLEAN_DENY]
+        forbidden = [raw + "/keep" for raw in PW.AUTO_CLEAN_DENY if raw not in PW.SCAN_DENY]
         bad = forbidden + ["/", "~", ".npm/cache", "~/.npm/../Pictures", "~/.npm-evil/cache", "//tmp"]
         self.config["hygiene"]["auto_clean"]["rules"] = [
             self.rule(f"bad-{i}", path) for i, path in enumerate(bad)
@@ -2994,6 +2994,58 @@ class AutoCleanGrowthTests(unittest.TestCase):
         self.assertEqual([item["path"] for item in report["candidates"]], [str(leaf.parent)])
         self.assertFalse(report["timed_out"])
 
+    def test_scan_deny_precedes_stat_open_and_traversal_including_explicit_roots(self):
+        protected = {"Library/CloudStorage", "Library/Mobile Documents", "Documents",
+                     "Desktop", "Downloads", "Library/Extra"}
+        paths = {self.home / p for p in protected}
+        for name in protected:
+            self.old(name + "/provider/.git")
+        neighbor = self.old("Library/CloudStorage-local/file").parent
+        roots = ["~", "~/Library", "~/documents/provider", *(str(p) for p in paths)]
+        self.growth(*[(path, 1) for path in roots])
+        cfg = self.config["hygiene"]
+        cfg.update(scan_deny=["~/Library/Extra"],
+                   repo_roots=[{"path": path, "max_depth": 3} for path in roots],
+                   temp_roots=[{"path": path, "min_idle_hours": 0} for path in roots])
+        cfg["auto_clean"]["rules"] = [self.rule("skip" + str(i), str(p)) for i, p in enumerate(paths)]
+        raw_open, raw_lstat, raw_scan = os.open, os.lstat, os.scandir
+
+        def guard(fn):
+            def guarded(path, *args, **kwargs):
+                if not isinstance(path, int):
+                    self.assertNotIn(Path(path).name.casefold(), {p.name.casefold() for p in paths})
+                    self.assertFalse(any(p == Path(path) or p in Path(path).parents for p in paths))
+                return fn(path, *args, **kwargs)
+            return guarded
+
+        with mock.patch.object(os, "open", side_effect=guard(raw_open)), \
+             mock.patch.object(os, "lstat", side_effect=guard(raw_lstat)), \
+             mock.patch.object(os, "scandir", side_effect=guard(raw_scan)):
+            report, issues = self.hygiene(free=(30,))
+        self.assertEqual(issues, {})
+        self.assertFalse(report["incomplete"])
+        for section in (report, report["growth_watch"], report["auto_clean"]):
+            self.assertEqual(set(section["skipped_paths"]), {str(p) for p in paths})
+            self.assertEqual(section["errors"], [])
+        state, _ = PW.load_hygiene_state(self.state / "hygiene-state.json")
+        self.assertIn(str(neighbor), state["growth_watch"]["samples"])
+        self.assertTrue(PW._ScanDeny({}, {}).skip("/System/Volumes/Data" + str(self.home / "desktop/a")))
+
+    def test_scan_deny_protects_whole_cleanup_candidate_and_cache_subtree(self):
+        protected = self.old(".npm/cache/item/keep")
+        self.old(".npm/cache/item", directory=True)
+        other = self.old(".npm/cache/other")
+        cfg = self.config["hygiene"]
+        cfg["scan_deny"] = [str(protected), "~/.cache/huggingface"]
+        report, _ = self.hygiene(free=(14,))
+        self.assertTrue(protected.exists())
+        self.assertFalse(other.exists())
+        self.assertEqual(report["auto_clean"]["skipped_paths"], [str(protected)])
+        with mock.patch.object(Path, "lstat", side_effect=AssertionError("read denied cache")):
+            row = {}
+            PW.allocated_bytes(self.home / ".cache/huggingface", PW._ScanDeny(cfg, row))
+        self.assertEqual(row["skipped_paths"], [str(self.home / ".cache/huggingface")])
+
     def test_default_growth_ignores_tcc_directories_when_scanning_home(self):
         protected = [self.old(f"Library/{name}/entry") for name in
                      ("Containers", "Group Containers", "Mail", "Messages", "Mobile Documents")]
@@ -3181,7 +3233,7 @@ class AutoCleanGrowthTests(unittest.TestCase):
         prior["progress"] = {"roots": [], "seen": [], "pending": [[str(child.parent), child.stat().st_dev]], "stack": []}
         PW.save_hygiene_state(state_path, saved)
 
-        def failed_scan(roots, ignores, rules, state, now, window, threshold, check_time, report):
+        def failed_scan(roots, ignores, rules, state, now, window, threshold, check_time, report, deny):
             state["progress"]["pending"].clear()
             state["samples"][str(child.parent)].clear()
             state["alerts"].clear()
