@@ -2371,6 +2371,12 @@ def check_disk(
     issues = []
     volumes_report = []
     primary_metrics = None
+    previous_free = (prev_sample or {}).get("free_bytes_by_volume", {})
+    if not isinstance(previous_free, dict):
+        previous_free = {}
+    if prev_sample and "free_bytes_by_volume" not in prev_sample:
+        # Legacy samples only recorded the internal disk.
+        previous_free = {"data": prev_sample["free_bytes"]}
 
     for idx, vol in enumerate(volumes_cfg):
         name = vol["name"]
@@ -2436,22 +2442,21 @@ def check_disk(
 
         low_gib = vol.get("low_gib")
         if low_gib is not None and metrics["avail_bytes"] < float(low_gib) * GIB:
+            summary = f"磁碟 {name} 可用空間只剩 {avail_gib:.1f} GiB"
+            if name == "jcv-projects":
+                summary += "，CD 低於 10 GiB 會停"
             issues.append(
                 make_issue(
                     f"disk:{name}:low_space",
                     "disk",
-                    f"磁碟 {name} 可用空間只剩 {avail_gib:.1f} GiB",
+                    summary,
                     f"{path} 可用 {avail_gib:.1f} GiB < {low_gib} GiB",
                 )
             )
 
         drop_gib = vol.get("drop_gib")
-        if (
-            (idx == 0 or name == "data")
-            and drop_gib is not None
-            and prev_sample is not None
-        ):
-            drop = prev_sample["free_bytes"] - metrics["avail_bytes"]
+        if drop_gib is not None and usable_bytes(previous_free.get(name)):
+            drop = previous_free[name] - metrics["avail_bytes"]
             if drop >= float(drop_gib) * GIB:
                 prev_dt = parse_iso_utc(prev_sample["at_utc"])
                 elapsed_s = (now - prev_dt).total_seconds() if prev_dt else 999999
@@ -2469,6 +2474,9 @@ def check_disk(
         current_sample = _cache_sample(now, primary_metrics, config)
     else:
         current_sample = sample_caches_fn(now=now, primary_metrics=primary_metrics)
+    current_sample["free_bytes_by_volume"] = {
+        v["name"]: v["avail_bytes"] for v in volumes_report if "avail_bytes" in v
+    }
     if current_sample.get("cache_error"):
         issues.append(make_issue("disk:cache_scan_error", "disk", "快取取樣未完成", current_sample["cache_error"]))
     growth_info = None
