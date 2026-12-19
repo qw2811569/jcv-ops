@@ -40,6 +40,8 @@ class ProdCheckTests(unittest.TestCase):
         p = self.paths = {key: self.root / key for key in check.PATHS}
         for key in ("ssd", "volumes", "receipts"):
             p[key].mkdir()
+        self.recovery = p["volumes"] / "jcv-imap-recovery"
+        self.recovery.mkdir()
         write(p["cd_log"], {"at_utc": "2026-12-14T04:00:00Z", "ok": True})
         write(p["cd_err"], "")
         write(p["receipts"] / "a.json", {"outcome": "DEPLOYED"})
@@ -104,7 +106,8 @@ class ProdCheckTests(unittest.TestCase):
 
     def test_cli_contract_and_mount(self):
         items = self.assert_contract(self.cli())
-        for key in IDS:
+        self.assertEqual(items.pop("imap-recovery-mount")["status"], "log_error")
+        for key in items:
             self.assertEqual(items[key]["status"], "empty" if key == "ssd-mount" else "ok", key)
         # Both temp dirs live on one filesystem. Simulate only the two device numbers.
         with patch.object(Path, "stat", side_effect=[SimpleNamespace(st_dev=2), SimpleNamespace(st_dev=1)]):
@@ -114,6 +117,7 @@ class ProdCheckTests(unittest.TestCase):
         config = self.root / "paths.json"
         write(config, {k: str(self.root / "absent" / k) for k in self.paths})
         items = self.assert_contract(self.cli(paths=str(config)))
+        self.assertEqual(items.pop("imap-recovery-mount")["status"], "log_error")
         self.assertEqual({i["status"] for i in items.values()}, {"empty"})
         for proc in (self.cli(now="invalid"), self.cli(paths='{"bad_key":true}')):
             self.assertNotEqual(proc.returncode, 0)
@@ -302,28 +306,39 @@ class ProdCheckTests(unittest.TestCase):
         self.assert_contract(proc)
         self.assertNotIn(b"private", proc.stdout)
 
-    def test_imap_recovery_mount_cli(self):
+    def test_imap_recovery_mounted_despite_old_conflicting_or_missing_state(self):
+        original = Path.lstat
+
+        def mounted(path):
+            info = original(path)
+            if path == self.recovery:
+                return SimpleNamespace(st_dev=info.st_dev + 1, st_mode=info.st_mode)
+            return info
+
         path = self.paths["mount_state"]
-        path.unlink()
-        self.assertEqual(self.assert_contract(self.cli())["imap-recovery-mount"]["status"], "empty")
-        for stamp, mounted, status in (
-            ("2026-12-12T03:59:59Z", False, "stale"),
-            ("2026-12-12T04:00:00Z", True, "ok"),
-            ("2026-12-14T04:00:00Z", False, "log_error"),
-            ("2026-12-14T04:00:00Z", "false", "empty"),
-            ("invalid", True, "empty"),
-        ):
-            with self.subTest(stamp=stamp, mounted=mounted):
-                write(path, {"updated_at_utc": stamp, "last_outcome": "ok", "active_issues": {},
-                             "volumes": {"jcv_imap_recovery": {"mounted": mounted}}})
-                result = self.assert_contract(self.cli())["imap-recovery-mount"]
-                self.assertEqual(result["status"], status)
-                if status == "log_error":
-                    self.assertEqual(result["detail"], "加密卷沒掛，帳本備份會停；要本人用密碼掛上")
-                    self.assertEqual(result["latest"], NOW.isoformat())
-        for volumes in (None, {}, {"jcv_imap_recovery": []}):
-            write(path, {"updated_at_utc": NOW.isoformat(), "volumes": volumes})
-            self.assertEqual(self.items()["imap-recovery-mount"]["status"], "empty")
+        for age in (3, 0, None):
+            with self.subTest(age=age):
+                if age is None:
+                    path.unlink()
+                else:
+                    write(path, {"updated_at_utc": (NOW - timedelta(days=age)).isoformat(),
+                                 "volumes": {"jcv_imap_recovery": {"mounted": False}}})
+                with patch.object(Path, "lstat", mounted):
+                    result = self.items()["imap-recovery-mount"]
+                self.assertEqual(result["status"], "ok")
+                self.assertIsNone(result["expected"])
+
+    def test_imap_recovery_unmounted_cli(self):
+        def assert_unmounted():
+            result = self.assert_contract(self.cli())["imap-recovery-mount"]
+            self.assertEqual(result["status"], "log_error")
+            self.assertEqual(result["detail"], "加密卷沒掛，帳本備份會停；要本人用密碼掛上")
+
+        assert_unmounted()  # Same device despite a fresh "mounted" snapshot.
+        self.recovery.rmdir()
+        assert_unmounted()
+        self.paths["mount_state"].unlink()
+        assert_unmounted()
 
     def test_imap_schedule_cli(self):
         yesterday = "2026-12-13T23:20:00+08:00"
