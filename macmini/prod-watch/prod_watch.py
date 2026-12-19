@@ -682,11 +682,14 @@ def _scan_repo_roots(hygiene_cfg, now, deadline, monotonic_fn=time.monotonic):
                         if not is_marker and depth >= max_depth:
                             continue
                         try:
+                            _checkpoint({"path": entry.path})
                             est = entry.stat(follow_symlinks=False)
                         except OSError as exc:
                             error_count += 1
                             _record_hygiene_error(errors, entry.path, exc)
                             continue
+                        finally:
+                            _checkpoint({"path": cur_dir})
                         if stat.S_ISLNK(est.st_mode):
                             continue
                         if is_marker:
@@ -834,6 +837,7 @@ def _measure_temp_item(entry, info, cutoff, progress, check_time, deny):
         if deny.skip(child.path):
             return None  # Cannot certify the whole item is idle.
         try:
+            _checkpoint({"path": child.path})
             st = child.stat(follow_symlinks=False)
         except OSError as exc:
             record(child.path, exc)
@@ -947,6 +951,7 @@ def _scan_temp_roots(hygiene_cfg, now, deadline, monotonic_fn=time.monotonic, pr
                 if deny.skip(entry.path) or entry.name.startswith(excludes):
                     continue
                 try:
+                    _checkpoint({"path": entry.path})
                     st = entry.stat(follow_symlinks=False)
                     if stat.S_ISLNK(st.st_mode) or st.st_dev != root_dev or st.st_mtime >= cutoff_mtime:
                         continue
@@ -2148,7 +2153,7 @@ def check_hygiene(
                 )
             except _ScanFailed as exc:
                 growth_report, growth_issues, growth_state = _growth_watch(
-                    hygiene_cfg, previous_growth, now, limit, failure=exc,
+                    hygiene_cfg, previous_growth, now, limit, start_scan=scheduled, failure=exc,
                 )
         if not check_only and (
             state is not None or growth_state != previous_growth or (growth_report or {}).get("pending")

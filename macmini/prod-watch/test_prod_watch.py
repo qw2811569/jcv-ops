@@ -1316,22 +1316,45 @@ runpy.run_path({str(SCRIPT)!r}, run_name="__main__")
         bad.mkdir()
         other.mkdir()
         hygiene = {"growth_watch": {"roots": [{"path": "~", "depth": 1}]}}
-        # Feed the exact timeout event from the subprocess boundary. The retry
-        # runs the real walk, and must measure only the healthy sibling.
-        failure = PW._ScanFailed("hard timeout", True, {"path": str(bad)})
-        state = None
+        self.state.parent.mkdir()
+        # Fail at the worker boundary. The actual scheduler must supply
+        # start_scan to both the worker and its parent-side timeout fallback.
+        def tick(at, hang):
+            def run(fn, seconds, **kwargs):
+                if hang and fn is PW._growth_watch:
+                    raise PW._ScanFailed("hard timeout", True, {"path": str(bad)})
+                return fn(**kwargs)
+
+            with mock.patch.object(PW, "_run_scan", run):
+                report, issues, state, _ = PW.check_hygiene({"hygiene": hygiene}, self.state.parent, at)
+            PW.save_hygiene_state(self.state, state)
+            return report["growth_watch"], issues, state["growth_watch"]
+
         for cycle in range(7):
             at = self.now + timedelta(hours=6 * cycle)
-            report, issues, state = PW._growth_watch(hygiene, state, at, 60, lambda: 0, True, failure)
-            self.assertEqual(report["pass_failures"], 1)
+            report, _, _ = tick(at, True)
+            self.assertEqual(report["pass_failures"], 1, cycle)
             self.assertTrue(report["pending"])
             if cycle == 0:
-                _, _, state = PW._growth_watch(hygiene, state, at, 60, lambda: 0, False, failure)
-            report, issues, state = PW._growth_watch(hygiene, state, at + timedelta(minutes=30), 60, lambda: 0)
+                tick(at + timedelta(minutes=15), True)
+            report, issues, state = tick(at + timedelta(minutes=30), False)
             self.assertIn("hygiene:growth_scan_error", [item["key"] for item in issues])
             self.assertEqual(report["sampled"], 1)
             self.assertEqual(len(state["samples"][str(other)]), cycle + 1)
             self.assertNotIn(str(bad), state["samples"])
+
+    def test_temp_stat_hang_records_current_child_after_finished_subtree(self):
+        folder = self.home / "tmp"
+        first = folder / "a/sub"
+        first.mkdir(parents=True)
+        child = folder / "b"
+        child.touch()
+        for path in (first, first.parent, child):
+            os.utime(path, (0, 0))
+        self.cfg["hygiene"]["temp_roots"] = [{"path": str(folder)}]
+        with self.blocked(child, at_stat=True):
+            report = self.run_tick()["hygiene"]
+        self.assertEqual(report["last_path"], str(child))
 
     def test_growth_stat_hang_records_child_instead_of_whole_home(self):
         child = self.home / "provider"
