@@ -1,0 +1,125 @@
+#!/bin/bash
+# linux-test: run a command for a repo inside the on-demand Lima VM "linux-test" (Ubuntu 24.04, 4 vCPU, 4 GiB).
+#
+#   linux-test <repo> <command...>   e.g. linux-test jcv-podcast 'npm ci --ignore-scripts && npm run -s test:ci'
+#   linux-test --status | --stop | --shell
+#
+# - <repo> is a folder under /Volumes/JCV-Projects/app (subfolders allowed, e.g. pd-worktrees/x).
+# - The VM boots if needed (~30-60 s), and stops after LINUX_TEST_IDLE seconds with no runs (default 300; 0 = right away).
+# - /Volumes/JCV-Projects/app is mounted READ-ONLY. Each run rsyncs the repo into a VM-local copy
+#   (~/work/<repo>; same files as a CI checkout = git-tracked + new non-ignored files, uncommitted edits
+#   included; node_modules/.venv in the copy persist between runs) and runs the command there,
+#   so Linux-native dependencies never land in the Mac checkout. Runs for the same repo are serialized.
+# - Exit code is the command's exit code (125 = linux-test itself failed).
+set -uo pipefail
+export LIMA_HOME=/Volumes/JCV-Projects/lima
+export PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin
+VM=linux-test
+APP=/Volumes/JCV-Projects/app
+STATE=$LIMA_HOME/_linux-test
+IDLE=${LINUX_TEST_IDLE:-300}
+mkdir -p "$STATE/users"
+
+die() { echo "linux-test: $*" >&2; exit 125; }
+status() { limactl list --format '{{.Status}}' "$VM" 2>/dev/null; }
+live_users() {
+  local n=0 f
+  for f in "$STATE"/users/*; do
+    [ -e "$f" ] || continue
+    if kill -0 "${f##*/}" 2>/dev/null; then n=$((n+1)); else rm -f "$f"; fi
+  done
+  echo "$n"
+}
+lock() {  # serialize start/stop decisions across concurrent callers
+  local i=0
+  until mkdir "$STATE/lock" 2>/dev/null; do
+    i=$((i+1)); [ "$i" -gt 600 ] && die "lock busy: $STATE/lock (remove it if no linux-test is running)"
+    sleep 1
+  done
+}
+unlock() { rmdir "$STATE/lock" 2>/dev/null; }
+ensure_running() {
+  lock
+  if [ "$(status)" != Running ]; then
+    echo "linux-test: starting VM (LIMA_HOME=$LIMA_HOME)..." >&2
+    limactl start --tty=false "$VM" >"$STATE/start.log" 2>&1 || { unlock; tail -5 "$STATE/start.log" >&2; die "VM start failed (log: $STATE/start.log)"; }
+  fi
+  unlock
+}
+maybe_stop() {
+  date +%s >"$STATE/last-used"
+  [ "$(live_users)" -gt 0 ] && return
+  if [ "$IDLE" -le 0 ]; then
+    lock; [ "$(live_users)" -eq 0 ] && limactl stop "$VM" >/dev/null 2>&1; unlock
+    return
+  fi
+  # Detached idle stopper: stops only if nobody ran anything during the idle window.
+  nohup bash -c '
+    sleep "$1"; export LIMA_HOME="$2" PATH=/opt/homebrew/bin:/usr/bin:/bin
+    last=$(cat "$3/last-used" 2>/dev/null || echo 0)
+    [ $(( $(date +%s) - last )) -lt "$1" ] && exit 0
+    for f in "$3"/users/*; do [ -e "$f" ] && kill -0 "${f##*/}" 2>/dev/null && exit 0; done
+    mkdir "$3/lock" 2>/dev/null || exit 0
+    limactl stop "$4" >/dev/null 2>&1; rmdir "$3/lock"
+  ' _ "$IDLE" "$LIMA_HOME" "$STATE" "$VM" >/dev/null 2>&1 &
+  disown
+}
+
+case "${1:-}" in
+  ""|-h|--help) awk 'NR>1 && /^#/{sub(/^# ?/,"");print;next} NR>1{exit}' "$0"; exit 0 ;;
+  --status) limactl list "$VM"; echo "active runs: $(live_users)"; exit 0 ;;
+  --stop) lock; limactl stop "$VM"; rc=$?; unlock; exit $rc ;;
+  --shell) touch "$STATE/users/$$"; trap 'rm -f "$STATE/users/$$"; maybe_stop' EXIT
+           ensure_running; limactl shell "$VM"; exit $? ;;
+esac
+
+[ $# -ge 2 ] || die "usage: linux-test <repo> <command...>  (see linux-test --help)"
+repo=${1%/}; shift
+case "$repo" in /*|*..*|"") die "repo must be a folder name under $APP" ;; esac
+[ -d "$APP/$repo" ] || die "no such repo: $APP/$repo"
+if [ $# -eq 1 ]; then cmd=$1; else cmd=$(printf '%q ' "$@"); fi
+
+touch "$STATE/users/$$"
+trap 'rm -f "$STATE/users/$$"; maybe_stop' EXIT
+ensure_running
+
+key=$(printf '%s' "$repo" | tr '/' '_')
+limactl shell --workdir / "$VM" bash -lc '
+  set -o pipefail
+  src="$1"; dst="$HOME/work/$2"; key="$3"; cmd="$4"
+  mkdir -p "$dst"
+  exec 9>"/tmp/linux-test-$key.lock"
+  flock 9
+  fail() { echo "linux-test: $*" >&2; exit 125; }
+  G() { git -c safe.directory="*" -C "$src" "$@"; }
+  if G rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    # Same files as a CI checkout: tracked files (even if they match .gitignore) plus new
+    # untracked-but-not-ignored files, with uncommitted edits. Everything else in the copy is pruned,
+    # except .git, node_modules and .venv, so installs persist between runs.
+    list="/tmp/linux-test-$key.files"
+    G ls-files -z -co --exclude-standard >"$list" || fail "git ls-files failed"
+    rsync -a --from0 --files-from="$list" --ignore-missing-args "$src/" "$dst/" || fail "rsync failed"
+    if [ -d "$src/.git" ]; then
+      rsync -a --delete "$src/.git/" "$dst/.git/" || fail "rsync .git failed"
+    else
+      rm -rf "$dst/.git"; cp "$src/.git" "$dst/.git"  # worktree: gitdir file points into the read-only mount
+    fi
+    python3 - "$dst" "$list" <<"PY" || fail "prune failed"
+import os, sys
+dst, keep = sys.argv[1], set(open(sys.argv[2], "rb").read().split(b"\0")) - {b""}
+skip = {b".git", b"node_modules", b".venv"}
+for root, dirs, files in os.walk(dst.encode(), topdown=True):
+    rel = os.path.relpath(root, dst.encode())
+    dirs[:] = [d for d in dirs if d not in skip]
+    for f in files:
+        p = f if rel == b"." else os.path.join(rel, f)
+        if not (rel == b"." and f == b".git") and p not in keep:
+            os.remove(os.path.join(root, f))
+PY
+  else
+    rsync -a --delete --exclude=node_modules/ --exclude=/.venv "$src/" "$dst/" || fail "rsync failed"
+  fi
+  cd "$dst" && bash -lc "$cmd"
+' _ "$APP/$repo" "$repo" "$key" "$cmd"
+rc=$?
+exit $rc
