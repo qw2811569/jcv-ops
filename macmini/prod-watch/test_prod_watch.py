@@ -566,6 +566,60 @@ class ImapProducerTests(unittest.TestCase):
             self.assertEqual(issues2, [])
 
 
+class ImapAttemptTests(unittest.TestCase):
+    def setUp(self):
+        tmp = _isolated_temp_dir()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.now = datetime(2026, 12, 19, 8, tzinfo=timezone.utc)
+        self.cfg = make_base_config(self.root, services=[])
+        self.cfg["http_checks"] = []
+        self.cfg["disk"] = {"track_caches": False, "volumes": []}
+        self.attempts = self.root / "imap-data/runs/attempts"
+        self.attempts.mkdir(parents=True)
+
+    def write_phase(self, number, phase, **fields):
+        path = self.attempts / f"{number:036x}-{phase}.json"
+        path.write_text(json.dumps(fields), encoding="utf-8")
+        return path
+
+    def test_long_stop_history_and_out_of_order_receipt(self):
+        latest = self.now - timedelta(minutes=5)
+        for n in range(1000):
+            started = self.now - timedelta(hours=1001 - n)
+            self.write_phase(n, "start", scheduled=True, startedAt=started.isoformat())
+            status = "LOCAL_PUBLISHED" if n == 49 else "STOP"
+            finish = self.write_phase(n, "finish", finishedAt=(latest if n == 0 else started).isoformat(),
+                                      report={"status": status, "reasonCode": f"R{n}"})
+            if n == 0:
+                os.utime(finish, (1, 1))
+
+        report, issues = PW.check_imap(self.cfg, {}, self.now)
+        self.assertEqual(report["latest_receipt_at"], latest.isoformat())
+        self.assertEqual(report["receipt_age_hours"], 0.08)
+        self.assertEqual(report["consecutive_stops"], 950)
+        self.assertEqual([i["key"] for i in issues], ["imap:producer:consecutive_stop"])
+        self.assertIn("latest_reason=R999", issues[0]["detail"])
+
+    def test_busy_start_precedence_incomplete_and_ignored_attempts(self):
+        old = (self.now - timedelta(hours=80)).isoformat()
+        recent = self.now.isoformat()
+        self.write_phase(1, "busy", startedAt=old)
+        self.write_phase(2, "busy", startedAt=recent)
+        self.write_phase(2, "start", scheduled=False, startedAt=recent)
+        self.write_phase(3, "start", scheduled=True, historicalReplay=True, startedAt=recent)
+        self.write_phase(4, "finish", finishedAt=recent, report={"status": "LOCAL_PUBLISHED"})
+        self.write_phase(5, "start", scheduled=True, startedAt=old)
+        self.write_phase(5, "finish", finishedAt=recent, report=None)
+        self.write_phase(6, "busy", startedAt="bad")
+        report, issues = PW.check_imap(self.cfg, {}, self.now)
+        self.assertEqual(report["latest_receipt_at"], old)
+        self.assertEqual(report["consecutive_stops"], 2)
+        self.assertEqual([i["key"] for i in issues],
+                         ["imap:producer:receipt_stale", "imap:producer:consecutive_stop"])
+        self.assertIn("IMAP_RUN_BUSY", issues[-1]["detail"])
+
+
 class TelegramDedupeThrottleRecoveryAndSecurityTests(unittest.TestCase):
     def test_dedupe_6h_throttle_recovery_and_no_secret_leak(self):
         fake_token = "999999:FAKE_SECRET_TOKEN_XYZ"
