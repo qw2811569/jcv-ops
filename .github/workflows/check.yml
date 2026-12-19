@@ -23,7 +23,7 @@ jobs:
     runs-on: ${{ vars.CI_HOSTED_AVAILABLE == 'true' && 'ubuntu-latest' || fromJSON('["self-hosted","jcv-mac-ci"]') }}
     # setup-python has no 3.9 build for hosted Ubuntu 26.04. Keep native runners unchanged.
     container: ${{ vars.CI_HOSTED_AVAILABLE == 'true' && matrix.image || '' }}
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - name: Prepare Python 3.9 container
         if: job.container.id
