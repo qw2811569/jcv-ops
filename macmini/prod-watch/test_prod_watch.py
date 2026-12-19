@@ -1226,6 +1226,73 @@ runpy.run_path({str(SCRIPT)!r}, run_name="__main__")
         self.assertEqual(resumed["growth_watch"]["sampled"], 2)
         self.assertIn(str(folder), json.loads(self.state.read_text())["growth_watch"]["samples"])
 
+    def test_repeat_growth_hang_defers_only_bad_tree_and_keeps_history(self):
+        folder = self.home / "logs/unlisted"
+        folder.mkdir(parents=True)
+        other = self.home / "logs/other"
+        other.mkdir()
+        self.cfg["hygiene"]["growth_watch"] = {"roots": [{"path": "~", "depth": 2}]}
+        self.run_tick()
+        saved = json.loads(self.state.read_text())
+        saved["growth_watch"]["alerts"][str(other)] = {"key": "hygiene:growth:expired"}
+        PW.save_hygiene_state(self.state, saved)
+        self.cfg["hygiene"]["temp_roots"] = []
+        for tick in (1500, 1515):
+            with self.blocked(folder):
+                report = self.run_tick(tick)
+            self.assertNotIn("hygiene:growth:expired", report["issues"])
+            self.assertEqual(report["hygiene"]["growth_watch"]["last_path"], str(folder))
+        self.assertIn("hygiene:growth_scan_error", report["issues"])
+        resumed = self.run_tick(1530)["hygiene"]["growth_watch"]
+        self.assertEqual(resumed["deferred"], [str(folder)])
+        self.assertEqual(resumed["sampled"], 1)
+        samples = json.loads(self.state.read_text())["growth_watch"]["samples"]
+        self.assertEqual(len(samples[str(other)]), 2)
+        self.assertEqual(len(samples[str(folder.parent)]), 1)  # No partial total.
+        self.assertEqual(len(samples[str(folder)]), 1)
+        full = self.run_tick(1860)
+        self.assertNotIn("hygiene:growth_scan_error", full["issues"])
+        self.assertEqual(full["hygiene"]["growth_watch"]["sampled"], 3)
+
+    def test_late_cache_timeout_preserves_codex_sample(self):
+        sessions = self.home / ".codex/sessions"
+        sessions.mkdir(parents=True)
+        (sessions / "log").write_bytes(b"x" * 4096)
+        folder = self.home / "Library/Application Support/Claude/vm_bundles"
+        folder.mkdir(parents=True)
+        self.cfg["disk"]["track_caches"] = True
+        with self.blocked(folder), mock.patch.object(PW, "CACHE_SCAN_SECONDS", 1):
+            report = self.run_tick()
+        self.assertIn("disk:cache_scan_error", report["issues"])
+        sample = json.loads((self.state.parent / "latest.json").read_text())
+        self.assertEqual(sample["codex_sessions_bytes"], PW.allocated_bytes(sessions))
+        self.assertNotIn("claude_vm_bytes", sample)
+
+    def test_invalid_scan_config_alerts_immediately_in_real_worker(self):
+        for spec in ({"repo_roots": None}, {"temp_roots": [{"path": "~", "min_mib": "oops"}]}):
+            self.cfg["hygiene"] = spec
+            report = self.run_tick()
+            self.assertIn("hygiene:config_error", report["issues"])
+            self.assertFalse(report["hygiene"]["timed_out"])
+
+    def test_still_stuck_after_kill_has_bounded_wait(self):
+        proc = mock.Mock()
+        proc.communicate.side_effect = subprocess.TimeoutExpired("scan", 2)
+        proc.wait.side_effect = subprocess.TimeoutExpired("scan", 0.25)
+        with mock.patch.object(subprocess, "Popen", return_value=proc), self.assertRaises(PW._ScanFailed):
+            PW._run_scan(PW._scan_repo_roots, 2, now=self.now)
+        proc.kill.assert_called_once_with()
+        proc.wait.assert_called_once_with(timeout=0.25)
+        proc.communicate.assert_called_once()
+
+    def test_darwin_private_aliases_protect_cleanup_candidates(self):
+        with mock.patch.object(sys, "platform", "darwin"):
+            for prefix in ("tmp", "var", "etc"):
+                deny = PW._ScanDeny({"scan_deny": [f"/{prefix}/cache/keep"]}, {})
+                self.assertTrue(deny.skip(f"/private/{prefix}/cache", protect_tree=True))
+                self.assertTrue(deny.skip(f"/System/Volumes/Data/private/{prefix}/cache/keep/item"))
+                self.assertFalse(deny.skip(f"/private/{prefix}/cache/keep-other"))
+
     def test_blocked_temp_keeps_last_checkpoint_and_resumes(self):
         folder = self.home / "tmp"
         folder.mkdir()
@@ -1266,7 +1333,9 @@ runpy.run_path({str(SCRIPT)!r}, run_name="__main__")
             report = self.run_tick()
         self.assertIn("hard timeout", report["cache_error"])
         self.assertEqual(report["recoveries_due"], [])
-        self.assertEqual(json.loads(watch.read_text())["active_issues"], active)
+        remaining = json.loads(watch.read_text())["active_issues"]
+        self.assertEqual(remaining.pop("disk:cache_scan_error")["last_summary"], "快取取樣未完成")
+        self.assertEqual(remaining, active)
         self.assertNotIn("codex_sessions_bytes", json.loads((self.state.parent / "latest.json").read_text()))
 
     def test_blocked_cleanup_plan_returns_error_and_preserves_data(self):

@@ -19,6 +19,7 @@ import hashlib
 import http.client
 import json
 import math
+import mmap
 import os
 from pathlib import Path
 import pwd
@@ -178,7 +179,35 @@ def read_regular_json(path, max_bytes=2 * 1024 * 1024):
 
 
 class _ScanFailed(Exception):
-    """The worker failed to return a complete result within its hard limit."""
+    """A scan worker failed before returning its final report."""
+
+    def __init__(self, message, timed_out=False, partial=None):
+        super().__init__(message)
+        self.timed_out = timed_out
+        self.partial = partial or {}
+
+
+# A single fixed-size slot, not a log of all visited paths. Only the isolated
+# worker writes here. The parent consults it only if the final result is lost.
+_SCAN_SLOT_BYTES = 32768
+_scan_slot = None
+
+
+def _checkpoint(value):
+    if _scan_slot is not None:
+        data = json.dumps(value).encode("ascii")
+        _scan_slot[:1] = b"\0"
+        if len(data) < _SCAN_SLOT_BYTES:
+            _scan_slot[:len(data) + 1] = data + b"\0"
+
+
+def _partial_scan(slot):
+    if slot is not None:
+        try:
+            return json.loads(slot[:].split(b"\0", 1)[0])
+        except ValueError:
+            pass  # Killed before the first checkpoint or during its update.
+    return {}
 
 
 def _run_scan(fn, seconds, **args):
@@ -198,32 +227,50 @@ def _run_scan(fn, seconds, **args):
         args["deadline"] = max(0, seconds)
     payload = json.dumps(args).encode("ascii")
     try:
-        proc = subprocess.Popen(
-            [sys.executable, "-I", os.path.abspath(__file__), "--scan-worker", fn.__name__],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-        )
-        try:
-            output, _ = proc.communicate(payload, timeout=max(0, seconds) + SCAN_GRACE_SECONDS)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            # Popen.__exit__, subprocess.run and an unbounded communicate()
-            # all wait for a syscall stuck in the kernel to actually exit.
-            try:
-                proc.wait(timeout=0.25)
-            except subprocess.TimeoutExpired:
-                pass
-            raise _ScanFailed(f"{fn.__name__}: hard timeout") from None
-        finally:
-            proc.stdin.close()
-            proc.stdout.close()
-        if proc.returncode:
-            raise _ScanFailed(f"{fn.__name__}: exit {proc.returncode}")
-        return json.loads(output)
-    except (OSError, ValueError) as exc:
+        if fn in (sample_caches, _growth_watch):
+            with tempfile.TemporaryFile() as shared:
+                shared.write(bytes(_SCAN_SLOT_BYTES))
+                shared.flush()
+                with mmap.mmap(shared.fileno(), _SCAN_SLOT_BYTES) as slot:
+                    return _communicate_scan(fn, seconds, payload, shared.fileno(), slot)
+        return _communicate_scan(fn, seconds, payload)
+    except OSError as exc:
         raise _ScanFailed(f"{fn.__name__}: {type(exc).__name__}") from exc
 
 
-def _scan_worker(name):
+def _communicate_scan(fn, seconds, payload, fd=None, slot=None):
+    proc = subprocess.Popen(
+        [sys.executable, "-I", os.path.abspath(__file__), "--scan-worker", fn.__name__, str(fd)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, pass_fds=() if fd is None else (fd,),
+    )
+    try:
+        output, _ = proc.communicate(payload, timeout=max(0, seconds) + SCAN_GRACE_SECONDS)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        # Popen.__exit__ and subprocess.run would wait indefinitely for
+        # the syscall to return if the kernel cannot deliver SIGKILL yet.
+        try:
+            proc.wait(timeout=0.25)
+        except subprocess.TimeoutExpired:
+            pass
+        raise _ScanFailed(f"{fn.__name__}: hard timeout", True, _partial_scan(slot)) from None
+    finally:
+        proc.stdin.close()
+        proc.stdout.close()
+    if proc.returncode:
+        raise _ScanFailed(f"{fn.__name__}: exit {proc.returncode}", partial=_partial_scan(slot))
+    response = json.loads(output)
+    if "error" in response:
+        if fn in (_scan_repo_roots, _temp_pass):
+            raise ValueError(response["error"])
+        raise _ScanFailed(response["error"], partial=_partial_scan(slot))
+    return response["result"]
+
+
+def _scan_worker(name, fd):
+    global _scan_slot
+    if fd != "None":
+        _scan_slot = mmap.mmap(int(fd), _SCAN_SLOT_BYTES)
     scans = (sample_caches, check_imap, _auto_clean, _scan_repo_roots, _temp_pass, _growth_watch)
     fn = next(scan for scan in scans if scan.__name__ == name)
     args = json.load(sys.stdin)
@@ -232,7 +279,13 @@ def _scan_worker(name):
         args["state_dir"] = Path(args["state_dir"])
     if "deadline" in args:
         args["deadline"] += time.monotonic()
-    print(json.dumps(fn(**args)))
+    try:
+        result = fn(**args)
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError, OverflowError) as exc:
+        # Configuration errors must reach the existing immediate alert path.
+        print(json.dumps({"error": f"{type(exc).__name__}: {exc}"}))
+    else:
+        print(json.dumps({"result": result}))
 
 
 def allocated_bytes(path, deny=None):
@@ -384,23 +437,25 @@ def sample_caches(now=None, primary_metrics=None, include_system_caches=True, hy
         # check_hygiene reports invalid policy. Keep volume metrics without walking caches.
         row["cache_error"] = "invalid scan policy"
         return row
-    row.update({
-        "codex_sessions_bytes": allocated_bytes(home / ".codex/sessions", deny),
-        "claude_vm_bytes": allocated_bytes(home / "Library/Application Support/Claude/vm_bundles", deny),
-        "claude_diff_bytes": allocated_bytes(Path("/private/tmp/claude-501/bash-edit-diff"), deny),
-        "claude_projects_bytes": allocated_bytes(home / ".claude/projects", deny),
-        "claude_app_cache_bytes": allocated_bytes(home / "Library/Application Support/Claude/Cache", deny),
-        "chrome_cache_bytes": allocated_bytes(home / "Library/Caches/Google/Chrome", deny),
-        "vscode_agent_cache_bytes": allocated_bytes(home / "Library/Application Support/Code/agent-host/sdk-cache", deny),
-        "huggingface_cache_bytes": allocated_bytes(home / ".cache/huggingface", deny),
-        "codex_runtime_cache_bytes": allocated_bytes(home / ".cache/codex-runtimes", deny),
-        "notion_update_cache_bytes": allocated_bytes(home / "Library/Caches/notion.id.ShipIt", deny)
-        + allocated_bytes(home / "Library/Caches/notion-updater", deny),
-        "codex_thread_index_bytes": allocated_bytes(home / ".codex/thread_history_1.sqlite", deny),
-        "vscode_extensions_bytes": allocated_bytes(home / ".vscode-server/extensions", deny),
-        "claude_cli_versions_bytes": allocated_bytes(home / ".local/share/claude/versions", deny),
-        "private_tmp_bytes": allocated_bytes(Path("/private/tmp"), deny),
-    })
+    sources = {
+        "codex_sessions_bytes": (home / ".codex/sessions",),
+        "claude_vm_bytes": (home / "Library/Application Support/Claude/vm_bundles",),
+        "claude_diff_bytes": (Path("/private/tmp/claude-501/bash-edit-diff"),),
+        "claude_projects_bytes": (home / ".claude/projects",),
+        "claude_app_cache_bytes": (home / "Library/Application Support/Claude/Cache",),
+        "chrome_cache_bytes": (home / "Library/Caches/Google/Chrome",),
+        "vscode_agent_cache_bytes": (home / "Library/Application Support/Code/agent-host/sdk-cache",),
+        "huggingface_cache_bytes": (home / ".cache/huggingface",),
+        "codex_runtime_cache_bytes": (home / ".cache/codex-runtimes",),
+        "notion_update_cache_bytes": (home / "Library/Caches/notion.id.ShipIt", home / "Library/Caches/notion-updater"),
+        "codex_thread_index_bytes": (home / ".codex/thread_history_1.sqlite",),
+        "vscode_extensions_bytes": (home / ".vscode-server/extensions",),
+        "claude_cli_versions_bytes": (home / ".local/share/claude/versions",),
+        "private_tmp_bytes": (Path("/private/tmp"),),
+    }
+    for name, paths in sources.items():
+        row[name] = sum(allocated_bytes(path, deny) for path in paths)
+        _checkpoint(row)
     return row
 
 
@@ -412,6 +467,7 @@ def _cache_sample(now, primary_metrics, config):
                          hygiene=config.get("hygiene"))
     except _ScanFailed as exc:
         row = sample_caches(now, primary_metrics, include_system_caches=False)
+        row.update(exc.partial)
         row["cache_error"] = str(exc)
         return row
 
@@ -431,7 +487,10 @@ def _is_allowed_path(path_str, allow_prefixes):
 
 
 def _scan_key(path):
-    return str(path).casefold().removeprefix("/system/volumes/data/").lstrip("/")
+    key = str(path).casefold().removeprefix("/system/volumes/data/").lstrip("/")
+    if sys.platform == "darwin" and key.partition("/")[0] in ("tmp", "var", "etc"):
+        return "private/" + key
+    return key
 
 
 class _ScanDeny:
@@ -442,6 +501,10 @@ class _ScanDeny:
         paths = [expand_path(p) for p in SCAN_DENY] + [_absolute_path(p) for p in extra]
         self.paths = {_scan_key(p): str(p) for p in paths}
         self.report = report
+        self.deferred = ()
+
+    def unavailable(self, path):
+        return bool(self.deferred) and _growth_ignored(path, self.deferred)
 
     def skip(self, path, protect_tree=False):
         key = _scan_key(path)
@@ -1648,7 +1711,7 @@ def _clean_pass(config, state_dir, now, monotonic_fn=time.monotonic, statvfs_fn=
         return _run_scan(_auto_clean, seconds, config=config, state_dir=state_dir, now=now,
                          monotonic_fn=monotonic_fn, statvfs_fn=statvfs_fn, ismount_fn=ismount_fn, plan=plan)
     except _ScanFailed as exc:
-        report = {"timed_out": True, "errors": [str(exc)], "error_count": 1, "rules": []}
+        report = {"timed_out": exc.timed_out, "errors": [str(exc)], "error_count": 1, "rules": []}
         if plan:
             return dict(report, candidates=[]), []
         return report, [make_issue("hygiene:auto_clean_error", "hygiene", "自動清未完成", str(exc))]
@@ -1668,9 +1731,10 @@ def _growth_inputs(cfg, auto_cfg, report, deny):
         depth = spec["depth"]
         if type(depth) is not int or depth < 1:
             raise ValueError("growth root depth must be a positive integer")
-        if deny.skip(path) or _growth_ignored(path, ignores):
+        if deny.skip(path) or deny.unavailable(path) or _growth_ignored(path, ignores):
             continue
         try:
+            _checkpoint({"path": str(path)})
             with _open_directory(path) as fd:
                 roots[path] = (depth, os.fstat(fd).st_dev)
         except OSError as exc:
@@ -1679,7 +1743,10 @@ def _growth_inputs(cfg, auto_cfg, report, deny):
     if isinstance(auto_cfg, dict) and auto_cfg.get("enabled") is True and shutil.rmtree.avoids_symlink_attacks:
         validated, _ = _auto_clean_rules(auto_cfg, deny)
         for rule in validated:
+            if deny.unavailable(rule["path"]):
+                continue
             try:
+                _checkpoint({"path": str(rule["path"])})
                 with _open_directory(rule["path"]) as fd:
                     if os.fstat(fd).st_uid == os.getuid():
                         rules.append(rule)
@@ -1774,6 +1841,9 @@ def _growth_scan(roots, ignores, rules, state, now, window, threshold, check_tim
                 if entry.name in done:
                     continue
                 child = path / entry.name
+                if deny.unavailable(child):
+                    frame["incomplete"] = True
+                    continue
                 if deny.skip(child) or _growth_ignored(child, ignores):
                     continue
                 check_time()
@@ -1784,6 +1854,7 @@ def _growth_scan(roots, ignores, rules, state, now, window, threshold, check_tim
                         and not _growth_covered_by_rule(child, child_info, rules)
                     ):
                         if stat.S_ISDIR(child_info.st_mode):
+                            _checkpoint({"path": str(child)})
                             child_fd = os.open(entry.name, DIR_FLAGS, dir_fd=fd)
                             try:
                                 if not os.path.samestat(child_info, os.fstat(child_fd)):
@@ -1791,6 +1862,7 @@ def _growth_scan(roots, ignores, rules, state, now, window, threshold, check_tim
                                 blocks, incomplete = measure(child, child_fd, index + 1, dev)
                             finally:
                                 os.close(child_fd)
+                                _checkpoint({"path": str(path)})
                             frame["incomplete"] |= incomplete
                         else:
                             blocks = child_info.st_blocks * 512
@@ -1816,7 +1888,7 @@ def _growth_scan(roots, ignores, rules, state, now, window, threshold, check_tim
         with os.scandir(fd) as entries:
             for entry in entries:
                 child = path / entry.name
-                if deny.skip(child) or entry.name in seen or _growth_ignored(child, ignores):
+                if deny.skip(child) or deny.unavailable(child) or entry.name in seen or _growth_ignored(child, ignores):
                     continue
                 check_time()
                 try:
@@ -1835,6 +1907,7 @@ def _growth_scan(roots, ignores, rules, state, now, window, threshold, check_tim
             progress["seen"].clear()
             continue
         try:
+            _checkpoint({"path": str(path)})
             with _open_directory(path) as fd:
                 info = os.fstat(fd)
                 if path in roots and info.st_dev == roots[path][1] and not _growth_covered_by_rule(path, info, rules):
@@ -1851,7 +1924,8 @@ def _growth_scan(roots, ignores, rules, state, now, window, threshold, check_tim
         name, dev = pending[0]
         path = Path(name)
         try:
-            if not deny.skip(path) and not _growth_ignored(path, ignores):
+            if not deny.skip(path) and not deny.unavailable(path) and not _growth_ignored(path, ignores):
+                _checkpoint({"path": str(path)})
                 with _open_directory(path) as fd:
                     info = os.fstat(fd)
                     if info.st_dev == dev and not _growth_covered_by_rule(path, info, rules):
@@ -1875,7 +1949,7 @@ def _deepest_growth_issues(alerts):
     return deepest
 
 
-def _growth_watch(hygiene, prior, now, deadline, monotonic_fn=time.monotonic, start_scan=False):
+def _growth_watch(hygiene, prior, now, deadline, monotonic_fn=time.monotonic, start_scan=False, failure=None):
     cfg = hygiene.get("growth_watch")
     if not cfg or (isinstance(cfg, dict) and cfg.get("enabled") is False):
         return None, [], None
@@ -1902,9 +1976,29 @@ def _growth_watch(hygiene, prior, now, deadline, monotonic_fn=time.monotonic, st
             if not rows or parse_iso_utc(rows[-1][0]) < now - window:
                 alerts.pop(path, None)
         progress = deepcopy(state.get("progress"))
+        retry = state.get("retry", False)
+        failures = state.get("worker_failures", 0)
+        deferred = list(state.get("deferred", []))
         state = {"config_hash": signature, "samples": samples, "alerts": alerts, "progress": progress}
 
-        if start_scan or progress is not None or (isinstance(prior, dict) and prior.get("retry")):
+        if failure is not None:
+            # This branch runs in the parent: prune stale alerts above, never
+            # touch the filesystem below. Allow one retry for a transient hang.
+            failures += 1
+            path = failure.partial.get("path")
+            report["errors"].append(str(failure))
+            if path:
+                report["last_path"] = path
+            if failures >= 2 and path and path not in deferred:
+                deferred.append(path)
+            state["retry"] = report["pending"] = failures < 6
+        elif start_scan or retry or (progress is not None and failures < 6):
+            if start_scan and deferred:
+                # Recheck deferred paths on the next scheduled pass. Discard
+                # any partial totals accumulated while they were excluded.
+                deferred = []
+                progress = state["progress"] = None
+            deny.deferred = tuple(_scan_key(p) for p in deferred)
             roots, ignores, rules = _growth_inputs(cfg, auto_cfg, report, deny)
             if progress is None:
                 paths = [
@@ -1923,7 +2017,17 @@ def _growth_watch(hygiene, prior, now, deadline, monotonic_fn=time.monotonic, st
             else:
                 state["progress"] = None
 
-        return report, _deepest_growth_issues(alerts), state
+            if not deferred:
+                failures = 0
+
+        issues = _deepest_growth_issues(alerts)
+        if failures:
+            state["worker_failures"] = report["worker_failures"] = failures
+            state["deferred"] = report["deferred"] = deferred
+            if failures >= 2:
+                issues.append(make_issue("hygiene:growth_scan_error", "hygiene",
+                                         "目錄成長巡檢連續未完成", f"worker failures={failures}"))
+        return report, issues, state
     except (AttributeError, KeyError, OSError, TypeError, ValueError, OverflowError, RecursionError) as exc:
         report["errors"].append(f"growth_watch: {type(exc).__name__}: {exc}")
         return report, _deepest_growth_issues(prior_alerts) if isinstance(prior_alerts, dict) else [], prior
@@ -1995,7 +2099,7 @@ def check_hygiene(
         stalled = 0
     prev_complete_issues = [
         issue for issue in prev_complete_issues
-        if not issue["key"].startswith(("hygiene:auto_clean", "hygiene:growth:"))
+        if not issue["key"].startswith(("hygiene:auto_clean", "hygiene:growth:", "hygiene:growth_scan_error"))
     ]
 
     auto_report, auto_issues = None, []
@@ -2014,12 +2118,9 @@ def check_hygiene(
                     now=now, deadline=limit, monotonic_fn=monotonic_fn, start_scan=scheduled,
                 )
             except _ScanFailed as exc:
-                # A first scan may hang before producing any frames. Retry it
-                # even on cached ticks. Never discard an existing checkpoint.
-                growth_report = {"sampled": 0, "pending": True, "errors": [str(exc)]}
-                growth_state = dict(previous_growth or {}) if same_config else {}
-                growth_state["retry"] = True
-                growth_issues = _deepest_growth_issues(growth_state.get("alerts", {}))
+                growth_report, growth_issues, growth_state = _growth_watch(
+                    hygiene_cfg, previous_growth, now, limit, failure=exc,
+                )
         if not check_only and (
             state is not None or growth_state != previous_growth or (growth_report or {}).get("pending")
         ):
@@ -2032,7 +2133,7 @@ def check_hygiene(
         for issue in auto_issues:
             if issue["key"] == "hygiene:auto_clean_insufficient":
                 sources = "；".join(
-                    f"{item['growth_path']} +{_format_size_bytes(item['growth_bytes'])}" for item in growth_issues[:3]
+                    f"{item['growth_path']} +{_format_size_bytes(item['growth_bytes'])}" for item in growth_issues[:3] if "growth_path" in item
                 )
                 issue["summary"] += f"。成長來源｜{sources or '目前無達門檻的白名單外樣本'}"
         report = dict(report)
@@ -2074,7 +2175,7 @@ def check_hygiene(
             deadline=deadline, monotonic_fn=monotonic_fn,
         )
     except _ScanFailed as exc:
-        repo_report = {"roots_scanned": 0, "known": [], "unexpected": [], "timed_out": True,
+        repo_report = {"roots_scanned": 0, "known": [], "unexpected": [], "timed_out": exc.timed_out,
                        "timeout_root": "repo_roots", "errors": [str(exc)], "error_count": 1}
         repo_issues = []
     # A retry uses a tick that formerly belonged to pending growth work.
@@ -2092,7 +2193,7 @@ def check_hygiene(
             deadline=temp_deadline, monotonic_fn=monotonic_fn, progress=deepcopy(temp_progress),
         )
     except _ScanFailed as exc:
-        temp_report = {"roots": [], "timed_out": True, "timeout_root": "temp_roots",
+        temp_report = {"roots": [], "timed_out": exc.timed_out, "timeout_root": "temp_roots",
                        "errors": [str(exc)], "error_count": 1}
         temp_issues = []
     elapsed_seconds = round(max(0.0, monotonic_fn() - start_mono), 3)
@@ -2311,6 +2412,8 @@ def check_disk(
         current_sample = _cache_sample(now, primary_metrics, config)
     else:
         current_sample = sample_caches_fn(now=now, primary_metrics=primary_metrics)
+    if current_sample.get("cache_error"):
+        issues.append(make_issue("disk:cache_scan_error", "disk", "快取取樣未完成", current_sample["cache_error"]))
     growth_info = None
     codex_growth_gib = disk_cfg.get("codex_growth_gib")
     if codex_growth_gib is not None and primary_metrics is not None:
@@ -4503,7 +4606,7 @@ def run_once(
     unmeasured = set()
     if imap_report.get("error") or imap_report.get("skipped_paths"):
         unmeasured.update(k for k in prev_state.get("active_issues", {}) if k.startswith("imap:producer:"))
-    if disk_report["sample"].get("cache_error"):
+    if disk_report["sample"].get("cache_error") and "codex_sessions_bytes" not in disk_report["sample"]:
         unmeasured.add("disk:data:codex_growth")
     if (hygiene_report or {}).get("auto_clean", {}).get("timed_out"):
         unmeasured.add("hygiene:auto_clean_insufficient")
@@ -4781,7 +4884,7 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "--scan-worker":
-        _scan_worker(sys.argv[2])
+    if len(sys.argv) == 4 and sys.argv[1] == "--scan-worker":
+        _scan_worker(sys.argv[2], sys.argv[3])
     else:
         raise SystemExit(main())
