@@ -51,6 +51,7 @@ GIB = 1024 ** 3
 WORKER_SCRIPT = os.path.realpath(__file__)
 DEFAULT_CONFIG_PATH = _default_config_path(WORKER_SCRIPT)
 MAX_ATTEMPT_FILES = 8192
+IMAP_ATTEMPT_CACHE = "imap-attempts-v1.json"
 MAX_LAUNCH_FILES = 8192
 MAX_TELEGRAM_TEXT = 3900
 MAX_TELEGRAM_RESPONSE = 64 * 1024
@@ -59,7 +60,7 @@ HYGIENE_STATE_SCHEMA = "jcv.prod-watch-hygiene/v1"
 MAX_HYGIENE_ERRORS = 20
 SCAN_GRACE_SECONDS = 2
 CACHE_SCAN_SECONDS = 60
-IMAP_SCAN_SECONDS = 30
+IMAP_SCAN_SECONDS = 120
 SCAN_DENY = (
     "~/Library/CloudStorage", "~/Library/Mobile Documents", "~/Desktop", "~/Documents", "~/Downloads",
     "~/Library/Containers", "~/Library/Group Containers", "~/Library/Mail", "~/Library/Messages",
@@ -1073,10 +1074,14 @@ def load_hygiene_state(path):
 
 
 def save_hygiene_state(path, state):
+    _save_json_state(path, state, indent=2)
+
+
+def _save_json_state(path, state, indent=None):
     fd, temp = tempfile.mkstemp(prefix=f".{path.name}-", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            stream.write(json.dumps(state, ensure_ascii=False, indent=2) + "\n")
+            stream.write(json.dumps(state, ensure_ascii=False, indent=indent) + "\n")
         os.replace(temp, path)
     finally:
         if os.path.exists(temp):
@@ -2787,6 +2792,9 @@ def _sanitize_reason_code(value):
     return "UNKNOWN"
 
 
+_STOP_RESETS = ("LOCAL_PUBLISHED", "EARLY_ALREADY_PUBLISHED", "NO_EARLY_SESSION", "PREVIEW_GATES_PASS_NOT_PUBLISHED")
+
+
 def _trailing_stops(records):
     count = 0
     latest_stop_reason = None
@@ -2795,13 +2803,53 @@ def _trailing_stops(records):
         if status == "STOP":
             count += 1
             latest_stop_reason = _sanitize_reason_code(rec.get("reasonCode"))
-        elif status in ("LOCAL_PUBLISHED", "EARLY_ALREADY_PUBLISHED", "NO_EARLY_SESSION", "PREVIEW_GATES_PASS_NOT_PUBLISHED"):
+        elif status in _STOP_RESETS:
             count = 0
             latest_stop_reason = None
     return count, latest_stop_reason
 
 
-def check_imap(config, launchd_report, now):
+def _attempt_fields(phase, doc):
+    """Keep only the fields used below. Never persist a producer report verbatim."""
+    def timestamp(key):
+        try:
+            dt = parse_iso_utc(doc.get(key))
+        except OverflowError:
+            return None
+        return dt.isoformat() if dt else None
+
+    def outcome(source, default_status=None, default_reason=None):
+        status = source.get("status", default_status)
+        return {
+            "status": status if status == "STOP" or status in _STOP_RESETS else None,
+            "reasonCode": _sanitize_reason_code(source.get("reasonCode", default_reason)),
+        }
+
+    if phase == "start":
+        return {"startedAt": timestamp("startedAt"), "scheduled": doc.get("scheduled") is True,
+                "historicalReplay": bool(doc.get("historicalReplay"))}
+    if phase == "busy":
+        return {"startedAt": timestamp("startedAt"), **outcome(doc, "STOP", "IMAP_RUN_BUSY")}
+    if isinstance(doc.get("report"), dict):
+        return {"finishedAt": timestamp("finishedAt"), "report": outcome(doc["report"])}
+    return {}
+
+
+def _load_attempt_cache(state_dir):
+    if state_dir is None:
+        return {}
+    path = state_dir / IMAP_ATTEMPT_CACHE
+    try:
+        if stat.S_ISREG(path.lstat().st_mode):
+            cache = read_regular_json(path, max_bytes=4 * MIB)
+            if isinstance(cache, dict):
+                return cache
+    except (OSError, ValueError, RecursionError):
+        pass  # Missing or unreadable cache: rebuild from the receipts.
+    return {}
+
+
+def check_imap(config, launchd_report, now, state_dir=None):
     imap_cfg = config.get("imap", {})
     data_root = expand_path(imap_cfg.get("data_root", "/Volumes/JCV-Projects/runtime/imap-producer/data"))
     logs_dir = expand_path(imap_cfg.get("logs_dir", "/Volumes/JCV-Projects/runtime/imap-producer/logs"))
@@ -2879,6 +2927,7 @@ def check_imap(config, launchd_report, now):
     epoch_utc = datetime.min.replace(tzinfo=timezone.utc)
     attempts_dir = data_root / "runs" / "attempts"
     scheduled_attempts = []
+    cache_update = {}
     if attempts_dir.exists() and not attempts_dir.is_symlink() and attempts_dir.is_dir():
         by_aid = {}
         try:
@@ -2890,17 +2939,25 @@ def check_imap(config, launchd_report, now):
                     if not m:
                         continue
                     try:
-                        mtime = entry.stat(follow_symlinks=False).st_mtime
+                        info = entry.stat(follow_symlinks=False)
                     except OSError:
                         continue
+                    mtime = info.st_mtime
                     aid, phase = m.group(1), m.group(2)
                     item = by_aid.setdefault(aid, {"max_mtime": mtime, "files": {}})
                     if mtime > item["max_mtime"]:
                         item["max_mtime"] = mtime
-                    item["files"][phase] = entry.name
+                    item["files"][phase] = (entry.name, [
+                        info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+                    ])
         except OSError:
             by_aid = {}
 
+        # UUIDs and mtimes cannot bound the receipt timestamps or the STOP
+        # streak. Rebuild the original timeline from the current directory,
+        # reusing only unchanged files within the original whole-attempt cap.
+        cache = _load_attempt_cache(state_dir)
+        current = {}
         pairs = {}
         file_count = 0
         for aid in sorted(by_aid.keys(), key=lambda key: (-by_aid[key]["max_mtime"], key)):
@@ -2908,13 +2965,35 @@ def check_imap(config, launchd_report, now):
             if file_count + len(files) > MAX_ATTEMPT_FILES and file_count > 0:
                 break
             file_count += len(files)
-            for phase, fname in files.items():
-                try:
-                    doc = read_regular_json(attempts_dir / fname, max_bytes=256 * 1024)
-                except (OSError, ValueError):
+            pair = {}
+            for phase in ("start", "finish", "busy"):
+                if phase not in files:
                     continue
-                if isinstance(doc, dict):
-                    pairs.setdefault(aid, {})[phase] = doc
+                start = pair.get("start")
+                if phase == "finish" and (not start or not start["scheduled"] or start["historicalReplay"]):
+                    continue
+                if phase == "busy" and start is not None:
+                    continue
+                fname, signature = files[phase]
+                cached = cache.get(fname)
+                if (isinstance(cached, dict) and cached.get("stat") == signature
+                        and isinstance(cached.get("fields"), dict)
+                        and _attempt_fields(phase, cached["fields"]) == cached["fields"]):
+                    fields = cached["fields"]
+                else:
+                    try:
+                        doc = read_regular_json(attempts_dir / fname, max_bytes=256 * 1024)
+                    except (OSError, ValueError):
+                        continue
+                    if not isinstance(doc, dict):
+                        continue
+                    fields = _attempt_fields(phase, doc)
+                current[fname] = {"stat": signature, "fields": fields}
+                pair[phase] = fields
+            if pair:
+                pairs[aid] = pair
+        if state_dir is not None and current != cache:
+            cache_update["_attempt_cache"] = current
 
         for aid, pair in pairs.items():
             if "start" in pair:
@@ -3063,6 +3142,7 @@ def check_imap(config, launchd_report, now):
         )
 
     return {
+        **cache_update,
         "data_root": str(data_root),
         "latest_receipt_at": latest_receipt_str,
         "receipt_age_hours": receipt_age_hours,
@@ -4550,10 +4630,12 @@ def run_once(
     try:
         imap_report, imap_issues = _run_scan(
             check_imap, IMAP_SCAN_SECONDS, config=config, launchd_report=launchd_report, now=now,
+            state_dir=state_dir,
         )
     except _ScanFailed as exc:
         imap_report = {"error": str(exc)}
         imap_issues = [make_issue("imap:scan_error", "imap", "IMAP 巡檢未完成", str(exc))]
+    attempt_cache = imap_report.pop("_attempt_cache", None)
 
     try:
         hygiene_report, hygiene_issues, next_hygiene_state, hygiene_skipped = check_hygiene(
@@ -4760,6 +4842,8 @@ def run_once(
         next_state["active_issues"].setdefault(key, prev_state["active_issues"][key])
 
     # On a full disk state writes may fail; alerts above were already attempted.
+    if imap_report.get("error"):
+        disk_report["sample"]["imap"] = {"error": imap_report["error"]}
     try:
         state_dir.mkdir(parents=True, exist_ok=True)
         append_sample(sample_log_path, disk_report["sample"])
@@ -4769,6 +4853,8 @@ def run_once(
         save_watch_state(watch_state_path, next_state)
         if next_hygiene_state is not None:
             save_hygiene_state(state_dir / "hygiene-state.json", next_hygiene_state)
+        if attempt_cache is not None:
+            _save_json_state(state_dir / IMAP_ATTEMPT_CACHE, attempt_cache)
     except OSError as exc:
         print(f"prod-watch: could not record state: {type(exc).__name__}", file=sys.stderr)
 
@@ -4813,6 +4899,8 @@ def run_once(
     }
     if disk_report["sample"].get("cache_error"):
         run_result["cache_error"] = disk_report["sample"]["cache_error"]
+    if imap_report.get("error"):
+        run_result["imap"] = disk_report["sample"]["imap"]
     if imap_report.get("skipped_paths"):
         run_result["imap_skipped_paths"] = imap_report["skipped_paths"]
     if disk_report["sample"].get("skipped_paths"):
