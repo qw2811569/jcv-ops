@@ -120,6 +120,9 @@ PY
     rsync -a --delete --exclude=node_modules/ --exclude=/.venv "$src/" "$dst/" || fail "rsync failed"
   fi
   cd "$dst" && bash -lc "$cmd"
+  rc=$?
+  sudo -n fstrim / || echo "linux-test: warning: fstrim / failed" >&2
+  exit "$rc"
 ' _ "$APP/$repo" "$repo" "$key" "$cmd"
 rc=$?
 exit $rc
