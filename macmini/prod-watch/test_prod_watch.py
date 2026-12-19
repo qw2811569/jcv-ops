@@ -1184,7 +1184,7 @@ class BoundedScanTests(unittest.TestCase):
         return result
 
     @contextmanager
-    def blocked(self, path):
+    def blocked(self, path, at_stat=False):
         # Inject only in the real isolated interpreter. The marker proves the
         # worker reached the specific scandir before the parent killed it.
         marker = self.root / "blocked.pid"
@@ -1192,19 +1192,36 @@ class BoundedScanTests(unittest.TestCase):
         worker.write_text(f"""
 import os, runpy, shutil, threading  # Let shutil detect dir_fd support before patching.
 real_scan = os.scandir
-def scan(path):
-    info = os.fstat(path) if isinstance(path, int) else os.stat(path)
+def maybe_block(info):
     if info.st_ino == {path.stat().st_ino} and info.st_dev == {path.stat().st_dev}:
         with open({str(marker)!r}, "w") as out:
             out.write(str(os.getpid()))
         threading.Timer(15, os._exit, args=[99]).start()  # Guard the test itself.
         threading.Event().wait()
+def scan(path):
+    if not {at_stat!r}:
+        maybe_block(os.fstat(path) if isinstance(path, int) else os.stat(path))
     return real_scan(path)
+if {at_stat!r}:
+    from contextlib import contextmanager
+    class Entry:
+        def __init__(self, item):
+            self.item = item
+        def __getattr__(self, name):
+            return getattr(self.item, name)
+        def stat(self, **kwargs):
+            info = self.item.stat(**kwargs)
+            maybe_block(info)
+            return info
+    @contextmanager
+    def scan(path):
+        with real_scan(path) as items:
+            yield (Entry(item) for item in items)
 os.scandir = scan
 runpy.run_path({str(SCRIPT)!r}, run_name="__main__")
 """, encoding="utf-8")
         started = time.monotonic()
-        with mock.patch.object(PW, "__file__", str(worker)), mock.patch.object(PW, "SCAN_GRACE_SECONDS", 1):
+        with mock.patch.object(PW, "WORKER_SCRIPT", str(worker)), mock.patch.object(PW, "SCAN_GRACE_SECONDS", 1):
             yield
         self.assertLess(time.monotonic() - started, 7)
         with self.assertRaises(ProcessLookupError):
@@ -1293,6 +1310,58 @@ runpy.run_path({str(SCRIPT)!r}, run_name="__main__")
                 self.assertTrue(deny.skip(f"/System/Volumes/Data/private/{prefix}/cache/keep/item"))
                 self.assertFalse(deny.skip(f"/private/{prefix}/cache/keep-other"))
 
+    def test_growth_retries_survive_six_scheduled_passes(self):
+        bad = self.home / "bad"
+        other = self.home / "good"
+        bad.mkdir()
+        other.mkdir()
+        hygiene = {"growth_watch": {"roots": [{"path": "~", "depth": 1}]}}
+        # Feed the exact timeout event from the subprocess boundary. The retry
+        # runs the real walk, and must measure only the healthy sibling.
+        failure = PW._ScanFailed("hard timeout", True, {"path": str(bad)})
+        state = None
+        for cycle in range(7):
+            at = self.now + timedelta(hours=6 * cycle)
+            report, issues, state = PW._growth_watch(hygiene, state, at, 60, lambda: 0, True, failure)
+            self.assertEqual(report["pass_failures"], 1)
+            self.assertTrue(report["pending"])
+            if cycle == 0:
+                _, _, state = PW._growth_watch(hygiene, state, at, 60, lambda: 0, False, failure)
+            report, issues, state = PW._growth_watch(hygiene, state, at + timedelta(minutes=30), 60, lambda: 0)
+            self.assertIn("hygiene:growth_scan_error", [item["key"] for item in issues])
+            self.assertEqual(report["sampled"], 1)
+            self.assertEqual(len(state["samples"][str(other)]), cycle + 1)
+            self.assertNotIn(str(bad), state["samples"])
+
+    def test_growth_stat_hang_records_child_instead_of_whole_home(self):
+        child = self.home / "provider"
+        child.mkdir()
+        self.cfg["hygiene"]["growth_watch"] = {"roots": [{"path": "~", "depth": 1}]}
+        with self.blocked(child, at_stat=True):
+            growth = self.run_tick()["hygiene"]["growth_watch"]
+        self.assertEqual(growth["last_path"], str(child))
+
+    def test_blocked_cleanup_skips_candidate_on_next_tick_without_mutation(self):
+        folder = self.home / ".npm/item"
+        other = self.home / ".bun/other"
+        folder.mkdir(parents=True)
+        other.mkdir(parents=True)
+        for path in (folder, other):
+            os.utime(path, (0, 0))
+        self.cfg["hygiene"]["auto_clean"] = {
+            "enabled": True, "max_seconds": 1, "dry_run": True, "receipts": str(self.root / "receipt"),
+            "trigger": {"volume": "data", "free_below_gib": 100000000, "stop_at_free_gib": 100000001},
+            "rules": [{"name": name, "kind": "cache_children", "path": "~/." + name, "min_idle_hours": 0}
+                      for name in ("npm", "bun")],
+        }
+        with self.blocked(folder):
+            first = self.run_tick()["hygiene"]["auto_clean"]
+        self.assertEqual(first["blocked"], {"path": str(folder), "rule": "npm"})
+        second = self.run_tick(15)["hygiene"]["auto_clean"]
+        self.assertEqual([row["items"] for row in second["rules"]], [0, 1])
+        self.assertTrue(folder.exists() and other.exists())
+        self.assertNotIn("auto_blocked", json.loads(self.state.read_text()))
+
     def test_blocked_temp_keeps_last_checkpoint_and_resumes(self):
         folder = self.home / "tmp"
         folder.mkdir()
@@ -1314,12 +1383,23 @@ runpy.run_path({str(SCRIPT)!r}, run_name="__main__")
     def test_blocked_repo_retries_and_imap_deny_is_report_only(self):
         self.cfg["hygiene"]["repo_roots"] = [{"path": "~"}]
         self.cfg["imap"]["logs_dir"] = "~/Downloads"
-        with self.blocked(self.home):
-            report = self.run_tick()
+        temp = self.root / "scratch"
+        temp.mkdir()
+        old = temp / "old"
+        old.touch()
+        os.utime(old, (0, 0))
+        self.cfg["hygiene"]["temp_roots"] = [{"path": str(temp), "min_mib": 0}]
+        for tick in (0, 15):
+            with self.blocked(self.home):
+                report = self.run_tick(tick)
+            self.assertEqual(report["hygiene"]["last_path"], str(self.home))
+            state = json.loads(self.state.read_text())
+            self.assertEqual(state["last_report"]["temp"]["roots"][0]["matched_count"], 1)
+            self.assertNotIn("temp_progress", state)
         self.assertEqual(report["imap_skipped_paths"], [str(self.home / "Downloads")])
         self.assertTrue(report["hygiene"]["timed_out"])
         self.assertIn("hard timeout", report["hygiene"]["errors"][0])
-        self.assertFalse(self.run_tick(15)["hygiene"]["incomplete"])
+        self.assertFalse(self.run_tick(30)["hygiene"]["incomplete"])
 
     def test_blocked_cache_keeps_disk_metrics(self):
         folder = self.home / ".codex/sessions"

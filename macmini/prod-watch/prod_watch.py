@@ -48,7 +48,8 @@ def _default_config_path(script_path=None):
 
 MIB = 1024 ** 2
 GIB = 1024 ** 3
-DEFAULT_CONFIG_PATH = _default_config_path()
+WORKER_SCRIPT = os.path.realpath(__file__)
+DEFAULT_CONFIG_PATH = _default_config_path(WORKER_SCRIPT)
 MAX_ATTEMPT_FILES = 8192
 MAX_LAUNCH_FILES = 8192
 MAX_TELEGRAM_TEXT = 3900
@@ -227,7 +228,7 @@ def _run_scan(fn, seconds, **args):
         args["deadline"] = max(0, seconds)
     payload = json.dumps(args).encode("ascii")
     try:
-        if fn in (sample_caches, _growth_watch):
+        if fn in (sample_caches, _growth_watch, _scan_repo_roots, _temp_pass, _auto_clean):
             with tempfile.TemporaryFile() as shared:
                 shared.write(bytes(_SCAN_SLOT_BYTES))
                 shared.flush()
@@ -240,7 +241,7 @@ def _run_scan(fn, seconds, **args):
 
 def _communicate_scan(fn, seconds, payload, fd=None, slot=None):
     proc = subprocess.Popen(
-        [sys.executable, "-I", os.path.abspath(__file__), "--scan-worker", fn.__name__, str(fd)],
+        [sys.executable, "-I", WORKER_SCRIPT, "--scan-worker", fn.__name__, str(fd)],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, pass_fds=() if fd is None else (fd,),
     )
     try:
@@ -296,9 +297,9 @@ def allocated_bytes(path, deny=None):
         info = path.lstat()
     except OSError:
         return 0
-    if path.is_symlink():
+    if stat.S_ISLNK(info.st_mode):
         return 0
-    if not path.is_dir():
+    if not stat.S_ISDIR(info.st_mode):
         return info.st_blocks * 512
     total = info.st_blocks * 512
     try:
@@ -640,6 +641,7 @@ def _scan_repo_roots(hygiene_cfg, now, deadline, monotonic_fn=time.monotonic):
         if deny.skip(root_norm) or _is_allowed_path(root_norm, allow_prefixes):
             continue
         try:
+            _checkpoint({"path": root_norm})
             st_root = os.lstat(root_norm)
         except FileNotFoundError:
             continue
@@ -668,6 +670,7 @@ def _scan_repo_roots(hygiene_cfg, now, deadline, monotonic_fn=time.monotonic):
             found_markers = set()
             subdirs = []
             try:
+                _checkpoint({"path": cur_dir})
                 with os.scandir(cur_dir) as it:
                     for entry in it:
                         if monotonic_fn() >= deadline:
@@ -779,6 +782,7 @@ def _temp_entries(path, frame, check_time):
     # name at each depth, never a path to open from the state file.
     after = frame.get("after", "")
     pending = []
+    _checkpoint({"path": str(path)})
     with os.scandir(path) as entries:
         for entry in entries:
             check_time()
@@ -895,6 +899,7 @@ def _scan_temp_roots(hygiene_cfg, now, deadline, monotonic_fn=time.monotonic, pr
         min_bytes = int(round(min_mib * MIB))
 
         try:
+            _checkpoint({"path": root_norm})
             st_root = os.lstat(root_norm)
         except FileNotFoundError:
             roots_report.append({
@@ -1426,6 +1431,7 @@ def _clean_rule(rule, report, now, check_time, select_item, deferred, trigger_de
             errors.append(f"{item}: {exc.strerror or str(exc) or type(exc).__name__}")
 
     try:
+        _checkpoint({"rule": rule["name"], "path": str(path)})
         root = path.lstat()
         if not stat.S_ISDIR(root.st_mode) or root.st_uid != os.getuid():
             raise PermissionError("rule root must be a real directory owned by the current user")
@@ -1441,6 +1447,7 @@ def _clean_rule(rule, report, now, check_time, select_item, deferred, trigger_de
                 # rmtree would also remove excluded descendants. Reject the entire candidate.
                 if deny.skip(item, protect_tree=True) or str(item) in deferred:
                     continue
+                _checkpoint({"rule": rule["name"], "path": str(item)})
                 try:
                     if rule["kind"] == "worktree_tmp":
                         info = os.stat(leaf, dir_fd=fd, follow_symlinks=False)
@@ -1456,6 +1463,8 @@ def _clean_rule(rule, report, now, check_time, select_item, deferred, trigger_de
                     raise
                 except OSError as exc:
                     record(item, exc)
+                finally:
+                    _checkpoint({"rule": rule["name"], "path": str(path)})
     except FileNotFoundError:
         pass
     except TimeoutError:
@@ -1487,7 +1496,7 @@ def _read_auto_clean_state(path, signature):
 
 
 def _auto_clean(config, state_dir, now, monotonic_fn=time.monotonic, statvfs_fn=os.statvfs,
-                ismount_fn=os.path.ismount, plan=False):
+                ismount_fn=os.path.ismount, plan=False, blocked=None):
     hygiene = config.get("hygiene") or {}
     cfg = hygiene.get("auto_clean")
     report = {"enabled": False, "dry_run": False, "timed_out": False, "rules": [], "errors": [], "error_count": 0}
@@ -1571,6 +1580,11 @@ def _auto_clean(config, state_dir, now, monotonic_fn=time.monotonic, statvfs_fn=
                 name = rule["name"]
                 row = {"name": name, "items": 0, "mib": 0.0, "error_count": 0, "errors": []}
                 report["rules"].append(row)
+                if blocked and blocked.get("rule") == name:
+                    if blocked.get("path") == str(rule["path"]):
+                        row["skipped"] = "previous hard timeout"
+                        continue
+                    deferred.setdefault(name, set()).add(blocked["path"])
                 last = parse_iso_utc(cooldowns.get(name))
                 if not report["dry_run"] and last is not None and now < last + timedelta(hours=1):
                     row["skipped"] = "cooldown"
@@ -1701,7 +1715,7 @@ def _auto_clean(config, state_dir, now, monotonic_fn=time.monotonic, statvfs_fn=
 
 
 def _clean_pass(config, state_dir, now, monotonic_fn=time.monotonic, statvfs_fn=os.statvfs,
-                ismount_fn=os.path.ismount, plan=False):
+                ismount_fn=os.path.ismount, plan=False, blocked=None):
     cfg = (config.get("hygiene") or {}).get("auto_clean")
     try:
         seconds = _nonnegative_number(cfg.get("max_seconds", 20))
@@ -1709,9 +1723,11 @@ def _clean_pass(config, state_dir, now, monotonic_fn=time.monotonic, statvfs_fn=
         seconds = 0  # Let _auto_clean report the existing config error.
     try:
         return _run_scan(_auto_clean, seconds, config=config, state_dir=state_dir, now=now,
-                         monotonic_fn=monotonic_fn, statvfs_fn=statvfs_fn, ismount_fn=ismount_fn, plan=plan)
+                         monotonic_fn=monotonic_fn, statvfs_fn=statvfs_fn, ismount_fn=ismount_fn, plan=plan, blocked=blocked)
     except _ScanFailed as exc:
         report = {"timed_out": exc.timed_out, "errors": [str(exc)], "error_count": 1, "rules": []}
+        if exc.timed_out and exc.partial.get("rule") and exc.partial.get("path"):
+            report["blocked"] = exc.partial
         if plan:
             return dict(report, candidates=[]), []
         return report, [make_issue("hygiene:auto_clean_error", "hygiene", "自動清未完成", str(exc))]
@@ -1848,13 +1864,13 @@ def _growth_scan(roots, ignores, rules, state, now, window, threshold, check_tim
                     continue
                 check_time()
                 try:
+                    _checkpoint({"path": str(child)})
                     child_info = entry.stat(follow_symlinks=False)
                     if (
                         child_info.st_dev == dev and not stat.S_ISLNK(child_info.st_mode)
                         and not _growth_covered_by_rule(child, child_info, rules)
                     ):
                         if stat.S_ISDIR(child_info.st_mode):
-                            _checkpoint({"path": str(child)})
                             child_fd = os.open(entry.name, DIR_FLAGS, dir_fd=fd)
                             try:
                                 if not os.path.samestat(child_info, os.fstat(child_fd)):
@@ -1862,7 +1878,6 @@ def _growth_scan(roots, ignores, rules, state, now, window, threshold, check_tim
                                 blocks, incomplete = measure(child, child_fd, index + 1, dev)
                             finally:
                                 os.close(child_fd)
-                                _checkpoint({"path": str(path)})
                             frame["incomplete"] |= incomplete
                         else:
                             blocks = child_info.st_blocks * 512
@@ -1873,6 +1888,8 @@ def _growth_scan(roots, ignores, rules, state, now, window, threshold, check_tim
                     frame["incomplete"] = True
                     _record_hygiene_error(report["errors"], str(child), exc)
                     del frames[index + 1:]
+                finally:
+                    _checkpoint({"path": str(path)})
                 frame["done"].append(entry.name)
         if not frame["incomplete"] and any(
             root in path.parents and 1 <= len(path.relative_to(root).parts) <= depth and root_dev == dev
@@ -1892,11 +1909,14 @@ def _growth_scan(roots, ignores, rules, state, now, window, threshold, check_tim
                     continue
                 check_time()
                 try:
+                    _checkpoint({"path": str(child)})
                     info = entry.stat(follow_symlinks=False)
                     if info.st_dev == dev and stat.S_ISDIR(info.st_mode) and not _growth_covered_by_rule(child, info, rules):
                         pending.append([str(child), dev])
                 except OSError as exc:
                     _record_hygiene_error(report["errors"], str(child), exc)
+                finally:
+                    _checkpoint({"path": str(path)})
                 progress["seen"].append(entry.name)
 
     while scan_roots:
@@ -1978,6 +1998,9 @@ def _growth_watch(hygiene, prior, now, deadline, monotonic_fn=time.monotonic, st
         progress = deepcopy(state.get("progress"))
         retry = state.get("retry", False)
         failures = state.get("worker_failures", 0)
+        # The alert spans schedules, but each scheduled pass gets a fresh
+        # retry budget even when the same provider remains unavailable.
+        attempts = 0 if start_scan else state.get("pass_failures", 0)
         deferred = list(state.get("deferred", []))
         state = {"config_hash": signature, "samples": samples, "alerts": alerts, "progress": progress}
 
@@ -1985,14 +2008,15 @@ def _growth_watch(hygiene, prior, now, deadline, monotonic_fn=time.monotonic, st
             # This branch runs in the parent: prune stale alerts above, never
             # touch the filesystem below. Allow one retry for a transient hang.
             failures += 1
+            attempts += 1
             path = failure.partial.get("path")
             report["errors"].append(str(failure))
             if path:
                 report["last_path"] = path
             if failures >= 2 and path and path not in deferred:
                 deferred.append(path)
-            state["retry"] = report["pending"] = failures < 6
-        elif start_scan or retry or (progress is not None and failures < 6):
+            state["retry"] = report["pending"] = attempts < 6
+        elif start_scan or retry or (progress is not None and attempts < 6):
             if start_scan and deferred:
                 # Recheck deferred paths on the next scheduled pass. Discard
                 # any partial totals accumulated while they were excluded.
@@ -2022,6 +2046,7 @@ def _growth_watch(hygiene, prior, now, deadline, monotonic_fn=time.monotonic, st
 
         issues = _deepest_growth_issues(alerts)
         if failures:
+            state["pass_failures"] = report["pass_failures"] = attempts
             state["worker_failures"] = report["worker_failures"] = failures
             state["deferred"] = report["deferred"] = deferred
             if failures >= 2:
@@ -2104,14 +2129,18 @@ def check_hygiene(
 
     auto_report, auto_issues = None, []
     if not check_only and hygiene_cfg.get("auto_clean"):
-        auto_report, auto_issues = _clean_pass(config, state_dir, now, monotonic_fn, statvfs_fn, ismount_fn)
+        blocked = prev_state.get("auto_blocked") if same_config else None
+        auto_report, auto_issues = _clean_pass(
+            config, state_dir, now, monotonic_fn, statvfs_fn, ismount_fn, blocked=blocked,
+        )
     start_mono = monotonic_fn() if hygiene_cfg.get("growth_watch") else None
     previous_growth = (prev_state or {}).get("growth_watch")
+    growth_limit = start_mono + max_seconds if start_mono is not None else None
 
     def finish(report, issues, state):
         growth_report, growth_issues, growth_state = None, [], None
         if hygiene_cfg.get("growth_watch"):
-            limit = start_mono + max_seconds
+            limit = growth_limit
             try:
                 growth_report, growth_issues, growth_state = _run_scan(
                     _growth_watch, limit - time.monotonic(), hygiene=hygiene_cfg, prior=previous_growth,
@@ -2130,6 +2159,15 @@ def check_hygiene(
                 state.pop("growth_watch", None)
             else:
                 state["growth_watch"] = growth_state
+        # Remember a killed cleaner for one tick without rewriting its
+        # separately locked cooldown/receipt state from the parent.
+        if not check_only and (auto_report or {}).get("blocked") != (prev_state or {}).get("auto_blocked"):
+            if state is None:
+                state = dict(prev_state)
+            if (auto_report or {}).get("blocked"):
+                state["auto_blocked"] = auto_report["blocked"]
+            else:
+                state.pop("auto_blocked", None)
         for issue in auto_issues:
             if issue["key"] == "hygiene:auto_clean_insufficient":
                 sources = "；".join(
@@ -2178,6 +2216,11 @@ def check_hygiene(
         repo_report = {"roots_scanned": 0, "known": [], "unexpected": [], "timed_out": exc.timed_out,
                        "timeout_root": "repo_roots", "errors": [str(exc)], "error_count": 1}
         repo_issues = []
+        if exc.timed_out:
+            repo_report["timeout_root"] = exc.partial.get("path", "repo_roots")
+            # The original budget was consumed in a single syscall. Keep
+            # the remaining inspections bounded and able to make progress.
+            deadline = growth_limit = monotonic_fn() + max_seconds
     # A retry uses a tick that formerly belonged to pending growth work.
     # Share the remaining budget so neither scan can starve the other.
     temp_deadline = deadline
@@ -2196,6 +2239,9 @@ def check_hygiene(
         temp_report = {"roots": [], "timed_out": exc.timed_out, "timeout_root": "temp_roots",
                        "errors": [str(exc)], "error_count": 1}
         temp_issues = []
+        if exc.timed_out:
+            temp_report["timeout_root"] = exc.partial.get("path", "temp_roots")
+            growth_limit = monotonic_fn() + max_seconds
     elapsed_seconds = round(max(0.0, monotonic_fn() - start_mono), 3)
 
     timed_out = bool(repo_report["timed_out"] or temp_report["timed_out"])
@@ -2212,6 +2258,7 @@ def check_hygiene(
         "incomplete": incomplete,
         "timed_out": timed_out,
         "elapsed_seconds": elapsed_seconds,
+        "last_path": timeout_root,
         "checked_at_utc": now_iso,
         "last_complete_at_utc": prev_complete_at if incomplete else now_iso,
         "error_count": total_error_count,
@@ -4775,7 +4822,7 @@ def run_once(
             "unexpected_repos": len(hygiene_report.get("repos", {}).get("unexpected", [])),
             "known_repos": len(hygiene_report.get("repos", {}).get("known", [])),
         }
-        for name in ("auto_clean", "growth_watch", "skipped_paths", "timed_out"):
+        for name in ("auto_clean", "growth_watch", "skipped_paths", "timed_out", "last_path"):
             if name in hygiene_report:
                 run_result["hygiene"][name] = hygiene_report[name]
     if ws_run_report is not None:
