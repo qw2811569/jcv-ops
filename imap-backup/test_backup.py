@@ -225,6 +225,173 @@ class MacExportRetry(unittest.TestCase):
         self.app.time.sleep.assert_not_called()
 
 
+class MacCollect(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        spec = importlib.util.spec_from_file_location('mac_backup', HERE / 'macos-backup.py')
+        self.app = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.app)
+        self.app.require_gate = mock.Mock()
+        self.exports, self.spool = root / 'exports', root / 'spool'
+        self.exports.mkdir(mode=0o700)
+        self.spool.mkdir(mode=0o700)
+        self.config = {'exports': self.exports, 'spool': self.spool}
+        self.number = 0
+        self.batch = self.make_batch(1)
+
+    def make_batch(self, number):
+        path = self.exports / f'batch-20261221T060000+0800-{number:08x}'
+        path.mkdir(mode=0o700)
+        (path / 'events').mkdir(mode=0o700)
+        (path / 'events/daily').mkdir(mode=0o700)
+        raw = json.dumps({'n': number}).encode()
+        event = 'daily/' + sha(raw) + '.json'
+        row = {'path': event, 'sha256': sha(raw), 'bytes': len(raw)}
+        manifest = json.dumps({'schema': 'imap.ledger-export/v1', 'date': '2026-12-21', 'files': [row]}).encode()
+        receipt = {'manifestSha256': sha(manifest), 'eventCount': 1, 'bytes': len(raw), 'sourceStable': True}
+        self.app.write_new(path / 'events' / event, raw)
+        self.app.write_new(path / 'manifest.json', manifest)
+        self.app.write_new(path / 'receipt.json', json.dumps(receipt).encode())
+        return path
+
+    def collect(self):
+        self.number += 1
+        run_id = f'20261221T060001+0800-{self.number:08x}'
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(self.app.collect(self.config, run_id), 0)
+        self.app.require_gate.assert_called_with(self.config, run_id, 'collect')
+        self.package, summary = self.app.load_package(self.config, run_id)
+        self.sealed = json.loads(out.getvalue())
+        self.assertEqual(self.sealed['status'], 'SEALED')
+        for row in summary['ledger']:
+            self.assertEqual(row['rows'], self.app.walk_batch(self.exports / row['batch'])[0])
+        return summary['ledger']
+
+    def test_new_and_unchanged_batches(self):
+        self.assertEqual(self.app.TIMEOUT, {'export': 1800, 'collect': 2700, 'push': 1200})
+        first, = self.collect()
+        self.assertEqual(first['mode'], 'copy')
+        self.assertEqual(self.sealed['copiedBytes'], first['bytes'])
+        previous = self.package / 'ledger' / self.batch.name
+        self.make_batch(2)
+        with mock.patch.object(self.app, 'clone_batch', side_effect=shutil.copytree) as clone:
+            old, new = self.collect()
+        clone.assert_called_once()
+        self.assertEqual(clone.call_args.args[0], previous)
+        self.assertEqual((old['mode'], new['mode']), ('clone', 'copy'))
+        self.assertEqual((self.sealed['clonedBatches'], self.sealed['copiedBatches']), (1, 1))
+        self.assertEqual(self.sealed['copiedBytes'], new['bytes'])
+        self.assertEqual(self.sealed['bytes'], old['bytes'] + new['bytes'])
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'APFS')
+    def test_native_clone_and_retention(self):
+        self.collect()
+        original = self.package
+        for _ in range(2):
+            self.assertEqual(self.collect()[0]['mode'], 'clone')
+            self.assertEqual(self.sealed['copiedBytes'], 0)
+        self.assertFalse(original.exists())
+        self.assertEqual(len(list(self.spool.iterdir())), self.app.KEEP_SEALED)
+
+    def test_changed_source_same_size_and_mtime(self):
+        first, = self.collect()
+        receipt = self.batch / 'receipt.json'
+        info = receipt.stat()
+        # 同長度、相同語意的合法 JSON，只有 tree sha 會變。
+        receipt.write_bytes(receipt.read_bytes().replace(b'": ', b'" :', 1))
+        self.assertEqual(receipt.stat().st_size, info.st_size)
+        os.utime(receipt, ns=(info.st_atime_ns, info.st_mtime_ns))
+        with mock.patch.object(self.app, 'clone_batch') as clone:
+            second, = self.collect()
+            self.assertEqual(second['mode'], 'copy')
+            self.assertNotEqual(first['treeSha256'], second['treeSha256'])
+            os.utime(receipt, ns=(info.st_atime_ns, info.st_mtime_ns + 10**9))
+            self.assertEqual(self.collect()[0]['mode'], 'copy')
+            clone.assert_not_called()
+
+    def test_corrupt_source_not_hidden_by_previous(self):
+        self.collect()
+        event = next((self.batch / 'events/daily').iterdir())
+        info = event.stat()
+        event.write_bytes(b'x' * info.st_size)
+        os.utime(event, ns=(info.st_atime_ns, info.st_mtime_ns))
+        with mock.patch.object(self.app, 'clone_batch') as clone:
+            with self.assertRaisesRegex(RuntimeError, 'event_hash_or_bytes'):
+                self.collect()
+            clone.assert_not_called()
+        self.assertEqual(list(self.spool.iterdir()), [self.package])
+
+    def test_clone_failure_discards_partial_copy(self):
+        self.collect()
+
+        def fail(source, target):
+            target.mkdir()
+            (target / 'junk').touch()
+            raise OSError('clone unavailable')
+
+        with mock.patch.object(self.app, 'clone_batch', side_effect=fail):
+            row, = self.collect()
+        self.assertEqual(row['mode'], 'copy')
+        self.assertEqual(self.sealed['cloneFallback'], 1)
+        self.assertEqual(self.sealed['copiedBytes'], row['bytes'])
+
+    def test_corrupt_latest_index_never_reuses_older_package(self):
+        self.collect()
+        with mock.patch.object(self.app, 'clone_batch', side_effect=shutil.copytree) as clone:
+            self.collect()
+            (self.package / 'collect.json').write_bytes(b'{')
+            clone.reset_mock()
+            self.assertEqual(self.collect()[0]['mode'], 'copy')
+            clone.assert_not_called()
+
+    def test_legacy_index_and_wrong_manifest_hash_are_not_candidates(self):
+        self.collect()
+        for key in ('sourceMetadataSha256', 'manifestSha256'):
+            index = self.package / 'collect.json'
+            summary = json.loads(index.read_bytes())
+            if key == 'sourceMetadataSha256':
+                del summary['ledger'][0][key]
+            else:
+                summary['ledger'][0][key] = '0' * 64
+            index.write_text(json.dumps(summary))
+            with mock.patch.object(self.app, 'clone_batch') as clone:
+                self.assertEqual(self.collect()[0]['mode'], 'copy')
+                clone.assert_not_called()
+
+    def test_symlink_in_previous_is_not_followed(self):
+        self.collect()
+        receipt = self.package / 'ledger' / self.batch.name / 'receipt.json'
+        receipt.unlink()
+        receipt.symlink_to(self.batch / 'receipt.json')
+        with mock.patch.object(self.app, 'clone_batch') as clone:
+            self.assertEqual(self.collect()[0]['mode'], 'copy')
+            clone.assert_not_called()
+
+    def test_bad_previous_content_forces_full_copy(self):
+        second = self.make_batch(2)
+        self.collect()
+        (self.package / 'ledger' / second.name / 'receipt.json').write_bytes(b'{}')
+        with mock.patch.object(self.app, 'clone_batch', side_effect=shutil.copytree):
+            self.assertEqual([r['mode'] for r in self.collect()], ['copy', 'copy'])
+        self.assertEqual(self.sealed['clonedBatches'], 0)
+        self.assertEqual(self.sealed['cloneFallback'], 1)
+
+    def test_source_changed_during_clone_aborts(self):
+        self.collect()
+
+        def change(source, target):
+            shutil.copytree(source, target)
+            (self.batch / 'receipt.json').write_bytes(b'{}')
+
+        with mock.patch.object(self.app, 'clone_batch', side_effect=change):
+            with self.assertRaisesRegex(RuntimeError, 'source_changed'):
+                self.collect()
+        self.assertEqual(list(self.spool.iterdir()), [self.package])
+
+
 class Case(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix='p4-backup-')

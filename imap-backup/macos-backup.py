@@ -78,7 +78,7 @@ SCHEMAS = {SCHEMA_V1, SCHEMA_V2}
 CONFIG_KEYS = {'schema', 'exports', 'data', 'ledger', 'mounts', 'spool', 'state', 'lock', 'key', 'knownHosts',
                'remote', 'dailyGate'}
 V2_OPTIONAL_KEYS = {'exportRetryDelay'}
-TIMEOUT = {'export': 30 * 60, 'collect': 20 * 60, 'push': 20 * 60}
+TIMEOUT = {'export': 30 * 60, 'collect': 45 * 60, 'push': 20 * 60}
 KINDS = ('adoption', 'adoption-intent', 'adoption-link', 'prediction', 'reconciliation',
          'coverage', 'daily', 'failure', 'snapshot', 'outbox-completed', 'measurement')
 AUXILIARY_DIRS = ('runs/ledger-adoptions', 'runs/ledger-failures')
@@ -1343,6 +1343,89 @@ def export_stage(config, run_id):
 
 # ---- collect：收集帳號，無網路，只寫 spool -----------------------------------
 
+def package_index(package, run_id):
+    for directory in (package, package / 'ledger'):
+        require(stat.S_ISDIR(os.lstat(directory).st_mode), 'package_missing')
+    summary = json.loads(read_small(package / 'collect.json', 16 * 1024 * 1024), object_pairs_hook=unique)
+    require(summary.get('schema') == COLLECT_SCHEMA and summary.get('runId') == run_id, 'stale_or_foreign_package')
+    require(summary.get('daily') is None and summary.get('dailyMode') == 'disabled', 'collect_schema')
+    names = [b['batch'] for b in summary['ledger']]
+    require(names == sorted(set(names)) and all(BATCH.fullmatch(n) for n in names), 'collect_schema')
+    require(sorted(os.listdir(package)) == ['collect.json', 'ledger'], 'package_unexpected_entries')
+    require(sorted(os.listdir(package / 'ledger')) == names, 'package_unexpected_entries')
+    return summary
+
+
+def previous_batches(spool):
+    """只把最新封存當候選。舊格式沒有來源 mtime 摘要，升級首輪完整複製。"""
+    latest = max((p for p in spool.iterdir() if p.name.startswith('run-')), default=None)
+    if latest is None or not RUN.fullmatch(latest.name[4:]):
+        return {}
+    try:
+        ledger = package_index(latest, latest.name[4:])['ledger']
+        for row in ledger:
+            for key in ('treeSha256', 'manifestSha256', 'sourceMetadataSha256'):
+                require(re.fullmatch('[0-9a-f]{64}', row[key]), 'collect_schema')
+        return {row['batch']: (latest / 'ledger' / row['batch'], row) for row in ledger}
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
+        return {}
+
+
+def clone_batch(source, target):
+    clone = getattr(ctypes.CDLL(None, use_errno=True), 'clonefile', None) if darwin() else None
+    if clone is None:
+        raise OSError('clonefile unavailable')
+    # CLONE_NOFOLLOW_ANY：連中間路徑也不跟隨符號連結。
+    if clone(os.fsencode(source), os.fsencode(target), 0x0008) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+
+
+class BadSeal(Exception):
+    """上一份封存損壞，本輪全部改從來源複製。"""
+
+
+def clone_verified(previous, target, rows, directories, owner):
+    try:
+        # 先擋連結、非一般檔、超界與錯誤權限，再讓核心遞迴 clone。
+        walk_batch(previous, owner, read=False)
+        try:
+            clone_batch(previous, target)
+        except OSError:
+            if os.path.lexists(target):
+                shutil.rmtree(target)
+            return False
+        cloned, _, dirs, _ = walk_batch(target, owner)
+        # 直接比完整的 path → (sha256, bytes) 與目錄集合，包含 manifest、receipt。
+        require(cloned == rows and dirs == directories, 'clone_changed')
+        return True
+    except (OSError, RuntimeError) as error:
+        raise BadSeal from error
+
+
+def collect_batch(source, target, owner, previous, spool_owner):
+    rows, raws, directories, before = walk_batch(source, owner, None if previous else target)
+    validate(rows, raws, directories)
+    # stamp 的 size、mtime_ns；不要拿封存檔案的寫入時間當來源時間。
+    metadata = [(path, before[path][5], before[path][6]) for path in sorted(rows)]
+    row = {'batch': source.name, 'files': len(rows), 'bytes': sum(r[1] for r in rows.values()),
+           'treeSha256': tree_sha(rows), 'manifestSha256': rows['manifest.json'][0],
+           'sourceMetadataSha256': sha(json.dumps(metadata).encode())}
+    mode, fallback = 'copy', False
+    if previous:
+        path, saved = previous
+        if all(saved.get(key) == value for key, value in row.items()):
+            if clone_verified(path, target, rows, directories, spool_owner):
+                mode = 'clone'
+            else:
+                fallback = True
+        if mode == 'copy':
+            copied, _, dirs, versions = walk_batch(source, owner, target)
+            require(versions == before and copied == rows and dirs == directories, 'source_changed')
+    require(before == walk_batch(source, owner, read=False)[3], 'source_changed')
+    return dict(row, mode=mode), fallback
+
+
 def collect(config, run_id):
     require(RUN.fullmatch(run_id), 'bad_run_id')
     require_gate(config, run_id, 'collect')
@@ -1362,22 +1445,32 @@ def collect(config, run_id):
         root = os.lstat(exports)
         require(stat.S_ISDIR(root.st_mode) and stat.S_IMODE(root.st_mode) == 0o700, 'export_root_permissions')
         owner = (root.st_uid, root.st_gid)
-        os.mkdir(partial / 'ledger', 0o700)
+        names = []
         for name in sorted(os.listdir(exports)):
             if not name.startswith('batch-'):
                 if name.startswith(('.pending-', '.partial-')):
                     summary['skipped'].append(name)
                 continue
             require(BATCH.fullmatch(name), 'invalid_batch_name:' + name[:80])
+            names.append(name)
+        previous = previous_batches(spool)
+        ledger = partial / 'ledger'
+        fallbacks = 0
+        for candidates in (previous, {}):
+            os.mkdir(ledger, 0o700)
             try:
-                rows, raws, directories, before = walk_batch(exports / name, owner, partial / 'ledger' / name)
-                after = walk_batch(exports / name, owner, read=False)[3]
-                require(before == after, 'source_changed')
-                validate(rows, raws, directories)
+                for name in names:
+                    row, fallback = collect_batch(exports / name, ledger / name, owner, candidates.get(name),
+                                                  (info.st_uid, info.st_gid))
+                    summary['ledger'].append(row)
+                    fallbacks += int(fallback)
+                break
+            except BadSeal:
+                fallbacks += 1
+                shutil.rmtree(ledger)
+                summary['ledger'].clear()
             except (RuntimeError, OSError, ValueError, KeyError, TypeError, AttributeError) as error:
                 raise RuntimeError(reason(error) + ':' + name)
-            summary['ledger'].append({'batch': name, 'files': len(rows), 'bytes': sum(r[1] for r in rows.values()),
-                                      'treeSha256': tree_sha(rows), 'manifestSha256': rows['manifest.json'][0]})
         write_new(partial / 'collect.json', (json.dumps(summary, indent=2) + '\n').encode())
         os.chmod(partial, 0o700)
         rename_new(partial, spool / ('run-' + run_id))
@@ -1387,7 +1480,10 @@ def collect(config, run_id):
     sealed = sorted(p for p in spool.iterdir() if p.name.startswith('run-') and p.name != 'run-' + run_id)
     for old in sealed[:max(0, len(sealed) - (KEEP_SEALED - 1))]:
         shutil.rmtree(old)
+    copied = [row for row in summary['ledger'] if row['mode'] == 'copy']
     emit({'phase': 'collect', 'status': 'SEALED', 'runId': run_id, 'batches': len(summary['ledger']),
+          'clonedBatches': len(summary['ledger']) - len(copied), 'copiedBatches': len(copied),
+          'copiedBytes': sum(b['bytes'] for b in copied), 'cloneFallback': fallbacks,
           'bytes': sum(b['bytes'] for b in summary['ledger']), 'skipped': summary['skipped'], 'dailyMode': 'disabled'})
     return 0
 
@@ -1655,15 +1751,7 @@ def git_blob(path, size, form):
 def load_package(config, run_id):
     """只讀本輪封存包；結構封閉，每批重跑同一份契約，樹雜湊要跟 collect.json 相同。"""
     package = config['spool'] / ('run-' + run_id)
-    info = os.lstat(package)
-    require(stat.S_ISDIR(info.st_mode), 'package_missing')
-    summary = json.loads(read_small(package / 'collect.json', 16 * 1024 * 1024), object_pairs_hook=unique)
-    require(summary.get('schema') == COLLECT_SCHEMA and summary.get('runId') == run_id, 'stale_or_foreign_package')
-    require(summary.get('daily') is None and summary.get('dailyMode') == 'disabled', 'collect_schema')
-    names = [b['batch'] for b in summary['ledger']]
-    require(names == sorted(set(names)) and all(BATCH.fullmatch(n) for n in names), 'collect_schema')
-    require(sorted(os.listdir(package)) == ['collect.json', 'ledger'], 'package_unexpected_entries')
-    require(sorted(os.listdir(package / 'ledger')) == names, 'package_unexpected_entries')
+    summary = package_index(package, run_id)
     for row in summary['ledger']:
         rows, raws, directories, _ = walk_batch(package / 'ledger' / row['batch'])
         manifest = validate(rows, raws, directories)
