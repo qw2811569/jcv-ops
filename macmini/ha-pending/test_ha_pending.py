@@ -830,6 +830,47 @@ class ProdCheckTests(unittest.TestCase):
                 self.assertIn("正式機檢查設定讀不到", self._cli())
                 self.assertEqual(self._report()["abnormal"], 1)
 
+    def test_podcast_outputs_override_old_checks_and_keep_pending_separate(self):
+        payload = self._payload("ok", "ok")
+        payload["repo"] = "jcv-podcast"
+        payload["items"][0]["id"] = "postclose"
+        payload["items"][1]["id"] = "research-brief"
+        self._configure(**{"jcv-podcast": self._script(f"print(json.dumps({payload!r}))")})
+        path = self.root / "grid.json"
+        cells = {str(i): dict(name=f"產出{i}", status="not_due", path=f"ep83/{i}.json",
+                              produced_at=None, deadline="2026-12-23T18:30:00+08:00", reason=None)
+                 for i in range(1, 19)}
+        cells["11"].update(status="not_applicable")
+        cells["13"].update(status="undefined", deadline=None)
+        grid = {"schema": "jcv.podcast-grid/v1", "checked_at": datetime.now(TZ_TAIPEI).isoformat(),
+                "episodes": {"ep83": {"cells": cells}}}
+        with mock.patch.object(hp, "PODCAST_GRID", path):
+            path.write_text(json.dumps(grid))
+            result = self._report()["repos"][0]
+            self.assertEqual(result["status"], "pending")
+            self.assertEqual(result["total"], 18)
+            self.assertTrue(result["items"][0]["name"].startswith("排程有沒有跑"))
+            self.assertNotIn("research-brief", [item["id"] for item in result["items"]])
+            text = self._cli()
+            self.assertIn("正常 1；待判定 17", text)
+            self.assertIn("未到期", text)
+            self.assertIn("期限待 t11 確認", text)
+            self.assertNotIn("全部正常", text)
+            cells["3"].update(status="missing", reason="檔案缺漏")
+            path.write_text(json.dumps(grid))
+            self.assertIn("EP83 產出3｜缺產出", self._cli())
+            self.assertEqual(self._report()["abnormal"], 1)
+            grid["checked_at"] = (datetime.now(TZ_TAIPEI) - timedelta(minutes=46)).isoformat()
+            path.write_text(json.dumps(grid))
+            self.assertIn("45 分鐘", self._cli())
+
+    def test_bad_grid_and_failed_schedule_are_visible_together(self):
+        self._configure(**{"jcv-podcast": self._script("print('bad')")})
+        with mock.patch.object(hp, "PODCAST_GRID", self.root / "grid.json"):
+            text = self._cli()
+            self.assertIn("grid.json 讀不到", text)
+            self.assertIn("jcv-podcast 檢查失敗", text)
+
     def test_example_lists_five_inactive_repos(self):
         self.config = HERE / "prod-checks.example.json"
         with mock.patch.object(subprocess, "Popen", side_effect=AssertionError):
