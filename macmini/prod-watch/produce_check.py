@@ -154,12 +154,14 @@ def _received(root, pattern, number):
             continue
         if not isinstance(receipt, dict):
             raise ValueError("收件記錄格式錯誤")
-        if receipt.get("complete") is not True:
+        if receipt.get("complete") is False:
             continue
+        if receipt.get("complete") is not True:
+            raise ValueError("缺完整收件標記")
         _identity(receipt, number)
-        if receipt.get("revision") != revision:
+        if type(receipt.get("revision")) is not int or receipt["revision"] != revision:
             raise ValueError("收件版號不符")
-        return parent / pattern.name, receipt, revisions[0], hashlib.sha256(raw).hexdigest()
+        return parent / pattern.name, receipt, hashlib.sha256(raw).hexdigest()
     raise ValueError("尚無完整收件記錄")
 
 
@@ -186,7 +188,7 @@ def _validate(doc, index, number, draft):
             raise ValueError("缺版本紀錄，預檢沒記錄檢查的是哪一版稿（缺 SHA）")
         if not _matches(checked.get("episode"), number):
             raise ValueError("預檢集號不符")
-        if checked.get("revision") != draft["latest_revision"] or draft["revision"] != draft["latest_revision"]:
+        if type(checked.get("revision")) is not int or checked["revision"] != draft["revision"]:
             raise ValueError("未檢查最新 rK 稿件")
         if checked[SCRIPT_SHA] != draft["sha256"]:
             raise ValueError("稿件 SHA 與最新稿不符")
@@ -200,7 +202,7 @@ def _validate(doc, index, number, draft):
 def _inspect(root, path, index, number, draft):
     receipt = None
     if index in (12, 13):
-        path, receipt, latest, receipt_sha = _received(root, path, number)
+        path, receipt, receipt_sha = _received(root, path, number)
     raw, modified = _read(root, path)
     digest = hashlib.sha256(raw).hexdigest()
     doc = {}
@@ -228,7 +230,7 @@ def _inspect(root, path, index, number, draft):
         raise ValueError("預檢早於收稿")
     result = dict(path=str(path), bytes=len(raw), sha256=digest, produced_at=stamp.isoformat(), time_source=source)
     if receipt:
-        result.update(revision=receipt["revision"], latest_revision=latest, receipt_sha256=receipt_sha)
+        result.update(revision=receipt["revision"], receipt_sha256=receipt_sha)
     return result
 
 
