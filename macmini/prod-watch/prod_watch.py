@@ -4640,16 +4640,20 @@ def _produce_scan(root, now, deadlines):
 def _record_first_outputs(grid, previous):
     """A later rewrite is not proof that this episode first arrived late.
 
-    Keep only verified mtime observations, never fill a missing cell from
+    Keep only verified observations, never fill a missing cell from
     history. Preserve the current file fingerprint separately in the grid.
     """
-    observed = previous.setdefault("first_mtime", {})
+    observed = previous.setdefault("first_outputs", {})
     for episode, row in grid["episodes"].items():
         for index, cell in row["cells"].items():
-            if cell["time_source"] != "mtime" or index in ("12", "13", "14"):
+            if not cell["produced_at"] or index in ("12", "13"):
                 continue
             key = f"{episode}:{index}"
-            evidence = {k: cell[k] for k in ("produced_at", "path", "sha256", "bytes")}
+            if index == "14":
+                # A scheduled recheck may replace latest.json. A new script
+                # or revision must earn its own proof within its own window.
+                key += f":{cell['draft_revision']}:{cell['draft_sha256']}:{cell['deadline']}"
+            evidence = {k: cell[k] for k in ("produced_at", "time_source", "path", "sha256", "bytes")}
             first = observed.get(key)
             if not first or first["path"] != cell["path"] or first["produced_at"] >= cell["produced_at"]:
                 observed[key] = evidence
@@ -4712,10 +4716,10 @@ def _produce_state(state_dir):
             if (not isinstance(saved, dict) or type(saved.get("baseline")) is not int
                     or type(saved.get("generation", 0)) is not int
                     or not isinstance(saved.get("sent"), dict)
-                    or not isinstance(saved.get("first_mtime", {}), dict)):
+                    or not isinstance(saved.get("first_outputs", {}), dict)):
                 raise ValueError
-            for record in saved.get("first_mtime", {}).values():
-                if (not isinstance(record, dict) or set(record) != {"path", "produced_at", "sha256", "bytes"}
+            for record in saved.get("first_outputs", {}).values():
+                if (not isinstance(record, dict) or set(record) != {"path", "produced_at", "time_source", "sha256", "bytes"}
                         or not isinstance(record["produced_at"], str)):
                     raise ValueError
             snapshots.append(saved)

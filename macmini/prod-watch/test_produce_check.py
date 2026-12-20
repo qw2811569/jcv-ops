@@ -141,6 +141,41 @@ class GridTests(unittest.TestCase):
             return watch._produce_watch({}, self.state, at("23T19:00"), options.get("check_only", False),
                                         options.get("no_notify", False), self.dispatch)
 
+    def test_same_draft_recheck_preserves_first_check_but_new_revision_or_sha_resets(self):
+        path = "data/recording-preflight/ep83/latest.json"
+        record = self.receive(0, b"original")
+        self.write(path, {"checked_draft": record})
+        self.cycle(no_notify=True)
+        self.write(path, {"checked_draft": dict(record, checked_at=at("23T18:30").isoformat())})
+        self.cycle()
+        self.assertNotIn("錄音前檢查", self.dispatch.call_args.args[0])
+        cell = json.loads((self.state / "grid.json").read_text())["episodes"]["ep83"]["cells"]["14"]
+        self.assertEqual(cell["status"], "ok")
+        self.assertEqual(cell["produced_at"], at("23T17:15").isoformat())
+        self.assertEqual(cell["current"]["produced_at"], at("23T18:30").isoformat())
+
+        for rev, script in ((1, b"original"), (0, b"changed")):
+            if rev == 0:
+                self.write("data/drive-received/ep83/r1/receipt.json", {"complete": False})
+            latest = self.receive(rev, script)
+            self.write(path, {"checked_draft": dict(latest, checked_at=at("23T18:30").isoformat())})
+            _, issues = self.cycle()
+            self.assertIn("produce:ep83:14", [issue["key"] for issue in issues])
+        self.write(path, {"checked_draft": record})
+        self.cycle()
+        cell = json.loads((self.state / "grid.json").read_text())["episodes"]["ep83"]["cells"]["14"]
+        self.assertEqual(cell["status"], "missing")
+
+    def test_earlier_verified_content_survives_later_regeneration(self):
+        path = "ep83/sector-board.json"
+        self.write(path, {"rows": [1], "window": {"fetched_at": at("23T16:00").isoformat()}})
+        self.cycle(no_notify=True)
+        self.write(path, {"rows": [2], "window": {"fetched_at": at("23T18:50").isoformat()}})
+        self.cycle()
+        self.assertNotIn("族群榜", self.dispatch.call_args.args[0])
+        cell = json.loads((self.state / "grid.json").read_text())["episodes"]["ep83"]["cells"]["5"]
+        self.assertEqual((cell["status"], cell["time_source"]), ("ok", "content"))
+
     def test_batch_baseline_delivery_retry_and_late_recovery(self):
         self.cycle(check_only=True)
         self.assertFalse(self.state.exists())

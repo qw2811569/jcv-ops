@@ -308,6 +308,7 @@ def _cell(root, index, number, slot, air, now, draft, deadlines):
                 cell.update(status="missing", reason="最新稿或收件記錄無法核對", check_error=True)
                 return cell
             cell["draft_revision"] = draft["revision"]
+            cell["draft_sha256"] = draft["sha256"]
         due = (datetime.fromisoformat(draft["produced_at"]) + timedelta(minutes=15)
                if draft["produced_at"] else None)
     else:

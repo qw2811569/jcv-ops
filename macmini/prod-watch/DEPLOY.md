@@ -560,5 +560,5 @@ PY
 
 每輪在獨立子程序檢查 EP77 起到台北明天的實際產出，上限 28 秒加 2 秒回傳時間。正式根唯讀。外部設定未指定 `produce_check` 時預設啟用。`produce_check.deadlines` 採相對播出日的「日數 HH:MM」，預設值見 config.json。第 10 項用 17:15 判定，19:15 記作最後期限。第 11、13 項的 `pending_definition` 表示尚無期限。
 
-- `state_dir/grid.json` 以 `episodes.epN.cells` 儲存各項，路徑見報告的 `produce_check.path`。時間優先用產出內容，其次用 mtime。曾驗到同一路徑有效產出的 mtime，重寫後仍保留先前證據，另在 `current` 列現檔資料。檔案遺失或已不合格仍報缺。第 12 項看首份完整收稿，第 14 項重核最新版。
-- `produce-state.json` 保存首次驗到的 mtime 證據、通知基準線及已送狀態。副本 `produce-state-backup.json` 與主檔取最新有效版本，單檔損壞時保留損壞檔、沿用另一份，仍會驗收並依錯誤種類和集號通知。EP82 以前含 EP82 不送舊缺口。缺件補上時只通知一次，超過 Telegram 長度的完整行留待下一輪。`--no-notify` 不消耗通知，`--check-only` 不寫檔。
+- `state_dir/grid.json` 以 `episodes.epN.cells` 儲存各項，路徑見報告的 `produce_check.path`。時間優先用產出內容，其次用 mtime。曾驗到同一路徑的有效產出，重寫後仍保留先前證據，另在 `current` 列現檔資料。檔案遺失或已不合格仍報缺。第 12 項看首份完整收稿，第 14 項重核最新版。同一版稿定時重檢保留首次合格時間，版號、稿件 SHA 或收件期限改變就重新判定。
+- `produce-state.json` 保存首次驗到的產出證據、通知基準線及已送狀態。副本 `produce-state-backup.json` 與主檔取最新有效版本，單檔損壞時保留損壞檔、沿用另一份，仍會驗收並依錯誤種類和集號通知。EP82 以前含 EP82 不送舊缺口。缺件補上時只通知一次，超過 Telegram 長度的完整行留待下一輪。`--no-notify` 不消耗通知，`--check-only` 不寫檔。
