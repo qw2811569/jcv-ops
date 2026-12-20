@@ -66,7 +66,7 @@ class GridTests(unittest.TestCase):
         self.write("ep83/editorial-intake.late-start.json", {"episode": "EP83", "candidate_union": [1], "captured_at": "2026-12-23T08:00:00Z"})
         self.write("ep83/recording-market-pack.json", {"episode": 83, "rows": [1], "fetched_at": "2026-12-23 16:01:00"})
         self.write("ep83/sector-board.json", {"rows": [1], "window": {"fetched_at": "2026-12-23 18:30:01"}})
-        self.write("ep83/cowork/brief.research.json", {"episode_number": 83, "required_inputs": ["source"]})
+        self.write("ep83/cowork/brief.research.json", {"episode_number": 83, "required_inputs": ["source"], "task": {"goal": "demo", "required_sections": ["one"]}})
         self.write("data/industry-map-series-state.json", {"episodes": [{"episode": "ep81"}]})
         cells = self.grid()["ep83"]["cells"]
         self.assertEqual(cells["1"]["status"], "late")
@@ -210,12 +210,43 @@ class GridTests(unittest.TestCase):
         self.write("episode-registry.json", self.registry)
         self.cycle()
         msg = self.dispatch.call_args.args[0]
-        self.assertIn("registry 有 1 筆", msg)
+        self.assertIn("EP84 registry", msg)
         self.assertIn("EP83", msg)
         state = self.state / "produce-state.json"
         state.write_text("{")
         self.cycle()
+        self.assertIn("通知紀錄讀取失敗", self.dispatch.call_args.args[0])
+        self.assertNotIn("EP83", self.dispatch.call_args.args[0])
+        self.cycle()
+        self.assertEqual(self.dispatch.call_count, 2)
         self.assertEqual(state.read_text(), "{")
+        self.assertEqual(len(json.loads((self.state / "grid.json").read_text())["episodes"]["ep83"]["cells"]), 18)
+
+
+    def test_empty_nested_payload_is_not_an_output(self):
+        for delta in ({"rows": []}, {"status": "ready"}, {"twse": None}, {"rows": [{"status": "ok"}]}):
+            self.write("ep83/editorial-intake.postclose-delta.json", {"market_delta": delta})
+            self.assertEqual(self.grid()["ep83"]["cells"]["2"]["status"], "missing")
+        self.write("ep83/editorial-intake.postclose-delta.json", {
+            "market_delta": {"rows": [{"market": "demo", "date": "2026-12-23", "index_close": 1}]}})
+        self.write("ep84/reveal-daily.json", {"series": {"demo": [], "status": "ok"}})
+        cells = self.grid(deadlines={"11": "0 16:30"})
+        self.assertEqual(cells["ep83"]["cells"]["2"]["status"], "ok")
+        self.assertEqual(cells["ep84"]["cells"]["11"]["status"], "missing")
+
+    def test_checker_alert_keys_distinguish_causes_episodes_and_baseline(self):
+        state = {"sent": {}, "baseline": 82}
+        grid = {"episodes": {"ep83": {"cells": {}}}, "errors": {
+            "receipt:ep82": "historical", "receipt:ep83": "current"}}
+        _, changes = watch._produce_events(grid, state)
+        self.assertEqual(set(changes), {"checker:receipt:ep83"})
+        state["sent"]["checker:receipt:ep83"] = "error"
+        grid["errors"]["receipt:ep84"] = "new"
+        _, changes = watch._produce_events(grid, state)
+        self.assertEqual(set(changes), {"checker:receipt:ep84"})
+        for error in ("timeout", "storage", "worker"):
+            _, changes = watch._produce_events({"errors": {error: "failed"}}, state)
+            self.assertEqual(set(changes), {"checker:" + error})
 
     def test_delivery_limit_only_records_complete_lines(self):
         with mock.patch.object(watch, "MAX_TELEGRAM_TEXT", 150):
@@ -230,7 +261,7 @@ class GridTests(unittest.TestCase):
     def test_worker_hard_timeout_alerts(self):
         with mock.patch.object(watch, "PRODUCE_SCAN_SECONDS", 0), mock.patch.object(watch, "SCAN_GRACE_SECONDS", 0):
             report, issues = self.cycle()
-        self.assertEqual(issues[0]["key"], "produce:checker")
+        self.assertEqual(issues[0]["key"], "produce:checker:timeout")
         self.assertEqual(report["error"], "逾時")
         self.assertIn("逾時", self.dispatch.call_args.args[0])
 

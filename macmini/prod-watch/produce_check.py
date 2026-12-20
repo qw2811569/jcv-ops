@@ -169,9 +169,9 @@ def _received(root, pattern, number, latest):
 
 # Producer payloads, not timestamps or schema labels, establish non-emptiness.
 DATA_FIELDS = {
-    1: ("candidate_union", list), 2: ("market_delta", dict), 3: ("required_inputs", list),
+    1: ("candidate_union", list), 3: ("required_inputs", list),
     4: ("rows", list), 5: ("rows", list), 8: ("evidence", list),
-    11: ("series", dict), 17: ("candidates", list), 18: ("candidates", list),
+    17: ("candidates", list), 18: ("candidates", list),
 }
 
 
@@ -181,6 +181,22 @@ def _validate(doc, index, number, draft, late_start):
         key, kind = DATA_FIELDS[data_index]
         if not isinstance(doc.get(key), kind) or not any(doc[key]):
             raise ValueError(f"缺少有效資料 {key}")
+    if data_index == 2:
+        delta = doc.get("market_delta")
+        rows = delta.get("rows") if isinstance(delta, dict) else None
+        if not isinstance(rows, list) or not any(isinstance(row, dict) and row.get("date") and
+                                                 row.get("market") and row.get("index_close") for row in rows):
+            raise ValueError("缺盤後行情 market_delta.rows")
+    if index == 3:
+        task = doc.get("task")
+        if not isinstance(task, dict) or not task.get("goal") or not task.get("required_sections"):
+            raise ValueError("缺研究任務內容")
+    if index == 11:
+        series = doc.get("series")
+        if not isinstance(series, dict) or not any(
+                isinstance(row, dict) and row.get("date") and row.get("open") and row.get("close")
+                for rows in series.values() if isinstance(rows, list) for row in rows):
+            raise ValueError("缺逐日資料 series")
     if index == 9:
         for key in ("json", "md"):
             if not isinstance(doc.get(key), dict) or not doc[key].get("sha256") or not doc[key].get("bytes"):
@@ -349,10 +365,10 @@ def build_grid(root, now, deadlines=None):
     if not isinstance(entries, dict) or not entries:
         raise ValueError("registry 缺 episodes")
     episodes = {}
-    invalid = 0
+    errors = {}
     for key, entry in entries.items():
         if not re.fullmatch(r"ep[1-9][0-9]*", key):
-            invalid += 1
+            errors["registry-key"] = "registry 集號格式錯誤"
             continue
         number = int(key[2:])
         if number < 77:
@@ -368,7 +384,7 @@ def build_grid(root, now, deadlines=None):
             if slot not in ("wed", "fri"):
                 raise ValueError
         except (ValueError, TypeError, KeyError):
-            invalid += 1
+            errors["registry:" + key] = f"{key.upper()} registry 集數資料無效"
             continue
         cells = {}
         for index in ITEMS:
@@ -377,12 +393,9 @@ def build_grid(root, now, deadlines=None):
     if not episodes:
         raise ValueError("registry 缺 EP77 起應檢集數")
     grid = dict(schema="jcv.podcast-grid/v1", checked_at=now.isoformat(), episodes=episodes)
-    errors = []
-    if invalid:
-        errors.append(f"registry 有 {invalid} 筆集數資料無效")
     for key, row in episodes.items():
         if row["cells"]["14"].get("check_error"):
-            errors.append(f"{key.upper()} 錄音前檢查無法取得最新完整稿時間")
+            errors["receipt:" + key] = f"{key.upper()} 錄音前檢查無法核對 data/drive-received/{key}/r*/receipt.json 或稿件，期限無法起算"
     if errors:
-        grid["error"] = "、".join(errors[:5])
+        grid["errors"] = errors
     return grid

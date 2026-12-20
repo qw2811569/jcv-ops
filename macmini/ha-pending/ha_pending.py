@@ -1415,9 +1415,10 @@ def _podcast_items():
                 })
         if not items:
             raise ValueError
-        if "error" in grid:
+        if grid.get("errors"):
+            reasons = "、".join(list(grid["errors"].values())[:5])
             items.append(dict(id="grid-error", name="Podcast 產出驗收", status="read_error", latest=None,
-                              expected=None, detail="部分集數無法驗收，請查 registry"))
+                              expected=None, detail=_prod_text(reasons)[:200]))
         return items
     except (ValueError, TypeError, AttributeError, KeyError, OSError, RecursionError):
         return [dict(id="grid-error", name="Podcast 產出驗收", status="read_error", latest=None,

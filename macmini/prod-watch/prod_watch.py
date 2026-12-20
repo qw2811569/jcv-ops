@@ -4664,15 +4664,21 @@ def _produce_events(grid, previous):
     issues = []
     changes = {}
     sent = previous["sent"]
-    if "error" in grid:
-        reason = grid["error"]
-        issues.append(make_issue("produce:checker", "produce", "Podcast 驗收器錯誤", reason))
-        if not sent.get("checker"):
-            changes["checker"] = ("error", f"驗收器錯誤，請查 SSD、registry 與驗收程式（{reason}）")
-        if not grid.get("episodes"):
-            return issues, changes
-    elif sent.get("checker"):
-        changes["checker"] = (None, "驗收器已恢復")
+    active = set()
+    for code, reason in grid.get("errors", {}).items():
+        episode = code.partition(":")[2]
+        if episode and int(episode[2:]) <= previous["baseline"]:
+            continue
+        key = "checker:" + code
+        active.add(key)
+        issues.append(make_issue("produce:" + key, "produce", "Podcast 驗收器錯誤", reason))
+        if not sent.get(key):
+            changes[key] = ("error", f"驗收器錯誤，{reason}")
+    if not grid.get("episodes"):
+        return issues, changes
+    for key in sent:
+        if key.startswith("checker:") and key not in active:
+            changes[key] = (None, f"驗收器已恢復（{key[8:]}）")
     for episode, row in grid["episodes"].items():
         if int(episode[2:]) <= previous["baseline"]:
             continue
@@ -4694,51 +4700,77 @@ def _produce_events(grid, previous):
     return issues, changes
 
 
+def _produce_state(state_dir):
+    """A corrupt notification snapshot must neither erase history nor stop scans."""
+    snapshots, writable, faults = [], [], {}
+    for name in ("produce-state.json", "produce-state-backup.json"):
+        path = state_dir / name
+        try:
+            if not stat.S_ISREG(path.lstat().st_mode):
+                raise ValueError
+            saved = read_regular_json(path, 16 * 1024 * 1024)
+            if (not isinstance(saved, dict) or type(saved.get("baseline")) is not int
+                    or type(saved.get("generation", 0)) is not int
+                    or not isinstance(saved.get("sent"), dict)
+                    or not isinstance(saved.get("first_mtime", {}), dict)):
+                raise ValueError
+            for record in saved.get("first_mtime", {}).values():
+                if (not isinstance(record, dict) or set(record) != {"path", "produced_at", "sha256", "bytes"}
+                        or not isinstance(record["produced_at"], str)):
+                    raise ValueError
+            snapshots.append(saved)
+        except FileNotFoundError:
+            pass
+        except (ValueError, OSError, RecursionError):
+            faults[name] = f"通知紀錄讀取失敗 {name}"
+            continue  # preserve the damaged file for diagnosis
+        writable.append(path)
+    if not writable:
+        # Both copies are damaged. Preserve the originals before rebuilding.
+        writable = [state_dir / "produce-state-backup.json"]
+    previous = max(snapshots, key=lambda s: s.get("generation", 0),
+                   default={"baseline": PRODUCE_BASELINE, "sent": {}})
+    return previous, writable, faults
+
+
+def _scan_failure(exc):
+    if isinstance(exc, _ScanFailed):
+        if exc.timed_out:
+            return "timeout", "逾時"
+        if "Podcast SSD" in str(exc):
+            return "storage", "SSD 或 registry 讀取失敗"
+        if "registry" in str(exc):
+            return "registry", "registry 格式錯誤或缺少應檢集數"
+    return "worker", f"巡檢程序失敗（{type(exc).__name__}）"
+
+
 def _produce_watch(config, state_dir, now, check_only, no_notify, dispatch):
     settings = config.get("produce_check", {})
     if isinstance(settings, dict) and settings.get("enabled") is False:
         return {"enabled": False}, []
     path = state_dir / "grid.json"
-    state_path = state_dir / "produce-state.json"
     report = {"path": str(path)}
-    previous = {"baseline": PRODUCE_BASELINE, "sent": {}}
     started = time.monotonic()
-    state_read = False
+    previous, writable, faults = _produce_state(state_dir)
     try:
-        try:
-            saved = read_regular_json(state_path, 16 * 1024 * 1024)
-        except FileNotFoundError:
-            pass
-        else:
-            if not isinstance(saved, dict) or not isinstance(saved.get("sent"), dict) or type(saved.get("baseline")) is not int:
-                raise ValueError("invalid produce state")
-            previous = saved
-        state_read = True
         grid = _run_scan(_produce_scan, PRODUCE_SCAN_SECONDS, root=PODCAST_ROOT, now=now,
                          deadlines=settings.get("deadlines", {}))
         report["episodes"] = len(grid["episodes"])
         _record_first_outputs(grid, previous)
     except Exception as exc:
-        if not state_read:
-            reason = "通知紀錄讀取失敗"
-        elif isinstance(exc, _ScanFailed):
-            reason = "逾時" if exc.timed_out else "巡檢程序失敗"
-            if "registry" in str(exc):
-                reason = "registry 格式錯誤或缺少應檢集數"
-            if "Podcast SSD" in str(exc):
-                reason = "SSD 或 registry 讀取失敗"
-        else:
-            reason = type(exc).__name__
-        grid = {"schema": "jcv.podcast-grid/v1", "checked_at": now.isoformat(), "error": reason}
-
+        code, reason = _scan_failure(exc)
+        faults[code] = reason
+        grid = {"schema": "jcv.podcast-grid/v1", "checked_at": now.isoformat(), "episodes": {}}
+    if faults:
+        grid.setdefault("errors", {}).update(faults)
     if not check_only:
         try:
             state_dir.mkdir(parents=True, exist_ok=True)
             _save_json_state(path, grid)
         except OSError:
-            grid = {"error": "grid.json 無法寫入"}
-    if "error" in grid:
-        report["error"] = grid["error"]
+            grid.setdefault("errors", {})["write"] = "grid.json 無法寫入"
+    if grid.get("errors"):
+        report["error"] = "、".join(list(grid["errors"].values())[:5])
     report["elapsed_seconds"] = round(time.monotonic() - started, 3)
     issues, changes = _produce_events(grid, previous)
     report["issue_count"] = len(issues)
@@ -4767,11 +4799,17 @@ def _produce_watch(config, state_dir, now, check_only, no_notify, dispatch):
                     previous["sent"].pop(key, None)
                 else:
                     previous["sent"][key] = value
-    if not check_only and state_read:
-        try:
-            _save_json_state(state_path, previous)
-        except OSError:
-            report["state_error"] = "無法儲存通知紀錄"
+    if not check_only:
+        previous["generation"] = previous.get("generation", 0) + 1
+        for state_path in writable:
+            try:
+                if state_path.name in faults:
+                    if not stat.S_ISREG(state_path.lstat().st_mode):
+                        continue
+                    os.replace(state_path, state_path.with_suffix(f".{time.time_ns()}.bad"))
+                _save_json_state(state_path, previous)
+            except OSError:
+                report["state_error"] = "無法儲存通知紀錄"
     return report, issues
 
 
