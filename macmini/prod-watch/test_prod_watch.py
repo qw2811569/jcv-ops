@@ -99,6 +99,7 @@ def make_base_config(root, port=18201, services=None, api_base="http://127.0.0.1
             "max_receipt_age_hours": 60,
             "consecutive_stop_threshold": 2,
             "backup_label": "tw.jcv.imap-backup",
+            "backup_config": str(root / "backup-config.json"),
         },
         "launchd": {"restart_delta_threshold": 2, "services": services},
     }
@@ -510,6 +511,64 @@ class CourseGatewayHttpTests(unittest.TestCase):
             rep, issues = PW.check_http(cfg)
             self.assertFalse(rep[0]["ok"])
             self.assertEqual([i["key"] for i in issues], ["http:course-site-gateway"])
+
+
+class ImapBackupTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.now = datetime(2026, 12, 20, 11, tzinfo=timezone.utc)
+        self.cfg = make_base_config(self.root)
+        self.cfg["launchd"]["services"] = self.cfg["launchd"]["services"][1:]
+        self.cfg["http_checks"] = []
+        self.cfg["disk"] = {"track_caches": False, "volumes": []}
+        write_healthy_imap(self.root, self.now)
+        self.label = self.cfg["imap"]["backup_label"]
+        Path(self.cfg["imap"]["backup_config"]).write_text(json.dumps({"state": str(self.root)}))
+        self.path = self.root / "last-run.json"
+        self.reason = "export_failed:export_timeout_after_retry"
+        self.last = {"status": "FAILED", "reasonCode": self.reason, "exportAttempts": 2,
+                     "runId": "20261220T170500+0800-aaaaaaaa", "finishedAt": self.now.isoformat()}
+
+    def check(self, code):
+        services = {self.label: {"pid": None, "list_status": code, "state": "not running",
+                                 "runs": 2, "last_exit": str(code)}}
+        return PW.run_once(self.cfg, now=self.now, uid=501, run_cmd=make_fake_launchctl(services),
+                           check_only=True)["issues"]
+
+    def test_failed_reason_reaches_one_launchd_notification(self):
+        self.path.write_text(json.dumps(self.last))
+        issues = self.check(1)
+        self.assertEqual([i["key"] for i in issues], [f"launchd:{self.label}:exit_nonzero"])
+        self.assertIn(self.reason, issues[0]["detail"])
+        self.assertIn(self.reason, PW.format_alert_message("test", self.now, issues, 1))
+
+    def test_failed_without_launchd_and_untrusted_reason(self):
+        self.path.write_text(json.dumps(self.last))
+        report, issues = PW.check_imap(self.cfg, {}, self.now)
+        self.assertFalse(report["backup"]["ok"])
+        self.assertIn(self.reason, issues[0]["summary"])
+        self.last["reasonCode"] = "export_failed:https://invalid.example"
+        self.path.write_text(json.dumps(self.last))
+        self.assertNotIn("invalid.example", json.dumps(PW.check_imap(self.cfg, {}, self.now)))
+
+    def test_old_failed_reason_does_not_override_success_or_overlap(self):
+        self.path.write_text(json.dumps(self.last))
+        self.assertEqual(self.check(0), [])
+        issues = self.check(75)
+        self.assertEqual([i["key"] for i in issues], [f"launchd:{self.label}:exit_nonzero"])
+        self.assertNotIn(self.reason, json.dumps(issues))
+
+    def test_missing_damaged_or_success_uses_only_launchd(self):
+        original = self.check(1)
+        self.assertEqual([i["key"] for i in original], [f"launchd:{self.label}:exit_nonzero"])
+        self.assertEqual(self.check(0), [])
+        for raw in ("{", "[]", '{"status":"FAILED"}', json.dumps(dict(self.last, status="RUN_OK"))):
+            with self.subTest(raw=raw):
+                self.path.write_text(raw)
+                self.assertEqual(self.check(1), original)
+                self.assertEqual(self.check(0), [])
 
 
 class ImapProducerTests(unittest.TestCase):

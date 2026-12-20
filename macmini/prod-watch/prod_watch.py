@@ -2857,6 +2857,37 @@ def _load_attempt_cache(state_dir):
     return {}
 
 
+def _backup_failure(imap_cfg, deny):
+    # state 位於另一掛載卷，沿用備份設定，避免寫死每台機器的目錄。
+    config_path = expand_path(imap_cfg.get("backup_config", "/Volumes/JCV-Projects/runtime/imap-backup/config.json"))
+    try:
+        if deny.skip(config_path) or not stat.S_ISREG(config_path.lstat().st_mode):
+            return None
+        config = read_regular_json(config_path, max_bytes=64 * 1024)
+        if not isinstance(config, dict) or not isinstance(config.get("state"), str):
+            return None
+        state = Path(config["state"])
+        path = state / "last-run.json"
+        if not state.is_absolute() or ".." in state.parts or deny.skip(path):
+            return None
+        info = state.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) != 0o700 or not stat.S_ISREG(path.lstat().st_mode)):
+            return None
+        doc = read_regular_json(path, max_bytes=4096)
+        if (not isinstance(doc, dict) or doc.get("status") != "FAILED"
+                or not isinstance(doc.get("runId"), str) or not doc["runId"]
+                or not parse_iso_utc(doc.get("finishedAt")) or not isinstance(doc.get("reasonCode"), str)):
+            return None
+        # 備份使用 stage:code；不放寬 producer 的單一錯誤碼規則。
+        parts = doc["reasonCode"].split(":")
+        if len(parts) > 2 or any(_sanitize_reason_code(part) == "UNKNOWN" for part in parts):
+            return None
+        return ":".join(parts)
+    except (OSError, ValueError, OverflowError, RecursionError):
+        return None
+
+
 def check_imap(config, launchd_report, now, state_dir=None):
     imap_cfg = config.get("imap", {})
     data_root = expand_path(imap_cfg.get("data_root", "/Volumes/JCV-Projects/runtime/imap-producer/data"))
@@ -2879,12 +2910,18 @@ def check_imap(config, launchd_report, now, state_dir=None):
         deny = _ScanDeny(config.get("hygiene"), skipped)
     except (ValueError, AttributeError):
         return {"error": "invalid scan policy", "backup": backup_info}, []
+    # run 的一般失敗為 1。成功、重疊拒絕 (75) 或遭訊號中止時，舊檔不能代表該輪。
+    failure = _backup_failure(imap_cfg, deny) if backup_info["last_exit_code"] in (None, 1) else None
+    if failure:
+        backup_info.update(ok=False, reasonCode=failure)
+        issues.append(make_issue("imap:backup:failed", "imap", f"IMAP 備份失敗 ({failure})",
+                                 f"reasonCode={failure}"))
     # Suppressing a receipt source must not turn into a false missing-receipt alert.
     if any(deny.skip(path, protect_tree=True) for path in (
         data_root / "site/status.json", data_root / "runs/attempts",
         data_root / "runs/latest.json", logs_dir / "launches",
     )):
-        return {**skipped, "backup": backup_info, "data_root": str(data_root)}, []
+        return {**skipped, "backup": backup_info, "data_root": str(data_root)}, issues
 
     if not data_root.exists() or data_root.is_symlink() or not data_root.is_dir():
         issues.append(
@@ -4643,6 +4680,15 @@ def run_once(
     except _ScanFailed as exc:
         imap_report = {"error": str(exc)}
         imap_issues = [make_issue("imap:scan_error", "imap", "IMAP 巡檢未完成", str(exc))]
+    # 同一輪失敗只通知一次；沿用 launchd 的告警鍵、節流與復原紀錄。
+    backup = imap_report.get("backup", {})
+    if backup.get("reasonCode"):
+        for issue in launchd_issues:
+            if issue["key"] == f"launchd:{backup['label']}:exit_nonzero":
+                issue["summary"] += f" {backup['reasonCode']}"
+                issue["detail"] += f", reasonCode={backup['reasonCode']}"
+                imap_issues = [item for item in imap_issues if item["key"] != "imap:backup:failed"]
+                break
     attempt_cache = imap_report.pop("_attempt_cache", None)
 
     try:
