@@ -4622,7 +4622,7 @@ def notify_worker_stuck(ws_plan, now, check_only=False, no_notify=False, monoton
 
 
 PODCAST_ROOT = "/Volumes/JCV-Projects/runtime/jcv-podcast/podcast"
-PRODUCE_SCAN_SECONDS = 28  # plus 2s scan grace, including worker startup
+PRODUCE_SCAN_SECONDS = 60  # plus 2s scan grace, including worker startup
 PRODUCE_BASELINE = 82
 
 
@@ -4693,22 +4693,29 @@ def _produce_events(grid, previous, preflight_enabled=False):
     issues = []
     changes = {}
     sent = previous["sent"]
-    active = set()
+    # Rebuild on every scan, including failed scans with no episodes. Only
+    # sent records delivery, so pre-streak snapshots can still recover.
+    prior = previous.get("checker_streaks", {})
+    if not isinstance(prior, dict):
+        prior = {}
+    active = {}
     for code, reason in grid.get("errors", {}).items():
         episode = code.partition(":")[2]
         if episode and int(episode[2:]) <= previous["baseline"]:
             continue
         key = "checker:" + code
-        active.add(key)
+        count = prior.get(key, 0)
+        active[key] = 2 if type(count) is int and count >= 1 else 1
         issues.append(make_issue("produce:" + key, "produce", "Podcast 驗收器錯誤", reason))
-        if not sent.get(key) and (preflight_enabled or not code.startswith("receipt:")):
+        if active[key] == 2 and not sent.get(key) and (preflight_enabled or not code.startswith("receipt:")):
             changes[key] = ("error", f"驗收器錯誤，{reason}")
+    previous["checker_streaks"] = active
     if not grid.get("episodes"):
         return issues, changes
-    for key in sent:
+    for key, value in sent.items():
         if not preflight_enabled and key.startswith("checker:receipt:"):
             continue
-        if key.startswith("checker:") and key not in active:
+        if key.startswith("checker:") and value == "error" and key not in active:
             changes[key] = (None, f"驗收器已恢復（{key[8:]}）")
     for episode, row in grid["episodes"].items():
         if int(episode[2:]) <= previous["baseline"]:

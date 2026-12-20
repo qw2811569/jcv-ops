@@ -192,6 +192,8 @@ class GridTests(unittest.TestCase):
     def test_invalid_settings_still_report_checker_failure(self):
         _, issues = self.cycle(config={"produce_check": None})
         self.assertEqual(issues[0]["key"], "produce:checker:worker")
+        self.dispatch.assert_not_called()
+        self.cycle(config={"produce_check": None})
         self.dispatch.assert_called_once()
 
     def test_alternative_replacement_reports_current_path_with_first_proof(self):
@@ -398,6 +400,7 @@ class GridTests(unittest.TestCase):
         self.cycle()
         self.write("episode-registry.json", b"{")
         self.cycle()
+        self.assertEqual(self.dispatch.call_count, 1)
         self.cycle()
         self.assertIn("驗收器錯誤", self.dispatch.call_args.args[0])
         self.assertEqual(self.dispatch.call_count, 2)
@@ -438,15 +441,19 @@ class GridTests(unittest.TestCase):
         self.write("episode-registry.json", self.registry)
         self.cycle()
         msg = self.dispatch.call_args.args[0]
-        self.assertIn("EP84 registry", msg)
+        self.assertNotIn("EP84 registry", msg)
         self.assertIn("EP83", msg)
         state = self.state / "produce-state.json"
         state.write_text("{")
         self.cycle()
+        self.assertIn("EP84 registry", self.dispatch.call_args.args[0])
+        self.assertNotIn("通知紀錄讀取失敗", self.dispatch.call_args.args[0])
+        self.assertNotIn("EP83", self.dispatch.call_args.args[0])
+        self.cycle()
         self.assertIn("通知紀錄讀取失敗", self.dispatch.call_args.args[0])
         self.assertNotIn("EP83", self.dispatch.call_args.args[0])
         self.cycle()
-        self.assertEqual(self.dispatch.call_count, 2)
+        self.assertEqual(self.dispatch.call_count, 3)
         self.assertEqual(state.read_text(), "{")
         self.assertEqual(len(json.loads((self.state / "grid.json").read_text())["episodes"]["ep83"]["cells"]), 18)
 
@@ -466,14 +473,20 @@ class GridTests(unittest.TestCase):
         state = {"sent": {}, "baseline": 82}
         grid = {"episodes": {"ep83": {"cells": {}}}, "errors": {
             "receipt:ep82": "historical", "receipt:ep83": "current"}}
+        issues, changes = watch._produce_events(grid, state)
+        self.assertEqual([issue["key"] for issue in issues], ["produce:checker:receipt:ep83"])
+        self.assertFalse(changes)
         self.assertEqual(watch._produce_events(grid, state)[1], {})
         _, changes = watch._produce_events(grid, state, preflight_enabled=True)
         self.assertEqual(set(changes), {"checker:receipt:ep83"})
         state["sent"]["checker:receipt:ep83"] = "error"
         grid["errors"]["receipt:ep84"] = "new"
+        self.assertEqual(watch._produce_events(grid, state, preflight_enabled=True)[1], {})
         _, changes = watch._produce_events(grid, state, preflight_enabled=True)
         self.assertEqual(set(changes), {"checker:receipt:ep84"})
-        for error in ("timeout", "storage", "worker"):
+        for error in ("timeout", "storage", "worker", "timeout"):
+            _, changes = watch._produce_events({"errors": {error: "failed"}}, state)
+            self.assertFalse(changes)
             _, changes = watch._produce_events({"errors": {error: "failed"}}, state)
             self.assertEqual(set(changes), {"checker:" + error})
 
@@ -487,12 +500,81 @@ class GridTests(unittest.TestCase):
             self.cycle()
             self.assertNotEqual(self.dispatch.call_args.args[0], first)
 
-    def test_worker_hard_timeout_alerts(self):
+    def timeout_cycle(self, **options):
         with mock.patch.object(watch, "PRODUCE_SCAN_SECONDS", 0), mock.patch.object(watch, "SCAN_GRACE_SECONDS", 0):
-            report, issues = self.cycle()
+            return self.cycle(**options)
+
+    def saved_state(self):
+        return json.loads((self.state / "produce-state.json").read_text())
+
+    def quiet_registry(self):
+        # A valid scan below the notification baseline isolates checker messages.
+        self.write("episode-registry.json", {"episodes": {"ep82": self.registry["episodes"]["ep82"]}})
+
+    def test_single_timeout_visible_then_silently_clears(self):
+        self.quiet_registry()
+        report, issues = self.timeout_cycle()
         self.assertEqual(issues[0]["key"], "produce:checker:timeout")
         self.assertEqual(report["error"], "逾時")
+        self.assertEqual(json.loads(Path(report["path"]).read_text())["errors"], {"timeout": "逾時"})
+        self.dispatch.assert_not_called()
+        self.assertEqual(self.saved_state()["checker_streaks"], {"checker:timeout": 1})
+        self.assertEqual(self.saved_state()["sent"], {})
+        self.cycle()
+        self.assertEqual(self.saved_state()["checker_streaks"], {})
+        self.timeout_cycle()
+        self.dispatch.assert_not_called()
+
+    def test_check_only_skips_count_and_no_notify_counts_without_delivery(self):
+        self.timeout_cycle(check_only=True)
+        self.assertFalse(self.state.exists())
+        self.timeout_cycle()
+        self.dispatch.assert_not_called()
+        self.assertEqual(self.saved_state()["checker_streaks"], {"checker:timeout": 1})
+        self.timeout_cycle(no_notify=True)
+        self.dispatch.assert_not_called()
+        self.assertEqual(self.saved_state()["checker_streaks"], {"checker:timeout": 2})
+        self.assertEqual(self.saved_state()["sent"], {})
+        self.timeout_cycle()
+        self.dispatch.assert_called_once()
+
+    def test_second_timeout_alerts_once_then_recovers_once(self):
+        self.quiet_registry()
+        self.timeout_cycle()
+        self.dispatch.assert_not_called()
+        self.timeout_cycle()
+        self.dispatch.assert_called_once()
         self.assertIn("逾時", self.dispatch.call_args.args[0])
+        self.assertEqual(self.saved_state()["sent"], {"checker:timeout": "error"})
+        self.timeout_cycle()
+        self.dispatch.assert_called_once()
+        self.cycle()
+        self.assertIn("驗收器已恢復（timeout）", self.dispatch.call_args.args[0])
+        self.cycle()
+        self.assertEqual(self.dispatch.call_count, 2)
+        self.assertEqual(self.saved_state()["sent"], {})
+
+    def test_failed_checker_delivery_does_not_trigger_recovery(self):
+        self.quiet_registry()
+        self.dispatch.return_value = (False, "failed")
+        self.timeout_cycle()
+        self.timeout_cycle()
+        self.dispatch.assert_called_once()
+        self.assertEqual(self.saved_state()["sent"], {})
+        self.dispatch.return_value = (True, "sent")
+        self.cycle()
+        self.dispatch.assert_called_once()
+
+    def test_legacy_sent_timeout_recovers_on_first_scan(self):
+        self.quiet_registry()
+        self.state.mkdir()
+        (self.state / "produce-state.json").write_text(json.dumps(
+            {"baseline": 82, "sent": {"checker:timeout": "error"}}))
+        self.cycle()
+        self.assertIn("驗收器已恢復（timeout）", self.dispatch.call_args.args[0])
+        self.assertEqual(self.saved_state()["sent"], {})
+        self.cycle()
+        self.dispatch.assert_called_once()
 
     def test_run_once_report_uses_existing_dispatch(self):
         with mock.patch.object(watch, "PODCAST_ROOT", str(self.root)), \
