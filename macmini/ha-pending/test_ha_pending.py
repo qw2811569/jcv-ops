@@ -840,8 +840,9 @@ class ProdCheckTests(unittest.TestCase):
         cells = {str(i): dict(name=f"產出{i}", status="not_due", path=f"ep83/{i}.json",
                               produced_at=None, deadline="2026-12-23T18:30:00+08:00", reason=None)
                  for i in range(1, 19)}
-        cells["11"].update(status="not_applicable")
-        cells["13"].update(status="undefined", deadline=None)
+        cells["6"].update(status="undefined", reason="有檔案，時間無法確認")
+        cells["11"].update(status="undefined", deadline=None, reason="還沒有自動產出")
+        cells["13"].update(status="not_applicable")
         grid = {"schema": "jcv.podcast-grid/v1", "checked_at": datetime.now(TZ_TAIPEI).isoformat(),
                 "episodes": {"ep83": {"cells": cells}}}
         with mock.patch.object(hp, "PODCAST_GRID", path):
@@ -854,7 +855,9 @@ class ProdCheckTests(unittest.TestCase):
             text = self._cli()
             self.assertIn("正常 1；待判定 17", text)
             self.assertIn("未到期", text)
-            self.assertIn("期限待 t11 確認", text)
+            self.assertIn("有檔案，時間無法確認", text)
+            self.assertIn("還沒有自動產出", text)
+            self.assertNotIn("期限待 t11 確認", text)
             self.assertNotIn("全部正常", text)
             cells["3"].update(status="missing", reason="檔案缺漏")
             path.write_text(json.dumps(grid))

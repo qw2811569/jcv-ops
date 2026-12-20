@@ -1376,7 +1376,7 @@ def _parse_prod_output(output: bytes, repo: str) -> list[dict]:
 
 
 PODCAST_GRID = Path("~/Library/Logs/jiucai-disk-watch/grid.json")
-GRID_STATUS = {"missing": "缺產出", "late": "逾期", "not_due": "未到期", "undefined": "期限待 t11 確認"}
+GRID_STATUS = {"missing": "缺產出", "late": "逾期", "not_due": "未到期", "undefined": "待判定"}
 GRID_WAITING = ("not_due", "undefined")
 
 
@@ -1411,7 +1411,7 @@ def _podcast_items():
                 items.append({
                     "id": f"grid-{ep}-{index}", "name": f"{ep.upper()} {_prod_text(cell['name'])[:40]}",
                     "status": status, "latest": cell["produced_at"], "expected": cell["deadline"],
-                    "detail": _prod_text(cell["path"] + " " + (cell["reason"] or ""))[:200],
+                    "detail": _prod_text(cell.get("current", cell)["path"] + " " + (cell["reason"] or ""))[:200],
                 })
         if not items:
             raise ValueError
