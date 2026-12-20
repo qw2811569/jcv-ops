@@ -403,9 +403,10 @@ def matching_mount(path, mounts):
     return max(matches, key=lambda m: len(m['path'].parts)) if matches else None
 
 
-def check_mounts(config, extra_paths=()):
+def check_mounts(config, extra_paths=(), checked_mount=None):
     for mount in config['mounts']:
-        check_mount(mount)
+        if mount != checked_mount:
+            check_mount(mount)
     paths = [config[key] for key in ('exports', 'data', 'ledger', 'spool', 'state', 'lock', 'key', 'knownHosts')]
     paths.extend(extra_paths)
     for path in paths:
@@ -692,9 +693,16 @@ def retry_context(exports):
         free = None
     busy = []
     incomplete = False
-    for name in ('node --test', 'npm ci', 'pytest', 'bfs', 'du'):
+    patterns = {
+        'node --test': 'node( +[^ ]+)* +--test',
+        'npm ci': 'npm +ci',
+        'pytest': '(python[0-9.]* +(-m +)?([^ ]*/)?)?pytest',
+        'bfs': 'bfs',
+        'du': 'du',
+    }
+    for name, command in patterns.items():
         # pgrep 只比對，不取回命令列或 PID；探測失敗不影響備份。
-        pattern = '^([^[:space:]]*/)?' + name.replace(' ', '[[:space:]]+') + '([[:space:]]|$)'
+        pattern = '^([^ ]*/)?' + command + '( |$)'
         try:
             probe = subprocess.run(['/usr/bin/pgrep', '-f', pattern], timeout=1,
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -762,6 +770,12 @@ def finish_run(config, result):
     return 0 if result['status'] == 'RUN_OK' else 1
 
 
+def check_run_dir(config, key):
+    info = os.lstat(config[key])
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid()
+            and stat.S_IMODE(info.st_mode) == 0o700, key + '_owner_or_mode')
+
+
 def run(config_path):
     started = time.time()
     require(darwin() or not REQUIRE_DARWIN, 'macos_required')
@@ -782,18 +796,25 @@ def run(config_path):
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise RuntimeError('overlap_refused')
-        check_previous(config)
-        gate_path(config).unlink(missing_ok=True)
-        check_mounts(config, extra_paths=(config_path, program))
-        checked_dirs = ['spool', 'state'] + (['exports'] if is_v2(config) else [])
-        for key in checked_dirs:
-            info = os.lstat(config[key])
-            require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid()
-                    and stat.S_IMODE(info.st_mode) == 0o700, key + '_owner_or_mode')
+        # 先驗證 state 所在卷與目錄。無法安全寫入或未拿到鎖時不碰狀態檔。
+        state_mount = None
+        if config['state'].is_relative_to(VOLUMES_ROOT):
+            state_mount = matching_mount(config['state'], config['mounts'])
+            require(state_mount is not None, 'path_not_on_checked_mount')
+            check_mount(state_mount)
+        check_run_dir(config, 'state')
         run_id = time.strftime('%Y%m%dT%H%M%S%z') + '-' + uuid.uuid4().hex[:8]
         result = {'runId': run_id, 'status': 'RUN_OK'}
-        emit({'phase': 'start', 'runId': run_id})
         try:
+            # 中途被殺或本輪寫不進去時，不讓監看沿用上一輪原因。
+            (config['state'] / 'last-run.json').unlink(missing_ok=True)
+            check_previous(config)
+            gate_path(config).unlink(missing_ok=True)
+            check_mounts(config, extra_paths=(config_path, program), checked_mount=state_mount)
+            check_run_dir(config, 'spool')
+            if is_v2(config):
+                check_run_dir(config, 'exports')
+            emit({'phase': 'start', 'runId': run_id})
             try:
                 result.update(run_stages(config, config_path, next_backup(started), result))
             finally:

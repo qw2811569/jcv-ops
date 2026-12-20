@@ -553,6 +553,13 @@ class ImapBackupTests(unittest.TestCase):
         self.path.write_text(json.dumps(self.last))
         self.assertNotIn("invalid.example", json.dumps(PW.check_imap(self.cfg, {}, self.now)))
 
+    def test_old_failed_reason_does_not_override_success_or_overlap(self):
+        self.path.write_text(json.dumps(self.last))
+        self.assertEqual(self.check(0), [])
+        issues = self.check(75)
+        self.assertEqual([i["key"] for i in issues], [f"launchd:{self.label}:exit_nonzero"])
+        self.assertNotIn(self.reason, json.dumps(issues))
+
     def test_missing_damaged_or_success_uses_only_launchd(self):
         original = self.check(1)
         self.assertEqual([i["key"] for i in original], [f"launchd:{self.label}:exit_nonzero"])

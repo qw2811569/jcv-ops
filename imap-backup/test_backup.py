@@ -6,6 +6,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -164,6 +165,46 @@ class MacExportRetry(unittest.TestCase):
         self.app.time.sleep.side_effect = lambda _: self.advance(7 * 3600)
         self.assertEqual(self.result(1)['reasonCode'], 'export_failed:export_timeout')
         self.assertEqual(self.phases, ['export'])
+
+    def test_preflight_failure_replaces_old_reason(self):
+        self.timeouts.append('export')
+        old = self.result(1)
+        self.app.active_path(self.config).write_text('{"pgid": null}')
+        last = self.result(1)
+        self.assertNotEqual(last['runId'], old['runId'])
+        self.assertEqual(last['reasonCode'], 'previous_writer_unconfirmed')
+        self.assertEqual(self.phases, ['export', 'export'])
+
+    def test_success_with_state_write_error_does_not_leave_old_failure(self):
+        self.timeouts.append('export')
+        self.result(1)
+        path = self.config['state'] / 'last-run.json'
+        original = self.app.write_replace
+
+        def fail_summary(target, raw):
+            if target == path:
+                raise OSError
+            original(target, raw)
+
+        self.app.write_replace = fail_summary
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(self.app.run(Path('unused')), 0)
+        self.assertTrue(json.loads(output.getvalue().splitlines()[-1])['statusWriteFailed'])
+        self.assertFalse(path.exists())
+
+    def test_busy_flags_interpreted_commands_without_arguments_in_log(self):
+        commands = ['/usr/bin/python3.9 -m pytest tests', 'python /venv/bin/pytest tests',
+                    '/bin/node --import loader --test tests']
+        for command in commands:
+            with self.subTest(command=command):
+                def probe(argv, **kwargs):
+                    return mock.Mock(returncode=0 if re.search(argv[-1], command) else 1)
+
+                self.app.subprocess.run.side_effect = probe
+                context = self.app.retry_context(self.config['exports'])
+                self.assertEqual(context['busy'], ['pytest'] if 'pytest' in command else ['node --test'])
+                self.assertNotIn('tests', json.dumps(context))
 
     def test_uncleared_marker_blocks_retry(self):
         self.leave_marker = True

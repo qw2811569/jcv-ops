@@ -2868,9 +2868,11 @@ def _backup_failure(imap_cfg, deny):
             return None
         state = Path(config["state"])
         path = state / "last-run.json"
-        if not state.is_absolute() or ".." in state.parts or deny.skip(path) or state.is_symlink():
+        if not state.is_absolute() or ".." in state.parts or deny.skip(path):
             return None
-        if not stat.S_ISREG(path.lstat().st_mode):
+        info = state.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) != 0o700 or not stat.S_ISREG(path.lstat().st_mode)):
             return None
         doc = read_regular_json(path, max_bytes=4096)
         if (not isinstance(doc, dict) or doc.get("status") != "FAILED"
@@ -2908,7 +2910,8 @@ def check_imap(config, launchd_report, now, state_dir=None):
         deny = _ScanDeny(config.get("hygiene"), skipped)
     except (ValueError, AttributeError):
         return {"error": "invalid scan policy", "backup": backup_info}, []
-    failure = _backup_failure(imap_cfg, deny)
+    # run 的一般失敗為 1。成功、重疊拒絕 (75) 或遭訊號中止時，舊檔不能代表該輪。
+    failure = _backup_failure(imap_cfg, deny) if backup_info["last_exit_code"] in (None, 1) else None
     if failure:
         backup_info.update(ok=False, reasonCode=failure)
         issues.append(make_issue("imap:backup:failed", "imap", f"IMAP 備份失敗 ({failure})",
