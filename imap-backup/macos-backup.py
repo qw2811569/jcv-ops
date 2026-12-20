@@ -756,16 +756,21 @@ def run_export(config, config_path, deadline, result):
 
 
 def finish_run(config, result):
-    result['finishedAt'] = datetime.now(ZoneInfo('Asia/Taipei')).isoformat(timespec='seconds')
     # 狀態檔只留階段與錯誤碼，不收事件檔名、子程序輸出或整份推送結果。
-    summary = {key: result.get(key) for key in ('status', 'reasonCode', 'runId', 'finishedAt', 'exportAttempts')}
+    summary = {key: result.get(key) for key in ('status', 'reasonCode', 'runId', 'exportAttempts')}
+    summary['finishedAt'] = datetime.now(ZoneInfo('Asia/Taipei')).isoformat(timespec='seconds')
+    if is_v2(config):  # v1 的 RUN_OK 行只允許 status 和 runId。
+        result['finishedAt'] = summary['finishedAt']
     if summary['reasonCode']:
         code = ':'.join(summary['reasonCode'].split(':')[:2])
         summary['reasonCode'] = code if re.fullmatch(r'[A-Za-z0-9_-]+(?::[A-Za-z0-9_-]+)?', code) else 'unknown'
     try:
         write_replace(config['state'] / 'last-run.json', (json.dumps(summary) + '\n').encode())
     except OSError:
-        result['statusWriteFailed'] = True
+        if is_v2(config):
+            result['statusWriteFailed'] = True
+        else:
+            emit({'phase': 'status_write_failed', 'runId': result['runId']})
     emit(result)
     return 0 if result['status'] == 'RUN_OK' else 1
 

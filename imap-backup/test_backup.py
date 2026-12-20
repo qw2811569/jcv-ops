@@ -112,6 +112,18 @@ class MacExportRetry(unittest.TestCase):
         self.assertIsNotNone(datetime.fromisoformat(saved['finishedAt']).tzinfo)
         return last
 
+    def test_v1_success_line_unchanged_with_timestamp_in_state(self):
+        self.config['schema'] = self.app.SCHEMA_V1
+        del self.config['exportRetryDelay']
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(self.app.run(Path('unused')), 0)
+        last = json.loads(output.getvalue().splitlines()[-1])
+        saved = json.loads((self.config['state'] / 'last-run.json').read_text())
+        self.assertEqual(self.phases, ['collect', 'push'])
+        self.assertEqual(last, {'status': 'RUN_OK', 'runId': saved['runId']})
+        self.assertIsNotNone(datetime.fromisoformat(saved['finishedAt']).tzinfo)
+
     def test_timeout_then_success(self):
         self.app.subprocess.run.return_value.returncode = 0
         last = self.result(0)
