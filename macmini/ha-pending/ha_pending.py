@@ -1376,7 +1376,7 @@ def _parse_prod_output(output: bytes, repo: str) -> list[dict]:
 
 
 PODCAST_GRID = Path("~/Library/Logs/jiucai-disk-watch/grid.json")
-GRID_STATUS = {"missing": "缺產出", "late": "逾期", "not_due": "未到期", "undefined": "期限待 t11 確認"}
+GRID_STATUS = {"missing": "缺產出", "late": "逾期", "not_due": "未到期", "undefined": "待判定"}
 GRID_WAITING = ("not_due", "undefined")
 
 

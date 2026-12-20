@@ -4626,13 +4626,13 @@ PRODUCE_SCAN_SECONDS = 28  # plus 2s scan grace, including worker startup
 PRODUCE_BASELINE = 82
 
 
-def _produce_scan(root, now, deadlines):
+def _produce_scan(root, now, deadlines, baseline=PRODUCE_BASELINE):
     # -I excludes the script directory. Load the sibling in this immutable
     # release inside the bounded worker, so a broken module also raises an alert.
     import runpy
     module = runpy.run_path(str(Path(WORKER_SCRIPT).with_name("produce_check.py")))
     try:
-        return module["build_grid"](root, now, deadlines)
+        return module["build_grid"](root, now, deadlines, baseline)
     except OSError as exc:
         raise ValueError(f"Podcast SSD 或檔案讀取失敗 ({type(exc).__name__})") from None
 
@@ -4644,9 +4644,11 @@ def _record_first_outputs(grid, previous):
     history. Preserve the current file fingerprint separately in the grid.
     """
     observed = previous.setdefault("first_outputs", {})
+    # Keep JO-43's exact five-field evidence shape readable on rollback.
+    receipts = previous.setdefault("first_receipts", {})
     for episode, row in grid["episodes"].items():
         for index, cell in row["cells"].items():
-            if not cell["produced_at"] or index in ("12", "13"):
+            if not cell["produced_at"] or not cell["deadline"]:
                 continue
             key = f"{episode}:{index}"
             if index == "14":
@@ -4654,17 +4656,39 @@ def _record_first_outputs(grid, previous):
                 # or revision must earn its own proof within its own window.
                 key += f":{cell['draft_revision']}:{cell['draft_sha256']}:{cell['deadline']}"
             evidence = {k: cell[k] for k in ("produced_at", "time_source", "path", "sha256", "bytes")}
+            receipt = {k: cell[k] for k in ("revision", "receipt_sha256") if k in cell}
             first = observed.get(key)
-            if not first or first["path"] != cell["path"] or first["produced_at"] >= cell["produced_at"]:
-                observed[key] = evidence
+            due = datetime.fromisoformat(cell["deadline"])
+            # JO-43 also saved late observations. They are not on-time proof.
+            if not first or datetime.fromisoformat(first["produced_at"]) > due:
+                if datetime.fromisoformat(cell["produced_at"]) <= due:
+                    observed[key] = evidence
+                    if receipt:
+                        receipts[key] = receipt
                 continue
-            cell["current"] = evidence
+            if first == evidence and receipts.get(key, {}) == receipt:
+                continue
+            cell["current"] = {**evidence, **receipt}
             cell.update(first)
-            if cell["status"] == "late" and first["produced_at"] <= cell["deadline"]:
+            cell.update(receipts.get(key, {}))
+            if cell["status"] in ("late", "undefined"):
                 cell.update(status="ok", reason=None)
 
 
-def _produce_events(grid, previous):
+def _produce_detail(index, cell):
+    deadline = datetime.fromisoformat(cell["deadline"])
+    detail = f"{cell['path']}，期限 {deadline:%Y-%m-%d %H:%M}"
+    if cell["status"] == "missing":
+        hint = "。先確認 MacBook 的 auto-transcript 有沒有在跑" if index in ("15", "16", "17", "18") else ""
+        return f"缺件 {detail}（{cell['reason']}）{hint}"
+    if cell["status"] == "late":
+        produced = datetime.fromisoformat(cell["produced_at"])
+        minutes = math.ceil((produced - deadline).total_seconds() / 60)
+        return f"晚 {minutes} 分鐘，檔案已經有了，{detail}，產生於 {produced:%Y-%m-%d %H:%M:%S}"
+    return detail
+
+
+def _produce_events(grid, previous, preflight_enabled=False):
     issues = []
     changes = {}
     sent = previous["sent"]
@@ -4676,11 +4700,13 @@ def _produce_events(grid, previous):
         key = "checker:" + code
         active.add(key)
         issues.append(make_issue("produce:" + key, "produce", "Podcast 驗收器錯誤", reason))
-        if not sent.get(key):
+        if not sent.get(key) and (preflight_enabled or not code.startswith("receipt:")):
             changes[key] = ("error", f"驗收器錯誤，{reason}")
     if not grid.get("episodes"):
         return issues, changes
     for key in sent:
+        if not preflight_enabled and key.startswith("checker:receipt:"):
+            continue
         if key.startswith("checker:") and key not in active:
             changes[key] = (None, f"驗收器已恢復（{key[8:]}）")
     for episode, row in grid["episodes"].items():
@@ -4692,15 +4718,20 @@ def _produce_events(grid, previous):
             status = cell["status"]
             if not cell["deadline"] or status not in ("missing", "late", "ok"):
                 continue
-            title = f"{episode.upper()} {cell['name']}"
-            detail = f"{cell['path']} 期限 {cell['deadline'][:16].replace('T', ' ')}"
+            title = f"{episode.upper()} 第 {index} 項 {cell['name']}"
+            detail = _produce_detail(index, cell)
             if status != "ok":
-                issues.append(make_issue("produce:" + key, "produce", title, detail + " " + cell["reason"]))
-            if not before and status != "ok":
-                changes[key] = (status, f"{title} {cell['reason']} {detail}")
+                issues.append(make_issue("produce:" + key, "produce", title, detail))
+            if index == "14" and not preflight_enabled:
+                continue
+            # A file first seen late can subsequently disappear. Report the
+            # missing file once, even if the late alert was already delivered.
+            if (not before and status != "ok") or (status == "missing" and before in ("late", "late_restored")):
+                changes[key] = (status, f"{title} {detail}")
             elif (before == "missing" and status in ("ok", "late")) or (before == "late" and status == "ok"):
                 suffix = "（逾期）" if status == "late" else ""
-                changes[key] = ("restored", f"{title} 已補上{suffix} {detail}")
+                changes[key] = ("late_restored" if before == "late" else "restored",
+                                f"{title} 已補上{suffix} {detail}")
     return issues, changes
 
 
@@ -4716,11 +4747,17 @@ def _produce_state(state_dir):
             if (not isinstance(saved, dict) or type(saved.get("baseline")) is not int
                     or type(saved.get("generation", 0)) is not int
                     or not isinstance(saved.get("sent"), dict)
+                    or not isinstance(saved.get("first_receipts", {}), dict)
                     or not isinstance(saved.get("first_outputs", {}), dict)):
                 raise ValueError
+            for record in saved.get("first_receipts", {}).values():
+                if not isinstance(record, dict) or set(record) != {"revision", "receipt_sha256"}:
+                    raise ValueError
             for record in saved.get("first_outputs", {}).values():
                 if (not isinstance(record, dict) or set(record) != {"path", "produced_at", "time_source", "sha256", "bytes"}
                         or not isinstance(record["produced_at"], str)):
+                    raise ValueError
+                if datetime.fromisoformat(record["produced_at"]).tzinfo is None:
                     raise ValueError
             snapshots.append(saved)
         except FileNotFoundError:
@@ -4758,7 +4795,7 @@ def _produce_watch(config, state_dir, now, check_only, no_notify, dispatch):
     previous, writable, faults = _produce_state(state_dir)
     try:
         grid = _run_scan(_produce_scan, PRODUCE_SCAN_SECONDS, root=PODCAST_ROOT, now=now,
-                         deadlines=settings.get("deadlines", {}))
+                         deadlines=settings.get("deadlines", {}), baseline=previous["baseline"])
         report["episodes"] = len(grid["episodes"])
         _record_first_outputs(grid, previous)
     except Exception as exc:
@@ -4776,7 +4813,7 @@ def _produce_watch(config, state_dir, now, check_only, no_notify, dispatch):
     if grid.get("errors"):
         report["error"] = "、".join(list(grid["errors"].values())[:5])
     report["elapsed_seconds"] = round(time.monotonic() - started, 3)
-    issues, changes = _produce_events(grid, previous)
+    issues, changes = _produce_events(grid, previous, settings.get("preflight_enabled") is True)
     report["issue_count"] = len(issues)
     report["telegram"] = "none"
     if check_only or no_notify:

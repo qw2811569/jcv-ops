@@ -3,12 +3,8 @@
   "host_label": "mac-mini",
   "state_dir": "~/Library/Logs/jiucai-disk-watch",
   "produce_check": {
-    "deadlines": {
-      "10": "0 17:15",
-      "10_final": "0 19:15",
-      "11": "pending_definition",
-      "13": "pending_definition"
-    }
+    "preflight_enabled": false,
+    "deadlines": {}
   },
   "alerting": {
     "throttle_seconds": 21600,
