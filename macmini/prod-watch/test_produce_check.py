@@ -63,10 +63,10 @@ class GridTests(unittest.TestCase):
         self.assertEqual(self.grid("22T21:01")["ep83"]["cells"]["1"]["status"], "missing")
 
     def test_variants_and_time_sources(self):
-        self.write("ep83/editorial-intake.late-start.json", {"episode": "EP83", "captured_at": "2026-12-23T08:00:00Z"})
-        self.write("ep83/recording-market-pack.json", {"episode": 83, "fetched_at": "2026-12-23 16:01:00"})
-        self.write("ep83/sector-board.json", {"window": {"fetched_at": "2026-12-23 18:30:01"}})
-        self.write("ep83/cowork/brief.research.json", {"episode_number": 83})
+        self.write("ep83/editorial-intake.late-start.json", {"episode": "EP83", "candidate_union": [1], "captured_at": "2026-12-23T08:00:00Z"})
+        self.write("ep83/recording-market-pack.json", {"episode": 83, "rows": [1], "fetched_at": "2026-12-23 16:01:00"})
+        self.write("ep83/sector-board.json", {"rows": [1], "window": {"fetched_at": "2026-12-23 18:30:01"}})
+        self.write("ep83/cowork/brief.research.json", {"episode_number": 83, "required_inputs": ["source"]})
         self.write("data/industry-map-series-state.json", {"episodes": [{"episode": "ep81"}]})
         cells = self.grid()["ep83"]["cells"]
         self.assertEqual(cells["1"]["status"], "late")
@@ -92,7 +92,7 @@ class GridTests(unittest.TestCase):
     def test_cash_and_configurable_deadlines(self):
         self.write("ep84/research-mainline-shadow-issuance.json", {
             "episode": "ep84", "issued_at": at("25T17:16").isoformat(), "calls": [{"kind": "CASH"}]})
-        self.write("ep84/biaotai-raw-scan.json", {"metadata": {"generated_at_asia_taipei": at("25T18:31").isoformat()}})
+        self.write("ep84/biaotai-raw-scan.json", {"evidence": [1], "metadata": {"generated_at_asia_taipei": at("25T18:31").isoformat()}})
         cells = self.grid()["ep84"]["cells"]
         self.assertEqual(cells["8"]["status"], "late")
         self.assertEqual(cells["10"]["status"], "late")
@@ -102,17 +102,17 @@ class GridTests(unittest.TestCase):
         self.assertEqual(cells["10"]["final_deadline"], at("25T19:20").isoformat())
         self.assertEqual(cells["11"]["status"], "missing")
 
-    def receive(self, revision, raw):
+    def receive(self, revision, raw, stamp="23T17:00"):
         folder = f"data/drive-received/ep83/r{revision}/"
         digest = self.write(folder + pc.SCRIPT, raw)
         receipt = self.write(folder + "receipt.json", dict(
-            episode="ep83", revision=revision, at=at("23T17:00").isoformat(), complete=True,
+            episode="ep83", revision=revision, at=at(stamp).isoformat(), complete=True,
             files=[dict(name=pc.SCRIPT, sha256=digest, bytes=len(raw))]))
         return dict(episode=83, revision=revision, script_sha256=digest, receipt_sha256=receipt,
                     checked_at=at("23T17:15").isoformat())
 
     def test_latest_numeric_revision_sha_and_actual_check_window(self):
-        old = self.receive(9, b"old")
+        old = self.receive(9, b"old", "23T16:00")
         latest = self.receive(10, b"new")
         path = "data/recording-preflight/ep83/latest.json"
         self.write(path, {"episode": 83, "script_sha256": latest["script_sha256"]})
@@ -123,7 +123,8 @@ class GridTests(unittest.TestCase):
             self.assertEqual(self.grid()["ep83"]["cells"]["14"]["status"], "missing")
         self.write(path, {"checked_draft": latest})
         cells = self.grid()["ep83"]["cells"]
-        self.assertEqual(cells["12"]["sha256"], latest["script_sha256"])
+        self.assertEqual(cells["12"]["sha256"], old["script_sha256"])
+        self.assertEqual(cells["14"]["draft_revision"], 10)
         self.assertEqual(cells["14"]["status"], "ok")
         self.assertEqual(cells["14"]["deadline"], at("23T17:15").isoformat())
         self.write(path, {"checked_draft": dict(latest, checked_at=at("23T17:16").isoformat())})
@@ -159,7 +160,7 @@ class GridTests(unittest.TestCase):
         self.assertEqual(json.loads((self.state / "produce-state.json").read_text())["baseline"], 82)
         self.cycle()
         self.assertEqual(self.dispatch.call_count, 2)
-        self.write("ep83/sector-board.json", {"window": {"fetched_at": at("23T18:50").isoformat()}})
+        self.write("ep83/sector-board.json", {"rows": [1], "window": {"fetched_at": at("23T18:50").isoformat()}})
         self.cycle()
         self.cycle()
         self.assertEqual(self.dispatch.call_count, 3)
@@ -176,6 +177,55 @@ class GridTests(unittest.TestCase):
         self.cycle()
         self.assertIn("已恢復", self.dispatch.call_args.args[0])
         self.assertNotIn("EP83", self.dispatch.call_args.args[0])
+
+    def test_payload_not_just_header_and_earliest_alternative(self):
+        self.write("ep83/sector-board.json", {"window": {"fetched_at": at("23T16:00").isoformat()}, "rows": []})
+        self.write("ep84/biaotai-raw-scan.json", {"metadata": {"episode": 84}})
+        self.write("ep83/shorts-candidates.json", {"episode": 83, "candidates": []})
+        self.write("ep83/market-pack.json", {"rows": [1], "fetched_at": at("23T19:00").isoformat()})
+        self.write("ep83/recording-market-pack.json", {"rows": [1], "fetched_at": "2026-12-23T17:00:00.5+0800"})
+        grid = self.grid()
+        for ep, index in (("ep83", "5"), ("ep83", "17"), ("ep84", "8")):
+            self.assertEqual(grid[ep]["cells"][index]["status"], "missing")
+        self.assertEqual(grid["ep83"]["cells"]["4"]["status"], "ok")
+
+    def test_preserve_first_observation_but_require_current_output(self):
+        path = "data/industry-map-series-state.json"
+        original = self.write(path, {"episodes": [{"episode": "ep83"}]})
+        self.cycle(no_notify=True)
+        current = self.write(path, {"episodes": [{"episode": "ep83"}, {"episode": "ep85"}]})
+        ts = at("30T17:00").timestamp()
+        os.utime(self.root / path, (ts, ts))
+        self.cycle()
+        grid = json.loads((self.state / "grid.json").read_text())
+        cell = grid["episodes"]["ep83"]["cells"]["6"]
+        self.assertEqual((cell["status"], cell["sha256"], cell["current"]["sha256"]), ("ok", original, current))
+        self.assertNotIn("產業地圖", self.dispatch.call_args.args[0])
+        self.write(path, {"episodes": [{"episode": "ep85"}]})
+        self.cycle()
+        self.assertIn("進度表缺本集", self.dispatch.call_args.args[0])
+
+    def test_partial_registry_and_unreadable_state(self):
+        self.registry["episodes"]["ep84"].pop("air_date")
+        self.write("episode-registry.json", self.registry)
+        self.cycle()
+        msg = self.dispatch.call_args.args[0]
+        self.assertIn("registry 有 1 筆", msg)
+        self.assertIn("EP83", msg)
+        state = self.state / "produce-state.json"
+        state.write_text("{")
+        self.cycle()
+        self.assertEqual(state.read_text(), "{")
+
+    def test_delivery_limit_only_records_complete_lines(self):
+        with mock.patch.object(watch, "MAX_TELEGRAM_TEXT", 150):
+            self.cycle()
+            first = self.dispatch.call_args.args[0]
+            self.assertLessEqual(len(first), 150)
+            saved = json.loads((self.state / "produce-state.json").read_text())
+            self.assertEqual(len(saved["sent"]), len(first.splitlines()) - 1)
+            self.cycle()
+            self.assertNotEqual(self.dispatch.call_args.args[0], first)
 
     def test_worker_hard_timeout_alerts(self):
         with mock.patch.object(watch, "PRODUCE_SCAN_SECONDS", 0), mock.patch.object(watch, "SCAN_GRACE_SECONDS", 0):

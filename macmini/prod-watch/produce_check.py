@@ -130,7 +130,9 @@ def _time(doc, field, fallback):
             if not isinstance(value, str) or len(value) < 16:
                 raise ValueError("時間欄位無效")
             try:
-                stamp = datetime.fromisoformat(value.removesuffix("Z") + ("+00:00" if value.endswith("Z") else ""))
+                value = re.sub(r"\.(\d+)", lambda m: "." + m[1][:6].ljust(6, "0"), value)
+                value = re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", value)
+                stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
                 if stamp.tzinfo is None:
                     stamp = stamp.replace(tzinfo=TAIPEI)
                 return stamp.astimezone(TAIPEI), "content"
@@ -139,12 +141,12 @@ def _time(doc, field, fallback):
     return fallback, "mtime"
 
 
-def _received(root, pattern, number):
+def _received(root, pattern, number, latest):
     # drive-receive leaves incomplete attempts in place. Only a complete
     # revision supersedes an earlier receipt (r10 comes after r9).
     folder = pattern.parent.parent
     revisions = sorted((int(name[1:]) for name in _names(root, folder)
-                        if re.fullmatch(r"r(0|[1-9][0-9]*)", name)), reverse=True)
+                        if re.fullmatch(r"r(0|[1-9][0-9]*)", name)), reverse=latest)
     for revision in revisions:
         parent = folder / f"r{revision}"
         try:
@@ -165,7 +167,26 @@ def _received(root, pattern, number):
     raise ValueError("尚無完整收件記錄")
 
 
-def _validate(doc, index, number, draft):
+# Producer payloads, not timestamps or schema labels, establish non-emptiness.
+DATA_FIELDS = {
+    1: ("candidate_union", list), 2: ("market_delta", dict), 3: ("required_inputs", list),
+    4: ("rows", list), 5: ("rows", list), 8: ("evidence", list),
+    11: ("series", dict), 17: ("candidates", list), 18: ("candidates", list),
+}
+
+
+def _validate(doc, index, number, draft, late_start):
+    data_index = 1 if late_start else index
+    if data_index in DATA_FIELDS:
+        key, kind = DATA_FIELDS[data_index]
+        if not isinstance(doc.get(key), kind) or not any(doc[key]):
+            raise ValueError(f"缺少有效資料 {key}")
+    if index == 9:
+        for key in ("json", "md"):
+            if not isinstance(doc.get(key), dict) or not doc[key].get("sha256") or not doc[key].get("bytes"):
+                raise ValueError("缺預覽完成記錄")
+    if index == 13 and not any(v for k, v in doc.items() if k not in ("episode", "ep", "episode_number", "r")):
+        raise ValueError("缺圖卡資料")
     if index == 6:
         rows = doc.get("episodes")
         if not isinstance(rows, list) or not any(isinstance(row, dict) and _matches(row.get("episode"), number)
@@ -195,22 +216,23 @@ def _validate(doc, index, number, draft):
         if "receipt_sha256" in checked and checked["receipt_sha256"] != draft["receipt_sha256"]:
             raise ValueError("預檢收件 SHA 不符")
         stamp = checked.get(CHECKED_AT)
-        if not isinstance(stamp, str) or not re.search(r"(Z|[+-]\d\d:\d\d)$", stamp):
+        if not isinstance(stamp, str) or not re.search(r"(Z|[+-]\d\d:?\d\d)$", stamp):
             raise ValueError("缺含時區的預檢時間")
 
 
-def _inspect(root, path, index, number, draft):
+def _inspect(root, path, index, number, draft, latest=False):
     receipt = None
     if index in (12, 13):
-        path, receipt, receipt_sha = _received(root, path, number)
+        path, receipt, receipt_sha = _received(root, path, number, latest)
     raw, modified = _read(root, path)
     digest = hashlib.sha256(raw).hexdigest()
     doc = {}
+    late_start = path.name == Path(LATE_START).name
     if path.suffix == ".json":
         doc = _json(raw)
         if not isinstance(doc, dict):
             raise ValueError("預期 JSON 物件")
-        _validate(doc, index, number, draft)
+        _validate(doc, index, number, draft, late_start)
     elif index == 7:
         if len(raw) < MIN_JPEG_BYTES or not raw.startswith(b"\xff\xd8\xff") or not raw.endswith(b"\xff\xd9"):
             raise ValueError("JPEG 太小或格式錯誤")
@@ -222,7 +244,7 @@ def _inspect(root, path, index, number, draft):
                 isinstance(row, dict) and row.get("name") == path.name and row.get("sha256") == digest
                 and row.get("bytes") == len(raw) for row in files):
             raise ValueError("收件 SHA 或大小不符")
-    field = "captured_at" if path.name == "editorial-intake.late-start.json" else ITEMS[index].timestamp
+    field = "captured_at" if late_start else ITEMS[index].timestamp
     if index == 14:
         doc = doc[CHECKED_DRAFT]
     stamp, source = _time(receipt or doc, field, modified)
@@ -262,6 +284,14 @@ def _cell(root, index, number, slot, air, now, draft, deadlines):
     if str(index) in DEFAULT_DEADLINES:
         rule = deadlines[str(index)]
     if index == 14:
+        # #12 measures first delivery. #14 must use the highest complete rK.
+        if draft["produced_at"]:
+            try:
+                draft = _inspect(root, next(_paths(root, 12, number)), 12, number, None, latest=True)
+            except (OSError, ValueError):
+                cell.update(status="missing", reason="最新稿或收件記錄無法核對", check_error=True)
+                return cell
+            cell["draft_revision"] = draft["revision"]
         due = (datetime.fromisoformat(draft["produced_at"]) + timedelta(minutes=15)
                if draft["produced_at"] else None)
     else:
@@ -278,14 +308,19 @@ def _cell(root, index, number, slot, air, now, draft, deadlines):
                 continue
             except UnicodeDecodeError:
                 reason = "文字非 UTF-8"
-            except (ValueError, NotADirectoryError, IsADirectoryError) as exc:
-                reason = str(exc) if isinstance(exc, ValueError) else "路徑型別錯誤"
+            except ValueError as exc:
+                reason = str(exc)
+            except OSError as exc:
+                reason = f"無法讀取檔案（{type(exc).__name__}）"
             else:
-                cell.update(result)
-                reason = None
-                break
+                if not cell["produced_at"] or result["produced_at"] < cell["produced_at"]:
+                    cell.update(result)
     except FileNotFoundError:
         pass
+    except OSError as exc:
+        reason = f"無法讀取目錄（{type(exc).__name__}）"
+    if cell["produced_at"]:
+        reason = None
     if rule == PENDING:
         cell.update(status="undefined", reason="期限待 t11 確認" + (f"，{reason}" if reason else ""))
     elif due is None:
@@ -306,30 +341,48 @@ def _cell(root, index, number, slot, air, now, draft, deadlines):
 def build_grid(root, now, deadlines=None):
     now = now.astimezone(TAIPEI)
     deadlines = {**DEFAULT_DEADLINES, **(deadlines or {})}
-    registry = _json(_read(root, Path("episode-registry.json"))[0])
+    try:
+        registry = _json(_read(root, Path("episode-registry.json"))[0])
+    except ValueError:
+        raise ValueError("registry 格式錯誤") from None
     entries = registry.get("episodes") if isinstance(registry, dict) else None
     if not isinstance(entries, dict) or not entries:
         raise ValueError("registry 缺 episodes")
     episodes = {}
+    invalid = 0
     for key, entry in entries.items():
         if not re.fullmatch(r"ep[1-9][0-9]*", key):
-            raise ValueError("registry 集號錯誤")
+            invalid += 1
+            continue
         number = int(key[2:])
         if number < 77:
             continue
-        if not isinstance(entry, dict):
-            raise ValueError("registry 集數格式錯誤")
-        _identity(entry, number)
-        air = date.fromisoformat(entry["air_date"])
-        if air > now.date() + timedelta(days=1):
+        try:
+            if not isinstance(entry, dict):
+                raise ValueError
+            _identity(entry, number)
+            air = date.fromisoformat(entry["air_date"])
+            if air > now.date() + timedelta(days=1):
+                continue
+            slot = entry["slot_type"]
+            if slot not in ("wed", "fri"):
+                raise ValueError
+        except (ValueError, TypeError, KeyError):
+            invalid += 1
             continue
-        slot = entry["slot_type"]
-        if slot not in ("wed", "fri"):
-            raise ValueError("registry 場次錯誤")
         cells = {}
         for index in ITEMS:
             cells[str(index)] = _cell(root, index, number, slot, air, now, cells.get("12"), deadlines)
         episodes[key] = dict(air_date=str(air), slot_type=slot, cells=cells)
     if not episodes:
         raise ValueError("registry 缺 EP77 起應檢集數")
-    return dict(schema="jcv.podcast-grid/v1", checked_at=now.isoformat(), episodes=episodes)
+    grid = dict(schema="jcv.podcast-grid/v1", checked_at=now.isoformat(), episodes=episodes)
+    errors = []
+    if invalid:
+        errors.append(f"registry 有 {invalid} 筆集數資料無效")
+    for key, row in episodes.items():
+        if row["cells"]["14"].get("check_error"):
+            errors.append(f"{key.upper()} 錄音前檢查無法取得最新完整稿時間")
+    if errors:
+        grid["error"] = "、".join(errors[:5])
+    return grid

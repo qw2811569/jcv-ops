@@ -1387,7 +1387,7 @@ def _podcast_items():
         if path.is_symlink() or not path.is_file() or path.stat().st_size > 16 * 1024 * 1024:
             raise ValueError
         grid = json.loads(path.read_text(encoding="utf-8"), parse_constant=_reject_constant)
-        if grid["schema"] != "jcv.podcast-grid/v1" or "error" in grid or not grid["episodes"]:
+        if grid["schema"] != "jcv.podcast-grid/v1" or not grid["episodes"]:
             raise ValueError
         checked = datetime.fromisoformat(grid["checked_at"])
         age = datetime.now(TZ_TAIPEI) - checked
@@ -1415,6 +1415,9 @@ def _podcast_items():
                 })
         if not items:
             raise ValueError
+        if "error" in grid:
+            items.append(dict(id="grid-error", name="Podcast 產出驗收", status="read_error", latest=None,
+                              expected=None, detail="部分集數無法驗收，請查 registry"))
         return items
     except (ValueError, TypeError, AttributeError, KeyError, OSError, RecursionError):
         return [dict(id="grid-error", name="Podcast 產出驗收", status="read_error", latest=None,
@@ -1430,7 +1433,7 @@ def _with_podcast_grid(items):
         if item["id"] in replaced:
             continue
         if item["id"] in schedules:
-            item["name"] = "排程有跑：" + item["name"]
+            item["name"] = "排程有沒有跑：" + item["name"]
         kept.append(item)
     return kept + _podcast_items()
 

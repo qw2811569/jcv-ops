@@ -4622,7 +4622,7 @@ def notify_worker_stuck(ws_plan, now, check_only=False, no_notify=False, monoton
 
 
 PODCAST_ROOT = "/Volumes/JCV-Projects/runtime/jcv-podcast/podcast"
-PRODUCE_SCAN_SECONDS = 8
+PRODUCE_SCAN_SECONDS = 28  # plus 2s scan grace, including worker startup
 PRODUCE_BASELINE = 82
 
 
@@ -4637,6 +4637,29 @@ def _produce_scan(root, now, deadlines):
         raise ValueError(f"Podcast SSD 或檔案讀取失敗 ({type(exc).__name__})") from None
 
 
+def _record_first_outputs(grid, previous):
+    """A later rewrite is not proof that this episode first arrived late.
+
+    Keep only verified mtime observations, never fill a missing cell from
+    history. Preserve the current file fingerprint separately in the grid.
+    """
+    observed = previous.setdefault("first_mtime", {})
+    for episode, row in grid["episodes"].items():
+        for index, cell in row["cells"].items():
+            if cell["time_source"] != "mtime" or index in ("12", "13", "14"):
+                continue
+            key = f"{episode}:{index}"
+            evidence = {k: cell[k] for k in ("produced_at", "path", "sha256", "bytes")}
+            first = observed.get(key)
+            if not first or first["path"] != cell["path"] or first["produced_at"] >= cell["produced_at"]:
+                observed[key] = evidence
+                continue
+            cell["current"] = evidence
+            cell.update(first)
+            if cell["status"] == "late" and first["produced_at"] <= cell["deadline"]:
+                cell.update(status="ok", reason=None)
+
+
 def _produce_events(grid, previous):
     issues = []
     changes = {}
@@ -4646,9 +4669,9 @@ def _produce_events(grid, previous):
         issues.append(make_issue("produce:checker", "produce", "Podcast 驗收器錯誤", reason))
         if not sent.get("checker"):
             changes["checker"] = ("error", f"驗收器錯誤，請查 SSD、registry 與驗收程式（{reason}）")
-        return issues, changes
-
-    if sent.get("checker"):
+        if not grid.get("episodes"):
+            return issues, changes
+    elif sent.get("checker"):
         changes["checker"] = (None, "驗收器已恢復")
     for episode, row in grid["episodes"].items():
         if int(episode[2:]) <= previous["baseline"]:
@@ -4680,20 +4703,32 @@ def _produce_watch(config, state_dir, now, check_only, no_notify, dispatch):
     report = {"path": str(path)}
     previous = {"baseline": PRODUCE_BASELINE, "sent": {}}
     started = time.monotonic()
+    state_read = False
     try:
         try:
-            saved = read_regular_json(state_path)
+            saved = read_regular_json(state_path, 16 * 1024 * 1024)
         except FileNotFoundError:
             pass
         else:
             if not isinstance(saved, dict) or not isinstance(saved.get("sent"), dict) or type(saved.get("baseline")) is not int:
                 raise ValueError("invalid produce state")
             previous = saved
+        state_read = True
         grid = _run_scan(_produce_scan, PRODUCE_SCAN_SECONDS, root=PODCAST_ROOT, now=now,
                          deadlines=settings.get("deadlines", {}))
         report["episodes"] = len(grid["episodes"])
+        _record_first_outputs(grid, previous)
     except Exception as exc:
-        reason = "逾時" if isinstance(exc, _ScanFailed) and exc.timed_out else type(exc).__name__
+        if not state_read:
+            reason = "通知紀錄讀取失敗"
+        elif isinstance(exc, _ScanFailed):
+            reason = "逾時" if exc.timed_out else "巡檢程序失敗"
+            if "registry" in str(exc):
+                reason = "registry 格式錯誤或缺少應檢集數"
+            if "Podcast SSD" in str(exc):
+                reason = "SSD 或 registry 讀取失敗"
+        else:
+            reason = type(exc).__name__
         grid = {"schema": "jcv.podcast-grid/v1", "checked_at": now.isoformat(), "error": reason}
 
     if not check_only:
@@ -4711,14 +4746,14 @@ def _produce_watch(config, state_dir, now, check_only, no_notify, dispatch):
     if check_only or no_notify:
         if changes:
             report["telegram"] = "suppressed"
-        return report, issues
+        changes = {}
 
     # Only mark lines actually delivered. A long backlog continues next round.
     if changes:
         text = "Podcast 產出巡檢（台北時間）"
         batch = {}
         for key, (value, line) in changes.items():
-            if len(text) + len(line) > 4000:
+            if len(text) + 1 + len(line) > MAX_TELEGRAM_TEXT:
                 break
             text += "\n" + line
             batch[key] = value
@@ -4732,10 +4767,11 @@ def _produce_watch(config, state_dir, now, check_only, no_notify, dispatch):
                     previous["sent"].pop(key, None)
                 else:
                     previous["sent"][key] = value
-    try:
-        _save_json_state(state_path, previous)
-    except OSError:
-        report["state_error"] = "無法儲存通知紀錄"
+    if not check_only and state_read:
+        try:
+            _save_json_state(state_path, previous)
+        except OSError:
+            report["state_error"] = "無法儲存通知紀錄"
     return report, issues
 
 
@@ -4964,7 +5000,7 @@ def run_once(
         tg_recovery_status = "suppressed" if recoveries_to_send else "none"
     else:
         if alerts_to_send:
-            alert_text = format_alert_message(host_label, now, alerts_to_send, issue_count)
+            alert_text = format_alert_message(host_label, now, alerts_to_send, _alert_count(all_issues))
             delivered_alerts, tg_alert_status = _dispatch_telegram(
                 tg_env, tg_cfg, alert_text, telegram_sender
             )

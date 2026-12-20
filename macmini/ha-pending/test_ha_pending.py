@@ -849,7 +849,7 @@ class ProdCheckTests(unittest.TestCase):
             result = self._report()["repos"][0]
             self.assertEqual(result["status"], "pending")
             self.assertEqual(result["total"], 18)
-            self.assertTrue(result["items"][0]["name"].startswith("排程有跑"))
+            self.assertTrue(result["items"][0]["name"].startswith("排程有沒有跑"))
             self.assertNotIn("research-brief", [item["id"] for item in result["items"]])
             text = self._cli()
             self.assertIn("正常 1；待判定 17", text)
