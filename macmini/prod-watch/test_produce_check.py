@@ -116,6 +116,9 @@ class GridTests(unittest.TestCase):
         self.assertEqual(cells["10"]["status"], "late")
         self.assertEqual(cells["10"]["final_deadline"], at("25T19:20").isoformat())
         self.assertEqual(cells["11"]["status"], "missing")
+        cells = self.grid(deadlines={"10_final": pc.PENDING})["ep84"]["cells"]
+        self.assertIsNone(cells["10"]["final_deadline"])
+        self.assertEqual(cells["10"]["status"], "ok")
 
     def receive(self, revision, raw, stamp="23T17:00"):
         folder = f"data/drive-received/ep83/r{revision}/"
@@ -185,6 +188,25 @@ class GridTests(unittest.TestCase):
         self.cycle(config=enabled)
         self.assertEqual(self.dispatch.call_count, 2)
         self.assertIn("EP83 第 14 項 錄音前檢查 缺件", self.dispatch.call_args.args[0])
+
+    def test_invalid_settings_still_report_checker_failure(self):
+        _, issues = self.cycle(config={"produce_check": None})
+        self.assertEqual(issues[0]["key"], "produce:checker:worker")
+        self.dispatch.assert_called_once()
+
+    def test_alternative_replacement_reports_current_path_with_first_proof(self):
+        path = "ep83/market-pack.json"
+        alternate = "ep83/recording-market-pack.json"
+        first = self.write(path, {"rows": [1], "fetched_at": at("23T17:30").isoformat()})
+        state = {"sent": {"ep83:4": "missing"}, "baseline": 82}
+        watch._record_first_outputs({"episodes": self.grid()}, state)
+        (self.root / path).unlink()
+        self.write(alternate, {"rows": [2], "fetched_at": at("23T19:00").isoformat()})
+        grid = {"episodes": self.grid()}
+        watch._record_first_outputs(grid, state)
+        cell = grid["episodes"]["ep83"]["cells"]["4"]
+        self.assertEqual((cell["status"], cell["sha256"], cell["current"]["path"]), ("ok", first, alternate))
+        self.assertIn(alternate, watch._produce_events(grid, state)[1]["ep83:4"][1])
 
     def test_history_distinguishes_unknown_mtime_from_proven_late(self):
         self.registry["episodes"]["ep81"] = {"air_date": "2026-12-16", "slot_type": "wed"}

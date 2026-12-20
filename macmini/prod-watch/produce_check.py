@@ -329,7 +329,8 @@ def _cell(root, index, number, slot, air, now, draft, deadlines, historical):
     else:
         due = None if rule == PENDING else _due(air, rule)
     if index == 10:
-        cell["final_deadline"] = _due(air, deadlines["10_final"]).isoformat()
+        final = deadlines["10_final"]
+        cell["final_deadline"] = None if final == PENDING else _due(air, final).isoformat()
     cell["deadline"] = due.isoformat() if due else None
     reason = "找不到檔案"
     try:

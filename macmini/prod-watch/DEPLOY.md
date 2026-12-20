@@ -560,6 +560,8 @@ PY
 
 第 10 項按 17:20 判定，`final_deadline` 19:15 僅供 18:30 重跑那輪參考。第 14 項預設照算、暫停通知。JP-70 安裝後，由 t8 在外部設定把 `produce_check.preflight_enabled` 設為布林值 `true` 才啟用通知。最新完整稿收件後 15 分鐘到期，`checked_draft.revision` 接受資料夾名 `"r3"` 或整數 `3` 等兩種寫法。
 
+靜默期間不消耗通知。開啟後第一輪會彙報 EP83 起仍未解決的預檢缺件、遲到及收件核對錯誤，可能包含安裝前的集數。基準期 EP77–82 仍不通知。
+
 每輪在獨立子程序檢查 EP77 起到台北明天的實際產出，上限 28 秒加 2 秒回傳時間。正式根唯讀。外部設定未指定 `produce_check` 時預設啟用。期限表見 `produce_check.py` 的 `ITEMS`。`produce_check.deadlines` 採相對播出日的「日數 HH:MM」，可覆寫 `10`、`10_final`、`11`、`13`。若外部設定曾複製舊版預設值，換版時須核對並移除過時的覆寫。第 11 項預設 `pending_definition`，顯示「還沒有自動產出」，暫不通知。
 
 - `state_dir/grid.json` 以 `episodes.epN.cells` 儲存各項，路徑見報告的 `produce_check.path`。時間優先用產出內容，其次用 mtime。第 12 項看首份完整收稿。第 13 項的收件紀錄每輪重寫，驗過大小與 SHA 後用 `card-data.json` 的 mtime。第 14 項核對最新完整稿，版號、稿件 SHA 或收件期限改變就重新判定。

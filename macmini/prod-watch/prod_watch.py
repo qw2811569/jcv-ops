@@ -4659,7 +4659,8 @@ def _record_first_outputs(grid, previous):
             receipt = {k: cell[k] for k in ("revision", "receipt_sha256") if k in cell}
             first = observed.get(key)
             due = datetime.fromisoformat(cell["deadline"])
-            # JO-43 also saved late observations. They are not on-time proof.
+            # JO-43 stored one shared mtime for several episodes. Recheck it
+            # per deadline: the same write can prove EP81 but not EP77/79.
             if not first or datetime.fromisoformat(first["produced_at"]) > due:
                 if datetime.fromisoformat(cell["produced_at"]) <= due:
                     observed[key] = evidence
@@ -4677,7 +4678,7 @@ def _record_first_outputs(grid, previous):
 
 def _produce_detail(index, cell):
     deadline = datetime.fromisoformat(cell["deadline"])
-    detail = f"{cell['path']}，期限 {deadline:%Y-%m-%d %H:%M}"
+    detail = f"{cell.get('current', cell)['path']}，期限 {deadline:%Y-%m-%d %H:%M}"
     if cell["status"] == "missing":
         hint = "。先確認 MacBook 的 auto-transcript 有沒有在跑" if index in ("15", "16", "17", "18") else ""
         return f"缺件 {detail}（{cell['reason']}）{hint}"
@@ -4813,7 +4814,8 @@ def _produce_watch(config, state_dir, now, check_only, no_notify, dispatch):
     if grid.get("errors"):
         report["error"] = "、".join(list(grid["errors"].values())[:5])
     report["elapsed_seconds"] = round(time.monotonic() - started, 3)
-    issues, changes = _produce_events(grid, previous, settings.get("preflight_enabled") is True)
+    preflight_enabled = isinstance(settings, dict) and settings.get("preflight_enabled") is True
+    issues, changes = _produce_events(grid, previous, preflight_enabled)
     report["issue_count"] = len(issues)
     report["telegram"] = "none"
     if check_only or no_notify:
