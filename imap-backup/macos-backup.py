@@ -30,7 +30,7 @@ R2：clone 先過白名單可信檢查（全 scope 設定、無 replace／graft�
 事件完整保留；批次總量 128 MiB、項目數 40000 與 Linux 相同。超界整輪失敗，不跳過、不截斷。
 Linux imap-backup.py 仍是 16 MiB，不變。
 """
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import ctypes
 import fcntl
 import hashlib
@@ -634,7 +634,9 @@ def child(kind, config, config_path, run_id):
     env = {'PATH': '/usr/bin:/bin:/usr/sbin:/sbin', 'LANG': 'C.UTF-8', 'HOME': str(home), 'TMPDIR': str(home),
            'TZ': 'Asia/Taipei'}
     code, out, err, timed, _ = spawn(argv, env, TIMEOUT[kind], active_path(config), {'phase': kind, 'runId': run_id})
-    sys.stdout.write(out)
+    # 逾時可能只收到半行，下一筆狀態仍須從新行開始。
+    if out:
+        sys.stdout.write(out if out.endswith('\n') else out + '\n')
     sys.stderr.write(err[-4000:])
     if timed:
         return 124, kind + '_timeout', out
@@ -675,7 +677,93 @@ def parse_phase_line(output, phase):
     return {}
 
 
+def next_backup(started):
+    # 固定本輪的截止點，避免第一次逾時或睡眠跨過排程後又多算一天。
+    now = datetime.fromtimestamp(started, ZoneInfo('Asia/Taipei'))
+    early = now.replace(hour=17, minute=5, second=0, microsecond=0)
+    late = early.replace(hour=23, minute=20)
+    return next(slot.timestamp() for slot in (early, late, early + timedelta(days=1)) if slot > now)
+
+
+def retry_context(exports):
+    try:
+        free = round(shutil.disk_usage(exports).free / (1 << 30), 1)
+    except OSError:
+        free = None
+    busy = []
+    incomplete = False
+    for name in ('node --test', 'npm ci', 'pytest', 'bfs', 'du'):
+        # pgrep 只比對，不取回命令列或 PID；探測失敗不影響備份。
+        pattern = '^([^[:space:]]*/)?' + name.replace(' ', '[[:space:]]+') + '([[:space:]]|$)'
+        try:
+            probe = subprocess.run(['/usr/bin/pgrep', '-f', pattern], timeout=1,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.TimeoutExpired):
+            incomplete = True
+            continue
+        if probe.returncode == 0:
+            busy.append(name)
+        elif probe.returncode != 1:
+            incomplete = True
+    context = {'freeGiB': free, 'busy': busy}
+    if incomplete:
+        context['busyIncomplete'] = True
+    return context
+
+
+def run_export(config, config_path, deadline, result):
+    run_id = result['runId']
+    result['exportAttempts'] = 1
+    code, why, out = child('export', config, config_path, run_id)
+    if code == 124 and why == 'export_timeout':
+        delay = config.get('exportRetryDelay', EXPORT_RETRY_DELAY)
+        # 三段各預留完整 timeout，另留 2 分鐘給收尾（每組 TERM/KILL 及管線正常上限 35 秒）。
+        latest = deadline - sum(TIMEOUT.values()) - 120
+
+        def can_retry(wait):
+            # spawn 已 ensure_stopped，但 unlink 可能失敗。只接受確定不存在。
+            try:
+                active_path(config).lstat()
+            except FileNotFoundError:
+                return time.time() + wait < latest
+            except OSError:
+                pass
+            return False
+
+        if can_retry(delay):
+            time.sleep(delay)
+            context = retry_context(config['exports'])
+            if can_retry(0):
+                result.update(exportAttempts=2, retryContext=context)
+                code, why, out = child('export', config, config_path, run_id)
+                if code == 124 and why == 'export_timeout':
+                    why = 'export_timeout_after_retry'
+    if code != 0:
+        raise RuntimeError('export_failed:' + why)
+    meta = parse_phase_line(out, 'export')
+    require(meta.get('status') == 'EXPORTED' and meta.get('runId') == run_id
+            and type(meta.get('pendingAfter')) is int and meta['pendingAfter'] == 0,
+            'export_pending_remaining')
+    return meta
+
+
+def finish_run(config, result):
+    result['finishedAt'] = datetime.now(ZoneInfo('Asia/Taipei')).isoformat(timespec='seconds')
+    # 狀態檔只留階段與錯誤碼，不收事件檔名、子程序輸出或整份推送結果。
+    summary = {key: result.get(key) for key in ('status', 'reasonCode', 'runId', 'finishedAt', 'exportAttempts')}
+    if summary['reasonCode']:
+        code = ':'.join(summary['reasonCode'].split(':')[:2])
+        summary['reasonCode'] = code if re.fullmatch(r'[A-Za-z0-9_-]+(?::[A-Za-z0-9_-]+)?', code) else 'unknown'
+    try:
+        write_replace(config['state'] / 'last-run.json', (json.dumps(summary) + '\n').encode())
+    except OSError:
+        result['statusWriteFailed'] = True
+    emit(result)
+    return 0 if result['status'] == 'RUN_OK' else 1
+
+
 def run(config_path):
+    started = time.time()
     require(darwin() or not REQUIRE_DARWIN, 'macos_required')
     require(os.geteuid() != 0, 'root_refused')
     program = Path(__file__).resolve()
@@ -703,55 +791,53 @@ def run(config_path):
             require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid()
                     and stat.S_IMODE(info.st_mode) == 0o700, key + '_owner_or_mode')
         run_id = time.strftime('%Y%m%dT%H%M%S%z') + '-' + uuid.uuid4().hex[:8]
+        result = {'runId': run_id, 'status': 'RUN_OK'}
         emit({'phase': 'start', 'runId': run_id})
         try:
-            gate = {'runId': run_id, 'pid': os.getpid()}
-            export_meta = None
-            if is_v2(config):
-                write_replace(gate_path(config), json.dumps({**gate, 'phase': 'export'}).encode())
-                code, why, export_out = child('export', config, config_path, run_id)
-                if code != 0:
-                    raise RuntimeError('export_failed:' + why)
-                export_meta = parse_phase_line(export_out, 'export')
-                require(export_meta.get('status') == 'EXPORTED'
-                        and export_meta.get('runId') == run_id
-                        and type(export_meta.get('pendingAfter')) is int
-                        and export_meta['pendingAfter'] == 0,
-                        'export_pending_remaining')
-            write_replace(gate_path(config), json.dumps({**gate, 'phase': 'collect'}).encode())
-            code, why, _ = child('collect', config, config_path, run_id)
-            if code != 0:
-                raise RuntimeError('collect_failed:' + why)
-            sealed = config['spool'] / ('run-' + run_id) / 'collect.json'
-            require(json.loads(read_small(sealed, 16 * 1024 * 1024)).get('runId') == run_id, 'collect_failed:not_sealed')
-            # 當輪 collect 成功並封存，才把閘門切到 push。
-            push_gate = {**gate, 'phase': 'push'}
-            if export_meta is not None:
-                push_gate['pendingAfter'] = export_meta['pendingAfter']
-            write_replace(gate_path(config), json.dumps(push_gate).encode())
-            code, why, out = child('push', config, config_path, run_id)
-            if code != 0:
-                raise RuntimeError('push_failed:' + why)
-            require('remote verified ' in out and f'run {run_id}' in out, 'push_not_verified')
-            if is_v2(config):
-                push_meta = parse_phase_line(out, 'push')
-                pending_after = push_meta.get('pendingAfter')
-                require(type(pending_after) is int and pending_after == 0, 'export_pending_remaining')
-                emit({
-                    'status': 'RUN_OK',
-                    'runId': run_id,
-                    'newBatches': push_meta.get('newBatches', []),
-                    'newEvents': push_meta.get('newEvents', 0),
-                    'pendingAfter': pending_after,
-                    'largeFiles': push_meta.get('largeFiles', []),
-                })
-                return 0
-        finally:
-            gate_path(config).unlink(missing_ok=True)
-        emit({'status': 'RUN_OK', 'runId': run_id})
-        return 0
+            try:
+                result.update(run_stages(config, config_path, next_backup(started), result))
+            finally:
+                gate_path(config).unlink(missing_ok=True)
+        except Exception as error:
+            result.update(status='FAILED', reasonCode=reason(error))
+        return finish_run(config, result)
     finally:
         os.close(fd)
+
+
+def run_stages(config, config_path, deadline, result):
+    run_id = result['runId']
+    gate = {'runId': run_id, 'pid': os.getpid()}
+    export_meta = None
+    if is_v2(config):
+        write_replace(gate_path(config), json.dumps({**gate, 'phase': 'export'}).encode())
+        export_meta = run_export(config, config_path, deadline, result)
+    write_replace(gate_path(config), json.dumps({**gate, 'phase': 'collect'}).encode())
+    code, why, _ = child('collect', config, config_path, run_id)
+    if code != 0:
+        raise RuntimeError('collect_failed:' + why)
+    sealed = config['spool'] / ('run-' + run_id) / 'collect.json'
+    require(json.loads(read_small(sealed, 16 * 1024 * 1024)).get('runId') == run_id, 'collect_failed:not_sealed')
+    # 當輪 collect 成功並封存，才把閘門切到 push。
+    push_gate = {**gate, 'phase': 'push'}
+    if export_meta is not None:
+        push_gate['pendingAfter'] = export_meta['pendingAfter']
+    write_replace(gate_path(config), json.dumps(push_gate).encode())
+    code, why, out = child('push', config, config_path, run_id)
+    if code != 0:
+        raise RuntimeError('push_failed:' + why)
+    require('remote verified ' in out and f'run {run_id}' in out, 'push_not_verified')
+    if is_v2(config):
+        push_meta = parse_phase_line(out, 'push')
+        pending_after = push_meta.get('pendingAfter')
+        require(type(pending_after) is int and pending_after == 0, 'export_pending_remaining')
+        return {
+            'newBatches': push_meta.get('newBatches', []),
+            'newEvents': push_meta.get('newEvents', 0),
+            'pendingAfter': pending_after,
+            'largeFiles': push_meta.get('largeFiles', []),
+        }
+    return {}
 
 
 # ---- export：唯讀來源，只讀新檔，分批原子封存到 exports --------------------

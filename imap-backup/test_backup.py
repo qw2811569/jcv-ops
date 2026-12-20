@@ -11,7 +11,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from datetime import datetime
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 GATE = '''import json,sys
@@ -41,6 +44,132 @@ def load():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+class MacExportRetry(unittest.TestCase):
+    """只跑 macOS 的 run/child，所有子程序和排程時間都用替身。"""
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        spec = importlib.util.spec_from_file_location('mac_backup', HERE / 'macos-backup.py')
+        app = self.app = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(app)
+        self.config = {name: root / name for name in ('state', 'exports', 'spool', 'lock')}
+        for name in ('state', 'exports', 'spool'):
+            self.config[name].mkdir(mode=0o700)
+        self.config.update(schema=app.SCHEMA_V2, exportRetryDelay=7)
+        app.REQUIRE_DARWIN = False
+        app.darwin = lambda: False
+        app.trusted = lambda path: None
+        app.taipei = lambda: True
+        app.load_config = lambda path: self.config
+        app.check_mounts = lambda *a, **kw: None
+        app.VOLUMES_ROOT = root / 'Volumes'
+        app.spawn = self.spawn
+        self.clock = datetime.fromisoformat('2026-12-20T17:05:00+08:00').timestamp()
+        app.time = mock.Mock(wraps=time)
+        app.time.time.side_effect = lambda: self.clock
+        app.time.sleep.side_effect = self.advance
+        app.subprocess = mock.Mock(TimeoutExpired=subprocess.TimeoutExpired)
+        app.subprocess.run.return_value.returncode = 1
+        self.phases = []
+        self.timeouts = ['export']
+        self.leave_marker = False
+
+    def advance(self, seconds):
+        self.clock += seconds
+
+    def spawn(self, argv, env, timeout, marker, info):
+        phase, rid = info['phase'], info['runId']
+        self.phases.append(phase)
+        if self.timeouts and self.timeouts[0] == phase:
+            self.timeouts.pop(0)
+            self.advance(timeout)
+            if self.leave_marker:
+                marker.touch()
+            return 124, '', '', True, 42
+        record = dict(info, pendingAfter=0, status='EXPORTED')
+        if phase == 'collect':
+            sealed = self.config['spool'] / ('run-' + rid)
+            sealed.mkdir()
+            (sealed / 'collect.json').write_text(json.dumps(info))
+        prefix = f'remote verified run {rid}\n' if phase == 'push' else ''
+        return 0, prefix + json.dumps(record) + '\n', '', False, 42
+
+    def result(self, expected_code):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = self.app.run(Path('unused'))
+        self.assertEqual(code, expected_code)
+        last = json.loads(output.getvalue().splitlines()[-1])
+        saved = json.loads((self.config['state'] / 'last-run.json').read_text())
+        self.assertEqual(set(saved), {'status', 'reasonCode', 'runId', 'finishedAt', 'exportAttempts'})
+        for key in saved:
+            self.assertEqual(saved[key], last.get(key))
+        self.assertTrue(saved['runId'])
+        self.assertIsNotNone(datetime.fromisoformat(saved['finishedAt']).tzinfo)
+        return last
+
+    def test_timeout_then_success(self):
+        self.app.subprocess.run.return_value.returncode = 0
+        last = self.result(0)
+        self.assertEqual(self.phases, ['export', 'export', 'collect', 'push'])
+        self.app.time.sleep.assert_called_once_with(7)
+        self.assertEqual((last['status'], last['exportAttempts']), ('RUN_OK', 2))
+        self.assertIn('node --test', last['retryContext']['busy'])
+        self.assertIsInstance(last['retryContext']['freeGiB'], float)
+
+    def test_timeout_twice_even_if_probes_fail(self):
+        del self.config['exportRetryDelay']
+        self.timeouts.append('export')
+        self.app.subprocess.run.side_effect = OSError
+        with mock.patch.object(self.app.shutil, 'disk_usage', side_effect=OSError):
+            last = self.result(1)
+        self.assertEqual(self.phases, ['export', 'export'])
+        self.app.time.sleep.assert_called_once_with(self.app.EXPORT_RETRY_DELAY)
+        self.assertEqual((last['status'], last['exportAttempts']), ('FAILED', 2))
+        self.assertEqual(last['reasonCode'], 'export_failed:export_timeout_after_retry')
+        self.assertIsNone(last['retryContext']['freeGiB'])
+        self.assertTrue(last['retryContext']['busyIncomplete'])
+
+    def test_non_timeout_not_retried(self):
+        self.app.spawn = mock.Mock(return_value=(1, '{"reasonCode":"source_hash_mismatch"}', '', False, 42))
+        last = self.result(1)
+        self.assertEqual((last['exportAttempts'], last['reasonCode']), (1, 'export_failed:source_hash_mismatch'))
+        self.app.spawn.assert_called_once()
+
+    def test_late_slot_reserves_until_tomorrow(self):
+        self.clock = datetime.fromisoformat('2026-12-20T23:20:00+08:00').timestamp()
+        self.assertEqual(self.app.next_backup(self.clock) - self.clock, (17 * 60 + 45) * 60)
+        self.assertEqual(self.result(0)['exportAttempts'], 2)
+
+    def test_collect_timeout(self):
+        self.timeouts = ['collect']
+        self.assertEqual(self.result(1)['reasonCode'], 'collect_failed:collect_timeout')
+        self.assertEqual(self.phases, ['export', 'collect'])
+
+    def test_push_timeout(self):
+        self.timeouts = ['push']
+        self.assertEqual(self.result(1)['reasonCode'], 'push_failed:push_timeout')
+        self.assertEqual(self.phases, ['export', 'collect', 'push'])
+
+    def test_budget_reserves_collect_and_push(self):
+        self.clock = datetime.fromisoformat('2026-12-20T22:00:00+08:00').timestamp()
+        self.assertEqual(self.result(1)['exportAttempts'], 1)
+        self.assertEqual(self.phases, ['export'])
+        self.app.time.sleep.assert_not_called()
+
+    def test_does_not_roll_deadline_forward_after_sleep(self):
+        self.app.time.sleep.side_effect = lambda _: self.advance(7 * 3600)
+        self.assertEqual(self.result(1)['reasonCode'], 'export_failed:export_timeout')
+        self.assertEqual(self.phases, ['export'])
+
+    def test_uncleared_marker_blocks_retry(self):
+        self.leave_marker = True
+        self.assertEqual(self.result(1)['exportAttempts'], 1)
+        self.assertEqual(self.phases, ['export'])
+        self.app.time.sleep.assert_not_called()
 
 
 class Case(unittest.TestCase):
