@@ -273,7 +273,7 @@ def _scan_worker(name, fd):
     global _scan_slot
     if fd != "None":
         _scan_slot = mmap.mmap(int(fd), _SCAN_SLOT_BYTES)
-    scans = (sample_caches, check_imap, _auto_clean, _scan_repo_roots, _temp_pass, _growth_watch)
+    scans = (sample_caches, check_imap, _produce_scan, _auto_clean, _scan_repo_roots, _temp_pass, _growth_watch)
     fn = next(scan for scan in scans if scan.__name__ == name)
     args = json.load(sys.stdin)
     args["now"] = datetime.fromisoformat(args["now"])
@@ -4621,6 +4621,248 @@ def notify_worker_stuck(ws_plan, now, check_only=False, no_notify=False, monoton
     }
 
 
+PODCAST_ROOT = "/Volumes/JCV-Projects/runtime/jcv-podcast/podcast"
+PRODUCE_SCAN_SECONDS = 60  # plus 2s scan grace, including worker startup
+PRODUCE_BASELINE = 82
+
+
+def _produce_scan(root, now, deadlines, baseline=PRODUCE_BASELINE):
+    # -I excludes the script directory. Load the sibling in this immutable
+    # release inside the bounded worker, so a broken module also raises an alert.
+    import runpy
+    module = runpy.run_path(str(Path(WORKER_SCRIPT).with_name("produce_check.py")))
+    try:
+        return module["build_grid"](root, now, deadlines, baseline)
+    except OSError as exc:
+        raise ValueError(f"Podcast SSD 或檔案讀取失敗 ({type(exc).__name__})") from None
+
+
+def _record_first_outputs(grid, previous):
+    """A later rewrite is not proof that this episode first arrived late.
+
+    Keep only verified observations, never fill a missing cell from
+    history. Preserve the current file fingerprint separately in the grid.
+    """
+    observed = previous.setdefault("first_outputs", {})
+    # Keep JO-43's exact five-field evidence shape readable on rollback.
+    receipts = previous.setdefault("first_receipts", {})
+    for episode, row in grid["episodes"].items():
+        for index, cell in row["cells"].items():
+            if not cell["produced_at"] or not cell["deadline"]:
+                continue
+            key = f"{episode}:{index}"
+            if index == "14":
+                # A scheduled recheck may replace latest.json. A new script
+                # or revision must earn its own proof within its own window.
+                key += f":{cell['draft_revision']}:{cell['draft_sha256']}:{cell['deadline']}"
+            evidence = {k: cell[k] for k in ("produced_at", "time_source", "path", "sha256", "bytes")}
+            receipt = {k: cell[k] for k in ("revision", "receipt_sha256") if k in cell}
+            first = observed.get(key)
+            due = datetime.fromisoformat(cell["deadline"])
+            # JO-43 stored one shared mtime for several episodes. Recheck it
+            # per deadline: the same write can prove EP81 but not EP77/79.
+            if not first or datetime.fromisoformat(first["produced_at"]) > due:
+                if datetime.fromisoformat(cell["produced_at"]) <= due:
+                    observed[key] = evidence
+                    if receipt:
+                        receipts[key] = receipt
+                continue
+            if first == evidence and receipts.get(key, {}) == receipt:
+                continue
+            cell["current"] = {**evidence, **receipt}
+            cell.update(first)
+            cell.update(receipts.get(key, {}))
+            if cell["status"] in ("late", "undefined"):
+                cell.update(status="ok", reason=None)
+
+
+def _produce_detail(index, cell):
+    deadline = datetime.fromisoformat(cell["deadline"])
+    detail = f"{cell.get('current', cell)['path']}，期限 {deadline:%Y-%m-%d %H:%M}"
+    if cell["status"] == "missing":
+        hint = "。先確認 MacBook 的 auto-transcript 有沒有在跑" if index in ("15", "16", "17", "18") else ""
+        return f"缺件 {detail}（{cell['reason']}）{hint}"
+    if cell["status"] == "late":
+        produced = datetime.fromisoformat(cell["produced_at"])
+        minutes = math.ceil((produced - deadline).total_seconds() / 60)
+        return f"晚 {minutes} 分鐘，檔案已經有了，{detail}，產生於 {produced:%Y-%m-%d %H:%M:%S}"
+    return detail
+
+
+def _produce_events(grid, previous, preflight_enabled=False):
+    issues = []
+    changes = {}
+    sent = previous["sent"]
+    # Rebuild on every scan, including failed scans with no episodes. Only
+    # sent records delivery, so pre-streak snapshots can still recover.
+    prior = previous.get("checker_streaks", {})
+    if not isinstance(prior, dict):
+        prior = {}
+    active = {}
+    for code, reason in grid.get("errors", {}).items():
+        episode = code.partition(":")[2]
+        if episode and int(episode[2:]) <= previous["baseline"]:
+            continue
+        key = "checker:" + code
+        count = prior.get(key, 0)
+        active[key] = 2 if type(count) is int and count >= 1 else 1
+        issues.append(make_issue("produce:" + key, "produce", "Podcast 驗收器錯誤", reason))
+        if active[key] == 2 and not sent.get(key) and (preflight_enabled or not code.startswith("receipt:")):
+            changes[key] = ("error", f"驗收器錯誤，{reason}")
+    previous["checker_streaks"] = active
+    if not grid.get("episodes"):
+        return issues, changes
+    for key, value in sent.items():
+        if not preflight_enabled and key.startswith("checker:receipt:"):
+            continue
+        if key.startswith("checker:") and value == "error" and key not in active:
+            changes[key] = (None, f"驗收器已恢復（{key[8:]}）")
+    for episode, row in grid["episodes"].items():
+        if int(episode[2:]) <= previous["baseline"]:
+            continue
+        for index, cell in row["cells"].items():
+            key = f"{episode}:{index}"
+            before = sent.get(key)
+            status = cell["status"]
+            if not cell["deadline"] or status not in ("missing", "late", "ok"):
+                continue
+            title = f"{episode.upper()} 第 {index} 項 {cell['name']}"
+            detail = _produce_detail(index, cell)
+            if status != "ok":
+                issues.append(make_issue("produce:" + key, "produce", title, detail))
+            if index == "14" and not preflight_enabled:
+                continue
+            # A file first seen late can subsequently disappear. Report the
+            # missing file once, even if the late alert was already delivered.
+            if (not before and status != "ok") or (status == "missing" and before in ("late", "late_restored")):
+                changes[key] = (status, f"{title} {detail}")
+            elif (before == "missing" and status in ("ok", "late")) or (before == "late" and status == "ok"):
+                suffix = "（逾期）" if status == "late" else ""
+                changes[key] = ("late_restored" if before == "late" else "restored",
+                                f"{title} 已補上{suffix} {detail}")
+    return issues, changes
+
+
+def _produce_state(state_dir):
+    """A corrupt notification snapshot must neither erase history nor stop scans."""
+    snapshots, writable, faults = [], [], {}
+    for name in ("produce-state.json", "produce-state-backup.json"):
+        path = state_dir / name
+        try:
+            if not stat.S_ISREG(path.lstat().st_mode):
+                raise ValueError
+            saved = read_regular_json(path, 16 * 1024 * 1024)
+            if (not isinstance(saved, dict) or type(saved.get("baseline")) is not int
+                    or type(saved.get("generation", 0)) is not int
+                    or not isinstance(saved.get("sent"), dict)
+                    or not isinstance(saved.get("first_receipts", {}), dict)
+                    or not isinstance(saved.get("first_outputs", {}), dict)):
+                raise ValueError
+            for record in saved.get("first_receipts", {}).values():
+                if not isinstance(record, dict) or set(record) != {"revision", "receipt_sha256"}:
+                    raise ValueError
+            for record in saved.get("first_outputs", {}).values():
+                if (not isinstance(record, dict) or set(record) != {"path", "produced_at", "time_source", "sha256", "bytes"}
+                        or not isinstance(record["produced_at"], str)):
+                    raise ValueError
+                if datetime.fromisoformat(record["produced_at"]).tzinfo is None:
+                    raise ValueError
+            snapshots.append(saved)
+        except FileNotFoundError:
+            pass
+        except (ValueError, OSError, RecursionError):
+            faults[name] = f"通知紀錄讀取失敗 {name}"
+            continue  # preserve the damaged file for diagnosis
+        writable.append(path)
+    if not writable:
+        # Both copies are damaged. Preserve the originals before rebuilding.
+        writable = [state_dir / "produce-state-backup.json"]
+    previous = max(snapshots, key=lambda s: s.get("generation", 0),
+                   default={"baseline": PRODUCE_BASELINE, "sent": {}})
+    return previous, writable, faults
+
+
+def _scan_failure(exc):
+    if isinstance(exc, _ScanFailed):
+        if exc.timed_out:
+            return "timeout", "逾時"
+        if "Podcast SSD" in str(exc):
+            return "storage", "SSD 或 registry 讀取失敗"
+        if "registry" in str(exc):
+            return "registry", "registry 格式錯誤或缺少應檢集數"
+    return "worker", f"巡檢程序失敗（{type(exc).__name__}）"
+
+
+def _produce_watch(config, state_dir, now, check_only, no_notify, dispatch):
+    settings = config.get("produce_check", {})
+    if isinstance(settings, dict) and settings.get("enabled") is False:
+        return {"enabled": False}, []
+    path = state_dir / "grid.json"
+    report = {"path": str(path)}
+    started = time.monotonic()
+    previous, writable, faults = _produce_state(state_dir)
+    try:
+        grid = _run_scan(_produce_scan, PRODUCE_SCAN_SECONDS, root=PODCAST_ROOT, now=now,
+                         deadlines=settings.get("deadlines", {}), baseline=previous["baseline"])
+        report["episodes"] = len(grid["episodes"])
+        _record_first_outputs(grid, previous)
+    except Exception as exc:
+        code, reason = _scan_failure(exc)
+        faults[code] = reason
+        grid = {"schema": "jcv.podcast-grid/v1", "checked_at": now.isoformat(), "episodes": {}}
+    if faults:
+        grid.setdefault("errors", {}).update(faults)
+    if not check_only:
+        try:
+            state_dir.mkdir(parents=True, exist_ok=True)
+            _save_json_state(path, grid)
+        except OSError:
+            grid.setdefault("errors", {})["write"] = "grid.json 無法寫入"
+    if grid.get("errors"):
+        report["error"] = "、".join(list(grid["errors"].values())[:5])
+    report["elapsed_seconds"] = round(time.monotonic() - started, 3)
+    preflight_enabled = isinstance(settings, dict) and settings.get("preflight_enabled") is True
+    issues, changes = _produce_events(grid, previous, preflight_enabled)
+    report["issue_count"] = len(issues)
+    report["telegram"] = "none"
+    if check_only or no_notify:
+        if changes:
+            report["telegram"] = "suppressed"
+        changes = {}
+
+    # Only mark lines actually delivered. A long backlog continues next round.
+    if changes:
+        text = "Podcast 產出巡檢（台北時間）"
+        batch = {}
+        for key, (value, line) in changes.items():
+            if len(text) + 1 + len(line) > MAX_TELEGRAM_TEXT:
+                break
+            text += "\n" + line
+            batch[key] = value
+        try:
+            delivered, report["telegram"] = dispatch(text)
+        except Exception:
+            delivered, report["telegram"] = False, "failed"
+        if delivered and report["telegram"] == "sent":
+            for key, value in batch.items():
+                if value is None:
+                    previous["sent"].pop(key, None)
+                else:
+                    previous["sent"][key] = value
+    if not check_only:
+        previous["generation"] = previous.get("generation", 0) + 1
+        for state_path in writable:
+            try:
+                if state_path.name in faults:
+                    if not stat.S_ISREG(state_path.lstat().st_mode):
+                        continue
+                    os.replace(state_path, state_path.with_suffix(f".{time.time_ns()}.bad"))
+                _save_json_state(state_path, previous)
+            except OSError:
+                report["state_error"] = "無法儲存通知紀錄"
+    return report, issues
+
+
 def run_once(
     config,
     now=None,
@@ -4760,6 +5002,13 @@ def run_once(
     tg_cfg = config.get("telegram", {})
     tg_env = read_telegram_env(tg_cfg.get("env_file", "~/.config/jcv/portfolio-dashboard/portfolio-runtime.env"))
 
+    produce, produce_issues = _produce_watch(
+        config, state_dir, utc_now() if now_was_none else now, check_only, no_notify,
+        lambda text: _dispatch_telegram(tg_env, tg_cfg, text, telegram_sender),
+    )
+    # Podcast notifications have a lifetime per cell, independent of the
+    # repeating host-alert throttle. Do not feed them into both channels.
+    issue_count += len(produce_issues)
     if check_only:
         check_result = {
             "schema": "jcv.prod-watch-check/v1",
@@ -4767,7 +5016,8 @@ def run_once(
             "at_utc": format_iso_utc(now),
             "ok": issue_count == 0,
             "issue_count": issue_count,
-            "issues": all_issues,
+            "issues": all_issues + produce_issues,
+            "produce_check": produce,
             "disk": {
                 "volumes": disk_report["volumes"],
                 "sample": disk_report["sample"],
@@ -4838,7 +5088,7 @@ def run_once(
         tg_recovery_status = "suppressed" if recoveries_to_send else "none"
     else:
         if alerts_to_send:
-            alert_text = format_alert_message(host_label, now, alerts_to_send, issue_count)
+            alert_text = format_alert_message(host_label, now, alerts_to_send, _alert_count(all_issues))
             delivered_alerts, tg_alert_status = _dispatch_telegram(
                 tg_env, tg_cfg, alert_text, telegram_sender
             )
@@ -4900,6 +5150,7 @@ def run_once(
         disk_report["sample"]["imap"] = {"error": imap_report["error"]}
     try:
         state_dir.mkdir(parents=True, exist_ok=True)
+        disk_report["sample"]["produce_check"] = produce
         append_sample(sample_log_path, disk_report["sample"])
         temp_sample = sample_state_path.with_suffix(".tmp")
         temp_sample.write_text(json.dumps(disk_report["sample"], ensure_ascii=False) + "\n", encoding="utf-8")
@@ -4941,7 +5192,8 @@ def run_once(
         "free_gib": data_vol.get("avail_gib"),
         "used_pct": data_vol.get("used_pct"),
         "issue_count": issue_count,
-        "issues": [item["key"] for item in all_issues],
+        "issues": [item["key"] for item in all_issues + produce_issues],
+        "produce_check": produce,
         "alerts_due": [item["key"] for item in alerts_to_send],
         "recoveries_due": [item["key"] for item in recoveries_to_send],
         "telegram": {

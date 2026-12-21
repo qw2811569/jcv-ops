@@ -219,7 +219,7 @@ def run_demo() -> dict:
         # Seed work repo with real prod-watch, mount path, and real contract (redirect runtime and Python for the isolated demo)
         pw_work = work / "macmini" / "prod-watch"
         pw_work.mkdir(parents=True, exist_ok=True)
-        for fname in ("prod_watch.py", "release.py", "config.json"):
+        for fname in ("prod_watch.py", "produce_check.py", "release.py", "config.json"):
             shutil.copy2(REPO_ROOT / "macmini" / "prod-watch" / fname, pw_work / fname)
 
         mount_work = work / "macmini" / "mount"

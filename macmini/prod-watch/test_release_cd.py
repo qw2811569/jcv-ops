@@ -85,7 +85,7 @@ class ReleaseToolTests(unittest.TestCase):
     def _make_fake_source(self, src_dir: Path) -> None:
         pw_dir = src_dir / "macmini" / "prod-watch"
         pw_dir.mkdir(parents=True, exist_ok=True)
-        for name in ("prod_watch.py", "release.py", "config.json"):
+        for name in ("prod_watch.py", "produce_check.py", "release.py", "config.json"):
             shutil.copy2(HERE / name, pw_dir / name)
 
     def test_preflight_prepare_verify_and_activate_flow(self):
@@ -117,7 +117,7 @@ class ReleaseToolTests(unittest.TestCase):
             rel1 = runtime_root / "releases" / sha1
             prep_res = release.cmd_prepare(src, rel1, sha1)
             self.assertTrue(prep_res["ok"])
-            self.assertEqual(sorted(prep_res["files"]), ["config.default.json", "prod_watch.py", "release.py"])
+            self.assertEqual(sorted(prep_res["files"]), ["config.default.json", "prod_watch.py", "produce_check.py", "release.py"])
             self.assertFalse((rel1 / "config.json").exists())
 
             # Immutability: re-preparing same release dir must fail

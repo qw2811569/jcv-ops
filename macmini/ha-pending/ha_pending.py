@@ -1375,6 +1375,70 @@ def _parse_prod_output(output: bytes, repo: str) -> list[dict]:
     return items
 
 
+PODCAST_GRID = Path("~/Library/Logs/jiucai-disk-watch/grid.json")
+GRID_STATUS = {"missing": "缺產出", "late": "逾期", "not_due": "未到期", "undefined": "待判定"}
+GRID_WAITING = ("not_due", "undefined")
+
+
+def _podcast_items():
+    """A failed/stale snapshot must not leave only green schedule checks."""
+    path = PODCAST_GRID.expanduser()
+    try:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 16 * 1024 * 1024:
+            raise ValueError
+        grid = json.loads(path.read_text(encoding="utf-8"), parse_constant=_reject_constant)
+        if grid["schema"] != "jcv.podcast-grid/v1" or not grid["episodes"]:
+            raise ValueError
+        checked = datetime.fromisoformat(grid["checked_at"])
+        age = datetime.now(TZ_TAIPEI) - checked
+        if not timedelta(0) <= age <= timedelta(minutes=45):
+            raise ValueError
+        items = []
+        for ep, row in grid["episodes"].items():
+            if not re.fullmatch(r"ep[1-9][0-9]*", ep) or set(row["cells"]) != {str(i) for i in range(1, 19)}:
+                raise ValueError
+            for index, cell in row["cells"].items():
+                status = cell["status"]
+                if status == "not_applicable":
+                    continue
+                if status != "ok" and status not in GRID_STATUS:
+                    raise ValueError
+                for key in ("produced_at", "deadline"):
+                    if cell[key] is not None and not _prod_date(cell[key]):
+                        raise ValueError
+                if status in ("ok", "late") and not (cell["produced_at"] and cell["deadline"]):
+                    raise ValueError
+                items.append({
+                    "id": f"grid-{ep}-{index}", "name": f"{ep.upper()} {_prod_text(cell['name'])[:40]}",
+                    "status": status, "latest": cell["produced_at"], "expected": cell["deadline"],
+                    "detail": _prod_text(cell.get("current", cell)["path"] + " " + (cell["reason"] or ""))[:200],
+                })
+        if not items:
+            raise ValueError
+        if grid.get("errors"):
+            reasons = "、".join(list(grid["errors"].values())[:5])
+            items.append(dict(id="grid-error", name="Podcast 產出驗收", status="read_error", latest=None,
+                              expected=None, detail=_prod_text(reasons)[:200]))
+        return items
+    except (ValueError, TypeError, AttributeError, KeyError, OSError, RecursionError):
+        return [dict(id="grid-error", name="Podcast 產出驗收", status="read_error", latest=None,
+                     expected=None, detail="grid.json 讀不到、內容錯誤或超過 45 分鐘未更新")]
+
+
+def _with_podcast_grid(items):
+    # These upstream composite checks are superseded by episode-specific evidence.
+    replaced = {"research-brief", "weekly-scorecard", "postrecord", "biaotai-preview"}
+    schedules = {"drive-receive", "postclose", "recording-preflight", "release"}
+    kept = []
+    for item in items:
+        if item["id"] in replaced:
+            continue
+        if item["id"] in schedules:
+            item["name"] = "排程有沒有跑：" + item["name"]
+        kept.append(item)
+    return kept + _podcast_items()
+
+
 def run_prod_checks(path: Path) -> dict:
     try:
         repos = _read_prod_config(path)
@@ -1404,9 +1468,14 @@ def run_prod_checks(path: Path) -> dict:
                 reason = "無法執行檢查程式"
             except ValueError as exc:
                 reason = _prod_text(str(exc))[:200]
-        abnormal = sum(item["status"] != "ok" for item in items)
+        if repo == "jcv-podcast" and argv is not None:
+            items = _with_podcast_grid(items)
+        waiting = sum(item["status"] in GRID_WAITING for item in items)
+        abnormal = sum(item["status"] != "ok" for item in items) - waiting
+        if status == "ok":
+            status = "abnormal" if abnormal else "pending" if waiting else "ok"
         results.append({
-            "repo": _prod_text(repo), "status": "abnormal" if abnormal else status,
+            "repo": _prod_text(repo), "status": status,
             "total": len(items), "abnormal": abnormal, "items": items, "reason": reason,
         })
     return {
@@ -1421,27 +1490,31 @@ def format_prod_checks(report: dict) -> str:
     failures = []
     missing = []
     lines = ["## 正式機異常"]
+    waiting = 0
     if report.get("error"):
         lines.append(report["error"])
     for result in report["repos"]:
         repo = result["repo"]
         for item in result["items"]:
             if item["status"] != "ok":
+                waiting += int(item["status"] in GRID_WAITING)
+                label = GRID_STATUS.get(item["status"]) or PROD_STATUS[item["status"]]
                 lines.append(
-                    f"{repo}｜{item['name']}｜{PROD_STATUS[item['status']]}｜"
+                    f"{repo}｜{item['name']}｜{label}｜"
                     f"最新 {item['latest'] or '—'}／應為 {item['expected'] or '—'}｜{item['detail']}"
                 )
         if result["status"] == "not_provided":
             missing.append(f"{repo} 尚未提供檢查")
         elif result["status"] in ("failed", "skipped"):
             failures.append(f"{repo} 檢查失敗：{result['reason']}")
-    if not abnormal and not failures and not missing:
+    if not abnormal and not waiting and not failures and not missing:
         return f"正式機 {total} 項全部正常"
     lines.extend(failures)
     lines.extend(missing)
     lines.append(
-        f"正式機 {total} 項：異常 {abnormal}、正常 {total - abnormal}；"
-        f"檢查失敗 {len(failures)} 個 repo、尚未提供 {len(missing)} 個 repo"
+        f"正式機 {total} 項：異常 {abnormal}、正常 {total - abnormal - waiting}；"
+        + (f"待判定 {waiting}；" if waiting else "")
+        + f"檢查失敗 {len(failures)} 個 repo、尚未提供 {len(missing)} 個 repo"
     )
     return "\n".join(lines)
 

@@ -68,6 +68,7 @@ def make_base_config(root, port=18201, services=None, api_base="http://127.0.0.1
     return {
         "schema": "jcv.prod-watch-config/v1",
         "host_label": "mac-mini-test",
+        "produce_check": {"enabled": False},  # never inspect live Podcast data in host fixtures
         "state_dir": str(state_dir),
         "alerting": {"throttle_seconds": 21600, "desktop_notify": desktop_notify},
         "telegram": {"env_file": str(env_file), "api_base": api_base, "timeout_seconds": 5},
@@ -2976,6 +2977,7 @@ class AutoCleanGrowthTests(InProcessScanTests):
         self.state = self.home / "state"
         self.receipts = self.home / "logs/auto-clean.jsonl"
         self.config = {
+            "produce_check": {"enabled": False},
             "disk": {"volumes": [{"name": "data", "path": str(self.volume)}]},
             "hygiene": {
                 "interval_hours": 6, "max_seconds": 60,
