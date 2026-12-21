@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -391,6 +392,85 @@ class CdPullerUnitTests(unittest.TestCase):
             fcntl.flock(fd, fcntl.LOCK_UN)
             os.close(fd)
 
+    def _run_slow_export(self, budget: int = 120) -> dict:
+        self.h.commit_and_push({"app/ver.txt": str(budget)}, contract=self.h.default_contract())
+        export = cd.export_clean_source
+        with patch.object(cd, "time") as clock:
+            clock.monotonic.return_value = 0.0
+
+            def slow_export(*args):
+                export(*args)
+                clock.monotonic.return_value += 157.7
+
+            with patch.object(cd, "export_clean_source", slow_export):
+                return cd.run_once(self.h.registry, now_utc=SAFE_NOW, budget_sec=budget)["repos"][0]
+
+    def test_slow_export_preserves_preflight_budget(self) -> None:
+        for budget in (120, 30):
+            with self.subTest(budget=budget), patch.object(cd, "run_step_commands", wraps=cd.run_step_commands) as run:
+                result = self._run_slow_export(budget)
+                self.assertEqual(run.call_args_list[0].kwargs["phase"], "preflight")
+                self.assertEqual(run.call_args_list[0].kwargs["timeout_sec"], min(60, budget))
+                self.assertEqual(result["status"], "DEPLOYED")
+
+    def test_export_timeout_stops_process_group(self) -> None:
+        sha = self.h.commit_and_push({"app/ver.txt": "1"}, contract=self.h.default_contract())
+        # Only replace git during export. Record the worker and its hanging git child.
+        git = self.root / "git"
+        pids = self.root / "git.pids"
+        git.write_text('#!/bin/sh\necho "$PPID $$" > "$0.pids"\nexec sleep 10\n', encoding="utf-8")
+        git.chmod(0o755)
+        export = cd.export_clean_source
+
+        def hanging_export(*args):
+            with patch.dict(os.environ, {"PATH": str(self.root) + os.pathsep + os.environ["PATH"]}):
+                export(*args)
+
+        with patch.object(cd, "EXPORT_TIMEOUT_SEC", 2), patch.object(cd, "export_clean_source", hanging_export):
+            result = cd.run_once(self.h.registry, now_utc=SAFE_NOW)["repos"][0]
+        self.assertEqual(result["status"], "PREPARE_FAILED")
+        self.assertIn("timed out", result["detail"])
+        self.assertEqual(result["consecutive_failures"], 1)
+        receipt = json.loads(Path(result["receipt_path"]).read_text(encoding="utf-8"))
+        self.assertIs(receipt["deploy_budget_started_after_export"], False)
+        self.assertEqual(receipt["steps"][0]["phase"], "export_clean_source")
+        self.assertFalse((self.h.runtime_root / "releases" / sha).exists())
+        self.assertFalse(list((self.h.cd_root / "staging").iterdir()))
+        for pid in map(int, pids.read_text(encoding="utf-8").split()):
+            for _ in range(100):
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.01)
+            else:
+                self.fail(f"export process {pid} survived timeout")
+
+    def test_post_export_blackout_waits_without_failure(self) -> None:
+        sha = self.h.commit_and_push({"app/ver.txt": "1"}, contract=self.h.default_contract())
+        # 09:29 -> 09:31 Taipei, leaving only 60s before the :32 blackout.
+        export = cd.export_clean_source
+        with patch.object(cd, "utc_now", return_value=SAFE_NOW + timedelta(minutes=14)) as now:
+            def slow_export(*args):
+                export(*args)
+                now.return_value += timedelta(minutes=2)
+
+            with patch.object(cd, "export_clean_source", slow_export), patch.object(cd, "run_step_commands") as run:
+                result = cd.run_once(self.h.registry)["repos"][0]
+        self.assertEqual(result["status"], "WAIT_WINDOW")
+        self.assertIn("budget 120s", result["detail"])
+        run.assert_not_called()
+        state = cd.load_state(self.h.cd_root / "state.json")
+        self.assertEqual(state["components"]["svc-main"]["consecutive_failures"], 0)
+        self.assertNotIn(sha, state["repos"]["qw2811569/demo"].get("blocked_shas", {}))
+        self.assertFalse(list((self.h.cd_root / "staging").iterdir()))
+
+    def test_receipt_records_export_duration_and_budget_start(self) -> None:
+        result = self._run_slow_export()
+        receipt = json.loads(Path(result["receipt_path"]).read_text(encoding="utf-8"))
+        self.assertIs(receipt["deploy_budget_started_after_export"], True)
+        self.assertEqual(receipt["steps"][0], {"phase": "export_clean_source", "index": 0, "duration_sec": 157.7})
+
     def _run_over_budget(self, now: datetime) -> dict:
         # Advance only the puller's clock while still doing the real export and verification.
         export = cd.export_clean_source
@@ -404,7 +484,7 @@ class CdPullerUnitTests(unittest.TestCase):
 
             def slow_verify(*args):
                 result = verify(*args)
-                clock.monotonic.return_value += 21.5
+                clock.monotonic.return_value += 121.5
                 return result
 
             with patch.object(cd, "export_clean_source", slow_export), patch.object(cd, "verify_sha256sums", slow_verify):
@@ -446,7 +526,8 @@ class CdPullerUnitTests(unittest.TestCase):
         self.assertEqual(receipt["outcome"], "BUDGET_EXCEEDED")
         durations = {step["phase"]: step["duration_sec"] for step in receipt["steps"]}
         self.assertEqual(durations.get("export_clean_source"), 100.0)
-        self.assertEqual(durations.get("ensure_release_manifest_and_sums"), 21.5)
+        self.assertEqual(durations.get("ensure_release_manifest_and_sums"), 121.5)
+        self.assertIs(receipt["deploy_budget_started_after_export"], True)
 
     def test_preflight_failure_still_blocks_sha(self) -> None:
         sha = self.h.commit_and_push({"app/preflight_noop.txt": "fail"}, contract=self.h.default_contract())

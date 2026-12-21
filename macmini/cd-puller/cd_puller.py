@@ -22,6 +22,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -54,6 +55,7 @@ MAX_TELEGRAM_RESPONSE = 64 * 1024
 MAX_API_RESPONSE = 2 * 1024 * 1024
 CONTRACT_REL_PATH = "deploy/cd.json"
 MIN_PHASE_TIMEOUT_SEC = 5
+EXPORT_TIMEOUT_SEC = 600
 
 BUILTIN_MANUAL_GATE_PATHS = (
     "deploy/cd.json",
@@ -796,8 +798,45 @@ def git_changed_files(mirror_dir: Path, prev_sha: str | None, sha: str, timeout:
     return paths, True
 
 
-def export_clean_source(mirror_dir: Path, sha: str, dest_dir: Path, timeout: int = 60) -> None:
-    """Export tracked source tree at `sha` without `.git` using validated tar extraction."""
+def export_clean_source(mirror_dir: Path, sha: str, dest_dir: Path, timeout: int | None = None) -> None:
+    """Bound git archive and validated extraction together, including filesystem writes."""
+    timeout = EXPORT_TIMEOUT_SEC if timeout is None else timeout
+    argv = [
+        sys.executable, "-I", "-B", "-c",
+        "import sys; sys.path.insert(0, sys.argv[1]); import cd_puller; cd_puller._export_worker()",
+        _HERE, str(mirror_dir), sha, str(dest_dir), str(timeout),
+    ]
+    try:
+        with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True) as proc:
+            try:
+                output, _ = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                # The worker may still be waiting for git, or blocked in tar extraction.
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait()
+                raise CdError("GIT_ARCHIVE_FAILED", f"source export timed out after {timeout}s") from None
+    except OSError as exc:
+        raise CdError("GIT_ARCHIVE_FAILED", f"source export OS error: {type(exc).__name__}") from None
+    if proc.returncode != 0:
+        if output:
+            code, detail = json.loads(output)
+            raise CdError(code, detail)
+        raise CdError("GIT_ARCHIVE_FAILED", f"source export failed ({proc.returncode})")
+
+
+def _export_worker() -> None:
+    mirror, sha, dest, timeout = sys.argv[2:]
+    try:
+        _export_tree(Path(mirror), sha, Path(dest), int(timeout))
+    except CdError as exc:
+        print(json.dumps([exc.code, exc.detail]))
+        raise SystemExit(1)
+
+
+def _export_tree(mirror_dir: Path, sha: str, dest_dir: Path, timeout: int) -> None:
     if dest_dir.exists():
         raise CdError("SOURCE_DIR_EXISTS", f"source dir already exists: {dest_dir}")
     dest_dir.mkdir(parents=True, exist_ok=False, mode=0o755)
@@ -1512,6 +1551,7 @@ def _deploy_component(
         repo, branch, comp_id, sha, prev_sha, runtime_root, source_dir, release_dir, prev_release_dir
     )
     all_steps: list[dict] = []
+    deploy_deadline = None
     tg_cfg = registry.get("telegram", {})
 
     @contextmanager
@@ -1545,6 +1585,7 @@ def _deploy_component(
             "detail": detail,
             "consecutive_failures": comp_state.get("consecutive_failures", 0),
             "paused": comp_state.get("paused", False),
+            "deploy_budget_started_after_export": deploy_deadline is not None,
             "steps": all_steps,
         }
         receipt_path = write_receipt(cd_root, now_utc, receipt_doc)
@@ -1576,12 +1617,6 @@ def _deploy_component(
     try:
         staging_root.mkdir(parents=True, exist_ok=True, mode=0o755)
         (runtime_root / "releases").mkdir(parents=True, exist_ok=True, mode=0o755)
-        deploy_deadline = time.monotonic() + effective_budget
-
-        def _rem_sec(cap: int | None = None) -> int:
-            rem = max(MIN_PHASE_TIMEOUT_SEC, int(deploy_deadline - time.monotonic()))
-            return min(cap, rem) if cap is not None else rem
-
         # Export clean source first so {source_dir} is available during preflight and prepare_release
         try:
             with _timed_step("export_clean_source"):
@@ -1590,6 +1625,24 @@ def _deploy_component(
             paused_now, _ = _bump_failure(comp_state, sha, exc.detail, now_utc)
             return _finalize_failure("PAUSED" if paused_now else "PREPARE_FAILED", exc.detail)
 
+        post_export_now = now_utc if now_is_pinned else utc_now()
+        bw = evaluate_blackout(post_export_now, windows, effective_budget)
+        if not bw["allowed"]:
+            return {
+                "repo": repo,
+                "component": comp_id,
+                "sha": sha,
+                "status": "WAIT_WINDOW",
+                "detail": bw["window_reason"],
+                "mutated": False,
+            }
+
+        deploy_deadline = time.monotonic() + effective_budget
+
+        def _rem_sec(cap: int | None = None) -> int:
+            rem = max(MIN_PHASE_TIMEOUT_SEC, int(deploy_deadline - time.monotonic()))
+            return min(cap, rem) if cap is not None else rem
+
         # Phase 1: preflight
         if comp.get("preflight"):
             ok, pre_steps, err_msg = run_step_commands(
@@ -1597,7 +1650,7 @@ def _deploy_component(
                 bindings,
                 phase="preflight",
                 cwd=runtime_root,
-                timeout_sec=_rem_sec(60),
+                timeout_sec=min(60, max(MIN_PHASE_TIMEOUT_SEC, effective_budget)),
                 secrets_to_redact=secrets_to_redact,
             )
             all_steps.extend(pre_steps)
@@ -1777,6 +1830,7 @@ def _deploy_component(
             "outcome": "DEPLOYED",
             "pruned_releases": pruned,
             "natural_acceptance": comp.get("natural_acceptance", []),
+            "deploy_budget_started_after_export": True,
             "steps": all_steps,
         }
         if prune_errors:
