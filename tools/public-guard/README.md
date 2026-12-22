@@ -1,0 +1,29 @@
+# public-guard
+
+公開庫一推上去就等於公開，事後刪掉也留在歷史裡。這支程式在推送前擋兩類內容：
+
+- Google Drive 的檔案或資料夾 ID、連結。
+- 本人裁示原文（規則見下）。
+
+它逐個 commit 讀檔案原始內容，不是只看最後的差異；檔名、commit 訊息、標籤訊息、分支名稱也查。命中時只印位置和雜湊，不印內容。讀不到資料時一律不放行。
+
+擋的是不小心推上去，不是防有心人：壓縮檔（zip、docx）裡面不看，`--no-verify` 也擋不住。
+
+| 用在哪 | 指令 |
+|---|---|
+| 推送前（主要關卡） | `install-hooks.sh <public_guard.py 路徑> <本機 repo>...`，已有的 pre-push 會保留、接著跑 |
+| CI（第二道） | `python3 public_guard.py range <base> <head>` |
+
+## 什麼算裁示原文
+
+1. 檔名是 `owner-rulings.*`、`rulings-<日期>.*`、`rulings.jsonl`，或放在 `owner-rulings/` 底下的 json、jsonl、yaml、md：每一行都算。
+2. 其他檔案看欄位名稱：`owner_words`、`owner_ruling`、`owner_statement`、`owner_verbatim`、`owner_quote`、`user_quote`（大小寫、底線、連字號、空格都算），值裡有中文就算，`（無）` 不算。
+   - JSON、JSONL：用解析器讀，欄位底下不管幾層都看；JSON Schema 除外。
+   - 文件、YAML、shell、commit 訊息：欄位名稱後面 12 個字內（只有英數時 24 個）有冒號或等號，之後有中文；同一行沒有值時，看下面緊接的那一段（縮排、清單、引用、code fence、here-document 都算）。
+   - 程式碼（py、js、ts、swift）：只看直接給這個欄位的字串，或給它的清單、物件裡的字串，要 4 個中文字以上；註解和錯誤訊息不算。
+
+刻意不管的：測試資料夾、沒有中文的裁示、表格、CSV、沒有欄位名稱的引述（例如標題「本人裁示」下面接一段話）、程式碼註解、先存進別的變數再放進欄位、命令列參數（`--owner-words 中文`）、用函式組出來的字串。寧可偶爾誤擋：說明欄位用途的句子也會被擋，換個寫法或加進允許清單。
+
+真的可以公開的值，把完整 SHA-256 寫進該庫根目錄的 `.public-guard-allow`；下載來的第三方網頁用 `path:<glob>`，只放寬 Drive ID，不放寬裁示原文。
+
+其他公開庫的 CI 直接下載本庫某個 commit 的這支程式，並核對 SHA-256，不放複本。改了這裡之後，到各庫的 workflow 更新 commit 和 SHA-256；本機的掛鉤用 `/Volumes/JCV-Projects/tools/public-guard/` 的複本，也要一起換。測試：`python3 -B tools/public-guard/test_public_guard.py`。
