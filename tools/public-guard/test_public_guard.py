@@ -161,13 +161,20 @@ class GuardTest(unittest.TestCase):
                   "e.yaml": "owner_words: |\n  原話", "f.json": '{"ownerWords": "原話"}', "g.json": '{"owner_words_verbatim": "原話"}',
                   "h/OWNER-RULINGS.md": "原話", "h/rulings-20261222.md": "原話", "h/owner_rulings.jsonl": "{}", "i.json": '{"ownerRuling": "照原話做"}',
                   "j.json": json.dumps({"owner_ruling": "照原話做"}), "k.yml": "owner_words: 原話", "l.yml": "- owner_words:\n  - 原話",
-                  "m.py": "owner_words = '原話'", "n.json": '{"owner_words": {"text": "原話"}}', "o.json": '{"owner_words":\n "原話"}',
+                  "m.py": "owner_words = '照原話去做'", "n.json": '{"owner_words": {"text": "原話"}}', "o.json": '{"owner_words":\n "原話"}',
                   "p.json": json.dumps({"owner_ruling": {"at": "2026-12-22", "by": "x", "ruling": "照原話做"}}, ensure_ascii=False),
                   "q.json": json.dumps({"a": {"owner_ruling": {"at": "2026-12-22", "ruling": "照原話做"}}}, indent=2),
                   "r.json": json.dumps({"owner_words": ["a", "原話"]}, ensure_ascii=False, indent=2), "s.yml": "owner_ruling: 照原話做",
                   "t.json": '{\n  "owner_ruling":\n  "照原話做"\n}', "u.md": "---\nowner_words: |\n  原話\n---", "v.md": "owner_words: 原話",
-                  "w.yml": "x:\n  owner_words:\n  - id: 1\n    text: 原話", "x.py": 'OWNER_WORDS = """\n原話\n"""', "y.json": '{\\"owner_words\\": \\"原話\\"}',
-                  "z.mjs": "const c = { ownerWords: `原話` }"}
+                  "w.yml": "x:\n  owner_words:\n  - id: 1\n    text: 原話", "x.py": 'OWNER_WORDS = """\n照原話去做\n"""', "y.json": '{\\"owner_words\\": \\"原話\\"}',
+                  "z.mjs": "const c = { ownerWords: `照原話去做` }", "A.md": "owner_ruling: PR #128 原話", "B.md": "owner_ruling: [PD-5] 原話",
+                  "C.md": '- `owner_ruling`: "A" 原話', "D.md": "**owner_words**: (12/22) 原話", "E.md": "owner_ruling：原話", "F.md": "1. owner_words: `A` 原話",
+                  "G.json": json.dumps({"owner_words": ["x" * 99] * 99 + ["原話"]}, ensure_ascii=False),
+                  "H.json": json.dumps({"owner_rulings": [{"type": None, "ruling_type": "string", "text": "原話"}]}, ensure_ascii=False),
+                  "I.py": 'row["owner_words"] = "照原話去做"', "J.py": 'OWNER_RULINGS: list[str] = [\n    "照原話去做",\n]',
+                  "K.py": 'OWNER_WORDS: str = dedent("""\n照原話去做\n""")', "L.ts": 'const ownerWords: string = "照原話去做"',
+                  "M.mjs": 'const ownerWords =\n  "OK, " +\n  "照原話去做"', "N.yml": "owner_words: 'Don''t wait: 原話'",
+                  "O.yml": "owner_words: go on\n  原話", "P.yml": "owner_words: |2-\n  原話", "Q.yml": "owner_words: !!str |\n  原話"}
         for name, text in shapes.items():
             with self.subTest(name=name):
                 self.commit({name: text + "\n"})
@@ -178,7 +185,8 @@ class GuardTest(unittest.TestCase):
         self.commit({"a.json": json.dumps({"owner_words": "（無）", "ownerRuling": "R075", "owner_words_verbatim": True}),
                      "b.yml": "owner_words: null\nowner_words: true  # flag\n", "c.mjs": "if (x.owner_words === '（無）') y = { owner_words: z }\n",
                      "d.schema.json": '{"owner_words": {"type": "string", "description": "本人原話"}}\n', "docs/rulings.md": "怎麼寫裁示\n",
-                     "e.py": 'OWNER_WORDS = "owner_words"\nowner_words = [x for x in rows]\ndef f(owner_words: str, name="中文"): pass\nfail("缺 owner_words：不可為空")\n',
+                     "e.py": 'OWNER_WORDS = "owner_words"\nowner_words = [x for x in rows]\ndef f(owner_words: str, name="中文"): pass\nfail("缺 owner_words：不可為空")\nx = row.owner_words ? row.owner_words : \'沒有\'\nowner_ruling_file = "裁示/"\n',
+                     "e.ts": "type A = { owner_words: string; // 本人說的話\n  other: string }\n",
                      "f.yml": 'owner_words: ""\nnext: 中文\nowner_words: "（無）"\nowner_words:\nother: 中文\nowner_ruling: 75  # 中文說明\n',
                      "g.json": '{"owner_ruling": 75, "title": "中文"}\n{"owner_words": null,\n "title": "中文"}\n{"owner_words": [], "x": ["中文"]}\n'})
         self.check(False)
@@ -189,6 +197,13 @@ class GuardTest(unittest.TestCase):
         self.check(False)
         self.commit({"a.json": json.dumps({"n": 2, "owner_words": "原話改了"}, ensure_ascii=False, indent=4)})
         self.check(True, "a.json:3")
+        # A list is known by its items: taking one away or adding one does not bring back the others.
+        items = [f"原話{n}" for n in "一二三四"] * 50
+        self.base = self.commit({"b.json": json.dumps({"owner_words": items[:199]})})
+        self.commit({"b.json": json.dumps({"owner_words": items[1:199]}, ensure_ascii=False, indent=2)})
+        self.check(False)
+        self.commit({"b.json": json.dumps({"owner_words": items[1:199] + ["新原話"]}, ensure_ascii=False, indent=2)})
+        self.check(True, "b.json:201", "1 finding(s)")
 
     def test_ruling_moved_out_of_a_test_folder(self):
         self.base = self.commit({"tests/x.json": '{"owner_words": "原話"}\n'})

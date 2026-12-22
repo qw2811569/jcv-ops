@@ -29,12 +29,19 @@ ESCAPE = re.compile(r"\\u([0-9A-Fa-f]{4})|(?:%|\\x)([0-9A-Fa-f]{2})|\\([nrt/])|(
 STAMP = re.compile(r"\d{4}-\d\d-\d\dT\d\d-\d\d(?:-\d\d(?![A-Za-z0-9]))?")
 SYNTHETIC = re.compile(r"test|fake|example|dummy|fixture|synthetic|sample|placeholder|xxxx", re.I)
 RULING_FILE = re.compile(r"(?i)(?:^|/)(?:[^/]*owner[-_]?rulings?|rulings?[-_]\d)[^/]*\.(?:jsonl?|ya?ml|md)\Z")
-# A field that holds the owner's words, then "=" or ":". What counts is Chinese text anywhere in its value.
+# A field that holds the owner's words, then a separator. What counts is Chinese text in its value.
 RULING_KEY = re.compile(r"""(?ix) (?:owner_?(?:words|rulings?|statement|verbatim) | verbatim_owner_words | user_?quote) \w{0,40}
-                            (?P<quote> \\*["'`] )? \s{0,9} [:=] (?![=>]) [^\S\r\n]* (?P<value>)""")
+                            (?P<close> [\\"'`*)\]]{0,6} ) [ \t]{0,9}
+                            (?: :[ \t]{0,9}[a-z][\w\[\], .|<>]{0,40}=(?!=) | \+?[:=：](?![=>]) ) [ \t]*""")
 CHINESE = re.compile("[\u3400-\u9fff]")
-JSON_TYPE = re.compile(r"""["']?type["']?\s*:\s*\[?\s*["']?(?:string|array|object|null|boolean)\b""")
-LONGEST = 4000
+# A plain value that ends right there: whatever follows on the line belongs to something else.
+SCALAR = re.compile(r"""(?: [\w.$+-]+ | \[\] | \{\} | \\*"(?:[^"\\]|\\.)*" | '(?:[^'\\]|\\.|\'\')*' | `(?:[^`\\]|\\.)*` )
+                        (?= [ \t]*(?:[,;}\])]|//|\Z|[\r\n]) | [ \t]+\#[ \t] )""", re.X)
+TRIPLE = re.compile(r"""[\w.]*\(?[ \t]*[a-zA-Z]?(\"{3}|'{3})""")
+BLOCK = re.compile(r"(?:!!?\w+[ \t]*)?[|>]?[-+\d]{0,2}[ \t]*(?:#.*)?\Z")
+PIECES = re.compile(r"""["'`\n\r]|\\+(?=["'])""")
+CODE_FILE = re.compile(r"\.(?:py|[cm]?[jt]sx?|sh|swift|css)\Z")
+LONGEST = 1 << 20
 TEST_FILE = re.compile(r"(?:^|/)(?:tests?|__tests__|fixtures?)/|[._-]test\.|(?:^|/)test_[^/]*\Z")
 LOCK_FILE = re.compile(r"(?:^|/)(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock)\Z")
 HINT = re.compile(rf"1[{EDGE}]{{32}}|0B[{EDGE}]{{26}}|google\.com|owner|user_?quote", re.I)
@@ -96,46 +103,70 @@ def ids(text):
     return {value for value in found if not SYNTHETIC.search(value)}
 
 
-def ruling_value(text, start, line_start, quoted):
-    """Return the text of the value that starts at `start`: quoted, bracketed, or the rest of the line and what is indented below."""
-    limit = start + LONGEST
-    after = re.compile(r"\s*(?=[\"'`\[{\\])").match(text, start)
-    if after and quoted:
-        start = after.end()  # JSON may put the value on the next line.
-    head = re.compile(r"""\w{0,2}(\"{3}|'{3}|\\*["'`])""").match(text, start)
-    if head:
-        end = re.compile(r"(?<!\\)" + re.escape(head[1])).search(text, head.end(), limit)
-        return text[start:end.end() if end else limit]
-    if text[start:start + 1] in ("[", "{", "("):
-        depth = 0
-        for part in re.compile(r"""\"(?:[^"\\]|\\.)*"|'(?:[^'\\\n]|\\.)*'|[\[{(]|[\]})]""", re.S).finditer(text, start, limit):
-            depth += (part[0] in "[{(") - (part[0] in "]})")
-            if not depth:
-                return text[start:part.end()]
-        return text[start:limit]
-    # Without quotes: YAML, front matter, notes. In code a line starts with something else, or has no Chinese here.
-    before = text[line_start:start]
-    if not re.match(r"[\s>#*+-]*[\"']?\w+[\"']?\s*[:=]\s*\Z", before):
-        return ""
-    lines = text[start:limit].splitlines()
-    value = [re.split(r"\s#|,\s*[\"']?\w+[\"']?\s*:", lines[0])[0]] if lines else []
-    if not value or value[0].strip() in ("", "|", ">", "|-", ">-", "|+", ">+"):
-        indent = len(before) - len(before.lstrip())
-        for line in lines[1:41]:
-            deeper = len(line) - len(line.lstrip()) > indent or line.lstrip().startswith("- ") and len(line) - len(line.lstrip()) >= indent
-            if line.strip() and not deeper:
-                break
-            value.append(line)
-    return "\n".join(value)
+def closing(text, start):
+    """Return where the bracket at `start` closes; brackets inside strings do not count."""
+    depth = 0
+    for part in re.compile(r"""\"(?:[^"\\]|\\.)*"|'(?:[^'\\\n]|\\.)*'|[\[{(]|[\]})]""", re.S).finditer(text, start, start + LONGEST):
+        depth += (part[0] in "[{(") - (part[0] in "]})")
+        if not depth:
+            return part.end()
+    return min(len(text), start + LONGEST)
 
 
-def rulings(text):
+def ruling_value(text, key, start, line_start):
+    """Return where the value of a field ends. When in doubt it is the rest of the line and what is indented below."""
+    below = re.compile(r"""[ \t]*\r?\n\s*(?=["'`\[{\\])(?!\\*"[^"\n]*"\s*:)""").match(text, start)
+    if below and key["close"]:
+        start = below.end()  # JSON may put the value on the next line.
+    triple = TRIPLE.match(text, start)
+    if triple:
+        end = text.find(triple[1], triple.end(), start + LONGEST)
+        return end if end > 0 else start + LONGEST
+    scalar = SCALAR.match(text, start, start + LONGEST)
+    if scalar:
+        return scalar.end()
+    end = closing(text, start) if text[start:start + 1] in ("[", "{", "(") else start
+    if end > start and re.compile(r"\s*(?:[,;}\])]|\Z)|[ \t]*[\r\n]").match(text, end):
+        return end
+    line_end = text.find("\n", end)
+    line_end = min(line_end if line_end >= 0 else len(text), end + LONGEST // 16)
+    before = text[line_start:key.start()]
+    empty = BLOCK.match(text[start:line_end].rstrip("\r"))
+    # Text without quotes is a value only when nothing but punctuation comes before the field.
+    if not empty and end == start and text[start:start + 1] not in ("\"", "'", "`") and re.search(r"[^\W\d]", before):
+        return start
+    indent = len(before) - len(before.lstrip())
+    while line_end < len(text):
+        following = text.find("\n", line_end + 1)
+        following = following if following >= 0 else len(text)
+        line = text[line_end + 1:following]
+        depth = len(line) - len(line.lstrip())
+        if line.strip() and not (depth > indent or empty and depth == indent and line.lstrip().startswith("- ")):
+            break
+        line_end = following
+    return line_end
+
+
+def rulings(path, text):
+    """Yield (line, Chinese text) for every piece of a ruling in a field."""
     text = unescape(text)
+    schema = "schema" in path or '"$schema"' in text
+    done = line = counted = 0
     for match in RULING_KEY.finditer(text):
-        line_start = max(text.rfind("\n", 0, match.start()), text.rfind("\r", 0, match.start())) + 1
-        value = ruling_value(text, match.end(), line_start, bool(match["quote"]))
-        if CHINESE.search(value.replace("（無）", "")) and not JSON_TYPE.search(value):
-            yield text.count("\n", 0, match.start()) + 1, " ".join((match[0] + value).split())
+        if match.start() < done:
+            continue
+        line += text.count("\n", counted, match.start())
+        counted = match.start()
+        line_start = max(text.rfind("\n", done, counted), text.rfind("\r", done, counted), done - 1) + 1
+        done = max(ruling_value(text, match, match.end(), line_start), match.end())
+        value = text[match.end():done].replace("（無）", "")
+        if schema and re.match(r"""\{[^{}]*["']type["']\s*:""", value) or len(CHINESE.findall(value)) < (4 if CODE_FILE.search(path) else 1):
+            continue
+        at = line + 1
+        for piece, stop in zip(PIECES.split(value), [*PIECES.findall(value), ""]):
+            if CHINESE.search(piece):
+                yield at, " ".join(piece.split())
+            at += stop == "\n"
 
 
 def findings(path, text, third_party=()):
@@ -151,7 +182,7 @@ def findings(path, text, third_party=()):
         if ruling_file and line.strip():
             found.setdefault(("owner-ruling", line.strip()), number)
     if not ruling_file and not TEST_FILE.search(path):
-        for number, value in rulings(text):
+        for number, value in rulings(path, text):
             found.setdefault(("owner-ruling", value), number)
     return found
 
