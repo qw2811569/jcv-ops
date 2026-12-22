@@ -7,9 +7,11 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import plistlib
 import re
 import stat
 import sys
+import xml.parsers.expat
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ops_heartbeat
@@ -35,12 +37,27 @@ PATHS = {
     "transcripts": "/Volumes/JCV-Projects/tools/prod-requests/out/transcripts-backfill",
     "main-ci-red": str(ops_heartbeat.DIRECTORY / "main-ci-red.json"),
     "deploy-drift": str(ops_heartbeat.DIRECTORY / "deploy-drift.json"),
+    "podcast_oauth": "~/.config/jcv/podcast-drive/oauth.json",
+    "launch_agents": "~/Library/LaunchAgents",
 }
 PROGRAMS = {"podcast-login": "set_podcast_password.py", "ha-pending": "ha_pending.py"}
 AUDIO = "published.mp3"
 TAIPEI = timezone(timedelta(hours=8))
 HEARTBEAT = timedelta(minutes=45)
 RECEIPT_CLOCK_SKEW = timedelta(minutes=5)
+PODCAST_OAUTH_WARN_AGE = timedelta(days=5)
+PODCAST_OAUTH_EXPIRE_AGE = timedelta(days=7)
+PODCAST_OAUTH_FUTURE_SKEW = timedelta(minutes=5)
+SCHEDULE_PARSE_EXCEPTIONS = {
+    "com.canva.availability-check-agent.plist": "第三方 Canva 桌面代理程式自帶非標準 plist，非 JCV 正式排程",
+}
+# 2026-12-23 盤點現有 65 份 ~/Library/LaunchAgents/*.plist：
+# 0 份指向 /Volumes/JCV-Projects/app/ 或 .worktrees/；
+# tw.jcv.course-site.* 的 --config 位於內碟 ~/app/jcv-course-site/etc/site-install.json，
+# com.q002.mcp-bridge 為非 JCV 內碟 ~/app/ 服務，故目前無需豁免正式排程。
+SCHEDULE_PATH_EXCEPTIONS: dict[str, str] = {}
+_SCHEDULE_TOKEN_SPLIT_RE = re.compile(r"""[\s"'`,;:\[\]()]+""")
+_WORKTREES_RE = re.compile(r"(?:^|/)\.worktrees(?:/|$)")
 
 
 def parse_time(value, default_tz=timezone.utc):
@@ -368,6 +385,198 @@ def hygiene_check(state, now):
                      now - timedelta(hours=13), errors, note=note)
 
 
+def podcast_drive_login_check(path, now):
+    key, name = "podcast-drive-login", "Podcast 雲端登入"
+    # Metadata only: never open, read, or hash oauth.json.
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return item(key, name, "empty", "找不到 oauth.json（需重新登入）")
+    except OSError:
+        return item(key, name, "empty", "無法讀取 oauth.json 檔案資訊")
+    if not stat.S_ISREG(info.st_mode):
+        return item(key, name, "empty", "oauth.json 不是一般檔案（可能是捷徑或目錄）")
+    try:
+        modified = datetime.fromtimestamp(info.st_mtime, TAIPEI)
+    except (OSError, OverflowError, ValueError):
+        return item(key, name, "empty", "無法解析 oauth.json 修改時間")
+    expires_at = modified + PODCAST_OAUTH_EXPIRE_AGE
+    expected = now - PODCAST_OAUTH_WARN_AGE
+    if modified > now + PODCAST_OAUTH_FUTURE_SKEW:
+        return item(
+            key, name, "log_error",
+            "oauth.json 修改時間位於未來（超過 5 分鐘），請檢查時鐘或檔案",
+            modified, expected,
+        )
+    if now - modified >= PODCAST_OAUTH_WARN_AGE:
+        verb = "已於" if now >= expires_at else "將於"
+        return item(
+            key, name, "stale",
+            f"登入已滿 5 天，{verb} {iso(expires_at)} 到期（台北時間），請重新登入",
+            modified, expected,
+        )
+    return item(key, name, "ok", f"未滿 5 天，將於 {iso(expires_at)} 到期", modified, expected)
+
+
+def _normalize_schedule_path(raw):
+    collapsed = re.sub(r"^/+", "/", raw)
+    return os.path.normpath(collapsed)
+
+
+def _matches_forbidden_path(normalized):
+    return (
+        normalized == "/Volumes/JCV-Projects/app"
+        or normalized.startswith("/Volumes/JCV-Projects/app/")
+        or bool(_WORKTREES_RE.search(normalized))
+    )
+
+
+def _forbidden_schedule_path(value, *, base_dir=None, realpath_cache=None):
+    cache = realpath_cache if realpath_cache is not None else {}
+    for token in _SCHEDULE_TOKEN_SPLIT_RE.split(value):
+        if not token:
+            continue
+        if "=" in token:
+            parts = token.split("=")
+            candidates = [token] + ["=".join(parts[i:]) for i in range(1, len(parts))]
+        else:
+            candidates = [token]
+        for candidate in candidates:
+            if not candidate:
+                continue
+            norm = _normalize_schedule_path(candidate)
+            if _matches_forbidden_path(norm):
+                return norm
+            if "/" not in candidate and not candidate.startswith("~"):
+                continue
+            expanded = os.path.expanduser(candidate) if candidate.startswith("~") else candidate
+            if not os.path.isabs(expanded):
+                if base_dir and os.path.isabs(base_dir):
+                    expanded = os.path.join(base_dir, expanded)
+                else:
+                    continue
+            if expanded not in cache:
+                try:
+                    cache[expanded] = os.path.realpath(expanded)
+                except OSError:
+                    cache[expanded] = ""
+            resolved = cache[expanded]
+            if resolved:
+                resolved_norm = _normalize_schedule_path(resolved)
+                if _matches_forbidden_path(resolved_norm):
+                    return resolved_norm
+    return None
+
+
+def prod_schedule_paths_check(launch_agents):
+    key, name = "prod-schedule-paths", "正式排程路徑檢查"
+    try:
+        with os.scandir(launch_agents) as entries:
+            plists = sorted(
+                (entry for entry in entries if entry.name.endswith(".plist")),
+                key=lambda entry: entry.name,
+            )
+    except OSError:
+        return item(key, name, "empty", "無法讀取 LaunchAgents 目錄")
+    if not plists:
+        return item(key, name, "empty", "找不到任何排程 plist")
+
+    checked = 0
+    skipped_parse = 0
+    violations = []
+    parse_errors = []
+    realpath_cache = {}
+    for entry in plists:
+        symlink_hits = []
+        try:
+            if entry.is_symlink():
+                for link_target in (os.readlink(entry.path), entry.path):
+                    hit = _forbidden_schedule_path(link_target, realpath_cache=realpath_cache)
+                    if hit and hit not in symlink_hits:
+                        symlink_hits.append(hit)
+        except OSError:
+            pass
+        try:
+            with Path(entry.path).open("rb") as stream:
+                doc = plistlib.load(stream)
+        except (
+            OSError,
+            plistlib.InvalidFileException,
+            xml.parsers.expat.ExpatError,
+            ValueError,
+            TypeError,
+            OverflowError,
+            RecursionError,
+        ):
+            if symlink_hits:
+                checked += 1
+                stem = Path(entry.name).stem
+                if stem not in SCHEDULE_PATH_EXCEPTIONS:
+                    violations.append(f"{safe_summary(stem)}（{safe_summary(symlink_hits[0])}）")
+                continue
+            if entry.name in SCHEDULE_PARSE_EXCEPTIONS:
+                skipped_parse += 1
+                continue
+            parse_errors.append(f"plist 無法解析：{safe_summary(entry.name)}")
+            continue
+        if not isinstance(doc, dict):
+            if symlink_hits:
+                checked += 1
+                stem = Path(entry.name).stem
+                if stem not in SCHEDULE_PATH_EXCEPTIONS:
+                    violations.append(f"{safe_summary(stem)}（{safe_summary(symlink_hits[0])}）")
+                continue
+            if entry.name in SCHEDULE_PARSE_EXCEPTIONS:
+                skipped_parse += 1
+                continue
+            parse_errors.append(f"plist 根物件格式錯誤：{safe_summary(entry.name)}")
+            continue
+        # Only inspect Label, WorkingDirectory, Program, and ProgramArguments; never read EnvironmentVariables.
+        raw_label = doc.get("Label")
+        label = raw_label.strip() if isinstance(raw_label, str) and raw_label.strip() else Path(entry.name).stem
+        wd = doc.get("WorkingDirectory")
+        program = doc.get("Program")
+        pargs = doc.get("ProgramArguments")
+        if (
+            (wd is not None and not isinstance(wd, str))
+            or (program is not None and not isinstance(program, str))
+            or (pargs is not None and (not isinstance(pargs, list) or not all(isinstance(a, str) for a in pargs)))
+        ):
+            if symlink_hits and label not in SCHEDULE_PATH_EXCEPTIONS:
+                checked += 1
+                violations.append(f"{safe_summary(label)}（{safe_summary(symlink_hits[0])}）")
+                continue
+            parse_errors.append(f"plist 欄位型別錯誤：{safe_summary(entry.name)}")
+            continue
+        checked += 1
+        if label in SCHEDULE_PATH_EXCEPTIONS:
+            continue
+        wd_expanded = os.path.expanduser(wd) if isinstance(wd, str) else None
+        wd_base = wd_expanded if wd_expanded and os.path.isabs(wd_expanded) else None
+        hits = list(symlink_hits)
+        values = (
+            ([wd] if isinstance(wd, str) else [])
+            + ([program] if isinstance(program, str) else [])
+            + (pargs if isinstance(pargs, list) else [])
+        )
+        for val in values:
+            hit = _forbidden_schedule_path(val, base_dir=wd_base, realpath_cache=realpath_cache)
+            if hit and hit not in hits:
+                hits.append(hit)
+        if hits:
+            violations.append(f"{safe_summary(label)}（{safe_summary(hits[0])}）")
+
+    if violations or parse_errors:
+        parts = []
+        if violations:
+            parts.append("正式排程指向開發目錄：" + "、".join(violations))
+        if parse_errors:
+            parts.extend(parse_errors)
+        return item(key, name, "log_error", "；".join(parts))
+    note = f"（略過 {skipped_parse} 份已知例外）" if skipped_parse else ""
+    return item(key, name, "ok", f"已檢查 {checked} 份排程 plist{note}，無指向開發目錄")
+
+
 def report(paths, now):
     since = now - timedelta(days=7)
     cd = last_cd_run(paths["cd_log"])
@@ -392,6 +601,8 @@ def report(paths, now):
         transcript_check(paths["episodes"], paths["transcripts"], now),
         monitor_check("main-ci-red", "主分支 CI 紅燈監看", paths["main-ci-red"], now),
         monitor_check("deploy-drift", "正式版落後監看", paths["deploy-drift"], now),
+        podcast_drive_login_check(paths["podcast_oauth"], now),
+        prod_schedule_paths_check(paths["launch_agents"]),
     ]
     return {"schema": "jcv.prod-check/v1", "repo": "jcv-ops", "checked_at": iso(now), "items": items}
 
