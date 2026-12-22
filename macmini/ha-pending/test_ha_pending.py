@@ -1041,8 +1041,8 @@ class ProdCheckTests(unittest.TestCase):
 
         # Rescheduling picks latest inbox line within 7 days
         self.inbox.write_text(
-            "- 2026-12-20 10:00｜t8｜cards/fix.md｜disk:vol:high_usage 12/22 修好｜不用回\n"
-            "- 2026-12-22 10:00｜t8｜cards/fix.md｜disk:vol:high_usage 改 12/26 修好｜不用回\n",
+            "- 2026-12-20 10:00｜t8｜cards/fix.md｜disk:vol:high_usage 修好日 12/22｜不用回\n"
+            "- 2026-12-22 10:00｜t8｜cards/fix.md｜disk:vol:high_usage 修好日 12/26｜不用回\n",
             encoding="utf-8",
         )
         text_resched = self._cli("--now", now_flag)
@@ -1060,7 +1060,7 @@ class ProdCheckTests(unittest.TestCase):
 
         # --since must not blind 7-day fix date lookup
         self.inbox.write_text(
-            "- 2026-12-20 10:00｜t8｜cards/fix.md｜disk:vol:high_usage 12/26 修好｜不用回\n",
+            "- 2026-12-20 10:00｜t8｜cards/fix.md｜disk:vol:high_usage 修好日 12/26｜不用回\n",
             encoding="utf-8",
         )
         text_since = self._cli("--now", now_flag, "--since", "2026-12-23")
@@ -1075,15 +1075,6 @@ class ProdCheckTests(unittest.TestCase):
         text_ha_fmt = self._cli("--now", now_flag)
         self.assertIn("### 已排期", text_ha_fmt)
         self.assertIn("12/26", text_ha_fmt)
-
-        # Date BEFORE the key WITH fix cue -> scheduled
-        self.inbox.write_text(
-            "- 2026-12-23 05:18｜HA｜說明｜12/26 修好 disk:vol:high_usage｜不用回\n",
-            encoding="utf-8",
-        )
-        text_before = self._cli("--now", now_flag)
-        self.assertIn("### 已排期", text_before)
-        self.assertIn("12/26", text_before)
 
         # Bare future date with NO fix cue must NOT hide the alert
         for line in (
@@ -1111,35 +1102,17 @@ class ProdCheckTests(unittest.TestCase):
                 self.assertIn("disk:vol:key_a｜過期未修（原訂 12/24）", text_two)
                 self.assertIn("disk:vol:key_b｜已排期（12/28）", text_two)
 
-        # Cross-column fallback only applies when the other column has no other alert key
-        self._write_watch_state({
-            "disk:vol:key_a": {"first_seen_utc": first_seen, "last_summary": "A"},
-        })
-        self.inbox.write_text(
-            "- 2026-12-23 05:18｜HA｜disk:vol:key_a｜預計 12/26 修好｜不用回\n",
-            encoding="utf-8",
-        )
-        text_xcol_ok = self._cli("--now", now_flag)
-        self.assertIn("disk:vol:key_a｜已排期（12/26）", text_xcol_ok)
-
-        self.inbox.write_text(
-            "- 2026-12-23 05:18｜HA｜disk:vol:key_a｜disk:vol:key_b 修好日 12/26｜不用回\n",
-            encoding="utf-8",
-        )
-        text_xcol_blocked = self._cli("--now", now_flag)
-        self.assertNotIn("### 已排期", text_xcol_blocked)
-        self.assertIn("disk:vol:key_a｜第 4 天", text_xcol_blocked)
-
-        # Key with no date in its clause must not borrow another key's date in the same major clause
+        # Key with no date in its clause must not borrow another key's date
         self.inbox.write_text(
             "- 2026-12-23 05:18｜HA｜說明｜disk:vol:key_a 先觀察，disk:vol:key_b 修好日 12/28｜不用回\n",
             encoding="utf-8",
         )
         text_no_borrow = self._cli("--now", now_flag)
-        self.assertNotIn("### 已排期", text_no_borrow)
+        self.assertNotIn("disk:vol:key_a｜已排期", text_no_borrow)
         self.assertIn("disk:vol:key_a｜第 4 天", text_no_borrow)
+        self.assertIn("disk:vol:key_b｜已排期（12/28）", text_no_borrow)
 
-        # Multiple keys on one line sharing one fix date
+        # Multiple keys on one line sharing one fix date via 、
         self._write_watch_state({
             "disk:vol:high_usage": {"first_seen_utc": first_seen, "last_summary": "空間偏高"},
             "disk:vol:low_space": {"first_seen_utc": first_seen, "last_summary": "空間不足"},
@@ -1243,6 +1216,136 @@ class ProdCheckTests(unittest.TestCase):
             self.assertTrue(self._cli("--no-prod-checks").startswith("HA-inbox"))
             self.inbox.unlink()
             self.assertEqual(json.loads(self._cli("--self-test"))["self_test"], "PASS")
+
+    def test_prod_watch_round2_strict_fix_date_cancel_and_overflow(self):
+        now = datetime.fromisoformat("2026-12-23T12:00:00+08:00")
+        now_flag = now.isoformat()
+        first_seen = (now - timedelta(days=4)).astimezone(timezone.utc).isoformat()
+        self._configure(demo=self._script(f"print(json.dumps({self._payload('ok')!r}))"))
+
+        # Allowed strict formats: 修好日 <date>, <date> 修好 (M/D or YYYY-MM-DD, spaces & half/full colons)
+        self._write_watch_state({"disk:vol:key_a": {"first_seen_utc": first_seen, "last_summary": "A"}})
+        for text_line, expected_label in (
+            ("disk:vol:key_a 修好日 12/26", "12/26"),
+            ("disk:vol:key_a 修好日：12/26", "12/26"),
+            ("disk:vol:key_a 修好日: 2026-12-26", "2026-12-26"),
+            ("disk:vol:key_a 12/26 修好", "12/26"),
+            ("disk:vol:key_a 2026-12-26：修好", "2026-12-26"),
+        ):
+            with self.subTest(allowed=text_line):
+                self.inbox.write_text(f"- 2026-12-22 10:00｜HA｜說明｜{text_line}｜不用回\n", encoding="utf-8")
+                out = self._cli("--now", now_flag)
+                self.assertIn(f"disk:vol:key_a｜已排期（{expected_label}）", out)
+
+        # Case 1: Expired alert + follow-up line with reply deadline in 5th col stays 過期未修
+        self.inbox.write_text(
+            "- 2026-12-21 10:00｜HA｜說明｜disk:vol:key_a 修好日 12/22｜不用回\n"
+            "- 2026-12-23 09:00｜HA｜disk:vol:key_a｜為什麼還紅？｜12/27 18:00 前回\n",
+            encoding="utf-8",
+        )
+        out_reply_dl = self._cli("--now", now_flag)
+        self.assertIn("disk:vol:key_a｜過期未修（原訂 12/22）", out_reply_dl)
+        self.assertNotIn("12/27", out_reply_dl)
+
+        # Case 2 & 3: Negative / unrelated dates must NOT schedule
+        for bad_line in (
+            "disk:vol:key_a 12/26 前修不好",
+            "disk:vol:key_a 12/26 修不好",
+            "disk:vol:key_a 還沒查。課程 12/28 改版",
+        ):
+            with self.subTest(forbidden=bad_line):
+                self.inbox.write_text(f"- 2026-12-22 10:00｜HA｜說明｜{bad_line}｜不用回\n", encoding="utf-8")
+                out_bad = self._cli("--now", now_flag)
+                self.assertNotIn("### 已排期", out_bad)
+                self.assertIn("disk:vol:key_a｜第 4 天", out_bad)
+
+        # Case 4: "A 修好日 12/25、B 還沒人看" -> B must NOT get 12/25
+        self._write_watch_state({
+            "disk:vol:key_a": {"first_seen_utc": first_seen, "last_summary": "A"},
+            "disk:vol:key_b": {"first_seen_utc": first_seen, "last_summary": "B"},
+        })
+        self.inbox.write_text(
+            "- 2026-12-22 10:00｜HA｜說明｜disk:vol:key_a 修好日 12/25、disk:vol:key_b 還沒人看｜不用回\n",
+            encoding="utf-8",
+        )
+        out_no_leak = self._cli("--now", now_flag)
+        self.assertIn("disk:vol:key_a｜已排期（12/25）", out_no_leak)
+        self.assertIn("disk:vol:key_b｜第 4 天", out_no_leak)
+        self.assertNotIn("disk:vol:key_b｜已排期", out_no_leak)
+
+        # Space-only separation: "A 修好日 12/25 B 修好日 12/27"
+        self.inbox.write_text(
+            "- 2026-12-22 10:00｜HA｜說明｜disk:vol:key_a 修好日 12/25 disk:vol:key_b 修好日 12/27｜不用回\n",
+            encoding="utf-8",
+        )
+        out_space = self._cli("--now", "2026-12-26T00:00:00+08:00")
+        self.assertIn("disk:vol:key_a｜過期未修（原訂 12/25）", out_space)
+        self.assertIn("disk:vol:key_b｜已排期（12/27）", out_space)
+
+        # Shared 、 chain still works (HA 05:18 & 05:42 style)
+        self.inbox.write_text(
+            "- 2026-12-23 05:42｜HA｜說明｜disk:vol:key_a、disk:vol:key_b 修好日 12/26：處理中｜不用回\n",
+            encoding="utf-8",
+        )
+        out_chain = self._cli("--now", now_flag)
+        self.assertIn("disk:vol:key_a｜已排期（12/26）", out_chain)
+        self.assertIn("disk:vol:key_b｜已排期（12/26）", out_chain)
+
+        # 取消排期 reverts to unscheduled; newer 修好日 re-schedules; per-key scoped
+        self._write_watch_state({"disk:vol:key_a": {"first_seen_utc": first_seen, "last_summary": "A"}})
+        self.inbox.write_text(
+            "- 2026-12-21 10:00｜HA｜說明｜disk:vol:key_a 修好日 12/26｜不用回\n"
+            "- 2026-12-22 10:00｜HA｜說明｜disk:vol:key_a 取消排期｜不用回\n"
+            "- 2026-12-23 09:00｜HA｜說明｜disk:vol:key_a 還在查｜不用回\n",
+            encoding="utf-8",
+        )
+        out_cancel = self._cli("--now", now_flag)
+        self.assertNotIn("### 已排期", out_cancel)
+        self.assertIn("disk:vol:key_a｜第 4 天", out_cancel)
+
+        self.inbox.write_text(
+            "- 2026-12-21 10:00｜HA｜說明｜disk:vol:key_a 取消排期｜不用回\n"
+            "- 2026-12-22 10:00｜HA｜說明｜disk:vol:key_a 修好日 12/28｜不用回\n",
+            encoding="utf-8",
+        )
+        out_resched = self._cli("--now", now_flag)
+        self.assertIn("disk:vol:key_a｜已排期（12/28）", out_resched)
+
+        self._write_watch_state({
+            "disk:vol:key_a": {"first_seen_utc": first_seen, "last_summary": "A"},
+            "disk:vol:key_b": {"first_seen_utc": first_seen, "last_summary": "B"},
+        })
+        self.inbox.write_text(
+            "- 2026-12-21 10:00｜HA｜說明｜disk:vol:key_a 修好日 12/26｜不用回\n"
+            "- 2026-12-22 10:00｜HA｜說明｜disk:vol:key_a 取消排期；disk:vol:key_b 修好日 12/28｜不用回\n",
+            encoding="utf-8",
+        )
+        out_scoped_cancel = self._cli("--now", now_flag)
+        self.assertIn("disk:vol:key_a｜第 4 天", out_scoped_cancel)
+        self.assertNotIn("disk:vol:key_a｜已排期", out_scoped_cancel)
+        self.assertIn("disk:vol:key_b｜已排期（12/28）", out_scoped_cancel)
+
+        # Item 2: 9999-12-31T23:59:59Z timezone overflow must NOT crash or hide pending rulings
+        self.inbox.write_text(
+            "- 2026-12-23 09:00｜t8｜cards/pending.md｜重要待裁項目｜請裁\n",
+            encoding="utf-8",
+        )
+        self._write_watch_state({
+            "bad:overflow": {
+                "first_seen_utc": "9999-12-31T23:59:59Z",
+                "last_summary": "溢位時間",
+            }
+        })
+        out_overflow = self._cli("--now", now_flag)
+        self.assertIn("bad:overflow｜格式錯誤", out_overflow)
+        self.assertIn("重要待裁項目", out_overflow)
+        self.assertIn("未回 1", out_overflow)
+
+        # Unexpected exception inside load_prod_watch_alerts still preserves pending list
+        with mock.patch.object(hp, "_parse_utc_iso", side_effect=RuntimeError("boom")):
+            out_exc = self._cli("--now", now_flag)
+        self.assertIn("prod-watch｜告警狀態檔｜讀不到", out_exc)
+        self.assertIn("重要待裁項目", out_exc)
 
 
 class HaPendingCdContractAndReleaseTests(unittest.TestCase):

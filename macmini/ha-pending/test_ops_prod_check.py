@@ -675,6 +675,102 @@ class ProdCheckTests(unittest.TestCase):
         la.rmdir()
         self.assertEqual(check.prod_schedule_paths_check(la)["status"], "empty")
 
+    def test_podcast_drive_login_future_mtime(self):
+        oauth = self.paths["podcast_oauth"]
+        oauth.parent.mkdir(parents=True, exist_ok=True)
+        oauth.write_text("{}", encoding="utf-8")
+
+        # Exact +5m boundary is still ok
+        at_5m = NOW + timedelta(minutes=5)
+        os.utime(oauth, (at_5m.timestamp(), at_5m.timestamp()))
+        res_ok = check.podcast_drive_login_check(oauth, NOW)
+        self.assertEqual(res_ok["status"], "ok")
+
+        # +5m1s is abnormal (log_error)
+        at_5m1s = NOW + timedelta(minutes=5, seconds=1)
+        os.utime(oauth, (at_5m1s.timestamp(), at_5m1s.timestamp()))
+        res_future = check.podcast_drive_login_check(oauth, NOW)
+        self.assertEqual(res_future["status"], "log_error")
+        self.assertIn("未來", res_future["detail"])
+
+    def test_prod_schedule_paths_round2_realpath_normpath_program_and_multieq(self):
+        la = self.paths["launch_agents"]
+
+        def _clear_la():
+            for child in list(la.iterdir()):
+                child.unlink()
+
+        def _write_plist(filename, payload):
+            (la / filename).write_bytes(plistlib.dumps(payload))
+
+        # 1. Symlink ("current") pointing into a real .worktrees directory.
+        # Use a temp dir outside the checkout so the raw path has no /app/ or .worktrees/.
+        with tempfile.TemporaryDirectory(prefix="jo52-link-") as ext_tmp:
+            ext_root = Path(ext_tmp)
+            wt_dir = ext_root / ".worktrees" / "t1"
+            wt_dir.mkdir(parents=True)
+            (wt_dir / "run.py").write_text("# synthetic\n", encoding="utf-8")
+            current_link = ext_root / "current"
+            current_link.symlink_to(wt_dir)
+
+            _clear_la()
+            _write_plist("local.jcv.via-link.plist", {
+                "Label": "local.jcv.via-link",
+                "ProgramArguments": ["/usr/bin/python3", str(current_link / "run.py")],
+            })
+            res_link = check.prod_schedule_paths_check(la)
+            self.assertEqual(res_link["status"], "log_error")
+            self.assertIn("local.jcv.via-link", res_link["detail"])
+            self.assertIn(".worktrees/t1/run.py", res_link["detail"])
+
+            # Symlink pointing into /Volumes/JCV-Projects/app/...
+            app_link = ext_root / "app-current"
+            app_link.symlink_to("/Volumes/JCV-Projects/app/jcv-ops")
+            _clear_la()
+            _write_plist("local.jcv.via-app-link.plist", {
+                "Label": "local.jcv.via-app-link",
+                "ProgramArguments": ["/usr/bin/python3", str(app_link / "run.py")],
+            })
+            res_app_link = check.prod_schedule_paths_check(la)
+            self.assertEqual(res_app_link["status"], "log_error")
+            self.assertIn("local.jcv.via-app-link", res_app_link["detail"])
+            self.assertIn("/Volumes/JCV-Projects/app/jcv-ops/run.py", res_app_link["detail"])
+
+        # 2. Normalization of .. and //
+        for name, arg, expected in (
+            ("dotdot-app", "/Volumes/JCV-Projects/runtime/../app/jcv-ops/run.py", "/Volumes/JCV-Projects/app/jcv-ops/run.py"),
+            ("double-slash-app", "//Volumes/JCV-Projects//app///jcv-ops/run.py", "/Volumes/JCV-Projects/app/jcv-ops/run.py"),
+            ("norm-wt", "/opt/runtime/x/..//.worktrees/t1/run.sh", "/opt/runtime/.worktrees/t1/run.sh"),
+            ("multi-eq", "--set=ROOT=/Volumes/JCV-Projects/app/jcv-ops/run.py", "/Volumes/JCV-Projects/app/jcv-ops/run.py"),
+        ):
+            with self.subTest(case=name):
+                _clear_la()
+                _write_plist(f"{name}.plist", {
+                    "Label": f"local.jcv.{name}",
+                    "ProgramArguments": ["/usr/bin/python3", arg],
+                })
+                res = check.prod_schedule_paths_check(la)
+                self.assertEqual(res["status"], "log_error")
+                self.assertIn(f"local.jcv.{name}", res["detail"])
+                self.assertIn(expected, res["detail"])
+
+        # 3. Program-only plist (no ProgramArguments) and invalid Program type
+        _clear_la()
+        _write_plist("prog-only.plist", {
+            "Label": "local.jcv.prog-only",
+            "Program": "/Volumes/JCV-Projects/app/jcv-ops/run.sh",
+        })
+        res_prog = check.prod_schedule_paths_check(la)
+        self.assertEqual(res_prog["status"], "log_error")
+        self.assertIn("local.jcv.prog-only", res_prog["detail"])
+        self.assertIn("/Volumes/JCV-Projects/app/jcv-ops/run.sh", res_prog["detail"])
+
+        _clear_la()
+        _write_plist("bad-prog.plist", {"Label": "local.jcv.bad-prog", "Program": 123})
+        res_bad_prog = check.prod_schedule_paths_check(la)
+        self.assertEqual(res_bad_prog["status"], "log_error")
+        self.assertIn("bad-prog.plist", res_bad_prog["detail"])
+
 
 if __name__ == "__main__":
     unittest.main()

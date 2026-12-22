@@ -33,13 +33,13 @@ DEFAULT_PROD_WATCH_STATE = Path("~/Library/Logs/jiucai-disk-watch/prod-watch-sta
 PROD_WATCH_ALERT_AGE = timedelta(hours=24)
 PROD_WATCH_FUTURE_SKEW = timedelta(minutes=5)
 PROD_WATCH_INBOX_WINDOW = timedelta(days=7)
-FIX_DATE_MD_RE = re.compile(r"(?<![\d/])(\d{1,2})/(\d{1,2})(?![\d/])")
-FIX_DATE_EXPLICIT_BEFORE_RE = re.compile(r"(?:修好日(?:期)?|修復日(?:期)?)\s*[：:＝=]?\s*$")
-FIX_DATE_EXPLICIT_AFTER_RE = re.compile(r"^\s*(?:前|之前|以前|內)?\s*(?:修好|修復|可修好|會修好|修完)")
-FIX_DATE_ORIG_BEFORE_RE = re.compile(r"原訂\s*$")
-FIX_DATE_CUES = ("修", "解", "清", "處理", "排", "改", "完成", "搬", "關", "目標", "預計", "最晚", "期限", "前", "止")
-FIX_DATE_AFTER_EXCLUDE = ("輪", "份", "項", "個", "格", "頁", "批", "檔", "過", "敗", "次", "天", "筆", "支", "條", "張", "組")
-FIX_DATE_REPLY_BEFORE_RE = re.compile(r"回\s*(?:HA|t\d+|asst-[a-z]+|P\d+)\s*$", re.IGNORECASE)
+FIX_DATE_PREFIX_RE = re.compile(
+    r"修好日[\s：:]*(?:(?P<y>\d{4})-(?P<ym>\d{1,2})-(?P<yd>\d{1,2})|(?P<m>\d{1,2})/(?P<d>\d{1,2}))(?![\d/\-])"
+)
+FIX_DATE_SUFFIX_RE = re.compile(
+    r"(?<![\d/\-])(?:(?P<y>\d{4})-(?P<ym>\d{1,2})-(?P<yd>\d{1,2})|(?P<m>\d{1,2})/(?P<d>\d{1,2}))[\s：:]*修好(?![不日])"
+)
+FIX_CANCEL_RE = re.compile(r"取消排期")
 OTHER_ALERT_KEY_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]*:[A-Za-z0-9:._-]+")
 PROD_TIMEOUT = 60
 PROD_TOTAL_TIMEOUT = 300
@@ -1465,11 +1465,11 @@ def _parse_utc_iso(value: object) -> datetime | None:
     text = re.sub(r"\.(\d+)", lambda m: "." + m[1][:6].ljust(6, "0"), text)
     try:
         dt = datetime.fromisoformat(text)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(TZ_TAIPEI)
     except (ValueError, OverflowError):
         return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(TZ_TAIPEI)
 
 
 def _infer_fix_date(entry_dt: datetime, month: int, day: int) -> date | None:
@@ -1502,65 +1502,70 @@ def _infer_fix_date(entry_dt: datetime, month: int, day: int) -> date | None:
     return candidate
 
 
-def _extract_fix_date_from_text(text: str, entry_dt: datetime) -> tuple[date, str] | None:
-    cleaned = URL_RE.sub(" ", text)
-    tiers: dict[int, list[tuple[date, str]]] = {1: [], 2: []}
-    for match in FIX_DATE_MD_RE.finditer(cleaned):
-        start, end = match.start(), match.end()
-        before = cleaned[max(0, start - 16) : start]
-        after = cleaned[end : min(len(cleaned), end + 16)]
-        if before.rstrip().endswith("第"):
-            continue
-        if after.lstrip().startswith(FIX_DATE_AFTER_EXCLUDE):
-            continue
-        if FIX_DATE_REPLY_BEFORE_RE.search(before):
-            continue
-        month, day = int(match.group(1)), int(match.group(2))
-        candidate = _infer_fix_date(entry_dt, month, day)
-        if candidate is None:
-            continue
-        label = f"{month}/{day}"
-        if FIX_DATE_EXPLICIT_BEFORE_RE.search(before) or FIX_DATE_EXPLICIT_AFTER_RE.search(after):
-            tiers[1].append((candidate, label))
-        else:
-            context = cleaned[max(0, start - 12) : min(len(cleaned), end + 12)]
-            if not FIX_DATE_ORIG_BEFORE_RE.search(before) and any(cue in context for cue in FIX_DATE_CUES):
-                tiers[2].append((candidate, label))
-    for tier in (1, 2):
-        if tiers[tier]:
-            return tiers[tier][-1]
-    return None
+def _parse_fix_date_match(match: re.Match[str], entry_dt: datetime) -> tuple[date, str] | None:
+    y = match.group("y")
+    if y is not None:
+        year, month, day = int(y), int(match.group("ym")), int(match.group("yd"))
+        try:
+            return date(year, month, day), f"{year:04d}-{month:02d}-{day:02d}"
+        except ValueError:
+            return None
+    month, day = int(match.group("m")), int(match.group("d"))
+    candidate = _infer_fix_date(entry_dt, month, day)
+    if candidate is None:
+        return None
+    return candidate, f"{month}/{day}"
 
 
-def _extract_fix_date_for_key(
+def _extract_schedule_directive_from_slice(
+    segment: str,
+    entry_dt: datetime,
+) -> tuple[str, tuple[date, str] | None] | None:
+    events: list[tuple[int, str, tuple[date, str] | None]] = []
+    for pattern in (FIX_DATE_PREFIX_RE, FIX_DATE_SUFFIX_RE):
+        for match in pattern.finditer(segment):
+            parsed = _parse_fix_date_match(match, entry_dt)
+            if parsed is not None:
+                events.append((match.end(), "date", parsed))
+    for match in FIX_CANCEL_RE.finditer(segment):
+        events.append((match.end(), "cancel", None))
+    if not events:
+        return None
+    events.sort(key=lambda item: item[0])
+    _, kind, payload = events[-1]
+    return kind, payload
+
+
+def _extract_schedule_directive_for_key(
     body: str,
     key_re: re.Pattern[str],
     entry_dt: datetime,
-) -> tuple[date, str] | None:
-    def _has_other_key(segment: str) -> bool:
-        cleaned = URL_RE.sub(" ", segment)
-        return any(not key_re.fullmatch(m.group(0)) for m in OTHER_ALERT_KEY_RE.finditer(cleaned))
-
-    clauses = [c.strip() for c in re.split(r"[；;。｜\n]+", body) if c.strip()]
-    matching_clauses = [c for c in clauses if key_re.search(c)]
-    for clause in reversed(matching_clauses):
-        subs = [s.strip() for s in re.split(r"[，,]+", clause) if s.strip()]
-        for sub in reversed(subs):
-            if key_re.search(sub):
-                found = _extract_fix_date_from_text(sub, entry_dt)
-                if found is not None:
-                    return found
-        unowned_subs = [s for s in subs if key_re.search(s) or not _has_other_key(s)]
-        if unowned_subs:
-            found = _extract_fix_date_from_text("，".join(unowned_subs), entry_dt)
-            if found is not None:
-                return found
-    for clause in reversed(clauses):
-        if key_re.search(clause) or _has_other_key(clause):
+) -> tuple[str, tuple[date, str] | None] | None:
+    cleaned = URL_RE.sub(" ", body)
+    raw_spans = [m.span() for m in OTHER_ALERT_KEY_RE.finditer(cleaned)]
+    raw_spans.extend(m.span() for m in key_re.finditer(cleaned))
+    if not raw_spans:
+        return None
+    # Sort by start ascending, longer span first, then deduplicate overlaps.
+    raw_spans.sort(key=lambda s: (s[0], -(s[1] - s[0])))
+    key_spans: list[tuple[int, int]] = []
+    for start, end in raw_spans:
+        if key_spans and start < key_spans[-1][1]:
             continue
-        found = _extract_fix_date_from_text(clause, entry_dt)
-        if found is not None:
-            return found
+        key_spans.append((start, end))
+
+    match_indices = [i for i, (s, e) in enumerate(key_spans) if key_re.fullmatch(cleaned[s:e])]
+    for idx in reversed(match_indices):
+        end_idx = idx
+        while end_idx + 1 < len(key_spans) and re.fullmatch(
+            r"\s*、\s*", cleaned[key_spans[end_idx][1] : key_spans[end_idx + 1][0]]
+        ):
+            end_idx += 1
+        slice_start = key_spans[end_idx][1]
+        slice_end = key_spans[end_idx + 1][0] if end_idx + 1 < len(key_spans) else len(cleaned)
+        directive = _extract_schedule_directive_from_slice(cleaned[slice_start:slice_end], entry_dt)
+        if directive is not None:
+            return directive
     return None
 
 
@@ -1577,11 +1582,8 @@ def _collect_inbox_schedule_lines(
         seen_line_nos.add(entry.line_no)
         if entry.is_ignored_author or entry.dt < cutoff or entry.dt > upper:
             continue
-        body = (
-            f"{entry.raw_path}｜{entry.content}｜{entry.last_col}"
-            if entry.has_five_cols
-            else f"{entry.raw_path}｜{entry.content}"
-        )
+        # Never include last_col (reply deadline column) for fix-date matching.
+        body = f"{entry.raw_path}｜{entry.content}"
         lines.append((entry.dt, entry.line_no, body))
     for line_no, raw_line in enumerate(raw_lines, 1):
         if line_no in seen_line_nos:
@@ -1600,13 +1602,18 @@ def _collect_inbox_schedule_lines(
             continue
         if len(cols) >= 2 and is_ignored_non_ha_author(cols[1]):
             continue
-        body = "｜".join(cols[2:]) if len(cols) >= 3 else (cols[1] if len(cols) == 2 else "")
+        if len(cols) >= 5:
+            body = "｜".join(cols[2:-1])
+        elif len(cols) >= 3:
+            body = "｜".join(cols[2:])
+        else:
+            body = cols[1] if len(cols) == 2 else ""
         lines.append((parsed.dt, line_no, body))
     lines.sort(key=lambda item: (item[0], item[1]))
     return lines
 
 
-def load_prod_watch_alerts(
+def _load_prod_watch_alerts_inner(
     state_path: Path,
     schedule_lines: list[tuple[datetime, int, str]],
     now_dt: datetime,
@@ -1659,83 +1666,101 @@ def load_prod_watch_alerts(
             ))
             continue
         safe_key = _prod_text(key)[:120]
-        first_seen = _parse_utc_iso(info.get("first_seen_utc"))
-        if first_seen is None:
-            urgent.append((
-                (2, invalid_ts, safe_key),
-                {
-                    "key": safe_key,
-                    "status": "invalid_entry",
-                    "days": 0,
-                    "first_seen_utc": None,
-                    "summary": "缺少有效的 first_seen_utc",
-                    "scheduled_date": None,
-                    "scheduled_label": None,
-                },
-            ))
-            continue
-        if first_seen > now_dt + PROD_WATCH_FUTURE_SKEW:
-            urgent.append((
-                (2, invalid_ts, safe_key),
-                {
-                    "key": safe_key,
-                    "status": "invalid_entry",
-                    "days": 0,
-                    "first_seen_utc": None,
-                    "summary": "first_seen_utc 位於未來時間",
-                    "scheduled_date": None,
-                    "scheduled_label": None,
-                },
-            ))
-            continue
-        age = now_dt - first_seen
-        if age <= PROD_WATCH_ALERT_AGE:
-            continue
-        days = max(2, age.days + (1 if (age.seconds or age.microseconds) else 0))
-        raw_summary = info.get("last_summary")
-        summary = (
-            _prod_text(raw_summary)[:200]
-            if isinstance(raw_summary, str) and raw_summary.strip()
-            else "（無摘要）"
-        )
-        key_re = re.compile(rf"(?<![A-Za-z0-9:._-]){re.escape(key)}(?![A-Za-z0-9:._-])")
-        found_fix: tuple[date, str] | None = None
-        for line_dt, _line_no, body in reversed(schedule_lines):
-            if not key_re.search(body):
+        try:
+            first_seen = _parse_utc_iso(info.get("first_seen_utc"))
+            if first_seen is None:
+                urgent.append((
+                    (2, invalid_ts, safe_key),
+                    {
+                        "key": safe_key,
+                        "status": "invalid_entry",
+                        "days": 0,
+                        "first_seen_utc": None,
+                        "summary": "缺少有效的 first_seen_utc",
+                        "scheduled_date": None,
+                        "scheduled_label": None,
+                    },
+                ))
                 continue
-            fix = _extract_fix_date_for_key(body, key_re, line_dt)
-            if fix is not None:
-                found_fix = fix
+            if first_seen > now_dt + PROD_WATCH_FUTURE_SKEW:
+                urgent.append((
+                    (2, invalid_ts, safe_key),
+                    {
+                        "key": safe_key,
+                        "status": "invalid_entry",
+                        "days": 0,
+                        "first_seen_utc": None,
+                        "summary": "first_seen_utc 位於未來時間",
+                        "scheduled_date": None,
+                        "scheduled_label": None,
+                    },
+                ))
+                continue
+            age = now_dt - first_seen
+            if age <= PROD_WATCH_ALERT_AGE:
+                continue
+            days = max(2, age.days + (1 if (age.seconds or age.microseconds) else 0))
+            raw_summary = info.get("last_summary")
+            summary = (
+                _prod_text(raw_summary)[:200]
+                if isinstance(raw_summary, str) and raw_summary.strip()
+                else "（無摘要）"
+            )
+            key_re = re.compile(rf"(?<![A-Za-z0-9:._-]){re.escape(key)}(?![A-Za-z0-9:._-])")
+            found_fix: tuple[date, str] | None = None
+            for line_dt, _line_no, body in reversed(schedule_lines):
+                if not key_re.search(body):
+                    continue
+                directive = _extract_schedule_directive_for_key(body, key_re, line_dt)
+                if directive is None:
+                    continue
+                if directive[0] == "cancel":
+                    found_fix = None
+                    break
+                found_fix = directive[1]
                 break
-        if found_fix is None:
-            urgent.append((
-                (1, first_seen, safe_key),
-                {
+            if found_fix is None:
+                urgent.append((
+                    (1, first_seen, safe_key),
+                    {
+                        "key": safe_key,
+                        "status": "unscheduled",
+                        "days": days,
+                        "first_seen_utc": first_seen.isoformat(),
+                        "summary": summary,
+                        "scheduled_date": None,
+                        "scheduled_label": None,
+                    },
+                ))
+            else:
+                fix_date, fix_label = found_fix
+                entry = {
                     "key": safe_key,
-                    "status": "unscheduled",
                     "days": days,
                     "first_seen_utc": first_seen.isoformat(),
                     "summary": summary,
+                    "scheduled_date": fix_date.isoformat(),
+                    "scheduled_label": fix_label,
+                }
+                if today <= fix_date:
+                    entry["status"] = "scheduled"
+                    scheduled.append(((fix_date, first_seen, safe_key), entry))
+                else:
+                    entry["status"] = "overdue"
+                    urgent.append(((0, first_seen, safe_key), entry))
+        except (ValueError, TypeError, OverflowError):
+            urgent.append((
+                (2, invalid_ts, safe_key),
+                {
+                    "key": safe_key,
+                    "status": "invalid_entry",
+                    "days": 0,
+                    "first_seen_utc": None,
+                    "summary": "active_issues 項目解析失敗",
                     "scheduled_date": None,
                     "scheduled_label": None,
                 },
             ))
-        else:
-            fix_date, fix_label = found_fix
-            entry = {
-                "key": safe_key,
-                "days": days,
-                "first_seen_utc": first_seen.isoformat(),
-                "summary": summary,
-                "scheduled_date": fix_date.isoformat(),
-                "scheduled_label": fix_label,
-            }
-            if today <= fix_date:
-                entry["status"] = "scheduled"
-                scheduled.append(((fix_date, first_seen, safe_key), entry))
-            else:
-                entry["status"] = "overdue"
-                urgent.append(((0, first_seen, safe_key), entry))
 
     urgent.sort(key=lambda pair: pair[0])
     scheduled.sort(key=lambda pair: pair[0])
@@ -1744,6 +1769,21 @@ def load_prod_watch_alerts(
         "urgent": [entry for _k, entry in urgent],
         "scheduled": [entry for _k, entry in scheduled],
     }
+
+
+def load_prod_watch_alerts(
+    state_path: Path,
+    schedule_lines: list[tuple[datetime, int, str]],
+    now_dt: datetime,
+) -> dict:
+    try:
+        return _load_prod_watch_alerts_inner(state_path, schedule_lines, now_dt)
+    except Exception:
+        return {
+            "error": "prod-watch-state.json 解析異常",
+            "urgent": [],
+            "scheduled": [],
+        }
 
 
 def run_prod_checks(

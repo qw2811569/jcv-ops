@@ -47,6 +47,7 @@ HEARTBEAT = timedelta(minutes=45)
 RECEIPT_CLOCK_SKEW = timedelta(minutes=5)
 PODCAST_OAUTH_WARN_AGE = timedelta(days=5)
 PODCAST_OAUTH_EXPIRE_AGE = timedelta(days=7)
+PODCAST_OAUTH_FUTURE_SKEW = timedelta(minutes=5)
 SCHEDULE_PARSE_EXCEPTIONS = {
     "com.canva.availability-check-agent.plist": "第三方 Canva 桌面代理程式自帶非標準 plist，非 JCV 正式排程",
 }
@@ -401,6 +402,12 @@ def podcast_drive_login_check(path, now):
         return item(key, name, "empty", "無法解析 oauth.json 修改時間")
     expires_at = modified + PODCAST_OAUTH_EXPIRE_AGE
     expected = now - PODCAST_OAUTH_WARN_AGE
+    if modified > now + PODCAST_OAUTH_FUTURE_SKEW:
+        return item(
+            key, name, "log_error",
+            "oauth.json 修改時間位於未來（超過 5 分鐘），請檢查時鐘或檔案",
+            modified, expected,
+        )
     if now - modified >= PODCAST_OAUTH_WARN_AGE:
         verb = "已於" if now >= expires_at else "將於"
         return item(
@@ -411,18 +418,53 @@ def podcast_drive_login_check(path, now):
     return item(key, name, "ok", f"未滿 5 天，將於 {iso(expires_at)} 到期", modified, expected)
 
 
-def _forbidden_schedule_path(value):
+def _normalize_schedule_path(raw):
+    collapsed = re.sub(r"^/+", "/", raw)
+    return os.path.normpath(collapsed)
+
+
+def _matches_forbidden_path(normalized):
+    return (
+        normalized == "/Volumes/JCV-Projects/app"
+        or normalized.startswith("/Volumes/JCV-Projects/app/")
+        or bool(_WORKTREES_RE.search(normalized))
+    )
+
+
+def _forbidden_schedule_path(value, *, base_dir=None, realpath_cache=None):
+    cache = realpath_cache if realpath_cache is not None else {}
     for token in _SCHEDULE_TOKEN_SPLIT_RE.split(value):
         if not token:
             continue
-        candidates = (token, token.split("=", 1)[1]) if "=" in token else (token,)
+        if "=" in token:
+            parts = token.split("=")
+            candidates = [token] + ["=".join(parts[i:]) for i in range(1, len(parts))]
+        else:
+            candidates = [token]
         for candidate in candidates:
-            if (
-                candidate == "/Volumes/JCV-Projects/app"
-                or candidate.startswith("/Volumes/JCV-Projects/app/")
-                or _WORKTREES_RE.search(candidate)
-            ):
-                return candidate
+            if not candidate:
+                continue
+            norm = _normalize_schedule_path(candidate)
+            if _matches_forbidden_path(norm):
+                return norm
+            if "/" not in candidate and not candidate.startswith("~"):
+                continue
+            expanded = os.path.expanduser(candidate) if candidate.startswith("~") else candidate
+            if not os.path.isabs(expanded):
+                if base_dir and os.path.isabs(base_dir):
+                    expanded = os.path.join(base_dir, expanded)
+                else:
+                    continue
+            if expanded not in cache:
+                try:
+                    cache[expanded] = os.path.realpath(expanded)
+                except OSError:
+                    cache[expanded] = ""
+            resolved = cache[expanded]
+            if resolved:
+                resolved_norm = _normalize_schedule_path(resolved)
+                if _matches_forbidden_path(resolved_norm):
+                    return resolved_norm
     return None
 
 
@@ -443,12 +485,13 @@ def prod_schedule_paths_check(launch_agents):
     skipped_parse = 0
     violations = []
     parse_errors = []
+    realpath_cache = {}
     for entry in plists:
         symlink_hits = []
         try:
             if entry.is_symlink():
-                for link_target in (os.readlink(entry.path), str(Path(entry.path).resolve(strict=False))):
-                    hit = _forbidden_schedule_path(link_target)
+                for link_target in (os.readlink(entry.path), entry.path):
+                    hit = _forbidden_schedule_path(link_target, realpath_cache=realpath_cache)
                     if hit and hit not in symlink_hits:
                         symlink_hits.append(hit)
         except OSError:
@@ -488,13 +531,16 @@ def prod_schedule_paths_check(launch_agents):
                 continue
             parse_errors.append(f"plist 根物件格式錯誤：{safe_summary(entry.name)}")
             continue
-        # Only inspect Label, WorkingDirectory, and ProgramArguments; never read EnvironmentVariables.
+        # Only inspect Label, WorkingDirectory, Program, and ProgramArguments; never read EnvironmentVariables.
         raw_label = doc.get("Label")
         label = raw_label.strip() if isinstance(raw_label, str) and raw_label.strip() else Path(entry.name).stem
         wd = doc.get("WorkingDirectory")
+        program = doc.get("Program")
         pargs = doc.get("ProgramArguments")
-        if (wd is not None and not isinstance(wd, str)) or (
-            pargs is not None and (not isinstance(pargs, list) or not all(isinstance(a, str) for a in pargs))
+        if (
+            (wd is not None and not isinstance(wd, str))
+            or (program is not None and not isinstance(program, str))
+            or (pargs is not None and (not isinstance(pargs, list) or not all(isinstance(a, str) for a in pargs)))
         ):
             if symlink_hits and label not in SCHEDULE_PATH_EXCEPTIONS:
                 checked += 1
@@ -505,10 +551,16 @@ def prod_schedule_paths_check(launch_agents):
         checked += 1
         if label in SCHEDULE_PATH_EXCEPTIONS:
             continue
+        wd_expanded = os.path.expanduser(wd) if isinstance(wd, str) else None
+        wd_base = wd_expanded if wd_expanded and os.path.isabs(wd_expanded) else None
         hits = list(symlink_hits)
-        values = ([wd] if isinstance(wd, str) else []) + (pargs if isinstance(pargs, list) else [])
+        values = (
+            ([wd] if isinstance(wd, str) else [])
+            + ([program] if isinstance(program, str) else [])
+            + (pargs if isinstance(pargs, list) else [])
+        )
         for val in values:
-            hit = _forbidden_schedule_path(val)
+            hit = _forbidden_schedule_path(val, base_dir=wd_base, realpath_cache=realpath_cache)
             if hit and hit not in hits:
                 hits.append(hit)
         if hits:
