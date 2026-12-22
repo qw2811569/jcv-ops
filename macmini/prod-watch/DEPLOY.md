@@ -468,6 +468,31 @@ cp -p config.json "config.json.pre-jo15.$(date +%Y%m%d%H%M%S)"
 
 要退回預看，把 `dry_run` 改回 `true`。要立即停用自動清，把 `auto_clean.enabled` 改為 `false`。要退回 JO-15 之前的設定，從備份還原這兩段，保留其他正式設定的後續變更，再用 `diff` 與 `--check-only` 讀回。
 
+---
+
+## JO-53 多磁碟群組自動清與外接碟成長監看
+
+`hygiene.auto_clean` 支援 `"groups"` 多群組設定，每個群組可有自己的 `name`、`enabled`、`dry_run`、`max_seconds`、`trigger`、`receipts` 與 `rules`。舊有單一 `trigger`/`rules` 格式仍完全相容，正式 `config.json` 未合併前行為不變。多群組模式下告警鍵帶群組後綴（`hygiene:auto_clean:<group>`、`hygiene:auto_clean_insufficient:<group>`、`hygiene:auto_clean_error:<group>`），各群組獨立觸發、獨立冷卻與獨立 `dry_run`。
+
+| 群組 | 觸發／目標 | 預設模式 | 規則 | 內容與安全邊界 |
+| --- | ---: | --- | --- | --- |
+| `data` | `< 15 GiB` → `22 GiB` | `dry_run: true` | 沿用 JO-15 8 條內碟規則 | 與 JO-15 相同。 |
+| `jcv-projects` | `< 45 GiB` → `70 GiB` | `dry_run: true` | `codebase-memory-orphan`（`orphan_index`） | 掃 `/Volumes/JCV-Projects/cache/codebase-memory-mcp`。以 `app/*`、`app/.worktrees/**`、`app/*-worktrees/**` 與 `git worktree list` 建立現存工作資料夾清單（含子目錄索引驗證）；不在清單且閒置滿 72 小時的 `*.db`（含 `-shm`、`-wal`、`.lock`）才整組清。`*.db.stage.*` 群組閒置滿 24 小時整組清。對不上前綴的自訂名稱（如 `jp97-tools.db`）不清，列於收據 `unrecognized`。`git worktree list` 失敗或開檔檢查（`lsof -nP -F n -- <files>`／Linux `/proc/<pid>/fd`）失敗時整條停清並報錯；被程序開著的群組不清。 |
+| `jcv-projects` | `< 45 GiB` → `70 GiB` | `dry_run: true` | `ext-cache-tmp-children`（`stale_children`、`children_only: true`） | 掃 `/Volumes/JCV-Projects/cache` 下名稱符合 `*-tmp` 的真實資料夾，清裡面閒置滿 72 小時的子項目，保留 `*-tmp` 資料夾本身。符號連結不跟；外層 `*-tmp` 若是符號連結直接跳過，內層符號連結只解除連結。 |
+
+`hygiene.growth_watch.roots` 預設新增外接碟四個根目錄：`/Volumes/JCV-Projects`、`/Volumes/JCV-Projects/cache`、`/Volumes/JCV-Projects/tmp`、`/Volumes/JCV-Projects/tools`（`depth: 1`）。因外接碟走訪較慢，這四條預設採 `mode: "round_robin"`，每次巡檢最多只掃一個根目錄且單次時間片上限 `max_seconds: 5`（中斷進度保存在 `hygiene-state.json`，不計錯誤、不拖慢 15 分鐘巡查）。同時設定 `quiet_windows` 避開週三、週五 15:00–21:00（UTC+8），該時段內完全不開目錄、不 `stat`，記錄於 `growth_watch.quiet_skipped`。`ignore` 亦排除 APFS 系統中繼資料目錄（`.DocumentRevisions-V100`、`.TemporaryItems`、`.Spotlight-V100`、`.Trashes`、`.fseventsd`）。
+
+### 正式機啟用與退回（由 HA 手動執行）
+
+1. 先以新版程式對 `current/config.default.json` 做唯讀預看（不刪除任何檔案、不寫狀態或收據）：
+   ```sh
+   cd /Volumes/JCV-Projects/runtime/jcv-ops/prod-watch
+   /usr/bin/python3 -I -B current/prod_watch.py --auto-clean-plan --config current/config.default.json
+   ```
+2. 確認 `jcv-projects` 群組 `"timed_out": false`、`error_count: 0`，核對 `candidates`（只含孤兒索引、stage 檔與 `*-tmp` 舊子項目）與 `unrecognized`（自訂 DB 名稱未被誤清）。
+3. 備份正式 `config.json` 後，再將 `hygiene.auto_clean` 與 `hygiene.growth_watch` 併入並保持 `jcv-projects.dry_run: true`，以 `diff -u` 與 `--check-only` 讀回。至少觀察一輪觸發門檻的 dry-run 收據後，才可由 HA 將 `jcv-projects.dry_run` 改為 `false`。
+4. 退回方式：將 `jcv-projects.dry_run` 改回 `true`（停刪保留預看）、將 `jcv-projects.enabled` 改為 `false`（單獨停用外接碟群組），或從備份還原舊版單一 `auto_clean` 設定。
+
 ## 施工終端卡住偵測（worker_stuck）設定更新與退回
 
 ### 行為與安全邊界

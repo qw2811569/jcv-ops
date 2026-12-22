@@ -307,78 +307,118 @@
     ],
     "auto_clean": {
       "enabled": true,
-      "dry_run": true,
-      "max_seconds": 20,
-      "trigger": {
-        "volume": "data",
-        "free_below_gib": 15.0,
-        "stop_at_free_gib": 22.0
-      },
-      "receipts": "~/Library/Logs/jiucai-disk-watch/auto-clean.jsonl",
-      "rules": [
+      "groups": [
         {
-          "name": "npm-old",
-          "kind": "cache_children",
-          "path": "~/.npm/_cacache/content-v2/sha512",
-          "min_idle_hours": 24,
-          "mtime_depth": 1
-        },
-        {
-          "name": "pip-old",
-          "kind": "cache_children",
-          "path": "~/Library/Caches/pip",
-          "min_idle_hours": 24,
-          "mtime_depth": 1
-        },
-        {
-          "name": "node-gyp-old",
-          "kind": "cache_children",
-          "path": "~/Library/Caches/node-gyp",
-          "min_idle_hours": 24,
-          "mtime_depth": 1
-        },
-        {
-          "name": "homebrew-old",
-          "kind": "cache_children",
-          "path": "~/Library/Caches/Homebrew",
-          "min_idle_hours": 24,
-          "mtime_depth": 1
-        },
-        {
-          "name": "bun-old",
-          "kind": "cache_children",
-          "path": "~/.bun/install/cache",
-          "min_idle_hours": 24,
-          "mtime_depth": 1
-        },
-        {
-          "name": "lima-old",
-          "kind": "stale_children",
-          "path": "~/Library/Caches",
-          "min_idle_hours": 0,
-          "include": [
-            "lima.pre-jo15-*"
+          "name": "data",
+          "enabled": true,
+          "dry_run": true,
+          "max_seconds": 20,
+          "trigger": {
+            "volume": "data",
+            "free_below_gib": 15.0,
+            "stop_at_free_gib": 22.0
+          },
+          "receipts": "~/Library/Logs/jiucai-disk-watch/auto-clean.jsonl",
+          "rules": [
+            {
+              "name": "npm-old",
+              "kind": "cache_children",
+              "path": "~/.npm/_cacache/content-v2/sha512",
+              "min_idle_hours": 24,
+              "mtime_depth": 1
+            },
+            {
+              "name": "pip-old",
+              "kind": "cache_children",
+              "path": "~/Library/Caches/pip",
+              "min_idle_hours": 24,
+              "mtime_depth": 1
+            },
+            {
+              "name": "node-gyp-old",
+              "kind": "cache_children",
+              "path": "~/Library/Caches/node-gyp",
+              "min_idle_hours": 24,
+              "mtime_depth": 1
+            },
+            {
+              "name": "homebrew-old",
+              "kind": "cache_children",
+              "path": "~/Library/Caches/Homebrew",
+              "min_idle_hours": 24,
+              "mtime_depth": 1
+            },
+            {
+              "name": "bun-old",
+              "kind": "cache_children",
+              "path": "~/.bun/install/cache",
+              "min_idle_hours": 24,
+              "mtime_depth": 1
+            },
+            {
+              "name": "lima-old",
+              "kind": "stale_children",
+              "path": "~/Library/Caches",
+              "min_idle_hours": 0,
+              "include": [
+                "lima.pre-jo15-*"
+              ]
+            },
+            {
+              "name": "home-cache-ticket-tmp",
+              "kind": "stale_children",
+              "path": "~/.cache",
+              "min_idle_hours": 24,
+              "include": [
+                "jp[0-9]*",
+                "p[0-9]*t",
+                "i[0-9]*",
+                "*-proof",
+                "*-shots",
+                "*-tmp"
+              ]
+            },
+            {
+              "name": "claude-scratch",
+              "kind": "cache_children",
+              "path": "/private/tmp/claude-501/s",
+              "min_idle_hours": 48
+            }
           ]
         },
         {
-          "name": "home-cache-ticket-tmp",
-          "kind": "stale_children",
-          "path": "~/.cache",
-          "min_idle_hours": 24,
-          "include": [
-            "jp[0-9]*",
-            "p[0-9]*t",
-            "i[0-9]*",
-            "*-proof",
-            "*-shots",
-            "*-tmp"
+          "name": "jcv-projects",
+          "enabled": true,
+          "dry_run": true,
+          "max_seconds": 120,
+          "trigger": {
+            "volume": "jcv-projects",
+            "free_below_gib": 45.0,
+            "stop_at_free_gib": 70.0
+          },
+          "receipts": "~/Library/Logs/jiucai-disk-watch/auto-clean.jsonl",
+          "rules": [
+            {
+              "name": "codebase-memory-orphan",
+              "kind": "orphan_index",
+              "path": "/Volumes/JCV-Projects/cache/codebase-memory-mcp",
+              "workspace_roots": [
+                "/Volumes/JCV-Projects/app"
+              ],
+              "min_idle_hours": 72,
+              "stage_min_idle_hours": 24
+            },
+            {
+              "name": "ext-cache-tmp-children",
+              "kind": "stale_children",
+              "path": "/Volumes/JCV-Projects/cache",
+              "include": [
+                "*-tmp"
+              ],
+              "children_only": true,
+              "min_idle_hours": 72
+            }
           ]
-        },
-        {
-          "name": "claude-scratch",
-          "kind": "cache_children",
-          "path": "/private/tmp/claude-501/s",
-          "min_idle_hours": 48
         }
       ]
     },
@@ -408,6 +448,74 @@
         {
           "path": "/private/tmp",
           "depth": 1
+        },
+        {
+          "path": "/Volumes/JCV-Projects",
+          "depth": 1,
+          "mode": "round_robin",
+          "max_seconds": 5,
+          "quiet_windows": [
+            {
+              "weekdays": [
+                "wed",
+                "fri"
+              ],
+              "start": "15:00",
+              "end": "21:00",
+              "tz_offset_hours": 8
+            }
+          ]
+        },
+        {
+          "path": "/Volumes/JCV-Projects/cache",
+          "depth": 1,
+          "mode": "round_robin",
+          "max_seconds": 5,
+          "quiet_windows": [
+            {
+              "weekdays": [
+                "wed",
+                "fri"
+              ],
+              "start": "15:00",
+              "end": "21:00",
+              "tz_offset_hours": 8
+            }
+          ]
+        },
+        {
+          "path": "/Volumes/JCV-Projects/tmp",
+          "depth": 1,
+          "mode": "round_robin",
+          "max_seconds": 5,
+          "quiet_windows": [
+            {
+              "weekdays": [
+                "wed",
+                "fri"
+              ],
+              "start": "15:00",
+              "end": "21:00",
+              "tz_offset_hours": 8
+            }
+          ]
+        },
+        {
+          "path": "/Volumes/JCV-Projects/tools",
+          "depth": 1,
+          "mode": "round_robin",
+          "max_seconds": 5,
+          "quiet_windows": [
+            {
+              "weekdays": [
+                "wed",
+                "fri"
+              ],
+              "start": "15:00",
+              "end": "21:00",
+              "tz_offset_hours": 8
+            }
+          ]
         }
       ],
       "alert_growth_gib": 1.0,
@@ -417,7 +525,12 @@
         {"path": "~/Library/Group Containers"},
         {"path": "~/Library/Mail"},
         {"path": "~/Library/Messages"},
-        {"path": "~/Library/Mobile Documents"}
+        {"path": "~/Library/Mobile Documents"},
+        {"path": "/Volumes/JCV-Projects/.DocumentRevisions-V100"},
+        {"path": "/Volumes/JCV-Projects/.TemporaryItems"},
+        {"path": "/Volumes/JCV-Projects/.Spotlight-V100"},
+        {"path": "/Volumes/JCV-Projects/.Trashes"},
+        {"path": "/Volumes/JCV-Projects/.fseventsd"}
       ]
     }
   },
