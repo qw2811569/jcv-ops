@@ -14,7 +14,8 @@
 - `--since <YYYY-MM-DD>`：只檢查該日期（含）之後的請求。
 - `--json`：輸出結構化 JSON。
 - `--prod-checks <路徑>` 指定正式機檢查設定檔。只使用可信任的設定檔，內容決定會執行哪些程式。
-- `--no-prod-checks` 完全略過正式機檢查，不讀設定、不執行指令，JSON 也省略 `prod_checks`。
+- `--prod-watch-state <路徑>` 指定 `prod-watch-state.json` 路徑（預設 `~/Library/Logs/jiucai-disk-watch/prod-watch-state.json`）。
+- `--no-prod-checks` 完全略過正式機檢查與 `prod-watch-state.json` 讀取，不讀設定、不執行指令，JSON 也省略 `prod_checks`。
 - `--self-test` 只用內建合成樣本，不讀真實 inbox 或檢查設定，不啟動外部程式。結束碼 `0` 表示通過。
 
 ## 正式機異常
@@ -39,7 +40,15 @@ t8 維護 `/Volumes/JCV-Projects/runtime/jcv-ops/ha-pending/prod-checks.json`。
 
 工具成功讀取 inbox 後才會執行檢查。inbox 不存在時仍以結束碼 `2` 返回。正式機異常或檢查失敗不改變原有結束碼，HA 仍可讀取待裁清單。
 
-文字報告先列異常項目，再列檢查失敗和未提供的 repo。全部正常時只顯示一行。日期不適用時以 `—` 表示。JSON 的 `prod_checks.repos` 依設定順序保留各 repo 的 `status`、完整 `items`、`total`、`abnormal` 和 `reason`。設定錯誤見 `prod_checks.error`。
+文字報告先列 `prod-watch` 超過 24 小時未結案告警（逾期未修／未排期／狀態檔或項目異常），再列各 repo 異常項目、檢查失敗、未提供的 repo，最後在 `### 已排期` 列近 7 天 HA-inbox 已有修好日期且尚未到期的告警。全部正常時只顯示一行。日期不適用時以 `—` 表示。JSON 的 `prod_checks.repos` 依設定順序保留各 repo 的 `status`、完整 `items`、`total`、`abnormal` 和 `reason`；`prod_checks.prod_watch_alerts` 保留 `error`、`urgent`、`scheduled`。設定錯誤見 `prod_checks.error`。
+
+### prod-watch 長期告警置頂
+
+- 讀取 `~/Library/Logs/jiucai-disk-watch/prod-watch-state.json` 的 `active_issues`（拒絕 symlink、超量檔與非 `jcv.prod-watch-state/v1` 格式）。狀態檔讀不到、格式錯誤，或單一項目非物件／缺有效 `first_seen_utc`，一律列在 `## 正式機異常` 最前面，不會默默當作正常。
+- `first_seen_utc` 超過 24 小時的告警，依最久優先排在「正式機異常」最前面，標示「第 N 天」與遮罩後摘要。
+- 檢查 `HA-inbox.md` 近 7 天（含 `--since` 之前的行，排除 `prod-watch`／`agy-watcher`）是否有同一行同時包含該告警 key（完整邊界比對）與修好日期（`月/日`，可寫在 key 前或後；優先採用 `修好日 M/D`／`M/D 修好` 等明確片語，避免誤取 `原訂 M/D` 等歷史日期；不採行首時間欄與 URL）：
+  - 日期未過（`today <= fix_date`，台北時間）：改列 `### 已排期` 並附日期；此時不會顯示「全部正常」。
+  - 日期已過仍未解除（`today > fix_date`）：排回「正式機異常」最前面，標示「過期未修（原訂 M/D）」。
 
 ---
 
@@ -59,6 +68,10 @@ stdout 回傳一個 `jcv.prod-check/v1` JSON。檢查完成回傳 0，異常看�
 `imap-backup` 依最後一個 `runId` 判斷。執行中尚未寫入 `RUN_OK` 時也會告警，不含 `runId` 的 `FAILED` 只歸到尚未成功的最後一輪，不會改寫先前的成功結果。
 
 `imap-recovery-mount` 每次檢查 `/Volumes/jcv-imap-recovery`。該路徑是目錄且 `st_dev` 與 `/Volumes` 不同時回報 `ok`，否則回報 `log_error`，提示本人用密碼掛上。測試可用 `--paths` 的 `volumes` 替換 `/Volumes`。`mount_state` 保留相容性，巡檢不再讀取狀態檔。
+
+`podcast-drive-login` 只用 `lstat` 讀取 `~/.config/jcv/podcast-drive/oauth.json` 的修改時間（**絕不開啟、讀取或雜湊檔案內容**）。檔案不存在或非一般檔案列為 `empty`；滿 5 天列為 `stale` 並列出到期時間（修改時間加 7 天，台北時間）；未滿 5 天為 `ok` 並以修改時間作 `latest`。
+
+`prod-schedule-paths` 以 `plistlib` 讀取 `~/Library/LaunchAgents/*.plist`（只讀 `Label`、`ProgramArguments`、`WorkingDirectory`，**不讀也不輸出 `EnvironmentVariables`**）。任何正式排程指向 `/Volumes/JCV-Projects/app/` 或 `.worktrees/`，或出現非豁免的無法解析／格式錯誤 plist，即列為 `log_error` 並顯示 Label 與路徑；目錄讀不到或沒有任何 `.plist` 列為 `empty`。已知第三方非標準 plist 與例外理由集中列在 `ops_prod_check.py` 的 `SCHEDULE_PARSE_EXCEPTIONS`、`SCHEDULE_PATH_EXCEPTIONS`（2026-12-23 盤點 65 份：無正式排程指向 `/Volumes/JCV-Projects/app/` 或 `.worktrees/`）。
 
 **離線測試警告**　`--paths` 未指定的鍵會讀取正式路徑。測試時務必傳入涵蓋 `PATHS` 全部鍵的 JSON 物件或 JSON 檔案。
 可用 `--now` 固定 ISO 時間，省略時區時採台北時間。

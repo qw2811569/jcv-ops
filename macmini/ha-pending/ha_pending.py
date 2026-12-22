@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -29,6 +29,16 @@ from urllib.parse import urlsplit, urlunsplit
 
 DEFAULT_INBOX_PATH = Path("/Volumes/JCV-Projects/tools/handoff/HA-inbox.md")
 DEFAULT_PROD_CHECKS = Path("/Volumes/JCV-Projects/runtime/jcv-ops/ha-pending/prod-checks.json")
+DEFAULT_PROD_WATCH_STATE = Path("~/Library/Logs/jiucai-disk-watch/prod-watch-state.json")
+PROD_WATCH_ALERT_AGE = timedelta(hours=24)
+PROD_WATCH_INBOX_WINDOW = timedelta(days=7)
+FIX_DATE_MD_RE = re.compile(r"(?<![\d/])(\d{1,2})/(\d{1,2})(?![\d/])")
+FIX_DATE_EXPLICIT_BEFORE_RE = re.compile(r"(?:修好日(?:期)?|修復日(?:期)?)\s*[：:＝=]?\s*$")
+FIX_DATE_EXPLICIT_AFTER_RE = re.compile(r"^\s*(?:前|之前|以前|內)?\s*(?:修好|修復|可修好|會修好|修完)")
+FIX_DATE_ORIG_BEFORE_RE = re.compile(r"原訂\s*$")
+FIX_DATE_CUES = ("修", "解", "清", "處理", "排", "改", "完成", "搬", "關", "目標", "預計", "最晚", "期限", "前", "止")
+FIX_DATE_AFTER_EXCLUDE = ("輪", "份", "項", "個", "格", "頁", "批", "檔", "過", "敗", "次", "天", "筆", "支", "條", "張", "組")
+FIX_DATE_REPLY_BEFORE_RE = re.compile(r"回\s*(?:HA|t\d+|asst-[a-z]+|P\d+)\s*$", re.IGNORECASE)
 PROD_TIMEOUT = 60
 PROD_TOTAL_TIMEOUT = 300
 PROD_STDOUT_LIMIT = 64 * 1024
@@ -1116,14 +1126,17 @@ def analyze_inbox(
     since_dt: datetime | None = None,
 ) -> dict[str, object]:
     raw_text = inbox_path.read_text(encoding="utf-8", errors="replace")
+    raw_lines = raw_text.splitlines()
     unparsed: list[UnparsedRequest] = []
-    entries, skipped = parse_inbox_lines(raw_text.splitlines(), now_dt=now_dt, unparsed=unparsed)
+    entries, skipped = parse_inbox_lines(raw_lines, now_dt=now_dt, unparsed=unparsed)
     classified = classify_entries(entries, since_dt=since_dt, unparsed=unparsed)
     return {
         "entries_count": len(entries),
         "skipped_count": skipped,
         "classified": classified,
         "now_dt": now_dt,
+        "entries": entries,
+        "raw_lines": raw_lines,
     }
 
 
@@ -1439,11 +1452,277 @@ def _with_podcast_grid(items):
     return kept + _podcast_items()
 
 
-def run_prod_checks(path: Path) -> dict:
+def _parse_utc_iso(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    text = re.sub(r"\.(\d+)", lambda m: "." + m[1][:6].ljust(6, "0"), text)
+    try:
+        dt = datetime.fromisoformat(text)
+    except (ValueError, OverflowError):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(TZ_TAIPEI)
+
+
+def _infer_fix_date(entry_dt: datetime, month: int, day: int) -> date | None:
+    if not (1 <= month <= 12 and 1 <= day <= 31):
+        return None
+    base_date = entry_dt.astimezone(TZ_TAIPEI).date()
+    year = base_date.year
+    candidate: date | None = None
+    try:
+        candidate = date(year, month, day)
+    except ValueError:
+        for alt_year in (year + 1, year - 1):
+            try:
+                alt = date(alt_year, month, day)
+                if abs((alt - base_date).days) <= 185:
+                    return alt
+            except ValueError:
+                continue
+        return None
+    if (base_date - candidate).days > 180:
+        try:
+            candidate = date(year + 1, month, day)
+        except ValueError:
+            return None
+    elif (candidate - base_date).days > 180:
+        try:
+            candidate = date(year - 1, month, day)
+        except ValueError:
+            return None
+    return candidate
+
+
+def _extract_fix_date_from_text(text: str, entry_dt: datetime) -> tuple[date, str] | None:
+    cleaned = URL_RE.sub(" ", text)
+    tiers: dict[int, list[tuple[date, str]]] = {1: [], 2: [], 3: []}
+    for match in FIX_DATE_MD_RE.finditer(cleaned):
+        start, end = match.start(), match.end()
+        before = cleaned[max(0, start - 16) : start]
+        after = cleaned[end : min(len(cleaned), end + 16)]
+        if before.rstrip().endswith("第"):
+            continue
+        if after.lstrip().startswith(FIX_DATE_AFTER_EXCLUDE):
+            continue
+        if FIX_DATE_REPLY_BEFORE_RE.search(before):
+            continue
+        month, day = int(match.group(1)), int(match.group(2))
+        candidate = _infer_fix_date(entry_dt, month, day)
+        if candidate is None:
+            continue
+        label = f"{month}/{day}"
+        if FIX_DATE_EXPLICIT_BEFORE_RE.search(before) or FIX_DATE_EXPLICIT_AFTER_RE.search(after):
+            tiers[1].append((candidate, label))
+        else:
+            context = cleaned[max(0, start - 12) : min(len(cleaned), end + 12)]
+            if not FIX_DATE_ORIG_BEFORE_RE.search(before) and any(cue in context for cue in FIX_DATE_CUES):
+                tiers[2].append((candidate, label))
+            else:
+                tiers[3].append((candidate, label))
+    for tier in (1, 2, 3):
+        if tiers[tier]:
+            return tiers[tier][-1]
+    return None
+
+
+def _collect_inbox_schedule_lines(
+    raw_lines: list[str],
+    entries: list[InboxEntry],
+    now_dt: datetime,
+) -> list[tuple[datetime, int, str]]:
+    cutoff = now_dt - PROD_WATCH_INBOX_WINDOW
+    upper = now_dt + timedelta(hours=1)
+    lines: list[tuple[datetime, int, str]] = []
+    seen_line_nos: set[int] = set()
+    for entry in entries:
+        seen_line_nos.add(entry.line_no)
+        if entry.is_ignored_author or entry.dt < cutoff or entry.dt > upper:
+            continue
+        body = (
+            f"{entry.raw_path}｜{entry.content}｜{entry.last_col}"
+            if entry.has_five_cols
+            else f"{entry.raw_path}｜{entry.content}"
+        )
+        lines.append((entry.dt, entry.line_no, body))
+    for line_no, raw_line in enumerate(raw_lines, 1):
+        if line_no in seen_line_nos:
+            continue
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#") or re.match(r"^\d+\.\s", stripped):
+            continue
+        if not stripped.startswith("- ") and "｜" not in stripped:
+            continue
+        body_raw = stripped[2:].strip() if stripped.startswith("- ") else stripped
+        cols = [c.strip() for c in body_raw.split("｜")]
+        if not cols:
+            continue
+        parsed = parse_timestamp(cols[0], now_dt=now_dt)
+        if parsed is None or parsed.dt < cutoff or parsed.dt > upper:
+            continue
+        if len(cols) >= 2 and is_ignored_non_ha_author(cols[1]):
+            continue
+        body = "｜".join(cols[2:]) if len(cols) >= 3 else (cols[1] if len(cols) == 2 else "")
+        lines.append((parsed.dt, line_no, body))
+    lines.sort(key=lambda item: (item[0], item[1]))
+    return lines
+
+
+def load_prod_watch_alerts(
+    state_path: Path,
+    schedule_lines: list[tuple[datetime, int, str]],
+    now_dt: datetime,
+) -> dict:
+    path = state_path.expanduser()
+    try:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 16 * 1024 * 1024:
+            return {
+                "error": "prod-watch-state.json 讀不到或不是一般檔案",
+                "urgent": [],
+                "scheduled": [],
+            }
+        data = json.loads(path.read_text(encoding="utf-8"), parse_constant=_reject_constant)
+    except (OSError, ValueError, RecursionError):
+        return {
+            "error": "prod-watch-state.json 讀不到或格式錯誤",
+            "urgent": [],
+            "scheduled": [],
+        }
+    if (
+        not isinstance(data, dict)
+        or data.get("schema") != "jcv.prod-watch-state/v1"
+        or not isinstance(data.get("active_issues"), dict)
+    ):
+        return {
+            "error": "prod-watch-state.json 讀不到或格式錯誤",
+            "urgent": [],
+            "scheduled": [],
+        }
+
+    today = now_dt.astimezone(TZ_TAIPEI).date()
+    urgent: list[tuple[tuple[int, datetime, str], dict]] = []
+    scheduled: list[tuple[tuple[date, datetime, str], dict]] = []
+    invalid_ts = datetime.max.replace(tzinfo=TZ_TAIPEI)
+
+    for key, info in data["active_issues"].items():
+        if not isinstance(key, str) or not key.strip() or not isinstance(info, dict):
+            key_label = _prod_text(str(key))[:80] if isinstance(key, str) else "（無效鍵）"
+            urgent.append((
+                (2, invalid_ts, key_label),
+                {
+                    "key": key_label,
+                    "status": "invalid_entry",
+                    "days": 0,
+                    "first_seen_utc": None,
+                    "summary": "active_issues 項目不是物件",
+                    "scheduled_date": None,
+                    "scheduled_label": None,
+                },
+            ))
+            continue
+        safe_key = _prod_text(key)[:120]
+        first_seen = _parse_utc_iso(info.get("first_seen_utc"))
+        if first_seen is None:
+            urgent.append((
+                (2, invalid_ts, safe_key),
+                {
+                    "key": safe_key,
+                    "status": "invalid_entry",
+                    "days": 0,
+                    "first_seen_utc": None,
+                    "summary": "缺少有效的 first_seen_utc",
+                    "scheduled_date": None,
+                    "scheduled_label": None,
+                },
+            ))
+            continue
+        age = now_dt - first_seen
+        if age <= PROD_WATCH_ALERT_AGE:
+            continue
+        days = max(2, age.days + (1 if (age.seconds or age.microseconds) else 0))
+        raw_summary = info.get("last_summary")
+        summary = (
+            _prod_text(raw_summary)[:200]
+            if isinstance(raw_summary, str) and raw_summary.strip()
+            else "（無摘要）"
+        )
+        key_re = re.compile(rf"(?<![A-Za-z0-9:._-]){re.escape(key)}(?![A-Za-z0-9:._-])")
+        found_fix: tuple[date, str] | None = None
+        for line_dt, _line_no, body in reversed(schedule_lines):
+            if not key_re.search(body):
+                continue
+            fix = _extract_fix_date_from_text(body, line_dt)
+            if fix is not None:
+                found_fix = fix
+                break
+        if found_fix is None:
+            urgent.append((
+                (1, first_seen, safe_key),
+                {
+                    "key": safe_key,
+                    "status": "unscheduled",
+                    "days": days,
+                    "first_seen_utc": first_seen.isoformat(),
+                    "summary": summary,
+                    "scheduled_date": None,
+                    "scheduled_label": None,
+                },
+            ))
+        else:
+            fix_date, fix_label = found_fix
+            entry = {
+                "key": safe_key,
+                "days": days,
+                "first_seen_utc": first_seen.isoformat(),
+                "summary": summary,
+                "scheduled_date": fix_date.isoformat(),
+                "scheduled_label": fix_label,
+            }
+            if today <= fix_date:
+                entry["status"] = "scheduled"
+                scheduled.append(((fix_date, first_seen, safe_key), entry))
+            else:
+                entry["status"] = "overdue"
+                urgent.append(((0, first_seen, safe_key), entry))
+
+    urgent.sort(key=lambda pair: pair[0])
+    scheduled.sort(key=lambda pair: pair[0])
+    return {
+        "error": None,
+        "urgent": [entry for _k, entry in urgent],
+        "scheduled": [entry for _k, entry in scheduled],
+    }
+
+
+def run_prod_checks(
+    path: Path,
+    *,
+    watch_state_path: Path | None = None,
+    schedule_lines: list[tuple[datetime, int, str]] | tuple[tuple[datetime, int, str], ...] = (),
+    now_dt: datetime | None = None,
+) -> dict:
+    watch_alerts = load_prod_watch_alerts(
+        watch_state_path or DEFAULT_PROD_WATCH_STATE,
+        list(schedule_lines),
+        now_dt or datetime.now(TZ_TAIPEI),
+    )
+    watch_urgent = len(watch_alerts["urgent"]) + (1 if watch_alerts["error"] else 0)
     try:
         repos = _read_prod_config(path)
     except (ValueError, OSError, RecursionError):
-        return {"error": "正式機檢查設定讀不到", "repos": [], "total": 1, "abnormal": 1}
+        return {
+            "error": "正式機檢查設定讀不到",
+            "repos": [],
+            "total": 1 + watch_urgent,
+            "abnormal": 1 + watch_urgent,
+            "prod_watch_alerts": watch_alerts,
+        }
 
     deadline = time.monotonic() + PROD_TOTAL_TIMEOUT
     results = []
@@ -1480,17 +1759,33 @@ def run_prod_checks(path: Path) -> dict:
         })
     return {
         "repos": results,
-        "total": sum(r["total"] for r in results),
-        "abnormal": sum(r["abnormal"] for r in results),
+        "total": sum(r["total"] for r in results) + watch_urgent,
+        "abnormal": sum(r["abnormal"] for r in results) + watch_urgent,
+        "prod_watch_alerts": watch_alerts,
     }
 
 
 def format_prod_checks(report: dict) -> str:
     total, abnormal = report["total"], report["abnormal"]
+    watch = report.get("prod_watch_alerts") or {"error": None, "urgent": [], "scheduled": []}
     failures = []
     missing = []
     lines = ["## 正式機異常"]
     waiting = 0
+    if watch.get("error"):
+        lines.append(f"prod-watch｜告警狀態檔｜讀不到｜{watch['error']}")
+    for alert in watch.get("urgent", []):
+        if alert["status"] == "overdue":
+            lines.append(
+                f"prod-watch｜{alert['key']}｜過期未修（原訂 {alert['scheduled_label']}）｜"
+                f"第 {alert['days']} 天｜{alert['summary']}"
+            )
+        elif alert["status"] == "unscheduled":
+            lines.append(
+                f"prod-watch｜{alert['key']}｜第 {alert['days']} 天｜{alert['summary']}"
+            )
+        else:
+            lines.append(f"prod-watch｜{alert['key']}｜格式錯誤｜{alert['summary']}")
     if report.get("error"):
         lines.append(report["error"])
     for result in report["repos"]:
@@ -1507,13 +1802,22 @@ def format_prod_checks(report: dict) -> str:
             missing.append(f"{repo} 尚未提供檢查")
         elif result["status"] in ("failed", "skipped"):
             failures.append(f"{repo} 檢查失敗：{result['reason']}")
-    if not abnormal and not waiting and not failures and not missing:
+    scheduled = watch.get("scheduled", [])
+    if not abnormal and not waiting and not failures and not missing and not scheduled and not watch.get("error"):
         return f"正式機 {total} 項全部正常"
     lines.extend(failures)
     lines.extend(missing)
+    if scheduled:
+        lines.append("### 已排期")
+        for alert in scheduled:
+            lines.append(
+                f"prod-watch｜{alert['key']}｜已排期（{alert['scheduled_label']}）｜"
+                f"第 {alert['days']} 天｜{alert['summary']}"
+            )
     lines.append(
         f"正式機 {total} 項：異常 {abnormal}、正常 {total - abnormal - waiting}；"
         + (f"待判定 {waiting}；" if waiting else "")
+        + (f"已排期 {len(scheduled)}；" if scheduled else "")
         + f"檢查失敗 {len(failures)} 個 repo、尚未提供 {len(missing)} 個 repo"
     )
     return "\n".join(lines)
@@ -1550,6 +1854,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--prod-checks", type=Path, default=DEFAULT_PROD_CHECKS,
                         help=f"Repo check configuration (default: {DEFAULT_PROD_CHECKS})")
+    parser.add_argument("--prod-watch-state", type=Path, default=DEFAULT_PROD_WATCH_STATE,
+                        help=f"prod-watch state JSON path (default: {DEFAULT_PROD_WATCH_STATE})")
     parser.add_argument("--no-prod-checks", action="store_true", help="Skip repo checks entirely")
     args = parser.parse_args(argv)
 
@@ -1576,7 +1882,16 @@ def main(argv: list[str] | None = None) -> int:
     classified = res["classified"]
     assert isinstance(classified, dict)
 
-    prod_checks = None if args.no_prod_checks else run_prod_checks(args.prod_checks)
+    if args.no_prod_checks:
+        prod_checks = None
+    else:
+        schedule_lines = _collect_inbox_schedule_lines(res["raw_lines"], res["entries"], now_dt)
+        prod_checks = run_prod_checks(
+            args.prod_checks,
+            watch_state_path=args.prod_watch_state,
+            schedule_lines=schedule_lines,
+            now_dt=now_dt,
+        )
     if args.json:
         payload = {
             "ok": True,

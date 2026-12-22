@@ -598,6 +598,12 @@ class ProdCheckTests(unittest.TestCase):
         self.config = self.root / "checks.json"
         self.inbox = self.root / "inbox.md"
         self.inbox.write_text("", encoding="utf-8")
+        self.watch_state = self.root / "prod-watch-state.json"
+        self.watch_state.write_text(json.dumps({
+            "schema": "jcv.prod-watch-state/v1",
+            "updated_at_utc": "2026-12-23T00:00:00+00:00",
+            "active_issues": {},
+        }), encoding="utf-8")
 
     def _script(self, body):
         path = self.root / f"check {len(list(self.root.glob('*.py')))}.py"
@@ -611,9 +617,17 @@ class ProdCheckTests(unittest.TestCase):
         }), encoding="utf-8")
 
     def _cli(self, *flags):
+        argv = ["--inbox", str(self.inbox), "--prod-checks", str(self.config)]
+        if (
+            "--prod-watch-state" not in flags
+            and "--self-test" not in flags
+            and "--no-prod-checks" not in flags
+        ):
+            argv.extend(["--prod-watch-state", str(self.watch_state)])
+        argv.extend(flags)
         out = io.StringIO()
         with redirect_stdout(out):
-            code = hp.main(["--inbox", str(self.inbox), "--prod-checks", str(self.config), *flags])
+            code = hp.main(argv)
         self.assertEqual(code, 0)
         return out.getvalue()
 
@@ -884,6 +898,290 @@ class ProdCheckTests(unittest.TestCase):
     def test_skip_and_self_test_never_start_checks(self):
         with mock.patch.object(hp, "_read_prod_config", side_effect=AssertionError), \
                 mock.patch.object(subprocess, "Popen", side_effect=AssertionError):
+            self.assertTrue(self._cli("--no-prod-checks").startswith("HA-inbox"))
+            self.inbox.unlink()
+            self.assertEqual(json.loads(self._cli("--self-test"))["self_test"], "PASS")
+
+    def _write_watch_state(self, active_issues):
+        self.watch_state.write_text(json.dumps({
+            "schema": "jcv.prod-watch-state/v1",
+            "updated_at_utc": "2026-12-23T04:00:00+00:00",
+            "active_issues": active_issues,
+        }, ensure_ascii=False), encoding="utf-8")
+
+    def test_prod_watch_active_issues_24h_boundary_and_ordering(self):
+        now = datetime.fromisoformat("2026-12-23T12:00:00+08:00")
+        now_flag = now.isoformat()
+
+        # Exact 24h boundary: not listed
+        self._configure(demo=self._script(f"print(json.dumps({self._payload('ok')!r}))"))
+        self._write_watch_state({
+            "disk:vol:boundary": {
+                "first_seen_utc": (now - timedelta(hours=24)).astimezone(timezone.utc).isoformat(),
+                "last_summary": "剛好 24 小時",
+            }
+        })
+        text_boundary = self._cli("--now", now_flag)
+        self.assertTrue(text_boundary.startswith("正式機 1 項全部正常\n\nHA-inbox"), text_boundary)
+
+        # > 24h: listed at very top of ## 正式機異常 before repo abnormal items, oldest first, redacted
+        self._configure(demo=self._script(f"print(json.dumps({self._payload('stale')!r}))"))
+        self._write_watch_state({
+            "disk:vol:high_usage": {
+                "first_seen_utc": (now - timedelta(hours=24, seconds=1)).astimezone(timezone.utc).isoformat(),
+                "last_summary": "範例摘要 token=secret999",
+            },
+            "launchd:sample:exit": {
+                "first_seen_utc": (now - timedelta(hours=99)).astimezone(timezone.utc).isoformat(),
+                "last_summary": "較舊告警摘要",
+            },
+        })
+        text = self._cli("--now", now_flag)
+        self.assertTrue(text.startswith("## 正式機異常\n"), text)
+        self.assertNotIn("secret999", text)
+        idx_old = text.index("launchd:sample:exit")
+        idx_new = text.index("disk:vol:high_usage")
+        idx_repo = text.index("demo｜範例0｜過期")
+        self.assertLess(idx_old, idx_new)
+        self.assertLess(idx_new, idx_repo)
+        self.assertIn("第 5 天", text)
+        self.assertIn("第 2 天", text)
+        self.assertIn("[REDACTED]", text)
+        report = json.loads(self._cli("--now", now_flag, "--json"))["prod_checks"]
+        self.assertEqual(report["total"], 3)
+        self.assertEqual(report["abnormal"], 3)
+
+    def test_prod_watch_inbox_fix_date_scheduled_overdue_and_boundaries(self):
+        now = datetime.fromisoformat("2026-12-23T12:00:00+08:00")
+        now_flag = now.isoformat()
+        first_seen = (now - timedelta(days=4)).astimezone(timezone.utc).isoformat()
+        self._configure(demo=self._script(f"print(json.dumps({self._payload('ok')!r}))"))
+        self._write_watch_state({
+            "disk:vol:high_usage": {
+                "first_seen_utc": first_seen,
+                "last_summary": "磁碟偏高範例",
+            }
+        })
+
+        # Exact 7-day boundary matches and moves to ### 已排期; all-ok repo does not claim 全部正常
+        exact_7d = (now - timedelta(days=7)).strftime("%Y-%m-%d %H:%M")
+        self.inbox.write_text(
+            f"- {exact_7d}｜t8｜cards/fix.md｜disk:vol:high_usage 預計 12/25 修好｜不用回\n",
+            encoding="utf-8",
+        )
+        text = self._cli("--now", now_flag)
+        self.assertNotIn("全部正常", text)
+        self.assertIn("### 已排期", text)
+        self.assertIn("disk:vol:high_usage", text)
+        self.assertIn("12/25", text)
+
+        # Older than 7 days by 1 second does not match -> stays at top
+        older_7d = (now - timedelta(days=7, seconds=1)).strftime("%Y-%m-%d %H:%M")
+        self.inbox.write_text(
+            f"- {older_7d}｜t8｜cards/fix.md｜disk:vol:high_usage 預計 12/25 修好｜不用回\n",
+            encoding="utf-8",
+        )
+        text_old = self._cli("--now", now_flag)
+        self.assertNotIn("### 已排期", text_old)
+        self.assertIn("disk:vol:high_usage｜第 4 天", text_old)
+
+        # Fix date == today at 23:59 -> still 已排期
+        self.inbox.write_text(
+            "- 2026-12-22 10:00｜t8｜cards/fix.md｜disk:vol:high_usage 12/23 修好｜不用回\n",
+            encoding="utf-8",
+        )
+        text_today = self._cli("--now", "2026-12-23T23:59:00+08:00")
+        self.assertIn("### 已排期", text_today)
+        self.assertIn("12/23", text_today)
+
+        # Fix date == yesterday (2026-12-24 00:00) -> back at very top as 過期未修 before repo abnormal
+        self._configure(demo=self._script(f"print(json.dumps({self._payload('stale')!r}))"))
+        text_overdue = self._cli("--now", "2026-12-24T00:00:00+08:00")
+        self.assertIn("過期未修", text_overdue)
+        self.assertIn("12/23", text_overdue)
+        self.assertLess(text_overdue.index("disk:vol:high_usage"), text_overdue.index("demo｜範例0｜過期"))
+        self.assertNotIn("### 已排期", text_overdue)
+
+        # Cross-year fix date (inbox line within 7 days of both check times)
+        self._configure(demo=self._script(f"print(json.dumps({self._payload('ok')!r}))"))
+        self.inbox.write_text(
+            "- 2026-12-30 10:00｜t8｜cards/fix.md｜disk:vol:high_usage 1/5 修好｜不用回\n",
+            encoding="utf-8",
+        )
+        self._write_watch_state({
+            "disk:vol:high_usage": {
+                "first_seen_utc": "2026-12-20T00:00:00+00:00",
+                "last_summary": "跨年範例",
+            }
+        })
+        text_xyear_ok = self._cli("--now", "2026-12-31T10:00:00+08:00")
+        self.assertIn("### 已排期", text_xyear_ok)
+        self.assertIn("1/5", text_xyear_ok)
+        text_xyear_late = self._cli("--now", "2027-01-06T00:00:00+08:00")
+        self.assertIn("過期未修", text_xyear_late)
+        self.assertIn("1/5", text_xyear_late)
+
+        # Timestamp column alone must NOT be treated as a fix date
+        self._write_watch_state({"disk:vol:high_usage": {"first_seen_utc": first_seen, "last_summary": "磁碟"}})
+        self.inbox.write_text(
+            "- 12/20 01:3x｜t8｜說明｜新增 disk:vol:high_usage｜不用回\n",
+            encoding="utf-8",
+        )
+        text_ts_only = self._cli("--now", now_flag)
+        self.assertNotIn("### 已排期", text_ts_only)
+        self.assertNotIn("過期未修", text_ts_only)
+
+        # Prefix non-collision
+        self.inbox.write_text(
+            "- 2026-12-22 10:00｜t8｜cards/fix.md｜disk:vol:high_usage_other 12/26 修好｜不用回\n",
+            encoding="utf-8",
+        )
+        text_prefix = self._cli("--now", now_flag)
+        self.assertNotIn("### 已排期", text_prefix)
+
+        # Rescheduling picks latest inbox line within 7 days
+        self.inbox.write_text(
+            "- 2026-12-20 10:00｜t8｜cards/fix.md｜disk:vol:high_usage 12/22 修好｜不用回\n"
+            "- 2026-12-22 10:00｜t8｜cards/fix.md｜disk:vol:high_usage 改 12/26 修好｜不用回\n",
+            encoding="utf-8",
+        )
+        text_resched = self._cli("--now", now_flag)
+        self.assertIn("### 已排期", text_resched)
+        self.assertIn("12/26", text_resched)
+        self.assertNotIn("過期未修", text_resched)
+
+        # Ignored author (prod-watch) must not schedule
+        self.inbox.write_text(
+            "- 2026-12-22 10:00｜prod-watch｜cards/auto.md｜disk:vol:high_usage 12/26 修好｜不用回\n",
+            encoding="utf-8",
+        )
+        text_ignored = self._cli("--now", now_flag)
+        self.assertNotIn("### 已排期", text_ignored)
+
+        # --since must not blind 7-day fix date lookup
+        self.inbox.write_text(
+            "- 2026-12-20 10:00｜t8｜cards/fix.md｜disk:vol:high_usage 12/26 修好｜不用回\n",
+            encoding="utf-8",
+        )
+        text_since = self._cli("--now", now_flag, "--since", "2026-12-23")
+        self.assertIn("### 已排期", text_since)
+        self.assertIn("12/26", text_since)
+
+        # HA 05:18 supplement: exact "key 修好日 12/26" format
+        self.inbox.write_text(
+            "- 2026-12-23 05:18｜HA｜說明｜disk:vol:high_usage 修好日 12/26：已排處理｜不用回\n",
+            encoding="utf-8",
+        )
+        text_ha_fmt = self._cli("--now", now_flag)
+        self.assertIn("### 已排期", text_ha_fmt)
+        self.assertIn("12/26", text_ha_fmt)
+
+        # Date BEFORE the key on the same line (both explicit and bare)
+        for line in (
+            "- 2026-12-23 05:18｜HA｜說明｜12/26 修好 disk:vol:high_usage｜不用回\n",
+            "- 2026-12-23 05:18｜HA｜說明｜12/26 disk:vol:high_usage｜不用回\n",
+        ):
+            with self.subTest(line=line.strip()):
+                self.inbox.write_text(line, encoding="utf-8")
+                text_before = self._cli("--now", now_flag)
+                self.assertIn("### 已排期", text_before)
+                self.assertIn("12/26", text_before)
+
+        # Multiple keys on one line sharing one fix date
+        self._write_watch_state({
+            "disk:vol:high_usage": {"first_seen_utc": first_seen, "last_summary": "空間偏高"},
+            "disk:vol:low_space": {"first_seen_utc": first_seen, "last_summary": "空間不足"},
+        })
+        self.inbox.write_text(
+            "- 2026-12-23 05:18｜HA｜說明｜disk:vol:high_usage、disk:vol:low_space 修好日 12/26：清理中｜不用回\n",
+            encoding="utf-8",
+        )
+        text_multi = self._cli("--now", now_flag)
+        self.assertIn("### 已排期", text_multi)
+        self.assertIn("disk:vol:high_usage｜已排期（12/26）", text_multi)
+        self.assertIn("disk:vol:low_space｜已排期（12/26）", text_multi)
+
+        # Explicit "修好日 12/26" beats an older date like "原訂 12/14 搬" on the same line
+        self._write_watch_state({
+            "disk:vol:high_usage": {"first_seen_utc": first_seen, "last_summary": "空間偏高"},
+        })
+        self.inbox.write_text(
+            "- 2026-12-23 05:18｜HA｜說明｜給 t8：disk:vol:high_usage 修好日 12/26。原訂 12/14 搬，還沒搬。｜不用回\n",
+            encoding="utf-8",
+        )
+        text_priority = self._cli("--now", now_flag)
+        self.assertIn("### 已排期", text_priority)
+        self.assertIn("12/26", text_priority)
+        self.assertNotIn("過期未修", text_priority)
+        self.assertNotIn("12/14", text_priority)
+
+        # Future inbox line (>1h after --now) must not schedule historical queries
+        self.inbox.write_text(
+            "- 2026-12-23 13:01｜HA｜說明｜disk:vol:high_usage 修好日 12/26｜不用回\n",
+            encoding="utf-8",
+        )
+        text_future_line = self._cli("--now", now_flag)
+        self.assertNotIn("### 已排期", text_future_line)
+        self.assertIn("disk:vol:high_usage｜第 4 天", text_future_line)
+
+    def test_prod_watch_state_missing_and_corrupt(self):
+        now = datetime.fromisoformat("2026-12-23T12:00:00+08:00")
+        now_flag = now.isoformat()
+        self._configure(demo=self._script(f"print(json.dumps({self._payload('ok')!r}))"))
+
+        # Missing file
+        self.watch_state.unlink()
+        text_missing = self._cli("--now", now_flag)
+        self.assertTrue(text_missing.startswith("## 正式機異常\n"))
+        self.assertIn("prod-watch｜告警狀態檔｜讀不到", text_missing)
+        rep_missing = json.loads(self._cli("--now", now_flag, "--json"))["prod_checks"]
+        self.assertGreaterEqual(rep_missing["abnormal"], 1)
+        self.assertTrue(rep_missing["prod_watch_alerts"]["error"])
+
+        # Corrupt JSON, wrong schema, missing active_issues, non-dict active_issues
+        for bad in (
+            "{broken",
+            json.dumps({"schema": "wrong/v1", "active_issues": {}}),
+            json.dumps({"schema": "jcv.prod-watch-state/v1"}),
+            json.dumps({"schema": "jcv.prod-watch-state/v1", "active_issues": []}),
+        ):
+            with self.subTest(bad=bad):
+                self.watch_state.write_text(bad, encoding="utf-8")
+                text_bad = self._cli("--now", now_flag)
+                self.assertIn("prod-watch｜告警狀態檔｜讀不到", text_bad)
+                rep_bad = json.loads(self._cli("--now", now_flag, "--json"))["prod_checks"]
+                self.assertGreaterEqual(rep_bad["abnormal"], 1)
+                self.assertTrue(rep_bad["prod_watch_alerts"]["error"])
+
+        # Symlink rejected
+        target = self.root / "real-watch-state.json"
+        target.write_text(json.dumps({"schema": "jcv.prod-watch-state/v1", "active_issues": {}}), encoding="utf-8")
+        self.watch_state.unlink()
+        self.watch_state.symlink_to(target)
+        rep_link = json.loads(self._cli("--now", now_flag, "--json"))["prod_checks"]
+        self.assertGreaterEqual(rep_link["abnormal"], 1)
+        self.assertTrue(rep_link["prod_watch_alerts"]["error"])
+        self.watch_state.unlink()
+
+        # Malformed entry alongside valid >24h issue: BOTH appear at top
+        self._write_watch_state({
+            "bad:non_dict": "oops",
+            "bad:time": {"first_seen_utc": "not-a-date", "last_summary": "壞時間"},
+            "disk:vol:valid_old": {
+                "first_seen_utc": (now - timedelta(hours=50)).astimezone(timezone.utc).isoformat(),
+                "last_summary": "正常逾時告警",
+            },
+        })
+        text_mixed = self._cli("--now", now_flag)
+        self.assertIn("bad:non_dict", text_mixed)
+        self.assertIn("bad:time", text_mixed)
+        self.assertIn("disk:vol:valid_old", text_mixed)
+        self.assertIn("格式錯誤", text_mixed)
+        self.assertIn("第 3 天", text_mixed)
+
+        # --no-prod-checks and --self-test never read watch state
+        self.watch_state.unlink()
+        with mock.patch.object(hp, "load_prod_watch_alerts", side_effect=AssertionError):
             self.assertTrue(self._cli("--no-prod-checks").startswith("HA-inbox"))
             self.inbox.unlink()
             self.assertEqual(json.loads(self._cli("--self-test"))["self_test"], "PASS")
