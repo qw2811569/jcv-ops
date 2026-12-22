@@ -21,7 +21,7 @@ for repo in "$@"; do
 #!/bin/bash
 # public-guard hook
 refs=\$(cat)
-printf '%s\n' "\$refs" | /usr/bin/python3 -I -B $guard pre-push "\$1" || exit 1
+printf '%s\n' "\$refs" | /usr/bin/python3 -I -B $guard pre-push "\$2" || exit 1
 if [ -x "\$0.before-public-guard" ]; then
   if [ -n "\$refs" ]; then printf '%s\n' "\$refs"; fi | "\$0.before-public-guard" "\$@" || exit 1
 fi

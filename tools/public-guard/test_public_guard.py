@@ -1,6 +1,7 @@
 """Run with python3 -B tools/public-guard/test_public_guard.py. IDs are generated, so this file holds none."""
 import base64
 import hashlib
+import json
 import os
 from pathlib import Path
 import random
@@ -74,6 +75,8 @@ class GuardTest(unittest.TestCase):
         lines = [f'"a\\n{value}"', f"next=%2Ffolders%2F{value}", f"{value}_old.txt", f"folder-{value}", f"({value})",
                  "https:\\/\\/drive.google.com\\/drive\\/folders\\/" + value, f"https://drive.google.com/open?x=1&amp;id={value}",
                  "https://drive.google.com/file/d/1" + "qWeRtYuIoPaSdFgHjKlZ-cVbNmQwErTy" + "/view"]
+        lines += [json.dumps(f"資料夾：{value}"), json.dumps(f"「{value}」"), f"next%253D{value}", f"\x1b[31m{value}\x1b[0m",
+                  "https://docs.google.com/document/d/e/" + value + "/pub", f"id\\u003d{value}"]
         for line in lines:
             with self.subTest(line=line.replace(value, "<id>")):
                 self.commit({"a.md": line + "\n"})
@@ -87,7 +90,7 @@ class GuardTest(unittest.TestCase):
 
     def test_files_that_git_calls_binary(self):
         value = made_up()
-        self.commit({"a.csv": f"x,{value}\n".encode("utf-16"), "b.bin": b"\0\1\n" + value.encode() + b"\n", "c.txt": value + "\n",
+        self.commit({"a.csv": f"x資料夾{value}\n".encode("utf-16"), "b.bin": b"\0\1\nname\0" + value.encode() + b"\0", "c.txt": value + "\n",
                      "d/owner-rulings.jsonl": '{"id":"R900"}\n', ".gitattributes": "*.txt -diff\n*.jsonl binary\n"})
         self.check(True, "a.csv:1", "b.bin:2", "c.txt:1", "d/owner-rulings.jsonl:1", "4 finding(s)")
 
@@ -99,7 +102,7 @@ class GuardTest(unittest.TestCase):
     def test_ordinary_text_passes(self):
         self.commit({"a.md": "\n".join([
             "a" * 40, hashlib.sha256(b"x").hexdigest(), "1" + "0" * 32, "1-a-long-kebab-case-name-in-lowercase",
-            made_up()[:32], made_up() + "Z9", made_up(33, "1TEST"), "https://drive.google.com/drive/my-drive",
+            "rollout-2026-12-22T10-30-05-019b7c1e-2f3a-7d44-9c10-aa55bb66cc77.jsonl", made_up()[:32], made_up() + "Z9", made_up(33, "1TEST"), "https://drive.google.com/drive/my-drive",
             "https://drive.google.com/drive/folders/<資料夾 ID>"]) + "\n",
             "package-lock.json": f'"integrity": "sha512-{made_up()}/x=="\n'})
         self.check(False)
@@ -155,12 +158,21 @@ class GuardTest(unittest.TestCase):
     def test_owner_rulings_in_other_shapes(self):
         shapes = {"r/2026-owner-rulings.json": '{"verbatim": ["原話"]}', "a.jsonl": '{"user_quote": "原話"}',
                   "b.json": '{"owner_words": ["原話"]}', "c.json": '{\n"owner_words": [\n"原話"]}', "d.yml": "owner_words: '原話'",
-                  "e.yaml": "owner_words: |\n  原話", "f.json": '{"ownerWords": "原話"}', "g.json": '{"owner_words_verbatim": "原話"}'}
+                  "e.yaml": "owner_words: |\n  原話", "f.json": '{"ownerWords": "原話"}', "g.json": '{"owner_words_verbatim": "原話"}',
+                  "h/OWNER-RULINGS.md": "原話", "h/rulings-20261222.md": "原話", "h/owner_rulings.jsonl": "{}", "i.json": '{"ownerRuling": "照原話做"}',
+                  "j.json": json.dumps({"owner_ruling": "照原話做"}), "k.yml": "owner_words: 原話", "l.yml": "- owner_words:\n  - 原話",
+                  "m.py": "owner_words = '原話'", "n.json": '{"owner_words": {"text": "原話"}}', "o.json": '{"owner_words":\n "原話"}'}
         for name, text in shapes.items():
             with self.subTest(name=name):
                 self.commit({name: text + "\n"})
                 self.assertIn(name, self.check(True))
                 self.git("reset", "-q", "--hard", self.base)
+
+    def test_ruling_fields_without_text_pass(self):
+        self.commit({"a.json": json.dumps({"owner_words": "（無）", "ownerRuling": "R075", "owner_words_verbatim": True}),
+                     "b.yml": "owner_words: null\nowner_words: true  # flag\n", "c.mjs": "if (x.owner_words === '（無）') y = { owner_words: z }\n",
+                     "d.schema.json": '{"owner_words": {"type": "string"}}\n', "docs/rulings.md": "怎麼寫裁示\n"})
+        self.check(False)
 
     def test_ruling_moved_out_of_a_test_folder(self):
         self.base = self.commit({"tests/x.json": '{"owner_words": "原話"}\n'})
@@ -178,7 +190,7 @@ class GuardTest(unittest.TestCase):
 
     def hook(self):
         path = self.repo / ".git/hooks/pre-push"
-        path.write_text(f'#!/bin/sh\nexec "{sys.executable}" -I -B "{GUARD}" pre-push "$1"\n', encoding="utf-8")
+        path.write_text(f'#!/bin/sh\nexec "{sys.executable}" -I -B "{GUARD}" pre-push "$2"\n', encoding="utf-8")
         path.chmod(0o755)
 
     def test_real_push(self):
@@ -212,6 +224,24 @@ class GuardTest(unittest.TestCase):
         self.git("push", "-q", "--no-verify", "origin", "main")
         self.commit({"b.md": "fine\n"})
         self.git("push", "-q", url, "main")
+
+    def test_only_the_remote_knows_what_is_public(self):
+        self.hook()
+        self.commit({"a.md": made_up() + "\n"})
+        self.git("push", "-q", "--no-verify", "origin", "main")
+        # origin now means a new repository, but the tracking refs still describe the old one.
+        self.git("init", "-q", "--bare", str(self.root / "public"), cwd=self.root)
+        self.git("remote", "set-url", "origin", str(self.root / "public"))
+        self.commit({"b.md": "fine\n"})
+        self.assertIn("a.md:1", self.git("push", "-q", "origin", "main", ok=False).stderr)
+        # A branch that moved on elsewhere: the public commits are fetched before the push is refused.
+        self.git("remote", "set-url", "origin", str(self.root / "remote"))
+        self.git("clone", "-q", str(self.root / "remote"), str(self.root / "other"), cwd=self.root)
+        other = self.root / "other"
+        self.git("checkout", "-q", "main", cwd=other)
+        self.git("commit", "-q", "--allow-empty", "-m", "newer", cwd=other)
+        self.git("push", "-q", "origin", "main", cwd=other)
+        self.git("push", "-q", "origin", "HEAD:refs/heads/topic")
 
     def test_installed_hook_keeps_the_existing_one(self):
         old = self.repo / ".git/hooks/pre-push"

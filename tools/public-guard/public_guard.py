@@ -3,10 +3,10 @@
 A push is already public, so the pre-push hook is the real gate and CI is the backstop.
 Every commit is read, not just the final diff: text added and removed again stays in history.
 File names, file contents, commit and tag messages and ref names count; packed files (zip, docx) are not opened.
-Findings name the place and a short hash, never the value itself.
+Findings name the place and a SHA-256, never the value itself.
 
   public_guard.py range BASE HEAD       check the commits in BASE..HEAD (CI)
-  public_guard.py pre-push REMOTE       check what a push would publish (git hook, refs on stdin)
+  public_guard.py pre-push URL          check what a push would publish (git hook, refs on stdin)
 
 .public-guard-allow in the repository root lists exceptions, one per line: the full SHA-256 of a value
 that is meant to be public, or `path:<glob>` for downloaded third-party pages (Drive IDs only).
@@ -22,13 +22,19 @@ import sys
 EDGE = "A-Za-z0-9_-"
 # File and folder IDs have 33 characters, native Docs 44, old folders 28 (0B...). A name may touch one with - or _.
 BARE_ID = re.compile(rf"(?:(?<![{EDGE}])|(?<=[_-]))(?=(1[{EDGE}]{{43}}|1[{EDGE}]{{32}}|0B[{EDGE}]{{26}})(?:[_-]|(?![{EDGE}])))")
-LINK_ID = re.compile(rf"(?:drive|docs|drive\.usercontent)\.google\.com/[^\s\"'<>]{{0,300}}?(?:/d/|/folders/|[?&]id=)([{EDGE}]{{19,}})")
+LINK_ID = re.compile(rf"(?:drive|docs|drive\.usercontent)\.google\.com/[^\s\"'<>]{{0,300}}?(?:/d/(?:e/)?|/folders/|[?&]id=)([{EDGE}]{{19,}})")
 BASE64 = re.compile(r"[A-Za-z0-9+/]{120,}")
-ESCAPE = re.compile(r"\\[nrt]|\\/|%[0-9A-Fa-f]{2}|&amp;")
+ESCAPE = re.compile(r"\\u([0-9A-Fa-f]{4})|%([0-9A-Fa-f]{2})|\\([nrt/])|(&amp;)|\x1b\[[0-9;]*m")
+# Dates such as those in session file names; the digits after them can look like the start of an ID.
+STAMP = re.compile(r"\d{4}-\d\d-\d\dT\d\d-\d\d(?:-\d\d)?")
 SYNTHETIC = re.compile(r"test|fake|example|dummy|fixture|synthetic|sample|placeholder|xxxx", re.I)
-RULING_FILE = re.compile(r"owner-rulings?[^/]*\.(?:jsonl?|ya?ml)\Z")
-RULING_KEY = re.compile(r"""(?ix) (?:owner_?words\w*|verbatim_owner_words|owner_?statement|owner_?verbatim|user_?quote)
-                            \\?["']? \s*:\s* (?: \[\s*\Z | \[?\s*\\?["'] (?!（無）|\\?["']) | [|>][+-]?\s*\Z )""")
+RULING_FILE = re.compile(r"(?i)(?:^|/)(?:[^/]*owner[-_]?rulings?|rulings?[-_]\d)[^/]*\.(?:jsonl?|ya?ml|md)\Z")
+KEY = r"(?:owner_?words\w*|verbatim_owner_words|owner_?statement|owner_?verbatim|user_?quote)"
+QUOTE = r"""\\?["']"""
+RULING_KEY = re.compile(rf"""(?ix) {KEY} (?:{QUOTE})? \s*[:=]\s* (?: \[\s*\Z | \[?\s*{QUOTE} (?!（無）|{QUOTE}) )  # text or a list of texts
+                             | {KEY} {QUOTE} \s*:\s* (?: \Z | \{{\s*{QUOTE}(?:text|words|quote|raw|original|zh) )  # value elsewhere
+                             | owner_?ruling (?:{QUOTE})? \s*[:=]\s* {QUOTE} [^"']*[\u4e00-\u9fff]  # often only a number""")
+RULING_YAML = re.compile(rf"(?i)^[\s-]*{KEY}\s*:(?!\s*(?:(?:true|false|null|~|\[\]|（無）)\s*(?:#|\Z)|#))")
 TEST_FILE = re.compile(r"(?:^|/)(?:tests?|__tests__|fixtures?)/|[._-]test\.|(?:^|/)test_[^/]*\Z")
 LOCK_FILE = re.compile(r"(?:^|/)(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock)\Z")
 HINT = re.compile(rf"1[{EDGE}]{{32}}|0B[{EDGE}]{{26}}|google\.com|owner|user_?quote", re.I)
@@ -39,6 +45,22 @@ def git(*args, stdin=b""):
     if proc.returncode:
         raise RuntimeError("git " + args[0] + " failed: " + proc.stderr.decode("utf-8", "replace").strip()[:300])
     return proc.stdout.decode("utf-8", "replace")
+
+
+def decode(data):
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return data.decode("utf-16", "replace")
+    # Mostly NUL in between means UTF-16 without a mark; otherwise NUL separates fields.
+    wide = data[:2000].count(0) * 3 > len(data[:2000])
+    return data.replace(b"\0", b"" if wide else b" ").decode("utf-8", "replace")
+
+
+def unescape(text):
+    def plain(match):
+        code = match[1] or match[2]
+        char = chr(int(code, 16)) if code else {"/": "/"}.get(match[3], "&" if match[4] else " ")
+        return char if char.isprintable() and not (match[2] and ord(char) > 126) else " "
+    return ESCAPE.sub(plain, ESCAPE.sub(plain, text))
 
 
 class Objects:
@@ -55,15 +77,14 @@ class Objects:
         if len(header) != 3:
             return "missing", ""
         data = self.proc.stdout.read(int(header[2]) + 1)
-        # Without NUL bytes the ASCII parts of UTF-16 text read like any other text.
-        return header[1].decode(), data[:-1].replace(b"\0", b"").decode("utf-8", "replace")
+        return header[1].decode(), decode(data[:-1])
 
     def close(self):
         self.proc.communicate()
 
 
 def ids(text):
-    text = ESCAPE.sub(lambda m: {"\\/": "/", "&amp;": "&", "%2f": "/", "%3d": "=", "%3f": "?", "%26": "&"}.get(m[0].lower(), " "), text)
+    text = STAMP.sub(" ", unescape(text))
     found = {m[1] for m in LINK_ID.finditer(text) if len(set(m[1])) >= 12}
     for match in BARE_ID.finditer(BASE64.sub(" ", text)):
         value = match[1]
@@ -80,10 +101,12 @@ def findings(path, text, third_party=()):
     if LOCK_FILE.search(path) or not (ruling_file or HINT.search(text)):
         return found
     foreign = any(fnmatchcase(path, glob) for glob in third_party)
+    yaml = path.endswith((".yml", ".yaml"))
     for number, line in enumerate(re.split(r"\r\n|\r|\n", text), 1):
         for value in () if foreign else ids(line):
             found.setdefault(("drive-id", value), number)
-        if line.strip() and (ruling_file or RULING_KEY.search(line) and not TEST_FILE.search(path)):
+        if line.strip() and (ruling_file or not TEST_FILE.search(path) and (
+                RULING_KEY.search(unescape(line)) or yaml and RULING_YAML.search(line))):
             found.setdefault(("owner-ruling", line.strip()), number)
     return found
 
@@ -117,7 +140,7 @@ def check(revisions, tags=(), names=()):
             if digest not in allowed:
                 for secret in ids(place):
                     place = place.replace(secret, "<id>")
-                rows.append((where, f"{place}:{line}" if line else place, rule, digest[:8]))
+                rows.append((where, f"{place}:{line}" if line else place, rule, digest))
 
     def look(path, blob):
         if not blob.strip("0"):
@@ -153,14 +176,14 @@ def check(revisions, tags=(), names=()):
     return rows
 
 
-def pushed(remote, lines):
-    """Turn the hook's stdin into revisions, tag objects and ref names."""
-    heads, public, tags, names, objects = [], [], [], [], Objects()
+def pushed(lines):
+    """Turn the hook's stdin into commits, tag objects and ref names."""
+    heads, tags, names, objects = [], [], [], Objects()
     for line in filter(None, map(str.strip, lines)):
         fields = line.rsplit(" ", 3)
         if len(fields) != 4:
             raise RuntimeError("unexpected hook input")
-        _, new, ref, old = fields
+        _, new, ref, _ = fields
         if not new.strip("0"):
             continue
         names.append(ref)
@@ -170,19 +193,36 @@ def pushed(remote, lines):
             new = body.split("\n", 1)[0].split()[-1]
             kind, body = objects.read(new)
         if kind != "commit":
-            raise RuntimeError(f"{ref} points to a {kind}")
+            raise RuntimeError(f"a pushed ref points to a {kind}")
         heads.append(new)
-        if old.strip("0") and objects.read(old)[0] != "missing":
-            public.append(old)
     objects.close()
-    return ([*heads, "--not", f"--remotes={remote}", *public] if heads else []), tags, names
+    return heads, tags, names
+
+
+def check_push(url, lines):
+    heads, tags, names = pushed(lines)
+    # Ask the remote what is public. Local tracking refs may still describe another repository.
+    refs = dict(line.split("\t")[::-1] for line in git("ls-remote", "--heads", "--tags", url).splitlines())
+    rows = []
+    for attempt in range(2):
+        objects = Objects()
+        kinds = {sha: objects.read(sha)[0] for sha in set(refs.values())}
+        objects.close()
+        public = [sha for sha, kind in kinds.items() if kind in ("commit", "tag")]
+        missing = [ref for ref, sha in refs.items() if kinds[sha] == "missing" and not ref.endswith("^{}")]
+        rows = check([*heads, "--not", *public] if heads else [], tags, names)
+        if not rows or not missing:
+            break
+        # A finding may be public already through a branch that moved on: get those commits and look again.
+        git("fetch", "--quiet", "--no-tags", "--no-write-fetch-head", url, *missing)
+    return rows
 
 
 def main(argv):
-    if len(argv) == 3 and argv[0] == "range":
+    if len(argv) == 3 and argv[0] == "range" and all(argv):
         rows = check([f"{argv[1]}..{argv[2]}"])
     elif len(argv) == 2 and argv[0] == "pre-push":
-        rows = check(*pushed(argv[1], sys.stdin))
+        rows = check_push(argv[1], sys.stdin)
     else:
         print(__doc__, file=sys.stderr)
         return 2
