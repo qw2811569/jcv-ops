@@ -126,7 +126,22 @@ def last_cd_run(path):
         return {}
 
 
-def receipt_errors(directory, since, now):
+def settled_repos(cd, now):
+    """Repos that the last CD run found fully up to date, with that run's time.
+
+    Both statuses mean the commit passed every gate, and CD writes no receipt for them.
+    """
+    at = parse_time(cd.get("at_utc"))
+    if at is None or at - now > RECEIPT_CLOCK_SKEW or cd.get("ok") is not True or cd.get("dry_run") is True:
+        return {}
+    repos = cd.get("repos")
+    return {r["repo"]: at for r in (repos if isinstance(repos, list) else [])
+            if isinstance(r, dict) and isinstance(r.get("repo"), str)
+            and r.get("status") in ("NO_CHANGE", "NO_MATCHING_COMPONENTS")}
+
+
+def receipt_errors(directory, since, now, cd=None):
+    settled = settled_repos(cd or {}, now)
     latest = {}
     latest_by_repo = {}
     failed = set()
@@ -172,8 +187,9 @@ def receipt_errors(directory, since, now):
             continue
         if component is not None:
             failed.add(component)
-        # After a repo gate, CD may write only component receipts for that repo.
-        elif latest_by_repo[repo][1]:
+        # After a repo gate, CD may write only component receipts for that repo,
+        # or no receipt at all when no component needs the new commit.
+        elif latest_by_repo[repo][1] and not (repo in settled and settled[repo] > latest_by_repo[repo][0]):
             failed.add(repo.rsplit("/", 1)[-1])
     return ["換版收據異常 " + "、".join(sorted(failed))] if failed else []
 
@@ -361,7 +377,7 @@ def report(paths, now):
     sha = completed_sha(read_object(paths["cd_state"]))
     items = [
         freshness("cd-puller", "自動換版", parse_time(cd.get("at_utc")), now - HEARTBEAT,
-                  receipt_errors(paths["receipts"], since, now) + recent_error(paths["cd_err"], since),
+                  receipt_errors(paths["receipts"], since, now, cd) + recent_error(paths["cd_err"], since),
                   stale_reason="" if cd.get("ok") is True else "最後一輪未成功"),
         freshness("prod-watch", "內碟巡檢與告警通知", parse_time(watch.get("at_utc")), now - HEARTBEAT,
                   recent_error(paths["watch_err"], since)),

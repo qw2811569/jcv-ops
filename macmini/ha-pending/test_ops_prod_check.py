@@ -210,6 +210,43 @@ class ProdCheckTests(unittest.TestCase):
                                          at_utc="2026-12-14T04:00:00Z", outcome="DEPLOYED"))
         self.assertIn("換版收據異常 jcv-ops", self.items()["cd-puller"]["detail"])
 
+    def cd_run(self, status, at, repo="org/jcv-ops", **extra):
+        write(self.paths["cd_log"], dict({"at_utc": at, "ok": True, "repos": [{"repo": repo, "status": status}]}, **extra))
+
+    def test_receipt_repo_gate_cleared_by_later_run_without_receipt(self):
+        write(self.paths["receipts"] / "gate.json",
+              dict(repo="org/jcv-ops", at_utc="2026-12-14T02:38:21Z", outcome="MANUAL_GATE"))
+        for status in ("NO_MATCHING_COMPONENTS", "NO_CHANGE"):
+            with self.subTest(status=status):
+                self.cd_run(status, "2026-12-14T03:55:00Z")
+                self.assertEqual(self.items()["cd-puller"]["status"], "ok")
+
+    def test_receipt_repo_gate_kept_when_the_run_does_not_prove_it_passed(self):
+        write(self.paths["receipts"] / "gate.json",
+              dict(repo="org/jcv-ops", at_utc="2026-12-14T03:50:00Z", outcome="MANUAL_GATE"))
+        later = "2026-12-14T03:55:00Z"
+        for name, args, extra in (
+            ("still gated", ("MANUAL_GATE", later), {}),
+            ("waiting for CI", ("WAIT_CI", later), {}),
+            ("run before the gate", ("NO_CHANGE", "2026-12-14T03:45:00Z"), {}),
+            ("run at the same second", ("NO_CHANGE", "2026-12-14T03:50:00Z"), {}),
+            ("run from the future", ("NO_CHANGE", "2026-12-14T04:05:01Z"), {}),
+            ("other repo", ("NO_CHANGE", later, "other/jcv-ops"), {}),
+            ("dry run", ("NO_CHANGE", later), {"dry_run": True}),
+            ("failed run", ("NO_CHANGE", later), {"ok": False}),
+            ("broken repos field", ("NO_CHANGE", later), {"repos": ["org/jcv-ops", None, {"repo": ["x"], "status": []}]}),
+            ("repos is not a list", ("NO_CHANGE", later), {"repos": "org/jcv-ops"}),
+        ):
+            with self.subTest(name):
+                self.cd_run(*args, **extra)
+                self.assertIn("換版收據異常 jcv-ops", self.items()["cd-puller"]["detail"])
+
+    def test_receipt_later_run_does_not_hide_component_failure(self):
+        write(self.paths["receipts"] / "bad.json",
+              dict(repo="org/jcv-ops", component="prod-watch", at_utc="2026-12-14T02:00:00Z", outcome="FAILED"))
+        self.cd_run("NO_CHANGE", "2026-12-14T03:55:00Z")
+        self.assertIn("換版收據異常 prod-watch", self.items()["cd-puller"]["detail"])
+
     def test_receipt_unnamed_success_cannot_clear_failures(self):
         receipts = self.paths["receipts"]
         write(receipts / "bad.json", dict(component="Bad", at_utc="2026-12-14T02:00:00Z", outcome="FAILED"))
