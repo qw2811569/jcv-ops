@@ -26,6 +26,8 @@ CHECKED_DRAFT = "checked_draft"
 SCRIPT_SHA = "script_sha256"
 CHECKED_AT = "checked_at"
 CARDS = "card-data.json"
+MISSED = "MISSED_ISSUANCE"
+SETTLED = ("CLOSED_POSITIONS", "CLOSED_CASH", "VOID_CALENDAR", "VOID_SOURCE", MISSED)
 RECEIVED = "data/drive-received/{ep}/"
 EVENING = "0 18:30"
 NIGHT = "0 21:00"
@@ -207,7 +209,7 @@ def _validate(doc, index, number, draft, late_start):
     if index == 11:
         if not str(doc.get("contract_version", "")).startswith("research-mainline-shadow-settlement-"):
             raise ValueError("不是結算記錄")
-        if not doc.get("episode") or not doc.get("status") or not doc.get("settled_at"):
+        if not doc.get("episode") or doc.get("status") not in SETTLED or not doc.get("settled_at"):
             raise ValueError("缺結算結果")
     if index == 9:
         for key in ("json", "md"):
@@ -286,6 +288,8 @@ def _inspect(root, path, index, number, draft, latest=False):
     result = dict(path=str(path), bytes=len(raw), sha256=digest, produced_at=stamp.isoformat(), time_source=source)
     if receipt:
         result.update(revision=receipt["revision"], receipt_sha256=receipt_sha)
+    if index == 11:
+        result["settlement"] = doc["status"]
     return result
 
 
@@ -346,6 +350,10 @@ def _cell(root, index, number, slot, air, now, draft, deadlines, historical, pre
             except OSError as exc:
                 reason = f"無法讀取檔案（{type(exc).__name__}）"
             else:
+                if result.get("settlement") == MISSED:
+                    # The Saturday lane wrote this record. Friday has nothing to settle, so it proves nothing.
+                    cell.update(deadline=None, reason="前一週沒有名單，沒有東西可以結算")
+                    return cell
                 if not cell["produced_at"] or result["produced_at"] < cell["produced_at"]:
                     cell.update(result)
     except FileNotFoundError:
@@ -390,7 +398,8 @@ def build_grid(root, now, deadlines=None, baseline=82):
     errors = {}
     fridays = {}
     for key, entry in entries.items():
-        if re.fullmatch(r"ep[1-9][0-9]*", key) and isinstance(entry, dict) and entry.get("slot_type") == "fri":
+        if re.fullmatch(r"ep[1-9][0-9]*", key) and isinstance(entry, dict) \
+                and entry.get("slot_type") == "fri" and entry.get("status") != "cancelled":
             fridays[str(entry.get("air_date"))] = int(key[2:])
     for key, entry in entries.items():
         if not re.fullmatch(r"ep[1-9][0-9]*", key):

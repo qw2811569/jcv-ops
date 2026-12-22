@@ -480,7 +480,7 @@ class GridTests(unittest.TestCase):
         self.assertEqual(cell()["path"], path)
         # Another episode, the retired daily file and a list without a result do not count.
         self.write("ep84/reveal-daily.json", {"series": {"demo": [{"date": "2026-12-25", "open": 1, "close": 1}]}})
-        for change in ({"episode": "ep84"}, {"status": ""}, {"settled_at": None}, {"contract_version": "issuance-v1"}):
+        for change in ({"episode": "ep84"}, {"status": ""}, {"status": "RUNNING"}, {"settled_at": None}, {"contract_version": "issuance-v1"}):
             self.write(path, {**good, **change})
             self.assertEqual(cell()["status"], "missing", change)
         self.write(path, good)
@@ -488,8 +488,18 @@ class GridTests(unittest.TestCase):
         self.write(path, {**good, "settled_at": "2026-12-25T11:15:01Z"})
         self.assertEqual(cell()["status"], "late")
         self.assertEqual(self.grid()["ep83"]["cells"]["11"]["status"], "not_applicable")
-        # Wednesday episodes and their order in the registry do not matter.
-        self.registry["episodes"] = dict(reversed(self.registry["episodes"].items()))
+        # A week without a list was recorded on Saturday. It must not make Friday look settled.
+        self.write(path, {**good, "status": "MISSED_ISSUANCE", "settled_at": "2026-12-20T04:42:00Z"})
+        for stamp in ("25T10:00", "26T12:01"):
+            missed = cell(stamp)
+            self.assertEqual((missed["status"], missed["produced_at"], missed["deadline"]), ("not_applicable", None, None))
+            self.assertIn("沒有名單", missed["reason"])
+        # Order in the registry and a cancelled Friday do not matter.
+        self.registry["episodes"]["ep183"] = {"air_date": "2026-12-18", "slot_type": "fri", "status": "cancelled"}
+        for _ in range(2):
+            self.write("episode-registry.json", self.registry)
+            self.assertEqual(cell()["path"], path)
+            self.registry["episodes"] = dict(reversed(self.registry["episodes"].items()))
         self.write("episode-registry.json", self.registry)
         self.assertEqual(cell()["path"], path)
 
