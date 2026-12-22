@@ -3530,8 +3530,7 @@ class AutoCleanGrowthTests(InProcessScanTests):
     def test_default_npm_plan_selects_only_content_v2_children(self):
         auto = self.config["hygiene"]["auto_clean"]
         defaults = PW.load_config(CONFIG_PATH)["hygiene"]["auto_clean"]
-        data_group = next(g for g in defaults["groups"] if g["name"] == "data")
-        auto["rules"] = [rule for rule in data_group["rules"] if rule["name"] == "npm-old"]
+        auto["rules"] = [rule for rule in defaults["rules"] if rule["name"] == "npm-old"]
         root = ".npm/_cacache"
         self.old(f"{root}/index-v5/entry")
         self.old(f"{root}/tmp/entry")
@@ -5158,523 +5157,278 @@ class WorkerStuckTests(unittest.TestCase):
             gw_srv.server_close()
 
 
-class ExternalAutoCleanAndGrowthTests(InProcessScanTests):
+class AutoCleanExtraTests(InProcessScanTests):
     def setUp(self):
         super().setUp()
         directory = tempfile.TemporaryDirectory(prefix="pw-jo53-")
         self.addCleanup(directory.cleanup)
-        self.base = Path(directory.name).resolve()
-        self.home = self.base / "home"
+        self.home = Path(directory.name).resolve() / "home"
         self.home.mkdir()
         home_env = mock.patch.dict(os.environ, {"HOME": str(self.home)})
         home_env.start()
         self.addCleanup(home_env.stop)
-        self.now = datetime(2026, 12, 23, 6, 0, tzinfo=timezone.utc)  # Wed 14:00 UTC+8
-        self.data_vol = self.base / "data"
-        self.ext_vol = self.base / "ext"
-        self.data_vol.mkdir()
+        self.now = datetime(2026, 12, 23, 6, tzinfo=timezone.utc)
+        self.volume = self.home.parent / "data"
+        self.volume.mkdir()
+        self.ext_vol = self.home.parent / "jcv-projects"
         self.ext_vol.mkdir()
         self.state = self.home / "state"
         self.receipts = self.home / "logs/auto-clean.jsonl"
-        self.app_root = self.base / "app"
-        self.app_root.mkdir()
-        self.cache_root = self.home / ".cache/ext-cache"
-        self.cbm_dir = self.cache_root / "codebase-memory-mcp"
+        self.ext_receipts = self.home / "logs/auto-clean-jcv-projects.jsonl"
+        self.cbm_dir = self.home / ".cache/codebase-memory-mcp"
+        self.tmp_dir = self.home / ".cache/tmp"
         self.cbm_dir.mkdir(parents=True)
-
-    def _encode(self, path):
-        return os.path.normpath(str(path)).lstrip("/").replace("/", "-")
-
-    def _touch(self, path, age_hours=96, data=b"x" * 4096):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
-        ts = (self.now - timedelta(hours=age_hours)).timestamp()
-        os.utime(path, (ts, ts), follow_symlinks=False)
-        return path
-
-    def _touch_dir(self, path, age_hours=96):
-        path.mkdir(parents=True, exist_ok=True)
-        ts = (self.now - timedelta(hours=age_hours)).timestamp()
-        os.utime(path, (ts, ts), follow_symlinks=False)
-        return path
-
-    def _init_git_repo(self, path):
-        path.mkdir(parents=True, exist_ok=True)
-        subprocess.run(["git", "-C", str(path), "init", "-q"], check=True)
-        subprocess.run(["git", "-C", str(path), "config", "user.email", "test@example.com"], check=True)
-        subprocess.run(["git", "-C", str(path), "config", "user.name", "test"], check=True)
-        (path / "README.md").write_text("hi\n", encoding="utf-8")
-        subprocess.run(["git", "-C", str(path), "add", "README.md"], check=True)
-        subprocess.run(["git", "-C", str(path), "commit", "-q", "-m", "init"], check=True)
-        return path
-
-    def _make_config(self, groups, growth_watch=None):
-        hygiene = {
-            "interval_hours": 6,
-            "max_seconds": 60,
-            "auto_clean": {"enabled": True, "groups": groups},
-        }
-        if growth_watch is not None:
-            hygiene["growth_watch"] = growth_watch
-        return {
+        self.tmp_dir.mkdir(parents=True)
+        self.config = {
             "produce_check": {"enabled": False},
             "disk": {
                 "volumes": [
-                    {"name": "data", "path": str(self.data_vol)},
+                    {"name": "data", "path": str(self.volume)},
                     {"name": "jcv-projects", "path": str(self.ext_vol)},
                 ],
             },
-            "hygiene": hygiene,
+            "hygiene": {
+                "interval_hours": 6, "max_seconds": 60,
+                "auto_clean": {
+                    "enabled": True, "dry_run": False, "receipts": str(self.receipts),
+                    "trigger": {"volume": "data", "free_below_gib": 15, "stop_at_free_gib": 22},
+                    "rules": [{"name": "npm", "path": "~/.npm/cache", "kind": "cache_children", "min_idle_hours": 24}],
+                },
+            },
         }
 
-    def _orphan_group(self, dry_run=False, max_seconds=30, low=45, stop=70, include_tmp=False):
-        rules = [
-            {
-                "name": "cbm-orphan",
-                "kind": "orphan_index",
-                "path": str(self.cbm_dir),
-                "workspace_roots": [str(self.app_root)],
-                "min_idle_hours": 72,
-                "stage_min_idle_hours": 24,
-            }
-        ]
-        if include_tmp:
-            rules.append(
-                {
-                    "name": "ext-tmp",
-                    "kind": "stale_children",
-                    "path": str(self.cache_root),
-                    "include": ["*-tmp"],
-                    "children_only": True,
-                    "min_idle_hours": 72,
-                }
-            )
+    def receipt(self):
+        return [json.loads(line) for line in self.receipts.read_text().splitlines()]
+
+    def _ext_group(self, dry_run=False, name="jcv-projects", low=45.0, stop=70.0, receipts=None):
         return {
-            "name": "jcv-projects",
+            "name": name,
             "enabled": True,
             "dry_run": dry_run,
-            "max_seconds": max_seconds,
-            "receipts": str(self.receipts),
+            "max_seconds": 30,
             "trigger": {"volume": "jcv-projects", "free_below_gib": low, "stop_at_free_gib": stop},
-            "rules": rules,
+            "receipts": str(receipts or self.ext_receipts),
+            "rules": [
+                {
+                    "name": "cbm-old",
+                    "kind": "stale_children",
+                    "path": str(self.cbm_dir),
+                    "min_idle_hours": 168,
+                    "include": ["[!_]*.db", "[!_]*.db-*", "[!_]*.db.stage.*"],
+                },
+                {
+                    "name": "worker-tmp-old",
+                    "kind": "cache_children",
+                    "path": str(self.tmp_dir),
+                    "min_idle_hours": 72,
+                },
+            ],
         }
 
-    def _run_hygiene(self, config, free_map, now=None, ismount_fn=None, check_only=False, clock=None):
-        cursors = {k: iter(v) if isinstance(v, (list, tuple)) else iter((v,)) for k, v in free_map.items()}
-        last = {k: (v[-1] if isinstance(v, (list, tuple)) else v) for k, v in free_map.items()}
+    def _touch(self, path, age_hours):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"x" * 4096)
+        ts = (self.now - timedelta(hours=age_hours)).timestamp()
+        os.utime(path, (ts, ts), follow_symlinks=False)
+        return path
+
+    def _run_both(self, data_free=(30,), ext_free=(30,), now=None, ismount_fn=os.path.ismount):
+        seqs = {str(self.volume): iter(data_free), str(self.ext_vol): iter(ext_free)}
+        lasts = {str(self.volume): data_free[-1], str(self.ext_vol): ext_free[-1]}
 
         def statvfs(path):
-            sampled = next(cursors[path], last[path])
-            if isinstance(sampled, OSError):
-                raise sampled
-            return make_statvfs(avail_gib=sampled)
+            val = next(seqs[path], lasts[path])
+            if isinstance(val, OSError):
+                raise val
+            return make_statvfs(avail_gib=val)
 
         report, issues, next_state, skipped = PW.check_hygiene(
-            config, self.state, now or self.now, check_only=check_only,
-            statvfs_fn=statvfs, ismount_fn=ismount_fn or os.path.ismount,
-            monotonic_fn=clock or (lambda: 0),
+            self.config, self.state, now or self.now,
+            statvfs_fn=statvfs, ismount_fn=ismount_fn, monotonic_fn=lambda: 0,
         )
         self.assertFalse(skipped)
         if next_state is not None:
             self.state.mkdir(parents=True, exist_ok=True)
             PW.save_hygiene_state(self.state / "hygiene-state.json", next_state)
-        return report, {issue["key"]: issue for issue in issues}
+        return report, {i["key"]: i for i in issues}
 
-    def _receipts(self):
-        if not self.receipts.exists():
-            return []
-        return [json.loads(line) for line in self.receipts.read_text(encoding="utf-8").splitlines()]
-
-    def test_orphan_index_cleans_orphans_and_preserves_live_custom_and_recent(self):
-        # Live repos, subdirectory index, herdr worktree, pd-worktree, and external git worktree
-        live_repo = self._init_git_repo(self.app_root / "jcv-podcast")
-        live_subdir = live_repo / "podcast" / "tools"
-        live_subdir.mkdir(parents=True)
-        herdr_wt = self.app_root / ".worktrees" / "herdr" / "jcv-ops" / "task-1"
-        herdr_wt.mkdir(parents=True)
-        pd_wt = self.app_root / "pd-worktrees" / "PD-8"
-        pd_wt.mkdir(parents=True)
-        ext_wt = self.app_root / "other-wt" / "ext-wt"
-        ext_wt.parent.mkdir(parents=True)
-        subprocess.run(
-            ["git", "-C", str(live_repo), "worktree", "add", "-q", "-b", "wt-branch", str(ext_wt)],
-            check=True,
-        )
-        # Ensure live prefix sibling does NOT protect a deleted sibling repo (e.g. jcv-self-media vs jcv-self-media-rs33)
-        live_sm = self.app_root / "jcv-self-media"
-        live_sm.mkdir()
-
-        # Live DBs -> must KEEP
-        keep_live = [
-            self._touch(self.cbm_dir / f"{self._encode(live_repo)}.db", age_hours=200),
-            self._touch(self.cbm_dir / f"{self._encode(live_subdir)}.db", age_hours=200),
-            self._touch(self.cbm_dir / f"{self._encode(herdr_wt)}.db", age_hours=200),
-            self._touch(self.cbm_dir / f"{self._encode(pd_wt)}.db", age_hours=200),
-            self._touch(self.cbm_dir / f"{self._encode(ext_wt)}.db", age_hours=200),
-            self._touch(self.cbm_dir / f"{self._encode(live_sm)}.db", age_hours=200),
-        ]
-        # Deleted orphan DB + companions -> must DELETE together
-        orphan_base = self.cbm_dir / f"{self._encode(self.app_root / 'jcv-self-media-rs33')}.db"
-        delete_orphan = [
-            self._touch(orphan_base, age_hours=96),
-            self._touch(self.cbm_dir / f"{orphan_base.name}-shm", age_hours=96),
-            self._touch(self.cbm_dir / f"{orphan_base.name}-wal", age_hours=96),
-            self._touch(self.cbm_dir / f"{orphan_base.name}.lock", age_hours=96, data=b""),
-        ]
-        # Deleted orphan DB idle < 72h -> must KEEP
-        recent_orphan = self._touch(
-            self.cbm_dir / f"{self._encode(self.app_root / 'deleted-recent')}.db",
-            age_hours=71,
-        )
-        # Deleted orphan DB where main db is old but -wal is recent -> must KEEP whole group
-        mixed_base = self.cbm_dir / f"{self._encode(self.app_root / 'deleted-mixed')}.db"
-        mixed_group = [
-            self._touch(mixed_base, age_hours=120),
-            self._touch(self.cbm_dir / f"{mixed_base.name}-wal", age_hours=10),
-        ]
-        # Custom unrecognized DBs & metadata -> must KEEP and list unrecognized in receipt
-        custom_dbs = [
-            self._touch(self.cbm_dir / "jp97-tools.db", age_hours=500),
-            self._touch(self.cbm_dir / "pd37daily.db", age_hours=500),
-        ]
-        meta_files = [
-            self._touch(self.cbm_dir / "_config.db", age_hours=500),
-            self._touch(self.cbm_dir / ".hook-daemon-absent-notice", age_hours=500, data=b"notice"),
-        ]
-        meta_dirs = [
-            self._touch_dir(self.cbm_dir / "logs", age_hours=500),
-            self._touch_dir(self.cbm_dir / "spill", age_hours=500),
-        ]
-        # Stage group on a LIVE repo, all >= 24h -> must DELETE whole group
-        stage_base = self.cbm_dir / f"{self._encode(live_repo)}.db.stage.AbCd12"
-        delete_stage = [
-            self._touch(stage_base, age_hours=25),
-            self._touch(self.cbm_dir / f"{stage_base.name}-shm", age_hours=25),
-            self._touch(self.cbm_dir / f"{stage_base.name}-wal", age_hours=25),
-            self._touch(self.cbm_dir / f"{stage_base.name}.lock", age_hours=25, data=b""),
-        ]
-        # Stage group where one member is < 24h -> must KEEP whole group
-        recent_stage_base = self.cbm_dir / f"{self._encode(live_repo)}.db.stage.EfGh34"
-        keep_stage = [
-            self._touch(recent_stage_base, age_hours=48),
-            self._touch(self.cbm_dir / f"{recent_stage_base.name}.lock", age_hours=2, data=b""),
-        ]
-
-        cfg = self._make_config([self._orphan_group(dry_run=False)])
-        report, issues = self._run_hygiene(cfg, {str(self.ext_vol): (30, 35, 70)})
-
-        self.assertEqual(report["auto_clean"]["error_count"], 0, report["auto_clean"])
-        for p in keep_live + [recent_orphan] + mixed_group + custom_dbs + meta_files + meta_dirs + keep_stage:
-            self.assertTrue(p.exists(), f"expected kept: {p}")
-        for p in delete_orphan + delete_stage:
-            self.assertFalse(p.exists(), f"expected deleted: {p}")
-        receipts = self._receipts()
-        self.assertEqual(len(receipts), 1)
-        self.assertEqual(receipts[0]["group"], "jcv-projects")
-        self.assertEqual(receipts[0]["volume"], "jcv-projects")
-        self.assertEqual(sorted(receipts[0]["unrecognized"]), ["jp97-tools.db", "pd37daily.db"])
-        self.assertIn("hygiene:auto_clean:jcv-projects", issues)
-        self.assertEqual(issues["hygiene:auto_clean:jcv-projects"]["severity"], "info")
-
-    def test_orphan_index_preserves_open_files_and_fails_safe_on_probe_errors(self):
-        orphan = self._touch(
-            self.cbm_dir / f"{self._encode(self.app_root / 'gone-open')}.db",
-            age_hours=200,
-        )
-        orphan_wal = self._touch(self.cbm_dir / f"{orphan.name}-wal", age_hours=200)
-        stage = self._touch(
-            self.cbm_dir / f"{self._encode(self.app_root / 'gone-stage')}.db.stage.Zz99",
-            age_hours=48,
-        )
-        stage_lock = self._touch(self.cbm_dir / f"{stage.name}.lock", age_hours=48, data=b"")
-        deletable = self._touch(
-            self.cbm_dir / f"{self._encode(self.app_root / 'gone-closed')}.db",
-            age_hours=200,
-        )
-        # Hold orphan_wal and stage_lock open in a real child process
-        holder = subprocess.Popen(
-            [sys.executable, "-c", "import sys, time; fs=[open(p,'rb') for p in sys.argv[1:]]; time.sleep(30)",
-             str(orphan_wal), str(stage_lock)],
-        )
-        try:
-            time.sleep(0.2)
-            cfg = self._make_config([self._orphan_group(dry_run=False)])
-            # First simulate open-file check failure -> nothing deleted, error reported
-            with mock.patch.object(PW, "_open_file_paths", side_effect=OSError("lsof unavailable")):
-                report_err, issues_err = self._run_hygiene(cfg, {str(self.ext_vol): (30,)})
-            self.assertGreater(report_err["auto_clean"]["error_count"], 0)
-            self.assertIn("hygiene:auto_clean_error:jcv-projects", issues_err)
-            for p in (orphan, orphan_wal, stage, stage_lock, deletable):
-                self.assertTrue(p.exists())
-
-            # Now real open-file probe -> open groups kept, closed orphan deleted
-            report, _ = self._run_hygiene(
-                cfg, {str(self.ext_vol): (30, 35)}, now=self.now + timedelta(hours=2),
-            )
-            self.assertEqual(report["auto_clean"]["error_count"], 0, report["auto_clean"])
-            for p in (orphan, orphan_wal, stage, stage_lock):
-                self.assertTrue(p.exists(), f"open group member must be kept: {p}")
-            self.assertFalse(deletable.exists(), "closed orphan should be deleted")
-        finally:
-            holder.terminate()
-            holder.wait(timeout=5)
-
-    def test_orphan_index_fails_safe_when_git_worktree_list_fails(self):
-        self._init_git_repo(self.app_root / "repo-a")
-        orphan = self._touch(
-            self.cbm_dir / f"{self._encode(self.app_root / 'gone-repo')}.db",
-            age_hours=200,
-        )
-        cfg = self._make_config([self._orphan_group(dry_run=False)])
-        real_run = subprocess.run
-
-        def fail_git(cmd, *args, **kwargs):
-            if isinstance(cmd, list) and cmd[:1] == ["git"] and "worktree" in cmd:
-                return subprocess.CompletedProcess(cmd, 128, "", "fatal: corrupt worktree")
-            return real_run(cmd, *args, **kwargs)
-
-        with mock.patch.object(PW.subprocess, "run", side_effect=fail_git):
-            report, issues = self._run_hygiene(cfg, {str(self.ext_vol): (30,)})
-        self.assertTrue(orphan.exists())
-        self.assertGreater(report["auto_clean"]["error_count"], 0)
-        self.assertIn("hygiene:auto_clean_error:jcv-projects", issues)
-
-    def test_stale_children_children_only_and_symlinks(self):
-        tmp_dir = self._touch_dir(self.cache_root / "jc121-tmp", age_hours=200)
-        old_child = self._touch(tmp_dir / "old-case" / "data.bin", age_hours=96)
-        self._touch_dir(tmp_dir / "old-case", age_hours=96)
-        recent_child = self._touch(tmp_dir / "new-case" / "data.bin", age_hours=12)
-        self._touch_dir(tmp_dir / "new-case", age_hours=12)
-        non_matching = self._touch(self.cache_root / "keep-dir" / "old.bin", age_hours=200)
-        self._touch_dir(self.cache_root / "keep-dir", age_hours=200)
-
-        outside_dir = self._touch_dir(self.base / "outside-target", age_hours=200)
-        outside_file = self._touch(outside_dir / "precious.txt", age_hours=200)
-        symlink_root = self.cache_root / "evil-tmp"
-        symlink_root.symlink_to(outside_dir)
-        old_ts = (self.now - timedelta(hours=200)).timestamp()
-        os.utime(symlink_root, (old_ts, old_ts), follow_symlinks=False)
-
-        inner_link = tmp_dir / "link-child"
-        inner_link.symlink_to(outside_file)
-        os.utime(inner_link, (old_ts, old_ts), follow_symlinks=False)
-
-        cfg = self._make_config([self._orphan_group(dry_run=False, include_tmp=True)])
-        report, _ = self._run_hygiene(cfg, {str(self.ext_vol): (30, 35, 40)})
-        self.assertEqual(report["auto_clean"]["error_count"], 0, report["auto_clean"])
-        self.assertTrue(tmp_dir.exists(), "*-tmp directory itself must be preserved")
-        self.assertFalse(old_child.parent.exists(), "old child inside *-tmp must be deleted")
-        self.assertTrue(recent_child.exists(), "recent child inside *-tmp must be kept")
-        self.assertTrue(non_matching.exists(), "non-*-tmp directory must be kept")
-        self.assertTrue(symlink_root.is_symlink(), "symlink *-tmp root must not be followed")
-        self.assertFalse(inner_link.is_symlink(), "old symlink child inside *-tmp may be unlinked")
-        self.assertTrue(outside_file.exists(), "symlink target must remain untouched")
-
-    def test_multi_group_independence_dry_run_plan_and_notifications(self):
-        data_old = self._touch(self.home / ".npm/cache/old", age_hours=48)
-        ext_orphan = self._touch(
-            self.cbm_dir / f"{self._encode(self.app_root / 'gone-dry')}.db",
-            age_hours=200,
-        )
-        custom = self._touch(self.cbm_dir / "custom-name.db", age_hours=200)
-        data_group = {
-            "name": "data",
-            "enabled": True,
-            "dry_run": False,
-            "max_seconds": 20,
-            "receipts": str(self.receipts),
-            "trigger": {"volume": "data", "free_below_gib": 15, "stop_at_free_gib": 22},
-            "rules": [{"name": "npm", "kind": "cache_children", "path": "~/.npm/cache", "min_idle_hours": 24}],
-        }
-        ext_group = self._orphan_group(dry_run=True, low=45, stop=70)
-        cfg = self._make_config([data_group, ext_group])
-        cfg_path = self.home / "multi.json"
-        cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
-
-        # --auto-clean-plan must be read-only and report candidates & unrecognized per group
+    def test_without_auto_clean_extra_behavior_unchanged(self):
+        old = self._touch(self.home / ".npm/cache/old", 48)
+        cfg_path = self.home / "legacy.json"
+        cfg_path.write_text(json.dumps(self.config), encoding="utf-8")
         with redirect_stdout(io.StringIO()) as out:
             self.assertEqual(PW.main(["--auto-clean-plan", "--config", str(cfg_path)]), 0)
         plan = json.loads(out.getvalue())
-        self.assertFalse(plan["timed_out"])
-        self.assertEqual(plan["error_count"], 0)
-        plan_paths = {item["path"] for item in plan["candidates"]}
-        self.assertEqual(plan_paths, {str(data_old), str(ext_orphan)})
-        self.assertEqual(plan["unrecognized"], ["custom-name.db"])
-        self.assertTrue(data_old.exists())
-        self.assertTrue(ext_orphan.exists())
-        self.assertFalse(self.state.exists())
-        self.assertFalse(self.receipts.exists())
+        self.assertNotIn("extra", plan)
 
-        # Scheduled run: data cleans, ext is dry_run (never deletes)
-        report, issues = self._run_hygiene(
-            cfg,
-            {str(self.data_vol): (14, 22), str(self.ext_vol): (30, 30)},
+        report, issues = self._run_both(data_free=(14, 22))
+        self.assertNotIn("auto_clean_extra", report)
+        self.assertFalse(old.exists())
+        self.assertIn("hygiene:auto_clean", issues)
+        self.assertNotIn("hygiene:auto_clean:jcv-projects", issues)
+        self.assertTrue((self.state / "auto-clean-state.json").exists())
+        self.assertEqual(list(self.state.glob("auto-clean-state-*.json")), [])
+
+    def test_extra_group_triggers_stops_and_respects_dry_run_and_plan(self):
+        old_db = self._touch(self.cbm_dir / "old-proj.db", 200)
+        old_wal = self._touch(self.cbm_dir / "old-proj.db-wal", 200)
+        old_stage = self._touch(self.cbm_dir / "live.db.stage.AbC1", 200)
+        recent_db = self._touch(self.cbm_dir / "recent.db", 100)
+        config_db = self._touch(self.cbm_dir / "_config.db", 500)
+        old_tmp = self._touch(self.tmp_dir / "task-old", 100)
+        recent_tmp = self._touch(self.tmp_dir / "task-new", 24)
+
+        # dry_run: true and --auto-clean-plan delete nothing
+        self.config["hygiene"]["auto_clean_extra"] = [self._ext_group(dry_run=True)]
+        cfg_path = self.home / "ext.json"
+        cfg_path.write_text(json.dumps(self.config), encoding="utf-8")
+        with redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(PW.main(["--auto-clean-plan", "--config", str(cfg_path)]), 0)
+        plan = json.loads(out.getvalue())
+        self.assertEqual(len(plan["extra"]), 1)
+        planned_paths = {c["path"] for c in plan["extra"][0]["candidates"]}
+        self.assertEqual(planned_paths, {str(old_db), str(old_wal), str(old_stage), str(old_tmp)})
+        self.assertNotIn(str(config_db), planned_paths)
+
+        report_dry, issues_dry = self._run_both(data_free=(30,), ext_free=(40,))
+        self.assertNotIn("hygiene:auto_clean:jcv-projects", issues_dry)
+        self.assertEqual(report_dry["auto_clean_extra"][0]["error_count"], 0)
+        for p in (old_db, old_wal, old_stage, recent_db, config_db, old_tmp, recent_tmp):
+            self.assertTrue(p.exists())
+        self.assertTrue(self.ext_receipts.exists())
+        self.assertTrue(json.loads(self.ext_receipts.read_text().splitlines()[0])["dry_run"])
+
+        # Above threshold (45 GiB) -> does not trigger
+        self.config["hygiene"]["auto_clean_extra"] = [self._ext_group(dry_run=False)]
+        self._run_both(data_free=(30,), ext_free=(45,), now=self.now + timedelta(minutes=15))
+        self.assertTrue(old_db.exists())
+        self.assertTrue(old_tmp.exists())
+
+        # Below 45 GiB -> cleans cbm-old first, stops when free reaches 70 GiB
+        _, issues_stop = self._run_both(
+            data_free=(30,), ext_free=(40, 50, 60, 70), now=self.now + timedelta(minutes=30),
+        )
+        self.assertIn("hygiene:auto_clean:jcv-projects", issues_stop)
+        self.assertEqual(issues_stop["hygiene:auto_clean:jcv-projects"]["severity"], "info")
+        self.assertEqual(sum(not p.exists() for p in (old_db, old_wal, old_stage)), 3)
+        self.assertTrue(old_tmp.exists(), "must stop once free reaches 70 GiB")
+        self.assertTrue(recent_db.exists())
+        self.assertTrue(config_db.exists())
+        self.assertTrue(recent_tmp.exists())
+
+    def test_primary_and_extra_isolate_state_receipts_and_cooldowns(self):
+        data_old1 = self._touch(self.home / ".npm/cache/d1", 48)
+        ext_old1 = self._touch(self.cbm_dir / "e1.db", 200)
+        self.config["hygiene"]["auto_clean_extra"] = [self._ext_group(dry_run=False)]
+
+        self._run_both(data_free=(14, 22), ext_free=(30,))
+        self.assertFalse(data_old1.exists())
+        self.assertFalse(ext_old1.exists())
+
+        # Within 1h cooldown for both; verify separate state files and receipt files exist
+        self.assertTrue((self.state / "auto-clean-state.json").exists())
+        self.assertTrue((self.state / "auto-clean-state-jcv-projects.json").exists())
+        self.assertEqual(len(self.receipt()), 1)
+        ext_lines = [json.loads(x) for x in self.ext_receipts.read_text().splitlines()]
+        self.assertEqual(len(ext_lines), 1)
+        self.assertEqual(ext_lines[0]["rules"][0]["name"], "cbm-old")
+        self.assertEqual(self.receipt()[0]["rules"][0]["name"], "npm")
+
+        # Run again 30m later with new extra file: extra's cooldown blocks only extra;
+        # after clearing primary state only, primary cleans while extra stays in cooldown.
+        data_old2 = self._touch(self.home / ".npm/cache/d2", 48)
+        ext_old2 = self._touch(self.cbm_dir / "e2.db", 200)
+        (self.state / "auto-clean-state.json").unlink()
+        self._run_both(data_free=(14, 22), ext_free=(30, 70), now=self.now + timedelta(minutes=30))
+        self.assertFalse(data_old2.exists())
+        self.assertTrue(ext_old2.exists())
+
+    def test_error_in_one_group_does_not_block_the_other(self):
+        data_old = self._touch(self.home / ".npm/cache/d1", 48)
+        ext_old = self._touch(self.cbm_dir / "e1.db", 200)
+        self.config["disk"]["volumes"][1]["require_mounted"] = True
+        self.config["hygiene"]["auto_clean_extra"] = [
+            self._ext_group(dry_run=False),
+            self._ext_group(dry_run=False, name="jcv-projects"),  # duplicate name
+            "not-a-dict",
+        ]
+        report, issues = self._run_both(
+            data_free=(14, 22), ext_free=(30,), ismount_fn=lambda p: p != str(self.ext_vol),
         )
         self.assertFalse(data_old.exists())
-        self.assertTrue(ext_orphan.exists(), "dry_run group must delete nothing")
-        self.assertTrue(custom.exists())
-        self.assertIn("hygiene:auto_clean:data", issues)
-        self.assertNotIn("hygiene:auto_clean:jcv-projects", issues)
-        self.assertEqual(len(self._receipts()), 2)
+        self.assertTrue(ext_old.exists())
+        self.assertIn("hygiene:auto_clean", issues)
+        self.assertIn("hygiene:auto_clean_error:jcv-projects", issues)
+        self.assertIn("hygiene:auto_clean_config_error:jcv-projects", issues)
+        self.assertIn("hygiene:auto_clean_config_error:extra", issues)
+        self.assertEqual(len(report["auto_clean_extra"]), 3)
 
-        # Unmounted external volume errors only jcv-projects while data continues
-        data_old2 = self._touch(self.home / ".npm/cache/old2", age_hours=48)
-        cfg["disk"]["volumes"][1]["require_mounted"] = True
-        report2, issues2 = self._run_hygiene(
-            cfg,
-            {str(self.data_vol): (14, 22), str(self.ext_vol): (30,)},
+        # Primary statvfs error does not block valid extra group
+        self.config["disk"]["volumes"][1]["require_mounted"] = False
+        self.config["hygiene"]["auto_clean_extra"] = [self._ext_group(dry_run=False)]
+        _, issues2 = self._run_both(
+            data_free=(OSError("data stat failed"),),
+            ext_free=(30, 70),
             now=self.now + timedelta(hours=2),
-            ismount_fn=lambda p: p != str(self.ext_vol),
         )
-        self.assertFalse(data_old2.exists())
-        self.assertIn("hygiene:auto_clean:data", issues2)
-        self.assertIn("hygiene:auto_clean_error:jcv-projects", issues2)
+        self.assertIn("hygiene:auto_clean_error", issues2)
+        self.assertFalse(ext_old.exists())
+        self.assertIn("hygiene:auto_clean:jcv-projects", issues2)
 
-        # Notification rules: hygiene:auto_clean:<group> bypasses throttle and sends no recovery
+    def test_extra_notifications_throttle_bypass_and_recovery(self):
         stamp = PW.format_iso_utc(self.now)
         prior = {
             "active_issues": {
-                "hygiene:auto_clean:data": {"last_notified_utc": stamp, "last_summary": "cleaned"},
+                "hygiene:auto_clean:jcv-projects": {"last_notified_utc": stamp, "last_summary": "cleaned"},
                 "hygiene:auto_clean_insufficient:jcv-projects": {"last_notified_utc": stamp, "last_summary": "low"},
             }
         }
         alerts, recs = PW.evaluate_notifications(
             prior,
-            [{"key": "hygiene:auto_clean:data", "category": "hygiene", "severity": "info", "summary": "cleaned2"}],
-            self.now + timedelta(minutes=15),
-            21600,
-            86400,
-            {"hygiene:auto_clean:data": stamp},
+            [{"key": "hygiene:auto_clean:jcv-projects", "category": "hygiene", "severity": "info", "summary": "cleaned2"}],
+            self.now + timedelta(minutes=15), 21600, 86400, {"hygiene:auto_clean:jcv-projects": stamp},
         )
-        self.assertEqual([a["key"] for a in alerts], ["hygiene:auto_clean:data"])
+        self.assertEqual([a["key"] for a in alerts], ["hygiene:auto_clean:jcv-projects"])
         self.assertEqual([r["key"] for r in recs], ["hygiene:auto_clean_insufficient:jcv-projects"])
         self.assertIn("解除", recs[0]["summary"])
 
-    def test_legacy_single_group_config_behavior_unchanged(self):
-        old = self._touch(self.home / ".npm/cache/legacy", age_hours=48)
-        cfg = {
-            "produce_check": {"enabled": False},
-            "disk": {"volumes": [{"name": "data", "path": str(self.data_vol)}]},
-            "hygiene": {
-                "interval_hours": 6,
-                "max_seconds": 60,
-                "auto_clean": {
-                    "enabled": True,
-                    "dry_run": False,
-                    "receipts": str(self.receipts),
-                    "trigger": {"volume": "data", "free_below_gib": 15, "stop_at_free_gib": 22},
-                    "rules": [{"name": "npm", "kind": "cache_children", "path": "~/.npm/cache", "min_idle_hours": 24}],
-                },
-            },
-        }
-        report, issues = self._run_hygiene(cfg, {str(self.data_vol): (14, 22)})
-        self.assertFalse(old.exists())
-        self.assertIn("hygiene:auto_clean", issues)
-        self.assertNotIn("hygiene:auto_clean:data", issues)
-        self.assertNotIn("groups", report["auto_clean"])
-        receipt, = self._receipts()
-        self.assertNotIn("group", receipt)
-
-    def test_growth_watch_quiet_windows_and_round_robin(self):
-        r1 = self.base / "ext-r1"
-        r2 = self.base / "ext-r2"
-        f1 = self._touch(r1 / "sub1" / "file.bin", age_hours=48)
-        f2 = self._touch(r2 / "sub2" / "file.bin", age_hours=48)
-        quiet = [{"weekdays": ["wed", "fri"], "start": "15:00", "end": "21:00", "tz_offset_hours": 8}]
-        cfg = self._make_config(
-            [],
-            growth_watch={
-                "enabled": True,
-                "roots": [
-                    {"path": str(r1), "depth": 1, "mode": "round_robin", "max_seconds": 5, "quiet_windows": quiet},
-                    {"path": str(r2), "depth": 1, "mode": "round_robin", "max_seconds": 5, "quiet_windows": quiet},
-                ],
-                "window_hours": 24,
-                "alert_growth_gib": 0.125,
-                "ignore": [],
-            },
+    def test_auto_clean_allow_narrowed_to_cbm_and_tmp_only(self):
+        self.assertIn("/Volumes/JCV-Projects/cache/codebase-memory-mcp", PW.AUTO_CLEAN_ALLOW)
+        self.assertIn("/Volumes/JCV-Projects/cache/tmp", PW.AUTO_CLEAN_ALLOW)
+        self.assertNotIn("/Volumes/JCV-Projects/cache", PW.AUTO_CLEAN_ALLOW)
+        deny = PW._ScanDeny({}, {})
+        _, errs = PW._auto_clean_rules(
+            {"rules": [
+                {"name": "bad-root", "kind": "cache_children", "path": "/Volumes/JCV-Projects/cache", "min_idle_hours": 0},
+                {"name": "bad-sib", "kind": "cache_children", "path": "/Volumes/JCV-Projects/cache/other", "min_idle_hours": 0},
+            ]},
+            deny,
         )
-        raw_open = PW._open_directory
-        opened = []
+        self.assertEqual(len(errs), 2)
+        self.assertTrue(all("allowlist" in e for e in errs))
 
-        @contextmanager
-        def track_open(path, *args, **kwargs):
-            opened.append(str(path))
-            with raw_open(path, *args, **kwargs) as fd:
-                yield fd
-
-        # Wed 15:00, Wed 18:30, Fri 20:59 UTC+8 -> must NOT touch r1 or r2
-        for dt_utc in (
-            datetime(2026, 12, 23, 7, 0, tzinfo=timezone.utc),   # Wed 15:00+08
-            datetime(2026, 12, 23, 10, 30, tzinfo=timezone.utc), # Wed 18:30+08
-            datetime(2026, 12, 25, 12, 59, tzinfo=timezone.utc), # Fri 20:59+08
-        ):
-            opened.clear()
-            with mock.patch.object(PW, "_open_directory", side_effect=track_open):
-                report, issues = self._run_hygiene(cfg, {str(self.data_vol): 50, str(self.ext_vol): 50}, now=dt_utc)
-            self.assertFalse(any(p.startswith(str(r1)) or p.startswith(str(r2)) for p in opened), opened)
-            self.assertEqual(set(report["growth_watch"]["quiet_skipped"]), {str(r1), str(r2)})
-            self.assertNotIn("hygiene:growth_scan_error", issues)
-
-        # Wed 14:59 UTC+8 -> scans ONLY r1 (round_robin)
-        opened.clear()
-        with mock.patch.object(PW, "_open_directory", side_effect=track_open):
-            rep1, _ = self._run_hygiene(
-                cfg, {str(self.data_vol): 50, str(self.ext_vol): 50},
-                now=datetime(2026, 12, 23, 6, 59, tzinfo=timezone.utc),
-            )
-        self.assertTrue(any(p.startswith(str(r1)) for p in opened))
-        self.assertFalse(any(p.startswith(str(r2)) for p in opened))
-        self.assertEqual(rep1["growth_watch"]["sampled"], 1)
-
-        # Wed 21:00 UTC+8 -> scans ONLY r2 (round_robin)
-        opened.clear()
-        with mock.patch.object(PW, "_open_directory", side_effect=track_open):
-            rep2, _ = self._run_hygiene(
-                cfg, {str(self.data_vol): 50, str(self.ext_vol): 50},
-                now=datetime(2026, 12, 23, 13, 0, tzinfo=timezone.utc),
-            )
-        self.assertFalse(any(p.startswith(str(r1)) for p in opened))
-        self.assertTrue(any(p.startswith(str(r2)) for p in opened))
-        self.assertEqual(rep2["growth_watch"]["sampled"], 1)
-
-        # Thu 16:00 UTC+8 -> not a quiet day; grows r1 and verifies no growth_scan_error
-        saved, _ = PW.load_hygiene_state(self.state / "hygiene-state.json")
-        self.assertIn(str(f1.parent), saved["growth_watch"]["samples"])
-        self.assertIn(str(f2.parent), saved["growth_watch"]["samples"])
-        self.assertNotIn("worker_failures", saved["growth_watch"])
-
-    def test_default_config_includes_external_volume_groups_and_growth_roots(self):
+    def test_default_config_has_jcv_projects_extra_and_unchanged_growth_watch(self):
         cfg = PW.load_config(CONFIG_PATH)
         hygiene = cfg["hygiene"]
-        ac = hygiene["auto_clean"]
-        self.assertIn("groups", ac)
-        by_name = {g["name"]: g for g in ac["groups"]}
-        self.assertIn("data", by_name)
-        self.assertIn("jcv-projects", by_name)
-        ext = by_name["jcv-projects"]
+        self.assertIn("rules", hygiene["auto_clean"])
+        extra = hygiene["auto_clean_extra"]
+        self.assertEqual(len(extra), 1)
+        ext = extra[0]
+        self.assertEqual(ext["name"], "jcv-projects")
         self.assertTrue(ext["dry_run"])
         self.assertEqual(ext["trigger"]["volume"], "jcv-projects")
         self.assertEqual(ext["trigger"]["free_below_gib"], 45.0)
         self.assertEqual(ext["trigger"]["stop_at_free_gib"], 70.0)
-        rule_kinds = {r["kind"] for r in ext["rules"]}
-        self.assertEqual(rule_kinds, {"orphan_index", "stale_children"})
-        tmp_rule = next(r for r in ext["rules"] if r["kind"] == "stale_children")
-        self.assertTrue(tmp_rule["children_only"])
-        self.assertEqual(tmp_rule["include"], ["*-tmp"])
-        self.assertEqual(tmp_rule["min_idle_hours"], 72)
-
-        gw_roots = {r["path"]: r for r in hygiene["growth_watch"]["roots"]}
-        for expected in (
-            "/Volumes/JCV-Projects",
-            "/Volumes/JCV-Projects/cache",
-            "/Volumes/JCV-Projects/tmp",
-            "/Volumes/JCV-Projects/tools",
-        ):
-            self.assertIn(expected, gw_roots)
-            self.assertEqual(gw_roots[expected]["depth"], 1)
-            self.assertEqual(gw_roots[expected]["mode"], "round_robin")
-            self.assertTrue(gw_roots[expected]["quiet_windows"])
+        by_name = {r["name"]: r for r in ext["rules"]}
+        self.assertEqual(set(by_name), {"cbm-old", "worker-tmp-old"})
+        self.assertEqual(by_name["cbm-old"]["kind"], "stale_children")
+        self.assertEqual(by_name["cbm-old"]["min_idle_hours"], 168)
+        self.assertEqual(by_name["cbm-old"]["path"], "/Volumes/JCV-Projects/cache/codebase-memory-mcp")
+        self.assertEqual(by_name["worker-tmp-old"]["kind"], "cache_children")
+        self.assertEqual(by_name["worker-tmp-old"]["min_idle_hours"], 72)
+        self.assertEqual(by_name["worker-tmp-old"]["path"], "/Volumes/JCV-Projects/cache/tmp")
+        for root in hygiene["growth_watch"]["roots"]:
+            self.assertFalse(root["path"].startswith("/Volumes/JCV-Projects"))
 
 
 if __name__ == "__main__":

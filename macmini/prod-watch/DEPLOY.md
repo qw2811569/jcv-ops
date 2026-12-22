@@ -470,28 +470,31 @@ cp -p config.json "config.json.pre-jo15.$(date +%Y%m%d%H%M%S)"
 
 ---
 
-## JO-53 多磁碟群組自動清與外接碟成長監看
+## JO-53 外接碟自動清（`hygiene.auto_clean_extra`）
 
-`hygiene.auto_clean` 支援 `"groups"` 多群組設定，每個群組可有自己的 `name`、`enabled`、`dry_run`、`max_seconds`、`trigger`、`receipts` 與 `rules`。舊有單一 `trigger`/`rules` 格式仍完全相容，正式 `config.json` 未合併前行為不變。多群組模式下告警鍵帶群組後綴（`hygiene:auto_clean:<group>`、`hygiene:auto_clean_insufficient:<group>`、`hygiene:auto_clean_error:<group>`），各群組獨立觸發、獨立冷卻與獨立 `dry_run`。
+`hygiene.auto_clean_extra` 為選填陣列，每一項格式與 `hygiene.auto_clean` 相同，多一個 `name`。沒有這個鍵時，既有 `auto_clean` 的行為、狀態檔、收據檔與告警鍵完全不變。每一組各呼叫一次現有的 `_auto_clean`，各用自己的狀態檔（`auto-clean-state-<name>.json`）與收據檔，告警鍵帶群組後綴（`hygiene:auto_clean:<name>`、`hygiene:auto_clean_insufficient:<name>`、`hygiene:auto_clean_error:<name>`、`hygiene:auto_clean_config_error:<name>`），一組失敗不影響其他組。
 
-| 群組 | 觸發／目標 | 預設模式 | 規則 | 內容與安全邊界 |
-| --- | ---: | --- | --- | --- |
-| `data` | `< 15 GiB` → `22 GiB` | `dry_run: true` | 沿用 JO-15 8 條內碟規則 | 與 JO-15 相同。 |
-| `jcv-projects` | `< 45 GiB` → `70 GiB` | `dry_run: true` | `codebase-memory-orphan`（`orphan_index`） | 掃 `/Volumes/JCV-Projects/cache/codebase-memory-mcp`。以 `app/*`、`app/.worktrees/**`、`app/*-worktrees/**` 與 `git worktree list` 建立現存工作資料夾清單（含子目錄索引驗證）；不在清單且閒置滿 72 小時的 `*.db`（含 `-shm`、`-wal`、`.lock`）才整組清。`*.db.stage.*` 群組閒置滿 24 小時整組清。對不上前綴的自訂名稱（如 `jp97-tools.db`）不清，列於收據 `unrecognized`。`git worktree list` 失敗或開檔檢查（`lsof -nP -F n -- <files>`／Linux `/proc/<pid>/fd`）失敗時整條停清並報錯；被程序開著的群組不清。 |
-| `jcv-projects` | `< 45 GiB` → `70 GiB` | `dry_run: true` | `ext-cache-tmp-children`（`stale_children`、`children_only: true`） | 掃 `/Volumes/JCV-Projects/cache` 下名稱符合 `*-tmp` 的真實資料夾，清裡面閒置滿 72 小時的子項目，保留 `*-tmp` 資料夾本身。符號連結不跟；外層 `*-tmp` 若是符號連結直接跳過，內層符號連結只解除連結。 |
+`AUTO_CLEAN_ALLOW` 僅新增兩個外接碟路徑，不放寬到整個 `cache`：
+- `/Volumes/JCV-Projects/cache/codebase-memory-mcp`
+- `/Volumes/JCV-Projects/cache/tmp`
 
-`hygiene.growth_watch.roots` 預設新增外接碟四個根目錄：`/Volumes/JCV-Projects`、`/Volumes/JCV-Projects/cache`、`/Volumes/JCV-Projects/tmp`、`/Volumes/JCV-Projects/tools`（`depth: 1`）。因外接碟走訪較慢，這四條預設採 `mode: "round_robin"`，每次巡檢最多只掃一個根目錄且單次時間片上限 `max_seconds: 5`（中斷進度保存在 `hygiene-state.json`，不計錯誤、不拖慢 15 分鐘巡查）。同時設定 `quiet_windows` 避開週三、週五 15:00–21:00（UTC+8），該時段內完全不開目錄、不 `stat`，記錄於 `growth_watch.quiet_skipped`。`ignore` 亦排除 APFS 系統中繼資料目錄（`.DocumentRevisions-V100`、`.TemporaryItems`、`.Spotlight-V100`、`.Trashes`、`.fseventsd`）。
+預設外接碟設定（`name: "jcv-projects"`，`dry_run: true`，可用低於 `45.0 GiB` 觸發、達到 `70.0 GiB` 停，收據 `~/Library/Logs/jiucai-disk-watch/auto-clean-jcv-projects.jsonl`）：
 
-### 正式機啟用與退回（由 HA 手動執行）
+| 規則 | 種類 | 路徑 | 閒置門檻 | 說明 |
+| --- | --- | --- | ---: | --- |
+| `cbm-old` | `stale_children` | `/Volumes/JCV-Projects/cache/codebase-memory-mcp` | 168 小時 | `include` 為 `[!_]*.db`、`[!_]*.db-*`、`[!_]*.db.stage.*`，清 7 天未動的索引與 stage 檔，保留 `_config.db`（內含 `auto_watch = false`）。 |
+| `worker-tmp-old` | `cache_children` | `/Volumes/JCV-Projects/cache/tmp` | 72 小時 | 清閒置滿 3 天的施工暫存子項目。 |
 
-1. 先以新版程式對 `current/config.default.json` 做唯讀預看（不刪除任何檔案、不寫狀態或收據）：
+### 正式機加入與退回（由 HA 手動執行）
+
+1. 先用新版程式對 `current/config.default.json` 做唯讀預看（輸出位於 JSON 的 `extra` 欄位）：
    ```sh
    cd /Volumes/JCV-Projects/runtime/jcv-ops/prod-watch
    /usr/bin/python3 -I -B current/prod_watch.py --auto-clean-plan --config current/config.default.json
    ```
-2. 確認 `jcv-projects` 群組 `"timed_out": false`、`error_count: 0`，核對 `candidates`（只含孤兒索引、stage 檔與 `*-tmp` 舊子項目）與 `unrecognized`（自訂 DB 名稱未被誤清）。
-3. 備份正式 `config.json` 後，再將 `hygiene.auto_clean` 與 `hygiene.growth_watch` 併入並保持 `jcv-projects.dry_run: true`，以 `diff -u` 與 `--check-only` 讀回。至少觀察一輪觸發門檻的 dry-run 收據後，才可由 HA 將 `jcv-projects.dry_run` 改為 `false`。
-4. 退回方式：將 `jcv-projects.dry_run` 改回 `true`（停刪保留預看）、將 `jcv-projects.enabled` 改為 `false`（單獨停用外接碟群組），或從備份還原舊版單一 `auto_clean` 設定。
+2. 備份正式 `config.json`，僅把 `hygiene.auto_clean_extra` 合併進正式 `config.json` 的 `hygiene`（保留 `dry_run: true`），以 `diff -u` 與 `--check-only` 讀回，並確認預看 `extra[0].timed_out` 為 `false`、候選不含 `_config.db`。
+3. 至少看過一輪觸發門檻的 dry-run 收據 `auto-clean-jcv-projects.jsonl` 後，再由 HA 把該項 `dry_run` 改為 `false`。
+4. 退回方式：把該項 `dry_run` 改回 `true`（只預看不刪）、設 `enabled: false`（停用外接碟自動清），或移除 `hygiene.auto_clean_extra` 鍵。
 
 ## 施工終端卡住偵測（worker_stuck）設定更新與退回
 

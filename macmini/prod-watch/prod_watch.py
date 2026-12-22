@@ -67,7 +67,8 @@ SCAN_DENY = (
 )
 AUTO_CLEAN_ALLOW = (
     "~/.npm", "~/.bun", "~/.cache", "~/Library/Caches", "/private/tmp/claude-501",
-    "/Volumes/JCV-Projects/app/.worktrees", "/Volumes/JCV-Projects/cache",
+    "/Volumes/JCV-Projects/app/.worktrees", "/Volumes/JCV-Projects/cache/codebase-memory-mcp",
+    "/Volumes/JCV-Projects/cache/tmp",
 )
 AUTO_CLEAN_DENY = (
     "~/Library/Application Support", "~/Pictures", "~/Documents", "~/Desktop", "~/Downloads",
@@ -76,11 +77,6 @@ AUTO_CLEAN_DENY = (
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 AUTO_CLEAN_GUARD = ContextVar("auto_clean_guard", default=None)
 auto_clean_hook_installed = False
-ORPHAN_STAGE_RE = re.compile(r"^(.+\.db\.stage\.[A-Za-z0-9_-]+?)(?:-shm|-wal|\.lock)?$")
-ORPHAN_DB_RE = re.compile(r"^(.+\.db)(?:-shm|-wal|\.lock)?$")
-ORPHAN_META_NAMES = frozenset({"_config.db", "_config.db-shm", "_config.db-wal", "_config.db.lock"})
-WEEKDAY_NAMES = {"mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6}
-TIME_HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 DEFAULT_HYGIENE_THROTTLE_SECONDS = 86400.0
 WORKER_STUCK_STATE_SCHEMA = "jcv.prod-watch-worker-stuck/v1"
 TAIPEI_TZ = timezone(timedelta(hours=8))
@@ -592,10 +588,7 @@ def _issues_from_active(prev_active_issues, exclude_keys=("hygiene:scan_stale", 
     if not isinstance(prev_active_issues, dict):
         return out
     for key in sorted(prev_active_issues.keys()):
-        if (
-            not isinstance(key, str) or not key.startswith("hygiene:")
-            or key in exclude_keys or key.startswith("hygiene:auto_clean:")
-        ):
+        if not isinstance(key, str) or not key.startswith("hygiene:") or key in exclude_keys or key.startswith("hygiene:auto_clean:"):
             continue
         info = prev_active_issues.get(key)
         if isinstance(info, dict):
@@ -1222,8 +1215,6 @@ def _auto_clean_rules(cfg, deny):
     raw_rules = cfg.get("rules", [])
     if not isinstance(raw_rules, list):
         return rules, ["rules: config_error (expected a list)"]
-    deny_prefixes = [str(expand_path(p)) for p in AUTO_CLEAN_DENY]
-    allow_prefixes = [str(expand_path(p)) for p in AUTO_CLEAN_ALLOW]
     for index, spec in enumerate(raw_rules):
         name = f"rules[{index}]"
         try:
@@ -1238,12 +1229,12 @@ def _auto_clean_rules(cfg, deny):
                 continue
             if (
                 path in (Path("/"), Path.home())
-                or _is_allowed_path(str(path), deny_prefixes)
-                or not _is_allowed_path(str(path), allow_prefixes)
+                or _is_allowed_path(str(path), [str(expand_path(p)) for p in AUTO_CLEAN_DENY])
+                or not _is_allowed_path(str(path), [str(expand_path(p)) for p in AUTO_CLEAN_ALLOW])
             ):
                 raise ValueError("path outside the cleanup allowlist")
             kind = spec.get("kind")
-            if kind not in ("cache_children", "stale_children", "worktree_tmp", "orphan_index"):
+            if kind not in ("cache_children", "stale_children", "worktree_tmp"):
                 raise ValueError("unknown rule kind")
             patterns = spec.get("include", [])
             if kind == "stale_children" and (
@@ -1251,37 +1242,6 @@ def _auto_clean_rules(cfg, deny):
                 or any(not isinstance(pattern, str) or not pattern for pattern in patterns)
             ):
                 raise ValueError("stale_children requires include patterns")
-            children_only = spec.get("children_only", False)
-            if "children_only" in spec:
-                if kind != "stale_children":
-                    raise ValueError("children_only is only valid for stale_children")
-                if type(children_only) is not bool:
-                    raise ValueError("children_only must be a boolean")
-            workspace_roots = []
-            path_prefixes = []
-            stage_min_idle_hours = 24
-            if kind == "orphan_index":
-                raw_ws = spec.get("workspace_roots")
-                if not isinstance(raw_ws, list) or not raw_ws:
-                    raise ValueError("orphan_index requires non-empty workspace_roots")
-                for raw_root in raw_ws:
-                    ws_path = _absolute_path(raw_root)
-                    if (
-                        ws_path in (Path("/"), Path.home())
-                        or _is_allowed_path(str(ws_path), deny_prefixes)
-                        or deny.skip(ws_path)
-                    ):
-                        raise ValueError("workspace_root is protected or invalid")
-                    workspace_roots.append(ws_path)
-                raw_prefixes = spec.get("path_prefixes", raw_ws)
-                if not isinstance(raw_prefixes, list) or not raw_prefixes:
-                    raise ValueError("path_prefixes must be a non-empty list")
-                for raw_pref in raw_prefixes:
-                    pref_path = _absolute_path(raw_pref)
-                    if pref_path in (Path("/"), Path.home()):
-                        raise ValueError("path_prefix is invalid")
-                    path_prefixes.append(pref_path)
-                stage_min_idle_hours = _nonnegative_number(spec.get("stage_min_idle_hours", 24))
             idle_hours = _nonnegative_number(spec.get("min_idle_hours"))
             mtime_depth = spec.get("mtime_depth")
             if "mtime_depth" in spec and (type(mtime_depth) is not int or mtime_depth < 0):
@@ -1292,29 +1252,18 @@ def _auto_clean_rules(cfg, deny):
             errors.append(f"{name}: config_error ({exc})")
             continue
         seen.add(name)
-        rules.append({
-            "name": name, "path": path, "kind": kind, "include": patterns,
-            "idle_hours": idle_hours, "mtime_depth": mtime_depth,
-            "children_only": children_only,
-            "workspace_roots": workspace_roots,
-            "path_prefixes": path_prefixes,
-            "stage_min_idle_hours": stage_min_idle_hours,
-        })
+        rules.append({"name": name, "path": path, "kind": kind, "include": patterns,
+                      "idle_hours": idle_hours, "mtime_depth": mtime_depth})
     return rules, errors
 
 
 def _rule_matches(rule, parts):
     if not parts:
         return False
-    if rule["kind"] == "orphan_index":
-        return False
     if rule["kind"] == "worktree_tmp":
         return len(parts) >= 2 and parts[1] == ".tmp"
     if rule["kind"] == "stale_children":
-        matched = any(fnmatch(parts[0], pattern) for pattern in rule["include"])
-        if rule.get("children_only"):
-            return len(parts) >= 2 and matched
-        return matched
+        return any(fnmatch(parts[0], pattern) for pattern in rule["include"])
     return True
 
 
@@ -1324,30 +1273,10 @@ def _check_deadline(monotonic_fn, deadline):
 
 
 def _clean_candidates(rule, root_fd, check_time, record, deny):
-    children_only = rule["kind"] == "stale_children" and rule.get("children_only")
     with os.scandir(root_fd) as entries:
         for entry in entries:
             check_time()
             if deny.skip(rule["path"] / entry.name):
-                continue
-            if children_only:
-                if not any(fnmatch(entry.name, pattern) for pattern in rule["include"]):
-                    continue
-                if not entry.is_dir(follow_symlinks=False):
-                    continue
-                container = rule["path"] / entry.name
-                try:
-                    with _open_worktree(root_fd, entry.name) as child_dir_fd:
-                        with os.scandir(child_dir_fd) as subentries:
-                            for sub in subentries:
-                                check_time()
-                                if deny.skip(container / sub.name):
-                                    continue
-                                yield container, child_dir_fd, sub.name
-                except FileNotFoundError:
-                    continue
-                except OSError as exc:
-                    record(container, exc)
                 continue
             if rule["kind"] != "worktree_tmp":
                 if _rule_matches(rule, (entry.name,)):
@@ -1556,7 +1485,7 @@ def _clean_rule(rule, report, now, check_time, select_item, deferred, trigger_de
     return False
 
 
-def _read_auto_clean_state(path, signature, group_name=None):
+def _read_auto_clean_state(path, signature):
     try:
         if not stat.S_ISREG(path.lstat().st_mode):
             raise OSError("auto-clean-state.json is not a regular file")
@@ -1568,459 +1497,46 @@ def _read_auto_clean_state(path, signature, group_name=None):
     cooldowns = saved["last_clean_at"]
     if any(parse_iso_utc(stamp) is None for stamp in cooldowns.values()):
         raise ValueError("invalid cooldown timestamp")
-    if group_name is not None:
-        group_hashes = saved.get("group_hashes", {})
-        if not isinstance(group_hashes, dict):
-            raise ValueError("invalid group_hashes")
-        hash_ok = group_hashes.get(group_name) == signature
-    else:
-        hash_ok = saved.get("rules_hash") == signature
-    deferred = saved.get("deferred", {}) if hash_ok else {}
+    deferred = saved.get("deferred", {}) if saved.get("rules_hash") == signature else {}
     if not isinstance(deferred, dict) or any(
         not isinstance(paths, list) or any(not isinstance(item, str) for item in paths)
         for paths in deferred.values()
     ):
         raise ValueError("invalid deferred paths")
-    if group_name is not None:
-        prefix = f"{group_name}:"
-        deferred = {k: v for k, v in deferred.items() if k.startswith(prefix)}
     return cooldowns, {name: set(paths) for name, paths in deferred.items()}
 
 
-def _encode_index_name(path):
-    return os.path.normpath(str(path)).lstrip("/").replace("/", "-")
-
-
-def _has_live_subdir(base_dir, rem, check_time, max_depth=8):
-    if max_depth <= 0 or not rem:
-        return False
-    check_time()
-    try:
-        with os.scandir(base_dir) as entries:
-            for entry in entries:
-                check_time()
-                name = entry.name
-                if name == rem:
-                    try:
-                        if entry.is_dir(follow_symlinks=False):
-                            return True
-                    except OSError:
-                        continue
-                elif rem.startswith(name + "-"):
-                    try:
-                        if entry.is_dir(follow_symlinks=False):
-                            if _has_live_subdir(base_dir / name, rem[len(name) + 1:], check_time, max_depth - 1):
-                                return True
-                    except OSError:
-                        continue
-    except OSError:
-        return False
-    return False
-
-
-def _collect_live_workspaces(workspace_roots, check_time, deadline, monotonic_fn):
-    live_map = {}
-
-    def add_path(path):
-        encoded = _encode_index_name(path)
-        live_map[encoded] = Path(path)
-
-    def has_git_marker(path):
-        try:
-            os.lstat(path / ".git")
-            return True
-        except OSError:
-            return False
-
-    def walk_worktree_container(container, depth):
-        if depth <= 0:
-            return
-        check_time()
-        try:
-            with os.scandir(container) as entries:
-                for entry in entries:
-                    check_time()
-                    try:
-                        if not entry.is_dir(follow_symlinks=False):
-                            continue
-                    except OSError:
-                        continue
-                    sub = container / entry.name
-                    add_path(sub)
-                    if not has_git_marker(sub):
-                        walk_worktree_container(sub, depth - 1)
-        except OSError:
-            return
-
-    for ws_root in workspace_roots:
-        check_time()
-        try:
-            with _open_directory(ws_root) as ws_fd:
-                with os.scandir(ws_fd) as entries:
-                    direct_dirs = []
-                    for entry in entries:
-                        check_time()
-                        try:
-                            if entry.is_dir(follow_symlinks=False):
-                                direct_dirs.append(ws_root / entry.name)
-                        except OSError:
-                            continue
-        except FileNotFoundError:
-            continue
-        for d in direct_dirs:
-            check_time()
-            add_path(d)
-            if d.name == ".worktrees" or d.name.endswith("-worktrees"):
-                walk_worktree_container(d, 4)
-            elif has_git_marker(d):
-                remaining = deadline - monotonic_fn()
-                if remaining <= 0:
-                    raise TimeoutError("hygiene time limit")
-                try:
-                    proc = subprocess.run(
-                        ["git", "-C", str(d), "worktree", "list", "--porcelain"],
-                        capture_output=True, text=True, check=False,
-                        timeout=max(0.5, min(5.0, remaining)),
-                    )
-                except subprocess.TimeoutExpired as exc:
-                    raise TimeoutError("git worktree list timed out") from exc
-                except OSError as exc:
-                    raise OSError(f"git worktree list failed for {d}: {exc}") from exc
-                if proc.returncode != 0:
-                    err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
-                    raise OSError(f"git worktree list failed for {d}: {err}")
-                for line in proc.stdout.splitlines():
-                    if line.startswith("worktree "):
-                        wt_raw = line[9:]
-                        if wt_raw and os.path.isdir(wt_raw):
-                            add_path(Path(wt_raw))
-                            real_wt = os.path.realpath(wt_raw)
-                            if real_wt != wt_raw and os.path.isdir(real_wt):
-                                add_path(Path(real_wt))
-    return set(live_map.keys()), live_map
-
-
-def _open_file_paths(paths, check_time, deadline, monotonic_fn):
-    target_paths = [str(p) for p in paths]
-    if not target_paths:
-        return set()
-    lsof_bin = shutil.which("lsof") or ("/usr/sbin/lsof" if os.path.exists("/usr/sbin/lsof") else None)
-    if lsof_bin:
-        found = set()
-        for start in range(0, len(target_paths), 100):
-            check_time()
-            chunk = target_paths[start:start + 100]
-            remaining = deadline - monotonic_fn()
-            if remaining <= 0:
-                raise TimeoutError("hygiene time limit")
-            try:
-                proc = subprocess.run(
-                    [lsof_bin, "-nP", "-F", "n", "--", *chunk],
-                    capture_output=True, text=True, check=False,
-                    timeout=max(0.5, min(10.0, remaining)),
-                )
-            except subprocess.TimeoutExpired as exc:
-                raise TimeoutError("lsof timed out") from exc
-            except OSError as exc:
-                raise OSError(f"lsof failed: {exc}") from exc
-            if proc.returncode in (0, 1):
-                bad_stderr = [
-                    line for line in (proc.stderr or "").splitlines()
-                    if line.strip() and not line.strip().startswith("lsof: WARNING:")
-                ]
-                if bad_stderr:
-                    raise OSError(f"lsof returned unexpected status {proc.returncode}: {'; '.join(bad_stderr)}")
-                for line in proc.stdout.splitlines():
-                    if not line:
-                        continue
-                    if line[0] not in ("p", "f", "n"):
-                        raise OSError(f"lsof returned unexpected output: {line}")
-                    if line.startswith("n") and len(line) > 1:
-                        open_path = line[1:]
-                        found.add(open_path)
-                        found.add(os.path.realpath(open_path))
-            else:
-                detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
-                raise OSError(f"lsof failed ({proc.returncode}): {detail}")
-        return found
-    if os.path.isdir("/proc"):
-        inode_map = {}
-        for raw in target_paths:
-            try:
-                st = os.lstat(raw)
-            except OSError:
-                continue
-            inode_map.setdefault((st.st_dev, st.st_ino), set()).update((raw, os.path.realpath(raw)))
-        if not inode_map:
-            return set()
-        found = set()
-        try:
-            with os.scandir("/proc") as pids:
-                for pid_entry in pids:
-                    check_time()
-                    if not pid_entry.name.isdigit():
-                        continue
-                    fd_dir = f"/proc/{pid_entry.name}/fd"
-                    try:
-                        with os.scandir(fd_dir) as fds:
-                            for fd_entry in fds:
-                                try:
-                                    st = os.stat(fd_entry.path)
-                                except OSError:
-                                    continue
-                                matched = inode_map.get((st.st_dev, st.st_ino))
-                                if matched:
-                                    found.update(matched)
-                    except OSError:
-                        continue
-        except OSError as exc:
-            raise OSError(f"cannot inspect /proc open files: {exc}") from exc
-        return found
-    raise OSError("cannot verify open files: neither lsof nor /proc is available")
-
-
-def _clean_orphan_index_rule(rule, report, now, check_time, deadline, monotonic_fn,
-                             select_group, deferred, trigger_dev, deny, dry_run, plan):
-    errors = report["errors"]
-    path = rule["path"]
-
-    def record(item, exc):
-        report["error_count"] += 1
-        if len(errors) < MAX_HYGIENE_ERRORS:
-            errors.append(f"{item}: {getattr(exc, 'strerror', None) or str(exc) or type(exc).__name__}")
-
-    try:
-        _checkpoint({"rule": rule["name"], "path": str(path)})
-        root = path.lstat()
-        if not stat.S_ISDIR(root.st_mode) or root.st_uid != os.getuid():
-            raise PermissionError("rule root must be a real directory owned by the current user")
-        if root.st_dev != trigger_dev:
-            report["skipped"] = "rule root is on another filesystem than the trigger volume"
-            return False
-        with _open_directory(path) as root_fd:
-            root_info = os.fstat(root_fd)
-            if not os.path.samestat(root, root_info):
-                raise PermissionError("rule root changed during inspection")
-            live_names, live_map = _collect_live_workspaces(
-                rule["workspace_roots"], check_time, deadline, monotonic_fn,
-            )
-            live_by_len = sorted(live_map.items(), key=lambda kv: len(kv[0]), reverse=True)
-            prefix_exacts = {_encode_index_name(p) for p in rule["path_prefixes"]}
-            prefix_strs = tuple(f"{p}-" for p in sorted(prefix_exacts))
-            stage_groups = {}
-            db_groups = {}
-            with os.scandir(root_fd) as entries:
-                for entry in entries:
-                    check_time()
-                    name = entry.name
-                    if name.startswith(".") or name in ORPHAN_META_NAMES:
-                        continue
-                    if deny.skip(path / name):
-                        continue
-                    try:
-                        info = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
-                    except FileNotFoundError:
-                        continue
-                    if stat.S_ISDIR(info.st_mode):
-                        continue
-                    m_stage = ORPHAN_STAGE_RE.match(name)
-                    if m_stage:
-                        stage_groups.setdefault(m_stage.group(1), []).append(name)
-                        continue
-                    m_db = ORPHAN_DB_RE.match(name)
-                    if m_db:
-                        db_groups.setdefault(m_db.group(1), []).append(name)
-
-            unrecognized = []
-            eligible = []
-            db_cutoff = now.timestamp() - rule["idle_hours"] * 3600
-            stage_cutoff = now.timestamp() - rule["stage_min_idle_hours"] * 3600
-
-            def inspect_group(group_name, members, cutoff):
-                entries_map = {}
-                inodes = set()
-                total = 0
-                for member in sorted(members):
-                    check_time()
-                    info = os.stat(member, dir_fd=root_fd, follow_symlinks=False)
-                    if not stat.S_ISREG(info.st_mode):
-                        return None
-                    if info.st_uid != os.getuid():
-                        raise PermissionError("entry is owned by another user")
-                    if info.st_dev != trigger_dev:
-                        raise PermissionError("entry is on another filesystem")
-                    if info.st_mtime >= cutoff:
-                        return None
-                    entries_map[(root_info.st_dev, root_info.st_ino, member)] = info
-                    inode = (info.st_dev, info.st_ino)
-                    if inode not in inodes:
-                        inodes.add(inode)
-                        total += info.st_blocks * 512
-                return sorted(members), entries_map, total
-
-            for db_base in sorted(db_groups):
-                check_time()
-                stem = db_base[:-3]
-                if stem not in prefix_exacts and not stem.startswith(prefix_strs):
-                    unrecognized.append(db_base)
-                    continue
-                if stem in live_names:
-                    continue
-                if any(
-                    stem.startswith(live_key + "-")
-                    and _has_live_subdir(live_path, stem[len(live_key) + 1:], check_time)
-                    for live_key, live_path in live_by_len
-                ):
-                    continue
-                try:
-                    inspected = inspect_group(db_base, db_groups[db_base], db_cutoff)
-                except FileNotFoundError:
-                    continue
-                except OSError as exc:
-                    record(path / db_base, exc)
-                    continue
-                if inspected is not None:
-                    eligible.append((db_base, inspected[0], inspected[1], inspected[2]))
-
-            for stage_base in sorted(stage_groups):
-                check_time()
-                try:
-                    inspected = inspect_group(stage_base, stage_groups[stage_base], stage_cutoff)
-                except FileNotFoundError:
-                    continue
-                except OSError as exc:
-                    record(path / stage_base, exc)
-                    continue
-                if inspected is not None:
-                    eligible.append((stage_base, inspected[0], inspected[1], inspected[2]))
-
-            if unrecognized:
-                report["unrecognized"] = unrecognized
-
-            all_member_paths = [
-                str(path / member)
-                for _, members, _, _ in eligible
-                for member in members
-            ]
-            open_paths = _open_file_paths(all_member_paths, check_time, deadline, monotonic_fn) if all_member_paths else set()
-
-            for group_name, members, entries_map, total_bytes in eligible:
-                check_time()
-                group_path = path / group_name
-                if str(group_path) in deferred:
-                    continue
-                member_paths = [str(path / member) for member in members]
-                if any(mp in open_paths or os.path.realpath(mp) in open_paths for mp in member_paths):
-                    continue
-                _checkpoint({"rule": rule["name"], "path": str(group_path)})
-                try:
-                    if not plan and not dry_run:
-                        recheck = _open_file_paths(member_paths, check_time, deadline, monotonic_fn)
-                        if any(mp in recheck or os.path.realpath(mp) in recheck for mp in member_paths):
-                            continue
-                    if select_group(group_path, root_fd, members, entries_map, total_bytes):
-                        return True
-                except FileNotFoundError:
-                    continue
-                except TimeoutError:
-                    deferred.add(str(group_path))
-                    raise
-                except OSError as exc:
-                    record(group_path, exc)
-                finally:
-                    _checkpoint({"rule": rule["name"], "path": str(path)})
-    except FileNotFoundError:
-        pass
-    except TimeoutError:
-        raise
-    except OSError as exc:
-        record(path, exc)
-    return False
-
-
-def _normalize_auto_clean_groups(cfg):
-    if "groups" not in cfg:
-        return True, [cfg], []
-    errors = []
-    if "trigger" in cfg or "rules" in cfg:
-        errors.append("auto_clean: config_error (groups cannot be combined with top-level trigger or rules)")
-        return False, [], errors
-    raw_groups = cfg.get("groups")
-    if not isinstance(raw_groups, list):
-        errors.append("auto_clean: config_error (groups must be a list)")
-        return False, [], errors
-    default_dry_run = cfg.get("dry_run", False)
-    if type(default_dry_run) is not bool:
-        errors.append("auto_clean: config_error (dry_run must be a boolean)")
-        return False, [], errors
-    default_max = _nonnegative_number(cfg.get("max_seconds", 20))
-    default_receipts = cfg.get("receipts")
-    seen = set()
-    groups = []
-    for index, spec in enumerate(raw_groups):
-        label = f"groups[{index}]"
-        try:
-            if not isinstance(spec, dict):
-                raise ValueError("expected an object")
-            name = spec.get("name")
-            if not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9._-]{1,64}", name):
-                raise ValueError("invalid group name")
-            label = name
-            if name in seen:
-                raise ValueError("duplicate group name")
-            enabled = spec.get("enabled", True)
-            dry_run = spec.get("dry_run", default_dry_run)
-            if type(enabled) is not bool or type(dry_run) is not bool:
-                raise ValueError("group requires boolean enabled and dry_run")
-            max_seconds = _nonnegative_number(spec.get("max_seconds", default_max))
-            receipts = spec.get("receipts", default_receipts)
-            seen.add(name)
-            groups.append({
-                "name": name,
-                "enabled": enabled,
-                "dry_run": dry_run,
-                "max_seconds": max_seconds,
-                "trigger": spec.get("trigger", {}),
-                "rules": spec.get("rules", []),
-                "receipts": receipts,
-            })
-        except (ValueError, OverflowError) as exc:
-            errors.append(f"{label}: config_error ({exc})")
-    return False, groups, errors
-
-
-def _auto_clean_volume_label(volume_name):
-    return "內碟" if volume_name == "data" else f"磁碟 {volume_name}"
-
-
-def _auto_clean_group(group_cfg, group_name, legacy, hygiene, config, state_dir, now,
-                      monotonic_fn, statvfs_fn, ismount_fn, plan, blocked, deny):
+def _auto_clean(config, state_dir, now, monotonic_fn=time.monotonic, statvfs_fn=os.statvfs,
+                ismount_fn=os.path.ismount, plan=False, blocked=None, extra_cfg=None):
+    hygiene = config.get("hygiene") or {}
+    cfg = hygiene.get("auto_clean") if extra_cfg is None else extra_cfg
+    tag = cfg.get("name") if extra_cfg is not None and isinstance(cfg, dict) else None
+    valid_tag = isinstance(tag, str) and bool(re.fullmatch(r"[a-zA-Z0-9._-]{1,64}", tag))
+    suffix = "" if extra_cfg is None else f":{tag if valid_tag else 'extra'}"
+    state_name = f"auto-clean-state-{tag}.json" if extra_cfg is not None and valid_tag else "auto-clean-state.json"
     report = {"enabled": False, "dry_run": False, "timed_out": False, "rules": [], "errors": [], "error_count": 0}
-    if not legacy:
-        report["name"] = group_name
     if plan:
         report["candidates"] = []
     issues = []
-    if not group_cfg.get("enabled", True):
-        return report, issues
+    if hygiene.get("enabled") is False or cfg is None or (isinstance(cfg, dict) and cfg.get("enabled") is False):
+        return (report if plan else None), issues
 
     config_errors = []
     low = 0
     volume = None
-    volume_path = None
-    receipt_path = None
-    stop = 0
-    max_seconds = 20
     report["enabled"] = True
     try:
-        if type(group_cfg.get("enabled", True)) is not bool or type(group_cfg.get("dry_run", False)) is not bool:
+        if extra_cfg is not None and not valid_tag:
+            raise ValueError("auto_clean_extra entry requires a valid name")
+        if not isinstance(cfg, dict) or type(cfg.get("enabled")) is not bool or type(cfg.get("dry_run", False)) is not bool:
             raise ValueError("auto_clean requires boolean enabled and dry_run")
         if not shutil.rmtree.avoids_symlink_attacks:
             raise ValueError("shutil.rmtree lacks symlink attack protection")
-        max_seconds = _nonnegative_number(group_cfg.get("max_seconds", 20))
-        rules, config_errors = _auto_clean_rules(group_cfg, deny)
-        report["dry_run"] = group_cfg.get("dry_run", False)
-        trigger = group_cfg.get("trigger", {})
+        max_seconds = _nonnegative_number(cfg.get("max_seconds", 20))
+        deny = _ScanDeny(hygiene, report)
+        rules, config_errors = _auto_clean_rules(cfg, deny)
+        report["dry_run"] = cfg.get("dry_run", False)
+        trigger = cfg.get("trigger", {})
         if not isinstance(trigger, dict):
             raise ValueError("trigger must be an object")
         volumes = [v for v in config.get("disk", {}).get("volumes", []) if v.get("name") == trigger.get("volume")]
@@ -2028,30 +1544,17 @@ def _auto_clean_group(group_cfg, group_name, legacy, hygiene, config, state_dir,
             raise ValueError("trigger.volume must match exactly one disk volume")
         volume = volumes[0]
         volume_path = _absolute_path(volume.get("path"))
-        if not legacy:
-            report["volume"] = volume["name"]
         if not plan:
             low = _nonnegative_number(trigger.get("free_below_gib"))
             stop = _nonnegative_number(trigger.get("stop_at_free_gib"))
             if stop < low:
                 raise ValueError("stop_at_free_gib must be at least free_below_gib")
-            receipt_path = _absolute_path(group_cfg.get("receipts"))
+            receipt_path = _absolute_path(cfg.get("receipts"))
     except (ValueError, OverflowError) as exc:
         rules = []
-        prefix = "auto_clean" if legacy else f"auto_clean:{group_name}"
-        config_errors.append(f"{prefix}: config_error ({exc})")
+        config_errors.append(f"auto_clean: config_error ({exc})")
 
     started = monotonic_fn()
-
-    def state_key(rule_name):
-        return rule_name if legacy else f"{group_name}:{rule_name}"
-
-    def is_blocked(rule_name):
-        if not blocked:
-            return False
-        if legacy:
-            return blocked.get("rule") == rule_name
-        return blocked.get("group") in (None, group_name) and blocked.get("rule") == rule_name
 
     def scan(trigger_dev, receipt=None):
         deadline = started + max_seconds
@@ -2059,55 +1562,22 @@ def _auto_clean_group(group_cfg, group_name, legacy, hygiene, config, state_dir,
         def check_time():
             _check_deadline(monotonic_fn, deadline)
 
-        cooldown_path = state_dir / "auto-clean-state.json" if not plan else None
+        cooldown_path = state_dir / state_name if not plan else None
         cooldowns = {}
         deferred = {}
-        signature = _hygiene_config_hash({"rules": group_cfg["rules"]}) if rules else None
-        if not legacy:
-            signature = _hygiene_config_hash({"group": group_name, "rules": group_cfg["rules"]}) if rules else None
+        signature = _hygiene_config_hash({"rules": cfg["rules"]}) if rules else None
 
         def save_runtime_state():
             state_dir.mkdir(parents=True, exist_ok=True)
-            existing_cooldowns = {}
-            existing_deferred = {}
-            existing_hashes = {}
-            if not legacy and cooldown_path.exists():
-                try:
-                    raw_saved = read_regular_json(cooldown_path)
-                    if isinstance(raw_saved, dict):
-                        if isinstance(raw_saved.get("last_clean_at"), dict):
-                            existing_cooldowns = dict(raw_saved["last_clean_at"])
-                        if isinstance(raw_saved.get("group_hashes"), dict):
-                            existing_hashes = dict(raw_saved["group_hashes"])
-                        if isinstance(raw_saved.get("deferred"), dict):
-                            existing_deferred = {
-                                k: v for k, v in raw_saved["deferred"].items()
-                                if not k.startswith(f"{group_name}:")
-                            }
-                except (OSError, ValueError):
-                    pass
-            merged_cooldowns = dict(existing_cooldowns)
-            merged_cooldowns.update(cooldowns)
-            merged_deferred = dict(existing_deferred)
-            for name, paths in deferred.items():
-                if paths:
-                    merged_deferred[name] = sorted(paths)
-            payload = {
-                "last_clean_at": merged_cooldowns,
-                "deferred": merged_deferred,
-            }
-            if legacy:
-                payload["rules_hash"] = signature
-            else:
-                existing_hashes[group_name] = signature
-                payload["group_hashes"] = existing_hashes
-            save_hygiene_state(cooldown_path, payload)
+            save_hygiene_state(cooldown_path, {
+                "last_clean_at": cooldowns,
+                "rules_hash": signature,
+                "deferred": {name: sorted(paths) for name, paths in deferred.items() if paths},
+            })
 
         if receipt is not None:
             try:
-                cooldowns, deferred = _read_auto_clean_state(
-                    cooldown_path, signature, group_name=None if legacy else group_name,
-                )
+                cooldowns, deferred = _read_auto_clean_state(cooldown_path, signature)
             except (ValueError, OverflowError, RecursionError) as exc:
                 suffix = now.strftime("%Y%m%dT%H%M%S%fZ") + "-" + secrets.token_hex(4)
                 backup = cooldown_path.with_name(f"{cooldown_path.name}.corrupt-{suffix}")
@@ -2116,26 +1586,24 @@ def _auto_clean_group(group_cfg, group_name, legacy, hygiene, config, state_dir,
                 report["errors"].append(f"{backup.name}: quarantined invalid auto-clean state ({exc})")
                 report["error_count"] += 1
                 # Lost timestamps cannot prove that a rule is outside its cooldown.
-                cooldowns = {state_key(rule["name"]): now.isoformat() for rule in rules}
+                cooldowns = {rule["name"]: now.isoformat() for rule in rules}
                 save_runtime_state()
 
         largest = []
-        unrecognized = []
         attempted = set()
         had_deferred = any(deferred.values())
         try:
             for rule in rules:
                 check_time()
                 name = rule["name"]
-                skey = state_key(name)
                 row = {"name": name, "items": 0, "mib": 0.0, "error_count": 0, "errors": []}
                 report["rules"].append(row)
-                if is_blocked(name):
+                if blocked and blocked.get("rule") == name:
                     if blocked.get("path") == str(rule["path"]):
                         row["skipped"] = "previous hard timeout"
                         continue
-                    deferred.setdefault(skey, set()).add(blocked["path"])
-                last = parse_iso_utc(cooldowns.get(skey))
+                    deferred.setdefault(name, set()).add(blocked["path"])
+                last = parse_iso_utc(cooldowns.get(name))
                 if not report["dry_run"] and last is not None and now < last + timedelta(hours=1):
                     row["skipped"] = "cooldown"
                     continue
@@ -2146,11 +1614,11 @@ def _auto_clean_group(group_cfg, group_name, legacy, hygiene, config, state_dir,
                     if plan:
                         report["candidates"].append({"rule": name, "path": str(path), "bytes": size})
                     elif not report["dry_run"]:
-                        if skey not in attempted:
+                        if name not in attempted:
                             # Reserve the hour before the first mutation, including on a failed/aborted run.
-                            cooldowns[skey] = (now + timedelta(seconds=max(0, deadline - started))).isoformat()
+                            cooldowns[name] = (now + timedelta(seconds=max(0, deadline - started))).isoformat()
                             save_runtime_state()
-                            attempted.add(skey)
+                            attempted.add(name)
                         progress = []
                         try:
                             with _open_directory(path.parent) as current_parent:
@@ -2176,81 +1644,27 @@ def _auto_clean_group(group_cfg, group_name, legacy, hygiene, config, state_dir,
                         return report["free_after_gib"] >= stop
                     return False
 
-                def select_group(group_path, root_fd, members, entries_map, total_bytes):
-                    check_time()
-                    if plan:
-                        report["candidates"].append({"rule": name, "path": str(group_path), "bytes": total_bytes})
-                    elif not report["dry_run"]:
-                        if skey not in attempted:
-                            cooldowns[skey] = (now + timedelta(seconds=max(0, deadline - started))).isoformat()
-                            save_runtime_state()
-                            attempted.add(skey)
-                        progress = []
-                        try:
-                            with _open_directory(group_path.parent) as current_parent:
-                                if not os.path.samestat(os.fstat(root_fd), os.fstat(current_parent)):
-                                    raise OSError("candidate parent moved")
-                            for member in members:
-                                _delete_clean_item(root_fd, member, entries_map, check_time, progress)
-                        except OSError:
-                            if progress:
-                                row["partial_items"] = row.get("partial_items", 0) + 1
-                                row["mib"] += sum(progress) / MIB
-                                largest.append({"path": str(group_path), "bytes": sum(progress)})
-                                report["free_after_gib"] = remeasure(trigger_dev)
-                            raise
-                        size = sum(progress)
-                        row["mib"] += size / MIB
-                    else:
-                        size = total_bytes
-                        row["mib"] += size / MIB
-                    row["items"] += 1
-                    if not plan:
-                        largest.append({"path": str(group_path), "bytes": size})
-                    if receipt is not None:
-                        report["free_after_gib"] = remeasure(trigger_dev)
-                        return report["free_after_gib"] >= stop
-                    return False
-
-                if rule["kind"] == "orphan_index":
-                    stop_now = _clean_orphan_index_rule(
-                        rule, row, now, check_time, deadline, monotonic_fn,
-                        select_group, deferred.setdefault(skey, set()), trigger_dev,
-                        deny, report["dry_run"], plan,
-                    )
-                    if row.get("unrecognized"):
-                        unrecognized.extend(row["unrecognized"])
-                    if stop_now:
-                        break
-                else:
-                    if _clean_rule(rule, row, now, check_time, select_item, deferred.setdefault(skey, set()), trigger_dev, deny):
-                        break
+                if _clean_rule(rule, row, now, check_time, select_item, deferred.setdefault(name, set()), trigger_dev, deny):
+                    break
         except TimeoutError:
             report["timed_out"] = True
         else:
             deferred.clear()
         finally:
-            if plan and unrecognized:
-                report["unrecognized"] = sorted(set(unrecognized))
-            if receipt is not None and (largest or unrecognized):
+            if receipt is not None and largest:
                 receipt_row = {
                     "at_utc": format_iso_utc(now),
                     "dry_run": report["dry_run"],
                     "free_before_gib": report["free_before_gib"],
                     "free_after_gib": report["free_after_gib"],
-                    "rules": [{k: v for k, v in row.items() if k not in ("errors", "unrecognized")} for row in report["rules"]],
+                    "rules": [{k: v for k, v in row.items() if k != "errors"} for row in report["rules"]],
                     "top5": sorted(largest, key=lambda item: (-item["bytes"], item["path"]))[:5],
                 }
-                if not legacy:
-                    receipt_row["group"] = group_name
-                    receipt_row["volume"] = volume["name"]
-                if unrecognized:
-                    receipt_row["unrecognized"] = sorted(set(unrecognized))
                 receipt.write(json.dumps(receipt_row, ensure_ascii=True) + "\n")
                 receipt.flush()
             if receipt is not None and (attempted or had_deferred or any(deferred.values())):
-                for skey in attempted:
-                    cooldowns[skey] = (now + timedelta(seconds=max(0, monotonic_fn() - started))).isoformat()
+                for name in attempted:
+                    cooldowns[name] = (now + timedelta(seconds=max(0, monotonic_fn() - started))).isoformat()
                 save_runtime_state()
 
     def trigger_device():
@@ -2280,8 +1694,7 @@ def _auto_clean_group(group_cfg, group_name, legacy, hygiene, config, state_dir,
                 with _auto_clean_receipt(receipt_path) as receipt:
                     scan(trigger_dev, receipt)
     except (OSError, ValueError) as exc:
-        prefix = "auto_clean" if legacy else f"auto_clean:{group_name}"
-        report["errors"].append(f"{prefix}: {type(exc).__name__}: {exc}")
+        report["errors"].append(f"auto_clean: {type(exc).__name__}: {exc}")
         report["error_count"] += 1
 
     runtime_errors = (report["errors"] + [
@@ -2290,15 +1703,12 @@ def _auto_clean_group(group_cfg, group_name, legacy, hygiene, config, state_dir,
     report["error_count"] += len(config_errors) + sum(row["error_count"] for row in report["rules"])
     report["errors"] = (config_errors + runtime_errors)[:MAX_HYGIENE_ERRORS]
     if not plan:
-        err_key = "hygiene:auto_clean_error" if legacy else f"hygiene:auto_clean_error:{group_name}"
-        clean_key = "hygiene:auto_clean" if legacy else f"hygiene:auto_clean:{group_name}"
-        insuff_key = "hygiene:auto_clean_insufficient" if legacy else f"hygiene:auto_clean_insufficient:{group_name}"
-        vol_label = _auto_clean_volume_label(volume["name"]) if volume else "內碟"
+        vol_label = "內碟" if extra_cfg is None or not volume or volume.get("name") == "data" else f"磁碟 {volume['name']}"
         if runtime_errors:
-            issues.append(make_issue(err_key, "hygiene",
+            issues.append(make_issue(f"hygiene:auto_clean_error{suffix}", "hygiene",
                                      f"自動清執行錯誤：{runtime_errors[0]}", "；".join(runtime_errors)))
         if config_errors:
-            issues.append(make_issue("hygiene:auto_clean_config_error", "hygiene",
+            issues.append(make_issue(f"hygiene:auto_clean_config_error{suffix}", "hygiene",
                                      "自動清設定錯誤", "；".join(config_errors)))
         rows = [row for row in report["rules"] if row["items"] or row.get("partial_items")]
         if rows and not report["dry_run"]:
@@ -2307,7 +1717,7 @@ def _auto_clean_group(group_cfg, group_name, legacy, hygiene, config, state_dir,
             after = report["free_after_gib"]
             ending = f"現在剩 {after:.1f} GiB" if after is not None else "清理後無法讀取剩餘空間"
             issue = make_issue(
-                clean_key, "hygiene",
+                f"hygiene:auto_clean{suffix}", "hygiene",
                 f"{vol_label}剩 {report['free_before_gib']:.1f} GiB，自動清掉 {total:.1f} GiB（{sizes}），{ending}",
                 "清理大小按已分配區塊估計。實際可用空間以 statvfs 為準。",
             )
@@ -2316,105 +1726,66 @@ def _auto_clean_group(group_cfg, group_name, legacy, hygiene, config, state_dir,
         after = report.get("free_after_gib")
         if not report["dry_run"] and after is not None and after < low:
             issues.append(make_issue(
-                insuff_key, "hygiene",
+                f"hygiene:auto_clean_insufficient{suffix}", "hygiene",
                 f"自動清檢查後，{vol_label}可用空間仍只有 {report['free_after_gib']:.1f} GiB（門檻 {low:g} GiB）",
                 "等待下一輪可清理項目或人工處理。",
             ))
     return report, issues
 
 
-def _auto_clean(config, state_dir, now, monotonic_fn=time.monotonic, statvfs_fn=os.statvfs,
-                ismount_fn=os.path.ismount, plan=False, blocked=None):
-    hygiene = config.get("hygiene") or {}
-    cfg = hygiene.get("auto_clean")
-    report = {"enabled": False, "dry_run": False, "timed_out": False, "rules": [], "errors": [], "error_count": 0}
-    if plan:
-        report["candidates"] = []
-    issues = []
-    if hygiene.get("enabled") is False or cfg is None or (isinstance(cfg, dict) and cfg.get("enabled") is False):
-        return (report if plan else None), issues
-
-    try:
-        if not isinstance(cfg, dict) or type(cfg.get("enabled")) is not bool:
-            raise ValueError("auto_clean requires boolean enabled and dry_run")
-        deny = _ScanDeny(hygiene, report)
-        legacy, groups, group_errors = _normalize_auto_clean_groups(cfg)
-    except (ValueError, OverflowError) as exc:
-        report["enabled"] = True
-        msg = f"auto_clean: config_error ({exc})"
-        report["errors"] = [msg]
-        report["error_count"] = 1
-        if not plan:
-            issues.append(make_issue("hygiene:auto_clean_config_error", "hygiene", "自動清設定錯誤", msg))
-        return report, issues
-
-    if legacy:
-        g_rep, g_issues = _auto_clean_group(
-            groups[0], "default", True, hygiene, config, state_dir, now,
-            monotonic_fn, statvfs_fn, ismount_fn, plan, blocked, deny,
-        )
-        if report.get("skipped_paths"):
-            g_rep["skipped_paths"] = report["skipped_paths"]
-        return g_rep, g_issues
-
-    report["enabled"] = True
-    report["groups"] = []
-    all_errors = list(group_errors)
-    total_error_count = len(group_errors)
-    unrecognized = set()
-    all_dry_run = True if groups else False
-    for group_cfg in groups:
-        g_rep, g_issues = _auto_clean_group(
-            group_cfg, group_cfg["name"], False, hygiene, config, state_dir, now,
-            monotonic_fn, statvfs_fn, ismount_fn, plan, blocked, deny,
-        )
-        report["groups"].append(g_rep)
-        report["rules"].extend(g_rep.get("rules", []))
-        report["timed_out"] = report["timed_out"] or bool(g_rep.get("timed_out"))
-        if g_rep.get("enabled") and not g_rep.get("dry_run"):
-            all_dry_run = False
-        all_errors.extend(g_rep.get("errors", []))
-        total_error_count += g_rep.get("error_count", 0)
-        if plan:
-            report["candidates"].extend(g_rep.get("candidates", []))
-            unrecognized.update(g_rep.get("unrecognized", []))
-        issues.extend(g_issues)
-    report["dry_run"] = all_dry_run
-    report["errors"] = all_errors[:MAX_HYGIENE_ERRORS]
-    report["error_count"] = total_error_count
-    if plan and unrecognized:
-        report["unrecognized"] = sorted(unrecognized)
-    if not plan and group_errors:
-        issues.append(make_issue("hygiene:auto_clean_config_error", "hygiene",
-                                 "自動清設定錯誤", "；".join(group_errors)))
-    return report, issues
-
-
 def _clean_pass(config, state_dir, now, monotonic_fn=time.monotonic, statvfs_fn=os.statvfs,
-                ismount_fn=os.path.ismount, plan=False, blocked=None):
-    cfg = (config.get("hygiene") or {}).get("auto_clean")
+                ismount_fn=os.path.ismount, plan=False, blocked=None, extra_cfg=None):
+    cfg = (config.get("hygiene") or {}).get("auto_clean") if extra_cfg is None else extra_cfg
+    tag = cfg.get("name") if extra_cfg is not None and isinstance(cfg, dict) else None
+    suffix = f":{tag}" if isinstance(tag, str) and re.fullmatch(r"[a-zA-Z0-9._-]{1,64}", tag) else (":extra" if extra_cfg is not None else "")
     try:
-        if isinstance(cfg, dict) and isinstance(cfg.get("groups"), list):
-            default_max = _nonnegative_number(cfg.get("max_seconds", 20))
-            seconds = sum(
-                _nonnegative_number(g.get("max_seconds", default_max))
-                for g in cfg["groups"]
-                if isinstance(g, dict) and g.get("enabled", True) is True
-            )
-        else:
-            seconds = _nonnegative_number(cfg.get("max_seconds", 20))
+        seconds = _nonnegative_number(cfg.get("max_seconds", 20))
     except (AttributeError, ValueError, OverflowError):
         seconds = 0  # Let _auto_clean report the existing config error.
     try:
         return _run_scan(_auto_clean, seconds, config=config, state_dir=state_dir, now=now,
-                         monotonic_fn=monotonic_fn, statvfs_fn=statvfs_fn, ismount_fn=ismount_fn, plan=plan, blocked=blocked)
+                         monotonic_fn=monotonic_fn, statvfs_fn=statvfs_fn, ismount_fn=ismount_fn,
+                         plan=plan, blocked=blocked, extra_cfg=extra_cfg)
     except _ScanFailed as exc:
         report = {"timed_out": exc.timed_out, "errors": [str(exc)], "error_count": 1, "rules": []}
         if exc.timed_out and exc.partial.get("rule") and exc.partial.get("path"):
             report["blocked"] = exc.partial
         if plan:
             return dict(report, candidates=[]), []
-        return report, [make_issue("hygiene:auto_clean_error", "hygiene", "自動清未完成", str(exc))]
+        return report, [make_issue(f"hygiene:auto_clean_error{suffix}", "hygiene", "自動清未完成", str(exc))]
+
+
+def _clean_extra_passes(config, state_dir, now, monotonic_fn=time.monotonic, statvfs_fn=os.statvfs,
+                        ismount_fn=os.path.ismount, plan=False, blocked_map=None):
+    hygiene = config.get("hygiene") or {}
+    raw = hygiene.get("auto_clean_extra")
+    if raw is None or hygiene.get("enabled") is False:
+        return None, []
+    if not isinstance(raw, list):
+        msg = "auto_clean_extra: config_error (expected a list)"
+        return [{"enabled": True, "timed_out": False, "errors": [msg], "error_count": 1, "rules": []}], (
+            [] if plan else [make_issue("hygiene:auto_clean_config_error:extra", "hygiene", "自動清設定錯誤", msg)]
+        )
+    reports, issues, seen = [], [], set()
+    for item in raw:
+        name = item.get("name") if isinstance(item, dict) else None
+        valid_name = isinstance(name, str) and bool(re.fullmatch(r"[a-zA-Z0-9._-]{1,64}", name))
+        if valid_name and name in seen:
+            msg = f"auto_clean_extra:{name}: config_error (duplicate name)"
+            reports.append({"name": name, "enabled": True, "timed_out": False, "errors": [msg], "error_count": 1, "rules": []})
+            if not plan:
+                issues.append(make_issue(f"hygiene:auto_clean_config_error:{name}", "hygiene", "自動清設定錯誤", msg))
+            continue
+        if valid_name:
+            seen.add(name)
+        rep, iss = _clean_pass(config, state_dir, now, monotonic_fn, statvfs_fn, ismount_fn,
+                               plan=plan, blocked=(blocked_map or {}).get(name) if valid_name else None, extra_cfg=item)
+        if rep is not None:
+            if valid_name:
+                rep["name"] = name
+            reports.append(rep)
+        issues.extend(iss)
+    return reports, issues
 
 
 def _growth_ignored(path, ignores):
@@ -2422,56 +1793,11 @@ def _growth_ignored(path, ignores):
     return any(not base or key == base or key.startswith(base + "/") for base in ignores)
 
 
-def _parse_quiet_windows(raw):
-    if not raw:
-        return []
-    if not isinstance(raw, list):
-        raise ValueError("quiet_windows must be a list")
-    windows = []
-    for item in raw:
-        if not isinstance(item, dict):
-            raise ValueError("quiet_windows entry must be an object")
-        raw_days = item.get("weekdays")
-        if not isinstance(raw_days, list) or not raw_days:
-            raise ValueError("quiet_windows.weekdays must be a non-empty list")
-        weekdays = set()
-        for day in raw_days:
-            if type(day) is int and 0 <= day <= 6:
-                weekdays.add(day)
-            elif isinstance(day, str) and day.lower() in WEEKDAY_NAMES:
-                weekdays.add(WEEKDAY_NAMES[day.lower()])
-            else:
-                raise ValueError(f"invalid weekday: {day}")
-        start_m = TIME_HHMM_RE.match(str(item.get("start", "")))
-        end_m = TIME_HHMM_RE.match(str(item.get("end", "")))
-        if not start_m or not end_m:
-            raise ValueError("quiet_windows start/end must be HH:MM")
-        start_hm = (int(start_m.group(1)), int(start_m.group(2)))
-        end_hm = (int(end_m.group(1)), int(end_m.group(2)))
-        tz_offset = item.get("tz_offset_hours", 8)
-        if isinstance(tz_offset, bool) or not isinstance(tz_offset, (int, float)) or not math.isfinite(tz_offset):
-            raise ValueError("quiet_windows.tz_offset_hours must be a finite number")
-        windows.append({"weekdays": sorted(weekdays), "start": start_hm, "end": end_hm, "tz_offset_hours": float(tz_offset)})
-    return windows
-
-
-def _in_quiet_window(now, windows):
-    for win in windows:
-        local = now.astimezone(timezone(timedelta(hours=win["tz_offset_hours"])))
-        if local.weekday() not in win["weekdays"]:
-            continue
-        hm = (local.hour, local.minute)
-        if win["start"] <= hm < win["end"]:
-            return True
-    return False
-
-
-def _growth_inputs(cfg, auto_cfg, report, deny, root_specs=None):
+def _growth_inputs(cfg, auto_cfg, report, deny):
     ignores = [_scan_key(expand_path(path)) for path in AUTO_CLEAN_DENY]
     ignores.extend(_scan_key(_absolute_path(item["path"])) for item in cfg.get("ignore", []))
     roots = {}
-    specs = cfg.get("roots", []) if root_specs is None else root_specs
-    for spec in specs:
+    for spec in cfg.get("roots", []):
         path = _absolute_path(spec["path"])
         depth = spec["depth"]
         if type(depth) is not int or depth < 1:
@@ -2486,26 +1812,13 @@ def _growth_inputs(cfg, auto_cfg, report, deny, root_specs=None):
             _record_hygiene_error(report["errors"], str(path), exc)
     rules = []
     if isinstance(auto_cfg, dict) and auto_cfg.get("enabled") is True and shutil.rmtree.avoids_symlink_attacks:
-        rule_sources = []
-        if isinstance(auto_cfg.get("groups"), list):
-            for group in auto_cfg["groups"]:
-                if isinstance(group, dict) and group.get("enabled", True) is True:
-                    rule_sources.append(group)
-        else:
-            rule_sources.append(auto_cfg)
-        validated = []
-        for src in rule_sources:
-            group_rules, _ = _auto_clean_rules(src, deny)
-            validated.extend(group_rules)
+        validated, _ = _auto_clean_rules(auto_cfg, deny)
         for rule in validated:
-            rpath = rule["path"]
-            if not any(root == rpath or root in rpath.parents or rpath in root.parents for root in roots):
-                continue
-            if deny.unavailable(rpath):
+            if deny.unavailable(rule["path"]):
                 continue
             try:
-                _checkpoint({"path": str(rpath)})
-                with _open_directory(rpath) as fd:
+                _checkpoint({"path": str(rule["path"])})
+                with _open_directory(rule["path"]) as fd:
                     if os.fstat(fd).st_uid == os.getuid():
                         rules.append(rule)
             except OSError:
@@ -2520,12 +1833,6 @@ def _growth_covered_by_rule(path, info, rules):
         parts = path.relative_to(rule["path"]).parts
         if rule["kind"] == "worktree_tmp" and len(parts) == 2 and not stat.S_ISDIR(info.st_mode):
             continue
-        if (
-            rule["kind"] == "stale_children" and rule.get("children_only")
-            and len(parts) == 1 and stat.S_ISDIR(info.st_mode)
-            and any(fnmatch(parts[0], pattern) for pattern in rule["include"])
-        ):
-            return True
         if _rule_matches(rule, parts):
             return True
     return False
@@ -2764,110 +2071,33 @@ def _growth_watch(hygiene, prior, now, deadline, monotonic_fn=time.monotonic, st
             if failures >= 2 and path and path not in deferred:
                 deferred.append(path)
             state["retry"] = report["pending"] = attempts < 6
-        else:
-            raw_specs = cfg.get("roots", [])
-            normal_specs = []
-            rr_specs = []
-            quiet_skipped = []
-            for spec in raw_specs:
-                mode = spec.get("mode", "normal")
-                if mode not in ("normal", "round_robin"):
-                    raise ValueError(f"unknown growth root mode: {mode}")
-                windows = _parse_quiet_windows(spec.get("quiet_windows"))
-                if mode == "round_robin":
-                    rr_specs.append((spec, windows))
-                else:
-                    if windows and _in_quiet_window(now, windows):
-                        quiet_skipped.append(str(_absolute_path(spec["path"])))
-                    else:
-                        normal_specs.append(spec)
+        elif start_scan or retry or (progress is not None and attempts < 6):
+            if start_scan and deferred:
+                # Recheck deferred paths on the next scheduled pass. Discard
+                # any partial totals accumulated while they were excluded.
+                deferred = []
+                progress = state["progress"] = None
+            deny.deferred = tuple(_scan_key(p) for p in deferred)
+            roots, ignores, rules = _growth_inputs(cfg, auto_cfg, report, deny)
+            if progress is None:
+                paths = [
+                    str(path) for path, (_, dev) in roots.items()
+                    if not any(parent in roots and roots[parent][1] == dev for parent in path.parents)
+                ]
+                progress = {"roots": paths, "seen": [], "pending": [], "stack": []}
+                state["progress"] = progress
+            try:
+                _growth_scan(
+                    roots, ignores, rules, state, now, window, threshold,
+                    lambda: _check_deadline(monotonic_fn, deadline), report, deny,
+                )
+            except TimeoutError:
+                report["pending"] = True
+            else:
+                state["progress"] = None
 
-            if start_scan or retry or (progress is not None and attempts < 6):
-                if start_scan and deferred:
-                    # Recheck deferred paths on the next scheduled pass. Discard
-                    # any partial totals accumulated while they were excluded.
-                    deferred = []
-                    progress = state["progress"] = None
-                deny.deferred = tuple(_scan_key(p) for p in deferred)
-                if normal_specs:
-                    roots, ignores, rules = _growth_inputs(cfg, auto_cfg, report, deny, root_specs=normal_specs)
-                    if progress is None:
-                        paths = [
-                            str(path) for path, (_, dev) in roots.items()
-                            if not any(parent in roots and roots[parent][1] == dev for parent in path.parents)
-                        ]
-                        progress = {"roots": paths, "seen": [], "pending": [], "stack": []}
-                        state["progress"] = progress
-                    try:
-                        _growth_scan(
-                            roots, ignores, rules, state, now, window, threshold,
-                            lambda: _check_deadline(monotonic_fn, deadline), report, deny,
-                        )
-                    except TimeoutError:
-                        report["pending"] = True
-                    else:
-                        state["progress"] = None
-                else:
-                    state["progress"] = None
-
-                if not deferred:
-                    failures = 0
-
-            if rr_specs:
-                prior_rr = prior.get("round_robin") if isinstance(prior, dict) and prior.get("config_hash") == signature else None
-                rr_state = deepcopy(prior_rr) if isinstance(prior_rr, dict) else {"next_index": 0, "roots": {}}
-                rr_roots_state = rr_state.setdefault("roots", {})
-                rr_next = int(rr_state.get("next_index", 0)) % len(rr_specs)
-                interval_seconds = max(0.0, float(hygiene.get("interval_hours", 6))) * 3600.0
-                selected_idx = None
-                for offset in range(len(rr_specs)):
-                    idx = (rr_next + offset) % len(rr_specs)
-                    spec, windows = rr_specs[idx]
-                    spec_path = str(_absolute_path(spec["path"]))
-                    if windows and _in_quiet_window(now, windows):
-                        quiet_skipped.append(spec_path)
-                        continue
-                    if selected_idx is not None:
-                        continue
-                    entry_state = rr_roots_state.get(spec_path, {})
-                    last_started = parse_iso_utc(entry_state.get("last_started_utc"))
-                    has_progress = entry_state.get("progress") is not None
-                    due = last_started is None or (now - last_started).total_seconds() >= interval_seconds
-                    if has_progress or due:
-                        selected_idx = idx
-                if selected_idx is not None:
-                    spec, _ = rr_specs[selected_idx]
-                    spec_path = str(_absolute_path(spec["path"]))
-                    entry_state = rr_roots_state.setdefault(spec_path, {})
-                    slice_seconds = _nonnegative_number(spec.get("max_seconds", 5))
-                    slice_deadline = min(deadline, monotonic_fn() + slice_seconds)
-                    if monotonic_fn() < slice_deadline:
-                        deny.deferred = tuple(_scan_key(p) for p in deferred)
-                        rr_roots, rr_ignores, rr_rules = _growth_inputs(cfg, auto_cfg, report, deny, root_specs=[spec])
-                        rr_progress = deepcopy(entry_state.get("progress"))
-                        if rr_progress is None:
-                            entry_state["last_started_utc"] = format_iso_utc(now)
-                            rr_progress = {
-                                "roots": [str(p) for p in rr_roots],
-                                "seen": [], "pending": [], "stack": [],
-                            }
-                        rr_sub_state = {"samples": samples, "alerts": alerts, "progress": rr_progress}
-                        try:
-                            _growth_scan(
-                                rr_roots, rr_ignores, rr_rules, rr_sub_state, now, window, threshold,
-                                lambda: _check_deadline(monotonic_fn, slice_deadline), report, deny,
-                            )
-                        except TimeoutError:
-                            entry_state["progress"] = rr_sub_state["progress"]
-                            report["pending"] = True
-                        else:
-                            entry_state["progress"] = None
-                            entry_state["last_complete_utc"] = format_iso_utc(now)
-                        rr_state["next_index"] = (selected_idx + 1) % len(rr_specs)
-                state["round_robin"] = rr_state
-
-            if quiet_skipped:
-                report["quiet_skipped"] = sorted(set(quiet_skipped))
+            if not deferred:
+                failures = 0
 
         issues = _deepest_growth_issues(alerts)
         if failures:
@@ -2958,6 +2188,13 @@ def check_hygiene(
         auto_report, auto_issues = _clean_pass(
             config, state_dir, now, monotonic_fn, statvfs_fn, ismount_fn, blocked=blocked,
         )
+    extra_reports, extra_issues = None, []
+    if not check_only and hygiene_cfg.get("auto_clean_extra") is not None:
+        extra_blocked = prev_state.get("auto_blocked_extra") if same_config else None
+        extra_reports, extra_issues = _clean_extra_passes(
+            config, state_dir, now, monotonic_fn, statvfs_fn, ismount_fn, blocked_map=extra_blocked,
+        )
+        auto_issues.extend(extra_issues)
     start_mono = monotonic_fn() if hygiene_cfg.get("growth_watch") else None
     previous_growth = (prev_state or {}).get("growth_watch")
     growth_limit = start_mono + max_seconds if start_mono is not None else None
@@ -2993,6 +2230,13 @@ def check_hygiene(
                 state["auto_blocked"] = auto_report["blocked"]
             else:
                 state.pop("auto_blocked", None)
+        new_extra_blocked = {r["name"]: r["blocked"] for r in (extra_reports or []) if r.get("name") and r.get("blocked")}
+        if not check_only and new_extra_blocked != ((prev_state or {}).get("auto_blocked_extra") or {}):
+            state = dict(prev_state) if state is None else state
+            if new_extra_blocked:
+                state["auto_blocked_extra"] = new_extra_blocked
+            else:
+                state.pop("auto_blocked_extra", None)
         for issue in auto_issues:
             if issue["key"] == "hygiene:auto_clean_insufficient" or issue["key"].startswith("hygiene:auto_clean_insufficient:"):
                 sources = "；".join(
@@ -3002,6 +2246,8 @@ def check_hygiene(
         report = dict(report)
         if auto_report is not None:
             report["auto_clean"] = auto_report
+        if extra_reports is not None:
+            report["auto_clean_extra"] = extra_reports
         if growth_report is not None:
             report["growth_watch"] = growth_report
         return report, issues + auto_issues + growth_issues, state, skipped
@@ -5861,13 +5107,11 @@ def run_once(
         unmeasured.update(k for k in prev_state.get("active_issues", {}) if k.startswith("imap:producer:"))
     if disk_report["sample"].get("cache_error") and "codex_sessions_bytes" not in disk_report["sample"]:
         unmeasured.add("disk:data:codex_growth")
-    ac_report = (hygiene_report or {}).get("auto_clean", {})
-    if ac_report.get("groups"):
-        for g_rep in ac_report["groups"]:
-            if g_rep.get("timed_out"):
-                unmeasured.add(f"hygiene:auto_clean_insufficient:{g_rep['name']}")
-    elif ac_report.get("timed_out"):
+    if (hygiene_report or {}).get("auto_clean", {}).get("timed_out"):
         unmeasured.add("hygiene:auto_clean_insufficient")
+    for extra in (hygiene_report or {}).get("auto_clean_extra") or []:
+        if extra.get("timed_out") and extra.get("name"):
+            unmeasured.add(f"hygiene:auto_clean_insufficient:{extra['name']}")
 
     alerting_cfg = config.get("alerting", {})
     throttle_seconds = float(alerting_cfg.get("throttle_seconds", 21600))
@@ -6041,7 +5285,7 @@ def run_once(
             "unexpected_repos": len(hygiene_report.get("repos", {}).get("unexpected", [])),
             "known_repos": len(hygiene_report.get("repos", {}).get("known", [])),
         }
-        for name in ("auto_clean", "growth_watch", "skipped_paths", "timed_out", "last_path"):
+        for name in ("auto_clean", "auto_clean_extra", "growth_watch", "skipped_paths", "timed_out", "last_path"):
             if name in hygiene_report:
                 run_result["hygiene"][name] = hygiene_report[name]
     if ws_run_report is not None:
@@ -6121,6 +5365,9 @@ def main(argv=None):
     config = load_config(args.config)
     if args.auto_clean_plan:
         report, _ = _clean_pass(config, None, utc_now(), plan=True)
+        extra_reports, _ = _clean_extra_passes(config, None, utc_now(), plan=True)
+        if extra_reports is not None:
+            report["extra"] = extra_reports
         print(json.dumps(report, ensure_ascii=True))
         return 0
     if args.trend:
