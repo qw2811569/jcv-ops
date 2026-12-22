@@ -26,4 +26,4 @@
 
 真的可以公開的值，把完整 SHA-256 寫進該庫根目錄的 `.public-guard-allow`；下載來的第三方網頁用 `path:<glob>`，只放寬 Drive ID，不放寬裁示原文。
 
-Podcast 和自媒體庫的 CI 用的是這支程式的複本，改這裡之後要同步過去。測試：`python3 -B tools/public-guard/test_public_guard.py`。
+其他公開庫的 CI 直接下載本庫某個 commit 的這支程式，並核對 SHA-256，不放複本。改了這裡之後，到各庫的 workflow 更新 commit 和 SHA-256；本機的掛鉤用 `/Volumes/JCV-Projects/tools/public-guard/` 的複本，也要一起換。測試：`python3 -B tools/public-guard/test_public_guard.py`。
