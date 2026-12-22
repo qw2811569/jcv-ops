@@ -24,17 +24,17 @@ EDGE = "A-Za-z0-9_-"
 BARE_ID = re.compile(rf"(?:(?<![{EDGE}])|(?<=[_-]))(?=(1[{EDGE}]{{43}}|1[{EDGE}]{{32}}|0B[{EDGE}]{{26}})(?:[_-]|(?![{EDGE}])))")
 LINK_ID = re.compile(rf"(?:drive|docs|drive\.usercontent)\.google\.com/[^\s\"'<>]{{0,300}}?(?:/d/(?:e/)?|/folders/|[?&]id=)([{EDGE}]{{19,}})")
 BASE64 = re.compile(r"[A-Za-z0-9+/]{120,}")
-ESCAPE = re.compile(r"\\u([0-9A-Fa-f]{4})|%([0-9A-Fa-f]{2})|\\([nrt/])|(&amp;)|\x1b\[[0-9;]*m")
+ESCAPE = re.compile(r"\\u([0-9A-Fa-f]{4})|(?:%|\\x)([0-9A-Fa-f]{2})|\\([nrt/])|(&amp;)|\\[23][0-7]{2}|\x1b\[[0-9;]*m")
 # Dates such as those in session file names; the digits after them can look like the start of an ID.
-STAMP = re.compile(r"\d{4}-\d\d-\d\dT\d\d-\d\d(?:-\d\d)?")
+STAMP = re.compile(r"\d{4}-\d\d-\d\dT\d\d-\d\d(?:-\d\d(?![A-Za-z0-9]))?")
 SYNTHETIC = re.compile(r"test|fake|example|dummy|fixture|synthetic|sample|placeholder|xxxx", re.I)
 RULING_FILE = re.compile(r"(?i)(?:^|/)(?:[^/]*owner[-_]?rulings?|rulings?[-_]\d)[^/]*\.(?:jsonl?|ya?ml|md)\Z")
-KEY = r"(?:owner_?words\w*|verbatim_owner_words|owner_?statement|owner_?verbatim|user_?quote)"
-QUOTE = r"""\\?["']"""
-RULING_KEY = re.compile(rf"""(?ix) {KEY} (?:{QUOTE})? \s*[:=]\s* (?: \[\s*\Z | \[?\s*{QUOTE} (?!（無）|{QUOTE}) )  # text or a list of texts
-                             | {KEY} {QUOTE} \s*:\s* (?: \Z | \{{\s*{QUOTE}(?:text|words|quote|raw|original|zh) )  # value elsewhere
-                             | owner_?ruling (?:{QUOTE})? \s*[:=]\s* {QUOTE} [^"']*[\u4e00-\u9fff]  # often only a number""")
-RULING_YAML = re.compile(rf"(?i)^[\s-]*{KEY}\s*:(?!\s*(?:(?:true|false|null|~|\[\]|（無）)\s*(?:#|\Z)|#))")
+# A field that holds the owner's words, then "=" or ":". What counts is Chinese text anywhere in its value.
+RULING_KEY = re.compile(r"""(?ix) (?:owner_?(?:words|rulings?|statement|verbatim) | verbatim_owner_words | user_?quote) \w{0,40}
+                            (?P<quote> \\*["'`] )? \s{0,9} [:=] (?![=>]) [^\S\r\n]* (?P<value>)""")
+CHINESE = re.compile("[\u3400-\u9fff]")
+JSON_TYPE = re.compile(r"""["']?type["']?\s*:\s*\[?\s*["']?(?:string|array|object|null|boolean)\b""")
+LONGEST = 4000
 TEST_FILE = re.compile(r"(?:^|/)(?:tests?|__tests__|fixtures?)/|[._-]test\.|(?:^|/)test_[^/]*\Z")
 LOCK_FILE = re.compile(r"(?:^|/)(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock)\Z")
 HINT = re.compile(rf"1[{EDGE}]{{32}}|0B[{EDGE}]{{26}}|google\.com|owner|user_?quote", re.I)
@@ -43,7 +43,8 @@ HINT = re.compile(rf"1[{EDGE}]{{32}}|0B[{EDGE}]{{26}}|google\.com|owner|user_?qu
 def git(*args, stdin=b""):
     proc = subprocess.run(["git", "--no-replace-objects", *args], input=stdin, capture_output=True)
     if proc.returncode:
-        raise RuntimeError("git " + args[0] + " failed: " + proc.stderr.decode("utf-8", "replace").strip()[:300])
+        reason = re.sub(r"\w+://\S+", "<url>", proc.stderr.decode("utf-8", "replace"))  # It may hold a token.
+        raise RuntimeError("git " + args[0] + " failed: " + reason.strip()[:300])
     return proc.stdout.decode("utf-8", "replace")
 
 
@@ -85,13 +86,56 @@ class Objects:
 
 def ids(text):
     text = STAMP.sub(" ", unescape(text))
-    found = {m[1] for m in LINK_ID.finditer(text) if len(set(m[1])) >= 12}
+    # A published form is made to be opened by anyone.
+    found = {m[1] for m in LINK_ID.finditer(text) if len(set(m[1])) >= 12 and "/forms/d/e/" not in m[0]}
     for match in BARE_ID.finditer(BASE64.sub(" ", text)):
         value = match[1]
         if (len(set(value)) >= 12 and re.search("[a-z]", value) and re.search("[A-Z]", value)
                 and (re.search("[0-9]", value[1:]) or not re.search("[_-]", value))):
             found.add(value)
     return {value for value in found if not SYNTHETIC.search(value)}
+
+
+def ruling_value(text, start, line_start, quoted):
+    """Return the text of the value that starts at `start`: quoted, bracketed, or the rest of the line and what is indented below."""
+    limit = start + LONGEST
+    after = re.compile(r"\s*(?=[\"'`\[{\\])").match(text, start)
+    if after and quoted:
+        start = after.end()  # JSON may put the value on the next line.
+    head = re.compile(r"""\w{0,2}(\"{3}|'{3}|\\*["'`])""").match(text, start)
+    if head:
+        end = re.compile(r"(?<!\\)" + re.escape(head[1])).search(text, head.end(), limit)
+        return text[start:end.end() if end else limit]
+    if text[start:start + 1] in ("[", "{", "("):
+        depth = 0
+        for part in re.compile(r"""\"(?:[^"\\]|\\.)*"|'(?:[^'\\\n]|\\.)*'|[\[{(]|[\]})]""", re.S).finditer(text, start, limit):
+            depth += (part[0] in "[{(") - (part[0] in "]})")
+            if not depth:
+                return text[start:part.end()]
+        return text[start:limit]
+    # Without quotes: YAML, front matter, notes. In code a line starts with something else, or has no Chinese here.
+    before = text[line_start:start]
+    if not re.match(r"[\s>#*+-]*[\"']?\w+[\"']?\s*[:=]\s*\Z", before):
+        return ""
+    lines = text[start:limit].splitlines()
+    value = [re.split(r"\s#|,\s*[\"']?\w+[\"']?\s*:", lines[0])[0]] if lines else []
+    if not value or value[0].strip() in ("", "|", ">", "|-", ">-", "|+", ">+"):
+        indent = len(before) - len(before.lstrip())
+        for line in lines[1:41]:
+            deeper = len(line) - len(line.lstrip()) > indent or line.lstrip().startswith("- ") and len(line) - len(line.lstrip()) >= indent
+            if line.strip() and not deeper:
+                break
+            value.append(line)
+    return "\n".join(value)
+
+
+def rulings(text):
+    text = unescape(text)
+    for match in RULING_KEY.finditer(text):
+        line_start = max(text.rfind("\n", 0, match.start()), text.rfind("\r", 0, match.start())) + 1
+        value = ruling_value(text, match.end(), line_start, bool(match["quote"]))
+        if CHINESE.search(value.replace("（無）", "")) and not JSON_TYPE.search(value):
+            yield text.count("\n", 0, match.start()) + 1, " ".join((match[0] + value).split())
 
 
 def findings(path, text, third_party=()):
@@ -101,13 +145,14 @@ def findings(path, text, third_party=()):
     if LOCK_FILE.search(path) or not (ruling_file or HINT.search(text)):
         return found
     foreign = any(fnmatchcase(path, glob) for glob in third_party)
-    yaml = path.endswith((".yml", ".yaml"))
     for number, line in enumerate(re.split(r"\r\n|\r|\n", text), 1):
         for value in () if foreign else ids(line):
             found.setdefault(("drive-id", value), number)
-        if line.strip() and (ruling_file or not TEST_FILE.search(path) and (
-                RULING_KEY.search(unescape(line)) or yaml and RULING_YAML.search(line))):
+        if ruling_file and line.strip():
             found.setdefault(("owner-ruling", line.strip()), number)
+    if not ruling_file and not TEST_FILE.search(path):
+        for number, value in rulings(text):
+            found.setdefault(("owner-ruling", value), number)
     return found
 
 
@@ -156,7 +201,8 @@ def check(revisions, tags=(), names=()):
         report("push", "ref name", findings("", name))
     for tag in tags:
         report(tag[:10], "tag message", findings("", objects.read(tag)[1]))
-    lines = [line.split() for line in git("rev-list", "--parents", *revisions).splitlines()] if revisions else []
+    listing = git("rev-list", "--parents", "--stdin", stdin="\n".join(revisions).encode() + b"\n") if revisions else ""
+    lines = [line.split() for line in listing.splitlines()]
     parents = {line[0]: line[1:] for line in lines}
     diffs = changes(parents) if parents else {}
     for commit in parents:
@@ -210,11 +256,11 @@ def check_push(url, lines):
         objects.close()
         public = [sha for sha, kind in kinds.items() if kind in ("commit", "tag")]
         missing = [ref for ref, sha in refs.items() if kinds[sha] == "missing" and not ref.endswith("^{}")]
-        rows = check([*heads, "--not", *public] if heads else [], tags, names)
+        rows = check([*heads, *("^" + sha for sha in public)] if heads else [], tags, [n for n in names if n not in refs])
         if not rows or not missing:
             break
         # A finding may be public already through a branch that moved on: get those commits and look again.
-        git("fetch", "--quiet", "--no-tags", "--no-write-fetch-head", url, *missing)
+        git("fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--stdin", url, stdin="\n".join(missing).encode() + b"\n")
     return rows
 
 

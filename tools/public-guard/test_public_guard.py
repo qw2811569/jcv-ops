@@ -75,7 +75,7 @@ class GuardTest(unittest.TestCase):
         lines = [f'"a\\n{value}"', f"next=%2Ffolders%2F{value}", f"{value}_old.txt", f"folder-{value}", f"({value})",
                  "https:\\/\\/drive.google.com\\/drive\\/folders\\/" + value, f"https://drive.google.com/open?x=1&amp;id={value}",
                  "https://drive.google.com/file/d/1" + "qWeRtYuIoPaSdFgHjKlZ-cVbNmQwErTy" + "/view"]
-        lines += [json.dumps(f"資料夾：{value}"), json.dumps(f"「{value}」"), f"next%253D{value}", f"\x1b[31m{value}\x1b[0m",
+        lines += [f"\\x3d{value}", str(f"夾{value}".encode()), json.dumps(f"資料夾：{value}"), json.dumps(f"「{value}」"), f"next%253D{value}", f"\x1b[31m{value}\x1b[0m",
                   "https://docs.google.com/document/d/e/" + value + "/pub", f"id\\u003d{value}"]
         for line in lines:
             with self.subTest(line=line.replace(value, "<id>")):
@@ -161,7 +161,13 @@ class GuardTest(unittest.TestCase):
                   "e.yaml": "owner_words: |\n  原話", "f.json": '{"ownerWords": "原話"}', "g.json": '{"owner_words_verbatim": "原話"}',
                   "h/OWNER-RULINGS.md": "原話", "h/rulings-20261222.md": "原話", "h/owner_rulings.jsonl": "{}", "i.json": '{"ownerRuling": "照原話做"}',
                   "j.json": json.dumps({"owner_ruling": "照原話做"}), "k.yml": "owner_words: 原話", "l.yml": "- owner_words:\n  - 原話",
-                  "m.py": "owner_words = '原話'", "n.json": '{"owner_words": {"text": "原話"}}', "o.json": '{"owner_words":\n "原話"}'}
+                  "m.py": "owner_words = '原話'", "n.json": '{"owner_words": {"text": "原話"}}', "o.json": '{"owner_words":\n "原話"}',
+                  "p.json": json.dumps({"owner_ruling": {"at": "2026-12-22", "by": "x", "ruling": "照原話做"}}, ensure_ascii=False),
+                  "q.json": json.dumps({"a": {"owner_ruling": {"at": "2026-12-22", "ruling": "照原話做"}}}, indent=2),
+                  "r.json": json.dumps({"owner_words": ["a", "原話"]}, ensure_ascii=False, indent=2), "s.yml": "owner_ruling: 照原話做",
+                  "t.json": '{\n  "owner_ruling":\n  "照原話做"\n}', "u.md": "---\nowner_words: |\n  原話\n---", "v.md": "owner_words: 原話",
+                  "w.yml": "x:\n  owner_words:\n  - id: 1\n    text: 原話", "x.py": 'OWNER_WORDS = """\n原話\n"""', "y.json": '{\\"owner_words\\": \\"原話\\"}',
+                  "z.mjs": "const c = { ownerWords: `原話` }"}
         for name, text in shapes.items():
             with self.subTest(name=name):
                 self.commit({name: text + "\n"})
@@ -171,14 +177,31 @@ class GuardTest(unittest.TestCase):
     def test_ruling_fields_without_text_pass(self):
         self.commit({"a.json": json.dumps({"owner_words": "（無）", "ownerRuling": "R075", "owner_words_verbatim": True}),
                      "b.yml": "owner_words: null\nowner_words: true  # flag\n", "c.mjs": "if (x.owner_words === '（無）') y = { owner_words: z }\n",
-                     "d.schema.json": '{"owner_words": {"type": "string"}}\n', "docs/rulings.md": "怎麼寫裁示\n"})
+                     "d.schema.json": '{"owner_words": {"type": "string", "description": "本人原話"}}\n', "docs/rulings.md": "怎麼寫裁示\n",
+                     "e.py": 'OWNER_WORDS = "owner_words"\nowner_words = [x for x in rows]\ndef f(owner_words: str, name="中文"): pass\nfail("缺 owner_words：不可為空")\n',
+                     "f.yml": 'owner_words: ""\nnext: 中文\nowner_words: "（無）"\nowner_words:\nother: 中文\nowner_ruling: 75  # 中文說明\n',
+                     "g.json": '{"owner_ruling": 75, "title": "中文"}\n{"owner_words": null,\n "title": "中文"}\n{"owner_words": [], "x": ["中文"]}\n'})
         self.check(False)
+
+    def test_ruling_is_known_by_its_value(self):
+        self.base = self.commit({"a.json": json.dumps({"owner_words": "原話", "n": 1}, ensure_ascii=False)})
+        self.commit({"a.json": json.dumps({"n": 2, "owner_words": "原話"}, ensure_ascii=False, indent=4)})
+        self.check(False)
+        self.commit({"a.json": json.dumps({"n": 2, "owner_words": "原話改了"}, ensure_ascii=False, indent=4)})
+        self.check(True, "a.json:3")
 
     def test_ruling_moved_out_of_a_test_folder(self):
         self.base = self.commit({"tests/x.json": '{"owner_words": "原話"}\n'})
         self.git("mv", "tests/x.json", "x.json")
         self.commit({})
         self.check(True, "x.json:1")
+
+    def test_published_form_and_dates_in_names(self):
+        value = "12" + made_up()[2:]
+        self.commit({"a.md": f"https://docs.google.com/forms/d/e/{made_up(56, '1')}/viewform\n"})
+        self.check(False)
+        self.commit({"b.md": f"r/2026-12-22T10-30-{value}.json\n"})
+        self.check(True, "b.md:1")
 
     def test_allow_file(self):
         value, page = made_up(), made_up(33, "1", 9)
@@ -224,6 +247,16 @@ class GuardTest(unittest.TestCase):
         self.git("push", "-q", "--no-verify", "origin", "main")
         self.commit({"b.md": "fine\n"})
         self.git("push", "-q", url, "main")
+
+    def test_public_branch_name_and_secret_in_url(self):
+        self.hook()
+        value = made_up()
+        self.git("push", "-q", "--no-verify", "origin", f"main:refs/heads/x-{value}")
+        self.commit({"b.md": "fine\n"})
+        self.git("push", "-q", "origin", f"main:refs/heads/x-{value}")
+        proc = subprocess.run([sys.executable, "-I", "-B", str(GUARD), "pre-push", "http://s3cret@127.0.0.1:1/x"], cwd=self.repo,
+                              input="", capture_output=True, text=True)
+        self.assertEqual((proc.returncode, "s3cret" in proc.stderr), (1, False), proc.stderr)
 
     def test_only_the_remote_knows_what_is_public(self):
         self.hook()
