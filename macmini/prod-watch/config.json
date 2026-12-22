@@ -382,6 +382,39 @@
         }
       ]
     },
+    "auto_clean_extra": [
+      {
+        "name": "jcv-projects",
+        "enabled": true,
+        "dry_run": true,
+        "max_seconds": 60,
+        "trigger": {
+          "volume": "jcv-projects",
+          "free_below_gib": 45.0,
+          "stop_at_free_gib": 70.0
+        },
+        "receipts": "~/Library/Logs/jiucai-disk-watch/auto-clean-jcv-projects.jsonl",
+        "rules": [
+          {
+            "name": "cbm-old",
+            "kind": "stale_children",
+            "path": "/Volumes/JCV-Projects/cache/codebase-memory-mcp",
+            "min_idle_hours": 168,
+            "include": [
+              "[!_]*.db",
+              "[!_]*.db-*",
+              "[!_]*.db.stage.*"
+            ]
+          },
+          {
+            "name": "worker-tmp-old",
+            "kind": "cache_children",
+            "path": "/Volumes/JCV-Projects/cache/tmp",
+            "min_idle_hours": 72
+          }
+        ]
+      }
+    ],
     "growth_watch": {
       "enabled": true,
       "roots": [

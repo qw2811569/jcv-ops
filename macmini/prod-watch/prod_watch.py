@@ -67,7 +67,8 @@ SCAN_DENY = (
 )
 AUTO_CLEAN_ALLOW = (
     "~/.npm", "~/.bun", "~/.cache", "~/Library/Caches", "/private/tmp/claude-501",
-    "/Volumes/JCV-Projects/app/.worktrees", "/Volumes/JCV-Projects/cache",
+    "/Volumes/JCV-Projects/app/.worktrees", "/Volumes/JCV-Projects/cache/codebase-memory-mcp",
+    "/Volumes/JCV-Projects/cache/tmp",
 )
 AUTO_CLEAN_DENY = (
     "~/Library/Application Support", "~/Pictures", "~/Documents", "~/Desktop", "~/Downloads",
@@ -587,7 +588,7 @@ def _issues_from_active(prev_active_issues, exclude_keys=("hygiene:scan_stale", 
     if not isinstance(prev_active_issues, dict):
         return out
     for key in sorted(prev_active_issues.keys()):
-        if not isinstance(key, str) or not key.startswith("hygiene:") or key in exclude_keys:
+        if not isinstance(key, str) or not key.startswith("hygiene:") or key in exclude_keys or key.startswith("hygiene:auto_clean:"):
             continue
         info = prev_active_issues.get(key)
         if isinstance(info, dict):
@@ -1506,9 +1507,13 @@ def _read_auto_clean_state(path, signature):
 
 
 def _auto_clean(config, state_dir, now, monotonic_fn=time.monotonic, statvfs_fn=os.statvfs,
-                ismount_fn=os.path.ismount, plan=False, blocked=None):
+                ismount_fn=os.path.ismount, plan=False, blocked=None, extra_cfg=None):
     hygiene = config.get("hygiene") or {}
-    cfg = hygiene.get("auto_clean")
+    cfg = hygiene.get("auto_clean") if extra_cfg is None else extra_cfg
+    tag = cfg.get("name") if extra_cfg is not None and isinstance(cfg, dict) else None
+    valid_tag = isinstance(tag, str) and bool(re.fullmatch(r"[a-zA-Z0-9._-]{1,64}", tag))
+    suffix = "" if extra_cfg is None else f":{tag if valid_tag else 'extra'}"
+    state_name = f"auto-clean-state-{tag}.json" if extra_cfg is not None and valid_tag else "auto-clean-state.json"
     report = {"enabled": False, "dry_run": False, "timed_out": False, "rules": [], "errors": [], "error_count": 0}
     if plan:
         report["candidates"] = []
@@ -1518,8 +1523,11 @@ def _auto_clean(config, state_dir, now, monotonic_fn=time.monotonic, statvfs_fn=
 
     config_errors = []
     low = 0
+    volume = None
     report["enabled"] = True
     try:
+        if extra_cfg is not None and not valid_tag:
+            raise ValueError("auto_clean_extra entry requires a valid name")
         if not isinstance(cfg, dict) or type(cfg.get("enabled")) is not bool or type(cfg.get("dry_run", False)) is not bool:
             raise ValueError("auto_clean requires boolean enabled and dry_run")
         if not shutil.rmtree.avoids_symlink_attacks:
@@ -1554,7 +1562,7 @@ def _auto_clean(config, state_dir, now, monotonic_fn=time.monotonic, statvfs_fn=
         def check_time():
             _check_deadline(monotonic_fn, deadline)
 
-        cooldown_path = state_dir / "auto-clean-state.json" if not plan else None
+        cooldown_path = state_dir / state_name if not plan else None
         cooldowns = {}
         deferred = {}
         signature = _hygiene_config_hash({"rules": cfg["rules"]}) if rules else None
@@ -1695,11 +1703,12 @@ def _auto_clean(config, state_dir, now, monotonic_fn=time.monotonic, statvfs_fn=
     report["error_count"] += len(config_errors) + sum(row["error_count"] for row in report["rules"])
     report["errors"] = (config_errors + runtime_errors)[:MAX_HYGIENE_ERRORS]
     if not plan:
+        vol_label = "內碟" if extra_cfg is None or not volume or volume.get("name") == "data" else f"磁碟 {volume['name']}"
         if runtime_errors:
-            issues.append(make_issue("hygiene:auto_clean_error", "hygiene",
+            issues.append(make_issue(f"hygiene:auto_clean_error{suffix}", "hygiene",
                                      f"自動清執行錯誤：{runtime_errors[0]}", "；".join(runtime_errors)))
         if config_errors:
-            issues.append(make_issue("hygiene:auto_clean_config_error", "hygiene",
+            issues.append(make_issue(f"hygiene:auto_clean_config_error{suffix}", "hygiene",
                                      "自動清設定錯誤", "；".join(config_errors)))
         rows = [row for row in report["rules"] if row["items"] or row.get("partial_items")]
         if rows and not report["dry_run"]:
@@ -1708,8 +1717,8 @@ def _auto_clean(config, state_dir, now, monotonic_fn=time.monotonic, statvfs_fn=
             after = report["free_after_gib"]
             ending = f"現在剩 {after:.1f} GiB" if after is not None else "清理後無法讀取剩餘空間"
             issue = make_issue(
-                "hygiene:auto_clean", "hygiene",
-                f"內碟剩 {report['free_before_gib']:.1f} GiB，自動清掉 {total:.1f} GiB（{sizes}），{ending}",
+                f"hygiene:auto_clean{suffix}", "hygiene",
+                f"{vol_label}剩 {report['free_before_gib']:.1f} GiB，自動清掉 {total:.1f} GiB（{sizes}），{ending}",
                 "清理大小按已分配區塊估計。實際可用空間以 statvfs 為準。",
             )
             issue["severity"] = "info"
@@ -1717,30 +1726,66 @@ def _auto_clean(config, state_dir, now, monotonic_fn=time.monotonic, statvfs_fn=
         after = report.get("free_after_gib")
         if not report["dry_run"] and after is not None and after < low:
             issues.append(make_issue(
-                "hygiene:auto_clean_insufficient", "hygiene",
-                f"自動清檢查後，內碟可用空間仍只有 {report['free_after_gib']:.1f} GiB（門檻 {low:g} GiB）",
+                f"hygiene:auto_clean_insufficient{suffix}", "hygiene",
+                f"自動清檢查後，{vol_label}可用空間仍只有 {report['free_after_gib']:.1f} GiB（門檻 {low:g} GiB）",
                 "等待下一輪可清理項目或人工處理。",
             ))
     return report, issues
 
 
 def _clean_pass(config, state_dir, now, monotonic_fn=time.monotonic, statvfs_fn=os.statvfs,
-                ismount_fn=os.path.ismount, plan=False, blocked=None):
-    cfg = (config.get("hygiene") or {}).get("auto_clean")
+                ismount_fn=os.path.ismount, plan=False, blocked=None, extra_cfg=None):
+    cfg = (config.get("hygiene") or {}).get("auto_clean") if extra_cfg is None else extra_cfg
+    tag = cfg.get("name") if extra_cfg is not None and isinstance(cfg, dict) else None
+    suffix = f":{tag}" if isinstance(tag, str) and re.fullmatch(r"[a-zA-Z0-9._-]{1,64}", tag) else (":extra" if extra_cfg is not None else "")
     try:
         seconds = _nonnegative_number(cfg.get("max_seconds", 20))
     except (AttributeError, ValueError, OverflowError):
         seconds = 0  # Let _auto_clean report the existing config error.
     try:
         return _run_scan(_auto_clean, seconds, config=config, state_dir=state_dir, now=now,
-                         monotonic_fn=monotonic_fn, statvfs_fn=statvfs_fn, ismount_fn=ismount_fn, plan=plan, blocked=blocked)
+                         monotonic_fn=monotonic_fn, statvfs_fn=statvfs_fn, ismount_fn=ismount_fn,
+                         plan=plan, blocked=blocked, extra_cfg=extra_cfg)
     except _ScanFailed as exc:
         report = {"timed_out": exc.timed_out, "errors": [str(exc)], "error_count": 1, "rules": []}
         if exc.timed_out and exc.partial.get("rule") and exc.partial.get("path"):
             report["blocked"] = exc.partial
         if plan:
             return dict(report, candidates=[]), []
-        return report, [make_issue("hygiene:auto_clean_error", "hygiene", "自動清未完成", str(exc))]
+        return report, [make_issue(f"hygiene:auto_clean_error{suffix}", "hygiene", "自動清未完成", str(exc))]
+
+
+def _clean_extra_passes(config, state_dir, now, monotonic_fn=time.monotonic, statvfs_fn=os.statvfs,
+                        ismount_fn=os.path.ismount, plan=False, blocked_map=None):
+    hygiene = config.get("hygiene") or {}
+    raw = hygiene.get("auto_clean_extra")
+    if raw is None or hygiene.get("enabled") is False:
+        return None, []
+    if not isinstance(raw, list):
+        msg = "auto_clean_extra: config_error (expected a list)"
+        return [{"enabled": True, "timed_out": False, "errors": [msg], "error_count": 1, "rules": []}], (
+            [] if plan else [make_issue("hygiene:auto_clean_config_error:extra", "hygiene", "自動清設定錯誤", msg)]
+        )
+    reports, issues, seen = [], [], set()
+    for item in raw:
+        name = item.get("name") if isinstance(item, dict) else None
+        valid_name = isinstance(name, str) and bool(re.fullmatch(r"[a-zA-Z0-9._-]{1,64}", name))
+        if valid_name and name in seen:
+            msg = f"auto_clean_extra:{name}: config_error (duplicate name)"
+            reports.append({"name": name, "enabled": True, "timed_out": False, "errors": [msg], "error_count": 1, "rules": []})
+            if not plan:
+                issues.append(make_issue(f"hygiene:auto_clean_config_error:{name}", "hygiene", "自動清設定錯誤", msg))
+            continue
+        if valid_name:
+            seen.add(name)
+        rep, iss = _clean_pass(config, state_dir, now, monotonic_fn, statvfs_fn, ismount_fn,
+                               plan=plan, blocked=(blocked_map or {}).get(name) if valid_name else None, extra_cfg=item)
+        if rep is not None:
+            if valid_name:
+                rep["name"] = name
+            reports.append(rep)
+        issues.extend(iss)
+    return reports, issues
 
 
 def _growth_ignored(path, ignores):
@@ -2143,6 +2188,13 @@ def check_hygiene(
         auto_report, auto_issues = _clean_pass(
             config, state_dir, now, monotonic_fn, statvfs_fn, ismount_fn, blocked=blocked,
         )
+    extra_reports, extra_issues = None, []
+    if not check_only and hygiene_cfg.get("auto_clean_extra") is not None:
+        extra_blocked = prev_state.get("auto_blocked_extra") if same_config else None
+        extra_reports, extra_issues = _clean_extra_passes(
+            config, state_dir, now, monotonic_fn, statvfs_fn, ismount_fn, blocked_map=extra_blocked,
+        )
+        auto_issues.extend(extra_issues)
     start_mono = monotonic_fn() if hygiene_cfg.get("growth_watch") else None
     previous_growth = (prev_state or {}).get("growth_watch")
     growth_limit = start_mono + max_seconds if start_mono is not None else None
@@ -2178,8 +2230,15 @@ def check_hygiene(
                 state["auto_blocked"] = auto_report["blocked"]
             else:
                 state.pop("auto_blocked", None)
+        new_extra_blocked = {r["name"]: r["blocked"] for r in (extra_reports or []) if r.get("name") and r.get("blocked")}
+        if not check_only and new_extra_blocked != ((prev_state or {}).get("auto_blocked_extra") or {}):
+            state = dict(prev_state) if state is None else state
+            if new_extra_blocked:
+                state["auto_blocked_extra"] = new_extra_blocked
+            else:
+                state.pop("auto_blocked_extra", None)
         for issue in auto_issues:
-            if issue["key"] == "hygiene:auto_clean_insufficient":
+            if issue["key"] == "hygiene:auto_clean_insufficient" or issue["key"].startswith("hygiene:auto_clean_insufficient:"):
                 sources = "；".join(
                     f"{item['growth_path']} +{_format_size_bytes(item['growth_bytes'])}" for item in growth_issues[:3] if "growth_path" in item
                 )
@@ -2187,6 +2246,8 @@ def check_hygiene(
         report = dict(report)
         if auto_report is not None:
             report["auto_clean"] = auto_report
+        if extra_reports is not None:
+            report["auto_clean_extra"] = extra_reports
         if growth_report is not None:
             report["growth_watch"] = growth_report
         return report, issues + auto_issues + growth_issues, state, skipped
@@ -3402,7 +3463,7 @@ def evaluate_notifications(
     alerts_to_send = []
     for issue in current_issues:
         key = issue["key"]
-        if key == "hygiene:auto_clean":
+        if key == "hygiene:auto_clean" or key.startswith("hygiene:auto_clean:"):
             alerts_to_send.append(issue)
             continue
         is_hygiene = isinstance(key, str) and key.startswith("hygiene:")
@@ -3427,7 +3488,7 @@ def evaluate_notifications(
     recoveries_to_send = []
     now_iso = format_iso_utc(now)
     for key, info in prev_active.items():
-        if key != "hygiene:auto_clean" and key not in current_keys and info.get("last_notified_utc") is not None:
+        if key != "hygiene:auto_clean" and not key.startswith("hygiene:auto_clean:") and key not in current_keys and info.get("last_notified_utc") is not None:
             recoveries_to_send.append(
                 {
                     "key": key,
@@ -3448,7 +3509,7 @@ def evaluate_notifications(
         key = recovery["key"]
         if key.startswith("hygiene:growth:"):
             recovery["summary"] = "白名單外成長告警已解除"
-        elif key == "hygiene:auto_clean_insufficient":
+        elif key == "hygiene:auto_clean_insufficient" or key.startswith("hygiene:auto_clean_insufficient:"):
             recovery["summary"] = "自動清後可用空間不足的告警已解除"
     return ([_worker_temp_notification(item) for item in alerts_to_send],
             [_worker_temp_notification(item, recovered=True) for item in recoveries_to_send])
@@ -5048,6 +5109,9 @@ def run_once(
         unmeasured.add("disk:data:codex_growth")
     if (hygiene_report or {}).get("auto_clean", {}).get("timed_out"):
         unmeasured.add("hygiene:auto_clean_insufficient")
+    for extra in (hygiene_report or {}).get("auto_clean_extra") or []:
+        if extra.get("timed_out") and extra.get("name"):
+            unmeasured.add(f"hygiene:auto_clean_insufficient:{extra['name']}")
 
     alerting_cfg = config.get("alerting", {})
     throttle_seconds = float(alerting_cfg.get("throttle_seconds", 21600))
@@ -5221,7 +5285,7 @@ def run_once(
             "unexpected_repos": len(hygiene_report.get("repos", {}).get("unexpected", [])),
             "known_repos": len(hygiene_report.get("repos", {}).get("known", [])),
         }
-        for name in ("auto_clean", "growth_watch", "skipped_paths", "timed_out", "last_path"):
+        for name in ("auto_clean", "auto_clean_extra", "growth_watch", "skipped_paths", "timed_out", "last_path"):
             if name in hygiene_report:
                 run_result["hygiene"][name] = hygiene_report[name]
     if ws_run_report is not None:
@@ -5301,6 +5365,9 @@ def main(argv=None):
     config = load_config(args.config)
     if args.auto_clean_plan:
         report, _ = _clean_pass(config, None, utc_now(), plan=True)
+        extra_reports, _ = _clean_extra_passes(config, None, utc_now(), plan=True)
+        if extra_reports is not None:
+            report["extra"] = extra_reports
         print(json.dumps(report, ensure_ascii=True))
         return 0
     if args.trend:
