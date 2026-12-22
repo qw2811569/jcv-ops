@@ -55,8 +55,9 @@ class GridTests(unittest.TestCase):
         self.assertEqual(wed["1"]["status"], "not_due")
         self.assertEqual(wed["8"]["status"], "not_applicable")
         self.assertEqual(fri["4"]["status"], "not_applicable")
-        self.assertEqual(fri["11"]["status"], "undefined")
-        self.assertEqual(fri["11"]["reason"], "還沒有自動產出")
+        self.assertEqual(fri["11"]["status"], "missing")
+        self.assertEqual(fri["11"]["deadline"], at("18T19:15").isoformat())
+        self.assertEqual(self.grid(deadlines={"11": pc.PENDING})["ep84"]["cells"]["11"]["status"], "undefined")
         self.assertEqual(fri["9"]["deadline"], at("18T18:35").isoformat())
         self.assertEqual(wed["3"]["deadline"], at("23T18:30").isoformat())
         self.assertEqual(fri["3"]["deadline"], at("18T18:30").isoformat())
@@ -381,7 +382,8 @@ class GridTests(unittest.TestCase):
         for word in ("晚 2 分鐘", "檔案已經有了", path, "2026-12-23 18:31:01", "期限 2026-12-23 18:30"):
             self.assertIn(word, late)
         self.assertNotIn("缺", late)
-        self.assertFalse(any("第 11 項" in line for line in lines))
+        settlement = next(line for line in lines if "第 11 項" in line)
+        self.assertIn("EP84 第 11 項 開獎自動入帳 缺件 ep82/research-mainline-shadow-settlement.json", settlement)
         for ep in ("EP83", "EP84"):
             for index in range(15, 19):
                 missing = next(line for line in lines if f"{ep} 第 {index} 項" in line)
@@ -464,10 +466,45 @@ class GridTests(unittest.TestCase):
             self.assertEqual(self.grid()["ep83"]["cells"]["2"]["status"], "missing")
         self.write("ep83/editorial-intake.postclose-delta.json", {
             "market_delta": {"rows": [{"market": "demo", "date": "2026-12-23", "index_close": 1}]}})
-        self.write("ep84/reveal-daily.json", {"series": {"demo": [], "status": "ok"}})
-        cells = self.grid(deadlines={"11": "0 16:30"})
-        self.assertEqual(cells["ep83"]["cells"]["2"]["status"], "ok")
-        self.assertEqual(cells["ep84"]["cells"]["11"]["status"], "missing")
+        self.assertEqual(self.grid()["ep83"]["cells"]["2"]["status"], "ok")
+
+    def test_friday_settlement_belongs_to_the_previous_friday(self):
+        good = {"contract_version": "research-mainline-shadow-settlement-v1", "episode": "ep82",
+                "status": "CLOSED_CASH", "settled_at": "2026-12-25T08:31:00.123Z"}
+        path = "ep82/research-mainline-shadow-settlement.json"
+
+        def cell(stamp="26T12:01"):
+            return self.grid(stamp)["ep84"]["cells"]["11"]
+
+        self.assertEqual((cell("25T19:14")["status"], cell()["status"]), ("not_due", "missing"))
+        self.assertEqual(cell()["path"], path)
+        # Another episode, the retired daily file and a list without a result do not count.
+        self.write("ep84/reveal-daily.json", {"series": {"demo": [{"date": "2026-12-25", "open": 1, "close": 1}]}})
+        for change in ({"episode": "ep84"}, {"status": ""}, {"status": "RUNNING"}, {"settled_at": None}, {"contract_version": "issuance-v1"}):
+            self.write(path, {**good, **change})
+            self.assertEqual(cell()["status"], "missing", change)
+        self.write(path, good)
+        self.assertEqual((cell()["status"], cell()["produced_at"]), ("ok", "2026-12-25T16:31:00.123000+08:00"))
+        self.write(path, {**good, "settled_at": "2026-12-25T11:15:01Z"})
+        self.assertEqual(cell()["status"], "late")
+        self.assertEqual(self.grid()["ep83"]["cells"]["11"]["status"], "not_applicable")
+        # A week without a list was recorded on Saturday. It must not make Friday look settled.
+        self.write(path, {**good, "status": "MISSED_ISSUANCE", "settled_at": "2026-12-20T04:42:00Z"})
+        for stamp in ("25T10:00", "26T12:01"):
+            missed = cell(stamp)
+            self.assertEqual((missed["status"], missed["produced_at"], missed["deadline"]), ("not_applicable", None, None))
+            self.assertIn("沒有名單", missed["reason"])
+        # Order in the registry and a cancelled Friday do not matter.
+        self.registry["episodes"]["ep183"] = {"air_date": "2026-12-18", "slot_type": "fri", "status": "cancelled"}
+        for _ in range(2):
+            self.write("episode-registry.json", self.registry)
+            self.assertEqual(cell()["path"], path)
+            self.registry["episodes"] = dict(reversed(self.registry["episodes"].items()))
+        self.write("episode-registry.json", self.registry)
+        self.assertEqual(cell()["path"], path)
+
+    def test_first_friday_of_the_registry_has_no_settlement(self):
+        self.assertEqual(self.grid()["ep82"]["cells"]["11"]["status"], "missing")
 
     def test_checker_alert_keys_distinguish_causes_episodes_and_baseline(self):
         state = {"sent": {}, "baseline": 82}

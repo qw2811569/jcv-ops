@@ -562,7 +562,7 @@ PY
 
 靜默期間不消耗通知。開啟後第一輪會彙報 EP83 起仍未解決的預檢缺件、遲到及已連續兩輪的收件核對錯誤，可能包含安裝前的集數。基準期 EP77–82 仍不通知。
 
-每輪在獨立子程序檢查 EP77 起到台北明天的實際產出，上限 60 秒加 2 秒回傳時間。正式根唯讀。外部設定未指定 `produce_check` 時預設啟用。期限表見 `produce_check.py` 的 `ITEMS`。`produce_check.deadlines` 採相對播出日的「日數 HH:MM」，可覆寫 `10`、`10_final`、`11`、`13`。若外部設定曾複製舊版預設值，換版時須核對並移除過時的覆寫。第 11 項預設 `pending_definition`，顯示「還沒有自動產出」，暫不通知。
+每輪在獨立子程序檢查 EP77 起到台北明天的實際產出，上限 60 秒加 2 秒回傳時間。正式根唯讀。外部設定未指定 `produce_check` 時預設啟用。期限表見 `produce_check.py` 的 `ITEMS`。`produce_check.deadlines` 採相對播出日的「日數 HH:MM」，可覆寫 `10`、`10_final`、`11`、`13`。若外部設定曾複製舊版預設值，換版時須核對並移除過時的覆寫。第 11 項看前一個週五那集資料夾裡的 `research-mainline-shadow-settlement.json`，由週五選股排程結算後寫入，時間用 `settled_at`，期限 19:15。前一週是 `MISSED_ISSUANCE`（沒有名單）時顯示不適用，因為那份記錄是週六漏發流程寫的，不能證明週五有結算。
 
 - `state_dir/grid.json` 以 `episodes.epN.cells` 儲存各項，路徑見報告的 `produce_check.path`。時間優先用產出內容，其次用 mtime。第 12 項看首份完整收稿。第 13 項的收件紀錄每輪重寫，驗過大小與 SHA 後用 `card-data.json` 的 mtime。第 14 項核對最新完整稿，版號、稿件 SHA 或收件期限改變就重新判定。
 - 每集每格保留第一次在期限內合格的時間和 SHA，未到期仍顯示 `not_due`。改寫後在 `current` 列現檔資料。每輪重驗現檔，檔案遺失或已不合格仍報缺。基準期沒有準時證據、只剩過期的 mtime 或定稿時間時，列為 `undefined`，原因為「有檔案，時間無法確認」。有明確產出時間的遲到仍列為 `late`。
