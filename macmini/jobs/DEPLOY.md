@@ -81,6 +81,9 @@
    ```bash
    cp /Volumes/JCV-Projects/runtime/jcv-ops/macmini/jobs/auto-transcript/local.jcv.auto-transcript.plist.template \
       ~/Library/LaunchAgents/local.jcv.auto-transcript.plist
+   # 本庫公開，收件匣資料夾 ID 不寫進範本；沒設定時程式會直接報錯停下
+   plutil -replace EnvironmentVariables.JCV_DRIVE_INBOX_ID -string '<收件匣資料夾 ID>' \
+      ~/Library/LaunchAgents/local.jcv.auto-transcript.plist
    plutil -lint ~/Library/LaunchAgents/local.jcv.auto-transcript.plist
    ```
 3. **單機記憶體與離線模型實測（建議在非錄音日執行）**：

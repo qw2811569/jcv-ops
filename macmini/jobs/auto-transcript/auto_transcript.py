@@ -38,7 +38,6 @@ from drive_upload import DriveStop, upload_files_ignore_existing
 DEFAULT_FEED_URL = "https://feed.firstory.me/rss/user/cmmlxzdca1gpj01y9fau407u4"
 DEFAULT_PODCAST_DIR = "/Volumes/JCV-Projects/runtime/jcv-podcast/podcast"
 DEFAULT_STATE_DIR = "/Volumes/JCV-Projects/runtime/jcv-ops/state/auto-transcript"
-DEFAULT_INBOX_FOLDER_ID = "1yA7vujHM3gEFxxR0d3P0OROc8j9doVuJ"
 DEFAULT_ASR_MODEL = "large-v3"
 DEFAULT_WHISPER_PYTHON = "/Users/chenkuichen/.whisper-venv/bin/python"
 _OPENCC_PY_SCRIPT = (
@@ -569,7 +568,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--state-dir", default=os.environ.get("JCV_OPS_STATE_DIR", DEFAULT_STATE_DIR))
     parser.add_argument("--out-dir", default=os.environ.get("JCV_TRANSCRIPT_OUT_DIR", ""))
     parser.add_argument("--audio-dir", default=os.environ.get("JCV_TRANSCRIPT_AUDIO_DIR", ""))
-    parser.add_argument("--drive-folder-id", default=os.environ.get("JCV_DRIVE_INBOX_ID", DEFAULT_INBOX_FOLDER_ID))
+    parser.add_argument("--drive-folder-id", default=os.environ.get("JCV_DRIVE_INBOX_ID", ""))
     parser.add_argument("--whisper-python", default=os.environ.get("JCV_WHISPER_PYTHON", DEFAULT_WHISPER_PYTHON))
     parser.add_argument("--node-bin", default=os.environ.get("JCV_NODE_BIN", shutil.which("node") or ""))
     parser.add_argument(
@@ -585,6 +584,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--skip-opencc", action="store_true")
     parser.add_argument("--now-iso", default="", help="ISO-8601 timestamp override for tests")
     args = parser.parse_args(argv)
+    if not args.drive_folder_id:
+        parser.error("--drive-folder-id or JCV_DRIVE_INBOX_ID is required")
 
     state_dir = Path(args.state_dir)
     out_dir = Path(args.out_dir) if args.out_dir else (state_dir / "out")
