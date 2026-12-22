@@ -2,6 +2,7 @@
 
 A push is already public, so the pre-push hook is the real gate and CI is the backstop.
 Every commit is read, not just the final diff: text added and removed again stays in history.
+File names, file contents, commit and tag messages and ref names count; packed files (zip, docx) are not opened.
 Findings name the place and a short hash, never the value itself.
 
   public_guard.py range BASE HEAD       check the commits in BASE..HEAD (CI)
@@ -18,104 +19,170 @@ import re
 import subprocess
 import sys
 
-ZERO = re.compile(r"0+\Z")
-EDGE = r"A-Za-z0-9_-"
-# File and folder IDs have 33 characters, native Docs 44, old folders 28 (0B...).
-BARE_ID = re.compile(rf"(?<![{EDGE}])(?:1[{EDGE}]{{32}}|1[{EDGE}]{{43}}|0B[{EDGE}]{{26}})(?![{EDGE}])")
-LINK_ID = re.compile(rf"(?:drive|docs|drive\.usercontent)\.google\.com/[^\s\"'<>]*?(?:/d/|/folders/|[?&]id=)([{EDGE}]{{19,}})")
+EDGE = "A-Za-z0-9_-"
+# File and folder IDs have 33 characters, native Docs 44, old folders 28 (0B...). A name may touch one with - or _.
+BARE_ID = re.compile(rf"(?:(?<![{EDGE}])|(?<=[_-]))(?=(1[{EDGE}]{{43}}|1[{EDGE}]{{32}}|0B[{EDGE}]{{26}})(?:[_-]|(?![{EDGE}])))")
+LINK_ID = re.compile(rf"(?:drive|docs|drive\.usercontent)\.google\.com/[^\s\"'<>]{{0,300}}?(?:/d/|/folders/|[?&]id=)([{EDGE}]{{19,}})")
+BASE64 = re.compile(r"[A-Za-z0-9+/]{120,}")
+ESCAPE = re.compile(r"\\[nrt]|\\/|%[0-9A-Fa-f]{2}|&amp;")
 SYNTHETIC = re.compile(r"test|fake|example|dummy|fixture|synthetic|sample|placeholder|xxxx", re.I)
-RULING_FILE = re.compile(r"(?:^|/)owner-rulings\.jsonl\Z")
-RULING_KEY = re.compile(r'\\?"(?:owner_words|owner_statement|owner_verbatim)\\?"\s*:\s*\\?"(?!（無）|\\?")')
+RULING_FILE = re.compile(r"owner-rulings?[^/]*\.(?:jsonl?|ya?ml)\Z")
+RULING_KEY = re.compile(r"""(?ix) (?:owner_?words\w*|verbatim_owner_words|owner_?statement|owner_?verbatim|user_?quote)
+                            \\?["']? \s*:\s* (?: \[\s*\Z | \[?\s*\\?["'] (?!（無）|\\?["']) | [|>][+-]?\s*\Z )""")
 TEST_FILE = re.compile(r"(?:^|/)(?:tests?|__tests__|fixtures?)/|[._-]test\.|(?:^|/)test_[^/]*\Z")
 LOCK_FILE = re.compile(r"(?:^|/)(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock)\Z")
-HUNK = re.compile(r"(@@+) .*?\+([0-9]+)(?:,[0-9]+)? @@")
-MARK = "\x01commit "
+HINT = re.compile(rf"1[{EDGE}]{{32}}|0B[{EDGE}]{{26}}|google\.com|owner|user_?quote", re.I)
 
 
-def git(*args):
-    proc = subprocess.run(["git", *args], capture_output=True)
+def git(*args, stdin=b""):
+    proc = subprocess.run(["git", "--no-replace-objects", *args], input=stdin, capture_output=True)
     if proc.returncode:
         raise RuntimeError("git " + args[0] + " failed: " + proc.stderr.decode("utf-8", "replace").strip()[:300])
     return proc.stdout.decode("utf-8", "replace")
 
 
-def looks_real(value):
-    return (len(set(value)) >= 12 and re.search("[a-z]", value) and re.search("[A-Z]", value)
-            and re.search("[0-9]", value[1:]) and not SYNTHETIC.search(value))
+class Objects:
+    """Read raw objects, so attributes, encodings and diff settings cannot hide anything."""
+
+    def __init__(self):
+        self.proc = subprocess.Popen(["git", "--no-replace-objects", "cat-file", "--batch"],
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+
+    def read(self, name):
+        self.proc.stdin.write(name.encode() + b"\n")
+        self.proc.stdin.flush()
+        header = self.proc.stdout.readline().split()
+        if len(header) != 3:
+            return "missing", ""
+        data = self.proc.stdout.read(int(header[2]) + 1)
+        # Without NUL bytes the ASCII parts of UTF-16 text read like any other text.
+        return header[1].decode(), data[:-1].replace(b"\0", b"").decode("utf-8", "replace")
+
+    def close(self):
+        self.proc.communicate()
 
 
 def ids(text):
-    found = {m.group() for m in BARE_ID.finditer(text) if looks_real(m.group())}
-    return found | {m.group(1) for m in LINK_ID.finditer(text) if looks_real(m.group(1))}
+    text = ESCAPE.sub(lambda m: {"\\/": "/", "&amp;": "&", "%2f": "/", "%3d": "=", "%3f": "?", "%26": "&"}.get(m[0].lower(), " "), text)
+    found = {m[1] for m in LINK_ID.finditer(text) if len(set(m[1])) >= 12}
+    for match in BARE_ID.finditer(BASE64.sub(" ", text)):
+        value = match[1]
+        if (len(set(value)) >= 12 and re.search("[a-z]", value) and re.search("[A-Z]", value)
+                and (re.search("[0-9]", value[1:]) or not re.search("[_-]", value))):
+            found.add(value)
+    return {value for value in found if not SYNTHETIC.search(value)}
 
 
-def scan(log, allowed=frozenset(), third_party=()):
-    """Read `git log -p` text and return (commit, place, rule, short hash) rows."""
-    rows, commit, path, line_no, columns = [], None, None, 0, 0
-    added, removed = [], set()
+def findings(path, text, third_party=()):
+    """Return {(rule, value): line} for one file or message; line 0 is the path itself."""
+    found = {("drive-id", value): 0 for value in ids(path)}
+    ruling_file = RULING_FILE.search(path)
+    if LOCK_FILE.search(path) or not (ruling_file or HINT.search(text)):
+        return found
+    foreign = any(fnmatchcase(path, glob) for glob in third_party)
+    for number, line in enumerate(re.split(r"\r\n|\r|\n", text), 1):
+        for value in () if foreign else ids(line):
+            found.setdefault(("drive-id", value), number)
+        if line.strip() and (ruling_file or RULING_KEY.search(line) and not TEST_FILE.search(path)):
+            found.setdefault(("owner-ruling", line.strip()), number)
+    return found
 
-    def flush():
-        for place, value in added:
+
+def changes(commits):
+    """Return {commit: [{path: (old blob, new blob)} per parent]}."""
+    fields = iter(git("diff-tree", "--stdin", "-r", "-m", "--root", "-z", "--no-renames",
+                      stdin="\n".join(commits).encode() + b"\n").split("\0"))
+    result = {}
+    for field in fields:
+        if field.startswith(":"):
+            old_mode, new_mode, old, new, _ = field[1:].split(" ")
+            result[commit][-1][next(fields)] = (old if old_mode != "160000" else "", new if new_mode != "160000" else "")
+        elif field.strip():
+            commit = field.strip()[:40]
+            result.setdefault(commit, []).append({})
+    return result
+
+
+def check(revisions, tags=(), names=()):
+    top = Path(git("rev-parse", "--show-toplevel").strip())
+    allow = top / ".public-guard-allow"
+    text = allow.read_text(encoding="utf-8", errors="replace") if allow.is_file() else ""
+    allowed = {line.split("#")[0].strip() for line in text.splitlines()} - {""}
+    third_party = sorted(entry[5:] for entry in allowed if entry.startswith("path:"))
+    rows, objects, cache = [], Objects(), {}
+
+    def report(where, place, found):
+        for (rule, value), line in found.items():
             digest = hashlib.sha256(value.encode()).hexdigest()
-            # An ID that the same commit also removes was already public: the line only moved.
-            if value not in removed and digest not in allowed:
-                rows.append((commit, place, "drive-id", digest[:8]))
-        added.clear()
-        removed.clear()
+            if digest not in allowed:
+                for secret in ids(place):
+                    place = place.replace(secret, "<id>")
+                rows.append((where, f"{place}:{line}" if line else place, rule, digest[:8]))
 
-    for line in log.split("\n"):
-        if line.startswith(MARK):
-            flush()
-            commit, path, columns = line[len(MARK):], None, 0
-        elif line.startswith("diff --"):
-            path, columns = None, 0
-        elif columns == 0 and line.startswith("+++ "):
-            name = line[4:].rstrip("\t")
-            path = None if name == "/dev/null" else name[2:] if name.startswith("b/") else name.strip('"')[2:]
-        elif HUNK.match(line):
-            match = HUNK.match(line)
-            columns, line_no = len(match.group(1)) - 1, int(match.group(2))
-        elif columns and line[:1] in ("+", "-", " "):
-            prefix, text = line[:columns], line[columns:]
-            if "-" in prefix:
-                removed.update(ids(text))
-                continue
-            if "+" in prefix and path and not LOCK_FILE.search(path):
-                place = f"{path}:{line_no}"
-                if not any(fnmatchcase(path, glob) for glob in third_party):
-                    added.extend((place, value) for value in ids(text))
-                if RULING_FILE.search(path) or (RULING_KEY.search(text) and not TEST_FILE.search(path)):
-                    digest = hashlib.sha256(text.encode()).hexdigest()
-                    if digest not in allowed:
-                        rows.append((commit, place, "owner-ruling", digest[:8]))
-            line_no += 1
-        elif path is None and commit and not line.startswith(("index ", "--- ", "new ", "deleted ", "old ", "similarity ",
-                                                              "rename ", "copy ", "mode ", "Binary ")):
-            added.extend(("commit message", value) for value in ids(line))
-    flush()
+    def look(path, blob):
+        if not blob.strip("0"):
+            return {}
+        if (path, blob) not in cache:
+            kind, body = objects.read(blob)
+            if kind != "blob":
+                raise RuntimeError(f"cannot read a file of the push ({kind})")
+            cache[path, blob] = findings(path, body, third_party)
+        return cache[path, blob]
+
+    for name in names:
+        report("push", "ref name", findings("", name))
+    for tag in tags:
+        report(tag[:10], "tag message", findings("", objects.read(tag)[1]))
+    lines = [line.split() for line in git("rev-list", "--parents", *revisions).splitlines()] if revisions else []
+    parents = {line[0]: line[1:] for line in lines}
+    diffs = changes(parents) if parents else {}
+    for commit in parents:
+        message = objects.read(commit)[1].partition("\n\n")[2]
+        report(commit[:10], "commit message", findings("", message))
+        sides = diffs.get(commit, [])
+        if len(sides) < max(1, len(parents[commit])):
+            continue  # Nothing changed, or a merge that equals one of its parents.
+        # A merge adds only what differs from every parent.
+        paths = set(sides[0]).intersection(*sides[1:])
+        # Whatever the same commit removes elsewhere was public already: the text only moved.
+        before = {key for side in sides for path in (side if len(sides) == 1 else paths) for key in look(path, side[path][0])}
+        for path in sorted(paths):
+            new = look(path, sides[0][path][1])
+            report(commit[:10], path, {key: line for key, line in new.items() if key not in before})
+    objects.close()
     return rows
 
 
-def check(revisions):
-    top = Path(git("rev-parse", "--show-toplevel").strip())
-    try:
-        text = (top / ".public-guard-allow").read_text(encoding="utf-8")
-    except FileNotFoundError:
-        text = ""
-    entries = {line.split("#")[0].strip() for line in text.splitlines()} - {""}
-    third_party = sorted(entry[5:] for entry in entries if entry.startswith("path:"))
-    log = git("-c", "core.quotepath=false", "log", "-p", "-U0", "--no-color", "--no-ext-diff", "--no-textconv",
-              "--diff-merges=dense-combined", "--src-prefix=a/", "--dst-prefix=b/",
-              "--format=" + MARK.replace("\x01", "%x01") + "%h%n%B", *revisions)
-    return scan(log, entries, third_party)
+def pushed(remote, lines):
+    """Turn the hook's stdin into revisions, tag objects and ref names."""
+    heads, public, tags, names, objects = [], [], [], [], Objects()
+    for line in filter(None, map(str.strip, lines)):
+        fields = line.rsplit(" ", 3)
+        if len(fields) != 4:
+            raise RuntimeError("unexpected hook input")
+        _, new, ref, old = fields
+        if not new.strip("0"):
+            continue
+        names.append(ref)
+        kind, body = objects.read(new)
+        while kind == "tag":
+            tags.append(new)
+            new = body.split("\n", 1)[0].split()[-1]
+            kind, body = objects.read(new)
+        if kind != "commit":
+            raise RuntimeError(f"{ref} points to a {kind}")
+        heads.append(new)
+        if old.strip("0") and objects.read(old)[0] != "missing":
+            public.append(old)
+    objects.close()
+    return ([*heads, "--not", f"--remotes={remote}", *public] if heads else []), tags, names
 
 
 def main(argv):
     if len(argv) == 3 and argv[0] == "range":
         rows = check([f"{argv[1]}..{argv[2]}"])
-    elif len(argv) >= 2 and argv[0] == "pre-push":
-        heads = [fields[1] for fields in map(str.split, sys.stdin) if len(fields) == 4 and not ZERO.match(fields[1])]
-        rows = check([*heads, "--not", f"--remotes={argv[1]}"]) if heads else []
+    elif len(argv) == 2 and argv[0] == "pre-push":
+        rows = check(*pushed(argv[1], sys.stdin))
     else:
         print(__doc__, file=sys.stderr)
         return 2
@@ -131,6 +198,6 @@ def main(argv):
 if __name__ == "__main__":
     try:
         sys.exit(main(sys.argv[1:]))
-    except (RuntimeError, OSError) as error:
+    except (RuntimeError, OSError, ValueError) as error:
         print(f"public-guard: cannot check, push refused ({error})", file=sys.stderr)
         sys.exit(1)
