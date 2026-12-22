@@ -31,6 +31,7 @@ DEFAULT_INBOX_PATH = Path("/Volumes/JCV-Projects/tools/handoff/HA-inbox.md")
 DEFAULT_PROD_CHECKS = Path("/Volumes/JCV-Projects/runtime/jcv-ops/ha-pending/prod-checks.json")
 DEFAULT_PROD_WATCH_STATE = Path("~/Library/Logs/jiucai-disk-watch/prod-watch-state.json")
 PROD_WATCH_ALERT_AGE = timedelta(hours=24)
+PROD_WATCH_FUTURE_SKEW = timedelta(minutes=5)
 PROD_WATCH_INBOX_WINDOW = timedelta(days=7)
 FIX_DATE_MD_RE = re.compile(r"(?<![\d/])(\d{1,2})/(\d{1,2})(?![\d/])")
 FIX_DATE_EXPLICIT_BEFORE_RE = re.compile(r"(?:修好日(?:期)?|修復日(?:期)?)\s*[：:＝=]?\s*$")
@@ -39,6 +40,7 @@ FIX_DATE_ORIG_BEFORE_RE = re.compile(r"原訂\s*$")
 FIX_DATE_CUES = ("修", "解", "清", "處理", "排", "改", "完成", "搬", "關", "目標", "預計", "最晚", "期限", "前", "止")
 FIX_DATE_AFTER_EXCLUDE = ("輪", "份", "項", "個", "格", "頁", "批", "檔", "過", "敗", "次", "天", "筆", "支", "條", "張", "組")
 FIX_DATE_REPLY_BEFORE_RE = re.compile(r"回\s*(?:HA|t\d+|asst-[a-z]+|P\d+)\s*$", re.IGNORECASE)
+OTHER_ALERT_KEY_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]*:[A-Za-z0-9:._-]+")
 PROD_TIMEOUT = 60
 PROD_TOTAL_TIMEOUT = 300
 PROD_STDOUT_LIMIT = 64 * 1024
@@ -1502,7 +1504,7 @@ def _infer_fix_date(entry_dt: datetime, month: int, day: int) -> date | None:
 
 def _extract_fix_date_from_text(text: str, entry_dt: datetime) -> tuple[date, str] | None:
     cleaned = URL_RE.sub(" ", text)
-    tiers: dict[int, list[tuple[date, str]]] = {1: [], 2: [], 3: []}
+    tiers: dict[int, list[tuple[date, str]]] = {1: [], 2: []}
     for match in FIX_DATE_MD_RE.finditer(cleaned):
         start, end = match.start(), match.end()
         before = cleaned[max(0, start - 16) : start]
@@ -1524,11 +1526,41 @@ def _extract_fix_date_from_text(text: str, entry_dt: datetime) -> tuple[date, st
             context = cleaned[max(0, start - 12) : min(len(cleaned), end + 12)]
             if not FIX_DATE_ORIG_BEFORE_RE.search(before) and any(cue in context for cue in FIX_DATE_CUES):
                 tiers[2].append((candidate, label))
-            else:
-                tiers[3].append((candidate, label))
-    for tier in (1, 2, 3):
+    for tier in (1, 2):
         if tiers[tier]:
             return tiers[tier][-1]
+    return None
+
+
+def _extract_fix_date_for_key(
+    body: str,
+    key_re: re.Pattern[str],
+    entry_dt: datetime,
+) -> tuple[date, str] | None:
+    def _has_other_key(segment: str) -> bool:
+        cleaned = URL_RE.sub(" ", segment)
+        return any(not key_re.fullmatch(m.group(0)) for m in OTHER_ALERT_KEY_RE.finditer(cleaned))
+
+    clauses = [c.strip() for c in re.split(r"[；;。｜\n]+", body) if c.strip()]
+    matching_clauses = [c for c in clauses if key_re.search(c)]
+    for clause in reversed(matching_clauses):
+        subs = [s.strip() for s in re.split(r"[，,]+", clause) if s.strip()]
+        for sub in reversed(subs):
+            if key_re.search(sub):
+                found = _extract_fix_date_from_text(sub, entry_dt)
+                if found is not None:
+                    return found
+        unowned_subs = [s for s in subs if key_re.search(s) or not _has_other_key(s)]
+        if unowned_subs:
+            found = _extract_fix_date_from_text("，".join(unowned_subs), entry_dt)
+            if found is not None:
+                return found
+    for clause in reversed(clauses):
+        if key_re.search(clause) or _has_other_key(clause):
+            continue
+        found = _extract_fix_date_from_text(clause, entry_dt)
+        if found is not None:
+            return found
     return None
 
 
@@ -1642,6 +1674,20 @@ def load_prod_watch_alerts(
                 },
             ))
             continue
+        if first_seen > now_dt + PROD_WATCH_FUTURE_SKEW:
+            urgent.append((
+                (2, invalid_ts, safe_key),
+                {
+                    "key": safe_key,
+                    "status": "invalid_entry",
+                    "days": 0,
+                    "first_seen_utc": None,
+                    "summary": "first_seen_utc 位於未來時間",
+                    "scheduled_date": None,
+                    "scheduled_label": None,
+                },
+            ))
+            continue
         age = now_dt - first_seen
         if age <= PROD_WATCH_ALERT_AGE:
             continue
@@ -1657,7 +1703,7 @@ def load_prod_watch_alerts(
         for line_dt, _line_no, body in reversed(schedule_lines):
             if not key_re.search(body):
                 continue
-            fix = _extract_fix_date_from_text(body, line_dt)
+            fix = _extract_fix_date_for_key(body, key_re, line_dt)
             if fix is not None:
                 found_fix = fix
                 break

@@ -1076,16 +1076,68 @@ class ProdCheckTests(unittest.TestCase):
         self.assertIn("### 已排期", text_ha_fmt)
         self.assertIn("12/26", text_ha_fmt)
 
-        # Date BEFORE the key on the same line (both explicit and bare)
-        for line in (
+        # Date BEFORE the key WITH fix cue -> scheduled
+        self.inbox.write_text(
             "- 2026-12-23 05:18｜HA｜說明｜12/26 修好 disk:vol:high_usage｜不用回\n",
+            encoding="utf-8",
+        )
+        text_before = self._cli("--now", now_flag)
+        self.assertIn("### 已排期", text_before)
+        self.assertIn("12/26", text_before)
+
+        # Bare future date with NO fix cue must NOT hide the alert
+        for line in (
             "- 2026-12-23 05:18｜HA｜說明｜12/26 disk:vol:high_usage｜不用回\n",
+            "- 2026-12-23 05:18｜HA｜說明｜disk:vol:high_usage 先觀察，12/28 A/B 後再看｜不用回\n",
         ):
-            with self.subTest(line=line.strip()):
+            with self.subTest(bare_line=line.strip()):
                 self.inbox.write_text(line, encoding="utf-8")
-                text_before = self._cli("--now", now_flag)
-                self.assertIn("### 已排期", text_before)
-                self.assertIn("12/26", text_before)
+                text_bare = self._cli("--now", now_flag)
+                self.assertNotIn("### 已排期", text_bare)
+                self.assertIn("disk:vol:high_usage｜第 4 天", text_bare)
+
+        # Two keys with two different dates on one line (both ； and ， separated)
+        self._write_watch_state({
+            "disk:vol:key_a": {"first_seen_utc": first_seen, "last_summary": "A"},
+            "disk:vol:key_b": {"first_seen_utc": first_seen, "last_summary": "B"},
+        })
+        for sep in ("；", "，"):
+            with self.subTest(sep=sep):
+                self.inbox.write_text(
+                    f"- 2026-12-23 05:18｜HA｜說明｜disk:vol:key_a 修好日 12/24{sep}disk:vol:key_b 修好日 12/28｜不用回\n",
+                    encoding="utf-8",
+                )
+                text_two = self._cli("--now", "2026-12-25T00:00:00+08:00")
+                self.assertIn("disk:vol:key_a｜過期未修（原訂 12/24）", text_two)
+                self.assertIn("disk:vol:key_b｜已排期（12/28）", text_two)
+
+        # Cross-column fallback only applies when the other column has no other alert key
+        self._write_watch_state({
+            "disk:vol:key_a": {"first_seen_utc": first_seen, "last_summary": "A"},
+        })
+        self.inbox.write_text(
+            "- 2026-12-23 05:18｜HA｜disk:vol:key_a｜預計 12/26 修好｜不用回\n",
+            encoding="utf-8",
+        )
+        text_xcol_ok = self._cli("--now", now_flag)
+        self.assertIn("disk:vol:key_a｜已排期（12/26）", text_xcol_ok)
+
+        self.inbox.write_text(
+            "- 2026-12-23 05:18｜HA｜disk:vol:key_a｜disk:vol:key_b 修好日 12/26｜不用回\n",
+            encoding="utf-8",
+        )
+        text_xcol_blocked = self._cli("--now", now_flag)
+        self.assertNotIn("### 已排期", text_xcol_blocked)
+        self.assertIn("disk:vol:key_a｜第 4 天", text_xcol_blocked)
+
+        # Key with no date in its clause must not borrow another key's date in the same major clause
+        self.inbox.write_text(
+            "- 2026-12-23 05:18｜HA｜說明｜disk:vol:key_a 先觀察，disk:vol:key_b 修好日 12/28｜不用回\n",
+            encoding="utf-8",
+        )
+        text_no_borrow = self._cli("--now", now_flag)
+        self.assertNotIn("### 已排期", text_no_borrow)
+        self.assertIn("disk:vol:key_a｜第 4 天", text_no_borrow)
 
         # Multiple keys on one line sharing one fix date
         self._write_watch_state({
@@ -1163,10 +1215,14 @@ class ProdCheckTests(unittest.TestCase):
         self.assertTrue(rep_link["prod_watch_alerts"]["error"])
         self.watch_state.unlink()
 
-        # Malformed entry alongside valid >24h issue: BOTH appear at top
+        # Malformed entry alongside valid >24h issue and future timestamp: ALL appear at top
         self._write_watch_state({
             "bad:non_dict": "oops",
             "bad:time": {"first_seen_utc": "not-a-date", "last_summary": "壞時間"},
+            "bad:future": {
+                "first_seen_utc": (now + timedelta(minutes=10)).astimezone(timezone.utc).isoformat(),
+                "last_summary": "未來時間",
+            },
             "disk:vol:valid_old": {
                 "first_seen_utc": (now - timedelta(hours=50)).astimezone(timezone.utc).isoformat(),
                 "last_summary": "正常逾時告警",
@@ -1175,6 +1231,8 @@ class ProdCheckTests(unittest.TestCase):
         text_mixed = self._cli("--now", now_flag)
         self.assertIn("bad:non_dict", text_mixed)
         self.assertIn("bad:time", text_mixed)
+        self.assertIn("bad:future", text_mixed)
+        self.assertIn("first_seen_utc 位於未來時間", text_mixed)
         self.assertIn("disk:vol:valid_old", text_mixed)
         self.assertIn("格式錯誤", text_mixed)
         self.assertIn("第 3 天", text_mixed)

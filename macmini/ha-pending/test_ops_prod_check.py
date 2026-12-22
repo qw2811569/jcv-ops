@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import stat
 import subprocess
 import sys
 import tempfile
@@ -511,22 +512,28 @@ class ProdCheckTests(unittest.TestCase):
         self.assertEqual(items["podcast-drive-login"]["status"], "stale")
 
         # Unrepresentable mtime
-        with patch.object(check, "regular", return_value=SimpleNamespace(st_mtime=1e20)):
+        with patch.object(Path, "lstat", return_value=SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_mtime=1e20)):
             bad_mtime = check.podcast_drive_login_check(oauth, NOW)
         self.assertEqual(bad_mtime["status"], "empty")
 
         # Missing file
         oauth.unlink()
-        self.assertEqual(check.podcast_drive_login_check(oauth, NOW)["status"], "empty")
+        missing_res = check.podcast_drive_login_check(oauth, NOW)
+        self.assertEqual(missing_res["status"], "empty")
+        self.assertIn("找不到", missing_res["detail"])
 
         # Non-regular file: directory and symlink
         oauth.mkdir()
-        self.assertEqual(check.podcast_drive_login_check(oauth, NOW)["status"], "empty")
+        dir_res = check.podcast_drive_login_check(oauth, NOW)
+        self.assertEqual(dir_res["status"], "empty")
+        self.assertIn("不是一般檔案", dir_res["detail"])
         oauth.rmdir()
         real_target = self.root / "real-oauth.json"
         write(real_target, "{}")
         oauth.symlink_to(real_target)
-        self.assertEqual(check.podcast_drive_login_check(oauth, NOW)["status"], "empty")
+        link_res = check.podcast_drive_login_check(oauth, NOW)
+        self.assertEqual(link_res["status"], "empty")
+        self.assertIn("不是一般檔案", link_res["detail"])
 
     def test_prod_schedule_paths_boundaries_exceptions_corrupt_and_no_env_leak(self):
         la = self.paths["launch_agents"]
@@ -581,6 +588,10 @@ class ProdCheckTests(unittest.TestCase):
                             "ProgramArguments": ["/usr/bin/python3", "--root=/Volumes/JCV-Projects/app/x"],
                             "EnvironmentVariables": {"API_TOKEN": env_secret}},
              "/Volumes/JCV-Projects/app/x"),
+            ("arg-colon-app", {"Label": "local.jcv.bad-colon-app",
+                               "ProgramArguments": ["/usr/bin/env", "PATH=/usr/bin:/Volumes/JCV-Projects/app/x/bin"],
+                               "EnvironmentVariables": {"API_TOKEN": env_secret}},
+             "/Volumes/JCV-Projects/app/x/bin"),
             ("arg-wt", {"Label": "local.jcv.bad-arg-wt",
                         "ProgramArguments": ["/bin/sh", "/any/dir/.worktrees/t1/run.sh"],
                         "EnvironmentVariables": {"API_TOKEN": env_secret}},
@@ -617,6 +628,23 @@ class ProdCheckTests(unittest.TestCase):
         })
         with patch.dict(check.SCHEDULE_PATH_EXCEPTIONS, {"local.jcv.exempt": "test reason"}):
             self.assertEqual(check.prod_schedule_paths_check(la)["status"], "ok")
+
+        # Symlinked plist pointing into /Volumes/JCV-Projects/app/
+        _clear_la()
+        symlink_target = Path("/Volumes/JCV-Projects/app/repo/job.plist")
+        (la / "local.jcv.symlinked.plist").symlink_to(symlink_target)
+        sym_res = check.prod_schedule_paths_check(la)
+        self.assertEqual(sym_res["status"], "log_error")
+        self.assertIn("local.jcv.symlinked", sym_res["detail"])
+        self.assertIn("/Volumes/JCV-Projects/app/repo/job.plist", sym_res["detail"])
+
+        # RecursionError from plistlib.load is caught as log_error
+        _clear_la()
+        _write_plist("deep.plist", {"Label": "local.jcv.deep"})
+        with patch.object(check.plistlib, "load", side_effect=RecursionError("too deep")):
+            rec_res = check.prod_schedule_paths_check(la)
+        self.assertEqual(rec_res["status"], "log_error")
+        self.assertIn("deep.plist", rec_res["detail"])
 
         # Corrupt XML plist (not in SCHEDULE_PARSE_EXCEPTIONS)
         _clear_la()

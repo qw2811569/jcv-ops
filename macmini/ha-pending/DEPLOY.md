@@ -44,9 +44,9 @@ t8 維護 `/Volumes/JCV-Projects/runtime/jcv-ops/ha-pending/prod-checks.json`。
 
 ### prod-watch 長期告警置頂
 
-- 讀取 `~/Library/Logs/jiucai-disk-watch/prod-watch-state.json` 的 `active_issues`（拒絕 symlink、超量檔與非 `jcv.prod-watch-state/v1` 格式）。狀態檔讀不到、格式錯誤，或單一項目非物件／缺有效 `first_seen_utc`，一律列在 `## 正式機異常` 最前面，不會默默當作正常。
+- 讀取 `~/Library/Logs/jiucai-disk-watch/prod-watch-state.json` 的 `active_issues`（拒絕 symlink、超量檔與非 `jcv.prod-watch-state/v1` 格式）。狀態檔讀不到、格式錯誤，或單一項目非物件／缺有效 `first_seen_utc`／`first_seen_utc` 位於未來（容許 5 分鐘誤差），一律列在 `## 正式機異常` 最前面，不會默默當作正常。
 - `first_seen_utc` 超過 24 小時的告警，依最久優先排在「正式機異常」最前面，標示「第 N 天」與遮罩後摘要。
-- 檢查 `HA-inbox.md` 近 7 天（含 `--since` 之前的行，排除 `prod-watch`／`agy-watcher`）是否有同一行同時包含該告警 key（完整邊界比對）與修好日期（`月/日`，可寫在 key 前或後；優先採用 `修好日 M/D`／`M/D 修好` 等明確片語，避免誤取 `原訂 M/D` 等歷史日期；不採行首時間欄與 URL）：
+- 檢查 `HA-inbox.md` 近 7 天（含 `--since` 之前的行，排除 `prod-watch`／`agy-watcher` 及晚於基準時間超過 1 小時的行）是否有同一行同時包含該告警 key（完整邊界比對）與修好／排程日期（`月/日`，可寫在 key 前或後；只採帶修好或排程字眼的日期，忽略無提示的裸日期、`原訂 M/D`、行首時間欄與 URL，且只套用到該 key 所屬子句以免跨 key 誤配）：
   - 日期未過（`today <= fix_date`，台北時間）：改列 `### 已排期` 並附日期；此時不會顯示「全部正常」。
   - 日期已過仍未解除（`today > fix_date`）：排回「正式機異常」最前面，標示「過期未修（原訂 M/D）」。
 
@@ -69,9 +69,9 @@ stdout 回傳一個 `jcv.prod-check/v1` JSON。檢查完成回傳 0，異常看�
 
 `imap-recovery-mount` 每次檢查 `/Volumes/jcv-imap-recovery`。該路徑是目錄且 `st_dev` 與 `/Volumes` 不同時回報 `ok`，否則回報 `log_error`，提示本人用密碼掛上。測試可用 `--paths` 的 `volumes` 替換 `/Volumes`。`mount_state` 保留相容性，巡檢不再讀取狀態檔。
 
-`podcast-drive-login` 只用 `lstat` 讀取 `~/.config/jcv/podcast-drive/oauth.json` 的修改時間（**絕不開啟、讀取或雜湊檔案內容**）。檔案不存在或非一般檔案列為 `empty`；滿 5 天列為 `stale` 並列出到期時間（修改時間加 7 天，台北時間）；未滿 5 天為 `ok` 並以修改時間作 `latest`。
+`podcast-drive-login` 只用 `lstat` 讀取 `~/.config/jcv/podcast-drive/oauth.json` 的修改時間（**絕不開啟、讀取或雜湊檔案內容**）。檔案不存在或非一般檔案（例如捷徑、目錄）列為 `empty`；滿 5 天列為 `stale` 並列出到期時間（修改時間加 7 天，台北時間）；未滿 5 天為 `ok` 並以修改時間作 `latest`。
 
-`prod-schedule-paths` 以 `plistlib` 讀取 `~/Library/LaunchAgents/*.plist`（只讀 `Label`、`ProgramArguments`、`WorkingDirectory`，**不讀也不輸出 `EnvironmentVariables`**）。任何正式排程指向 `/Volumes/JCV-Projects/app/` 或 `.worktrees/`，或出現非豁免的無法解析／格式錯誤 plist，即列為 `log_error` 並顯示 Label 與路徑；目錄讀不到或沒有任何 `.plist` 列為 `empty`。已知第三方非標準 plist 與例外理由集中列在 `ops_prod_check.py` 的 `SCHEDULE_PARSE_EXCEPTIONS`、`SCHEDULE_PATH_EXCEPTIONS`（2026-12-23 盤點 65 份：無正式排程指向 `/Volumes/JCV-Projects/app/` 或 `.worktrees/`）。
+`prod-schedule-paths` 以 `plistlib` 讀取 `~/Library/LaunchAgents/*.plist`（只讀 `Label`、`ProgramArguments`、`WorkingDirectory`，並檢查 `.plist` 本身為捷徑時的目標路徑，**不讀也不輸出 `EnvironmentVariables`**）。任何正式排程指向 `/Volumes/JCV-Projects/app/` 或 `.worktrees/`（含以 `:` 串接的值），或出現非豁免的無法解析／格式錯誤 plist，即列為 `log_error` 並顯示 Label 與路徑；目錄讀不到或沒有任何 `.plist` 列為 `empty`。已知第三方非標準 plist 與例外理由集中列在 `ops_prod_check.py` 的 `SCHEDULE_PARSE_EXCEPTIONS`、`SCHEDULE_PATH_EXCEPTIONS`（2026-12-23 盤點 65 份：無正式排程指向 `/Volumes/JCV-Projects/app/` 或 `.worktrees/`）。
 
 **離線測試警告**　`--paths` 未指定的鍵會讀取正式路徑。測試時務必傳入涵蓋 `PATHS` 全部鍵的 JSON 物件或 JSON 檔案。
 可用 `--now` 固定 ISO 時間，省略時區時採台北時間。

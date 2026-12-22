@@ -55,7 +55,7 @@ SCHEDULE_PARSE_EXCEPTIONS = {
 # tw.jcv.course-site.* 的 --config 位於內碟 ~/app/jcv-course-site/etc/site-install.json，
 # com.q002.mcp-bridge 為非 JCV 內碟 ~/app/ 服務，故目前無需豁免正式排程。
 SCHEDULE_PATH_EXCEPTIONS: dict[str, str] = {}
-_SCHEDULE_TOKEN_SPLIT_RE = re.compile(r"""[\s"'`,;\[\]()]+""")
+_SCHEDULE_TOKEN_SPLIT_RE = re.compile(r"""[\s"'`,;:\[\]()]+""")
 _WORKTREES_RE = re.compile(r"(?:^|/)\.worktrees(?:/|$)")
 
 
@@ -387,9 +387,14 @@ def hygiene_check(state, now):
 def podcast_drive_login_check(path, now):
     key, name = "podcast-drive-login", "Podcast 雲端登入"
     # Metadata only: never open, read, or hash oauth.json.
-    info = regular(path)
-    if not info:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
         return item(key, name, "empty", "找不到 oauth.json（需重新登入）")
+    except OSError:
+        return item(key, name, "empty", "無法讀取 oauth.json 檔案資訊")
+    if not stat.S_ISREG(info.st_mode):
+        return item(key, name, "empty", "oauth.json 不是一般檔案（可能是捷徑或目錄）")
     try:
         modified = datetime.fromtimestamp(info.st_mtime, TAIPEI)
     except (OSError, OverflowError, ValueError):
@@ -439,6 +444,15 @@ def prod_schedule_paths_check(launch_agents):
     violations = []
     parse_errors = []
     for entry in plists:
+        symlink_hits = []
+        try:
+            if entry.is_symlink():
+                for link_target in (os.readlink(entry.path), str(Path(entry.path).resolve(strict=False))):
+                    hit = _forbidden_schedule_path(link_target)
+                    if hit and hit not in symlink_hits:
+                        symlink_hits.append(hit)
+        except OSError:
+            pass
         try:
             with Path(entry.path).open("rb") as stream:
                 doc = plistlib.load(stream)
@@ -449,13 +463,26 @@ def prod_schedule_paths_check(launch_agents):
             ValueError,
             TypeError,
             OverflowError,
+            RecursionError,
         ):
+            if symlink_hits:
+                checked += 1
+                stem = Path(entry.name).stem
+                if stem not in SCHEDULE_PATH_EXCEPTIONS:
+                    violations.append(f"{safe_summary(stem)}（{safe_summary(symlink_hits[0])}）")
+                continue
             if entry.name in SCHEDULE_PARSE_EXCEPTIONS:
                 skipped_parse += 1
                 continue
             parse_errors.append(f"plist 無法解析：{safe_summary(entry.name)}")
             continue
         if not isinstance(doc, dict):
+            if symlink_hits:
+                checked += 1
+                stem = Path(entry.name).stem
+                if stem not in SCHEDULE_PATH_EXCEPTIONS:
+                    violations.append(f"{safe_summary(stem)}（{safe_summary(symlink_hits[0])}）")
+                continue
             if entry.name in SCHEDULE_PARSE_EXCEPTIONS:
                 skipped_parse += 1
                 continue
@@ -469,12 +496,16 @@ def prod_schedule_paths_check(launch_agents):
         if (wd is not None and not isinstance(wd, str)) or (
             pargs is not None and (not isinstance(pargs, list) or not all(isinstance(a, str) for a in pargs))
         ):
+            if symlink_hits and label not in SCHEDULE_PATH_EXCEPTIONS:
+                checked += 1
+                violations.append(f"{safe_summary(label)}（{safe_summary(symlink_hits[0])}）")
+                continue
             parse_errors.append(f"plist 欄位型別錯誤：{safe_summary(entry.name)}")
             continue
         checked += 1
         if label in SCHEDULE_PATH_EXCEPTIONS:
             continue
-        hits = []
+        hits = list(symlink_hits)
         values = ([wd] if isinstance(wd, str) else []) + (pargs if isinstance(pargs, list) else [])
         for val in values:
             hit = _forbidden_schedule_path(val)
