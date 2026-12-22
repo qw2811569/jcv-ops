@@ -33,11 +33,11 @@
   2. 有新集數時，呼叫 VoiceStudio venv 的 Python 執行 `~/jcv-jobs/transcripts/backfill.py`：下載 MP3 → `/usr/bin/afconvert` 轉 16kHz mono WAV → `mlx_whisper`（`mlx-community/whisper-large-v3-mlx`）轉錄 → `/opt/homebrew/bin/opencc -c s2twp.json` 轉台灣繁體 → 寫出 `epNN.txt`、`epNN.segments.json`、`epNN.meta.json`。
   3. 呼叫 `~/jcv-jobs/transcripts/format_for_claude.py`：切除前 3 分鐘內出現「歡迎收聽」之前的 Firstory 動態廣告、套用幻覺防護（`\ufffd` 或連續 10 次以上單字重複改寫為 `〔此處辨識不清〕`），輸出 `for-claude/EP<N>-逐字稿-ASR草稿.txt`、`.segments.json`、`ep<N>.srt`。
   4. `rsync -a` 到 `mac-mini:/Volumes/JCV-Projects/tools/prod-requests/out/transcripts-backfill/`，再透過 `ssh mac-mini` 進入**舊開發路徑** `~/app/jcv-podcast/podcast`（並重複下載一次 MP3 到 `~/jcv-jobs/published-audio/`），寫入 `published.mp3` / `published-asr.srt` / `published-audio-source.json` 後，執行 `tools/build-transcript.mjs`（`--check` + 正式寫入）與 `tools/select-prior-transcript.mjs`。
-  5. 以 `rclone copyto ... --drive-root-folder-id 1yA7vujHM3gEFxxR0d3P0OROc8j9doVuJ --ignore-existing` 上傳 4 個檔案到 Google Drive Inbox（`EP<N>-逐字稿-ASR草稿.txt`、`EP<N>-逐字稿-正式ASR初稿.md`、`EP<N>-transcript-authority.json`、`EP<N>-transcript-selection*.json`）。
+  5. 以 `rclone copyto ... --drive-root-folder-id <收件匣資料夾 ID，不寫在公開庫> --ignore-existing` 上傳 4 個檔案到 Google Drive Inbox（`EP<N>-逐字稿-ASR草稿.txt`、`EP<N>-逐字稿-正式ASR初稿.md`、`EP<N>-transcript-authority.json`、`EP<N>-transcript-selection*.json`）。
 - **讀寫路徑**：
   - 讀：`~/jcv-jobs/transcripts/state-last-ep`、VoiceStudio `.venv`、Firstory RSS 與音檔 URL
   - 寫（MacBook）：`~/jcv-jobs/transcripts/out/`、`~/jcv-jobs/transcripts/logs/auto.log`、`~/jcv-jobs/transcripts/state-last-ep`
-  - 寫（mac-mini 遠端）：`/Volumes/JCV-Projects/tools/prod-requests/out/transcripts-backfill/`、`~/jcv-jobs/published-audio/`、`~/app/jcv-podcast/podcast/ep<N>/`、Google Drive Folder `1yA7vujHM3gEFxxR0d3P0OROc8j9doVuJ`
+  - 寫（mac-mini 遠端）：`/Volumes/JCV-Projects/tools/prod-requests/out/transcripts-backfill/`、`~/jcv-jobs/published-audio/`、`~/app/jcv-podcast/podcast/ep<N>/`、Google Drive Folder `<收件匣資料夾 ID，不寫在公開庫>`
 - **使用憑證（只列檔名與鍵名）**：
   - MacBook SSH 金鑰：`~/.ssh/`（登入 `mac-mini`）
   - mac-mini `rclone` 設定：`~/.config/rclone/rclone.conf`（remote `gdrive:` 之 `client_id`、`client_secret`、`token`）

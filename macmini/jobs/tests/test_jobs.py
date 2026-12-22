@@ -377,7 +377,7 @@ class IsolatedDriveAndTranscriptTests(unittest.TestCase):
                 "-B",
                 str(JOBS_ROOT / "auto-transcript/drive_upload.py"),
                 "--folder-id",
-                "1yA7vujHM3gEFxxR0d3P0OROc8j9doVuJ",
+                "1TESTTESTTESTTESTTESTTESTTESTTEST",
                 "--credentials",
                 str(creds),
                 f"{sample}:sample.txt",
@@ -399,7 +399,7 @@ class IsolatedDriveAndTranscriptTests(unittest.TestCase):
         self.assertNotIn("fake-refresh-token-value", proc.stderr)
 
     def test_drive_uploader_ignore_existing_and_readback_verification(self):
-        folder_id = "1yA7vujHM3gEFxxR0d3P0OROc8j9doVuJ"
+        folder_id = "1TESTTESTTESTTESTTESTTESTTESTTEST"
         store = {
             "files": {
                 "existingfile12345": {
@@ -535,7 +535,7 @@ class IsolatedDriveAndTranscriptTests(unittest.TestCase):
         thu_utc = datetime(2026, 12, 10, 6, 0, 0, tzinfo=timezone.utc)
         self.assertFalse(auto_transcript.in_recording_window(thu_utc))
 
-        folder_id = "1yA7vujHM3gEFxxR0d3P0OROc8j9doVuJ"
+        folder_id = "1TESTTESTTESTTESTTESTTESTTESTTEST"
         mp3_bytes = b"ID3-fake-mp3-audio-payload"
         drive_files: dict[str, dict] = {}
         drive_sessions: dict[str, dict] = {}
@@ -865,7 +865,7 @@ Path(sys.argv[2]).write_text(json.dumps({"segments": [{"start": 0.0, "end": 1.0,
                     auto_transcript.run_once(
                         feed_url=f"{srv.base_url}/rss.xml",
                         podcast_dir=podcast_dir, state_dir=state_dir, out_dir=out_dir, audio_dir=audio_dir,
-                        drive_folder_id="1yA7vujHM3gEFxxR0d3P0OROc8j9doVuJ", whisper_python="",
+                        drive_folder_id="1TESTTESTTESTTESTTESTTESTTESTTEST", whisper_python="",
                         node_bin=shutil.which("node") or "", opencc_bin=None,
                         asr_command=[sys.executable, str(fake_asr)], credentials_path=str(self.root / "oauth.json"),
                         drive_api_base=srv.base_url,
@@ -895,7 +895,7 @@ Path(sys.argv[2]).write_text(json.dumps({"segments": [{"start": 0.0, "end": 1.0,
             _write_fake_oauth(creds, f"{srv.base_url}/token")
             with self.assertRaises(drive_upload.DriveStop) as ctx:
                 drive_upload.upload_files_ignore_existing(
-                    "1yA7vujHM3gEFxxR0d3P0OROc8j9doVuJ",
+                    "1TESTTESTTESTTESTTESTTESTTESTTEST",
                     [],
                     credentials_path=creds,
                     api_base=srv.base_url,
