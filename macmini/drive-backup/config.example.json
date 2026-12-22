@@ -32,8 +32,7 @@
       "paths": [
         "tools/handoff",
         "tools/research-step1",
-        "tools/WORKFLOW.md",
-        "tools/briefs"
+        "tools/WORKFLOW.md"
       ],
       "exclude": [
         "*.png",
@@ -56,6 +55,30 @@
         "*.rar",
         "*.dmg"
       ]
+    },
+    {
+      "name": "briefs",
+      "base": "/Volumes/JCV-Projects",
+      "paths": [
+        "tools/briefs"
+      ],
+      "include": [
+        "*.md",
+        "*.json",
+        "*.txt",
+        "*.py",
+        "*.sh",
+        "*.mjs",
+        "*.sql"
+      ],
+      "exclude": [
+        "*proof*",
+        "*minimal*",
+        "*replay*",
+        "*rehearsal*",
+        "worktree*"
+      ],
+      "max_file_mib": 20
     },
     {
       "name": "pd-data",

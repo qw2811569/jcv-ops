@@ -29,7 +29,7 @@
 1. 確認目前不是週三或週五 13:00 到 22:00（台北時間）。
 2. 先跑乾跑，核對每包檔數與大小，不寫任何檔案：
    `/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14 -I -B /Volumes/JCV-Projects/runtime/jcv-ops/drive-backup/current/drive_backup.py --config "$HOME/.config/jcv/drive-backup/config.json" --dry-run`
-   （提醒：2026-12-23 乾跑發現 `tools/briefs` 內有大型 proof／preview 子目錄，排除圖片與壓縮檔後仍約 246,722 檔／22.6 GiB；`podcast` 約 48,199 檔／5.95 GiB。12/26 正式開跑前請先確認是否要在正式機 `config.json` 的 `tools-records.exclude` 加排除子目錄，或確認雲端空間與上傳時間充足。）
+   （備註：`tools/briefs` 已獨立為 `briefs` 包，只收文字／程式檔並排除 `*proof*`、`*minimal*`、`*replay*`、`*rehearsal*`、`worktree*`，且設 `max_file_mib: 20`；超過上限的檔案記在 `skipped_large`，小於 5 MiB 且符合常見憑證格式的文字檔記在 `skipped_secrets` 且不寫入內容。）
 3. 確認清單無誤後，執行第一次正式手動備份：
    `/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14 -I -B /Volumes/JCV-Projects/runtime/jcv-ops/drive-backup/current/drive_backup.py --config "$HOME/.config/jcv/drive-backup/config.json"`
 4. 實測觀察 Google 雲端硬碟上傳前與上傳後的差異（**之前因唯讀原則未實測寫入**）：
