@@ -23,7 +23,7 @@ import ops_prod_check as check  # noqa: E402
 NOW = datetime.fromisoformat("2026-12-14T12:00:00+08:00")
 IDS = {"cd-puller", "prod-watch", "hygiene", "worker-stuck", "imap-backup", "imap-recovery-mount", "ssd-mount",
        "podcast-login", "ha-pending", "tool-cache", "transcripts", "main-ci-red", "deploy-drift",
-       "podcast-drive-login", "prod-schedule-paths"}
+       "podcast-drive-login", "prod-schedule-paths", "drive-backup"}
 RUN = "20261213T232000+0800-abcd1234"
 SHA = "a" * 40
 
@@ -79,6 +79,8 @@ class ProdCheckTests(unittest.TestCase):
                 "WorkingDirectory": "/Volumes/JCV-Projects/runtime/sample",
             })
             (p["launch_agents"] / "local.jcv.sample.plist").write_bytes(sample_plist)
+        if "drive_backup" in p:
+            write(p["drive_backup"], {"finished_at": NOW.isoformat(), "ok": True})
 
     def items(self, now=NOW):
         return {i["id"]: i for i in check.report(self.paths, now)["items"]}
@@ -132,6 +134,9 @@ class ProdCheckTests(unittest.TestCase):
         write(config, {k: str(self.root / "absent" / k) for k in self.paths})
         items = self.assert_contract(self.cli(paths=str(config)))
         self.assertEqual(items.pop("imap-recovery-mount")["status"], "log_error")
+        db_item = items.pop("drive-backup")
+        self.assertEqual(db_item["status"], "ok")
+        self.assertIn("不適用", db_item["detail"])
         self.assertEqual({i["status"] for i in items.values()}, {"empty"})
         for proc in (self.cli(now="invalid"), self.cli(paths='{"bad_key":true}')):
             self.assertNotEqual(proc.returncode, 0)
@@ -770,6 +775,51 @@ class ProdCheckTests(unittest.TestCase):
         res_bad_prog = check.prod_schedule_paths_check(la)
         self.assertEqual(res_bad_prog["status"], "log_error")
         self.assertIn("bad-prog.plist", res_bad_prog["detail"])
+
+    def test_drive_backup_check_states(self):
+        rec = self.root / "db-last.json"
+        la = self.root / "db-la"
+        la.mkdir()
+        # Neither plist nor receipt -> not applicable (ok)
+        res = check.drive_backup_check(rec, la, NOW)
+        self.assertEqual(res["status"], "ok")
+        self.assertIn("不適用", res["detail"])
+        # Plist installed, no receipt -> empty
+        plist_path = la / check.DRIVE_BACKUP_PLIST
+        write(plist_path, "stub")
+        self.assertEqual(check.drive_backup_check(rec, la, NOW)["status"], "empty")
+        # Symlink or corrupt receipt -> empty
+        rec.symlink_to(self.root / "missing-target")
+        self.assertEqual(check.drive_backup_check(rec, la, NOW)["status"], "empty")
+        rec.unlink()
+        write(rec, "{broken")
+        self.assertEqual(check.drive_backup_check(rec, la, NOW)["status"], "empty")
+        # Future timestamp (> 5m) -> log_error
+        write(rec, {"finished_at": (NOW + timedelta(minutes=6)).isoformat(), "ok": True})
+        self.assertEqual(check.drive_backup_check(rec, la, NOW)["status"], "log_error")
+        # Exactly 8 days -> ok; 8 days + 1s -> stale
+        write(rec, {"finished_at": (NOW - timedelta(days=8)).isoformat(), "ok": True})
+        self.assertEqual(check.drive_backup_check(rec, la, NOW)["status"], "ok")
+        write(rec, {"finished_at": (NOW - timedelta(days=8, seconds=1)).isoformat(), "ok": True})
+        self.assertEqual(check.drive_backup_check(rec, la, NOW)["status"], "stale")
+        # Failed run (with failed package names) -> log_error
+        write(rec, {
+            "finished_at": NOW.isoformat(),
+            "ok": False,
+            "packages": [{"name": "pd-data", "ok": False}, {"name": "imap", "ok": True}],
+        })
+        failed_res = check.drive_backup_check(rec, la, NOW)
+        self.assertEqual(failed_res["status"], "log_error")
+        self.assertIn("pd-data", failed_res["detail"])
+        # Stale and failed -> log_error mentioning both
+        write(rec, {"finished_at": (NOW - timedelta(days=9)).isoformat(), "ok": False, "error": "disk full"})
+        both_res = check.drive_backup_check(rec, la, NOW)
+        self.assertEqual(both_res["status"], "log_error")
+        self.assertIn("超過 8 天", both_res["detail"])
+        # Manual receipt without plist -> still checked normally
+        plist_path.unlink()
+        write(rec, {"finished_at": (NOW - timedelta(days=9)).isoformat(), "ok": True})
+        self.assertEqual(check.drive_backup_check(rec, la, NOW)["status"], "stale")
 
 
 if __name__ == "__main__":

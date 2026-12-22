@@ -1,0 +1,101 @@
+{
+  "destination": "/Users/<USER>/Library/CloudStorage/GoogleDrive-<ACCOUNT>/我的雲端硬碟/jcv-backups",
+  "staging_dir": "/Volumes/JCV-Projects/cache/drive-backup",
+  "receipt_path": "~/Library/Logs/jcv-drive-backup/last.json",
+  "internal_disk_path": "/",
+  "external_disk_path": "/Volumes/JCV-Projects",
+  "min_internal_gib": 15,
+  "min_external_gib": 10,
+  "keep_backups": 4,
+  "upload_timeout_sec": 1800,
+  "upload_poll_sec": 5,
+  "packages": [
+    {
+      "name": "strategy-brain",
+      "base": "/Volumes/JCV-Projects",
+      "paths": [
+        "runtime/strategy-brain"
+      ],
+      "exclude": []
+    },
+    {
+      "name": "podcast",
+      "base": "/Volumes/JCV-Projects",
+      "paths": [
+        "runtime/jcv-podcast/podcast"
+      ],
+      "exclude": []
+    },
+    {
+      "name": "tools-records",
+      "base": "/Volumes/JCV-Projects",
+      "paths": [
+        "tools/handoff",
+        "tools/research-step1",
+        "tools/WORKFLOW.md",
+        "tools/briefs"
+      ],
+      "exclude": [
+        "*.png",
+        "*.jpg",
+        "*.jpeg",
+        "*.gif",
+        "*.webp",
+        "*.heic",
+        "*.svg",
+        "*.bmp",
+        "*.tiff",
+        "*.ico",
+        "*.zip",
+        "*.tar",
+        "*.tgz",
+        "*.gz",
+        "*.bz2",
+        "*.xz",
+        "*.7z",
+        "*.rar",
+        "*.dmg"
+      ]
+    },
+    {
+      "name": "pd-data",
+      "base": "/Volumes/JCV-Projects",
+      "paths": [
+        "runtime/portfolio-dashboard/data"
+      ],
+      "exclude": []
+    },
+    {
+      "name": "market-data",
+      "base": "/Volumes/JCV-Projects",
+      "paths": [
+        "runtime/market-data"
+      ],
+      "exclude": []
+    },
+    {
+      "name": "imap",
+      "base": "/Volumes/JCV-Projects",
+      "paths": [
+        "runtime/imap-producer/data"
+      ],
+      "exclude": [
+        "prediction-ledger",
+        "site",
+        "staging",
+        "site-*"
+      ]
+    },
+    {
+      "name": "live-edit",
+      "type": "git-bundle",
+      "base": "/Volumes/JCV-Projects",
+      "paths": [
+        "runtime/live-edit/content/courses",
+        "runtime/live-edit/content/self-media",
+        "runtime/live-edit/selfmedia-adapters/self-media"
+      ],
+      "exclude": []
+    }
+  ]
+}

@@ -75,6 +75,8 @@ stdout 回傳一個 `jcv.prod-check/v1` JSON。檢查完成回傳 0，異常看�
 
 `prod-schedule-paths` 以 `plistlib` 讀取 `~/Library/LaunchAgents/*.plist`（只讀 `Label`、`Program`、`ProgramArguments`、`WorkingDirectory`，並檢查 `.plist` 本身與路徑參數經 `realpath` 解析後的目標，**不讀也不輸出 `EnvironmentVariables`**）。路徑會先正規化 `..`、`//` 並支援 `--set=ROOT=/路徑` 與 `:` 串接值；原字串或解析後任一指向 `/Volumes/JCV-Projects/app/` 或 `.worktrees/`，或出現非豁免的無法解析／格式錯誤 plist，即列為 `log_error` 並顯示 Label 與路徑；目錄讀不到或沒有任何 `.plist` 列為 `empty`。已知第三方非標準 plist 與例外理由集中列在 `ops_prod_check.py` 的 `SCHEDULE_PARSE_EXCEPTIONS`、`SCHEDULE_PATH_EXCEPTIONS`（2026-12-23 盤點 65 份：無正式排程指向 `/Volumes/JCV-Projects/app/` 或 `.worktrees/`）。
 
+`drive-backup` 檢查 `~/Library/Logs/jcv-drive-backup/last.json` 與 `~/Library/LaunchAgents/local.jcv.drive-backup.plist`。兩者都不存在時回報 `ok` 並註明「不適用（尚未安裝）」；排程已裝但缺收據或收據異常／非一般檔案列為 `empty`；收據時間位於未來超過 5 分鐘或 `ok` 非 `true` 列為 `log_error`；超過 8 天未成功備份列為 `stale`。
+
 **離線測試警告**　`--paths` 未指定的鍵會讀取正式路徑。測試時務必傳入涵蓋 `PATHS` 全部鍵的 JSON 物件或 JSON 檔案。
 可用 `--now` 固定 ISO 時間，省略時區時採台北時間。
 
