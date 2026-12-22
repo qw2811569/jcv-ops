@@ -32,25 +32,28 @@ SYNTHETIC = re.compile(r"test|fake|example|dummy|fixture|synthetic|sample|placeh
 RULING_FILE = re.compile(r"(?i)(?:^|/)(?:owner[-_]?rulings?/.*|[^/]*owner[-_]?rulings?[^/]*|rulings?[-_]\d[^/]*)\.(?:jsonl?|ya?ml|md)\Z"
                          r"|(?:^|/)rulings?\.(?:jsonl?|ya?ml)\Z")
 # Names of fields that hold the owner's words. A ruling is such a field with Chinese text in its value; see README.md.
-FIELD = re.compile(r"(?i)owner[-_ ]?(?:words|rulings?|statement|verbatim|quotes?)|verbatim_owner_words|user_?quote")
+FIELD = re.compile(r"(?i)owner[-_ ]?(?:words|rulings?|statement|verbatim|quotes?)|user[-_ ]?quote")
 CHINESE = re.compile("[\u3400-\u9fff]")
 SCOPE = re.compile(r"\A\w+\([\w, -]*\)!?:")  # docs(owner-rulings): ...
-# In notes: the field, maybe a remark in brackets, then a separator. A file name such as owner-rulings.jsonl:12 is not a field.
-NOTE_FIELD = re.compile(rf"(?:{FIELD.pattern[4:]})(?![\w-]*\.\w)[^:=：（(\u3400-\u9fff]{{0,30}}(?:[(（][^)）]{{0,40}}[)）])?[^:=：（(\u3400-\u9fff]{{0,10}}[:=：]", re.I)
-NOTHING = re.compile(r"""[\s*_)]*(?:!!?\w+\s*)?(?:[|>][-+\d]{0,2})?\s*(?:\"{3}|["'`]|[\[{(]+)?\s*\Z""")  # The value starts below.
-COMMENT = re.compile(r"""\A(\s*(?:[\w.-]+|"[^"]*"|'[^']*'))\s+#\s.*""")
+# In notes: the field, at most a few more words or a remark in brackets, then a separator. owner-rulings.jsonl:12 is a file name.
+GAP = r"[^:=：，。；、,;（(]{0,12}"
+NOTE_FIELD = re.compile(rf"(?:{FIELD.pattern[4:]})(?![\w-]*\.\w)[a-z0-9_]*{GAP}(?:[(（][^)）]{{0,40}}[)）]{GAP})?[:=：]", re.I)
+# The value starts on the next line: nothing, or a YAML marker, an opening quote or bracket, a here-document.
+NOTHING = re.compile(r"""[\s*_)]*(?:&\w+\s*)?(?:!!?\w+\s*)?(?:[|>][-+\d]{0,2})?\s*(?:(?:\$\(cat )?<<-?["']?\w+["']?|\"{3}|["'`]|[\[{(]+)?\s*\Z""")
+COMMENT = re.compile(r"""\A(?:("[^"]*"|'[^']*'|[^\s"'#]\S*)\s+)?#\s.*""")
 NEXT_FIELD = re.compile(r"""\s*(?:- )?["']?[\w -]+["']?\s*:(?:\s|\Z)""")
 PIECES = re.compile(r"""["'`\n\r]|\\+(?=["'])""")
 CODE_FILE = re.compile(r"\.(?:py|[cm]?[jt]sx?|swift)\Z")
 STRING = r"""(?:\"{3}.*?\"{3}|\'{3}.*?\'{3}|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`(?:[^`\\]|\\.)*`)"""
-# In code: field, maybe a type, "=" or ":", maybe a call or an opening bracket, then a string.
+# In code: field, maybe a type, "=" or ":", then a string (maybe in a call) or a list or object with strings somewhere in it.
 CODE_VALUE = re.compile(rf"""(?xs) \w{{0,40}} [\\"'`\]]{{0,3}} [ \t]*
-                             (?: (?: :[ \t]*[A-Za-z][\w.]{{0,40}} (?:[\[<][\w\[\], .|<>]{{0,60}}[\]>])? (?:[ ]*\|[ ]*[\w.\[\]]{{1,40}}){{0,5}} [ \t]* )? =(?![=>])\s* | :(?!\s*\n\s*(?:\"{{3}}|\'{{3}}))\s* )
-                             (?P<call> (?:new[ ])? [\w.]{{0,60}} (?:[ \t]*[(\[{{]\s*)* ) (?P<text> {STRING} (?: \s*\+?\s* {STRING} )* )""")
+                             (?: (?: : (?: [^=,()\[<\n] | \[[^\]\n]{{0,60}}\] | <[^>\n]{{0,60}}> ){{0,60}} )? =(?![=>])\s* | :(?!\s*\n\s*(?:\"{{3}}|\'{{3}}))\s* )
+                             (?: (?P<call> (?:new[ ])? [\w.]{{0,60}} (?:[ \t]*\(\s*)* ) (?P<text> {STRING} (?: \s*\+?\s* {STRING} )* )
+                               | (?:new[ ])? [\w.]{{0,60}} \(? (?P<open> [\[{{] ) )""")
 BRACKET = re.compile(rf"(?s){STRING}|[\[{{(]|[\]}})]")
 TEST_FILE = re.compile(r"(?:^|/)(?:tests?|__tests__|fixtures?)/|[._-]test\.|(?:^|/)test_[^/]*\Z")
 LOCK_FILE = re.compile(r"(?:^|/)(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock)\Z")
-HINT = re.compile(rf"1[{EDGE}]{{32}}|0B[{EDGE}]{{26}}|google\.com|owner|user_?quote", re.I)
+HINT = re.compile(rf"1[{EDGE}]{{32}}|0B[{EDGE}]{{26}}|google\.com|owner|user[-_ ]?quote", re.I)
 
 
 def git(*args, stdin=b""):
@@ -116,7 +119,7 @@ def pieces(text):
 
 def json_rulings(value, schema, inside=False):
     if isinstance(value, dict):
-        if inside and schema and "type" in value:
+        if inside and schema and value.get("type") in ("string", "object", "array", "boolean", ["string", "null"]):
             return
         for key, item in value.items():
             yield from json_rulings(item, schema, inside or bool(FIELD.search(key)))
@@ -148,19 +151,30 @@ def text_rulings(text):
         field = NOTE_FIELD.search(line)
         if not field:
             continue
-        value = COMMENT.sub(r"\1", line[field.end():])
+        value = COMMENT.sub(r"\1", line[field.end():].strip())
         yield from ((number + 1, piece) for piece in pieces(value))
-        short = " ".join(value.split())
-        empty, indent, fence = len(short) < 40 and NOTHING.match(short), len(line) - len(line.lstrip()), False
-        for below in range(number + 1, min(number + 2000, len(lines))):
+        short, indent = " ".join(value.split()), len(line) - len(line.lstrip())
+        starts_below = len(short) < 40 and NOTHING.match(short) and (short or field[0][-1] != "=")
+        starts_below = starts_below or sum(map(value.count, "[{")) > sum(map(value.count, "]}"))
+        fence = blank = deeper = False
+        for below in range(number + 1, min(number + 500, len(lines))):
             other = unescape(lines[below])
-            depth, start = len(other) - len(other.lstrip()), other.lstrip()[:3]
-            if start == "```" and empty:
-                fence = not fence
-            elif start and not fence and not (depth > indent and (empty or not NEXT_FIELD.match(other))
-                                              or empty and (start[0] == ">" or start[0] in "\"'`[{" and below == number + 1
-                                                            or start[:2] == "- " and depth == indent)):
-                break
+            text_below = other.strip()
+            if text_below[:3] == "```" and starts_below:
+                if fence:
+                    break
+                fence = True
+            elif not text_below:
+                blank = True
+            elif not fence:
+                if len(other) - len(other.lstrip()) > indent:
+                    if not starts_below and NEXT_FIELD.match(other):
+                        break
+                    deeper = True
+                elif starts_below and text_below[:2] == "- " and line.lstrip()[:2] != "- ":
+                    pass  # A YAML list may stand as far left as its field.
+                elif not starts_below or deeper or blank and below > number + 2 or text_below[0] == "#" or NEXT_FIELD.match(other):
+                    break  # Another field, heading or paragraph.
             if not FIELD.search(other):
                 yield from ((below + 1, piece) for piece in pieces(other))
 
@@ -175,11 +189,11 @@ def code_rulings(text):
         value = CODE_VALUE.match(text, field.end())
         if not value:
             continue
-        found, depth = value["text"], len(re.findall(r"[(\[{]", value["call"]))
-        if depth:
+        found, depth = value["text"], 1
+        if value["open"]:
             parts = []
-            done = min(len(text), value.start("text") + (1 << 20))
-            for part in BRACKET.finditer(text, value.start("text"), done):
+            done = min(len(text), value.end("open") + (1 << 20))
+            for part in BRACKET.finditer(text, value.end("open"), done):
                 depth += (part[0] in "([{") - (part[0] in ")]}")
                 if not depth:
                     done = part.end()
