@@ -38,9 +38,9 @@ CHINESE = re.compile("[\u3400-\u9fff]")
 SCOPE = re.compile(r"\A\w+\([\w, -]*\)!?:")  # docs(owner-rulings): ...
 # In notes: the field, at most a few more words or a remark in brackets, then a separator. owner-rulings.jsonl:12 is a file name.
 GAP = r"(?:[^:=：，。；、,;（(|\u3400-\u9fff]{0,24}|[^:=：，。；、,;（(|]{0,12})"
-NOTE_FIELD = re.compile(rf"(?:{FIELD.pattern[4:]})(?![\w-]*\.\w)[a-z0-9_]*{GAP}(?:[(（][^)）]{{0,40}}[)）]{GAP})?[:=：]", re.I)
+NOTE_FIELD = re.compile(rf"(?:{FIELD.pattern[4:]})(?![\w-]*\.\w)[a-z0-9_]{{0,40}}{GAP}(?:[(（][^)）]{{0,40}}[)）]{GAP})?[:=：]", re.I)
 # The value starts on the next line: nothing, or a YAML marker, an opening quote or bracket, a here-document.
-NOTHING = re.compile(r"""[\s*_)]*(?:&\w+\s*)?(?:!!?\w+\s*)?(?:[|>][-+\d]{0,2})?\s*(?:["']?(?:\$\(cat )?<<-?["']?\w+["']?|\"{3}|["'`]|[\[{(]+)?\s*\Z""")
+NOTHING = re.compile(r"""[\s*_)]*(?:&\w+\s*)?(?:!!?\w+\s*)?(?:[|>][-+\d]{0,2})?\s*(?:["']?(?:\$\(cat )?<<-?\s*["']?\w+["']?|\"{3}|["'`]|[\[{(]+)?\s*\Z""")
 COMMENT = re.compile(r"""\A(?:("[^"]*"|'[^']*'|[^\s"'#]\S*)\s+)?#\s.*""")
 NEXT_FIELD = re.compile(r"""\s*(?:- )?["']?[\w -]+["']?\s*:(?:\s|\Z)""")
 PIECES = re.compile(r"""["'`\n\r]|\\+(?=["'])""")
