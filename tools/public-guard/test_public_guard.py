@@ -174,7 +174,12 @@ class GuardTest(unittest.TestCase):
                   "I.py": 'row["owner_words"] = "照原話去做"', "J.py": 'OWNER_RULINGS: list[str] = [\n    "照原話去做",\n]',
                   "K.py": 'OWNER_WORDS: str = dedent("""\n照原話去做\n""")', "L.ts": 'const ownerWords: string = "照原話去做"',
                   "M.mjs": 'const ownerWords =\n  "OK, " +\n  "照原話去做"', "N.yml": "owner_words: 'Don''t wait: 原話'",
-                  "O.yml": "owner_words: go on\n  原話", "P.yml": "owner_words: |2-\n  原話", "Q.yml": "owner_words: !!str |\n  原話"}
+                  "O.yml": "owner_words: go on\n  原話", "P.yml": "owner_words: |2-\n  原話", "Q.yml": "owner_words: !!str |\n  原話",
+                  "R.yml": "owner_words: OK, 原話", "S.md": "- [x] PD-5 owner_ruling: 原話", "T.md": "owner_ruling (12/22): 原話", "U.md": "owner_words:\n> 原話",
+                  "V.md": "owner_words:\n```\n原話\n```", "W.sh": 'echo "{\\"id\\":1,\\"owner_words\\":\\"原話\\"}" >> x', "X.md": "Owner ruling: 原話", "b1.md": "`owner_ruling`（本人 12/22）：原話", "b2.md": "見 owner-rulings.jsonl:3，owner_words: 原話",
+                  "Y.mjs": 'const OWNER_RULINGS = Object.freeze([\n  "R1",\n  "照原話去做",\n])', "Z.json": json.dumps({"body": json.dumps({"owner_words": "原話"})}),
+                  "a1.mjs": "const c = {\n  ownerWords:\n    '照原話去做',\n}", "a2.json": '{"t": "x",\n "owner_words": "原話",\n}', "a3.jsonl": '{"a": 1}\n{"owner_words": "原話"}\n',
+                  "decisions/owner-rulings/R075.md": "x", "decisions/rulings.jsonl": "{}"}
         for name, text in shapes.items():
             with self.subTest(name=name):
                 self.commit({name: text + "\n"})
@@ -186,6 +191,10 @@ class GuardTest(unittest.TestCase):
                      "b.yml": "owner_words: null\nowner_words: true  # flag\n", "c.mjs": "if (x.owner_words === '（無）') y = { owner_words: z }\n",
                      "d.schema.json": '{"owner_words": {"type": "string", "description": "本人原話"}}\n', "docs/rulings.md": "怎麼寫裁示\n",
                      "e.py": 'OWNER_WORDS = "owner_words"\nowner_words = [x for x in rows]\ndef f(owner_words: str, name="中文"): pass\nfail("缺 owner_words：不可為空")\nx = row.owner_words ? row.owner_words : \'沒有\'\nowner_ruling_file = "裁示/"\n',
+                     "f.py": 'if not row.get("owner_words"):\n    raise ValueError("本人原話不可為空")\nowner_words = row["owner_words"]  # 本人原話放這裡\n'
+                             'class OwnerRuling:\n    """本人裁示的資料。"""\ndef add(owner_words: str, source="本人對話原文"): pass\nowner_words: str | None = None  # 本人原話放這裡\n',
+                     "h.yml": '- owner_words: （無）\n  title: 中文\n- owner_ruling: ""\n  title: 中文\n- owner_ruling: 75\n  title: 中文\n', "i.md": "docs(owner-rulings): 改說明\n見 owner-rulings.jsonl:12 的說明\n有 `owner_words` 的列才算，其他情況：不算\n",
+                     "j.jsonl": '{"owner_ruling": 75, "title": "中文"}\n{"title": "中文", "owner_words": null}\n',
                      "e.ts": "type A = { owner_words: string; // 本人說的話\n  other: string }\n",
                      "f.yml": 'owner_words: ""\nnext: 中文\nowner_words: "（無）"\nowner_words:\nother: 中文\nowner_ruling: 75  # 中文說明\n',
                      "g.json": '{"owner_ruling": 75, "title": "中文"}\n{"owner_words": null,\n "title": "中文"}\n{"owner_words": [], "x": ["中文"]}\n'})
