@@ -73,3 +73,9 @@ jobs:
           BASE_REF: ${{ github.event.pull_request.base.ref }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: bash scripts/check-up-to-date.sh "$BASE_REF" "$PR_HEAD_SHA"
+      - name: Keep Drive IDs and owner rulings out of this public repository
+        if: ${{ !cancelled() }}
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 -I -B tools/public-guard/public_guard.py range "$BASE_SHA" "$PR_HEAD_SHA"

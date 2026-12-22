@@ -1,0 +1,164 @@
+"""Run with python3 -B tools/public-guard/test_public_guard.py. IDs are generated, so this file holds none."""
+import hashlib
+import os
+from pathlib import Path
+import random
+import string
+import subprocess
+import sys
+import tempfile
+import unittest
+
+GUARD = Path(__file__).resolve().with_name("public_guard.py")
+ALPHABET = string.ascii_letters + string.digits + "-_"
+
+
+def made_up(length=33, head="1", seed=7):
+    return head + "aB3" + "".join(random.Random(seed).choices(ALPHABET, k=length - len(head) - 3))
+
+
+class GuardTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.repo = self.root / "repo"
+        self.env = dict(PATH=os.environ["PATH"], HOME=str(self.root), GIT_CONFIG_NOSYSTEM="1", LANG="en_US.UTF-8",
+                        GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid",
+                        GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid")
+        self.git("init", "-q", "--bare", str(self.root / "remote"), cwd=self.root)
+        self.git("init", "-q", "-b", "main", str(self.repo), cwd=self.root)
+        self.git("remote", "add", "origin", str(self.root / "remote"))
+        self.base = self.commit({"README.md": "start\n"})
+        self.git("push", "-q", "origin", "main")
+
+    def git(self, *args, cwd=None, ok=True):
+        proc = subprocess.run(["git", *args], cwd=cwd or self.repo, env=self.env, capture_output=True, text=True)
+        if ok:
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            return proc.stdout.strip()
+        return proc
+
+    def commit(self, files, message="change"):
+        for name, text in files.items():
+            path = self.repo / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        self.git("add", "-A")
+        self.git("commit", "-q", "--allow-empty", "-m", message)
+        return self.git("rev-parse", "HEAD")
+
+    def guard(self, *args, stdin=""):
+        return subprocess.run([sys.executable, "-I", "-B", str(GUARD), *args], cwd=self.repo, env=self.env,
+                              input=stdin, capture_output=True, text=True)
+
+    def check(self, blocked, *places):
+        proc = self.guard("range", self.base, "HEAD")
+        self.assertEqual(proc.returncode, int(blocked), proc.stdout + proc.stderr)
+        for place in places:
+            self.assertIn(place, proc.stderr)
+        return proc.stderr
+
+    def test_ids_and_links_are_blocked_without_printing_them(self):
+        value, doc, old, shared = made_up(), made_up(44), made_up(28, "0B"), made_up(19, "0A")
+        self.commit({"docs/a b.md": f"x\n資料夾 `{value}`\n", "文件.md": f"https://docs.google.com/document/d/{doc}/edit\n",
+                     "c.json": f'{{"id": "{old}"}}\n', "d.md": f"https://drive.google.com/drive/u/0/folders/{shared}?usp=x\n",
+                     "e.md": f"https://drive.usercontent.google.com/download?id={value}&export=download\n"})
+        text = self.check(True, "docs/a b.md:2", "文件.md:1", "c.json:1", "d.md:1", "e.md:1", "5 finding(s)")
+        for secret in (value, doc, old, shared):
+            self.assertNotIn(secret, text)
+
+    def test_ordinary_text_passes(self):
+        self.commit({"a.md": "\n".join([
+            "a" * 40, hashlib.sha256(b"x").hexdigest(), "1" + "0" * 32, "1-a-long-kebab-case-name-in-lowercase",
+            made_up()[:32], made_up() + "Z9", made_up(33, "1TEST"), "https://drive.google.com/drive/my-drive",
+            "https://drive.google.com/drive/folders/<資料夾 ID>"]) + "\n",
+            "package-lock.json": f'"integrity": "sha512-{made_up()}/x=="\n'})
+        self.check(False)
+
+    def test_text_removed_later_is_still_blocked(self):
+        self.commit({"a.md": made_up() + "\n"})
+        self.commit({"a.md": "gone\n"})
+        self.check(True, "a.md:1")
+
+    def test_moving_a_published_line_passes(self):
+        value = made_up()
+        self.base = self.commit({"a.md": f"{value}\nother\n"})
+        self.commit({"a.md": f"other\n- {value}\n"})
+        self.check(False)
+        self.commit({"b.md": f"{value}\n"})
+        self.check(True, "b.md:1")
+
+    def test_commit_message_and_merge_resolution(self):
+        self.git("checkout", "-q", "-b", "side")
+        self.commit({"README.md": "side\n"})
+        self.git("checkout", "-q", "main")
+        self.commit({"README.md": "main\n"})
+        self.git("merge", "-q", "side", ok=False)
+        self.commit({"README.md": f"both {made_up()}\n"}, "merge")
+        self.assertEqual(len(self.git("rev-list", "--parents", "-1", "HEAD").split()), 3)
+        self.commit({}, f"see {made_up(33, '1', 9)}")
+        self.check(True, "README.md:1", "commit message", "2 finding(s)")
+
+    def test_owner_rulings(self):
+        self.commit({"decisions/owner-rulings.jsonl": '{"id":"R900"}\n', "docs/x.json": '{"owner_words": "原話"}\n',
+                     "docs/ok.json": '{"owner_words": "（無）", "owner_words_verbatim": true}\n{"owner_words": ""}\n',
+                     "tests/x.json": '{"owner_words": "fixture"}\n', "tools/a.test.mjs": "x = '{\"owner_words\":\"f\"}'\n"})
+        text = self.check(True, "decisions/owner-rulings.jsonl:1", "docs/x.json:1", "2 finding(s)")
+        self.assertNotIn("原話", text)
+
+    def test_allow_file(self):
+        value, page = made_up(), made_up(33, "1", 9)
+        self.commit({"a.md": value + "\n", "raw/deep/p.html": f"https://drive.google.com/file/d/{page}/view\n",
+                     ".public-guard-allow": f"# reason\n{hashlib.sha256(value.encode()).hexdigest()}  # public form\npath:raw/*.html\n"})
+        self.check(False)
+        self.commit({"raw/rulings.html": '{"owner_words": "原話"}\n'})
+        self.check(True, "raw/rulings.html:1", "1 finding(s)")
+
+    def hook(self):
+        path = self.repo / ".git/hooks/pre-push"
+        path.write_text(f'#!/bin/sh\nexec "{sys.executable}" -I -B "{GUARD}" pre-push "$1"\n', encoding="utf-8")
+        path.chmod(0o755)
+
+    def test_real_push(self):
+        self.hook()
+        self.git("checkout", "-q", "-b", "topic")
+        self.commit({"a.md": made_up() + "\n"})
+        proc = self.git("push", "-q", "origin", "topic", ok=False)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("a.md:1", proc.stderr)
+        self.assertEqual(self.git("ls-remote", "origin", "topic"), "")
+        self.git("checkout", "-q", "main")
+        self.commit({"b.md": "fine\n"})
+        self.git("push", "-q", "origin", "main")
+        self.git("push", "-q", "origin", "main:refs/heads/copy")
+        self.git("push", "-q", "origin", ":copy")
+
+    def test_installed_hook_keeps_the_existing_one(self):
+        old = self.repo / ".git/hooks/pre-push"
+        old.parent.mkdir(exist_ok=True)
+        old.write_text('#!/bin/sh\ncat > "$(git rev-parse --show-toplevel)/../seen"\necho "$1" >> ../args\ntest ! -e ../refuse\n', encoding="utf-8")
+        old.chmod(0o755)
+        for _ in range(2):
+            subprocess.run(["bash", str(GUARD.with_name("install-hooks.sh")), str(GUARD), str(self.repo)],
+                           env=self.env, check=True, capture_output=True)
+        head = self.commit({"b.md": "fine\n"})
+        self.git("push", "-q", "origin", "main")
+        self.assertIn(head, (self.root / "seen").read_text())
+        self.assertEqual((self.root / "args").read_text(), "origin\n")
+        self.commit({"c.md": "fine\n"})
+        (self.root / "refuse").touch()
+        self.assertNotEqual(self.git("push", "-q", "origin", "main", ok=False).returncode, 0)
+        (self.root / "refuse").unlink()
+        self.commit({"d.md": made_up() + "\n"})
+        self.assertNotEqual(self.git("push", "-q", "origin", "main", ok=False).returncode, 0)
+
+    def test_cannot_check_means_refused(self):
+        proc = self.guard("range", "0" * 39 + "1", "HEAD")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("cannot check", proc.stderr)
+        self.assertEqual(self.guard("nonsense").returncode, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

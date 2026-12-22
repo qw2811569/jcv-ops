@@ -84,6 +84,7 @@ def main():
     run([sys.executable, '-B', str(ROOT / 'ci-runner/test_drain.py')])
     run([sys.executable, '-B', str(ROOT / 'scripts/test_drift_check.py')])
     run([sys.executable, '-B', str(ROOT / 'tools/test_dev_boot.py')])
+    run([sys.executable, '-B', str(ROOT / 'tools/public-guard/test_public_guard.py')])
     run([sys.executable, '-B', str(ROOT / 'imap-carry/test_transport.py')])
     run([sys.executable, '-B', str(ROOT / 'imap-carry/test_probe.py')])
     run([sys.executable, '-B', str(ROOT / 'imap-carry/test_universe_removal.py')])
