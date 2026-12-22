@@ -33,13 +33,14 @@ RULING_FILE = re.compile(r"(?i)(?:^|/)(?:owner[-_]?rulings?/.*|[^/]*owner[-_]?ru
                          r"|(?:^|/)rulings?\.(?:jsonl?|ya?ml)\Z")
 # Names of fields that hold the owner's words. A ruling is such a field with Chinese text in its value; see README.md.
 FIELD = re.compile(r"(?i)owner[-_ ]?(?:words|rulings?|statement|verbatim|quotes?)|user[-_ ]?quote")
+SCHEMA_TYPES = ("string", "object", "array", "boolean", "integer", "number")
 CHINESE = re.compile("[\u3400-\u9fff]")
 SCOPE = re.compile(r"\A\w+\([\w, -]*\)!?:")  # docs(owner-rulings): ...
 # In notes: the field, at most a few more words or a remark in brackets, then a separator. owner-rulings.jsonl:12 is a file name.
-GAP = r"[^:=：，。；、,;（(]{0,12}"
+GAP = r"(?:[^:=：，。；、,;（(|\u3400-\u9fff]{0,24}|[^:=：，。；、,;（(|]{0,12})"
 NOTE_FIELD = re.compile(rf"(?:{FIELD.pattern[4:]})(?![\w-]*\.\w)[a-z0-9_]*{GAP}(?:[(（][^)）]{{0,40}}[)）]{GAP})?[:=：]", re.I)
 # The value starts on the next line: nothing, or a YAML marker, an opening quote or bracket, a here-document.
-NOTHING = re.compile(r"""[\s*_)]*(?:&\w+\s*)?(?:!!?\w+\s*)?(?:[|>][-+\d]{0,2})?\s*(?:(?:\$\(cat )?<<-?["']?\w+["']?|\"{3}|["'`]|[\[{(]+)?\s*\Z""")
+NOTHING = re.compile(r"""[\s*_)]*(?:&\w+\s*)?(?:!!?\w+\s*)?(?:[|>][-+\d]{0,2})?\s*(?:["']?(?:\$\(cat )?<<-?["']?\w+["']?|\"{3}|["'`]|[\[{(]+)?\s*\Z""")
 COMMENT = re.compile(r"""\A(?:("[^"]*"|'[^']*'|[^\s"'#]\S*)\s+)?#\s.*""")
 NEXT_FIELD = re.compile(r"""\s*(?:- )?["']?[\w -]+["']?\s*:(?:\s|\Z)""")
 PIECES = re.compile(r"""["'`\n\r]|\\+(?=["'])""")
@@ -47,9 +48,9 @@ CODE_FILE = re.compile(r"\.(?:py|[cm]?[jt]sx?|swift)\Z")
 STRING = r"""(?:\"{3}.*?\"{3}|\'{3}.*?\'{3}|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`(?:[^`\\]|\\.)*`)"""
 # In code: field, maybe a type, "=" or ":", then a string (maybe in a call) or a list or object with strings somewhere in it.
 CODE_VALUE = re.compile(rf"""(?xs) \w{{0,40}} [\\"'`\]]{{0,3}} [ \t]*
-                             (?: (?: : (?: [^=,()\[<\n] | \[[^\]\n]{{0,60}}\] | <[^>\n]{{0,60}}> ){{0,60}} )? =(?![=>])\s* | :(?!\s*\n\s*(?:\"{{3}}|\'{{3}}))\s* )
-                             (?: (?P<call> (?:new[ ])? [\w.]{{0,60}} (?:[ \t]*\(\s*)* ) (?P<text> {STRING} (?: \s*\+?\s* {STRING} )* )
-                               | (?:new[ ])? [\w.]{{0,60}} \(? (?P<open> [\[{{] ) )""")
+                             (?: (?: : (?: [^=,()\[<\n"'`] | \[[^\]\n]{{0,60}}\] | <[^>\n]{{0,60}}> ){{0,60}} )? =(?![=>])\s* | :(?!\s*\n\s*(?:\"{{3}}|\'{{3}}))\s* )
+                             (?: (?: (?:new[ ])? (?:Object\.freeze|frozenset|tuple|list|set|dict|Map|Set) \s* | (?:new[ ])? [\w.]{{1,60}} \(\s* (?=[\[{{]) )? (?P<open> [\[{{(] )
+                               | (?:new[ ])? [\w.]{{0,60}} (?:[ \t]*\(\s*)* (?P<text> {STRING} (?: \s*\+?\s* {STRING} )* ) )""")
 BRACKET = re.compile(rf"(?s){STRING}|[\[{{(]|[\]}})]")
 TEST_FILE = re.compile(r"(?:^|/)(?:tests?|__tests__|fixtures?)/|[._-]test\.|(?:^|/)test_[^/]*\Z")
 LOCK_FILE = re.compile(r"(?:^|/)(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock)\Z")
@@ -119,7 +120,7 @@ def pieces(text):
 
 def json_rulings(value, schema, inside=False):
     if isinstance(value, dict):
-        if inside and schema and value.get("type") in ("string", "object", "array", "boolean", ["string", "null"]):
+        if inside and schema and (value.get("type") in SCHEMA_TYPES or isinstance(value.get("type"), list) or "$ref" in value or "enum" in value):
             return
         for key, item in value.items():
             yield from json_rulings(item, schema, inside or bool(FIELD.search(key)))
@@ -173,7 +174,7 @@ def text_rulings(text):
                     deeper = True
                 elif starts_below and text_below[:2] == "- " and line.lstrip()[:2] != "- ":
                     pass  # A YAML list may stand as far left as its field.
-                elif not starts_below or deeper or blank and below > number + 2 or text_below[0] == "#" or NEXT_FIELD.match(other):
+                elif not starts_below or FIELD.search(other) or deeper or blank and below > number + 2 or text_below[0] == "#" or NEXT_FIELD.match(other):
                     break  # Another field, heading or paragraph.
             if not FIELD.search(other):
                 yield from ((below + 1, piece) for piece in pieces(other))

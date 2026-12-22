@@ -19,7 +19,7 @@
 1. 檔名是 `owner-rulings.*`、`rulings-<日期>.*`、`rulings.jsonl`，或放在 `owner-rulings/` 底下的 json、jsonl、yaml、md：每一行都算。
 2. 其他檔案看欄位名稱：`owner_words`、`owner_ruling`、`owner_statement`、`owner_verbatim`、`owner_quote`、`user_quote`（大小寫、底線、連字號、空格都算），值裡有中文就算，`（無）` 不算。
    - JSON、JSONL：用解析器讀，欄位底下不管幾層都看；JSON Schema 除外。
-   - 文件、YAML、shell、commit 訊息：欄位名稱後面 12 個字內有冒號或等號，之後有中文；同一行沒有值時，看下面緊接的那一段（縮排、清單、引用、code fence、here-document 都算）。
+   - 文件、YAML、shell、commit 訊息：欄位名稱後面 12 個字內（只有英數時 24 個）有冒號或等號，之後有中文；同一行沒有值時，看下面緊接的那一段（縮排、清單、引用、code fence、here-document 都算）。
    - 程式碼（py、js、ts、swift）：只看直接給這個欄位的字串，或給它的清單、物件裡的字串，要 4 個中文字以上；註解和錯誤訊息不算。
 
 刻意不管的：測試資料夾、沒有中文的裁示、表格、CSV、沒有欄位名稱的引述（例如標題「本人裁示」下面接一段話）、程式碼註解、先存進別的變數再放進欄位、命令列參數（`--owner-words 中文`）、用函式組出來的字串。寧可偶爾誤擋：說明欄位用途的句子也會被擋，換個寫法或加進允許清單。
