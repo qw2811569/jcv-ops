@@ -53,7 +53,8 @@ ITEMS = {
     8: Item("全市場族群掃描", "fri", NIGHT, ("{ep}/biaotai-raw-scan.json",), "metadata.generated_at_asia_taipei"),
     9: Item("族群表態預覽", "fri", "0 18:35", ("{ep}/biaotai-preview/preview-complete.json",)),
     10: Item("自動選股名單", "fri", "0 17:20", ("{ep}/research-mainline-shadow-issuance.json",), "issued_at", "0 19:15"),
-    11: Item("開獎自動入帳", "fri", PENDING, ("{ep}/reveal-daily.json",)),
+    # The Friday lane settles the list of the previous Friday and writes in that episode's folder.
+    11: Item("開獎自動入帳", "fri", "0 19:15", ("{previous}/research-mainline-shadow-settlement.json",), "settled_at"),
     12: Item("收回稿子", "*", NIGHT, (RECEIVED + "r*/" + SCRIPT,), "at"),
     # The cards receipt is rewritten every poll. Use the verified file's mtime.
     13: Item("收回圖卡", "*", NIGHT, (RECEIVED + "cards/r*/" + CARDS,)),
@@ -204,11 +205,10 @@ def _validate(doc, index, number, draft, late_start):
         if not isinstance(task, dict) or not task.get("goal") or not task.get("required_sections"):
             raise ValueError("缺研究任務內容")
     if index == 11:
-        series = doc.get("series")
-        if not isinstance(series, dict) or not any(
-                isinstance(row, dict) and row.get("date") and row.get("open") and row.get("close")
-                for rows in series.values() if isinstance(rows, list) for row in rows):
-            raise ValueError("缺逐日資料 series")
+        if not str(doc.get("contract_version", "")).startswith("research-mainline-shadow-settlement-"):
+            raise ValueError("不是結算記錄")
+        if not doc.get("episode") or not doc.get("status") or not doc.get("settled_at"):
+            raise ValueError("缺結算結果")
     if index == 9:
         for key in ("json", "md"):
             if not isinstance(doc.get(key), dict) or not doc[key].get("sha256") or not doc[key].get("bytes"):
@@ -294,9 +294,9 @@ def _due(air, rule):
     return datetime.fromisoformat(f"{air}T{clock}+08:00") + timedelta(days=int(offset))
 
 
-def _paths(root, index, number):
+def _paths(root, index, number, previous=None):
     for template in ITEMS[index].paths:
-        path = Path(template.format(ep=f"ep{number}"))
+        path = Path(template.format(ep=f"ep{number}", previous=f"ep{previous}"))
         if index != 7:
             yield path
             continue
@@ -306,9 +306,9 @@ def _paths(root, index, number):
                 yield path.parent / name
 
 
-def _cell(root, index, number, slot, air, now, draft, deadlines, historical):
+def _cell(root, index, number, slot, air, now, draft, deadlines, historical, previous):
     item = ITEMS[index]
-    cell = dict(name=item.name, path=item.paths[0].format(ep=f"ep{number}"), status="not_applicable",
+    cell = dict(name=item.name, path=item.paths[0].format(ep=f"ep{number}", previous=f"ep{previous}"), status="not_applicable",
                 bytes=None, sha256=None, produced_at=None, time_source=None, deadline=None, reason=None)
     if item.slot not in ("*", slot):
         return cell
@@ -334,9 +334,9 @@ def _cell(root, index, number, slot, air, now, draft, deadlines, historical):
     cell["deadline"] = due.isoformat() if due else None
     reason = "找不到檔案"
     try:
-        for path in _paths(root, index, number):
+        for path in _paths(root, index, number, previous):
             try:
-                result = _inspect(root, path, index, number, draft)
+                result = _inspect(root, path, index, previous if index == 11 else number, draft)
             except FileNotFoundError:
                 continue
             except UnicodeDecodeError:
@@ -355,7 +355,7 @@ def _cell(root, index, number, slot, air, now, draft, deadlines, historical):
     if cell["produced_at"]:
         reason = None
     if rule == PENDING:
-        cell.update(status="undefined", reason="還沒有自動產出" if index == 11 else "期限待 t11 確認")
+        cell.update(status="undefined", reason="期限待 t11 確認")
     elif due is None:
         # No script means the 15-minute timer hasn't started. Only #12 can alert.
         cell.update(status="not_due" if draft["status"] == "not_due" else "missing",
@@ -388,6 +388,10 @@ def build_grid(root, now, deadlines=None, baseline=82):
         raise ValueError("registry 缺 episodes")
     episodes = {}
     errors = {}
+    fridays = {}
+    for key, entry in entries.items():
+        if re.fullmatch(r"ep[1-9][0-9]*", key) and isinstance(entry, dict) and entry.get("slot_type") == "fri":
+            fridays[str(entry.get("air_date"))] = int(key[2:])
     for key, entry in entries.items():
         if not re.fullmatch(r"ep[1-9][0-9]*", key):
             errors["registry-key"] = "registry 集號格式錯誤"
@@ -409,9 +413,10 @@ def build_grid(root, now, deadlines=None, baseline=82):
             errors["registry:" + key] = f"{key.upper()} registry 集數資料無效"
             continue
         cells = {}
+        previous = fridays.get(max((day for day in fridays if day < str(air)), default=None))
         for index in ITEMS:
             cells[str(index)] = _cell(root, index, number, slot, air, now, cells.get("12"), deadlines,
-                                      number <= baseline)
+                                      number <= baseline, previous)
         episodes[key] = dict(air_date=str(air), slot_type=slot, cells=cells)
     if not episodes:
         raise ValueError("registry 缺 EP77 起應檢集數")
