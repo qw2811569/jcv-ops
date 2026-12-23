@@ -1046,7 +1046,7 @@ class Jo60Tests(unittest.TestCase):
         self.assertIsNone(self.grid("24T13:00").get("unregistered_today"))  # Thu
         self.assertEqual(self.grid("25T12:00").get("unregistered_today"), "2026-12-25")
         self.cycle(stamp="23T12:00")
-        self.assertIn("今天沒有登記集數；停播請登記成 cancelled", self.dispatch.call_args.args[0])
+        self.assertIn("今天沒有登記集數；停播請登記成 cancelled，並保留 air_date", self.dispatch.call_args.args[0])
         self.cycle(stamp="23T12:15")
         self.assertEqual(self.dispatch.call_count, 1)
         # Cancelled entry counts as registered.
@@ -1152,12 +1152,22 @@ class Jo60Tests(unittest.TestCase):
             d = self.write(folder + pc.SCRIPT, raw)
             self.write(folder + "receipt.json", {"episode": "ep83", "revision": 0, "complete": True, "at": at("23T19:00").isoformat(), "files": [{"name": pc.SCRIPT, "sha256": d, "bytes": len(raw)}]})
             self.assertEqual(self.grid()["episodes"]["ep83"]["cells"]["12"]["status"], "ok" if ok else "missing")
-        # #13 cards non-empty
+        # #13 requires top-level dict with at least one non-empty dict or list value.
         cfolder = "data/drive-received/ep83/cards/r0/"
-        for raw, ok in ((b'{"episode":"ep83","cards":[]}', False), (b'{"episode":"ep83","cards":[{"id":1}]}', True)):
+        for raw, ok in (
+            (b'{"episode":"ep83"}', False),
+            (b'{"episode":"ep83","cards":[]}', False),
+            (b'{"episode":"ep83","sets":[{"id":"s1"}]}', True),
+            (b'{"episode":"ep83","px":{"SYN001":100}}', True),
+            (b'{"episode":"ep83","series":[{"date":"2026-12-23"}]}', True),
+            (b'{"episode":"ep83","cards":{"main":{"title":"demo"}}}', True),
+        ):
             d = self.write(cfolder + pc.CARDS, raw, mtime="23T19:00")
             self.write(cfolder + "receipt.json", {"episode": "ep83", "revision": 0, "complete": True, "at": at("23T19:00").isoformat(), "files": [{"name": pc.CARDS, "sha256": d, "bytes": len(raw)}]})
-            self.assertEqual(self.grid()["episodes"]["ep83"]["cells"]["13"]["status"], "ok" if ok else "missing")
+            cell = self.grid()["episodes"]["ep83"]["cells"]["13"]
+            self.assertEqual(cell["status"], "ok" if ok else "missing", raw)
+            if not ok:
+                self.assertIn("圖卡資料是空的", cell["reason"], raw)
         # #15 transcript >= 2000 chars
         self.write("ep83/ep83-逐字稿.md", _syn_md(83, 1999))
         self.assertEqual(self.grid()["episodes"]["ep83"]["cells"]["15"]["status"], "missing")

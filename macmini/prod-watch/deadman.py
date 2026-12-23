@@ -350,17 +350,6 @@ def _load_state(state_path: Path) -> dict:
     return {"alerted": False}
 
 
-def _state_dir_writable(state_dir: Path) -> bool:
-    try:
-        state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with tempfile.TemporaryFile(dir=str(state_dir)) as probe:
-            probe.write(b"ok")
-            probe.flush()
-        return True
-    except OSError:
-        return False
-
-
 def _save_state_atomic(state_dir: Path, state_path: Path, state: dict) -> None:
     state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{state_path.name}-", dir=str(state_dir))
@@ -413,9 +402,13 @@ def run_check(
     telegram_status = "none"
     next_alerted = bool(state.get("alerted", False))
     state_error = None
-    can_write_state = True if check_only else _state_dir_writable(state_dir)
-    if not can_write_state:
-        state_error = "STATE_WRITE_FAILED"
+    can_write_state = True
+    if not check_only:
+        try:
+            _save_state_atomic(state_dir, state_path, state)
+        except OSError:
+            can_write_state = False
+            state_error = "STATE_WRITE_FAILED"
 
     if not status["healthy"]:
         if grace:

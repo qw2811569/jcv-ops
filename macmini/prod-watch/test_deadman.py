@@ -260,6 +260,22 @@ class DeadmanTests(unittest.TestCase):
             self.assertEqual(res["action"], "suppressed_state_error")
         self.assertEqual(len(self.tg.messages), 0)
 
+    def test_state_path_is_directory_throttles_without_spam(self):
+        self.write_latest(NOW - timedelta(minutes=46))
+        (self.state_dir / "state.json").mkdir(parents=True, exist_ok=True)
+        for i in range(5):
+            res = self.run_once(now=NOW + timedelta(minutes=15 * i))
+            self.assertEqual(res["state_error"], "STATE_WRITE_FAILED")
+        self.assertEqual(len(self.tg.messages), 0)
+
+        nine_am_tw = datetime.fromisoformat("2026-12-24T09:00:00+08:00").astimezone(timezone.utc)
+        self.write_latest(nine_am_tw - timedelta(minutes=46))
+        for i in range(5):
+            res = self.run_once(now=nine_am_tw + timedelta(minutes=15 * i))
+            self.assertEqual(res["state_error"], "STATE_WRITE_FAILED")
+        self.assertEqual(len(self.tg.messages), 1)
+        self.assertIn("每天僅提醒一次", self.tg.messages[0]["text"])
+
     def test_extreme_timestamp_and_non_ascii_token_do_not_crash(self):
         self.latest.write_text(json.dumps({"at_utc": "9999-12-31T23:59:59Z"}), encoding="utf-8")
         res = self.run_once()

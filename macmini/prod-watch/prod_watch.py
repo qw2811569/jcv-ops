@@ -4799,7 +4799,7 @@ def _produce_events(grid, previous, preflight_enabled=False):
     unregistered = grid.get("unregistered_today")
     if isinstance(unregistered, str) and unregistered:
         key = f"unregistered:{unregistered}"
-        msg = f"{unregistered} 今天沒有登記集數；停播請登記成 cancelled"
+        msg = f"{unregistered} 今天沒有登記集數；停播請登記成 cancelled，並保留 air_date"
         issues.append(make_issue("produce:" + key, "produce", "Podcast 登記表漏登", msg))
         if not sent.get(key):
             changes[key] = ("missing", msg)

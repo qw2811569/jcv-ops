@@ -359,9 +359,8 @@ def _validate(doc, index, number, draft, late_start, air=None):
             if not isinstance(entry, dict) or not entry.get("sha256") or not entry.get("bytes"):
                 raise ValueError("缺預覽完成記錄")
     if index == 13:
-        cards = doc.get("cards")
-        if not isinstance(cards, list) or not any(cards):
-            raise ValueError("缺圖卡資料 cards")
+        if not any(isinstance(v, (dict, list)) and bool(v) for v in doc.values()):
+            raise ValueError("圖卡資料是空的")
     if index == 18:
         rows = doc.get("candidates")
         if not isinstance(rows, list) or not rows or not all(

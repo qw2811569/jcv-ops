@@ -594,7 +594,7 @@ PY
 每輪在獨立子程序檢查 EP77 起到台北明天的實際產出，上限 60 秒加 2 秒回傳時間。正式根唯讀。外部設定未指定 `produce_check` 時預設啟用。期限表見 `produce_check.py` 的 `ITEMS`。`produce_check.deadlines` 採相對播出日的「日數 HH:MM」，可覆寫 `10`、`10_final`、`11`、`13`、`19`、`19_wed`、`19_fri`、`20`。若外部設定曾複製舊版預設值，換版時須核對並移除過時的覆寫。第 11 項看前一個週五所有非停播集數資料夾裡的 `research-mainline-shadow-settlement.json`，由週五選股排程結算後寫入，時間用 `settled_at`，期限 19:15；同一天兩集時每一集都要結算完成。前一週是 `MISSED_ISSUANCE`（沒有名單）時顯示不適用，因為那份記錄是週六漏發流程寫的，不能證明週五有結算。
 
 - 第 19、20 項「放料」獨立讀取內碟 `~/.local/state/jcv-podcast/drive-feed/`（不放寬原本 Podcast 正式根檢查；可用 `produce_check.drive_feed_root` 覆寫），檔名依播出日：週三 `state/YYYY-MM-DD-wed.json`（期限 17:00）、週五 `state/YYYY-MM-DD-fri-1.json`（17:00）與 `state/YYYY-MM-DD-fri-2.json`（19:15）。`status`、`upload.status` 皆為 `DONE`、`upload.verified_files` 非空、且 `preparation.episode` 相符才算送到；送達時間優先取 `runs/` 底下不跟隨捷徑的 `upload.readback_path` 內 `checked_at`（UTC 轉台北），讀不到則退回 state 檔修改時間。不查 17:20 研究主線放料；休市週五照查不關掉；不把檔案內容、Drive ID 或清單寫進通知、紀錄或測試。
-- 登記表 `status` 為 `cancelled` 的集數整集不查。週三、週五 12:00 起登記表若完全沒有當天播出日（含 `cancelled`），會通知「今天沒有登記集數；停播請登記成 cancelled」。
+- 登記表 `status` 為 `cancelled` 的集數整集不查。週三、週五 12:00 起登記表若完全沒有當天播出日（含 `cancelled`），會通知「今天沒有登記集數；停播請登記成 cancelled，並保留 air_date」。
 - 內容門檻只擋空殼與標題檔（第 6、7 項不加內容門檻）；第 2 項採用 `late-start` 時 `captured_at` 須晚於播出日 13:30；第 9 項依 `preview-complete.json` 核對該集資料夾內的 `json`、`md` 實檔大小與 SHA。跨集同項 SHA 相同（第 6 項等共用／自有身分項除外）或 `.md` 首行寫別集集號均判缺件，不用日期猜舊檔。
 - 內容寫的時間比現在晚超過 5 分鐘會判缺件並註明「內容寫的時間在未來，不能當證據」；檔案或資料夾打不開（非找不到之 `OSError`）會顯示「檔案打不開，先查權限或外接碟」且連續兩輪才報；較舊收件記錄損壞但後面有完整版時改用後面那版。
 - `state_dir/grid.json` 以 `episodes.epN.cells` 儲存各項，路徑見報告的 `produce_check.path`。時間優先用產出內容，其次用 mtime。第 12 項看首份完整收稿。第 13 項的收件紀錄每輪重寫，驗過大小與 SHA 後用 `card-data.json` 的 mtime。第 14 項核對最新完整稿，版號、稿件 SHA 或收件期限改變就重新判定。收件紀錄每輪重寫，所以不比對預檢當時記下的收件紀錄 SHA。
@@ -612,7 +612,7 @@ PY
 
 - 安裝在內碟 `$HOME/.local/libexec/jcv/deadman.py`（權限 `0755`），由 `/usr/bin/python3 -I -B` 每 900 秒執行（`RunAtLoad = true`）。
 - **不 import `prod_watch.py` 或 `produce_check.py`，也不讀外接碟 `/Volumes/JCV-Projects`**，避免主巡檢壞掉或外接碟卸載時跟著失效。
-- 讀取 `~/Library/Logs/jiucai-disk-watch/latest.json` 的 `at_utc`：檔案不存在、損壞、時間在未來超過 5 分鐘、或超過 45 分鐘未更新時發一則 Telegram；恢復時發一則「巡檢恢復」。同一次停擺只發一則，送失敗下一輪補送。
+- 讀取 `~/Library/Logs/jiucai-disk-watch/latest.json` 的 `at_utc`：檔案不存在、損壞、時間在未來超過 5 分鐘、或超過 45 分鐘未更新時發一則 Telegram；恢復時發一則「巡檢恢復」。同一次停擺只發一則，送失敗下一輪補送。**例外**：狀態檔寫不進去時不送恢復通知，停擺僅在台北時間 09:00–09:14 那輪提醒一次（該輪送失敗或落在開機／睡醒 20 分鐘內則順延至隔天）；排查請看 `deadman.log` 的 `state_error: STATE_WRITE_FAILED`。
 - 剛開機（`kern.boottime`）或剛睡醒（`kern.waketime`）20 分鐘內不發。Telegram 憑證沿用 `~/.config/jcv/portfolio-dashboard/portfolio-runtime.env`，錯誤訊息與狀態檔不帶 token 或 chat id。狀態檔存於 `~/Library/Logs/jcv-prod-watch-deadman/state.json`（權限 `0600`，寫暫存再改名）。
 
 ### 安裝步驟（本人點頭後執行）
