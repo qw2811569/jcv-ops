@@ -10,6 +10,7 @@ mac-mini 沒有這條排程，mac-mini 版 auto-transcript 尚未上線
 from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -17,6 +18,7 @@ import stat
 from typing import NamedTuple, Union
 
 TAIPEI = timezone(timedelta(hours=8))
+FUTURE_SKEW = timedelta(minutes=5)
 MIN_JPEG_BYTES = 10 * 1024
 MAX_FILE_BYTES = 64 * 1024 * 1024
 PENDING = "pending_definition"
@@ -29,9 +31,15 @@ CARDS = "card-data.json"
 MISSED = "MISSED_ISSUANCE"
 SETTLED = ("CLOSED_POSITIONS", "CLOSED_CASH", "VOID_CALENDAR", "VOID_SOURCE", MISSED)
 RECEIVED = "data/drive-received/{ep}/"
+DEFAULT_FEED_ROOT = "~/.local/state/jcv-podcast/drive-feed"
 EVENING = "0 18:30"
 NIGHT = "0 21:00"
 NEXT_NOON = "1 12:00"
+FEED_STATUS_RE = re.compile(r"^[A-Z0-9_]{1,40}$")
+SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+EP_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])ep([1-9][0-9]*)(?![0-9])", re.I)
+SRT_TIME_RE = re.compile(r"^\d{1,2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*\d{1,2}:\d{2}:\d{2}[,.]\d{3}")
+SHARED_OR_OWN_IDENTITY = frozenset({6, 11, 14, 19, 20})
 
 
 class Item(NamedTuple):
@@ -65,9 +73,24 @@ ITEMS = {
     16: Item("字幕", "*", NEXT_NOON, ("{ep}/published-asr.srt",)),
     17: Item("短影音候選", "*", NEXT_NOON, ("{ep}/shorts-candidates.json",)),
     18: Item("聽寫錯字庫", "*", NEXT_NOON, ("data/voice-lexicon-candidates/{ep}.json",)),
+    19: Item("放料", "*", "0 17:00", ("state/{air}-{feed_slot}.json",)),
+    20: Item("放料第二包", "fri", "0 19:15", ("state/{air}-fri-2.json",)),
 }
-DEFAULT_DEADLINES = {str(i): ITEMS[i].due for i in (10, 11, 13)}
+DEFAULT_DEADLINES = {str(i): ITEMS[i].due for i in (10, 11, 13, 19, 20)}
 DEFAULT_DEADLINES["10_final"] = ITEMS[10].final_due
+DEFAULT_DEADLINES["19_wed"] = ITEMS[19].due
+DEFAULT_DEADLINES["19_fri"] = ITEMS[19].due
+
+# Thresholds set below 30% of the historical EP60-EP83 minimums to block empty shells only.
+ROW_RULES = {
+    1: ("candidate_union", 10, ("stock_id", "name")),
+    3: ("required_inputs", 10, ("path", "sha256")),
+    4: ("rows", 2, ("date", "market", "index_close")),
+    5: ("rows", 100, ("security", "measures")),
+    8: ("evidence", 100, ("stock_id", "metrics")),
+    17: ("candidates", 1, ("from_cue", "hook_text")),
+}
+TEXT_MIN_CHARS = {12: 1000, 15: 2000, 16: 1000}
 
 
 def _directory(root, relative):
@@ -124,6 +147,20 @@ def _json(raw):
     return doc
 
 
+def _has_value(value):
+    if value is None or isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return True
+    if isinstance(value, float):
+        return math.isfinite(value)
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, (dict, list)):
+        return bool(value)
+    return False
+
+
 def _matches(value, number):
     return str(value).lower() in (str(number), f"ep{number}")
 
@@ -134,7 +171,7 @@ def _identity(doc, number):
             raise ValueError("集號不符")
 
 
-def _time(doc, field, fallback):
+def _time(doc, field, fallback, default_tz=TAIPEI):
     if field:
         value = doc
         for key in field.split("."):
@@ -149,45 +186,51 @@ def _time(doc, field, fallback):
                 value = re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", value)
                 stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
                 if stamp.tzinfo is None:
-                    stamp = stamp.replace(tzinfo=TAIPEI)
+                    stamp = stamp.replace(tzinfo=default_tz)
                 return stamp.astimezone(TAIPEI), "content"
             except (ValueError, OverflowError):
                 raise ValueError("時間欄位無效") from None
     return fallback, "mtime"
 
 
-def _received(root, pattern, number, latest):
+def _check_not_future(stamp, source, now):
+    if source == "content" and now is not None and stamp - now > FUTURE_SKEW:
+        raise ValueError("內容寫的時間在未來，不能當證據")
+
+
+def _iter_received(root, pattern, number, latest):
     # drive-receive leaves incomplete attempts in place. Only a complete
     # revision supersedes an earlier receipt (r10 comes after r9).
     folder = pattern.parent.parent
     revisions = sorted((int(name[1:]) for name in _names(root, folder)
                         if re.fullmatch(r"r(0|[1-9][0-9]*)", name)), reverse=latest)
+    last_error = None
+    found = False
     for revision in revisions:
         parent = folder / f"r{revision}"
         try:
             raw, _ = _read(root, parent / "receipt.json")
             receipt = _json(raw)
+            if not isinstance(receipt, dict):
+                raise ValueError("收件記錄格式錯誤")
+            if receipt.get("complete") is False:
+                continue
+            if receipt.get("complete") is not True:
+                raise ValueError("缺完整收件標記")
+            _identity(receipt, number)
+            if type(receipt.get("revision")) is not int or receipt["revision"] != revision:
+                raise ValueError("收件版號不符")
         except FileNotFoundError:
             continue
-        if not isinstance(receipt, dict):
-            raise ValueError("收件記錄格式錯誤")
-        if receipt.get("complete") is False:
+        except (ValueError, UnicodeDecodeError, OSError) as exc:
+            if latest:
+                raise
+            last_error = exc
             continue
-        if receipt.get("complete") is not True:
-            raise ValueError("缺完整收件標記")
-        _identity(receipt, number)
-        if type(receipt.get("revision")) is not int or receipt["revision"] != revision:
-            raise ValueError("收件版號不符")
-        return parent / pattern.name, receipt, hashlib.sha256(raw).hexdigest()
-    raise ValueError("尚無完整收件記錄")
-
-
-# Producer payloads, not timestamps or schema labels, establish non-emptiness.
-DATA_FIELDS = {
-    1: ("candidate_union", list), 3: ("required_inputs", list),
-    4: ("rows", list), 5: ("rows", list), 8: ("evidence", list),
-    17: ("candidates", list), 18: ("candidates", list),
-}
+        found = True
+        yield parent / pattern.name, receipt, hashlib.sha256(raw).hexdigest()
+    if not found:
+        raise last_error if last_error is not None else ValueError("尚無完整收件記錄")
 
 
 def _day(value):
@@ -217,12 +260,74 @@ def _holiday_postclose(doc, delta, air):
     return True, ok
 
 
+def _validate_md_text(text, index, number):
+    lines = text.lstrip("\ufeff").splitlines()
+    for line in lines:
+        if line.strip():
+            found = EP_TOKEN_RE.findall(line)
+            if found and str(number) not in found:
+                raise ValueError(f"寫的是 EP{found[0]}")
+            break
+    min_chars = TEXT_MIN_CHARS[index]
+    body_chars = sum(
+        len(re.sub(r"\s+", "", line))
+        for line in lines
+        if line.strip() and not line.lstrip().startswith("#")
+    )
+    if body_chars < min_chars:
+        label = "稿件" if index == 12 else "逐字稿"
+        raise ValueError(f"{label}正文不足 {min_chars} 字")
+
+
+def _validate_srt_text(text):
+    body_chars = 0
+    for line in text.lstrip("\ufeff").splitlines():
+        stripped = line.strip()
+        if not stripped or re.fullmatch(r"\d+", stripped) or SRT_TIME_RE.match(stripped):
+            continue
+        body_chars += len(re.sub(r"\s+", "", stripped))
+    min_chars = TEXT_MIN_CHARS[16]
+    if body_chars < min_chars:
+        raise ValueError(f"字幕正文不足 {min_chars} 字")
+
+
+def _validate_preview_files(root, doc, number):
+    ep_dir = f"ep{number}"
+    for key in ("json", "md"):
+        entry = doc.get(key)
+        if not isinstance(entry, dict):
+            raise ValueError("缺預覽完成記錄")
+        rel = entry.get("path")
+        expected_bytes = entry.get("bytes")
+        expected_sha = entry.get("sha256")
+        if (not isinstance(rel, str) or not rel or "\x00" in rel or "\\" in rel
+                or rel.startswith("/") or type(expected_bytes) is not int or expected_bytes <= 0
+                or not isinstance(expected_sha, str) or not SHA256_HEX_RE.fullmatch(expected_sha)):
+            raise ValueError("缺預覽完成記錄")
+        parts = rel.split("/")
+        if len(parts) < 2 or any(part in ("", ".", "..") for part in parts) or parts[0] != ep_dir:
+            raise ValueError(f"預覽檔路徑超出 {ep_dir}（{key}）")
+        try:
+            raw, _ = _read(root, Path(rel))
+        except FileNotFoundError:
+            raise ValueError(f"預覽檔不見（{key}）") from None
+        except ValueError:
+            raise ValueError(f"預覽檔無效（{key}）") from None
+        if len(raw) != expected_bytes or hashlib.sha256(raw).hexdigest() != expected_sha.lower():
+            raise ValueError(f"預覽檔大小或 SHA 不符（{key}）")
+
+
 def _validate(doc, index, number, draft, late_start, air=None):
     data_index = 1 if late_start else index
-    if data_index in DATA_FIELDS:
-        key, kind = DATA_FIELDS[data_index]
-        if not isinstance(doc.get(key), kind) or not any(doc[key]):
+    if data_index in ROW_RULES:
+        key, minimum, required = ROW_RULES[data_index]
+        rows = doc.get(key)
+        if not isinstance(rows, list):
             raise ValueError(f"缺少有效資料 {key}")
+        valid = [row for row in rows
+                 if isinstance(row, dict) and all(_has_value(row.get(field)) for field in required)]
+        if len(valid) < minimum:
+            raise ValueError(f"缺少有效資料 {key}（至少 {minimum} 列）")
     if data_index == 2:
         delta = doc.get("market_delta")
         rows = delta.get("rows") if isinstance(delta, dict) else None
@@ -250,10 +355,17 @@ def _validate(doc, index, number, draft, late_start, air=None):
             raise ValueError("缺結算結果")
     if index == 9:
         for key in ("json", "md"):
-            if not isinstance(doc.get(key), dict) or not doc[key].get("sha256") or not doc[key].get("bytes"):
+            entry = doc.get(key)
+            if not isinstance(entry, dict) or not entry.get("sha256") or not entry.get("bytes"):
                 raise ValueError("缺預覽完成記錄")
-    if index == 13 and not any(v for k, v in doc.items() if k not in ("episode", "ep", "episode_number", "r")):
-        raise ValueError("缺圖卡資料")
+    if index == 13:
+        if not any(isinstance(v, (dict, list)) and bool(v) for v in doc.values()):
+            raise ValueError("圖卡資料是空的")
+    if index == 18:
+        rows = doc.get("candidates")
+        if not isinstance(rows, list) or not rows or not all(
+                isinstance(row, dict) and _has_value(row.get("word")) for row in rows):
+            raise ValueError("缺少有效資料 candidates")
     if index == 6:
         rows = doc.get("episodes")
         if not isinstance(rows, list) or not any(isinstance(row, dict) and _matches(row.get("episode"), number)
@@ -265,9 +377,20 @@ def _validate(doc, index, number, draft, late_start, air=None):
         _identity(doc["metadata"], number)
     if index == 10:
         calls = doc.get("calls")
-        if not isinstance(calls, list) or not calls or not all(
-                isinstance(call, dict) and call.get("kind") in ("CASH", "STOCK") for call in calls):
+        if not isinstance(calls, list) or not calls:
             raise ValueError("缺選股或空手紀錄")
+        for call in calls:
+            if not isinstance(call, dict):
+                raise ValueError("缺選股或空手紀錄")
+            kind = call.get("kind")
+            if kind == "STOCK":
+                if not _has_value(call.get("stock_id")):
+                    raise ValueError("STOCK 缺少股票代號")
+            elif kind == "CASH":
+                if not _has_value(call.get("reason")):
+                    raise ValueError("CASH 缺少 reason")
+            else:
+                raise ValueError("缺選股或空手紀錄")
     if index == 14:
         if not draft["produced_at"]:
             raise ValueError("缺最新完整稿，無法核對 SHA")
@@ -290,12 +413,11 @@ def _validate(doc, index, number, draft, late_start, air=None):
             raise ValueError("缺含時區的預檢時間")
 
 
-def _inspect(root, path, index, number, draft, air=None, latest=False):
-    receipt = None
-    if index in (12, 13):
-        path, receipt, receipt_sha = _received(root, path, number, latest)
+def _inspect_single(root, path, index, number, draft, air, now, receipt, receipt_sha, prior_shas):
     raw, modified = _read(root, path)
     digest = hashlib.sha256(raw).hexdigest()
+    if prior_shas and digest in prior_shas:
+        raise ValueError(f"跟 EP{prior_shas[digest]} 一模一樣")
     doc = {}
     late_start = path.name == Path(LATE_START).name
     if path.suffix == ".json":
@@ -303,9 +425,15 @@ def _inspect(root, path, index, number, draft, air=None, latest=False):
         if not isinstance(doc, dict):
             raise ValueError("預期 JSON 物件")
         _validate(doc, index, number, draft, late_start, air)
+        if index == 9:
+            _validate_preview_files(root, doc, number)
     elif index == 7:
         if len(raw) < MIN_JPEG_BYTES or not raw.startswith(b"\xff\xd8\xff") or not raw.endswith(b"\xff\xd9"):
             raise ValueError("JPEG 太小或格式錯誤")
+    elif index in (12, 15):
+        _validate_md_text(raw.decode("utf-8"), index, number)
+    elif index == 16:
+        _validate_srt_text(raw.decode("utf-8"))
     elif not raw.decode("utf-8").strip():
         raise ValueError("文字空白")
     if receipt:
@@ -318,6 +446,11 @@ def _inspect(root, path, index, number, draft, air=None, latest=False):
     if index == 14:
         doc = doc[CHECKED_DRAFT]
     stamp, source = _time(receipt or doc, field, modified)
+    _check_not_future(stamp, source, now)
+    if index == 2 and late_start:
+        cutoff = datetime.fromisoformat(f"{air}T13:30:00+08:00")
+        if source != "content" or stamp <= cutoff:
+            raise ValueError("late-start 早於播出日 13:30，不算盤後補料")
     if index == 14 and stamp < datetime.fromisoformat(draft["produced_at"]):
         raise ValueError("預檢早於收稿")
     result = dict(path=str(path), bytes=len(raw), sha256=digest, produced_at=stamp.isoformat(), time_source=source)
@@ -328,14 +461,120 @@ def _inspect(root, path, index, number, draft, air=None, latest=False):
     return result
 
 
+def _inspect(root, path, index, number, draft, air=None, latest=False, now=None, prior_shas=None):
+    if index not in (12, 13):
+        return _inspect_single(root, path, index, number, draft, air, now, None, None, prior_shas)
+    last_error = None
+    for candidate_path, receipt, receipt_sha in _iter_received(root, path, number, latest):
+        try:
+            return _inspect_single(root, candidate_path, index, number, draft, air, now,
+                                   receipt, receipt_sha, prior_shas)
+        except (FileNotFoundError, ValueError, UnicodeDecodeError, OSError) as exc:
+            if latest:
+                raise
+            last_error = exc
+    raise last_error if last_error is not None else ValueError("尚無完整收件記錄")
+
+
+def _safe_status_token(value):
+    return value if isinstance(value, str) and FEED_STATUS_RE.fullmatch(value) else None
+
+
+def _resolve_readback_rel(feed_root, raw_path):
+    if not isinstance(raw_path, str) or not raw_path or "\x00" in raw_path or "\\" in raw_path:
+        return None
+    runs_dir = Path(feed_root) / "runs"
+    if raw_path.startswith("~"):
+        candidate = os.path.expanduser(raw_path)
+    else:
+        candidate = raw_path
+    if os.path.isabs(candidate):
+        matched_rel = None
+        for base in (str(runs_dir), os.path.realpath(str(runs_dir))):
+            prefix = base.rstrip("/") + "/"
+            if candidate.startswith(prefix):
+                matched_rel = candidate[len(prefix):]
+                break
+        if matched_rel is None:
+            return None
+        rel_str = matched_rel
+    else:
+        if not candidate.startswith("runs/"):
+            return None
+        rel_str = candidate[len("runs/"):]
+    parts = rel_str.split("/")
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        return None
+    return Path(*parts)
+
+
+def _inspect_feed(feed_root, rel_path, number, now):
+    raw, modified = _read(feed_root, rel_path)
+    digest = hashlib.sha256(raw).hexdigest()
+    doc = _json(raw)
+    if not isinstance(doc, dict):
+        raise ValueError("預期 JSON 物件")
+    prep = doc.get("preparation")
+    has_ep = isinstance(prep, dict) and _has_value(prep.get("episode"))
+    if has_ep and str(prep.get("episode")).lower() != f"ep{number}":
+        raise ValueError("放料集號不符")
+    status = doc.get("status")
+    if status != "DONE":
+        token = _safe_status_token(status)
+        raise ValueError(f"放料停在 {token}" if token else "放料狀態不是 DONE")
+    if not has_ep:
+        raise ValueError("放料集號不符")
+    upload = doc.get("upload")
+    if not isinstance(upload, dict) or not upload:
+        raise ValueError("放料缺少上傳記錄")
+    up_status = upload.get("status")
+    if up_status != "DONE":
+        token = _safe_status_token(up_status)
+        raise ValueError(f"上傳停在 {token}" if token else "上傳狀態不是 DONE")
+    verified = upload.get("verified_files")
+    if not isinstance(verified, list) or not verified:
+        raise ValueError("送了但沒有讀回核對")
+
+    stamp, source = modified, "mtime"
+    rb_rel = _resolve_readback_rel(feed_root, upload.get("readback_path"))
+    if rb_rel is not None:
+        try:
+            rb_raw, _ = _read(Path(feed_root) / "runs", rb_rel)
+            rb_doc = _json(rb_raw)
+            if isinstance(rb_doc, dict) and rb_doc.get("checked_at"):
+                rb_stamp, rb_source = _time(rb_doc, "checked_at", modified, default_tz=timezone.utc)
+                _check_not_future(rb_stamp, rb_source, now)
+                stamp, source = rb_stamp, rb_source
+        except ValueError as exc:
+            if "未來" in str(exc):
+                raise
+        except (OSError, UnicodeDecodeError):
+            pass
+
+    return dict(path=str(rel_path), bytes=len(raw), sha256=digest, produced_at=stamp.isoformat(), time_source=source)
+
+
 def _due(air, rule):
     offset, clock = rule.split()
     return datetime.fromisoformat(f"{air}T{clock}+08:00") + timedelta(days=int(offset))
 
 
-def _paths(root, index, number, previous=None):
+def _deadline_rule(index, slot, overrides):
+    if index == 19:
+        if f"19_{slot}" in overrides:
+            return overrides[f"19_{slot}"]
+        if "19" in overrides:
+            return overrides["19"]
+        return DEFAULT_DEADLINES["19"]
+    if str(index) in DEFAULT_DEADLINES:
+        return overrides.get(str(index), DEFAULT_DEADLINES[str(index)])
+    return ITEMS[index].due
+
+
+def _paths(root, index, number, previous=None, air=None, slot=None):
+    feed_slot = "wed" if slot == "wed" else "fri-1"
     for template in ITEMS[index].paths:
-        path = Path(template.format(ep=f"ep{number}", previous=f"ep{previous}"))
+        path = Path(template.format(ep=f"ep{number}", previous=f"ep{previous}", air=air, feed_slot=feed_slot))
         if index != 7:
             yield path
             continue
@@ -345,19 +584,80 @@ def _paths(root, index, number, previous=None):
                 yield path.parent / name
 
 
-def _cell(root, index, number, slot, air, now, draft, deadlines, historical, previous):
+def _finalize_cell(cell, now, due, rule, reason, saw_oserror, saw_non_oserror):
+    if cell["produced_at"]:
+        reason = None
+    elif saw_oserror and not saw_non_oserror:
+        cell["read_error"] = True
+    if rule == PENDING:
+        cell.update(status="undefined", reason="期限待 t11 確認")
+    elif due is None:
+        cell.update(status="missing", reason=reason)
+    elif now < due:
+        cell.update(status="not_due", reason=reason)
+    elif reason:
+        cell.update(status="missing", reason=reason)
+    elif datetime.fromisoformat(cell["produced_at"]) > due:
+        cell.update(status="late", reason="產出超過期限")
+    else:
+        cell.update(status="ok")
+    return cell
+
+
+def _cell_settlement_multi(root, cell, previous_list, due, rule, now):
+    failed = []
+    latest_ok = None
+    all_oserror = True
+    for prev_ep in previous_list:
+        path = Path(ITEMS[11].paths[0].format(previous=f"ep{prev_ep}"))
+        try:
+            res = _inspect(root, path, 11, prev_ep, None, None, now=now)
+        except FileNotFoundError:
+            failed.append((prev_ep, str(path), "找不到檔案"))
+            all_oserror = False
+        except UnicodeDecodeError:
+            failed.append((prev_ep, str(path), "文字非 UTF-8"))
+            all_oserror = False
+        except ValueError as exc:
+            failed.append((prev_ep, str(path), str(exc)))
+            all_oserror = False
+        except OSError as exc:
+            failed.append((prev_ep, str(path), f"檔案打不開，先查權限或外接碟（{type(exc).__name__}）"))
+        else:
+            if res.get("settlement") == MISSED:
+                continue
+            if latest_ok is None or res["produced_at"] > latest_ok["produced_at"]:
+                latest_ok = res
+    if failed:
+        cell["path"] = failed[0][1]
+        reason = "、".join(f"EP{ep} 尚未結算（{why}）" for ep, _, why in failed)
+        return _finalize_cell(cell, now, due, rule, reason, all_oserror, not all_oserror)
+    if latest_ok is None:
+        cell.update(deadline=None, reason="前一週沒有名單，沒有東西可以結算")
+        return cell
+    cell.update(latest_ok)
+    return _finalize_cell(cell, now, due, rule, None, False, False)
+
+
+def _cell(root, index, number, slot, air, now, draft, overrides, historical, previous,
+          prior_shas=None, feed_root=None):
     item = ITEMS[index]
-    cell = dict(name=item.name, path=item.paths[0].format(ep=f"ep{number}", previous=f"ep{previous}"), status="not_applicable",
-                bytes=None, sha256=None, produced_at=None, time_source=None, deadline=None, reason=None)
+    prev_list = previous if isinstance(previous, (list, tuple)) else ([previous] if previous else [])
+    first_prev = prev_list[0] if prev_list else None
+    feed_slot = "wed" if slot == "wed" else "fri-1"
+    cell = dict(name=item.name,
+                path=item.paths[0].format(ep=f"ep{number}", previous=f"ep{first_prev}", air=air, feed_slot=feed_slot),
+                status="not_applicable", bytes=None, sha256=None, produced_at=None, time_source=None,
+                deadline=None, reason=None)
     if item.slot not in ("*", slot):
         return cell
 
-    rule = deadlines[str(index)] if str(index) in DEFAULT_DEADLINES else item.due
+    rule = _deadline_rule(index, slot, overrides)
     if index == 14:
         # #12 measures first delivery. #14 must use the highest complete rK.
         if draft["produced_at"]:
             try:
-                draft = _inspect(root, next(_paths(root, 12, number)), 12, number, None, air, latest=True)
+                draft = _inspect(root, next(_paths(root, 12, number)), 12, number, None, air, latest=True, now=now)
             except (OSError, ValueError):
                 cell.update(status="missing", reason="最新稿或收件記錄無法核對", check_error=True)
                 return cell
@@ -368,22 +668,42 @@ def _cell(root, index, number, slot, air, now, draft, deadlines, historical, pre
     else:
         due = None if rule == PENDING else _due(air, rule)
     if index == 10:
-        final = deadlines["10_final"]
+        final = overrides.get("10_final", DEFAULT_DEADLINES["10_final"])
         cell["final_deadline"] = None if final == PENDING else _due(air, final).isoformat()
     cell["deadline"] = due.isoformat() if due else None
+
+    if index == 14 and due is None:
+        # No script means the 15-minute timer hasn't started. Only #12 can alert.
+        cell.update(status="not_due" if draft["status"] == "not_due" else "missing",
+                    reason="尚無完整稿，無法核對 SHA 或起算期限")
+        return cell
+
+    if index == 11 and len(prev_list) >= 2:
+        return _cell_settlement_multi(root, cell, prev_list, due, rule, now)
+
     reason = "找不到檔案"
+    saw_oserror = False
+    saw_non_oserror = False
+    scan_root = feed_root if index in (19, 20) else root
     try:
-        for path in _paths(root, index, number, previous):
+        for path in _paths(scan_root, index, number, first_prev, air=air, slot=slot):
             try:
-                result = _inspect(root, path, index, previous if index == 11 else number, draft, air)
+                if index in (19, 20):
+                    result = _inspect_feed(scan_root, path, number, now)
+                else:
+                    result = _inspect(scan_root, path, index, first_prev if index == 11 else number,
+                                      draft, air, now=now, prior_shas=prior_shas)
             except FileNotFoundError:
                 continue
             except UnicodeDecodeError:
                 reason = "文字非 UTF-8"
+                saw_non_oserror = True
             except ValueError as exc:
                 reason = str(exc)
+                saw_non_oserror = True
             except OSError as exc:
-                reason = f"無法讀取檔案（{type(exc).__name__}）"
+                reason = f"檔案打不開，先查權限或外接碟（{type(exc).__name__}）"
+                saw_oserror = True
             else:
                 if result.get("settlement") == MISSED:
                     # The Saturday lane wrote this record. Friday has nothing to settle, so it proves nothing.
@@ -394,15 +714,15 @@ def _cell(root, index, number, slot, air, now, draft, deadlines, historical, pre
     except FileNotFoundError:
         pass
     except OSError as exc:
-        reason = f"無法讀取目錄（{type(exc).__name__}）"
+        reason = f"檔案打不開，先查權限或外接碟（{type(exc).__name__}）"
+        saw_oserror = True
+
     if cell["produced_at"]:
         reason = None
+    elif saw_oserror and not saw_non_oserror:
+        cell["read_error"] = True
     if rule == PENDING:
         cell.update(status="undefined", reason="期限待 t11 確認")
-    elif due is None:
-        # No script means the 15-minute timer hasn't started. Only #12 can alert.
-        cell.update(status="not_due" if draft["status"] == "not_due" else "missing",
-                    reason="尚無完整稿，無法核對 SHA 或起算期限")
     elif now < due:
         cell.update(status="not_due", reason=reason)
     elif reason:
@@ -419,9 +739,12 @@ def _cell(root, index, number, slot, air, now, draft, deadlines, historical, pre
     return cell
 
 
-def build_grid(root, now, deadlines=None, baseline=82):
+def build_grid(root, now, deadlines=None, baseline=82, feed_root=None):
     now = now.astimezone(TAIPEI)
-    deadlines = {**DEFAULT_DEADLINES, **(deadlines or {})}
+    overrides = dict(deadlines or {})
+    resolved_feed_root = Path(os.path.expanduser(str(feed_root))) if feed_root is not None else Path(
+        os.path.expanduser(DEFAULT_FEED_ROOT)
+    )
     try:
         registry = _json(_read(root, Path("episode-registry.json"))[0])
     except ValueError:
@@ -432,23 +755,32 @@ def build_grid(root, now, deadlines=None, baseline=82):
     episodes = {}
     errors = {}
     fridays = {}
-    for key, entry in entries.items():
-        if re.fullmatch(r"ep[1-9][0-9]*", key) and isinstance(entry, dict) \
-                and entry.get("slot_type") == "fri" and entry.get("status") != "cancelled":
-            fridays[str(entry.get("air_date"))] = int(key[2:])
+    registered_dates = set()
+    candidates = []
+    seen_valid_episode = False
     for key, entry in entries.items():
         if not re.fullmatch(r"ep[1-9][0-9]*", key):
             errors["registry-key"] = "registry 集號格式錯誤"
             continue
         number = int(key[2:])
+        if isinstance(entry, dict):
+            reg_air = _day(entry.get("air_date"))
+            if reg_air is not None:
+                registered_dates.add(reg_air)
+            if entry.get("slot_type") == "fri" and entry.get("status") != "cancelled" and reg_air is not None:
+                fridays.setdefault(str(reg_air), []).append(number)
         if number < 77:
             continue
         try:
             if not isinstance(entry, dict):
                 raise ValueError
             _identity(entry, number)
+            if entry.get("status") == "cancelled":
+                seen_valid_episode = True
+                continue
             air = date.fromisoformat(entry["air_date"])
             if air > now.date() + timedelta(days=1):
+                seen_valid_episode = True
                 continue
             slot = entry["slot_type"]
             if slot not in ("wed", "fri"):
@@ -456,15 +788,32 @@ def build_grid(root, now, deadlines=None, baseline=82):
         except (ValueError, TypeError, KeyError):
             errors["registry:" + key] = f"{key.upper()} registry 集數資料無效"
             continue
+        candidates.append((number, key, air, slot))
+    for day in fridays:
+        fridays[day].sort()
+    prior_shas = {}
+    for number, key, air, slot in sorted(candidates, key=lambda item: item[0]):
         cells = {}
-        previous = fridays.get(max((day for day in fridays if day < str(air)), default=None))
+        prev_day = max((day for day in fridays if day < str(air)), default=None)
+        previous_list = fridays.get(prev_day, []) if prev_day else []
         for index in ITEMS:
-            cells[str(index)] = _cell(root, index, number, slot, air, now, cells.get("12"), deadlines,
-                                      number <= baseline, previous)
+            item_prior = None if index in SHARED_OR_OWN_IDENTITY else prior_shas.get(index)
+            cells[str(index)] = _cell(
+                root, index, number, slot, air, now, cells.get("12"), overrides,
+                number <= baseline, previous_list, prior_shas=item_prior, feed_root=resolved_feed_root,
+            )
+        for index in ITEMS:
+            if index in SHARED_OR_OWN_IDENTITY:
+                continue
+            sha = cells[str(index)].get("sha256")
+            if sha:
+                prior_shas.setdefault(index, {}).setdefault(sha, number)
         episodes[key] = dict(air_date=str(air), slot_type=slot, cells=cells)
-    if not episodes:
+    if not episodes and not seen_valid_episode:
         raise ValueError("registry 缺 EP77 起應檢集數")
     grid = dict(schema="jcv.podcast-grid/v1", checked_at=now.isoformat(), episodes=episodes)
+    if now.weekday() in (2, 4) and now.hour >= 12 and now.date() not in registered_dates:
+        grid["unregistered_today"] = str(now.date())
     for key, row in episodes.items():
         if row["cells"]["14"].get("check_error"):
             errors["receipt:" + key] = f"{key.upper()} 錄音前檢查無法核對 data/drive-received/{key}/r*/receipt.json 或稿件，期限無法起算"
