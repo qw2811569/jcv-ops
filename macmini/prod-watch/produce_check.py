@@ -190,7 +190,34 @@ DATA_FIELDS = {
 }
 
 
-def _validate(doc, index, number, draft, late_start):
+def _day(value):
+    if not isinstance(value, str) or not re.match(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+        return None
+    try:
+        return date.fromisoformat(value[:10])
+    except ValueError:
+        return None
+
+
+def _holiday_postclose(doc, delta, air):
+    rechecks = doc.get("required_rechecks")
+    if air is None or not isinstance(rechecks, list):
+        return False, False
+    prefix = f"{air} 上市與上櫃"
+    notes = [note for note in rechecks
+             if isinstance(note, str) and note.startswith(prefix) and "休市；行情截至 " in note]
+    if not notes:
+        return False, False
+    before, after = _day(delta.get("before_as_of")), _day(delta.get("after_as_of"))
+    sessions = delta.get("new_sessions")
+    ok = (isinstance(sessions, list) and not sessions
+          and _day(doc.get("air_date")) == air
+          and before is not None and before == after and after < air
+          and any(f"休市；行情截至 {after}，" in note for note in notes))
+    return True, ok
+
+
+def _validate(doc, index, number, draft, late_start, air=None):
     data_index = 1 if late_start else index
     if data_index in DATA_FIELDS:
         key, kind = DATA_FIELDS[data_index]
@@ -199,9 +226,19 @@ def _validate(doc, index, number, draft, late_start):
     if data_index == 2:
         delta = doc.get("market_delta")
         rows = delta.get("rows") if isinstance(delta, dict) else None
-        if not isinstance(rows, list) or not any(isinstance(row, dict) and row.get("date") and
-                                                 row.get("market") and row.get("index_close") for row in rows):
+        if not isinstance(rows, list):
             raise ValueError("缺盤後行情 market_delta.rows")
+        if rows:
+            valid = [row for row in rows
+                     if isinstance(row, dict) and row.get("date") and row.get("market") and row.get("index_close")]
+            if not valid:
+                raise ValueError("缺盤後行情 market_delta.rows")
+            if not any(air is not None and _day(row.get("date")) == air for row in valid):
+                raise ValueError("盤後行情不是播出日的")
+        else:
+            claimed, ok = _holiday_postclose(doc, delta, air)
+            if not ok:
+                raise ValueError("休市日行情沒有到最後交易日" if claimed else "缺盤後行情 market_delta.rows")
     if index == 3:
         task = doc.get("task")
         if not isinstance(task, dict) or not task.get("goal") or not task.get("required_sections"):
@@ -253,7 +290,7 @@ def _validate(doc, index, number, draft, late_start):
             raise ValueError("缺含時區的預檢時間")
 
 
-def _inspect(root, path, index, number, draft, latest=False):
+def _inspect(root, path, index, number, draft, air=None, latest=False):
     receipt = None
     if index in (12, 13):
         path, receipt, receipt_sha = _received(root, path, number, latest)
@@ -265,7 +302,7 @@ def _inspect(root, path, index, number, draft, latest=False):
         doc = _json(raw)
         if not isinstance(doc, dict):
             raise ValueError("預期 JSON 物件")
-        _validate(doc, index, number, draft, late_start)
+        _validate(doc, index, number, draft, late_start, air)
     elif index == 7:
         if len(raw) < MIN_JPEG_BYTES or not raw.startswith(b"\xff\xd8\xff") or not raw.endswith(b"\xff\xd9"):
             raise ValueError("JPEG 太小或格式錯誤")
@@ -320,7 +357,7 @@ def _cell(root, index, number, slot, air, now, draft, deadlines, historical, pre
         # #12 measures first delivery. #14 must use the highest complete rK.
         if draft["produced_at"]:
             try:
-                draft = _inspect(root, next(_paths(root, 12, number)), 12, number, None, latest=True)
+                draft = _inspect(root, next(_paths(root, 12, number)), 12, number, None, air, latest=True)
             except (OSError, ValueError):
                 cell.update(status="missing", reason="最新稿或收件記錄無法核對", check_error=True)
                 return cell
@@ -338,7 +375,7 @@ def _cell(root, index, number, slot, air, now, draft, deadlines, historical, pre
     try:
         for path in _paths(root, index, number, previous):
             try:
-                result = _inspect(root, path, index, previous if index == 11 else number, draft)
+                result = _inspect(root, path, index, previous if index == 11 else number, draft, air)
             except FileNotFoundError:
                 continue
             except UnicodeDecodeError:
