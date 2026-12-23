@@ -638,6 +638,146 @@ class GridTests(unittest.TestCase):
         self.assertFalse(report["ok"])
         self.assertEqual(report["produce_check"]["path"], str(self.state / "grid.json"))
 
+    def holiday_postclose(self):
+        return {
+            "episode": "EP84",
+            "air_date": "2026-12-25(Fri)",
+            "built_at": "2026-12-25T13:17:04+08:00",
+            "market_delta": {
+                "before_as_of": "2026-12-24(Thu)",
+                "after_as_of": "2026-12-24(Thu)",
+                "new_sessions": [],
+                "rows": [],
+            },
+            "required_rechecks": [
+                "2026-12-25 上市與上櫃行憲紀念日休市；行情截至 2026-12-24，不存在 2026-12-25 收盤或當日法人資料。"
+            ],
+        }
+
+    def test_postclose_delta_accepts_regular_day_and_valid_holiday(self):
+        self.write("ep83/editorial-intake.postclose-delta.json", {
+            "episode": "EP83",
+            "air_date": "2026-12-23(Wed)",
+            "built_at": "2026-12-23T16:01:04+08:00",
+            "market_delta": {
+                "before_as_of": "2026-12-22(Tue)",
+                "after_as_of": "2026-12-23(Wed)",
+                "new_sessions": ["2026-12-23(Wed)"],
+                "rows": [
+                    {"date": "2026-12-23(Wed)", "market": "twse", "index_close": 37271.13},
+                    {"date": "2026-12-23(Wed)", "market": "tpex", "index_close": 289.94},
+                ],
+            },
+        })
+        self.write("ep84/editorial-intake.postclose-delta.json", self.holiday_postclose())
+        episodes = self.grid("25T18:31")
+        self.assertEqual(episodes["ep83"]["cells"]["2"]["status"], "ok")
+        holiday = episodes["ep84"]["cells"]["2"]
+        self.assertEqual(holiday["status"], "ok")
+        self.assertEqual(holiday["produced_at"], "2026-12-25T13:17:04+08:00")
+
+    def test_postclose_delta_rejects_incomplete_holiday_without_raising(self):
+        missing_rows = "缺盤後行情 market_delta.rows"
+        bad_holiday = "休市日行情沒有到最後交易日"
+        cases = []
+        for label, rechecks in (
+            ("omitted", None),
+            ("empty", []),
+            ("unrelated", ["其他待確認"]),
+            ("non_string", [None, 123]),
+            ("other_day", ["2026-09-25 上市與上櫃中秋節休市；行情截至 2026-09-24，不存在 2026-09-25 收盤或當日法人資料。"]),
+        ):
+            doc = self.holiday_postclose()
+            if label == "omitted":
+                doc.pop("required_rechecks")
+            else:
+                doc["required_rechecks"] = rechecks
+            cases.append((f"rechecks_{label}", doc, missing_rows))
+        doc = self.holiday_postclose()
+        doc["required_rechecks"] = None
+        cases.append(("rechecks_null", doc, missing_rows))
+
+        for label, before, after in (
+            ("stale_after", "2026-12-23(Wed)", "2026-12-23(Wed)"),
+            ("mismatch_before_after", "2026-12-23(Wed)", "2026-12-24(Thu)"),
+            ("equal_air_date", "2026-12-25(Fri)", "2026-12-25(Fri)"),
+            ("invalid_date", "2026-02-30(Mon)", "2026-02-30(Mon)"),
+            ("null_date", None, None),
+        ):
+            doc = self.holiday_postclose()
+            doc["market_delta"]["before_as_of"] = before
+            doc["market_delta"]["after_as_of"] = after
+            cases.append((label, doc, bad_holiday))
+
+        for label, sessions in (("non_empty_sessions", ["2026-12-25(Fri)"]), ("null_sessions", None)):
+            doc = self.holiday_postclose()
+            doc["market_delta"]["new_sessions"] = sessions
+            cases.append((label, doc, bad_holiday))
+
+        for label, air_date in (("other_air_date", "2026-12-24(Thu)"), ("null_air_date", None), ("missing_air_date", "")):
+            doc = self.holiday_postclose()
+            if label == "missing_air_date":
+                doc.pop("air_date")
+            else:
+                doc["air_date"] = air_date
+            cases.append((label, doc, bad_holiday))
+
+        for label, rows in (("rows_null", None), ("rows_missing", None), ("rows_dict", {})):
+            doc = self.holiday_postclose()
+            if label == "rows_missing":
+                doc["market_delta"].pop("rows")
+            else:
+                doc["market_delta"]["rows"] = rows
+            cases.append((label, doc, missing_rows))
+
+        for label, doc, expected_reason in cases:
+            self.write("ep84/editorial-intake.postclose-delta.json", doc)
+            cell = self.grid("25T18:31")["ep84"]["cells"]["2"]
+            self.assertEqual(cell["status"], "missing", label)
+            self.assertEqual(cell["reason"], expected_reason, label)
+
+    def test_postclose_delta_rejects_empty_or_stale_regular_day(self):
+        cases = (
+            ("empty_rows", {"rows": []}, "缺盤後行情 market_delta.rows"),
+            ("prev_day_with_weekday", {"rows": [{"date": "2026-12-22(Tue)", "market": "twse", "index_close": 1}]},
+             "盤後行情不是播出日的"),
+            ("prev_day_plain", {"rows": [{"date": "2026-12-22", "market": "twse", "index_close": 1}]},
+             "盤後行情不是播出日的"),
+            ("incomplete_air_plus_stale", {"rows": [
+                {"date": "2026-12-23(Wed)", "market": "twse"},
+                {"date": "2026-12-22(Tue)", "market": "twse", "index_close": 1},
+            ]}, "盤後行情不是播出日的"),
+        )
+        for label, delta, expected_reason in cases:
+            self.write("ep83/editorial-intake.postclose-delta.json", {"market_delta": delta})
+            cell = self.grid("25T18:31")["ep83"]["cells"]["2"]
+            self.assertEqual(cell["status"], "missing", label)
+            self.assertEqual(cell["reason"], expected_reason, label)
+
+    def test_holiday_postclose_watch_suppresses_false_alert_and_still_alerts_when_absent(self):
+        self.write("episode-registry.json", {"episodes": {
+            "ep82": self.registry["episodes"]["ep82"],
+            "ep84": self.registry["episodes"]["ep84"],
+        }})
+        self.write("ep84/editorial-intake.preclose.json", {
+            "episode": "EP84", "candidate_union": [1], "captured_at": at("24T20:00").isoformat()})
+        self.write("ep84/cowork/brief.research.json", {
+            "episode": "EP84", "required_inputs": ["src"], "task": {"goal": "g", "required_sections": ["s"]}})
+        self.write("ep84/research-mainline-shadow-issuance.json", {
+            "episode": "EP84", "issued_at": at("25T17:15").isoformat(), "calls": [{"kind": "CASH"}]})
+        postclose = "ep84/editorial-intake.postclose-delta.json"
+        self.write(postclose, self.holiday_postclose())
+
+        _, issues = self.cycle(stamp="25T18:31")
+        self.assertEqual(issues, [])
+        self.dispatch.assert_not_called()
+
+        (self.root / postclose).unlink()
+        _, issues = self.cycle(stamp="25T18:31")
+        self.assertEqual([issue["key"] for issue in issues], ["produce:ep84:2"])
+        self.dispatch.assert_called_once()
+        self.assertIn("EP84 第 2 項 盤後補料 缺件", self.dispatch.call_args.args[0])
+
 
 if __name__ == "__main__":
     unittest.main()
