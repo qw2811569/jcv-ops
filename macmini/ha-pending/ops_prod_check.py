@@ -42,6 +42,7 @@ PATHS = {
     "podcast_oauth": "~/.config/jcv/podcast-drive/oauth.json",
     "launch_agents": "~/Library/LaunchAgents",
     "drive_backup": "~/Library/Logs/jcv-drive-backup/last.json",
+    "drive_backup_pd": "~/Library/Logs/jcv-drive-backup/pd-daily.json",
     "cd_mirror": "/Volumes/JCV-Projects/runtime/_cd/mirrors/qw2811569__jcv-ops.git",
     "installed-cd-puller": "/Volumes/JCV-Projects/runtime/jcv-ops/cd-puller/current",
     "installed-imap-backup": "/Volumes/JCV-Projects/runtime/imap-backup",
@@ -67,6 +68,7 @@ MANUAL_INSTALLS = (
     ("deadman", "macmini/prod-watch", ("deadman.py",)),
 )
 DRIVE_BACKUP_PLIST = "local.jcv.drive-backup.plist"
+DRIVE_BACKUP_PD_PLIST = "local.jcv.drive-backup-pd-daily.plist"
 DEADMAN_PLIST = "local.jcv.prod-watch-deadman.plist"
 # 還沒裝過的元件：排程 plist 和 runtime 目錄（或共用目錄下的目標檔）都不存在時才算不適用，其他元件不見一律要報。
 MANUAL_INSTALLS_OPTIONAL = {
@@ -81,6 +83,8 @@ SHA_RE = re.compile(r"[0-9a-f]{40}")
 NAME_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 DRIVE_BACKUP_MAX_AGE = timedelta(days=8)
 DRIVE_BACKUP_RUNNING_MAX_AGE = timedelta(hours=6)
+DRIVE_BACKUP_PD_MAX_AGE = timedelta(hours=26)
+DRIVE_BACKUP_PD_RUNNING_MAX_AGE = timedelta(hours=2)
 PROGRAMS = {"podcast-login": "set_podcast_password.py", "ha-pending": "ha_pending.py"}
 AUDIO = "published.mp3"
 TAIPEI = timezone(timedelta(hours=8))
@@ -170,11 +174,47 @@ def recent_error(path, since):
     return []
 
 
+def _update_refused(refused_map, repos, is_normal_run):
+    listed = set()
+    for entry in repos:
+        if not isinstance(entry, dict):
+            continue
+        repo = entry.get("repo")
+        repo_key = repo if isinstance(repo, str) and repo else ""
+        if repo_key:
+            listed.add(repo_key)
+        entry_sha = entry.get("sha") if isinstance(entry.get("sha"), str) and entry.get("sha") else None
+        if repo_key and entry_sha:
+            for key in [k for k, v in refused_map.items() if k[0] == repo_key and v != entry_sha]:
+                del refused_map[key]
+        reports = [entry]
+        skipped = entry.get("skipped_components")
+        if isinstance(skipped, list):
+            reports.extend(skipped)
+        for rep in reports:
+            if not isinstance(rep, dict):
+                continue
+            status = rep.get("status")
+            comp = rep.get("component")
+            rsha = rep.get("sha") if isinstance(rep.get("sha"), str) and rep.get("sha") else entry_sha
+            if status == "RELEASE_EXISTS_REFUSED":
+                refused_map[(repo_key, _safe_cd_name(comp))] = rsha or ""
+            elif status == "DEPLOYED" or status == "NO_CHANGE":
+                if isinstance(comp, str) and comp:
+                    refused_map.pop((repo_key, _safe_cd_name(comp)), None)
+                elif status == "NO_CHANGE" and repo_key:
+                    for key in [k for k in refused_map if k[0] == repo_key]:
+                        del refused_map[key]
+    if is_normal_run:
+        for key in [k for k in refused_map if k[0] and k[0] not in listed]:
+            del refused_map[key]
+
+
 def read_cd_log(path, now):
-    """The last CD run, newest settled time per repo, and last seen sha per repo."""
-    last, settled, seen_shas = {}, {}, {}
+    """The last CD run, newest settled time per repo, last seen sha per repo, and refused components."""
+    last, settled, seen_shas, refused_map = {}, {}, {}, {}
     if not regular(path):
-        return last, settled, seen_shas
+        return last, settled, seen_shas, set()
     try:
         with path.open("rb") as stream:
             for line in stream:
@@ -191,13 +231,15 @@ def read_cd_log(path, now):
                                     listed.add(entry["repo"])
                                     if isinstance(entry.get("sha"), str) and entry["sha"]:
                                         seen_shas[entry["repo"]] = entry["sha"]
-                            if not last.get("status"):
+                            is_normal = not last.get("status")
+                            _update_refused(refused_map, repos, is_normal)
+                            if is_normal:
                                 for repo in list(seen_shas):
                                     if repo not in listed:
                                         del seen_shas[repo]
     except OSError:
-        return {}, {}, {}
-    return last, settled, seen_shas
+        return {}, {}, {}, set()
+    return last, settled, seen_shas, {comp for (_, comp) in refused_map}
 
 
 def settled_repos(cd, now):
@@ -221,8 +263,8 @@ def _safe_cd_name(name):
     return name if isinstance(name, str) and NAME_RE.fullmatch(name) else "未標明元件"
 
 
-def cd_state_errors(state, seen_shas):
-    """Live gate, blocked-sha, and paused-component conditions regardless of receipt age."""
+def cd_state_errors(state, seen_shas, refused=None):
+    """Live gate, blocked-sha, paused-component, and refused-component conditions regardless of receipt age."""
     blocked = set()
     paused = set()
     repos = state.get("repos")
@@ -247,6 +289,8 @@ def cd_state_errors(state, seen_shas):
         errors.append("換版卡在閘門或封鎖 " + "、".join(sorted(blocked)))
     if paused:
         errors.append("換版元件暫停 " + "、".join(sorted(paused)))
+    if refused:
+        errors.append("換版被拒 " + "、".join(sorted(refused)))
     return errors
 
 
@@ -797,9 +841,28 @@ def prod_schedule_paths_check(launch_agents):
     return item(key, name, "ok", f"已檢查 {checked} 份排程 plist{note}，無指向開發目錄")
 
 
-def drive_backup_check(receipt_path, launch_agents, now):
-    key, name = "drive-backup", "雲端備份"
-    plist_exists = os.path.lexists(launch_agents / DRIVE_BACKUP_PLIST)
+def _format_duration(td):
+    if td.seconds == 0 and td.days > 0:
+        return f"{td.days} 天"
+    total_sec = int(td.total_seconds())
+    if total_sec % 3600 == 0:
+        return f"{total_sec // 3600} 小時"
+    return f"{total_sec // 60} 分鐘"
+
+
+def drive_backup_check(
+    receipt_path,
+    launch_agents,
+    now,
+    *,
+    key="drive-backup",
+    name="雲端備份",
+    plist_name=DRIVE_BACKUP_PLIST,
+    max_age=DRIVE_BACKUP_MAX_AGE,
+    running_max_age=DRIVE_BACKUP_RUNNING_MAX_AGE,
+    check_daily_extras=False,
+):
+    plist_exists = os.path.lexists(launch_agents / plist_name)
     receipt_exists = os.path.lexists(receipt_path)
     if not plist_exists and not receipt_exists:
         return item(key, name, "ok", "不適用（尚未安裝）")
@@ -808,20 +871,22 @@ def drive_backup_check(receipt_path, launch_agents, now):
     if not regular(receipt_path):
         return item(key, name, "empty", "備份收據不是一般檔案")
     data = read_object(receipt_path)
+    max_age_label = _format_duration(max_age)
+    running_label = _format_duration(running_max_age)
     if data.get("result") == "running":
         started = parse_time(data.get("started_at") or data.get("finished_at"))
         if started is None:
             return item(key, name, "empty", "備份執行中收據缺少有效開始時間")
-        expected = now - DRIVE_BACKUP_RUNNING_MAX_AGE
+        expected = now - running_max_age
         if started - now > RECEIPT_CLOCK_SKEW:
             return item(key, name, "log_error", "備份開始時間位於未來（超過 5 分鐘）", started, expected)
         if started < expected:
-            return item(key, name, "log_error", f"備份執行中已超過 6 小時（可能中斷或卡住，早於 {iso(expected)}）", started, expected)
+            return item(key, name, "log_error", f"備份執行中已超過 {running_label}（可能中斷或卡住，早於 {iso(expected)}）", started, expected)
         return item(key, name, "ok", "備份正在執行中", started, expected)
     at = parse_time(data.get("finished_at") or data.get("at_utc"))
     if at is None:
         return item(key, name, "empty", "備份收據缺少有效時間")
-    expected = now - DRIVE_BACKUP_MAX_AGE
+    expected = now - max_age
     if at - now > RECEIPT_CLOCK_SKEW:
         return item(key, name, "log_error", "備份收據時間位於未來（超過 5 分鐘）", at, expected)
     if data.get("ok") is not True:
@@ -837,11 +902,42 @@ def drive_backup_check(receipt_path, launch_agents, now):
         elif isinstance(data.get("error"), str) and data["error"].strip():
             detail += "：" + safe_summary(data["error"])[:80]
         if at < expected:
-            detail += f"，且超過 8 天（應於 {iso(expected)} 後）"
+            detail += f"，且超過 {max_age_label}（應於 {iso(expected)} 後）"
         return item(key, name, "log_error", detail, at, expected)
+    raw_count = data.get("backup_count")
+    has_count = "backup_count" in data
+    valid_count = raw_count if check_daily_extras and type(raw_count) is int and raw_count >= 0 else None
+    raw_limit = data.get("notify_over_backups")
+    valid_limit = raw_limit if type(raw_limit) is int and raw_limit >= 1 else None
+    over_limit = check_daily_extras and data.get("over_limit") is True
+    count_missing = check_daily_extras and has_count and valid_count is None
+    skipped_total = 0
+    if isinstance(data.get("packages"), list):
+        for pkg in data["packages"]:
+            if isinstance(pkg, dict):
+                for field in ("skipped_secrets", "skipped_large"):
+                    if isinstance(pkg.get(field), list):
+                        skipped_total += len(pkg[field])
+    issues = []
+    if over_limit:
+        c_txt = str(valid_count) if valid_count is not None else "?"
+        l_txt = str(valid_limit) if valid_limit is not None else "?"
+        issues.append(f"雲端已留 {c_txt} 份（上限 {l_txt}），要決定清哪些；程式不會自己刪")
+    if count_missing:
+        issues.append("份數沒數到")
+    if skipped_total > 0:
+        issues.append(f"有 {skipped_total} 個檔沒收進去，檔名在收據")
     if at < expected:
-        return item(key, name, "stale", f"超過 8 天未成功備份（早於 {iso(expected)}）", at, expected)
-    return item(key, name, "ok", "最近一次備份成功", at, expected)
+        parts = [f"超過 {max_age_label}未成功備份（早於 {iso(expected)}）"]
+        if issues:
+            parts.extend(issues)
+        elif valid_count is not None:
+            parts.append(f"已留 {valid_count} 份")
+        return item(key, name, "stale", "；".join(parts), at, expected)
+    if issues:
+        return item(key, name, "log_error", "備份成功，但" + "；".join(issues), at, expected)
+    msg = f"最近一次備份成功，已留 {valid_count} 份" if valid_count is not None else "最近一次備份成功"
+    return item(key, name, "ok", msg, at, expected)
 
 
 def produce_check_errors(watch):
@@ -861,7 +957,7 @@ def produce_check_errors(watch):
 
 def report(paths, now):
     since = now - timedelta(days=7)
-    cd, settled, seen_shas = read_cd_log(paths["cd_log"], now)
+    cd, settled, seen_shas, refused = read_cd_log(paths["cd_log"], now)
     watch = read_object(paths["watch"])
     hygiene = read_object(paths["hygiene"])
     worker = read_object(paths["worker"])
@@ -870,7 +966,7 @@ def report(paths, now):
     target_sha, use_approved, gated, ahead = manual_install_target(cd_state, seen_shas)
     items = [
         freshness("cd-puller", "自動換版", parse_time(cd.get("at_utc")), now - HEARTBEAT,
-                  cd_state_errors(cd_state, seen_shas)
+                  cd_state_errors(cd_state, seen_shas, refused)
                   + receipt_errors(paths["receipts"], since, now, settled,
                                    completed_shas(cd_state), approved_gate_shas(cd_state))
                   + recent_error(paths["cd_err"], since),
@@ -891,6 +987,17 @@ def report(paths, now):
         podcast_drive_login_check(paths["podcast_oauth"], now),
         prod_schedule_paths_check(paths["launch_agents"]),
         drive_backup_check(paths["drive_backup"], paths["launch_agents"], now),
+        drive_backup_check(
+            paths["drive_backup_pd"],
+            paths["launch_agents"],
+            now,
+            key="drive-backup-pd",
+            name="PD 每日雲端備份",
+            plist_name=DRIVE_BACKUP_PD_PLIST,
+            max_age=DRIVE_BACKUP_PD_MAX_AGE,
+            running_max_age=DRIVE_BACKUP_PD_RUNNING_MAX_AGE,
+            check_daily_extras=True,
+        ),
         manual_installs_check(paths, target_sha, approved=use_approved, gated=gated, ahead=ahead),
     ]
     return {"schema": "jcv.prod-check/v1", "repo": "jcv-ops", "checked_at": iso(now), "items": items}

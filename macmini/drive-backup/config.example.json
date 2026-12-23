@@ -4,7 +4,7 @@
   "receipt_path": "~/Library/Logs/jcv-drive-backup/last.json",
   "internal_disk_path": "/",
   "external_disk_path": "/Volumes/JCV-Projects",
-  "min_internal_gib": 15,
+  "min_internal_gib": 20,
   "min_external_gib": 10,
   "keep_backups": 4,
   "upload_timeout_sec": 1800,
@@ -84,9 +84,16 @@
       "name": "pd-data",
       "base": "/Volumes/JCV-Projects",
       "paths": [
-        "runtime/portfolio-dashboard/data"
+        "runtime/portfolio-dashboard/data",
+        "runtime/portfolio-dashboard/logs"
       ],
-      "exclude": []
+      "exclude": [
+        "*.log"
+      ],
+      "shrink_check": "bytes",
+      "must_include": [
+        "runtime/portfolio-dashboard/data/holdings.json"
+      ]
     },
     {
       "name": "market-data",
@@ -103,7 +110,6 @@
         "runtime/imap-producer/data"
       ],
       "exclude": [
-        "prediction-ledger",
         "site",
         "staging",
         "site-*"
@@ -117,6 +123,44 @@
         "runtime/live-edit/content/courses",
         "runtime/live-edit/content/self-media",
         "runtime/live-edit/selfmedia-adapters/self-media"
+      ],
+      "exclude": []
+    },
+    {
+      "name": "prod-records",
+      "base": "/Volumes/JCV-Projects",
+      "paths": [
+        "tools/prod-requests",
+        "tools/HA-inbox"
+      ],
+      "exclude": [
+        "*.zip",
+        "*.tar",
+        "*.tgz",
+        "*.gz",
+        "*.png",
+        "*.jpg",
+        "*.mp3",
+        "*.wav",
+        "*.m4a",
+        "*.mp4",
+        "worktree*",
+        "jcv-podcast-*candidate*"
+      ],
+      "max_file_mib": 64
+    },
+    {
+      "name": "live-state",
+      "base": "/Volumes/JCV-Projects",
+      "paths": [
+        "runtime/live-edit/course-site/state",
+        "runtime/live-edit/course-site/map-approved",
+        "runtime/jcv-podcast/deploy",
+        "runtime/jcv-podcast/.host-runtime",
+        "runtime/jcv-podcast/package.json",
+        "runtime/jcv-podcast/AGENTS.md",
+        "runtime/jcv-podcast/CLAUDE.md",
+        "runtime/jcv-podcast/README.md"
       ],
       "exclude": []
     }

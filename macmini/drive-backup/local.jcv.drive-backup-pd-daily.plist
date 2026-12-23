@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- 每天 03:30 執行 PD 資料備份至 Google 雲端硬碟；不自動刪除舊備份，需由 HA 完成首次手動備份與還原驗證後再安裝 -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>local.jcv.drive-backup-pd-daily</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14</string>
+    <string>-I</string>
+    <string>-B</string>
+    <string>/Volumes/JCV-Projects/runtime/jcv-ops/drive-backup/current/drive_backup.py</string>
+    <string>--config</string>
+    <string>/Users/chenkuichen/.config/jcv/drive-backup/pd-daily.json</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>/Users/chenkuichen</string>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <key>TZ</key>
+    <string>Asia/Taipei</string>
+  </dict>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key>
+    <integer>3</integer>
+    <key>Minute</key>
+    <integer>30</integer>
+  </dict>
+  <key>RunAtLoad</key>
+  <false/>
+  <key>Nice</key>
+  <integer>10</integer>
+  <key>LowPriorityIO</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/Users/chenkuichen/Library/Logs/jcv-drive-backup/drive-backup-pd-daily.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/chenkuichen/Library/Logs/jcv-drive-backup/drive-backup-pd-daily.err.log</string>
+</dict>
+</plist>
