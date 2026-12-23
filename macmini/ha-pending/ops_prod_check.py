@@ -49,6 +49,7 @@ PATHS = {
     "installed-tool-cache": "~/.local/share/jcv-tool-cache",
     "installed-worker-tmpdir": "~/.local/share/jcv-worker-tmpdir",
     "installed-drive-backup": "/Volumes/JCV-Projects/runtime/jcv-ops/drive-backup/current",
+    "installed-live-edit": "/Volumes/JCV-Projects/runtime/live-edit/ops-app",
 }
 # 不走自動換版、由人逐檔原樣複製的程式：元件、repo 目錄、檔名。安裝目錄是 PATHS["installed-<元件>"]。
 # 不列安裝後會改寫的設定、只複製檔案不算生效的排程 plist，以及 main 沒有對應檔的 Node 工具鏈。
@@ -60,13 +61,16 @@ MANUAL_INSTALLS = (
     ("tool-cache", "macmini/tool-cache", ("tool-cache.zsh",)),
     ("worker-tmpdir", "macmini/worker-tmpdir", ("worker-tmpdir.zsh",)),
     ("drive-backup", "macmini/drive-backup", ("drive_backup.py",)),
+    ("live-edit", "live-edit",
+     ("store.py", "lock_handoff.py", "mcp_server.py", "public_router.py", "deploy.py")),
 )
-# 還沒裝過的元件：runtime 目錄不存在時算不適用，其他元件不見一律要報。
-MANUAL_INSTALLS_OPTIONAL = ("drive-backup",)
+DRIVE_BACKUP_PLIST = "local.jcv.drive-backup.plist"
+# 還沒裝過的元件：排程 plist 和 runtime 目錄都不存在時才算不適用，其他元件不見一律要報。
+MANUAL_INSTALLS_OPTIONAL = {"drive-backup": DRIVE_BACKUP_PLIST}
 GIT = "/usr/bin/git"
 GIT_TIMEOUT = 10
 SHA_RE = re.compile(r"[0-9a-f]{40}")
-DRIVE_BACKUP_PLIST = "local.jcv.drive-backup.plist"
+NAME_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 DRIVE_BACKUP_MAX_AGE = timedelta(days=8)
 DRIVE_BACKUP_RUNNING_MAX_AGE = timedelta(hours=6)
 PROGRAMS = {"podcast-login": "set_podcast_password.py", "ha-pending": "ha_pending.py"}
@@ -159,10 +163,10 @@ def recent_error(path, since):
 
 
 def read_cd_log(path, now):
-    """The last CD run, and the newest time each repo was found settled in any run."""
-    last, settled = {}, {}
+    """The last CD run, newest settled time per repo, and last seen sha per repo."""
+    last, settled, seen_shas = {}, {}, {}
     if not regular(path):
-        return last, settled
+        return last, settled, seen_shas
     try:
         with path.open("rb") as stream:
             for line in stream:
@@ -170,9 +174,15 @@ def read_cd_log(path, now):
                     last = object_from(line)
                     for repo, at in settled_repos(last, now).items():
                         settled[repo] = max(at, settled.get(repo, at))
+                    if last.get("ok") is True and last.get("dry_run") is not True:
+                        repos = last.get("repos")
+                        for entry in (repos if isinstance(repos, list) else []):
+                            if (isinstance(entry, dict) and isinstance(entry.get("repo"), str)
+                                    and entry["repo"] and isinstance(entry.get("sha"), str) and entry["sha"]):
+                                seen_shas[entry["repo"]] = entry["sha"]
     except OSError:
-        return {}, {}
-    return last, settled
+        return {}, {}, {}
+    return last, settled, seen_shas
 
 
 def settled_repos(cd, now):
@@ -189,7 +199,40 @@ def settled_repos(cd, now):
             and r.get("status") in ("NO_CHANGE", "NO_MATCHING_COMPONENTS")}
 
 
-def receipt_errors(directory, since, now, settled=None, completed=None):
+def _safe_cd_name(name):
+    return name if isinstance(name, str) and NAME_RE.fullmatch(name) else "未標明元件"
+
+
+def cd_state_errors(state, seen_shas):
+    """Live gate, blocked-sha, and paused-component conditions regardless of receipt age."""
+    blocked = set()
+    paused = set()
+    repos = state.get("repos")
+    if isinstance(repos, dict):
+        for repo, data in repos.items():
+            if not isinstance(repo, str) or not repo or not isinstance(data, dict):
+                continue
+            sha = (seen_shas or {}).get(repo)
+            if not sha or sha == data.get("last_completed_sha"):
+                continue
+            mg = data.get("manual_gate_shas")
+            blk = data.get("blocked_shas")
+            if (isinstance(mg, dict) and sha in mg) or (isinstance(blk, dict) and sha in blk):
+                blocked.add(_safe_cd_name(repo.rsplit("/", 1)[-1]))
+    components = state.get("components")
+    if isinstance(components, dict):
+        for comp, data in components.items():
+            if isinstance(comp, str) and isinstance(data, dict) and data.get("paused") is True:
+                paused.add(_safe_cd_name(comp))
+    errors = []
+    if blocked:
+        errors.append("換版卡在閘門或封鎖 " + "、".join(sorted(blocked)))
+    if paused:
+        errors.append("換版元件暫停 " + "、".join(sorted(paused)))
+    return errors
+
+
+def receipt_errors(directory, since, now, settled=None, completed=None, approved=None):
     latest = {}
     # Newest proof per repo that CD got past its gates. Later runs never take it back.
     passed = dict(settled or {})
@@ -213,12 +256,15 @@ def receipt_errors(directory, since, now, settled=None, completed=None):
                 component = doc.get("component") or None
                 name = repo.rsplit("/", 1)[-1] if repo and component is None else component
                 error = doc.get("outcome") not in ("DEPLOYED", "NO_CHANGE")
-                # CD completes a commit only after its gate, even in a run that left no log line.
+                # CD completes or approves a commit past its gate, even before the next log line or deploy window.
+                doc_sha = doc.get("sha")
+                cleared_shas = {v for v in ((completed or {}).get(repo), (approved or {}).get(repo))
+                                if isinstance(v, str) and v}
                 if (repo and component is None and doc.get("outcome") == "MANUAL_GATE"
-                        and doc.get("sha") and doc["sha"] == (completed or {}).get(repo)):
+                        and isinstance(doc_sha, str) and doc_sha and doc_sha in cleared_shas):
                     error = False
                 # The fallback label cannot identify which failure was resolved.
-                if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", name):
+                if not isinstance(name, str) or not NAME_RE.fullmatch(name):
                     if error:
                         failed.add("未標明元件")
                     continue
@@ -312,13 +358,36 @@ def completed_shas(state):
             if isinstance(data, dict)}
 
 
-def completed_sha(state):
+def approved_gate_shas(state):
+    repos = state.get("repos")
+    return {repo: data.get("approved_gate_sha") for repo, data in (repos if isinstance(repos, dict) else {}).items()
+            if isinstance(data, dict)}
+
+
+def jcv_ops_repo_state(state):
     repos = state.get("repos")
     if isinstance(repos, dict):
         for repo, data in repos.items():
-            if repo.split("/")[-1] == "jcv-ops" and isinstance(data, dict):
-                return data.get("last_completed_sha")
-    return state.get("last_completed_sha")
+            if isinstance(repo, str) and repo.split("/")[-1] == "jcv-ops" and isinstance(data, dict):
+                return repo, data
+    return None, state if isinstance(state, dict) else {}
+
+
+def completed_sha(state):
+    return jcv_ops_repo_state(state)[1].get("last_completed_sha")
+
+
+def manual_install_target(state, seen_shas):
+    repo, data = jcv_ops_repo_state(state)
+    completed = data.get("last_completed_sha")
+    approved = data.get("approved_gate_sha")
+    seen = (seen_shas or {}).get(repo) if repo else None
+    reverted = isinstance(completed, str) and bool(completed) and seen == completed
+    use_approved = isinstance(approved, str) and bool(approved) and not reverted
+    target_sha = approved if use_approved else completed
+    mg = data.get("manual_gate_shas")
+    gated = bool(seen) and seen != completed and isinstance(mg, dict) and seen in mg
+    return target_sha, use_approved, gated
 
 
 def release_check(key, name, current, completed):
@@ -365,7 +434,7 @@ def committed_files(mirror, sha, names):
 
 def install_problem(path, wanted):
     if wanted is None:
-        return "CD 完成版沒有這個檔"
+        return "mirror 讀不到這個檔（檔案壞掉，或 main 已刪掉）"
     info = regular(path)
     if not info:
         return "檔案不見"
@@ -376,7 +445,7 @@ def install_problem(path, wanted):
     return "" if same else "內容不同"
 
 
-def manual_installs_check(paths, sha):
+def manual_installs_check(paths, sha, *, approved=False, gated=False):
     key, name = "manual-installs", "人工安裝程式"
     if not isinstance(sha, str) or not SHA_RE.fullmatch(sha):
         return item(key, name, "empty", "無法比對：找不到 CD 最後完成的版本")
@@ -392,7 +461,9 @@ def manual_installs_check(paths, sha):
     problems, skipped, compared = {}, [], 0
     for component, folder, names in MANUAL_INSTALLS:
         directory = paths["installed-" + component]
-        if component in MANUAL_INSTALLS_OPTIONAL and not os.path.lexists(directory.parent):
+        optional_plist = MANUAL_INSTALLS_OPTIONAL.get(component)
+        if (optional_plist is not None and not os.path.lexists(directory.parent)
+                and not os.path.lexists(paths["launch_agents"] / optional_plist)):
             skipped.append(component)
             continue
         found = {}
@@ -401,18 +472,20 @@ def manual_installs_check(paths, sha):
             problem = install_problem(directory / filename, wanted[f"{folder}/{filename}"])
             if problem:
                 found.setdefault(problem, []).append(filename)
-        # Releases are installed as releases/<sha>. The other components do not record a version.
+        # Releases expose <sha> in their resolved path; other components (e.g. mount's .release-commit) are not read here.
         version = os.path.basename(os.path.realpath(directory))
         for problem, files in found.items():
             notes = [f"裝的是 {version[:7]}"] if SHA_RE.fullmatch(version) else []
             if len(names) > 1:
                 notes.append(files[0] + (f" 等 {len(files)} 檔" if len(files) > 1 else ""))
             problems.setdefault(problem, []).append(component + (f"（{'，'.join(notes)}）" if notes else ""))
+    label = f"已放行的 {sha[:7]} " if approved else f" CD 完成版 {sha[:7]} "
     if problems:
         detail = "；".join(f"{problem}：{'、'.join(found)}" for problem, found in problems.items())
-        return item(key, name, "stale", f"{detail}。CD 完成版 {sha[:7]}，放行後待安裝，或已先裝待放行")
+        gate_note = "；最新版還在等放行，也可能是先裝了" if gated else ""
+        return item(key, name, "stale", f"{detail}。要和{label}一樣{gate_note}")
     note = f"。{'、'.join(skipped)} 不適用（尚未安裝）" if skipped else ""
-    return item(key, name, "ok", f"已比對 {compared} 個檔，與 CD 完成版 {sha[:7]} 相同{note}")
+    return item(key, name, "ok", f"已比對 {compared} 個檔，與{label}相同{note}")
 
 
 def cache_check(path):
@@ -745,15 +818,18 @@ def drive_backup_check(receipt_path, launch_agents, now):
 
 def report(paths, now):
     since = now - timedelta(days=7)
-    cd, settled = read_cd_log(paths["cd_log"], now)
+    cd, settled, seen_shas = read_cd_log(paths["cd_log"], now)
     watch = read_object(paths["watch"])
     hygiene = read_object(paths["hygiene"])
     worker = read_object(paths["worker"])
     cd_state = read_object(paths["cd_state"])
     sha = completed_sha(cd_state)
+    target_sha, use_approved, gated = manual_install_target(cd_state, seen_shas)
     items = [
         freshness("cd-puller", "自動換版", parse_time(cd.get("at_utc")), now - HEARTBEAT,
-                  receipt_errors(paths["receipts"], since, now, settled, completed_shas(cd_state))
+                  cd_state_errors(cd_state, seen_shas)
+                  + receipt_errors(paths["receipts"], since, now, settled,
+                                   completed_shas(cd_state), approved_gate_shas(cd_state))
                   + recent_error(paths["cd_err"], since),
                   stale_reason="" if cd.get("ok") is True else "最後一輪未成功"),
         freshness("prod-watch", "內碟巡檢與告警通知", parse_time(watch.get("at_utc")), now - HEARTBEAT,
@@ -772,7 +848,7 @@ def report(paths, now):
         podcast_drive_login_check(paths["podcast_oauth"], now),
         prod_schedule_paths_check(paths["launch_agents"]),
         drive_backup_check(paths["drive_backup"], paths["launch_agents"], now),
-        manual_installs_check(paths, sha),
+        manual_installs_check(paths, target_sha, approved=use_approved, gated=gated),
     ]
     return {"schema": "jcv.prod-check/v1", "repo": "jcv-ops", "checked_at": iso(now), "items": items}
 

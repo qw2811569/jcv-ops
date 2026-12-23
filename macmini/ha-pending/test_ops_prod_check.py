@@ -27,25 +27,37 @@ IDS = {"cd-puller", "prod-watch", "hygiene", "worker-stuck", "imap-backup", "ima
 RUN = "20261213T232000+0800-abcd1234"
 OLD_SHA = "b" * 40
 SOURCES = [f"{folder}/{name}" for _, folder, names in check.MANUAL_INSTALLS for name in names]
-# Set by setUpModule: a synthetic bare mirror and its only commit.
-MIRROR = SHA = None
+# Set by setUpModule: a synthetic bare mirror with main, approved, and missing-file commits.
+MIRROR = SHA = APPROVED_SHA = MISSING_FILE_SHA = None
 
 
-def source_text(path):
-    return f"# synthetic {path}\n"
+def source_text(path, tag="synthetic"):
+    return f"# {tag} {path}\n"
 
 
 def setUpModule():
-    global MIRROR, SHA
+    global MIRROR, SHA, APPROVED_SHA, MISSING_FILE_SHA
     base = HERE.parents[1] / ".tmp"
     base.mkdir(exist_ok=True)
     tmp = tempfile.TemporaryDirectory(dir=base)
     unittest.addModuleCleanup(tmp.cleanup)
     MIRROR = Path(tmp.name) / "mirror.git"
-    stream = "commit refs/remotes/cd/main\ncommitter test <test@example.com> 1 +0000\ndata 0\n"
+    stream = "commit refs/remotes/cd/main\nmark :1\ncommitter test <test@example.com> 1 +0000\ndata 0\n"
     for path in SOURCES:
         text = source_text(path)
         stream += f"M 100644 inline {path}\ndata {len(text)}\n{text}\n"
+    approved_file = "macmini/cd-puller/cd_puller.py"
+    approved_text = source_text(approved_file, "approved")
+    stream += (
+        "commit refs/remotes/cd/approved\nmark :2\ncommitter test <test@example.com> 2 +0000\ndata 0\n"
+        "from :1\n"
+        f"M 100644 inline {approved_file}\ndata {len(approved_text)}\n{approved_text}\n"
+        "commit refs/remotes/cd/missing-file\nmark :3\ncommitter test <test@example.com> 3 +0000\ndata 0\n"
+    )
+    for path in SOURCES:
+        if path != "macmini/mount/mount-jcv-projects.sh":
+            text = source_text(path)
+            stream += f"M 100644 inline {path}\ndata {len(text)}\n{text}\n"
 
     def git(*args, **kwargs):
         env = {"PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
@@ -55,6 +67,8 @@ def setUpModule():
     git("init", "-q", "--bare", str(MIRROR))
     git(f"--git-dir={MIRROR}", "fast-import", "--quiet", input=stream)
     SHA = git(f"--git-dir={MIRROR}", "rev-parse", "refs/remotes/cd/main")
+    APPROVED_SHA = git(f"--git-dir={MIRROR}", "rev-parse", "refs/remotes/cd/approved")
+    MISSING_FILE_SHA = git(f"--git-dir={MIRROR}", "rev-parse", "refs/remotes/cd/missing-file")
 
 
 def write(path, data, at=NOW):
@@ -332,13 +346,163 @@ class ProdCheckTests(unittest.TestCase):
         self.assertNotIn("換版收據異常", cd["detail"])
 
     def test_receipt_new_gate_after_a_cleared_one_still_alerts(self):
+        gate_sha = "d" * 40
         self.gate("a", "2026-12-14T02:38:21Z", "c" * 40)
-        passed = {"at_utc": "2026-12-14T02:50:00Z", "ok": True, "repos": [{"repo": "org/jcv-ops", "status": "NO_CHANGE"}]}
-        waiting = {"at_utc": "2026-12-14T03:45:00Z", "ok": True, "repos": [{"repo": "org/jcv-ops", "status": "MANUAL_GATE"}]}
+        passed = {"at_utc": "2026-12-14T02:50:00Z", "ok": True,
+                  "repos": [{"repo": "org/jcv-ops", "sha": SHA, "status": "NO_CHANGE"}]}
+        waiting = {"at_utc": "2026-12-14T03:45:00Z", "ok": True,
+                   "repos": [{"repo": "org/jcv-ops", "sha": gate_sha, "status": "MANUAL_GATE"}]}
+        write(self.paths["cd_state"], {"repos": {
+            "org/jcv-ops": {"last_completed_sha": SHA, "manual_gate_shas": {gate_sha: {"reason": "path"}}}}})
         self.cd_log(passed, waiting)
+        cd = self.items()["cd-puller"]
+        self.assertEqual(cd["status"], "log_error")
+        self.assertIn("jcv-ops", cd["detail"])
+        self.gate("b", "2026-12-14T03:30:00Z", gate_sha)
+        cd = self.items()["cd-puller"]
+        self.assertEqual(cd["status"], "log_error")
+        self.assertIn("jcv-ops", cd["detail"])
+        for later in (
+            {"at_utc": "2026-12-14T03:50:00Z", "ok": True, "status": "LOCK_BUSY", "repos": []},
+            {"at_utc": "2026-12-14T03:51:00Z", "ok": True, "repos": [{"repo": "org/jcv-ops", "status": "GIT_LS_REMOTE_FAILED"}]},
+            {"at_utc": "2026-12-14T03:52:00Z", "ok": True, "dry_run": True,
+             "repos": [{"repo": "org/jcv-ops", "sha": SHA, "status": "NO_CHANGE"}]},
+            {"at_utc": "2026-12-14T03:53:00Z", "ok": False,
+             "repos": [{"repo": "org/jcv-ops", "sha": SHA, "status": "NO_CHANGE"}]},
+        ):
+            with self.subTest(later=later):
+                self.cd_log(passed, waiting, later)
+                cd = self.items()["cd-puller"]
+                self.assertIn("jcv-ops", cd["detail"])
+
+    def test_active_gate_alerts_after_clock_jump_backward(self):
+        gate_sha = "d" * 40
+        write(self.paths["cd_state"], {"repos": {
+            "org/jcv-ops": {"last_completed_sha": SHA, "manual_gate_shas": {gate_sha: {"reason": "path"}}}}})
+        self.gate("gate", "2026-12-14T02:45:00Z", gate_sha)
+        self.cd_log(
+            {"at_utc": "2026-12-14T03:15:00Z", "ok": True, "repos": [{"repo": "org/jcv-ops", "sha": SHA, "status": "NO_CHANGE"}]},
+            {"at_utc": "2026-12-14T02:45:00Z", "ok": True, "repos": [{"repo": "org/jcv-ops", "sha": gate_sha, "status": "MANUAL_GATE"}]},
+            {"at_utc": "2026-12-14T03:45:00Z", "ok": True, "repos": [{"repo": "org/jcv-ops", "sha": gate_sha, "status": "MANUAL_GATE"}]},
+        )
+        cd = self.items()["cd-puller"]
+        self.assertEqual(cd["status"], "log_error")
+        self.assertIn("jcv-ops", cd["detail"])
+
+    def test_active_gate_alerts_after_main_revert_and_repush(self):
+        gate_sha = "d" * 40
+        write(self.paths["cd_state"], {"repos": {
+            "org/jcv-ops": {"last_completed_sha": SHA, "manual_gate_shas": {gate_sha: {"reason": "path"}}}}})
+        self.gate("gate", "2026-12-14T02:15:00Z", gate_sha)
+        self.cd_log(
+            {"at_utc": "2026-12-14T02:15:00Z", "ok": True, "repos": [{"repo": "org/jcv-ops", "sha": gate_sha, "status": "MANUAL_GATE"}]},
+            {"at_utc": "2026-12-14T02:30:00Z", "ok": True, "repos": [{"repo": "org/jcv-ops", "sha": SHA, "status": "NO_CHANGE"}]},
+            {"at_utc": "2026-12-14T02:45:00Z", "ok": True, "repos": [{"repo": "org/jcv-ops", "sha": gate_sha, "status": "MANUAL_GATE"}]},
+            {"at_utc": "2026-12-14T03:45:00Z", "ok": True, "repos": [{"repo": "org/jcv-ops", "sha": gate_sha, "status": "MANUAL_GATE"}]},
+        )
+        cd = self.items()["cd-puller"]
+        self.assertEqual(cd["status"], "log_error")
+        self.assertIn("jcv-ops", cd["detail"])
+
+    def test_active_gate_and_blocked_sha_alert_past_7_days(self):
+        gate_sha = "d" * 40
+        blocked_sha = "e" * 40
+        self.cd_log({"at_utc": "2026-12-14T03:45:00Z", "ok": True,
+                     "repos": [{"repo": "org/jcv-ops", "sha": gate_sha, "status": "MANUAL_GATE"}]})
+        write(self.paths["cd_state"], {"repos": {
+            "org/jcv-ops": {"last_completed_sha": SHA, "manual_gate_shas": {gate_sha: {"reason": "path"}}}}})
+        cd = self.items()["cd-puller"]
+        self.assertEqual(cd["status"], "log_error")
+        self.assertIn("jcv-ops", cd["detail"])
+        self.cd_log({"at_utc": "2026-12-14T03:45:00Z", "ok": True,
+                     "repos": [{"repo": "org/jcv-ops", "sha": blocked_sha, "status": "BLOCKED_SHA"}]})
+        write(self.paths["cd_state"], {"repos": {
+            "org/jcv-ops": {"last_completed_sha": SHA, "blocked_shas": {blocked_sha: {"reason": "failed"}}}}})
+        cd = self.items()["cd-puller"]
+        self.assertEqual(cd["status"], "log_error")
+        self.assertIn("jcv-ops", cd["detail"])
+        # Completed SHA listed in manual_gate_shas does not alert when main is at last_completed_sha.
+        self.cd_log({"at_utc": "2026-12-14T03:45:00Z", "ok": True,
+                     "repos": [{"repo": "org/jcv-ops", "sha": SHA, "status": "NO_CHANGE"}]})
+        write(self.paths["cd_state"], {"repos": {
+            "org/jcv-ops": {"last_completed_sha": SHA, "manual_gate_shas": {SHA: {"reason": "stale"}}}}})
         self.assertEqual(self.items()["cd-puller"]["status"], "ok")
-        self.gate("b", "2026-12-14T03:30:00Z", "d" * 40)
-        self.assertIn("換版收據異常 jcv-ops", self.items()["cd-puller"]["detail"])
+
+    def test_paused_component_circuit_open_alerts_past_7_days(self):
+        write(self.paths["cd_state"], {
+            "repos": {"org/jcv-ops": {"last_completed_sha": SHA}},
+            "components": {"prod-watch": {"paused": True}},
+        })
+        cd = self.items()["cd-puller"]
+        self.assertEqual(cd["status"], "log_error")
+        self.assertIn("prod-watch", cd["detail"])
+        write(self.paths["cd_state"], {
+            "repos": {"org/jcv-ops": {"last_completed_sha": SHA}},
+            "components": {"prod-watch": {"paused": False}},
+        })
+        self.assertEqual(self.items()["cd-puller"]["status"], "ok")
+
+    def test_corrupt_state_json_falls_back_to_receipts_without_crashing(self):
+        self.gate("gate", "2026-12-14T02:38:21Z", "c" * 40)
+        for content in ("{broken", json.dumps({"repos": "bad", "components": []}),
+                        json.dumps({"repos": {"org/jcv-ops": {"manual_gate_shas": ["x"]}},
+                                    "components": {"prod-watch": "bad"}})):
+            with self.subTest(content=content):
+                write(self.paths["cd_state"], content)
+                items = self.items()
+                self.assertEqual(items["cd-puller"]["status"], "log_error")
+                self.assertIn("換版收據異常 jcv-ops", items["cd-puller"]["detail"])
+                self.assertEqual(items["manual-installs"]["status"], "empty")
+                self.assertIn("無法比對", items["manual-installs"]["detail"])
+
+    def test_approved_gate_waiting_window_and_manual_installs(self):
+        self.gate("gate", "2026-12-14T02:38:21Z", APPROVED_SHA)
+        self.cd_log({"at_utc": "2026-12-14T03:45:00Z", "ok": True,
+                     "repos": [{"repo": "org/jcv-ops", "sha": APPROVED_SHA, "status": "WAIT_WINDOW"}]})
+        write(self.paths["cd_state"], {"repos": {
+            "org/jcv-ops": {"last_completed_sha": SHA, "approved_gate_sha": APPROVED_SHA}}})
+        items = self.items()
+        self.assertEqual(items["cd-puller"]["status"], "ok")
+        manual = items["manual-installs"]
+        self.assertEqual(manual["status"], "stale")
+        self.assertIn("內容不同：cd-puller", manual["detail"])
+        self.assertIn(f"要和已放行的 {APPROVED_SHA[:7]} 一樣", manual["detail"])
+        self.assertNotIn("還在等放行", manual["detail"])
+        write(self.paths["installed-cd-puller"] / "cd_puller.py",
+              source_text("macmini/cd-puller/cd_puller.py", "approved"))
+        items = self.items()
+        self.assertEqual(items["cd-puller"]["status"], "ok")
+        self.assertEqual(items["manual-installs"]["status"], "ok")
+        self.assertIn(f"與已放行的 {APPROVED_SHA[:7]} 相同", items["manual-installs"]["detail"])
+
+    def test_mistaken_approve_gate_reblocked_same_sha_still_alerts(self):
+        self.gate("gate", "2026-12-14T02:38:21Z", APPROVED_SHA)
+        self.cd_log({"at_utc": "2026-12-14T03:45:00Z", "ok": True,
+                     "repos": [{"repo": "org/jcv-ops", "sha": APPROVED_SHA, "status": "MANUAL_GATE"}]})
+        write(self.paths["cd_state"], {"repos": {
+            "org/jcv-ops": {
+                "last_completed_sha": SHA,
+                "approved_gate_sha": APPROVED_SHA,
+                "manual_gate_shas": {APPROVED_SHA: {"gate_kind": "CONTRACT_CHANGED"}},
+            }}})
+        items = self.items()
+        self.assertEqual(items["cd-puller"]["status"], "log_error")
+        self.assertIn("jcv-ops", items["cd-puller"]["detail"])
+        self.assertEqual(items["manual-installs"]["status"], "stale")
+        self.assertIn("；最新版還在等放行，也可能是先裝了", items["manual-installs"]["detail"])
+
+    def test_main_reverted_to_completed_ignores_stale_approved_gate_sha(self):
+        write(self.paths["cd_state"], {"repos": {
+            "org/jcv-ops": {"last_completed_sha": SHA, "approved_gate_sha": APPROVED_SHA}}})
+        self.cd_log({"at_utc": "2026-12-14T03:45:00Z", "ok": True,
+                     "repos": [{"repo": "org/jcv-ops", "sha": APPROVED_SHA, "status": "WAIT_WINDOW"}]})
+        self.assertEqual(self.items()["manual-installs"]["status"], "stale")
+        self.cd_log({"at_utc": "2026-12-14T03:55:00Z", "ok": True,
+                     "repos": [{"repo": "org/jcv-ops", "sha": SHA, "status": "NO_CHANGE"}]})
+        items = self.items()
+        self.assertEqual(items["cd-puller"]["status"], "ok")
+        self.assertEqual(items["manual-installs"]["status"], "ok")
+        self.assertIn(f"與 CD 完成版 {SHA[:7]} 相同", items["manual-installs"]["detail"])
 
     def test_receipt_repo_gate_cleared_by_deploy_stays_cleared_after_a_component_failure(self):
         receipts = self.paths["receipts"]
@@ -1044,6 +1208,85 @@ class ProdCheckTests(unittest.TestCase):
     def test_manual_installs_sources_exist_in_this_repo(self):
         for path in SOURCES:
             self.assertTrue((HERE.parents[1] / path).is_file(), path)
+
+    def test_manual_installs_wording_gated_vs_ungated(self):
+        write(self.paths["installed-tool-cache"] / "tool-cache.zsh", "changed")
+        detail = self.manual()["detail"]
+        self.assertIn(f"要和 CD 完成版 {SHA[:7]} 一樣", detail)
+        self.assertNotIn("放行後待安裝", detail)
+        self.assertNotIn("還在等放行", detail)
+        gate_sha = "d" * 40
+        self.cd_log({"at_utc": "2026-12-14T03:45:00Z", "ok": True,
+                     "repos": [{"repo": "org/jcv-ops", "sha": gate_sha, "status": "MANUAL_GATE"}]})
+        write(self.paths["cd_state"], {"repos": {
+            "org/jcv-ops": {"last_completed_sha": SHA, "manual_gate_shas": {gate_sha: {"reason": "path"}}}}})
+        detail = self.manual()["detail"]
+        self.assertIn(f"要和 CD 完成版 {SHA[:7]} 一樣；最新版還在等放行，也可能是先裝了", detail)
+
+    def test_manual_installs_drive_backup_plist_present_not_optional(self):
+        (self.paths["launch_agents"] / check.DRIVE_BACKUP_PLIST).write_text("plist")
+        result = self.manual()
+        self.assertEqual(result["status"], "stale")
+        self.assertIn("檔案不見：drive-backup", result["detail"])
+        self.assertNotIn("不適用", result["detail"])
+
+    def test_manual_installs_includes_live_edit(self):
+        mapping = {c: (f, n) for c, f, n in check.MANUAL_INSTALLS}
+        self.assertIn("live-edit", mapping)
+        self.assertEqual(mapping["live-edit"], (
+            "live-edit",
+            ("store.py", "lock_handoff.py", "mcp_server.py", "public_router.py", "deploy.py"),
+        ))
+        self.assertEqual(check.PATHS["installed-live-edit"], "/Volumes/JCV-Projects/runtime/live-edit/ops-app")
+
+    def test_manual_installs_missing_blob_in_mirror(self):
+        write(self.paths["cd_state"], {"repos": {"org/jcv-ops": {"last_completed_sha": MISSING_FILE_SHA}}})
+        result = self.manual()
+        self.assertEqual(result["status"], "stale")
+        self.assertIn("mirror 讀不到這個檔（檔案壞掉，或 main 已刪掉）：mount", result["detail"])
+
+    def test_manual_installs_unreadable_same_size_file(self):
+        script = self.paths["installed-mount"] / "mount-jcv-projects.sh"
+        self.assertEqual(script.stat().st_size, len(source_text("macmini/mount/mount-jcv-projects.sh")))
+        script.chmod(0o000)
+        self.addCleanup(script.chmod, 0o644)
+        result = self.manual()
+        self.assertEqual(result["status"], "stale")
+        self.assertIn("無法讀取：mount", result["detail"])
+
+    def test_manual_installs_git_offline_flags_and_clean_env(self):
+        record = self.root / "git-call.txt"
+        wrapper = self.root / "record-git"
+        write(wrapper, (
+            "#!/bin/sh\n"
+            f'printf "%s\\n" "$@" > "{record}"\n'
+            f'printf "ENV:GIT_NO_LAZY_FETCH=%s\\n" "$GIT_NO_LAZY_FETCH" >> "{record}"\n'
+            f'printf "ENV:GIT_CONFIG_NOSYSTEM=%s\\n" "$GIT_CONFIG_NOSYSTEM" >> "{record}"\n'
+            f'printf "ENV:GIT_CONFIG_GLOBAL=%s\\n" "$GIT_CONFIG_GLOBAL" >> "{record}"\n'
+            f'printf "ENV:GIT_TERMINAL_PROMPT=%s\\n" "$GIT_TERMINAL_PROMPT" >> "{record}"\n'
+            f'if [ "${{HOME+x}}" = x ]; then printf "ENV:HOME_SET=1\\n" >> "{record}"; else printf "ENV:HOME_SET=0\\n" >> "{record}"; fi\n'
+            'exec /usr/bin/git "$@"\n'
+        ))
+        wrapper.chmod(0o755)
+        with patch.object(check, "GIT", str(wrapper)):
+            self.assertEqual(self.manual()["status"], "ok")
+        lines = record.read_text(encoding="utf-8").splitlines()
+        idx = lines.index("-c")
+        self.assertEqual(lines[idx + 1], "protocol.allow=never")
+        self.assertIn("ENV:GIT_NO_LAZY_FETCH=1", lines)
+        self.assertIn("ENV:GIT_CONFIG_NOSYSTEM=1", lines)
+        self.assertIn("ENV:GIT_CONFIG_GLOBAL=/dev/null", lines)
+        self.assertIn("ENV:GIT_TERMINAL_PROMPT=0", lines)
+        self.assertIn("ENV:HOME_SET=0", lines)
+
+    def test_manual_installs_nonzero_git_exit_with_valid_output_cannot_compare(self):
+        wrapper = self.root / "fail-after-output-git"
+        write(wrapper, '#!/bin/sh\n/usr/bin/git "$@"\nexit 1\n')
+        wrapper.chmod(0o755)
+        with patch.object(check, "GIT", str(wrapper)):
+            result = self.manual()
+        self.assertEqual(result["status"], "empty")
+        self.assertIn("無法比對", result["detail"])
 
 
 if __name__ == "__main__":

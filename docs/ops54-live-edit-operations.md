@@ -79,7 +79,7 @@ curl -s -o /dev/null -w '%{http_code}\n' -H 'Host: mac-mini.taila0e378.ts.net' \
 ## 2. 安裝（只新增本案檔案）
 
 ```sh
-APP=~/.local/share/jcv-live-edit/app; CONF=~/.config/jcv-live-edit
+APP=/Volumes/JCV-Projects/runtime/live-edit/ops-app; CONF=~/.config/jcv-live-edit
 mkdir -m 700 -p "$APP" "$CONF" ~/.local/state/jcv-live-edit ~/Library/Logs/jcv-live-edit
 cp -n "$STAGE"/live-edit/{store,lock_handoff,mcp_server,public_router,deploy}.py "$APP/"
 cp -n "$STAGE/live-edit/templates/config.json.example" "$CONF/config.json"
