@@ -84,6 +84,18 @@ def detect_secret_text(text: str) -> str | None:
 def lock_path_for(dest: Path) -> Path:
     digest = hashlib.sha256(os.path.realpath(str(dest)).encode("utf-8")).hexdigest()[:16]
     return Path("~/Library/Logs/jcv-drive-backup").expanduser() / f"{digest}.lock"
+def _paths_overlap(a: Path, b: Path) -> bool:
+    ra, rb = os.path.realpath(str(a)), os.path.realpath(str(b))
+    try:
+        common = os.path.commonpath([ra, rb])
+    except ValueError:
+        return False
+    return common == ra or common == rb
+def _count_completed_backups(dest: Path) -> int:
+    return sum(
+        1 for e in os.scandir(dest)
+        if RUN_DIR_RE.fullmatch(e.name) and e.is_dir(follow_symlinks=False)
+    )
 def scan_stream_for_secret(stream) -> tuple[bool, str | None]:
     chunk = stream.read(SCAN_CHUNK)
     if not chunk:
@@ -140,9 +152,12 @@ def _clean_staging_root(staging_root: Path) -> None:
                 shutil.rmtree(entry.path)
         except OSError:
             pass
+def _raise_unless_not_found(exc: OSError) -> None:
+    if not isinstance(exc, FileNotFoundError):
+        raise exc
 def _dir_size(path: Path) -> int:
     total = 0
-    for root, dirs, files in os.walk(path, followlinks=False, onerror=_raise_os_error):
+    for root, dirs, files in os.walk(path, followlinks=False, onerror=_raise_unless_not_found):
         dirs[:] = [d for d in sorted(dirs) if not os.path.islink(os.path.join(root, d))]
         for fn in sorted(files):
             fp = Path(root) / fn
@@ -152,9 +167,12 @@ def _dir_size(path: Path) -> int:
             except FileNotFoundError:
                 pass
     return total
-def collect_entries(pkg: dict) -> tuple[list[tuple[Path, str, str, int]], list[str], list[dict]]:
+def collect_entries(pkg: dict, vanished: list[str] | None = None) -> tuple[list[tuple[Path, str, str, int]], list[str], list[dict]]:
     base, extra, includes, limit = Path(pkg["base"]), tuple(pkg.get("exclude") or ()), tuple(pkg.get("include") or ()), max_file_bytes(pkg)
     entries, excluded, skipped_large = [], [], []
+    def _record_vanished(rel_str: str) -> None:
+        if vanished is not None and rel_str not in vanished:
+            vanished.append(rel_str)
     if pkg.get("type") == "git-bundle":
         for rel in pkg["paths"]:
             repo = base / rel
@@ -164,18 +182,21 @@ def collect_entries(pkg: dict) -> tuple[list[tuple[Path, str, str, int]], list[s
         if not entries:
             raise RuntimeError(f"package {pkg['name']} has 0 repositories")
         return entries, excluded, skipped_large
-    def _visit(fp: Path, rel_parts: tuple[str, ...]) -> bool:
+    def _visit(fp: Path, rel_parts: tuple[str, ...], *, is_root: bool = False) -> bool:
         rel_str = "/".join(rel_parts)
         if is_excluded(rel_parts, extra):
             excluded.append(rel_str)
             return False
-        if fp.is_symlink():
-            if is_included(rel_parts, includes):
-                entries.append((fp, rel_str, "symlink", 0))
-            return False
         try:
             fst = fp.lstat()
         except FileNotFoundError:
+            if is_root:
+                raise
+            _record_vanished(rel_str)
+            return False
+        if stat.S_ISLNK(fst.st_mode):
+            if is_included(rel_parts, includes):
+                entries.append((fp, rel_str, "symlink", 0))
             return False
         if stat.S_ISDIR(fst.st_mode):
             return True
@@ -186,9 +207,16 @@ def collect_entries(pkg: dict) -> tuple[list[tuple[Path, str, str, int]], list[s
         src = base / rel
         if not os.path.lexists(src):
             raise FileNotFoundError(f"missing source path: {src}")
-        if not _visit(src, Path(rel).parts):
+        if not _visit(src, Path(rel).parts, is_root=True):
             continue
-        for root, dirs, files in os.walk(src, followlinks=False, onerror=_raise_os_error):
+        def _on_walk_error(exc: OSError, root_src: Path = src) -> None:
+            if not isinstance(exc, FileNotFoundError) or not exc.filename or Path(exc.filename) == root_src:
+                raise exc
+            try:
+                _record_vanished("/".join(Path(exc.filename).relative_to(base).parts))
+            except ValueError:
+                _record_vanished(str(exc.filename))
+        for root, dirs, files in os.walk(src, followlinks=False, onerror=_on_walk_error):
             rrel = Path(root).relative_to(base).parts
             dirs[:] = [d for d in sorted(dirs) if _visit(Path(root) / d, rrel + (d,))]
             for fn in sorted(files):
@@ -236,11 +264,11 @@ def _read_for_tar(src: Path, snap: Path, limit: int | None):
             if wf is not None:
                 wf.close()
         return ("snap", st, total, digest.hexdigest(), None) if wf is not None else ("mem", st, sum(map(len, chunks)), hashlib.sha256(b"".join(chunks)).hexdigest(), b"".join(chunks))
-def build_tar(pkg: dict, entries: list[tuple[Path, str, str, int]], stage: Path, excluded: list[str] | None = None, skipped_large_init: list[dict] | None = None) -> tuple[list[Path], dict]:
+def build_tar(pkg: dict, entries: list[tuple[Path, str, str, int]], stage: Path, excluded: list[str] | None = None, skipped_large_init: list[dict] | None = None, vanished_init: list[str] | None = None) -> tuple[list[Path], dict]:
     name, limit = pkg["name"], max_file_bytes(pkg)
     stage.mkdir(parents=True, exist_ok=True)
     tar_path, tar_part, snap = stage / f"{name}.tar.gz", stage / f"{name}.tar.gz.part", stage / f".{name}.snap.tmp"
-    manifest_entries, excluded_list = [], list(excluded or ())
+    manifest_entries, excluded_list, vanished = [], list(excluded or ()), list(vanished_init or ())
     skipped_large, skipped_secrets, not_scanned, source_bytes = list(skipped_large_init or ()), [], 0, 0
     try:
         with tarfile.open(tar_part, "w:gz", format=tarfile.PAX_FORMAT) as tf:
@@ -255,6 +283,8 @@ def build_tar(pkg: dict, entries: list[tuple[Path, str, str, int]], stage: Path,
                         continue
                     mode, st, total, dg, data = _read_for_tar(src, snap, limit)
                 except FileNotFoundError:
+                    if arc not in vanished:
+                        vanished.append(arc)
                     continue
                 if mode == "too_large":
                     snap.unlink(missing_ok=True)
@@ -288,8 +318,8 @@ def build_tar(pkg: dict, entries: list[tuple[Path, str, str, int]], stage: Path,
     os.replace(tar_part, tar_path)
     verify_tar(tar_path, manifest_entries)
     arc_size, arc_sha, mp = tar_path.stat().st_size, sha256_file(tar_path), stage / f"{name}.manifest.json"
-    _write_json_atomic(mp, {"package": name, "archive": tar_path.name, "archive_size": arc_size, "archive_sha256": arc_sha, "source_bytes": source_bytes, "file_count": len(manifest_entries), "entries": manifest_entries, "excluded": excluded_list, "skipped_large": skipped_large, "skipped_secrets": skipped_secrets, "not_scanned": not_scanned})
-    return [tar_path, mp], {"name": name, "file_count": len(manifest_entries), "size": arc_size, "source_bytes": source_bytes, "sha256": arc_sha, "excluded_count": len(excluded_list), "skipped_large": skipped_large, "skipped_secrets": skipped_secrets, "not_scanned": not_scanned}
+    _write_json_atomic(mp, {"package": name, "archive": tar_path.name, "archive_size": arc_size, "archive_sha256": arc_sha, "source_bytes": source_bytes, "file_count": len(manifest_entries), "entries": manifest_entries, "excluded": excluded_list, "skipped_large": skipped_large, "skipped_secrets": skipped_secrets, "vanished": vanished, "not_scanned": not_scanned})
+    return [tar_path, mp], {"name": name, "file_count": len(manifest_entries), "size": arc_size, "source_bytes": source_bytes, "sha256": arc_sha, "excluded_count": len(excluded_list), "skipped_large": skipped_large, "skipped_secrets": skipped_secrets, "vanished": vanished, "not_scanned": not_scanned}
 def build_bundles(pkg: dict, entries: list[tuple[Path, str, str, int]], stage: Path) -> tuple[list[Path], dict]:
     name, arts, manifest_entries, total_size = pkg["name"], [], [], 0
     stage.mkdir(parents=True, exist_ok=True)
@@ -304,8 +334,8 @@ def build_bundles(pkg: dict, entries: list[tuple[Path, str, str, int]], stage: P
         arts.append(bpath)
         manifest_entries.append({"bundle": bname, "repo": rel, "size": sz, "sha256": dg, "verified": True})
     mp = stage / f"{name}.manifest.json"
-    _write_json_atomic(mp, {"package": name, "type": "git-bundle", "entries": manifest_entries, "excluded": []})
-    return arts + [mp], {"name": name, "file_count": len(manifest_entries), "size": total_size, "source_bytes": total_size, "sha256": sha256_file(mp), "excluded_count": 0, "skipped_large": [], "skipped_secrets": [], "not_scanned": 0}
+    _write_json_atomic(mp, {"package": name, "type": "git-bundle", "entries": manifest_entries, "excluded": [], "vanished": []})
+    return arts + [mp], {"name": name, "file_count": len(manifest_entries), "size": total_size, "source_bytes": total_size, "sha256": sha256_file(mp), "excluded_count": 0, "skipped_large": [], "skipped_secrets": [], "vanished": [], "not_scanned": 0}
 def _is_good_backup(dir_path: Path) -> dict | None:
     try:
         rec = dir_path / "backup-receipt.json"
@@ -347,9 +377,17 @@ def _load_last_ok_packages(rec_path: Path, dest: Path, pkg_names: list[str]) -> 
             corrupt = True
     if corrupt:
         return {}, True
-    good = sorted(((e.name, doc) for e in os.scandir(dest) if RUN_DIR_RE.fullmatch(e.name) and e.is_dir(follow_symlinks=False) for doc in [_is_good_backup(Path(e.path))] if doc is not None and set(doc["package_names"]) == target_set), key=lambda item: item[0], reverse=True)
-    return ({p["name"]: p for p in good[0][1]["packages"] if isinstance(p, dict) and isinstance(p.get("name"), str)} if good else {}), False
-def _check_shrink(pkg_name: str, info: dict, prev: dict | None, accept_shrink: set[str], corrupt_receipt: bool) -> None:
+    candidates = sorted(
+        (e for e in os.scandir(dest) if RUN_DIR_RE.fullmatch(e.name) and e.is_dir(follow_symlinks=False)),
+        key=lambda e: e.name,
+        reverse=True,
+    )
+    for entry in candidates:
+        doc = _is_good_backup(Path(entry.path))
+        if doc is not None and set(doc["package_names"]) == target_set:
+            return {p["name"]: p for p in doc["packages"] if isinstance(p, dict) and isinstance(p.get("name"), str)}, False
+    return {}, False
+def _check_shrink(pkg_name: str, info: dict, prev: dict | None, accept_shrink: set[str], corrupt_receipt: bool, shrink_check: str | None = None) -> None:
     if pkg_name in accept_shrink:
         return
     if corrupt_receipt:
@@ -358,7 +396,7 @@ def _check_shrink(pkg_name: str, info: dict, prev: dict | None, accept_shrink: s
         return
     pf, pb = int(prev.get("file_count") or 0), int(prev.get("source_bytes") if prev.get("source_bytes") is not None else (prev.get("size") or 0))
     cf, cb = int(info.get("file_count") or 0), int(info.get("source_bytes") if info.get("source_bytes") is not None else (info.get("size") or 0))
-    if pf > 0 and cf < pf * 0.8:
+    if shrink_check != "bytes" and pf > 0 and cf < pf * 0.8:
         raise RuntimeError(f"package {pkg_name} shrunk >20% in file count: {pf} -> {cf} (pass --accept-shrink {pkg_name})")
     if pb > 0 and cb < pb * 0.8:
         raise RuntimeError(f"package {pkg_name} shrunk >20% in bytes: {pb} -> {cb} (pass --accept-shrink {pkg_name})")
@@ -437,9 +475,26 @@ def preflight(cfg: dict, now: datetime, dry_run: bool, accept_shrink: set[str]) 
     unknown = sorted(accept_shrink - set(names))
     if unknown:
         return f"unknown --accept-shrink package(s): {', '.join(unknown)}"
+    for pkg in pkgs:
+        if "shrink_check" in pkg and pkg["shrink_check"] != "bytes":
+            return f"invalid shrink_check for {pkg['name']}: {pkg['shrink_check']!r} (only 'bytes' is allowed)"
+    if "keep_backups" in cfg:
+        kb = cfg["keep_backups"]
+        if not (kb is None or (type(kb) is int and kb >= 1)):
+            return f"invalid keep_backups: {kb!r} (must be null or integer >= 1)"
+    if "notify_over_backups" in cfg:
+        nb = cfg["notify_over_backups"]
+        if not (type(nb) is int and nb >= 1):
+            return f"invalid notify_over_backups: {nb!r} (must be integer >= 1)"
+    raw_dest, raw_stage = cfg.get("destination"), cfg.get("staging_dir")
+    if not isinstance(raw_dest, str) or not raw_dest or not isinstance(raw_stage, str) or not raw_stage:
+        return "destination and staging_dir must be non-empty strings"
+    dest_path, stage_path = Path(raw_dest).expanduser(), Path(raw_stage).expanduser()
+    if _paths_overlap(stage_path, dest_path):
+        return "staging_dir and destination must not be the same or nested"
     if dry_run:
         return None
-    dest = Path(cfg["destination"]).expanduser()
+    dest = dest_path
     if not dest.is_dir() or not os.access(dest, os.W_OK | os.X_OK):
         return f"destination missing or not writable: {dest}"
     gi = 1024 ** 3
@@ -451,7 +506,8 @@ def preflight(cfg: dict, now: datetime, dry_run: bool, accept_shrink: set[str]) 
 def _run_dry_run(packages: list[dict]) -> int:
     sf = sb = se = sl = 0
     for pkg in packages:
-        entries, excl, skipped_large = collect_entries(pkg)
+        vanished: list[str] = []
+        entries, excl, skipped_large = collect_entries(pkg, vanished)
         pkg_bytes = sum(e[3] for e in entries)
         sf, sb, se, sl = sf + len(entries), sb + pkg_bytes, se + len(excl), sl + len(skipped_large)
         print(f"PACKAGE {pkg['name']}: files={len(entries)} size={pkg_bytes} bytes excluded={len(excl)} skipped_large={len(skipped_large)}")
@@ -481,9 +537,10 @@ def _execute_run(cfg: dict, now: datetime, rec_path: Path, accept_shrink: set[st
     for pkg in cfg["packages"]:
         pt0 = time.monotonic()
         try:
-            entries, excluded, skipped_large = collect_entries(pkg)
-            arts, info = build_bundles(pkg, entries, stage) if pkg.get("type") == "git-bundle" else build_tar(pkg, entries, stage, excluded, skipped_large)
-            _check_shrink(pkg["name"], info, prev_pkgs.get(pkg["name"]), accept_shrink, corrupt_receipt)
+            vanished: list[str] = []
+            entries, excluded, skipped_large = collect_entries(pkg, vanished)
+            arts, info = build_bundles(pkg, entries, stage) if pkg.get("type") == "git-bundle" else build_tar(pkg, entries, stage, excluded, skipped_large, vanished)
+            _check_shrink(pkg["name"], info, prev_pkgs.get(pkg["name"]), accept_shrink, corrupt_receipt, pkg.get("shrink_check"))
             copied_meta = [_copy_atomic(a, running_dir) for a in arts]
             for art in arts:
                 art.unlink(missing_ok=True)
@@ -495,7 +552,7 @@ def _execute_run(cfg: dict, now: datetime, rec_path: Path, accept_shrink: set[st
             results.append(row)
         except Exception as exc:
             all_ok = False
-            results.append({"name": pkg["name"], "file_count": 0, "size": 0, "source_bytes": 0, "sha256": None, "files": [], "uploaded": False, "ok": False, "elapsed_sec": round(time.monotonic() - pt0, 2), "excluded_count": 0, "skipped_large": [], "skipped_secrets": [], "not_scanned": 0, "error": f"{type(exc).__name__}: {exc}"})
+            results.append({"name": pkg["name"], "file_count": 0, "size": 0, "source_bytes": 0, "sha256": None, "files": [], "uploaded": False, "ok": False, "elapsed_sec": round(time.monotonic() - pt0, 2), "excluded_count": 0, "skipped_large": [], "skipped_secrets": [], "vanished": [], "not_scanned": 0, "error": f"{type(exc).__name__}: {exc}"})
     shutil.rmtree(stage, ignore_errors=True)
     final_run_dir, top_error, renamed_to_final = running_dir.name, None, False
     if all_ok:
@@ -516,11 +573,25 @@ def _execute_run(cfg: dict, now: datetime, rec_path: Path, accept_shrink: set[st
                 raise RuntimeError("post-rename upload confirmation timed out")
         except Exception as exc:
             all_ok, top_error = False, f"{type(exc).__name__}: {exc}"
+    keep_backups = cfg.get("keep_backups", 4)
+    has_notify = "notify_over_backups" in cfg
+    notify_limit = cfg.get("notify_over_backups")
+    backup_count: int | None = None
+    over_limit: bool | None = None
     if all_ok:
-        try:
-            pruned, cleaned_failed, other_sets, warnings = prune_old_backups(dest, int(cfg.get("keep_backups", 4)), run_id, pkg_names)
-        except OSError as exc:
-            warnings.append(f"prune failed: {exc}")
+        if keep_backups is not None:
+            try:
+                pruned, cleaned_failed, other_sets, warnings = prune_old_backups(dest, keep_backups, run_id, pkg_names)
+            except OSError as exc:
+                warnings.append(f"prune failed: {exc}")
+        if has_notify:
+            try:
+                backup_count = _count_completed_backups(dest)
+                over_limit = backup_count > notify_limit
+            except OSError as exc:
+                warnings.append(f"count backups failed: {exc}")
+                backup_count = None
+                over_limit = None
     else:
         for candidate in ((running_dir, final_dir) if renamed_to_final else (running_dir,)):
             if os.path.lexists(candidate):
@@ -529,6 +600,10 @@ def _execute_run(cfg: dict, now: datetime, rec_path: Path, accept_shrink: set[st
                 except OSError:
                     pass
     summary = {"tool": TOOL_NAME, "ok": all_ok, "result": "ok" if all_ok else "failed", "run_id": run_id, "run_dir": final_run_dir, "started_at": started_iso, "finished_at": datetime.now(TAIPEI).isoformat(), "elapsed_sec": round(time.monotonic() - t0, 2), "package_names": pkg_names, "packages": results, "pruned": pruned, "cleaned_failed": cleaned_failed, "other_sets": other_sets, "warnings": warnings, "stale_running_marked": stale_marked}
+    if all_ok and has_notify:
+        summary["backup_count"] = backup_count
+        summary["notify_over_backups"] = notify_limit
+        summary["over_limit"] = over_limit
     if top_error:
         summary["error"] = top_error
     _write_json_atomic(rec_path, summary)

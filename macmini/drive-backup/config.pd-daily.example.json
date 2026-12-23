@@ -1,0 +1,27 @@
+{
+  "destination": "/Users/<USER>/Library/CloudStorage/GoogleDrive-<ACCOUNT>/我的雲端硬碟/jcv-backups-pd-daily",
+  "staging_dir": "/Volumes/JCV-Projects/cache/drive-backup-pd-daily",
+  "receipt_path": "~/Library/Logs/jcv-drive-backup/pd-daily.json",
+  "internal_disk_path": "/",
+  "external_disk_path": "/Volumes/JCV-Projects",
+  "min_internal_gib": 15,
+  "min_external_gib": 10,
+  "keep_backups": null,
+  "notify_over_backups": 60,
+  "upload_timeout_sec": 1800,
+  "upload_poll_sec": 5,
+  "packages": [
+    {
+      "name": "pd-data",
+      "base": "/Volumes/JCV-Projects",
+      "paths": [
+        "runtime/portfolio-dashboard/data",
+        "runtime/portfolio-dashboard/logs"
+      ],
+      "exclude": [
+        "*.log"
+      ],
+      "shrink_check": "bytes"
+    }
+  ]
+}

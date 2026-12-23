@@ -84,9 +84,13 @@
       "name": "pd-data",
       "base": "/Volumes/JCV-Projects",
       "paths": [
-        "runtime/portfolio-dashboard/data"
+        "runtime/portfolio-dashboard/data",
+        "runtime/portfolio-dashboard/logs"
       ],
-      "exclude": []
+      "exclude": [
+        "*.log"
+      ],
+      "shrink_check": "bytes"
     },
     {
       "name": "market-data",

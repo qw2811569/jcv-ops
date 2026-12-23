@@ -113,6 +113,28 @@ python3 -B "$STAGE/live-edit/tests/compare_p4_routes.py" "$CONF/routes.json" "$B
 
 本 PR 範本已與 P4 `d4947cf7` 的表逐 path＋method 一致（快照 `live-edit/tests/p4-outer-routes-d4947cf7.json.snapshot`）：含招生 PDF `/invest-class/materials/brochure-2026-09-20.pdf` 的 GET／HEAD 公開；講者 `deck.html`、`notes.html` 只 GET（P4 原程式不處理 HEAD）。
 
+### 更新程式
+
+上面第 2 節的 `cp -n` 遇到已存在的舊檔會直接跳過並回 exit 0，所以巡檢 `manual-installs` 報 `live-edit` 內容不同時，**不要照第 2 節重跑 `cp -n`**，請改用以下步驟更新：
+
+```sh
+SHA=<目標 commit>
+APP=/Volumes/JCV-Projects/runtime/live-edit/ops-app
+BK=~/Backups/ops54-update-$(date +%Y%m%d-%H%M%S); mkdir -m 700 -p "$BK/old" "$BK/stage"
+# 1. 先備份舊檔
+for f in store.py lock_handoff.py mcp_server.py public_router.py deploy.py; do cp "$APP/$f" "$BK/old/$f"; done
+# 2. 從目標 commit 匯出並逐檔覆蓋（不加 -n）
+git -C /Volumes/JCV-Projects/app/jcv-ops archive "$SHA" live-edit | tar -x -C "$BK/stage"
+for f in store.py lock_handoff.py mcp_server.py public_router.py deploy.py; do cp "$BK/stage/live-edit/$f" "$APP/$f"; done
+# 3. 檢查設定並重啟兩支 launchd
+python3 -B "$APP/deploy.py" check-config ~/.config/jcv-live-edit/config.json; echo "exit=$?"
+python3 -B "$APP/public_router.py" --config ~/.config/jcv-live-edit/routes.json --check; echo "exit=$?"
+launchctl kickstart -k "gui/$(id -u)/com.jcv.live-edit.mcp"
+launchctl kickstart -k "gui/$(id -u)/com.jcv.live-edit.router"
+# 4. 用 manual-installs 讀回確認與目標版本一致
+/usr/bin/python3 -I -B /Volumes/JCV-Projects/runtime/jcv-ops/ha-pending/current/ops_prod_check.py | grep -o '{[^{}]*"manual-installs"[^{}]*}'
+```
+
 ## 3. LaunchAgent（兩個：mcp、router）
 
 ```sh
