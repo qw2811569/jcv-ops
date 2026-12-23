@@ -5,6 +5,8 @@ import json
 import os
 from pathlib import Path
 import random
+import shutil
+import stat
 import string
 import subprocess
 import sys
@@ -336,6 +338,244 @@ class GuardTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 1)
         self.assertIn("cannot check", proc.stderr)
         self.assertEqual(self.guard("nonsense").returncode, 2)
+
+
+class PrivateTermsTest(unittest.TestCase):
+    TERM = "ZZTERM"
+    CN_TERM = "範例字詞"
+    SECRET = "ZZSECRET"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.repo = self.root / "repo"
+        self.guard_copy = self.root / "guard" / "public_guard.py"
+        self.guard_copy.parent.mkdir()
+        shutil.copy2(GUARD, self.guard_copy)
+        self.env = dict(PATH=os.environ["PATH"], HOME=str(self.root), GIT_CONFIG_NOSYSTEM="1", LANG="en_US.UTF-8",
+                        GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid",
+                        GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid")
+        self.git("init", "-q", "--bare", str(self.root / "remote"), cwd=self.root)
+        self.git("init", "-q", "-b", "main", str(self.repo), cwd=self.root)
+        self.git("remote", "add", "origin", str(self.root / "remote"))
+        self.base = self.commit({"README.md": "start\n"})
+        self.git("push", "-q", "origin", "main")
+
+    def git(self, *args, cwd=None, ok=True):
+        proc = subprocess.run(["git", *args], cwd=cwd or self.repo, env=self.env, capture_output=True, text=True)
+        if ok:
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            return proc.stdout.strip()
+        return proc
+
+    def commit(self, files, message="change"):
+        for name, text in files.items():
+            path = self.repo / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(text if isinstance(text, bytes) else text.encode())
+        self.git("add", "-A")
+        self.git("commit", "-q", "--allow-empty", "-m", message)
+        return self.git("rev-parse", "HEAD")
+
+    def guard(self, *args, stdin=""):
+        return subprocess.run([sys.executable, "-I", "-B", str(self.guard_copy), *args], cwd=self.repo, env=self.env,
+                              input=stdin, capture_output=True, text=True)
+
+    def hook(self):
+        path = self.repo / ".git/hooks/pre-push"
+        path.write_text(f'#!/bin/sh\nexec "{sys.executable}" -I -B "{self.guard_copy}" pre-push "$2"\n', encoding="utf-8")
+        path.chmod(0o755)
+
+    def write_terms(self, content=None, repo="remote"):
+        path = self.guard_copy.parent / "private-terms" / f"{repo}.txt"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if content is None:
+            content = f"# fake terms for tests\n\n{self.TERM}\n{self.CN_TERM}\n"
+        path.write_bytes(content if isinstance(content, bytes) else content.encode("utf-8"))
+        return path
+
+    def assert_no_leak(self, proc, *terms):
+        combined = (proc.stdout + "\n" + proc.stderr).casefold()
+        for term in terms:
+            self.assertNotIn(term.casefold(), combined, proc.stdout + proc.stderr)
+
+    def test_content_hit_is_blocked_without_leaking(self):
+        self.write_terms()
+        self.commit({"notes/a.md": f"hello {self.TERM.lower()}\n", "notes/b.md": f"這是{self.CN_TERM}\n"})
+        proc = self.guard("range", self.base, "HEAD")
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("private-term", proc.stderr)
+        self.assertIn("notes/a.md:1", proc.stderr)
+        self.assertIn("notes/b.md:1", proc.stderr)
+        self.assertIn("本庫私有字詞", proc.stderr)
+        self.assertIn(f"sha256={hashlib.sha256(self.TERM.casefold().encode()).hexdigest()}", proc.stderr)
+        self.assert_no_leak(proc, self.TERM, self.CN_TERM)
+
+    def test_filename_hit_is_masked(self):
+        self.write_terms()
+        self.commit({f"docs/{self.TERM}.md": f"line {self.CN_TERM}\n", "docs/%5a%5aTERM.md": "ok\n",
+                     f"docs/{self.TERM}-%5a%5aTERM.md": "mixed\n"})
+        proc = self.guard("range", self.base, "HEAD")
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("docs/<term>.md sha256=", proc.stderr)
+        self.assertIn("docs/<term>.md:1 sha256=", proc.stderr)
+        self.assertIn("docs/<term>-<term>.md sha256=", proc.stderr)
+        self.assert_no_leak(proc, self.TERM, self.CN_TERM)
+
+    def test_commit_message_branch_and_tag_are_blocked(self):
+        self.write_terms()
+        self.hook()
+        self.git("tag", "-a", "v1", "-m", f"tag {self.TERM}")
+        proc = self.git("push", "-q", "origin", "v1", ok=False)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("tag message:", proc.stderr)
+        self.assert_no_leak(proc, self.TERM, self.CN_TERM)
+        proc = self.git("push", "-q", "origin", f"HEAD:refs/heads/feat-{self.TERM}", ok=False)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("ref name", proc.stderr)
+        self.assert_no_leak(proc, self.TERM, self.CN_TERM)
+        self.commit({}, f"msg with {self.TERM}")
+        proc = self.guard("range", self.base, "HEAD")
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("commit message:1", proc.stderr)
+        self.assert_no_leak(proc, self.TERM, self.CN_TERM)
+
+    def test_lock_and_test_files_are_checked(self):
+        self.write_terms()
+        self.commit({"package-lock.json": f'{{"name": "{self.TERM}"}}\n', "pnpm-lock.yaml": f"a: {self.TERM}\n",
+                     "yarn.lock": f"{self.TERM}:\n", "tests/x.json": f'{{"k": "{self.CN_TERM}"}}\n',
+                     "tools/a.test.mjs": f"// {self.TERM}\n", "test_a.py": f"x = '{self.TERM}'\n"})
+        proc = self.guard("range", self.base, "HEAD")
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        for place in ("package-lock.json:1", "pnpm-lock.yaml:1", "yarn.lock:1", "tests/x.json:1", "tools/a.test.mjs:1", "test_a.py:1"):
+            self.assertIn(place, proc.stderr)
+        self.assert_no_leak(proc, self.TERM, self.CN_TERM)
+
+    def test_added_then_deleted_is_still_blocked(self):
+        self.write_terms()
+        self.commit({"a.md": f"{self.TERM}\n"})
+        self.commit({"a.md": "removed\n"})
+        proc = self.guard("range", self.base, "HEAD")
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("a.md:1", proc.stderr)
+        self.assert_no_leak(proc, self.TERM, self.CN_TERM)
+
+    def test_same_file_existing_passes_but_move_is_blocked(self):
+        self.write_terms()
+        self.base = self.commit({"a.md": f"keep {self.TERM}\n"})
+        self.commit({"a.md": f"still {self.TERM.lower()}\nmore\n"})
+        proc = self.guard("range", self.base, "HEAD")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assert_no_leak(proc, self.TERM, self.CN_TERM)
+        # Moving to another file by delete + add is blocked.
+        self.base = self.git("rev-parse", "HEAD")
+        self.commit({"a.md": "clean\n", "b.md": f"moved {self.TERM}\n"})
+        proc = self.guard("range", self.base, "HEAD")
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("b.md:1", proc.stderr)
+        self.assert_no_leak(proc, self.TERM, self.CN_TERM)
+        # Moving via git mv is also blocked.
+        self.git("reset", "-q", "--hard", self.base)
+        self.git("mv", "a.md", "c.md")
+        self.commit({})
+        proc = self.guard("range", self.base, "HEAD")
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("c.md:1", proc.stderr)
+        self.assert_no_leak(proc, self.TERM, self.CN_TERM)
+
+    def test_escaped_forms_are_blocked(self):
+        self.write_terms()
+        samples = [r"\u005a\u005aTERM", r"\u7bc4\u4f8b\u5b57\u8a5e", "%5a%5aTERM"]
+        for sample in samples:
+            with self.subTest(sample=sample):
+                self.commit({"a.md": sample + "\n"})
+                proc = self.guard("range", self.base, "HEAD")
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertIn("a.md:1", proc.stderr)
+                self.assert_no_leak(proc, self.TERM, self.CN_TERM)
+                self.git("reset", "-q", "--hard", self.base)
+
+    def test_allow_file_does_not_exempt_private_terms(self):
+        self.write_terms()
+        digests = "\n".join(hashlib.sha256(v.encode()).hexdigest() for v in (self.TERM, self.TERM.casefold(), self.CN_TERM))
+        self.commit({".public-guard-allow": digests + "\npath:raw/*.html\n", "raw/page.html": f"{self.TERM}\n", "a.md": f"{self.CN_TERM}\n"})
+        proc = self.guard("range", self.base, "HEAD")
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("raw/page.html:1", proc.stderr)
+        self.assertIn("a.md:1", proc.stderr)
+        self.assert_no_leak(proc, self.TERM, self.CN_TERM)
+
+    def test_other_repo_url_shapes_and_no_origin(self):
+        self.write_terms(repo="other")
+        self.commit({"a.md": f"{self.TERM}\n"})
+        proc = self.guard("range", self.base, "HEAD")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(proc.stdout, "public-guard: ok\n")
+        self.assert_no_leak(proc, self.TERM, self.CN_TERM)
+        # Check URL parsing variants for repo name extraction and rejection of invalid names.
+        self.write_terms(repo="my_repo-1.2")
+        for url in ("https://example.com/org/my_repo-1.2.git", "https://example.com/org/my_repo-1.2/", "git@example.com:org/my_repo-1.2.git"):
+            with self.subTest(url=url):
+                self.git("remote", "set-url", "origin", url)
+                proc = self.guard("range", self.base, "HEAD")
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assert_no_leak(proc, self.TERM, self.CN_TERM)
+        for url in ("https://example.com/org/..", "https://example.com/org/a%20b"):
+            with self.subTest(url=url):
+                self.git("remote", "set-url", "origin", url)
+                proc = self.guard("range", self.base, "HEAD")
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        # No origin remote means no terms file.
+        self.git("remote", "remove", "origin")
+        proc = self.guard("range", self.base, "HEAD")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_no_terms_file_keeps_output_identical(self):
+        self.commit({"a.md": made_up() + "\n"})
+        proc = self.guard("range", self.base, "HEAD")
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("BLOCKED, 1 finding(s). 這個庫是公開的：Drive 連結／ID 和本人裁示原文不能進來。", proc.stderr)
+        self.assertNotIn("私有字詞", proc.stderr)
+        self.git("reset", "-q", "--hard", self.base)
+        self.commit({"a.md": "clean\n"})
+        proc = self.guard("range", self.base, "HEAD")
+        self.assertEqual((proc.returncode, proc.stdout, proc.stderr), (0, "public-guard: ok\n", ""))
+
+    def test_broken_terms_file_refuses_without_leaking(self):
+        cases = [
+            ("bad_utf8", f"{self.TERM}\n".encode() + b"\xff" + self.SECRET.encode() + b"\n", "line 2"),
+            ("bad_regex", f"{self.TERM}\n(?P<{self.SECRET}>a)(?P<{self.SECRET}>b)\n", "line 2"),
+            ("empty_star", f"{self.TERM}\na*\n", "line 2"),
+            ("empty_alt", f"# comment\n\n{self.SECRET}|\n", "line 3"),
+        ]
+        for label, content, line_note in cases:
+            with self.subTest(case=label):
+                self.write_terms(content)
+                proc = self.guard("range", self.base, "HEAD")
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertIn("cannot check", proc.stderr)
+                self.assertIn(line_note, proc.stderr)
+                self.assert_no_leak(proc, self.TERM, self.SECRET)
+        # Directory in place of terms file.
+        path = self.guard_copy.parent / "private-terms" / "remote.txt"
+        path.unlink()
+        path.mkdir()
+        proc = self.guard("range", self.base, "HEAD")
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("cannot check", proc.stderr)
+        path.rmdir()
+        # Unreadable terms file (skip only if running as root).
+        if os.geteuid() != 0:
+            path = self.write_terms(f"{self.SECRET}\n")
+            path.chmod(0)
+            try:
+                proc = self.guard("range", self.base, "HEAD")
+            finally:
+                path.chmod(stat.S_IRUSR | stat.S_IWUSR)
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertIn("cannot check", proc.stderr)
+            self.assert_no_leak(proc, self.SECRET)
 
 
 if __name__ == "__main__":
