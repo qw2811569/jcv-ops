@@ -4914,6 +4914,7 @@ def _save_produce_state(state_dir, writable, previous, faults):
                 if not stat.S_ISREG(state_path.lstat().st_mode):
                     continue
                 os.replace(state_path, state_path.with_suffix(f".{time.time_ns()}.bad"))
+                faults.pop(state_path.name, None)
             _save_json_state(state_path, previous)
             saved_any = True
         except OSError:

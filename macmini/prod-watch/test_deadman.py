@@ -226,6 +226,61 @@ class DeadmanTests(unittest.TestCase):
         self.assertFalse(self.state_dir.exists())
         self.assertEqual(len(self.tg.messages), 0)
 
+    def test_readonly_state_dir_throttles_alert_and_suppresses_recovery(self):
+        if os.geteuid() == 0:
+            self.skipTest("chmod 0555 does not deny root")
+        # Unhealthy outside 09:00-09:14 Taipei -> 0 alerts across 5 rounds.
+        self.write_latest(NOW - timedelta(minutes=46))
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.state_dir.chmod(0o555)
+        self.addCleanup(self.state_dir.chmod, 0o755)
+        for i in range(5):
+            res = self.run_once(now=NOW + timedelta(minutes=15 * i))
+            self.assertEqual(res["state_error"], "STATE_WRITE_FAILED")
+        self.assertEqual(len(self.tg.messages), 0)
+
+        # Unhealthy during 09:00-09:14 Taipei window -> at most 1 alert across 5 rounds.
+        nine_am_tw = datetime.fromisoformat("2026-12-24T09:00:00+08:00").astimezone(timezone.utc)
+        self.write_latest(nine_am_tw - timedelta(minutes=46))
+        for i in range(5):
+            res = self.run_once(now=nine_am_tw + timedelta(minutes=15 * i))
+            self.assertEqual(res["state_error"], "STATE_WRITE_FAILED")
+        self.assertEqual(len(self.tg.messages), 1)
+        self.assertIn("每天僅提醒一次", self.tg.messages[0]["text"])
+
+        # Existing alerted: true in read-only dir -> 0 recovery alerts across 5 rounds.
+        self.tg.messages.clear()
+        self.state_dir.chmod(0o755)
+        (self.state_dir / "state.json").write_text(json.dumps({"alerted": True}), encoding="utf-8")
+        self.state_dir.chmod(0o555)
+        self.write_latest(NOW - timedelta(minutes=5))
+        for i in range(5):
+            res = self.run_once(now=NOW + timedelta(minutes=15 * i))
+            self.assertEqual(res["state_error"], "STATE_WRITE_FAILED")
+            self.assertEqual(res["action"], "suppressed_state_error")
+        self.assertEqual(len(self.tg.messages), 0)
+
+    def test_extreme_timestamp_and_non_ascii_token_do_not_crash(self):
+        self.latest.write_text(json.dumps({"at_utc": "9999-12-31T23:59:59Z"}), encoding="utf-8")
+        res = self.run_once()
+        self.assertFalse(res["healthy"])
+        self.assertEqual(res["reason"], "corrupt")
+        self.assertEqual(len(self.tg.messages), 1)
+
+        self.tg.messages.clear()
+        if self.state_dir.exists():
+            for p in self.state_dir.iterdir():
+                p.unlink()
+        self.env_file.write_text(
+            f'TELEGRAM_ALERT_ENABLED=true\nTELEGRAM_BOT_TOKEN="非ASCII"\nTELEGRAM_CHAT_ID={CHAT_ID}\n',
+            encoding="utf-8",
+        )
+        self.write_latest(NOW - timedelta(minutes=46))
+        res = self.run_once()
+        self.assertFalse(res["alerted"])
+        self.assertEqual(res["telegram"], "NETWORK_ERROR")
+        self.assertNotIn("非ASCII", json.dumps(res, ensure_ascii=False))
+
     def test_deadman_is_isolated_from_prod_watch_and_external_disk(self):
         src = (HERE / "deadman.py").read_text(encoding="utf-8")
         tree = ast.parse(src)

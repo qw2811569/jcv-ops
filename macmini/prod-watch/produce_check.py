@@ -150,7 +150,9 @@ def _json(raw):
 def _has_value(value):
     if value is None or isinstance(value, bool):
         return False
-    if isinstance(value, (int, float)):
+    if isinstance(value, int):
+        return True
+    if isinstance(value, float):
         return math.isfinite(value)
     if isinstance(value, str):
         return bool(value.strip())
@@ -169,7 +171,7 @@ def _identity(doc, number):
             raise ValueError("集號不符")
 
 
-def _time(doc, field, fallback):
+def _time(doc, field, fallback, default_tz=TAIPEI):
     if field:
         value = doc
         for key in field.split("."):
@@ -184,7 +186,7 @@ def _time(doc, field, fallback):
                 value = re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", value)
                 stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
                 if stamp.tzinfo is None:
-                    stamp = stamp.replace(tzinfo=TAIPEI)
+                    stamp = stamp.replace(tzinfo=default_tz)
                 return stamp.astimezone(TAIPEI), "content"
             except (ValueError, OverflowError):
                 raise ValueError("時間欄位無效") from None
@@ -220,7 +222,7 @@ def _iter_received(root, pattern, number, latest):
                 raise ValueError("收件版號不符")
         except FileNotFoundError:
             continue
-        except (ValueError, UnicodeDecodeError) as exc:
+        except (ValueError, UnicodeDecodeError, OSError) as exc:
             if latest:
                 raise
             last_error = exc
@@ -468,7 +470,7 @@ def _inspect(root, path, index, number, draft, air=None, latest=False, now=None,
         try:
             return _inspect_single(root, candidate_path, index, number, draft, air, now,
                                    receipt, receipt_sha, prior_shas)
-        except (FileNotFoundError, ValueError, UnicodeDecodeError) as exc:
+        except (FileNotFoundError, ValueError, UnicodeDecodeError, OSError) as exc:
             if latest:
                 raise
             last_error = exc
@@ -514,12 +516,15 @@ def _inspect_feed(feed_root, rel_path, number, now):
     if not isinstance(doc, dict):
         raise ValueError("預期 JSON 物件")
     prep = doc.get("preparation")
-    if not isinstance(prep, dict) or str(prep.get("episode", "")).lower() != f"ep{number}":
+    has_ep = isinstance(prep, dict) and _has_value(prep.get("episode"))
+    if has_ep and str(prep.get("episode")).lower() != f"ep{number}":
         raise ValueError("放料集號不符")
     status = doc.get("status")
     if status != "DONE":
         token = _safe_status_token(status)
         raise ValueError(f"放料停在 {token}" if token else "放料狀態不是 DONE")
+    if not has_ep:
+        raise ValueError("放料集號不符")
     upload = doc.get("upload")
     if not isinstance(upload, dict) or not upload:
         raise ValueError("放料缺少上傳記錄")
@@ -538,7 +543,7 @@ def _inspect_feed(feed_root, rel_path, number, now):
             rb_raw, _ = _read(Path(feed_root) / "runs", rb_rel)
             rb_doc = _json(rb_raw)
             if isinstance(rb_doc, dict) and rb_doc.get("checked_at"):
-                rb_stamp, rb_source = _time(rb_doc, "checked_at", modified)
+                rb_stamp, rb_source = _time(rb_doc, "checked_at", modified, default_tz=timezone.utc)
                 _check_not_future(rb_stamp, rb_source, now)
                 stamp, source = rb_stamp, rb_source
         except ValueError as exc:
@@ -771,10 +776,10 @@ def build_grid(root, now, deadlines=None, baseline=82, feed_root=None):
             if not isinstance(entry, dict):
                 raise ValueError
             _identity(entry, number)
-            air = date.fromisoformat(entry["air_date"])
             if entry.get("status") == "cancelled":
                 seen_valid_episode = True
                 continue
+            air = date.fromisoformat(entry["air_date"])
             if air > now.date() + timedelta(days=1):
                 seen_valid_episode = True
                 continue

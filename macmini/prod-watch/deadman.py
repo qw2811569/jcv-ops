@@ -170,7 +170,7 @@ def send_telegram(api_base: str, token: str, chat_id: str, text: str, timeout: f
         return {"ok": False, "error": f"HTTP_{resp.status}_API_NOT_OK"}
     except (TimeoutError, socket.timeout):
         return {"ok": False, "error": "TIMEOUT"}
-    except (OSError, http.client.HTTPException):
+    except (OSError, http.client.HTTPException, ValueError):
         return {"ok": False, "error": "NETWORK_ERROR"}
     finally:
         if conn is not None:
@@ -306,7 +306,10 @@ def check_latest(
         if not isinstance(doc, dict):
             raise ValueError("not object")
         last_utc = parse_iso_tz(doc.get("at_utc"))
-    except (UnicodeDecodeError, ValueError, RecursionError):
+        taipei_str = _format_taipei(last_utc)
+        is_future = last_utc > now_utc + timedelta(minutes=future_skew_minutes)
+        is_stale = now_utc - last_utc > timedelta(minutes=max_age_minutes)
+    except (UnicodeDecodeError, ValueError, OverflowError, RecursionError):
         return {
             "healthy": False,
             "reason": "corrupt",
@@ -314,15 +317,14 @@ def check_latest(
             "message": "巡檢停了，最後一次是 不明（檔案損壞）",
         }
 
-    taipei_str = _format_taipei(last_utc)
-    if last_utc > now_utc + timedelta(minutes=future_skew_minutes):
+    if is_future:
         return {
             "healthy": False,
             "reason": "future",
             "last_at_utc": last_utc.isoformat(),
             "message": f"巡檢停了，最後一次是 {taipei_str}（時間在未來，疑似損壞）",
         }
-    if now_utc - last_utc > timedelta(minutes=max_age_minutes):
+    if is_stale:
         return {
             "healthy": False,
             "reason": "stale",
@@ -348,6 +350,17 @@ def _load_state(state_path: Path) -> dict:
     return {"alerted": False}
 
 
+def _state_dir_writable(state_dir: Path) -> bool:
+    try:
+        state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with tempfile.TemporaryFile(dir=str(state_dir)) as probe:
+            probe.write(b"ok")
+            probe.flush()
+        return True
+    except OSError:
+        return False
+
+
 def _save_state_atomic(state_dir: Path, state_path: Path, state: dict) -> None:
     state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{state_path.name}-", dir=str(state_dir))
@@ -364,6 +377,12 @@ def _save_state_atomic(state_dir: Path, state_path: Path, state: dict) -> None:
                 os.unlink(tmp_name)
             except OSError:
                 pass
+
+
+def _in_stateless_alert_window(now_utc: datetime) -> bool:
+    """When state cannot be written, alert at most once per day (09:00-09:14 Taipei)."""
+    now_tw = now_utc.astimezone(TAIPEI)
+    return now_tw.hour == 9 and now_tw.minute < 15
 
 
 def run_check(
@@ -393,10 +412,26 @@ def run_check(
     action = "none"
     telegram_status = "none"
     next_alerted = bool(state.get("alerted", False))
+    state_error = None
+    can_write_state = True if check_only else _state_dir_writable(state_dir)
+    if not can_write_state:
+        state_error = "STATE_WRITE_FAILED"
 
     if not status["healthy"]:
         if grace:
             action = "suppressed_grace"
+        elif not can_write_state:
+            if _in_stateless_alert_window(now_utc):
+                action = "alert_stateless"
+                tg_env = read_telegram_env(env_file)
+                _, telegram_status = dispatch_telegram(
+                    tg_env,
+                    api_base,
+                    status["message"] + "（狀態檔寫不進去，每天僅提醒一次）",
+                    timeout=timeout,
+                )
+            else:
+                action = "suppressed_state_error"
         elif not next_alerted:
             action = "alert"
             if check_only:
@@ -408,17 +443,19 @@ def run_check(
                     next_alerted = True
     else:
         if next_alerted:
-            action = "recover"
-            if check_only:
-                telegram_status = "suppressed"
+            if not can_write_state:
+                action = "suppressed_state_error"
             else:
-                tg_env = read_telegram_env(env_file)
-                ok, telegram_status = dispatch_telegram(tg_env, api_base, status["message"], timeout=timeout)
-                if ok:
-                    next_alerted = False
+                action = "recover"
+                if check_only:
+                    telegram_status = "suppressed"
+                else:
+                    tg_env = read_telegram_env(env_file)
+                    ok, telegram_status = dispatch_telegram(tg_env, api_base, status["message"], timeout=timeout)
+                    if ok:
+                        next_alerted = False
 
-    state_error = None
-    if not check_only:
+    if not check_only and can_write_state:
         next_state = {
             "alerted": next_alerted,
             "last_check_at_utc": now_utc.isoformat(),

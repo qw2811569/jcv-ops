@@ -652,7 +652,16 @@ class GridTests(unittest.TestCase):
              mock.patch.object(watch, "_run_scan", side_effect=lambda fn, seconds, **args: fn(**args)), \
              mock.patch.object(watch, "read_telegram_env", return_value={"enabled": True}), \
              mock.patch.object(watch, "_dispatch_telegram", return_value=(True, "sent")) as send:
-            report = watch.run_once({"state_dir": str(self.state)}, now=at("23T19:00"))
+            report = watch.run_once(
+                {
+                    "state_dir": str(self.state),
+                    "produce_check": {
+                        "drive_feed_root": str(self.feed_root),
+                        "deadman_state_dir": str(self.deadman_state),
+                    },
+                },
+                now=at("23T19:00"),
+            )
         send.assert_called_once()
         self.assertIn("EP83", send.call_args.args[2])
         self.assertFalse(report["ok"])
@@ -918,6 +927,84 @@ class Jo60Tests(unittest.TestCase):
         self.cycle(stamp="23T20:15")  # round 2 -> alert again
         self.assertEqual(self.dispatch.call_count, 3)
         self.assertIn("EP83 第 5 項 族群榜 缺件", self.dispatch.call_args.args[0])
+
+    def test_q01_relost_after_late_restored_requires_two_rounds(self):
+        path = "ep83/sector-board.json"
+        self.write(path, {"rows": _syn_sector_rows(), "window": {"fetched_at": at("23T18:35").isoformat()}})
+        self.cycle(stamp="23T19:00")  # sent as late
+        self.assertEqual(self.dispatch.call_count, 1)
+        self.write(path, {"rows": _syn_sector_rows(), "window": {"fetched_at": at("23T16:00").isoformat()}})
+        self.cycle(stamp="23T19:15")  # late -> ok -> late_restored
+        self.assertEqual(self.dispatch.call_count, 2)
+        self.assertIn("已補上", self.dispatch.call_args.args[0])
+        (self.root / path).unlink()
+        self.cycle(stamp="23T19:30")  # round 1 silent
+        self.assertEqual(self.dispatch.call_count, 2)
+        self.cycle(stamp="23T19:45")  # round 2 -> alert
+        self.assertEqual(self.dispatch.call_count, 3)
+        self.assertIn("EP83 第 5 項 族群榜 缺件", self.dispatch.call_args.args[0])
+
+    def test_review_round1_minor_fixes(self):
+        # m2: cancelled with air_date=None is skipped cleanly (no registry error).
+        self.write("episode-registry.json", {"episodes": {
+            "ep82": self.registry["episodes"]["ep82"],
+            "ep83": self.registry["episodes"]["ep83"],
+            "ep84": {"slot_type": "fri", "status": "cancelled", "air_date": None},
+        }})
+        g = self.grid("26T12:01")
+        self.assertNotIn("ep84", g["episodes"])
+        self.assertNotIn("registry:ep84", g.get("errors", {}))
+
+        # m3: both state files damaged -> backup is renamed once, not renamed again on second save.
+        self.state.mkdir(parents=True, exist_ok=True)
+        for name in ("produce-state.json", "produce-state-backup.json"):
+            (self.state / name).write_text("{corrupt", encoding="utf-8")
+        self.cycle(stamp="23T19:00")
+        self.assertTrue((self.state / "produce-state-backup.json").is_file())
+        self.assertEqual(len(list(self.state.glob("*.bad"))), 1)
+        saved = json.loads((self.state / "produce-state-backup.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["generation"], 1)
+
+        # m4: unreadable older receipt falls back to later complete revision.
+        if os.geteuid() != 0:
+            r0 = self.root / "data/drive-received/ep83/r0/receipt.json"
+            self.write("data/drive-received/ep83/r0/receipt.json", b"{}")
+            r0.chmod(0o000)
+            self.addCleanup(r0.chmod, 0o644)
+            raw = _syn_md(83, 1200)
+            d = self.write("data/drive-received/ep83/r1/" + pc.SCRIPT, raw)
+            self.write("data/drive-received/ep83/r1/receipt.json", {
+                "episode": "ep83", "revision": 1, "complete": True, "at": at("23T19:00").isoformat(),
+                "files": [{"name": pc.SCRIPT, "sha256": d, "bytes": len(raw)}],
+            })
+            self.assertEqual(self.grid("23T21:01")["episodes"]["ep83"]["cells"]["12"]["status"], "ok")
+
+        # m5: naive checked_at in drive-feed readback is treated as UTC.
+        self.write("runs/naive-rb.json", {"checked_at": "2026-12-23T08:40:00"}, root=self.feed_root)
+        self.write("state/2026-12-23-wed.json", {
+            "status": "DONE",
+            "preparation": {"episode": "ep83"},
+            "upload": {"status": "DONE", "verified_files": ["x"], "readback_path": "runs/naive-rb.json"},
+        }, root=self.feed_root)
+        cell19 = self.grid("25T20:00")["episodes"]["ep83"]["cells"]["19"]
+        self.assertEqual(cell19["produced_at"], "2026-12-23T16:40:00+08:00")
+
+        # m6: STOPPED without preparation reports STOPPED, not episode mismatch.
+        self.write("state/2026-12-23-wed.json", {"status": "STOPPED"}, root=self.feed_root)
+        cell19 = self.grid("25T20:00")["episodes"]["ep83"]["cells"]["19"]
+        self.assertEqual(cell19["status"], "missing")
+        self.assertIn("STOPPED", cell19["reason"])
+        self.assertNotIn("集號不符", cell19["reason"])
+
+        # m7: huge integer does not raise OverflowError in _has_value.
+        self.write("ep83/market-pack.json", {
+            "rows": [
+                {"date": "2026-12-23", "market": "mkt0", "index_close": 10**400},
+                {"date": "2026-12-23", "market": "mkt1", "index_close": 200},
+            ],
+            "fetched_at": at("23T17:00").isoformat(),
+        })
+        self.assertEqual(self.grid("25T20:00")["episodes"]["ep83"]["cells"]["4"]["status"], "ok")
 
     def test_q02_rescheduled_deadline_realerts_and_legacy_state_does_not_spam(self):
         self.write("episode-registry.json", {"episodes": {

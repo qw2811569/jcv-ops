@@ -140,7 +140,7 @@ git -C "$OPS_REPO" branch --contains "$COMMIT" | grep -q 'main' && echo ON_MAIN
 
 兩組測試應全綠。`--check`（**只驗格式**）成功時退出碼為 `0`，JSON 會顯示 `"mode": "health"`、`"ok": true`，並在 `skipped` 列出略過的項目。它只驗證程式啟動、設定檔讀取與格式，以及 `state_dir` 存取；**不會抓出缺欄位等讓正式巡檢當掉的設定錯誤**。程式會在該目錄試寫一個隨即刪除的暫存檔。首次執行若目錄尚未建立，改在上一層試寫。設定或目錄檢查失敗時退出碼為 `1`。
 
-**凡修改設定檔，一律用 `--check-only` 驗證**（可加 `--fail-on-issue`），確認 `telegram.env_exists` 與 `telegram.credentials_present` 均為 `true`，再查看 `disk`、`launchd`、`http`、`imap`。這會執行完整唯讀巡檢，不會寫入狀態或發送通知。每 900 秒的例行巡檢照舊。
+**凡修改設定檔，一律用 `--check-only` 驗證**（可加 `--fail-on-issue`），確認 `telegram.env_exists` 與 `telegram.credentials_present` 均為 `true`，並確認 `produce_check.error` 不存在，再查看 `disk`、`launchd`、`http`、`imap`。這會執行完整唯讀巡檢，不會寫入狀態或發送通知。每 900 秒的例行巡檢照舊。
 
 掛載與工具鏈手冊的 `prod-watch/prod_watch.py --check` 指向 CD 接管前的舊程式。驗收新版的掛載、服務與 HTTP 探針時，請改用以下指令。新版 `--check` 的 `ok` 只代表啟動檢查通過，搭配 `--fail-on-issue` 會回傳用法錯誤。
 
@@ -622,6 +622,11 @@ OPS_REPO=/Volumes/JCV-Projects/app/jcv-ops
 DEST="$HOME/.local/libexec/jcv"
 LOG_DIR="$HOME/Library/Logs/jcv-prod-watch-deadman"
 PLIST="$HOME/Library/LaunchAgents/local.jcv.prod-watch-deadman.plist"
+
+# 0. 確認安裝來源在已合併的 main commit（非舊版或未合併分支）
+COMMIT=$(git -C "$OPS_REPO" rev-parse HEAD)
+git -C "$OPS_REPO" branch --contains "$COMMIT" | grep -q 'main' && echo ON_MAIN
+test -f "$OPS_REPO/macmini/prod-watch/deadman.py"
 
 # 1. 離線測試（只用本機假伺服器，不碰正式機）
 /usr/bin/python3 -I -B "$OPS_REPO/macmini/prod-watch/test_deadman.py" -v
