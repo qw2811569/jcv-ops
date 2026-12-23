@@ -155,6 +155,16 @@ class GridTests(unittest.TestCase):
         self.receive(12, b"complete")
         self.assertEqual(self.grid()["ep83"]["cells"]["14"]["status"], "missing")
 
+    def test_preflight_survives_receipt_rewrites_but_not_a_new_script(self):
+        # drive-receive re-verifies every delivery each round and rewrites receipt.json (EP83, 2026-12-23).
+        path = "data/recording-preflight/ep83/latest.json"
+        self.write(path, {"checked_draft": self.receive(0, b"script")})
+        receipt = json.loads((self.root / "data/drive-received/ep83/r0/receipt.json").read_text())
+        self.write("data/drive-received/ep83/r0/receipt.json", dict(receipt, revision_listing={"files": []}))
+        self.assertEqual(self.grid()["ep83"]["cells"]["14"]["status"], "ok")
+        self.receive(0, b"another script")
+        self.assertIn("稿件 SHA", self.grid()["ep83"]["cells"]["14"]["reason"])
+
     def cycle(self, **options):
         with mock.patch.object(watch, "PODCAST_ROOT", str(self.root)):
             return watch._produce_watch(options.get("config", {}), self.state, at(options.get("stamp", "23T19:00")),

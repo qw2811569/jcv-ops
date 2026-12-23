@@ -248,8 +248,6 @@ def _validate(doc, index, number, draft, late_start):
             raise ValueError("未檢查最新 rK 稿件")
         if checked[SCRIPT_SHA] != draft["sha256"]:
             raise ValueError("稿件 SHA 與最新稿不符")
-        if "receipt_sha256" in checked and checked["receipt_sha256"] != draft["receipt_sha256"]:
-            raise ValueError("預檢收件 SHA 不符")
         stamp = checked.get(CHECKED_AT)
         if not isinstance(stamp, str) or not re.search(r"(Z|[+-]\d\d:?\d\d)$", stamp):
             raise ValueError("缺含時區的預檢時間")
