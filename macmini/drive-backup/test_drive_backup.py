@@ -190,7 +190,7 @@ class DriveBackupTests(unittest.TestCase):
 
     def test_line_count_limit(self):
         lines = SCRIPT.read_text(encoding="utf-8").splitlines()
-        self.assertLessEqual(len(lines), 680, f"drive_backup.py has {len(lines)} lines (> 680)")
+        self.assertLessEqual(len(lines), 720, f"drive_backup.py has {len(lines)} lines (> 720)")
         with SCRIPT.open("rb") as handle:
             semis = [tok.start for tok in tokenize.tokenize(handle.readline) if tok.type == tokenize.OP and tok.string == ";"]
         self.assertEqual(semis, [], f"unexpected semicolon-joined statements at {semis}")
@@ -917,11 +917,39 @@ class DriveBackupTests(unittest.TestCase):
     def test_config_example_valid_and_clean(self):
         raw = (HERE / "config.example.json").read_text(encoding="utf-8")
         cfg = json.loads(raw)
+        self.assertEqual(cfg["min_internal_gib"], 20)
+        self.assertEqual(cfg["min_external_gib"], 10)
         by_name = {p["name"]: p for p in cfg["packages"]}
-        self.assertEqual(list(by_name), ["strategy-brain", "podcast", "tools-records", "briefs", "pd-data", "market-data", "imap", "live-edit"])
+        self.assertEqual(
+            list(by_name),
+            ["strategy-brain", "podcast", "tools-records", "briefs", "pd-data", "market-data", "imap", "live-edit", "prod-records", "live-state"],
+        )
         self.assertEqual(by_name["briefs"]["max_file_mib"], 20)
+        self.assertEqual(by_name["prod-records"]["max_file_mib"], 20)
+        self.assertEqual(by_name["prod-records"]["paths"], ["tools/prod-requests", "tools/HA-inbox"])
+        self.assertEqual(
+            by_name["prod-records"]["exclude"],
+            ["*.zip", "*.tar", "*.tgz", "*.gz", "*.png", "*.jpg", "worktree*", "jcv-podcast-*candidate*"],
+        )
+        self.assertEqual(
+            by_name["live-state"]["paths"],
+            [
+                "runtime/live-edit/course-site/state",
+                "runtime/live-edit/course-site/map-approved",
+                "runtime/jcv-podcast/deploy",
+                "runtime/jcv-podcast/.host-runtime",
+                "runtime/jcv-podcast/package.json",
+                "runtime/jcv-podcast/AGENTS.md",
+                "runtime/jcv-podcast/CLAUDE.md",
+                "runtime/jcv-podcast/README.md",
+            ],
+        )
+        self.assertEqual(by_name["live-state"]["exclude"], [])
+        self.assertNotIn("prediction-ledger", by_name["imap"]["exclude"])
+        self.assertEqual(by_name["imap"]["exclude"], ["site", "staging", "site-*"])
+        self.assertEqual(by_name["pd-data"]["must_include"], ["runtime/portfolio-dashboard/data/holdings.json"])
         for name, pkg in by_name.items():
-            if name != "briefs":
+            if name not in ("briefs", "prod-records"):
                 self.assertNotIn("max_file_mib", pkg, name)
         self.assertNotIn("@gmail.com", raw)
         plist = plistlib.loads((HERE / "local.jcv.drive-backup.plist").read_bytes())
@@ -936,10 +964,13 @@ class DriveBackupTests(unittest.TestCase):
         daily = json.loads(daily_raw)
         weekly_pd = next(p for p in weekly["packages"] if p["name"] == "pd-data")
         self.assertEqual(daily["packages"], [weekly_pd])
+        self.assertEqual(daily["min_internal_gib"], 3)
+        self.assertEqual(daily["min_external_gib"], 2)
         self.assertIn("runtime/portfolio-dashboard/data", weekly_pd["paths"])
         self.assertIn("runtime/portfolio-dashboard/logs", weekly_pd["paths"])
         self.assertEqual(weekly_pd["exclude"], ["*.log"])
         self.assertEqual(weekly_pd["shrink_check"], "bytes")
+        self.assertEqual(weekly_pd["must_include"], ["runtime/portfolio-dashboard/data/holdings.json"])
         self.assertIsNone(daily["keep_backups"])
         self.assertEqual(daily["notify_over_backups"], 60)
         for key in ("destination", "staging_dir", "receipt_path"):
@@ -1471,6 +1502,55 @@ class DriveBackupTests(unittest.TestCase):
         self.assertIn("TOTAL: packages=1 files=1 size=2 bytes (0.00 GiB) excluded=0 skipped_large=0 vanished=1", out)
         self.assertIn("  - [vanished] inc/gone.md", out)
         self.assertNotIn("gone.bin", out)
+
+    def test_must_include_validation_and_cases(self):
+        pkg_dir = self.src / "mi"
+        pkg_dir.mkdir()
+        (pkg_dir / "keep.txt").write_text("ok", encoding="utf-8")
+        # Invalid types rejected in preflight for both --dry-run and normal run
+        for bad in ([], None, "mi/keep.txt", [123], [""], ["   "]):
+            with self.subTest(must_include=bad):
+                cfg_bad = self._cfg([{"name": "mi", "base": str(self.src), "paths": ["mi"], "exclude": [], "must_include": bad}])
+                self.assertNotEqual(self._run_cli(cfg_bad, "--dry-run", "--now", SUN_OK).returncode, 0)
+                self.assertNotEqual(self._run_cli(cfg_bad, "--now", SUN_OK).returncode, 0)
+                self.assertEqual(json.loads(self.receipt.read_text(encoding="utf-8"))["result"], "preflight_failed")
+        # Case 1: required file does not exist
+        cfg_missing = self._cfg([{"name": "mi", "base": str(self.src), "paths": ["mi"], "exclude": [], "must_include": ["mi/holdings.json"]}])
+        r_dry = self._run_cli(cfg_missing, "--dry-run", "--now", SUN_OK)
+        self.assertNotEqual(r_dry.returncode, 0)
+        self.assertIn("mi/holdings.json", r_dry.stderr)
+        r_run = self._run_cli(cfg_missing, "--now", "2026-12-27T03:30:00+08:00")
+        self.assertNotEqual(r_run.returncode, 0)
+        self.assertIn("mi/holdings.json", json.loads(self.receipt.read_text(encoding="utf-8"))["packages"][0]["error"])
+        # Case 2: required file exists but is excluded by exclude rule
+        (pkg_dir / "holdings.log").write_text("excluded", encoding="utf-8")
+        cfg_excl = self._cfg([{"name": "mi", "base": str(self.src), "paths": ["mi"], "exclude": ["*.log"], "must_include": ["mi/holdings.log"]}])
+        r_dry_e = self._run_cli(cfg_excl, "--dry-run", "--now", SUN_OK)
+        self.assertNotEqual(r_dry_e.returncode, 0)
+        self.assertIn("mi/holdings.log", r_dry_e.stderr)
+        r_run_e = self._run_cli(cfg_excl, "--now", "2026-12-27T03:35:00+08:00")
+        self.assertNotEqual(r_run_e.returncode, 0)
+        self.assertIn("mi/holdings.log", json.loads(self.receipt.read_text(encoding="utf-8"))["packages"][0]["error"])
+        # Case 3: required file vanishes between collect_entries and build_tar
+        req = pkg_dir / "holdings.json"
+        req.write_text("{}", encoding="utf-8")
+        cfg_ok = self._cfg([{"name": "mi", "base": str(self.src), "paths": ["mi"], "exclude": [], "must_include": ["mi/holdings.json"]}])
+        orig_collect = db.collect_entries
+
+        def collect_then_unlink_req(pkg, vanished=None):
+            res = orig_collect(pkg, vanished)
+            req.unlink()
+            return res
+
+        with patch.object(db, "wait_uploaded", return_value=True), patch.object(db, "collect_entries", side_effect=collect_then_unlink_req):
+            rc_v = db.main(["--config", str(cfg_ok), "--now", "2026-12-27T03:40:00+08:00"])
+        self.assertEqual(rc_v, 1)
+        self.assertIn("mi/holdings.json", json.loads(self.receipt.read_text(encoding="utf-8"))["packages"][0]["error"])
+        # Case 4: required file present and archived -> succeeds
+        req.write_text("{}", encoding="utf-8")
+        r_ok = self._run_cli(cfg_ok, "--now", "2026-12-27T03:45:00+08:00")
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+        self.assertTrue(json.loads(self.receipt.read_text(encoding="utf-8"))["ok"])
 
 
 if __name__ == "__main__":

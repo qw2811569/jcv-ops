@@ -1183,15 +1183,37 @@ class ProdCheckTests(unittest.TestCase):
                 res = check.drive_backup_check(rec, la, NOW)
                 self.assertEqual(res["status"], exp_status)
                 self.assertEqual(res["detail"], exp_detail)
-        # Weekly check ignores skipped_secrets, skipped_large, and backup_count=None
+        # Weekly check now alerts on skipped_secrets and skipped_large (HA r1b item 4)
         write(rec, {
             "finished_at": NOW.isoformat(),
             "ok": True,
             "packages": [{"name": "pd-data", "ok": True, "skipped_secrets": [{"path": "x"}], "skipped_large": [{"path": "y"}]}],
         })
         res = check.drive_backup_check(rec, la, NOW)
-        self.assertEqual(res["status"], "ok")
-        self.assertEqual(res["detail"], "最新 2026-12-14T12:00:00+08:00，最近一次備份成功")
+        self.assertEqual(res["status"], "log_error")
+        self.assertEqual(res["detail"], "最新 2026-12-14T12:00:00+08:00，備份成功，但有 2 個檔沒收進去，檔名在收據")
+        # Weekly stale + skipped -> stale with both messages
+        write(rec, {
+            "finished_at": (NOW - timedelta(days=9)).isoformat(),
+            "ok": True,
+            "packages": [{"name": "pd-data", "ok": True, "skipped_secrets": [{"path": "x"}], "skipped_large": []}],
+        })
+        res_stale = check.drive_backup_check(rec, la, NOW)
+        self.assertEqual(res_stale["status"], "stale")
+        self.assertIn("超過 8 天", res_stale["detail"])
+        self.assertIn("有 1 個檔沒收進去，檔名在收據", res_stale["detail"])
+        # Weekly check still ignores over_limit, backup_count, and vanished
+        write(rec, {
+            "finished_at": NOW.isoformat(),
+            "ok": True,
+            "backup_count": None,
+            "over_limit": True,
+            "notify_over_backups": 60,
+            "packages": [{"name": "pd-data", "ok": True, "skipped_secrets": [], "skipped_large": [], "vanished": ["gone"]}],
+        })
+        res_ok = check.drive_backup_check(rec, la, NOW)
+        self.assertEqual(res_ok["status"], "ok")
+        self.assertEqual(res_ok["detail"], "最新 2026-12-14T12:00:00+08:00，最近一次備份成功")
 
     def test_drive_backup_wiring_daily_vs_weekly(self):
         self.paths["drive_backup"].unlink()

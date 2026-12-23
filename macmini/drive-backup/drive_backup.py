@@ -159,6 +159,14 @@ def _verify_source_ids(pkg: dict, before: dict[str, tuple[int, int] | None]) -> 
             raise RuntimeError(f"source path {rel} 備份途中不見或被換掉")
         if prev_id is not None and (not stat.S_ISDIR(st.st_mode) or (st.st_dev, st.st_ino) != prev_id):
             raise RuntimeError(f"source path {rel} 備份途中不見或被換掉")
+def _check_must_include(pkg: dict, present_paths: set[str]) -> None:
+    required = pkg.get("must_include")
+    if not required:
+        return
+    for rel in required:
+        norm = "/".join(Path(rel).parts)
+        if norm not in present_paths:
+            raise RuntimeError(f"must_include missing in {pkg['name']}: {norm}")
 def _raise_unless_not_found(exc: OSError) -> None:
     if not isinstance(exc, FileNotFoundError):
         raise exc
@@ -320,6 +328,11 @@ def build_tar(pkg: dict, entries: list[tuple[Path, str, str, int]], stage: Path,
                 manifest_entries.append({"path": arc, "type": "file", "size": total, "sha256": dg})
     finally:
         snap.unlink(missing_ok=True)
+    try:
+        _check_must_include(pkg, {e["path"] for e in manifest_entries})
+    except RuntimeError:
+        tar_part.unlink(missing_ok=True)
+        raise
     if not manifest_entries:
         tar_part.unlink(missing_ok=True)
         raise RuntimeError(f"package {name} has 0 archived files after filtering")
@@ -482,6 +495,10 @@ def preflight(cfg: dict, now: datetime, dry_run: bool, accept_shrink: set[str]) 
     for pkg in pkgs:
         if "shrink_check" in pkg and pkg["shrink_check"] != "bytes":
             return f"invalid shrink_check for {pkg['name']}: {pkg['shrink_check']!r} (only 'bytes' is allowed)"
+        if "must_include" in pkg:
+            mi = pkg["must_include"]
+            if not (isinstance(mi, list) and len(mi) > 0 and all(isinstance(x, str) and x.strip() for x in mi)):
+                return f"invalid must_include for {pkg['name']}: must be a non-empty list of non-empty strings"
     if "keep_backups" in cfg:
         kb = cfg["keep_backups"]
         if not (kb is None or (type(kb) is int and kb >= 1)):
@@ -518,6 +535,7 @@ def _run_dry_run(packages: list[dict]) -> int:
             _verify_source_ids(pkg, src_ids)
             raise
         _verify_source_ids(pkg, src_ids)
+        _check_must_include(pkg, {rel for _, rel, _, _ in entries})
         pkg_bytes = sum(e[3] for e in entries)
         sf, sb, se, sl, sv = sf + len(entries), sb + pkg_bytes, se + len(excl), sl + len(skipped_large), sv + len(vanished)
         print(f"PACKAGE {pkg['name']}: files={len(entries)} size={pkg_bytes} bytes excluded={len(excl)} skipped_large={len(skipped_large)} vanished={len(vanished)}")
@@ -553,6 +571,7 @@ def _execute_run(cfg: dict, now: datetime, rec_path: Path, accept_shrink: set[st
             vanished: list[str] = []
             src_ids = _source_ids(pkg)
             entries, excluded, skipped_large = collect_entries(pkg, vanished)
+            _check_must_include(pkg, {rel for _, rel, _, _ in entries})
             arts, info = build_bundles(pkg, entries, stage) if pkg.get("type") == "git-bundle" else build_tar(pkg, entries, stage, excluded, skipped_large, vanished)
             _verify_source_ids(pkg, src_ids)
             _check_shrink(pkg["name"], info, prev_pkgs.get(pkg["name"]), accept_shrink, corrupt_receipt, pkg.get("shrink_check"))

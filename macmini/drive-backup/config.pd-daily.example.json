@@ -4,8 +4,8 @@
   "receipt_path": "~/Library/Logs/jcv-drive-backup/pd-daily.json",
   "internal_disk_path": "/",
   "external_disk_path": "/Volumes/JCV-Projects",
-  "min_internal_gib": 15,
-  "min_external_gib": 10,
+  "min_internal_gib": 3,
+  "min_external_gib": 2,
   "keep_backups": null,
   "notify_over_backups": 60,
   "upload_timeout_sec": 1800,
@@ -21,7 +21,10 @@
       "exclude": [
         "*.log"
       ],
-      "shrink_check": "bytes"
+      "shrink_check": "bytes",
+      "must_include": [
+        "runtime/portfolio-dashboard/data/holdings.json"
+      ]
     }
   ]
 }

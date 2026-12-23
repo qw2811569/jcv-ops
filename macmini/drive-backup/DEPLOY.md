@@ -43,7 +43,7 @@ chmod 0600 "$HOME/.config/jcv/drive-backup/config.json"
 chmod 600 "$HOME/.config/jcv/drive-backup/config.json"
 ```
 
-5. 先確認空間（程式只在開跑時檢查一次：內碟可用 > 15 GiB、外接碟 > 10 GiB）：
+5. 先確認空間（程式只在開跑時檢查一次：每週內碟可用 > 20 GiB、外接碟 > 10 GiB；實際壓縮後每週約 4 GiB）：
 
 ```sh
 df -h / /Volumes/JCV-Projects
@@ -78,7 +78,7 @@ readlink /Volumes/JCV-Projects/runtime/jcv-ops/drive-backup/current
 /Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14 -I -B /Volumes/JCV-Projects/runtime/jcv-ops/drive-backup/current/drive_backup.py --config "$HOME/.config/jcv/drive-backup/config.json" --dry-run
 ```
 
-（備註：`tools/briefs` 已獨立為 `briefs` 包，只收文字／程式檔並排除 `*proof*`、`*minimal*`、`*replay*`、`*rehearsal*`、`worktree*`，且設 `max_file_mib: 20`；超過上限的檔案記在 `skipped_large`，符合常見憑證格式的文字檔記在 `skipped_secrets` 且不寫入內容，二進位檔不掃並計入 `not_scanned`。硬排除規則與設定檔 `exclude` 命中的路徑會列在該包 `.manifest.json` 的 `excluded`；**有設 `include` 的包（如 `briefs`），副檔名不在清單裡的檔是直接跳過、不會寫進 `excluded`**。備份途中消失的來源檔案或子資料夾會記在該包 manifest 與收據的 `vanished`，乾跑也會印出 `vanished=N`；`paths` 列的來源本身不見、被換成新資料夾，或遇到權限錯誤仍照舊整包失敗。）
+（備註：`tools/briefs` 已獨立為 `briefs` 包，只收文字／程式檔並排除 `*proof*`、`*minimal*`、`*replay*`、`*rehearsal*`、`worktree*`，`briefs` 與 `prod-records` 皆設 `max_file_mib: 20`；超過上限的檔案記在 `skipped_large`，符合常見憑證格式的文字檔記在 `skipped_secrets` 且不寫入內容，二進位檔不掃並計入 `not_scanned`。硬排除規則與設定檔 `exclude` 命中的路徑會列在該包 `.manifest.json` 的 `excluded`；**有設 `include` 的包（如 `briefs`），副檔名不在清單裡的檔是直接跳過、不會寫進 `excluded`**。有設 `must_include` 的包（如 `pd-data` 要求 `holdings.json`），清單裡任何一個檔沒收到（不在、被排除、途中消失）都會讓整包失敗。備份途中消失的來源檔案或子資料夾會記在該包 manifest 與收據的 `vanished`，乾跑也會印出 `vanished=N`；`paths` 列的來源本身不見、被換成新資料夾，或遇到權限錯誤仍照舊整包失敗。）
 
 3. 確認本次要使用的 Google 雲端硬碟桌面版資料夾路徑正確且已登入。
 4. 確認清單無誤後，執行第一次正式手動備份（每次執行建立獨立資料夾 `YYYY-MM-DD-HHMMSS/`；失敗時改名為 `YYYY-MM-DD-HHMMSS-FAILED`，待下一次全部成功且 `keep_backups` 不是 `null` 後自動清理）：
@@ -100,7 +100,7 @@ readlink /Volumes/JCV-Projects/runtime/jcv-ops/drive-backup/current
 cat "$HOME/Library/Logs/jcv-drive-backup/last.json"
 ```
 
-（提醒：**第一次跑，以及加減一包之後的第一次**，沒有相同包名組合的前一次收據可以自動比對，請人工核對每包檔數；參考值見下方 12/23 基準表。**12.98 GiB 不是上傳量**：其中 3.68 GiB 是 `live-edit` 的工作目錄大小，實際上傳的是三個 Git bundle，合計約 1.44 GiB，所以未壓縮上傳上限約 10.7 GiB。）
+（提醒：**第一次跑，以及加減一包之後的第一次**，沒有相同包名組合的前一次收據可以自動比對，請人工核對每包檔數；目前共 **10 包**，參考值見下方基準表，其中 `imap` 已納入 `prediction-ledger`（約 955 MB），新增的 `prod-records` 與 `live-state` 檔數待 12/26 乾跑實填。**未壓縮大小不是上傳量**：`live-edit` 工作目錄 3.68 GiB，實際上傳的是三個 Git bundle（合計約 1.44 GiB），壓縮後整份每週備份實估約 4 GiB。）
 
 | 包名 | 檔數（12/23 參考） | 約計大小 |
 | --- | ---: | ---: |
@@ -110,9 +110,11 @@ cat "$HOME/Library/Logs/jcv-drive-backup/last.json"
 | briefs | 10,916 | 302.92 MiB |
 | pd-data | 24,586（會隨估值預熱跳動） | 238.02 MiB |
 | market-data | 2,575 | 137.13 MiB |
-| imap | 9,878 | 2.66 GiB |
+| imap | 9,878（不含帳本）＋`prediction-ledger` | 2.66 GiB＋約 955 MB |
 | live-edit | 3 | 3.68 GiB（working trees；bundle 約 1.44 GiB） |
-| TOTAL | 96,607 | 12.98 GiB（上傳上限約 10.7 GiB） |
+| prod-records | 待 12/26 乾跑實填 | `max_file_mib: 20` |
+| live-state | 待 12/26 乾跑實填 | 待實填 |
+| TOTAL（10 包） | 原 8 包 96,607＋新增 | 壓縮後約 4 GiB |
 
 7. 用獨立小測試（另一個 `Label`、另一個目的地、另一個收據、獨立 log，且移除排程時間）驗證排程環境讀得到外接碟、也寫得進雲端硬碟。
 
@@ -131,7 +133,7 @@ cat > "$HOME/.config/jcv/drive-backup/smoke-config.json" <<'JSON'
   "receipt_path": "~/Library/Logs/jcv-drive-backup/smoke-last.json",
   "internal_disk_path": "/",
   "external_disk_path": "/Volumes/JCV-Projects",
-  "min_internal_gib": 15,
+  "min_internal_gib": 20,
   "min_external_gib": 10,
   "keep_backups": 4,
   "upload_timeout_sec": 600,
@@ -301,7 +303,7 @@ mv "$HOME/Library/Logs/jcv-drive-backup/last.json" "$HOME/Library/Logs/jcv-drive
 
 - 每週那份已經手動跑過第一次，且確認上傳與還原都成功。沒有就停。
 - 確認 `/Volumes/JCV-Projects/runtime/jcv-ops/drive-backup/current` 已更新到含 JO-57 改動的版本（含 `drive_backup.py` 與 `compare_live.py`）。若還沒更新，請先照第一節的「**只換程式（不碰設定檔）**」升級，不要重跑覆蓋 `config.json`。
-- 檢查內碟與外接碟剩餘空間（低於設定的下限會拒跑）：
+- 檢查內碟與外接碟剩餘空間（每天這份門檻為 `min_internal_gib: 3`、`min_external_gib: 2`，低於會拒跑）：
 
 ```sh
 df -h / /Volumes/JCV-Projects

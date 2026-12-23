@@ -894,13 +894,13 @@ def drive_backup_check(
         return item(key, name, "log_error", detail, at, expected)
     raw_count = data.get("backup_count")
     has_count = "backup_count" in data
-    valid_count = raw_count if type(raw_count) is int and raw_count >= 0 else None
+    valid_count = raw_count if check_daily_extras and type(raw_count) is int and raw_count >= 0 else None
     raw_limit = data.get("notify_over_backups")
     valid_limit = raw_limit if type(raw_limit) is int and raw_limit >= 1 else None
-    over_limit = data.get("over_limit") is True
+    over_limit = check_daily_extras and data.get("over_limit") is True
     count_missing = check_daily_extras and has_count and valid_count is None
     skipped_total = 0
-    if check_daily_extras and isinstance(data.get("packages"), list):
+    if isinstance(data.get("packages"), list):
         for pkg in data["packages"]:
             if isinstance(pkg, dict):
                 for field in ("skipped_secrets", "skipped_large"):
