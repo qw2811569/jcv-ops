@@ -468,6 +468,34 @@ cp -p config.json "config.json.pre-jo15.$(date +%Y%m%d%H%M%S)"
 
 要退回預看，把 `dry_run` 改回 `true`。要立即停用自動清，把 `auto_clean.enabled` 改為 `false`。要退回 JO-15 之前的設定，從備份還原這兩段，保留其他正式設定的後續變更，再用 `diff` 與 `--check-only` 讀回。
 
+---
+
+## JO-53 外接碟自動清（`hygiene.auto_clean_extra`）
+
+`hygiene.auto_clean_extra` 為選填陣列，每一項格式與 `hygiene.auto_clean` 相同，多一個 `name`。沒有這個鍵時，既有 `auto_clean` 的行為、狀態檔、收據檔與告警鍵完全不變。每一組各呼叫一次現有的 `_auto_clean`，各用自己的狀態檔（`auto-clean-state-<name>.json`）與收據檔，告警鍵帶群組後綴（`hygiene:auto_clean:<name>`、`hygiene:auto_clean_insufficient:<name>`、`hygiene:auto_clean_error:<name>`、`hygiene:auto_clean_config_error:<name>`），一組失敗不影響其他組。
+
+`AUTO_CLEAN_ALLOW` 僅新增兩個外接碟路徑，不放寬到整個 `cache`：
+- `/Volumes/JCV-Projects/cache/codebase-memory-mcp`
+- `/Volumes/JCV-Projects/cache/tmp`
+
+預設外接碟設定（`name: "jcv-projects"`，`dry_run: true`，可用低於 `45.0 GiB` 觸發、達到 `70.0 GiB` 停，收據 `~/Library/Logs/jiucai-disk-watch/auto-clean-jcv-projects.jsonl`）：
+
+| 規則 | 種類 | 路徑 | 閒置門檻 | 說明 |
+| --- | --- | --- | ---: | --- |
+| `cbm-old` | `stale_children` | `/Volumes/JCV-Projects/cache/codebase-memory-mcp` | 168 小時 | `include` 為 `[!_]*.db`、`[!_]*.db-*`、`[!_]*.db.stage.*`，清 7 天未動的索引與 stage 檔，保留 `_config.db`（內含 `auto_watch = false`）。 |
+| `worker-tmp-old` | `cache_children` | `/Volumes/JCV-Projects/cache/tmp` | 72 小時 | 清閒置滿 3 天的施工暫存子項目。 |
+
+### 正式機加入與退回（由 HA 手動執行）
+
+1. 先用新版程式對 `current/config.default.json` 做唯讀預看（輸出位於 JSON 的 `extra` 欄位）：
+   ```sh
+   cd /Volumes/JCV-Projects/runtime/jcv-ops/prod-watch
+   /usr/bin/python3 -I -B current/prod_watch.py --auto-clean-plan --config current/config.default.json
+   ```
+2. 備份正式 `config.json`，僅把 `hygiene.auto_clean_extra` 合併進正式 `config.json` 的 `hygiene`（保留 `dry_run: true`），以 `diff -u` 與 `--check-only` 讀回，並確認預看 `extra[0].timed_out` 為 `false`、候選不含 `_config.db`。
+3. 至少看過一輪觸發門檻的 dry-run 收據 `auto-clean-jcv-projects.jsonl` 後，再由 HA 把該項 `dry_run` 改為 `false`。
+4. 退回方式：把該項 `dry_run` 改回 `true`（只預看不刪）、設 `enabled: false`（停用外接碟自動清），或移除 `hygiene.auto_clean_extra` 鍵。
+
 ## 施工終端卡住偵測（worker_stuck）設定更新與退回
 
 ### 行為與安全邊界
