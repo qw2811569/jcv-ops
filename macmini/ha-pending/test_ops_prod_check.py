@@ -23,7 +23,7 @@ import ops_prod_check as check  # noqa: E402
 NOW = datetime.fromisoformat("2026-12-14T12:00:00+08:00")
 IDS = {"cd-puller", "prod-watch", "hygiene", "worker-stuck", "imap-backup", "imap-recovery-mount", "ssd-mount",
        "podcast-login", "ha-pending", "tool-cache", "transcripts", "main-ci-red", "deploy-drift",
-       "podcast-drive-login", "prod-schedule-paths", "drive-backup", "manual-installs"}
+       "podcast-drive-login", "prod-schedule-paths", "drive-backup", "drive-backup-pd", "manual-installs"}
 RUN = "20261213T232000+0800-abcd1234"
 OLD_SHA = "b" * 40
 SOURCES = [f"{folder}/{name}" for _, folder, names in check.MANUAL_INSTALLS for name in names]
@@ -124,6 +124,8 @@ class ProdCheckTests(unittest.TestCase):
             (p["launch_agents"] / "local.jcv.sample.plist").write_bytes(sample_plist)
         if "drive_backup" in p:
             write(p["drive_backup"], {"finished_at": NOW.isoformat(), "ok": True})
+        if "drive_backup_pd" in p:
+            write(p["drive_backup_pd"], {"finished_at": NOW.isoformat(), "ok": True, "backup_count": 1, "notify_over_backups": 60, "over_limit": False, "packages": [{"name": "pd-data", "ok": True, "skipped_secrets": [], "skipped_large": []}]})
         p["cd_mirror"] = MIRROR
         # An older release with the same contents is still up to date.
         p["installed-cd-puller"].symlink_to(self.root / "releases/cd-puller" / OLD_SHA)
@@ -194,6 +196,9 @@ class ProdCheckTests(unittest.TestCase):
         db_item = items.pop("drive-backup")
         self.assertEqual(db_item["status"], "ok")
         self.assertIn("不適用", db_item["detail"])
+        db_pd_item = items.pop("drive-backup-pd")
+        self.assertEqual(db_pd_item["status"], "ok")
+        self.assertIn("不適用", db_pd_item["detail"])
         self.assertEqual({i["status"] for i in items.values()}, {"empty"})
         for proc in (self.cli(now="invalid"), self.cli(paths='{"bad_key":true}')):
             self.assertNotEqual(proc.returncode, 0)
@@ -521,6 +526,7 @@ class ProdCheckTests(unittest.TestCase):
         self.assertIn("內容不同：cd-puller", manual["detail"])
         self.assertIn(f"要和已放行的 {APPROVED_SHA[:7]} 一樣", manual["detail"])
         self.assertNotIn("還在等放行", manual["detail"])
+        self.assertNotIn("main 有更新", manual["detail"])
         write(self.paths["installed-cd-puller"] / "cd_puller.py",
               source_text("macmini/cd-puller/cd_puller.py", "approved"))
         items = self.items()
@@ -1149,6 +1155,325 @@ class ProdCheckTests(unittest.TestCase):
         write(rec, {"result": "running", "ok": False, "started_at": (NOW + timedelta(minutes=6)).isoformat()})
         self.assertEqual(check.drive_backup_check(rec, la, NOW)["status"], "log_error")
 
+    def test_drive_backup_weekly_exact_wording_unchanged(self):
+        rec = self.root / "wk-last.json"
+        la = self.root / "wk-la"
+        la.mkdir()
+        expected = [
+            ("not_installed", lambda: None, "ok", "不適用（尚未安裝）"),
+            ("plist_only", lambda: write(la / check.DRIVE_BACKUP_PLIST, "stub"), "empty", "排程已安裝但找不到備份收據"),
+            ("symlink", lambda: rec.symlink_to(self.root / "missing"), "empty", "備份收據不是一般檔案"),
+            ("corrupt", lambda: write(rec, "{broken"), "empty", "備份收據缺少有效時間"),
+            ("running_missing_start", lambda: write(rec, {"result": "running", "ok": False}), "empty", "備份執行中收據缺少有效開始時間"),
+            ("running_future", lambda: write(rec, {"result": "running", "ok": False, "started_at": (NOW + timedelta(minutes=6)).isoformat()}), "log_error", "最新 2026-12-14T12:06:00+08:00，備份開始時間位於未來（超過 5 分鐘）"),
+            ("running_6h", lambda: write(rec, {"result": "running", "ok": False, "started_at": (NOW - timedelta(hours=6)).isoformat()}), "ok", "最新 2026-12-14T06:00:00+08:00，備份正在執行中"),
+            ("running_over_6h", lambda: write(rec, {"result": "running", "ok": False, "started_at": (NOW - timedelta(hours=6, seconds=1)).isoformat()}), "log_error", "最新 2026-12-14T05:59:59+08:00，備份執行中已超過 6 小時（可能中斷或卡住，早於 2026-12-14T06:00:00+08:00）"),
+            ("missing_time", lambda: write(rec, {"ok": True}), "empty", "備份收據缺少有效時間"),
+            ("future", lambda: write(rec, {"finished_at": (NOW + timedelta(minutes=6)).isoformat(), "ok": True}), "log_error", "最新 2026-12-14T12:06:00+08:00，備份收據時間位於未來（超過 5 分鐘）"),
+            ("ok_8d", lambda: write(rec, {"finished_at": (NOW - timedelta(days=8)).isoformat(), "ok": True}), "ok", "最新 2026-12-06T12:00:00+08:00，最近一次備份成功"),
+            ("ok_over_8d", lambda: write(rec, {"finished_at": (NOW - timedelta(days=8, seconds=1)).isoformat(), "ok": True}), "stale", "最新 2026-12-06T11:59:59+08:00，超過 8 天未成功備份（早於 2026-12-06T12:00:00+08:00）"),
+            ("failed_pkgs", lambda: write(rec, {"finished_at": NOW.isoformat(), "ok": False, "packages": [{"name": "pd-data", "ok": False}, {"name": "imap", "ok": True}]}), "log_error", "最新 2026-12-14T12:00:00+08:00，最近一次備份失敗：pd-data"),
+            ("failed_over_8d", lambda: write(rec, {"finished_at": (NOW - timedelta(days=9)).isoformat(), "ok": False, "error": "disk full"}), "log_error", "最新 2026-12-05T12:00:00+08:00，最近一次備份失敗：disk full，且超過 8 天（應於 2026-12-06T12:00:00+08:00 後）"),
+        ]
+        for label, setup, exp_status, exp_detail in expected:
+            with self.subTest(case=label):
+                if rec.exists() or rec.is_symlink():
+                    rec.unlink()
+                setup()
+                res = check.drive_backup_check(rec, la, NOW)
+                self.assertEqual(res["status"], exp_status)
+                self.assertEqual(res["detail"], exp_detail)
+        # Weekly check now alerts on skipped_secrets and skipped_large (HA r1b item 4)
+        write(rec, {
+            "finished_at": NOW.isoformat(),
+            "ok": True,
+            "packages": [{"name": "pd-data", "ok": True, "skipped_secrets": [{"path": "x"}], "skipped_large": [{"path": "y"}]}],
+        })
+        res = check.drive_backup_check(rec, la, NOW)
+        self.assertEqual(res["status"], "log_error")
+        self.assertEqual(res["detail"], "最新 2026-12-14T12:00:00+08:00，備份成功，但有 2 個檔沒收進去，檔名在收據")
+        # Weekly stale + skipped -> stale with both messages
+        write(rec, {
+            "finished_at": (NOW - timedelta(days=9)).isoformat(),
+            "ok": True,
+            "packages": [{"name": "pd-data", "ok": True, "skipped_secrets": [{"path": "x"}], "skipped_large": []}],
+        })
+        res_stale = check.drive_backup_check(rec, la, NOW)
+        self.assertEqual(res_stale["status"], "stale")
+        self.assertIn("超過 8 天", res_stale["detail"])
+        self.assertIn("有 1 個檔沒收進去，檔名在收據", res_stale["detail"])
+        # Weekly check still ignores over_limit, backup_count, and vanished
+        write(rec, {
+            "finished_at": NOW.isoformat(),
+            "ok": True,
+            "backup_count": None,
+            "over_limit": True,
+            "notify_over_backups": 60,
+            "packages": [{"name": "pd-data", "ok": True, "skipped_secrets": [], "skipped_large": [], "vanished": ["gone"]}],
+        })
+        res_ok = check.drive_backup_check(rec, la, NOW)
+        self.assertEqual(res_ok["status"], "ok")
+        self.assertEqual(res_ok["detail"], "最新 2026-12-14T12:00:00+08:00，最近一次備份成功")
+
+    def test_drive_backup_wiring_daily_vs_weekly(self):
+        self.paths["drive_backup"].unlink()
+        self.paths["drive_backup_pd"].unlink()
+        # Only daily plist installed
+        daily_plist = self.paths["launch_agents"] / check.DRIVE_BACKUP_PD_PLIST
+        weekly_plist = self.paths["launch_agents"] / check.DRIVE_BACKUP_PLIST
+        write(daily_plist, "stub")
+        items = self.items()
+        self.assertEqual(items["drive-backup-pd"]["status"], "empty")
+        self.assertEqual(items["drive-backup-pd"]["detail"], "排程已安裝但找不到備份收據")
+        self.assertEqual(items["drive-backup"]["status"], "ok")
+        self.assertEqual(items["drive-backup"]["detail"], "不適用（尚未安裝）")
+        # Only weekly plist installed
+        daily_plist.unlink()
+        write(weekly_plist, "stub")
+        items = self.items()
+        self.assertEqual(items["drive-backup"]["status"], "empty")
+        self.assertEqual(items["drive-backup"]["detail"], "排程已安裝但找不到備份收據")
+        self.assertEqual(items["drive-backup-pd"]["status"], "ok")
+        self.assertEqual(items["drive-backup-pd"]["detail"], "不適用（尚未安裝）")
+
+    def test_drive_backup_pd_states_and_combined_messages(self):
+        rec = self.paths["drive_backup_pd"]
+        rec.unlink()
+        la = self.paths["launch_agents"]
+
+        def run():
+            return self.items()["drive-backup-pd"]
+
+        # Not installed
+        res = run()
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["detail"], "不適用（尚未安裝）")
+        # Fresh ok with count
+        write(rec, {"finished_at": (NOW - timedelta(hours=26)).isoformat(), "ok": True, "backup_count": 12, "notify_over_backups": 60, "over_limit": False, "packages": [{"name": "pd-data", "ok": True, "skipped_secrets": [], "skipped_large": []}]})
+        res = run()
+        self.assertEqual(res["status"], "ok")
+        self.assertIn("最近一次備份成功，已留 12 份", res["detail"])
+        # Stale > 26h
+        write(rec, {"finished_at": (NOW - timedelta(hours=26, seconds=1)).isoformat(), "ok": True, "backup_count": 12, "notify_over_backups": 60, "over_limit": False, "packages": []})
+        res = run()
+        self.assertEqual(res["status"], "stale")
+        self.assertIn("超過 26 小時", res["detail"])
+        # Over limit within 26h (reads count and limit from receipt)
+        write(rec, {"finished_at": NOW.isoformat(), "ok": True, "backup_count": 65, "notify_over_backups": 60, "over_limit": True, "packages": []})
+        res = run()
+        self.assertEqual(res["status"], "log_error")
+        self.assertIn("備份成功，但雲端已留 65 份（上限 60），要決定清哪些；程式不會自己刪", res["detail"])
+        # Over limit AND stale -> stale with BOTH messages
+        write(rec, {"finished_at": (NOW - timedelta(hours=27)).isoformat(), "ok": True, "backup_count": 65, "notify_over_backups": 60, "over_limit": True, "packages": []})
+        res = run()
+        self.assertEqual(res["status"], "stale")
+        self.assertIn("超過 26 小時", res["detail"])
+        self.assertIn("雲端已留 65 份（上限 60）", res["detail"])
+        # Over limit AND skipped inside packages (summed across packages) -> both sentences present
+        write(rec, {
+            "finished_at": NOW.isoformat(),
+            "ok": True,
+            "backup_count": 61,
+            "notify_over_backups": 60,
+            "over_limit": True,
+            "packages": [
+                {"name": "p1", "ok": True, "skipped_secrets": [{"path": "a"}], "skipped_large": [{"path": "b"}]},
+                {"name": "p2", "ok": True, "skipped_secrets": [{"path": "c"}], "skipped_large": []},
+            ],
+        })
+        res = run()
+        self.assertEqual(res["status"], "log_error")
+        self.assertIn("雲端已留 61 份（上限 60）", res["detail"])
+        self.assertIn("有 3 個檔沒收進去，檔名在收據", res["detail"])
+        # Stale + over_limit + skipped -> all three present
+        write(rec, {
+            "finished_at": (NOW - timedelta(hours=27)).isoformat(),
+            "ok": True,
+            "backup_count": 61,
+            "notify_over_backups": 60,
+            "over_limit": True,
+            "packages": [{"name": "pd-data", "ok": True, "skipped_secrets": [{"path": "a"}], "skipped_large": []}],
+        })
+        res = run()
+        self.assertEqual(res["status"], "stale")
+        self.assertIn("超過 26 小時", res["detail"])
+        self.assertIn("雲端已留 61 份（上限 60）", res["detail"])
+        self.assertIn("有 1 個檔沒收進去，檔名在收據", res["detail"])
+        # backup_count is null AND skipped -> both sentences present
+        write(rec, {
+            "finished_at": NOW.isoformat(),
+            "ok": True,
+            "backup_count": None,
+            "notify_over_backups": 60,
+            "over_limit": None,
+            "packages": [{"name": "pd-data", "ok": True, "skipped_secrets": [], "skipped_large": [{"path": "z"}]}],
+        })
+        res = run()
+        self.assertEqual(res["status"], "log_error")
+        self.assertIn("份數沒數到", res["detail"])
+        self.assertIn("有 1 個檔沒收進去，檔名在收據", res["detail"])
+        # Failed <= 26h and > 26h
+        write(rec, {"finished_at": NOW.isoformat(), "ok": False, "packages": [{"name": "pd-data", "ok": False}]})
+        self.assertEqual(run()["status"], "log_error")
+        self.assertIn("pd-data", run()["detail"])
+        write(rec, {"finished_at": (NOW - timedelta(hours=27)).isoformat(), "ok": False, "error": "boom"})
+        self.assertEqual(run()["status"], "log_error")
+        self.assertIn("超過 26 小時", run()["detail"])
+        # Running <= 2h ok, > 2h log_error
+        write(rec, {"result": "running", "ok": False, "started_at": (NOW - timedelta(hours=2)).isoformat()})
+        self.assertEqual(run()["status"], "ok")
+        write(rec, {"result": "running", "ok": False, "started_at": (NOW - timedelta(hours=2, seconds=1)).isoformat()})
+        res = run()
+        self.assertEqual(res["status"], "log_error")
+        self.assertIn("超過 2 小時", res["detail"])
+        # Future timestamp
+        write(rec, {"finished_at": (NOW + timedelta(minutes=6)).isoformat(), "ok": True})
+        self.assertEqual(run()["status"], "log_error")
+        # Corrupt receipt
+        write(rec, "{broken")
+        self.assertEqual(run()["status"], "empty")
+        # Top-level skipped_secrets must NOT trigger (real format is inside packages[])
+        write(rec, {"finished_at": NOW.isoformat(), "ok": True, "backup_count": 2, "notify_over_backups": 60, "over_limit": False, "skipped_secrets": [{"path": "wrong-level"}], "packages": [{"name": "pd-data", "ok": True, "skipped_secrets": [], "skipped_large": []}]})
+        self.assertEqual(run()["status"], "ok")
+        self.assertIn("已留 2 份", run()["detail"])
+        # Non-empty vanished must NOT alert or add text
+        write(rec, {"finished_at": NOW.isoformat(), "ok": True, "backup_count": 2, "notify_over_backups": 60, "over_limit": False, "packages": [{"name": "pd-data", "ok": True, "skipped_secrets": [], "skipped_large": [], "vanished": ["runtime/portfolio-dashboard/data/gone.json"]}]})
+        res_v = run()
+        self.assertEqual(res_v["status"], "ok")
+        self.assertEqual(res_v["detail"], f"最新 {NOW.isoformat()}，最近一次備份成功，已留 2 份")
+
+    def test_drive_backup_pd_with_real_drive_backup_receipt_format(self):
+        sys.path.insert(0, str(HERE.parent / "drive-backup"))
+        import drive_backup as db  # noqa: E402
+        with tempfile.TemporaryDirectory(prefix="jo57-e2e-") as td:
+            e2e = Path(td)
+            src = e2e / "pd-src"
+            data_dir = src / "runtime/portfolio-dashboard/data"
+            logs_dir = src / "runtime/portfolio-dashboard/logs"
+            data_dir.mkdir(parents=True)
+            logs_dir.mkdir(parents=True)
+            (data_dir / "state.json").write_text("{}", encoding="utf-8")
+            fake_tok = "sk-" + "ant-" + "api03-" + "A1B2C3D4E5F6G7H8I9J0"
+            (logs_dir / "trade-audit-2026-12.jsonl").write_text(f'{{"k":"{fake_tok}"}}\n', encoding="utf-8")
+            dest = e2e / "pd-dest"
+            dest.mkdir()
+            stage = e2e / "pd-stage"
+            rec_path = self.paths["drive_backup_pd"]
+            rec_path.unlink()
+            cfg = e2e / "pd-cfg.json"
+            write(cfg, {
+                "destination": str(dest),
+                "staging_dir": str(stage),
+                "receipt_path": str(rec_path),
+                "internal_disk_path": str(e2e),
+                "external_disk_path": str(e2e),
+                "min_internal_gib": 0,
+                "min_external_gib": 0,
+                "keep_backups": None,
+                "notify_over_backups": 60,
+                "upload_timeout_sec": 5,
+                "upload_poll_sec": 0.05,
+                "packages": [{
+                    "name": "pd-data",
+                    "base": str(src),
+                    "paths": ["runtime/portfolio-dashboard/data", "runtime/portfolio-dashboard/logs"],
+                    "exclude": ["*.log"],
+                    "shrink_check": "bytes",
+                }],
+            })
+            with patch.dict(os.environ, {"HOME": str(e2e)}), patch.object(db, "wait_uploaded", return_value=True):
+                rc = db.main(["--config", str(cfg), "--now", NOW.isoformat()])
+            self.assertEqual(rc, 0)
+            finished = check.parse_time(json.loads(rec_path.read_text(encoding="utf-8"))["finished_at"])
+            res = self.items(now=finished)["drive-backup-pd"]
+            self.assertEqual(res["status"], "log_error")
+            self.assertIn("備份成功，但有 1 個檔沒收進去，檔名在收據", res["detail"])
+
+    def test_cd_puller_release_exists_refused_and_repos_not_list(self):
+        gate_sha = "d" * 40
+        # 1. After approve-contract
+        self.gate("contract", "2026-12-14T03:00:00Z", gate_sha)
+        self.cd_log({
+            "at_utc": "2026-12-14T03:45:00Z",
+            "ok": True,
+            "repos": [{"repo": "org/jcv-ops", "sha": gate_sha, "component": "ha-pending", "status": "RELEASE_EXISTS_REFUSED"}],
+        })
+        cd = self.items()["cd-puller"]
+        self.assertEqual(cd["status"], "log_error")
+        self.assertIn("換版被拒 ha-pending", cd["detail"])
+        # LOCK_BUSY does not clear alert
+        self.cd_log(
+            {"at_utc": "2026-12-14T03:45:00Z", "ok": True,
+             "repos": [{"repo": "org/jcv-ops", "sha": gate_sha, "component": "ha-pending", "status": "RELEASE_EXISTS_REFUSED"}]},
+            {"at_utc": "2026-12-14T03:50:00Z", "ok": True, "status": "LOCK_BUSY", "repos": []},
+        )
+        self.assertIn("換版被拒 ha-pending", self.items()["cd-puller"]["detail"])
+        # 2. After approve-gate (inside skipped_components)
+        write(self.paths["cd_state"], {"repos": {"org/jcv-ops": {"last_completed_sha": SHA, "approved_gate_sha": gate_sha}}})
+        self.cd_log({
+            "at_utc": "2026-12-14T03:55:00Z",
+            "ok": True,
+            "repos": [{
+                "repo": "org/jcv-ops",
+                "sha": gate_sha,
+                "component": "prod-watch",
+                "status": "WAIT_WINDOW",
+                "skipped_components": [{"repo": "org/jcv-ops", "component": "ha-pending", "status": "RELEASE_EXISTS_REFUSED"}],
+            }],
+        })
+        cd = self.items()["cd-puller"]
+        self.assertEqual(cd["status"], "log_error")
+        self.assertIn("換版被拒 ha-pending", cd["detail"])
+        # 3. No gate at all
+        (self.paths["receipts"] / "contract.json").unlink()
+        write(self.paths["cd_state"], {"repos": {"org/jcv-ops": {"last_completed_sha": SHA}}})
+        self.cd_log({
+            "at_utc": "2026-12-14T03:55:00Z",
+            "ok": True,
+            "repos": [{"repo": "org/jcv-ops", "sha": gate_sha, "component": "ha-pending", "status": "RELEASE_EXISTS_REFUSED"}],
+        })
+        cd = self.items()["cd-puller"]
+        self.assertEqual(cd["status"], "log_error")
+        self.assertIn("換版被拒 ha-pending", cd["detail"])
+        # Next normal run deployed -> back to ok
+        self.cd_log({
+            "at_utc": "2026-12-14T03:58:00Z",
+            "ok": True,
+            "repos": [{"repo": "org/jcv-ops", "sha": "e" * 40, "component": "ha-pending", "status": "DEPLOYED"}],
+        })
+        self.assertEqual(self.items()["cd-puller"]["status"], "ok")
+        # RELEASE_EXISTS_REFUSED followed by WAIT_WINDOW (same sha) -> still alerts
+        self.cd_log(
+            {"at_utc": "2026-12-14T03:45:00Z", "ok": True,
+             "repos": [{"repo": "org/jcv-ops", "sha": gate_sha, "component": "ha-pending", "status": "RELEASE_EXISTS_REFUSED"}]},
+            {"at_utc": "2026-12-14T03:50:00Z", "ok": True,
+             "repos": [{"repo": "org/jcv-ops", "sha": gate_sha, "component": "ha-pending", "status": "WAIT_WINDOW", "detail": "黑窗"}]},
+        )
+        cd = self.items()["cd-puller"]
+        self.assertEqual(cd["status"], "log_error")
+        self.assertIn("換版被拒 ha-pending", cd["detail"])
+        # RELEASE_EXISTS_REFUSED followed by external lock busy (same sha) -> still alerts
+        self.cd_log(
+            {"at_utc": "2026-12-14T03:45:00Z", "ok": True,
+             "repos": [{"repo": "org/jcv-ops", "sha": gate_sha, "component": "ha-pending", "status": "RELEASE_EXISTS_REFUSED"}]},
+            {"at_utc": "2026-12-14T03:50:00Z", "ok": True,
+             "repos": [{"repo": "org/jcv-ops", "sha": gate_sha, "component": "ha-pending", "status": "WAIT_WINDOW", "detail": "外部鎖定忙碌中：/tmp/x.lock"}]},
+        )
+        cd = self.items()["cd-puller"]
+        self.assertEqual(cd["status"], "log_error")
+        self.assertIn("換版被拒 ha-pending", cd["detail"])
+        # RELEASE_EXISTS_REFUSED followed by a new sha (even WAIT_WINDOW) -> cleared
+        self.cd_log(
+            {"at_utc": "2026-12-14T03:45:00Z", "ok": True,
+             "repos": [{"repo": "org/jcv-ops", "sha": gate_sha, "component": "ha-pending", "status": "RELEASE_EXISTS_REFUSED"}]},
+            {"at_utc": "2026-12-14T03:55:00Z", "ok": True,
+             "repos": [{"repo": "org/jcv-ops", "sha": "e" * 40, "component": "ha-pending", "status": "WAIT_WINDOW"}]},
+        )
+        self.assertEqual(self.items()["cd-puller"]["status"], "ok")
+        # Non-list repos (e.g. integer 5) must not crash
+        self.cd_log({"at_utc": "2026-12-14T03:59:00Z", "ok": True, "repos": 5})
+        self.assertEqual(self.items()["cd-puller"]["status"], "ok")
+
     def manual(self):
         return self.items()["manual-installs"]
 
@@ -1268,6 +1593,7 @@ class ProdCheckTests(unittest.TestCase):
         self.assertIn(f"要和 CD 完成版 {SHA[:7]} 一樣", detail)
         self.assertNotIn("放行後待安裝", detail)
         self.assertNotIn("還在等放行", detail)
+        self.assertNotIn("main 有更新", detail)
         gate_sha = "d" * 40
         self.cd_log({"at_utc": "2026-12-14T03:45:00Z", "ok": True,
                      "repos": [{"repo": "org/jcv-ops", "sha": gate_sha, "status": "MANUAL_GATE"}]})
@@ -1282,6 +1608,7 @@ class ProdCheckTests(unittest.TestCase):
         self.cd_log({"at_utc": "2026-12-14T03:45:00Z", "ok": True,
                      "repos": [{"repo": "org/jcv-ops", "sha": newer_sha, "component": "ha-pending",
                                 "status": "WAIT_WINDOW"}]})
+        self.assertEqual(self.manual()["status"], "stale")
         detail = self.manual()["detail"]
         self.assertIn(f"要和 CD 完成版 {SHA[:7]} 一樣；main 有更新的版本還沒換完，也可能是先裝了", detail)
         self.assertNotIn("還在等放行", detail)

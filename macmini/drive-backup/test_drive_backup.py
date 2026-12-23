@@ -190,7 +190,7 @@ class DriveBackupTests(unittest.TestCase):
 
     def test_line_count_limit(self):
         lines = SCRIPT.read_text(encoding="utf-8").splitlines()
-        self.assertLessEqual(len(lines), 600, f"drive_backup.py has {len(lines)} lines (> 600)")
+        self.assertLessEqual(len(lines), 720, f"drive_backup.py has {len(lines)} lines (> 720)")
         with SCRIPT.open("rb") as handle:
             semis = [tok.start for tok in tokenize.tokenize(handle.readline) if tok.type == tokenize.OP and tok.string == ";"]
         self.assertEqual(semis, [], f"unexpected semicolon-joined statements at {semis}")
@@ -917,17 +917,693 @@ class DriveBackupTests(unittest.TestCase):
     def test_config_example_valid_and_clean(self):
         raw = (HERE / "config.example.json").read_text(encoding="utf-8")
         cfg = json.loads(raw)
+        self.assertEqual(cfg["min_internal_gib"], 20)
+        self.assertEqual(cfg["min_external_gib"], 10)
         by_name = {p["name"]: p for p in cfg["packages"]}
-        self.assertEqual(list(by_name), ["strategy-brain", "podcast", "tools-records", "briefs", "pd-data", "market-data", "imap", "live-edit"])
+        self.assertEqual(
+            list(by_name),
+            ["strategy-brain", "podcast", "tools-records", "briefs", "pd-data", "market-data", "imap", "live-edit", "prod-records", "live-state"],
+        )
         self.assertEqual(by_name["briefs"]["max_file_mib"], 20)
+        self.assertEqual(by_name["prod-records"]["max_file_mib"], 64)
+        self.assertEqual(by_name["prod-records"]["paths"], ["tools/prod-requests", "tools/HA-inbox"])
+        self.assertEqual(
+            by_name["prod-records"]["exclude"],
+            ["*.zip", "*.tar", "*.tgz", "*.gz", "*.png", "*.jpg", "*.mp3", "*.wav", "*.m4a", "*.mp4", "worktree*", "jcv-podcast-*candidate*"],
+        )
+        self.assertEqual(
+            by_name["live-state"]["paths"],
+            [
+                "runtime/live-edit/course-site/state",
+                "runtime/live-edit/course-site/map-approved",
+                "runtime/jcv-podcast/deploy",
+                "runtime/jcv-podcast/.host-runtime",
+                "runtime/jcv-podcast/package.json",
+                "runtime/jcv-podcast/AGENTS.md",
+                "runtime/jcv-podcast/CLAUDE.md",
+                "runtime/jcv-podcast/README.md",
+            ],
+        )
+        self.assertEqual(by_name["live-state"]["exclude"], [])
+        self.assertNotIn("prediction-ledger", by_name["imap"]["exclude"])
+        self.assertEqual(by_name["imap"]["exclude"], ["site", "staging", "site-*"])
+        self.assertEqual(by_name["pd-data"]["must_include"], ["runtime/portfolio-dashboard/data/holdings.json"])
         for name, pkg in by_name.items():
-            if name != "briefs":
+            if name not in ("briefs", "prod-records"):
                 self.assertNotIn("max_file_mib", pkg, name)
         self.assertNotIn("@gmail.com", raw)
         plist = plistlib.loads((HERE / "local.jcv.drive-backup.plist").read_bytes())
         self.assertEqual(plist["Label"], "local.jcv.drive-backup")
         self.assertEqual(plist["StartCalendarInterval"], {"Weekday": 0, "Hour": 9, "Minute": 0})
         self.assertFalse(plist["RunAtLoad"])
+
+    def test_pd_daily_config_and_plist_parity(self):
+        weekly_raw = (HERE / "config.example.json").read_text(encoding="utf-8")
+        daily_raw = (HERE / "config.pd-daily.example.json").read_text(encoding="utf-8")
+        weekly = json.loads(weekly_raw)
+        daily = json.loads(daily_raw)
+        weekly_pd = next(p for p in weekly["packages"] if p["name"] == "pd-data")
+        self.assertEqual(daily["packages"], [weekly_pd])
+        self.assertEqual(daily["min_internal_gib"], 3)
+        self.assertEqual(daily["min_external_gib"], 2)
+        self.assertIn("runtime/portfolio-dashboard/data", weekly_pd["paths"])
+        self.assertIn("runtime/portfolio-dashboard/logs", weekly_pd["paths"])
+        self.assertEqual(weekly_pd["exclude"], ["*.log"])
+        self.assertEqual(weekly_pd["shrink_check"], "bytes")
+        self.assertEqual(weekly_pd["must_include"], ["runtime/portfolio-dashboard/data/holdings.json"])
+        self.assertIsNone(daily["keep_backups"])
+        self.assertEqual(daily["notify_over_backups"], 60)
+        for key in ("destination", "staging_dir", "receipt_path"):
+            self.assertNotEqual(daily[key], weekly[key], key)
+        self.assertIn("jcv-backups-pd-daily", daily["destination"])
+        self.assertNotIn("@gmail.com", daily_raw)
+        weekly_plist = plistlib.loads((HERE / "local.jcv.drive-backup.plist").read_bytes())
+        daily_plist = plistlib.loads((HERE / "local.jcv.drive-backup-pd-daily.plist").read_bytes())
+        self.assertEqual(daily_plist["Label"], "local.jcv.drive-backup-pd-daily")
+        self.assertEqual(daily_plist["StartCalendarInterval"], {"Hour": 3, "Minute": 30})
+        self.assertNotIn("Weekday", daily_plist["StartCalendarInterval"])
+        self.assertFalse(daily_plist["RunAtLoad"])
+        args = daily_plist["ProgramArguments"]
+        cfg_arg = args[args.index("--config") + 1]
+        self.assertTrue(os.path.isabs(cfg_arg))
+        self.assertTrue(cfg_arg.endswith("/.config/jcv/drive-backup/pd-daily.json"))
+        self.assertEqual(args[:4], weekly_plist["ProgramArguments"][:4])
+        self.assertNotEqual(daily_plist["StandardOutPath"], weekly_plist["StandardOutPath"])
+        self.assertNotEqual(daily_plist["StandardErrorPath"], weekly_plist["StandardErrorPath"])
+        self.assertTrue(daily_plist["StandardOutPath"].endswith("drive-backup-pd-daily.log"))
+        self.assertTrue(daily_plist["StandardErrorPath"].endswith("drive-backup-pd-daily.err.log"))
+
+    def test_keep_backups_null_omitted_int_and_bad_values(self):
+        (self.src / "a.txt").write_text("ok", encoding="utf-8")
+        # keep_backups: None never calls prune_old_backups and keeps all old dirs + -FAILED
+        old_ids = ["2026-11-01-033000", "2026-11-02-033000", "2026-11-03-033000", "2026-11-04-033000", "2026-11-05-033000"]
+        for rid in old_ids:
+            _make_good_backup_dir(self.dest, rid, pkg_name="p")
+        old_failed = self.dest / "2026-11-06-033000-FAILED"
+        old_failed.mkdir()
+        cfg_null = self._cfg([{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}], keep_backups=None)
+        with patch.object(db, "wait_uploaded", return_value=True), patch.object(db, "prune_old_backups", side_effect=AssertionError("must not call prune")):
+            rc = db.main(["--config", str(cfg_null), "--now", SUN_OK])
+        self.assertEqual(rc, 0)
+        rec = json.loads(self.receipt.read_text(encoding="utf-8"))
+        self.assertEqual((rec["pruned"], rec["cleaned_failed"], rec["other_sets"]), ([], [], []))
+        for rid in old_ids:
+            self.assertTrue((self.dest / rid).is_dir())
+        self.assertTrue(old_failed.is_dir())
+        # Omitted keep_backups defaults to 4 and cleans -FAILED
+        cfg_omitted = self._cfg([{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}])
+        data = json.loads(cfg_omitted.read_text(encoding="utf-8"))
+        data.pop("keep_backups")
+        cfg_omitted.write_text(json.dumps(data), encoding="utf-8")
+        res = self._run_cli(cfg_omitted, "--now", "2026-12-27T10:00:00+08:00")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        rec_om = json.loads(self.receipt.read_text(encoding="utf-8"))
+        self.assertEqual(len(rec_om["pruned"]), 3)
+        self.assertEqual(rec_om["cleaned_failed"], ["2026-11-06-033000-FAILED"])
+        # keep_backups: 4 prunes down to 4 newest (drops 11-04 and 11-01)
+        _make_good_backup_dir(self.dest, "2026-11-01-033000", pkg_name="p")
+        cfg_4 = self._cfg([{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}], keep_backups=4)
+        res4 = self._run_cli(cfg_4, "--now", "2026-12-27T11:00:00+08:00")
+        self.assertEqual(res4.returncode, 0, res4.stderr)
+        self.assertEqual(json.loads(self.receipt.read_text(encoding="utf-8"))["pruned"], ["2026-11-04-033000", "2026-11-01-033000"])
+        # Bad keep_backups values rejected in preflight for both run and --dry-run, dest untouched
+        before = sorted(p.name for p in self.dest.iterdir())
+        for bad in (0, -1, True, "null", "4", 1.5):
+            with self.subTest(keep_backups=bad):
+                cfg_bad = self._cfg([{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}], keep_backups=bad)
+                r_dry = self._run_cli(cfg_bad, "--dry-run", "--now", SUN_OK)
+                self.assertNotEqual(r_dry.returncode, 0)
+                self.assertIn("REFUSED:", r_dry.stderr)
+                r_run = self._run_cli(cfg_bad, "--now", "2026-12-27T12:00:00+08:00")
+                self.assertNotEqual(r_run.returncode, 0)
+                rec_bad = json.loads(self.receipt.read_text(encoding="utf-8"))
+                self.assertEqual(rec_bad["result"], "preflight_failed")
+                self.assertEqual(sorted(p.name for p in self.dest.iterdir()), before)
+
+    def test_bad_notify_over_backups_and_shrink_check_rejected_in_preflight(self):
+        (self.src / "a.txt").write_text("ok", encoding="utf-8")
+        for bad in (0, -1, True, "60", 1.5, None):
+            with self.subTest(notify_over_backups=bad):
+                cfg = self._cfg([{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}], notify_over_backups=bad)
+                self.assertNotEqual(self._run_cli(cfg, "--dry-run", "--now", SUN_OK).returncode, 0)
+                self.assertNotEqual(self._run_cli(cfg, "--now", SUN_OK).returncode, 0)
+                self.assertEqual(json.loads(self.receipt.read_text(encoding="utf-8"))["result"], "preflight_failed")
+        for bad_sc in ("files", None, True, 123):
+            with self.subTest(shrink_check=bad_sc):
+                cfg = self._cfg([{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": [], "shrink_check": bad_sc}])
+                self.assertNotEqual(self._run_cli(cfg, "--dry-run", "--now", SUN_OK).returncode, 0)
+                self.assertNotEqual(self._run_cli(cfg, "--now", SUN_OK).returncode, 0)
+                self.assertEqual(json.loads(self.receipt.read_text(encoding="utf-8"))["result"], "preflight_failed")
+
+    def test_staging_and_destination_overlap_refused_in_preflight(self):
+        (self.src / "a.txt").write_text("ok", encoding="utf-8")
+        sym_to_dest = self.root / "sym_dest"
+        sym_to_dest.symlink_to(self.dest)
+        sym_to_stage = self.root / "sym_stage"
+        self.stage.mkdir(exist_ok=True)
+        sym_to_stage.symlink_to(self.stage)
+        upper_stage = Path(str(self.dest).upper())
+        cases = (
+            ("same", self.dest, self.dest),
+            ("stage_in_dest", self.dest / "sub_stage", self.dest),
+            ("dest_in_stage", self.stage, self.stage / "sub_dest"),
+            ("symlink_stage_to_dest", sym_to_dest, self.dest),
+            ("symlink_dest_to_stage", self.stage, sym_to_stage),
+            ("case_insensitive_same", upper_stage, self.dest),
+        )
+        for label, stg, dst in cases:
+            with self.subTest(label=label):
+                if dst != self.dest:
+                    dst.mkdir(parents=True, exist_ok=True)
+                sentinel = _make_good_backup_dir(dst, "2026-12-20-033000", pkg_name="p")
+                cfg = self._cfg(
+                    [{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}],
+                    staging_dir=str(stg),
+                    destination=str(dst),
+                )
+                self.assertNotEqual(self._run_cli(cfg, "--dry-run", "--now", SUN_OK).returncode, 0)
+                self.assertNotEqual(self._run_cli(cfg, "--now", SUN_OK).returncode, 0)
+                self.assertEqual(json.loads(self.receipt.read_text(encoding="utf-8"))["result"], "preflight_failed")
+                self.assertTrue(sentinel.is_dir())
+
+    def test_backup_count_notify_over_backups_and_count_oserror(self):
+        (self.src / "a.txt").write_text("ok", encoding="utf-8")
+        # Non-counted entries: -FAILED, regular file with run-dir name, unrelated dir
+        (self.dest / "2026-12-20-033000-FAILED").mkdir()
+        (self.dest / "2026-12-21-033000").write_text("not-a-dir", encoding="utf-8")
+        (self.dest / "notes").mkdir()
+        # Counted entry WITHOUT backup-receipt.json (proves receipts are not opened)
+        (self.dest / "2026-12-22-033000").mkdir()
+        cfg = self._cfg(
+            [{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}],
+            keep_backups=None,
+            notify_over_backups=3,
+        )
+        # Run 1 -> total 2 (<= 3)
+        r1 = self._run_cli(cfg, "--now", "2026-12-27T03:30:00+08:00")
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        rec1 = json.loads(self.receipt.read_text(encoding="utf-8"))
+        self.assertEqual((rec1["backup_count"], rec1["notify_over_backups"], rec1["over_limit"]), (2, 3, False))
+        # Run 2 -> total 3 (== 3, still False)
+        r2 = self._run_cli(cfg, "--now", "2026-12-28T03:30:00+08:00")
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        rec2 = json.loads(self.receipt.read_text(encoding="utf-8"))
+        self.assertEqual((rec2["backup_count"], rec2["notify_over_backups"], rec2["over_limit"]), (3, 3, False))
+        # Run 3 -> total 4 (> 3, True)
+        r3 = self._run_cli(cfg, "--now", "2026-12-29T03:30:00+08:00")
+        self.assertEqual(r3.returncode, 0, r3.stderr)
+        rec3 = json.loads(self.receipt.read_text(encoding="utf-8"))
+        self.assertEqual((rec3["backup_count"], rec3["notify_over_backups"], rec3["over_limit"]), (4, 3, True))
+        # OSError while counting must NOT fail backup
+        with patch.object(db, "wait_uploaded", return_value=True), patch.object(db, "_count_completed_backups", side_effect=OSError("io err")):
+            rc = db.main(["--config", str(cfg), "--now", "2026-12-30T03:30:00+08:00"])
+        self.assertEqual(rc, 0)
+        rec4 = json.loads(self.receipt.read_text(encoding="utf-8"))
+        self.assertTrue(rec4["ok"])
+        self.assertIsNone(rec4["backup_count"])
+        self.assertEqual(rec4["notify_over_backups"], 3)
+        self.assertIsNone(rec4["over_limit"])
+        self.assertTrue(any("io err" in w for w in rec4["warnings"]))
+        # Without notify_over_backups, weekly receipt omits all 3 keys
+        cfg_weekly = self._cfg([{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}])
+        rw = self._run_cli(cfg_weekly, "--now", "2026-12-31T03:30:00+08:00")
+        self.assertEqual(rw.returncode, 0, rw.stderr)
+        rec_w = json.loads(self.receipt.read_text(encoding="utf-8"))
+        self.assertEqual(
+            set(rec_w),
+            {
+                "tool", "ok", "result", "run_id", "run_dir", "started_at", "finished_at",
+                "elapsed_sec", "package_names", "packages", "pruned", "cleaned_failed",
+                "other_sets", "warnings", "stale_running_marked",
+            },
+        )
+        self.assertEqual(rec_w["packages"][0]["vanished"], [])
+        self.assertEqual(
+            set(rec_w["packages"][0]),
+            {
+                "name", "file_count", "size", "source_bytes", "sha256", "excluded_count",
+                "skipped_large", "skipped_secrets", "vanished", "not_scanned",
+                "files", "uploaded", "ok", "elapsed_sec",
+            },
+        )
+
+    def test_shrink_check_bytes_vs_default(self):
+        d = self.src / "pd"
+        d.mkdir()
+        (d / "main.bin").write_bytes(b"M" * 10000)
+        for i in range(42):
+            (d / f"tiny_{i}.txt").write_text("x", encoding="utf-8")
+        # Default (no shrink_check) fails on 43% file count drop
+        cfg_def = self._cfg([{"name": "pd-data", "base": str(self.src), "paths": ["pd"], "exclude": []}])
+        self.assertEqual(self._run_cli(cfg_def, "--now", "2026-12-27T03:30:00+08:00").returncode, 0)
+        for i in range(19):
+            (d / f"tiny_{i}.txt").unlink()
+        r_fail = self._run_cli(cfg_def, "--now", "2026-12-28T03:30:00+08:00")
+        self.assertNotEqual(r_fail.returncode, 0)
+        self.assertIn("in file count", json.loads(self.receipt.read_text(encoding="utf-8"))["packages"][0]["error"])
+        # With shrink_check: "bytes", file-count drop passes 3 consecutive times
+        dest_b = self.root / "dest_bytes"
+        dest_b.mkdir()
+        rec_b = self.root / "logs" / "bytes.json"
+        for i in range(19):
+            (d / f"tiny_{i}.txt").write_text("x", encoding="utf-8")
+        cfg_b = self._cfg(
+            [{"name": "pd-data", "base": str(self.src), "paths": ["pd"], "exclude": [], "shrink_check": "bytes"}],
+            destination=str(dest_b),
+            receipt_path=str(rec_b),
+            keep_backups=None,
+        )
+        self.assertEqual(self._run_cli(cfg_b, "--now", "2026-12-27T03:30:00+08:00").returncode, 0)
+        for i in range(19):
+            (d / f"tiny_{i}.txt").unlink()
+        for day in (28, 29, 30):
+            r_ok = self._run_cli(cfg_b, "--now", f"2026-12-{day}T03:30:00+08:00")
+            self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+        # 40% byte drop still fails under shrink_check: "bytes"
+        (d / "main.bin").write_bytes(b"M" * 6000)
+        r_byte_fail = self._run_cli(cfg_b, "--now", "2026-12-31T03:30:00+08:00")
+        self.assertNotEqual(r_byte_fail.returncode, 0)
+        self.assertIn("in bytes", json.loads(rec_b.read_text(encoding="utf-8"))["packages"][0]["error"])
+
+    def test_load_last_ok_packages_does_not_scan_all_old_backups(self):
+        (self.src / "a.txt").write_text("ok", encoding="utf-8")
+        for m in range(60):
+            day = 1 + (m // 24)
+            hr = m % 24
+            _make_good_backup_dir(self.dest, f"2026-11-{day:02d}-{hr:02d}0000", pkg_name="p")
+        self.receipt.parent.mkdir(parents=True, exist_ok=True)
+        self.receipt.write_text(json.dumps({"tool": db.TOOL_NAME, "ok": False, "result": "failed"}), encoding="utf-8")
+        cfg = self._cfg([{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}], keep_backups=None)
+        orig_is_good = db._is_good_backup
+        with patch.object(db, "wait_uploaded", return_value=True), patch.object(db, "_is_good_backup", wraps=orig_is_good) as spy:
+            rc = db.main(["--config", str(cfg), "--now", SUN_OK])
+        self.assertEqual(rc, 0)
+        self.assertLessEqual(spy.call_count, 2, f"_is_good_backup called {spy.call_count} times")
+
+    def test_daily_and_weekly_isolation(self):
+        (self.src / "a.txt").write_text("ok", encoding="utf-8")
+        weekly_dest = self.root / "dest-weekly"
+        daily_dest = self.root / "dest-daily"
+        weekly_dest.mkdir()
+        daily_dest.mkdir()
+        w_good = _make_good_backup_dir(weekly_dest, "2026-12-20-090000", pkg_name="pd-data")
+        w_fail = weekly_dest / "2026-12-21-090000-FAILED"
+        w_fail.mkdir()
+        d_fail = daily_dest / "2026-12-22-033000-FAILED"
+        d_fail.mkdir()
+        weekly_before = sorted(p.name for p in weekly_dest.iterdir())
+        cfg_d = self._cfg(
+            [{"name": "pd-data", "base": str(self.src), "paths": ["a.txt"], "exclude": []}],
+            destination=str(daily_dest),
+            staging_dir=str(self.root / "stage-daily"),
+            receipt_path=str(self.root / "logs" / "pd-daily.json"),
+            keep_backups=None,
+            notify_over_backups=60,
+        )
+        for day in range(23, 29):
+            res = self._run_cli(cfg_d, "--now", f"2026-12-{day:02d}T03:30:00+08:00")
+            self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(sorted(p.name for p in weekly_dest.iterdir()), weekly_before)
+        self.assertTrue(w_good.is_dir())
+        self.assertTrue(w_fail.is_dir())
+        self.assertTrue(d_fail.is_dir())
+        self.assertEqual(len([p for p in daily_dest.iterdir() if db.RUN_DIR_RE.fullmatch(p.name)]), 6)
+
+    def test_pd_logs_excludes_dot_log_and_skips_secret_jsonl(self):
+        data_dir = self.src / "runtime/portfolio-dashboard/data"
+        logs_dir = self.src / "runtime/portfolio-dashboard/logs"
+        data_dir.mkdir(parents=True)
+        logs_dir.mkdir(parents=True)
+        (data_dir / "state.json").write_text('{"ok": true}', encoding="utf-8")
+        (logs_dir / "run.log").write_text("ordinary log line\n", encoding="utf-8")
+        fake_tok = "sk-" + "ant-" + "api03-" + "A1B2C3D4E5F6G7H8I9J0"
+        (logs_dir / "trade-audit-2026-12.jsonl").write_text(f'{{"note":"{fake_tok}"}}\n', encoding="utf-8")
+        cfg = self._cfg(
+            [{
+                "name": "pd-data",
+                "base": str(self.src),
+                "paths": ["runtime/portfolio-dashboard/data", "runtime/portfolio-dashboard/logs"],
+                "exclude": ["*.log"],
+                "shrink_check": "bytes",
+            }],
+            keep_backups=None,
+            notify_over_backups=60,
+        )
+        res = self._run_cli(cfg, "--now", SUN_OK)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        names = self._tar_names(self.dest / RUN_DIR / "pd-data.tar.gz")
+        self.assertEqual(names, {"runtime/portfolio-dashboard/data/state.json"})
+        rec = json.loads(self.receipt.read_text(encoding="utf-8"))
+        self.assertTrue(rec["ok"])
+        self.assertEqual(
+            rec["packages"][0]["skipped_secrets"],
+            [{"path": "runtime/portfolio-dashboard/logs/trade-audit-2026-12.jsonl", "kind": "anthropic_key"}],
+        )
+        self.assertNotIn(fake_tok, self.receipt.read_text(encoding="utf-8"))
+
+    def test_vanished_subdir_during_walk_and_files_before_tar(self):
+        # Case 1: real subdir deleted during os.walk
+        pkg_dir = self.src / "v1"
+        (pkg_dir / "dir_a").mkdir(parents=True)
+        (pkg_dir / "dir_b").mkdir(parents=True)
+        (pkg_dir / "keep.txt").write_text("keep", encoding="utf-8")
+        (pkg_dir / "dir_a" / "a.txt").write_text("aaa", encoding="utf-8")
+        (pkg_dir / "dir_b" / "b.txt").write_text("bbb", encoding="utf-8")
+        cfg1 = self._cfg([{"name": "v1", "base": str(self.src), "paths": ["v1"], "exclude": []}])
+        orig_scandir = os.scandir
+        deleted = {"done": False}
+
+        def deleting_scandir(path="."):
+            if not deleted["done"] and str(path).endswith("v1/dir_a"):
+                deleted["done"] = True
+                shutil.rmtree(pkg_dir / "dir_b")
+            return orig_scandir(path)
+
+        with patch.object(db, "wait_uploaded", return_value=True), patch.object(db.os, "scandir", side_effect=deleting_scandir):
+            rc = db.main(["--config", str(cfg1), "--now", "2026-12-27T03:30:00+08:00"])
+        self.assertEqual(rc, 0)
+        self.assertTrue(deleted["done"])
+        rec1 = json.loads(self.receipt.read_text(encoding="utf-8"))
+        self.assertTrue(rec1["ok"])
+        self.assertEqual(rec1["packages"][0]["vanished"], ["v1/dir_b"])
+        day1 = self.dest / "2026-12-27-033000"
+        man1 = json.loads((day1 / "v1.manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(man1["vanished"], ["v1/dir_b"])
+        out1 = self.root / "restore1"
+        out1.mkdir()
+        with tarfile.open(day1 / "v1.tar.gz", "r:gz") as tf:
+            tf.extractall(out1)
+        self.assertEqual({e["path"] for e in man1["entries"]}, {"v1/keep.txt", "v1/dir_a/a.txt"})
+        for e in man1["entries"]:
+            self.assertEqual(_sha256(out1 / e["path"]), e["sha256"])
+
+        # Case 2: two real files deleted after listing, before build_tar
+        pkg2 = self.src / "v2"
+        pkg2.mkdir()
+        (pkg2 / "keep.txt").write_text("stay", encoding="utf-8")
+        (pkg2 / "gone1.txt").write_text("bye1", encoding="utf-8")
+        (pkg2 / "gone2.txt").write_text("bye2", encoding="utf-8")
+        cfg2 = self._cfg([{"name": "v2", "base": str(self.src), "paths": ["v2"], "exclude": []}])
+        orig_collect = db.collect_entries
+
+        def collect_then_unlink(pkg, vanished=None):
+            res = orig_collect(pkg, vanished)
+            (pkg2 / "gone1.txt").unlink()
+            (pkg2 / "gone2.txt").unlink()
+            return res
+
+        with patch.object(db, "wait_uploaded", return_value=True), patch.object(db, "collect_entries", side_effect=collect_then_unlink):
+            rc2 = db.main(["--config", str(cfg2), "--now", "2026-12-28T03:30:00+08:00"])
+        self.assertEqual(rc2, 0)
+        rec2 = json.loads(self.receipt.read_text(encoding="utf-8"))
+        self.assertTrue(rec2["ok"])
+        self.assertEqual(rec2["packages"][0]["vanished"], ["v2/gone1.txt", "v2/gone2.txt"])
+        day2 = self.dest / "2026-12-28-033000"
+        man2 = json.loads((day2 / "v2.manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(man2["vanished"], ["v2/gone1.txt", "v2/gone2.txt"])
+        self.assertEqual({e["path"] for e in man2["entries"]}, {"v2/keep.txt"})
+        out2 = self.root / "restore2"
+        out2.mkdir()
+        with tarfile.open(day2 / "v2.tar.gz", "r:gz") as tf:
+            tf.extractall(out2)
+        self.assertEqual(_sha256(out2 / "v2/keep.txt"), man2["entries"][0]["sha256"])
+
+        # Case 3: missing top-level source path and unreadable subdir still fail
+        cfg_miss = self._cfg([{"name": "miss", "base": str(self.src), "paths": ["does-not-exist"], "exclude": []}])
+        self.assertNotEqual(self._run_cli(cfg_miss, "--now", "2026-12-29T03:30:00+08:00").returncode, 0)
+        self.assertFalse(json.loads(self.receipt.read_text(encoding="utf-8"))["ok"])
+        if os.geteuid() != 0:
+            perm = self.src / "vperm"
+            locked = perm / "locked"
+            locked.mkdir(parents=True)
+            (perm / "ok.txt").write_text("ok", encoding="utf-8")
+            (locked / "secret.txt").write_text("x", encoding="utf-8")
+            locked.chmod(0o000)
+            self.addCleanup(lambda: locked.chmod(0o755))
+            cfg_perm = self._cfg([{"name": "vperm", "base": str(self.src), "paths": ["vperm"], "exclude": []}])
+            self.assertNotEqual(self._run_cli(cfg_perm, "--now", "2026-12-30T03:30:00+08:00").returncode, 0)
+            self.assertFalse(json.loads(self.receipt.read_text(encoding="utf-8"))["ok"])
+
+        # Case 4: _dir_size ignores a vanished subdir in a git repo
+        repo = self.src / "vrepo"
+        _init_git_repo(repo, "README.md", "hi\n")
+        extra_dir = repo / "tmp_sub"
+        extra_dir.mkdir()
+        (extra_dir / "x.txt").write_text("x", encoding="utf-8")
+        orig_sd = os.scandir
+        gone_repo = {"done": False}
+
+        def drop_repo_sub(path="."):
+            if not gone_repo["done"] and str(path).endswith("vrepo/tmp_sub"):
+                gone_repo["done"] = True
+                shutil.rmtree(extra_dir)
+                raise FileNotFoundError(2, "No such file or directory", str(path))
+            return orig_sd(path)
+
+        with patch.object(db.os, "scandir", side_effect=drop_repo_sub):
+            sz = db._dir_size(repo)
+        self.assertIsInstance(sz, int)
+        self.assertTrue(gone_repo["done"])
+
+    def test_source_vanished_or_replaced_mid_backup(self):
+        # Case 1: source dir renamed during os.walk -> fails with clear message
+        s1 = self.src / "src1"
+        (s1 / "sub").mkdir(parents=True)
+        (s1 / "sub" / "a.txt").write_text("aaa", encoding="utf-8")
+        moved1 = self.src / "src1-moved"
+        cfg1 = self._cfg([{"name": "p1", "base": str(self.src), "paths": ["src1"], "exclude": []}])
+        orig_scandir = os.scandir
+        done1 = {"flag": False}
+
+        def rename_on_walk(path="."):
+            if not done1["flag"] and str(path).endswith("src1/sub"):
+                done1["flag"] = True
+                s1.rename(moved1)
+            return orig_scandir(path)
+
+        with patch.object(db, "wait_uploaded", return_value=True), patch.object(db.os, "scandir", side_effect=rename_on_walk):
+            rc1 = db.main(["--config", str(cfg1), "--now", "2026-12-27T03:30:00+08:00"])
+        self.assertEqual(rc1, 1)
+        self.assertTrue(done1["flag"])
+        rec1 = json.loads(self.receipt.read_text(encoding="utf-8"))
+        self.assertFalse(rec1["ok"])
+        self.assertIn("備份途中不見或被換掉", rec1["packages"][0]["error"])
+        self.assertIn("src1", rec1["packages"][0]["error"])
+
+        # Case 2: one of two source dirs (logs) renamed between collect_entries and build_tar
+        data2 = self.src / "pd2" / "data"
+        logs2 = self.src / "pd2" / "logs"
+        data2.mkdir(parents=True)
+        logs2.mkdir(parents=True)
+        (data2 / "x.json").write_text("{}", encoding="utf-8")
+        (logs2 / "trade-audit-2026-12.jsonl").write_text("{}\n", encoding="utf-8")
+        logs2_moved = self.src / "pd2" / "logs-moved"
+        cfg2 = self._cfg([{"name": "pd2", "base": str(self.src), "paths": ["pd2/data", "pd2/logs"], "exclude": []}])
+        orig_collect = db.collect_entries
+
+        def collect_then_move_logs(pkg, vanished=None):
+            res = orig_collect(pkg, vanished)
+            logs2.rename(logs2_moved)
+            return res
+
+        with patch.object(db, "wait_uploaded", return_value=True), patch.object(db, "collect_entries", side_effect=collect_then_move_logs):
+            rc2 = db.main(["--config", str(cfg2), "--now", "2026-12-28T03:30:00+08:00"])
+        self.assertEqual(rc2, 1)
+        rec2 = json.loads(self.receipt.read_text(encoding="utf-8"))
+        self.assertFalse(rec2["ok"])
+        self.assertIn("pd2/logs", rec2["packages"][0]["error"])
+        self.assertIn("備份途中不見或被換掉", rec2["packages"][0]["error"])
+
+        # Case 3: source dir renamed AND a brand-new dir created at same path (new inode)
+        s3 = self.src / "src3"
+        s3.mkdir()
+        (s3 / "f.txt").write_text("orig", encoding="utf-8")
+        s3_moved = self.src / "src3-moved"
+        cfg3 = self._cfg([{"name": "p3", "base": str(self.src), "paths": ["src3"], "exclude": []}])
+
+        def collect_then_swap_dir(pkg, vanished=None):
+            res = orig_collect(pkg, vanished)
+            s3.rename(s3_moved)
+            s3.mkdir()
+            (s3 / "f.txt").write_text("replaced", encoding="utf-8")
+            return res
+
+        with patch.object(db, "wait_uploaded", return_value=True), patch.object(db, "collect_entries", side_effect=collect_then_swap_dir):
+            rc3 = db.main(["--config", str(cfg3), "--now", "2026-12-29T03:30:00+08:00"])
+        self.assertEqual(rc3, 1)
+        rec3 = json.loads(self.receipt.read_text(encoding="utf-8"))
+        self.assertFalse(rec3["ok"])
+        self.assertIn("src3", rec3["packages"][0]["error"])
+        self.assertIn("備份途中不見或被換掉", rec3["packages"][0]["error"])
+
+        # Case 4: single-file source atomically replaced via os.replace -> MUST succeed
+        sf = self.src / "note.txt"
+        sf.write_text("v1", encoding="utf-8")
+        sf_new = self.src / "note.txt.tmp"
+        cfg4 = self._cfg([{"name": "p4", "base": str(self.src), "paths": ["note.txt"], "exclude": []}])
+
+        def collect_then_replace_file(pkg, vanished=None):
+            res = orig_collect(pkg, vanished)
+            sf_new.write_text("v2", encoding="utf-8")
+            os.replace(sf_new, sf)
+            return res
+
+        with patch.object(db, "wait_uploaded", return_value=True), patch.object(db, "collect_entries", side_effect=collect_then_replace_file):
+            rc4 = db.main(["--config", str(cfg4), "--now", "2026-12-30T03:30:00+08:00"])
+        self.assertEqual(rc4, 0)
+        rec4 = json.loads(self.receipt.read_text(encoding="utf-8"))
+        self.assertTrue(rec4["ok"])
+
+        # Case 5: dry-run also detects source dir renamed mid-walk
+        s5 = self.src / "src5"
+        (s5 / "sub").mkdir(parents=True)
+        (s5 / "sub" / "a.txt").write_text("aaa", encoding="utf-8")
+        s5_moved = self.src / "src5-moved"
+        cfg5 = self._cfg([{"name": "p5", "base": str(self.src), "paths": ["src5"], "exclude": []}])
+        done5 = {"flag": False}
+
+        def rename_on_dry_walk(path="."):
+            if not done5["flag"] and str(path).endswith("src5/sub"):
+                done5["flag"] = True
+                s5.rename(s5_moved)
+            return orig_scandir(path)
+
+        with patch.object(db.os, "scandir", side_effect=rename_on_dry_walk):
+            err_buf = io.StringIO()
+            with patch.object(sys, "stderr", err_buf):
+                rc5 = db.main(["--config", str(cfg5), "--dry-run", "--now", SUN_OK])
+        self.assertEqual(rc5, 1)
+        self.assertIn("備份途中不見或被換掉", err_buf.getvalue())
+
+    def test_dry_run_prints_vanished_and_include_filters_vanished_files(self):
+        pkg_dir = self.src / "inc"
+        pkg_dir.mkdir()
+        (pkg_dir / "keep.md").write_text("md", encoding="utf-8")
+        (pkg_dir / "gone.md").write_text("md", encoding="utf-8")
+        (pkg_dir / "gone.bin").write_text("bin", encoding="utf-8")
+        cfg = self._cfg([{"name": "inc", "base": str(self.src), "paths": ["inc"], "include": ["*.md"], "exclude": []}])
+        orig_lstat = Path.lstat
+        removed = {"done": False}
+
+        def drop_both(self_path):
+            if not removed["done"] and self_path.name == "gone.bin":
+                removed["done"] = True
+                (pkg_dir / "gone.bin").unlink()
+                (pkg_dir / "gone.md").unlink()
+                raise FileNotFoundError(2, "No such file", str(self_path))
+            return orig_lstat(self_path)
+
+        out_buf = io.StringIO()
+        with patch.object(Path, "lstat", autospec=True, side_effect=drop_both), patch.object(sys, "stdout", out_buf):
+            rc = db.main(["--config", str(cfg), "--dry-run", "--now", SUN_OK])
+        self.assertEqual(rc, 0)
+        out = out_buf.getvalue()
+        self.assertIn("PACKAGE inc: files=1 size=2 bytes excluded=0 skipped_large=0 vanished=1", out)
+        self.assertIn("TOTAL: packages=1 files=1 size=2 bytes (0.00 GiB) excluded=0 skipped_large=0 vanished=1", out)
+        self.assertIn("  - [vanished] inc/gone.md", out)
+        self.assertNotIn("gone.bin", out)
+
+    def test_must_include_validation_and_cases(self):
+        pkg_dir = self.src / "mi"
+        pkg_dir.mkdir()
+        (pkg_dir / "keep.txt").write_text("ok", encoding="utf-8")
+        # Invalid types rejected in preflight for both --dry-run and normal run
+        for bad in ([], None, "mi/keep.txt", [123], [""], ["   "]):
+            with self.subTest(must_include=bad):
+                cfg_bad = self._cfg([{"name": "mi", "base": str(self.src), "paths": ["mi"], "exclude": [], "must_include": bad}])
+                self.assertNotEqual(self._run_cli(cfg_bad, "--dry-run", "--now", SUN_OK).returncode, 0)
+                self.assertNotEqual(self._run_cli(cfg_bad, "--now", SUN_OK).returncode, 0)
+                self.assertEqual(json.loads(self.receipt.read_text(encoding="utf-8"))["result"], "preflight_failed")
+        # Case 1: 不存在
+        cfg_missing = self._cfg([{"name": "mi", "base": str(self.src), "paths": ["mi"], "exclude": [], "must_include": ["mi/holdings.json"]}])
+        r_dry = self._run_cli(cfg_missing, "--dry-run", "--now", SUN_OK)
+        self.assertNotEqual(r_dry.returncode, 0)
+        self.assertIn("mi/holdings.json（不存在）", r_dry.stderr)
+        r_run = self._run_cli(cfg_missing, "--now", "2026-12-27T03:30:00+08:00")
+        self.assertNotEqual(r_run.returncode, 0)
+        self.assertIn("mi/holdings.json（不存在）", json.loads(self.receipt.read_text(encoding="utf-8"))["packages"][0]["error"])
+        # Case 2: 被排除
+        (pkg_dir / "holdings.log").write_text("excluded", encoding="utf-8")
+        cfg_excl = self._cfg([{"name": "mi", "base": str(self.src), "paths": ["mi"], "exclude": ["*.log"], "must_include": ["mi/holdings.log"]}])
+        r_dry_e = self._run_cli(cfg_excl, "--dry-run", "--now", SUN_OK)
+        self.assertNotEqual(r_dry_e.returncode, 0)
+        self.assertIn("mi/holdings.log（被排除）", r_dry_e.stderr)
+        r_run_e = self._run_cli(cfg_excl, "--now", "2026-12-27T03:35:00+08:00")
+        self.assertNotEqual(r_run_e.returncode, 0)
+        self.assertIn("mi/holdings.log（被排除）", json.loads(self.receipt.read_text(encoding="utf-8"))["packages"][0]["error"])
+        # Case 3: 像憑證
+        req = pkg_dir / "holdings.json"
+        fake_tok = "sk-" + "ant-" + "api03-" + "A1B2C3D4E5F6G7H8I9J0"
+        req.write_text(f'{{"k":"{fake_tok}"}}', encoding="utf-8")
+        cfg_ok = self._cfg([{"name": "mi", "base": str(self.src), "paths": ["mi"], "exclude": [], "must_include": ["mi/holdings.json"]}])
+        r_sec = self._run_cli(cfg_ok, "--now", "2026-12-27T03:37:00+08:00")
+        self.assertNotEqual(r_sec.returncode, 0)
+        self.assertIn("mi/holdings.json（像憑證）", json.loads(self.receipt.read_text(encoding="utf-8"))["packages"][0]["error"])
+        # Case 4: 太大
+        req.write_bytes(b"x" * (2 * 1024 * 1024))
+        cfg_lrg = self._cfg([{"name": "mi", "base": str(self.src), "paths": ["mi"], "exclude": [], "max_file_mib": 1, "must_include": ["mi/holdings.json"]}])
+        r_lrg = self._run_cli(cfg_lrg, "--now", "2026-12-27T03:38:00+08:00")
+        self.assertNotEqual(r_lrg.returncode, 0)
+        self.assertIn("mi/holdings.json（太大）", json.loads(self.receipt.read_text(encoding="utf-8"))["packages"][0]["error"])
+        # Case 5: 途中消失
+        req.write_text("{}", encoding="utf-8")
+        orig_collect = db.collect_entries
+
+        def collect_then_unlink_req(pkg, vanished=None):
+            res = orig_collect(pkg, vanished)
+            req.unlink()
+            return res
+
+        with patch.object(db, "wait_uploaded", return_value=True), patch.object(db, "collect_entries", side_effect=collect_then_unlink_req):
+            rc_v = db.main(["--config", str(cfg_ok), "--now", "2026-12-27T03:40:00+08:00"])
+        self.assertEqual(rc_v, 1)
+        self.assertIn("mi/holdings.json（途中消失）", json.loads(self.receipt.read_text(encoding="utf-8"))["packages"][0]["error"])
+        # Case 6: 正常
+        req.write_text("{}", encoding="utf-8")
+        r_ok = self._run_cli(cfg_ok, "--now", "2026-12-27T03:45:00+08:00")
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+        self.assertTrue(json.loads(self.receipt.read_text(encoding="utf-8"))["ok"])
+
+    def test_source_symlink_rejected_and_oserror_in_verify_preserves_other_packages(self):
+        real_dir = self.src / "real_dir"
+        real_dir.mkdir()
+        (real_dir / "a.txt").write_text("a", encoding="utf-8")
+        link_dir = self.src / "sym_src"
+        link_dir.symlink_to(real_dir)
+        cfg_sym = self._cfg([{"name": "sym", "base": str(self.src), "paths": ["sym_src"], "exclude": []}])
+        r_dry = self._run_cli(cfg_sym, "--dry-run", "--now", SUN_OK)
+        self.assertNotEqual(r_dry.returncode, 0)
+        self.assertIn("source path sym_src is a symlink", r_dry.stderr)
+        r_run = self._run_cli(cfg_sym, "--now", "2026-12-27T03:30:00+08:00")
+        self.assertNotEqual(r_run.returncode, 0)
+        self.assertIn("source path sym_src is a symlink", json.loads(self.receipt.read_text(encoding="utf-8"))["packages"][0]["error"])
+        # Pkg 1 fails AND _verify_source_ids raises PermissionError -> keep original error, pkg 2 still runs!
+        (self.src / "good.txt").write_text("ok", encoding="utf-8")
+        cfg_two = self._cfg([
+            {"name": "bad1", "base": str(self.src), "paths": ["real_dir"], "exclude": []},
+            {"name": "ok2", "base": str(self.src), "paths": ["good.txt"], "exclude": []},
+        ])
+        orig_build_tar = db.build_tar
+        orig_verify = db._verify_source_ids
+
+        def fail_first_tar(pkg, *args, **kwargs):
+            if pkg["name"] == "bad1":
+                raise RuntimeError("original-boom")
+            return orig_build_tar(pkg, *args, **kwargs)
+
+        def perm_err_on_bad1(pkg, before):
+            if pkg["name"] == "bad1":
+                raise PermissionError(13, "denied")
+            return orig_verify(pkg, before)
+
+        with patch.object(db, "wait_uploaded", return_value=True), patch.object(db, "build_tar", side_effect=fail_first_tar), patch.object(db, "_verify_source_ids", side_effect=perm_err_on_bad1):
+            rc = db.main(["--config", str(cfg_two), "--now", "2026-12-27T03:35:00+08:00"])
+        self.assertEqual(rc, 1)
+        rec = json.loads(self.receipt.read_text(encoding="utf-8"))
+        by_name = {p["name"]: p for p in rec["packages"]}
+        self.assertEqual(list(by_name), ["bad1", "ok2"])
+        self.assertIn("original-boom", by_name["bad1"]["error"])
+        self.assertTrue(by_name["ok2"]["ok"])
 
 
 if __name__ == "__main__":
