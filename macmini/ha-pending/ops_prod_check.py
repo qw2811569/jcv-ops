@@ -39,7 +39,11 @@ PATHS = {
     "deploy-drift": str(ops_heartbeat.DIRECTORY / "deploy-drift.json"),
     "podcast_oauth": "~/.config/jcv/podcast-drive/oauth.json",
     "launch_agents": "~/Library/LaunchAgents",
+    "drive_backup": "~/Library/Logs/jcv-drive-backup/last.json",
 }
+DRIVE_BACKUP_PLIST = "local.jcv.drive-backup.plist"
+DRIVE_BACKUP_MAX_AGE = timedelta(days=8)
+DRIVE_BACKUP_RUNNING_MAX_AGE = timedelta(hours=6)
 PROGRAMS = {"podcast-login": "set_podcast_password.py", "ha-pending": "ha_pending.py"}
 AUDIO = "published.mp3"
 TAIPEI = timezone(timedelta(hours=8))
@@ -577,6 +581,53 @@ def prod_schedule_paths_check(launch_agents):
     return item(key, name, "ok", f"已檢查 {checked} 份排程 plist{note}，無指向開發目錄")
 
 
+def drive_backup_check(receipt_path, launch_agents, now):
+    key, name = "drive-backup", "雲端備份"
+    plist_exists = os.path.lexists(launch_agents / DRIVE_BACKUP_PLIST)
+    receipt_exists = os.path.lexists(receipt_path)
+    if not plist_exists and not receipt_exists:
+        return item(key, name, "ok", "不適用（尚未安裝）")
+    if not receipt_exists:
+        return item(key, name, "empty", "排程已安裝但找不到備份收據")
+    if not regular(receipt_path):
+        return item(key, name, "empty", "備份收據不是一般檔案")
+    data = read_object(receipt_path)
+    if data.get("result") == "running":
+        started = parse_time(data.get("started_at") or data.get("finished_at"))
+        if started is None:
+            return item(key, name, "empty", "備份執行中收據缺少有效開始時間")
+        expected = now - DRIVE_BACKUP_RUNNING_MAX_AGE
+        if started - now > RECEIPT_CLOCK_SKEW:
+            return item(key, name, "log_error", "備份開始時間位於未來（超過 5 分鐘）", started, expected)
+        if started < expected:
+            return item(key, name, "log_error", f"備份執行中已超過 6 小時（可能中斷或卡住，早於 {iso(expected)}）", started, expected)
+        return item(key, name, "ok", "備份正在執行中", started, expected)
+    at = parse_time(data.get("finished_at") or data.get("at_utc"))
+    if at is None:
+        return item(key, name, "empty", "備份收據缺少有效時間")
+    expected = now - DRIVE_BACKUP_MAX_AGE
+    if at - now > RECEIPT_CLOCK_SKEW:
+        return item(key, name, "log_error", "備份收據時間位於未來（超過 5 分鐘）", at, expected)
+    if data.get("ok") is not True:
+        packages = data.get("packages")
+        failed = [
+            safe_summary(p["name"])[:40]
+            for p in (packages if isinstance(packages, list) else [])
+            if isinstance(p, dict) and p.get("ok") is not True and isinstance(p.get("name"), str) and p["name"].strip()
+        ]
+        detail = "最近一次備份失敗"
+        if failed:
+            detail += "：" + "、".join(failed[:5])
+        elif isinstance(data.get("error"), str) and data["error"].strip():
+            detail += "：" + safe_summary(data["error"])[:80]
+        if at < expected:
+            detail += f"，且超過 8 天（應於 {iso(expected)} 後）"
+        return item(key, name, "log_error", detail, at, expected)
+    if at < expected:
+        return item(key, name, "stale", f"超過 8 天未成功備份（早於 {iso(expected)}）", at, expected)
+    return item(key, name, "ok", "最近一次備份成功", at, expected)
+
+
 def report(paths, now):
     since = now - timedelta(days=7)
     cd = last_cd_run(paths["cd_log"])
@@ -603,6 +654,7 @@ def report(paths, now):
         monitor_check("deploy-drift", "正式版落後監看", paths["deploy-drift"], now),
         podcast_drive_login_check(paths["podcast_oauth"], now),
         prod_schedule_paths_check(paths["launch_agents"]),
+        drive_backup_check(paths["drive_backup"], paths["launch_agents"], now),
     ]
     return {"schema": "jcv.prod-check/v1", "repo": "jcv-ops", "checked_at": iso(now), "items": items}
 
