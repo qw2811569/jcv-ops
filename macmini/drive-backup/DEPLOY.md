@@ -29,17 +29,28 @@
 1. 確認目前不是週三或週五 13:00 到 22:00（台北時間）。
 2. 先跑乾跑，核對每包檔數與大小，不寫任何檔案：
    `/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14 -I -B /Volumes/JCV-Projects/runtime/jcv-ops/drive-backup/current/drive_backup.py --config "$HOME/.config/jcv/drive-backup/config.json" --dry-run`
-   （備註：`tools/briefs` 已獨立為 `briefs` 包，只收文字／程式檔並排除 `*proof*`、`*minimal*`、`*replay*`、`*rehearsal*`、`worktree*`，且設 `max_file_mib: 20`；超過上限的檔案記在 `skipped_large`，小於 5 MiB 且符合常見憑證格式的文字檔記在 `skipped_secrets` 且不寫入內容。）
-3. 確認清單無誤後，執行第一次正式手動備份：
+   （備註：`tools/briefs` 已獨立為 `briefs` 包，只收文字／程式檔並排除 `*proof*`、`*minimal*`、`*replay*`、`*rehearsal*`、`worktree*`，且設 `max_file_mib: 20`；超過上限的檔案記在 `skipped_large`，符合常見憑證格式的文字檔記在 `skipped_secrets` 且不寫入內容，二進位檔不掃並計入 `not_scanned`，所有排除路徑完整列在該包 `.manifest.json` 的 `excluded`。）
+3. 確認本次要使用的 Google 雲端硬碟桌面版資料夾路徑正確且已登入。
+4. 確認清單無誤後，執行第一次正式手動備份（每次執行建立獨立資料夾 `YYYY-MM-DD-HHMMSS/`；失敗時改名為 `YYYY-MM-DD-HHMMSS-FAILED`，待下一次全部成功後自動清理）：
    `/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14 -I -B /Volumes/JCV-Projects/runtime/jcv-ops/drive-backup/current/drive_backup.py --config "$HOME/.config/jcv/drive-backup/config.json"`
-4. 實測觀察 Google 雲端硬碟上傳前與上傳後的差異（**之前因唯讀原則未實測寫入**）：
-   - 剛複製完、尚未傳完時，查 `xattr -p com.google.drivefs.item-id#S <檔案>` 是否缺漏或回傳非正式 ID（例如暫存前綴）。
-   - 剛複製完、尚未傳完時，查 `fileproviderctl evaluate <檔案>` 是否出現 `isUploaded = 0` 或 `isUploading = 1`。
-   - 等雲端傳完後，再查一次確認 `com.google.drivefs.item-id#S` 為正式 ID，且 `isUploaded = 1`、`isUploading = 0`、`hasUnresolvedConflicts = 0`。
+   （若某包因正常清理導致檔數或位元組比上次成功少超過 20%，程式會拒絕並列出前後數字；確認無誤後才加 `--accept-shrink <包名>` 重跑。）
+5. 實測觀察 Google 雲端硬碟剛複製完（上傳中）與傳完時的差異（**之前因唯讀原則未實測寫入**）：
+   - 剛複製完、尚未傳完時，查並記錄 `xattr -p com.google.drivefs.item-id#S <檔案>` 是否缺漏或回傳暫存前綴（如 `local-...`）。
+   - 剛複製完、尚未傳完時，查並記錄 `fileproviderctl evaluate <檔案>` 是否出現 `isUploaded = 0` 或 `isUploading = 1`。
+   - 等雲端傳完後，再查並記錄一次確認 `com.google.drivefs.item-id#S` 為正式 ID，且 `isUploaded = 1`、`isUploading = 0`、`hasUnresolvedConflicts = 0`。
    - 如果實測發現 Google 雲端硬碟桌面版的狀態欄位與預期不同，先記下來回報修正，再啟用每週排程。
-5. 檢查收據是否寫入且 `"ok": true`、每包 `"uploaded": true`：
+6. 檢查收據是否寫入且 `"ok": true`、每包 `"uploaded": true`：
    `cat "$HOME/Library/Logs/jcv-drive-backup/last.json"`
-6. 隨機挑一包 `tar.gz` 與三個 `.bundle` 照下方第四節做真實還原驗證。
+7. 用一份小設定檔經 `launchctl kickstart` 跑一次，證明排程環境讀得到外接碟、也寫得進 Google 雲端硬碟資料夾：
+   `launchctl kickstart -k "gui/$(id -u)/local.jcv.drive-backup"`
+8. 把**每一包**都從雲端硬碟下載回來，解開並逐檔比對 `.manifest.json`（含三個 `.bundle` 各自的 `git clone` 還原驗證）。
+
+## 備份行為說明
+
+- **空資料夾不保留**：打包只收檔案與符號連結，還原後不會出現空的子目錄。
+- **硬連結會還原成兩份**：同一 inode 的硬連結會各自存成獨立檔案，還原後成為兩份。
+- **還原方式**：使用 `tar -xzf` 解開 `tar.gz`。
+- **`git bundle` 範圍**：`live-edit` 包收的是三個程式庫的完整 Git 歷史，**不套用**檔名排除規則與憑證內容掃描。
 
 ## 三、安裝每週日 09:00 自動排程（還原驗證通過後再做）
 
