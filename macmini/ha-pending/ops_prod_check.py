@@ -176,19 +176,27 @@ def read_cd_log(path, now):
                         settled[repo] = max(at, settled.get(repo, at))
                     if last.get("ok") is True and last.get("dry_run") is not True:
                         repos = last.get("repos")
-                        for entry in (repos if isinstance(repos, list) else []):
-                            if (isinstance(entry, dict) and isinstance(entry.get("repo"), str)
-                                    and entry["repo"] and isinstance(entry.get("sha"), str) and entry["sha"]):
-                                seen_shas[entry["repo"]] = entry["sha"]
+                        if isinstance(repos, list):
+                            listed = set()
+                            for entry in repos:
+                                if isinstance(entry, dict) and isinstance(entry.get("repo"), str) and entry["repo"]:
+                                    listed.add(entry["repo"])
+                                    if isinstance(entry.get("sha"), str) and entry["sha"]:
+                                        seen_shas[entry["repo"]] = entry["sha"]
+                            if not last.get("status"):
+                                for repo in list(seen_shas):
+                                    if repo not in listed:
+                                        del seen_shas[repo]
     except OSError:
         return {}, {}, {}
     return last, settled, seen_shas
 
 
 def settled_repos(cd, now):
-    """Repos that this CD run found fully up to date, with the run's time.
+    """Repos that this CD run proved got past every repo-level gate, with the run's time.
 
-    Both statuses mean the commit passed every gate, and CD writes no receipt for them.
+    NO_CHANGE, NO_MATCHING_COMPONENTS, DEFERRED_SINGLE_COMPONENT_LIMIT, and any
+    component-level report (such as WAIT_WINDOW) are emitted only after repo gates pass.
     """
     at = parse_time(cd.get("at_utc"))
     if at is None or at - now > RECEIPT_CLOCK_SKEW or cd.get("ok") is not True or cd.get("dry_run") is True:
@@ -196,7 +204,9 @@ def settled_repos(cd, now):
     repos = cd.get("repos")
     return {r["repo"]: at for r in (repos if isinstance(repos, list) else [])
             if isinstance(r, dict) and isinstance(r.get("repo"), str)
-            and r.get("status") in ("NO_CHANGE", "NO_MATCHING_COMPONENTS")}
+            and ((isinstance(r.get("component"), str) and r["component"])
+                 or r.get("status") in (
+                     "NO_CHANGE", "NO_MATCHING_COMPONENTS", "DEFERRED_SINGLE_COMPONENT_LIMIT"))}
 
 
 def _safe_cd_name(name):
@@ -387,7 +397,8 @@ def manual_install_target(state, seen_shas):
     target_sha = approved if use_approved else completed
     mg = data.get("manual_gate_shas")
     gated = bool(seen) and seen != completed and isinstance(mg, dict) and seen in mg
-    return target_sha, use_approved, gated
+    ahead = bool(seen) and bool(target_sha) and seen != target_sha
+    return target_sha, use_approved, gated, ahead
 
 
 def release_check(key, name, current, completed):
@@ -445,7 +456,7 @@ def install_problem(path, wanted):
     return "" if same else "內容不同"
 
 
-def manual_installs_check(paths, sha, *, approved=False, gated=False):
+def manual_installs_check(paths, sha, *, approved=False, gated=False, ahead=False):
     key, name = "manual-installs", "人工安裝程式"
     if not isinstance(sha, str) or not SHA_RE.fullmatch(sha):
         return item(key, name, "empty", "無法比對：找不到 CD 最後完成的版本")
@@ -482,7 +493,12 @@ def manual_installs_check(paths, sha, *, approved=False, gated=False):
     label = f"已放行的 {sha[:7]} " if approved else f" CD 完成版 {sha[:7]} "
     if problems:
         detail = "；".join(f"{problem}：{'、'.join(found)}" for problem, found in problems.items())
-        gate_note = "；最新版還在等放行，也可能是先裝了" if gated else ""
+        if gated:
+            gate_note = "；最新版還在等放行，也可能是先裝了"
+        elif ahead:
+            gate_note = "；main 有更新的版本還沒換完，也可能是先裝了"
+        else:
+            gate_note = ""
         return item(key, name, "stale", f"{detail}。要和{label}一樣{gate_note}")
     note = f"。{'、'.join(skipped)} 不適用（尚未安裝）" if skipped else ""
     return item(key, name, "ok", f"已比對 {compared} 個檔，與{label}相同{note}")
@@ -824,7 +840,7 @@ def report(paths, now):
     worker = read_object(paths["worker"])
     cd_state = read_object(paths["cd_state"])
     sha = completed_sha(cd_state)
-    target_sha, use_approved, gated = manual_install_target(cd_state, seen_shas)
+    target_sha, use_approved, gated, ahead = manual_install_target(cd_state, seen_shas)
     items = [
         freshness("cd-puller", "自動換版", parse_time(cd.get("at_utc")), now - HEARTBEAT,
                   cd_state_errors(cd_state, seen_shas)
@@ -848,7 +864,7 @@ def report(paths, now):
         podcast_drive_login_check(paths["podcast_oauth"], now),
         prod_schedule_paths_check(paths["launch_agents"]),
         drive_backup_check(paths["drive_backup"], paths["launch_agents"], now),
-        manual_installs_check(paths, target_sha, approved=use_approved, gated=gated),
+        manual_installs_check(paths, target_sha, approved=use_approved, gated=gated, ahead=ahead),
     ]
     return {"schema": "jcv.prod-check/v1", "repo": "jcv-ops", "checked_at": iso(now), "items": items}
 

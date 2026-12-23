@@ -24,7 +24,7 @@
 | 項目 | 值 |
 |---|---|
 | 公開 origin | `https://mac-mini.taila0e378.ts.net/`（Funnel 443） |
-| 程式 | `~/.local/share/jcv-live-edit/app/`（`$SHA` 的 `live-edit/*.py`，不含 tests） |
+| 程式 | `/Volumes/JCV-Projects/runtime/live-edit/ops-app/`（`$SHA` 的 `live-edit/*.py`，不含 tests） |
 | 設定 | `~/.config/jcv-live-edit/config.json`、`routes.json`（0600） |
 | MCP token 檔 | `~/.config/jcv-live-edit/mcp-token`（0600；connector 與 router 讀同一檔） |
 | interpreter | config `server.python`：`realpath /opt/homebrew/bin/python3` 的結果（已解析絕對路徑）。launchd、驗證、adapter 都用它；Homebrew 升級 Python 後路徑會變，服務會拒絕啟動，需更新 config 並重產 plist |
@@ -52,7 +52,7 @@ STAGE="$BK/stage"; mkdir -m 700 "$STAGE"
 git -C /Volumes/JCV-Projects/app/jcv-ops archive "$SHA" live-edit | tar -x -C "$STAGE"
 
 # 1a 本案位置必須都還不存在（拒覆蓋未知現況）
-for p in ~/.local/share/jcv-live-edit ~/.config/jcv-live-edit ~/.local/state/jcv-live-edit \
+for p in /Volumes/JCV-Projects/runtime/live-edit/ops-app ~/.local/share/jcv-live-edit ~/.config/jcv-live-edit ~/.local/state/jcv-live-edit \
          ~/Library/LaunchAgents/com.jcv.live-edit.{mcp,router,sync}.plist; do
   [ -e "$p" ] && echo "EXISTS $p"; done
 for l in mcp router sync; do launchctl print gui/$(id -u)/com.jcv.live-edit.$l >/dev/null 2>&1 && echo "LOADED $l"; done

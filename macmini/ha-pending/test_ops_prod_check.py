@@ -357,11 +357,11 @@ class ProdCheckTests(unittest.TestCase):
         self.cd_log(passed, waiting)
         cd = self.items()["cd-puller"]
         self.assertEqual(cd["status"], "log_error")
-        self.assertIn("jcv-ops", cd["detail"])
+        self.assertIn("換版卡在閘門或封鎖 jcv-ops", cd["detail"])
         self.gate("b", "2026-12-14T03:30:00Z", gate_sha)
         cd = self.items()["cd-puller"]
         self.assertEqual(cd["status"], "log_error")
-        self.assertIn("jcv-ops", cd["detail"])
+        self.assertIn("換版卡在閘門或封鎖 jcv-ops", cd["detail"])
         for later in (
             {"at_utc": "2026-12-14T03:50:00Z", "ok": True, "status": "LOCK_BUSY", "repos": []},
             {"at_utc": "2026-12-14T03:51:00Z", "ok": True, "repos": [{"repo": "org/jcv-ops", "status": "GIT_LS_REMOTE_FAILED"}]},
@@ -373,7 +373,60 @@ class ProdCheckTests(unittest.TestCase):
             with self.subTest(later=later):
                 self.cd_log(passed, waiting, later)
                 cd = self.items()["cd-puller"]
-                self.assertIn("jcv-ops", cd["detail"])
+                self.assertIn("換版卡在閘門或封鎖 jcv-ops", cd["detail"])
+
+    def test_contract_approval_and_revert_clear_gate_during_wait_window(self):
+        gate_sha = "d" * 40
+        next_gate = "e" * 40
+        reverted_sha = "f" * 40
+        another_gate = "9" * 40
+        # Subcase 1: approve-contract clears manual_gate_shas without approved_gate_sha.
+        self.gate("contract", "2026-12-14T03:15:00Z", gate_sha)
+        write(self.paths["cd_state"], {"repos": {"org/jcv-ops": {"last_completed_sha": SHA}}})
+        for run in (
+            {"at_utc": "2026-12-14T03:30:00Z", "ok": True,
+             "repos": [{"repo": "org/jcv-ops", "sha": gate_sha, "component": "ha-pending", "status": "WAIT_WINDOW"}]},
+            {"at_utc": "2026-12-14T03:30:00Z", "ok": True,
+             "repos": [{"repo": "org/jcv-ops", "sha": gate_sha, "status": "DEFERRED_SINGLE_COMPONENT_LIMIT"}]},
+        ):
+            with self.subTest(run=run):
+                self.cd_log(run)
+                self.assertEqual(self.items()["cd-puller"]["status"], "ok")
+        self.gate("after-contract", "2026-12-14T03:50:00Z", next_gate)
+        cd = self.items()["cd-puller"]
+        self.assertEqual(cd["status"], "log_error")
+        self.assertIn("jcv-ops", cd["detail"])
+        (self.paths["receipts"] / "after-contract.json").unlink()
+        # Subcase 2: unapproved gate reverted by normal commit, then component waits window.
+        write(self.paths["cd_state"], {"repos": {
+            "org/jcv-ops": {"last_completed_sha": SHA, "manual_gate_shas": {gate_sha: {"reason": "path"}}}}})
+        self.cd_log(
+            {"at_utc": "2026-12-14T03:15:00Z", "ok": True,
+             "repos": [{"repo": "org/jcv-ops", "sha": gate_sha, "status": "MANUAL_GATE"}]},
+            {"at_utc": "2026-12-14T03:30:00Z", "ok": True,
+             "repos": [{"repo": "org/jcv-ops", "sha": reverted_sha, "component": "prod-watch", "status": "WAIT_WINDOW"}]},
+        )
+        self.assertEqual(self.items()["cd-puller"]["status"], "ok")
+        self.gate("after-revert", "2026-12-14T03:50:00Z", another_gate)
+        cd = self.items()["cd-puller"]
+        self.assertEqual(cd["status"], "log_error")
+        self.assertIn("jcv-ops", cd["detail"])
+
+    def test_disabled_repo_clears_active_gate_but_lock_busy_keeps_it(self):
+        gate_sha = "d" * 40
+        write(self.paths["cd_state"], {"repos": {
+            "org/jcv-ops": {"last_completed_sha": SHA, "manual_gate_shas": {gate_sha: {"reason": "path"}}}}})
+        stuck = {"at_utc": "2026-12-14T03:30:00Z", "ok": True,
+                 "repos": [{"repo": "org/jcv-ops", "sha": gate_sha, "status": "MANUAL_GATE"}]}
+        self.cd_log(stuck, {"at_utc": "2026-12-14T03:45:00Z", "ok": True, "status": "LOCK_BUSY", "repos": []})
+        cd = self.items()["cd-puller"]
+        self.assertEqual(cd["status"], "log_error")
+        self.assertIn("換版卡在閘門或封鎖 jcv-ops", cd["detail"])
+        self.cd_log(stuck, {"at_utc": "2026-12-14T03:45:00Z", "ok": True,
+                            "repos": [{"repo": "org/other", "sha": "e" * 40, "status": "NO_CHANGE"}]})
+        self.assertEqual(self.items()["cd-puller"]["status"], "ok")
+        self.cd_log(stuck, {"at_utc": "2026-12-14T03:45:00Z", "ok": True, "repos": []})
+        self.assertEqual(self.items()["cd-puller"]["status"], "ok")
 
     def test_active_gate_alerts_after_clock_jump_backward(self):
         gate_sha = "d" * 40
@@ -1222,6 +1275,21 @@ class ProdCheckTests(unittest.TestCase):
             "org/jcv-ops": {"last_completed_sha": SHA, "manual_gate_shas": {gate_sha: {"reason": "path"}}}}})
         detail = self.manual()["detail"]
         self.assertIn(f"要和 CD 完成版 {SHA[:7]} 一樣；最新版還在等放行，也可能是先裝了", detail)
+
+    def test_manual_installs_ahead_on_main_ungated_note(self):
+        newer_sha = "f" * 40
+        write(self.paths["installed-tool-cache"] / "tool-cache.zsh", "changed")
+        self.cd_log({"at_utc": "2026-12-14T03:45:00Z", "ok": True,
+                     "repos": [{"repo": "org/jcv-ops", "sha": newer_sha, "component": "ha-pending",
+                                "status": "WAIT_WINDOW"}]})
+        detail = self.manual()["detail"]
+        self.assertIn(f"要和 CD 完成版 {SHA[:7]} 一樣；main 有更新的版本還沒換完，也可能是先裝了", detail)
+        self.assertNotIn("還在等放行", detail)
+        write(self.paths["cd_state"], {"repos": {
+            "org/jcv-ops": {"last_completed_sha": SHA, "approved_gate_sha": APPROVED_SHA}}})
+        detail = self.manual()["detail"]
+        self.assertIn(f"要和已放行的 {APPROVED_SHA[:7]} 一樣；main 有更新的版本還沒換完，也可能是先裝了", detail)
+        self.assertNotIn("還在等放行", detail)
 
     def test_manual_installs_drive_backup_plist_present_not_optional(self):
         (self.paths["launch_agents"] / check.DRIVE_BACKUP_PLIST).write_text("plist")
