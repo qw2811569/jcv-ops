@@ -41,37 +41,75 @@
    - 如果實測發現 Google 雲端硬碟桌面版的狀態欄位與預期不同，先記下來回報修正，再啟用每週排程。
 6. 檢查收據是否寫入且 `"ok": true`、每包 `"uploaded": true`：
    `cat "$HOME/Library/Logs/jcv-drive-backup/last.json"`
-7. 建立獨立的冒煙測試設定檔（**使用另一個雲端測試資料夾與另一個收據路徑，不可覆蓋正式設定與 `last.json`**）：
-   ```json
-   {
-     "destination": "/Users/<USER>/Library/CloudStorage/GoogleDrive-<ACCOUNT>/我的雲端硬碟/jcv-backups-smoke",
-     "staging_dir": "/Volumes/JCV-Projects/cache/drive-backup-smoke",
-     "receipt_path": "~/Library/Logs/jcv-drive-backup/smoke-last.json",
-     "internal_disk_path": "/",
-     "external_disk_path": "/Volumes/JCV-Projects",
-     "min_internal_gib": 15,
-     "min_external_gib": 10,
-     "keep_backups": 4,
-     "upload_timeout_sec": 600,
-     "upload_poll_sec": 5,
-     "packages": [
-       {
-         "name": "smoke",
-         "base": "/Volumes/JCV-Projects",
-         "paths": ["tools/WORKFLOW.md"],
-         "exclude": []
-       }
-     ]
-   }
-   ```
-   存成 `$HOME/.config/jcv/drive-backup/smoke-config.json`（權限 `0600`），暫時把 plist 的 `--config` 指向它，先執行下列指令安裝並載入排程（`bootstrap` 必須在 `kickstart` 之前）：
-   ```sh
-   cp /Volumes/JCV-Projects/app/jcv-ops/macmini/drive-backup/local.jcv.drive-backup.plist "$HOME/Library/LaunchAgents/local.jcv.drive-backup.plist"
-   plutil -lint "$HOME/Library/LaunchAgents/local.jcv.drive-backup.plist"
-   launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/local.jcv.drive-backup.plist"
-   launchctl kickstart -k "gui/$(id -u)/local.jcv.drive-backup"
-   ```
-   確認 `$HOME/Library/Logs/jcv-drive-backup/smoke-last.json` 出現 `"ok": true` 且 `jcv-backups-smoke/` 收到備份後，立即將 plist `--config` 改回正式 `config.json` 並重新 `bootout` + `bootstrap`（若還原驗證未完成，先 `bootout` 卸載排程）。
+   （提醒：**第一次跑，以及加減一包之後的第一次**，沒有相同包名組合的前一次收據可以自動比對，請人工核對每包檔數；參考值見下方 12/23 基準表。）
+
+   | 包名 | 檔數（12/23 參考） | 約計大小 |
+   | --- | ---: | ---: |
+   | strategy-brain | 102 | 1.79 MiB |
+   | podcast | 48,210 | 5.95 GiB |
+   | tools-records | 337 | 35.16 MiB |
+   | briefs | 10,916 | 302.92 MiB |
+   | pd-data | 24,586 | 238.02 MiB |
+   | market-data | 2,575 | 137.13 MiB |
+   | imap | 9,878 | 2.66 GiB |
+   | live-edit | 3 | 3.68 GiB（working trees） |
+   | TOTAL | 96,607 | 12.98 GiB |
+
+7. 用獨立小測試（另一個 `Label`、另一個目的地、另一個收據）驗證排程環境讀得到外接碟、也寫得進雲端硬碟，**依序執行**：
+   1. 建立 `jcv-backups-smoke` 資料夾（把 `<USER>`、`<ACCOUNT>` 換成實際路徑）：
+      `mkdir -p "/Users/<USER>/Library/CloudStorage/GoogleDrive-<ACCOUNT>/我的雲端硬碟/jcv-backups-smoke"`
+   2. 寫入小測試設定檔 `$HOME/.config/jcv/drive-backup/smoke-config.json`（權限 `0600`）：
+      ```json
+      {
+        "destination": "/Users/<USER>/Library/CloudStorage/GoogleDrive-<ACCOUNT>/我的雲端硬碟/jcv-backups-smoke",
+        "staging_dir": "/Volumes/JCV-Projects/cache/drive-backup-smoke",
+        "receipt_path": "~/Library/Logs/jcv-drive-backup/smoke-last.json",
+        "internal_disk_path": "/",
+        "external_disk_path": "/Volumes/JCV-Projects",
+        "min_internal_gib": 15,
+        "min_external_gib": 10,
+        "keep_backups": 4,
+        "upload_timeout_sec": 600,
+        "upload_poll_sec": 5,
+        "packages": [
+          {
+            "name": "smoke",
+            "base": "/Volumes/JCV-Projects",
+            "paths": ["tools/WORKFLOW.md"],
+            "exclude": []
+          }
+        ]
+      }
+      ```
+      `chmod 600 "$HOME/.config/jcv/drive-backup/smoke-config.json"`
+   3. 複製 plist 成獨立測試副本（避免與正式排程撞名）：
+      `cp /Volumes/JCV-Projects/app/jcv-ops/macmini/drive-backup/local.jcv.drive-backup.plist "$HOME/Library/LaunchAgents/local.jcv.drive-backup-smoke.plist"`
+   4. 修改副本裡的 `Label` 與 `--config`：
+      `/usr/bin/python3 -I - "$HOME/Library/LaunchAgents/local.jcv.drive-backup-smoke.plist" "$HOME/.config/jcv/drive-backup/smoke-config.json" <<'PY'`
+      ```python
+      import plistlib, sys
+      from pathlib import Path
+      p = Path(sys.argv[1])
+      data = plistlib.loads(p.read_bytes())
+      data["Label"] = "local.jcv.drive-backup-smoke"
+      args = list(data["ProgramArguments"])
+      args[args.index("--config") + 1] = sys.argv[2]
+      data["ProgramArguments"] = args
+      p.write_bytes(plistlib.dumps(data))
+      ```
+      `PY`
+   5. 檢查副本格式：
+      `plutil -lint "$HOME/Library/LaunchAgents/local.jcv.drive-backup-smoke.plist"`
+   6. 載入測試排程：
+      `launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/local.jcv.drive-backup-smoke.plist"`
+   7. 手動觸發測試排程一次：
+      `launchctl kickstart -k "gui/$(id -u)/local.jcv.drive-backup-smoke"`
+   8. 查看測試收據，確認 `"ok": true` 且 `"uploaded": true`：
+      `cat "$HOME/Library/Logs/jcv-drive-backup/smoke-last.json"`
+   9. 卸載測試排程：
+      `launchctl bootout "gui/$(id -u)/local.jcv.drive-backup-smoke"`
+   10. 刪除測試副本、小測試設定與測試資料夾：
+       `rm -f "$HOME/Library/LaunchAgents/local.jcv.drive-backup-smoke.plist" "$HOME/.config/jcv/drive-backup/smoke-config.json" "$HOME/Library/Logs/jcv-drive-backup/smoke-last.json" && rm -rf "/Users/<USER>/Library/CloudStorage/GoogleDrive-<ACCOUNT>/我的雲端硬碟/jcv-backups-smoke"`
 8. 把**每一包**都從雲端硬碟下載回來，解開並逐檔比對 `.manifest.json`（含三個 `.bundle` 各自的 `git clone` 還原驗證）。
 
 ## 備份行為說明

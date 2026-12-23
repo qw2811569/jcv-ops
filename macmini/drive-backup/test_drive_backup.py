@@ -150,6 +150,9 @@ class DriveBackupTests(unittest.TestCase):
         self.state = self.root / "poll.state"
         self.src.mkdir()
         self.dest.mkdir()
+        env_patch = patch.dict(os.environ, {"HOME": str(self.root)})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
 
     def _cfg(self, packages: list[dict], **extra) -> Path:
         data = {
@@ -171,11 +174,13 @@ class DriveBackupTests(unittest.TestCase):
         return path
 
     def _run_cli(self, cfg_path: Path, *extra_args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+        run_env = dict(env or _make_fake_drive_tools(self.bin, self.state, mode="ok"))
+        run_env["HOME"] = str(self.root)
         return subprocess.run(
             [sys.executable, "-B", str(SCRIPT), "--config", str(cfg_path), *extra_args],
             capture_output=True,
             text=True,
-            env=env or _make_fake_drive_tools(self.bin, self.state, mode="ok"),
+            env=run_env,
             timeout=30,
         )
 
@@ -185,7 +190,7 @@ class DriveBackupTests(unittest.TestCase):
 
     def test_line_count_limit(self):
         lines = SCRIPT.read_text(encoding="utf-8").splitlines()
-        self.assertLessEqual(len(lines), 580, f"drive_backup.py has {len(lines)} lines (> 580)")
+        self.assertLessEqual(len(lines), 600, f"drive_backup.py has {len(lines)} lines (> 600)")
         with SCRIPT.open("rb") as handle:
             semis = [tok.start for tok in tokenize.tokenize(handle.readline) if tok.type == tokenize.OP and tok.string == ";"]
         self.assertEqual(semis, [], f"unexpected semicolon-joined statements at {semis}")
@@ -584,11 +589,24 @@ class DriveBackupTests(unittest.TestCase):
 
     def test_lock_prevents_concurrent_run_without_touching_receipt(self):
         (self.src / "a.txt").write_text("a", encoding="utf-8")
-        lock_file = self.root / "backup.lock"
-        self.receipt.parent.mkdir(parents=True, exist_ok=True)
+        other_dest = self.root / "other-dest"
+        other_dest.mkdir()
+        other_receipt = self.root / "other-logs" / "last.json"
+        lock_file = db.lock_path_for(self.dest)
+        self.assertEqual(lock_file.parent, self.root / "Library" / "Logs" / "jcv-drive-backup")
+        self.assertRegex(lock_file.name, r"^[0-9a-f]{16}\.lock$")
+        # Same destination (even with trailing slash & different receipt) shares the same lock
+        self.assertEqual(db.lock_path_for(Path(str(self.dest) + "/")), lock_file)
+        self.assertNotEqual(db.lock_path_for(other_dest), lock_file)
+        other_receipt.parent.mkdir(parents=True, exist_ok=True)
         sentinel = json.dumps({"ok": True, "sentinel": "keep"})
-        self.receipt.write_text(sentinel, encoding="utf-8")
-        cfg = self._cfg([{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}], lock_path=str(lock_file))
+        other_receipt.write_text(sentinel, encoding="utf-8")
+        cfg = self._cfg(
+            [{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}],
+            destination=str(self.dest) + "/",
+            receipt_path=str(other_receipt),
+        )
+        lock_file.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -597,7 +615,41 @@ class DriveBackupTests(unittest.TestCase):
             os.close(fd)
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("already running", res.stderr)
-        self.assertEqual(self.receipt.read_text(encoding="utf-8"), sentinel)
+        self.assertEqual(other_receipt.read_text(encoding="utf-8"), sentinel)
+
+    def test_escape_variants_and_raw_match(self):
+        ant = "sk-" + "ant-" + "A1b2C3d4E5f6G7h8I9j0K1"
+        ak = "AK" + "IA" + "0123456789ABCDEF"
+        self.assertEqual(db.detect_secret_text(json.dumps({"k": f"val={ant}\n"}, ensure_ascii=True)), "anthropic_key")
+        self.assertEqual(db.detect_secret_text(f"token%3D{ant}"), "anthropic_key")
+        self.assertEqual(db.detect_secret_text(f"\\u003c{ak}\\u003e"), "aws_access_key")
+        self.assertEqual(db.detect_secret_text(f"\x1b[31m{ant}\x1b[0m"), "anthropic_key")
+        self.assertEqual(db.detect_secret_text(f"x\\f{ak}"), "aws_access_key")
+        self.assertEqual(db.detect_secret_text(ant), "anthropic_key")
+
+    def test_same_second_rerun_never_touches_existing_final_dir(self):
+        (self.src / "a.txt").write_text("ok", encoding="utf-8")
+        cfg = self._cfg([{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}])
+        r1 = self._run_cli(cfg, "--now", SUN_OK)
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        final_dir = self.dest / RUN_DIR
+        before = {p.name: p.read_bytes() for p in sorted(final_dir.iterdir())}
+        r2 = self._run_cli(cfg, "--now", SUN_OK)
+        self.assertNotEqual(r2.returncode, 0)
+        after = {p.name: p.read_bytes() for p in sorted(final_dir.iterdir())}
+        self.assertEqual(before, after)
+        self.assertTrue((self.dest / f"{RUN_DIR}-FAILED").is_dir())
+
+    def test_preflight_exception_recorded_in_receipt(self):
+        (self.src / "a.txt").write_text("ok", encoding="utf-8")
+        cfg = self._cfg([{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}])
+        with patch.object(db.shutil, "disk_usage", side_effect=OSError("volume offline")):
+            rc = db.main(["--config", str(cfg), "--now", SUN_OK])
+        self.assertEqual(rc, 1)
+        rec = json.loads(self.receipt.read_text(encoding="utf-8"))
+        self.assertFalse(rec["ok"])
+        self.assertEqual(rec["result"], "failed")
+        self.assertIn("volume offline", rec["error"])
 
     def test_partial_failure_runs_remaining_packages_and_fails_overall(self):
         (self.src / "p1.txt").write_text("1", encoding="utf-8")

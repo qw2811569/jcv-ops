@@ -9,7 +9,7 @@ TAIPEI, TOOL_NAME, CHUNK, SCAN_CHUNK, SCAN_TAIL, MEM_BUF_LIMIT = timezone(timede
 BUNDLE_CREATE_TIMEOUT, BUNDLE_VERIFY_TIMEOUT = 1800, 600
 DATE_RE, RUN_DIR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$"), re.compile(r"^\d{4}-\d{2}-\d{2}-\d{6}$")
 RUNNING_DIR_RE, FAILED_DIR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}-\d{6}-RUNNING$"), re.compile(r"^\d{4}-\d{2}-\d{2}-\d{6}-FAILED(?:-\d+)?$")
-DRIVE_ID_RE, ESCAPE_RE = re.compile(r"^[A-Za-z0-9_-]{16,64}$"), re.compile(r'\\[ntr"\']')
+DRIVE_ID_RE, ESCAPE_RE = re.compile(r"^[A-Za-z0-9_-]{16,64}$"), re.compile(r'\\u[0-9A-Fa-f]{4}|%[0-9A-Fa-f]{2}|\x1b\[[0-9;]*[A-Za-z]|\\[A-Za-z"\']')
 HARD_EXCLUDES = ("*.env", "*.env.*", ".env*", "*oauth*", "*credential*", "*.pem", "*.key", "keys", "*token*.json", "*token*.txt", "*token*.env", "token", ".token*", "*secret*.json", "*secret*.txt", "*secret*.env", "*secret*.yaml", "*secret*.yml", "secret", ".secret*", ".podcast-local.json", "trial-1", "answer-side-notes", "node_modules", ".cache", ".tmp", "._*", ".DS_Store")
 SECRET_PATTERNS = (
     ("anthropic_key", re.compile(r"(?<![A-Za-z0-9_-])sk-ant-([A-Za-z0-9_-]{20,})")),
@@ -75,12 +75,15 @@ def _detect_text_encoding(sample: bytes) -> str | None:
         if be >= 0.85 and le < 0.65: return "utf-16-be"
     return None
 def detect_secret_text(text: str) -> str | None:
-    cleaned = ESCAPE_RE.sub(" ", text)
-    for kind, pattern in SECRET_PATTERNS:
-        for match in pattern.finditer(cleaned):
-            if kind == "private_key" or len(set(match.group(1))) > 1:
-                return kind
+    for candidate in (text, ESCAPE_RE.sub(" ", text)):
+        for kind, pattern in SECRET_PATTERNS:
+            for match in pattern.finditer(candidate):
+                if kind == "private_key" or len(set(match.group(1))) > 1:
+                    return kind
     return None
+def lock_path_for(dest: Path) -> Path:
+    digest = hashlib.sha256(os.path.realpath(str(dest)).encode("utf-8")).hexdigest()[:16]
+    return Path("~/Library/Logs/jcv-drive-backup").expanduser() / f"{digest}.lock"
 def scan_stream_for_secret(stream) -> tuple[bool, str | None]:
     chunk = stream.read(SCAN_CHUNK)
     if not chunk:
@@ -494,7 +497,7 @@ def _execute_run(cfg: dict, now: datetime, rec_path: Path, accept_shrink: set[st
             all_ok = False
             results.append({"name": pkg["name"], "file_count": 0, "size": 0, "source_bytes": 0, "sha256": None, "files": [], "uploaded": False, "ok": False, "elapsed_sec": round(time.monotonic() - pt0, 2), "excluded_count": 0, "skipped_large": [], "skipped_secrets": [], "not_scanned": 0, "error": f"{type(exc).__name__}: {exc}"})
     shutil.rmtree(stage, ignore_errors=True)
-    final_run_dir, top_error = running_dir.name, None
+    final_run_dir, top_error, renamed_to_final = running_dir.name, None, False
     if all_ok:
         try:
             rec_in_run = running_dir / "backup-receipt.json"
@@ -504,6 +507,7 @@ def _execute_run(cfg: dict, now: datetime, rec_path: Path, accept_shrink: set[st
             if os.path.lexists(final_dir):
                 raise FileExistsError(f"final backup directory already exists: {final_dir}")
             os.rename(running_dir, final_dir)
+            renamed_to_final = True
             final_run_dir = run_id
             if _is_good_backup(final_dir) is None:
                 raise RuntimeError("post-rename backup verification failed")
@@ -518,7 +522,7 @@ def _execute_run(cfg: dict, now: datetime, rec_path: Path, accept_shrink: set[st
         except OSError as exc:
             warnings.append(f"prune failed: {exc}")
     else:
-        for candidate in (running_dir, final_dir):
+        for candidate in ((running_dir, final_dir) if renamed_to_final else (running_dir,)):
             if os.path.lexists(candidate):
                 try:
                     final_run_dir = _rename_failed_dir(dest, candidate, run_id)
@@ -550,7 +554,7 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:
             print(f"REFUSED: {type(exc).__name__}: {exc}", file=sys.stderr)
             return 1
-    lock_path = Path(cfg.get("lock_path", rec_path.parent / "drive-backup.lock")).expanduser()
+    lock_path = lock_path_for(Path(cfg["destination"]).expanduser())
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
@@ -559,13 +563,13 @@ def main(argv: list[str] | None = None) -> int:
         except OSError:
             print("REFUSED: another drive-backup instance is already running", file=sys.stderr)
             return 1
-        err = preflight(cfg, now, False, accept_shrink)
-        if err:
-            print(f"REFUSED: {err}", file=sys.stderr)
-            if not is_blackout(now) and not err.startswith("unknown --accept-shrink"):
-                _write_json_atomic(rec_path, {"tool": TOOL_NAME, "ok": False, "result": "preflight_failed", "error": err, "finished_at": now.astimezone(TAIPEI).isoformat(), "packages": []})
-            return 1
         try:
+            err = preflight(cfg, now, False, accept_shrink)
+            if err:
+                print(f"REFUSED: {err}", file=sys.stderr)
+                if not is_blackout(now) and not err.startswith("unknown --accept-shrink"):
+                    _write_json_atomic(rec_path, {"tool": TOOL_NAME, "ok": False, "result": "preflight_failed", "error": err, "finished_at": now.astimezone(TAIPEI).isoformat(), "packages": []})
+                return 1
             return _execute_run(cfg, now, rec_path, accept_shrink)
         except Exception as exc:
             msg = f"{type(exc).__name__}: {exc}"
