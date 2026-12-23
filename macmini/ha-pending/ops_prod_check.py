@@ -50,6 +50,7 @@ PATHS = {
     "installed-worker-tmpdir": "~/.local/share/jcv-worker-tmpdir",
     "installed-drive-backup": "/Volumes/JCV-Projects/runtime/jcv-ops/drive-backup/current",
     "installed-live-edit": "/Volumes/JCV-Projects/runtime/live-edit/ops-app",
+    "installed-deadman": "~/.local/libexec/jcv",
 }
 # 不走自動換版、由人逐檔原樣複製的程式：元件、repo 目錄、檔名。安裝目錄是 PATHS["installed-<元件>"]。
 # 不列安裝後會改寫的設定、只複製檔案不算生效的排程 plist，以及 main 沒有對應檔的 Node 工具鏈。
@@ -63,10 +64,17 @@ MANUAL_INSTALLS = (
     ("drive-backup", "macmini/drive-backup", ("drive_backup.py",)),
     ("live-edit", "live-edit",
      ("store.py", "lock_handoff.py", "mcp_server.py", "public_router.py", "deploy.py")),
+    ("deadman", "macmini/prod-watch", ("deadman.py",)),
 )
 DRIVE_BACKUP_PLIST = "local.jcv.drive-backup.plist"
-# 還沒裝過的元件：排程 plist 和 runtime 目錄都不存在時才算不適用，其他元件不見一律要報。
-MANUAL_INSTALLS_OPTIONAL = {"drive-backup": DRIVE_BACKUP_PLIST}
+DEADMAN_PLIST = "local.jcv.prod-watch-deadman.plist"
+# 還沒裝過的元件：排程 plist 和 runtime 目錄（或共用目錄下的目標檔）都不存在時才算不適用，其他元件不見一律要報。
+MANUAL_INSTALLS_OPTIONAL = {
+    "drive-backup": DRIVE_BACKUP_PLIST,
+    "deadman": DEADMAN_PLIST,
+}
+# 共用安裝目錄的選裝元件：不可看 parent 目錄，改看自身目標檔是否不存在。
+MANUAL_INSTALLS_SHARED_DIR = {"deadman"}
 GIT = "/usr/bin/git"
 GIT_TIMEOUT = 10
 SHA_RE = re.compile(r"[0-9a-f]{40}")
@@ -473,10 +481,14 @@ def manual_installs_check(paths, sha, *, approved=False, gated=False, ahead=Fals
     for component, folder, names in MANUAL_INSTALLS:
         directory = paths["installed-" + component]
         optional_plist = MANUAL_INSTALLS_OPTIONAL.get(component)
-        if (optional_plist is not None and not os.path.lexists(directory.parent)
-                and not os.path.lexists(paths["launch_agents"] / optional_plist)):
-            skipped.append(component)
-            continue
+        if optional_plist is not None and not os.path.lexists(paths["launch_agents"] / optional_plist):
+            if component in MANUAL_INSTALLS_SHARED_DIR:
+                if not any(os.path.lexists(directory / filename) for filename in names):
+                    skipped.append(component)
+                    continue
+            elif not os.path.lexists(directory.parent):
+                skipped.append(component)
+                continue
         found = {}
         for filename in names:
             compared += 1
@@ -832,6 +844,21 @@ def drive_backup_check(receipt_path, launch_agents, now):
     return item(key, name, "ok", "最近一次備份成功", at, expected)
 
 
+def produce_check_errors(watch):
+    pc = watch.get("produce_check")
+    if not isinstance(pc, dict):
+        return []
+    errors = []
+    if pc.get("enabled") is False:
+        errors.append("產出巡檢被關掉")
+    tg = pc.get("telegram")
+    if tg is not None and tg not in ("none", "sent", "suppressed"):
+        errors.append("產出巡檢的通知送不出去")
+    if pc.get("state_error"):
+        errors.append("通知紀錄存不進去，會重複發")
+    return errors
+
+
 def report(paths, now):
     since = now - timedelta(days=7)
     cd, settled, seen_shas = read_cd_log(paths["cd_log"], now)
@@ -849,7 +876,7 @@ def report(paths, now):
                   + recent_error(paths["cd_err"], since),
                   stale_reason="" if cd.get("ok") is True else "最後一輪未成功"),
         freshness("prod-watch", "內碟巡檢與告警通知", parse_time(watch.get("at_utc")), now - HEARTBEAT,
-                  recent_error(paths["watch_err"], since)),
+                  recent_error(paths["watch_err"], since) + produce_check_errors(watch)),
         hygiene_check(hygiene, now),
         freshness("worker-stuck", "施工終端卡住偵測", parse_time(worker.get("updated_at_utc")), now - HEARTBEAT),
         imap_check(paths["imap"], now),

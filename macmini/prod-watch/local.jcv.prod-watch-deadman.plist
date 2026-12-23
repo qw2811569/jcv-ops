@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- 獨立看門狗（JO-60）：每 900 秒檢查 prod-watch latest.json 是否停擺；安裝時將 __HOME__ 替換為 $HOME，未獲本人點頭前不載入 -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>local.jcv.prod-watch-deadman</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>-I</string>
+    <string>-B</string>
+    <string>__HOME__/.local/libexec/jcv/deadman.py</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>TZ</key>
+    <string>Asia/Taipei</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>StartInterval</key>
+  <integer>900</integer>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>StandardOutPath</key>
+  <string>__HOME__/Library/Logs/jcv-prod-watch-deadman/deadman.log</string>
+  <key>StandardErrorPath</key>
+  <string>__HOME__/Library/Logs/jcv-prod-watch-deadman/deadman.err.log</string>
+</dict>
+</plist>

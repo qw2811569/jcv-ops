@@ -4683,17 +4683,20 @@ def notify_worker_stuck(ws_plan, now, check_only=False, no_notify=False, monoton
 
 
 PODCAST_ROOT = "/Volumes/JCV-Projects/runtime/jcv-podcast/podcast"
+DRIVE_FEED_ROOT = "~/.local/state/jcv-podcast/drive-feed"
+DEADMAN_STATE_DIR = "~/Library/Logs/jcv-prod-watch-deadman"
+PRODUCE_STATE_ERROR_MARKER = "produce-state-error-notified.json"
 PRODUCE_SCAN_SECONDS = 60  # plus 2s scan grace, including worker startup
 PRODUCE_BASELINE = 82
 
 
-def _produce_scan(root, now, deadlines, baseline=PRODUCE_BASELINE):
+def _produce_scan(root, now, deadlines, baseline=PRODUCE_BASELINE, feed_root=None):
     # -I excludes the script directory. Load the sibling in this immutable
     # release inside the bounded worker, so a broken module also raises an alert.
     import runpy
     module = runpy.run_path(str(Path(WORKER_SCRIPT).with_name("produce_check.py")))
     try:
-        return module["build_grid"](root, now, deadlines, baseline)
+        return module["build_grid"](root, now, deadlines, baseline, feed_root=feed_root)
     except OSError as exc:
         raise ValueError(f"Podcast SSD 或檔案讀取失敗 ({type(exc).__name__})") from None
 
@@ -4741,6 +4744,8 @@ def _produce_detail(index, cell):
     deadline = datetime.fromisoformat(cell["deadline"])
     detail = f"{cell.get('current', cell)['path']}，期限 {deadline:%Y-%m-%d %H:%M}"
     if cell["status"] == "missing":
+        if cell.get("read_error"):
+            return f"{cell['reason']}，{detail}"
         hint = "。先確認 MacBook 的 auto-transcript 有沒有在跑" if index in ("15", "16", "17", "18") else ""
         return f"缺件 {detail}（{cell['reason']}）{hint}"
     if cell["status"] == "late":
@@ -4750,29 +4755,58 @@ def _produce_detail(index, cell):
     return detail
 
 
+def _bump_streak(prior, active, key):
+    count = prior.get(key, 0)
+    value = 2 if type(count) is int and count >= 1 else 1
+    active[key] = value
+    return value
+
+
 def _produce_events(grid, previous, preflight_enabled=False):
     issues = []
     changes = {}
+    deadlines = {}
     sent = previous["sent"]
+    sent_deadlines = previous.get("sent_deadlines")
+    if not isinstance(sent_deadlines, dict):
+        sent_deadlines = {}
+        previous["sent_deadlines"] = sent_deadlines
     # Rebuild on every scan, including failed scans with no episodes. Only
     # sent records delivery, so pre-streak snapshots can still recover.
     prior = previous.get("checker_streaks", {})
     if not isinstance(prior, dict):
         prior = {}
+    prior_relost = previous.get("relost_streaks", {})
+    if not isinstance(prior_relost, dict):
+        prior_relost = {}
+    prior_read_err = previous.get("read_error_streaks", {})
+    if not isinstance(prior_read_err, dict):
+        prior_read_err = {}
     active = {}
+    active_relost = {}
+    active_read_err = {}
     for code, reason in grid.get("errors", {}).items():
-        episode = code.partition(":")[2]
-        if episode and int(episode[2:]) <= previous["baseline"]:
-            continue
+        if code.startswith(("registry:", "receipt:")):
+            episode = code.partition(":")[2]
+            if re.fullmatch(r"ep[1-9][0-9]*", episode) and int(episode[2:]) <= previous["baseline"]:
+                continue
         key = "checker:" + code
-        count = prior.get(key, 0)
-        active[key] = 2 if type(count) is int and count >= 1 else 1
+        streak = _bump_streak(prior, active, key)
         issues.append(make_issue("produce:" + key, "produce", "Podcast 驗收器錯誤", reason))
-        if active[key] == 2 and not sent.get(key) and (preflight_enabled or not code.startswith("receipt:")):
+        if streak == 2 and not sent.get(key) and (preflight_enabled or not code.startswith("receipt:")):
             changes[key] = ("error", f"驗收器錯誤，{reason}")
     previous["checker_streaks"] = active
+    unregistered = grid.get("unregistered_today")
+    if isinstance(unregistered, str) and unregistered:
+        key = f"unregistered:{unregistered}"
+        msg = f"{unregistered} 今天沒有登記集數；停播請登記成 cancelled"
+        issues.append(make_issue("produce:" + key, "produce", "Podcast 登記表漏登", msg))
+        if not sent.get(key):
+            changes[key] = ("missing", msg)
     if not grid.get("episodes"):
-        return issues, changes
+        previous["relost_streaks"] = active_relost
+        previous["read_error_streaks"] = active_read_err
+        return issues, changes, deadlines
     for key, value in sent.items():
         if not preflight_enabled and key.startswith("checker:receipt:"):
             continue
@@ -4785,7 +4819,8 @@ def _produce_events(grid, previous, preflight_enabled=False):
             key = f"{episode}:{index}"
             before = sent.get(key)
             status = cell["status"]
-            if not cell["deadline"] or status not in ("missing", "late", "ok"):
+            cell_deadline = cell["deadline"]
+            if not cell_deadline or status not in ("missing", "late", "ok"):
                 continue
             title = f"{episode.upper()} 第 {index} 項 {cell['name']}"
             detail = _produce_detail(index, cell)
@@ -4793,15 +4828,34 @@ def _produce_events(grid, previous, preflight_enabled=False):
                 issues.append(make_issue("produce:" + key, "produce", title, detail))
             if index == "14" and not preflight_enabled:
                 continue
+            # Backfill legacy sent entries without sent_deadlines so upgrade never re-alerts.
+            if before and key not in sent_deadlines:
+                sent_deadlines[key] = cell_deadline
+            rescheduled = bool(before and status == "missing" and sent_deadlines.get(key) != cell_deadline)
+            read_err = status == "missing" and bool(cell.get("read_error"))
+            if read_err:
+                read_streak = _bump_streak(prior_read_err, active_read_err, key)
+            else:
+                read_streak = 0
             # A file first seen late can subsequently disappear. Report the
             # missing file once, even if the late alert was already delivered.
-            if (not before and status != "ok") or (status == "missing" and before in ("late", "late_restored")):
-                changes[key] = (status, f"{title} {detail}")
+            if (not before and status != "ok") or (status == "missing" and before == "late") or rescheduled:
+                if not read_err or read_streak == 2:
+                    changes[key] = (status, f"{title} {detail}")
+                    deadlines[key] = cell_deadline
+            elif status == "missing" and before in ("restored", "late_restored"):
+                relost_streak = _bump_streak(prior_relost, active_relost, key)
+                if relost_streak == 2 and (not read_err or read_streak == 2):
+                    changes[key] = (status, f"{title} {detail}")
+                    deadlines[key] = cell_deadline
             elif (before == "missing" and status in ("ok", "late")) or (before == "late" and status == "ok"):
                 suffix = "（逾期）" if status == "late" else ""
                 changes[key] = ("late_restored" if before == "late" else "restored",
                                 f"{title} 已補上{suffix} {detail}")
-    return issues, changes
+                deadlines[key] = cell_deadline
+    previous["relost_streaks"] = active_relost
+    previous["read_error_streaks"] = active_read_err
+    return issues, changes, deadlines
 
 
 def _produce_state(state_dir):
@@ -4816,6 +4870,9 @@ def _produce_state(state_dir):
             if (not isinstance(saved, dict) or type(saved.get("baseline")) is not int
                     or type(saved.get("generation", 0)) is not int
                     or not isinstance(saved.get("sent"), dict)
+                    or not isinstance(saved.get("sent_deadlines", {}), dict)
+                    or not isinstance(saved.get("relost_streaks", {}), dict)
+                    or not isinstance(saved.get("read_error_streaks", {}), dict)
                     or not isinstance(saved.get("first_receipts", {}), dict)
                     or not isinstance(saved.get("first_outputs", {}), dict)):
                 raise ValueError
@@ -4840,7 +4897,65 @@ def _produce_state(state_dir):
         writable = [state_dir / "produce-state-backup.json"]
     previous = max(snapshots, key=lambda s: s.get("generation", 0),
                    default={"baseline": PRODUCE_BASELINE, "sent": {}})
+    previous.setdefault("sent_deadlines", {})
     return previous, writable, faults
+
+
+def _save_produce_state(state_dir, writable, previous, faults):
+    saved_any = False
+    had_error = False
+    try:
+        state_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return False, True
+    for state_path in writable:
+        try:
+            if state_path.name in faults:
+                if not stat.S_ISREG(state_path.lstat().st_mode):
+                    continue
+                os.replace(state_path, state_path.with_suffix(f".{time.time_ns()}.bad"))
+            _save_json_state(state_path, previous)
+            saved_any = True
+        except OSError:
+            had_error = True
+    return saved_any, had_error
+
+
+def _deadman_marker_read(marker_path):
+    try:
+        data = read_regular_json(marker_path, 64 * 1024)
+        return data if isinstance(data, dict) else {}
+    except (FileNotFoundError, OSError, ValueError, RecursionError):
+        return {}
+
+
+def _deadman_dir_writable(deadman_dir):
+    try:
+        deadman_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with tempfile.TemporaryFile(dir=deadman_dir) as probe:
+            probe.write(b"ok")
+            probe.flush()
+        return True
+    except OSError:
+        return False
+
+
+def _save_deadman_marker(deadman_dir, marker_path, today):
+    try:
+        deadman_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd, temp = tempfile.mkstemp(prefix=f".{marker_path.name}-", dir=deadman_dir)
+        try:
+            os.chmod(temp, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write(json.dumps({"date": today}, ensure_ascii=False) + "\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temp, marker_path)
+        finally:
+            if os.path.exists(temp):
+                os.unlink(temp)
+    except OSError:
+        pass
 
 
 def _scan_failure(exc):
@@ -4862,9 +4977,12 @@ def _produce_watch(config, state_dir, now, check_only, no_notify, dispatch):
     report = {"path": str(path)}
     started = time.monotonic()
     previous, writable, faults = _produce_state(state_dir)
+    feed_root = str(expand_path(settings.get("drive_feed_root") or DRIVE_FEED_ROOT)) if isinstance(settings, dict) else str(expand_path(DRIVE_FEED_ROOT))
+    deadman_dir = expand_path(settings.get("deadman_state_dir") or DEADMAN_STATE_DIR) if isinstance(settings, dict) else expand_path(DEADMAN_STATE_DIR)
     try:
         grid = _run_scan(_produce_scan, PRODUCE_SCAN_SECONDS, root=PODCAST_ROOT, now=now,
-                         deadlines=settings.get("deadlines", {}), baseline=previous["baseline"])
+                         deadlines=settings.get("deadlines", {}), baseline=previous["baseline"],
+                         feed_root=feed_root)
         report["episodes"] = len(grid["episodes"])
         _record_first_outputs(grid, previous)
     except Exception as exc:
@@ -4883,13 +5001,38 @@ def _produce_watch(config, state_dir, now, check_only, no_notify, dispatch):
         report["error"] = "、".join(list(grid["errors"].values())[:5])
     report["elapsed_seconds"] = round(time.monotonic() - started, 3)
     preflight_enabled = isinstance(settings, dict) and settings.get("preflight_enabled") is True
-    issues, changes = _produce_events(grid, previous, preflight_enabled)
+    issues, changes, change_deadlines = _produce_events(grid, previous, preflight_enabled)
     report["issue_count"] = len(issues)
     report["telegram"] = "none"
     if check_only or no_notify:
         if changes:
             report["telegram"] = "suppressed"
         changes = {}
+
+    if not check_only:
+        # Test-write state before sending per-item alerts so a read-only state_dir never spams every round.
+        probe_state = dict(previous)
+        saved_ok, had_err = _save_produce_state(state_dir, writable, probe_state, faults)
+        if not saved_ok:
+            report["state_error"] = "無法儲存通知紀錄"
+            marker_path = deadman_dir / PRODUCE_STATE_ERROR_MARKER
+            today = now.astimezone(TAIPEI_TZ).date().isoformat()
+            if _deadman_marker_read(marker_path).get("date") != today and _deadman_dir_writable(deadman_dir):
+                if no_notify:
+                    report["telegram"] = "suppressed"
+                else:
+                    msg = "Podcast 產出巡檢（台北時間）\n通知紀錄存不進去，今天先不逐項通知"
+                    try:
+                        delivered, report["telegram"] = dispatch(msg)
+                    except Exception:
+                        delivered, report["telegram"] = False, "failed"
+                    if delivered and report["telegram"] == "sent":
+                        _save_deadman_marker(deadman_dir, marker_path, today)
+            elif no_notify:
+                report["telegram"] = "suppressed"
+            return report, issues
+        if had_err:
+            report["state_error"] = "無法儲存通知紀錄"
 
     # Only mark lines actually delivered. A long backlog continues next round.
     if changes:
@@ -4908,19 +5051,16 @@ def _produce_watch(config, state_dir, now, check_only, no_notify, dispatch):
             for key, value in batch.items():
                 if value is None:
                     previous["sent"].pop(key, None)
+                    previous["sent_deadlines"].pop(key, None)
                 else:
                     previous["sent"][key] = value
+                    if key in change_deadlines:
+                        previous["sent_deadlines"][key] = change_deadlines[key]
     if not check_only:
         previous["generation"] = previous.get("generation", 0) + 1
-        for state_path in writable:
-            try:
-                if state_path.name in faults:
-                    if not stat.S_ISREG(state_path.lstat().st_mode):
-                        continue
-                    os.replace(state_path, state_path.with_suffix(f".{time.time_ns()}.bad"))
-                _save_json_state(state_path, previous)
-            except OSError:
-                report["state_error"] = "無法儲存通知紀錄"
+        saved_ok, had_err = _save_produce_state(state_dir, writable, previous, faults)
+        if had_err or not saved_ok:
+            report["state_error"] = "無法儲存通知紀錄"
     return report, issues
 
 

@@ -1356,6 +1356,62 @@ class ProdCheckTests(unittest.TestCase):
         self.assertEqual(result["status"], "empty")
         self.assertIn("無法比對", result["detail"])
 
+    def test_prod_watch_reports_produce_check_delivery_and_state_errors(self):
+        for tg in ("failed", "HTTP_500_API_NOT_OK", "disabled", "env_missing"):
+            with self.subTest(telegram=tg):
+                write(self.paths["watch"], {"at_utc": NOW.isoformat(), "produce_check": {"telegram": tg}})
+                res = self.items()["prod-watch"]
+                self.assertEqual(res["status"], "log_error")
+                self.assertIn("產出巡檢的通知送不出去", res["detail"])
+        write(self.paths["watch"], {"at_utc": NOW.isoformat(), "produce_check": {"enabled": False}})
+        res = self.items()["prod-watch"]
+        self.assertEqual(res["status"], "log_error")
+        self.assertIn("產出巡檢被關掉", res["detail"])
+        write(self.paths["watch"], {"at_utc": NOW.isoformat(), "produce_check": {"state_error": "無法儲存通知紀錄"}})
+        res = self.items()["prod-watch"]
+        self.assertEqual(res["status"], "log_error")
+        self.assertIn("通知紀錄存不進去，會重複發", res["detail"])
+        for payload in (
+            {"at_utc": NOW.isoformat()},
+            {"at_utc": NOW.isoformat(), "produce_check": {}},
+            {"at_utc": NOW.isoformat(), "produce_check": {"telegram": "none"}},
+            {"at_utc": NOW.isoformat(), "produce_check": {"telegram": "sent"}},
+            {"at_utc": NOW.isoformat(), "produce_check": {"telegram": "suppressed"}},
+        ):
+            with self.subTest(ok_payload=payload):
+                write(self.paths["watch"], payload)
+                self.assertEqual(self.items()["prod-watch"]["status"], "ok")
+
+    def test_manual_installs_tracks_optional_deadman(self):
+        mapping = {c: (f, n) for c, f, n in check.MANUAL_INSTALLS}
+        self.assertIn("deadman", mapping)
+        self.assertEqual(mapping["deadman"], ("macmini/prod-watch", ("deadman.py",)))
+        self.assertIn("installed-deadman", check.PATHS)
+        # Shared dir exists (for mount) — deadman is still skipped when neither deadman.py nor plist exists.
+        self.assertEqual(self.paths["installed-deadman"], self.root / "installed-deadman")
+        self.paths["installed-deadman"] = self.paths["installed-mount"]
+        self.assertTrue(self.paths["installed-deadman"].exists())
+        res = self.manual()
+        self.assertEqual(res["status"], "ok")
+        self.assertIn("deadman 不適用", res["detail"])
+        # Plist present without deadman.py -> stale missing file.
+        plist = self.paths["launch_agents"] / check.DEADMAN_PLIST
+        plist.write_text("plist", encoding="utf-8")
+        res = self.manual()
+        self.assertEqual(res["status"], "stale")
+        self.assertIn("檔案不見：deadman", res["detail"])
+        # Matching deadman.py -> ok and not skipped.
+        self.install("deadman")
+        res = self.manual()
+        self.assertEqual(res["status"], "ok")
+        self.assertNotIn("deadman 不適用", res["detail"])
+        # One byte off -> stale naming deadman.
+        write(self.paths["installed-deadman"] / "deadman.py",
+              source_text("macmini/prod-watch/deadman.py").replace("synthetic", "Synthetic"))
+        res = self.manual()
+        self.assertEqual(res["status"], "stale")
+        self.assertIn("內容不同：deadman", res["detail"])
+
 
 if __name__ == "__main__":
     unittest.main()

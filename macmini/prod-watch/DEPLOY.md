@@ -135,12 +135,12 @@ git -C "$OPS_REPO" branch --contains "$COMMIT" | grep -q 'main' && echo ON_MAIN
   --target "$BOOT_DIR" --link "$RUNTIME_ROOT/current"
 
 /usr/bin/python3 -I -B "$RUNTIME_ROOT/current/prod_watch.py" \
-  --config "$RUNTIME_ROOT/config.json" --check
+  --config "$RUNTIME_ROOT/config.json" --check  # 只驗格式
 ```
 
-兩組測試應全綠。`--check` 成功時退出碼為 `0`，JSON 會顯示 `"mode": "health"`、`"ok": true`，並在 `skipped` 列出略過的項目。它只驗證程式啟動、設定檔讀取與格式，以及 `state_dir` 存取。程式會在該目錄試寫一個隨即刪除的暫存檔。首次執行若目錄尚未建立，改在上一層試寫。設定或目錄檢查失敗時退出碼為 `1`。
+兩組測試應全綠。`--check`（**只驗格式**）成功時退出碼為 `0`，JSON 會顯示 `"mode": "health"`、`"ok": true`，並在 `skipped` 列出略過的項目。它只驗證程式啟動、設定檔讀取與格式，以及 `state_dir` 存取；**不會抓出缺欄位等讓正式巡檢當掉的設定錯誤**。程式會在該目錄試寫一個隨即刪除的暫存檔。首次執行若目錄尚未建立，改在上一層試寫。設定或目錄檢查失敗時退出碼為 `1`。
 
-要驗收巡檢結果，請另跑同一指令並把 `--check` 改成 `--check-only`，確認 `telegram.env_exists` 與 `telegram.credentials_present` 均為 `true`，再查看 `disk`、`launchd`、`http`、`imap`。這會執行完整唯讀巡檢，可加 `--fail-on-issue` 讓發現異常時回傳 `1`。每 900 秒的例行巡檢照舊。
+**凡修改設定檔，一律用 `--check-only` 驗證**（可加 `--fail-on-issue`），確認 `telegram.env_exists` 與 `telegram.credentials_present` 均為 `true`，再查看 `disk`、`launchd`、`http`、`imap`。這會執行完整唯讀巡檢，不會寫入狀態或發送通知。每 900 秒的例行巡檢照舊。
 
 掛載與工具鏈手冊的 `prod-watch/prod_watch.py --check` 指向 CD 接管前的舊程式。驗收新版的掛載、服務與 HTTP 探針時，請改用以下指令。新版 `--check` 的 `ok` 只代表啟動檢查通過，搭配 `--fail-on-issue` 會回傳用法錯誤。
 
@@ -305,7 +305,8 @@ launchctl bootstrap "gui/$UID_NUM" "$PLIST"
    RUNTIME_ROOT=/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch
    TARGET="$RUNTIME_ROOT/releases/<prev_sha_or_bootstrap>"
    /usr/bin/python3 -I -B "$TARGET/release.py" activate --target "$TARGET" --link "$RUNTIME_ROOT/current"
-   /usr/bin/python3 -I -B "$RUNTIME_ROOT/current/prod_watch.py" --config "$RUNTIME_ROOT/config.json" --check
+   /usr/bin/python3 -I -B "$RUNTIME_ROOT/current/prod_watch.py" --config "$RUNTIME_ROOT/config.json" --check  # 只驗格式
+   /usr/bin/python3 -I -B "$RUNTIME_ROOT/current/prod_watch.py" --config "$RUNTIME_ROOT/config.json" --check-only
    ```
 
 ### 層級 B：退回 CD-1 前扁平版型（還原 plist 與舊路徑）
@@ -337,7 +338,7 @@ launchctl print "gui/$UID_NUM/com.jiucai.mac-disk-watch" | grep -E 'state =|last
 - `com.q002.mcp-bridge`：待確認是否列為正式服務的 `INTERNAL_APP`。
 - 第三方代理（Adobe、GoogleUpdater）。
 
-後續若停用或新增正式排程，請先經 `jcv-ops` 的 PR 審核更新 `macmini/prod-watch/config.json`；待程式碼經 CD 切換後，由 HA 比對 `current/config.default.json` 並更新 `/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/config.json`，無需改動 launchd plist。
+後續若停用或新增正式排程，請先經 `jcv-ops` 的 PR 審核更新 `macmini/prod-watch/config.json`；待程式碼經 CD 切換後，由 HA 比對 `current/config.default.json` 並更新 `/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/config.json`，改完一律執行 `--check-only` 驗證（`--check` 只驗格式，不會抓出缺欄位等正式跑當掉的問題），無需改動 launchd plist。
 
 > **備註**：此變更僅用於驗證 Shepherdr `agy-remote` 端到端流程（JO-8），不影響任何既有部署步驟與排程設定。
 
@@ -590,9 +591,79 @@ PY
 
 靜默期間不消耗通知。開啟後第一輪會彙報 EP83 起仍未解決的預檢缺件、遲到及已連續兩輪的收件核對錯誤，可能包含安裝前的集數。基準期 EP77–82 仍不通知。
 
-每輪在獨立子程序檢查 EP77 起到台北明天的實際產出，上限 60 秒加 2 秒回傳時間。正式根唯讀。外部設定未指定 `produce_check` 時預設啟用。期限表見 `produce_check.py` 的 `ITEMS`。`produce_check.deadlines` 採相對播出日的「日數 HH:MM」，可覆寫 `10`、`10_final`、`11`、`13`。若外部設定曾複製舊版預設值，換版時須核對並移除過時的覆寫。第 11 項看前一個週五那集資料夾裡的 `research-mainline-shadow-settlement.json`，由週五選股排程結算後寫入，時間用 `settled_at`，期限 19:15。前一週是 `MISSED_ISSUANCE`（沒有名單）時顯示不適用，因為那份記錄是週六漏發流程寫的，不能證明週五有結算。
+每輪在獨立子程序檢查 EP77 起到台北明天的實際產出，上限 60 秒加 2 秒回傳時間。正式根唯讀。外部設定未指定 `produce_check` 時預設啟用。期限表見 `produce_check.py` 的 `ITEMS`。`produce_check.deadlines` 採相對播出日的「日數 HH:MM」，可覆寫 `10`、`10_final`、`11`、`13`、`19`、`19_wed`、`19_fri`、`20`。若外部設定曾複製舊版預設值，換版時須核對並移除過時的覆寫。第 11 項看前一個週五所有非停播集數資料夾裡的 `research-mainline-shadow-settlement.json`，由週五選股排程結算後寫入，時間用 `settled_at`，期限 19:15；同一天兩集時每一集都要結算完成。前一週是 `MISSED_ISSUANCE`（沒有名單）時顯示不適用，因為那份記錄是週六漏發流程寫的，不能證明週五有結算。
 
+- 第 19、20 項「放料」獨立讀取內碟 `~/.local/state/jcv-podcast/drive-feed/`（不放寬原本 Podcast 正式根檢查；可用 `produce_check.drive_feed_root` 覆寫），檔名依播出日：週三 `state/YYYY-MM-DD-wed.json`（期限 17:00）、週五 `state/YYYY-MM-DD-fri-1.json`（17:00）與 `state/YYYY-MM-DD-fri-2.json`（19:15）。`status`、`upload.status` 皆為 `DONE`、`upload.verified_files` 非空、且 `preparation.episode` 相符才算送到；送達時間優先取 `runs/` 底下不跟隨捷徑的 `upload.readback_path` 內 `checked_at`（UTC 轉台北），讀不到則退回 state 檔修改時間。不查 17:20 研究主線放料；休市週五照查不關掉；不把檔案內容、Drive ID 或清單寫進通知、紀錄或測試。
+- 登記表 `status` 為 `cancelled` 的集數整集不查。週三、週五 12:00 起登記表若完全沒有當天播出日（含 `cancelled`），會通知「今天沒有登記集數；停播請登記成 cancelled」。
+- 內容門檻只擋空殼與標題檔（第 6、7 項不加內容門檻）；第 2 項採用 `late-start` 時 `captured_at` 須晚於播出日 13:30；第 9 項依 `preview-complete.json` 核對該集資料夾內的 `json`、`md` 實檔大小與 SHA。跨集同項 SHA 相同（第 6 項等共用／自有身分項除外）或 `.md` 首行寫別集集號均判缺件，不用日期猜舊檔。
+- 內容寫的時間比現在晚超過 5 分鐘會判缺件並註明「內容寫的時間在未來，不能當證據」；檔案或資料夾打不開（非找不到之 `OSError`）會顯示「檔案打不開，先查權限或外接碟」且連續兩輪才報；較舊收件記錄損壞但後面有完整版時改用後面那版。
 - `state_dir/grid.json` 以 `episodes.epN.cells` 儲存各項，路徑見報告的 `produce_check.path`。時間優先用產出內容，其次用 mtime。第 12 項看首份完整收稿。第 13 項的收件紀錄每輪重寫，驗過大小與 SHA 後用 `card-data.json` 的 mtime。第 14 項核對最新完整稿，版號、稿件 SHA 或收件期限改變就重新判定。收件紀錄每輪重寫，所以不比對預檢當時記下的收件紀錄 SHA。
 - 每集每格保留第一次在期限內合格的時間和 SHA，未到期仍顯示 `not_due`。改寫後在 `current` 列現檔資料。每輪重驗現檔，檔案遺失或已不合格仍報缺。基準期沒有準時證據、只剩過期的 mtime 或定稿時間時，列為 `undefined`，原因為「有檔案，時間無法確認」。有明確產出時間的遲到仍列為 `late`。
-- `produce-state.json` 保存首次驗到的產出證據、通知基準線及已送狀態。副本 `produce-state-backup.json` 與主檔取最新有效版本，單檔損壞時保留損壞檔、沿用另一份，仍會驗收並依錯誤種類和集號通知。EP82 以前含 EP82 不送舊缺口。缺件補上時只通知一次，超過 Telegram 長度的完整行留待下一輪。`--no-notify` 不消耗通知，`--check-only` 不寫檔。
+- `produce-state.json` 保存首次驗到的產出證據、通知基準線、已送狀態及報過的期限（`sent_deadlines`）。補上後再缺連續兩輪才重報；改期後若新期限已過仍缺會重報，舊狀態檔缺 `sent_deadlines` 會自動回填不重發。若先試寫狀態檔寫不進去，改在看門狗狀態夾（`~/Library/Logs/jcv-prod-watch-deadman/`）寫入外部記號並每天只送一則「通知紀錄存不進去，今天先不逐項通知」；兩邊都寫不進去則不送、僅留 `state_error`。副本 `produce-state-backup.json` 與主檔取最新有效版本，單檔損壞時保留損壞檔、沿用另一份，仍會驗收並依錯誤種類和集號通知。EP82 以前含 EP82 不送舊缺口。缺件補上時只通知一次，超過 Telegram 長度的完整行留待下一輪。`--no-notify` 不消耗通知，`--check-only` 不寫檔。
 - 驗收器逾時或出錯時，第一輪就記入 `grid.json` 的 `errors`。`checker_streaks` 按錯誤種類和集號計數，同一項連續兩輪才通知，計數最多記到 2。`--no-notify` 照常計數，`--check-only` 不留計數。只有 `sent` 已記錄發送成功的錯誤才會通知恢復，舊檔沒有計數也適用。
+
+---
+
+## 巡檢看門狗（deadman）安裝、讀回與退回（JO-60）
+
+> **注意**：`local.jcv.prod-watch-deadman` 是新的常駐排程，**須本人點頭同意才安裝與載入**。未獲同意前只合併程式與範本檔，不載入 plist。`ops_prod_check.py` 的 `manual-installs` 已將 `deadman` 列為選裝元件（`deadman.py` 與 plist 皆不存在時顯示不適用）。
+
+### 行為與隔離界線
+
+- 安裝在內碟 `$HOME/.local/libexec/jcv/deadman.py`（權限 `0755`），由 `/usr/bin/python3 -I -B` 每 900 秒執行（`RunAtLoad = true`）。
+- **不 import `prod_watch.py` 或 `produce_check.py`，也不讀外接碟 `/Volumes/JCV-Projects`**，避免主巡檢壞掉或外接碟卸載時跟著失效。
+- 讀取 `~/Library/Logs/jiucai-disk-watch/latest.json` 的 `at_utc`：檔案不存在、損壞、時間在未來超過 5 分鐘、或超過 45 分鐘未更新時發一則 Telegram；恢復時發一則「巡檢恢復」。同一次停擺只發一則，送失敗下一輪補送。
+- 剛開機（`kern.boottime`）或剛睡醒（`kern.waketime`）20 分鐘內不發。Telegram 憑證沿用 `~/.config/jcv/portfolio-dashboard/portfolio-runtime.env`，錯誤訊息與狀態檔不帶 token 或 chat id。狀態檔存於 `~/Library/Logs/jcv-prod-watch-deadman/state.json`（權限 `0600`，寫暫存再改名）。
+
+### 安裝步驟（本人點頭後執行）
+
+```sh
+OPS_REPO=/Volumes/JCV-Projects/app/jcv-ops
+DEST="$HOME/.local/libexec/jcv"
+LOG_DIR="$HOME/Library/Logs/jcv-prod-watch-deadman"
+PLIST="$HOME/Library/LaunchAgents/local.jcv.prod-watch-deadman.plist"
+
+# 1. 離線測試（只用本機假伺服器，不碰正式機）
+/usr/bin/python3 -I -B "$OPS_REPO/macmini/prod-watch/test_deadman.py" -v
+
+# 2. 安裝到內碟並先做唯讀檢查
+mkdir -p "$DEST" "$LOG_DIR"
+chmod 0755 "$DEST"
+chmod 0700 "$LOG_DIR"
+install -m 0755 "$OPS_REPO/macmini/prod-watch/deadman.py" "$DEST/deadman.py"
+/usr/bin/python3 -I -B "$DEST/deadman.py" --check-only
+
+# 3. 產生並驗證 plist，再載入排程
+sed "s|__HOME__|$HOME|g" "$OPS_REPO/macmini/prod-watch/local.jcv.prod-watch-deadman.plist" > "$PLIST"
+plutil -lint "$PLIST"
+launchctl bootstrap "gui/$(id -u)" "$PLIST"
+```
+
+### 讀回驗證
+
+```sh
+plutil -p "$HOME/Library/LaunchAgents/local.jcv.prod-watch-deadman.plist"
+launchctl print "gui/$(id -u)/local.jcv.prod-watch-deadman" | grep -E 'state =|runs =|last exit code =|run interval ='
+ls -la "$HOME/.local/libexec/jcv/deadman.py" "$HOME/Library/Logs/jcv-prod-watch-deadman/state.json"
+```
+
+確認：`last exit code = 0`、`state.json` 權限 `-rw-------`（`0600`）、`deadman.py` 與 repo `main` 一致（`ops_prod_check.py` 的 `manual-installs` 會比對）。
+
+### 退回步驟（卸載並移走兩個檔）
+
+```sh
+UID_NUM=$(id -u)
+LABEL=local.jcv.prod-watch-deadman
+PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+SCRIPT="$HOME/.local/libexec/jcv/deadman.py"
+BACKUP="$HOME/Library/Logs/jcv-prod-watch-deadman/rollback-$(date -u +%Y%m%dT%H%M%SZ)"
+
+mkdir -p "$BACKUP"
+launchctl bootout "gui/$UID_NUM/$LABEL" || true
+test -e "$PLIST" && mv "$PLIST" "$BACKUP/"
+test -e "$SCRIPT" && mv "$SCRIPT" "$BACKUP/"
+launchctl print "gui/$UID_NUM/$LABEL" >/dev/null 2>&1 && echo "STILL_LOADED" || echo "UNLOADED_OK"
+ls -la "$PLIST" "$SCRIPT" 2>&1 || true
+```
+
+確認：印出 `UNLOADED_OK`，兩個原路徑皆不存在；`ops_prod_check.py` 的 `manual-installs` 回到 `deadman 不適用（尚未安裝）`。
