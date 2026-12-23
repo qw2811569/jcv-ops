@@ -23,9 +23,38 @@ import ops_prod_check as check  # noqa: E402
 NOW = datetime.fromisoformat("2026-12-14T12:00:00+08:00")
 IDS = {"cd-puller", "prod-watch", "hygiene", "worker-stuck", "imap-backup", "imap-recovery-mount", "ssd-mount",
        "podcast-login", "ha-pending", "tool-cache", "transcripts", "main-ci-red", "deploy-drift",
-       "podcast-drive-login", "prod-schedule-paths", "drive-backup"}
+       "podcast-drive-login", "prod-schedule-paths", "drive-backup", "manual-installs"}
 RUN = "20261213T232000+0800-abcd1234"
-SHA = "a" * 40
+OLD_SHA = "b" * 40
+SOURCES = [f"{folder}/{name}" for _, folder, names in check.MANUAL_INSTALLS for name in names]
+# Set by setUpModule: a synthetic bare mirror and its only commit.
+MIRROR = SHA = None
+
+
+def source_text(path):
+    return f"# synthetic {path}\n"
+
+
+def setUpModule():
+    global MIRROR, SHA
+    base = HERE.parents[1] / ".tmp"
+    base.mkdir(exist_ok=True)
+    tmp = tempfile.TemporaryDirectory(dir=base)
+    unittest.addModuleCleanup(tmp.cleanup)
+    MIRROR = Path(tmp.name) / "mirror.git"
+    stream = "commit refs/remotes/cd/main\ncommitter test <test@example.com> 1 +0000\ndata 0\n"
+    for path in SOURCES:
+        text = source_text(path)
+        stream += f"M 100644 inline {path}\ndata {len(text)}\n{text}\n"
+
+    def git(*args, **kwargs):
+        env = {"PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
+        return subprocess.run(["/usr/bin/git", *args], check=True, capture_output=True, text=True,
+                              env=env, timeout=30, **kwargs).stdout.strip()
+
+    git("init", "-q", "--bare", str(MIRROR))
+    git(f"--git-dir={MIRROR}", "fast-import", "--quiet", input=stream)
+    SHA = git(f"--git-dir={MIRROR}", "rev-parse", "refs/remotes/cd/main")
 
 
 def write(path, data, at=NOW):
@@ -81,6 +110,20 @@ class ProdCheckTests(unittest.TestCase):
             (p["launch_agents"] / "local.jcv.sample.plist").write_bytes(sample_plist)
         if "drive_backup" in p:
             write(p["drive_backup"], {"finished_at": NOW.isoformat(), "ok": True})
+        p["cd_mirror"] = MIRROR
+        # An older release with the same contents is still up to date.
+        p["installed-cd-puller"].symlink_to(self.root / "releases/cd-puller" / OLD_SHA)
+        # Not installed until its runtime directory exists.
+        p["installed-drive-backup"] = self.root / "drive-backup-runtime/current"
+        for component, _, _ in check.MANUAL_INSTALLS:
+            if component != "drive-backup":
+                self.install(component)
+
+    def install(self, component):
+        folder, names = next((f, n) for c, f, n in check.MANUAL_INSTALLS if c == component)
+        directory = Path(os.path.realpath(self.paths["installed-" + component]))
+        for name in names:
+            write(directory / name, source_text(f"{folder}/{name}"))
 
     def items(self, now=NOW):
         return {i["id"]: i for i in check.report(self.paths, now)["items"]}
@@ -259,6 +302,63 @@ class ProdCheckTests(unittest.TestCase):
             with self.subTest(name):
                 self.cd_run(*args, **extra)
                 self.assertIn("換版收據異常 jcv-ops", self.items()["cd-puller"]["detail"])
+
+    def cd_log(self, *runs):
+        write(self.paths["cd_log"], "".join(json.dumps(run) + "\n" for run in runs))
+
+    def gate(self, name, at, sha):
+        write(self.paths["receipts"] / f"{name}.json",
+              dict(repo="org/jcv-ops", at_utc=at, sha=sha, outcome="MANUAL_GATE"))
+
+    def test_receipt_repo_gate_stays_cleared_whatever_later_runs_say(self):
+        self.gate("gate", "2026-12-14T02:38:21Z", "c" * 40)
+        passed = {"at_utc": "2026-12-14T02:50:00Z", "ok": True, "repos": [{"repo": "org/jcv-ops", "status": "NO_CHANGE"}]}
+        for status, repos in (
+            ("WAIT_CI", None),
+            ("WAIT_WINDOW", None),
+            ("GIT_LS_REMOTE_FAILED", None),
+            ("GIT_FETCH_FAILED", None),
+            ("LOCK_BUSY", []),
+        ):
+            with self.subTest(status):
+                later = [{"repo": "org/jcv-ops", "status": status}] if repos is None else repos
+                self.cd_log(passed, *({"at_utc": f"2026-12-14T03:{m}:00Z", "ok": True, "status": status, "repos": later}
+                                      for m in (30, 45)))
+                self.assertEqual(self.items()["cd-puller"]["status"], "ok")
+        # A failed last run is an alert of its own, but does not bring the gate back.
+        self.cd_log(passed, {"at_utc": "2026-12-14T03:45:00Z", "ok": False, "status": "SSD_PREFLIGHT_FAILED", "repos": []})
+        cd = self.items()["cd-puller"]
+        self.assertEqual(cd["status"], "stale")
+        self.assertNotIn("換版收據異常", cd["detail"])
+
+    def test_receipt_new_gate_after_a_cleared_one_still_alerts(self):
+        self.gate("a", "2026-12-14T02:38:21Z", "c" * 40)
+        passed = {"at_utc": "2026-12-14T02:50:00Z", "ok": True, "repos": [{"repo": "org/jcv-ops", "status": "NO_CHANGE"}]}
+        waiting = {"at_utc": "2026-12-14T03:45:00Z", "ok": True, "repos": [{"repo": "org/jcv-ops", "status": "MANUAL_GATE"}]}
+        self.cd_log(passed, waiting)
+        self.assertEqual(self.items()["cd-puller"]["status"], "ok")
+        self.gate("b", "2026-12-14T03:30:00Z", "d" * 40)
+        self.assertIn("換版收據異常 jcv-ops", self.items()["cd-puller"]["detail"])
+
+    def test_receipt_repo_gate_cleared_by_deploy_stays_cleared_after_a_component_failure(self):
+        receipts = self.paths["receipts"]
+        self.gate("gate", "2026-12-14T02:38:21Z", "c" * 40)
+        write(receipts / "ok.json", dict(repo="org/jcv-ops", component="ha-pending",
+                                         at_utc="2026-12-14T03:00:00Z", outcome="DEPLOYED"))
+        write(receipts / "bad.json", dict(repo="org/jcv-ops", component="prod-watch",
+                                          at_utc="2026-12-14T03:15:00Z", outcome="FAILED"))
+        self.assertEqual(check.receipt_errors(receipts, NOW - timedelta(days=7), NOW), ["換版收據異常 prod-watch"])
+
+    def test_receipt_repo_gate_cleared_when_state_says_its_commit_completed(self):
+        # A run started by hand completes the commit without a line in the log.
+        self.gate("older", "2026-12-14T02:00:00Z", "c" * 40)
+        self.gate("gate", "2026-12-14T02:38:21Z", SHA)
+        self.assertEqual(self.items()["cd-puller"]["status"], "ok")
+        self.gate("newer", "2026-12-14T03:30:00Z", "d" * 40)
+        self.assertIn("換版收據異常 jcv-ops", self.items()["cd-puller"]["detail"])
+        (self.paths["receipts"] / "newer.json").unlink()
+        write(self.paths["cd_state"], {"repos": {"other/jcv-ops": {"last_completed_sha": SHA}, "org/jcv-ops": None}})
+        self.assertIn("換版收據異常 jcv-ops", self.items()["cd-puller"]["detail"])
 
     def test_receipt_later_run_does_not_hide_component_failure(self):
         write(self.paths["receipts"] / "bad.json",
@@ -831,6 +931,119 @@ class ProdCheckTests(unittest.TestCase):
         self.assertEqual(check.drive_backup_check(rec, la, NOW)["status"], "empty")
         write(rec, {"result": "running", "ok": False, "started_at": (NOW + timedelta(minutes=6)).isoformat()})
         self.assertEqual(check.drive_backup_check(rec, la, NOW)["status"], "log_error")
+
+    def manual(self):
+        return self.items()["manual-installs"]
+
+    def test_manual_installs_match_the_completed_commit(self):
+        result = self.manual()
+        self.assertEqual(result["status"], "ok")
+        self.assertIn(SHA[:7], result["detail"])
+        self.assertIn("drive-backup 不適用", result["detail"])
+        self.install("drive-backup")
+        result = self.manual()
+        self.assertEqual(result["status"], "ok")
+        self.assertNotIn("不適用", result["detail"])
+
+    def test_manual_installs_one_byte_off_names_the_component(self):
+        self.install("drive-backup")
+        for component, folder, names in check.MANUAL_INSTALLS:
+            for name in names:
+                with self.subTest(component=component, name=name):
+                    text = source_text(f"{folder}/{name}")
+                    # Same length, so the size alone cannot reveal it.
+                    write(self.paths["installed-" + component] / name, text.replace("synthetic", "Synthetic"))
+                    result = self.manual()
+                    self.assertEqual(result["status"], "stale")
+                    self.assertIn("內容不同：" + component, result["detail"])
+                    self.assertIn(SHA[:7], result["detail"])
+                    self.assertNotIn("ynthetic", result["detail"])
+                    for other, _, _ in check.MANUAL_INSTALLS:
+                        if other != component:
+                            self.assertNotIn(other, result["detail"])
+                    self.install(component)
+        self.assertEqual(self.manual()["status"], "ok")
+
+    def test_manual_installs_show_the_installed_version_when_known(self):
+        write(self.paths["installed-cd-puller"] / "cd_puller.py", "changed")
+        write(self.paths["installed-imap-backup"] / "macos-backup.py", "changed")
+        detail = self.manual()["detail"]
+        self.assertIn(f"cd-puller（裝的是 {OLD_SHA[:7]}，cd_puller.py）、imap-backup", detail)
+
+    def test_manual_installs_report_every_component_within_the_detail_limit(self):
+        self.install("drive-backup")
+        for component, _, names in check.MANUAL_INSTALLS:
+            for name in names:
+                write(self.paths["installed-" + component] / name, "changed")
+        result = self.manual()
+        self.assertEqual(result["status"], "stale")
+        self.assertLess(len(result["detail"]), 200)
+        for component, _, _ in check.MANUAL_INSTALLS:
+            self.assertIn(component, result["detail"])
+
+    def test_manual_installs_missing_files(self):
+        script = self.paths["installed-mount"] / "mount-jcv-projects.sh"
+        script.unlink()
+        self.assertIn("檔案不見：mount", self.manual()["detail"])
+        self.assertEqual(self.manual()["status"], "stale")
+        # A link to a matching file is not a copied program.
+        write(self.root / "elsewhere", source_text("macmini/mount/mount-jcv-projects.sh"))
+        script.symlink_to(self.root / "elsewhere")
+        self.assertIn("檔案不見：mount", self.manual()["detail"])
+        script.unlink()
+        self.install("mount")
+        # Only a component that was never installed may be absent altogether.
+        self.paths["installed-cd-puller"].unlink()
+        result = self.manual()
+        self.assertEqual(result["status"], "stale")
+        self.assertIn("檔案不見：cd-puller", result["detail"])
+        self.assertIn("4 檔", result["detail"])
+        self.paths["installed-cd-puller"].symlink_to(self.root / "releases/cd-puller" / OLD_SHA)
+        self.assertEqual(self.manual()["status"], "ok")
+        self.paths["installed-drive-backup"].parent.mkdir()
+        self.assertIn("檔案不見：drive-backup", self.manual()["detail"])
+
+    def test_manual_installs_cannot_compare_is_never_ok_and_keeps_other_items(self):
+        before = self.items()
+        empty = self.root / "empty.git"
+        empty.mkdir()
+        slow = self.root / "slow-git"
+        write(slow, "#!/bin/sh\nexec sleep 30\n")
+        slow.chmod(0o755)
+        broken = self.root / "broken-git"
+        write(broken, "#!/bin/sh\nexit 0\n")
+        broken.chmod(0o755)
+        for name, mirror, sha, git in (
+            ("no mirror", self.root / "absent.git", SHA, check.GIT),
+            ("not a repository", empty, SHA, check.GIT),
+            ("unknown commit", MIRROR, "e" * 40, check.GIT),
+            ("no completed commit", MIRROR, None, check.GIT),
+            ("not a commit id", MIRROR, "HEAD", check.GIT),
+            ("git timeout", MIRROR, SHA, str(slow)),
+            ("no git", MIRROR, SHA, str(self.root / "absent-git")),
+            ("no output", MIRROR, SHA, str(broken)),
+        ):
+            with self.subTest(name), patch.object(check, "GIT", git), patch.object(
+                    check, "GIT_TIMEOUT", 0.3 if name == "git timeout" else check.GIT_TIMEOUT):
+                self.paths["cd_mirror"] = mirror
+                write(self.paths["cd_state"], {"repos": {"org/jcv-ops": {"last_completed_sha": sha}}})
+                after = self.items()
+                self.assertEqual(after["manual-installs"]["status"], "empty")
+                self.assertIn("無法比對", after["manual-installs"]["detail"])
+                self.assertEqual({k: v["status"] for k, v in after.items() if k != "manual-installs"},
+                                 {k: v["status"] for k, v in before.items() if k != "manual-installs"})
+        self.paths["cd_mirror"] = self.root / "absent.git"
+        self.assertIn("無法比對", self.assert_contract(self.cli())["manual-installs"]["detail"])
+
+    def test_manual_installs_ignore_the_callers_git_settings(self):
+        write(self.root / ".gitconfig", "[broken")
+        with patch.dict(os.environ, {"HOME": str(self.root), "GIT_DIR": str(self.root / "absent.git"),
+                                     "GIT_CONFIG_GLOBAL": str(self.root / ".gitconfig")}):
+            self.assertEqual(self.manual()["status"], "ok")
+
+    def test_manual_installs_sources_exist_in_this_repo(self):
+        for path in SOURCES:
+            self.assertTrue((HERE.parents[1] / path).is_file(), path)
 
 
 if __name__ == "__main__":

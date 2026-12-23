@@ -77,6 +77,10 @@ stdout 回傳一個 `jcv.prod-check/v1` JSON。檢查完成回傳 0，異常看�
 
 `drive-backup` 檢查 `~/Library/Logs/jcv-drive-backup/last.json` 與 `~/Library/LaunchAgents/local.jcv.drive-backup.plist`。兩者都不存在時回報 `ok` 並註明「不適用（尚未安裝）」；排程已裝但缺收據或收據異常／非一般檔案列為 `empty`；`result` 為 `running` 且開始超過 6 小時（可能中斷或卡住）列為 `log_error`，6 小時內列為 `ok`；收據時間位於未來超過 5 分鐘或 `ok` 非 `true` 列為 `log_error`；超過 8 天未成功備份列為 `stale`。
 
+`cd-puller` 檢查近 7 天收據時，repo 級閘門一旦被證明通過就持久解除，不會因後續輪次出現 `WAIT_CI`、`WAIT_WINDOW`、`LOCK_BUSY` 或連線失敗而重報。解除證據包含：（1）`cd-puller.log` 任一有效輪次對同 repo 回報 `NO_CHANGE` 或 `NO_MATCHING_COMPONENTS`（須 `ok` 為 `true`、非 `dry_run`、時間未超前超過 5 分鐘，且嚴格晚於閘門，同一秒算閘門贏）；（2）同 repo 任一張嚴格晚於閘門的 `DEPLOYED` 或 `NO_CHANGE` 收據；（3）`state.json` 同 repo 的 `last_completed_sha` 等於該 repo 級 `MANUAL_GATE` 收據的 `sha`（補齊手動執行未寫入 log 的情境）。較晚出現的新閘門仍照常回報。
+
+`manual-installs` 離線呼叫單一 `/usr/bin/git`（逾時 10 秒、`protocol.allow=never`、不讀使用者 git 設定）從 CD bare mirror（`/Volumes/JCV-Projects/runtime/_cd/mirrors/qw2811569__jcv-ops.git`）讀取 `state.json` 中 `last_completed_sha` 對應版本的檔案，逐 byte 比對不走自動換版、採逐檔原樣複製的人工安裝程式：`cd-puller`（4 檔）、`imap-backup`（`macos-backup.py`）、`mount`（`mount-jcv-projects.sh`）、`tool-cache`（`tool-cache.zsh`）、`worker-tmpdir`（`worker-tmpdir.zsh`）與 `drive-backup`（`drive_backup.py`，其 runtime 目錄不存在時顯示「不適用（尚未安裝）」）。全部相同列為 `ok`；內容不同、檔案不見或無法讀取列為 `stale`（不設寬限時間，直接顯示「放行後待安裝，或已先裝待放行」，僅列元件、檔名與已知短 SHA，不印檔案內容）；缺少有效 SHA、讀不到 mirror、commit 不存在或 git 逾時列為 `empty`（無法比對），不影響其他項目。不列入比對的項目：安裝後會被改寫的設定檔與 `~/.zshenv` 標記區段、main 無對應檔的 `macmini/toolchains` Node 工具鏈，以及三份排程 plist（`cd-puller`、`imap-backup`、`drive-backup`；複製檔案本身不等於重新載入 launchd，且實測正式機的 `cd-puller`、`imap-backup` plist 與 main 邏輯內容相同但因格式轉換造成位元組不同，逐 byte 比對會誤報）。
+
 **離線測試警告**　`--paths` 未指定的鍵會讀取正式路徑。測試時務必傳入涵蓋 `PATHS` 全部鍵的 JSON 物件或 JSON 檔案。
 可用 `--now` 固定 ISO 時間，省略時區時採台北時間。
 
