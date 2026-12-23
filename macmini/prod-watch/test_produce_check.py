@@ -707,6 +707,8 @@ class GridTests(unittest.TestCase):
             doc = self.holiday_postclose()
             doc["market_delta"]["before_as_of"] = before
             doc["market_delta"]["after_as_of"] = after
+            if label == "equal_air_date":
+                doc["required_rechecks"] = [doc["required_rechecks"][0].replace("截至 2026-12-24，", "截至 2026-12-25，")]
             cases.append((label, doc, bad_holiday))
 
         for label, sessions in (("non_empty_sessions", ["2026-12-25(Fri)"]), ("null_sessions", None)):
