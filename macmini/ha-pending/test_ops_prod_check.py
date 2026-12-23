@@ -820,6 +820,17 @@ class ProdCheckTests(unittest.TestCase):
         plist_path.unlink()
         write(rec, {"finished_at": (NOW - timedelta(days=9)).isoformat(), "ok": True})
         self.assertEqual(check.drive_backup_check(rec, la, NOW)["status"], "stale")
+        # Running receipt: <= 6h -> ok; > 6h -> log_error; missing/future started_at -> empty/log_error
+        write(rec, {"result": "running", "ok": False, "started_at": (NOW - timedelta(hours=1)).isoformat()})
+        self.assertEqual(check.drive_backup_check(rec, la, NOW)["status"], "ok")
+        write(rec, {"result": "running", "ok": False, "started_at": (NOW - timedelta(hours=6)).isoformat()})
+        self.assertEqual(check.drive_backup_check(rec, la, NOW)["status"], "ok")
+        write(rec, {"result": "running", "ok": False, "started_at": (NOW - timedelta(hours=6, seconds=1)).isoformat()})
+        self.assertEqual(check.drive_backup_check(rec, la, NOW)["status"], "log_error")
+        write(rec, {"result": "running", "ok": False})
+        self.assertEqual(check.drive_backup_check(rec, la, NOW)["status"], "empty")
+        write(rec, {"result": "running", "ok": False, "started_at": (NOW + timedelta(minutes=6)).isoformat()})
+        self.assertEqual(check.drive_backup_check(rec, la, NOW)["status"], "log_error")
 
 
 if __name__ == "__main__":

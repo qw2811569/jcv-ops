@@ -41,8 +41,37 @@
    - 如果實測發現 Google 雲端硬碟桌面版的狀態欄位與預期不同，先記下來回報修正，再啟用每週排程。
 6. 檢查收據是否寫入且 `"ok": true`、每包 `"uploaded": true`：
    `cat "$HOME/Library/Logs/jcv-drive-backup/last.json"`
-7. 用一份小設定檔經 `launchctl kickstart` 跑一次，證明排程環境讀得到外接碟、也寫得進 Google 雲端硬碟資料夾：
-   `launchctl kickstart -k "gui/$(id -u)/local.jcv.drive-backup"`
+7. 建立獨立的冒煙測試設定檔（**使用另一個雲端測試資料夾與另一個收據路徑，不可覆蓋正式設定與 `last.json`**）：
+   ```json
+   {
+     "destination": "/Users/<USER>/Library/CloudStorage/GoogleDrive-<ACCOUNT>/我的雲端硬碟/jcv-backups-smoke",
+     "staging_dir": "/Volumes/JCV-Projects/cache/drive-backup-smoke",
+     "receipt_path": "~/Library/Logs/jcv-drive-backup/smoke-last.json",
+     "internal_disk_path": "/",
+     "external_disk_path": "/Volumes/JCV-Projects",
+     "min_internal_gib": 15,
+     "min_external_gib": 10,
+     "keep_backups": 4,
+     "upload_timeout_sec": 600,
+     "upload_poll_sec": 5,
+     "packages": [
+       {
+         "name": "smoke",
+         "base": "/Volumes/JCV-Projects",
+         "paths": ["tools/WORKFLOW.md"],
+         "exclude": []
+       }
+     ]
+   }
+   ```
+   存成 `$HOME/.config/jcv/drive-backup/smoke-config.json`（權限 `0600`），暫時把 plist 的 `--config` 指向它，先執行下列指令安裝並載入排程（`bootstrap` 必須在 `kickstart` 之前）：
+   ```sh
+   cp /Volumes/JCV-Projects/app/jcv-ops/macmini/drive-backup/local.jcv.drive-backup.plist "$HOME/Library/LaunchAgents/local.jcv.drive-backup.plist"
+   plutil -lint "$HOME/Library/LaunchAgents/local.jcv.drive-backup.plist"
+   launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/local.jcv.drive-backup.plist"
+   launchctl kickstart -k "gui/$(id -u)/local.jcv.drive-backup"
+   ```
+   確認 `$HOME/Library/Logs/jcv-drive-backup/smoke-last.json` 出現 `"ok": true` 且 `jcv-backups-smoke/` 收到備份後，立即將 plist `--config` 改回正式 `config.json` 並重新 `bootout` + `bootstrap`（若還原驗證未完成，先 `bootout` 卸載排程）。
 8. 把**每一包**都從雲端硬碟下載回來，解開並逐檔比對 `.manifest.json`（含三個 `.bundle` 各自的 `git clone` 還原驗證）。
 
 ## 備份行為說明
@@ -52,7 +81,7 @@
 - **還原方式**：使用 `tar -xzf` 解開 `tar.gz`。
 - **`git bundle` 範圍**：`live-edit` 包收的是三個程式庫的完整 Git 歷史，**不套用**檔名排除規則與憑證內容掃描。
 
-## 三、安裝每週日 09:00 自動排程（還原驗證通過後再做）
+## 三、安裝每週日 09:00 自動排程（bootstrap 須在 kickstart 之前）
 
 1. 複製 plist 到使用者排程目錄：
    `cp /Volumes/JCV-Projects/app/jcv-ops/macmini/drive-backup/local.jcv.drive-backup.plist "$HOME/Library/LaunchAgents/local.jcv.drive-backup.plist"`

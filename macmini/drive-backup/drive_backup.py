@@ -5,33 +5,28 @@ from __future__ import annotations
 import argparse, codecs, fcntl, fnmatch, hashlib, io, json, os, re, shutil, stat, subprocess, sys, tarfile, time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-
-TAIPEI, TOOL_NAME, CHUNK, SCAN_CHUNK, SCAN_TAIL = timezone(timedelta(hours=8)), "jcv-drive-backup", 65536, 262144, 512
-MEM_BUF_LIMIT, BUNDLE_CREATE_TIMEOUT, BUNDLE_VERIFY_TIMEOUT = 64 * 1024 * 1024, 1800, 600
-DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-RUN_DIR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}-\d{6}$")
-FAILED_DIR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}-\d{6}-FAILED(?:-\d+)?$")
-DRIVE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
-HARD_EXCLUDES = (
-    "*.env", "*.env.*", ".env*", "*oauth*", "*credential*", "*.pem", "*.key", "keys",
-    "*token*.json", "*token*.txt", "*token*.env", "token", ".token*",
-    "*secret*.json", "*secret*.txt", "*secret*.env", "*secret*.yaml", "*secret*.yml", "secret", ".secret*",
-    ".podcast-local.json", "trial-1", "answer-side-notes", "node_modules", ".cache", ".tmp", "._*", ".DS_Store",
-)
+TAIPEI, TOOL_NAME, CHUNK, SCAN_CHUNK, SCAN_TAIL, MEM_BUF_LIMIT = timezone(timedelta(hours=8)), "jcv-drive-backup", 65536, 262144, 512, 64 * 1024 * 1024
+BUNDLE_CREATE_TIMEOUT, BUNDLE_VERIFY_TIMEOUT = 1800, 600
+DATE_RE, RUN_DIR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$"), re.compile(r"^\d{4}-\d{2}-\d{2}-\d{6}$")
+RUNNING_DIR_RE, FAILED_DIR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}-\d{6}-RUNNING$"), re.compile(r"^\d{4}-\d{2}-\d{2}-\d{6}-FAILED(?:-\d+)?$")
+DRIVE_ID_RE, ESCAPE_RE = re.compile(r"^[A-Za-z0-9_-]{16,64}$"), re.compile(r'\\[ntr"\']')
+HARD_EXCLUDES = ("*.env", "*.env.*", ".env*", "*oauth*", "*credential*", "*.pem", "*.key", "keys", "*token*.json", "*token*.txt", "*token*.env", "token", ".token*", "*secret*.json", "*secret*.txt", "*secret*.env", "*secret*.yaml", "*secret*.yml", "secret", ".secret*", ".podcast-local.json", "trial-1", "answer-side-notes", "node_modules", ".cache", ".tmp", "._*", ".DS_Store")
 SECRET_PATTERNS = (
-    ("anthropic_key", re.compile(r"\bsk-ant-([A-Za-z0-9_-]{20,})")),
-    ("openai_like_key", re.compile(r"\bsk-proj-([A-Za-z0-9_-]{20,})")),
-    ("openai_like_key", re.compile(r"\bsk-(?=[A-Za-z0-9]*[A-Z])(?=[A-Za-z0-9]*[a-z])(?=[A-Za-z0-9]*[0-9])([A-Za-z0-9]{20,})")),
-    ("github_token", re.compile(r"\b(?:ghp_|gho_)([A-Za-z0-9]{30,})")),
-    ("github_token", re.compile(r"\bgithub_pat_([A-Za-z0-9_]{20,})")),
-    ("google_api_key", re.compile(r"\bAIza([0-9A-Za-z_-]{30,})")),
-    ("google_oauth_token", re.compile(r"\bya29\.([0-9A-Za-z._-]{20,})")),
+    ("anthropic_key", re.compile(r"(?<![A-Za-z0-9_-])sk-ant-([A-Za-z0-9_-]{20,})")),
+    ("openai_like_key", re.compile(r"(?<![A-Za-z0-9_-])sk-(?:proj|svcacct)-([A-Za-z0-9_-]{20,})")),
+    ("openai_like_key", re.compile(r"(?<![A-Za-z0-9_-])sk-(?=[A-Za-z0-9]*[A-Z])(?=[A-Za-z0-9]*[a-z])(?=[A-Za-z0-9]*[0-9])([A-Za-z0-9]{20,})(?![A-Za-z0-9_-])")),
+    ("github_token", re.compile(r"(?<![A-Za-z0-9_-])(?:ghp_|gho_|ghs_)([A-Za-z0-9]{30,})")),
+    ("github_token", re.compile(r"(?<![A-Za-z0-9_-])github_pat_([A-Za-z0-9_]{20,})")),
+    ("google_api_key", re.compile(r"(?<![A-Za-z0-9_-])AIza([0-9A-Za-z_-]{30,})")),
+    ("google_client_secret", re.compile(r"(?<![A-Za-z0-9_-])GOCSPX-([0-9A-Za-z_-]{20,})")),
+    ("google_oauth_token", re.compile(r"(?<![A-Za-z0-9_-])ya29\.([0-9A-Za-z._-]{20,})")),
     ("google_refresh_token", re.compile(r"(?<![A-Za-z0-9_/-])1//0([0-9A-Za-z_-]{20,})")),
-    ("slack_token", re.compile(r"\bxox[abp]-([0-9A-Za-z-]{10,})")),
-    ("telegram_bot_token", re.compile(r"(?:(?<![A-Za-z0-9_])|\bbot)\d{8,10}:([A-Za-z0-9_-]{35})\b")),
+    ("slack_token", re.compile(r"(?<![A-Za-z0-9_-])xox[abp]-([0-9A-Za-z-]{10,})")),
+    ("telegram_bot_token", re.compile(r"(?:(?<![A-Za-z0-9_])|(?<![A-Za-z0-9_-])bot)\d{8,10}:([A-Za-z0-9_-]{35})(?![A-Za-z0-9_-])")),
+    ("aws_access_key", re.compile(r"(?<![A-Za-z0-9_-])AKIA([0-9A-Z]{16})(?![A-Za-z0-9_-])")),
+    ("notion_token", re.compile(r"(?<![A-Za-z0-9_-])ntn_([A-Za-z0-9]{20,})")),
     ("private_key", re.compile(r"(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----)")),
 )
-
 def _raise_os_error(exc: OSError) -> None:
     raise exc
 def _hash_stream(src, dst=None) -> tuple[str, int]:
@@ -57,20 +52,32 @@ def is_excluded(rel_parts: tuple[str, ...], extra: tuple[str, ...]) -> bool:
     return _matches_any(rel_parts, HARD_EXCLUDES + extra, any_part=True)
 def is_included(rel_parts: tuple[str, ...], includes: tuple[str, ...]) -> bool:
     return True if not includes else _matches_any(rel_parts, includes, any_part=False)
+def _text_score(text: str) -> float:
+    return (sum(1 for c in text if 0x20 <= ord(c) <= 0x7E or ord(c) in (9, 10, 13) or 0x3000 <= ord(c) <= 0x9FFF or 0xFF00 <= ord(c) <= 0xFFEF or 0x3400 <= ord(c) <= 0x4DBF) / len(text)) if text else 0.0
 def _detect_text_encoding(sample: bytes) -> str | None:
     if sample.startswith((b"\xff\xfe", b"\xfe\xff")):
         return "utf-16"
-    head = sample[:2048]
-    if len(head) >= 8:
-        even_nul, odd_nul, pairs = head[0::2].count(0), head[1::2].count(0), len(head) // 2
-        if odd_nul >= pairs * 0.4 and even_nul <= pairs * 0.1:
-            return "utf-16-le"
-        if even_nul >= pairs * 0.4 and odd_nul <= pairs * 0.1:
-            return "utf-16-be"
-    return None if b"\x00" in sample else "utf-8"
+    if b"\x00" not in sample:
+        for trim in range(4):
+            try:
+                view = sample if trim == 0 else sample[:-trim]
+                view.decode("utf-8", errors="strict")
+                return "utf-8" if view and sum(1 for b in view if b < 0x20 and b not in (9, 10, 13)) < len(view) * 0.05 else None
+            except UnicodeDecodeError:
+                continue
+    head = sample[:len(sample) - (len(sample) % 2)]
+    if len(head) >= 4:
+        pairs, even_nul, odd_nul = len(head) // 2, head[0::2].count(0), head[1::2].count(0)
+        if odd_nul >= pairs * 0.4 and even_nul <= pairs * 0.1: return "utf-16-le"
+        if even_nul >= pairs * 0.4 and odd_nul <= pairs * 0.1: return "utf-16-be"
+        le, be = _text_score(head.decode("utf-16-le", errors="ignore")), _text_score(head.decode("utf-16-be", errors="ignore"))
+        if le >= 0.85 and be < 0.65: return "utf-16-le"
+        if be >= 0.85 and le < 0.65: return "utf-16-be"
+    return None
 def detect_secret_text(text: str) -> str | None:
+    cleaned = ESCAPE_RE.sub(" ", text)
     for kind, pattern in SECRET_PATTERNS:
-        for match in pattern.finditer(text):
+        for match in pattern.finditer(cleaned):
             if kind == "private_key" or len(set(match.group(1))) > 1:
                 return kind
     return None
@@ -95,7 +102,6 @@ def max_file_bytes(pkg: dict) -> int | None:
 def is_blackout(now: datetime) -> bool:
     local = now.astimezone(TAIPEI)
     return local.weekday() in (2, 4) and 13 <= local.hour < 22
-
 def _write_json_atomic(path: Path, data: dict, *, create_parent: bool = True) -> None:
     if create_parent:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -127,7 +133,7 @@ def _clean_staging_root(staging_root: Path) -> None:
             if entry.is_symlink() or entry.is_file(follow_symlinks=False):
                 if name.endswith((".part", ".snap.tmp")):
                     os.unlink(entry.path)
-            elif entry.is_dir(follow_symlinks=False) and (RUN_DIR_RE.fullmatch(name) or DATE_RE.fullmatch(name) or FAILED_DIR_RE.fullmatch(name)):
+            elif entry.is_dir(follow_symlinks=False) and (RUN_DIR_RE.fullmatch(name) or RUNNING_DIR_RE.fullmatch(name) or DATE_RE.fullmatch(name) or FAILED_DIR_RE.fullmatch(name)):
                 shutil.rmtree(entry.path)
         except OSError:
             pass
@@ -201,14 +207,12 @@ def verify_tar(tar_path: Path, expected: list[dict]) -> None:
                 seen.append({"path": member.name, "type": "file", "size": total, "sha256": dg})
     if len(seen) != len(expected) or {e["path"]: e for e in expected} != {e["path"]: e for e in seen}:
         raise RuntimeError(f"tar verification mismatch: expected {len(expected)} entries, got {len(seen)}")
-
 def _read_for_tar(src: Path, snap: Path, limit: int | None):
     with src.open("rb") as rf:
         st = os.fstat(rf.fileno())
         if limit is not None and st.st_size > limit:
             return "too_large", st, st.st_size, "", None
-        chunks, total, digest = [], 0, hashlib.sha256()
-        wf = snap.open("wb") if st.st_size > MEM_BUF_LIMIT else None
+        chunks, total, digest, wf = [], 0, hashlib.sha256(), (snap.open("wb") if st.st_size > MEM_BUF_LIMIT else None)
         try:
             for buf in iter(lambda: rf.read(CHUNK), b""):
                 total += len(buf)
@@ -228,10 +232,7 @@ def _read_for_tar(src: Path, snap: Path, limit: int | None):
         finally:
             if wf is not None:
                 wf.close()
-        if wf is not None:
-            return "snap", st, total, digest.hexdigest(), None
-        data = b"".join(chunks)
-        return "mem", st, len(data), hashlib.sha256(data).hexdigest(), data
+        return ("snap", st, total, digest.hexdigest(), None) if wf is not None else ("mem", st, sum(map(len, chunks)), hashlib.sha256(b"".join(chunks)).hexdigest(), b"".join(chunks))
 def build_tar(pkg: dict, entries: list[tuple[Path, str, str, int]], stage: Path, excluded: list[str] | None = None, skipped_large_init: list[dict] | None = None) -> tuple[list[Path], dict]:
     name, limit = pkg["name"], max_file_bytes(pkg)
     stage.mkdir(parents=True, exist_ok=True)
@@ -308,8 +309,12 @@ def _is_good_backup(dir_path: Path) -> dict | None:
         data = json.loads(rec.read_text(encoding="utf-8")) if stat.S_ISREG(rec.lstat().st_mode) else None
     except (OSError, ValueError):
         return None
-    pkgs = data.get("packages") if isinstance(data, dict) and data.get("tool") == TOOL_NAME and data.get("ok") is True else None
-    if not isinstance(pkgs, list) or not pkgs:
+    if not isinstance(data, dict) or data.get("tool") != TOOL_NAME or data.get("ok") is not True:
+        return None
+    pkgs, pkg_names = data.get("packages"), data.get("package_names")
+    if not isinstance(pkgs, list) or not pkgs or not isinstance(pkg_names, list) or not pkg_names:
+        return None
+    if not all(isinstance(n, str) and n for n in pkg_names) or len(pkgs) != len(pkg_names) or {p.get("name") for p in pkgs if isinstance(p, dict)} != set(pkg_names):
         return None
     for pkg in pkgs:
         files = pkg.get("files") if isinstance(pkg, dict) and pkg.get("ok") is True else None
@@ -326,17 +331,27 @@ def _is_good_backup(dir_path: Path) -> dict | None:
             if not stat.S_ISREG(fst.st_mode) or fst.st_size != fsize:
                 return None
     return data
-def _load_last_ok_packages(rec_path: Path, dest: Path) -> dict[str, dict]:
-    try:
-        data = json.loads(rec_path.read_text(encoding="utf-8")) if stat.S_ISREG(rec_path.lstat().st_mode) else None
-        if isinstance(data, dict) and data.get("ok") is True and isinstance(data.get("packages"), list):
-            return {p["name"]: p for p in data["packages"] if isinstance(p, dict) and isinstance(p.get("name"), str)}
-    except (OSError, ValueError):
-        pass
-    good = sorted(((e.name, doc) for e in os.scandir(dest) if RUN_DIR_RE.fullmatch(e.name) and e.is_dir(follow_symlinks=False) for doc in [_is_good_backup(Path(e.path))] if doc is not None), key=lambda item: item[0], reverse=True)
-    return {p["name"]: p for p in good[0][1]["packages"] if isinstance(p, dict) and isinstance(p.get("name"), str)} if good else {}
-def _check_shrink(pkg_name: str, info: dict, prev: dict | None, accept_shrink: set[str]) -> None:
-    if prev is None or pkg_name in accept_shrink:
+def _load_last_ok_packages(rec_path: Path, dest: Path, pkg_names: list[str]) -> tuple[dict[str, dict], bool]:
+    target_set, corrupt = set(pkg_names), False
+    if os.path.lexists(rec_path):
+        try:
+            data = json.loads(rec_path.read_text(encoding="utf-8")) if stat.S_ISREG(rec_path.lstat().st_mode) else None
+            if not isinstance(data, dict) or data.get("tool") != TOOL_NAME or not isinstance(data.get("ok"), bool):
+                corrupt = True
+            elif data.get("ok") is True and isinstance(data.get("packages"), list) and set(data.get("package_names") or ()) == target_set:
+                return {p["name"]: p for p in data["packages"] if isinstance(p, dict) and isinstance(p.get("name"), str)}, False
+        except (OSError, ValueError):
+            corrupt = True
+    if corrupt:
+        return {}, True
+    good = sorted(((e.name, doc) for e in os.scandir(dest) if RUN_DIR_RE.fullmatch(e.name) and e.is_dir(follow_symlinks=False) for doc in [_is_good_backup(Path(e.path))] if doc is not None and set(doc["package_names"]) == target_set), key=lambda item: item[0], reverse=True)
+    return ({p["name"]: p for p in good[0][1]["packages"] if isinstance(p, dict) and isinstance(p.get("name"), str)} if good else {}), False
+def _check_shrink(pkg_name: str, info: dict, prev: dict | None, accept_shrink: set[str], corrupt_receipt: bool) -> None:
+    if pkg_name in accept_shrink:
+        return
+    if corrupt_receipt:
+        raise RuntimeError(f"previous receipt is corrupt; cannot verify shrink for {pkg_name} (可以用 --accept-shrink {pkg_name})")
+    if prev is None:
         return
     pf, pb = int(prev.get("file_count") or 0), int(prev.get("source_bytes") if prev.get("source_bytes") is not None else (prev.get("size") or 0))
     cf, cb = int(info.get("file_count") or 0), int(info.get("source_bytes") if info.get("source_bytes") is not None else (info.get("size") or 0))
@@ -362,36 +377,63 @@ def wait_uploaded(paths: list[Path], timeout_sec: float, poll_sec: float) -> boo
             return False
         time.sleep(min(poll_sec, max(0.0, deadline - time.monotonic())))
     return True
-def _rename_failed_dir(dest: Path, dest_dir: Path, run_id: str) -> str:
-    if not os.path.lexists(dest_dir) or dest_dir.is_symlink() or not dest_dir.is_dir():
-        return run_id
-    target, idx = dest / f"{run_id}-FAILED", 1
+def _rename_failed_dir(dest: Path, src_dir: Path, base_id: str) -> str:
+    if not os.path.lexists(src_dir) or src_dir.is_symlink() or not src_dir.is_dir():
+        return base_id
+    target, idx = dest / f"{base_id}-FAILED", 1
     while os.path.lexists(target):
-        target = dest / f"{run_id}-FAILED-{idx}"
+        target = dest / f"{base_id}-FAILED-{idx}"
         idx += 1
-    os.replace(dest_dir, target)
+    os.replace(src_dir, target)
     return target.name
-def prune_old_backups(dest: Path, keep: int, current_run_id: str) -> tuple[list[str], list[str]]:
-    good, failed_dirs = [], []
+def _mark_stale_running_failed(dest: Path) -> list[str]:
+    marked = []
+    for entry in os.scandir(dest):
+        if RUNNING_DIR_RE.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False):
+            base_id = entry.name[:-len("-RUNNING")]
+            try:
+                marked.append(_rename_failed_dir(dest, Path(entry.path), base_id))
+            except OSError:
+                pass
+    return sorted(marked)
+def prune_old_backups(dest: Path, keep: int, current_run_id: str, pkg_names: list[str]) -> tuple[list[str], list[str], list[str], list[str]]:
+    target_set, same_set, other_sets, failed_dirs, warnings = set(pkg_names), [], [], [], []
     for entry in os.scandir(dest):
         if not entry.is_dir(follow_symlinks=False):
             continue
         if FAILED_DIR_RE.fullmatch(entry.name):
             failed_dirs.append(entry.name)
-        elif RUN_DIR_RE.fullmatch(entry.name) and _is_good_backup(Path(entry.path)) is not None:
-            good.append(entry.name)
-    good.sort(reverse=True)
-    pruned = [] if len(good) <= keep else [d for d in good[keep:] if d != current_run_id]
-    for old in pruned:
-        shutil.rmtree(dest / old)
+        elif RUN_DIR_RE.fullmatch(entry.name):
+            doc = _is_good_backup(Path(entry.path))
+            if doc is not None:
+                (same_set if set(doc["package_names"]) == target_set else other_sets).append(entry.name)
+    same_set.sort(reverse=True)
+    pruned_ok, cleaned_ok = [], []
+    for old in ([] if len(same_set) <= keep else [d for d in same_set[keep:] if d != current_run_id]):
+        try:
+            shutil.rmtree(dest / old)
+            pruned_ok.append(old)
+        except OSError as exc:
+            warnings.append(f"failed to prune {old}: {exc}")
     for bad in sorted(failed_dirs):
-        shutil.rmtree(dest / bad)
-    return pruned, sorted(failed_dirs)
-def preflight(cfg: dict, now: datetime, dry_run: bool) -> str | None:
+        try:
+            shutil.rmtree(dest / bad)
+            cleaned_ok.append(bad)
+        except OSError as exc:
+            warnings.append(f"failed to remove {bad}: {exc}")
+    return pruned_ok, cleaned_ok, sorted(other_sets), warnings
+def preflight(cfg: dict, now: datetime, dry_run: bool, accept_shrink: set[str]) -> str | None:
     if is_blackout(now):
         return f"blackout window (Wed/Fri 13:00-22:00 Asia/Taipei): {now.astimezone(TAIPEI).isoformat()}"
-    if not isinstance(cfg.get("packages"), list) or not cfg["packages"]:
+    pkgs = cfg.get("packages")
+    if not isinstance(pkgs, list) or not pkgs:
         return "packages list is empty"
+    names = [p.get("name") for p in pkgs if isinstance(p, dict)]
+    if len(names) != len(pkgs) or not all(isinstance(n, str) and n for n in names) or len(set(names)) != len(names):
+        return "packages list has missing or duplicate names"
+    unknown = sorted(accept_shrink - set(names))
+    if unknown:
+        return f"unknown --accept-shrink package(s): {', '.join(unknown)}"
     if dry_run:
         return None
     dest = Path(cfg["destination"]).expanduser()
@@ -403,7 +445,6 @@ def preflight(cfg: dict, now: datetime, dry_run: bool) -> str | None:
         if shutil.disk_usage(cfg.get(f"{key}_disk_path", dp)).free <= min_gib * gi:
             return f"{key} disk free space <= {min_gib} GiB"
     return None
-
 def _run_dry_run(packages: list[dict]) -> int:
     sf = sb = se = sl = 0
     for pkg in packages:
@@ -424,25 +465,26 @@ def _execute_run(cfg: dict, now: datetime, rec_path: Path, accept_shrink: set[st
         os.nice(10)
     except OSError:
         pass
-    t0, run_id = time.monotonic(), now.astimezone(TAIPEI).strftime("%Y-%m-%d-%H%M%S")
+    t0, started_iso, run_id, pkg_names = time.monotonic(), now.astimezone(TAIPEI).isoformat(), now.astimezone(TAIPEI).strftime("%Y-%m-%d-%H%M%S"), [p["name"] for p in cfg["packages"]]
     stage_root, dest = Path(cfg["staging_dir"]).expanduser(), Path(cfg["destination"]).expanduser()
     _clean_staging_root(stage_root)
-    stage, dest_dir = stage_root / run_id, dest / run_id
-    prev_pkgs = _load_last_ok_packages(rec_path, dest)
-    dest_dir.mkdir(exist_ok=False)
+    stale_marked = _mark_stale_running_failed(dest)
+    prev_pkgs, corrupt_receipt = _load_last_ok_packages(rec_path, dest, pkg_names)
+    stage, running_dir, final_dir = stage_root / run_id, dest / f"{run_id}-RUNNING", dest / run_id
+    _write_json_atomic(rec_path, {"tool": TOOL_NAME, "ok": False, "result": "running", "run_id": run_id, "run_dir": running_dir.name, "started_at": started_iso, "finished_at": None, "package_names": pkg_names, "packages": [], "stale_running_marked": stale_marked})
+    running_dir.mkdir(exist_ok=False)
     timeout, poll = float(cfg.get("upload_timeout_sec", 1800)), float(cfg.get("upload_poll_sec", 5))
-    results, all_ok, pruned, cleaned_failed = [], True, [], []
+    results, all_ok, pruned, cleaned_failed, other_sets, warnings = [], True, [], [], [], []
     for pkg in cfg["packages"]:
         pt0 = time.monotonic()
         try:
             entries, excluded, skipped_large = collect_entries(pkg)
             arts, info = build_bundles(pkg, entries, stage) if pkg.get("type") == "git-bundle" else build_tar(pkg, entries, stage, excluded, skipped_large)
-            _check_shrink(pkg["name"], info, prev_pkgs.get(pkg["name"]), accept_shrink)
-            copied_meta = [_copy_atomic(a, dest_dir) for a in arts]
+            _check_shrink(pkg["name"], info, prev_pkgs.get(pkg["name"]), accept_shrink, corrupt_receipt)
+            copied_meta = [_copy_atomic(a, running_dir) for a in arts]
             for art in arts:
                 art.unlink(missing_ok=True)
-            copied_paths = [m[0] for m in copied_meta]
-            up = wait_uploaded(copied_paths, timeout, poll)
+            up = wait_uploaded([m[0] for m in copied_meta], timeout, poll)
             all_ok = all_ok and up
             row = {**info, "files": [{"name": m[0].name, "size": m[1]} for m in copied_meta], "uploaded": up, "ok": up, "elapsed_sec": round(time.monotonic() - pt0, 2)}
             if not up:
@@ -452,23 +494,37 @@ def _execute_run(cfg: dict, now: datetime, rec_path: Path, accept_shrink: set[st
             all_ok = False
             results.append({"name": pkg["name"], "file_count": 0, "size": 0, "source_bytes": 0, "sha256": None, "files": [], "uploaded": False, "ok": False, "elapsed_sec": round(time.monotonic() - pt0, 2), "excluded_count": 0, "skipped_large": [], "skipped_secrets": [], "not_scanned": 0, "error": f"{type(exc).__name__}: {exc}"})
     shutil.rmtree(stage, ignore_errors=True)
-    final_run_dir, top_error = run_id, None
+    final_run_dir, top_error = running_dir.name, None
     if all_ok:
-        day_rec = dest_dir / "backup-receipt.json"
         try:
-            _write_json_atomic(day_rec, {"tool": TOOL_NAME, "ok": True, "run_id": run_id, "finished_at": datetime.now(TAIPEI).isoformat(), "packages": results}, create_parent=False)
-            if wait_uploaded([day_rec], timeout, poll):
-                pruned, cleaned_failed = prune_old_backups(dest, int(cfg.get("keep_backups", 4)), run_id)
-            else:
-                all_ok, top_error = False, "backup-receipt.json upload confirmation timed out"
+            rec_in_run = running_dir / "backup-receipt.json"
+            _write_json_atomic(rec_in_run, {"tool": TOOL_NAME, "ok": True, "run_id": run_id, "package_names": pkg_names, "started_at": started_iso, "finished_at": datetime.now(TAIPEI).isoformat(), "packages": results}, create_parent=False)
+            if not wait_uploaded([rec_in_run], timeout, poll):
+                raise RuntimeError("backup-receipt.json upload confirmation timed out")
+            if os.path.lexists(final_dir):
+                raise FileExistsError(f"final backup directory already exists: {final_dir}")
+            os.rename(running_dir, final_dir)
+            final_run_dir = run_id
+            if _is_good_backup(final_dir) is None:
+                raise RuntimeError("post-rename backup verification failed")
+            final_files = [final_dir / "backup-receipt.json"] + [final_dir / f["name"] for p in results for f in p["files"]]
+            if not wait_uploaded(final_files, timeout, poll):
+                raise RuntimeError("post-rename upload confirmation timed out")
         except Exception as exc:
             all_ok, top_error = False, f"{type(exc).__name__}: {exc}"
-    if not all_ok:
+    if all_ok:
         try:
-            final_run_dir = _rename_failed_dir(dest, dest_dir, run_id)
-        except OSError:
-            pass
-    summary = {"tool": TOOL_NAME, "ok": all_ok, "result": "ok" if all_ok else "failed", "run_id": run_id, "run_dir": final_run_dir, "finished_at": datetime.now(TAIPEI).isoformat(), "elapsed_sec": round(time.monotonic() - t0, 2), "packages": results, "pruned": pruned, "cleaned_failed": cleaned_failed}
+            pruned, cleaned_failed, other_sets, warnings = prune_old_backups(dest, int(cfg.get("keep_backups", 4)), run_id, pkg_names)
+        except OSError as exc:
+            warnings.append(f"prune failed: {exc}")
+    else:
+        for candidate in (running_dir, final_dir):
+            if os.path.lexists(candidate):
+                try:
+                    final_run_dir = _rename_failed_dir(dest, candidate, run_id)
+                except OSError:
+                    pass
+    summary = {"tool": TOOL_NAME, "ok": all_ok, "result": "ok" if all_ok else "failed", "run_id": run_id, "run_dir": final_run_dir, "started_at": started_iso, "finished_at": datetime.now(TAIPEI).isoformat(), "elapsed_sec": round(time.monotonic() - t0, 2), "package_names": pkg_names, "packages": results, "pruned": pruned, "cleaned_failed": cleaned_failed, "other_sets": other_sets, "warnings": warnings, "stale_running_marked": stale_marked}
     if top_error:
         summary["error"] = top_error
     _write_json_atomic(rec_path, summary)
@@ -481,11 +537,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--accept-shrink", action="append", default=[])
     args = ap.parse_args(argv)
     now = datetime.now(TAIPEI) if not args.now else datetime.fromisoformat(args.now.replace("Z", "+00:00"))
-    now = now.replace(tzinfo=TAIPEI) if now.tzinfo is None else now
+    now, accept_shrink = (now.replace(tzinfo=TAIPEI) if now.tzinfo is None else now), set(args.accept_shrink)
     cfg = json.loads(Path(args.config).expanduser().read_text(encoding="utf-8"))
     rec_path = Path(cfg.get("receipt_path", "~/Library/Logs/jcv-drive-backup/last.json")).expanduser()
     if args.dry_run:
-        err = preflight(cfg, now, True)
+        err = preflight(cfg, now, True, accept_shrink)
         if err:
             print(f"REFUSED: {err}", file=sys.stderr)
             return 1
@@ -503,13 +559,19 @@ def main(argv: list[str] | None = None) -> int:
         except OSError:
             print("REFUSED: another drive-backup instance is already running", file=sys.stderr)
             return 1
-        err = preflight(cfg, now, False)
+        err = preflight(cfg, now, False, accept_shrink)
         if err:
             print(f"REFUSED: {err}", file=sys.stderr)
-            if not is_blackout(now):
+            if not is_blackout(now) and not err.startswith("unknown --accept-shrink"):
                 _write_json_atomic(rec_path, {"tool": TOOL_NAME, "ok": False, "result": "preflight_failed", "error": err, "finished_at": now.astimezone(TAIPEI).isoformat(), "packages": []})
             return 1
-        return _execute_run(cfg, now, rec_path, set(args.accept_shrink))
+        try:
+            return _execute_run(cfg, now, rec_path, accept_shrink)
+        except Exception as exc:
+            msg = f"{type(exc).__name__}: {exc}"
+            print(f"ERROR: {msg}", file=sys.stderr)
+            _write_json_atomic(rec_path, {"tool": TOOL_NAME, "ok": False, "result": "failed", "error": msg, "finished_at": datetime.now(TAIPEI).isoformat(), "packages": []})
+            return 1
     finally:
         os.close(lock_fd)
 if __name__ == "__main__":

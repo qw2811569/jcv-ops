@@ -43,6 +43,7 @@ PATHS = {
 }
 DRIVE_BACKUP_PLIST = "local.jcv.drive-backup.plist"
 DRIVE_BACKUP_MAX_AGE = timedelta(days=8)
+DRIVE_BACKUP_RUNNING_MAX_AGE = timedelta(hours=6)
 PROGRAMS = {"podcast-login": "set_podcast_password.py", "ha-pending": "ha_pending.py"}
 AUDIO = "published.mp3"
 TAIPEI = timezone(timedelta(hours=8))
@@ -591,6 +592,16 @@ def drive_backup_check(receipt_path, launch_agents, now):
     if not regular(receipt_path):
         return item(key, name, "empty", "備份收據不是一般檔案")
     data = read_object(receipt_path)
+    if data.get("result") == "running":
+        started = parse_time(data.get("started_at") or data.get("finished_at"))
+        if started is None:
+            return item(key, name, "empty", "備份執行中收據缺少有效開始時間")
+        expected = now - DRIVE_BACKUP_RUNNING_MAX_AGE
+        if started - now > RECEIPT_CLOCK_SKEW:
+            return item(key, name, "log_error", "備份開始時間位於未來（超過 5 分鐘）", started, expected)
+        if started < expected:
+            return item(key, name, "log_error", f"備份執行中已超過 6 小時（可能中斷或卡住，早於 {iso(expected)}）", started, expected)
+        return item(key, name, "ok", "備份正在執行中", started, expected)
     at = parse_time(data.get("finished_at") or data.get("at_utc"))
     if at is None:
         return item(key, name, "empty", "備份收據缺少有效時間")
