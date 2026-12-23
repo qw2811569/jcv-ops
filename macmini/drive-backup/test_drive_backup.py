@@ -1026,23 +1026,25 @@ class DriveBackupTests(unittest.TestCase):
 
     def test_staging_and_destination_overlap_refused_in_preflight(self):
         (self.src / "a.txt").write_text("ok", encoding="utf-8")
-        existing = _make_good_backup_dir(self.dest, "2026-12-20-033000", pkg_name="p")
         sym_to_dest = self.root / "sym_dest"
         sym_to_dest.symlink_to(self.dest)
         sym_to_stage = self.root / "sym_stage"
         self.stage.mkdir(exist_ok=True)
         sym_to_stage.symlink_to(self.stage)
+        upper_stage = Path(str(self.dest).upper())
         cases = (
             ("same", self.dest, self.dest),
             ("stage_in_dest", self.dest / "sub_stage", self.dest),
             ("dest_in_stage", self.stage, self.stage / "sub_dest"),
             ("symlink_stage_to_dest", sym_to_dest, self.dest),
             ("symlink_dest_to_stage", self.stage, sym_to_stage),
+            ("case_insensitive_same", upper_stage, self.dest),
         )
         for label, stg, dst in cases:
             with self.subTest(label=label):
                 if dst != self.dest:
                     dst.mkdir(parents=True, exist_ok=True)
+                sentinel = _make_good_backup_dir(dst, "2026-12-20-033000", pkg_name="p")
                 cfg = self._cfg(
                     [{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}],
                     staging_dir=str(stg),
@@ -1051,7 +1053,7 @@ class DriveBackupTests(unittest.TestCase):
                 self.assertNotEqual(self._run_cli(cfg, "--dry-run", "--now", SUN_OK).returncode, 0)
                 self.assertNotEqual(self._run_cli(cfg, "--now", SUN_OK).returncode, 0)
                 self.assertEqual(json.loads(self.receipt.read_text(encoding="utf-8"))["result"], "preflight_failed")
-                self.assertTrue(existing.is_dir())
+                self.assertTrue(sentinel.is_dir())
 
     def test_backup_count_notify_over_backups_and_count_oserror(self):
         (self.src / "a.txt").write_text("ok", encoding="utf-8")
@@ -1331,6 +1333,144 @@ class DriveBackupTests(unittest.TestCase):
             sz = db._dir_size(repo)
         self.assertIsInstance(sz, int)
         self.assertTrue(gone_repo["done"])
+
+    def test_source_vanished_or_replaced_mid_backup(self):
+        # Case 1: source dir renamed during os.walk -> fails with clear message
+        s1 = self.src / "src1"
+        (s1 / "sub").mkdir(parents=True)
+        (s1 / "sub" / "a.txt").write_text("aaa", encoding="utf-8")
+        moved1 = self.src / "src1-moved"
+        cfg1 = self._cfg([{"name": "p1", "base": str(self.src), "paths": ["src1"], "exclude": []}])
+        orig_scandir = os.scandir
+        done1 = {"flag": False}
+
+        def rename_on_walk(path="."):
+            if not done1["flag"] and str(path).endswith("src1/sub"):
+                done1["flag"] = True
+                s1.rename(moved1)
+            return orig_scandir(path)
+
+        with patch.object(db, "wait_uploaded", return_value=True), patch.object(db.os, "scandir", side_effect=rename_on_walk):
+            rc1 = db.main(["--config", str(cfg1), "--now", "2026-12-27T03:30:00+08:00"])
+        self.assertEqual(rc1, 1)
+        self.assertTrue(done1["flag"])
+        rec1 = json.loads(self.receipt.read_text(encoding="utf-8"))
+        self.assertFalse(rec1["ok"])
+        self.assertIn("備份途中不見或被換掉", rec1["packages"][0]["error"])
+        self.assertIn("src1", rec1["packages"][0]["error"])
+
+        # Case 2: one of two source dirs (logs) renamed between collect_entries and build_tar
+        data2 = self.src / "pd2" / "data"
+        logs2 = self.src / "pd2" / "logs"
+        data2.mkdir(parents=True)
+        logs2.mkdir(parents=True)
+        (data2 / "x.json").write_text("{}", encoding="utf-8")
+        (logs2 / "trade-audit-2026-12.jsonl").write_text("{}\n", encoding="utf-8")
+        logs2_moved = self.src / "pd2" / "logs-moved"
+        cfg2 = self._cfg([{"name": "pd2", "base": str(self.src), "paths": ["pd2/data", "pd2/logs"], "exclude": []}])
+        orig_collect = db.collect_entries
+
+        def collect_then_move_logs(pkg, vanished=None):
+            res = orig_collect(pkg, vanished)
+            logs2.rename(logs2_moved)
+            return res
+
+        with patch.object(db, "wait_uploaded", return_value=True), patch.object(db, "collect_entries", side_effect=collect_then_move_logs):
+            rc2 = db.main(["--config", str(cfg2), "--now", "2026-12-28T03:30:00+08:00"])
+        self.assertEqual(rc2, 1)
+        rec2 = json.loads(self.receipt.read_text(encoding="utf-8"))
+        self.assertFalse(rec2["ok"])
+        self.assertIn("pd2/logs", rec2["packages"][0]["error"])
+        self.assertIn("備份途中不見或被換掉", rec2["packages"][0]["error"])
+
+        # Case 3: source dir renamed AND a brand-new dir created at same path (new inode)
+        s3 = self.src / "src3"
+        s3.mkdir()
+        (s3 / "f.txt").write_text("orig", encoding="utf-8")
+        s3_moved = self.src / "src3-moved"
+        cfg3 = self._cfg([{"name": "p3", "base": str(self.src), "paths": ["src3"], "exclude": []}])
+
+        def collect_then_swap_dir(pkg, vanished=None):
+            res = orig_collect(pkg, vanished)
+            s3.rename(s3_moved)
+            s3.mkdir()
+            (s3 / "f.txt").write_text("replaced", encoding="utf-8")
+            return res
+
+        with patch.object(db, "wait_uploaded", return_value=True), patch.object(db, "collect_entries", side_effect=collect_then_swap_dir):
+            rc3 = db.main(["--config", str(cfg3), "--now", "2026-12-29T03:30:00+08:00"])
+        self.assertEqual(rc3, 1)
+        rec3 = json.loads(self.receipt.read_text(encoding="utf-8"))
+        self.assertFalse(rec3["ok"])
+        self.assertIn("src3", rec3["packages"][0]["error"])
+        self.assertIn("備份途中不見或被換掉", rec3["packages"][0]["error"])
+
+        # Case 4: single-file source atomically replaced via os.replace -> MUST succeed
+        sf = self.src / "note.txt"
+        sf.write_text("v1", encoding="utf-8")
+        sf_new = self.src / "note.txt.tmp"
+        cfg4 = self._cfg([{"name": "p4", "base": str(self.src), "paths": ["note.txt"], "exclude": []}])
+
+        def collect_then_replace_file(pkg, vanished=None):
+            res = orig_collect(pkg, vanished)
+            sf_new.write_text("v2", encoding="utf-8")
+            os.replace(sf_new, sf)
+            return res
+
+        with patch.object(db, "wait_uploaded", return_value=True), patch.object(db, "collect_entries", side_effect=collect_then_replace_file):
+            rc4 = db.main(["--config", str(cfg4), "--now", "2026-12-30T03:30:00+08:00"])
+        self.assertEqual(rc4, 0)
+        rec4 = json.loads(self.receipt.read_text(encoding="utf-8"))
+        self.assertTrue(rec4["ok"])
+
+        # Case 5: dry-run also detects source dir renamed mid-walk
+        s5 = self.src / "src5"
+        (s5 / "sub").mkdir(parents=True)
+        (s5 / "sub" / "a.txt").write_text("aaa", encoding="utf-8")
+        s5_moved = self.src / "src5-moved"
+        cfg5 = self._cfg([{"name": "p5", "base": str(self.src), "paths": ["src5"], "exclude": []}])
+        done5 = {"flag": False}
+
+        def rename_on_dry_walk(path="."):
+            if not done5["flag"] and str(path).endswith("src5/sub"):
+                done5["flag"] = True
+                s5.rename(s5_moved)
+            return orig_scandir(path)
+
+        with patch.object(db.os, "scandir", side_effect=rename_on_dry_walk):
+            err_buf = io.StringIO()
+            with patch.object(sys, "stderr", err_buf):
+                rc5 = db.main(["--config", str(cfg5), "--dry-run", "--now", SUN_OK])
+        self.assertEqual(rc5, 1)
+        self.assertIn("備份途中不見或被換掉", err_buf.getvalue())
+
+    def test_dry_run_prints_vanished_and_include_filters_vanished_files(self):
+        pkg_dir = self.src / "inc"
+        pkg_dir.mkdir()
+        (pkg_dir / "keep.md").write_text("md", encoding="utf-8")
+        (pkg_dir / "gone.md").write_text("md", encoding="utf-8")
+        (pkg_dir / "gone.bin").write_text("bin", encoding="utf-8")
+        cfg = self._cfg([{"name": "inc", "base": str(self.src), "paths": ["inc"], "include": ["*.md"], "exclude": []}])
+        orig_lstat = Path.lstat
+        removed = {"done": False}
+
+        def drop_both(self_path):
+            if not removed["done"] and self_path.name == "gone.bin":
+                removed["done"] = True
+                (pkg_dir / "gone.bin").unlink()
+                (pkg_dir / "gone.md").unlink()
+                raise FileNotFoundError(2, "No such file", str(self_path))
+            return orig_lstat(self_path)
+
+        out_buf = io.StringIO()
+        with patch.object(Path, "lstat", autospec=True, side_effect=drop_both), patch.object(sys, "stdout", out_buf):
+            rc = db.main(["--config", str(cfg), "--dry-run", "--now", SUN_OK])
+        self.assertEqual(rc, 0)
+        out = out_buf.getvalue()
+        self.assertIn("PACKAGE inc: files=1 size=2 bytes excluded=0 skipped_large=0 vanished=1", out)
+        self.assertIn("TOTAL: packages=1 files=1 size=2 bytes (0.00 GiB) excluded=0 skipped_large=0 vanished=1", out)
+        self.assertIn("  - [vanished] inc/gone.md", out)
+        self.assertNotIn("gone.bin", out)
 
 
 if __name__ == "__main__":

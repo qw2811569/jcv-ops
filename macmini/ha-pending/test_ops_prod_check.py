@@ -1420,6 +1420,34 @@ class ProdCheckTests(unittest.TestCase):
             "repos": [{"repo": "org/jcv-ops", "sha": "e" * 40, "component": "ha-pending", "status": "DEPLOYED"}],
         })
         self.assertEqual(self.items()["cd-puller"]["status"], "ok")
+        # RELEASE_EXISTS_REFUSED followed by WAIT_WINDOW (same sha) -> still alerts
+        self.cd_log(
+            {"at_utc": "2026-12-14T03:45:00Z", "ok": True,
+             "repos": [{"repo": "org/jcv-ops", "sha": gate_sha, "component": "ha-pending", "status": "RELEASE_EXISTS_REFUSED"}]},
+            {"at_utc": "2026-12-14T03:50:00Z", "ok": True,
+             "repos": [{"repo": "org/jcv-ops", "sha": gate_sha, "component": "ha-pending", "status": "WAIT_WINDOW", "detail": "黑窗"}]},
+        )
+        cd = self.items()["cd-puller"]
+        self.assertEqual(cd["status"], "log_error")
+        self.assertIn("換版被拒 ha-pending", cd["detail"])
+        # RELEASE_EXISTS_REFUSED followed by external lock busy (same sha) -> still alerts
+        self.cd_log(
+            {"at_utc": "2026-12-14T03:45:00Z", "ok": True,
+             "repos": [{"repo": "org/jcv-ops", "sha": gate_sha, "component": "ha-pending", "status": "RELEASE_EXISTS_REFUSED"}]},
+            {"at_utc": "2026-12-14T03:50:00Z", "ok": True,
+             "repos": [{"repo": "org/jcv-ops", "sha": gate_sha, "component": "ha-pending", "status": "WAIT_WINDOW", "detail": "外部鎖定忙碌中：/tmp/x.lock"}]},
+        )
+        cd = self.items()["cd-puller"]
+        self.assertEqual(cd["status"], "log_error")
+        self.assertIn("換版被拒 ha-pending", cd["detail"])
+        # RELEASE_EXISTS_REFUSED followed by a new sha (even WAIT_WINDOW) -> cleared
+        self.cd_log(
+            {"at_utc": "2026-12-14T03:45:00Z", "ok": True,
+             "repos": [{"repo": "org/jcv-ops", "sha": gate_sha, "component": "ha-pending", "status": "RELEASE_EXISTS_REFUSED"}]},
+            {"at_utc": "2026-12-14T03:55:00Z", "ok": True,
+             "repos": [{"repo": "org/jcv-ops", "sha": "e" * 40, "component": "ha-pending", "status": "WAIT_WINDOW"}]},
+        )
+        self.assertEqual(self.items()["cd-puller"]["status"], "ok")
         # Non-list repos (e.g. integer 5) must not crash
         self.cd_log({"at_utc": "2026-12-14T03:59:00Z", "ok": True, "repos": 5})
         self.assertEqual(self.items()["cd-puller"]["status"], "ok")

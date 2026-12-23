@@ -166,26 +166,47 @@ def recent_error(path, since):
     return []
 
 
-def _refused_components(repos):
-    refused = set()
+def _update_refused(refused_map, repos, is_normal_run):
+    listed = set()
     for entry in repos:
         if not isinstance(entry, dict):
             continue
+        repo = entry.get("repo")
+        repo_key = repo if isinstance(repo, str) and repo else ""
+        if repo_key:
+            listed.add(repo_key)
+        entry_sha = entry.get("sha") if isinstance(entry.get("sha"), str) and entry.get("sha") else None
+        if repo_key and entry_sha:
+            for key in [k for k, v in refused_map.items() if k[0] == repo_key and v != entry_sha]:
+                del refused_map[key]
         reports = [entry]
         skipped = entry.get("skipped_components")
         if isinstance(skipped, list):
             reports.extend(skipped)
         for rep in reports:
-            if isinstance(rep, dict) and rep.get("status") == "RELEASE_EXISTS_REFUSED":
-                refused.add(_safe_cd_name(rep.get("component")))
-    return refused
+            if not isinstance(rep, dict):
+                continue
+            status = rep.get("status")
+            comp = rep.get("component")
+            rsha = rep.get("sha") if isinstance(rep.get("sha"), str) and rep.get("sha") else entry_sha
+            if status == "RELEASE_EXISTS_REFUSED":
+                refused_map[(repo_key, _safe_cd_name(comp))] = rsha or ""
+            elif status == "DEPLOYED" or status == "NO_CHANGE":
+                if isinstance(comp, str) and comp:
+                    refused_map.pop((repo_key, _safe_cd_name(comp)), None)
+                elif status == "NO_CHANGE" and repo_key:
+                    for key in [k for k in refused_map if k[0] == repo_key]:
+                        del refused_map[key]
+    if is_normal_run:
+        for key in [k for k in refused_map if k[0] and k[0] not in listed]:
+            del refused_map[key]
 
 
 def read_cd_log(path, now):
     """The last CD run, newest settled time per repo, last seen sha per repo, and refused components."""
-    last, settled, seen_shas, refused = {}, {}, {}, set()
+    last, settled, seen_shas, refused_map = {}, {}, {}, {}
     if not regular(path):
-        return last, settled, seen_shas, refused
+        return last, settled, seen_shas, set()
     try:
         with path.open("rb") as stream:
             for line in stream:
@@ -202,14 +223,15 @@ def read_cd_log(path, now):
                                     listed.add(entry["repo"])
                                     if isinstance(entry.get("sha"), str) and entry["sha"]:
                                         seen_shas[entry["repo"]] = entry["sha"]
-                            if not last.get("status"):
-                                refused = _refused_components(repos)
+                            is_normal = not last.get("status")
+                            _update_refused(refused_map, repos, is_normal)
+                            if is_normal:
                                 for repo in list(seen_shas):
                                     if repo not in listed:
                                         del seen_shas[repo]
     except OSError:
         return {}, {}, {}, set()
-    return last, settled, seen_shas, refused
+    return last, settled, seen_shas, {comp for (_, comp) in refused_map}
 
 
 def settled_repos(cd, now):
