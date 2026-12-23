@@ -71,6 +71,16 @@ def _match_critical(rel_str: str) -> str | None:
     return None
 
 
+def _is_critical_aux(rel_str: str, cat: str) -> bool:
+    if rel_str.lower().endswith(".gcsmeta"):
+        return True
+    if rel_str.startswith(DATA_PREFIX):
+        top = rel_str[len(DATA_PREFIX):].split("/", 1)[0]
+        if top.startswith(cat + "-index."):
+            return True
+    return False
+
+
 def _parse_iso(value: object) -> float | None:
     if not isinstance(value, str) or not value:
         return None
@@ -154,10 +164,13 @@ def compare(manifest_path: Path, receipt_path: Path, base_dir: Path, *, show_pat
     critical_backed = {c: 0 for c in CRITICAL_ITEMS}
     critical_not_backed = {c: 0 for c in CRITICAL_ITEMS}
     critical_modified = {c: 0 for c in CRITICAL_ITEMS}
-    for rel_str in backed:
+    critical_symlink_paths: dict[str, set[str]] = {c: set() for c in CRITICAL_ITEMS}
+    for rel_str, entry in backed.items():
         cat = _match_critical(rel_str)
         if cat is not None:
             critical_backed[cat] += 1
+            if entry.get("type") == "symlink":
+                critical_symlink_paths[cat].add(rel_str)
 
     missing_sources: list[str] = []
     walk_errors: list[str] = []
@@ -202,11 +215,14 @@ def compare(manifest_path: Path, receipt_path: Path, base_dir: Path, *, show_pat
         if not (stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode)):
             return
         cat = _match_critical(rel_str)
+        if cat is not None and stat.S_ISLNK(st.st_mode):
+            critical_symlink_paths[cat].add(rel_str)
         entry = backed.get(rel_str)
         if entry is None:
             live_paths.add(rel_str)
             if cat is not None:
-                critical_live[cat] += 1
+                if not _is_critical_aux(rel_str, cat):
+                    critical_live[cat] += 1
                 critical_not_backed[cat] += 1
             birth_ts = getattr(st, "st_birthtime", None)
             if birth_ts is None:
@@ -242,7 +258,7 @@ def compare(manifest_path: Path, receipt_path: Path, base_dir: Path, *, show_pat
             walk_errors.append(f"{rel_str}: {exc.strerror or type(exc).__name__}")
             return
         live_paths.add(rel_str)
-        if cat is not None:
+        if cat is not None and not _is_critical_aux(rel_str, cat):
             critical_live[cat] += 1
         if matched:
             same += 1
@@ -277,7 +293,12 @@ def compare(manifest_path: Path, receipt_path: Path, base_dir: Path, *, show_pat
 
     for p in sorted(m_vanished - live_paths - set(backed)):
         cat = _match_critical(p)
-        if cat is not None:
+        if os.path.lexists(base_dir / p):
+            missing_before_start.append(p)
+            vanished_still_live.append(p)
+            if cat is not None:
+                critical_not_backed[cat] += 1
+        elif cat is not None:
             critical_not_backed[cat] += 1
             vanished_critical_gone.append(p)
         else:
@@ -326,6 +347,7 @@ def compare(manifest_path: Path, receipt_path: Path, base_dir: Path, *, show_pat
             ("in_backup_only", in_backup_only),
             ("disappeared_during_compare", disappeared_during_compare),
             ("walk_errors", walk_errors),
+            ("critical_symlinks", sorted(p for s in critical_symlink_paths.values() for p in s)),
         ):
             for entry_path in items:
                 print(f"path [{label}] {entry_path}")
@@ -354,6 +376,9 @@ def compare(manifest_path: Path, receipt_path: Path, base_dir: Path, *, show_pat
     empty_critical = [c for c in CRITICAL_DATA_ITEMS if critical_live[c] == 0]
     if empty_critical:
         reasons.append("關鍵類 live=0(" + ", ".join(empty_critical) + ")")
+    symlink_critical = [f"{c}={len(critical_symlink_paths[c])}" for c in CRITICAL_ITEMS if critical_symlink_paths[c]]
+    if symlink_critical:
+        reasons.append("關鍵類含捷徑(" + ", ".join(symlink_critical) + ")")
     dirty_critical = [c for c in CRITICAL_ITEMS if critical_not_backed[c] > 0 or critical_modified[c] > 0]
     if dirty_critical:
         reasons.append("關鍵類有新檔或改過(" + ", ".join(dirty_critical) + ")，再備份一次再比")

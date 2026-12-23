@@ -143,14 +143,14 @@ class CompareLiveTests(unittest.TestCase):
         self.assertIn("missing_before_start=0", proc.stdout)
         self.assertIn("mismatch_before_start=0", proc.stdout)
         self.assertIn("new_after_start=0", proc.stdout)
-        self.assertIn("critical holdings.json: live=2 backed=2 not_backed=0 modified=0", proc.stdout)
+        self.assertIn("critical holdings.json: live=1 backed=2 not_backed=0 modified=0", proc.stdout)
         self.assertIn("critical holdings-backup: live=1 backed=1 not_backed=0 modified=0", proc.stdout)
         self.assertIn("critical persistent-state-backup: live=1 backed=1 not_backed=0 modified=0", proc.stdout)
         self.assertIn("critical shared-knowledge: live=1 backed=1 not_backed=0 modified=0", proc.stdout)
-        self.assertIn("critical analysis-history: live=2 backed=2 not_backed=0 modified=0", proc.stdout)
-        self.assertIn("critical research: live=2 backed=2 not_backed=0 modified=0", proc.stdout)
+        self.assertIn("critical analysis-history: live=1 backed=2 not_backed=0 modified=0", proc.stdout)
+        self.assertIn("critical research: live=1 backed=2 not_backed=0 modified=0", proc.stdout)
         self.assertIn("critical tracked-stocks: live=1 backed=1 not_backed=0 modified=0", proc.stdout)
-        self.assertIn("critical events.json: live=2 backed=2 not_backed=0 modified=0", proc.stdout)
+        self.assertIn("critical events.json: live=1 backed=2 not_backed=0 modified=0", proc.stdout)
         self.assertIn("critical snapshot: live=1 backed=1 not_backed=0 modified=0", proc.stdout)
         # 18th category trade-audit may have live=0 without failing
         self.assertIn("critical trade-audit: live=0 backed=0 not_backed=0 modified=0", proc.stdout)
@@ -183,7 +183,7 @@ class CompareLiveTests(unittest.TestCase):
         proc = self._run()
         self.assertEqual(proc.returncode, 1)
         self.assertIn("modified_after_start=1", proc.stdout)
-        self.assertIn("critical holdings.json: live=2 backed=2 not_backed=0 modified=1", proc.stdout)
+        self.assertIn("critical holdings.json: live=1 backed=2 not_backed=0 modified=1", proc.stdout)
         self.assertIn("關鍵類有新檔或改過(holdings.json)，再備份一次再比", proc.stdout)
 
     def test_trade_audit_new_or_modified_after_start_fails(self):
@@ -361,6 +361,96 @@ class CompareLiveTests(unittest.TestCase):
             rc2 = cl.compare(self.manifest_path, self.receipt_path, self.base)
         self.assertEqual(rc2, 1, buf2.getvalue())
         self.assertIn("比對途中關鍵類消失(1)", buf2.getvalue())
+
+    def test_vanished_recreated_dir_fails(self):
+        self._put("runtime/portfolio-dashboard/data/misc/rebuilt-dir/fresh.json", b"{\"new\":1}")
+        self._write_meta(vanished=["runtime/portfolio-dashboard/data/misc/rebuilt-dir"])
+        proc = self._run()
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("vanished_still_live=1", proc.stdout)
+        self.assertIn("missing_before_start=1", proc.stdout)
+        self.assertIn("vanished_gone=0", proc.stdout)
+        self.assertIn("FAIL:", proc.stdout)
+
+    def test_fail_only_aux_files_remaining_and_aux_mod_still_fails(self):
+        with self.subTest(case="events_only_gcsmeta"):
+            ev = self.data / "events.json"
+            bak = ev.read_bytes()
+            ev.unlink()
+            try:
+                filtered = [e for e in self.entries if e["path"] != "runtime/portfolio-dashboard/data/events.json"]
+                self._write_meta(entries=filtered)
+                proc = self._run()
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertIn("critical events.json: live=0 ", proc.stdout)
+                self.assertIn("關鍵類 live=0(events.json)", proc.stdout)
+            finally:
+                ev.write_bytes(bak)
+                self._write_meta()
+        with self.subTest(case="analysis_history_only_index"):
+            ah = self.data / "analysis-history__2026__08__21-a.json"
+            bak = ah.read_bytes()
+            ah.unlink()
+            try:
+                filtered = [e for e in self.entries if e["path"] != "runtime/portfolio-dashboard/data/analysis-history__2026__08__21-a.json"]
+                self._write_meta(entries=filtered)
+                proc = self._run()
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertIn("critical analysis-history: live=0 ", proc.stdout)
+                self.assertIn("關鍵類 live=0(analysis-history)", proc.stdout)
+            finally:
+                ah.write_bytes(bak)
+                self._write_meta()
+        with self.subTest(case="aux_gcsmeta_modified_after_start"):
+            meta = self.data / "events.json.gcsmeta"
+            bak = meta.read_bytes()
+            meta.write_bytes(b"m2-changed")
+            try:
+                proc = self._run()
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertIn("modified=1", next(line for line in proc.stdout.splitlines() if line.startswith("critical events.json:")))
+                self.assertIn("關鍵類有新檔或改過(events.json)，再備份一次再比", proc.stdout)
+            finally:
+                meta.write_bytes(bak)
+
+    def test_fail_critical_symlink(self):
+        with self.subTest(case="category_itself_is_symlink"):
+            nf = self.data / "news-feed"
+            n1 = nf / "n1.json"
+            n1_bytes = n1.read_bytes()
+            n1.unlink()
+            nf.rmdir()
+            ext_news = self.root / "ext-news"
+            ext_news.mkdir()
+            nf.symlink_to(ext_news)
+            try:
+                entries = [e for e in self.entries if e["path"] != "runtime/portfolio-dashboard/data/news-feed/n1.json"]
+                entries.append({"path": "runtime/portfolio-dashboard/data/news-feed", "type": "symlink", "size": 0, "linkname": str(ext_news)})
+                self._write_meta(entries=entries)
+                proc = self._run()
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertIn("關鍵類含捷徑(news-feed=1)", proc.stdout)
+            finally:
+                nf.unlink()
+                nf.mkdir()
+                n1.write_bytes(n1_bytes)
+                self._write_meta()
+        with self.subTest(case="symlink_inside_category"):
+            ext_file = self.root / "ext-tp.json"
+            ext_file.write_bytes(b"{}")
+            tp_link = self.data / "target-prices/tp-link.json"
+            tp_link.symlink_to(ext_file)
+            try:
+                entries = list(self.entries) + [
+                    {"path": "runtime/portfolio-dashboard/data/target-prices/tp-link.json", "type": "symlink", "size": 0, "linkname": str(ext_file)}
+                ]
+                self._write_meta(entries=entries)
+                proc = self._run()
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertIn("關鍵類含捷徑(target-prices=1)", proc.stdout)
+            finally:
+                tp_link.unlink()
+                self._write_meta()
 
 
 if __name__ == "__main__":
