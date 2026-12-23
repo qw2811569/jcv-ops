@@ -5282,7 +5282,7 @@ class AutoCleanExtraTests(InProcessScanTests):
         self.config["hygiene"]["auto_clean_extra"] = [self._ext_group(dry_run=True)]
         cfg_path = self.home / "ext.json"
         cfg_path.write_text(json.dumps(self.config), encoding="utf-8")
-        with redirect_stdout(io.StringIO()) as out:
+        with redirect_stdout(io.StringIO()) as out, mock.patch.object(PW, "utc_now", lambda: self.now):
             self.assertEqual(PW.main(["--auto-clean-plan", "--config", str(cfg_path)]), 0)
         plan = json.loads(out.getvalue())
         self.assertEqual(len(plan["extra"]), 1)
