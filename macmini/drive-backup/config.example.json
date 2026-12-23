@@ -140,10 +140,14 @@
         "*.gz",
         "*.png",
         "*.jpg",
+        "*.mp3",
+        "*.wav",
+        "*.m4a",
+        "*.mp4",
         "worktree*",
         "jcv-podcast-*candidate*"
       ],
-      "max_file_mib": 20
+      "max_file_mib": 64
     },
     {
       "name": "live-state",

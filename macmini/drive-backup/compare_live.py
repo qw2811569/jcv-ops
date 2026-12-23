@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import sys
 
@@ -17,8 +18,10 @@ SOURCES = (
     "runtime/portfolio-dashboard/logs",
 )
 DATA_PREFIX = "runtime/portfolio-dashboard/data/"
+LOGS_PREFIX = "runtime/portfolio-dashboard/logs/"
 EXEMPT_PATTERNS = ("*.log", ".DS_Store", "._*")
-CRITICAL_ITEMS = (
+BAD_RUN_DIR_RE = re.compile(r"-(?:FAILED(?:-\d+)?|RUNNING)$")
+CRITICAL_DATA_ITEMS = (
     "holdings.json",
     "holdings-backup",
     "portfolio-snapshots",
@@ -37,6 +40,8 @@ CRITICAL_ITEMS = (
     "daily-events",
     "snapshot",
 )
+CRITICAL_LOGS_ITEM = "trade-audit"
+CRITICAL_ITEMS = CRITICAL_DATA_ITEMS + (CRITICAL_LOGS_ITEM,)
 
 
 def _is_exempt(name: str) -> bool:
@@ -53,18 +58,16 @@ def _file_sha256(path: Path) -> str:
 
 
 def _match_critical(rel_str: str) -> str | None:
-    if not rel_str.startswith(DATA_PREFIX):
+    if rel_str.startswith(DATA_PREFIX):
+        top = rel_str[len(DATA_PREFIX):].split("/", 1)[0]
+        for cat in CRITICAL_DATA_ITEMS:
+            if top == cat or top.startswith((cat + "__", cat + ".", cat + "-index.")):
+                return cat
         return None
-    sub = rel_str[len(DATA_PREFIX):]
-    top = sub.split("/", 1)[0]
-    if top in CRITICAL_ITEMS:
-        return top
-    if top.startswith("analysis-history"):
-        return "analysis-history"
-    if top.startswith("research"):
-        return "research"
-    if top.startswith("tracked-stocks."):
-        return "tracked-stocks"
+    if rel_str.startswith(LOGS_PREFIX):
+        top = rel_str[len(LOGS_PREFIX):].split("/", 1)[0]
+        if top.startswith("trade-audit-"):
+            return CRITICAL_LOGS_ITEM
     return None
 
 
@@ -93,6 +96,16 @@ def _forced_missing_paths(manifest: dict) -> tuple[set[str], set[str], set[str]]
     return vanished, skipped_large, skipped_secrets
 
 
+def _rel_from_exc(exc: OSError, base_dir: Path) -> str:
+    raw = exc.filename
+    if not raw:
+        return "?"
+    try:
+        return "/".join(Path(raw).relative_to(base_dir).parts)
+    except ValueError:
+        return str(raw)
+
+
 def compare(manifest_path: Path, receipt_path: Path, base_dir: Path, *, show_paths: bool = False) -> int:
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -104,22 +117,30 @@ def compare(manifest_path: Path, receipt_path: Path, base_dir: Path, *, show_pat
     if not isinstance(manifest, dict) or not isinstance(receipt, dict):
         print("FAIL: manifest 或收據格式錯誤")
         return 1
+    if receipt.get("ok") is not True:
+        print("FAIL: 收據 ok 不是 true")
+        return 1
+    run_dir = receipt.get("run_dir")
+    if not isinstance(run_dir, str) or not run_dir or BAD_RUN_DIR_RE.search(run_dir):
+        print(f"FAIL: 收據 run_dir 異常 ({run_dir!r})")
+        return 1
     arc_sha = manifest.get("archive_sha256")
     entries = manifest.get("entries")
     pkg_name = manifest.get("package", "pd-data")
     started_ts = _parse_iso(receipt.get("started_at"))
     packages = receipt.get("packages")
-    if (
-        not isinstance(arc_sha, str) or not arc_sha
-        or not isinstance(entries, list)
-        or started_ts is None
-        or not isinstance(packages, list)
-        or not any(
-            isinstance(p, dict) and p.get("name") == pkg_name and p.get("sha256") == arc_sha
-            for p in packages
-        )
-    ):
-        print("FAIL: 收據與 manifest 不符（archive_sha256 或 started_at 不匹配）")
+    if not isinstance(arc_sha, str) or not arc_sha or not isinstance(entries, list) or started_ts is None or not isinstance(packages, list):
+        print("FAIL: 收據與 manifest 欄位不完整")
+        return 1
+    matched_pkg = next(
+        (p for p in packages if isinstance(p, dict) and p.get("name") == pkg_name and p.get("sha256") == arc_sha),
+        None,
+    )
+    if matched_pkg is None:
+        print("FAIL: 收據與 manifest 不符（archive_sha256 不匹配）")
+        return 1
+    if matched_pkg.get("ok") is not True or matched_pkg.get("uploaded") is not True:
+        print(f"FAIL: 收據內 {pkg_name} 的 ok 或 uploaded 不是 true")
         return 1
 
     backed: dict[str, dict] = {}
@@ -128,11 +149,11 @@ def compare(manifest_path: Path, receipt_path: Path, base_dir: Path, *, show_pat
             backed[entry["path"]] = entry
 
     m_vanished, m_large, m_secrets = _forced_missing_paths(manifest)
-    forced_missing = m_vanished | m_large | m_secrets
 
     critical_live = {c: 0 for c in CRITICAL_ITEMS}
     critical_backed = {c: 0 for c in CRITICAL_ITEMS}
     critical_not_backed = {c: 0 for c in CRITICAL_ITEMS}
+    critical_modified = {c: 0 for c in CRITICAL_ITEMS}
     for rel_str in backed:
         cat = _match_critical(rel_str)
         if cat is not None:
@@ -140,38 +161,68 @@ def compare(manifest_path: Path, receipt_path: Path, base_dir: Path, *, show_pat
 
     missing_sources: list[str] = []
     walk_errors: list[str] = []
+    disappeared_during_compare: list[str] = []
+    disappeared_critical: list[str] = []
     live_paths: set[str] = set()
     same = 0
     modified_after_start: list[str] = []
     mismatch_before_start: list[str] = []
     new_after_start: list[str] = []
     missing_before_start: list[str] = []
+    missing_plain: list[str] = []
+    vanished_still_live: list[str] = []
+    vanished_gone: list[str] = []
+    vanished_critical_gone: list[str] = []
+    skipped_large_hits: list[str] = []
+    skipped_secrets_hits: list[str] = []
+
+    def _record_disappeared(rel_str: str) -> None:
+        disappeared_during_compare.append(rel_str)
+        cat = _match_critical(rel_str)
+        if cat is not None:
+            disappeared_critical.append(rel_str)
 
     def _on_walk_error(exc: OSError) -> None:
-        walk_errors.append(f"{exc.filename or '?'}: {exc.strerror or type(exc).__name__}")
+        rel_str = _rel_from_exc(exc, base_dir)
+        if isinstance(exc, FileNotFoundError):
+            _record_disappeared(rel_str)
+        else:
+            walk_errors.append(f"{rel_str}: {exc.strerror or type(exc).__name__}")
 
     def _check_entry(fp: Path, rel_str: str) -> None:
         nonlocal same
         try:
             st = fp.lstat()
+        except FileNotFoundError:
+            _record_disappeared(rel_str)
+            return
         except OSError as exc:
             walk_errors.append(f"{rel_str}: {exc.strerror or type(exc).__name__}")
             return
         if not (stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode)):
             return
-        live_paths.add(rel_str)
         cat = _match_critical(rel_str)
-        if cat is not None:
-            critical_live[cat] += 1
         entry = backed.get(rel_str)
         if entry is None:
+            live_paths.add(rel_str)
             if cat is not None:
+                critical_live[cat] += 1
                 critical_not_backed[cat] += 1
             birth_ts = getattr(st, "st_birthtime", None)
             if birth_ts is None:
                 birth_ts = st.st_ctime
-            if rel_str in forced_missing or birth_ts < started_ts:
+            if rel_str in m_vanished:
                 missing_before_start.append(rel_str)
+                vanished_still_live.append(rel_str)
+            elif rel_str in m_large:
+                missing_before_start.append(rel_str)
+                skipped_large_hits.append(rel_str)
+            elif rel_str in m_secrets:
+                missing_before_start.append(rel_str)
+                skipped_secrets_hits.append(rel_str)
+            elif birth_ts < started_ts:
+                missing_before_start.append(rel_str)
+                missing_plain.append(rel_str)
             else:
                 new_after_start.append(rel_str)
             return
@@ -184,15 +235,24 @@ def compare(manifest_path: Path, receipt_path: Path, base_dir: Path, *, show_pat
                     and st.st_size == entry.get("size")
                     and _file_sha256(fp) == entry.get("sha256")
                 )
+        except FileNotFoundError:
+            _record_disappeared(rel_str)
+            return
         except OSError as exc:
             walk_errors.append(f"{rel_str}: {exc.strerror or type(exc).__name__}")
             return
+        live_paths.add(rel_str)
+        if cat is not None:
+            critical_live[cat] += 1
         if matched:
             same += 1
-        elif st.st_mtime >= started_ts:
-            modified_after_start.append(rel_str)
         else:
-            mismatch_before_start.append(rel_str)
+            if cat is not None:
+                critical_modified[cat] += 1
+            if st.st_mtime >= started_ts:
+                modified_after_start.append(rel_str)
+            else:
+                mismatch_before_start.append(rel_str)
 
     for rel_root in SOURCES:
         root_path = base_dir / rel_root
@@ -215,9 +275,23 @@ def compare(manifest_path: Path, receipt_path: Path, base_dir: Path, *, show_pat
                     continue
                 _check_entry(Path(cur) / fn, "/".join(rrel + (fn,)))
 
-    for extra_missing in sorted(forced_missing - live_paths - set(backed)):
-        missing_before_start.append(extra_missing)
-        cat = _match_critical(extra_missing)
+    for p in sorted(m_vanished - live_paths - set(backed)):
+        cat = _match_critical(p)
+        if cat is not None:
+            critical_not_backed[cat] += 1
+            vanished_critical_gone.append(p)
+        else:
+            vanished_gone.append(p)
+    for p in sorted(m_large - live_paths - set(backed)):
+        missing_before_start.append(p)
+        skipped_large_hits.append(p)
+        cat = _match_critical(p)
+        if cat is not None:
+            critical_not_backed[cat] += 1
+    for p in sorted(m_secrets - live_paths - set(backed)):
+        missing_before_start.append(p)
+        skipped_secrets_hits.append(p)
+        cat = _match_critical(p)
         if cat is not None:
             critical_not_backed[cat] += 1
 
@@ -230,19 +304,27 @@ def compare(manifest_path: Path, receipt_path: Path, base_dir: Path, *, show_pat
     print(f"missing_before_start={len(missing_before_start)}")
     print(f"in_backup_only={len(in_backup_only)}")
     print(f"manifest_vanished={len(m_vanished)}")
+    print(f"vanished_gone={len(vanished_gone)}")
     print(f"manifest_skipped_large={len(m_large)}")
     print(f"manifest_skipped_secrets={len(m_secrets)}")
+    print(f"disappeared_during_compare={len(disappeared_during_compare)}")
     print(f"walk_errors={len(walk_errors)}")
     for cat in CRITICAL_ITEMS:
-        print(f"critical {cat}: live={critical_live[cat]} backed={critical_backed[cat]} not_backed={critical_not_backed[cat]}")
+        print(f"critical {cat}: live={critical_live[cat]} backed={critical_backed[cat]} not_backed={critical_not_backed[cat]} modified={critical_modified[cat]}")
 
     if show_paths:
         for label, items in (
-            ("missing_before_start", missing_before_start),
+            ("missing_plain", missing_plain),
+            ("vanished_still_live", vanished_still_live),
+            ("vanished_critical_gone", vanished_critical_gone),
+            ("vanished_gone", vanished_gone),
+            ("skipped_large", skipped_large_hits),
+            ("skipped_secrets", skipped_secrets_hits),
             ("new_after_start", new_after_start),
             ("mismatch_before_start", mismatch_before_start),
             ("modified_after_start", modified_after_start),
             ("in_backup_only", in_backup_only),
+            ("disappeared_during_compare", disappeared_during_compare),
             ("walk_errors", walk_errors),
         ):
             for entry_path in items:
@@ -253,15 +335,28 @@ def compare(manifest_path: Path, receipt_path: Path, base_dir: Path, *, show_pat
         reasons.append("來源不存在: " + ", ".join(missing_sources))
     if walk_errors:
         reasons.append(f"走訪出錯({len(walk_errors)})")
+    if disappeared_critical:
+        reasons.append(f"比對途中關鍵類消失({len(disappeared_critical)})")
     if same == 0:
         reasons.append("same == 0")
-    if missing_before_start:
-        reasons.append(f"missing_before_start={len(missing_before_start)}")
+    if skipped_large_hits:
+        reasons.append(f"skipped_large={len(skipped_large_hits)}")
+    if skipped_secrets_hits:
+        reasons.append(f"skipped_secrets={len(skipped_secrets_hits)}")
+    if vanished_still_live:
+        reasons.append(f"vanished_still_live={len(vanished_still_live)}")
+    if vanished_critical_gone:
+        reasons.append(f"vanished_critical={len(vanished_critical_gone)}")
+    if missing_plain:
+        reasons.append(f"missing_before_start={len(missing_plain)}")
     if mismatch_before_start:
         reasons.append(f"mismatch_before_start={len(mismatch_before_start)}")
-    crit_missing = [c for c in CRITICAL_ITEMS if critical_not_backed[c] > 0]
-    if crit_missing:
-        reasons.append("關鍵類未備份(" + ", ".join(crit_missing) + ")：有新檔，再備份一次再比")
+    empty_critical = [c for c in CRITICAL_DATA_ITEMS if critical_live[c] == 0]
+    if empty_critical:
+        reasons.append("關鍵類 live=0(" + ", ".join(empty_critical) + ")")
+    dirty_critical = [c for c in CRITICAL_ITEMS if critical_not_backed[c] > 0 or critical_modified[c] > 0]
+    if dirty_critical:
+        reasons.append("關鍵類有新檔或改過(" + ", ".join(dirty_critical) + ")，再備份一次再比")
 
     if reasons:
         print("FAIL: " + "；".join(reasons))

@@ -115,7 +115,7 @@ python3 -B "$STAGE/live-edit/tests/compare_p4_routes.py" "$CONF/routes.json" "$B
 
 ### 更新程式
 
-上面第 2 節的 `cp -n` 遇到已存在的舊檔會直接跳過並回 exit 0，所以巡檢 `manual-installs` 報 `live-edit` 內容不同時，**不要照第 2 節重跑 `cp -n`**，請改用以下步驟（任何一步失敗就會停，不會覆蓋或重啟）：
+上面第 2 節的 `cp -n` 遇到已存在的舊檔會直接跳過並回 exit 0，所以巡檢 `manual-installs` 報 `live-edit` 內容不同時，**不要照第 2 節重跑 `cp -n`**，請改用以下步驟（先用 `$BK/stage/live-edit/` 的新程式檢查設定，通過才覆蓋正式程式並重啟，任何一步失敗就會停）：
 
 ```sh
 SHA="<目標 commit>"
@@ -125,19 +125,21 @@ BK="$HOME/Backups/ops54-update-$(date +%Y%m%d-%H%M%S)"
 mkdir -m 700 -p "$BK/old" "$BK/stage" &&
 cp "$APP/store.py" "$APP/lock_handoff.py" "$APP/mcp_server.py" "$APP/public_router.py" "$APP/deploy.py" "$BK/old/" &&
 git -C /Volumes/JCV-Projects/app/jcv-ops archive "$SHA" live-edit | tar -x -C "$BK/stage" &&
+python3 -B "$BK/stage/live-edit/deploy.py" check-config "$HOME/.config/jcv-live-edit/config.json" &&
+python3 -B "$BK/stage/live-edit/public_router.py" --config "$HOME/.config/jcv-live-edit/routes.json" --check &&
 cp "$BK/stage/live-edit/store.py" "$BK/stage/live-edit/lock_handoff.py" "$BK/stage/live-edit/mcp_server.py" "$BK/stage/live-edit/public_router.py" "$BK/stage/live-edit/deploy.py" "$APP/" &&
-python3 -B "$APP/deploy.py" check-config "$HOME/.config/jcv-live-edit/config.json" &&
-python3 -B "$APP/public_router.py" --config "$HOME/.config/jcv-live-edit/routes.json" --check &&
 launchctl kickstart -k "gui/$(id -u)/com.jcv.live-edit.mcp" &&
 launchctl kickstart -k "gui/$(id -u)/com.jcv.live-edit.router" &&
 /usr/bin/python3 -I -B /Volumes/JCV-Projects/runtime/jcv-ops/ha-pending/current/ops_prod_check.py | grep -o '{[^{}]*"manual-installs"[^{}]*}'
 ```
 
-若 `check-config` 或 `routes.json --check` 失敗，先不要重啟，用備份還原五個程式檔：
+若覆蓋或重啟後需要退回，用備份還原五個程式檔並重啟：
 
 ```sh
 : "${BK:?}" "${APP:?}" &&
-cp "$BK/old/store.py" "$BK/old/lock_handoff.py" "$BK/old/mcp_server.py" "$BK/old/public_router.py" "$BK/old/deploy.py" "$APP/"
+cp "$BK/old/store.py" "$BK/old/lock_handoff.py" "$BK/old/mcp_server.py" "$BK/old/public_router.py" "$BK/old/deploy.py" "$APP/" &&
+launchctl kickstart -k "gui/$(id -u)/com.jcv.live-edit.mcp" &&
+launchctl kickstart -k "gui/$(id -u)/com.jcv.live-edit.router"
 ```
 
 ## 3. LaunchAgent（兩個：mcp、router）

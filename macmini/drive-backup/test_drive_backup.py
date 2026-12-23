@@ -925,11 +925,11 @@ class DriveBackupTests(unittest.TestCase):
             ["strategy-brain", "podcast", "tools-records", "briefs", "pd-data", "market-data", "imap", "live-edit", "prod-records", "live-state"],
         )
         self.assertEqual(by_name["briefs"]["max_file_mib"], 20)
-        self.assertEqual(by_name["prod-records"]["max_file_mib"], 20)
+        self.assertEqual(by_name["prod-records"]["max_file_mib"], 64)
         self.assertEqual(by_name["prod-records"]["paths"], ["tools/prod-requests", "tools/HA-inbox"])
         self.assertEqual(
             by_name["prod-records"]["exclude"],
-            ["*.zip", "*.tar", "*.tgz", "*.gz", "*.png", "*.jpg", "worktree*", "jcv-podcast-*candidate*"],
+            ["*.zip", "*.tar", "*.tgz", "*.gz", "*.png", "*.jpg", "*.mp3", "*.wav", "*.m4a", "*.mp4", "worktree*", "jcv-podcast-*candidate*"],
         )
         self.assertEqual(
             by_name["live-state"]["paths"],
@@ -1514,27 +1514,39 @@ class DriveBackupTests(unittest.TestCase):
                 self.assertNotEqual(self._run_cli(cfg_bad, "--dry-run", "--now", SUN_OK).returncode, 0)
                 self.assertNotEqual(self._run_cli(cfg_bad, "--now", SUN_OK).returncode, 0)
                 self.assertEqual(json.loads(self.receipt.read_text(encoding="utf-8"))["result"], "preflight_failed")
-        # Case 1: required file does not exist
+        # Case 1: 不存在
         cfg_missing = self._cfg([{"name": "mi", "base": str(self.src), "paths": ["mi"], "exclude": [], "must_include": ["mi/holdings.json"]}])
         r_dry = self._run_cli(cfg_missing, "--dry-run", "--now", SUN_OK)
         self.assertNotEqual(r_dry.returncode, 0)
-        self.assertIn("mi/holdings.json", r_dry.stderr)
+        self.assertIn("mi/holdings.json（不存在）", r_dry.stderr)
         r_run = self._run_cli(cfg_missing, "--now", "2026-12-27T03:30:00+08:00")
         self.assertNotEqual(r_run.returncode, 0)
-        self.assertIn("mi/holdings.json", json.loads(self.receipt.read_text(encoding="utf-8"))["packages"][0]["error"])
-        # Case 2: required file exists but is excluded by exclude rule
+        self.assertIn("mi/holdings.json（不存在）", json.loads(self.receipt.read_text(encoding="utf-8"))["packages"][0]["error"])
+        # Case 2: 被排除
         (pkg_dir / "holdings.log").write_text("excluded", encoding="utf-8")
         cfg_excl = self._cfg([{"name": "mi", "base": str(self.src), "paths": ["mi"], "exclude": ["*.log"], "must_include": ["mi/holdings.log"]}])
         r_dry_e = self._run_cli(cfg_excl, "--dry-run", "--now", SUN_OK)
         self.assertNotEqual(r_dry_e.returncode, 0)
-        self.assertIn("mi/holdings.log", r_dry_e.stderr)
+        self.assertIn("mi/holdings.log（被排除）", r_dry_e.stderr)
         r_run_e = self._run_cli(cfg_excl, "--now", "2026-12-27T03:35:00+08:00")
         self.assertNotEqual(r_run_e.returncode, 0)
-        self.assertIn("mi/holdings.log", json.loads(self.receipt.read_text(encoding="utf-8"))["packages"][0]["error"])
-        # Case 3: required file vanishes between collect_entries and build_tar
+        self.assertIn("mi/holdings.log（被排除）", json.loads(self.receipt.read_text(encoding="utf-8"))["packages"][0]["error"])
+        # Case 3: 像憑證
         req = pkg_dir / "holdings.json"
-        req.write_text("{}", encoding="utf-8")
+        fake_tok = "sk-" + "ant-" + "api03-" + "A1B2C3D4E5F6G7H8I9J0"
+        req.write_text(f'{{"k":"{fake_tok}"}}', encoding="utf-8")
         cfg_ok = self._cfg([{"name": "mi", "base": str(self.src), "paths": ["mi"], "exclude": [], "must_include": ["mi/holdings.json"]}])
+        r_sec = self._run_cli(cfg_ok, "--now", "2026-12-27T03:37:00+08:00")
+        self.assertNotEqual(r_sec.returncode, 0)
+        self.assertIn("mi/holdings.json（像憑證）", json.loads(self.receipt.read_text(encoding="utf-8"))["packages"][0]["error"])
+        # Case 4: 太大
+        req.write_bytes(b"x" * (2 * 1024 * 1024))
+        cfg_lrg = self._cfg([{"name": "mi", "base": str(self.src), "paths": ["mi"], "exclude": [], "max_file_mib": 1, "must_include": ["mi/holdings.json"]}])
+        r_lrg = self._run_cli(cfg_lrg, "--now", "2026-12-27T03:38:00+08:00")
+        self.assertNotEqual(r_lrg.returncode, 0)
+        self.assertIn("mi/holdings.json（太大）", json.loads(self.receipt.read_text(encoding="utf-8"))["packages"][0]["error"])
+        # Case 5: 途中消失
+        req.write_text("{}", encoding="utf-8")
         orig_collect = db.collect_entries
 
         def collect_then_unlink_req(pkg, vanished=None):
@@ -1545,12 +1557,53 @@ class DriveBackupTests(unittest.TestCase):
         with patch.object(db, "wait_uploaded", return_value=True), patch.object(db, "collect_entries", side_effect=collect_then_unlink_req):
             rc_v = db.main(["--config", str(cfg_ok), "--now", "2026-12-27T03:40:00+08:00"])
         self.assertEqual(rc_v, 1)
-        self.assertIn("mi/holdings.json", json.loads(self.receipt.read_text(encoding="utf-8"))["packages"][0]["error"])
-        # Case 4: required file present and archived -> succeeds
+        self.assertIn("mi/holdings.json（途中消失）", json.loads(self.receipt.read_text(encoding="utf-8"))["packages"][0]["error"])
+        # Case 6: 正常
         req.write_text("{}", encoding="utf-8")
         r_ok = self._run_cli(cfg_ok, "--now", "2026-12-27T03:45:00+08:00")
         self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
         self.assertTrue(json.loads(self.receipt.read_text(encoding="utf-8"))["ok"])
+
+    def test_source_symlink_rejected_and_oserror_in_verify_preserves_other_packages(self):
+        real_dir = self.src / "real_dir"
+        real_dir.mkdir()
+        (real_dir / "a.txt").write_text("a", encoding="utf-8")
+        link_dir = self.src / "sym_src"
+        link_dir.symlink_to(real_dir)
+        cfg_sym = self._cfg([{"name": "sym", "base": str(self.src), "paths": ["sym_src"], "exclude": []}])
+        r_dry = self._run_cli(cfg_sym, "--dry-run", "--now", SUN_OK)
+        self.assertNotEqual(r_dry.returncode, 0)
+        self.assertIn("source path sym_src is a symlink", r_dry.stderr)
+        r_run = self._run_cli(cfg_sym, "--now", "2026-12-27T03:30:00+08:00")
+        self.assertNotEqual(r_run.returncode, 0)
+        self.assertIn("source path sym_src is a symlink", json.loads(self.receipt.read_text(encoding="utf-8"))["packages"][0]["error"])
+        # Pkg 1 fails AND _verify_source_ids raises PermissionError -> keep original error, pkg 2 still runs!
+        (self.src / "good.txt").write_text("ok", encoding="utf-8")
+        cfg_two = self._cfg([
+            {"name": "bad1", "base": str(self.src), "paths": ["real_dir"], "exclude": []},
+            {"name": "ok2", "base": str(self.src), "paths": ["good.txt"], "exclude": []},
+        ])
+        orig_build_tar = db.build_tar
+        orig_verify = db._verify_source_ids
+
+        def fail_first_tar(pkg, *args, **kwargs):
+            if pkg["name"] == "bad1":
+                raise RuntimeError("original-boom")
+            return orig_build_tar(pkg, *args, **kwargs)
+
+        def perm_err_on_bad1(pkg, before):
+            if pkg["name"] == "bad1":
+                raise PermissionError(13, "denied")
+            return orig_verify(pkg, before)
+
+        with patch.object(db, "wait_uploaded", return_value=True), patch.object(db, "build_tar", side_effect=fail_first_tar), patch.object(db, "_verify_source_ids", side_effect=perm_err_on_bad1):
+            rc = db.main(["--config", str(cfg_two), "--now", "2026-12-27T03:35:00+08:00"])
+        self.assertEqual(rc, 1)
+        rec = json.loads(self.receipt.read_text(encoding="utf-8"))
+        by_name = {p["name"]: p for p in rec["packages"]}
+        self.assertEqual(list(by_name), ["bad1", "ok2"])
+        self.assertIn("original-boom", by_name["bad1"]["error"])
+        self.assertTrue(by_name["ok2"]["ok"])
 
 
 if __name__ == "__main__":

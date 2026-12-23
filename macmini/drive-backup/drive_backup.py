@@ -148,8 +148,13 @@ def _clean_staging_root(staging_root: Path) -> None:
         except OSError:
             pass
 def _source_ids(pkg: dict) -> dict[str, tuple[int, int] | None]:
-    base = Path(pkg["base"])
-    return {rel: ((st.st_dev, st.st_ino) if stat.S_ISDIR(st.st_mode) else None) for rel in pkg["paths"] for st in [(base / rel).lstat()]}
+    base, out = Path(pkg["base"]), {}
+    for rel in pkg["paths"]:
+        st = (base / rel).lstat()
+        if stat.S_ISLNK(st.st_mode):
+            raise RuntimeError(f"source path {rel} is a symlink")
+        out[rel] = (st.st_dev, st.st_ino) if stat.S_ISDIR(st.st_mode) else None
+    return out
 def _verify_source_ids(pkg: dict, before: dict[str, tuple[int, int] | None]) -> None:
     base = Path(pkg["base"])
     for rel, prev_id in before.items():
@@ -157,16 +162,37 @@ def _verify_source_ids(pkg: dict, before: dict[str, tuple[int, int] | None]) -> 
             st = (base / rel).lstat()
         except FileNotFoundError:
             raise RuntimeError(f"source path {rel} 備份途中不見或被換掉")
+        if stat.S_ISLNK(st.st_mode):
+            raise RuntimeError(f"source path {rel} is a symlink")
         if prev_id is not None and (not stat.S_ISDIR(st.st_mode) or (st.st_dev, st.st_ino) != prev_id):
             raise RuntimeError(f"source path {rel} 備份途中不見或被換掉")
-def _check_must_include(pkg: dict, present_paths: set[str]) -> None:
+def _has_or_parent(norm: str, items: set[str]) -> bool:
+    parts = norm.split("/")
+    return any("/".join(parts[:i]) in items for i in range(1, len(parts) + 1))
+def _check_must_include(pkg: dict, present_paths: set[str], *, excluded=(), skipped_large=(), skipped_secrets=(), vanished=()) -> None:
     required = pkg.get("must_include")
     if not required:
         return
+    sec_paths = {x["path"] for x in skipped_secrets if isinstance(x, dict) and isinstance(x.get("path"), str)}
+    lrg_paths = {x["path"] for x in skipped_large if isinstance(x, dict) and isinstance(x.get("path"), str)}
+    van_set, exc_set = set(vanished), set(excluded)
+    extra, includes = tuple(pkg.get("exclude") or ()), tuple(pkg.get("include") or ())
     for rel in required:
         norm = "/".join(Path(rel).parts)
-        if norm not in present_paths:
-            raise RuntimeError(f"must_include missing in {pkg['name']}: {norm}")
+        if norm in present_paths:
+            continue
+        rparts = Path(norm).parts
+        if norm in sec_paths:
+            reason = "像憑證"
+        elif norm in lrg_paths:
+            reason = "太大"
+        elif _has_or_parent(norm, van_set):
+            reason = "途中消失"
+        elif _has_or_parent(norm, exc_set) or is_excluded(rparts, extra) or (includes and not is_included(rparts, includes)):
+            reason = "被排除"
+        else:
+            reason = "不存在"
+        raise RuntimeError(f"must_include missing in {pkg['name']}: {norm}（{reason}）")
 def _raise_unless_not_found(exc: OSError) -> None:
     if not isinstance(exc, FileNotFoundError):
         raise exc
@@ -329,7 +355,7 @@ def build_tar(pkg: dict, entries: list[tuple[Path, str, str, int]], stage: Path,
     finally:
         snap.unlink(missing_ok=True)
     try:
-        _check_must_include(pkg, {e["path"] for e in manifest_entries})
+        _check_must_include(pkg, {e["path"] for e in manifest_entries}, excluded=excluded_list, skipped_large=skipped_large, skipped_secrets=skipped_secrets, vanished=vanished)
     except RuntimeError:
         tar_part.unlink(missing_ok=True)
         raise
@@ -535,7 +561,7 @@ def _run_dry_run(packages: list[dict]) -> int:
             _verify_source_ids(pkg, src_ids)
             raise
         _verify_source_ids(pkg, src_ids)
-        _check_must_include(pkg, {rel for _, rel, _, _ in entries})
+        _check_must_include(pkg, {rel for _, rel, _, _ in entries}, excluded=excl, skipped_large=skipped_large, vanished=vanished)
         pkg_bytes = sum(e[3] for e in entries)
         sf, sb, se, sl, sv = sf + len(entries), sb + pkg_bytes, se + len(excl), sl + len(skipped_large), sv + len(vanished)
         print(f"PACKAGE {pkg['name']}: files={len(entries)} size={pkg_bytes} bytes excluded={len(excl)} skipped_large={len(skipped_large)} vanished={len(vanished)}")
@@ -571,7 +597,7 @@ def _execute_run(cfg: dict, now: datetime, rec_path: Path, accept_shrink: set[st
             vanished: list[str] = []
             src_ids = _source_ids(pkg)
             entries, excluded, skipped_large = collect_entries(pkg, vanished)
-            _check_must_include(pkg, {rel for _, rel, _, _ in entries})
+            _check_must_include(pkg, {rel for _, rel, _, _ in entries}, excluded=excluded, skipped_large=skipped_large, vanished=vanished)
             arts, info = build_bundles(pkg, entries, stage) if pkg.get("type") == "git-bundle" else build_tar(pkg, entries, stage, excluded, skipped_large, vanished)
             _verify_source_ids(pkg, src_ids)
             _check_shrink(pkg["name"], info, prev_pkgs.get(pkg["name"]), accept_shrink, corrupt_receipt, pkg.get("shrink_check"))
@@ -590,6 +616,8 @@ def _execute_run(cfg: dict, now: datetime, rec_path: Path, accept_shrink: set[st
                     _verify_source_ids(pkg, src_ids)
                 except RuntimeError as src_exc:
                     exc = src_exc
+                except OSError:
+                    pass
             all_ok = False
             results.append({"name": pkg["name"], "file_count": 0, "size": 0, "source_bytes": 0, "sha256": None, "files": [], "uploaded": False, "ok": False, "elapsed_sec": round(time.monotonic() - pt0, 2), "excluded_count": 0, "skipped_large": [], "skipped_secrets": [], "vanished": [], "not_scanned": 0, "error": f"{type(exc).__name__}: {exc}"})
     shutil.rmtree(stage, ignore_errors=True)

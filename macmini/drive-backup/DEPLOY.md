@@ -43,13 +43,13 @@ chmod 0600 "$HOME/.config/jcv/drive-backup/config.json"
 chmod 600 "$HOME/.config/jcv/drive-backup/config.json"
 ```
 
-5. 先確認空間（程式只在開跑時檢查一次：每週內碟可用 > 20 GiB、外接碟 > 10 GiB；實際壓縮後每週約 4 GiB）：
+5. 先確認空間（程式只在開跑時檢查一次：每週內碟可用 > 20 GiB、外接碟 > 10 GiB）：
 
 ```sh
 df -h / /Volumes/JCV-Projects
 ```
 
-- **雲端與內碟空間估算**：每週保留 4 份＋1 份上傳中，刪掉的舊份還會在雲端垃圾桶占 30 天（約 4–5 份），雲端方案建議抓單次壓縮前上限（約 10.7 GiB）的 10 倍、至少 100 GB。寫進雲端資料夾的檔案在移掉本機複本（`dataless`）之前會先占**內碟**，請預留單次上傳量以上的內碟可用空間。
+- **雲端與內碟空間估算**：乾跑 `TOTAL` 的壓縮前大小就是單次備份上限；雲端方案請抓**單次上限的 10 倍，至少 100 GB**（涵蓋保留 4 份、上傳中 1 份，以及刪掉的舊份在雲端垃圾桶再占 30 天）。寫進雲端資料夾的檔案在移掉本機複本（`dataless`）之前會先占**內碟**，請預留單次上傳量以上的內碟可用空間。
 
 ### 只換程式（不碰設定檔）
 
@@ -78,7 +78,7 @@ readlink /Volumes/JCV-Projects/runtime/jcv-ops/drive-backup/current
 /Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14 -I -B /Volumes/JCV-Projects/runtime/jcv-ops/drive-backup/current/drive_backup.py --config "$HOME/.config/jcv/drive-backup/config.json" --dry-run
 ```
 
-（備註：`tools/briefs` 已獨立為 `briefs` 包，只收文字／程式檔並排除 `*proof*`、`*minimal*`、`*replay*`、`*rehearsal*`、`worktree*`，`briefs` 與 `prod-records` 皆設 `max_file_mib: 20`；超過上限的檔案記在 `skipped_large`，符合常見憑證格式的文字檔記在 `skipped_secrets` 且不寫入內容，二進位檔不掃並計入 `not_scanned`。硬排除規則與設定檔 `exclude` 命中的路徑會列在該包 `.manifest.json` 的 `excluded`；**有設 `include` 的包（如 `briefs`），副檔名不在清單裡的檔是直接跳過、不會寫進 `excluded`**。有設 `must_include` 的包（如 `pd-data` 要求 `holdings.json`），清單裡任何一個檔沒收到（不在、被排除、途中消失）都會讓整包失敗。備份途中消失的來源檔案或子資料夾會記在該包 manifest 與收據的 `vanished`，乾跑也會印出 `vanished=N`；`paths` 列的來源本身不見、被換成新資料夾，或遇到權限錯誤仍照舊整包失敗。）
+（備註：`tools/briefs` 已獨立為 `briefs` 包，只收文字／程式檔並排除 `*proof*`、`*minimal*`、`*replay*`、`*rehearsal*`、`worktree*`，`briefs` 設 `max_file_mib: 20`、`prod-records` 設 `max_file_mib: 64` 且排除 `*.mp3`、`*.wav`、`*.m4a`、`*.mp4`；超過上限的檔案記在 `skipped_large`，符合常見憑證格式的文字檔記在 `skipped_secrets` 且不寫入內容，二進位檔不掃並計入 `not_scanned`。**乾跑後 `skipped_large` 必須是 `0` 才裝排程**，不是 `0` 就逐個決定排除或調高上限；並請一併檢查 `prod-records`、`live-state` 的 `[excluded]` 清單有沒有不該排除的（固定規則會排除檔名含 `oauth` 的做單，這是已知的）。硬排除規則與設定檔 `exclude` 命中的路徑會列在該包 `.manifest.json` 的 `excluded`；**有設 `include` 的包（如 `briefs`），副檔名不在清單裡的檔是直接跳過、不會寫進 `excluded`**。有設 `must_include` 的包（如 `pd-data` 要求 `holdings.json`），清單裡任何一個檔沒收到都會讓整包失敗並標明原因（不存在／被排除／像憑證／太大／途中消失）。備份途中消失的來源檔案或子資料夾會記在該包 manifest 與收據的 `vanished`，乾跑也會印出 `vanished=N`；`paths` 列的來源本身是捷徑、途中不見、被換成新資料夾，或遇到權限錯誤仍照舊整包失敗。）
 
 3. 確認本次要使用的 Google 雲端硬碟桌面版資料夾路徑正確且已登入。
 4. 確認清單無誤後，執行第一次正式手動備份（每次執行建立獨立資料夾 `YYYY-MM-DD-HHMMSS/`；失敗時改名為 `YYYY-MM-DD-HHMMSS-FAILED`，待下一次全部成功且 `keep_backups` 不是 `null` 後自動清理）：
@@ -100,21 +100,20 @@ readlink /Volumes/JCV-Projects/runtime/jcv-ops/drive-backup/current
 cat "$HOME/Library/Logs/jcv-drive-backup/last.json"
 ```
 
-（提醒：**第一次跑，以及加減一包之後的第一次**，沒有相同包名組合的前一次收據可以自動比對，請人工核對每包檔數；目前共 **10 包**，參考值見下方基準表，其中 `imap` 已納入 `prediction-ledger`（約 955 MB），新增的 `prod-records` 與 `live-state` 檔數待 12/26 乾跑實填。**未壓縮大小不是上傳量**：`live-edit` 工作目錄 3.68 GiB，實際上傳的是三個 Git bundle（合計約 1.44 GiB），壓縮後整份每週備份實估約 4 GiB。）
+（提醒：**第一次跑，以及加減一包之後的第一次**，沒有相同包名組合的前一次收據可以自動比對，請人工核對每包檔數。目前共 **10 包**，**檔數、大小以當天乾跑為準，記在當次的安裝單**。兩個空間算法：乾跑 `TOTAL` 的壓縮前大小就是單次上限；雲端空間抓單次上限的 10 倍，至少 100 GB。）
 
-| 包名 | 檔數（12/23 參考） | 約計大小 |
-| --- | ---: | ---: |
-| strategy-brain | 102 | 1.79 MiB |
-| podcast | 48,210 | 5.95 GiB |
-| tools-records | 337 | 35.16 MiB |
-| briefs | 10,916 | 302.92 MiB |
-| pd-data | 24,586（會隨估值預熱跳動） | 238.02 MiB |
-| market-data | 2,575 | 137.13 MiB |
-| imap | 9,878（不含帳本）＋`prediction-ledger` | 2.66 GiB＋約 955 MB |
-| live-edit | 3 | 3.68 GiB（working trees；bundle 約 1.44 GiB） |
-| prod-records | 待 12/26 乾跑實填 | `max_file_mib: 20` |
-| live-state | 待 12/26 乾跑實填 | 待實填 |
-| TOTAL（10 包） | 原 8 包 96,607＋新增 | 壓縮後約 4 GiB |
+| 包名 | 內容說明 |
+| --- | --- |
+| strategy-brain | 策略大腦資料（`runtime/strategy-brain`） |
+| podcast | Podcast 資料（`runtime/jcv-podcast/podcast`） |
+| tools-records | 交接紀錄與研究紀錄（`tools/handoff`、`tools/research-step1`、`tools/WORKFLOW.md`） |
+| briefs | 施工單文字／程式檔（`tools/briefs`，`max_file_mib: 20`） |
+| pd-data | PD 正式資料與稽核紀錄（`runtime/portfolio-dashboard/data`、`logs` 排除 `*.log`） |
+| market-data | 行情資料（`runtime/market-data`） |
+| imap | IMAP 資料與帳本（`runtime/imap-producer/data`，含 `prediction-ledger`） |
+| live-edit | 三個 `live-edit` Git 程式庫 bundle |
+| prod-records | 正式操作與收件紀錄（`tools/prod-requests`、`tools/HA-inbox`，排除影音壓縮圖片、`max_file_mib: 64`） |
+| live-state | `live-edit` 課程狀態／核可圖資與 Podcast 執行設定（8 條路徑） |
 
 7. 用獨立小測試（另一個 `Label`、另一個目的地、另一個收據、獨立 log，且移除排程時間）驗證排程環境讀得到外接碟、也寫得進雲端硬碟。
 
@@ -126,7 +125,7 @@ cat "$HOME/Library/Logs/jcv-drive-backup/last.json"
 SMOKE_DEST="/Users/<USER>/Library/CloudStorage/GoogleDrive-<ACCOUNT>/我的雲端硬碟/jcv-backups-smoke"
 : "${SMOKE_DEST:?}" &&
 mkdir -p "$SMOKE_DEST" &&
-cat > "$HOME/.config/jcv/drive-backup/smoke-config.json" <<'JSON'
+cat > "$HOME/.config/jcv/drive-backup/smoke-config.json" <<'JSON' &&
 {
   "destination": "/Users/<USER>/Library/CloudStorage/GoogleDrive-<ACCOUNT>/我的雲端硬碟/jcv-backups-smoke",
   "staging_dir": "/Volumes/JCV-Projects/cache/drive-backup-smoke",
@@ -159,7 +158,7 @@ CUR=$(readlink /Volumes/JCV-Projects/runtime/jcv-ops/drive-backup/current)
 COMMIT=$(basename "$CUR")
 : "${CUR:?}" "${COMMIT:?}" &&
 git -C "$OPS_REPO" show "$COMMIT:macmini/drive-backup/local.jcv.drive-backup.plist" > "$HOME/Library/LaunchAgents/local.jcv.drive-backup-smoke.plist" &&
-/usr/bin/python3 -I - "$HOME/Library/LaunchAgents/local.jcv.drive-backup-smoke.plist" "$HOME/.config/jcv/drive-backup/smoke-config.json" "$HOME/Library/Logs/jcv-drive-backup" <<'PY'
+/usr/bin/python3 -I - "$HOME/Library/LaunchAgents/local.jcv.drive-backup-smoke.plist" "$HOME/.config/jcv/drive-backup/smoke-config.json" "$HOME/Library/Logs/jcv-drive-backup" <<'PY' &&
 import plistlib, sys
 from pathlib import Path
 p = Path(sys.argv[1])
@@ -224,7 +223,7 @@ launchctl print "gui/$(id -u)/local.jcv.drive-backup" | head -n 20
 ```sh
 BACKUP_DIR="<雲端目的地>/<日期>"
 : "${BACKUP_DIR:?}" &&
-cat > /tmp/evict.js <<'EOF'
+cat > /tmp/evict.js <<'EOF' &&
 ObjC.import("Foundation");
 function run(argv) {
   return argv.map(p => $.NSFileManager.defaultManager.evictUbiquitousItemAtURLError($.NSURL.fileURLWithPath(p), null) ? "evicted" : "failed").join("\n");
@@ -404,7 +403,20 @@ PY
 
 **d. 不可以解到正式資料夾**，做完務必刪掉暫存目錄。
 
-#### 5a. 先移除本機複本，確認 3 個檔都變 `dataless`
+#### 5a. 備份完成後馬上用 `compare_live.py` 跟正式資料夾逐檔比對（只印數字）
+
+```sh
+PY=/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14
+DEST=$("$PY" -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["destination"])' "$HOME/.config/jcv/drive-backup/pd-daily.json")
+RUN=$("$PY" -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["run_dir"])' "$HOME/Library/Logs/jcv-drive-backup/pd-daily.json")
+: "${DEST:?}" "${RUN:?}" &&
+"$PY" -I -B /Volumes/JCV-Projects/runtime/jcv-ops/drive-backup/current/compare_live.py --manifest "$DEST/$RUN/pd-data.manifest.json" --receipt "$HOME/Library/Logs/jcv-drive-backup/pd-daily.json" --base /Volumes/JCV-Projects
+```
+
+- 怎麼看結果：最後一行要印 `PASS`（結束碼 `0`）。若印 `FAIL: 原因`（結束碼 `1`），會分開列出原因（收據未成功／`uploaded` 不是 `true`／來源不存在／走訪出錯／關鍵類消失／`same == 0`／`skipped_large`／`skipped_secrets`／`vanished_still_live`／`vanished_critical`／`missing_before_start`／`mismatch_before_start`／某關鍵類 `live=0`／「關鍵類有新檔或改過，再備份一次再比」）。
+- 若 `new_after_start` 不是 `0`，加 `--show-paths` 再跑一次看一眼，確認都是剛產出的檔才算過。平常不加 `--show-paths` 只印數字。
+
+#### 5b. 移除本機複本，確認 3 個檔都變 `dataless`
 
 ```sh
 PY=/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14
@@ -412,7 +424,7 @@ DEST=$("$PY" -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["destina
 RUN=$("$PY" -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["run_dir"])' "$HOME/Library/Logs/jcv-drive-backup/pd-daily.json")
 : "${DEST:?}" "${RUN:?}" &&
 BACKUP_DIR="$DEST/$RUN" &&
-cat > /tmp/evict.js <<'EOF'
+cat > /tmp/evict.js <<'EOF' &&
 ObjC.import("Foundation");
 function run(argv) {
   return argv.map(p => $.NSFileManager.defaultManager.evictUbiquitousItemAtURLError($.NSURL.fileURLWithPath(p), null) ? "evicted" : "failed").join("\n");
@@ -426,7 +438,7 @@ rm -f /tmp/evict.js
 
 剛寫進去的檔本機還留著一份，不移掉的話讀到的是本機那份、不是雲端那份。若回 `failed` 或沒看到 3 個 `dataless`，改用 Finder 右鍵 →「移除下載項目」，確認 3 個都是 `dataless` 再往下。
 
-#### 5b. 跑 `verify_restore.py`
+#### 5c. 跑 `verify_restore.py`
 
 ```sh
 PY=/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14
@@ -440,19 +452,6 @@ mkdir -m 700 -p "$WORK_DIR" &&
 ```
 
 預期：`VERIFY OK`、`from_cloud=2/2`、`issues=0`。
-
-#### 5c. 用 `compare_live.py` 跟正式資料夾逐檔比對（只印數字）
-
-```sh
-PY=/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14
-DEST=$("$PY" -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["destination"])' "$HOME/.config/jcv/drive-backup/pd-daily.json")
-RUN=$("$PY" -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["run_dir"])' "$HOME/Library/Logs/jcv-drive-backup/pd-daily.json")
-: "${DEST:?}" "${RUN:?}" &&
-"$PY" -I -B /Volumes/JCV-Projects/runtime/jcv-ops/drive-backup/current/compare_live.py --manifest "$DEST/$RUN/pd-data.manifest.json" --receipt "$HOME/Library/Logs/jcv-drive-backup/pd-daily.json" --base /Volumes/JCV-Projects
-```
-
-- 怎麼看結果：最後一行要印 `PASS`（結束碼 `0`）。若印 `FAIL: 原因`（結束碼 `1`），會列出是來源不存在、走訪出錯、`same == 0`、`missing_before_start > 0`、`mismatch_before_start > 0`、17 類關鍵資料有未備份檔（「有新檔，再備份一次再比」），或收據與 manifest 不符。
-- 平常只印數字；要查是哪幾個檔案造成差異，再自行加上 `--show-paths` 重跑一次。
 
 #### 5d. 清理還原暫存（絕不解到正式資料夾）
 
