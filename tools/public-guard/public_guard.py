@@ -10,6 +10,7 @@ Findings name the place and a SHA-256, never the value itself.
 
 .public-guard-allow in the repository root lists exceptions, one per line: the full SHA-256 of a value
 that is meant to be public, or `path:<glob>` for downloaded third-party pages (Drive IDs only).
+private-terms/<repo>.txt next to this script checks per-repo case-insensitive regexes (`private-term`); .public-guard-allow does not apply to them.
 Standard library only; Python 3.9 or newer.
 """
 from fnmatch import fnmatchcase
@@ -19,6 +20,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import warnings
 
 EDGE = "A-Za-z0-9_-"
 # File and folder IDs have 33 characters, native Docs 44, old folders 28 (0B...). A name may touch one with - or _.
@@ -86,23 +88,25 @@ def load_terms(url):
     name = re.split(r"[/:]", url.strip().rstrip("/"))[-1].removesuffix(".git")
     if not REPO_NAME.match(name) or name in (".", ".."):
         return ()
-    path = Path(__file__).resolve().parent / "private-terms" / f"{name}.txt"
+    path = Path(__file__).absolute().parent / "private-terms" / f"{name}.txt"
     try:
         path.lstat()
     except FileNotFoundError:
         return ()
     patterns = []
-    for number, raw in enumerate(path.read_bytes().splitlines(), 1):
-        try:
-            line = raw.decode("utf-8").strip()
-            if not line or line.startswith("#"):
-                continue
-            compiled = re.compile(line, re.I)
-        except (UnicodeDecodeError, re.error):
-            raise ValueError(f"private-terms line {number}: invalid entry")
-        if compiled.search("") is not None:
-            raise ValueError(f"private-terms line {number}: matches empty string")
-        patterns.append(compiled)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        for number, raw in enumerate(path.read_bytes().removeprefix(b"\xef\xbb\xbf").splitlines(), 1):
+            try:
+                line = raw.decode("utf-8").strip()
+                if not line or line.startswith("#"):
+                    continue
+                compiled = re.compile(line, re.I)
+            except (UnicodeDecodeError, re.error, Warning):
+                raise ValueError(f"private-terms line {number}: invalid entry")
+            if compiled.search("") is not None:
+                raise ValueError(f"private-terms line {number}: matches empty string")
+            patterns.append(compiled)
     return tuple(patterns)
 
 

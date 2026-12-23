@@ -411,6 +411,12 @@ class PrivateTermsTest(unittest.TestCase):
         self.assertIn("本庫私有字詞", proc.stderr)
         self.assertIn(f"sha256={hashlib.sha256(self.TERM.casefold().encode()).hexdigest()}", proc.stderr)
         self.assert_no_leak(proc, self.TERM, self.CN_TERM)
+        # Leading UTF-8 BOM must not disable the term on line 1.
+        self.write_terms(b"\xef\xbb\xbf" + f"{self.TERM}\n{self.CN_TERM}\n".encode("utf-8"))
+        proc = self.guard("range", self.base, "HEAD")
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("notes/a.md:1", proc.stderr)
+        self.assert_no_leak(proc, self.TERM, self.CN_TERM)
 
     def test_filename_hit_is_masked(self):
         self.write_terms()
@@ -546,6 +552,7 @@ class PrivateTermsTest(unittest.TestCase):
         cases = [
             ("bad_utf8", f"{self.TERM}\n".encode() + b"\xff" + self.SECRET.encode() + b"\n", "line 2"),
             ("bad_regex", f"{self.TERM}\n(?P<{self.SECRET}>a)(?P<{self.SECRET}>b)\n", "line 2"),
+            ("inline_flag", f"{self.TERM}\nZZ(?i){self.SECRET}\n", "line 2"),
             ("empty_star", f"{self.TERM}\na*\n", "line 2"),
             ("empty_alt", f"# comment\n\n{self.SECRET}|\n", "line 3"),
         ]
