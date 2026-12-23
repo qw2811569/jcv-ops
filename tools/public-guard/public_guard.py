@@ -10,6 +10,7 @@ Findings name the place and a SHA-256, never the value itself.
 
 .public-guard-allow in the repository root lists exceptions, one per line: the full SHA-256 of a value
 that is meant to be public, or `path:<glob>` for downloaded third-party pages (Drive IDs only).
+private-terms/<repo>.txt next to this script checks per-repo case-insensitive regexes (`private-term`); .public-guard-allow does not apply to them.
 Standard library only; Python 3.9 or newer.
 """
 from fnmatch import fnmatchcase
@@ -19,6 +20,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import warnings
 
 EDGE = "A-Za-z0-9_-"
 # File and folder IDs have 33 characters, native Docs 44, old folders 28 (0B...). A name may touch one with - or _.
@@ -55,6 +57,7 @@ BRACKET = re.compile(rf"(?s){STRING}|[\[{{(]|[\]}})]")
 TEST_FILE = re.compile(r"(?:^|/)(?:tests?|__tests__|fixtures?)/|[._-]test\.|(?:^|/)test_[^/]*\Z")
 LOCK_FILE = re.compile(r"(?:^|/)(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock)\Z")
 HINT = re.compile(rf"1[{EDGE}]{{32}}|0B[{EDGE}]{{26}}|google\.com|owner|user[-_ ]?quote", re.I)
+REPO_NAME = re.compile(r"[A-Za-z0-9._-]+\Z")
 
 
 def git(*args, stdin=b""):
@@ -79,6 +82,40 @@ def unescape(text):
         char = chr(int(code, 16)) if code else {"/": "/"}.get(match[3], "&" if match[4] else " ")
         return char if char.isprintable() and not (match[2] and ord(char) > 126) else " "
     return ESCAPE.sub(plain, ESCAPE.sub(plain, text))
+
+
+def load_terms(url):
+    name = re.split(r"[/:]", url.strip().rstrip("/"))[-1].removesuffix(".git")
+    if not REPO_NAME.match(name) or name in (".", ".."):
+        return ()
+    path = Path(__file__).absolute().parent / "private-terms" / f"{name}.txt"
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return ()
+    patterns = []
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        for number, raw in enumerate(path.read_bytes().removeprefix(b"\xef\xbb\xbf").splitlines(), 1):
+            try:
+                line = raw.decode("utf-8").strip()
+                if not line or line.startswith("#"):
+                    continue
+                compiled = re.compile(line, re.I)
+            except (UnicodeDecodeError, re.error, Warning):
+                raise ValueError(f"private-terms line {number}: invalid entry")
+            if compiled.search("") is not None:
+                raise ValueError(f"private-terms line {number}: matches empty string")
+            patterns.append(compiled)
+    return tuple(patterns)
+
+
+def term_hits(text, terms):
+    if not terms:
+        return ()
+    plain = unescape(text)
+    parts = (text,) if plain == text else (text, plain)
+    return [match[0].casefold() for part in parts for pattern in terms for match in pattern.finditer(part) if match[0]]
 
 
 class Objects:
@@ -227,19 +264,24 @@ def rulings(path, text):
         yield places.get(piece, 1), piece
 
 
-def findings(path, text, third_party=()):
+def findings(path, text, third_party=(), terms=()):
     """Return {(rule, value): line} for one file or message; line 0 is the path itself."""
     found = {("drive-id", value): 0 for value in ids(path)}
+    found.update({("private-term", value): 0 for value in term_hits(path, terms)})
     ruling_file = RULING_FILE.search(path)
-    if LOCK_FILE.search(path) or not (ruling_file or HINT.search(text)):
+    scan_other = not LOCK_FILE.search(path) and (ruling_file or HINT.search(text))
+    if not scan_other and not terms:
         return found
     foreign = any(fnmatchcase(path, glob) for glob in third_party)
     for number, line in enumerate(re.split(r"\r\n|\r|\n", text), 1):
-        for value in () if foreign else ids(line):
-            found.setdefault(("drive-id", value), number)
-        if ruling_file and line.strip():
-            found.setdefault(("owner-ruling", line.strip()), number)
-    if not ruling_file and not TEST_FILE.search(path):
+        for value in term_hits(line, terms):
+            found.setdefault(("private-term", value), number)
+        if scan_other:
+            for value in () if foreign else ids(line):
+                found.setdefault(("drive-id", value), number)
+            if ruling_file and line.strip():
+                found.setdefault(("owner-ruling", line.strip()), number)
+    if scan_other and not ruling_file and not TEST_FILE.search(path):
         for number, value in rulings(path, text):
             found.setdefault(("owner-ruling", value), number)
     return found
@@ -260,7 +302,7 @@ def changes(commits):
     return result
 
 
-def check(revisions, tags=(), names=()):
+def check(revisions, tags=(), names=(), terms=()):
     top = Path(git("rev-parse", "--show-toplevel").strip())
     allow = top / ".public-guard-allow"
     text = allow.read_text(encoding="utf-8", errors="replace") if allow.is_file() else ""
@@ -268,13 +310,18 @@ def check(revisions, tags=(), names=()):
     third_party = sorted(entry[5:] for entry in allowed if entry.startswith("path:"))
     rows, objects, cache = [], Objects(), {}
 
-    def report(where, place, found):
+    def report(where, place, found, is_path=False):
         for (rule, value), line in found.items():
             digest = hashlib.sha256(value.encode()).hexdigest()
-            if digest not in allowed:
-                for secret in ids(place):
-                    place = place.replace(secret, "<id>")
-                rows.append((where, f"{place}:{line}" if line else place, rule, digest))
+            if rule == "private-term" or digest not in allowed:
+                shown = place
+                for secret in ids(shown):
+                    shown = shown.replace(secret, "<id>")
+                for pattern in terms if is_path else ():
+                    shown = pattern.sub("<term>", shown)
+                    if pattern.search(unescape(shown)):
+                        shown = pattern.sub("<term>", unescape(shown))
+                rows.append((where, f"{shown}:{line}" if line else shown, rule, digest))
 
     def look(path, blob):
         if not blob.strip("0"):
@@ -283,20 +330,20 @@ def check(revisions, tags=(), names=()):
             kind, body = objects.read(blob)
             if kind != "blob":
                 raise RuntimeError(f"cannot read a file of the push ({kind})")
-            cache[path, blob] = findings(path, body, third_party)
+            cache[path, blob] = findings(path, body, third_party, terms)
         return cache[path, blob]
 
     for name in names:
-        report("push", "ref name", findings("", name))
+        report("push", "ref name", findings("", name, terms=terms))
     for tag in tags:
-        report(tag[:10], "tag message", findings("", objects.read(tag)[1]))
+        report(tag[:10], "tag message", findings("", objects.read(tag)[1], terms=terms))
     listing = git("rev-list", "--parents", "--stdin", stdin="\n".join(revisions).encode() + b"\n") if revisions else ""
     lines = [line.split() for line in listing.splitlines()]
     parents = {line[0]: line[1:] for line in lines}
     diffs = changes(parents) if parents else {}
     for commit in parents:
         message = objects.read(commit)[1].partition("\n\n")[2]
-        report(commit[:10], "commit message", findings("", message))
+        report(commit[:10], "commit message", findings("", message, terms=terms))
         sides = diffs.get(commit, [])
         if len(sides) < max(1, len(parents[commit])):
             continue  # Nothing changed, or a merge that equals one of its parents.
@@ -306,7 +353,8 @@ def check(revisions, tags=(), names=()):
         before = {key for side in sides for path in (side if len(sides) == 1 else paths) for key in look(path, side[path][0])}
         for path in sorted(paths):
             new = look(path, sides[0][path][1])
-            report(commit[:10], path, {key: line for key, line in new.items() if key not in before})
+            same = {key for side in sides for key in look(path, side[path][0])}
+            report(commit[:10], path, {key: line for key, line in new.items() if key not in (same if key[0] == "private-term" else before)}, True)
     objects.close()
     return rows
 
@@ -334,7 +382,7 @@ def pushed(lines):
     return heads, tags, names
 
 
-def check_push(url, lines):
+def check_push(url, lines, terms=()):
     heads, tags, names = pushed(lines)
     # Ask the remote what is public. Local tracking refs may still describe another repository.
     refs = dict(line.split("\t")[::-1] for line in git("ls-remote", "--heads", "--tags", url).splitlines())
@@ -345,7 +393,7 @@ def check_push(url, lines):
         objects.close()
         public = [sha for sha, kind in kinds.items() if kind in ("commit", "tag")]
         missing = [ref for ref, sha in refs.items() if kinds[sha] == "missing" and not ref.endswith("^{}")]
-        rows = check([*heads, *("^" + sha for sha in public)] if heads else [], tags, [n for n in names if n not in refs])
+        rows = check([*heads, *("^" + sha for sha in public)] if heads else [], tags, [n for n in names if n not in refs], terms)
         if not rows or not missing:
             break
         # A finding may be public already through a branch that moved on: get those commits and look again.
@@ -355,16 +403,23 @@ def check_push(url, lines):
 
 def main(argv):
     if len(argv) == 3 and argv[0] == "range" and all(argv):
-        rows = check([f"{argv[1]}..{argv[2]}"])
+        try:
+            origin = git("remote", "get-url", "origin").strip()
+        except RuntimeError:
+            origin = ""
+        terms = load_terms(origin)
+        rows = check([f"{argv[1]}..{argv[2]}"], terms=terms)
     elif len(argv) == 2 and argv[0] == "pre-push":
-        rows = check_push(argv[1], sys.stdin)
+        terms = load_terms(argv[1])
+        rows = check_push(argv[1], sys.stdin, terms)
     else:
         print(__doc__, file=sys.stderr)
         return 2
     for commit, place, rule, digest in rows:
         print(f"public-guard: {rule} {commit} {place} sha256={digest}", file=sys.stderr)
     if rows:
-        print(f"public-guard: BLOCKED, {len(rows)} finding(s). 這個庫是公開的：Drive 連結／ID 和本人裁示原文不能進來。", file=sys.stderr)
+        what = "Drive 連結／ID、本人裁示原文和本庫私有字詞" if terms else "Drive 連結／ID 和本人裁示原文"
+        print(f"public-guard: BLOCKED, {len(rows)} finding(s). 這個庫是公開的：{what}不能進來。", file=sys.stderr)
         return 1
     print("public-guard: ok")
     return 0
