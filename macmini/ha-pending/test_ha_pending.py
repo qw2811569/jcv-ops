@@ -888,6 +888,105 @@ class ProdCheckTests(unittest.TestCase):
             self.assertIn("grid.json 讀不到", text)
             self.assertIn("jcv-podcast 檢查失敗", text)
 
+    def test_podcast_grid_accepts_extra_numeric_cells_and_rejects_missing_or_non_numeric(self):
+        payload = self._payload("ok", "ok")
+        payload["repo"] = "jcv-podcast"
+        payload["items"][0]["id"] = "postclose"
+        payload["items"][1]["id"] = "research-brief"
+        self._configure(**{"jcv-podcast": self._script(f"print(json.dumps({payload!r}))")})
+        path = self.root / "grid.json"
+
+        def make_grid(cells):
+            return {
+                "schema": "jcv.podcast-grid/v1",
+                "checked_at": datetime.now(TZ_TAIPEI).isoformat(),
+                "episodes": {
+                    "ep84": {
+                        "air_date": "2026-12-25",
+                        "slot_type": "fri",
+                        "cells": cells,
+                    }
+                },
+            }
+
+        cells = {
+            str(i): {
+                "name": f"產出{i}",
+                "path": f"ep84/item-{i}.json",
+                "status": "ok",
+                "bytes": 1234,
+                "sha256": "a" * 64,
+                "produced_at": "2026-12-25T16:00:00+08:00",
+                "time_source": "content",
+                "deadline": "2026-12-25T18:30:00+08:00",
+                "reason": None,
+            }
+            for i in range(1, 19)
+        }
+        cells["14"]["draft_revision"] = 0
+        cells["14"]["draft_sha256"] = "b" * 64
+        cells["19"] = {
+            "name": "放料",
+            "path": "state/2026-12-25-fri-1.json",
+            "status": "missing",
+            "bytes": None,
+            "sha256": None,
+            "produced_at": None,
+            "time_source": None,
+            "deadline": "2026-12-25T17:00:00+08:00",
+            "reason": "找不到檔案",
+        }
+        cells["20"] = {
+            "name": "放料第二包",
+            "path": "state/2026-12-25-fri-2.json",
+            "status": "ok",
+            "bytes": 512,
+            "sha256": "c" * 64,
+            "produced_at": "2026-12-25T19:22:00+08:00",
+            "time_source": "content",
+            "deadline": "2026-12-25T19:45:00+08:00",
+            "reason": None,
+        }
+
+        with mock.patch.object(hp, "PODCAST_GRID", path):
+            # Case 1: 20 cells with #19 missing and #20 ok.
+            path.write_text(json.dumps(make_grid(cells), ensure_ascii=False), encoding="utf-8")
+            text = self._cli()
+            self.assertNotIn("grid.json 讀不到", text)
+            self.assertIn("EP84 放料｜缺產出", text)
+            self.assertIn("state/2026-12-25-fri-1.json", text)
+            result = self._report()["repos"][0]
+            self.assertEqual(result["status"], "abnormal")
+            self.assertEqual(result["abnormal"], 1)
+            self.assertEqual(result["total"], 21)
+            by_id = {item["id"]: item for item in result["items"]}
+            self.assertIn("grid-ep84-19", by_id)
+            self.assertIn("grid-ep84-20", by_id)
+            self.assertEqual(by_id["grid-ep84-20"]["status"], "ok")
+
+            # Case 2: missing cell #7 -> read_error.
+            missing_7 = dict(cells)
+            missing_7.pop("7")
+            path.write_text(json.dumps(make_grid(missing_7), ensure_ascii=False), encoding="utf-8")
+            self.assertIn("grid.json 讀不到", self._cli())
+
+            # Case 3: extra non-numeric cell key "x" -> read_error.
+            non_numeric = dict(cells)
+            non_numeric["x"] = dict(cells["20"])
+            path.write_text(json.dumps(make_grid(non_numeric), ensure_ascii=False), encoding="utf-8")
+            self.assertIn("grid.json 讀不到", self._cli())
+
+            # Case 4: extra numeric cell still validated (ok without produced_at / invalid status).
+            bad_extra_ok = dict(cells)
+            bad_extra_ok["20"] = dict(cells["20"], produced_at=None)
+            path.write_text(json.dumps(make_grid(bad_extra_ok), ensure_ascii=False), encoding="utf-8")
+            self.assertIn("grid.json 讀不到", self._cli())
+
+            bad_extra_status = dict(cells)
+            bad_extra_status["20"] = dict(cells["20"], status="bogus")
+            path.write_text(json.dumps(make_grid(bad_extra_status), ensure_ascii=False), encoding="utf-8")
+            self.assertIn("grid.json 讀不到", self._cli())
+
     def test_example_lists_five_inactive_repos(self):
         self.config = HERE / "prod-checks.example.json"
         with mock.patch.object(subprocess, "Popen", side_effect=AssertionError):

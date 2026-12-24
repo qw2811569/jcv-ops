@@ -1393,6 +1393,7 @@ def _parse_prod_output(output: bytes, repo: str) -> list[dict]:
 PODCAST_GRID = Path("~/Library/Logs/jiucai-disk-watch/grid.json")
 GRID_STATUS = {"missing": "缺產出", "late": "逾期", "not_due": "未到期", "undefined": "待判定"}
 GRID_WAITING = ("not_due", "undefined")
+REQUIRED_GRID_CELLS = frozenset(str(i) for i in range(1, 19))
 
 
 def _podcast_items():
@@ -1410,9 +1411,13 @@ def _podcast_items():
             raise ValueError
         items = []
         for ep, row in grid["episodes"].items():
-            if not re.fullmatch(r"ep[1-9][0-9]*", ep) or set(row["cells"]) != {str(i) for i in range(1, 19)}:
+            cells = row["cells"]
+            if (not re.fullmatch(r"ep[1-9][0-9]*", ep)
+                    or not isinstance(cells, dict)
+                    or not REQUIRED_GRID_CELLS.issubset(cells)
+                    or not all(re.fullmatch(r"[1-9][0-9]*", k) for k in cells)):
                 raise ValueError
-            for index, cell in row["cells"].items():
+            for index, cell in cells.items():
                 status = cell["status"]
                 if status == "not_applicable":
                     continue
