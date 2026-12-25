@@ -1586,6 +1586,77 @@ class Jo60Tests(unittest.TestCase):
         self.cycle(stamp="2027-01-01T22:21")
         self.assertEqual(self.dispatch.call_count, before_calls + 1)
 
+    def test_jo62_overflow_sent_deadline_falls_back_to_realert_once_via_cycle(self):
+        self.write("episode-registry.json", {"episodes": {
+            "ep82": self.registry["episodes"]["ep82"],
+            "ep84": self.registry["episodes"]["ep84"],
+        }})
+        fri_items = (1, 2, 3, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19, 20)
+        saved = {
+            "baseline": 82,
+            "generation": 1,
+            "sent": {f"ep84:{i}": "missing" for i in fri_items},
+            "sent_deadlines": {"ep84:10": "0001-01-01T00:00:00+14:00"},
+        }
+        self.state.mkdir(parents=True, exist_ok=True)
+        for name in ("produce-state.json", "produce-state-backup.json"):
+            (self.state / name).write_text(json.dumps(saved), encoding="utf-8")
+
+        self.cycle(stamp="27T10:00")
+        self.assertEqual(self.dispatch.call_count, 1)
+        msg = self.dispatch.call_args.args[0]
+        self.assertIn("EP84 第 10 項 自動選股名單 缺件", msg)
+        self.assertIn("2026-12-25 22:05", msg)
+        after = json.loads((self.state / "produce-state.json").read_text(encoding="utf-8"))
+        self.assertEqual(after["sent_deadlines"]["ep84:10"], "2026-12-25T22:05:00+08:00")
+
+        self.cycle(stamp="27T10:15")
+        self.assertEqual(self.dispatch.call_count, 1)
+
+    def test_jo62_item14_same_day_new_draft_realerts_once(self):
+        self.write("episode-registry.json", {"episodes": {
+            "ep82": self.registry["episodes"]["ep82"],
+            "ep83": self.registry["episodes"]["ep83"],
+        }})
+
+        def deliver(rev, stamp):
+            folder = f"data/drive-received/ep83/r{rev}/"
+            raw = _syn_md(83, 1200 + rev * 50)
+            digest = self.write(folder + pc.SCRIPT, raw, mtime=stamp)
+            self.write(folder + "receipt.json", {
+                "episode": "ep83",
+                "revision": rev,
+                "complete": True,
+                "at": at(stamp).isoformat(),
+                "files": [{"name": pc.SCRIPT, "sha256": digest, "bytes": len(raw)}],
+            }, mtime=stamp)
+
+        enabled = {"produce_check": {"preflight_enabled": True}}
+        deliver(0, "23T17:00")
+        self.cycle(stamp="23T17:16", config=enabled)
+        self.assertEqual(self.dispatch.call_count, 1)
+        msg = self.dispatch.call_args.args[0]
+        self.assertIn("EP83 第 14 項 錄音前檢查 缺件", msg)
+        self.assertIn("2026-12-23 17:15", msg)
+        after = json.loads((self.state / "produce-state.json").read_text(encoding="utf-8"))
+        self.assertEqual(after["sent"]["ep83:14"], "missing")
+        self.assertEqual(after["sent_deadlines"]["ep83:14"], "2026-12-23T17:15:00+08:00")
+
+        deliver(1, "23T18:00")
+        self.cycle(stamp="23T18:10", config=enabled)
+        self.assertEqual(self.dispatch.call_count, 1)
+
+        self.cycle(stamp="23T18:16", config=enabled)
+        self.assertEqual(self.dispatch.call_count, 2)
+        msg = self.dispatch.call_args.args[0]
+        self.assertIn("EP83 第 14 項 錄音前檢查 缺件", msg)
+        self.assertIn("2026-12-23 18:15", msg)
+        after = json.loads((self.state / "produce-state.json").read_text(encoding="utf-8"))
+        self.assertEqual(after["sent_deadlines"]["ep83:14"], "2026-12-23T18:15:00+08:00")
+
+        self.cycle(stamp="23T18:20", config=enabled)
+        self.assertEqual(self.dispatch.call_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

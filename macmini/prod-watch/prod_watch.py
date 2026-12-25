@@ -4767,10 +4767,10 @@ def _deadline_taipei_date(value):
         return None
     try:
         stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
+        if stamp.tzinfo is not None:
+            stamp = stamp.astimezone(TAIPEI_TZ)
+    except (ValueError, OverflowError):
         return None
-    if stamp.tzinfo is not None:
-        stamp = stamp.astimezone(TAIPEI_TZ)
     return stamp.date()
 
 
