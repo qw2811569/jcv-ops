@@ -74,7 +74,8 @@ ITEMS = {
     17: Item("短影音候選", "*", NEXT_NOON, ("{ep}/shorts-candidates.json",)),
     18: Item("聽寫錯字庫", "*", NEXT_NOON, ("data/voice-lexicon-candidates/{ep}.json",)),
     19: Item("放料", "*", "0 17:00", ("state/{air}-{feed_slot}.json",)),
-    20: Item("放料第二包", "fri", "0 19:15", ("state/{air}-fri-2.json",)),
+    # Friday pack 2 starts at 18:40 with 300+ research-brief files and takes ~42m to finish uploading.
+    20: Item("放料第二包", "fri", "0 19:45", ("state/{air}-fri-2.json",)),
 }
 DEFAULT_DEADLINES = {str(i): ITEMS[i].due for i in (10, 11, 13, 19, 20)}
 DEFAULT_DEADLINES["10_final"] = ITEMS[10].final_due

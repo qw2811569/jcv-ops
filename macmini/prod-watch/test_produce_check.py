@@ -63,7 +63,7 @@ class GridTests(unittest.TestCase):
         self.assertEqual(fri["11"]["status"], "missing")
         self.assertEqual(fri["11"]["deadline"], at("18T19:15").isoformat())
         self.assertEqual(fri["19"]["deadline"], at("18T17:00").isoformat())
-        self.assertEqual(fri["20"]["deadline"], at("18T19:15").isoformat())
+        self.assertEqual(fri["20"]["deadline"], at("18T19:45").isoformat())
         self.assertEqual(self.grid(deadlines={"11": pc.PENDING})["ep84"]["cells"]["11"]["status"], "undefined")
         self.assertEqual(fri["9"]["deadline"], at("18T18:35").isoformat())
         self.assertEqual(wed["3"]["deadline"], at("23T18:30").isoformat())
@@ -1325,7 +1325,7 @@ class Jo60Tests(unittest.TestCase):
             "status": "DONE",
             "preparation": {"episode": "ep84", "status": "READY_PARTIAL"},
             "upload": {"status": "DONE", "verified_files": ["item"], "readback_path": "runs/missing.json"},
-        }, root=self.feed_root, mtime="25T19:16")
+        }, root=self.feed_root, mtime="25T19:46")
 
         g = self.grid("25T20:00")["episodes"]
         self.assertEqual(g["ep83"]["cells"]["19"]["status"], "ok")
@@ -1360,6 +1360,63 @@ class Jo60Tests(unittest.TestCase):
             self.grid("25T20:00", deadlines={"19_wed": "0 16:30"})["episodes"]["ep83"]["cells"]["19"]["status"],
             "late",
         )
+
+    def test_jo61_fri_pack2_1922_delivery_no_false_alert_and_ok_after_1945(self):
+        self.write("episode-registry.json", {"episodes": {
+            "ep82": self.registry["episodes"]["ep82"],
+            "ep84": self.registry["episodes"]["ep84"],
+        }})
+        self.cycle(stamp="25T19:16")
+        for call in self.dispatch.call_args_list:
+            self.assertNotIn("放料第二包", call.args[0])
+            self.assertNotIn("EP84 第 20 項", call.args[0])
+
+        self.write("runs/fri-2-rb.json", {"checked_at": "2026-12-25T11:22:00+00:00"}, root=self.feed_root, mtime="25T19:22")
+        self.write("state/2026-12-25-fri-2.json", {
+            "status": "DONE",
+            "preparation": {"episode": "ep84", "status": "READY_PARTIAL"},
+            "upload": {"status": "DONE", "verified_files": ["item"], "readback_path": "runs/fri-2-rb.json"},
+        }, root=self.feed_root, mtime="25T19:22")
+
+        self.cycle(stamp="25T19:31")
+        for call in self.dispatch.call_args_list:
+            self.assertNotIn("放料第二包", call.args[0])
+            self.assertNotIn("EP84 第 20 項", call.args[0])
+
+        self.cycle(stamp="25T19:46")
+        for call in self.dispatch.call_args_list:
+            self.assertNotIn("放料第二包", call.args[0])
+            self.assertNotIn("EP84 第 20 項", call.args[0])
+
+        cell = json.loads((self.state / "grid.json").read_text(encoding="utf-8"))["episodes"]["ep84"]["cells"]["20"]
+        self.assertEqual(cell["status"], "ok")
+        self.assertEqual(cell["produced_at"], "2026-12-25T19:22:00+08:00")
+        self.assertEqual(cell["time_source"], "content")
+        self.assertEqual(cell["deadline"], at("25T19:45").isoformat())
+
+    def test_jo61_fri_pack2_missing_silent_before_1945_alerts_from_1946(self):
+        self.write("episode-registry.json", {"episodes": {
+            "ep82": self.registry["episodes"]["ep82"],
+            "ep84": self.registry["episodes"]["ep84"],
+        }})
+        self.cycle(stamp="25T19:44")
+        cell = json.loads((self.state / "grid.json").read_text(encoding="utf-8"))["episodes"]["ep84"]["cells"]["20"]
+        self.assertEqual(cell["status"], "not_due")
+        self.assertEqual(cell["deadline"], at("25T19:45").isoformat())
+        for call in self.dispatch.call_args_list:
+            self.assertNotIn("放料第二包", call.args[0])
+            self.assertNotIn("EP84 第 20 項", call.args[0])
+
+        before_calls = self.dispatch.call_count
+        _, issues = self.cycle(stamp="25T19:46")
+        self.assertEqual(self.dispatch.call_count, before_calls + 1)
+        self.assertIn("produce:ep84:20", [i["key"] for i in issues])
+        cell = json.loads((self.state / "grid.json").read_text(encoding="utf-8"))["episodes"]["ep84"]["cells"]["20"]
+        self.assertEqual(cell["status"], "missing")
+        msg = self.dispatch.call_args.args[0]
+        self.assertIn("EP84 第 20 項 放料第二包 缺件", msg)
+        self.assertIn("state/2026-12-25-fri-2.json", msg)
+        self.assertIn("2026-12-25 19:45", msg)
 
 
 if __name__ == "__main__":

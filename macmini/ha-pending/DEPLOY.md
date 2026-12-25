@@ -149,4 +149,4 @@ mkdir -p "$RUNTIME_ROOT/releases"
 
 ## Podcast 產出
 
-啟用 jcv-podcast 的 argv 時，另讀 `~/Library/Logs/jiucai-disk-watch/grid.json`。超過 45 分鐘、資料損壞或檢查器失敗時列為讀取異常。排程與產出分列，逐集項目以 `grid-epN-項次` 辨識。只計 `ok` 為正常，`missing`、`late` 為異常，`not_due`、`undefined` 為待判定。沒有異常但仍待判定的 repo 顯示 `pending`。不適用的格子只保留在 grid。
+啟用 jcv-podcast 的 argv 時，另讀 `~/Library/Logs/jiucai-disk-watch/grid.json`。超過 45 分鐘、資料損壞或檢查器失敗時列為讀取異常。排程與產出分列，逐集項目以 `grid-epN-項次` 辨識。只計 `ok` 為正常，`missing`、`late` 為異常，`not_due`、`undefined` 為待判定。沒有異常但仍待判定的 repo 顯示 `pending`。不適用的格子只保留在 grid。巡檢多加格子時，清單照樣顯示，不用跟著改。
