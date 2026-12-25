@@ -16,6 +16,8 @@ import prod_watch as watch
 
 
 def at(stamp):
+    if len(stamp) >= 10 and stamp[4] == "-":
+        return datetime.fromisoformat(stamp + "+08:00")
     return datetime.fromisoformat("2026-12-" + stamp + "+08:00")
 
 
@@ -118,8 +120,8 @@ class GridTests(unittest.TestCase):
             "episode": "ep84", "issued_at": at("25T17:16").isoformat(), "calls": [{"kind": "CASH", "reason": "觀望"}]})
         cells = self.grid()["ep84"]["cells"]
         self.assertEqual(cells["10"]["status"], "ok")
-        self.assertEqual(cells["10"]["deadline"], at("25T17:20").isoformat())
-        self.assertEqual(cells["10"]["final_deadline"], at("25T19:15").isoformat())
+        self.assertEqual(cells["10"]["deadline"], at("25T22:05").isoformat())
+        self.assertEqual(cells["10"]["final_deadline"], at("25T22:05").isoformat())
         cells = self.grid(deadlines={"10": "0 17:15", "10_final": "0 19:20", "11": "0 21:00"})["ep84"]["cells"]
         self.assertEqual(cells["10"]["status"], "late")
         self.assertEqual(cells["10"]["final_deadline"], at("25T19:20").isoformat())
@@ -319,10 +321,10 @@ class GridTests(unittest.TestCase):
     def test_final_list_and_lexicon_still_require_valid_current_files(self):
         issuance = "ep84/research-mainline-shadow-issuance.json"
         lexicon = "data/voice-lexicon-candidates/ep84.json"
-        first = self.write(issuance, {"calls": [{"kind": "CASH", "reason": "觀望"}], "issued_at": at("25T17:20").isoformat()})
+        first = self.write(issuance, {"calls": [{"kind": "CASH", "reason": "觀望"}], "issued_at": at("25T22:05").isoformat()})
         original = self.write(lexicon, {"candidates": [{"word": "名詞甲"}]})
-        self.cycle(stamp="25T17:21", no_notify=True)
-        self.write(issuance, {"calls": [{"kind": "STOCK", "stock_id": "SYN001"}], "issued_at": at("25T18:45").isoformat()})
+        self.cycle(stamp="25T22:06", no_notify=True)
+        self.write(issuance, {"calls": [{"kind": "STOCK", "stock_id": "SYN001"}], "issued_at": at("25T22:45").isoformat()})
         self.write(lexicon, {"candidates": [{"word": "名詞乙"}]})
         stamp = at("26T12:30").timestamp()
         os.utime(self.root / lexicon, (stamp, stamp))
@@ -1417,6 +1419,172 @@ class Jo60Tests(unittest.TestCase):
         self.assertIn("EP84 第 20 項 放料第二包 缺件", msg)
         self.assertIn("state/2026-12-25-fri-2.json", msg)
         self.assertIn("2026-12-25 19:45", msg)
+
+    def test_jo62_item10_2110_and_retry_2155_no_false_alert(self):
+        self.write("episode-registry.json", {"episodes": {
+            "ep82": self.registry["episodes"]["ep82"],
+            "ep86": {"air_date": "2027-01-01", "slot_type": "fri"},
+        }})
+        for stamp in ("2027-01-01T17:21", "2027-01-01T19:16", "2027-01-01T21:05"):
+            self.cycle(stamp=stamp)
+            for call in self.dispatch.call_args_list:
+                self.assertNotIn("自動選股名單", call.args[0])
+                self.assertNotIn("EP86 第 10 項", call.args[0])
+
+        issuance = "ep86/research-mainline-shadow-issuance.json"
+        self.write(issuance, {
+            "episode": "ep86",
+            "issued_at": "2027-01-01T13:10:00+00:00",
+            "calls": [{"kind": "STOCK", "stock_id": "SYN001"}],
+        }, mtime="2027-01-01T21:10")
+        self.cycle(stamp="2027-01-01T21:21")
+        for call in self.dispatch.call_args_list:
+            self.assertNotIn("自動選股名單", call.args[0])
+            self.assertNotIn("EP86 第 10 項", call.args[0])
+        cell = json.loads((self.state / "grid.json").read_text(encoding="utf-8"))["episodes"]["ep86"]["cells"]["10"]
+        self.assertEqual(cell["produced_at"], "2027-01-01T21:10:00+08:00")
+        self.assertEqual(cell["time_source"], "content")
+        self.assertIsNone(cell["reason"])
+        self.assertEqual(cell["status"], "not_due")
+        self.assertEqual(cell["deadline"], "2027-01-01T22:05:00+08:00")
+        self.assertEqual(cell["final_deadline"], "2027-01-01T22:05:00+08:00")
+
+        self.cycle(stamp="2027-01-01T22:06")
+        for call in self.dispatch.call_args_list:
+            self.assertNotIn("自動選股名單", call.args[0])
+            self.assertNotIn("EP86 第 10 項", call.args[0])
+        cell = json.loads((self.state / "grid.json").read_text(encoding="utf-8"))["episodes"]["ep86"]["cells"]["10"]
+        self.assertEqual(cell["status"], "ok")
+        self.assertEqual(cell["produced_at"], "2027-01-01T21:10:00+08:00")
+        self.assertEqual(cell["deadline"], "2027-01-01T22:05:00+08:00")
+
+        # Variant B: retried run finishes at 21:55.
+        (self.root / issuance).unlink()
+        self.state = self.state.parent / "state-retry"
+        self.dispatch.reset_mock()
+        for stamp in ("2027-01-01T21:21", "2027-01-01T21:50"):
+            self.cycle(stamp=stamp)
+            for call in self.dispatch.call_args_list:
+                self.assertNotIn("自動選股名單", call.args[0])
+                self.assertNotIn("EP86 第 10 項", call.args[0])
+        self.write(issuance, {
+            "episode": "ep86",
+            "issued_at": "2027-01-01T13:55:00+00:00",
+            "calls": [{"kind": "STOCK", "stock_id": "SYN001"}],
+        }, mtime="2027-01-01T21:55")
+        self.cycle(stamp="2027-01-01T22:06")
+        for call in self.dispatch.call_args_list:
+            self.assertNotIn("自動選股名單", call.args[0])
+            self.assertNotIn("EP86 第 10 項", call.args[0])
+        cell = json.loads((self.state / "grid.json").read_text(encoding="utf-8"))["episodes"]["ep86"]["cells"]["10"]
+        self.assertEqual(cell["status"], "ok")
+        self.assertEqual(cell["produced_at"], "2027-01-01T21:55:00+08:00")
+        self.assertEqual(cell["time_source"], "content")
+        self.assertEqual(cell["deadline"], "2027-01-01T22:05:00+08:00")
+
+    def test_jo62_item10_cash_issuance_counts_as_delivered(self):
+        self.write("episode-registry.json", {"episodes": {
+            "ep82": self.registry["episodes"]["ep82"],
+            "ep86": {"air_date": "2027-01-01", "slot_type": "fri"},
+        }})
+        self.write("ep86/research-mainline-shadow-issuance.json", {
+            "episode": "ep86",
+            "issued_at": "2027-01-01T13:10:00+00:00",
+            "calls": [{"kind": "CASH", "reason": "觀望"}],
+        }, mtime="2027-01-01T21:10")
+        _, issues = self.cycle(stamp="2027-01-01T22:06")
+        self.assertNotIn("produce:ep86:10", [i["key"] for i in issues])
+        for call in self.dispatch.call_args_list:
+            self.assertNotIn("自動選股名單", call.args[0])
+            self.assertNotIn("EP86 第 10 項", call.args[0])
+        cell = json.loads((self.state / "grid.json").read_text(encoding="utf-8"))["episodes"]["ep86"]["cells"]["10"]
+        self.assertEqual(cell["status"], "ok")
+        self.assertEqual(cell["produced_at"], "2027-01-01T21:10:00+08:00")
+        self.assertEqual(cell["deadline"], "2027-01-01T22:05:00+08:00")
+        self.assertEqual(cell["final_deadline"], "2027-01-01T22:05:00+08:00")
+
+    def test_jo62_item10_missing_silent_before_2205_alerts_from_2206(self):
+        self.write("episode-registry.json", {"episodes": {
+            "ep82": self.registry["episodes"]["ep82"],
+            "ep86": {"air_date": "2027-01-01", "slot_type": "fri"},
+        }})
+        self.cycle(stamp="2027-01-01T22:04")
+        cell = json.loads((self.state / "grid.json").read_text(encoding="utf-8"))["episodes"]["ep86"]["cells"]["10"]
+        self.assertEqual(cell["status"], "not_due")
+        self.assertEqual(cell["deadline"], "2027-01-01T22:05:00+08:00")
+        for call in self.dispatch.call_args_list:
+            self.assertNotIn("自動選股名單", call.args[0])
+            self.assertNotIn("EP86 第 10 項", call.args[0])
+
+        before_calls = self.dispatch.call_count
+        _, issues = self.cycle(stamp="2027-01-01T22:06")
+        self.assertEqual(self.dispatch.call_count, before_calls + 1)
+        self.assertIn("produce:ep86:10", [i["key"] for i in issues])
+        cell = json.loads((self.state / "grid.json").read_text(encoding="utf-8"))["episodes"]["ep86"]["cells"]["10"]
+        self.assertEqual(cell["status"], "missing")
+        msg = self.dispatch.call_args.args[0]
+        self.assertIn("EP86 第 10 項 自動選股名單 缺件", msg)
+        self.assertIn("ep86/research-mainline-shadow-issuance.json", msg)
+        self.assertIn("2027-01-01 22:05", msg)
+
+        self.cycle(stamp="2027-01-01T22:21")
+        self.assertEqual(self.dispatch.call_count, before_calls + 1)
+
+    def test_jo62_upgrade_does_not_realert_or_restore_ep84_item10_missing(self):
+        self.write("episode-registry.json", {"episodes": {
+            "ep82": self.registry["episodes"]["ep82"],
+            "ep84": self.registry["episodes"]["ep84"],
+        }})
+        fri_items = (1, 2, 3, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19, 20)
+        saved = {
+            "baseline": 82,
+            "generation": 1,
+            "sent": {f"ep84:{i}": "missing" for i in fri_items},
+            "sent_deadlines": {"ep84:10": "2026-12-25T17:20:00+08:00"},
+        }
+        self.state.mkdir(parents=True, exist_ok=True)
+        for name in ("produce-state.json", "produce-state-backup.json"):
+            (self.state / name).write_text(json.dumps(saved), encoding="utf-8")
+
+        self.cycle(stamp="27T10:00")
+        self.cycle(stamp="27T10:15")
+        self.dispatch.assert_not_called()
+        cell = json.loads((self.state / "grid.json").read_text(encoding="utf-8"))["episodes"]["ep84"]["cells"]["10"]
+        self.assertEqual(cell["status"], "missing")
+        self.assertEqual(cell["deadline"], "2026-12-25T22:05:00+08:00")
+        after = json.loads((self.state / "produce-state.json").read_text(encoding="utf-8"))
+        self.assertEqual(after["sent"]["ep84:10"], "missing")
+
+    def test_jo62_item10_rescheduled_to_another_day_realerts_once(self):
+        self.write("episode-registry.json", {"episodes": {
+            "ep82": self.registry["episodes"]["ep82"],
+            "ep84": {"air_date": "2027-01-01", "slot_type": "fri"},
+        }})
+        fri_items = (1, 2, 3, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19, 20)
+        saved = {
+            "baseline": 82,
+            "generation": 1,
+            "sent": {f"ep84:{i}": "missing" for i in fri_items},
+            "sent_deadlines": {"ep84:10": "2026-12-25T17:20:00+08:00"},
+        }
+        self.state.mkdir(parents=True, exist_ok=True)
+        for name in ("produce-state.json", "produce-state-backup.json"):
+            (self.state / name).write_text(json.dumps(saved), encoding="utf-8")
+
+        self.cycle(stamp="2027-01-01T22:04")
+        for call in self.dispatch.call_args_list:
+            self.assertNotIn("EP84 第 10 項", call.args[0])
+            self.assertNotIn("自動選股名單", call.args[0])
+
+        before_calls = self.dispatch.call_count
+        self.cycle(stamp="2027-01-01T22:06")
+        self.assertEqual(self.dispatch.call_count, before_calls + 1)
+        msg = self.dispatch.call_args.args[0]
+        self.assertIn("EP84 第 10 項 自動選股名單 缺件", msg)
+        self.assertIn("2027-01-01 22:05", msg)
+
+        self.cycle(stamp="2027-01-01T22:21")
+        self.assertEqual(self.dispatch.call_count, before_calls + 1)
 
 
 if __name__ == "__main__":
