@@ -1,0 +1,801 @@
+#!/usr/bin/env python3
+"""Subprocess tests for replay_gate.py using isolated temporary fixtures only."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import plistlib
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+
+HERE = Path(__file__).resolve().parent
+SCRIPT = HERE / "replay_gate.py"
+SCHEMA = "jcv.podcast-replay/v1"
+INPUTS_DIGEST = "a" * 64
+DIFF_HASH_1 = "1" * 64
+DIFF_HASH_2 = "2" * 64
+DIFF_HASH_3 = "3" * 64
+DIFF_HASH_4 = "4" * 64
+
+CANARY_ENV = "CANARY_ENV_TOKEN_987654"
+CANARY_WORKDIR = "CANARY_WORKDIR_TOKEN"
+CANARY_PROGARG = "CANARY_PROGARG_TOKEN"
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def snapshot_tree(root: Path):
+    """Capture relative paths, entry types, and content hashes/link targets."""
+    entries = {}
+    root = Path(root)
+    if root.is_symlink():
+        return {".": ("symlink", os.readlink(root))}
+    if root.is_file():
+        return {".": ("file", sha256_bytes(root.read_bytes()))}
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames.sort()
+        filenames.sort()
+        cur = Path(dirpath)
+        rel_dir = cur.relative_to(root).as_posix()
+        entries[rel_dir] = ("dir", "")
+        for name in list(dirnames):
+            full = cur / name
+            if full.is_symlink():
+                entries[full.relative_to(root).as_posix()] = ("symlink", os.readlink(full))
+                dirnames.remove(name)
+        for name in filenames:
+            full = cur / name
+            rel = full.relative_to(root).as_posix()
+            if full.is_symlink():
+                entries[rel] = ("symlink", os.readlink(full))
+            else:
+                mode = os.lstat(full).st_mode
+                if stat.S_ISREG(mode):
+                    entries[rel] = ("file", sha256_bytes(full.read_bytes()))
+                else:
+                    entries[rel] = ("other", str(stat.S_IFMT(mode)))
+    return entries
+
+
+def iso_now(offset_seconds: int = -60, tz_offset_hours: int = 8, z_suffix: bool = False) -> str:
+    tz = timezone.utc if z_suffix else timezone(timedelta(hours=tz_offset_hours))
+    dt = (datetime.now(timezone.utc) + timedelta(seconds=offset_seconds)).astimezone(tz)
+    text = dt.replace(microsecond=0).isoformat()
+    if z_suffix and text.endswith("+00:00"):
+        return text[:-6] + "Z"
+    return text
+
+
+class ReplayGateTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="jo66-replay-gate-")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.repo = self.root / "repo"
+        self.formal_root = self.root / "formal-root"
+        self.receipts = self.root / "receipts"
+        self.feed_plist = self.root / "jcv-podcast-drive-feed.plist"
+        self.git_env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(self.root / "home"),
+            "LANG": "C",
+            "LC_ALL": "C",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+        }
+        (self.root / "home").mkdir()
+        self._init_repo()
+        self._init_formal_root(self.baseline)
+        self._write_plist(self.baseline)
+        self.receipts.mkdir(parents=True)
+        (self.receipts / "inputs.sha256").write_text(
+            f"{INPUTS_DIGEST}  replay-inputs.tar\n",
+            encoding="utf-8",
+        )
+
+    def _git(self, *args, cwd=None, check=True):
+        cmd = [
+            "git",
+            "-C",
+            str(cwd or self.repo),
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            *args,
+        ]
+        proc = subprocess.run(cmd, env=self.git_env, capture_output=True, text=True)
+        if check and proc.returncode != 0:
+            raise AssertionError(f"git failed: {args}\nstdout={proc.stdout}\nstderr={proc.stderr}")
+        return proc.stdout.strip()
+
+    def _commit(self, files, message="commit", allow_empty=False, cwd=None):
+        repo = cwd or self.repo
+        for rel, content in files.items():
+            path = repo / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            data = content if isinstance(content, bytes) else content.encode("utf-8")
+            path.write_bytes(data)
+        self._git("add", "-A", cwd=repo)
+        extra = ["--allow-empty"] if allow_empty else []
+        self._git("commit", "-q", *extra, "-m", message, cwd=repo)
+        return self._git("rev-parse", "HEAD", cwd=repo)
+
+    def _init_repo(self):
+        self.repo.mkdir()
+        self._git("init", "-q", "-b", "main")
+        self.manifest_v1 = json.dumps({"schema": "v1", "version": 1}, indent=2) + "\n"
+        self.manifest_v2 = json.dumps({"schema": "v1", "version": 2}, indent=2) + "\n"
+        self.baseline = self._commit(
+            {
+                "deploy/vm-runtime-manifest.json": self.manifest_v1,
+                "podcast/app.py": "print('v1')\n",
+                "docs/guide.md": "guide v1\n",
+                "README.md": "readme v1\n",
+                "AGENTS.md": "agents v1\n",
+                "CLAUDE.md": "claude v1\n",
+                "INDEX.md": "index v1\n",
+                ".github/workflows/ci.yml": "name: ci\n",
+            },
+            message="baseline",
+        )
+        self.release = self._commit(
+            {
+                "deploy/vm-runtime-manifest.json": self.manifest_v2,
+                "podcast/app.py": "print('v2')\n",
+            },
+            message="release",
+        )
+
+    def _init_formal_root(self, commit_sha: str, manifest_override=None):
+        manifest_path = self.formal_root / "deploy" / "vm-runtime-manifest.json"
+        manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        if manifest_override is not None:
+            data = manifest_override if isinstance(manifest_override, bytes) else manifest_override.encode("utf-8")
+        else:
+            data = subprocess.check_output(
+                ["git", "-C", str(self.repo), "show", f"{commit_sha}:deploy/vm-runtime-manifest.json"],
+                env=self.git_env,
+            )
+        manifest_path.write_bytes(data)
+
+    def _write_plist(self, baseline_sha: str, prog_args=None, path=None):
+        target_path = path or self.feed_plist
+        if prog_args is None:
+            prog_args = [
+                "/bin/sh",
+                "-c",
+                f"echo {CANARY_PROGARG}",
+                "--",
+                f"/fake/releases/{baseline_sha}",
+            ]
+        doc = {
+            "Label": "test.jcv.podcast-drive-feed",
+            "ProgramArguments": prog_args,
+            "WorkingDirectory": f"/fake/{CANARY_WORKDIR}",
+            "EnvironmentVariables": {"SECRET_MARKER": CANARY_ENV},
+        }
+        with target_path.open("wb") as stream:
+            plistlib.dump(doc, stream)
+
+    def _make_receipt(self, target="formal-root", release=None, baseline=None, **overrides):
+        data = {
+            "schema": SCHEMA,
+            "target": target,
+            "release_sha": release or self.release,
+            "baseline_sha": baseline or self.baseline,
+            "inputs_sha256": INPUTS_DIGEST,
+            "episodes": ["EP82", "EP83", "EP84"],
+            "expected_outputs": {"EP82": 3, "EP83": 4, "EP84": 5},
+            "compared": {"EP82": 3, "EP83": 4, "EP84": 5},
+            "differences": [],
+            "result": "pass",
+            "finished_at": iso_now(),
+        }
+        data.update(overrides)
+        return data
+
+    def _write_receipt(self, data, target="formal-root", release=None, raw_bytes=None):
+        path = self.receipts / target / f"{release or self.release}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if raw_bytes is None:
+            raw_bytes = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        path.write_bytes(raw_bytes)
+        return path, raw_bytes
+
+    def _run_gate(self, *args, env=None, timeout=45):
+        run_env = os.environ.copy()
+        run_env["PYTHONDONTWRITEBYTECODE"] = "1"
+        if env is not None:
+            run_env = env
+        proc = subprocess.run(
+            [sys.executable, "-B", str(SCRIPT), *args],
+            capture_output=True,
+            text=True,
+            env=run_env,
+            timeout=timeout,
+        )
+        combined = proc.stdout + "\n" + proc.stderr
+        self.assertNotIn("Traceback", combined, f"unexpected traceback:\n{combined}")
+        lines = [line for line in proc.stdout.splitlines() if line.strip()]
+        last_line = lines[-1] if lines else ""
+        return proc.returncode, last_line, proc.stdout, proc.stderr
+
+    def _run_target(self, target="formal-root", baseline=None, release=None, extra_args=(), env=None, timeout=45):
+        args = [
+            "--target",
+            target,
+            "--baseline",
+            baseline or self.baseline,
+            "--release",
+            release or self.release,
+            "--receipts",
+            str(self.receipts),
+            "--repo",
+            str(self.repo),
+        ]
+        if target == "formal-root":
+            args += ["--formal-root", str(self.formal_root)]
+        else:
+            args += ["--feed-plist", str(self.feed_plist)]
+        args += list(extra_args)
+        return self._run_gate(*args, env=env, timeout=timeout)
+
+    def _assert_stop(self, result, expected_code=None):
+        code, last_line, stdout, stderr = result
+        self.assertEqual(code, 2, f"expected exit 2, got {code}\nstdout={stdout}\nstderr={stderr}")
+        self.assertTrue(last_line.startswith("GATE_STOP "), f"bad stop line: {last_line!r}\nstderr={stderr}")
+        if expected_code is not None:
+            parts = last_line.split()
+            self.assertGreaterEqual(len(parts), 3, f"stop line missing code/reason: {last_line!r}")
+            self.assertEqual(parts[1], expected_code, f"expected {expected_code}, got {last_line!r}")
+
+    def _assert_no_canaries(self, stdout, stderr):
+        combined = stdout + "\n" + stderr
+        for canary in (CANARY_ENV, CANARY_WORKDIR, CANARY_PROGARG):
+            self.assertNotIn(canary, combined, f"plist canary leaked: {canary}\n{combined}")
+
+    # --- Happy paths ---
+
+    def test_formal_root_ok_and_read_only(self):
+        _, raw = self._write_receipt(self._make_receipt(target="formal-root"), target="formal-root")
+        expected_sha = sha256_bytes(raw)
+
+        before_repo = snapshot_tree(self.repo)
+        before_formal = snapshot_tree(self.formal_root)
+        before_receipts = snapshot_tree(self.receipts)
+
+        code, last_line, stdout, stderr = self._run_target("formal-root")
+        self.assertEqual(code, 0, f"stdout={stdout}\nstderr={stderr}")
+        expected_prefix = (
+            f"GATE_OK target=formal-root release={self.release[:12]} baseline={self.baseline[:12]} "
+            f"episodes=3 compared=12 differences=0 receipt_sha256={expected_sha}"
+        )
+        self.assertTrue(last_line.startswith(expected_prefix), f"got: {last_line!r}")
+        self.assertIn("overrides=", last_line)
+        self.assertIn("--receipts", last_line)
+        self.assertIn("--repo", last_line)
+        self.assertIn("--formal-root", last_line)
+
+        self.assertEqual(snapshot_tree(self.repo), before_repo)
+        self.assertEqual(snapshot_tree(self.formal_root), before_formal)
+        self.assertEqual(snapshot_tree(self.receipts), before_receipts)
+
+    def test_formal_root_ok_with_valid_differences_and_extra_episode(self):
+        diffs = [
+            {
+                "episode": "EP82",
+                "file": "notify.txt",
+                "old_sha256": DIFF_HASH_1,
+                "new_sha256": DIFF_HASH_2,
+                "reason": "更新通知文字格式",
+            },
+            {
+                "episode": "EP83",
+                "file": "added.txt",
+                "old_sha256": None,
+                "new_sha256": DIFF_HASH_3,
+                "reason": "新增輸出檔",
+            },
+            {
+                "episode": "EP84",
+                "file": "removed.txt",
+                "old_sha256": DIFF_HASH_4,
+                "new_sha256": None,
+                "reason": "移除舊暫存輸出",
+            },
+        ]
+        receipt = self._make_receipt(
+            target="formal-root",
+            episodes=["EP82", "EP83", "EP84", "EP85"],
+            expected_outputs={"EP82": 2, "EP83": 3, "EP84": 4, "EP85": 1},
+            compared={"EP82": 3, "EP83": 3, "EP84": 5, "EP85": 1},
+            differences=diffs,
+            finished_at=iso_now(offset_seconds=300, z_suffix=True),
+        )
+        _, raw = self._write_receipt(receipt, target="formal-root")
+        expected_sha = sha256_bytes(raw)
+
+        code, last_line, stdout, stderr = self._run_target("formal-root")
+        self.assertEqual(code, 0, f"stdout={stdout}\nstderr={stderr}")
+        self.assertIn("episodes=4 compared=12 differences=3", last_line)
+        self.assertIn(f"receipt_sha256={expected_sha}", last_line)
+
+    def test_drive_feed_ok_with_trailing_slash_and_no_plist_leak(self):
+        self._write_plist(
+            self.baseline,
+            prog_args=[
+                "/bin/sh",
+                "-c",
+                f"echo {CANARY_PROGARG}",
+                "--",
+                f"/fake/releases/{self.baseline}/",
+            ],
+        )
+        _, raw = self._write_receipt(self._make_receipt(target="drive-feed"), target="drive-feed")
+        expected_sha = sha256_bytes(raw)
+        before_plist = snapshot_tree(self.feed_plist)
+
+        code, last_line, stdout, stderr = self._run_target("drive-feed")
+        self.assertEqual(code, 0, f"stdout={stdout}\nstderr={stderr}")
+        self.assertTrue(
+            last_line.startswith(
+                f"GATE_OK target=drive-feed release={self.release[:12]} baseline={self.baseline[:12]} "
+                f"episodes=3 compared=12 differences=0 receipt_sha256={expected_sha}"
+            ),
+            f"got: {last_line!r}",
+        )
+        self.assertIn("--feed-plist", last_line)
+        self._assert_no_canaries(stdout, stderr)
+        self.assertEqual(snapshot_tree(self.feed_plist), before_plist)
+
+    # --- 10 spec failure modes ---
+
+    def test_1_missing_receipt_stops(self):
+        before_repo = snapshot_tree(self.repo)
+        before_formal = snapshot_tree(self.formal_root)
+        before_receipts = snapshot_tree(self.receipts)
+
+        result = self._run_target("formal-root")
+        self._assert_stop(result, "NO_RECEIPT")
+
+        self.assertEqual(snapshot_tree(self.repo), before_repo)
+        self.assertEqual(snapshot_tree(self.formal_root), before_formal)
+        self.assertEqual(snapshot_tree(self.receipts), before_receipts)
+
+    def test_2_corrupt_receipt_variants_stop(self):
+        target_dir = self.receipts / "formal-root"
+        target_dir.mkdir(parents=True, exist_ok=True)
+        receipt_path = target_dir / f"{self.release}.json"
+
+        # Invalid JSON syntax
+        self._write_receipt(None, raw_bytes=b"{not valid json")
+        self._assert_stop(self._run_target("formal-root"))
+
+        # Non-object JSON
+        self._write_receipt(None, raw_bytes=b"[]")
+        self._assert_stop(self._run_target("formal-root"))
+
+        # Duplicate top-level key
+        dup_top = (
+            '{"schema":"jcv.podcast-replay/v1","target":"formal-root",'
+            f'"release_sha":"{self.release}","baseline_sha":"{self.baseline}",'
+            f'"inputs_sha256":"{INPUTS_DIGEST}","episodes":["EP82","EP83","EP84"],'
+            '"expected_outputs":{"EP82":1,"EP83":1,"EP84":1},'
+            '"compared":{"EP82":1,"EP83":1,"EP84":1},"differences":[],'
+            f'"result":"fail","result":"pass","finished_at":"{iso_now()}"}}'
+        ).encode("utf-8")
+        self._write_receipt(None, raw_bytes=dup_top)
+        self._assert_stop(self._run_target("formal-root"))
+
+        # Duplicate nested key
+        dup_nested = (
+            '{"schema":"jcv.podcast-replay/v1","target":"formal-root",'
+            f'"release_sha":"{self.release}","baseline_sha":"{self.baseline}",'
+            f'"inputs_sha256":"{INPUTS_DIGEST}","episodes":["EP82","EP83","EP84"],'
+            '"expected_outputs":{"EP82":1,"EP82":2,"EP83":1,"EP84":1},'
+            '"compared":{"EP82":2,"EP83":1,"EP84":1},"differences":[],'
+            f'"result":"pass","finished_at":"{iso_now()}"}}'
+        ).encode("utf-8")
+        self._write_receipt(None, raw_bytes=dup_nested)
+        self._assert_stop(self._run_target("formal-root"))
+
+        # Symlink receipt
+        real_file = self.root / "real-receipt.json"
+        real_file.write_text(json.dumps(self._make_receipt(target="formal-root")), encoding="utf-8")
+        receipt_path.unlink()
+        receipt_path.symlink_to(real_file)
+        self._assert_stop(self._run_target("formal-root"))
+        receipt_path.unlink()
+
+        # Directory at receipt path
+        receipt_path.mkdir()
+        self._assert_stop(self._run_target("formal-root"))
+
+    def test_3_target_mismatch_stops(self):
+        self._write_receipt(self._make_receipt(target="drive-feed"), target="formal-root")
+        self._assert_stop(self._run_target("formal-root"))
+
+    def test_4_release_sha_mismatch_stops(self):
+        self._write_receipt(self._make_receipt(target="formal-root", release=self.baseline), target="formal-root")
+        self._assert_stop(self._run_target("formal-root"))
+
+    def test_5_baseline_sha_mismatch_stops(self):
+        other = self._commit({"podcast/other.py": "x\n"}, message="other")
+        self._write_receipt(self._make_receipt(target="formal-root", baseline=other), target="formal-root")
+        self._assert_stop(self._run_target("formal-root"))
+
+    def test_6_inputs_sha256_mismatch_and_missing_stop(self):
+        self._write_receipt(
+            self._make_receipt(target="formal-root", inputs_sha256="b" * 64),
+            target="formal-root",
+        )
+        self._assert_stop(self._run_target("formal-root"))
+
+        self._write_receipt(
+            self._make_receipt(target="formal-root", inputs_sha256="not-a-sha"),
+            target="formal-root",
+        )
+        self._assert_stop(self._run_target("formal-root"))
+
+        self._write_receipt(self._make_receipt(target="formal-root"), target="formal-root")
+        (self.receipts / "inputs.sha256").unlink()
+        self._assert_stop(self._run_target("formal-root"))
+
+    def test_7_missing_or_mismatched_episodes_stop(self):
+        # Missing EP84
+        self._write_receipt(
+            self._make_receipt(
+                episodes=["EP82", "EP83"],
+                expected_outputs={"EP82": 3, "EP83": 4},
+                compared={"EP82": 3, "EP83": 4},
+            )
+        )
+        self._assert_stop(self._run_target("formal-root"))
+
+        # Duplicate episode
+        self._write_receipt(
+            self._make_receipt(
+                episodes=["EP82", "EP83", "EP84", "EP84"],
+                expected_outputs={"EP82": 3, "EP83": 4, "EP84": 5},
+                compared={"EP82": 3, "EP83": 4, "EP84": 5},
+            )
+        )
+        self._assert_stop(self._run_target("formal-root"))
+
+        # Key mismatch between episodes and compared
+        self._write_receipt(
+            self._make_receipt(
+                episodes=["EP82", "EP83", "EP84"],
+                expected_outputs={"EP82": 3, "EP83": 4, "EP84": 5},
+                compared={"EP82": 3, "EP83": 4, "EP85": 5},
+            )
+        )
+        self._assert_stop(self._run_target("formal-root"))
+
+    def test_8_compared_zero_insufficient_or_bool_stops(self):
+        # compared is 0
+        self._write_receipt(
+            self._make_receipt(
+                expected_outputs={"EP82": 1, "EP83": 1, "EP84": 1},
+                compared={"EP82": 0, "EP83": 1, "EP84": 1},
+            )
+        )
+        self._assert_stop(self._run_target("formal-root"))
+
+        # compared less than expected_outputs
+        self._write_receipt(
+            self._make_receipt(
+                expected_outputs={"EP82": 3, "EP83": 4, "EP84": 5},
+                compared={"EP82": 3, "EP83": 3, "EP84": 5},
+            )
+        )
+        self._assert_stop(self._run_target("formal-root"))
+
+        # expected_outputs is 0
+        self._write_receipt(
+            self._make_receipt(
+                expected_outputs={"EP82": 0, "EP83": 4, "EP84": 5},
+                compared={"EP82": 0, "EP83": 4, "EP84": 5},
+            )
+        )
+        self._assert_stop(self._run_target("formal-root"))
+
+        # boolean True is not an integer count
+        self._write_receipt(
+            self._make_receipt(
+                expected_outputs={"EP82": True, "EP83": 4, "EP84": 5},
+                compared={"EP82": 1, "EP83": 4, "EP84": 5},
+            )
+        )
+        self._assert_stop(self._run_target("formal-root"))
+
+        self._write_receipt(
+            self._make_receipt(
+                expected_outputs={"EP82": 1, "EP83": 4, "EP84": 5},
+                compared={"EP82": True, "EP83": 4, "EP84": 5},
+            )
+        )
+        self._assert_stop(self._run_target("formal-root"))
+
+    def test_9_differences_validation_and_pass_with_empty_reason_stops(self):
+        invalid_diffs = [
+            # Empty reason while result is "pass"
+            [
+                {
+                    "episode": "EP82",
+                    "file": "a.txt",
+                    "old_sha256": DIFF_HASH_1,
+                    "new_sha256": DIFF_HASH_2,
+                    "reason": "",
+                }
+            ],
+            # Whitespace-only reason while result is "pass"
+            [
+                {
+                    "episode": "EP82",
+                    "file": "a.txt",
+                    "old_sha256": DIFF_HASH_1,
+                    "new_sha256": DIFF_HASH_2,
+                    "reason": "   \t\n  ",
+                }
+            ],
+            # Both hashes null
+            [
+                {
+                    "episode": "EP82",
+                    "file": "a.txt",
+                    "old_sha256": None,
+                    "new_sha256": None,
+                    "reason": "有理由",
+                }
+            ],
+            # Identical hashes
+            [
+                {
+                    "episode": "EP82",
+                    "file": "a.txt",
+                    "old_sha256": DIFF_HASH_1,
+                    "new_sha256": DIFF_HASH_1,
+                    "reason": "相同檢查碼不可算不同",
+                }
+            ],
+            # Duplicate (episode, file)
+            [
+                {
+                    "episode": "EP82",
+                    "file": "a.txt",
+                    "old_sha256": DIFF_HASH_1,
+                    "new_sha256": DIFF_HASH_2,
+                    "reason": "第一筆",
+                },
+                {
+                    "episode": "EP82",
+                    "file": "a.txt",
+                    "old_sha256": DIFF_HASH_2,
+                    "new_sha256": DIFF_HASH_3,
+                    "reason": "重複同集同檔",
+                },
+            ],
+            # Unknown episode
+            [
+                {
+                    "episode": "EP99",
+                    "file": "a.txt",
+                    "old_sha256": DIFF_HASH_1,
+                    "new_sha256": DIFF_HASH_2,
+                    "reason": "不存在的集數",
+                }
+            ],
+            # Empty file name
+            [
+                {
+                    "episode": "EP82",
+                    "file": "  ",
+                    "old_sha256": DIFF_HASH_1,
+                    "new_sha256": DIFF_HASH_2,
+                    "reason": "空白檔名",
+                }
+            ],
+        ]
+        for idx, diffs in enumerate(invalid_diffs):
+            with self.subTest(case=idx):
+                self._write_receipt(self._make_receipt(differences=diffs, result="pass"))
+                self._assert_stop(self._run_target("formal-root"))
+
+    def test_10_result_fail_and_finished_at_checks_stop(self):
+        self._write_receipt(self._make_receipt(result="fail"))
+        self._assert_stop(self._run_target("formal-root"))
+
+        # Naive timestamp (no timezone)
+        self._write_receipt(self._make_receipt(finished_at="2026-12-26T10:00:00"))
+        self._assert_stop(self._run_target("formal-root"))
+
+        # Invalid timestamp string
+        self._write_receipt(self._make_receipt(finished_at="not-a-timestamp"))
+        self._assert_stop(self._run_target("formal-root"))
+
+        # Future beyond 10 minutes
+        self._write_receipt(self._make_receipt(finished_at=iso_now(offset_seconds=900)))
+        self._assert_stop(self._run_target("formal-root"))
+
+    # --- Live baseline checks ---
+
+    def test_live_formal_root_manifest_mismatch_stops(self):
+        self._write_receipt(self._make_receipt(target="formal-root"), target="formal-root")
+        self._init_formal_root(self.release, manifest_override=self.manifest_v2)
+        self._assert_stop(self._run_target("formal-root"))
+
+    def test_live_formal_root_git_head_matches_but_manifest_differs_stops(self):
+        # Create a real git repo in formal_root whose HEAD == self.baseline,
+        # but overwrite deploy/vm-runtime-manifest.json with v2 bytes.
+        formal_git = self.root / "formal-git-root"
+        self._git("clone", "-q", str(self.repo), str(formal_git), cwd=self.root)
+        self._git("checkout", "-q", self.baseline, cwd=formal_git)
+        self.assertEqual(self._git("rev-parse", "HEAD", cwd=formal_git), self.baseline)
+        (formal_git / "deploy" / "vm-runtime-manifest.json").write_text(self.manifest_v2, encoding="utf-8")
+
+        self._write_receipt(self._make_receipt(target="formal-root"), target="formal-root")
+        result = self._run_gate(
+            "--target",
+            "formal-root",
+            "--baseline",
+            self.baseline,
+            "--release",
+            self.release,
+            "--receipts",
+            str(self.receipts),
+            "--repo",
+            str(self.repo),
+            "--formal-root",
+            str(formal_git),
+        )
+        self._assert_stop(result)
+
+    def test_live_drive_feed_baseline_mismatch_and_bad_plist_no_leak(self):
+        self._write_receipt(self._make_receipt(target="drive-feed"), target="drive-feed")
+
+        # Wrong baseline dir name
+        self._write_plist(self.release)
+        res = self._run_target("drive-feed")
+        self._assert_stop(res)
+        self._assert_no_canaries(res[2], res[3])
+
+        # Too few ProgramArguments
+        self._write_plist(self.baseline, prog_args=["/bin/sh", "-c", CANARY_PROGARG])
+        res = self._run_target("drive-feed")
+        self._assert_stop(res)
+        self._assert_no_canaries(res[2], res[3])
+
+        # Corrupt plist containing canary
+        self.feed_plist.write_text(f"<plist>{CANARY_ENV}</plist>", encoding="utf-8")
+        res = self._run_target("drive-feed")
+        self._assert_stop(res)
+        self._assert_no_canaries(res[2], res[3])
+
+    # --- Doc / GitHub-only diff checks ---
+
+    def test_docs_and_github_only_diff_skips_receipt(self):
+        self._git("checkout", "-q", "-b", "docs-only", self.baseline)
+        docs_release = self._commit(
+            {
+                "docs/guide.md": "guide v2\n",
+                ".github/workflows/ci.yml": "name: ci-v2\n",
+                "README.md": "readme v2\n",
+                "AGENTS.md": "agents v2\n",
+                "CLAUDE.md": "claude v2\n",
+                "INDEX.md": "index v2\n",
+            },
+            message="docs only",
+        )
+        code, last_line, stdout, stderr = self._run_target("formal-root", release=docs_release)
+        self.assertEqual(code, 0, f"stdout={stdout}\nstderr={stderr}")
+        self.assertTrue(
+            last_line.startswith("GATE_NOT_NEEDED target=formal-root 只改文件或 GitHub 設定，6 檔"),
+            f"got: {last_line!r}",
+        )
+
+    def test_docs_plus_podcast_method_md_requires_receipt(self):
+        self._git("checkout", "-q", "-b", "method-change", self.baseline)
+        rel = self._commit(
+            {
+                "docs/a.md": "doc\n",
+                "podcast/method/x.md": "writer rule\n",
+            },
+            message="doc plus method",
+        )
+        # No receipt -> must stop
+        self._assert_stop(self._run_target("formal-root", release=rel), "NO_RECEIPT")
+        # Valid receipt -> must pass
+        self._write_receipt(self._make_receipt(target="formal-root", release=rel), target="formal-root", release=rel)
+        code, last_line, stdout, stderr = self._run_target("formal-root", release=rel)
+        self.assertEqual(code, 0, f"stdout={stdout}\nstderr={stderr}")
+        self.assertTrue(last_line.startswith("GATE_OK "))
+
+    def test_rename_code_into_docs_requires_receipt(self):
+        self._git("checkout", "-q", "-b", "rename-into-docs", self.baseline)
+        self._git("mv", "podcast/app.py", "docs/app.py")
+        self._git("commit", "-q", "-m", "move code into docs")
+        rel = self._git("rev-parse", "HEAD")
+        self._assert_stop(self._run_target("formal-root", release=rel), "NO_RECEIPT")
+
+    def test_empty_diff_stops(self):
+        self._git("checkout", "-q", "-b", "empty-diff", self.baseline)
+        rel = self._commit({}, message="empty", allow_empty=True)
+        self._write_receipt(self._make_receipt(target="formal-root", release=rel), target="formal-root", release=rel)
+        self._assert_stop(self._run_target("formal-root", release=rel), "EMPTY_DIFF")
+
+    # --- Robustness ---
+
+    def test_invalid_cli_args_and_shas_stop(self):
+        self._assert_stop(self._run_gate())
+        self._assert_stop(self._run_gate("--target", "unknown", "--baseline", self.baseline, "--release", self.release))
+        self._assert_stop(self._run_gate("--target", "formal-root", "--baseline", self.baseline, "--release", self.release, "--bogus"))
+        self._assert_stop(self._run_target("formal-root", baseline=self.baseline.upper()))
+        self._assert_stop(self._run_target("formal-root", release="abc123"))
+        self._assert_stop(self._run_target("formal-root", baseline=self.baseline, release=self.baseline))
+        self._assert_stop(self._run_target("formal-root", release="f" * 40))
+
+    def test_non_git_repo_and_subdir_inside_repo_stop(self):
+        not_repo = self.root / "not-a-repo"
+        not_repo.mkdir()
+        res = self._run_gate(
+            "--target",
+            "formal-root",
+            "--baseline",
+            self.baseline,
+            "--release",
+            self.release,
+            "--receipts",
+            str(self.receipts),
+            "--repo",
+            str(not_repo),
+            "--formal-root",
+            str(self.formal_root),
+        )
+        self._assert_stop(res)
+
+        # Subdirectory inside a real git repo should not silently pass as a repo root
+        subdir = self.repo / "docs"
+        res2 = self._run_gate(
+            "--target",
+            "formal-root",
+            "--baseline",
+            self.baseline,
+            "--release",
+            self.release,
+            "--receipts",
+            str(self.receipts),
+            "--repo",
+            str(subdir),
+            "--formal-root",
+            str(self.formal_root),
+        )
+        self._assert_stop(res2)
+
+    def test_hanging_git_times_out_and_stops(self):
+        fake_bin = self.root / "fake-bin"
+        fake_bin.mkdir()
+        fake_git = fake_bin / "git"
+        fake_git.write_text("#!/bin/sh\nexec sleep 60\n", encoding="utf-8")
+        fake_git.chmod(0o755)
+        env = os.environ.copy()
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["PATH"] = f"{fake_bin}:{env.get('PATH', '/usr/bin:/bin')}"
+
+        res = self._run_target("formal-root", env=env, timeout=45)
+        self._assert_stop(res, "GIT_TIMEOUT")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
