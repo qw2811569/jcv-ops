@@ -1,0 +1,407 @@
+#!/usr/bin/env python3
+"""Isolated unit and release tests for JO-65 v2 macmini/prod-watch/band_check.py."""
+from __future__ import annotations
+
+import ctypes
+from datetime import datetime, timedelta, timezone
+import fcntl
+import importlib.util
+import os
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import band_check as bc  # noqa: E402
+import release  # noqa: E402
+
+BAND_BYTES = 8 * 1024 * 1024
+TAIPEI_TZ = timezone(timedelta(hours=8))
+
+
+def load_prod_watch(script_path: Path):
+    spec = importlib.util.spec_from_file_location("prod_watch_band_v2_test", str(script_path))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def write_band(
+    bundle_dir: Path,
+    name: str,
+    size: int = BAND_BYTES,
+    zero_tail: int = 0,
+    mtime: float | None = None,
+) -> Path:
+    bands_dir = bundle_dir / "bands"
+    bands_dir.mkdir(parents=True, exist_ok=True)
+    path = bands_dir / name
+    with path.open("wb") as handle:
+        handle.truncate(size)
+        if size > 0 and zero_tail < size:
+            handle.seek(size - zero_tail - 1)
+            handle.write(b"\x5a")
+        handle.flush()
+        os.fsync(handle.fileno())
+    if mtime is not None:
+        os.utime(path, (mtime, mtime))
+    return path
+
+
+class BandCheckUnitTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="jo65-band-")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.now = datetime(2026, 12, 27, 7, 5, tzinfo=TAIPEI_TZ)
+        self.old_mtime = (self.now - timedelta(hours=2)).timestamp()
+
+    def test_full_bands_lists_only_full_hex_bands_without_reading(self):
+        bundle = self.root / "JCV-Projects.sparsebundle"
+        write_band(bundle, "1a", size=BAND_BYTES, zero_tail=0, mtime=self.old_mtime)
+        write_band(bundle, "1b", size=BAND_BYTES, zero_tail=16384, mtime=self.old_mtime)
+        write_band(bundle, "1c", size=BAND_BYTES - 1, zero_tail=0, mtime=self.old_mtime)
+        write_band(bundle, "copy", size=BAND_BYTES, zero_tail=0, mtime=self.old_mtime)
+        write_band(bundle, "1A", size=BAND_BYTES, zero_tail=0, mtime=self.old_mtime)
+        (bundle / "bands" / ".DS_Store").write_bytes(b"ignore")
+        os.mkfifo(str(bundle / "bands" / "dead"))
+
+        with mock.patch.object(bc, "cold") as cold_mock, mock.patch.object(os, "pread") as pread_mock:
+            full = bc.full_bands(str(bundle))
+
+        cold_mock.assert_not_called()
+        pread_mock.assert_not_called()
+        self.assertEqual(full, ["1a", "1b"])
+
+    def test_full_bands_propagates_stat_oserror(self):
+        bundle = self.root / "JCV-Projects.sparsebundle"
+        write_band(bundle, "aa", size=BAND_BYTES, zero_tail=0, mtime=self.old_mtime)
+
+        class BadEntry:
+            name = "aa"
+            def stat(self, follow_symlinks=False):
+                raise OSError(5, "EIO")
+
+        class MissingEntry:
+            name = "bb"
+            def stat(self, follow_symlinks=False):
+                raise FileNotFoundError(2, "gone")
+
+        class FakeScandir:
+            def __init__(self, entries):
+                self._entries = entries
+            def __enter__(self):
+                return iter(self._entries)
+            def __exit__(self, *args):
+                return False
+
+        with mock.patch.object(os, "scandir", return_value=FakeScandir([BadEntry()])):
+            with self.assertRaises(OSError):
+                bc.full_bands(str(bundle))
+        with mock.patch.object(os, "scandir", return_value=FakeScandir([MissingEntry()])):
+            self.assertEqual(bc.full_bands(str(bundle)), [])
+
+    def test_scan_calls_on_bad_callback_incrementally(self):
+        bundle = self.root / "JCV-Projects.sparsebundle"
+        write_band(bundle, "a0", size=BAND_BYTES, zero_tail=16384, mtime=self.old_mtime)
+        write_band(bundle, "b0", size=BAND_BYTES, zero_tail=0, mtime=self.old_mtime)
+        write_band(bundle, "c0", size=BAND_BYTES, zero_tail=16384, mtime=self.old_mtime)
+        seen_snapshots = []
+        res = bc.scan(str(bundle), seen=[], now=self.now, on_bad=lambda items: seen_snapshots.append(items))
+        self.assertEqual(res["bad"], ["a0", "c0"])
+        self.assertEqual(seen_snapshots, [["a0"], ["a0", "c0"]])
+
+    def test_tail_threshold_boundaries_and_seen_skipped(self):
+        bundle = self.root / "JCV-Projects.sparsebundle"
+        write_band(bundle, "a0", size=BAND_BYTES, zero_tail=0, mtime=self.old_mtime)
+        write_band(bundle, "a1", size=BAND_BYTES, zero_tail=4095, mtime=self.old_mtime)
+        write_band(bundle, "b0", size=BAND_BYTES, zero_tail=4096, mtime=self.old_mtime)
+        write_band(bundle, "b1", size=BAND_BYTES, zero_tail=16384, mtime=self.old_mtime)
+        write_band(bundle, "b2", size=BAND_BYTES, zero_tail=BAND_BYTES, mtime=self.old_mtime)
+        write_band(bundle, "c0", size=BAND_BYTES, zero_tail=16384, mtime=self.old_mtime)
+        write_band(bundle, "nothex", size=BAND_BYTES, zero_tail=16384, mtime=self.old_mtime)
+
+        res = bc.scan(str(bundle), seen=["c0"], now=self.now)
+        self.assertEqual(res["total"], 6)
+        self.assertEqual(res["good"], ["a0", "a1"])
+        self.assertEqual(res["bad"], ["b0", "b1", "b2"])
+        self.assertEqual(res["unchecked"], [])
+
+    def test_immature_bands_skipped_until_full_and_aged(self):
+        bundle = self.root / "JCV-Archive.sparsebundle"
+        write_band(bundle, "a0", size=BAND_BYTES - 4096, zero_tail=16384, mtime=self.old_mtime)
+        recent = write_band(bundle, "a1", size=BAND_BYTES, zero_tail=16384,
+                            mtime=(self.now - timedelta(minutes=10)).timestamp())
+
+        r1 = bc.scan(str(bundle), seen=[], now=self.now)
+        self.assertEqual(r1, {"good": [], "bad": [], "unchecked": [], "total": 2})
+
+        write_band(bundle, "a0", size=BAND_BYTES, zero_tail=16384, mtime=self.old_mtime)
+        os.utime(recent, (self.old_mtime, self.old_mtime))
+        r2 = bc.scan(str(bundle), seen=[], now=self.now + timedelta(days=1))
+        self.assertEqual(r2, {"good": [], "bad": ["a0", "a1"], "unchecked": [], "total": 2})
+
+    def test_fifo_nonblocking_unchecked_and_non_hex_ignored(self):
+        bundle = self.root / "JCV-Projects.sparsebundle"
+        write_band(bundle, "1a", size=BAND_BYTES, zero_tail=0, mtime=self.old_mtime)
+        write_band(bundle, "copy", size=BAND_BYTES, zero_tail=16384, mtime=self.old_mtime)
+        (bundle / "bands" / ".hidden").write_bytes(b"x")
+        os.mkfifo(str(bundle / "bands" / "dead"))
+
+        res = bc.scan(str(bundle), seen=[], now=self.now)
+        self.assertEqual(res["total"], 2)
+        self.assertEqual(res["good"], ["1a"])
+        self.assertEqual(res["bad"], [])
+        self.assertEqual(len(res["unchecked"]), 1)
+        self.assertEqual(res["unchecked"][0]["band"], "dead")
+
+    def test_fstat_oserror_marks_only_that_band_unchecked(self):
+        bundle = self.root / "JCV-Projects.sparsebundle"
+        write_band(bundle, "a1", size=BAND_BYTES, zero_tail=0, mtime=self.old_mtime)
+        write_band(bundle, "b1", size=BAND_BYTES, zero_tail=16384, mtime=self.old_mtime)
+
+        orig_open, orig_fstat = os.open, os.fstat
+        target_fds = set()
+
+        def track_open(path, flags, *args, **kwargs):
+            fd = orig_open(path, flags, *args, **kwargs)
+            if path == "a1":
+                target_fds.add(fd)
+            return fd
+
+        def fail_fstat(fd):
+            if fd in target_fds:
+                target_fds.discard(fd)
+                raise OSError(5, "EIO")
+            return orig_fstat(fd)
+
+        with mock.patch.object(os, "open", side_effect=track_open), \
+             mock.patch.object(os, "fstat", side_effect=fail_fstat):
+            res = bc.scan(str(bundle), seen=[], now=self.now)
+
+        self.assertEqual(res["good"], [])
+        self.assertEqual(res["bad"], ["b1"])
+        self.assertEqual(len(res["unchecked"]), 1)
+        self.assertEqual(res["unchecked"][0]["band"], "a1")
+
+    def test_cold_called_before_read_and_cache_failure_unchecked(self):
+        bundle = self.root / "JCV-Projects.sparsebundle"
+        write_band(bundle, "a1", size=BAND_BYTES, zero_tail=0, mtime=self.old_mtime)
+
+        order = []
+        orig_pread = os.pread
+
+        def spy_cold(fd, size):
+            order.append("cold")
+            return 0
+
+        def spy_pread(fd, n, offset):
+            order.append("pread")
+            return orig_pread(fd, n, offset)
+
+        with mock.patch.object(bc, "cold", side_effect=spy_cold), \
+             mock.patch.object(os, "pread", side_effect=spy_pread):
+            r_ok = bc.scan(str(bundle), seen=[], now=self.now)
+        self.assertEqual(r_ok["good"], ["a1"])
+        self.assertGreaterEqual(len(order), 2)
+        self.assertEqual(order[0], "cold")
+        self.assertEqual(order[1], "pread")
+
+        with mock.patch.object(bc, "cold", return_value=1):
+            r_res = bc.scan(str(bundle), seen=[], now=self.now)
+        self.assertEqual(r_res["good"], [])
+        self.assertEqual(len(r_res["unchecked"]), 1)
+        self.assertEqual(r_res["unchecked"][0]["band"], "a1")
+
+        with mock.patch.object(bc, "cold", side_effect=OSError(5, "EIO")):
+            r_err = bc.scan(str(bundle), seen=[], now=self.now)
+        self.assertEqual(r_err["good"], [])
+        self.assertEqual(len(r_err["unchecked"]), 1)
+
+    def test_linux_posix_fadvise_error_marks_unchecked(self):
+        bundle = self.root / "JCV-Projects.sparsebundle"
+        write_band(bundle, "a1", size=BAND_BYTES, zero_tail=0, mtime=self.old_mtime)
+
+        with mock.patch.object(sys, "platform", "linux"), \
+             mock.patch.object(os, "POSIX_FADV_DONTNEED", 4, create=True), \
+             mock.patch.object(os, "posix_fadvise", side_effect=OSError(5, "EIO"), create=True):
+            res = bc.scan(str(bundle), seen=[], now=self.now)
+
+        self.assertEqual(res["good"], [])
+        self.assertEqual(len(res["unchecked"]), 1)
+        self.assertEqual(res["unchecked"][0]["band"], "a1")
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS only")
+    def test_macos_cold_calls_msync_and_mincore_and_checks_failures(self):
+        bundle = self.root / "JCV-Projects.sparsebundle"
+        band = write_band(bundle, "aa", size=BAND_BYTES, zero_tail=0, mtime=self.old_mtime)
+        with band.open("rb") as handle:
+            _ = handle.read()
+
+        real_libc = bc._get_darwin_libc()
+
+        class LibcProxy:
+            def __init__(self, msync_rc=None, mincore_rc=None, force_resident=False):
+                self.calls = []
+                self.msync_rc = msync_rc
+                self.mincore_rc = mincore_rc
+                self.force_resident = force_resident
+
+            def mmap(self, *args):
+                return real_libc.mmap(*args)
+
+            def munmap(self, *args):
+                return real_libc.munmap(*args)
+
+            def msync(self, *args):
+                self.calls.append("msync")
+                if self.msync_rc is not None:
+                    ctypes.set_errno(5)
+                    return self.msync_rc
+                return real_libc.msync(*args)
+
+            def mincore(self, addr, length, vec):
+                self.calls.append("mincore")
+                if self.mincore_rc is not None:
+                    ctypes.set_errno(5)
+                    return self.mincore_rc
+                rc = real_libc.mincore(addr, length, vec)
+                if self.force_resident:
+                    vec[0] = b"\x01"
+                return rc
+
+        fcntl_cmds = []
+        orig_fcntl = fcntl.fcntl
+
+        def spy_fcntl(fd, cmd, *args):
+            fcntl_cmds.append(cmd)
+            return orig_fcntl(fd, cmd, *args)
+
+        proxy_ok = LibcProxy()
+        with mock.patch.object(bc, "_get_darwin_libc", return_value=proxy_ok), \
+             mock.patch.object(fcntl, "fcntl", side_effect=spy_fcntl):
+            r_ok = bc.scan(str(bundle), seen=[], now=self.now)
+        self.assertIn(bc.F_NOCACHE, fcntl_cmds)
+        self.assertIn("msync", proxy_ok.calls)
+        self.assertIn("mincore", proxy_ok.calls)
+        self.assertEqual(r_ok["good"], ["aa"])
+        self.assertEqual(r_ok["unchecked"], [])
+
+        for kwargs in ({"msync_rc": -1}, {"mincore_rc": -1}, {"force_resident": True}):
+            with mock.patch.object(bc, "_get_darwin_libc", return_value=LibcProxy(**kwargs)):
+                r_fail = bc.scan(str(bundle), seen=[], now=self.now)
+            self.assertEqual(r_fail["good"], [], kwargs)
+            self.assertEqual(len(r_fail["unchecked"]), 1, kwargs)
+            self.assertEqual(r_fail["unchecked"][0]["band"], "aa", kwargs)
+
+
+class BandCheckReleaseTests(unittest.TestCase):
+    def _make_fake_source(self, src_dir: Path, include_band_check: bool = True) -> None:
+        pw_dir = src_dir / "macmini" / "prod-watch"
+        pw_dir.mkdir(parents=True, exist_ok=True)
+        names = ["prod_watch.py", "produce_check.py", "release.py", "config.json"]
+        if include_band_check:
+            names.append("band_check.py")
+        for name in names:
+            shutil.copy2(HERE / name, pw_dir / name)
+
+    def test_release_prepare_includes_band_check_py(self):
+        with tempfile.TemporaryDirectory(prefix="jo65-rel-") as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            runtime_root = root / "runtime" / "prod-watch"
+            runtime_root.mkdir(parents=True)
+            (runtime_root / "config.json").write_text('{"schema": "jcv.prod-watch-config/v1"}\n', encoding="utf-8")
+            self._make_fake_source(src, include_band_check=True)
+
+            self.assertTrue(release.cmd_preflight(src, runtime_root)["ok"])
+            sha = "e" * 40
+            rel_dir = runtime_root / "releases" / sha
+            prep = release.cmd_prepare(src, rel_dir, sha)
+            self.assertIn("band_check.py", prep["files"])
+            self.assertTrue((rel_dir / "band_check.py").is_file())
+            ok, err, _ = release.verify_release_dir(rel_dir)
+            self.assertTrue(ok, err)
+
+    def test_release_refuses_when_band_check_py_missing_or_syntax_broken(self):
+        with tempfile.TemporaryDirectory(prefix="jo65-rel-bad-") as tmp:
+            root = Path(tmp)
+            runtime_root = root / "runtime" / "prod-watch"
+            runtime_root.mkdir(parents=True)
+            (runtime_root / "config.json").write_text('{"schema": "jcv.prod-watch-config/v1"}\n', encoding="utf-8")
+
+            missing_src = root / "missing"
+            self._make_fake_source(missing_src, include_band_check=False)
+            with self.assertRaises(release.ReleaseError):
+                release.cmd_preflight(missing_src, runtime_root)
+            with self.assertRaises(release.ReleaseError):
+                release.cmd_prepare(missing_src, runtime_root / "releases" / ("1" * 40), "1" * 40)
+
+            broken_src = root / "broken"
+            self._make_fake_source(broken_src, include_band_check=True)
+            (broken_src / "macmini" / "prod-watch" / "band_check.py").write_text("def broken(:\n", encoding="utf-8")
+            with self.assertRaises(release.ReleaseError):
+                release.cmd_preflight(broken_src, runtime_root)
+            with self.assertRaises(release.ReleaseError):
+                release.cmd_prepare(broken_src, runtime_root / "releases" / ("2" * 40), "2" * 40)
+
+    def test_healthcheck_verifies_band_check_py(self):
+        with tempfile.TemporaryDirectory(prefix="jo65-health-") as tmp:
+            root = Path(tmp)
+            cfg_path = root / "config.json"
+            cfg_path.write_text(
+                '{"schema": "jcv.prod-watch-config/v1", "state_dir": "' + str(root / "state") + '"}\n',
+                encoding="utf-8",
+            )
+            pw = load_prod_watch(HERE / "prod_watch.py")
+            ok_res = pw.check_health(cfg_path)
+            self.assertTrue(ok_res["ok"], ok_res)
+            self.assertIn("band_check", ok_res["skipped"])
+
+            rel_copy = root / "rel"
+            rel_copy.mkdir()
+            shutil.copy2(HERE / "prod_watch.py", rel_copy / "prod_watch.py")
+            with mock.patch.object(pw, "WORKER_SCRIPT", str(rel_copy / "prod_watch.py")):
+                bad_res = pw.check_health(cfg_path)
+            self.assertFalse(bad_res["ok"])
+            self.assertEqual(bad_res["error"], "band_check_unavailable")
+
+    def test_real_subprocess_scan_creates_no_pyc_in_release_dir(self):
+        with tempfile.TemporaryDirectory(prefix="jo65-subproc-") as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            runtime_root = root / "runtime" / "prod-watch"
+            runtime_root.mkdir(parents=True)
+            (runtime_root / "config.json").write_text('{"schema": "jcv.prod-watch-config/v1"}\n', encoding="utf-8")
+            self._make_fake_source(src, include_band_check=True)
+            sha = "f" * 40
+            rel_dir = runtime_root / "releases" / sha
+            release.cmd_prepare(src, rel_dir, sha)
+
+            bundle = root / "JCV-Projects.sparsebundle"
+            now = datetime(2026, 12, 27, 7, 5, tzinfo=TAIPEI_TZ)
+            old_mtime = (now - timedelta(hours=2)).timestamp()
+            write_band(bundle, "a0", size=BAND_BYTES, zero_tail=0, mtime=old_mtime)
+            write_band(bundle, "b1", size=BAND_BYTES, zero_tail=16384, mtime=old_mtime)
+
+            pw = load_prod_watch(rel_dir / "prod_watch.py")
+            with mock.patch.dict(os.environ):
+                os.environ.pop("PYTHONDONTWRITEBYTECODE", None)
+                result = pw._run_scan(pw._band_scan, pw.BAND_SCAN_SECONDS, bundle=str(bundle), seen=[], now=now)
+
+            self.assertEqual(result["good"], ["a0"])
+            self.assertEqual(result["bad"], ["b1"])
+            self.assertEqual(result["unchecked"], [])
+            self.assertEqual(list(rel_dir.rglob("*.pyc")) + list(rel_dir.rglob("__pycache__")), [])
+            ok, err, _ = release.verify_release_dir(rel_dir)
+            self.assertTrue(ok, err)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
