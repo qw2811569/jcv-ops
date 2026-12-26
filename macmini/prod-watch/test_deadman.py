@@ -114,6 +114,9 @@ class DeadmanTests(unittest.TestCase):
         self.assertIn("巡檢停了，最後一次是 2026-12-24 19:14:00", text)
         self.assertNotIn(TOKEN, json.dumps(res))
         self.assertNotIn(CHAT_ID, json.dumps(res))
+        state_text = (self.state_dir / "state.json").read_text(encoding="utf-8")
+        self.assertNotIn(TOKEN, state_text)
+        self.assertNotIn(CHAT_ID, state_text)
         mode = stat.S_IMODE((self.state_dir / "state.json").stat().st_mode)
         self.assertEqual(mode, 0o600)
 
@@ -124,6 +127,9 @@ class DeadmanTests(unittest.TestCase):
         self.assertFalse(res["alerted"])
         self.assertEqual(len(self.tg.messages), 2)
         self.assertIn("巡檢恢復", self.tg.messages[1]["text"])
+        state_text = (self.state_dir / "state.json").read_text(encoding="utf-8")
+        self.assertNotIn(TOKEN, state_text)
+        self.assertNotIn(CHAT_ID, state_text)
 
         res = self.run_once(now=recover_now + timedelta(minutes=15))
         self.assertTrue(res["healthy"])
@@ -238,6 +244,9 @@ class DeadmanTests(unittest.TestCase):
             self.assertTrue(res["alerted"])
             self.assertNotIn("state_error", res)
         self.assertEqual(len(self.tg.messages), 1)
+        state_text = (self.state_dir / "state.json").read_text(encoding="utf-8")
+        self.assertNotIn(TOKEN, state_text)
+        self.assertNotIn(CHAT_ID, state_text)
 
         recover_now = NOW + timedelta(minutes=75)
         self.write_latest(recover_now - timedelta(minutes=5))
@@ -257,9 +266,11 @@ class DeadmanTests(unittest.TestCase):
 
         expected = {
             44: (True, "none", 0),
+            45: (True, "none", 0),
             46: (False, "alert_stateless", 1),
             59: (False, "alert_stateless", 1),
-            61: (False, "suppressed_state_error", 0),
+            65: (False, "alert_stateless", 1),
+            66: (False, "suppressed_state_error", 0),
         }
         for age_minutes, (healthy, action, count) in expected.items():
             with self.subTest(age_minutes=age_minutes):
@@ -276,8 +287,8 @@ class DeadmanTests(unittest.TestCase):
                         self.tg.messages[0]["text"],
                     )
 
-        # Custom max_age_minutes=30.0 -> initial window is (30, 45].
-        for age_minutes, count in ((40, 1), (46, 0)):
+        # Custom max_age_minutes=30.0 -> initial window is (30, 50].
+        for age_minutes, count in ((40, 1), (49, 1), (51, 0)):
             with self.subTest(custom_max_age=30.0, age_minutes=age_minutes):
                 self.tg.messages.clear()
                 self.write_latest(NOW - timedelta(minutes=age_minutes))
@@ -294,19 +305,30 @@ class DeadmanTests(unittest.TestCase):
                 self.assertEqual(res["state_error"], "STATE_WRITE_FAILED")
                 self.assertEqual(len(self.tg.messages), count)
 
-        # 15-minute cadence from just stopped to 3 hours stopped (both aligned and unaligned).
-        for offset in (0, 1):
-            with self.subTest(cadence_offset_minutes=offset):
-                self.tg.messages.clear()
-                self.write_latest(NOW - timedelta(minutes=offset))
-                for i in range(13):
-                    res = self.run_once(now=NOW + timedelta(minutes=15 * i))
-                    self.assertEqual(res["state_error"], "STATE_WRITE_FAILED")
-                self.assertEqual(len(self.tg.messages), 1)
-                self.assertIn(
-                    "（狀態檔寫不進去，可能是內碟滿了）",
-                    self.tg.messages[0]["text"],
-                )
+        # Cadence matrix: intervals 899/900/901/909s x 5 offsets (incl. exact 45m) up to 3 hours.
+        for interval_sec in (899, 900, 901, 909):
+            exact_45m = 2700 % interval_sec
+            offsets = [
+                exact_45m,
+                (exact_45m + 1) % interval_sec,
+                (exact_45m + 180) % interval_sec,
+                (exact_45m + 450) % interval_sec,
+                (exact_45m + 720) % interval_sec,
+            ]
+            for offset_sec in offsets:
+                with self.subTest(interval_sec=interval_sec, offset_sec=offset_sec):
+                    self.tg.messages.clear()
+                    self.write_latest(NOW)
+                    t = offset_sec
+                    while t <= 3 * 3600:
+                        res = self.run_once(now=NOW + timedelta(seconds=t))
+                        self.assertEqual(res["state_error"], "STATE_WRITE_FAILED")
+                        t += interval_sec
+                    self.assertIn(len(self.tg.messages), (1, 2))
+                    self.assertIn(
+                        "（狀態檔寫不進去，可能是內碟滿了）",
+                        self.tg.messages[0]["text"],
+                    )
 
     def test_readonly_state_dir_non_stale_only_alerts_in_0900_window(self):
         if os.geteuid() == 0:
@@ -344,6 +366,25 @@ class DeadmanTests(unittest.TestCase):
         self.assertEqual(res["reason"], "future")
         self.assertEqual(res["action"], "suppressed_state_error")
         self.assertEqual(len(self.tg.messages), 0)
+
+        # Corrupt and future latest.json at 09:05 Taipei -> sends 1 alert each.
+        self.tg.messages.clear()
+        self.latest.write_bytes(b"{broken")
+        res = self.run_once(now=nine_05_tw)
+        self.assertEqual(res["reason"], "corrupt")
+        self.assertEqual(res["action"], "alert_stateless")
+        self.assertEqual(res["telegram"], "sent")
+        self.assertEqual(len(self.tg.messages), 1)
+        self.assertIn("（狀態檔寫不進去，可能是內碟滿了）", self.tg.messages[0]["text"])
+
+        self.tg.messages.clear()
+        self.write_latest(nine_05_tw + timedelta(minutes=6))
+        res = self.run_once(now=nine_05_tw)
+        self.assertEqual(res["reason"], "future")
+        self.assertEqual(res["action"], "alert_stateless")
+        self.assertEqual(res["telegram"], "sent")
+        self.assertEqual(len(self.tg.messages), 1)
+        self.assertIn("（狀態檔寫不進去，可能是內碟滿了）", self.tg.messages[0]["text"])
 
     def test_readonly_state_dir_boot_grace_suppresses_stateless_alert(self):
         if os.geteuid() == 0:
@@ -403,7 +444,8 @@ class DeadmanTests(unittest.TestCase):
         for i in range(5):
             res = self.run_once(now=NOW + timedelta(minutes=15 * i))
             self.assertEqual(res["state_error"], "STATE_WRITE_FAILED")
-        self.assertEqual(len(self.tg.messages), 1)
+        # Ages 46 and 61 hit the (45, 65] window; 76, 91, 106 are suppressed.
+        self.assertEqual(len(self.tg.messages), 2)
         self.assertIn("狀態檔寫不進去，可能是內碟滿了", self.tg.messages[0]["text"])
 
         self.tg.messages.clear()

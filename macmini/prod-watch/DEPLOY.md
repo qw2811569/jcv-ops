@@ -612,10 +612,17 @@ PY
 
 - 安裝在內碟 `$HOME/.local/libexec/jcv/deadman.py`（權限 `0755`），由 `/usr/bin/python3 -I -B` 每 900 秒執行（`RunAtLoad = true`）。
 - **不 import `prod_watch.py` 或 `produce_check.py`，也不讀外接碟 `/Volumes/JCV-Projects`**，避免主巡檢壞掉或外接碟卸載時跟著失效。
-- 讀取 `~/Library/Logs/jiucai-disk-watch/latest.json` 的 `at_utc`：檔案不存在、損壞、時間在未來超過 5 分鐘、或超過 45 分鐘未更新時發一則 Telegram；恢復時發一則「巡檢恢復」。同一次停擺只發一則，送失敗下一輪補送。**例外**：狀態檔寫不進去時不送恢復通知；停擺且不在開機／睡醒 20 分鐘內時，訊息附註「（狀態檔寫不進去，可能是內碟滿了）」，若為超時未更新（`stale`）會在剛超過門檻的 15 分鐘內（距最後一次巡檢超過 45 分鐘且不超過 60 分鐘）提醒一次，並於每天台北時間 09:00–09:14 那輪再提醒一次；若檔案不存在、損壞或時間在未來，則照舊僅在台北時間 09:00–09:14 那輪提醒（該輪送失敗或落在開機／睡醒 20 分鐘內則順延至隔天）；排查請看 `deadman.log` 的 `state_error: STATE_WRITE_FAILED`。
+- 讀取 `~/Library/Logs/jiucai-disk-watch/latest.json` 的 `at_utc`：檔案不存在、損壞、時間在未來超過 5 分鐘、或超過 45 分鐘未更新時發一則 Telegram；恢復時發一則「巡檢恢復」。同一次停擺只發一則，送失敗下一輪補送。**例外**：狀態檔寫不進去時不送恢復通知；停擺且不在開機／睡醒 20 分鐘內時，訊息附註「（狀態檔寫不進去，可能是內碟滿了）」，若為超時未更新（`stale`）會在剛超過門檻的 20 分鐘內（距最後一次巡檢超過 45 分鐘且不超過 65 分鐘）提醒（排程間隔約 900–909 秒，最多可能收到兩則），並於每天台北時間 09:00–09:14 那輪再提醒一次；若檔案不存在、損壞或時間在未來，則照舊僅在台北時間 09:00–09:14 那輪提醒（該輪送失敗或落在開機／睡醒 20 分鐘內則順延至隔天）；排查請看 `deadman.log` 的 `state_error: STATE_WRITE_FAILED`。
 - 剛開機（`kern.boottime`）或剛睡醒（`kern.waketime`）20 分鐘內不發。Telegram 憑證沿用 `~/.config/jcv/portfolio-dashboard/portfolio-runtime.env`，錯誤訊息與狀態檔不帶 token 或 chat id。狀態檔存於 `~/Library/Logs/jcv-prod-watch-deadman/state.json`（權限 `0600`，寫暫存再改名）。
 
 ### 安裝步驟
+
+依序執行以下四步（直接貼入互動式 zsh 即可，指令塊內不含 `#` 註解）：
+
+0. 從自動換版完成的 commit 取檔（讀取 `prod-watch/current` 指到的 `<SHA>`，不讀工作資料夾當下的 HEAD），取出 `deadman.py`、`test_deadman.py`、`local.jcv.prod-watch-deadman.plist` 到暫存資料夾（結束時自動刪除）。
+1. 跑離線測試（只用本機假伺服器，不碰正式機）。
+2. 安裝到內碟 `$HOME/.local/libexec/jcv/deadman.py` 並先做唯讀檢查。
+3. 產生並驗證 plist，再載入排程。
 
 ```sh
 (
@@ -625,7 +632,6 @@ PY
   LOG_DIR="$HOME/Library/Logs/jcv-prod-watch-deadman"
   PLIST="$HOME/Library/LaunchAgents/local.jcv.prod-watch-deadman.plist"
 
-  # 0. 從自動換版完成的 commit 取檔（不讀工作資料夾當下的 HEAD）
   CUR=$(readlink /Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/current)
   SHA=$(basename "$CUR")
   : "${SHA:?找不到 prod-watch/current 指向的 commit SHA}"
@@ -638,17 +644,14 @@ PY
   git -C "$OPS_REPO" show "$SHA:macmini/prod-watch/test_deadman.py" > "$STAGE/test_deadman.py"
   git -C "$OPS_REPO" show "$SHA:macmini/prod-watch/local.jcv.prod-watch-deadman.plist" > "$STAGE/local.jcv.prod-watch-deadman.plist"
 
-  # 1. 離線測試（只用本機假伺服器，不碰正式機）
   TMPDIR="$STAGE" /usr/bin/python3 -I -B "$STAGE/test_deadman.py" -v
 
-  # 2. 安裝到內碟並先做唯讀檢查
-  mkdir -p "$DEST" "$LOG_DIR"
+  mkdir -p "$DEST" "$LOG_DIR" "$(dirname "$PLIST")"
   chmod 0755 "$DEST"
   chmod 0700 "$LOG_DIR"
   install -m 0755 "$STAGE/deadman.py" "$DEST/deadman.py"
   /usr/bin/python3 -I -B "$DEST/deadman.py" --check-only
 
-  # 3. 產生並驗證 plist，再載入排程
   sed "s|__HOME__|$HOME|g" "$STAGE/local.jcv.prod-watch-deadman.plist" > "$PLIST"
   plutil -lint "$PLIST"
   launchctl bootstrap "gui/$(id -u)" "$PLIST"

@@ -373,11 +373,12 @@ def _in_stateless_alert_window(
     status: dict = None,
     max_age_minutes: float = 45.0,
 ) -> bool:
-    """When state cannot be written, alert in the 09:00-09:14 Taipei window or once on initial staleness.
+    """When state cannot be written, alert in the 09:00-09:14 Taipei window or on initial staleness.
 
     For stale latest.json (reason == 'stale'), also alert when age is within
-    (max_age_minutes, max_age_minutes + 15] so a 15-minute schedule sends one
-    immediate alert even when the disk is full.
+    (max_age_minutes, max_age_minutes + 20] so a ~900s launchd schedule (which
+    may drift to ~909s) never misses the initial alert even when the disk is
+    full (at most 1-2 alerts).
     """
     now_tw = now_utc.astimezone(TAIPEI)
     if now_tw.hour == 9 and now_tw.minute < 15:
@@ -392,7 +393,7 @@ def _in_stateless_alert_window(
     except ValueError:
         return False
     age = now_utc - last_utc
-    return timedelta(minutes=max_age_minutes) < age <= timedelta(minutes=max_age_minutes + 15.0)
+    return timedelta(minutes=max_age_minutes) < age <= timedelta(minutes=max_age_minutes + 20.0)
 
 
 def run_check(
