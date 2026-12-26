@@ -11,7 +11,7 @@
 - **不可變程式目錄**：`/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/releases/<sha>/`（由 `current` symlink 原子指向現行核准版），僅含：
   - `prod_watch.py`
   - `produce_check.py`（逐集讀取 Podcast 產出）
-  - `band_check.py`（唯讀檢查外接碟 sparsebundle 新段尾巴是否為 0）
+  - `band_check.py`（唯讀檢查外接碟新段尾巴是否為 0）
   - `release.py`（`preflight` / `prepare` / `activate` / `verify`，全程僅用 `/usr/bin/python3 -I -B` 標準函式庫）
   - `config.default.json`（該版 repo 預設設定參考檔，唯讀）
   - `SHA256SUMS`（檔案完整性校驗清單）
@@ -674,53 +674,10 @@ ls -la "$PLIST" "$SCRIPT" 2>&1 || true
 
 確認：印出 `UNLOADED_OK`，兩個原路徑皆不存在；`ops_prod_check.py` 的 `manual-installs` 回到 `deadman 不適用（尚未安裝）`。
 
----
+## 外接碟新段尾巴檢查（JO-65）
 
-## 外接碟 sparsebundle 新段尾巴檢查（JO-65）
-
-### 查什麼
-
-- 預設唯讀檢查兩個外接碟映像檔的 `bands/` 目錄（忽略 `.` 開頭檔案）：
-  - `/Volumes/T7 Shield/JCV-Projects.sparsebundle`
-  - `/Volumes/T7 Shield/JCV-Archive.sparsebundle`
-- **預設啟用**（外部 `config.json` 未寫 `band_check` 時照常執行）；不新增 launchd 排程，掛在既有 `prod_watch.py` 每天台北時間 `07:00` 以後第一輪執行一次，子程序限時 `60` 秒。
-- 狀態存於 `state_dir/bands.json`（每個 bundle 的 `known`、`bad`、`last_success_at_utc`）。只有全部成功並寫完狀態檔才算今天跑過；失敗或逾時會在下一輪重試。
-- **第一次執行**：每個 bundle 各自建基準。某個 bundle 首次出現且不在 `bands.json` 中時，只把已長滿 8 MiB（8,388,608 bytes）的段記進 `known`，不逐段判讀、不發通知；一個成功就先保存，另一個失敗不影響。若 `bands.json` 不見但仍有未處理的 `hygiene:band_tail:*` 告警，則**不會**重建基準，直接回報「紀錄不見了」。
-- 之後只查新長出來（不在 `known`）以及先前尚未處理的 `bad` 段。還沒滿 8 MiB 或 30 分鐘內改過的段先跳過、不進 `known`，隔天再查。
-- 讀最後 256 KiB 前會先丟掉該段在記憶體中的快取（`F_NOCACHE`＋`msync(MS_INVALIDATE | MS_SYNC)`，再用 `mincore` 確認沒有頁面留在記憶體）。丟不掉的段列為沒判到、不進 `known`，回報檢查異常。連續尾巴 0 達 4 KiB（含）即列入 `bad`。
-- 狀態檔壞掉（含 `bundles` 為空、`known`/`bad` 重疊、段名非小寫十六進位）時**不會**當成第一次跑、也不覆寫原檔，改發異常通知並保留既有告警。
-- 壞段只有在「這次真的讀到尾巴非 0」或執行 `--band-accept` 後才會清除；檔案消失、讀取失敗、逾時、設定錯誤或從設定移除 bundle 都一律保留告警。
-- `--check-only` 只列結果，不拿鎖、不寫 `bands.json` 或 `bands.lock`。
-
-### 通知長什麼樣
-
-- 走既有 `hygiene:` issue 流程與每日節流（同一問題處理好之前每天最多一則）；同一天已經跑過但本輪沒重跑，以及隔天 `07:00` 前還沒到時間，都會沿用上次結果，不會誤發恢復。
-- `hygiene:band_tail:<bundle 名>`：`外接碟新長的段尾巴是 0，可能有檔案壞掉：<bundle> N 段（列前 5 個段名）`。
-- `hygiene:band_check_error`：某個 bundle 讀不到、快取丟不掉、掃描逾時或 `bands.json` 讀寫失敗。
-
-### 收到要做什麼
-
-1. **先不要刪原件**（不要覆寫或清空任何備份／來源檔）。
-2. 請 t8 用手動工具對出是哪個檔案落在受影響的段裡，確認內容是否真的損壞。
-3. 真有損壞就先從原件補回；確認完沒傷到檔案後，再把該段從 `bad` 清除。
-
-### 怎麼 `--band-accept`
-
-確認該段沒有傷到檔案後，用以下指令將它從 `bad` 移到 `known`（成功印一行；段不在 `bad` 裡或格式錯誤會報錯並拒絕寫入；排程巡檢正在跑會拿著 `state_dir/bands.lock`，此時會印「巡檢正在跑，等一分鐘再試」並回傳 1）：
-
-```sh
-/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14 -I -B \
-  /Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/current/prod_watch.py \
-  --config /Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/config.json \
-  --band-accept JCV-Projects:<段名>
-```
-
-### 怎麼關／換路徑
-
-在外部 `/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/config.json` 加上以下區塊即可關閉（或改用 `band_check.bundles` 指定路徑清單），改完請用 `--check-only` 讀回確認：
-
-```json
-"band_check": {
-  "enabled": false
-}
-```
+- 每天台北時間 `07:00` 後，對每個 bundle 各自限時 30 秒唯讀檢查 `bands/` 裡新長且滿 8 MiB、改過超過 30 分鐘的 `[0-9a-f]+` 段；讀最後 256 KiB 前先丟記憶體快取，連續 0 達 4 KiB 算壞。
+- 狀態記在 `state_dir/bands.json`（不進 `active_issues`、不發恢復、不影響 `ok`）；狀態檔壞掉會改名成 `bands.<時間>.bad` 並重建基準。
+- 通知有三種：建立基準（或紀錄壞掉重建基準）、新壞段（只報一次，送出失敗下輪補送）、台北 `12:00` 後當天仍沒查成（每天最多一次）。
+- 收到壞段通知：**先不要刪原件**，叫 t8 查出是哪個檔再決定處置。
+- 要關閉或改路徑：在外部 `config.json` 設 `"band_check": {"bundles": []}`（或自訂路徑陣列）。

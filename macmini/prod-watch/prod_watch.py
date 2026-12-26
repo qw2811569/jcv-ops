@@ -583,13 +583,12 @@ def _require_hygiene_list(hygiene_cfg, key):
     return val
 
 
-def _issues_from_active(prev_active_issues, exclude_keys=("hygiene:scan_stale", "hygiene:config_error", "hygiene:auto_clean", "hygiene:band_check_error")):
+def _issues_from_active(prev_active_issues, exclude_keys=("hygiene:scan_stale", "hygiene:config_error", "hygiene:auto_clean")):
     out = []
     if not isinstance(prev_active_issues, dict):
         return out
     for key in sorted(prev_active_issues.keys()):
-        if (not isinstance(key, str) or not key.startswith("hygiene:") or key in exclude_keys
-                or key.startswith(("hygiene:auto_clean:", "hygiene:band_tail:"))):
+        if not isinstance(key, str) or not key.startswith("hygiene:") or key in exclude_keys or key.startswith("hygiene:auto_clean:"):
             continue
         info = prev_active_issues.get(key)
         if isinstance(info, dict):
@@ -2180,10 +2179,7 @@ def check_hygiene(
         stalled = 0
     prev_complete_issues = [
         issue for issue in prev_complete_issues
-        if not issue["key"].startswith((
-            "hygiene:auto_clean", "hygiene:growth:", "hygiene:growth_scan_error",
-            "hygiene:band_tail:", "hygiene:band_check_error",
-        ))
+        if not issue["key"].startswith(("hygiene:auto_clean", "hygiene:growth:", "hygiene:growth_scan_error"))
     ]
 
     auto_report, auto_issues = None, []
@@ -4692,437 +4688,6 @@ DEADMAN_STATE_DIR = "~/Library/Logs/jcv-prod-watch-deadman"
 PRODUCE_STATE_ERROR_MARKER = "produce-state-error-notified.json"
 PRODUCE_SCAN_SECONDS = 60  # plus 2s scan grace, including worker startup
 PRODUCE_BASELINE = 82
-BAND_CHECK_STATE_SCHEMA = "jcv.prod-watch-bands/v1"
-BAND_CHECK_STATE_FILE = "bands.json"
-BAND_CHECK_LOCK_FILE = "bands.lock"
-BAND_CHECK_SCAN_SECONDS = 60
-BAND_CHECK_DEFAULT_BUNDLES = (
-    "/Volumes/T7 Shield/JCV-Projects.sparsebundle",
-    "/Volumes/T7 Shield/JCV-Archive.sparsebundle",
-)
-BAND_NAME_RE = re.compile(r"^[0-9a-f]+$")
-
-
-def _load_band_check():
-    # -I excludes the script directory. Load the sibling via runpy (matching _produce_scan) so no .pyc is written.
-    import runpy
-    return runpy.run_path(str(Path(WORKER_SCRIPT).with_name("band_check.py")))
-
-
-def _band_scan(bundles, known, bad, now, baseline=False):
-    module = _load_band_check()
-    return module["scan"](bundles, known, bad, now=now, baseline=baseline)
-
-
-@contextmanager
-def _band_lock(state_dir):
-    state_dir.mkdir(parents=True, exist_ok=True)
-    lock_path = state_dir / BAND_CHECK_LOCK_FILE
-    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(str(lock_path), flags, 0o600)
-    acquired = False
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            if exc.errno in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
-                yield False
-                return
-            raise
-        acquired = True
-        yield True
-    finally:
-        try:
-            if acquired:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
-
-
-def _band_bundle_name(bundle_path):
-    name = Path(bundle_path).name
-    if name.endswith(".sparsebundle"):
-        return name[: -len(".sparsebundle")]
-    return name or str(bundle_path)
-
-
-def _band_tail_issue(bundle_name, bad_bands):
-    ordered = sorted(bad_bands)
-    shown = "、".join(ordered[:5])
-    more = f" 等共 {len(ordered)} 段" if len(ordered) > 5 else ""
-    summary = f"外接碟新長的段尾巴是 0，可能有檔案壞掉：{bundle_name} {len(ordered)} 段（{shown}{more}）"
-    detail = f"bundle={bundle_name}, count={len(ordered)}, bands={', '.join(ordered[:20])}"
-    return make_issue(f"hygiene:band_tail:{bundle_name}", "hygiene", summary, detail)
-
-
-def _band_error_issue(summary_reason, detail=""):
-    return make_issue(
-        "hygiene:band_check_error",
-        "hygiene",
-        f"外接碟段檢查異常：{summary_reason}",
-        detail or summary_reason,
-    )
-
-
-def _valid_band_name_list(raw):
-    if not isinstance(raw, list):
-        return False
-    seen = set()
-    for item in raw:
-        if not isinstance(item, str) or not BAND_NAME_RE.fullmatch(item) or item in seen:
-            return False
-        seen.add(item)
-    return True
-
-
-def _load_band_state(state_path):
-    try:
-        saved = read_regular_json(state_path, max_bytes=32 * 1024 * 1024)
-    except FileNotFoundError:
-        return None, None
-    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
-        return None, f"紀錄讀不到（{type(exc).__name__}）"
-    if not isinstance(saved, dict) or saved.get("schema") != BAND_CHECK_STATE_SCHEMA:
-        return None, "紀錄讀不到（schema 無效）"
-    bundles = saved.get("bundles")
-    if not isinstance(bundles, dict) or not bundles:
-        return None, "紀錄讀不到（bundles 無效或為空）"
-    last_run_date = saved.get("last_run_date")
-    if last_run_date is not None:
-        if not isinstance(last_run_date, str) or len(last_run_date) != 10:
-            return None, "紀錄讀不到（last_run_date 無效）"
-        try:
-            date.fromisoformat(last_run_date)
-        except ValueError:
-            return None, "紀錄讀不到（last_run_date 無效）"
-    for bpath, entry in bundles.items():
-        if not isinstance(bpath, str) or not bpath or not isinstance(entry, dict):
-            return None, "紀錄讀不到（bundle 項目無效）"
-        known = entry.get("known")
-        bad = entry.get("bad")
-        if not _valid_band_name_list(known) or not _valid_band_name_list(bad):
-            return None, "紀錄讀不到（段清單無效）"
-        if set(known) & set(bad):
-            return None, "紀錄讀不到（known 與 bad 重疊）"
-        if "accepted_cleared" in entry and not isinstance(entry["accepted_cleared"], bool):
-            return None, "紀錄讀不到（accepted_cleared 無效）"
-    return saved, None
-
-
-def _band_carry_issues(prev_state, prev_active_issues, include_error=False, verified_clean_keys=()):
-    issues_by_key = {}
-    accepted_clean_keys = set()
-    clean_keys = set(verified_clean_keys)
-    if prev_state is not None:
-        bundles = prev_state.get("bundles", {})
-        for bpath in sorted(bundles.keys()):
-            entry = bundles[bpath]
-            bname = entry.get("name") or _band_bundle_name(bpath)
-            key = f"hygiene:band_tail:{bname}"
-            bad = entry.get("bad") or []
-            if bad:
-                issues_by_key[key] = _band_tail_issue(bname, bad)
-            elif entry.get("accepted_cleared") is True:
-                accepted_clean_keys.add(key)
-    if isinstance(prev_active_issues, dict):
-        for key in sorted(prev_active_issues.keys()):
-            if not isinstance(key, str) or not key.startswith("hygiene:band_tail:"):
-                continue
-            if key in issues_by_key or key in accepted_clean_keys or key in clean_keys:
-                continue
-            info = prev_active_issues.get(key)
-            summary = info.get("last_summary") if isinstance(info, dict) else None
-            issues_by_key[key] = make_issue(key, "hygiene", summary or key, "carried from active_issues")
-    issues = [issues_by_key[k] for k in sorted(issues_by_key.keys())]
-    if include_error and isinstance(prev_active_issues, dict) and "hygiene:band_check_error" in prev_active_issues:
-        info = prev_active_issues.get("hygiene:band_check_error")
-        summary = info.get("last_summary") if isinstance(info, dict) else None
-        issues.append(make_issue("hygiene:band_check_error", "hygiene", summary or "外接碟段檢查異常", "carried from active_issues"))
-    return issues
-
-
-def _band_active_tail_keys(prev_active_issues):
-    if not isinstance(prev_active_issues, dict):
-        return []
-    return sorted(k for k in prev_active_issues.keys() if isinstance(k, str) and k.startswith("hygiene:band_tail:"))
-
-
-def _band_watch_locked(bundles, state_path, prev_state, state_err, now, check_only, prev_active_issues):
-    if state_err is not None:
-        carried = _band_carry_issues(None, prev_active_issues, include_error=False)
-        carried.append(_band_error_issue(f"{state_err}，未覆寫狀態檔", str(state_path)))
-        return {"enabled": True, "path": str(state_path), "error": state_err}, carried
-
-    if prev_state is None and _band_active_tail_keys(prev_active_issues):
-        carried = _band_carry_issues(None, prev_active_issues, include_error=False)
-        carried.append(_band_error_issue("紀錄不見了（已有未處理的壞段告警，不重建基準）", str(state_path)))
-        return {"enabled": True, "path": str(state_path), "error": "missing_state_with_active_alerts"}, carried
-
-    now_tw = now.astimezone(TAIPEI_TZ)
-    today_tw = now_tw.date().isoformat()
-    now_iso = format_iso_utc(now)
-
-    if not check_only:
-        if now_tw.hour < 7:
-            return (
-                {
-                    "enabled": True,
-                    "path": str(state_path),
-                    "skipped": "before_0700",
-                    "last_run_date": prev_state.get("last_run_date") if prev_state else None,
-                },
-                _band_carry_issues(prev_state, prev_active_issues, include_error=True),
-            )
-        if prev_state is not None and prev_state.get("last_run_date") == today_tw:
-            return (
-                {
-                    "enabled": True,
-                    "path": str(state_path),
-                    "cached": True,
-                    "last_run_date": today_tw,
-                    "last_success_at_utc": prev_state.get("last_success_at_utc"),
-                },
-                _band_carry_issues(prev_state, prev_active_issues, include_error=True),
-            )
-
-    prev_bundles = prev_state.get("bundles", {}) if prev_state is not None else {}
-    baseline_bundles = [b for b in bundles if b not in prev_bundles]
-    baseline_set = set(baseline_bundles)
-    all_baseline = len(baseline_bundles) == len(bundles)
-    known_map = {b: list(prev_bundles[b].get("known", [])) for b in bundles if b in prev_bundles}
-    bad_map = {b: list(prev_bundles[b].get("bad", [])) for b in bundles if b in prev_bundles}
-
-    started = time.monotonic()
-    try:
-        scan_result = _run_scan(
-            _band_scan,
-            BAND_CHECK_SCAN_SECONDS,
-            bundles=bundles,
-            known=known_map,
-            bad=bad_map,
-            now=now,
-            baseline=baseline_bundles,
-        )
-    except _ScanFailed as exc:
-        reason = "掃描逾時（超過 60 秒）" if exc.timed_out else f"掃描程序失敗（{exc}）"
-        carried = _band_carry_issues(prev_state, prev_active_issues, include_error=False)
-        carried.append(_band_error_issue(reason, str(exc)))
-        return (
-            {
-                "enabled": True,
-                "path": str(state_path),
-                "baseline": all_baseline,
-                "timed_out": exc.timed_out,
-                "error": reason,
-                "elapsed_seconds": round(time.monotonic() - started, 3),
-            },
-            carried,
-        )
-    except Exception as exc:  # noqa: BLE001
-        reason = f"掃描失敗（{type(exc).__name__}）"
-        carried = _band_carry_issues(prev_state, prev_active_issues, include_error=False)
-        carried.append(_band_error_issue(reason, f"{type(exc).__name__}: {exc}"))
-        return (
-            {
-                "enabled": True,
-                "path": str(state_path),
-                "baseline": all_baseline,
-                "error": reason,
-                "elapsed_seconds": round(time.monotonic() - started, 3),
-            },
-            carried,
-        )
-
-    elapsed = round(time.monotonic() - started, 3)
-    scan_bundles = scan_result.get("bundles", {}) if isinstance(scan_result, dict) else {}
-    scan_errors = list(scan_result.get("errors", [])) if isinstance(scan_result, dict) else ["無效的掃描結果"]
-
-    next_bundles = {k: deepcopy(v) for k, v in prev_bundles.items()}
-    verified_clean_keys = set()
-    for bpath in bundles:
-        prev_entry = prev_bundles.get(bpath, {})
-        res_entry = scan_bundles.get(bpath)
-        bname = _band_bundle_name(bpath)
-        if isinstance(res_entry, dict):
-            ok = bool(res_entry.get("ok"))
-            entry_name = res_entry.get("name") or bname
-            if bpath in baseline_set:
-                if ok:
-                    next_bundles[bpath] = {
-                        "name": entry_name,
-                        "known": list(res_entry.get("known", [])),
-                        "bad": [],
-                        "last_success_at_utc": now_iso,
-                    }
-            else:
-                bad_list = list(res_entry.get("bad", []))
-                updated = {
-                    "name": entry_name,
-                    "known": list(res_entry.get("known", [])),
-                    "bad": bad_list,
-                    "last_success_at_utc": now_iso if ok else prev_entry.get("last_success_at_utc"),
-                }
-                next_bundles[bpath] = updated
-                if ok and not bad_list:
-                    verified_clean_keys.add(f"hygiene:band_tail:{entry_name}")
-        else:
-            msg = f"{bname} 缺乏掃描結果"
-            scan_errors.append(msg)
-            if bpath not in baseline_set:
-                next_bundles[bpath] = {
-                    "name": bname,
-                    "known": list(prev_entry.get("known", [])),
-                    "bad": list(prev_entry.get("bad", [])),
-                    "last_success_at_utc": prev_entry.get("last_success_at_utc"),
-                }
-
-    next_state = {
-        "schema": BAND_CHECK_STATE_SCHEMA,
-        "last_run_date": today_tw if not scan_errors else (prev_state.get("last_run_date") if prev_state else None),
-        "last_success_at_utc": now_iso if not scan_errors else (prev_state.get("last_success_at_utc") if prev_state else None),
-        "bundles": next_bundles,
-    }
-
-    state_write_err = None
-    if not check_only and next_bundles:
-        try:
-            state_path.parent.mkdir(parents=True, exist_ok=True)
-            _save_json_state(state_path, next_state, indent=2)
-        except OSError as exc:
-            state_write_err = f"狀態檔寫不進去（{type(exc).__name__}）"
-
-    issues = _band_carry_issues(
-        {"bundles": next_bundles} if next_bundles else None,
-        prev_active_issues,
-        include_error=False,
-        verified_clean_keys=verified_clean_keys,
-    )
-    if scan_errors:
-        shown_err = "；".join(scan_errors[:3])
-        issues.append(_band_error_issue(shown_err, "; ".join(scan_errors)))
-    elif state_write_err is not None:
-        issues.append(_band_error_issue(f"{state_write_err}，下輪重試", str(state_path)))
-
-    report = {
-        "enabled": True,
-        "path": str(state_path),
-        "baseline": all_baseline,
-        "cached": False,
-        "elapsed_seconds": elapsed,
-        "last_run_date": next_state["last_run_date"] if state_write_err is None else (prev_state.get("last_run_date") if prev_state else None),
-        "bundles": scan_bundles,
-    }
-    if scan_errors:
-        report["errors"] = scan_errors
-    if state_write_err is not None:
-        report["state_error"] = state_write_err
-    return report, issues
-
-
-def _band_watch(config, state_dir, now, check_only, prev_active_issues):
-    state_path = state_dir / BAND_CHECK_STATE_FILE
-    raw_cfg = config.get("band_check")
-    if raw_cfg is None:
-        settings = {}
-    elif isinstance(raw_cfg, dict):
-        settings = raw_cfg
-    else:
-        prev_state, _ = _load_band_state(state_path)
-        carried = _band_carry_issues(prev_state, prev_active_issues, include_error=False)
-        carried.append(_band_error_issue("band_check 設定格式錯誤"))
-        return {"enabled": True, "error": "invalid band_check config"}, carried
-    if settings.get("enabled") is False:
-        return {"enabled": False}, []
-
-    raw_bundles = settings.get("bundles", list(BAND_CHECK_DEFAULT_BUNDLES))
-    if not isinstance(raw_bundles, list) or not raw_bundles or not all(
-        isinstance(p, str) and p.strip() for p in raw_bundles
-    ):
-        prev_state, _ = _load_band_state(state_path)
-        carried = _band_carry_issues(prev_state, prev_active_issues, include_error=False)
-        carried.append(_band_error_issue("band_check.bundles 設定無效"))
-        return {"enabled": True, "error": "invalid band_check.bundles"}, carried
-    bundles = [str(p) for p in raw_bundles]
-    seen_names = set()
-    for bpath in bundles:
-        bname = _band_bundle_name(bpath)
-        if bname in seen_names:
-            prev_state, _ = _load_band_state(state_path)
-            carried = _band_carry_issues(prev_state, prev_active_issues, include_error=False)
-            carried.append(_band_error_issue(f"bundle 名稱重複：{bname}"))
-            return {"enabled": True, "error": "duplicate bundle name"}, carried
-        seen_names.add(bname)
-
-    if check_only:
-        prev_state, state_err = _load_band_state(state_path)
-        return _band_watch_locked(bundles, state_path, prev_state, state_err, now, True, prev_active_issues)
-
-    try:
-        with _band_lock(state_dir) as acquired:
-            if not acquired:
-                prev_state, _ = _load_band_state(state_path)
-                return (
-                    {"enabled": True, "path": str(state_path), "skipped": "locked"},
-                    _band_carry_issues(prev_state, prev_active_issues, include_error=True),
-                )
-            prev_state, state_err = _load_band_state(state_path)
-            return _band_watch_locked(bundles, state_path, prev_state, state_err, now, False, prev_active_issues)
-    except OSError as exc:
-        prev_state, _ = _load_band_state(state_path)
-        carried = _band_carry_issues(prev_state, prev_active_issues, include_error=False)
-        carried.append(_band_error_issue(f"狀態鎖無法開啟（{type(exc).__name__}），下輪重試", str(state_dir)))
-        return {"enabled": True, "path": str(state_path), "error": "lock_error"}, carried
-
-
-def _band_accept(config, raw_spec):
-    bundle_arg, sep, band_name = raw_spec.partition(":")
-    if not sep or not bundle_arg or not band_name or "/" in band_name or "\x00" in band_name:
-        print("prod-watch: --band-accept 格式應為 <bundle 名>:<段名>", file=sys.stderr)
-        return 1
-    state_dir = expand_path(config.get("state_dir", "~/Library/Logs/jiucai-disk-watch"))
-    state_path = state_dir / BAND_CHECK_STATE_FILE
-    if not state_path.exists():
-        print(f"prod-watch: 找不到狀態檔 {state_path}", file=sys.stderr)
-        return 1
-    try:
-        with _band_lock(state_dir) as acquired:
-            if not acquired:
-                print("巡檢正在跑，等一分鐘再試", file=sys.stderr)
-                return 1
-            state, state_err = _load_band_state(state_path)
-            if state_err is not None:
-                print(f"prod-watch: {state_err}", file=sys.stderr)
-                return 1
-            if state is None:
-                print(f"prod-watch: 找不到狀態檔 {state_path}", file=sys.stderr)
-                return 1
-            target_key = None
-            for bpath, entry in state["bundles"].items():
-                bname = entry.get("name") or _band_bundle_name(bpath)
-                if bundle_arg in (bpath, bname, Path(bpath).name):
-                    target_key = bpath
-                    break
-            if target_key is None:
-                print(f"prod-watch: 找不到 bundle {bundle_arg}", file=sys.stderr)
-                return 1
-            entry = state["bundles"][target_key]
-            bad = list(entry.get("bad", []))
-            if band_name not in bad:
-                print(f"prod-watch: 段 {band_name} 不在 {bundle_arg} 的 bad 清單中", file=sys.stderr)
-                return 1
-            bad.remove(band_name)
-            known = sorted(set(entry.get("known", [])) | {band_name})
-            entry["bad"] = bad
-            entry["known"] = known
-            if not bad:
-                entry["accepted_cleared"] = True
-            _save_json_state(state_path, state, indent=2)
-    except OSError as exc:
-        print(f"prod-watch: 無法寫入 {state_path}: {type(exc).__name__}", file=sys.stderr)
-        return 1
-    bname = entry.get("name") or _band_bundle_name(target_key)
-    print(f"已將 {bname}:{band_name} 從 bad 移到 known（剩餘 bad：{len(bad)} 段）")
-    return 0
 
 
 def _produce_scan(root, now, deadlines, baseline=PRODUCE_BASELINE, feed_root=None):
@@ -5519,6 +5084,139 @@ def _produce_watch(config, state_dir, now, check_only, no_notify, dispatch):
     return report, issues
 
 
+BAND_STATE_SCHEMA = "jcv.prod-watch-bands/v2"
+BAND_SCAN_SECONDS = 30
+BAND_DEFAULT_BUNDLES = ("/Volumes/T7 Shield/JCV-Projects.sparsebundle", "/Volumes/T7 Shield/JCV-Archive.sparsebundle")
+
+
+def _band_scan(bundle, seen, now):
+    import runpy
+    mod = runpy.run_path(str(Path(WORKER_SCRIPT).with_name("band_check.py")))
+    try:
+        if seen is None:
+            full = mod["full_bands"](bundle)
+            return {"full": full, "total": len(full)}
+        return mod["scan"](bundle, seen, now)
+    except OSError as exc:
+        raise ValueError(f"{type(exc).__name__}: {exc.strerror or exc}") from None
+
+
+def _load_band_state(path):
+    empty = {"schema": BAND_STATE_SCHEMA, "bundles": {}, "pending_error_day": {}}
+    try:
+        doc = read_regular_json(path, max_bytes=32 * 1024 * 1024)
+    except FileNotFoundError:
+        return empty, False
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+        return empty, True
+    if not isinstance(doc, dict) or doc.get("schema") != BAND_STATE_SCHEMA:
+        return empty, True
+    bundles, ped = doc.get("bundles"), doc.get("pending_error_day", {})
+    if not isinstance(bundles, dict) or not isinstance(ped, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) for k, v in ped.items()
+    ):
+        return empty, True
+    for key, e in bundles.items():
+        if not (isinstance(key, str) and isinstance(e, dict)
+                and all(isinstance(e.get(f), list) and all(isinstance(x, str) for x in e[f]) for f in ("seen", "bad", "told"))
+                and all(e.get(f) is None or isinstance(e.get(f), str) for f in ("day", "error_day"))):
+            return empty, True
+    return {"schema": BAND_STATE_SCHEMA, "bundles": bundles, "pending_error_day": ped}, False
+
+
+def _band_watch(config, state_dir, now, check_only, no_notify, dispatch):
+    raw, cfg_error = config.get("band_check"), None
+    if "band_check" not in config or (isinstance(raw, dict) and "bundles" not in raw):
+        bundles = list(BAND_DEFAULT_BUNDLES)
+    elif isinstance(raw, dict) and isinstance(raw["bundles"], list) and all(isinstance(p, str) and p.strip() for p in raw["bundles"]):
+        bundles = [os.path.normpath(p.strip()) for p in raw["bundles"]]
+    else:
+        bundles, cfg_error = list(BAND_DEFAULT_BUNDLES), "band_check.bundles 設定型別不對，改用預設"
+    if not bundles:
+        return {"bundles": {}}
+    state_path, now_tw = state_dir / "bands.json", now.astimezone(TAIPEI_TZ)
+    today = now_tw.date().isoformat()
+    report = {"path": str(state_path), "bundles": {}}
+    if cfg_error:
+        report["config_error"] = cfg_error
+    state, corrupt = _load_band_state(state_path)
+    if corrupt and not check_only:
+        if now_tw.hour < 7:
+            report["error"] = "狀態檔壞掉，待 07:00 重建基準"
+            return report
+        try:
+            os.replace(state_path, state_path.with_name(f"bands.{time.time_ns()}.bad"))
+        except OSError as exc:
+            report["state_error"] = f"無法封存壞狀態檔（{type(exc).__name__}）"
+            return report
+
+    def save():
+        if check_only:
+            return True
+        try:
+            state_dir.mkdir(parents=True, exist_ok=True)
+            _save_json_state(state_path, state)
+            return True
+        except OSError as exc:
+            report["state_error"] = f"bands.json 無法寫入（{type(exc).__name__}）"
+            return False
+
+    def send(text):
+        if check_only or no_notify:
+            return False
+        try:
+            delivered, status = dispatch(text)
+            return bool(delivered and status == "sent")
+        except Exception:
+            return False
+
+    for bpath in bundles:
+        bname, entry = Path(bpath).name.removesuffix(".sparsebundle"), state["bundles"].get(bpath)
+        err, total, save_ok = None, (len(entry["seen"]) if entry else None), True
+        if entry is None and (check_only or now_tw.hour >= 7):
+            try:
+                res = _run_scan(_band_scan, BAND_SCAN_SECONDS, bundle=bpath, seen=None, now=now)
+                entry = {"seen": res["full"], "bad": [], "told": [], "day": today,
+                         "error_day": state["pending_error_day"].pop(bpath, None)}
+                state["bundles"][bpath] = entry
+                total, save_ok = res["total"], save()
+                if not check_only and save_ok:
+                    send(f"{'外接碟檢查紀錄壞掉，重新建立基準' if corrupt else '外接碟檢查建立基準'}：{bname} {total} 段")
+            except _ScanFailed as exc:
+                err = "逾時" if exc.timed_out else str(exc)
+        elif entry is not None and (check_only or (now_tw.hour >= 7 and entry.get("day") != today)):
+            try:
+                res = _run_scan(_band_scan, BAND_SCAN_SECONDS, bundle=bpath, seen=entry["seen"], now=now)
+                total = res["total"]
+                entry["seen"] = sorted(set(entry["seen"]) | set(res["good"]) | set(res["bad"]))
+                entry["bad"] = sorted(set(entry["bad"]) | set(res["bad"]))
+                if res["unchecked"]:
+                    u0 = res["unchecked"][0]
+                    err = f"{len(res['unchecked'])} 段沒判到（{u0['band']}：{u0['reason']}）"
+                else:
+                    entry["day"] = today
+                save_ok = save()
+            except _ScanFailed as exc:
+                err = "逾時" if exc.timed_out else str(exc)
+        if not check_only and not no_notify and save_ok and entry is not None:
+            unsent = sorted(set(entry["bad"]) - set(entry["told"]))
+            if unsent and save() and send(
+                f"外接碟 {bname} 有 {len(unsent)} 個新段尾巴是 0，可能有檔案寫壞：{'、'.join(unsent[:5])}。先不要刪原件，叫 t8 查是哪個檔。"
+            ):
+                entry["told"] = sorted(set(entry["told"]) | set(unsent))
+                save()
+        if not check_only and not no_notify and save_ok and now_tw.hour >= 12:
+            err_day = entry.get("error_day") if entry is not None else state["pending_error_day"].get(bpath)
+            if (entry is None or entry.get("day") != today) and err_day != today and save() and send(
+                f"外接碟檢查今天還沒查成：{bname}，{err or '尚未完成'}"
+            ):
+                (entry if entry is not None else state["pending_error_day"])["error_day" if entry is not None else bpath] = today
+                save()
+        report["bundles"][bname] = {"total": total, "bad_count": len(entry["bad"]) if entry else 0,
+                                    "day": entry.get("day") if entry else None, "error": err}
+    return report
+
+
 def run_once(
     config,
     now=None,
@@ -5652,11 +5350,7 @@ def run_once(
         ]
     report_skipped(skipped)
 
-    band_report, band_issues = _band_watch(
-        config, state_dir, utc_now() if now_was_none else now, check_only, prev_state.get("active_issues", {})
-    )
-
-    all_issues = band_issues + disk_issues + launchd_issues + http_issues + imap_issues + hygiene_issues + ws_issues
+    all_issues = disk_issues + launchd_issues + http_issues + imap_issues + hygiene_issues + ws_issues
     issue_count = _alert_count(all_issues)
 
     tg_cfg = config.get("telegram", {})
@@ -5666,6 +5360,13 @@ def run_once(
         config, state_dir, utc_now() if now_was_none else now, check_only, no_notify,
         lambda text: _dispatch_telegram(tg_env, tg_cfg, text, telegram_sender),
     )
+    try:
+        band_report = _band_watch(
+            config, state_dir, utc_now() if now_was_none else now, check_only, no_notify,
+            lambda text: _dispatch_telegram(tg_env, tg_cfg, text, telegram_sender),
+        )
+    except Exception as exc:  # noqa: BLE001
+        band_report = {"bundles": {}, "error": f"{type(exc).__name__}: {exc}"}
     # Podcast notifications have a lifetime per cell, independent of the
     # repeating host-alert throttle. Do not feed them into both channels.
     issue_count += len(produce_issues)
@@ -5678,6 +5379,7 @@ def run_once(
             "issue_count": issue_count,
             "issues": all_issues + produce_issues,
             "produce_check": produce,
+            "band_check": band_report,
             "disk": {
                 "volumes": disk_report["volumes"],
                 "sample": disk_report["sample"],
@@ -5695,7 +5397,6 @@ def run_once(
         }
         if hygiene_report is not None:
             check_result["hygiene"] = hygiene_report
-        check_result["band_check"] = band_report
         if ws_plan is not None:
             check_result["worker_stuck"] = ws_plan["report"]
         return check_result
@@ -5731,17 +5432,6 @@ def run_once(
             throttle_seconds,
             hygiene_throttle_seconds=hygiene_throttle_seconds,
             hygiene_last_notified=hyg_last_notified,
-        )
-    elif band_report.get("enabled") is not False:
-        hygiene_throttle_seconds = _parse_hygiene_throttle_seconds(config.get("hygiene"), strict=False)
-        prev_hyg_state = None
-        hyg_last_notified = {}
-        alerts_to_send, recoveries_to_send = evaluate_notifications(
-            prev_state,
-            all_issues,
-            now,
-            throttle_seconds,
-            hygiene_throttle_seconds=hygiene_throttle_seconds,
         )
     else:
         hygiene_throttle_seconds = None
@@ -5826,6 +5516,7 @@ def run_once(
     try:
         state_dir.mkdir(parents=True, exist_ok=True)
         disk_report["sample"]["produce_check"] = produce
+        disk_report["sample"]["band_check"] = band_report
         append_sample(sample_log_path, disk_report["sample"])
         temp_sample = sample_state_path.with_suffix(".tmp")
         temp_sample.write_text(json.dumps(disk_report["sample"], ensure_ascii=False) + "\n", encoding="utf-8")
@@ -5869,6 +5560,7 @@ def run_once(
         "issue_count": issue_count,
         "issues": [item["key"] for item in all_issues + produce_issues],
         "produce_check": produce,
+        "band_check": band_report,
         "alerts_due": [item["key"] for item in alerts_to_send],
         "recoveries_due": [item["key"] for item in recoveries_to_send],
         "telegram": {
@@ -5899,7 +5591,6 @@ def run_once(
         for name in ("auto_clean", "auto_clean_extra", "growth_watch", "skipped_paths", "timed_out", "last_path"):
             if name in hygiene_report:
                 run_result["hygiene"][name] = hygiene_report[name]
-    run_result["band_check"] = band_report
     if ws_run_report is not None:
         run_result["worker_stuck"] = ws_run_report
     return run_result
@@ -5952,10 +5643,10 @@ def check_health(config_path):
         result["error"] = "state_dir_unavailable"
         return result
     try:
-        band_path = Path(WORKER_SCRIPT).with_name("band_check.py")
-        if band_path.is_symlink() or not band_path.is_file():
+        bp = Path(WORKER_SCRIPT).with_name("band_check.py")
+        if bp.is_symlink() or not bp.is_file():
             raise ValueError("missing band_check.py")
-        compile(band_path.read_text(encoding="utf-8"), str(band_path), "exec")
+        compile(bp.read_text(encoding="utf-8"), str(bp), "exec")
     except (OSError, UnicodeDecodeError, SyntaxError, ValueError):
         result["error"] = "band_check_unavailable"
         return result
@@ -5971,7 +5662,6 @@ def main(argv=None):
     mode.add_argument("--check-only", action="store_true", help="Full read-only inspection without writing state or notifying")
     mode.add_argument("--trend", action="store_true", help="Read-only 24h disk cache trend comparison")
     mode.add_argument("--auto-clean-plan", action="store_true", help="Read-only auto-clean candidates, regardless of free space")
-    mode.add_argument("--band-accept", metavar="BUNDLE:BAND", help="Move a reviewed band from bad to known in bands.json")
     parser.add_argument("--no-notify", action="store_true", help="Run scheduled checks and configured auto-clean without sending notifications")
     parser.add_argument("--fail-on-issue", action="store_true", help="Exit 1 when active issues are found with --check-only")
     args = parser.parse_args(argv)
@@ -5984,8 +5674,6 @@ def main(argv=None):
         return 0 if result["ok"] else 1
 
     config = load_config(args.config)
-    if args.band_accept is not None:
-        return _band_accept(config, args.band_accept)
     if args.auto_clean_plan:
         report, _ = _clean_pass(config, None, utc_now(), plan=True)
         extra_reports, _ = _clean_extra_passes(config, None, utc_now(), plan=True)

@@ -168,7 +168,7 @@ def _write_external_runtime_fixture(root: Path, runtime_root: Path) -> Path:
         "schema": "jcv.prod-watch-config/v1",
         "host_label": "mac-mini-local-override",
         "state_dir": str(state_dir),
-        "band_check": {"enabled": False},
+        "band_check": {"bundles": []},
         "alerting": {"throttle_seconds": 21600, "desktop_notify": False},
         "telegram": {"env_file": str(pw_env), "api_base": "https://api.telegram.org", "timeout_seconds": 5},
         "disk": {
