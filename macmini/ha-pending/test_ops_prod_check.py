@@ -23,7 +23,8 @@ import ops_prod_check as check  # noqa: E402
 NOW = datetime.fromisoformat("2026-12-14T12:00:00+08:00")
 IDS = {"cd-puller", "prod-watch", "hygiene", "worker-stuck", "imap-backup", "imap-recovery-mount", "ssd-mount",
        "podcast-login", "ha-pending", "tool-cache", "transcripts", "main-ci-red", "deploy-drift",
-       "podcast-drive-login", "prod-schedule-paths", "drive-backup", "drive-backup-pd", "manual-installs"}
+       "podcast-drive-login", "prod-schedule-paths", "drive-backup", "drive-backup-pd", "manual-installs",
+       "band-check"}
 RUN = "20261213T232000+0800-abcd1234"
 OLD_SHA = "b" * 40
 SOURCES = [f"{folder}/{name}" for _, folder, names in check.MANUAL_INSTALLS for name in names]
@@ -95,6 +96,22 @@ class ProdCheckTests(unittest.TestCase):
         write(p["receipts"] / "b.json", {"outcome": "NO_CHANGE"})
         write(p["watch"], {"at_utc": NOW.isoformat()})
         write(p["watch_err"], "old", NOW - timedelta(days=8))
+        p["bands"] = self.root / "bands-dir/bands.json"
+        p["bands_handled"] = self.root / "bands-dir/bands-handled.json"
+        write(p["bands"], {
+            "schema": "jcv.prod-watch-bands/v2",
+            "bundles": {
+                b: {
+                    "seen": ["0", "1"],
+                    "bad": [],
+                    "told": [],
+                    "day": "2026-12-14",
+                    "error_day": None,
+                }
+                for b in check.BANDS_EXPECTED_BUNDLES
+            },
+            "pending_error_day": {},
+        })
         write(p["hygiene"], {"last_complete_at_utc": NOW.isoformat(), "last_errors": []})
         write(p["worker"], {"updated_at_utc": NOW.isoformat()})
         write(p["mount_state"], {"updated_at_utc": "2026-12-14T04:00:00+00:00",
@@ -1738,6 +1755,423 @@ class ProdCheckTests(unittest.TestCase):
         res = self.manual()
         self.assertEqual(res["status"], "stale")
         self.assertIn("內容不同：deadman", res["detail"])
+
+    def _write_bands(self, bundles, schema="jcv.prod-watch-bands/v2", extra=None):
+        doc = {"schema": schema, "bundles": bundles, "pending_error_day": {}}
+        if extra:
+            doc.update(extra)
+        write(self.paths["bands"], doc)
+
+    def _bundle_entry(self, *, bad=(), day="2026-12-14", seen=("0", "1"), told=(), error_day=None):
+        return {"seen": list(seen), "bad": list(bad), "told": list(told), "day": day, "error_day": error_day}
+
+    def test_band_check_ok_and_never_prints_seen(self):
+        self.assertEqual(check.PATHS["bands"], "~/Library/Logs/jiucai-disk-watch/bands.json")
+        self.assertEqual(check.PATHS["bands_handled"], "~/Library/Logs/jiucai-disk-watch/bands-handled.json")
+        p1, p2 = check.BANDS_EXPECTED_BUNDLES
+        self._write_bands({
+            p1: self._bundle_entry(seen=["seen-only-marker", "42"]),
+            p2: self._bundle_entry(seen=["0"]),
+        })
+        res = self.items()["band-check"]
+        self.assertEqual(res["name"], "外接碟新段檢查")
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["latest"], "2026-12-14T07:00:00+08:00")
+        self.assertEqual(res["expected"], "2026-12-14T07:00:00+08:00")
+        self.assertNotIn("seen-only-marker", res["detail"])
+
+    def test_band_check_missing_expected_bundle_and_extra_bundle(self):
+        projects, archive = check.BANDS_EXPECTED_BUNDLES
+        self._write_bands({projects: self._bundle_entry(day="2026-12-14")})
+        res = self.items()["band-check"]
+        self.assertEqual(res["status"], "stale")
+        self.assertIsNone(res["latest"])
+        self.assertIn("太久沒查成", res["detail"])
+        self.assertIn("JCV-Archive 沒有紀錄", res["detail"])
+
+        # Missing expected bundle + bad band -> log_error with both details and latest=None.
+        self._write_bands({projects: self._bundle_entry(bad=["b1"], day="2026-12-14")})
+        res = self.items()["band-check"]
+        self.assertEqual(res["status"], "log_error")
+        self.assertIsNone(res["latest"])
+        self.assertIn("b1", res["detail"])
+        self.assertIn("叫 t8", res["detail"])
+        self.assertIn("JCV-Archive 沒有紀錄", res["detail"])
+
+        # Both expected bundles present -> ok.
+        self._write_bands({
+            projects: self._bundle_entry(day="2026-12-14"),
+            archive: self._bundle_entry(day="2026-12-14"),
+        })
+        self.assertEqual(self.items()["band-check"]["status"], "ok")
+
+        # Extra 3rd bundle is still inspected for bad bands and staleness.
+        extra = "/Volumes/Backup/extra.sparsebundle"
+        self._write_bands({
+            projects: self._bundle_entry(day="2026-12-14"),
+            archive: self._bundle_entry(day="2026-12-14"),
+            extra: self._bundle_entry(bad=["z1"], day="2026-12-13"),
+        })
+        res = self.items()["band-check"]
+        self.assertEqual(res["status"], "log_error")
+        self.assertIn("extra", res["detail"])
+        self.assertIn("z1", res["detail"])
+        self.assertIn("2026-12-13", res["detail"])
+
+    def test_band_check_bad_stays_red_until_handled_then_new_bad_only_reports_new(self):
+        bundle, bundle2 = check.BANDS_EXPECTED_BUNDLES
+        self._write_bands({
+            bundle: self._bundle_entry(bad=["b1"], day="2026-12-14"),
+            bundle2: self._bundle_entry(day="2026-12-14"),
+        })
+        res = self.items()["band-check"]
+        self.assertEqual(res["status"], "log_error")
+        self.assertIn("JCV-Projects", res["detail"])
+        self.assertIn("壞1段", res["detail"])
+        self.assertIn("b1", res["detail"])
+        self.assertIn("叫 t8", res["detail"])
+
+        for offset_days in (1, 7):
+            later = NOW + timedelta(days=offset_days)
+            self._write_bands({
+                bundle: self._bundle_entry(bad=["b1"], day=later.date().isoformat()),
+                bundle2: self._bundle_entry(day=later.date().isoformat()),
+            })
+            res = self.items(later)["band-check"]
+            self.assertEqual(res["status"], "log_error")
+            self.assertIn("b1", res["detail"])
+            self.assertIn("叫 t8", res["detail"])
+
+        self._write_bands({
+            bundle: self._bundle_entry(bad=["b1"], day="2026-12-14"),
+            bundle2: self._bundle_entry(day="2026-12-14"),
+        })
+        write(self.paths["bands_handled"], {
+            "schema": "jcv.bands-handled/v1",
+            "bundles": {bundle: {"b1": "已重建確認沒影響"}},
+        })
+        self.assertEqual(self.items()["band-check"]["status"], "ok")
+
+        self._write_bands({
+            bundle: self._bundle_entry(bad=["b1", "b2"], day="2026-12-14"),
+            bundle2: self._bundle_entry(day="2026-12-14"),
+        })
+        res = self.items()["band-check"]
+        self.assertEqual(res["status"], "log_error")
+        self.assertIn("壞1段", res["detail"])
+        self.assertIn("b2", res["detail"])
+        self.assertNotIn("b1", res["detail"])
+
+        # More than 3 bad bands shows only first 3 plus 等.
+        self._write_bands({
+            bundle: self._bundle_entry(bad=["b1", "b2", "b3", "b4", "b5"], day="2026-12-14"),
+            bundle2: self._bundle_entry(day="2026-12-14"),
+        })
+        res = self.items()["band-check"]
+        self.assertEqual(res["status"], "log_error")
+        self.assertIn("壞4段", res["detail"])
+        self.assertIn("b2,b3,b4等", res["detail"])
+        self.assertNotIn("b5", res["detail"])
+
+        # Two bundles both having bad bands reports both.
+        self._write_bands({
+            bundle: self._bundle_entry(bad=["b1", "x1"], day="2026-12-14"),
+            bundle2: self._bundle_entry(bad=["y1"], day="2026-12-14"),
+        })
+        res = self.items()["band-check"]
+        self.assertEqual(res["status"], "log_error")
+        self.assertIn("JCV-Projects", res["detail"])
+        self.assertIn("x1", res["detail"])
+        self.assertIn("JCV-Archive", res["detail"])
+        self.assertIn("y1", res["detail"])
+        self.assertIn("叫 t8", res["detail"])
+
+    def test_band_check_empty_note_or_other_bundle_still_red(self):
+        bundle, other = check.BANDS_EXPECTED_BUNDLES
+        self._write_bands({
+            bundle: self._bundle_entry(bad=["b1"], day="2026-12-14"),
+            other: self._bundle_entry(day="2026-12-14"),
+        })
+        for handled_bundles in (
+            {bundle: {"b1": ""}},
+            {bundle: {"b1": "   "}},
+            {other: {"b1": "寫在別的 bundle 底下"}},
+        ):
+            with self.subTest(handled_bundles=handled_bundles):
+                write(self.paths["bands_handled"], {
+                    "schema": "jcv.bands-handled/v1",
+                    "bundles": handled_bundles,
+                })
+                res = self.items()["band-check"]
+                self.assertEqual(res["status"], "log_error")
+                self.assertIn("b1", res["detail"])
+                self.assertIn("叫 t8", res["detail"])
+
+    def test_band_check_bad_backup_file_alerts_until_moved(self):
+        bad_file = self.paths["bands"].parent / "bands.20261214.bad"
+        write(bad_file, "{broken")
+        res = self.items()["band-check"]
+        self.assertEqual(res["status"], "log_error")
+        self.assertIn("紀錄壞過", res["detail"])
+        self.assertIn("bands.20261214.bad", res["detail"])
+
+        moved = self.paths["bands"].parent / "handled" / "bands.20261214.bad"
+        moved.parent.mkdir(parents=True, exist_ok=True)
+        bad_file.rename(moved)
+        self.assertEqual(self.items()["band-check"]["status"], "ok")
+
+        unrelated = self.paths["bands"].parent / "bands.bad"
+        write(unrelated, "ignored")
+        self.assertEqual(self.items()["band-check"]["status"], "ok")
+
+        real_scandir = os.scandir
+
+        def fail_scandir(path):
+            if Path(path) == self.paths["bands"].parent:
+                raise PermissionError("denied")
+            return real_scandir(path)
+
+        with patch.object(check.os, "scandir", side_effect=fail_scandir):
+            res = self.items()["band-check"]
+        self.assertEqual(res["status"], "log_error")
+        self.assertIn("查不了 .bad 檔", res["detail"])
+
+    def test_band_check_corrupt_or_unreadable_handled_json(self):
+        bundle, other = check.BANDS_EXPECTED_BUNDLES
+        handled = self.paths["bands_handled"]
+        self._write_bands({
+            bundle: self._bundle_entry(bad=["b1"], day="2026-12-14"),
+            other: self._bundle_entry(day="2026-12-14"),
+        })
+        for content in (
+            "{broken",
+            json.dumps({"schema": "wrong", "bundles": {bundle: {"b1": "done"}}}),
+            json.dumps({"schema": "jcv.bands-handled/v1", "bundles": []}),
+            json.dumps({"schema": "jcv.bands-handled/v1", "bundles": {bundle: "bad"}}),
+            json.dumps({"schema": "jcv.bands-handled/v1", "bundles": {bundle: {"b1": "done", "b2": 123}}}),
+            json.dumps({"schema": "jcv.bands-handled/v1", "bundles": {"": {"b1": "done"}}}),
+        ):
+            with self.subTest(content=content):
+                write(handled, content)
+                res = self.items()["band-check"]
+                self.assertEqual(res["status"], "log_error")
+                self.assertIn("處理紀錄讀不懂", res["detail"])
+                self.assertIn("b1", res["detail"])
+
+        # Raw surrogate UTF-8 bytes or escaped lone surrogate in a note still count as handled.
+        handled.write_bytes(
+            b'{"schema":"jcv.bands-handled/v1","bundles":{"' + bundle.encode("utf-8") + b'":{"b1":"\xed\xa0\x80"}}}'
+        )
+        self.assertEqual(self.items()["band-check"]["status"], "ok")
+
+        write(handled, '{"schema":"jcv.bands-handled/v1","bundles":{"' + bundle + '":{"b1":"\\ud800"}}}')
+        self.assertEqual(self.items()["band-check"]["status"], "ok")
+
+        # Symlink at bands-handled.json -> treated as unreadable.
+        handled.unlink()
+        target = self.root / "real-handled.json"
+        write(target, {"schema": "jcv.bands-handled/v1", "bundles": {bundle: {"b1": "done"}}})
+        handled.symlink_to(target)
+        res = self.items()["band-check"]
+        self.assertEqual(res["status"], "log_error")
+        self.assertIn("處理紀錄讀不懂", res["detail"])
+
+        # Directory at bands-handled.json -> treated as unreadable.
+        handled.unlink()
+        handled.mkdir()
+        res = self.items()["band-check"]
+        self.assertEqual(res["status"], "log_error")
+        self.assertIn("處理紀錄讀不懂", res["detail"])
+        handled.rmdir()
+
+        # Unreadable permissions -> treated as unreadable without raising.
+        write(handled, {"schema": "jcv.bands-handled/v1", "bundles": {bundle: {"b1": "done"}}})
+        handled.chmod(0o000)
+        self.addCleanup(handled.chmod, 0o644)
+        res = self.items()["band-check"]
+        self.assertEqual(res["status"], "log_error")
+        self.assertIn("處理紀錄讀不懂", res["detail"])
+        self.assertIn("b1", res["detail"])
+
+    def test_band_check_noon_boundary_multi_bundle_and_null_day(self):
+        bundle1, bundle2 = check.BANDS_EXPECTED_BUNDLES
+        self._write_bands({
+            bundle1: self._bundle_entry(day="2026-12-13"),
+            bundle2: self._bundle_entry(day="2026-12-13"),
+        })
+
+        before_noon = datetime.fromisoformat("2026-12-14T11:59:59+08:00")
+        res = self.items(before_noon)["band-check"]
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["expected"], "2026-12-13T07:00:00+08:00")
+        self.assertEqual(res["latest"], "2026-12-13T07:00:00+08:00")
+
+        at_noon = datetime.fromisoformat("2026-12-14T12:00:00+08:00")
+        res = self.items(at_noon)["band-check"]
+        self.assertEqual(res["status"], "stale")
+        self.assertEqual(res["expected"], "2026-12-14T07:00:00+08:00")
+        self.assertEqual(res["latest"], "2026-12-13T07:00:00+08:00")
+        self.assertIn("JCV-Projects", res["detail"])
+        self.assertIn("2026-12-13", res["detail"])
+
+        # Two bundles: one today, one yesterday at 12:00.
+        self._write_bands({
+            bundle1: self._bundle_entry(day="2026-12-14"),
+            bundle2: self._bundle_entry(day="2026-12-13"),
+        })
+        res = self.items(at_noon)["band-check"]
+        self.assertEqual(res["status"], "stale")
+        self.assertEqual(res["latest"], "2026-12-13T07:00:00+08:00")
+        self.assertIn("JCV-Archive", res["detail"])
+        self.assertIn("2026-12-13", res["detail"])
+        self.assertNotIn("JCV-Projects", res["detail"])
+
+        # day is null (single and mixed).
+        self._write_bands({
+            bundle1: self._bundle_entry(day=None),
+            bundle2: self._bundle_entry(day=None),
+        })
+        res = self.items(at_noon)["band-check"]
+        self.assertEqual(res["status"], "stale")
+        self.assertIsNone(res["latest"])
+        self.assertIn("JCV-Projects", res["detail"])
+        self.assertIn("尚未查成", res["detail"])
+
+        self._write_bands({
+            bundle1: self._bundle_entry(day="2026-12-14"),
+            bundle2: self._bundle_entry(day=None),
+        })
+        res = self.items(at_noon)["band-check"]
+        self.assertEqual(res["status"], "stale")
+        self.assertIsNone(res["latest"])
+        self.assertIn("JCV-Archive", res["detail"])
+
+        # Combined bad band and stale -> log_error with both details.
+        self._write_bands({
+            bundle1: self._bundle_entry(bad=["b9"], day="2026-12-12"),
+            bundle2: self._bundle_entry(day="2026-12-14"),
+        })
+        res = self.items(at_noon)["band-check"]
+        self.assertEqual(res["status"], "log_error")
+        self.assertIn("b9", res["detail"])
+        self.assertIn("叫 t8", res["detail"])
+        self.assertIn("太久沒查成", res["detail"])
+        self.assertIn("JCV-Projects", res["detail"])
+        self.assertIn("2026-12-12", res["detail"])
+
+    def test_band_check_empty_cases_and_other_items_unaffected(self):
+        before = {k: v["status"] for k, v in self.items().items() if k != "band-check"}
+        bands = self.paths["bands"]
+        bundle = "/Volumes/Backup/alpha.sparsebundle"
+
+        def assert_empty():
+            after = self.items()
+            self.assertEqual(after["band-check"]["status"], "empty")
+            self.assertEqual(
+                {k: v["status"] for k, v in after.items() if k != "band-check"},
+                before,
+            )
+
+        # Missing file.
+        bands.unlink()
+        assert_empty()
+
+        # Directory.
+        bands.mkdir()
+        assert_empty()
+        bands.rmdir()
+
+        # Symlink.
+        target = self.root / "real-bands.json"
+        write(target, {"schema": "jcv.prod-watch-bands/v2", "bundles": {bundle: self._bundle_entry()}})
+        bands.symlink_to(target)
+        assert_empty()
+        bands.unlink()
+
+        # Unreadable file.
+        write(bands, {"schema": "jcv.prod-watch-bands/v2", "bundles": {bundle: self._bundle_entry()}})
+        bands.chmod(0o000)
+        self.addCleanup(bands.chmod, 0o644)
+        assert_empty()
+        bands.chmod(0o644)
+
+        for name, raw in (
+            ("empty object", "{}"),
+            ("broken json", "{broken"),
+            ("wrong schema", json.dumps({"schema": "v1", "bundles": {bundle: self._bundle_entry()}})),
+            ("empty bundles", json.dumps({"schema": "jcv.prod-watch-bands/v2", "bundles": {}})),
+            ("bundles not dict", json.dumps({"schema": "jcv.prod-watch-bands/v2", "bundles": []})),
+            ("bad is string", json.dumps({"schema": "jcv.prod-watch-bands/v2", "bundles": {bundle: dict(self._bundle_entry(), bad="x")}})),
+            ("bad is int", json.dumps({"schema": "jcv.prod-watch-bands/v2", "bundles": {bundle: dict(self._bundle_entry(), bad=123)}})),
+            ("bad missing", json.dumps({"schema": "jcv.prod-watch-bands/v2", "bundles": {bundle: {k: v for k, v in self._bundle_entry().items() if k != "bad"}}})),
+            ("invalid day date", json.dumps({"schema": "jcv.prod-watch-bands/v2", "bundles": {bundle: self._bundle_entry(day="2026-99-99")}})),
+            ("invalid day type", json.dumps({"schema": "jcv.prod-watch-bands/v2", "bundles": {bundle: self._bundle_entry(day=123)}})),
+        ):
+            with self.subTest(case=name):
+                write(bands, raw)
+                assert_empty()
+
+    def test_band_check_multi_alert_budget_preserves_dates_and_all_sections(self):
+        bundle1 = "/Volumes/T7 Shield/JCV-Archive.sparsebundle"
+        bundle2 = "/Volumes/T7 Shield/JCV-Projects.sparsebundle"
+        self._write_bands({
+            bundle1: self._bundle_entry(bad=["10b5", "10bc", "10c3", "10d0", "10d1"], day="2026-12-12"),
+            bundle2: self._bundle_entry(bad=["20a1", "20a2", "20a3", "20a4", "20a5"], day="2026-12-13"),
+        })
+        write(self.paths["bands"].parent / "bands.1798200000123456789.bad", "{broken")
+        write(self.paths["bands"].parent / "bands.1798200000999999999.bad", "{broken")
+        write(self.paths["bands_handled"], "{broken")
+        res = self.items()["band-check"]
+        self.assertEqual(res["status"], "log_error")
+        self.assertLessEqual(len(res["detail"]), 200)
+        for token in (
+            "JCV-Archive", "JCV-Projects", "10b5", "20a1", "叫 t8",
+            "紀錄壞過", "bands.1798200000999999999.bad", "等2檔",
+            "處理紀錄讀不懂", "太久沒查成", "2026-12-12", "2026-12-13",
+        ):
+            self.assertIn(token, res["detail"], token)
+
+    def test_band_check_cli_survives_surrogate_in_bad_and_bad_filename(self):
+        bundle = "/Volumes/Backup/alpha.sparsebundle"
+        write(
+            self.paths["bands"],
+            '{"schema":"jcv.prod-watch-bands/v2","bundles":{"' + bundle + '":{"seen":[],"bad":["\\ud800"],"told":[],"day":"2026-12-14","error_day":null}}}',
+        )
+        proc = self.cli()
+        items = self.assert_contract(proc)
+        self.assertEqual(items["band-check"]["status"], "log_error")
+
+        self._write_bands({bundle: self._bundle_entry(day="2026-12-14")})
+        fake_entry = SimpleNamespace(name="bands.\ud800.bad")
+        real_scandir = os.scandir
+
+        class _FakeScan:
+            def __enter__(self):
+                return iter([fake_entry])
+
+            def __exit__(self, *args):
+                return False
+
+        with patch.object(check.os, "scandir", side_effect=lambda p: _FakeScan() if Path(p) == self.paths["bands"].parent else real_scandir(p)):
+            res = check.report(self.paths, NOW)["items"]
+            bc = next(i for i in res if i["id"] == "band-check")
+            self.assertEqual(bc["status"], "log_error")
+            json.dumps(bc, ensure_ascii=False).encode("utf-8")
+
+    def test_band_check_redacts_sensitive_names(self):
+        projects, archive = check.BANDS_EXPECTED_BUNDLES
+        secret_bundle = "/Volumes/Backup/https://example.invalid/?token=sample.sparsebundle"
+        secret_band = "https://example.invalid/?private=band"
+        self._write_bands({
+            projects: self._bundle_entry(day="2026-12-14"),
+            archive: self._bundle_entry(day="2026-12-14"),
+            secret_bundle: self._bundle_entry(bad=[secret_band], day="2026-12-14"),
+        })
+        proc = self.cli()
+        items = self.assert_contract(proc)
+        self.assertEqual(items["band-check"]["status"], "log_error")
+        self.assertNotIn(b"private", proc.stdout)
+        self.assertNotIn(b"token=sample", proc.stdout)
 
 
 if __name__ == "__main__":
