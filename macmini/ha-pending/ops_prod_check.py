@@ -26,6 +26,8 @@ PATHS = {
     "cd_state": "/Volumes/JCV-Projects/runtime/_cd/state.json",
     "watch": "~/Library/Logs/jiucai-disk-watch/latest.json",
     "watch_err": "/private/tmp/com.jiucai.mac-disk-watch.err",
+    "bands": "~/Library/Logs/jiucai-disk-watch/bands.json",
+    "bands_handled": "~/Library/Logs/jiucai-disk-watch/bands-handled.json",
     "hygiene": "~/Library/Logs/jiucai-disk-watch/hygiene-state.json",
     "worker": "~/Library/Logs/jiucai-disk-watch/worker-stuck-state.json",
     "imap": "~/Library/Logs/jcv-imap-backup/run.log",
@@ -85,6 +87,14 @@ DRIVE_BACKUP_MAX_AGE = timedelta(days=8)
 DRIVE_BACKUP_RUNNING_MAX_AGE = timedelta(hours=6)
 DRIVE_BACKUP_PD_MAX_AGE = timedelta(hours=26)
 DRIVE_BACKUP_PD_RUNNING_MAX_AGE = timedelta(hours=2)
+BANDS_SCHEMA = "jcv.prod-watch-bands/v2"
+BANDS_HANDLED_SCHEMA = "jcv.bands-handled/v1"
+BANDS_DAY_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+BANDS_BAD_FILE_RE = re.compile(r"bands\..+\.bad")
+BANDS_EXPECTED_BUNDLES = (
+    "/Volumes/T7 Shield/JCV-Projects.sparsebundle",
+    "/Volumes/T7 Shield/JCV-Archive.sparsebundle",
+)
 PROGRAMS = {"podcast-login": "set_podcast_password.py", "ha-pending": "ha_pending.py"}
 AUDIO = "published.mp3"
 TAIPEI = timezone(timedelta(hours=8))
@@ -955,6 +965,125 @@ def produce_check_errors(watch):
     return errors
 
 
+def band_check(bands_path, handled_path, now):
+    key, name = "band-check", "外接碟新段檢查"
+    now_tp = now.astimezone(TAIPEI)
+    expected_date = now_tp.date() if now_tp.hour >= 12 else now_tp.date() - timedelta(days=1)
+    expected = datetime(expected_date.year, expected_date.month, expected_date.day, 7, 0, tzinfo=TAIPEI)
+    try:
+        bands_path.lstat()
+    except FileNotFoundError:
+        return item(key, name, "empty", "找不到 bands.json", None, expected)
+    except OSError:
+        return item(key, name, "empty", "無法讀取 bands.json", None, expected)
+    if not regular(bands_path):
+        return item(key, name, "empty", "bands.json 不是一般檔案", None, expected)
+    data = read_object(bands_path)
+    if not data:
+        return item(key, name, "empty", "bands.json 為空、無法讀取或不是 JSON 物件", None, expected)
+    if data.get("schema") != BANDS_SCHEMA:
+        return item(key, name, "empty", "bands.json schema 不對", None, expected)
+    bundles = data.get("bundles")
+    if not isinstance(bundles, dict):
+        return item(key, name, "empty", "bands.json 格式不對（bundles 不是物件）", None, expected)
+    if not bundles:
+        return item(key, name, "empty", "bands.json 的 bundles 是空的", None, expected)
+
+    parsed_bundles = []
+    for bundle_path in sorted(bundles):
+        entry = bundles[bundle_path]
+        if not isinstance(bundle_path, str) or not bundle_path.strip() or not isinstance(entry, dict):
+            return item(key, name, "empty", "bands.json 格式不對（bundle 無效）", None, expected)
+        bad = entry.get("bad")
+        if not isinstance(bad, list) or not all(isinstance(b, str) and b.strip() for b in bad):
+            return item(key, name, "empty", "bands.json 格式不對（bad 不是清單）", None, expected)
+        raw_day = entry.get("day")
+        if raw_day is None:
+            parsed_day = None
+        elif isinstance(raw_day, str) and BANDS_DAY_RE.fullmatch(raw_day):
+            try:
+                parsed_day = datetime.strptime(raw_day, "%Y-%m-%d").date()
+            except ValueError:
+                return item(key, name, "empty", "bands.json 格式不對（day 日期無效）", None, expected)
+        else:
+            return item(key, name, "empty", "bands.json 格式不對（day 格式不對）", None, expected)
+        parsed_bundles.append((bundle_path, bad, parsed_day))
+
+    handled_bundles, handled_error = {}, False
+    try:
+        handled_path.lstat()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        handled_error = True
+    else:
+        hdata = read_object(handled_path) if regular(handled_path) else {}
+        hb = hdata.get("bundles")
+        if (
+            hdata.get("schema") != BANDS_HANDLED_SCHEMA
+            or not isinstance(hb, dict)
+            or not all(
+                isinstance(k, str) and k.strip() and isinstance(v, dict)
+                and all(isinstance(bk, str) and isinstance(note, str) for bk, note in v.items())
+                for k, v in hb.items()
+            )
+        ):
+            handled_error = True
+        else:
+            handled_bundles = hb
+
+    def _label(p):
+        base = os.path.basename(p.rstrip("/")) or p
+        if base.endswith(".sparsebundle") and len(base) > len(".sparsebundle"):
+            base = base[: -len(".sparsebundle")]
+        return safe_summary(base)
+
+    bad_parts, stale_parts, days, has_null_day = [], [], [], False
+    for bundle_path, bad, parsed_day in parsed_bundles:
+        label = _label(bundle_path)
+        hmap = handled_bundles.get(bundle_path, {})
+        unhandled = [b for b in dict.fromkeys(bad) if not (isinstance(hmap.get(b), str) and hmap.get(b).strip())]
+        if unhandled:
+            shown = ",".join(safe_summary(b) for b in unhandled[:3])
+            bad_parts.append(f"{label}壞{len(unhandled)}段({shown}{'等' if len(unhandled) > 3 else ''})")
+        if parsed_day is None:
+            has_null_day = True
+            stale_parts.append(f"{label} 尚未查成")
+        else:
+            days.append(parsed_day)
+            if parsed_day < expected_date:
+                stale_parts.append(f"{label} {parsed_day.isoformat()}")
+    for expected_bundle in sorted(BANDS_EXPECTED_BUNDLES):
+        if expected_bundle not in bundles:
+            has_null_day = True
+            stale_parts.append(f"{_label(expected_bundle)} 沒有紀錄")
+
+    latest = datetime(min(days).year, min(days).month, min(days).day, 7, 0, tzinfo=TAIPEI) if (not has_null_day and days) else None
+    bad_files, scan_error = [], False
+    try:
+        with os.scandir(bands_path.parent) as entries:
+            bad_files = sorted(e.name for e in entries if BANDS_BAD_FILE_RE.fullmatch(e.name))
+    except OSError:
+        scan_error = True
+
+    errors = []
+    if bad_parts:
+        errors.append("；".join(bad_parts) + "，叫 t8")
+    if bad_files:
+        more = f"等{len(bad_files)}檔" if len(bad_files) > 1 else ""
+        errors.append(f"紀錄壞過，從{safe_summary(bad_files[-1])}{more}對回")
+    if scan_error:
+        errors.append("查不了 .bad 檔")
+    if handled_error:
+        errors.append("處理紀錄讀不懂")
+    stale_msg = "太久沒查成：" + "、".join(stale_parts) if stale_parts else ""
+    parts = errors + ([stale_msg] if stale_msg else [])
+    status = "log_error" if errors else ("stale" if stale_msg else "ok")
+    reason = "；".join(parts) if parts else f"已檢查 {len(parsed_bundles)} 個 bundle，無未處理壞段"
+    reason = reason.encode("utf-8", "replace").decode("utf-8")
+    return item(key, name, status, reason, latest, expected)
+
+
 def report(paths, now):
     since = now - timedelta(days=7)
     cd, settled, seen_shas, refused = read_cd_log(paths["cd_log"], now)
@@ -999,6 +1128,7 @@ def report(paths, now):
             check_daily_extras=True,
         ),
         manual_installs_check(paths, target_sha, approved=use_approved, gated=gated, ahead=ahead),
+        band_check(paths["bands"], paths["bands_handled"], now),
     ]
     return {"schema": "jcv.prod-check/v1", "repo": "jcv-ops", "checked_at": iso(now), "items": items}
 
