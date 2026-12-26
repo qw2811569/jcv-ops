@@ -700,21 +700,30 @@ ls -la "$PLIST" "$SCRIPT" 2>&1 || true
 
 ### 安裝步驟（本人答「裝」後才執行）
 
-確認 `prod-watch/current` 已更新至包含 `--bands-only` 的已合併 `main` 版本後，從 `origin/main` 取出 plist 範本、替換 `__HOME__`、檢查格式並載入排程：
+> **注意**：JO-70 合併上線後、這支排程裝好之前，平常的巡檢不會再掃外接碟，也不會發「今天還沒查成」，所以**合併要跟安裝排在同一天**。
+
+確認 `prod-watch/current` 已更新至包含 `--bands-only` 的已上線版本後，從 `prod-watch/current` 指到的 commit SHA 取出 plist 範本（不讀 `origin/main` 或工作目錄當下的 HEAD，避免 main 比上線版新）、替換 `__HOME__`、檢查格式並載入排程：
 
 ```sh
-OPS_REPO=/Volumes/JCV-Projects/app/jcv-ops
-RUNTIME_ROOT=/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch
-PLIST="$HOME/Library/LaunchAgents/local.jcv.prod-watch-bands.plist"
-LOG_DIR="$HOME/Library/Logs/jiucai-disk-watch"
-git -C "$OPS_REPO" fetch --quiet origin main &&
-COMMIT=$(git -C "$OPS_REPO" rev-parse origin/main) &&
-: "${COMMIT:?}" &&
-mkdir -p "$LOG_DIR" &&
-grep -q -- '--bands-only' "$RUNTIME_ROOT/current/prod_watch.py" &&
-git -C "$OPS_REPO" show "$COMMIT:macmini/prod-watch/local.jcv.prod-watch-bands.plist" | sed "s|__HOME__|$HOME|g" > "$PLIST" &&
-plutil -lint "$PLIST" &&
-launchctl bootstrap "gui/$(id -u)" "$PLIST"
+(
+  set -eu
+  OPS_REPO=/Volumes/JCV-Projects/app/jcv-ops
+  RUNTIME_ROOT=/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch
+  PLIST="$HOME/Library/LaunchAgents/local.jcv.prod-watch-bands.plist"
+  LOG_DIR="$HOME/Library/Logs/jiucai-disk-watch"
+
+  CUR=$(readlink "$RUNTIME_ROOT/current")
+  SHA=$(basename "$CUR")
+  : "${SHA:?找不到 prod-watch/current 指向的 commit SHA}"
+  git -C "$OPS_REPO" cat-file -e "${SHA}^{commit}" 2>/dev/null || git -C "$OPS_REPO" fetch --quiet origin main
+  git -C "$OPS_REPO" rev-parse --verify "${SHA}^{commit}" >/dev/null
+  echo "SOURCE_SHA=$SHA"
+  grep -q -- '--bands-only' "$RUNTIME_ROOT/current/prod_watch.py"
+  mkdir -p "$LOG_DIR" "$(dirname "$PLIST")"
+  git -C "$OPS_REPO" show "$SHA:macmini/prod-watch/local.jcv.prod-watch-bands.plist" | sed "s|__HOME__|$HOME|g" > "$PLIST"
+  plutil -lint "$PLIST"
+  launchctl bootstrap "gui/$(id -u)" "$PLIST"
+)
 ```
 
 ### 第一次按「允許」
