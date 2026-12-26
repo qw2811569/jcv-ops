@@ -11,6 +11,7 @@
 - **不可變程式目錄**：`/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/releases/<sha>/`（由 `current` symlink 原子指向現行核准版），僅含：
   - `prod_watch.py`
   - `produce_check.py`（逐集讀取 Podcast 產出）
+  - `band_check.py`（唯讀檢查外接碟新段尾巴是否為 0）
   - `release.py`（`preflight` / `prepare` / `activate` / `verify`，全程僅用 `/usr/bin/python3 -I -B` 標準函式庫）
   - `config.default.json`（該版 repo 預設設定參考檔，唯讀）
   - `SHA256SUMS`（檔案完整性校驗清單）
@@ -686,3 +687,11 @@ ls -la "$PLIST" "$SCRIPT" 2>&1 || true
 ```
 
 確認：印出 `UNLOADED_OK`，兩個原路徑皆不存在；`ops_prod_check.py` 的 `manual-installs` 回到 `deadman 不適用（尚未安裝）`。
+
+## 外接碟新段尾巴檢查（JO-65）
+
+- 每天台北時間 `07:00` 後，對每個 bundle 各自限時 30 秒唯讀檢查 `bands/` 裡新長且滿 8 MiB、改過超過 30 分鐘的 `[0-9a-f]+` 段；讀最後 256 KiB 前先丟記憶體快取，連續 0 達 4 KiB 算壞。
+- 狀態記在 `state_dir/bands.json`（不進 `active_issues`、不發恢復、不影響 `ok`）；狀態檔壞掉會改名成 `bands.<時間>.bad` 並重建基準。
+- 通知有三種：建立基準（或紀錄壞掉重建基準）、新壞段（只報一次，送出失敗下輪補送）、台北 `12:00` 後當天仍沒查成（每天最多一次）。
+- 收到壞段通知：**先不要刪原件**，叫 t8 查出是哪個檔再決定處置。
+- 要關閉或改路徑：在外部 `config.json` 設 `"band_check": {"bundles": []}`（或自訂路徑陣列）。

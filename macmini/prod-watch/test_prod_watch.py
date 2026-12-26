@@ -69,6 +69,7 @@ def make_base_config(root, port=18201, services=None, api_base="http://127.0.0.1
         "schema": "jcv.prod-watch-config/v1",
         "host_label": "mac-mini-test",
         "produce_check": {"enabled": False},  # never inspect live Podcast data in host fixtures
+        "band_check": {"bundles": []},  # never inspect live T7 bundles in host fixtures
         "state_dir": str(state_dir),
         "alerting": {"throttle_seconds": 21600, "desktop_notify": desktop_notify},
         "telegram": {"env_file": str(env_file), "api_base": api_base, "timeout_seconds": 5},
@@ -2978,6 +2979,7 @@ class AutoCleanGrowthTests(InProcessScanTests):
         self.receipts = self.home / "logs/auto-clean.jsonl"
         self.config = {
             "produce_check": {"enabled": False},
+            "band_check": {"bundles": []},
             "disk": {"volumes": [{"name": "data", "path": str(self.volume)}]},
             "hygiene": {
                 "interval_hours": 6, "max_seconds": 60,
@@ -5181,6 +5183,7 @@ class AutoCleanExtraTests(InProcessScanTests):
         self.tmp_dir.mkdir(parents=True)
         self.config = {
             "produce_check": {"enabled": False},
+            "band_check": {"bundles": []},
             "disk": {
                 "volumes": [
                     {"name": "data", "path": str(self.volume)},
@@ -5429,6 +5432,457 @@ class AutoCleanExtraTests(InProcessScanTests):
         self.assertEqual(by_name["worker-tmp-old"]["path"], "/Volumes/JCV-Projects/cache/tmp")
         for root in hygiene["growth_watch"]["roots"]:
             self.assertFalse(root["path"].startswith("/Volumes/JCV-Projects"))
+
+
+class BandCheckTests(InProcessScanTests):
+    BAND_BYTES = 8 * 1024 * 1024
+    TAIPEI = timezone(timedelta(hours=8))
+
+    def setUp(self):
+        super().setUp()
+        tmp = tempfile.TemporaryDirectory(prefix="jo65-pw-")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.bundle_a = self.root / "JCV-Projects.sparsebundle"
+        self.bundle_b = self.root / "JCV-Archive.sparsebundle"
+        (self.bundle_a / "bands").mkdir(parents=True)
+        (self.bundle_b / "bands").mkdir(parents=True)
+        self.state_dir = self.root / "state"
+        self.env_file = self.root / "runtime.env"
+        self.env_file.write_text(
+            "TELEGRAM_ALERT_ENABLED=true\n"
+            "TELEGRAM_BOT_TOKEN=fake_band_token\n"
+            "TELEGRAM_CHAT_ID=-100123\n",
+            encoding="utf-8",
+        )
+        os.chmod(str(self.env_file), 0o600)
+        self.sent_messages = []
+        self.cfg = make_base_config(self.root, services=[])
+        self.cfg["http_checks"] = []
+        self.cfg["disk"] = {"volumes": [], "track_caches": False}
+        self.cfg["band_check"] = {"bundles": [str(self.bundle_a), str(self.bundle_b)]}
+
+    def _tw(self, day, hour, minute=0):
+        return datetime(2026, 12, day, hour, minute, tzinfo=self.TAIPEI)
+
+    def _write_band(self, bundle_dir, name, size=None, zero_tail=0, mtime=None):
+        size = self.BAND_BYTES if size is None else size
+        bands_dir = bundle_dir / "bands"
+        bands_dir.mkdir(parents=True, exist_ok=True)
+        path = bands_dir / name
+        with path.open("wb") as handle:
+            handle.truncate(size)
+            if size > 0 and zero_tail < size:
+                handle.seek(size - zero_tail - 1)
+                handle.write(b"\x5a")
+            handle.flush()
+            os.fsync(handle.fileno())
+        if mtime is not None:
+            os.utime(path, (mtime, mtime))
+        return path
+
+    def _fake_tg(self, api_base, token, chat_id, text, timeout=10):
+        self.sent_messages.append(text)
+        return {"ok": True}
+
+    def _run(self, now, check_only=False, no_notify=False, telegram_sender=None):
+        write_healthy_imap(self.root, now)
+        return PW.run_once(
+            self.cfg,
+            now=now,
+            check_only=check_only,
+            no_notify=no_notify,
+            uid=501,
+            run_cmd=make_fake_launchctl({}),
+            statvfs_fn=lambda p: make_statvfs(200, 100, 100),
+            ismount_fn=lambda p: True,
+            exists_fn=lambda p: True,
+            telegram_sender=telegram_sender or self._fake_tg,
+            osascript_sender=lambda t, b: True,
+        )
+
+    def _read_bands(self):
+        return json.loads((self.state_dir / "bands.json").read_text(encoding="utf-8"))
+
+    def test_baseline_then_new_bad_notifies_once_and_never_repeats(self):
+        old_mtime = self._tw(26, 12, 0).timestamp()
+        self._write_band(self.bundle_a, "1a", zero_tail=0, mtime=old_mtime)
+        self._write_band(self.bundle_a, "1b", zero_tail=16384, mtime=old_mtime)
+        self._write_band(self.bundle_b, "2a", zero_tail=0, mtime=old_mtime)
+
+        r_base = self._run(self._tw(27, 7, 5))
+        self.assertTrue(r_base["ok"], r_base)
+        self.assertEqual(r_base["issue_count"], 0)
+        self.assertEqual(r_base["issues"], [])
+        self.assertEqual(len(self.sent_messages), 2)
+        self.assertIn("外接碟檢查建立基準：JCV-Projects 2 段", self.sent_messages[0])
+        self.assertIn("外接碟檢查建立基準：JCV-Archive 1 段", self.sent_messages[1])
+        saved = self._read_bands()
+        self.assertEqual(saved["bundles"][str(self.bundle_a)]["seen"], ["1a", "1b"])
+        self.assertEqual(saved["bundles"][str(self.bundle_a)]["bad"], [])
+        self.assertEqual(saved["bundles"][str(self.bundle_b)]["seen"], ["2a"])
+        # latest.json carries band_check report
+        latest = json.loads((self.state_dir / "latest.json").read_text(encoding="utf-8"))
+        self.assertIn("band_check", latest)
+
+        # Day 2: 1 good + 1 bad -> only 1 bad notification, ok/issue_count/active_issues untouched
+        self._write_band(self.bundle_a, "b0", zero_tail=0, mtime=old_mtime)
+        self._write_band(self.bundle_a, "b1", zero_tail=16384, mtime=old_mtime)
+        r_d2 = self._run(self._tw(28, 7, 5))
+        self.assertTrue(r_d2["ok"])
+        self.assertEqual(r_d2["issue_count"], 0)
+        self.assertEqual(r_d2["issues"], [])
+        self.assertEqual(len(self.sent_messages), 3)
+        self.assertIn("外接碟 JCV-Projects 有 1 個新段尾巴是 0，可能有檔案寫壞：b1", self.sent_messages[2])
+        self.assertNotIn("b0", self.sent_messages[2])
+        self.assertEqual(self._read_bands()["bundles"][str(self.bundle_a)]["told"], ["b1"])
+        pw_state = json.loads((self.state_dir / "prod-watch-state.json").read_text(encoding="utf-8"))
+        self.assertEqual(pw_state["active_issues"], {})
+
+        # Same day & next day: never repeats, no recovery
+        r_same = self._run(self._tw(28, 7, 20))
+        r_d3 = self._run(self._tw(29, 7, 5))
+        self.assertEqual(len(self.sent_messages), 3)
+        self.assertEqual(r_same["recoveries_due"], [])
+        self.assertEqual(r_d3["recoveries_due"], [])
+
+    def test_delivery_failure_retries_and_save_failure_blocks_send(self):
+        old_mtime = self._tw(26, 12, 0).timestamp()
+        self._write_band(self.bundle_a, "a0", zero_tail=0, mtime=old_mtime)
+        self._write_band(self.bundle_b, "a2", zero_tail=0, mtime=old_mtime)
+        self._run(self._tw(27, 7, 5))
+        self.sent_messages.clear()
+
+        self._write_band(self.bundle_a, "b1", zero_tail=16384, mtime=old_mtime)
+
+        # Save failure must NOT send
+        orig_save = PW._save_json_state
+
+        def fail_bands_save(path, state, indent=None):
+            if Path(path).name == "bands.json":
+                raise OSError(28, "disk full")
+            return orig_save(path, state, indent=indent)
+
+        with mock.patch.object(PW, "_save_json_state", side_effect=fail_bands_save):
+            r_unwritable = self._run(self._tw(28, 7, 5))
+        self.assertIn("state_error", r_unwritable["band_check"])
+        self.assertEqual(self.sent_messages, [])
+
+        # Save works, delivery fails -> told stays empty
+        def fail_tg(api_base, token, chat_id, text, timeout=10):
+            return {"ok": False, "error": "network"}
+
+        self._run(self._tw(28, 7, 20), telegram_sender=fail_tg)
+        self.assertEqual(self._read_bands()["bundles"][str(self.bundle_a)]["bad"], ["b1"])
+        self.assertEqual(self._read_bands()["bundles"][str(self.bundle_a)]["told"], [])
+
+        # m7: same day cached retry (no scan) while save fails must NOT send
+        with mock.patch.object(PW, "_save_json_state", side_effect=fail_bands_save), \
+             mock.patch.object(PW, "_band_scan", side_effect=AssertionError("should not rescan same day")):
+            self._run(self._tw(28, 7, 30))
+        self.assertEqual(self.sent_messages, [])
+
+        # Next round delivery succeeds -> told recorded, subsequent round silent
+        self._run(self._tw(28, 7, 45))
+        self.assertEqual(len(self.sent_messages), 1)
+        self.assertEqual(self._read_bands()["bundles"][str(self.bundle_a)]["told"], ["b1"])
+        self._run(self._tw(28, 8, 0))
+        self.assertEqual(len(self.sent_messages), 1)
+
+    def test_bundle_isolation_and_noon_error_once_per_day(self):
+        old_mtime = self._tw(26, 12, 0).timestamp()
+        self._write_band(self.bundle_a, "a0", zero_tail=0, mtime=old_mtime)
+        self._write_band(self.bundle_b, "b0", zero_tail=0, mtime=old_mtime)
+        self._run(self._tw(27, 7, 5))
+        self.sent_messages.clear()
+
+        self._write_band(self.bundle_a, "a1", zero_tail=16384, mtime=old_mtime)
+        orig_scan = PW._band_scan
+
+        def timeout_b(bundle, seen, now):
+            if str(bundle) == str(self.bundle_b):
+                raise PW._ScanFailed("_band_scan: hard timeout", timed_out=True)
+            return orig_scan(bundle, seen, now)
+
+        with mock.patch.object(PW, "_band_scan", side_effect=timeout_b):
+            r_am = self._run(self._tw(28, 7, 5))
+            self.assertEqual(r_am["band_check"]["bundles"]["JCV-Projects"]["bad_count"], 1)
+            self.assertEqual(r_am["band_check"]["bundles"]["JCV-Archive"]["error"], "逾時")
+            self.assertEqual(len(self.sent_messages), 1)
+            self.assertIn("a1", self.sent_messages[0])
+            self.assertFalse(any("沒查成" in m for m in self.sent_messages))
+
+            # After 12:00 -> sends 1 "沒查成" for B, only once per day
+            self._run(self._tw(28, 12, 5))
+            self.assertEqual(len(self.sent_messages), 2)
+            self.assertIn("外接碟檢查今天還沒查成：JCV-Archive", self.sent_messages[1])
+            self._run(self._tw(28, 12, 20))
+            self.assertEqual(len(self.sent_messages), 2)
+
+    def test_non_hex_ignored_and_state_reloads_cleanly(self):
+        old_mtime = self._tw(26, 12, 0).timestamp()
+        self._write_band(self.bundle_a, "1a", zero_tail=0, mtime=old_mtime)
+        self._write_band(self.bundle_a, "copy", zero_tail=16384, mtime=old_mtime)
+        self.cfg["band_check"] = {"bundles": [str(self.bundle_a)]}
+        self._run(self._tw(27, 7, 5))
+        saved = self._read_bands()
+        self.assertEqual(saved["bundles"][str(self.bundle_a)]["seen"], ["1a"])
+        state, status = PW._load_band_state(self.state_dir / "bands.json")
+        self.assertEqual(status, "ok")
+        self.assertEqual(state["bundles"][str(self.bundle_a)]["seen"], ["1a"])
+
+    def test_immature_bands_deferred_to_next_day(self):
+        old_mtime = self._tw(26, 12, 0).timestamp()
+        self._write_band(self.bundle_a, "a0", zero_tail=0, mtime=old_mtime)
+        self.cfg["band_check"] = {"bundles": [str(self.bundle_a)]}
+        self._run(self._tw(27, 7, 5))
+        self.sent_messages.clear()
+
+        self._write_band(self.bundle_a, "c0", size=self.BAND_BYTES - 4096, zero_tail=16384, mtime=old_mtime)
+        recent = self._write_band(self.bundle_a, "c1", zero_tail=16384, mtime=self._tw(28, 6, 50).timestamp())
+        self._run(self._tw(28, 7, 5))
+        self.assertEqual(self._read_bands()["bundles"][str(self.bundle_a)]["seen"], ["a0"])
+        self.assertEqual(self.sent_messages, [])
+
+        self._write_band(self.bundle_a, "c0", size=self.BAND_BYTES, zero_tail=16384, mtime=old_mtime)
+        os.utime(recent, (old_mtime, old_mtime))
+        self._run(self._tw(29, 7, 5))
+        self.assertEqual(len(self.sent_messages), 1)
+        self.assertIn("c0、c1", self.sent_messages[0])
+
+    def test_corrupt_state_renames_to_bad_rebaselines_and_stabilizes(self):
+        old_mtime = self._tw(26, 12, 0).timestamp()
+        self._write_band(self.bundle_a, "a0", zero_tail=0, mtime=old_mtime)
+        self.cfg["band_check"] = {"bundles": [str(self.bundle_a)]}
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        (self.state_dir / "bands.json").write_text("{bad json", encoding="utf-8")
+
+        self._run(self._tw(28, 7, 5))
+        bad_files = list(self.state_dir.glob("bands.*.bad"))
+        self.assertEqual(len(bad_files), 1)
+        self.assertEqual(bad_files[0].read_text(encoding="utf-8"), "{bad json")
+        self.assertEqual(len(self.sent_messages), 1)
+        self.assertIn("外接碟檢查紀錄壞掉，重新建立基準：JCV-Projects 1 段", self.sent_messages[0])
+
+        # Next round does not re-rename or resend
+        self._run(self._tw(28, 7, 20))
+        self.assertEqual(len(list(self.state_dir.glob("bands.*.bad"))), 1)
+        self.assertEqual(len(self.sent_messages), 1)
+
+    def test_rollback_to_old_version_and_upgrade_back(self):
+        old_mtime = self._tw(26, 12, 0).timestamp()
+        self._write_band(self.bundle_a, "a0", zero_tail=0, mtime=old_mtime)
+        self.cfg["band_check"] = {"bundles": [str(self.bundle_a)]}
+        self.cfg["hygiene"] = {"repo_roots": [], "temp_roots": [], "throttle_seconds": 86400}
+        self._run(self._tw(27, 7, 5))
+        self._write_band(self.bundle_a, "b1", zero_tail=16384, mtime=old_mtime)
+        self._run(self._tw(28, 7, 5))
+        self.assertEqual(len(self.sent_messages), 2)
+        self.sent_messages.clear()
+
+        # Simulate old version (no _band_watch) running against the same state_dir with hygiene enabled
+        cfg_old = dict(self.cfg)
+        cfg_old.pop("band_check", None)
+        with mock.patch.object(PW, "_band_watch", return_value={}):
+            r_old = PW.run_once(
+                cfg_old, now=self._tw(28, 7, 20), uid=501, run_cmd=make_fake_launchctl({}),
+                statvfs_fn=lambda p: make_statvfs(200, 100, 100), ismount_fn=lambda p: True,
+                exists_fn=lambda p: True, telegram_sender=self._fake_tg, osascript_sender=lambda t, b: True,
+            )
+        self.assertEqual(r_old["recoveries_due"], [])
+        self.assertEqual(self.sent_messages, [])
+
+        # Upgrade back with a new bad band c1 during rollback -> b1 not re-sent, c1 caught & sent
+        self._write_band(self.bundle_a, "c1", zero_tail=16384, mtime=old_mtime)
+        self._run(self._tw(29, 7, 5))
+        self.assertEqual(len(self.sent_messages), 1)
+        self.assertIn("c1", self.sent_messages[0])
+        self.assertNotIn("b1", self.sent_messages[0])
+
+    def test_check_only_and_no_notify_behavior(self):
+        old_mtime = self._tw(26, 12, 0).timestamp()
+        self._write_band(self.bundle_a, "a0", zero_tail=0, mtime=old_mtime)
+        self.cfg["band_check"] = {"bundles": [str(self.bundle_a)]}
+
+        r_chk = self._run(self._tw(27, 7, 5), check_only=True)
+        self.assertIn("band_check", r_chk)
+        self.assertFalse(self.state_dir.exists())
+        self.assertEqual(self.sent_messages, [])
+
+        self._run(self._tw(27, 7, 5), no_notify=True)
+        self.assertEqual(self.sent_messages, [])
+        self._write_band(self.bundle_a, "b1", zero_tail=16384, mtime=old_mtime)
+        self._run(self._tw(28, 7, 5), no_notify=True)
+        self.assertEqual(self.sent_messages, [])
+        self.assertEqual(self._read_bands()["bundles"][str(self.bundle_a)]["bad"], ["b1"])
+        self.assertEqual(self._read_bands()["bundles"][str(self.bundle_a)]["told"], [])
+
+        # First normal run delivers pending notification
+        self._run(self._tw(28, 7, 20))
+        self.assertEqual(len(self.sent_messages), 1)
+        self.assertIn("b1", self.sent_messages[0])
+
+    def test_band_watch_exception_isolated_from_rest_of_prod_watch(self):
+        self.cfg["launchd"] = {
+            "restart_delta_threshold": 2,
+            "services": [{"label": "tw.jcv.imap-backup", "kind": "scheduled", "group": "imap", "allowed_exit_codes": [0]}],
+        }
+        now = self._tw(28, 7, 5)
+        write_healthy_imap(self.root, now)
+        bad_launchctl = make_fake_launchctl({"tw.jcv.imap-backup": {"pid": None, "list_status": 1, "state": "not running", "runs": 1, "last_exit": "1"}})
+        cfg_off = dict(self.cfg)
+        cfg_off["state_dir"] = str(self.root / "state-off")
+        cfg_off["band_check"] = {"bundles": []}
+        cfg_boom = dict(self.cfg)
+        cfg_boom["state_dir"] = str(self.root / "state-boom")
+        msgs_off, msgs_boom = [], []
+        r_off = PW.run_once(
+            cfg_off, now=now, uid=501, run_cmd=bad_launchctl,
+            statvfs_fn=lambda p: make_statvfs(200, 100, 100), ismount_fn=lambda p: True,
+            exists_fn=lambda p: True,
+            telegram_sender=lambda a, t, c, txt, timeout=10: (msgs_off.append(txt) or {"ok": True}),
+            osascript_sender=lambda t, b: True,
+        )
+        with mock.patch.object(PW, "_band_watch", side_effect=RuntimeError("boom")):
+            r_boom = PW.run_once(
+                cfg_boom, now=now, uid=501, run_cmd=bad_launchctl,
+                statvfs_fn=lambda p: make_statvfs(200, 100, 100), ismount_fn=lambda p: True,
+                exists_fn=lambda p: True,
+                telegram_sender=lambda a, t, c, txt, timeout=10: (msgs_boom.append(txt) or {"ok": True}),
+                osascript_sender=lambda t, b: True,
+            )
+        self.assertEqual(r_boom["ok"], r_off["ok"])
+        self.assertEqual(r_boom["issue_count"], r_off["issue_count"])
+        self.assertEqual(r_boom["issues"], r_off["issues"])
+        self.assertEqual(msgs_boom, msgs_off)
+        self.assertIn("RuntimeError: boom", r_boom["band_check"]["error"])
+
+    def test_invalid_config_falls_back_to_default_with_report_error(self):
+        cfg_bad = dict(self.cfg)
+        cfg_bad["band_check"] = {"bundles": "not-a-list"}
+        with mock.patch.object(PW, "_band_scan", return_value={"full": []}) as scan_mock:
+            rep = PW._band_watch(cfg_bad, self.state_dir, self._tw(27, 7, 5), True, False, lambda t: (True, "sent"))
+        self.assertIn("config_error", rep)
+        self.assertEqual([c.kwargs["bundle"] for c in scan_mock.call_args_list], list(PW.BAND_DEFAULT_BUNDLES))
+
+    def test_m1_real_subprocess_timeout_saves_and_notifies_partial_bad(self):
+        import shutil
+        rel = self.root / "rel"
+        rel.mkdir()
+        shutil.copy2(HERE / "prod_watch.py", rel / "prod_watch.py")
+        bc_src = (HERE / "band_check.py").read_text(encoding="utf-8")
+        bc_hook = (
+            "\n_real_pread_exact = _pread_exact\n"
+            "_reads = 0\n"
+            "def _pread_exact(fd, length, offset):\n"
+            "    global _reads\n"
+            "    _reads += 1\n"
+            "    if _reads >= 2:\n"
+            "        time.sleep(10)\n"
+            "    return _real_pread_exact(fd, length, offset)\n"
+        )
+        (rel / "band_check.py").write_text(bc_src + bc_hook, encoding="utf-8")
+        spec = importlib.util.spec_from_file_location("rel_pw_m1", str(rel / "prod_watch.py"))
+        rel_pw = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rel_pw)
+        rel_pw.BAND_SCAN_SECONDS = 0.5
+        rel_pw.SCAN_GRACE_SECONDS = 0.5
+
+        old_mtime = self._tw(26, 12, 0).timestamp()
+        self._write_band(self.bundle_a, "00", zero_tail=0, mtime=old_mtime)
+        cfg = {"band_check": {"bundles": [str(self.bundle_a)]}}
+        sent = []
+        dispatch = lambda text: (sent.append(text) or True, "sent")
+        rel_pw._band_watch(cfg, self.state_dir, self._tw(27, 7, 5), False, False, dispatch)
+        sent.clear()
+
+        self._write_band(self.bundle_a, "aa", zero_tail=16384, mtime=old_mtime)
+        self._write_band(self.bundle_a, "bb", zero_tail=0, mtime=old_mtime)
+        rep1 = rel_pw._band_watch(cfg, self.state_dir, self._tw(28, 7, 5), False, False, dispatch)
+        self.assertEqual(rep1["bundles"]["JCV-Projects"]["error"], "逾時")
+        self.assertEqual(len(sent), 1)
+        self.assertIn("aa", sent[0])
+        saved = self._read_bands()["bundles"][str(self.bundle_a)]
+        self.assertEqual(saved["day"], "2026-12-27")
+        self.assertIn("aa", saved["seen"])
+        self.assertIn("aa", saved["bad"])
+        self.assertIn("aa", saved["told"])
+
+        # Next round: aa is NOT re-sent even though bb times out again
+        rel_pw._band_watch(cfg, self.state_dir, self._tw(28, 7, 20), False, False, dispatch)
+        self.assertEqual(len(sent), 1)
+
+    def test_m1_baseline_save_failure_reverts_in_memory_state(self):
+        old_mtime = self._tw(26, 12, 0).timestamp()
+        self._write_band(self.bundle_a, "a0", zero_tail=0, mtime=old_mtime)
+        self._write_band(self.bundle_b, "b0", zero_tail=0, mtime=old_mtime)
+        orig_save = PW._save_json_state
+        calls = {"n": 0}
+
+        def fail_first_save(path, state, indent=None):
+            if Path(path).name == "bands.json":
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise OSError(28, "disk full")
+            return orig_save(path, state, indent=indent)
+
+        with mock.patch.object(PW, "_save_json_state", side_effect=fail_first_save):
+            self._run(self._tw(27, 7, 5))
+        saved1 = self._read_bands()["bundles"]
+        self.assertNotIn(str(self.bundle_a), saved1)
+        self.assertIn(str(self.bundle_b), saved1)
+        self.assertEqual(len(self.sent_messages), 1)
+        self.assertIn("JCV-Archive", self.sent_messages[0])
+
+        # Next round: bundle A builds baseline and sends its baseline message
+        self._run(self._tw(27, 7, 20))
+        saved2 = self._read_bands()["bundles"]
+        self.assertIn(str(self.bundle_a), saved2)
+        self.assertEqual(len(self.sent_messages), 2)
+        self.assertIn("JCV-Projects", self.sent_messages[1])
+
+    def test_m3_state_read_oserror_does_not_rename_or_rebaseline(self):
+        old_mtime = self._tw(26, 12, 0).timestamp()
+        self._write_band(self.bundle_a, "a0", zero_tail=0, mtime=old_mtime)
+        self.cfg["band_check"] = {"bundles": [str(self.bundle_a)]}
+        self._run(self._tw(27, 7, 5))
+        before = (self.state_dir / "bands.json").read_text(encoding="utf-8")
+        self.sent_messages.clear()
+
+        orig_read = PW.read_regular_json
+
+        def fail_bands_read(path, max_bytes=2 * 1024 * 1024):
+            if Path(path).name == "bands.json":
+                raise PermissionError(13, "denied")
+            return orig_read(path, max_bytes=max_bytes)
+
+        with mock.patch.object(PW, "read_regular_json", side_effect=fail_bands_read), \
+             mock.patch.object(PW, "_band_scan", side_effect=AssertionError("should not scan on read error")):
+            r = self._run(self._tw(28, 7, 5))
+        self.assertIn("暫時讀不到", r["band_check"]["error"])
+        self.assertEqual(list(self.state_dir.glob("bands.*.bad")), [])
+        self.assertEqual((self.state_dir / "bands.json").read_text(encoding="utf-8"), before)
+        self.assertEqual(self.sent_messages, [])
+
+        # Next round without error resumes normally
+        r_ok = self._run(self._tw(28, 7, 20))
+        self.assertNotIn("error", r_ok["band_check"])
+        self.assertEqual(r_ok["band_check"]["bundles"]["JCV-Projects"]["day"], "2026-12-28")
+
+    def test_m6_report_uses_seen_count_consistently(self):
+        old_mtime = self._tw(26, 12, 0).timestamp()
+        self._write_band(self.bundle_a, "a0", zero_tail=0, mtime=old_mtime)
+        self._write_band(self.bundle_a, "a1", zero_tail=0, mtime=old_mtime)
+        self.cfg["band_check"] = {"bundles": [str(self.bundle_a)]}
+        self._run(self._tw(27, 7, 5))
+
+        self._write_band(self.bundle_a, "b0", size=self.BAND_BYTES - 4096, zero_tail=0, mtime=old_mtime)
+        r_scan = self._run(self._tw(28, 7, 5))
+        r_cached = self._run(self._tw(28, 7, 20))
+        for res in (r_scan, r_cached):
+            info = res["band_check"]["bundles"]["JCV-Projects"]
+            self.assertNotIn("total", info)
+            self.assertEqual(info["seen_count"], 2)
 
 
 if __name__ == "__main__":
