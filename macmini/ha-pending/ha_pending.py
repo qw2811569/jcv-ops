@@ -1863,7 +1863,20 @@ def run_prod_checks(
         paused_cfg = entry.get("paused")
         paused_id_set = set(paused_cfg["items"]) if paused_cfg else set()
         paused_ids = [item["id"] for item in items if item["id"] in paused_id_set]
-        active_items = [item for item in items if item["id"] not in paused_id_set]
+        seen_paused: set[str] = set()
+        dup_paused_id = None
+        for item_id in paused_ids:
+            if item_id in seen_paused:
+                dup_paused_id = item_id
+                break
+            seen_paused.add(item_id)
+        if dup_paused_id is not None:
+            status = "failed"
+            reason = f"暫停的項目 id 重複：{dup_paused_id}"
+            paused_ids = []
+            active_items = items
+        else:
+            active_items = [item for item in items if item["id"] not in paused_id_set]
         waiting = sum(item["status"] in GRID_WAITING for item in active_items)
         abnormal = sum(item["status"] != "ok" for item in active_items) - waiting
         if status == "ok":

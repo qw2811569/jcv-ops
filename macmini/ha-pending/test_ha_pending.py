@@ -1663,12 +1663,13 @@ class ProdCheckTests(unittest.TestCase):
         self.assertIn("正式機 2 項：異常 1、正常 0；已暫停 1；檢查失敗 0 個 repo、尚未提供 0 個 repo", text)
 
     def test_paused_does_not_hide_check_failure(self):
+        payload = self._payload("stale")
         cases = [
-            ("timeout", "time.sleep(10)"),
-            ("bad_json", "print('not json')"),
-            ("nonzero", "sys.exit(3)"),
+            ("timeout", "time.sleep(10)", "逾時"),
+            ("bad_json", "print('not json')", "JSON"),
+            ("nonzero", f"print(json.dumps({payload!r}))\nsys.exit(3)", "結束碼 3"),
         ]
-        for label, body in cases:
+        for label, body, expected_reason in cases:
             with self.subTest(case=label):
                 self._configure_repos([{
                     "repo": "demo",
@@ -1682,7 +1683,33 @@ class ProdCheckTests(unittest.TestCase):
                 self.assertIn("demo 檢查失敗", text)
                 self.assertNotIn("已暫停", text)
                 self.assertEqual(result["status"], "failed")
+                self.assertIn(expected_reason, result["reason"])
                 self.assertEqual(result["paused"], [])
+
+    def test_paused_duplicate_id_with_podcast_grid_fails_repo(self):
+        pod_payload = self._payload("ok", "ok")
+        pod_payload["repo"] = "jcv-podcast"
+        pod_payload["items"][0]["id"] = "grid-error"
+        pod_payload["items"][1]["id"] = "postclose"
+        self._configure_repos([{
+            "repo": "jcv-podcast",
+            "argv": self._script(f"print(json.dumps({pod_payload!r}))"),
+            "paused": {"items": ["grid-error"], "reason": "暫停測試", "until": "2027-04-01"},
+        }])
+        missing_grid = self.root / "missing-grid.json"
+        with mock.patch.object(hp, "PODCAST_GRID", missing_grid):
+            text = self._cli()
+            result = self._report()["repos"][0]
+        self.assertIn("jcv-podcast 檢查失敗：暫停的項目 id 重複：grid-error", text)
+        self.assertIn("Podcast 產出驗收｜讀不到", text)
+        self.assertNotIn("已暫停", text)
+        self.assertNotIn("全部正常", text)
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["reason"], "暫停的項目 id 重複：grid-error")
+        self.assertEqual(result["paused"], [])
+        self.assertEqual((result["total"], result["abnormal"]), (3, 1))
+        self.assertNotIn("paused_reason", result)
+        self.assertNotIn("paused_until", result)
 
     def test_paused_typo_only_counts_matched_items(self):
         payload = self._payload("stale", "log_error", "ok")
