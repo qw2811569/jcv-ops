@@ -5,13 +5,13 @@
 ## 安裝包怎麼叫
 
 ```bash
-/usr/bin/python3 -B /Volumes/JCV-Projects/tools/replay-gate/replay_gate.py \
+/usr/bin/python3 -I -B /Volumes/JCV-Projects/tools/replay-gate/replay_gate.py \
   --target formal-root \
   --baseline <現行版 40 碼 SHA> \
   --release <新版 40 碼 SHA> || exit 2
 ```
 
-`drive-feed` 把 `--target` 換成 `drive-feed`。
+`drive-feed` 把 `--target` 換成 `drive-feed`。一律用 `-I -B`：`-I` 會忽略 `PYTHON*` 環境變數，避免像 `PYTHONINSPECT` 或外部 `PYTHONPATH` 影響結束碼或載入路徑。
 
 - **安裝包必須用 `… || exit` 接，不可以只看有沒有印字**；否則閘門擋下時腳本可能繼續往下跑。
 - **rollback 不可以叫它**：退回上一版是緊急止血路徑，不看重播收據。

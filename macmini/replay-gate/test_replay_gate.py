@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import shutil
 import stat
 import subprocess
 import sys
@@ -389,86 +390,94 @@ class ReplayGateTest(unittest.TestCase):
         target_dir = self.receipts / "formal-root"
         target_dir.mkdir(parents=True, exist_ok=True)
         receipt_path = target_dir / f"{self.release}.json"
+        exps_json = json.dumps(
+            [{"episode": ep, "name": f"{ep}-check", "ok": True} for ep in ("EP82", "EP83", "EP84")]
+        )
 
         # Invalid JSON syntax
         self._write_receipt(None, raw_bytes=b"{not valid json")
-        self._assert_stop(self._run_target("formal-root"))
+        self._assert_stop(self._run_target("formal-root"), "RECEIPT_CORRUPT")
 
         # Non-object JSON
         self._write_receipt(None, raw_bytes=b"[]")
-        self._assert_stop(self._run_target("formal-root"))
+        self._assert_stop(self._run_target("formal-root"), "RECEIPT_CORRUPT")
 
-        # Duplicate top-level key
+        # Duplicate top-level key (single defect: valid expectations included)
         dup_top = (
             '{"schema":"jcv.podcast-replay/v1","target":"formal-root",'
             f'"release_sha":"{self.release}","baseline_sha":"{self.baseline}",'
             f'"inputs_sha256":"{INPUTS_DIGEST}","episodes":["EP82","EP83","EP84"],'
             '"expected_outputs":{"EP82":1,"EP83":1,"EP84":1},'
             '"compared":{"EP82":1,"EP83":1,"EP84":1},"differences":[],'
+            f'"expectations":{exps_json},'
             f'"result":"fail","result":"pass","finished_at":"{iso_now()}"}}'
         ).encode("utf-8")
         self._write_receipt(None, raw_bytes=dup_top)
-        self._assert_stop(self._run_target("formal-root"))
+        self._assert_stop(self._run_target("formal-root"), "RECEIPT_DUPLICATE_KEY")
 
-        # Duplicate nested key
+        # Duplicate nested key (single defect: valid expectations included)
         dup_nested = (
             '{"schema":"jcv.podcast-replay/v1","target":"formal-root",'
             f'"release_sha":"{self.release}","baseline_sha":"{self.baseline}",'
             f'"inputs_sha256":"{INPUTS_DIGEST}","episodes":["EP82","EP83","EP84"],'
             '"expected_outputs":{"EP82":1,"EP82":2,"EP83":1,"EP84":1},'
             '"compared":{"EP82":2,"EP83":1,"EP84":1},"differences":[],'
+            f'"expectations":{exps_json},'
             f'"result":"pass","finished_at":"{iso_now()}"}}'
         ).encode("utf-8")
         self._write_receipt(None, raw_bytes=dup_nested)
-        self._assert_stop(self._run_target("formal-root"))
+        self._assert_stop(self._run_target("formal-root"), "RECEIPT_DUPLICATE_KEY")
 
         # Symlink receipt
         real_file = self.root / "real-receipt.json"
         real_file.write_text(json.dumps(self._make_receipt(target="formal-root")), encoding="utf-8")
         receipt_path.unlink()
         receipt_path.symlink_to(real_file)
-        self._assert_stop(self._run_target("formal-root"))
+        self._assert_stop(self._run_target("formal-root"), "RECEIPT_IS_SYMLINK")
         receipt_path.unlink()
 
         # Directory at receipt path
         receipt_path.mkdir()
-        self._assert_stop(self._run_target("formal-root"))
+        self._assert_stop(self._run_target("formal-root"), "RECEIPT_NOT_FILE")
 
     def test_3_target_mismatch_stops(self):
+        self._write_receipt(self._make_receipt(target="formal-root", schema="bad.schema/v0"), target="formal-root")
+        self._assert_stop(self._run_target("formal-root"), "BAD_SCHEMA")
+
         self._write_receipt(self._make_receipt(target="drive-feed"), target="formal-root")
-        self._assert_stop(self._run_target("formal-root"))
+        self._assert_stop(self._run_target("formal-root"), "TARGET_MISMATCH")
 
     def test_4_release_sha_mismatch_stops(self):
         self._write_receipt(self._make_receipt(target="formal-root", release=self.baseline), target="formal-root")
-        self._assert_stop(self._run_target("formal-root"))
+        self._assert_stop(self._run_target("formal-root"), "RELEASE_MISMATCH")
 
     def test_5_baseline_sha_mismatch_stops(self):
         other = self._commit({"podcast/other.py": "x\n"}, message="other")
         self._write_receipt(self._make_receipt(target="formal-root", baseline=other), target="formal-root")
-        self._assert_stop(self._run_target("formal-root"))
+        self._assert_stop(self._run_target("formal-root"), "BASELINE_MISMATCH")
 
     def test_6_inputs_sha256_mismatch_and_missing_stop(self):
         self._write_receipt(
             self._make_receipt(target="formal-root", inputs_sha256="b" * 64),
             target="formal-root",
         )
-        self._assert_stop(self._run_target("formal-root"))
+        self._assert_stop(self._run_target("formal-root"), "INPUTS_MISMATCH")
 
         self._write_receipt(
             self._make_receipt(target="formal-root", inputs_sha256="not-a-sha"),
             target="formal-root",
         )
-        self._assert_stop(self._run_target("formal-root"))
+        self._assert_stop(self._run_target("formal-root"), "BAD_INPUTS_SHA")
 
         self._write_receipt(
             self._make_receipt(target="formal-root", inputs_sha256=INPUTS_DIGEST + "\n"),
             target="formal-root",
         )
-        self._assert_stop(self._run_target("formal-root"))
+        self._assert_stop(self._run_target("formal-root"), "BAD_INPUTS_SHA")
 
         self._write_receipt(self._make_receipt(target="formal-root"), target="formal-root")
         (self.receipts / "inputs.sha256").unlink()
-        self._assert_stop(self._run_target("formal-root"))
+        self._assert_stop(self._run_target("formal-root"), "INPUTS_FILE_MISSING")
 
     def test_7_missing_or_mismatched_episodes_stop(self):
         # Missing EP84
@@ -479,19 +488,24 @@ class ReplayGateTest(unittest.TestCase):
                 compared={"EP82": 3, "EP83": 4},
             )
         )
-        self._assert_stop(self._run_target("formal-root"))
+        self._assert_stop(self._run_target("formal-root"), "MISSING_EPISODE")
 
-        # Duplicate episode
+        # Duplicate episode (single defect: explicit valid 3-episode expectations)
         self._write_receipt(
             self._make_receipt(
                 episodes=["EP82", "EP83", "EP84", "EP84"],
                 expected_outputs={"EP82": 3, "EP83": 4, "EP84": 5},
                 compared={"EP82": 3, "EP83": 4, "EP84": 5},
+                expectations=[
+                    {"episode": "EP82", "name": "EP82-check", "ok": True},
+                    {"episode": "EP83", "name": "EP83-check", "ok": True},
+                    {"episode": "EP84", "name": "EP84-check", "ok": True},
+                ],
             )
         )
-        self._assert_stop(self._run_target("formal-root"))
+        self._assert_stop(self._run_target("formal-root"), "DUPLICATE_EPISODE")
 
-        # Key mismatch between episodes and compared
+        # Key mismatch between episodes and compared (different key set)
         self._write_receipt(
             self._make_receipt(
                 episodes=["EP82", "EP83", "EP84"],
@@ -499,7 +513,27 @@ class ReplayGateTest(unittest.TestCase):
                 compared={"EP82": 3, "EP83": 4, "EP85": 5},
             )
         )
-        self._assert_stop(self._run_target("formal-root"))
+        self._assert_stop(self._run_target("formal-root"), "COMPARED_KEYS_MISMATCH")
+
+        # Key mismatch between episodes and compared (extra key)
+        self._write_receipt(
+            self._make_receipt(
+                episodes=["EP82", "EP83", "EP84"],
+                expected_outputs={"EP82": 3, "EP83": 4, "EP84": 5},
+                compared={"EP82": 3, "EP83": 4, "EP84": 5, "EP85": 5},
+            )
+        )
+        self._assert_stop(self._run_target("formal-root"), "COMPARED_KEYS_MISMATCH")
+
+        # Key mismatch between episodes and compared (missing key)
+        self._write_receipt(
+            self._make_receipt(
+                episodes=["EP82", "EP83", "EP84"],
+                expected_outputs={"EP82": 3, "EP83": 4, "EP84": 5},
+                compared={"EP82": 3, "EP83": 4},
+            )
+        )
+        self._assert_stop(self._run_target("formal-root"), "COMPARED_KEYS_MISMATCH")
 
     def test_8_compared_zero_insufficient_or_bool_stops(self):
         # compared is 0
@@ -509,7 +543,7 @@ class ReplayGateTest(unittest.TestCase):
                 compared={"EP82": 0, "EP83": 1, "EP84": 1},
             )
         )
-        self._assert_stop(self._run_target("formal-root"))
+        self._assert_stop(self._run_target("formal-root"), "COMPARED_TOO_LOW")
 
         # compared less than expected_outputs
         self._write_receipt(
@@ -518,16 +552,16 @@ class ReplayGateTest(unittest.TestCase):
                 compared={"EP82": 3, "EP83": 3, "EP84": 5},
             )
         )
-        self._assert_stop(self._run_target("formal-root"))
+        self._assert_stop(self._run_target("formal-root"), "COMPARED_TOO_LOW")
 
-        # expected_outputs is 0
+        # expected_outputs is 0 (single defect: compared > 0)
         self._write_receipt(
             self._make_receipt(
                 expected_outputs={"EP82": 0, "EP83": 4, "EP84": 5},
-                compared={"EP82": 0, "EP83": 4, "EP84": 5},
+                compared={"EP82": 1, "EP83": 4, "EP84": 5},
             )
         )
-        self._assert_stop(self._run_target("formal-root"))
+        self._assert_stop(self._run_target("formal-root"), "BAD_EXPECTED_COUNT")
 
         # boolean True is not an integer count
         self._write_receipt(
@@ -536,7 +570,7 @@ class ReplayGateTest(unittest.TestCase):
                 compared={"EP82": 1, "EP83": 4, "EP84": 5},
             )
         )
-        self._assert_stop(self._run_target("formal-root"))
+        self._assert_stop(self._run_target("formal-root"), "BAD_EXPECTED_COUNT")
 
         self._write_receipt(
             self._make_receipt(
@@ -544,12 +578,12 @@ class ReplayGateTest(unittest.TestCase):
                 compared={"EP82": True, "EP83": 4, "EP84": 5},
             )
         )
-        self._assert_stop(self._run_target("formal-root"))
+        self._assert_stop(self._run_target("formal-root"), "COMPARED_TOO_LOW")
 
     def test_9_differences_validation_and_pass_with_empty_reason_stops(self):
         invalid_diffs = [
             # Empty reason while result is "pass"
-            [
+            ("MISSING_DIFF_REASON", [
                 {
                     "episode": "EP82",
                     "file": "a.txt",
@@ -557,9 +591,9 @@ class ReplayGateTest(unittest.TestCase):
                     "new_sha256": DIFF_HASH_2,
                     "reason": "",
                 }
-            ],
+            ]),
             # Whitespace-only reason while result is "pass"
-            [
+            ("MISSING_DIFF_REASON", [
                 {
                     "episode": "EP82",
                     "file": "a.txt",
@@ -567,9 +601,9 @@ class ReplayGateTest(unittest.TestCase):
                     "new_sha256": DIFF_HASH_2,
                     "reason": "   \t\n  ",
                 }
-            ],
+            ]),
             # Both hashes null
-            [
+            ("BAD_DIFFERENCE_HASH", [
                 {
                     "episode": "EP82",
                     "file": "a.txt",
@@ -577,9 +611,9 @@ class ReplayGateTest(unittest.TestCase):
                     "new_sha256": None,
                     "reason": "有理由",
                 }
-            ],
+            ]),
             # Identical hashes
-            [
+            ("BAD_DIFFERENCE_HASH", [
                 {
                     "episode": "EP82",
                     "file": "a.txt",
@@ -587,9 +621,9 @@ class ReplayGateTest(unittest.TestCase):
                     "new_sha256": DIFF_HASH_1,
                     "reason": "相同檢查碼不可算不同",
                 }
-            ],
+            ]),
             # Duplicate (episode, file)
-            [
+            ("DUPLICATE_DIFFERENCE", [
                 {
                     "episode": "EP82",
                     "file": "a.txt",
@@ -604,9 +638,9 @@ class ReplayGateTest(unittest.TestCase):
                     "new_sha256": DIFF_HASH_3,
                     "reason": "重複同集同檔",
                 },
-            ],
+            ]),
             # Unknown episode
-            [
+            ("BAD_DIFFERENCE_EPISODE", [
                 {
                     "episode": "EP99",
                     "file": "a.txt",
@@ -614,9 +648,9 @@ class ReplayGateTest(unittest.TestCase):
                     "new_sha256": DIFF_HASH_2,
                     "reason": "不存在的集數",
                 }
-            ],
+            ]),
             # Empty file name
-            [
+            ("BAD_DIFFERENCE_FILE", [
                 {
                     "episode": "EP82",
                     "file": "  ",
@@ -624,9 +658,9 @@ class ReplayGateTest(unittest.TestCase):
                     "new_sha256": DIFF_HASH_2,
                     "reason": "空白檔名",
                 }
-            ],
+            ]),
             # Trailing newline in sha256 must be rejected by fullmatch
-            [
+            ("BAD_DIFFERENCE_HASH", [
                 {
                     "episode": "EP82",
                     "file": "newline.txt",
@@ -634,12 +668,12 @@ class ReplayGateTest(unittest.TestCase):
                     "new_sha256": DIFF_HASH_2,
                     "reason": "檢查碼尾巴多換行",
                 }
-            ],
+            ]),
         ]
-        for idx, diffs in enumerate(invalid_diffs):
+        for idx, (expected_code, diffs) in enumerate(invalid_diffs):
             with self.subTest(case=idx):
                 self._write_receipt(self._make_receipt(differences=diffs, result="pass"))
-                self._assert_stop(self._run_target("formal-root"))
+                self._assert_stop(self._run_target("formal-root"), expected_code)
 
     def test_11_expectations_validation_stops(self):
         base_ok = [
@@ -649,83 +683,101 @@ class ReplayGateTest(unittest.TestCase):
         ]
         invalid_cases = [
             # ok is false while result is pass
-            ("ok_false", [
+            ("ok_false", "EXPECTATION_NOT_TRUE", [
                 {"episode": "EP82", "name": "check-a", "ok": False},
                 {"episode": "EP83", "name": "check-a", "ok": True},
                 {"episode": "EP84", "name": "check-a", "ok": True},
             ]),
             # ok is integer 1 (not JSON true)
-            ("ok_int_1", [
+            ("ok_int_1", "EXPECTATION_NOT_TRUE", [
                 {"episode": "EP82", "name": "check-a", "ok": 1},
                 {"episode": "EP83", "name": "check-a", "ok": True},
                 {"episode": "EP84", "name": "check-a", "ok": True},
             ]),
             # ok is string "true" (not JSON true)
-            ("ok_str_true", [
+            ("ok_str_true", "EXPECTATION_NOT_TRUE", [
                 {"episode": "EP82", "name": "check-a", "ok": "true"},
                 {"episode": "EP83", "name": "check-a", "ok": True},
                 {"episode": "EP84", "name": "check-a", "ok": True},
             ]),
             # missing EP84
-            ("missing_episode", [
+            ("missing_episode", "EXPECTATIONS_MISSING_EPISODE", [
                 {"episode": "EP82", "name": "check-a", "ok": True},
                 {"episode": "EP83", "name": "check-a", "ok": True},
             ]),
             # duplicate (episode, name)
-            ("duplicate_name", base_ok + [
+            ("duplicate_name", "DUPLICATE_EXPECTATION", base_ok + [
                 {"episode": "EP82", "name": " check-a ", "ok": True},
             ]),
             # whitespace-only name
-            ("empty_name", [
+            ("empty_name", "BAD_EXPECTATION_NAME", [
                 {"episode": "EP82", "name": "   ", "ok": True},
                 {"episode": "EP83", "name": "check-a", "ok": True},
                 {"episode": "EP84", "name": "check-a", "ok": True},
             ]),
             # unknown episode
-            ("unknown_episode", base_ok + [
+            ("unknown_episode", "BAD_EXPECTATION_EPISODE", base_ok + [
                 {"episode": "EP99", "name": "check-x", "ok": True},
             ]),
             # non-list expectations
-            ("not_a_list", {"EP82": True}),
+            ("not_a_list", "BAD_EXPECTATIONS", {"EP82": True}),
         ]
-        for label, exps in invalid_cases:
+        for label, expected_code, exps in invalid_cases:
             with self.subTest(case=label):
                 self._write_receipt(self._make_receipt(expectations=exps, result="pass"))
-                self._assert_stop(self._run_target("formal-root"))
+                self._assert_stop(self._run_target("formal-root"), expected_code)
 
         # Entire expectations field missing
         with self.subTest(case="field_missing"):
             receipt = self._make_receipt(result="pass")
             del receipt["expectations"]
             self._write_receipt(receipt)
-            self._assert_stop(self._run_target("formal-root"))
+            self._assert_stop(self._run_target("formal-root"), "BAD_EXPECTATIONS")
 
     def test_10_result_fail_and_finished_at_checks_stop(self):
         self._write_receipt(self._make_receipt(result="fail"))
-        self._assert_stop(self._run_target("formal-root"))
+        self._assert_stop(self._run_target("formal-root"), "RESULT_NOT_PASS")
 
         # Naive timestamp (no timezone)
         self._write_receipt(self._make_receipt(finished_at="2026-12-26T10:00:00"))
-        self._assert_stop(self._run_target("formal-root"))
+        self._assert_stop(self._run_target("formal-root"), "BAD_FINISHED_AT")
 
         # Invalid timestamp string
         self._write_receipt(self._make_receipt(finished_at="not-a-timestamp"))
-        self._assert_stop(self._run_target("formal-root"))
+        self._assert_stop(self._run_target("formal-root"), "BAD_FINISHED_AT")
+
+        # Invalid timezone offsets
+        for bad_ts in (
+            "2020-01-01T00:00:00+08:99",
+            "2020-01-01T00:00:00+00:60",
+            "2020-01-01T00:00:00+15:00",
+            "2020-01-01T00:00:00-15:00",
+            "2020-01-01T00:00:00+14:30",
+        ):
+            with self.subTest(bad_ts=bad_ts):
+                self._write_receipt(self._make_receipt(finished_at=bad_ts))
+                self._assert_stop(self._run_target("formal-root"), "BAD_FINISHED_AT")
 
         # Trailing newline in timestamp must be rejected by fullmatch
         self._write_receipt(self._make_receipt(finished_at=iso_now() + "\n"))
-        self._assert_stop(self._run_target("formal-root"))
+        self._assert_stop(self._run_target("formal-root"), "BAD_FINISHED_AT")
 
         # Future beyond 10 minutes
         self._write_receipt(self._make_receipt(finished_at=iso_now(offset_seconds=900)))
-        self._assert_stop(self._run_target("formal-root"))
+        self._assert_stop(self._run_target("formal-root"), "FINISHED_AT_FUTURE")
+
+        # Valid +14:00 past offset passes
+        self._write_receipt(self._make_receipt(finished_at="2026-01-01T00:00:00+14:00"))
+        code, last_line, stdout, stderr = self._run_target("formal-root")
+        self.assertEqual(code, 0, f"stdout={stdout}\nstderr={stderr}")
+        self.assertTrue(last_line.startswith("GATE_OK "))
 
     # --- Live baseline checks ---
 
     def test_live_formal_root_manifest_mismatch_stops(self):
         self._write_receipt(self._make_receipt(target="formal-root"), target="formal-root")
         self._init_formal_root(self.release, manifest_override=self.manifest_v2)
-        self._assert_stop(self._run_target("formal-root"))
+        self._assert_stop(self._run_target("formal-root"), "BASELINE_MISMATCH")
 
     def test_live_formal_root_git_head_matches_but_manifest_differs_stops(self):
         # Create a real git repo in formal_root whose HEAD == self.baseline,
@@ -751,7 +803,7 @@ class ReplayGateTest(unittest.TestCase):
             "--formal-root",
             str(formal_git),
         )
-        self._assert_stop(result)
+        self._assert_stop(result, "BASELINE_MISMATCH")
 
     def test_live_drive_feed_baseline_mismatch_and_bad_plist_no_leak(self):
         self._write_receipt(self._make_receipt(target="drive-feed"), target="drive-feed")
@@ -759,19 +811,19 @@ class ReplayGateTest(unittest.TestCase):
         # Wrong baseline dir name
         self._write_plist(self.release)
         res = self._run_target("drive-feed")
-        self._assert_stop(res)
+        self._assert_stop(res, "BASELINE_MISMATCH")
         self._assert_no_canaries(res[2], res[3])
 
         # Too few ProgramArguments
         self._write_plist(self.baseline, prog_args=["/bin/sh", "-c", CANARY_PROGARG])
         res = self._run_target("drive-feed")
-        self._assert_stop(res)
+        self._assert_stop(res, "FEED_PLIST_INVALID")
         self._assert_no_canaries(res[2], res[3])
 
         # Corrupt plist containing canary
         self.feed_plist.write_text(f"<plist>{CANARY_ENV}</plist>", encoding="utf-8")
         res = self._run_target("drive-feed")
-        self._assert_stop(res)
+        self._assert_stop(res, "FEED_PLIST_CORRUPT")
         self._assert_no_canaries(res[2], res[3])
 
     # --- Doc / GitHub-only diff checks ---
@@ -829,18 +881,41 @@ class ReplayGateTest(unittest.TestCase):
     # --- Robustness ---
 
     def test_invalid_cli_args_and_shas_stop(self):
-        self._assert_stop(self._run_gate())
-        self._assert_stop(self._run_gate("--help"))
-        self._assert_stop(self._run_gate("-h"))
-        self._assert_stop(self._run_gate("--targ", "formal-root", "--base", self.baseline, "--rel", self.release))
-        self._assert_stop(self._run_gate("--target", "unknown", "--baseline", self.baseline, "--release", self.release))
-        self._assert_stop(self._run_gate("--target", "formal-root", "--baseline", self.baseline, "--release", self.release, "--bogus"))
-        self._assert_stop(self._run_target("formal-root", baseline=self.baseline.upper()))
-        self._assert_stop(self._run_target("formal-root", baseline=self.baseline + "\n"))
-        self._assert_stop(self._run_target("formal-root", release=self.release + "\n"))
-        self._assert_stop(self._run_target("formal-root", release="abc123"))
-        self._assert_stop(self._run_target("formal-root", baseline=self.baseline, release=self.baseline))
-        self._assert_stop(self._run_target("formal-root", release="f" * 40))
+        fake_paths = (
+            "--receipts",
+            str(self.receipts),
+            "--repo",
+            str(self.repo),
+            "--formal-root",
+            str(self.formal_root),
+        )
+        self._assert_stop(self._run_gate(), "INVALID_ARGS")
+        self._assert_stop(self._run_gate("--help"), "HELP")
+        self._assert_stop(self._run_gate("-h"), "HELP")
+        self._assert_stop(
+            self._run_gate(
+                "--targ", "formal-root", "--base", self.baseline, "--rel", self.release, *fake_paths
+            ),
+            "INVALID_ARGS",
+        )
+        self._assert_stop(
+            self._run_gate(
+                "--target", "unknown", "--baseline", self.baseline, "--release", self.release, *fake_paths
+            ),
+            "INVALID_ARGS",
+        )
+        self._assert_stop(
+            self._run_gate(
+                "--target", "formal-root", "--baseline", self.baseline, "--release", self.release, "--bogus", *fake_paths
+            ),
+            "INVALID_ARGS",
+        )
+        self._assert_stop(self._run_target("formal-root", baseline=self.baseline.upper()), "INVALID_SHA")
+        self._assert_stop(self._run_target("formal-root", baseline=self.baseline + "\n"), "INVALID_SHA")
+        self._assert_stop(self._run_target("formal-root", release=self.release + "\n"), "INVALID_SHA")
+        self._assert_stop(self._run_target("formal-root", release="abc123"), "INVALID_SHA")
+        self._assert_stop(self._run_target("formal-root", baseline=self.baseline, release=self.baseline), "SAME_SHA")
+        self._assert_stop(self._run_target("formal-root", release="f" * 40), "COMMIT_NOT_FOUND")
 
     def test_git_env_vars_in_caller_ignored(self):
         other_repo = self.root / "other-repo"
@@ -883,7 +958,180 @@ class ReplayGateTest(unittest.TestCase):
             str(self.formal_root),
             env=env_self,
         )
-        self._assert_stop(res)
+        self._assert_stop(res, "NOT_A_GIT_REPO")
+
+    def test_git_env_hardening_passed_to_git(self):
+        real_git = shutil.which("git")
+        self.assertIsNotNone(real_git)
+        dump_file = self.root / "git-env.txt"
+        fake_bin = self.root / "wrap-bin"
+        fake_bin.mkdir()
+        wrap_git = fake_bin / "git"
+        wrap_git.write_text(
+            f"#!/bin/sh\nenv | grep '^GIT_' | sort > '{dump_file}'\nexec '{real_git}' \"$@\"\n",
+            encoding="utf-8",
+        )
+        wrap_git.chmod(0o755)
+        self._write_receipt(self._make_receipt(target="formal-root"), target="formal-root")
+
+        env = os.environ.copy()
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["PATH"] = f"{fake_bin}:{env.get('PATH', '/usr/bin:/bin')}"
+        env["GIT_DIR"] = str(self.root / "wrong.git")
+        env["GIT_WORK_TREE"] = str(self.root / "wrong-tree")
+        env["GIT_INDEX_FILE"] = str(self.root / "wrong-index")
+        env["GIT_NO_LAZY_FETCH"] = "0"
+        env["GIT_OPTIONAL_LOCKS"] = "1"
+
+        code, last_line, stdout, stderr = self._run_target("formal-root", env=env)
+        self.assertEqual(code, 0, f"stdout={stdout}\nstderr={stderr}")
+        self.assertTrue(last_line.startswith("GATE_OK "))
+        lines = dump_file.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(
+            lines,
+            sorted([
+                f"GIT_CEILING_DIRECTORIES={self.repo.resolve().parent}",
+                "GIT_NO_LAZY_FETCH=1",
+                "GIT_OPTIONAL_LOCKS=0",
+            ]),
+        )
+
+    def test_stdout_failure_returns_2_without_traceback(self):
+        self._write_receipt(self._make_receipt(target="formal-root"), target="formal-root")
+        base_args = [
+            str(SCRIPT),
+            "--target",
+            "formal-root",
+            "--baseline",
+            self.baseline,
+            "--release",
+            self.release,
+            "--receipts",
+            str(self.receipts),
+            "--repo",
+            str(self.repo),
+            "--formal-root",
+            str(self.formal_root),
+        ]
+        env = os.environ.copy()
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+        # 1. Broken pipe (read end closed before child writes)
+        r_fd, w_fd = os.pipe()
+        os.close(r_fd)
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-B", *base_args],
+                stdout=w_fd,
+                stderr=subprocess.PIPE,
+                env=env,
+                timeout=15,
+            )
+        finally:
+            os.close(w_fd)
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(proc.stderr, b"")
+
+        # 2. stdout fd 1 closed before Python starts
+        proc = subprocess.run(
+            [sys.executable, "-B", *base_args],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            preexec_fn=lambda: os.close(1),
+            env=env,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(proc.stderr, b"")
+
+        # 3. Non-blocking full pipe with -u
+        r_fd, w_fd = os.pipe()
+        try:
+            os.set_blocking(w_fd, False)
+            chunk = b"x" * 4096
+            while True:
+                try:
+                    os.write(w_fd, chunk)
+                except BlockingIOError:
+                    break
+            proc = subprocess.run(
+                [sys.executable, "-u", "-B", *base_args],
+                stdout=w_fd,
+                stderr=subprocess.PIPE,
+                env=env,
+                timeout=15,
+            )
+        finally:
+            os.close(r_fd)
+            os.close(w_fd)
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(proc.stderr, b"")
+
+    def test_fifo_paths_do_not_hang_and_stop(self):
+        # 1. manifest is a FIFO
+        manifest_fifo_root = self.root / "fifo-formal"
+        (manifest_fifo_root / "deploy").mkdir(parents=True)
+        os.mkfifo(manifest_fifo_root / "deploy" / "vm-runtime-manifest.json")
+        self._write_receipt(self._make_receipt(target="formal-root"), target="formal-root")
+        res = self._run_gate(
+            "--target", "formal-root",
+            "--baseline", self.baseline,
+            "--release", self.release,
+            "--receipts", str(self.receipts),
+            "--repo", str(self.repo),
+            "--formal-root", str(manifest_fifo_root),
+            timeout=5,
+        )
+        self._assert_stop(res, "LIVE_MANIFEST_INVALID")
+
+        # 2. plist is a FIFO
+        fifo_plist = self.root / "fifo.plist"
+        os.mkfifo(fifo_plist)
+        self._write_receipt(self._make_receipt(target="drive-feed"), target="drive-feed")
+        res = self._run_gate(
+            "--target", "drive-feed",
+            "--baseline", self.baseline,
+            "--release", self.release,
+            "--receipts", str(self.receipts),
+            "--repo", str(self.repo),
+            "--feed-plist", str(fifo_plist),
+            timeout=5,
+        )
+        self._assert_stop(res, "FEED_PLIST_INVALID")
+
+        # 3. inputs.sha256 is a FIFO
+        fifo_receipts = self.root / "fifo-receipts"
+        (fifo_receipts / "formal-root").mkdir(parents=True)
+        os.mkfifo(fifo_receipts / "inputs.sha256")
+        (fifo_receipts / "formal-root" / f"{self.release}.json").write_text(
+            json.dumps(self._make_receipt(target="formal-root")),
+            encoding="utf-8",
+        )
+        res = self._run_gate(
+            "--target", "formal-root",
+            "--baseline", self.baseline,
+            "--release", self.release,
+            "--receipts", str(fifo_receipts),
+            "--repo", str(self.repo),
+            "--formal-root", str(self.formal_root),
+            timeout=5,
+        )
+        self._assert_stop(res, "INPUTS_FILE_INVALID")
+
+        # 4. receipt itself is a FIFO
+        fifo_receipt_dir = self.root / "fifo-receipt-file"
+        (fifo_receipt_dir / "formal-root").mkdir(parents=True)
+        os.mkfifo(fifo_receipt_dir / "formal-root" / f"{self.release}.json")
+        res = self._run_gate(
+            "--target", "formal-root",
+            "--baseline", self.baseline,
+            "--release", self.release,
+            "--receipts", str(fifo_receipt_dir),
+            "--repo", str(self.repo),
+            "--formal-root", str(self.formal_root),
+            timeout=5,
+        )
+        self._assert_stop(res, "RECEIPT_NOT_FILE")
 
     def test_non_git_repo_and_subdir_inside_repo_stop(self):
         not_repo = self.root / "not-a-repo"
@@ -902,7 +1150,7 @@ class ReplayGateTest(unittest.TestCase):
             "--formal-root",
             str(self.formal_root),
         )
-        self._assert_stop(res)
+        self._assert_stop(res, "NOT_A_GIT_REPO")
 
         # Subdirectory inside a real git repo should not silently pass as a repo root
         subdir = self.repo / "docs"
@@ -920,7 +1168,7 @@ class ReplayGateTest(unittest.TestCase):
             "--formal-root",
             str(self.formal_root),
         )
-        self._assert_stop(res2)
+        self._assert_stop(res2, "NOT_A_GIT_REPO")
 
     def test_hanging_git_times_out_and_stops(self):
         fake_bin = self.root / "fake-bin"

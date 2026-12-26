@@ -40,7 +40,7 @@ DEFAULTS = (
 SHA40_RE = re.compile(r"[0-9a-f]{40}")
 SHA64_RE = re.compile(r"[0-9a-f]{64}")
 ISO_TS_RE = re.compile(
-    r"(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})"
+    r"(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|([+-])(\d{2}):([0-5]\d))"
 )
 DOC_ONLY_TOP_FILES = frozenset({b"README.md", b"AGENTS.md", b"CLAUDE.md", b"INDEX.md"})
 DOC_ONLY_PREFIXES = (b"docs/", b".github/")
@@ -81,9 +81,11 @@ def _read_regular_file(path, missing_code, missing_msg, not_file_code, not_file_
     if nofollow and not stat.S_ISREG(linfo.st_mode):
         raise GateStop(not_file_code, not_file_msg)
 
-    flags = os.O_RDONLY | (getattr(os, "O_NOFOLLOW", 0) if nofollow else 0)
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | (getattr(os, "O_NOFOLLOW", 0) if nofollow else 0)
     try:
         fd = os.open(path, flags)
+    except FileNotFoundError:
+        raise GateStop(missing_code, missing_msg)
     except OSError:
         raise GateStop(not_file_code, not_file_msg)
 
@@ -113,6 +115,8 @@ def _run_git(repo_path, args):
     env["LC_ALL"] = "C"
     env["LANG"] = "C"
     env["GIT_CEILING_DIRECTORIES"] = str(resolved_repo.parent)
+    env["GIT_NO_LAZY_FETCH"] = "1"
+    env["GIT_OPTIONAL_LOCKS"] = "0"
     cmd = ["git", "--no-replace-objects", "-C", str(repo_path)] + list(args)
     try:
         proc = subprocess.Popen(
@@ -229,7 +233,10 @@ def _is_doc_only_entry(entry):
 
 
 def _check_diff_needs_receipt(repo_path, baseline, release):
-    rc, out, _ = _run_git(repo_path, ["diff", "--name-only", "--no-renames", "-z", baseline, release])
+    rc, out, _ = _run_git(
+        repo_path,
+        ["diff", "--name-only", "--no-renames", "--ignore-submodules=none", "-z", baseline, release],
+    )
     if rc != 0:
         raise GateStop("GIT_DIFF_FAILED", "無法比對 baseline 與 release 的差異，請找 t8 檢查程式庫。")
     if not out:
@@ -440,7 +447,12 @@ def _check_result_and_time(data):
     match = ISO_TS_RE.fullmatch(finished)
     if not match:
         raise GateStop("BAD_FINISHED_AT", "收據 finished_at 必須是含時區的 ISO 時間格式，請找 t11 檢查。")
-    date_part, time_part, frac_part, tz_part = match.groups()
+    date_part, time_part, frac_part, tz_part, _tz_sign, tz_hour_str, tz_min_str = match.groups()
+    if tz_part != "Z":
+        tz_hour = int(tz_hour_str)
+        tz_min = int(tz_min_str)
+        if tz_hour > 14 or (tz_hour == 14 and tz_min > 0):
+            raise GateStop("BAD_FINISHED_AT", "收據 finished_at 時區偏移不合法，請找 t11 檢查。")
     frac_norm = ""
     if frac_part is not None:
         frac_norm = "." + (frac_part + "000000")[:6]
@@ -523,6 +535,26 @@ def run_gate(argv):
         )
 
 
+def _emit_line(line):
+    out = sys.stdout
+    if out is None:
+        return False
+    try:
+        fd = out.fileno()
+        os.fstat(fd)
+        out.flush()
+        payload = (line + "\n").encode("utf-8")
+        view = memoryview(payload)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                return False
+            view = view[written:]
+        return True
+    except BaseException:
+        return False
+
+
 def main(argv=None):
     args = sys.argv[1:] if argv is None else list(argv)
     try:
@@ -539,7 +571,8 @@ def main(argv=None):
     except BaseException:
         code = 2
         line = "GATE_STOP UNEXPECTED_ERROR 檢查過程發生未預期錯誤，請找 t8 協助排查。"
-    print(line, flush=True)
+    if not _emit_line(line):
+        os._exit(2)
     return code
 
 
