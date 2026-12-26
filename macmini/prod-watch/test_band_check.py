@@ -232,6 +232,87 @@ class BandCheckUnitTests(unittest.TestCase):
         self.assertTrue(report["errors"])
         self.assertTrue(any("JCV-Archive" in err for err in report["errors"]))
 
+    def test_b2_vanished_bad_band_stays_bad_and_errors(self):
+        bundle = self.root / "JCV-Projects.sparsebundle"
+        write_band(bundle, "a0", size=BAND_BYTES, zero_tail=0, mtime=self.old_mtime)
+        write_band(bundle, "beef", size=BAND_BYTES, zero_tail=16384, mtime=self.old_mtime)
+
+        # Case 1: "dead" was in prev_bad and is gone before listdir ("beef" on disk is also bad).
+        r1 = bc.scan([str(bundle)], {str(bundle): ["a0"]}, {str(bundle): ["dead"]}, now=self.now)
+        e1 = r1["bundles"][str(bundle)]
+        self.assertFalse(e1["ok"])
+        self.assertEqual(e1["bad"], ["beef", "dead"])
+        self.assertTrue(any(item["band"] == "dead" for item in e1["unchecked"]))
+        self.assertTrue(r1["errors"])
+
+        # Case 2: "beef" is listed, then vanishes right before os.open.
+        orig_open = os.open
+
+        def vanish_open(path, flags, *args, **kwargs):
+            if path == "beef":
+                raise FileNotFoundError(2, "No such file or directory")
+            return orig_open(path, flags, *args, **kwargs)
+
+        with mock.patch.object(os, "open", side_effect=vanish_open):
+            r2 = bc.scan([str(bundle)], {str(bundle): ["a0"]}, {str(bundle): ["beef"]}, now=self.now)
+        e2 = r2["bundles"][str(bundle)]
+        self.assertFalse(e2["ok"])
+        self.assertEqual(e2["bad"], ["beef"])
+        self.assertTrue(any(item["band"] == "beef" for item in e2["unchecked"]))
+        self.assertTrue(r2["errors"])
+
+    def test_m4_fstat_oserror_marks_only_that_band_unchecked(self):
+        bundle_a = self.root / "JCV-Projects.sparsebundle"
+        bundle_b = self.root / "JCV-Archive.sparsebundle"
+        write_band(bundle_a, "a1", size=BAND_BYTES, zero_tail=0, mtime=self.old_mtime)
+        write_band(bundle_a, "bad1", size=BAND_BYTES, zero_tail=16384, mtime=self.old_mtime)
+        write_band(bundle_b, "b1", size=BAND_BYTES, zero_tail=0, mtime=self.old_mtime)
+
+        orig_open = os.open
+        orig_fstat = os.fstat
+        target_fds = set()
+
+        def track_open(path, flags, *args, **kwargs):
+            fd = orig_open(path, flags, *args, **kwargs)
+            if path == "a1":
+                target_fds.add(fd)
+            return fd
+
+        def fail_fstat(fd):
+            if fd in target_fds:
+                target_fds.discard(fd)
+                raise OSError(5, "EIO")
+            return orig_fstat(fd)
+
+        with mock.patch.object(os, "open", side_effect=track_open), \
+             mock.patch.object(os, "fstat", side_effect=fail_fstat):
+            report = bc.scan([str(bundle_a), str(bundle_b)], {}, {}, now=self.now)
+
+        ea = report["bundles"][str(bundle_a)]
+        eb = report["bundles"][str(bundle_b)]
+        self.assertFalse(ea["ok"])
+        self.assertEqual(ea["bad"], ["bad1"])
+        self.assertEqual(ea["known"], [])
+        self.assertTrue(any(item["band"] == "a1" for item in ea["unchecked"]))
+        self.assertTrue(eb["ok"])
+        self.assertEqual(eb["known"], ["b1"])
+        self.assertTrue(report["errors"])
+
+    def test_m1_linux_posix_fadvise_error_marks_unchecked(self):
+        bundle = self.root / "JCV-Projects.sparsebundle"
+        write_band(bundle, "a1", size=BAND_BYTES, zero_tail=0, mtime=self.old_mtime)
+
+        with mock.patch.object(sys, "platform", "linux"), \
+             mock.patch.object(os, "POSIX_FADV_DONTNEED", 4, create=True), \
+             mock.patch.object(os, "posix_fadvise", side_effect=OSError(5, "EIO"), create=True):
+            report = bc.scan([str(bundle)], {}, {}, now=self.now)
+
+        entry = report["bundles"][str(bundle)]
+        self.assertFalse(entry["ok"])
+        self.assertEqual(entry["known"], [])
+        self.assertTrue(any(item["band"] == "a1" for item in entry["unchecked"]))
+        self.assertTrue(report["errors"])
+
 
 class BandCheckReleaseTests(unittest.TestCase):
     def _make_fake_source(self, src_dir: Path, include_band_check: bool = True) -> None:
@@ -319,6 +400,51 @@ class BandCheckReleaseTests(unittest.TestCase):
                 bad_res = pw.check_health(cfg_path)
             self.assertFalse(bad_res["ok"])
             self.assertEqual(bad_res["error"], "band_check_unavailable")
+
+    def test_m1_real_subprocess_scan_creates_no_pyc_in_release_dir(self):
+        with tempfile.TemporaryDirectory(prefix="jo65-subproc-") as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            runtime_root = root / "runtime" / "prod-watch"
+            runtime_root.mkdir(parents=True)
+            (runtime_root / "config.json").write_text(
+                '{"schema": "jcv.prod-watch-config/v1"}\n',
+                encoding="utf-8",
+            )
+            self._make_fake_source(src, include_band_check=True)
+            sha = "f" * 40
+            rel_dir = runtime_root / "releases" / sha
+            release.cmd_prepare(src, rel_dir, sha)
+
+            bundle = root / "JCV-Projects.sparsebundle"
+            now = datetime(2026, 12, 27, 7, 5, tzinfo=TAIPEI_TZ)
+            old_mtime = (now - timedelta(hours=2)).timestamp()
+            write_band(bundle, "a0", size=BAND_BYTES, zero_tail=0, mtime=old_mtime)
+            write_band(bundle, "b1", size=BAND_BYTES, zero_tail=16384, mtime=old_mtime)
+
+            pw = load_prod_watch(rel_dir / "prod_watch.py")
+            with mock.patch.dict(os.environ):
+                os.environ.pop("PYTHONDONTWRITEBYTECODE", None)
+                result = pw._run_scan(
+                    pw._band_scan,
+                    pw.BAND_CHECK_SCAN_SECONDS,
+                    bundles=[str(bundle)],
+                    known={},
+                    bad={},
+                    now=now,
+                    baseline=False,
+                )
+
+            entry = result["bundles"][str(bundle)]
+            self.assertTrue(entry["ok"], entry)
+            self.assertEqual(entry["known"], ["a0"])
+            self.assertEqual(entry["bad"], ["b1"])
+            self.assertEqual(result["errors"], [])
+
+            pyc_files = list(rel_dir.rglob("*.pyc")) + list(rel_dir.rglob("__pycache__"))
+            self.assertEqual(pyc_files, [])
+            ok, err, _ = release.verify_release_dir(rel_dir)
+            self.assertTrue(ok, err)
 
 
 if __name__ == "__main__":

@@ -84,10 +84,7 @@ def cold(fd: int, size: int) -> int:
             libc.munmap(at, size)
         return sum(b & 1 for b in seen.raw)
     if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
-        try:
-            os.posix_fadvise(fd, 0, size, os.POSIX_FADV_DONTNEED)
-        except OSError:
-            pass
+        os.posix_fadvise(fd, 0, size, os.POSIX_FADV_DONTNEED)
     return 0
 
 
@@ -128,20 +125,26 @@ def _format_oserror(exc: OSError) -> str:
     return str(exc) or type(exc).__name__
 
 
-def scan(bundles=DEFAULT_BUNDLES, known=None, bad=None, now=None, baseline: bool = False) -> dict:
+def scan(bundles=DEFAULT_BUNDLES, known=None, bad=None, now=None, baseline=False) -> dict:
     """Scan sparsebundle band files for trailing zero blocks (>= 4 KiB in last 256 KiB).
 
+    `baseline` may be a bool or an iterable of bundle paths to baseline without reading tails.
     Returns {"bundles": {path: {...}}, "errors": [str, ...]}.
     """
     now_ts = _resolve_now_ts(now)
     known_map = known if isinstance(known, dict) else {}
     bad_map = bad if isinstance(bad, dict) else {}
+    if isinstance(baseline, bool):
+        baseline_set = {str(b) for b in bundles} if baseline else set()
+    else:
+        baseline_set = {str(b) for b in baseline}
     results = {}
     errors = []
 
     for bundle_path in bundles:
         bkey = str(bundle_path)
         label = bundle_name(bkey)
+        is_baseline = bkey in baseline_set
         prev_known_raw = known_map.get(bkey, ())
         prev_bad_raw = bad_map.get(bkey, ())
         prev_known = set(prev_known_raw) if isinstance(prev_known_raw, (list, tuple, set, frozenset)) else set()
@@ -154,6 +157,7 @@ def scan(bundles=DEFAULT_BUNDLES, known=None, bad=None, now=None, baseline: bool
             errors.append(err_msg)
             results[bkey] = {
                 "name": label,
+                "baseline": is_baseline,
                 "ok": False,
                 "error": err_msg,
                 "total": None,
@@ -168,7 +172,7 @@ def scan(bundles=DEFAULT_BUNDLES, known=None, bad=None, now=None, baseline: bool
             continue
 
         try:
-            if baseline:
+            if is_baseline:
                 next_known = set()
                 unchecked = []
                 skipped_immature = 0
@@ -196,6 +200,7 @@ def scan(bundles=DEFAULT_BUNDLES, known=None, bad=None, now=None, baseline: bool
                     errors.append(err_msg)
                     results[bkey] = {
                         "name": label,
+                        "baseline": True,
                         "ok": False,
                         "error": err_msg,
                         "total": None,
@@ -214,6 +219,7 @@ def scan(bundles=DEFAULT_BUNDLES, known=None, bad=None, now=None, baseline: bool
                     errors.append(err_msg)
                     results[bkey] = {
                         "name": label,
+                        "baseline": True,
                         "ok": False,
                         "error": err_msg,
                         "total": total,
@@ -228,6 +234,7 @@ def scan(bundles=DEFAULT_BUNDLES, known=None, bad=None, now=None, baseline: bool
                 else:
                     results[bkey] = {
                         "name": label,
+                        "baseline": True,
                         "ok": True,
                         "error": None,
                         "total": total,
@@ -248,6 +255,7 @@ def scan(bundles=DEFAULT_BUNDLES, known=None, bad=None, now=None, baseline: bool
                 errors.append(err_msg)
                 results[bkey] = {
                     "name": label,
+                    "baseline": False,
                     "ok": False,
                     "error": err_msg,
                     "total": None,
@@ -263,27 +271,35 @@ def scan(bundles=DEFAULT_BUNDLES, known=None, bad=None, now=None, baseline: bool
 
             listed_set = set(listed_names)
             next_known = prev_known & listed_set
-            next_bad = prev_bad & listed_set
-            to_check = sorted((listed_set - next_known) | next_bad)
+            next_bad = set(prev_bad)
+            unchecked = [
+                {"band": bname, "reason": "壞段檔案消失"}
+                for bname in sorted(prev_bad - listed_set)
+            ]
+            to_check = sorted((listed_set - next_known) | (prev_bad & listed_set))
 
             checked = 0
             skipped_immature = 0
             new_bad = []
             recovered = []
-            unchecked = []
 
             for bname in to_check:
                 try:
                     fd = os.open(bname, _FILE_FLAGS, dir_fd=bands_fd)
                 except FileNotFoundError:
-                    next_bad.discard(bname)
+                    if bname in prev_bad:
+                        unchecked.append({"band": bname, "reason": "壞段檔案消失"})
                     continue
                 except OSError as exc:
                     unchecked.append({"band": bname, "reason": _format_oserror(exc)})
                     continue
 
                 try:
-                    st = os.fstat(fd)
+                    try:
+                        st = os.fstat(fd)
+                    except OSError as exc:
+                        unchecked.append({"band": bname, "reason": f"無法取得狀態：{_format_oserror(exc)}"})
+                        continue
                     if not stat.S_ISREG(st.st_mode):
                         unchecked.append({"band": bname, "reason": "非一般檔案"})
                         continue
@@ -329,6 +345,7 @@ def scan(bundles=DEFAULT_BUNDLES, known=None, bad=None, now=None, baseline: bool
 
             results[bkey] = {
                 "name": label,
+                "baseline": False,
                 "ok": not unchecked,
                 "error": bundle_error,
                 "total": len(listed_set),

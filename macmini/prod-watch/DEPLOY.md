@@ -685,11 +685,12 @@ ls -la "$PLIST" "$SCRIPT" 2>&1 || true
   - `/Volumes/T7 Shield/JCV-Archive.sparsebundle`
 - **預設啟用**（外部 `config.json` 未寫 `band_check` 時照常執行）；不新增 launchd 排程，掛在既有 `prod_watch.py` 每天台北時間 `07:00` 以後第一輪執行一次，子程序限時 `60` 秒。
 - 狀態存於 `state_dir/bands.json`（每個 bundle 的 `known`、`bad`、`last_success_at_utc`）。只有全部成功並寫完狀態檔才算今天跑過；失敗或逾時會在下一輪重試。
-- **第一次執行**（沒有 `bands.json`）只把已經長滿 8 MiB（8,388,608 bytes）的段記進 `known`，不逐段判讀、不發通知。
+- **第一次執行**：每個 bundle 各自建基準。某個 bundle 首次出現且不在 `bands.json` 中時，只把已長滿 8 MiB（8,388,608 bytes）的段記進 `known`，不逐段判讀、不發通知；一個成功就先保存，另一個失敗不影響。若 `bands.json` 不見但仍有未處理的 `hygiene:band_tail:*` 告警，則**不會**重建基準，直接回報「紀錄不見了」。
 - 之後只查新長出來（不在 `known`）以及先前尚未處理的 `bad` 段。還沒滿 8 MiB 或 30 分鐘內改過的段先跳過、不進 `known`，隔天再查。
 - 讀最後 256 KiB 前會先丟掉該段在記憶體中的快取（`F_NOCACHE`＋`msync(MS_INVALIDATE | MS_SYNC)`，再用 `mincore` 確認沒有頁面留在記憶體）。丟不掉的段列為沒判到、不進 `known`，回報檢查異常。連續尾巴 0 達 4 KiB（含）即列入 `bad`。
-- 狀態檔壞掉時**不會**當成第一次跑、也不覆寫原檔，改發異常通知，避免把既有壞段蓋掉。
-- `--check-only` 只列結果，不寫 `bands.json`。
+- 狀態檔壞掉（含 `bundles` 為空、`known`/`bad` 重疊、段名非小寫十六進位）時**不會**當成第一次跑、也不覆寫原檔，改發異常通知並保留既有告警。
+- 壞段只有在「這次真的讀到尾巴非 0」或執行 `--band-accept` 後才會清除；檔案消失、讀取失敗、逾時、設定錯誤或從設定移除 bundle 都一律保留告警。
+- `--check-only` 只列結果，不拿鎖、不寫 `bands.json` 或 `bands.lock`。
 
 ### 通知長什麼樣
 
@@ -705,7 +706,7 @@ ls -la "$PLIST" "$SCRIPT" 2>&1 || true
 
 ### 怎麼 `--band-accept`
 
-確認該段沒有傷到檔案後，用以下指令將它從 `bad` 移到 `known`（成功印一行；段不在 `bad` 裡或格式錯誤會報錯並拒絕寫入）：
+確認該段沒有傷到檔案後，用以下指令將它從 `bad` 移到 `known`（成功印一行；段不在 `bad` 裡或格式錯誤會報錯並拒絕寫入；排程巡檢正在跑會拿著 `state_dir/bands.lock`，此時會印「巡檢正在跑，等一分鐘再試」並回傳 1）：
 
 ```sh
 /Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14 -I -B \
