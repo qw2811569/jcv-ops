@@ -26,7 +26,7 @@
   - `blackout_windows`：`[]`（完全沿用 `cd_puller.py` 全域預設禁止窗）。
   - `manual_gate_paths`：`deploy/cd.json`、`macmini/cd-puller/**`、`macmini/mount/**`、`imap-backup/**`、`macmini/toolchains/**`。
 - **唯讀巡檢項目**：
-  1. **launchd 排程**：檢查 `config.json` 內 26 個正式 JCV 服務（9 個 `keep_alive` 常駐服務＋17 個 `scheduled` 定時排程）的載入狀態、`last exit code`、KeepAlive 存活（`pid` / `state`）與異常重啟次數（`runs` 增量）。常駐服務維持存活但曾有 `-15`（SIGTERM）歷史結束碼不誤報。
+  1. **launchd 排程**：檢查 `config.json` 內 29 個正式 JCV 服務（9 個 `keep_alive` 常駐服務＋20 個 `scheduled` 定時排程）的載入狀態、`last exit code`、KeepAlive 存活（`pid` / `state`）與異常重啟次數（`runs` 增量）。常駐服務維持存活但曾有 `-15`（SIGTERM）歷史結束碼不誤報。
   2. **磁碟空間**　`/System/Volumes/Data` 和 `/Volumes/JCV-Projects` 各自檢查 `used / (used + avail)` 達 90%、剩餘空間低於 20 GiB、比上次取樣減少至少 2 GiB。另檢查 Codex 24 小時增長 >= 1 GiB 和外接 SSD 掛載狀態。部署時由 t8 將 `low_gib` 和 `drop_gib` 合併到正式設定的 `jcv-projects` 項目。SSD 低空間通知會提醒 CD 低於 10 GiB 會停。
   3. **課程網站 Gateway**：探測 `127.0.0.1:18201` 的 5 條唯讀健康路徑（含 `Host: 127.0.0.1:18201` 標頭，對應 `course-site` 預期狀態碼 200／403）。
   4. **IMAP producer 與 backup**：唯讀檢查 `/Volumes/JCV-Projects/runtime/imap-producer/data` 與 `logs/launches` 的最新 run 收據時間（超過 60 小時告警）、排程連續 `STOP`（>= 2 次告警）、`site/status.json` 是否 `stale`（`IMAP_DEADLINE_MISSED`），以及 `tw.jcv.imap-backup` 的 `last exit code`。
@@ -332,7 +332,7 @@ launchctl print "gui/$UID_NUM/com.jiucai.mac-disk-watch" | grep -E 'state =|last
 
 ## 排除清單與設定維護
 
-`config.json` 依據 `PRODUCTION-INVENTORY.json` 收錄 26 個現役正式 JCV 排程；以下項目刻意排除（詳見 `config.json` 的 `excluded_notes`）：
+`config.json` 依據 `PRODUCTION-INVENTORY.json` 收錄 29 個現役正式 JCV 排程；以下項目刻意排除（詳見 `config.json` 的 `excluded_notes`）：
 
 - `com.jcv.intraday.watch-2344`：未載入（`loaded=false`）且指向舊內碟 `~/app/test`。
 - `local.jcv.podcast-weekly-market`：與正式版 `jcv-podcast-weekly-market` 重疊的舊排程。
@@ -607,42 +607,56 @@ PY
 
 ## 巡檢看門狗（deadman）安裝、讀回與退回（JO-60）
 
-> **注意**：`local.jcv.prod-watch-deadman` 是新的常駐排程，**須本人點頭同意才安裝與載入**。未獲同意前只合併程式與範本檔，不載入 plist。`ops_prod_check.py` 的 `manual-installs` 已將 `deadman` 列為選裝元件（`deadman.py` 與 plist 皆不存在時顯示不適用）。
+> **注意**：`local.jcv.prod-watch-deadman` 是新的常駐排程，**本人 2026-12-26 同意安裝**。`ops_prod_check.py` 的 `manual-installs` 已將 `deadman` 列為選裝元件（`deadman.py` 與 plist 皆不存在時顯示不適用）。
 
 ### 行為與隔離界線
 
 - 安裝在內碟 `$HOME/.local/libexec/jcv/deadman.py`（權限 `0755`），由 `/usr/bin/python3 -I -B` 每 900 秒執行（`RunAtLoad = true`）。
 - **不 import `prod_watch.py` 或 `produce_check.py`，也不讀外接碟 `/Volumes/JCV-Projects`**，避免主巡檢壞掉或外接碟卸載時跟著失效。
-- 讀取 `~/Library/Logs/jiucai-disk-watch/latest.json` 的 `at_utc`：檔案不存在、損壞、時間在未來超過 5 分鐘、或超過 45 分鐘未更新時發一則 Telegram；恢復時發一則「巡檢恢復」。同一次停擺只發一則，送失敗下一輪補送。**例外**：狀態檔寫不進去時不送恢復通知，停擺僅在台北時間 09:00–09:14 那輪提醒一次（該輪送失敗或落在開機／睡醒 20 分鐘內則順延至隔天）；排查請看 `deadman.log` 的 `state_error: STATE_WRITE_FAILED`。
+- 讀取 `~/Library/Logs/jiucai-disk-watch/latest.json` 的 `at_utc`：檔案不存在、損壞、時間在未來超過 5 分鐘、或超過 45 分鐘未更新時發一則 Telegram；恢復時發一則「巡檢恢復」。同一次停擺只發一則，送失敗下一輪補送。**例外**：狀態檔寫不進去時不送恢復通知；停擺且不在開機／睡醒 20 分鐘內時，訊息附註「（狀態檔寫不進去，可能是內碟滿了）」，若為超時未更新（`stale`）會在剛超過門檻的 20 分鐘內（距最後一次巡檢超過 45 分鐘且不超過 65 分鐘）提醒（排程間隔約 900–909 秒，最多可能收到兩則），並於每天台北時間 09:00–09:14 那輪再提醒一次；若檔案不存在、損壞或時間在未來，則照舊僅在台北時間 09:00–09:14 那輪提醒（該輪送失敗或落在開機／睡醒 20 分鐘內則順延至隔天）；排查請看 `deadman.log` 的 `state_error: STATE_WRITE_FAILED`。
 - 剛開機（`kern.boottime`）或剛睡醒（`kern.waketime`）20 分鐘內不發。Telegram 憑證沿用 `~/.config/jcv/portfolio-dashboard/portfolio-runtime.env`，錯誤訊息與狀態檔不帶 token 或 chat id。狀態檔存於 `~/Library/Logs/jcv-prod-watch-deadman/state.json`（權限 `0600`，寫暫存再改名）。
 
-### 安裝步驟（本人點頭後執行）
+### 安裝步驟
+
+依序執行以下四步（直接貼入互動式 zsh 即可，指令塊內不含 `#` 註解）：
+
+0. 從自動換版完成的 commit 取檔（讀取 `prod-watch/current` 指到的 `<SHA>`，不讀工作資料夾當下的 HEAD），取出 `deadman.py`、`test_deadman.py`、`local.jcv.prod-watch-deadman.plist` 到暫存資料夾（結束時自動刪除）。
+1. 跑離線測試（只用本機假伺服器，不碰正式機）。
+2. 安裝到內碟 `$HOME/.local/libexec/jcv/deadman.py` 並先做唯讀檢查。
+3. 產生並驗證 plist，再載入排程。
 
 ```sh
-OPS_REPO=/Volumes/JCV-Projects/app/jcv-ops
-DEST="$HOME/.local/libexec/jcv"
-LOG_DIR="$HOME/Library/Logs/jcv-prod-watch-deadman"
-PLIST="$HOME/Library/LaunchAgents/local.jcv.prod-watch-deadman.plist"
+(
+  set -eu
+  OPS_REPO=/Volumes/JCV-Projects/app/jcv-ops
+  DEST="$HOME/.local/libexec/jcv"
+  LOG_DIR="$HOME/Library/Logs/jcv-prod-watch-deadman"
+  PLIST="$HOME/Library/LaunchAgents/local.jcv.prod-watch-deadman.plist"
 
-# 0. 確認安裝來源在已合併的 main commit（非舊版或未合併分支）
-COMMIT=$(git -C "$OPS_REPO" rev-parse HEAD)
-git -C "$OPS_REPO" branch --contains "$COMMIT" | grep -q 'main' && echo ON_MAIN
-test -f "$OPS_REPO/macmini/prod-watch/deadman.py"
+  CUR=$(readlink /Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/current)
+  SHA=$(basename "$CUR")
+  : "${SHA:?找不到 prod-watch/current 指向的 commit SHA}"
+  git -C "$OPS_REPO" cat-file -e "${SHA}^{commit}" 2>/dev/null || git -C "$OPS_REPO" fetch --quiet origin main
+  git -C "$OPS_REPO" rev-parse --verify "${SHA}^{commit}" >/dev/null
+  echo "SOURCE_SHA=$SHA"
+  STAGE=$(mktemp -d /private/tmp/deadman-install.XXXXXX)
+  trap 'chmod -R u+w "$STAGE" 2>/dev/null || true; rm -rf "$STAGE"' EXIT
+  git -C "$OPS_REPO" show "$SHA:macmini/prod-watch/deadman.py" > "$STAGE/deadman.py"
+  git -C "$OPS_REPO" show "$SHA:macmini/prod-watch/test_deadman.py" > "$STAGE/test_deadman.py"
+  git -C "$OPS_REPO" show "$SHA:macmini/prod-watch/local.jcv.prod-watch-deadman.plist" > "$STAGE/local.jcv.prod-watch-deadman.plist"
 
-# 1. 離線測試（只用本機假伺服器，不碰正式機）
-/usr/bin/python3 -I -B "$OPS_REPO/macmini/prod-watch/test_deadman.py" -v
+  TMPDIR="$STAGE" /usr/bin/python3 -I -B "$STAGE/test_deadman.py" -v
 
-# 2. 安裝到內碟並先做唯讀檢查
-mkdir -p "$DEST" "$LOG_DIR"
-chmod 0755 "$DEST"
-chmod 0700 "$LOG_DIR"
-install -m 0755 "$OPS_REPO/macmini/prod-watch/deadman.py" "$DEST/deadman.py"
-/usr/bin/python3 -I -B "$DEST/deadman.py" --check-only
+  mkdir -p "$DEST" "$LOG_DIR" "$(dirname "$PLIST")"
+  chmod 0755 "$DEST"
+  chmod 0700 "$LOG_DIR"
+  install -m 0755 "$STAGE/deadman.py" "$DEST/deadman.py"
+  /usr/bin/python3 -I -B "$DEST/deadman.py" --check-only
 
-# 3. 產生並驗證 plist，再載入排程
-sed "s|__HOME__|$HOME|g" "$OPS_REPO/macmini/prod-watch/local.jcv.prod-watch-deadman.plist" > "$PLIST"
-plutil -lint "$PLIST"
-launchctl bootstrap "gui/$(id -u)" "$PLIST"
+  sed "s|__HOME__|$HOME|g" "$STAGE/local.jcv.prod-watch-deadman.plist" > "$PLIST"
+  plutil -lint "$PLIST"
+  launchctl bootstrap "gui/$(id -u)" "$PLIST"
+)
 ```
 
 ### 讀回驗證
