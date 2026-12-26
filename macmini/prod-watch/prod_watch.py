@@ -230,7 +230,7 @@ def _run_scan(fn, seconds, **args):
         args["deadline"] = max(0, seconds)
     payload = json.dumps(args).encode("ascii")
     try:
-        if fn in (sample_caches, _growth_watch, _scan_repo_roots, _temp_pass, _auto_clean):
+        if fn in (sample_caches, _growth_watch, _scan_repo_roots, _temp_pass, _auto_clean, _band_scan):
             with tempfile.TemporaryFile() as shared:
                 shared.write(bytes(_SCAN_SLOT_BYTES))
                 shared.flush()
@@ -5094,9 +5094,8 @@ def _band_scan(bundle, seen, now):
     mod = runpy.run_path(str(Path(WORKER_SCRIPT).with_name("band_check.py")))
     try:
         if seen is None:
-            full = mod["full_bands"](bundle)
-            return {"full": full, "total": len(full)}
-        return mod["scan"](bundle, seen, now)
+            return {"full": mod["full_bands"](bundle)}
+        return mod["scan"](bundle, seen, now, on_bad=lambda items: _checkpoint({"bad": items}))
     except OSError as exc:
         raise ValueError(f"{type(exc).__name__}: {exc.strerror or exc}") from None
 
@@ -5106,22 +5105,24 @@ def _load_band_state(path):
     try:
         doc = read_regular_json(path, max_bytes=32 * 1024 * 1024)
     except FileNotFoundError:
-        return empty, False
-    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
-        return empty, True
+        return empty, "ok"
+    except OSError as exc:
+        return empty, f"read_error:{type(exc).__name__}"
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return empty, "corrupt"
     if not isinstance(doc, dict) or doc.get("schema") != BAND_STATE_SCHEMA:
-        return empty, True
+        return empty, "corrupt"
     bundles, ped = doc.get("bundles"), doc.get("pending_error_day", {})
     if not isinstance(bundles, dict) or not isinstance(ped, dict) or not all(
         isinstance(k, str) and isinstance(v, str) for k, v in ped.items()
     ):
-        return empty, True
+        return empty, "corrupt"
     for key, e in bundles.items():
         if not (isinstance(key, str) and isinstance(e, dict)
                 and all(isinstance(e.get(f), list) and all(isinstance(x, str) for x in e[f]) for f in ("seen", "bad", "told"))
                 and all(e.get(f) is None or isinstance(e.get(f), str) for f in ("day", "error_day"))):
-            return empty, True
-    return {"schema": BAND_STATE_SCHEMA, "bundles": bundles, "pending_error_day": ped}, False
+            return empty, "corrupt"
+    return {"schema": BAND_STATE_SCHEMA, "bundles": bundles, "pending_error_day": ped}, "ok"
 
 
 def _band_watch(config, state_dir, now, check_only, no_notify, dispatch):
@@ -5139,16 +5140,17 @@ def _band_watch(config, state_dir, now, check_only, no_notify, dispatch):
     report = {"path": str(state_path), "bundles": {}}
     if cfg_error:
         report["config_error"] = cfg_error
-    state, corrupt = _load_band_state(state_path)
+    state, load_status = _load_band_state(state_path)
+    if load_status.startswith("read_error:"):
+        return {**report, "error": f"bands.json 暫時讀不到（{load_status.split(':', 1)[1]}）"}
+    corrupt = load_status == "corrupt"
     if corrupt and not check_only:
         if now_tw.hour < 7:
-            report["error"] = "狀態檔壞掉，待 07:00 重建基準"
-            return report
+            return {**report, "error": "狀態檔壞掉，待 07:00 重建基準"}
         try:
             os.replace(state_path, state_path.with_name(f"bands.{time.time_ns()}.bad"))
         except OSError as exc:
-            report["state_error"] = f"無法封存壞狀態檔（{type(exc).__name__}）"
-            return report
+            return {**report, "state_error": f"無法封存壞狀態檔（{type(exc).__name__}）"}
 
     def save():
         if check_only:
@@ -5162,32 +5164,31 @@ def _band_watch(config, state_dir, now, check_only, no_notify, dispatch):
             return False
 
     def send(text):
-        if check_only or no_notify:
-            return False
         try:
-            delivered, status = dispatch(text)
-            return bool(delivered and status == "sent")
+            return not (check_only or no_notify) and (lambda d, s: bool(d and s == "sent"))(*dispatch(text))
         except Exception:
             return False
 
     for bpath in bundles:
         bname, entry = Path(bpath).name.removesuffix(".sparsebundle"), state["bundles"].get(bpath)
-        err, total, save_ok = None, (len(entry["seen"]) if entry else None), True
+        err, save_ok = None, True
         if entry is None and (check_only or now_tw.hour >= 7):
             try:
                 res = _run_scan(_band_scan, BAND_SCAN_SECONDS, bundle=bpath, seen=None, now=now)
-                entry = {"seen": res["full"], "bad": [], "told": [], "day": today,
-                         "error_day": state["pending_error_day"].pop(bpath, None)}
+                entry = {"seen": res["full"], "bad": [], "told": [], "day": today, "error_day": state["pending_error_day"].get(bpath)}
                 state["bundles"][bpath] = entry
-                total, save_ok = res["total"], save()
-                if not check_only and save_ok:
-                    send(f"{'外接碟檢查紀錄壞掉，重新建立基準' if corrupt else '外接碟檢查建立基準'}：{bname} {total} 段")
+                save_ok = save()
+                if not save_ok:
+                    state["bundles"].pop(bpath, None)
+                    entry = None
+                elif not check_only:
+                    state["pending_error_day"].pop(bpath, None)
+                    send(f"{'外接碟檢查紀錄壞掉，重新建立基準' if corrupt else '外接碟檢查建立基準'}：{bname} {len(entry['seen'])} 段")
             except _ScanFailed as exc:
                 err = "逾時" if exc.timed_out else str(exc)
         elif entry is not None and (check_only or (now_tw.hour >= 7 and entry.get("day") != today)):
             try:
                 res = _run_scan(_band_scan, BAND_SCAN_SECONDS, bundle=bpath, seen=entry["seen"], now=now)
-                total = res["total"]
                 entry["seen"] = sorted(set(entry["seen"]) | set(res["good"]) | set(res["bad"]))
                 entry["bad"] = sorted(set(entry["bad"]) | set(res["bad"]))
                 if res["unchecked"]:
@@ -5198,6 +5199,10 @@ def _band_watch(config, state_dir, now, check_only, no_notify, dispatch):
                 save_ok = save()
             except _ScanFailed as exc:
                 err = "逾時" if exc.timed_out else str(exc)
+                pb = [x for x in (exc.partial.get("bad") if isinstance(exc.partial, dict) and isinstance(exc.partial.get("bad"), list) else ()) if isinstance(x, str)]
+                if pb:
+                    entry["seen"], entry["bad"] = sorted(set(entry["seen"]) | set(pb)), sorted(set(entry["bad"]) | set(pb))
+                    save_ok = save()
         if not check_only and not no_notify and save_ok and entry is not None:
             unsent = sorted(set(entry["bad"]) - set(entry["told"]))
             if unsent and save() and send(
@@ -5212,7 +5217,7 @@ def _band_watch(config, state_dir, now, check_only, no_notify, dispatch):
             ):
                 (entry if entry is not None else state["pending_error_day"])["error_day" if entry is not None else bpath] = today
                 save()
-        report["bundles"][bname] = {"total": total, "bad_count": len(entry["bad"]) if entry else 0,
+        report["bundles"][bname] = {"seen_count": len(entry["seen"]) if entry else 0, "bad_count": len(entry["bad"]) if entry else 0,
                                     "day": entry.get("day") if entry else None, "error": err}
     return report
 

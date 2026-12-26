@@ -5576,11 +5576,17 @@ class BandCheckTests(InProcessScanTests):
         self.assertEqual(self._read_bands()["bundles"][str(self.bundle_a)]["bad"], ["b1"])
         self.assertEqual(self._read_bands()["bundles"][str(self.bundle_a)]["told"], [])
 
+        # m7: same day cached retry (no scan) while save fails must NOT send
+        with mock.patch.object(PW, "_save_json_state", side_effect=fail_bands_save), \
+             mock.patch.object(PW, "_band_scan", side_effect=AssertionError("should not rescan same day")):
+            self._run(self._tw(28, 7, 30))
+        self.assertEqual(self.sent_messages, [])
+
         # Next round delivery succeeds -> told recorded, subsequent round silent
-        self._run(self._tw(28, 7, 35))
+        self._run(self._tw(28, 7, 45))
         self.assertEqual(len(self.sent_messages), 1)
         self.assertEqual(self._read_bands()["bundles"][str(self.bundle_a)]["told"], ["b1"])
-        self._run(self._tw(28, 7, 50))
+        self._run(self._tw(28, 8, 0))
         self.assertEqual(len(self.sent_messages), 1)
 
     def test_bundle_isolation_and_noon_error_once_per_day(self):
@@ -5621,8 +5627,8 @@ class BandCheckTests(InProcessScanTests):
         self._run(self._tw(27, 7, 5))
         saved = self._read_bands()
         self.assertEqual(saved["bundles"][str(self.bundle_a)]["seen"], ["1a"])
-        state, corrupt = PW._load_band_state(self.state_dir / "bands.json")
-        self.assertFalse(corrupt)
+        state, status = PW._load_band_state(self.state_dir / "bands.json")
+        self.assertEqual(status, "ok")
         self.assertEqual(state["bundles"][str(self.bundle_a)]["seen"], ["1a"])
 
     def test_immature_bands_deferred_to_next_day(self):
@@ -5754,10 +5760,129 @@ class BandCheckTests(InProcessScanTests):
     def test_invalid_config_falls_back_to_default_with_report_error(self):
         cfg_bad = dict(self.cfg)
         cfg_bad["band_check"] = {"bundles": "not-a-list"}
-        with mock.patch.object(PW, "_band_scan", return_value={"full": [], "total": 0}) as scan_mock:
+        with mock.patch.object(PW, "_band_scan", return_value={"full": []}) as scan_mock:
             rep = PW._band_watch(cfg_bad, self.state_dir, self._tw(27, 7, 5), True, False, lambda t: (True, "sent"))
         self.assertIn("config_error", rep)
         self.assertEqual([c.kwargs["bundle"] for c in scan_mock.call_args_list], list(PW.BAND_DEFAULT_BUNDLES))
+
+    def test_m1_real_subprocess_timeout_saves_and_notifies_partial_bad(self):
+        import shutil
+        rel = self.root / "rel"
+        rel.mkdir()
+        shutil.copy2(HERE / "prod_watch.py", rel / "prod_watch.py")
+        bc_src = (HERE / "band_check.py").read_text(encoding="utf-8")
+        bc_hook = (
+            "\n_real_pread_exact = _pread_exact\n"
+            "_reads = 0\n"
+            "def _pread_exact(fd, length, offset):\n"
+            "    global _reads\n"
+            "    _reads += 1\n"
+            "    if _reads >= 2:\n"
+            "        time.sleep(10)\n"
+            "    return _real_pread_exact(fd, length, offset)\n"
+        )
+        (rel / "band_check.py").write_text(bc_src + bc_hook, encoding="utf-8")
+        spec = importlib.util.spec_from_file_location("rel_pw_m1", str(rel / "prod_watch.py"))
+        rel_pw = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rel_pw)
+        rel_pw.BAND_SCAN_SECONDS = 0.5
+        rel_pw.SCAN_GRACE_SECONDS = 0.5
+
+        old_mtime = self._tw(26, 12, 0).timestamp()
+        self._write_band(self.bundle_a, "00", zero_tail=0, mtime=old_mtime)
+        cfg = {"band_check": {"bundles": [str(self.bundle_a)]}}
+        sent = []
+        dispatch = lambda text: (sent.append(text) or True, "sent")
+        rel_pw._band_watch(cfg, self.state_dir, self._tw(27, 7, 5), False, False, dispatch)
+        sent.clear()
+
+        self._write_band(self.bundle_a, "aa", zero_tail=16384, mtime=old_mtime)
+        self._write_band(self.bundle_a, "bb", zero_tail=0, mtime=old_mtime)
+        rep1 = rel_pw._band_watch(cfg, self.state_dir, self._tw(28, 7, 5), False, False, dispatch)
+        self.assertEqual(rep1["bundles"]["JCV-Projects"]["error"], "逾時")
+        self.assertEqual(len(sent), 1)
+        self.assertIn("aa", sent[0])
+        saved = self._read_bands()["bundles"][str(self.bundle_a)]
+        self.assertEqual(saved["day"], "2026-12-27")
+        self.assertIn("aa", saved["seen"])
+        self.assertIn("aa", saved["bad"])
+        self.assertIn("aa", saved["told"])
+
+        # Next round: aa is NOT re-sent even though bb times out again
+        rel_pw._band_watch(cfg, self.state_dir, self._tw(28, 7, 20), False, False, dispatch)
+        self.assertEqual(len(sent), 1)
+
+    def test_m1_baseline_save_failure_reverts_in_memory_state(self):
+        old_mtime = self._tw(26, 12, 0).timestamp()
+        self._write_band(self.bundle_a, "a0", zero_tail=0, mtime=old_mtime)
+        self._write_band(self.bundle_b, "b0", zero_tail=0, mtime=old_mtime)
+        orig_save = PW._save_json_state
+        calls = {"n": 0}
+
+        def fail_first_save(path, state, indent=None):
+            if Path(path).name == "bands.json":
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise OSError(28, "disk full")
+            return orig_save(path, state, indent=indent)
+
+        with mock.patch.object(PW, "_save_json_state", side_effect=fail_first_save):
+            self._run(self._tw(27, 7, 5))
+        saved1 = self._read_bands()["bundles"]
+        self.assertNotIn(str(self.bundle_a), saved1)
+        self.assertIn(str(self.bundle_b), saved1)
+        self.assertEqual(len(self.sent_messages), 1)
+        self.assertIn("JCV-Archive", self.sent_messages[0])
+
+        # Next round: bundle A builds baseline and sends its baseline message
+        self._run(self._tw(27, 7, 20))
+        saved2 = self._read_bands()["bundles"]
+        self.assertIn(str(self.bundle_a), saved2)
+        self.assertEqual(len(self.sent_messages), 2)
+        self.assertIn("JCV-Projects", self.sent_messages[1])
+
+    def test_m3_state_read_oserror_does_not_rename_or_rebaseline(self):
+        old_mtime = self._tw(26, 12, 0).timestamp()
+        self._write_band(self.bundle_a, "a0", zero_tail=0, mtime=old_mtime)
+        self.cfg["band_check"] = {"bundles": [str(self.bundle_a)]}
+        self._run(self._tw(27, 7, 5))
+        before = (self.state_dir / "bands.json").read_text(encoding="utf-8")
+        self.sent_messages.clear()
+
+        orig_read = PW.read_regular_json
+
+        def fail_bands_read(path, max_bytes=2 * 1024 * 1024):
+            if Path(path).name == "bands.json":
+                raise PermissionError(13, "denied")
+            return orig_read(path, max_bytes=max_bytes)
+
+        with mock.patch.object(PW, "read_regular_json", side_effect=fail_bands_read), \
+             mock.patch.object(PW, "_band_scan", side_effect=AssertionError("should not scan on read error")):
+            r = self._run(self._tw(28, 7, 5))
+        self.assertIn("暫時讀不到", r["band_check"]["error"])
+        self.assertEqual(list(self.state_dir.glob("bands.*.bad")), [])
+        self.assertEqual((self.state_dir / "bands.json").read_text(encoding="utf-8"), before)
+        self.assertEqual(self.sent_messages, [])
+
+        # Next round without error resumes normally
+        r_ok = self._run(self._tw(28, 7, 20))
+        self.assertNotIn("error", r_ok["band_check"])
+        self.assertEqual(r_ok["band_check"]["bundles"]["JCV-Projects"]["day"], "2026-12-28")
+
+    def test_m6_report_uses_seen_count_consistently(self):
+        old_mtime = self._tw(26, 12, 0).timestamp()
+        self._write_band(self.bundle_a, "a0", zero_tail=0, mtime=old_mtime)
+        self._write_band(self.bundle_a, "a1", zero_tail=0, mtime=old_mtime)
+        self.cfg["band_check"] = {"bundles": [str(self.bundle_a)]}
+        self._run(self._tw(27, 7, 5))
+
+        self._write_band(self.bundle_a, "b0", size=self.BAND_BYTES - 4096, zero_tail=0, mtime=old_mtime)
+        r_scan = self._run(self._tw(28, 7, 5))
+        r_cached = self._run(self._tw(28, 7, 20))
+        for res in (r_scan, r_cached):
+            info = res["band_check"]["bundles"]["JCV-Projects"]
+            self.assertNotIn("total", info)
+            self.assertEqual(info["seen_count"], 2)
 
 
 if __name__ == "__main__":

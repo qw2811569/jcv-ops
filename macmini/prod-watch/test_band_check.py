@@ -79,6 +79,44 @@ class BandCheckUnitTests(unittest.TestCase):
         pread_mock.assert_not_called()
         self.assertEqual(full, ["1a", "1b"])
 
+    def test_full_bands_propagates_stat_oserror(self):
+        bundle = self.root / "JCV-Projects.sparsebundle"
+        write_band(bundle, "aa", size=BAND_BYTES, zero_tail=0, mtime=self.old_mtime)
+
+        class BadEntry:
+            name = "aa"
+            def stat(self, follow_symlinks=False):
+                raise OSError(5, "EIO")
+
+        class MissingEntry:
+            name = "bb"
+            def stat(self, follow_symlinks=False):
+                raise FileNotFoundError(2, "gone")
+
+        class FakeScandir:
+            def __init__(self, entries):
+                self._entries = entries
+            def __enter__(self):
+                return iter(self._entries)
+            def __exit__(self, *args):
+                return False
+
+        with mock.patch.object(os, "scandir", return_value=FakeScandir([BadEntry()])):
+            with self.assertRaises(OSError):
+                bc.full_bands(str(bundle))
+        with mock.patch.object(os, "scandir", return_value=FakeScandir([MissingEntry()])):
+            self.assertEqual(bc.full_bands(str(bundle)), [])
+
+    def test_scan_calls_on_bad_callback_incrementally(self):
+        bundle = self.root / "JCV-Projects.sparsebundle"
+        write_band(bundle, "a0", size=BAND_BYTES, zero_tail=16384, mtime=self.old_mtime)
+        write_band(bundle, "b0", size=BAND_BYTES, zero_tail=0, mtime=self.old_mtime)
+        write_band(bundle, "c0", size=BAND_BYTES, zero_tail=16384, mtime=self.old_mtime)
+        seen_snapshots = []
+        res = bc.scan(str(bundle), seen=[], now=self.now, on_bad=lambda items: seen_snapshots.append(items))
+        self.assertEqual(res["bad"], ["a0", "c0"])
+        self.assertEqual(seen_snapshots, [["a0"], ["a0", "c0"]])
+
     def test_tail_threshold_boundaries_and_seen_skipped(self):
         bundle = self.root / "JCV-Projects.sparsebundle"
         write_band(bundle, "a0", size=BAND_BYTES, zero_tail=0, mtime=self.old_mtime)

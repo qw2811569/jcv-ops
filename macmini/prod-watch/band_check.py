@@ -130,7 +130,7 @@ def full_bands(bundle: str) -> list:
                     continue
                 try:
                     st = entry.stat(follow_symlinks=False)
-                except OSError:
+                except FileNotFoundError:
                     continue
                 if stat.S_ISREG(st.st_mode) and st.st_size >= BAND_BYTES:
                     found.append(entry.name)
@@ -140,7 +140,7 @@ def full_bands(bundle: str) -> list:
         os.close(bands_fd)
 
 
-def scan(bundle: str, seen, now=None) -> dict:
+def scan(bundle: str, seen, now=None, on_bad=None) -> dict:
     """Scan one sparsebundle for unseen full/aged bands with >= 4 KiB trailing zeros.
 
     Returns {"good": [...], "bad": [...], "unchecked": [{"band": ..., "reason": ...}], "total": int}.
@@ -197,6 +197,8 @@ def scan(bundle: str, seen, now=None) -> dict:
             trailing_zeros = len(tail) - len(tail.rstrip(b"\x00"))
             if trailing_zeros >= ZERO_TAIL_THRESHOLD:
                 bad.append(bname)
+                if on_bad is not None:
+                    on_bad(list(bad))
             else:
                 good.append(bname)
 
