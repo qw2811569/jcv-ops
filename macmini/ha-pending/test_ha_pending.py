@@ -616,6 +616,12 @@ class ProdCheckTests(unittest.TestCase):
             "repos": [{"repo": repo, "argv": argv} for repo, argv in repos.items()],
         }), encoding="utf-8")
 
+    def _configure_repos(self, repos):
+        self.config.write_text(json.dumps({
+            "schema": "jcv.ha-pending.prod-checks/v1",
+            "repos": repos,
+        }, ensure_ascii=False), encoding="utf-8")
+
     def _cli(self, *flags):
         argv = ["--inbox", str(self.inbox), "--prod-checks", str(self.config)]
         if (
@@ -1445,6 +1451,367 @@ class ProdCheckTests(unittest.TestCase):
             out_exc = self._cli("--now", now_flag)
         self.assertIn("prod-watch｜告警狀態檔｜讀不到", out_exc)
         self.assertIn("重要待裁項目", out_exc)
+
+    def test_paused_items_excluded_from_abnormal_and_counted_in_summary(self):
+        payload = self._payload("ok", "stale", "log_error", "empty")
+        self._configure_repos([{
+            "repo": "demo",
+            "argv": self._script(f"print(json.dumps({payload!r}))"),
+            "paused": {
+                "items": ["item-2", "item-1"],
+                "reason": "續期中，1/1 起不產新的",
+                "until": "2027-04-01",
+            },
+        }])
+        text = self._cli()
+        lines = text.splitlines()
+        expected_paused_line = "已暫停 2 項（續期中，1/1 起不產新的；到 2027-04-01）：demo｜範例1、範例2"
+        expected_summary_line = "正式機 4 項：異常 1、正常 1；已暫停 2；檢查失敗 0 個 repo、尚未提供 0 個 repo"
+        self.assertIn("demo｜範例3｜空白", text)
+        self.assertNotIn("範例1｜過期", text)
+        self.assertNotIn("範例2｜log 有錯", text)
+        self.assertIn(expected_paused_line, lines)
+        self.assertIn(expected_summary_line, lines)
+        self.assertLess(lines.index(expected_paused_line), lines.index(expected_summary_line))
+
+        report = self._report()
+        result = report["repos"][0]
+        self.assertEqual(result["status"], "abnormal")
+        self.assertEqual((result["total"], result["abnormal"]), (4, 1))
+        self.assertEqual(result["paused"], ["item-1", "item-2"])
+        self.assertEqual([item["status"] for item in result["items"]], ["ok", "stale", "log_error", "empty"])
+        rendered = hp.format_prod_checks(report).splitlines()
+        self.assertIn(expected_paused_line, rendered)
+        self.assertIn(expected_summary_line, rendered)
+        self.assertLess(rendered.index(expected_paused_line), rendered.index(expected_summary_line))
+
+        # Reason must pass through _prod_text (redact secrets/URL query params, collapse newlines).
+        self._configure_repos([{
+            "repo": "demo",
+            "argv": self._script(f"print(json.dumps({payload!r}))"),
+            "paused": {
+                "items": ["item-1"],
+                "reason": "token=secret123 https://example.com/a?k=hidden\n換行",
+                "until": "2027-04-01",
+            },
+        }])
+        for output in (self._cli(), self._cli("--json")):
+            self.assertNotIn("secret123", output)
+            self.assertNotIn("k=hidden", output)
+            self.assertIn("[REDACTED]", output)
+            self.assertIn("https://example.com/a", output)
+        paused_line = [ln for ln in self._cli().splitlines() if ln.startswith("已暫停 ")][0]
+        self.assertEqual(
+            paused_line,
+            "已暫停 1 項（token=[REDACTED] https://example.com/a 換行；到 2027-04-01）：demo｜範例1",
+        )
+
+    def test_paused_covers_all_prod_statuses_including_ok_and_grid_waiting(self):
+        statuses = list(hp.PROD_STATUS)
+        paused_ids = [f"item-{i}" for i in range(len(statuses))]
+        expected_names = "、".join(f"範例{i}" for i in range(len(statuses)))
+
+        # All PROD_STATUS paused + 1 active ok.
+        payload_ok = self._payload(*(statuses + ["ok"]))
+        self._configure_repos([{
+            "repo": "demo",
+            "argv": self._script(f"print(json.dumps({payload_ok!r}))"),
+            "paused": {"items": paused_ids, "reason": "全部狀態暫停", "until": "2027-04-01"},
+        }])
+        result = self._report()["repos"][0]
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual((result["total"], result["abnormal"]), (len(statuses) + 1, 0))
+        self.assertEqual(result["paused"], paused_ids)
+        self.assertEqual([item["status"] for item in result["items"]], statuses + ["ok"])
+        text = self._cli()
+        self.assertTrue(
+            text.startswith(
+                f"正式機 1 項全部正常\n已暫停 {len(statuses)} 項（全部狀態暫停；到 2027-04-01）：demo｜{expected_names}\n"
+            ),
+            text,
+        )
+
+        # All PROD_STATUS paused + 1 active stale.
+        payload_stale = self._payload(*(statuses + ["stale"]))
+        self._configure_repos([{
+            "repo": "demo",
+            "argv": self._script(f"print(json.dumps({payload_stale!r}))"),
+            "paused": {"items": paused_ids, "reason": "全部狀態暫停", "until": "2027-04-01"},
+        }])
+        text_stale = self._cli()
+        self.assertIn(f"demo｜範例{len(statuses)}｜過期", text_stale)
+        self.assertIn(
+            f"正式機 {len(statuses) + 1} 項：異常 1、正常 0；已暫停 {len(statuses)}；檢查失敗 0 個 repo、尚未提供 0 個 repo",
+            text_stale,
+        )
+
+        # Pausing GRID_WAITING (not_due / undefined) items excludes them from 待判定 and detail lines.
+        pod_payload = self._payload("ok")
+        pod_payload["repo"] = "jcv-podcast"
+        pod_payload["items"][0]["id"] = "postclose"
+        self._configure_repos([{
+            "repo": "jcv-podcast",
+            "argv": self._script(f"print(json.dumps({pod_payload!r}))"),
+            "paused": {
+                "items": ["grid-ep83-1", "grid-ep83-6"],
+                "reason": "停產中",
+                "until": "2027-04-01",
+            },
+        }])
+        path = self.root / "grid-paused.json"
+        cells = {
+            str(i): dict(
+                name=f"產出{i}",
+                status="not_due",
+                path=f"ep83/{i}.json",
+                produced_at=None,
+                deadline="2026-12-23T18:30:00+08:00",
+                reason=None,
+            )
+            for i in range(1, 19)
+        }
+        cells["6"].update(status="undefined", reason="有檔案，時間無法確認")
+        grid = {
+            "schema": "jcv.podcast-grid/v1",
+            "checked_at": datetime.now(TZ_TAIPEI).isoformat(),
+            "episodes": {"ep83": {"cells": cells}},
+        }
+        path.write_text(json.dumps(grid), encoding="utf-8")
+        with mock.patch.object(hp, "PODCAST_GRID", path):
+            pod_text = self._cli()
+            self.assertNotIn("EP83 產出1｜未到期", pod_text)
+            self.assertNotIn("EP83 產出6｜待判定", pod_text)
+            self.assertIn("已暫停 2 項（停產中；到 2027-04-01）：jcv-podcast｜EP83 產出1、EP83 產出6", pod_text)
+            self.assertIn("正式機 19 項：異常 0、正常 1；待判定 16；已暫停 2；檢查失敗 0 個 repo、尚未提供 0 個 repo", pod_text)
+            pod_res = self._report()["repos"][0]
+            self.assertEqual(pod_res["paused"], ["grid-ep83-1", "grid-ep83-6"])
+            self.assertEqual((pod_res["status"], pod_res["total"], pod_res["abnormal"]), ("pending", 19, 0))
+
+    def test_paused_with_all_other_items_ok(self):
+        payload = self._payload("ok", "ok", "stale", "empty")
+        self._configure_repos([{
+            "repo": "demo",
+            "argv": self._script(f"print(json.dumps({payload!r}))"),
+            "paused": {
+                "items": ["item-2", "item-3"],
+                "reason": "續期中，1/1 起不產新的",
+                "until": "2027-04-01",
+            },
+        }])
+        text = self._cli()
+        self.assertNotIn("## 正式機異常", text)
+        self.assertEqual(
+            text.splitlines()[:2],
+            [
+                "正式機 2 項全部正常",
+                "已暫停 2 項（續期中，1/1 起不產新的；到 2027-04-01）：demo｜範例2、範例3",
+            ],
+        )
+
+        # Two repos each with paused items and all remaining items normal.
+        payload_a = self._payload("ok", "stale")
+        payload_a["repo"] = "alpha"
+        payload_b = self._payload("ok", "empty")
+        payload_b["repo"] = "beta"
+        self._configure_repos([
+            {
+                "repo": "alpha",
+                "argv": self._script(f"print(json.dumps({payload_a!r}))"),
+                "paused": {"items": ["item-1"], "reason": "甲暫停", "until": "2027-04-01"},
+            },
+            {
+                "repo": "beta",
+                "argv": self._script(f"print(json.dumps({payload_b!r}))"),
+                "paused": {"items": ["item-1"], "reason": "乙暫停", "until": "2027-05-01"},
+            },
+        ])
+        text_two = self._cli()
+        self.assertNotIn("## 正式機異常", text_two)
+        self.assertEqual(
+            text_two.splitlines()[:3],
+            [
+                "正式機 2 項全部正常",
+                "已暫停 1 項（甲暫停；到 2027-04-01）：alpha｜範例1",
+                "已暫停 1 項（乙暫停；到 2027-05-01）：beta｜範例1",
+            ],
+        )
+
+    def test_paused_is_scoped_per_repo_with_same_item_id(self):
+        payload_a = self._payload("stale")
+        payload_a["repo"] = "alpha"
+        payload_b = self._payload("stale")
+        payload_b["repo"] = "beta"
+        self._configure_repos([
+            {
+                "repo": "alpha",
+                "argv": self._script(f"print(json.dumps({payload_a!r}))"),
+                "paused": {"items": ["item-0"], "reason": "只停 alpha", "until": "2027-04-01"},
+            },
+            {
+                "repo": "beta",
+                "argv": self._script(f"print(json.dumps({payload_b!r}))"),
+            },
+        ])
+        report = self._report()
+        alpha, beta = report["repos"]
+        self.assertEqual((alpha["status"], alpha["abnormal"], alpha["paused"]), ("ok", 0, ["item-0"]))
+        self.assertEqual((beta["status"], beta["abnormal"], beta["paused"]), ("abnormal", 1, []))
+        text = self._cli()
+        self.assertIn("beta｜範例0｜過期", text)
+        self.assertNotIn("alpha｜範例0｜過期", text)
+        self.assertIn("已暫停 1 項（只停 alpha；到 2027-04-01）：alpha｜範例0", text)
+        self.assertIn("正式機 2 項：異常 1、正常 0；已暫停 1；檢查失敗 0 個 repo、尚未提供 0 個 repo", text)
+
+    def test_paused_does_not_hide_check_failure(self):
+        payload = self._payload("stale")
+        cases = [
+            ("timeout", "time.sleep(10)", "逾時"),
+            ("bad_json", "print('not json')", "JSON"),
+            ("nonzero", f"print(json.dumps({payload!r}))\nsys.exit(3)", "結束碼 3"),
+        ]
+        for label, body, expected_reason in cases:
+            with self.subTest(case=label):
+                self._configure_repos([{
+                    "repo": "demo",
+                    "argv": self._script(body),
+                    "paused": {"items": ["item-0"], "reason": "暫停測試", "until": "2027-04-01"},
+                }])
+                timeout_patch = mock.patch.object(hp, "PROD_TIMEOUT", 0.3) if label == "timeout" else mock.patch.dict(os.environ)
+                with timeout_patch:
+                    text = self._cli()
+                    result = self._report()["repos"][0]
+                self.assertIn("demo 檢查失敗", text)
+                self.assertNotIn("已暫停", text)
+                self.assertEqual(result["status"], "failed")
+                self.assertIn(expected_reason, result["reason"])
+                self.assertEqual(result["paused"], [])
+
+    def test_paused_duplicate_id_with_podcast_grid_fails_repo(self):
+        pod_payload = self._payload("ok", "ok")
+        pod_payload["repo"] = "jcv-podcast"
+        pod_payload["items"][0]["id"] = "grid-error"
+        pod_payload["items"][1]["id"] = "postclose"
+        self._configure_repos([{
+            "repo": "jcv-podcast",
+            "argv": self._script(f"print(json.dumps({pod_payload!r}))"),
+            "paused": {"items": ["grid-error"], "reason": "暫停測試", "until": "2027-04-01"},
+        }])
+        missing_grid = self.root / "missing-grid.json"
+        with mock.patch.object(hp, "PODCAST_GRID", missing_grid):
+            text = self._cli()
+            result = self._report()["repos"][0]
+        self.assertIn("jcv-podcast 檢查失敗：暫停的項目 id 重複：grid-error", text)
+        self.assertIn("Podcast 產出驗收｜讀不到", text)
+        self.assertNotIn("已暫停", text)
+        self.assertNotIn("全部正常", text)
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["reason"], "暫停的項目 id 重複：grid-error")
+        self.assertEqual(result["paused"], [])
+        self.assertEqual((result["total"], result["abnormal"]), (3, 1))
+        self.assertNotIn("paused_reason", result)
+        self.assertNotIn("paused_until", result)
+
+    def test_paused_typo_only_counts_matched_items(self):
+        payload = self._payload("stale", "log_error", "ok")
+        # Partial match
+        self._configure_repos([{
+            "repo": "demo",
+            "argv": self._script(f"print(json.dumps({payload!r}))"),
+            "paused": {"items": ["item-0", "item-typo"], "reason": "部分對到", "until": "2027-04-01"},
+        }])
+        text_partial = self._cli()
+        self.assertIn("demo｜範例1｜log 有錯", text_partial)
+        self.assertNotIn("demo｜範例0｜過期", text_partial)
+        self.assertIn("已暫停 1 項（部分對到；到 2027-04-01）：demo｜範例0", text_partial)
+        self.assertIn("正式機 3 項：異常 1、正常 1；已暫停 1；檢查失敗 0 個 repo、尚未提供 0 個 repo", text_partial)
+        self.assertEqual(self._report()["repos"][0]["paused"], ["item-0"])
+
+        # Zero match
+        self._configure_repos([{
+            "repo": "demo",
+            "argv": self._script(f"print(json.dumps({payload!r}))"),
+            "paused": {"items": ["item-typo"], "reason": "完全沒對到", "until": "2027-04-01"},
+        }])
+        text_none = self._cli()
+        self.assertIn("demo｜範例0｜過期", text_none)
+        self.assertIn("demo｜範例1｜log 有錯", text_none)
+        self.assertNotIn("已暫停", text_none)
+        self.assertIn("正式機 3 項：異常 2、正常 1；檢查失敗 0 個 repo、尚未提供 0 個 repo", text_none)
+        self.assertEqual(self._report()["repos"][0]["paused"], [])
+
+    def test_paused_invalid_config_raises_config_error(self):
+        valid = {"items": ["item-0"], "reason": "理由", "until": "2027-04-01"}
+        bad_cases = [
+            # Not a dict
+            None, [], "item-0", 123, True,
+            # Wrong keys
+            {"reason": "理由", "until": "2027-04-01"},
+            {"items": ["item-0"], "until": "2027-04-01"},
+            {"items": ["item-0"], "reason": "理由"},
+            dict(valid, extra=1),
+            # Bad items
+            dict(valid, items="item-0"),
+            dict(valid, items={}),
+            dict(valid, items=[]),
+            dict(valid, items=[1]),
+            dict(valid, items=["item-0", None]),
+            dict(valid, items=[True]),
+            dict(valid, items=[""]),
+            dict(valid, items=["   "]),
+            # Bad reason
+            dict(valid, reason=None),
+            dict(valid, reason=123),
+            dict(valid, reason=[]),
+            dict(valid, reason=""),
+            dict(valid, reason="   "),
+            dict(valid, reason="\t\n"),
+            # Bad until
+            dict(valid, until=None),
+            dict(valid, until=20270401),
+            dict(valid, until="20270401"),
+            dict(valid, until="2027-W01-1"),
+            dict(valid, until="2027-4-1"),
+            dict(valid, until="2027/04/01"),
+            dict(valid, until="2027-04-01T00:00:00"),
+            dict(valid, until="2027-04-01 "),
+            dict(valid, until="2027-02-29"),
+            dict(valid, until="2027-04-31"),
+            dict(valid, until="2027-13-01"),
+            dict(valid, until="2027-00-10"),
+        ]
+        for bad in bad_cases:
+            with self.subTest(paused=bad):
+                self._configure_repos([{"repo": "demo", "argv": None, "paused": bad}])
+                self.assertIn("正式機檢查設定讀不到", self._cli())
+                report = self._report()
+                self.assertEqual(report["abnormal"], 1)
+                self.assertEqual(report["error"], "正式機檢查設定讀不到")
+
+    def test_without_paused_text_output_unchanged(self):
+        # Case A: all ok
+        self._configure(demo=self._script(f"print(json.dumps({self._payload('ok', 'ok')!r}))"))
+        report_ok = self._report()
+        self.assertEqual(hp.format_prod_checks(report_ok), "正式機 2 項全部正常")
+        self.assertEqual(report_ok["repos"][0]["paused"], [])
+
+        # Case B: mixed abnormal + failure + not_provided
+        payload = self._payload("ok", "stale", "empty")
+        self._configure(
+            absent=None,
+            bad=["relative"],
+            demo=self._script(f"print(json.dumps({payload!r}))"),
+        )
+        report_mixed = self._report()
+        expected = "\n".join([
+            "## 正式機異常",
+            "demo｜範例1｜過期｜最新 2026-01-01／應為 2026-01-02｜範例說明",
+            "demo｜範例2｜空白｜最新 —／應為 2026-01-02｜範例說明",
+            "bad 檢查失敗：執行檔須為絕對路徑",
+            "absent 尚未提供檢查",
+            "正式機 3 項：異常 2、正常 1；檢查失敗 1 個 repo、尚未提供 1 個 repo",
+        ])
+        self.assertEqual(hp.format_prod_checks(report_mixed), expected)
+        self.assertEqual([r["paused"] for r in report_mixed["repos"]], [[], [], []])
 
 
 class HaPendingCdContractAndReleaseTests(unittest.TestCase):
