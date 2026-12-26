@@ -1876,6 +1876,8 @@ class ProdCheckTests(unittest.TestCase):
             json.dumps({"schema": "wrong", "bundles": {bundle: {"b1": "done"}}}),
             json.dumps({"schema": "jcv.bands-handled/v1", "bundles": []}),
             json.dumps({"schema": "jcv.bands-handled/v1", "bundles": {bundle: "bad"}}),
+            json.dumps({"schema": "jcv.bands-handled/v1", "bundles": {bundle: {"b1": "done", "b2": 123}}}),
+            json.dumps({"schema": "jcv.bands-handled/v1", "bundles": {"": {"b1": "done"}}}),
         ):
             with self.subTest(content=content):
                 write(handled, content)
@@ -1963,6 +1965,8 @@ class ProdCheckTests(unittest.TestCase):
         self.assertEqual(res["status"], "log_error")
         self.assertIn("b9", res["detail"])
         self.assertIn("叫 t8", res["detail"])
+        self.assertIn("太久沒查成", res["detail"])
+        self.assertIn("alpha.sparsebundle", res["detail"])
         self.assertIn("2026-12-12", res["detail"])
 
     def test_band_check_empty_cases_and_other_items_unaffected(self):
@@ -2012,10 +2016,59 @@ class ProdCheckTests(unittest.TestCase):
             ("bad missing", json.dumps({"schema": "jcv.prod-watch-bands/v2", "bundles": {bundle: {"day": "2026-12-14"}}})),
             ("invalid day date", json.dumps({"schema": "jcv.prod-watch-bands/v2", "bundles": {bundle: self._bundle_entry(day="2026-99-99")}})),
             ("invalid day type", json.dumps({"schema": "jcv.prod-watch-bands/v2", "bundles": {bundle: self._bundle_entry(day=123)}})),
+            ("seen not list", json.dumps({"schema": "jcv.prod-watch-bands/v2", "bundles": {bundle: {"seen": 3, "bad": [], "told": [], "day": "2026-12-14", "error_day": None}}})),
+            ("told not list", json.dumps({"schema": "jcv.prod-watch-bands/v2", "bundles": {bundle: {"seen": [], "bad": [], "told": {}, "day": "2026-12-14", "error_day": None}}})),
+            ("seen element not str", json.dumps({"schema": "jcv.prod-watch-bands/v2", "bundles": {bundle: {"seen": [1], "bad": [], "told": [], "day": "2026-12-14", "error_day": None}}})),
+            ("error_day not str or null", json.dumps({"schema": "jcv.prod-watch-bands/v2", "bundles": {bundle: {"seen": [], "bad": [], "told": [], "day": "2026-12-14", "error_day": 123}}})),
+            ("pending_error_day invalid", json.dumps({"schema": "jcv.prod-watch-bands/v2", "bundles": {bundle: self._bundle_entry()}, "pending_error_day": []})),
+            ("bad contains surrogate", '{"schema":"jcv.prod-watch-bands/v2","bundles":{"' + bundle + '":{"seen":[],"bad":["\\ud800"],"told":[],"day":"2026-12-14","error_day":null}}}'),
+            ("bundle contains surrogate", '{"schema":"jcv.prod-watch-bands/v2","bundles":{"/Volumes/\\ud800.sparsebundle":{"seen":[],"bad":[],"told":[],"day":"2026-12-14","error_day":null}}}'),
         ):
             with self.subTest(case=name):
                 write(bands, raw)
                 assert_empty()
+
+    def test_band_check_multi_alert_budget_preserves_dates_and_all_sections(self):
+        bundle1 = "/Volumes/Backup/alpha.sparsebundle"
+        bundle2 = "/Volumes/Backup/beta.sparsebundle"
+        self._write_bands({
+            bundle1: self._bundle_entry(bad=["band001", "band002", "band003"], day="2026-12-12"),
+            bundle2: self._bundle_entry(bad=["band101", "band102", "band103"], day="2026-12-13"),
+        })
+        write(self.paths["bands"].parent / "bands.20261214.bad", "{broken")
+        write(self.paths["bands_handled"], "{broken")
+        res = self.items()["band-check"]
+        self.assertEqual(res["status"], "log_error")
+        self.assertLessEqual(len(res["detail"]), 200)
+        for token in ("alpha", "beta", "叫 t8", "bands.20261214.bad", "處理紀錄讀不懂", "太久沒查成", "2026-12-12", "2026-12-13"):
+            self.assertIn(token, res["detail"], token)
+
+    def test_band_check_cli_survives_surrogate_in_bad_and_bad_filename(self):
+        bundle = "/Volumes/Backup/alpha.sparsebundle"
+        write(
+            self.paths["bands"],
+            '{"schema":"jcv.prod-watch-bands/v2","bundles":{"' + bundle + '":{"seen":[],"bad":["\\ud800"],"told":[],"day":"2026-12-14","error_day":null}}}',
+        )
+        proc = self.cli()
+        items = self.assert_contract(proc)
+        self.assertEqual(items["band-check"]["status"], "empty")
+
+        self._write_bands({bundle: self._bundle_entry(day="2026-12-14")})
+        fake_entry = SimpleNamespace(name="bands.\ud800.bad")
+        real_scandir = os.scandir
+
+        class _FakeScan:
+            def __enter__(self):
+                return iter([fake_entry])
+
+            def __exit__(self, *args):
+                return False
+
+        with patch.object(check.os, "scandir", side_effect=lambda p: _FakeScan() if Path(p) == self.paths["bands"].parent else real_scandir(p)):
+            res = check.report(self.paths, NOW)["items"]
+            bc = next(i for i in res if i["id"] == "band-check")
+            self.assertEqual(bc["status"], "log_error")
+            json.dumps(bc, ensure_ascii=False).encode("utf-8")
 
     def test_band_check_redacts_sensitive_names(self):
         secret_bundle = "/Volumes/Backup/https://example.invalid/?token=sample.sparsebundle"

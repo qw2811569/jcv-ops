@@ -961,6 +961,93 @@ def produce_check_errors(watch):
     return errors
 
 
+def _utf8_encodable(text):
+    try:
+        text.encode("utf-8")
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
+def _sanitize_utf8(text):
+    return text if _utf8_encodable(text) else text.encode("utf-8", "replace").decode("utf-8")
+
+
+def _band_label(bundle_path, *, compact=False, limit=40):
+    base = os.path.basename(bundle_path.rstrip("/")) or bundle_path
+    if compact and base.endswith(".sparsebundle") and len(base) > len(".sparsebundle"):
+        base = base[: -len(".sparsebundle")]
+    return safe_summary(base)[:limit]
+
+
+def _assemble_band_reason(
+    parsed_bundles, bad_entries, bad_files, scan_error, handled_error, stale_entries, budget
+):
+    def build(compact, label_cap, band_cap, max_bands, file_cap, short_bad_file, max_bundles=None):
+        errors = []
+        if bad_entries:
+            shown_entries = bad_entries if max_bundles is None else bad_entries[:max_bundles]
+            bparts = []
+            for bundle_path, unhandled in shown_entries:
+                lbl = _band_label(bundle_path, compact=compact, limit=label_cap)
+                names = [safe_summary(b)[:band_cap] for b in unhandled[:max_bands]]
+                sep = "," if compact else "、"
+                more = "…" if (compact and len(unhandled) > max_bands) else (" 等" if len(unhandled) > max_bands else "")
+                if compact:
+                    bparts.append(f"{lbl}有{len(unhandled)}段壞({sep.join(names)}{more})")
+                else:
+                    bparts.append(f"{lbl} 有 {len(unhandled)} 段壞（{sep.join(names)}{more}）")
+            if max_bundles is not None and len(bad_entries) > max_bundles:
+                bparts.append(f"另{len(bad_entries) - max_bundles}個")
+            errors.append("；".join(bparts) + "，叫 t8")
+        if bad_files:
+            shown_files = "、".join(safe_summary(_sanitize_utf8(f))[:file_cap] for f in bad_files[:3])
+            more_files = f" 等 {len(bad_files)} 檔" if len(bad_files) > 3 else ""
+            if short_bad_file:
+                errors.append(f"紀錄壞過，從 {shown_files}{more_files} 對回")
+            else:
+                errors.append(f"檢查紀錄壞過，舊的壞段要從 {shown_files}{more_files} 對回來")
+        if scan_error:
+            errors.append("查無.bad檔" if compact else "無法檢查紀錄目錄是否有 .bad 檔")
+        if handled_error:
+            errors.append("處理紀錄讀不懂")
+        stale_msg = ""
+        if stale_entries:
+            shown_stale = stale_entries if max_bundles is None else stale_entries[:max_bundles]
+            sparts = []
+            for bundle_path, day_text in shown_stale:
+                lbl = _band_label(bundle_path, compact=compact, limit=label_cap)
+                if compact:
+                    sparts.append(f"{lbl}({day_text or '未查'})")
+                elif day_text is None:
+                    sparts.append(f"{lbl}（尚未查成）")
+                else:
+                    sparts.append(f"{lbl}（最後 {day_text}）")
+            if max_bundles is not None and len(stale_entries) > max_bundles:
+                sparts.append(f"另{len(stale_entries) - max_bundles}個")
+            stale_msg = "太久沒查成：" + "、".join(sparts)
+        if errors:
+            parts = errors + ([stale_msg] if stale_msg else [])
+            return "；".join(parts)
+        if stale_msg:
+            return stale_msg
+        return f"已檢查 {len(parsed_bundles)} 個 bundle，無未處理壞段"
+
+    for attempt in (
+        (False, 40, 24, 3, 40, False, None),
+        (True, 20, 16, 3, 30, False, None),
+        (True, 14, 12, 3, 24, True, None),
+        (True, 12, 10, 2, 20, True, None),
+        (True, 10, 8, 1, 18, True, None),
+        (True, 8, 6, 1, 14, True, 2),
+        (True, 6, 4, 1, 12, True, 1),
+    ):
+        candidate = build(*attempt)
+        if len(candidate) <= budget:
+            return candidate
+    return candidate[:budget]
+
+
 def band_check(bands_path, handled_path, now):
     key, name = "band-check", "外接碟新段檢查"
     now_tp = now.astimezone(TAIPEI)
@@ -979,6 +1066,9 @@ def band_check(bands_path, handled_path, now):
         return item(key, name, "empty", "bands.json 為空、無法讀取或不是 JSON 物件", None, expected)
     if data.get("schema") != BANDS_SCHEMA:
         return item(key, name, "empty", "bands.json schema 不對", None, expected)
+    ped = data.get("pending_error_day", {})
+    if not isinstance(ped, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in ped.items()):
+        return item(key, name, "empty", "bands.json 格式不對（pending_error_day 無效）", None, expected)
     bundles = data.get("bundles")
     if not isinstance(bundles, dict):
         return item(key, name, "empty", "bands.json 格式不對（bundles 不是物件）", None, expected)
@@ -987,14 +1077,21 @@ def band_check(bands_path, handled_path, now):
 
     parsed_bundles = []
     for bundle_path in sorted(bundles):
-        if not isinstance(bundle_path, str) or not bundle_path.strip():
+        if not isinstance(bundle_path, str) or not bundle_path.strip() or not _utf8_encodable(bundle_path):
             return item(key, name, "empty", "bands.json 格式不對（bundle 路徑無效）", None, expected)
         entry = bundles[bundle_path]
         if not isinstance(entry, dict):
             return item(key, name, "empty", "bands.json 格式不對（bundle 內容不是物件）", None, expected)
+        for field in ("seen", "told"):
+            values = entry.get(field)
+            if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
+                return item(key, name, "empty", f"bands.json 格式不對（{field} 不是清單）", None, expected)
         bad = entry.get("bad")
-        if not isinstance(bad, list) or not all(isinstance(b, str) and b.strip() for b in bad):
-            return item(key, name, "empty", "bands.json 格式不對（bad 不是清單）", None, expected)
+        if not isinstance(bad, list) or not all(isinstance(b, str) and b.strip() and _utf8_encodable(b) for b in bad):
+            return item(key, name, "empty", "bands.json 格式不對（bad 不是清單或含無效字串）", None, expected)
+        error_day = entry.get("error_day")
+        if error_day is not None and not isinstance(error_day, str):
+            return item(key, name, "empty", "bands.json 格式不對（error_day 格式不對）", None, expected)
         raw_day = entry.get("day")
         if raw_day is None:
             parsed_day = None
@@ -1024,31 +1121,34 @@ def band_check(bands_path, handled_path, now):
             if (
                 hdata.get("schema") != BANDS_HANDLED_SCHEMA
                 or not isinstance(hb, dict)
-                or not all(isinstance(k, str) and isinstance(v, dict) for k, v in hb.items())
+                or not all(
+                    isinstance(k, str)
+                    and k.strip()
+                    and isinstance(v, dict)
+                    and all(isinstance(bk, str) and isinstance(note, str) for bk, note in v.items())
+                    for k, v in hb.items()
+                )
             ):
                 handled_error = True
             else:
                 handled_bundles = hb
 
-    bad_parts = []
-    stale_parts = []
+    bad_entries = []
+    stale_entries = []
     days = []
     has_null_day = False
     for bundle_path, bad, parsed_day in parsed_bundles:
-        label = safe_summary(os.path.basename(bundle_path.rstrip("/")) or bundle_path)[:40]
         hmap = handled_bundles.get(bundle_path, {})
         unhandled = [b for b in dict.fromkeys(bad) if not (isinstance(hmap.get(b), str) and hmap.get(b).strip())]
         if unhandled:
-            shown = "、".join(safe_summary(b)[:24] for b in unhandled[:3])
-            more = " 等" if len(unhandled) > 3 else ""
-            bad_parts.append(f"{label} 有 {len(unhandled)} 段壞（{shown}{more}）")
+            bad_entries.append((bundle_path, unhandled))
         if parsed_day is None:
             has_null_day = True
-            stale_parts.append(f"{label}（尚未查成）")
+            stale_entries.append((bundle_path, None))
         else:
             days.append(parsed_day)
             if parsed_day < expected_date:
-                stale_parts.append(f"{label}（最後 {parsed_day.isoformat()}）")
+                stale_entries.append((bundle_path, parsed_day.isoformat()))
 
     if not has_null_day and days:
         oldest = min(days)
@@ -1064,24 +1164,17 @@ def band_check(bands_path, handled_path, now):
     except OSError:
         scan_error = True
 
-    errors = []
-    if bad_parts:
-        errors.append("；".join(bad_parts) + "，叫 t8")
-    if bad_files:
-        shown_files = "、".join(safe_summary(f)[:40] for f in bad_files[:3])
-        more_files = f" 等 {len(bad_files)} 檔" if len(bad_files) > 3 else ""
-        errors.append(f"檢查紀錄壞過，舊的壞段要從 {shown_files}{more_files} 對回來")
-    if scan_error:
-        errors.append("無法檢查紀錄目錄是否有 .bad 檔")
-    if handled_error:
-        errors.append("處理紀錄讀不懂")
-    stale_msg = ("太久沒查成：" + "、".join(stale_parts)) if stale_parts else ""
-    if errors:
-        parts = errors + ([stale_msg] if stale_msg else [])
-        return item(key, name, "log_error", "；".join(parts), latest, expected)
-    if stale_msg:
-        return item(key, name, "stale", stale_msg, latest, expected)
-    return item(key, name, "ok", f"已檢查 {len(parsed_bundles)} 個 bundle，無未處理壞段", latest, expected)
+    budget = 200 - (len(f"最新 {iso(latest)}，") if latest else 0)
+    reason = _assemble_band_reason(
+        parsed_bundles, bad_entries, bad_files, scan_error, handled_error, stale_entries, budget
+    )
+    if bad_entries or bad_files or scan_error or handled_error:
+        status = "log_error"
+    elif stale_entries:
+        status = "stale"
+    else:
+        status = "ok"
+    return item(key, name, status, reason, latest, expected)
 
 
 def report(paths, now):
