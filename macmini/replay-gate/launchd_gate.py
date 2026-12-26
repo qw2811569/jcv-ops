@@ -51,7 +51,7 @@ NOT_RUN_RE = re.compile(r"^\tstate = not running\b", re.M)
 EXIT_RE = re.compile(r"^\tlast exit code = (.+)$", re.M)
 SECRET_RE = re.compile(
     r"(?:token|secret|passw(?:or)?d|pwd|api[_-]?key|access[_-]?key|private[_-]?key|"
-    r"client[_-]?secret|auth(?:orization)?|credential|cookie|session[_-]?id|refresh[_-]?token)\s*[:=]"
+    r"client[_-]?secret|auth(?:orization)?|credential|cookie|session[_-]?id|refresh[_-]?token)[\"']?\s*[:=]"
     r"|Bearer\s+\S+|Basic\s+[A-Za-z0-9+/=]{8,}|gh[pousr]_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,}"
     r"|AIza[0-9A-Za-z\-_]{20,}|ya29\.[0-9A-Za-z\-_]+|sk-[A-Za-z0-9\-_]{16,}|xox[baprs]-[A-Za-z0-9\-]{10,}"
     r"|AKIA[0-9A-Z]{16}|(?:bot|\b)\d{8,10}:[A-Za-z0-9_-]{30,}\b"
@@ -83,6 +83,29 @@ class _Parser(argparse.ArgumentParser):
 
 def _macos_ver():
     return platform.mac_ver()[0] or ("non-macos-" + platform.system())
+
+
+def _home_paths(env=None):
+    candidates = []
+    for raw in (
+        os.path.expanduser("~"),
+        os.path.realpath(os.path.expanduser("~")),
+        (env or {}).get("HOME", ""),
+    ):
+        if isinstance(raw, str):
+            norm = raw.rstrip("/")
+            if len(norm) > 1 and norm.startswith("/") and norm not in candidates:
+                candidates.append(norm)
+    candidates.sort(key=len, reverse=True)
+    return candidates
+
+
+def _mask_home(text, homes):
+    out = text
+    for h in homes:
+        pattern = re.escape(h) + r"(?=/|$|[^A-Za-z0-9._-])"
+        out = re.sub(pattern, "~", out)
+    return out
 
 
 def _redact(line, secrets):
@@ -201,6 +224,11 @@ def _load_plist(path):
 
     if not isinstance(doc, dict):
         raise GateStop("BAD_PLIST", "plist 最外層必須是 dict。")
+    if "Program" in doc:
+        raise GateStop(
+            "BAD_PLIST",
+            "plist 不可使用 Program 鍵，請改用 ProgramArguments 並寫完整絕對路徑。",
+        )
 
     label = doc.get("Label")
     argv = doc.get("ProgramArguments")
@@ -217,7 +245,19 @@ def _load_plist(path):
         raise GateStop("BAD_PLIST", "EnvironmentVariables 必須是字串對照表。")
     if not isinstance(wd, str):
         raise GateStop("BAD_PLIST", "WorkingDirectory 必須是字串。")
-    return doc, label, argv, env, wd, _find_prog_idx(argv)
+
+    prog_idx = _find_prog_idx(argv)
+    if not os.path.isabs(argv[0]):
+        raise GateStop(
+            "BAD_PLIST",
+            "直譯器路徑必須是絕對路徑（以 / 開頭），請修改 plist 的 ProgramArguments。",
+        )
+    if not os.path.isabs(argv[prog_idx]):
+        raise GateStop(
+            "BAD_PLIST",
+            "程式檔路徑必須是絕對路徑（以 / 開頭），請修改 plist 的 ProgramArguments。",
+        )
+    return doc, label, argv, env, wd, prog_idx
 
 
 def _fingerprint(argv, env, wd, interp_sha, prog_sha, macos_ver):
@@ -270,8 +310,19 @@ def _ctl(launchctl, *args):
     cmd = [launchctl] + list(args)
     try:
         return subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return subprocess.CompletedProcess(cmd, 127, "", str(exc))
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def _is_absent(res):
+    if res is None or res.returncode == 0:
+        return False
+    err = (res.stderr or "").lower()
+    return (
+        res.returncode == 113
+        or "could not find service" in err
+        or "not found" in err
+    )
 
 
 def _bootout_verify(launchctl, service, tmp_label):
@@ -282,10 +333,10 @@ def _bootout_verify(launchctl, service, tmp_label):
             if wait:
                 time.sleep(wait)
             _ctl(launchctl, "bootout", service)
-            if _ctl(launchctl, "print", service).returncode != 0:
+            if _is_absent(_ctl(launchctl, "print", service)):
                 return True
         print(
-            "卸載失敗：暫時排程 {} 仍在載入中，請手動執行：launchctl bootout {}".format(
+            "卸載失敗：暫時排程 {} 仍在載入中（或無法確認狀態），請手動執行：launchctl bootout {}".format(
                 tmp_label, service
             ),
             flush=True,
@@ -296,7 +347,19 @@ def _bootout_verify(launchctl, service, tmp_label):
         signal.signal(signal.SIGTERM, old_t)
 
 
-def _query_denied(log_bin, t0, interp_path, secrets):
+def _ensure_unloaded(launchctl, service, tmp_label, boot_ok):
+    old_i = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    old_t = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    try:
+        if not boot_ok and _is_absent(_ctl(launchctl, "print", service)):
+            return True
+        return _bootout_verify(launchctl, service, tmp_label)
+    finally:
+        signal.signal(signal.SIGINT, old_i)
+        signal.signal(signal.SIGTERM, old_t)
+
+
+def _query_denied(log_bin, t0, interp_path, secrets, homes):
     if log_bin == DEFAULT_LOG:
         time.sleep(1.0)
     cmd = [
@@ -324,8 +387,10 @@ def _query_denied(log_bin, t0, interp_path, secrets):
     denied = []
     for line in res.stdout.splitlines():
         m = DENY_RE.search(line)
-        if m and m.group(1).strip() in names:
-            denied.append(_redact(line.rstrip(), secrets))
+        if m:
+            proc_name = m.group(1).strip()
+            if proc_name in names or INTERP_RE.fullmatch(proc_name):
+                denied.append(_mask_home(_redact(line.rstrip(), secrets), homes))
     return True, denied
 
 
@@ -390,6 +455,7 @@ def cmd_try(ns):
     prog_sha = _sha256_file(actual_prog, "PROGRAM_MISSING", "程式檔")
     macos_ver = _macos_ver()
     fp = _fingerprint(argv, env, wd, interp_sha, prog_sha, macos_ver)
+    homes = _home_paths(env)
     secrets = [v for k, v in env.items() if k not in SAFE_ENV_KEYS and len(v) >= 4]
     tmp_label = "local.jcv.launchd-try.{}".format(os.getpid())
     service = "gui/{}/{}".format(os.getuid(), tmp_label)
@@ -402,6 +468,7 @@ def cmd_try(ns):
     timed_out = False
     interrupted = False
     boot_ok = False
+    started_bootstrap = False
     unloaded = True
     lines = []
     t0 = datetime.now()
@@ -423,22 +490,20 @@ def cmd_try(ns):
             tmp_plist.write_bytes(plistlib.dumps(tmp_doc))
             poll = 0.05 if ns.launchctl == DEFAULT_LAUNCHCTL else 0.01
 
-            boot = _ctl(
-                ns.launchctl,
-                "bootstrap",
-                "gui/{}".format(os.getuid()),
-                str(tmp_plist),
-            )
-            if boot.returncode != 0:
-                if _ctl(ns.launchctl, "print", service).returncode == 0:
-                    unloaded = _bootout_verify(ns.launchctl, service, tmp_label)
-            else:
-                boot_ok = True
-                deadline = time.monotonic() + ns.timeout
-                try:
+            try:
+                started_bootstrap = True
+                boot = _ctl(
+                    ns.launchctl,
+                    "bootstrap",
+                    "gui/{}".format(os.getuid()),
+                    str(tmp_plist),
+                )
+                if boot is not None and boot.returncode == 0:
+                    boot_ok = True
+                    deadline = time.monotonic() + ns.timeout
                     while True:
                         info = _ctl(ns.launchctl, "print", service)
-                        if info.returncode != 0:
+                        if info is None or info.returncode != 0:
                             break
                         if RUNS_RE.search(info.stdout) and NOT_RUN_RE.search(info.stdout):
                             m = EXIT_RE.search(info.stdout)
@@ -450,10 +515,13 @@ def cmd_try(ns):
                             print(TIMEOUT_HINT, flush=True)
                             break
                         time.sleep(poll)
-                except KeyboardInterrupt:
-                    interrupted = True
-                finally:
-                    unloaded = _bootout_verify(ns.launchctl, service, tmp_label)
+            except KeyboardInterrupt:
+                interrupted = True
+            finally:
+                if started_bootstrap:
+                    unloaded = _ensure_unloaded(
+                        ns.launchctl, service, tmp_label, boot_ok
+                    )
 
             for p in (out_file, err_file):
                 if p.exists():
@@ -463,7 +531,7 @@ def cmd_try(ns):
     finally:
         signal.signal(signal.SIGTERM, old_term)
 
-    log_ok, denied = _query_denied(ns.log_bin, t0, argv[0], secrets)
+    log_ok, denied = _query_denied(ns.log_bin, t0, argv[0], secrets, homes)
     ok = (
         boot_ok
         and not timed_out
@@ -479,9 +547,9 @@ def cmd_try(ns):
         "fingerprint": fp,
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "macos_version": macos_ver,
-        "program_arguments": argv,
+        "program_arguments": [_mask_home(a, homes) for a in argv],
         "env_names": sorted(env.keys()),
-        "working_directory": wd,
+        "working_directory": _mask_home(wd, homes),
         "interpreter_sha256": interp_sha,
         "program_sha256": prog_sha,
         "program_override": bool(ns.program),
@@ -493,7 +561,7 @@ def cmd_try(ns):
         "unloaded": unloaded,
         "log_ok": log_ok,
         "system_denied": denied,
-        "output_tail": [_redact(line, secrets) for line in lines[-20:]],
+        "output_tail": [_mask_home(_redact(line, secrets), homes) for line in lines[-20:]],
         "ok": ok,
     }
     dest = _write_receipt(ns.receipts, label, fp, rec)
@@ -507,6 +575,37 @@ def cmd_try(ns):
             dest.name,
         )
     )
+    if not ok:
+        reasons = []
+        if not boot_ok:
+            reasons.append("排程未載入（bootstrap 失敗），請檢查 plist 格式與路徑後重跑 try。")
+        if timed_out:
+            reasons.append("執行逾時，可能在等本人按「允許」，請到 mac-mini 螢幕前確認後重跑 try。")
+        if interrupted:
+            reasons.append("執行被中斷（Ctrl-C 或 SIGTERM），請確認後重跑 try。")
+        if boot_ok and not timed_out and not interrupted and exit_code != 0:
+            if exit_code is None:
+                reasons.append("取不到程式結束碼，請檢查收據的 output_tail 後重跑 try。")
+            else:
+                reasons.append(
+                    "程式結束碼為 {}（非 0），請檢查收據的 output_tail 修正錯誤後重跑 try。".format(
+                        exit_code
+                    )
+                )
+        if denied:
+            reasons.append(
+                "系統隱私權限擋下 {} 筆存取，請核對下方被擋紀錄並處理權限後重跑 try。".format(
+                    len(denied)
+                )
+            )
+        if not log_ok:
+            reasons.append(
+                "系統紀錄查詢失敗（log show 未成功），無法確認是否有隱私權限阻擋，請檢查權限後重跑 try。"
+            )
+        if not unloaded:
+            reasons.append("暫時排程未確認卸載，請先執行上方印出的 launchctl bootout 指令清理。")
+        for reason in reasons:
+            print("原因：{}".format(reason))
     if not ok and denied:
         detail = _deny_detail(denied[0])
         extra_note = "（另有 {} 筆見收據）".format(len(denied) - 1) if len(denied) > 1 else ""
@@ -523,11 +622,12 @@ def cmd_check(ns):
         raise GateStop("INVALID_ARGS", "--max-age-days 必須大於 0。")
 
     _, label, argv, env, wd, prog_idx = _load_plist(ns.plist)
+    homes = _home_paths(env)
     expected = {
         "interpreter_sha256": _sha256_file(argv[0], "INTERPRETER_MISSING", "直譯器"),
         "program_sha256": _sha256_file(argv[prog_idx], "PROGRAM_MISSING", "程式檔"),
-        "program_arguments": argv,
-        "working_directory": wd,
+        "program_arguments": [_mask_home(a, homes) for a in argv],
+        "working_directory": _mask_home(wd, homes),
         "macos_version": _macos_ver(),
         "env_names": sorted(env.keys()),
     }
@@ -636,7 +736,8 @@ def main(argv=None):
             return cmd_try(ns)
         return cmd_check(ns)
     except GateStop as exc:
-        print("GATE_STOP {} {}".format(exc.code, exc.msg.replace("\n", " ").strip()))
+        msg = _mask_home(exc.msg.replace("\n", " ").strip(), _home_paths())
+        print("GATE_STOP {} {}".format(exc.code, msg))
         return 2
     except SystemExit as exc:
         if exc.code in (0, None):

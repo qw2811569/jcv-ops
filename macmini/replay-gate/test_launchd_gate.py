@@ -7,10 +7,12 @@ import os
 from pathlib import Path
 import plistlib
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 HERE = Path(__file__).resolve().parent
@@ -68,6 +70,7 @@ import plistlib
 import signal
 import subprocess
 import sys
+import time
 
 CFG_PATH = Path({cfg_path!r})
 STATE_PATH = Path({state_path!r})
@@ -115,6 +118,19 @@ def main():
             }}
             save_json(STATE_PATH, state)
             return 0
+        if mode == "bootstrap_hang":
+            state["loaded"][service] = {{
+                "plist": plist_path,
+                "runs": 0,
+                "state": "running",
+                "exit_code": None,
+            }}
+            save_json(STATE_PATH, state)
+            ready = cfg.get("ready_path")
+            if ready:
+                Path(ready).write_text("ready", encoding="utf-8")
+            time.sleep(30)
+            return 0
         out_path = Path(doc["StandardOutPath"])
         err_path = Path(doc["StandardErrorPath"])
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -138,6 +154,10 @@ def main():
 
     if cmd == "print":
         service = args[1]
+        if mode == "print_error":
+            save_json(STATE_PATH, state)
+            sys.stderr.write("internal error\\n")
+            return 1
         if mode == "sigint" and not state.get("sigint_sent"):
             state["sigint_sent"] = True
             save_json(STATE_PATH, state)
@@ -180,12 +200,14 @@ if __name__ == "__main__":
 """
 
 FAKE_LOG_CODE = """#!{python}
+from datetime import datetime, timedelta
 import json
 from pathlib import Path
 import sys
 
 CFG_PATH = Path({cfg_path!r})
 STATE_PATH = Path({state_path!r})
+EXPECTED_PRED = 'process == "kernel" AND eventMessage CONTAINS "System Policy:" AND eventMessage CONTAINS "deny("'
 
 
 def main():
@@ -194,6 +216,25 @@ def main():
     STATE_PATH.write_text(json.dumps({{"args": args}}, ensure_ascii=False), encoding="utf-8")
     if "show" not in args or "--start" not in args or "--predicate" not in args:
         sys.stderr.write("missing required log show flags\\n")
+        return 64
+    start_idx = args.index("--start")
+    pred_idx = args.index("--predicate")
+    if start_idx + 1 >= len(args) or pred_idx + 1 >= len(args):
+        sys.stderr.write("missing option value\\n")
+        return 64
+    start_val = args[start_idx + 1]
+    pred_val = args[pred_idx + 1]
+    try:
+        start_dt = datetime.strptime(start_val, "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        sys.stderr.write("invalid --start format\\n")
+        return 64
+    now = datetime.now()
+    if start_dt > now or start_dt < now - timedelta(minutes=5):
+        sys.stderr.write("--start out of allowed window\\n")
+        return 64
+    if pred_val != EXPECTED_PRED:
+        sys.stderr.write("unexpected --predicate\\n")
         return 64
     if cfg.get("mode") == "fail":
         sys.stderr.write("log show failed\\n")
@@ -267,8 +308,10 @@ class LaunchdGateTest(unittest.TestCase):
     def make_prog(self, path: Path, body: str) -> Path:
         return write_executable(path, body)
 
-    def set_launchctl_mode(self, mode: str):
-        self.ctl_cfg.write_text(json.dumps({"mode": mode}), encoding="utf-8")
+    def set_launchctl_mode(self, mode: str, **extra):
+        payload = {"mode": mode}
+        payload.update(extra)
+        self.ctl_cfg.write_text(json.dumps(payload), encoding="utf-8")
 
     def set_log_cfg(self, mode: str, lines):
         self.log_cfg.write_text(json.dumps({"mode": mode, "lines": list(lines)}), encoding="utf-8")
@@ -623,6 +666,224 @@ class LaunchdGateTest(unittest.TestCase):
         self.assertEqual(rec["env_names"], ["CUSTOM_CANARY", "MY_SECRET_KEY", "PATH", "TZ"])
         self.assertIn(plain_line, rec["output_tail"])
         self.assertEqual(rec["output_tail"].count("（略）"), 5)
+
+    def test_try_bash_entry_catches_python_deny_ignores_safari(self):
+        fake_bash = write_executable(
+            self.root / "bin_sh" / "bash",
+            "#!/bin/sh\nexec /bin/sh \"$@\"\n",
+        )
+        run_sh = self.make_prog(self.root / "app" / "run.sh", "#!/bin/sh\necho ok\n")
+        self.write_plist(self.plist, prog_args=[str(fake_bash), str(run_sh)])
+
+        self.set_log_cfg("ok", [
+            "2026-12-26 17:10:01.000 Df kernel[0:1] (Sandbox) System Policy: Python(123) deny(1) file-read-data /disk",
+        ])
+        proc = self.run_try()
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn("Python(123) deny(1)", proc.stdout)
+        self.assertEqual(self.stop_code(self.run_check()), "RECEIPT_DENIED")
+
+        shutil.rmtree(self.receipts / self.label)
+        self.set_log_cfg("ok", [
+            "2026-12-26 17:10:02.000 Df kernel[0:1] (Sandbox) System Policy: Safari(9) deny(1) file-read-data /disk",
+        ])
+        proc_ok = self.run_try()
+        self.assertEqual(proc_ok.returncode, 0, proc_ok.stdout + proc_ok.stderr)
+        chk_ok = self.run_check()
+        self.assertEqual(chk_ok.returncode, 0, chk_ok.stdout + chk_ok.stderr)
+        self.assertTrue(chk_ok.stdout.strip().startswith("GATE_OK"), chk_ok.stdout)
+
+    def test_try_interrupt_during_bootstrap_unloads(self):
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            with self.subTest(sig=sig.name):
+                if self.ctl_state.exists():
+                    self.ctl_state.unlink()
+                label_dir = self.receipts / self.label
+                if label_dir.exists():
+                    shutil.rmtree(label_dir)
+                ready = self.root / ("ready-" + sig.name)
+                if ready.exists():
+                    ready.unlink()
+                self.set_launchctl_mode("bootstrap_hang", ready_path=str(ready))
+                proc = subprocess.Popen(
+                    [
+                        sys.executable, "-I", "-B", str(SCRIPT),
+                        "try",
+                        "--plist", str(self.plist),
+                        "--receipts", str(self.receipts),
+                        "--timeout", "10",
+                        "--launchctl", str(self.launchctl),
+                        "--log-bin", str(self.log_bin),
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                deadline = time.monotonic() + 5
+                while not ready.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(ready.exists(), "bootstrap did not reach ready state")
+                proc.send_signal(sig)
+                out, err = proc.communicate(timeout=10)
+                self.assertEqual(proc.returncode, 2, out + err)
+                state = self.read_ctl_state()
+                self.assertTrue(any(ev[0] == "bootout" for ev in state["events"]))
+                self.assertEqual(state["loaded"], {})
+                rec = self.read_receipt()
+                self.assertIs(rec["ok"], False)
+                self.assertIs(rec["interrupted"], True)
+                self.assertIs(rec["unloaded"], True)
+
+    def test_json_secrets_and_home_masking(self):
+        fake_home = self.root / "fakehome"
+        home_work = fake_home / "work"
+        home_work.mkdir(parents=True)
+        home_prog = self.make_prog(
+            fake_home / "app" / "job.py",
+            "\n".join([
+                "print('{\"token\": \"json-tok-value-112233\"}')",
+                "print(\"{'api_key': 'json-key-value-445566'}\")",
+                "print({!r})".format("path " + str(fake_home / "notes" / "a.txt")),
+                "print('safe PATH=/usr/bin:/bin TZ=Asia/Taipei PIN=abc')",
+                "",
+            ]),
+        )
+        self.write_plist(
+            self.plist,
+            prog_args=[str(self.interp), "-I", "-B", str(home_prog)],
+            env={
+                "HOME": str(fake_home),
+                "PATH": "/usr/bin:/bin",
+                "TZ": "Asia/Taipei",
+                "PIN": "abc",
+            },
+            workdir=str(home_work),
+        )
+        self.set_log_cfg("ok", [
+            "2026-12-26 17:10:01.000 Df kernel[0:1] (Sandbox) System Policy: Python(42) deny(1) file-read-data {}".format(
+                fake_home / "secret-dir"
+            ),
+        ])
+        proc = self.run_try()
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        raw_receipt = self.single_receipt_path().read_text(encoding="utf-8")
+        combined = proc.stdout + proc.stderr
+        for leaked in ("json-tok-value-112233", "json-key-value-445566", str(fake_home)):
+            self.assertNotIn(leaked, raw_receipt)
+            self.assertNotIn(leaked, combined)
+        rec = json.loads(raw_receipt)
+        self.assertEqual(rec["working_directory"], "~/work")
+        self.assertEqual(rec["program_arguments"][3], "~/app/job.py")
+        self.assertIn("path ~/notes/a.txt", rec["output_tail"])
+        self.assertIn("safe PATH=/usr/bin:/bin TZ=Asia/Taipei PIN=abc", rec["output_tail"])
+        self.assertEqual(rec["output_tail"].count("（略）"), 2)
+        self.assertIn("~/secret-dir", rec["system_denied"][0])
+        self.assertIn("~/secret-dir", proc.stdout)
+
+        # Clean run with same HOME paths must pass check
+        shutil.rmtree(self.receipts / self.label)
+        self.set_log_cfg("ok", [])
+        self.assertEqual(self.run_try().returncode, 0)
+        chk = self.run_check()
+        self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
+        self.assertTrue(chk.stdout.strip().startswith("GATE_OK"), chk.stdout)
+
+    def test_try_query_failure_treated_as_not_unloaded(self):
+        self.set_launchctl_mode("print_error")
+        proc = self.run_try()
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        combined = proc.stdout + proc.stderr
+        self.assertIn("launchctl bootout", combined)
+        self.assertIn("未確認卸載", combined)
+        rec = self.read_receipt()
+        self.assertIs(rec["ok"], False)
+        self.assertIs(rec["unloaded"], False)
+
+        shutil.rmtree(self.receipts / self.label)
+        missing_ctl = self.root / "no-such-launchctl"
+        proc2 = self.run_gate(
+            "try",
+            "--plist", str(self.plist),
+            "--receipts", str(self.receipts),
+            "--launchctl", str(missing_ctl),
+            "--log-bin", str(self.log_bin),
+        )
+        self.assertEqual(proc2.returncode, 2, proc2.stdout + proc2.stderr)
+        combined2 = proc2.stdout + proc2.stderr
+        self.assertIn("launchctl bootout", combined2)
+        self.assertIn("未確認卸載", combined2)
+        self.assertIs(self.read_receipt()["unloaded"], False)
+
+    def test_bad_plist_program_key_and_relative_paths(self):
+        # Program key present
+        doc = {
+            "Label": self.label,
+            "Program": str(self.prog),
+            "ProgramArguments": [str(self.interp), "-I", "-B", str(self.prog)],
+            "WorkingDirectory": str(self.workdir),
+        }
+        self.plist.write_bytes(plistlib.dumps(doc))
+        for p in (self.run_try(), self.run_check()):
+            self.assertEqual(self.stop_code(p), "BAD_PLIST")
+            self.assertIn("ProgramArguments", p.stdout)
+
+        # Relative interpreter path
+        self.write_plist(self.plist, prog_args=["python3", "-I", "-B", str(self.prog)])
+        for p in (self.run_try(), self.run_check()):
+            self.assertEqual(self.stop_code(p), "BAD_PLIST")
+            self.assertIn("絕對路徑", p.stdout)
+
+        # Relative program path
+        self.write_plist(self.plist, prog_args=[str(self.interp), "-I", "-B", "prog.py"])
+        for p in (self.run_try(), self.run_check()):
+            self.assertEqual(self.stop_code(p), "BAD_PLIST")
+            self.assertIn("絕對路徑", p.stdout)
+
+    def test_try_fail_prints_all_reasons_and_next_steps(self):
+        cases = [
+            ("bootstrap_fail", "ok", [], "print('ok')", 10, "排程未載入"),
+            ("hang", "ok", [], "print('ok')", 0.2, "執行逾時"),
+            ("normal", "ok", [], "import sys\nsys.exit(3)\n", 10, "程式結束碼為 3"),
+            (
+                "normal",
+                "ok",
+                ["2026-12-26 17:10:01.000 Df kernel[0:1] (Sandbox) System Policy: Python(4321) deny(1) file-read-data /disk"],
+                "print('ok')",
+                10,
+                "系統隱私權限擋下 1 筆存取",
+            ),
+            ("normal", "fail", [], "print('ok')", 10, "系統紀錄查詢失敗"),
+            ("bootout_fail", "ok", [], "print('ok')", 10, "暫時排程未確認卸載"),
+        ]
+        for ctl_mode, log_mode, log_lines, body, timeout, expected in cases:
+            with self.subTest(expected=expected):
+                label_dir = self.receipts / self.label
+                if label_dir.exists():
+                    shutil.rmtree(label_dir)
+                self.set_launchctl_mode(ctl_mode)
+                self.set_log_cfg(log_mode, log_lines)
+                self.make_prog(self.prog, body)
+                proc = self.run_try(timeout=timeout)
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                self.assertIn("原因：", proc.stdout)
+                self.assertIn(expected, proc.stdout)
+
+    def test_fake_log_rejects_bad_start_and_predicate(self):
+        valid_pred = 'process == "kernel" AND eventMessage CONTAINS "System Policy:" AND eventMessage CONTAINS "deny("'
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        bad_cases = [
+            ("future", "2099-01-01 00:00:00", valid_pred),
+            ("stale", "2020-01-01 00:00:00", valid_pred),
+            ("bad_pred", now_str, "FALSEPREDICATE"),
+        ]
+        for name, start_val, pred_val in bad_cases:
+            with self.subTest(case=name):
+                res = subprocess.run(
+                    [str(self.log_bin), "show", "--start", start_val, "--predicate", pred_val],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 64, res.stdout + res.stderr)
 
 
 if __name__ == "__main__":
