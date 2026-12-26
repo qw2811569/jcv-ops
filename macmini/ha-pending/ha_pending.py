@@ -1242,6 +1242,24 @@ def _reject_constant(value: str) -> None:
     raise ValueError("invalid JSON constant")
 
 
+def _validate_paused(paused: object) -> dict:
+    if not isinstance(paused, dict) or set(paused) != {"items", "reason", "until"}:
+        raise ValueError
+    items, reason, until = paused["items"], paused["reason"], paused["until"]
+    if (
+        not isinstance(items, list)
+        or not items
+        or not all(isinstance(item_id, str) and item_id.strip() for item_id in items)
+    ):
+        raise ValueError
+    if not isinstance(reason, str) or not reason.strip() or not _prod_text(reason):
+        raise ValueError
+    if not isinstance(until, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", until):
+        raise ValueError
+    date.fromisoformat(until)
+    return {"items": items, "reason": _prod_text(reason), "until": until}
+
+
 def _read_prod_config(path: Path) -> list[dict]:
     config = json.loads(path.read_text(encoding="utf-8"), parse_constant=_reject_constant)
     if not isinstance(config, dict) or config.get("schema") != "jcv.ha-pending.prod-checks/v1":
@@ -1261,6 +1279,8 @@ def _read_prod_config(path: Path) -> list[dict]:
             not isinstance(argv, list) or not argv or not all(isinstance(arg, str) for arg in argv)
         ):
             raise ValueError
+        if "paused" in entry:
+            entry["paused"] = _validate_paused(entry["paused"])
     return repos
 
 
@@ -1840,14 +1860,36 @@ def run_prod_checks(
                 reason = _prod_text(str(exc))[:200]
         if repo == "jcv-podcast" and argv is not None:
             items = _with_podcast_grid(items)
-        waiting = sum(item["status"] in GRID_WAITING for item in items)
-        abnormal = sum(item["status"] != "ok" for item in items) - waiting
+        paused_cfg = entry.get("paused")
+        paused_id_set = set(paused_cfg["items"]) if paused_cfg else set()
+        paused_ids = [item["id"] for item in items if item["id"] in paused_id_set]
+        seen_paused: set[str] = set()
+        dup_paused_id = None
+        for item_id in paused_ids:
+            if item_id in seen_paused:
+                dup_paused_id = item_id
+                break
+            seen_paused.add(item_id)
+        if dup_paused_id is not None:
+            status = "failed"
+            reason = f"暫停的項目 id 重複：{dup_paused_id}"
+            paused_ids = []
+            active_items = items
+        else:
+            active_items = [item for item in items if item["id"] not in paused_id_set]
+        waiting = sum(item["status"] in GRID_WAITING for item in active_items)
+        abnormal = sum(item["status"] != "ok" for item in active_items) - waiting
         if status == "ok":
             status = "abnormal" if abnormal else "pending" if waiting else "ok"
-        results.append({
+        repo_result = {
             "repo": _prod_text(repo), "status": status,
-            "total": len(items), "abnormal": abnormal, "items": items, "reason": reason,
-        })
+            "total": len(items), "abnormal": abnormal, "items": items,
+            "paused": paused_ids, "reason": reason,
+        }
+        if paused_ids:
+            repo_result["paused_reason"] = paused_cfg["reason"]
+            repo_result["paused_until"] = paused_cfg["until"]
+        results.append(repo_result)
     return {
         "repos": results,
         "total": sum(r["total"] for r in results) + watch_urgent,
@@ -1861,6 +1903,8 @@ def format_prod_checks(report: dict) -> str:
     watch = report.get("prod_watch_alerts") or {"error": None, "urgent": [], "scheduled": []}
     failures = []
     missing = []
+    paused_lines = []
+    paused_count = 0
     lines = ["## 正式機異常"]
     waiting = 0
     if watch.get("error"):
@@ -1881,7 +1925,19 @@ def format_prod_checks(report: dict) -> str:
         lines.append(report["error"])
     for result in report["repos"]:
         repo = result["repo"]
+        paused_id_set = set(result.get("paused") or ())
+        paused_names = [
+            item["name"] for item in result["items"] if item["id"] in paused_id_set
+        ]
+        if paused_names:
+            paused_count += len(paused_names)
+            paused_lines.append(
+                f"已暫停 {len(paused_names)} 項（{result['paused_reason']}；到 {result['paused_until']}）："
+                f"{repo}｜{'、'.join(paused_names)}"
+            )
         for item in result["items"]:
+            if item["id"] in paused_id_set:
+                continue
             if item["status"] != "ok":
                 waiting += int(item["status"] in GRID_WAITING)
                 label = GRID_STATUS.get(item["status"]) or PROD_STATUS[item["status"]]
@@ -1895,6 +1951,8 @@ def format_prod_checks(report: dict) -> str:
             failures.append(f"{repo} 檢查失敗：{result['reason']}")
     scheduled = watch.get("scheduled", [])
     if not abnormal and not waiting and not failures and not missing and not scheduled and not watch.get("error"):
+        if paused_lines:
+            return "\n".join([f"正式機 {total - paused_count} 項全部正常", *paused_lines])
         return f"正式機 {total} 項全部正常"
     lines.extend(failures)
     lines.extend(missing)
@@ -1905,9 +1963,11 @@ def format_prod_checks(report: dict) -> str:
                 f"prod-watch｜{alert['key']}｜已排期（{alert['scheduled_label']}）｜"
                 f"第 {alert['days']} 天｜{alert['summary']}"
             )
+    lines.extend(paused_lines)
     lines.append(
-        f"正式機 {total} 項：異常 {abnormal}、正常 {total - abnormal - waiting}；"
+        f"正式機 {total} 項：異常 {abnormal}、正常 {total - abnormal - waiting - paused_count}；"
         + (f"待判定 {waiting}；" if waiting else "")
+        + (f"已暫停 {paused_count}；" if paused_count else "")
         + (f"已排期 {len(scheduled)}；" if scheduled else "")
         + f"檢查失敗 {len(failures)} 個 repo、尚未提供 {len(missing)} 個 repo"
     )
