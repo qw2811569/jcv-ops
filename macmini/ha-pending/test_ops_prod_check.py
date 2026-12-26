@@ -101,13 +101,14 @@ class ProdCheckTests(unittest.TestCase):
         write(p["bands"], {
             "schema": "jcv.prod-watch-bands/v2",
             "bundles": {
-                "/Volumes/Backup/alpha.sparsebundle": {
+                b: {
                     "seen": ["0", "1"],
                     "bad": [],
                     "told": [],
                     "day": "2026-12-14",
                     "error_day": None,
                 }
+                for b in check.BANDS_EXPECTED_BUNDLES
             },
             "pending_error_day": {},
         })
@@ -1767,8 +1768,10 @@ class ProdCheckTests(unittest.TestCase):
     def test_band_check_ok_and_never_prints_seen(self):
         self.assertEqual(check.PATHS["bands"], "~/Library/Logs/jiucai-disk-watch/bands.json")
         self.assertEqual(check.PATHS["bands_handled"], "~/Library/Logs/jiucai-disk-watch/bands-handled.json")
+        p1, p2 = check.BANDS_EXPECTED_BUNDLES
         self._write_bands({
-            "/Volumes/Backup/alpha.sparsebundle": self._bundle_entry(seen=["seen-only-marker", "42"]),
+            p1: self._bundle_entry(seen=["seen-only-marker", "42"]),
+            p2: self._bundle_entry(seen=["0"]),
         })
         res = self.items()["band-check"]
         self.assertEqual(res["name"], "外接碟新段檢查")
@@ -1777,32 +1780,82 @@ class ProdCheckTests(unittest.TestCase):
         self.assertEqual(res["expected"], "2026-12-14T07:00:00+08:00")
         self.assertNotIn("seen-only-marker", res["detail"])
 
-    def test_band_check_bad_stays_red_until_handled_then_new_bad_only_reports_new(self):
-        bundle = "/Volumes/Backup/alpha.sparsebundle"
-        self._write_bands({bundle: self._bundle_entry(bad=["b1"], day="2026-12-14")})
+    def test_band_check_missing_expected_bundle_and_extra_bundle(self):
+        projects, archive = check.BANDS_EXPECTED_BUNDLES
+        self._write_bands({projects: self._bundle_entry(day="2026-12-14")})
+        res = self.items()["band-check"]
+        self.assertEqual(res["status"], "stale")
+        self.assertIsNone(res["latest"])
+        self.assertIn("太久沒查成", res["detail"])
+        self.assertIn("JCV-Archive 沒有紀錄", res["detail"])
+
+        # Missing expected bundle + bad band -> log_error with both details and latest=None.
+        self._write_bands({projects: self._bundle_entry(bad=["b1"], day="2026-12-14")})
         res = self.items()["band-check"]
         self.assertEqual(res["status"], "log_error")
-        self.assertIn("alpha", res["detail"])
+        self.assertIsNone(res["latest"])
+        self.assertIn("b1", res["detail"])
+        self.assertIn("叫 t8", res["detail"])
+        self.assertIn("JCV-Archive 沒有紀錄", res["detail"])
+
+        # Both expected bundles present -> ok.
+        self._write_bands({
+            projects: self._bundle_entry(day="2026-12-14"),
+            archive: self._bundle_entry(day="2026-12-14"),
+        })
+        self.assertEqual(self.items()["band-check"]["status"], "ok")
+
+        # Extra 3rd bundle is still inspected for bad bands and staleness.
+        extra = "/Volumes/Backup/extra.sparsebundle"
+        self._write_bands({
+            projects: self._bundle_entry(day="2026-12-14"),
+            archive: self._bundle_entry(day="2026-12-14"),
+            extra: self._bundle_entry(bad=["z1"], day="2026-12-13"),
+        })
+        res = self.items()["band-check"]
+        self.assertEqual(res["status"], "log_error")
+        self.assertIn("extra", res["detail"])
+        self.assertIn("z1", res["detail"])
+        self.assertIn("2026-12-13", res["detail"])
+
+    def test_band_check_bad_stays_red_until_handled_then_new_bad_only_reports_new(self):
+        bundle, bundle2 = check.BANDS_EXPECTED_BUNDLES
+        self._write_bands({
+            bundle: self._bundle_entry(bad=["b1"], day="2026-12-14"),
+            bundle2: self._bundle_entry(day="2026-12-14"),
+        })
+        res = self.items()["band-check"]
+        self.assertEqual(res["status"], "log_error")
+        self.assertIn("JCV-Projects", res["detail"])
         self.assertIn("壞1段", res["detail"])
         self.assertIn("b1", res["detail"])
         self.assertIn("叫 t8", res["detail"])
 
         for offset_days in (1, 7):
             later = NOW + timedelta(days=offset_days)
-            self._write_bands({bundle: self._bundle_entry(bad=["b1"], day=later.date().isoformat())})
+            self._write_bands({
+                bundle: self._bundle_entry(bad=["b1"], day=later.date().isoformat()),
+                bundle2: self._bundle_entry(day=later.date().isoformat()),
+            })
             res = self.items(later)["band-check"]
             self.assertEqual(res["status"], "log_error")
             self.assertIn("b1", res["detail"])
             self.assertIn("叫 t8", res["detail"])
 
-        self._write_bands({bundle: self._bundle_entry(bad=["b1"], day="2026-12-14")})
+        self._write_bands({
+            bundle: self._bundle_entry(bad=["b1"], day="2026-12-14"),
+            bundle2: self._bundle_entry(day="2026-12-14"),
+        })
         write(self.paths["bands_handled"], {
             "schema": "jcv.bands-handled/v1",
             "bundles": {bundle: {"b1": "已重建確認沒影響"}},
         })
         self.assertEqual(self.items()["band-check"]["status"], "ok")
 
-        self._write_bands({bundle: self._bundle_entry(bad=["b1", "b2"], day="2026-12-14")})
+        self._write_bands({
+            bundle: self._bundle_entry(bad=["b1", "b2"], day="2026-12-14"),
+            bundle2: self._bundle_entry(day="2026-12-14"),
+        })
         res = self.items()["band-check"]
         self.assertEqual(res["status"], "log_error")
         self.assertIn("壞1段", res["detail"])
@@ -1810,7 +1863,10 @@ class ProdCheckTests(unittest.TestCase):
         self.assertNotIn("b1", res["detail"])
 
         # More than 3 bad bands shows only first 3 plus 等.
-        self._write_bands({bundle: self._bundle_entry(bad=["b1", "b2", "b3", "b4", "b5"], day="2026-12-14")})
+        self._write_bands({
+            bundle: self._bundle_entry(bad=["b1", "b2", "b3", "b4", "b5"], day="2026-12-14"),
+            bundle2: self._bundle_entry(day="2026-12-14"),
+        })
         res = self.items()["band-check"]
         self.assertEqual(res["status"], "log_error")
         self.assertIn("壞4段", res["detail"])
@@ -1818,23 +1874,24 @@ class ProdCheckTests(unittest.TestCase):
         self.assertNotIn("b5", res["detail"])
 
         # Two bundles both having bad bands reports both.
-        bundle2 = "/Volumes/Backup/beta.sparsebundle"
         self._write_bands({
             bundle: self._bundle_entry(bad=["b1", "x1"], day="2026-12-14"),
             bundle2: self._bundle_entry(bad=["y1"], day="2026-12-14"),
         })
         res = self.items()["band-check"]
         self.assertEqual(res["status"], "log_error")
-        self.assertIn("alpha", res["detail"])
+        self.assertIn("JCV-Projects", res["detail"])
         self.assertIn("x1", res["detail"])
-        self.assertIn("beta", res["detail"])
+        self.assertIn("JCV-Archive", res["detail"])
         self.assertIn("y1", res["detail"])
         self.assertIn("叫 t8", res["detail"])
 
     def test_band_check_empty_note_or_other_bundle_still_red(self):
-        bundle = "/Volumes/Backup/alpha.sparsebundle"
-        other = "/Volumes/Backup/other.sparsebundle"
-        self._write_bands({bundle: self._bundle_entry(bad=["b1"], day="2026-12-14")})
+        bundle, other = check.BANDS_EXPECTED_BUNDLES
+        self._write_bands({
+            bundle: self._bundle_entry(bad=["b1"], day="2026-12-14"),
+            other: self._bundle_entry(day="2026-12-14"),
+        })
         for handled_bundles in (
             {bundle: {"b1": ""}},
             {bundle: {"b1": "   "}},
@@ -1880,9 +1937,12 @@ class ProdCheckTests(unittest.TestCase):
         self.assertIn("查不了 .bad 檔", res["detail"])
 
     def test_band_check_corrupt_or_unreadable_handled_json(self):
-        bundle = "/Volumes/Backup/alpha.sparsebundle"
+        bundle, other = check.BANDS_EXPECTED_BUNDLES
         handled = self.paths["bands_handled"]
-        self._write_bands({bundle: self._bundle_entry(bad=["b1"], day="2026-12-14")})
+        self._write_bands({
+            bundle: self._bundle_entry(bad=["b1"], day="2026-12-14"),
+            other: self._bundle_entry(day="2026-12-14"),
+        })
         for content in (
             "{broken",
             json.dumps({"schema": "wrong", "bundles": {bundle: {"b1": "done"}}}),
@@ -1934,9 +1994,11 @@ class ProdCheckTests(unittest.TestCase):
         self.assertIn("b1", res["detail"])
 
     def test_band_check_noon_boundary_multi_bundle_and_null_day(self):
-        bundle1 = "/Volumes/Backup/alpha.sparsebundle"
-        bundle2 = "/Volumes/Backup/beta.sparsebundle"
-        self._write_bands({bundle1: self._bundle_entry(day="2026-12-13")})
+        bundle1, bundle2 = check.BANDS_EXPECTED_BUNDLES
+        self._write_bands({
+            bundle1: self._bundle_entry(day="2026-12-13"),
+            bundle2: self._bundle_entry(day="2026-12-13"),
+        })
 
         before_noon = datetime.fromisoformat("2026-12-14T11:59:59+08:00")
         res = self.items(before_noon)["band-check"]
@@ -1949,7 +2011,7 @@ class ProdCheckTests(unittest.TestCase):
         self.assertEqual(res["status"], "stale")
         self.assertEqual(res["expected"], "2026-12-14T07:00:00+08:00")
         self.assertEqual(res["latest"], "2026-12-13T07:00:00+08:00")
-        self.assertIn("alpha", res["detail"])
+        self.assertIn("JCV-Projects", res["detail"])
         self.assertIn("2026-12-13", res["detail"])
 
         # Two bundles: one today, one yesterday at 12:00.
@@ -1960,16 +2022,19 @@ class ProdCheckTests(unittest.TestCase):
         res = self.items(at_noon)["band-check"]
         self.assertEqual(res["status"], "stale")
         self.assertEqual(res["latest"], "2026-12-13T07:00:00+08:00")
-        self.assertIn("beta", res["detail"])
+        self.assertIn("JCV-Archive", res["detail"])
         self.assertIn("2026-12-13", res["detail"])
-        self.assertNotIn("alpha", res["detail"])
+        self.assertNotIn("JCV-Projects", res["detail"])
 
         # day is null (single and mixed).
-        self._write_bands({bundle1: self._bundle_entry(day=None)})
+        self._write_bands({
+            bundle1: self._bundle_entry(day=None),
+            bundle2: self._bundle_entry(day=None),
+        })
         res = self.items(at_noon)["band-check"]
         self.assertEqual(res["status"], "stale")
         self.assertIsNone(res["latest"])
-        self.assertIn("alpha", res["detail"])
+        self.assertIn("JCV-Projects", res["detail"])
         self.assertIn("尚未查成", res["detail"])
 
         self._write_bands({
@@ -1979,16 +2044,19 @@ class ProdCheckTests(unittest.TestCase):
         res = self.items(at_noon)["band-check"]
         self.assertEqual(res["status"], "stale")
         self.assertIsNone(res["latest"])
-        self.assertIn("beta", res["detail"])
+        self.assertIn("JCV-Archive", res["detail"])
 
         # Combined bad band and stale -> log_error with both details.
-        self._write_bands({bundle1: self._bundle_entry(bad=["b9"], day="2026-12-12")})
+        self._write_bands({
+            bundle1: self._bundle_entry(bad=["b9"], day="2026-12-12"),
+            bundle2: self._bundle_entry(day="2026-12-14"),
+        })
         res = self.items(at_noon)["band-check"]
         self.assertEqual(res["status"], "log_error")
         self.assertIn("b9", res["detail"])
         self.assertIn("叫 t8", res["detail"])
         self.assertIn("太久沒查成", res["detail"])
-        self.assertIn("alpha", res["detail"])
+        self.assertIn("JCV-Projects", res["detail"])
         self.assertIn("2026-12-12", res["detail"])
 
     def test_band_check_empty_cases_and_other_items_unaffected(self):
@@ -2091,9 +2159,14 @@ class ProdCheckTests(unittest.TestCase):
             json.dumps(bc, ensure_ascii=False).encode("utf-8")
 
     def test_band_check_redacts_sensitive_names(self):
+        projects, archive = check.BANDS_EXPECTED_BUNDLES
         secret_bundle = "/Volumes/Backup/https://example.invalid/?token=sample.sparsebundle"
         secret_band = "https://example.invalid/?private=band"
-        self._write_bands({secret_bundle: self._bundle_entry(bad=[secret_band], day="2026-12-14")})
+        self._write_bands({
+            projects: self._bundle_entry(day="2026-12-14"),
+            archive: self._bundle_entry(day="2026-12-14"),
+            secret_bundle: self._bundle_entry(bad=[secret_band], day="2026-12-14"),
+        })
         proc = self.cli()
         items = self.assert_contract(proc)
         self.assertEqual(items["band-check"]["status"], "log_error")

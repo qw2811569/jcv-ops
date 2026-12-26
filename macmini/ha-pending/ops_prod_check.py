@@ -91,6 +91,10 @@ BANDS_SCHEMA = "jcv.prod-watch-bands/v2"
 BANDS_HANDLED_SCHEMA = "jcv.bands-handled/v1"
 BANDS_DAY_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 BANDS_BAD_FILE_RE = re.compile(r"bands\..+\.bad")
+BANDS_EXPECTED_BUNDLES = (
+    "/Volumes/T7 Shield/JCV-Projects.sparsebundle",
+    "/Volumes/T7 Shield/JCV-Archive.sparsebundle",
+)
 PROGRAMS = {"podcast-login": "set_podcast_password.py", "ha-pending": "ha_pending.py"}
 AUDIO = "published.mp3"
 TAIPEI = timezone(timedelta(hours=8))
@@ -1028,12 +1032,15 @@ def band_check(bands_path, handled_path, now):
         else:
             handled_bundles = hb
 
-    bad_parts, stale_parts, days, has_null_day = [], [], [], False
-    for bundle_path, bad, parsed_day in parsed_bundles:
-        base = os.path.basename(bundle_path.rstrip("/")) or bundle_path
+    def _label(p):
+        base = os.path.basename(p.rstrip("/")) or p
         if base.endswith(".sparsebundle") and len(base) > len(".sparsebundle"):
             base = base[: -len(".sparsebundle")]
-        label = safe_summary(base)
+        return safe_summary(base)
+
+    bad_parts, stale_parts, days, has_null_day = [], [], [], False
+    for bundle_path, bad, parsed_day in parsed_bundles:
+        label = _label(bundle_path)
         hmap = handled_bundles.get(bundle_path, {})
         unhandled = [b for b in dict.fromkeys(bad) if not (isinstance(hmap.get(b), str) and hmap.get(b).strip())]
         if unhandled:
@@ -1046,6 +1053,10 @@ def band_check(bands_path, handled_path, now):
             days.append(parsed_day)
             if parsed_day < expected_date:
                 stale_parts.append(f"{label} {parsed_day.isoformat()}")
+    for expected_bundle in sorted(BANDS_EXPECTED_BUNDLES):
+        if expected_bundle not in bundles:
+            has_null_day = True
+            stale_parts.append(f"{_label(expected_bundle)} 沒有紀錄")
 
     latest = datetime(min(days).year, min(days).month, min(days).day, 7, 0, tzinfo=TAIPEI) if (not has_null_day and days) else None
     bad_files, scan_error = [], False
