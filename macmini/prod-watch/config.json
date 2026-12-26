@@ -137,6 +137,12 @@
         "allowed_exit_codes": [0]
       },
       {
+        "label": "local.jcv.prod-watch-bands",
+        "kind": "scheduled",
+        "group": "ops",
+        "allowed_exit_codes": [0]
+      },
+      {
         "label": "local.jcv.cd-puller",
         "kind": "scheduled",
         "group": "ops",
