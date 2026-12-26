@@ -4762,6 +4762,18 @@ def _bump_streak(prior, active, key):
     return value
 
 
+def _deadline_taipei_date(value):
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if stamp.tzinfo is not None:
+            stamp = stamp.astimezone(TAIPEI_TZ)
+    except (ValueError, OverflowError):
+        return None
+    return stamp.date()
+
+
 def _produce_events(grid, previous, preflight_enabled=False):
     issues = []
     changes = {}
@@ -4831,7 +4843,14 @@ def _produce_events(grid, previous, preflight_enabled=False):
             # Backfill legacy sent entries without sent_deadlines so upgrade never re-alerts.
             if before and key not in sent_deadlines:
                 sent_deadlines[key] = cell_deadline
-            rescheduled = bool(before and status == "missing" and sent_deadlines.get(key) != cell_deadline)
+            prev_deadline = sent_deadlines.get(key)
+            if index == "14":
+                deadline_changed = prev_deadline != cell_deadline
+            else:
+                prev_day = _deadline_taipei_date(prev_deadline)
+                curr_day = _deadline_taipei_date(cell_deadline)
+                deadline_changed = prev_day is None or curr_day is None or prev_day != curr_day
+            rescheduled = bool(before and status == "missing" and deadline_changed)
             read_err = status == "missing" and bool(cell.get("read_error"))
             if read_err:
                 read_streak = _bump_streak(prior_read_err, active_read_err, key)

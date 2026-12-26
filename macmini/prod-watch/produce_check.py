@@ -62,7 +62,8 @@ ITEMS = {
     7: Item("每週對帳單", "wed", "-1 21:00", ("{ep}/每週對帳單/*.jpg",)),
     8: Item("全市場族群掃描", "fri", NIGHT, ("{ep}/biaotai-raw-scan.json",), "metadata.generated_at_asia_taipei"),
     9: Item("族群表態預覽", "fri", "0 18:35", ("{ep}/biaotai-preview/preview-complete.json",)),
-    10: Item("自動選股名單", "fri", "0 17:20", ("{ep}/research-mainline-shadow-issuance.json",), "issued_at", "0 19:15"),
+    # Writer-picked list is issued after the 21:10 cutoff; retries run until 21:45 with a 50m outer cap.
+    10: Item("自動選股名單", "fri", "0 22:05", ("{ep}/research-mainline-shadow-issuance.json",), "issued_at", "0 22:05"),
     # The Friday lane settles the list of the previous Friday and writes in that episode's folder.
     11: Item("開獎自動入帳", "fri", "0 19:15", ("{previous}/research-mainline-shadow-settlement.json",), "settled_at"),
     12: Item("收回稿子", "*", NIGHT, (RECEIVED + "r*/" + SCRIPT,), "at"),
