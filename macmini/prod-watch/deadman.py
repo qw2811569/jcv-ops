@@ -368,10 +368,31 @@ def _save_state_atomic(state_dir: Path, state_path: Path, state: dict) -> None:
                 pass
 
 
-def _in_stateless_alert_window(now_utc: datetime) -> bool:
-    """When state cannot be written, alert at most once per day (09:00-09:14 Taipei)."""
+def _in_stateless_alert_window(
+    now_utc: datetime,
+    status: dict = None,
+    max_age_minutes: float = 45.0,
+) -> bool:
+    """When state cannot be written, alert in the 09:00-09:14 Taipei window or once on initial staleness.
+
+    For stale latest.json (reason == 'stale'), also alert when age is within
+    (max_age_minutes, max_age_minutes + 15] so a 15-minute schedule sends one
+    immediate alert even when the disk is full.
+    """
     now_tw = now_utc.astimezone(TAIPEI)
-    return now_tw.hour == 9 and now_tw.minute < 15
+    if now_tw.hour == 9 and now_tw.minute < 15:
+        return True
+    if not isinstance(status, dict) or status.get("reason") != "stale":
+        return False
+    last_at_raw = status.get("last_at_utc")
+    if not last_at_raw:
+        return False
+    try:
+        last_utc = parse_iso_tz(last_at_raw)
+    except ValueError:
+        return False
+    age = now_utc - last_utc
+    return timedelta(minutes=max_age_minutes) < age <= timedelta(minutes=max_age_minutes + 15.0)
 
 
 def run_check(
@@ -405,7 +426,7 @@ def run_check(
     can_write_state = True
     if not check_only:
         try:
-            _save_state_atomic(state_dir, state_path, state)
+            _save_state_atomic(state_dir, state_path, {"alerted": next_alerted})
         except OSError:
             can_write_state = False
             state_error = "STATE_WRITE_FAILED"
@@ -414,13 +435,13 @@ def run_check(
         if grace:
             action = "suppressed_grace"
         elif not can_write_state:
-            if _in_stateless_alert_window(now_utc):
+            if _in_stateless_alert_window(now_utc, status, max_age_minutes=max_age_minutes):
                 action = "alert_stateless"
                 tg_env = read_telegram_env(env_file)
                 _, telegram_status = dispatch_telegram(
                     tg_env,
                     api_base,
-                    status["message"] + "（狀態檔寫不進去，每天僅提醒一次）",
+                    status["message"] + "（狀態檔寫不進去，可能是內碟滿了）",
                     timeout=timeout,
                 )
             else:

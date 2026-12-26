@@ -226,11 +226,147 @@ class DeadmanTests(unittest.TestCase):
         self.assertFalse(self.state_dir.exists())
         self.assertEqual(len(self.tg.messages), 0)
 
+    def test_surrogate_in_state_file_alerts_once_and_recovers_once(self):
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        (self.state_dir / "state.json").write_bytes(
+            b'{"alerted": false, "last_reason": "\\ud800"}\n'
+        )
+        self.write_latest(NOW - timedelta(minutes=46))
+        for i in range(5):
+            res = self.run_once(now=NOW + timedelta(minutes=15 * i))
+            self.assertFalse(res["healthy"])
+            self.assertTrue(res["alerted"])
+            self.assertNotIn("state_error", res)
+        self.assertEqual(len(self.tg.messages), 1)
+
+        recover_now = NOW + timedelta(minutes=75)
+        self.write_latest(recover_now - timedelta(minutes=5))
+        res = self.run_once(now=recover_now)
+        self.assertTrue(res["healthy"])
+        self.assertFalse(res["alerted"])
+        self.assertEqual(res["action"], "recover")
+        self.assertEqual(len(self.tg.messages), 2)
+        self.assertIn("巡檢恢復", self.tg.messages[1]["text"])
+
+    def test_readonly_state_dir_initial_stale_window_and_3h_cadence(self):
+        if os.geteuid() == 0:
+            self.skipTest("chmod 0555 does not deny root")
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.state_dir.chmod(0o555)
+        self.addCleanup(self.state_dir.chmod, 0o755)
+
+        expected = {
+            44: (True, "none", 0),
+            46: (False, "alert_stateless", 1),
+            59: (False, "alert_stateless", 1),
+            61: (False, "suppressed_state_error", 0),
+        }
+        for age_minutes, (healthy, action, count) in expected.items():
+            with self.subTest(age_minutes=age_minutes):
+                self.tg.messages.clear()
+                self.write_latest(NOW - timedelta(minutes=age_minutes))
+                res = self.run_once(now=NOW)
+                self.assertEqual(res["healthy"], healthy)
+                self.assertEqual(res["action"], action)
+                self.assertEqual(res["state_error"], "STATE_WRITE_FAILED")
+                self.assertEqual(len(self.tg.messages), count)
+                if count:
+                    self.assertIn(
+                        "（狀態檔寫不進去，可能是內碟滿了）",
+                        self.tg.messages[0]["text"],
+                    )
+
+        # Custom max_age_minutes=30.0 -> initial window is (30, 45].
+        for age_minutes, count in ((40, 1), (46, 0)):
+            with self.subTest(custom_max_age=30.0, age_minutes=age_minutes):
+                self.tg.messages.clear()
+                self.write_latest(NOW - timedelta(minutes=age_minutes))
+                res = deadman.run_check(
+                    latest_path=self.latest,
+                    state_dir=self.state_dir,
+                    env_file=str(self.env_file),
+                    api_base=self.tg.base_url,
+                    timeout=5.0,
+                    max_age_minutes=30.0,
+                    now=NOW,
+                    sysctl_fn=_sysctl_old,
+                )
+                self.assertEqual(res["state_error"], "STATE_WRITE_FAILED")
+                self.assertEqual(len(self.tg.messages), count)
+
+        # 15-minute cadence from just stopped to 3 hours stopped (both aligned and unaligned).
+        for offset in (0, 1):
+            with self.subTest(cadence_offset_minutes=offset):
+                self.tg.messages.clear()
+                self.write_latest(NOW - timedelta(minutes=offset))
+                for i in range(13):
+                    res = self.run_once(now=NOW + timedelta(minutes=15 * i))
+                    self.assertEqual(res["state_error"], "STATE_WRITE_FAILED")
+                self.assertEqual(len(self.tg.messages), 1)
+                self.assertIn(
+                    "（狀態檔寫不進去，可能是內碟滿了）",
+                    self.tg.messages[0]["text"],
+                )
+
+    def test_readonly_state_dir_non_stale_only_alerts_in_0900_window(self):
+        if os.geteuid() == 0:
+            self.skipTest("chmod 0555 does not deny root")
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.state_dir.chmod(0o555)
+        self.addCleanup(self.state_dir.chmod, 0o755)
+
+        # Missing latest.json outside 09:00 Taipei -> no alert.
+        res = self.run_once(now=NOW)
+        self.assertEqual(res["reason"], "missing")
+        self.assertEqual(res["action"], "suppressed_state_error")
+        self.assertEqual(res["state_error"], "STATE_WRITE_FAILED")
+        self.assertEqual(len(self.tg.messages), 0)
+
+        # Missing latest.json at 09:05 Taipei -> sends 1 alert.
+        nine_05_tw = datetime.fromisoformat("2026-12-25T09:05:00+08:00").astimezone(timezone.utc)
+        res = self.run_once(now=nine_05_tw)
+        self.assertEqual(res["reason"], "missing")
+        self.assertEqual(res["action"], "alert_stateless")
+        self.assertEqual(res["telegram"], "sent")
+        self.assertEqual(len(self.tg.messages), 1)
+        self.assertIn("（狀態檔寫不進去，可能是內碟滿了）", self.tg.messages[0]["text"])
+
+        # Corrupt and future latest.json outside 09:00 Taipei -> no alert.
+        self.tg.messages.clear()
+        self.latest.write_bytes(b"{broken")
+        res = self.run_once(now=NOW)
+        self.assertEqual(res["reason"], "corrupt")
+        self.assertEqual(res["action"], "suppressed_state_error")
+        self.assertEqual(len(self.tg.messages), 0)
+
+        self.write_latest(NOW + timedelta(minutes=6))
+        res = self.run_once(now=NOW)
+        self.assertEqual(res["reason"], "future")
+        self.assertEqual(res["action"], "suppressed_state_error")
+        self.assertEqual(len(self.tg.messages), 0)
+
+    def test_readonly_state_dir_boot_grace_suppresses_stateless_alert(self):
+        if os.geteuid() == 0:
+            self.skipTest("chmod 0555 does not deny root")
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.state_dir.chmod(0o555)
+        self.addCleanup(self.state_dir.chmod, 0o755)
+        self.write_latest(NOW - timedelta(minutes=46))
+
+        def recent_boot(key: str) -> str:
+            ts = int((NOW - timedelta(minutes=10)).timestamp())
+            return f"{{ sec = {ts}, usec = 0 }}" if key == "kern.boottime" else "{ sec = 0, usec = 0 }"
+
+        res = self.run_once(now=NOW, sysctl_fn=recent_boot)
+        self.assertTrue(res["grace"])
+        self.assertEqual(res["action"], "suppressed_grace")
+        self.assertEqual(len(self.tg.messages), 0)
+
     def test_readonly_state_dir_throttles_alert_and_suppresses_recovery(self):
         if os.geteuid() == 0:
             self.skipTest("chmod 0555 does not deny root")
-        # Unhealthy outside 09:00-09:14 Taipei -> 0 alerts across 5 rounds.
-        self.write_latest(NOW - timedelta(minutes=46))
+        # Unhealthy outside 09:00-09:14 Taipei and outside initial stale window -> 0 alerts across 5 rounds.
+        self.write_latest(NOW - timedelta(minutes=90))
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.state_dir.chmod(0o555)
         self.addCleanup(self.state_dir.chmod, 0o755)
@@ -241,21 +377,22 @@ class DeadmanTests(unittest.TestCase):
 
         # Unhealthy during 09:00-09:14 Taipei window -> at most 1 alert across 5 rounds.
         nine_am_tw = datetime.fromisoformat("2026-12-24T09:00:00+08:00").astimezone(timezone.utc)
-        self.write_latest(nine_am_tw - timedelta(minutes=46))
+        self.write_latest(nine_am_tw - timedelta(hours=2))
         for i in range(5):
             res = self.run_once(now=nine_am_tw + timedelta(minutes=15 * i))
             self.assertEqual(res["state_error"], "STATE_WRITE_FAILED")
         self.assertEqual(len(self.tg.messages), 1)
-        self.assertIn("每天僅提醒一次", self.tg.messages[0]["text"])
+        self.assertIn("狀態檔寫不進去，可能是內碟滿了", self.tg.messages[0]["text"])
 
         # Existing alerted: true in read-only dir -> 0 recovery alerts across 5 rounds.
         self.tg.messages.clear()
         self.state_dir.chmod(0o755)
         (self.state_dir / "state.json").write_text(json.dumps({"alerted": True}), encoding="utf-8")
         self.state_dir.chmod(0o555)
-        self.write_latest(NOW - timedelta(minutes=5))
         for i in range(5):
-            res = self.run_once(now=NOW + timedelta(minutes=15 * i))
+            run_now = NOW + timedelta(minutes=15 * i)
+            self.write_latest(run_now - timedelta(minutes=5))
+            res = self.run_once(now=run_now)
             self.assertEqual(res["state_error"], "STATE_WRITE_FAILED")
             self.assertEqual(res["action"], "suppressed_state_error")
         self.assertEqual(len(self.tg.messages), 0)
@@ -266,15 +403,17 @@ class DeadmanTests(unittest.TestCase):
         for i in range(5):
             res = self.run_once(now=NOW + timedelta(minutes=15 * i))
             self.assertEqual(res["state_error"], "STATE_WRITE_FAILED")
-        self.assertEqual(len(self.tg.messages), 0)
+        self.assertEqual(len(self.tg.messages), 1)
+        self.assertIn("狀態檔寫不進去，可能是內碟滿了", self.tg.messages[0]["text"])
 
+        self.tg.messages.clear()
         nine_am_tw = datetime.fromisoformat("2026-12-24T09:00:00+08:00").astimezone(timezone.utc)
-        self.write_latest(nine_am_tw - timedelta(minutes=46))
+        self.write_latest(nine_am_tw - timedelta(hours=2))
         for i in range(5):
             res = self.run_once(now=nine_am_tw + timedelta(minutes=15 * i))
             self.assertEqual(res["state_error"], "STATE_WRITE_FAILED")
         self.assertEqual(len(self.tg.messages), 1)
-        self.assertIn("每天僅提醒一次", self.tg.messages[0]["text"])
+        self.assertIn("狀態檔寫不進去，可能是內碟滿了", self.tg.messages[0]["text"])
 
     def test_extreme_timestamp_and_non_ascii_token_do_not_crash(self):
         self.latest.write_text(json.dumps({"at_utc": "9999-12-31T23:59:59Z"}), encoding="utf-8")
