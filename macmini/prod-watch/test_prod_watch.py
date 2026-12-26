@@ -13,6 +13,7 @@ import io
 import json
 import os
 from pathlib import Path
+import plistlib
 import socket
 import stat
 import subprocess
@@ -39,6 +40,7 @@ def load_module():
 
 
 PW = load_module()
+_REAL_RUN_SCAN = PW._run_scan
 
 
 def make_statvfs(total_gib=100.0, used_gib=50.0, avail_gib=50.0, frsize=4096):
@@ -242,15 +244,25 @@ class ConfigSanityTests(unittest.TestCase):
         self.assertEqual(cfg["alerting"]["throttle_seconds"], 21600)
         self.assertEqual(cfg["telegram"]["env_file"], "~/.config/jcv/portfolio-dashboard/portfolio-runtime.env")
         services = cfg["launchd"]["services"]
-        self.assertEqual(len(services), 26)
+        self.assertEqual(len(services), 27)
         keep_alive = [s["label"] for s in services if s["kind"] == "keep_alive"]
         scheduled = [s["label"] for s in services if s["kind"] == "scheduled"]
         self.assertEqual(len(keep_alive), 9)
-        self.assertEqual(len(scheduled), 17)
+        self.assertEqual(len(scheduled), 18)
         self.assertIn("tw.jcv.course-site.gateway", keep_alive)
         self.assertIn("tw.jcv.imap-backup", scheduled)
         self.assertIn("com.jiucai.mac-disk-watch", scheduled)
         self.assertIn("local.jcv.cd-puller", scheduled)
+        bands_svc = next((s for s in services if s["label"] == "local.jcv.prod-watch-bands"), None)
+        self.assertEqual(
+            bands_svc,
+            {
+                "label": "local.jcv.prod-watch-bands",
+                "kind": "scheduled",
+                "group": "ops",
+                "allowed_exit_codes": [0],
+            },
+        )
         self.assertEqual(cfg["http_checks"][0]["port"], 18201)
         self.assertEqual(cfg["disk"]["volumes"][0]["warn_pct"], 90.0)
         projects = next(v for v in cfg["disk"]["volumes"] if v["name"] == "jcv-projects")
@@ -5501,6 +5513,15 @@ class BandCheckTests(InProcessScanTests):
             osascript_sender=lambda t, b: True,
         )
 
+    def _run_bands(self, now, check_only=False, no_notify=False, telegram_sender=None):
+        return PW.run_bands_only(
+            self.cfg,
+            now=now,
+            check_only=check_only,
+            no_notify=no_notify,
+            telegram_sender=telegram_sender or self._fake_tg,
+        )
+
     def _read_bands(self):
         return json.loads((self.state_dir / "bands.json").read_text(encoding="utf-8"))
 
@@ -5510,10 +5531,8 @@ class BandCheckTests(InProcessScanTests):
         self._write_band(self.bundle_a, "1b", zero_tail=16384, mtime=old_mtime)
         self._write_band(self.bundle_b, "2a", zero_tail=0, mtime=old_mtime)
 
-        r_base = self._run(self._tw(27, 7, 5))
+        r_base = self._run_bands(self._tw(27, 7, 5))
         self.assertTrue(r_base["ok"], r_base)
-        self.assertEqual(r_base["issue_count"], 0)
-        self.assertEqual(r_base["issues"], [])
         self.assertEqual(len(self.sent_messages), 2)
         self.assertIn("外接碟檢查建立基準：JCV-Projects 2 段", self.sent_messages[0])
         self.assertIn("外接碟檢查建立基準：JCV-Archive 1 段", self.sent_messages[1])
@@ -5521,36 +5540,45 @@ class BandCheckTests(InProcessScanTests):
         self.assertEqual(saved["bundles"][str(self.bundle_a)]["seen"], ["1a", "1b"])
         self.assertEqual(saved["bundles"][str(self.bundle_a)]["bad"], [])
         self.assertEqual(saved["bundles"][str(self.bundle_b)]["seen"], ["2a"])
-        # latest.json carries band_check report
+        # latest.json is NOT written by bands-only; regular run_once carries band_check report
+        self.assertFalse((self.state_dir / "latest.json").exists())
+        r_watch = self._run(self._tw(27, 7, 15))
+        self.assertTrue(r_watch["ok"], r_watch)
+        self.assertEqual(r_watch["issue_count"], 0)
+        self.assertEqual(r_watch["issues"], [])
         latest = json.loads((self.state_dir / "latest.json").read_text(encoding="utf-8"))
         self.assertIn("band_check", latest)
 
-        # Day 2: 1 good + 1 bad -> only 1 bad notification, ok/issue_count/active_issues untouched
+        # Day 2: 1 good + 1 bad -> only 1 bad notification, regular ok/issue_count/active_issues untouched
         self._write_band(self.bundle_a, "b0", zero_tail=0, mtime=old_mtime)
         self._write_band(self.bundle_a, "b1", zero_tail=16384, mtime=old_mtime)
-        r_d2 = self._run(self._tw(28, 7, 5))
-        self.assertTrue(r_d2["ok"])
-        self.assertEqual(r_d2["issue_count"], 0)
-        self.assertEqual(r_d2["issues"], [])
+        r_d2 = self._run_bands(self._tw(28, 7, 5))
+        self.assertTrue(r_d2["ok"], r_d2)
         self.assertEqual(len(self.sent_messages), 3)
         self.assertIn("外接碟 JCV-Projects 有 1 個新段尾巴是 0，可能有檔案寫壞：b1", self.sent_messages[2])
         self.assertNotIn("b0", self.sent_messages[2])
         self.assertEqual(self._read_bands()["bundles"][str(self.bundle_a)]["told"], ["b1"])
+        r_watch2 = self._run(self._tw(28, 7, 15))
+        self.assertTrue(r_watch2["ok"])
+        self.assertEqual(r_watch2["issue_count"], 0)
+        self.assertEqual(r_watch2["issues"], [])
         pw_state = json.loads((self.state_dir / "prod-watch-state.json").read_text(encoding="utf-8"))
         self.assertEqual(pw_state["active_issues"], {})
 
         # Same day & next day: never repeats, no recovery
-        r_same = self._run(self._tw(28, 7, 20))
-        r_d3 = self._run(self._tw(29, 7, 5))
+        r_same = self._run_bands(self._tw(28, 7, 20))
+        r_d3 = self._run_bands(self._tw(29, 7, 5))
+        self.assertTrue(r_same["ok"])
+        self.assertTrue(r_d3["ok"])
         self.assertEqual(len(self.sent_messages), 3)
-        self.assertEqual(r_same["recoveries_due"], [])
-        self.assertEqual(r_d3["recoveries_due"], [])
+        r_watch3 = self._run(self._tw(29, 7, 15))
+        self.assertEqual(r_watch3["recoveries_due"], [])
 
     def test_delivery_failure_retries_and_save_failure_blocks_send(self):
         old_mtime = self._tw(26, 12, 0).timestamp()
         self._write_band(self.bundle_a, "a0", zero_tail=0, mtime=old_mtime)
         self._write_band(self.bundle_b, "a2", zero_tail=0, mtime=old_mtime)
-        self._run(self._tw(27, 7, 5))
+        self._run_bands(self._tw(27, 7, 5))
         self.sent_messages.clear()
 
         self._write_band(self.bundle_a, "b1", zero_tail=16384, mtime=old_mtime)
@@ -5564,36 +5592,40 @@ class BandCheckTests(InProcessScanTests):
             return orig_save(path, state, indent=indent)
 
         with mock.patch.object(PW, "_save_json_state", side_effect=fail_bands_save):
-            r_unwritable = self._run(self._tw(28, 7, 5))
+            r_unwritable = self._run_bands(self._tw(28, 7, 5))
+        self.assertFalse(r_unwritable["ok"])
         self.assertIn("state_error", r_unwritable["band_check"])
         self.assertEqual(self.sent_messages, [])
 
-        # Save works, delivery fails -> told stays empty
+        # Save works, delivery fails -> told stays empty and ok is False
         def fail_tg(api_base, token, chat_id, text, timeout=10):
             return {"ok": False, "error": "network"}
 
-        self._run(self._tw(28, 7, 20), telegram_sender=fail_tg)
+        r_fail_tg = self._run_bands(self._tw(28, 7, 20), telegram_sender=fail_tg)
+        self.assertFalse(r_fail_tg["ok"])
         self.assertEqual(self._read_bands()["bundles"][str(self.bundle_a)]["bad"], ["b1"])
         self.assertEqual(self._read_bands()["bundles"][str(self.bundle_a)]["told"], [])
 
         # m7: same day cached retry (no scan) while save fails must NOT send
         with mock.patch.object(PW, "_save_json_state", side_effect=fail_bands_save), \
              mock.patch.object(PW, "_band_scan", side_effect=AssertionError("should not rescan same day")):
-            self._run(self._tw(28, 7, 30))
+            r_retry_fail = self._run_bands(self._tw(28, 7, 30))
+        self.assertFalse(r_retry_fail["ok"])
         self.assertEqual(self.sent_messages, [])
 
-        # Next round delivery succeeds -> told recorded, subsequent round silent
-        self._run(self._tw(28, 7, 45))
+        # Next round delivery succeeds -> told recorded, ok True, subsequent round silent
+        r_ok = self._run_bands(self._tw(28, 7, 45))
+        self.assertTrue(r_ok["ok"])
         self.assertEqual(len(self.sent_messages), 1)
         self.assertEqual(self._read_bands()["bundles"][str(self.bundle_a)]["told"], ["b1"])
-        self._run(self._tw(28, 8, 0))
+        self._run_bands(self._tw(28, 8, 0))
         self.assertEqual(len(self.sent_messages), 1)
 
     def test_bundle_isolation_and_noon_error_once_per_day(self):
         old_mtime = self._tw(26, 12, 0).timestamp()
         self._write_band(self.bundle_a, "a0", zero_tail=0, mtime=old_mtime)
         self._write_band(self.bundle_b, "b0", zero_tail=0, mtime=old_mtime)
-        self._run(self._tw(27, 7, 5))
+        self._run_bands(self._tw(27, 7, 5))
         self.sent_messages.clear()
 
         self._write_band(self.bundle_a, "a1", zero_tail=16384, mtime=old_mtime)
@@ -5605,7 +5637,8 @@ class BandCheckTests(InProcessScanTests):
             return orig_scan(bundle, seen, now)
 
         with mock.patch.object(PW, "_band_scan", side_effect=timeout_b):
-            r_am = self._run(self._tw(28, 7, 5))
+            r_am = self._run_bands(self._tw(28, 7, 5))
+            self.assertFalse(r_am["ok"])
             self.assertEqual(r_am["band_check"]["bundles"]["JCV-Projects"]["bad_count"], 1)
             self.assertEqual(r_am["band_check"]["bundles"]["JCV-Archive"]["error"], "逾時")
             self.assertEqual(len(self.sent_messages), 1)
@@ -5613,10 +5646,12 @@ class BandCheckTests(InProcessScanTests):
             self.assertFalse(any("沒查成" in m for m in self.sent_messages))
 
             # After 12:00 -> sends 1 "沒查成" for B, only once per day
-            self._run(self._tw(28, 12, 5))
+            r_noon = self._run_bands(self._tw(28, 12, 5))
+            self.assertFalse(r_noon["ok"])
             self.assertEqual(len(self.sent_messages), 2)
             self.assertIn("外接碟檢查今天還沒查成：JCV-Archive", self.sent_messages[1])
-            self._run(self._tw(28, 12, 20))
+            r_noon2 = self._run_bands(self._tw(28, 12, 20))
+            self.assertFalse(r_noon2["ok"])
             self.assertEqual(len(self.sent_messages), 2)
 
     def test_non_hex_ignored_and_state_reloads_cleanly(self):
@@ -5624,7 +5659,7 @@ class BandCheckTests(InProcessScanTests):
         self._write_band(self.bundle_a, "1a", zero_tail=0, mtime=old_mtime)
         self._write_band(self.bundle_a, "copy", zero_tail=16384, mtime=old_mtime)
         self.cfg["band_check"] = {"bundles": [str(self.bundle_a)]}
-        self._run(self._tw(27, 7, 5))
+        self._run_bands(self._tw(27, 7, 5))
         saved = self._read_bands()
         self.assertEqual(saved["bundles"][str(self.bundle_a)]["seen"], ["1a"])
         state, status = PW._load_band_state(self.state_dir / "bands.json")
@@ -5635,18 +5670,18 @@ class BandCheckTests(InProcessScanTests):
         old_mtime = self._tw(26, 12, 0).timestamp()
         self._write_band(self.bundle_a, "a0", zero_tail=0, mtime=old_mtime)
         self.cfg["band_check"] = {"bundles": [str(self.bundle_a)]}
-        self._run(self._tw(27, 7, 5))
+        self._run_bands(self._tw(27, 7, 5))
         self.sent_messages.clear()
 
         self._write_band(self.bundle_a, "c0", size=self.BAND_BYTES - 4096, zero_tail=16384, mtime=old_mtime)
         recent = self._write_band(self.bundle_a, "c1", zero_tail=16384, mtime=self._tw(28, 6, 50).timestamp())
-        self._run(self._tw(28, 7, 5))
+        self._run_bands(self._tw(28, 7, 5))
         self.assertEqual(self._read_bands()["bundles"][str(self.bundle_a)]["seen"], ["a0"])
         self.assertEqual(self.sent_messages, [])
 
         self._write_band(self.bundle_a, "c0", size=self.BAND_BYTES, zero_tail=16384, mtime=old_mtime)
         os.utime(recent, (old_mtime, old_mtime))
-        self._run(self._tw(29, 7, 5))
+        self._run_bands(self._tw(29, 7, 5))
         self.assertEqual(len(self.sent_messages), 1)
         self.assertIn("c0、c1", self.sent_messages[0])
 
@@ -5657,7 +5692,8 @@ class BandCheckTests(InProcessScanTests):
         self.state_dir.mkdir(parents=True, exist_ok=True)
         (self.state_dir / "bands.json").write_text("{bad json", encoding="utf-8")
 
-        self._run(self._tw(28, 7, 5))
+        r1 = self._run_bands(self._tw(28, 7, 5))
+        self.assertTrue(r1["ok"])
         bad_files = list(self.state_dir.glob("bands.*.bad"))
         self.assertEqual(len(bad_files), 1)
         self.assertEqual(bad_files[0].read_text(encoding="utf-8"), "{bad json")
@@ -5665,7 +5701,8 @@ class BandCheckTests(InProcessScanTests):
         self.assertIn("外接碟檢查紀錄壞掉，重新建立基準：JCV-Projects 1 段", self.sent_messages[0])
 
         # Next round does not re-rename or resend
-        self._run(self._tw(28, 7, 20))
+        r2 = self._run_bands(self._tw(28, 7, 20))
+        self.assertTrue(r2["ok"])
         self.assertEqual(len(list(self.state_dir.glob("bands.*.bad"))), 1)
         self.assertEqual(len(self.sent_messages), 1)
 
@@ -5674,16 +5711,17 @@ class BandCheckTests(InProcessScanTests):
         self._write_band(self.bundle_a, "a0", zero_tail=0, mtime=old_mtime)
         self.cfg["band_check"] = {"bundles": [str(self.bundle_a)]}
         self.cfg["hygiene"] = {"repo_roots": [], "temp_roots": [], "throttle_seconds": 86400}
-        self._run(self._tw(27, 7, 5))
+        self._run_bands(self._tw(27, 7, 5))
         self._write_band(self.bundle_a, "b1", zero_tail=16384, mtime=old_mtime)
-        self._run(self._tw(28, 7, 5))
+        self._run_bands(self._tw(28, 7, 5))
         self.assertEqual(len(self.sent_messages), 2)
         self.sent_messages.clear()
 
-        # Simulate old version (no _band_watch) running against the same state_dir with hygiene enabled
+        # Simulate old version running against the same state_dir with hygiene enabled
+        write_healthy_imap(self.root, self._tw(28, 7, 20))
         cfg_old = dict(self.cfg)
         cfg_old.pop("band_check", None)
-        with mock.patch.object(PW, "_band_watch", return_value={}):
+        with mock.patch.object(PW, "_read_band_report", return_value={}):
             r_old = PW.run_once(
                 cfg_old, now=self._tw(28, 7, 20), uid=501, run_cmd=make_fake_launchctl({}),
                 statvfs_fn=lambda p: make_statvfs(200, 100, 100), ismount_fn=lambda p: True,
@@ -5694,7 +5732,7 @@ class BandCheckTests(InProcessScanTests):
 
         # Upgrade back with a new bad band c1 during rollback -> b1 not re-sent, c1 caught & sent
         self._write_band(self.bundle_a, "c1", zero_tail=16384, mtime=old_mtime)
-        self._run(self._tw(29, 7, 5))
+        self._run_bands(self._tw(29, 7, 5))
         self.assertEqual(len(self.sent_messages), 1)
         self.assertIn("c1", self.sent_messages[0])
         self.assertNotIn("b1", self.sent_messages[0])
@@ -5704,21 +5742,21 @@ class BandCheckTests(InProcessScanTests):
         self._write_band(self.bundle_a, "a0", zero_tail=0, mtime=old_mtime)
         self.cfg["band_check"] = {"bundles": [str(self.bundle_a)]}
 
-        r_chk = self._run(self._tw(27, 7, 5), check_only=True)
+        r_chk = self._run_bands(self._tw(27, 7, 5), check_only=True)
         self.assertIn("band_check", r_chk)
         self.assertFalse(self.state_dir.exists())
         self.assertEqual(self.sent_messages, [])
 
-        self._run(self._tw(27, 7, 5), no_notify=True)
+        self._run_bands(self._tw(27, 7, 5), no_notify=True)
         self.assertEqual(self.sent_messages, [])
         self._write_band(self.bundle_a, "b1", zero_tail=16384, mtime=old_mtime)
-        self._run(self._tw(28, 7, 5), no_notify=True)
+        self._run_bands(self._tw(28, 7, 5), no_notify=True)
         self.assertEqual(self.sent_messages, [])
         self.assertEqual(self._read_bands()["bundles"][str(self.bundle_a)]["bad"], ["b1"])
         self.assertEqual(self._read_bands()["bundles"][str(self.bundle_a)]["told"], [])
 
         # First normal run delivers pending notification
-        self._run(self._tw(28, 7, 20))
+        self._run_bands(self._tw(28, 7, 20))
         self.assertEqual(len(self.sent_messages), 1)
         self.assertIn("b1", self.sent_messages[0])
 
@@ -5743,7 +5781,7 @@ class BandCheckTests(InProcessScanTests):
             telegram_sender=lambda a, t, c, txt, timeout=10: (msgs_off.append(txt) or {"ok": True}),
             osascript_sender=lambda t, b: True,
         )
-        with mock.patch.object(PW, "_band_watch", side_effect=RuntimeError("boom")):
+        with mock.patch.object(PW, "_read_band_report", side_effect=RuntimeError("boom")):
             r_boom = PW.run_once(
                 cfg_boom, now=now, uid=501, run_cmd=bad_launchctl,
                 statvfs_fn=lambda p: make_statvfs(200, 100, 100), ismount_fn=lambda p: True,
@@ -5827,7 +5865,8 @@ class BandCheckTests(InProcessScanTests):
             return orig_save(path, state, indent=indent)
 
         with mock.patch.object(PW, "_save_json_state", side_effect=fail_first_save):
-            self._run(self._tw(27, 7, 5))
+            r1 = self._run_bands(self._tw(27, 7, 5))
+        self.assertFalse(r1["ok"])
         saved1 = self._read_bands()["bundles"]
         self.assertNotIn(str(self.bundle_a), saved1)
         self.assertIn(str(self.bundle_b), saved1)
@@ -5835,7 +5874,8 @@ class BandCheckTests(InProcessScanTests):
         self.assertIn("JCV-Archive", self.sent_messages[0])
 
         # Next round: bundle A builds baseline and sends its baseline message
-        self._run(self._tw(27, 7, 20))
+        r2 = self._run_bands(self._tw(27, 7, 20))
+        self.assertTrue(r2["ok"])
         saved2 = self._read_bands()["bundles"]
         self.assertIn(str(self.bundle_a), saved2)
         self.assertEqual(len(self.sent_messages), 2)
@@ -5845,7 +5885,7 @@ class BandCheckTests(InProcessScanTests):
         old_mtime = self._tw(26, 12, 0).timestamp()
         self._write_band(self.bundle_a, "a0", zero_tail=0, mtime=old_mtime)
         self.cfg["band_check"] = {"bundles": [str(self.bundle_a)]}
-        self._run(self._tw(27, 7, 5))
+        self._run_bands(self._tw(27, 7, 5))
         before = (self.state_dir / "bands.json").read_text(encoding="utf-8")
         self.sent_messages.clear()
 
@@ -5858,14 +5898,16 @@ class BandCheckTests(InProcessScanTests):
 
         with mock.patch.object(PW, "read_regular_json", side_effect=fail_bands_read), \
              mock.patch.object(PW, "_band_scan", side_effect=AssertionError("should not scan on read error")):
-            r = self._run(self._tw(28, 7, 5))
+            r = self._run_bands(self._tw(28, 7, 5))
+        self.assertFalse(r["ok"])
         self.assertIn("暫時讀不到", r["band_check"]["error"])
         self.assertEqual(list(self.state_dir.glob("bands.*.bad")), [])
         self.assertEqual((self.state_dir / "bands.json").read_text(encoding="utf-8"), before)
         self.assertEqual(self.sent_messages, [])
 
         # Next round without error resumes normally
-        r_ok = self._run(self._tw(28, 7, 20))
+        r_ok = self._run_bands(self._tw(28, 7, 20))
+        self.assertTrue(r_ok["ok"])
         self.assertNotIn("error", r_ok["band_check"])
         self.assertEqual(r_ok["band_check"]["bundles"]["JCV-Projects"]["day"], "2026-12-28")
 
@@ -5874,15 +5916,301 @@ class BandCheckTests(InProcessScanTests):
         self._write_band(self.bundle_a, "a0", zero_tail=0, mtime=old_mtime)
         self._write_band(self.bundle_a, "a1", zero_tail=0, mtime=old_mtime)
         self.cfg["band_check"] = {"bundles": [str(self.bundle_a)]}
-        self._run(self._tw(27, 7, 5))
+        self._run_bands(self._tw(27, 7, 5))
 
         self._write_band(self.bundle_a, "b0", size=self.BAND_BYTES - 4096, zero_tail=0, mtime=old_mtime)
-        r_scan = self._run(self._tw(28, 7, 5))
-        r_cached = self._run(self._tw(28, 7, 20))
+        r_scan = self._run_bands(self._tw(28, 7, 5))
+        r_cached = self._run_bands(self._tw(28, 7, 20))
         for res in (r_scan, r_cached):
             info = res["band_check"]["bundles"]["JCV-Projects"]
             self.assertNotIn("total", info)
             self.assertEqual(info["seen_count"], 2)
+
+    def test_regular_run_once_never_scans_or_writes_bands_json(self):
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        bands_path = self.state_dir / "bands.json"
+        doc = {
+            "schema": PW.BAND_STATE_SCHEMA,
+            "bundles": {
+                str(self.bundle_a): {
+                    "seen": ["a0", "a1"],
+                    "bad": ["b1"],
+                    "told": ["b1"],
+                    "day": "2026-12-27",
+                    "error_day": None,
+                    "manual_day": "2026-12-27",
+                }
+            },
+            "pending_error_day": {},
+        }
+        raw = json.dumps(doc, ensure_ascii=False)
+        bands_path.write_text(raw, encoding="utf-8")
+        fixed_mtime = self._tw(27, 7, 10).timestamp()
+        os.utime(bands_path, (fixed_mtime, fixed_mtime))
+        self.cfg["band_check"] = {"bundles": [str(self.bundle_a), str(self.bundle_b)]}
+
+        orig_save = PW._save_json_state
+
+        def forbid_bands_write(path, state, indent=None):
+            if Path(path).name == "bands.json":
+                raise AssertionError("regular prod-watch must not write bands.json")
+            return orig_save(path, state, indent=indent)
+
+        with mock.patch.object(PW, "_band_scan", side_effect=AssertionError("regular prod-watch must not scan bands")), \
+             mock.patch.object(PW, "_save_json_state", side_effect=forbid_bands_write):
+            r_norm = self._run(self._tw(28, 8, 0))
+            r_chk = self._run(self._tw(28, 8, 15), check_only=True)
+
+        self.assertEqual(bands_path.read_text(encoding="utf-8"), raw)
+        self.assertEqual(bands_path.stat().st_mtime, fixed_mtime)
+        self.assertEqual(self.sent_messages, [])
+        latest = json.loads((self.state_dir / "latest.json").read_text(encoding="utf-8"))
+        for rep in (r_norm["band_check"], r_chk["band_check"], latest["band_check"]):
+            self.assertNotIn("error", rep)
+            self.assertEqual(
+                rep["bundles"]["JCV-Projects"],
+                {"seen_count": 2, "bad_count": 1, "day": "2026-12-27", "error": None, "manual_day": "2026-12-27"},
+            )
+            self.assertEqual(
+                rep["bundles"]["JCV-Archive"],
+                {"seen_count": 0, "bad_count": 0, "day": None, "error": None},
+            )
+
+    def test_regular_run_once_reads_missing_and_corrupt_bands_json_without_side_effects(self):
+        self.cfg["band_check"] = {"bundles": [str(self.bundle_a)]}
+        with mock.patch.object(PW, "_band_scan", side_effect=AssertionError("must not scan")):
+            r_missing = self._run(self._tw(27, 8, 0))
+        self.assertFalse((self.state_dir / "bands.json").exists())
+        self.assertNotIn("error", r_missing["band_check"])
+        self.assertEqual(
+            r_missing["band_check"]["bundles"]["JCV-Projects"],
+            {"seen_count": 0, "bad_count": 0, "day": None, "error": None},
+        )
+        self.assertEqual(self.sent_messages, [])
+
+        bands_path = self.state_dir / "bands.json"
+        bands_path.write_text("{corrupt", encoding="utf-8")
+        with mock.patch.object(PW, "_band_scan", side_effect=AssertionError("must not scan")):
+            r_corrupt = self._run(self._tw(27, 8, 15))
+        self.assertEqual(bands_path.read_text(encoding="utf-8"), "{corrupt")
+        self.assertEqual(list(self.state_dir.glob("bands.*.bad")), [])
+        self.assertIn("error", r_corrupt["band_check"])
+        self.assertEqual(self.sent_messages, [])
+
+    def test_bands_only_cli_lifecycle_and_side_effect_isolation(self):
+        old_mtime = self._tw(26, 12, 0).timestamp()
+        self._write_band(self.bundle_a, "a0", zero_tail=0, mtime=old_mtime)
+        self._write_band(self.bundle_b, "b0", zero_tail=0, mtime=old_mtime)
+        cfg_file = self.root / "bands-cli-config.json"
+        cli_cfg = json.loads(json.dumps(self.cfg))
+        cli_cfg["hygiene"] = {
+            "auto_clean": {
+                "enabled": True,
+                "dry_run": True,
+                "max_seconds": 5,
+                "trigger": {"volume": "data", "free_below_gib": 99999.0, "stop_at_free_gib": 99999.0},
+                "receipts": str(self.state_dir / "auto-clean.jsonl"),
+                "rules": [],
+            }
+        }
+        cli_cfg["produce_check"] = {"preflight_enabled": False}
+        cli_cfg["worker_stuck"] = {"hc_bin": str(self.root / "missing-hc")}
+        cfg_file.write_text(json.dumps(cli_cfg), encoding="utf-8")
+
+        def run_cli(now):
+            buf = io.StringIO()
+            with mock.patch.object(PW, "_run_scan", _REAL_RUN_SCAN), \
+                 mock.patch.object(PW, "utc_now", return_value=now), \
+                 mock.patch.object(PW, "send_telegram", side_effect=self._fake_tg), \
+                 redirect_stdout(buf):
+                rc = PW.main(["--bands-only", "--config", str(cfg_file)])
+            return rc, json.loads(buf.getvalue())
+
+        # Day 1: baseline -> exit 0, no unrelated checks called, no unrelated files written
+        with mock.patch.object(PW, "_clean_pass", side_effect=AssertionError("no auto_clean")), \
+             mock.patch.object(PW, "_clean_extra_passes", side_effect=AssertionError("no extra auto_clean")), \
+             mock.patch.object(PW, "check_disk", side_effect=AssertionError("no disk")), \
+             mock.patch.object(PW, "check_launchd", side_effect=AssertionError("no launchd")), \
+             mock.patch.object(PW, "check_http", side_effect=AssertionError("no http")), \
+             mock.patch.object(PW, "check_imap", side_effect=AssertionError("no imap")), \
+             mock.patch.object(PW, "detect_worker_stuck", side_effect=AssertionError("no worker_stuck")), \
+             mock.patch.object(PW, "_produce_watch", side_effect=AssertionError("no produce_watch")):
+            rc_base, out_base = run_cli(self._tw(27, 7, 10))
+        self.assertEqual(rc_base, 0, out_base)
+        self.assertTrue(out_base["ok"])
+        self.assertEqual(len(self.sent_messages), 2)
+        for forbidden in (
+            "latest.json",
+            "samples.jsonl",
+            "prod-watch-state.json",
+            "hygiene-state.json",
+            "worker-stuck-state.json",
+            "auto-clean.jsonl",
+            "grid.json",
+            "produce-state.json",
+        ):
+            self.assertFalse((self.state_dir / forbidden).exists(), forbidden)
+
+        # Day 2: bad band -> exit 0, sends 1 bad message
+        self._write_band(self.bundle_a, "a1", zero_tail=16384, mtime=old_mtime)
+        rc_d2, out_d2 = run_cli(self._tw(28, 7, 10))
+        self.assertEqual(rc_d2, 0, out_d2)
+        self.assertEqual(len(self.sent_messages), 3)
+        self.assertIn("a1", self.sent_messages[2])
+
+        # Day 2 second run: no rescan, no resend, exit 0
+        with mock.patch.object(PW, "_band_scan", side_effect=AssertionError("must not rescan same day")):
+            rc_d2b, out_d2b = run_cli(self._tw(28, 7, 40))
+        self.assertEqual(rc_d2b, 0, out_d2b)
+        self.assertEqual(len(self.sent_messages), 3)
+
+        # Day 3: unreadable bundle -> exit 1; sends 1 noon error after 12:00 only once
+        missing_bundle = self.root / "JCV-Missing.sparsebundle"
+        cli_cfg["band_check"] = {"bundles": [str(self.bundle_a), str(missing_bundle)]}
+        cfg_file.write_text(json.dumps(cli_cfg), encoding="utf-8")
+        self.sent_messages.clear()
+        rc_am, out_am = run_cli(self._tw(29, 7, 10))
+        self.assertEqual(rc_am, 1, out_am)
+        self.assertFalse(out_am["ok"])
+        self.assertEqual(self.sent_messages, [])
+
+        rc_noon, out_noon = run_cli(self._tw(29, 12, 10))
+        self.assertEqual(rc_noon, 1, out_noon)
+        self.assertEqual(len(self.sent_messages), 1)
+        self.assertIn("外接碟檢查今天還沒查成：JCV-Missing", self.sent_messages[0])
+
+        rc_noon2, _ = run_cli(self._tw(29, 12, 20))
+        self.assertEqual(rc_noon2, 1)
+        self.assertEqual(len(self.sent_messages), 1)
+
+    def test_concurrent_shared_state_dir_isolation(self):
+        old_mtime = self._tw(26, 12, 0).timestamp()
+        self._write_band(self.bundle_a, "a0", zero_tail=0, mtime=old_mtime)
+        self.cfg["band_check"] = {"bundles": [str(self.bundle_a)]}
+        r_b1 = self._run_bands(self._tw(27, 7, 10))
+        self.assertTrue(r_b1["ok"])
+        bands_path = self.state_dir / "bands.json"
+        before_bands = bands_path.read_text(encoding="utf-8")
+
+        orig_save = PW._save_json_state
+
+        def forbid_bands_write(path, state, indent=None):
+            if Path(path).name == "bands.json":
+                raise AssertionError("run_once must not write bands.json")
+            return orig_save(path, state, indent=indent)
+
+        with mock.patch.object(PW, "_band_scan", side_effect=AssertionError("run_once must not scan")), \
+             mock.patch.object(PW, "_save_json_state", side_effect=forbid_bands_write):
+            self._run(self._tw(27, 7, 15))
+        self.assertEqual(bands_path.read_text(encoding="utf-8"), before_bands)
+
+        latest_before = (self.state_dir / "latest.json").read_text(encoding="utf-8")
+        samples_before = (self.state_dir / "samples.jsonl").read_text(encoding="utf-8")
+        pw_state_before = (self.state_dir / "prod-watch-state.json").read_text(encoding="utf-8")
+        self._write_band(self.bundle_a, "a1", zero_tail=0, mtime=old_mtime)
+        r_b2 = self._run_bands(self._tw(28, 7, 10))
+        self.assertTrue(r_b2["ok"])
+        self.assertEqual((self.state_dir / "latest.json").read_text(encoding="utf-8"), latest_before)
+        self.assertEqual((self.state_dir / "samples.jsonl").read_text(encoding="utf-8"), samples_before)
+        self.assertEqual((self.state_dir / "prod-watch-state.json").read_text(encoding="utf-8"), pw_state_before)
+
+    def test_manual_day_preserved_across_reads_and_writes(self):
+        old_mtime = self._tw(26, 12, 0).timestamp()
+        self._write_band(self.bundle_a, "a0", zero_tail=0, mtime=old_mtime)
+        self.cfg["band_check"] = {"bundles": [str(self.bundle_a)]}
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        bands_path = self.state_dir / "bands.json"
+        bands_path.write_text(
+            json.dumps({
+                "schema": PW.BAND_STATE_SCHEMA,
+                "bundles": {
+                    str(self.bundle_a): {
+                        "seen": ["a0"],
+                        "bad": [],
+                        "told": [],
+                        "day": "2026-12-27",
+                        "error_day": None,
+                        "manual_day": "2026-12-27",
+                    }
+                },
+                "pending_error_day": {},
+            }),
+            encoding="utf-8",
+        )
+
+        # Same day: does not rescan, manual_day preserved
+        with mock.patch.object(PW, "_band_scan", side_effect=AssertionError("should not rescan")):
+            r_same = self._run_bands(self._tw(27, 7, 40))
+        self.assertTrue(r_same["ok"])
+        self.assertEqual(self._read_bands()["bundles"][str(self.bundle_a)]["manual_day"], "2026-12-27")
+
+        # Regular run_once reads cleanly with manual_day present
+        with mock.patch.object(PW, "_band_scan", side_effect=AssertionError("should not scan")):
+            r_watch = self._run(self._tw(27, 8, 0))
+        self.assertEqual(r_watch["band_check"]["bundles"]["JCV-Projects"]["manual_day"], "2026-12-27")
+        self.assertEqual(self._read_bands()["bundles"][str(self.bundle_a)]["manual_day"], "2026-12-27")
+
+        # Next day: bad band found -> day updated, told updated, manual_day preserved
+        self._write_band(self.bundle_a, "b1", zero_tail=16384, mtime=old_mtime)
+        r_next = self._run_bands(self._tw(28, 7, 10))
+        self.assertTrue(r_next["ok"])
+        saved = self._read_bands()["bundles"][str(self.bundle_a)]
+        self.assertEqual(saved["day"], "2026-12-28")
+        self.assertEqual(saved["told"], ["b1"])
+        self.assertEqual(saved["manual_day"], "2026-12-27")
+
+        # Day after: scan fails after 12:00 -> error_day updated, manual_day preserved
+        with mock.patch.object(PW, "_band_scan", side_effect=PW._ScanFailed("boom")):
+            r_err = self._run_bands(self._tw(29, 12, 10))
+        self.assertFalse(r_err["ok"])
+        saved_err = self._read_bands()["bundles"][str(self.bundle_a)]
+        self.assertEqual(saved_err["error_day"], "2026-12-29")
+        self.assertEqual(saved_err["manual_day"], "2026-12-27")
+
+    def test_bands_only_notify_failure_returns_not_ok(self):
+        old_mtime = self._tw(26, 12, 0).timestamp()
+        self._write_band(self.bundle_a, "a0", zero_tail=0, mtime=old_mtime)
+        self.cfg["band_check"] = {"bundles": [str(self.bundle_a)]}
+        self._run_bands(self._tw(27, 7, 10))
+        self._write_band(self.bundle_a, "b1", zero_tail=16384, mtime=old_mtime)
+        r = self._run_bands(
+            self._tw(28, 7, 10),
+            telegram_sender=lambda a, t, c, txt, timeout=10: {"ok": False, "error": "down"},
+        )
+        self.assertFalse(r["ok"])
+        self.assertIn("notify_error", r["band_check"])
+
+    def test_bands_plist_template_contract(self):
+        plist_path = HERE / "local.jcv.prod-watch-bands.plist"
+        raw = plist_path.read_text(encoding="utf-8")
+        self.assertNotIn("/Users/", raw)
+        self.assertNotIn("/Volumes/JCV-Projects/app/", raw)
+        self.assertNotIn(".worktrees", raw)
+        doc = plistlib.loads(raw.encode("utf-8"))
+        self.assertEqual(doc["Label"], "local.jcv.prod-watch-bands")
+        self.assertEqual(
+            doc["ProgramArguments"],
+            [
+                "/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14",
+                "-I",
+                "-B",
+                "/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/current/prod_watch.py",
+                "--bands-only",
+                "--config",
+                "/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/config.json",
+            ],
+        )
+        self.assertEqual(
+            doc["StartCalendarInterval"],
+            [
+                {"Hour": 7, "Minute": 10},
+                {"Hour": 7, "Minute": 40},
+                {"Hour": 12, "Minute": 10},
+            ],
+        )
+        self.assertIs(doc["RunAtLoad"], False)
+        self.assertTrue(doc["StandardOutPath"].startswith("__HOME__/Library/Logs/jiucai-disk-watch/"))
+        self.assertTrue(doc["StandardErrorPath"].startswith("__HOME__/Library/Logs/jiucai-disk-watch/"))
 
 
 if __name__ == "__main__":

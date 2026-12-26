@@ -674,10 +674,87 @@ ls -la "$PLIST" "$SCRIPT" 2>&1 || true
 
 確認：印出 `UNLOADED_OK`，兩個原路徑皆不存在；`ops_prod_check.py` 的 `manual-installs` 回到 `deadman 不適用（尚未安裝）`。
 
-## 外接碟新段尾巴檢查（JO-65）
+## 外接碟新段尾巴檢查（JO-65 / JO-70）
 
-- 每天台北時間 `07:00` 後，對每個 bundle 各自限時 30 秒唯讀檢查 `bands/` 裡新長且滿 8 MiB、改過超過 30 分鐘的 `[0-9a-f]+` 段；讀最後 256 KiB 前先丟記憶體快取，連續 0 達 4 KiB 算壞。
-- 狀態記在 `state_dir/bands.json`（不進 `active_issues`、不發恢復、不影響 `ok`）；狀態檔壞掉會改名成 `bands.<時間>.bad` 並重建基準。
+- 巡檢本身使用系統內建 `/usr/bin/python3`，讀取真正的外接碟 `/Volumes/T7 Shield` 時會被 macOS `sandboxd` 直接拒絕且不跳允許視窗。自 JO-70 起，改由獨立排程 `local.jcv.prod-watch-bands` 使用正式機 Python 3.14 執行 `prod_watch.py --bands-only`，每天台北時間 `07:10`、`07:40`、`12:10`（`RunAtLoad = false`，同一天查成後直接結束不重掃）。
+- 平常的 `prod-watch` 巡檢**不再掃外接碟**，只唯讀讀取 `state_dir/bands.json` 放進報告的 `band_check` 欄位。`bands.json` 若有手動補查留下的 `manual_day` 記號，讀寫均原樣保留。
+- 每個 bundle 各自限時 30 秒唯讀檢查 `bands/` 裡新長且滿 8 MiB、改過超過 30 分鐘的 `[0-9a-f]+` 段；讀最後 256 KiB 前先丟記憶體快取，連續 0 達 4 KiB 算壞。
+- 狀態記在 `state_dir/bands.json`（不進 `active_issues`、不發恢復、不影響主巡檢 `ok`）；狀態檔壞掉會改名成 `bands.<時間>.bad` 並重建基準。`--bands-only` 當天全部查成且無寫入／通知錯誤回 `0`，否則回 `1`。
 - 通知有三種：建立基準（或紀錄壞掉重建基準）、新壞段（只報一次，送出失敗下輪補送）、台北 `12:00` 後當天仍沒查成（每天最多一次）。
 - 收到壞段通知：**先不要刪原件**，叫 t8 查出是哪個檔再決定處置。
 - 要關閉或改路徑：在外部 `config.json` 設 `"band_check": {"bundles": []}`（或自訂路徑陣列）。
+
+### 安裝步驟（本人答「裝」後才執行）
+
+確認 `prod-watch/current` 已更新至包含 `--bands-only` 的已合併 `main` 版本後，從 `origin/main` 取出 plist 範本、替換 `__HOME__`、檢查格式並載入排程：
+
+```sh
+OPS_REPO=/Volumes/JCV-Projects/app/jcv-ops
+RUNTIME_ROOT=/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch
+PLIST="$HOME/Library/LaunchAgents/local.jcv.prod-watch-bands.plist"
+LOG_DIR="$HOME/Library/Logs/jiucai-disk-watch"
+git -C "$OPS_REPO" fetch --quiet origin main &&
+COMMIT=$(git -C "$OPS_REPO" rev-parse origin/main) &&
+: "${COMMIT:?}" &&
+mkdir -p "$LOG_DIR" &&
+grep -q -- '--bands-only' "$RUNTIME_ROOT/current/prod_watch.py" &&
+git -C "$OPS_REPO" show "$COMMIT:macmini/prod-watch/local.jcv.prod-watch-bands.plist" | sed "s|__HOME__|$HOME|g" > "$PLIST" &&
+plutil -lint "$PLIST" &&
+launchctl bootstrap "gui/$(id -u)" "$PLIST"
+```
+
+### 第一次按「允許」
+
+排程第一次由 launchd 以 Python 3.14 存取 `/Volumes/T7 Shield` 時，macOS 螢幕會跳出權限視窗並等待點擊。請本人於 mac-mini 螢幕前（或遠端畫面）按「允許」。
+
+- 若等待點擊期間該輪 30 秒掃描逾時，按完「允許」後可重觸發一次：`launchctl kickstart -k "gui/$(id -u)/local.jcv.prod-watch-bands"`。
+- **換 Python 版本會再跳一次允許**：升級或更換 `ProgramArguments[0]` 指向的 Python 3.14 版本後，需再次於 mac-mini 螢幕前按「允許」。
+
+### 加入巡檢監看名單
+
+首次排程跑完且 `last exit code = 0` 後，再將 `local.jcv.prod-watch-bands`（`kind: "scheduled"`、`group: "ops"`、`allowed_exit_codes: [0]`）從 `current/config.default.json` 同步進外部 `/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/config.json` 的 `launchd.services`，修改前先備份，修改後以 `--check-only` 驗證：
+
+```sh
+RUNTIME_ROOT=/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch
+/usr/bin/python3 -I -B "$RUNTIME_ROOT/current/prod_watch.py" --config "$RUNTIME_ROOT/config.json" --check-only
+```
+
+### 讀回驗證
+
+```sh
+PLIST="$HOME/Library/LaunchAgents/local.jcv.prod-watch-bands.plist"
+plutil -p "$PLIST"
+launchctl print "gui/$(id -u)/local.jcv.prod-watch-bands" | grep -E 'state =|runs =|last exit code =|"(Hour|Minute)"'
+ls -la "$HOME/Library/Logs/jiucai-disk-watch/bands.json" "$HOME/Library/Logs/jiucai-disk-watch/prod-watch-bands.log" "$HOME/Library/Logs/jiucai-disk-watch/prod-watch-bands.err.log"
+/usr/bin/python3 -I - "$HOME/Library/Logs/jiucai-disk-watch/bands.json" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+doc = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+for path, entry in sorted(doc.get("bundles", {}).items()):
+    print(path, "seen=", len(entry.get("seen", [])), "bad=", len(entry.get("bad", [])), "day=", entry.get("day"), "manual_day=", entry.get("manual_day"))
+PY
+```
+
+確認：`Hour`/`Minute` 為 `7:10`、`7:40`、`12:10`，`last exit code = 0`，`bands.json` 有兩份 bundle 且 `day` 為當天，`JCV-Projects` 段數約 38,000 段。
+
+### 退回步驟
+
+```sh
+UID_NUM=$(id -u)
+LABEL=local.jcv.prod-watch-bands
+PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+BACKUP="$HOME/Library/Logs/jiucai-disk-watch/plist-backups/rollback-bands-$(date -u +%Y%m%dT%H%M%SZ)"
+mkdir -p "$BACKUP"
+launchctl bootout "gui/$UID_NUM/$LABEL" || true
+test -e "$PLIST" && mv "$PLIST" "$BACKUP/"
+launchctl print "gui/$UID_NUM/$LABEL" >/dev/null 2>&1 && echo "STILL_LOADED" || echo "UNLOADED_OK"
+```
+
+退回後同步從外部 `/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/config.json` 移除 `local.jcv.prod-watch-bands` 並以 `--check-only` 驗證；`bands.json` 保留不刪。
+
+### 對 `ops_prod_check.py` 的影響
+
+- `local.jcv.prod-watch-bands.plist` 含 `__HOME__` 替換且由 launchd 載入，依既有規則不列入 `ops_prod_check.py` 的 `MANUAL_INSTALLS`（比照 `local.jcv.prod-watch-deadman.plist` 與 `local.jcv.drive-backup-pd-daily.plist`）。`prod_watch.py` 與 `band_check.py` 已由 CD 自動部署至 `prod-watch/current/`。
+- 排程 plist 會自動由 `ops_prod_check.py` 的 `prod-schedule-paths` 檢查是否誤指開發目錄；排程載入與結束碼由 `prod-watch` 的 `launchd.services` 監看。
