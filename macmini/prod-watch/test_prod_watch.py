@@ -5720,11 +5720,12 @@ class BandCheckTests(InProcessScanTests):
         self.assertEqual(len(self.sent_messages), 2)
         self.sent_messages.clear()
 
-        # Simulate old version running against the same state_dir with hygiene enabled
+        # Simulate old version running against the same state_dir with hygiene enabled (fixed fake bundle + scan guard)
         write_healthy_imap(self.root, self._tw(28, 7, 20))
         cfg_old = dict(self.cfg)
-        cfg_old.pop("band_check", None)
-        with mock.patch.object(PW, "_read_band_report", return_value={}):
+        cfg_old["band_check"] = {"bundles": [str(self.bundle_a)]}
+        with mock.patch.object(PW, "_read_band_report", return_value={}), \
+             mock.patch.object(PW, "_band_scan", side_effect=AssertionError("must not scan in rollback test")):
             r_old = PW.run_once(
                 cfg_old, now=self._tw(28, 7, 20), uid=501, run_cmd=make_fake_launchctl({}),
                 statvfs_fn=lambda p: make_statvfs(200, 100, 100), ismount_fn=lambda p: True,
@@ -6141,34 +6142,106 @@ class BandCheckTests(InProcessScanTests):
             encoding="utf-8",
         )
 
-        # Same day: does not rescan, manual_day preserved
-        with mock.patch.object(PW, "_band_scan", side_effect=AssertionError("should not rescan")):
-            r_same = self._run_bands(self._tw(27, 7, 40))
-        self.assertTrue(r_same["ok"])
-        self.assertEqual(self._read_bands()["bundles"][str(self.bundle_a)]["manual_day"], "2026-12-27")
-
-        # Regular run_once reads cleanly with manual_day present
+        # Regular run_once reads cleanly with manual_day present and never modifies it
         with mock.patch.object(PW, "_band_scan", side_effect=AssertionError("should not scan")):
             r_watch = self._run(self._tw(27, 8, 0))
         self.assertEqual(r_watch["band_check"]["bundles"]["JCV-Projects"]["manual_day"], "2026-12-27")
         self.assertEqual(self._read_bands()["bundles"][str(self.bundle_a)]["manual_day"], "2026-12-27")
 
-        # Next day: bad band found -> day updated, told updated, manual_day preserved
+        # Next day: auto scan succeeds -> day/told updated, manual_day cleared
         self._write_band(self.bundle_a, "b1", zero_tail=16384, mtime=old_mtime)
         r_next = self._run_bands(self._tw(28, 7, 10))
         self.assertTrue(r_next["ok"])
         saved = self._read_bands()["bundles"][str(self.bundle_a)]
         self.assertEqual(saved["day"], "2026-12-28")
         self.assertEqual(saved["told"], ["b1"])
-        self.assertEqual(saved["manual_day"], "2026-12-27")
+        self.assertNotIn("manual_day", saved)
 
-        # Day after: scan fails after 12:00 -> error_day updated, manual_day preserved
+        # Day after: manual_day set and scan fails after 12:00 -> error_day updated, manual_day preserved
+        saved["manual_day"] = "2026-12-29"
+        bands_path.write_text(
+            json.dumps({"schema": PW.BAND_STATE_SCHEMA, "bundles": {str(self.bundle_a): saved}, "pending_error_day": {}}),
+            encoding="utf-8",
+        )
         with mock.patch.object(PW, "_band_scan", side_effect=PW._ScanFailed("boom")):
             r_err = self._run_bands(self._tw(29, 12, 10))
         self.assertFalse(r_err["ok"])
         saved_err = self._read_bands()["bundles"][str(self.bundle_a)]
         self.assertEqual(saved_err["error_day"], "2026-12-29")
-        self.assertEqual(saved_err["manual_day"], "2026-12-27")
+        self.assertEqual(saved_err["manual_day"], "2026-12-29")
+
+    def test_manual_day_today_forces_auto_scan_and_clears_on_success(self):
+        old_mtime = self._tw(26, 12, 0).timestamp()
+        self._write_band(self.bundle_a, "a0", zero_tail=0, mtime=old_mtime)
+        self._write_band(self.bundle_a, "b1", zero_tail=16384, mtime=old_mtime)
+        self._write_band(self.bundle_b, "c0", zero_tail=0, mtime=old_mtime)
+        self.cfg["band_check"] = {"bundles": [str(self.bundle_a), str(self.bundle_b)]}
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        bands_path = self.state_dir / "bands.json"
+        initial_doc = {
+            "schema": PW.BAND_STATE_SCHEMA,
+            "bundles": {
+                str(self.bundle_a): {
+                    "seen": ["a0", "b1"],
+                    "bad": ["b1"],
+                    "told": ["b1"],
+                    "day": "2026-12-27",
+                    "error_day": None,
+                    "manual_day": "2026-12-27",
+                },
+                str(self.bundle_b): {
+                    "seen": ["c0"],
+                    "bad": [],
+                    "told": [],
+                    "day": "2026-12-27",
+                    "error_day": None,
+                    "manual_day": "2026-12-27",
+                },
+            },
+            "pending_error_day": {},
+        }
+        bands_path.write_text(json.dumps(initial_doc), encoding="utf-8")
+
+        # Both bundles have manual_day == day == today -> scans twice, clears manual_day, returns ok, no resend of told bad band
+        orig_scan = PW._band_scan
+        scanned = []
+
+        def spy_scan(bundle, seen, now):
+            scanned.append(str(bundle))
+            return orig_scan(bundle, seen, now)
+
+        with mock.patch.object(PW, "_band_scan", side_effect=spy_scan):
+            r_first = self._run_bands(self._tw(27, 7, 40))
+        self.assertTrue(r_first["ok"], r_first)
+        self.assertEqual(scanned, [str(self.bundle_a), str(self.bundle_b)])
+        self.assertEqual(self.sent_messages, [])
+        saved = self._read_bands()["bundles"]
+        self.assertNotIn("manual_day", saved[str(self.bundle_a)])
+        self.assertNotIn("manual_day", saved[str(self.bundle_b)])
+        self.assertEqual(saved[str(self.bundle_a)]["day"], "2026-12-27")
+        self.assertEqual(saved[str(self.bundle_b)]["day"], "2026-12-27")
+
+        # Second run same day does not rescan
+        with mock.patch.object(PW, "_band_scan", side_effect=AssertionError("should not rescan")):
+            r_second = self._run_bands(self._tw(27, 8, 10))
+        self.assertTrue(r_second["ok"], r_second)
+        self.assertEqual(self.sent_messages, [])
+
+        # Timeout on one bundle keeps its manual_day and returns ok=False
+        bands_path.write_text(json.dumps(initial_doc), encoding="utf-8")
+
+        def timeout_b(bundle, seen, now):
+            if str(bundle) == str(self.bundle_b):
+                raise PW._ScanFailed("_band_scan: hard timeout", timed_out=True)
+            return orig_scan(bundle, seen, now)
+
+        with mock.patch.object(PW, "_band_scan", side_effect=timeout_b):
+            r_partial = self._run_bands(self._tw(27, 8, 40))
+        self.assertFalse(r_partial["ok"], r_partial)
+        saved_partial = self._read_bands()["bundles"]
+        self.assertNotIn("manual_day", saved_partial[str(self.bundle_a)])
+        self.assertEqual(saved_partial[str(self.bundle_b)]["manual_day"], "2026-12-27")
+        self.assertEqual(self.sent_messages, [])
 
     def test_bands_only_notify_failure_returns_not_ok(self):
         old_mtime = self._tw(26, 12, 0).timestamp()
@@ -6182,6 +6255,36 @@ class BandCheckTests(InProcessScanTests):
         )
         self.assertFalse(r["ok"])
         self.assertIn("notify_error", r["band_check"])
+
+    def test_bands_only_baseline_notify_failure_returns_not_ok(self):
+        old_mtime = self._tw(26, 12, 0).timestamp()
+        self._write_band(self.bundle_a, "a0", zero_tail=0, mtime=old_mtime)
+        self.cfg["band_check"] = {"bundles": [str(self.bundle_a)]}
+        fail_tg = lambda a, t, c, txt, timeout=10: {"ok": False, "error": "down"}
+
+        # Fresh baseline with failed notify -> ok=False, notify_error set, baseline still saved
+        r_fresh = self._run_bands(self._tw(27, 7, 10), telegram_sender=fail_tg)
+        self.assertFalse(r_fresh["ok"], r_fresh)
+        self.assertIn("notify_error", r_fresh["band_check"])
+        self.assertEqual(self._read_bands()["bundles"][str(self.bundle_a)]["day"], "2026-12-27")
+
+        # Next round same day does not re-baseline and returns ok=True
+        with mock.patch.object(PW, "_band_scan", side_effect=AssertionError("should not rescan")):
+            r_next = self._run_bands(self._tw(27, 7, 40), telegram_sender=fail_tg)
+        self.assertTrue(r_next["ok"], r_next)
+        self.assertNotIn("notify_error", r_next["band_check"])
+
+        # Corrupt state re-baseline with failed notify -> ok=False, notify_error set
+        (self.state_dir / "bands.json").write_text("{bad json", encoding="utf-8")
+        r_corrupt = self._run_bands(self._tw(28, 7, 10), telegram_sender=fail_tg)
+        self.assertFalse(r_corrupt["ok"], r_corrupt)
+        self.assertIn("notify_error", r_corrupt["band_check"])
+
+        # no_notify=True on baseline -> ok=True, no notify_error
+        (self.state_dir / "bands.json").unlink()
+        r_suppressed = self._run_bands(self._tw(28, 7, 40), no_notify=True, telegram_sender=fail_tg)
+        self.assertTrue(r_suppressed["ok"], r_suppressed)
+        self.assertNotIn("notify_error", r_suppressed["band_check"])
 
     def test_bands_plist_template_contract(self):
         plist_path = HERE / "local.jcv.prod-watch-bands.plist"

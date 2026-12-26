@@ -5217,10 +5217,11 @@ def _band_watch(config, state_dir, now, check_only, no_notify, dispatch):
                     entry = None
                 elif not check_only:
                     state["pending_error_day"].pop(bpath, None)
-                    send(f"{'外接碟檢查紀錄壞掉，重新建立基準' if corrupt else '外接碟檢查建立基準'}：{bname} {len(entry['seen'])} 段")
+                    if not no_notify and not send(f"{'外接碟檢查紀錄壞掉，重新建立基準' if corrupt else '外接碟檢查建立基準'}：{bname} {len(entry['seen'])} 段"):
+                        report["notify_error"] = f"{bname} 基準通知送出失敗"
             except _ScanFailed as exc:
                 err = "逾時" if exc.timed_out else str(exc)
-        elif entry is not None and (check_only or (now_tw.hour >= 7 and entry.get("day") != today)):
+        elif entry is not None and (check_only or (now_tw.hour >= 7 and (entry.get("day") != today or entry.get("manual_day") == today))):
             try:
                 res = _run_scan(_band_scan, BAND_SCAN_SECONDS, bundle=bpath, seen=entry["seen"], now=now)
                 entry["seen"] = sorted(set(entry["seen"]) | set(res["good"]) | set(res["bad"]))
@@ -5230,6 +5231,7 @@ def _band_watch(config, state_dir, now, check_only, no_notify, dispatch):
                     err = f"{len(res['unchecked'])} 段沒判到（{u0['band']}：{u0['reason']}）"
                 else:
                     entry["day"] = today
+                    entry.pop("manual_day", None)
                 save_ok = save()
             except _ScanFailed as exc:
                 err = "逾時" if exc.timed_out else str(exc)
@@ -5282,7 +5284,7 @@ def run_bands_only(config, now=None, check_only=False, no_notify=False, telegram
         and not band_report.get("notify_error")
         and isinstance(bundles_report, dict)
         and all(
-            isinstance(info, dict) and info.get("day") == today and not info.get("error")
+            isinstance(info, dict) and info.get("day") == today and info.get("manual_day") != today and not info.get("error")
             for info in bundles_report.values()
         )
     )

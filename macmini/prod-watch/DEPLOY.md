@@ -691,18 +691,18 @@ ls -la "$PLIST" "$SCRIPT" 2>&1 || true
 ## 外接碟新段尾巴檢查（JO-65 / JO-70）
 
 - 巡檢本身使用系統內建 `/usr/bin/python3`，讀取真正的外接碟 `/Volumes/T7 Shield` 時會被 macOS `sandboxd` 直接拒絕且不跳允許視窗。自 JO-70 起，改由獨立排程 `local.jcv.prod-watch-bands` 使用正式機 Python 3.14 執行 `prod_watch.py --bands-only`，每天台北時間 `07:10`、`07:40`、`12:10`（`RunAtLoad = false`，同一天查成後直接結束不重掃）。
-- 平常的 `prod-watch` 巡檢**不再掃外接碟**，只唯讀讀取 `state_dir/bands.json` 放進報告的 `band_check` 欄位。`bands.json` 若有手動補查留下的 `manual_day` 記號，讀寫均原樣保留。
+- 平常的 `prod-watch` 巡檢**不再掃外接碟**，只唯讀讀取 `state_dir/bands.json` 放進報告的 `band_check` 欄位。`bands.json` 若有手動補查留下的 `manual_day` 記號，平常巡檢原樣保留；排程在 `manual_day` 等於當天時仍會實際自動掃描一次，成功後拿掉 `manual_day`（沒查成則原樣留著）。
 - 每個 bundle 各自限時 30 秒唯讀檢查 `bands/` 裡新長且滿 8 MiB、改過超過 30 分鐘的 `[0-9a-f]+` 段；讀最後 256 KiB 前先丟記憶體快取，連續 0 達 4 KiB 算壞。
 - 狀態記在 `state_dir/bands.json`（不進 `active_issues`、不發恢復、不影響主巡檢 `ok`）；狀態檔壞掉會改名成 `bands.<時間>.bad` 並重建基準。`--bands-only` 當天全部查成且無寫入／通知錯誤回 `0`，否則回 `1`。
 - 通知有三種：建立基準（或紀錄壞掉重建基準）、新壞段（只報一次，送出失敗下輪補送）、台北 `12:00` 後當天仍沒查成（每天最多一次）。
 - 收到壞段通知：**先不要刪原件**，叫 t8 查出是哪個檔再決定處置。
 - 要關閉或改路徑：在外部 `config.json` 設 `"band_check": {"bundles": []}`（或自訂路徑陣列）。
 
-### 安裝步驟（本人答「裝」後才執行）
+### 步驟一：載入並馬上叫一次（本人答「裝」後才執行）
 
 > **注意**：JO-70 合併上線後、這支排程裝好之前，平常的巡檢不會再掃外接碟，也不會發「今天還沒查成」，所以**合併要跟安裝排在同一天**。
 
-確認 `prod-watch/current` 已更新至包含 `--bands-only` 的已上線版本後，從 `prod-watch/current` 指到的 commit SHA 取出 plist 範本（不讀 `origin/main` 或工作目錄當下的 HEAD，避免 main 比上線版新）、替換 `__HOME__`、檢查格式並載入排程：
+確認 `prod-watch/current` 已更新至包含 `--bands-only` 的已上線版本後，從 `prod-watch/current` 指到的 commit SHA 取出 plist 範本（不讀 `origin/main` 或工作目錄當下的 HEAD，避免 main 比上線版新）、替換 `__HOME__`、檢查格式、載入排程並立即觸發一次：
 
 ```sh
 (
@@ -723,26 +723,18 @@ ls -la "$PLIST" "$SCRIPT" 2>&1 || true
   git -C "$OPS_REPO" show "$SHA:macmini/prod-watch/local.jcv.prod-watch-bands.plist" | sed "s|__HOME__|$HOME|g" > "$PLIST"
   plutil -lint "$PLIST"
   launchctl bootstrap "gui/$(id -u)" "$PLIST"
+  launchctl kickstart -k "gui/$(id -u)/local.jcv.prod-watch-bands"
 )
 ```
 
-### 第一次按「允許」
+### 步驟二：第一次按「允許」
 
 排程第一次由 launchd 以 Python 3.14 存取 `/Volumes/T7 Shield` 時，macOS 螢幕會跳出權限視窗並等待點擊。請本人於 mac-mini 螢幕前（或遠端畫面）按「允許」。
 
 - 若等待點擊期間該輪 30 秒掃描逾時，按完「允許」後可重觸發一次：`launchctl kickstart -k "gui/$(id -u)/local.jcv.prod-watch-bands"`。
 - **換 Python 版本會再跳一次允許**：升級或更換 `ProgramArguments[0]` 指向的 Python 3.14 版本後，需再次於 mac-mini 螢幕前按「允許」。
 
-### 加入巡檢監看名單
-
-首次排程跑完且 `last exit code = 0` 後，再將 `local.jcv.prod-watch-bands`（`kind: "scheduled"`、`group: "ops"`、`allowed_exit_codes: [0]`）從 `current/config.default.json` 同步進外部 `/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/config.json` 的 `launchd.services`，修改前先備份，修改後以 `--check-only` 驗證：
-
-```sh
-RUNTIME_ROOT=/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch
-/usr/bin/python3 -I -B "$RUNTIME_ROOT/current/prod_watch.py" --config "$RUNTIME_ROOT/config.json" --check-only
-```
-
-### 讀回驗證
+### 步驟三：讀回驗證
 
 ```sh
 PLIST="$HOME/Library/LaunchAgents/local.jcv.prod-watch-bands.plist"
@@ -760,7 +752,18 @@ for path, entry in sorted(doc.get("bundles", {}).items()):
 PY
 ```
 
-確認：`Hour`/`Minute` 為 `7:10`、`7:40`、`12:10`，`last exit code = 0`，`bands.json` 有兩份 bundle 且 `day` 為當天，`JCV-Projects` 段數約 38,000 段。
+確認：`Hour`/`Minute` 為 `7:10`、`7:40`、`12:10`，`last exit code = 0`，`bands.json` 有兩份 bundle 且 `day` 為當天、**沒有 `manual_day`**（`manual_day= None`），`JCV-Projects` 段數約 38,000 段。
+
+### 步驟四：同一天加入巡檢監看名單並 `--check-only` 驗證
+
+在**同一天**將 `local.jcv.prod-watch-bands`（`kind: "scheduled"`、`group: "ops"`、`allowed_exit_codes: [0]`）從 `current/config.default.json` 同步進外部 `/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/config.json` 的 `launchd.services`（修改前先備份），並以 `--check-only` 驗證：
+
+- **即使前面叫一次沒有成功，也要當天加進監看名單讓失敗時手機會響；或是照下方退回步驟完整卸掉，不可以留著沒人看。**
+
+```sh
+RUNTIME_ROOT=/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch
+/usr/bin/python3 -I -B "$RUNTIME_ROOT/current/prod_watch.py" --config "$RUNTIME_ROOT/config.json" --check-only
+```
 
 ### 退回步驟
 
