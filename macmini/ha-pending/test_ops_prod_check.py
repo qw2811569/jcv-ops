@@ -1878,6 +1878,7 @@ class ProdCheckTests(unittest.TestCase):
             json.dumps({"schema": "jcv.bands-handled/v1", "bundles": {bundle: "bad"}}),
             json.dumps({"schema": "jcv.bands-handled/v1", "bundles": {bundle: {"b1": "done", "b2": 123}}}),
             json.dumps({"schema": "jcv.bands-handled/v1", "bundles": {"": {"b1": "done"}}}),
+            '{"schema":"jcv.bands-handled/v1","bundles":{"' + bundle + '":{"b1":"\\ud800"}}}',
         ):
             with self.subTest(content=content):
                 write(handled, content)
@@ -1885,6 +1886,15 @@ class ProdCheckTests(unittest.TestCase):
                 self.assertEqual(res["status"], "log_error")
                 self.assertIn("處理紀錄讀不懂", res["detail"])
                 self.assertIn("b1", res["detail"])
+
+        # Raw invalid UTF-8 bytes in bands-handled.json -> treated as unreadable.
+        handled.write_bytes(
+            b'{"schema":"jcv.bands-handled/v1","bundles":{"' + bundle.encode("utf-8") + b'":{"b1":"\xed\xa0\x80"}}}'
+        )
+        res = self.items()["band-check"]
+        self.assertEqual(res["status"], "log_error")
+        self.assertIn("處理紀錄讀不懂", res["detail"])
+        self.assertIn("b1", res["detail"])
 
         # Symlink at bands-handled.json -> treated as unreadable.
         handled.unlink()
@@ -2011,9 +2021,9 @@ class ProdCheckTests(unittest.TestCase):
             ("wrong schema", json.dumps({"schema": "v1", "bundles": {bundle: self._bundle_entry()}})),
             ("empty bundles", json.dumps({"schema": "jcv.prod-watch-bands/v2", "bundles": {}})),
             ("bundles not dict", json.dumps({"schema": "jcv.prod-watch-bands/v2", "bundles": []})),
-            ("bad is string", json.dumps({"schema": "jcv.prod-watch-bands/v2", "bundles": {bundle: {"bad": "x", "day": "2026-12-14"}}})),
-            ("bad is int", json.dumps({"schema": "jcv.prod-watch-bands/v2", "bundles": {bundle: {"bad": 123, "day": "2026-12-14"}}})),
-            ("bad missing", json.dumps({"schema": "jcv.prod-watch-bands/v2", "bundles": {bundle: {"day": "2026-12-14"}}})),
+            ("bad is string", json.dumps({"schema": "jcv.prod-watch-bands/v2", "bundles": {bundle: dict(self._bundle_entry(), bad="x")}})),
+            ("bad is int", json.dumps({"schema": "jcv.prod-watch-bands/v2", "bundles": {bundle: dict(self._bundle_entry(), bad=123)}})),
+            ("bad missing", json.dumps({"schema": "jcv.prod-watch-bands/v2", "bundles": {bundle: {k: v for k, v in self._bundle_entry().items() if k != "bad"}}})),
             ("invalid day date", json.dumps({"schema": "jcv.prod-watch-bands/v2", "bundles": {bundle: self._bundle_entry(day="2026-99-99")}})),
             ("invalid day type", json.dumps({"schema": "jcv.prod-watch-bands/v2", "bundles": {bundle: self._bundle_entry(day=123)}})),
             ("seen not list", json.dumps({"schema": "jcv.prod-watch-bands/v2", "bundles": {bundle: {"seen": 3, "bad": [], "told": [], "day": "2026-12-14", "error_day": None}}})),
@@ -2035,12 +2045,21 @@ class ProdCheckTests(unittest.TestCase):
             bundle1: self._bundle_entry(bad=["band001", "band002", "band003"], day="2026-12-12"),
             bundle2: self._bundle_entry(bad=["band101", "band102", "band103"], day="2026-12-13"),
         })
-        write(self.paths["bands"].parent / "bands.20261214.bad", "{broken")
+        bad1 = self.paths["bands"].parent / "bands.1798200000123456789.bad"
+        write(bad1, "{broken")
         write(self.paths["bands_handled"], "{broken")
         res = self.items()["band-check"]
         self.assertEqual(res["status"], "log_error")
         self.assertLessEqual(len(res["detail"]), 200)
-        for token in ("alpha", "beta", "叫 t8", "bands.20261214.bad", "處理紀錄讀不懂", "太久沒查成", "2026-12-12", "2026-12-13"):
+        for token in ("alpha", "beta", "叫 t8", "bands.1798200000123456789.bad", "處理紀錄讀不懂", "太久沒查成", "2026-12-12", "2026-12-13"):
+            self.assertIn(token, res["detail"], token)
+
+        bad2 = self.paths["bands"].parent / "bands.1798200000999999999.bad"
+        write(bad2, "{broken")
+        res = self.items()["band-check"]
+        self.assertEqual(res["status"], "log_error")
+        self.assertLessEqual(len(res["detail"]), 200)
+        for token in ("alpha", "beta", "叫 t8", "bands.1798200000123456789.bad", "等 2 檔", "處理紀錄讀不懂", "太久沒查成", "2026-12-12", "2026-12-13"):
             self.assertIn(token, res["detail"], token)
 
     def test_band_check_cli_survives_surrogate_in_bad_and_bad_filename(self):

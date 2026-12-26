@@ -983,7 +983,7 @@ def _band_label(bundle_path, *, compact=False, limit=40):
 def _assemble_band_reason(
     parsed_bundles, bad_entries, bad_files, scan_error, handled_error, stale_entries, budget
 ):
-    def build(compact, label_cap, band_cap, max_bands, file_cap, short_bad_file, max_bundles=None):
+    def build(compact, label_cap, band_cap, max_bands, file_cap, max_files, short_bad_file, max_bundles=None):
         errors = []
         if bad_entries:
             shown_entries = bad_entries if max_bundles is None else bad_entries[:max_bundles]
@@ -1001,14 +1001,14 @@ def _assemble_band_reason(
                 bparts.append(f"另{len(bad_entries) - max_bundles}個")
             errors.append("；".join(bparts) + "，叫 t8")
         if bad_files:
-            shown_files = "、".join(safe_summary(_sanitize_utf8(f))[:file_cap] for f in bad_files[:3])
-            more_files = f" 等 {len(bad_files)} 檔" if len(bad_files) > 3 else ""
+            shown_files = "、".join(safe_summary(_sanitize_utf8(f))[:file_cap] for f in bad_files[:max_files])
+            more_files = f" 等 {len(bad_files)} 檔" if len(bad_files) > max_files else ""
             if short_bad_file:
                 errors.append(f"紀錄壞過，從 {shown_files}{more_files} 對回")
             else:
                 errors.append(f"檢查紀錄壞過，舊的壞段要從 {shown_files}{more_files} 對回來")
         if scan_error:
-            errors.append("查無.bad檔" if compact else "無法檢查紀錄目錄是否有 .bad 檔")
+            errors.append("無法查.bad檔" if compact else "無法檢查紀錄目錄是否有 .bad 檔")
         if handled_error:
             errors.append("處理紀錄讀不懂")
         stale_msg = ""
@@ -1034,13 +1034,13 @@ def _assemble_band_reason(
         return f"已檢查 {len(parsed_bundles)} 個 bundle，無未處理壞段"
 
     for attempt in (
-        (False, 40, 24, 3, 40, False, None),
-        (True, 20, 16, 3, 30, False, None),
-        (True, 14, 12, 3, 24, True, None),
-        (True, 12, 10, 2, 20, True, None),
-        (True, 10, 8, 1, 18, True, None),
-        (True, 8, 6, 1, 14, True, 2),
-        (True, 6, 4, 1, 12, True, 1),
+        (False, 40, 24, 3, 40, 3, False, None),
+        (True, 20, 16, 3, 40, 1, False, None),
+        (True, 16, 12, 3, 40, 1, True, None),
+        (True, 12, 10, 2, 40, 1, True, None),
+        (True, 10, 8, 1, 40, 1, True, None),
+        (True, 8, 6, 1, 36, 1, True, 2),
+        (True, 6, 4, 1, 32, 1, True, 1),
     ):
         candidate = build(*attempt)
         if len(candidate) <= budget:
@@ -1124,8 +1124,15 @@ def band_check(bands_path, handled_path, now):
                 or not all(
                     isinstance(k, str)
                     and k.strip()
+                    and _utf8_encodable(k)
                     and isinstance(v, dict)
-                    and all(isinstance(bk, str) and isinstance(note, str) for bk, note in v.items())
+                    and all(
+                        isinstance(bk, str)
+                        and _utf8_encodable(bk)
+                        and isinstance(note, str)
+                        and _utf8_encodable(note)
+                        for bk, note in v.items()
+                    )
                     for k, v in hb.items()
                 )
             ):
