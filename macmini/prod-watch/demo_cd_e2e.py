@@ -168,6 +168,7 @@ def _write_external_runtime_fixture(root: Path, runtime_root: Path) -> Path:
         "schema": "jcv.prod-watch-config/v1",
         "host_label": "mac-mini-local-override",
         "state_dir": str(state_dir),
+        "band_check": {"enabled": False},
         "alerting": {"throttle_seconds": 21600, "desktop_notify": False},
         "telegram": {"env_file": str(pw_env), "api_base": "https://api.telegram.org", "timeout_seconds": 5},
         "disk": {
@@ -219,7 +220,7 @@ def run_demo() -> dict:
         # Seed work repo with real prod-watch, mount path, and real contract (redirect runtime and Python for the isolated demo)
         pw_work = work / "macmini" / "prod-watch"
         pw_work.mkdir(parents=True, exist_ok=True)
-        for fname in ("prod_watch.py", "produce_check.py", "release.py", "config.json"):
+        for fname in ("prod_watch.py", "produce_check.py", "band_check.py", "release.py", "config.json"):
             shutil.copy2(REPO_ROOT / "macmini" / "prod-watch" / fname, pw_work / fname)
 
         mount_work = work / "macmini" / "mount"

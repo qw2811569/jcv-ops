@@ -659,6 +659,7 @@ class GridTests(unittest.TestCase):
                         "drive_feed_root": str(self.feed_root),
                         "deadman_state_dir": str(self.deadman_state),
                     },
+                    "band_check": {"enabled": False},
                 },
                 now=at("23T19:00"),
             )
