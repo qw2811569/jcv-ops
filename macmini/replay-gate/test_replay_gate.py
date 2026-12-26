@@ -203,6 +203,11 @@ class ReplayGateTest(unittest.TestCase):
             "finished_at": iso_now(),
         }
         data.update(overrides)
+        if "expectations" not in overrides:
+            data["expectations"] = [
+                {"episode": ep, "name": f"{ep}-check", "ok": True}
+                for ep in data["episodes"]
+            ]
         return data
 
     def _write_receipt(self, data, target="formal-root", release=None, raw_bytes=None):
@@ -279,7 +284,7 @@ class ReplayGateTest(unittest.TestCase):
         self.assertEqual(code, 0, f"stdout={stdout}\nstderr={stderr}")
         expected_prefix = (
             f"GATE_OK target=formal-root release={self.release[:12]} baseline={self.baseline[:12]} "
-            f"episodes=3 compared=12 differences=0 receipt_sha256={expected_sha}"
+            f"episodes=3 compared=12 differences=0 expectations=3 receipt_sha256={expected_sha}"
         )
         self.assertTrue(last_line.startswith(expected_prefix), f"got: {last_line!r}")
         self.assertIn("overrides=", last_line)
@@ -321,6 +326,13 @@ class ReplayGateTest(unittest.TestCase):
             expected_outputs={"EP82": 2, "EP83": 3, "EP84": 4, "EP85": 1},
             compared={"EP82": 3, "EP83": 3, "EP84": 5, "EP85": 1},
             differences=diffs,
+            expectations=[
+                {"episode": "EP82", "name": "notify-count", "ok": True},
+                {"episode": "EP82", "name": "exit-code", "ok": True},
+                {"episode": "EP83", "name": "notify-count", "ok": True},
+                {"episode": "EP84", "name": "notify-count", "ok": True},
+                {"episode": "EP85", "name": "notify-count", "ok": True},
+            ],
             finished_at=iso_now(offset_seconds=300, z_suffix=True),
         )
         _, raw = self._write_receipt(receipt, target="formal-root")
@@ -328,7 +340,7 @@ class ReplayGateTest(unittest.TestCase):
 
         code, last_line, stdout, stderr = self._run_target("formal-root")
         self.assertEqual(code, 0, f"stdout={stdout}\nstderr={stderr}")
-        self.assertIn("episodes=4 compared=12 differences=3", last_line)
+        self.assertIn("episodes=4 compared=12 differences=3 expectations=5", last_line)
         self.assertIn(f"receipt_sha256={expected_sha}", last_line)
 
     def test_drive_feed_ok_with_trailing_slash_and_no_plist_leak(self):
@@ -351,7 +363,7 @@ class ReplayGateTest(unittest.TestCase):
         self.assertTrue(
             last_line.startswith(
                 f"GATE_OK target=drive-feed release={self.release[:12]} baseline={self.baseline[:12]} "
-                f"episodes=3 compared=12 differences=0 receipt_sha256={expected_sha}"
+                f"episodes=3 compared=12 differences=0 expectations=3 receipt_sha256={expected_sha}"
             ),
             f"got: {last_line!r}",
         )
@@ -444,6 +456,12 @@ class ReplayGateTest(unittest.TestCase):
 
         self._write_receipt(
             self._make_receipt(target="formal-root", inputs_sha256="not-a-sha"),
+            target="formal-root",
+        )
+        self._assert_stop(self._run_target("formal-root"))
+
+        self._write_receipt(
+            self._make_receipt(target="formal-root", inputs_sha256=INPUTS_DIGEST + "\n"),
             target="formal-root",
         )
         self._assert_stop(self._run_target("formal-root"))
@@ -607,11 +625,80 @@ class ReplayGateTest(unittest.TestCase):
                     "reason": "空白檔名",
                 }
             ],
+            # Trailing newline in sha256 must be rejected by fullmatch
+            [
+                {
+                    "episode": "EP82",
+                    "file": "newline.txt",
+                    "old_sha256": DIFF_HASH_1 + "\n",
+                    "new_sha256": DIFF_HASH_2,
+                    "reason": "檢查碼尾巴多換行",
+                }
+            ],
         ]
         for idx, diffs in enumerate(invalid_diffs):
             with self.subTest(case=idx):
                 self._write_receipt(self._make_receipt(differences=diffs, result="pass"))
                 self._assert_stop(self._run_target("formal-root"))
+
+    def test_11_expectations_validation_stops(self):
+        base_ok = [
+            {"episode": "EP82", "name": "check-a", "ok": True},
+            {"episode": "EP83", "name": "check-a", "ok": True},
+            {"episode": "EP84", "name": "check-a", "ok": True},
+        ]
+        invalid_cases = [
+            # ok is false while result is pass
+            ("ok_false", [
+                {"episode": "EP82", "name": "check-a", "ok": False},
+                {"episode": "EP83", "name": "check-a", "ok": True},
+                {"episode": "EP84", "name": "check-a", "ok": True},
+            ]),
+            # ok is integer 1 (not JSON true)
+            ("ok_int_1", [
+                {"episode": "EP82", "name": "check-a", "ok": 1},
+                {"episode": "EP83", "name": "check-a", "ok": True},
+                {"episode": "EP84", "name": "check-a", "ok": True},
+            ]),
+            # ok is string "true" (not JSON true)
+            ("ok_str_true", [
+                {"episode": "EP82", "name": "check-a", "ok": "true"},
+                {"episode": "EP83", "name": "check-a", "ok": True},
+                {"episode": "EP84", "name": "check-a", "ok": True},
+            ]),
+            # missing EP84
+            ("missing_episode", [
+                {"episode": "EP82", "name": "check-a", "ok": True},
+                {"episode": "EP83", "name": "check-a", "ok": True},
+            ]),
+            # duplicate (episode, name)
+            ("duplicate_name", base_ok + [
+                {"episode": "EP82", "name": " check-a ", "ok": True},
+            ]),
+            # whitespace-only name
+            ("empty_name", [
+                {"episode": "EP82", "name": "   ", "ok": True},
+                {"episode": "EP83", "name": "check-a", "ok": True},
+                {"episode": "EP84", "name": "check-a", "ok": True},
+            ]),
+            # unknown episode
+            ("unknown_episode", base_ok + [
+                {"episode": "EP99", "name": "check-x", "ok": True},
+            ]),
+            # non-list expectations
+            ("not_a_list", {"EP82": True}),
+        ]
+        for label, exps in invalid_cases:
+            with self.subTest(case=label):
+                self._write_receipt(self._make_receipt(expectations=exps, result="pass"))
+                self._assert_stop(self._run_target("formal-root"))
+
+        # Entire expectations field missing
+        with self.subTest(case="field_missing"):
+            receipt = self._make_receipt(result="pass")
+            del receipt["expectations"]
+            self._write_receipt(receipt)
+            self._assert_stop(self._run_target("formal-root"))
 
     def test_10_result_fail_and_finished_at_checks_stop(self):
         self._write_receipt(self._make_receipt(result="fail"))
@@ -623,6 +710,10 @@ class ReplayGateTest(unittest.TestCase):
 
         # Invalid timestamp string
         self._write_receipt(self._make_receipt(finished_at="not-a-timestamp"))
+        self._assert_stop(self._run_target("formal-root"))
+
+        # Trailing newline in timestamp must be rejected by fullmatch
+        self._write_receipt(self._make_receipt(finished_at=iso_now() + "\n"))
         self._assert_stop(self._run_target("formal-root"))
 
         # Future beyond 10 minutes
@@ -739,12 +830,60 @@ class ReplayGateTest(unittest.TestCase):
 
     def test_invalid_cli_args_and_shas_stop(self):
         self._assert_stop(self._run_gate())
+        self._assert_stop(self._run_gate("--help"))
+        self._assert_stop(self._run_gate("-h"))
+        self._assert_stop(self._run_gate("--targ", "formal-root", "--base", self.baseline, "--rel", self.release))
         self._assert_stop(self._run_gate("--target", "unknown", "--baseline", self.baseline, "--release", self.release))
         self._assert_stop(self._run_gate("--target", "formal-root", "--baseline", self.baseline, "--release", self.release, "--bogus"))
         self._assert_stop(self._run_target("formal-root", baseline=self.baseline.upper()))
+        self._assert_stop(self._run_target("formal-root", baseline=self.baseline + "\n"))
+        self._assert_stop(self._run_target("formal-root", release=self.release + "\n"))
         self._assert_stop(self._run_target("formal-root", release="abc123"))
         self._assert_stop(self._run_target("formal-root", baseline=self.baseline, release=self.baseline))
         self._assert_stop(self._run_target("formal-root", release="f" * 40))
+
+    def test_git_env_vars_in_caller_ignored(self):
+        other_repo = self.root / "other-repo"
+        other_repo.mkdir()
+        self._git("init", "-q", "-b", "main", cwd=other_repo)
+        self._commit({"unrelated.txt": "other\n"}, message="other", cwd=other_repo)
+        self._write_receipt(self._make_receipt(target="formal-root"), target="formal-root")
+
+        # Subtest A: caller GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE point to another repo;
+        # gate must still inspect --repo and pass.
+        env_other = os.environ.copy()
+        env_other["PYTHONDONTWRITEBYTECODE"] = "1"
+        env_other["GIT_DIR"] = str(other_repo / ".git")
+        env_other["GIT_WORK_TREE"] = str(other_repo)
+        env_other["GIT_INDEX_FILE"] = str(other_repo / ".git" / "index")
+        code, last_line, stdout, stderr = self._run_target("formal-root", env=env_other)
+        self.assertEqual(code, 0, f"stdout={stdout}\nstderr={stderr}")
+        self.assertTrue(last_line.startswith("GATE_OK "))
+
+        # Subtest B: caller GIT_DIR/GIT_WORK_TREE point to a valid repo while --repo is not a repo;
+        # gate must still stop.
+        not_repo = self.root / "not-repo-with-env"
+        not_repo.mkdir()
+        env_self = os.environ.copy()
+        env_self["PYTHONDONTWRITEBYTECODE"] = "1"
+        env_self["GIT_DIR"] = str(self.repo / ".git")
+        env_self["GIT_WORK_TREE"] = str(self.repo)
+        res = self._run_gate(
+            "--target",
+            "formal-root",
+            "--baseline",
+            self.baseline,
+            "--release",
+            self.release,
+            "--receipts",
+            str(self.receipts),
+            "--repo",
+            str(not_repo),
+            "--formal-root",
+            str(self.formal_root),
+            env=env_self,
+        )
+        self._assert_stop(res)
 
     def test_non_git_repo_and_subdir_inside_repo_stop(self):
         not_repo = self.root / "not-a-repo"

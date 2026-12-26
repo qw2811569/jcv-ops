@@ -37,10 +37,10 @@ DEFAULTS = (
     ("--feed-plist", "feed_plist", DEFAULT_FEED_PLIST),
 )
 
-SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
-SHA64_RE = re.compile(r"^[0-9a-f]{64}$")
+SHA40_RE = re.compile(r"[0-9a-f]{40}")
+SHA64_RE = re.compile(r"[0-9a-f]{64}")
 ISO_TS_RE = re.compile(
-    r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$"
+    r"(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})"
 )
 DOC_ONLY_TOP_FILES = frozenset({b"README.md", b"AGENTS.md", b"CLAUDE.md", b"INDEX.md"})
 DOC_ONLY_PREFIXES = (b"docs/", b".github/")
@@ -109,7 +109,7 @@ def _run_git(repo_path, args):
     if not repo_path.is_dir():
         raise GateStop("REPO_NOT_FOUND", "找不到程式庫資料夾，請找 t8 檢查 --repo 路徑。")
     resolved_repo = repo_path.resolve()
-    env = os.environ.copy()
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env["LC_ALL"] = "C"
     env["LANG"] = "C"
     env["GIT_CEILING_DIRECTORIES"] = str(resolved_repo.parent)
@@ -144,7 +144,7 @@ def _run_git(repo_path, args):
 
 
 def _check_commits(repo_path, baseline, release):
-    if not SHA40_RE.match(baseline) or not SHA40_RE.match(release):
+    if not SHA40_RE.fullmatch(baseline) or not SHA40_RE.fullmatch(release):
         raise GateStop("INVALID_SHA", "baseline 與 release 都必須是 40 碼小寫 16 進位版本號，請檢查參數。")
     if baseline == release:
         raise GateStop("SAME_SHA", "baseline 與 release 不可相同，請確認要安裝的新版本。")
@@ -299,7 +299,7 @@ def _check_header(data, target, release, baseline):
 
 def _check_inputs_sha(data, receipts_dir):
     receipt_inputs = data.get("inputs_sha256")
-    if not isinstance(receipt_inputs, str) or not SHA64_RE.match(receipt_inputs):
+    if not isinstance(receipt_inputs, str) or not SHA64_RE.fullmatch(receipt_inputs):
         raise GateStop("BAD_INPUTS_SHA", "收據的 inputs_sha256 不是 64 碼小寫 16 進位，請找 t11 檢查。")
     inputs_file = Path(receipts_dir) / "inputs.sha256"
     raw = _read_regular_file(
@@ -318,7 +318,7 @@ def _check_inputs_sha(data, receipts_dir):
     if not lines or not lines[0].split():
         raise GateStop("INPUTS_FILE_INVALID", "inputs.sha256 第一行沒有檢查碼，請找 t11 檢查。")
     expected = lines[0].split()[0]
-    if not SHA64_RE.match(expected):
+    if not SHA64_RE.fullmatch(expected):
         raise GateStop("INPUTS_FILE_INVALID", "inputs.sha256 第一行第一欄不是 64 碼小寫檢查碼，請找 t11 檢查。")
     if receipt_inputs != expected:
         raise GateStop("INPUTS_MISMATCH", "收據使用的真檔組與 inputs.sha256 不同，請找 t11 用固定真檔重跑。")
@@ -379,9 +379,9 @@ def _check_differences(data, episodes_set):
             raise GateStop("BAD_DIFFERENCE_EPISODE", "differences 裡有不在 episodes 清單內的集數，請找 t11 檢查。")
         if not isinstance(file_name, str) or not file_name.strip():
             raise GateStop("BAD_DIFFERENCE_FILE", "differences 裡的 file 不可為空，請找 t11 檢查。")
-        if old_sha is not None and (not isinstance(old_sha, str) or not SHA64_RE.match(old_sha)):
+        if old_sha is not None and (not isinstance(old_sha, str) or not SHA64_RE.fullmatch(old_sha)):
             raise GateStop("BAD_DIFFERENCE_HASH", "differences 的 old_sha256 必須是 64 碼小寫檢查碼或 null，請找 t11 檢查。")
-        if new_sha is not None and (not isinstance(new_sha, str) or not SHA64_RE.match(new_sha)):
+        if new_sha is not None and (not isinstance(new_sha, str) or not SHA64_RE.fullmatch(new_sha)):
             raise GateStop("BAD_DIFFERENCE_HASH", "differences 的 new_sha256 必須是 64 碼小寫檢查碼或 null，請找 t11 檢查。")
         if old_sha is None and new_sha is None:
             raise GateStop("BAD_DIFFERENCE_HASH", "differences 的新舊檢查碼不可同時為 null，請找 t11 檢查。")
@@ -396,6 +396,39 @@ def _check_differences(data, episodes_set):
     return len(diffs)
 
 
+def _check_expectations(data, episodes_set):
+    expectations = data.get("expectations")
+    if not isinstance(expectations, list):
+        raise GateStop("BAD_EXPECTATIONS", "收據 expectations 必須是清單，請找 t11 檢查。")
+    seen = set()
+    covered = set()
+    required_keys = ("episode", "name", "ok")
+    for item in expectations:
+        if not isinstance(item, dict):
+            raise GateStop("BAD_EXPECTATION_ITEM", "收據 expectations 項目格式錯誤，請找 t11 檢查。")
+        for key in required_keys:
+            if key not in item:
+                raise GateStop("BAD_EXPECTATION_ITEM", "收據 expectations 項目缺少必要欄位，請找 t11 檢查。")
+        ep = item["episode"]
+        name = item["name"]
+        ok = item["ok"]
+
+        if not isinstance(ep, str) or ep not in episodes_set:
+            raise GateStop("BAD_EXPECTATION_EPISODE", "expectations 裡有不在 episodes 清單內的集數，請找 t11 檢查。")
+        if not isinstance(name, str) or not name.strip():
+            raise GateStop("BAD_EXPECTATION_NAME", "expectations 裡的 name 不可為空，請找 t11 檢查。")
+        if ok is not True:
+            raise GateStop("EXPECTATION_NOT_TRUE", "expectations 有一筆 ok 不是 JSON 的 true，不可以安裝，請找 t11 處理。")
+        pair = (ep, name.strip())
+        if pair in seen:
+            raise GateStop("DUPLICATE_EXPECTATION", "expectations 中同一集同一個 name 出現超過一次，請找 t11 檢查。")
+        seen.add(pair)
+        covered.add(ep)
+    if covered != episodes_set:
+        raise GateStop("EXPECTATIONS_MISSING_EPISODE", "expectations 必須每一集至少有一筆，請找 t11 補齊。")
+    return len(expectations)
+
+
 def _check_result_and_time(data):
     result = data.get("result")
     if not isinstance(result, str) or result != "pass":
@@ -404,7 +437,7 @@ def _check_result_and_time(data):
     finished = data.get("finished_at")
     if not isinstance(finished, str):
         raise GateStop("BAD_FINISHED_AT", "收據 finished_at 缺失或格式錯誤，請找 t11 檢查。")
-    match = ISO_TS_RE.match(finished)
+    match = ISO_TS_RE.fullmatch(finished)
     if not match:
         raise GateStop("BAD_FINISHED_AT", "收據 finished_at 必須是含時區的 ISO 時間格式，請找 t11 檢查。")
     date_part, time_part, frac_part, tz_part = match.groups()
@@ -424,7 +457,7 @@ def _check_result_and_time(data):
 
 
 def _parse_args(argv):
-    parser = _StrictParser(prog="replay_gate.py", add_help=True)
+    parser = _StrictParser(prog="replay_gate.py", add_help=True, allow_abbrev=False)
     parser.add_argument("--target", required=True, choices=("formal-root", "drive-feed"))
     parser.add_argument("--baseline", required=True)
     parser.add_argument("--release", required=True)
@@ -467,16 +500,18 @@ def run_gate(argv):
         _check_inputs_sha(data, paths["receipts"])
         ep_count, total_compared, episodes_set = _check_episodes_and_counts(data)
         diff_count = _check_differences(data, episodes_set)
+        exp_count = _check_expectations(data, episodes_set)
         _check_result_and_time(data)
         return (
             0,
-            "GATE_OK target={} release={} baseline={} episodes={} compared={} differences={} receipt_sha256={}{}".format(
+            "GATE_OK target={} release={} baseline={} episodes={} compared={} differences={} expectations={} receipt_sha256={}{}".format(
                 target,
                 release[:12],
                 baseline[:12],
                 ep_count,
                 total_compared,
                 diff_count,
+                exp_count,
                 receipt_sha,
                 override_suffix,
             ),
@@ -496,10 +531,11 @@ def main(argv=None):
         code = 2
         line = "GATE_STOP {} {}".format(exc.code, _sanitize(exc.message))
     except SystemExit as exc:
-        if exc.code in (0, None):
-            return 0
         code = 2
-        line = "GATE_STOP INVALID_ARGS 參數錯誤，請檢查呼叫指令後重試。"
+        if exc.code in (0, None):
+            line = "GATE_STOP HELP 已顯示用法說明，未執行檢查，不可繼續安裝。"
+        else:
+            line = "GATE_STOP INVALID_ARGS 參數錯誤，請檢查呼叫指令後重試。"
     except BaseException:
         code = 2
         line = "GATE_STOP UNEXPECTED_ERROR 檢查過程發生未預期錯誤，請找 t8 協助排查。"
