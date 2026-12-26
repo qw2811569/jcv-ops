@@ -25,7 +25,7 @@
   - `blackout_windows`：`[]`（完全沿用 `cd_puller.py` 全域預設禁止窗）。
   - `manual_gate_paths`：`deploy/cd.json`、`macmini/cd-puller/**`、`macmini/mount/**`、`imap-backup/**`、`macmini/toolchains/**`。
 - **唯讀巡檢項目**：
-  1. **launchd 排程**：檢查 `config.json` 內 26 個正式 JCV 服務（9 個 `keep_alive` 常駐服務＋17 個 `scheduled` 定時排程）的載入狀態、`last exit code`、KeepAlive 存活（`pid` / `state`）與異常重啟次數（`runs` 增量）。常駐服務維持存活但曾有 `-15`（SIGTERM）歷史結束碼不誤報。
+  1. **launchd 排程**：檢查 `config.json` 內 28 個正式 JCV 服務（9 個 `keep_alive` 常駐服務＋19 個 `scheduled` 定時排程）的載入狀態、`last exit code`、KeepAlive 存活（`pid` / `state`）與異常重啟次數（`runs` 增量）。常駐服務維持存活但曾有 `-15`（SIGTERM）歷史結束碼不誤報。
   2. **磁碟空間**　`/System/Volumes/Data` 和 `/Volumes/JCV-Projects` 各自檢查 `used / (used + avail)` 達 90%、剩餘空間低於 20 GiB、比上次取樣減少至少 2 GiB。另檢查 Codex 24 小時增長 >= 1 GiB 和外接 SSD 掛載狀態。部署時由 t8 將 `low_gib` 和 `drop_gib` 合併到正式設定的 `jcv-projects` 項目。SSD 低空間通知會提醒 CD 低於 10 GiB 會停。
   3. **課程網站 Gateway**：探測 `127.0.0.1:18201` 的 5 條唯讀健康路徑（含 `Host: 127.0.0.1:18201` 標頭，對應 `course-site` 預期狀態碼 200／403）。
   4. **IMAP producer 與 backup**：唯讀檢查 `/Volumes/JCV-Projects/runtime/imap-producer/data` 與 `logs/launches` 的最新 run 收據時間（超過 60 小時告警）、排程連續 `STOP`（>= 2 次告警）、`site/status.json` 是否 `stale`（`IMAP_DEADLINE_MISSED`），以及 `tw.jcv.imap-backup` 的 `last exit code`。
@@ -331,7 +331,7 @@ launchctl print "gui/$UID_NUM/com.jiucai.mac-disk-watch" | grep -E 'state =|last
 
 ## 排除清單與設定維護
 
-`config.json` 依據 `PRODUCTION-INVENTORY.json` 收錄 26 個現役正式 JCV 排程；以下項目刻意排除（詳見 `config.json` 的 `excluded_notes`）：
+`config.json` 依據 `PRODUCTION-INVENTORY.json` 收錄 28 個現役正式 JCV 排程；以下項目刻意排除（詳見 `config.json` 的 `excluded_notes`）：
 
 - `com.jcv.intraday.watch-2344`：未載入（`loaded=false`）且指向舊內碟 `~/app/test`。
 - `local.jcv.podcast-weekly-market`：與正式版 `jcv-podcast-weekly-market` 重疊的舊排程。

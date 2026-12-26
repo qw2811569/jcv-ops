@@ -241,15 +241,18 @@ class ConfigSanityTests(unittest.TestCase):
         self.assertEqual(cfg["alerting"]["throttle_seconds"], 21600)
         self.assertEqual(cfg["telegram"]["env_file"], "~/.config/jcv/portfolio-dashboard/portfolio-runtime.env")
         services = cfg["launchd"]["services"]
-        self.assertEqual(len(services), 26)
+        self.assertEqual(len(services), 28)
         keep_alive = [s["label"] for s in services if s["kind"] == "keep_alive"]
         scheduled = [s["label"] for s in services if s["kind"] == "scheduled"]
         self.assertEqual(len(keep_alive), 9)
-        self.assertEqual(len(scheduled), 17)
+        self.assertEqual(len(scheduled), 19)
         self.assertIn("tw.jcv.course-site.gateway", keep_alive)
         self.assertIn("tw.jcv.imap-backup", scheduled)
         self.assertIn("com.jiucai.mac-disk-watch", scheduled)
         self.assertIn("local.jcv.cd-puller", scheduled)
+        self.assertIn("local.jcv.drive-backup-pd-daily", scheduled)
+        self.assertIn("local.jcv.drive-backup", scheduled)
+        self.assertEqual(len({s["label"] for s in services}), len(services))
         self.assertEqual(cfg["http_checks"][0]["port"], 18201)
         self.assertEqual(cfg["disk"]["volumes"][0]["warn_pct"], 90.0)
         projects = next(v for v in cfg["disk"]["volumes"] if v["name"] == "jcv-projects")

@@ -155,6 +155,18 @@
         "allowed_exit_codes": [0]
       },
       {
+        "label": "local.jcv.drive-backup-pd-daily",
+        "kind": "scheduled",
+        "group": "ops",
+        "allowed_exit_codes": [0]
+      },
+      {
+        "label": "local.jcv.drive-backup",
+        "kind": "scheduled",
+        "group": "ops",
+        "allowed_exit_codes": [0]
+      },
+      {
         "label": "jcv-podcast-blocked-data-mirror",
         "kind": "scheduled",
         "group": "podcast",
