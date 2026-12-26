@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- 外接碟新段檢查排程（JO-70）：使用正式 Python 3.14 執行 bands-only 模式；安裝時將 __HOME__ 替換為 $HOME，未獲本人答「裝」前不載入 -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>local.jcv.prod-watch-bands</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14</string>
+    <string>-I</string>
+    <string>-B</string>
+    <string>/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/current/prod_watch.py</string>
+    <string>--bands-only</string>
+    <string>--config</string>
+    <string>/Volumes/JCV-Projects/runtime/jcv-ops/prod-watch/config.json</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>__HOME__</string>
+    <key>PATH</key>
+    <string>/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>TZ</key>
+    <string>Asia/Taipei</string>
+  </dict>
+  <key>StartCalendarInterval</key>
+  <array>
+    <dict>
+      <key>Hour</key>
+      <integer>7</integer>
+      <key>Minute</key>
+      <integer>10</integer>
+    </dict>
+    <dict>
+      <key>Hour</key>
+      <integer>7</integer>
+      <key>Minute</key>
+      <integer>40</integer>
+    </dict>
+    <dict>
+      <key>Hour</key>
+      <integer>12</integer>
+      <key>Minute</key>
+      <integer>10</integer>
+    </dict>
+  </array>
+  <key>RunAtLoad</key>
+  <false/>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>StandardOutPath</key>
+  <string>__HOME__/Library/Logs/jiucai-disk-watch/prod-watch-bands.log</string>
+  <key>StandardErrorPath</key>
+  <string>__HOME__/Library/Logs/jiucai-disk-watch/prod-watch-bands.err.log</string>
+</dict>
+</plist>

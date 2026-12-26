@@ -62,6 +62,16 @@ bash /Volumes/JCV-Projects/app/jcv-ops/macmini/toolchains/install-node-toolchain
 3. `install-node-toolchain.sh --check` 回傳 `OK`（`v24.13.1` + SHA-256 一致）。
 4. `prod_watch.py --check` 回傳 `"ok": true`。
 
+### 換 Python 3.14 版本或路徑後的權限實跑（必須本人在螢幕前）
+
+- 換過 Python 3.14 的版本或路徑以後，macOS 會把它當成一支新的程式，讀外接碟和讀 Google 雲端硬碟的「允許」視窗都會各再跳一次，而且只有坐在 mac-mini 螢幕前（或操作遠端畫面）的本人能按。
+- 還沒按「允許」之前，排程會讀不到或一直卡著等；半夜沒有人按，那一天的備份或檢查就會失敗。
+- 因此每次換完 Python 3.14，都要趁本人在螢幕前，把下面三支排程各用排程身分實跑一次，全部跑過才算換完（在終端機直接跑得過不算）：
+  - `local.jcv.prod-watch-bands`（外接碟）
+  - `local.jcv.drive-backup-pd-daily`（Google 雲端硬碟）
+  - `local.jcv.drive-backup`（Google 雲端硬碟）
+- 排程身分的實跑與收據檢查方式見 [`macmini/replay-gate/README.md`](../replay-gate/README.md)。
+
 ---
 
 ## 五、回退原則
