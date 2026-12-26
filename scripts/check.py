@@ -61,6 +61,7 @@ def main():
     run([sys.executable, '-B', str(ROOT / 'macmini/ha-pending/test_prod_versions_heartbeat.py')])
     run([sys.executable, '-B', str(ROOT / 'macmini/podcast-login/test_podcast_login.py')])
     run([sys.executable, '-B', str(ROOT / 'macmini/replay-gate/test_replay_gate.py')])
+    run([sys.executable, '-B', str(ROOT / 'macmini/replay-gate/test_launchd_gate.py')])
     run([sys.executable, '-B', str(ROOT / 'macmini/drive-backup/test_drive_backup.py')])
     run([sys.executable, '-B', str(ROOT / 'macmini/drive-backup/test_compare_live.py')])
     run([sys.executable, '-B', str(ROOT / 'macmini/cd-puller/test_cd_puller.py')])
