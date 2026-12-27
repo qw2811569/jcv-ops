@@ -164,21 +164,31 @@ class FeedOffloadCoreTests(unittest.TestCase):
         self.assertEqual((r1["action"], r1["run"]), ("copy", "2026-12-10-a"))
         self.assertFalse((self.dest / "2026-12-11-b").exists())
 
-        # Same day second call: wait_next_day, do NOT delete or start next run
-        r1b = self._step(_tw(2026, 12, 28, 4, 45))
+        # Same day second call: wait_next_day, do NOT delete today's copy or copy a 2nd run
+        r1b = self._step(_tw(2026, 12, 28, 4, 45), copied_today=True)
         self.assertEqual((r1b["action"], r1b["run"]), ("wait_next_day", "2026-12-10-a"))
         self.assertTrue((self.runs / "2026-12-10-a" / "080000Z" / "01-snapshot.json").exists())
         self.assertFalse((self.dest / "2026-12-11-b").exists())
 
-        # Next day: delete oldest only (does not copy next run yet)
+        # Day 2 call 1: delete oldest only (one step at a time)
         r2 = self._step(_tw(2026, 12, 29, 4, 15))
         self.assertEqual((r2["action"], r2["run"]), ("delete", "2026-12-10-a"))
         self.assertFalse((self.runs / "2026-12-10-a" / "080000Z" / "01-snapshot.json").exists())
         self.assertFalse((self.dest / "2026-12-11-b").exists())
 
-        # Day 3: copy second oldest
+        # Day 2 call 2: copy second oldest (1 delete + 1 copy allowed per day)
+        r2b = self._step(_tw(2026, 12, 29, 4, 30), deleted_today=True)
+        self.assertEqual((r2b["action"], r2b["run"]), ("copy", "2026-12-11-b"))
+        self.assertFalse((self.dest / "2026-12-12-c").exists())
+
+        # Day 2 call 3: already copied and deleted today -> wait_next_day
+        r2c = self._step(_tw(2026, 12, 29, 4, 45), copied_today=True, deleted_today=True)
+        self.assertEqual((r2c["action"], r2c["run"]), ("wait_next_day", "2026-12-11-b"))
+        self.assertTrue((self.runs / "2026-12-11-b" / "080000Z" / "01-snapshot.json").exists())
+
+        # Day 3 call 1: delete second oldest
         r3 = self._step(_tw(2026, 12, 30, 4, 15))
-        self.assertEqual((r3["action"], r3["run"]), ("copy", "2026-12-11-b"))
+        self.assertEqual((r3["action"], r3["run"]), ("delete", "2026-12-11-b"))
 
     def test_day1_copy_keeps_all_day2_cold_verifies_both_sides_then_deletes_only_targets(self):
         files = _make_run(self.runs, "2026-12-10-wed")
@@ -331,6 +341,18 @@ class FeedOffloadCoreTests(unittest.TestCase):
         self.assertEqual(self.fo._feed_launchd_state(mk_cmd(0, "\tstate = running\n\tpid = 42\n")), "running")
         self.assertEqual(self.fo._feed_launchd_state(mk_cmd(0, "\tstate = waiting\n\tpid = 42\n")), "running")
         self.assertEqual(self.fo._feed_launchd_state(mk_cmd(113, "")), "unknown")
+
+        # M2: nested "\t\tstate = active" from existing make_fake_launchctl must not shadow top-level state
+        tpw = _load_module("tpw_fake_launchctl", HERE / "test_prod_watch.py")
+        for cfg_entry, expected in (
+            ({"pid": None, "list_status": 0, "state": "not running", "runs": 5}, "idle"),
+            ({"pid": None, "list_status": 0, "state": "waiting", "runs": 5}, "idle"),
+            ({"pid": 42, "list_status": None, "state": "running", "print_pid": 42}, "running"),
+            ({"pid": None, "list_status": 0, "state": "waiting", "print_pid": 42}, "running"),
+            ({"print_rc": 113}, "unknown"),
+        ):
+            runner = tpw.make_fake_launchctl({self.fo.FEED_LABEL: cfg_entry})
+            self.assertEqual(self.fo._feed_launchd_state(lambda argv, **kw: runner(argv, kw.get("timeout", 5))), expected, cfg_entry)
 
     def test_real_sigkill_mid_copy_and_mid_delete_resume_exact(self):
         files = _make_run(
@@ -593,6 +615,80 @@ fo.step({str(self.runs)!r}, {str(self.dest)!r}, datetime(2026, 12, 29, 4, 20, tz
         self.assertEqual(r["action"], "blocked")
         self.assertIn("無法讀取放料目錄", r["reason"])
 
+    def test_crash_before_state_save_cannot_copy_two_runs_same_day(self):
+        _make_run(self.runs, "2026-12-10-a")
+        _make_run(self.runs, "2026-12-11-b")
+        r1 = self._step(_tw(2026, 12, 28, 4, 15))
+        self.assertEqual((r1["action"], r1["run"]), ("copy", "2026-12-10-a"))
+        # Simulate SIGKILL before state file recorded copied_day: copied_today=False!
+        r2 = self._step(_tw(2026, 12, 28, 4, 30), copied_today=False)
+        self.assertEqual(r2["action"], "wait_next_day")
+        self.assertFalse((self.dest / "2026-12-11-b").exists())
+
+    def test_future_copied_day_returns_mismatch(self):
+        files = _make_run(self.runs, "2026-12-10-a")
+        self._step(_tw(2026, 12, 28, 4, 15))
+        mp = self.dest / "2026-12-10-a" / "manifest.json"
+        doc = json.loads(mp.read_text(encoding="utf-8"))
+        doc["copied_day"] = "2097-01-08"
+        mp.write_text(json.dumps(doc), encoding="utf-8")
+        r = self._step(_tw(2026, 12, 29, 4, 15))
+        self.assertEqual((r["action"], r["run"], r["file"]), ("mismatch", "2026-12-10-a", "manifest.json"))
+        self.assertIn("未來", r["reason"])
+        for rel in files:
+            self.assertTrue((self.runs / "2026-12-10-a" / rel).is_file())
+
+    def test_manifest_validation_rejects_bad_fields_paths_duplicates_and_case_aliases(self):
+        files = _make_run(self.runs, "2026-12-10-a")
+        receipt = self.runs / "2026-12-10-a" / "receipt.json"
+        receipt_bytes = b'{"keep":"receipt"}\n'
+        receipt.write_bytes(receipt_bytes)
+        self._step(_tw(2026, 12, 28, 4, 15))
+        mp = self.dest / "2026-12-10-a" / "manifest.json"
+        base_doc = json.loads(mp.read_text(encoding="utf-8"))
+        sample_rel = "080000Z/01-snapshot.json"
+
+        def write_raw(raw_text: str):
+            mp.write_text(raw_text, encoding="utf-8")
+            r = self._step(_tw(2026, 12, 29, 4, 15))
+            self.assertEqual(r["action"], "mismatch", raw_text[:120])
+            self.assertTrue(receipt.is_file())
+            for rel in files:
+                self.assertTrue((self.runs / "2026-12-10-a" / rel).is_file())
+
+        # Missing mtime_ns
+        d = json.loads(json.dumps(base_doc))
+        d["files"][sample_rel].pop("mtime_ns")
+        write_raw(json.dumps(d))
+        # Missing mode
+        d = json.loads(json.dumps(base_doc))
+        d["files"][sample_rel].pop("mode")
+        write_raw(json.dumps(d))
+        # Bool size
+        d = json.loads(json.dumps(base_doc))
+        d["files"][sample_rel]["size"] = True
+        write_raw(json.dumps(d))
+        # Bad sha256
+        d = json.loads(json.dumps(base_doc))
+        d["files"][sample_rel]["sha256"] = "not-a-sha"
+        write_raw(json.dumps(d))
+        # Disallowed path receipt.json with matching copy on dest
+        _write_file(self.dest / "2026-12-10-a" / "receipt.json", receipt_bytes)
+        d = json.loads(json.dumps(base_doc))
+        d["files"]["receipt.json"] = {"size": len(receipt_bytes), "mtime_ns": 1, "mode": 0o644, "sha256": _sha(receipt_bytes)}
+        write_raw(json.dumps(d))
+        # Disallowed readback.json under stamp dir
+        d = json.loads(json.dumps(base_doc))
+        d["files"]["080000Z/readback.json"] = dict(d["files"][sample_rel])
+        write_raw(json.dumps(d))
+        # Duplicate JSON key
+        dup_key = f'{{"schema":"{self.fo.SCHEMA}","run":"2026-12-10-a","copied_day":"2026-12-28","copied_day":"2026-12-28","files":{json.dumps(base_doc["files"])}}}'
+        write_raw(dup_key)
+        # Case-colliding key
+        d = json.loads(json.dumps(base_doc))
+        d["files"]["080000Z/01-SNAPSHOT.JSON"] = dict(d["files"][sample_rel])
+        write_raw(json.dumps(d))
+
 
 class ProdWatchFeedOffloadIntegrationTests(unittest.TestCase):
     def setUp(self):
@@ -640,7 +736,7 @@ class ProdWatchFeedOffloadIntegrationTests(unittest.TestCase):
         self.assertEqual(list(self.dest.iterdir()), [])
         self.assertEqual(self.sent, [])
 
-        # 04:15 runs and completes copy step -> done_day set, no notification, summary recorded
+        # 04:15 runs and completes copy step -> copied_day set (NOT done_day!), no notification, summary recorded
         r1 = self._watch(
             _tw(2026, 12, 28, 4, 15),
             scan_fn=lambda fn, sec, **kw: {"action": "copy", "run": "2026-12-10-wed", "files": 3, "bytes": 1024, "seconds": 1.2},
@@ -649,7 +745,12 @@ class ProdWatchFeedOffloadIntegrationTests(unittest.TestCase):
         self.assertIn("2026-12-10-wed", r1["summary"])
         self.assertIn("抄", r1["summary"])
         self.assertEqual(self.sent, [])
-        # Second call same day does not run again
+        saved1 = json.loads((self.state_dir / "feed-offload.json").read_text(encoding="utf-8"))
+        self.assertIsNone(saved1["done_day"])
+        self.assertEqual(saved1["copied_day"], "2026-12-28")
+        # Next call returns wait_next_day -> sets done_day, then subsequent call same day is skipped
+        r2 = self._watch(_tw(2026, 12, 28, 4, 30), scan_fn=lambda fn, sec, **kw: {"action": "wait_next_day", "run": "2026-12-10-wed"})
+        self.assertEqual(r2["action"], "wait_next_day")
         with mock.patch.object(self.pw, "_run_scan", side_effect=AssertionError("already done today")):
             self.assertEqual(self._watch(_tw(2026, 12, 28, 5, 30))["status"], "done_today")
 
@@ -667,11 +768,116 @@ class ProdWatchFeedOffloadIntegrationTests(unittest.TestCase):
         self._watch(_tw(2026, 12, 29, 4, 50), scan_fn=lambda fn, sec, **kw: res)
         self.assertEqual(
             self.sent,
-            ["放料暫存搬去外接碟後核對不對：2026-12-10-wed/080000Z/01-snapshot.json。內碟那份還在，沒有刪。叫 t8 看。"],
+            ["放料暫存搬去外接碟後核對不對：2026-12-10-wed/080000Z/01-snapshot.json。已經停下來，沒有再刪。叫 t8 看。"],
         )
-        # Next day -> still no resend
+        # Next day -> still no resend of mismatch text
         self._watch(_tw(2026, 12, 30, 4, 20), scan_fn=lambda fn, sec, **kw: res)
         self.assertEqual(len(self.sent), 1)
+
+    def test_replay_28_days_keeps_at_most_two_mature_runs(self):
+        fo = _load_module("fo_replay", HERE / "feed_offload.py")
+        start = datetime(2027, 1, 1, tzinfo=TAIPEI_TZ).date()
+        # Seed 28 days of runs: 5 runs/week (weekdays) starting 20 days before start so runs mature immediately
+        all_runs = []
+        for offset in range(-20, 28):
+            d = start + timedelta(days=offset)
+            if d.weekday() < 5:
+                rn = f"{d.isoformat()}-ep"
+                _make_run(self.runs, rn, files={f"080000Z/01-snapshot.json": (b"X" * 4096, 0o644, 1735000001_000000000)}, extras=False)
+                all_runs.append((d, rn))
+
+        def real_scan(fn, sec, **kw):
+            return fo.step(
+                str(self.runs), str(self.dest), kw["now"],
+                mount=str(self.root), ismount=lambda p: True, statvfs=lambda p: _statvfs(100.0),
+                feed_state="idle", cold_fn=lambda fd, sz: 0,
+                copied_today=kw["copied_today"], deleted_today=kw["deleted_today"], skip_runs=kw["skip_runs"],
+            )
+
+        for day_i in range(28):
+            day = start + timedelta(days=day_i)
+            copies, deletes = 0, 0
+            for p_i in range(5):
+                now = datetime(day.year, day.month, day.day, 4, 15, tzinfo=TAIPEI_TZ) + timedelta(minutes=p_i * 15)
+                res = self._watch(now, scan_fn=real_scan)
+                if res.get("action") == "copy":
+                    copies += 1
+                    copied_rn = res["run"]
+                    self.assertTrue((self.runs / copied_rn / "080000Z/01-snapshot.json").exists())
+                elif res.get("action") == "delete":
+                    deletes += 1
+                    m = json.loads((self.dest / res["run"] / "manifest.json").read_text(encoding="utf-8"))
+                    self.assertLess(m["copied_day"], day.isoformat())
+            self.assertLessEqual(copies, 1, day)
+            self.assertLessEqual(deletes, 1, day)
+
+        final_day = start + timedelta(days=27)
+        remaining_mature = [
+            rn for d, rn in all_runs
+            if (final_day - d).days >= 14 and (self.runs / rn / "080000Z/01-snapshot.json").exists()
+        ]
+        self.assertLessEqual(len(remaining_mature), 2, remaining_mature)
+
+    def test_mismatch_skips_bad_run_today_continues_others_and_alerts_day3(self):
+        fo = _load_module("fo_m2", HERE / "feed_offload.py")
+        _make_run(self.runs, "2026-12-10-bad")
+        _make_run(self.runs, "2026-12-11-ok")
+        calls = []
+
+        def real_scan(fn, sec, **kw):
+            calls.append((kw["now"].date().isoformat(), list(kw["skip_runs"])))
+            return fo.step(
+                str(self.runs), str(self.dest), kw["now"],
+                mount=str(self.root), ismount=lambda p: True, statvfs=lambda p: _statvfs(100.0),
+                feed_state="idle", cold_fn=lambda fd, sz: 0,
+                copied_today=kw["copied_today"], deleted_today=kw["deleted_today"], skip_runs=kw["skip_runs"],
+            )
+
+        # Day 1: copy 2026-12-10-bad
+        self._watch(_tw(2026, 12, 28, 4, 15), scan_fn=real_scan)
+        # Corrupt dest of 2026-12-10-bad
+        dst_f = self.dest / "2026-12-10-bad" / "080000Z/02-packet/sub/b.bin"
+        dst_f.write_bytes(b"\x00" * dst_f.stat().st_size)
+
+        # Day 2: patrol 1 mismatches bad & notifies; patrol 2 skips bad & copies 2026-12-11-ok
+        r_d2_1 = self._watch(_tw(2026, 12, 29, 4, 15), scan_fn=real_scan)
+        self.assertEqual((r_d2_1["action"], r_d2_1["run"]), ("mismatch", "2026-12-10-bad"))
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("已經停下來，沒有再刪", self.sent[0])
+        r_d2_2 = self._watch(_tw(2026, 12, 29, 4, 30), scan_fn=real_scan)
+        self.assertEqual((r_d2_2["action"], r_d2_2["run"]), ("copy", "2026-12-11-ok"))
+        self.assertIn("2026-12-10-bad", calls[-1][1])
+        self.assertEqual(len(self.sent), 1)
+
+        # Day 3: bad mismatches again (no resend of mismatch text), deletes 2026-12-11-ok
+        self._watch(_tw(2026, 12, 30, 4, 15), scan_fn=real_scan)
+        self._watch(_tw(2026, 12, 30, 4, 30), scan_fn=real_scan)
+        self.assertEqual(len(self.sent), 1)
+
+        # Day 4: 3rd consecutive day with unresolved mismatch -> sends 3-day stalled alert once
+        self._watch(_tw(2026, 12, 31, 4, 15), scan_fn=real_scan)
+        self.assertEqual(len(self.sent), 2)
+        self.assertIn("放料暫存三天沒搬成：", self.sent[1])
+
+    def test_corrupt_state_dates_discarded_safely(self):
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        (self.state_dir / "feed-offload.json").write_text(json.dumps({
+            "done_day": "not-a-date",
+            "copied_day": "2026-99-99",
+            "deleted_day": 123,
+            "bad_runs_day": "bad",
+            "bad_runs": ["x"],
+            "stalled_days": ["bad", "2026-13-01", 99],
+            "told_stalled": "nope",
+            "told_mismatch": [],
+        }), encoding="utf-8")
+        skip_res = {"action": "skip", "run": "2026-12-10-wed", "reason": "外接碟剩餘空間不足 40 GiB"}
+        self._watch(_tw(2026, 12, 28, 4, 15), scan_fn=lambda fn, sec, **kw: skip_res)
+        self._watch(_tw(2026, 12, 29, 4, 15), scan_fn=lambda fn, sec, **kw: skip_res)
+        self.assertEqual(self.sent, [])
+        self._watch(_tw(2026, 12, 30, 4, 15), scan_fn=lambda fn, sec, **kw: skip_res)
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("放料暫存三天沒搬成：", self.sent[0])
 
     def test_three_consecutive_stalled_days_alert_once_and_idle_never_alerts(self):
         skip_res = {"action": "skip", "run": "2026-12-10-wed", "reason": "放料排程正在跑"}

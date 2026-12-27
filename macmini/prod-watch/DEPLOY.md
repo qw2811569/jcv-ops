@@ -4,7 +4,7 @@
 
 ## 概述與不可變版型架構（CD-1）
 
-本巡檢工具掛在既有 `com.jiucai.mac-disk-watch`（每 900 秒執行一次）的 `cd-puller/current/pilot-wrapper.sh` 上，先執行唯讀的 `prod_watch.py`，再隔離執行 `cd_puller.py`，不新增任何 `.plist` 檔。
+本巡檢工具掛在既有 `com.jiucai.mac-disk-watch`（每 900 秒執行一次）的 `cd-puller/current/pilot-wrapper.sh` 上，先執行 `prod_watch.py`（例行巡檢唯讀；台北 `04:15–05:30` 會搬移滿 14 天的放料暫存），再隔離執行 `cd_puller.py`，不新增任何 `.plist` 檔。
 
 自 CD-1 起，`prod-watch` 採用 **不可變 release 版型＋外部本機設定分離**，納管於 repo 根目錄契約 [`deploy/cd.json`](../../deploy/cd.json)：
 
@@ -880,8 +880,8 @@ launchctl print "gui/$UID_NUM/$LABEL" >/dev/null 2>&1 && echo "STILL_LOADED" || 
 
 ## 放料暫存自動搬移（JO-64）
 
-- **搬什麼**：每天台北 `04:15–05:30`，將滿 14 天的 `YYYY-MM-DD-*` 輪內 `NN-snapshot.json` 與 `NN-packet/` 抄到 `/Volumes/JCV-Projects/offload/podcast-feed-runs`；第一天只抄並寫 `manifest.json`，隔天用 `band_check.cold()` 兩邊核對 SHA-256 一致才刪內碟。小檔與 `ambush-cache/` 不動；每次只推進最舊一輪。
-- **收到「核對不對」通知**：內碟原檔未刪，不要手動刪任何檔案，交由 t8 檢查外接碟與該檔內容。
+- **搬什麼**：每天台北 `04:15–05:30`，將滿 14 天的 `YYYY-MM-DD-*` 輪內 `NN-snapshot.json` 與 `NN-packet/` 抄到 `/Volumes/JCV-Projects/offload/podcast-feed-runs`；隔天用 `band_check.cold()` 兩邊核對 SHA-256 一致才刪內碟。一天最多刪一輪昨日已抄者並再抄下一輪，每次推進一件；小檔與 `ambush-cache/` 不動。
+- **收到「核對不對」通知**：已經停下來，沒有再刪（若前次曾部分刪除，部分檔可能已不在內碟）。不要手動刪任何檔案，交由 t8 檢查外接碟與該檔內容；該輪當天跳過，其餘輪次繼續。
 - **收到「三天沒搬成」通知**：依原因排查（放料排程是否卡住、外接碟是否掛載、剩餘空間是否低於 40 GiB），或交由 t8 處理。
 - **看清單／搬回來**：`python3 -I -B current/feed_offload.py --plan` 唯讀列出待搬輪次與大小；`python3 -I -B current/feed_offload.py --restore <輪>` 核對後還原（內碟已有不同內容會停）。
 - **怎麼關**：在外部 `config.json` 加上 `"feed_offload": false`。

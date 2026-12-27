@@ -32,6 +32,27 @@ _WFL = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
 RUN_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})-.+")
 SNAP_RE = re.compile(r"^\d+-snapshot\.json$")
 PKT_RE = re.compile(r"^\d+-packet$")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_TOP_KV_RE = re.compile(r"^\t([a-z ]+) = (.+)$")
+
+
+def _no_dup_pairs(pairs):
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"重複的 JSON key：{k}")
+        out[k] = v
+    return out
+
+
+def _is_offload_rel(rel: str) -> bool:
+    try:
+        parts = _safe_rel(rel)
+    except ValueError:
+        return False
+    if "ambush-cache" in parts or len(parts) < 2 or not parts[0].endswith("Z"):
+        return False
+    return (len(parts) == 2 and bool(SNAP_RE.fullmatch(parts[1]))) or (len(parts) >= 3 and bool(PKT_RE.fullmatch(parts[1])))
 
 
 def _get_cold():
@@ -186,7 +207,7 @@ def _read_manifest(dest: str, run: str):
                     raw = stream.read(MAX_MANIFEST_BYTES + 1)
                 if len(raw) > MAX_MANIFEST_BYTES:
                     return None, "manifest.json 過大"
-                doc = json.loads(raw.decode("utf-8"))
+                doc = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_dup_pairs)
             finally:
                 os.close(mfd)
     except FileNotFoundError:
@@ -206,6 +227,24 @@ def _read_manifest(dest: str, run: str):
         dt.date.fromisoformat(doc["copied_day"])
     except ValueError:
         return None, "manifest.json copied_day 格式錯誤"
+    seen_fold: set[str] = set()
+    for rel, meta in doc["files"].items():
+        if not _is_offload_rel(rel):
+            return None, f"manifest.json 路徑不允許：{rel}"
+        folded = rel.casefold()
+        if folded in seen_fold:
+            return None, f"manifest.json 路徑重複：{rel}"
+        seen_fold.add(folded)
+        if not isinstance(meta, dict):
+            return None, f"manifest.json 項目格式錯誤：{rel}"
+        sz, mt, md, sh = meta.get("size"), meta.get("mtime_ns"), meta.get("mode"), meta.get("sha256")
+        if (
+            not (isinstance(sz, int) and not isinstance(sz, bool) and sz >= 0)
+            or not (isinstance(mt, int) and not isinstance(mt, bool))
+            or not (isinstance(md, int) and not isinstance(md, bool) and 0 <= md <= 0o7777)
+            or not (isinstance(sh, str) and SHA256_RE.fullmatch(sh))
+        ):
+            return None, f"manifest.json 欄位格式錯誤：{rel}"
     return doc, None
 
 
@@ -215,17 +254,31 @@ def _scan_dir(dir_fd: int, prefix: str, out: dict, in_pkt: bool = False) -> str 
             if not in_pkt and e.name == "ambush-cache":
                 continue
             rel = f"{prefix}/{e.name}" if prefix else e.name
-            is_snap = bool(SNAP_RE.fullmatch(e.name))
-            is_pkt = bool(PKT_RE.fullmatch(e.name))
-            if not (in_pkt or is_snap or is_pkt or (not prefix and e.name.endswith("Z"))):
+            if not prefix:
+                if not e.name.endswith("Z"):
+                    continue
+                st = e.stat(follow_symlinks=False)
+                if stat.S_ISLNK(st.st_mode):
+                    return f"發現捷徑：{rel}"
+                if stat.S_ISDIR(st.st_mode):
+                    sub = os.open(e.name, _DFL, dir_fd=dir_fd)
+                    try:
+                        if (err := _scan_dir(sub, rel, out, False)):
+                            return err
+                    finally:
+                        os.close(sub)
+                continue
+            is_snap = not in_pkt and bool(SNAP_RE.fullmatch(e.name))
+            is_pkt = not in_pkt and bool(PKT_RE.fullmatch(e.name))
+            if not (in_pkt or is_snap or is_pkt):
                 continue
             st = e.stat(follow_symlinks=False)
             if stat.S_ISLNK(st.st_mode):
                 return f"發現捷徑：{rel}"
-            if stat.S_ISDIR(st.st_mode) and (in_pkt or is_pkt or (not prefix and e.name.endswith("Z"))):
+            if stat.S_ISDIR(st.st_mode) and (in_pkt or is_pkt):
                 sub = os.open(e.name, _DFL, dir_fd=dir_fd)
                 try:
-                    if (err := _scan_dir(sub, rel, out, in_pkt or is_pkt)):
+                    if (err := _scan_dir(sub, rel, out, True)):
                         return err
                 finally:
                     os.close(sub)
@@ -324,18 +377,31 @@ def _feed_launchd_state(run_cmd=subprocess.run) -> str:
         return "unknown"
     if res.returncode != 0:
         return "unknown"
-    kv = {
-        k.strip(): v.strip()
-        for ln in res.stdout.splitlines() if ln.startswith("\t") and " = " in ln
-        for k, v in [ln.split(" = ", 1)]
-    }
+    kv = {m.group(1).strip(): m.group(2).strip() for ln in res.stdout.splitlines() if (m := _TOP_KV_RE.match(ln))}
     if kv.get("state") == "running" or kv.get("pid") not in (None, "", "0"):
         return "running"
     return "idle" if kv.get("state") in ("not running", "waiting") else "unknown"
 
 
+def _any_manifest_copied_today(dest: str, today: str) -> bool:
+    try:
+        with _open_dir(dest) as dfd, os.scandir(dfd) as it:
+            for e in it:
+                if not RUN_RE.fullmatch(e.name):
+                    continue
+                st = e.stat(follow_symlinks=False)
+                if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
+                    continue
+                m, merr = _read_manifest(dest, e.name)
+                if not merr and m is not None and m["copied_day"] == today:
+                    return True
+    except OSError:
+        return False
+    return False
+
+
 def _verify_pair(runs: str, dest: str, run: str, mfiles: dict, cold_fn):
-    present, missing = [], []
+    present, missing, seen_phys = [], [], set()
     for rel, meta in sorted(mfiles.items()):
         if not isinstance(meta, dict):
             return None, None, (rel, "manifest 項目格式錯誤")
@@ -354,84 +420,101 @@ def _verify_pair(runs: str, dest: str, run: str, mfiles: dict, cold_fn):
             return None, None, (rel, f"內碟讀取失敗：{exc}")
         if ssha != meta.get("sha256") or sst.st_size != meta.get("size"):
             return None, None, (rel, "內碟 SHA-256 或大小不一致")
+        phys = (sst.st_dev, sst.st_ino)
+        if phys in seen_phys:
+            return None, None, (rel, "內碟有別名指向同一檔案")
+        seen_phys.add(phys)
         present.append((rel, _safe_rel(rel), sst.st_size, sst.st_mtime_ns))
     return present, missing, None
 
 
-def step(runs, dest, now, *, mount=DEFAULT_MOUNT, ismount=os.path.ismount, statvfs=os.statvfs, feed_state=None, cold_fn=None, fstat=None) -> dict:
+def step(runs, dest, now, *, mount=DEFAULT_MOUNT, ismount=os.path.ismount, statvfs=os.statvfs, feed_state=None, cold_fn=None, fstat=None, copied_today: bool = False, deleted_today: bool = False, skip_runs=()) -> dict:
     runs, dest = _req_paths(runs, dest)
     today, t0 = now.astimezone(TAIPEI).date().isoformat(), time.monotonic()
     mature, runs_err = _mature_runs(runs, now)
     if runs_err:
         return {"action": "blocked", "run": "", "reason": runs_err}
-    picked = next(((rn, *c) for rn in mature if (c := _collect_run(runs, rn))[0] or c[2]), None)
-    if not picked:
+    skip_set = set(skip_runs or ())
+    cands = [(rn, *c) for rn in mature if rn not in skip_set and ((c := _collect_run(runs, rn))[0] or c[2])]
+    if not cands:
         return {"action": "idle"}
-    rn, sfiles, sbytes, serr = picked
+    rn0 = cands[0][0]
     fs = (feed_state() if callable(feed_state) else feed_state) if feed_state is not None else _feed_launchd_state()
     if fs != "idle":
-        return {"action": "skip", "run": rn, "reason": "放料排程正在跑" if fs == "running" else "看不到放料排程狀態"}
+        return {"action": "skip", "run": rn0, "reason": "放料排程正在跑" if fs == "running" else "看不到放料排程狀態"}
     if not ismount(mount):
-        return {"action": "skip", "run": rn, "reason": f"{mount} 不是掛載點"}
+        return {"action": "skip", "run": rn0, "reason": f"{mount} 不是掛載點"}
     try:
         stv = statvfs(mount)
         if stv.f_bavail * (stv.f_frsize or stv.f_bsize) < MIN_FREE:
-            return {"action": "skip", "run": rn, "reason": "外接碟剩餘空間不足 40 GiB"}
+            return {"action": "skip", "run": rn0, "reason": "外接碟剩餘空間不足 40 GiB"}
     except OSError:
-        return {"action": "skip", "run": rn, "reason": "無法讀取外接碟空間"}
+        return {"action": "skip", "run": rn0, "reason": "無法讀取外接碟空間"}
     if (dest_err := _check_dest(dest, mount, create=False, fstat_fn=fstat)):
-        return {"action": "skip", "run": rn, "reason": dest_err}
-    if serr:
-        return {"action": "blocked", "run": rn, "reason": serr}
-    manifest, merr = _read_manifest(dest, rn)
-    if merr:
-        return {"action": "mismatch", "run": rn, "file": "manifest.json", "reason": merr}
+        return {"action": "skip", "run": rn0, "reason": dest_err}
     cold = _get_cold() if cold_fn is None else cold_fn
-    if manifest is None:
-        if (dest_err := _check_dest(dest, mount, create=True, fstat_fn=fstat)):
-            return {"action": "skip", "run": rn, "reason": dest_err}
-        mfiles = {}
-        for rel in sorted(sfiles):
-            try:
-                dsha, dst = _read_hash(dest, rn, rel, cold)
-            except FileNotFoundError:
+    loaded = [(rn, sfiles, sbytes, serr, *_read_manifest(dest, rn)) for rn, sfiles, sbytes, serr in cands]
+    if not deleted_today:
+        for rn, sfiles, sbytes, serr, manifest, merr in loaded:
+            if merr:
+                return {"action": "mismatch", "run": rn, "file": "manifest.json", "reason": merr}
+            if manifest is None or manifest["copied_day"] == today:
+                continue
+            if manifest["copied_day"] > today:
+                return {"action": "mismatch", "run": rn, "file": "manifest.json", "reason": f"manifest.json copied_day 在未來（{manifest['copied_day']}）"}
+            if serr:
+                return {"action": "blocked", "run": rn, "reason": serr}
+            if (extra := sorted(set(sfiles) - set(manifest["files"]))):
+                return {"action": "mismatch", "run": rn, "file": extra[0], "reason": "內碟多出清單外的檔案"}
+            present, _, err = _verify_pair(runs, dest, rn, manifest["files"], cold)
+            if err:
+                return {"action": "mismatch", "run": rn, "file": err[0], "reason": err[1]}
+            dbytes = 0
+            for rel, parts, exp_size, exp_mtime in present:
+                with _open_dir(runs, (rn, *parts[:-1])) as sfd:
+                    st = os.lstat(parts[-1], dir_fd=sfd)
+                    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size != exp_size or st.st_mtime_ns != exp_mtime:
+                        return {"action": "mismatch", "run": rn, "file": rel, "reason": "刪除前檔案已變動"}
+                    os.unlink(parts[-1], dir_fd=sfd)
+                    _fsync_dir(sfd)
+                    dbytes += exp_size
+            return {"action": "delete", "run": rn, "files": len(present), "bytes": dbytes, "seconds": round(time.monotonic() - t0, 2)}
+    already_copied = bool(copied_today) or _any_manifest_copied_today(dest, today)
+    if not already_copied:
+        for rn, sfiles, sbytes, serr, manifest, merr in loaded:
+            if manifest is not None or merr:
+                continue
+            if serr:
+                return {"action": "blocked", "run": rn, "reason": serr}
+            if (dest_err := _check_dest(dest, mount, create=True, fstat_fn=fstat)):
+                return {"action": "skip", "run": rn, "reason": dest_err}
+            mfiles = {}
+            for rel in sorted(sfiles):
                 try:
-                    sha, st = _copy_file(runs, dest, rn, rel)
+                    dsha, dst = _read_hash(dest, rn, rel, cold)
+                except FileNotFoundError:
+                    try:
+                        sha, st = _copy_file(runs, dest, rn, rel)
+                    except (OSError, ValueError) as exc:
+                        return {"action": "blocked", "run": rn, "reason": f"{rel}：{exc}"}
                 except (OSError, ValueError) as exc:
-                    return {"action": "blocked", "run": rn, "reason": f"{rel}：{exc}"}
-            except (OSError, ValueError) as exc:
-                return {"action": "conflict", "run": rn, "file": rel, "reason": str(exc)}
-            else:
-                try:
-                    ssha, sst = _read_hash(runs, rn, rel, cold)
-                except (OSError, ValueError) as exc:
-                    return {"action": "blocked", "run": rn, "reason": f"{rel}：{exc}"}
-                if dsha != ssha or dst.st_size != sst.st_size:
-                    return {"action": "conflict", "run": rn, "file": rel, "reason": "外接碟已有內容不同的同名檔"}
-                sha, st = ssha, sst
-            mfiles[rel] = {
-                "size": st.st_size, "mtime_ns": st.st_mtime_ns,
-                "mode": stat.S_IMODE(st.st_mode), "sha256": sha,
-            }
-        _write_manifest(dest, rn, today, mfiles)
-        return {"action": "copy", "run": rn, "files": len(mfiles), "bytes": sbytes, "seconds": round(time.monotonic() - t0, 2)}
-    if today <= manifest["copied_day"]:
-        return {"action": "wait_next_day", "run": rn}
-    if (extra := sorted(set(sfiles) - set(manifest["files"]))):
-        return {"action": "mismatch", "run": rn, "file": extra[0], "reason": "內碟多出清單外的檔案"}
-    present, _, err = _verify_pair(runs, dest, rn, manifest["files"], cold)
-    if err:
-        return {"action": "mismatch", "run": rn, "file": err[0], "reason": err[1]}
-    dbytes = 0
-    for rel, parts, exp_size, exp_mtime in present:
-        with _open_dir(runs, (rn, *parts[:-1])) as sfd:
-            st = os.lstat(parts[-1], dir_fd=sfd)
-            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size != exp_size or st.st_mtime_ns != exp_mtime:
-                return {"action": "mismatch", "run": rn, "file": rel, "reason": "刪除前檔案已變動"}
-            os.unlink(parts[-1], dir_fd=sfd)
-            _fsync_dir(sfd)
-            dbytes += exp_size
-    return {"action": "delete", "run": rn, "files": len(present), "bytes": dbytes, "seconds": round(time.monotonic() - t0, 2)}
+                    return {"action": "conflict", "run": rn, "file": rel, "reason": str(exc)}
+                else:
+                    try:
+                        ssha, sst = _read_hash(runs, rn, rel, cold)
+                    except (OSError, ValueError) as exc:
+                        return {"action": "blocked", "run": rn, "reason": f"{rel}：{exc}"}
+                    if dsha != ssha or dst.st_size != sst.st_size:
+                        return {"action": "conflict", "run": rn, "file": rel, "reason": "外接碟已有內容不同的同名檔"}
+                    sha, st = ssha, sst
+                mfiles[rel] = {
+                    "size": st.st_size, "mtime_ns": st.st_mtime_ns,
+                    "mode": stat.S_IMODE(st.st_mode), "sha256": sha,
+                }
+            _write_manifest(dest, rn, today, mfiles)
+            return {"action": "copy", "run": rn, "files": len(mfiles), "bytes": sbytes, "seconds": round(time.monotonic() - t0, 2)}
+    wait_rn = next((rn for rn, _, _, _, m, merr in loaded if not merr and ((m is not None and m["copied_day"] == today) or (already_copied and m is None))), None)
+    return {"action": "wait_next_day", "run": wait_rn} if wait_rn else {"action": "idle"}
 
 
 def plan(runs, dest, now=None) -> dict:

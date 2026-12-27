@@ -5348,10 +5348,10 @@ FEED_OFFLOAD_RUNS, FEED_OFFLOAD_MOUNT, FEED_OFFLOAD_SECONDS = "~/.local/state/jc
 FEED_OFFLOAD_DEST = "/Volumes/JCV-Projects/offload/podcast-feed-runs"
 
 
-def _feed_offload_scan(runs, dest, now, mount=FEED_OFFLOAD_MOUNT, feed_state=None):
+def _feed_offload_scan(runs, dest, now, mount=FEED_OFFLOAD_MOUNT, feed_state=None, copied_today=False, deleted_today=False, skip_runs=()):
     import runpy
     try:
-        return runpy.run_path(str(Path(WORKER_SCRIPT).with_name("feed_offload.py")))["step"](runs, dest, now, mount=mount, feed_state=feed_state)
+        return runpy.run_path(str(Path(WORKER_SCRIPT).with_name("feed_offload.py")))["step"](runs, dest, now, mount=mount, feed_state=feed_state, copied_today=copied_today, deleted_today=deleted_today, skip_runs=skip_runs)
     except OSError as exc:
         raise ValueError(f"{type(exc).__name__}: {exc.strerror or exc}") from None
 
@@ -5366,44 +5366,58 @@ def _feed_offload_watch(config, state_dir, now, check_only, no_notify, dispatch)
         raw = raw if isinstance(raw, dict) else {}
     except (FileNotFoundError, OSError, ValueError, UnicodeDecodeError):
         raw = {}
+
+    def vday(val):
+        try:
+            return val if isinstance(val, str) and date.fromisoformat(val).isoformat() == val else None
+        except ValueError:
+            return None
+
+    bad_day = vday(raw.get("bad_runs_day"))
     state = {
-        "done_day": raw.get("done_day") if isinstance(raw.get("done_day"), str) else None,
-        "stalled_days": [d for d in (raw.get("stalled_days") if isinstance(raw.get("stalled_days"), list) else ()) if isinstance(d, str)],
-        "told_stalled": raw.get("told_stalled") if isinstance(raw.get("told_stalled"), str) else None,
+        "done_day": vday(raw.get("done_day")), "copied_day": vday(raw.get("copied_day")), "deleted_day": vday(raw.get("deleted_day")),
+        "bad_runs_day": today, "bad_runs": [r for r in (raw.get("bad_runs") if bad_day == today and isinstance(raw.get("bad_runs"), list) else ()) if isinstance(r, str)],
+        "stalled_days": [d for d in (raw.get("stalled_days") if isinstance(raw.get("stalled_days"), list) else ()) if vday(d)],
+        "told_stalled": vday(raw.get("told_stalled")),
         "told_mismatch": [k for k in (raw.get("told_mismatch") if isinstance(raw.get("told_mismatch"), list) else ()) if isinstance(k, str)],
         "last_summary": raw.get("last_summary") if isinstance(raw.get("last_summary"), str) else None,
     }
     skip = "check_only" if check_only else "outside_window" if not ((4, 15) <= (now_tw.hour, now_tw.minute) <= (5, 30)) else "done_today" if state["done_day"] == today else None
     if skip:
         return {"path": str(state_path), "status": skip, "summary": state["last_summary"]}
-
     def send(text):
-        try:
-            return not no_notify and (lambda d, s: bool(d and s == "sent"))(*dispatch(text))
-        except Exception:
-            return False
-
+        try: return not no_notify and (lambda d, s: bool(d and s == "sent"))(*dispatch(text))
+        except Exception: return False
+    def stall(reason):
+        days = state["stalled_days"]
+        if not days or days[-1] != today:
+            days.append(today) if days and (date.fromisoformat(today) - date.fromisoformat(days[-1])).days == 1 else state.update(stalled_days=[today], told_stalled=None)
+        if len(state["stalled_days"]) >= 3 and not state["told_stalled"] and send(f"放料暫存三天沒搬成：{reason}。內碟會慢慢變滿，叫 t8 看。"):
+            state["told_stalled"] = today
     try:
-        res = _run_scan(_feed_offload_scan, FEED_OFFLOAD_SECONDS, runs=os.path.expanduser(FEED_OFFLOAD_RUNS), dest=FEED_OFFLOAD_DEST, now=now, mount=FEED_OFFLOAD_MOUNT)
+        res = _run_scan(_feed_offload_scan, FEED_OFFLOAD_SECONDS, runs=os.path.expanduser(FEED_OFFLOAD_RUNS), dest=FEED_OFFLOAD_DEST, now=now, mount=FEED_OFFLOAD_MOUNT, copied_today=state["copied_day"] == today, deleted_today=state["deleted_day"] == today, skip_runs=state["bad_runs"])
     except _ScanFailed as exc:
         res = {"action": "error", "reason": "逾時" if exc.timed_out else str(exc)}
     act = res.get("action")
     if act in ("copy", "delete"):
         summary = f"{res['run']} {'抄' if act == 'copy' else '刪'} {res['files']} 檔 {_format_size_bytes(res['bytes'])} {res['seconds']:.1f}s"
-        state.update(done_day=today, stalled_days=[], told_stalled=None, last_summary=summary)
+        state.update({f"{'copied' if act == 'copy' else 'deleted'}_day": today, "last_summary": summary})
+        if not state["bad_runs"]:
+            state.update(stalled_days=[], told_stalled=None)
         res = {**res, "summary": summary}
     elif act in ("idle", "wait_next_day"):
-        state.update(stalled_days=[], told_stalled=None, **({"done_day": today} if act == "wait_next_day" else {}))
+        state["done_day"] = today
+        if not state["bad_runs"]:
+            state.update(stalled_days=[], told_stalled=None)
     elif act == "mismatch":
         key = f"{res.get('run', '')}/{res.get('file', '')}"
-        if key not in state["told_mismatch"] and send(f"放料暫存搬去外接碟後核對不對：{key}。內碟那份還在，沒有刪。叫 t8 看。"):
+        if res.get("run") and res["run"] not in state["bad_runs"]:
+            state["bad_runs"].append(res["run"])
+        if key not in state["told_mismatch"] and send(f"放料暫存搬去外接碟後核對不對：{key}。已經停下來，沒有再刪。叫 t8 看。"):
             state["told_mismatch"].append(key)
+        stall(res.get("reason") or f"{key} 核對不對")
     else:
-        days = state["stalled_days"]
-        if not days or days[-1] != today:
-            days.append(today) if days and (date.fromisoformat(today) - date.fromisoformat(days[-1])).days == 1 else state.update(stalled_days=[today], told_stalled=None)
-        if len(state["stalled_days"]) >= 3 and not state["told_stalled"] and send(f"放料暫存三天沒搬成：{res.get('reason') or act}。內碟會慢慢變滿，叫 t8 看。"):
-            state["told_stalled"] = today
+        stall(res.get("reason") or act)
     try:
         state_dir.mkdir(parents=True, exist_ok=True)
         _save_json_state(state_path, state)
