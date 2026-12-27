@@ -300,6 +300,140 @@ class BandCheckUnitTests(unittest.TestCase):
             self.assertEqual(len(r_fail["unchecked"]), 1, kwargs)
             self.assertEqual(r_fail["unchecked"][0]["band"], "aa", kwargs)
 
+    def test_scan_rechecks_modified_seen_and_respects_zero_list(self):
+        bundle = self.root / "JCV-Projects.sparsebundle"
+        checked_at = (self.now - timedelta(hours=4)).timestamp()
+        unchanged_mtime = (self.now - timedelta(hours=5)).timestamp()
+        changed_mtime = (self.now - timedelta(hours=2)).timestamp()
+        recent_mtime = (self.now - timedelta(minutes=10)).timestamp()
+
+        write_band(bundle, "00", size=BAND_BYTES, zero_tail=16384, mtime=unchanged_mtime)  # seen, unchanged
+        write_band(bundle, "01", size=BAND_BYTES, zero_tail=16384, mtime=changed_mtime)    # seen, not in zero -> bad
+        write_band(bundle, "02", size=BAND_BYTES, zero_tail=16384, mtime=changed_mtime)    # seen, in zero, still zero -> skip
+        write_band(bundle, "03", size=BAND_BYTES, zero_tail=0, mtime=changed_mtime)        # seen, in zero, now nonzero -> good
+        write_band(bundle, "04", size=BAND_BYTES, zero_tail=16384, mtime=recent_mtime)     # seen, modified <30m -> skip
+        write_band(bundle, "05", size=BAND_BYTES, zero_tail=16384, mtime=changed_mtime)    # unseen even if in zero -> bad
+
+        res = bc.scan(
+            str(bundle),
+            seen=["00", "01", "02", "03", "04"],
+            now=self.now,
+            zero=["02", "03", "05"],
+            checked_at=checked_at,
+        )
+        self.assertEqual(res["total"], 6)
+        self.assertEqual(res["good"], ["03"])
+        self.assertEqual(res["bad"], ["01", "05"])
+        self.assertEqual(res["unchecked"], [])
+
+    def test_scan_seen_stat_oserror_marks_unchecked(self):
+        bundle = self.root / "JCV-Projects.sparsebundle"
+        checked_at = (self.now - timedelta(hours=4)).timestamp()
+        write_band(bundle, "01", size=BAND_BYTES, zero_tail=0, mtime=self.old_mtime)
+        write_band(bundle, "02", size=BAND_BYTES, zero_tail=16384, mtime=self.old_mtime)
+
+        class BadSeenEntry:
+            name = "01"
+            def stat(self, follow_symlinks=False):
+                raise OSError(5, "EIO")
+
+        class GoodSeenEntry:
+            name = "02"
+            def stat(self, follow_symlinks=False):
+                return os.stat(bundle / "bands" / "02", follow_symlinks=False)
+
+        class FakeScandir:
+            def __enter__(self):
+                return iter([BadSeenEntry(), GoodSeenEntry()])
+            def __exit__(self, *args):
+                return False
+
+        with mock.patch.object(os, "scandir", return_value=FakeScandir()):
+            res = bc.scan(str(bundle), seen=["01", "02"], now=self.now, checked_at=checked_at)
+
+        self.assertEqual(res["bad"], ["02"])
+        self.assertEqual(res["good"], [])
+        self.assertEqual(len(res["unchecked"]), 1)
+        self.assertEqual(res["unchecked"][0]["band"], "01")
+
+    def test_scan_baseline_and_upgrade_use_nocache_without_cold(self):
+        bundle = self.root / "JCV-Projects.sparsebundle"
+        for idx in range(12):
+            name = f"{idx:02x}"
+            write_band(bundle, name, size=BAND_BYTES, zero_tail=16384 if idx % 3 == 0 else 0, mtime=self.old_mtime)
+        write_band(bundle, "ff", size=BAND_BYTES - 1, zero_tail=16384, mtime=self.old_mtime)
+
+        fcntl_cmds = []
+        orig_fcntl = fcntl.fcntl
+
+        def spy_fcntl(fd, cmd, *args):
+            fcntl_cmds.append(cmd)
+            return orig_fcntl(fd, cmd, *args)
+
+        with mock.patch.object(bc, "cold", side_effect=AssertionError("baseline must not call cold")), \
+             mock.patch.object(fcntl, "fcntl", side_effect=spy_fcntl):
+            base = bc.scan_baseline(str(bundle), workers=6)
+
+        self.assertEqual(base["full"], [f"{idx:02x}" for idx in range(12)])
+        self.assertEqual(base["zero"], ["00", "03", "06", "09"])
+        self.assertEqual(base["unchecked"], [])
+        if sys.platform == "darwin":
+            self.assertIn(bc.F_NOCACHE, fcntl_cmds)
+
+        # Upgrade: unseen bad band "ee" is checked with cold() and reported via on_bad;
+        # seen zero bands are recorded in zero without entering bad.
+        write_band(bundle, "ee", size=BAND_BYTES, zero_tail=16384, mtime=self.old_mtime)
+        cold_calls = []
+        bad_snapshots = []
+
+        def spy_cold(fd, size):
+            cold_calls.append(size)
+            return 0
+
+        with mock.patch.object(bc, "cold", side_effect=spy_cold):
+            upg = bc.scan_upgrade(
+                str(bundle),
+                seen=[f"{idx:02x}" for idx in range(12)],
+                now=self.now,
+                on_bad=lambda items: bad_snapshots.append(items),
+                workers=6,
+            )
+
+        self.assertEqual(len(cold_calls), 1)
+        self.assertEqual(upg["bad"], ["ee"])
+        self.assertEqual(bad_snapshots, [["ee"]])
+        self.assertEqual(upg["good"], [])
+        self.assertEqual(upg["zero"], ["00", "03", "06", "09"])
+        self.assertEqual(upg["unchecked"], [])
+
+    def test_scan_baseline_handles_linux_fadvise_error_and_mid_read_change(self):
+        bundle = self.root / "JCV-Projects.sparsebundle"
+        write_band(bundle, "a1", size=BAND_BYTES, zero_tail=0, mtime=self.old_mtime)
+
+        with mock.patch.object(sys, "platform", "linux"), \
+             mock.patch.object(os, "POSIX_FADV_NOREUSE", 5, create=True), \
+             mock.patch.object(os, "posix_fadvise", side_effect=OSError(5, "EIO"), create=True):
+            res_err = bc.scan_baseline(str(bundle), workers=2)
+        self.assertEqual(res_err["full"], [])
+        self.assertEqual(res_err["zero"], [])
+        self.assertEqual(len(res_err["unchecked"]), 1)
+        self.assertEqual(res_err["unchecked"][0]["band"], "a1")
+
+        # Mid-read modification skips the band cleanly
+        orig_fstat = os.fstat
+        calls = {"n": 0}
+
+        def shifting_fstat(fd):
+            st = orig_fstat(fd)
+            calls["n"] += 1
+            if calls["n"] >= 2:
+                return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid, st.st_gid, st.st_size + 1, st.st_atime, st.st_mtime, st.st_ctime))
+            return st
+
+        with mock.patch.object(os, "fstat", side_effect=shifting_fstat):
+            res_shift = bc.scan_baseline(str(bundle), workers=1)
+        self.assertEqual(res_shift, {"full": [], "zero": [], "unchecked": []})
+
 
 class BandCheckReleaseTests(unittest.TestCase):
     def _make_fake_source(self, src_dir: Path, include_band_check: bool = True) -> None:
