@@ -72,6 +72,7 @@ def make_base_config(root, port=18201, services=None, api_base="http://127.0.0.1
         "host_label": "mac-mini-test",
         "produce_check": {"enabled": False},  # never inspect live Podcast data in host fixtures
         "band_check": {"bundles": []},  # never inspect live T7 bundles in host fixtures
+        "feed_offload": False,  # never offload live drive-feed files in host fixtures
         "state_dir": str(state_dir),
         "alerting": {"throttle_seconds": 21600, "desktop_notify": desktop_notify},
         "telegram": {"env_file": str(env_file), "api_base": api_base, "timeout_seconds": 5},
@@ -2995,6 +2996,7 @@ class AutoCleanGrowthTests(InProcessScanTests):
         self.config = {
             "produce_check": {"enabled": False},
             "band_check": {"bundles": []},
+            "feed_offload": False,
             "disk": {"volumes": [{"name": "data", "path": str(self.volume)}]},
             "hygiene": {
                 "interval_hours": 6, "max_seconds": 60,
@@ -5199,6 +5201,7 @@ class AutoCleanExtraTests(InProcessScanTests):
         self.config = {
             "produce_check": {"enabled": False},
             "band_check": {"bundles": []},
+            "feed_offload": False,
             "disk": {
                 "volumes": [
                     {"name": "data", "path": str(self.volume)},

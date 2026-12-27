@@ -185,6 +185,7 @@ def cmd_preflight(source_dir: Path, runtime_root: Path) -> dict:
     src_script = src_pw_dir / "prod_watch.py"
     src_produce = src_pw_dir / "produce_check.py"
     src_band = src_pw_dir / "band_check.py"
+    src_feed = src_pw_dir / "feed_offload.py"
     src_release = src_pw_dir / "release.py"
     src_config = src_pw_dir / "config.json"
 
@@ -193,6 +194,8 @@ def cmd_preflight(source_dir: Path, runtime_root: Path) -> dict:
     _validate_python_syntax(src_produce, "source produce_check.py")
     _assert_regular_file(src_band, "source band_check.py")
     _validate_python_syntax(src_band, "source band_check.py")
+    _assert_regular_file(src_feed, "source feed_offload.py")
+    _validate_python_syntax(src_feed, "source feed_offload.py")
     _assert_regular_file(src_release, "source release.py")
     _validate_python_syntax(src_script, "source prod_watch.py")
     _validate_python_syntax(src_release, "source release.py")
@@ -221,6 +224,7 @@ def cmd_prepare(source_dir: Path, release_dir: Path, sha: str) -> dict:
     src_script = src_pw_dir / "prod_watch.py"
     src_produce = src_pw_dir / "produce_check.py"
     src_band = src_pw_dir / "band_check.py"
+    src_feed = src_pw_dir / "feed_offload.py"
     src_release = src_pw_dir / "release.py"
     src_config = src_pw_dir / "config.json"
 
@@ -229,6 +233,8 @@ def cmd_prepare(source_dir: Path, release_dir: Path, sha: str) -> dict:
     _validate_python_syntax(src_produce, "source produce_check.py")
     _assert_regular_file(src_band, "source band_check.py")
     _validate_python_syntax(src_band, "source band_check.py")
+    _assert_regular_file(src_feed, "source feed_offload.py")
+    _validate_python_syntax(src_feed, "source feed_offload.py")
     _assert_regular_file(src_release, "source release.py")
     _validate_python_syntax(src_script, "source prod_watch.py")
     _validate_python_syntax(src_release, "source release.py")
@@ -249,6 +255,7 @@ def cmd_prepare(source_dir: Path, release_dir: Path, sha: str) -> dict:
             (src_script, "prod_watch.py", 0o755),
             (src_produce, "produce_check.py", 0o644),
             (src_band, "band_check.py", 0o644),
+            (src_feed, "feed_offload.py", 0o644),
             (src_release, "release.py", 0o755),
             (src_config, "config.default.json", 0o644),
         )
@@ -295,6 +302,7 @@ def cmd_activate(target_dir: Path, link_path: Path) -> dict:
     _assert_real_dir(target_dir, "target release_dir")
     _assert_regular_file(target_dir / "prod_watch.py", "target prod_watch.py")
     _assert_regular_file(target_dir / "band_check.py", "target band_check.py")
+    _assert_regular_file(target_dir / "feed_offload.py", "target feed_offload.py")
     _assert_regular_file(target_dir / "SHA256SUMS", "target SHA256SUMS")
 
     ok, err, verified_files = verify_release_dir(target_dir)

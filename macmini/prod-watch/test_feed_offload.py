@@ -1,0 +1,679 @@
+#!/usr/bin/env python3
+"""Isolated unit, subprocess-kill, CLI, and integration tests for JO-64 feed_offload.py."""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import hashlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import types
+import unittest
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import release  # noqa: E402
+
+TAIPEI_TZ = timezone(timedelta(hours=8))
+GIB = 1024 ** 3
+
+
+def _load_module(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, str(path))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _tw(year: int, month: int, day: int, hour: int = 4, minute: int = 30) -> datetime:
+    return datetime(year, month, day, hour, minute, tzinfo=TAIPEI_TZ)
+
+
+def _statvfs(free_gib: float = 100.0):
+    frsize = 4096
+    free_blocks = int(free_gib * GIB // frsize)
+    return types.SimpleNamespace(
+        f_frsize=frsize,
+        f_bsize=frsize,
+        f_blocks=free_blocks * 2,
+        f_bfree=free_blocks,
+        f_bavail=free_blocks,
+    )
+
+
+def _write_file(path: Path, data: bytes, mode: int = 0o644, mtime_ns: int | None = None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    os.chmod(path, mode)
+    if mtime_ns is not None:
+        os.utime(path, ns=(mtime_ns, mtime_ns))
+
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _make_run(runs: Path, run_name: str, stamp: str = "080000Z", files=None, extras=True) -> dict[str, tuple[bytes, int, int]]:
+    """Create a synthetic run directory and return {rel: (content, mode, mtime_ns)} for offloadable files."""
+    if files is None:
+        files = {
+            f"{stamp}/01-snapshot.json": (b'{"snap":1}' * 600, 0o640, 1735000001_123456000),
+            f"{stamp}/02-packet/a.json": (b'{"pkt":"a"}' * 500, 0o600, 1735000002_234567000),
+            f"{stamp}/02-packet/sub/b.bin": (os.urandom(8192) if False else (bytes(range(256)) * 32), 0o644, 1735000003_345678000),
+        }
+    run_dir = runs / run_name
+    for rel, (data, mode, mtime_ns) in files.items():
+        _write_file(run_dir / rel, data, mode=mode, mtime_ns=mtime_ns)
+    if extras:
+        _write_file(run_dir / stamp / "readback.json", b'{"checked_at":"2026-12-10T08:00:00Z"}\n')
+        _write_file(run_dir / stamp / "02-other.json", b'{"small":true}\n')
+        _write_file(run_dir / "meta.json", b'{"keep":true}\n')
+        _write_file(run_dir / "ambush-cache" / "03-snapshot.json", b'{"never":true}\n')
+        _write_file(run_dir / stamp / "ambush-cache" / "04-snapshot.json", b'{"never2":true}\n')
+    return files
+
+
+class FeedOffloadCoreTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="jo64-")
+        self.root = Path(self.tmp.name)
+        self.runs = self.root / "runs"
+        self.dest = self.root / "dest"
+        self.runs.mkdir()
+        self.dest.mkdir()
+        self.fo = _load_module("feed_offload", HERE / "feed_offload.py")
+        self.cold_calls: list[tuple[int, int]] = []
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _spy_cold(self, fd: int, size: int) -> int:
+        self.cold_calls.append((fd, size))
+        return 0
+
+    def _step(self, now, **kw):
+        kw.setdefault("mount", str(self.root))
+        kw.setdefault("ismount", lambda p: True)
+        kw.setdefault("statvfs", lambda p: _statvfs(100.0))
+        kw.setdefault("feed_state", "idle")
+        kw.setdefault("cold_fn", self._spy_cold)
+        return self.fo.step(self.runs, self.dest, now, **kw)
+
+    def test_no_path_never_touches_real_home(self):
+        with mock.patch.object(Path, "home", side_effect=AssertionError("Path.home touched")), \
+             mock.patch("os.path.expanduser", side_effect=AssertionError("expanduser touched")):
+            with self.assertRaises(TypeError):
+                self.fo.step()
+            with self.assertRaises(TypeError):
+                self.fo.plan()
+            with self.assertRaises(TypeError):
+                self.fo.restore()
+            for bad in (None, ""):
+                with self.assertRaises(ValueError):
+                    self.fo.step(bad, self.dest, _tw(2027, 1, 8))
+                with self.assertRaises(ValueError):
+                    self.fo.step(self.runs, bad, _tw(2027, 1, 8))
+                with self.assertRaises(ValueError):
+                    self.fo.plan(bad, self.dest, _tw(2027, 1, 8))
+                with self.assertRaises(ValueError):
+                    self.fo.restore(bad, self.dest, "2026-12-25-fri-1")
+            with mock.patch("sys.stderr", io.StringIO()):
+                with self.assertRaises(SystemExit) as cm:
+                    self.fo.main([])
+                self.assertNotEqual(cm.exception.code, 0)
+
+    def test_default_cold_comes_from_band_check(self):
+        cold = self.fo._get_cold()
+        self.assertTrue(callable(cold))
+        self.assertTrue(str(cold.__code__.co_filename).endswith("band_check.py"))
+
+    def test_age_cutoff_cross_year_and_ignore_non_date_dirs(self):
+        _make_run(self.runs, "2026-12-25-fri-1")
+        _make_run(self.runs, "ambush-cache")
+        _make_run(self.runs, "latest")
+        _make_run(self.runs, "2026-99-99-bad")
+
+        # 13 days: 2026-12-25 -> 2027-01-07
+        r13 = self._step(_tw(2027, 1, 7))
+        self.assertEqual(r13["action"], "idle")
+        self.assertEqual(list(self.dest.iterdir()), [])
+
+        # 14 days cross-year: 2026-12-25 -> 2027-01-08
+        r14 = self._step(_tw(2027, 1, 8))
+        self.assertEqual(r14["action"], "copy")
+        self.assertEqual(r14["run"], "2026-12-25-fri-1")
+        self.assertFalse((self.dest / "ambush-cache").exists())
+        self.assertFalse((self.dest / "latest").exists())
+        self.assertFalse((self.dest / "2026-99-99-bad").exists())
+
+    def test_three_mature_runs_one_per_day_oldest_first(self):
+        _make_run(self.runs, "2026-12-12-c")
+        _make_run(self.runs, "2026-12-10-a")
+        _make_run(self.runs, "2026-12-11-b")
+
+        r1 = self._step(_tw(2026, 12, 28, 4, 15))
+        self.assertEqual((r1["action"], r1["run"]), ("copy", "2026-12-10-a"))
+        self.assertFalse((self.dest / "2026-12-11-b").exists())
+
+        # Same day second call: wait_next_day, do NOT delete or start next run
+        r1b = self._step(_tw(2026, 12, 28, 4, 45))
+        self.assertEqual((r1b["action"], r1b["run"]), ("wait_next_day", "2026-12-10-a"))
+        self.assertTrue((self.runs / "2026-12-10-a" / "080000Z" / "01-snapshot.json").exists())
+        self.assertFalse((self.dest / "2026-12-11-b").exists())
+
+        # Next day: delete oldest only (does not copy next run yet)
+        r2 = self._step(_tw(2026, 12, 29, 4, 15))
+        self.assertEqual((r2["action"], r2["run"]), ("delete", "2026-12-10-a"))
+        self.assertFalse((self.runs / "2026-12-10-a" / "080000Z" / "01-snapshot.json").exists())
+        self.assertFalse((self.dest / "2026-12-11-b").exists())
+
+        # Day 3: copy second oldest
+        r3 = self._step(_tw(2026, 12, 30, 4, 15))
+        self.assertEqual((r3["action"], r3["run"]), ("copy", "2026-12-11-b"))
+
+    def test_day1_copy_keeps_all_day2_cold_verifies_both_sides_then_deletes_only_targets(self):
+        files = _make_run(self.runs, "2026-12-10-wed")
+        total_bytes = sum(len(d) for d, _, _ in files.values())
+
+        r1 = self._step(_tw(2026, 12, 28, 4, 20))
+        self.assertEqual(r1["action"], "copy")
+        self.assertEqual(r1["files"], len(files))
+        self.assertEqual(r1["bytes"], total_bytes)
+        self.assertIn("seconds", r1)
+
+        # Manifest exists, no .partial left, internal intact, small files NOT copied
+        manifest_path = self.dest / "2026-12-10-wed" / "manifest.json"
+        self.assertTrue(manifest_path.is_file())
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.assertEqual(manifest["copied_day"], "2026-12-28")
+        self.assertEqual(list(self.dest.rglob("*.partial")), [])
+        for rel, (data, _, _) in files.items():
+            self.assertTrue((self.runs / "2026-12-10-wed" / rel).is_file())
+            self.assertEqual((self.dest / "2026-12-10-wed" / rel).read_bytes(), data)
+            self.assertEqual(manifest["files"][rel]["sha256"], _sha(data))
+        self.assertFalse((self.dest / "2026-12-10-wed" / "080000Z" / "readback.json").exists())
+        self.assertFalse((self.dest / "2026-12-10-wed" / "ambush-cache").exists())
+
+        # Same day again -> no delete
+        self.assertEqual(self._step(_tw(2026, 12, 28, 5, 10))["action"], "wait_next_day")
+        for rel in files:
+            self.assertTrue((self.runs / "2026-12-10-wed" / rel).is_file())
+
+        # Day 2 -> cold() called on BOTH dest and runs files before deletion
+        self.cold_calls.clear()
+        r2 = self._step(_tw(2026, 12, 29, 4, 20))
+        self.assertEqual(r2["action"], "delete")
+        self.assertEqual(r2["files"], len(files))
+        self.assertEqual(r2["bytes"], total_bytes)
+        self.assertEqual(len(self.cold_calls), len(files) * 2)
+
+        for rel in files:
+            self.assertFalse((self.runs / "2026-12-10-wed" / rel).exists())
+        # Small files & ambush-cache untouched
+        for keep in (
+            "080000Z/readback.json",
+            "080000Z/02-other.json",
+            "meta.json",
+            "ambush-cache/03-snapshot.json",
+            "080000Z/ambush-cache/04-snapshot.json",
+        ):
+            self.assertTrue((self.runs / "2026-12-10-wed" / keep).is_file(), keep)
+
+    def test_day2_cold_failure_or_resident_pages_aborts_delete(self):
+        files = _make_run(self.runs, "2026-12-10-wed")
+        self._step(_tw(2026, 12, 28))
+
+        r_res = self._step(_tw(2026, 12, 29), cold_fn=lambda fd, sz: 1)
+        self.assertEqual(r_res["action"], "mismatch")
+        for rel in files:
+            self.assertTrue((self.runs / "2026-12-10-wed" / rel).is_file())
+
+        def boom_cold(fd, sz):
+            raise OSError("msync failed")
+
+        r_err = self._step(_tw(2026, 12, 29), cold_fn=boom_cold)
+        self.assertEqual(r_err["action"], "mismatch")
+        for rel in files:
+            self.assertTrue((self.runs / "2026-12-10-wed" / rel).is_file())
+
+    def test_day2_zero_tail_corruption_and_source_modification_abort_all_deletes(self):
+        files = _make_run(self.runs, "2026-12-10-wed")
+        self._step(_tw(2026, 12, 28))
+
+        target_rel = "080000Z/02-packet/sub/b.bin"
+        dst_file = self.dest / "2026-12-10-wed" / target_rel
+        orig = dst_file.read_bytes()
+        dst_file.write_bytes(orig[:-4096] + b"\x00" * 4096)
+
+        r2 = self._step(_tw(2026, 12, 29))
+        self.assertEqual(r2["action"], "mismatch")
+        self.assertEqual(r2["run"], "2026-12-10-wed")
+        self.assertEqual(r2["file"], target_rel)
+        for rel in files:
+            self.assertTrue((self.runs / "2026-12-10-wed" / rel).is_file())
+
+        # Restore dest, corrupt source -> still aborts all deletes
+        dst_file.write_bytes(orig)
+        src_file = self.runs / "2026-12-10-wed" / target_rel
+        src_file.write_bytes(orig[:-1] + b"X")
+        r3 = self._step(_tw(2026, 12, 30))
+        self.assertEqual(r3["action"], "mismatch")
+        for rel in files:
+            self.assertTrue((self.runs / "2026-12-10-wed" / rel).is_file())
+
+    def test_dest_existing_conflicting_file_not_overwritten_or_deleted(self):
+        files = _make_run(self.runs, "2026-12-10-wed")
+        conflict_rel = "080000Z/01-snapshot.json"
+        conflict_dst = self.dest / "2026-12-10-wed" / conflict_rel
+        _write_file(conflict_dst, b"OTHER-CONTENT-DO-NOT-OVERWRITE")
+
+        r = self._step(_tw(2026, 12, 28))
+        self.assertEqual(r["action"], "conflict")
+        self.assertEqual(r["run"], "2026-12-10-wed")
+        self.assertEqual(r["file"], conflict_rel)
+        self.assertEqual(conflict_dst.read_bytes(), b"OTHER-CONTENT-DO-NOT-OVERWRITE")
+        self.assertFalse((self.dest / "2026-12-10-wed" / "manifest.json").exists())
+        for rel in files:
+            self.assertTrue((self.runs / "2026-12-10-wed" / rel).is_file())
+
+    def test_symlink_hardlink_and_fifo_block_entire_run_without_hanging(self):
+        # 1. Symlink inside packet
+        _make_run(self.runs, "2026-12-10-sym")
+        target = self.root / "outside.txt"
+        target.write_bytes(b"secret")
+        os.symlink(target, self.runs / "2026-12-10-sym" / "080000Z" / "02-packet" / "link.json")
+        r_sym = self._step(_tw(2026, 12, 28))
+        self.assertEqual(r_sym["action"], "blocked")
+        self.assertEqual(r_sym["run"], "2026-12-10-sym")
+        self.assertFalse((self.dest / "2026-12-10-sym").exists())
+
+        # 2. Hardlink
+        shutil.rmtree(self.runs / "2026-12-10-sym")
+        _make_run(self.runs, "2026-12-10-hl")
+        hl_src = self.runs / "2026-12-10-hl" / "080000Z" / "01-snapshot.json"
+        os.link(hl_src, self.root / "hardlink-copy.json")
+        r_hl = self._step(_tw(2026, 12, 28))
+        self.assertEqual(r_hl["action"], "blocked")
+        self.assertEqual(r_hl["run"], "2026-12-10-hl")
+        self.assertFalse((self.dest / "2026-12-10-hl").exists())
+
+        # 3. FIFO
+        shutil.rmtree(self.runs / "2026-12-10-hl")
+        _make_run(self.runs, "2026-12-10-fifo")
+        os.mkfifo(self.runs / "2026-12-10-fifo" / "080000Z" / "02-packet" / "pipe")
+        r_fifo = self._step(_tw(2026, 12, 28))
+        self.assertEqual(r_fifo["action"], "blocked")
+        self.assertEqual(r_fifo["run"], "2026-12-10-fifo")
+        self.assertFalse((self.dest / "2026-12-10-fifo").exists())
+
+    def test_preconditions_skip_and_launchd_state_parser(self):
+        _make_run(self.runs, "2026-12-10-wed")
+        self.assertEqual(self._step(_tw(2026, 12, 28), feed_state="running")["action"], "skip")
+        self.assertEqual(self._step(_tw(2026, 12, 28), feed_state="unknown")["action"], "skip")
+        self.assertEqual(self._step(_tw(2026, 12, 28), ismount=lambda p: False)["action"], "skip")
+        self.assertEqual(self._step(_tw(2026, 12, 28), statvfs=lambda p: _statvfs(39.9))["action"], "skip")
+        self.assertEqual(list(self.dest.iterdir()), [])
+
+        def mk_cmd(rc: int, stdout: str):
+            return lambda argv, **kw: types.SimpleNamespace(returncode=rc, stdout=stdout)
+
+        self.assertEqual(self.fo._feed_launchd_state(mk_cmd(0, "\tstate = not running\n\truns = 5\n")), "idle")
+        self.assertEqual(self.fo._feed_launchd_state(mk_cmd(0, "\tstate = waiting\n")), "idle")
+        self.assertEqual(self.fo._feed_launchd_state(mk_cmd(0, "\tstate = running\n\tpid = 42\n")), "running")
+        self.assertEqual(self.fo._feed_launchd_state(mk_cmd(0, "\tstate = waiting\n\tpid = 42\n")), "running")
+        self.assertEqual(self.fo._feed_launchd_state(mk_cmd(113, "")), "unknown")
+
+    def test_real_sigkill_mid_copy_and_mid_delete_resume_exact(self):
+        files = _make_run(
+            self.runs,
+            "2026-12-10-kill",
+            files={
+                "080000Z/01-snapshot.json": (b"A" * 16384, 0o640, 1735000010_111111000),
+                "080000Z/02-packet/p1.bin": (b"B" * 16384, 0o600, 1735000011_222222000),
+                "080000Z/02-packet/p2.bin": (b"C" * 16384, 0o644, 1735000012_333333000),
+                "080000Z/02-packet/p3.bin": (b"D" * 16384, 0o644, 1735000013_444444000),
+            },
+        )
+        # --- Mid-copy SIGKILL after first file copied ---
+        copy_marker = self.root / "copy-ready"
+        copy_script = f"""
+import os, sys, time
+from pathlib import Path
+from datetime import datetime, timedelta, timezone
+sys.path.insert(0, {str(HERE)!r})
+import feed_offload as fo
+orig_rename = os.rename
+count = 0
+def hook_rename(src, dst, *a, **kw):
+    global count
+    orig_rename(src, dst, *a, **kw)
+    count += 1
+    if count == 1:
+        Path({str(copy_marker)!r}).write_text("1")
+        time.sleep(30)
+os.rename = hook_rename
+fo.step({str(self.runs)!r}, {str(self.dest)!r}, datetime(2026, 12, 28, 4, 20, tzinfo=timezone(timedelta(hours=8))),
+        mount={str(self.root)!r}, ismount=lambda p: True, statvfs=lambda p: type("S", (), dict(f_frsize=4096, f_bavail=10**8))(),
+        feed_state="idle", cold_fn=lambda fd, sz: 0)
+"""
+        proc = subprocess.Popen([sys.executable, "-B", "-c", copy_script])
+        for _ in range(200):
+            if copy_marker.exists():
+                break
+            import time
+            time.sleep(0.02)
+        self.assertTrue(copy_marker.exists(), "copy child never reached first replace")
+        proc.kill()
+        proc.wait(timeout=5)
+        self.assertFalse((self.dest / "2026-12-10-kill" / "manifest.json").exists())
+
+        # Resume Day 1: must recompute hash of already-present file (cold_fn called on it!)
+        self.cold_calls.clear()
+        r_copy = self._step(_tw(2026, 12, 28, 4, 35))
+        self.assertEqual(r_copy["action"], "copy")
+        self.assertGreaterEqual(len(self.cold_calls), 2)  # src + dst of the already-present file
+        for rel, (data, _, _) in files.items():
+            self.assertEqual((self.dest / "2026-12-10-kill" / rel).read_bytes(), data)
+            self.assertTrue((self.runs / "2026-12-10-kill" / rel).is_file())
+
+        # --- Mid-delete SIGKILL after first file unlinked ---
+        del_marker = self.root / "del-ready"
+        del_script = f"""
+import os, sys, time
+from pathlib import Path
+from datetime import datetime, timedelta, timezone
+sys.path.insert(0, {str(HERE)!r})
+import feed_offload as fo
+orig_unlink = os.unlink
+count = 0
+def hook_unlink(path, *a, **kw):
+    global count
+    orig_unlink(path, *a, **kw)
+    count += 1
+    if count == 1:
+        Path({str(del_marker)!r}).write_text("1")
+        time.sleep(30)
+os.unlink = hook_unlink
+fo.step({str(self.runs)!r}, {str(self.dest)!r}, datetime(2026, 12, 29, 4, 20, tzinfo=timezone(timedelta(hours=8))),
+        mount={str(self.root)!r}, ismount=lambda p: True, statvfs=lambda p: type("S", (), dict(f_frsize=4096, f_bavail=10**8))(),
+        feed_state="idle", cold_fn=lambda fd, sz: 0)
+"""
+        proc2 = subprocess.Popen([sys.executable, "-B", "-c", del_script])
+        for _ in range(200):
+            if del_marker.exists():
+                break
+            import time
+            time.sleep(0.02)
+        self.assertTrue(del_marker.exists(), "delete child never reached first unlink")
+        proc2.kill()
+        proc2.wait(timeout=5)
+        remaining = [rel for rel in files if (self.runs / "2026-12-10-kill" / rel).exists()]
+        self.assertEqual(len(remaining), 3)
+
+        # Resume Day 2: finishes deleting remaining 3 files; dest byte-for-byte intact
+        r_del = self._step(_tw(2026, 12, 29, 4, 35))
+        self.assertEqual(r_del["action"], "delete")
+        for rel, (data, _, _) in files.items():
+            self.assertFalse((self.runs / "2026-12-10-kill" / rel).exists())
+            self.assertEqual((self.dest / "2026-12-10-kill" / rel).read_bytes(), data)
+
+    def test_plan_and_restore_cli_exact_bytes_mode_mtime_and_conflict(self):
+        files = _make_run(self.runs, "2026-12-10-wed")
+        # --plan lists mature run and total bytes without writing
+        proc_plan = subprocess.run(
+            [sys.executable, "-B", str(HERE / "feed_offload.py"), "--plan", "--runs", str(self.runs), "--dest", str(self.dest)],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(proc_plan.returncode, 0, proc_plan.stderr)
+        plan_doc = json.loads(proc_plan.stdout)
+        self.assertIsInstance(plan_doc["runs"], list)
+        self.assertEqual(list(self.dest.iterdir()), [])
+
+        # Copy Day 1 + Delete Day 2
+        self._step(_tw(2026, 12, 28))
+        self._step(_tw(2026, 12, 29))
+        for rel in files:
+            self.assertFalse((self.runs / "2026-12-10-wed" / rel).exists())
+
+        # --restore brings back exact content, mode, and mtime_ns
+        proc_res = subprocess.run(
+            [sys.executable, "-B", str(HERE / "feed_offload.py"), "--restore", "2026-12-10-wed",
+             "--runs", str(self.runs), "--dest", str(self.dest)],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(proc_res.returncode, 0, proc_res.stderr)
+        for rel, (data, mode, mtime_ns) in files.items():
+            p = self.runs / "2026-12-10-wed" / rel
+            st = p.stat()
+            self.assertEqual(p.read_bytes(), data)
+            self.assertEqual(st.st_mode & 0o777, mode)
+            self.assertEqual(st.st_mtime_ns, mtime_ns)
+
+        # Conflict on internal disk stops --restore without overwriting
+        conflict_p = self.runs / "2026-12-10-wed" / "080000Z/01-snapshot.json"
+        conflict_p.write_bytes(b"DIFFERENT-LOCAL")
+        proc_bad = subprocess.run(
+            [sys.executable, "-B", str(HERE / "feed_offload.py"), "--restore", "2026-12-10-wed",
+             "--runs", str(self.runs), "--dest", str(self.dest)],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertNotEqual(proc_bad.returncode, 0)
+        self.assertEqual(conflict_p.read_bytes(), b"DIFFERENT-LOCAL")
+
+
+class ProdWatchFeedOffloadIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="jo64-pw-")
+        self.root = Path(self.tmp.name)
+        self.state_dir = self.root / "state"
+        self.runs = self.root / "runs"
+        self.dest = self.root / "dest"
+        self.runs.mkdir()
+        self.dest.mkdir()
+        self.pw = _load_module("prod_watch", HERE / "prod_watch.py")
+        self.sent: list[str] = []
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _dispatch(self, text: str, ok: bool = True):
+        if ok:
+            self.sent.append(text)
+            return True, "sent"
+        return False, "error"
+
+    def _watch(self, now: datetime, *, check_only: bool = False, no_notify: bool = False,
+               dispatch=None, config=None, scan_fn=None):
+        cfg = {} if config is None else config
+        sender = self._dispatch if dispatch is None else dispatch
+        with mock.patch.object(self.pw, "FEED_OFFLOAD_RUNS", str(self.runs)), \
+             mock.patch.object(self.pw, "FEED_OFFLOAD_DEST", str(self.dest)), \
+             mock.patch.object(self.pw, "FEED_OFFLOAD_MOUNT", str(self.root)):
+            if scan_fn is not None:
+                with mock.patch.object(self.pw, "_run_scan", side_effect=scan_fn):
+                    return self.pw._feed_offload_watch(cfg, self.state_dir, now, check_only, no_notify, sender)
+            return self.pw._feed_offload_watch(cfg, self.state_dir, now, check_only, no_notify, sender)
+
+    def test_window_bounds_and_check_only_and_same_day_done(self):
+        _make_run(self.runs, "2026-12-10-wed")
+        # 04:14 and 05:31 do not run
+        with mock.patch.object(self.pw, "_run_scan", side_effect=AssertionError("must not run outside window")):
+            self.assertEqual(self._watch(_tw(2026, 12, 28, 4, 14))["status"], "outside_window")
+            self.assertEqual(self._watch(_tw(2026, 12, 28, 5, 31))["status"], "outside_window")
+        # --check-only writes nothing
+        rc = self._watch(_tw(2026, 12, 28, 4, 30), check_only=True)
+        self.assertEqual(rc["status"], "check_only")
+        self.assertFalse(self.state_dir.exists())
+        self.assertEqual(list(self.dest.iterdir()), [])
+        self.assertEqual(self.sent, [])
+
+        # 04:15 runs and completes copy step -> done_day set, no notification, summary recorded
+        r1 = self._watch(
+            _tw(2026, 12, 28, 4, 15),
+            scan_fn=lambda fn, sec, **kw: {"action": "copy", "run": "2026-12-10-wed", "files": 3, "bytes": 1024, "seconds": 1.2},
+        )
+        self.assertEqual(r1["action"], "copy")
+        self.assertIn("2026-12-10-wed", r1["summary"])
+        self.assertIn("抄", r1["summary"])
+        self.assertEqual(self.sent, [])
+        # Second call same day does not run again
+        with mock.patch.object(self.pw, "_run_scan", side_effect=AssertionError("already done today")):
+            self.assertEqual(self._watch(_tw(2026, 12, 28, 5, 30))["status"], "done_today")
+
+    def test_mismatch_alert_exact_text_once_and_only_recorded_when_sent(self):
+        res = {"action": "mismatch", "run": "2026-12-10-wed", "file": "080000Z/01-snapshot.json", "reason": "SHA-256 不一致"}
+        # Failed dispatch -> not recorded
+        self._watch(_tw(2026, 12, 29, 4, 20), dispatch=lambda t: self._dispatch(t, ok=False),
+                    scan_fn=lambda fn, sec, **kw: res)
+        saved = json.loads((self.state_dir / "feed-offload.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["told_mismatch"], [])
+        # --no-notify -> suppressed, not recorded
+        self._watch(_tw(2026, 12, 29, 4, 35), no_notify=True, scan_fn=lambda fn, sec, **kw: res)
+        self.assertEqual(self.sent, [])
+        # Successful send -> exact text recorded once
+        self._watch(_tw(2026, 12, 29, 4, 50), scan_fn=lambda fn, sec, **kw: res)
+        self.assertEqual(
+            self.sent,
+            ["放料暫存搬去外接碟後核對不對：2026-12-10-wed/080000Z/01-snapshot.json。內碟那份還在，沒有刪。叫 t8 看。"],
+        )
+        # Next day -> still no resend
+        self._watch(_tw(2026, 12, 30, 4, 20), scan_fn=lambda fn, sec, **kw: res)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_three_consecutive_stalled_days_alert_once_and_idle_never_alerts(self):
+        skip_res = {"action": "skip", "run": "2026-12-10-wed", "reason": "放料排程正在跑"}
+        # Day 1 & Day 2: no alert
+        self._watch(_tw(2026, 12, 28, 4, 20), scan_fn=lambda fn, sec, **kw: skip_res)
+        self._watch(_tw(2026, 12, 28, 4, 35), scan_fn=lambda fn, sec, **kw: skip_res)  # same day still counts as 1
+        self._watch(_tw(2026, 12, 29, 4, 20), scan_fn=lambda fn, sec, **kw: skip_res)
+        self.assertEqual(self.sent, [])
+        # Day 3: alert exactly once
+        self._watch(_tw(2026, 12, 30, 4, 20), scan_fn=lambda fn, sec, **kw: skip_res)
+        self.assertEqual(self.sent, ["放料暫存三天沒搬成：放料排程正在跑。內碟會慢慢變滿，叫 t8 看。"])
+        # Day 4: no resend
+        self._watch(_tw(2026, 12, 31, 4, 20), scan_fn=lambda fn, sec, **kw: skip_res)
+        self.assertEqual(len(self.sent), 1)
+
+        # Idle resets streak and never alerts
+        self._watch(_tw(2027, 1, 1, 4, 20), scan_fn=lambda fn, sec, **kw: {"action": "idle"})
+        saved = json.loads((self.state_dir / "feed-offload.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["stalled_days"], [])
+
+    def test_exception_isolated_from_run_once_and_disabled_never_touches_home(self):
+        cfg_base = {
+            "schema": "jcv.prod-watch-config/v1",
+            "host_label": "t",
+            "state_dir": str(self.root / "s-off"),
+            "produce_check": {"enabled": False},
+            "band_check": {"bundles": []},
+            "feed_offload": False,
+            "disk": {"volumes": [], "track_caches": False},
+            "http_checks": [],
+            "imap": {"data_root": str(self.root / "imap"), "logs_dir": str(self.root / "imap-logs")},
+            "launchd": {"services": []},
+            "telegram": {"env_file": str(self.root / "missing.env")},
+        }
+        now = _tw(2026, 12, 28, 4, 30)
+        with mock.patch.object(self.pw, "check_disk", return_value=({"volumes": [], "sample": {}}, [])), \
+             mock.patch.object(self.pw, "check_launchd", return_value=({}, [], {})), \
+             mock.patch.object(self.pw, "check_http", return_value=({}, [])), \
+             mock.patch.object(self.pw, "check_imap", return_value=({}, [])), \
+             mock.patch.object(self.pw, "_run_scan", side_effect=lambda fn, sec, **kw: fn(**kw)):
+            with mock.patch.object(Path, "home", side_effect=AssertionError("Path.home touched")), \
+                 mock.patch("os.path.expanduser", side_effect=lambda p: p if p == str(cfg_base["state_dir"]) or str(p).startswith(str(self.root)) else (_ for _ in ()).throw(AssertionError(f"expanduser({p})"))):
+                r_off = self.pw.run_once(cfg_base, now=now, no_notify=True, osascript_sender=lambda t, b: True)
+            cfg_boom = dict(cfg_base, state_dir=str(self.root / "s-boom"))
+            cfg_boom.pop("feed_offload")
+            with mock.patch.object(self.pw, "_feed_offload_watch", side_effect=RuntimeError("boom")):
+                r_boom = self.pw.run_once(cfg_boom, now=now, no_notify=True, osascript_sender=lambda t, b: True)
+        self.assertEqual(r_boom["ok"], r_off["ok"])
+        self.assertEqual(r_boom["issue_count"], r_off["issue_count"])
+        self.assertEqual(r_boom["issues"], r_off["issues"])
+        self.assertIn("RuntimeError: boom", r_boom["feed_offload"]["error"])
+
+
+class FeedOffloadReleaseTests(unittest.TestCase):
+    def _make_fake_source(self, src_dir: Path, include_feed_offload: bool = True) -> None:
+        pw_dir = src_dir / "macmini" / "prod-watch"
+        pw_dir.mkdir(parents=True, exist_ok=True)
+        names = ["prod_watch.py", "produce_check.py", "band_check.py", "release.py", "config.json"]
+        if include_feed_offload:
+            names.append("feed_offload.py")
+        for name in names:
+            shutil.copy2(HERE / name, pw_dir / name)
+
+    def test_release_and_healthcheck_and_no_pyc_in_release_dir(self):
+        with tempfile.TemporaryDirectory(prefix="jo64-rel-") as tmp:
+            root = Path(tmp)
+            runtime_root = root / "runtime" / "prod-watch"
+            runtime_root.mkdir(parents=True)
+            cfg_path = runtime_root / "config.json"
+            cfg_path.write_text(
+                json.dumps({"schema": "jcv.prod-watch-config/v1", "state_dir": str(root / "state")}) + "\n",
+                encoding="utf-8",
+            )
+            missing_src = root / "missing"
+            self._make_fake_source(missing_src, include_feed_offload=False)
+            with self.assertRaises(release.ReleaseError):
+                release.cmd_preflight(missing_src, runtime_root)
+            with self.assertRaises(release.ReleaseError):
+                release.cmd_prepare(missing_src, runtime_root / "releases" / ("1" * 40), "1" * 40)
+
+            broken_src = root / "broken"
+            self._make_fake_source(broken_src, include_feed_offload=True)
+            (broken_src / "macmini" / "prod-watch" / "feed_offload.py").write_text("def bad(:\n", encoding="utf-8")
+            with self.assertRaises(release.ReleaseError):
+                release.cmd_preflight(broken_src, runtime_root)
+
+            good_src = root / "good"
+            self._make_fake_source(good_src, include_feed_offload=True)
+            sha = "a" * 40
+            rel_dir = runtime_root / "releases" / sha
+            prep = release.cmd_prepare(good_src, rel_dir, sha)
+            self.assertIn("feed_offload.py", prep["files"])
+
+            pw = _load_module("pw_rel", rel_dir / "prod_watch.py")
+            ok_res = pw.check_health(cfg_path)
+            self.assertTrue(ok_res["ok"], ok_res)
+            self.assertIn("feed_offload", ok_res["skipped"])
+
+            bad_rel = root / "bad-rel"
+            bad_rel.mkdir()
+            shutil.copy2(HERE / "prod_watch.py", bad_rel / "prod_watch.py")
+            shutil.copy2(HERE / "band_check.py", bad_rel / "band_check.py")
+            with mock.patch.object(pw, "WORKER_SCRIPT", str(bad_rel / "prod_watch.py")):
+                bad_res = pw.check_health(cfg_path)
+            self.assertFalse(bad_res["ok"])
+            self.assertEqual(bad_res["error"], "feed_offload_unavailable")
+
+            # Real subprocess scan creates zero .pyc / __pycache__ inside release_dir
+            runs = root / "runs"
+            dest = root / "dest"
+            runs.mkdir()
+            dest.mkdir()
+            _make_run(runs, "2026-12-10-wed")
+            with mock.patch.dict(os.environ):
+                os.environ.pop("PYTHONDONTWRITEBYTECODE", None)
+                res = pw._run_scan(
+                    pw._feed_offload_scan, pw.FEED_OFFLOAD_SECONDS,
+                    runs=str(runs), dest=str(dest), now=_tw(2026, 12, 28, 4, 20),
+                    mount=str(root), feed_state="idle",
+                )
+            self.assertEqual(res["action"], "skip")
+            self.assertIn("不是掛載點", res["reason"])
+            self.assertEqual(list(rel_dir.rglob("*.pyc")) + list(rel_dir.rglob("__pycache__")), [])
+            ok, err, _ = release.verify_release_dir(rel_dir)
+            self.assertTrue(ok, err)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
