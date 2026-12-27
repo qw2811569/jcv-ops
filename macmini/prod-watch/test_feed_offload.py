@@ -447,7 +447,7 @@ fo.step({str(self.runs)!r}, {str(self.dest)!r}, datetime(2026, 12, 29, 4, 20, tz
         # --restore brings back exact content, mode, and mtime_ns
         proc_res = subprocess.run(
             [sys.executable, "-B", str(HERE / "feed_offload.py"), "--restore", "2026-12-10-wed",
-             "--runs", str(self.runs), "--dest", str(self.dest)],
+             "--runs", str(self.runs), "--dest", str(self.dest), "--mount", str(self.root)],
             capture_output=True, text=True, check=False,
         )
         self.assertEqual(proc_res.returncode, 0, proc_res.stderr)
@@ -463,11 +463,135 @@ fo.step({str(self.runs)!r}, {str(self.dest)!r}, datetime(2026, 12, 29, 4, 20, tz
         conflict_p.write_bytes(b"DIFFERENT-LOCAL")
         proc_bad = subprocess.run(
             [sys.executable, "-B", str(HERE / "feed_offload.py"), "--restore", "2026-12-10-wed",
-             "--runs", str(self.runs), "--dest", str(self.dest)],
+             "--runs", str(self.runs), "--dest", str(self.dest), "--mount", str(self.root)],
             capture_output=True, text=True, check=False,
         )
         self.assertNotEqual(proc_bad.returncode, 0)
         self.assertEqual(conflict_p.read_bytes(), b"DIFFERENT-LOCAL")
+
+    def test_dest_constants_match_prod_watch(self):
+        pw = _load_module("prod_watch_const", HERE / "prod_watch.py")
+        self.assertEqual(self.fo.DEFAULT_DEST, "/Volumes/JCV-Projects/offload/podcast-feed-runs")
+        self.assertEqual(self.fo.DEFAULT_DEST, pw.FEED_OFFLOAD_DEST)
+        self.assertEqual(self.fo.DEFAULT_RUNS, pw.FEED_OFFLOAD_RUNS)
+        self.assertEqual(self.fo.DEFAULT_MOUNT, pw.FEED_OFFLOAD_MOUNT)
+        self.assertEqual(self.fo.DEFAULT_MOUNT, "/Volumes/JCV-Projects")
+
+    def test_dest_symlink_outside_mount_and_cross_device_block_copy_delete_restore(self):
+        files = _make_run(self.runs, "2026-12-10-wed")
+        outside = self.root / "outside-archive"
+        outside.mkdir()
+        other_root = self.root.parent / (self.root.name + "-other")
+        other_root.mkdir()
+        self.addCleanup(lambda: shutil.rmtree(other_root, ignore_errors=True))
+        expected_reason = f"目的地不在 {self.root} 這顆碟上"
+
+        # 1. Middle segment is symlink
+        mid_mount = self.root / "m1"
+        mid_mount.mkdir()
+        os.symlink(outside, mid_mount / "offload")
+        mid_dest = mid_mount / "offload" / "podcast-feed-runs"
+        r_mid = self.fo.step(
+            self.runs, mid_dest, _tw(2026, 12, 28),
+            mount=str(mid_mount), ismount=lambda p: True, statvfs=lambda p: _statvfs(100.0),
+            feed_state="idle", cold_fn=self._spy_cold,
+        )
+        self.assertEqual((r_mid["action"], r_mid["reason"]), ("skip", expected_reason.replace(str(self.root), str(mid_mount))))
+        self.assertEqual(list(outside.iterdir()), [])
+        for rel in files:
+            self.assertTrue((self.runs / "2026-12-10-wed" / rel).is_file())
+        with self.assertRaises(RuntimeError):
+            self.fo.restore(self.runs, mid_dest, "2026-12-10-wed", mount=str(mid_mount), cold_fn=self._spy_cold)
+
+        # 2. Final segment is symlink (Day 1 copy blocked, nothing created in outside)
+        leaf_mount = self.root / "m2"
+        (leaf_mount / "offload").mkdir(parents=True)
+        leaf_dest = leaf_mount / "offload" / "podcast-feed-runs"
+        os.symlink(outside, leaf_dest)
+        r_leaf = self.fo.step(
+            self.runs, leaf_dest, _tw(2026, 12, 28),
+            mount=str(leaf_mount), ismount=lambda p: True, statvfs=lambda p: _statvfs(100.0),
+            feed_state="idle", cold_fn=self._spy_cold,
+        )
+        self.assertEqual((r_leaf["action"], r_leaf["reason"]), ("skip", f"目的地不在 {leaf_mount} 這顆碟上"))
+        self.assertEqual(list(outside.iterdir()), [])
+        for rel in files:
+            self.assertTrue((self.runs / "2026-12-10-wed" / rel).is_file())
+        with self.assertRaises(RuntimeError):
+            self.fo.restore(self.runs, leaf_dest, "2026-12-10-wed", mount=str(leaf_mount), cold_fn=self._spy_cold)
+
+        # 3. Destination outside mount (never created, nothing deleted)
+        out_dest = other_root / "podcast-feed-runs"
+        r_out = self.fo.step(
+            self.runs, out_dest, _tw(2026, 12, 28),
+            mount=str(self.root), ismount=lambda p: True, statvfs=lambda p: _statvfs(100.0),
+            feed_state="idle", cold_fn=self._spy_cold,
+        )
+        self.assertEqual((r_out["action"], r_out["reason"]), ("skip", expected_reason))
+        self.assertFalse(out_dest.exists())
+        for rel in files:
+            self.assertTrue((self.runs / "2026-12-10-wed" / rel).is_file())
+        with self.assertRaises(RuntimeError):
+            self.fo.restore(self.runs, out_dest, "2026-12-10-wed", mount=str(self.root), cold_fn=self._spy_cold)
+
+        # 4. Different st_dev (fake fstat)
+        dev_mount = self.root / "m4"
+        dev_dest = dev_mount / "offload" / "podcast-feed-runs"
+        dev_dest.mkdir(parents=True)
+        real_fstat = os.fstat
+        calls = [0]
+
+        def fake_fstat(fd):
+            st = real_fstat(fd)
+            calls[0] += 1
+            fake_dev = st.st_dev + (1 if calls[0] >= 2 else 0)
+            return types.SimpleNamespace(st_dev=fake_dev, st_mode=st.st_mode, st_nlink=st.st_nlink, st_size=st.st_size, st_mtime_ns=st.st_mtime_ns)
+
+        r_dev = self.fo.step(
+            self.runs, dev_dest, _tw(2026, 12, 28),
+            mount=str(dev_mount), ismount=lambda p: True, statvfs=lambda p: _statvfs(100.0),
+            feed_state="idle", cold_fn=self._spy_cold, fstat=fake_fstat,
+        )
+        self.assertEqual((r_dev["action"], r_dev["reason"]), ("skip", f"目的地不在 {dev_mount} 這顆碟上"))
+        self.assertEqual(list(dev_dest.iterdir()), [])
+        for rel in files:
+            self.assertTrue((self.runs / "2026-12-10-wed" / rel).is_file())
+        calls[0] = 0
+        with self.assertRaises(RuntimeError):
+            self.fo.restore(self.runs, dev_dest, "2026-12-10-wed", mount=str(dev_mount), cold_fn=self._spy_cold, fstat=fake_fstat)
+
+        # 5. Non-existent trailing dir under valid mount creates cleanly and copies; Day 2 symlink blocks delete
+        good_mount = self.root / "m5"
+        (good_mount / "offload").mkdir(parents=True)
+        good_dest = good_mount / "offload" / "podcast-feed-runs"
+        r_ok = self.fo.step(
+            self.runs, good_dest, _tw(2026, 12, 28),
+            mount=str(good_mount), ismount=lambda p: True, statvfs=lambda p: _statvfs(100.0),
+            feed_state="idle", cold_fn=self._spy_cold,
+        )
+        self.assertEqual(r_ok["action"], "copy")
+        self.assertTrue((good_dest / "2026-12-10-wed" / "manifest.json").is_file())
+
+        shutil.rmtree(good_dest)
+        os.symlink(outside, good_dest)
+        r_day2 = self.fo.step(
+            self.runs, good_dest, _tw(2026, 12, 29),
+            mount=str(good_mount), ismount=lambda p: True, statvfs=lambda p: _statvfs(100.0),
+            feed_state="idle", cold_fn=self._spy_cold,
+        )
+        self.assertEqual((r_day2["action"], r_day2["reason"]), ("skip", f"目的地不在 {good_mount} 這顆碟上"))
+        for rel in files:
+            self.assertTrue((self.runs / "2026-12-10-wed" / rel).is_file())
+
+    def test_missing_or_unreadable_runs_blocks_instead_of_idle(self):
+        missing = self.root / "no-such-runs"
+        r = self.fo.step(
+            missing, self.dest, _tw(2026, 12, 28),
+            mount=str(self.root), ismount=lambda p: True, statvfs=lambda p: _statvfs(100.0),
+            feed_state="idle", cold_fn=self._spy_cold,
+        )
+        self.assertEqual(r["action"], "blocked")
+        self.assertIn("無法讀取放料目錄", r["reason"])
 
 
 class ProdWatchFeedOffloadIntegrationTests(unittest.TestCase):
@@ -567,6 +691,33 @@ class ProdWatchFeedOffloadIntegrationTests(unittest.TestCase):
         self._watch(_tw(2027, 1, 1, 4, 20), scan_fn=lambda fn, sec, **kw: {"action": "idle"})
         saved = json.loads((self.state_dir / "feed-offload.json").read_text(encoding="utf-8"))
         self.assertEqual(saved["stalled_days"], [])
+
+    def test_unreadable_runs_and_bad_dest_alert_after_three_days(self):
+        missing = self.root / "missing-runs"
+        real_scan = self.pw._feed_offload_scan
+
+        def call_scan(fn, sec, **kw):
+            return real_scan(str(missing), str(self.dest), kw["now"], mount=str(self.root), feed_state="idle")
+
+        self._watch(_tw(2026, 12, 28, 4, 20), scan_fn=call_scan)
+        self._watch(_tw(2026, 12, 29, 4, 20), scan_fn=call_scan)
+        self.assertEqual(self.sent, [])
+        self._watch(_tw(2026, 12, 30, 4, 20), scan_fn=call_scan)
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("放料暫存三天沒搬成：無法讀取放料目錄", self.sent[0])
+
+        # Also verify bad-dest skip alerts after 3 days
+        self.sent.clear()
+        self.state_dir.joinpath("feed-offload.json").unlink()
+        bad_res = {"action": "skip", "run": "2026-12-10-wed", "reason": "目的地不在 /Volumes/JCV-Projects 這顆碟上"}
+        self._watch(_tw(2026, 12, 28, 4, 20), scan_fn=lambda fn, sec, **kw: bad_res)
+        self._watch(_tw(2026, 12, 29, 4, 20), scan_fn=lambda fn, sec, **kw: bad_res)
+        self.assertEqual(self.sent, [])
+        self._watch(_tw(2026, 12, 30, 4, 20), scan_fn=lambda fn, sec, **kw: bad_res)
+        self.assertEqual(
+            self.sent,
+            ["放料暫存三天沒搬成：目的地不在 /Volumes/JCV-Projects 這顆碟上。內碟會慢慢變滿，叫 t8 看。"],
+        )
 
     def test_exception_isolated_from_run_once_and_disabled_never_touches_home(self):
         cfg_base = {

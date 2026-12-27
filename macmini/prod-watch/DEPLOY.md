@@ -880,7 +880,7 @@ launchctl print "gui/$UID_NUM/$LABEL" >/dev/null 2>&1 && echo "STILL_LOADED" || 
 
 ## 放料暫存自動搬移（JO-64）
 
-- **搬什麼**：每天台北 `04:15–05:30`，將滿 14 天的 `YYYY-MM-DD-*` 輪內 `NN-snapshot.json` 與 `NN-packet/` 抄到 `/Volumes/JCV-Projects/archive/jcv-podcast/drive-feed/runs`；第一天只抄並寫 `manifest.json`，隔天用 `band_check.cold()` 兩邊核對 SHA-256 一致才刪內碟。小檔與 `ambush-cache/` 不動；每次只推進最舊一輪。
+- **搬什麼**：每天台北 `04:15–05:30`，將滿 14 天的 `YYYY-MM-DD-*` 輪內 `NN-snapshot.json` 與 `NN-packet/` 抄到 `/Volumes/JCV-Projects/offload/podcast-feed-runs`；第一天只抄並寫 `manifest.json`，隔天用 `band_check.cold()` 兩邊核對 SHA-256 一致才刪內碟。小檔與 `ambush-cache/` 不動；每次只推進最舊一輪。
 - **收到「核對不對」通知**：內碟原檔未刪，不要手動刪任何檔案，交由 t8 檢查外接碟與該檔內容。
 - **收到「三天沒搬成」通知**：依原因排查（放料排程是否卡住、外接碟是否掛載、剩餘空間是否低於 40 GiB），或交由 t8 處理。
 - **看清單／搬回來**：`python3 -I -B current/feed_offload.py --plan` 唯讀列出待搬輪次與大小；`python3 -I -B current/feed_offload.py --restore <輪>` 核對後還原（內碟已有不同內容會停）。

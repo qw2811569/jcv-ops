@@ -18,7 +18,7 @@ import time
 
 TAIPEI = dt.timezone(dt.timedelta(hours=8))
 DEFAULT_RUNS = "~/.local/state/jcv-podcast/drive-feed/runs"
-DEFAULT_DEST = "/Volumes/JCV-Projects/archive/jcv-podcast/drive-feed/runs"
+DEFAULT_DEST = "/Volumes/JCV-Projects/offload/podcast-feed-runs"
 DEFAULT_MOUNT = "/Volumes/JCV-Projects"
 FEED_LABEL = "jcv-podcast-drive-feed"
 MIN_FREE = 40 * 1024 ** 3
@@ -250,7 +250,51 @@ def _collect_run(runs: str, run: str):
     return ({}, 0, err) if err else (out, sum(v[0] for v in out.values()), None)
 
 
-def _mature_runs(runs: str, now: dt.datetime) -> list[str]:
+def _check_dest(dest: str, mount: str, *, create: bool = False, fstat_fn=None) -> str | None:
+    err_msg = f"目的地不在 {mount} 這顆碟上"
+    m_abs = os.path.normpath(os.path.abspath(mount))
+    d_abs = os.path.normpath(os.path.abspath(dest))
+    if d_abs == m_abs:
+        rel_parts: tuple[str, ...] = ()
+    elif m_abs == "/":
+        rel_parts = tuple(p for p in d_abs.lstrip("/").split("/") if p)
+    elif d_abs.startswith(m_abs + "/"):
+        rel_parts = tuple(p for p in d_abs[len(m_abs) + 1:].split("/") if p)
+    else:
+        return err_msg
+    fstat = os.fstat if fstat_fn is None else fstat_fn
+    try:
+        cur = os.open(m_abs, _DFL)
+    except OSError:
+        return err_msg
+    try:
+        mount_dev = fstat(cur).st_dev
+        for seg in rel_parts:
+            try:
+                nxt = os.open(seg, _DFL, dir_fd=cur)
+            except FileNotFoundError:
+                if not create:
+                    break
+                try:
+                    os.mkdir(seg, 0o755, dir_fd=cur)
+                    nxt = os.open(seg, _DFL, dir_fd=cur)
+                except OSError:
+                    return err_msg
+            except OSError:
+                return err_msg
+            if fstat(nxt).st_dev != mount_dev:
+                os.close(nxt)
+                return err_msg
+            os.close(cur)
+            cur = nxt
+    except OSError:
+        return err_msg
+    finally:
+        os.close(cur)
+    return None
+
+
+def _mature_runs(runs: str, now: dt.datetime) -> tuple[list[str], str | None]:
     today, found = now.astimezone(TAIPEI).date(), []
     try:
         with _open_dir(runs) as fd, os.scandir(fd) as it:
@@ -265,9 +309,9 @@ def _mature_runs(runs: str, now: dt.datetime) -> list[str]:
                     st = e.stat(follow_symlinks=False)
                     if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
                         found.append(e.name)
-    except OSError:
-        return []
-    return sorted(found)
+    except OSError as exc:
+        return [], f"無法讀取放料目錄：{exc.strerror or type(exc).__name__}"
+    return sorted(found), None
 
 
 def _feed_launchd_state(run_cmd=subprocess.run) -> str:
@@ -314,10 +358,13 @@ def _verify_pair(runs: str, dest: str, run: str, mfiles: dict, cold_fn):
     return present, missing, None
 
 
-def step(runs, dest, now, *, mount=DEFAULT_MOUNT, ismount=os.path.ismount, statvfs=os.statvfs, feed_state=None, cold_fn=None) -> dict:
+def step(runs, dest, now, *, mount=DEFAULT_MOUNT, ismount=os.path.ismount, statvfs=os.statvfs, feed_state=None, cold_fn=None, fstat=None) -> dict:
     runs, dest = _req_paths(runs, dest)
     today, t0 = now.astimezone(TAIPEI).date().isoformat(), time.monotonic()
-    picked = next(((rn, *c) for rn in _mature_runs(runs, now) if (c := _collect_run(runs, rn))[0] or c[2]), None)
+    mature, runs_err = _mature_runs(runs, now)
+    if runs_err:
+        return {"action": "blocked", "run": "", "reason": runs_err}
+    picked = next(((rn, *c) for rn in mature if (c := _collect_run(runs, rn))[0] or c[2]), None)
     if not picked:
         return {"action": "idle"}
     rn, sfiles, sbytes, serr = picked
@@ -332,6 +379,8 @@ def step(runs, dest, now, *, mount=DEFAULT_MOUNT, ismount=os.path.ismount, statv
             return {"action": "skip", "run": rn, "reason": "外接碟剩餘空間不足 40 GiB"}
     except OSError:
         return {"action": "skip", "run": rn, "reason": "無法讀取外接碟空間"}
+    if (dest_err := _check_dest(dest, mount, create=False, fstat_fn=fstat)):
+        return {"action": "skip", "run": rn, "reason": dest_err}
     if serr:
         return {"action": "blocked", "run": rn, "reason": serr}
     manifest, merr = _read_manifest(dest, rn)
@@ -339,6 +388,8 @@ def step(runs, dest, now, *, mount=DEFAULT_MOUNT, ismount=os.path.ismount, statv
         return {"action": "mismatch", "run": rn, "file": "manifest.json", "reason": merr}
     cold = _get_cold() if cold_fn is None else cold_fn
     if manifest is None:
+        if (dest_err := _check_dest(dest, mount, create=True, fstat_fn=fstat)):
+            return {"action": "skip", "run": rn, "reason": dest_err}
         mfiles = {}
         for rel in sorted(sfiles):
             try:
@@ -385,8 +436,11 @@ def step(runs, dest, now, *, mount=DEFAULT_MOUNT, ismount=os.path.ismount, statv
 
 def plan(runs, dest, now=None) -> dict:
     runs, dest = _req_paths(runs, dest)
+    mature, runs_err = _mature_runs(runs, now or dt.datetime.now(TAIPEI))
+    if runs_err:
+        return {"runs": [], "total_bytes": 0, "error": runs_err}
     items = []
-    for rn in _mature_runs(runs, now or dt.datetime.now(TAIPEI)):
+    for rn in mature:
         sfiles, sbytes, serr = _collect_run(runs, rn)
         if serr or sfiles:
             m, _ = _read_manifest(dest, rn)
@@ -397,10 +451,12 @@ def plan(runs, dest, now=None) -> dict:
     return {"runs": items, "total_bytes": sum(i["bytes"] for i in items)}
 
 
-def restore(runs, dest, run: str, *, cold_fn=None) -> dict:
+def restore(runs, dest, run: str, *, mount=DEFAULT_MOUNT, cold_fn=None, fstat=None) -> dict:
     runs, dest = _req_paths(runs, dest)
     if not run or "/" in run or "\\" in run or run in (".", "..") or "\x00" in run:
         raise ValueError(f"invalid run name: {run!r}")
+    if (dest_err := _check_dest(dest, mount, create=False, fstat_fn=fstat)):
+        raise RuntimeError(dest_err)
     manifest, merr = _read_manifest(dest, run)
     if merr or manifest is None:
         raise RuntimeError(merr or f"找不到 {run}/manifest.json")
@@ -426,11 +482,13 @@ def main(argv=None) -> int:
     g.add_argument("--restore", metavar="RUN")
     p.add_argument("--runs", default=None)
     p.add_argument("--dest", default=None)
+    p.add_argument("--mount", default=None)
     args = p.parse_args(argv)
     try:
         r = args.runs or os.path.expanduser(DEFAULT_RUNS)
         d = args.dest or DEFAULT_DEST
-        out = plan(r, d) if args.plan else restore(r, d, args.restore)
+        m = args.mount or DEFAULT_MOUNT
+        out = plan(r, d) if args.plan else restore(r, d, args.restore, mount=m)
     except Exception as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 1

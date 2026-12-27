@@ -5345,7 +5345,7 @@ def _band_watch(config, state_dir, now, check_only, no_notify, dispatch, real_cl
 
 
 FEED_OFFLOAD_RUNS, FEED_OFFLOAD_MOUNT, FEED_OFFLOAD_SECONDS = "~/.local/state/jcv-podcast/drive-feed/runs", "/Volumes/JCV-Projects", 240
-FEED_OFFLOAD_DEST = "/Volumes/JCV-Projects/archive/jcv-podcast/drive-feed/runs"
+FEED_OFFLOAD_DEST = "/Volumes/JCV-Projects/offload/podcast-feed-runs"
 
 
 def _feed_offload_scan(runs, dest, now, mount=FEED_OFFLOAD_MOUNT, feed_state=None):
