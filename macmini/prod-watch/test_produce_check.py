@@ -662,6 +662,7 @@ class GridTests(unittest.TestCase):
                         "deadman_state_dir": str(self.deadman_state),
                     },
                     "band_check": {"bundles": []},
+                    "feed_offload": False,
                 },
                 now=at("23T19:00"),
             )

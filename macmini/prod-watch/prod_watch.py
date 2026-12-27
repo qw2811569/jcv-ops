@@ -274,7 +274,7 @@ def _scan_worker(name, fd):
     global _scan_slot
     if fd != "None":
         _scan_slot = mmap.mmap(int(fd), _SCAN_SLOT_BYTES)
-    scans = (sample_caches, check_imap, _produce_scan, _band_scan, _auto_clean, _scan_repo_roots, _temp_pass, _growth_watch)
+    scans = (sample_caches, check_imap, _produce_scan, _band_scan, _feed_offload_scan, _auto_clean, _scan_repo_roots, _temp_pass, _growth_watch)
     fn = next(scan for scan in scans if scan.__name__ == name)
     args = json.load(sys.stdin)
     args["now"] = datetime.fromisoformat(args["now"])
@@ -5344,6 +5344,88 @@ def _band_watch(config, state_dir, now, check_only, no_notify, dispatch, real_cl
     return report
 
 
+FEED_OFFLOAD_RUNS, FEED_OFFLOAD_MOUNT, FEED_OFFLOAD_SECONDS = "~/.local/state/jcv-podcast/drive-feed/runs", "/Volumes/JCV-Projects", 240
+FEED_OFFLOAD_DEST = "/Volumes/JCV-Projects/offload/podcast-feed-runs"
+
+
+def _feed_offload_scan(runs, dest, now, mount=FEED_OFFLOAD_MOUNT, feed_state=None, copied_today=False, deleted_today=False, skip_runs=()):
+    import runpy
+    try:
+        return runpy.run_path(str(Path(WORKER_SCRIPT).with_name("feed_offload.py")))["step"](runs, dest, now, mount=mount, feed_state=feed_state, copied_today=copied_today, deleted_today=deleted_today, skip_runs=skip_runs)
+    except OSError as exc:
+        raise ValueError(f"{type(exc).__name__}: {exc.strerror or exc}") from None
+
+
+def _feed_offload_watch(config, state_dir, now, check_only, no_notify, dispatch):
+    if config.get("feed_offload") is False:
+        return {"enabled": False}
+    state_path, now_tw = state_dir / "feed-offload.json", now.astimezone(TAIPEI_TZ)
+    today = now_tw.date().isoformat()
+    try:
+        raw = read_regular_json(state_path)
+        raw = raw if isinstance(raw, dict) else {}
+    except (FileNotFoundError, OSError, ValueError, UnicodeDecodeError):
+        raw = {}
+
+    def vday(val):
+        try:
+            return val if isinstance(val, str) and date.fromisoformat(val).isoformat() == val else None
+        except ValueError:
+            return None
+
+    bad_day = vday(raw.get("bad_runs_day"))
+    state = {
+        "done_day": vday(raw.get("done_day")), "copied_day": vday(raw.get("copied_day")), "deleted_day": vday(raw.get("deleted_day")),
+        "bad_runs_day": today, "bad_runs": [r for r in (raw.get("bad_runs") if bad_day == today and isinstance(raw.get("bad_runs"), list) else ()) if isinstance(r, str)],
+        "stalled_days": [d for d in (raw.get("stalled_days") if isinstance(raw.get("stalled_days"), list) else ()) if vday(d)],
+        "told_stalled": vday(raw.get("told_stalled")),
+        "told_mismatch": [k for k in (raw.get("told_mismatch") if isinstance(raw.get("told_mismatch"), list) else ()) if isinstance(k, str)],
+        "last_summary": raw.get("last_summary") if isinstance(raw.get("last_summary"), str) else None,
+    }
+    skip = "check_only" if check_only else "outside_window" if not ((4, 15) <= (now_tw.hour, now_tw.minute) <= (5, 30)) else "done_today" if state["done_day"] == today else None
+    if skip:
+        return {"path": str(state_path), "status": skip, "summary": state["last_summary"]}
+    def send(text):
+        try: return not no_notify and (lambda d, s: bool(d and s == "sent"))(*dispatch(text))
+        except Exception: return False
+    def stall(reason):
+        days = state["stalled_days"]
+        if not days or days[-1] != today:
+            days.append(today) if days and (date.fromisoformat(today) - date.fromisoformat(days[-1])).days == 1 else state.update(stalled_days=[today], told_stalled=None)
+        if len(state["stalled_days"]) >= 3 and not state["told_stalled"] and send(f"放料暫存三天沒搬成：{reason}。內碟會慢慢變滿，叫 t8 看。"):
+            state["told_stalled"] = today
+    try:
+        res = _run_scan(_feed_offload_scan, FEED_OFFLOAD_SECONDS, runs=os.path.expanduser(FEED_OFFLOAD_RUNS), dest=FEED_OFFLOAD_DEST, now=now, mount=FEED_OFFLOAD_MOUNT, copied_today=state["copied_day"] == today, deleted_today=state["deleted_day"] == today, skip_runs=state["bad_runs"])
+    except _ScanFailed as exc:
+        res = {"action": "error", "reason": "逾時" if exc.timed_out else str(exc)}
+    act = res.get("action")
+    if act in ("copy", "delete"):
+        summary = f"{res['run']} {'抄' if act == 'copy' else '刪'} {res['files']} 檔 {_format_size_bytes(res['bytes'])} {res['seconds']:.1f}s"
+        state.update({f"{'copied' if act == 'copy' else 'deleted'}_day": today, "last_summary": summary})
+        if not state["bad_runs"]:
+            state.update(stalled_days=[], told_stalled=None)
+        res = {**res, "summary": summary}
+    elif act in ("idle", "wait_next_day"):
+        state["done_day"] = today
+        if not state["bad_runs"]:
+            state.update(stalled_days=[], told_stalled=None)
+    elif act == "mismatch":
+        key = f"{res.get('run', '')}/{res.get('file', '')}"
+        if res.get("run") and res["run"] not in state["bad_runs"]:
+            state["bad_runs"].append(res["run"])
+        if key not in state["told_mismatch"] and send(f"放料暫存搬去外接碟後核對不對：{key}。已經停下來，沒有再刪。叫 t8 看。"):
+            state["told_mismatch"].append(key)
+        stall(res.get("reason") or f"{key} 核對不對")
+    else:
+        stall(res.get("reason") or act)
+    try:
+        state_dir.mkdir(parents=True, exist_ok=True)
+        _save_json_state(state_path, state)
+    except OSError as exc:
+        res = {**res, "state_error": type(exc).__name__}
+    return res
+
+
 def run_bands_only(config, now=None, check_only=False, no_notify=False, telegram_sender=None):
     if telegram_sender is None:
         telegram_sender = send_telegram
@@ -5530,6 +5612,13 @@ def run_once(
         band_report = _read_band_report(config, state_dir)
     except Exception as exc:  # noqa: BLE001
         band_report = {"bundles": {}, "error": f"{type(exc).__name__}: {exc}"}
+    try:
+        feed_offload_report = _feed_offload_watch(
+            config, state_dir, utc_now() if now_was_none else now, check_only, no_notify,
+            lambda text: _dispatch_telegram(tg_env, tg_cfg, text, telegram_sender),
+        )
+    except Exception as exc:  # noqa: BLE001
+        feed_offload_report = {"error": f"{type(exc).__name__}: {exc}"}
     # Podcast notifications have a lifetime per cell, independent of the
     # repeating host-alert throttle. Do not feed them into both channels.
     issue_count += len(produce_issues)
@@ -5543,6 +5632,7 @@ def run_once(
             "issues": all_issues + produce_issues,
             "produce_check": produce,
             "band_check": band_report,
+            "feed_offload": feed_offload_report,
             "disk": {
                 "volumes": disk_report["volumes"],
                 "sample": disk_report["sample"],
@@ -5680,6 +5770,7 @@ def run_once(
         state_dir.mkdir(parents=True, exist_ok=True)
         disk_report["sample"]["produce_check"] = produce
         disk_report["sample"]["band_check"] = band_report
+        disk_report["sample"]["feed_offload"] = feed_offload_report
         append_sample(sample_log_path, disk_report["sample"])
         temp_sample = sample_state_path.with_suffix(".tmp")
         temp_sample.write_text(json.dumps(disk_report["sample"], ensure_ascii=False) + "\n", encoding="utf-8")
@@ -5724,6 +5815,7 @@ def run_once(
         "issues": [item["key"] for item in all_issues + produce_issues],
         "produce_check": produce,
         "band_check": band_report,
+        "feed_offload": feed_offload_report,
         "alerts_due": [item["key"] for item in alerts_to_send],
         "recoveries_due": [item["key"] for item in recoveries_to_send],
         "telegram": {
@@ -5774,7 +5866,7 @@ def check_health(config_path):
         "ok": False,
         "skipped": [
             "history", "disk", "sample_caches", "launchd", "http", "imap",
-            "hygiene", "growth_watch", "auto_clean", "worker_stuck", "band_check", "telegram", "notifications",
+            "hygiene", "growth_watch", "auto_clean", "worker_stuck", "band_check", "feed_offload", "telegram", "notifications",
         ],
     }
     try:
@@ -5805,14 +5897,15 @@ def check_health(config_path):
     except (OSError, ValueError):
         result["error"] = "state_dir_unavailable"
         return result
-    try:
-        bp = Path(WORKER_SCRIPT).with_name("band_check.py")
-        if bp.is_symlink() or not bp.is_file():
-            raise ValueError("missing band_check.py")
-        compile(bp.read_text(encoding="utf-8"), str(bp), "exec")
-    except (OSError, UnicodeDecodeError, SyntaxError, ValueError):
-        result["error"] = "band_check_unavailable"
-        return result
+    for fname, err_code in (("band_check.py", "band_check_unavailable"), ("feed_offload.py", "feed_offload_unavailable")):
+        try:
+            mp = Path(WORKER_SCRIPT).with_name(fname)
+            if mp.is_symlink() or not mp.is_file():
+                raise ValueError(f"missing {fname}")
+            compile(mp.read_text(encoding="utf-8"), str(mp), "exec")
+        except (OSError, UnicodeDecodeError, SyntaxError, ValueError):
+            result["error"] = err_code
+            return result
     result["ok"] = True
     return result
 

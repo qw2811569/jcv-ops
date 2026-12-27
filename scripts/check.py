@@ -50,6 +50,7 @@ def main():
     run([sys.executable, '-B', str(ROOT / 'macmini/prod-watch/test_prod_watch.py')])
     run([sys.executable, '-B', str(ROOT / 'macmini/prod-watch/test_produce_check.py')])
     run([sys.executable, '-B', str(ROOT / 'macmini/prod-watch/test_band_check.py')])
+    run([sys.executable, '-B', str(ROOT / 'macmini/prod-watch/test_feed_offload.py')])
     run([sys.executable, '-B', str(ROOT / 'macmini/prod-watch/test_deadman.py')])
     run([sys.executable, '-B', str(ROOT / 'macmini/cd-puller/validate_contract.py'),
          str(ROOT / 'deploy/cd.json'),

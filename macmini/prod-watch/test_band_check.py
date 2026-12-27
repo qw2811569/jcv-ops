@@ -504,7 +504,7 @@ class BandCheckReleaseTests(unittest.TestCase):
     def _make_fake_source(self, src_dir: Path, include_band_check: bool = True) -> None:
         pw_dir = src_dir / "macmini" / "prod-watch"
         pw_dir.mkdir(parents=True, exist_ok=True)
-        names = ["prod_watch.py", "produce_check.py", "release.py", "config.json"]
+        names = ["prod_watch.py", "produce_check.py", "feed_offload.py", "release.py", "config.json"]
         if include_band_check:
             names.append("band_check.py")
         for name in names:
