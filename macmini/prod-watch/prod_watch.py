@@ -5090,22 +5090,33 @@ BAND_MIN_AGE_SECONDS = 30 * 60
 BAND_DEFAULT_BUNDLES = ("/Volumes/T7 Shield/JCV-Projects.sparsebundle", "/Volumes/T7 Shield/JCV-Archive.sparsebundle")
 
 
-def _band_scan(bundle, seen, now, zero=None, checked_at=None, rebuild_zero=False):
+def _band_scan(bundle, seen, now, zero=None, checked_at=None, rebuild_zero=False, scan_start=None):
     import runpy
     mod = runpy.run_path(str(Path(WORKER_SCRIPT).with_name("band_check.py")))
     try:
         if seen is None:
-            return mod["scan_baseline"](bundle)
+            return mod["scan_baseline"](bundle, scan_start=scan_start)
         if rebuild_zero:
-            return mod["scan_upgrade"](bundle, seen, now, on_bad=lambda items: _checkpoint({"bad": items}))
+            return mod["scan_upgrade"](
+                bundle, seen, now,
+                on_bad=lambda items: _checkpoint({"bad": items}),
+                scan_start=scan_start,
+            )
         return mod["scan"](
             bundle, seen, now,
-            on_bad=lambda items: _checkpoint({"bad": items}),
+            on_progress=lambda bad_items, cleared_items: _checkpoint({"bad": bad_items, "cleared": cleared_items}),
             zero=zero,
             checked_at=checked_at,
         )
     except OSError as exc:
         raise ValueError(f"{type(exc).__name__}: {exc.strerror or exc}") from None
+
+
+def _band_checked_day(checked_at):
+    try:
+        return datetime.fromtimestamp(checked_at + BAND_MIN_AGE_SECONDS, tz=TAIPEI_TZ).date().isoformat()
+    except (OverflowError, OSError, ValueError):
+        return None
 
 
 def _band_has_valid_zero_meta(entry):
@@ -5118,6 +5129,7 @@ def _band_has_valid_zero_meta(entry):
         and isinstance(c, (int, float))
         and not isinstance(c, bool)
         and math.isfinite(c)
+        and _band_checked_day(c) is not None
     )
 
 
@@ -5127,6 +5139,7 @@ def _band_needs_scan_today(entry, today):
         or entry.get("day") != today
         or entry.get("manual_day") == today
         or not _band_has_valid_zero_meta(entry)
+        or _band_checked_day(entry["checked_at"]) != today
     )
 
 
@@ -5195,7 +5208,7 @@ def _read_band_report(config, state_dir):
     return report
 
 
-def _band_watch(config, state_dir, now, check_only, no_notify, dispatch):
+def _band_watch(config, state_dir, now, check_only, no_notify, dispatch, real_clock=False):
     bundles, cfg_error = _band_config_bundles(config)
     if not bundles:
         return {"bundles": {}}
@@ -5239,7 +5252,8 @@ def _band_watch(config, state_dir, now, check_only, no_notify, dispatch):
         err, save_ok = None, True
         if entry is None and (check_only or now_tw.hour >= 7):
             try:
-                res = _run_scan(_band_scan, BAND_SCAN_SECONDS, bundle=bpath, seen=None, now=now)
+                scan_start = utc_now().timestamp() if real_clock else now.timestamp()
+                res = _run_scan(_band_scan, BAND_SCAN_SECONDS, bundle=bpath, seen=None, now=now, scan_start=scan_start)
                 unck = res.get("unchecked") or []
                 if unck:
                     u0 = unck[0]
@@ -5269,17 +5283,24 @@ def _band_watch(config, state_dir, now, check_only, no_notify, dispatch):
             rebuild_zero = not _band_has_valid_zero_meta(entry)
             try:
                 if rebuild_zero:
-                    res = _run_scan(_band_scan, BAND_SCAN_SECONDS, bundle=bpath, seen=entry["seen"], now=now, rebuild_zero=True)
+                    scan_start = utc_now().timestamp() if real_clock else now.timestamp()
+                    res = _run_scan(
+                        _band_scan, BAND_SCAN_SECONDS, bundle=bpath, seen=entry["seen"], now=now,
+                        rebuild_zero=True, scan_start=scan_start,
+                    )
                 else:
                     res = _run_scan(
                         _band_scan, BAND_SCAN_SECONDS, bundle=bpath, seen=entry["seen"], now=now,
                         zero=entry["zero"], checked_at=entry["checked_at"],
                     )
-                entry["seen"] = sorted(set(entry["seen"]) | set(res["good"]) | set(res["bad"]))
+                unck = res.get("unchecked") or []
                 entry["bad"] = sorted(set(entry["bad"]) | set(res["bad"]))
+                if rebuild_zero and unck:
+                    entry["seen"] = sorted(set(entry["seen"]) | set(res["bad"]))
+                else:
+                    entry["seen"] = sorted(set(entry["seen"]) | set(res["good"]) | set(res["bad"]))
                 if not rebuild_zero:
                     entry["zero"] = sorted(set(entry["zero"]) - set(res["good"]) - set(res["bad"]))
-                unck = res.get("unchecked") or []
                 if unck:
                     u0 = unck[0]
                     err = f"{len(unck)} 段沒判到（{u0['band']}：{u0['reason']}）"
@@ -5292,11 +5313,15 @@ def _band_watch(config, state_dir, now, check_only, no_notify, dispatch):
                 save_ok = save()
             except _ScanFailed as exc:
                 err = "逾時" if exc.timed_out else str(exc)
-                pb = [x for x in (exc.partial.get("bad") if isinstance(exc.partial, dict) and isinstance(exc.partial.get("bad"), list) else ()) if isinstance(x, str)]
-                if pb:
-                    entry["seen"], entry["bad"] = sorted(set(entry["seen"]) | set(pb)), sorted(set(entry["bad"]) | set(pb))
+                partial = exc.partial if isinstance(exc.partial, dict) else {}
+                pb = [x for x in (partial.get("bad") if isinstance(partial.get("bad"), list) else ()) if isinstance(x, str)]
+                pc = [x for x in (partial.get("cleared") if isinstance(partial.get("cleared"), list) else ()) if isinstance(x, str)]
+                if pb or (pc and not rebuild_zero):
+                    if pb:
+                        entry["seen"] = sorted(set(entry["seen"]) | set(pb))
+                        entry["bad"] = sorted(set(entry["bad"]) | set(pb))
                     if not rebuild_zero:
-                        entry["zero"] = sorted(set(entry["zero"]) - set(pb))
+                        entry["zero"] = sorted(set(entry["zero"]) - set(pb) - set(pc))
                     save_ok = save()
         if not check_only and not no_notify and save_ok and entry is not None:
             unsent = sorted(set(entry["bad"]) - set(entry["told"]))
@@ -5322,6 +5347,7 @@ def _band_watch(config, state_dir, now, check_only, no_notify, dispatch):
 def run_bands_only(config, now=None, check_only=False, no_notify=False, telegram_sender=None):
     if telegram_sender is None:
         telegram_sender = send_telegram
+    now_was_none = now is None
     now = now or utc_now()
     host_label = config.get("host_label", "mac-mini")
     state_dir = expand_path(config.get("state_dir", "~/Library/Logs/jiucai-disk-watch"))
@@ -5331,6 +5357,7 @@ def run_bands_only(config, now=None, check_only=False, no_notify=False, telegram
         band_report = _band_watch(
             config, state_dir, now, check_only, no_notify,
             lambda text: _dispatch_telegram(tg_env, tg_cfg, text, telegram_sender),
+            real_clock=now_was_none,
         )
     except Exception as exc:  # noqa: BLE001
         band_report = {"bundles": {}, "error": f"{type(exc).__name__}: {exc}"}

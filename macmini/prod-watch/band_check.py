@@ -25,6 +25,7 @@ BAND_BYTES = 8 * 1024 * 1024  # 8,388,608 bytes
 TAIL_READ_BYTES = 256 * 1024  # 262,144 bytes
 ZERO_TAIL_THRESHOLD = 4 * 1024  # 4,096 bytes
 MIN_AGE_SECONDS = 30 * 60  # 1,800 seconds
+MID_SCAN_GRACE_SECONDS = 2
 BASELINE_WORKERS = 6
 F_NOCACHE = getattr(fcntl, "F_NOCACHE", 48)
 _MS_INVALIDATE_SYNC = 0x0002 | 0x0010  # macOS MS_INVALIDATE | MS_SYNC
@@ -154,7 +155,7 @@ def _drop_tail_cache_linux(fd: int, offset: int, length: int) -> None:
         os.posix_fadvise(fd, offset, length, os.POSIX_FADV_DONTNEED)
 
 
-def _read_tail_nocache(bands_fd: int, bname: str):
+def _read_tail_nocache(bands_fd: int, bname: str, start_ts: float):
     try:
         fd = os.open(bname, _FILE_FLAGS, dir_fd=bands_fd)
     except FileNotFoundError:
@@ -178,23 +179,28 @@ def _read_tail_nocache(bands_fd: int, bname: str):
         except OSError as exc:
             return ("unchecked", {"band": bname, "reason": f"讀取失敗：{_format_oserror(exc)}"})
         if after.st_mtime_ns != st.st_mtime_ns or after.st_size != st.st_size:
-            return ("skip", bname)
+            return ("unchecked", {"band": bname, "reason": "掃描途中又被寫過"})
     finally:
         os.close(fd)
 
     trailing_zeros = len(tail) - len(tail.rstrip(b"\x00"))
-    return ("zero" if trailing_zeros >= ZERO_TAIL_THRESHOLD else "nonzero", bname)
+    if trailing_zeros >= ZERO_TAIL_THRESHOLD:
+        if st.st_mtime > start_ts - MID_SCAN_GRACE_SECONDS:
+            return ("unchecked", {"band": bname, "reason": "掃描途中又被寫過"})
+        return ("zero", bname)
+    return ("nonzero", bname)
 
 
-def _scan_zero_tails_fd(bands_fd: int, names: list, workers: int = BASELINE_WORKERS):
+def _scan_zero_tails_fd(bands_fd: int, names: list, workers: int = BASELINE_WORKERS, start_ts=None):
     if not names:
         return [], [], []
+    resolved_start = _resolve_now_ts(start_ts)
     n_workers = max(1, min(int(workers), len(names)))
     chunk_size = max(1, min(64, (len(names) + n_workers - 1) // n_workers))
     chunks = [names[i:i + chunk_size] for i in range(0, len(names), chunk_size)]
 
     def run_chunk(chunk):
-        return [_read_tail_nocache(bands_fd, name) for name in chunk]
+        return [_read_tail_nocache(bands_fd, name, resolved_start) for name in chunk]
 
     if n_workers == 1 or len(chunks) == 1:
         chunk_results = [run_chunk(chunk) for chunk in chunks]
@@ -257,11 +263,12 @@ def _check_one_band_cold(bands_fd: int, bname: str, now_ts: float):
     return ("zero" if trailing_zeros >= ZERO_TAIL_THRESHOLD else "nonzero", bname)
 
 
-def scan_baseline(bundle: str, workers: int = BASELINE_WORKERS) -> dict:
+def scan_baseline(bundle: str, workers: int = BASELINE_WORKERS, scan_start=None) -> dict:
     """Scan all full regular lowercase-hex bands using non-caching reads to build baseline and zero list.
 
     Returns {"full": [...], "zero": [...], "unchecked": [{"band": ..., "reason": ...}]}.
     """
+    start_ts = _resolve_now_ts(scan_start)
     bands_fd = _open_bands_dir(bundle)
     try:
         candidates = []
@@ -280,7 +287,7 @@ def scan_baseline(bundle: str, workers: int = BASELINE_WORKERS) -> dict:
                 if stat.S_ISREG(st.st_mode) and st.st_size >= BAND_BYTES:
                     candidates.append(entry.name)
         candidates.sort()
-        full, zero, read_unck = _scan_zero_tails_fd(bands_fd, candidates, workers=workers)
+        full, zero, read_unck = _scan_zero_tails_fd(bands_fd, candidates, workers=workers, start_ts=start_ts)
         unchecked.extend(read_unck)
         unchecked.sort(key=lambda item: item["band"])
         return {"full": full, "zero": zero, "unchecked": unchecked}
@@ -288,11 +295,12 @@ def scan_baseline(bundle: str, workers: int = BASELINE_WORKERS) -> dict:
         os.close(bands_fd)
 
 
-def scan_upgrade(bundle: str, seen, now=None, on_bad=None, workers: int = BASELINE_WORKERS) -> dict:
+def scan_upgrade(bundle: str, seen, now=None, on_bad=None, workers: int = BASELINE_WORKERS, scan_start=None) -> dict:
     """Upgrade an existing bundle state: check unseen bands strictly, then record zero tails of seen bands.
 
     Returns {"good": [...], "bad": [...], "zero": [...], "unchecked": [...], "total": int}.
     """
+    start_ts = _resolve_now_ts(scan_start)
     now_ts = _resolve_now_ts(now)
     seen_set = set(seen or ())
     bands_fd = _open_bands_dir(bundle)
@@ -332,7 +340,7 @@ def scan_upgrade(bundle: str, seen, now=None, on_bad=None, workers: int = BASELI
             elif kind == "unchecked":
                 unchecked.append(val)
 
-        _, zero, read_unck = _scan_zero_tails_fd(bands_fd, sorted(seen_candidates), workers=workers)
+        _, zero, read_unck = _scan_zero_tails_fd(bands_fd, sorted(seen_candidates), workers=workers, start_ts=start_ts)
         unchecked.extend(read_unck)
         unchecked.sort(key=lambda item: item["band"])
         return {"good": good, "bad": bad, "zero": zero, "unchecked": unchecked, "total": total}
@@ -340,7 +348,7 @@ def scan_upgrade(bundle: str, seen, now=None, on_bad=None, workers: int = BASELI
         os.close(bands_fd)
 
 
-def scan(bundle: str, seen, now=None, on_bad=None, zero=None, checked_at=None) -> dict:
+def scan(bundle: str, seen, now=None, on_bad=None, zero=None, checked_at=None, on_progress=None) -> dict:
     """Scan one sparsebundle for unseen or recently modified full/aged bands with >= 4 KiB trailing zeros.
 
     Returns {"good": [...], "bad": [...], "unchecked": [{"band": ..., "reason": ...}], "total": int}.
@@ -381,6 +389,7 @@ def scan(bundle: str, seen, now=None, on_bad=None, zero=None, checked_at=None) -
 
         good = []
         bad = []
+        cleared = []
         for bname in sorted(to_check):
             kind, val = _check_one_band_cold(bands_fd, bname, now_ts)
             if kind == "unchecked":
@@ -391,8 +400,14 @@ def scan(bundle: str, seen, now=None, on_bad=None, zero=None, checked_at=None) -
                 bad.append(bname)
                 if on_bad is not None:
                     on_bad(list(bad))
+                if on_progress is not None:
+                    on_progress(list(bad), list(cleared))
             elif kind == "nonzero":
                 good.append(bname)
+                if bname in zero_set:
+                    cleared.append(bname)
+                    if on_progress is not None:
+                        on_progress(list(bad), list(cleared))
 
         unchecked.sort(key=lambda item: item["band"])
         return {"good": good, "bad": bad, "unchecked": unchecked, "total": total}

@@ -432,7 +432,72 @@ class BandCheckUnitTests(unittest.TestCase):
 
         with mock.patch.object(os, "fstat", side_effect=shifting_fstat):
             res_shift = bc.scan_baseline(str(bundle), workers=1)
-        self.assertEqual(res_shift, {"full": [], "zero": [], "unchecked": []})
+        self.assertEqual(
+            res_shift,
+            {"full": [], "zero": [], "unchecked": [{"band": "a1", "reason": "掃描途中又被寫過"}]},
+        )
+
+    def test_scan_baseline_and_upgrade_mid_scan_writes(self):
+        bundle = self.root / "JCV-Projects.sparsebundle"
+        start_ts = self.now.timestamp()
+        write_band(bundle, "00", size=BAND_BYTES, zero_tail=16384, mtime=start_ts - 2)  # exact grace boundary -> zero
+        write_band(bundle, "01", size=BAND_BYTES, zero_tail=16384, mtime=start_ts - 1)  # written near start -> unchecked
+        write_band(bundle, "02", size=BAND_BYTES, zero_tail=0, mtime=start_ts + 5)      # non-zero written mid-scan -> ok
+
+        base = bc.scan_baseline(str(bundle), workers=2, scan_start=start_ts)
+        self.assertEqual(base["full"], ["00", "02"])
+        self.assertEqual(base["zero"], ["00"])
+        self.assertEqual(base["unchecked"], [{"band": "01", "reason": "掃描途中又被寫過"}])
+
+        upg = bc.scan_upgrade(str(bundle), seen=["00", "01", "02"], now=self.now, workers=2, scan_start=start_ts)
+        self.assertEqual(upg["good"], [])
+        self.assertEqual(upg["bad"], [])
+        self.assertEqual(upg["zero"], ["00"])
+        self.assertEqual(upg["unchecked"], [{"band": "01", "reason": "掃描途中又被寫過"}])
+
+        # Mid-read fstat change in scan_upgrade must also be reported as unchecked
+        orig_fstat = os.fstat
+        calls = {"n": 0}
+
+        def shifting_fstat(fd):
+            st = orig_fstat(fd)
+            calls["n"] += 1
+            if calls["n"] >= 2:
+                return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid, st.st_gid, st.st_size, st.st_atime, st.st_mtime + 1, st.st_ctime))
+            return st
+
+        bundle2 = self.root / "JCV-Archive.sparsebundle"
+        write_band(bundle2, "aa", size=BAND_BYTES, zero_tail=0, mtime=self.old_mtime)
+        with mock.patch.object(os, "fstat", side_effect=shifting_fstat):
+            upg_shift = bc.scan_upgrade(str(bundle2), seen=["aa"], now=self.now, workers=1, scan_start=start_ts)
+        self.assertEqual(upg_shift["unchecked"], [{"band": "aa", "reason": "掃描途中又被寫過"}])
+
+    def test_scan_on_progress_and_exact_30_minute_boundary(self):
+        bundle = self.root / "JCV-Projects.sparsebundle"
+        now_ts = self.now.timestamp()
+        checked_at = now_ts - 3600
+        # 00: exact 30m boundary (now - 1800) -> checked, normal non-zero (not in zero) -> no on_progress
+        # 01: 1s short of 30m (now - 1799) -> skipped
+        # 02: in zero, now non-zero -> on_progress with cleared=["02"]
+        # 03: not in zero, now zero -> on_progress with bad=["03"], cleared=["02"]
+        write_band(bundle, "00", size=BAND_BYTES, zero_tail=0, mtime=now_ts - 1800)
+        write_band(bundle, "01", size=BAND_BYTES, zero_tail=16384, mtime=now_ts - 1799)
+        write_band(bundle, "02", size=BAND_BYTES, zero_tail=0, mtime=now_ts - 1800)
+        write_band(bundle, "03", size=BAND_BYTES, zero_tail=16384, mtime=now_ts - 1800)
+
+        events = []
+        res = bc.scan(
+            str(bundle),
+            seen=["00", "01", "02", "03"],
+            now=self.now,
+            zero=["02"],
+            checked_at=checked_at,
+            on_progress=lambda b, c: events.append((b, c)),
+        )
+        self.assertEqual(res["good"], ["00", "02"])
+        self.assertEqual(res["bad"], ["03"])
+        self.assertEqual(res["unchecked"], [])
+        self.assertEqual(events, [([], ["02"]), (["03"], ["02"])])
 
 
 class BandCheckReleaseTests(unittest.TestCase):

@@ -692,7 +692,7 @@ ls -la "$PLIST" "$SCRIPT" 2>&1 || true
 
 - 巡檢本身使用系統內建 `/usr/bin/python3`，讀取真正的外接碟 `/Volumes/T7 Shield` 時會被 macOS `sandboxd` 直接拒絕且不跳允許視窗。自 JO-70 起，改由獨立排程 `local.jcv.prod-watch-bands` 使用正式機 Python 3.14 執行 `prod_watch.py --bands-only`，每天台北時間 `07:10`、`07:40`、`12:10`（`RunAtLoad = false`，同一天查成後直接結束不重掃）。
 - 平常的 `prod-watch` 巡檢**不再掃外接碟**，只唯讀讀取 `state_dir/bands.json` 放進報告的 `band_check` 欄位。`bands.json` 若有手動補查留下的 `manual_day` 記號，平常巡檢原樣保留；排程在 `manual_day` 等於當天時仍會實際自動掃描一次，成功後拿掉 `manual_day`（沒查成則原樣留著）。
-- 每個 bundle 各自限時 90 秒唯讀檢查 `bands/` 裡滿 8 MiB、改過超過 30 分鐘的 `[0-9a-f]+` 段：除了不在 `seen` 的新段之外，自 JO-72 起也會重查修改時間晚於 `checked_at` 的 `seen` 段。讀最後 256 KiB 前先丟記憶體快取，連續 0 達 4 KiB 時：不在 `seen` 的段直接算壞；在 `seen` 的段只有在**不在 `zero`** 時才算壞，在 `zero` 裡的仍算正常。原本在 `zero` 的段若後來改成尾巴不是 0，就從 `zero` 移除。
+- 每個 bundle 各自限時 90 秒唯讀檢查 `bands/` 裡滿 8 MiB、改過滿 30 分鐘的 `[0-9a-f]+` 段：除了不在 `seen` 的新段之外，自 JO-72 起也會重查修改時間晚於 `checked_at` 的 `seen` 段。讀最後 256 KiB 前先丟記憶體快取，連續 0 達 4 KiB 時：不在 `seen` 的段直接算壞；在 `seen` 的段只有在**不在 `zero`** 時才算壞，在 `zero` 裡的仍算正常。原本在 `zero` 的段若後來改成尾巴不是 0，就從 `zero` 移除。
 - 狀態記在 `state_dir/bands.json`（不進 `active_issues`、不發恢復、不影響主巡檢 `ok`），schema 維持 `jcv.prod-watch-bands/v2` 不變；每個 bundle 新增兩個選填欄位：
   - `zero`：尾巴本來就是 0、而且算正常的段名清單。
   - `checked_at`：上次**全部判完**（沒有逾時、沒有「沒判到」）的那次掃描開始時間減 30 分鐘（epoch 秒，數字），與 `day` 同一次存檔；沒判完或逾時則保留舊值，下次再查同一批。

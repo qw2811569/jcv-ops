@@ -6451,12 +6451,12 @@ class BandCheckTests(InProcessScanTests):
         bc_hook = (
             "\n_real_read_tail_nocache = _read_tail_nocache\n"
             "_nocache_calls = 0\n"
-            "def _read_tail_nocache(bands_fd, bname):\n"
+            "def _read_tail_nocache(bands_fd, bname, start_ts):\n"
             "    global _nocache_calls\n"
             "    _nocache_calls += 1\n"
             "    if _nocache_calls >= 2:\n"
             "        time.sleep(10)\n"
-            "    return _real_read_tail_nocache(bands_fd, bname)\n"
+            "    return _real_read_tail_nocache(bands_fd, bname, start_ts)\n"
         )
         (rel / "band_check.py").write_text(bc_src + bc_hook, encoding="utf-8")
         spec = importlib.util.spec_from_file_location("rel_pw_upg_timeout", str(rel / "prod_watch.py"))
@@ -6654,6 +6654,252 @@ class BandCheckTests(InProcessScanTests):
         self.assertNotIn("config_error", rep)
         self.assertEqual([c[2] for c in calls], list(PW.BAND_DEFAULT_BUNDLES))
         self.assertEqual([c[1] for c in calls], [90, 90])
+
+    def test_r1_1_upgrade_incomplete_does_not_add_new_good_to_seen(self):
+        self.cfg["band_check"] = {"bundles": [str(self.bundle_a)]}
+        old_mtime = self._tw(26, 12, 0).timestamp()
+        self._write_band(self.bundle_a, "aa", zero_tail=0, mtime=old_mtime)
+        self._write_band(self.bundle_a, "cc", zero_tail=0, mtime=old_mtime)
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        (self.state_dir / "bands.json").write_text(
+            json.dumps({
+                "schema": PW.BAND_STATE_SCHEMA,
+                "bundles": {
+                    str(self.bundle_a): {
+                        "seen": ["aa"],
+                        "bad": [],
+                        "told": [],
+                        "day": "2026-12-26",
+                        "error_day": None,
+                    }
+                },
+                "pending_error_day": {},
+            }),
+            encoding="utf-8",
+        )
+
+        # 07:10 upgrade: unseen cc is non-zero, seen aa hits EIO -> cc must NOT enter seen
+        orig_open = os.open
+
+        def fail_open_aa(path, flags, *args, **kwargs):
+            if path == "aa":
+                raise OSError(5, "EIO")
+            return orig_open(path, flags, *args, **kwargs)
+
+        with mock.patch.object(os, "open", side_effect=fail_open_aa):
+            r1 = self._run_bands(self._tw(27, 7, 10))
+        self.assertFalse(r1["ok"], r1)
+        s1 = self._read_bands()["bundles"][str(self.bundle_a)]
+        self.assertEqual(s1["seen"], ["aa"])
+        self.assertNotIn("cc", s1["seen"])
+        self.assertNotIn("zero", s1)
+        self.assertNotIn("checked_at", s1)
+        self.assertEqual(self.sent_messages, [])
+
+        # 07:20 cc is rewritten to zero tail; 07:55 retry upgrade succeeds and alerts for cc
+        self._write_band(self.bundle_a, "cc", zero_tail=16384, mtime=self._tw(27, 7, 20).timestamp())
+        r2 = self._run_bands(self._tw(27, 7, 55))
+        self.assertTrue(r2["ok"], r2)
+        self.assertEqual(len(self.sent_messages), 1)
+        self.assertIn("cc", self.sent_messages[0])
+        s2 = self._read_bands()["bundles"][str(self.bundle_a)]
+        self.assertEqual(s2["bad"], ["cc"])
+        self.assertEqual(s2["told"], ["cc"])
+        self.assertEqual(s2["zero"], [])
+
+        # Next day: no repeat alert
+        r3 = self._run_bands(self._tw(28, 7, 10))
+        self.assertTrue(r3["ok"], r3)
+        self.assertEqual(len(self.sent_messages), 1)
+
+    def test_r1_2a_mid_scan_corrupted_band_fails_round_and_not_added_to_zero(self):
+        self.cfg["band_check"] = {"bundles": [str(self.bundle_a)]}
+        d1 = self._tw(27, 7, 10)
+        self._write_band(self.bundle_a, "aa", zero_tail=16384, mtime=(d1 + timedelta(seconds=5)).timestamp())
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        (self.state_dir / "bands.json").write_text(
+            json.dumps({
+                "schema": PW.BAND_STATE_SCHEMA,
+                "bundles": {
+                    str(self.bundle_a): {
+                        "seen": ["aa"],
+                        "bad": [],
+                        "told": [],
+                        "day": "2026-12-26",
+                        "error_day": None,
+                    }
+                },
+                "pending_error_day": {},
+            }),
+            encoding="utf-8",
+        )
+
+        r_upg = self._run_bands(d1)
+        self.assertFalse(r_upg["ok"], r_upg)
+        self.assertIn("掃描途中又被寫過", r_upg["band_check"]["bundles"]["JCV-Projects"]["error"])
+        saved = self._read_bands()["bundles"][str(self.bundle_a)]
+        self.assertNotIn("zero", saved)
+        self.assertNotIn("checked_at", saved)
+        self.assertEqual(saved["day"], "2026-12-26")
+
+        # Also check fresh baseline rejects a zero-tail band written mid-scan
+        (self.state_dir / "bands.json").unlink()
+        r_base = self._run_bands(d1)
+        self.assertFalse(r_base["ok"], r_base)
+        self.assertIn("掃描途中又被寫過", r_base["band_check"]["bundles"]["JCV-Projects"]["error"])
+        self.assertFalse((self.state_dir / "bands.json").exists())
+
+    def test_r1_2b_normal_zero_band_written_mid_scan_retries_and_stays_silent(self):
+        self.cfg["band_check"] = {"bundles": [str(self.bundle_a)]}
+        d1 = self._tw(27, 7, 10)
+        self._write_band(self.bundle_a, "f0", zero_tail=16384, mtime=(d1 + timedelta(seconds=5)).timestamp())
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        (self.state_dir / "bands.json").write_text(
+            json.dumps({
+                "schema": PW.BAND_STATE_SCHEMA,
+                "bundles": {
+                    str(self.bundle_a): {
+                        "seen": ["f0"],
+                        "bad": [],
+                        "told": [],
+                        "day": "2026-12-26",
+                        "error_day": None,
+                    }
+                },
+                "pending_error_day": {},
+            }),
+            encoding="utf-8",
+        )
+
+        # 07:10 fails because f0 was written mid-scan
+        r1 = self._run_bands(d1)
+        self.assertFalse(r1["ok"], r1)
+        self.assertEqual(self.sent_messages, [])
+        self.assertNotIn("zero", self._read_bands()["bundles"][str(self.bundle_a)])
+
+        # 07:40 retries upgrade -> f0 recorded in zero, silent
+        r2 = self._run_bands(self._tw(27, 7, 40))
+        self.assertTrue(r2["ok"], r2)
+        self.assertEqual(self.sent_messages, [])
+        self.assertEqual(self._read_bands()["bundles"][str(self.bundle_a)]["zero"], ["f0"])
+
+        # Next day f0 rewritten still zero -> still silent
+        self._write_band(self.bundle_a, "f0", zero_tail=16384, mtime=self._tw(27, 15, 0).timestamp())
+        r3 = self._run_bands(self._tw(28, 7, 10))
+        self.assertTrue(r3["ok"], r3)
+        self.assertEqual(self.sent_messages, [])
+
+    def test_r1_3_real_subprocess_timeout_persists_cleared_zero_band(self):
+        import shutil
+        rel = self.root / "rel-clear-timeout"
+        rel.mkdir()
+        shutil.copy2(HERE / "prod_watch.py", rel / "prod_watch.py")
+        bc_src = (HERE / "band_check.py").read_text(encoding="utf-8")
+        bc_hook = (
+            "\n_real_pread_exact = _pread_exact\n"
+            "_reads = 0\n"
+            "def _pread_exact(fd, length, offset):\n"
+            "    global _reads\n"
+            "    _reads += 1\n"
+            "    if _reads >= 2:\n"
+            "        time.sleep(10)\n"
+            "    return _real_pread_exact(fd, length, offset)\n"
+        )
+        (rel / "band_check.py").write_text(bc_src + bc_hook, encoding="utf-8")
+        spec = importlib.util.spec_from_file_location("rel_pw_clear_timeout", str(rel / "prod_watch.py"))
+        rel_pw = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rel_pw)
+        rel_pw.BAND_SCAN_SECONDS = 0.5
+        rel_pw.SCAN_GRACE_SECONDS = 0.5
+
+        self.cfg["band_check"] = {"bundles": [str(self.bundle_a)]}
+        old_mtime = self._tw(26, 12, 0).timestamp()
+        self._write_band(self.bundle_a, "aa", zero_tail=16384, mtime=old_mtime)
+        self._write_band(self.bundle_a, "bb", zero_tail=0, mtime=old_mtime)
+        d1 = self._tw(27, 7, 10)
+        r1 = self._run_bands(d1)
+        self.assertTrue(r1["ok"], r1)
+        old_checked_at = self._read_bands()["bundles"][str(self.bundle_a)]["checked_at"]
+        self.assertEqual(self._read_bands()["bundles"][str(self.bundle_a)]["zero"], ["aa"])
+        self.sent_messages.clear()
+
+        # Day 1 afternoon: aa becomes non-zero, bb rewritten non-zero
+        self._write_band(self.bundle_a, "aa", zero_tail=0, mtime=self._tw(27, 15, 0).timestamp())
+        self._write_band(self.bundle_a, "bb", zero_tail=0, mtime=self._tw(27, 15, 0).timestamp())
+
+        # Day 2 07:10 (hooked subprocess): aa cleared then bb times out
+        sent = []
+        dispatch = lambda text: (sent.append(text) or True, "sent")
+        rep = rel_pw._band_watch(self.cfg, self.state_dir, self._tw(28, 7, 10), False, False, dispatch)
+        self.assertEqual(rep["bundles"]["JCV-Projects"]["error"], "逾時")
+        s_to = self._read_bands()["bundles"][str(self.bundle_a)]
+        self.assertEqual(s_to["zero"], [])
+        self.assertEqual(s_to["checked_at"], old_checked_at)
+        self.assertEqual(s_to["day"], "2026-12-27")
+        self.assertEqual(sent, [])
+
+        # Day 2 07:20: aa rewritten back to zero tail
+        self._write_band(self.bundle_a, "aa", zero_tail=16384, mtime=self._tw(28, 7, 20).timestamp())
+        # Day 2 07:40 (normal unhooked): aa skipped (< 30m), bb finishes, day advances
+        d2_ok = self._tw(28, 7, 40)
+        r2 = self._run_bands(d2_ok)
+        self.assertTrue(r2["ok"], r2)
+        self.assertEqual(self.sent_messages, [])
+        self.assertEqual(self._read_bands()["bundles"][str(self.bundle_a)]["day"], "2026-12-28")
+
+        # Day 3 07:10: aa is aged and no longer in zero -> MUST alert once
+        r3 = self._run_bands(self._tw(29, 7, 10))
+        self.assertTrue(r3["ok"], r3)
+        self.assertEqual(len(self.sent_messages), 1)
+        self.assertIn("aa", self.sent_messages[0])
+
+    def test_r1_4_day_today_with_yesterday_checked_at_rescans_and_catches_bad(self):
+        self.cfg["band_check"] = {"bundles": [str(self.bundle_a)]}
+        old_mtime = self._tw(26, 12, 0).timestamp()
+        self._write_band(self.bundle_a, "aa", zero_tail=16384, mtime=old_mtime)
+        d1 = self._tw(27, 7, 10)
+        r1 = self._run_bands(d1)
+        self.assertTrue(r1["ok"], r1)
+        self.sent_messages.clear()
+
+        # Day 1 afternoon: aa becomes non-zero
+        self._write_band(self.bundle_a, "aa", zero_tail=0, mtime=self._tw(27, 15, 0).timestamp())
+        # Day 2 07:10: simulate old version updating day to today while leaving zero & checked_at at D1
+        doc = self._read_bands()
+        doc["bundles"][str(self.bundle_a)]["day"] = "2026-12-28"
+        (self.state_dir / "bands.json").write_text(json.dumps(doc), encoding="utf-8")
+
+        # Day 2 07:40: new version MUST rescan because checked_at + 1800 is yesterday
+        d2 = self._tw(28, 7, 40)
+        r2 = self._run_bands(d2)
+        self.assertTrue(r2["ok"], r2)
+        s2 = self._read_bands()["bundles"][str(self.bundle_a)]
+        self.assertEqual(s2["zero"], [])
+        self.assertEqual(s2["checked_at"], d2.timestamp() - PW.BAND_MIN_AGE_SECONDS)
+
+        # Day 2 08:10: both day and checked_at + 1800 are today -> must NOT scan
+        with mock.patch.object(PW, "_band_scan", side_effect=AssertionError("should not rescan")):
+            r2b = self._run_bands(self._tw(28, 8, 10))
+        self.assertTrue(r2b["ok"], r2b)
+
+        # Day 2 afternoon: aa becomes zero again -> Day 3 MUST alert
+        self._write_band(self.bundle_a, "aa", zero_tail=16384, mtime=self._tw(28, 15, 0).timestamp())
+        r3 = self._run_bands(self._tw(29, 7, 10))
+        self.assertTrue(r3["ok"], r3)
+        self.assertEqual(len(self.sent_messages), 1)
+        self.assertIn("aa", self.sent_messages[0])
+
+        # Also verify noon alert fires when day == today, checked_at is yesterday, and scan fails
+        doc2 = self._read_bands()
+        doc2["bundles"][str(self.bundle_a)]["day"] = "2026-12-30"
+        doc2["bundles"][str(self.bundle_a)]["error_day"] = None
+        (self.state_dir / "bands.json").write_text(json.dumps(doc2), encoding="utf-8")
+        self.sent_messages.clear()
+        with mock.patch.object(PW, "_band_scan", side_effect=PW._ScanFailed("boom", timed_out=True)):
+            r_noon = self._run_bands(self._tw(30, 12, 10))
+        self.assertFalse(r_noon["ok"])
+        self.assertEqual(len(self.sent_messages), 1)
+        self.assertIn("外接碟檢查今天還沒查成", self.sent_messages[0])
 
 
 if __name__ == "__main__":
