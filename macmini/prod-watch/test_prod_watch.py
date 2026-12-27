@@ -6696,20 +6696,36 @@ class BandCheckTests(InProcessScanTests):
         self.assertNotIn("checked_at", s1)
         self.assertEqual(self.sent_messages, [])
 
-        # 07:20 cc is rewritten to zero tail; 07:55 retry upgrade succeeds and alerts for cc
+        # 07:20 cc is rewritten to zero tail;
+        # 07:40 retry upgrade succeeds for aa while cc (< 30m) is skipped
         self._write_band(self.bundle_a, "cc", zero_tail=16384, mtime=self._tw(27, 7, 20).timestamp())
-        r2 = self._run_bands(self._tw(27, 7, 55))
+        r2 = self._run_bands(self._tw(27, 7, 40))
         self.assertTrue(r2["ok"], r2)
-        self.assertEqual(len(self.sent_messages), 1)
-        self.assertIn("cc", self.sent_messages[0])
+        self.assertEqual(self.sent_messages, [])
         s2 = self._read_bands()["bundles"][str(self.bundle_a)]
-        self.assertEqual(s2["bad"], ["cc"])
-        self.assertEqual(s2["told"], ["cc"])
+        self.assertEqual(s2["seen"], ["aa"])
         self.assertEqual(s2["zero"], [])
+        self.assertEqual(s2["day"], "2026-12-27")
 
-        # Next day: no repeat alert
+        # 12:10 does not rescan
+        with mock.patch.object(PW, "_band_scan", side_effect=AssertionError("should not rescan at 12:10")):
+            r_noon = self._run_bands(self._tw(27, 12, 10))
+        self.assertTrue(r_noon["ok"], r_noon)
+        self.assertEqual(self.sent_messages, [])
+
+        # Next day 07:10: cc is still unseen and aged -> caught and alerted once
         r3 = self._run_bands(self._tw(28, 7, 10))
         self.assertTrue(r3["ok"], r3)
+        self.assertEqual(len(self.sent_messages), 1)
+        self.assertIn("cc", self.sent_messages[0])
+        s3 = self._read_bands()["bundles"][str(self.bundle_a)]
+        self.assertEqual(s3["bad"], ["cc"])
+        self.assertEqual(s3["told"], ["cc"])
+        self.assertEqual(s3["zero"], [])
+
+        # Day after next 07:10: no repeat alert
+        r4 = self._run_bands(self._tw(29, 7, 10))
+        self.assertTrue(r4["ok"], r4)
         self.assertEqual(len(self.sent_messages), 1)
 
     def test_r1_2a_mid_scan_corrupted_band_fails_round_and_not_added_to_zero(self):

@@ -702,6 +702,61 @@ ls -la "$PLIST" "$SCRIPT" 2>&1 || true
 - 收到壞段通知：**先不要刪原件**，叫 t8 查出是哪個檔再決定處置。
 - 要關閉或改路徑：在外部 `config.json` 設 `"band_check": {"bundles": []}`（或自訂路徑陣列）。
 
+### 第一次建 `zero` 的前後各做一次（新裝、從舊格式升級、欄位壞掉重建都算）
+
+寫壞的段和本來就是 0 的段內容一樣，如果剛好在建立 `zero` 那段時間內寫壞、下一輪重試時會被收進 `zero` 而沒人知道，程式本身分不出來，只能跟建立前的紀錄比。
+
+- **前**：新版上線（或觸發 `zero` 重建）之前，從有外接碟權限的終端機執行下列指令，用這個 repo 的 `band_check.py` 的 `scan_baseline()` 對兩個 bundle 各讀一次，把 `zero` 清單存到 `state_dir` 以外的 JSON 檔（`OUT` 路徑可自行指定；唯讀外接碟，不寫 `bands.json`）。若回報有 `unchecked`（沒判到），請重跑直到全部判完。
+
+```sh
+OUT="/private/tmp/bands-zero-before.json"
+/usr/bin/python3 -I -B - /Volumes/JCV-Projects/app/jcv-ops/macmini/prod-watch/band_check.py "$OUT" <<'PY'
+import json, runpy, sys
+from pathlib import Path
+
+mod = runpy.run_path(sys.argv[1])
+out_path = Path(sys.argv[2])
+bpaths = sys.argv[3:] or list(mod["DEFAULT_BUNDLES"])
+bundles = {}
+for bpath in bpaths:
+    res = mod["scan_baseline"](bpath)
+    if res["unchecked"]:
+        raise SystemExit(f"{bpath} 有 {len(res['unchecked'])} 段沒判到，請重跑：{res['unchecked'][0]}")
+    bundles[bpath] = res["zero"]
+tmp = out_path.with_suffix(out_path.suffix + ".tmp")
+tmp.write_text(json.dumps({"bundles": bundles}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+tmp.replace(out_path)
+for bpath, zeros in sorted(bundles.items()):
+    print(bpath, "zero=", len(zeros))
+PY
+```
+
+- **後**：等排程自己跑完、`bands.json` 已經寫入 `zero` 之後，執行下列指令算「`bands.json` 的 `zero` 減掉前面那份」。差集要是空的；不是空的，就把那幾段當成寫壞處理：**先不要刪原件**，叫 t8 查是哪個檔。
+  - 注意：前後兩份之間，如果原本有內容的段後來正常被清空，也會出現在差集裡；所以差集代表「要查」，不是「一定壞」。
+
+```sh
+BEFORE="/private/tmp/bands-zero-before.json"
+BANDS="$HOME/Library/Logs/jiucai-disk-watch/bands.json"
+/usr/bin/python3 -I -B - "$BEFORE" "$BANDS" <<'PY'
+import json, sys
+from pathlib import Path
+
+before = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8")).get("bundles", {})
+after = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8")).get("bundles", {})
+extra_total = 0
+for bpath, prev_zeros in sorted(before.items()):
+    entry = after.get(bpath)
+    if not isinstance(entry, dict) or not isinstance(entry.get("zero"), list):
+        raise SystemExit(f"{bpath} 在 bands.json 還沒有完整的 zero 清單，請等排程跑完再比")
+    added = sorted(set(entry["zero"]) - set(prev_zeros))
+    extra_total += len(added)
+    print(bpath, "added=", len(added), added[:20])
+if extra_total:
+    raise SystemExit(f"差集共 {extra_total} 段，請不要刪原件，叫 t8 查是哪個檔")
+print("DIFF_EMPTY_OK")
+PY
+```
+
 ### 步驟一：載入並馬上叫一次（本人答「裝」後才執行）
 
 > **注意**：JO-70 合併上線後、這支排程裝好之前，平常的巡檢不會再掃外接碟，也不會發「今天還沒查成」，所以**合併要跟安裝排在同一天**。
