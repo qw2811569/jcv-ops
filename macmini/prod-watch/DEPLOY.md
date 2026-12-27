@@ -688,15 +688,107 @@ ls -la "$PLIST" "$SCRIPT" 2>&1 || true
 
 確認：印出 `UNLOADED_OK`，兩個原路徑皆不存在；`ops_prod_check.py` 的 `manual-installs` 回到 `deadman 不適用（尚未安裝）`。
 
-## 外接碟新段尾巴檢查（JO-65 / JO-70）
+## 外接碟新段尾巴檢查（JO-65 / JO-70 / JO-72）
 
 - 巡檢本身使用系統內建 `/usr/bin/python3`，讀取真正的外接碟 `/Volumes/T7 Shield` 時會被 macOS `sandboxd` 直接拒絕且不跳允許視窗。自 JO-70 起，改由獨立排程 `local.jcv.prod-watch-bands` 使用正式機 Python 3.14 執行 `prod_watch.py --bands-only`，每天台北時間 `07:10`、`07:40`、`12:10`（`RunAtLoad = false`，同一天查成後直接結束不重掃）。
 - 平常的 `prod-watch` 巡檢**不再掃外接碟**，只唯讀讀取 `state_dir/bands.json` 放進報告的 `band_check` 欄位。`bands.json` 若有手動補查留下的 `manual_day` 記號，平常巡檢原樣保留；排程在 `manual_day` 等於當天時仍會實際自動掃描一次，成功後拿掉 `manual_day`（沒查成則原樣留著）。
-- 每個 bundle 各自限時 30 秒唯讀檢查 `bands/` 裡新長且滿 8 MiB、改過超過 30 分鐘的 `[0-9a-f]+` 段；讀最後 256 KiB 前先丟記憶體快取，連續 0 達 4 KiB 算壞。
-- 狀態記在 `state_dir/bands.json`（不進 `active_issues`、不發恢復、不影響主巡檢 `ok`）；狀態檔壞掉會改名成 `bands.<時間>.bad` 並重建基準。`--bands-only` 當天全部查成且無寫入／通知錯誤回 `0`，否則回 `1`。
-- 通知有三種：建立基準（或紀錄壞掉重建基準）、新壞段（只報一次，送出失敗下輪補送）、台北 `12:00` 後當天仍沒查成（每天最多一次）。
+- 每個 bundle 各自限時 90 秒唯讀檢查 `bands/` 裡滿 8 MiB、改過滿 30 分鐘的 `[0-9a-f]+` 段：除了不在 `seen` 的新段之外，自 JO-72 起也會重查修改時間晚於 `checked_at` 的 `seen` 段。讀最後 256 KiB 前先丟記憶體快取，連續 0 達 4 KiB 時：不在 `seen` 的段直接算壞；在 `seen` 的段只有在**不在 `zero`** 時才算壞，在 `zero` 裡的仍算正常。原本在 `zero` 的段若後來改成尾巴不是 0，就從 `zero` 移除。
+- 狀態記在 `state_dir/bands.json`（不進 `active_issues`、不發恢復、不影響主巡檢 `ok`），schema 維持 `jcv.prod-watch-bands/v2` 不變；每個 bundle 新增兩個選填欄位：
+  - `zero`：尾巴本來就是 0、而且算正常的段名清單。
+  - `checked_at`：上次**全部判完**（沒有逾時、沒有「沒判到」）的那次掃描開始時間減 30 分鐘（epoch 秒，數字），與 `day` 同一次存檔；沒判完或逾時則保留舊值，下次再查同一批。
+- **升級與退回**：缺少 `zero` 或 `checked_at`（新裝、剛升級或欄位型別不對）時，不會把整份 `bands.json` 當成壞掉重建，原本的 `seen`、`bad`、`told` 全部保留；該次會用不進快取的讀法（6 條執行緒、不逐段丟快取）讀一次所有滿的 `seen` 段尾巴把尾巴是 0 的記進 `zero`，這一次只記、不叫（同一輪裡不在 `seen` 的新段仍照原本規則判壞並通知）。只有整個狀態檔損壞時才會改名成 `bands.<時間>.bad` 並重建基準。**退回舊版不用改 `bands.json`**，舊版會忽略這兩個新欄位。
+- `--bands-only` 當天全部查成且無寫入／通知錯誤回 `0`，否則回 `1`。
+- 通知有三種：建立基準（或紀錄壞掉重建基準）、壞段（「有 N 段尾巴變成 0」，只報一次，送出失敗下輪補送）、台北 `12:00` 後當天仍沒查成（包含 `day` 是今天但 `manual_day` 也是今天而自動還沒查成，每天最多一次）。
 - 收到壞段通知：**先不要刪原件**，叫 t8 查出是哪個檔再決定處置。
 - 要關閉或改路徑：在外部 `config.json` 設 `"band_check": {"bundles": []}`（或自訂路徑陣列）。
+
+### 第一次建 `zero` 的前後各做一次（新裝、從舊格式升級、欄位壞掉重建都算）
+
+寫壞的段和本來就是 0 的段內容一樣，如果剛好在建立 `zero` 那段時間內寫壞、下一輪重試時會被收進 `zero` 而沒人知道，程式本身分不出來，只能跟建立前的紀錄比。
+
+- **前**：新版上線（或觸發 `zero` 重建）之前，從有外接碟權限的終端機執行下列指令，用這個 repo 的 `band_check.py` 的 `scan_baseline()` 對兩個 bundle 各讀一次，把建立時間 `created_at` 和 `zero` 清單存到 `state_dir` 以外的 JSON 檔（唯讀外接碟，不寫 `bands.json`）。`CHECKER` 填已審查過的新版那份：還沒合併就填任務 worktree 裡的，合併後才用主 checkout 的；`OUT` 填一個重開機不會清掉的資料夾路徑。若回報有 `unchecked`（沒判到），請重跑直到全部判完。
+
+```sh
+CHECKER="/填已審查新版/macmini/prod-watch/band_check.py"
+OUT="/填一個重開機不會清掉的資料夾/bands-zero-before.json"
+/usr/bin/python3 -I -B - "$CHECKER" "$OUT" <<'PY'
+import json, runpy, sys, time
+from pathlib import Path
+
+mod = runpy.run_path(sys.argv[1])
+if "scan_baseline" not in mod:
+    raise SystemExit("這份 band_check.py 是舊版，沒有 scan_baseline，換成新版的路徑")
+out_path = Path(sys.argv[2])
+bpaths = sys.argv[3:] or list(mod["DEFAULT_BUNDLES"])
+created_at = time.time()
+bundles = {}
+for bpath in bpaths:
+    res = mod["scan_baseline"](bpath)
+    if res["unchecked"]:
+        raise SystemExit(f"{bpath} 有 {len(res['unchecked'])} 段沒判到，請重跑：{res['unchecked'][0]}")
+    bundles[bpath] = res["zero"]
+out_path.parent.mkdir(parents=True, exist_ok=True)
+tmp = out_path.with_suffix(out_path.suffix + ".tmp")
+tmp.write_text(
+    json.dumps({"created_at": created_at, "bundles": bundles}, ensure_ascii=False, indent=2) + "\n",
+    encoding="utf-8",
+)
+tmp.replace(out_path)
+for bpath, zeros in sorted(bundles.items()):
+    print(bpath, "zero=", len(zeros))
+PY
+```
+
+- **後**：等排程自己跑完、`bands.json` 已經寫入 `zero` 之後，執行下列指令算「`bands.json` 的 `zero` 減掉前面那份」。`BEFORE` 填跟前面相同的路徑。腳本會先確認前一份和 `bands.json` 的 bundle 集合一致且都是非空字串清單，並確認每個 bundle 的 `day` 是今天（Asia/Taipei）且 `checked_at` 加 1800 秒晚於前一份的 `created_at`；任何一項不符合就會停下來請你等排程跑完。差集要是空的；不是空的會完整印出每一段，請把那幾段當成寫壞處理：**先不要刪原件**，叫 t8 查是哪個檔。
+  - 注意：前後兩份之間，如果原本有內容的段後來正常被清空，也會出現在差集裡；所以差集代表「要查」，不是「一定壞」。
+
+```sh
+BEFORE="/填一個重開機不會清掉的資料夾/bands-zero-before.json"
+BANDS="$HOME/Library/Logs/jiucai-disk-watch/bands.json"
+/usr/bin/python3 -I -B - "$BEFORE" "$BANDS" <<'PY'
+from datetime import datetime, timedelta, timezone
+import json, math, sys
+from pathlib import Path
+
+before_doc = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+after_doc = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+if not isinstance(before_doc, dict) or not isinstance(after_doc, dict):
+    raise SystemExit("輸入 JSON 格式不對")
+created_at = before_doc.get("created_at")
+if not (isinstance(created_at, (int, float)) and not isinstance(created_at, bool) and math.isfinite(created_at)):
+    raise SystemExit("前一份缺少有效的 created_at，請重跑「前」步驟")
+before = before_doc.get("bundles")
+after = after_doc.get("bundles")
+if (
+    not isinstance(before, dict)
+    or not before
+    or not all(isinstance(k, str) and isinstance(v, list) and all(isinstance(x, str) for x in v) for k, v in before.items())
+):
+    raise SystemExit("前一份的 bundles 不是有效的非空字串清單，請重跑「前」步驟")
+if not isinstance(after, dict) or set(before.keys()) != set(after.keys()):
+    raise SystemExit("前一份與 bands.json 的 bundle 集合不一致，請確認後再比")
+taipei = timezone(timedelta(hours=8))
+today = datetime.now(taipei).date().isoformat()
+extra_total = 0
+for bpath, prev_zeros in sorted(before.items()):
+    entry = after.get(bpath)
+    if not isinstance(entry, dict) or not isinstance(entry.get("zero"), list) or not all(isinstance(x, str) for x in entry["zero"]):
+        raise SystemExit(f"{bpath} 在 bands.json 還沒有完整的 zero 清單，請等排程跑完再比")
+    if entry.get("day") != today:
+        raise SystemExit(f"{bpath} 的 day 不是今天（{entry.get('day')}），請等排程跑完再比")
+    checked_at = entry.get("checked_at")
+    if not (isinstance(checked_at, (int, float)) and not isinstance(checked_at, bool) and math.isfinite(checked_at)):
+        raise SystemExit(f"{bpath} 在 bands.json 還沒有有效的 checked_at，請等排程跑完再比")
+    if checked_at + 1800 <= created_at:
+        raise SystemExit(f"{bpath} 的 checked_at 還早於前一份建立時間，請等排程跑完再比")
+    added = sorted(set(entry["zero"]) - set(prev_zeros))
+    extra_total += len(added)
+    print(bpath, "added=", len(added), added)
+if extra_total:
+    raise SystemExit(f"差集共 {extra_total} 段，請不要刪原件，叫 t8 查是哪個檔")
+print("DIFF_EMPTY_OK")
+PY
+```
 
 ### 步驟一：載入並馬上叫一次（本人答「裝」後才執行）
 
@@ -731,7 +823,7 @@ ls -la "$PLIST" "$SCRIPT" 2>&1 || true
 
 排程第一次由 launchd 以 Python 3.14 存取 `/Volumes/T7 Shield` 時，macOS 螢幕會跳出權限視窗並等待點擊。請本人於 mac-mini 螢幕前（或遠端畫面）按「允許」。
 
-- 若等待點擊期間該輪 30 秒掃描逾時，按完「允許」後可重觸發一次：`launchctl kickstart -k "gui/$(id -u)/local.jcv.prod-watch-bands"`。
+- 若等待點擊期間該輪 90 秒掃描逾時，按完「允許」後可重觸發一次：`launchctl kickstart -k "gui/$(id -u)/local.jcv.prod-watch-bands"`。
 - **換 Python 版本會再跳一次允許**：升級或更換 `ProgramArguments[0]` 指向的 Python 3.14 版本後，需再次於 mac-mini 螢幕前按「允許」。
 
 ### 步驟三：讀回驗證
