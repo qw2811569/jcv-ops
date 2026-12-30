@@ -331,22 +331,70 @@ class CdPullerUnitTests(unittest.TestCase):
         self.assertEqual(r2["repos"][0]["status"], "WAIT_CI")
         self.assertEqual(self.api.github_304s, 1)
 
-        # CI fails -> CI_FAILED and blocked on subsequent ticks with 0 API calls
+        # CI fails -> CI_FAILED, NOT added to blocked_shas, notifies once across multiple red ticks
         self.h.set_ci(sha1, "completed", "failure", etag='"etag-2"')
         r3 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=2))
         self.assertEqual(r3["repos"][0]["status"], "CI_FAILED")
-        calls_before = self.api.github_calls
+        st_after_fail = cd.load_state(self.h.cd_root / "state.json")
+        self.assertNotIn(sha1, st_after_fail["repos"]["qw2811569/demo"].get("blocked_shas", {}))
+        self.assertEqual(len(self.api.telegram_calls), 1)
+        self.assertIn("主線檢查沒過，這版沒裝", self.api.telegram_calls[0]["payload"]["text"].splitlines()[0])
 
-        r4 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=15))
-        self.assertEqual(r4["repos"][0]["status"], "BLOCKED_SHA")
-        self.assertEqual(self.api.github_calls, calls_before)
+        r4 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=10))
+        self.assertEqual(r4["repos"][0]["status"], "CI_FAILED")
+        r5 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=15))
+        self.assertEqual(r5["repos"][0]["status"], "CI_FAILED")
+        self.assertEqual(len(self.api.telegram_calls), 1)
+
+        # Same SHA re-run turns green -> deploys normally
+        self.h.set_ci(sha1, "completed", "success", etag='"etag-3"')
+        r6 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=20))
+        self.assertEqual(r6["repos"][0]["status"], "DEPLOYED")
+        self.assertEqual((self.h.runtime_root / "current").resolve().name, sha1)
 
     def test_blackout_windows_and_budget_boundary(self) -> None:
+        bw_contract = self.h.default_contract(
+            blackout_windows=[
+                {
+                    "kind": "weekly",
+                    "weekdays": ["mon", "tue", "wed", "thu", "fri"],
+                    "start": "15:00",
+                    "end": "23:00",
+                    "reason": "weekday window",
+                },
+                {
+                    "kind": "weekly",
+                    "weekdays": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"],
+                    "start": "00:00",
+                    "end": "00:15",
+                    "reason": "midnight window",
+                },
+                {
+                    "kind": "hourly",
+                    "start_minute": 2,
+                    "end_minute": 8,
+                    "reason": "hourly 02-08",
+                },
+                {
+                    "kind": "hourly",
+                    "start_minute": 32,
+                    "end_minute": 38,
+                    "reason": "hourly 32-38",
+                },
+                {
+                    "kind": "weekly",
+                    "weekdays": ["wed", "fri"],
+                    "start": "13:00",
+                    "end": "22:00",
+                    "reason": "wed/fri window",
+                },
+            ]
+        )
         self.h.commit_and_push(
             {"app/ver.txt": "1", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok"},
-            contract=self.h.default_contract(),
+            contract=bw_contract,
         )
-        # 1) Weekday 15:30 Taipei (Mon 2026-12-07 07:30 UTC) -> inside weekday 15:00-23:00
+        # 1) Weekday 15:30 Taipei (Mon 2026-12-07 07:30 UTC) -> inside contract weekday 15:00-23:00
         mon_1530 = datetime(2026, 12, 7, 7, 30, 0, tzinfo=timezone.utc)
         r_wd = cd.run_once(self.h.registry, now_utc=mon_1530)
         self.assertEqual(r_wd["repos"][0]["status"], "WAIT_WINDOW")
@@ -362,7 +410,7 @@ class CdPullerUnitTests(unittest.TestCase):
         self.assertEqual(cd.run_once(self.h.registry, now_utc=sat_0905)["repos"][0]["status"], "WAIT_WINDOW")
         self.assertEqual(cd.run_once(self.h.registry, now_utc=sat_0935)["repos"][0]["status"], "WAIT_WINDOW")
 
-        # 4) Wed 13:30 Taipei (Wed 2026-12-09 05:30 UTC) -> Podcast release window
+        # 4) Wed 13:30 Taipei (Wed 2026-12-09 05:30 UTC) -> contract wed/fri window
         wed_1330 = datetime(2026, 12, 9, 5, 30, 0, tzinfo=timezone.utc)
         self.assertEqual(cd.run_once(self.h.registry, now_utc=wed_1330)["repos"][0]["status"], "WAIT_WINDOW")
 
@@ -372,19 +420,21 @@ class CdPullerUnitTests(unittest.TestCase):
         self.assertEqual(r_boundary["repos"][0]["status"], "WAIT_WINDOW")
         self.assertIn("即將進入禁止窗", r_boundary["repos"][0]["detail"])
 
-        # 6) External lock file busy -> WAIT_WINDOW
+        # 6) Window passes -> next tick deploys automatically with no human intervention
+        r_after = cd.run_once(self.h.registry, now_utc=SAFE_NOW)
+        self.assertEqual(r_after["repos"][0]["status"], "DEPLOYED")
+
+        # 7) External lock file busy -> WAIT_WINDOW
         lock_file = self.root / "runtime" / "global.lock"
         lock_file.write_text("", encoding="utf-8")
         c_with_lock = self.h.default_contract()
         c_with_lock["components"][0]["lock_files"] = [str(lock_file)]
         self.h.commit_and_push({"app/ver.txt": "2"}, contract=c_with_lock)
+        new_lock_hash = cd.hashlib.sha256((self.h.work / "deploy" / "cd.json").read_bytes()).hexdigest()
+        cd.approve_contract(self.h.registry, "qw2811569/demo", new_lock_hash, now_utc=SAFE_NOW)
         fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o600)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            # Clear manual gate from modifying contract in test by setting approved hash directly
-            state = cd.load_state(self.h.cd_root / "state.json")
-            state["repos"]["qw2811569/demo"].pop("manual_gate_shas", None)
-            cd.atomic_write_json(self.h.cd_root / "state.json", state)
             r_lock = cd.run_once(self.h.registry, now_utc=SAFE_NOW)
             self.assertEqual(r_lock["repos"][0]["status"], "WAIT_WINDOW")
             self.assertIn("外部鎖定忙碌中", r_lock["repos"][0]["detail"])
@@ -447,7 +497,10 @@ class CdPullerUnitTests(unittest.TestCase):
                 self.fail(f"export process {pid} survived timeout")
 
     def test_post_export_blackout_waits_without_failure(self) -> None:
-        sha = self.h.commit_and_push({"app/ver.txt": "1"}, contract=self.h.default_contract())
+        bw_contract = self.h.default_contract(
+            blackout_windows=[{"kind": "hourly", "start_minute": 32, "end_minute": 38, "reason": "hourly 32-38"}]
+        )
+        sha = self.h.commit_and_push({"app/ver.txt": "1"}, contract=bw_contract)
         # 09:29 -> 09:31 Taipei, leaving only 60s before the :32 blackout.
         export = cd.export_clean_source
         with patch.object(cd, "utc_now", return_value=SAFE_NOW + timedelta(minutes=14)) as now:
@@ -563,7 +616,8 @@ class CdPullerUnitTests(unittest.TestCase):
         self.assertEqual(r3["repos"][0]["consecutive_failures"], 2)
         self.assertTrue(r3["repos"][0]["paused"])
         self.assertEqual((self.h.runtime_root / "current").resolve().name, sha1)
-        self.assertIn("[CD 熔斷]", self.api.telegram_calls[-1]["payload"]["text"])
+        self.assertIn("連兩次沒裝成，已自動退回前一版並先停，等人看", self.api.telegram_calls[-1]["payload"]["text"])
+        self.assertIn("cd_puller.py unpause --component svc-main", self.api.telegram_calls[-1]["payload"]["text"])
 
         # v4 good commit blocked while circuit breaker is open
         sha4 = self.h.commit_and_push({"app/ver.txt": "4", "app/activate_mode.txt": "ok", "app/health_mode.txt": "ok"})
@@ -593,7 +647,8 @@ class CdPullerUnitTests(unittest.TestCase):
         self.assertEqual(r2["repos"][0]["status"], "ROLLBACK_FAILED")
         self.assertTrue(r2["repos"][0]["paused"])
         self.assertEqual(r2["repos"][0]["consecutive_failures"], 1)
-        self.assertIn("[CD 熔斷]", self.api.telegram_calls[-1]["payload"]["text"])
+        self.assertIn("沒裝成，也沒退回前一版，已先停，請立刻看", self.api.telegram_calls[-1]["payload"]["text"])
+        self.assertIn("cd_puller.py unpause --component svc-main", self.api.telegram_calls[-1]["payload"]["text"])
 
     def test_path_out_of_bounds_and_symlink_escape_rejected(self) -> None:
         bad_contract = self.h.default_contract()
@@ -636,7 +691,7 @@ class CdPullerUnitTests(unittest.TestCase):
         r2 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=15))
         self.assertEqual(r2["repos"][0]["status"], "MANUAL_GATE")
         self.assertEqual(len(self.api.telegram_calls), tg_before + 1)
-        self.assertIn("[CD 人工閘門]", self.api.telegram_calls[-1]["payload"]["text"])
+        self.assertIn("這版需要人看，先沒裝", self.api.telegram_calls[-1]["payload"]["text"])
         self.assertEqual((self.h.runtime_root / "current").resolve().name, sha1)
 
         # Next tick stays silent and makes 0 API calls
@@ -668,7 +723,7 @@ class CdPullerUnitTests(unittest.TestCase):
         self.assertEqual(r1["repos"][0]["status"], "MANUAL_GATE")
         self.assertIn("requires_human=true", r1["repos"][0]["detail"])
         self.assertEqual(len(self.api.telegram_calls), 1)
-        self.assertIn("[CD 人工閘門]", self.api.telegram_calls[-1]["payload"]["text"])
+        self.assertIn("這版需要人看，先沒裝", self.api.telegram_calls[-1]["payload"]["text"])
         self.assertFalse((self.h.runtime_root / "current").exists())
 
         # Repeat tick on same requires_human SHA does not spam Telegram
@@ -831,19 +886,28 @@ class CdPullerUnitTests(unittest.TestCase):
         self.assertEqual(schema_doc["properties"]["schema"]["const"], "jcv.cd-contract/v1")
         reg_doc = json.loads((HERE / "registry.example.json").read_text(encoding="utf-8"))
         self.assertEqual(vc.validate_registry(reg_doc), [])
+        by_repo = {item["repo"]: item for item in reg_doc["repos"]}
+        self.assertEqual(by_repo["qw2811569/jcv-ops"]["display_name"], "維運")
+        self.assertEqual(by_repo["qw2811569/portfolio-dashboard"]["display_name"], "看板")
+        self.assertEqual(by_repo["qw2811569/jcv-podcast"]["display_name"], "Podcast")
+        self.assertEqual(by_repo["qw2811569/jcv-podcast"]["release_branch"], "release/p3-drive-flow-v3")
+        self.assertEqual(by_repo["qw2811569/jcv-self-media"]["display_name"], "自媒體")
+        self.assertEqual(by_repo["qw2811569/jcv-courses-v2"]["display_name"], "課程")
+        for item in reg_doc["repos"]:
+            self.assertIs(item["enabled"], False)
 
         # Approved Plan B plist is valid XML plist with expected schedule and env
         plist_bytes = (HERE / "local.jcv.cd-puller.plist").read_bytes()
         plist_obj = plistlib.loads(plist_bytes)
         self.assertEqual(plist_obj["Label"], "local.jcv.cd-puller")
-        self.assertEqual(plist_obj["StartInterval"], 900)
+        self.assertEqual(plist_obj["StartInterval"], 300)
         self.assertIs(plist_obj["RunAtLoad"], False)
         self.assertEqual(plist_obj["Nice"], 5)
         self.assertIs(plist_obj["LowPriorityIO"], True)
         self.assertNotIn("KeepAlive", plist_obj)
         prog_args = plist_obj["ProgramArguments"]
         self.assertEqual(prog_args[0], "/Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14")
-        self.assertEqual(prog_args[-2:], ["--budget-sec", "480"])
+        self.assertEqual(prog_args[-2:], ["--budget-sec", "1200"])
         self.assertNotIn("--dry-run", prog_args)
         env_vars = plist_obj["EnvironmentVariables"]
         self.assertEqual(env_vars["npm_config_cache"], "/Volumes/JCV-Projects/runtime/_cd/npm-cache")
@@ -957,6 +1021,14 @@ class CdPullerUnitTests(unittest.TestCase):
         self.assertEqual(statuses[3], "ROLLED_BACK_AND_PAUSED")
         self.assertEqual(statuses[4], "PAUSED_CIRCUIT_OPEN")
         self.assertFalse(out["timeline"][5]["paused"])
+        self.assertEqual(statuses[6], "WAIT_BUSY")
+        self.assertEqual(statuses[7], "WAIT_BUSY")
+        self.assertEqual(statuses[8], "DEPLOYED")
+        self.assertEqual(statuses[9], "CI_FAILED")
+        self.assertEqual(statuses[10], "CI_FAILED")
+        self.assertEqual(statuses[11], "DEPLOYED")
+        ci_fail_titles = [t for t in out["telegram_titles"] if "主線檢查沒過，這版沒裝" in t]
+        self.assertEqual(len(ci_fail_titles), 1)
 
     def test_private_repo_github_token_header_and_no_leak(self) -> None:
         gh_secret = "ghp_FakeSecretTokenForUnitTestOnly12345"
@@ -1169,7 +1241,9 @@ class CdPullerUnitTests(unittest.TestCase):
         self.assertEqual((self.h.runtime_root / "current").resolve().name, sha_mod)
 
         # 4) Finding #5: budget_sec = 30 starting 45s before blackout deploys cleanly
-        c_fast = self.h.default_contract()
+        c_fast = self.h.default_contract(
+            blackout_windows=[{"kind": "hourly", "start_minute": 2, "end_minute": 8, "reason": "hourly 02-08"}]
+        )
         c_fast["components"][0]["budget_sec"] = 30
         self.h.registry["repos"][0].pop("approved_contract_sha256", None)
         sha_fast = self.h.commit_and_push({"app/ver.txt": "5"}, contract=c_fast)
@@ -1262,7 +1336,7 @@ class CdPullerUnitTests(unittest.TestCase):
         r1 = cd.run_once(self.h.registry, now_utc=SAFE_NOW)
         self.assertEqual(r1["repos"][0]["status"], "DEPLOYED")
         self.assertEqual(r1["repos"][0]["skipped_components"][0]["status"], "MANUAL_GATE")
-        gate_alerts_after_r1 = sum(1 for c_call in self.api.telegram_calls if "[CD 人工閘門]" in c_call["payload"]["text"])
+        gate_alerts_after_r1 = sum(1 for c_call in self.api.telegram_calls if "這版需要人看，先沒裝" in c_call["payload"]["text"])
         self.assertEqual(gate_alerts_after_r1, 1)
 
         # Unrelated commit touching only other/** must NOT re-alert svc-main's MANUAL_GATE
@@ -1270,11 +1344,13 @@ class CdPullerUnitTests(unittest.TestCase):
         r2 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(hours=1))
         self.assertEqual(r2["repos"][0]["status"], "DEPLOYED")
         self.assertNotIn("skipped_components", r2["repos"][0])
-        gate_alerts_after_r2 = sum(1 for c_call in self.api.telegram_calls if "[CD 人工閘門]" in c_call["payload"]["text"])
+        gate_alerts_after_r2 = sum(1 for c_call in self.api.telegram_calls if "這版需要人看，先沒裝" in c_call["payload"]["text"])
         self.assertEqual(gate_alerts_after_r2, 1)
 
     def test_pre_activate_blackout_margin_uses_min_phase_timeout_floor(self) -> None:
-        c = self.h.default_contract()
+        c = self.h.default_contract(
+            blackout_windows=[{"kind": "hourly", "start_minute": 2, "end_minute": 8, "reason": "hourly 02-08"}]
+        )
         c["components"][0]["preflight"] = []
         c["components"][0]["budget_sec"] = 4
         sha1 = self.h.commit_and_push(
@@ -1392,9 +1468,20 @@ class CdPullerUnitTests(unittest.TestCase):
         self.assertEqual(cd.load_state(self.h.cd_root / "state.json"), before_state)
 
     def test_ci_green_sha_revalidates_when_ci_cache_overwritten_by_reverted_commit(self) -> None:
+        bw_contract = self.h.default_contract(
+            blackout_windows=[
+                {
+                    "kind": "weekly",
+                    "weekdays": ["mon", "tue", "wed", "thu", "fri"],
+                    "start": "15:00",
+                    "end": "23:00",
+                    "reason": "weekday window",
+                }
+            ]
+        )
         self.h.commit_and_push(
             {"app/ver.txt": "0", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok"},
-            contract=self.h.default_contract(),
+            contract=bw_contract,
         )
         self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW)["repos"][0]["status"], "DEPLOYED")
 
@@ -1417,6 +1504,851 @@ class CdPullerUnitTests(unittest.TestCase):
         r_dep = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(days=7))
         self.assertEqual(r_dep["repos"][0]["status"], "DEPLOYED")
         self.assertEqual((self.h.runtime_root / "current").resolve().name, sha1)
+
+    def test_no_blackout_windows_allows_weekday_wed_and_hourly_05(self) -> None:
+        self.assertIsInstance(cd.DEFAULT_GLOBAL_BLACKOUT_WINDOWS, tuple)
+        self.assertGreater(len(cd.DEFAULT_GLOBAL_BLACKOUT_WINDOWS), 0)
+        for item in cd.DEFAULT_GLOBAL_BLACKOUT_WINDOWS:
+            self.assertIsInstance(item, dict)
+            self.assertEqual(vc.validate_blackout_window(item, label="default_global"), [])
+
+        self.h.commit_and_push(
+            {"app/ver.txt": "1", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok"},
+            contract=self.h.default_contract(),
+        )
+        # Weekday 15:30 Taipei (Mon 2026-12-07 07:30 UTC) -> allowed
+        mon_1530 = datetime(2026, 12, 7, 7, 30, 0, tzinfo=timezone.utc)
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=mon_1530)["repos"][0]["status"], "DEPLOYED")
+
+        # Wed 14:00 Taipei (Wed 2026-12-09 06:00 UTC) -> allowed
+        self.h.commit_and_push({"app/ver.txt": "2"})
+        wed_1400 = datetime(2026, 12, 9, 6, 0, 0, tzinfo=timezone.utc)
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=wed_1400)["repos"][0]["status"], "DEPLOYED")
+
+        # Hourly :05 Taipei (Sat 2026-12-12 09:05 TPE = 01:05 UTC) -> allowed
+        self.h.commit_and_push({"app/ver.txt": "3"})
+        sat_0905 = datetime(2026, 12, 12, 1, 5, 0, tzinfo=timezone.utc)
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=sat_0905)["repos"][0]["status"], "DEPLOYED")
+
+        # Daily 22:20, 23:59, 00:19 Taipei -> WAIT_WINDOW; 00:20 Taipei -> DEPLOYED
+        sha_night = self.h.commit_and_push({"app/ver.txt": "night"})
+        t_2220 = datetime(2026, 12, 12, 14, 20, 0, tzinfo=timezone.utc)  # 22:20 TPE
+        t_2359 = datetime(2026, 12, 12, 15, 59, 0, tzinfo=timezone.utc)  # 23:59 TPE
+        t_0019 = datetime(2026, 12, 12, 16, 19, 0, tzinfo=timezone.utc)  # 00:19 TPE next day
+        t_0020 = datetime(2026, 12, 12, 16, 20, 0, tzinfo=timezone.utc)  # 00:20 TPE next day
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=t_2220)["repos"][0]["status"], "WAIT_WINDOW")
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=t_2359)["repos"][0]["status"], "WAIT_WINDOW")
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=t_0019)["repos"][0]["status"], "WAIT_WINDOW")
+        r_0020 = cd.run_once(self.h.registry, now_utc=t_0020)
+        self.assertEqual(r_0020["repos"][0]["status"], "DEPLOYED")
+        self.assertEqual((self.h.runtime_root / "current").resolve().name, sha_night)
+
+        # Contract WITH blackout window blocks, then auto-deploys once window passes
+        c_bw = self.h.default_contract(
+            blackout_windows=[
+                {"kind": "weekly", "weekdays": ["wed"], "start": "13:00", "end": "15:00", "reason": "wed blackout"}
+            ]
+        )
+        sha4 = self.h.commit_and_push({"app/ver.txt": "4"}, contract=c_bw)
+        new_hash = cd.hashlib.sha256((self.h.work / "deploy" / "cd.json").read_bytes()).hexdigest()
+        cd.approve_contract(self.h.registry, "qw2811569/demo", new_hash, now_utc=wed_1400)
+        r_blocked = cd.run_once(self.h.registry, now_utc=datetime(2026, 12, 16, 6, 0, 0, tzinfo=timezone.utc))
+        self.assertEqual(r_blocked["repos"][0]["status"], "WAIT_WINDOW")
+        r_ok = cd.run_once(self.h.registry, now_utc=datetime(2026, 12, 16, 7, 1, 0, tzinfo=timezone.utc))
+        self.assertEqual(r_ok["repos"][0]["status"], "DEPLOYED")
+        self.assertEqual((self.h.runtime_root / "current").resolve().name, sha4)
+
+    def test_exit_76_wait_human_notifies_once_then_deploys_and_activate_76_fails(self) -> None:
+        self.h.registry["repos"][0]["display_name"] = "看板"
+        pre_counter = self.root / "human_pre_count.txt"
+        prep_counter = self.root / "human_prep_count.txt"
+        act_mode = self.root / "human_act_mode.txt"
+        act_mode.write_text("ok", encoding="utf-8")
+        helper = self.root / "human_helper.py"
+        fake_gh = "ghp_FakeHumanSecretToken88888888888888"
+        helper.write_text(
+            "import os, shutil, sys\n"
+            "from pathlib import Path\n"
+            "action = sys.argv[1]\n"
+            "if action == 'preflight':\n"
+            "    counter = Path(sys.argv[2])\n"
+            "    n = int(counter.read_text()) if counter.exists() else 0\n"
+            "    counter.write_text(str(n + 1))\n"
+            "    if n < 2:\n"
+            f"        print('前置需要人工確認 token={fake_gh}', file=sys.stderr)\n"
+            "        sys.exit(76)\n"
+            "    sys.exit(0)\n"
+            "elif action == 'prepare':\n"
+            "    counter, src, rel = Path(sys.argv[2]), Path(sys.argv[3]), Path(sys.argv[4])\n"
+            "    shutil.copytree(src / 'app', rel / 'app', dirs_exist_ok=True)\n"
+            "    n = int(counter.read_text()) if counter.exists() else 0\n"
+            "    counter.write_text(str(n + 1))\n"
+            "    if n < 3:\n"
+            "        (rel / 'half.txt').write_text('partial')\n"
+            f"        print('建置需要人看 token={SECRET_TOKEN}', file=sys.stderr)\n"
+            "        sys.exit(76)\n"
+            "    sys.exit(0)\n"
+            "elif action == 'activate':\n"
+            "    mode = Path(sys.argv[2]).read_text().strip()\n"
+            "    target, link = Path(sys.argv[3]), Path(sys.argv[4])\n"
+            "    if mode == 'exit_76':\n"
+            "        print('activate returned 76', file=sys.stderr)\n"
+            "        sys.exit(76)\n"
+            "    tmp = link.with_name('.tmp_link')\n"
+            "    if tmp.is_symlink() or tmp.exists(): tmp.unlink()\n"
+            "    os.symlink(str(target), str(tmp))\n"
+            "    os.replace(str(tmp), str(link))\n",
+            encoding="utf-8",
+        )
+        c = self.h.default_contract()
+        c["components"][0]["preflight"] = [[sys.executable, str(helper), "preflight", str(pre_counter)]]
+        c["components"][0]["prepare_release"] = [
+            [sys.executable, str(helper), "prepare", str(prep_counter), "{source_dir}", "{release_dir}"]
+        ]
+        c["components"][0]["activate"] = [
+            [sys.executable, str(helper), "activate", str(act_mode), "{release_dir}", "{current_link}"]
+        ]
+
+        # 1) preflight returns 76 twice -> WAIT_HUMAN, notifies ONCE, then prepare_release returns 76 three times -> same SHA still only notified ONCE
+        sha1 = self.h.commit_and_push(
+            {"app/ver.txt": "1", "app/health_mode.txt": "ok", "app/rollback_mode.txt": "ok"},
+            contract=c,
+            message="feat: wait human",
+        )
+        for idx in range(2):
+            r = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=idx * 5))
+            self.assertEqual(r["repos"][0]["status"], "WAIT_HUMAN")
+            self.assertIn("前置需要人工確認", r["repos"][0]["detail"])
+            self.assertNotIn(fake_gh, r["repos"][0]["detail"])
+            self.assertIn("[REDACTED]", r["repos"][0]["detail"])
+            st = cd.load_state(self.h.cd_root / "state.json")
+            self.assertEqual(st["components"]["svc-main"]["consecutive_failures"], 0)
+            self.assertNotIn(sha1, st["repos"]["qw2811569/demo"].get("blocked_shas", {}))
+            self.assertEqual(len(self.api.telegram_calls), 1)
+        msg_h = self.api.telegram_calls[0]["payload"]["text"]
+        self.assertEqual(msg_h.splitlines()[0], "看板 這版要人看過才裝")
+        self.assertNotIn(fake_gh, msg_h)
+        self.assertIn("[REDACTED]", msg_h)
+        self.assertIn("前置需要人工確認", msg_h)
+        self.assertIn(sha1[:12], msg_h.splitlines()[-1])
+
+        # prepare_release returns 76 three times -> cleans release_dir, no duplicate notification, 0 failures
+        for idx in range(2, 5):
+            r = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=idx * 5))
+            self.assertEqual(r["repos"][0]["status"], "WAIT_HUMAN")
+            self.assertIn("建置需要人看", r["repos"][0]["detail"])
+            self.assertNotIn(SECRET_TOKEN, r["repos"][0]["detail"])
+            self.assertFalse((self.h.runtime_root / "releases" / sha1).exists())
+            st = cd.load_state(self.h.cd_root / "state.json")
+            self.assertEqual(st["components"]["svc-main"]["consecutive_failures"], 0)
+            self.assertEqual(len(self.api.telegram_calls), 1)
+
+        # Next round returns 0 -> deploys automatically with no manual unpause
+        r_ok = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=25))
+        self.assertEqual(r_ok["repos"][0]["status"], "DEPLOYED")
+        self.assertEqual((self.h.runtime_root / "current").resolve().name, sha1)
+
+        # 2) Separate test for prepare_release 76 fresh SHA notifies once immediately
+        self.api.telegram_calls.clear()
+        prep_counter.write_text("0", encoding="utf-8")
+        sha2 = self.h.commit_and_push({"app/ver.txt": "2"}, message="feat: prep human")
+        for idx in range(3):
+            r = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=30 + idx * 5))
+            self.assertEqual(r["repos"][0]["status"], "WAIT_HUMAN")
+            self.assertFalse((self.h.runtime_root / "releases" / sha2).exists())
+            self.assertEqual(len(self.api.telegram_calls), 1)
+        self.assertEqual(self.api.telegram_calls[0]["payload"]["text"].splitlines()[0], "看板 這版要人看過才裝")
+        self.assertIn("建置需要人看", self.api.telegram_calls[0]["payload"]["text"])
+        r_ok2 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=45))
+        self.assertEqual(r_ok2["repos"][0]["status"], "DEPLOYED")
+        self.assertEqual((self.h.runtime_root / "current").resolve().name, sha2)
+
+        # 3) activate returning 76 is STILL treated as failure (rollback path)
+        act_mode.write_text("exit_76", encoding="utf-8")
+        self.h.commit_and_push({"app/ver.txt": "3"}, message="feat: act 76")
+        r_act76 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=50))
+        self.assertEqual(r_act76["repos"][0]["status"], "ROLLED_BACK")
+        self.assertEqual(r_act76["repos"][0]["consecutive_failures"], 1)
+        self.assertEqual((self.h.runtime_root / "current").resolve().name, sha2)
+
+    def test_receipt_releases_before_prune_and_dry_run_would_prune(self) -> None:
+        c = self.h.default_contract()
+        c["components"][0]["keep_releases"] = 3
+        shas = []
+        for idx in range(1, 5):
+            sha = self.h.commit_and_push(
+                {"app/ver.txt": str(idx), "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok"},
+                contract=c if idx == 1 else None,
+            )
+            shas.append(sha)
+            res = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=idx * 5))
+            self.assertEqual(res["repos"][0]["status"], "DEPLOYED")
+            rel_dir = self.h.runtime_root / "releases" / sha
+            ts = 1700000000 + idx * 10
+            os.utime(str(rel_dir), (ts, ts))
+            rec = json.loads(Path(res["repos"][0]["receipt_path"]).read_text(encoding="utf-8"))
+            self.assertIn("releases_before_prune", rec)
+            if idx == 4:
+                self.assertEqual(set(rec["releases_before_prune"]), set(shas))
+                self.assertEqual(rec["pruned_releases"], [shas[0]])
+
+        # Normal order (shas[1] oldest): would_prune == [shas[1]] and real matches dry-run
+        sha5 = self.h.commit_and_push({"app/ver.txt": "5"})
+        dry = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=30), dry_run=True)
+        dry_repo = dry["repos"][0]
+        self.assertEqual(dry_repo["status"], "WOULD_DEPLOY")
+        self.assertIn("would_prune", dry_repo)
+        self.assertEqual(dry_repo["would_prune"], [shas[1]])
+        self.assertNotIn(shas[3], dry_repo["would_prune"])
+        self.assertNotIn(sha5, dry_repo["would_prune"])
+
+        # Even if prev_sha (shas[3]) is artificially oldest, neither prev_sha nor incoming sha appears in would_prune
+        os.utime(str(self.h.runtime_root / "releases" / shas[3]), (1600000000, 1600000000))
+        dry_old_prev = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=32), dry_run=True)["repos"][0]
+        self.assertNotIn(shas[3], dry_old_prev["would_prune"])
+        self.assertNotIn(sha5, dry_old_prev["would_prune"])
+
+        # Actual deploy matches dry-run would_prune exactly
+        real = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=35))
+        self.assertEqual(real["repos"][0]["status"], "DEPLOYED")
+        self.assertEqual(real["repos"][0]["pruned_releases"], dry_old_prev["would_prune"])
+        rec5 = json.loads(Path(real["repos"][0]["receipt_path"]).read_text(encoding="utf-8"))
+        self.assertEqual(set(rec5["releases_before_prune"]), {shas[1], shas[2], shas[3], sha5})
+
+    def test_exit_75_preflight_and_prepare_release_wait_busy_then_deploy(self) -> None:
+        counter_pre = self.root / "busy_pre_count.txt"
+        counter_prep = self.root / "busy_prep_count.txt"
+        busy_helper = self.root / "busy_helper.py"
+        fake_gh = "ghp_FakeBusyTestSecretToken999999999999"
+        busy_helper.write_text(
+            "import shutil, sys\n"
+            "from pathlib import Path\n"
+            "action, counter_path = sys.argv[1], Path(sys.argv[2])\n"
+            "n = int(counter_path.read_text()) if counter_path.exists() else 0\n"
+            "counter_path.write_text(str(n + 1))\n"
+            "if action == 'preflight':\n"
+            "    if n < 2:\n"
+            "        print('first line')\n"
+            f"        print('排程忙碌中 token={fake_gh}', file=sys.stderr)\n"
+            "        sys.exit(75)\n"
+            "    sys.exit(0)\n"
+            "elif action == 'prepare':\n"
+            "    src, rel = Path(sys.argv[3]), Path(sys.argv[4])\n"
+            "    shutil.copytree(src / 'app', rel / 'app', dirs_exist_ok=True)\n"
+            "    if n < 2:\n"
+            "        (rel / 'partial.txt').write_text('half-built')\n"
+            f"        print('寫檔忙碌中 token={SECRET_TOKEN}')\n"
+            "        sys.exit(75)\n"
+            "    sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        c = self.h.default_contract()
+        c["components"][0]["preflight"] = [[sys.executable, str(busy_helper), "preflight", str(counter_pre)]]
+        c["components"][0]["prepare_release"] = [
+            [sys.executable, str(busy_helper), "prepare", str(counter_prep), "{source_dir}", "{release_dir}"]
+        ]
+        sha1 = self.h.commit_and_push(
+            {"app/ver.txt": "1", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok"},
+            contract=c,
+        )
+
+        # Preflight returns 75 twice
+        for idx in range(2):
+            r = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=idx * 5))
+            self.assertEqual(r["repos"][0]["status"], "WAIT_BUSY")
+            self.assertIn("排程忙碌中", r["repos"][0]["detail"])
+            self.assertNotIn(fake_gh, r["repos"][0]["detail"])
+            self.assertIn("[REDACTED]", r["repos"][0]["detail"])
+            st = cd.load_state(self.h.cd_root / "state.json")
+            self.assertEqual(st["components"]["svc-main"]["consecutive_failures"], 0)
+            self.assertNotIn(sha1, st["repos"]["qw2811569/demo"].get("blocked_shas", {}))
+            self.assertEqual(self.api.telegram_calls, [])
+
+        # Next two rounds pass preflight, prepare_release creates release_dir then returns 75 -> cleaned up!
+        for idx in range(2, 4):
+            r = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=idx * 5))
+            self.assertEqual(r["repos"][0]["status"], "WAIT_BUSY")
+            self.assertIn("寫檔忙碌中", r["repos"][0]["detail"])
+            self.assertNotIn(SECRET_TOKEN, r["repos"][0]["detail"])
+            self.assertIn("[REDACTED]", r["repos"][0]["detail"])
+            self.assertFalse((self.h.runtime_root / "releases" / sha1).exists())
+            st = cd.load_state(self.h.cd_root / "state.json")
+            self.assertEqual(st["components"]["svc-main"]["consecutive_failures"], 0)
+            self.assertEqual(self.api.telegram_calls, [])
+
+        # Fifth round succeeds with NO RELEASE_EXISTS_REFUSED
+        r_ok = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=20))
+        self.assertEqual(r_ok["repos"][0]["status"], "DEPLOYED")
+        self.assertEqual((self.h.runtime_root / "current").resolve().name, sha1)
+        self.assertEqual(len(self.api.telegram_calls), 1)
+        self.assertIn("裝好了", self.api.telegram_calls[0]["payload"]["text"].splitlines()[0])
+
+    def test_exit_75_activate_healthy_prev_vs_unhealthy_prev_vs_no_prev_and_half_switched(self) -> None:
+        act_helper = self.root / "act_busy.py"
+        act_helper.write_text(
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            "mode = Path(sys.argv[1]).read_text().strip()\n"
+            "target, link = Path(sys.argv[2]), Path(sys.argv[3])\n"
+            "if mode == 'busy':\n"
+            "    print('切換前排程正在跑', file=sys.stderr)\n"
+            "    sys.exit(75)\n"
+            "elif mode == 'half_switch_busy':\n"
+            "    tmp = link.with_name('.tmp_link')\n"
+            "    if tmp.is_symlink() or tmp.exists(): tmp.unlink()\n"
+            "    os.symlink(str(target), str(tmp))\n"
+            "    os.replace(str(tmp), str(link))\n"
+            "    print('已切換後才回 75', file=sys.stderr)\n"
+            "    sys.exit(75)\n"
+            "elif mode == 'exit_74':\n"
+            "    print('一般錯誤', file=sys.stderr)\n"
+            "    sys.exit(74)\n"
+            "tmp = link.with_name('.tmp_link')\n"
+            "if tmp.is_symlink() or tmp.exists(): tmp.unlink()\n"
+            "os.symlink(str(target), str(tmp))\n"
+            "os.replace(str(tmp), str(link))\n",
+            encoding="utf-8",
+        )
+        mode_file = self.root / "act_mode.txt"
+        mode_file.write_text("ok", encoding="utf-8")
+
+        c = self.h.default_contract()
+        c["components"][0]["activate"] = [
+            [sys.executable, str(act_helper), str(mode_file), "{release_dir}", "{current_link}"]
+        ]
+
+        # 1) No previous release + activate returns 75 -> normal failure (ROLLBACK_FAILED + paused)
+        mode_file.write_text("busy", encoding="utf-8")
+        sha_no_prev = self.h.commit_and_push({"app/ver.txt": "0"}, contract=c)
+        r_no_prev = cd.run_once(self.h.registry, now_utc=SAFE_NOW)
+        self.assertEqual(r_no_prev["repos"][0]["status"], "ROLLBACK_FAILED")
+        self.assertTrue(r_no_prev["repos"][0]["paused"])
+
+        # Reset state for clean baseline v1
+        shutil.rmtree(str(self.h.cd_root), ignore_errors=True)
+        shutil.rmtree(str(self.h.runtime_root), ignore_errors=True)
+        self.api.telegram_calls.clear()
+
+        mode_file.write_text("ok", encoding="utf-8")
+        sha1 = self.h.commit_and_push(
+            {"app/ver.txt": "1", "app/health_mode.txt": "ok", "app/rollback_mode.txt": "ok"},
+        )
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=10))["repos"][0]["status"], "DEPLOYED")
+        self.assertEqual((self.h.runtime_root / "current").resolve().name, sha1)
+
+        # 2) Has healthy prev + activate returns 75 before switching -> WAIT_BUSY, release cleaned, next round deploys
+        mode_file.write_text("busy", encoding="utf-8")
+        sha2 = self.h.commit_and_push({"app/ver.txt": "2"})
+        r_busy = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=20))
+        self.assertEqual(r_busy["repos"][0]["status"], "WAIT_BUSY")
+        self.assertIn("切換前排程正在跑", r_busy["repos"][0]["detail"])
+        self.assertFalse((self.h.runtime_root / "releases" / sha2).exists())
+        self.assertEqual((self.h.runtime_root / "current").resolve().name, sha1)
+        st = cd.load_state(self.h.cd_root / "state.json")
+        self.assertEqual(st["components"]["svc-main"]["consecutive_failures"], 0)
+        mode_file.write_text("ok", encoding="utf-8")
+        r_dep2 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=25))
+        self.assertEqual(r_dep2["repos"][0]["status"], "DEPLOYED")
+        self.assertEqual((self.h.runtime_root / "current").resolve().name, sha2)
+
+        # 3) Has UNHEALTHY prev + activate returns 75 -> rollback path runs; if rollback heals prev -> ROLLED_BACK
+        rb_heal = self.root / "rb_heal.py"
+        rb_heal.write_text(
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            "prev_dir, link = Path(sys.argv[1]), Path(sys.argv[2])\n"
+            "(prev_dir / 'app' / 'health_mode.txt').write_text('ok', encoding='utf-8')\n"
+            "tmp = link.with_name('.tmp_link')\n"
+            "if tmp.is_symlink() or tmp.exists(): tmp.unlink()\n"
+            "os.symlink(str(prev_dir), str(tmp))\n"
+            "os.replace(str(tmp), str(link))\n",
+            encoding="utf-8",
+        )
+        c_heal = self.h.default_contract()
+        c_heal["components"][0]["activate"] = [
+            [sys.executable, str(act_helper), str(mode_file), "{release_dir}", "{current_link}"]
+        ]
+        c_heal["components"][0]["rollback"] = [
+            [sys.executable, str(rb_heal), "{prev_release_dir}", "{current_link}"]
+        ]
+        (self.h.runtime_root / "releases" / sha2 / "app" / "health_mode.txt").write_text("fail", encoding="utf-8")
+        mode_file.write_text("busy", encoding="utf-8")
+        sha3 = self.h.commit_and_push({"app/ver.txt": "3"}, contract=c_heal)
+        new_heal_hash = cd.hashlib.sha256((self.h.work / "deploy" / "cd.json").read_bytes()).hexdigest()
+        cd.approve_contract(self.h.registry, "qw2811569/demo", new_heal_hash, now_utc=SAFE_NOW + timedelta(minutes=29))
+        r_unhealthy = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=30))
+        self.assertEqual(r_unhealthy["repos"][0]["status"], "ROLLED_BACK")
+        self.assertEqual(r_unhealthy["repos"][0]["consecutive_failures"], 1)
+        self.assertEqual((self.h.runtime_root / "current").resolve().name, sha2)
+
+        # Reset failure count & prev health for next case
+        (self.h.runtime_root / "releases" / sha2 / "app" / "health_mode.txt").write_text("ok", encoding="utf-8")
+        st = cd.load_state(self.h.cd_root / "state.json")
+        st["components"]["svc-main"]["consecutive_failures"] = 0
+        cd.atomic_write_json(self.h.cd_root / "state.json", st)
+
+        # 3b) Has UNHEALTHY prev that stays unhealthy after rollback -> ROLLBACK_FAILED + paused
+        c_unhealed = self.h.default_contract()
+        c_unhealed["components"][0]["activate"] = [
+            [sys.executable, str(act_helper), str(mode_file), "{release_dir}", "{current_link}"]
+        ]
+        (self.h.runtime_root / "releases" / sha2 / "app" / "health_mode.txt").write_text("fail", encoding="utf-8")
+        mode_file.write_text("busy", encoding="utf-8")
+        self.h.commit_and_push({"app/ver.txt": "3b"}, contract=c_unhealed)
+        new_unhealed_hash = cd.hashlib.sha256((self.h.work / "deploy" / "cd.json").read_bytes()).hexdigest()
+        cd.approve_contract(self.h.registry, "qw2811569/demo", new_unhealed_hash, now_utc=SAFE_NOW + timedelta(minutes=32))
+        r_unhealed = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=33))
+        self.assertEqual(r_unhealed["repos"][0]["status"], "ROLLBACK_FAILED")
+        self.assertTrue(r_unhealed["repos"][0]["paused"])
+        (self.h.runtime_root / "releases" / sha2 / "app" / "health_mode.txt").write_text("ok", encoding="utf-8")
+        cd.unpause_component(self.h.registry, "svc-main", now_utc=SAFE_NOW + timedelta(minutes=34))
+
+        # 4) activate switched current to new release THEN returned 75 -> MUST rollback, NOT treat as busy
+        mode_file.write_text("half_switch_busy", encoding="utf-8")
+        sha4 = self.h.commit_and_push({"app/ver.txt": "4", "app/health_mode.txt": "ok"})
+        r_half = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=35))
+        self.assertEqual(r_half["repos"][0]["status"], "ROLLED_BACK")
+        self.assertEqual((self.h.runtime_root / "current").resolve().name, sha2)
+
+        # 5) Other non-zero exit code (74) still counts as failure
+        mode_file.write_text("exit_74", encoding="utf-8")
+        self.h.commit_and_push({"app/ver.txt": "5"})
+        r_74 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=40))
+        self.assertEqual(r_74["repos"][0]["status"], "ROLLED_BACK_AND_PAUSED")
+        self.assertTrue(r_74["repos"][0]["paused"])
+        self.assertNotEqual(sha_no_prev, sha4)
+        self.assertNotEqual(sha3, sha4)
+
+    def test_long_wait_60m_notifies_once_excluding_blackout_and_resets_on_new_sha(self) -> None:
+        self.h.registry["repos"][0]["display_name"] = "看板"
+        c = self.h.default_contract(
+            blackout_windows=[
+                {
+                    "kind": "weekly",
+                    "weekdays": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"],
+                    "start": "15:00",
+                    "end": "17:00",
+                    "reason": "afternoon blackout",
+                }
+            ]
+        )
+        # WAIT_CI: start 14:30 TPE (06:30 UTC), blackout 15:00-17:00 TPE
+        sha1 = self.h.commit_and_push({"app/ver.txt": "1"}, contract=c, mark_green=False, message="feat: wait ci")
+        self.h.set_ci(sha1, "in_progress", None)
+        t0 = datetime(2026, 12, 12, 6, 30, 0, tzinfo=timezone.utc)  # 14:30 TPE
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=t0)["repos"][0]["status"], "WAIT_CI")
+        self.assertEqual(self.api.telegram_calls, [])
+
+        # 15:30 TPE -> 30 non-blackout minutes
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=t0 + timedelta(minutes=60))["repos"][0]["status"], "WAIT_CI")
+        self.assertEqual(self.api.telegram_calls, [])
+
+        # 16:30 TPE -> still 30 non-blackout minutes
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=t0 + timedelta(minutes=120))["repos"][0]["status"], "WAIT_CI")
+        self.assertEqual(self.api.telegram_calls, [])
+
+        # 17:20 TPE -> 50 non-blackout minutes (still < 60)
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=t0 + timedelta(minutes=170))["repos"][0]["status"], "WAIT_CI")
+        self.assertEqual(self.api.telegram_calls, [])
+
+        # 17:30 TPE -> 60 non-blackout minutes -> notifies ONCE
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=t0 + timedelta(minutes=180))["repos"][0]["status"], "WAIT_CI")
+        self.assertEqual(len(self.api.telegram_calls), 1)
+        msg = self.api.telegram_calls[0]["payload"]["text"]
+        self.assertIn("看板 這版等超過 60 分鐘還沒裝", msg.splitlines()[0])
+        self.assertIn("ci/test", msg)
+        self.assertIn(sha1[:12], msg.splitlines()[-1])
+
+        # 17:40 TPE -> no duplicate notification
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=t0 + timedelta(minutes=190))["repos"][0]["status"], "WAIT_CI")
+        self.assertEqual(len(self.api.telegram_calls), 1)
+
+        # New SHA resets timer
+        sha2 = self.h.commit_and_push({"app/ver.txt": "2"}, mark_green=False, message="feat: new sha")
+        self.h.set_ci(sha2, "in_progress", None)
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=t0 + timedelta(minutes=195))["repos"][0]["status"], "WAIT_CI")
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=t0 + timedelta(minutes=230))["repos"][0]["status"], "WAIT_CI")
+        self.assertEqual(len(self.api.telegram_calls), 1)
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=t0 + timedelta(minutes=255))["repos"][0]["status"], "WAIT_CI")
+        self.assertEqual(len(self.api.telegram_calls), 2)
+
+        # WAIT_BUSY: 60 non-blackout minutes across blackout notifies once
+        self.api.telegram_calls.clear()
+        always_busy = self.root / "always_busy.py"
+        always_busy.write_text("import sys; print('job running', file=sys.stderr); sys.exit(75)\n", encoding="utf-8")
+        c_busy = self.h.default_contract(
+            blackout_windows=[
+                {
+                    "kind": "weekly",
+                    "weekdays": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"],
+                    "start": "15:00",
+                    "end": "17:00",
+                    "reason": "afternoon blackout",
+                }
+            ]
+        )
+        c_busy["components"][0]["preflight"] = [[sys.executable, str(always_busy)]]
+        sha3 = self.h.commit_and_push({"app/ver.txt": "3"}, contract=c_busy, message="feat: busy wait")
+        new_hash = cd.hashlib.sha256((self.h.work / "deploy" / "cd.json").read_bytes()).hexdigest()
+        cd.approve_contract(self.h.registry, "qw2811569/demo", new_hash, now_utc=t0)
+        t_busy = datetime(2026, 12, 13, 6, 30, 0, tzinfo=timezone.utc)  # next day 14:30 TPE
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=t_busy)["repos"][0]["status"], "WAIT_BUSY")
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=t_busy + timedelta(minutes=60))["repos"][0]["status"], "WAIT_WINDOW")
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=t_busy + timedelta(minutes=170))["repos"][0]["status"], "WAIT_BUSY")
+        self.assertEqual(self.api.telegram_calls, [])
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=t_busy + timedelta(minutes=180))["repos"][0]["status"], "WAIT_BUSY")
+        self.assertEqual(len(self.api.telegram_calls), 1)
+        busy_msg = self.api.telegram_calls[0]["payload"]["text"]
+        self.assertIn("看板 這版等超過 60 分鐘還沒裝", busy_msg.splitlines()[0])
+        self.assertIn("job running", busy_msg)
+        self.assertIn(sha3[:12], busy_msg.splitlines()[-1])
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=t_busy + timedelta(minutes=190))["repos"][0]["status"], "WAIT_BUSY")
+        self.assertEqual(len(self.api.telegram_calls), 1)
+
+    def test_plain_language_notifications_commit_titles_redaction_and_fallback(self) -> None:
+        self.h.registry["repos"][0]["display_name"] = "看板"
+        sha1 = self.h.commit_and_push(
+            {"app/ver.txt": "1", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok"},
+            contract=self.h.default_contract(),
+            message="initial deploy",
+        )
+        r1 = cd.run_once(self.h.registry, now_utc=SAFE_NOW)
+        self.assertEqual(r1["repos"][0]["status"], "DEPLOYED")
+        msg1 = self.api.telegram_calls[-1]["payload"]["text"]
+        self.assertEqual(msg1.splitlines()[0], "看板 裝好了")
+        self.assertIn("這次改了什麼：", msg1)
+        self.assertIn("initial deploy", msg1)
+        self.assertNotIn("確認兩輪自然排程正常", msg1)
+        self.assertIn(sha1[:12], msg1.splitlines()[-1])
+        rec1 = json.loads(Path(r1["repos"][0]["receipt_path"]).read_text(encoding="utf-8"))
+        self.assertEqual(rec1["natural_acceptance"], ["確認兩輪自然排程正常"])
+
+        # Push 7 commits between sha1 and sha2; newest 5 include fake secret, control char, and >80 char title
+        long_title = "長標題" + ("甲" * 90)
+        titles = [
+            "commit-1 overflow",
+            "commit-2 overflow",
+            "commit-3 normal",
+            "commit-4 normal",
+            long_title,
+            "commit-6\x07\x1b[31mctrl",
+            f"commit-7 token={SECRET_TOKEN}",
+        ]
+        sha2 = sha1
+        for idx, title in enumerate(titles, 1):
+            sha2 = self.h.commit_and_push(
+                {"app/ver.txt": f"2.{idx}", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok"},
+                message=title,
+                mark_green=(idx == len(titles)),
+            )
+        r2 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=10))
+        self.assertEqual(r2["repos"][0]["status"], "DEPLOYED")
+        msg2 = self.api.telegram_calls[-1]["payload"]["text"]
+        self.assertEqual(msg2.splitlines()[0], "看板 裝好了")
+        self.assertNotIn(SECRET_TOKEN, msg2)
+        self.assertIn("[REDACTED]", msg2)
+        self.assertNotIn("\x07", msg2)
+        self.assertNotIn("\x1b", msg2)
+        self.assertIn("還有 2 筆", msg2)
+        self.assertIn(sha2[:12], msg2.splitlines()[-1])
+        self.assertIn(sha1[:12], msg2.splitlines()[-1])
+        bullet_lines = [ln for ln in msg2.splitlines() if ln.startswith("- ")]
+        self.assertEqual(len(bullet_lines), 5)
+        for bl in bullet_lines:
+            self.assertLessEqual(len(bl) - 2, 80)
+
+        # Fallback when commit titles cannot be read: still DEPLOYED!
+        sha3 = self.h.commit_and_push({"app/ver.txt": "3"}, message="should not break")
+        with patch.object(cd, "git_commit_subjects", return_value=None):
+            r3 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=20))
+        self.assertEqual(r3["repos"][0]["status"], "DEPLOYED")
+        msg3 = self.api.telegram_calls[-1]["payload"]["text"]
+        self.assertIn("這次改了什麼：讀不到", msg3)
+
+        # Rolled back message
+        sha4 = self.h.commit_and_push({"app/ver.txt": "4", "app/health_mode.txt": "fail"}, message="bad hc v4")
+        r4 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=30))
+        self.assertEqual(r4["repos"][0]["status"], "ROLLED_BACK")
+        msg4 = self.api.telegram_calls[-1]["payload"]["text"]
+        self.assertEqual(msg4.splitlines()[0], "看板 沒裝成，已自動退回前一版，現在照舊能用")
+        self.assertIn("原因：", msg4)
+        self.assertIn("bad hc v4", msg4)
+        self.assertIn(sha4[:12], msg4.splitlines()[-1])
+        self.assertIn(sha3[:12], msg4.splitlines()[-1])
+
+        # Second failure pauses
+        sha5 = self.h.commit_and_push({"app/ver.txt": "5", "app/health_mode.txt": "fail"}, message="bad hc v5")
+        r5 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=40))
+        self.assertEqual(r5["repos"][0]["status"], "ROLLED_BACK_AND_PAUSED")
+        msg5 = self.api.telegram_calls[-1]["payload"]["text"]
+        self.assertEqual(msg5.splitlines()[0], "看板 連兩次沒裝成，已自動退回前一版並先停，等人看")
+        self.assertIn("解除停用指令：cd_puller.py unpause --component svc-main", msg5)
+
+        # Missing display_name falls back to repo name
+        text_no_name = cd.format_cd_telegram(
+            outcome="CI_FAILED",
+            repo="qw2811569/demo",
+            component="svc-main",
+            sha=sha5,
+            prev_sha=sha3,
+            detail="ci/test failed",
+            receipt_path=None,
+            commit_subjects=["fix something"],
+        )
+        self.assertEqual(text_no_name.splitlines()[0], "qw2811569/demo 主線檢查沒過，這版沒裝")
+
+    def test_adopt_all_rejections_idempotent_and_apply_then_no_change(self) -> None:
+        sha1 = self.h.commit_and_push(
+            {"app/ver.txt": "1", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok"},
+            contract=self.h.default_contract(),
+        )
+        sha2 = "b" * 40
+        rel_dir = self.h.runtime_root / "releases" / sha1
+        rel_dir.mkdir(parents=True, exist_ok=True)
+        (rel_dir / "marker.txt").write_text("live\n", encoding="utf-8")
+        cur_link = self.h.runtime_root / "current"
+        os.symlink(str(rel_dir), str(cur_link))
+
+        # Disable repo in registry for adopt
+        reg = json.loads(json.dumps(self.h.registry))
+        reg["repos"][0]["enabled"] = False
+        self.h.cd_root.mkdir(parents=True, exist_ok=True)
+        state_path = self.h.cd_root / "state.json"
+        initial_state = {
+            "schema": "jcv.cd-state/v1",
+            "updated_at_utc": "2026-12-01T00:00:00+00:00",
+            "repos": {},
+            "components": {},
+        }
+        cd.atomic_write_json(state_path, initial_state, mode=0o600)
+        orig_bytes = state_path.read_bytes()
+
+        def _assert_rejected(call_reg, repo, comp, sha, expected_code, **kw):
+            with self.assertRaises(cd.CdError) as ctx:
+                cd.adopt_component(call_reg, repo=repo, component_id=comp, sha=sha, apply=True, **kw)
+            self.assertEqual(ctx.exception.code, expected_code, ctx.exception.detail)
+            self.assertEqual(state_path.read_bytes(), orig_bytes)
+
+        # 1) repo not in registry
+        _assert_rejected(reg, "qw2811569/missing", "svc-main", sha1, "REPO_NOT_FOUND")
+
+        # 2) repo enabled is True (and omitted defaults to True)
+        reg_enabled = json.loads(json.dumps(reg))
+        reg_enabled["repos"][0]["enabled"] = True
+        _assert_rejected(reg_enabled, "qw2811569/demo", "svc-main", sha1, "REPO_ENABLED")
+        reg_omitted = json.loads(json.dumps(reg))
+        reg_omitted["repos"][0].pop("enabled", None)
+        _assert_rejected(reg_omitted, "qw2811569/demo", "svc-main", sha1, "REPO_ENABLED")
+
+        # 3) cd.lock held by another process
+        lock = cd.GlobalCdLock(self.h.cd_root / "cd.lock")
+        self.assertTrue(lock.acquire())
+        try:
+            _assert_rejected(reg, "qw2811569/demo", "svc-main", sha1, "LOCK_BUSY")
+        finally:
+            lock.release()
+
+        # 4) current missing
+        cur_link.unlink()
+        _assert_rejected(reg, "qw2811569/demo", "svc-main", sha1, "CURRENT_NOT_FOUND")
+
+        # 5) current is a regular directory, not a symlink
+        cur_link.mkdir()
+        _assert_rejected(reg, "qw2811569/demo", "svc-main", sha1, "CURRENT_NOT_SYMLINK")
+        cur_link.rmdir()
+
+        # 6) current points outside allowed_runtime_roots
+        outside_rel = self.root / "outside" / "releases" / sha1
+        outside_rel.mkdir(parents=True)
+        os.symlink(str(outside_rel), str(cur_link))
+        _assert_rejected(reg, "qw2811569/demo", "svc-main", sha1, "PATH_OUT_OF_BOUNDS")
+        cur_link.unlink()
+
+        # 7) current does not point to .../releases/<sha>
+        wrong_dir = self.h.runtime_root / "other" / sha1
+        wrong_dir.mkdir(parents=True)
+        os.symlink(str(wrong_dir), str(cur_link))
+        _assert_rejected(reg, "qw2811569/demo", "svc-main", sha1, "INVALID_RELEASE_TARGET")
+        cur_link.unlink()
+        os.symlink(str(rel_dir), str(cur_link))
+        _assert_rejected(reg, "qw2811569/demo", "svc-main", sha2, "INVALID_RELEASE_TARGET")
+
+        # 8) releases/<S> does not exist (dangling symlink)
+        cur_link.unlink()
+        missing_rel = self.h.runtime_root / "releases" / sha2
+        os.symlink(str(missing_rel), str(cur_link))
+        _assert_rejected(reg, "qw2811569/demo", "svc-main", sha2, "RELEASE_DIR_INVALID")
+
+        # 9) releases/<S> is itself a symlink
+        cur_link.unlink()
+        real_store = self.h.runtime_root / "real_store"
+        real_store.mkdir()
+        os.symlink(str(real_store), str(missing_rel))
+        os.symlink(str(missing_rel), str(cur_link))
+        _assert_rejected(reg, "qw2811569/demo", "svc-main", sha2, "UNSAFE_SYMLINK")
+        cur_link.unlink()
+        missing_rel.unlink()
+        os.symlink(str(rel_dir), str(cur_link))
+
+        # 10) component already registered with different SHA
+        diff_state = json.loads(json.dumps(initial_state))
+        diff_state["components"]["svc-main"] = {"repo": "qw2811569/demo", "current_sha": sha2}
+        cd.atomic_write_json(state_path, diff_state, mode=0o600)
+        diff_bytes = state_path.read_bytes()
+        with self.assertRaises(cd.CdError) as ctx_diff:
+            cd.adopt_component(reg, repo="qw2811569/demo", component_id="svc-main", sha=sha1, apply=True)
+        self.assertEqual(ctx_diff.exception.code, "COMPONENT_ALREADY_REGISTERED")
+        self.assertEqual(state_path.read_bytes(), diff_bytes)
+
+        # 11) component id owned by another repo
+        col_state = json.loads(json.dumps(initial_state))
+        col_state["components"]["svc-main"] = {"repo": "qw2811569/other", "current_sha": sha1}
+        cd.atomic_write_json(state_path, col_state, mode=0o600)
+        col_bytes = state_path.read_bytes()
+        with self.assertRaises(cd.CdError) as ctx_col:
+            cd.adopt_component(reg, repo="qw2811569/demo", component_id="svc-main", sha=sha1, apply=True)
+        self.assertEqual(ctx_col.exception.code, "COMPONENT_ID_COLLISION")
+        self.assertEqual(state_path.read_bytes(), col_bytes)
+
+        # Restore clean initial state
+        cd.atomic_write_json(state_path, initial_state, mode=0o600)
+        orig_bytes = state_path.read_bytes()
+
+        # Preview (no --apply): prints plan, changes nothing, creates no backup
+        preview = cd.adopt_component(reg, repo="qw2811569/demo", component_id="svc-main", sha=sha1, apply=False)
+        self.assertEqual(preview["status"], "WOULD_ADOPT")
+        self.assertFalse(preview["applied"])
+        self.assertEqual(state_path.read_bytes(), orig_bytes)
+        self.assertEqual(list(self.h.cd_root.glob("state.json.pre-adopt.*")), [])
+
+        # Apply without --only-component: creates 0600 backup, sets components[C].current_sha only
+        res_apply = cd.adopt_component(
+            reg,
+            repo="qw2811569/demo",
+            component_id="svc-main",
+            sha=sha1,
+            apply=True,
+            only_component=False,
+            now_utc=SAFE_NOW,
+        )
+        self.assertEqual(res_apply["status"], "ADOPTED")
+        backups = list(self.h.cd_root.glob("state.json.pre-adopt.*"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_bytes(), orig_bytes)
+        self.assertEqual(backups[0].stat().st_mode & 0o777, 0o600)
+        st_after = cd.load_state(state_path)
+        self.assertEqual(st_after["components"]["svc-main"]["current_sha"], sha1)
+        self.assertIsNone(st_after["repos"].get("qw2811569/demo", {}).get("last_completed_sha"))
+
+        # Idempotent re-adopt of same SHA -> ALREADY_ADOPTED, bytes unchanged
+        after_bytes = state_path.read_bytes()
+        res_dup = cd.adopt_component(reg, repo="qw2811569/demo", component_id="svc-main", sha=sha1, apply=True)
+        self.assertEqual(res_dup["status"], "ALREADY_ADOPTED")
+        self.assertIn("已經登記", res_dup["message"])
+        self.assertEqual(state_path.read_bytes(), after_bytes)
+
+        # Reset and apply WITH --only-component via CLI, then enable repo and run_once -> NO_CHANGE (0 API calls)
+        cd.atomic_write_json(state_path, initial_state, mode=0o600)
+        reg_path = self.root / "adopt_reg.json"
+        reg_path.write_text(json.dumps(reg), encoding="utf-8")
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                str(HERE / "cd_puller.py"),
+                "adopt",
+                "--registry",
+                str(reg_path),
+                "--repo",
+                "qw2811569/demo",
+                "--component",
+                "svc-main",
+                "--sha",
+                sha1,
+                "--only-component",
+                "--apply",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        st_only = cd.load_state(state_path)
+        self.assertEqual(st_only["components"]["svc-main"]["current_sha"], sha1)
+        self.assertEqual(st_only["repos"]["qw2811569/demo"]["last_completed_sha"], sha1)
+
+        reg["repos"][0]["enabled"] = True
+        calls_before = self.api.github_calls
+        r_nc = cd.run_once(reg, now_utc=SAFE_NOW + timedelta(minutes=5))
+        self.assertEqual(r_nc["repos"][0]["status"], "NO_CHANGE")
+        self.assertEqual(r_nc["api_calls"], 0)
+        self.assertEqual(self.api.github_calls, calls_before)
+
+    def test_state_json_backward_and_forward_compatibility(self) -> None:
+        # Simulate state.json produced by the previous engine version (referencing a real previous commit)
+        old_sha = self.h.commit_and_push(
+            {"app/ver.txt": "0", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok"},
+            contract=self.h.default_contract(),
+            mark_green=True,
+        )
+        self.h.cd_root.mkdir(parents=True, exist_ok=True)
+        state_path = self.h.cd_root / "state.json"
+        old_state = {
+            "schema": "jcv.cd-state/v1",
+            "updated_at_utc": "2026-12-10T01:00:00+00:00",
+            "repos": {
+                "qw2811569/demo": {
+                    "last_completed_sha": None,
+                    "ci_green_sha": None,
+                    "approved_contract_sha256": None,
+                    "ci_cache": {},
+                    "blocked_shas": {},
+                    "manual_gate_shas": {},
+                }
+            },
+            "components": {
+                "svc-main": {
+                    "repo": "qw2811569/demo",
+                    "current_sha": old_sha,
+                    "prev_sha": None,
+                    "consecutive_failures": 0,
+                    "paused": False,
+                    "pause_reason": None,
+                    "paused_at_utc": None,
+                    "last_receipt": None,
+                }
+            },
+        }
+        cd.atomic_write_json(state_path, old_state, mode=0o600)
+
+        # Run new engine through WAIT_CI -> CI_FAILED -> DEPLOYED
+        sha1 = self.h.commit_and_push(
+            {"app/ver.txt": "1", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok"},
+            contract=self.h.default_contract(),
+            mark_green=False,
+        )
+        self.h.set_ci(sha1, "in_progress", None, etag='"compat-1"')
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW)["repos"][0]["status"], "WAIT_CI")
+        self.h.set_ci(sha1, "completed", "failure", etag='"compat-2"')
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=5))["repos"][0]["status"], "CI_FAILED")
+        self.h.set_ci(sha1, "completed", "success", etag='"compat-3"')
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=10))["repos"][0]["status"], "DEPLOYED")
+
+        # Validate new state.json using the old engine's expected keys and types
+        new_state = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(new_state["schema"], "jcv.cd-state/v1")
+        self.assertIsInstance(new_state["updated_at_utc"], str)
+        for k in ("last_completed_sha", "ci_green_sha", "approved_contract_sha256", "ci_cache", "blocked_shas", "manual_gate_shas"):
+            self.assertIn(k, new_state["repos"]["qw2811569/demo"])
+        self.assertIsInstance(new_state["repos"]["qw2811569/demo"]["blocked_shas"], dict)
+        self.assertIsInstance(new_state["repos"]["qw2811569/demo"]["manual_gate_shas"], dict)
+        comp = new_state["components"]["svc-main"]
+        for k in ("repo", "current_sha", "prev_sha", "consecutive_failures", "paused", "pause_reason", "paused_at_utc", "last_receipt"):
+            self.assertIn(k, comp)
+        self.assertEqual(comp["current_sha"], sha1)
+        self.assertEqual(comp["prev_sha"], old_sha)
+        self.assertIs(comp["paused"], False)
+        self.assertIsInstance(comp["consecutive_failures"], int)
 
 
 if __name__ == "__main__":

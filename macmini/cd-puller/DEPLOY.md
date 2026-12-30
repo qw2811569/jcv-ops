@@ -223,7 +223,7 @@ launchctl print "gui/$UID_NUM/com.jiucai.mac-disk-watch" | grep -E 'state =|runs
 
 > **提醒**：
 > 1. `local.jcv.cd-puller.plist` **不含 `--dry-run` 旗標**；載入後只要 `/Volumes/JCV-Projects/runtime/_cd/registry.json` 中有 repo 設為 `enabled: true`，就會進入正式換版。載入前請先核對 `registry.json` 啟用清單並手動跑一次 `--dry-run` 確認。
-> 2. `RunAtLoad` 為 `false`，因此第一輪會在載入後約 **900 秒**才觸發。
+> 2. `RunAtLoad` 為 `false`，因此第一輪會在載入後約 **300 秒**才觸發。排程每 **300 秒（5 分鐘）**跑一次，單輪 `--budget-sec` 上限為 **1200 秒**（元件自己的 `budget_sec` 照舊是該元件的上限）。
 
 ```sh
 OPS_REPO=/Volumes/JCV-Projects/app/jcv-ops
@@ -274,6 +274,43 @@ launchctl bootstrap "gui/$UID_NUM" "$PLIST"
 
 ## 七、日常維運與緊急處置
 
+- **禁止時段規則**：`DEFAULT_GLOBAL_BLACKOUT_WINDOWS` 只留一條：**每天 22:20–00:20（夜間結算，跨午夜）**（保留名稱與非空 tuple 型別供外部安裝程式檢查）。平日 15:00–23:00、00:00–00:15、週三週五 13:00–22:00、每小時兩段皆已移除，改由各庫 `deploy/cd.json` 頂層與元件層的 `blackout_windows` 自行宣告。`evaluate_blackout` 演算法不變。
+- **「正在忙」結束碼 75（`WAIT_BUSY`）與「要人看過才裝」結束碼 76（`WAIT_HUMAN`）約定**：
+  - `preflight`、`prepare_release` 任一步回結束碼 `75`：代表現在有排程在忙、等一下再試。引擎不將該版寫入 `blocked_shas`、不計連敗次數、不發失敗通知，清掉這次建立的 `release_dir`（若存在且非捷徑），回報 `WAIT_BUSY`（`detail` 附該步最後一行輸出，照舊遮掉憑證），下一輪重試。
+  - `preflight`、`prepare_release` 任一步回結束碼 `76`：代表要人看過才裝。不封鎖、不計連敗、清掉 `release_dir`、下一輪重試，狀態叫 `WAIT_HUMAN`，同一版**立即通知一次**（寫明最後一行輸出在等什麼）；人處理完讓那一步回 `0` 就自動接著裝。`activate` 回 `76` 照舊算失敗。
+  - `activate` 回 `75`：若沒有前一版，照失敗流程走；若有前一版且 `current` 尚未切到新版，先用前一版跑一次 `healthcheck`，過了就當成忙（清掉新 `release_dir`、不計失敗），沒過或 `current` 已切過去就照退回流程走。
+  - 其他非 0 結束碼照舊算失敗。
+- **清舊版紀錄與預覽**：收據在刪舊版前會多記一欄 `releases_before_prune`（當時全部 release 名稱）；`run --dry-run` 遇到 `WOULD_DEPLOY` 時會多印 `would_prune`（裝完會刪掉哪些舊版，前一版與這次要裝的不會在裡面）。
+- **主線檢查沒過與久等通知**：
+  - GitHub 檢查沒過不再寫進 `blocked_shas`，每輪重看；同一版重跑變綠後照常往下裝。同一版的「檢查沒過」只通知一次。
+  - 同一版連續 `WAIT_CI` 或 `WAIT_BUSY` 滿 **60 分鐘**（扣除禁止時段裡的時間）會通知一次，寫明目前在等什麼；換新的一版就重新計時。
+- **白話通知格式**：
+  - 通知第一行寫庫名（來自 `registry.json` 的 `display_name`，沒有就退回 repo 名）和結果，例如：
+    - `看板 裝好了`
+    - `看板 沒裝成，已自動退回前一版，現在照舊能用`
+    - `看板 連兩次沒裝成，已自動退回前一版並先停，等人看`
+    - `Podcast 主線檢查沒過，這版沒裝`
+    - `看板 這版等超過 60 分鐘還沒裝`
+  - 接著列出這次改了什麼（前一版到這一版主線上的 commit 標題，最多 5 行，超過顯示「還有 N 筆」；每行最多 80 字、去除控制字元並遮掉憑證；讀不到時寫「這次改了什麼：讀不到」，不會因此讓換版失敗）。
+  - 退回／失敗／停掉／要人看／檢查沒過會寫原因；停掉會保留 `unpause` 指令；最後一行放短版號和前一版短版號。`natural_acceptance` 只留在收據 JSON，不放通知。
+- **首次登記（`adopt` 子指令）**：
+  取代手改 `state.json`。不加 `--apply` 只印預計會改什麼；全部安全檢查通過才會備份並寫入：
+  ```sh
+  # 先預覽（不改 state.json）
+  /Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14 -I /Volumes/JCV-Projects/runtime/jcv-ops/cd-puller/current/cd_puller.py adopt \
+    --repo <owner/name> --component <component_id> --sha <40_hex_sha> \
+    --only-component --registry /Volumes/JCV-Projects/runtime/_cd/registry.json
+
+  # 確認無誤後加上 --apply（寫入前會把 state.json 備份成 state.json.pre-adopt.<UTC時間>，權限 0600）
+  /Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14 -I /Volumes/JCV-Projects/runtime/jcv-ops/cd-puller/current/cd_puller.py adopt \
+    --repo <owner/name> --component <component_id> --sha <40_hex_sha> \
+    --only-component --apply --registry /Volumes/JCV-Projects/runtime/_cd/registry.json
+  ```
+  - 必須成立：repo 在 registry 且 `enabled` 為 `false`；拿得到 `cd.lock`；`current` 是捷徑且指到 `allowed_runtime_roots` 內真實存在的 `.../releases/<sha>`（該資料夾與其上層皆非捷徑）；元件未登記（同一版回「已經登記」不改、不同版拒絕、被別庫用掉拒絕）。
+  - 只有加 `--only-component`（單元件庫）時才同時寫入 `repos[R].last_completed_sha = S`；多元件庫省略 `--only-component`（或必要時加 `--runtime-root` 指定路徑），只寫 `components[C].current_sha = S`。
+  - 登記完成且確認無誤後，再將 `registry.json` 該庫的 `enabled` 改回 `true`。
+- **怎麼先關掉一個庫**：
+  把 `/Volumes/JCV-Projects/runtime/_cd/registry.json` 中該庫的 `"enabled"` 改成 `false`。下一輪（最多 5 分鐘內）就會跳過該庫，不用停整支 `local.jcv.cd-puller`。
 - **各 repo CI 驗證 `deploy/cd.json`**：
   ```sh
   /Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14 -I /Volumes/JCV-Projects/runtime/jcv-ops/cd-puller/current/validate_contract.py deploy/cd.json --json

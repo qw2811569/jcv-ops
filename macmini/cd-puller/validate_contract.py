@@ -414,6 +414,16 @@ def validate_registry(registry: object) -> list[str]:
 
         if "enabled" in entry and not isinstance(entry["enabled"], bool):
             errors.append(f"{prefix}.enabled: must be a boolean")
+        display_name = entry.get("display_name")
+        if display_name is not None:
+            if (
+                not isinstance(display_name, str)
+                or not display_name.strip()
+                or "\x00" in display_name
+                or "\n" in display_name
+                or "\r" in display_name
+            ):
+                errors.append(f"{prefix}.display_name: must be a non-empty single-line string")
         approved_sha256 = entry.get("approved_contract_sha256")
         if approved_sha256 is not None:
             if not isinstance(approved_sha256, str) or not SHA256_RE.fullmatch(approved_sha256):
