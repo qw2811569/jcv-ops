@@ -11,6 +11,8 @@ Demonstrates:
 4. Detect SHA-3 -> CI green -> build release -> switch `current` -> healthcheck FAIL -> auto-rollback to SHA-1 -> circuit breaker PAUSED
 5. Detect SHA-4 -> blocked by circuit breaker (PAUSED_CIRCUIT_OPEN)
 6. Manual `unpause --component demo-svc` -> circuit breaker cleared
+7. Detect SHA-5 -> preflight returns exit code 75 twice (WAIT_BUSY) -> 3rd round succeeds -> DEPLOYED
+8. Detect SHA-6 -> CI fails twice (CI_FAILED, single notification, not blocked) -> re-run turns green -> DEPLOYED
 """
 from __future__ import annotations
 
@@ -123,12 +125,24 @@ def run_demo() -> dict:
         _git(work, "config", "user.name", "CD Demo")
 
         # Helper script invoked via fixed argv arrays (no shell strings)
+        busy_counter = root / "busy_counter.txt"
         helper_script = root / "demo_ops.py"
         helper_script.write_text(
             "import shutil, sys\n"
             "from pathlib import Path\n"
             "action = sys.argv[1]\n"
-            "if action == 'prepare':\n"
+            "if action == 'preflight':\n"
+            "    counter = Path(sys.argv[2])\n"
+            "    src = Path(sys.argv[3])\n"
+            "    ver = (src / 'app' / 'version.txt').read_text().strip() if (src / 'app' / 'version.txt').exists() else ''\n"
+            "    if ver == 'v5-busy-then-ok':\n"
+            "        n = int(counter.read_text()) if counter.exists() else 0\n"
+            "        counter.write_text(str(n + 1))\n"
+            "        if n < 2:\n"
+            "            print(f'scheduled job busy (round {n + 1})', file=sys.stderr)\n"
+            "            sys.exit(75)\n"
+            "    sys.exit(0)\n"
+            "elif action == 'prepare':\n"
             "    src, rel = Path(sys.argv[2]), Path(sys.argv[3])\n"
             "    shutil.copytree(src / 'app', rel / 'app')\n"
             "elif action == 'healthcheck':\n"
@@ -151,7 +165,7 @@ def run_demo() -> dict:
                     "runtime_root": str(runtime_root),
                     "path_filters": ["app/**"],
                     "budget_sec": 120,
-                    "preflight": [[sys.executable, "-V"]],
+                    "preflight": [[sys.executable, str(helper_script), "preflight", str(busy_counter), "{source_dir}"]],
                     "prepare_release": [[sys.executable, str(helper_script), "prepare", "{source_dir}", "{release_dir}"]],
                     "activate": [[sys.executable, cd_puller_py, "atomic-link", "--target", "{release_dir}", "--link", "{current_link}"]],
                     "healthcheck": [[sys.executable, str(helper_script), "healthcheck", "{current_link}"]],
@@ -189,6 +203,7 @@ def run_demo() -> dict:
                 "repos": [
                     {
                         "repo": "demo/service",
+                        "display_name": "範例服務",
                         "release_branch": "main",
                         "git_url": str(remote_bare),
                         "allowed_runtime_roots": [str(runtime_root)],
@@ -240,6 +255,35 @@ def run_demo() -> dict:
             # 6. Manual unpause
             u6 = cd.unpause_component(registry, "demo-svc", now_utc=SAFE_NOW_UTC + timedelta(hours=4, minutes=5))
             timeline.append({"step": "6_manual_unpause", "component": u6["component"], "was_paused": u6["was_paused"], "paused": u6["paused"]})
+
+            # 7. v5 preflight busy (exit 75) twice, then deploys on 3rd round
+            sha5 = _commit_version(work, helper_script, "v5-busy-then-ok", healthy=True)
+            _set_green(sha5)
+            r7a = cd.run_once(registry, now_utc=SAFE_NOW_UTC + timedelta(hours=5))
+            timeline.append({"step": "7a_busy_round_1", "sha": sha5[:12], "result": r7a["repos"][0]["status"], "detail": r7a["repos"][0]["detail"]})
+            r7b = cd.run_once(registry, now_utc=SAFE_NOW_UTC + timedelta(hours=5, minutes=5))
+            timeline.append({"step": "7b_busy_round_2", "sha": sha5[:12], "result": r7b["repos"][0]["status"], "detail": r7b["repos"][0]["detail"]})
+            r7c = cd.run_once(registry, now_utc=SAFE_NOW_UTC + timedelta(hours=5, minutes=10))
+            cur7c = (runtime_root / "current").resolve().name
+            timeline.append({"step": "7c_busy_recovered_deploy", "sha": sha5[:12], "result": r7c["repos"][0]["status"], "current": cur7c[:12]})
+
+            # 8. v6 CI fails twice (not blocked, notified once), then turns green and deploys
+            sha6 = _commit_version(work, helper_script, "v6-ci-red-then-green", healthy=True)
+            with mock_state.lock:
+                mock_state.check_runs_by_sha[sha6] = [
+                    {"id": 10, "name": "ci/test", "status": "completed", "conclusion": "failure"}
+                ]
+            r8a = cd.run_once(registry, now_utc=SAFE_NOW_UTC + timedelta(hours=6))
+            timeline.append({"step": "8a_ci_red_1", "sha": sha6[:12], "result": r8a["repos"][0]["status"]})
+            r8b = cd.run_once(registry, now_utc=SAFE_NOW_UTC + timedelta(hours=6, minutes=5))
+            timeline.append({"step": "8b_ci_red_2", "sha": sha6[:12], "result": r8b["repos"][0]["status"]})
+            with mock_state.lock:
+                mock_state.check_runs_by_sha[sha6] = [
+                    {"id": 20, "name": "ci/test", "status": "completed", "conclusion": "success"}
+                ]
+            r8c = cd.run_once(registry, now_utc=SAFE_NOW_UTC + timedelta(hours=6, minutes=10))
+            cur8c = (runtime_root / "current").resolve().name
+            timeline.append({"step": "8c_ci_green_deploy", "sha": sha6[:12], "result": r8c["repos"][0]["status"], "current": cur8c[:12]})
 
             return {
                 "demo": "cd-puller-e2e-offline",

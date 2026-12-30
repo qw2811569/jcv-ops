@@ -14,7 +14,7 @@
     <string>--registry</string>
     <string>/Volumes/JCV-Projects/runtime/_cd/registry.json</string>
     <string>--budget-sec</string>
-    <string>480</string>
+    <string>1200</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>
@@ -28,7 +28,7 @@
     <string>/Volumes/JCV-Projects/runtime/_cd/npm-cache</string>
   </dict>
   <key>StartInterval</key>
-  <integer>900</integer>
+  <integer>300</integer>
   <key>RunAtLoad</key>
   <false/>
   <key>Nice</key>

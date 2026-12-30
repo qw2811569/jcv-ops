@@ -15,6 +15,7 @@
   "repos": [
     {
       "repo": "qw2811569/jcv-ops",
+      "display_name": "維運",
       "release_branch": "main",
       "git_url": "https://github.com/qw2811569/jcv-ops.git",
       "allowed_runtime_roots": [
@@ -27,6 +28,7 @@
     },
     {
       "repo": "qw2811569/portfolio-dashboard",
+      "display_name": "看板",
       "release_branch": "main",
       "git_url": "https://github.com/qw2811569/portfolio-dashboard.git",
       "allowed_runtime_roots": [
@@ -39,7 +41,8 @@
     },
     {
       "repo": "qw2811569/jcv-podcast",
-      "release_branch": "migration/podcast-standalone-20261007",
+      "display_name": "Podcast",
+      "release_branch": "release/p3-drive-flow-v3",
       "git_url": "https://github.com/qw2811569/jcv-podcast.git",
       "allowed_runtime_roots": [
         "/Volumes/JCV-Projects/runtime/jcv-podcast"
@@ -51,6 +54,7 @@
     },
     {
       "repo": "qw2811569/jcv-self-media",
+      "display_name": "自媒體",
       "release_branch": "main",
       "git_url": "https://github.com/qw2811569/jcv-self-media.git",
       "allowed_runtime_roots": [
@@ -63,6 +67,7 @@
     },
     {
       "repo": "qw2811569/jcv-courses-v2",
+      "display_name": "課程",
       "release_branch": "migration/standalone-20261007",
       "git_url": "https://github.com/qw2811569/jcv-courses-v2.git",
       "allowed_runtime_roots": [
