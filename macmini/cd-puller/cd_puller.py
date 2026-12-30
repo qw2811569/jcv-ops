@@ -1217,9 +1217,13 @@ def evaluate_required_checks(required_checks: list[str], check_runs: list[dict])
 # Release Integrity, Maintenance Marker, Command Runner & Pruning
 # ---------------------------------------------------------------------------
 
+def _raise_walk_error(exc: OSError) -> None:
+    raise exc
+
+
 def _iter_release_files(release_dir: Path) -> list[Path]:
     files: list[Path] = []
-    for root, dirs, filenames in os.walk(str(release_dir), followlinks=False):
+    for root, dirs, filenames in os.walk(str(release_dir), followlinks=False, onerror=_raise_walk_error):
         if ".git" in dirs:
             raise CdError("GIT_DIR_FORBIDDEN", f".git directory forbidden inside {release_dir}")
         for name in filenames:
@@ -1569,21 +1573,14 @@ def _safe_write_receipt(
         return None
 
 
-def _clear_state_save_alert_markers(cd_root: Path) -> None:
-    receipts_dir = cd_root / "receipts"
-    if not receipts_dir.is_dir():
-        return
+def _clear_state_save_alert_marker(cd_root: Path) -> None:
+    marker_path = cd_root / "receipts" / "state-save-alert.json"
     try:
-        entries = list(receipts_dir.glob("state-save-alert-*.json"))
+        if marker_path.is_symlink() or not marker_path.exists():
+            return
+        marker_path.unlink()
     except OSError:
-        return
-    for entry in entries:
-        if entry.is_symlink():
-            continue
-        try:
-            entry.unlink()
-        except OSError:
-            pass
+        pass
 
 
 def _enqueue_pending_notification(
@@ -1646,30 +1643,24 @@ def _dispatch_state_save_failed_alert(
     cd_root: Path,
     tg_cfg: dict,
     now_utc: datetime,
-    repo: str,
-    sha: str | None,
-    kind: str,
     text: str,
 ) -> tuple[bool, str]:
-    key_raw = f"{repo}|{sha or ''}|{kind}"
-    digest = hashlib.sha256(key_raw.encode("utf-8")).hexdigest()[:24]
-    marker_path = cd_root / "receipts" / f"state-save-alert-{digest}.json"
-    if marker_path.is_symlink():
+    marker_path = cd_root / "receipts" / "state-save-alert.json"
+    try:
+        if marker_path.is_symlink():
+            if now_utc.astimezone(timezone.utc).minute >= 5:
+                return False, "rate_limited_hourly"
+            return dispatch_telegram(tg_cfg, text)
+        if marker_path.exists():
+            return True, "dedup_marker_exists"
+    except OSError:
         if now_utc.astimezone(timezone.utc).minute >= 5:
             return False, "rate_limited_hourly"
-        return dispatch_telegram(tg_cfg, text)
-    if marker_path.exists():
-        return True, "dedup_marker_exists"
     marker_written = False
     try:
         atomic_write_json(
             marker_path,
-            {
-                "repo": repo,
-                "sha": str(sha or ""),
-                "kind": kind,
-                "alerted_at_utc": format_iso_utc(now_utc),
-            },
+            {"alerted_at_utc": format_iso_utc(now_utc)},
             mode=0o600,
         )
         marker_written = True
@@ -2139,17 +2130,6 @@ def _deploy_component(
             "mutated": False,
         }
 
-    for lock_file in comp.get("lock_files", []):
-        if is_external_lock_busy(lock_file):
-            return {
-                "repo": repo,
-                "component": comp_id,
-                "sha": sha,
-                "status": "WAIT_WINDOW",
-                "detail": f"外部鎖定忙碌中：{lock_file}",
-                "mutated": False,
-            }
-
     effective_budget = min(int(comp["budget_sec"]), int(budget_sec))
     windows = list(DEFAULT_GLOBAL_BLACKOUT_WINDOWS)
     windows.extend(contract.get("blackout_windows", []))
@@ -2164,6 +2144,17 @@ def _deploy_component(
             "detail": bw["window_reason"],
             "mutated": False,
         }
+
+    for lock_file in comp.get("lock_files", []):
+        if is_external_lock_busy(lock_file):
+            return {
+                "repo": repo,
+                "component": comp_id,
+                "sha": sha,
+                "status": "WAIT_BUSY",
+                "detail": f"外部鎖定忙碌中：{lock_file}",
+                "mutated": False,
+            }
 
     tg_cfg = registry.get("telegram", {})
     cur_link = runtime_root / "current"
@@ -2351,7 +2342,25 @@ def _deploy_component(
                     now_utc=now_utc,
                     secrets_to_redact=secrets_to_redact,
                 )
-                save_ok, save_err = save_state_fn() if save_state_fn is not None else (True, "ok")
+                def _rec_save_alert(err: str) -> str:
+                    return format_cd_telegram(
+                        outcome="DEPLOYED_STATE_SAVE_FAILED",
+                        repo=repo,
+                        display_name=display_name,
+                        component=comp_id,
+                        sha=sha,
+                        prev_sha=prev_sha,
+                        detail=f"{display_name} 已經裝好 {sha[:12]}，記錄沒存到：{err}",
+                        receipt_path=rpath,
+                        commit_subjects=commit_subjects,
+                        secrets_to_redact=secrets_to_redact,
+                    )
+
+                save_ok, save_err = (
+                    save_state_fn(alert_text_fn=_rec_save_alert)
+                    if save_state_fn is not None
+                    else (True, "ok")
+                )
                 if save_ok:
                     tg_ok, tg_status = dispatch_telegram(tg_cfg, rec_tg_text)
                     if tg_ok:
@@ -2366,27 +2375,6 @@ def _deploy_component(
                         "telegram": {"ok": tg_ok, "status": tg_status},
                         "mutated": True,
                     }
-                save_fail_text = format_cd_telegram(
-                    outcome="DEPLOYED_STATE_SAVE_FAILED",
-                    repo=repo,
-                    display_name=display_name,
-                    component=comp_id,
-                    sha=sha,
-                    prev_sha=prev_sha,
-                    detail=save_err,
-                    receipt_path=rpath,
-                    commit_subjects=commit_subjects,
-                    secrets_to_redact=secrets_to_redact,
-                )
-                tg_ok, tg_status = _dispatch_state_save_failed_alert(
-                    cd_root=cd_root,
-                    tg_cfg=tg_cfg,
-                    now_utc=now_utc,
-                    repo=repo,
-                    sha=sha,
-                    kind="DEPLOYED_STATE_SAVE_FAILED",
-                    text=save_fail_text,
-                )
                 return {
                     "repo": repo,
                     "component": comp_id,
@@ -2395,7 +2383,6 @@ def _deploy_component(
                     "status": "STATE_SAVE_FAILED",
                     "detail": save_err,
                     "receipt_path": rpath,
-                    "telegram": {"ok": tg_ok, "status": tg_status},
                     "mutated": True,
                 }
             mismatch_reason = f"正式機 current 已指向目標版 {sha[:12]} 但健檢未過：{rec_hc_err}"
@@ -2554,45 +2541,53 @@ def _deploy_component(
             now_utc=now_utc,
             secrets_to_redact=secrets_to_redact,
         )
-        save_ok, save_err = save_state_fn() if save_state_fn is not None else (True, "ok")
-        msg_detail = safe_detail if save_ok else f"{safe_detail}（另注意：記錄存不進去：{save_err}）"
-        if save_ok:
-            tg_ok, tg_status = dispatch_telegram(tg_cfg, tg_text)
-            if tg_ok:
-                _remove_pending_notification(state, repo=repo, sha=sha, kind=outcome)
-        else:
-            fail_save_text = format_cd_telegram(
+        def _fail_save_alert(err: str) -> str:
+            return format_cd_telegram(
                 outcome=outcome,
                 repo=repo,
                 display_name=display_name,
                 component=comp_id,
                 sha=sha,
                 prev_sha=prev_sha,
-                detail=msg_detail,
+                detail=f"{safe_detail}（另注意：記錄存不進去：{err}）",
                 receipt_path=receipt_path,
                 commit_subjects=commit_subjects,
                 secrets_to_redact=secrets_to_redact,
             )
-            tg_ok, tg_status = _dispatch_state_save_failed_alert(
-                cd_root=cd_root,
-                tg_cfg=tg_cfg,
-                now_utc=now_utc,
-                repo=repo,
-                sha=sha,
-                kind=f"{outcome}:STATE_SAVE_FAILED",
-                text=fail_save_text,
-            )
+
+        save_ok, save_err = (
+            save_state_fn(alert_text_fn=_fail_save_alert)
+            if save_state_fn is not None
+            else (True, "ok")
+        )
+        msg_detail = safe_detail if save_ok else f"{safe_detail}（另注意：記錄存不進去：{save_err}）"
+        if save_ok:
+            tg_ok, tg_status = dispatch_telegram(tg_cfg, tg_text)
+            if tg_ok:
+                _remove_pending_notification(state, repo=repo, sha=sha, kind=outcome)
+            return {
+                "repo": repo,
+                "component": comp_id,
+                "sha": sha,
+                "prev_sha": prev_sha,
+                "status": outcome,
+                "detail": msg_detail,
+                "paused": comp_state.get("paused", False),
+                "consecutive_failures": comp_state.get("consecutive_failures", 0),
+                "receipt_path": receipt_path,
+                "telegram": {"ok": tg_ok, "status": tg_status},
+                "mutated": True,
+            }
         return {
             "repo": repo,
             "component": comp_id,
             "sha": sha,
             "prev_sha": prev_sha,
-            "status": outcome if save_ok else "STATE_SAVE_FAILED",
+            "status": "STATE_SAVE_FAILED",
             "detail": msg_detail,
             "paused": comp_state.get("paused", False),
             "consecutive_failures": comp_state.get("consecutive_failures", 0),
             "receipt_path": receipt_path,
-            "telegram": {"ok": tg_ok, "status": tg_status},
             "mutated": True,
         }
 
@@ -2772,7 +2767,28 @@ def _deploy_component(
                 export_clean_source(mirror_dir, sha, source_dir)
         except (CdError, OSError) as exc:
             if isinstance(exc, CdError) and _is_timeout_error(exc):
-                return _handle_pre_activate_timeout("PREPARE_FAILED", exc.detail)
+                clean_ok, clean_err = _cleanup_release_dir(release_dir, cur_link, prev_release_dir)
+                if not clean_ok:
+                    full_err = f"{exc.detail}；清理殘留資料夾失敗：{clean_err}"
+                    _notify_leftover_release_once(full_err)
+                    return {
+                        "repo": repo,
+                        "component": comp_id,
+                        "sha": sha,
+                        "prev_sha": prev_sha,
+                        "status": "RELEASE_CLEANUP_FAILED",
+                        "detail": full_err,
+                        "mutated": False,
+                    }
+                return {
+                    "repo": repo,
+                    "component": comp_id,
+                    "sha": sha,
+                    "prev_sha": prev_sha,
+                    "status": "WAIT_BUSY",
+                    "detail": redact_secrets(exc.detail, secrets_to_redact),
+                    "mutated": False,
+                }
             raw_err = exc.detail if isinstance(exc, CdError) else f"source export OS error ({type(exc).__name__}): {exc}"
             clean_ok, clean_err = _cleanup_release_dir(release_dir, cur_link, prev_release_dir)
             fail_detail = raw_err if clean_ok else f"{raw_err}；清理殘留資料夾失敗：{clean_err}"
@@ -3089,29 +3105,26 @@ def _deploy_component(
             now_utc=now_utc,
             secrets_to_redact=secrets_to_redact,
         )
-        save_ok, save_err = save_state_fn() if save_state_fn is not None else (True, "ok")
-        if not save_ok:
-            save_fail_text = format_cd_telegram(
+        def _deploy_save_alert(err: str) -> str:
+            return format_cd_telegram(
                 outcome="DEPLOYED_STATE_SAVE_FAILED",
                 repo=repo,
                 display_name=display_name,
                 component=comp_id,
                 sha=sha,
                 prev_sha=prev_sha,
-                detail=save_err,
+                detail=f"{display_name} 已經裝好 {sha[:12]}，記錄沒存到：{err}",
                 receipt_path=receipt_path,
                 commit_subjects=commit_subjects,
                 secrets_to_redact=secrets_to_redact,
             )
-            tg_ok, tg_status = _dispatch_state_save_failed_alert(
-                cd_root=cd_root,
-                tg_cfg=tg_cfg,
-                now_utc=now_utc,
-                repo=repo,
-                sha=sha,
-                kind="DEPLOYED_STATE_SAVE_FAILED",
-                text=save_fail_text,
-            )
+
+        save_ok, save_err = (
+            save_state_fn(alert_text_fn=_deploy_save_alert)
+            if save_state_fn is not None
+            else (True, "ok")
+        )
+        if not save_ok:
             return {
                 "repo": repo,
                 "component": comp_id,
@@ -3121,7 +3134,6 @@ def _deploy_component(
                 "detail": save_err,
                 "pruned_releases": pruned,
                 "receipt_path": receipt_path,
-                "telegram": {"ok": tg_ok, "status": tg_status},
                 "mutated": True,
             }
 
@@ -3216,40 +3228,24 @@ def run_once(
         api_base = registry.get("github_api_base", GITHUB_API_DEFAULT)
         tg_cfg = registry.get("telegram", {})
 
-        def _save_state_now() -> tuple[bool, str]:
+        def _save_state_now(*, touch_updated_at: bool = True, alert_text_fn=None) -> tuple[bool, str]:
             nonlocal state_save_attempted, state_save_failed, state_save_error
             if dry_run:
                 return True, "dry_run"
             state_save_attempted = True
             try:
-                state["updated_at_utc"] = format_iso_utc(now_utc)
+                if touch_updated_at:
+                    state["updated_at_utc"] = format_iso_utc(now_utc)
                 atomic_write_json(state_path, state, mode=0o600)
-                _clear_state_save_alert_markers(cd_root)
                 return True, "ok"
             except (OSError, CdError) as exc:
                 state_save_failed = True
                 state_save_error = redact_secrets(f"failed to save state.json: {exc}", secrets_to_redact)
                 print(json.dumps({"ok": False, "status": "STATE_SAVE_FAILED", "detail": state_save_error}, ensure_ascii=False), file=sys.stderr)
-                return False, state_save_error
-
-        # Start-of-tick preflight save: if state.json cannot be persisted, do nothing this round.
-        if not dry_run:
-            state_save_attempted = True
-            try:
-                atomic_write_json(state_path, state, mode=0o600)
-                _clear_state_save_alert_markers(cd_root)
-            except (OSError, CdError) as exc:
-                state_save_failed = True
-                state_save_error = redact_secrets(f"failed to save state.json: {exc}", secrets_to_redact)
-                print(json.dumps({"ok": False, "status": "STATE_SAVE_FAILED", "detail": state_save_error}, ensure_ascii=False), file=sys.stderr)
-                _dispatch_state_save_failed_alert(
-                    cd_root=cd_root,
-                    tg_cfg=tg_cfg,
-                    now_utc=now_utc,
-                    repo="__cd_state__",
-                    sha="",
-                    kind="PREFLIGHT_STATE_SAVE_FAILED",
-                    text=format_cd_telegram(
+                alert_text = (
+                    alert_text_fn(state_save_error)
+                    if alert_text_fn is not None
+                    else format_cd_telegram(
                         outcome="STATE_SAVE_FAILED",
                         repo="cd-puller",
                         display_name="自動換版引擎",
@@ -3260,8 +3256,20 @@ def run_once(
                         receipt_path=None,
                         commit_subjects=None,
                         secrets_to_redact=secrets_to_redact,
-                    ),
+                    )
                 )
+                _dispatch_state_save_failed_alert(
+                    cd_root=cd_root,
+                    tg_cfg=tg_cfg,
+                    now_utc=now_utc,
+                    text=alert_text,
+                )
+                return False, state_save_error
+
+        # Start-of-tick preflight save: if state.json cannot be persisted, do nothing this round.
+        if not dry_run:
+            pre_ok, _ = _save_state_now(touch_updated_at=False)
+            if not pre_ok:
                 return {
                     "schema": "jcv.cd-run/v1",
                     "at_utc": format_iso_utc(now_utc),
@@ -3274,18 +3282,14 @@ def run_once(
                     "repos": [],
                 }
 
+        # Flush pending notifications: pop & save BEFORE sending; re-enqueue & save if delivery fails.
         if not dry_run and state.get("pending_notifications"):
-            remaining_pending: list[dict] = []
-            for p_item in state["pending_notifications"]:
-                if not isinstance(p_item, dict) or not isinstance(p_item.get("text"), str):
-                    continue
-                p_ok, _ = dispatch_telegram(tg_cfg, redact_secrets(p_item["text"], secrets_to_redact))
-                if not p_ok:
-                    remaining_pending.append(p_item)
-            if len(remaining_pending) != len(state["pending_notifications"]):
-                state["pending_notifications"] = remaining_pending
-                flush_ok, _ = _save_state_now()
-                if not flush_ok:
+            for p_item in list(state["pending_notifications"]):
+                prev_pending = list(state["pending_notifications"])
+                state["pending_notifications"] = [x for x in prev_pending if x is not p_item]
+                ok_pop, _ = _save_state_now()
+                if not ok_pop:
+                    state["pending_notifications"] = prev_pending
                     return {
                         "schema": "jcv.cd-run/v1",
                         "at_utc": format_iso_utc(now_utc),
@@ -3297,6 +3301,26 @@ def run_once(
                         "api_calls": 0,
                         "repos": [],
                     }
+                if not isinstance(p_item, dict) or not isinstance(p_item.get("text"), str):
+                    continue
+                p_ok, _ = dispatch_telegram(tg_cfg, redact_secrets(p_item["text"], secrets_to_redact))
+                if not p_ok:
+                    requeued = list(state.get("pending_notifications", []))
+                    requeued.append(p_item)
+                    state["pending_notifications"] = requeued[-MAX_PENDING_NOTIFICATIONS:]
+                    ok_requeue, _ = _save_state_now()
+                    if not ok_requeue:
+                        return {
+                            "schema": "jcv.cd-run/v1",
+                            "at_utc": format_iso_utc(now_utc),
+                            "dry_run": dry_run,
+                            "ok": False,
+                            "status": "STATE_SAVE_FAILED",
+                            "detail": state_save_error,
+                            "free_gib": free_gib,
+                            "api_calls": 0,
+                            "repos": [],
+                        }
         if dry_run:
             dryrun_tmp_dir = tempfile.TemporaryDirectory(prefix="cd-dryrun-mirrors-")
 
@@ -3412,32 +3436,25 @@ def run_once(
                 now_utc=now_utc,
                 secrets_to_redact=secrets_to_redact,
             )
-            save_ok, save_err = _save_state_now()
+            def _contract_save_alert(err: str) -> str:
+                return format_cd_telegram(
+                    outcome=status,
+                    repo=repo_name,
+                    display_name=disp_name,
+                    component="*",
+                    sha=sha,
+                    prev_sha=prev_for_msg,
+                    detail=f"{safe_detail}（另注意：記錄存不進去：{err}）",
+                    receipt_path=rpath,
+                    commit_subjects=None,
+                    secrets_to_redact=secrets_to_redact,
+                )
+
+            save_ok, _ = _save_state_now(alert_text_fn=_contract_save_alert)
             if save_ok:
                 tg_ok, _ = dispatch_telegram(tg_cfg, tg_text)
                 if tg_ok:
                     _remove_pending_notification(state, repo=repo_name, sha=sha, kind=status)
-            else:
-                _dispatch_state_save_failed_alert(
-                    cd_root=cd_root,
-                    tg_cfg=tg_cfg,
-                    now_utc=now_utc,
-                    repo=repo_name,
-                    sha=sha,
-                    kind=f"{status}:STATE_SAVE_FAILED",
-                    text=format_cd_telegram(
-                        outcome=status,
-                        repo=repo_name,
-                        display_name=disp_name,
-                        component="*",
-                        sha=sha,
-                        prev_sha=prev_for_msg,
-                        detail=f"{safe_detail}（另注意：記錄存不進去：{save_err}）",
-                        receipt_path=rpath,
-                        commit_subjects=None,
-                        secrets_to_redact=secrets_to_redact,
-                    ),
-                )
 
         def _record_manual_gate(
             repo_name: str,
@@ -4116,7 +4133,9 @@ def run_once(
 
         if not dry_run:
             if not state_save_failed:
-                _save_state_now()
+                final_ok, _ = _save_state_now()
+                if final_ok:
+                    _clear_state_save_alert_marker(cd_root)
             if state_save_failed:
                 return {
                     "schema": "jcv.cd-run/v1",
