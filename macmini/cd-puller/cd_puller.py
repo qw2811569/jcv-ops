@@ -78,10 +78,12 @@ WAIT_NOTIFY_THRESHOLD_SEC = 3600
 MAX_COMMIT_SUBJECT_LINES = 5
 MAX_COMMIT_SUBJECT_LEN = 80
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_CHECK_RUN_CACHE_KEYS = ("id", "name", "status", "conclusion", "started_at", "completed_at")
 _SECRET_PATTERN_RES = (
-    re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{20,}\b"),
-    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
-    re.compile(r"\b\d{6,12}:AA[A-Za-z0-9_-]{20,}\b"),
+    (re.compile(r"(?<![A-Za-z0-9_])gh[pousr]_[A-Za-z0-9_]{20,}(?![A-Za-z0-9_])"), "[REDACTED]"),
+    (re.compile(r"(?<![A-Za-z0-9_])github_pat_[A-Za-z0-9_]{20,}(?![A-Za-z0-9_])"), "[REDACTED]"),
+    (re.compile(r"(/bot)\d{6,12}:[A-Za-z0-9_-]{20,}"), r"\1[REDACTED]"),
+    (re.compile(r"(?<![A-Za-z0-9_])\d{6,12}:AA[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])"), "[REDACTED]"),
 )
 
 
@@ -124,9 +126,18 @@ def redact_secrets(text: str, secrets_list: list[str] | tuple[str, ...]) -> str:
     for item in secrets_list:
         if item:
             out = out.replace(item, "[REDACTED]")
-    for pat in _SECRET_PATTERN_RES:
-        out = pat.sub("[REDACTED]", out)
+    for pat, repl in _SECRET_PATTERN_RES:
+        out = pat.sub(repl, out)
     return out
+
+
+def _trim_check_runs(runs: list[dict]) -> list[dict]:
+    trimmed: list[dict] = []
+    for run in runs:
+        if not isinstance(run, dict):
+            continue
+        trimmed.append({key: run.get(key) for key in _CHECK_RUN_CACHE_KEYS})
+    return trimmed
 
 
 def _sanitize_single_line(text: str, *, max_len: int | None = None) -> str:
@@ -241,6 +252,16 @@ def load_state(state_path: Path) -> dict:
         raise CdError("INVALID_STATE_SCHEMA", f"unexpected state schema: {st.get('schema')!r}")
     st.setdefault("repos", {})
     st.setdefault("components", {})
+    for repo_st in st["repos"].values():
+        if not isinstance(repo_st, dict):
+            continue
+        blocked = repo_st.get("blocked_shas")
+        if isinstance(blocked, dict):
+            for b_sha in list(blocked.keys()):
+                entry = blocked.get(b_sha)
+                reason = entry.get("reason") if isinstance(entry, dict) else None
+                if isinstance(reason, str) and reason.startswith("CI 未通過"):
+                    blocked.pop(b_sha, None)
     return st
 
 
@@ -539,7 +560,6 @@ def _update_wait_tracker(
     if (
         not isinstance(tracker, dict)
         or tracker.get("sha") != sha
-        or tracker.get("kind") != kind
         or not isinstance(tracker.get("last_tick_utc"), str)
     ):
         holder["wait_tracker"] = {
@@ -558,11 +578,11 @@ def _update_wait_tracker(
         last_dt = now_utc
     delta = non_blackout_seconds(last_dt, now_utc, windows)
     elapsed = float(tracker.get("elapsed_sec", 0.0) or 0.0) + delta
+    tracker["kind"] = kind
     tracker["elapsed_sec"] = round(elapsed, 3)
     tracker["last_tick_utc"] = format_iso_utc(now_utc)
     tracker["reason"] = reason
     if elapsed >= WAIT_NOTIFY_THRESHOLD_SEC and not tracker.get("notified"):
-        tracker["notified"] = True
         return True, elapsed
     return False, elapsed
 
@@ -775,15 +795,18 @@ def _run_git(
     env: dict[str, str] | None = None,
     redact: list[str] | None = None,
 ) -> subprocess.CompletedProcess:
+    kwargs: dict = {
+        "capture_output": True,
+        "text": text,
+        "env": env if env is not None else _git_env(),
+        "timeout": timeout,
+        "check": False,
+    }
+    if text:
+        kwargs["encoding"] = "utf-8"
+        kwargs["errors"] = "replace"
     try:
-        return subprocess.run(
-            argv,
-            capture_output=True,
-            text=text,
-            env=env if env is not None else _git_env(),
-            timeout=timeout,
-            check=False,
-        )
+        return subprocess.run(argv, **kwargs)
     except subprocess.TimeoutExpired:
         raise CdError(code, f"git command timed out after {timeout}s") from None
     except OSError as exc:
@@ -942,13 +965,18 @@ def git_commit_subjects(
     else:
         argv = ["git", "-C", str(mirror_dir), "log", "--first-parent", "-n", "1", "--format=%s", sha]
     try:
-        proc = _run_git(argv, code="GIT_LOG_FAILED", timeout=timeout, text=True)
-    except CdError:
+        proc = _run_git(argv, code="GIT_LOG_FAILED", timeout=timeout, text=False)
+    except (CdError, OSError, UnicodeDecodeError):
         return None
     if proc.returncode != 0:
         return None
+    raw_out = proc.stdout
+    if isinstance(raw_out, bytes):
+        text_out = raw_out.decode("utf-8", errors="replace")
+    else:
+        text_out = str(raw_out or "")
     subjects: list[str] = []
-    for raw_line in proc.stdout.splitlines():
+    for raw_line in text_out.splitlines():
         sanitized = _sanitize_single_line(
             redact_secrets(raw_line, secrets_to_redact),
             max_len=MAX_COMMIT_SUBJECT_LEN,
@@ -1392,6 +1420,7 @@ def run_step_commands(
     deadline = time.monotonic() + max(MIN_PHASE_TIMEOUT_SEC, int(timeout_sec))
     for idx, raw_cmd in enumerate(commands):
         argv = render_argv(raw_cmd, bindings, label=f"{phase}[{idx}]")
+        redacted_argv = [redact_secrets(a, secrets_to_redact) for a in argv]
         remaining = max(1.0, deadline - time.monotonic())
         t0 = time.monotonic()
         try:
@@ -1399,19 +1428,23 @@ def run_step_commands(
                 argv,
                 cwd=str(cwd),
                 capture_output=True,
-                text=True,
+                text=False,
                 timeout=remaining,
                 check=False,
             )
             dur = round(time.monotonic() - t0, 3)
+            out_bytes = proc.stdout if isinstance(proc.stdout, bytes) else (proc.stdout or "").encode("utf-8", errors="replace")
+            err_bytes = proc.stderr if isinstance(proc.stderr, bytes) else (proc.stderr or "").encode("utf-8", errors="replace")
+            out_text = out_bytes.decode("utf-8", errors="replace")
+            err_text = err_bytes.decode("utf-8", errors="replace")
             rec = {
                 "phase": phase,
                 "index": idx,
-                "argv": argv,
+                "argv": redacted_argv,
                 "returncode": proc.returncode,
                 "duration_sec": dur,
-                "stdout_tail": redact_secrets(proc.stdout, secrets_to_redact)[-800:],
-                "stderr_tail": redact_secrets(proc.stderr, secrets_to_redact)[-800:],
+                "stdout_tail": redact_secrets(out_text, secrets_to_redact)[-800:],
+                "stderr_tail": redact_secrets(err_text, secrets_to_redact)[-800:],
             }
             results.append(rec)
             if proc.returncode != 0:
@@ -1421,7 +1454,7 @@ def run_step_commands(
             results.append({
                 "phase": phase,
                 "index": idx,
-                "argv": argv,
+                "argv": redacted_argv,
                 "returncode": None,
                 "duration_sec": dur,
                 "error": "TIMEOUT",
@@ -1432,7 +1465,7 @@ def run_step_commands(
             results.append({
                 "phase": phase,
                 "index": idx,
-                "argv": argv,
+                "argv": redacted_argv,
                 "returncode": None,
                 "duration_sec": dur,
                 "error": type(exc).__name__,
@@ -1505,6 +1538,14 @@ def format_cd_telegram(
 
     if outcome == "DEPLOYED":
         lines = [f"{label} 裝好了"]
+    elif outcome == "DEPLOYED_STATE_SAVE_FAILED":
+        lines = [f"{label} 裝好了，但記錄存不進去，要人看"]
+    elif outcome == "RECONCILED":
+        lines = [f"{label} 正式機已是這版且健檢正常，已補上記錄，未重裝"]
+    elif outcome == "STATE_MISMATCH":
+        lines = [f"{label} 正式機現在的版本跟記錄不一樣，先停，等人看"]
+    elif outcome == "LEFTOVER_RELEASE_DIR":
+        lines = [f"{label} 有殘留的版本資料夾，要人看"]
     elif outcome == "ROLLED_BACK":
         lines = [f"{label} 沒裝成，已自動退回前一版，現在照舊能用"]
     elif outcome == "ROLLED_BACK_AND_PAUSED":
@@ -1609,6 +1650,70 @@ def _bump_failure(comp_state: dict, sha: str, reason: str, now_utc: datetime) ->
     return False, "FAILED"
 
 
+def _current_points_to_dir(cur_link: Path, target_dir: Path | None) -> bool:
+    if target_dir is None or not cur_link.is_symlink():
+        return False
+    try:
+        if not cur_link.exists() or not cur_link.is_dir():
+            return False
+        return os.path.realpath(cur_link) == os.path.realpath(target_dir)
+    except OSError:
+        return False
+
+
+def _inspect_live_current(runtime_root: Path) -> tuple[str, str | None, Path | None]:
+    cur_link = runtime_root / "current"
+    if not cur_link.is_symlink() and not cur_link.exists():
+        return "ABSENT", None, None
+    if not cur_link.is_symlink():
+        return "NOT_SYMLINK", None, None
+    try:
+        if not cur_link.exists():
+            return "BROKEN_SYMLINK", None, None
+        resolved = Path(os.path.realpath(cur_link))
+        releases_real = Path(os.path.realpath(runtime_root / "releases"))
+        if resolved.is_dir() and resolved.parent == releases_real and SHA40_RE.fullmatch(resolved.name):
+            return "SHA", resolved.name, resolved
+        return "OTHER", None, resolved
+    except OSError:
+        return "BROKEN_SYMLINK", None, None
+
+
+def _cleanup_release_dir(
+    release_dir: Path,
+    cur_link: Path,
+    prev_release_dir: Path | None,
+) -> tuple[bool, str]:
+    """Delete a non-live, non-prev release directory and verify it is gone."""
+    if not release_dir.exists() and not release_dir.is_symlink():
+        return True, "ok"
+    if release_dir.is_symlink():
+        return False, f"目標是捷徑，拒絕刪除：{release_dir}"
+    try:
+        target_real = os.path.realpath(release_dir)
+    except OSError as exc:
+        return False, f"無法解析目標路徑 ({type(exc).__name__})：{release_dir}"
+    if cur_link.is_symlink() or cur_link.exists():
+        try:
+            if os.path.realpath(cur_link) == target_real:
+                return False, f"目標是現行使用中版本，拒絕刪除：{release_dir}"
+        except OSError:
+            pass
+    if prev_release_dir is not None and (prev_release_dir.exists() or prev_release_dir.is_symlink()):
+        try:
+            if os.path.realpath(prev_release_dir) == target_real:
+                return False, f"目標是前一版，拒絕刪除：{release_dir}"
+        except OSError:
+            pass
+    try:
+        shutil.rmtree(str(release_dir), ignore_errors=False)
+    except OSError as exc:
+        return False, f"無法刪除版本資料夾 ({type(exc).__name__})：{release_dir}"
+    if release_dir.exists() or release_dir.is_symlink():
+        return False, f"刪除後資料夾仍存在：{release_dir}"
+    return True, "ok"
+
+
 def _deploy_component(
     *,
     registry: dict,
@@ -1624,6 +1729,9 @@ def _deploy_component(
     budget_sec: int,
     dry_run: bool,
     secrets_to_redact: list[str],
+    save_state_fn=None,
+    contract_sha256: str | None = None,
+    mark_repo_completed: bool = False,
 ) -> dict:
     repo = repo_entry["repo"]
     display_name = repo_display_name(repo_entry)
@@ -1666,7 +1774,6 @@ def _deploy_component(
     if comp.get("requires_human") is True:
         reason = f"元件 {comp_id} 設為 requires_human=true，需人工執行"
         if not dry_run and comp_state.get("manual_gate_notified_sha") != sha:
-            comp_state["manual_gate_notified_sha"] = sha
             rpath = write_receipt(
                 cd_root,
                 now_utc,
@@ -1683,7 +1790,7 @@ def _deploy_component(
                 },
             )
             comp_state["last_receipt"] = rpath
-            dispatch_telegram(
+            tg_ok, _ = dispatch_telegram(
                 registry.get("telegram", {}),
                 format_cd_telegram(
                     outcome="MANUAL_GATE",
@@ -1700,6 +1807,8 @@ def _deploy_component(
                     secrets_to_redact=secrets_to_redact,
                 ),
             )
+            if tg_ok:
+                comp_state["manual_gate_notified_sha"] = sha
         return {
             "repo": repo,
             "component": comp_id,
@@ -1747,19 +1856,231 @@ def _deploy_component(
             "mutated": False,
         }
 
+    tg_cfg = registry.get("telegram", {})
+    cur_link = runtime_root / "current"
+    prev_sha = comp_state.get("current_sha")
+    prev_release_dir = (runtime_root / "releases" / prev_sha) if prev_sha else None
     release_dir = runtime_root / "releases" / sha
+
+    def _notify_leftover_release_once(detail_msg: str) -> None:
+        if dry_run or comp_state.get("leftover_release_notified_sha") == sha:
+            return
+        rpath = write_receipt(
+            cd_root,
+            now_utc,
+            {
+                "schema": "jcv.cd-receipt/v1",
+                "at_utc": format_iso_utc(now_utc),
+                "repo": repo,
+                "release_branch": branch,
+                "component": comp_id,
+                "sha": sha,
+                "prev_sha": prev_sha,
+                "outcome": "LEFTOVER_RELEASE_DIR",
+                "detail": detail_msg,
+            },
+        )
+        comp_state["last_receipt"] = rpath
+        tg_ok, _ = dispatch_telegram(
+            tg_cfg,
+            format_cd_telegram(
+                outcome="LEFTOVER_RELEASE_DIR",
+                repo=repo,
+                display_name=display_name,
+                component=comp_id,
+                sha=sha,
+                prev_sha=prev_sha,
+                detail=detail_msg,
+                receipt_path=rpath,
+                commit_subjects=git_commit_subjects(mirror_dir, prev_sha, sha, secrets_to_redact),
+                secrets_to_redact=secrets_to_redact,
+            ),
+        )
+        if tg_ok:
+            comp_state["leftover_release_notified_sha"] = sha
+
+    # Reconcile live `current` against recorded `current_sha` before deploying.
+    live_kind, live_sha, live_dir = _inspect_live_current(runtime_root)
+    state_matches_live = (
+        (prev_sha is None and live_kind == "ABSENT")
+        or (prev_sha is not None and live_kind == "SHA" and live_sha == prev_sha)
+    )
+    if state_matches_live:
+        if not dry_run:
+            comp_state.pop("state_mismatch_notified_sha", None)
+    else:
+        if live_kind == "SHA" and live_sha == sha and live_dir is not None:
+            if dry_run:
+                return {
+                    "repo": repo,
+                    "component": comp_id,
+                    "sha": sha,
+                    "prev_sha": prev_sha,
+                    "status": "WOULD_RECONCILE",
+                    "detail": f"正式機 current 已指向 {sha[:12]}，預計健檢後補上記錄（dry-run 未執行）",
+                    "mutated": False,
+                }
+            rec_bindings = _make_bindings(
+                repo, branch, comp_id, sha, prev_sha, runtime_root, live_dir, live_dir, prev_release_dir
+            )
+            rec_hc_ok, rec_hc_steps, rec_hc_err = run_step_commands(
+                comp["healthcheck"],
+                rec_bindings,
+                phase="reconcile_healthcheck",
+                cwd=live_dir,
+                timeout_sec=min(60, max(MIN_PHASE_TIMEOUT_SEC, effective_budget)),
+                secrets_to_redact=secrets_to_redact,
+            )
+            if rec_hc_ok:
+                comp_state["prev_sha"] = prev_sha
+                comp_state["current_sha"] = sha
+                comp_state["consecutive_failures"] = 0
+                comp_state["paused"] = False
+                comp_state["pause_reason"] = None
+                comp_state["paused_at_utc"] = None
+                comp_state.pop("wait_human_notified_sha", None)
+                comp_state.pop("leftover_release_notified_sha", None)
+                comp_state.pop("state_mismatch_notified_sha", None)
+                comp_state.pop("pre_activate_timeouts", None)
+                repo_st_rec = state["repos"].setdefault(repo, {})
+                repo_st_rec.pop("wait_tracker", None)
+                if contract_sha256:
+                    repo_st_rec["approved_contract_sha256"] = contract_sha256
+                if mark_repo_completed:
+                    repo_st_rec["last_completed_sha"] = sha
+                    repo_st_rec.pop("approved_gate_sha", None)
+                rpath = write_receipt(
+                    cd_root,
+                    now_utc,
+                    {
+                        "schema": "jcv.cd-receipt/v1",
+                        "at_utc": format_iso_utc(now_utc),
+                        "repo": repo,
+                        "release_branch": branch,
+                        "component": comp_id,
+                        "sha": sha,
+                        "prev_sha": prev_sha,
+                        "outcome": "RECONCILED",
+                        "detail": "current 已指向目標版本且健檢通過，補上記錄未重裝",
+                        "steps": rec_hc_steps,
+                    },
+                )
+                comp_state["last_receipt"] = rpath
+                save_ok, save_err = save_state_fn() if save_state_fn is not None else (True, "ok")
+                commit_subjects = git_commit_subjects(mirror_dir, prev_sha, sha, secrets_to_redact)
+                if save_ok:
+                    tg_ok, tg_status = dispatch_telegram(
+                        tg_cfg,
+                        format_cd_telegram(
+                            outcome="RECONCILED",
+                            repo=repo,
+                            display_name=display_name,
+                            component=comp_id,
+                            sha=sha,
+                            prev_sha=prev_sha,
+                            detail="正式機已是這版且健檢過關，未重裝",
+                            receipt_path=rpath,
+                            commit_subjects=commit_subjects,
+                            secrets_to_redact=secrets_to_redact,
+                        ),
+                    )
+                    return {
+                        "repo": repo,
+                        "component": comp_id,
+                        "sha": sha,
+                        "prev_sha": prev_sha,
+                        "status": "RECONCILED",
+                        "receipt_path": rpath,
+                        "telegram": {"ok": tg_ok, "status": tg_status},
+                        "mutated": True,
+                    }
+                tg_ok, tg_status = dispatch_telegram(
+                    tg_cfg,
+                    format_cd_telegram(
+                        outcome="DEPLOYED_STATE_SAVE_FAILED",
+                        repo=repo,
+                        display_name=display_name,
+                        component=comp_id,
+                        sha=sha,
+                        prev_sha=prev_sha,
+                        detail=save_err,
+                        receipt_path=rpath,
+                        commit_subjects=commit_subjects,
+                        secrets_to_redact=secrets_to_redact,
+                    ),
+                )
+                return {
+                    "repo": repo,
+                    "component": comp_id,
+                    "sha": sha,
+                    "prev_sha": prev_sha,
+                    "status": "STATE_SAVE_FAILED",
+                    "detail": save_err,
+                    "receipt_path": rpath,
+                    "telegram": {"ok": tg_ok, "status": tg_status},
+                    "mutated": True,
+                }
+            mismatch_reason = f"正式機 current 已指向目標版 {sha[:12]} 但健檢未過：{rec_hc_err}"
+        else:
+            live_desc = live_sha[:12] if (live_kind == "SHA" and live_sha) else (str(live_dir) if live_dir else live_kind)
+            prev_desc = prev_sha[:12] if prev_sha else "無"
+            mismatch_reason = f"記錄版本是 {prev_desc}，但正式機 current 實際是 {live_desc}"
+
+        if not dry_run and comp_state.get("state_mismatch_notified_sha") != sha:
+            rpath = write_receipt(
+                cd_root,
+                now_utc,
+                {
+                    "schema": "jcv.cd-receipt/v1",
+                    "at_utc": format_iso_utc(now_utc),
+                    "repo": repo,
+                    "release_branch": branch,
+                    "component": comp_id,
+                    "sha": sha,
+                    "prev_sha": prev_sha,
+                    "outcome": "STATE_MISMATCH",
+                    "detail": mismatch_reason,
+                },
+            )
+            comp_state["last_receipt"] = rpath
+            tg_ok, _ = dispatch_telegram(
+                tg_cfg,
+                format_cd_telegram(
+                    outcome="STATE_MISMATCH",
+                    repo=repo,
+                    display_name=display_name,
+                    component=comp_id,
+                    sha=sha,
+                    prev_sha=prev_sha,
+                    detail=mismatch_reason,
+                    receipt_path=rpath,
+                    commit_subjects=git_commit_subjects(mirror_dir, prev_sha, sha, secrets_to_redact),
+                    secrets_to_redact=secrets_to_redact,
+                ),
+            )
+            if tg_ok:
+                comp_state["state_mismatch_notified_sha"] = sha
+        return {
+            "repo": repo,
+            "component": comp_id,
+            "sha": sha,
+            "prev_sha": prev_sha,
+            "status": "STATE_MISMATCH",
+            "detail": mismatch_reason,
+            "mutated": False,
+        }
+
     if release_dir.exists() or release_dir.is_symlink():
+        detail_msg = f"不可變目錄已存在，拒絕覆寫：{release_dir}"
+        _notify_leftover_release_once(detail_msg)
         return {
             "repo": repo,
             "component": comp_id,
             "sha": sha,
             "status": "RELEASE_EXISTS_REFUSED",
-            "detail": f"不可變目錄已存在，拒絕覆寫：{release_dir}",
+            "detail": detail_msg,
             "mutated": False,
         }
-
-    prev_sha = comp_state.get("current_sha")
-    prev_release_dir = (runtime_root / "releases" / prev_sha) if prev_sha else None
 
     if dry_run:
         protected_dry = {sha}
@@ -1791,7 +2112,6 @@ def _deploy_component(
     )
     all_steps: list[dict] = []
     deploy_deadline = None
-    tg_cfg = registry.get("telegram", {})
 
     @contextmanager
     def _timed_step(phase: str):
@@ -1806,7 +2126,9 @@ def _deploy_component(
             })
 
     def _finalize_failure(outcome: str, detail: str, *, mark_blocked: bool = True) -> dict:
+        state["repos"].setdefault(repo, {}).pop("wait_tracker", None)
         comp_state.pop("wait_tracker", None)
+        comp_state.pop("pre_activate_timeouts", None)
         if mark_blocked:
             repo_state = state["repos"].setdefault(repo, {})
             repo_state.setdefault("blocked_shas", {})[sha] = {
@@ -1830,6 +2152,8 @@ def _deploy_component(
         }
         receipt_path = write_receipt(cd_root, now_utc, receipt_doc)
         comp_state["last_receipt"] = receipt_path
+        save_ok, save_err = save_state_fn() if save_state_fn is not None else (True, "ok")
+        msg_detail = detail if save_ok else f"{detail}（另注意：記錄存不進去：{save_err}）"
         commit_subjects = git_commit_subjects(mirror_dir, prev_sha, sha, secrets_to_redact)
         tg_text = format_cd_telegram(
             outcome=outcome,
@@ -1838,7 +2162,7 @@ def _deploy_component(
             component=comp_id,
             sha=sha,
             prev_sha=prev_sha,
-            detail=detail,
+            detail=msg_detail,
             receipt_path=receipt_path,
             commit_subjects=commit_subjects,
             secrets_to_redact=secrets_to_redact,
@@ -1849,8 +2173,8 @@ def _deploy_component(
             "component": comp_id,
             "sha": sha,
             "prev_sha": prev_sha,
-            "status": outcome,
-            "detail": detail,
+            "status": outcome if save_ok else "STATE_SAVE_FAILED",
+            "detail": msg_detail,
             "paused": comp_state.get("paused", False),
             "consecutive_failures": comp_state.get("consecutive_failures", 0),
             "receipt_path": receipt_path,
@@ -1859,9 +2183,20 @@ def _deploy_component(
         }
 
     def _return_wait_busy(step_rec: dict, fallback_msg: str) -> dict:
-        if release_dir.exists() and not release_dir.is_symlink():
-            shutil.rmtree(str(release_dir), ignore_errors=True)
+        clean_ok, clean_err = _cleanup_release_dir(release_dir, cur_link, prev_release_dir)
         detail = _last_step_output_line(step_rec, fallback_msg, secrets_to_redact)
+        if not clean_ok:
+            full_err = f"{detail}；清理殘留資料夾失敗：{clean_err}"
+            _notify_leftover_release_once(full_err)
+            return {
+                "repo": repo,
+                "component": comp_id,
+                "sha": sha,
+                "prev_sha": prev_sha,
+                "status": "RELEASE_CLEANUP_FAILED",
+                "detail": full_err,
+                "mutated": False,
+            }
         return {
             "repo": repo,
             "component": comp_id,
@@ -1873,12 +2208,23 @@ def _deploy_component(
         }
 
     def _return_wait_human(step_rec: dict, fallback_msg: str) -> dict:
-        if release_dir.exists() and not release_dir.is_symlink():
-            shutil.rmtree(str(release_dir), ignore_errors=True)
+        clean_ok, clean_err = _cleanup_release_dir(release_dir, cur_link, prev_release_dir)
+        state["repos"].setdefault(repo, {}).pop("wait_tracker", None)
         comp_state.pop("wait_tracker", None)
         detail = _last_step_output_line(step_rec, fallback_msg, secrets_to_redact)
+        if not clean_ok:
+            full_err = f"{detail}；清理殘留資料夾失敗：{clean_err}"
+            _notify_leftover_release_once(full_err)
+            return {
+                "repo": repo,
+                "component": comp_id,
+                "sha": sha,
+                "prev_sha": prev_sha,
+                "status": "RELEASE_CLEANUP_FAILED",
+                "detail": full_err,
+                "mutated": False,
+            }
         if comp_state.get("wait_human_notified_sha") != sha:
-            comp_state["wait_human_notified_sha"] = sha
             rpath = write_receipt(
                 cd_root,
                 now_utc,
@@ -1895,7 +2241,7 @@ def _deploy_component(
                 },
             )
             comp_state["last_receipt"] = rpath
-            dispatch_telegram(
+            tg_ok, _ = dispatch_telegram(
                 tg_cfg,
                 format_cd_telegram(
                     outcome="WAIT_HUMAN",
@@ -1910,6 +2256,8 @@ def _deploy_component(
                     secrets_to_redact=secrets_to_redact,
                 ),
             )
+            if tg_ok:
+                comp_state["wait_human_notified_sha"] = sha
         return {
             "repo": repo,
             "component": comp_id,
@@ -1920,6 +2268,40 @@ def _deploy_component(
             "mutated": False,
         }
 
+    def _handle_pre_activate_timeout(outcome_on_fail: str, detail_msg: str) -> dict:
+        tracker = comp_state.get("pre_activate_timeouts")
+        if isinstance(tracker, dict) and tracker.get("sha") == sha:
+            count = int(tracker.get("count", 0) or 0) + 1
+        else:
+            count = 1
+        clean_ok, clean_err = _cleanup_release_dir(release_dir, cur_link, prev_release_dir)
+        if count < 3:
+            comp_state["pre_activate_timeouts"] = {"sha": sha, "count": count}
+            if not clean_ok:
+                full_err = f"{detail_msg}；清理殘留資料夾失敗：{clean_err}"
+                _notify_leftover_release_once(full_err)
+                return {
+                    "repo": repo,
+                    "component": comp_id,
+                    "sha": sha,
+                    "prev_sha": prev_sha,
+                    "status": "RELEASE_CLEANUP_FAILED",
+                    "detail": full_err,
+                    "mutated": False,
+                }
+            return {
+                "repo": repo,
+                "component": comp_id,
+                "sha": sha,
+                "prev_sha": prev_sha,
+                "status": "WAIT_BUSY",
+                "detail": f"{detail_msg}（第 {count}/3 次逾時，稍後重試）",
+                "mutated": False,
+            }
+        comp_state.pop("pre_activate_timeouts", None)
+        paused_now, _ = _bump_failure(comp_state, sha, detail_msg, now_utc)
+        return _finalize_failure("PAUSED" if paused_now else outcome_on_fail, detail_msg, mark_blocked=True)
+
     try:
         staging_root.mkdir(parents=True, exist_ok=True, mode=0o755)
         (runtime_root / "releases").mkdir(parents=True, exist_ok=True, mode=0o755)
@@ -1928,6 +2310,8 @@ def _deploy_component(
             with _timed_step("export_clean_source"):
                 export_clean_source(mirror_dir, sha, source_dir)
         except CdError as exc:
+            if "timed out" in exc.detail:
+                return _handle_pre_activate_timeout("PREPARE_FAILED", exc.detail)
             paused_now, _ = _bump_failure(comp_state, sha, exc.detail, now_utc)
             return _finalize_failure("PAUSED" if paused_now else "PREPARE_FAILED", exc.detail)
 
@@ -1966,6 +2350,8 @@ def _deploy_component(
                     return _return_wait_busy(last_step, err_msg)
                 if last_step.get("returncode") == HUMAN_WAIT_EXIT_CODE:
                     return _return_wait_human(last_step, err_msg)
+                if last_step.get("error") == "TIMEOUT":
+                    return _handle_pre_activate_timeout("PREFLIGHT_FAILED", err_msg)
                 paused_now, _ = _bump_failure(comp_state, sha, err_msg, now_utc)
                 return _finalize_failure("PAUSED" if paused_now else "PREFLIGHT_FAILED", err_msg)
 
@@ -1985,8 +2371,9 @@ def _deploy_component(
                 return _return_wait_busy(last_step, err_msg)
             if last_step.get("returncode") == HUMAN_WAIT_EXIT_CODE:
                 return _return_wait_human(last_step, err_msg)
-            if release_dir.exists() and not release_dir.is_symlink():
-                shutil.rmtree(str(release_dir), ignore_errors=True)
+            if last_step.get("error") == "TIMEOUT":
+                return _handle_pre_activate_timeout("PREPARE_FAILED", err_msg)
+            _cleanup_release_dir(release_dir, cur_link, prev_release_dir)
             paused_now, _ = _bump_failure(comp_state, sha, err_msg, now_utc)
             return _finalize_failure("PAUSED" if paused_now else "PREPARE_FAILED", err_msg)
 
@@ -2008,25 +2395,31 @@ def _deploy_component(
                 if not sum_ok:
                     raise CdError("SHA256_VERIFY_FAILED", sum_err)
         except CdError as exc:
-            if release_dir.exists() and not release_dir.is_symlink():
-                shutil.rmtree(str(release_dir), ignore_errors=True)
+            _cleanup_release_dir(release_dir, cur_link, prev_release_dir)
             paused_now, _ = _bump_failure(comp_state, sha, exc.detail, now_utc)
             return _finalize_failure("PAUSED" if paused_now else "VERIFY_FAILED", exc.detail)
 
         # Re-check remaining budget and blackout margin right before activate
         rem_before_act = deploy_deadline - time.monotonic()
         if rem_before_act <= 0:
-            if release_dir.exists() and not release_dir.is_symlink():
-                shutil.rmtree(str(release_dir), ignore_errors=True)
-            detail = "換版時間預算耗盡，已中止於切換前"
-            paused_now, _ = _bump_failure(comp_state, sha, detail, now_utc)
-            return _finalize_failure("PAUSED" if paused_now else "BUDGET_EXCEEDED", detail, mark_blocked=False)
+            return _handle_pre_activate_timeout("BUDGET_EXCEEDED", "換版時間預算耗盡，已中止於切換前")
 
         pre_act_now = now_utc if now_is_pinned else utc_now()
         bw_check = evaluate_blackout(pre_act_now, windows, max(MIN_PHASE_TIMEOUT_SEC, int(rem_before_act)))
         if not bw_check["allowed"]:
-            if release_dir.exists() and not release_dir.is_symlink():
-                shutil.rmtree(str(release_dir), ignore_errors=True)
+            clean_ok, clean_err = _cleanup_release_dir(release_dir, cur_link, prev_release_dir)
+            if not clean_ok:
+                full_err = f"{bw_check['window_reason']}；清理殘留資料夾失敗：{clean_err}"
+                _notify_leftover_release_once(full_err)
+                return {
+                    "repo": repo,
+                    "component": comp_id,
+                    "sha": sha,
+                    "prev_sha": prev_sha,
+                    "status": "RELEASE_CLEANUP_FAILED",
+                    "detail": full_err,
+                    "mutated": False,
+                }
             return {
                 "repo": repo,
                 "component": comp_id,
@@ -2078,14 +2471,7 @@ def _deploy_component(
                     return _finalize_failure("ROLLBACK_FAILED", f"{fail_reason}（無前版可回退）")
 
                 if act_returned_busy:
-                    cur_link = runtime_root / "current"
-                    switched_to_new = False
-                    if cur_link.is_symlink() or cur_link.exists():
-                        try:
-                            switched_to_new = os.path.realpath(cur_link) == os.path.realpath(release_dir)
-                        except OSError:
-                            switched_to_new = True
-                    if not switched_to_new:
+                    if _current_points_to_dir(cur_link, prev_release_dir):
                         prev_bindings_busy = _make_bindings(
                             repo,
                             branch,
@@ -2157,7 +2543,7 @@ def _deploy_component(
         finally:
             remove_maintenance_marker(marker_path)
 
-        # Success path
+        # Success path: update state and persist BEFORE sending success notification.
         comp_state["prev_sha"] = prev_sha
         comp_state["current_sha"] = sha
         comp_state["consecutive_failures"] = 0
@@ -2166,6 +2552,16 @@ def _deploy_component(
         comp_state["paused_at_utc"] = None
         comp_state.pop("wait_tracker", None)
         comp_state.pop("wait_human_notified_sha", None)
+        comp_state.pop("leftover_release_notified_sha", None)
+        comp_state.pop("state_mismatch_notified_sha", None)
+        comp_state.pop("pre_activate_timeouts", None)
+        repo_st_ok = state["repos"].setdefault(repo, {})
+        repo_st_ok.pop("wait_tracker", None)
+        if contract_sha256:
+            repo_st_ok["approved_contract_sha256"] = contract_sha256
+        if mark_repo_completed:
+            repo_st_ok["last_completed_sha"] = sha
+            repo_st_ok.pop("approved_gate_sha", None)
 
         protected = {sha}
         if prev_sha:
@@ -2193,7 +2589,35 @@ def _deploy_component(
         receipt_path = write_receipt(cd_root, now_utc, receipt_doc)
         comp_state["last_receipt"] = receipt_path
 
+        save_ok, save_err = save_state_fn() if save_state_fn is not None else (True, "ok")
         commit_subjects = git_commit_subjects(mirror_dir, prev_sha, sha, secrets_to_redact)
+        if not save_ok:
+            tg_text = format_cd_telegram(
+                outcome="DEPLOYED_STATE_SAVE_FAILED",
+                repo=repo,
+                display_name=display_name,
+                component=comp_id,
+                sha=sha,
+                prev_sha=prev_sha,
+                detail=save_err,
+                receipt_path=receipt_path,
+                commit_subjects=commit_subjects,
+                secrets_to_redact=secrets_to_redact,
+            )
+            tg_ok, tg_status = dispatch_telegram(tg_cfg, tg_text)
+            return {
+                "repo": repo,
+                "component": comp_id,
+                "sha": sha,
+                "prev_sha": prev_sha,
+                "status": "STATE_SAVE_FAILED",
+                "detail": save_err,
+                "pruned_releases": pruned,
+                "receipt_path": receipt_path,
+                "telegram": {"ok": tg_ok, "status": tg_status},
+                "mutated": True,
+            }
+
         tg_text = format_cd_telegram(
             outcome="DEPLOYED",
             repo=repo,
@@ -2286,6 +2710,24 @@ def run_once(
             }
 
         state = load_state(state_path)
+        state_save_failed = False
+        state_save_error = ""
+
+        def _save_state_now() -> tuple[bool, str]:
+            nonlocal state_save_attempted, state_save_failed, state_save_error
+            if dry_run:
+                return True, "dry_run"
+            state_save_attempted = True
+            try:
+                state["updated_at_utc"] = format_iso_utc(now_utc)
+                atomic_write_json(state_path, state, mode=0o600)
+                return True, "ok"
+            except (OSError, CdError) as exc:
+                state_save_failed = True
+                state_save_error = f"failed to save state.json: {exc}"
+                print(json.dumps({"ok": False, "status": "STATE_SAVE_FAILED", "detail": state_save_error}, ensure_ascii=False), file=sys.stderr)
+                return False, state_save_error
+
         github_token = read_github_token(registry)
         secrets_to_redact = _secret_values_for_redaction(registry, github_token)
         api_base = registry.get("github_api_base", GITHUB_API_DEFAULT)
@@ -2307,14 +2749,6 @@ def run_once(
         ) -> None:
             if dry_run:
                 return
-            entry: dict = {
-                "reason": reason,
-                "gate_kind": gate_kind,
-                "at_utc": format_iso_utc(now_utc),
-            }
-            if contract_sha256:
-                entry["contract_sha256"] = contract_sha256
-            repo_st.setdefault("manual_gate_shas", {})[sha] = entry
             rpath = write_receipt(cd_root, now_utc, {
                 "schema": "jcv.cd-receipt/v1",
                 "at_utc": format_iso_utc(now_utc),
@@ -2328,7 +2762,7 @@ def run_once(
                 if mirror_dir is not None
                 else None
             )
-            dispatch_telegram(tg_cfg, format_cd_telegram(
+            tg_ok, _ = dispatch_telegram(tg_cfg, format_cd_telegram(
                 outcome="MANUAL_GATE",
                 repo=repo_name,
                 display_name=display_name,
@@ -2340,6 +2774,15 @@ def run_once(
                 commit_subjects=subjects,
                 secrets_to_redact=secrets_to_redact,
             ))
+            entry: dict = {
+                "reason": reason,
+                "gate_kind": gate_kind,
+                "at_utc": format_iso_utc(now_utc),
+                "notified": bool(tg_ok),
+            }
+            if contract_sha256:
+                entry["contract_sha256"] = contract_sha256
+            repo_st.setdefault("manual_gate_shas", {})[sha] = entry
 
         total_api_calls = 0
         deployed_one_this_tick = False
@@ -2396,6 +2839,23 @@ def run_once(
                     if not dry_run:
                         repo_state["manual_gate_shas"].pop(remote_sha, None)
                 else:
+                    if not dry_run and mg.get("notified") is False:
+                        mirror_dir_mg = cd_root / "mirrors" / (repo.replace("/", "__") + ".git")
+                        prev_mg = repo_state.get("last_completed_sha")
+                        tg_ok, _ = dispatch_telegram(tg_cfg, format_cd_telegram(
+                            outcome="MANUAL_GATE",
+                            repo=repo,
+                            display_name=display_name,
+                            component="*",
+                            sha=remote_sha,
+                            prev_sha=prev_mg,
+                            detail=str(mg.get("reason") or ""),
+                            receipt_path=None,
+                            commit_subjects=git_commit_subjects(mirror_dir_mg, prev_mg, remote_sha, secrets_to_redact) if mirror_dir_mg.is_dir() else None,
+                            secrets_to_redact=secrets_to_redact,
+                        ))
+                        if tg_ok:
+                            mg["notified"] = True
                     repo_reports.append({
                         "repo": repo,
                         "sha": remote_sha,
@@ -2404,35 +2864,33 @@ def run_once(
                     })
                     continue
 
-            # Stage 2: Check-runs via GitHub REST API (skip only if already verified green and cached for this exact SHA)
+            # Stage 2: Check-runs via GitHub REST API — always re-verify uncompleted SHAs using ETag/304.
             cache = repo_state.get("ci_cache", {})
             cache_matches_sha = cache.get("sha") == remote_sha and isinstance(cache.get("check_runs"), list)
-            if repo_state.get("ci_green_sha") != remote_sha or not cache_matches_sha:
-                cached_etag = cache.get("etag") if cache_matches_sha else None
-                cached_runs = cache.get("check_runs") if cache_matches_sha else None
-                try:
-                    api_res = fetch_check_runs(
-                        api_base,
-                        repo,
-                        remote_sha,
-                        token=github_token,
-                        cached_etag=cached_etag,
-                        cached_runs=cached_runs,
-                    )
-                    total_api_calls += api_res["api_calls"]
-                except CdError as exc:
-                    repo_reports.append({"repo": repo, "sha": remote_sha, "status": exc.code, "detail": exc.detail})
-                    continue
+            cached_etag = cache.get("etag") if cache_matches_sha else None
+            cached_runs = cache.get("check_runs") if cache_matches_sha else None
+            try:
+                api_res = fetch_check_runs(
+                    api_base,
+                    repo,
+                    remote_sha,
+                    token=github_token,
+                    cached_etag=cached_etag,
+                    cached_runs=cached_runs,
+                )
+                total_api_calls += api_res["api_calls"]
+            except CdError as exc:
+                repo_reports.append({"repo": repo, "sha": remote_sha, "status": exc.code, "detail": exc.detail})
+                continue
 
-                if not dry_run:
-                    repo_state["ci_cache"] = {
-                        "sha": remote_sha,
-                        "etag": api_res["etag"],
-                        "check_runs": api_res["check_runs"],
-                    }
-                check_runs = api_res["check_runs"]
-            else:
-                check_runs = cache["check_runs"]
+            trimmed_runs = _trim_check_runs(api_res["check_runs"])
+            if not dry_run:
+                repo_state["ci_cache"] = {
+                    "sha": remote_sha,
+                    "etag": api_res["etag"],
+                    "check_runs": trimmed_runs,
+                }
+            check_runs = trimmed_runs
 
             # Fetch into bare mirror (isolated temp mirror during --dry-run)
             mirror_slug = repo.replace("/", "__") + ".git"
@@ -2483,10 +2941,22 @@ def run_once(
             ci_status, ci_detail = evaluate_required_checks(contract["required_checks"], check_runs)
             repo_windows = list(DEFAULT_GLOBAL_BLACKOUT_WINDOWS)
             repo_windows.extend(contract.get("blackout_windows", []))
-            if len(contract["components"]) == 1:
-                repo_windows.extend(contract["components"][0].get("blackout_windows", []))
             if ci_status == "PENDING":
                 if not dry_run:
+                    # Include blackout windows of components that would match this commit.
+                    for cand_comp in contract["components"]:
+                        cand_cur = state["components"].get(cand_comp["id"], {}).get("current_sha")
+                        if cand_cur == remote_sha:
+                            continue
+                        if not cand_cur:
+                            repo_windows.extend(cand_comp.get("blackout_windows", []))
+                            continue
+                        try:
+                            cand_changed, cand_ff = git_changed_files(mirror_dir, cand_cur, remote_sha)
+                        except CdError:
+                            continue
+                        if cand_ff and any(match_path_pattern(p, pat) for p in cand_changed for pat in cand_comp["path_filters"]):
+                            repo_windows.extend(cand_comp.get("blackout_windows", []))
                     waiting_names = list(ci_detail.get("pending") or []) + list(ci_detail.get("missing") or [])
                     wait_desc = "等待主線檢查通過：" + (", ".join(waiting_names) if waiting_names else "未知檢查")
                     should_notify, elapsed_sec = _update_wait_tracker(
@@ -2510,7 +2980,7 @@ def run_once(
                             "elapsed_sec": round(elapsed_sec, 1),
                             "detail": wait_desc,
                         })
-                        dispatch_telegram(tg_cfg, format_cd_telegram(
+                        tg_ok, _ = dispatch_telegram(tg_cfg, format_cd_telegram(
                             outcome="WAIT_TOO_LONG",
                             repo=repo,
                             display_name=display_name,
@@ -2522,6 +2992,8 @@ def run_once(
                             commit_subjects=git_commit_subjects(mirror_dir, prev_for_msg, remote_sha, secrets_to_redact),
                             secrets_to_redact=secrets_to_redact,
                         ))
+                        if tg_ok and isinstance(repo_state.get("wait_tracker"), dict):
+                            repo_state["wait_tracker"]["notified"] = True
                 repo_reports.append({
                     "repo": repo,
                     "sha": remote_sha,
@@ -2537,9 +3009,10 @@ def run_once(
                 ]
                 reason = "未通過檢查：" + (", ".join(failed_names) if failed_names else str(ci_detail.get("failed")))
                 if not dry_run:
+                    if repo_state.get("ci_green_sha") == remote_sha:
+                        repo_state["ci_green_sha"] = None
                     repo_state.pop("wait_tracker", None)
                     if repo_state.get("ci_failed_notified_sha") != remote_sha:
-                        repo_state["ci_failed_notified_sha"] = remote_sha
                         prev_for_msg = repo_state.get("last_completed_sha")
                         rpath = write_receipt(cd_root, now_utc, {
                             "schema": "jcv.cd-receipt/v1",
@@ -2550,7 +3023,7 @@ def run_once(
                             "outcome": "CI_FAILED",
                             "detail": reason,
                         })
-                        dispatch_telegram(tg_cfg, format_cd_telegram(
+                        tg_ok, _ = dispatch_telegram(tg_cfg, format_cd_telegram(
                             outcome="CI_FAILED",
                             repo=repo,
                             display_name=display_name,
@@ -2562,6 +3035,8 @@ def run_once(
                             commit_subjects=git_commit_subjects(mirror_dir, prev_for_msg, remote_sha, secrets_to_redact),
                             secrets_to_redact=secrets_to_redact,
                         ))
+                        if tg_ok:
+                            repo_state["ci_failed_notified_sha"] = remote_sha
                 repo_reports.append({
                     "repo": repo,
                     "sha": remote_sha,
@@ -2572,7 +3047,6 @@ def run_once(
 
             if not dry_run:
                 repo_state["ci_green_sha"] = remote_sha
-                repo_state.pop("wait_tracker", None)
 
             # Check contract approval hash & manual_gate_paths
             approved_hash = repo_entry.get("approved_contract_sha256") or repo_state.get("approved_contract_sha256")
@@ -2705,6 +3179,7 @@ def run_once(
                 if not dry_run:
                     repo_state["last_completed_sha"] = remote_sha
                     repo_state.pop("approved_gate_sha", None)
+                    repo_state.pop("wait_tracker", None)
                     repo_state["approved_contract_sha256"] = contract_sha256
                 repo_reports.append({
                     "repo": repo,
@@ -2729,12 +3204,15 @@ def run_once(
                 "WAIT_BUSY",
                 "WAIT_HUMAN",
                 "RELEASE_EXISTS_REFUSED",
+                "RELEASE_CLEANUP_FAILED",
+                "STATE_MISMATCH",
                 "PATH_OUT_OF_BOUNDS",
                 "COMPONENT_ID_COLLISION",
             }
             skipped_reports: list[dict] = []
             handled_report: dict | None = None
             for idx, target_comp in enumerate(matching_comps):
+                mark_repo_done = (len(matching_comps) == 1 and not skipped_reports)
                 comp_res = _deploy_component(
                     registry=registry,
                     cd_root=cd_root,
@@ -2749,54 +3227,57 @@ def run_once(
                     budget_sec=budget_sec,
                     dry_run=dry_run,
                     secrets_to_redact=secrets_to_redact,
+                    save_state_fn=_save_state_now,
+                    contract_sha256=contract_sha256,
+                    mark_repo_completed=mark_repo_done,
                 )
                 if not dry_run and comp_res["status"] == "WAIT_BUSY":
                     c_state = state["components"].get(target_comp["id"])
-                    if isinstance(c_state, dict):
-                        comp_windows = list(DEFAULT_GLOBAL_BLACKOUT_WINDOWS)
-                        comp_windows.extend(contract.get("blackout_windows", []))
-                        comp_windows.extend(target_comp.get("blackout_windows", []))
-                        busy_detail = str(comp_res.get("detail") or "系統忙碌中")
-                        wait_desc = f"等待系統空閒（{busy_detail}）"
-                        should_notify, elapsed_sec = _update_wait_tracker(
-                            c_state,
-                            sha=remote_sha,
-                            kind="WAIT_BUSY",
-                            now_utc=now_utc,
-                            windows=comp_windows,
-                            reason=wait_desc,
-                        )
-                        if should_notify:
-                            prev_for_msg = c_state.get("current_sha")
-                            rpath = write_receipt(cd_root, now_utc, {
-                                "schema": "jcv.cd-receipt/v1",
-                                "at_utc": format_iso_utc(now_utc),
-                                "repo": repo,
-                                "component": target_comp["id"],
-                                "sha": remote_sha,
-                                "prev_sha": prev_for_msg,
-                                "outcome": "WAIT_TOO_LONG",
-                                "wait_kind": "WAIT_BUSY",
-                                "elapsed_sec": round(elapsed_sec, 1),
-                                "detail": wait_desc,
-                            })
+                    comp_windows = list(DEFAULT_GLOBAL_BLACKOUT_WINDOWS)
+                    comp_windows.extend(contract.get("blackout_windows", []))
+                    comp_windows.extend(target_comp.get("blackout_windows", []))
+                    busy_detail = str(comp_res.get("detail") or "系統忙碌中")
+                    wait_desc = f"等待系統空閒（{busy_detail}）"
+                    should_notify, elapsed_sec = _update_wait_tracker(
+                        repo_state,
+                        sha=remote_sha,
+                        kind="WAIT_BUSY",
+                        now_utc=now_utc,
+                        windows=comp_windows,
+                        reason=wait_desc,
+                    )
+                    if should_notify:
+                        prev_for_msg = c_state.get("current_sha") if isinstance(c_state, dict) else repo_state.get("last_completed_sha")
+                        rpath = write_receipt(cd_root, now_utc, {
+                            "schema": "jcv.cd-receipt/v1",
+                            "at_utc": format_iso_utc(now_utc),
+                            "repo": repo,
+                            "component": target_comp["id"],
+                            "sha": remote_sha,
+                            "prev_sha": prev_for_msg,
+                            "outcome": "WAIT_TOO_LONG",
+                            "wait_kind": "WAIT_BUSY",
+                            "elapsed_sec": round(elapsed_sec, 1),
+                            "detail": wait_desc,
+                        })
+                        if isinstance(c_state, dict):
                             c_state["last_receipt"] = rpath
-                            dispatch_telegram(tg_cfg, format_cd_telegram(
-                                outcome="WAIT_TOO_LONG",
-                                repo=repo,
-                                display_name=display_name,
-                                component=target_comp["id"],
-                                sha=remote_sha,
-                                prev_sha=prev_for_msg,
-                                detail=wait_desc,
-                                receipt_path=rpath,
-                                commit_subjects=git_commit_subjects(mirror_dir, prev_for_msg, remote_sha, secrets_to_redact),
-                                secrets_to_redact=secrets_to_redact,
-                            ))
+                        tg_ok, _ = dispatch_telegram(tg_cfg, format_cd_telegram(
+                            outcome="WAIT_TOO_LONG",
+                            repo=repo,
+                            display_name=display_name,
+                            component=target_comp["id"],
+                            sha=remote_sha,
+                            prev_sha=prev_for_msg,
+                            detail=wait_desc,
+                            receipt_path=rpath,
+                            commit_subjects=git_commit_subjects(mirror_dir, prev_for_msg, remote_sha, secrets_to_redact),
+                            secrets_to_redact=secrets_to_redact,
+                        ))
+                        if tg_ok and isinstance(repo_state.get("wait_tracker"), dict):
+                            repo_state["wait_tracker"]["notified"] = True
                 elif not dry_run and comp_res["status"] != "WAIT_WINDOW":
-                    c_state = state["components"].get(target_comp["id"])
-                    if isinstance(c_state, dict):
-                        c_state.pop("wait_tracker", None)
+                    repo_state.pop("wait_tracker", None)
                 if comp_res["status"] in non_mutating_skip_statuses and idx + 1 < len(matching_comps):
                     skipped_reports.append(comp_res)
                     continue
@@ -2806,31 +3287,29 @@ def run_once(
             assert handled_report is not None
             if skipped_reports:
                 handled_report["skipped_components"] = skipped_reports
-            if handled_report["status"] == "DEPLOYED":
+            if handled_report["status"] in ("DEPLOYED", "RECONCILED"):
                 deployed_one_this_tick = True
                 repo_state["approved_contract_sha256"] = contract_sha256
                 if len(matching_comps) == 1 and not skipped_reports:
                     repo_state["last_completed_sha"] = remote_sha
                     repo_state.pop("approved_gate_sha", None)
-            elif dry_run and handled_report["status"] == "WOULD_DEPLOY":
+            elif dry_run and handled_report["status"] in ("WOULD_DEPLOY", "WOULD_RECONCILE"):
                 deployed_one_this_tick = True
             repo_reports.append(handled_report)
+            if state_save_failed:
+                break
 
         if not dry_run:
-            state_save_attempted = True
-            try:
-                state["updated_at_utc"] = format_iso_utc(now_utc)
-                atomic_write_json(state_path, state, mode=0o600)
-            except (OSError, CdError) as exc:
-                err_msg = f"failed to save state.json: {exc}"
-                print(json.dumps({"ok": False, "status": "STATE_SAVE_FAILED", "detail": err_msg}, ensure_ascii=False), file=sys.stderr)
+            if not state_save_failed:
+                _save_state_now()
+            if state_save_failed:
                 return {
                     "schema": "jcv.cd-run/v1",
                     "at_utc": format_iso_utc(now_utc),
                     "dry_run": dry_run,
                     "ok": False,
                     "status": "STATE_SAVE_FAILED",
-                    "detail": err_msg,
+                    "detail": state_save_error,
                     "free_gib": free_gib,
                     "api_calls": total_api_calls,
                     "repos": repo_reports,
@@ -3027,6 +3506,7 @@ def adopt_component(
     sha: str,
     apply: bool = False,
     only_component: bool = False,
+    replace_from: str | None = None,
     runtime_root: str | None = None,
     now_utc: datetime | None = None,
 ) -> dict:
@@ -3037,6 +3517,8 @@ def adopt_component(
         raise CdError("INVALID_REGISTRY", "; ".join(reg_errors))
     if not SHA40_RE.fullmatch(sha):
         raise CdError("INVALID_SHA", "sha must be 40-char lowercase hex")
+    if replace_from is not None and not SHA40_RE.fullmatch(replace_from):
+        raise CdError("INVALID_SHA", "replace_from must be 40-char lowercase hex")
     if not vc.COMPONENT_ID_RE.fullmatch(component_id):
         raise CdError("INVALID_COMPONENT_ID", f"invalid component id: {component_id!r}")
 
@@ -3090,28 +3572,59 @@ def adopt_component(
 
         state = load_state(state_path)
         existing = state["components"].get(component_id)
+        replacing = False
         if existing is not None:
             owner = existing.get("repo")
             if owner and owner != repo:
                 raise CdError("COMPONENT_ID_COLLISION", f"元件名 {component_id} 已被 {owner} 使用")
             existing_sha = existing.get("current_sha")
-            if existing_sha == sha:
-                return {
-                    "schema": "jcv.cd-adopt/v1",
-                    "status": "ALREADY_ADOPTED",
-                    "message": "已經登記",
-                    "repo": repo,
-                    "component": component_id,
-                    "sha": sha,
-                    "changed": False,
-                    "applied": False,
-                    "at_utc": format_iso_utc(now_utc),
-                }
-            if existing_sha is not None:
-                raise CdError(
-                    "COMPONENT_ALREADY_REGISTERED",
-                    f"元件 {component_id} 已登記不同版本 {existing_sha}（要求 {sha}）",
-                )
+            if replace_from is None:
+                if existing_sha == sha:
+                    return {
+                        "schema": "jcv.cd-adopt/v1",
+                        "status": "ALREADY_ADOPTED",
+                        "message": "已經登記",
+                        "repo": repo,
+                        "component": component_id,
+                        "sha": sha,
+                        "changed": False,
+                        "applied": False,
+                        "at_utc": format_iso_utc(now_utc),
+                    }
+                if existing_sha is not None:
+                    raise CdError(
+                        "COMPONENT_ALREADY_REGISTERED",
+                        f"元件 {component_id} 目前已登記 {existing_sha}（要求 {sha}）；要更正請加 --replace-from {existing_sha}",
+                    )
+            else:
+                if existing_sha is None:
+                    raise CdError(
+                        "REPLACE_FROM_MISMATCH",
+                        f"元件 {component_id} 尚未登記，無法使用 --replace-from {replace_from}",
+                    )
+                if existing_sha != replace_from:
+                    raise CdError(
+                        "REPLACE_FROM_MISMATCH",
+                        f"元件 {component_id} 目前登記的是 {existing_sha}，與 --replace-from {replace_from} 不符",
+                    )
+                if existing_sha == sha:
+                    return {
+                        "schema": "jcv.cd-adopt/v1",
+                        "status": "ALREADY_ADOPTED",
+                        "message": "已經登記",
+                        "repo": repo,
+                        "component": component_id,
+                        "sha": sha,
+                        "changed": False,
+                        "applied": False,
+                        "at_utc": format_iso_utc(now_utc),
+                    }
+                replacing = True
+        elif replace_from is not None:
+            raise CdError(
+                "REPLACE_FROM_MISMATCH",
+                f"元件 {component_id} 尚未登記，無法使用 --replace-from {replace_from}",
+            )
 
         plan = {
             "schema": "jcv.cd-adopt/v1",
@@ -3123,6 +3636,7 @@ def adopt_component(
             "release_dir": str(resolved_target),
             "only_component": bool(only_component),
             "set_last_completed_sha": bool(only_component),
+            "replace_from": replace_from,
             "at_utc": format_iso_utc(now_utc),
         }
         if not apply:
@@ -3147,6 +3661,16 @@ def adopt_component(
         )
         comp_state["repo"] = repo
         comp_state["current_sha"] = sha
+        if replacing:
+            comp_state["prev_sha"] = None
+            comp_state["consecutive_failures"] = 0
+            comp_state["paused"] = False
+            comp_state["pause_reason"] = None
+            comp_state["paused_at_utc"] = None
+            comp_state.pop("wait_human_notified_sha", None)
+            comp_state.pop("leftover_release_notified_sha", None)
+            comp_state.pop("state_mismatch_notified_sha", None)
+            comp_state.pop("pre_activate_timeouts", None)
         if only_component:
             repo_state = state["repos"].setdefault(
                 repo,
@@ -3160,6 +3684,8 @@ def adopt_component(
                 },
             )
             repo_state["last_completed_sha"] = sha
+            if replacing:
+                repo_state.pop("wait_tracker", None)
         state["updated_at_utc"] = format_iso_utc(now_utc)
         atomic_write_json(state_path, state, mode=0o600)
         plan["status"] = "ADOPTED"
@@ -3205,6 +3731,7 @@ def main(argv: list[str] | None = None) -> int:
     p_adopt.add_argument("--component", required=True)
     p_adopt.add_argument("--sha", required=True)
     p_adopt.add_argument("--runtime-root")
+    p_adopt.add_argument("--replace-from", help="Replace existing current_sha only when it matches this 40-hex SHA")
     p_adopt.add_argument("--only-component", action="store_true", help="Also set repos[R].last_completed_sha = sha")
     p_adopt.add_argument("--apply", action="store_true", help="Actually backup and write state.json")
     p_adopt.add_argument("--registry", default="/Volumes/JCV-Projects/runtime/_cd/registry.json")
@@ -3288,6 +3815,7 @@ def main(argv: list[str] | None = None) -> int:
                 sha=args.sha,
                 apply=args.apply,
                 only_component=args.only_component,
+                replace_from=args.replace_from,
                 runtime_root=args.runtime_root,
             )
             print(json.dumps(res, ensure_ascii=False))
