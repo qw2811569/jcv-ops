@@ -3007,6 +3007,502 @@ class CdPullerUnitTests(unittest.TestCase):
         reg["repos"][0]["enabled"] = True
         self.assertEqual(cd.run_once(reg, now_utc=SAFE_NOW + timedelta(minutes=5))["repos"][0]["status"], "NO_CHANGE")
 
+    def test_r2_pending_notifications_retry_after_block_and_receipt_write_error(self) -> None:
+        self.h.registry["repos"][0]["display_name"] = "看板"
+        v1 = self.h.commit_and_push(
+            {"app/ver.txt": "1", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok"},
+            contract=self.h.default_contract(),
+            message="feat: v1",
+        )
+        r1 = cd.run_once(self.h.registry, now_utc=SAFE_NOW)
+        self.assertEqual(r1["repos"][0]["status"], "DEPLOYED")
+        cur_link = self.h.runtime_root / "current"
+        self.assertEqual(cur_link.resolve().name, v1)
+        self.api.telegram_calls.clear()
+
+        # 3rd pre-activate timeout blocks v2 while Telegram fails -> queued in pending_notifications
+        orig_run = cd.run_step_commands
+        fake_gh = "ghp_PendingRedactionSecretToken1234567890"
+        v2 = self.h.commit_and_push({"app/ver.txt": "2"}, message=f"feat: v2 token={fake_gh}")
+
+        def _prepare_timeout_always(cmds, bindings, **kw):
+            if kw.get("phase") == "prepare_release":
+                rel = Path(bindings["release_dir"])
+                rel.mkdir(parents=True, exist_ok=True)
+                (rel / "partial.txt").write_text("half", encoding="utf-8")
+                return (
+                    False,
+                    [{"phase": "prepare_release", "index": 0, "argv": [], "returncode": None, "duration_sec": 120.0, "error": "TIMEOUT"}],
+                    f"prepare_release[0] timed out token={fake_gh}",
+                )
+            return orig_run(cmds, bindings, **kw)
+
+        with patch.object(cd, "run_step_commands", _prepare_timeout_always):
+            self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=5))["repos"][0]["status"], "WAIT_BUSY")
+            self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=10))["repos"][0]["status"], "WAIT_BUSY")
+            self.api.telegram_fail_next = True
+            r_blk = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=15))["repos"][0]
+
+        self.assertEqual(r_blk["status"], "PREPARE_FAILED")
+        self.assertEqual(cur_link.resolve().name, v1)
+        self.assertFalse((self.h.runtime_root / "releases" / v2).exists())
+        self.assertEqual(len(self.api.telegram_calls), 1)
+        st_blk = cd.load_state(self.h.cd_root / "state.json")
+        self.assertIn(v2, st_blk["repos"]["qw2811569/demo"]["blocked_shas"])
+        pending = st_blk.get("pending_notifications")
+        self.assertIsInstance(pending, list)
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["repo"], "qw2811569/demo")
+        self.assertEqual(pending[0]["sha"], v2)
+        self.assertEqual(pending[0]["kind"], "PREPARE_FAILED")
+        self.assertNotIn(fake_gh, pending[0]["text"])
+        self.assertIn("[REDACTED]", pending[0]["text"])
+
+        # Next round returns BLOCKED_SHA AND flushes pending notification once
+        r_retry = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=20))
+        self.assertEqual(r_retry["repos"][0]["status"], "BLOCKED_SHA")
+        self.assertEqual(len(self.api.telegram_calls), 2)
+        self.assertNotIn(fake_gh, self.api.telegram_calls[1]["payload"]["text"])
+        self.assertEqual(cur_link.resolve().name, v1)
+        self.assertFalse((self.h.runtime_root / "releases" / v2).exists())
+        st_flushed = cd.load_state(self.h.cd_root / "state.json")
+        self.assertEqual(st_flushed.get("pending_notifications", []), [])
+
+        # 3rd round does NOT re-send
+        r_again = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=25))
+        self.assertEqual(r_again["repos"][0]["status"], "BLOCKED_SHA")
+        self.assertEqual(len(self.api.telegram_calls), 2)
+
+        # Receipt write OSError must NOT drop deploy notification
+        self.api.telegram_calls.clear()
+        v3 = self.h.commit_and_push({"app/ver.txt": "3"}, message="feat: v3 receipt err")
+        with patch.object(cd, "write_receipt", side_effect=OSError("receipts read-only")):
+            r_v3 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=30))
+        self.assertTrue(r_v3["ok"])
+        self.assertEqual(r_v3["repos"][0]["status"], "DEPLOYED")
+        self.assertEqual(cur_link.resolve().name, v3)
+        self.assertTrue((self.h.runtime_root / "releases" / v3).is_dir())
+        self.assertEqual(len(self.api.telegram_calls), 1)
+        self.assertIn("看板 裝好了", self.api.telegram_calls[0]["payload"]["text"].splitlines()[0])
+        st_v3 = cd.load_state(self.h.cd_root / "state.json")
+        self.assertEqual(st_v3["components"]["svc-main"]["current_sha"], v3)
+        self.assertEqual(st_v3.get("pending_notifications", []), [])
+
+        # Dedup by (repo, sha, kind) + max 20 cap + old-engine schema fields intact
+        sample_state = cd.default_state()
+        for i in range(25):
+            sha_i = f"{i:040x}"
+            cd._enqueue_pending_notification(
+                sample_state,
+                repo="qw2811569/demo",
+                sha=sha_i,
+                kind="DEPLOYED",
+                text=f"msg-{i} {fake_gh}",
+                now_utc=SAFE_NOW + timedelta(seconds=i),
+                secrets_to_redact=[fake_gh],
+            )
+        # Re-enqueue existing key updates without duplicating
+        cd._enqueue_pending_notification(
+            sample_state,
+            repo="qw2811569/demo",
+            sha=f"{24:040x}",
+            kind="DEPLOYED",
+            text="msg-24-updated",
+            now_utc=SAFE_NOW + timedelta(seconds=99),
+        )
+        p_list = sample_state["pending_notifications"]
+        self.assertEqual(len(p_list), 20)
+        self.assertEqual(p_list[0]["sha"], f"{5:040x}")
+        self.assertEqual(p_list[-1]["sha"], f"{24:040x}")
+        self.assertEqual(p_list[-1]["text"], "msg-24-updated")
+        self.assertNotIn(fake_gh, p_list[0]["text"])
+        self.assertEqual(st_v3["schema"], "jcv.cd-state/v1")
+        self.assertIn("repos", st_v3)
+        self.assertIn("components", st_v3)
+
+    def test_r2_state_save_fail_marker_dedup_hourly_fallback_and_other_repo_runs(self) -> None:
+        # Prepare second repo
+        h2 = CdHarness(self.root / "repo2", self.api, self.port)
+        h2.repo_name = "qw2811569/demo2"
+        h2.registry["repos"][0]["repo"] = "qw2811569/demo2"
+        h2.registry["repos"][0]["display_name"] = "Podcast"
+        h2.registry["repos"][0]["git_url"] = str(h2.remote)
+        c2 = h2.default_contract()
+        c2["repo"] = "qw2811569/demo2"
+        c2["components"][0]["id"] = "svc-two"
+
+        reg = json.loads(json.dumps(self.h.registry))
+        reg["repos"][0]["display_name"] = "看板"
+        reg["repos"].append(h2.registry["repos"][0])
+
+        v1 = self.h.commit_and_push(
+            {"app/ver.txt": "1", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok"},
+            contract=self.h.default_contract(),
+            message="feat: r1 v1",
+        )
+        # First tick only repo 1 exists in reg
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW)["repos"][0]["status"], "DEPLOYED")
+        cur1 = self.h.runtime_root / "current"
+        cur2 = h2.runtime_root / "current"
+        self.assertEqual(cur1.resolve().name, v1)
+        self.api.telegram_calls.clear()
+
+        v2 = self.h.commit_and_push({"app/ver.txt": "2"}, message="feat: r1 v2")
+        r2_v1 = h2.commit_and_push(
+            {"app/ver.txt": "1", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok"},
+            contract=c2,
+            message="feat: r2 v1",
+        )
+
+        # Case A: state.json fails to save, receipts dir writable -> marker deduplicates; repo 2 STILL runs
+        orig_atomic = cd.atomic_write_json
+
+        def _fail_state_only(path, data, mode=0o600):
+            if Path(path).name == "state.json":
+                raise OSError("state.json read-only")
+            return orig_atomic(path, data, mode=mode)
+
+        t_base = datetime(2026, 12, 12, 1, 10, 0, tzinfo=timezone.utc)
+        with patch.object(cd, "atomic_write_json", _fail_state_only), redirect_stderr(io.StringIO()):
+            r_a1 = cd.run_once(reg, now_utc=t_base)
+            r_a2 = cd.run_once(reg, now_utc=t_base + timedelta(minutes=5))
+            r_a3 = cd.run_once(reg, now_utc=t_base + timedelta(minutes=10))
+
+        self.assertFalse(r_a1["ok"])
+        self.assertEqual(r_a1["status"], "STATE_SAVE_FAILED")
+        self.assertEqual(len(r_a1["repos"]), 2)
+        self.assertEqual(cur1.resolve().name, v2)
+        self.assertTrue((self.h.runtime_root / "releases" / v2).is_dir())
+        self.assertEqual(cur2.resolve().name, r2_v1)
+        self.assertTrue((h2.runtime_root / "releases" / r2_v1).is_dir())
+        self.assertEqual(r_a2["repos"][0]["status"], "STATE_SAVE_FAILED")
+        self.assertEqual(r_a3["repos"][0]["status"], "STATE_SAVE_FAILED")
+        r1_save_alerts = [
+            c for c in self.api.telegram_calls
+            if "看板 裝好了，但記錄存不進去" in c["payload"]["text"]
+        ]
+        self.assertEqual(len(r1_save_alerts), 1)
+        markers = list((self.h.cd_root / "receipts").glob("state-save-alert-*.json"))
+        self.assertGreaterEqual(len(markers), 1)
+        self.assertEqual(markers[0].stat().st_mode & 0o777, 0o600)
+        self.assertEqual(cd.load_state(self.h.cd_root / "state.json")["components"]["svc-main"]["current_sha"], v1)
+
+        # Case B: recover state briefly, then fail ALL writes (state.json + marker) -> max 1 alert per hour (minute < 5)
+        self.api.telegram_calls.clear()
+        self.assertTrue(cd.run_once(reg, now_utc=t_base + timedelta(minutes=15))["ok"])
+        self.assertEqual(cd.load_state(self.h.cd_root / "state.json")["components"]["svc-main"]["current_sha"], v2)
+        self.api.telegram_calls.clear()
+        v3 = self.h.commit_and_push({"app/ver.txt": "3"}, message="feat: r1 v3")
+
+        def _fail_all_writes(path, data, mode=0o600):
+            raise OSError("disk completely read-only")
+
+        t_hr = datetime(2026, 12, 12, 2, 0, 0, tzinfo=timezone.utc)
+        with patch.object(cd, "atomic_write_json", _fail_all_writes), redirect_stderr(io.StringIO()):
+            for tick in range(13):  # 02:00..02:55 + 03:00
+                cd.run_once(reg, now_utc=t_hr + timedelta(minutes=tick * 5))
+
+        self.assertEqual(cur1.resolve().name, v3)
+        self.assertTrue((self.h.runtime_root / "releases" / v3).is_dir())
+        r1_v3_alerts = [
+            c for c in self.api.telegram_calls
+            if "看板 裝好了，但記錄存不進去" in c["payload"]["text"] and v3[:12] in c["payload"]["text"]
+        ]
+        self.assertEqual(len(r1_v3_alerts), 2)  # 02:00 and 03:00 only
+        self.assertEqual(cd.load_state(self.h.cd_root / "state.json")["components"]["svc-main"]["current_sha"], v2)
+
+    def test_r2_github_unreachable_60m_notifies_once_across_all_three_stages(self) -> None:
+        self.h.registry["repos"][0]["display_name"] = "看板"
+        cur_link = self.h.runtime_root / "current"
+        v1 = self.h.commit_and_push(
+            {"app/ver.txt": "1", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok"},
+            contract=self.h.default_contract(),
+            message="feat: v1",
+        )
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW)["repos"][0]["status"], "DEPLOYED")
+        self.assertEqual(cur_link.resolve().name, v1)
+        self.api.telegram_calls.clear()
+
+        # Stage 1: git_ls_remote fails across daily 22:20-00:20 Taipei blackout (excluded!)
+        v2 = self.h.commit_and_push({"app/ver.txt": "2"}, message="feat: v2")
+        t_2125_tpe = datetime(2026, 12, 12, 13, 25, 0, tzinfo=timezone.utc)  # 21:25 TPE
+        with patch.object(cd, "git_ls_remote", side_effect=cd.CdError("GIT_LS_REMOTE_FAILED", "ls-remote conn reset")):
+            self.assertEqual(cd.run_once(self.h.registry, now_utc=t_2125_tpe)["repos"][0]["status"], "GIT_LS_REMOTE_FAILED")
+            # 22:20 TPE = 55 non-blackout min
+            self.assertEqual(cd.run_once(self.h.registry, now_utc=t_2125_tpe + timedelta(minutes=55))["repos"][0]["status"], "GIT_LS_REMOTE_FAILED")
+            # 00:20 TPE next day = still 55 non-blackout min (22:20-00:20 excluded)
+            self.assertEqual(cd.run_once(self.h.registry, now_utc=t_2125_tpe + timedelta(minutes=175))["repos"][0]["status"], "GIT_LS_REMOTE_FAILED")
+            self.assertEqual(len(self.api.telegram_calls), 0)
+            # 00:25 TPE = 60 non-blackout min -> notify ONCE
+            self.assertEqual(cd.run_once(self.h.registry, now_utc=t_2125_tpe + timedelta(minutes=180))["repos"][0]["status"], "GIT_LS_REMOTE_FAILED")
+            self.assertEqual(len(self.api.telegram_calls), 1)
+            msg1 = self.api.telegram_calls[0]["payload"]["text"]
+            self.assertEqual(msg1.splitlines()[0], "看板 連不到 GitHub，有新版也裝不了")
+            self.assertIn("ls-remote conn reset", msg1)
+            # Next tick does not duplicate
+            self.assertEqual(cd.run_once(self.h.registry, now_utc=t_2125_tpe + timedelta(minutes=185))["repos"][0]["status"], "GIT_LS_REMOTE_FAILED")
+            self.assertEqual(len(self.api.telegram_calls), 1)
+        self.assertEqual(cur_link.resolve().name, v1)
+        self.assertFalse((self.h.runtime_root / "releases" / v2).exists())
+
+        # Recover -> deploys v2 and resets tracker
+        r_v2 = cd.run_once(self.h.registry, now_utc=t_2125_tpe + timedelta(minutes=190))
+        self.assertEqual(r_v2["repos"][0]["status"], "DEPLOYED")
+        self.assertEqual(cur_link.resolve().name, v2)
+        st2 = cd.load_state(self.h.cd_root / "state.json")
+        self.assertNotIn("github_wait_tracker", st2["repos"]["qw2811569/demo"])
+
+        # Stage 2: fetch_check_runs returns HTTP 403 -> notifies once at 60m, NEVER deploys without green CI
+        self.api.telegram_calls.clear()
+        v3 = self.h.commit_and_push({"app/ver.txt": "3"}, mark_green=False, message="feat: v3")
+        t2 = t_2125_tpe + timedelta(minutes=240)
+        with patch.object(cd, "fetch_check_runs", side_effect=cd.CdError("GITHUB_API_HTTP_ERROR", "GitHub API HTTP 403")):
+            self.assertEqual(cd.run_once(self.h.registry, now_utc=t2)["repos"][0]["status"], "GITHUB_API_HTTP_ERROR")
+            self.assertEqual(cd.run_once(self.h.registry, now_utc=t2 + timedelta(minutes=59))["repos"][0]["status"], "GITHUB_API_HTTP_ERROR")
+            self.assertEqual(len(self.api.telegram_calls), 0)
+            self.assertEqual(cd.run_once(self.h.registry, now_utc=t2 + timedelta(minutes=60))["repos"][0]["status"], "GITHUB_API_HTTP_ERROR")
+            self.assertEqual(len(self.api.telegram_calls), 1)
+            self.assertIn("連不到 GitHub，有新版也裝不了", self.api.telegram_calls[0]["payload"]["text"].splitlines()[0])
+            self.assertIn("HTTP 403", self.api.telegram_calls[0]["payload"]["text"])
+            self.assertEqual(cd.run_once(self.h.registry, now_utc=t2 + timedelta(minutes=65))["repos"][0]["status"], "GITHUB_API_HTTP_ERROR")
+            self.assertEqual(len(self.api.telegram_calls), 1)
+        self.assertEqual(cur_link.resolve().name, v2)
+        self.assertFalse((self.h.runtime_root / "releases" / v3).exists())
+
+        # Recover with green CI -> deploys v3 and clears tracker
+        self.h.set_ci(v3, "completed", "success", etag='"v3ok"')
+        r_v3 = cd.run_once(self.h.registry, now_utc=t2 + timedelta(minutes=70))
+        self.assertEqual(r_v3["repos"][0]["status"], "DEPLOYED")
+        self.assertEqual(cur_link.resolve().name, v3)
+        self.assertNotIn("github_wait_tracker", cd.load_state(self.h.cd_root / "state.json")["repos"]["qw2811569/demo"])
+
+        # Stage 3: ensure_bare_mirror_and_fetch fails -> notifies once at 60m, recovers cleanly
+        self.api.telegram_calls.clear()
+        v4 = self.h.commit_and_push({"app/ver.txt": "4"}, message="feat: v4")
+        t3 = t2 + timedelta(minutes=120)
+        with patch.object(cd, "ensure_bare_mirror_and_fetch", side_effect=cd.CdError("GIT_FETCH_FAILED", "fetch timeout")):
+            self.assertEqual(cd.run_once(self.h.registry, now_utc=t3)["repos"][0]["status"], "GIT_FETCH_FAILED")
+            self.assertEqual(cd.run_once(self.h.registry, now_utc=t3 + timedelta(minutes=59))["repos"][0]["status"], "GIT_FETCH_FAILED")
+            self.assertEqual(len(self.api.telegram_calls), 0)
+            self.assertEqual(cd.run_once(self.h.registry, now_utc=t3 + timedelta(minutes=60))["repos"][0]["status"], "GIT_FETCH_FAILED")
+            self.assertEqual(len(self.api.telegram_calls), 1)
+            self.assertIn("fetch timeout", self.api.telegram_calls[0]["payload"]["text"])
+            self.assertEqual(cd.run_once(self.h.registry, now_utc=t3 + timedelta(minutes=65))["repos"][0]["status"], "GIT_FETCH_FAILED")
+            self.assertEqual(len(self.api.telegram_calls), 1)
+        self.assertEqual(cur_link.resolve().name, v3)
+        self.assertFalse((self.h.runtime_root / "releases" / v4).exists())
+
+        r_v4 = cd.run_once(self.h.registry, now_utc=t3 + timedelta(minutes=70))
+        self.assertEqual(r_v4["repos"][0]["status"], "DEPLOYED")
+        self.assertEqual(cur_link.resolve().name, v4)
+        self.assertNotIn("github_wait_tracker", cd.load_state(self.h.cd_root / "state.json")["repos"]["qw2811569/demo"])
+
+    def test_r2_cleanup_failure_reported_in_failure_notice_and_staging_leftover_blocks_new_staging(self) -> None:
+        self.h.registry["repos"][0]["display_name"] = "看板"
+        cur_link = self.h.runtime_root / "current"
+        v1 = self.h.commit_and_push(
+            {"app/ver.txt": "1", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok"},
+            contract=self.h.default_contract(),
+            message="feat: v1",
+        )
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW)["repos"][0]["status"], "DEPLOYED")
+        self.assertEqual(cur_link.resolve().name, v1)
+        orig_run = cd.run_step_commands
+
+        def _reset_comp_state() -> None:
+            st = cd.load_state(self.h.cd_root / "state.json")
+            st["components"]["svc-main"]["consecutive_failures"] = 0
+            st["components"]["svc-main"]["paused"] = False
+            st["components"]["svc-main"]["pause_reason"] = None
+            st["components"]["svc-main"]["paused_at_utc"] = None
+            cd.atomic_write_json(self.h.cd_root / "state.json", st, mode=0o600)
+
+        def _fail_cleanup(rel_dir, *_args, **_kw):
+            return False, f"無法刪除版本資料夾 (PermissionError)：{rel_dir}"
+
+        # Part A1: 3rd pre-activate timeout with cleanup failure
+        self.api.telegram_calls.clear()
+        v2 = self.h.commit_and_push({"app/ver.txt": "2"}, message="feat: v2 timeout")
+
+        def _prep_timeout(cmds, bindings, **kw):
+            if kw.get("phase") == "prepare_release":
+                Path(bindings["release_dir"]).mkdir(parents=True, exist_ok=True)
+                return False, [{"phase": "prepare_release", "index": 0, "argv": [], "returncode": None, "duration_sec": 120.0, "error": "TIMEOUT"}], "prepare_release[0] timed out"
+            return orig_run(cmds, bindings, **kw)
+
+        with patch.object(cd, "run_step_commands", _prep_timeout):
+            self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=5))["repos"][0]["status"], "WAIT_BUSY")
+            self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=10))["repos"][0]["status"], "WAIT_BUSY")
+            with patch.object(cd, "_cleanup_release_dir", _fail_cleanup):
+                r_t3 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=15))["repos"][0]
+        self.assertEqual(r_t3["status"], "PREPARE_FAILED")
+        self.assertTrue((self.h.runtime_root / "releases" / v2).is_dir())
+        self.assertEqual(cur_link.resolve().name, v1)
+        self.assertEqual(len(self.api.telegram_calls), 1)
+        self.assertIn(str(self.h.runtime_root / "releases" / v2), self.api.telegram_calls[0]["payload"]["text"])
+        self.assertIn(v2, cd.load_state(self.h.cd_root / "state.json")["repos"]["qw2811569/demo"]["blocked_shas"])
+        shutil.rmtree(str(self.h.runtime_root / "releases" / v2), ignore_errors=True)
+        _reset_comp_state()
+
+        # Part A2: general prepare_release failure with cleanup failure
+        self.api.telegram_calls.clear()
+        v3 = self.h.commit_and_push({"app/ver.txt": "3"}, message="feat: v3 prep fail")
+
+        def _prep_fail(cmds, bindings, **kw):
+            if kw.get("phase") == "prepare_release":
+                Path(bindings["release_dir"]).mkdir(parents=True, exist_ok=True)
+                return False, [{"phase": "prepare_release", "index": 0, "argv": [], "returncode": 2, "duration_sec": 1.0}], "prepare_release[0] exited with 2"
+            return orig_run(cmds, bindings, **kw)
+
+        with patch.object(cd, "run_step_commands", _prep_fail), patch.object(cd, "_cleanup_release_dir", _fail_cleanup):
+            r_p = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=20))["repos"][0]
+        self.assertEqual(r_p["status"], "PREPARE_FAILED")
+        self.assertTrue((self.h.runtime_root / "releases" / v3).is_dir())
+        self.assertEqual(cur_link.resolve().name, v1)
+        self.assertEqual(len(self.api.telegram_calls), 1)
+        self.assertIn(str(self.h.runtime_root / "releases" / v3), self.api.telegram_calls[0]["payload"]["text"])
+        self.assertIn(v3, cd.load_state(self.h.cd_root / "state.json")["repos"]["qw2811569/demo"]["blocked_shas"])
+        shutil.rmtree(str(self.h.runtime_root / "releases" / v3), ignore_errors=True)
+        _reset_comp_state()
+
+        # Part A3: VERIFY_FAILED with cleanup failure
+        self.api.telegram_calls.clear()
+        v4 = self.h.commit_and_push({"app/ver.txt": "4"}, message="feat: v4 verify fail")
+        with patch.object(cd, "verify_sha256sums", return_value=(False, "checksum mismatch")), patch.object(cd, "_cleanup_release_dir", _fail_cleanup):
+            r_v = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=25))["repos"][0]
+        self.assertEqual(r_v["status"], "VERIFY_FAILED")
+        self.assertTrue((self.h.runtime_root / "releases" / v4).is_dir())
+        self.assertEqual(cur_link.resolve().name, v1)
+        self.assertEqual(len(self.api.telegram_calls), 1)
+        self.assertIn(str(self.h.runtime_root / "releases" / v4), self.api.telegram_calls[0]["payload"]["text"])
+        self.assertIn(v4, cd.load_state(self.h.cd_root / "state.json")["repos"]["qw2811569/demo"]["blocked_shas"])
+        shutil.rmtree(str(self.h.runtime_root / "releases" / v4), ignore_errors=True)
+        _reset_comp_state()
+
+        # Part B: staging cleanup failure notifies once and prevents new staging dirs for same SHA
+        self.api.telegram_calls.clear()
+        act_mode = self.root / "stg_act_mode.txt"
+        act_mode.write_text("busy", encoding="utf-8")
+        stg_act = self.root / "stg_act.py"
+        stg_act.write_text(
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            "mode = Path(sys.argv[1]).read_text().strip()\n"
+            "target, link = Path(sys.argv[2]), Path(sys.argv[3])\n"
+            "if mode == 'busy':\n"
+            "    print('busy now', file=sys.stderr)\n"
+            "    sys.exit(75)\n"
+            "tmp = link.with_name('.tmp_link')\n"
+            "if tmp.is_symlink() or tmp.exists(): tmp.unlink()\n"
+            "os.symlink(str(target), str(tmp))\n"
+            "os.replace(str(tmp), str(link))\n",
+            encoding="utf-8",
+        )
+        c_stg = self.h.default_contract()
+        c_stg["components"][0]["activate"] = [[sys.executable, str(stg_act), str(act_mode), "{release_dir}", "{current_link}"]]
+        v_stg = self.h.commit_and_push({"app/ver.txt": "5"}, contract=c_stg, message="feat: v5 staging")
+        new_hash = cd.hashlib.sha256((self.h.work / "deploy" / "cd.json").read_bytes()).hexdigest()
+        cd.approve_contract(self.h.registry, "qw2811569/demo", new_hash, now_utc=SAFE_NOW + timedelta(minutes=29))
+
+        def _fail_staging_cleanup(staging_path: Path):
+            return False, f"無法刪除暫存資料夾 (PermissionError)：{staging_path}"
+
+        with patch.object(cd, "_cleanup_staging_dir", _fail_staging_cleanup):
+            r_s1 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=30))["repos"][0]
+        self.assertEqual(r_s1["status"], "WAIT_BUSY")
+        self.assertEqual(cur_link.resolve().name, v1)
+        self.assertFalse((self.h.runtime_root / "releases" / v_stg).exists())
+        stg_dir = self.h.cd_root / "staging"
+        stg_entries_1 = list(stg_dir.iterdir())
+        self.assertEqual(len(stg_entries_1), 1)
+        self.assertEqual(len(self.api.telegram_calls), 1)
+        self.assertEqual(self.api.telegram_calls[0]["payload"]["text"].splitlines()[0], "看板 有殘留的暫存資料夾，要人看")
+        st_s1 = cd.load_state(self.h.cd_root / "state.json")
+        self.assertEqual(st_s1["components"]["svc-main"]["leftover_staging"]["sha"], v_stg)
+        self.assertEqual(st_s1["components"]["svc-main"]["leftover_staging"]["path"], str(stg_entries_1[0]))
+
+        # Round 2 sees leftover staging -> refuses to create a second staging dir, no duplicate notice
+        r_s2 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=35))["repos"][0]
+        self.assertEqual(r_s2["status"], "STAGING_CLEANUP_FAILED")
+        self.assertEqual(cur_link.resolve().name, v1)
+        self.assertEqual(list(stg_dir.iterdir()), stg_entries_1)
+        self.assertEqual(len(self.api.telegram_calls), 1)
+        self.assertEqual(cd.load_state(self.h.cd_root / "state.json")["components"]["svc-main"]["consecutive_failures"], 0)
+
+        # Human removes leftover staging dir and system becomes free -> Round 3 deploys cleanly
+        shutil.rmtree(str(stg_entries_1[0]))
+        act_mode.write_text("ok", encoding="utf-8")
+        r_s3 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=40))["repos"][0]
+        self.assertEqual(r_s3["status"], "DEPLOYED")
+        self.assertEqual(cur_link.resolve().name, v_stg)
+        self.assertTrue((self.h.runtime_root / "releases" / v_stg).is_dir())
+        self.assertEqual(list(stg_dir.iterdir()), [])
+        self.assertNotIn("leftover_staging", cd.load_state(self.h.cd_root / "state.json")["components"]["svc-main"])
+
+    def test_r2_load_state_trims_legacy_ci_cache_for_disabled_and_no_change_repos(self) -> None:
+        v1 = self.h.commit_and_push(
+            {"app/ver.txt": "1", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok"},
+            contract=self.h.default_contract(),
+            message="feat: v1",
+        )
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW)["repos"][0]["status"], "DEPLOYED")
+        cur_link = self.h.runtime_root / "current"
+        self.assertEqual(cur_link.resolve().name, v1)
+        self.api.telegram_calls.clear()
+
+        legacy_secret = "ghp_LegacyCacheSecretValue1234567890"
+        fat_run = {
+            "id": 99,
+            "name": "ci/test",
+            "status": "completed",
+            "conclusion": "success",
+            "started_at": "2026-12-12T01:00:00Z",
+            "completed_at": "2026-12-12T01:01:00Z",
+            "html_url": "https://example.invalid/run/99",
+            "output": {"title": "debug", "text": f"token={legacy_secret}"},
+        }
+        state_path = self.h.cd_root / "state.json"
+        st = cd.load_state(state_path)
+        st["repos"]["qw2811569/demo"]["ci_cache"] = {"sha": v1, "etag": '"fat1"', "check_runs": [dict(fat_run)]}
+        st["repos"]["qw2811569/disabled-repo"] = {
+            "last_completed_sha": v1,
+            "ci_cache": {"sha": v1, "etag": '"fat2"', "check_runs": [dict(fat_run)]},
+        }
+        cd.atomic_write_json(state_path, st, mode=0o600)
+
+        reg = json.loads(json.dumps(self.h.registry))
+        reg["repos"].append(
+            {
+                "repo": "qw2811569/disabled-repo",
+                "display_name": "停用庫",
+                "git_url": str(self.h.remote),
+                "release_branch": "main",
+                "enabled": False,
+                "allowed_runtime_roots": [str(self.h.runtime_root)],
+                "allowed_lock_roots": [str(self.h.ssd_root / "locks")],
+            }
+        )
+
+        # load_state trims BOTH repos immediately
+        loaded = cd.load_state(state_path)
+        expected_keys = {"id", "name", "status", "conclusion", "started_at", "completed_at"}
+        for rname in ("qw2811569/demo", "qw2811569/disabled-repo"):
+            cached = loaded["repos"][rname]["ci_cache"]["check_runs"][0]
+            self.assertEqual(set(cached.keys()), expected_keys)
+            self.assertNotIn("output", cached)
+            self.assertNotIn("html_url", cached)
+
+        # run_once persists the trimmed cache even on NO_CHANGE and disabled repos
+        res = cd.run_once(reg, now_utc=SAFE_NOW + timedelta(minutes=5))
+        self.assertEqual(res["repos"][0]["status"], "NO_CHANGE")
+        self.assertEqual(self.api.telegram_calls, [])
+        self.assertEqual(cur_link.resolve().name, v1)
+        self.assertTrue((self.h.runtime_root / "releases" / v1).is_dir())
+        raw_after = state_path.read_text(encoding="utf-8")
+        self.assertNotIn(legacy_secret, raw_after)
+        self.assertNotIn('"output"', raw_after)
+        self.assertNotIn('"html_url"', raw_after)
+
 
 if __name__ == "__main__":
     unittest.main()
