@@ -5187,7 +5187,7 @@ BAND_MIN_AGE_SECONDS = 30 * 60
 BAND_DEFAULT_BUNDLES = ("/Volumes/T7 Shield/JCV-Projects.sparsebundle", "/Volumes/T7 Shield/JCV-Archive.sparsebundle")
 
 
-def _band_scan(bundle, seen, now, zero=None, checked_at=None, rebuild_zero=False, scan_start=None):
+def _band_scan(bundle, seen, now, zero=None, checked_at=None, rebuild_zero=False, scan_start=None, recheck=None):
     import runpy
     mod = runpy.run_path(str(Path(WORKER_SCRIPT).with_name("band_check.py")))
     try:
@@ -5204,6 +5204,7 @@ def _band_scan(bundle, seen, now, zero=None, checked_at=None, rebuild_zero=False
             on_progress=lambda bad_items, cleared_items: _checkpoint({"bad": bad_items, "cleared": cleared_items}),
             zero=zero,
             checked_at=checked_at,
+            recheck=recheck,
         )
     except OSError as exc:
         raise ValueError(f"{type(exc).__name__}: {exc.strerror or exc}") from None
@@ -5228,6 +5229,18 @@ def _band_has_valid_zero_meta(entry):
         and math.isfinite(c)
         and _band_checked_day(c) is not None
     )
+
+
+def _band_valid_recheck(entry):
+    raw = entry.get("recheck") if isinstance(entry, dict) else None
+    if isinstance(raw, list) and all(isinstance(x, str) for x in raw):
+        return list(raw)
+    return []
+
+
+def _band_natural_count(entry):
+    val = entry.get("natural_count") if isinstance(entry, dict) else 0
+    return val if isinstance(val, int) and not isinstance(val, bool) and val >= 0 else 0
 
 
 def _band_needs_scan_today(entry, today):
@@ -5278,6 +5291,7 @@ def _band_bundle_summary(entry, err):
     info = {
         "seen_count": len(entry["seen"]) if entry else 0,
         "bad_count": len(entry["bad"]) if entry else 0,
+        "natural_count": _band_natural_count(entry),
         "day": entry.get("day") if entry else None,
         "error": err,
     }
@@ -5361,6 +5375,8 @@ def _band_watch(config, state_dir, now, check_only, no_notify, dispatch, real_cl
                         "zero": list(res.get("zero", [])),
                         "bad": [],
                         "told": [],
+                        "recheck": [],
+                        "natural_count": 0,
                         "day": today,
                         "checked_at": new_checked_at,
                         "error_day": state["pending_error_day"].get(bpath),
@@ -5378,6 +5394,9 @@ def _band_watch(config, state_dir, now, check_only, no_notify, dispatch, real_cl
                 err = "逾時" if exc.timed_out else str(exc)
         elif entry is not None and (check_only or (now_tw.hour >= 7 and _band_needs_scan_today(entry, today))):
             rebuild_zero = not _band_has_valid_zero_meta(entry)
+            existing_recheck = _band_valid_recheck(entry)
+            last_scan_day = _band_checked_day(entry["checked_at"]) if not rebuild_zero else entry.get("day")
+            same_day = last_scan_day == today
             try:
                 if rebuild_zero:
                     scan_start = utc_now().timestamp() if real_clock else now.timestamp()
@@ -5389,21 +5408,29 @@ def _band_watch(config, state_dir, now, check_only, no_notify, dispatch, real_cl
                     res = _run_scan(
                         _band_scan, BAND_SCAN_SECONDS, bundle=bpath, seen=entry["seen"], now=now,
                         zero=entry["zero"], checked_at=entry["checked_at"],
+                        recheck=[] if same_day else existing_recheck,
                     )
                 unck = res.get("unchecked") or []
+                res_natural = res.get("natural") or []
+                res_recheck = res.get("recheck") or []
                 entry["bad"] = sorted(set(entry["bad"]) | set(res["bad"]))
-                if rebuild_zero and unck:
-                    entry["seen"] = sorted(set(entry["seen"]) | set(res["bad"]))
-                else:
-                    entry["seen"] = sorted(set(entry["seen"]) | set(res["good"]) | set(res["bad"]))
-                if not rebuild_zero:
-                    entry["zero"] = sorted(set(entry["zero"]) - set(res["good"]) - set(res["bad"]))
                 if unck:
+                    entry["seen"] = sorted(set(entry["seen"]) | set(res["bad"]))
+                    if not rebuild_zero:
+                        entry["zero"] = sorted(set(entry["zero"]) - set(res["good"]) - set(res["bad"]))
                     u0 = unck[0]
                     err = f"{len(unck)} 段沒判到（{u0['band']}：{u0['reason']}）"
                 else:
+                    entry["seen"] = sorted(set(entry["seen"]) | set(res["good"]) | set(res_natural) | set(res["bad"]))
                     if rebuild_zero:
                         entry["zero"] = sorted(set(res.get("zero", [])) - set(entry["bad"]))
+                    else:
+                        entry["zero"] = sorted(set(entry["zero"]) - set(res["good"]) - set(res["bad"]))
+                    if same_day:
+                        entry["recheck"] = sorted((set(existing_recheck) | set(res_recheck)) - set(res["bad"]))
+                    else:
+                        entry["recheck"] = sorted(set(res_recheck))
+                    entry["natural_count"] = len(res_natural)
                     entry["checked_at"] = new_checked_at
                     entry["day"] = today
                     entry.pop("manual_day", None)
