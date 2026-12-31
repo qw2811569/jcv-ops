@@ -1,0 +1,57 @@
+name: Run check part
+description: Set up toolchain and run one partitioned slice of scripts/check.py
+inputs:
+  part:
+    description: Partition spec i/n (for example 1/6)
+    required: true
+  python-version:
+    description: Python version to set up when not running in a container
+    required: true
+  in-container:
+    description: Whether the job runs inside the Python 3.9 container
+    required: false
+    default: 'false'
+outputs:
+  duration_sec:
+    description: Elapsed seconds for this check part
+    value: ${{ steps.run.outputs.duration_sec }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      if: inputs.in-container != 'true'
+      with:
+        python-version: ${{ inputs.python-version }}
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '22'
+    - name: Install zsh if missing
+      shell: bash
+      if: runner.os == 'Linux' && inputs.in-container != 'true'
+      run: |
+        if ! command -v zsh >/dev/null; then
+          sudo -n apt-get update
+          sudo -n apt-get install -y --no-install-recommends zsh
+        fi
+    - name: Run checks part
+      id: run
+      shell: bash
+      env:
+        CHECK_PART: ${{ inputs.part }}
+        IN_CONTAINER: ${{ inputs.in-container }}
+      run: |
+        start_ts="${PART_START_EPOCH:-$(date +%s)}"
+        set +e
+        if [ "$IN_CONTAINER" = "true" ]; then
+          chown -R tester "$GITHUB_WORKSPACE"
+          # Reap orphaned grandchildren so process-group timeout tests can observe shutdown.
+          runuser -u tester -- env PATH="$PATH" tini -s -- python3 -B scripts/check.py --part "$CHECK_PART"
+          rc=$?
+        else
+          python3 -B scripts/check.py --part "$CHECK_PART"
+          rc=$?
+        fi
+        set -e
+        end_ts="$(date +%s)"
+        echo "duration_sec=$((end_ts - start_ts))" >> "$GITHUB_OUTPUT"
+        exit "$rc"

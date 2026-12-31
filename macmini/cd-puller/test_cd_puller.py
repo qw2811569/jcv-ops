@@ -17,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import shutil
 import subprocess
 import sys
@@ -4974,5 +4975,71 @@ class CdPullerUnitTests(unittest.TestCase):
         self.assertNotIn("hc-real-error", msg_rbs)
 
 
+SHARD_ENV_VAR = "CD_PULLER_SHARD"
+_SHARD_RE = re.compile(r"^[1-9]\d*/[1-9]\d*$")
+
+
+def parse_shard_spec(raw: str) -> tuple[int, int]:
+    """Parse a 1-based shard spec 'i/n' with strict positive integers."""
+    if not isinstance(raw, str) or not _SHARD_RE.fullmatch(raw):
+        raise ValueError(f"invalid shard spec {raw!r}; expected 'i/n' with 1 <= i <= n")
+    idx_str, count_str = raw.split("/", 1)
+    shard_index = int(idx_str)
+    shard_count = int(count_str)
+    if shard_index > shard_count:
+        raise ValueError(f"invalid shard spec {raw!r}; index {shard_index} exceeds count {shard_count}")
+    return shard_index, shard_count
+
+
+def _case_key(case: unittest.TestCase) -> str:
+    return f"{type(case).__qualname__}.{case._testMethodName}"
+
+
+def _iter_test_cases(suite: unittest.TestSuite) -> list[unittest.TestCase]:
+    cases: list[unittest.TestCase] = []
+    for item in suite:
+        if isinstance(item, unittest.TestSuite):
+            cases.extend(_iter_test_cases(item))
+        else:
+            cases.append(item)
+    return cases
+
+
+def discover_test_ids(module=None) -> list[str]:
+    target = module if module is not None else sys.modules[__name__]
+    suite = unittest.defaultTestLoader.loadTestsFromModule(target)
+    return sorted(_case_key(case) for case in _iter_test_cases(suite))
+
+
+def select_shard_tests(items: list, shard_index: int, shard_count: int, *, key=None) -> list:
+    if shard_index < 1 or shard_count < 1 or shard_index > shard_count:
+        raise ValueError(f"invalid shard {shard_index}/{shard_count}; expected 1 <= i <= n")
+    ordered = sorted(items) if key is None else sorted(items, key=key)
+    return ordered[shard_index - 1 :: shard_count]
+
+
+class _ShardedTestLoader(unittest.TestLoader):
+    def __init__(self, shard_index: int, shard_count: int) -> None:
+        super().__init__()
+        if shard_index < 1 or shard_count < 1 or shard_index > shard_count:
+            raise ValueError(f"invalid shard {shard_index}/{shard_count}; expected 1 <= i <= n")
+        self.shard_index = shard_index
+        self.shard_count = shard_count
+
+    def loadTestsFromModule(self, module, *args, **kwargs):
+        suite = super().loadTestsFromModule(module, *args, **kwargs)
+        cases = _iter_test_cases(suite)
+        selected = select_shard_tests(cases, self.shard_index, self.shard_count, key=_case_key)
+        return self.suiteClass(selected)
+
+
 if __name__ == "__main__":
-    unittest.main()
+    raw_shard = os.environ.get(SHARD_ENV_VAR)
+    if raw_shard is None or raw_shard == "":
+        unittest.main()
+    else:
+        shard_i, shard_n = parse_shard_spec(raw_shard)
+        all_ids = discover_test_ids()
+        selected_ids = select_shard_tests(all_ids, shard_i, shard_n)
+        print(f"[cd-puller shard {shard_i}/{shard_n}: {len(selected_ids)}/{len(all_ids)} tests]", flush=True)
+        unittest.main(testLoader=_ShardedTestLoader(shard_i, shard_n))
