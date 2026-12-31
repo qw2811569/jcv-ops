@@ -960,6 +960,39 @@ class ProdWatchFeedOffloadIntegrationTests(unittest.TestCase):
         saved_big = json.loads((self.state_dir / "feed-offload.json").read_text(encoding="utf-8"))
         self.assertEqual(len(saved_big["pending_mismatch"]), 50)
 
+    def test_pending_mismatch_unwritable_state_dir_skips_send_until_writable(self):
+        res = {"action": "mismatch", "run": "2026-12-10-wed", "file": "080000Z/01-snapshot.json", "reason": "SHA-256 不一致"}
+        key = "2026-12-10-wed/080000Z/01-snapshot.json"
+        self._watch(_tw(2026, 12, 29, 4, 15), dispatch=lambda t: self._dispatch(t, ok=False),
+                    scan_fn=lambda fn, sec, **kw: res)
+        no_scan = lambda fn, sec, **kw: (_ for _ in ()).throw(AssertionError("must not scan"))
+        os.chmod(self.state_dir, 0o555)
+        try:
+            for minute in (0, 15, 30):
+                out = self._watch(_tw(2026, 12, 29, 10, minute), scan_fn=no_scan)
+                self.assertIn("state_error", out)
+                self.assertEqual(out["state_error"], "PermissionError")
+            self.assertEqual(self.sent, [])
+            self.assertEqual(sorted(p.name for p in self.state_dir.iterdir()), ["feed-offload.json"])
+            saved_locked = json.loads((self.state_dir / "feed-offload.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved_locked["pending_mismatch"], {key: "2026-12-29"})
+            self.assertEqual(saved_locked["told_mismatch"], [])
+        finally:
+            os.chmod(self.state_dir, 0o755)
+
+        out_ok = self._watch(_tw(2026, 12, 29, 10, 45), scan_fn=no_scan)
+        self.assertNotIn("state_error", out_ok)
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn(key, self.sent[0])
+        self.assertIn("2026-12-29", self.sent[0])
+        self.assertEqual(sorted(p.name for p in self.state_dir.iterdir()), ["feed-offload.json"])
+        saved_ok = json.loads((self.state_dir / "feed-offload.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved_ok["pending_mismatch"], {})
+        self.assertEqual(saved_ok["told_mismatch"], [key])
+
+        self._watch(_tw(2026, 12, 29, 11, 0), scan_fn=no_scan)
+        self.assertEqual(len(self.sent), 1)
+
     def test_replay_28_days_keeps_at_most_two_mature_runs(self):
         fo = _load_module("fo_replay", HERE / "feed_offload.py")
         start = datetime(2027, 1, 1, tzinfo=TAIPEI_TZ).date()

@@ -5513,16 +5513,22 @@ def _feed_offload_watch(config, state_dir, now, check_only, no_notify, dispatch)
         except Exception: return False
     retry_state_error = None
     if state["pending_mismatch"] and not no_notify:
-        if send(_format_pending_mismatch_message(state["pending_mismatch"])):
-            for pkey in state["pending_mismatch"]:
-                if pkey not in state["told_mismatch"]:
-                    state["told_mismatch"].append(pkey)
-            state["pending_mismatch"] = {}
-            try:
-                state_dir.mkdir(parents=True, exist_ok=True)
-                _save_json_state(state_path, state)
-            except OSError as exc:
-                retry_state_error = type(exc).__name__
+        try:
+            state_dir.mkdir(parents=True, exist_ok=True)
+            _save_json_state(state_path, state)
+        except OSError as exc:
+            retry_state_error = type(exc).__name__
+        else:
+            if send(_format_pending_mismatch_message(state["pending_mismatch"])):
+                for pkey in state["pending_mismatch"]:
+                    if pkey not in state["told_mismatch"]:
+                        state["told_mismatch"].append(pkey)
+                state["pending_mismatch"] = {}
+                try:
+                    state_dir.mkdir(parents=True, exist_ok=True)
+                    _save_json_state(state_path, state)
+                except OSError as exc:
+                    retry_state_error = type(exc).__name__
     skip = "outside_window" if not ((4, 15) <= (now_tw.hour, now_tw.minute) <= (5, 30)) else "done_today" if state["done_day"] == today else None
     if skip:
         out = {"path": str(state_path), "status": skip, "summary": state["last_summary"]}
@@ -5567,6 +5573,8 @@ def _feed_offload_watch(config, state_dir, now, check_only, no_notify, dispatch)
         _save_json_state(state_path, state)
     except OSError as exc:
         res = {**res, "state_error": type(exc).__name__}
+    if retry_state_error and "state_error" not in res:
+        res = {**res, "state_error": retry_state_error}
     return res
 
 
