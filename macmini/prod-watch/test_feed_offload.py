@@ -756,22 +756,241 @@ class ProdWatchFeedOffloadIntegrationTests(unittest.TestCase):
 
     def test_mismatch_alert_exact_text_once_and_only_recorded_when_sent(self):
         res = {"action": "mismatch", "run": "2026-12-10-wed", "file": "080000Z/01-snapshot.json", "reason": "SHA-256 不一致"}
-        # Failed dispatch -> not recorded
+        # Failed dispatch -> saved in pending_mismatch, not told_mismatch
         self._watch(_tw(2026, 12, 29, 4, 20), dispatch=lambda t: self._dispatch(t, ok=False),
                     scan_fn=lambda fn, sec, **kw: res)
         saved = json.loads((self.state_dir / "feed-offload.json").read_text(encoding="utf-8"))
         self.assertEqual(saved["told_mismatch"], [])
-        # --no-notify -> suppressed, not recorded
+        self.assertEqual(saved["pending_mismatch"], {"2026-12-10-wed/080000Z/01-snapshot.json": "2026-12-29"})
+        # --no-notify -> suppressed, neither sends nor clears pending_mismatch
         self._watch(_tw(2026, 12, 29, 4, 35), no_notify=True, scan_fn=lambda fn, sec, **kw: res)
         self.assertEqual(self.sent, [])
-        # Successful send -> exact text recorded once
+        saved2 = json.loads((self.state_dir / "feed-offload.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved2["pending_mismatch"], {"2026-12-10-wed/080000Z/01-snapshot.json": "2026-12-29"})
+        # Successful send on retry -> sends dated retry text once, moves key to told_mismatch and clears pending
         self._watch(_tw(2026, 12, 29, 4, 50), scan_fn=lambda fn, sec, **kw: res)
         self.assertEqual(
             self.sent,
-            ["放料暫存搬去外接碟後核對不對：2026-12-10-wed/080000Z/01-snapshot.json。已經停下來，沒有再刪。叫 t8 看。"],
+            ["放料暫存搬去外接碟後核對不對：2026-12-10-wed/080000Z/01-snapshot.json（2026-12-29 發現）。已經停下來，沒有再刪。叫 t8 看。"],
         )
+        saved3 = json.loads((self.state_dir / "feed-offload.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved3["told_mismatch"], ["2026-12-10-wed/080000Z/01-snapshot.json"])
+        self.assertEqual(saved3["pending_mismatch"], {})
         # Next day -> still no resend of mismatch text
         self._watch(_tw(2026, 12, 30, 4, 20), scan_fn=lambda fn, sec, **kw: res)
+        self.assertEqual(len(self.sent), 1)
+        # Immediate first-time send on a fresh key -> exact original text without discovery date
+        res2 = {"action": "mismatch", "run": "2026-12-11-thu", "file": "080000Z/01-snapshot.json", "reason": "SHA-256 不一致"}
+        self._watch(_tw(2026, 12, 30, 4, 35), scan_fn=lambda fn, sec, **kw: res2)
+        self.assertEqual(
+            self.sent[-1],
+            "放料暫存搬去外接碟後核對不對：2026-12-11-thu/080000Z/01-snapshot.json。已經停下來，沒有再刪。叫 t8 看。",
+        )
+
+    def test_mismatch_failed_at_0415_retried_once_at_0430_and_cross_day_when_next_day_passes(self):
+        # Scenario A: same day 04:15 fails -> 04:30 succeeds (bad_run skipped, scan returns idle) -> retries once
+        res = {"action": "mismatch", "run": "2026-12-10-wed", "file": "080000Z/01-snapshot.json", "reason": "SHA-256 不一致"}
+        key = "2026-12-10-wed/080000Z/01-snapshot.json"
+        self._watch(_tw(2026, 12, 29, 4, 15), dispatch=lambda t: self._dispatch(t, ok=False),
+                    scan_fn=lambda fn, sec, **kw: res)
+        saved = json.loads((self.state_dir / "feed-offload.json").read_text(encoding="utf-8"))
+        self.assertIn("2026-12-10-wed", saved["bad_runs"])
+        self.assertEqual(saved["pending_mismatch"], {key: "2026-12-29"})
+        self.assertEqual(saved["told_mismatch"], [])
+
+        self._watch(_tw(2026, 12, 29, 4, 30), scan_fn=lambda fn, sec, **kw: {"action": "idle"})
+        self.assertEqual(
+            self.sent,
+            [f"放料暫存搬去外接碟後核對不對：{key}（2026-12-29 發現）。已經停下來，沒有再刪。叫 t8 看。"],
+        )
+        saved_after = json.loads((self.state_dir / "feed-offload.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved_after["told_mismatch"], [key])
+        self.assertEqual(saved_after["pending_mismatch"], {})
+        self._watch(_tw(2026, 12, 29, 4, 45), scan_fn=lambda fn, sec, **kw: {"action": "idle"})
+        self.assertEqual(len(self.sent), 1)
+
+        # Scenario B: cross day, next day verifies OK -> STILL retries with yesterday's discovery date
+        self.sent.clear()
+        self.state_dir.joinpath("feed-offload.json").unlink()
+        self._watch(_tw(2026, 12, 29, 4, 15), dispatch=lambda t: self._dispatch(t, ok=False),
+                    scan_fn=lambda fn, sec, **kw: res)
+        self._watch(
+            _tw(2026, 12, 30, 4, 15),
+            scan_fn=lambda fn, sec, **kw: {"action": "delete", "run": "2026-12-10-wed", "files": 1, "bytes": 1024, "seconds": 0.5},
+        )
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn(key, self.sent[0])
+        self.assertIn("2026-12-29", self.sent[0])
+        self.assertNotIn("2026-12-30", self.sent[0])
+        saved_b = json.loads((self.state_dir / "feed-offload.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved_b["told_mismatch"], [key])
+        self.assertEqual(saved_b["pending_mismatch"], {})
+        self._watch(_tw(2026, 12, 30, 4, 30), scan_fn=lambda fn, sec, **kw: {"action": "idle"})
+        self.assertEqual(len(self.sent), 1)
+
+    def test_pending_mismatch_retried_outside_window_and_done_today_and_respects_suppression(self):
+        res = {"action": "mismatch", "run": "2026-12-10-wed", "file": "080000Z/01-snapshot.json", "reason": "SHA-256 不一致"}
+        key = "2026-12-10-wed/080000Z/01-snapshot.json"
+        self._watch(_tw(2026, 12, 29, 4, 15), dispatch=lambda t: self._dispatch(t, ok=False),
+                    scan_fn=lambda fn, sec, **kw: res)
+        # feed_offload=False -> no send, not cleared
+        self._watch(_tw(2026, 12, 29, 10, 0), config={"feed_offload": False},
+                    scan_fn=lambda fn, sec, **kw: (_ for _ in ()).throw(AssertionError("must not scan")))
+        # check_only -> no send, not cleared, file untouched
+        before = (self.state_dir / "feed-offload.json").read_text(encoding="utf-8")
+        self._watch(_tw(2026, 12, 29, 10, 15), check_only=True,
+                    scan_fn=lambda fn, sec, **kw: (_ for _ in ()).throw(AssertionError("must not scan")))
+        self.assertEqual((self.state_dir / "feed-offload.json").read_text(encoding="utf-8"), before)
+        # no_notify -> no send, not cleared
+        self._watch(_tw(2026, 12, 29, 10, 30), no_notify=True,
+                    scan_fn=lambda fn, sec, **kw: (_ for _ in ()).throw(AssertionError("must not scan")))
+        self.assertEqual(self.sent, [])
+        self.assertEqual(
+            json.loads((self.state_dir / "feed-offload.json").read_text(encoding="utf-8"))["pending_mismatch"],
+            {key: "2026-12-29"},
+        )
+        # Outside window normal -> retries once without calling _run_scan
+        self._watch(_tw(2026, 12, 29, 10, 45),
+                    scan_fn=lambda fn, sec, **kw: (_ for _ in ()).throw(AssertionError("must not scan")))
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("2026-12-29", self.sent[0])
+        # Subsequent outside-window patrol -> no resend, no scan
+        self._watch(_tw(2026, 12, 29, 11, 0),
+                    scan_fn=lambda fn, sec, **kw: (_ for _ in ()).throw(AssertionError("must not scan")))
+        self.assertEqual(len(self.sent), 1)
+        # done_today with pending_mismatch -> retries without calling _run_scan
+        self.sent.clear()
+        (self.state_dir / "feed-offload.json").write_text(json.dumps({
+            "done_day": "2026-12-30",
+            "pending_mismatch": {key: "2026-12-29"},
+            "told_mismatch": [],
+        }), encoding="utf-8")
+        r_done = self._watch(_tw(2026, 12, 30, 5, 0),
+                             scan_fn=lambda fn, sec, **kw: (_ for _ in ()).throw(AssertionError("must not scan")))
+        self.assertEqual(r_done["status"], "done_today")
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(
+            json.loads((self.state_dir / "feed-offload.json").read_text(encoding="utf-8"))["pending_mismatch"],
+            {},
+        )
+
+    def test_pending_mismatch_multiple_keys_combined_and_capped_at_50(self):
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        k1, k2 = "2026-12-09-tue/080000Z/01-snapshot.json", "2026-12-10-wed/080000Z/01-snapshot.json"
+        (self.state_dir / "feed-offload.json").write_text(json.dumps({
+            "pending_mismatch": {k1: "2026-12-28", k2: "2026-12-29"},
+            "told_mismatch": [],
+        }), encoding="utf-8")
+        self._watch(_tw(2026, 12, 29, 12, 0),
+                    scan_fn=lambda fn, sec, **kw: (_ for _ in ()).throw(AssertionError("must not scan")))
+        self.assertEqual(len(self.sent), 1)
+        msg = self.sent[0]
+        self.assertIn("放料暫存搬去外接碟後核對不對", msg)
+        self.assertIn("已經停下來，沒有再刪。叫 t8 看。", msg)
+        self.assertIn(k1, msg)
+        self.assertIn("2026-12-28", msg)
+        self.assertIn(k2, msg)
+        self.assertIn("2026-12-29", msg)
+        saved = json.loads((self.state_dir / "feed-offload.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["pending_mismatch"], {})
+        self.assertEqual(set(saved["told_mismatch"]), {k1, k2})
+
+        # Cap at 50 entries and values are YYYY-MM-DD only (never full alert text)
+        self.sent.clear()
+        for i in range(55):
+            res_i = {"action": "mismatch", "run": f"2026-12-{1 + (i % 28):02d}-r{i}", "file": "01-snapshot.json", "reason": "bad"}
+            self._watch(_tw(2026, 12, 30, 4, 20), dispatch=lambda t: self._dispatch(t, ok=False),
+                        scan_fn=lambda fn, sec, r=res_i, **kw: r)
+        saved_cap = json.loads((self.state_dir / "feed-offload.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(saved_cap["pending_mismatch"]), 50)
+        for v in saved_cap["pending_mismatch"].values():
+            self.assertEqual(v, "2026-12-30")
+
+    def test_legacy_and_corrupt_pending_mismatch_state_handled_safely(self):
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        # Legacy state without pending_mismatch key
+        (self.state_dir / "feed-offload.json").write_text(json.dumps({
+            "done_day": None, "told_mismatch": [],
+        }), encoding="utf-8")
+        self._watch(_tw(2026, 12, 29, 10, 0),
+                    scan_fn=lambda fn, sec, **kw: (_ for _ in ()).throw(AssertionError("must not scan")))
+        self.assertEqual(self.sent, [])
+
+        # Corrupt types for pending_mismatch
+        for bad_val in ("str", ["list"], 123, None):
+            (self.state_dir / "feed-offload.json").write_text(json.dumps({
+                "pending_mismatch": bad_val, "told_mismatch": [],
+            }), encoding="utf-8")
+            self._watch(_tw(2026, 12, 29, 10, 0),
+                        scan_fn=lambda fn, sec, **kw: (_ for _ in ()).throw(AssertionError("must not scan")))
+        self.assertEqual(self.sent, [])
+
+        # Mixed valid/invalid dict entries + already told entry
+        (self.state_dir / "feed-offload.json").write_text(json.dumps({
+            "told_mismatch": ["already/told"],
+            "pending_mismatch": {
+                "": "2026-12-29",
+                "bad/1": "not-a-date",
+                "bad/2": 999,
+                "bad/3": None,
+                "already/told": "2026-12-29",
+                "valid/key": "2026-12-28",
+            },
+        }), encoding="utf-8")
+        self._watch(_tw(2026, 12, 29, 10, 0),
+                    scan_fn=lambda fn, sec, **kw: (_ for _ in ()).throw(AssertionError("must not scan")))
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("valid/key", self.sent[0])
+        self.assertIn("2026-12-28", self.sent[0])
+        self.assertNotIn("already/told", self.sent[0])
+        self.assertNotIn("bad/1", self.sent[0])
+
+        # Dict with 60 valid entries truncated to 50
+        self.sent.clear()
+        big_pending = {f"run-{i:02d}/file.json": "2026-12-28" for i in range(60)}
+        (self.state_dir / "feed-offload.json").write_text(json.dumps({
+            "pending_mismatch": big_pending, "told_mismatch": [],
+        }), encoding="utf-8")
+        self._watch(_tw(2026, 12, 29, 10, 0), dispatch=lambda t: self._dispatch(t, ok=False),
+                    scan_fn=lambda fn, sec, **kw: (_ for _ in ()).throw(AssertionError("must not scan")))
+        self.assertEqual(self.sent, [])
+        # Trigger a save via idle inside window and confirm capped at 50
+        self._watch(_tw(2026, 12, 29, 4, 20), dispatch=lambda t: self._dispatch(t, ok=False),
+                    scan_fn=lambda fn, sec, **kw: {"action": "idle"})
+        saved_big = json.loads((self.state_dir / "feed-offload.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(saved_big["pending_mismatch"]), 50)
+
+    def test_pending_mismatch_unwritable_state_dir_skips_send_until_writable(self):
+        res = {"action": "mismatch", "run": "2026-12-10-wed", "file": "080000Z/01-snapshot.json", "reason": "SHA-256 不一致"}
+        key = "2026-12-10-wed/080000Z/01-snapshot.json"
+        self._watch(_tw(2026, 12, 29, 4, 15), dispatch=lambda t: self._dispatch(t, ok=False),
+                    scan_fn=lambda fn, sec, **kw: res)
+        no_scan = lambda fn, sec, **kw: (_ for _ in ()).throw(AssertionError("must not scan"))
+        os.chmod(self.state_dir, 0o555)
+        try:
+            for minute in (0, 15, 30):
+                out = self._watch(_tw(2026, 12, 29, 10, minute), scan_fn=no_scan)
+                self.assertIn("state_error", out)
+                self.assertEqual(out["state_error"], "PermissionError")
+            self.assertEqual(self.sent, [])
+            self.assertEqual(sorted(p.name for p in self.state_dir.iterdir()), ["feed-offload.json"])
+            saved_locked = json.loads((self.state_dir / "feed-offload.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved_locked["pending_mismatch"], {key: "2026-12-29"})
+            self.assertEqual(saved_locked["told_mismatch"], [])
+        finally:
+            os.chmod(self.state_dir, 0o755)
+
+        out_ok = self._watch(_tw(2026, 12, 29, 10, 45), scan_fn=no_scan)
+        self.assertNotIn("state_error", out_ok)
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn(key, self.sent[0])
+        self.assertIn("2026-12-29", self.sent[0])
+        self.assertEqual(sorted(p.name for p in self.state_dir.iterdir()), ["feed-offload.json"])
+        saved_ok = json.loads((self.state_dir / "feed-offload.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved_ok["pending_mismatch"], {})
+        self.assertEqual(saved_ok["told_mismatch"], [key])
+
+        self._watch(_tw(2026, 12, 29, 11, 0), scan_fn=no_scan)
         self.assertEqual(len(self.sent), 1)
 
     def test_replay_28_days_keeps_at_most_two_mature_runs(self):

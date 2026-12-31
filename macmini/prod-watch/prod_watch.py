@@ -54,6 +54,7 @@ MAX_ATTEMPT_FILES = 8192
 IMAP_ATTEMPT_CACHE = "imap-attempts-v1.json"
 MAX_LAUNCH_FILES = 8192
 MAX_TELEGRAM_TEXT = 3900
+MAX_TELEGRAM_PARTS = 5
 MAX_TELEGRAM_RESPONSE = 64 * 1024
 HYGIENE_REPO_MARKERS = frozenset({".git", "node_modules", ".venv", "package.json"})
 HYGIENE_STATE_SCHEMA = "jcv.prod-watch-hygiene/v1"
@@ -3590,6 +3591,98 @@ def format_recovery_message(host_label, now, recoveries):
     return "\n".join(lines)
 
 
+def _telegram_part_header(part_num, total_parts):
+    return f"（接上一則 {part_num}/{total_parts}）"
+
+
+def _telegram_truncation_footer(remaining_lines):
+    return f"還有 {remaining_lines} 行沒列出，叫 t8 看巡檢紀錄"
+
+
+def _split_telegram_text(text, max_len=None, max_parts=MAX_TELEGRAM_PARTS):
+    limit = MAX_TELEGRAM_TEXT if max_len is None else max_len
+    if len(text) <= limit:
+        return [text]
+    lines = text.split("\n")
+    total_lines = len(lines)
+    header_reserve = len(_telegram_part_header(max_parts, max_parts)) + 1 if max_parts > 1 else 0
+    raw_parts = []
+    idx = 0
+    carry = None
+    pre_last_state = (0, None)
+    for part_idx in range(max_parts):
+        if idx >= total_lines:
+            break
+        if part_idx == max_parts - 1:
+            pre_last_state = (idx, carry)
+        cap = limit if part_idx == 0 else max(1, limit - header_reserve)
+        buf = []
+        cur_len = 0
+        while idx < total_lines:
+            piece = carry if carry is not None else lines[idx]
+            if not buf:
+                if len(piece) <= cap:
+                    buf.append(piece)
+                    cur_len = len(piece)
+                    idx += 1
+                    carry = None
+                else:
+                    buf.append(piece[:cap])
+                    carry = piece[cap:]
+                    break
+            elif cur_len + 1 + len(piece) <= cap:
+                buf.append(piece)
+                cur_len += 1 + len(piece)
+                idx += 1
+                carry = None
+            else:
+                break
+        raw_parts.append(buf)
+    if idx >= total_lines:
+        total = len(raw_parts)
+        return [
+            "\n".join(buf) if part_num == 1 else f"{_telegram_part_header(part_num, total)}\n" + "\n".join(buf)
+            for part_num, buf in enumerate(raw_parts, start=1)
+        ]
+    # Overflowed max_parts: rebuild final part to include truncation footer.
+    idx, carry = pre_last_state
+    last_header = _telegram_part_header(max_parts, max_parts) + "\n" if max_parts > 1 else ""
+    last_cap = limit - len(last_header)
+    last_buf = []
+    cur_len = 0
+    while idx < total_lines:
+        rem_after = total_lines - (idx + 1)
+        if rem_after <= 0:
+            break
+        footer = _telegram_truncation_footer(rem_after)
+        piece = carry if carry is not None else lines[idx]
+        new_len = (cur_len + 1 + len(piece)) if last_buf else len(piece)
+        if new_len + 1 + len(footer) <= last_cap:
+            last_buf.append(piece)
+            cur_len = new_len
+            idx += 1
+            carry = None
+        else:
+            break
+    rem = total_lines - idx
+    footer = _telegram_truncation_footer(rem)
+    if not last_buf:
+        piece = carry if carry is not None else lines[idx]
+        avail = last_cap - 1 - len(footer)
+        if len(piece) > last_cap and avail > 0:
+            last_buf.append(piece[:avail])
+    last_buf.append(footer)
+    last_body = "\n".join(last_buf)
+    if len(last_header) + len(last_body) > limit:
+        last_body = footer[:max(0, limit - len(last_header))]
+    out = []
+    for part_num in range(1, max_parts):
+        buf = raw_parts[part_num - 1]
+        out.append("\n".join(buf) if part_num == 1 else f"{_telegram_part_header(part_num, max_parts)}\n" + "\n".join(buf))
+    out.append(last_header + last_body)
+    return out
+
+
 def _dispatch_telegram(tg_env, tg_cfg, text, telegram_sender):
     if tg_env["status"] != "ok":
         return False, f"env_{tg_env['status']}"
@@ -3597,15 +3690,19 @@ def _dispatch_telegram(tg_env, tg_cfg, text, telegram_sender):
         return True, "disabled"
     if tg_env["missing_keys"]:
         return False, "missing_credentials"
-    res = telegram_sender(
-        tg_cfg.get("api_base", "https://api.telegram.org"),
-        tg_env["token"],
-        tg_env["chat_id"],
-        text,
-        timeout=float(tg_cfg.get("timeout_seconds", 10)),
-    )
-    ok = bool(res.get("ok"))
-    return ok, ("sent" if ok else res.get("error", "FAILED"))
+    api_base = tg_cfg.get("api_base", "https://api.telegram.org")
+    timeout = float(tg_cfg.get("timeout_seconds", 10))
+    for chunk in _split_telegram_text(text):
+        res = telegram_sender(
+            api_base,
+            tg_env["token"],
+            tg_env["chat_id"],
+            chunk,
+            timeout=timeout,
+        )
+        if not bool(res.get("ok")):
+            return False, res.get("error", "FAILED")
+    return True, "sent"
 
 
 def _is_valid_hc_address(value):
@@ -5346,6 +5443,18 @@ def _band_watch(config, state_dir, now, check_only, no_notify, dispatch, real_cl
 
 FEED_OFFLOAD_RUNS, FEED_OFFLOAD_MOUNT, FEED_OFFLOAD_SECONDS = "~/.local/state/jcv-podcast/drive-feed/runs", "/Volumes/JCV-Projects", 240
 FEED_OFFLOAD_DEST = "/Volumes/JCV-Projects/offload/podcast-feed-runs"
+FEED_OFFLOAD_MAX_PENDING_MISMATCH = 50
+
+
+def _format_pending_mismatch_message(pending):
+    items = list(pending.items())
+    if len(items) == 1:
+        key, day = items[0]
+        return f"放料暫存搬去外接碟後核對不對：{key}（{day} 發現）。已經停下來，沒有再刪。叫 t8 看。"
+    lines = ["放料暫存搬去外接碟後核對不對："]
+    lines.extend(f"- {key}（{day} 發現）" for key, day in items)
+    lines.append("已經停下來，沒有再刪。叫 t8 看。")
+    return "\n".join(lines)
 
 
 def _feed_offload_scan(runs, dest, now, mount=FEED_OFFLOAD_MOUNT, feed_state=None, copied_today=False, deleted_today=False, skip_runs=()):
@@ -5374,20 +5483,58 @@ def _feed_offload_watch(config, state_dir, now, check_only, no_notify, dispatch)
             return None
 
     bad_day = vday(raw.get("bad_runs_day"))
+    told_mismatch = [k for k in (raw.get("told_mismatch") if isinstance(raw.get("told_mismatch"), list) else ()) if isinstance(k, str)]
+    raw_pending = raw.get("pending_mismatch")
+    pending_mismatch = {}
+    if isinstance(raw_pending, dict):
+        for pkey, pday in raw_pending.items():
+            valid_day = vday(pday)
+            if (
+                isinstance(pkey, str)
+                and pkey
+                and valid_day
+                and pkey not in told_mismatch
+                and len(pending_mismatch) < FEED_OFFLOAD_MAX_PENDING_MISMATCH
+            ):
+                pending_mismatch[pkey] = valid_day
     state = {
         "done_day": vday(raw.get("done_day")), "copied_day": vday(raw.get("copied_day")), "deleted_day": vday(raw.get("deleted_day")),
         "bad_runs_day": today, "bad_runs": [r for r in (raw.get("bad_runs") if bad_day == today and isinstance(raw.get("bad_runs"), list) else ()) if isinstance(r, str)],
         "stalled_days": [d for d in (raw.get("stalled_days") if isinstance(raw.get("stalled_days"), list) else ()) if vday(d)],
         "told_stalled": vday(raw.get("told_stalled")),
-        "told_mismatch": [k for k in (raw.get("told_mismatch") if isinstance(raw.get("told_mismatch"), list) else ()) if isinstance(k, str)],
+        "told_mismatch": told_mismatch,
+        "pending_mismatch": pending_mismatch,
         "last_summary": raw.get("last_summary") if isinstance(raw.get("last_summary"), str) else None,
     }
-    skip = "check_only" if check_only else "outside_window" if not ((4, 15) <= (now_tw.hour, now_tw.minute) <= (5, 30)) else "done_today" if state["done_day"] == today else None
-    if skip:
-        return {"path": str(state_path), "status": skip, "summary": state["last_summary"]}
+    if check_only:
+        return {"path": str(state_path), "status": "check_only", "summary": state["last_summary"]}
     def send(text):
         try: return not no_notify and (lambda d, s: bool(d and s == "sent"))(*dispatch(text))
         except Exception: return False
+    retry_state_error = None
+    if state["pending_mismatch"] and not no_notify:
+        try:
+            state_dir.mkdir(parents=True, exist_ok=True)
+            _save_json_state(state_path, state)
+        except OSError as exc:
+            retry_state_error = type(exc).__name__
+        else:
+            if send(_format_pending_mismatch_message(state["pending_mismatch"])):
+                for pkey in state["pending_mismatch"]:
+                    if pkey not in state["told_mismatch"]:
+                        state["told_mismatch"].append(pkey)
+                state["pending_mismatch"] = {}
+                try:
+                    state_dir.mkdir(parents=True, exist_ok=True)
+                    _save_json_state(state_path, state)
+                except OSError as exc:
+                    retry_state_error = type(exc).__name__
+    skip = "outside_window" if not ((4, 15) <= (now_tw.hour, now_tw.minute) <= (5, 30)) else "done_today" if state["done_day"] == today else None
+    if skip:
+        out = {"path": str(state_path), "status": skip, "summary": state["last_summary"]}
+        if retry_state_error:
+            out["state_error"] = retry_state_error
+        return out
     def stall(reason):
         days = state["stalled_days"]
         if not days or days[-1] != today:
@@ -5413,8 +5560,11 @@ def _feed_offload_watch(config, state_dir, now, check_only, no_notify, dispatch)
         key = f"{res.get('run', '')}/{res.get('file', '')}"
         if res.get("run") and res["run"] not in state["bad_runs"]:
             state["bad_runs"].append(res["run"])
-        if key not in state["told_mismatch"] and send(f"放料暫存搬去外接碟後核對不對：{key}。已經停下來，沒有再刪。叫 t8 看。"):
-            state["told_mismatch"].append(key)
+        if key not in state["told_mismatch"] and key not in state["pending_mismatch"]:
+            if send(f"放料暫存搬去外接碟後核對不對：{key}。已經停下來，沒有再刪。叫 t8 看。"):
+                state["told_mismatch"].append(key)
+            elif len(state["pending_mismatch"]) < FEED_OFFLOAD_MAX_PENDING_MISMATCH:
+                state["pending_mismatch"][key] = today
         stall(res.get("reason") or f"{key} 核對不對")
     else:
         stall(res.get("reason") or act)
@@ -5423,6 +5573,8 @@ def _feed_offload_watch(config, state_dir, now, check_only, no_notify, dispatch)
         _save_json_state(state_path, state)
     except OSError as exc:
         res = {**res, "state_error": type(exc).__name__}
+    if retry_state_error and "state_error" not in res:
+        res = {**res, "state_error": retry_state_error}
     return res
 
 
