@@ -7202,6 +7202,85 @@ class BandCheckTests(InProcessScanTests):
             self.assertEqual(saved["recheck"], [])
             self.assertEqual(saved["natural_count"], 0)
 
+    def test_jo76_r1_cross_band_write_does_not_alert_or_enter_bad(self):
+        import shutil
+        rel = self.root / "rel-r1-cross"
+        rel.mkdir()
+        shutil.copy2(HERE / "prod_watch.py", rel / "prod_watch.py")
+        bc_src = (HERE / "band_check.py").read_text(encoding="utf-8")
+        bc_hook = (
+            "\n_real_check_next_cold = _check_next_band_head_cold\n"
+            "def _check_next_band_head_cold(bands_fd, bname):\n"
+            "    if bname == '10':\n"
+            "        for name in ('10', '11'):\n"
+            "            fd = os.open(name, os.O_WRONLY, dir_fd=bands_fd)\n"
+            "            try:\n"
+            "                os.pwrite(fd, b'\\x5a', 0)\n"
+            "                os.pwrite(fd, b'\\x5a', BAND_BYTES - 1)\n"
+            "                os.fsync(fd)\n"
+            "            finally:\n"
+            "                os.close(fd)\n"
+            "    return _real_check_next_cold(bands_fd, bname)\n"
+        )
+        (rel / "band_check.py").write_text(bc_src + bc_hook, encoding="utf-8")
+        spec = importlib.util.spec_from_file_location("rel_pw_r1_cross", str(rel / "prod_watch.py"))
+        rel_pw = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rel_pw)
+
+        self.cfg["band_check"] = {"bundles": [str(self.bundle_a)]}
+        old_mtime = self._tw(26, 12, 0).timestamp()
+        self._write_band(self.bundle_a, "00", zero_tail=0, mtime=old_mtime)
+        r1 = self._run_bands(self._tw(27, 7, 10))
+        self.assertTrue(r1["ok"], r1)
+        self.sent_messages.clear()
+
+        self._write_band(self.bundle_a, "10", zero_tail=16384, mtime=old_mtime)
+        self._write_band(self.bundle_a, "11", zero_tail=0, mtime=old_mtime, head_zero=True)
+
+        sent = []
+        dispatch = lambda text: (sent.append(text) or True, "sent")
+        rep = rel_pw._band_watch(self.cfg, self.state_dir, self._tw(28, 7, 10), False, False, dispatch)
+        self.assertIn("掃描途中又被寫過", rep["bundles"]["JCV-Projects"]["error"])
+        self.assertEqual(sent, [])
+        saved = self._read_bands()["bundles"][str(self.bundle_a)]
+        self.assertNotIn("10", saved["bad"])
+        self.assertNotIn("10", saved["told"])
+
+    def test_jo76_r1_recheck_temporarily_missing_alerts_when_back(self):
+        self.cfg["band_check"] = {"bundles": [str(self.bundle_a)]}
+        old_mtime = self._tw(26, 12, 0).timestamp()
+        self._write_band(self.bundle_a, "00", zero_tail=0, mtime=old_mtime)
+        r1 = self._run_bands(self._tw(27, 7, 10))
+        self.assertTrue(r1["ok"], r1)
+        self.sent_messages.clear()
+
+        # Day 2: new good band b0 -> in recheck
+        b0_mtime = self._tw(27, 15, 0).timestamp()
+        b0 = self._write_band(self.bundle_a, "b0", zero_tail=0, mtime=b0_mtime)
+        r2 = self._run_bands(self._tw(28, 7, 10))
+        self.assertTrue(r2["ok"], r2)
+        self.assertEqual(self._read_bands()["bundles"][str(self.bundle_a)]["recheck"], ["b0"])
+
+        # Day 3: b0 temporarily disappears during listing -> round succeeds, no alert, b0 stays in recheck
+        backup = self.root / "b0.bak"
+        os.replace(b0, backup)
+        r3 = self._run_bands(self._tw(29, 7, 10))
+        self.assertTrue(r3["ok"], r3)
+        self.assertEqual(self.sent_messages, [])
+        s3 = self._read_bands()["bundles"][str(self.bundle_a)]
+        self.assertEqual(s3["day"], "2026-12-29")
+        self.assertEqual(s3["recheck"], ["b0"])
+
+        # Day 4: b0 comes back with bad 16 KiB zero tail and SAME original mtime -> MUST alert once
+        self._write_band(self.bundle_a, "b0", zero_tail=16384, mtime=b0_mtime)
+        r4 = self._run_bands(self._tw(30, 7, 10))
+        self.assertTrue(r4["ok"], r4)
+        self.assertEqual(len(self.sent_messages), 1)
+        self.assertIn("b0", self.sent_messages[0])
+        s4 = self._read_bands()["bundles"][str(self.bundle_a)]
+        self.assertEqual(s4["bad"], ["b0"])
+        self.assertEqual(s4["recheck"], [])
+
 
 class TelegramSplitDispatchTests(unittest.TestCase):
     def _env_ok(self):

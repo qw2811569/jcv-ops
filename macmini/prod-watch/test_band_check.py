@@ -722,6 +722,95 @@ class BandCheckUnitTests(unittest.TestCase):
         self.assertNotIn("e0", upg["zero"])
         self.assertIn("c0", upg["zero"])
 
+    def test_cross_band_write_after_tail_read_marks_unchecked(self):
+        bundle = self.root / "JCV-Projects.sparsebundle"
+        write_band(bundle, "10", zero_tail=16384, mtime=self.old_mtime)
+        write_band(bundle, "11", zero_tail=0, mtime=self.old_mtime, head_zero=True)
+
+        # Case 1: scan() detects mtime/content write to both 10 and 11 after tail read
+        orig_cold = bc._check_next_band_head_cold
+
+        def rewrite_both_cold(bands_fd, bname):
+            if bname == "10":
+                write_band(bundle, "10", zero_tail=0, mtime=self.old_mtime + 10)
+                write_band(bundle, "11", zero_tail=0, mtime=self.old_mtime + 10, head_zero=False)
+            return orig_cold(bands_fd, bname)
+
+        with mock.patch.object(bc, "_check_next_band_head_cold", side_effect=rewrite_both_cold):
+            r_write = bc.scan(str(bundle), seen=["11"], now=self.now)
+        self.assertEqual(r_write["bad"], [])
+        self.assertEqual(r_write["natural"], [])
+        self.assertEqual(r_write["unchecked"], [{"band": "10", "reason": "掃描途中又被寫過"}])
+
+        # Case 2: scan() detects file identity (inode) replacement even with identical size & mtime
+        write_band(bundle, "10", zero_tail=16384, mtime=self.old_mtime)
+        write_band(bundle, "11", zero_tail=0, mtime=self.old_mtime, head_zero=True)
+
+        def replace_inode_cold(bands_fd, bname):
+            if bname == "10":
+                tmp_path = bundle / "bands" / ".10.tmp"
+                with tmp_path.open("wb") as handle:
+                    handle.truncate(BAND_BYTES)
+                    handle.seek(0)
+                    handle.write(b"\x5a")
+                    handle.seek(BAND_BYTES - 1)
+                    handle.write(b"\x5a")
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.utime(tmp_path, (self.old_mtime, self.old_mtime))
+                os.replace(tmp_path, bundle / "bands" / "10")
+                write_band(bundle, "11", zero_tail=0, mtime=self.old_mtime, head_zero=False)
+            return orig_cold(bands_fd, bname)
+
+        with mock.patch.object(bc, "_check_next_band_head_cold", side_effect=replace_inode_cold):
+            r_ino = bc.scan(str(bundle), seen=["11"], now=self.now)
+        self.assertEqual(r_ino["bad"], [])
+        self.assertEqual(r_ino["natural"], [])
+        self.assertEqual(r_ino["unchecked"], [{"band": "10", "reason": "掃描途中又被寫過"}])
+
+        # Case 3: scan_baseline() also catches cross-band write after tail read
+        write_band(bundle, "10", zero_tail=16384, mtime=self.old_mtime)
+        write_band(bundle, "11", zero_tail=0, mtime=self.old_mtime, head_zero=True)
+        orig_nocache = bc._check_next_band_head_nocache
+
+        def rewrite_both_nocache(bands_fd, bname):
+            if bname == "10":
+                write_band(bundle, "10", zero_tail=0, mtime=self.old_mtime + 10)
+                write_band(bundle, "11", zero_tail=0, mtime=self.old_mtime + 10, head_zero=False)
+            return orig_nocache(bands_fd, bname)
+
+        with mock.patch.object(bc, "_check_next_band_head_nocache", side_effect=rewrite_both_nocache):
+            r_base = bc.scan_baseline(str(bundle), workers=1, scan_start=self.now.timestamp())
+        self.assertNotIn("10", r_base["zero"])
+        self.assertEqual(r_base["unchecked"], [{"band": "10", "reason": "掃描途中又被寫過"}])
+
+    def test_recheck_missing_or_skipped_stays_in_recheck(self):
+        bundle = self.root / "JCV-Projects.sparsebundle"
+        checked_at = (self.now - timedelta(hours=4)).timestamp()
+        unchanged_mtime = (self.now - timedelta(hours=5)).timestamp()
+        recent_mtime = (self.now - timedelta(minutes=10)).timestamp()
+
+        # a0: in recheck, missing on disk -> keep in recheck
+        # b0: in recheck, temporarily < BAND_BYTES -> keep in recheck
+        write_band(bundle, "b0", size=BAND_BYTES - 4096, zero_tail=0, mtime=unchanged_mtime)
+        # c0: in recheck, modified < 30m ago -> keep in recheck
+        write_band(bundle, "c0", size=BAND_BYTES, zero_tail=0, mtime=recent_mtime)
+        # d0: in recheck, actually checked clean -> drop from recheck
+        write_band(bundle, "d0", size=BAND_BYTES, zero_tail=0, mtime=unchanged_mtime)
+
+        res = bc.scan(
+            str(bundle),
+            seen=["a0", "b0", "c0", "d0"],
+            now=self.now,
+            zero=[],
+            checked_at=checked_at,
+            recheck=["a0", "b0", "c0", "d0"],
+        )
+        self.assertEqual(res["unchecked"], [])
+        self.assertEqual(res["bad"], [])
+        self.assertEqual(res["good"], ["d0"])
+        self.assertEqual(res["recheck"], ["a0", "b0", "c0"])
+
 
 class BandCheckReleaseTests(unittest.TestCase):
     def _make_fake_source(self, src_dir: Path, include_band_check: bool = True) -> None:

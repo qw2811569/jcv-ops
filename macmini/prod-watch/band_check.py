@@ -237,6 +237,21 @@ def _check_next_band_head_nocache(bands_fd: int, bname: str) -> str:
     return "zero" if head == _ZERO_HEAD else "data"
 
 
+def _band_changed_after_next(bands_fd: int, bname: str, orig_st) -> bool:
+    """Re-stat bname after reading the next band to detect mid-scan writes or replacements."""
+    try:
+        cur = os.stat(bname, dir_fd=bands_fd, follow_symlinks=False)
+    except OSError:
+        return True
+    return (
+        not stat.S_ISREG(cur.st_mode)
+        or cur.st_dev != orig_st.st_dev
+        or cur.st_ino != orig_st.st_ino
+        or cur.st_mtime_ns != orig_st.st_mtime_ns
+        or cur.st_size != orig_st.st_size
+    )
+
+
 def _read_tail_nocache(bands_fd: int, bname: str, start_ts: float):
     try:
         fd = os.open(bname, _FILE_FLAGS, dir_fd=bands_fd)
@@ -272,7 +287,7 @@ def _read_tail_nocache(bands_fd: int, bname: str, start_ts: float):
         if not _is_zero_tail_16k_multiple(zero_blocks):
             return ("natural", bname)
         next_status = _check_next_band_head_nocache(bands_fd, bname)
-        if next_status == "mid_write":
+        if next_status == "mid_write" or _band_changed_after_next(bands_fd, bname, st):
             return ("unchecked", {"band": bname, "reason": "掃描途中又被寫過"})
         if next_status == "zero":
             return ("natural", bname)
@@ -356,7 +371,7 @@ def _check_one_band_cold(bands_fd: int, bname: str, now_ts: float, check_next: b
     if not _is_zero_tail_16k_multiple(zero_blocks):
         return ("natural", bname)
     next_status = _check_next_band_head_cold(bands_fd, bname)
-    if next_status == "mid_write":
+    if next_status == "mid_write" or _band_changed_after_next(bands_fd, bname, st):
         return ("unchecked", {"band": bname, "reason": "掃描途中又被寫過"})
     if next_status == "zero":
         return ("natural", bname)
@@ -470,7 +485,7 @@ def scan(bundle: str, seen, now=None, on_bad=None, zero=None, checked_at=None, o
     now_ts = _resolve_now_ts(now)
     seen_set = set(seen or ())
     zero_set = set(zero or ())
-    recheck_set = set(recheck or ())
+    recheck_set = {x for x in (recheck or ()) if isinstance(x, str) and HEX_BAND_RE.fullmatch(x)}
     bands_fd = _open_bands_dir(bundle)
     try:
         to_check = []
@@ -515,6 +530,7 @@ def scan(bundle: str, seen, now=None, on_bad=None, zero=None, checked_at=None, o
         bad = []
         natural = []
         next_recheck = []
+        resolved_recheck = set()
         cleared = []
         for bname in sorted(to_check):
             is_fresh = bname in fresh_set
@@ -523,6 +539,7 @@ def scan(bundle: str, seen, now=None, on_bad=None, zero=None, checked_at=None, o
             if kind == "unchecked":
                 unchecked.append(val)
             elif kind == "bad":
+                resolved_recheck.add(bname)
                 if already_zero:
                     continue
                 bad.append(bname)
@@ -531,12 +548,14 @@ def scan(bundle: str, seen, now=None, on_bad=None, zero=None, checked_at=None, o
                 if on_progress is not None:
                     on_progress(list(bad), list(cleared))
             elif kind == "natural":
+                resolved_recheck.add(bname)
                 if already_zero:
                     continue
                 if is_fresh:
                     natural.append(bname)
                     next_recheck.append(bname)
             elif kind == "nonzero":
+                resolved_recheck.add(bname)
                 good.append(bname)
                 if is_fresh:
                     next_recheck.append(bname)
@@ -545,6 +564,7 @@ def scan(bundle: str, seen, now=None, on_bad=None, zero=None, checked_at=None, o
                     if on_progress is not None:
                         on_progress(list(bad), list(cleared))
 
+        next_recheck = sorted(set(next_recheck) | (recheck_set - resolved_recheck))
         unchecked.sort(key=lambda item: item["band"])
         return {
             "good": good,
