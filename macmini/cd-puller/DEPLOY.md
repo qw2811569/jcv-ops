@@ -292,18 +292,25 @@ launchctl bootstrap "gui/$UID_NUM" "$PLIST"
     - `Podcast 主線檢查沒過，這版沒裝`
     - `看板 這版等超過 60 分鐘還沒裝`
   - 接著列出這次改了什麼（前一版到這一版主線上的 commit 標題，最多 5 行，超過顯示「還有 N 筆」；每行最多 80 字、去除控制字元並遮掉憑證；讀不到時寫「這次改了什麼：讀不到」，不會因此讓換版失敗）。
-  - 退回／失敗／停掉／要人看／檢查沒過會寫原因；停掉會保留 `unpause` 指令；最後一行放短版號和前一版短版號。`natural_acceptance` 只留在收據 JSON，不放通知。
+  - 退回／失敗／停掉／要人看／檢查沒過會寫原因；換版失敗、退回或停掉時，若那一步有輸出，會在原因後面附上最後一行輸出（遮掉憑證、去掉控制字元、最多 200 字）；沒有輸出就維持原樣。原因太長時仍保留「記錄存不進去」提醒。停掉會保留 `unpause` 指令；最後一行放短版號和前一版短版號。`natural_acceptance` 只留在收據 JSON，不放通知。
+- **同一個庫追多條分支（選填 `id`）**：
+  - `registry.json` 每筆項目可加選填的 `id`（格式 `^[a-z0-9][a-z0-9-]{0,63}$`，不會跟 `owner/name` 撞名）。引擎的狀態鑰匙為：有 `id` 用 `id`，沒有就用 `repo`。
+  - 規則：鑰匙不可重複；同一個 `repo`＋`release_branch` 不可重複；同一個 `repo` 出現兩筆以上時，最多一筆可以不寫 `id`。
+  - 兩條分支各自獨立追蹤 `state["repos"]`、元件擁有者、待送通知與各種「只通知一次」記號；收據會多記一欄 `registry_id`（只有寫了 `id` 才有），每輪紀錄 `repos[]` 的 `repo` 仍寫真實庫名、有 `id` 的多一欄 `id`。
+  - 契約檔 `deploy/cd.json` 的 `repo`、GitHub API、`git_url`、指令範本 `{repo}` 照舊用真的 `owner/name`；bare mirror 也照舊共用一份 `mirrors/<owner>__<repo>.git`（抓取 ref 本來就按分支名分開存）。
+  - `adopt`、`approve-contract`、`approve-gate` 的 `--repo` **只認鑰匙**。若該庫每一筆都有 `id` 卻傳了 `owner/name`，會直接拒絕並列出可用的 `id`，不會自己猜。
+  - **退回舊引擎的順序（重要）**：舊引擎看到 `registry.json` 裡同一個 `repo` 出現兩筆會整支拒跑。退回舊引擎前，**必須先把有 `id` 的那一筆從 `/Volumes/JCV-Projects/runtime/_cd/registry.json` 拿掉**（確認每個 `repo` 最多一筆），**再**把 `current` 切回舊引擎。
 - **首次登記（`adopt` 子指令）**：
   取代手改 `state.json`。不加 `--apply` 只印預計會改什麼；全部安全檢查通過才會備份並寫入：
   ```sh
   # 先預覽（不改 state.json）
   /Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14 -I /Volumes/JCV-Projects/runtime/jcv-ops/cd-puller/current/cd_puller.py adopt \
-    --repo <owner/name> --component <component_id> --sha <40_hex_sha> \
+    --repo <owner/name 或 id> --component <component_id> --sha <40_hex_sha> \
     --only-component --registry /Volumes/JCV-Projects/runtime/_cd/registry.json
 
   # 確認無誤後加上 --apply（寫入前會把 state.json 備份成 state.json.pre-adopt.<UTC時間>，權限 0600）
   /Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14 -I /Volumes/JCV-Projects/runtime/jcv-ops/cd-puller/current/cd_puller.py adopt \
-    --repo <owner/name> --component <component_id> --sha <40_hex_sha> \
+    --repo <owner/name 或 id> --component <component_id> --sha <40_hex_sha> \
     --only-component --apply --registry /Volumes/JCV-Projects/runtime/_cd/registry.json
   ```
   - 必須成立：repo 在 registry 且 `enabled` 為 `false`；拿得到 `cd.lock`；`current` 是捷徑且指到 `allowed_runtime_roots` 內真實存在的 `.../releases/<sha>`（該資料夾與其上層皆非捷徑）；元件未登記（同一版回「已經登記」不改、不同版拒絕、被別庫用掉拒絕）。
@@ -330,12 +337,12 @@ launchctl bootstrap "gui/$UID_NUM" "$PLIST"
 - **核准修改後的 `deploy/cd.json`**。先核對合併後的契約和 SHA-256。若舊指紋存在 state，使用下列指令。若 `registry.json` 固定了舊的 `approved_contract_sha256`，需由維運人員依核准結果更新 registry，否則會收到 `PINNED_IN_REGISTRY`。若同時改到人工閘門路徑，還要執行下一步的 `approve-gate`。
   ```sh
   /Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14 -I /Volumes/JCV-Projects/runtime/jcv-ops/cd-puller/current/cd_puller.py approve-contract \
-    --repo <owner/name> --sha256 <64_hex_sha256> --registry /Volumes/JCV-Projects/runtime/_cd/registry.json
+    --repo <owner/name 或 id> --sha256 <64_hex_sha256> --registry /Volumes/JCV-Projects/runtime/_cd/registry.json
   ```
 - **解除人工閘門／非快轉基線**（人工處理並確認 gated 路徑或強制推送後，將核准基線推進到該 40 碼 SHA）：
   ```sh
   /Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14 -I /Volumes/JCV-Projects/runtime/jcv-ops/cd-puller/current/cd_puller.py approve-gate \
-    --repo <owner/name> --sha <40_hex_sha> --registry /Volumes/JCV-Projects/runtime/_cd/registry.json
+    --repo <owner/name 或 id> --sha <40_hex_sha> --registry /Volumes/JCV-Projects/runtime/_cd/registry.json
   ```
 - **緊急退回純 `prod_watch.py`（移除試點 wrapper）**：
   不可直接還原 `.pre-cd-puller` 備份（它會指回舊的扁平路徑 `prod-watch/prod_watch.py`，導致 CD 換版切 `current` 不會生效）；請改依第六節 **b**（並視需要配合 **a** 備份與 **c** `plutil -lint`、`bootout`/`bootstrap` 重載）將 `com.jiucai.mac-disk-watch.plist` 改回直跑 `current/prod_watch.py`。
