@@ -6921,5 +6921,198 @@ class BandCheckTests(InProcessScanTests):
         self.assertIn("外接碟檢查今天還沒查成", self.sent_messages[0])
 
 
+class TelegramSplitDispatchTests(unittest.TestCase):
+    def _env_ok(self):
+        return {
+            "status": "ok",
+            "enabled": True,
+            "missing_keys": [],
+            "token": "fake-token",
+            "chat_id": "fake-chat",
+        }
+
+    def _cfg(self):
+        return {"api_base": "https://example.invalid", "timeout_seconds": 5}
+
+    def test_exact_limit_single_part_unchanged_and_cjk_emoji_safe(self):
+        unit = "中文告警🚨"
+        text = (unit * ((PW.MAX_TELEGRAM_TEXT // len(unit)) + 1))[:PW.MAX_TELEGRAM_TEXT]
+        self.assertEqual(len(text), PW.MAX_TELEGRAM_TEXT)
+        sent = []
+
+        def fake_sender(api_base, token, chat_id, body, timeout=10):
+            sent.append(body)
+            return {"ok": True, "status": 200}
+
+        ok, status = PW._dispatch_telegram(self._env_ok(), self._cfg(), text, fake_sender)
+        self.assertEqual((ok, status), (True, "sent"))
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0], text)
+
+        # Single long line (> MAX_TELEGRAM_TEXT) containing CJK and emoji must split cleanly without bad UTF-8 chars
+        long_unit = "中🚨文🔥"
+        long_line = (long_unit * ((4500 // len(long_unit)) + 1))[:4500]
+        self.assertNotIn("\n", long_line)
+        sent.clear()
+        ok2, status2 = PW._dispatch_telegram(self._env_ok(), self._cfg(), long_line, fake_sender)
+        self.assertEqual((ok2, status2), (True, "sent"))
+        self.assertEqual(len(sent), 2)
+        for part in sent:
+            self.assertLessEqual(len(part), PW.MAX_TELEGRAM_TEXT)
+            decoded = part.encode("utf-8").decode("utf-8")
+            self.assertEqual(decoded, part)
+            self.assertNotIn("\ufffd", part)
+        self.assertFalse(sent[0].startswith("（接上一則"))
+        self.assertTrue(sent[1].startswith("（接上一則 2/2）\n"))
+        rebuilt = sent[0] + sent[1].split("\n", 1)[1]
+        self.assertEqual(rebuilt, long_line)
+
+    def test_hundred_alerts_split_and_partial_failure_retries_all_next_round(self):
+        issues = [
+            PW.make_issue(
+                f"svc:item-{i:03d}",
+                "test",
+                f"服務告警項目編號 {i:03d} 持續異常超過門檻需要巡檢人員確認處理狀態（重複告警紀錄與目前檢查狀態異常，請儘速檢查服務健康度與最近一次執行結果）",
+                f"detail-{i:03d}",
+            )
+            for i in range(100)
+        ]
+        all_keys = [item["key"] for item in issues]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = make_base_config(root, api_base="https://example.invalid")
+            (root / "runtime.env").write_text(
+                "TELEGRAM_ALERT_ENABLED=true\nTELEGRAM_BOT_TOKEN=fake-token\nTELEGRAM_CHAT_ID=fake-chat\n",
+                encoding="utf-8",
+            )
+            state_path = root / "state" / "prod-watch-state.json"
+            now = datetime(2026, 12, 31, 1, 0, tzinfo=timezone.utc)
+            calls = []
+            fail_on_call = [2]
+
+            def fake_sender(api_base, token, chat_id, body, timeout=10):
+                calls.append(body)
+                if fail_on_call[0] is not None and len(calls) == fail_on_call[0]:
+                    return {"ok": False, "error": "NETWORK_ERROR"}
+                return {"ok": True, "status": 200}
+
+            def run(ts, current_issues):
+                with mock.patch.object(PW, "check_disk", return_value=({"volumes": [], "sample": {}}, current_issues)), \
+                     mock.patch.object(PW, "check_launchd", return_value=({}, [], {})), \
+                     mock.patch.object(PW, "check_http", return_value=({}, [])), \
+                     mock.patch.object(PW, "check_imap", return_value=({}, [])), \
+                     mock.patch.object(PW, "_run_scan", side_effect=lambda fn, sec, **kw: fn(**kw)), \
+                     mock.patch.object(PW, "check_hygiene", return_value=(None, [], None, [])), \
+                     mock.patch.object(PW, "detect_worker_stuck", return_value=None):
+                    return PW.run_once(
+                        cfg,
+                        now=ts,
+                        telegram_sender=fake_sender,
+                        osascript_sender=lambda t, b: True,
+                    )
+
+            # Round 1: second chunk fails -> stops immediately, marks nothing as notified
+            r1 = run(now, issues)
+            self.assertEqual(r1["telegram"]["alert_status"], "NETWORK_ERROR")
+            self.assertEqual(len(calls), 2)
+            s1 = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(s1["active_issues"]), 100)
+            for k in all_keys:
+                self.assertIsNone(s1["active_issues"][k]["last_notified_utc"])
+                self.assertEqual(s1["active_issues"][k]["notified_count"], 0)
+
+            # Round 2: all succeed -> resends all 100 items split across >= 3 parts
+            calls.clear()
+            fail_on_call[0] = None
+            r2 = run(now + timedelta(minutes=15), issues)
+            self.assertEqual(r2["telegram"]["alert_status"], "sent")
+            n2 = len(calls)
+            self.assertGreaterEqual(n2, 3)
+            self.assertFalse(calls[0].startswith("（接上一則"))
+            for idx, part in enumerate(calls, start=1):
+                self.assertLessEqual(len(part), PW.MAX_TELEGRAM_TEXT)
+                if idx >= 2:
+                    self.assertTrue(part.startswith(f"（接上一則 {idx}/{n2}）\n"))
+            joined2 = "\n".join(calls)
+            for k in all_keys:
+                self.assertIn(k, joined2)
+            s2 = json.loads(state_path.read_text(encoding="utf-8"))
+            for k in all_keys:
+                self.assertIsNotNone(s2["active_issues"][k]["last_notified_utc"])
+                self.assertEqual(s2["active_issues"][k]["notified_count"], 1)
+
+            # Round 3: all 100 clear -> recovery fails on part 2 -> all 100 kept in pending_recoveries
+            calls.clear()
+            fail_on_call[0] = 2
+            r3 = run(now + timedelta(minutes=30), [])
+            self.assertEqual(r3["telegram"]["recovery_status"], "NETWORK_ERROR")
+            self.assertEqual(len(calls), 2)
+            s3 = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(set(s3["pending_recoveries"].keys()), set(all_keys))
+
+            # Round 4: recovery succeeds -> all 100 recovery keys delivered and pending cleared
+            calls.clear()
+            fail_on_call[0] = None
+            r4 = run(now + timedelta(minutes=45), [])
+            self.assertEqual(r4["telegram"]["recovery_status"], "sent")
+            self.assertGreaterEqual(len(calls), 3)
+            joined4 = "\n".join(calls)
+            for k in all_keys:
+                self.assertIn(k, joined4)
+            s4 = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(s4["pending_recoveries"], {})
+
+    def test_over_five_parts_caps_at_five_with_remaining_line_count_and_counts_as_sent(self):
+        lines = [f"- 告警行 {i:03d}：" + ("甲乙丙丁戊己庚辛壬癸" * 9) for i in range(300)]
+        text = "\n".join(lines)
+        self.assertGreater(len(text), PW.MAX_TELEGRAM_TEXT * 5)
+        sent = []
+
+        def fake_sender(api_base, token, chat_id, body, timeout=10):
+            sent.append(body)
+            return {"ok": True, "status": 200}
+
+        ok, status = PW._dispatch_telegram(self._env_ok(), self._cfg(), text, fake_sender)
+        self.assertEqual((ok, status), (True, "sent"))
+        self.assertEqual(len(sent), 5)
+        emitted_lines = []
+        for idx, part in enumerate(sent, start=1):
+            self.assertLessEqual(len(part), PW.MAX_TELEGRAM_TEXT)
+            part_lines = part.split("\n")
+            if idx >= 2:
+                self.assertEqual(part_lines[0], f"（接上一則 {idx}/5）")
+                part_lines = part_lines[1:]
+            else:
+                self.assertFalse(part_lines[0].startswith("（接上一則"))
+            if idx == 5:
+                footer = part_lines.pop()
+                emitted_lines.extend(part_lines)
+                remaining = len(lines) - len(emitted_lines)
+                self.assertGreater(remaining, 0)
+                self.assertEqual(footer, f"還有 {remaining} 行沒列出，叫 t8 看巡檢紀錄")
+            else:
+                emitted_lines.extend(part_lines)
+        self.assertEqual(emitted_lines, lines[:len(emitted_lines)])
+
+    def test_dispatch_env_guards_and_send_telegram_last_line_defense(self):
+        import inspect
+        long_text = "x" * (PW.MAX_TELEGRAM_TEXT + 500)
+        called = []
+
+        def fake_sender(api_base, token, chat_id, body, timeout=10):
+            called.append(body)
+            return {"ok": True, "status": 200}
+
+        cases = [
+            ({"status": "missing", "enabled": True, "missing_keys": []}, (False, "env_missing")),
+            ({"status": "ok", "enabled": False, "missing_keys": []}, (True, "disabled")),
+            ({"status": "ok", "enabled": True, "missing_keys": ["TELEGRAM_BOT_TOKEN"]}, (False, "missing_credentials")),
+        ]
+        for env, expected in cases:
+            self.assertEqual(PW._dispatch_telegram(env, self._cfg(), long_text, fake_sender), expected)
+        self.assertEqual(called, [])
+        self.assertIn("text[:MAX_TELEGRAM_TEXT]", inspect.getsource(PW.send_telegram))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
