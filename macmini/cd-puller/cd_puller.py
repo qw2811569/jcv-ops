@@ -411,6 +411,17 @@ def load_state(state_path: Path) -> dict:
                 reason = entry.get("reason") if isinstance(entry, dict) else None
                 if isinstance(reason, str) and reason.startswith("CI 未通過"):
                     blocked.pop(b_sha, None)
+        legacy_failed_sha = repo_st.get("ci_failed_notified_sha")
+        if isinstance(legacy_failed_sha, str) and SHA40_RE.fullmatch(legacy_failed_sha):
+            existing_mf = repo_st.get("main_failed_checks")
+            if isinstance(existing_mf, dict) and existing_mf.get("sha") == legacy_failed_sha:
+                existing_mf["any"] = True
+            else:
+                repo_st["main_failed_checks"] = {
+                    "sha": legacy_failed_sha,
+                    "checks": [],
+                    "any": True,
+                }
     raw_pending = st.get("pending_notifications")
     if isinstance(raw_pending, list):
         cleaned_pending = [
@@ -1534,6 +1545,49 @@ def _elapsed_since_iso(iso_raw: object, now_utc: datetime) -> float | None:
     except ValueError:
         return None
     return (now_utc - dt).total_seconds()
+
+
+def _record_main_failed_checks(repo_state: dict, sha: str, check_runs: list[dict]) -> None:
+    """Record completed non-success main check names for sha (accumulates per SHA)."""
+    try:
+        latest = _latest_check_runs_by_name(check_runs)
+    except CdError:
+        return
+    failed_names = {
+        name
+        for name, run in latest.items()
+        if run.get("status") == "completed" and run.get("conclusion") != "success"
+    }
+    if not failed_names:
+        return
+    existing = repo_state.get("main_failed_checks")
+    if isinstance(existing, dict) and existing.get("sha") == sha:
+        prev_checks = existing.get("checks") if isinstance(existing.get("checks"), list) else []
+        merged = sorted(set(x for x in prev_checks if isinstance(x, str)) | failed_names)
+        repo_state["main_failed_checks"] = {
+            "sha": sha,
+            "checks": merged,
+            "any": bool(existing.get("any")),
+        }
+    else:
+        repo_state["main_failed_checks"] = {
+            "sha": sha,
+            "checks": sorted(failed_names),
+            "any": False,
+        }
+
+
+def _has_main_failed_required_check(repo_state: dict, sha: str, required_checks: list[str]) -> bool:
+    mf = repo_state.get("main_failed_checks")
+    if not isinstance(mf, dict) or mf.get("sha") != sha:
+        return False
+    if mf.get("any") is True:
+        return True
+    recorded = mf.get("checks")
+    if not isinstance(recorded, list) or not recorded:
+        return False
+    rec_set = {x for x in recorded if isinstance(x, str)}
+    return any(req in rec_set for req in required_checks)
 
 
 def _attach_ci_source(doc: dict, ci_source: str, ci_pr_checks: list[str] | tuple[str, ...]) -> dict:
@@ -2664,6 +2718,7 @@ def _check_post_deploy_ci_watch(
         "etag": api_res["etag"],
         "check_runs": trimmed_runs,
     }
+    _record_main_failed_checks(repo_state, remote_sha, trimmed_runs)
     req_checks = watch.get("required_checks")
     if not isinstance(req_checks, list) or not req_checks:
         repo_state.pop("post_deploy_ci_watch", None)
@@ -2678,11 +2733,10 @@ def _check_post_deploy_ci_watch(
         repo_state.pop("post_deploy_ci_watch", None)
         return {"status": "GREEN", "ci_source": ci_source}, api_calls
     if w_status == "FAILED":
-        repo_state["main_ci_ever_failed_sha"] = remote_sha
         if repo_state.get("ci_green_sha") == remote_sha:
             repo_state["ci_green_sha"] = None
         all_main_done = (not w_detail.get("pending") and not w_detail.get("missing"))
-        if not watch.get("notified"):
+        if not watch.get("notified") and repo_state.get("post_deploy_ci_failed_notified_sha") != remote_sha:
             failed_names = [
                 f"{item.get('name')} ({item.get('conclusion')})"
                 for item in w_detail.get("failed", [])
@@ -2736,6 +2790,8 @@ def _check_post_deploy_ci_watch(
                 secrets_to_redact=secrets_to_redact,
             )
             watch["notified"] = True
+            repo_state["post_deploy_ci_failed_notified_sha"] = remote_sha
+            repo_state["ci_failed_notified_sha"] = remote_sha
             if all_main_done:
                 repo_state.pop("post_deploy_ci_watch", None)
             save_ok, _ = save_state_fn() if save_state_fn is not None else (True, "ok")
@@ -4038,6 +4094,9 @@ def run_once(
 ) -> dict:
     now_is_pinned = now_utc is not None
     now_utc = (now_utc or utc_now()).astimezone(timezone.utc)
+
+    def _live_now() -> datetime:
+        return now_utc if now_is_pinned else utc_now().astimezone(timezone.utc)
     reg_errors = vc.validate_registry(registry)
     if reg_errors:
         return {
@@ -4462,8 +4521,13 @@ def run_once(
                 old_throttle = repo_state.get("ci_poll_throttle")
                 if isinstance(old_throttle, dict) and old_throttle.get("sha") != remote_sha:
                     repo_state.pop("ci_poll_throttle", None)
+                old_mf = repo_state.get("main_failed_checks")
+                if isinstance(old_mf, dict) and old_mf.get("sha") != remote_sha:
+                    repo_state.pop("main_failed_checks", None)
                 if repo_state.get("main_ci_ever_failed_sha") not in (None, remote_sha):
                     repo_state.pop("main_ci_ever_failed_sha", None)
+                if repo_state.get("post_deploy_ci_failed_notified_sha") not in (None, remote_sha):
+                    repo_state.pop("post_deploy_ci_failed_notified_sha", None)
 
             if repo_state.get("last_completed_sha") == remote_sha:
                 no_change_report: dict = {"repo": repo, "sha": remote_sha, "status": "NO_CHANGE"}
@@ -4553,8 +4617,9 @@ def run_once(
             cached_runs = cache.get("check_runs") if cache_matches_sha else None
             ci_poll = repo_state.get("ci_poll")
             poll_matches_sha = isinstance(ci_poll, dict) and ci_poll.get("sha") == remote_sha
+            stage_now = _live_now()
             poll_elapsed = (
-                _elapsed_since_iso(ci_poll.get("last_attempt_utc"), now_utc)
+                _elapsed_since_iso(ci_poll.get("last_attempt_utc"), stage_now)
                 if poll_matches_sha
                 else None
             )
@@ -4606,7 +4671,7 @@ def run_once(
                     if not dry_run:
                         repo_state["ci_poll"] = {
                             "sha": remote_sha,
-                            "last_attempt_utc": format_iso_utc(now_utc),
+                            "last_attempt_utc": format_iso_utc(stage_now),
                             "last_ok": False,
                             "last_error_code": exc.code,
                             "last_error": safe_err,
@@ -4639,9 +4704,10 @@ def run_once(
                     }
                     repo_state["ci_poll"] = {
                         "sha": remote_sha,
-                        "last_attempt_utc": format_iso_utc(now_utc),
+                        "last_attempt_utc": format_iso_utc(stage_now),
                         "last_ok": True,
                     }
+                    _record_main_failed_checks(repo_state, remote_sha, trimmed_runs)
                 check_runs = trimmed_runs
                 main_fetched_this_tick = True
 
@@ -4744,7 +4810,7 @@ def run_once(
             ci_source = "main"
             ci_pr_checks: list[str] = []
             matched_pr_number: int | None = None
-            main_ever_failed = repo_state.get("main_ci_ever_failed_sha") == remote_sha
+            main_ever_failed = _has_main_failed_required_check(repo_state, remote_sha, contract["required_checks"])
             if ci_status == "PENDING" and not main_ever_failed:
                 matched_pr_number, pr_runs, pr_api_calls = _resolve_pr_ci_for_sha(
                     api_base=api_base,
@@ -4754,7 +4820,7 @@ def run_once(
                     mirror_dir=mirror_dir,
                     repo_state=repo_state,
                     token=github_token,
-                    now_utc=now_utc,
+                    now_utc=_live_now(),
                     dry_run=dry_run,
                 )
                 total_api_calls += pr_api_calls
@@ -4842,19 +4908,56 @@ def run_once(
                 ]
                 reason = "未通過檢查：" + (", ".join(failed_names) if failed_names else str(ci_detail.get("failed")))
                 if not dry_run:
-                    repo_state["main_ci_ever_failed_sha"] = remote_sha
+                    _record_main_failed_checks(repo_state, remote_sha, check_runs)
                     repo_state.pop("pr_ci_cache", None)
                     if repo_state.get("ci_green_sha") == remote_sha:
                         repo_state["ci_green_sha"] = None
                     repo_state.pop("wait_tracker", None)
+                    deployed_comp_ids = [
+                        c["id"]
+                        for c in contract["components"]
+                        if (_comp_state_for_owner(state, c["id"], repo_key) or {}).get("current_sha") == remote_sha
+                    ]
                     watch_for_sha = repo_state.get("post_deploy_ci_watch")
-                    partial_deployed = isinstance(watch_for_sha, dict) and watch_for_sha.get("sha") == remote_sha
+                    watch_matches = isinstance(watch_for_sha, dict) and watch_for_sha.get("sha") == remote_sha
+                    partial_deployed = watch_matches or bool(deployed_comp_ids)
                     all_main_done = (not ci_detail.get("pending") and not ci_detail.get("missing"))
                     if partial_deployed:
-                        if not watch_for_sha.get("notified"):
-                            prev_for_msg = watch_for_sha.get("prev_sha")
-                            pr_w_num = watch_for_sha.get("pr_number")
-                            w_src = f"pr:{pr_w_num}" if isinstance(pr_w_num, int) and not isinstance(pr_w_num, bool) else "pr"
+                        already_notified = (
+                            (watch_matches and bool(watch_for_sha.get("notified")))
+                            or repo_state.get("post_deploy_ci_failed_notified_sha") == remote_sha
+                        )
+                        if not already_notified:
+                            uninstalled_comp_ids: list[str] = []
+                            for cand_comp in contract["components"]:
+                                if cand_comp["id"] in deployed_comp_ids:
+                                    continue
+                                cand_st = _comp_state_for_owner(state, cand_comp["id"], repo_key)
+                                cand_cur = cand_st.get("current_sha") if cand_st else None
+                                if not cand_cur:
+                                    uninstalled_comp_ids.append(cand_comp["id"])
+                                    continue
+                                try:
+                                    c_changed, c_ff = git_changed_files(mirror_dir, cand_cur, remote_sha)
+                                except CdError:
+                                    uninstalled_comp_ids.append(cand_comp["id"])
+                                    continue
+                                if (not c_ff) or any(match_path_pattern(p, pat) for p in c_changed for pat in cand_comp["path_filters"]):
+                                    uninstalled_comp_ids.append(cand_comp["id"])
+                            uninstalled_suffix = (
+                                f"；尚未安裝的元件停在舊版：{', '.join(uninstalled_comp_ids)}"
+                                if uninstalled_comp_ids
+                                else ""
+                            )
+                            tg_reason = reason + uninstalled_suffix
+                            prev_for_msg = watch_for_sha.get("prev_sha") if watch_matches else repo_state.get("last_completed_sha")
+                            if watch_matches:
+                                pr_w_num = watch_for_sha.get("pr_number")
+                                w_src = f"pr:{pr_w_num}" if isinstance(pr_w_num, int) and not isinstance(pr_w_num, bool) else "pr"
+                                w_pr_checks = watch_for_sha.get("pr_accepted_checks") or []
+                            else:
+                                w_src = ci_source
+                                w_pr_checks = ci_pr_checks
                             ci_fail_receipt = {
                                 "schema": "jcv.cd-receipt/v1",
                                 "at_utc": format_iso_utc(now_utc),
@@ -4863,9 +4966,11 @@ def run_once(
                                 "prev_sha": prev_for_msg,
                                 "outcome": "CI_FAILED",
                                 "already_deployed": True,
-                                "detail": f"{reason}；這版已經先裝好了，沒有自動退回",
+                                "detail": f"{reason}；這版已經先裝好了，沒有自動退回{uninstalled_suffix}",
                             }
-                            _attach_ci_source(ci_fail_receipt, w_src, watch_for_sha.get("pr_accepted_checks") or [])
+                            if uninstalled_comp_ids:
+                                ci_fail_receipt["uninstalled_components"] = uninstalled_comp_ids
+                            _attach_ci_source(ci_fail_receipt, w_src, w_pr_checks)
                             rpath = _safe_write_receipt(
                                 cd_root,
                                 now_utc,
@@ -4880,7 +4985,7 @@ def run_once(
                                 component="*",
                                 sha=remote_sha,
                                 prev_sha=prev_for_msg,
-                                detail=reason,
+                                detail=tg_reason,
                                 receipt_path=rpath,
                                 commit_subjects=git_commit_subjects(mirror_dir, prev_for_msg, remote_sha, secrets_to_redact),
                                 secrets_to_redact=secrets_to_redact,
@@ -4895,15 +5000,18 @@ def run_once(
                                 now_utc=now_utc,
                                 secrets_to_redact=secrets_to_redact,
                             )
-                            watch_for_sha["notified"] = True
-                            if all_main_done:
-                                repo_state.pop("post_deploy_ci_watch", None)
+                            repo_state["post_deploy_ci_failed_notified_sha"] = remote_sha
+                            repo_state["ci_failed_notified_sha"] = remote_sha
+                            if watch_matches:
+                                watch_for_sha["notified"] = True
+                                if all_main_done:
+                                    repo_state.pop("post_deploy_ci_watch", None)
                             save_ok, _ = _save_state_now()
                             if save_ok:
                                 tg_ok, _ = dispatch_telegram(tg_cfg, tg_text)
                                 if tg_ok:
                                     _remove_pending_notification(state, repo=repo_key, sha=remote_sha, kind="POST_DEPLOY_CI_FAILED")
-                        elif all_main_done:
+                        elif watch_matches and all_main_done:
                             repo_state.pop("post_deploy_ci_watch", None)
                     elif repo_state.get("ci_failed_notified_sha") != remote_sha:
                         prev_for_msg = repo_state.get("last_completed_sha")
@@ -5156,6 +5264,38 @@ def run_once(
                 "PATH_OUT_OF_BOUNDS",
                 "COMPONENT_ID_COLLISION",
             }
+            if not dry_run:
+                fresh_now = _live_now()
+                ci_poll_now = repo_state.get("ci_poll")
+                main_age = (
+                    _elapsed_since_iso(ci_poll_now.get("last_attempt_utc"), fresh_now)
+                    if isinstance(ci_poll_now, dict)
+                    and ci_poll_now.get("sha") == remote_sha
+                    and ci_poll_now.get("last_ok") is True
+                    else None
+                )
+                main_fresh = main_age is not None and 0 <= main_age < MAIN_CI_POLL_INTERVAL_SEC
+                pr_fresh = True
+                if ci_pr_checks:
+                    pr_cache_now = repo_state.get("pr_ci_cache")
+                    pr_age = (
+                        _elapsed_since_iso(pr_cache_now.get("pr_check_attempt_utc"), fresh_now)
+                        if isinstance(pr_cache_now, dict)
+                        and pr_cache_now.get("sha") == remote_sha
+                        and pr_cache_now.get("status") == "matched"
+                        and pr_cache_now.get("pr_check_ok") is True
+                        else None
+                    )
+                    pr_fresh = pr_age is not None and 0 <= pr_age < PR_CI_POLL_INTERVAL_SEC
+                if not main_fresh or not pr_fresh:
+                    _append_repo_report(_attach_ci_source({
+                        "repo": repo,
+                        "sha": remote_sha,
+                        "status": "WAIT_CI",
+                        "detail": "檢查結果在換版前已過期，等下一輪重查",
+                    }, ci_source, ci_pr_checks))
+                    continue
+
             skipped_reports: list[dict] = []
             handled_report: dict | None = None
             for idx, target_comp in enumerate(matching_comps):

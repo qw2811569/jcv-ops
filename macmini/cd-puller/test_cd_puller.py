@@ -6302,6 +6302,251 @@ class CdPullerUnitTests(unittest.TestCase):
                 if "[" in t2:
                     self.assertNotIn("[REDAC", t2.replace("[REDACTED]", ""))
 
+    def test_jo78_r2_major1_pre_deploy_freshness_uses_current_time(self) -> None:
+        # Exact R2 major 1 replay:
+        # t=0: main green, preflight exits 75 (WAIT_BUSY).
+        # t=4m: unpinned run_once() starts; ls-remote/fetch takes 65s so now is t+305s (>= 300s).
+        # Must NOT deploy on the expired green check — must WAIT_CI for next tick with 0 extra API calls.
+        self.h.registry["repos"][0]["display_name"] = "看板"
+        busy_py = self.root / "busy_once.py"
+        busy_flag = self.root / "busy.flag"
+        busy_flag.write_text("1", encoding="utf-8")
+        busy_py.write_text(
+            "import pathlib, sys\n"
+            f"p = pathlib.Path({str(busy_flag)!r})\n"
+            "sys.exit(75 if p.exists() else 0)\n",
+            encoding="utf-8",
+        )
+        c = self.h.default_contract()
+        c["components"][0]["preflight"] = [[sys.executable, str(busy_py)]]
+        sha1 = self.h.commit_and_push(
+            {"app/ver.txt": "1", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok"},
+            contract=c,
+            message="v1 freshness",
+            mark_green=True,
+        )
+        t0 = datetime(2026, 12, 12, 1, 15, 0, tzinfo=timezone.utc)
+        with patch.object(cd, "utc_now", return_value=t0):
+            r0 = cd.run_once(self.h.registry)
+        self.assertEqual(r0["repos"][0]["status"], "WAIT_BUSY")
+
+        busy_flag.unlink()
+        orig_fetch = cd.ensure_bare_mirror_and_fetch
+        with patch.object(cd, "utc_now", return_value=t0 + timedelta(minutes=4)) as mock_now:
+            def _slow_fetch(*args, **kwargs):
+                orig_fetch(*args, **kwargs)
+                mock_now.return_value += timedelta(seconds=65)
+
+            with patch.object(cd, "ensure_bare_mirror_and_fetch", side_effect=_slow_fetch):
+                r4 = cd.run_once(self.h.registry)
+        self.assertEqual(r4["repos"][0]["status"], "WAIT_CI")
+        self.assertEqual(r4["api_calls"], 0)
+        self.assertFalse((self.h.runtime_root / "current").exists())
+
+        # Next tick at t=6m re-polls main and deploys normally
+        with patch.object(cd, "utc_now", return_value=t0 + timedelta(minutes=6)):
+            r6 = cd.run_once(self.h.registry)
+        self.assertEqual(r6["repos"][0]["status"], "DEPLOYED")
+        self.assertEqual((self.h.runtime_root / "current").resolve().name, sha1)
+
+        # Also check PR freshness expiring during fetch
+        busy_flag.write_text("1", encoding="utf-8")
+        sha2 = self.h.commit_and_push({"app/ver.txt": "2"}, message="v2 pr freshness", mark_green=False)
+        head2 = "b" * 40
+        self.h.set_pr(sha2, pr_number=210, head_sha=head2, tree_sha=self.h.git_tree_sha(sha2))
+        self.h.set_ci(sha2, "in_progress", None, etag='"m2-f"')
+        self.h.set_ci(head2, "completed", "success", etag='"p2-f"')
+        t2 = t0 + timedelta(minutes=20)
+        with patch.object(cd, "utc_now", return_value=t2):
+            self.assertEqual(cd.run_once(self.h.registry)["repos"][0]["status"], "WAIT_BUSY")
+
+        busy_flag.unlink()
+        orig_diff = cd.git_changed_files
+        bumped = [False]
+        with patch.object(cd, "utc_now", return_value=t2 + timedelta(minutes=9)) as mock_now2:
+            def _slow_diff(*args, **kwargs):
+                res = orig_diff(*args, **kwargs)
+                if not bumped[0]:
+                    bumped[0] = True
+                    mock_now2.return_value += timedelta(seconds=65)
+                return res
+
+            with patch.object(cd, "git_changed_files", side_effect=_slow_diff):
+                r_pr_exp = cd.run_once(self.h.registry)
+        self.assertEqual(r_pr_exp["repos"][0]["status"], "WAIT_CI")
+        self.assertEqual((self.h.runtime_root / "current").resolve().name, sha1)
+
+    def test_jo78_r2_major2_upgrade_from_legacy_state_preserves_main_red_lock(self) -> None:
+        # Exact legacy JO-74 state.json format (no JO-78 keys) where sha1 already failed main CI & notified.
+        self.h.registry["repos"][0]["display_name"] = "看板"
+        sha1 = self.h.commit_and_push(
+            {"app/ver.txt": "1", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok"},
+            contract=self.h.default_contract(),
+            message="v1 legacy red",
+            mark_green=False,
+        )
+        head1 = "a" * 40
+        self.h.set_pr(sha1, pr_number=220, head_sha=head1, tree_sha=self.h.git_tree_sha(sha1))
+        self.h.set_ci(head1, "completed", "success", etag='"p220"')
+        self.h.set_ci(sha1, "in_progress", None, etag='"m220-rerun"')
+
+        self.h.cd_root.mkdir(parents=True, exist_ok=True)
+        legacy_state = {
+            "schema": "jcv.cd-state/v1",
+            "updated_at_utc": "2026-12-31T01:00:00+00:00",
+            "repos": {
+                "qw2811569/demo": {
+                    "last_completed_sha": None,
+                    "ci_green_sha": None,
+                    "approved_contract_sha256": None,
+                    "ci_cache": {
+                        "sha": sha1,
+                        "etag": '"m220-old-red"',
+                        "check_runs": [
+                            {
+                                "id": 100,
+                                "name": "ci/test",
+                                "status": "completed",
+                                "conclusion": "failure",
+                                "started_at": None,
+                                "completed_at": None,
+                            }
+                        ],
+                    },
+                    "blocked_shas": {},
+                    "manual_gate_shas": {},
+                    "ci_failed_notified_sha": sha1,
+                }
+            },
+            "components": {},
+        }
+        cd.atomic_write_json(self.h.cd_root / "state.json", legacy_state, mode=0o600)
+
+        pulls_before = self.api.pulls_calls
+        r1 = cd.run_once(self.h.registry, now_utc=SAFE_NOW)
+        self.assertEqual(r1["repos"][0]["status"], "WAIT_CI")
+        self.assertEqual(r1["repos"][0]["ci_source"], "main")
+        self.assertEqual(self.api.pulls_calls, pulls_before)
+        self.assertFalse((self.h.runtime_root / "current").exists())
+
+    def test_jo78_r2_major3_main_red_recorded_before_fetch_failure_blocks_pr(self) -> None:
+        # Exact R2 major 3 replay:
+        # t=0: main API returns red required check, git fetch fails.
+        # t=2m, t=4m: git fetch still fails (main check-runs throttled).
+        # t=6m: git fetch recovers, main is now rerunning in_progress, PR is green.
+        # Must NOT borrow PR green because main red was recorded before fetch failed!
+        self.h.registry["repos"][0]["display_name"] = "看板"
+        c = self.h.default_contract()
+        c["required_checks"] = ["ci/test"]
+        sha1 = self.h.commit_and_push(
+            {"app/ver.txt": "1", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok"},
+            contract=c,
+            message="v1 red before fetch fail",
+            mark_green=False,
+        )
+        head1 = "a" * 40
+        self.h.set_pr(sha1, pr_number=230, head_sha=head1, tree_sha=self.h.git_tree_sha(sha1))
+        self.h.set_ci(head1, "completed", "success", etag='"p230"')
+        self.h.set_ci(sha1, "completed", "failure", etag='"m230-red"')
+
+        with patch.object(cd, "ensure_bare_mirror_and_fetch", side_effect=cd.CdError("GIT_FETCH_FAILED", "conn reset")):
+            self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW)["repos"][0]["status"], "GIT_FETCH_FAILED")
+            self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=2))["repos"][0]["status"], "GIT_FETCH_FAILED")
+            self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=4))["repos"][0]["status"], "GIT_FETCH_FAILED")
+
+        self.h.set_ci(sha1, "in_progress", None, etag='"m230-rerun"')
+        pulls_before = self.api.pulls_calls
+        r6 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=6))
+        self.assertEqual(r6["repos"][0]["status"], "WAIT_CI")
+        self.assertEqual(r6["repos"][0]["ci_source"], "main")
+        self.assertEqual(self.api.pulls_calls, pulls_before)
+        self.assertFalse((self.h.runtime_root / "current").exists())
+
+        # A non-required failed check recorded before fetch fail must NOT block PR recognition
+        sha2 = self.h.commit_and_push({"app/ver.txt": "2"}, message="v2 non-req red", mark_green=False)
+        head2 = "b" * 40
+        self.h.set_pr(sha2, pr_number=231, head_sha=head2, tree_sha=self.h.git_tree_sha(sha2))
+        self.h.set_ci(head2, "completed", "success", etag='"p231"')
+        with self.api.lock:
+            self.api.check_runs_by_sha[sha2] = [
+                {"id": 1, "name": "ci/test", "status": "in_progress", "conclusion": None},
+                {"id": 2, "name": "optional/lint", "status": "completed", "conclusion": "failure"},
+            ]
+            self.api.etag_by_sha[sha2] = '"m231-opt"'
+        with patch.object(cd, "ensure_bare_mirror_and_fetch", side_effect=cd.CdError("GIT_FETCH_FAILED", "conn reset")):
+            self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=12))["repos"][0]["status"], "GIT_FETCH_FAILED")
+        r_ok = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=18))
+        self.assertEqual(r_ok["repos"][0]["status"], "DEPLOYED")
+        self.assertEqual(r_ok["repos"][0]["ci_source"], "pr:231")
+
+    def test_jo78_r2_major4_multi_component_partial_deploy_notifies_once_with_uninstalled_list(self) -> None:
+        # Exact R2 major 4 replay:
+        # Multi-component repo (svc-main + svc-second).
+        # t=0: svc-main deploys via PR (svc-second deferred).
+        # t=6: main finishes ALL required checks with failure -> sends ONE alert saying「已經先裝好了」
+        #      and lists svc-second as staying on old version; clears post_deploy_ci_watch.
+        # t=12: svc-second still not deployed & main still red -> NO second「這版沒裝」notification!
+        self.h.registry["repos"][0]["display_name"] = "看板"
+        second_root = self.h.ssd_root / "svc-second"
+        self.h.registry["repos"][0]["allowed_runtime_roots"].append(str(second_root))
+        comp_b = {
+            "id": "svc-second",
+            "runtime_root": str(second_root),
+            "path_filters": ["other/**"],
+            "budget_sec": 120,
+            "preflight": [],
+            "prepare_release": [[sys.executable, str(self.h.ops_script), "prepare", "{source_dir}", "{release_dir}"]],
+            "activate": [[sys.executable, str(HERE / "cd_puller.py"), "atomic-link", "--target", "{release_dir}", "--link", "{current_link}"]],
+            "healthcheck": [[sys.executable, str(self.h.ops_script), "check", "{current_link}", "health_mode"]],
+            "rollback": [[sys.executable, str(HERE / "cd_puller.py"), "atomic-link", "--target", "{prev_release_dir}", "--link", "{current_link}"]],
+        }
+        c = self.h.default_contract(extra_components=[comp_b])
+        c["required_checks"] = ["c1", "c2"]
+        sha1 = self.h.commit_and_push(
+            {"app/ver.txt": "1", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok", "other/x.txt": "1"},
+            contract=c,
+            message="v1 multi pr",
+            mark_green=False,
+        )
+        head1 = "a" * 40
+        self.h.set_pr(sha1, pr_number=240, head_sha=head1, tree_sha=self.h.git_tree_sha(sha1))
+        with self.api.lock:
+            self.api.check_runs_by_sha[head1] = [
+                {"id": 1, "name": "c1", "status": "completed", "conclusion": "success"},
+                {"id": 2, "name": "c2", "status": "completed", "conclusion": "success"},
+            ]
+            self.api.check_runs_by_sha[sha1] = [
+                {"id": 10, "name": "c1", "status": "in_progress", "conclusion": None},
+                {"id": 11, "name": "c2", "status": "in_progress", "conclusion": None},
+            ]
+            self.api.etag_by_sha[sha1] = '"m240-p"'
+
+        r0 = cd.run_once(self.h.registry, now_utc=SAFE_NOW)
+        self.assertEqual(r0["repos"][0]["component"], "svc-main")
+        self.assertEqual(r0["repos"][0]["status"], "DEPLOYED")
+        tg_after_deploy = len(self.api.telegram_calls)
+
+        with self.api.lock:
+            self.api.check_runs_by_sha[sha1] = [
+                {"id": 10, "name": "c1", "status": "completed", "conclusion": "failure"},
+                {"id": 11, "name": "c2", "status": "completed", "conclusion": "success"},
+            ]
+            self.api.etag_by_sha[sha1] = '"m240-red"'
+        r6 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=6))
+        self.assertEqual(r6["repos"][0]["status"], "CI_FAILED")
+        self.assertEqual(len(self.api.telegram_calls), tg_after_deploy + 1)
+        alert1 = self.api.telegram_calls[-1]["payload"]["text"]
+        self.assertIn("這版已經先裝好了，沒有自動退回", alert1.splitlines()[0])
+        self.assertIn("svc-second", alert1)
+        self.assertNotIn("這版沒裝", alert1)
+        st6 = cd.load_state(self.h.cd_root / "state.json")
+        self.assertNotIn("post_deploy_ci_watch", st6["repos"]["qw2811569/demo"])
+
+        # Next tick after watch is cleared -> MUST NOT send「這版沒裝」!
+        r12 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=12))
+        self.assertEqual(r12["repos"][0]["status"], "CI_FAILED")
+        self.assertEqual(len(self.api.telegram_calls), tg_after_deploy + 1)
+
 
 if __name__ == "__main__":
     unittest.main()
