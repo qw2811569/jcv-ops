@@ -19,9 +19,18 @@ CONTRACT_SCHEMA = "jcv.cd-contract/v1"
 REGISTRY_SCHEMA = "jcv.cd-registry/v1"
 
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+REGISTRY_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 COMPONENT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 HHMM_RE = re.compile(r"^([01][0-9]|2[0-3]):([0-5][0-9])$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def registry_entry_key(entry: dict) -> str:
+    """Return the canonical registry key: explicit `id` when set, otherwise `repo`."""
+    entry_id = entry.get("id")
+    if isinstance(entry_id, str) and entry_id:
+        return entry_id
+    return str(entry["repo"])
 
 WEEKDAY_NAMES = {
     "mon": 0,
@@ -371,23 +380,47 @@ def validate_registry(registry: object) -> list[str]:
         errors.append("registry.repos must be a non-empty list")
         return errors
 
-    seen_repos: set[str] = set()
+    seen_keys: set[str] = set()
+    seen_repo_branches: set[tuple[str, str]] = set()
     for idx, entry in enumerate(repos):
         prefix = f"registry.repos[{idx}]"
         if not isinstance(entry, dict):
             errors.append(f"{prefix}: must be an object")
             continue
+        has_id = "id" in entry
+        entry_id = entry.get("id")
+        id_valid = True
+        if has_id:
+            if not isinstance(entry_id, str) or not REGISTRY_ID_RE.fullmatch(entry_id):
+                errors.append(f"{prefix}.id: must match {REGISTRY_ID_RE.pattern!r}")
+                id_valid = False
+
         repo = entry.get("repo")
-        if not isinstance(repo, str) or not REPO_RE.fullmatch(repo):
+        repo_valid = isinstance(repo, str) and bool(REPO_RE.fullmatch(repo))
+        if not repo_valid:
             errors.append(f"{prefix}.repo: must match 'owner/name'")
-        elif repo in seen_repos:
-            errors.append(f"{prefix}.repo: duplicate repo {repo!r}")
-        else:
-            seen_repos.add(repo)
 
         branch = entry.get("release_branch")
-        if not isinstance(branch, str) or not branch or branch.startswith("/") or _has_parent_traversal(branch):
+        branch_valid = isinstance(branch, str) and bool(branch) and not branch.startswith("/") and not _has_parent_traversal(branch)
+        if not branch_valid:
             errors.append(f"{prefix}.release_branch: must be a valid branch name")
+
+        if id_valid and (has_id or repo_valid):
+            key = registry_entry_key(entry)
+            if key in seen_keys:
+                if not has_id:
+                    errors.append(f"{prefix}.id: multiple entries for repo {repo!r} omit id; duplicate key {key!r}")
+                else:
+                    errors.append(f"{prefix}.id: duplicate registry key {key!r}")
+            else:
+                seen_keys.add(key)
+
+        if repo_valid and branch_valid:
+            pair = (repo, branch)
+            if pair in seen_repo_branches:
+                errors.append(f"{prefix}: duplicate repo+release_branch {repo!r}@{branch!r}")
+            else:
+                seen_repo_branches.add(pair)
 
         git_url = entry.get("git_url")
         if not isinstance(git_url, str) or not git_url:
@@ -507,10 +540,22 @@ def validate_contract(
             if not matches:
                 errors.append(f"repo {repo!r} is not in registry allowlist")
             else:
-                repo_entry = matches[0]
-                if branch != repo_entry.get("release_branch"):
+                branch_matches = [item for item in matches if item.get("release_branch") == branch]
+                if branch_matches:
+                    repo_entry = branch_matches[0]
+                elif len(matches) == 1:
+                    repo_entry = matches[0]
+                    if branch != repo_entry.get("release_branch"):
+                        errors.append(
+                            f"release_branch {branch!r} does not match registry release_branch {repo_entry.get('release_branch')!r}"
+                        )
+                else:
+                    if expected_branch is not None:
+                        expected_matches = [item for item in matches if item.get("release_branch") == expected_branch]
+                        if expected_matches:
+                            repo_entry = expected_matches[0]
                     errors.append(
-                        f"release_branch {branch!r} does not match registry release_branch {repo_entry.get('release_branch')!r}"
+                        f"release_branch {branch!r} does not match any registry release_branch for {repo!r}: {[item.get('release_branch') for item in matches]!r}"
                     )
 
     seen_ids: set[str] = set()

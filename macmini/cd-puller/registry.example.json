@@ -53,6 +53,20 @@
       "enabled": false
     },
     {
+      "id": "podcast-drive-feed",
+      "repo": "qw2811569/jcv-podcast",
+      "display_name": "Podcast 放料",
+      "release_branch": "base/jp73-drive-feed",
+      "git_url": "https://github.com/qw2811569/jcv-podcast.git",
+      "allowed_runtime_roots": [
+        "/Volumes/JCV-Projects/runtime/jcv-podcast/.host-runtime/share/jcv-podcast/drive-feed"
+      ],
+      "allowed_lock_roots": [
+        "/Volumes/JCV-Projects/runtime"
+      ],
+      "enabled": false
+    },
+    {
       "repo": "qw2811569/jcv-self-media",
       "display_name": "自媒體",
       "release_branch": "main",
