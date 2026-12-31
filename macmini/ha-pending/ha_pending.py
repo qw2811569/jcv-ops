@@ -1254,9 +1254,10 @@ def _validate_paused(paused: object) -> dict:
         raise ValueError
     if not isinstance(reason, str) or not reason.strip() or not _prod_text(reason):
         raise ValueError
-    if not isinstance(until, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", until):
-        raise ValueError
-    date.fromisoformat(until)
+    if until is not None:
+        if not isinstance(until, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", until):
+            raise ValueError
+        date.fromisoformat(until)
     return {"items": items, "reason": _prod_text(reason), "until": until}
 
 
@@ -1931,8 +1932,10 @@ def format_prod_checks(report: dict) -> str:
         ]
         if paused_names:
             paused_count += len(paused_names)
+            paused_until = result.get("paused_until")
+            until_part = f"；到 {paused_until}" if paused_until is not None else ""
             paused_lines.append(
-                f"已暫停 {len(paused_names)} 項（{result['paused_reason']}；到 {result['paused_until']}）："
+                f"已暫停 {len(paused_names)} 項（{result['paused_reason']}{until_part}）："
                 f"{repo}｜{'、'.join(paused_names)}"
             )
         for item in result["items"]:

@@ -1766,7 +1766,11 @@ class ProdCheckTests(unittest.TestCase):
             dict(valid, reason="   "),
             dict(valid, reason="\t\n"),
             # Bad until
-            dict(valid, until=None),
+            dict(valid, until=""),
+            dict(valid, until="   "),
+            dict(valid, until=True),
+            dict(valid, until=False),
+            dict(valid, until=0),
             dict(valid, until=20270401),
             dict(valid, until="20270401"),
             dict(valid, until="2027-W01-1"),
@@ -1786,6 +1790,127 @@ class ProdCheckTests(unittest.TestCase):
                 report = self._report()
                 self.assertEqual(report["abnormal"], 1)
                 self.assertEqual(report["error"], "正式機檢查設定讀不到")
+
+    def test_paused_until_null_and_mixed_repos(self):
+        # Config acceptance with argv=None and until=None.
+        self._configure_repos([{
+            "repo": "demo",
+            "argv": None,
+            "paused": {"items": ["item-0"], "reason": "不再恢復", "until": None},
+        }])
+        cfg_report = self._report()
+        self.assertNotIn("error", cfg_report)
+        self.assertEqual(cfg_report["abnormal"], 0)
+        self.assertEqual(cfg_report["repos"][0]["status"], "not_provided")
+
+        # until=None with abnormal + ok items in the same repo.
+        payload = self._payload("ok", "stale", "log_error", "empty")
+        self._configure_repos([{
+            "repo": "demo",
+            "argv": self._script(f"print(json.dumps({payload!r}))"),
+            "paused": {
+                "items": ["item-1", "item-2"],
+                "reason": "不再每日產出",
+                "until": None,
+            },
+        }])
+        text = self._cli()
+        lines = text.splitlines()
+        expected_paused_line = "已暫停 2 項（不再每日產出）：demo｜範例1、範例2"
+        expected_summary_line = "正式機 4 項：異常 1、正常 1；已暫停 2；檢查失敗 0 個 repo、尚未提供 0 個 repo"
+        self.assertIn("demo｜範例3｜空白", text)
+        self.assertNotIn("範例1｜過期", text)
+        self.assertNotIn("範例2｜log 有錯", text)
+        self.assertIn(expected_paused_line, lines)
+        self.assertNotIn("到", expected_paused_line)
+        self.assertNotIn("None", expected_paused_line)
+        self.assertIn(expected_summary_line, lines)
+        self.assertLess(lines.index(expected_paused_line), lines.index(expected_summary_line))
+
+        raw_json = self._cli("--json")
+        self.assertIn('"paused_until": null', raw_json)
+        result = json.loads(raw_json)["prod_checks"]["repos"][0]
+        self.assertEqual((result["status"], result["total"], result["abnormal"]), ("abnormal", 4, 1))
+        self.assertEqual(result["paused"], ["item-1", "item-2"])
+        self.assertEqual(result["paused_reason"], "不再每日產出")
+        self.assertIn("paused_until", result)
+        self.assertIsNone(result["paused_until"])
+
+        # until=None when all remaining items are ok.
+        payload_ok_rem = self._payload("ok", "ok", "stale", "empty")
+        self._configure_repos([{
+            "repo": "demo",
+            "argv": self._script(f"print(json.dumps({payload_ok_rem!r}))"),
+            "paused": {
+                "items": ["item-2", "item-3"],
+                "reason": "不再每日產出",
+                "until": None,
+            },
+        }])
+        text_all_ok = self._cli()
+        self.assertNotIn("## 正式機異常", text_all_ok)
+        self.assertEqual(
+            text_all_ok.splitlines()[:2],
+            [
+                "正式機 2 項全部正常",
+                "已暫停 2 項（不再每日產出）：demo｜範例2、範例3",
+            ],
+        )
+
+        # Mixed repos in one config: alpha has a date, beta has null (all remaining ok).
+        payload_a = self._payload("ok", "stale")
+        payload_a["repo"] = "alpha"
+        payload_b = self._payload("ok", "empty")
+        payload_b["repo"] = "beta"
+        self._configure_repos([
+            {
+                "repo": "alpha",
+                "argv": self._script(f"print(json.dumps({payload_a!r}))"),
+                "paused": {"items": ["item-1"], "reason": "甲暫停", "until": "2027-04-01"},
+            },
+            {
+                "repo": "beta",
+                "argv": self._script(f"print(json.dumps({payload_b!r}))"),
+                "paused": {"items": ["item-1"], "reason": "乙永久停用", "until": None},
+            },
+        ])
+        text_mixed_ok = self._cli()
+        self.assertNotIn("## 正式機異常", text_mixed_ok)
+        self.assertEqual(
+            text_mixed_ok.splitlines()[:3],
+            [
+                "正式機 2 項全部正常",
+                "已暫停 1 項（甲暫停；到 2027-04-01）：alpha｜範例1",
+                "已暫停 1 項（乙永久停用）：beta｜範例1",
+            ],
+        )
+        mixed_repos = self._report()["repos"]
+        self.assertEqual(mixed_repos[0]["paused_until"], "2027-04-01")
+        self.assertIn("paused_until", mixed_repos[1])
+        self.assertIsNone(mixed_repos[1]["paused_until"])
+
+        # Mixed repos when one repo has an abnormal item (## 正式機異常 branch).
+        payload_b_abn = self._payload("stale", "empty")
+        payload_b_abn["repo"] = "beta"
+        self._configure_repos([
+            {
+                "repo": "alpha",
+                "argv": self._script(f"print(json.dumps({payload_a!r}))"),
+                "paused": {"items": ["item-1"], "reason": "甲暫停", "until": "2027-04-01"},
+            },
+            {
+                "repo": "beta",
+                "argv": self._script(f"print(json.dumps({payload_b_abn!r}))"),
+                "paused": {"items": ["item-1"], "reason": "乙永久停用", "until": None},
+            },
+        ])
+        text_mixed_abn = self._cli()
+        mixed_abn_lines = text_mixed_abn.splitlines()
+        self.assertIn("## 正式機異常", mixed_abn_lines)
+        self.assertIn("beta｜範例0｜過期", text_mixed_abn)
+        self.assertIn("已暫停 1 項（甲暫停；到 2027-04-01）：alpha｜範例1", mixed_abn_lines)
+        self.assertIn("已暫停 1 項（乙永久停用）：beta｜範例1", mixed_abn_lines)
+        self.assertNotIn("None", text_mixed_abn)
 
     def test_without_paused_text_output_unchanged(self):
         # Case A: all ok
