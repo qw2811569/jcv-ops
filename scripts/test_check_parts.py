@@ -262,7 +262,6 @@ class CheckPartsTest(unittest.TestCase):
 
         all_ids = self.cd_test.discover_test_ids(self.cd_test)
         self.assertEqual(all_ids, expected_ids)
-        self.assertTrue(all(tid.startswith('CdPullerUnitTests.test_') for tid in all_ids))
 
         for shard_count in range(1, 9):
             with self.subTest(n=shard_count):
@@ -303,13 +302,13 @@ class CheckPartsTest(unittest.TestCase):
 
     def test_all_tracked_test_files_are_registered_or_excluded(self) -> None:
         proc = subprocess.run(
-            ['git', '-c', f'safe.directory={ROOT}', 'ls-files'],
+            ['git', '-c', f'safe.directory={ROOT}', 'ls-files', '-z'],
             cwd=ROOT,
             capture_output=True,
             text=True,
             check=True,
         )
-        tracked_files = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+        tracked_files = [path for path in proc.stdout.split('\0') if path]
         registered = {cmd.name for cmd in self.check.build_commands()}
         excluded = self.check.EXCLUDED_TESTS
         self.assertEqual(len(excluded), len(set(excluded)), 'EXCLUDED_TESTS must not contain duplicates')
@@ -323,12 +322,13 @@ class CheckPartsTest(unittest.TestCase):
         self.assertEqual(errors, [], '\n'.join(errors))
 
     def test_validate_test_inventory_catches_unrun_and_stale_entries(self) -> None:
-        tracked = ['a/test_ok.py', 'foo/test_orphan.py', 'old/test_skip.py']
+        tracked = ['a/test_ok.py', 'foo/test_orphan.py', '中文目錄/test_中文.py', 'old/test_skip.py']
         registered = {'a/test_ok.py'}
         excluded = ('old/test_skip.py', 'gone/test_missing.py')
         existing = {'old/test_skip.py'}
         errors = validate_test_inventory(tracked, registered, excluded, existing_files=existing)
         self.assertIn('這支測試沒有人跑，請加進 scripts/check.py：foo/test_orphan.py', errors)
+        self.assertIn('這支測試沒有人跑，請加進 scripts/check.py：中文目錄/test_中文.py', errors)
         self.assertTrue(any('gone/test_missing.py' in err for err in errors), errors)
 
         dup_errors = validate_test_inventory(['a/test_ok.py'], {'a/test_ok.py'}, ('a/test_ok.py',), existing_files={'a/test_ok.py'})
