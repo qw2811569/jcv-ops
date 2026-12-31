@@ -416,7 +416,7 @@ def load_state(state_path: Path) -> dict:
             existing_mf = repo_st.get("main_failed_checks")
             if isinstance(existing_mf, dict) and existing_mf.get("sha") == legacy_failed_sha:
                 existing_mf["any"] = True
-            else:
+            elif not (isinstance(existing_mf, dict) and isinstance(existing_mf.get("sha"), str) and SHA40_RE.fullmatch(existing_mf["sha"])):
                 repo_st["main_failed_checks"] = {
                     "sha": legacy_failed_sha,
                     "checks": [],
@@ -5264,41 +5264,40 @@ def run_once(
                 "PATH_OUT_OF_BOUNDS",
                 "COMPONENT_ID_COLLISION",
             }
-            if not dry_run:
-                fresh_now = _live_now()
-                ci_poll_now = repo_state.get("ci_poll")
-                main_age = (
-                    _elapsed_since_iso(ci_poll_now.get("last_attempt_utc"), fresh_now)
-                    if isinstance(ci_poll_now, dict)
-                    and ci_poll_now.get("sha") == remote_sha
-                    and ci_poll_now.get("last_ok") is True
-                    else None
-                )
-                main_fresh = main_age is not None and 0 <= main_age < MAIN_CI_POLL_INTERVAL_SEC
-                pr_fresh = True
-                if ci_pr_checks:
-                    pr_cache_now = repo_state.get("pr_ci_cache")
-                    pr_age = (
-                        _elapsed_since_iso(pr_cache_now.get("pr_check_attempt_utc"), fresh_now)
-                        if isinstance(pr_cache_now, dict)
-                        and pr_cache_now.get("sha") == remote_sha
-                        and pr_cache_now.get("status") == "matched"
-                        and pr_cache_now.get("pr_check_ok") is True
-                        else None
-                    )
-                    pr_fresh = pr_age is not None and 0 <= pr_age < PR_CI_POLL_INTERVAL_SEC
-                if not main_fresh or not pr_fresh:
-                    _append_repo_report(_attach_ci_source({
-                        "repo": repo,
-                        "sha": remote_sha,
-                        "status": "WAIT_CI",
-                        "detail": "檢查結果在換版前已過期，等下一輪重查",
-                    }, ci_source, ci_pr_checks))
-                    continue
-
             skipped_reports: list[dict] = []
             handled_report: dict | None = None
             for idx, target_comp in enumerate(matching_comps):
+                if not dry_run:
+                    fresh_now = _live_now()
+                    ci_poll_now = repo_state.get("ci_poll")
+                    main_age = (
+                        _elapsed_since_iso(ci_poll_now.get("last_attempt_utc"), fresh_now)
+                        if isinstance(ci_poll_now, dict)
+                        and ci_poll_now.get("sha") == remote_sha
+                        and ci_poll_now.get("last_ok") is True
+                        else None
+                    )
+                    main_fresh = main_age is not None and 0 <= main_age < MAIN_CI_POLL_INTERVAL_SEC
+                    pr_fresh = True
+                    if ci_pr_checks:
+                        pr_cache_now = repo_state.get("pr_ci_cache")
+                        pr_age = (
+                            _elapsed_since_iso(pr_cache_now.get("pr_check_attempt_utc"), fresh_now)
+                            if isinstance(pr_cache_now, dict)
+                            and pr_cache_now.get("sha") == remote_sha
+                            and pr_cache_now.get("status") == "matched"
+                            and pr_cache_now.get("pr_check_ok") is True
+                            else None
+                        )
+                        pr_fresh = pr_age is not None and 0 <= pr_age < PR_CI_POLL_INTERVAL_SEC
+                    if not main_fresh or not pr_fresh:
+                        handled_report = {
+                            "repo": repo,
+                            "sha": remote_sha,
+                            "status": "WAIT_CI",
+                            "detail": "檢查結果在換版前已過期，等下一輪重查",
+                        }
+                        break
                 mark_repo_done = (len(matching_comps) == 1 and not skipped_reports)
                 comp_res = _deploy_component(
                     registry=registry,

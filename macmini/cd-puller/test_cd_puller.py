@@ -6547,6 +6547,116 @@ class CdPullerUnitTests(unittest.TestCase):
         self.assertEqual(r12["repos"][0]["status"], "CI_FAILED")
         self.assertEqual(len(self.api.telegram_calls), tg_after_deploy + 1)
 
+    def test_jo78_r3_major1_legacy_notified_sha_does_not_overwrite_newer_sha_failure(self) -> None:
+        # Exact R3 major 1 replay:
+        # sha_a failed previously and set ci_failed_notified_sha = sha_a.
+        # sha_b arrives: t=0 main red & fetch fails -> saves main_failed_checks for sha_b.
+        # t=2 load_state() runs -> MUST NOT overwrite sha_b's main_failed_checks with sha_a!
+        # t=6 fetch recovers while sha_b is re-running in_progress and PR is green -> MUST WAIT_CI, not borrow PR.
+        self.h.registry["repos"][0]["display_name"] = "看板"
+        sha_a = self.h.commit_and_push(
+            {"app/ver.txt": "a", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok"},
+            contract=self.h.default_contract(),
+            message="sha_a red",
+            mark_green=False,
+        )
+        self.h.set_ci(sha_a, "completed", "failure", etag='"r3-a-red"')
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW)["repos"][0]["status"], "CI_FAILED")
+        st_a = cd.load_state(self.h.cd_root / "state.json")
+        self.assertEqual(st_a["repos"]["qw2811569/demo"]["ci_failed_notified_sha"], sha_a)
+
+        sha_b = self.h.commit_and_push({"app/ver.txt": "b"}, message="sha_b red then rerun", mark_green=False)
+        head_b = "b" * 40
+        self.h.set_pr(sha_b, pr_number=301, head_sha=head_b, tree_sha=self.h.git_tree_sha(sha_b))
+        self.h.set_ci(head_b, "completed", "success", etag='"r3-pb"')
+        self.h.set_ci(sha_b, "completed", "failure", etag='"r3-b-red"')
+
+        t0 = SAFE_NOW + timedelta(minutes=10)
+        with patch.object(cd, "ensure_bare_mirror_and_fetch", side_effect=cd.CdError("GIT_FETCH_FAILED", "conn reset")):
+            self.assertEqual(cd.run_once(self.h.registry, now_utc=t0)["repos"][0]["status"], "GIT_FETCH_FAILED")
+            self.assertEqual(cd.run_once(self.h.registry, now_utc=t0 + timedelta(minutes=2))["repos"][0]["status"], "GIT_FETCH_FAILED")
+
+        st_mid = cd.load_state(self.h.cd_root / "state.json")
+        self.assertEqual(st_mid["repos"]["qw2811569/demo"]["main_failed_checks"]["sha"], sha_b)
+
+        self.h.set_ci(sha_b, "in_progress", None, etag='"r3-b-rerun"')
+        pulls_before = self.api.pulls_calls
+        r6 = cd.run_once(self.h.registry, now_utc=t0 + timedelta(minutes=6))
+        self.assertEqual(r6["repos"][0]["status"], "WAIT_CI")
+        self.assertEqual(r6["repos"][0]["ci_source"], "main")
+        self.assertEqual(self.api.pulls_calls, pulls_before)
+        self.assertFalse((self.h.runtime_root / "current").exists())
+
+    def test_jo78_r3_major2_freshness_rechecked_before_second_component(self) -> None:
+        # Exact R3 major 2 replay:
+        # Two components: svc-main (app/**) and svc-second (other/**).
+        # t=0, t=2: both busy while main is GREEN (ci_poll.last_attempt_utc = t0).
+        # t=4: fetch takes 5s, svc-main takes 58s and returns WAIT_BUSY -> elapsed is 303s (>= 300s).
+        # Freshness MUST be rechecked before entering svc-second -> WAIT_CI, svc-second NOT deployed!
+        self.h.registry["repos"][0]["display_name"] = "看板"
+        second_root = self.h.ssd_root / "svc-second"
+        self.h.registry["repos"][0]["allowed_runtime_roots"].append(str(second_root))
+        busy_py = self.root / "r3_busy.py"
+        busy_py.write_text("import sys; sys.exit(75)\n", encoding="utf-8")
+        second_busy_flag = self.root / "r3_second_busy.flag"
+        second_busy_flag.write_text("1", encoding="utf-8")
+        second_busy_py = self.root / "r3_second_busy.py"
+        second_busy_py.write_text(
+            "import pathlib, sys\n"
+            f"p = pathlib.Path({str(second_busy_flag)!r})\n"
+            "sys.exit(75 if p.exists() else 0)\n",
+            encoding="utf-8",
+        )
+        comp_b = {
+            "id": "svc-second",
+            "runtime_root": str(second_root),
+            "path_filters": ["other/**"],
+            "budget_sec": 120,
+            "preflight": [[sys.executable, str(second_busy_py)]],
+            "prepare_release": [[sys.executable, str(self.h.ops_script), "prepare", "{source_dir}", "{release_dir}"]],
+            "activate": [[sys.executable, str(HERE / "cd_puller.py"), "atomic-link", "--target", "{release_dir}", "--link", "{current_link}"]],
+            "healthcheck": [[sys.executable, str(self.h.ops_script), "check", "{current_link}", "health_mode"]],
+            "rollback": [[sys.executable, str(HERE / "cd_puller.py"), "atomic-link", "--target", "{prev_release_dir}", "--link", "{current_link}"]],
+        }
+        c = self.h.default_contract(extra_components=[comp_b])
+        c["components"][0]["preflight"] = [[sys.executable, str(busy_py)]]
+        self.h.commit_and_push(
+            {"app/ver.txt": "1", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok", "other/x.txt": "1"},
+            contract=c,
+            message="v1 two comps freshness",
+            mark_green=True,
+        )
+
+        t0 = datetime(2026, 12, 12, 1, 15, 0, tzinfo=timezone.utc)
+        with patch.object(cd, "utc_now", return_value=t0):
+            r0 = cd.run_once(self.h.registry)
+        self.assertEqual(r0["repos"][0]["status"], "WAIT_BUSY")
+
+        second_busy_flag.unlink()
+
+        orig_fetch = cd.ensure_bare_mirror_and_fetch
+        orig_deploy = cd._deploy_component
+        with patch.object(cd, "utc_now", return_value=t0 + timedelta(minutes=4)) as mock_now:
+            def _slow_fetch(*args, **kwargs):
+                orig_fetch(*args, **kwargs)
+                mock_now.return_value += timedelta(seconds=5)
+
+            def _slow_first_deploy(*args, **kwargs):
+                res = orig_deploy(*args, **kwargs)
+                if kwargs.get("comp", {}).get("id") == "svc-main":
+                    mock_now.return_value += timedelta(seconds=58)
+                return res
+
+            with patch.object(cd, "ensure_bare_mirror_and_fetch", side_effect=_slow_fetch), patch.object(
+                cd, "_deploy_component", side_effect=_slow_first_deploy
+            ):
+                r4 = cd.run_once(self.h.registry)
+
+        self.assertEqual(r4["repos"][0]["status"], "WAIT_CI")
+        self.assertEqual(r4["api_calls"], 0)
+        self.assertFalse((second_root / "current").exists())
+        self.assertFalse((self.h.runtime_root / "current").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
