@@ -2,16 +2,45 @@
 """Offline unit tests for scripts/check.py partitioning and cd-puller sharding."""
 from __future__ import annotations
 
+import fnmatch
 import importlib.util
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import subprocess
 import sys
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 CHECK_PY = ROOT / 'scripts' / 'check.py'
 CD_PULLER_TEST_PY = ROOT / 'macmini' / 'cd-puller' / 'test_cd_puller.py'
+TEST_FILE_PATTERNS = ('test_*.py', '*.test.py', '*.test.mjs', '*.test.js', '*.test.sh')
+
+
+def _is_test_file(rel_path: str) -> bool:
+    name = PurePosixPath(rel_path).name
+    return any(fnmatch.fnmatch(name, pattern) for pattern in TEST_FILE_PATTERNS)
+
+
+def validate_test_inventory(tracked_files, registered, excluded, *, existing_files=None) -> list[str]:
+    """Return error messages for unrun test files or stale/duplicate exclusions."""
+    tracked_set = set(tracked_files)
+    registered_set = set(registered)
+    excluded_set = set(excluded)
+    errors: list[str] = []
+
+    for path in sorted(tracked_set):
+        if _is_test_file(path) and path not in registered_set and path not in excluded_set:
+            errors.append(f'這支測試沒有人跑，請加進 scripts/check.py：{path}')
+
+    for path in sorted(excluded_set):
+        if path in registered_set:
+            errors.append(f'EXCLUDED_TESTS 重複列出了已執行測試：{path}')
+        exists = path in tracked_set if existing_files is None else path in existing_files
+        if not exists or path not in tracked_set:
+            errors.append(f'EXCLUDED_TESTS 裡的檔案已不存在：{path}')
+
+    return errors
 
 
 def _load_module(name: str, path: Path):
@@ -227,9 +256,12 @@ class CheckPartsTest(unittest.TestCase):
                     self.cd_test.parse_shard_spec(bad)
 
     def test_cd_puller_discover_and_shard_coverage_n_1_to_8(self) -> None:
+        loaded_full = unittest.TestLoader().loadTestsFromModule(self.cd_test)
+        expected_ids = sorted(_case_key(c) for c in _flatten_suite(loaded_full))
+        self.assertGreater(len(expected_ids), 0)
+
         all_ids = self.cd_test.discover_test_ids(self.cd_test)
-        self.assertEqual(len(all_ids), 73)
-        self.assertEqual(all_ids, sorted(all_ids))
+        self.assertEqual(all_ids, expected_ids)
         self.assertTrue(all(tid.startswith('CdPullerUnitTests.test_') for tid in all_ids))
 
         for shard_count in range(1, 9):
@@ -268,6 +300,56 @@ class CheckPartsTest(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertNotIn('[cd-puller shard', proc.stdout)
+
+    def test_all_tracked_test_files_are_registered_or_excluded(self) -> None:
+        proc = subprocess.run(
+            ['git', '-c', f'safe.directory={ROOT}', 'ls-files'],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        tracked_files = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+        registered = {cmd.name for cmd in self.check.build_commands()}
+        excluded = self.check.EXCLUDED_TESTS
+        self.assertEqual(len(excluded), len(set(excluded)), 'EXCLUDED_TESTS must not contain duplicates')
+        existing_files = {p for p in excluded if (ROOT / p).is_file()}
+        errors = validate_test_inventory(
+            tracked_files,
+            registered,
+            excluded,
+            existing_files=existing_files,
+        )
+        self.assertEqual(errors, [], '\n'.join(errors))
+
+    def test_validate_test_inventory_catches_unrun_and_stale_entries(self) -> None:
+        tracked = ['a/test_ok.py', 'foo/test_orphan.py', 'old/test_skip.py']
+        registered = {'a/test_ok.py'}
+        excluded = ('old/test_skip.py', 'gone/test_missing.py')
+        existing = {'old/test_skip.py'}
+        errors = validate_test_inventory(tracked, registered, excluded, existing_files=existing)
+        self.assertIn('這支測試沒有人跑，請加進 scripts/check.py：foo/test_orphan.py', errors)
+        self.assertTrue(any('gone/test_missing.py' in err for err in errors), errors)
+
+        dup_errors = validate_test_inventory(['a/test_ok.py'], {'a/test_ok.py'}, ('a/test_ok.py',), existing_files={'a/test_ok.py'})
+        self.assertTrue(any('a/test_ok.py' in err for err in dup_errors), dup_errors)
+
+    def test_unpartitioned_run_strips_inherited_cd_puller_shard(self) -> None:
+        base_env = {'PATH': '/usr/bin', 'CD_PULLER_SHARD': '1/4', 'KEEP_ME': 'yes'}
+        cleaned = self.check.build_run_env(base_env)
+        self.assertNotIn('CD_PULLER_SHARD', cleaned)
+        self.assertEqual(cleaned['PYTHONDONTWRITEBYTECODE'], '1')
+        self.assertEqual(cleaned['KEEP_ME'], 'yes')
+
+        overridden = self.check.build_run_env(base_env, (('CD_PULLER_SHARD', '2/4'),))
+        self.assertEqual(overridden['CD_PULLER_SHARD'], '2/4')
+
+        with patch.dict(os.environ, {'CD_PULLER_SHARD': '1/4'}, clear=False), \
+                patch.object(self.check.subprocess, 'run') as mock_run:
+            self.check.run([sys.executable, '-B', 'dummy.py'])
+        passed_env = mock_run.call_args.kwargs['env']
+        self.assertNotIn('CD_PULLER_SHARD', passed_env)
+        self.assertEqual(passed_env['PYTHONDONTWRITEBYTECODE'], '1')
 
 
 if __name__ == '__main__':

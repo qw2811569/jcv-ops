@@ -16,9 +16,23 @@ import tempfile
 ROOT = Path(__file__).resolve().parent.parent
 
 CD_PULLER_NAME = 'macmini/cd-puller/test_cd_puller.py'
+CD_PULLER_SHARD_ENV = 'CD_PULLER_SHARD'
 CD_PULLER_SHARDS = 4
 DEFAULT_ESTIMATED_SECONDS = 5
 _PART_RE = re.compile(r'^[1-9]\d*/[1-9]\d*$')
+
+# Legacy test files intentionally not executed by scripts/check.py.
+EXCLUDED_TESTS = (
+    'imap-monitor/macos/test_reader_boundary.py',
+    'imap-monitor/macos/test_reader_launch.py',
+    'imap-monitor/macos/test_reader_service.py',
+    'imap-monitor/sender/offline.test.mjs',
+    'macbook-ci/test_setup_vm.py',
+    'macbook-pilot/tests/test_pilot.py',
+    'maintenance/shared-context-slim-20261029/autosync/test_autosync.py',
+    'maintenance/shared-context-slim-20261029/test_detail_mirror.py',
+    'maintenance/shared-context-slim-20261029/test_slim.py',
+)
 
 # Approximate Python 3.9 wall-clock durations (seconds) used for greedy LPT balancing.
 # Any unlisted test file automatically uses DEFAULT_ESTIMATED_SECONDS.
@@ -201,7 +215,7 @@ def expand_sharded_commands(
                         name=f'{CD_PULLER_NAME}#{spec}',
                         argv=cmd.argv,
                         cwd=cmd.cwd,
-                        env_overrides=cmd.env_overrides + (('CD_PULLER_SHARD', spec),),
+                        env_overrides=cmd.env_overrides + ((CD_PULLER_SHARD_ENV, spec),),
                         isolated_jobs_env=cmd.isolated_jobs_env,
                         kind=cmd.kind,
                         weight=shard_weight,
@@ -253,12 +267,19 @@ def plan_commands(
     return partition_commands(expanded, part_count)[part_index - 1]
 
 
+def build_run_env(base_env, env_overrides=()) -> dict[str, str]:
+    env = dict(base_env)
+    env['PYTHONDONTWRITEBYTECODE'] = '1'
+    env.pop(CD_PULLER_SHARD_ENV, None)
+    for key, value in env_overrides:
+        env[key] = value
+    return env
+
+
 def run(argv, cwd=ROOT, env_overrides=()):
     prefix = ''.join(f'{k}={v} ' for k, v in env_overrides)
     print('+ ' + prefix + ' '.join(map(str, argv)), flush=True)
-    env = {**os.environ, 'PYTHONDONTWRITEBYTECODE': '1'}
-    for key, value in env_overrides:
-        env[key] = value
+    env = build_run_env(os.environ, env_overrides)
     subprocess.run(argv, cwd=cwd, check=True, env=env)
 
 
