@@ -387,9 +387,10 @@ def validate_registry(registry: object) -> list[str]:
         if not isinstance(entry, dict):
             errors.append(f"{prefix}: must be an object")
             continue
+        has_id = "id" in entry
         entry_id = entry.get("id")
         id_valid = True
-        if entry_id is not None:
+        if has_id:
             if not isinstance(entry_id, str) or not REGISTRY_ID_RE.fullmatch(entry_id):
                 errors.append(f"{prefix}.id: must match {REGISTRY_ID_RE.pattern!r}")
                 id_valid = False
@@ -404,10 +405,10 @@ def validate_registry(registry: object) -> list[str]:
         if not branch_valid:
             errors.append(f"{prefix}.release_branch: must be a valid branch name")
 
-        if id_valid and (entry_id is not None or repo_valid):
+        if id_valid and (has_id or repo_valid):
             key = registry_entry_key(entry)
             if key in seen_keys:
-                if entry_id is None:
+                if not has_id:
                     errors.append(f"{prefix}.id: multiple entries for repo {repo!r} omit id; duplicate key {key!r}")
                 else:
                     errors.append(f"{prefix}.id: duplicate registry key {key!r}")

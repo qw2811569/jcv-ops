@@ -85,6 +85,8 @@ _SECRET_PATTERN_RES = (
     (re.compile(r"(?<![A-Za-z0-9_])github_pat_[A-Za-z0-9_]{20,}(?![A-Za-z0-9_])"), "[REDACTED]"),
     (re.compile(r"(/bot)\d{6,12}:[A-Za-z0-9_-]{20,}"), r"\1[REDACTED]"),
     (re.compile(r"(?<![A-Za-z0-9_])\d{6,12}:AA[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])"), "[REDACTED]"),
+    (re.compile(r"(?i)(\bAuthorization\s*:\s*)(?:(?!(?:／|（另注意：))[^\r\n])+"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)(\bBearer\s+)[^\s\"',;)\]}]+"), r"\1[REDACTED]"),
 )
 
 
@@ -143,7 +145,11 @@ def _trim_check_runs(runs: list[dict]) -> list[dict]:
 
 def _sanitize_single_line(text: str, *, max_len: int | None = None) -> str:
     cleaned = _ANSI_ESCAPE_RE.sub("", str(text or ""))
-    cleaned = "".join(" " if ch in ("\r", "\n", "\t") else ch for ch in cleaned if ord(ch) >= 32 and ord(ch) != 127 or ch in ("\r", "\n", "\t"))
+    cleaned = "".join(
+        " " if ch in ("\r", "\n", "\t") else ch
+        for ch in cleaned
+        if ch in ("\r", "\n", "\t") or (ord(ch) >= 32 and ord(ch) != 127 and not (0x80 <= ord(ch) <= 0x9F))
+    )
     cleaned = " ".join(cleaned.split())
     if max_len is not None and len(cleaned) > max_len:
         if max_len <= 1:
@@ -152,19 +158,57 @@ def _sanitize_single_line(text: str, *, max_len: int | None = None) -> str:
     return cleaned
 
 
+def _decode_subprocess_stream(raw: object) -> str:
+    if raw is None:
+        return ""
+    if isinstance(raw, (bytes, bytearray)):
+        return bytes(raw).decode("utf-8", errors="replace")
+    return str(raw)
+
+
+def _last_non_empty_sanitized_line(
+    raw: str,
+    secrets_to_redact: list[str] | tuple[str, ...],
+) -> str | None:
+    for line in reversed(str(raw or "").splitlines()):
+        sanitized = _sanitize_single_line(redact_secrets(line, secrets_to_redact))
+        if sanitized:
+            return sanitized
+    return None
+
+
 def _extract_step_last_output_line(
     step_rec: dict | None,
     secrets_to_redact: list[str] | tuple[str, ...],
+    *,
+    max_len: int = 200,
 ) -> str | None:
     if not isinstance(step_rec, dict):
         return None
-    for key in ("stderr_tail", "stdout_tail"):
-        raw = str(step_rec.get(key) or "")
-        for line in reversed(raw.splitlines()):
-            sanitized = _sanitize_single_line(redact_secrets(line, secrets_to_redact), max_len=200)
-            if sanitized:
-                return sanitized
-    return None
+    err_line = _last_non_empty_sanitized_line(step_rec.get("stderr_tail") or "", secrets_to_redact)
+    out_line = _last_non_empty_sanitized_line(step_rec.get("stdout_tail") or "", secrets_to_redact)
+    if not err_line and not out_line:
+        return None
+    if not out_line or err_line == out_line:
+        return _sanitize_single_line(err_line or out_line or "", max_len=max_len)
+    if not err_line:
+        return _sanitize_single_line(out_line, max_len=max_len)
+    sep = "／"
+    avail = max_len - len(sep)
+    if len(err_line) + len(out_line) <= avail:
+        return f"{err_line}{sep}{out_line}"
+    half = avail // 2
+    other_half = avail - half
+    if len(err_line) <= half:
+        err_part = err_line
+        out_part = _sanitize_single_line(out_line, max_len=avail - len(err_line))
+    elif len(out_line) <= other_half:
+        out_part = out_line
+        err_part = _sanitize_single_line(err_line, max_len=avail - len(out_line))
+    else:
+        err_part = _sanitize_single_line(err_line, max_len=half)
+        out_part = _sanitize_single_line(out_line, max_len=other_half)
+    return f"{err_part}{sep}{out_part}"
 
 
 def _last_step_output_line(step_rec: dict, fallback: str, secrets_to_redact: list[str]) -> str:
@@ -1518,10 +1562,8 @@ def run_step_commands(
                 check=False,
             )
             dur = round(time.monotonic() - t0, 3)
-            out_bytes = proc.stdout if isinstance(proc.stdout, bytes) else (proc.stdout or "").encode("utf-8", errors="replace")
-            err_bytes = proc.stderr if isinstance(proc.stderr, bytes) else (proc.stderr or "").encode("utf-8", errors="replace")
-            out_text = out_bytes.decode("utf-8", errors="replace")
-            err_text = err_bytes.decode("utf-8", errors="replace")
+            out_text = _decode_subprocess_stream(proc.stdout)
+            err_text = _decode_subprocess_stream(proc.stderr)
             rec = {
                 "phase": phase,
                 "index": idx,
@@ -1534,8 +1576,10 @@ def run_step_commands(
             results.append(rec)
             if proc.returncode != 0:
                 return False, results, f"{phase}[{idx}] exited with {proc.returncode}"
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as exc:
             dur = round(time.monotonic() - t0, 3)
+            out_text = _decode_subprocess_stream(getattr(exc, "stdout", None))
+            err_text = _decode_subprocess_stream(getattr(exc, "stderr", None))
             results.append({
                 "phase": phase,
                 "index": idx,
@@ -1543,6 +1587,8 @@ def run_step_commands(
                 "returncode": None,
                 "duration_sec": dur,
                 "error": "TIMEOUT",
+                "stdout_tail": redact_secrets(out_text, secrets_to_redact)[-800:],
+                "stderr_tail": redact_secrets(err_text, secrets_to_redact)[-800:],
             })
             return False, results, f"{phase}[{idx}] timed out"
         except OSError as exc:
@@ -2791,7 +2837,12 @@ def _deploy_component(
             "mutated": False,
         }
 
-    def _handle_pre_activate_timeout(outcome_on_fail: str, detail_msg: str) -> dict:
+    def _handle_pre_activate_timeout(
+        outcome_on_fail: str,
+        detail_msg: str,
+        *,
+        failed_step: dict | None = None,
+    ) -> dict:
         tracker = comp_state.get("pre_activate_timeouts")
         if isinstance(tracker, dict) and tracker.get("sha") == sha:
             count = int(tracker.get("count", 0) or 0) + 1
@@ -2824,7 +2875,12 @@ def _deploy_component(
         comp_state.pop("pre_activate_timeouts", None)
         fail_detail = detail_msg if clean_ok else f"{detail_msg}；清理殘留資料夾失敗：{clean_err}"
         paused_now, _ = _bump_failure(comp_state, sha, fail_detail, now_utc, secrets_to_redact=secrets_to_redact)
-        return _finalize_failure("PAUSED" if paused_now else outcome_on_fail, fail_detail, mark_blocked=True)
+        return _finalize_failure(
+            "PAUSED" if paused_now else outcome_on_fail,
+            fail_detail,
+            mark_blocked=True,
+            failed_steps=(failed_step,) if failed_step is not None else (),
+        )
 
     staging_parent = cd_root / "staging"
     recorded_leftover = comp_state.get("leftover_staging")
@@ -2944,7 +3000,7 @@ def _deploy_component(
                 if last_step.get("returncode") == HUMAN_WAIT_EXIT_CODE:
                     return _return_wait_human(last_step, err_msg)
                 if last_step.get("error") == "TIMEOUT":
-                    return _handle_pre_activate_timeout("PREFLIGHT_FAILED", err_msg)
+                    return _handle_pre_activate_timeout("PREFLIGHT_FAILED", err_msg, failed_step=last_step)
                 paused_now, _ = _bump_failure(comp_state, sha, err_msg, now_utc, secrets_to_redact=secrets_to_redact)
                 return _finalize_failure(
                     "PAUSED" if paused_now else "PREFLIGHT_FAILED",
@@ -2969,7 +3025,7 @@ def _deploy_component(
             if last_step.get("returncode") == HUMAN_WAIT_EXIT_CODE:
                 return _return_wait_human(last_step, err_msg)
             if last_step.get("error") == "TIMEOUT":
-                return _handle_pre_activate_timeout("PREPARE_FAILED", err_msg)
+                return _handle_pre_activate_timeout("PREPARE_FAILED", err_msg, failed_step=last_step)
             clean_ok, clean_err = _cleanup_release_dir(release_dir, cur_link, prev_release_dir)
             fail_detail = err_msg if clean_ok else f"{err_msg}；清理殘留資料夾失敗：{clean_err}"
             paused_now, _ = _bump_failure(comp_state, sha, fail_detail, now_utc, secrets_to_redact=secrets_to_redact)
@@ -3166,7 +3222,7 @@ def _deploy_component(
                     return _finalize_failure(
                         "ROLLBACK_FAILED",
                         f"{fail_reason}; {rb_fail_detail}",
-                        failed_steps=(rb_failed_step, primary_failed_step),
+                        failed_steps=(rb_failed_step,),
                     )
 
                 paused_now, _ = _bump_failure(comp_state, sha, fail_reason, now_utc, secrets_to_redact=secrets_to_redact)
@@ -4522,6 +4578,49 @@ def _locate_adopt_current(
     return candidates[0]
 
 
+def _longest_matching_prefix_len(target_real: Path, allowed_prefixes: list[str]) -> int:
+    best = -1
+    for raw_prefix in allowed_prefixes:
+        norm_prefix = vc._lexical_posix_norm(raw_prefix)
+        if norm_prefix is None:
+            continue
+        real_prefix = vc._resolve_with_existing_ancestor(Path(str(norm_prefix)))
+        if target_real == real_prefix or target_real.is_relative_to(real_prefix):
+            plen = len(real_prefix.parts)
+            if plen > best:
+                best = plen
+    return best
+
+
+def _check_more_specific_sibling_root(
+    registry: dict,
+    repo_entry: dict,
+    repo_key: str,
+    target_real: Path,
+    target_label: str,
+) -> None:
+    del repo_key
+    self_best = _longest_matching_prefix_len(target_real, repo_entry.get("allowed_runtime_roots", []))
+    best_len = self_best
+    best_keys: list[str] = []
+    for other in registry.get("repos", []):
+        if other is repo_entry or not isinstance(other, dict):
+            continue
+        if other.get("repo") != repo_entry.get("repo"):
+            continue
+        other_best = _longest_matching_prefix_len(target_real, other.get("allowed_runtime_roots", []))
+        if other_best > best_len:
+            best_len = other_best
+            best_keys = [vc.registry_entry_key(other)]
+        elif other_best == best_len and other_best > self_best:
+            best_keys.append(vc.registry_entry_key(other))
+    if best_keys:
+        raise CdError(
+            "MORE_SPECIFIC_REGISTRY_ENTRY",
+            f"{target_label} 落在同庫更精確的登記項白名單內，請改用 --repo {', '.join(best_keys)}",
+        )
+
+
 def adopt_component(
     registry: dict,
     *,
@@ -4560,6 +4659,13 @@ def adopt_component(
     try:
         allowed_roots = repo_entry.get("allowed_runtime_roots", [])
         rt_dir, cur_link = _locate_adopt_current(allowed_roots, component_id, runtime_root)
+        _check_more_specific_sibling_root(
+            registry,
+            repo_entry,
+            repo_key,
+            Path(os.path.realpath(rt_dir)),
+            f"runtime_root {rt_dir}",
+        )
         if not cur_link.is_symlink():
             raise CdError("CURRENT_NOT_SYMLINK", f"current 不是捷徑：{cur_link}")
 
@@ -4587,6 +4693,13 @@ def adopt_component(
         )
         if not in_allowed:
             raise CdError("PATH_OUT_OF_BOUNDS", f"current 指向 {resolved_target} 超出白名單 {allowed_roots}")
+        _check_more_specific_sibling_root(
+            registry,
+            repo_entry,
+            repo_key,
+            resolved_target,
+            f"current 指向 {resolved_target}",
+        )
 
         if direct_target.name != sha or direct_target.parent.name != "releases":
             raise CdError("INVALID_RELEASE_TARGET", f"current 必須指向 .../releases/{sha}，目前是 {direct_target}")
