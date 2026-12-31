@@ -18,6 +18,7 @@ ACTION_YML = ROOT / '.github' / 'actions' / 'run-check-part' / 'action.yml'
 
 EXPECTED_314 = [f'part-3-14-{i}' for i in range(1, 7)]
 EXPECTED_39 = [f'part-3-9-{i}' for i in range(1, 7)]
+EXPECTED_ALL = EXPECTED_314 + EXPECTED_39
 EXPECTED_RUNS_ON = (
     "${{ vars.CI_HOSTED_AVAILABLE == 'true' && 'ubuntu-latest' "
     "|| fromJSON('[\"self-hosted\",\"jcv-mac-ci\"]') }}"
@@ -74,6 +75,14 @@ def _extract_needs_list(block: str) -> list[str]:
     if match:
         return [item.strip() for item in match.group(1).split(',') if item.strip()]
     return []
+
+
+def _extract_expected_list(block: str) -> list[str]:
+    unwrapped = re.sub(r'\\\s*\n\s*', ' ', block)
+    match = re.search(r'--expected\s+([^\n]+)', unwrapped)
+    if not match:
+        return []
+    return [token for token in match.group(1).split() if not token.startswith('--')]
 
 
 class CheckGateTest(unittest.TestCase):
@@ -178,6 +187,22 @@ class CheckGateTest(unittest.TestCase):
                 proc = self._run_cli(raw, EXPECTED_314)
                 self.assertEqual(proc.returncode, 1)
 
+    def test_any_of_all_12_parts_bad_or_missing_fails_gate(self) -> None:
+        all_ok = _make_needs(EXPECTED_ALL)
+        ok, lines = self.gate.evaluate_gate(all_ok, EXPECTED_ALL, warn_seconds=600)
+        self.assertTrue(ok, '\n'.join(lines))
+
+        for job_id in EXPECTED_ALL:
+            for status in ('failure', 'cancelled', 'skipped'):
+                with self.subTest(job_id=job_id, status=status):
+                    needs = _make_needs(EXPECTED_ALL, overrides={job_id: {'result': status}})
+                    passed, out = self.gate.evaluate_gate(needs, EXPECTED_ALL, warn_seconds=600)
+                    self.assertFalse(passed, '\n'.join(out))
+            with self.subTest(job_id=job_id, status='missing'):
+                needs = _make_needs(EXPECTED_ALL, drop=(job_id,))
+                passed, out = self.gate.evaluate_gate(needs, EXPECTED_ALL, warn_seconds=600)
+                self.assertFalse(passed, '\n'.join(out))
+
     def test_workflow_structure_and_action_wiring(self) -> None:
         workflow_text = WORKFLOW_YML.read_text(encoding='utf-8')
         action_text = ACTION_YML.read_text(encoding='utf-8')
@@ -216,16 +241,20 @@ class CheckGateTest(unittest.TestCase):
         check_body = jobs['check']
         self.assertIn('name: check', check_body)
         self.assertIn('if: ${{ always() }}', check_body)
-        self.assertEqual(_extract_needs_list(check_body), EXPECTED_314)
-        for job_id in EXPECTED_314:
-            self.assertIn(job_id, check_body)
+        check_needs = _extract_needs_list(check_body)
+        check_expected = _extract_expected_list(check_body)
+        self.assertEqual(check_needs, EXPECTED_ALL)
+        self.assertEqual(check_expected, EXPECTED_ALL)
+        self.assertEqual(check_needs, check_expected)
 
         check39_body = jobs['check-3-9']
         self.assertIn('name: check-3.9', check39_body)
         self.assertIn('if: ${{ always() }}', check39_body)
-        self.assertEqual(_extract_needs_list(check39_body), EXPECTED_39)
-        for job_id in EXPECTED_39:
-            self.assertIn(job_id, check39_body)
+        check39_needs = _extract_needs_list(check39_body)
+        check39_expected = _extract_expected_list(check39_body)
+        self.assertEqual(check39_needs, EXPECTED_ALL)
+        self.assertEqual(check39_expected, EXPECTED_ALL)
+        self.assertEqual(check39_needs, check39_expected)
 
         up_to_date = jobs['up-to-date']
         self.assertIn('scripts/check-up-to-date.sh', up_to_date)

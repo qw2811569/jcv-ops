@@ -293,38 +293,38 @@ jobs:
   check:
     # deploy/cd.json and herdr require the exact check name on main.
     name: check
-    needs: [part-3-14-1, part-3-14-2, part-3-14-3, part-3-14-4, part-3-14-5, part-3-14-6]
+    needs: [part-3-14-1, part-3-14-2, part-3-14-3, part-3-14-4, part-3-14-5, part-3-14-6, part-3-9-1, part-3-9-2, part-3-9-3, part-3-9-4, part-3-9-5, part-3-9-6]
     if: ${{ always() }}
     runs-on: ${{ vars.CI_HOSTED_AVAILABLE == 'true' && 'ubuntu-latest' || fromJSON('["self-hosted","jcv-mac-ci"]') }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
-      - name: Verify all Python 3.14 parts succeeded
+      - name: Verify all 12 check parts succeeded
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
         run: |
           python3 -B scripts/check_gate.py \
             --label check \
             --warn-seconds 600 \
-            --expected part-3-14-1 part-3-14-2 part-3-14-3 part-3-14-4 part-3-14-5 part-3-14-6
+            --expected part-3-14-1 part-3-14-2 part-3-14-3 part-3-14-4 part-3-14-5 part-3-14-6 part-3-9-1 part-3-9-2 part-3-9-3 part-3-9-4 part-3-9-5 part-3-9-6
 
   check-3-9:
     # deploy/cd.json and herdr require the exact check-3.9 name on main.
     name: check-3.9
-    needs: [part-3-9-1, part-3-9-2, part-3-9-3, part-3-9-4, part-3-9-5, part-3-9-6]
+    needs: [part-3-14-1, part-3-14-2, part-3-14-3, part-3-14-4, part-3-14-5, part-3-14-6, part-3-9-1, part-3-9-2, part-3-9-3, part-3-9-4, part-3-9-5, part-3-9-6]
     if: ${{ always() }}
     runs-on: ${{ vars.CI_HOSTED_AVAILABLE == 'true' && 'ubuntu-latest' || fromJSON('["self-hosted","jcv-mac-ci"]') }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
-      - name: Verify all Python 3.9 parts succeeded
+      - name: Verify all 12 check parts succeeded
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
         run: |
           python3 -B scripts/check_gate.py \
             --label check-3.9 \
             --warn-seconds 600 \
-            --expected part-3-9-1 part-3-9-2 part-3-9-3 part-3-9-4 part-3-9-5 part-3-9-6
+            --expected part-3-14-1 part-3-14-2 part-3-14-3 part-3-14-4 part-3-14-5 part-3-14-6 part-3-9-1 part-3-9-2 part-3-9-3 part-3-9-4 part-3-9-5 part-3-9-6
 
   up-to-date:
     if: github.event_name == 'pull_request'
