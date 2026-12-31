@@ -223,7 +223,7 @@ launchctl print "gui/$UID_NUM/com.jiucai.mac-disk-watch" | grep -E 'state =|runs
 
 > **提醒**：
 > 1. `local.jcv.cd-puller.plist` **不含 `--dry-run` 旗標**；載入後只要 `/Volumes/JCV-Projects/runtime/_cd/registry.json` 中有 repo 設為 `enabled: true`，就會進入正式換版。載入前請先核對 `registry.json` 啟用清單並手動跑一次 `--dry-run` 確認。
-> 2. `RunAtLoad` 為 `false`，因此第一輪會在載入後約 **300 秒**才觸發。排程每 **300 秒（5 分鐘）**跑一次，單輪 `--budget-sec` 上限為 **1200 秒**（元件自己的 `budget_sec` 照舊是該元件的上限）。
+> 2. `RunAtLoad` 為 `false`，因此第一輪會在載入後約 **120 秒**才觸發。排程每 **120 秒（2 分鐘）**跑一次，單輪 `--budget-sec` 上限為 **1200 秒**（元件自己的 `budget_sec` 照舊是該元件的上限）。
 
 ```sh
 OPS_REPO=/Volumes/JCV-Projects/app/jcv-ops
@@ -281,6 +281,13 @@ launchctl bootstrap "gui/$UID_NUM" "$PLIST"
   - `activate` 回 `75`：若沒有前一版，照失敗流程走；若有前一版且 `current` 尚未切到新版，先用前一版跑一次 `healthcheck`，過了就當成忙（清掉新 `release_dir`、不計失敗），沒過或 `current` 已切過去就照退回流程走。
   - 其他非 0 結束碼照舊算失敗。
 - **清舊版紀錄與預覽**：收據在刪舊版前會多記一欄 `releases_before_prune`（當時全部 release 名稱）；`run --dry-run` 遇到 `WOULD_DEPLOY` 時會多印 `would_prune`（裝完會刪掉哪些舊版，前一版與這次要裝的不會在裡面）。
+- **逐項認 PR 檢查與裝好後追看主線**：
+  - 主線某項必要檢查還在跑或尚未出現時，若 `GET /repos/{repo}/commits/{sha}/pulls` 找得到**剛好一張**已合併 PR、`merge_commit_sha` 等於這個版本、`base.ref` 等於登記分支，且本機鏡像 `git rev-parse <sha>^{tree}` 跟 `GET /repos/{repo}/git/commits/{head_sha}` 的 `tree.sha` 完全相同，就改認該 PR head 上同名檢查的最新結果（僅認 `success`）。主線已跑完的檢查一律以主線為準，主線紅就是紅（`CI_FAILED` 照舊）。PR 紅、缺漏、還在跑或 API 異常時照舊等主線，不算錯、不通知。
+  - 同一個版本的 PR 與 tree 只查一次並記在 `state.json`（查失敗才下一輪重試，最多每 5 分鐘一次）；PR head 檢查使用 ETag。為控管未登入每小時 60 次上限，等待中的 `WAIT_CI`／`CI_FAILED` 檢查查詢也節流為最多每 5 分鐘一次，搭配每 2 分鐘觸發排程仍遠低於每小時 40 次。
+  - 用 PR 結果裝好的版本，之後繼續追看主線必要檢查（最多每 5 分鐘一次），直到全部通過、分支出現新版本或滿 24 小時。若主線之後變紅，送一則 `CI_FAILED` 通知（文字寫「這版已經先裝好了，沒有自動退回」），**不自動退回、不封鎖**，同一版只叫一次；滿 24 小時仍未跑完則停止追看並記在紀錄裡，不發通知。
+  - 每輪紀錄與收據多選填欄位 `ci_source`（`main` 或 `pr:<編號>`）及 `ci_pr_checks`（列出改認 PR 的檢查名）；「裝好了」通知內容不變。
+  - 憑證遮罩補強：`Bearer` 緊接中文（如 `使用Bearer …`）、加單／雙引號的 `Bearer`、`Authorization:` 單行遮蔽（不吃掉下一行錯誤），且連續遮罩結果不變、不變長。
+  - **相容性**：舊版 `state.json` 可直接沿用；退回上一版引擎時，上一版可直接讀懂新的 `state.json`（新欄位皆為選填）。
 - **主線檢查沒過與久等通知**：
   - GitHub 檢查沒過不再寫進 `blocked_shas`，每輪重看；同一版重跑變綠後照常往下裝。同一版的「檢查沒過」只通知一次。
   - 同一版連續 `WAIT_CI` 或 `WAIT_BUSY` 滿 **60 分鐘**（扣除禁止時段裡的時間）會通知一次，寫明目前在等什麼；換新的一版就重新計時。
@@ -317,7 +324,7 @@ launchctl bootstrap "gui/$UID_NUM" "$PLIST"
   - 只有加 `--only-component`（單元件庫）時才同時寫入 `repos[R].last_completed_sha = S`；多元件庫省略 `--only-component`（或必要時加 `--runtime-root` 指定路徑），只寫 `components[C].current_sha = S`。
   - 登記完成且確認無誤後，再將 `registry.json` 該庫的 `enabled` 改回 `true`。
 - **怎麼先關掉一個庫**：
-  把 `/Volumes/JCV-Projects/runtime/_cd/registry.json` 中該庫的 `"enabled"` 改成 `false`。下一輪（最多 5 分鐘內）就會跳過該庫，不用停整支 `local.jcv.cd-puller`。
+  把 `/Volumes/JCV-Projects/runtime/_cd/registry.json` 中該庫的 `"enabled"` 改成 `false`。下一輪（最多 2 分鐘內）就會跳過該庫，不用停整支 `local.jcv.cd-puller`。
 - **各 repo CI 驗證 `deploy/cd.json`**：
   ```sh
   /Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14 -I /Volumes/JCV-Projects/runtime/jcv-ops/cd-puller/current/validate_contract.py deploy/cd.json --json
@@ -340,6 +347,7 @@ launchctl bootstrap "gui/$UID_NUM" "$PLIST"
     --repo <owner/name 或 id> --sha256 <64_hex_sha256> --registry /Volumes/JCV-Projects/runtime/_cd/registry.json
   ```
 - **解除人工閘門／非快轉基線**（人工處理並確認 gated 路徑或強制推送後，將核准基線推進到該 40 碼 SHA）：
+  執行前會檢查 `--sha` 必須已在本機鏡像中且位於該筆登記的 `refs/remotes/cd/<分支>` 上（最新或祖先），避免把核准誤記到同庫另一條分支；不符會直接拒絕且不更動 `state.json`，訊息列出該庫登記的 `id`（若鏡像尚未抓到該版本，訊息會提示「等下一輪再核准」）。單筆登記的庫同樣會檢查。
   ```sh
   /Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14 -I /Volumes/JCV-Projects/runtime/jcv-ops/cd-puller/current/cd_puller.py approve-gate \
     --repo <owner/name 或 id> --sha <40_hex_sha> --registry /Volumes/JCV-Projects/runtime/_cd/registry.json

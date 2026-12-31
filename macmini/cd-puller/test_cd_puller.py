@@ -46,14 +46,61 @@ class FakeApiState:
         self.lock = threading.Lock()
         self.check_runs_by_sha: dict[str, list[dict]] = {}
         self.etag_by_sha: dict[str, str] = {}
+        self.pulls_by_sha: dict[str, object] = {}
+        self.git_commits_by_sha: dict[str, object] = {}
+        self.check_runs_error_by_sha: dict[str, object] = {}
         self.github_calls: int = 0
         self.github_304s: int = 0
+        self.pulls_calls: int = 0
+        self.git_commit_calls: int = 0
+        self.check_runs_calls_by_sha: dict[str, int] = {}
         self.auth_headers: list[str | None] = []
         self.git_auth_headers: list[str | None] = []
         self.git_expected_auth: str | None = None
         self.git_head_sha: str = "1" * 40
         self.telegram_calls: list[dict] = []
         self.telegram_fail_next: bool = False
+
+
+def _serve_fake_error(handler: BaseHTTPRequestHandler, err_spec: object) -> bool:
+    if isinstance(err_spec, tuple) and len(err_spec) == 3 and err_spec[0] == "http":
+        _, code, raw_body = err_spec
+        if isinstance(raw_body, (dict, list)):
+            body = json.dumps(raw_body).encode("utf-8")
+            ctype = "application/json"
+        elif isinstance(raw_body, bytes):
+            body = raw_body
+            ctype = "text/plain"
+        else:
+            body = str(raw_body).encode("utf-8")
+            ctype = "application/json"
+        handler.send_response(int(code))
+        handler.send_header("Content-Type", ctype)
+        handler.send_header("Content-Length", str(len(body)))
+        handler.end_headers()
+        handler.wfile.write(body)
+        return True
+    if err_spec == "bad_json":
+        body = b"{not-valid-json"
+        handler.send_response(200)
+        handler.send_header("Content-Type", "application/json")
+        handler.send_header("Content-Length", str(len(body)))
+        handler.end_headers()
+        handler.wfile.write(body)
+        return True
+    if err_spec == "timeout":
+        time.sleep(0.5)
+        try:
+            body = json.dumps({"timeout": True}).encode("utf-8")
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("Content-Length", str(len(body)))
+            handler.end_headers()
+            handler.wfile.write(body)
+        except OSError:
+            pass
+        return True
+    return False
 
 
 def start_fake_server(state: FakeApiState) -> tuple[ThreadingHTTPServer, int]:
@@ -94,19 +141,67 @@ def start_fake_server(state: FakeApiState) -> tuple[ThreadingHTTPServer, int]:
                 auth_hdr = self.headers.get("Authorization")
                 with state.lock:
                     state.github_calls += 1
+                    state.check_runs_calls_by_sha[sha] = state.check_runs_calls_by_sha.get(sha, 0) + 1
                     state.auth_headers.append(auth_hdr)
+                    err_spec = state.check_runs_error_by_sha.get(sha)
                     etag = state.etag_by_sha.get(sha, f'"{sha[:12]}-v1"')
-                    if if_none and if_none == etag:
-                        state.github_304s += 1
-                        self.send_response(304)
-                        self.send_header("ETag", etag)
-                        self.end_headers()
-                        return
                     runs = list(state.check_runs_by_sha.get(sha, []))
+                if err_spec is not None and _serve_fake_error(self, err_spec):
+                    return
+                if if_none and if_none == etag:
+                    with state.lock:
+                        state.github_304s += 1
+                    self.send_response(304)
+                    self.send_header("ETag", etag)
+                    self.end_headers()
+                    return
                 body = json.dumps({"total_count": len(runs), "check_runs": runs}).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("ETag", etag)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if len(parts) == 6 and parts[0] == "repos" and parts[3] == "commits" and parts[5] == "pulls":
+                sha = parts[4]
+                auth_hdr = self.headers.get("Authorization")
+                with state.lock:
+                    state.github_calls += 1
+                    state.pulls_calls += 1
+                    state.auth_headers.append(auth_hdr)
+                    val = state.pulls_by_sha.get(sha, [])
+                if _serve_fake_error(self, val):
+                    return
+                body = json.dumps(val).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if len(parts) == 6 and parts[0] == "repos" and parts[3] == "git" and parts[4] == "commits":
+                sha = parts[5]
+                auth_hdr = self.headers.get("Authorization")
+                with state.lock:
+                    state.github_calls += 1
+                    state.git_commit_calls += 1
+                    state.auth_headers.append(auth_hdr)
+                    if sha not in state.git_commits_by_sha:
+                        found = False
+                        val = None
+                    else:
+                        found = True
+                        val = state.git_commits_by_sha[sha]
+                if not found:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                if _serve_fake_error(self, val):
+                    return
+                body = json.dumps(val).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -287,6 +382,39 @@ class CdHarness:
             if etag:
                 self.api_state.etag_by_sha[sha] = etag
 
+    def git_tree_sha(self, sha: str) -> str:
+        return subprocess.run(
+            ["git", "-C", str(self.work), "rev-parse", "--verify", f"{sha}^{{tree}}"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    def set_pr(
+        self,
+        merge_sha: str,
+        *,
+        pr_number: int,
+        head_sha: str,
+        tree_sha: str,
+        base_ref: str | None = None,
+        merged_at: str | None = "2026-12-12T01:10:00Z",
+        merge_commit_sha: str | None = None,
+    ) -> None:
+        pr_doc = {
+            "number": pr_number,
+            "merged_at": merged_at,
+            "merge_commit_sha": merge_sha if merge_commit_sha is None else merge_commit_sha,
+            "head": {"sha": head_sha},
+            "base": {"ref": self.branch if base_ref is None else base_ref},
+        }
+        with self.api_state.lock:
+            self.api_state.pulls_by_sha[merge_sha] = [pr_doc]
+            self.api_state.git_commits_by_sha[head_sha] = {
+                "sha": head_sha,
+                "tree": {"sha": tree_sha},
+            }
+
 
 class CdPullerUnitTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -326,29 +454,29 @@ class CdPullerUnitTests(unittest.TestCase):
         self.assertEqual(r1["repos"][0]["status"], "WAIT_CI")
         self.assertFalse((self.h.runtime_root / "current").exists())
 
-        # Same ETag -> 304 Not Modified still waits without failing
-        r2 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=1))
+        # Same ETag -> 304 Not Modified still waits without failing (next poll after 5m throttle)
+        r2 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=5))
         self.assertEqual(r2["repos"][0]["status"], "WAIT_CI")
         self.assertEqual(self.api.github_304s, 1)
 
         # CI fails -> CI_FAILED, NOT added to blocked_shas, notifies once across multiple red ticks
         self.h.set_ci(sha1, "completed", "failure", etag='"etag-2"')
-        r3 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=2))
+        r3 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=10))
         self.assertEqual(r3["repos"][0]["status"], "CI_FAILED")
         st_after_fail = cd.load_state(self.h.cd_root / "state.json")
         self.assertNotIn(sha1, st_after_fail["repos"]["qw2811569/demo"].get("blocked_shas", {}))
         self.assertEqual(len(self.api.telegram_calls), 1)
         self.assertIn("主線檢查沒過，這版沒裝", self.api.telegram_calls[0]["payload"]["text"].splitlines()[0])
 
-        r4 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=10))
+        r4 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=15))
         self.assertEqual(r4["repos"][0]["status"], "CI_FAILED")
-        r5 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=15))
+        r5 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=20))
         self.assertEqual(r5["repos"][0]["status"], "CI_FAILED")
         self.assertEqual(len(self.api.telegram_calls), 1)
 
         # Same SHA re-run turns green -> deploys normally
         self.h.set_ci(sha1, "completed", "success", etag='"etag-3"')
-        r6 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=20))
+        r6 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=25))
         self.assertEqual(r6["repos"][0]["status"], "DEPLOYED")
         self.assertEqual((self.h.runtime_root / "current").resolve().name, sha1)
 
@@ -933,7 +1061,7 @@ class CdPullerUnitTests(unittest.TestCase):
         plist_bytes = (HERE / "local.jcv.cd-puller.plist").read_bytes()
         plist_obj = plistlib.loads(plist_bytes)
         self.assertEqual(plist_obj["Label"], "local.jcv.cd-puller")
-        self.assertEqual(plist_obj["StartInterval"], 300)
+        self.assertEqual(plist_obj["StartInterval"], 120)
         self.assertIs(plist_obj["RunAtLoad"], False)
         self.assertEqual(plist_obj["Nice"], 5)
         self.assertIs(plist_obj["LowPriorityIO"], True)
@@ -4228,8 +4356,11 @@ class CdPullerUnitTests(unittest.TestCase):
         reg_disabled = json.loads(json.dumps(reg))
         for item in reg_disabled["repos"]:
             item["enabled"] = False
-        sha_a = "a" * 40
-        sha_b = "b" * 40
+        sha_a = _commit_branch(self.h.work, _branch_a, {"app/branch.txt": "main"}, message="main gate")
+        sha_b = _commit_branch(_work_b, _branch_b, {"app/branch.txt": "feed"}, message="feed gate")
+        mirror_dir = self.h.cd_root / "mirrors" / "qw2811569__demo.git"
+        cd.ensure_bare_mirror_and_fetch(mirror_dir, str(self.h.remote), _branch_a, sha_a)
+        cd.ensure_bare_mirror_and_fetch(mirror_dir, str(self.h.remote), _branch_b, sha_b)
         hash_a = "1" * 64
         hash_b = "2" * 64
         for rt, sha in ((rt_a, sha_a), (rt_b, sha_b)):
@@ -4352,6 +4483,7 @@ class CdPullerUnitTests(unittest.TestCase):
                         "receipt_path": "<TMP>/_cd/receipts/<STAMP>-svc-main-<SHA12>-<RAND>.json",
                         "telegram": {"ok": True, "status": "sent"},
                         "mutated": True,
+                        "ci_source": "main",
                     }
                 ],
             },
@@ -4384,6 +4516,7 @@ class CdPullerUnitTests(unittest.TestCase):
                         "receipt_path": "<TMP>/_cd/receipts/<STAMP>-svc-main-<SHA12>-<RAND>.json",
                         "telegram": {"ok": True, "status": "sent"},
                         "mutated": True,
+                        "ci_source": "main",
                     }
                 ],
             },
@@ -4405,6 +4538,7 @@ class CdPullerUnitTests(unittest.TestCase):
                 "pruned_releases": [],
                 "natural_acceptance": ["確認兩輪自然排程正常"],
                 "deploy_budget_started_after_export": True,
+                "ci_source": "main",
                 "steps": [
                     {"phase": "export_clean_source", "index": 0, "duration_sec": "<DUR>"},
                     {
@@ -4468,6 +4602,7 @@ class CdPullerUnitTests(unittest.TestCase):
                 "consecutive_failures": 1,
                 "paused": False,
                 "deploy_budget_started_after_export": True,
+                "ci_source": "main",
                 "steps": [
                     {"phase": "export_clean_source", "index": 0, "duration_sec": "<DUR>"},
                     {
@@ -4972,6 +5107,745 @@ class CdPullerUnitTests(unittest.TestCase):
         self.assertEqual(r_rbs["repos"][0]["status"], "ROLLBACK_FAILED")
         msg_rbs = self.api.telegram_calls[-1]["payload"]["text"]
         self.assertNotIn("hc-real-error", msg_rbs)
+
+    def test_jo78_pr_check_recognition_and_rejections(self) -> None:
+        self.h.registry["repos"][0]["display_name"] = "看板"
+        c = self.h.default_contract()
+
+        # 1) Tree identical, PR green, main still running -> deploys THIS tick with ci_source=pr:42
+        sha1 = self.h.commit_and_push(
+            {"app/ver.txt": "1", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok"},
+            contract=c,
+            message="v1 via pr",
+            mark_green=False,
+        )
+        head1 = "a" * 40
+        self.h.set_ci(sha1, "in_progress", None, etag='"m1-pending"')
+        self.h.set_pr(sha1, pr_number=42, head_sha=head1, tree_sha=self.h.git_tree_sha(sha1))
+        self.h.set_ci(head1, "completed", "success", etag='"pr1-green"')
+        r1 = cd.run_once(self.h.registry, now_utc=SAFE_NOW)
+        rep1 = r1["repos"][0]
+        self.assertEqual(rep1["status"], "DEPLOYED")
+        self.assertEqual(rep1["ci_source"], "pr:42")
+        self.assertEqual(rep1["ci_pr_checks"], ["ci/test"])
+        rec1 = json.loads(Path(rep1["receipt_path"]).read_text(encoding="utf-8"))
+        self.assertEqual(rec1["ci_source"], "pr:42")
+        self.assertEqual(rec1["ci_pr_checks"], ["ci/test"])
+        self.assertEqual(
+            self.api.telegram_calls[-1]["payload"]["text"],
+            f"看板 裝好了\n這次改了什麼：\n- v1 via pr\n版號：{sha1[:12]}（前一版：無）",
+        )
+
+        # 2) Tree mismatch -> WAIT_CI, does NOT deploy, cached ineligible on next +5m tick
+        sha2 = self.h.commit_and_push({"app/ver.txt": "2"}, message="v2 tree mismatch", mark_green=False)
+        head2 = "b" * 40
+        self.h.set_ci(sha2, "in_progress", None, etag='"m2-pending"')
+        self.h.set_pr(sha2, pr_number=43, head_sha=head2, tree_sha="f" * 40)
+        self.h.set_ci(head2, "completed", "success", etag='"pr2-green"')
+        pulls_before = self.api.pulls_calls
+        commits_before = self.api.git_commit_calls
+        r2a = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=10))
+        self.assertEqual(r2a["repos"][0]["status"], "WAIT_CI")
+        self.assertEqual((self.h.runtime_root / "current").resolve().name, sha1)
+        self.assertEqual(self.api.pulls_calls, pulls_before + 1)
+        self.assertEqual(self.api.git_commit_calls, commits_before + 1)
+        r2b = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=15))
+        self.assertEqual(r2b["repos"][0]["status"], "WAIT_CI")
+        self.assertEqual(self.api.pulls_calls, pulls_before + 1)
+        self.assertEqual(self.api.git_commit_calls, commits_before + 1)
+
+        # 3) Two PRs returned -> WAIT_CI, cached ineligible
+        sha3 = self.h.commit_and_push({"app/ver.txt": "3"}, message="v3 two prs", mark_green=False)
+        head3 = "c" * 40
+        self.h.set_ci(sha3, "in_progress", None, etag='"m3-pending"')
+        pr_base = {
+            "number": 44,
+            "merged_at": "2026-12-12T01:10:00Z",
+            "merge_commit_sha": sha3,
+            "head": {"sha": head3},
+            "base": {"ref": "main"},
+        }
+        with self.api.lock:
+            self.api.pulls_by_sha[sha3] = [pr_base, dict(pr_base, number=45)]
+            self.api.git_commits_by_sha[head3] = {"sha": head3, "tree": {"sha": self.h.git_tree_sha(sha3)}}
+        self.h.set_ci(head3, "completed", "success", etag='"pr3-green"')
+        pulls_before = self.api.pulls_calls
+        r3a = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=20))
+        self.assertEqual(r3a["repos"][0]["status"], "WAIT_CI")
+        self.assertEqual(self.api.pulls_calls, pulls_before + 1)
+        r3b = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=25))
+        self.assertEqual(r3b["repos"][0]["status"], "WAIT_CI")
+        self.assertEqual(self.api.pulls_calls, pulls_before + 1)
+
+        # 4) Wrong base.ref, wrong merge_commit_sha, unmerged -> each WAIT_CI
+        rejection_cases = [
+            ("wrong_base", {"base_ref": "other-branch"}),
+            ("wrong_merge_sha", {"merge_commit_sha": "0" * 40}),
+            ("unmerged", {"merged_at": None}),
+        ]
+        t_cur = SAFE_NOW + timedelta(minutes=30)
+        for idx, (label, kwargs) in enumerate(rejection_cases, start=1):
+            sha_r = self.h.commit_and_push({"app/ver.txt": f"rej-{label}"}, message=label, mark_green=False)
+            head_r = f"{idx:040x}"
+            self.h.set_ci(sha_r, "in_progress", None, etag=f'"m-rej-{idx}"')
+            self.h.set_pr(sha_r, pr_number=50 + idx, head_sha=head_r, tree_sha=self.h.git_tree_sha(sha_r), **kwargs)
+            self.h.set_ci(head_r, "completed", "success", etag=f'"pr-rej-{idx}"')
+            res_r = cd.run_once(self.h.registry, now_utc=t_cur)
+            self.assertEqual(res_r["repos"][0]["status"], "WAIT_CI", label)
+            self.assertEqual((self.h.runtime_root / "current").resolve().name, sha1, label)
+            t_cur += timedelta(minutes=5)
+
+        # 5) PR check reruns: latest success beats old failure -> deploys
+        sha_rerun_ok = self.h.commit_and_push({"app/ver.txt": "rerun-ok"}, message="rerun ok", mark_green=False)
+        head_ro = "d" * 40
+        self.h.set_ci(sha_rerun_ok, "in_progress", None, etag='"m-ro"')
+        self.h.set_pr(sha_rerun_ok, pr_number=60, head_sha=head_ro, tree_sha=self.h.git_tree_sha(sha_rerun_ok))
+        with self.api.lock:
+            self.api.check_runs_by_sha[head_ro] = [
+                {"id": 100, "name": "ci/test", "status": "completed", "conclusion": "failure", "completed_at": "2026-12-12T01:00:00Z"},
+                {"id": 200, "name": "ci/test", "status": "completed", "conclusion": "success", "completed_at": "2026-12-12T01:05:00Z"},
+            ]
+        r_ro = cd.run_once(self.h.registry, now_utc=t_cur)
+        self.assertEqual(r_ro["repos"][0]["status"], "DEPLOYED")
+        self.assertEqual(r_ro["repos"][0]["ci_source"], "pr:60")
+        t_cur += timedelta(minutes=5)
+
+        # 6) PR check reruns: latest failure beats old success -> WAIT_CI (NOT CI_FAILED, 0 alerts)
+        sha_rerun_bad = self.h.commit_and_push({"app/ver.txt": "rerun-bad"}, message="rerun bad", mark_green=False)
+        head_rb = "e" * 40
+        self.h.set_ci(sha_rerun_bad, "in_progress", None, etag='"m-rb"')
+        self.h.set_pr(sha_rerun_bad, pr_number=61, head_sha=head_rb, tree_sha=self.h.git_tree_sha(sha_rerun_bad))
+        with self.api.lock:
+            self.api.check_runs_by_sha[head_rb] = [
+                {"id": 100, "name": "ci/test", "status": "completed", "conclusion": "success", "completed_at": "2026-12-12T01:00:00Z"},
+                {"id": 200, "name": "ci/test", "status": "completed", "conclusion": "failure", "completed_at": "2026-12-12T01:05:00Z"},
+            ]
+        tg_before = len(self.api.telegram_calls)
+        r_rb = cd.run_once(self.h.registry, now_utc=t_cur)
+        self.assertEqual(r_rb["repos"][0]["status"], "WAIT_CI")
+        self.assertEqual(len(self.api.telegram_calls), tg_before)
+        t_cur += timedelta(minutes=5)
+
+        # 7) Direct push (empty []) -> WAIT_CI, cached ineligible, deploys with ci_source=main when main turns green
+        sha_direct = self.h.commit_and_push({"app/ver.txt": "direct"}, message="direct push", mark_green=False)
+        self.h.set_ci(sha_direct, "in_progress", None, etag='"m-dir-1"')
+        pulls_before = self.api.pulls_calls
+        r_d1 = cd.run_once(self.h.registry, now_utc=t_cur)
+        self.assertEqual(r_d1["repos"][0]["status"], "WAIT_CI")
+        self.assertEqual(self.api.pulls_calls, pulls_before + 1)
+        r_d2 = cd.run_once(self.h.registry, now_utc=t_cur + timedelta(minutes=5))
+        self.assertEqual(r_d2["repos"][0]["status"], "WAIT_CI")
+        self.assertEqual(self.api.pulls_calls, pulls_before + 1)
+        self.h.set_ci(sha_direct, "completed", "success", etag='"m-dir-2"')
+        r_d3 = cd.run_once(self.h.registry, now_utc=t_cur + timedelta(minutes=10))
+        self.assertEqual(r_d3["repos"][0]["status"], "DEPLOYED")
+        self.assertEqual(r_d3["repos"][0]["ci_source"], "main")
+        self.assertNotIn("ci_pr_checks", r_d3["repos"][0])
+
+    def test_jo78_per_check_pr_plus_main_only_and_main_red_priority(self) -> None:
+        self.h.registry["repos"][0]["display_name"] = "看板"
+        c = self.h.default_contract()
+        c["required_checks"] = ["c1", "c2", "c3", "c4", "backlog-tracker"]
+
+        # 1) 4 checks green on PR + 1 main-only check missing on PR -> wait until main-only turns green
+        sha1 = self.h.commit_and_push(
+            {"app/ver.txt": "1", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok"},
+            contract=c,
+            message="v1 4pr+1main",
+            mark_green=False,
+        )
+        head1 = "1" * 40
+        self.h.set_pr(sha1, pr_number=70, head_sha=head1, tree_sha=self.h.git_tree_sha(sha1))
+        with self.api.lock:
+            self.api.check_runs_by_sha[head1] = [
+                {"id": 10 + i, "name": f"c{i}", "status": "completed", "conclusion": "success"}
+                for i in range(1, 5)
+            ]
+            self.api.check_runs_by_sha[sha1] = [
+                {"id": 20 + i, "name": f"c{i}", "status": "in_progress", "conclusion": None}
+                for i in range(1, 5)
+            ]
+            self.api.etag_by_sha[sha1] = '"m1-wait"'
+
+        r1 = cd.run_once(self.h.registry, now_utc=SAFE_NOW)
+        self.assertEqual(r1["repos"][0]["status"], "WAIT_CI")
+        self.assertEqual(r1["repos"][0]["ci_source"], "pr:70")
+        self.assertEqual(r1["repos"][0]["ci_pr_checks"], ["c1", "c2", "c3", "c4"])
+        self.assertEqual(r1["repos"][0]["detail"]["missing"], ["backlog-tracker"])
+
+        with self.api.lock:
+            self.api.check_runs_by_sha[sha1].append(
+                {"id": 30, "name": "backlog-tracker", "status": "completed", "conclusion": "success"}
+            )
+            self.api.etag_by_sha[sha1] = '"m1-bt-green"'
+
+        r2 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=5))
+        self.assertEqual(r2["repos"][0]["status"], "DEPLOYED")
+        self.assertEqual(r2["repos"][0]["ci_source"], "pr:70")
+        self.assertEqual(r2["repos"][0]["ci_pr_checks"], ["c1", "c2", "c3", "c4"])
+        rec2 = json.loads(Path(r2["repos"][0]["receipt_path"]).read_text(encoding="utf-8"))
+        self.assertEqual(rec2["ci_source"], "pr:70")
+        self.assertEqual(rec2["ci_pr_checks"], ["c1", "c2", "c3", "c4"])
+
+        # 2) Main already RED while PR is GREEN -> CI_FAILED immediately, 0 /pulls calls
+        sha2 = self.h.commit_and_push({"app/ver.txt": "2"}, message="v2 main red", mark_green=False)
+        head2 = "2" * 40
+        self.h.set_pr(sha2, pr_number=71, head_sha=head2, tree_sha=self.h.git_tree_sha(sha2))
+        with self.api.lock:
+            self.api.check_runs_by_sha[head2] = [
+                {"id": 100 + i, "name": nm, "status": "completed", "conclusion": "success"}
+                for i, nm in enumerate(c["required_checks"])
+            ]
+            self.api.check_runs_by_sha[sha2] = [
+                {"id": 200, "name": "c1", "status": "completed", "conclusion": "failure"},
+            ]
+            self.api.etag_by_sha[sha2] = '"m2-red"'
+        pulls_before = self.api.pulls_calls
+        tg_before = len(self.api.telegram_calls)
+        r3 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=10))
+        self.assertEqual(r3["repos"][0]["status"], "CI_FAILED")
+        self.assertEqual(self.api.pulls_calls, pulls_before)
+        self.assertEqual((self.h.runtime_root / "current").resolve().name, sha1)
+        self.assertEqual(len(self.api.telegram_calls), tg_before + 1)
+        self.assertIn("主線檢查沒過，這版沒裝", self.api.telegram_calls[-1]["payload"]["text"].splitlines()[0])
+
+        # 3) Unit check: evaluate_required_checks_with_pr never lets PR green override main failure
+        ev_st, ev_det, ev_pr = cd.evaluate_required_checks_with_pr(
+            ["c1", "c2"],
+            [
+                {"id": 1, "name": "c1", "status": "completed", "conclusion": "failure"},
+                {"id": 2, "name": "c2", "status": "in_progress", "conclusion": None},
+            ],
+            [
+                {"id": 10, "name": "c1", "status": "completed", "conclusion": "success"},
+                {"id": 11, "name": "c2", "status": "completed", "conclusion": "success"},
+            ],
+        )
+        self.assertEqual(ev_st, "FAILED")
+        self.assertEqual(ev_det["failed"][0]["name"], "c1")
+        self.assertEqual(ev_pr, [])
+
+    def test_jo78_post_deploy_main_ci_watch_red_once_new_sha_and_24h_expiry(self) -> None:
+        self.h.registry["repos"][0]["display_name"] = "看板"
+        c = self.h.default_contract()
+        c["required_checks"] = ["c1", "c2"]
+
+        # Deploy sha1 via PR while main c1, c2 still in_progress
+        sha1 = self.h.commit_and_push(
+            {"app/ver.txt": "1", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok"},
+            contract=c,
+            message="v1 pr deploy",
+            mark_green=False,
+        )
+        head1 = "a" * 40
+        self.h.set_pr(sha1, pr_number=80, head_sha=head1, tree_sha=self.h.git_tree_sha(sha1))
+        with self.api.lock:
+            self.api.check_runs_by_sha[head1] = [
+                {"id": 1, "name": "c1", "status": "completed", "conclusion": "success"},
+                {"id": 2, "name": "c2", "status": "completed", "conclusion": "success"},
+            ]
+            self.api.check_runs_by_sha[sha1] = [
+                {"id": 10, "name": "c1", "status": "in_progress", "conclusion": None},
+                {"id": 11, "name": "c2", "status": "in_progress", "conclusion": None},
+            ]
+            self.api.etag_by_sha[sha1] = '"w1-pending"'
+
+        r1 = cd.run_once(self.h.registry, now_utc=SAFE_NOW)
+        self.assertEqual(r1["repos"][0]["status"], "DEPLOYED")
+        self.assertEqual(r1["repos"][0]["ci_source"], "pr:80")
+        st1 = cd.load_state(self.h.cd_root / "state.json")
+        self.assertEqual(st1["repos"]["qw2811569/demo"]["post_deploy_ci_watch"]["sha"], sha1)
+        tg_after_deploy = len(self.api.telegram_calls)
+
+        # +2m (< 5m): throttled, 0 API calls
+        r2 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=2))
+        self.assertEqual(r2["repos"][0]["status"], "NO_CHANGE")
+        self.assertEqual(r2["api_calls"], 0)
+
+        # +5m: checks main once with ETag (304), still pending, 0 alerts
+        prev_304 = self.api.github_304s
+        r3 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=5))
+        self.assertEqual(r3["repos"][0]["status"], "NO_CHANGE")
+        self.assertEqual(r3["api_calls"], 1)
+        self.assertEqual(self.api.github_304s, prev_304 + 1)
+        self.assertEqual(len(self.api.telegram_calls), tg_after_deploy)
+
+        # +10m: c1 turns RED on main while c2 still pending -> alert ONCE, no rollback, not blocked, not paused
+        with self.api.lock:
+            self.api.check_runs_by_sha[sha1] = [
+                {"id": 10, "name": "c1", "status": "completed", "conclusion": "failure"},
+                {"id": 11, "name": "c2", "status": "in_progress", "conclusion": None},
+            ]
+            self.api.etag_by_sha[sha1] = '"w1-red"'
+        r4 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=10))
+        self.assertEqual(r4["repos"][0]["status"], "NO_CHANGE")
+        self.assertEqual(r4["repos"][0]["post_deploy_ci"]["status"], "CI_FAILED")
+        self.assertEqual(len(self.api.telegram_calls), tg_after_deploy + 1)
+        alert_msg = self.api.telegram_calls[-1]["payload"]["text"]
+        self.assertIn("主線檢查沒過，這版已經先裝好了，沒有自動退回", alert_msg.splitlines()[0])
+        self.assertNotIn("這版沒裝", alert_msg)
+        self.assertEqual((self.h.runtime_root / "current").resolve().name, sha1)
+        st4 = cd.load_state(self.h.cd_root / "state.json")
+        self.assertNotIn(sha1, st4["repos"]["qw2811569/demo"].get("blocked_shas", {}))
+        self.assertIs(st4["components"]["svc-main"]["paused"], False)
+
+        # +15m: still red/pending -> NO duplicate alert
+        r5 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=15))
+        self.assertEqual(r5["repos"][0]["status"], "NO_CHANGE")
+        self.assertEqual(len(self.api.telegram_calls), tg_after_deploy + 1)
+
+        # New commit sha2 pushed -> stops watching sha1
+        sha2 = self.h.commit_and_push({"app/ver.txt": "2"}, message="v2 main green", mark_green=False)
+        with self.api.lock:
+            self.api.check_runs_by_sha[sha2] = [
+                {"id": 20, "name": "c1", "status": "completed", "conclusion": "success"},
+                {"id": 21, "name": "c2", "status": "completed", "conclusion": "success"},
+            ]
+        calls_sha1_before = self.api.check_runs_calls_by_sha.get(sha1, 0)
+        r6 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=20))
+        self.assertEqual(r6["repos"][0]["status"], "DEPLOYED")
+        self.assertEqual(self.api.check_runs_calls_by_sha.get(sha1, 0), calls_sha1_before)
+        st6 = cd.load_state(self.h.cd_root / "state.json")
+        self.assertNotIn("post_deploy_ci_watch", st6["repos"]["qw2811569/demo"])
+
+        # 24h expiry: deploy sha3 via PR, tick at +24h -> stops watching, 0 API calls, 0 alerts
+        t3 = SAFE_NOW + timedelta(hours=1)
+        sha3 = self.h.commit_and_push({"app/ver.txt": "3"}, message="v3 expire 24h", mark_green=False)
+        head3 = "c" * 40
+        self.h.set_pr(sha3, pr_number=81, head_sha=head3, tree_sha=self.h.git_tree_sha(sha3))
+        with self.api.lock:
+            self.api.check_runs_by_sha[head3] = [
+                {"id": 30, "name": "c1", "status": "completed", "conclusion": "success"},
+                {"id": 31, "name": "c2", "status": "completed", "conclusion": "success"},
+            ]
+            self.api.check_runs_by_sha[sha3] = [
+                {"id": 40, "name": "c1", "status": "in_progress", "conclusion": None},
+                {"id": 41, "name": "c2", "status": "in_progress", "conclusion": None},
+            ]
+            self.api.etag_by_sha[sha3] = '"w3-pending"'
+        r7 = cd.run_once(self.h.registry, now_utc=t3)
+        self.assertEqual(r7["repos"][0]["status"], "DEPLOYED")
+        tg_before_exp = len(self.api.telegram_calls)
+        r8 = cd.run_once(self.h.registry, now_utc=t3 + timedelta(hours=24))
+        self.assertEqual(r8["repos"][0]["status"], "NO_CHANGE")
+        self.assertEqual(r8["api_calls"], 0)
+        self.assertEqual(r8["repos"][0]["post_deploy_ci"]["status"], "EXPIRED_24H")
+        self.assertEqual(len(self.api.telegram_calls), tg_before_exp)
+        st8 = cd.load_state(self.h.cd_root / "state.json")
+        self.assertNotIn("post_deploy_ci_watch", st8["repos"]["qw2811569/demo"])
+
+        # Main turns GREEN post-deploy -> stops watching, next tick makes 0 API calls
+        t4 = t3 + timedelta(hours=25)
+        sha4 = self.h.commit_and_push({"app/ver.txt": "4"}, message="v4 turns green", mark_green=False)
+        head4 = "d" * 40
+        self.h.set_pr(sha4, pr_number=82, head_sha=head4, tree_sha=self.h.git_tree_sha(sha4))
+        with self.api.lock:
+            self.api.check_runs_by_sha[head4] = [
+                {"id": 50, "name": "c1", "status": "completed", "conclusion": "success"},
+                {"id": 51, "name": "c2", "status": "completed", "conclusion": "success"},
+            ]
+            self.api.check_runs_by_sha[sha4] = [
+                {"id": 60, "name": "c1", "status": "in_progress", "conclusion": None},
+                {"id": 61, "name": "c2", "status": "in_progress", "conclusion": None},
+            ]
+            self.api.etag_by_sha[sha4] = '"w4-pending"'
+        r9 = cd.run_once(self.h.registry, now_utc=t4)
+        self.assertEqual(r9["repos"][0]["status"], "DEPLOYED")
+        with self.api.lock:
+            self.api.check_runs_by_sha[sha4] = [
+                {"id": 60, "name": "c1", "status": "completed", "conclusion": "success"},
+                {"id": 61, "name": "c2", "status": "completed", "conclusion": "success"},
+            ]
+            self.api.etag_by_sha[sha4] = '"w4-green"'
+        r10 = cd.run_once(self.h.registry, now_utc=t4 + timedelta(minutes=5))
+        self.assertEqual(r10["repos"][0]["post_deploy_ci"]["status"], "GREEN")
+        r11 = cd.run_once(self.h.registry, now_utc=t4 + timedelta(minutes=10))
+        self.assertEqual(r11["api_calls"], 0)
+
+    def test_jo78_api_errors_caching_etag_and_busiest_hour_budget(self) -> None:
+        self.h.registry["repos"][0]["display_name"] = "看板"
+        c = self.h.default_contract()
+        c["required_checks"] = ["ci/test", "backlog-tracker"]
+
+        # 1) /pulls errors: 403 -> 404 -> timeout -> bad_json -> ok, then /git/commits 403 -> ok
+        #    Intermediate +2m ticks make 0 API calls; 0 Telegram alerts throughout.
+        sha1 = self.h.commit_and_push(
+            {"app/ver.txt": "1", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok"},
+            contract=c,
+            message="v1 api errors",
+            mark_green=False,
+        )
+        head1 = "1" * 40
+        self.h.set_ci(sha1, "in_progress", None, etag='"err-m1"')
+        err_seq = [
+            ("http", 403, {"message": "rate limit"}),
+            ("http", 404, {"message": "not found"}),
+            "timeout",
+            "bad_json",
+        ]
+        t_cur = SAFE_NOW
+        orig_get_json = cd._github_get_json
+
+        def _fast_get_json(url, **kwargs):
+            kwargs["timeout"] = 0.15
+            return orig_get_json(url, **kwargs)
+
+        with patch.object(cd, "_github_get_json", side_effect=_fast_get_json):
+            for err_val in err_seq:
+                with self.api.lock:
+                    self.api.pulls_by_sha[sha1] = err_val
+                pulls_before = self.api.pulls_calls
+                r_err = cd.run_once(self.h.registry, now_utc=t_cur)
+                self.assertEqual(r_err["repos"][0]["status"], "WAIT_CI")
+                self.assertEqual(self.api.pulls_calls, pulls_before + 1)
+                self.assertEqual(self.api.telegram_calls, [])
+                # +2m tick must NOT retry /pulls or check-runs
+                r_mid = cd.run_once(self.h.registry, now_utc=t_cur + timedelta(minutes=2))
+                self.assertEqual(r_mid["repos"][0]["status"], "WAIT_CI")
+                self.assertEqual(r_mid["api_calls"], 0)
+                t_cur += timedelta(minutes=5)
+
+            # /pulls now succeeds, /git/commits returns 403
+            self.h.set_pr(sha1, pr_number=90, head_sha=head1, tree_sha=self.h.git_tree_sha(sha1))
+            with self.api.lock:
+                self.api.git_commits_by_sha[head1] = ("http", 403, {"message": "forbidden"})
+            pulls_before = self.api.pulls_calls
+            commits_before = self.api.git_commit_calls
+            r_c_err = cd.run_once(self.h.registry, now_utc=t_cur)
+            self.assertEqual(r_c_err["repos"][0]["status"], "WAIT_CI")
+            self.assertEqual(self.api.pulls_calls, pulls_before + 1)
+            self.assertEqual(self.api.git_commit_calls, commits_before + 1)
+            t_cur += timedelta(minutes=5)
+
+            # Retry /git/commits WITHOUT re-calling /pulls
+            with self.api.lock:
+                self.api.git_commits_by_sha[head1] = {"sha": head1, "tree": {"sha": self.h.git_tree_sha(sha1)}}
+            self.h.set_ci(head1, "in_progress", None, etag='"pr-head-e1"')
+            r_ok_meta = cd.run_once(self.h.registry, now_utc=t_cur)
+            self.assertEqual(r_ok_meta["repos"][0]["status"], "WAIT_CI")
+            self.assertEqual(self.api.pulls_calls, pulls_before + 1)
+            self.assertEqual(self.api.git_commit_calls, commits_before + 2)
+            t_cur += timedelta(minutes=5)
+
+            # PR head check-runs ETag 304
+            prev_304 = self.api.github_304s
+            r_304 = cd.run_once(self.h.registry, now_utc=t_cur)
+            self.assertEqual(r_304["repos"][0]["status"], "WAIT_CI")
+            self.assertEqual(self.api.github_304s, prev_304 + 2)  # 1 main + 1 PR head
+            t_cur += timedelta(minutes=5)
+
+            # PR head check-runs returns 403 -> WAIT_CI, 0 alerts
+            with self.api.lock:
+                self.api.check_runs_error_by_sha[head1] = ("http", 403, {"message": "forbidden"})
+            r_pr_403 = cd.run_once(self.h.registry, now_utc=t_cur)
+            self.assertEqual(r_pr_403["repos"][0]["status"], "WAIT_CI")
+            self.assertEqual(self.api.telegram_calls, [])
+
+        # 2) Busiest-hour simulation: 4 enabled branches (2 idle, 2 waiting simultaneously: 1 PR + 1 direct push),
+        #    30 ticks x 2 min = 60 min -> total api_calls < 40
+        h_list: list[CdHarness] = []
+        reg_repos: list[dict] = []
+        for idx in range(4):
+            sub_root = self.root / f"busy-{idx}"
+            sub_root.mkdir(parents=True, exist_ok=True)
+            h_i = CdHarness(sub_root, self.api, self.port, branch=f"main-{idx}" if idx == 3 else "main")
+            h_i.registry["repos"][0]["repo"] = f"qw2811569/busy-{idx}"
+            h_i.registry["repos"][0]["id"] = f"busy-{idx}"
+            h_list.append(h_i)
+            c_i = h_i.default_contract()
+            c_i["repo"] = f"qw2811569/busy-{idx}"
+            c_i["components"][0]["id"] = f"svc-busy-{idx}"
+            c_i["required_checks"] = ["ci/test", "backlog-tracker"]
+            sha_init = h_i.commit_and_push({"app/ver.txt": "0"}, contract=c_i, message="init", mark_green=False)
+            with self.api.lock:
+                self.api.check_runs_by_sha[sha_init] = [
+                    {"id": 1, "name": "ci/test", "status": "completed", "conclusion": "success"},
+                    {"id": 2, "name": "backlog-tracker", "status": "completed", "conclusion": "success"},
+                ]
+            reg_repos.append(h_i.registry["repos"][0])
+
+        busy_reg = dict(self.h.registry)
+        busy_reg["cd_root"] = str(self.root / "busy-cd")
+        busy_reg["ssd_mount_path"] = str(self.root)
+        busy_reg["repos"] = reg_repos
+
+        # Seed all 4 branches as deployed at sha_init
+        for _ in range(4):
+            cd.run_once(busy_reg, now_utc=SAFE_NOW + timedelta(hours=5))
+
+        # Branch 0: waiting with eligible PR green (waiting on main-only backlog-tracker)
+        b0_sha = h_list[0].commit_and_push({"app/ver.txt": "wait-pr"}, message="wait pr", mark_green=False)
+        b0_head = "9" * 40
+        h_list[0].set_pr(b0_sha, pr_number=101, head_sha=b0_head, tree_sha=h_list[0].git_tree_sha(b0_sha))
+        with self.api.lock:
+            self.api.check_runs_by_sha[b0_head] = [
+                {"id": 10, "name": "ci/test", "status": "completed", "conclusion": "success"},
+            ]
+            self.api.check_runs_by_sha[b0_sha] = [
+                {"id": 11, "name": "ci/test", "status": "in_progress", "conclusion": None},
+            ]
+        # Branch 1: waiting direct push (no PR)
+        b1_sha = h_list[1].commit_and_push({"app/ver.txt": "wait-direct"}, message="wait direct", mark_green=False)
+        with self.api.lock:
+            self.api.pulls_by_sha[b1_sha] = []
+            self.api.check_runs_by_sha[b1_sha] = [
+                {"id": 21, "name": "ci/test", "status": "in_progress", "conclusion": None},
+            ]
+
+        total_hour_api_calls = 0
+        t_hour = SAFE_NOW + timedelta(hours=6)
+        for step in range(30):
+            res_step = cd.run_once(busy_reg, now_utc=t_hour + timedelta(minutes=step * 2))
+            total_hour_api_calls += res_step["api_calls"]
+        self.assertLess(total_hour_api_calls, 40)
+
+    def test_jo78_no_pr_compatibility_and_state_schema(self) -> None:
+        # 1) Direct push (no PR) leaves state.json and Telegram untouched, only adds optional ci_source="main"
+        sha1 = self.h.commit_and_push(
+            {"app/ver.txt": "1", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok"},
+            contract=self.h.default_contract(),
+            message="direct v1",
+            mark_green=True,
+        )
+        r1 = cd.run_once(self.h.registry, now_utc=SAFE_NOW)
+        self.assertEqual(r1["repos"][0]["status"], "DEPLOYED")
+        self.assertEqual(r1["repos"][0]["ci_source"], "main")
+        self.assertNotIn("ci_pr_checks", r1["repos"][0])
+        st1 = json.loads((self.h.cd_root / "state.json").read_text(encoding="utf-8"))
+        self.assertNotIn("pr_ci_cache", st1["repos"]["qw2811569/demo"])
+        self.assertNotIn("post_deploy_ci_watch", st1["repos"]["qw2811569/demo"])
+        self.assertNotIn("ci_poll_throttle", st1["repos"]["qw2811569/demo"])
+
+        # 2) PR deploy writes v1-compatible state.json and trims pr_check_runs to the 6 minimal keys
+        sha2 = self.h.commit_and_push({"app/ver.txt": "2"}, message="pr v2", mark_green=False)
+        head2 = "a" * 40
+        self.h.set_pr(sha2, pr_number=99, head_sha=head2, tree_sha=self.h.git_tree_sha(sha2))
+        with self.api.lock:
+            self.api.check_runs_by_sha[sha2] = [
+                {"id": 1, "name": "ci/test", "status": "in_progress", "conclusion": None}
+            ]
+            self.api.check_runs_by_sha[head2] = [
+                {
+                    "id": 2,
+                    "name": "ci/test",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "started_at": "2026-12-12T01:00:00Z",
+                    "completed_at": "2026-12-12T01:01:00Z",
+                    "output": {"title": "huge", "text": "x" * 200},
+                }
+            ]
+        r2 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=5))
+        self.assertEqual(r2["repos"][0]["status"], "DEPLOYED")
+        st2 = json.loads((self.h.cd_root / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(st2["schema"], "jcv.cd-state/v1")
+        for k in ("last_completed_sha", "ci_green_sha", "approved_contract_sha256", "ci_cache", "blocked_shas", "manual_gate_shas"):
+            self.assertIn(k, st2["repos"]["qw2811569/demo"])
+        self.assertIn("post_deploy_ci_watch", st2["repos"]["qw2811569/demo"])
+
+        # Simulate legacy fat pr_check_runs -> load_state trims to the 6 minimal keys
+        st2["repos"]["qw2811569/demo"]["pr_ci_cache"] = {
+            "sha": sha2,
+            "status": "matched",
+            "pr_number": 99,
+            "head_sha": head2,
+            "tree_sha": self.h.git_tree_sha(sha2),
+            "pr_check_runs": [
+                {
+                    "id": 2,
+                    "name": "ci/test",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "started_at": None,
+                    "completed_at": None,
+                    "output": {"text": "secret-should-trim"},
+                }
+            ],
+        }
+        cd.atomic_write_json(self.h.cd_root / "state.json", st2, mode=0o600)
+        loaded = cd.load_state(self.h.cd_root / "state.json")
+        cached_pr = loaded["repos"]["qw2811569/demo"]["pr_ci_cache"]["pr_check_runs"][0]
+        self.assertEqual(set(cached_pr.keys()), {"id", "name", "status", "conclusion", "started_at", "completed_at"})
+
+    def test_jo78_redaction_cjk_quotes_multiline_idempotent_and_length(self) -> None:
+        cases = [
+            ("cjk_bearer", "使用Bearer abc.def", ["abc.def"], ["使用Bearer [REDACTED]"]),
+            ("dquote_bearer", 'Bearer "abc.def"', ["abc.def"], ["Bearer [REDACTED]"]),
+            ("squote_bearer", "Bearer 'abc.def'", ["abc.def"], ["Bearer [REDACTED]"]),
+            (
+                "auth_multiline",
+                "Authorization: Basic dXNlcjpwYXNz\nREAL ERROR: db timeout",
+                ["dXNlcjpwYXNz"],
+                ["Authorization: [REDACTED]\nREAL ERROR: db timeout"],
+            ),
+            (
+                "auth_empty_eol",
+                "Authorization:\nREAL ERROR: db timeout",
+                [],
+                ["REAL ERROR: db timeout"],
+            ),
+            (
+                "plain_sentence_bearer",
+                "bearer token missing",
+                [],
+                ["missing"],
+            ),
+            (
+                "json_bearer",
+                '{"auth": "Bearer abc.def"}',
+                ["abc.def"],
+                ['{"auth": "Bearer [REDACTED]"}'],
+            ),
+            (
+                "sep_bearer",
+                "Bearer abc.def／REAL ERROR",
+                ["abc.def"],
+                ["Bearer [REDACTED]／REAL ERROR"],
+            ),
+        ]
+        for name, raw, forbidden, required in cases:
+            r1 = cd.redact_secrets(raw, ())
+            r2 = cd.redact_secrets(r1, ())
+            r3 = cd.redact_secrets(r2, ())
+            self.assertEqual(r1, r2, name)
+            self.assertEqual(r2, r3, name)
+            self.assertLessEqual(len(r3), 200, name)
+            for bad in forbidden:
+                self.assertNotIn(bad, r3, name)
+            for good in required:
+                self.assertIn(good, r3, name)
+
+        # Long line passed through _extract_step_last_output_line stays <= 200 and idempotent across 3 passes
+        long_raw = "使用Bearer " + ("a" * 260)
+        line = cd._extract_step_last_output_line({"stderr_tail": long_raw, "stdout_tail": ""}, ())
+        self.assertIsNotNone(line)
+        assert line is not None
+        l1 = cd.redact_secrets(line, ())
+        l2 = cd.redact_secrets(l1, ())
+        l3 = cd.redact_secrets(l2, ())
+        self.assertEqual(l1, l2)
+        self.assertEqual(l2, l3)
+        self.assertLessEqual(len(l3), 200)
+        self.assertNotIn("a" * 20, l3)
+
+    def test_jo78_approve_gate_requires_sha_on_registered_branch(self) -> None:
+        # 1) Dual-branch setup: bare repo name tracks main (no id), demo-feed tracks feed branch
+        reg, rt_a, rt_b, work_b, branch_a, branch_b, contract_for, commit_branch = self._make_dual_branch_setup()
+        sha_main_1 = commit_branch(
+            self.h.work,
+            branch_a,
+            {"app/branch.txt": "main-v1", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok"},
+            message="main v1",
+            contract=contract_for(branch_a, "svc-a", rt_a),
+        )
+        sha_feed_1 = commit_branch(
+            work_b,
+            branch_b,
+            {"app/branch.txt": "feed-v1", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok"},
+            message="feed v1",
+            contract=contract_for(branch_b, "svc-b", rt_b),
+        )
+        # Deploy v1 on both branches and fetch both into shared bare mirror
+        self.assertEqual(cd.run_once(reg, now_utc=SAFE_NOW)["repos"][0]["status"], "DEPLOYED")
+        self.assertEqual(cd.run_once(reg, now_utc=SAFE_NOW + timedelta(minutes=5))["repos"][1]["status"], "DEPLOYED")
+
+        # Add a manual-gate commit on main and a second commit on feed
+        sha_main_2 = commit_branch(
+            self.h.work,
+            branch_a,
+            {"app/branch.txt": "main-v2", "macmini/cd-puller/note.txt": "gated"},
+            message="main gated",
+        )
+        sha_feed_2 = commit_branch(
+            work_b,
+            branch_b,
+            {"app/branch.txt": "feed-v2", "macmini/cd-puller/note.txt": "feed gated"},
+            message="feed gated",
+        )
+        r_gate = cd.run_once(reg, now_utc=SAFE_NOW + timedelta(minutes=10))
+        self.assertEqual(r_gate["repos"][0]["status"], "MANUAL_GATE")
+        self.assertEqual(r_gate["repos"][1]["status"], "MANUAL_GATE")
+
+        state_path = self.h.cd_root / "state.json"
+        orig_bytes = state_path.read_bytes()
+        st_before = cd.load_state(state_path)
+        self.assertIn(sha_main_2, st_before["repos"]["qw2811569/demo"]["manual_gate_shas"])
+
+        # Case 1: Approving feed branch SHA against bare repo name (main) MUST fail,
+        # list registered ids, and leave state.json byte-for-byte unchanged
+        with self.assertRaises(cd.CdError) as ctx_wrong:
+            cd.approve_gate(reg, "qw2811569/demo", sha_feed_2, now_utc=SAFE_NOW + timedelta(minutes=11))
+        self.assertEqual(ctx_wrong.exception.code, "GATE_SHA_NOT_ON_BRANCH")
+        self.assertIn("demo-feed", ctx_wrong.exception.detail)
+        self.assertIn("qw2811569/demo", ctx_wrong.exception.detail)
+        self.assertEqual(state_path.read_bytes(), orig_bytes)
+
+        # Case 2: Approving feed branch ancestor and tip against the right id ("demo-feed") succeeds,
+        # and leaves main's pending manual_gate_shas untouched
+        res_anc = cd.approve_gate(reg, "demo-feed", sha_feed_1, now_utc=SAFE_NOW + timedelta(minutes=12))
+        self.assertEqual(res_anc["id"], "demo-feed")
+        self.assertEqual(res_anc["approved_gate_sha"], sha_feed_1)
+        res_tip = cd.approve_gate(reg, "demo-feed", sha_feed_2, now_utc=SAFE_NOW + timedelta(minutes=13))
+        self.assertEqual(res_tip["id"], "demo-feed")
+        self.assertEqual(res_tip["approved_gate_sha"], sha_feed_2)
+        st_after = cd.load_state(state_path)
+        self.assertIn(sha_main_2, st_after["repos"]["qw2811569/demo"]["manual_gate_shas"])
+        self.assertNotIn("approved_gate_sha", st_after["repos"]["qw2811569/demo"])
+        self.assertEqual(st_after["repos"]["demo-feed"]["approved_gate_sha"], sha_feed_2)
+        self.assertTrue(sha_main_1)  # silence unused
+
+        # Case 3: Single-entry repo — mirror missing or SHA not yet fetched -> reject with 等下一輪再核准
+        single_root = self.root / "single-gate"
+        single_root.mkdir(parents=True, exist_ok=True)
+        h_single = CdHarness(single_root, self.api, self.port, branch="main")
+        sha_unfetched = h_single.commit_and_push(
+            {"app/ver.txt": "1", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok"},
+            contract=h_single.default_contract(),
+            message="unfetched",
+        )
+        single_state = h_single.cd_root / "state.json"
+        self.assertFalse(single_state.exists())
+        with self.assertRaises(cd.CdError) as ctx_miss_mirror:
+            cd.approve_gate(h_single.registry, "qw2811569/demo", sha_unfetched, now_utc=SAFE_NOW)
+        self.assertEqual(ctx_miss_mirror.exception.code, "GATE_SHA_NOT_IN_MIRROR")
+        self.assertIn("等下一輪再核准", ctx_miss_mirror.exception.detail)
+        self.assertFalse(single_state.exists())
+
+        # Deploy sha_unfetched so mirror exists, then create another commit NOT yet fetched into mirror
+        self.assertEqual(cd.run_once(h_single.registry, now_utc=SAFE_NOW)["repos"][0]["status"], "DEPLOYED")
+        single_orig = single_state.read_bytes()
+        sha_new_unfetched = h_single.commit_and_push({"app/ver.txt": "2"}, message="not fetched yet")
+        with self.assertRaises(cd.CdError) as ctx_miss_sha:
+            cd.approve_gate(h_single.registry, "qw2811569/demo", sha_new_unfetched, now_utc=SAFE_NOW + timedelta(minutes=1))
+        self.assertEqual(ctx_miss_sha.exception.code, "GATE_SHA_NOT_IN_MIRROR")
+        self.assertIn("等下一輪再核准", ctx_miss_sha.exception.detail)
+        self.assertEqual(single_state.read_bytes(), single_orig)
+
+        # Case 4: Single-entry repo — mirror HAS another branch's commit not on registered branch -> reject
+        other_work = single_root / "other-work"
+        subprocess.run(["git", "clone", str(h_single.remote), str(other_work)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(other_work), "config", "user.email", "test@jcv.invalid"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(other_work), "config", "user.name", "CD Test"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(other_work), "checkout", "-B", "side-branch", sha_unfetched], check=True, capture_output=True)
+        (other_work / "app" / "ver.txt").write_text("side", encoding="utf-8")
+        subprocess.run(["git", "-C", str(other_work), "add", "."], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(other_work), "commit", "-m", "side"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(other_work), "push", "origin", "side-branch"], check=True, capture_output=True)
+        sha_side = subprocess.run(
+            ["git", "-C", str(other_work), "rev-parse", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        mirror_single = h_single.cd_root / "mirrors" / "qw2811569__demo.git"
+        cd.ensure_bare_mirror_and_fetch(mirror_single, str(h_single.remote), "side-branch", sha_side)
+        with self.assertRaises(cd.CdError) as ctx_side:
+            cd.approve_gate(h_single.registry, "qw2811569/demo", sha_side, now_utc=SAFE_NOW + timedelta(minutes=2))
+        self.assertEqual(ctx_side.exception.code, "GATE_SHA_NOT_ON_BRANCH")
+        self.assertEqual(single_state.read_bytes(), single_orig)
+        # Registered branch tip succeeds
+        res_ok = cd.approve_gate(h_single.registry, "qw2811569/demo", sha_unfetched, now_utc=SAFE_NOW + timedelta(minutes=3))
+        self.assertEqual(res_ok["approved_gate_sha"], sha_unfetched)
 
 
 if __name__ == "__main__":
