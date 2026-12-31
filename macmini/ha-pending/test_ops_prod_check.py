@@ -133,7 +133,7 @@ class ProdCheckTests(unittest.TestCase):
             write(p["podcast_oauth"], "{}", NOW - timedelta(days=1))
         if "podcast_batch_receipts" in p:
             write(p["podcast_batch_receipts"] / "ep100/receipt-1.json", {
-                "schema": "jcv.drive-feed-batch/v1",
+                "schema": "drive-batch-receipt/v1",
                 "mode": "live",
                 "checked_at_utc": (NOW - timedelta(hours=1)).isoformat(),
                 "listing": {"source": "drive-api", "direct_files": 3},
@@ -828,7 +828,7 @@ class ProdCheckTests(unittest.TestCase):
         write(path, payload, at)
         return path
 
-    def _valid_receipt(self, at, *, direct_files=3, mode="live", source="drive-api", schema="jcv.drive-feed-batch/v1"):
+    def _valid_receipt(self, at, *, direct_files=3, mode="live", source="drive-api", schema="drive-batch-receipt/v1"):
         return {
             "schema": schema,
             "mode": mode,
@@ -970,6 +970,10 @@ class ProdCheckTests(unittest.TestCase):
             ("neg-files", self._valid_receipt(NOW - timedelta(hours=1), direct_files=-1)),
             ("bool-files", self._valid_receipt(NOW - timedelta(hours=1), direct_files=True)),
             ("missing-schema", self._valid_receipt(NOW - timedelta(hours=1), schema="")),
+            ("wrong-schema-old", self._valid_receipt(NOW - timedelta(hours=1), schema="jcv.drive-feed-batch/v1")),
+            ("wrong-schema-other", self._valid_receipt(NOW - timedelta(hours=1), schema="other/v1")),
+            ("date-only-time", self._valid_receipt("2026-12-14")),
+            ("naive-time", self._valid_receipt("2026-12-14T11:00:00")),
             ("bad-time", self._valid_receipt("not-a-time")),
             ("future-time", self._valid_receipt(NOW + timedelta(minutes=5, seconds=1))),
         ]
@@ -999,13 +1003,51 @@ class ProdCheckTests(unittest.TestCase):
         self.assertNotIn("supersecret", res_fail["detail"])
         self.assertIn("[REDACTED]", res_fail["detail"])
 
-        # Probe ok:false with oauth newer than probe -> log_error + relogin note.
+        # Probe ok:false with oauth newer than latest successful receipt -> log_error + relogin note.
         newer_oauth = NOW - timedelta(minutes=5)
         os.utime(oauth, (newer_oauth.timestamp(), newer_oauth.timestamp()))
         res_fail_relogin = check.podcast_drive_login_check(oauth, receipts, probe, NOW)
         self.assertEqual(res_fail_relogin["status"], "log_error")
         self.assertIn("登入檔之後換過，還沒連過", res_fail_relogin["detail"])
+
+        # Fix 5: receipt ok at T1 (NOW-2d), oauth replaced at T2 (NOW-1h), probe ok:false at T3 (NOW-30m)
+        # -> oauth is newer than T1 (last connection), so relogin note MUST appear even though oauth < T3.
+        between_oauth = NOW - timedelta(hours=1)
+        os.utime(oauth, (between_oauth.timestamp(), between_oauth.timestamp()))
+        res_between_relogin = check.podcast_drive_login_check(oauth, receipts, probe, NOW)
+        self.assertEqual(res_between_relogin["status"], "log_error")
+        self.assertIn("登入檔之後換過，還沒連過", res_between_relogin["detail"])
+
+        # oauth older than T1 (NOW-3d) with probe ok:false at T3 -> no relogin note.
+        before_receipt_oauth = NOW - timedelta(days=3)
+        os.utime(oauth, (before_receipt_oauth.timestamp(), before_receipt_oauth.timestamp()))
+        res_no_relogin = check.podcast_drive_login_check(oauth, receipts, probe, NOW)
+        self.assertEqual(res_no_relogin["status"], "log_error")
+        self.assertNotIn("登入檔之後換過，還沒連過", res_no_relogin["detail"])
         os.utime(oauth, (old_mtime.timestamp(), old_mtime.timestamp()))
+
+        # Fix 4: probe rejects date-only and naive checked_at_utc.
+        for bad_pat in ("2026-12-14", "2026-12-14T11:30:00"):
+            write(probe, {
+                "schema": "jcv.drive-login-probe/v1",
+                "checked_at_utc": bad_pat,
+                "ok": False,
+                "reason": "bad ts",
+            })
+            self.assertEqual(check.podcast_drive_login_check(oauth, receipts, probe, NOW)["status"], "ok")
+
+        # Fix 3: probe reason containing lone surrogate must not crash CLI JSON output.
+        write(
+            probe,
+            '{"schema":"jcv.drive-login-probe/v1","checked_at_utc":"'
+            + probe_time.isoformat()
+            + '","ok":false,"reason":"auth fail \\ud800 end"}',
+        )
+        proc = self.cli()
+        cli_items = self.assert_contract(proc)
+        self.assertEqual(cli_items["podcast-drive-login"]["status"], "log_error")
+        self.assertIn("auth fail", cli_items["podcast-drive-login"]["detail"])
+        self.assertIn("end", cli_items["podcast-drive-login"]["detail"])
 
         # Probe ok:true newer than receipt -> ok with probe time.
         probe_ok_time = NOW - timedelta(minutes=20)
@@ -1052,13 +1094,21 @@ class ProdCheckTests(unittest.TestCase):
         self.assertEqual(check.podcast_drive_login_check(oauth, receipts, probe, NOW)["status"], "ok")
         probe.unlink()
 
-        # Oversized receipt (> 2 MiB) is skipped.
+        # Oversized VALID receipt (> 2 MiB via trailing whitespace) is skipped; exact 2 MiB is accepted.
         for f in receipts.rglob("*.json"):
             f.unlink()
         oversized = receipts / "ep200/big.json"
         oversized.parent.mkdir(parents=True, exist_ok=True)
-        oversized.write_bytes(b" " * (2 * 1024 * 1024 + 1))
+        limit = 2 * 1024 * 1024
+        base_bytes = json.dumps(self._valid_receipt(NOW - timedelta(hours=1))).encode("utf-8")
+        self.assertLess(len(base_bytes), limit)
+        oversized.write_bytes(base_bytes + b" " * (limit + 1 - len(base_bytes)))
+        self.assertEqual(oversized.stat().st_size, limit + 1)
         self.assertEqual(check.podcast_drive_login_check(oauth, receipts, probe, NOW)["status"], "stale")
+        oversized.write_bytes(base_bytes + b" " * (limit - len(base_bytes)))
+        self.assertEqual(oversized.stat().st_size, limit)
+        self.assertEqual(check.podcast_drive_login_check(oauth, receipts, probe, NOW)["status"], "ok")
+        oversized.write_bytes(base_bytes + b" " * (limit + 1 - len(base_bytes)))
         self._write_receipt("ep200", "ok.json", self._valid_receipt(NOW - timedelta(hours=2)), at=NOW - timedelta(hours=2))
         self.assertEqual(check.podcast_drive_login_check(oauth, receipts, probe, NOW)["status"], "ok")
 
@@ -2376,10 +2426,37 @@ class ProdCheckTests(unittest.TestCase):
             ("bad missing", json.dumps({"schema": "jcv.prod-watch-bands/v2", "bundles": {bundle: {k: v for k, v in self._bundle_entry().items() if k != "bad"}}})),
             ("invalid day date", json.dumps({"schema": "jcv.prod-watch-bands/v2", "bundles": {bundle: self._bundle_entry(day="2026-99-99")}})),
             ("invalid day type", json.dumps({"schema": "jcv.prod-watch-bands/v2", "bundles": {bundle: self._bundle_entry(day=123)}})),
+            ("seen missing", json.dumps({"schema": "jcv.prod-watch-bands/v2", "bundles": {bundle: {k: v for k, v in self._bundle_entry().items() if k != "seen"}}})),
+            ("seen not list", json.dumps({"schema": "jcv.prod-watch-bands/v2", "bundles": {bundle: dict(self._bundle_entry(), seen="0")}})),
+            ("seen non-str elem", json.dumps({"schema": "jcv.prod-watch-bands/v2", "bundles": {bundle: dict(self._bundle_entry(), seen=[1])}})),
+            ("told missing", json.dumps({"schema": "jcv.prod-watch-bands/v2", "bundles": {bundle: {k: v for k, v in self._bundle_entry().items() if k != "told"}}})),
+            ("told not list", json.dumps({"schema": "jcv.prod-watch-bands/v2", "bundles": {bundle: dict(self._bundle_entry(), told=123)}})),
+            ("told non-str elem", json.dumps({"schema": "jcv.prod-watch-bands/v2", "bundles": {bundle: dict(self._bundle_entry(), told=[None])}})),
+            ("pending_error_day not dict", json.dumps({"schema": "jcv.prod-watch-bands/v2", "bundles": {bundle: self._bundle_entry()}, "pending_error_day": []})),
+            ("pending_error_day non-str val", json.dumps({"schema": "jcv.prod-watch-bands/v2", "bundles": {bundle: self._bundle_entry()}, "pending_error_day": {"k": 1}})),
+            ("error_day invalid type", json.dumps({"schema": "jcv.prod-watch-bands/v2", "bundles": {bundle: self._bundle_entry(error_day=123)}})),
+            ("manual_day invalid type", json.dumps({"schema": "jcv.prod-watch-bands/v2", "bundles": {bundle: dict(self._bundle_entry(), manual_day=123)}})),
         ):
             with self.subTest(case=name):
                 write(bands, raw)
                 assert_empty()
+
+        # Fix 6: .bad file must STILL be reported on both cells even when bands.json is missing or corrupt.
+        bad_file = self.paths["bands"].parent / "bands.20261214.bad"
+        write(bad_file, "{broken")
+        for label, setup in (
+            ("missing", lambda: bands.unlink(missing_ok=True)),
+            ("corrupt", lambda: write(bands, "{broken")),
+        ):
+            with self.subTest(bad_with_bands=label):
+                setup()
+                after = self.items()
+                for key in ("band-check", "band-check-archive"):
+                    self.assertEqual(after[key]["status"], "log_error")
+                    self.assertIn("紀錄壞過", after[key]["detail"])
+                    self.assertIn("bands.20261214.bad", after[key]["detail"])
+                    self.assertIn("bands.json", after[key]["detail"])
+        bad_file.unlink()
 
     def test_band_check_multi_alert_budget_preserves_dates_and_all_sections(self):
         bundle1 = "/Volumes/T7 Shield/JCV-Archive.sparsebundle"
@@ -2481,6 +2558,46 @@ class ProdCheckTests(unittest.TestCase):
         cd_two = self.items()["cd-puller"]
         self.assertEqual(cd_two["status"], "log_error")
         self.assertTrue(cd_two["detail"].startswith("最新 2026-12-14T11:45:00+08:00，共 2 個問題："))
+        # Fix 2: same manual gate in BOTH state and receipt counts as 1 problem (not 2).
+        write(self.paths["cd_state"], {
+            "repos": {"org/jcv-ops": {"last_completed_sha": SHA, "manual_gate_shas": {gate_sha: {"reason": "r"}}}},
+        })
+        self.gate("same-gate", "2026-12-14T03:45:00Z", gate_sha)
+        cd_dedup = self.items()["cd-puller"]
+        self.assertEqual(cd_dedup["status"], "log_error")
+        self.assertNotIn("共 2 個問題：", cd_dedup["detail"])
+        # Same gate + paused component -> 2 problems (not 3).
+        write(self.paths["cd_state"], {
+            "repos": {"org/jcv-ops": {"last_completed_sha": SHA, "manual_gate_shas": {gate_sha: {"reason": "r"}}}},
+            "components": {"prod-watch": {"paused": True}},
+        })
+        cd_dedup_paused = self.items()["cd-puller"]
+        self.assertEqual(cd_dedup_paused["status"], "log_error")
+        self.assertTrue(cd_dedup_paused["detail"].startswith("最新 2026-12-14T11:45:00+08:00，共 2 個問題："))
+        # Different sha in receipt vs state -> 2 problems.
+        other_gate_sha = "e" * 40
+        write(self.paths["cd_state"], {
+            "repos": {"org/jcv-ops": {"last_completed_sha": SHA, "manual_gate_shas": {gate_sha: {"reason": "r"}}}},
+        })
+        self.gate("same-gate", "2026-12-14T03:45:00Z", other_gate_sha)
+        cd_diff_sha = self.items()["cd-puller"]
+        self.assertEqual(cd_diff_sha["status"], "log_error")
+        self.assertTrue(cd_diff_sha["detail"].startswith("最新 2026-12-14T11:45:00+08:00，共 2 個問題："))
+        (self.paths["receipts"] / "same-gate.json").unlink()
+        # Same BLOCKED_SHA in both state and receipt counts as 1 problem (not 2).
+        blk_sha = "c" * 40
+        write(self.paths["cd_state"], {
+            "repos": {"org/jcv-ops": {"last_completed_sha": SHA, "blocked_shas": {blk_sha: {"reason": "f"}}}},
+        })
+        self.cd_log({"at_utc": "2026-12-14T03:45:00Z", "ok": True,
+                     "repos": [{"repo": "org/jcv-ops", "sha": blk_sha, "status": "BLOCKED_SHA"}]})
+        write(self.paths["receipts"] / "same-blk.json",
+              {"repo": "org/jcv-ops", "at_utc": "2026-12-14T03:45:00Z", "sha": blk_sha, "outcome": "BLOCKED_SHA"})
+        cd_blk_dedup = self.items()["cd-puller"]
+        self.assertEqual(cd_blk_dedup["status"], "log_error")
+        self.assertNotIn("共 2 個問題：", cd_blk_dedup["detail"])
+        (self.paths["receipts"] / "same-blk.json").unlink()
+
         # cd-puller: stale + cd_err -> 2 problems.
         write(self.paths["cd_state"], {"repos": {"org/jcv-ops": {"last_completed_sha": SHA}}})
         self.cd_log({"at_utc": "2026-12-14T02:00:00Z", "ok": True, "repos": []})
@@ -2526,6 +2643,36 @@ class ProdCheckTests(unittest.TestCase):
         db_two = check.drive_backup_check(rec, mp_la, NOW)
         self.assertEqual(db_two["status"], "log_error")
         self.assertIn("共 2 個問題：", db_two["detail"])
+
+        # Fix 1: drive-backup & drive-backup-pd failed package + skipped files -> both shown with "共 N 個問題：".
+        write(rec, {
+            "finished_at": NOW.isoformat(),
+            "ok": False,
+            "packages": [
+                {"name": "p1", "ok": False},
+                {"name": "p2", "ok": True, "skipped_secrets": [{"path": "s"}], "skipped_large": [{"path": "l"}]},
+            ],
+        })
+        db_fail_skip = check.drive_backup_check(rec, mp_la, NOW)
+        self.assertEqual(db_fail_skip["status"], "log_error")
+        self.assertIn("共 2 個問題：", db_fail_skip["detail"])
+        self.assertIn("p1", db_fail_skip["detail"])
+        self.assertIn("有 2 個檔沒收進去，檔名在收據", db_fail_skip["detail"])
+
+        write(rec, {
+            "finished_at": (NOW - timedelta(days=9)).isoformat(),
+            "ok": False,
+            "packages": [
+                {"name": "p1", "ok": False},
+                {"name": "p2", "ok": True, "skipped_large": [{"path": "l"}]},
+            ],
+        })
+        db_fail_skip_stale = check.drive_backup_check(rec, mp_la, NOW)
+        self.assertEqual(db_fail_skip_stale["status"], "log_error")
+        self.assertIn("共 3 個問題：", db_fail_skip_stale["detail"])
+        self.assertIn("p1", db_fail_skip_stale["detail"])
+        self.assertIn("有 1 個檔沒收進去，檔名在收據", db_fail_skip_stale["detail"])
+        self.assertIn("超過 8 天", db_fail_skip_stale["detail"])
 
         # drive-backup-pd: over_limit + skipped -> "共 2 個問題："; stale + over_limit + skipped -> "共 3 個問題：".
         write(rec, {
