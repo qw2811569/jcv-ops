@@ -909,13 +909,23 @@ class CdPullerUnitTests(unittest.TestCase):
         self.assertEqual(schema_doc["properties"]["schema"]["const"], "jcv.cd-contract/v1")
         reg_doc = json.loads((HERE / "registry.example.json").read_text(encoding="utf-8"))
         self.assertEqual(vc.validate_registry(reg_doc), [])
-        by_repo = {item["repo"]: item for item in reg_doc["repos"]}
-        self.assertEqual(by_repo["qw2811569/jcv-ops"]["display_name"], "維運")
-        self.assertEqual(by_repo["qw2811569/portfolio-dashboard"]["display_name"], "看板")
-        self.assertEqual(by_repo["qw2811569/jcv-podcast"]["display_name"], "Podcast")
-        self.assertEqual(by_repo["qw2811569/jcv-podcast"]["release_branch"], "release/p3-drive-flow-v3")
-        self.assertEqual(by_repo["qw2811569/jcv-self-media"]["display_name"], "自媒體")
-        self.assertEqual(by_repo["qw2811569/jcv-courses-v2"]["display_name"], "課程")
+        by_key = {vc.registry_entry_key(item): item for item in reg_doc["repos"]}
+        self.assertEqual(by_key["qw2811569/jcv-ops"]["display_name"], "維運")
+        self.assertEqual(by_key["qw2811569/portfolio-dashboard"]["display_name"], "看板")
+        self.assertEqual(by_key["qw2811569/jcv-podcast"]["display_name"], "Podcast")
+        self.assertEqual(by_key["qw2811569/jcv-podcast"]["release_branch"], "release/p3-drive-flow-v3")
+        self.assertEqual(by_key["podcast-drive-feed"]["repo"], "qw2811569/jcv-podcast")
+        self.assertEqual(by_key["podcast-drive-feed"]["display_name"], "Podcast 放料")
+        self.assertEqual(by_key["podcast-drive-feed"]["release_branch"], "base/jp73-drive-feed")
+        self.assertEqual(by_key["podcast-drive-feed"]["git_url"], "https://github.com/qw2811569/jcv-podcast.git")
+        self.assertEqual(
+            by_key["podcast-drive-feed"]["allowed_runtime_roots"],
+            ["/Volumes/JCV-Projects/runtime/jcv-podcast/.host-runtime/share/jcv-podcast/drive-feed"],
+        )
+        self.assertEqual(by_key["podcast-drive-feed"]["allowed_lock_roots"], ["/Volumes/JCV-Projects/runtime"])
+        self.assertIs(by_key["podcast-drive-feed"]["enabled"], False)
+        self.assertEqual(by_key["qw2811569/jcv-self-media"]["display_name"], "自媒體")
+        self.assertEqual(by_key["qw2811569/jcv-courses-v2"]["display_name"], "課程")
         for item in reg_doc["repos"]:
             self.assertIs(item["enabled"], False)
 
@@ -3916,6 +3926,1052 @@ class CdPullerUnitTests(unittest.TestCase):
         self.assertEqual(r_ok["repos"][0]["status"], "DEPLOYED")
         self.assertEqual(cur_link.resolve().name, v2)
         self.assertTrue((self.h.runtime_root / "releases" / v2).is_dir())
+
+    def _make_dual_branch_setup(self, *, both_with_id: bool = False):
+        """Set up a single bare remote with two branches sharing one mirror."""
+        branch_a = "main"
+        branch_b = "base/feed"
+        rt_a = self.h.ssd_root / "svc-a"
+        rt_b = self.h.ssd_root / "svc-b"
+        work_b = self.root / "work-b"
+        subprocess.run(["git", "-C", str(self.h.work), "checkout", "-B", branch_a], check=True, capture_output=True)
+        entry_a = {
+            "repo": "qw2811569/demo",
+            "display_name": "主線",
+            "release_branch": branch_a,
+            "git_url": str(self.h.remote),
+            "allowed_runtime_roots": [str(rt_a)],
+            "allowed_lock_roots": [str(self.h.ssd_root), str(self.root)],
+            "enabled": True,
+        }
+        if both_with_id:
+            entry_a["id"] = "demo-main"
+        entry_b = {
+            "id": "demo-feed",
+            "repo": "qw2811569/demo",
+            "display_name": "放料",
+            "release_branch": branch_b,
+            "git_url": str(self.h.remote),
+            "allowed_runtime_roots": [str(rt_b)],
+            "allowed_lock_roots": [str(self.h.ssd_root), str(self.root)],
+            "enabled": True,
+        }
+        reg = json.loads(json.dumps(self.h.registry))
+        reg["repos"] = [entry_a, entry_b]
+
+        def _contract_for(branch: str, comp_id: str, rt: Path) -> dict:
+            c = self.h.default_contract()
+            c["release_branch"] = branch
+            c["components"][0]["id"] = comp_id
+            c["components"][0]["runtime_root"] = str(rt)
+            return c
+
+        def _commit_branch(work_dir: Path, branch: str, files: dict[str, str], *, message: str = "update", contract: dict | None = None, mark_green: bool = True) -> str:
+            if not work_dir.exists():
+                subprocess.run(["git", "clone", str(self.h.remote), str(work_dir)], check=True, capture_output=True)
+                subprocess.run(["git", "-C", str(work_dir), "config", "user.email", "test@jcv.invalid"], check=True, capture_output=True)
+                subprocess.run(["git", "-C", str(work_dir), "config", "user.name", "CD Test"], check=True, capture_output=True)
+                subprocess.run(["git", "-C", str(work_dir), "checkout", "--orphan", branch], check=True, capture_output=True)
+                subprocess.run(["git", "-C", str(work_dir), "rm", "-rf", "."], check=False, capture_output=True)
+            else:
+                has_branch = subprocess.run(
+                    ["git", "-C", str(work_dir), "rev-parse", "--verify", f"refs/heads/{branch}"],
+                    capture_output=True,
+                ).returncode == 0
+                subprocess.run(
+                    ["git", "-C", str(work_dir), "checkout", branch] if has_branch else ["git", "-C", str(work_dir), "checkout", "-B", branch],
+                    check=True,
+                    capture_output=True,
+                )
+            if contract is not None:
+                files = dict(files)
+                files["deploy/cd.json"] = json.dumps(contract, indent=2)
+            for rel, content in files.items():
+                full = work_dir / rel
+                full.parent.mkdir(parents=True, exist_ok=True)
+                full.write_text(content, encoding="utf-8")
+            subprocess.run(["git", "-C", str(work_dir), "add", "."], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(work_dir), "commit", "-m", message], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(work_dir), "push", "origin", branch], check=True, capture_output=True)
+            sha = subprocess.run(
+                ["git", "-C", str(work_dir), "rev-parse", "HEAD"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            if mark_green:
+                self.h.set_ci(sha, "completed", "success")
+            return sha
+
+        return reg, rt_a, rt_b, work_b, branch_a, branch_b, _contract_for, _commit_branch
+
+    def test_jo74_registry_validation_and_contract_branch_matching(self) -> None:
+        base_entry = {
+            "repo": "qw2811569/demo",
+            "display_name": "主線",
+            "release_branch": "main",
+            "git_url": str(self.h.remote),
+            "allowed_runtime_roots": [str(self.h.ssd_root / "svc-a")],
+            "allowed_lock_roots": [str(self.h.ssd_root)],
+            "enabled": False,
+        }
+
+        def _make_reg(entries: list[dict]) -> dict:
+            r = json.loads(json.dumps(self.h.registry))
+            r["repos"] = entries
+            return r
+
+        # Valid: one unkeyed + one keyed on different branches
+        entry_b = dict(
+            base_entry,
+            id="podcast-drive-feed",
+            display_name="放料",
+            release_branch="base/feed",
+            allowed_runtime_roots=[str(self.h.ssd_root / "svc-b")],
+        )
+        self.assertEqual(vc.validate_registry(_make_reg([base_entry, entry_b])), [])
+
+        # Valid id edge cases
+        for good_id in ("a", "0-abc-9", "a" * 64):
+            with self.subTest(good_id=good_id):
+                self.assertEqual(vc.validate_registry(_make_reg([dict(entry_b, id=good_id)])), [])
+
+        # Reject duplicate registry keys (same id)
+        dup_id = _make_reg([dict(base_entry, id="same-id"), dict(entry_b, id="same-id")])
+        self.assertTrue(any("duplicate" in e for e in vc.validate_registry(dup_id)))
+
+        # Reject duplicate (repo, release_branch) even with different ids
+        dup_pair = _make_reg([dict(base_entry, id="id-a"), dict(base_entry, id="id-b")])
+        self.assertTrue(any("repo+release_branch" in e for e in vc.validate_registry(dup_pair)))
+
+        # Reject two entries for same repo both omitting id
+        two_no_id = _make_reg([base_entry, dict(base_entry, release_branch="base/feed")])
+        self.assertTrue(vc.validate_registry(two_no_id))
+
+        # Reject invalid id formats (including explicit JSON null)
+        for bad_id in (None, "", "-bad", "Upper", "bad_underscore", "owner/name", "a" * 65, 123, True, "bad.dot", "a b"):
+            with self.subTest(bad_id=bad_id):
+                errs = vc.validate_registry(_make_reg([dict(entry_b, id=bad_id)]))
+                self.assertTrue(errs, f"expected rejection for id={bad_id!r}")
+
+        # validate_contract matches the entry for the contract's release_branch
+        multi_reg = _make_reg([base_entry, entry_b])
+        c_a = self.h.default_contract()
+        c_a["release_branch"] = "main"
+        c_a["components"][0]["runtime_root"] = str(self.h.ssd_root / "svc-a")
+        self.assertEqual(vc.validate_contract(c_a, registry=multi_reg), [])
+
+        c_b = self.h.default_contract()
+        c_b["release_branch"] = "base/feed"
+        c_b["components"][0]["runtime_root"] = str(self.h.ssd_root / "svc-b")
+        self.assertEqual(vc.validate_contract(c_b, registry=multi_reg), [])
+
+        c_b_wrong_root = self.h.default_contract()
+        c_b_wrong_root["release_branch"] = "base/feed"
+        c_b_wrong_root["components"][0]["runtime_root"] = str(self.h.ssd_root / "svc-a")
+        wrong_errs = vc.validate_contract(c_b_wrong_root, registry=multi_reg)
+        self.assertTrue(any("outside allowed_runtime_roots" in e for e in wrong_errs), wrong_errs)
+
+    def test_jo74_same_repo_two_branches_isolated_state_mirror_and_collision(self) -> None:
+        reg, rt_a, rt_b, work_b, branch_a, branch_b, contract_for, commit_branch = self._make_dual_branch_setup()
+        sha_a1 = commit_branch(
+            self.h.work,
+            branch_a,
+            {"app/branch.txt": "main-v1", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok"},
+            message="main v1",
+            contract=contract_for(branch_a, "svc-a", rt_a),
+        )
+        sha_b1 = commit_branch(
+            work_b,
+            branch_b,
+            {"app/branch.txt": "feed-v1", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok"},
+            message="feed v1",
+            contract=contract_for(branch_b, "svc-b", rt_b),
+        )
+
+        # Tick 1 deploys A, defers B; Tick 2 deploys B while A is NO_CHANGE
+        r1 = cd.run_once(reg, now_utc=SAFE_NOW)
+        self.assertEqual(r1["repos"][0]["repo"], "qw2811569/demo")
+        self.assertNotIn("id", r1["repos"][0])
+        self.assertEqual(r1["repos"][0]["status"], "DEPLOYED")
+        self.assertEqual(r1["repos"][1]["repo"], "qw2811569/demo")
+        self.assertEqual(r1["repos"][1]["id"], "demo-feed")
+        self.assertEqual(r1["repos"][1]["status"], "DEFERRED_SINGLE_COMPONENT_LIMIT")
+
+        r2 = cd.run_once(reg, now_utc=SAFE_NOW + timedelta(minutes=5))
+        self.assertEqual(r2["repos"][0]["status"], "NO_CHANGE")
+        self.assertNotIn("id", r2["repos"][0])
+        self.assertEqual(r2["repos"][1]["status"], "DEPLOYED")
+        self.assertEqual(r2["repos"][1]["id"], "demo-feed")
+
+        # Shared single bare mirror with both branch refs
+        mirrors_dir = self.h.cd_root / "mirrors"
+        self.assertEqual([p.name for p in mirrors_dir.iterdir()], ["qw2811569__demo.git"])
+        refs_out = subprocess.run(
+            ["git", "-C", str(mirrors_dir / "qw2811569__demo.git"), "for-each-ref", "--format=%(refname)", "refs/remotes/cd"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.splitlines()
+        self.assertIn(f"refs/remotes/cd/{branch_a}", refs_out)
+        self.assertIn(f"refs/remotes/cd/{branch_b}", refs_out)
+
+        # Both branches deployed their own files
+        self.assertEqual((rt_a / "current" / "app" / "branch.txt").read_text(encoding="utf-8"), "main-v1")
+        self.assertEqual((rt_b / "current" / "app" / "branch.txt").read_text(encoding="utf-8"), "feed-v1")
+
+        # Receipts: A omits registry_id, B records registry_id == "demo-feed"
+        rec_a = json.loads(Path(r1["repos"][0]["receipt_path"]).read_text(encoding="utf-8"))
+        rec_b = json.loads(Path(r2["repos"][1]["receipt_path"]).read_text(encoding="utf-8"))
+        self.assertNotIn("registry_id", rec_a)
+        self.assertEqual(rec_b["registry_id"], "demo-feed")
+        self.assertEqual(rec_b["repo"], "qw2811569/demo")
+
+        # State isolation
+        st1 = cd.load_state(self.h.cd_root / "state.json")
+        self.assertEqual(st1["repos"]["qw2811569/demo"]["last_completed_sha"], sha_a1)
+        self.assertEqual(st1["repos"]["demo-feed"]["last_completed_sha"], sha_b1)
+        self.assertEqual(st1["components"]["svc-a"]["repo"], "qw2811569/demo")
+        self.assertEqual(st1["components"]["svc-b"]["repo"], "demo-feed")
+
+        # Branch A fails twice (blocked + paused); Branch B still deploys normally
+        sha_a_fail1 = commit_branch(self.h.work, branch_a, {"app/preflight_noop.txt": "fail", "app/branch.txt": "main-bad1"}, message="main bad1")
+        sha_b2 = commit_branch(work_b, branch_b, {"app/branch.txt": "feed-v2"}, message="feed v2")
+        self.h.set_ci(sha_b2, "completed", "success", etag='"feed-v2-etag"')
+
+        r3 = cd.run_once(reg, now_utc=SAFE_NOW + timedelta(minutes=10))
+        self.assertEqual(r3["repos"][0]["status"], "PREFLIGHT_FAILED")
+        self.assertEqual(r3["repos"][1]["status"], "DEPLOYED")
+        self.assertEqual((rt_b / "current" / "app" / "branch.txt").read_text(encoding="utf-8"), "feed-v2")
+
+        sha_a_fail2 = commit_branch(self.h.work, branch_a, {"app/preflight_noop.txt": "fail", "app/branch.txt": "main-bad2"}, message="main bad2")
+        sha_b3 = commit_branch(work_b, branch_b, {"app/branch.txt": "feed-v3"}, message="feed v3")
+        r4 = cd.run_once(reg, now_utc=SAFE_NOW + timedelta(minutes=15))
+        self.assertEqual(r4["repos"][0]["status"], "PAUSED")
+        self.assertEqual(r4["repos"][1]["status"], "DEPLOYED")
+        self.assertEqual((rt_b / "current" / "app" / "branch.txt").read_text(encoding="utf-8"), "feed-v3")
+
+        st2 = cd.load_state(self.h.cd_root / "state.json")
+        self.assertEqual(st2["repos"]["qw2811569/demo"]["last_completed_sha"], sha_a1)
+        self.assertIn(sha_a_fail1, st2["repos"]["qw2811569/demo"]["blocked_shas"])
+        self.assertIn(sha_a_fail2, st2["repos"]["qw2811569/demo"]["blocked_shas"])
+        self.assertTrue(st2["components"]["svc-a"]["paused"])
+        self.assertEqual(st2["repos"]["demo-feed"]["last_completed_sha"], sha_b3)
+        self.assertEqual(st2["repos"]["demo-feed"]["blocked_shas"], {})
+        self.assertEqual(st2["repos"]["demo-feed"]["ci_cache"]["sha"], sha_b3)
+        self.assertNotEqual(
+            st2["repos"]["qw2811569/demo"]["ci_cache"]["sha"],
+            st2["repos"]["demo-feed"]["ci_cache"]["sha"],
+        )
+
+        # Component ownership collision: Branch B trying to claim svc-a is refused
+        collide_contract = contract_for(branch_b, "svc-a", rt_b)
+        commit_branch(work_b, branch_b, {"app/branch.txt": "feed-collide"}, message="feed collide", contract=collide_contract)
+        collide_hash = cd.hashlib.sha256((work_b / "deploy" / "cd.json").read_bytes()).hexdigest()
+        cd.approve_contract(reg, "demo-feed", collide_hash, now_utc=SAFE_NOW + timedelta(minutes=16))
+        r5 = cd.run_once(reg, now_utc=SAFE_NOW + timedelta(minutes=17))
+        self.assertEqual(r5["repos"][1]["status"], "COMPONENT_ID_COLLISION")
+        st3 = cd.load_state(self.h.cd_root / "state.json")
+        self.assertEqual(st3["components"]["svc-a"]["repo"], "qw2811569/demo")
+
+        # adopt_component also refuses claiming Branch A's component under demo-feed
+        reg_disabled = json.loads(json.dumps(reg))
+        for item in reg_disabled["repos"]:
+            item["enabled"] = False
+        with self.assertRaises(cd.CdError) as ctx:
+            cd.adopt_component(reg_disabled, repo="demo-feed", component_id="svc-a", sha=sha_b3, apply=True, runtime_root=str(rt_b))
+        self.assertEqual(ctx.exception.code, "COMPONENT_ID_COLLISION")
+
+    def test_jo74_dual_branch_pending_notifications_do_not_cancel_each_other(self) -> None:
+        reg, _rt_a, _rt_b, _work_b, branch_a, branch_b, _contract_for, commit_branch = self._make_dual_branch_setup()
+        # Both branches point to the exact same commit SHA with an invalid deploy/cd.json
+        shared_sha = commit_branch(
+            self.h.work,
+            branch_a,
+            {"deploy/cd.json": "{broken"},
+            message="broken contract",
+        )
+        subprocess.run(["git", "-C", str(self.h.work), "push", "origin", f"{shared_sha}:refs/heads/{branch_b}"], check=True, capture_output=True)
+
+        # Fail Telegram delivery on tick 1 -> both branches enqueue pending notifications
+        with patch.object(cd, "dispatch_telegram", return_value=(False, "HTTP_500")):
+            r1 = cd.run_once(reg, now_utc=SAFE_NOW)
+        self.assertEqual(r1["repos"][0]["status"], "CONTRACT_INVALID")
+        self.assertEqual(r1["repos"][1]["status"], "CONTRACT_INVALID")
+
+        st1 = cd.load_state(self.h.cd_root / "state.json")
+        pending = st1.get("pending_notifications", [])
+        self.assertEqual(len(pending), 2, pending)
+        self.assertEqual({item["repo"] for item in pending}, {"qw2811569/demo", "demo-feed"})
+        self.assertEqual({item["sha"] for item in pending}, {shared_sha})
+        self.assertEqual({item["kind"] for item in pending}, {"CONTRACT_INVALID"})
+
+        # Removing one branch's pending notification must leave the other intact
+        st_copy = json.loads(json.dumps(st1))
+        self.assertTrue(cd._remove_pending_notification(st_copy, repo="qw2811569/demo", sha=shared_sha, kind="CONTRACT_INVALID"))
+        self.assertEqual(len(st_copy["pending_notifications"]), 1)
+        self.assertEqual(st_copy["pending_notifications"][0]["repo"], "demo-feed")
+
+        # Tick 2 with Telegram working delivers both notifications and clears pending list
+        self.api.telegram_calls.clear()
+        r2 = cd.run_once(reg, now_utc=SAFE_NOW + timedelta(minutes=5))
+        self.assertTrue(r2["ok"])
+        sent_titles = [call["payload"]["text"].splitlines()[0] for call in self.api.telegram_calls]
+        self.assertEqual(len(sent_titles), 2, sent_titles)
+        self.assertTrue(any(t.startswith("主線 ") for t in sent_titles), sent_titles)
+        self.assertTrue(any(t.startswith("放料 ") for t in sent_titles), sent_titles)
+        st2 = cd.load_state(self.h.cd_root / "state.json")
+        self.assertEqual(st2.get("pending_notifications", []), [])
+
+    def test_jo74_cli_repo_arg_approve_contract_approve_gate_and_adopt(self) -> None:
+        reg, rt_a, rt_b, _work_b, _branch_a, _branch_b, _contract_for, _commit_branch = self._make_dual_branch_setup()
+        reg_disabled = json.loads(json.dumps(reg))
+        for item in reg_disabled["repos"]:
+            item["enabled"] = False
+        sha_a = "a" * 40
+        sha_b = "b" * 40
+        hash_a = "1" * 64
+        hash_b = "2" * 64
+        for rt, sha in ((rt_a, sha_a), (rt_b, sha_b)):
+            rel = rt / "releases" / sha
+            rel.mkdir(parents=True, exist_ok=True)
+            os.symlink(str(rel), str(rt / "current"))
+
+        # approve_contract targets only the requested key
+        res_ca = cd.approve_contract(reg_disabled, "qw2811569/demo", hash_a, now_utc=SAFE_NOW)
+        self.assertEqual(res_ca["repo"], "qw2811569/demo")
+        self.assertNotIn("id", res_ca)
+        res_cb = cd.approve_contract(reg_disabled, "demo-feed", hash_b, now_utc=SAFE_NOW)
+        self.assertEqual(res_cb["repo"], "qw2811569/demo")
+        self.assertEqual(res_cb["id"], "demo-feed")
+        st_c = cd.load_state(self.h.cd_root / "state.json")
+        self.assertEqual(st_c["repos"]["qw2811569/demo"]["approved_contract_sha256"], hash_a)
+        self.assertEqual(st_c["repos"]["demo-feed"]["approved_contract_sha256"], hash_b)
+
+        # approve_gate targets only the requested key
+        res_ga = cd.approve_gate(reg_disabled, "qw2811569/demo", sha_a, now_utc=SAFE_NOW)
+        self.assertNotIn("id", res_ga)
+        res_gb = cd.approve_gate(reg_disabled, "demo-feed", sha_b, now_utc=SAFE_NOW)
+        self.assertEqual(res_gb["id"], "demo-feed")
+        st_g = cd.load_state(self.h.cd_root / "state.json")
+        self.assertEqual(st_g["repos"]["qw2811569/demo"]["approved_gate_sha"], sha_a)
+        self.assertEqual(st_g["repos"]["demo-feed"]["approved_gate_sha"], sha_b)
+
+        # adopt_component targets only the requested key
+        res_aa = cd.adopt_component(reg_disabled, repo="qw2811569/demo", component_id="svc-a", sha=sha_a, only_component=True, apply=True, runtime_root=str(rt_a), now_utc=SAFE_NOW)
+        self.assertNotIn("id", res_aa)
+        res_ab = cd.adopt_component(reg_disabled, repo="demo-feed", component_id="svc-b", sha=sha_b, only_component=True, apply=True, runtime_root=str(rt_b), now_utc=SAFE_NOW)
+        self.assertEqual(res_ab["id"], "demo-feed")
+        st_a = cd.load_state(self.h.cd_root / "state.json")
+        self.assertEqual(st_a["repos"]["qw2811569/demo"]["last_completed_sha"], sha_a)
+        self.assertEqual(st_a["repos"]["demo-feed"]["last_completed_sha"], sha_b)
+        self.assertEqual(st_a["components"]["svc-a"]["repo"], "qw2811569/demo")
+        self.assertEqual(st_a["components"]["svc-b"]["repo"], "demo-feed")
+
+        # When EVERY entry for repo has an id, passing bare repo name is rejected with available ids and leaves state.json untouched
+        reg_all_id = json.loads(json.dumps(reg_disabled))
+        reg_all_id["repos"][0]["id"] = "demo-main"
+        state_path = self.h.cd_root / "state.json"
+        orig_bytes = state_path.read_bytes()
+        for fn in (
+            lambda: cd.approve_contract(reg_all_id, "qw2811569/demo", "3" * 64, now_utc=SAFE_NOW),
+            lambda: cd.approve_gate(reg_all_id, "qw2811569/demo", "c" * 40, now_utc=SAFE_NOW),
+            lambda: cd.adopt_component(reg_all_id, repo="qw2811569/demo", component_id="svc-c", sha=sha_a, only_component=True, apply=True, runtime_root=str(rt_a), now_utc=SAFE_NOW),
+        ):
+            with self.assertRaises(cd.CdError) as ctx:
+                fn()
+            self.assertIn("demo-main", ctx.exception.detail)
+            self.assertIn("demo-feed", ctx.exception.detail)
+            self.assertEqual(state_path.read_bytes(), orig_bytes)
+
+    def test_jo74_no_id_backward_compatibility(self) -> None:
+        # Full snapshot comparison for no-id registry entries across deploy, NO_CHANGE,
+        # silent preflight failure, and output-bearing failure while Telegram is down.
+        # Excluded fields (explicitly listed):
+        # - duration_sec (timing)
+        # - free_gib (disk space)
+        # - receipt filename timestamp & random suffix
+        # - staging dir random hex suffix
+        # - pending_notifications[].text ONLY when the failing step emitted output (new JO-74 suffix)
+        import re as _re
+
+        receipt_re = _re.compile(r"\d{8}T\d{6}Z-([^/]+)-[0-9a-f]{12}-[0-9a-f]{6}\.json$")
+        staging_re = _re.compile(r"(/staging/[^/]+-[0-9a-f]{12})-[0-9a-f]{8}(/|$)")
+        root_str = str(self.root)
+        cd_puller_py = str(HERE / "cd_puller.py")
+
+        def _norm(obj):
+            if isinstance(obj, str):
+                out = obj.replace(root_str, "<TMP>")
+                out = receipt_re.sub(lambda m: f"<STAMP>-{m.group(1)}-<SHA12>-<RAND>.json", out)
+                out = staging_re.sub(r"\1-<RAND>\2", out)
+                return out
+            if isinstance(obj, list):
+                return [_norm(x) for x in obj]
+            if isinstance(obj, dict):
+                res = {}
+                for k, v in obj.items():
+                    if k == "duration_sec":
+                        res[k] = "<DUR>"
+                    elif k == "free_gib":
+                        res[k] = "<FREE_GIB>"
+                    else:
+                        res[k] = _norm(v)
+                return res
+            return obj
+
+        sha1 = self.h.commit_and_push(
+            {"app/ver.txt": "1", "app/preflight_noop.txt": "ok", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok"},
+            contract=self.h.default_contract(),
+            message="v1 ok",
+        )
+        r1 = cd.run_once(self.h.registry, now_utc=SAFE_NOW)
+        r2 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=5))
+        sha2 = self.h.commit_and_push({"app/preflight_noop.txt": "fail"}, message="v2 silent fail")
+        r3 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=10))
+
+        contract_hash = cd.hashlib.sha256((self.h.work / "deploy" / "cd.json").read_bytes()).hexdigest()
+        py_exec = sys.executable
+        ops_str = "<TMP>/ops_helper.py"
+        expected_runs = [
+            {
+                "schema": "jcv.cd-run/v1",
+                "at_utc": "2026-12-12T01:15:00+00:00",
+                "dry_run": False,
+                "ok": True,
+                "free_gib": "<FREE_GIB>",
+                "api_calls": 1,
+                "repos": [
+                    {
+                        "repo": "qw2811569/demo",
+                        "component": "svc-main",
+                        "sha": sha1,
+                        "prev_sha": None,
+                        "status": "DEPLOYED",
+                        "pruned_releases": [],
+                        "receipt_path": "<TMP>/_cd/receipts/<STAMP>-svc-main-<SHA12>-<RAND>.json",
+                        "telegram": {"ok": True, "status": "sent"},
+                        "mutated": True,
+                    }
+                ],
+            },
+            {
+                "schema": "jcv.cd-run/v1",
+                "at_utc": "2026-12-12T01:20:00+00:00",
+                "dry_run": False,
+                "ok": True,
+                "free_gib": "<FREE_GIB>",
+                "api_calls": 0,
+                "repos": [{"repo": "qw2811569/demo", "sha": sha1, "status": "NO_CHANGE"}],
+            },
+            {
+                "schema": "jcv.cd-run/v1",
+                "at_utc": "2026-12-12T01:25:00+00:00",
+                "dry_run": False,
+                "ok": True,
+                "free_gib": "<FREE_GIB>",
+                "api_calls": 1,
+                "repos": [
+                    {
+                        "repo": "qw2811569/demo",
+                        "component": "svc-main",
+                        "sha": sha2,
+                        "prev_sha": sha1,
+                        "status": "PREFLIGHT_FAILED",
+                        "detail": "preflight[0] exited with 1",
+                        "paused": False,
+                        "consecutive_failures": 1,
+                        "receipt_path": "<TMP>/_cd/receipts/<STAMP>-svc-main-<SHA12>-<RAND>.json",
+                        "telegram": {"ok": True, "status": "sent"},
+                        "mutated": True,
+                    }
+                ],
+            },
+        ]
+        self.assertEqual(_norm([r1, r2, r3]), expected_runs)
+
+        receipts = [_norm(json.loads(p.read_text(encoding="utf-8"))) for p in sorted((self.h.cd_root / "receipts").glob("*.json"))]
+        expected_receipts = [
+            {
+                "schema": "jcv.cd-receipt/v1",
+                "at_utc": "2026-12-12T01:15:00+00:00",
+                "repo": "qw2811569/demo",
+                "release_branch": "main",
+                "component": "svc-main",
+                "sha": sha1,
+                "prev_sha": None,
+                "outcome": "DEPLOYED",
+                "releases_before_prune": [sha1],
+                "pruned_releases": [],
+                "natural_acceptance": ["確認兩輪自然排程正常"],
+                "deploy_budget_started_after_export": True,
+                "steps": [
+                    {"phase": "export_clean_source", "index": 0, "duration_sec": "<DUR>"},
+                    {
+                        "phase": "preflight",
+                        "index": 0,
+                        "argv": [py_exec, ops_str, "check", f"<TMP>/_cd/staging/svc-main-{sha1[:12]}-<RAND>/source", "preflight_noop"],
+                        "returncode": 0,
+                        "duration_sec": "<DUR>",
+                        "stdout_tail": "",
+                        "stderr_tail": "",
+                    },
+                    {
+                        "phase": "prepare_release",
+                        "index": 0,
+                        "argv": [py_exec, ops_str, "prepare", f"<TMP>/_cd/staging/svc-main-{sha1[:12]}-<RAND>/source", f"<TMP>/runtime/svc/releases/{sha1}"],
+                        "returncode": 0,
+                        "duration_sec": "<DUR>",
+                        "stdout_tail": "",
+                        "stderr_tail": "",
+                    },
+                    {"phase": "ensure_release_manifest_and_sums", "index": 0, "duration_sec": "<DUR>"},
+                    {
+                        "phase": "activate",
+                        "index": 0,
+                        "argv": [py_exec, ops_str, "check", f"<TMP>/runtime/svc/releases/{sha1}", "activate_mode"],
+                        "returncode": 0,
+                        "duration_sec": "<DUR>",
+                        "stdout_tail": "",
+                        "stderr_tail": "",
+                    },
+                    {
+                        "phase": "activate",
+                        "index": 1,
+                        "argv": [py_exec, cd_puller_py, "atomic-link", "--target", f"<TMP>/runtime/svc/releases/{sha1}", "--link", "<TMP>/runtime/svc/current"],
+                        "returncode": 0,
+                        "duration_sec": "<DUR>",
+                        "stdout_tail": f'{{"ok": true, "link": "<TMP>/runtime/svc/current", "target": "<TMP>/runtime/svc/releases/{sha1}"}}\n',
+                        "stderr_tail": "",
+                    },
+                    {
+                        "phase": "healthcheck",
+                        "index": 0,
+                        "argv": [py_exec, ops_str, "check", "<TMP>/runtime/svc/current", "health_mode"],
+                        "returncode": 0,
+                        "duration_sec": "<DUR>",
+                        "stdout_tail": "",
+                        "stderr_tail": "",
+                    },
+                ],
+            },
+            {
+                "schema": "jcv.cd-receipt/v1",
+                "at_utc": "2026-12-12T01:25:00+00:00",
+                "repo": "qw2811569/demo",
+                "release_branch": "main",
+                "component": "svc-main",
+                "sha": sha2,
+                "prev_sha": sha1,
+                "outcome": "PREFLIGHT_FAILED",
+                "detail": "preflight[0] exited with 1",
+                "consecutive_failures": 1,
+                "paused": False,
+                "deploy_budget_started_after_export": True,
+                "steps": [
+                    {"phase": "export_clean_source", "index": 0, "duration_sec": "<DUR>"},
+                    {
+                        "phase": "preflight",
+                        "index": 0,
+                        "argv": [py_exec, ops_str, "check", f"<TMP>/_cd/staging/svc-main-{sha2[:12]}-<RAND>/source", "preflight_noop"],
+                        "returncode": 1,
+                        "duration_sec": "<DUR>",
+                        "stdout_tail": "",
+                        "stderr_tail": "",
+                    },
+                ],
+            },
+        ]
+        self.assertEqual(receipts, expected_receipts)
+
+        expected_state = {
+            "schema": "jcv.cd-state/v1",
+            "updated_at_utc": "2026-12-12T01:25:00+00:00",
+            "repos": {
+                "qw2811569/demo": {
+                    "last_completed_sha": sha1,
+                    "ci_green_sha": sha2,
+                    "approved_contract_sha256": contract_hash,
+                    "ci_cache": {
+                        "sha": sha2,
+                        "etag": f'"{sha2[:12]}-v1"',
+                        "check_runs": [
+                            {
+                                "id": 100,
+                                "name": "ci/test",
+                                "status": "completed",
+                                "conclusion": "success",
+                                "started_at": None,
+                                "completed_at": None,
+                            }
+                        ],
+                    },
+                    "blocked_shas": {sha2: {"reason": "preflight[0] exited with 1", "at_utc": "2026-12-12T01:25:00+00:00"}},
+                    "manual_gate_shas": {},
+                }
+            },
+            "components": {
+                "svc-main": {
+                    "repo": "qw2811569/demo",
+                    "current_sha": sha1,
+                    "prev_sha": None,
+                    "consecutive_failures": 1,
+                    "paused": False,
+                    "pause_reason": None,
+                    "paused_at_utc": None,
+                    "last_receipt": "<TMP>/_cd/receipts/<STAMP>-svc-main-<SHA12>-<RAND>.json",
+                    "last_failed_sha": sha2,
+                    "last_failure_reason": "preflight[0] exited with 1",
+                }
+            },
+            "pending_notifications": [],
+        }
+        self.assertEqual(_norm(json.loads((self.h.cd_root / "state.json").read_text(encoding="utf-8"))), expected_state)
+        self.assertEqual(
+            [c["payload"]["text"] for c in self.api.telegram_calls],
+            [
+                f"qw2811569/demo 裝好了\n這次改了什麼：\n- v1 ok\n版號：{sha1[:12]}（前一版：無）",
+                f"qw2811569/demo 沒裝成（還沒切換，現在照舊能用）\n這次改了什麼：\n- v2 silent fail\n原因：preflight[0] exited with 1\n版號：{sha2[:12]}（前一版：{sha1[:12]}）",
+            ],
+        )
+
+        # Output-bearing failure with Telegram down: pending_notifications[0]["text"] is the ONLY
+        # field that differs from legacy (it carries the new last-output-line suffix).
+        loud_helper = self.root / "loud_fail.py"
+        loud_helper.write_text("import sys; print('boom-detail', file=sys.stderr); sys.exit(1)\n", encoding="utf-8")
+        c_loud = self.h.default_contract()
+        c_loud["components"][0]["preflight"] = [[py_exec, str(loud_helper)]]
+        sha3 = self.h.commit_and_push({"app/ver.txt": "3"}, message="v3 loud fail", contract=c_loud)
+        loud_hash = cd.hashlib.sha256((self.h.work / "deploy" / "cd.json").read_bytes()).hexdigest()
+        cd.approve_contract(self.h.registry, "qw2811569/demo", loud_hash, now_utc=SAFE_NOW + timedelta(minutes=14))
+        with patch.object(cd, "dispatch_telegram", return_value=(False, "HTTP_500")):
+            r4 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=15))
+        st4 = json.loads((self.h.cd_root / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(r4["repos"][0]["status"], "PAUSED")
+        self.assertEqual(r4["repos"][0]["detail"], "preflight[0] exited with 1")
+        self.assertNotIn("id", r4["repos"][0])
+        self.assertEqual(len(st4["pending_notifications"]), 1)
+        self.assertEqual(st4["pending_notifications"][0]["repo"], "qw2811569/demo")
+        self.assertEqual(st4["pending_notifications"][0]["sha"], sha3)
+        self.assertEqual(st4["pending_notifications"][0]["kind"], "PAUSED")
+        self.assertIn("原因：preflight[0] exited with 1：boom-detail\n", st4["pending_notifications"][0]["text"])
+        rec4 = json.loads(Path(r4["repos"][0]["receipt_path"]).read_text(encoding="utf-8"))
+        self.assertNotIn("registry_id", rec4)
+        self.assertEqual(rec4["detail"], "preflight[0] exited with 1")
+
+    def test_jo74_failure_notifications_include_last_output_line_redacted_and_preserve_save_warning(self) -> None:
+        self.h.registry["repos"][0]["display_name"] = "看板"
+        fake_ghp = "ghp_FakeSecretTokenValue12345678901234"
+        helper = self.root / "verbose_ops.py"
+        helper.write_text(
+            "import shutil, sys\n"
+            "from pathlib import Path\n"
+            "phase = sys.argv[1]\n"
+            "src_or_cur = Path(sys.argv[2])\n"
+            "mode_file = src_or_cur / 'app' / f'{phase}_case.txt'\n"
+            "mode = mode_file.read_text(encoding='utf-8').strip() if mode_file.exists() else 'ok'\n"
+            "if phase == 'prepare':\n"
+            "    rel = Path(sys.argv[3])\n"
+            "    shutil.copytree(src_or_cur / 'app', rel / 'app', dirs_exist_ok=True)\n"
+            "if mode == 'ok':\n"
+            "    if phase == 'rollback':\n"
+            "        print('rollback-ok', file=sys.stderr)\n"
+            "    sys.exit(0)\n"
+            "if mode == 'stderr_multi':\n"
+            "    print('first line\\n\\x1b[31mreal final error\\x07', file=sys.stderr)\n"
+            "elif mode == 'stdout_only':\n"
+            "    print('stdout line 1\\nstdout final line', file=sys.stdout)\n"
+            "elif mode == 'secret':\n"
+            f"    print('auth={SECRET_TOKEN} pat={fake_ghp} chat={SECRET_CHAT_ID}', file=sys.stderr)\n"
+            "elif mode == 'long':\n"
+            "    print('L' * 260, file=sys.stderr)\n"
+            "elif mode == 'silent':\n"
+            "    pass\n"
+            "elif mode == 'hc_real':\n"
+            "    print('hc-real-error', file=sys.stderr)\n"
+            "elif mode == 'rb_fail':\n"
+            "    print('rb-boom-error', file=sys.stderr)\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        cd_puller_py = str(HERE / "cd_puller.py")
+
+        def _make_contract() -> dict:
+            c = self.h.default_contract()
+            comp = c["components"][0]
+            comp["preflight"] = [[sys.executable, str(helper), "preflight", "{source_dir}"]]
+            comp["prepare_release"] = [[sys.executable, str(helper), "prepare", "{source_dir}", "{release_dir}"]]
+            comp["activate"] = [[sys.executable, cd_puller_py, "atomic-link", "--target", "{release_dir}", "--link", "{current_link}"]]
+            comp["healthcheck"] = [[sys.executable, str(helper), "healthcheck", "{current_link}"]]
+            comp["rollback"] = [
+                [sys.executable, str(helper), "rollback", "{prev_release_dir}"],
+                [sys.executable, cd_puller_py, "atomic-link", "--target", "{prev_release_dir}", "--link", "{current_link}"],
+            ]
+            return c
+
+        def _reset_comp() -> None:
+            st = cd.load_state(self.h.cd_root / "state.json")
+            c_st = st["components"]["svc-main"]
+            c_st["consecutive_failures"] = 0
+            c_st["paused"] = False
+            c_st["pause_reason"] = None
+            c_st["paused_at_utc"] = None
+            cd.atomic_write_json(self.h.cd_root / "state.json", st, mode=0o600)
+
+        # Baseline v1 deploy -> success notice unchanged
+        v1_sha = self.h.commit_and_push({"app/ver.txt": "1"}, contract=_make_contract(), message="v1")
+        r1 = cd.run_once(self.h.registry, now_utc=SAFE_NOW)
+        self.assertEqual(r1["repos"][0]["status"], "DEPLOYED")
+        msg_ok = self.api.telegram_calls[-1]["payload"]["text"]
+        self.assertEqual(msg_ok.splitlines()[0], "看板 裝好了")
+        self.assertNotIn("原因：", msg_ok)
+
+        # 1) PREFLIGHT_FAILED multi-line stderr with ANSI/control chars
+        self.h.commit_and_push({"app/ver.txt": "2", "app/preflight_case.txt": "stderr_multi"}, message="pf ansi")
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=5))["repos"][0]["status"], "PREFLIGHT_FAILED")
+        msg_pf = self.api.telegram_calls[-1]["payload"]["text"]
+        self.assertIn("preflight[0] exited with 1：real final error", msg_pf)
+        self.assertNotIn("first line", msg_pf)
+        self.assertNotIn("\x1b", msg_pf)
+        self.assertNotIn("\x07", msg_pf)
+        _reset_comp()
+
+        # 2) PREPARE_FAILED stdout only
+        self.h.commit_and_push({"app/ver.txt": "3", "app/preflight_case.txt": "ok", "app/prepare_case.txt": "stdout_only"}, message="prep stdout")
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=10))["repos"][0]["status"], "PREPARE_FAILED")
+        msg_prep = self.api.telegram_calls[-1]["payload"]["text"]
+        self.assertIn("prepare_release[0] exited with 1：stdout final line", msg_prep)
+        self.assertNotIn("stdout line 1", msg_prep)
+        _reset_comp()
+
+        # 3) Secret redaction
+        self.h.commit_and_push({"app/ver.txt": "4", "app/prepare_case.txt": "ok", "app/preflight_case.txt": "secret"}, message="pf secret")
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=15))["repos"][0]["status"], "PREFLIGHT_FAILED")
+        msg_sec = self.api.telegram_calls[-1]["payload"]["text"]
+        self.assertNotIn(SECRET_TOKEN, msg_sec)
+        self.assertNotIn(fake_ghp, msg_sec)
+        self.assertNotIn(SECRET_CHAT_ID, msg_sec)
+        self.assertIn("[REDACTED]", msg_sec)
+        _reset_comp()
+
+        # 4) Long output truncated to 200 chars ending with ellipsis
+        self.h.commit_and_push({"app/ver.txt": "5", "app/preflight_case.txt": "long"}, message="pf long")
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=20))["repos"][0]["status"], "PREFLIGHT_FAILED")
+        msg_long = self.api.telegram_calls[-1]["payload"]["text"]
+        reason_line = next(ln for ln in msg_long.splitlines() if ln.startswith("原因："))
+        after_colon = reason_line.split("preflight[0] exited with 1：", 1)[1]
+        self.assertEqual(len(after_colon), 200)
+        self.assertTrue(after_colon.endswith("…"))
+        _reset_comp()
+
+        # 5) Silent failure unchanged (no trailing colon)
+        self.h.commit_and_push({"app/ver.txt": "6", "app/preflight_case.txt": "silent"}, message="pf silent")
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=25))["repos"][0]["status"], "PREFLIGHT_FAILED")
+        msg_silent = self.api.telegram_calls[-1]["payload"]["text"]
+        self.assertIn("原因：preflight[0] exited with 1\n", msg_silent)
+        _reset_comp()
+
+        # 6) ROLLED_BACK uses healthcheck's last error, NOT rollback's output
+        self.h.commit_and_push({"app/ver.txt": "7", "app/preflight_case.txt": "ok", "app/healthcheck_case.txt": "hc_real"}, message="hc fail")
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=30))["repos"][0]["status"], "ROLLED_BACK")
+        msg_rb = self.api.telegram_calls[-1]["payload"]["text"]
+        self.assertIn("healthcheck[0] exited with 1：hc-real-error", msg_rb)
+        self.assertNotIn("rollback-ok", msg_rb)
+
+        # 7) ROLLED_BACK_AND_PAUSED includes error line and unpause command
+        self.h.commit_and_push({"app/ver.txt": "8", "app/healthcheck_case.txt": "hc_real"}, message="hc fail 2")
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=35))["repos"][0]["status"], "ROLLED_BACK_AND_PAUSED")
+        msg_rbp = self.api.telegram_calls[-1]["payload"]["text"]
+        self.assertIn("healthcheck[0] exited with 1：hc-real-error", msg_rbp)
+        self.assertIn("cd_puller.py unpause --component svc-main", msg_rbp)
+        _reset_comp()
+
+        # 8) ROLLBACK_FAILED includes rollback's last error line
+        self.h.commit_and_push({"app/ver.txt": "9", "app/rollback_case.txt": "rb_fail"}, message="rb fail")
+        v1_rb = self.h.runtime_root / "current" / "app" / "rollback_case.txt"
+        v1_rb.write_text("rb_fail", encoding="utf-8")
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=40))["repos"][0]["status"], "ROLLBACK_FAILED")
+        msg_rbf = self.api.telegram_calls[-1]["payload"]["text"]
+        self.assertIn("rb-boom-error", msg_rbf)
+        v1_rb.write_text("ok", encoding="utf-8")
+        _reset_comp()
+
+        # 9) Long reason + state save failure preserves BOTH step output AND "記錄存不進去"
+        long_msg = cd.format_cd_telegram(
+            outcome="PREFLIGHT_FAILED",
+            repo="qw2811569/demo",
+            display_name="看板",
+            component="svc-main",
+            sha="a" * 40,
+            prev_sha="b" * 40,
+            detail=("X" * 350) + "（另注意：記錄存不進去：disk read-only）",
+            receipt_path=None,
+        )
+        self.assertIn("記錄存不進去", long_msg)
+        self.assertIn("disk read-only", long_msg)
+
+        # Restore current symlink to v1 after case 8 (ROLLBACK_FAILED) so case 9 runs PREFLIGHT_FAILED
+        # instead of STATE_MISMATCH.
+        cd.atomic_symlink(self.h.runtime_root / "releases" / v1_sha, self.h.runtime_root / "current")
+        self.api.telegram_calls.clear()
+        self.h.commit_and_push({"app/ver.txt": "10", "app/preflight_case.txt": "long", "app/rollback_case.txt": "ok"}, message="pf long save fail")
+        orig_atomic = cd.atomic_write_json
+        saves = {"n": 0}
+
+        def _fail_after_preflight(path, data, mode=0o600):
+            if Path(path).name == "state.json":
+                saves["n"] += 1
+                if saves["n"] >= 2:
+                    raise OSError("disk read-only")
+            return orig_atomic(path, data, mode=mode)
+
+        with patch.object(cd, "atomic_write_json", _fail_after_preflight), redirect_stderr(io.StringIO()):
+            res_sf = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=45))
+        self.assertEqual(res_sf["status"], "STATE_SAVE_FAILED")
+        self.assertEqual(res_sf["repos"][0]["status"], "STATE_SAVE_FAILED")
+        self.assertIn("preflight[0] exited with 1", res_sf["repos"][0]["detail"])
+        alert_txt = self.api.telegram_calls[-1]["payload"]["text"]
+        self.assertIn("preflight[0] exited with 1：LLLLLLLLLL", alert_txt)
+        self.assertIn("記錄存不進去", alert_txt)
+        self.assertIn("disk read-only", alert_txt)
+
+    def test_jo74_r1_adopt_rejects_more_specific_sibling_nested_root(self) -> None:
+        podcast_root = self.h.ssd_root / "podcast"
+        feed_root = podcast_root / "share" / "feed"
+        sha_main = "a" * 40
+        sha_feed = "b" * 40
+        for rt, sha in ((podcast_root, sha_main), (feed_root, sha_feed)):
+            rel = rt / "releases" / sha
+            rel.mkdir(parents=True, exist_ok=True)
+            os.symlink(str(rel), str(rt / "current"))
+
+        reg = json.loads(json.dumps(self.h.registry))
+        reg["repos"] = [
+            {
+                "repo": "qw2811569/demo",
+                "display_name": "Podcast",
+                "release_branch": "release/main",
+                "git_url": str(self.h.remote),
+                "allowed_runtime_roots": [str(podcast_root)],
+                "allowed_lock_roots": [str(self.h.ssd_root)],
+                "enabled": False,
+            },
+            {
+                "id": "podcast-drive-feed",
+                "repo": "qw2811569/demo",
+                "display_name": "Podcast 放料",
+                "release_branch": "base/feed",
+                "git_url": str(self.h.remote),
+                "allowed_runtime_roots": [str(feed_root)],
+                "allowed_lock_roots": [str(self.h.ssd_root)],
+                "enabled": False,
+            },
+        ]
+        self.h.cd_root.mkdir(parents=True, exist_ok=True)
+        state_path = self.h.cd_root / "state.json"
+        cd.atomic_write_json(state_path, cd.default_state(), mode=0o600)
+        orig_bytes = state_path.read_bytes()
+
+        # Wrongly passing bare repo name for feed_root must be rejected and name podcast-drive-feed.
+        with self.assertRaises(cd.CdError) as ctx:
+            cd.adopt_component(
+                reg,
+                repo="qw2811569/demo",
+                component_id="drive-feed",
+                sha=sha_feed,
+                only_component=True,
+                apply=True,
+                runtime_root=str(feed_root),
+                now_utc=SAFE_NOW,
+            )
+        self.assertEqual(ctx.exception.code, "MORE_SPECIFIC_REGISTRY_ENTRY")
+        self.assertIn("podcast-drive-feed", ctx.exception.detail)
+        self.assertEqual(state_path.read_bytes(), orig_bytes)
+
+        # Adopting each entry with its matching key succeeds.
+        res_feed = cd.adopt_component(
+            reg,
+            repo="podcast-drive-feed",
+            component_id="drive-feed",
+            sha=sha_feed,
+            only_component=True,
+            apply=True,
+            runtime_root=str(feed_root),
+            now_utc=SAFE_NOW,
+        )
+        self.assertEqual(res_feed["status"], "ADOPTED")
+        self.assertEqual(res_feed["id"], "podcast-drive-feed")
+
+        res_main = cd.adopt_component(
+            reg,
+            repo="qw2811569/demo",
+            component_id="podcast-main",
+            sha=sha_main,
+            only_component=True,
+            apply=True,
+            runtime_root=str(podcast_root),
+            now_utc=SAFE_NOW,
+        )
+        self.assertEqual(res_main["status"], "ADOPTED")
+        self.assertNotIn("id", res_main)
+
+    def test_jo74_r1_mixed_streams_timeout_output_c1_and_auth_redaction(self) -> None:
+        self.h.registry["repos"][0]["display_name"] = "看板"
+        helper = self.root / "r1_ops.py"
+        helper.write_text(
+            "import shutil, sys, time\n"
+            "from pathlib import Path\n"
+            "phase = sys.argv[1]\n"
+            "src_or_cur = Path(sys.argv[2])\n"
+            "mode_file = src_or_cur / 'app' / f'{phase}_case.txt'\n"
+            "mode = mode_file.read_text(encoding='utf-8').strip() if mode_file.exists() else 'ok'\n"
+            "if phase == 'prepare':\n"
+            "    rel = Path(sys.argv[3])\n"
+            "    shutil.copytree(src_or_cur / 'app', rel / 'app', dirs_exist_ok=True)\n"
+            "if mode == 'ok':\n"
+            "    sys.exit(0)\n"
+            "if mode == 'mixed':\n"
+            "    print('DeprecationWarning: old api', file=sys.stderr)\n"
+            "    print('FATAL: config missing', file=sys.stdout)\n"
+            "elif mode == 'mixed_long':\n"
+            "    print('E' * 150, file=sys.stderr)\n"
+            "    print('O' * 150, file=sys.stdout)\n"
+            "elif mode == 'mixed_same':\n"
+            "    print('same error', file=sys.stderr)\n"
+            "    print('same error', file=sys.stdout)\n"
+            "elif mode == 'c1_and_auth':\n"
+            "    print('\\x80\\x9b31mclean-after-c1 Authorization: Basic dXNlcjpwYXNz', file=sys.stderr)\n"
+            "    print('token Bearer eyJ.secret.token here', file=sys.stdout)\n"
+            "elif mode == 'pf_timeout':\n"
+            "    print('pf-stuck-waiting-db', file=sys.stderr, flush=True)\n"
+            "    time.sleep(5)\n"
+            "elif mode == 'hc_timeout':\n"
+            "    print('hc-stuck-waiting-port', file=sys.stdout, flush=True)\n"
+            "    time.sleep(5)\n"
+            "elif mode == 'hc_noisy':\n"
+            "    print('hc-real-error', file=sys.stderr)\n"
+            "elif mode == 'rb_silent':\n"
+            "    pass\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        cd_puller_py = str(HERE / "cd_puller.py")
+
+        def _make_contract() -> dict:
+            c = self.h.default_contract()
+            comp = c["components"][0]
+            comp["preflight"] = [[sys.executable, str(helper), "preflight", "{source_dir}"]]
+            comp["prepare_release"] = [[sys.executable, str(helper), "prepare", "{source_dir}", "{release_dir}"]]
+            comp["activate"] = [[sys.executable, cd_puller_py, "atomic-link", "--target", "{release_dir}", "--link", "{current_link}"]]
+            comp["healthcheck"] = [[sys.executable, str(helper), "healthcheck", "{current_link}"]]
+            comp["rollback"] = [
+                [sys.executable, str(helper), "rollback", "{prev_release_dir}"],
+                [sys.executable, cd_puller_py, "atomic-link", "--target", "{prev_release_dir}", "--link", "{current_link}"],
+            ]
+            return c
+
+        def _reset_comp() -> None:
+            st = cd.load_state(self.h.cd_root / "state.json")
+            c_st = st["components"]["svc-main"]
+            c_st["consecutive_failures"] = 0
+            c_st["paused"] = False
+            c_st["pause_reason"] = None
+            c_st["paused_at_utc"] = None
+            cd.atomic_write_json(self.h.cd_root / "state.json", st, mode=0o600)
+
+        # Unit check: TimeoutExpired with bytes and None (Python 3.9 compatibility)
+        with patch.object(
+            cd.subprocess,
+            "run",
+            side_effect=subprocess.TimeoutExpired(cmd=["x"], timeout=1, output=b"out-bytes\n", stderr=None),
+        ):
+            ok_t, steps_t, err_t = cd.run_step_commands(
+                [[sys.executable, "-V"]],
+                {},
+                phase="preflight",
+                cwd=self.root,
+                timeout_sec=1,
+                secrets_to_redact=[],
+            )
+        self.assertFalse(ok_t)
+        self.assertEqual(err_t, "preflight[0] timed out")
+        self.assertEqual(steps_t[0]["stdout_tail"], "out-bytes\n")
+        self.assertEqual(steps_t[0]["stderr_tail"], "")
+
+        # Baseline deploy v1
+        self.h.commit_and_push({"app/ver.txt": "1"}, contract=_make_contract(), message="v1")
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW)["repos"][0]["status"], "DEPLOYED")
+
+        # 1) Mixed stderr + stdout: both included with ／, receipt keeps both fields separate
+        self.h.commit_and_push({"app/ver.txt": "2", "app/preflight_case.txt": "mixed"}, message="mixed")
+        r_mix = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=5))
+        msg_mix = self.api.telegram_calls[-1]["payload"]["text"]
+        self.assertIn("preflight[0] exited with 1：DeprecationWarning: old api／FATAL: config missing", msg_mix)
+        rec_mix = json.loads(Path(r_mix["repos"][0]["receipt_path"]).read_text(encoding="utf-8"))
+        pf_step = next(s for s in rec_mix["steps"] if s["phase"] == "preflight")
+        self.assertIn("DeprecationWarning: old api", pf_step["stderr_tail"])
+        self.assertIn("FATAL: config missing", pf_step["stdout_tail"])
+        _reset_comp()
+
+        # 2) Both stderr + stdout long (150 each) -> total <= 200, both sides visible
+        self.h.commit_and_push({"app/ver.txt": "3", "app/preflight_case.txt": "mixed_long"}, message="mixed long")
+        cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=10))
+        reason_line = next(ln for ln in self.api.telegram_calls[-1]["payload"]["text"].splitlines() if ln.startswith("原因："))
+        after_colon = reason_line.split("preflight[0] exited with 1：", 1)[1]
+        self.assertLessEqual(len(after_colon), 200)
+        self.assertIn("／", after_colon)
+        left, right = after_colon.split("／", 1)
+        self.assertTrue(left.startswith("E") and left.endswith("…"))
+        self.assertTrue(right.startswith("O") and right.endswith("…"))
+        _reset_comp()
+
+        # 3) Identical stderr + stdout -> deduplicated (no ／)
+        self.h.commit_and_push({"app/ver.txt": "4", "app/preflight_case.txt": "mixed_same"}, message="mixed same")
+        cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=15))
+        self.assertIn("preflight[0] exited with 1：same error\n", self.api.telegram_calls[-1]["payload"]["text"])
+        _reset_comp()
+
+        # 4) C1 control chars stripped and Authorization:/Bearer redacted
+        self.h.commit_and_push({"app/ver.txt": "5", "app/preflight_case.txt": "c1_and_auth"}, message="c1 auth")
+        cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=20))
+        msg_c1 = self.api.telegram_calls[-1]["payload"]["text"]
+        self.assertNotIn("\x80", msg_c1)
+        self.assertNotIn("\x9b", msg_c1)
+        self.assertNotIn("dXNlcjpwYXNz", msg_c1)
+        self.assertNotIn("eyJ.secret.token", msg_c1)
+        self.assertIn("Authorization: [REDACTED]", msg_c1)
+        self.assertIn("Bearer [REDACTED]", msg_c1)
+        self.assertIn("31mclean-after-c1", msg_c1)
+        _reset_comp()
+
+        # 5) Pre-activate timeout (2x WAIT_BUSY, 3rd PREFLIGHT_FAILED with captured output)
+        self.h.commit_and_push({"app/ver.txt": "6", "app/preflight_case.txt": "pf_timeout"}, message="pf timeout")
+        with patch.object(cd, "MIN_PHASE_TIMEOUT_SEC", 1):
+            t1 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=25), budget_sec=1)
+            t2 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=30), budget_sec=1)
+            t3 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=35), budget_sec=1)
+        self.assertEqual(t1["repos"][0]["status"], "WAIT_BUSY")
+        self.assertEqual(t2["repos"][0]["status"], "WAIT_BUSY")
+        self.assertEqual(t3["repos"][0]["status"], "PREFLIGHT_FAILED")
+        self.assertIn("preflight[0] timed out：pf-stuck-waiting-db", self.api.telegram_calls[-1]["payload"]["text"])
+        _reset_comp()
+
+        # 6) Healthcheck timeout -> rollback includes captured stdout line
+        self.h.commit_and_push({"app/ver.txt": "7", "app/preflight_case.txt": "ok", "app/healthcheck_case.txt": "hc_timeout"}, message="hc timeout")
+        with patch.object(cd, "MIN_PHASE_TIMEOUT_SEC", 1):
+            r_hct = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=40), budget_sec=1)
+        self.assertEqual(r_hct["repos"][0]["status"], "ROLLED_BACK")
+        self.assertIn("healthcheck[0] timed out：hc-stuck-waiting-port", self.api.telegram_calls[-1]["payload"]["text"])
+        _reset_comp()
+
+        # 7) Silent rollback failure after noisy healthcheck failure must NOT include healthcheck's output
+        self.h.commit_and_push({"app/ver.txt": "8", "app/healthcheck_case.txt": "hc_noisy"}, message="rb silent")
+        v1_rb = self.h.runtime_root / "current" / "app" / "rollback_case.txt"
+        v1_rb.write_text("rb_silent", encoding="utf-8")
+        r_rbs = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=45))
+        self.assertEqual(r_rbs["repos"][0]["status"], "ROLLBACK_FAILED")
+        msg_rbs = self.api.telegram_calls[-1]["payload"]["text"]
+        self.assertNotIn("hc-real-error", msg_rbs)
 
 
 if __name__ == "__main__":
