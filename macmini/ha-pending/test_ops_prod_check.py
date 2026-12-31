@@ -24,7 +24,7 @@ NOW = datetime.fromisoformat("2026-12-14T12:00:00+08:00")
 IDS = {"cd-puller", "prod-watch", "hygiene", "worker-stuck", "imap-backup", "imap-recovery-mount", "ssd-mount",
        "podcast-login", "ha-pending", "tool-cache", "transcripts", "main-ci-red", "deploy-drift",
        "podcast-drive-login", "prod-schedule-paths", "drive-backup", "drive-backup-pd", "manual-installs",
-       "band-check"}
+       "band-check", "band-check-archive"}
 RUN = "20261213T232000+0800-abcd1234"
 OLD_SHA = "b" * 40
 SOURCES = [f"{folder}/{name}" for _, folder, names in check.MANUAL_INSTALLS for name in names]
@@ -131,6 +131,13 @@ class ProdCheckTests(unittest.TestCase):
                                consecutive_failures=0, interval_seconds=3300), NOW - timedelta(days=1))
         if "podcast_oauth" in p:
             write(p["podcast_oauth"], "{}", NOW - timedelta(days=1))
+        if "podcast_batch_receipts" in p:
+            write(p["podcast_batch_receipts"] / "ep100/receipt-1.json", {
+                "schema": "jcv.drive-feed-batch/v1",
+                "mode": "live",
+                "checked_at_utc": (NOW - timedelta(hours=1)).isoformat(),
+                "listing": {"source": "drive-api", "direct_files": 3},
+            })
         if "launch_agents" in p:
             p["launch_agents"].mkdir(parents=True, exist_ok=True)
             sample_plist = plistlib.dumps({
@@ -816,69 +823,270 @@ class ProdCheckTests(unittest.TestCase):
             self.assertEqual(i["latest"], NOW.isoformat())
             self.assertIn("MacBook", i["detail"])
 
+    def _write_receipt(self, episode, filename, payload, at=NOW):
+        path = self.paths["podcast_batch_receipts"] / episode / filename
+        write(path, payload, at)
+        return path
+
+    def _valid_receipt(self, at, *, direct_files=3, mode="live", source="drive-api", schema="jcv.drive-feed-batch/v1"):
+        return {
+            "schema": schema,
+            "mode": mode,
+            "checked_at_utc": at.isoformat() if isinstance(at, datetime) else at,
+            "listing": {"source": source, "direct_files": direct_files},
+        }
+
     def test_podcast_drive_login_boundaries_missing_and_never_reads_content(self):
         oauth = self.paths["podcast_oauth"]
+        receipts = self.paths["podcast_batch_receipts"]
+        probe = self.paths["podcast_drive_probe"]
         oauth.parent.mkdir(parents=True, exist_ok=True)
         raw_secret = b"\xff\xfe{secret=do_not_read"
         oauth.write_bytes(raw_secret)
+        old_mtime = NOW - timedelta(days=30)
+        os.utime(oauth, (old_mtime.timestamp(), old_mtime.timestamp()))
 
-        def _set_mtime(dt):
-            os.utime(oauth, (dt.timestamp(), dt.timestamp()))
+        # Clear default receipt
+        for f in receipts.rglob("*.json"):
+            f.unlink()
 
-        def _forbid(*_args, **_kwargs):
-            raise AssertionError("must not read oauth.json")
+        real_open = builtins.open
+        real_path_open = Path.open
+        real_read_bytes = Path.read_bytes
+        real_read_text = Path.read_text
+        oauth_resolved = oauth.resolve()
 
-        for delta, expected_status, verb in (
-            (timedelta(days=5) - timedelta(seconds=1), "ok", "將於"),
-            (timedelta(days=5), "stale", "將於"),
-            (timedelta(days=6), "stale", "將於"),
-            (timedelta(days=8), "stale", "已於"),
-        ):
-            modified = NOW - delta
-            expiry = modified + timedelta(days=7)
-            _set_mtime(modified)
-            with self.subTest(delta=delta):
-                with patch.object(Path, "open", _forbid), \
-                        patch.object(Path, "read_bytes", _forbid), \
-                        patch.object(Path, "read_text", _forbid), \
-                        patch.object(builtins, "open", _forbid):
-                    result = check.podcast_drive_login_check(oauth, NOW)
-                self.assertEqual(result["id"], "podcast-drive-login")
-                self.assertEqual(result["status"], expected_status)
-                self.assertEqual(result["latest"], modified.isoformat())
-                self.assertIn(expiry.isoformat(), result["detail"])
-                self.assertIn(verb, result["detail"])
-                self.assertNotIn("do_not_read", json.dumps(result, ensure_ascii=False))
+        def _guard_path(path):
+            try:
+                if Path(path) == oauth or Path(path).resolve() == oauth_resolved:
+                    raise AssertionError("must not read oauth.json")
+            except OSError:
+                pass
 
-        # CLI must also never expose file content
+        def _guarded_open(file, *args, **kwargs):
+            if not isinstance(file, int):
+                _guard_path(file)
+            return real_open(file, *args, **kwargs)
+
+        def _guarded_path_open(self_path, *args, **kwargs):
+            _guard_path(self_path)
+            return real_path_open(self_path, *args, **kwargs)
+
+        def _guarded_read_bytes(self_path):
+            _guard_path(self_path)
+            return real_read_bytes(self_path)
+
+        def _guarded_read_text(self_path, *args, **kwargs):
+            _guard_path(self_path)
+            return real_read_text(self_path, *args, **kwargs)
+
+        # oauth.json 30 days old, receipt yesterday -> ok (and oauth.json is never opened).
+        yesterday = NOW - timedelta(days=1)
+        self._write_receipt("ep101", "r1.json", self._valid_receipt(yesterday))
+        with patch.object(Path, "open", _guarded_path_open), \
+                patch.object(Path, "read_bytes", _guarded_read_bytes), \
+                patch.object(Path, "read_text", _guarded_read_text), \
+                patch.object(builtins, "open", _guarded_open):
+            result = check.podcast_drive_login_check(oauth, receipts, probe, NOW)
+        self.assertEqual(result["id"], "podcast-drive-login")
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["latest"], yesterday.isoformat())
+        self.assertIn(f"最近一次真的連上：{yesterday.isoformat()}", result["detail"])
+        self.assertNotIn("登入檔之後換過", result["detail"])
+        self.assertNotIn("do_not_read", json.dumps(result, ensure_ascii=False))
+
+        # CLI must also never expose oauth.json content
         proc = self.cli()
         items = self.assert_contract(proc)
         self.assertNotIn(b"do_not_read", proc.stdout)
-        self.assertEqual(items["podcast-drive-login"]["status"], "stale")
+        self.assertEqual(items["podcast-drive-login"]["status"], "ok")
+
+        # Exact 8d boundary is ok; 8d+1s and 9d are stale.
+        at_8d = NOW - timedelta(days=8)
+        self._write_receipt("ep101", "r1.json", self._valid_receipt(at_8d))
+        self.assertEqual(check.podcast_drive_login_check(oauth, receipts, probe, NOW)["status"], "ok")
+        for delta in (timedelta(days=8, seconds=1), timedelta(days=9)):
+            conn = NOW - delta
+            self._write_receipt("ep101", "r1.json", self._valid_receipt(conn))
+            stale_res = check.podcast_drive_login_check(oauth, receipts, probe, NOW)
+            self.assertEqual(stale_res["status"], "stale")
+            self.assertEqual(stale_res["latest"], conn.isoformat())
+
+        # oauth.json newer than latest connection -> status unchanged, appends relogin note.
+        recent_oauth = NOW - timedelta(minutes=10)
+        os.utime(oauth, (recent_oauth.timestamp(), recent_oauth.timestamp()))
+        self._write_receipt("ep101", "r1.json", self._valid_receipt(yesterday))
+        relogin_ok = check.podcast_drive_login_check(oauth, receipts, probe, NOW)
+        self.assertEqual(relogin_ok["status"], "ok")
+        self.assertIn("登入檔之後換過，還沒連過", relogin_ok["detail"])
+        self._write_receipt("ep101", "r1.json", self._valid_receipt(NOW - timedelta(days=9)))
+        relogin_stale = check.podcast_drive_login_check(oauth, receipts, probe, NOW)
+        self.assertEqual(relogin_stale["status"], "stale")
+        self.assertIn("登入檔之後換過，還沒連過", relogin_stale["detail"])
+        os.utime(oauth, (old_mtime.timestamp(), old_mtime.timestamp()))
 
         # Unrepresentable mtime
         with patch.object(Path, "lstat", return_value=SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_mtime=1e20)):
-            bad_mtime = check.podcast_drive_login_check(oauth, NOW)
+            bad_mtime = check.podcast_drive_login_check(oauth, receipts, probe, NOW)
         self.assertEqual(bad_mtime["status"], "empty")
 
         # Missing file
         oauth.unlink()
-        missing_res = check.podcast_drive_login_check(oauth, NOW)
+        missing_res = check.podcast_drive_login_check(oauth, receipts, probe, NOW)
         self.assertEqual(missing_res["status"], "empty")
+        self.assertIn("oauth.json", missing_res["detail"])
         self.assertIn("找不到", missing_res["detail"])
 
         # Non-regular file: directory and symlink
         oauth.mkdir()
-        dir_res = check.podcast_drive_login_check(oauth, NOW)
+        dir_res = check.podcast_drive_login_check(oauth, receipts, probe, NOW)
         self.assertEqual(dir_res["status"], "empty")
         self.assertIn("不是一般檔案", dir_res["detail"])
         oauth.rmdir()
         real_target = self.root / "real-oauth.json"
         write(real_target, "{}")
         oauth.symlink_to(real_target)
-        link_res = check.podcast_drive_login_check(oauth, NOW)
+        link_res = check.podcast_drive_login_check(oauth, receipts, probe, NOW)
         self.assertEqual(link_res["status"], "empty")
         self.assertIn("不是一般檔案", link_res["detail"])
+
+    def test_podcast_drive_login_probe_receipt_validation_and_limits(self):
+        oauth = self.paths["podcast_oauth"]
+        receipts = self.paths["podcast_batch_receipts"]
+        probe = self.paths["podcast_drive_probe"]
+        old_mtime = NOW - timedelta(days=30)
+        os.utime(oauth, (old_mtime.timestamp(), old_mtime.timestamp()))
+        for f in receipts.rglob("*.json"):
+            f.unlink()
+
+        # Corrupt / invalid / future receipts are skipped, falling back to older valid receipt.
+        valid_time = NOW - timedelta(days=2)
+        self._write_receipt("ep100", "01-valid.json", self._valid_receipt(valid_time), at=NOW - timedelta(days=2))
+        bad_payloads = [
+            ("half-written", "{broken"),
+            ("wrong-mode", self._valid_receipt(NOW - timedelta(hours=1), mode="dry-run")),
+            ("wrong-source", self._valid_receipt(NOW - timedelta(hours=1), source="cache")),
+            ("zero-files", self._valid_receipt(NOW - timedelta(hours=1), direct_files=0)),
+            ("neg-files", self._valid_receipt(NOW - timedelta(hours=1), direct_files=-1)),
+            ("bool-files", self._valid_receipt(NOW - timedelta(hours=1), direct_files=True)),
+            ("missing-schema", self._valid_receipt(NOW - timedelta(hours=1), schema="")),
+            ("bad-time", self._valid_receipt("not-a-time")),
+            ("future-time", self._valid_receipt(NOW + timedelta(minutes=5, seconds=1))),
+        ]
+        for idx, (label, payload) in enumerate(bad_payloads):
+            self._write_receipt("ep101", f"{idx:02d}-{label}.json", payload, at=NOW - timedelta(minutes=idx))
+        res = check.podcast_drive_login_check(oauth, receipts, probe, NOW)
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["latest"], valid_time.isoformat())
+
+        # Exact +5m future skew is accepted.
+        at_5m = NOW + timedelta(minutes=5)
+        self._write_receipt("ep102", "at-5m.json", self._valid_receipt(at_5m))
+        self.assertEqual(check.podcast_drive_login_check(oauth, receipts, probe, NOW)["latest"], at_5m.isoformat())
+        (receipts / "ep102/at-5m.json").unlink()
+
+        # Probe file newer and ok:false -> log_error with redacted reason.
+        probe_time = NOW - timedelta(minutes=30)
+        write(probe, {
+            "schema": "jcv.drive-login-probe/v1",
+            "checked_at_utc": probe_time.isoformat(),
+            "ok": False,
+            "reason": "token=supersecret expired",
+        })
+        res_fail = check.podcast_drive_login_check(oauth, receipts, probe, NOW)
+        self.assertEqual(res_fail["status"], "log_error")
+        self.assertEqual(res_fail["latest"], probe_time.isoformat())
+        self.assertNotIn("supersecret", res_fail["detail"])
+        self.assertIn("[REDACTED]", res_fail["detail"])
+
+        # Probe ok:false with oauth newer than probe -> log_error + relogin note.
+        newer_oauth = NOW - timedelta(minutes=5)
+        os.utime(oauth, (newer_oauth.timestamp(), newer_oauth.timestamp()))
+        res_fail_relogin = check.podcast_drive_login_check(oauth, receipts, probe, NOW)
+        self.assertEqual(res_fail_relogin["status"], "log_error")
+        self.assertIn("登入檔之後換過，還沒連過", res_fail_relogin["detail"])
+        os.utime(oauth, (old_mtime.timestamp(), old_mtime.timestamp()))
+
+        # Probe ok:true newer than receipt -> ok with probe time.
+        probe_ok_time = NOW - timedelta(minutes=20)
+        write(probe, {
+            "schema": "jcv.drive-login-probe/v1",
+            "checked_at_utc": probe_ok_time.isoformat(),
+            "ok": True,
+            "reason": "",
+        })
+        res_probe_ok = check.podcast_drive_login_check(oauth, receipts, probe, NOW)
+        self.assertEqual(res_probe_ok["status"], "ok")
+        self.assertEqual(res_probe_ok["latest"], probe_ok_time.isoformat())
+        self.assertIn(f"最近一次真的連上：{probe_ok_time.isoformat()}", res_probe_ok["detail"])
+
+        # Probe older than receipt (ok:false) -> receipt wins (ok).
+        self._write_receipt("ep103", "newest.json", self._valid_receipt(NOW - timedelta(minutes=10)))
+        write(probe, {
+            "schema": "jcv.drive-login-probe/v1",
+            "checked_at_utc": (NOW - timedelta(minutes=30)).isoformat(),
+            "ok": False,
+            "reason": "old failure",
+        })
+        self.assertEqual(check.podcast_drive_login_check(oauth, receipts, probe, NOW)["status"], "ok")
+
+        # Exact timestamp tie between probe ok:false and receipt ok:true -> log_error wins.
+        tie_time = NOW - timedelta(minutes=10)
+        write(probe, {
+            "schema": "jcv.drive-login-probe/v1",
+            "checked_at_utc": tie_time.isoformat(),
+            "ok": False,
+            "reason": "tie failure",
+        })
+        res_tie = check.podcast_drive_login_check(oauth, receipts, probe, NOW)
+        self.assertEqual(res_tie["status"], "log_error")
+        self.assertIn("tie failure", res_tie["detail"])
+
+        # Future probe time is ignored (receipt wins).
+        write(probe, {
+            "schema": "jcv.drive-login-probe/v1",
+            "checked_at_utc": (NOW + timedelta(minutes=6)).isoformat(),
+            "ok": False,
+            "reason": "future failure",
+        })
+        self.assertEqual(check.podcast_drive_login_check(oauth, receipts, probe, NOW)["status"], "ok")
+        probe.unlink()
+
+        # Oversized receipt (> 2 MiB) is skipped.
+        for f in receipts.rglob("*.json"):
+            f.unlink()
+        oversized = receipts / "ep200/big.json"
+        oversized.parent.mkdir(parents=True, exist_ok=True)
+        oversized.write_bytes(b" " * (2 * 1024 * 1024 + 1))
+        self.assertEqual(check.podcast_drive_login_check(oauth, receipts, probe, NOW)["status"], "stale")
+        self._write_receipt("ep200", "ok.json", self._valid_receipt(NOW - timedelta(hours=2)), at=NOW - timedelta(hours=2))
+        self.assertEqual(check.podcast_drive_login_check(oauth, receipts, probe, NOW)["status"], "ok")
+
+        # Only newest 20 files by mtime are inspected: valid #21 older file is ignored -> stale.
+        for f in receipts.rglob("*.json"):
+            f.unlink()
+        self._write_receipt("ep300", "old-valid.json", self._valid_receipt(NOW - timedelta(hours=1)), at=NOW - timedelta(hours=30))
+        for i in range(20):
+            self._write_receipt("ep300", f"newer-bad-{i:02d}.json", "{broken", at=NOW - timedelta(minutes=i))
+        self.assertEqual(check.podcast_drive_login_check(oauth, receipts, probe, NOW)["status"], "stale")
+
+        # Missing / non-directory / unreadable batch-receipts -> empty naming batch-receipts.
+        empty_dir = self.root / "no-such-batch-receipts"
+        res_missing_dir = check.podcast_drive_login_check(oauth, empty_dir, probe, NOW)
+        self.assertEqual(res_missing_dir["status"], "empty")
+        self.assertIn("batch-receipts", res_missing_dir["detail"])
+        not_a_dir = self.root / "batch-receipts-file"
+        write(not_a_dir, "x")
+        res_not_dir = check.podcast_drive_login_check(oauth, not_a_dir, probe, NOW)
+        self.assertEqual(res_not_dir["status"], "empty")
+        self.assertIn("batch-receipts", res_not_dir["detail"])
+        unreadable_dir = self.root / "batch-receipts-unreadable"
+        unreadable_dir.mkdir()
+        unreadable_dir.chmod(0o000)
+        self.addCleanup(unreadable_dir.chmod, 0o755)
+        res_unreadable_dir = check.podcast_drive_login_check(oauth, unreadable_dir, probe, NOW)
+        self.assertEqual(res_unreadable_dir["status"], "empty")
+        self.assertIn("batch-receipts", res_unreadable_dir["detail"])
 
     def test_prod_schedule_paths_boundaries_exceptions_corrupt_and_no_env_leak(self):
         la = self.paths["launch_agents"]
@@ -1022,19 +1230,21 @@ class ProdCheckTests(unittest.TestCase):
 
     def test_podcast_drive_login_future_mtime(self):
         oauth = self.paths["podcast_oauth"]
+        receipts = self.paths["podcast_batch_receipts"]
+        probe = self.paths["podcast_drive_probe"]
         oauth.parent.mkdir(parents=True, exist_ok=True)
         oauth.write_text("{}", encoding="utf-8")
 
         # Exact +5m boundary is still ok
         at_5m = NOW + timedelta(minutes=5)
         os.utime(oauth, (at_5m.timestamp(), at_5m.timestamp()))
-        res_ok = check.podcast_drive_login_check(oauth, NOW)
+        res_ok = check.podcast_drive_login_check(oauth, receipts, probe, NOW)
         self.assertEqual(res_ok["status"], "ok")
 
         # +5m1s is abnormal (log_error)
         at_5m1s = NOW + timedelta(minutes=5, seconds=1)
         os.utime(oauth, (at_5m1s.timestamp(), at_5m1s.timestamp()))
-        res_future = check.podcast_drive_login_check(oauth, NOW)
+        res_future = check.podcast_drive_login_check(oauth, receipts, probe, NOW)
         self.assertEqual(res_future["status"], "log_error")
         self.assertIn("未來", res_future["detail"])
 
@@ -1190,7 +1400,7 @@ class ProdCheckTests(unittest.TestCase):
             ("ok_8d", lambda: write(rec, {"finished_at": (NOW - timedelta(days=8)).isoformat(), "ok": True}), "ok", "最新 2026-12-06T12:00:00+08:00，最近一次備份成功"),
             ("ok_over_8d", lambda: write(rec, {"finished_at": (NOW - timedelta(days=8, seconds=1)).isoformat(), "ok": True}), "stale", "最新 2026-12-06T11:59:59+08:00，超過 8 天未成功備份（早於 2026-12-06T12:00:00+08:00）"),
             ("failed_pkgs", lambda: write(rec, {"finished_at": NOW.isoformat(), "ok": False, "packages": [{"name": "pd-data", "ok": False}, {"name": "imap", "ok": True}]}), "log_error", "最新 2026-12-14T12:00:00+08:00，最近一次備份失敗：pd-data"),
-            ("failed_over_8d", lambda: write(rec, {"finished_at": (NOW - timedelta(days=9)).isoformat(), "ok": False, "error": "disk full"}), "log_error", "最新 2026-12-05T12:00:00+08:00，最近一次備份失敗：disk full，且超過 8 天（應於 2026-12-06T12:00:00+08:00 後）"),
+            ("failed_over_8d", lambda: write(rec, {"finished_at": (NOW - timedelta(days=9)).isoformat(), "ok": False, "error": "disk full"}), "log_error", "最新 2026-12-05T12:00:00+08:00，共 2 個問題：最近一次備份失敗：disk full，且超過 8 天（應於 2026-12-06T12:00:00+08:00 後）"),
         ]
         for label, setup, exp_status, exp_detail in expected:
             with self.subTest(case=label):
@@ -1771,52 +1981,93 @@ class ProdCheckTests(unittest.TestCase):
         p1, p2 = check.BANDS_EXPECTED_BUNDLES
         self._write_bands({
             p1: self._bundle_entry(seen=["seen-only-marker", "42"]),
-            p2: self._bundle_entry(seen=["0"]),
+            p2: self._bundle_entry(seen=["archive-seen-marker"]),
         })
-        res = self.items()["band-check"]
-        self.assertEqual(res["name"], "外接碟新段檢查")
-        self.assertEqual(res["status"], "ok")
-        self.assertEqual(res["latest"], "2026-12-14T07:00:00+08:00")
-        self.assertEqual(res["expected"], "2026-12-14T07:00:00+08:00")
-        self.assertNotIn("seen-only-marker", res["detail"])
+        items = self.items()
+        proj = items["band-check"]
+        arch = items["band-check-archive"]
+        self.assertEqual(proj["name"], "外接碟檢查：正式碟")
+        self.assertEqual(arch["name"], "外接碟檢查：封存碟")
+        for res, marker in ((proj, "seen-only-marker"), (arch, "archive-seen-marker")):
+            self.assertEqual(res["status"], "ok")
+            self.assertEqual(res["latest"], "2026-12-14T07:00:00+08:00")
+            self.assertEqual(res["expected"], "2026-12-14T07:00:00+08:00")
+            self.assertNotIn(marker, res["detail"])
 
-    def test_band_check_missing_expected_bundle_and_extra_bundle(self):
+    def test_band_check_missing_expected_bundle_isolated_per_cell(self):
         projects, archive = check.BANDS_EXPECTED_BUNDLES
         self._write_bands({projects: self._bundle_entry(day="2026-12-14")})
-        res = self.items()["band-check"]
-        self.assertEqual(res["status"], "stale")
-        self.assertIsNone(res["latest"])
-        self.assertIn("太久沒查成", res["detail"])
-        self.assertIn("JCV-Archive 沒有紀錄", res["detail"])
+        items = self.items()
+        self.assertEqual(items["band-check"]["status"], "ok")
+        arch = items["band-check-archive"]
+        self.assertEqual(arch["status"], "stale")
+        self.assertIsNone(arch["latest"])
+        self.assertIn("太久沒查成", arch["detail"])
+        self.assertIn("JCV-Archive 沒有紀錄", arch["detail"])
 
-        # Missing expected bundle + bad band -> log_error with both details and latest=None.
+        # Bad band on projects + missing archive -> projects log_error, archive stale.
         self._write_bands({projects: self._bundle_entry(bad=["b1"], day="2026-12-14")})
-        res = self.items()["band-check"]
-        self.assertEqual(res["status"], "log_error")
-        self.assertIsNone(res["latest"])
-        self.assertIn("b1", res["detail"])
-        self.assertIn("叫 t8", res["detail"])
-        self.assertIn("JCV-Archive 沒有紀錄", res["detail"])
+        items = self.items()
+        proj = items["band-check"]
+        arch = items["band-check-archive"]
+        self.assertEqual(proj["status"], "log_error")
+        self.assertIn("新出現 1 段（b1）", proj["detail"])
+        self.assertIn("叫 t8", proj["detail"])
+        self.assertEqual(arch["status"], "stale")
+        self.assertIsNone(arch["latest"])
+        self.assertIn("JCV-Archive 沒有紀錄", arch["detail"])
 
-        # Both expected bundles present -> ok.
+        # Both expected bundles present -> both ok.
         self._write_bands({
             projects: self._bundle_entry(day="2026-12-14"),
             archive: self._bundle_entry(day="2026-12-14"),
         })
-        self.assertEqual(self.items()["band-check"]["status"], "ok")
+        items = self.items()
+        self.assertEqual(items["band-check"]["status"], "ok")
+        self.assertEqual(items["band-check-archive"]["status"], "ok")
 
-        # Extra 3rd bundle is still inspected for bad bands and staleness.
-        extra = "/Volumes/Backup/extra.sparsebundle"
+    def test_band_check_unresolved_separate_from_new_and_isolated(self):
+        projects, archive = check.BANDS_EXPECTED_BUNDLES
+        # Archive has 2 "未解決：" bands, Projects has 0 -> Projects ok, Archive stale.
         self._write_bands({
-            projects: self._bundle_entry(day="2026-12-14"),
-            archive: self._bundle_entry(day="2026-12-14"),
-            extra: self._bundle_entry(bad=["z1"], day="2026-12-13"),
+            projects: self._bundle_entry(bad=[], day="2026-12-14"),
+            archive: self._bundle_entry(bad=["a1", "a2"], day="2026-12-14"),
         })
-        res = self.items()["band-check"]
-        self.assertEqual(res["status"], "log_error")
-        self.assertIn("extra", res["detail"])
-        self.assertIn("z1", res["detail"])
-        self.assertIn("2026-12-13", res["detail"])
+        write(self.paths["bands_handled"], {
+            "schema": "jcv.bands-handled/v1",
+            "bundles": {archive: {"a1": "未解決：等確認", "a2": "未解決：觀察中"}},
+        })
+        items = self.items()
+        self.assertEqual(items["band-check"]["status"], "ok")
+        arch = items["band-check-archive"]
+        self.assertEqual(arch["status"], "stale")
+        self.assertIn("2 段已知、等處理（a1,a2）", arch["detail"])
+        self.assertNotIn("新出現", arch["detail"])
+
+        # Projects gets 1 new bad band -> Projects log_error, Archive stays stale unchanged.
+        self._write_bands({
+            projects: self._bundle_entry(bad=["p1"], day="2026-12-14"),
+            archive: self._bundle_entry(bad=["a1", "a2"], day="2026-12-14"),
+        })
+        items = self.items()
+        proj = items["band-check"]
+        arch_after = items["band-check-archive"]
+        self.assertEqual(proj["status"], "log_error")
+        self.assertIn("新出現 1 段（p1）", proj["detail"])
+        self.assertEqual(arch_after, arch)
+
+        # Archive gets 1 new bad band on top of 2 "未解決：" -> log_error, new listed BEFORE known.
+        self._write_bands({
+            projects: self._bundle_entry(bad=[], day="2026-12-14"),
+            archive: self._bundle_entry(bad=["a1", "a2", "a3"], day="2026-12-14"),
+        })
+        items = self.items()
+        self.assertEqual(items["band-check"]["status"], "ok")
+        arch = items["band-check-archive"]
+        self.assertEqual(arch["status"], "log_error")
+        self.assertIn("新出現 1 段（a3）", arch["detail"])
+        self.assertIn("另有 2 段已知、等處理", arch["detail"])
+        self.assertLess(arch["detail"].index("新出現 1 段"), arch["detail"].index("另有 2 段已知、等處理"))
 
     def test_band_check_bad_stays_red_until_handled_then_new_bad_only_reports_new(self):
         bundle, bundle2 = check.BANDS_EXPECTED_BUNDLES
@@ -1824,12 +2075,12 @@ class ProdCheckTests(unittest.TestCase):
             bundle: self._bundle_entry(bad=["b1"], day="2026-12-14"),
             bundle2: self._bundle_entry(day="2026-12-14"),
         })
-        res = self.items()["band-check"]
+        items = self.items()
+        res = items["band-check"]
         self.assertEqual(res["status"], "log_error")
-        self.assertIn("JCV-Projects", res["detail"])
-        self.assertIn("壞1段", res["detail"])
-        self.assertIn("b1", res["detail"])
+        self.assertIn("新出現 1 段（b1）", res["detail"])
         self.assertIn("叫 t8", res["detail"])
+        self.assertEqual(items["band-check-archive"]["status"], "ok")
 
         for offset_days in (1, 7):
             later = NOW + timedelta(days=offset_days)
@@ -1858,8 +2109,7 @@ class ProdCheckTests(unittest.TestCase):
         })
         res = self.items()["band-check"]
         self.assertEqual(res["status"], "log_error")
-        self.assertIn("壞1段", res["detail"])
-        self.assertIn("b2", res["detail"])
+        self.assertIn("新出現 1 段（b2）", res["detail"])
         self.assertNotIn("b1", res["detail"])
 
         # More than 3 bad bands shows only first 3 plus 等.
@@ -1869,22 +2119,23 @@ class ProdCheckTests(unittest.TestCase):
         })
         res = self.items()["band-check"]
         self.assertEqual(res["status"], "log_error")
-        self.assertIn("壞4段", res["detail"])
-        self.assertIn("b2,b3,b4等", res["detail"])
+        self.assertIn("新出現 4 段（b2,b3,b4等）", res["detail"])
         self.assertNotIn("b5", res["detail"])
 
-        # Two bundles both having bad bands reports both.
+        # Two bundles both having bad bands report independently in their own cells.
         self._write_bands({
             bundle: self._bundle_entry(bad=["b1", "x1"], day="2026-12-14"),
             bundle2: self._bundle_entry(bad=["y1"], day="2026-12-14"),
         })
-        res = self.items()["band-check"]
-        self.assertEqual(res["status"], "log_error")
-        self.assertIn("JCV-Projects", res["detail"])
-        self.assertIn("x1", res["detail"])
-        self.assertIn("JCV-Archive", res["detail"])
-        self.assertIn("y1", res["detail"])
-        self.assertIn("叫 t8", res["detail"])
+        items = self.items()
+        proj = items["band-check"]
+        arch = items["band-check-archive"]
+        self.assertEqual(proj["status"], "log_error")
+        self.assertIn("x1", proj["detail"])
+        self.assertNotIn("y1", proj["detail"])
+        self.assertEqual(arch["status"], "log_error")
+        self.assertIn("y1", arch["detail"])
+        self.assertNotIn("x1", arch["detail"])
 
     def test_band_check_empty_note_or_other_bundle_still_red(self):
         bundle, other = check.BANDS_EXPECTED_BUNDLES
@@ -1902,27 +2153,34 @@ class ProdCheckTests(unittest.TestCase):
                     "schema": "jcv.bands-handled/v1",
                     "bundles": handled_bundles,
                 })
-                res = self.items()["band-check"]
+                items = self.items()
+                res = items["band-check"]
                 self.assertEqual(res["status"], "log_error")
-                self.assertIn("b1", res["detail"])
+                self.assertIn("新出現 1 段（b1）", res["detail"])
                 self.assertIn("叫 t8", res["detail"])
+                self.assertEqual(items["band-check-archive"]["status"], "ok")
 
-    def test_band_check_bad_backup_file_alerts_until_moved(self):
+    def test_band_check_bad_backup_file_alerts_both_until_moved(self):
         bad_file = self.paths["bands"].parent / "bands.20261214.bad"
         write(bad_file, "{broken")
-        res = self.items()["band-check"]
-        self.assertEqual(res["status"], "log_error")
-        self.assertIn("紀錄壞過", res["detail"])
-        self.assertIn("bands.20261214.bad", res["detail"])
+        items = self.items()
+        for key in ("band-check", "band-check-archive"):
+            self.assertEqual(items[key]["status"], "log_error")
+            self.assertIn("紀錄壞過", items[key]["detail"])
+            self.assertIn("bands.20261214.bad", items[key]["detail"])
 
         moved = self.paths["bands"].parent / "handled" / "bands.20261214.bad"
         moved.parent.mkdir(parents=True, exist_ok=True)
         bad_file.rename(moved)
-        self.assertEqual(self.items()["band-check"]["status"], "ok")
+        items = self.items()
+        self.assertEqual(items["band-check"]["status"], "ok")
+        self.assertEqual(items["band-check-archive"]["status"], "ok")
 
         unrelated = self.paths["bands"].parent / "bands.bad"
         write(unrelated, "ignored")
-        self.assertEqual(self.items()["band-check"]["status"], "ok")
+        items = self.items()
+        self.assertEqual(items["band-check"]["status"], "ok")
+        self.assertEqual(items["band-check-archive"]["status"], "ok")
 
         real_scandir = os.scandir
 
@@ -1932,11 +2190,12 @@ class ProdCheckTests(unittest.TestCase):
             return real_scandir(path)
 
         with patch.object(check.os, "scandir", side_effect=fail_scandir):
-            res = self.items()["band-check"]
-        self.assertEqual(res["status"], "log_error")
-        self.assertIn("查不了 .bad 檔", res["detail"])
+            items = self.items()
+        for key in ("band-check", "band-check-archive"):
+            self.assertEqual(items[key]["status"], "log_error")
+            self.assertIn("查不了 .bad 檔", items[key]["detail"])
 
-    def test_band_check_corrupt_or_unreadable_handled_json(self):
+    def test_band_check_corrupt_or_unreadable_handled_json_alerts_both(self):
         bundle, other = check.BANDS_EXPECTED_BUNDLES
         handled = self.paths["bands_handled"]
         self._write_bands({
@@ -1953,10 +2212,11 @@ class ProdCheckTests(unittest.TestCase):
         ):
             with self.subTest(content=content):
                 write(handled, content)
-                res = self.items()["band-check"]
-                self.assertEqual(res["status"], "log_error")
-                self.assertIn("處理紀錄讀不懂", res["detail"])
-                self.assertIn("b1", res["detail"])
+                items = self.items()
+                for key in ("band-check", "band-check-archive"):
+                    self.assertEqual(items[key]["status"], "log_error")
+                    self.assertIn("處理紀錄讀不懂", items[key]["detail"])
+                self.assertIn("b1", items["band-check"]["detail"])
 
         # Raw surrogate UTF-8 bytes or escaped lone surrogate in a note still count as handled.
         handled.write_bytes(
@@ -1967,31 +2227,34 @@ class ProdCheckTests(unittest.TestCase):
         write(handled, '{"schema":"jcv.bands-handled/v1","bundles":{"' + bundle + '":{"b1":"\\ud800"}}}')
         self.assertEqual(self.items()["band-check"]["status"], "ok")
 
-        # Symlink at bands-handled.json -> treated as unreadable.
+        # Symlink at bands-handled.json -> treated as unreadable on both cells.
         handled.unlink()
         target = self.root / "real-handled.json"
         write(target, {"schema": "jcv.bands-handled/v1", "bundles": {bundle: {"b1": "done"}}})
         handled.symlink_to(target)
-        res = self.items()["band-check"]
-        self.assertEqual(res["status"], "log_error")
-        self.assertIn("處理紀錄讀不懂", res["detail"])
+        items = self.items()
+        for key in ("band-check", "band-check-archive"):
+            self.assertEqual(items[key]["status"], "log_error")
+            self.assertIn("處理紀錄讀不懂", items[key]["detail"])
 
-        # Directory at bands-handled.json -> treated as unreadable.
+        # Directory at bands-handled.json -> treated as unreadable on both cells.
         handled.unlink()
         handled.mkdir()
-        res = self.items()["band-check"]
-        self.assertEqual(res["status"], "log_error")
-        self.assertIn("處理紀錄讀不懂", res["detail"])
+        items = self.items()
+        for key in ("band-check", "band-check-archive"):
+            self.assertEqual(items[key]["status"], "log_error")
+            self.assertIn("處理紀錄讀不懂", items[key]["detail"])
         handled.rmdir()
 
-        # Unreadable permissions -> treated as unreadable without raising.
+        # Unreadable permissions -> treated as unreadable without raising on both cells.
         write(handled, {"schema": "jcv.bands-handled/v1", "bundles": {bundle: {"b1": "done"}}})
         handled.chmod(0o000)
         self.addCleanup(handled.chmod, 0o644)
-        res = self.items()["band-check"]
-        self.assertEqual(res["status"], "log_error")
-        self.assertIn("處理紀錄讀不懂", res["detail"])
-        self.assertIn("b1", res["detail"])
+        items = self.items()
+        for key in ("band-check", "band-check-archive"):
+            self.assertEqual(items[key]["status"], "log_error")
+            self.assertIn("處理紀錄讀不懂", items[key]["detail"])
+        self.assertIn("b1", items["band-check"]["detail"])
 
     def test_band_check_noon_boundary_multi_bundle_and_null_day(self):
         bundle1, bundle2 = check.BANDS_EXPECTED_BUNDLES
@@ -2001,74 +2264,81 @@ class ProdCheckTests(unittest.TestCase):
         })
 
         before_noon = datetime.fromisoformat("2026-12-14T11:59:59+08:00")
-        res = self.items(before_noon)["band-check"]
-        self.assertEqual(res["status"], "ok")
-        self.assertEqual(res["expected"], "2026-12-13T07:00:00+08:00")
-        self.assertEqual(res["latest"], "2026-12-13T07:00:00+08:00")
+        items = self.items(before_noon)
+        for key in ("band-check", "band-check-archive"):
+            self.assertEqual(items[key]["status"], "ok")
+            self.assertEqual(items[key]["expected"], "2026-12-13T07:00:00+08:00")
+            self.assertEqual(items[key]["latest"], "2026-12-13T07:00:00+08:00")
 
         at_noon = datetime.fromisoformat("2026-12-14T12:00:00+08:00")
-        res = self.items(at_noon)["band-check"]
-        self.assertEqual(res["status"], "stale")
-        self.assertEqual(res["expected"], "2026-12-14T07:00:00+08:00")
-        self.assertEqual(res["latest"], "2026-12-13T07:00:00+08:00")
-        self.assertIn("JCV-Projects", res["detail"])
-        self.assertIn("2026-12-13", res["detail"])
+        items = self.items(at_noon)
+        for key, lbl in (("band-check", "JCV-Projects"), ("band-check-archive", "JCV-Archive")):
+            self.assertEqual(items[key]["status"], "stale")
+            self.assertEqual(items[key]["expected"], "2026-12-14T07:00:00+08:00")
+            self.assertEqual(items[key]["latest"], "2026-12-13T07:00:00+08:00")
+            self.assertIn(lbl, items[key]["detail"])
+            self.assertIn("2026-12-13", items[key]["detail"])
 
-        # Two bundles: one today, one yesterday at 12:00.
+        # Two bundles: projects today (ok), archive yesterday (stale) at 12:00.
         self._write_bands({
             bundle1: self._bundle_entry(day="2026-12-14"),
             bundle2: self._bundle_entry(day="2026-12-13"),
         })
-        res = self.items(at_noon)["band-check"]
-        self.assertEqual(res["status"], "stale")
-        self.assertEqual(res["latest"], "2026-12-13T07:00:00+08:00")
-        self.assertIn("JCV-Archive", res["detail"])
-        self.assertIn("2026-12-13", res["detail"])
-        self.assertNotIn("JCV-Projects", res["detail"])
+        items = self.items(at_noon)
+        self.assertEqual(items["band-check"]["status"], "ok")
+        self.assertEqual(items["band-check-archive"]["status"], "stale")
+        self.assertEqual(items["band-check-archive"]["latest"], "2026-12-13T07:00:00+08:00")
+        self.assertIn("JCV-Archive", items["band-check-archive"]["detail"])
+        self.assertIn("2026-12-13", items["band-check-archive"]["detail"])
 
         # day is null (single and mixed).
         self._write_bands({
             bundle1: self._bundle_entry(day=None),
             bundle2: self._bundle_entry(day=None),
         })
-        res = self.items(at_noon)["band-check"]
-        self.assertEqual(res["status"], "stale")
-        self.assertIsNone(res["latest"])
-        self.assertIn("JCV-Projects", res["detail"])
-        self.assertIn("尚未查成", res["detail"])
+        items = self.items(at_noon)
+        for key, lbl in (("band-check", "JCV-Projects"), ("band-check-archive", "JCV-Archive")):
+            self.assertEqual(items[key]["status"], "stale")
+            self.assertIsNone(items[key]["latest"])
+            self.assertIn(lbl, items[key]["detail"])
+            self.assertIn("尚未查成", items[key]["detail"])
 
         self._write_bands({
             bundle1: self._bundle_entry(day="2026-12-14"),
             bundle2: self._bundle_entry(day=None),
         })
-        res = self.items(at_noon)["band-check"]
-        self.assertEqual(res["status"], "stale")
-        self.assertIsNone(res["latest"])
-        self.assertIn("JCV-Archive", res["detail"])
+        items = self.items(at_noon)
+        self.assertEqual(items["band-check"]["status"], "ok")
+        self.assertEqual(items["band-check-archive"]["status"], "stale")
+        self.assertIsNone(items["band-check-archive"]["latest"])
+        self.assertIn("JCV-Archive", items["band-check-archive"]["detail"])
 
-        # Combined bad band and stale -> log_error with both details.
+        # Combined bad band and stale on projects -> projects log_error, archive ok.
         self._write_bands({
             bundle1: self._bundle_entry(bad=["b9"], day="2026-12-12"),
             bundle2: self._bundle_entry(day="2026-12-14"),
         })
-        res = self.items(at_noon)["band-check"]
+        items = self.items(at_noon)
+        res = items["band-check"]
         self.assertEqual(res["status"], "log_error")
-        self.assertIn("b9", res["detail"])
+        self.assertIn("新出現 1 段（b9）", res["detail"])
         self.assertIn("叫 t8", res["detail"])
         self.assertIn("太久沒查成", res["detail"])
         self.assertIn("JCV-Projects", res["detail"])
         self.assertIn("2026-12-12", res["detail"])
+        self.assertEqual(items["band-check-archive"]["status"], "ok")
 
-    def test_band_check_empty_cases_and_other_items_unaffected(self):
-        before = {k: v["status"] for k, v in self.items().items() if k != "band-check"}
+    def test_band_check_empty_cases_affect_both_and_other_items_unaffected(self):
+        before = {k: v["status"] for k, v in self.items().items() if k not in ("band-check", "band-check-archive")}
         bands = self.paths["bands"]
         bundle = "/Volumes/Backup/alpha.sparsebundle"
 
         def assert_empty():
             after = self.items()
             self.assertEqual(after["band-check"]["status"], "empty")
+            self.assertEqual(after["band-check-archive"]["status"], "empty")
             self.assertEqual(
-                {k: v["status"] for k, v in after.items() if k != "band-check"},
+                {k: v["status"] for k, v in after.items() if k not in ("band-check", "band-check-archive")},
                 before,
             )
 
@@ -2121,27 +2391,40 @@ class ProdCheckTests(unittest.TestCase):
         write(self.paths["bands"].parent / "bands.1798200000123456789.bad", "{broken")
         write(self.paths["bands"].parent / "bands.1798200000999999999.bad", "{broken")
         write(self.paths["bands_handled"], "{broken")
-        res = self.items()["band-check"]
-        self.assertEqual(res["status"], "log_error")
-        self.assertLessEqual(len(res["detail"]), 200)
-        for token in (
-            "JCV-Archive", "JCV-Projects", "10b5", "20a1", "叫 t8",
-            "紀錄壞過", "bands.1798200000999999999.bad", "等2檔",
-            "處理紀錄讀不懂", "太久沒查成", "2026-12-12", "2026-12-13",
+        items = self.items()
+        proj = items["band-check"]
+        arch = items["band-check-archive"]
+        for res, lbl, band_tok, date_tok in (
+            (proj, "JCV-Projects", "20a1", "2026-12-13"),
+            (arch, "JCV-Archive", "10b5", "2026-12-12"),
         ):
-            self.assertIn(token, res["detail"], token)
+            self.assertEqual(res["status"], "log_error")
+            self.assertLessEqual(len(res["detail"]), 200)
+            for token in (
+                lbl, band_tok, "新出現 5 段", "叫 t8",
+                "紀錄壞過", "bands.1798200000999999999.bad", "等2檔",
+                "處理紀錄讀不懂", "太久沒查成", date_tok,
+            ):
+                self.assertIn(token, res["detail"], token)
 
     def test_band_check_cli_survives_surrogate_in_bad_and_bad_filename(self):
-        bundle = "/Volumes/Backup/alpha.sparsebundle"
+        projects, archive = check.BANDS_EXPECTED_BUNDLES
         write(
             self.paths["bands"],
-            '{"schema":"jcv.prod-watch-bands/v2","bundles":{"' + bundle + '":{"seen":[],"bad":["\\ud800"],"told":[],"day":"2026-12-14","error_day":null}}}',
+            '{"schema":"jcv.prod-watch-bands/v2","bundles":{'
+            '"' + projects + '":{"seen":[],"bad":["\\ud800"],"told":[],"day":"2026-12-14","error_day":null},'
+            '"' + archive + '":{"seen":[],"bad":[],"told":[],"day":"2026-12-14","error_day":null}'
+            '}}',
         )
         proc = self.cli()
         items = self.assert_contract(proc)
         self.assertEqual(items["band-check"]["status"], "log_error")
+        self.assertEqual(items["band-check-archive"]["status"], "ok")
 
-        self._write_bands({bundle: self._bundle_entry(day="2026-12-14")})
+        self._write_bands({
+            projects: self._bundle_entry(day="2026-12-14"),
+            archive: self._bundle_entry(day="2026-12-14"),
+        })
         fake_entry = SimpleNamespace(name="bands.\ud800.bad")
         real_scandir = os.scandir
 
@@ -2154,24 +2437,127 @@ class ProdCheckTests(unittest.TestCase):
 
         with patch.object(check.os, "scandir", side_effect=lambda p: _FakeScan() if Path(p) == self.paths["bands"].parent else real_scandir(p)):
             res = check.report(self.paths, NOW)["items"]
-            bc = next(i for i in res if i["id"] == "band-check")
-            self.assertEqual(bc["status"], "log_error")
-            json.dumps(bc, ensure_ascii=False).encode("utf-8")
+            for key in ("band-check", "band-check-archive"):
+                bc = next(i for i in res if i["id"] == key)
+                self.assertEqual(bc["status"], "log_error")
+                json.dumps(bc, ensure_ascii=False).encode("utf-8")
 
     def test_band_check_redacts_sensitive_names(self):
         projects, archive = check.BANDS_EXPECTED_BUNDLES
-        secret_bundle = "/Volumes/Backup/https://example.invalid/?token=sample.sparsebundle"
         secret_band = "https://example.invalid/?private=band"
         self._write_bands({
-            projects: self._bundle_entry(day="2026-12-14"),
-            archive: self._bundle_entry(day="2026-12-14"),
-            secret_bundle: self._bundle_entry(bad=[secret_band], day="2026-12-14"),
+            projects: self._bundle_entry(bad=[secret_band], day="2026-12-14"),
+            archive: self._bundle_entry(bad=[secret_band], day="2026-12-14"),
         })
         proc = self.cli()
         items = self.assert_contract(proc)
         self.assertEqual(items["band-check"]["status"], "log_error")
+        self.assertEqual(items["band-check-archive"]["status"], "log_error")
         self.assertNotIn(b"private", proc.stdout)
-        self.assertNotIn(b"token=sample", proc.stdout)
+
+    def test_item_truncation_marks_ellipsis_when_over_200(self):
+        exact = check.item("t", "測試", "ok", "字" * 200)
+        self.assertEqual(len(exact["detail"]), 200)
+        self.assertNotIn("…另有未顯示", exact["detail"])
+        over = check.item("t", "測試", "log_error", "字" * 201)
+        self.assertEqual(len(over["detail"]), 200)
+        self.assertTrue(over["detail"].endswith("…另有未顯示"))
+
+    def test_multi_problem_prefix_and_single_problem_unchanged(self):
+        # cd-puller: 1 problem unchanged; 2+ problems prefixed with "共 N 個問題：".
+        gate_sha = "d" * 40
+        write(self.paths["cd_state"], {
+            "repos": {"org/jcv-ops": {"last_completed_sha": SHA, "manual_gate_shas": {gate_sha: {"reason": "r"}}}},
+        })
+        self.cd_log({"at_utc": "2026-12-14T03:45:00Z", "ok": True,
+                     "repos": [{"repo": "org/jcv-ops", "sha": gate_sha, "status": "MANUAL_GATE"}]})
+        cd_one = self.items()["cd-puller"]
+        self.assertEqual(cd_one["status"], "log_error")
+        self.assertEqual(cd_one["detail"], "最新 2026-12-14T11:45:00+08:00，換版卡在閘門或封鎖 jcv-ops")
+        write(self.paths["cd_state"], {
+            "repos": {"org/jcv-ops": {"last_completed_sha": SHA, "manual_gate_shas": {gate_sha: {"reason": "r"}}}},
+            "components": {"prod-watch": {"paused": True}},
+        })
+        cd_two = self.items()["cd-puller"]
+        self.assertEqual(cd_two["status"], "log_error")
+        self.assertTrue(cd_two["detail"].startswith("最新 2026-12-14T11:45:00+08:00，共 2 個問題："))
+        # cd-puller: stale + cd_err -> 2 problems.
+        write(self.paths["cd_state"], {"repos": {"org/jcv-ops": {"last_completed_sha": SHA}}})
+        self.cd_log({"at_utc": "2026-12-14T02:00:00Z", "ok": True, "repos": []})
+        write(self.paths["cd_err"], "err")
+        cd_stale_err = self.items()["cd-puller"]
+        self.assertEqual(cd_stale_err["status"], "stale")
+        self.assertTrue(cd_stale_err["detail"].startswith("最新 2026-12-14T10:00:00+08:00，共 2 個問題："))
+        write(self.paths["cd_err"], "")
+
+        # manual-installs: 1 problem unchanged; 2 problems prefixed.
+        write(self.paths["installed-tool-cache"] / "tool-cache.zsh", "changed")
+        mi_one = self.manual()
+        self.assertEqual(mi_one["status"], "stale")
+        self.assertTrue(mi_one["detail"].startswith("內容不同：tool-cache"))
+        write(self.paths["installed-worker-tmpdir"] / "worker-tmpdir.zsh", "changed")
+        mi_two = self.manual()
+        self.assertEqual(mi_two["status"], "stale")
+        self.assertTrue(mi_two["detail"].startswith("共 2 個問題："))
+
+        # prod-schedule-paths: 1 violation unchanged; 2+ prefixed.
+        la = self.paths["launch_agents"]
+        (la / "bad1.plist").write_bytes(plistlib.dumps({
+            "Label": "local.jcv.bad1",
+            "ProgramArguments": ["/usr/bin/python3", "/Volumes/JCV-Projects/app/a.py"],
+        }))
+        sp_one = check.prod_schedule_paths_check(la)
+        self.assertEqual(sp_one["status"], "log_error")
+        self.assertTrue(sp_one["detail"].startswith("正式排程指向開發目錄：local.jcv.bad1"))
+        (la / "broken.plist").write_bytes(b"<broken")
+        sp_two = check.prod_schedule_paths_check(la)
+        self.assertEqual(sp_two["status"], "log_error")
+        self.assertTrue(sp_two["detail"].startswith("共 2 個問題："))
+
+        # drive-backup: 2 failed packages -> "共 2 個問題：".
+        rec = self.root / "mp-db.json"
+        mp_la = self.root / "mp-la"
+        mp_la.mkdir()
+        write(rec, {
+            "finished_at": NOW.isoformat(),
+            "ok": False,
+            "packages": [{"name": "p1", "ok": False}, {"name": "p2", "ok": False}],
+        })
+        db_two = check.drive_backup_check(rec, mp_la, NOW)
+        self.assertEqual(db_two["status"], "log_error")
+        self.assertIn("共 2 個問題：", db_two["detail"])
+
+        # drive-backup-pd: over_limit + skipped -> "共 2 個問題："; stale + over_limit + skipped -> "共 3 個問題：".
+        write(rec, {
+            "finished_at": NOW.isoformat(),
+            "ok": True,
+            "backup_count": 61,
+            "notify_over_backups": 60,
+            "over_limit": True,
+            "packages": [{"name": "p1", "ok": True, "skipped_secrets": [{"path": "a"}], "skipped_large": []}],
+        })
+        pd_two = check.drive_backup_check(rec, mp_la, NOW, key="drive-backup-pd", name="PD 每日雲端備份",
+                                          plist_name=check.DRIVE_BACKUP_PD_PLIST,
+                                          max_age=check.DRIVE_BACKUP_PD_MAX_AGE,
+                                          running_max_age=check.DRIVE_BACKUP_PD_RUNNING_MAX_AGE,
+                                          check_daily_extras=True)
+        self.assertEqual(pd_two["status"], "log_error")
+        self.assertTrue(pd_two["detail"].startswith(f"最新 {NOW.isoformat()}，共 2 個問題："))
+        write(rec, {
+            "finished_at": (NOW - timedelta(hours=27)).isoformat(),
+            "ok": True,
+            "backup_count": 61,
+            "notify_over_backups": 60,
+            "over_limit": True,
+            "packages": [{"name": "p1", "ok": True, "skipped_secrets": [{"path": "a"}], "skipped_large": []}],
+        })
+        pd_three = check.drive_backup_check(rec, mp_la, NOW, key="drive-backup-pd", name="PD 每日雲端備份",
+                                            plist_name=check.DRIVE_BACKUP_PD_PLIST,
+                                            max_age=check.DRIVE_BACKUP_PD_MAX_AGE,
+                                            running_max_age=check.DRIVE_BACKUP_PD_RUNNING_MAX_AGE,
+                                            check_daily_extras=True)
+        self.assertEqual(pd_three["status"], "stale")
+        self.assertIn("共 3 個問題：", pd_three["detail"])
 
 
 if __name__ == "__main__":

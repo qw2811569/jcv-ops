@@ -42,6 +42,8 @@ PATHS = {
     "main-ci-red": str(ops_heartbeat.DIRECTORY / "main-ci-red.json"),
     "deploy-drift": str(ops_heartbeat.DIRECTORY / "deploy-drift.json"),
     "podcast_oauth": "~/.config/jcv/podcast-drive/oauth.json",
+    "podcast_batch_receipts": "~/.local/state/jcv-podcast/drive-feed/batch-receipts",
+    "podcast_drive_probe": "~/.local/state/jcv-podcast/drive-login-probe.json",
     "launch_agents": "~/Library/LaunchAgents",
     "drive_backup": "~/Library/Logs/jcv-drive-backup/last.json",
     "drive_backup_pd": "~/Library/Logs/jcv-drive-backup/pd-daily.json",
@@ -91,17 +93,21 @@ BANDS_SCHEMA = "jcv.prod-watch-bands/v2"
 BANDS_HANDLED_SCHEMA = "jcv.bands-handled/v1"
 BANDS_DAY_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 BANDS_BAD_FILE_RE = re.compile(r"bands\..+\.bad")
-BANDS_EXPECTED_BUNDLES = (
-    "/Volumes/T7 Shield/JCV-Projects.sparsebundle",
-    "/Volumes/T7 Shield/JCV-Archive.sparsebundle",
-)
+BANDS_PROJECTS_BUNDLE = "/Volumes/T7 Shield/JCV-Projects.sparsebundle"
+BANDS_ARCHIVE_BUNDLE = "/Volumes/T7 Shield/JCV-Archive.sparsebundle"
+BANDS_EXPECTED_BUNDLES = (BANDS_PROJECTS_BUNDLE, BANDS_ARCHIVE_BUNDLE)
+BANDS_UNRESOLVED_PREFIX = "未解決："
+DETAIL_LIMIT = 200
+DETAIL_TRUNCATED_SUFFIX = "…另有未顯示"
 PROGRAMS = {"podcast-login": "set_podcast_password.py", "ha-pending": "ha_pending.py"}
 AUDIO = "published.mp3"
 TAIPEI = timezone(timedelta(hours=8))
 HEARTBEAT = timedelta(minutes=45)
 RECEIPT_CLOCK_SKEW = timedelta(minutes=5)
-PODCAST_OAUTH_WARN_AGE = timedelta(days=5)
-PODCAST_OAUTH_EXPIRE_AGE = timedelta(days=7)
+PODCAST_DRIVE_LOGIN_MAX_AGE = timedelta(days=8)
+PODCAST_DRIVE_PROBE_SCHEMA = "jcv.drive-login-probe/v1"
+PODCAST_RECEIPT_MAX_FILES = 20
+PODCAST_RECEIPT_MAX_BYTES = 2 * 1024 * 1024
 PODCAST_OAUTH_FUTURE_SKEW = timedelta(minutes=5)
 SCHEDULE_PARSE_EXCEPTIONS = {
     "com.canva.availability-check-agent.plist": "第三方 Canva 桌面代理程式自帶非標準 plist，非 JCV 正式排程",
@@ -131,13 +137,19 @@ def iso(dt):
     return dt.isoformat() if dt else None
 
 
+def _prefix_problem_count(reason, count):
+    return f"共 {count} 個問題：{reason}" if count > 1 else reason
+
+
 def item(key, name, status, reason, latest=None, expected=None):
     detail = f"最新 {iso(latest)}，{reason}" if latest else reason
+    if len(detail) > DETAIL_LIMIT:
+        detail = detail[: DETAIL_LIMIT - len(DETAIL_TRUNCATED_SUFFIX)] + DETAIL_TRUNCATED_SUFFIX
     return {"id": key, "name": name, "status": status, "latest": iso(latest),
-            "expected": iso(expected), "detail": detail[:200]}
+            "expected": iso(expected), "detail": detail}
 
 
-def freshness(key, name, latest, expected, errors=(), *, stale_reason="", note=""):
+def freshness(key, name, latest, expected, errors=(), *, stale_reason="", note="", problem_count=None):
     if latest is None:
         status, reason = "empty", "缺少有效時間"
     elif latest < expected or stale_reason:
@@ -147,6 +159,8 @@ def freshness(key, name, latest, expected, errors=(), *, stale_reason="", note="
     else:
         status, reason = "ok", "時間符合要求"
     detail = "。".join(filter(None, (reason, *errors, note)))
+    if problem_count is not None and status != "ok":
+        detail = _prefix_problem_count(detail, problem_count)
     return item(key, name, status, detail, latest, expected)
 
 
@@ -273,7 +287,7 @@ def _safe_cd_name(name):
     return name if isinstance(name, str) and NAME_RE.fullmatch(name) else "未標明元件"
 
 
-def cd_state_errors(state, seen_shas, refused=None):
+def _cd_state_errors(state, seen_shas, refused=None):
     """Live gate, blocked-sha, paused-component, and refused-component conditions regardless of receipt age."""
     blocked = set()
     paused = set()
@@ -301,10 +315,14 @@ def cd_state_errors(state, seen_shas, refused=None):
         errors.append("換版元件暫停 " + "、".join(sorted(paused)))
     if refused:
         errors.append("換版被拒 " + "、".join(sorted(refused)))
-    return errors
+    return errors, len(blocked) + len(paused) + len(refused or ())
 
 
-def receipt_errors(directory, since, now, settled=None, completed=None, approved=None):
+def cd_state_errors(state, seen_shas, refused=None):
+    return _cd_state_errors(state, seen_shas, refused)[0]
+
+
+def _receipt_errors(directory, since, now, settled=None, completed=None, approved=None):
     latest = {}
     # Newest proof per repo that CD got past its gates. Later runs never take it back.
     passed = dict(settled or {})
@@ -352,7 +370,7 @@ def receipt_errors(directory, since, now, settled=None, completed=None, approved
                 if repo and not error:
                     passed[repo] = max(at, passed.get(repo, at))
     except OSError:
-        return ["無法讀取換版收據目錄"]
+        return ["無法讀取換版收據目錄"], 1
     for (repo, component), (at, error) in latest.items():
         if not error:
             continue
@@ -362,7 +380,13 @@ def receipt_errors(directory, since, now, settled=None, completed=None, approved
         # or no receipt at all when no component needs the new commit.
         elif repo not in passed or passed[repo] <= at:
             failed.add(repo.rsplit("/", 1)[-1])
-    return ["換版收據異常 " + "、".join(sorted(failed))] if failed else []
+    if not failed:
+        return [], 0
+    return ["換版收據異常 " + "、".join(sorted(failed))], len(failed)
+
+
+def receipt_errors(directory, since, now, settled=None, completed=None, approved=None):
+    return _receipt_errors(directory, since, now, settled, completed, approved)[0]
 
 
 def imap_check(path, now):
@@ -565,7 +589,9 @@ def manual_installs_check(paths, sha, *, approved=False, gated=False, ahead=Fals
             gate_note = "；main 有更新的版本還沒換完，也可能是先裝了"
         else:
             gate_note = ""
-        return item(key, name, "stale", f"{detail}。要和{label}一樣{gate_note}")
+        return item(key, name, "stale",
+                    _prefix_problem_count(f"{detail}。要和{label}一樣{gate_note}",
+                                          sum(len(found) for found in problems.values())))
     note = f"。{'、'.join(skipped)} 不適用（尚未安裝）" if skipped else ""
     return item(key, name, "ok", f"已比對 {compared} 個檔，與{label}相同{note}")
 
@@ -659,11 +685,26 @@ def hygiene_check(state, now):
                      now - timedelta(hours=13), errors, note=note)
 
 
-def podcast_drive_login_check(path, now):
+def _read_json_object_bounded(path, max_bytes):
+    info = regular(path)
+    if not info or info.st_size > max_bytes:
+        return None
+    try:
+        with path.open("rb") as stream:
+            raw = stream.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            return None
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError, RecursionError):
+        return None
+
+
+def podcast_drive_login_check(oauth_path, batch_receipts_dir, probe_path, now):
     key, name = "podcast-drive-login", "Podcast 雲端登入"
     # Metadata only: never open, read, or hash oauth.json.
     try:
-        info = path.lstat()
+        info = oauth_path.lstat()
     except FileNotFoundError:
         return item(key, name, "empty", "找不到 oauth.json（需重新登入）")
     except OSError:
@@ -671,25 +712,108 @@ def podcast_drive_login_check(path, now):
     if not stat.S_ISREG(info.st_mode):
         return item(key, name, "empty", "oauth.json 不是一般檔案（可能是捷徑或目錄）")
     try:
-        modified = datetime.fromtimestamp(info.st_mtime, TAIPEI)
+        oauth_mtime = datetime.fromtimestamp(info.st_mtime, TAIPEI)
     except (OSError, OverflowError, ValueError):
         return item(key, name, "empty", "無法解析 oauth.json 修改時間")
-    expires_at = modified + PODCAST_OAUTH_EXPIRE_AGE
-    expected = now - PODCAST_OAUTH_WARN_AGE
-    if modified > now + PODCAST_OAUTH_FUTURE_SKEW:
+    expected = now - PODCAST_DRIVE_LOGIN_MAX_AGE
+    if oauth_mtime > now + PODCAST_OAUTH_FUTURE_SKEW:
         return item(
             key, name, "log_error",
             "oauth.json 修改時間位於未來（超過 5 分鐘），請檢查時鐘或檔案",
-            modified, expected,
+            oauth_mtime, expected,
         )
-    if now - modified >= PODCAST_OAUTH_WARN_AGE:
-        verb = "已於" if now >= expires_at else "將於"
-        return item(
-            key, name, "stale",
-            f"登入已滿 5 天，{verb} {iso(expires_at)} 到期（台北時間），請重新登入",
-            modified, expected,
-        )
-    return item(key, name, "ok", f"未滿 5 天，將於 {iso(expires_at)} 到期", modified, expected)
+
+    candidates = []
+    subdir_scan_error = False
+    try:
+        with os.scandir(batch_receipts_dir) as ep_entries:
+            subdirs = [entry.path for entry in ep_entries if entry.is_dir(follow_symlinks=False)]
+    except FileNotFoundError:
+        return item(key, name, "empty", "找不到放料收據資料夾（batch-receipts）", None, expected)
+    except NotADirectoryError:
+        return item(key, name, "empty", "放料收據資料夾（batch-receipts）不是目錄", None, expected)
+    except OSError:
+        return item(key, name, "empty", "無法讀取放料收據資料夾（batch-receipts）", None, expected)
+
+    for subdir in subdirs:
+        try:
+            with os.scandir(subdir) as entries:
+                for entry in entries:
+                    if not entry.name.endswith(".json"):
+                        continue
+                    rpath = Path(entry.path)
+                    rinfo = regular(rpath)
+                    if rinfo:
+                        candidates.append((rinfo.st_mtime, str(rpath), rpath, rinfo.st_size))
+        except OSError:
+            subdir_scan_error = True
+
+    candidates.sort(key=lambda row: (row[0], row[1]), reverse=True)
+    receipt_latest = None
+    for _, _, rpath, size in candidates[:PODCAST_RECEIPT_MAX_FILES]:
+        if size > PODCAST_RECEIPT_MAX_BYTES:
+            continue
+        doc = _read_json_object_bounded(rpath, PODCAST_RECEIPT_MAX_BYTES)
+        if not doc:
+            continue
+        schema = doc.get("schema")
+        listing = doc.get("listing")
+        if not isinstance(schema, str) or not schema.strip():
+            continue
+        if doc.get("mode") != "live" or not isinstance(listing, dict):
+            continue
+        if listing.get("source") != "drive-api":
+            continue
+        direct_files = listing.get("direct_files")
+        if type(direct_files) is not int or direct_files <= 0:
+            continue
+        at = parse_time(doc.get("checked_at_utc"))
+        if at is None or at > now + PODCAST_OAUTH_FUTURE_SKEW:
+            continue
+        if receipt_latest is None or at > receipt_latest:
+            receipt_latest = at
+
+    if receipt_latest is None and subdir_scan_error:
+        return item(key, name, "empty", "無法讀取放料收據資料夾（batch-receipts）", None, expected)
+
+    probe_event = None
+    pdoc = _read_json_object_bounded(probe_path, PODCAST_RECEIPT_MAX_BYTES)
+    if pdoc and pdoc.get("schema") == PODCAST_DRIVE_PROBE_SCHEMA and type(pdoc.get("ok")) is bool:
+        raw_reason = pdoc.get("reason")
+        pat = parse_time(pdoc.get("checked_at_utc"))
+        if (
+            pat is not None
+            and pat <= now + PODCAST_OAUTH_FUTURE_SKEW
+            and (raw_reason is None or isinstance(raw_reason, str))
+        ):
+            probe_event = (pat, pdoc["ok"], safe_summary(raw_reason) if isinstance(raw_reason, str) else "")
+
+    event = None
+    if probe_event is not None and receipt_latest is not None:
+        if probe_event[0] > receipt_latest or (probe_event[0] == receipt_latest and not probe_event[1]):
+            event = probe_event
+        else:
+            event = (receipt_latest, True, "")
+    elif probe_event is not None:
+        event = probe_event
+    elif receipt_latest is not None:
+        event = (receipt_latest, True, "")
+
+    if event is None:
+        return item(key, name, "stale", "超過 8 天沒有任何真的連上紀錄", None, expected)
+
+    event_at, event_ok, event_reason = event
+    relogin_note = "；登入檔之後換過，還沒連過" if oauth_mtime > event_at else ""
+    if not event_ok:
+        msg = f"雲端登入探測失敗：{event_reason}" if event_reason else "雲端登入探測失敗"
+        return item(key, name, "log_error", msg + relogin_note, event_at, expected)
+    if event_at >= expected:
+        return item(key, name, "ok", f"最近一次真的連上：{iso(event_at)}{relogin_note}", event_at, expected)
+    return item(
+        key, name, "stale",
+        f"超過 8 天未真的連上（最近一次真的連上：{iso(event_at)}）{relogin_note}",
+        event_at, expected,
+    )
 
 
 def _normalize_schedule_path(raw):
@@ -846,7 +970,7 @@ def prod_schedule_paths_check(launch_agents):
             parts.append("正式排程指向開發目錄：" + "、".join(violations))
         if parse_errors:
             parts.extend(parse_errors)
-        return item(key, name, "log_error", "；".join(parts))
+        return item(key, name, "log_error", _prefix_problem_count("；".join(parts), len(violations) + len(parse_errors)))
     note = f"（略過 {skipped_parse} 份已知例外）" if skipped_parse else ""
     return item(key, name, "ok", f"已檢查 {checked} 份排程 plist{note}，無指向開發目錄")
 
@@ -913,7 +1037,8 @@ def drive_backup_check(
             detail += "：" + safe_summary(data["error"])[:80]
         if at < expected:
             detail += f"，且超過 {max_age_label}（應於 {iso(expected)} 後）"
-        return item(key, name, "log_error", detail, at, expected)
+        problem_count = (len(failed) if failed else 1) + (1 if at < expected else 0)
+        return item(key, name, "log_error", _prefix_problem_count(detail, problem_count), at, expected)
     raw_count = data.get("backup_count")
     has_count = "backup_count" in data
     valid_count = raw_count if check_daily_extras and type(raw_count) is int and raw_count >= 0 else None
@@ -943,9 +1068,9 @@ def drive_backup_check(
             parts.extend(issues)
         elif valid_count is not None:
             parts.append(f"已留 {valid_count} 份")
-        return item(key, name, "stale", "；".join(parts), at, expected)
+        return item(key, name, "stale", _prefix_problem_count("；".join(parts), 1 + len(issues)), at, expected)
     if issues:
-        return item(key, name, "log_error", "備份成功，但" + "；".join(issues), at, expected)
+        return item(key, name, "log_error", _prefix_problem_count("備份成功，但" + "；".join(issues), len(issues)), at, expected)
     msg = f"最近一次備份成功，已留 {valid_count} 份" if valid_count is not None else "最近一次備份成功"
     return item(key, name, "ok", msg, at, expected)
 
@@ -965,38 +1090,59 @@ def produce_check_errors(watch):
     return errors
 
 
-def band_check(bands_path, handled_path, now):
-    key, name = "band-check", "外接碟新段檢查"
+def _bundle_label(bundle_path):
+    base = os.path.basename(bundle_path.rstrip("/")) or bundle_path
+    if base.endswith(".sparsebundle") and len(base) > len(".sparsebundle"):
+        base = base[: -len(".sparsebundle")]
+    return safe_summary(base)
+
+
+def _format_band_list(bands):
+    shown = ",".join(safe_summary(b) for b in bands[:3])
+    return f"{shown}{'等' if len(bands) > 3 else ''}"
+
+
+def _load_bands_state(bands_path, handled_path, now):
     now_tp = now.astimezone(TAIPEI)
     expected_date = now_tp.date() if now_tp.hour >= 12 else now_tp.date() - timedelta(days=1)
     expected = datetime(expected_date.year, expected_date.month, expected_date.day, 7, 0, tzinfo=TAIPEI)
+    empty = lambda reason: {
+        "expected_date": expected_date,
+        "expected": expected,
+        "empty_reason": reason,
+        "parsed_bundles": {},
+        "handled_bundles": {},
+        "handled_error": False,
+        "bad_files": [],
+        "scan_error": False,
+    }
     try:
         bands_path.lstat()
     except FileNotFoundError:
-        return item(key, name, "empty", "找不到 bands.json", None, expected)
+        return empty("找不到 bands.json")
     except OSError:
-        return item(key, name, "empty", "無法讀取 bands.json", None, expected)
+        return empty("無法讀取 bands.json")
     if not regular(bands_path):
-        return item(key, name, "empty", "bands.json 不是一般檔案", None, expected)
+        return empty("bands.json 不是一般檔案")
     data = read_object(bands_path)
     if not data:
-        return item(key, name, "empty", "bands.json 為空、無法讀取或不是 JSON 物件", None, expected)
+        return empty("bands.json 為空、無法讀取或不是 JSON 物件")
     if data.get("schema") != BANDS_SCHEMA:
-        return item(key, name, "empty", "bands.json schema 不對", None, expected)
+        return empty("bands.json schema 不對")
     bundles = data.get("bundles")
     if not isinstance(bundles, dict):
-        return item(key, name, "empty", "bands.json 格式不對（bundles 不是物件）", None, expected)
+        return empty("bands.json 格式不對（bundles 不是物件）")
     if not bundles:
-        return item(key, name, "empty", "bands.json 的 bundles 是空的", None, expected)
+        return empty("bands.json 的 bundles 是空的")
 
-    parsed_bundles = []
+    parsed_bundles = {}
     for bundle_path in sorted(bundles):
         entry = bundles[bundle_path]
         if not isinstance(bundle_path, str) or not bundle_path.strip() or not isinstance(entry, dict):
-            return item(key, name, "empty", "bands.json 格式不對（bundle 無效）", None, expected)
+            return empty("bands.json 格式不對（bundle 無效）")
         bad = entry.get("bad")
         if not isinstance(bad, list) or not all(isinstance(b, str) and b.strip() for b in bad):
-            return item(key, name, "empty", "bands.json 格式不對（bad 不是清單）", None, expected)
+            return empty("bands.json 格式不對（bad 不是清單）")
         raw_day = entry.get("day")
         if raw_day is None:
             parsed_day = None
@@ -1004,10 +1150,10 @@ def band_check(bands_path, handled_path, now):
             try:
                 parsed_day = datetime.strptime(raw_day, "%Y-%m-%d").date()
             except ValueError:
-                return item(key, name, "empty", "bands.json 格式不對（day 日期無效）", None, expected)
+                return empty("bands.json 格式不對（day 日期無效）")
         else:
-            return item(key, name, "empty", "bands.json 格式不對（day 格式不對）", None, expected)
-        parsed_bundles.append((bundle_path, bad, parsed_day))
+            return empty("bands.json 格式不對（day 格式不對）")
+        parsed_bundles[bundle_path] = (bad, parsed_day)
 
     handled_bundles, handled_error = {}, False
     try:
@@ -1032,33 +1178,6 @@ def band_check(bands_path, handled_path, now):
         else:
             handled_bundles = hb
 
-    def _label(p):
-        base = os.path.basename(p.rstrip("/")) or p
-        if base.endswith(".sparsebundle") and len(base) > len(".sparsebundle"):
-            base = base[: -len(".sparsebundle")]
-        return safe_summary(base)
-
-    bad_parts, stale_parts, days, has_null_day = [], [], [], False
-    for bundle_path, bad, parsed_day in parsed_bundles:
-        label = _label(bundle_path)
-        hmap = handled_bundles.get(bundle_path, {})
-        unhandled = [b for b in dict.fromkeys(bad) if not (isinstance(hmap.get(b), str) and hmap.get(b).strip())]
-        if unhandled:
-            shown = ",".join(safe_summary(b) for b in unhandled[:3])
-            bad_parts.append(f"{label}壞{len(unhandled)}段({shown}{'等' if len(unhandled) > 3 else ''})")
-        if parsed_day is None:
-            has_null_day = True
-            stale_parts.append(f"{label} 尚未查成")
-        else:
-            days.append(parsed_day)
-            if parsed_day < expected_date:
-                stale_parts.append(f"{label} {parsed_day.isoformat()}")
-    for expected_bundle in sorted(BANDS_EXPECTED_BUNDLES):
-        if expected_bundle not in bundles:
-            has_null_day = True
-            stale_parts.append(f"{_label(expected_bundle)} 沒有紀錄")
-
-    latest = datetime(min(days).year, min(days).month, min(days).day, 7, 0, tzinfo=TAIPEI) if (not has_null_day and days) else None
     bad_files, scan_error = [], False
     try:
         with os.scandir(bands_path.parent) as entries:
@@ -1066,22 +1185,89 @@ def band_check(bands_path, handled_path, now):
     except OSError:
         scan_error = True
 
+    return {
+        "expected_date": expected_date,
+        "expected": expected,
+        "empty_reason": None,
+        "parsed_bundles": parsed_bundles,
+        "handled_bundles": handled_bundles,
+        "handled_error": handled_error,
+        "bad_files": bad_files,
+        "scan_error": scan_error,
+    }
+
+
+def band_check(
+    bands_path,
+    handled_path,
+    now,
+    *,
+    key="band-check",
+    name="外接碟檢查：正式碟",
+    bundle=BANDS_PROJECTS_BUNDLE,
+    _state=None,
+):
+    state = _load_bands_state(bands_path, handled_path, now) if _state is None else _state
+    expected = state["expected"]
+    expected_date = state["expected_date"]
+    if state["empty_reason"]:
+        return item(key, name, "empty", state["empty_reason"], None, expected)
+
+    label = _bundle_label(bundle)
+    new_bad, unresolved_bad = [], []
+    latest, stale_msg = None, ""
+    if bundle not in state["parsed_bundles"]:
+        stale_msg = f"太久沒查成：{label} 沒有紀錄"
+    else:
+        bad, parsed_day = state["parsed_bundles"][bundle]
+        hmap = state["handled_bundles"].get(bundle, {})
+        for band_name in dict.fromkeys(bad):
+            note = hmap.get(band_name)
+            if not isinstance(note, str) or not note.strip():
+                new_bad.append(band_name)
+            elif note.strip().startswith(BANDS_UNRESOLVED_PREFIX):
+                unresolved_bad.append(band_name)
+        if parsed_day is None:
+            stale_msg = f"太久沒查成：{label} 尚未查成"
+        else:
+            latest = datetime(parsed_day.year, parsed_day.month, parsed_day.day, 7, 0, tzinfo=TAIPEI)
+            if parsed_day < expected_date:
+                stale_msg = f"太久沒查成：{label} {parsed_day.isoformat()}"
+
     errors = []
-    if bad_parts:
-        errors.append("；".join(bad_parts) + "，叫 t8")
+    if new_bad:
+        msg = f"新出現 {len(new_bad)} 段（{_format_band_list(new_bad)}）"
+        if unresolved_bad:
+            msg += f"，另有 {len(unresolved_bad)} 段已知、等處理"
+        msg += "，叫 t8"
+        errors.append(msg)
+    bad_files = state["bad_files"]
     if bad_files:
         more = f"等{len(bad_files)}檔" if len(bad_files) > 1 else ""
         errors.append(f"紀錄壞過，從{safe_summary(bad_files[-1])}{more}對回")
-    if scan_error:
+    if state["scan_error"]:
         errors.append("查不了 .bad 檔")
-    if handled_error:
+    if state["handled_error"]:
         errors.append("處理紀錄讀不懂")
-    stale_msg = "太久沒查成：" + "、".join(stale_parts) if stale_parts else ""
-    parts = errors + ([stale_msg] if stale_msg else [])
-    status = "log_error" if errors else ("stale" if stale_msg else "ok")
-    reason = "；".join(parts) if parts else f"已檢查 {len(parsed_bundles)} 個 bundle，無未處理壞段"
+    unresolved_msg = (
+        f"{len(unresolved_bad)} 段已知、等處理（{_format_band_list(unresolved_bad)}）"
+        if (not new_bad and unresolved_bad) else ""
+    )
+    parts = errors + ([unresolved_msg] if unresolved_msg else []) + ([stale_msg] if stale_msg else [])
+    status = "log_error" if errors else ("stale" if (unresolved_msg or stale_msg) else "ok")
+    reason = "；".join(parts) if parts else f"{label} 已檢查，無未處理壞段"
     reason = reason.encode("utf-8", "replace").decode("utf-8")
     return item(key, name, status, reason, latest, expected)
+
+
+def band_checks(bands_path, handled_path, now):
+    state = _load_bands_state(bands_path, handled_path, now)
+    return [
+        band_check(bands_path, handled_path, now, key="band-check", name="外接碟檢查：正式碟",
+                   bundle=BANDS_PROJECTS_BUNDLE, _state=state),
+        band_check(bands_path, handled_path, now, key="band-check-archive", name="外接碟檢查：封存碟",
+                   bundle=BANDS_ARCHIVE_BUNDLE, _state=state),
+    ]
 
 
 def report(paths, now):
@@ -1093,13 +1279,19 @@ def report(paths, now):
     cd_state = read_object(paths["cd_state"])
     sha = completed_sha(cd_state)
     target_sha, use_approved, gated, ahead = manual_install_target(cd_state, seen_shas)
+    cd_latest = parse_time(cd.get("at_utc"))
+    cd_stale_reason = "" if cd.get("ok") is True else "最後一輪未成功"
+    cd_state_errs, cd_state_count = _cd_state_errors(cd_state, seen_shas, refused)
+    cd_rcpt_errs, cd_rcpt_count = _receipt_errors(
+        paths["receipts"], since, now, settled, completed_shas(cd_state), approved_gate_shas(cd_state)
+    )
+    cd_err_log = recent_error(paths["cd_err"], since)
+    cd_base_problem = 1 if (cd_latest is None or cd_latest < now - HEARTBEAT or cd_stale_reason) else 0
+    cd_problem_count = cd_base_problem + cd_state_count + cd_rcpt_count + len(cd_err_log)
     items = [
-        freshness("cd-puller", "自動換版", parse_time(cd.get("at_utc")), now - HEARTBEAT,
-                  cd_state_errors(cd_state, seen_shas, refused)
-                  + receipt_errors(paths["receipts"], since, now, settled,
-                                   completed_shas(cd_state), approved_gate_shas(cd_state))
-                  + recent_error(paths["cd_err"], since),
-                  stale_reason="" if cd.get("ok") is True else "最後一輪未成功"),
+        freshness("cd-puller", "自動換版", cd_latest, now - HEARTBEAT,
+                  cd_state_errs + cd_rcpt_errs + cd_err_log,
+                  stale_reason=cd_stale_reason, problem_count=cd_problem_count),
         freshness("prod-watch", "內碟巡檢與告警通知", parse_time(watch.get("at_utc")), now - HEARTBEAT,
                   recent_error(paths["watch_err"], since) + produce_check_errors(watch)),
         hygiene_check(hygiene, now),
@@ -1113,7 +1305,8 @@ def report(paths, now):
         transcript_check(paths["episodes"], paths["transcripts"], now),
         monitor_check("main-ci-red", "主分支 CI 紅燈監看", paths["main-ci-red"], now),
         monitor_check("deploy-drift", "正式版落後監看", paths["deploy-drift"], now),
-        podcast_drive_login_check(paths["podcast_oauth"], now),
+        podcast_drive_login_check(paths["podcast_oauth"], paths["podcast_batch_receipts"],
+                                  paths["podcast_drive_probe"], now),
         prod_schedule_paths_check(paths["launch_agents"]),
         drive_backup_check(paths["drive_backup"], paths["launch_agents"], now),
         drive_backup_check(
@@ -1128,7 +1321,7 @@ def report(paths, now):
             check_daily_extras=True,
         ),
         manual_installs_check(paths, target_sha, approved=use_approved, gated=gated, ahead=ahead),
-        band_check(paths["bands"], paths["bands_handled"], now),
+        *band_checks(paths["bands"], paths["bands_handled"], now),
     ]
     return {"schema": "jcv.prod-check/v1", "repo": "jcv-ops", "checked_at": iso(now), "items": items}
 
