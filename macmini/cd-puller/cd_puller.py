@@ -75,8 +75,11 @@ DEFAULT_GLOBAL_BLACKOUT_WINDOWS = (
 BUSY_EXIT_CODE = 75
 HUMAN_WAIT_EXIT_CODE = 76
 WAIT_NOTIFY_THRESHOLD_SEC = 3600
-CI_WAIT_POLL_INTERVAL_SEC = 300
+MAIN_CI_POLL_INTERVAL_SEC = 300
+CI_WAIT_POLL_INTERVAL_SEC = MAIN_CI_POLL_INTERVAL_SEC
+PR_CI_POLL_INTERVAL_SEC = 600
 PR_LOOKUP_RETRY_INTERVAL_SEC = 300
+PR_EMPTY_SETTLE_SEC = 15 * 60
 POST_DEPLOY_WATCH_INTERVAL_SEC = 300
 POST_DEPLOY_WATCH_MAX_SEC = 24 * 3600
 MAX_PENDING_NOTIFICATIONS = 20
@@ -84,23 +87,33 @@ MAX_COMMIT_SUBJECT_LINES = 5
 MAX_COMMIT_SUBJECT_LEN = 80
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _CHECK_RUN_CACHE_KEYS = ("id", "name", "status", "conclusion", "started_at", "completed_at")
+_REDACTED_MARKER = "[REDACTED]"
+_DANGLING_SECRET_PREFIX_RE = re.compile(
+    r"(?i)(?:(?<![A-Za-z0-9_])(?:Authorization[ \t]*:[ \t]*|Bearer[ \t]+)|/bot)$"
+)
 _SECRET_PATTERN_RES = (
     (re.compile(r"(?<![A-Za-z0-9_])gh[pousr]_[A-Za-z0-9_]{20,}(?![A-Za-z0-9_])"), "[REDACTED]"),
     (re.compile(r"(?<![A-Za-z0-9_])github_pat_[A-Za-z0-9_]{20,}(?![A-Za-z0-9_])"), "[REDACTED]"),
     (re.compile(r"(/bot)\d{6,12}:[A-Za-z0-9_-]{20,}"), r"\1[REDACTED]"),
     (re.compile(r"(?<![A-Za-z0-9_])\d{6,12}:AA[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])"), "[REDACTED]"),
     (re.compile(r"(?i)((?<![A-Za-z0-9_])Authorization[ \t]*:[ \t]*)(?:(?!(?:／|（另注意：))[^\r\n])+"), r"\1[REDACTED]"),
-    (re.compile(r"""(?i)((?<![A-Za-z0-9_])Bearer[ \t]+)(?:\[REDACTED\]|"[^"\r\n]+"|'[^'\r\n]+'|["'][^\s"',;)\]}／]+|[^\s"',;)\]}／]+)"""), r"\1[REDACTED]"),
+    (
+        re.compile(
+            r"""(?i)((?<![A-Za-z0-9_])Bearer[ \t]+)(?:\[REDACTED\]|"[^"\r\n]+"|'[^'\r\n]+'|["'][\x21\x23-\x26\x28\x2a-\x2b\x2d-\x3a\x3c-\x5c\x5e-\x7c\x7e]+|[\x21\x23-\x26\x28\x2a-\x2b\x2d-\x3a\x3c-\x5c\x5e-\x7c\x7e]+)"""
+        ),
+        r"\1[REDACTED]",
+    ),
 )
 
 
 class CdError(RuntimeError):
     """Base error with machine-readable code."""
 
-    def __init__(self, code: str, detail: str = "") -> None:
+    def __init__(self, code: str, detail: str = "", *, api_calls: int = 0) -> None:
         super().__init__(detail or code)
         self.code = code
         self.detail = detail or code
+        self.api_calls = int(api_calls or 0)
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -147,6 +160,24 @@ def _trim_check_runs(runs: list[dict]) -> list[dict]:
     return trimmed
 
 
+def _safe_truncate_prefix(text: str, max_len: int) -> str:
+    if len(text) <= max_len:
+        return text
+    if max_len <= 1:
+        return text[:max_len]
+    cut = max_len - 1
+    marker_len = len(_REDACTED_MARKER)
+    m_pos = text.find(_REDACTED_MARKER, max(0, cut - marker_len + 1), min(len(text), cut + marker_len - 1))
+    if m_pos != -1 and m_pos < cut < m_pos + marker_len:
+        cut = m_pos
+    while cut > 0:
+        dangling = _DANGLING_SECRET_PREFIX_RE.search(text[:cut])
+        if dangling is None:
+            break
+        cut = len(text[: dangling.start()].rstrip(" \t"))
+    return text[:cut] + "…"
+
+
 def _sanitize_single_line(text: str, *, max_len: int | None = None) -> str:
     cleaned = _ANSI_ESCAPE_RE.sub("", str(text or ""))
     cleaned = "".join(
@@ -156,9 +187,7 @@ def _sanitize_single_line(text: str, *, max_len: int | None = None) -> str:
     )
     cleaned = " ".join(cleaned.split())
     if max_len is not None and len(cleaned) > max_len:
-        if max_len <= 1:
-            return cleaned[:max_len]
-        return cleaned[: max_len - 1] + "…"
+        return _safe_truncate_prefix(cleaned, max_len)
     return cleaned
 
 
@@ -232,7 +261,7 @@ def _truncate_detail_preserving_save_warning(cleaned_detail: str, max_len: int =
     head = cleaned_detail[:idx]
     tail = cleaned_detail[idx:]
     if len(tail) > 200:
-        safe_tail = (tail[:198] + "…）") if tail.endswith("）") else (tail[:199] + "…")
+        safe_tail = (_safe_truncate_prefix(tail, 199) + "）") if tail.endswith("）") else _safe_truncate_prefix(tail, 200)
     else:
         safe_tail = tail
     head_budget = max(0, max_len - len(safe_tail))
@@ -1265,7 +1294,7 @@ def fetch_check_runs(
                     new_etag = resp_etag
                 raw = resp.read(MAX_API_RESPONSE + 1)
                 if len(raw) > MAX_API_RESPONSE:
-                    raise CdError("GITHUB_API_RESPONSE_TOO_LARGE", "check-runs response exceeded limit")
+                    raise CdError("GITHUB_API_RESPONSE_TOO_LARGE", "check-runs response exceeded limit", api_calls=api_calls)
                 data = json.loads(raw.decode("utf-8"))
         except urllib.error.HTTPError as exc:
             code = exc.code
@@ -1277,16 +1306,40 @@ def fetch_check_runs(
                     "check_runs": cached_runs,
                     "api_calls": api_calls,
                 }
-            raise CdError("GITHUB_API_HTTP_ERROR", f"GitHub API HTTP {code}") from None
+            raise CdError("GITHUB_API_HTTP_ERROR", f"GitHub API HTTP {code}", api_calls=api_calls) from None
         except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as exc:
-            raise CdError("GITHUB_API_NETWORK_ERROR", redact_secrets(f"GitHub API error: {type(exc).__name__}", [token])) from None
+            raise CdError(
+                "GITHUB_API_NETWORK_ERROR",
+                redact_secrets(f"GitHub API error: {type(exc).__name__}", [token]),
+                api_calls=api_calls,
+            ) from None
 
         if not isinstance(data, dict) or not isinstance(data.get("check_runs"), list):
-            raise CdError("GITHUB_API_INVALID_PAYLOAD", "missing check_runs list")
+            raise CdError("GITHUB_API_INVALID_PAYLOAD", "missing check_runs list", api_calls=api_calls)
         runs = data["check_runs"]
+        for run in runs:
+            if not isinstance(run, dict):
+                raise CdError("GITHUB_API_INVALID_PAYLOAD", "check_run entry must be an object", api_calls=api_calls)
+            raw_id = run.get("id")
+            if raw_id is not None and (isinstance(raw_id, bool) or not isinstance(raw_id, int)):
+                raise CdError("GITHUB_API_INVALID_PAYLOAD", f"invalid check_run id: {raw_id!r}", api_calls=api_calls)
+            for str_key in ("name", "status", "conclusion", "started_at", "completed_at"):
+                sval = run.get(str_key)
+                if sval is not None and not isinstance(sval, str):
+                    raise CdError(
+                        "GITHUB_API_INVALID_PAYLOAD",
+                        f"invalid check_run {str_key}: {sval!r}",
+                        api_calls=api_calls,
+                    )
         all_runs.extend(runs)
-        total_count = int(data.get("total_count", len(all_runs)))
-        if len(all_runs) >= total_count or not runs:
+        raw_total = data.get("total_count", len(all_runs))
+        if isinstance(raw_total, bool) or not isinstance(raw_total, int) or raw_total < 0:
+            raise CdError(
+                "GITHUB_API_INVALID_PAYLOAD",
+                f"invalid total_count: {raw_total!r}",
+                api_calls=api_calls,
+            )
+        if len(all_runs) >= raw_total or not runs:
             break
 
     return {
@@ -1316,16 +1369,17 @@ def _github_get_json(
         with opener.open(req, timeout=timeout) as resp:
             raw = resp.read(MAX_API_RESPONSE + 1)
             if len(raw) > MAX_API_RESPONSE:
-                raise CdError("GITHUB_API_RESPONSE_TOO_LARGE", "GitHub API response exceeded limit")
+                raise CdError("GITHUB_API_RESPONSE_TOO_LARGE", "GitHub API response exceeded limit", api_calls=1)
             data = json.loads(raw.decode("utf-8"))
     except urllib.error.HTTPError as exc:
         code = exc.code
         exc.close()
-        raise CdError("GITHUB_API_HTTP_ERROR", f"GitHub API HTTP {code}") from None
+        raise CdError("GITHUB_API_HTTP_ERROR", f"GitHub API HTTP {code}", api_calls=1) from None
     except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as exc:
         raise CdError(
             "GITHUB_API_NETWORK_ERROR",
             redact_secrets(f"GitHub API error: {type(exc).__name__}", [token]),
+            api_calls=1,
         ) from None
     return data, 1
 
@@ -1342,7 +1396,7 @@ def fetch_commit_pulls(
     url = f"{base}/repos/{repo}/commits/{sha}/pulls?per_page=10"
     data, api_calls = _github_get_json(url, token=token, timeout=timeout)
     if not isinstance(data, list):
-        raise CdError("GITHUB_API_INVALID_PAYLOAD", "pulls response must be a list")
+        raise CdError("GITHUB_API_INVALID_PAYLOAD", "pulls response must be a list", api_calls=api_calls)
     return {"pulls": data, "api_calls": api_calls}
 
 
@@ -1358,14 +1412,14 @@ def fetch_git_commit_tree_sha(
     url = f"{base}/repos/{repo}/git/commits/{commit_sha}"
     data, api_calls = _github_get_json(url, token=token, timeout=timeout)
     if not isinstance(data, dict):
-        raise CdError("GITHUB_API_INVALID_PAYLOAD", "git commit response must be an object")
+        raise CdError("GITHUB_API_INVALID_PAYLOAD", "git commit response must be an object", api_calls=api_calls)
     resp_sha = data.get("sha")
     if resp_sha is not None and (not isinstance(resp_sha, str) or resp_sha.lower() != commit_sha.lower()):
-        raise CdError("GITHUB_API_INVALID_PAYLOAD", "git commit sha mismatch")
+        raise CdError("GITHUB_API_INVALID_PAYLOAD", "git commit sha mismatch", api_calls=api_calls)
     tree_obj = data.get("tree")
     tree_sha = tree_obj.get("sha") if isinstance(tree_obj, dict) else None
     if not isinstance(tree_sha, str) or not SHA40_RE.fullmatch(tree_sha.lower()):
-        raise CdError("GITHUB_API_INVALID_PAYLOAD", "missing or invalid tree.sha")
+        raise CdError("GITHUB_API_INVALID_PAYLOAD", "missing or invalid tree.sha", api_calls=api_calls)
     return {"tree_sha": tree_sha.lower(), "api_calls": api_calls}
 
 
@@ -1377,8 +1431,15 @@ def _latest_check_runs_by_name(check_runs: list[dict]) -> dict[str, dict]:
         name = run.get("name")
         if not isinstance(name, str) or not name:
             continue
+        raw_id = run.get("id")
+        if raw_id is None:
+            run_id = 0
+        elif isinstance(raw_id, bool) or not isinstance(raw_id, int):
+            raise CdError("GITHUB_API_INVALID_PAYLOAD", f"invalid check_run id: {raw_id!r}")
+        else:
+            run_id = raw_id
         sort_key = (
-            int(run.get("id") or 0),
+            run_id,
             str(run.get("completed_at") or run.get("started_at") or ""),
         )
         prev = latest_by_name.get(name)
@@ -1490,15 +1551,13 @@ def _resolve_pr_ci_for_sha(
     remote_sha: str,
     mirror_dir: Path,
     repo_state: dict,
-    main_detail: dict,
     token: str,
     now_utc: datetime,
-    allow_network_poll: bool,
     dry_run: bool,
 ) -> tuple[int | None, list[dict] | None, int]:
-    """Lookup/cache eligible merged PR and fetch PR head check-runs.
+    """Lookup/cache eligible merged PR and fetch fresh PR head check-runs (10m interval).
 
-    Returns (pr_number, pr_check_runs_or_None, api_calls_spent).
+    Returns (pr_number, fresh_pr_check_runs_or_None, api_calls_spent).
     """
     api_calls = 0
     existing = repo_state.get("pr_ci_cache")
@@ -1515,15 +1574,32 @@ def _resolve_pr_ci_for_sha(
     if pr_cache is not None and pr_cache.get("status") == "ineligible":
         return None, None, 0
 
-    if pr_cache is None or pr_cache.get("status") == "error":
-        if pr_cache is not None and pr_cache.get("status") == "error":
+    if pr_cache is None or pr_cache.get("status") in ("error", "retry_pending"):
+        first_seen_utc: str | None = (
+            pr_cache.get("first_seen_utc")
+            if pr_cache is not None and isinstance(pr_cache.get("first_seen_utc"), str)
+            else None
+        )
+        if pr_cache is not None:
             elapsed = _elapsed_since_iso(pr_cache.get("checked_at_utc"), now_utc)
             if elapsed is not None and 0 <= elapsed < PR_LOOKUP_RETRY_INTERVAL_SEC:
                 return None, None, 0
+            if pr_cache.get("status") == "retry_pending":
+                first_elapsed = _elapsed_since_iso(first_seen_utc, now_utc)
+                if first_elapsed is not None and first_elapsed >= PR_EMPTY_SETTLE_SEC:
+                    _store_cache({
+                        "sha": remote_sha,
+                        "status": "ineligible",
+                        "checked_at_utc": format_iso_utc(now_utc),
+                        "reason": "pr_empty_or_unmerged_settled",
+                    })
+                    return None, None, 0
+
         pr_number: int | None = None
         head_sha: str | None = None
         if (
             pr_cache is not None
+            and pr_cache.get("status") == "error"
             and isinstance(pr_cache.get("pr_number"), int)
             and not isinstance(pr_cache.get("pr_number"), bool)
             and pr_cache.get("pr_number") > 0
@@ -1537,16 +1613,29 @@ def _resolve_pr_ci_for_sha(
             try:
                 pulls_res = fetch_commit_pulls(api_base, repo, remote_sha, token=token)
                 api_calls += pulls_res["api_calls"]
-            except CdError:
-                _store_cache({
+            except CdError as exc:
+                api_calls += exc.api_calls
+                err_doc: dict = {
                     "sha": remote_sha,
                     "status": "error",
                     "checked_at_utc": format_iso_utc(now_utc),
                     "reason": "pulls_api_error",
-                })
+                }
+                if first_seen_utc:
+                    err_doc["first_seen_utc"] = first_seen_utc
+                _store_cache(err_doc)
                 return None, None, api_calls
 
             pulls = pulls_res["pulls"]
+            if len(pulls) == 0:
+                _store_cache({
+                    "sha": remote_sha,
+                    "status": "retry_pending",
+                    "first_seen_utc": first_seen_utc or format_iso_utc(now_utc),
+                    "checked_at_utc": format_iso_utc(now_utc),
+                    "reason": "pr_empty",
+                })
+                return None, None, api_calls
             if len(pulls) != 1 or not isinstance(pulls[0], dict):
                 _store_cache({
                     "sha": remote_sha,
@@ -1564,15 +1653,29 @@ def _resolve_pr_ci_for_sha(
             head_obj = pr_obj.get("head")
             base_ref = base_obj.get("ref") if isinstance(base_obj, dict) else None
             raw_head_sha = head_obj.get("sha") if isinstance(head_obj, dict) else None
+            if base_ref != branch:
+                _store_cache({
+                    "sha": remote_sha,
+                    "status": "ineligible",
+                    "checked_at_utc": format_iso_utc(now_utc),
+                    "reason": "base_ref_mismatch",
+                })
+                return None, None, api_calls
+            if not isinstance(merged_at, str) or not merged_at.strip():
+                _store_cache({
+                    "sha": remote_sha,
+                    "status": "retry_pending",
+                    "first_seen_utc": first_seen_utc or format_iso_utc(now_utc),
+                    "checked_at_utc": format_iso_utc(now_utc),
+                    "reason": "pr_not_merged",
+                })
+                return None, None, api_calls
             if (
                 not isinstance(raw_num, int)
                 or isinstance(raw_num, bool)
                 or raw_num <= 0
-                or not isinstance(merged_at, str)
-                or not merged_at.strip()
                 or not isinstance(merge_commit_sha, str)
                 or merge_commit_sha.lower() != remote_sha.lower()
-                or base_ref != branch
                 or not isinstance(raw_head_sha, str)
                 or not SHA40_RE.fullmatch(raw_head_sha.lower())
             ):
@@ -1592,7 +1695,8 @@ def _resolve_pr_ci_for_sha(
             tree_res = fetch_git_commit_tree_sha(api_base, repo, head_sha, token=token)
             api_calls += tree_res["api_calls"]
             pr_tree_sha = tree_res["tree_sha"]
-        except CdError:
+        except CdError as exc:
+            api_calls += exc.api_calls
             _store_cache({
                 "sha": remote_sha,
                 "status": "error",
@@ -1623,7 +1727,8 @@ def _resolve_pr_ci_for_sha(
             "tree_sha": pr_tree_sha.lower(),
             "pr_check_etag": None,
             "pr_check_runs": None,
-            "pr_check_fetched_at_utc": None,
+            "pr_check_attempt_utc": None,
+            "pr_check_ok": False,
         }
         _store_cache(pr_cache)
 
@@ -1642,50 +1747,40 @@ def _resolve_pr_ci_for_sha(
         return None, None, api_calls
 
     cached_pr_runs = pr_cache.get("pr_check_runs") if isinstance(pr_cache.get("pr_check_runs"), list) else None
-    pr_elapsed = _elapsed_since_iso(pr_cache.get("pr_check_fetched_at_utc"), now_utc)
-    pr_fetch_due = pr_elapsed is None or pr_elapsed < 0 or pr_elapsed >= PR_LOOKUP_RETRY_INTERVAL_SEC
-    should_fetch_pr_runs = False
-    if cached_pr_runs is None:
-        should_fetch_pr_runs = pr_fetch_due
-    elif allow_network_poll and pr_fetch_due:
-        main_needed = set(main_detail.get("pending") or []) | set(main_detail.get("missing") or [])
-        pr_latest = _latest_check_runs_by_name(cached_pr_runs)
-        has_pr_in_progress = any(
-            pr_latest.get(name) is not None and pr_latest[name].get("status") != "completed"
-            for name in main_needed
-        )
-        all_needed_pr_green = bool(main_needed) and all(
-            pr_latest.get(name) is not None
-            and pr_latest[name].get("status") == "completed"
-            and pr_latest[name].get("conclusion") == "success"
-            for name in main_needed
-        )
-        should_fetch_pr_runs = has_pr_in_progress or all_needed_pr_green
+    pr_elapsed = _elapsed_since_iso(pr_cache.get("pr_check_attempt_utc"), now_utc)
+    pr_within_interval = (
+        not dry_run
+        and pr_elapsed is not None
+        and 0 <= pr_elapsed < PR_CI_POLL_INTERVAL_SEC
+    )
+    if pr_within_interval:
+        if pr_cache.get("pr_check_ok") is True and cached_pr_runs is not None:
+            return pr_number, cached_pr_runs, api_calls
+        return pr_number, None, api_calls
 
-    effective_pr_runs = cached_pr_runs
-    if should_fetch_pr_runs:
-        try:
-            pr_api_res = fetch_check_runs(
-                api_base,
-                repo,
-                head_sha,
-                token=token,
-                cached_etag=pr_cache.get("pr_check_etag"),
-                cached_runs=cached_pr_runs,
-            )
-            api_calls += pr_api_res["api_calls"]
-            trimmed_pr_runs = _trim_check_runs(pr_api_res["check_runs"])
-            pr_cache["pr_check_etag"] = pr_api_res["etag"]
-            pr_cache["pr_check_runs"] = trimmed_pr_runs
-            pr_cache["pr_check_fetched_at_utc"] = format_iso_utc(now_utc)
-            _store_cache(pr_cache)
-            effective_pr_runs = trimmed_pr_runs
-        except CdError:
-            pr_cache["pr_check_fetched_at_utc"] = format_iso_utc(now_utc)
-            _store_cache(pr_cache)
-            return pr_number, None, api_calls
-
-    return pr_number, effective_pr_runs, api_calls
+    try:
+        pr_api_res = fetch_check_runs(
+            api_base,
+            repo,
+            head_sha,
+            token=token,
+            cached_etag=pr_cache.get("pr_check_etag"),
+            cached_runs=cached_pr_runs,
+        )
+        api_calls += pr_api_res["api_calls"]
+        trimmed_pr_runs = _trim_check_runs(pr_api_res["check_runs"])
+        pr_cache["pr_check_etag"] = pr_api_res["etag"]
+        pr_cache["pr_check_runs"] = trimmed_pr_runs
+        pr_cache["pr_check_attempt_utc"] = format_iso_utc(now_utc)
+        pr_cache["pr_check_ok"] = True
+        _store_cache(pr_cache)
+        return pr_number, trimmed_pr_runs, api_calls
+    except CdError as exc:
+        api_calls += exc.api_calls
+        pr_cache["pr_check_attempt_utc"] = format_iso_utc(now_utc)
+        pr_cache["pr_check_ok"] = False
+        _store_cache(pr_cache)
+        return pr_number, None, api_calls
 
 
 # ---------------------------------------------------------------------------
@@ -2513,15 +2608,18 @@ def _check_post_deploy_ci_watch(
     *,
     api_base: str,
     repo: str,
+    repo_key: str,
     display_name: str,
     remote_sha: str,
     mirror_dir: Path,
+    state: dict,
     repo_state: dict,
     token: str,
     now_utc: datetime,
     cd_root: Path,
     tg_cfg: dict,
     secrets_to_redact: list[str],
+    save_state_fn=None,
     registry_id: str | None = None,
 ) -> tuple[dict | None, int]:
     """Continue watching main required checks after a PR-accelerated deploy."""
@@ -2557,7 +2655,7 @@ def _check_post_deploy_ci_watch(
             cached_runs=cached_runs,
         )
     except CdError as exc:
-        return {"status": "CHECK_ERROR", "ci_source": ci_source, "detail": exc.code}, 0
+        return {"status": "CHECK_ERROR", "ci_source": ci_source, "detail": exc.code}, exc.api_calls
 
     api_calls = api_res["api_calls"]
     trimmed_runs = _trim_check_runs(api_res["check_runs"])
@@ -2571,14 +2669,20 @@ def _check_post_deploy_ci_watch(
         repo_state.pop("post_deploy_ci_watch", None)
         return {"status": "SKIPPED_NO_CHECKS", "ci_source": ci_source}, api_calls
 
-    w_status, w_detail = evaluate_required_checks(req_checks, trimmed_runs)
+    try:
+        w_status, w_detail = evaluate_required_checks(req_checks, trimmed_runs)
+    except CdError as exc:
+        return {"status": "CHECK_ERROR", "ci_source": ci_source, "detail": exc.code}, api_calls
+
     if w_status == "GREEN":
         repo_state.pop("post_deploy_ci_watch", None)
         return {"status": "GREEN", "ci_source": ci_source}, api_calls
     if w_status == "FAILED":
+        repo_state["main_ci_ever_failed_sha"] = remote_sha
         if repo_state.get("ci_green_sha") == remote_sha:
             repo_state["ci_green_sha"] = None
-        if not watch.get("notified") and repo_state.get("ci_failed_notified_sha") != remote_sha:
+        all_main_done = (not w_detail.get("pending") and not w_detail.get("missing"))
+        if not watch.get("notified"):
             failed_names = [
                 f"{item.get('name')} ({item.get('conclusion')})"
                 for item in w_detail.get("failed", [])
@@ -2609,26 +2713,37 @@ def _check_post_deploy_ci_watch(
                 if mirror_dir.is_dir()
                 else None
             )
-            tg_ok, _ = dispatch_telegram(
-                tg_cfg,
-                format_cd_telegram(
-                    outcome="CI_FAILED",
-                    repo=repo,
-                    display_name=display_name,
-                    component="*",
-                    sha=remote_sha,
-                    prev_sha=prev_for_msg,
-                    detail=reason,
-                    receipt_path=rpath,
-                    commit_subjects=subjects,
-                    secrets_to_redact=secrets_to_redact,
-                    already_deployed=True,
-                ),
+            tg_text = format_cd_telegram(
+                outcome="CI_FAILED",
+                repo=repo,
+                display_name=display_name,
+                component="*",
+                sha=remote_sha,
+                prev_sha=prev_for_msg,
+                detail=reason,
+                receipt_path=rpath,
+                commit_subjects=subjects,
+                secrets_to_redact=secrets_to_redact,
+                already_deployed=True,
             )
-            if tg_ok:
-                watch["notified"] = True
-                repo_state["ci_failed_notified_sha"] = remote_sha
-        if not w_detail.get("pending") and not w_detail.get("missing") and watch.get("notified"):
+            _enqueue_pending_notification(
+                state,
+                repo=repo_key,
+                sha=remote_sha,
+                kind="POST_DEPLOY_CI_FAILED",
+                text=tg_text,
+                now_utc=now_utc,
+                secrets_to_redact=secrets_to_redact,
+            )
+            watch["notified"] = True
+            if all_main_done:
+                repo_state.pop("post_deploy_ci_watch", None)
+            save_ok, _ = save_state_fn() if save_state_fn is not None else (True, "ok")
+            if save_ok:
+                tg_ok, _ = dispatch_telegram(tg_cfg, tg_text)
+                if tg_ok:
+                    _remove_pending_notification(state, repo=repo_key, sha=remote_sha, kind="POST_DEPLOY_CI_FAILED")
+        elif all_main_done:
             repo_state.pop("post_deploy_ci_watch", None)
         return {
             "status": "CI_FAILED",
@@ -2937,6 +3052,7 @@ def _deploy_component(
                     repo_st_rec["last_completed_sha"] = sha
                     repo_st_rec.pop("approved_gate_sha", None)
                     repo_st_rec.pop("pr_ci_cache", None)
+                    repo_st_rec.pop("ci_poll", None)
                     repo_st_rec.pop("ci_poll_throttle", None)
                 if ci_pr_checks:
                     existing_w = repo_st_rec.get("post_deploy_ci_watch")
@@ -3174,6 +3290,8 @@ def _deploy_component(
         tg_detail = f"{safe_detail}：{step_last_line}" if step_last_line else safe_detail
         if mark_blocked:
             repo_state = state["repos"].setdefault(repo_key, {})
+            repo_state.pop("ci_poll", None)
+            repo_state.pop("ci_poll_throttle", None)
             repo_state.setdefault("blocked_shas", {})[sha] = {
                 "reason": safe_detail,
                 "at_utc": format_iso_utc(now_utc),
@@ -3778,6 +3896,7 @@ def _deploy_component(
             repo_st_ok["last_completed_sha"] = sha
             repo_st_ok.pop("approved_gate_sha", None)
             repo_st_ok.pop("pr_ci_cache", None)
+            repo_st_ok.pop("ci_poll", None)
             repo_st_ok.pop("ci_poll_throttle", None)
         if ci_pr_checks:
             existing_w = repo_st_ok.get("post_deploy_ci_watch")
@@ -4148,6 +4267,8 @@ def run_once(
             if dry_run:
                 return
             repo_st.pop("wait_tracker", None)
+            repo_st.pop("ci_poll", None)
+            repo_st.pop("ci_poll_throttle", None)
             repo_st.setdefault("blocked_shas", {})[sha] = {
                 "reason": safe_detail,
                 "at_utc": format_iso_utc(now_utc),
@@ -4335,29 +4456,38 @@ def run_once(
                 old_pr_cache = repo_state.get("pr_ci_cache")
                 if isinstance(old_pr_cache, dict) and old_pr_cache.get("sha") != remote_sha:
                     repo_state.pop("pr_ci_cache", None)
+                old_poll = repo_state.get("ci_poll")
+                if isinstance(old_poll, dict) and old_poll.get("sha") != remote_sha:
+                    repo_state.pop("ci_poll", None)
                 old_throttle = repo_state.get("ci_poll_throttle")
                 if isinstance(old_throttle, dict) and old_throttle.get("sha") != remote_sha:
                     repo_state.pop("ci_poll_throttle", None)
+                if repo_state.get("main_ci_ever_failed_sha") not in (None, remote_sha):
+                    repo_state.pop("main_ci_ever_failed_sha", None)
 
             if repo_state.get("last_completed_sha") == remote_sha:
                 no_change_report: dict = {"repo": repo, "sha": remote_sha, "status": "NO_CHANGE"}
                 if not dry_run:
                     repo_state.pop("wait_tracker", None)
                     repo_state.pop("github_wait_tracker", None)
+                    repo_state.pop("ci_poll", None)
                     repo_state.pop("ci_poll_throttle", None)
                     repo_state.pop("pr_ci_cache", None)
                     watch_info, watch_api_calls = _check_post_deploy_ci_watch(
                         api_base=api_base,
                         repo=repo,
+                        repo_key=repo_key,
                         display_name=display_name,
                         remote_sha=remote_sha,
                         mirror_dir=mirror_dir,
+                        state=state,
                         repo_state=repo_state,
                         token=github_token,
                         now_utc=now_utc,
                         cd_root=cd_root,
                         tg_cfg=tg_cfg,
                         secrets_to_redact=secrets_to_redact,
+                        save_state_fn=_save_state_now,
                         registry_id=entry_id,
                     )
                     total_api_calls += watch_api_calls
@@ -4414,29 +4544,52 @@ def run_once(
                     })
                     continue
 
-            # Stage 2: Check-runs via GitHub REST API — re-verify uncompleted SHAs using ETag/304,
-            # throttled to at most once per 5 minutes while waiting on CI.
+            # Stage 2: Check-runs via GitHub REST API — max once per 5 minutes (success or failure,
+            # with or without cache). Only a fresh successful fetch can authorize deployment or clear
+            # github_wait_tracker.
             cache = repo_state.get("ci_cache", {})
             cache_matches_sha = cache.get("sha") == remote_sha and isinstance(cache.get("check_runs"), list)
             cached_etag = cache.get("etag") if cache_matches_sha else None
             cached_runs = cache.get("check_runs") if cache_matches_sha else None
-            ci_poll_throttle = repo_state.get("ci_poll_throttle")
+            ci_poll = repo_state.get("ci_poll")
+            poll_matches_sha = isinstance(ci_poll, dict) and ci_poll.get("sha") == remote_sha
             poll_elapsed = (
-                _elapsed_since_iso(ci_poll_throttle.get("last_poll_utc"), now_utc)
-                if isinstance(ci_poll_throttle, dict) and ci_poll_throttle.get("sha") == remote_sha
+                _elapsed_since_iso(ci_poll.get("last_attempt_utc"), now_utc)
+                if poll_matches_sha
                 else None
             )
-            skip_ci_poll = (
+            main_within_interval = (
                 not dry_run
-                and cache_matches_sha
+                and poll_matches_sha
                 and poll_elapsed is not None
-                and 0 <= poll_elapsed < CI_WAIT_POLL_INTERVAL_SEC
+                and 0 <= poll_elapsed < MAIN_CI_POLL_INTERVAL_SEC
             )
-            if skip_ci_poll:
-                allow_network_poll = False
-                check_runs = cached_runs
+            main_fetched_this_tick = False
+            if main_within_interval:
+                if ci_poll.get("last_ok") is True and cache_matches_sha:
+                    check_runs = cached_runs
+                else:
+                    last_err_code = str(ci_poll.get("last_error_code") or "GITHUB_API_HTTP_ERROR")
+                    last_err_detail = str(ci_poll.get("last_error") or "GitHub API error")
+                    _record_github_unreachable(
+                        repo_state,
+                        repo=repo,
+                        display_name=display_name,
+                        sha=remote_sha,
+                        prev_sha=repo_state.get("last_completed_sha"),
+                        stage="GitHub 檢查 API",
+                        error_detail=last_err_detail,
+                        now_utc=now_utc,
+                        windows=_known_repo_blackout_windows(mirror_dir, repo_state, remote_sha),
+                        cd_root=cd_root,
+                        tg_cfg=tg_cfg,
+                        secrets_to_redact=secrets_to_redact,
+                        dry_run=dry_run,
+                        registry_id=entry_id,
+                    )
+                    _append_repo_report({"repo": repo, "sha": remote_sha, "status": last_err_code, "detail": last_err_detail})
+                    continue
             else:
-                allow_network_poll = True
                 try:
                     api_res = fetch_check_runs(
                         api_base,
@@ -4448,10 +4601,15 @@ def run_once(
                     )
                     total_api_calls += api_res["api_calls"]
                 except CdError as exc:
+                    total_api_calls += exc.api_calls
+                    safe_err = redact_secrets(exc.detail, secrets_to_redact)
                     if not dry_run:
-                        repo_state["ci_poll_throttle"] = {
+                        repo_state["ci_poll"] = {
                             "sha": remote_sha,
-                            "last_poll_utc": format_iso_utc(now_utc),
+                            "last_attempt_utc": format_iso_utc(now_utc),
+                            "last_ok": False,
+                            "last_error_code": exc.code,
+                            "last_error": safe_err,
                         }
                     _record_github_unreachable(
                         repo_state,
@@ -4460,7 +4618,7 @@ def run_once(
                         sha=remote_sha,
                         prev_sha=repo_state.get("last_completed_sha"),
                         stage="GitHub 檢查 API",
-                        error_detail=exc.detail,
+                        error_detail=safe_err,
                         now_utc=now_utc,
                         windows=_known_repo_blackout_windows(mirror_dir, repo_state, remote_sha),
                         cd_root=cd_root,
@@ -4469,7 +4627,7 @@ def run_once(
                         dry_run=dry_run,
                         registry_id=entry_id,
                     )
-                    _append_repo_report({"repo": repo, "sha": remote_sha, "status": exc.code, "detail": exc.detail})
+                    _append_repo_report({"repo": repo, "sha": remote_sha, "status": exc.code, "detail": safe_err})
                     continue
 
                 trimmed_runs = _trim_check_runs(api_res["check_runs"])
@@ -4479,7 +4637,13 @@ def run_once(
                         "etag": api_res["etag"],
                         "check_runs": trimmed_runs,
                     }
+                    repo_state["ci_poll"] = {
+                        "sha": remote_sha,
+                        "last_attempt_utc": format_iso_utc(now_utc),
+                        "last_ok": True,
+                    }
                 check_runs = trimmed_runs
+                main_fetched_this_tick = True
 
             # Fetch into bare mirror (isolated temp mirror during --dry-run)
             try:
@@ -4505,7 +4669,7 @@ def run_once(
                 _append_repo_report({"repo": repo, "sha": remote_sha, "status": exc.code, "detail": exc.detail})
                 continue
 
-            if not dry_run:
+            if not dry_run and main_fetched_this_tick:
                 repo_state.pop("github_wait_tracker", None)
 
             try:
@@ -4570,12 +4734,18 @@ def run_once(
                     break
                 continue
 
-            # Verify required_checks on exact SHA (per-check fallback to matching merged PR when main is pending/missing).
-            ci_status, ci_detail = evaluate_required_checks(contract["required_checks"], check_runs)
+            # Verify required_checks on exact SHA (per-check fallback to matching merged PR when main is pending/missing
+            # and main has never failed on this SHA).
+            try:
+                ci_status, ci_detail = evaluate_required_checks(contract["required_checks"], check_runs)
+            except CdError as exc:
+                _append_repo_report({"repo": repo, "sha": remote_sha, "status": exc.code, "detail": exc.detail})
+                continue
             ci_source = "main"
             ci_pr_checks: list[str] = []
             matched_pr_number: int | None = None
-            if ci_status == "PENDING":
+            main_ever_failed = repo_state.get("main_ci_ever_failed_sha") == remote_sha
+            if ci_status == "PENDING" and not main_ever_failed:
                 matched_pr_number, pr_runs, pr_api_calls = _resolve_pr_ci_for_sha(
                     api_base=api_base,
                     repo=repo,
@@ -4583,19 +4753,21 @@ def run_once(
                     remote_sha=remote_sha,
                     mirror_dir=mirror_dir,
                     repo_state=repo_state,
-                    main_detail=ci_detail,
                     token=github_token,
                     now_utc=now_utc,
-                    allow_network_poll=allow_network_poll,
                     dry_run=dry_run,
                 )
                 total_api_calls += pr_api_calls
                 if matched_pr_number is not None and pr_runs is not None:
-                    ci_status, ci_detail, ci_pr_checks = evaluate_required_checks_with_pr(
-                        contract["required_checks"],
-                        check_runs,
-                        pr_runs,
-                    )
+                    try:
+                        ci_status, ci_detail, ci_pr_checks = evaluate_required_checks_with_pr(
+                            contract["required_checks"],
+                            check_runs,
+                            pr_runs,
+                        )
+                    except CdError as exc:
+                        _append_repo_report({"repo": repo, "sha": remote_sha, "status": exc.code, "detail": exc.detail})
+                        continue
                     if ci_pr_checks:
                         ci_source = f"pr:{matched_pr_number}"
 
@@ -4603,11 +4775,6 @@ def run_once(
             repo_windows.extend(contract.get("blackout_windows", []))
             if ci_status == "PENDING":
                 if not dry_run:
-                    if allow_network_poll:
-                        repo_state["ci_poll_throttle"] = {
-                            "sha": remote_sha,
-                            "last_poll_utc": format_iso_utc(now_utc),
-                        }
                     # Include blackout windows of components that would match this commit.
                     for cand_comp in contract["components"]:
                         cand_state = _comp_state_for_owner(state, cand_comp["id"], repo_key)
@@ -4675,17 +4842,70 @@ def run_once(
                 ]
                 reason = "未通過檢查：" + (", ".join(failed_names) if failed_names else str(ci_detail.get("failed")))
                 if not dry_run:
-                    if allow_network_poll:
-                        repo_state["ci_poll_throttle"] = {
-                            "sha": remote_sha,
-                            "last_poll_utc": format_iso_utc(now_utc),
-                        }
+                    repo_state["main_ci_ever_failed_sha"] = remote_sha
+                    repo_state.pop("pr_ci_cache", None)
                     if repo_state.get("ci_green_sha") == remote_sha:
                         repo_state["ci_green_sha"] = None
                     repo_state.pop("wait_tracker", None)
                     watch_for_sha = repo_state.get("post_deploy_ci_watch")
                     partial_deployed = isinstance(watch_for_sha, dict) and watch_for_sha.get("sha") == remote_sha
-                    if repo_state.get("ci_failed_notified_sha") != remote_sha:
+                    all_main_done = (not ci_detail.get("pending") and not ci_detail.get("missing"))
+                    if partial_deployed:
+                        if not watch_for_sha.get("notified"):
+                            prev_for_msg = watch_for_sha.get("prev_sha")
+                            pr_w_num = watch_for_sha.get("pr_number")
+                            w_src = f"pr:{pr_w_num}" if isinstance(pr_w_num, int) and not isinstance(pr_w_num, bool) else "pr"
+                            ci_fail_receipt = {
+                                "schema": "jcv.cd-receipt/v1",
+                                "at_utc": format_iso_utc(now_utc),
+                                "repo": repo,
+                                "sha": remote_sha,
+                                "prev_sha": prev_for_msg,
+                                "outcome": "CI_FAILED",
+                                "already_deployed": True,
+                                "detail": f"{reason}；這版已經先裝好了，沒有自動退回",
+                            }
+                            _attach_ci_source(ci_fail_receipt, w_src, watch_for_sha.get("pr_accepted_checks") or [])
+                            rpath = _safe_write_receipt(
+                                cd_root,
+                                now_utc,
+                                ci_fail_receipt,
+                                secrets_to_redact=secrets_to_redact,
+                                registry_id=entry_id,
+                            )
+                            tg_text = format_cd_telegram(
+                                outcome="CI_FAILED",
+                                repo=repo,
+                                display_name=display_name,
+                                component="*",
+                                sha=remote_sha,
+                                prev_sha=prev_for_msg,
+                                detail=reason,
+                                receipt_path=rpath,
+                                commit_subjects=git_commit_subjects(mirror_dir, prev_for_msg, remote_sha, secrets_to_redact),
+                                secrets_to_redact=secrets_to_redact,
+                                already_deployed=True,
+                            )
+                            _enqueue_pending_notification(
+                                state,
+                                repo=repo_key,
+                                sha=remote_sha,
+                                kind="POST_DEPLOY_CI_FAILED",
+                                text=tg_text,
+                                now_utc=now_utc,
+                                secrets_to_redact=secrets_to_redact,
+                            )
+                            watch_for_sha["notified"] = True
+                            if all_main_done:
+                                repo_state.pop("post_deploy_ci_watch", None)
+                            save_ok, _ = _save_state_now()
+                            if save_ok:
+                                tg_ok, _ = dispatch_telegram(tg_cfg, tg_text)
+                                if tg_ok:
+                                    _remove_pending_notification(state, repo=repo_key, sha=remote_sha, kind="POST_DEPLOY_CI_FAILED")
+                        elif all_main_done:
+                            repo_state.pop("post_deploy_ci_watch", None)
+                    elif repo_state.get("ci_failed_notified_sha") != remote_sha:
                         prev_for_msg = repo_state.get("last_completed_sha")
                         ci_fail_receipt = {
                             "schema": "jcv.cd-receipt/v1",
@@ -4694,19 +4914,9 @@ def run_once(
                             "sha": remote_sha,
                             "prev_sha": prev_for_msg,
                             "outcome": "CI_FAILED",
-                            "detail": (
-                                f"{reason}；這版已經先裝好了，沒有自動退回"
-                                if partial_deployed
-                                else reason
-                            ),
+                            "detail": reason,
                         }
-                        if partial_deployed:
-                            ci_fail_receipt["already_deployed"] = True
-                            pr_w_num = watch_for_sha.get("pr_number")
-                            w_src = f"pr:{pr_w_num}" if isinstance(pr_w_num, int) and not isinstance(pr_w_num, bool) else "pr"
-                            _attach_ci_source(ci_fail_receipt, w_src, watch_for_sha.get("pr_accepted_checks") or [])
-                        else:
-                            _attach_ci_source(ci_fail_receipt, ci_source, ci_pr_checks)
+                        _attach_ci_source(ci_fail_receipt, ci_source, ci_pr_checks)
                         rpath = _safe_write_receipt(
                             cd_root,
                             now_utc,
@@ -4725,12 +4935,10 @@ def run_once(
                             receipt_path=rpath,
                             commit_subjects=git_commit_subjects(mirror_dir, prev_for_msg, remote_sha, secrets_to_redact),
                             secrets_to_redact=secrets_to_redact,
-                            already_deployed=partial_deployed,
+                            already_deployed=False,
                         ))
                         if tg_ok:
                             repo_state["ci_failed_notified_sha"] = remote_sha
-                            if partial_deployed:
-                                watch_for_sha["notified"] = True
                 _append_repo_report(_attach_ci_source({
                     "repo": repo,
                     "sha": remote_sha,
@@ -4741,7 +4949,6 @@ def run_once(
 
             if not dry_run:
                 repo_state["ci_green_sha"] = remote_sha
-                repo_state.pop("ci_poll_throttle", None)
                 if ci_source == "main":
                     repo_state.pop("pr_ci_cache", None)
                     old_watch = repo_state.get("post_deploy_ci_watch")
@@ -4917,6 +5124,7 @@ def run_once(
                     repo_state.pop("approved_gate_sha", None)
                     repo_state.pop("wait_tracker", None)
                     repo_state.pop("pr_ci_cache", None)
+                    repo_state.pop("ci_poll", None)
                     repo_state.pop("ci_poll_throttle", None)
                     repo_state["approved_contract_sha256"] = contract_sha256
                 _append_repo_report(_attach_ci_source({
