@@ -5483,13 +5483,16 @@ class BandCheckTests(InProcessScanTests):
     def _tw(self, day, hour, minute=0):
         return datetime(2026, 12, day, hour, minute, tzinfo=self.TAIPEI)
 
-    def _write_band(self, bundle_dir, name, size=None, zero_tail=0, mtime=None):
+    def _write_band(self, bundle_dir, name, size=None, zero_tail=0, mtime=None, head_zero=False):
         size = self.BAND_BYTES if size is None else size
         bands_dir = bundle_dir / "bands"
         bands_dir.mkdir(parents=True, exist_ok=True)
         path = bands_dir / name
         with path.open("wb") as handle:
             handle.truncate(size)
+            if not head_zero and size > 0 and zero_tail < size:
+                handle.seek(0)
+                handle.write(b"\x5a")
             if size > 0 and zero_tail < size:
                 handle.seek(size - zero_tail - 1)
                 handle.write(b"\x5a")
@@ -5976,11 +5979,11 @@ class BandCheckTests(InProcessScanTests):
             self.assertNotIn("error", rep)
             self.assertEqual(
                 rep["bundles"]["JCV-Projects"],
-                {"seen_count": 2, "bad_count": 1, "day": "2026-12-27", "error": None, "manual_day": "2026-12-27"},
+                {"seen_count": 2, "bad_count": 1, "natural_count": 0, "day": "2026-12-27", "error": None, "manual_day": "2026-12-27"},
             )
             self.assertEqual(
                 rep["bundles"]["JCV-Archive"],
-                {"seen_count": 0, "bad_count": 0, "day": None, "error": None},
+                {"seen_count": 0, "bad_count": 0, "natural_count": 0, "day": None, "error": None},
             )
 
     def test_regular_run_once_reads_missing_and_corrupt_bands_json_without_side_effects(self):
@@ -5991,7 +5994,7 @@ class BandCheckTests(InProcessScanTests):
         self.assertNotIn("error", r_missing["band_check"])
         self.assertEqual(
             r_missing["band_check"]["bundles"]["JCV-Projects"],
-            {"seen_count": 0, "bad_count": 0, "day": None, "error": None},
+            {"seen_count": 0, "bad_count": 0, "natural_count": 0, "day": None, "error": None},
         )
         self.assertEqual(self.sent_messages, [])
 
@@ -6919,6 +6922,285 @@ class BandCheckTests(InProcessScanTests):
         self.assertFalse(r_noon["ok"])
         self.assertEqual(len(self.sent_messages), 1)
         self.assertIn("外接碟檢查今天還沒查成", self.sent_messages[0])
+
+    def test_jo76_table_samples_and_natural_count_summary(self):
+        self.cfg["band_check"] = {"bundles": [str(self.bundle_a)]}
+        old_mtime = self._tw(26, 12, 0).timestamp()
+        self._write_band(self.bundle_a, "00", zero_tail=0, mtime=old_mtime)
+        r1 = self._run_bands(self._tw(27, 7, 10))
+        self.assertTrue(r1["ok"], r1)
+        self.assertEqual(r1["band_check"]["bundles"]["JCV-Projects"]["natural_count"], 0)
+        self.sent_messages.clear()
+
+        # Day 2: add all 4 table samples
+        # 112 KiB + next data -> bad
+        self._write_band(self.bundle_a, "10", zero_tail=112 * 1024, mtime=old_mtime)
+        self._write_band(self.bundle_a, "11", zero_tail=0, mtime=old_mtime)
+        # 52 KiB + next head zero -> natural
+        self._write_band(self.bundle_a, "20", zero_tail=52 * 1024, mtime=old_mtime)
+        self._write_band(self.bundle_a, "21", zero_tail=0, mtime=old_mtime, head_zero=True)
+        # 8 KiB + next data -> natural
+        self._write_band(self.bundle_a, "30", zero_tail=8 * 1024, mtime=old_mtime)
+        self._write_band(self.bundle_a, "31", zero_tail=0, mtime=old_mtime)
+        # 256 KiB all zero + next data -> bad
+        self._write_band(self.bundle_a, "40", zero_tail=256 * 1024, mtime=old_mtime)
+        self._write_band(self.bundle_a, "41", zero_tail=0, mtime=old_mtime)
+
+        r2 = self._run_bands(self._tw(28, 7, 10))
+        self.assertTrue(r2["ok"], r2)
+        self.assertEqual(len(self.sent_messages), 1)
+        self.assertEqual(
+            self.sent_messages[0],
+            "外接碟 JCV-Projects 有 2 段尾巴變成 0，可能有檔案寫壞：10、40。先不要刪原件，叫 t8 查是哪個檔。",
+        )
+        s2 = self._read_bands()["bundles"][str(self.bundle_a)]
+        self.assertEqual(s2["bad"], ["10", "40"])
+        self.assertEqual(s2["zero"], [])
+        self.assertIn("20", s2["seen"])
+        self.assertIn("30", s2["seen"])
+        self.assertEqual(s2["natural_count"], 2)
+        self.assertEqual(r2["band_check"]["bundles"]["JCV-Projects"]["natural_count"], 2)
+
+        # Regular run_once reports natural_count too
+        r_watch = self._run(self._tw(28, 8, 0))
+        latest = json.loads((self.state_dir / "latest.json").read_text(encoding="utf-8"))
+        self.assertEqual(r_watch["band_check"]["bundles"]["JCV-Projects"]["natural_count"], 2)
+        self.assertEqual(latest["band_check"]["bundles"]["JCV-Projects"]["natural_count"], 2)
+
+    def test_jo76_next_band_zero_head_is_natural(self):
+        self.cfg["band_check"] = {"bundles": [str(self.bundle_a)]}
+        old_mtime = self._tw(26, 12, 0).timestamp()
+        self._write_band(self.bundle_a, "00", zero_tail=0, mtime=old_mtime)
+        self._run_bands(self._tw(27, 7, 10))
+        self.sent_messages.clear()
+
+        # 64 KiB (multiple of 16 KiB) + next band head is all zero -> natural (silent, not in bad or zero)
+        self._write_band(self.bundle_a, "ff", zero_tail=64 * 1024, mtime=old_mtime)
+        self._write_band(self.bundle_a, "100", zero_tail=0, mtime=old_mtime, head_zero=True)
+        r2 = self._run_bands(self._tw(28, 7, 10))
+        self.assertTrue(r2["ok"], r2)
+        self.assertEqual(self.sent_messages, [])
+        s2 = self._read_bands()["bundles"][str(self.bundle_a)]
+        self.assertEqual(s2["bad"], [])
+        self.assertEqual(s2["zero"], [])
+        self.assertIn("ff", s2["seen"])
+        self.assertEqual(s2["natural_count"], 1)
+
+    def test_jo76_natural_hole_later_corrupted_alerts(self):
+        self.cfg["band_check"] = {"bundles": [str(self.bundle_a)]}
+        old_mtime = self._tw(26, 12, 0).timestamp()
+        self._write_band(self.bundle_a, "00", zero_tail=0, mtime=old_mtime)
+        self._run_bands(self._tw(27, 7, 10))
+        self.sent_messages.clear()
+
+        # Day 2: natural hole 10 (8 KiB) + next 11 (data) -> silent, in seen, NOT in zero
+        self._write_band(self.bundle_a, "10", zero_tail=8192, mtime=old_mtime)
+        self._write_band(self.bundle_a, "11", zero_tail=0, mtime=old_mtime)
+        r2 = self._run_bands(self._tw(28, 7, 10))
+        self.assertTrue(r2["ok"], r2)
+        self.assertEqual(self.sent_messages, [])
+        s2 = self._read_bands()["bundles"][str(self.bundle_a)]
+        self.assertIn("10", s2["seen"])
+        self.assertNotIn("10", s2["zero"])
+        self.assertIn("10", s2["recheck"])
+        self.assertEqual(s2["natural_count"], 1)
+
+        # Day 3: untouched -> dropped from recheck, natural_count 0, still not in zero
+        r3 = self._run_bands(self._tw(29, 7, 10))
+        self.assertTrue(r3["ok"], r3)
+        self.assertEqual(self.sent_messages, [])
+        s3 = self._read_bands()["bundles"][str(self.bundle_a)]
+        self.assertEqual(s3["recheck"], [])
+        self.assertEqual(s3["natural_count"], 0)
+        self.assertNotIn("10", s3["zero"])
+
+        # Day 4: natural hole 10 rewritten to genuine 16 KiB zero tail -> ALERTS!
+        self._write_band(self.bundle_a, "10", zero_tail=16384, mtime=self._tw(29, 15, 0).timestamp())
+        r4 = self._run_bands(self._tw(30, 7, 10))
+        self.assertTrue(r4["ok"], r4)
+        self.assertEqual(len(self.sent_messages), 1)
+        self.assertIn("10", self.sent_messages[0])
+
+        # Also: natural hole silently turns bad without mtime change before next day -> caught by recheck!
+        self.sent_messages.clear()
+        self._write_band(self.bundle_a, "20", zero_tail=8192, mtime=self._tw(30, 6, 0).timestamp())
+        self._write_band(self.bundle_a, "21", zero_tail=0, mtime=self._tw(30, 6, 0).timestamp())
+        r5 = self._run_bands(self._tw(31, 7, 10))
+        self.assertTrue(r5["ok"], r5)
+        self.assertEqual(self.sent_messages, [])
+        self._write_band(self.bundle_a, "20", zero_tail=16384, mtime=self._tw(30, 6, 0).timestamp())
+        r6 = self._run_bands(datetime(2027, 1, 1, 7, 10, tzinfo=self.TAIPEI))
+        self.assertTrue(r6["ok"], r6)
+        self.assertEqual(len(self.sent_messages), 1)
+        self.assertIn("20", self.sent_messages[0])
+
+    def test_jo76_delayed_corruption_recheck_survives_same_day_and_failures(self):
+        self.cfg["band_check"] = {"bundles": [str(self.bundle_a)]}
+        old_mtime = self._tw(26, 12, 0).timestamp()
+        self._write_band(self.bundle_a, "00", zero_tail=0, mtime=old_mtime)
+        self._run_bands(self._tw(27, 7, 10))
+        self.sent_messages.clear()
+
+        # Day 2 07:10: new good band b0 -> goes into recheck
+        b0_mtime = self._tw(27, 15, 0).timestamp()
+        self._write_band(self.bundle_a, "b0", zero_tail=0, mtime=b0_mtime)
+        r_d2_am = self._run_bands(self._tw(28, 7, 10))
+        self.assertTrue(r_d2_am["ok"], r_d2_am)
+        self.assertEqual(self.sent_messages, [])
+        self.assertEqual(self._read_bands()["bundles"][str(self.bundle_a)]["recheck"], ["b0"])
+
+        # After 07:10: overwrite b0 tail to 16 KiB zeros WITHOUT changing mtime
+        self._write_band(self.bundle_a, "b0", zero_tail=16384, mtime=b0_mtime)
+
+        # Day 2 07:40 and 12:10: must NOT rescan, must NOT consume recheck, must NOT alert
+        with mock.patch.object(PW, "_band_scan", side_effect=AssertionError("must not rescan same day")):
+            r_d2_740 = self._run_bands(self._tw(28, 7, 40))
+            r_d2_noon = self._run_bands(self._tw(28, 12, 10))
+        self.assertTrue(r_d2_740["ok"])
+        self.assertTrue(r_d2_noon["ok"])
+        self.assertEqual(self.sent_messages, [])
+        self.assertEqual(self._read_bands()["bundles"][str(self.bundle_a)]["recheck"], ["b0"])
+
+        # Day 3 07:10 timeout: recheck MUST be preserved
+        with mock.patch.object(PW, "_band_scan", side_effect=PW._ScanFailed("hard timeout", timed_out=True)):
+            r_d3_to = self._run_bands(self._tw(29, 7, 10))
+        self.assertFalse(r_d3_to["ok"])
+        self.assertEqual(self._read_bands()["bundles"][str(self.bundle_a)]["recheck"], ["b0"])
+
+        # Day 3 07:40 unchecked error: recheck MUST be preserved
+        fake_unck = {"good": [], "bad": [], "natural": [], "recheck": [], "unchecked": [{"band": "b0", "reason": "EIO"}], "total": 2}
+        with mock.patch.object(PW, "_band_scan", return_value=fake_unck):
+            r_d3_unck = self._run_bands(self._tw(29, 7, 40))
+        self.assertFalse(r_d3_unck["ok"])
+        self.assertEqual(self._read_bands()["bundles"][str(self.bundle_a)]["recheck"], ["b0"])
+
+        # Day 3 12:10 succeeds -> b0 rechecked even though mtime unchanged -> ALERTS once, recheck cleared
+        r_d3_ok = self._run_bands(self._tw(29, 12, 10))
+        self.assertTrue(r_d3_ok["ok"], r_d3_ok)
+        self.assertEqual(len(self.sent_messages), 1)
+        self.assertIn("b0", self.sent_messages[0])
+        s3 = self._read_bands()["bundles"][str(self.bundle_a)]
+        self.assertEqual(s3["bad"], ["b0"])
+        self.assertEqual(s3["recheck"], [])
+
+    def test_jo76_recheck_kept_when_rewritten_and_dropped_when_untouched(self):
+        self.cfg["band_check"] = {"bundles": [str(self.bundle_a)]}
+        old_mtime = self._tw(26, 12, 0).timestamp()
+        self._write_band(self.bundle_a, "00", zero_tail=0, mtime=old_mtime)
+        self._run_bands(self._tw(27, 7, 10))
+
+        # Day 2: new good b0 -> in recheck
+        self._write_band(self.bundle_a, "b0", zero_tail=0, mtime=self._tw(27, 15, 0).timestamp())
+        self._run_bands(self._tw(28, 7, 10))
+        self.assertEqual(self._read_bands()["bundles"][str(self.bundle_a)]["recheck"], ["b0"])
+
+        # Day 3: b0 rewritten good -> stays in recheck
+        self._write_band(self.bundle_a, "b0", zero_tail=0, mtime=self._tw(28, 15, 0).timestamp())
+        self._run_bands(self._tw(29, 7, 10))
+        self.assertEqual(self._read_bands()["bundles"][str(self.bundle_a)]["recheck"], ["b0"])
+
+        # Day 4: b0 untouched good -> dropped from recheck
+        self._run_bands(self._tw(30, 7, 10))
+        self.assertEqual(self._read_bands()["bundles"][str(self.bundle_a)]["recheck"], [])
+
+        # Day 5: b0 untouched -> NOT scanned at all
+        orig_scan = PW._band_scan
+        seen_good = []
+
+        def spy_scan(bundle, seen, now, **kwargs):
+            res = orig_scan(bundle, seen, now, **kwargs)
+            seen_good.extend(res["good"])
+            return res
+
+        with mock.patch.object(PW, "_band_scan", side_effect=spy_scan):
+            self._run_bands(self._tw(31, 7, 10))
+        self.assertEqual(seen_good, [])
+
+    def test_jo76_same_day_manual_day_preserves_recheck(self):
+        self.cfg["band_check"] = {"bundles": [str(self.bundle_a)]}
+        old_mtime = self._tw(26, 12, 0).timestamp()
+        self._write_band(self.bundle_a, "00", zero_tail=0, mtime=old_mtime)
+        self._write_band(self.bundle_a, "b0", zero_tail=0, mtime=old_mtime)
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        (self.state_dir / "bands.json").write_text(
+            json.dumps({
+                "schema": PW.BAND_STATE_SCHEMA,
+                "bundles": {
+                    str(self.bundle_a): {
+                        "seen": ["00", "b0"],
+                        "zero": [],
+                        "bad": [],
+                        "told": [],
+                        "recheck": ["b0"],
+                        "natural_count": 0,
+                        "day": "2026-12-27",
+                        "checked_at": self._tw(27, 6, 40).timestamp(),
+                        "error_day": None,
+                        "manual_day": "2026-12-27",
+                    }
+                },
+                "pending_error_day": {},
+            }),
+            encoding="utf-8",
+        )
+        r = self._run_bands(self._tw(27, 7, 40))
+        self.assertTrue(r["ok"], r)
+        saved = self._read_bands()["bundles"][str(self.bundle_a)]
+        self.assertNotIn("manual_day", saved)
+        self.assertEqual(saved["recheck"], ["b0"])
+
+    def test_jo76_old_state_missing_or_invalid_recheck_and_natural_count(self):
+        self.cfg["band_check"] = {"bundles": [str(self.bundle_a)]}
+        old_mtime = self._tw(26, 12, 0).timestamp()
+        self._write_band(self.bundle_a, "a0", zero_tail=0, mtime=old_mtime)
+        self._write_band(self.bundle_a, "b0", zero_tail=16384, mtime=old_mtime)
+        self._write_band(self.bundle_a, "z0", zero_tail=16384, mtime=old_mtime)
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        bands_path = self.state_dir / "bands.json"
+
+        variants = [
+            {},  # missing both
+            {"recheck": "not-a-list", "natural_count": "3"},
+            {"recheck": 123, "natural_count": True},
+            {"recheck": [1, 2], "natural_count": -1},
+            {"recheck": {"a": 1}, "natural_count": None},
+            {"recheck": None},
+        ]
+        for idx, extra in enumerate(variants):
+            entry = {
+                "seen": ["a0", "b0", "z0"],
+                "zero": ["z0"],
+                "bad": ["b0"],
+                "told": ["b0"],
+                "day": "2026-12-27",
+                "checked_at": self._tw(27, 6, 40).timestamp(),
+                "error_day": None,
+            }
+            entry.update(extra)
+            bands_path.write_text(
+                json.dumps({"schema": PW.BAND_STATE_SCHEMA, "bundles": {str(self.bundle_a): entry}, "pending_error_day": {}}),
+                encoding="utf-8",
+            )
+            self.sent_messages.clear()
+            # Same day: must load cleanly, no rebuild, no scan, no alerts, natural_count 0
+            with mock.patch.object(PW, "_band_scan", side_effect=AssertionError("must not rebuild or rescan")):
+                r_same = self._run_bands(self._tw(27, 7, 40))
+            self.assertTrue(r_same["ok"], (idx, extra, r_same))
+            self.assertEqual(self.sent_messages, [], (idx, extra))
+            self.assertEqual(list(self.state_dir.glob("bands.*.bad")), [], (idx, extra))
+            self.assertEqual(r_same["band_check"]["bundles"]["JCV-Projects"]["natural_count"], 0, (idx, extra))
+            # Next day: preserves bad, told, zero, schema, treats invalid recheck as []
+            r_next = self._run_bands(self._tw(28, 7, 10))
+            self.assertTrue(r_next["ok"], (idx, extra, r_next))
+            self.assertEqual(self.sent_messages, [], (idx, extra))
+            doc = self._read_bands()
+            self.assertEqual(doc["schema"], PW.BAND_STATE_SCHEMA)
+            saved = doc["bundles"][str(self.bundle_a)]
+            self.assertEqual(saved["bad"], ["b0"])
+            self.assertEqual(saved["told"], ["b0"])
+            self.assertEqual(saved["zero"], ["z0"])
+            self.assertEqual(saved["recheck"], [])
+            self.assertEqual(saved["natural_count"], 0)
 
 
 class TelegramSplitDispatchTests(unittest.TestCase):

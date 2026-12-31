@@ -38,12 +38,16 @@ def write_band(
     size: int = BAND_BYTES,
     zero_tail: int = 0,
     mtime: float | None = None,
+    head_zero: bool = False,
 ) -> Path:
     bands_dir = bundle_dir / "bands"
     bands_dir.mkdir(parents=True, exist_ok=True)
     path = bands_dir / name
     with path.open("wb") as handle:
         handle.truncate(size)
+        if not head_zero and size > 0 and zero_tail < size:
+            handle.seek(0)
+            handle.write(b"\x5a")
         if size > 0 and zero_tail < size:
             handle.seek(size - zero_tail - 1)
             handle.write(b"\x5a")
@@ -130,7 +134,9 @@ class BandCheckUnitTests(unittest.TestCase):
         res = bc.scan(str(bundle), seen=["c0"], now=self.now)
         self.assertEqual(res["total"], 6)
         self.assertEqual(res["good"], ["a0", "a1"])
-        self.assertEqual(res["bad"], ["b0", "b1", "b2"])
+        self.assertEqual(res["natural"], ["b0", "b1"])
+        self.assertEqual(res["bad"], ["b2"])
+        self.assertEqual(res["recheck"], ["a0", "a1", "b0", "b1"])
         self.assertEqual(res["unchecked"], [])
 
     def test_immature_bands_skipped_until_full_and_aged(self):
@@ -140,12 +146,12 @@ class BandCheckUnitTests(unittest.TestCase):
                             mtime=(self.now - timedelta(minutes=10)).timestamp())
 
         r1 = bc.scan(str(bundle), seen=[], now=self.now)
-        self.assertEqual(r1, {"good": [], "bad": [], "unchecked": [], "total": 2})
+        self.assertEqual(r1, {"good": [], "bad": [], "natural": [], "recheck": [], "unchecked": [], "total": 2})
 
         write_band(bundle, "a0", size=BAND_BYTES, zero_tail=16384, mtime=self.old_mtime)
         os.utime(recent, (self.old_mtime, self.old_mtime))
         r2 = bc.scan(str(bundle), seen=[], now=self.now + timedelta(days=1))
-        self.assertEqual(r2, {"good": [], "bad": ["a0", "a1"], "unchecked": [], "total": 2})
+        self.assertEqual(r2, {"good": [], "bad": ["a0", "a1"], "natural": [], "recheck": [], "unchecked": [], "total": 2})
 
     def test_fifo_nonblocking_unchecked_and_non_hex_ignored(self):
         bundle = self.root / "JCV-Projects.sparsebundle"
@@ -498,6 +504,223 @@ class BandCheckUnitTests(unittest.TestCase):
         self.assertEqual(res["bad"], ["03"])
         self.assertEqual(res["unchecked"], [])
         self.assertEqual(events, [([], ["02"]), (["03"], ["02"])])
+
+    def test_three_conditions_matrix_and_block_rounding(self):
+        bundle = self.root / "JCV-Projects.sparsebundle"
+        # Missing cond 1 only: 4095 trailing zeros + next band has data -> good
+        write_band(bundle, "10", zero_tail=4095, mtime=self.old_mtime)
+        write_band(bundle, "11", zero_tail=0, mtime=self.old_mtime)
+        # Missing cond 2 only: 8 KiB zeros + next band has data -> natural
+        write_band(bundle, "20", zero_tail=8192, mtime=self.old_mtime)
+        write_band(bundle, "21", zero_tail=0, mtime=self.old_mtime)
+        # Missing cond 3 only: 16 KiB zeros + next band first 4 KiB all zero -> natural
+        write_band(bundle, "30", zero_tail=16384, mtime=self.old_mtime)
+        write_band(bundle, "31", zero_tail=0, mtime=self.old_mtime, head_zero=True)
+        # All 3 met: 16 KiB zeros + next band has non-zero byte at offset 4095 -> bad
+        write_band(bundle, "40", zero_tail=16384, mtime=self.old_mtime)
+        p41 = write_band(bundle, "41", zero_tail=0, mtime=self.old_mtime, head_zero=True)
+        with p41.open("r+b") as handle:
+            handle.seek(4095)
+            handle.write(b"\x01")
+        os.utime(p41, (self.old_mtime, self.old_mtime))
+        # Whole 4 KiB block rounding: 16384 + 100 -> 4 whole blocks (16 KiB) -> bad
+        write_band(bundle, "50", zero_tail=16384 + 100, mtime=self.old_mtime)
+        write_band(bundle, "51", zero_tail=0, mtime=self.old_mtime)
+        # Whole 4 KiB block rounding: 16384 - 1 -> 3 whole blocks (12 KiB) -> natural
+        write_band(bundle, "60", zero_tail=16384 - 1, mtime=self.old_mtime)
+        write_band(bundle, "61", zero_tail=0, mtime=self.old_mtime)
+
+        res = bc.scan(str(bundle), seen=[], now=self.now)
+        self.assertEqual(res["bad"], ["40", "50"])
+        self.assertEqual(res["natural"], ["20", "30", "60"])
+        self.assertEqual(res["good"], ["10", "11", "21", "31", "41", "51", "61"])
+        self.assertEqual(res["unchecked"], [])
+
+    def test_brief_table_samples(self):
+        bundle = self.root / "JCV-Projects.sparsebundle"
+        # 112 KiB tail + next band has data -> bad
+        write_band(bundle, "10", zero_tail=112 * 1024, mtime=self.old_mtime)
+        write_band(bundle, "11", zero_tail=0, mtime=self.old_mtime)
+        # 52 KiB tail + next band head is 0 -> natural (not bad)
+        write_band(bundle, "20", zero_tail=52 * 1024, mtime=self.old_mtime)
+        write_band(bundle, "21", zero_tail=0, mtime=self.old_mtime, head_zero=True)
+        # 8 KiB tail + next band has data -> natural (not bad)
+        write_band(bundle, "30", zero_tail=8 * 1024, mtime=self.old_mtime)
+        write_band(bundle, "31", zero_tail=0, mtime=self.old_mtime)
+        # 256 KiB all 0 + next band has data -> bad
+        write_band(bundle, "40", zero_tail=256 * 1024, mtime=self.old_mtime)
+        write_band(bundle, "41", zero_tail=0, mtime=self.old_mtime)
+
+        res = bc.scan(str(bundle), seen=[], now=self.now)
+        self.assertEqual(res["bad"], ["10", "40"])
+        self.assertEqual(res["natural"], ["20", "30"])
+        self.assertEqual(res["good"], ["11", "21", "31", "41"])
+        self.assertEqual(res["unchecked"], [])
+
+    def test_next_band_edge_cases_and_cache_bypass(self):
+        bundle = self.root / "JCV-Projects.sparsebundle"
+        # Missing next band -> bad
+        write_band(bundle, "10", zero_tail=16384, mtime=self.old_mtime)
+        # Next band < 4 KiB (4095 bytes, all zero) -> bad
+        write_band(bundle, "20", zero_tail=16384, mtime=self.old_mtime)
+        write_band(bundle, "21", size=4095, zero_tail=4095, mtime=self.old_mtime, head_zero=True)
+        # Next band exact 4096 bytes all zero -> natural
+        write_band(bundle, "30", zero_tail=16384, mtime=self.old_mtime)
+        write_band(bundle, "31", size=4096, zero_tail=4096, mtime=self.old_mtime, head_zero=True)
+
+        # Next band unreadable (EACCES) -> bad
+        write_band(bundle, "40", zero_tail=16384, mtime=self.old_mtime)
+        write_band(bundle, "41", zero_tail=0, mtime=self.old_mtime, head_zero=True)
+        # Next band FIFO -> bad
+        write_band(bundle, "50", zero_tail=16384, mtime=self.old_mtime)
+        os.mkfifo(str(bundle / "bands" / "51"))
+        # Next band cold() raises OSError -> bad
+        write_band(bundle, "60", zero_tail=16384, mtime=self.old_mtime)
+        write_band(bundle, "61", zero_tail=0, mtime=self.old_mtime, head_zero=True)
+        # Next band cold() returns resident > 0 -> bad
+        write_band(bundle, "70", zero_tail=16384, mtime=self.old_mtime)
+        write_band(bundle, "71", zero_tail=0, mtime=self.old_mtime, head_zero=True)
+
+        orig_open = os.open
+        orig_cold = bc.cold
+        orig_pread = os.pread
+        fd_to_name = {}
+        events = []
+
+        def spy_open(path, flags, *args, **kwargs):
+            if path == "41":
+                raise PermissionError(13, "denied")
+            fd = orig_open(path, flags, *args, **kwargs)
+            if isinstance(path, str):
+                fd_to_name[fd] = path
+            return fd
+
+        def spy_cold(fd, size):
+            name = fd_to_name.get(fd)
+            events.append(("cold", name, size))
+            if name == "61":
+                raise OSError(5, "EIO")
+            if name == "71":
+                return 1
+            return orig_cold(fd, size)
+
+        def spy_pread(fd, length, offset):
+            events.append(("pread", fd_to_name.get(fd), offset, length))
+            return orig_pread(fd, length, offset)
+
+        with mock.patch.object(os, "open", side_effect=spy_open), \
+             mock.patch.object(bc, "cold", side_effect=spy_cold), \
+             mock.patch.object(os, "pread", side_effect=spy_pread):
+            res = bc.scan(str(bundle), seen=["41", "51", "61", "71"], now=self.now)
+
+        self.assertEqual(res["bad"], ["10", "20", "40", "50", "60", "70"])
+        self.assertEqual(res["natural"], ["30"])
+        self.assertEqual(res["unchecked"], [])
+        # Verify cold() was called for next band "31" BEFORE pread("31", 0, 4096)
+        cold_31_idx = next(i for i, e in enumerate(events) if e[:2] == ("cold", "31"))
+        pread_31_idx = next(i for i, e in enumerate(events) if e[:2] == ("pread", "31"))
+        self.assertLess(cold_31_idx, pread_31_idx)
+
+    def test_next_band_mid_read_write_marks_unchecked(self):
+        bundle = self.root / "JCV-Projects.sparsebundle"
+        write_band(bundle, "10", zero_tail=16384, mtime=self.old_mtime)
+        write_band(bundle, "11", zero_tail=0, mtime=self.old_mtime, head_zero=True)
+
+        orig_open = os.open
+        orig_fstat = os.fstat
+        target_fds = {}
+
+        def track_open(path, flags, *args, **kwargs):
+            fd = orig_open(path, flags, *args, **kwargs)
+            if path == "11":
+                target_fds[fd] = 0
+            return fd
+
+        def shifting_fstat(fd):
+            st = orig_fstat(fd)
+            if fd in target_fds:
+                target_fds[fd] += 1
+                if target_fds[fd] >= 2:
+                    return os.stat_result((
+                        st.st_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid, st.st_gid,
+                        st.st_size, st.st_atime, st.st_mtime + 1, st.st_ctime,
+                    ))
+            return st
+
+        with mock.patch.object(os, "open", side_effect=track_open), \
+             mock.patch.object(os, "fstat", side_effect=shifting_fstat):
+            res = bc.scan(str(bundle), seen=["11"], now=self.now)
+
+        self.assertEqual(res["bad"], [])
+        self.assertEqual(res["natural"], [])
+        self.assertEqual(res["unchecked"], [{"band": "10", "reason": "掃描途中又被寫過"}])
+
+    def test_hex_carry_without_zero_padding(self):
+        bundle = self.root / "JCV-Projects.sparsebundle"
+        # "9" -> "a" (head zero -> natural)
+        write_band(bundle, "9", zero_tail=16384, mtime=self.old_mtime)
+        write_band(bundle, "a", zero_tail=0, mtime=self.old_mtime, head_zero=True)
+        # "f" -> "10" (head zero -> natural)
+        write_band(bundle, "f", zero_tail=16384, mtime=self.old_mtime)
+        write_band(bundle, "10", zero_tail=0, mtime=self.old_mtime, head_zero=True)
+        # "ff" -> "100" (head zero -> natural)
+        write_band(bundle, "ff", zero_tail=16384, mtime=self.old_mtime)
+        write_band(bundle, "100", zero_tail=0, mtime=self.old_mtime, head_zero=True)
+        # Put a misleading zero-padded "00a" with data to ensure it's NOT used
+        write_band(bundle, "00a", zero_tail=0, mtime=self.old_mtime)
+
+        r_nat = bc.scan(str(bundle), seen=["a", "10", "100", "00a"], now=self.now)
+        self.assertEqual(r_nat["bad"], [])
+        self.assertEqual(r_nat["natural"], ["9", "f", "ff"])
+
+        # Now flip "100" to have non-zero head -> "ff" MUST be bad
+        write_band(bundle, "100", zero_tail=0, mtime=self.old_mtime, head_zero=False)
+        r_bad = bc.scan(str(bundle), seen=["a", "10", "100", "00a"], now=self.now)
+        self.assertEqual(r_bad["bad"], ["ff"])
+        self.assertEqual(r_bad["natural"], ["9", "f"])
+
+    def test_scan_recheck_lifecycle_and_natural_not_in_zero(self):
+        bundle = self.root / "JCV-Projects.sparsebundle"
+        checked_at = (self.now - timedelta(hours=4)).timestamp()
+        unchanged_mtime = (self.now - timedelta(hours=5)).timestamp()
+        modified_mtime = (self.now - timedelta(hours=2)).timestamp()
+
+        write_band(bundle, "a0", zero_tail=0, mtime=unchanged_mtime)        # recheck, unchanged, good -> dropped
+        write_band(bundle, "b0", zero_tail=8192, mtime=unchanged_mtime)     # recheck, unchanged, natural -> dropped, not counted as new natural
+        write_band(bundle, "c0", zero_tail=16384, mtime=unchanged_mtime)    # recheck, unchanged, silently turned bad -> caught!
+        write_band(bundle, "d0", zero_tail=0, mtime=modified_mtime)         # recheck + modified, good -> stays in recheck
+        write_band(bundle, "e0", zero_tail=8192, mtime=modified_mtime)      # seen + modified, natural -> natural & recheck
+        write_band(bundle, "f0", zero_tail=8192, mtime=unchanged_mtime)     # unseen, natural -> natural & recheck
+
+        res = bc.scan(
+            str(bundle),
+            seen=["a0", "b0", "c0", "d0", "e0"],
+            now=self.now,
+            zero=[],
+            checked_at=checked_at,
+            recheck=["a0", "b0", "c0", "d0"],
+        )
+        self.assertEqual(res["bad"], ["c0"])
+        self.assertEqual(res["good"], ["a0", "d0"])
+        self.assertEqual(res["natural"], ["e0", "f0"])
+        self.assertEqual(res["recheck"], ["d0", "e0", "f0"])
+        self.assertEqual(res["unchecked"], [])
+
+        # scan_baseline and scan_upgrade must NOT put natural holes in zero
+        base = bc.scan_baseline(str(bundle), workers=2)
+        self.assertIn("b0", base["full"])
+        self.assertNotIn("b0", base["zero"])
+        self.assertNotIn("e0", base["zero"])
+        self.assertNotIn("f0", base["zero"])
+        self.assertIn("c0", base["zero"])
+
+        upg = bc.scan_upgrade(str(bundle), seen=["a0", "b0", "c0", "d0", "e0"], now=self.now, workers=2)
+        self.assertEqual(upg["bad"], [])
+        self.assertEqual(upg["natural"], ["f0"])
+        self.assertEqual(upg["recheck"], ["f0"])
+        self.assertNotIn("b0", upg["zero"])
+        self.assertNotIn("e0", upg["zero"])
+        self.assertIn("c0", upg["zero"])
 
 
 class BandCheckReleaseTests(unittest.TestCase):
