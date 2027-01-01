@@ -428,7 +428,7 @@ def load_state(state_path: Path) -> dict:
             item for item in raw_pending
             if isinstance(item, dict) and isinstance(item.get("text"), str)
         ]
-        st["pending_notifications"] = cleaned_pending[-MAX_PENDING_NOTIFICATIONS:]
+        st["pending_notifications"] = _trim_pending_notifications(cleaned_pending)
     elif "pending_notifications" in st:
         st["pending_notifications"] = []
     return st
@@ -2246,6 +2246,15 @@ _SUCCESS_KINDS = ("DEPLOYED", "RECONCILED")
 _RETRY_NOTICE = "（上一則可能已送到）\n"
 
 
+def _trim_pending_notifications(pending: list[dict]) -> list[dict]:
+    excess = len(pending) - MAX_PENDING_NOTIFICATIONS
+    if excess <= 0:
+        return pending
+    successes = [i for i, item in enumerate(pending) if item.get("kind") in _SUCCESS_KINDS]
+    drop = set(successes[:excess])
+    return [item for i, item in enumerate(pending) if i not in drop][-MAX_PENDING_NOTIFICATIONS:]
+
+
 def _enqueue_pending_notification(
     state: dict,
     *,
@@ -2272,7 +2281,7 @@ def _enqueue_pending_notification(
     # A transient success must not evict an alert from a full queue.
     if not immediate or kind not in _SUCCESS_KINDS:
         pending.append(item)
-        state["pending_notifications"] = pending[-MAX_PENDING_NOTIFICATIONS:]
+        state["pending_notifications"] = _trim_pending_notifications(pending)
     return item
 
 
@@ -2305,6 +2314,7 @@ def _dispatch_state_save_failed_alert(
     tg_cfg: dict,
     now_utc: datetime,
     text: str | None = None,
+    rate_limit: bool = True,
 ) -> tuple[bool, str]:
     # state.json itself is unavailable. Keep this alert in its own receipt.
     marker_path = cd_root / "receipts" / "state-save-alert.json"
@@ -2323,7 +2333,7 @@ def _dispatch_state_save_failed_alert(
     try:
         atomic_write_json(marker_path, marker)
     except (OSError, CdError):
-        if now_utc.astimezone(timezone.utc).minute >= 5:
+        if rate_limit and now_utc.astimezone(timezone.utc).minute >= 5:
             return False, "rate_limited_hourly"
     ok, status = dispatch_telegram(tg_cfg, text)
     try:
@@ -4270,6 +4280,7 @@ def run_once(
                     tg_cfg=tg_cfg,
                     now_utc=now_utc,
                     text=alert_text,
+                    rate_limit=alert_text_fn is None,
                 )
                 return False, state_save_error
 
@@ -4309,7 +4320,7 @@ def run_once(
                 item.pop("unconfirmed", None)
                 if success and fresh:
                     pending.append(item)
-                state["pending_notifications"] = pending[-MAX_PENDING_NOTIFICATIONS:]
+                state["pending_notifications"] = _trim_pending_notifications(pending)
             if saved[0]:
                 _save_state_now()
             return saved, sent

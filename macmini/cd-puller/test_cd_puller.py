@@ -608,6 +608,46 @@ class NotificationRecoveryTests(unittest.TestCase):
         self.assertIn("記錄存不進去", self.inbox()[0])
         self.assertIn("主線檢查沒過", self.inbox()[1])
 
+    def test_deploy_and_reconcile_alert_when_state_and_marker_fail_after_preflight(self):
+        self.setup_repo()
+        write = cd.atomic_write_json
+
+        def fail_after_switch(path, data, mode=0o600):
+            if path.name == "state-save-alert.json" or (path == self.state and data["components"]):
+                raise OSError("disk full")
+            write(path, data, mode=mode)
+
+        with patch.object(cd, "atomic_write_json", fail_after_switch), redirect_stderr(io.StringIO()):
+            for minute in (15, 17):  # First deploys, then reconciles the live release.
+                result = _notification_tick(self.h.registry, "", "success", SAFE_NOW.replace(hour=2, minute=minute))
+                self.assertEqual(result["status"], "STATE_SAVE_FAILED")
+                self.assertEqual((self.h.runtime_root / "current").resolve().name, self.sha)
+        self.assertEqual(len(self.inbox()), 2)
+        for message in self.inbox():
+            self.assertIn(f"已經裝好 {self.sha[:12]}，記錄沒存到", message)
+
+    def test_full_queue_evicts_oldest_success_before_alerts(self):
+        self.setup_repo()
+        state = cd.default_state()
+        alert = {"kind": "CI_FAILED", "text": "主線紅燈"}
+        state["pending_notifications"] = [alert]
+        for i in range(19):
+            cd._enqueue_pending_notification(state, repo="demo", sha=str(i), kind="RECONCILED",
+                                             text=str(i), now_utc=SAFE_NOW)
+        cd.atomic_write_json(self.state, state)
+        _notification_tick(self.h.registry, "reject", "success")
+        state = cd.load_state(self.state)
+        pending = state["pending_notifications"]
+        self.assertEqual(pending[0], alert)
+        self.assertEqual([p["text"] for p in pending[1:-1]], [str(i) for i in range(1, 19)])
+        self.assertEqual(pending[-1]["kind"], "DEPLOYED")
+        for i in range(20):
+            cd._enqueue_pending_notification(state, repo="demo", sha=str(i), kind="WAIT_HUMAN",
+                                             text=str(i), now_utc=SAFE_NOW)
+            if i < 19:
+                self.assertEqual(state["pending_notifications"][0], alert)
+        self.assertEqual([p["text"] for p in state["pending_notifications"]], [str(i) for i in range(20)])
+
     def test_storage_alert_retries_when_storage_recovers(self):
         self.setup_repo()
         self.h.registry["repos"][0]["enabled"] = False
