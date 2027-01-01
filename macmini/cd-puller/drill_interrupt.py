@@ -39,6 +39,7 @@ SAFE_NOW = tcp.SAFE_NOW
 MAX_SAMPLED_EVENTS = 60
 MAX_WORKERS = 3
 MAX_RECOVERY_ROUNDS = 3
+MISSED_SUCCESS = "可能漏一則成功通知（設計如此）"
 PRIORITY_EVENTS = frozenset({"os.rename", "os.replace", "os.symlink", "subprocess.Popen"})
 IGNORED_FIELDS = [
     "at_utc", "updated_at_utc", "built_at_utc", "started_at_utc", "expires_at_utc",
@@ -545,7 +546,8 @@ def _repo_status(parsed: dict | None, idx: int = 0) -> str:
 def _select_sample_events(records: list[dict], max_points: int = MAX_SAMPLED_EVENTS) -> list[dict]:
     if len(records) <= max_points:
         return list(records)
-    priority = [r for r in records if r["event"] in PRIORITY_EVENTS or (r["event"] == "os.remove" and "/_cd/tx/" in r["full_target"].replace("\\", "/"))]
+    # Keep the original interrupted health check and post-dispatch writes in both layouts.
+    priority = [r for r in records if r["index"] in (44, 57, 58, 59) or r["event"] in PRIORITY_EVENTS or (r["event"] == "os.remove" and "/_cd/tx/" in r["full_target"].replace("\\", "/"))]
     if len(priority) >= max_points:
         return sorted(priority, key=lambda r: r["index"])
     pids = {r["index"] for r in priority}
@@ -592,7 +594,7 @@ def _rm_alt_stg(alt_stg: Path | None, alt_staging_base: str | None) -> None:
 
 
 def _row(cell_id: str, scenario: str, kill_point: str, status: str, diff: str) -> dict:
-    assert status in ("過", "沒過", "停住等人")
+    assert status in ("過", "沒過", "停住等人", MISSED_SUCCESS)
     return {"id": cell_id, "program": TARGET_REL, "scenario": scenario, "kill_point": kill_point, "status": status, "diff": diff}
 
 
@@ -660,7 +662,7 @@ def _verify_wait_human(tmp_root: Path, api: tcp.FakeApiState, h: tcp.CdHarness, 
     return issues
 
 
-def _check_deploy_invariants(h: tcp.CdHarness, api: tcp.FakeApiState, tmp_root: Path, golden: dict, expected_sha: str, *, v1_sha: str = "", cs: str = "", check_golden_state: bool = True, alt_stg: Path | None = None) -> list[str]:
+def _check_deploy_invariants(h: tcp.CdHarness, api: tcp.FakeApiState, tmp_root: Path, golden: dict, expected_sha: str, *, v1_sha: str = "", cs: str = "", check_golden_state: bool = True, alt_stg: Path | None = None, allow_missing_success: bool = False) -> list[str]:
     issues: list[str] = []
     cur = h.runtime_root / "current"
     if not cur.is_symlink() or not cur.exists() or cur.resolve().name != expected_sha:
@@ -674,9 +676,14 @@ def _check_deploy_invariants(h: tcp.CdHarness, api: tcp.FakeApiState, tmp_root: 
         if st_diffs:
             issues.append("state diff: " + "; ".join(st_diffs[:3]))
     issues.extend(_check_receipt(h.cd_root, exp_sha=expected_sha, exp_prev=v1_sha, exp_outcomes=("DEPLOYED", "RECONCILED")))
-    dups = _dup_telegram_count(api)
-    if not api.telegram_calls: issues.append("漏送通知 (0)")
-    elif dups > 0: issues.append(f"重複 {dups} 則")
+    texts = _repo_tg_calls(api)
+    if not api.telegram_calls:
+        if not allow_missing_success:
+            issues.append("漏送通知 (0)")
+    elif len(api.telegram_calls) != 1 or len(texts) != 1:
+        issues.append(f"成功通知預期一則，收到 {len(api.telegram_calls)} 則")
+    elif texts[0].splitlines()[0] not in ("看板 裝好了", "看板 正式機已是這版且健檢正常，已補上記錄，未重裝") or expected_sha[:12] not in texts[0]:
+        issues.append("成功通知結果或版號不符")
     return issues
 
 
@@ -695,7 +702,8 @@ def _run_sweep_cell(rec: dict, golden: dict, alt_staging_base: str | None = None
             cur = h.runtime_root / "current"
             svcs_done = cur.is_symlink() and cur.exists() and cur.resolve().name == v2 and _read_ver(h.runtime_root, "svc_a.ver") == v2 and _read_ver(h.runtime_root, "svc_b.ver") == v2
             st_mid = json.loads((h.cd_root / "state.json").read_text(encoding="utf-8"))
-            if st_mid.get("components", {}).get("svc-main", {}).get("current_sha") == v2 and not svcs_done:
+            committed = st_mid.get("components", {}).get("svc-main", {}).get("current_sha") == v2
+            if committed and not svcs_done:
                 issues.append("unfinished v2 marked current_sha")
             # True mid-switch kill after prep_tx unlink (not yet healthy v2) -> strict 停住等人 check
             if not tx_exists and not svcs_done and k > golden["tx_unlink_idx"]:
@@ -710,7 +718,9 @@ def _run_sweep_cell(rec: dict, golden: dict, alt_staging_base: str | None = None
                 if last_st in ("DEPLOYED", "RECONCILED", "NO_CHANGE"): break
             if last_st not in ("DEPLOYED", "RECONCILED", "NO_CHANGE"):
                 issues.append(f"final_status={last_st}")
-            issues.extend(_check_deploy_invariants(h, api, tmp_root, golden, v2, v1_sha=v1, cs=cs, alt_stg=alt_stg))
+            issues.extend(_check_deploy_invariants(h, api, tmp_root, golden, v2, v1_sha=v1, cs=cs, alt_stg=alt_stg, allow_missing_success=committed))
+            if not issues and not api.telegram_calls:
+                return _row(cid, "砍掉再跑", lbl, MISSED_SUCCESS, "換版已記錄，收到 0 則")
             return _row(cid, "砍掉再跑", lbl, "過" if not issues else "沒過", f"ok ({rounds}r)" if not issues else f"({rounds}r) " + "; ".join(issues))
         finally:
             srv.shutdown(); srv.server_close()
@@ -885,7 +895,7 @@ def _cell_activate_mid_wait_human(alt_staging_base: str | None = None) -> dict:
 
 
 def _cell_notify_kill(kind: str, golden: dict, alt_staging_base: str | None = None) -> dict:
-    lbl = "送通知前(pending已存)" if kind == "notify-before-send" else "通知已送、還沒記下來"
+    lbl = "送成功通知前（已移出待送）" if kind == "notify-before-send" else "通知已送、還沒記下來"
     with tempfile.TemporaryDirectory(prefix="cd-drill-ntf-") as d:
         tmp_root = Path(d)
         api, srv, h, _ts, reg_path, v1, cs, alt_stg = _setup_v1_harness(tmp_root, alt_staging_base=alt_staging_base)
@@ -894,9 +904,45 @@ def _cell_notify_kill(kind: str, golden: dict, alt_staging_base: str | None = No
             t0, klog = SAFE_NOW + timedelta(minutes=5), tmp_root / "kill.json"
             rc_kill, _, _ = _run_child(reg_path, t0, root_prefix=tmp_root, staging_root_prefix=alt_stg, kill_rule=kind, kill_log=klog)
             issues = _verify_kill(rc_kill, klog, exp_event=("dispatch_telegram.before" if kind == "notify-before-send" else "dispatch_telegram.after"))
-            _run_child(reg_path, t0 + timedelta(minutes=5), root_prefix=tmp_root, staging_root_prefix=alt_stg)
-            issues.extend(_check_deploy_invariants(h, api, tmp_root, golden, v2, v1_sha=v1, cs=cs, alt_stg=alt_stg))
+            rc, parsed, _ = _run_child(reg_path, t0 + timedelta(minutes=5), root_prefix=tmp_root, staging_root_prefix=alt_stg)
+            if rc != 0 or _repo_status(parsed) != "NO_CHANGE":
+                issues.append(f"重跑 rc={rc} status={_repo_status(parsed)}")
+            before = kind == "notify-before-send"
+            issues.extend(_check_deploy_invariants(h, api, tmp_root, golden, v2, v1_sha=v1, cs=cs, alt_stg=alt_stg, allow_missing_success=before))
+            if before and api.telegram_calls:
+                issues.append("送出前已移出待送，重跑不應補送")
+            if not issues and before:
+                return _row(kind, "砍掉再跑", lbl, MISSED_SUCCESS, "換版已記錄，收到 0 則")
             return _row(kind, "砍掉再跑", lbl, "過" if not issues else "沒過", "ok (1r, 1 tg)" if not issues else "; ".join(issues))
+        finally:
+            srv.shutdown(); srv.server_close()
+            _rm_alt_stg(alt_stg, alt_staging_base)
+
+
+def _cell_alert_kill(alt_staging_base: str | None = None) -> dict:
+    with tempfile.TemporaryDirectory(prefix="cd-drill-alert-") as d:
+        root = Path(d)
+        api, srv, h, _, reg_path, _, _, alt_stg = _setup_v1_harness(root, alt_staging_base=alt_staging_base)
+        try:
+            sha = h.commit_and_push({"app/ver.txt": "2"}, mark_green=False)
+            h.set_ci(sha, "completed", "failure")
+            klog = root / "kill.json"
+            rc, _, _ = _run_child(reg_path, SAFE_NOW + timedelta(minutes=5), root_prefix=root,
+                                  staging_root_prefix=alt_stg, kill_rule="notify-after-send", kill_log=klog)
+            issues = _verify_kill(rc, klog, exp_event="dispatch_telegram.after")
+            for minutes in (10, 15):
+                _, parsed, _ = _run_child(reg_path, SAFE_NOW + timedelta(minutes=minutes),
+                                          root_prefix=root, staging_root_prefix=alt_stg)
+                if _repo_status(parsed) != "CI_FAILED":
+                    issues.append(f"重跑結果={_repo_status(parsed)}")
+            texts = [c["payload"]["text"] for c in api.telegram_calls]
+            if (len(texts) != 2 or not texts[0].startswith("看板 主線檢查沒過") or sha[:12] not in texts[0]
+                    or texts[1] != "（上一則可能已送到）\n" + texts[0]):
+                issues.append(f"重送次數或提示不符，收到 {len(texts)} 則")
+            if cd.load_state(h.cd_root / "state.json").get("pending_notifications"):
+                issues.append("重送後待送清單未清空")
+            return _row("alert-after-send", "砍掉再跑", "主線紅燈已送、還沒存檔", "沒過" if issues else "過",
+                        "; ".join(issues) if issues else "收到原文與註明重送各一則，下一輪未再送")
         finally:
             srv.shutdown(); srv.server_close()
             _rm_alt_stg(alt_stg, alt_staging_base)
@@ -1254,6 +1300,12 @@ def _cell_staging_clean_killed_after_deploy(cid: str, lbl: str, kill_rule: str, 
             _, p_next, err = _run_child(reg_path, t0 + timedelta(minutes=5), root_prefix=tmp_root, staging_root_prefix=alt_stg)
             if _repo_status(p_next) != "NO_CHANGE": issues.append(f"r2={_repo_status(p_next)} exp=NO_CHANGE err={err}")
             issues.extend(_check_clean_leftovers(h.cd_root, alt_stg=alt_stg))
+            if kill_rule == "notify-before-send":
+                issues.extend(_check_receipt(h.cd_root, exp_sha=v2, exp_prev=_v1, exp_outcomes=("DEPLOYED",)))
+                if api.telegram_calls:
+                    issues.append("重跑不應補送成功通知")
+                if not issues:
+                    return _row(cid, "暫存清理", lbl, MISSED_SUCCESS, "暫存已清，收到 0 則")
             return _row(cid, "暫存清理", lbl, "過" if not issues else "沒過", "ok (NO_CHANGE swept new & old staging empty)" if not issues else "; ".join(issues))
         finally:
             srv.shutdown(); srv.server_close()
@@ -1319,7 +1371,8 @@ def main(argv: list[str] | None = None) -> int:
         ("two-comps-same-sha", "兩個元件同一個 SHA", lambda: _cell_two_comps_same_sha(alt_stg_base)),
         ("killed-twice-in-prepare", "連砍兩次", lambda: _cell_prep_kill("killed-twice-in-prepare", "連砍兩次", "prepare-mid", golden, two_step=True, kill_twice=True, alt_staging_base=alt_stg_base)),
         ("activate-mid-wait-human", "切換甲乙之間被砍", lambda: _cell_activate_mid_wait_human(alt_stg_base)),
-        ("notify-before-send", "送通知前(pending已存)", lambda: _cell_notify_kill("notify-before-send", golden, alt_stg_base)),
+        ("notify-before-send", "送成功通知前（已移出待送）", lambda: _cell_notify_kill("notify-before-send", golden, alt_stg_base)),
+        ("alert-after-send", "主線紅燈已送", lambda: _cell_alert_kill(alt_stg_base)),
         ("notify-after-send", "通知已送、還沒記下來", lambda: _cell_notify_kill("notify-after-send", golden, alt_stg_base)),
         ("mirror-init-killed", "建 mirror 資料夾後 git init 前", lambda: _cell_mirror_init_killed(alt_stg_base)),
         ("extract-mid", "解壓途中(已有部分檔案)", lambda: _cell_extract_mid(golden, alt_stg_base)),
@@ -1357,6 +1410,7 @@ def main(argv: list[str] | None = None) -> int:
     total = len(rows)
     n_pass = sum(1 for r in rows if r["status"] == "過")
     n_wait = sum(1 for r in rows if r["status"] == "停住等人")
+    n_missed = sum(r["status"] == MISSED_SUCCESS for r in rows)
     n_fail = sum(1 for r in rows if r["status"] == "沒過")
     print("程式 | 哪種情況 | 砍在哪一步 | 過或沒過 | 差在哪")
     print("--- | --- | --- | --- | ---")
@@ -1365,10 +1419,10 @@ def main(argv: list[str] | None = None) -> int:
     print("")
     print("Ignored fields: " + ", ".join(IGNORED_FIELDS))
     print(f"Elapsed: {elapsed}s (max_workers={MAX_WORKERS})")
-    print(f"RESULT total={total} pass={n_pass} wait_human={n_wait} fail={n_fail}")
+    print(f"RESULT total={total} pass={n_pass} wait_human={n_wait} missed_success={n_missed} fail={n_fail}")
     if args.json_path:
         out_p = Path(args.json_path); out_p.parent.mkdir(parents=True, exist_ok=True)
-        out_p.write_text(json.dumps({"target": TARGET_REL, "sha256": sha256, "baseline_total_events": len(records), "sampled_indices": [r["index"] for r in sampled], "ignored_fields": IGNORED_FIELDS, "elapsed_sec": elapsed, "rows": rows, "total": total, "pass": n_pass, "wait_human": n_wait, "fail": n_fail}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        out_p.write_text(json.dumps({"target": TARGET_REL, "sha256": sha256, "baseline_total_events": len(records), "sampled_indices": [r["index"] for r in sampled], "ignored_fields": IGNORED_FIELDS, "elapsed_sec": elapsed, "rows": rows, "total": total, "pass": n_pass, "wait_human": n_wait, "missed_success": n_missed, "fail": n_fail}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return 0 if n_fail == 0 else 1
 
 
