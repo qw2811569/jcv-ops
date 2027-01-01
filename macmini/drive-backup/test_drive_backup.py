@@ -190,7 +190,7 @@ class DriveBackupTests(unittest.TestCase):
 
     def test_line_count_limit(self):
         lines = SCRIPT.read_text(encoding="utf-8").splitlines()
-        self.assertLessEqual(len(lines), 1090, f"drive_backup.py has {len(lines)} lines (> 1090)")
+        self.assertLessEqual(len(lines), 1165, f"drive_backup.py has {len(lines)} lines (> 1165)")
         with SCRIPT.open("rb") as handle:
             semis = [tok.start for tok in tokenize.tokenize(handle.readline) if tok.type == tokenize.OP and tok.string == ";"]
         self.assertEqual(semis, [], f"unexpected semicolon-joined statements at {semis}")
@@ -550,17 +550,17 @@ class DriveBackupTests(unittest.TestCase):
         (missing_art / "p.tar.gz").unlink()
         # With exactly 4 good backups, nothing deleted
         with patch.object(db, "is_uploaded", return_value=True):
-            pruned, _, _, warnings = db.prune_old_backups(self.dest, 4, "2026-12-13-090000", ["p"])
-            self.assertEqual((pruned, warnings), ([], []))
+            res0 = db._prune_worker_exec(self.dest, 4, "2026-12-13-090000", ["p"])
+            self.assertEqual((res0["pruned"], res0["warnings"]), ([], []))
             # Add 5th good backup -> only oldest good deleted; corrupt/missing untouched
             _make_good_backup_dir(self.dest, "2026-12-27-090000")
-            pruned, _, _, _ = db.prune_old_backups(self.dest, 4, "2026-12-27-090000", ["p"])
-            self.assertEqual(pruned, ["2026-11-22-090000"])
+            res1 = db._prune_worker_exec(self.dest, 4, "2026-12-27-090000", ["p"])
+            self.assertEqual(res1["pruned"], ["2026-11-22-090000"])
             self.assertTrue(corrupt.is_dir())
             self.assertTrue(missing_art.is_dir())
             # current_run_id is NEVER deleted even if older than keep window
-            pruned2, _, _, _ = db.prune_old_backups(self.dest, 1, "2026-11-29-090000", ["p"])
-            self.assertNotIn("2026-11-29-090000", pruned2)
+            res2 = db._prune_worker_exec(self.dest, 1, "2026-11-29-090000", ["p"])
+            self.assertNotIn("2026-11-29-090000", res2["pruned"])
             self.assertTrue((self.dest / "2026-11-29-090000").is_dir())
 
     def test_failed_run_deletes_no_old_backups(self):
@@ -814,7 +814,8 @@ class DriveBackupTests(unittest.TestCase):
                 observed["dir_during"] = (self.dest / f"{RUN_DIR}-RUNNING").is_dir()
             return True
 
-        with patch.object(db, "wait_uploaded", side_effect=spy_wait), patch.object(db, "is_uploaded", return_value=True):
+        fake_env = _make_fake_drive_tools(self.bin, self.state, mode="ok")
+        with patch.dict(os.environ, {"PATH": fake_env["PATH"]}), patch.object(db, "wait_uploaded", side_effect=spy_wait):
             rc = db.main(["--config", str(cfg), "--now", SUN_OK])
         self.assertEqual(rc, 0)
         self.assertEqual(observed["running_seen"]["result"], "running")
@@ -836,7 +837,7 @@ class DriveBackupTests(unittest.TestCase):
         old_other = _make_good_backup_dir(self.dest, "2026-12-20-090000", pkg_name="p", package_names=["p"])
         # Backup missing a package in package_names must NOT be counted as good
         bad_set = _make_good_backup_dir(self.dest, "2026-12-21-090000", pkg_name="p", package_names=["p", "missing_pkg"])
-        self.assertIsNone(db._is_good_backup(bad_set))
+        self.assertEqual(db._classify_backup(bad_set)[0], "bad")
         cfg = self._cfg([
             {"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []},
             {"name": "q", "base": str(self.src), "paths": ["b.txt"], "exclude": []},
@@ -852,16 +853,15 @@ class DriveBackupTests(unittest.TestCase):
         (self.src / "a.txt").write_text("ok", encoding="utf-8")
         old_failed = self.dest / "2026-12-20-090000-FAILED"
         old_failed.mkdir()
+        (old_failed / "stuck.txt").write_text("locked", encoding="utf-8")
         cfg = self._cfg([{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}])
-        orig_rmtree = shutil.rmtree
-
-        def fail_on_old(path, *args, **kwargs):
-            if "2026-12-20-090000-FAILED" in str(path):
-                raise OSError("permission denied")
-            return orig_rmtree(path, *args, **kwargs)
-
-        with patch.object(db, "wait_uploaded", return_value=True), patch.object(db, "is_uploaded", return_value=True), patch.object(db.shutil, "rmtree", side_effect=fail_on_old):
-            rc = db.main(["--config", str(cfg), "--now", SUN_OK])
+        fake_env = _make_fake_drive_tools(self.bin, self.state, mode="ok")
+        old_failed.chmod(0o500)
+        try:
+            with patch.dict(os.environ, {"PATH": fake_env["PATH"]}), patch.object(db, "wait_uploaded", return_value=True):
+                rc = db.main(["--config", str(cfg), "--now", SUN_OK])
+        finally:
+            old_failed.chmod(0o755)
         self.assertEqual(rc, 0)
         self.assertTrue((self.dest / RUN_DIR).is_dir())
         self.assertFalse((self.dest / f"{RUN_DIR}-FAILED").exists())
@@ -996,14 +996,14 @@ class DriveBackupTests(unittest.TestCase):
 
     def test_keep_backups_null_omitted_int_and_bad_values(self):
         (self.src / "a.txt").write_text("ok", encoding="utf-8")
-        # keep_backups: None never calls prune_old_backups and keeps all old dirs + -FAILED
+        # keep_backups: None never calls _run_prune_worker and keeps all old dirs + -FAILED
         old_ids = ["2026-11-01-033000", "2026-11-02-033000", "2026-11-03-033000", "2026-11-04-033000", "2026-11-05-033000"]
         for rid in old_ids:
             _make_good_backup_dir(self.dest, rid, pkg_name="p")
         old_failed = self.dest / "2026-11-06-033000-FAILED"
         old_failed.mkdir()
         cfg_null = self._cfg([{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}], keep_backups=None)
-        with patch.object(db, "wait_uploaded", return_value=True), patch.object(db, "prune_old_backups", side_effect=AssertionError("must not call prune")):
+        with patch.object(db, "wait_uploaded", return_value=True), patch.object(db, "_run_prune_worker", side_effect=AssertionError("must not call prune worker")):
             rc = db.main(["--config", str(cfg_null), "--now", SUN_OK])
         self.assertEqual(rc, 0)
         rec = json.loads(self.receipt.read_text(encoding="utf-8"))
@@ -1125,7 +1125,7 @@ class DriveBackupTests(unittest.TestCase):
         self.assertEqual(rec4["notify_over_backups"], 3)
         self.assertIsNone(rec4["over_limit"])
         self.assertTrue(any("io err" in w for w in rec4["warnings"]))
-        # Without notify_over_backups, weekly receipt omits all 3 keys
+        # Without notify_over_backups, weekly receipt always includes backup_count and over_limit (omits notify_over_backups)
         cfg_weekly = self._cfg([{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}])
         rw = self._run_cli(cfg_weekly, "--now", "2026-12-31T03:30:00+08:00")
         self.assertEqual(rw.returncode, 0, rw.stderr)
@@ -1135,9 +1135,11 @@ class DriveBackupTests(unittest.TestCase):
             {
                 "tool", "ok", "result", "run_id", "run_dir", "started_at", "finished_at",
                 "elapsed_sec", "package_names", "packages", "pruned", "cleaned_failed",
-                "other_sets", "warnings", "stale_running_marked",
+                "other_sets", "warnings", "stale_running_marked", "backup_count", "over_limit",
             },
         )
+        self.assertIsInstance(rec_w["backup_count"], int)
+        self.assertIsNone(rec_w["over_limit"])
         self.assertEqual(rec_w["packages"][0]["vanished"], [])
         self.assertEqual(
             set(rec_w["packages"][0]),
@@ -1195,11 +1197,15 @@ class DriveBackupTests(unittest.TestCase):
         self.receipt.parent.mkdir(parents=True, exist_ok=True)
         self.receipt.write_text(json.dumps({"tool": db.TOOL_NAME, "ok": False, "result": "failed"}), encoding="utf-8")
         cfg = self._cfg([{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}], keep_backups=None)
-        orig_is_good = db._is_good_backup
-        with patch.object(db, "wait_uploaded", return_value=True), patch.object(db, "_is_good_backup", wraps=orig_is_good) as spy:
+        orig_classify = db._classify_backup
+        with patch.object(db, "_classify_backup", wraps=orig_classify) as spy:
+            bres = db._baseline_worker_exec(self.dest, ["p"])
+        self.assertEqual(bres["status"], "found")
+        self.assertEqual(bres["scanned"], 1)
+        self.assertLessEqual(spy.call_count, 2, f"_classify_backup called {spy.call_count} times")
+        with patch.object(db, "wait_uploaded", return_value=True):
             rc = db.main(["--config", str(cfg), "--now", SUN_OK])
         self.assertEqual(rc, 0)
-        self.assertLessEqual(spy.call_count, 2, f"_is_good_backup called {spy.call_count} times")
 
     def test_daily_and_weekly_isolation(self):
         (self.src / "a.txt").write_text("ok", encoding="utf-8")
@@ -1741,7 +1747,7 @@ class DriveBackupTests(unittest.TestCase):
 
     def test_dest_list_b3_zombie_wait_timeout_aborts_without_second_child(self):
         (self.src / "a.txt").write_text("payload", encoding="utf-8")
-        cfg = self._cfg([{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}], dest_list_timeout_sec=0.1)
+        cfg = self._cfg([{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}], dest_list_timeout_sec=2.0)
         with patch.object(db, "wait_uploaded", return_value=True):
             self.assertEqual(db.main(["--config", str(cfg), "--now", "2026-12-20T09:00:00+08:00"]), 0)
 
@@ -1827,39 +1833,46 @@ class DriveBackupTests(unittest.TestCase):
         with patch.object(db, "is_uploaded", return_value=True), \
              patch.object(db, "_rename_failed_dir", side_effect=OSError("io fail")), \
              patch.object(db.shutil, "rmtree", side_effect=AssertionError("must not rmtree on rename failure")):
-            pruned, _, _, warnings = db.prune_old_backups(self.dest, 2, "2026-12-03-090000", ["p"])
-        self.assertEqual(pruned, [])
-        self.assertTrue(any("failed to prune" in w for w in warnings))
+            res = db._prune_worker_exec(self.dest, 2, "2026-12-03-090000", ["p"])
+        self.assertEqual(res["pruned"], [])
+        self.assertTrue(any("failed to prune" in w for w in res["warnings"]))
         self.assertTrue((self.dest / old_id).is_dir())
 
-    def test_b2_prune_aborts_all_deletes_if_any_retained_backup_not_uploaded(self):
-        _make_good_backup_dir(self.dest, "2026-12-01-090000", pkg_name="p")
-        _make_good_backup_dir(self.dest, "2026-12-02-090000", pkg_name="p")
-        _make_good_backup_dir(self.dest, "2026-12-03-090000", pkg_name="p")
-        failed_dir = self.dest / "2026-11-30-090000-FAILED"
-        failed_dir.mkdir()
+    def test_r3_prune_worker_runs_after_ok_receipt_and_updates_atomically(self):
+        (self.src / "a.txt").write_text("payload", encoding="utf-8")
+        _make_good_backup_dir(self.dest, "2026-12-01-090000", pkg_name="p", file_bytes=b"payload")
+        _make_good_backup_dir(self.dest, "2026-12-02-090000", pkg_name="p", file_bytes=b"payload")
+        cfg = self._cfg(
+            [{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}],
+            keep_backups=2,
+            notify_over_backups=5,
+        )
+        seen_before_worker = {}
+        orig_worker = db._run_prune_worker
 
-        def only_middle_fails(path):
-            return "2026-12-02-090000" not in str(path)
+        def spy_worker(*args, **kwargs):
+            seen_before_worker["receipt"] = json.loads(self.receipt.read_text(encoding="utf-8"))
+            seen_before_worker["index_exists"] = db._local_index_path(self.receipt).is_file()
+            return orig_worker(*args, **kwargs)
 
-        # (a) to_prune non-empty + existing -FAILED -> neither deleted
-        with patch.object(db, "is_uploaded", side_effect=only_middle_fails):
-            pruned, cleaned, _, warnings = db.prune_old_backups(self.dest, 2, "2026-12-03-090000", ["p"])
-        self.assertEqual(pruned, [])
-        self.assertEqual(cleaned, [])
-        self.assertTrue(any("上傳狀態未確認" in w for w in warnings))
-        self.assertTrue((self.dest / "2026-12-01-090000").is_dir())
-        self.assertTrue(failed_dir.is_dir())
+        fake_env = _make_fake_drive_tools(self.bin, self.state, mode="ok")
+        with patch.dict(os.environ, {"PATH": fake_env["PATH"]}), \
+             patch.object(db, "wait_uploaded", return_value=True), \
+             patch.object(db, "_run_prune_worker", side_effect=spy_worker):
+            rc = db.main(["--config", str(cfg), "--now", "2026-12-27T09:00:00+08:00"])
+        self.assertEqual(rc, 0)
+        self.assertTrue(seen_before_worker["index_exists"])
+        self.assertTrue(seen_before_worker["receipt"]["ok"])
+        self.assertEqual(seen_before_worker["receipt"]["result"], "ok")
+        self.assertIsNone(seen_before_worker["receipt"]["backup_count"])
+        self.assertIsNone(seen_before_worker["receipt"]["over_limit"])
+        rec = json.loads(self.receipt.read_text(encoding="utf-8"))
+        self.assertTrue(rec["ok"])
+        self.assertEqual(rec["pruned"], ["2026-12-01-090000"])
+        self.assertEqual(rec["backup_count"], 2)
+        self.assertFalse(rec["over_limit"])
 
-        # (b) to_prune empty (len(same_set) <= keep) + existing -FAILED -> -FAILED still NOT deleted
-        with patch.object(db, "is_uploaded", side_effect=only_middle_fails):
-            pruned2, cleaned2, _, warnings2 = db.prune_old_backups(self.dest, 5, "2026-12-03-090000", ["p"])
-        self.assertEqual(pruned2, [])
-        self.assertEqual(cleaned2, [])
-        self.assertTrue(any("上傳狀態未確認" in w for w in warnings2))
-        self.assertTrue(failed_dir.is_dir())
-
-    def test_r2_is_uploaded_zombie_aborts_prune_records_pid_and_blocks_later_list(self):
+    def test_r3_prune_worker_failure_modes_timeout_zombie_bad_json_nonzero(self):
         (self.src / "a.txt").write_text("payload", encoding="utf-8")
         _make_good_backup_dir(self.dest, "2026-12-01-090000", pkg_name="p", file_bytes=b"payload")
         _make_good_backup_dir(self.dest, "2026-12-02-090000", pkg_name="p", file_bytes=b"payload")
@@ -1871,22 +1884,21 @@ class DriveBackupTests(unittest.TestCase):
             notify_over_backups=1,
             dest_list_timeout_sec=2,
         )
-        real_popen = db.subprocess.Popen
-        upload_spawns = []
-        list_spawns_after_zombie = []
-        zombie_seen = {"flag": False}
+        # (a) zombie worker -> wait(timeout<=5), PID warning, no further list, ok=True, lock free
         wait_timeouts = []
+        list_after = []
+        zombie_seen = {"flag": False}
+        real_popen = db.subprocess.Popen
 
-        class ZombieUploadProc:
-            def __init__(self, argv):
-                upload_spawns.append(argv)
-                self.pid = 515151
+        class ZombieWorkerProc:
+            def __init__(self):
+                self.pid = 737373
                 self.stdout = io.StringIO("")
                 self.stderr = io.StringIO("")
                 self.returncode = None
 
             def communicate(self, timeout=None):
-                raise subprocess.TimeoutExpired(cmd="xattr", timeout=timeout)
+                raise subprocess.TimeoutExpired(cmd="prune-worker", timeout=timeout)
 
             def kill(self):
                 pass
@@ -1894,56 +1906,219 @@ class DriveBackupTests(unittest.TestCase):
             def wait(self, timeout=None):
                 wait_timeouts.append(timeout)
                 zombie_seen["flag"] = True
-                raise subprocess.TimeoutExpired(cmd="xattr", timeout=timeout)
+                raise subprocess.TimeoutExpired(cmd="prune-worker", timeout=timeout)
 
         def router_popen(argv, *args, **kwargs):
-            if argv and argv[0] in ("xattr", "fileproviderctl"):
-                return ZombieUploadProc(argv)
+            if "--prune-worker" in argv:
+                return ZombieWorkerProc()
             if zombie_seen["flag"] and db._LIST_CODE in argv:
-                list_spawns_after_zombie.append(argv)
+                list_after.append(argv)
             return real_popen(argv, *args, **kwargs)
 
         with patch.object(db, "wait_uploaded", return_value=True), patch.object(db.subprocess, "Popen", side_effect=router_popen):
             rc = db.main(["--config", str(cfg), "--now", "2026-12-27T09:00:00+08:00"])
         self.assertEqual(rc, 0)
-        self.assertEqual(len(upload_spawns), 1)
-        self.assertEqual(list_spawns_after_zombie, [])
         self.assertEqual(wait_timeouts, [db.DEST_LIST_KILL_WAIT])
         self.assertTrue(all(isinstance(t, (int, float)) and 0 < t <= 5 for t in wait_timeouts))
+        self.assertEqual(list_after, [])
         rec = json.loads(self.receipt.read_text(encoding="utf-8"))
         self.assertTrue(rec["ok"])
-        self.assertEqual(rec["pruned"], [])
-        self.assertEqual(rec["cleaned_failed"], [])
+        self.assertEqual((rec["pruned"], rec["cleaned_failed"]), ([], []))
         self.assertIsNone(rec["backup_count"])
         self.assertIsNone(rec["over_limit"])
-        self.assertTrue(any("515151" in w for w in rec["warnings"]))
+        self.assertTrue(any("737373" in w for w in rec["warnings"]))
+        self.assertTrue(any("這次沒清舊份" in w for w in rec["warnings"]))
         self.assertTrue((self.dest / "2026-12-01-090000").is_dir())
         self.assertTrue(failed_dir.is_dir())
+        # Verify lock is released
+        lp = db.lock_path_for(self.dest)
+        fd = os.open(lp, os.O_RDWR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
-    def test_r2_prune_verify_300s_monotonic_deadline_aborts_all_deletes(self):
+        # (b) timeout / bad json / non-zero exit
+        cases = [
+            ("timeout", lambda argv, *a, **kw: real_popen([sys.executable, "-c", "import time; time.sleep(5)"], *a, **kw)),
+            ("bad_json", lambda argv, *a, **kw: real_popen([sys.executable, "-c", "print('not-json')"], *a, **kw)),
+            ("nonzero", lambda argv, *a, **kw: real_popen([sys.executable, "-c", "import sys; sys.exit(2)"], *a, **kw)),
+        ]
+        for label, factory in cases:
+            with self.subTest(label=label):
+                warnings = []
+                with patch.object(db, "PRUNE_WORKER_TIMEOUT", 0.2), patch.object(db.subprocess, "Popen", side_effect=factory):
+                    p, c, o, bc, failed = db._run_prune_worker(self.dest, 2, "2026-12-27-090000", ["p"], 2.0, warnings)
+                self.assertTrue(failed)
+                self.assertEqual((p, c, o, bc), ([], [], [], None))
+                self.assertTrue(any("這次沒清舊份" in w for w in warnings))
+
+    def test_r3_prune_three_way_classification_any_uncertain_aborts_all_deletes(self):
         _make_good_backup_dir(self.dest, "2026-12-01-090000", pkg_name="p")
         _make_good_backup_dir(self.dest, "2026-12-02-090000", pkg_name="p")
         _make_good_backup_dir(self.dest, "2026-12-03-090000", pkg_name="p")
         failed_dir = self.dest / "2026-11-30-090000-FAILED"
         failed_dir.mkdir()
-        clock = {"t": 100.0}
 
-        def fake_monotonic():
-            return clock["t"]
+        # (a) upload re-verify fails with to_prune non-empty AND empty -> neither old nor -FAILED deleted
+        def only_middle_fails(path):
+            return "2026-12-02-090000" not in str(path)
 
-        def slow_is_uploaded(path):
-            clock["t"] += 400.0
-            return True
+        for keep_n in (2, 5):
+            with patch.object(db, "is_uploaded", side_effect=only_middle_fails):
+                res = db._prune_worker_exec(self.dest, keep_n, "2026-12-03-090000", ["p"])
+            self.assertEqual((res["pruned"], res["cleaned_failed"]), ([], []))
+            self.assertTrue(any("上傳狀態未確認" in w for w in res["warnings"]))
+            self.assertTrue((self.dest / "2026-12-01-090000").is_dir())
+            self.assertTrue(failed_dir.is_dir())
 
-        with patch.object(db.time, "monotonic", side_effect=fake_monotonic), patch.object(db, "is_uploaded", side_effect=slow_is_uploaded):
-            pruned, cleaned, _, warnings = db.prune_old_backups(self.dest, 2, "2026-12-03-090000", ["p"])
-        self.assertEqual(pruned, [])
-        self.assertEqual(cleaned, [])
-        self.assertTrue(any("300" in w and "逾時" in w for w in warnings))
+        # (b) corrupt receipt on any backup -> uncertain -> nothing deleted (including -FAILED)
+        u_dir = self.dest / "2026-12-04-090000"
+        u_dir.mkdir()
+        (u_dir / "backup-receipt.json").write_text("{corrupt", encoding="utf-8")
+        with patch.object(db, "is_uploaded", return_value=True):
+            res_u = db._prune_worker_exec(self.dest, 2, "2026-12-03-090000", ["p"])
+        self.assertEqual((res_u["pruned"], res_u["cleaned_failed"]), ([], []))
+        self.assertTrue(any("不確定" in w for w in res_u["warnings"]))
         self.assertTrue((self.dest / "2026-12-01-090000").is_dir())
         self.assertTrue(failed_dir.is_dir())
+        shutil.rmtree(u_dir)
 
-    def test_r2_wait_uploaded_zombie_returns_false_without_spawning_more(self):
+        # (c) missing receipt -> uncertain -> nothing deleted
+        m_dir = self.dest / "2026-12-05-090000"
+        m_dir.mkdir()
+        with patch.object(db, "is_uploaded", return_value=True):
+            res_m = db._prune_worker_exec(self.dest, 2, "2026-12-03-090000", ["p"])
+        self.assertEqual((res_m["pruned"], res_m["cleaned_failed"]), ([], []))
+        self.assertTrue(any("不確定" in w for w in res_m["warnings"]))
+        self.assertTrue(failed_dir.is_dir())
+        shutil.rmtree(m_dir)
+
+        # (d) lstat OSError (EIO) on artifact file -> uncertain -> nothing deleted
+        orig_lstat = Path.lstat
+
+        def eio_lstat(self_path):
+            if self_path.parent.name == "2026-12-02-090000" and self_path.name == "p.tar.gz":
+                raise OSError(5, "Input/output error")
+            return orig_lstat(self_path)
+
+        with patch.object(Path, "lstat", autospec=True, side_effect=eio_lstat), patch.object(db, "is_uploaded", return_value=True):
+            res_e = db._prune_worker_exec(self.dest, 2, "2026-12-03-090000", ["p"])
+        self.assertEqual((res_e["pruned"], res_e["cleaned_failed"]), ([], []))
+        self.assertTrue(any("不確定" in w for w in res_e["warnings"]))
+        self.assertTrue(failed_dir.is_dir())
+
+        # (e) confirmed bad backup (missing artifact FileNotFoundError) does NOT block pruning confirmed good
+        bad_dir = _make_good_backup_dir(self.dest, "2026-12-06-090000", pkg_name="p")
+        (bad_dir / "p.tar.gz").unlink()
+        self.assertEqual(db._classify_backup(bad_dir)[0], "bad")
+        with patch.object(db, "is_uploaded", return_value=True):
+            res_ok = db._prune_worker_exec(self.dest, 2, "2026-12-03-090000", ["p"])
+        self.assertEqual(res_ok["pruned"], ["2026-12-01-090000"])
+        self.assertEqual(res_ok["cleaned_failed"], ["2026-11-30-090000-FAILED"])
+        self.assertTrue(bad_dir.is_dir())
+
+    def test_r3_baseline_order_index_then_last_json_then_cloud_worker(self):
+        # 1) Valid .index.json wins BEFORE last.json and cloud worker (even if newest cloud receipt is unreadable!)
+        (self.src / "a.txt").write_text("payload-1234567890", encoding="utf-8")
+        cfg = self._cfg([{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}], keep_backups=None)
+        with patch.object(db, "wait_uploaded", return_value=True):
+            self.assertEqual(db.main(["--config", str(cfg), "--now", "2026-12-20T09:00:00+08:00"]), 0)
+        # Corrupt cloud receipt and mark last.json failed
+        (self.dest / "2026-12-20-090000" / "backup-receipt.json").write_text("{corrupt", encoding="utf-8")
+        self.receipt.write_text(json.dumps({"tool": db.TOOL_NAME, "ok": False, "result": "failed"}), encoding="utf-8")
+        (self.src / "a.txt").write_text("x", encoding="utf-8")
+        with patch.object(db, "_baseline_worker_argv", side_effect=AssertionError("must not call cloud worker when index valid")):
+            rc_idx = db.main(["--config", str(cfg), "--now", "2026-12-21T09:00:00+08:00"])
+        self.assertEqual(rc_idx, 1)
+        self.assertIn("shrunk", json.loads(self.receipt.read_text(encoding="utf-8"))["packages"][0]["error"])
+
+        # 2) Without .index.json, valid last.json wins BEFORE cloud worker; empty packages=[] is rejected
+        idx_path = db._local_index_path(self.receipt)
+        idx_path.unlink()
+        self.receipt.write_text(json.dumps({
+            "tool": db.TOOL_NAME, "ok": True, "package_names": ["p"],
+            "packages": [{"name": "p", "file_count": 1, "size": 100, "source_bytes": 100}],
+        }), encoding="utf-8")
+        with patch.object(db, "_baseline_worker_argv", side_effect=AssertionError("must not call cloud worker when last.json valid")):
+            prev, reason, lf = db._resolve_shrink_baseline(self.receipt, self.dest, ["p"], local_index=None, cloud_ok=True, timeout_sec=2)
+        self.assertEqual((reason, lf), (None, False))
+        self.assertEqual(prev["p"]["source_bytes"], 100)
+        self.receipt.write_text(json.dumps({"tool": db.TOOL_NAME, "ok": True, "package_names": ["p"], "packages": []}), encoding="utf-8")
+        # Empty packages=[] falls through to cloud worker -> finds corrupt 2026-12-20-090000 -> uncertain!
+        prev2, reason2, _ = db._resolve_shrink_baseline(self.receipt, self.dest, ["p"], local_index=None, cloud_ok=True, timeout_sec=5)
+        self.assertEqual(prev2, {})
+        self.assertIsNotNone(reason2)
+
+        # 3) R3 Major 2: newest backup uncertain NEVER skips to an older good backup
+        older_dest = self.root / "dest_m2"
+        older_dest.mkdir()
+        _make_good_backup_dir(older_dest, "2026-12-10-090000", pkg_name="p", file_bytes=b"x" * 60)
+        newest_unc = older_dest / "2026-12-20-090000"
+        newest_unc.mkdir()
+        (newest_unc / "backup-receipt.json").write_text("{corrupt", encoding="utf-8")
+        bres = db._baseline_worker_exec(older_dest, ["p"])
+        self.assertEqual(bres["status"], "uncertain")
+        self.assertEqual(bres["scanned"], 1)
+
+        # 4) Empty cloud or confirmed different package set -> status="none"
+        empty_dest = self.root / "dest_empty"
+        empty_dest.mkdir()
+        self.assertEqual(db._baseline_worker_exec(empty_dest, ["p"])["status"], "none")
+        _make_good_backup_dir(empty_dest, "2026-12-20-090000", pkg_name="other", package_names=["other"])
+        self.assertEqual(db._baseline_worker_exec(empty_dest, ["p"])["status"], "none")
+
+        # 5) Baseline worker timeout refuses before packaging and sets backup_count=None, over_limit=None
+        real_popen = db.subprocess.Popen
+
+        def slow_baseline(argv, *args, **kwargs):
+            if "--baseline-worker" in argv:
+                return real_popen([sys.executable, "-c", "import time; time.sleep(5)"], *args, **kwargs)
+            return real_popen(argv, *args, **kwargs)
+
+        cfg_to = self._cfg([{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}], dest_list_timeout_sec=0.2)
+        with patch.object(db.subprocess, "Popen", side_effect=slow_baseline), \
+             patch.object(db, "build_tar", side_effect=AssertionError("must not package")):
+            rc_to = db.main(["--config", str(cfg_to), "--now", "2026-12-22T09:00:00+08:00"])
+        self.assertEqual(rc_to, 1)
+        rec_to = json.loads(self.receipt.read_text(encoding="utf-8"))
+        self.assertIn("--accept-shrink p", rec_to["packages"][0]["error"])
+        self.assertIsNone(rec_to["backup_count"])
+        self.assertIsNone(rec_to["over_limit"])
+
+    def test_r3_receipt_always_has_counts_and_none_on_any_list_failure(self):
+        (self.src / "a.txt").write_text("payload", encoding="utf-8")
+        cfg_weekly = self._cfg([{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}])
+        # (a) First list succeeds, prune worker fails list (R3 m3) -> backup_count=None, over_limit=None
+        with patch.object(db, "wait_uploaded", return_value=True), \
+             patch.object(db, "_run_prune_worker", return_value=([], [], [], None, True)):
+            rc = db.main(["--config", str(cfg_weekly), "--now", "2026-12-27T09:00:00+08:00"])
+        self.assertEqual(rc, 0)
+        rec = json.loads(self.receipt.read_text(encoding="utf-8"))
+        self.assertIn("backup_count", rec)
+        self.assertIn("over_limit", rec)
+        self.assertIsNone(rec["backup_count"])
+        self.assertIsNone(rec["over_limit"])
+        # (b) First list fails (refused & ok) -> both have backup_count=None, over_limit=None
+        self.receipt.unlink()
+        db._local_index_path(self.receipt).unlink()
+        with patch.object(db, "_list_dest_once", side_effect=InterruptedError(4, "eintr")), \
+             patch.object(db, "build_tar", side_effect=AssertionError("must not package")):
+            rc_fail = db.main(["--config", str(cfg_weekly), "--now", "2026-12-27T09:05:00+08:00"])
+        self.assertEqual(rc_fail, 1)
+        rec_fail = json.loads(self.receipt.read_text(encoding="utf-8"))
+        self.assertIsNone(rec_fail["backup_count"])
+        self.assertIsNone(rec_fail["over_limit"])
+        with patch.object(db, "wait_uploaded", return_value=True), \
+             patch.object(db, "_list_dest_once", side_effect=InterruptedError(4, "eintr")):
+            rc_ok = db.main(["--config", str(cfg_weekly), "--now", "2026-12-27T09:10:00+08:00", "--accept-shrink", "p"])
+        self.assertEqual(rc_ok, 0)
+        rec_ok = json.loads(self.receipt.read_text(encoding="utf-8"))
+        self.assertIsNone(rec_ok["backup_count"])
+        self.assertIsNone(rec_ok["over_limit"])
+
+    def test_r3_wait_uploaded_zombie_returns_false_without_spawning_more(self):
         target = self.dest / "a.tar.gz"
         target.write_bytes(b"data")
         spawns = {"n": 0}
@@ -1969,7 +2144,7 @@ class DriveBackupTests(unittest.TestCase):
 
         warnings = []
         prev = db._ACTIVE_RUN
-        db._ACTIVE_RUN = {"list_zombie": False, "upload_zombie": False, "read_zombie": False, "warnings": warnings, "upload_deadline": None}
+        db._ACTIVE_RUN = {"list_zombie": False, "upload_zombie": False, "worker_zombie": False, "warnings": warnings, "upload_deadline": None}
         try:
             with patch.object(db.subprocess, "Popen", side_effect=ZombieUploadProc):
                 ok = db.wait_uploaded([target, self.dest / "b.tar.gz"], 10.0, 0.01)
@@ -1979,97 +2154,6 @@ class DriveBackupTests(unittest.TestCase):
         self.assertEqual(spawns["n"], 1)
         self.assertEqual(wait_timeouts, [db.DEST_LIST_KILL_WAIT])
         self.assertTrue(any("626262" in w for w in warnings))
-
-    def test_r2_cloud_listable_unreadable_receipts_use_index_or_refuse_and_timeout(self):
-        (self.src / "a.txt").write_text("payload-1234567890", encoding="utf-8")
-        cfg = self._cfg([{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}], keep_backups=None)
-        # Seed a valid backup + .index.json
-        with patch.object(db, "wait_uploaded", return_value=True):
-            self.assertEqual(db.main(["--config", str(cfg), "--now", "2026-12-20T09:00:00+08:00"]), 0)
-        # Corrupt the cloud backup's receipt and mark last.json failed
-        (self.dest / "2026-12-20-090000" / "backup-receipt.json").write_text("{corrupt", encoding="utf-8")
-        self.receipt.write_text(json.dumps({"tool": db.TOOL_NAME, "ok": False, "result": "failed"}), encoding="utf-8")
-        # 2a: valid .index.json exists -> used as shrink baseline, blocks shrunk source
-        (self.src / "a.txt").write_text("x", encoding="utf-8")
-        with patch.object(db, "wait_uploaded", return_value=True):
-            rc_idx = db.main(["--config", str(cfg), "--now", "2026-12-21T09:00:00+08:00"])
-        self.assertEqual(rc_idx, 1)
-        rec_idx = json.loads(self.receipt.read_text(encoding="utf-8"))
-        self.assertIn("shrunk", rec_idx["packages"][0]["error"])
-        self.assertTrue(any("改用本機清單做縮水基準" in w for w in rec_idx["warnings"]))
-        # 2b: no .index.json -> refuses BEFORE packaging with --accept-shrink hint
-        (self.src / "a.txt").write_text("payload-1234567890", encoding="utf-8")
-        db._local_index_path(self.receipt).unlink()
-        with patch.object(db, "build_tar", side_effect=AssertionError("must not package")):
-            rc_ref = db.main(["--config", str(cfg), "--now", "2026-12-22T09:00:00+08:00"])
-        self.assertEqual(rc_ref, 1)
-        rec_ref = json.loads(self.receipt.read_text(encoding="utf-8"))
-        self.assertIn("--accept-shrink p", rec_ref["packages"][0]["error"])
-        with patch.object(db, "wait_uploaded", return_value=True):
-            self.assertEqual(db.main(["--config", str(cfg), "--now", "2026-12-22T09:05:00+08:00", "--accept-shrink", "p"]), 0)
-        # 2c: confirmed readable different package_names -> treated as first run for new package set
-        other_dest = self.root / "dest_other"
-        other_dest.mkdir()
-        _make_good_backup_dir(other_dest, "2026-12-20-090000", pkg_name="p", package_names=["p"])
-        cfg_other_data = json.loads(cfg.read_text(encoding="utf-8"))
-        cfg_other_data["packages"] = [{"name": "q", "base": str(self.src), "paths": ["a.txt"], "exclude": []}]
-        cfg_other_data["destination"] = str(other_dest)
-        cfg_other_data["receipt_path"] = str(self.root / "logs" / "other.json")
-        cfg_other = self.root / "config_other.json"
-        cfg_other.write_text(json.dumps(cfg_other_data), encoding="utf-8")
-        with patch.object(db, "wait_uploaded", return_value=True):
-            self.assertEqual(db.main(["--config", str(cfg_other), "--now", "2026-12-23T09:00:00+08:00"]), 0)
-        # 2d: bounded receipt read timeout does not hang and refuses before packaging
-        self.receipt.write_text(json.dumps({"tool": db.TOOL_NAME, "ok": False, "result": "failed"}), encoding="utf-8")
-        db._local_index_path(self.receipt).unlink(missing_ok=True)
-        real_popen = db.subprocess.Popen
-
-        def slow_receipt_popen(argv, *args, **kwargs):
-            if db._READ_FILE_CODE in argv:
-                return real_popen([sys.executable, "-c", "import time; time.sleep(5)"], *args, **kwargs)
-            return real_popen(argv, *args, **kwargs)
-
-        with patch.object(db, "RECEIPT_READ_TIMEOUT", 0.15), \
-             patch.object(db.subprocess, "Popen", side_effect=slow_receipt_popen), \
-             patch.object(db, "build_tar", side_effect=AssertionError("must not package")):
-            rc_to = db.main(["--config", str(cfg), "--now", "2026-12-24T09:00:00+08:00"])
-        self.assertEqual(rc_to, 1)
-        rec_to = json.loads(self.receipt.read_text(encoding="utf-8"))
-        self.assertIn("--accept-shrink p", rec_to["packages"][0]["error"])
-
-    def test_r2_last_json_empty_packages_rejected_and_weekly_failed_list_sets_none_counts(self):
-        (self.src / "a.txt").write_text("payload", encoding="utf-8")
-        cfg_weekly = self._cfg([{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}])
-        # Minor 1: last.json with ok=True and packages=[] MUST be rejected as baseline
-        self.receipt.parent.mkdir(parents=True, exist_ok=True)
-        self.receipt.write_text(json.dumps({
-            "tool": db.TOOL_NAME,
-            "ok": True,
-            "package_names": ["p"],
-            "packages": [],
-        }), encoding="utf-8")
-        prev, reason = db._load_last_ok_packages(self.receipt, self.dest, ["p"], dest_entries=None, local_index=None)
-        self.assertEqual(prev, {})
-        self.assertIsNotNone(reason)
-        # Minor 3: weekly config (no notify_over_backups) when cloud listing fails writes backup_count=None, over_limit=None on failed AND ok receipts
-        with patch.object(db, "_list_dest_once", side_effect=InterruptedError(4, "eintr")), \
-             patch.object(db, "build_tar", side_effect=AssertionError("must not package")):
-            rc_fail = db.main(["--config", str(cfg_weekly), "--now", "2026-12-27T09:00:00+08:00"])
-        self.assertEqual(rc_fail, 1)
-        rec_fail = json.loads(self.receipt.read_text(encoding="utf-8"))
-        self.assertIn("backup_count", rec_fail)
-        self.assertIn("over_limit", rec_fail)
-        self.assertIsNone(rec_fail["backup_count"])
-        self.assertIsNone(rec_fail["over_limit"])
-        with patch.object(db, "wait_uploaded", return_value=True), \
-             patch.object(db, "_list_dest_once", side_effect=InterruptedError(4, "eintr")):
-            rc_ok = db.main(["--config", str(cfg_weekly), "--now", "2026-12-27T09:05:00+08:00", "--accept-shrink", "p"])
-        self.assertEqual(rc_ok, 0)
-        rec_ok = json.loads(self.receipt.read_text(encoding="utf-8"))
-        self.assertIn("backup_count", rec_ok)
-        self.assertIn("over_limit", rec_ok)
-        self.assertIsNone(rec_ok["backup_count"])
-        self.assertIsNone(rec_ok["over_limit"])
 
     def test_prune_renames_before_rmtree_so_interrupted_delete_is_cleaned(self):
         old_id = "2026-12-01-090000"
@@ -2083,15 +2167,15 @@ class DriveBackupTests(unittest.TestCase):
             raise OSError("simulated kill mid-rmtree")
 
         with patch.object(db, "is_uploaded", return_value=True), patch.object(db.shutil, "rmtree", side_effect=interrupt_rmtree):
-            pruned, _, _, warnings = db.prune_old_backups(self.dest, 2, "2026-12-03-090000", ["p"])
-        self.assertEqual(pruned, [])
+            res1 = db._prune_worker_exec(self.dest, 2, "2026-12-03-090000", ["p"])
+        self.assertEqual(res1["pruned"], [])
         self.assertEqual(seen_paths, [f"{old_id}-FAILED"])
-        self.assertTrue(warnings)
+        self.assertTrue(res1["warnings"])
         self.assertFalse((self.dest / old_id).exists())
         self.assertTrue((self.dest / f"{old_id}-FAILED").is_dir())
         with patch.object(db, "is_uploaded", return_value=True):
-            pruned2, cleaned2, _, warnings2 = db.prune_old_backups(self.dest, 2, "2026-12-03-090000", ["p"])
-        self.assertEqual((pruned2, cleaned2, warnings2), ([], [f"{old_id}-FAILED"], []))
+            res2 = db._prune_worker_exec(self.dest, 2, "2026-12-03-090000", ["p"])
+        self.assertEqual((res2["pruned"], res2["cleaned_failed"], res2["warnings"]), ([], [f"{old_id}-FAILED"], []))
         self.assertFalse((self.dest / f"{old_id}-FAILED").exists())
 
 

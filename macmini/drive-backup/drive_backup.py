@@ -7,20 +7,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 TAIPEI, TOOL_NAME, CHUNK, SCAN_CHUNK, SCAN_TAIL, MEM_BUF_LIMIT = timezone(timedelta(hours=8)), "jcv-drive-backup", 65536, 262144, 512, 64 * 1024 * 1024
 BUNDLE_CREATE_TIMEOUT, BUNDLE_VERIFY_TIMEOUT, DEST_LIST_TIMEOUT, DEST_LIST_KILL_WAIT = 1800, 600, 120, 5
-UPLOAD_XATTR_TIMEOUT, UPLOAD_FP_TIMEOUT, PRUNE_VERIFY_TIMEOUT, RECEIPT_READ_TIMEOUT = 10, 15, 300, 30
+UPLOAD_XATTR_TIMEOUT, UPLOAD_FP_TIMEOUT, PRUNE_WORKER_TIMEOUT = 10, 15, 600
 _UNSET = object()
 _ACTIVE_RUN: dict | None = None
-_READ_FILE_CODE = (
-    "import os, stat, sys\n"
-    "p = sys.argv[1]\n"
-    "st = os.lstat(p)\n"
-    "if not stat.S_ISREG(st.st_mode):\n"
-    "    sys.exit(3)\n"
-    "if st.st_size > 8 * 1024 * 1024:\n"
-    "    sys.exit(4)\n"
-    "with open(p, 'r', encoding='utf-8') as f:\n"
-    "    sys.stdout.write(f.read())\n"
-)
 _LIST_CODE = (
     "import json, os, re, stat, sys\n"
     "pat = re.compile(r'^\\d{4}-\\d{2}-\\d{2}-\\d{6}(?:-RUNNING|-FAILED(?:-\\d+)?)?$')\n"
@@ -132,9 +121,9 @@ def _kind_zombie(kind: str) -> bool:
     if _ACTIVE_RUN is None:
         return False
     if kind == "list":
-        return bool(_ACTIVE_RUN["list_zombie"] or _ACTIVE_RUN["upload_zombie"] or _ACTIVE_RUN["read_zombie"])
-    if kind == "read":
-        return bool(_ACTIVE_RUN["read_zombie"] or _ACTIVE_RUN["upload_zombie"])
+        return bool(_ACTIVE_RUN["list_zombie"] or _ACTIVE_RUN["upload_zombie"] or _ACTIVE_RUN["worker_zombie"])
+    if kind == "worker":
+        return bool(_ACTIVE_RUN["worker_zombie"] or _ACTIVE_RUN["upload_zombie"])
     return bool(_ACTIVE_RUN["upload_zombie"])
 def _record_zombie(kind: str, exc: _SubprocessZombieError, warnings: list[str] | None = None) -> None:
     msg = str(exc)
@@ -548,102 +537,125 @@ def build_bundles(pkg: dict, entries: list[tuple[Path, str, str, int]], stage: P
     mp = stage / f"{name}.manifest.json"
     _write_json_atomic(mp, {"package": name, "type": "git-bundle", "entries": manifest_entries, "excluded": [], "vanished": []})
     return arts + [mp], {"name": name, "file_count": len(manifest_entries), "size": total_size, "source_bytes": total_size, "sha256": sha256_file(mp), "excluded_count": 0, "skipped_large": [], "skipped_secrets": [], "vanished": [], "not_scanned": 0}
-def _read_receipt_doc(dir_path: Path, *, bounded: bool = True, timeout_sec: float | None = None) -> dict | None:
+def _scan_dest_entries(dest: Path) -> list[tuple[str, bool, bool]]:
+    out: list[tuple[str, bool, bool]] = []
+    with os.scandir(dest) as it:
+        for e in it:
+            try:
+                st = e.stat(follow_symlinks=False)
+                is_dir, is_reg = stat.S_ISDIR(st.st_mode), stat.S_ISREG(st.st_mode)
+            except OSError as exc:
+                if RUN_DIR_RE.fullmatch(e.name) or RUNNING_DIR_RE.fullmatch(e.name) or FAILED_DIR_RE.fullmatch(e.name):
+                    raise OSError(f"stat failed for {e.name}: {exc}")
+                is_dir, is_reg = False, False
+            out.append((e.name, is_dir, is_reg))
+    return out
+def _classify_backup(dir_path: Path) -> tuple[str, dict | None, str | None]:
     rec = dir_path / "backup-receipt.json"
-    if not bounded:
-        try:
-            data = json.loads(rec.read_text(encoding="utf-8")) if stat.S_ISREG(rec.lstat().st_mode) else None
-        except (OSError, ValueError):
-            return None
-        return data if isinstance(data, dict) else None
-    if _kind_zombie("read"):
-        return None
-    to = RECEIPT_READ_TIMEOUT if timeout_sec is None else timeout_sec
     try:
-        rc, out, _ = _run_bounded([sys.executable, "-I", "-B", "-c", _READ_FILE_CODE, str(rec)], to, "讀雲端收據")
-    except _SubprocessZombieError as exc:
-        _record_zombie("read", exc)
-        return None
-    except (TimeoutError, OSError):
-        return None
-    if rc != 0:
-        return None
+        rst = rec.lstat()
+    except OSError as exc:
+        return "uncertain", None, f"無法讀取收據：{exc}"
+    if not stat.S_ISREG(rst.st_mode):
+        return "bad", None, "收據不是一般檔案"
     try:
-        data = json.loads(out)
-    except ValueError:
-        return None
-    return data if isinstance(data, dict) else None
-def _is_good_backup(dir_path: Path, *, bounded: bool = True, timeout_sec: float | None = None, raw_out: list | None = None) -> dict | None:
-    data = _read_receipt_doc(dir_path, bounded=bounded, timeout_sec=timeout_sec)
-    if raw_out is not None:
-        raw_out.append(data)
-    if not isinstance(data, dict) or data.get("tool") != TOOL_NAME or data.get("ok") is not True:
-        return None
+        raw = rec.read_text(encoding="utf-8")
+    except OSError as exc:
+        return "uncertain", None, f"讀取收據失敗：{exc}"
+    try:
+        data = json.loads(raw)
+    except ValueError as exc:
+        return "uncertain", None, f"收據 JSON 損毀：{exc}"
+    if not isinstance(data, dict) or data.get("tool") != TOOL_NAME:
+        return "uncertain", None, "收據格式不明"
+    if data.get("ok") is not True:
+        return "bad", data, "收據標記失敗"
     pkgs, pkg_names = data.get("packages"), data.get("package_names")
     if not isinstance(pkgs, list) or not pkgs or not isinstance(pkg_names, list) or not pkg_names:
-        return None
+        return "bad", data, "收據包名清單不符"
     if not all(isinstance(n, str) and n for n in pkg_names) or len(pkgs) != len(pkg_names) or {p.get("name") for p in pkgs if isinstance(p, dict)} != set(pkg_names):
-        return None
+        return "bad", data, "收據包名清單不符"
     for pkg in pkgs:
         files = pkg.get("files") if isinstance(pkg, dict) and pkg.get("ok") is True else None
         if not isinstance(files, list) or not files:
-            return None
+            return "bad", data, "收據檔案欄位不符"
         for item in files:
             fname, fsize = (item.get("name"), item.get("size")) if isinstance(item, dict) else (None, None)
-            if not isinstance(fname, str) or not fname or fname in (".", "..") or "/" in fname or "\\" in fname or not isinstance(fsize, int):
-                return None
+            if not isinstance(fname, str) or not fname or fname in (".", "..") or "/" in fname or "\\" in fname or not _is_nonneg_int(fsize):
+                return "bad", data, "收據檔案欄位不符"
             try:
                 fst = (dir_path / fname).lstat()
-            except OSError:
-                return None
+            except FileNotFoundError:
+                return "bad", data, f"缺少備份檔 {fname}"
+            except OSError as exc:
+                return "uncertain", data, f"查詢檔案 {fname} 失敗：{exc}"
             if not stat.S_ISREG(fst.st_mode) or fst.st_size != fsize:
-                return None
-    return data
-def _load_last_ok_packages(rec_path: Path, dest: Path, pkg_names: list[str], *, dest_entries=_UNSET, local_index: dict | None = None, timeout_sec: float = DEST_LIST_TIMEOUT, warnings: list[str] | None = None) -> tuple[dict[str, dict], str | None]:
-    target_set, corrupt = set(pkg_names), False
+                return "bad", data, f"檔案大小不符 {fname}"
+    return "good", data, None
+def _baseline_worker_argv(dest: Path, pkg_names: list[str]) -> list[str]:
+    return [sys.executable, "-I", "-B", str(Path(__file__).resolve()), "--baseline-worker", "--dest", str(dest), "--pkg-names", json.dumps(pkg_names, ensure_ascii=False)]
+def _baseline_worker_exec(dest: Path, pkg_names: list[str]) -> dict:
+    entries = _scan_dest_entries(dest)
+    target_set = set(pkg_names)
+    candidates = sorted((name for name, is_dir, _ in entries if RUN_DIR_RE.fullmatch(name) and is_dir), reverse=True)
+    scanned, saw_same_bad = 0, False
+    for name in candidates:
+        scanned += 1
+        state, doc, reason = _classify_backup(dest / name)
+        if state == "uncertain":
+            return {"status": "uncertain", "reason": f"雲端備份 {name} 收據無法確認：{reason}", "scanned": scanned}
+        if state == "good":
+            if set(doc["package_names"]) == target_set:
+                return {"status": "found", "run_id": name, "packages": {p["name"]: p for p in doc["packages"]}, "scanned": scanned}
+            continue
+        rnames = doc.get("package_names") if isinstance(doc, dict) else None
+        if isinstance(rnames, list) and rnames and all(isinstance(n, str) and n for n in rnames) and set(rnames) != target_set:
+            continue
+        saw_same_bad = True
+    if saw_same_bad:
+        return {"status": "uncertain", "reason": "雲端既有備份不完整且找不到有效基準", "scanned": scanned}
+    return {"status": "none", "scanned": scanned}
+def _resolve_shrink_baseline(rec_path: Path, dest: Path, pkg_names: list[str], *, local_index: dict | None, cloud_ok: bool, timeout_sec: float, warnings: list[str] | None = None) -> tuple[dict[str, dict], str | None, bool]:
+    target_set = set(pkg_names)
+    if local_index is not None and set(local_index["package_names"]) == target_set:
+        return {p["name"]: p for p in local_index["packages"]}, None, False
     if os.path.lexists(rec_path):
         try:
             data = json.loads(rec_path.read_text(encoding="utf-8")) if stat.S_ISREG(rec_path.lstat().st_mode) else None
-            if not isinstance(data, dict) or data.get("tool") != TOOL_NAME or not isinstance(data.get("ok"), bool):
-                corrupt = True
-            elif data.get("ok") is True and isinstance(data.get("packages"), list) and len(data["packages"]) == len(target_set) and set(data.get("package_names") or ()) == target_set and all(_valid_pkg_metrics(p, require_sha=False) for p in data["packages"]) and {p["name"] for p in data["packages"]} == target_set:
-                return {p["name"]: p for p in data["packages"]}, None
         except (OSError, ValueError):
-            corrupt = True
-    if corrupt:
-        return {}, "previous receipt is corrupt"
-    if dest_entries is _UNSET and local_index is None:
-        dest_entries = _list_dest_with_retry(dest, timeout_sec, warnings=warnings)
-    if dest_entries is not None and dest_entries is not _UNSET:
-        candidates = sorted((name for name, is_dir, _ in dest_entries if RUN_DIR_RE.fullmatch(name) and is_dir), reverse=True)
-        scan_deadline = time.monotonic() + max(timeout_sec, RECEIPT_READ_TIMEOUT)
-        saw_unverified = False
-        for name in candidates:
-            rem = scan_deadline - time.monotonic()
-            if _kind_zombie("read") or rem <= 0:
-                saw_unverified = True
-                break
-            raw_holder: list = []
-            doc = _is_good_backup(dest / name, timeout_sec=min(RECEIPT_READ_TIMEOUT, rem), raw_out=raw_holder)
-            if doc is not None:
-                if set(doc["package_names"]) == target_set:
-                    return {p["name"]: p for p in doc["packages"] if isinstance(p, dict) and isinstance(p.get("name"), str)}, None
-                continue
-            raw = raw_holder[0] if raw_holder else None
-            rnames = raw.get("package_names") if isinstance(raw, dict) and raw.get("tool") == TOOL_NAME else None
-            if isinstance(rnames, list) and rnames and all(isinstance(n, str) and n for n in rnames) and set(rnames) != target_set:
-                continue
-            saw_unverified = True
-        if not saw_unverified:
-            return {}, None
-        if local_index is not None and set(local_index["package_names"]) == target_set:
-            if warnings is not None:
-                warnings.append("雲端既有備份收據無法讀取，改用本機清單做縮水基準")
-            return {p["name"]: p for p in local_index["packages"]}, None
-        return {}, "雲端有既有備份但收據無法讀取，且無可用的本機基準"
-    if local_index is not None and set(local_index["package_names"]) == target_set:
-        return {p["name"]: p for p in local_index["packages"]}, None
-    return {}, "雲端資料夾列不出來且無可用的本機基準"
+            return {}, "previous receipt is corrupt", False
+        if not isinstance(data, dict) or data.get("tool") != TOOL_NAME or not isinstance(data.get("ok"), bool):
+            return {}, "previous receipt is corrupt", False
+        if data.get("ok") is True and isinstance(data.get("packages"), list) and len(data["packages"]) == len(target_set) and set(data.get("package_names") or ()) == target_set and all(_valid_pkg_metrics(p, require_sha=False) for p in data["packages"]) and {p["name"] for p in data["packages"]} == target_set:
+            return {p["name"]: p for p in data["packages"]}, None, False
+    if not cloud_ok or _kind_zombie("worker"):
+        return {}, "雲端資料夾列不出來且無可用的本機基準", False
+    try:
+        rc, out, err = _run_bounded(_baseline_worker_argv(dest, pkg_names), timeout_sec, "查詢雲端基準")
+    except _SubprocessZombieError as exc:
+        _record_zombie("worker", exc, warnings)
+        return {}, f"雲端基準查詢子程序無法結束（PID {exc.pid}）", True
+    except (TimeoutError, OSError) as exc:
+        return {}, f"雲端既有備份無法確認（{exc}）", True
+    if rc != 0:
+        return {}, "雲端既有備份收據無法確認，且無可用的本機基準", True
+    try:
+        res = json.loads(out)
+    except ValueError:
+        return {}, "雲端基準查詢子程序輸出無效", True
+    if not isinstance(res, dict):
+        return {}, "雲端基準查詢子程序輸出無效", True
+    status = res.get("status")
+    if status == "found":
+        pkgs = res.get("packages")
+        if isinstance(pkgs, dict) and set(pkgs) == target_set and all(_valid_pkg_metrics(v, require_sha=False) for v in pkgs.values()):
+            return pkgs, None, False
+        return {}, "雲端基準查詢子程序輸出無效", True
+    if status == "none":
+        return {}, None, False
+    if status == "uncertain":
+        return {}, str(res.get("reason") or "雲端有既有備份但收據無法讀取，且無可用的本機基準"), False
+    return {}, "雲端基準查詢子程序輸出無效", True
 def _check_shrink(pkg_name: str, info: dict, prev: dict | None, accept_shrink: set[str], unverifiable_reason: str | None, shrink_check: str | None = None) -> None:
     if pkg_name in accept_shrink:
         return
@@ -727,49 +739,47 @@ def _mark_stale_running_failed(dest: Path, *, dest_entries=_UNSET, timeout_sec: 
             except OSError:
                 pass
     return sorted(marked)
-def prune_old_backups(dest: Path, keep: int, current_run_id: str, pkg_names: list[str], *, dest_entries=_UNSET, timeout_sec: float = DEST_LIST_TIMEOUT) -> tuple[list[str], list[str], list[str], list[str]]:
+def _prune_worker_argv(dest: Path, keep: int, current_run_id: str, pkg_names: list[str], list_timeout: float) -> list[str]:
+    return [sys.executable, "-I", "-B", str(Path(__file__).resolve()), "--prune-worker", "--dest", str(dest), "--keep", str(keep), "--run-id", current_run_id, "--pkg-names", json.dumps(pkg_names, ensure_ascii=False), "--list-timeout", str(list_timeout)]
+def _prune_worker_exec(dest: Path, keep: int, current_run_id: str, pkg_names: list[str], list_timeout: float = DEST_LIST_TIMEOUT) -> dict:
     global _ACTIVE_RUN
     warnings: list[str] = []
     created_ctx = _ACTIVE_RUN is None
     if created_ctx:
-        _ACTIVE_RUN = {"list_zombie": False, "upload_zombie": False, "read_zombie": False, "warnings": warnings, "upload_deadline": None}
-    prev_deadline = _ACTIVE_RUN["upload_deadline"]
+        _ACTIVE_RUN = {"list_zombie": False, "upload_zombie": False, "worker_zombie": False, "warnings": warnings, "upload_deadline": None}
     try:
-        entries = _list_dest_with_retry(dest, timeout_sec, warnings=warnings) if dest_entries is _UNSET else dest_entries
-        target_set, same_set, same_docs, other_sets, failed_dirs = set(pkg_names), [], {}, [], []
-        verify_deadline = time.monotonic() + PRUNE_VERIFY_TIMEOUT
+        try:
+            entries = _scan_dest_entries(dest)
+        except OSError as exc:
+            return {"pruned": [], "cleaned_failed": [], "other_sets": [], "warnings": [f"這次沒清舊份（雲端資料夾列不出來：{exc}）"], "list_failed": True, "backup_count": None}
+        target_set, same_set, same_docs, other_sets, failed_dirs, uncertain, total_run_dirs = set(pkg_names), [], {}, [], [], [], 0
         for name, is_dir, _ in entries:
             if not is_dir:
                 continue
             if FAILED_DIR_RE.fullmatch(name):
                 failed_dirs.append(name)
             elif RUN_DIR_RE.fullmatch(name):
-                rem = verify_deadline - time.monotonic()
-                if _kind_zombie("read") or rem <= 0:
-                    warnings.append("清理前讀取既有備份收據逾時或子程序無法結束，本次不刪任何舊備份")
-                    return [], [], sorted(other_sets), warnings
-                doc = _is_good_backup(dest / name, timeout_sec=min(RECEIPT_READ_TIMEOUT, rem))
-                if _kind_zombie("read") or time.monotonic() >= verify_deadline:
-                    warnings.append("清理前讀取既有備份收據逾時或子程序無法結束，本次不刪任何舊備份")
-                    return [], [], sorted(other_sets), warnings
-                if doc is not None:
+                total_run_dirs += 1
+                state, doc, reason = _classify_backup(dest / name)
+                if state == "uncertain":
+                    uncertain.append(f"{name}（{reason}）")
+                elif state == "good":
                     if set(doc["package_names"]) == target_set:
                         same_set.append(name)
                         same_docs[name] = doc
                     else:
                         other_sets.append(name)
+        if uncertain:
+            warnings.append(f"既有備份狀態不確定（{', '.join(uncertain[:3])}），本次不刪任何舊備份")
+            return {"pruned": [], "cleaned_failed": [], "other_sets": sorted(other_sets), "warnings": warnings, "list_failed": False, "backup_count": total_run_dirs}
         same_set.sort(reverse=True)
         to_prune = [] if len(same_set) <= keep else [d for d in same_set[keep:] if d != current_run_id]
         if to_prune or failed_dirs:
             to_keep = [d for d in same_set if d not in to_prune]
-            _ACTIVE_RUN["upload_deadline"] = verify_deadline
             for kid in to_keep:
-                if _kind_zombie("upload") or time.monotonic() >= verify_deadline or not _backup_all_uploaded(dest / kid, same_docs[kid], deadline=verify_deadline):
-                    if time.monotonic() >= verify_deadline:
-                        warnings.append(f"保留備份 {kid} 上傳重驗逾時（>{PRUNE_VERIFY_TIMEOUT}s），本次不刪任何舊備份")
-                    else:
-                        warnings.append(f"保留備份 {kid} 上傳狀態未確認，本次不刪任何舊備份")
-                    return [], [], sorted(other_sets), warnings
+                if _kind_zombie("upload") or not _backup_all_uploaded(dest / kid, same_docs[kid]):
+                    warnings.append(f"保留備份 {kid} 上傳狀態未確認，本次不刪任何舊備份")
+                    return {"pruned": [], "cleaned_failed": [], "other_sets": sorted(other_sets), "warnings": warnings, "list_failed": False, "backup_count": total_run_dirs}
         pruned_ok, cleaned_ok = [], []
         for old in to_prune:
             try:
@@ -788,12 +798,55 @@ def prune_old_backups(dest: Path, keep: int, current_run_id: str, pkg_names: lis
                 cleaned_ok.append(bad)
             except OSError as exc:
                 warnings.append(f"failed to remove {bad}: {exc}")
-        return pruned_ok, cleaned_ok, sorted(other_sets), warnings
+        try:
+            post_entries = _scan_dest_entries(dest)
+            backup_count = sum(1 for name, is_dir, _ in post_entries if RUN_DIR_RE.fullmatch(name) and is_dir)
+            list_failed = False
+        except OSError as exc:
+            warnings.append(f"count backups failed: {exc}")
+            backup_count, list_failed = None, True
+        return {"pruned": pruned_ok, "cleaned_failed": cleaned_ok, "other_sets": sorted(other_sets), "warnings": warnings, "list_failed": list_failed, "backup_count": backup_count}
     finally:
         if created_ctx:
             _ACTIVE_RUN = None
-        else:
-            _ACTIVE_RUN["upload_deadline"] = prev_deadline
+def _run_prune_worker(dest: Path, keep: int, current_run_id: str, pkg_names: list[str], list_timeout: float, warnings: list[str]) -> tuple[list[str], list[str], list[str], int | None, bool]:
+    if _kind_zombie("worker"):
+        warnings.append("這次沒清舊份（前序子程序無法結束）")
+        return [], [], [], None, True
+    try:
+        rc, out, err = _run_bounded(_prune_worker_argv(dest, keep, current_run_id, pkg_names, list_timeout), PRUNE_WORKER_TIMEOUT, "清理舊備份")
+    except _SubprocessZombieError as exc:
+        _record_zombie("worker", exc, warnings)
+        warnings.append(f"這次沒清舊份（{exc}）")
+        return [], [], [], None, True
+    except (TimeoutError, OSError) as exc:
+        warnings.append(f"這次沒清舊份（{exc}）")
+        return [], [], [], None, True
+    if rc != 0:
+        lines = (err or "").strip().splitlines()
+        detail = lines[-1] if lines else ""
+        warnings.append(f"這次沒清舊份（exit {rc}{': ' + detail if detail else ''}）")
+        return [], [], [], None, True
+    try:
+        res = json.loads(out)
+    except ValueError:
+        warnings.append("這次沒清舊份（清理子程序輸出無效）")
+        return [], [], [], None, True
+    if not isinstance(res, dict):
+        warnings.append("這次沒清舊份（清理子程序輸出無效）")
+        return [], [], [], None, True
+    for k in ("pruned", "cleaned_failed", "other_sets", "warnings"):
+        val = res.get(k)
+        if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+            warnings.append("這次沒清舊份（清理子程序輸出無效）")
+            return [], [], [], None, True
+    for w in res["warnings"]:
+        if w not in warnings:
+            warnings.append(w)
+    if res.get("list_failed"):
+        return res["pruned"], res["cleaned_failed"], res["other_sets"], None, True
+    bc = res.get("backup_count")
+    return res["pruned"], res["cleaned_failed"], res["other_sets"], (bc if _is_nonneg_int(bc) else None), False
 def preflight(cfg: dict, now: datetime, dry_run: bool, accept_shrink: set[str]) -> str | None:
     if is_blackout(now):
         return f"blackout window (Wed/Fri 13:00-22:00 Asia/Taipei): {now.astimezone(TAIPEI).isoformat()}"
@@ -883,19 +936,21 @@ def _execute_run(cfg: dict, now: datetime, rec_path: Path, accept_shrink: set[st
     if index_warn:
         warnings.append(index_warn)
     prev_run = _ACTIVE_RUN
-    _ACTIVE_RUN = {"list_zombie": False, "upload_zombie": False, "read_zombie": False, "warnings": warnings, "upload_deadline": None}
+    _ACTIVE_RUN = {"list_zombie": False, "upload_zombie": False, "worker_zombie": False, "warnings": warnings, "upload_deadline": None}
     try:
-        cloud_entries, list_error, stale_marked = None, None, []
+        cloud_entries, list_error, stale_marked, any_list_failed = None, None, [], False
         try:
             cloud_entries = _list_dest_with_retry(dest, list_timeout, warnings=warnings)
         except OSError as exc:
-            list_error = str(exc)
+            list_error, any_list_failed = str(exc), True
             warnings.append(f"這次沒列到雲端清單，份數不明（{list_error}）")
         if cloud_entries is not None:
             stale_marked = _mark_stale_running_failed(dest, dest_entries=cloud_entries, timeout_sec=list_timeout)
-        prev_pkgs, unverifiable_reason = _load_last_ok_packages(rec_path, dest, pkg_names, dest_entries=cloud_entries, local_index=local_index, timeout_sec=list_timeout, warnings=warnings)
+        prev_pkgs, unverifiable_reason, base_list_failed = _resolve_shrink_baseline(rec_path, dest, pkg_names, local_index=local_index, cloud_ok=(cloud_entries is not None), timeout_sec=list_timeout, warnings=warnings)
+        if base_list_failed:
+            any_list_failed = True
         stage, running_dir, final_dir = stage_root / run_id, dest / f"{run_id}-RUNNING", dest / run_id
-        _write_json_atomic(rec_path, {"tool": TOOL_NAME, "ok": False, "result": "running", "run_id": run_id, "run_dir": running_dir.name, "started_at": started_iso, "finished_at": None, "package_names": pkg_names, "packages": [], "stale_running_marked": stale_marked})
+        _write_json_atomic(rec_path, {"tool": TOOL_NAME, "ok": False, "result": "running", "run_id": run_id, "run_dir": running_dir.name, "started_at": started_iso, "finished_at": None, "package_names": pkg_names, "packages": [], "backup_count": None, "over_limit": None, "stale_running_marked": stale_marked})
         final_run_dir, top_error, renamed_to_final = running_dir.name, None, False
         pre_ok = True
         try:
@@ -962,7 +1017,7 @@ def _execute_run(cfg: dict, now: datetime, rec_path: Path, accept_shrink: set[st
                 os.rename(running_dir, final_dir)
                 renamed_to_final = True
                 final_run_dir = run_id
-                if _is_good_backup(final_dir, bounded=False) is None:
+                if _classify_backup(final_dir)[0] != "good":
                     raise RuntimeError("post-rename backup verification failed")
                 final_files = [final_dir / "backup-receipt.json"] + [final_dir / f["name"] for p in results for f in p["files"]]
                 if not wait_uploaded(final_files, timeout, poll):
@@ -972,61 +1027,78 @@ def _execute_run(cfg: dict, now: datetime, rec_path: Path, accept_shrink: set[st
         keep_backups, has_notify, notify_limit = cfg.get("keep_backups", 4), "notify_over_backups" in cfg, cfg.get("notify_over_backups")
         backup_count, over_limit = None, None
         if all_ok:
-            if cloud_entries is not None:
-                if keep_backups is not None:
-                    try:
-                        post_entries = _list_dest_with_retry(dest, list_timeout, warnings=warnings)
-                        pruned, cleaned_failed, other_sets, p_warns = prune_old_backups(dest, keep_backups, run_id, pkg_names, dest_entries=post_entries, timeout_sec=list_timeout)
-                        for w in p_warns:
-                            if w not in warnings:
-                                warnings.append(w)
-                    except OSError as exc:
-                        warnings.append(f"prune failed: {exc}")
-                if has_notify:
-                    try:
-                        backup_count = _count_completed_backups(dest, timeout_sec=list_timeout, warnings=warnings)
-                        over_limit = backup_count > notify_limit
-                    except OSError as exc:
-                        warnings.append(f"count backups failed: {exc}")
-                        backup_count, over_limit = None, None
             save_warn = _save_local_index(index_path, dest, run_id, finished_iso, pkg_names, results, file_shas)
             if save_warn:
                 warnings.append(save_warn)
-        else:
-            if list_error:
-                if top_error and "雲端資料夾列不出來" not in top_error:
-                    top_error = f"{list_error}; {top_error}"
-                elif not top_error:
-                    top_error = list_error
-            for candidate in ((running_dir, final_dir) if renamed_to_final else (running_dir,)):
-                if os.path.lexists(candidate):
-                    try:
-                        final_run_dir = _rename_failed_dir(dest, candidate, run_id)
-                    except OSError:
-                        pass
-        summary = {"tool": TOOL_NAME, "ok": all_ok, "result": "ok" if all_ok else "failed", "run_id": run_id, "run_dir": final_run_dir, "started_at": started_iso, "finished_at": datetime.now(TAIPEI).isoformat(), "elapsed_sec": round(time.monotonic() - t0, 2), "package_names": pkg_names, "packages": results, "pruned": pruned, "cleaned_failed": cleaned_failed, "other_sets": other_sets, "warnings": warnings, "stale_running_marked": stale_marked}
-        if all_ok and has_notify:
-            summary["backup_count"] = backup_count
-            summary["notify_over_backups"] = notify_limit
-            summary["over_limit"] = over_limit
-        elif list_error is not None:
-            summary["backup_count"] = None
-            summary["over_limit"] = None
+            if keep_backups is None and not any_list_failed:
+                try:
+                    backup_count = _count_completed_backups(dest, timeout_sec=list_timeout, warnings=warnings)
+                    over_limit = (backup_count > notify_limit) if has_notify else None
+                except OSError as exc:
+                    any_list_failed, backup_count, over_limit = True, None, None
+                    warnings.append(f"count backups failed: {exc}")
+            summary = {"tool": TOOL_NAME, "ok": True, "result": "ok", "run_id": run_id, "run_dir": final_run_dir, "started_at": started_iso, "finished_at": datetime.now(TAIPEI).isoformat(), "elapsed_sec": round(time.monotonic() - t0, 2), "package_names": pkg_names, "packages": results, "pruned": pruned, "cleaned_failed": cleaned_failed, "other_sets": other_sets, "warnings": warnings, "stale_running_marked": stale_marked, "backup_count": backup_count, "over_limit": over_limit}
             if has_notify:
                 summary["notify_over_backups"] = notify_limit
+            _write_json_atomic(rec_path, summary)
+            if keep_backups is not None and not any_list_failed:
+                pruned, cleaned_failed, other_sets, worker_count, worker_failed = _run_prune_worker(dest, keep_backups, run_id, pkg_names, list_timeout, warnings)
+                if worker_failed:
+                    any_list_failed, backup_count, over_limit = True, None, None
+                else:
+                    backup_count = worker_count
+                    over_limit = (backup_count > notify_limit) if (has_notify and backup_count is not None) else None
+                summary.update({"pruned": pruned, "cleaned_failed": cleaned_failed, "other_sets": other_sets, "warnings": warnings, "backup_count": backup_count, "over_limit": over_limit, "finished_at": datetime.now(TAIPEI).isoformat(), "elapsed_sec": round(time.monotonic() - t0, 2)})
+                _write_json_atomic(rec_path, summary)
+            return 0
+        if list_error:
+            if top_error and "雲端資料夾列不出來" not in top_error:
+                top_error = f"{list_error}; {top_error}"
+            elif not top_error:
+                top_error = list_error
+        for candidate in ((running_dir, final_dir) if renamed_to_final else (running_dir,)):
+            if os.path.lexists(candidate):
+                try:
+                    final_run_dir = _rename_failed_dir(dest, candidate, run_id)
+                except OSError:
+                    pass
+        summary = {"tool": TOOL_NAME, "ok": False, "result": "failed", "run_id": run_id, "run_dir": final_run_dir, "started_at": started_iso, "finished_at": datetime.now(TAIPEI).isoformat(), "elapsed_sec": round(time.monotonic() - t0, 2), "package_names": pkg_names, "packages": results, "pruned": pruned, "cleaned_failed": cleaned_failed, "other_sets": other_sets, "warnings": warnings, "stale_running_marked": stale_marked, "backup_count": None, "over_limit": None}
+        if has_notify:
+            summary["notify_over_backups"] = notify_limit
         if top_error:
             summary["error"] = top_error
         _write_json_atomic(rec_path, summary)
-        return 0 if all_ok else 1
+        return 1
     finally:
         _ACTIVE_RUN = prev_run
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--config", required=True)
+    ap.add_argument("--config")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--now")
     ap.add_argument("--accept-shrink", action="append", default=[])
+    ap.add_argument("--prune-worker", action="store_true")
+    ap.add_argument("--baseline-worker", action="store_true")
+    ap.add_argument("--dest")
+    ap.add_argument("--keep", type=int)
+    ap.add_argument("--run-id")
+    ap.add_argument("--pkg-names")
+    ap.add_argument("--list-timeout", type=float, default=DEST_LIST_TIMEOUT)
     args = ap.parse_args(argv)
+    if args.prune_worker:
+        if not args.dest or args.keep is None or not args.run_id or not args.pkg_names:
+            ap.error("--prune-worker requires --dest, --keep, --run-id, and --pkg-names")
+        res = _prune_worker_exec(Path(args.dest), args.keep, args.run_id, json.loads(args.pkg_names), args.list_timeout)
+        print(json.dumps(res, ensure_ascii=False))
+        return 0
+    if args.baseline_worker:
+        if not args.dest or not args.pkg_names:
+            ap.error("--baseline-worker requires --dest and --pkg-names")
+        res = _baseline_worker_exec(Path(args.dest), json.loads(args.pkg_names))
+        print(json.dumps(res, ensure_ascii=False))
+        return 0
+    if not args.config:
+        ap.error("--config is required")
     now = datetime.now(TAIPEI) if not args.now else datetime.fromisoformat(args.now.replace("Z", "+00:00"))
     now, accept_shrink = (now.replace(tzinfo=TAIPEI) if now.tzinfo is None else now), set(args.accept_shrink)
     cfg = json.loads(Path(args.config).expanduser().read_text(encoding="utf-8"))
@@ -1055,13 +1127,13 @@ def main(argv: list[str] | None = None) -> int:
             if err:
                 print(f"REFUSED: {err}", file=sys.stderr)
                 if not is_blackout(now) and not err.startswith("unknown --accept-shrink"):
-                    _write_json_atomic(rec_path, {"tool": TOOL_NAME, "ok": False, "result": "preflight_failed", "error": err, "finished_at": now.astimezone(TAIPEI).isoformat(), "packages": []})
+                    _write_json_atomic(rec_path, {"tool": TOOL_NAME, "ok": False, "result": "preflight_failed", "error": err, "finished_at": now.astimezone(TAIPEI).isoformat(), "packages": [], "backup_count": None, "over_limit": None})
                 return 1
             return _execute_run(cfg, now, rec_path, accept_shrink)
         except Exception as exc:
             msg = f"{type(exc).__name__}: {exc}"
             print(f"ERROR: {msg}", file=sys.stderr)
-            _write_json_atomic(rec_path, {"tool": TOOL_NAME, "ok": False, "result": "failed", "error": msg, "finished_at": datetime.now(TAIPEI).isoformat(), "packages": []})
+            _write_json_atomic(rec_path, {"tool": TOOL_NAME, "ok": False, "result": "failed", "error": msg, "finished_at": datetime.now(TAIPEI).isoformat(), "packages": [], "backup_count": None, "over_limit": None})
             return 1
     finally:
         os.close(lock_fd)

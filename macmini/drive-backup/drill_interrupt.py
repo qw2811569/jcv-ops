@@ -382,7 +382,12 @@ def _detail(ev, args):
     if ev == "os.rename" and len(args) >= 2:
         return f"{Path(str(args[0])).name}->{Path(str(args[1])).name}"
     if ev == "subprocess.Popen" and len(args) >= 2 and isinstance(args[1], (list, tuple)):
-        return " ".join(str(x) for x in args[1][:4])
+        parts = [str(x) for x in args[1]]
+        base = " ".join(parts[:4])
+        for flag in ("--prune-worker", "--baseline-worker"):
+            if flag in parts and flag not in base:
+                base += " " + flag
+        return base
     p = str(args[0])
     return p[-80:] if len(p) > 80 else p
 
@@ -489,6 +494,47 @@ if mode in ("dest_hang", "dest_eintr"):
         if ctrl.get("state_out"):
             Path(ctrl["state_out"]).write_text(json.dumps(state), encoding="utf-8")
     sys.exit(rc)
+
+if mode == "prune_worker_hang":
+    def fake_worker_argv(*args, **kwargs):
+        return [sys.executable, "-I", "-B", "-c", "import time\ntime.sleep(60)\n"]
+    with patch.object(db, "PRUNE_WORKER_TIMEOUT", 1.0), \
+         patch.object(db, "_prune_worker_argv", side_effect=fake_worker_argv):
+        sys.exit(db.main(["--config", ctrl["cfg"], "--now", ctrl["now"]]))
+
+if mode == "prune_worker_kill_midway":
+    orig_argv = db._prune_worker_argv
+    hit_out = ctrl["hit_out"]
+    target_token = ctrl["target_token"]
+    wrapper_code = (
+        "import json, os, runpy, signal, sys\n"
+        "hit_out, target_token = sys.argv[1], sys.argv[2]\n"
+        "script, rest = sys.argv[3], sys.argv[4:]\n"
+        "armed = True\n"
+        "def _hook(ev, args):\n"
+        "    global armed\n"
+        "    if not armed:\n"
+        "        return\n"
+        "    if ev in ('shutil.rmtree', 'os.remove', 'os.rmdir') and args and target_token in str(args[0]):\n"
+        "        armed = False\n"
+        "        payload = json.dumps({'event': ev, 'path': str(args[0])}).encode('utf-8')\n"
+        "        fd = os.open(hit_out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)\n"
+        "        try:\n"
+        "            os.write(fd, payload)\n"
+        "            os.fsync(fd)\n"
+        "        finally:\n"
+        "            os.close(fd)\n"
+        "        os.kill(os.getpid(), signal.SIGKILL)\n"
+        "sys.addaudithook(_hook)\n"
+        "sys.argv = [script] + rest\n"
+        "runpy.run_path(script, run_name='__main__')\n"
+    )
+    def wrap_worker_argv(*args, **kwargs):
+        real = orig_argv(*args, **kwargs)
+        # real is [py, "-I", "-B", script, ...flags]
+        return real[:3] + ["-c", wrapper_code, hit_out, target_token] + real[3:]
+    with patch.object(db, "_prune_worker_argv", side_effect=wrap_worker_argv):
+        sys.exit(db.main(["--config", ctrl["cfg"], "--now", ctrl["now"]]))
 
 raise SystemExit(f"unknown mode: {mode}")
 """
@@ -626,7 +672,7 @@ def _verify_minimal_index(fx: dict, expected_run_id: str) -> list[str]:
     return errs
 
 
-def run_one_kill(ev: dict, *, rename_final_idx: int, prune_rename_idx: int) -> dict:
+def run_one_kill(ev: dict, *, rename_final_idx: int, prune_worker_idx: int) -> dict:
     idx = ev["idx"]
     label = f"#{idx} {ev['event']} ({ev['detail']})"
     with tempfile.TemporaryDirectory(prefix=f"dr-k{idx}-", dir=_internal_temp_base()) as td:
@@ -683,10 +729,10 @@ def run_one_kill(ev: dict, *, rename_final_idx: int, prune_rename_idx: int) -> d
                     errs.append(f"pre-rerun old backup modified: {oid}")
             kept_old = OLD_IDS[1]
             kept_old_snap = pre_kill_snaps[kept_old]
-        elif idx <= prune_rename_idx:
+        elif idx <= prune_worker_idx:
             want_pre = sorted([*OLD_IDS, BASE_RUN_ID])
             if pre_completed != want_pre:
-                errs.append(f"pre-rerun completed mismatch (idx<={prune_rename_idx}): got {pre_completed} want {want_pre}")
+                errs.append(f"pre-rerun completed mismatch (idx<={prune_worker_idx}): got {pre_completed} want {want_pre}")
             for oid in OLD_IDS:
                 if not (fx["dest"] / oid).is_dir():
                     errs.append(f"pre-rerun old backup missing: {oid}")
@@ -700,13 +746,13 @@ def run_one_kill(ev: dict, *, rename_final_idx: int, prune_rename_idx: int) -> d
         else:
             want_pre = sorted([OLD_IDS[1], BASE_RUN_ID])
             if pre_completed != want_pre:
-                errs.append(f"pre-rerun completed mismatch (idx>{prune_rename_idx}): got {pre_completed} want {want_pre}")
+                errs.append(f"pre-rerun completed mismatch (idx>{prune_worker_idx}): got {pre_completed} want {want_pre}")
             if not (fx["dest"] / OLD_IDS[1]).is_dir():
                 errs.append(f"pre-rerun old backup missing: {OLD_IDS[1]}")
             elif _snap_dir(fx["dest"] / OLD_IDS[1]) != pre_kill_snaps[OLD_IDS[1]]:
                 errs.append(f"pre-rerun old backup modified: {OLD_IDS[1]}")
             if not (fx["dest"] / BASE_RUN_ID).is_dir():
-                return make_row("kill-rerun", label, 0, False, f"expected {BASE_RUN_ID} present before rerun (idx>{prune_rename_idx})")
+                return make_row("kill-rerun", label, 0, False, f"expected {BASE_RUN_ID} present before rerun (idx>{prune_worker_idx})")
             errs.extend(verify_restore(fx["dest"] / BASE_RUN_ID, fx, check_lock=False))
             kept_old = BASE_RUN_ID
             kept_old_snap = _snap_dir(fx["dest"] / BASE_RUN_ID)
@@ -967,6 +1013,135 @@ def case_b2_unverified_retained_no_prune() -> dict:
         return make_row("b2-unverified-retained-no-prune", "-", 1, not errs, "; ".join(errs) or "ok")
 
 
+def case_prune_worker_hang() -> dict:
+    with tempfile.TemporaryDirectory(prefix="dr-pwhang-", dir=_internal_temp_base()) as td:
+        fx = make_fixture(Path(os.path.realpath(td)))
+        seed_old_backups(fx)
+        old_snaps = {oid: _snap_dir(fx["dest"] / oid) for oid in OLD_IDS}
+        existing_failed = fx["dest"] / "2026-12-10-090000-FAILED"
+        existing_failed.mkdir()
+        cfg = write_cfg(fx, keep_backups=2, notify_over_backups=1)
+        ctrl = {"mode": "prune_worker_hang", "script": str(SCRIPT), "cfg": str(cfg), "dest": str(fx["dest"]), "now": BASE_TIME, "ignore_paths": []}
+        proc, timed = run_harness(ctrl, fx, timeout=15)
+        if timed or proc is None:
+            return make_row("prune-worker-hang", "worker sleep 60s", 1, False, "main hung past timeout")
+        errs: list[str] = []
+        rec = json.loads(fx["receipt"].read_text(encoding="utf-8")) if fx["receipt"].is_file() else {}
+        if proc.returncode != 0 or rec.get("ok") is not True:
+            errs.append(f"expected ok=True, got rc={proc.returncode} ok={rec.get('ok')!r}")
+        if not any("這次沒清舊份" in str(w) for w in rec.get("warnings") or []):
+            errs.append(f"missing '這次沒清舊份' warning: {rec.get('warnings')!r}")
+        if rec.get("backup_count") is not None or rec.get("over_limit") is not None:
+            errs.append(f"expected None counts, got {rec.get('backup_count')}/{rec.get('over_limit')}")
+        for oid in OLD_IDS:
+            if not (fx["dest"] / oid).is_dir() or _snap_dir(fx["dest"] / oid) != old_snaps[oid]:
+                errs.append(f"old backup altered: {oid}")
+        if not existing_failed.is_dir():
+            errs.append("existing -FAILED dir deleted despite hung worker")
+        lock_err = check_lock_free(fx["dest"], fx["root"])
+        if lock_err:
+            errs.append(lock_err)
+        errs.extend(verify_restore(fx["dest"] / BASE_RUN_ID, fx))
+        errs.extend(_verify_minimal_index(fx, BASE_RUN_ID))
+        return make_row("prune-worker-hang", "worker sleep 60s", 1, not errs, "; ".join(errs) or "ok")
+
+
+def case_prune_worker_killed_midway() -> dict:
+    with tempfile.TemporaryDirectory(prefix="dr-pwkill-", dir=_internal_temp_base()) as td:
+        fx = make_fixture(Path(os.path.realpath(td)))
+        seed_old_backups(fx)
+        keep_snap = _snap_dir(fx["dest"] / OLD_IDS[1])
+        existing_failed = fx["dest"] / "2026-12-10-090000-FAILED"
+        existing_failed.mkdir()
+        cfg = write_cfg(fx, keep_backups=2, notify_over_backups=5)
+        hit_out = fx["root"] / "pw-hit.json"
+        ctrl = {
+            "mode": "prune_worker_kill_midway",
+            "script": str(SCRIPT),
+            "cfg": str(cfg),
+            "dest": str(fx["dest"]),
+            "now": BASE_TIME,
+            "hit_out": str(hit_out),
+            "target_token": f"{OLD_IDS[0]}-FAILED",
+            "ignore_paths": [str(hit_out)],
+        }
+        proc, timed = run_harness(ctrl, fx, timeout=20)
+        if timed or proc is None:
+            return make_row("prune-worker-killed-midway", "rmtree", 1, False, "run1 timed out")
+        errs: list[str] = []
+        if not hit_out.is_file():
+            errs.append("worker kill hit marker missing")
+        rec1 = json.loads(fx["receipt"].read_text(encoding="utf-8")) if fx["receipt"].is_file() else {}
+        if proc.returncode != 0 or rec1.get("ok") is not True:
+            errs.append(f"run1 expected ok=True, got rc={proc.returncode} ok={rec1.get('ok')!r}")
+        if not any("這次沒清舊份" in str(w) for w in rec1.get("warnings") or []):
+            errs.append(f"run1 missing '這次沒清舊份' warning: {rec1.get('warnings')!r}")
+        if rec1.get("backup_count") is not None or rec1.get("over_limit") is not None:
+            errs.append(f"run1 expected None counts, got {rec1.get('backup_count')}/{rec1.get('over_limit')}")
+        if not (fx["dest"] / f"{OLD_IDS[0]}-FAILED").is_dir():
+            errs.append(f"expected {OLD_IDS[0]}-FAILED left after midway kill")
+        if not existing_failed.is_dir():
+            errs.append("expected existing -FAILED left after midway kill")
+        if not (fx["dest"] / OLD_IDS[1]).is_dir() or _snap_dir(fx["dest"] / OLD_IDS[1]) != keep_snap:
+            errs.append(f"{OLD_IDS[1]} altered after midway kill")
+        lock_err = check_lock_free(fx["dest"], fx["root"])
+        if lock_err:
+            errs.append(lock_err)
+        errs.extend(verify_restore(fx["dest"] / BASE_RUN_ID, fx))
+        # Round 2 cleans both -FAILED dirs and prunes OLD_IDS[1]
+        r2 = run_cli(cfg, "2026-12-27T09:05:00+08:00", fx, timeout=30)
+        if r2.returncode != 0:
+            errs.append(f"run2 failed: {r2.stderr[:120]}")
+        else:
+            leftover_failed = sorted(p.name for p in fx["dest"].iterdir() if FAILED_DIR_RE.fullmatch(p.name))
+            if leftover_failed:
+                errs.append(f"run2 leftover -FAILED: {leftover_failed}")
+            completed = sorted(p.name for p in fx["dest"].iterdir() if RUN_DIR_RE.fullmatch(p.name) and p.is_dir())
+            if completed != [BASE_RUN_ID, "2026-12-27-090500"]:
+                errs.append(f"run2 completed mismatch: {completed}")
+            errs.extend(verify_restore(fx["dest"] / "2026-12-27-090500", fx))
+            errs.extend(_verify_minimal_index(fx, "2026-12-27-090500"))
+        return make_row("prune-worker-killed-midway", "worker rmtree", 2, not errs, "; ".join(errs) or "ok")
+
+
+def case_prune_uncertain_receipt_keeps_failed() -> dict:
+    with tempfile.TemporaryDirectory(prefix="dr-pwunc-", dir=_internal_temp_base()) as td:
+        fx = make_fixture(Path(os.path.realpath(td)))
+        seed_old_backups(fx)
+        cfg = write_cfg(fx, keep_backups=2, notify_over_backups=5)
+        # Warmup creates valid local .index.json so baseline check passes step 1.
+        rw = run_cli(cfg, "2026-12-21T09:00:00+08:00", fx, timeout=30)
+        if rw.returncode != 0:
+            return make_row("prune-uncertain-receipt-keeps-failed", "-", 1, False, f"warmup failed: {rw.stderr[:120]}")
+        unc_dir = fx["dest"] / "2026-12-22-090000"
+        unc_dir.mkdir()
+        (unc_dir / "backup-receipt.json").write_text("{corrupt", encoding="utf-8")
+        existing_failed = fx["dest"] / "2026-12-10-090000-FAILED"
+        existing_failed.mkdir()
+        before_dirs = sorted(p.name for p in fx["dest"].iterdir() if RUN_DIR_RE.fullmatch(p.name) and p.is_dir())
+        r = run_cli(cfg, BASE_TIME, fx, timeout=30)
+        errs: list[str] = []
+        if r.returncode != 0:
+            errs.append(f"run failed: {r.stderr[:120]}")
+        else:
+            rec = json.loads(fx["receipt"].read_text(encoding="utf-8"))
+            if rec.get("ok") is not True:
+                errs.append(f"expected ok=True, got {rec.get('ok')!r}")
+            if rec.get("pruned") or rec.get("cleaned_failed"):
+                errs.append(f"must not delete anything on uncertain receipt: pruned={rec.get('pruned')} cleaned={rec.get('cleaned_failed')}")
+            warns = rec.get("warnings") or []
+            if not any("不確定" in str(w) and "本次不刪任何舊備份" in str(w) for w in warns):
+                errs.append(f"missing uncertain warning: {warns!r}")
+            for d in before_dirs:
+                if not (fx["dest"] / d).is_dir():
+                    errs.append(f"existing backup deleted: {d}")
+            if not existing_failed.is_dir():
+                errs.append("existing -FAILED dir deleted on uncertain receipt")
+            errs.extend(verify_restore(fx["dest"] / BASE_RUN_ID, fx))
+            errs.extend(_verify_minimal_index(fx, BASE_RUN_ID))
+        return make_row("prune-uncertain-receipt-keeps-failed", "-", 1, not errs, "; ".join(errs) or "ok")
+
+
 def run_existing_test(test_method: str, case_label: str) -> dict:
     old_tmpdir = os.environ.get("TMPDIR")
     os.environ["TMPDIR"] = _internal_temp_base()
@@ -1031,22 +1206,22 @@ def main(argv: list[str] | None = None) -> int:
             (e["idx"] for e in events if e["event"] == "os.rename" and e["detail"] == f"{BASE_RUN_ID}-RUNNING->{BASE_RUN_ID}"),
             None,
         )
-        prune_rename_idx = next(
-            (e["idx"] for e in events if e["event"] == "os.rename" and e["detail"] == f"{OLD_IDS[0]}->{OLD_IDS[0]}-FAILED"),
+        prune_worker_idx = next(
+            (e["idx"] for e in events if e["event"] == "subprocess.Popen" and "--prune-worker" in e["detail"]),
             None,
         )
-        if rename_final_idx is None or prune_rename_idx is None:
-            raise RuntimeError(f"missing boundary rename events: rename_final_idx={rename_final_idx} prune_rename_idx={prune_rename_idx}")
+        if rename_final_idx is None or prune_worker_idx is None:
+            raise RuntimeError(f"missing boundary events: rename_final_idx={rename_final_idx} prune_worker_idx={prune_worker_idx}")
         if only_kill_idx is not None:
             sampled = [e for e in events if e["idx"] == only_kill_idx]
         else:
             sampled = sample_events(events, 60)
-        print(f"AUDIT_EVENTS total={len(events)} sampled={len(sampled)} rename_final_idx={rename_final_idx} prune_rename_idx={prune_rename_idx}")
+        print(f"AUDIT_EVENTS total={len(events)} sampled={len(sampled)} rename_final_idx={rename_final_idx} prune_worker_idx={prune_worker_idx}")
         for e in sampled:
             print(f"  SAMPLE #{e['idx']} {e['event']} {e['detail']}")
         with ThreadPoolExecutor(max_workers=workers) as ex:
             futs = {
-                ex.submit(run_one_kill, e, rename_final_idx=rename_final_idx, prune_rename_idx=prune_rename_idx): e["idx"]
+                ex.submit(run_one_kill, e, rename_final_idx=rename_final_idx, prune_worker_idx=prune_worker_idx): e["idx"]
                 for e in sampled
             }
             done_map = {}
@@ -1083,6 +1258,15 @@ def main(argv: list[str] | None = None) -> int:
 
     if want("b2-unverified-retained-no-prune"):
         rows.append(case_b2_unverified_retained_no_prune())
+
+    if want("prune-worker-hang"):
+        rows.append(case_prune_worker_hang())
+
+    if want("prune-worker-killed-midway"):
+        rows.append(case_prune_worker_killed_midway())
+
+    if want("prune-uncertain-receipt-keeps-failed"):
+        rows.append(case_prune_uncertain_receipt_keeps_failed())
 
     if only is not None and not rows:
         rows.append(make_row(only, "-", 0, False, f"--only matched 0 cases: {only}"))
