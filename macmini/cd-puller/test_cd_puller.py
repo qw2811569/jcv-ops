@@ -6658,10 +6658,10 @@ class CdPullerUnitTests(unittest.TestCase):
         self.assertFalse((second_root / "current").exists())
         self.assertFalse((self.h.runtime_root / "current").exists())
 
-    def _jo82_two_svc_setup(self, *, maintenance_marker: bool = True):
+    def _jo82_two_svc_setup(self, *, maintenance_marker: bool = True, extra_comp: dict | None = None):
         two_svc = self.root / "two_svc_ut.py"
         two_svc.write_text(
-            "import os, secrets, sys\n"
+            "import os, secrets, sys, time\n"
             "from pathlib import Path\n"
             "cmd = sys.argv[1]\n"
             "def atomic_link(target: Path, link: Path) -> None:\n"
@@ -6686,9 +6686,11 @@ class CdPullerUnitTests(unittest.TestCase):
             "elif cmd == 'rollback-a':\n"
             "    rt, prev_rel, link, prev_sha = Path(sys.argv[2]), Path(sys.argv[3]), Path(sys.argv[4]), sys.argv[5]\n"
             "    if mode(prev_rel, 'rollback_mode.txt') != 'ok': sys.exit(1)\n"
+            "    if (rt / 'rb_sleep.txt').exists(): time.sleep(float((rt / 'rb_sleep.txt').read_text().strip()))\n"
             "    atomic_link(prev_rel, link); (rt / 'svc_a.ver').write_text(prev_sha + '\\n'); log_r(rt, 'ra ' + prev_sha)\n"
             "elif cmd == 'rollback-b':\n"
             "    rt, link = Path(sys.argv[2]), Path(sys.argv[3])\n"
+            "    if (rt / 'rb_b_fail.txt').exists(): sys.exit(1)\n"
             "    rsha = link.resolve().name if link.exists() else ''\n"
             "    (rt / 'svc_b.ver').write_text(rsha + '\\n'); log_r(rt, 'rb ' + rsha)\n"
             "elif cmd == 'health':\n"
@@ -6700,7 +6702,7 @@ class CdPullerUnitTests(unittest.TestCase):
             "    sys.exit(0 if (va == sha and vb == sha) else 1)\n",
             encoding="utf-8",
         )
-        c = self.h.default_contract()
+        c = self.h.default_contract(extra_components=[extra_comp] if extra_comp else None)
         comp = c["components"][0]
         comp["activate"] = [
             [sys.executable, str(two_svc), "activate-a", "{runtime_root}", "{release_dir}", "{current_link}", "{sha}"],
@@ -6713,204 +6715,250 @@ class CdPullerUnitTests(unittest.TestCase):
         ]
         if not maintenance_marker:
             comp["maintenance_marker"] = False
-        v1 = self.h.commit_and_push(
-            {"app/ver.txt": "1", "app/activate_mode.txt": "ok", "app/activate_b_mode.txt": "ok", "app/health_mode.txt": "ok", "app/rollback_mode.txt": "ok"},
-            contract=c,
-        )
+        files = {"app/ver.txt": "1", "app/activate_mode.txt": "ok", "app/activate_b_mode.txt": "ok", "app/health_mode.txt": "ok", "app/rollback_mode.txt": "ok"}
+        if extra_comp:
+            self.h.registry["repos"][0]["allowed_runtime_roots"].append(extra_comp["runtime_root"])
+            files.update({"other/ver.txt": "1"})
+        v1 = self.h.commit_and_push(files, contract=c)
         self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW)["repos"][0]["status"], "DEPLOYED")
+        if extra_comp:
+            self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=1))["repos"][0]["status"], "DEPLOYED")
         self.api.telegram_calls.clear()
-        return v1
+        return two_svc, v1
 
-    def _jo82_simulate_half_activate(self, v1: str, v2: str, *, with_marker: bool = True, expired: bool = False) -> Path:
-        v2_dir = self.h.runtime_root / "releases" / v2
-        shutil.copytree(self.h.runtime_root / "releases" / v1, v2_dir)
-        (v2_dir / "app" / "ver.txt").write_text("2", encoding="utf-8")
-        cd.atomic_symlink(v2_dir, self.h.runtime_root / "current")
+    def _jo82_make_tx(self, two_svc: Path, v1: str, v2: str, *, comp_id: str = "svc-main", rt: Path | None = None, phase: str = "activate", attempts: int = 0, blackout_windows: list | None = None, budget_sec: int = 120) -> tuple[Path, Path]:
+        rt_dir = rt or self.h.runtime_root
+        rel_dir = rt_dir / "releases" / v2
+        prev_dir = rt_dir / "releases" / v1
+        stg_dir = self.h.cd_root / "staging" / f"{comp_id}-{v2[:12]}-deadbeef"
+        stg_dir.mkdir(parents=True, exist_ok=True)
+        if not rel_dir.exists():
+            shutil.copytree(prev_dir, rel_dir)
+        tx = {
+            "schema": "jcv.cd-tx/v1", "repo": "qw2811569/demo", "repo_key": "qw2811569/demo", "registry_id": None,
+            "component": comp_id, "sha": v2, "prev_sha": v1, "runtime_root": str(rt_dir),
+            "release_dir": str(rel_dir), "prev_release_dir": str(prev_dir), "staging_root": str(stg_dir),
+            "phase": phase,
+            "rollback_argv": [
+                [sys.executable, str(two_svc), "rollback-a", str(rt_dir), str(prev_dir), str(rt_dir / "current"), v1],
+                [sys.executable, str(two_svc), "rollback-b", str(rt_dir), str(rt_dir / "current")],
+            ],
+            "prev_healthcheck_argv": [[sys.executable, str(two_svc), "health", str(rt_dir), str(rt_dir / "current"), v1]],
+            "target_healthcheck_argv": [[sys.executable, str(two_svc), "health", str(rt_dir), str(rt_dir / "current"), v2]],
+            "blackout_windows": blackout_windows or [],
+            "budget_sec": budget_sec, "started_at_utc": cd.format_iso_utc(SAFE_NOW), "rollback_attempts": attempts,
+        }
+        return cd._write_tx(self.h.cd_root, comp_id, tx), stg_dir
+
+    def test_jo82_tx_activate_interrupted_rolls_back_then_redeploys_and_second_interrupt_blocks(self) -> None:
+        for with_marker in (True, False):
+            with self.subTest(with_marker=with_marker):
+                self.tearDown()
+                self.setUp()
+                two_svc, v1 = self._jo82_two_svc_setup(maintenance_marker=with_marker)
+                v2 = self.h.commit_and_push({"app/ver.txt": "2"})
+                tx_p, stg = self._jo82_make_tx(two_svc, v1, v2, phase="activate")
+                cd.atomic_symlink(self.h.runtime_root / "releases" / v2, self.h.runtime_root / "current")
+                (self.h.runtime_root / "svc_a.ver").write_text(v2 + "\n", encoding="utf-8")
+                r1 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=5))
+                self.assertEqual(r1["repos"][0]["status"], "ROLLED_BACK")
+                self.assertEqual((self.h.runtime_root / "current").resolve().name, v1)
+                self.assertEqual((self.h.runtime_root / "svc_b.ver").read_text().strip(), v1)
+                self.assertFalse(tx_p.exists())
+                self.assertFalse(stg.exists())
+                self.assertNotIn(v2, cd.load_state(self.h.cd_root / "state.json")["repos"]["qw2811569/demo"].get("blocked_shas", {}))
+
+                # Second interrupt on same SHA -> ROLLED_BACK_AND_PAUSED and blocked
+                self._jo82_make_tx(two_svc, v1, v2, phase="activate")
+                cd.atomic_symlink(self.h.runtime_root / "releases" / v2, self.h.runtime_root / "current")
+                (self.h.runtime_root / "svc_a.ver").write_text(v2 + "\n", encoding="utf-8")
+                r2 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=10))
+                self.assertEqual(r2["repos"][0]["status"], "ROLLED_BACK_AND_PAUSED")
+                self.assertIn(v2, cd.load_state(self.h.cd_root / "state.json")["repos"]["qw2811569/demo"]["blocked_shas"])
+
+    def test_jo82_tx_reconcile_exception_when_remote_matches_and_healthcheck_passes(self) -> None:
+        two_svc, v1 = self._jo82_two_svc_setup(maintenance_marker=True)
+        v2 = self.h.commit_and_push({"app/ver.txt": "2"})
+        tx_p, stg = self._jo82_make_tx(two_svc, v1, v2, phase="activate")
+        cd.atomic_symlink(self.h.runtime_root / "releases" / v2, self.h.runtime_root / "current")
         (self.h.runtime_root / "svc_a.ver").write_text(v2 + "\n", encoding="utf-8")
-        (self.h.runtime_root / "svc_b.ver").write_text(v1 + "\n", encoding="utf-8")
-        orphan_stg = self.h.cd_root / "staging" / f"svc-main-{v2[:12]}-deadbeef"
-        orphan_stg.mkdir(parents=True, exist_ok=True)
-        if with_marker:
-            ts = SAFE_NOW - timedelta(minutes=10) if expired else SAFE_NOW
-            cd.write_maintenance_marker(self.h.cd_root, "svc-main", v2, ts, phase="activate", prev_sha=v1)
-        else:
-            st = cd.load_state(self.h.cd_root / "state.json")
-            st["components"]["svc-main"]["active_attempt"] = {
-                "sha": v2,
-                "prev_sha": v1,
-                "phase": "activate",
-                "started_at_utc": cd.format_iso_utc(SAFE_NOW),
-            }
-            cd.atomic_write_json(self.h.cd_root / "state.json", st, mode=0o600)
-        return orphan_stg
-
-    def test_jo82_activate_interrupted_recovers_with_marker_and_expired_marker(self) -> None:
-        v1 = self._jo82_two_svc_setup(maintenance_marker=True)
-        v2 = self.h.commit_and_push({"app/ver.txt": "2"})
-        orphan_stg = self._jo82_simulate_half_activate(v1, v2, with_marker=True, expired=False)
-        r1 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=2))
-        self.assertEqual(r1["repos"][0]["status"], "RECONCILED")
-        self.assertEqual((self.h.runtime_root / "svc_b.ver").read_text().strip(), v2)
-        self.assertFalse((self.h.cd_root / "maintenance" / "svc-main.json").exists())
-        self.assertFalse(orphan_stg.exists())
-        self.assertEqual(len(self.api.telegram_calls), 1)
-        self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=5))["repos"][0]["status"], "NO_CHANGE")
-
-        self.api.telegram_calls.clear()
-        v3 = self.h.commit_and_push({"app/ver.txt": "3"})
-        orphan_stg3 = self._jo82_simulate_half_activate(v2, v3, with_marker=True, expired=True)
-        r2 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=15))
-        self.assertEqual(r2["repos"][0]["status"], "RECONCILED")
-        self.assertEqual((self.h.runtime_root / "svc_b.ver").read_text().strip(), v3)
-        self.assertFalse((self.h.cd_root / "maintenance" / "svc-main.json").exists())
-        self.assertFalse(orphan_stg3.exists())
-        self.assertEqual(len(self.api.telegram_calls), 1)
-
-    def test_jo82_activate_interrupted_no_marker_uses_state_evidence(self) -> None:
-        v1 = self._jo82_two_svc_setup(maintenance_marker=False)
-        v2 = self.h.commit_and_push({"app/ver.txt": "2"})
-        self._jo82_simulate_half_activate(v1, v2, with_marker=False)
-        r1 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=5))
-        self.assertEqual(r1["repos"][0]["status"], "RECONCILED")
-        self.assertEqual((self.h.runtime_root / "svc_b.ver").read_text().strip(), v2)
-        st = cd.load_state(self.h.cd_root / "state.json")
-        self.assertNotIn("active_attempt", st["components"]["svc-main"])
-        self.assertEqual(st["components"]["svc-main"]["current_sha"], v2)
-
-    def test_jo82_activate_interrupted_retry_fails_rolls_back_max_once_and_manual_mismatch_untouched(self) -> None:
-        v1 = self._jo82_two_svc_setup(maintenance_marker=True)
-        v2 = self.h.commit_and_push({"app/ver.txt": "2"})
-        self._jo82_simulate_half_activate(v1, v2, with_marker=True)
-        (self.h.runtime_root / "releases" / v2 / "app" / "activate_b_mode.txt").write_text("fail", encoding="utf-8")
-        r1 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=5))
-        self.assertEqual(r1["repos"][0]["status"], "ROLLED_BACK")
-        self.assertEqual((self.h.runtime_root / "current").resolve().name, v1)
-        self.assertEqual((self.h.runtime_root / "svc_a.ver").read_text().strip(), v1)
-        self.assertEqual((self.h.runtime_root / "svc_b.ver").read_text().strip(), v1)
-        restarts_after_r1 = (self.h.runtime_root / "restarts.log").read_text().splitlines()
-        r2 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=10))
-        self.assertEqual(r2["repos"][0]["status"], "BLOCKED_SHA")
-        self.assertEqual((self.h.runtime_root / "restarts.log").read_text().splitlines(), restarts_after_r1)
-        self.assertIn(v2, cd.load_state(self.h.cd_root / "state.json")["repos"]["qw2811569/demo"]["blocked_shas"])
-
-        # Manual symlink change with NO evidence -> STATE_MISMATCH, 0 restarts
-        self.api.telegram_calls.clear()
-        v3 = self.h.commit_and_push({"app/ver.txt": "3"})
-        v3_dir = self.h.runtime_root / "releases" / v3
-        shutil.copytree(self.h.runtime_root / "releases" / v1, v3_dir)
-        cd.atomic_symlink(v3_dir, self.h.runtime_root / "current")
-        restarts_before_manual = (self.h.runtime_root / "restarts.log").read_text().splitlines()
-        rm = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=15))
-        self.assertEqual(rm["repos"][0]["status"], "STATE_MISMATCH")
-        self.assertEqual((self.h.runtime_root / "restarts.log").read_text().splitlines(), restarts_before_manual)
-
-        # Interrupted v3 (with evidence) followed by pushed v4 -> reconciles v3 then deploys v4
-        cd.write_maintenance_marker(self.h.cd_root, "svc-main", v3, SAFE_NOW + timedelta(minutes=16), phase="activate", prev_sha=v1)
-        (self.h.runtime_root / "svc_a.ver").write_text(v3 + "\n", encoding="utf-8")
-        v4 = self.h.commit_and_push({"app/ver.txt": "4"})
-        rr1 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=20))
-        self.assertEqual(rr1["repos"][0]["status"], "RECONCILED")
-        self.assertEqual(rr1["repos"][0]["sha"], v3)
-        rr2 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=25))
-        self.assertEqual(rr2["repos"][0]["status"], "DEPLOYED")
-        self.assertEqual((self.h.runtime_root / "current").resolve().name, v4)
-
-    def test_jo82_rollback_interrupted_completes_rollback_and_healthcheck(self) -> None:
-        v1 = self._jo82_two_svc_setup(maintenance_marker=True)
-        v2 = self.h.commit_and_push({"app/ver.txt": "2", "app/health_mode.txt": "fail"})
-        v2_dir = self.h.runtime_root / "releases" / v2
-        shutil.copytree(self.h.runtime_root / "releases" / v1, v2_dir)
-        (self.h.runtime_root / "svc_a.ver").write_text(v1 + "\n", encoding="utf-8")
         (self.h.runtime_root / "svc_b.ver").write_text(v2 + "\n", encoding="utf-8")
-        cd.write_maintenance_marker(self.h.cd_root, "svc-main", v2, SAFE_NOW, phase="rollback", prev_sha=v1, fail_reason="hc fail")
-        orphan_stg = self.h.cd_root / "staging" / f"svc-main-{v2[:12]}-cafebabe"
-        orphan_stg.mkdir(parents=True, exist_ok=True)
+        cd.write_maintenance_marker(self.h.cd_root, "svc-main", v2, SAFE_NOW)
         r1 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=5))
-        self.assertEqual(r1["repos"][0]["status"], "ROLLED_BACK")
-        self.assertEqual((self.h.runtime_root / "current").resolve().name, v1)
-        self.assertEqual((self.h.runtime_root / "svc_a.ver").read_text().strip(), v1)
-        self.assertEqual((self.h.runtime_root / "svc_b.ver").read_text().strip(), v1)
+        self.assertEqual(r1["repos"][0]["status"], "RECONCILED")
+        self.assertFalse(tx_p.exists())
+        self.assertFalse(stg.exists())
         self.assertFalse((self.h.cd_root / "maintenance" / "svc-main.json").exists())
-        self.assertFalse(orphan_stg.exists())
-        self.assertIn(v2, cd.load_state(self.h.cd_root / "state.json")["repos"]["qw2811569/demo"]["blocked_shas"])
-        self.assertEqual(len(self.api.telegram_calls), 1)
-        self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=10))["repos"][0]["status"], "BLOCKED_SHA")
 
-    def test_jo82_prepare_release_interrupted_cleans_unfinished_and_redeploys(self) -> None:
-        self._jo82_two_svc_setup(maintenance_marker=True)
+    def test_jo82_tx_rollback_killed_again_and_two_failures_pause(self) -> None:
+        two_svc, v1 = self._jo82_two_svc_setup(maintenance_marker=True)
         v2 = self.h.commit_and_push({"app/ver.txt": "2"})
-        (self.h.runtime_root / "releases" / v2 / "app").mkdir(parents=True, exist_ok=True)
-        (self.h.runtime_root / "releases" / v2 / "app" / "ver.txt").write_text("partial", encoding="utf-8")
-        stg2 = self.h.cd_root / "staging" / f"svc-main-{v2[:12]}-1234abcd"
-        stg2.mkdir(parents=True, exist_ok=True)
+        tx_p, _stg = self._jo82_make_tx(two_svc, v1, v2, phase="rollback", attempts=0)
+        (self.h.runtime_root / "svc_b.ver").write_text(v2 + "\n", encoding="utf-8")
+        (self.h.runtime_root / "rb_b_fail.txt").write_text("1", encoding="utf-8")
+        r1 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=5))
+        self.assertEqual(r1["repos"][0]["status"], "ROLLBACK_RETRY")
+        self.assertTrue(tx_p.exists())
+        self.assertEqual(json.loads(tx_p.read_text())["rollback_attempts"], 1)
+        r2 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=10))
+        self.assertEqual(r2["repos"][0]["status"], "ROLLBACK_FAILED")
+        self.assertTrue(cd.load_state(self.h.cd_root / "state.json")["components"]["svc-main"]["paused"])
+        self.assertFalse(tx_p.exists())
+
+    def test_jo82_tx_prepare_interrupted_cleans_exact_paths_and_unknown_refused(self) -> None:
+        two_svc, v1 = self._jo82_two_svc_setup(maintenance_marker=True)
+        v2 = self.h.commit_and_push({"app/ver.txt": "2"})
+        tx_p, stg = self._jo82_make_tx(two_svc, v1, v2, phase="prepare")
         r1 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=5))
         self.assertEqual(r1["repos"][0]["status"], "DEPLOYED")
-        self.assertEqual((self.h.runtime_root / "current").resolve().name, v2)
-        self.assertFalse(stg2.exists())
+        self.assertFalse(tx_p.exists())
+        self.assertFalse(stg.exists())
 
-        # Finished release_dir + maintenance marker (killed right before activate) -> cleaned & deployed
+        # Unknown pre-existing release_dir with NO tx -> still RELEASE_EXISTS_REFUSED
         v3 = self.h.commit_and_push({"app/ver.txt": "3"})
         (self.h.runtime_root / "releases" / v3).mkdir(parents=True, exist_ok=True)
-        cd.write_maintenance_marker(self.h.cd_root, "svc-main", v3, SAFE_NOW + timedelta(minutes=6), phase="activate", prev_sha=v2)
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=10))["repos"][0]["status"], "RELEASE_EXISTS_REFUSED")
+
+    def test_jo82_tx_b1_symlink_parents_refused_and_sentinels_untouched(self) -> None:
+        two_svc, v1 = self._jo82_two_svc_setup(maintenance_marker=True)
+        v2 = self.h.commit_and_push({"app/ver.txt": "2"})
+        self._jo82_make_tx(two_svc, v1, v2, phase="prepare")
+        ext_stg = self.root / "ext_stg"
+        ext_stg.mkdir()
+        sentinel = ext_stg / "keep.txt"
+        sentinel.write_text("safe", encoding="utf-8")
+        shutil.rmtree(self.h.cd_root / "staging")
+        os.symlink(str(ext_stg), str(self.h.cd_root / "staging"))
+        r1 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=5))
+        self.assertEqual(r1["repos"][0]["status"], "STATE_MISMATCH")
+        self.assertTrue(sentinel.exists())
+
+        # Also verify prune_old_releases refuses symlink releases_dir
+        ext_rel = self.root / "ext_rel"
+        ext_rel.mkdir()
+        sym_rel = self.root / "sym_rel"
+        os.symlink(str(ext_rel), str(sym_rel))
+        removed, errs = cd.prune_old_releases(sym_rel, 3, set())
+        self.assertEqual(removed, [])
+        self.assertEqual(errs[0]["error"], "UNSAFE_SYMLINK")
+
+    def test_jo82_tx_b3_manual_switch_stale_tx_mismatch_and_adopt_deletes_tx(self) -> None:
+        two_svc, v1 = self._jo82_two_svc_setup(maintenance_marker=True)
+        v2 = self.h.commit_and_push({"app/ver.txt": "2"})
+        tx_p, _stg = self._jo82_make_tx(two_svc, v1, v2, phase="rollback")
+        third = self.h.runtime_root / "releases" / ("e" * 40)
+        shutil.copytree(self.h.runtime_root / "releases" / v1, third)
+        cd.atomic_symlink(third, self.h.runtime_root / "current")
+        restarts_before = (self.h.runtime_root / "restarts.log").read_text().splitlines()
+        r1 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=5))
+        self.assertEqual(r1["repos"][0]["status"], "STATE_MISMATCH")
+        self.assertEqual((self.h.runtime_root / "restarts.log").read_text().splitlines(), restarts_before)
+
+        # adopt --apply deletes stale tx
+        self.h.registry["repos"][0]["enabled"] = False
+        adopt_res = cd.adopt_component(
+            self.h.registry, repo="qw2811569/demo", component_id="svc-main", sha="e" * 40,
+            replace_from=v1, apply=True, only_component=True, now_utc=SAFE_NOW + timedelta(minutes=6),
+        )
+        self.assertEqual(adopt_res["status"], "ADOPTED")
+        self.assertFalse(tx_p.exists())
+
+    def test_jo82_tx_m1_m2_v3_red_ci_and_contract_change_v2_still_rolls_back(self) -> None:
+        two_svc, v1 = self._jo82_two_svc_setup(maintenance_marker=True)
+        v2 = self.h.commit_and_push({"app/ver.txt": "2"})
+        self._jo82_make_tx(two_svc, v1, v2, phase="activate")
+        cd.atomic_symlink(self.h.runtime_root / "releases" / v2, self.h.runtime_root / "current")
+        (self.h.runtime_root / "svc_a.ver").write_text(v2 + "\n", encoding="utf-8")
+        # Push v3 with RED CI and changed contract
+        c3 = self.h.default_contract()
+        bad_rb = self.root / "bad_rb_v3.py"
+        bad_rb.write_text("import sys; sys.exit(99)\n", encoding="utf-8")
+        c3["components"][0]["rollback"] = [[sys.executable, str(bad_rb)]]
+        v3 = self.h.commit_and_push({"app/ver.txt": "3"}, contract=c3, mark_green=False)
+        self.h.set_ci(v3, "completed", "failure", etag='"v3-red"')
+        r1 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=5))
+        self.assertEqual(r1["repos"][0]["status"], "ROLLED_BACK")
+        self.assertEqual(r1["repos"][0]["sha"], v2)
+        self.assertEqual((self.h.runtime_root / "current").resolve().name, v1)
+        self.assertEqual((self.h.runtime_root / "svc_b.ver").read_text().strip(), v1)
+        r2 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=10))
+        self.assertEqual(r2["repos"][0]["status"], "CI_FAILED")
+
+    def test_jo82_tx_m3_two_components_same_sha_second_recovers(self) -> None:
+        second_rt = self.h.ssd_root / "svc-b"
+        extra = {
+            "id": "svc-b", "runtime_root": str(second_rt), "path_filters": ["other/**"], "budget_sec": 120,
+            "preflight": [],
+            "prepare_release": [[sys.executable, str(self.h.ops_script), "prepare", "{source_dir}", "{release_dir}"]],
+            "activate": [[sys.executable, str(HERE / "cd_puller.py"), "atomic-link", "--target", "{release_dir}", "--link", "{current_link}"]],
+            "healthcheck": [[sys.executable, str(self.h.ops_script), "check", "{current_link}", "health_mode"]],
+            "rollback": [[sys.executable, str(HERE / "cd_puller.py"), "atomic-link", "--target", "{prev_release_dir}", "--link", "{current_link}"]],
+        }
+        two_svc, v1 = self._jo82_two_svc_setup(extra_comp=extra)
+        v2 = self.h.commit_and_push({"app/ver.txt": "2", "other/ver.txt": "2"})
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=5))["repos"][0]["status"], "DEPLOYED")
+        tx_b, stg_b = self._jo82_make_tx(two_svc, v1, v2, comp_id="svc-b", rt=second_rt, phase="prepare")
         r2 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=10))
         self.assertEqual(r2["repos"][0]["status"], "DEPLOYED")
-        self.assertEqual((self.h.runtime_root / "current").resolve().name, v3)
+        self.assertEqual(r2["repos"][0]["component"], "svc-b")
+        self.assertFalse(tx_b.exists())
+        self.assertFalse(stg_b.exists())
 
-        # Unknown pre-existing release_dir with no staging/evidence -> still RELEASE_EXISTS_REFUSED
-        v4 = self.h.commit_and_push({"app/ver.txt": "4"})
-        (self.h.runtime_root / "releases" / v4).mkdir(parents=True, exist_ok=True)
-        r3 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=15))
-        self.assertEqual(r3["repos"][0]["status"], "RELEASE_EXISTS_REFUSED")
-
-    def test_jo82_recovery_respects_blackout_window_notifies_once_then_resumes(self) -> None:
-        v1 = self._jo82_two_svc_setup(maintenance_marker=True)
+    def test_jo82_tx_m4_m5_state_save_fail_keeps_tx_and_tx_write_fail_pauses(self) -> None:
+        two_svc, v1 = self._jo82_two_svc_setup(maintenance_marker=True)
         v2 = self.h.commit_and_push({"app/ver.txt": "2"})
-        self._jo82_simulate_half_activate(v1, v2, with_marker=True)
-        bw_now = datetime(2026, 12, 12, 15, 0, 0, tzinfo=timezone.utc)
-        after_bw = datetime(2026, 12, 12, 16, 25, 0, tzinfo=timezone.utc)
-        restarts_before = (self.h.runtime_root / "restarts.log").read_text().splitlines()
-        self.assertEqual(cd.run_once(self.h.registry, now_utc=bw_now)["repos"][0]["status"], "WAIT_WINDOW")
-        self.assertEqual(cd.run_once(self.h.registry, now_utc=bw_now + timedelta(minutes=5))["repos"][0]["status"], "WAIT_WINDOW")
-        self.assertEqual((self.h.runtime_root / "restarts.log").read_text().splitlines(), restarts_before)
-        self.assertEqual(len(self.api.telegram_calls), 1)
-        self.assertIn("禁止換版時段", self.api.telegram_calls[0]["payload"]["text"])
-        ra = cd.run_once(self.h.registry, now_utc=after_bw)
-        self.assertEqual(ra["repos"][0]["status"], "RECONCILED")
-        self.assertEqual((self.h.runtime_root / "svc_b.ver").read_text().strip(), v2)
+        tx_p, stg = self._jo82_make_tx(two_svc, v1, v2, phase="activate")
+        cd.atomic_symlink(self.h.runtime_root / "releases" / v2, self.h.runtime_root / "current")
+        (self.h.runtime_root / "svc_a.ver").write_text(v2 + "\n", encoding="utf-8")
+        orig_atomic = cd.atomic_write_json
+        calls = {"n": 0}
+        def _fail_state_2(path, data, mode=0o600):
+            if Path(path).name == "state.json":
+                calls["n"] += 1
+                if calls["n"] >= 2:
+                    raise OSError("disk full")
+            return orig_atomic(path, data, mode=mode)
+        with patch.object(cd, "atomic_write_json", _fail_state_2), redirect_stderr(io.StringIO()):
+            r_sf = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=5))
+        self.assertEqual(r_sf["repos"][0]["status"], "STATE_SAVE_FAILED")
+        self.assertTrue(tx_p.exists())
+        self.assertTrue(stg.exists())
 
-        # Rollback recovery inside blackout window
-        self.api.telegram_calls.clear()
-        v3 = self.h.commit_and_push({"app/ver.txt": "3", "app/health_mode.txt": "fail"})
-        (self.h.runtime_root / "svc_b.ver").write_text(v3 + "\n", encoding="utf-8")
-        cd.write_maintenance_marker(self.h.cd_root, "svc-main", v3, after_bw, phase="rollback", prev_sha=v2, fail_reason="hc fail")
-        restarts_before_rb = (self.h.runtime_root / "restarts.log").read_text().splitlines()
-        bw2 = datetime(2026, 12, 13, 15, 0, 0, tzinfo=timezone.utc)
-        after_bw2 = datetime(2026, 12, 13, 16, 25, 0, tzinfo=timezone.utc)
-        self.assertEqual(cd.run_once(self.h.registry, now_utc=bw2)["repos"][0]["status"], "WAIT_WINDOW")
-        self.assertEqual(cd.run_once(self.h.registry, now_utc=bw2 + timedelta(minutes=5))["repos"][0]["status"], "WAIT_WINDOW")
-        self.assertEqual((self.h.runtime_root / "restarts.log").read_text().splitlines(), restarts_before_rb)
+        # M5: tx write failure before rollback runs rollback once then PAUSED
+        orig_write_tx = cd._write_tx
+        with patch.object(cd, "_write_tx", side_effect=OSError("tx ro")):
+            r_txf = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=10))
+        self.assertEqual(r_txf["repos"][0]["status"], "ROLLED_BACK_AND_PAUSED")
+        st = cd.load_state(self.h.cd_root / "state.json")
+        self.assertTrue(st["components"]["svc-main"]["paused"])
+        self.assertEqual(st["components"]["svc-main"]["pause_reason"], "TX_WRITE_FAILED")
+        self.assertIsNotNone(orig_write_tx)
+
+    def test_jo82_tx_m6_m7_blackout_mid_step_and_single_component_slot(self) -> None:
+        two_svc, v1 = self._jo82_two_svc_setup(maintenance_marker=True)
+        v2 = self.h.commit_and_push({"app/ver.txt": "2"})
+        now_real = datetime.now(timezone.utc)
+        bw = [{"kind": "once", "start_iso": cd.format_iso_utc(now_real + timedelta(seconds=7)), "end_iso": cd.format_iso_utc(now_real + timedelta(seconds=30)), "reason": "mid"}]
+        self._jo82_make_tx(two_svc, v1, v2, phase="activate", blackout_windows=bw, budget_sec=5)
+        (self.h.runtime_root / "rb_sleep.txt").write_text("3.0", encoding="utf-8")
+        r1 = cd.run_once(self.h.registry, budget_sec=5)
+        self.assertEqual(r1["repos"][0]["status"], "WAIT_WINDOW")
+        restarts = (self.h.runtime_root / "restarts.log").read_text().splitlines()
+        self.assertTrue(any(line.startswith("ra ") for line in restarts))
+        self.assertFalse(any(line.startswith("rb ") for line in restarts))
         self.assertEqual(len(self.api.telegram_calls), 1)
-        rr = cd.run_once(self.h.registry, now_utc=after_bw2)
-        self.assertEqual(rr["repos"][0]["status"], "ROLLED_BACK")
-        self.assertEqual((self.h.runtime_root / "svc_b.ver").read_text().strip(), v2)
+        (self.h.runtime_root / "rb_sleep.txt").unlink()
+        r2 = cd.run_once(self.h.registry, now_utc=now_real + timedelta(seconds=60))
+        self.assertEqual(r2["repos"][0]["status"], "ROLLED_BACK")
 
     def test_jo82_mirror_init_interrupted_recovers(self) -> None:
         mirror_dir = self.h.cd_root / "mirrors" / "qw2811569__demo.git"
         mirror_dir.mkdir(parents=True, exist_ok=True)
-        self.assertFalse((mirror_dir / "HEAD").exists())
         v1 = self.h.commit_and_push({"app/ver.txt": "1"}, contract=self.h.default_contract())
         r1 = cd.run_once(self.h.registry, now_utc=SAFE_NOW)
         self.assertEqual(r1["repos"][0]["status"], "DEPLOYED")
         self.assertTrue((mirror_dir / "HEAD").is_file())
         self.assertEqual((self.h.runtime_root / "current").resolve().name, v1)
-
-    def test_jo82_orphan_staging_cleaned_on_no_change(self) -> None:
-        v1 = self._jo82_two_svc_setup(maintenance_marker=True)
-        orphan = self.h.cd_root / "staging" / f"svc-main-{v1[:12]}-abcdef12"
-        orphan.mkdir(parents=True, exist_ok=True)
-        r1 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=5))
-        self.assertEqual(r1["repos"][0]["status"], "NO_CHANGE")
-        self.assertFalse(orphan.exists())
 
 
 SHARD_ENV_VAR = "CD_PULLER_SHARD"
