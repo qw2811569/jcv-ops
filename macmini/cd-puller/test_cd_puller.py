@@ -19,6 +19,7 @@ from pathlib import Path
 import plistlib
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -415,6 +416,292 @@ class CdHarness:
                 "sha": head_sha,
                 "tree": {"sha": tree_sha},
             }
+
+
+def _notification_tick(registry: dict, point: str, ci: str, now=SAFE_NOW) -> dict:
+    """Offline transport. Kill only this child, with a durable fake inbox."""
+    inbox = Path(registry["cd_root"]) / "inbox"
+    write = cd.atomic_write_json
+    sent = False
+
+    def interrupt(at):
+        if point == at:
+            os.kill(os.getpid(), signal.SIGKILL)
+
+    def deliver(cfg, text):
+        nonlocal sent
+        interrupt("before")
+        if point == "reject":
+            return False, "rejected"
+        with inbox.open("a", encoding="utf-8") as f:
+            print(json.dumps(text), file=f)
+        sent = True
+        interrupt("after")
+        return True, "ok"
+
+    def save(path, data, mode=0o600):
+        write(path, data, mode=mode)
+        if sent and path.name == "state.json":
+            interrupt("saved")
+
+    checks = [{"id": 1, "name": "ci/test", "status": "completed", "conclusion": ci}]
+    response = {"api_calls": 1, "etag": None, "check_runs": checks}
+    with patch.object(cd, "read_github_token", return_value=""), patch.object(
+        cd, "fetch_check_runs", return_value=response
+    ), patch.object(cd, "dispatch_telegram", deliver), patch.object(cd, "atomic_write_json", save):
+        return cd.run_once(registry, now_utc=now)
+
+
+class NotificationRecoveryTests(unittest.TestCase):
+    def setup_repo(self):
+        tmp = tempfile.TemporaryDirectory(prefix="cd-notify-")
+        self.addCleanup(tmp.cleanup)
+        self.h = CdHarness(Path(tmp.name), FakeApiState(), 1)
+        self.h.registry["repos"][0]["display_name"] = "測試"
+        self.sha = self.h.commit_and_push({"app/ver.txt": "1"}, contract=self.h.default_contract())
+        self.state = self.h.cd_root / "state.json"
+
+    def inbox(self):
+        path = self.h.cd_root / "inbox"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def kill_tick(self, point, ci):
+        proc = subprocess.run([
+            sys.executable, "-c",
+            "import json, sys, test_cd_puller as t; t._notification_tick(json.load(sys.stdin), *sys.argv[1:])",
+            point, ci,
+        ], input=json.dumps(self.h.registry), cwd=HERE, text=True, timeout=45)
+        self.assertEqual(proc.returncode, -signal.SIGKILL)
+
+    def test_sigkill_first_delivery_and_restart(self):
+        for ci in ("success", "failure"):
+            for point in ("before", "after", "saved"):
+                with self.subTest(ci=ci, point=point):
+                    self.setup_repo()
+                    self.kill_tick(point, ci)
+                    initial = self.inbox()
+                    self.assertEqual(len(initial), int(point != "before"))
+                    pending = cd.load_state(self.state).get("pending_notifications", [])
+                    retry = ci == "failure" and point != "saved"
+                    self.assertTrue(_notification_tick(self.h.registry, "", ci)["ok"])
+                    self.assertEqual(len(self.inbox()), len(initial) + int(retry))
+                    self.assertEqual(len(pending), int(retry))
+                    if retry:
+                        self.assertTrue(pending[0]["unconfirmed"])
+                        self.assertEqual(pending[0]["kind"], "CI_FAILED")
+                    if self.inbox():
+                        first = self.inbox()[0].removeprefix("（上一則可能已送到）\n") if not initial else initial[0]
+                        headline = "測試 裝好了" if ci == "success" else "測試 主線檢查沒過，這版沒裝"
+                        self.assertEqual(first.splitlines()[0], headline)
+                        self.assertIn(self.sha[:12], first)
+                    expected = initial + (["（上一則可能已送到）\n" + pending[0]["text"]] if retry else [])
+                    self.assertEqual(self.inbox(), expected)
+                    self.assertFalse(cd.load_state(self.state).get("pending_notifications"))
+
+    def test_repeat_interrupt_does_not_suppress_or_stack_warning(self):
+        self.setup_repo()
+        self.kill_tick("after", "failure")
+        self.kill_tick("after", "failure")
+        _notification_tick(self.h.registry, "", "failure")
+        messages = self.inbox()
+        warning = "（上一則可能已送到）\n" + messages[0]
+        self.assertEqual(messages, [messages[0], warning, warning])
+
+    def test_known_failure_retries_without_warning(self):
+        for ci in ("success", "failure"):
+            with self.subTest(ci=ci):
+                self.setup_repo()
+                _notification_tick(self.h.registry, "reject", ci)
+                item, = cd.load_state(self.state)["pending_notifications"]
+                self.assertFalse(item.get("unconfirmed"))
+                _notification_tick(self.h.registry, "", ci)
+                self.assertEqual(self.inbox(), [item["text"]])
+                self.assertFalse(cd.load_state(self.state)["pending_notifications"])
+
+    def test_legacy_pending_and_unknown_kind(self):
+        self.setup_repo()
+        self.h.registry["repos"][0]["enabled"] = False
+        state = cd.default_state()
+        state["pending_notifications"] = [{"kind": "RECONCILED", "text": "補記"}, {"text": "舊警報"}]
+        cd.atomic_write_json(self.state, state)
+        self.kill_tick("after", "success")
+        self.kill_tick("after", "success")
+        _notification_tick(self.h.registry, "", "success")
+        self.assertEqual(self.inbox(), ["補記", "舊警報", "（上一則可能已送到）\n舊警報"])
+
+    def test_preflight_save_failure_holds_all_pending_until_recovery(self):
+        self.setup_repo()
+        self.h.registry["repos"][0]["enabled"] = False
+        state = cd.default_state()
+        state["pending_notifications"] = [
+            {"kind": "DEPLOYED", "text": "裝好"},
+            {"kind": "WAIT_HUMAN", "text": "等人", "unconfirmed": True},
+            {"kind": "LEFTOVER_STAGING_DIR", "text": "暫存"},
+        ]
+        cd.atomic_write_json(self.state, state)
+        original = self.state.read_bytes()
+        hour = SAFE_NOW.replace(hour=2, minute=0)
+        with patch.object(cd, "atomic_write_json", side_effect=OSError("disk full")), redirect_stderr(io.StringIO()):
+            for minute in range(0, 61, 5):
+                result = _notification_tick(self.h.registry, "", "success", hour + timedelta(minutes=minute))
+                self.assertEqual(result["status"], "STATE_SAVE_FAILED")
+                self.assertEqual(self.state.read_bytes(), original)
+                self.assertEqual(len(self.inbox()), 1 if minute < 60 else 2)
+        self.assertTrue(all("記錄存不進去" in msg for msg in self.inbox()))
+        for minute in (65, 70):
+            result = _notification_tick(self.h.registry, "", "success", hour + timedelta(minutes=minute))
+            self.assertTrue(result["ok"])
+            self.assertEqual(self.inbox()[2:], ["裝好", "（上一則可能已送到）\n等人", "暫存"])
+            self.assertEqual(cd.load_state(self.state)["pending_notifications"], [])
+
+    def test_pending_save_failure_stops_flush_after_preflight(self):
+        self.setup_repo()
+        self.h.registry["repos"][0]["enabled"] = False
+        state = cd.default_state()
+        state["pending_notifications"] = [{"text": "警報一"}, {"text": "警報二"}]
+        cd.atomic_write_json(self.state, state)
+        write = cd.atomic_write_json
+
+        def fail_attempt(path, data, mode=0o600):
+            if path == self.state and any(p.get("unconfirmed") for p in data["pending_notifications"]):
+                raise OSError("disk full")
+            write(path, data, mode=mode)
+
+        with patch.object(cd, "atomic_write_json", fail_attempt), redirect_stderr(io.StringIO()):
+            for _ in range(3):
+                result = _notification_tick(self.h.registry, "", "success")
+                self.assertEqual(result["status"], "STATE_SAVE_FAILED")
+                self.assertEqual(cd.load_state(self.state), state)
+        self.assertEqual(len(self.inbox()), 1)
+        self.assertIn("記錄存不進去", self.inbox()[0])
+        _notification_tick(self.h.registry, "", "success")
+        self.assertEqual(self.inbox()[1:], ["警報一", "警報二"])
+
+    def test_new_alert_bypasses_storage_throttle_when_both_writes_fail(self):
+        self.setup_repo()
+        write = cd.atomic_write_json
+
+        def fail_after_preflight(path, data, mode=0o600):
+            if path.name == "state-save-alert.json" or (path == self.state and data.get("pending_notifications")):
+                raise OSError("disk full")
+            write(path, data, mode=mode)
+
+        with patch.object(cd, "atomic_write_json", fail_after_preflight), redirect_stderr(io.StringIO()):
+            result = _notification_tick(self.h.registry, "", "failure", SAFE_NOW.replace(minute=5))
+        self.assertEqual(result["status"], "STATE_SAVE_FAILED")
+        self.assertEqual(len(self.inbox()), 1)
+        self.assertIn("主線檢查沒過", self.inbox()[0])
+
+    def test_save_failure_on_new_alert_still_sends(self):
+        self.setup_repo()
+        write = cd.atomic_write_json
+
+        def fail_pending(path, data, mode=0o600):
+            if path == self.state and data.get("pending_notifications"):
+                raise OSError("disk full")
+            write(path, data, mode=mode)
+
+        with patch.object(cd, "atomic_write_json", fail_pending), redirect_stderr(io.StringIO()):
+            result = _notification_tick(self.h.registry, "", "failure")
+        self.assertEqual(result["status"], "STATE_SAVE_FAILED")
+        self.assertEqual(len(self.inbox()), 2)
+        self.assertIn("記錄存不進去", self.inbox()[0])
+        self.assertIn("主線檢查沒過", self.inbox()[1])
+
+    def test_deploy_and_reconcile_alert_when_state_and_marker_fail_after_preflight(self):
+        self.setup_repo()
+        write = cd.atomic_write_json
+
+        def fail_after_switch(path, data, mode=0o600):
+            if path.name == "state-save-alert.json" or (path == self.state and data["components"]):
+                raise OSError("disk full")
+            write(path, data, mode=mode)
+
+        with patch.object(cd, "atomic_write_json", fail_after_switch), redirect_stderr(io.StringIO()):
+            for minute in (15, 17):  # First deploys, then reconciles the live release.
+                result = _notification_tick(self.h.registry, "", "success", SAFE_NOW.replace(hour=2, minute=minute))
+                self.assertEqual(result["status"], "STATE_SAVE_FAILED")
+                self.assertEqual((self.h.runtime_root / "current").resolve().name, self.sha)
+        self.assertEqual(len(self.inbox()), 2)
+        for message in self.inbox():
+            self.assertIn(f"已經裝好 {self.sha[:12]}，記錄沒存到", message)
+
+    def test_full_queue_evicts_oldest_success_before_alerts(self):
+        self.setup_repo()
+        state = cd.default_state()
+        alert = {"kind": "CI_FAILED", "text": "主線紅燈"}
+        state["pending_notifications"] = [alert]
+        for i in range(19):
+            cd._enqueue_pending_notification(state, repo="demo", sha=str(i), kind="RECONCILED",
+                                             text=str(i), now_utc=SAFE_NOW)
+        cd.atomic_write_json(self.state, state)
+        _notification_tick(self.h.registry, "reject", "success")
+        state = cd.load_state(self.state)
+        pending = state["pending_notifications"]
+        self.assertEqual(pending[0], alert)
+        self.assertEqual([p["text"] for p in pending[1:-1]], [str(i) for i in range(1, 19)])
+        self.assertEqual(pending[-1]["kind"], "DEPLOYED")
+        for i in range(20):
+            cd._enqueue_pending_notification(state, repo="demo", sha=str(i), kind="WAIT_HUMAN",
+                                             text=str(i), now_utc=SAFE_NOW)
+            if i < 19:
+                self.assertEqual(state["pending_notifications"][0], alert)
+        self.assertEqual([p["text"] for p in state["pending_notifications"]], [str(i) for i in range(20)])
+
+    def test_storage_alert_retries_when_storage_recovers(self):
+        self.setup_repo()
+        self.h.registry["repos"][0]["enabled"] = False
+        marker = self.h.cd_root / "receipts" / "state-save-alert.json"
+        cd.atomic_write_json(marker, {"pending_text": "存檔失敗", "unconfirmed": True})
+        _notification_tick(self.h.registry, "", "success")
+        _notification_tick(self.h.registry, "", "success")
+        self.assertEqual(self.inbox(), ["（上一則可能已送到）\n存檔失敗"])
+        self.assertFalse(marker.exists())
+
+    def test_failed_healthcheck_or_state_write_keeps_marker(self):
+        self.setup_repo()
+        live = self.h.runtime_root / "releases" / self.sha
+        (live / "app").mkdir(parents=True)
+        mode = live / "app" / "health_mode.txt"
+        mode.write_text("fail")
+        cd.atomic_symlink(live, self.h.runtime_root / "current")
+        marker = cd.write_maintenance_marker(self.h.cd_root, "svc-main", self.sha, SAFE_NOW)
+        result = _notification_tick(self.h.registry, "", "success")
+        self.assertEqual(result["repos"][0]["status"], "STATE_MISMATCH")
+        self.assertTrue(marker.is_file())
+        mode.write_text("ok")
+        write = cd.atomic_write_json
+
+        def fail_reconcile(path, data, mode=0o600):
+            if path == self.state and data["components"]["svc-main"].get("current_sha") == self.sha:
+                raise OSError("disk full")
+            write(path, data, mode=mode)
+
+        with patch.object(cd, "atomic_write_json", fail_reconcile), redirect_stderr(io.StringIO()):
+            result = _notification_tick(self.h.registry, "", "success")
+        self.assertEqual(result["status"], "STATE_SAVE_FAILED")
+        self.assertTrue(marker.is_file())
+        self.kill_tick("after", "success")
+        self.assertFalse(marker.exists())
+        _notification_tick(self.h.registry, "", "success")
+        self.assertEqual(sum("已補上記錄" in m for m in self.inbox()), 1)
+
+    def test_reconcile_only_removes_matching_marker(self):
+        for owner, version in (("svc-main", "same"), ("svc-main", "other"), ("other", "same")):
+            with self.subTest(owner=owner, version=version):
+                self.setup_repo()
+                live = self.h.runtime_root / "releases" / self.sha
+                live.mkdir(parents=True)
+                cd.atomic_symlink(live, self.h.runtime_root / "current")
+                marker = cd.write_maintenance_marker(self.h.cd_root, "svc-main", self.sha, SAFE_NOW)
+                other = cd.write_maintenance_marker(self.h.cd_root, "other", self.sha, SAFE_NOW)
+                doc = cd.load_json_object(marker)
+                doc.update(component=owner, sha=self.sha if version == "same" else "b" * 40)
+                cd.atomic_write_json(marker, doc)
+                result = _notification_tick(self.h.registry, "", "success")
+                self.assertEqual(result["repos"][0]["status"], "RECONCILED")
+                self.assertTrue(other.exists())
+                self.assertEqual(marker.exists(), owner != "svc-main" or version != "same")
 
 
 class CdPullerUnitTests(unittest.TestCase):
@@ -2735,7 +3022,9 @@ class CdPullerUnitTests(unittest.TestCase):
         self.api.telegram_fail_next = True
         self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW)["repos"][0]["status"], "WAIT_HUMAN")
         st1 = cd.load_state(self.h.cd_root / "state.json")
-        self.assertIsNone(st1["components"]["svc-main"].get("wait_human_notified_sha"))
+        waiting, = st1["pending_notifications"]
+        self.assertEqual(waiting["kind"], "WAIT_HUMAN")
+        self.assertEqual(st1["components"]["svc-main"]["wait_human_notified_sha"], waiting["sha"])
         self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=5))["repos"][0]["status"], "WAIT_HUMAN")
         self.assertEqual(len(self.api.telegram_calls), 2)  # 1 failed + 1 succeeded
         self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=10))["repos"][0]["status"], "WAIT_HUMAN")
@@ -6962,14 +7251,14 @@ class CdPullerUnitTests(unittest.TestCase):
             r1 = cd.run_once(self.h.registry, now_utc=SAFE_NOW)
         self.assertTrue(injected["done"])
         self.assertEqual(r1["status"], "STATE_SAVE_FAILED")
-        # Next round recovers cleanly; at most 1 duplicate notification for 看板; repo-b deploys normally
+        # Next round recovers cleanly; no duplicate notification for 看板; repo-b deploys normally
         r2 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=5))
         self.assertTrue(r2["ok"])
         self.assertEqual((self.h.runtime_root / "current").resolve().name, v1)
         self.assertEqual(r2["repos"][1]["status"], "DEPLOYED")
         self.assertEqual((rt_b / "current").resolve().name, v1_b)
         demo_msgs = [c["payload"]["text"] for c in self.api.telegram_calls if "看板 裝好了" in c["payload"]["text"]]
-        self.assertLessEqual(len(demo_msgs), 2)
+        self.assertEqual(len(demo_msgs), 1)
         self.assertEqual(cd.load_state(self.h.cd_root / "state.json")["pending_notifications"], [])
 
     def _jo82_write_archive_shim(self, ready_file: Path, release_file: Path | None, *, sleep_forever: bool = False) -> Path:

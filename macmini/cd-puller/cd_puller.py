@@ -428,7 +428,7 @@ def load_state(state_path: Path) -> dict:
             item for item in raw_pending
             if isinstance(item, dict) and isinstance(item.get("text"), str)
         ]
-        st["pending_notifications"] = cleaned_pending[-MAX_PENDING_NOTIFICATIONS:]
+        st["pending_notifications"] = _trim_pending_notifications(cleaned_pending)
     elif "pending_notifications" in st:
         st["pending_notifications"] = []
     return st
@@ -2157,6 +2157,18 @@ def remove_maintenance_marker(marker_path: Path | None) -> None:
             pass
 
 
+def _clear_reconciled_marker(cd_root: Path, component: str, sha: str) -> None:
+    path = cd_root / "maintenance" / f"{component}.json"
+    if path.parent.is_symlink() or not path.is_file():
+        return
+    try:
+        marker = load_json_object(path)
+    except (OSError, CdError, ValueError):
+        return
+    if marker.get("component") == component and marker.get("sha") == sha:
+        remove_maintenance_marker(path)
+
+
 # ---------------------------------------------------------------------------
 # Notifications & Receipts
 # ---------------------------------------------------------------------------
@@ -2223,11 +2235,24 @@ def _safe_write_receipt(
 def _clear_state_save_alert_marker(cd_root: Path) -> None:
     marker_path = cd_root / "receipts" / "state-save-alert.json"
     try:
-        if marker_path.is_symlink() or not marker_path.exists():
+        if not marker_path.exists() or "pending_text" in load_json_object(marker_path):
             return
         marker_path.unlink()
-    except OSError:
+    except (OSError, ValueError, CdError):
         pass
+
+
+_SUCCESS_KINDS = ("DEPLOYED", "RECONCILED")
+_RETRY_NOTICE = "（上一則可能已送到）\n"
+
+
+def _trim_pending_notifications(pending: list[dict]) -> list[dict]:
+    excess = len(pending) - MAX_PENDING_NOTIFICATIONS
+    if excess <= 0:
+        return pending
+    successes = [i for i, item in enumerate(pending) if item.get("kind") in _SUCCESS_KINDS]
+    drop = set(successes[:excess])
+    return [item for i, item in enumerate(pending) if i not in drop][-MAX_PENDING_NOTIFICATIONS:]
 
 
 def _enqueue_pending_notification(
@@ -2239,33 +2264,30 @@ def _enqueue_pending_notification(
     text: str,
     now_utc: datetime,
     secrets_to_redact: list[str] | tuple[str, ...] = (),
-) -> None:
-    pending = state.get("pending_notifications")
-    if not isinstance(pending, list):
-        pending = []
-        state["pending_notifications"] = pending
-    safe_sha = str(sha or "")
-    redacted_text = redact_secrets(text, secrets_to_redact)
-    filtered = [
-        item for item in pending
-        if not (
-            isinstance(item, dict)
-            and item.get("repo") == repo
-            and item.get("sha") == safe_sha
-            and item.get("kind") == kind
-        )
-    ]
-    filtered.append({
+    component: str | None = None,
+    immediate: bool = False,
+) -> dict:
+    _remove_pending_notification(state, repo=repo, sha=sha, kind=kind, component=component)
+    item = {
         "repo": repo,
-        "sha": safe_sha,
+        "sha": str(sha or ""),
         "kind": kind,
-        "text": redacted_text,
+        "text": redact_secrets(text, secrets_to_redact),
         "queued_at_utc": format_iso_utc(now_utc),
-    })
-    state["pending_notifications"] = filtered[-MAX_PENDING_NOTIFICATIONS:]
+    }
+    if component:
+        item["component"] = component
+    pending = state.setdefault("pending_notifications", [])
+    # A transient success must not evict an alert from a full queue.
+    if not immediate or kind not in _SUCCESS_KINDS:
+        pending.append(item)
+        state["pending_notifications"] = _trim_pending_notifications(pending)
+    return item
 
 
-def _remove_pending_notification(state: dict, *, repo: str, sha: str | None, kind: str) -> bool:
+def _remove_pending_notification(
+    state: dict, *, repo: str, sha: str | None, kind: str, component: str | None = None,
+) -> bool:
     pending = state.get("pending_notifications")
     if not isinstance(pending, list):
         return False
@@ -2277,6 +2299,7 @@ def _remove_pending_notification(state: dict, *, repo: str, sha: str | None, kin
             and item.get("repo") == repo
             and item.get("sha") == safe_sha
             and item.get("kind") == kind
+            and item.get("component") == component
         )
     ]
     if len(kept) == len(pending):
@@ -2290,37 +2313,38 @@ def _dispatch_state_save_failed_alert(
     cd_root: Path,
     tg_cfg: dict,
     now_utc: datetime,
-    text: str,
+    text: str | None = None,
+    rate_limit: bool = True,
 ) -> tuple[bool, str]:
+    # state.json itself is unavailable. Keep this alert in its own receipt.
     marker_path = cd_root / "receipts" / "state-save-alert.json"
     try:
-        if marker_path.is_symlink():
-            if now_utc.astimezone(timezone.utc).minute >= 5:
-                return False, "rate_limited_hourly"
-            return dispatch_telegram(tg_cfg, text)
-        if marker_path.exists():
-            return True, "dedup_marker_exists"
-    except OSError:
-        if now_utc.astimezone(timezone.utc).minute >= 5:
-            return False, "rate_limited_hourly"
-    marker_written = False
+        marker = load_json_object(marker_path, default={})
+    except (OSError, ValueError, CdError):
+        marker = {}
+    pending = marker.get("pending_text")
+    if isinstance(pending, str):
+        text = (_RETRY_NOTICE if marker.get("unconfirmed") else "") + pending
+    elif marker or text is None:
+        return True, "dedup_marker_exists"
+    else:
+        marker = {"pending_text": text}
+    marker["unconfirmed"] = True
     try:
-        atomic_write_json(
-            marker_path,
-            {"alerted_at_utc": format_iso_utc(now_utc)},
-            mode=0o600,
-        )
-        marker_written = True
+        atomic_write_json(marker_path, marker)
     except (OSError, CdError):
-        if now_utc.astimezone(timezone.utc).minute >= 5:
+        if rate_limit and now_utc.astimezone(timezone.utc).minute >= 5:
             return False, "rate_limited_hourly"
-    tg_ok, tg_status = dispatch_telegram(tg_cfg, text)
-    if marker_written and not tg_ok:
-        try:
-            marker_path.unlink()
-        except OSError:
-            pass
-    return tg_ok, tg_status
+    ok, status = dispatch_telegram(tg_cfg, text)
+    try:
+        if ok:
+            atomic_write_json(marker_path, {"alerted_at_utc": format_iso_utc(now_utc)})
+        else:
+            marker.pop("unconfirmed", None)
+            atomic_write_json(marker_path, marker)
+    except (OSError, CdError):
+        pass
+    return ok, status
 
 
 def _clean_stg_path(raw: object) -> Path | None:
@@ -2498,7 +2522,7 @@ def _record_github_unreachable(
     now_utc: datetime,
     windows: list[dict],
     cd_root: Path,
-    tg_cfg: dict,
+    notify,
     secrets_to_redact: list[str],
     dry_run: bool,
     registry_id: str | None = None,
@@ -2547,23 +2571,20 @@ def _record_github_unreachable(
             secrets_to_redact=secrets_to_redact,
             registry_id=registry_id,
         )
-        tg_ok, _ = dispatch_telegram(
-            tg_cfg,
-            format_cd_telegram(
-                outcome="GITHUB_UNREACHABLE",
-                repo=repo,
-                display_name=display_name,
-                component="*",
-                sha=sha or "",
-                prev_sha=prev_sha,
-                detail=detail_msg,
-                receipt_path=rpath,
-                commit_subjects=None,
-                secrets_to_redact=secrets_to_redact,
-            ),
+        text = format_cd_telegram(
+            outcome="GITHUB_UNREACHABLE",
+            repo=repo,
+            display_name=display_name,
+            component="*",
+            sha=sha or "",
+            prev_sha=prev_sha,
+            detail=detail_msg,
+            receipt_path=rpath,
+            commit_subjects=None,
+            secrets_to_redact=secrets_to_redact,
         )
-        if tg_ok:
-            tracker["notified"] = True
+        tracker["notified"] = True
+        notify(registry_id or repo, sha, "GITHUB_UNREACHABLE", text)
 
 
 def format_cd_telegram(
@@ -2796,14 +2817,12 @@ def _check_post_deploy_ci_watch(
     display_name: str,
     remote_sha: str,
     mirror_dir: Path,
-    state: dict,
     repo_state: dict,
     token: str,
     now_utc: datetime,
     cd_root: Path,
-    tg_cfg: dict,
+    notify,
     secrets_to_redact: list[str],
-    save_state_fn=None,
     registry_id: str | None = None,
 ) -> tuple[dict | None, int]:
     """Continue watching main required checks after a PR-accelerated deploy."""
@@ -2910,25 +2929,12 @@ def _check_post_deploy_ci_watch(
                 secrets_to_redact=secrets_to_redact,
                 already_deployed=True,
             )
-            _enqueue_pending_notification(
-                state,
-                repo=repo_key,
-                sha=remote_sha,
-                kind="POST_DEPLOY_CI_FAILED",
-                text=tg_text,
-                now_utc=now_utc,
-                secrets_to_redact=secrets_to_redact,
-            )
             watch["notified"] = True
             repo_state["post_deploy_ci_failed_notified_sha"] = remote_sha
             repo_state["ci_failed_notified_sha"] = remote_sha
             if all_main_done:
                 repo_state.pop("post_deploy_ci_watch", None)
-            save_ok, _ = save_state_fn() if save_state_fn is not None else (True, "ok")
-            if save_ok:
-                tg_ok, _ = dispatch_telegram(tg_cfg, tg_text)
-                if tg_ok and _remove_pending_notification(state, repo=repo_key, sha=remote_sha, kind="POST_DEPLOY_CI_FAILED") and save_state_fn is not None:
-                    save_state_fn()
+            notify(repo_key, remote_sha, "POST_DEPLOY_CI_FAILED", tg_text)
         elif all_main_done:
             repo_state.pop("post_deploy_ci_watch", None)
         return {
@@ -2942,7 +2948,7 @@ def _check_post_deploy_ci_watch(
 
 def _deploy_component(
     *,
-    registry: dict,
+    notify,
     cd_root: Path,
     mirror_dir: Path,
     repo_entry: dict,
@@ -2955,7 +2961,6 @@ def _deploy_component(
     budget_sec: int,
     dry_run: bool,
     secrets_to_redact: list[str],
-    save_state_fn=None,
     contract_sha256: str | None = None,
     mark_repo_completed: bool = False,
     ci_source: str = "main",
@@ -3024,25 +3029,22 @@ def _deploy_component(
                 registry_id=entry_id,
             )
             comp_state["last_receipt"] = rpath
-            tg_ok, _ = dispatch_telegram(
-                registry.get("telegram", {}),
-                format_cd_telegram(
-                    outcome="MANUAL_GATE",
-                    repo=repo,
-                    display_name=display_name,
-                    component=comp_id,
-                    sha=sha,
-                    prev_sha=comp_state.get("current_sha"),
-                    detail=reason,
-                    receipt_path=rpath,
-                    commit_subjects=git_commit_subjects(
-                        mirror_dir, comp_state.get("current_sha"), sha, secrets_to_redact
-                    ),
-                    secrets_to_redact=secrets_to_redact,
+            text = format_cd_telegram(
+                outcome="MANUAL_GATE",
+                repo=repo,
+                display_name=display_name,
+                component=comp_id,
+                sha=sha,
+                prev_sha=comp_state.get("current_sha"),
+                detail=reason,
+                receipt_path=rpath,
+                commit_subjects=git_commit_subjects(
+                    mirror_dir, comp_state.get("current_sha"), sha, secrets_to_redact
                 ),
+                secrets_to_redact=secrets_to_redact,
             )
-            if tg_ok:
-                comp_state["manual_gate_notified_sha"] = sha
+            comp_state["manual_gate_notified_sha"] = sha
+            notify(repo_key, sha, "MANUAL_GATE", text, component=comp_id)
         return {
             "repo": repo,
             "component": comp_id,
@@ -3090,7 +3092,6 @@ def _deploy_component(
                 "mutated": False,
             }
 
-    tg_cfg = registry.get("telegram", {})
     cur_link = runtime_root / "current"
     prev_sha = comp_state.get("current_sha")
     prev_release_dir = (runtime_root / "releases" / prev_sha) if prev_sha else None
@@ -3117,23 +3118,20 @@ def _deploy_component(
             registry_id=entry_id,
         )
         comp_state["last_receipt"] = rpath
-        tg_ok, _ = dispatch_telegram(
-            tg_cfg,
-            format_cd_telegram(
-                outcome="LEFTOVER_RELEASE_DIR",
-                repo=repo,
-                display_name=display_name,
-                component=comp_id,
-                sha=sha,
-                prev_sha=prev_sha,
-                detail=detail_msg,
-                receipt_path=rpath,
-                commit_subjects=git_commit_subjects(mirror_dir, prev_sha, sha, secrets_to_redact),
-                secrets_to_redact=secrets_to_redact,
-            ),
+        text = format_cd_telegram(
+            outcome="LEFTOVER_RELEASE_DIR",
+            repo=repo,
+            display_name=display_name,
+            component=comp_id,
+            sha=sha,
+            prev_sha=prev_sha,
+            detail=detail_msg,
+            receipt_path=rpath,
+            commit_subjects=git_commit_subjects(mirror_dir, prev_sha, sha, secrets_to_redact),
+            secrets_to_redact=secrets_to_redact,
         )
-        if tg_ok:
-            comp_state["leftover_release_notified_sha"] = sha
+        comp_state["leftover_release_notified_sha"] = sha
+        notify(repo_key, sha, "LEFTOVER_RELEASE_DIR", text, component=comp_id)
 
     def _notify_leftover_staging_once(detail_msg: str) -> None:
         if dry_run or comp_state.get("leftover_staging_notified_sha") == sha:
@@ -3169,22 +3167,8 @@ def _deploy_component(
             commit_subjects=git_commit_subjects(mirror_dir, prev_sha, sha, secrets_to_redact),
             secrets_to_redact=secrets_to_redact,
         )
-        _enqueue_pending_notification(
-            state,
-            repo=repo_key,
-            sha=sha,
-            kind="LEFTOVER_STAGING_DIR",
-            text=tg_text,
-            now_utc=now_utc,
-            secrets_to_redact=secrets_to_redact,
-        )
-        save_ok, _ = save_state_fn() if save_state_fn is not None else (True, "ok")
-        if not save_ok:
-            return
         comp_state["leftover_staging_notified_sha"] = sha
-        tg_ok, _ = dispatch_telegram(tg_cfg, tg_text)
-        if tg_ok and _remove_pending_notification(state, repo=repo_key, sha=sha, kind="LEFTOVER_STAGING_DIR") and save_state_fn is not None:
-            save_state_fn()
+        notify(repo_key, sha, "LEFTOVER_STAGING_DIR", tg_text, component=comp_id)
 
     # Reconcile live `current` against recorded `current_sha` before deploying.
     def _state_mismatch(mismatch_reason: str, mismatch_tg_detail: str) -> dict:
@@ -3199,17 +3183,14 @@ def _deploy_component(
                 secrets_to_redact=secrets_to_redact, registry_id=entry_id,
             )
             comp_state["last_receipt"] = rpath
-            tg_ok, _ = dispatch_telegram(
-                tg_cfg,
-                format_cd_telegram(
-                    outcome="STATE_MISMATCH", repo=repo, display_name=display_name, component=comp_id,
-                    sha=sha, prev_sha=prev_sha, detail=mismatch_tg_detail, receipt_path=rpath,
-                    commit_subjects=git_commit_subjects(mirror_dir, prev_sha, sha, secrets_to_redact),
-                    secrets_to_redact=secrets_to_redact,
-                ),
+            text = format_cd_telegram(
+                outcome="STATE_MISMATCH", repo=repo, display_name=display_name, component=comp_id,
+                sha=sha, prev_sha=prev_sha, detail=mismatch_tg_detail, receipt_path=rpath,
+                commit_subjects=git_commit_subjects(mirror_dir, prev_sha, sha, secrets_to_redact),
+                secrets_to_redact=secrets_to_redact,
             )
-            if tg_ok:
-                comp_state["state_mismatch_notified_sha"] = sha
+            comp_state["state_mismatch_notified_sha"] = sha
+            notify(repo_key, sha, "STATE_MISMATCH", text, component=comp_id)
         return {"repo": repo, "component": comp_id, "sha": sha, "prev_sha": prev_sha, "status": "STATE_MISMATCH", "detail": mismatch_reason, "mutated": False}
 
     live_kind, live_sha, live_dir = _inspect_live_current(runtime_root)
@@ -3317,15 +3298,6 @@ def _deploy_component(
                     commit_subjects=commit_subjects,
                     secrets_to_redact=secrets_to_redact,
                 )
-                _enqueue_pending_notification(
-                    state,
-                    repo=repo_key,
-                    sha=sha,
-                    kind="RECONCILED",
-                    text=rec_tg_text,
-                    now_utc=now_utc,
-                    secrets_to_redact=secrets_to_redact,
-                )
                 def _rec_save_alert(err: str) -> str:
                     return format_cd_telegram(
                         outcome="DEPLOYED_STATE_SAVE_FAILED",
@@ -3340,16 +3312,11 @@ def _deploy_component(
                         secrets_to_redact=secrets_to_redact,
                     )
 
-                save_ok, save_err = (
-                    save_state_fn(alert_text_fn=_rec_save_alert)
-                    if save_state_fn is not None
-                    else (True, "ok")
+                (save_ok, save_err), (tg_ok, tg_status) = notify(
+                    repo_key, sha, "RECONCILED", rec_tg_text, component=comp_id, alert_text_fn=_rec_save_alert,
                 )
                 if save_ok:
                     rec_errs = _sweep_finalized_staging(cd_root, repo_entry, repo_key, state, mirror_dir, {comp_id: runtime_root})
-                    tg_ok, tg_status = dispatch_telegram(tg_cfg, rec_tg_text)
-                    if tg_ok and _remove_pending_notification(state, repo=repo_key, sha=sha, kind="RECONCILED") and save_state_fn is not None:
-                        save_state_fn()
                     return _attach_ci_source({
                         "repo": repo,
                         "component": comp_id,
@@ -3521,15 +3488,6 @@ def _deploy_component(
             commit_subjects=commit_subjects,
             secrets_to_redact=secrets_to_redact,
         )
-        _enqueue_pending_notification(
-            state,
-            repo=repo_key,
-            sha=sha,
-            kind=outcome,
-            text=tg_text,
-            now_utc=now_utc,
-            secrets_to_redact=secrets_to_redact,
-        )
         def _fail_save_alert(err: str) -> str:
             return format_cd_telegram(
                 outcome=outcome,
@@ -3544,16 +3502,11 @@ def _deploy_component(
                 secrets_to_redact=secrets_to_redact,
             )
 
-        save_ok, save_err = (
-            save_state_fn(alert_text_fn=_fail_save_alert)
-            if save_state_fn is not None
-            else (True, "ok")
+        (save_ok, save_err), (tg_ok, tg_status) = notify(
+            repo_key, sha, outcome, tg_text, component=comp_id, alert_text_fn=_fail_save_alert,
         )
         msg_detail = safe_detail if save_ok else f"{safe_detail}（另注意：記錄存不進去：{save_err}）"
         if save_ok:
-            tg_ok, tg_status = dispatch_telegram(tg_cfg, tg_text)
-            if tg_ok and _remove_pending_notification(state, repo=repo_key, sha=sha, kind=outcome) and save_state_fn is not None:
-                save_state_fn()
             return _attach_ci_source({
                 "repo": repo,
                 "component": comp_id,
@@ -3641,23 +3594,20 @@ def _deploy_component(
                 registry_id=entry_id,
             )
             comp_state["last_receipt"] = rpath
-            tg_ok, _ = dispatch_telegram(
-                tg_cfg,
-                format_cd_telegram(
-                    outcome="WAIT_HUMAN",
-                    repo=repo,
-                    display_name=display_name,
-                    component=comp_id,
-                    sha=sha,
-                    prev_sha=prev_sha,
-                    detail=detail,
-                    receipt_path=rpath,
-                    commit_subjects=git_commit_subjects(mirror_dir, prev_sha, sha, secrets_to_redact),
-                    secrets_to_redact=secrets_to_redact,
-                ),
+            text = format_cd_telegram(
+                outcome="WAIT_HUMAN",
+                repo=repo,
+                display_name=display_name,
+                component=comp_id,
+                sha=sha,
+                prev_sha=prev_sha,
+                detail=detail,
+                receipt_path=rpath,
+                commit_subjects=git_commit_subjects(mirror_dir, prev_sha, sha, secrets_to_redact),
+                secrets_to_redact=secrets_to_redact,
             )
-            if tg_ok:
-                comp_state["wait_human_notified_sha"] = sha
+            comp_state["wait_human_notified_sha"] = sha
+            notify(repo_key, sha, "WAIT_HUMAN", text, component=comp_id)
         return {
             "repo": repo,
             "component": comp_id,
@@ -4171,15 +4121,6 @@ def _deploy_component(
             commit_subjects=commit_subjects,
             secrets_to_redact=secrets_to_redact,
         )
-        _enqueue_pending_notification(
-            state,
-            repo=repo_key,
-            sha=sha,
-            kind="DEPLOYED",
-            text=tg_text,
-            now_utc=now_utc,
-            secrets_to_redact=secrets_to_redact,
-        )
         def _deploy_save_alert(err: str) -> str:
             return format_cd_telegram(
                 outcome="DEPLOYED_STATE_SAVE_FAILED",
@@ -4194,10 +4135,8 @@ def _deploy_component(
                 secrets_to_redact=secrets_to_redact,
             )
 
-        save_ok, save_err = (
-            save_state_fn(alert_text_fn=_deploy_save_alert)
-            if save_state_fn is not None
-            else (True, "ok")
+        (save_ok, save_err), (tg_ok, tg_status) = notify(
+            repo_key, sha, "DEPLOYED", tg_text, component=comp_id, alert_text_fn=_deploy_save_alert,
         )
         if not save_ok:
             return _attach_ci_source({
@@ -4211,10 +4150,6 @@ def _deploy_component(
                 "receipt_path": receipt_path,
                 "mutated": True,
             }, ci_source, ci_pr_checks)
-
-        tg_ok, tg_status = dispatch_telegram(tg_cfg, tg_text)
-        if tg_ok and _remove_pending_notification(state, repo=repo_key, sha=sha, kind="DEPLOYED") and save_state_fn is not None:
-            save_state_fn()
 
         return _attach_ci_source({
             "repo": repo,
@@ -4308,7 +4243,7 @@ def run_once(
         api_base = registry.get("github_api_base", GITHUB_API_DEFAULT)
         tg_cfg = registry.get("telegram", {})
 
-        def _save_state_now(*, touch_updated_at: bool = True, alert_text_fn=None) -> tuple[bool, str]:
+        def _save_state_now(*, touch_updated_at: bool = True, alert_text_fn=None, report=True) -> tuple[bool, str]:
             nonlocal state_save_attempted, state_save_failed, state_save_error
             if dry_run:
                 return True, "dry_run"
@@ -4322,6 +4257,8 @@ def run_once(
                 state_save_failed = True
                 state_save_error = redact_secrets(f"failed to save state.json: {exc}", secrets_to_redact)
                 print(json.dumps({"ok": False, "status": "STATE_SAVE_FAILED", "detail": state_save_error}, ensure_ascii=False), file=sys.stderr)
+                if not report:
+                    return False, state_save_error
                 alert_text = (
                     alert_text_fn(state_save_error)
                     if alert_text_fn is not None
@@ -4343,13 +4280,68 @@ def run_once(
                     tg_cfg=tg_cfg,
                     now_utc=now_utc,
                     text=alert_text,
+                    rate_limit=alert_text_fn is None,
                 )
                 return False, state_save_error
 
-        # Start-of-tick preflight save: if state.json cannot be persisted, do nothing this round.
+        def _deliver(item: dict, *, alert_text_fn=None, fresh=False):
+            # Success has a receipt. Alerts must survive a kill even inside dispatch.
+            success = item.get("kind") in _SUCCESS_KINDS
+            pending = state["pending_notifications"]
+            remaining = [p for p in pending if p is not item]
+            text = redact_secrets(item["text"], secrets_to_redact)
+            if success:
+                if state_save_failed:
+                    return (False, state_save_error), (False, "not_sent")
+                state["pending_notifications"] = remaining
+            else:
+                if item.get("unconfirmed"):
+                    text = _RETRY_NOTICE + text
+                item["unconfirmed"] = True
+
+            if state_save_failed:
+                saved = (False, state_save_error)
+            else:
+                saved = _save_state_now(alert_text_fn=alert_text_fn, report=success or alert_text_fn is None)
+            if not saved[0]:
+                # Only a new alert risks being lost. Backlogged items can wait for storage.
+                if success or not fresh:
+                    state["pending_notifications"] = pending
+                    return saved, (False, "not_sent")
+                if alert_text_fn:
+                    text = alert_text_fn(saved[1])
+            if fresh and item["kind"] == "RECONCILED":
+                _clear_reconciled_marker(cd_root, item["component"], item["sha"])
+
+            sent = dispatch_telegram(tg_cfg, text)
+            if sent[0]:
+                state["pending_notifications"] = remaining
+            else:
+                item.pop("unconfirmed", None)
+                if success and fresh:
+                    pending.append(item)
+                state["pending_notifications"] = _trim_pending_notifications(pending)
+            if saved[0]:
+                _save_state_now()
+            return saved, sent
+
+        def _notify(repo_key, sha, kind, text, *, component=None, alert_text_fn=None):
+            item = _enqueue_pending_notification(
+                state, repo=repo_key, sha=sha, kind=kind, text=text, component=component,
+                now_utc=now_utc, secrets_to_redact=secrets_to_redact, immediate=True,
+            )
+            return _deliver(item, alert_text_fn=alert_text_fn, fresh=True)
+
+        # Stop before draining the queue if the preflight or a retry cannot be saved.
         if not dry_run:
             pre_ok, _ = _save_state_now(touch_updated_at=False)
-            if not pre_ok:
+            if pre_ok:
+                _dispatch_state_save_failed_alert(cd_root=cd_root, tg_cfg=tg_cfg, now_utc=now_utc)
+                for item in list(state.get("pending_notifications", [])):
+                    _deliver(item)
+                    if state_save_failed:
+                        break
+            if state_save_failed:
                 return {
                     "schema": "jcv.cd-run/v1",
                     "at_utc": format_iso_utc(now_utc),
@@ -4362,45 +4354,6 @@ def run_once(
                     "repos": [],
                 }
 
-        # Flush pending notifications: pop & save BEFORE sending; re-enqueue & save if delivery fails.
-        if not dry_run and state.get("pending_notifications"):
-            for p_item in list(state["pending_notifications"]):
-                prev_pending = list(state["pending_notifications"])
-                state["pending_notifications"] = [x for x in prev_pending if x is not p_item]
-                ok_pop, _ = _save_state_now()
-                if not ok_pop:
-                    state["pending_notifications"] = prev_pending
-                    return {
-                        "schema": "jcv.cd-run/v1",
-                        "at_utc": format_iso_utc(now_utc),
-                        "dry_run": dry_run,
-                        "ok": False,
-                        "status": "STATE_SAVE_FAILED",
-                        "detail": state_save_error,
-                        "free_gib": free_gib,
-                        "api_calls": 0,
-                        "repos": [],
-                    }
-                if not isinstance(p_item, dict) or not isinstance(p_item.get("text"), str):
-                    continue
-                p_ok, _ = dispatch_telegram(tg_cfg, redact_secrets(p_item["text"], secrets_to_redact))
-                if not p_ok:
-                    requeued = list(state.get("pending_notifications", []))
-                    requeued.append(p_item)
-                    state["pending_notifications"] = requeued[-MAX_PENDING_NOTIFICATIONS:]
-                    ok_requeue, _ = _save_state_now()
-                    if not ok_requeue:
-                        return {
-                            "schema": "jcv.cd-run/v1",
-                            "at_utc": format_iso_utc(now_utc),
-                            "dry_run": dry_run,
-                            "ok": False,
-                            "status": "STATE_SAVE_FAILED",
-                            "detail": state_save_error,
-                            "free_gib": free_gib,
-                            "api_calls": 0,
-                            "repos": [],
-                        }
         if dry_run:
             dryrun_tmp_dir = tempfile.TemporaryDirectory(prefix="cd-dryrun-mirrors-")
 
@@ -4445,23 +4398,20 @@ def run_once(
                         secrets_to_redact=secrets_to_redact,
                         registry_id=registry_id,
                     )
-                    tg_ok, _ = dispatch_telegram(
-                        tg_cfg,
-                        format_cd_telegram(
-                            outcome="WAIT_TOO_LONG",
-                            repo=repo_name,
-                            display_name=disp_name,
-                            component="*",
-                            sha=sha,
-                            prev_sha=prev_sha,
-                            detail=wait_desc,
-                            receipt_path=rpath,
-                            commit_subjects=git_commit_subjects(mirror_dir_arg, prev_sha, sha, secrets_to_redact),
-                            secrets_to_redact=secrets_to_redact,
-                        ),
+                    text = format_cd_telegram(
+                        outcome="WAIT_TOO_LONG",
+                        repo=repo_name,
+                        display_name=disp_name,
+                        component="*",
+                        sha=sha,
+                        prev_sha=prev_sha,
+                        detail=wait_desc,
+                        receipt_path=rpath,
+                        commit_subjects=git_commit_subjects(mirror_dir_arg, prev_sha, sha, secrets_to_redact),
+                        secrets_to_redact=secrets_to_redact,
                     )
-                    if tg_ok and isinstance(repo_st.get("wait_tracker"), dict):
-                        repo_st["wait_tracker"]["notified"] = True
+                    repo_st["wait_tracker"]["notified"] = True
+                    _notify(registry_id or repo_name, sha, "WAIT_TOO_LONG", text)
             return safe_detail
 
         def _block_invalid_contract(
@@ -4514,15 +4464,6 @@ def run_once(
                 commit_subjects=git_commit_subjects(mirror_dir_arg, prev_for_msg, sha, secrets_to_redact),
                 secrets_to_redact=secrets_to_redact,
             )
-            _enqueue_pending_notification(
-                state,
-                repo=repo_key,
-                sha=sha,
-                kind=status,
-                text=tg_text,
-                now_utc=now_utc,
-                secrets_to_redact=secrets_to_redact,
-            )
             def _contract_save_alert(err: str) -> str:
                 return format_cd_telegram(
                     outcome=status,
@@ -4537,11 +4478,7 @@ def run_once(
                     secrets_to_redact=secrets_to_redact,
                 )
 
-            save_ok, _ = _save_state_now(alert_text_fn=_contract_save_alert)
-            if save_ok:
-                tg_ok, _ = dispatch_telegram(tg_cfg, tg_text)
-                if tg_ok and _remove_pending_notification(state, repo=repo_key, sha=sha, kind=status):
-                    _save_state_now()
+            _notify(repo_key, sha, status, tg_text, alert_text_fn=_contract_save_alert)
 
         def _record_manual_gate(
             repo_name: str,
@@ -4578,7 +4515,7 @@ def run_once(
                 if mirror_dir is not None
                 else None
             )
-            tg_ok, _ = dispatch_telegram(tg_cfg, format_cd_telegram(
+            text = format_cd_telegram(
                 outcome="MANUAL_GATE",
                 repo=repo_name,
                 display_name=display_name,
@@ -4589,22 +4526,25 @@ def run_once(
                 receipt_path=rpath,
                 commit_subjects=subjects,
                 secrets_to_redact=secrets_to_redact,
-            ))
+            )
             entry: dict = {
                 "reason": safe_reason,
                 "gate_kind": gate_kind,
                 "at_utc": format_iso_utc(now_utc),
-                "notified": bool(tg_ok),
+                "notified": True,
             }
             if contract_sha256:
                 entry["contract_sha256"] = contract_sha256
             repo_st.setdefault("manual_gate_shas", {})[sha] = entry
+            _notify(registry_id or repo_name, sha, "MANUAL_GATE", text)
 
         total_api_calls = 0
         deployed_one_this_tick = False
         repo_reports: list[dict] = []
 
         for repo_entry in registry.get("repos", []):
+            if state_save_failed:
+                break
             if not repo_entry.get("enabled", True):
                 continue
             repo = repo_entry["repo"]
@@ -4656,7 +4596,7 @@ def run_once(
                     now_utc=now_utc,
                     windows=_known_repo_blackout_windows(mirror_dir, repo_state, None),
                     cd_root=cd_root,
-                    tg_cfg=tg_cfg,
+                    notify=_notify,
                     secrets_to_redact=secrets_to_redact,
                     dry_run=dry_run,
                     registry_id=entry_id,
@@ -4700,14 +4640,12 @@ def run_once(
                         display_name=display_name,
                         remote_sha=remote_sha,
                         mirror_dir=mirror_dir,
-                        state=state,
                         repo_state=repo_state,
                         token=github_token,
                         now_utc=now_utc,
                         cd_root=cd_root,
-                        tg_cfg=tg_cfg,
+                        notify=_notify,
                         secrets_to_redact=secrets_to_redact,
-                        save_state_fn=_save_state_now,
                         registry_id=entry_id,
                     )
                     total_api_calls += watch_api_calls
@@ -4742,7 +4680,7 @@ def run_once(
                     if not dry_run and mg.get("notified") is False:
                         mirror_dir_mg = cd_root / "mirrors" / (repo.replace("/", "__") + ".git")
                         prev_mg = repo_state.get("last_completed_sha")
-                        tg_ok, _ = dispatch_telegram(tg_cfg, format_cd_telegram(
+                        text = format_cd_telegram(
                             outcome="MANUAL_GATE",
                             repo=repo,
                             display_name=display_name,
@@ -4753,9 +4691,9 @@ def run_once(
                             receipt_path=None,
                             commit_subjects=git_commit_subjects(mirror_dir_mg, prev_mg, remote_sha, secrets_to_redact) if mirror_dir_mg.is_dir() else None,
                             secrets_to_redact=secrets_to_redact,
-                        ))
-                        if tg_ok:
-                            mg["notified"] = True
+                        )
+                        mg["notified"] = True
+                        _notify(repo_key, remote_sha, "MANUAL_GATE", text)
                     _append_repo_report({
                         "repo": repo,
                         "sha": remote_sha,
@@ -4803,7 +4741,7 @@ def run_once(
                         now_utc=now_utc,
                         windows=_known_repo_blackout_windows(mirror_dir, repo_state, remote_sha),
                         cd_root=cd_root,
-                        tg_cfg=tg_cfg,
+                        notify=_notify,
                         secrets_to_redact=secrets_to_redact,
                         dry_run=dry_run,
                         registry_id=entry_id,
@@ -4843,7 +4781,7 @@ def run_once(
                         now_utc=now_utc,
                         windows=_known_repo_blackout_windows(mirror_dir, repo_state, remote_sha),
                         cd_root=cd_root,
-                        tg_cfg=tg_cfg,
+                        notify=_notify,
                         secrets_to_redact=secrets_to_redact,
                         dry_run=dry_run,
                         registry_id=entry_id,
@@ -4882,7 +4820,7 @@ def run_once(
                     now_utc=now_utc,
                     windows=_known_repo_blackout_windows(mirror_dir, repo_state, remote_sha),
                     cd_root=cd_root,
-                    tg_cfg=tg_cfg,
+                    notify=_notify,
                     secrets_to_redact=secrets_to_redact,
                     dry_run=dry_run,
                     registry_id=entry_id,
@@ -5035,7 +4973,7 @@ def run_once(
                             "elapsed_sec": round(elapsed_sec, 1),
                             "detail": wait_desc,
                         }, secrets_to_redact=secrets_to_redact, registry_id=entry_id)
-                        tg_ok, _ = dispatch_telegram(tg_cfg, format_cd_telegram(
+                        text = format_cd_telegram(
                             outcome="WAIT_TOO_LONG",
                             repo=repo,
                             display_name=display_name,
@@ -5046,9 +4984,9 @@ def run_once(
                             receipt_path=rpath,
                             commit_subjects=git_commit_subjects(mirror_dir, prev_for_msg, remote_sha, secrets_to_redact),
                             secrets_to_redact=secrets_to_redact,
-                        ))
-                        if tg_ok and isinstance(repo_state.get("wait_tracker"), dict):
-                            repo_state["wait_tracker"]["notified"] = True
+                        )
+                        repo_state["wait_tracker"]["notified"] = True
+                        _notify(repo_key, remote_sha, "WAIT_TOO_LONG", text)
                 _append_repo_report(_attach_ci_source({
                     "repo": repo,
                     "sha": remote_sha,
@@ -5147,26 +5085,13 @@ def run_once(
                                 secrets_to_redact=secrets_to_redact,
                                 already_deployed=True,
                             )
-                            _enqueue_pending_notification(
-                                state,
-                                repo=repo_key,
-                                sha=remote_sha,
-                                kind="POST_DEPLOY_CI_FAILED",
-                                text=tg_text,
-                                now_utc=now_utc,
-                                secrets_to_redact=secrets_to_redact,
-                            )
                             repo_state["post_deploy_ci_failed_notified_sha"] = remote_sha
                             repo_state["ci_failed_notified_sha"] = remote_sha
                             if watch_matches:
                                 watch_for_sha["notified"] = True
                                 if all_main_done:
                                     repo_state.pop("post_deploy_ci_watch", None)
-                            save_ok, _ = _save_state_now()
-                            if save_ok:
-                                tg_ok, _ = dispatch_telegram(tg_cfg, tg_text)
-                                if tg_ok and _remove_pending_notification(state, repo=repo_key, sha=remote_sha, kind="POST_DEPLOY_CI_FAILED"):
-                                    _save_state_now()
+                            _notify(repo_key, remote_sha, "POST_DEPLOY_CI_FAILED", tg_text)
                         elif watch_matches and all_main_done:
                             repo_state.pop("post_deploy_ci_watch", None)
                     elif repo_state.get("ci_failed_notified_sha") != remote_sha:
@@ -5188,7 +5113,7 @@ def run_once(
                             secrets_to_redact=secrets_to_redact,
                             registry_id=entry_id,
                         )
-                        tg_ok, _ = dispatch_telegram(tg_cfg, format_cd_telegram(
+                        text = format_cd_telegram(
                             outcome="CI_FAILED",
                             repo=repo,
                             display_name=display_name,
@@ -5200,9 +5125,9 @@ def run_once(
                             commit_subjects=git_commit_subjects(mirror_dir, prev_for_msg, remote_sha, secrets_to_redact),
                             secrets_to_redact=secrets_to_redact,
                             already_deployed=False,
-                        ))
-                        if tg_ok:
-                            repo_state["ci_failed_notified_sha"] = remote_sha
+                        )
+                        repo_state["ci_failed_notified_sha"] = remote_sha
+                        _notify(repo_key, remote_sha, "CI_FAILED", text)
                 _append_repo_report(_attach_ci_source({
                     "repo": repo,
                     "sha": remote_sha,
@@ -5456,7 +5381,7 @@ def run_once(
                         break
                 mark_repo_done = (len(matching_comps) == 1 and not skipped_reports)
                 comp_res = _deploy_component(
-                    registry=registry,
+                    notify=_notify,
                     cd_root=cd_root,
                     mirror_dir=mirror_dir,
                     repo_entry=repo_entry,
@@ -5469,7 +5394,6 @@ def run_once(
                     budget_sec=budget_sec,
                     dry_run=dry_run,
                     secrets_to_redact=secrets_to_redact,
-                    save_state_fn=_save_state_now,
                     contract_sha256=contract_sha256,
                     mark_repo_completed=mark_repo_done,
                     ci_source=ci_source,
@@ -5509,7 +5433,7 @@ def run_once(
                         }, secrets_to_redact=secrets_to_redact, registry_id=entry_id)
                         if isinstance(c_state, dict):
                             c_state["last_receipt"] = rpath
-                        tg_ok, _ = dispatch_telegram(tg_cfg, format_cd_telegram(
+                        text = format_cd_telegram(
                             outcome="WAIT_TOO_LONG",
                             repo=repo,
                             display_name=display_name,
@@ -5520,12 +5444,12 @@ def run_once(
                             receipt_path=rpath,
                             commit_subjects=git_commit_subjects(mirror_dir, prev_for_msg, remote_sha, secrets_to_redact),
                             secrets_to_redact=secrets_to_redact,
-                        ))
-                        if tg_ok and isinstance(repo_state.get("wait_tracker"), dict):
-                            repo_state["wait_tracker"]["notified"] = True
+                        )
+                        repo_state["wait_tracker"]["notified"] = True
+                        _notify(repo_key, remote_sha, "WAIT_TOO_LONG", text, component=target_comp["id"])
                 elif not dry_run and comp_res["status"] != "WAIT_WINDOW":
                     repo_state.pop("wait_tracker", None)
-                if comp_res["status"] in non_mutating_skip_statuses and idx + 1 < len(matching_comps):
+                if not state_save_failed and comp_res["status"] in non_mutating_skip_statuses and idx + 1 < len(matching_comps):
                     skipped_reports.append(comp_res)
                     continue
                 handled_report = comp_res
