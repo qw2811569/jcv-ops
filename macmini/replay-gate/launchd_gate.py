@@ -45,6 +45,12 @@ LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 INTERP_RE = re.compile(
     r"^(?:python(?:\d+(?:\.\d+)*)?|sh|bash|zsh|dash|ksh|node|ruby|perl)$", re.I
 )
+# Match the complete one-liner, including only a simple optional die message.
+PERL_TIMEOUT_RE = re.compile(
+    r"[ \t]*alarm[ \t]+[0-9]+[ \t]*;[ \t]*exec[ \t]+@ARGV"
+    r"""(?:[ \t]+or[ \t]+die(?:[ \t]+(?:\$!|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'))?)?"""
+    r"[ \t]*;?[ \t]*"
+)
 DENY_RE = re.compile(r"System Policy:\s+([^(\n]+?)\(\d+\)\s+deny\(")
 RUNS_RE = re.compile(r"^\truns = ([1-9]\d*)", re.M)
 NOT_RUN_RE = re.compile(r"^\tstate = not running\b", re.M)
@@ -191,10 +197,29 @@ def _sha256_file(path, code, desc):
     return h.hexdigest()
 
 
-def _find_prog_idx(argv):
-    if not INTERP_RE.match(Path(argv[0]).name):
+def _interpreter_index(argv):
+    if argv[:2] != ["/usr/bin/perl", "-e"]:
         return 0
-    i = 1
+    if len(argv) < 3 or not PERL_TIMEOUT_RE.fullmatch(argv[2]):
+        raise GateStop("BAD_PLIST", "只支援 perl -e 的 alarm 限時寫法。")
+    i = 4 if argv[3:4] == ["--"] else 3
+    if i >= len(argv) or not INTERP_RE.fullmatch(Path(argv[i]).name):
+        raise GateStop("BAD_PLIST", "perl 限時參數後必須接直譯器和程式檔。")
+    return i
+
+
+def _interpreter_sha256(paths):
+    hashes = [_sha256_file(path, "INTERPRETER_MISSING", "直譯器") for path in paths]
+    if len(hashes) == 1:
+        return hashes[0]  # Keep existing v1 fingerprints for unwrapped jobs.
+    return hashlib.sha256("".join(hashes).encode("ascii")).hexdigest()
+
+
+def _find_prog_idx(argv, interp_idx):
+    name = Path(argv[interp_idx]).name
+    if not INTERP_RE.match(name):
+        return interp_idx
+    i = interp_idx + 1
     while i < len(argv):
         tok = argv[i]
         if tok == "--":
@@ -206,6 +231,10 @@ def _find_prog_idx(argv):
             continue
         if tok in ("-c", "-m"):
             raise GateStop("BAD_PLIST", "ProgramArguments 使用 -c/-m，無法對應程式檔。")
+        if (name.lower() == "perl" and tok.startswith(("-e", "-E"))) or (
+            interp_idx and name.lower() in ("node", "ruby") and tok.startswith("-e")
+        ):
+            raise GateStop("BAD_PLIST", "直譯器使用行內程式，無法對應程式檔。")
         if tok.startswith("-"):
             i += 1
             continue
@@ -246,8 +275,9 @@ def _load_plist(path):
     if not isinstance(wd, str):
         raise GateStop("BAD_PLIST", "WorkingDirectory 必須是字串。")
 
-    prog_idx = _find_prog_idx(argv)
-    if not os.path.isabs(argv[0]):
+    interp_idx = _interpreter_index(argv)
+    prog_idx = _find_prog_idx(argv, interp_idx)
+    if not os.path.isabs(argv[interp_idx]):
         raise GateStop(
             "BAD_PLIST",
             "直譯器路徑必須是絕對路徑（以 / 開頭），請修改 plist 的 ProgramArguments。",
@@ -257,7 +287,8 @@ def _load_plist(path):
             "BAD_PLIST",
             "程式檔路徑必須是絕對路徑（以 / 開頭），請修改 plist 的 ProgramArguments。",
         )
-    return doc, label, argv, env, wd, prog_idx
+    interpreters = [argv[0], argv[interp_idx]] if interp_idx else [argv[0]]
+    return doc, label, argv, env, wd, interpreters, prog_idx
 
 
 def _fingerprint(argv, env, wd, interp_sha, prog_sha, macos_ver):
@@ -359,7 +390,7 @@ def _ensure_unloaded(launchctl, service, tmp_label, boot_ok):
         signal.signal(signal.SIGTERM, old_t)
 
 
-def _query_denied(log_bin, t0, interp_path, secrets, homes):
+def _query_denied(log_bin, t0, interpreters, secrets, homes):
     if log_bin == DEFAULT_LOG:
         time.sleep(1.0)
     cmd = [
@@ -380,7 +411,9 @@ def _query_denied(log_bin, t0, interp_path, secrets, homes):
     if res.returncode != 0:
         return False, []
 
-    names = {Path(interp_path).name, Path(os.path.realpath(interp_path)).name}
+    names = set()
+    for path in interpreters:
+        names.update((Path(path).name, Path(os.path.realpath(path)).name))
     if any(n.lower().startswith("python") for n in names):
         names.add("Python")
 
@@ -449,8 +482,8 @@ def cmd_try(ns):
     if not math.isfinite(ns.timeout) or ns.timeout <= 0:
         raise GateStop("INVALID_ARGS", "--timeout 必須是大於 0 的數字。")
 
-    doc, label, argv, env, wd, prog_idx = _load_plist(ns.plist)
-    interp_sha = _sha256_file(argv[0], "INTERPRETER_MISSING", "直譯器")
+    doc, label, argv, env, wd, interpreters, prog_idx = _load_plist(ns.plist)
+    interp_sha = _interpreter_sha256(interpreters)
     actual_prog = os.path.abspath(ns.program) if ns.program else argv[prog_idx]
     prog_sha = _sha256_file(actual_prog, "PROGRAM_MISSING", "程式檔")
     macos_ver = _macos_ver()
@@ -531,7 +564,7 @@ def cmd_try(ns):
     finally:
         signal.signal(signal.SIGTERM, old_term)
 
-    log_ok, denied = _query_denied(ns.log_bin, t0, argv[0], secrets, homes)
+    log_ok, denied = _query_denied(ns.log_bin, t0, interpreters, secrets, homes)
     ok = (
         boot_ok
         and not timed_out
@@ -621,10 +654,10 @@ def cmd_check(ns):
     if not math.isfinite(ns.max_age_days) or ns.max_age_days <= 0:
         raise GateStop("INVALID_ARGS", "--max-age-days 必須大於 0。")
 
-    _, label, argv, env, wd, prog_idx = _load_plist(ns.plist)
+    _, label, argv, env, wd, interpreters, prog_idx = _load_plist(ns.plist)
     homes = _home_paths(env)
     expected = {
-        "interpreter_sha256": _sha256_file(argv[0], "INTERPRETER_MISSING", "直譯器"),
+        "interpreter_sha256": _interpreter_sha256(interpreters),
         "program_sha256": _sha256_file(argv[prog_idx], "PROGRAM_MISSING", "程式檔"),
         "program_arguments": [_mask_home(a, homes) for a in argv],
         "working_directory": _mask_home(wd, homes),

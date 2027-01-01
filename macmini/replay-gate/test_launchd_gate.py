@@ -421,6 +421,18 @@ class LaunchdGateTest(unittest.TestCase):
         self.assertEqual(rec["env_names"], ["PATH", "TZ"])
         self.assertEqual(rec["interpreter_sha256"], sha256_file(self.interp))
         self.assertEqual(rec["program_sha256"], sha256_file(self.prog))
+        # The pre-wrapper v1 receipt name must remain byte-for-byte identical.
+        doc = plistlib.loads(self.plist.read_bytes())
+        legacy = {
+            "program_arguments": doc["ProgramArguments"],
+            "environment": sorted(doc["EnvironmentVariables"].items()),
+            "working_directory": doc["WorkingDirectory"],
+            "interpreter_sha256": sha256_file(self.interp),
+            "program_sha256": sha256_file(self.prog),
+            "macos_version": rec["macos_version"],
+        }
+        blob = json.dumps(legacy, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        self.assertEqual(self.single_receipt_path().stem, hashlib.sha256(blob.encode()).hexdigest())
         self.assertEqual(len(rec["output_tail"]), 20)
         self.assertEqual(rec["output_tail"][0], "line-10")
         self.assertEqual(rec["output_tail"][-1], "line-29")
@@ -434,6 +446,98 @@ class LaunchdGateTest(unittest.TestCase):
 
         skip_chk = self.run_check(extra=("--skip",))
         self.assertEqual(skip_chk.returncode, 2, skip_chk.stdout + skip_chk.stderr)
+
+    def test_perl_timeout_preserves_argv_and_checks_receipt(self):
+        for suffix in ("", ' or die "exec: $!\\n";'):
+            for separator in ([], ["--"]):
+                with self.subTest(suffix=suffix, separator=separator):
+                    args = ["/usr/bin/perl", "-e", "alarm 5400; exec @ARGV" + suffix]
+                    args += separator + [str(self.interp), "-I", "-B", str(self.prog), "arg"]
+                    self.write_plist(self.plist, prog_args=args)
+                    proc = self.run_try()
+                    self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                    captured = self.read_ctl_state()["captured_plists"][-1]
+                    self.assertEqual(captured["ProgramArguments"], args)
+                    chk = self.run_check()
+                    self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
+
+    def test_perl_timeout_detects_each_file_change(self):
+        args = ["/usr/bin/perl", "-e", "alarm 60; exec @ARGV or die $!", "--",
+                str(self.interp), str(self.prog)]
+        self.write_plist(self.plist, prog_args=args)
+        proc = self.run_try()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        original = self.prog.read_bytes()
+        self.make_prog(self.prog, "print('changed')\n")
+        self.assertEqual(self.stop_code(self.run_check()), "PROGRAM_CHANGED")
+        self.prog.write_bytes(original)
+        self.make_interp(self.interp, "interp-b")
+        self.assertEqual(self.stop_code(self.run_check()), "INTERPRETER_CHANGED")
+        self.make_interp(self.interp, "interp-a")
+        self.assertEqual(self.run_check().returncode, 0)
+        # Simulate a different system perl without touching /usr/bin/perl.
+        code = """
+import sys
+sys.path.insert(0, sys.argv[1])
+import launchd_gate as gate
+sha = gate._sha256_file
+gate._sha256_file = lambda path, *a: (
+    '0' * 64 if path == '/usr/bin/perl' else sha(path, *a))
+sys.exit(gate.main(sys.argv[2:]))
+"""
+        chk = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", code, str(HERE), "check",
+             "--plist", str(self.plist), "--receipts", str(self.receipts)],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(self.stop_code(chk), "INTERPRETER_CHANGED")
+
+    def test_perl_timeout_override_replaces_only_program(self):
+        prefix = ["/usr/bin/perl", "-e", "alarm 60; exec @ARGV", "--", str(self.interp), "-I"]
+        self.write_plist(self.plist, prog_args=prefix + [str(self.prog), "arg"])
+        alt = self.make_prog(self.root / "alt.py", "print('override')\n")
+        proc = self.run_try("--extra", "--test", program=alt)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        captured = self.read_ctl_state()["captured_plists"][0]
+        self.assertEqual(captured["ProgramArguments"], prefix + [str(alt), "arg", "--test"])
+        self.assertEqual(self.read_receipt()["output_tail"], ["override"])
+        self.assertEqual(self.stop_code(self.run_check()), "PROGRAM_CHANGED")
+
+    def test_perl_timeout_denials_include_resolved_interpreter(self):
+        real = self.interp.with_name("custom-runtime")
+        self.interp.rename(real)
+        self.interp.symlink_to(real)
+        args = ["/usr/bin/perl", "-e", "alarm 60; exec @ARGV", str(self.interp), str(self.prog)]
+        self.write_plist(self.plist, prog_args=args)
+        denied = ["System Policy: {}(42) deny(1) file-read-data /tmp/x".format(name)
+                  for name in ("perl", real.name)]
+        self.set_log_cfg("ok", denied)
+        proc = self.run_try()
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertEqual(self.read_receipt()["system_denied"], denied)
+        self.assertEqual(self.stop_code(self.run_check()), "RECEIPT_DENIED")
+
+    def test_perl_timeout_rejects_other_code_and_missing_paths(self):
+        prefix = ["/usr/bin/perl", "-e", "alarm 60; exec @ARGV"]
+        target = [str(self.interp), str(self.prog)]
+        for args in (
+            prefix[:2] + ["exec @ARGV"] + target,
+            prefix[:2] + ["alarm 1.5; exec @ARGV"] + target,
+            prefix[:2] + ["alarm 60; exec @ARGV or die $!; exit 0"] + target,
+            prefix[:2] + [str(self.prog)] + target,
+            ["/other/perl"] + prefix[1:] + target,
+            prefix, prefix + ["--"], prefix + [str(self.interp)],
+            prefix + ["python3", str(self.prog)],
+            prefix + [str(self.prog), str(self.prog)],
+            prefix + ["--", str(self.interp), "-c", str(self.prog)],
+            prefix + [str(self.interp), "relative.py"],
+            prefix + prefix + target,
+        ):
+            with self.subTest(args=args):
+                self.write_plist(self.plist, prog_args=args)
+                for proc in (self.run_try(), self.run_check()):
+                    self.assertEqual(self.stop_code(proc), "BAD_PLIST")
+        self.assertFalse(self.ctl_state.exists())
 
     def test_try_exit_zero_with_deny_fails(self):
         deny_line = "2026-12-26 17:10:01.000 Df kernel[0:1] (Sandbox) System Policy: Python(4321) deny(1) file-read-data /Volumes/ext/secret"
