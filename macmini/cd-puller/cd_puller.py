@@ -1040,7 +1040,7 @@ def ensure_bare_mirror_and_fetch(
     if mirror_dir.is_symlink():
         raise CdError("UNSAFE_SYMLINK", f"mirror_dir is a symlink: {mirror_dir}")
     env, redact = _git_auth_env(git_url, token)
-    if not mirror_dir.exists():
+    if not mirror_dir.exists() or not (mirror_dir / "HEAD").is_file():
         mirror_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
         init_proc = _run_git(["git", "init", "--bare", str(mirror_dir)], code="MIRROR_INIT_FAILED", timeout=30)
         if init_proc.returncode != 0:
@@ -1169,7 +1169,7 @@ def git_commit_subjects(
     return subjects if subjects else None
 
 
-def export_clean_source(mirror_dir: Path, sha: str, dest_dir: Path, timeout: int | None = None) -> None:
+def export_clean_source(mirror_dir: Path, sha: str, dest_dir: Path, timeout: int | None = None, lock_fd: int | None = None) -> None:
     """Bound git archive and validated extraction together, including filesystem writes."""
     timeout = EXPORT_TIMEOUT_SEC if timeout is None else timeout
     argv = [
@@ -1178,7 +1178,8 @@ def export_clean_source(mirror_dir: Path, sha: str, dest_dir: Path, timeout: int
         _HERE, str(mirror_dir), sha, str(dest_dir), str(timeout),
     ]
     try:
-        with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True) as proc:
+        popen_kw = {"pass_fds": (lock_fd,)} if lock_fd is not None else {}
+        with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True, **popen_kw) as proc:
             try:
                 output, _ = proc.communicate(timeout=timeout)
             except subprocess.TimeoutExpired:
@@ -1191,6 +1192,10 @@ def export_clean_source(mirror_dir: Path, sha: str, dest_dir: Path, timeout: int
                 raise CdError("GIT_ARCHIVE_FAILED", f"source export timed out after {timeout}s") from None
     except OSError as exc:
         raise CdError("GIT_ARCHIVE_FAILED", f"source export OS error: {type(exc).__name__}") from None
+    if proc.returncode in (-signal.SIGALRM, 124):
+        try: os.killpg(proc.pid, signal.SIGKILL)
+        except OSError: pass
+        raise CdError("GIT_ARCHIVE_FAILED", f"source export timed out after {timeout}s")
     if proc.returncode != 0:
         if output:
             code, detail = json.loads(output)
@@ -1200,8 +1205,14 @@ def export_clean_source(mirror_dir: Path, sha: str, dest_dir: Path, timeout: int
 
 def _export_worker() -> None:
     mirror, sha, dest, timeout = sys.argv[2:]
+    t = max(1, int(timeout))
+    def _on_alarm(*_a) -> None:
+        if os.getpgrp() == os.getpid():
+            signal.signal(signal.SIGALRM, signal.SIG_DFL); os.killpg(0, signal.SIGALRM)
+        os._exit(124)
+    signal.signal(signal.SIGALRM, _on_alarm); signal.alarm(t)
     try:
-        _export_tree(Path(mirror), sha, Path(dest), int(timeout))
+        _export_tree(Path(mirror), sha, Path(dest), t)
     except CdError as exc:
         print(json.dumps([exc.code, exc.detail]))
         raise SystemExit(1)
@@ -2313,10 +2324,10 @@ def _dispatch_state_save_failed_alert(
 
 
 def _cleanup_staging_dir(staging_root: Path) -> tuple[bool, str]:
-    if not staging_root.exists() and not staging_root.is_symlink():
+    if staging_root.parent.is_symlink() or staging_root.is_symlink():
+        return False, f"暫存目標或父資料夾是捷徑，拒絕刪除：{staging_root}"
+    if not staging_root.exists():
         return True, "ok"
-    if staging_root.is_symlink():
-        return False, f"暫存目標是捷徑，拒絕刪除：{staging_root}"
     try:
         shutil.rmtree(str(staging_root), ignore_errors=False)
     except OSError as exc:
@@ -2324,6 +2335,71 @@ def _cleanup_staging_dir(staging_root: Path) -> tuple[bool, str]:
     if staging_root.exists() or staging_root.is_symlink():
         return False, f"刪除後暫存資料夾仍存在：{staging_root}"
     return True, "ok"
+
+
+def _prep_tx_path(cd_root: Path, repo_entry: dict, component_id: str) -> Path:
+    raw_key = repo_entry.get("id") if isinstance(repo_entry.get("id"), str) and repo_entry.get("id") else repo_entry["repo"]
+    return cd_root / "tx" / f"{re.sub(r'[^A-Za-z0-9._-]', '_', raw_key)}__{component_id}.json"
+
+
+def _write_prep_tx(tx_path: Path, doc: dict) -> None:
+    if tx_path.parent.is_symlink() or tx_path.is_symlink():
+        raise CdError("UNSAFE_SYMLINK", f"tx path or parent is a symlink: {tx_path}")
+    tx_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    atomic_write_json(tx_path, doc, mode=0o600)
+
+
+def _unlink_prep_tx(tx_path: Path) -> tuple[bool, str]:
+    if tx_path.parent.is_symlink() or tx_path.is_symlink():
+        return False, f"打包紀錄路徑是捷徑：{tx_path}"
+    try:
+        tx_path.unlink()
+    except FileNotFoundError:
+        return True, "ok"
+    except OSError as exc:
+        return False, f"無法刪除打包紀錄 ({type(exc).__name__})：{tx_path}"
+    return True, "ok"
+
+
+def _try_cleanup_prep_tx(cd_root: Path, repo_entry: dict, comp_id: str, runtime_root: Path, cur_link: Path, prev_sha: str | None, prev_release_dir: Path | None, blocked_shas: dict) -> tuple[str, str | None]:
+    tx_path = _prep_tx_path(cd_root, repo_entry, comp_id)
+    if tx_path.parent.is_symlink() or tx_path.is_symlink(): return "REFUSED", None
+    try: doc = load_json_object(tx_path)
+    except FileNotFoundError: return "NONE", None
+    except CdError as exc: return ("NONE" if exc.code == "MISSING_FILE" else "REFUSED"), None
+    except (OSError, UnicodeDecodeError, ValueError): return "REFUSED", None
+    entry_id = repo_entry.get("id") if isinstance(repo_entry.get("id"), str) and repo_entry.get("id") else None
+    tx_sha, tx_prev, tx_stg = doc.get("sha"), doc.get("prev_sha"), doc.get("staging_name")
+    tx_sha_opt = tx_sha if (isinstance(tx_sha, str) and SHA40_RE.fullmatch(tx_sha)) else None
+    if (
+        doc.get("schema") != "jcv.cd-prepare-tx/v1" or doc.get("repo") != repo_entry["repo"] or doc.get("registry_id") != entry_id
+        or doc.get("component") != comp_id or tx_sha_opt is None or tx_sha_opt in blocked_shas
+        or not (tx_prev is None or (isinstance(tx_prev, str) and SHA40_RE.fullmatch(tx_prev))) or tx_prev != prev_sha
+        or not isinstance(tx_stg, str) or not re.fullmatch(rf"{re.escape(comp_id)}-{re.escape(tx_sha_opt[:12])}-[0-9a-f]{{8}}", tx_stg)
+        or not isinstance(doc.get("started_at_utc"), str) or not doc.get("started_at_utc")
+    ):
+        return "REFUSED", tx_sha_opt
+    releases_dir, tx_rel_dir, stg_parent, tx_stg_dir = runtime_root / "releases", runtime_root / "releases" / tx_sha_opt, cd_root / "staging", cd_root / "staging" / tx_stg
+    old_rel_dir = stg_parent / f"{tx_stg}.old-release"
+    if any(p.is_symlink() for p in (runtime_root, releases_dir, tx_rel_dir, stg_parent, tx_stg_dir, old_rel_dir)): return "REFUSED", tx_sha_opt
+    def _cur_is_prev() -> bool:
+        lk, ls, _ = _inspect_live_current(runtime_root)
+        return (tx_prev is None and lk == "ABSENT") or (tx_prev is not None and lk == "SHA" and ls == tx_prev)
+    if not _cur_is_prev(): return "REFUSED", tx_sha_opt
+    if tx_rel_dir.exists():
+        if old_rel_dir.exists() or (prev_release_dir is not None and (prev_release_dir.exists() or prev_release_dir.is_symlink()) and os.path.realpath(prev_release_dir) == os.path.realpath(tx_rel_dir)): return "REFUSED", tx_sha_opt
+        try: stg_parent.mkdir(parents=True, exist_ok=True, mode=0o755); os.rename(str(tx_rel_dir), str(old_rel_dir))
+        except OSError: return "REFUSED", tx_sha_opt
+        if not _cur_is_prev():
+            try: os.rename(str(old_rel_dir), str(tx_rel_dir))
+            except OSError: pass
+            return "REFUSED", tx_sha_opt
+        if not _cleanup_release_dir(old_rel_dir, cur_link, prev_release_dir)[0]: return "REFUSED", tx_sha_opt
+    elif old_rel_dir.exists() and (not _cur_is_prev() or not _cleanup_release_dir(old_rel_dir, cur_link, prev_release_dir)[0]):
+        return "REFUSED", tx_sha_opt
+    if not _cur_is_prev() or not _cleanup_staging_dir(tx_stg_dir)[0] or not _unlink_prep_tx(tx_path)[0]:
+        return "REFUSED", tx_sha_opt
+    return "CLEANED", tx_sha_opt
 
 
 def _known_repo_blackout_windows(mirror_dir: Path, repo_state: dict, sha: str | None) -> list[dict]:
@@ -2629,10 +2705,10 @@ def _cleanup_release_dir(
     prev_release_dir: Path | None,
 ) -> tuple[bool, str]:
     """Delete a non-live, non-prev release directory and verify it is gone."""
-    if not release_dir.exists() and not release_dir.is_symlink():
+    if release_dir.parent.is_symlink() or release_dir.is_symlink():
+        return False, f"目標或父資料夾是捷徑，拒絕刪除：{release_dir}"
+    if not release_dir.exists():
         return True, "ok"
-    if release_dir.is_symlink():
-        return False, f"目標是捷徑，拒絕刪除：{release_dir}"
     try:
         target_real = os.path.realpath(release_dir)
     except OSError as exc:
@@ -2797,8 +2873,8 @@ def _check_post_deploy_ci_watch(
             save_ok, _ = save_state_fn() if save_state_fn is not None else (True, "ok")
             if save_ok:
                 tg_ok, _ = dispatch_telegram(tg_cfg, tg_text)
-                if tg_ok:
-                    _remove_pending_notification(state, repo=repo_key, sha=remote_sha, kind="POST_DEPLOY_CI_FAILED")
+                if tg_ok and _remove_pending_notification(state, repo=repo_key, sha=remote_sha, kind="POST_DEPLOY_CI_FAILED") and save_state_fn is not None:
+                    save_state_fn()
         elif all_main_done:
             repo_state.pop("post_deploy_ci_watch", None)
         return {
@@ -2831,6 +2907,7 @@ def _deploy_component(
     ci_source: str = "main",
     ci_pr_checks: list[str] | tuple[str, ...] = (),
     pr_number: int | None = None,
+    lock_fd: int | None = None,
 ) -> dict:
     repo = repo_entry["repo"]
     repo_key = vc.registry_entry_key(repo_entry)
@@ -3052,10 +3129,35 @@ def _deploy_component(
             return
         comp_state["leftover_staging_notified_sha"] = sha
         tg_ok, _ = dispatch_telegram(tg_cfg, tg_text)
-        if tg_ok:
-            _remove_pending_notification(state, repo=repo_key, sha=sha, kind="LEFTOVER_STAGING_DIR")
+        if tg_ok and _remove_pending_notification(state, repo=repo_key, sha=sha, kind="LEFTOVER_STAGING_DIR") and save_state_fn is not None:
+            save_state_fn()
 
     # Reconcile live `current` against recorded `current_sha` before deploying.
+    def _state_mismatch(mismatch_reason: str, mismatch_tg_detail: str) -> dict:
+        if not dry_run and comp_state.get("state_mismatch_notified_sha") != sha:
+            rpath = _safe_write_receipt(
+                cd_root, now_utc,
+                {
+                    "schema": "jcv.cd-receipt/v1", "at_utc": format_iso_utc(now_utc),
+                    "repo": repo, "release_branch": branch, "component": comp_id,
+                    "sha": sha, "prev_sha": prev_sha, "outcome": "STATE_MISMATCH", "detail": mismatch_reason,
+                },
+                secrets_to_redact=secrets_to_redact, registry_id=entry_id,
+            )
+            comp_state["last_receipt"] = rpath
+            tg_ok, _ = dispatch_telegram(
+                tg_cfg,
+                format_cd_telegram(
+                    outcome="STATE_MISMATCH", repo=repo, display_name=display_name, component=comp_id,
+                    sha=sha, prev_sha=prev_sha, detail=mismatch_tg_detail, receipt_path=rpath,
+                    commit_subjects=git_commit_subjects(mirror_dir, prev_sha, sha, secrets_to_redact),
+                    secrets_to_redact=secrets_to_redact,
+                ),
+            )
+            if tg_ok:
+                comp_state["state_mismatch_notified_sha"] = sha
+        return {"repo": repo, "component": comp_id, "sha": sha, "prev_sha": prev_sha, "status": "STATE_MISMATCH", "detail": mismatch_reason, "mutated": False}
+
     live_kind, live_sha, live_dir = _inspect_live_current(runtime_root)
     state_matches_live = (
         (prev_sha is None and live_kind == "ABSENT")
@@ -3191,8 +3293,8 @@ def _deploy_component(
                 )
                 if save_ok:
                     tg_ok, tg_status = dispatch_telegram(tg_cfg, rec_tg_text)
-                    if tg_ok:
-                        _remove_pending_notification(state, repo=repo_key, sha=sha, kind="RECONCILED")
+                    if tg_ok and _remove_pending_notification(state, repo=repo_key, sha=sha, kind="RECONCILED") and save_state_fn is not None:
+                        save_state_fn()
                     return _attach_ci_source({
                         "repo": repo,
                         "component": comp_id,
@@ -3225,51 +3327,13 @@ def _deploy_component(
             mismatch_reason = f"記錄版本是 {prev_desc}，但正式機 current 實際是 {live_desc}"
             mismatch_tg_detail = mismatch_reason
 
-        if not dry_run and comp_state.get("state_mismatch_notified_sha") != sha:
-            rpath = _safe_write_receipt(
-                cd_root,
-                now_utc,
-                {
-                    "schema": "jcv.cd-receipt/v1",
-                    "at_utc": format_iso_utc(now_utc),
-                    "repo": repo,
-                    "release_branch": branch,
-                    "component": comp_id,
-                    "sha": sha,
-                    "prev_sha": prev_sha,
-                    "outcome": "STATE_MISMATCH",
-                    "detail": mismatch_reason,
-                },
-                secrets_to_redact=secrets_to_redact,
-                registry_id=entry_id,
-            )
-            comp_state["last_receipt"] = rpath
-            tg_ok, _ = dispatch_telegram(
-                tg_cfg,
-                format_cd_telegram(
-                    outcome="STATE_MISMATCH",
-                    repo=repo,
-                    display_name=display_name,
-                    component=comp_id,
-                    sha=sha,
-                    prev_sha=prev_sha,
-                    detail=mismatch_tg_detail,
-                    receipt_path=rpath,
-                    commit_subjects=git_commit_subjects(mirror_dir, prev_sha, sha, secrets_to_redact),
-                    secrets_to_redact=secrets_to_redact,
-                ),
-            )
-            if tg_ok:
-                comp_state["state_mismatch_notified_sha"] = sha
-        return {
-            "repo": repo,
-            "component": comp_id,
-            "sha": sha,
-            "prev_sha": prev_sha,
-            "status": "STATE_MISMATCH",
-            "detail": mismatch_reason,
-            "mutated": False,
-        }
+        return _state_mismatch(mismatch_reason, mismatch_tg_detail)
+
+    tx_status, old_tx_sha = ("NONE", None) if dry_run else _try_cleanup_prep_tx(cd_root, repo_entry, comp_id, runtime_root, cur_link, prev_sha, prev_release_dir, state["repos"].get(repo_key, {}).get("blocked_shas", {}))
+    if not dry_run and (post := _inspect_live_current(runtime_root)) != (live_kind, live_sha, live_dir):
+        post_desc = post[1][:12] if (post[0] == "SHA" and post[1]) else (str(post[2]) if post[2] else post[0])
+        msg = f"記錄版本是 {prev_sha[:12] if prev_sha else '無'}，但正式機 current 實際是 {post_desc}"
+        return _state_mismatch(msg, msg)
 
     if release_dir.exists() or release_dir.is_symlink():
         detail_msg = f"不可變目錄已存在，拒絕覆寫：{release_dir}"
@@ -3313,6 +3377,16 @@ def _deploy_component(
     )
     all_steps: list[dict] = []
     deploy_deadline = None
+    prep_tx_path = _prep_tx_path(cd_root, repo_entry, comp_id)
+    prep_tx_active = False
+    release_cleanup_failed = False
+
+    def _cleanup_pre_activate_release() -> tuple[bool, str]:
+        nonlocal release_cleanup_failed
+        ok, err = _cleanup_release_dir(release_dir, cur_link, prev_release_dir)
+        if not ok:
+            release_cleanup_failed = True
+        return ok, err
 
     @contextmanager
     def _timed_step(phase: str):
@@ -3420,8 +3494,8 @@ def _deploy_component(
         msg_detail = safe_detail if save_ok else f"{safe_detail}（另注意：記錄存不進去：{save_err}）"
         if save_ok:
             tg_ok, tg_status = dispatch_telegram(tg_cfg, tg_text)
-            if tg_ok:
-                _remove_pending_notification(state, repo=repo_key, sha=sha, kind=outcome)
+            if tg_ok and _remove_pending_notification(state, repo=repo_key, sha=sha, kind=outcome) and save_state_fn is not None:
+                save_state_fn()
             return _attach_ci_source({
                 "repo": repo,
                 "component": comp_id,
@@ -3449,7 +3523,7 @@ def _deploy_component(
         }, ci_source, ci_pr_checks)
 
     def _return_wait_busy(step_rec: dict, fallback_msg: str) -> dict:
-        clean_ok, clean_err = _cleanup_release_dir(release_dir, cur_link, prev_release_dir)
+        clean_ok, clean_err = _cleanup_pre_activate_release()
         detail = _last_step_output_line(step_rec, fallback_msg, secrets_to_redact)
         if not clean_ok:
             full_err = f"{detail}；清理殘留資料夾失敗：{clean_err}"
@@ -3474,7 +3548,7 @@ def _deploy_component(
         }
 
     def _return_wait_human(step_rec: dict, fallback_msg: str) -> dict:
-        clean_ok, clean_err = _cleanup_release_dir(release_dir, cur_link, prev_release_dir)
+        clean_ok, clean_err = _cleanup_pre_activate_release()
         state["repos"].setdefault(repo_key, {}).pop("wait_tracker", None)
         comp_state.pop("wait_tracker", None)
         detail = _last_step_output_line(step_rec, fallback_msg, secrets_to_redact)
@@ -3547,7 +3621,7 @@ def _deploy_component(
             count = int(tracker.get("count", 0) or 0) + 1
         else:
             count = 1
-        clean_ok, clean_err = _cleanup_release_dir(release_dir, cur_link, prev_release_dir)
+        clean_ok, clean_err = _cleanup_pre_activate_release()
         if count < 3:
             comp_state["pre_activate_timeouts"] = {"sha": sha, "count": count}
             if not clean_ok:
@@ -3621,21 +3695,32 @@ def _deploy_component(
 
     try:
         try:
+            if (cd_root / "staging").is_symlink() or (runtime_root / "releases").is_symlink():
+                raise OSError("staging or releases parent is a symlink")
+            if tx_status == "REFUSED" and old_tx_sha != sha:
+                stale_p = prep_tx_path.with_name(f"{prep_tx_path.name}.stale-{old_tx_sha[:12] if (isinstance(old_tx_sha, str) and SHA40_RE.fullmatch(old_tx_sha)) else 'bad'}")
+                if prep_tx_path.parent.is_symlink() or prep_tx_path.is_symlink() or stale_p.is_symlink(): raise OSError(f"tx or stale path is a symlink: {prep_tx_path}")
+                os.replace(str(prep_tx_path), str(stale_p))
+            _write_prep_tx(prep_tx_path, {
+                "schema": "jcv.cd-prepare-tx/v1", "repo": repo, "registry_id": entry_id, "component": comp_id,
+                "sha": sha, "prev_sha": prev_sha, "staging_name": staging_root.name, "started_at_utc": format_iso_utc(now_utc),
+            })
+            prep_tx_active = True
             staging_root.mkdir(parents=True, exist_ok=True, mode=0o755)
             (runtime_root / "releases").mkdir(parents=True, exist_ok=True, mode=0o755)
-        except OSError as exc:
-            err_msg = redact_secrets(f"建立暫存或版本資料夾失敗 ({type(exc).__name__}): {exc}", secrets_to_redact)
-            clean_ok, clean_err = _cleanup_release_dir(release_dir, cur_link, prev_release_dir)
+        except (OSError, CdError) as exc:
+            err_msg = redact_secrets(f"建立暫存、版本資料夾或打包紀錄失敗 ({type(exc).__name__}): {exc}", secrets_to_redact)
+            clean_ok, clean_err = _cleanup_pre_activate_release()
             fail_detail = err_msg if clean_ok else f"{err_msg}；清理殘留資料夾失敗：{clean_err}"
             paused_now, _ = _bump_failure(comp_state, sha, fail_detail, now_utc, secrets_to_redact=secrets_to_redact)
             return _finalize_failure("PAUSED" if paused_now else "PREPARE_FAILED", fail_detail)
         # Export clean source first so {source_dir} is available during preflight and prepare_release
         try:
             with _timed_step("export_clean_source"):
-                export_clean_source(mirror_dir, sha, source_dir)
+                export_clean_source(mirror_dir, sha, source_dir, None, lock_fd)
         except (CdError, OSError) as exc:
             if isinstance(exc, CdError) and _is_timeout_error(exc):
-                clean_ok, clean_err = _cleanup_release_dir(release_dir, cur_link, prev_release_dir)
+                clean_ok, clean_err = _cleanup_pre_activate_release()
                 if not clean_ok:
                     full_err = f"{exc.detail}；清理殘留資料夾失敗：{clean_err}"
                     _notify_leftover_release_once(full_err)
@@ -3658,7 +3743,7 @@ def _deploy_component(
                     "mutated": False,
                 }
             raw_err = exc.detail if isinstance(exc, CdError) else f"source export OS error ({type(exc).__name__}): {exc}"
-            clean_ok, clean_err = _cleanup_release_dir(release_dir, cur_link, prev_release_dir)
+            clean_ok, clean_err = _cleanup_pre_activate_release()
             fail_detail = raw_err if clean_ok else f"{raw_err}；清理殘留資料夾失敗：{clean_err}"
             paused_now, _ = _bump_failure(comp_state, sha, fail_detail, now_utc, secrets_to_redact=secrets_to_redact)
             return _finalize_failure("PAUSED" if paused_now else "PREPARE_FAILED", fail_detail)
@@ -3725,7 +3810,7 @@ def _deploy_component(
                 return _return_wait_human(last_step, err_msg)
             if last_step.get("error") == "TIMEOUT":
                 return _handle_pre_activate_timeout("PREPARE_FAILED", err_msg, failed_step=last_step)
-            clean_ok, clean_err = _cleanup_release_dir(release_dir, cur_link, prev_release_dir)
+            clean_ok, clean_err = _cleanup_pre_activate_release()
             fail_detail = err_msg if clean_ok else f"{err_msg}；清理殘留資料夾失敗：{clean_err}"
             paused_now, _ = _bump_failure(comp_state, sha, fail_detail, now_utc, secrets_to_redact=secrets_to_redact)
             return _finalize_failure(
@@ -3754,7 +3839,7 @@ def _deploy_component(
         except (CdError, OSError) as exc:
             outcome_on_err = "VERIFY_FAILED" if isinstance(exc, CdError) else "PREPARE_FAILED"
             raw_err = exc.detail if isinstance(exc, CdError) else f"產生版本清單失敗 ({type(exc).__name__}): {exc}"
-            clean_ok, clean_err = _cleanup_release_dir(release_dir, cur_link, prev_release_dir)
+            clean_ok, clean_err = _cleanup_pre_activate_release()
             fail_detail = raw_err if clean_ok else f"{raw_err}；清理殘留資料夾失敗：{clean_err}"
             paused_now, _ = _bump_failure(comp_state, sha, fail_detail, now_utc, secrets_to_redact=secrets_to_redact)
             return _finalize_failure("PAUSED" if paused_now else outcome_on_err, fail_detail)
@@ -3767,7 +3852,7 @@ def _deploy_component(
         pre_act_now = now_utc if now_is_pinned else utc_now()
         bw_check = evaluate_blackout(pre_act_now, windows, max(MIN_PHASE_TIMEOUT_SEC, int(rem_before_act)))
         if not bw_check["allowed"]:
-            clean_ok, clean_err = _cleanup_release_dir(release_dir, cur_link, prev_release_dir)
+            clean_ok, clean_err = _cleanup_pre_activate_release()
             if not clean_ok:
                 full_err = f"{bw_check['window_reason']}；清理殘留資料夾失敗：{clean_err}"
                 _notify_leftover_release_once(full_err)
@@ -3796,10 +3881,19 @@ def _deploy_component(
                 marker_path = write_maintenance_marker(cd_root, comp_id, sha, now_utc)
             except (CdError, OSError) as exc:
                 raw_err = exc.detail if isinstance(exc, CdError) else f"寫入維護標記失敗 ({type(exc).__name__}): {exc}"
-                clean_ok, clean_err = _cleanup_release_dir(release_dir, cur_link, prev_release_dir)
+                clean_ok, clean_err = _cleanup_pre_activate_release()
                 fail_detail = raw_err if clean_ok else f"{raw_err}；清理殘留資料夾失敗：{clean_err}"
                 paused_now, _ = _bump_failure(comp_state, sha, fail_detail, now_utc, secrets_to_redact=secrets_to_redact)
                 return _finalize_failure("PAUSED" if paused_now else "PREPARE_FAILED", fail_detail)
+
+        tx_rm_ok, tx_rm_err = _unlink_prep_tx(prep_tx_path)
+        if not tx_rm_ok:
+            remove_maintenance_marker(marker_path)
+            clean_ok, clean_err = _cleanup_pre_activate_release()
+            fail_detail = tx_rm_err if clean_ok else f"{tx_rm_err}；清理殘留資料夾失敗：{clean_err}"
+            paused_now, _ = _bump_failure(comp_state, sha, fail_detail, now_utc, secrets_to_redact=secrets_to_redact)
+            return _finalize_failure("PAUSED" if paused_now else "PREPARE_FAILED", fail_detail)
+        prep_tx_active = False
 
         try:
             act_ok, act_steps, act_err = run_step_commands(
@@ -4061,8 +4155,8 @@ def _deploy_component(
             }, ci_source, ci_pr_checks)
 
         tg_ok, tg_status = dispatch_telegram(tg_cfg, tg_text)
-        if tg_ok:
-            _remove_pending_notification(state, repo=repo_key, sha=sha, kind="DEPLOYED")
+        if tg_ok and _remove_pending_notification(state, repo=repo_key, sha=sha, kind="DEPLOYED") and save_state_fn is not None:
+            save_state_fn()
 
         return _attach_ci_source({
             "repo": repo,
@@ -4080,6 +4174,8 @@ def _deploy_component(
         if not st_clean_ok:
             comp_state["leftover_staging"] = {"sha": sha, "path": str(staging_root)}
             _notify_leftover_staging_once(st_clean_err)
+        if prep_tx_active and st_clean_ok and not release_cleanup_failed:
+            _unlink_prep_tx(prep_tx_path)
 
 
 def run_once(
@@ -4386,8 +4482,8 @@ def run_once(
             save_ok, _ = _save_state_now(alert_text_fn=_contract_save_alert)
             if save_ok:
                 tg_ok, _ = dispatch_telegram(tg_cfg, tg_text)
-                if tg_ok:
-                    _remove_pending_notification(state, repo=repo_key, sha=sha, kind=status)
+                if tg_ok and _remove_pending_notification(state, repo=repo_key, sha=sha, kind=status):
+                    _save_state_now()
 
         def _record_manual_gate(
             repo_name: str,
@@ -5009,8 +5105,8 @@ def run_once(
                             save_ok, _ = _save_state_now()
                             if save_ok:
                                 tg_ok, _ = dispatch_telegram(tg_cfg, tg_text)
-                                if tg_ok:
-                                    _remove_pending_notification(state, repo=repo_key, sha=remote_sha, kind="POST_DEPLOY_CI_FAILED")
+                                if tg_ok and _remove_pending_notification(state, repo=repo_key, sha=remote_sha, kind="POST_DEPLOY_CI_FAILED"):
+                                    _save_state_now()
                         elif watch_matches and all_main_done:
                             repo_state.pop("post_deploy_ci_watch", None)
                     elif repo_state.get("ci_failed_notified_sha") != remote_sha:
@@ -5319,6 +5415,7 @@ def run_once(
                     ci_source=ci_source,
                     ci_pr_checks=ci_pr_checks,
                     pr_number=matched_pr_number,
+                    lock_fd=lock._fd,
                 )
                 if not dry_run and comp_res["status"] == "WAIT_BUSY":
                     c_state = state["components"].get(target_comp["id"])

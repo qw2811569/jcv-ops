@@ -327,6 +327,8 @@ launchctl bootstrap "gui/$UID_NUM" "$PLIST"
   - 必須成立：repo 在 registry 且 `enabled` 為 `false`；拿得到 `cd.lock`；`current` 是捷徑且指到 `allowed_runtime_roots` 內真實存在的 `.../releases/<sha>`（該資料夾與其上層皆非捷徑）；元件未登記（同一版回「已經登記」不改、不同版拒絕、被別庫用掉拒絕）。
   - 只有加 `--only-component`（單元件庫）時才同時寫入 `repos[R].last_completed_sha = S`；多元件庫省略 `--only-component`（或必要時加 `--runtime-root` 指定路徑），只寫 `components[C].current_sha = S`。
   - 登記完成且確認無誤後，再將 `registry.json` 該庫的 `enabled` 改回 `true`。
+- **手動切版前先停換版程式（重要）**：
+  需要人工切換任何元件的 `current` symlink 時，**先停換版程式**（`launchctl bootout gui/$(id -u)/local.jcv.cd-puller`），切完、核對完再 `launchctl bootstrap gui/$(id -u) "$HOME/Library/LaunchAgents/local.jcv.cd-puller.plist"` 裝回來；**只能切到收據寫過 `DEPLOYED` 的版本**（不要切到打包到一半被砍、從來沒裝成功過的版本），避免與引擎清理半成品競態。
 - **怎麼先關掉一個庫**：
   把 `/Volumes/JCV-Projects/runtime/_cd/registry.json` 中該庫的 `"enabled"` 改成 `false`。下一輪（最多 2 分鐘內）就會跳過該庫，不用停整支 `local.jcv.cd-puller`。
 - **各 repo CI 驗證 `deploy/cd.json`**：

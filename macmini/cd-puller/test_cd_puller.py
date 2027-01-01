@@ -2682,19 +2682,30 @@ class CdPullerUnitTests(unittest.TestCase):
                 raise PermissionError("simulated cleanup denial")
             return orig_rmtree(path, *args, **kwargs)
 
-        with patch.object(cd.shutil, "rmtree", _deny_new_release):
-            r_fail = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=5))
-        self.assertEqual(r_fail["repos"][0]["status"], "RELEASE_CLEANUP_FAILED")
-        self.assertTrue((self.h.runtime_root / "releases" / sha2).is_dir())
-        self.assertTrue(prev_dir.is_dir())
-        self.assertEqual(len(self.api.telegram_calls), 1)
-        self.assertIn("有殘留的版本資料夾，要人看", self.api.telegram_calls[0]["payload"]["text"].splitlines()[0])
+        orig_rename = cd.os.rename
+        def _deny_new_release_rename(src, dst, *args, **kwargs):
+            if Path(src).resolve() == (self.h.runtime_root / "releases" / sha2).resolve():
+                raise PermissionError("simulated rename denial")
+            return orig_rename(src, dst, *args, **kwargs)
 
-        # Next round sees leftover dir -> RELEASE_EXISTS_REFUSED, no duplicate notification, prev untouched
-        r_ref = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=10))
-        self.assertEqual(r_ref["repos"][0]["status"], "RELEASE_EXISTS_REFUSED")
-        self.assertEqual(len(self.api.telegram_calls), 1)
-        self.assertTrue(prev_dir.is_dir())
+        with patch.object(cd.shutil, "rmtree", _deny_new_release), patch.object(cd.os, "rename", _deny_new_release_rename):
+            r_fail = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=5))
+            self.assertEqual(r_fail["repos"][0]["status"], "RELEASE_CLEANUP_FAILED")
+            self.assertTrue((self.h.runtime_root / "releases" / sha2).is_dir())
+            self.assertTrue(prev_dir.is_dir())
+            self.assertEqual(len(self.api.telegram_calls), 1)
+            self.assertIn("有殘留的版本資料夾，要人看", self.api.telegram_calls[0]["payload"]["text"].splitlines()[0])
+
+            # Next round while cleanup still fails -> RELEASE_EXISTS_REFUSED, no duplicate notification, prev untouched
+            r_ref = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=10))
+            self.assertEqual(r_ref["repos"][0]["status"], "RELEASE_EXISTS_REFUSED")
+            self.assertEqual(len(self.api.telegram_calls), 1)
+            self.assertTrue(prev_dir.is_dir())
+
+        # Once cleanup works again, prep_tx cleans sha2 half-release and retries cleanly (WAIT_BUSY)
+        r_retry = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=12))
+        self.assertEqual(r_retry["repos"][0]["status"], "WAIT_BUSY")
+        self.assertFalse((self.h.runtime_root / "releases" / sha2).exists())
 
         # Case B: pre-existing leftover dir on fresh sha3 notifies once immediately
         self.api.telegram_calls.clear()
@@ -6657,6 +6668,499 @@ class CdPullerUnitTests(unittest.TestCase):
         self.assertEqual(r4["api_calls"], 0)
         self.assertFalse((second_root / "current").exists())
         self.assertFalse((self.h.runtime_root / "current").exists())
+
+    def _jo82_write_prep_tx(self, sha: str, prev_sha: str | None, *, comp_id: str = "svc-main", repo_entry: dict | None = None, stg_name: str | None = None) -> tuple[Path, Path]:
+        entry = repo_entry or self.h.registry["repos"][0]
+        sname = stg_name or f"{comp_id}-{sha[:12]}-deadbeef"
+        stg_dir = self.h.cd_root / "staging" / sname
+        stg_dir.mkdir(parents=True, exist_ok=True)
+        entry_id = entry.get("id") if isinstance(entry.get("id"), str) and entry.get("id") else None
+        tp = cd._prep_tx_path(self.h.cd_root, entry, comp_id)
+        cd._write_prep_tx(tp, {
+            "schema": "jcv.cd-prepare-tx/v1", "repo": entry["repo"], "registry_id": entry_id,
+            "component": comp_id, "sha": sha, "prev_sha": prev_sha, "staging_name": sname,
+            "started_at_utc": cd.format_iso_utc(SAFE_NOW),
+        })
+        return tp, stg_dir
+
+    def test_jo82_prep_tx_cleans_interrupted_update_and_initial_deploy_and_push_v3(self) -> None:
+        # Initial deploy (prev_sha=None) interrupted in prepare
+        v1 = self.h.commit_and_push({"app/ver.txt": "1", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok"}, contract=self.h.default_contract())
+        (self.h.runtime_root / "releases" / v1).mkdir(parents=True, exist_ok=True)
+        tp1, stg1 = self._jo82_write_prep_tx(v1, None)
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW)["repos"][0]["status"], "DEPLOYED")
+        self.assertFalse(tp1.exists())
+        self.assertFalse(stg1.exists())
+
+        # Update interrupted on v2, then v3 pushed -> cleans v2 & staging & tx, deploys v3
+        v2 = self.h.commit_and_push({"app/ver.txt": "2"})
+        (self.h.runtime_root / "releases" / v2).mkdir(parents=True, exist_ok=True)
+        tp2, stg2 = self._jo82_write_prep_tx(v2, v1)
+        v3 = self.h.commit_and_push({"app/ver.txt": "3"})
+        r3 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=5))
+        self.assertEqual(r3["repos"][0]["status"], "DEPLOYED")
+        self.assertEqual((self.h.runtime_root / "current").resolve().name, v3)
+        self.assertFalse((self.h.runtime_root / "releases" / v2).exists())
+        self.assertFalse(tp2.exists())
+        self.assertFalse(stg2.exists())
+
+        # Killed twice in prepare: v4 left again, still cleans and deploys cleanly
+        v4 = self.h.commit_and_push({"app/ver.txt": "4"})
+        (self.h.runtime_root / "releases" / v4).mkdir(parents=True, exist_ok=True)
+        tp4, stg4 = self._jo82_write_prep_tx(v4, v3)
+        # Dry-run must NOT delete half-baked dirs or prep_tx
+        rd = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=8), dry_run=True)
+        self.assertEqual(rd["repos"][0]["status"], "RELEASE_EXISTS_REFUSED")
+        self.assertTrue(tp4.exists())
+        self.assertTrue(stg4.exists())
+        r4 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=10))
+        self.assertEqual(r4["repos"][0]["status"], "DEPLOYED")
+        self.assertFalse(tp4.exists())
+        self.assertFalse(stg4.exists())
+
+    def test_jo82_prep_tx_refuses_manual_switch_race_symlink_and_corrupt(self) -> None:
+        v1 = self.h.commit_and_push({"app/ver.txt": "1", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok"}, contract=self.h.default_contract())
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW)["repos"][0]["status"], "DEPLOYED")
+        v2 = self.h.commit_and_push({"app/ver.txt": "2"})
+        v2_dir = self.h.runtime_root / "releases" / v2
+        v2_dir.mkdir(parents=True, exist_ok=True)
+        tp, stg = self._jo82_write_prep_tx(v2, v1)
+
+        # Corrupt tx -> refused, kept
+        raw_ok = tp.read_text(encoding="utf-8")
+        tp.write_text("{bad", encoding="utf-8")
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=5))["repos"][0]["status"], "RELEASE_EXISTS_REFUSED")
+        self.assertTrue(v2_dir.exists() and tp.exists() and stg.exists())
+        tp.write_text(raw_ok, encoding="utf-8")
+
+        # Symlink staging parent -> refused, external sentinel intact
+        ext_stg = self.root / "ext_stg"; ext_stg.mkdir()
+        sentinel = ext_stg / "keep.txt"; sentinel.write_text("safe", encoding="utf-8")
+        shutil.rmtree(self.h.cd_root / "staging")
+        os.symlink(str(ext_stg), str(self.h.cd_root / "staging"))
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=6))["repos"][0]["status"], "RELEASE_EXISTS_REFUSED")
+        self.assertTrue(sentinel.exists() and v2_dir.exists() and tp.exists())
+        (self.h.cd_root / "staging").unlink()
+        stg.mkdir(parents=True, exist_ok=True)
+
+        # Mid-check race: current switches right before _cleanup_release_dir -> refuses delete
+        third = self.h.runtime_root / "releases" / ("e" * 40)
+        shutil.copytree(self.h.runtime_root / "releases" / v1, third)
+        orig_inspect = cd._inspect_live_current
+        calls = {"n": 0}
+        def _race_inspect(rt):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                cd.atomic_symlink(third, self.h.runtime_root / "current")
+            return orig_inspect(rt)
+        with patch.object(cd, "_inspect_live_current", _race_inspect):
+            r_race = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=7))
+        self.assertEqual(r_race["repos"][0]["status"], "STATE_MISMATCH")
+        self.assertTrue(v2_dir.exists() and tp.exists())
+        self.assertEqual((self.h.runtime_root / "current").resolve(), third.resolve())
+
+    def test_jo82_prep_tx_unlink_errors_and_cleanup_keeps_tx(self) -> None:
+        v1 = self.h.commit_and_push({"app/ver.txt": "1", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok"}, contract=self.h.default_contract())
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW)["repos"][0]["status"], "DEPLOYED")
+
+        # FileNotFoundError treated as already deleted
+        fake_p = self.h.cd_root / "tx" / "missing.json"
+        self.assertEqual(cd._unlink_prep_tx(fake_p), (True, "ok"))
+
+        # EIO / PermissionError right before activate aborts with PREPARE_FAILED and 0 switches
+        v2 = self.h.commit_and_push({"app/ver.txt": "2"})
+        tp2 = cd._prep_tx_path(self.h.cd_root, self.h.registry["repos"][0], "svc-main")
+        orig_unlink = Path.unlink
+        def _deny_eio(self_p: Path, missing_ok: bool = False):
+            if self_p == tp2:
+                raise OSError(errno.EIO if hasattr(errno, "EIO") else 5, "i/o error")
+            return orig_unlink(self_p, missing_ok=missing_ok)
+        import errno
+        with patch.object(Path, "unlink", _deny_eio):
+            r2 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=5))
+        self.assertEqual(r2["repos"][0]["status"], "PREPARE_FAILED")
+        self.assertEqual((self.h.runtime_root / "current").resolve().name, v1)
+        self.assertFalse((self.h.runtime_root / "releases" / v2).exists())
+
+        # Unlink failure after prepare when release cleanup ALSO fails keeps prep_tx
+        v3 = self.h.commit_and_push({"app/ver.txt": "3"})
+        def _fail_prep(cmds, bindings, **kw):
+            if kw.get("phase") == "prepare_release":
+                Path(bindings["release_dir"]).mkdir(parents=True, exist_ok=True)
+                return False, [{"phase": "prepare_release", "index": 0, "argv": [], "returncode": 2, "duration_sec": 0.1}], "prep fail"
+            return orig_run(cmds, bindings, **kw)
+        orig_run = cd.run_step_commands
+        with patch.object(cd, "run_step_commands", _fail_prep), patch.object(cd, "_cleanup_release_dir", return_value=(False, "denied")):
+            r3 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=10))
+        self.assertEqual(r3["repos"][0]["status"], "PAUSED")
+        self.assertTrue(tp2.exists())
+        self.assertTrue((self.h.runtime_root / "releases" / v3).exists())
+
+    def test_jo82_prep_tx_two_comps_same_sha_and_registry_id_isolation(self) -> None:
+        self.h.registry["repos"][0]["id"] = "demo-a"
+        second_rt = self.h.ssd_root / "svc-b"
+        self.h.registry["repos"][0]["allowed_runtime_roots"].append(str(second_rt))
+        extra = {
+            "id": "svc-b", "runtime_root": str(second_rt), "path_filters": ["other/**"], "budget_sec": 120,
+            "preflight": [],
+            "prepare_release": [[sys.executable, str(self.h.ops_script), "prepare", "{source_dir}", "{release_dir}"]],
+            "activate": [[sys.executable, str(HERE / "cd_puller.py"), "atomic-link", "--target", "{release_dir}", "--link", "{current_link}"]],
+            "healthcheck": [[sys.executable, str(self.h.ops_script), "check", "{current_link}", "health_mode"]],
+            "rollback": [[sys.executable, str(HERE / "cd_puller.py"), "atomic-link", "--target", "{prev_release_dir}", "--link", "{current_link}"]],
+        }
+        v1 = self.h.commit_and_push({"app/ver.txt": "1", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok", "other/ver.txt": "1"}, contract=self.h.default_contract(extra_components=[extra]))
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW)["repos"][0]["status"], "DEPLOYED")
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=1))["repos"][0]["status"], "DEPLOYED")
+        v2 = self.h.commit_and_push({"app/ver.txt": "2", "other/ver.txt": "2"})
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=5))["repos"][0]["status"], "DEPLOYED")
+        (second_rt / "releases" / v2).mkdir(parents=True, exist_ok=True)
+        tp_b, stg_b = self._jo82_write_prep_tx(v2, v1, comp_id="svc-b")
+        self.assertEqual(tp_b.name, "demo-a__svc-b.json")
+        r_b = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=10))
+        self.assertEqual(r_b["repos"][0]["status"], "DEPLOYED")
+        self.assertEqual(r_b["repos"][0]["component"], "svc-b")
+        self.assertFalse(tp_b.exists() or stg_b.exists())
+
+    def test_jo82_mirror_init_recovery_and_pending_notif_saved_immediately(self) -> None:
+        mirror_dir = self.h.cd_root / "mirrors" / "qw2811569__demo.git"
+        mirror_dir.mkdir(parents=True, exist_ok=True)
+        v1 = self.h.commit_and_push({"app/ver.txt": "1", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok"}, contract=self.h.default_contract())
+        save_calls = []
+        orig_atomic = cd.atomic_write_json
+        def _spy_save(path, data, mode=0o600):
+            if Path(path).name == "state.json":
+                save_calls.append(len(data.get("pending_notifications", [])))
+            return orig_atomic(path, data, mode=mode)
+        with patch.object(cd, "atomic_write_json", _spy_save):
+            r1 = cd.run_once(self.h.registry, now_utc=SAFE_NOW)
+        self.assertEqual(r1["repos"][0]["status"], "DEPLOYED")
+        self.assertTrue((mirror_dir / "HEAD").is_file())
+        self.assertEqual((self.h.runtime_root / "current").resolve().name, v1)
+        # Must save state.json immediately with empty pending_notifications after Telegram succeeded
+        self.assertIn(0, save_calls[-2:])
+        self.assertEqual(cd.load_state(self.h.cd_root / "state.json")["pending_notifications"], [])
+
+    def test_jo82_prep_tx_r4_b1_rename_race_restores_release_and_resumes_old_release(self) -> None:
+        v1 = self.h.commit_and_push({"app/ver.txt": "1", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok"}, contract=self.h.default_contract())
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW)["repos"][0]["status"], "DEPLOYED")
+        v2 = self.h.commit_and_push({"app/ver.txt": "2"})
+        v2_dir = self.h.runtime_root / "releases" / v2
+        shutil.copytree(self.h.runtime_root / "releases" / v1, v2_dir)
+        tp, stg = self._jo82_write_prep_tx(v2, v1)
+
+        # Race: right after os.rename moves v2 to .old-release, operator switches current -> v2
+        orig_rename = cd.os.rename
+        sw = {"done": False}
+        def _race_rename(src, dst, *a, **kw):
+            out = orig_rename(src, dst, *a, **kw)
+            if not sw["done"] and str(dst).endswith(".old-release"):
+                sw["done"] = True
+                cd.atomic_symlink(v2_dir, self.h.runtime_root / "current")
+            return out
+        with patch.object(cd.os, "rename", _race_rename):
+            r_race = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=5))
+        self.assertEqual(r_race["repos"][0]["status"], "STATE_MISMATCH")
+        self.assertTrue(v2_dir.is_dir())
+        self.assertEqual((self.h.runtime_root / "current").resolve(), v2_dir.resolve())
+        self.assertFalse((self.h.cd_root / "staging" / f"{stg.name}.old-release").exists())
+        self.assertTrue(tp.exists())
+
+        # Resume deletion of leftover .old-release when releases/v2 does not exist
+        cd.atomic_symlink(self.h.runtime_root / "releases" / v1, self.h.runtime_root / "current")
+        old_rel = self.h.cd_root / "staging" / f"{stg.name}.old-release"
+        orig_rename(str(v2_dir), str(old_rel))
+        r_res = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=10))
+        self.assertEqual(r_res["repos"][0]["status"], "DEPLOYED")
+        self.assertFalse(old_rel.exists())
+        self.assertFalse(tp.exists())
+
+    def test_jo82_prep_tx_r4_m1_m2_blocked_sha_and_refused_stale_on_v3(self) -> None:
+        v1 = self.h.commit_and_push({"app/ver.txt": "1", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok"}, contract=self.h.default_contract())
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW)["repos"][0]["status"], "DEPLOYED")
+        v2 = self.h.commit_and_push({"app/ver.txt": "2"})
+        v2_dir = self.h.runtime_root / "releases" / v2
+        v2_dir.mkdir(parents=True, exist_ok=True)
+        tp, _stg = self._jo82_write_prep_tx(v2, v1)
+        st = cd.load_state(self.h.cd_root / "state.json")
+        st["repos"]["qw2811569/demo"]["blocked_shas"][v2] = {"reason": "old engine", "at_utc": cd.format_iso_utc(SAFE_NOW)}
+        cd.atomic_write_json(self.h.cd_root / "state.json", st, mode=0o600)
+
+        # M1 + M2: blocked v2 is NOT deleted; pushing v3 moves old tx to .stale-<v2[:12]> and deploys v3
+        v3 = self.h.commit_and_push({"app/ver.txt": "3"})
+        r3 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=5))
+        self.assertEqual(r3["repos"][0]["status"], "DEPLOYED")
+        self.assertTrue(v2_dir.is_dir())
+        self.assertTrue(tp.with_name(f"{tp.name}.stale-{v2[:12]}").is_file())
+        self.assertFalse(tp.exists())
+
+        # Corrupt tx + pushing v4 moves corrupt tx to .stale-bad and deploys v4
+        tp.write_text("{bad json", encoding="utf-8")
+        v4 = self.h.commit_and_push({"app/ver.txt": "4"})
+        r4 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=10))
+        self.assertEqual(r4["repos"][0]["status"], "DEPLOYED")
+        self.assertEqual((self.h.runtime_root / "current").resolve().name, v4)
+        self.assertTrue(tp.with_name(f"{tp.name}.stale-bad").is_file())
+        self.assertTrue(v3)
+
+        # os.replace failure when isolating refused stale tx -> PREPARE_FAILED
+        tp.write_text("{bad2", encoding="utf-8")
+        self.h.commit_and_push({"app/ver.txt": "5"})
+        orig_rep = cd.os.replace
+        def _deny_stale_rep(src, dst):
+            if ".stale-" in str(dst):
+                raise OSError("ro tx")
+            return orig_rep(src, dst)
+        with patch.object(cd.os, "replace", _deny_stale_rep):
+            r5 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=15))
+        self.assertEqual(r5["repos"][0]["status"], "PREPARE_FAILED")
+        self.assertTrue(tp.exists())
+
+    def test_jo82_r4_post_notify_save_single_eio_recovers_next_round(self) -> None:
+        self.h.registry["repos"][0]["display_name"] = "看板"
+        root_b = self.root / "repo_b"; root_b.mkdir()
+        remote_b, work_b, rt_b = root_b / "remote.git", root_b / "work", self.h.ssd_root / "svc-b"
+        subprocess.check_call(["git", "init", "--bare", "-b", "main", str(remote_b)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        work_b.mkdir()
+        for cmd in (["init", "-b", "main"], ["config", "user.email", "t@example.com"], ["config", "user.name", "t"], ["remote", "add", "origin", str(remote_b)]):
+            subprocess.check_call(["git", "-C", str(work_b), *cmd], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        c_b = {
+            "schema": "jcv.cd-contract/v1", "repo": "qw2811569/demo-b", "release_branch": "main",
+            "required_checks": ["ci/test"], "blackout_windows": [], "manual_gate_paths": [],
+            "components": [{
+                "id": "svc-b", "runtime_root": str(rt_b), "path_filters": ["app/**"], "budget_sec": 120,
+                "lock_files": [], "preflight": [],
+                "prepare_release": [[sys.executable, str(self.h.ops_script), "prepare", "{source_dir}", "{release_dir}"]],
+                "activate": [[sys.executable, str(HERE / "cd_puller.py"), "atomic-link", "--target", "{release_dir}", "--link", "{current_link}"]],
+                "healthcheck": [[sys.executable, str(self.h.ops_script), "check", "{current_link}", "health_mode"]],
+                "rollback": [[sys.executable, str(HERE / "cd_puller.py"), "atomic-link", "--target", "{prev_release_dir}", "--link", "{current_link}"]],
+                "natural_acceptance": ["ok"],
+            }],
+        }
+        for k, v in {"app/ver.txt": "1", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok"}.items():
+            p = work_b / k; p.parent.mkdir(parents=True, exist_ok=True); p.write_text(v, encoding="utf-8")
+        cp = work_b / "deploy" / "cd.json"; cp.parent.mkdir(parents=True, exist_ok=True); cp.write_text(json.dumps(c_b), encoding="utf-8")
+        subprocess.check_call(["git", "-C", str(work_b), "add", "-A"])
+        subprocess.check_call(["git", "-C", str(work_b), "commit", "-m", "b v1"], stdout=subprocess.DEVNULL)
+        subprocess.check_call(["git", "-C", str(work_b), "push", "origin", "main"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        v1_b = subprocess.check_output(["git", "-C", str(work_b), "rev-parse", "HEAD"], text=True).strip()
+        with self.api.lock:
+            self.api.check_runs_by_sha[v1_b] = [{"id": 200, "name": "ci/test", "status": "completed", "conclusion": "success"}]
+            self.api.etag_by_sha[v1_b] = '"ok-b"'
+        self.h.registry["repos"].append({"repo": "qw2811569/demo-b", "display_name": "B", "release_branch": "main", "git_url": str(remote_b), "allowed_runtime_roots": [str(rt_b)], "allowed_lock_roots": [str(self.root)], "enabled": True})
+
+        v1 = self.h.commit_and_push({"app/ver.txt": "1", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok"}, contract=self.h.default_contract())
+        # Inject single EIO right on the post-Telegram state.json save (after pending_notifications was cleared)
+        orig_atomic = cd.atomic_write_json
+        injected = {"done": False}
+        def _single_eio_after_tg(path, data, mode=0o600):
+            if Path(path).name == "state.json" and self.api.telegram_calls and not injected["done"]:
+                injected["done"] = True
+                raise OSError(errno.EIO if hasattr(errno, "EIO") else 5, "transient eio")
+            return orig_atomic(path, data, mode=mode)
+        import errno
+        with patch.object(cd, "atomic_write_json", _single_eio_after_tg), redirect_stderr(io.StringIO()):
+            r1 = cd.run_once(self.h.registry, now_utc=SAFE_NOW)
+        self.assertTrue(injected["done"])
+        self.assertEqual(r1["status"], "STATE_SAVE_FAILED")
+        # Next round recovers cleanly; at most 1 duplicate notification for 看板; repo-b deploys normally
+        r2 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=5))
+        self.assertTrue(r2["ok"])
+        self.assertEqual((self.h.runtime_root / "current").resolve().name, v1)
+        self.assertEqual(r2["repos"][1]["status"], "DEPLOYED")
+        self.assertEqual((rt_b / "current").resolve().name, v1_b)
+        demo_msgs = [c["payload"]["text"] for c in self.api.telegram_calls if "看板 裝好了" in c["payload"]["text"]]
+        self.assertLessEqual(len(demo_msgs), 2)
+        self.assertEqual(cd.load_state(self.h.cd_root / "state.json")["pending_notifications"], [])
+
+    def _jo82_write_archive_shim(self, ready_file: Path, release_file: Path | None, *, sleep_forever: bool = False) -> Path:
+        import shlex
+        shim_dir = self.root / f"git_shim_{ready_file.stem}"
+        shim_dir.mkdir(parents=True, exist_ok=True)
+        real_git = shutil.which("git") or "/usr/bin/git"
+        if sleep_forever:
+            wait_body = "exec sleep 30\n"
+        else:
+            rel_q = shlex.quote(str(release_file))
+            wait_body = (
+                "i=0\n"
+                f"while [ ! -f {rel_q} ] && [ \"$i\" -lt 150 ]; do sleep 0.1; i=$((i+1)); done\n"
+                "break\n"
+            )
+        shim = shim_dir / "git"
+        shim.write_text(
+            "#!/bin/sh\n"
+            f"REAL_GIT={shlex.quote(real_git)}\n"
+            "for a in \"$@\"; do\n"
+            "  if [ \"$a\" = \"archive\" ]; then\n"
+            f"    printf '%s %s\\n' \"$PPID\" \"$$\" > {shlex.quote(str(ready_file) + '.tmp')}\n"
+            f"    mv {shlex.quote(str(ready_file) + '.tmp')} {shlex.quote(str(ready_file))}\n"
+            f"    {wait_body}"
+            "  fi\n"
+            "done\n"
+            "exec \"$REAL_GIT\" \"$@\"\n",
+            encoding="utf-8",
+        )
+        shim.chmod(0o755)
+        return shim_dir
+
+    def _jo82_wait_exit(self, pid: int, timeout_sec: float = 10.0) -> bool:
+        deadline = time.monotonic() + timeout_sec
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return True
+            time.sleep(0.05)
+        return False
+
+    def test_jo82_r5_m2_export_worker_holds_lock_after_parent_sigkill(self) -> None:
+        import signal
+        v1 = self.h.commit_and_push({"app/ver.txt": "1", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok"}, contract=self.h.default_contract())
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW)["repos"][0]["status"], "DEPLOYED")
+        v2 = self.h.commit_and_push({"app/ver.txt": "2", "app/extra.txt": "hello"})
+        reg_path = self.root / "reg_r5_hold.json"
+        cd.atomic_write_json(reg_path, self.h.registry, mode=0o600)
+        ready_file, release_file = self.root / "r5_hold.ready", self.root / "r5_hold.go"
+        shim_dir = self._jo82_write_archive_shim(ready_file, release_file, sleep_forever=False)
+        env = os.environ.copy()
+        env["PATH"] = f"{shim_dir}{os.pathsep}{env.get('PATH', '')}"
+        t0 = SAFE_NOW + timedelta(minutes=5)
+        tg_before = len(self.api.telegram_calls)
+        parent: subprocess.Popen | None = None
+        worker_pid = git_pid = 0
+        try:
+            parent = subprocess.Popen(
+                [sys.executable, str(HERE / "cd_puller.py"), "run", "--registry", str(reg_path), "--now", cd.format_iso_utc(t0)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+            )
+            deadline = time.monotonic() + 10.0
+            while not ready_file.exists() and time.monotonic() < deadline and parent.poll() is None:
+                time.sleep(0.05)
+            self.assertTrue(ready_file.exists(), f"archive shim not reached (parent rc={parent.poll()})")
+            worker_pid, git_pid = map(int, ready_file.read_text(encoding="utf-8").split())
+            os.kill(parent.pid, signal.SIGKILL)
+            self.assertEqual(parent.wait(timeout=5), -signal.SIGKILL)
+            # Worker survived parent SIGKILL and still holds cd.lock
+            os.kill(worker_pid, 0)
+            r_busy = cd.run_once(self.h.registry, now_utc=t0 + timedelta(minutes=5))
+            self.assertEqual(r_busy["status"], "LOCK_BUSY")
+            self.assertEqual(len(self.api.telegram_calls), tg_before)
+            st_mid = cd.load_state(self.h.cd_root / "state.json")
+            self.assertNotIn(v2, st_mid["repos"]["qw2811569/demo"].get("blocked_shas", {}))
+            tx_path = cd._prep_tx_path(self.h.cd_root, self.h.registry["repos"][0], "svc-main")
+            self.assertTrue(tx_path.exists())
+            # Release worker so it finishes real git archive + extraction and exits
+            release_file.write_text("go\n", encoding="utf-8")
+            self.assertTrue(self._jo82_wait_exit(worker_pid, 10.0))
+            self._jo82_wait_exit(git_pid, 5.0)
+            extracted = [p for p in (self.h.cd_root / "staging").rglob("extra.txt") if p.is_file()]
+            self.assertTrue(extracted)
+            # Next round cleans interrupted prepare and deploys v2
+            r_ok = cd.run_once(self.h.registry, now_utc=t0 + timedelta(minutes=10))
+            self.assertEqual(r_ok["repos"][0]["status"], "DEPLOYED")
+            self.assertEqual((self.h.runtime_root / "current").resolve().name, v2)
+            self.assertFalse(tx_path.exists())
+            self.assertNotEqual(v1, v2)
+        finally:
+            try: release_file.write_text("go\n", encoding="utf-8")
+            except OSError: pass
+            if parent is not None:
+                if parent.poll() is None:
+                    try: os.kill(parent.pid, signal.SIGKILL); parent.wait(timeout=3)
+                    except OSError: pass
+                for pipe in (parent.stdout, parent.stderr):
+                    if pipe is not None: pipe.close()
+            for pid in (worker_pid, git_pid):
+                if pid > 0:
+                    try: os.kill(pid, signal.SIGKILL)
+                    except OSError: pass
+
+    def test_jo82_r5_m2_export_worker_alarm_self_exits_and_releases_lock(self) -> None:
+        import signal
+        self.h.commit_and_push({"app/ver.txt": "1", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok"}, contract=self.h.default_contract())
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW)["repos"][0]["status"], "DEPLOYED")
+        v2 = self.h.commit_and_push({"app/ver.txt": "2"})
+        reg_path = self.root / "reg_r5_alarm.json"
+        cd.atomic_write_json(reg_path, self.h.registry, mode=0o600)
+        ready_file = self.root / "r5_alarm.ready"
+        shim_dir = self._jo82_write_archive_shim(ready_file, None, sleep_forever=True)
+        env = os.environ.copy()
+        env["PATH"] = f"{shim_dir}{os.pathsep}{env.get('PATH', '')}"
+        t0 = SAFE_NOW + timedelta(minutes=5)
+        code = (
+            "import sys; sys.path.insert(0, sys.argv[1]); import cd_puller; "
+            "cd_puller.EXPORT_TIMEOUT_SEC = 2; "
+            "raise SystemExit(cd_puller.main(['run', '--registry', sys.argv[2], '--now', sys.argv[3]]))"
+        )
+        parent: subprocess.Popen | None = None
+        worker_pid = git_pid = 0
+        try:
+            parent = subprocess.Popen(
+                [sys.executable, "-c", code, str(HERE), str(reg_path), cd.format_iso_utc(t0)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+            )
+            deadline = time.monotonic() + 10.0
+            while not ready_file.exists() and time.monotonic() < deadline and parent.poll() is None:
+                time.sleep(0.05)
+            self.assertTrue(ready_file.exists(), f"archive shim not reached (parent rc={parent.poll()})")
+            worker_pid, git_pid = map(int, ready_file.read_text(encoding="utf-8").split())
+            os.kill(parent.pid, signal.SIGKILL)
+            self.assertEqual(parent.wait(timeout=5), -signal.SIGKILL)
+            # Lock is held immediately after parent dies
+            r_busy = cd.run_once(self.h.registry, now_utc=t0 + timedelta(minutes=1))
+            self.assertEqual(r_busy["status"], "LOCK_BUSY")
+            # Worker and git child self-terminate via signal.alarm(2) and release cd.lock
+            self.assertTrue(self._jo82_wait_exit(worker_pid, 8.0), "worker survived past alarm timeout")
+            self.assertTrue(self._jo82_wait_exit(git_pid, 5.0), "git child survived past alarm timeout")
+            r_ok = cd.run_once(self.h.registry, now_utc=t0 + timedelta(minutes=5))
+            self.assertEqual(r_ok["repos"][0]["status"], "DEPLOYED")
+            self.assertEqual((self.h.runtime_root / "current").resolve().name, v2)
+        finally:
+            if parent is not None:
+                if parent.poll() is None:
+                    try: os.kill(parent.pid, signal.SIGKILL); parent.wait(timeout=3)
+                    except OSError: pass
+                for pipe in (parent.stdout, parent.stderr):
+                    if pipe is not None: pipe.close()
+            for pid in (worker_pid, git_pid):
+                if pid > 0:
+                    try: os.kill(pid, signal.SIGKILL)
+                    except OSError: pass
+
+    def test_jo82_r5_m1_current_changed_during_cleanup_returns_state_mismatch(self) -> None:
+        v1 = self.h.commit_and_push({"app/ver.txt": "1", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok"}, contract=self.h.default_contract())
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW)["repos"][0]["status"], "DEPLOYED")
+        v2 = self.h.commit_and_push({"app/ver.txt": "2"})
+        v2_dir = self.h.runtime_root / "releases" / v2
+        shutil.copytree(self.h.runtime_root / "releases" / v1, v2_dir)
+        self._jo82_write_prep_tx(v2, v1)
+        v3 = self.h.commit_and_push({"app/ver.txt": "3"})
+        tg_before = len(self.api.telegram_calls)
+        orig_rename = cd.os.rename
+        sw = {"done": False}
+        def _race_switch_to_v2(src, dst, *a, **kw):
+            out = orig_rename(src, dst, *a, **kw)
+            if not sw["done"] and str(dst).endswith(".old-release"):
+                sw["done"] = True
+                cd.atomic_symlink(v2_dir, self.h.runtime_root / "current")
+            return out
+        with patch.object(cd.os, "rename", _race_switch_to_v2):
+            r1 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=5))
+        self.assertTrue(sw["done"])
+        self.assertEqual(r1["repos"][0]["status"], "STATE_MISMATCH")
+        self.assertTrue(v2_dir.is_dir())
+        self.assertEqual((self.h.runtime_root / "current").resolve(), v2_dir.resolve())
+        self.assertFalse((self.h.runtime_root / "releases" / v3).exists())
+        st = cd.load_state(self.h.cd_root / "state.json")
+        self.assertEqual(st["components"]["svc-main"]["current_sha"], v1)
+        self.assertEqual(len(self.api.telegram_calls) - tg_before, 1)
+        rpath = Path(st["components"]["svc-main"]["last_receipt"])
+        self.assertEqual(json.loads(rpath.read_text(encoding="utf-8"))["outcome"], "STATE_MISMATCH")
+        # Second round stays STATE_MISMATCH with no duplicate alert and still does not deploy v3
+        r2 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=10))
+        self.assertEqual(r2["repos"][0]["status"], "STATE_MISMATCH")
+        self.assertEqual(len(self.api.telegram_calls) - tg_before, 1)
+        self.assertFalse((self.h.runtime_root / "releases" / v3).exists())
 
 
 SHARD_ENV_VAR = "CD_PULLER_SHARD"
