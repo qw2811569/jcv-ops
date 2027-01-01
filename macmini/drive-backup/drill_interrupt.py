@@ -543,30 +543,15 @@ if mode == "prune_worker_kill_midway":
     with patch.object(db, "_prune_worker_argv", side_effect=wrap_worker_argv):
         sys.exit(db.main(["--config", ctrl["cfg"], "--now", ctrl["now"]]))
 
-if mode == "kill_after_rename_before_confirmed":
-    hit_out = ctrl["hit_out"]
-    run_id = ctrl["run_id"]
-    renamed_final = False
-    in_hook = False
-    def _hook(ev, args):
-        global renamed_final, in_hook
-        if in_hook or ev != "os.rename" or len(args) < 2:
-            return
-        src_name, dst_name = Path(str(args[0])).name, Path(str(args[1])).name
-        if src_name == f"{run_id}-RUNNING" and dst_name == run_id:
-            renamed_final = True
-        elif renamed_final and src_name == "last.index.json.part" and dst_name == "last.index.json":
-            in_hook = True
-            payload = json.dumps({"event": ev, "src": src_name, "dst": dst_name}).encode("utf-8")
-            fd = os.open(hit_out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            try:
-                os.write(fd, payload)
-                os.fsync(fd)
-            finally:
-                os.close(fd)
-            os.kill(os.getpid(), signal.SIGKILL)
-    sys.addaudithook(_hook)
-    sys.exit(db.main(["--config", ctrl["cfg"], "--now", ctrl["now"]]))
+if mode == "fail_post_rename_upload":
+    fail_prefix = ctrl["fail_prefix"]
+    orig_wait = db.wait_uploaded
+    def _fail_post(paths, timeout_sec, poll_sec):
+        if any(fail_prefix in str(p) for p in paths):
+            return False
+        return orig_wait(paths, timeout_sec, poll_sec)
+    with patch.object(db, "wait_uploaded", side_effect=_fail_post):
+        sys.exit(db.main(["--config", ctrl["cfg"], "--now", ctrl["now"]]))
 
 if mode == "post_success_rewrite_eio":
     rec_real = os.path.realpath(ctrl["receipt"])
@@ -688,22 +673,20 @@ def _verify_minimal_index(fx: dict, expected_run_id: str) -> list[str]:
     doc, warn = db._load_local_index(fx["index"], fx["dest"])
     if doc is None or warn is not None:
         return [f"local index rejected by _load_local_index: {warn or 'None'}"]
-    if doc.get("version") != 3:
+    if doc.get("version") != 4:
         errs.append(f"local index version mismatch: {doc.get('version')}")
-    if doc.get("pending") is not None:
-        errs.append(f"local index pending not cleared: {doc.get('pending')!r}")
-    conf = doc.get("confirmed")
-    if not isinstance(conf, dict):
-        return errs + ["local index confirmed slot missing"]
-    if conf.get("run_id") != expected_run_id:
-        errs.append(f"local index confirmed run_id mismatch: {conf.get('run_id')}")
-    if conf.get("package_names") != PKG_NAMES:
-        errs.append(f"local index package_names mismatch: {conf.get('package_names')!r}")
-    if "complete" in doc or "backups" in doc:
-        errs.append("local index contains legacy complete/backups fields")
+    if doc.get("source") != "run":
+        errs.append(f"local index source mismatch: {doc.get('source')}")
+    if doc.get("run_id") != expected_run_id:
+        errs.append(f"local index run_id mismatch: {doc.get('run_id')}")
+    if doc.get("package_names") != PKG_NAMES:
+        errs.append(f"local index package_names mismatch: {doc.get('package_names')!r}")
+    for legacy_key in ("confirmed", "pending", "complete", "backups"):
+        if legacy_key in doc:
+            errs.append(f"local index contains legacy field: {legacy_key}")
     bdir = fx["dest"] / expected_run_id
     listed: dict[str, tuple[int, str]] = {}
-    for p in conf.get("packages") or []:
+    for p in doc.get("packages") or []:
         for f in p.get("files") or []:
             fname = f["name"]
             if fname in listed:
@@ -1200,60 +1183,69 @@ def case_prune_uncertain_receipt_keeps_failed() -> dict:
         return make_row("prune-uncertain-receipt-keeps-failed", "-", 1, not errs, "; ".join(errs) or "ok")
 
 
-def case_kill_after_rename_before_confirmed_blocks_shrink() -> dict:
-    with tempfile.TemporaryDirectory(prefix="dr-pendsh-", dir=_internal_temp_base()) as td:
+def case_first_upgrade_fail_keeps_baseline() -> dict:
+    with tempfile.TemporaryDirectory(prefix="dr-fupg-", dir=_internal_temp_base()) as td:
         fx = make_fixture(Path(os.path.realpath(td)))
         data_bin = fx["src"] / "資料/nested/data.bin"
         data_bin.write_bytes(b"s" * 100)
-        cfg = write_cfg(fx, keep_backups=None)
+        fx["files"]["資料/nested/data.bin"] = b"s" * 100
+        cfg = write_cfg(fx, keep_backups=None, dest_list_timeout_sec=0.3)
         r1 = run_cli(cfg, "2026-12-20T09:00:00+08:00", fx, timeout=30)
         if r1.returncode != 0:
-            return make_row("kill-after-rename-before-confirmed-blocks-shrink", "-", 1, False, f"run1 failed: {r1.stderr[:120]}")
-        # Grow source to 5000B, kill after rename to final_dir and before promoting pending -> confirmed
-        data_bin.write_bytes(b"L" * 5000)
-        hit_out = fx["root"] / "pend-hit.json"
-        ctrl = {
-            "mode": "kill_after_rename_before_confirmed",
+            return make_row("first-upgrade-fail-keeps-baseline", "-", 1, False, f"run1 failed: {r1.stderr[:120]}")
+        idx_day1 = json.loads(fx["index"].read_text(encoding="utf-8"))
+        day1_bytes = next(p["source_bytes"] for p in idx_day1["packages"] if p["name"] == "data-pkg")
+        # Simulate first upgrade: only valid last.json remains
+        fx["index"].unlink()
+        # Day 2: slight drop (85B) fails post-rename upload -> .index.json seeded from last.json (day1_bytes)
+        data_bin.write_bytes(b"s" * 85)
+        proc2, timed2 = run_harness({
+            "mode": "fail_post_rename_upload",
             "script": str(SCRIPT),
             "cfg": str(cfg),
             "dest": str(fx["dest"]),
-            "now": BASE_TIME,
-            "run_id": BASE_RUN_ID,
-            "hit_out": str(hit_out),
-            "ignore_paths": [str(hit_out)],
-        }
-        proc, timed = run_harness(ctrl, fx, timeout=20)
+            "now": "2026-12-21T09:00:00+08:00",
+            "fail_prefix": "2026-12-21-090000/",
+        }, fx, timeout=30)
         errs: list[str] = []
-        if timed or proc is None or proc.returncode != -signal.SIGKILL:
-            return make_row("kill-after-rename-before-confirmed-blocks-shrink", "promote confirmed", 1, False, f"expected SIGKILL, got timed={timed} rc={None if proc is None else proc.returncode}")
-        if not hit_out.is_file():
-            errs.append("kill hit marker missing")
-        idx_mid = json.loads(fx["index"].read_text(encoding="utf-8")) if fx["index"].is_file() else {}
-        conf_mid = idx_mid.get("confirmed") or {}
-        if conf_mid.get("source") != "local_index" or not any(p.get("name") == "data-pkg" and p.get("source_bytes", 0) < 1000 for p in conf_mid.get("packages") or []):
-            errs.append(f"unexpected confirmed slot after kill: {conf_mid}")
-        if (idx_mid.get("pending") or {}).get("run_id") != BASE_RUN_ID:
-            errs.append(f"unexpected pending slot after kill: {idx_mid.get('pending')}")
-        # Shrink source back to 100B -> MUST be blocked by pending (5000B)
+        if timed2 or proc2 is None or proc2.returncode != 1:
+            return make_row("first-upgrade-fail-keeps-baseline", "post-rename upload fail", 2, False, f"expected rc=1, got timed={timed2} rc={None if proc2 is None else proc2.returncode}")
+        if not (fx["dest"] / "2026-12-21-090000-FAILED").is_dir():
+            errs.append("day2 failed dir missing")
+        idx2 = json.loads(fx["index"].read_text(encoding="utf-8")) if fx["index"].is_file() else {}
+        if idx2.get("version") != 4 or idx2.get("source") != "last_receipt":
+            errs.append(f"unexpected seeded index after day2: {idx2}")
+        else:
+            d2_bytes = next((p.get("source_bytes") for p in idx2.get("packages") or [] if p.get("name") == "data-pkg"), None)
+            if d2_bytes != day1_bytes:
+                errs.append(f"seeded source_bytes mismatch: got {d2_bytes} want {day1_bytes}")
+            if any("files" in p for p in idx2.get("packages") or []):
+                errs.append("seeded index unexpectedly contains files")
+        # Day 3: back to 100B with cloud listing hang -> MUST pass using seeded .index.json
         data_bin.write_bytes(b"s" * 100)
-        r3 = run_cli(cfg, "2026-12-27T09:05:00+08:00", fx, timeout=30)
-        rec3 = json.loads(fx["receipt"].read_text(encoding="utf-8")) if fx["receipt"].is_file() else {}
-        if r3.returncode == 0 or rec3.get("ok") is not False:
-            errs.append(f"shrunk run unexpectedly passed: rc={r3.returncode}")
+        proc3, timed3 = run_harness({
+            "mode": "dest_hang",
+            "script": str(SCRIPT),
+            "cfg": str(cfg),
+            "dest": str(fx["dest"]),
+            "now": "2026-12-22T09:00:00+08:00",
+        }, fx, timeout=30)
+        if timed3 or proc3 is None or proc3.returncode != 0:
+            errs.append(f"day3 original size with hang failed: timed={timed3} rc={None if proc3 is None else proc3.returncode}")
         else:
-            pkg_errs = " ".join(str(p.get("error", "")) for p in rec3.get("packages") or [])
+            errs.extend(verify_restore(fx["dest"] / "2026-12-22-090000", fx))
+            errs.extend(_verify_minimal_index(fx, "2026-12-22-090000"))
+        # Day 4: shrink to 50B -> MUST be blocked
+        data_bin.write_bytes(b"s" * 50)
+        r4 = run_cli(cfg, "2026-12-23T09:00:00+08:00", fx, timeout=30)
+        rec4 = json.loads(fx["receipt"].read_text(encoding="utf-8")) if fx["receipt"].is_file() else {}
+        if r4.returncode == 0 or rec4.get("ok") is not False:
+            errs.append(f"day4 shrunk run unexpectedly passed: rc={r4.returncode}")
+        else:
+            pkg_errs = " ".join(str(p.get("error", "")) for p in rec4.get("packages") or [])
             if "shrunk" not in pkg_errs:
-                errs.append(f"expected shrink error, got: {pkg_errs!r}")
-        # Restore 5000B -> recovery run succeeds and clears pending
-        data_bin.write_bytes(b"L" * 5000)
-        fx["files"]["資料/nested/data.bin"] = b"L" * 5000
-        r4 = run_cli(cfg, "2026-12-27T09:10:00+08:00", fx, timeout=30)
-        if r4.returncode != 0:
-            errs.append(f"recovery run failed: {r4.stderr[:120]}")
-        else:
-            errs.extend(verify_restore(fx["dest"] / "2026-12-27-091000", fx))
-            errs.extend(_verify_minimal_index(fx, "2026-12-27-091000"))
-        return make_row("kill-after-rename-before-confirmed-blocks-shrink", "promote confirmed", 3, not errs, "; ".join(errs) or "ok")
+                errs.append(f"expected shrink error on day4, got: {pkg_errs!r}")
+        return make_row("first-upgrade-fail-keeps-baseline", "post-rename upload fail", 4, not errs, "; ".join(errs) or "ok")
 
 
 def case_post_success_receipt_rewrite_eio() -> dict:
@@ -1417,8 +1409,8 @@ def main(argv: list[str] | None = None) -> int:
     if want("prune-uncertain-receipt-keeps-failed"):
         rows.append(case_prune_uncertain_receipt_keeps_failed())
 
-    if want("kill-after-rename-before-confirmed-blocks-shrink"):
-        rows.append(case_kill_after_rename_before_confirmed_blocks_shrink())
+    if want("first-upgrade-fail-keeps-baseline"):
+        rows.append(case_first_upgrade_fail_keeps_baseline())
 
     if want("post-success-receipt-rewrite-eio"):
         rows.append(case_post_success_receipt_rewrite_eio())
