@@ -2350,37 +2350,45 @@ def _unlink_prep_tx(tx_path: Path) -> tuple[bool, str]:
     return True, "ok"
 
 
-def _try_cleanup_prep_tx(cd_root: Path, repo_entry: dict, comp_id: str, runtime_root: Path, cur_link: Path, prev_sha: str | None, prev_release_dir: Path | None) -> None:
+def _try_cleanup_prep_tx(cd_root: Path, repo_entry: dict, comp_id: str, runtime_root: Path, cur_link: Path, prev_sha: str | None, prev_release_dir: Path | None, blocked_shas: dict) -> tuple[str, str | None]:
     tx_path = _prep_tx_path(cd_root, repo_entry, comp_id)
-    if tx_path.parent.is_symlink() or tx_path.is_symlink():
-        return
-    try:
-        doc = load_json_object(tx_path)
-    except (FileNotFoundError, CdError, OSError, UnicodeDecodeError, ValueError):
-        return
+    if tx_path.parent.is_symlink() or tx_path.is_symlink(): return "REFUSED", None
+    try: doc = load_json_object(tx_path)
+    except FileNotFoundError: return "NONE", None
+    except CdError as exc: return ("NONE" if exc.code == "MISSING_FILE" else "REFUSED"), None
+    except (OSError, UnicodeDecodeError, ValueError): return "REFUSED", None
     entry_id = repo_entry.get("id") if isinstance(repo_entry.get("id"), str) and repo_entry.get("id") else None
     tx_sha, tx_prev, tx_stg = doc.get("sha"), doc.get("prev_sha"), doc.get("staging_name")
+    tx_sha_opt = tx_sha if (isinstance(tx_sha, str) and SHA40_RE.fullmatch(tx_sha)) else None
     if (
-        doc.get("schema") != "jcv.cd-prepare-tx/v1" or doc.get("repo") != repo_entry["repo"]
-        or doc.get("registry_id") != entry_id or doc.get("component") != comp_id
-        or not isinstance(tx_sha, str) or not SHA40_RE.fullmatch(tx_sha)
-        or not (tx_prev is None or (isinstance(tx_prev, str) and SHA40_RE.fullmatch(tx_prev)))
-        or tx_prev != prev_sha
-        or not isinstance(tx_stg, str) or not re.fullmatch(rf"{re.escape(comp_id)}-{re.escape(tx_sha[:12])}-[0-9a-f]{{8}}", tx_stg)
+        doc.get("schema") != "jcv.cd-prepare-tx/v1" or doc.get("repo") != repo_entry["repo"] or doc.get("registry_id") != entry_id
+        or doc.get("component") != comp_id or tx_sha_opt is None or tx_sha_opt in blocked_shas
+        or not (tx_prev is None or (isinstance(tx_prev, str) and SHA40_RE.fullmatch(tx_prev))) or tx_prev != prev_sha
+        or not isinstance(tx_stg, str) or not re.fullmatch(rf"{re.escape(comp_id)}-{re.escape(tx_sha_opt[:12])}-[0-9a-f]{{8}}", tx_stg)
         or not isinstance(doc.get("started_at_utc"), str) or not doc.get("started_at_utc")
     ):
-        return
-    releases_dir, tx_rel_dir, stg_parent, tx_stg_dir = runtime_root / "releases", runtime_root / "releases" / tx_sha, cd_root / "staging", cd_root / "staging" / tx_stg
-    if any(p.is_symlink() for p in (runtime_root, releases_dir, tx_rel_dir, stg_parent, tx_stg_dir)):
-        return
+        return "REFUSED", tx_sha_opt
+    releases_dir, tx_rel_dir, stg_parent, tx_stg_dir = runtime_root / "releases", runtime_root / "releases" / tx_sha_opt, cd_root / "staging", cd_root / "staging" / tx_stg
+    old_rel_dir = stg_parent / f"{tx_stg}.old-release"
+    if any(p.is_symlink() for p in (runtime_root, releases_dir, tx_rel_dir, stg_parent, tx_stg_dir, old_rel_dir)): return "REFUSED", tx_sha_opt
     def _cur_is_prev() -> bool:
         lk, ls, _ = _inspect_live_current(runtime_root)
         return (tx_prev is None and lk == "ABSENT") or (tx_prev is not None and lk == "SHA" and ls == tx_prev)
-    if not _cur_is_prev() or not _cleanup_release_dir(tx_rel_dir, cur_link, prev_release_dir)[0]:
-        return
-    if not _cur_is_prev() or not _cleanup_staging_dir(tx_stg_dir)[0]:
-        return
-    _unlink_prep_tx(tx_path)
+    if not _cur_is_prev(): return "REFUSED", tx_sha_opt
+    if tx_rel_dir.exists():
+        if old_rel_dir.exists() or (prev_release_dir is not None and (prev_release_dir.exists() or prev_release_dir.is_symlink()) and os.path.realpath(prev_release_dir) == os.path.realpath(tx_rel_dir)): return "REFUSED", tx_sha_opt
+        try: stg_parent.mkdir(parents=True, exist_ok=True, mode=0o755); os.rename(str(tx_rel_dir), str(old_rel_dir))
+        except OSError: return "REFUSED", tx_sha_opt
+        if not _cur_is_prev():
+            try: os.rename(str(old_rel_dir), str(tx_rel_dir))
+            except OSError: pass
+            return "REFUSED", tx_sha_opt
+        if not _cleanup_release_dir(old_rel_dir, cur_link, prev_release_dir)[0]: return "REFUSED", tx_sha_opt
+    elif old_rel_dir.exists() and (not _cur_is_prev() or not _cleanup_release_dir(old_rel_dir, cur_link, prev_release_dir)[0]):
+        return "REFUSED", tx_sha_opt
+    if not _cur_is_prev() or not _cleanup_staging_dir(tx_stg_dir)[0] or not _unlink_prep_tx(tx_path)[0]:
+        return "REFUSED", tx_sha_opt
+    return "CLEANED", tx_sha_opt
 
 
 def _known_repo_blackout_windows(mirror_dir: Path, repo_state: dict, sha: str | None) -> list[dict]:
@@ -3328,8 +3336,7 @@ def _deploy_component(
             "mutated": False,
         }
 
-    if not dry_run:
-        _try_cleanup_prep_tx(cd_root, repo_entry, comp_id, runtime_root, cur_link, prev_sha, prev_release_dir)
+    tx_status, old_tx_sha = ("NONE", None) if dry_run else _try_cleanup_prep_tx(cd_root, repo_entry, comp_id, runtime_root, cur_link, prev_sha, prev_release_dir, state["repos"].get(repo_key, {}).get("blocked_shas", {}))
 
     if release_dir.exists() or release_dir.is_symlink():
         detail_msg = f"不可變目錄已存在，拒絕覆寫：{release_dir}"
@@ -3693,6 +3700,10 @@ def _deploy_component(
         try:
             if (cd_root / "staging").is_symlink() or (runtime_root / "releases").is_symlink():
                 raise OSError("staging or releases parent is a symlink")
+            if tx_status == "REFUSED" and old_tx_sha != sha:
+                stale_p = prep_tx_path.with_name(f"{prep_tx_path.name}.stale-{old_tx_sha[:12] if (isinstance(old_tx_sha, str) and SHA40_RE.fullmatch(old_tx_sha)) else 'bad'}")
+                if prep_tx_path.parent.is_symlink() or prep_tx_path.is_symlink() or stale_p.is_symlink(): raise OSError(f"tx or stale path is a symlink: {prep_tx_path}")
+                os.replace(str(prep_tx_path), str(stale_p))
             _write_prep_tx(prep_tx_path, {
                 "schema": "jcv.cd-prepare-tx/v1", "repo": repo, "registry_id": entry_id, "component": comp_id,
                 "sha": sha, "prev_sha": prev_sha, "staging_name": staging_root.name, "started_at_utc": format_iso_utc(now_utc),

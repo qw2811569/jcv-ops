@@ -116,7 +116,7 @@ def _child_main(args: argparse.Namespace) -> int:
         if p is not None:
             ignore_paths.add(str(p))
             ignore_paths.add(os.path.realpath(str(p)))
-    state = {"count": 0, "armed": False, "killed": False, "records": [], "in_hook": False}
+    state = {"count": 0, "armed": False, "killed": False, "records": [], "in_hook": False, "extract_files": set()}
 
     def _kill_group(idx: int, event: str, label: str, full_target: str, argv_list: list[str] | None = None) -> None:
         if state["killed"]:
@@ -158,6 +158,12 @@ def _child_main(args: argparse.Namespace) -> int:
                 _kill_group(idx, event, label, full_t, argv_list)
             if kill_rule == "prepare-done-pre-activate" and event == "os.remove" and "/_cd/tx/" in full_t.replace("\\", "/") and full_t.endswith(".json"):
                 _kill_group(idx, event, label, full_t, argv_list)
+            if kill_rule == "extract-mid" and event == "open" and _is_write_open_event(ev_args):
+                p_norm = full_t.replace("\\", "/")
+                if "/_cd/staging/" in p_norm and "/source/" in p_norm:
+                    state["extract_files"].add(p_norm)
+                    if len(state["extract_files"]) >= 2:
+                        _kill_group(idx, event, label, full_t, argv_list)
             if kill_rule and event == "subprocess.Popen" and argv_list is not None:
                 is_two_svc = any(x.endswith("two_svc.py") for x in argv_list)
                 if kill_rule == "export-mid" and "-I" in argv_list and "_export_worker" in " ".join(argv_list):
@@ -186,6 +192,20 @@ def _child_main(args: argparse.Namespace) -> int:
                 _kill_group(state["count"], "dispatch_telegram.after", "telegram", "telegram")
             return ok, status
         cd.dispatch_telegram = _kill_after_tg
+    if kill_rule == "extract-mid":
+        cd.export_clean_source = lambda m, s, d, timeout=None: cd._export_tree(Path(m), s, Path(d), int(timeout or 60))
+    if args.switch_after_old_release_rename:
+        orig_rename = cd.os.rename
+        sw_target = Path(args.switch_after_old_release_rename)
+        sw_link = sw_target.parent.parent / "current"
+        sw_done = {"done": False}
+        def _rename_then_switch(src, dst, *ra, **rkw):
+            res = orig_rename(src, dst, *ra, **rkw)
+            if not sw_done["done"] and str(dst).endswith(".old-release"):
+                sw_done["done"] = True
+                cd.atomic_symlink(sw_target, sw_link)
+            return res
+        cd.os.rename = _rename_then_switch
     if args.fail_tx_unlink:
         orig_unlink = Path.unlink
         def _deny_tx_unlink(self_p: Path, missing_ok: bool = False):
@@ -328,7 +348,7 @@ def _add_repo_b(tmp_root: Path, api: tcp.FakeApiState, h_a: tcp.CdHarness, two_s
     return _write_registry(h_a), rt_b, v1_b
 
 
-def _run_child(reg_path: Path, now_dt: datetime | None, *, root_prefix: Path, trace_path: Path | None = None, kill_at: int | None = None, kill_rule: str | None = None, kill_log: Path | None = None, fail_tx_unlink: bool = False) -> tuple[int, dict | None, str]:
+def _run_child(reg_path: Path, now_dt: datetime | None, *, root_prefix: Path, trace_path: Path | None = None, kill_at: int | None = None, kill_rule: str | None = None, kill_log: Path | None = None, fail_tx_unlink: bool = False, switch_after_old_release_rename: Path | None = None) -> tuple[int, dict | None, str]:
     cmd = [sys.executable, "-I", "-B", str(Path(__file__).resolve()), "--_child", "--registry", str(reg_path), "--root-prefix", str(root_prefix)]
     if now_dt is not None:
         cmd.extend(["--now", _format_iso(now_dt)])
@@ -342,6 +362,8 @@ def _run_child(reg_path: Path, now_dt: datetime | None, *, root_prefix: Path, tr
         cmd.extend(["--kill-log", str(kill_log)])
     if fail_tx_unlink:
         cmd.append("--fail-tx-unlink")
+    if switch_after_old_release_rename is not None:
+        cmd.extend(["--switch-after-old-release-rename", str(switch_after_old_release_rename)])
     env = dict(os.environ)
     if not env.get("TMPDIR") or env["TMPDIR"].startswith("/Volumes/"):
         env["TMPDIR"] = "/tmp"
@@ -597,9 +619,9 @@ def _verify_wait_human(tmp_root: Path, api: tcp.FakeApiState, h: tcp.CdHarness, 
         if not rels_at_kill.issubset(_list_releases(h.runtime_root)): issues.append(f"r{r_i+1} deleted releases")
     if len(_repo_tg_calls(api, "看板")) > 1:
         issues.append(f"wait_human tg={len(_repo_tg_calls(api, '看板'))} > 1")
-    # Also push v3 and verify it remains safely stopped when current already moved off v1
+    # Also push v3 and verify strict behavior in both cases (R4 minor 1)
     api.telegram_calls.clear()
-    h.commit_and_push({"app/ver.txt": "3"}, message="feat: v3")
+    v3 = h.commit_and_push({"app/ver.txt": "3"}, message="feat: v3")
     for r_i in range(2):
         _run_child(reg_b, t_after + timedelta(minutes=20 + 5 * r_i), root_prefix=tmp_root)
         cur_now = cur_link.resolve().name if (cur_link.is_symlink() and cur_link.exists()) else "NONE"
@@ -607,8 +629,14 @@ def _verify_wait_human(tmp_root: Path, api: tcp.FakeApiState, h: tcp.CdHarness, 
             if cur_now != cur_at_kill: issues.append(f"v3 r{r_i+1} switched {cur_at_kill[:12]}->{cur_now[:12]}")
             if _read_restarts(h.runtime_root) != restarts_at_kill: issues.append(f"v3 r{r_i+1} restarted svc-main")
         if not rels_at_kill.issubset(_list_releases(h.runtime_root)): issues.append(f"v3 r{r_i+1} deleted releases")
-    if cur_at_kill != v1 and len(_repo_tg_calls(api, "看板")) > 1:
-        issues.append(f"v3 tg={len(_repo_tg_calls(api, '看板'))} > 1")
+    if cur_at_kill != v1:
+        if len(_repo_tg_calls(api, "看板")) > 1: issues.append(f"v3 tg={len(_repo_tg_calls(api, '看板'))} > 1")
+    else:
+        cur_final = cur_link.resolve().name if (cur_link.is_symlink() and cur_link.exists()) else "NONE"
+        new_restarts = _read_restarts(h.runtime_root)[len(restarts_at_kill):]
+        if cur_final != v3: issues.append(f"v3 cur={cur_final[:12]} exp={v3[:12]}")
+        if new_restarts != [f"activate-a {v3}", f"activate-b {v3}"]: issues.append(f"v3 restarts={new_restarts}")
+        if len(_repo_tg_calls(api, "看板")) != 1: issues.append(f"v3 tg={len(_repo_tg_calls(api, '看板'))} exp=1")
     return issues
 
 
@@ -845,6 +873,108 @@ def _cell_notify_kill(kind: str, golden: dict) -> dict:
             srv.shutdown(); srv.server_close()
 
 
+def _cell_extract_mid(golden: dict) -> dict:
+    with tempfile.TemporaryDirectory(prefix="cd-drill-ext-") as d:
+        tmp_root = Path(d)
+        api, srv, h, _ts, reg_path, v1, cs = _setup_v1_harness(tmp_root)
+        try:
+            v2 = h.commit_and_push({"app/ver.txt": "2", "app/extra_a.txt": "aaa", "app/extra_b.txt": "bbb"}, message="feat: v2 ext")
+            t0, klog = SAFE_NOW + timedelta(minutes=5), tmp_root / "kill.json"
+            rc1, _, _ = _run_child(reg_path, t0, root_prefix=tmp_root, kill_rule="extract-mid", kill_log=klog)
+            issues = _verify_kill(rc1, klog, exp_event="open", exp_substr="/source/")
+            stg_files = [p for p in (h.cd_root / "staging").rglob("*") if p.is_file() and "/source/" in str(p).replace("\\", "/")]
+            if not stg_files:
+                issues.append("no partial extracted file on disk")
+            _, p1, _ = _run_child(reg_path, t0 + timedelta(minutes=5), root_prefix=tmp_root)
+            if _repo_status(p1) != "DEPLOYED": issues.append(f"r1={_repo_status(p1)}")
+            issues.extend(_check_deploy_invariants(h, api, tmp_root, golden, v2, v1_sha=v1, cs=cs, check_golden_state=False))
+            return _row("extract-mid", "砍掉再跑", "解壓途中(已有部分檔案)", "過" if not issues else "沒過", f"ok ({len(stg_files)} partial -> DEPLOYED)" if not issues else "; ".join(issues))
+        finally:
+            srv.shutdown(); srv.server_close()
+
+
+def _cell_rename_race_manual_switch() -> dict:
+    with tempfile.TemporaryDirectory(prefix="cd-drill-rrace-") as d:
+        tmp_root = Path(d)
+        api, srv, h, _ts, reg_path, v1, _cs = _setup_v1_harness(tmp_root, two_step_prepare=True)
+        try:
+            v2 = h.commit_and_push({"app/ver.txt": "2"}, message="feat: v2")
+            t0, klog = SAFE_NOW + timedelta(minutes=5), tmp_root / "kill.json"
+            rc1, _, _ = _run_child(reg_path, t0, root_prefix=tmp_root, kill_rule="prepare-mid", kill_log=klog)
+            issues = _verify_kill(rc1, klog, exp_event="subprocess.Popen", exp_substr="prepare-b")
+            v2_dir = h.runtime_root / "releases" / v2
+            rb = _read_restarts(h.runtime_root)
+            _, p1, _ = _run_child(reg_path, t0 + timedelta(minutes=5), root_prefix=tmp_root, switch_after_old_release_rename=v2_dir)
+            if _repo_status(p1) != "RELEASE_EXISTS_REFUSED": issues.append(f"r1={_repo_status(p1)} exp=RELEASE_EXISTS_REFUSED")
+            if not v2_dir.is_dir(): issues.append("v2 dir not restored")
+            cur = h.runtime_root / "current"
+            if not cur.is_symlink() or not cur.exists() or cur.resolve() != v2_dir.resolve(): issues.append("current broken or wrong")
+            if any(p.name.endswith(".old-release") for p in (h.cd_root / "staging").iterdir()): issues.append(".old-release left behind")
+            if _read_restarts(h.runtime_root) != rb: issues.append("restarted during race")
+            return _row("rename-race-manual-switch", "砍掉再跑", "移走之後人工切到那一版", "過" if not issues else "沒過", "ok (restored v2, current healthy)" if not issues else "; ".join(issues))
+        finally:
+            srv.shutdown(); srv.server_close()
+
+
+def _cell_old_sha_in_blocked_shas(golden: dict) -> dict:
+    with tempfile.TemporaryDirectory(prefix="cd-drill-blk-") as d:
+        tmp_root = Path(d)
+        api, srv, h, _ts, reg_path, v1, cs = _setup_v1_harness(tmp_root, two_step_prepare=True)
+        try:
+            v2 = h.commit_and_push({"app/ver.txt": "2"}, message="feat: v2")
+            t0, klog = SAFE_NOW + timedelta(minutes=5), tmp_root / "kill.json"
+            rc1, _, _ = _run_child(reg_path, t0, root_prefix=tmp_root, kill_rule="prepare-mid", kill_log=klog)
+            issues = _verify_kill(rc1, klog, exp_event="subprocess.Popen", exp_substr="prepare-b")
+            st = json.loads((h.cd_root / "state.json").read_text(encoding="utf-8"))
+            st["repos"]["qw2811569/demo"].setdefault("blocked_shas", {})[v2] = {"reason": "old engine", "at_utc": _format_iso(t0)}
+            cd.atomic_write_json(h.cd_root / "state.json", st, mode=0o600)
+            v3 = h.commit_and_push({"app/ver.txt": "3"}, message="feat: v3")
+            _, p1, _ = _run_child(reg_path, t0 + timedelta(minutes=5), root_prefix=tmp_root)
+            if _repo_status(p1) != "DEPLOYED" or p1["repos"][0].get("sha") != v3: issues.append(f"r1={_repo_status(p1)}")
+            if not (h.runtime_root / "releases" / v2).is_dir(): issues.append("blocked v2 deleted")
+            if not (h.cd_root / "tx" / f"{_PREP_TX_NAME}.stale-{v2[:12]}").is_file(): issues.append("missing .stale-<v2>")
+            if (h.cd_root / "tx" / _PREP_TX_NAME).exists(): issues.append("active prep_tx left")
+            if (h.cd_root / "maintenance" / "svc-main.json").exists(): issues.append("maintenance left")
+            if (h.runtime_root / "current").resolve().name != v3 or _read_ver(h.runtime_root, "svc_a.ver") != v3 or _read_ver(h.runtime_root, "svc_b.ver") != v3: issues.append("v3 not live")
+            issues.extend(_check_receipt(h.cd_root, exp_sha=v3, exp_prev=v1, exp_outcomes=("DEPLOYED",)))
+            if _dup_telegram_count(api) > 0: issues.append(f"dup tg={_dup_telegram_count(api)}")
+            if any(p.name.startswith(f"svc-main-{v3[:12]}-") for p in (h.cd_root / "staging").iterdir()): issues.append("v3 staging left")
+            return _row("old-sha-in-blocked-shas", "砍掉再跑", "舊 sha 在 blocked_shas", "過" if not issues else "沒過", "ok (kept v2, moved tx to .stale-, DEPLOYED v3)" if not issues else "; ".join(issues))
+        finally:
+            srv.shutdown(); srv.server_close()
+
+
+def _cell_refused_then_push_v3_stale_tx(golden: dict) -> dict:
+    with tempfile.TemporaryDirectory(prefix="cd-drill-rsv3-") as d:
+        tmp_root = Path(d)
+        api, srv, h, _ts, reg_path, v1, cs = _setup_v1_harness(tmp_root, two_step_prepare=True)
+        v2_dir = None
+        try:
+            v2 = h.commit_and_push({"app/ver.txt": "2"}, message="feat: v2")
+            t0, klog = SAFE_NOW + timedelta(minutes=5), tmp_root / "kill.json"
+            rc1, _, _ = _run_child(reg_path, t0, root_prefix=tmp_root, kill_rule="prepare-mid", kill_log=klog)
+            issues = _verify_kill(rc1, klog, exp_event="subprocess.Popen", exp_substr="prepare-b")
+            v2_dir = h.runtime_root / "releases" / v2
+            if (v2_dir / "app").is_dir(): os.chmod(str(v2_dir / "app"), 0o555)
+            os.chmod(str(v2_dir), 0o555)
+            _, p1, _ = _run_child(reg_path, t0 + timedelta(minutes=5), root_prefix=tmp_root)
+            if _repo_status(p1) not in ("RELEASE_EXISTS_REFUSED", "STAGING_CLEANUP_FAILED"): issues.append(f"r1={_repo_status(p1)}")
+            if not (h.cd_root / "tx" / _PREP_TX_NAME).is_file(): issues.append("prep_tx lost on refusal")
+            v3 = h.commit_and_push({"app/ver.txt": "3"}, message="feat: v3")
+            _, p2, _ = _run_child(reg_path, t0 + timedelta(minutes=10), root_prefix=tmp_root)
+            if _repo_status(p2) != "DEPLOYED" or p2["repos"][0].get("sha") != v3: issues.append(f"r2={_repo_status(p2)}")
+            if not (h.cd_root / "tx" / f"{_PREP_TX_NAME}.stale-{v2[:12]}").is_file(): issues.append("missing .stale-<v2>")
+            return _row("refused-then-push-v3-stale-tx", "砍掉再跑", "拒絕之後推 v3", "過" if not issues else "沒過", "ok (DEPLOYED v3, old tx in .stale-)" if not issues else "; ".join(issues))
+        finally:
+            for base in (h.runtime_root / "releases", h.cd_root / "staging"):
+                if base.is_dir():
+                    for r, ds, _fs in os.walk(str(base), followlinks=False):
+                        try: os.chmod(r, 0o700)
+                        except OSError: pass
+                        ds[:] = [x for x in ds if not os.path.islink(os.path.join(r, x))]
+            srv.shutdown(); srv.server_close()
+
+
 def _cell_mirror_init_killed() -> dict:
     with tempfile.TemporaryDirectory(prefix="cd-drill-mir-") as d:
         tmp_root = Path(d)
@@ -891,6 +1021,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--kill-log", help=argparse.SUPPRESS)
     parser.add_argument("--root-prefix", help=argparse.SUPPRESS)
     parser.add_argument("--fail-tx-unlink", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--switch-after-old-release-rename", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     _ensure_internal_tmpdir()
     if args._child:
@@ -923,6 +1054,10 @@ def main(argv: list[str] | None = None) -> int:
         ("notify-before-send", "送通知前(pending已存)", lambda: _cell_notify_kill("notify-before-send", golden)),
         ("notify-after-send", "通知已送、還沒記下來", lambda: _cell_notify_kill("notify-after-send", golden)),
         ("mirror-init-killed", "建 mirror 資料夾後 git init 前", _cell_mirror_init_killed),
+        ("extract-mid", "解壓途中(已有部分檔案)", lambda: _cell_extract_mid(golden)),
+        ("rename-race-manual-switch", "移走之後人工切到那一版", _cell_rename_race_manual_switch),
+        ("old-sha-in-blocked-shas", "舊 sha 在 blocked_shas", lambda: _cell_old_sha_in_blocked_shas(golden)),
+        ("refused-then-push-v3-stale-tx", "拒絕之後推 v3", lambda: _cell_refused_then_push_v3_stale_tx(golden)),
     ]
     for cid, lbl, fn in explicit:
         if _match_only(cid, lbl, args.only):
