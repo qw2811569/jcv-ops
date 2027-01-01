@@ -511,9 +511,15 @@ def find_post_push_events(events: list[dict]) -> list[dict]:
                 d = e["detail"]
                 if (e["event"] == "subprocess.Popen" and "update-ref" in d) or ("receipts" in d):
                     selected.append(e)
+    run_push_popen_idx = None
+    for e in events:
+        if e["stage"] == "run" and e["event"] == "subprocess.Popen" and "sandbox-exec push" in e["detail"]:
+            run_push_popen_idx = e["idx"]
+            break
     for e in events:
         if e["stage"] == "run" and "last-run.json" in e["detail"]:
-            selected.append(e)
+            if run_push_popen_idx is None or e["idx"] > run_push_popen_idx:
+                selected.append(e)
     return selected
 
 

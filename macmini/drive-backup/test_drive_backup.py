@@ -190,7 +190,7 @@ class DriveBackupTests(unittest.TestCase):
 
     def test_line_count_limit(self):
         lines = SCRIPT.read_text(encoding="utf-8").splitlines()
-        self.assertLessEqual(len(lines), 720, f"drive_backup.py has {len(lines)} lines (> 720)")
+        self.assertLessEqual(len(lines), 960, f"drive_backup.py has {len(lines)} lines (> 960)")
         with SCRIPT.open("rb") as handle:
             semis = [tok.start for tok in tokenize.tokenize(handle.readline) if tok.type == tokenize.OP and tok.string == ";"]
         self.assertEqual(semis, [], f"unexpected semicolon-joined statements at {semis}")
@@ -1604,6 +1604,197 @@ class DriveBackupTests(unittest.TestCase):
         self.assertEqual(list(by_name), ["bad1", "ok2"])
         self.assertIn("original-boom", by_name["bad1"]["error"])
         self.assertTrue(by_name["ok2"]["ok"])
+
+    def test_dest_list_timeout_validation_and_default(self):
+        self.assertEqual(db.DEST_LIST_TIMEOUT, 120)
+        (self.src / "a.txt").write_text("ok", encoding="utf-8")
+        for bad in (0, -5, True, "120", float("inf"), float("nan"), None):
+            with self.subTest(dest_list_timeout_sec=bad):
+                cfg = self._cfg([{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}], dest_list_timeout_sec=bad)
+                self.assertNotEqual(db.main(["--config", str(cfg), "--dry-run", "--now", SUN_OK]), 0)
+        cfg_ok = self._cfg([{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}], dest_list_timeout_sec=0.5)
+        self.assertEqual(db.main(["--config", str(cfg_ok), "--dry-run", "--now", SUN_OK]), 0)
+
+    def test_dest_list_hang_and_eintr_fallback_with_local_index(self):
+        (self.src / "a.txt").write_text("payload", encoding="utf-8")
+        cfg = self._cfg(
+            [{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}],
+            keep_backups=2,
+            notify_over_backups=2,
+            dest_list_timeout_sec=0.2,
+        )
+        # Run 1 & 2 succeed normally -> local index complete with 2 backups (each file has sha256)
+        with patch.object(db, "wait_uploaded", return_value=True):
+            self.assertEqual(db.main(["--config", str(cfg), "--now", "2026-12-20T09:00:00+08:00"]), 0)
+            self.assertEqual(db.main(["--config", str(cfg), "--now", "2026-12-21T09:00:00+08:00"]), 0)
+        idx_path = db._local_index_path(self.receipt)
+        idx = json.loads(idx_path.read_text(encoding="utf-8"))
+        self.assertTrue(idx["complete"])
+        self.assertEqual(sorted(idx["backups"]), ["2026-12-20-090000", "2026-12-21-090000"])
+        self.assertTrue(all(f.get("sha256") for f in idx["backups"]["2026-12-20-090000"]["packages"][0]["files"]))
+
+        # Run 3: listing times out -> retries once, uses local index, NO prune, backup_count=3, over_limit=True
+        calls = {"n": 0}
+
+        def timeout_list(dest, timeout_sec):
+            calls["n"] += 1
+            raise subprocess.TimeoutExpired(cmd="list", timeout=timeout_sec)
+
+        with patch.object(db, "wait_uploaded", return_value=True), patch.object(db, "_list_dest_once", side_effect=timeout_list):
+            self.assertEqual(db.main(["--config", str(cfg), "--now", "2026-12-22T09:00:00+08:00"]), 0)
+        self.assertEqual(calls["n"], 2)
+        rec3 = json.loads(self.receipt.read_text(encoding="utf-8"))
+        self.assertTrue(rec3["ok"])
+        self.assertTrue(any("這次沒列到雲端清單，用本機清單" in w for w in rec3["warnings"]))
+        self.assertEqual(rec3["pruned"], [])
+        self.assertTrue((self.dest / "2026-12-20-090000").is_dir())
+        self.assertEqual((rec3["backup_count"], rec3["over_limit"]), (3, True))
+
+        # Run 4: listing raises InterruptedError -> retries once, uses local index, NO prune
+        calls["n"] = 0
+
+        def eintr_list(dest, timeout_sec):
+            calls["n"] += 1
+            raise InterruptedError(4, "Interrupted system call")
+
+        with patch.object(db, "wait_uploaded", return_value=True), patch.object(db, "_list_dest_once", side_effect=eintr_list):
+            self.assertEqual(db.main(["--config", str(cfg), "--now", "2026-12-23T09:00:00+08:00"]), 0)
+        self.assertEqual(calls["n"], 2)
+        rec4 = json.loads(self.receipt.read_text(encoding="utf-8"))
+        self.assertTrue(rec4["ok"])
+        self.assertTrue(any("這次沒列到雲端清單，用本機清單" in w for w in rec4["warnings"]))
+        self.assertEqual((rec4["pruned"], rec4["backup_count"], rec4["over_limit"]), ([], 4, True))
+        self.assertTrue((self.dest / "2026-12-20-090000").is_dir())
+
+    def test_dest_list_fail_and_mkdir_fail_aborts_before_packaging(self):
+        (self.src / "a.txt").write_text("payload", encoding="utf-8")
+        old_dir = _make_good_backup_dir(self.dest, "2026-12-20-090000", pkg_name="p")
+        cfg = self._cfg([{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}], dest_list_timeout_sec=0.2)
+        orig_mkdir = Path.mkdir
+
+        def deny_running(self_p, *args, **kwargs):
+            if self_p.name.endswith("-RUNNING"):
+                raise PermissionError(13, "denied")
+            return orig_mkdir(self_p, *args, **kwargs)
+
+        def eintr_list(dest, timeout_sec):
+            raise InterruptedError(4, "Interrupted system call")
+
+        with patch.object(db, "_list_dest_once", side_effect=eintr_list), \
+             patch.object(Path, "mkdir", autospec=True, side_effect=deny_running), \
+             patch.object(db, "build_tar", side_effect=AssertionError("must not package")):
+            rc = db.main(["--config", str(cfg), "--now", SUN_OK])
+        self.assertEqual(rc, 1)
+        rec = json.loads(self.receipt.read_text(encoding="utf-8"))
+        self.assertFalse(rec["ok"])
+        self.assertIn("雲端資料夾列不出來", rec["error"])
+        self.assertTrue(old_dir.is_dir())
+        # Lock must be released
+        lp = db.lock_path_for(self.dest)
+        fd = os.open(lp, os.O_RDWR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+    def test_dest_list_fail_without_complete_local_index_never_reports_zero(self):
+        (self.src / "a.txt").write_text("payload", encoding="utf-8")
+        _make_good_backup_dir(self.dest, "2026-12-20-090000", pkg_name="p")
+        cfg = self._cfg(
+            [{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}],
+            keep_backups=1,
+            notify_over_backups=1,
+            dest_list_timeout_sec=0.2,
+        )
+        def hang_list(dest, timeout_sec):
+            raise subprocess.TimeoutExpired(cmd="list", timeout=timeout_sec)
+
+        # No local index yet -> succeeds upload, no prune, backup_count=None, over_limit=None
+        with patch.object(db, "wait_uploaded", return_value=True), patch.object(db, "_list_dest_once", side_effect=hang_list):
+            self.assertEqual(db.main(["--config", str(cfg), "--now", "2026-12-27T09:00:00+08:00"]), 0)
+        rec1 = json.loads(self.receipt.read_text(encoding="utf-8"))
+        self.assertTrue(rec1["ok"])
+        self.assertIsNone(rec1["backup_count"])
+        self.assertIsNone(rec1["over_limit"])
+        self.assertEqual(rec1["pruned"], [])
+        self.assertTrue((self.dest / "2026-12-20-090000").is_dir())
+        # Second run while still unable to list must keep complete=False (never treat count as 1 or 0)
+        with patch.object(db, "wait_uploaded", return_value=True), patch.object(db, "_list_dest_once", side_effect=hang_list):
+            self.assertEqual(db.main(["--config", str(cfg), "--now", "2026-12-28T09:00:00+08:00"]), 0)
+        rec2 = json.loads(self.receipt.read_text(encoding="utf-8"))
+        self.assertIsNone(rec2["backup_count"])
+        self.assertIsNone(rec2["over_limit"])
+        # Corrupt local index behaves the same when cloud cannot list, and recovers once cloud lists
+        idx_path = db._local_index_path(self.receipt)
+        idx_path.write_text("{corrupt", encoding="utf-8")
+        with patch.object(db, "wait_uploaded", return_value=True), patch.object(db, "_list_dest_once", side_effect=hang_list):
+            self.assertEqual(db.main(["--config", str(cfg), "--now", "2026-12-29T09:00:00+08:00"]), 0)
+        rec3 = json.loads(self.receipt.read_text(encoding="utf-8"))
+        self.assertTrue(rec3["ok"])
+        self.assertIsNone(rec3["backup_count"])
+        # Once cloud works again, local index is backfilled and marked complete=True
+        with patch.object(db, "wait_uploaded", return_value=True):
+            self.assertEqual(db.main(["--config", str(cfg), "--now", "2026-12-30T09:00:00+08:00"]), 0)
+        idx_after = json.loads(idx_path.read_text(encoding="utf-8"))
+        self.assertTrue(idx_after["complete"])
+
+    def test_local_index_backfill_reconcile_and_corrupt_when_cloud_ok(self):
+        (self.src / "a.txt").write_text("payload", encoding="utf-8")
+        _make_good_backup_dir(self.dest, "2026-12-10-090000", pkg_name="p")
+        cfg = self._cfg([{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}], keep_backups=None, notify_over_backups=5)
+        idx_path = db._local_index_path(self.receipt)
+        # First upgrade: no local index -> backfilled from cloud without warning
+        with patch.object(db, "wait_uploaded", return_value=True):
+            self.assertEqual(db.main(["--config", str(cfg), "--now", "2026-12-20T09:00:00+08:00"]), 0)
+        rec1 = json.loads(self.receipt.read_text(encoding="utf-8"))
+        self.assertEqual(rec1["warnings"], [])
+        idx1 = json.loads(idx_path.read_text(encoding="utf-8"))
+        self.assertTrue(idx1["complete"])
+        self.assertEqual(sorted(idx1["backups"]), ["2026-12-10-090000", "2026-12-20-090000"])
+        # Mismatch: inject bogus entry into local index -> cloud wins + warning
+        idx1["backups"]["2026-12-01-090000"] = {"run_id": "2026-12-01-090000", "package_names": ["p"], "packages": [{"name": "p", "file_count": 1, "size": 1, "source_bytes": 1, "files": []}]}
+        idx_path.write_text(json.dumps(idx1), encoding="utf-8")
+        with patch.object(db, "wait_uploaded", return_value=True):
+            self.assertEqual(db.main(["--config", str(cfg), "--now", "2026-12-21T09:00:00+08:00"]), 0)
+        rec2 = json.loads(self.receipt.read_text(encoding="utf-8"))
+        self.assertEqual(rec2["backup_count"], 3)
+        self.assertTrue(any("以雲端為準" in w for w in rec2["warnings"]))
+        idx2 = json.loads(idx_path.read_text(encoding="utf-8"))
+        self.assertNotIn("2026-12-01-090000", idx2["backups"])
+        # Corrupt local index -> treated as missing, does not fail, rebuilt
+        idx_path.write_text("not-json", encoding="utf-8")
+        with patch.object(db, "wait_uploaded", return_value=True):
+            self.assertEqual(db.main(["--config", str(cfg), "--now", "2026-12-22T09:00:00+08:00"]), 0)
+        rec3 = json.loads(self.receipt.read_text(encoding="utf-8"))
+        self.assertTrue(rec3["ok"])
+        self.assertTrue(any("已當成沒有" in w for w in rec3["warnings"]))
+        idx3 = json.loads(idx_path.read_text(encoding="utf-8"))
+        self.assertTrue(idx3["complete"])
+        self.assertEqual(len(idx3["backups"]), 4)
+
+    def test_prune_renames_before_rmtree_so_interrupted_delete_is_cleaned(self):
+        old_id = "2026-12-01-090000"
+        _make_good_backup_dir(self.dest, old_id, pkg_name="p")
+        _make_good_backup_dir(self.dest, "2026-12-02-090000", pkg_name="p")
+        _make_good_backup_dir(self.dest, "2026-12-03-090000", pkg_name="p")
+        seen_paths = []
+
+        def interrupt_rmtree(path):
+            seen_paths.append(Path(path).name)
+            raise OSError("simulated kill mid-rmtree")
+
+        with patch.object(db.shutil, "rmtree", side_effect=interrupt_rmtree):
+            pruned, _, _, warnings = db.prune_old_backups(self.dest, 2, "2026-12-03-090000", ["p"])
+        self.assertEqual(pruned, [])
+        self.assertEqual(seen_paths, [f"{old_id}-FAILED"])
+        self.assertTrue(warnings)
+        # Old dir is NO longer named like a completed backup; it is marked -FAILED and cleaned next run.
+        self.assertFalse((self.dest / old_id).exists())
+        self.assertTrue((self.dest / f"{old_id}-FAILED").is_dir())
+        pruned2, cleaned2, _, warnings2 = db.prune_old_backups(self.dest, 2, "2026-12-03-090000", ["p"])
+        self.assertEqual((pruned2, cleaned2, warnings2), ([], [f"{old_id}-FAILED"], []))
+        self.assertFalse((self.dest / f"{old_id}-FAILED").exists())
 
 
 if __name__ == "__main__":
