@@ -7428,6 +7428,8 @@ class CdPullerUnitTests(unittest.TestCase):
         self.h.registry["repos"][0]["staging_root"] = str(alt_a)
         self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=5))["repos"][0]["status"], "DEPLOYED")
         self.assertFalse(tp.exists() or stg_def.exists())
+        st_after = cd.load_state(self.h.cd_root / "state.json")
+        self.assertNotIn("prep_staging_root", st_after["components"]["svc-main"])
 
         def _seed_tx(sha: str, prev: str, stg_dir: Path) -> tuple[Path, Path]:
             (self.h.runtime_root / "releases" / sha).mkdir(parents=True, exist_ok=True)
@@ -7435,24 +7437,126 @@ class CdPullerUnitTests(unittest.TestCase):
             sd = stg_dir / name; sd.mkdir(parents=True, exist_ok=True)
             tpath = cd._prep_tx_path(self.h.cd_root, self.h.registry["repos"][0], "svc-main")
             cd._write_prep_tx(tpath, {"schema": "jcv.cd-prepare-tx/v1", "repo": "qw2811569/demo", "registry_id": None, "component": "svc-main", "sha": sha, "prev_sha": prev, "staging_name": name, "staging_root": str(stg_dir), "started_at_utc": cd.format_iso_utc(SAFE_NOW)})
-            st = cd.load_state(self.h.cd_root / "state.json")
-            st["components"]["svc-main"]["prep_staging_root"] = str(stg_dir)
-            cd.atomic_write_json(self.h.cd_root / "state.json", st, mode=0o600)
             return tpath, sd
 
-        # Interrupted in alt_a, then per-repo staging_root REMOVED -> cleans alt_a and deploys
+        # R1 fix #2: tx pointing to old alt_a is REFUSED when staging_root is REMOVED or CHANGED to alt_b
         v3 = self.h.commit_and_push({"app/ver.txt": "3"})
         tp3, sd3 = _seed_tx(v3, v2, alt_a)
         self.h.registry["repos"][0].pop("staging_root", None)
-        self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=10))["repos"][0]["status"], "DEPLOYED")
-        self.assertFalse(tp3.exists() or sd3.exists())
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=10))["repos"][0]["status"], "RELEASE_EXISTS_REFUSED")
+        self.assertTrue(tp3.exists() and sd3.exists() and (self.h.runtime_root / "releases" / v3).exists())
 
-        # Interrupted in alt_a, then per-repo staging_root CHANGED to alt_b -> cleans alt_a and deploys
-        v4 = self.h.commit_and_push({"app/ver.txt": "4"})
-        tp4, sd4 = _seed_tx(v4, v3, alt_a)
         self.h.registry["repos"][0]["staging_root"] = str(alt_b)
-        self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=15))["repos"][0]["status"], "DEPLOYED")
-        self.assertFalse(tp4.exists() or sd4.exists())
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=15))["repos"][0]["status"], "RELEASE_EXISTS_REFUSED")
+        self.assertTrue(tp3.exists() and sd3.exists() and (self.h.runtime_root / "releases" / v3).exists())
+
+    def test_jo87_r1_finalized_staging_sweep_and_guards(self) -> None:
+        v1 = self.h.commit_and_push({"app/ver.txt": "1", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok"}, contract=self.h.default_contract())
+        alt_stg = self.root / "alt-sweep"; alt_stg.mkdir(mode=0o700); os.chmod(str(alt_stg), 0o700)
+        self.h.registry["repos"][0]["staging_root"] = str(alt_stg)
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW)["repos"][0]["status"], "DEPLOYED")
+        st_path = self.h.cd_root / "state.json"
+        def_stg = self.h.cd_root / "staging"
+        def_stg.mkdir(parents=True, exist_ok=True)
+        self.assertNotIn("prep_staging_root", cd.load_state(st_path)["components"]["svc-main"])
+
+        # Clean NO_CHANGE round produces byte-for-byte identical output and state.json
+        base_r1 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=5))
+        base_s1 = st_path.read_bytes()
+        base_r2 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=5))
+        base_s2 = st_path.read_bytes()
+        self.assertEqual(json.dumps(base_r1, sort_keys=True), json.dumps(base_r2, sort_keys=True))
+        self.assertEqual(base_s1, base_s2)
+        self.assertNotIn("staging_cleanup_error", base_r1["repos"][0])
+
+        # Deployed + state saved + killed before staging delete -> NO_CHANGE cleans both default & custom
+        d_def = def_stg / f"svc-main-{v1[:12]}-1111aaaa"; (d_def / "source").mkdir(parents=True); (d_def / "source" / "f").write_text("x", encoding="utf-8")
+        d_alt = alt_stg / f"svc-main-{v1[:12]}-2222bbbb"; (d_alt / "source").mkdir(parents=True); (d_alt / "source" / "f").write_text("x", encoding="utf-8")
+        # Blocked SHA cleaned when current matches state.json (both default & custom)
+        blk_sha = "b" * 40
+        st = cd.load_state(st_path)
+        st["repos"]["qw2811569/demo"].setdefault("blocked_shas", {})[blk_sha] = {"reason": "bad", "at_utc": cd.format_iso_utc(SAFE_NOW)}
+        cd.atomic_write_json(st_path, st, mode=0o600)
+        b_def = def_stg / f"svc-main-{blk_sha[:12]}-3333cccc"; b_def.mkdir()
+        b_alt = alt_stg / f"svc-main-{blk_sha[:12]}-4444dddd"; b_alt.mkdir()
+
+        # Guard entries that must NOT be deleted
+        mid_sha = "c" * 40
+        g_mid = alt_stg / f"svc-main-{mid_sha[:12]}-5555eeee"; g_mid.mkdir()
+        g_other_comp = alt_stg / f"other-comp-{v1[:12]}-6666ffff"; g_other_comp.mkdir()
+        g_11hex = alt_stg / f"svc-main-{v1[:11]}-7777aaaa"; g_11hex.mkdir()
+        g_upper = alt_stg / f"svc-main-{v1[:12].upper()}-8888bbbb"; g_upper.mkdir()
+        g_oldrel = def_stg / f"svc-main-{v1[:12]}-9999cccc.old-release"; g_oldrel.mkdir()
+        g_extra = alt_stg / f"svc-main-{v1[:12]}-0000dddd-extra"; g_extra.mkdir()
+        outside = self.root / "outside-keep"; outside.mkdir(); sentinel = outside / "keep.txt"; sentinel.write_text("safe", encoding="utf-8")
+        g_sym = alt_stg / f"svc-main-{v1[:12]}-aaabbbcc"; os.symlink(str(outside), str(g_sym))
+        g_file = alt_stg / f"svc-main-{v1[:12]}-cccdddee"; g_file.write_text("file", encoding="utf-8")
+        g_uid = alt_stg / f"svc-main-{v1[:12]}-eeefff00"; g_uid.mkdir()
+
+        orig_lstat = os.lstat
+        def _fake_uid(path, *a, **kw):
+            s = orig_lstat(path, *a, **kw)
+            if str(path) == str(g_uid):
+                return os.stat_result((s.st_mode, s.st_ino, s.st_dev, s.st_nlink, os.getuid() + 1, s.st_gid, s.st_size, s.st_atime, s.st_mtime, s.st_ctime))
+            return s
+
+        with patch.object(cd.os, "lstat", _fake_uid):
+            r_sw = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=10))
+        self.assertEqual(r_sw["repos"][0]["status"], "NO_CHANGE")
+        self.assertNotIn("staging_cleanup_error", r_sw["repos"][0])
+        for gone in (d_def, d_alt, b_def, b_alt):
+            self.assertFalse(gone.exists(), str(gone))
+        for kept in (g_mid, g_other_comp, g_11hex, g_upper, g_oldrel, g_extra, g_sym, sentinel, g_file, g_uid):
+            self.assertTrue(kept.exists() or kept.is_symlink(), str(kept))
+
+        # Active _cd/tx/ skips component sweep; dry_run skips sweep; unsafe staging_root (0755/symlink) skips sweep
+        d_tx = alt_stg / f"svc-main-{v1[:12]}-abcd1234"; d_tx.mkdir()
+        tp = cd._prep_tx_path(self.h.cd_root, self.h.registry["repos"][0], "svc-main")
+        tp.parent.mkdir(parents=True, exist_ok=True); tp.write_text("{}", encoding="utf-8")
+        cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=15))
+        self.assertTrue(d_tx.exists())
+        tp.unlink()
+
+        cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=15), dry_run=True)
+        self.assertTrue(d_tx.exists())
+
+        os.chmod(str(alt_stg), 0o755)
+        cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=15))
+        self.assertTrue(d_tx.exists())
+        os.chmod(str(alt_stg), 0o700)
+
+        # Symlinked custom staging_root skips sweep
+        real_alt = self.root / "alt-sweep-real"
+        shutil.move(str(alt_stg), str(real_alt))
+        os.symlink(str(real_alt), str(alt_stg))
+        cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=15))
+        self.assertTrue((real_alt / d_tx.name).exists())
+        alt_stg.unlink()
+        shutil.move(str(real_alt), str(alt_stg))
+
+        # Live current drift / mismatch refuses to delete both current_sha and blocked_shas
+        v_drift = self.h.runtime_root / "releases" / ("d" * 40)
+        shutil.copytree(self.h.runtime_root / "releases" / v1, v_drift)
+        cd.atomic_symlink(v_drift, self.h.runtime_root / "current")
+        d_blk_drift = def_stg / f"svc-main-{blk_sha[:12]}-12345678"; d_blk_drift.mkdir()
+        cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=15))
+        self.assertTrue(d_tx.exists() and d_blk_drift.exists())
+        cd.atomic_symlink(self.h.runtime_root / "releases" / v1, self.h.runtime_root / "current")
+
+        # Cleanup failure reports staging_cleanup_error, does not block/notify/modify blocked_shas; next round retries & succeeds
+        self.api.telegram_calls.clear()
+        with patch.object(cd, "_cleanup_staging_dir", return_value=(False, "denied test")):
+            r_err = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=20))
+        self.assertEqual(r_err["repos"][0]["status"], "NO_CHANGE")
+        self.assertIn("denied test", r_err["repos"][0].get("staging_cleanup_error", ""))
+        self.assertEqual(self.api.telegram_calls, [])
+        self.assertIn(blk_sha, cd.load_state(st_path)["repos"]["qw2811569/demo"]["blocked_shas"])
+        self.assertTrue(d_tx.exists() and d_blk_drift.exists())
+
+        r_ok = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=25))
+        self.assertEqual(r_ok["repos"][0]["status"], "NO_CHANGE")
+        self.assertNotIn("staging_cleanup_error", r_ok["repos"][0])
+        self.assertFalse(d_tx.exists() or d_blk_drift.exists())
 
     def test_jo87_tampered_tx_staging_root_and_unsafe_dir_refused(self) -> None:
         v1 = self.h.commit_and_push({"app/ver.txt": "1", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok"}, contract=self.h.default_contract())

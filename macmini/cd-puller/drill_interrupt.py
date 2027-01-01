@@ -121,7 +121,7 @@ def _child_main(args: argparse.Namespace) -> int:
         if p is not None:
             ignore_paths.add(str(p))
             ignore_paths.add(os.path.realpath(str(p)))
-    state = {"count": 0, "armed": False, "killed": False, "records": [], "in_hook": False}
+    state = {"count": 0, "armed": False, "killed": False, "records": [], "in_hook": False, "in_stg_rmtree": False, "stg_rm_count": 0}
 
     def _kill_group(idx: int, event: str, label: str, full_target: str, argv_list: list[str] | None = None) -> None:
         if state["killed"]:
@@ -163,6 +163,14 @@ def _child_main(args: argparse.Namespace) -> int:
                 _kill_group(idx, event, label, full_t, argv_list)
             if kill_rule == "prepare-done-pre-activate" and event == "os.remove" and "/_cd/tx/" in full_t.replace("\\", "/") and full_t.endswith(".json"):
                 _kill_group(idx, event, label, full_t, argv_list)
+            if kill_rule == "staging-rmtree-mid":
+                norm_t = full_t.replace("\\", "/")
+                if event == "shutil.rmtree" and not state["in_stg_rmtree"] and ("/staging/" in norm_t or "/alt-staging/" in norm_t or "<ALT_STG>/" in norm_t):
+                    state["in_stg_rmtree"] = True
+                elif state["in_stg_rmtree"] and event == "os.remove":
+                    state["stg_rm_count"] += 1
+                    if state["stg_rm_count"] == 2:
+                        _kill_group(idx, event, label, full_t, argv_list)
             if kill_rule and event == "subprocess.Popen" and argv_list is not None:
                 is_two_svc = any(x.endswith("two_svc.py") for x in argv_list)
                 if kill_rule == "export-mid" and "-I" in argv_list and "_export_worker" in " ".join(argv_list):
@@ -1174,7 +1182,7 @@ def _cell_staging_clean_failed(alt_staging_base: str | None = None) -> dict:
             _rm_alt_stg(alt_stg, alt_staging_base)
 
 
-def _cell_staging_clean_killed(alt_staging_base: str | None = None) -> dict:
+def _cell_staging_clean_killed_prepare(alt_staging_base: str | None = None) -> dict:
     with tempfile.TemporaryDirectory(prefix="cd-drill-sckill-") as d:
         tmp_root = Path(d)
         api, srv, h, _ts, reg_path, _v1, _cs, alt_stg = _setup_v1_harness(tmp_root, two_step_prepare=True, alt_staging_base=alt_staging_base)
@@ -1207,7 +1215,46 @@ def _cell_staging_clean_killed(alt_staging_base: str | None = None) -> dict:
             if _repo_status(p_next) != "DEPLOYED": issues.append(f"r2={_repo_status(p_next)} err={err}")
             if (h.runtime_root / "current").resolve().name != v2: issues.append("current != v2")
             issues.extend(_check_clean_leftovers(h.cd_root, alt_stg=alt_stg))
-            return _row("staging-clean-killed", "暫存清理", "打包途中被砍再跑（新舊位置皆空）", "過" if not issues else "沒過", "ok (cleaned node_modules & old-release)" if not issues else "; ".join(issues))
+            return _row("staging-clean-killed-prepare", "暫存清理", "被砍：打包途中再跑（新舊位置皆空）", "過" if not issues else "沒過", "ok (cleaned node_modules & old-release)" if not issues else "; ".join(issues))
+        finally:
+            srv.shutdown(); srv.server_close()
+            _rm_alt_stg(alt_stg, alt_staging_base)
+
+
+def _cell_staging_clean_killed_after_deploy(cid: str, lbl: str, kill_rule: str, alt_staging_base: str | None = None) -> dict:
+    with tempfile.TemporaryDirectory(prefix=f"cd-drill-{cid}-") as d:
+        tmp_root = Path(d)
+        api, srv, h, _ts, reg_path, _v1, _cs, alt_stg = _setup_v1_harness(tmp_root, alt_staging_base=alt_staging_base)
+        try:
+            prep_nm = tmp_root / "prep_nm_multi.py"
+            prep_nm.write_text(
+                "import pathlib, shutil, sys\n"
+                "src, rel = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])\n"
+                "nm = src / 'node_modules' / 'pkg'; nm.mkdir(parents=True, exist_ok=True)\n"
+                "for fn in ('a.js', 'b.js', 'c.js'): (nm / fn).write_text('x', encoding='utf-8')\n"
+                "shutil.copytree(src / 'app', rel / 'app', dirs_exist_ok=True)\n",
+                encoding="utf-8",
+            )
+            c2 = h.default_contract()
+            c2["components"][0]["prepare_release"] = [[sys.executable, str(prep_nm), "{source_dir}", "{release_dir}"]]
+            v2 = h.commit_and_push({"app/ver.txt": "2"}, contract=c2, message="feat: v2 nm post")
+            h.registry["repos"][0]["approved_contract_sha256"] = _file_sha256(h.work / "deploy" / "cd.json")
+            reg_path.write_text(json.dumps(h.registry, ensure_ascii=False, indent=2), encoding="utf-8")
+            t0, klog = SAFE_NOW + timedelta(minutes=5), tmp_root / "kill.json"
+            rc1, _, _ = _run_child(reg_path, t0, root_prefix=tmp_root, staging_root_prefix=alt_stg, kill_rule=kill_rule, kill_log=klog)
+            exp_ev = "dispatch_telegram.before" if kill_rule == "notify-before-send" else "os.remove"
+            issues = _verify_kill(rc1, klog, exp_event=exp_ev)
+            exp_root = alt_stg if alt_stg is not None else (h.cd_root / "staging")
+            left_dirs = [p for p in exp_root.iterdir() if p.name.startswith(f"svc-main-{v2[:12]}-")] if exp_root.is_dir() else []
+            if len(left_dirs) != 1: issues.append(f"mid-kill staging dirs={len(left_dirs)} exp=1")
+            elif kill_rule == "staging-rmtree-mid":
+                rem_files = [p for p in left_dirs[0].rglob("*") if p.is_file()]
+                if not rem_files: issues.append("mid-rmtree killed with 0 files left")
+            if (h.runtime_root / "current").resolve().name != v2: issues.append("current != v2 at kill")
+            _, p_next, err = _run_child(reg_path, t0 + timedelta(minutes=5), root_prefix=tmp_root, staging_root_prefix=alt_stg)
+            if _repo_status(p_next) != "NO_CHANGE": issues.append(f"r2={_repo_status(p_next)} exp=NO_CHANGE err={err}")
+            issues.extend(_check_clean_leftovers(h.cd_root, alt_stg=alt_stg))
+            return _row(cid, "暫存清理", lbl, "過" if not issues else "沒過", "ok (NO_CHANGE swept new & old staging empty)" if not issues else "; ".join(issues))
         finally:
             srv.shutdown(); srv.server_close()
             _rm_alt_stg(alt_stg, alt_staging_base)
@@ -1281,7 +1328,9 @@ def main(argv: list[str] | None = None) -> int:
         ("refused-then-push-v3-stale-tx", "拒絕之後推 v3", lambda: _cell_refused_then_push_v3_stale_tx(golden, alt_stg_base)),
         ("staging-clean-deployed", "裝完（新舊位置皆空）", lambda: _cell_staging_clean_deployed(alt_stg_base)),
         ("staging-clean-failed", "裝壞（打包或健檢失敗，新舊位置皆空）", lambda: _cell_staging_clean_failed(alt_stg_base)),
-        ("staging-clean-killed", "打包途中被砍再跑（新舊位置皆空）", lambda: _cell_staging_clean_killed(alt_stg_base)),
+        ("staging-clean-killed-prepare", "被砍：打包途中再跑（新舊位置皆空）", lambda: _cell_staging_clean_killed_prepare(alt_stg_base)),
+        ("staging-clean-killed-post-deploy", "被砍：換版成功後刪暫存前再跑（新舊位置皆空）", lambda: _cell_staging_clean_killed_after_deploy("staging-clean-killed-post-deploy", "被砍：換版成功後刪暫存前再跑（新舊位置皆空）", "notify-before-send", alt_stg_base)),
+        ("staging-clean-killed-mid-rmtree", "被砍：刪暫存刪到一半再跑（新舊位置皆空）", lambda: _cell_staging_clean_killed_after_deploy("staging-clean-killed-mid-rmtree", "被砍：刪暫存刪到一半再跑（新舊位置皆空）", "staging-rmtree-mid", alt_stg_base)),
     ]
     for cid, lbl, fn in explicit:
         if _match_only(cid, lbl, args.only):

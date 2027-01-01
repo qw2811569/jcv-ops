@@ -2328,29 +2328,50 @@ def _clean_stg_path(raw: object) -> Path | None:
     return Path(str(norm)) if (norm is not None and norm != vc.PurePosixPath("/")) else None
 
 
-def _configured_staging_root(repo_entry: dict) -> Path | None:
-    return _clean_stg_path(repo_entry.get("staging_root"))
+def _safe_stg_dir(p: Path) -> tuple[bool, str]:
+    try: st = os.lstat(str(p))
+    except OSError as exc: return False, f"無法讀取 ({type(exc).__name__})"
+    mode = stat.S_IMODE(st.st_mode)
+    return (not stat.S_ISLNK(st.st_mode) and stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and mode == 0o700), f"symlink/非目錄/擁有者/權限 0{mode:03o}"
 
 
 def _resolve_staging_parent(cd_root: Path, repo_entry: dict, *, statvfs_fn=os.statvfs) -> tuple[Path, str | None]:
-    default_parent, cfg_root = cd_root / "staging", _configured_staging_root(repo_entry)
+    default_parent, cfg_root = cd_root / "staging", _clean_stg_path(repo_entry.get("staging_root"))
     if cfg_root is None: return default_parent, None
-    min_free = float(repo_entry.get("staging_min_free_gib", 15.0))
     try:
-        try: st = os.lstat(str(cfg_root))
-        except FileNotFoundError:
-            cfg_root.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            os.mkdir(str(cfg_root), 0o700); os.chmod(str(cfg_root), 0o700); st = os.lstat(str(cfg_root))
+        if not os.path.lexists(str(cfg_root)): cfg_root.parent.mkdir(parents=True, exist_ok=True, mode=0o700); os.mkdir(str(cfg_root), 0o700); os.chmod(str(cfg_root), 0o700)
+        if not (chk := _safe_stg_dir(cfg_root))[0]: return default_parent, f"staging_root 檢查未過（{chk[1]}），退回預設：{cfg_root}"
+        vfs = statvfs_fn(str(cfg_root)); free_gib = (vfs.f_bavail * (vfs.f_frsize or vfs.f_bsize)) / GIB
     except OSError as exc: return default_parent, f"staging_root 無法建立或讀取 ({type(exc).__name__})，退回預設：{cfg_root}"
-    mode = stat.S_IMODE(st.st_mode)
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or mode != 0o700:
-        return default_parent, f"staging_root 檢查未過（symlink/非目錄/擁有者/權限 0{mode:03o}），退回預設：{cfg_root}"
-    try:
-        vfs = statvfs_fn(str(cfg_root))
-        free_gib = (vfs.f_bavail * (vfs.f_frsize or vfs.f_bsize)) / GIB
-    except OSError as exc: return default_parent, f"staging_root 無法讀取磁碟空間 ({type(exc).__name__})，退回預設：{cfg_root}"
-    if free_gib <= min_free: return default_parent, f"staging_root 可用空間不足：{free_gib:.2f} GiB <= {min_free:.2f} GiB，退回預設：{cfg_root}"
-    return cfg_root, None
+    return (cfg_root, None) if free_gib > (mf := float(repo_entry.get("staging_min_free_gib", 15.0))) else (default_parent, f"staging_root 可用空間不足：{free_gib:.2f} GiB <= {mf:.2f} GiB，退回預設：{cfg_root}")
+
+
+def _sweep_finalized_staging(cd_root: Path, repo_entry: dict, repo_key: str, state: dict, mirror_dir: Path, known_rts: dict[str, Path] | None = None) -> list[str]:
+    def_stg, cfg_stg = cd_root / "staging", _clean_stg_path(repo_entry.get("staging_root"))
+    scan_dirs = [] if (cd_root / "tx").is_symlink() else [d for d in dict.fromkeys((def_stg, cfg_stg)) if d and ((not d.is_symlink() and d.is_dir()) if d == def_stg else _safe_stg_dir(d)[0])]
+    r_st, comps, rts, loaded, errs = ((state.get("repos") or {}).get(repo_key) or {}), (state.get("components") or {}), dict(known_rts or {}), bool(known_rts), []
+    blocked = r_st.get("blocked_shas") if isinstance(r_st, dict) and isinstance(r_st.get("blocked_shas"), dict) else {}
+    b12 = {s[:12] for s in blocked if isinstance(s, str) and SHA40_RE.fullmatch(s)}
+    for sd in (scan_dirs if comps and isinstance(comps, dict) else ()):
+        try: items = sorted(sd.iterdir())
+        except OSError as exc: errs.append(f"無法掃描暫存目錄 ({type(exc).__name__})：{sd}"); continue
+        for e in items:
+            cs = comps.get(m.group(1)) if (m := re.fullmatch(r"(.+)-([0-9a-f]{12})-[0-9a-f]{8}", e.name)) else None
+            cur_sha, cur_ok = (cs.get("current_sha") if isinstance(cs, dict) else None), (isinstance(cs, dict) and isinstance(cs.get("current_sha"), str) and bool(SHA40_RE.fullmatch(cs["current_sha"])))
+            if not isinstance(cs, dict) or cs.get("repo") != repo_key or os.path.lexists(_prep_tx_path(cd_root, repo_entry, m.group(1))) or (cur_sha is not None and not cur_ok) or (m.group(2) not in b12 and not (cur_ok and m.group(2) == cur_sha[:12])): continue
+            try: est = os.lstat(str(e))
+            except OSError: continue
+            if not stat.S_ISDIR(est.st_mode) or est.st_uid != os.getuid(): continue
+            if not loaded:
+                loaded, allowed = True, list(repo_entry.get("allowed_runtime_roots") or [])
+                for sh in dict.fromkeys(s for s in (r_st.get("last_completed_sha"), r_st.get("ci_green_sha"), *(c.get("current_sha") for c in comps.values() if isinstance(c, dict)), *blocked) if mirror_dir.is_dir() and isinstance(s, str) and SHA40_RE.fullmatch(s)):
+                    try: doc = json.loads(git_show_file(mirror_dir, sh, CONTRACT_REL_PATH).decode("utf-8"))
+                    except (CdError, UnicodeDecodeError, ValueError): continue
+                    for cp in (doc.get("components") if isinstance(doc, dict) and isinstance(doc.get("components"), list) else ()):
+                        if isinstance(cp, dict) and isinstance(cp.get("id"), str) and cp["id"] not in rts and isinstance(cp.get("runtime_root"), str) and vc.is_path_within_prefixes(cp["runtime_root"], allowed, resolve_symlinks=True): rts[cp["id"]] = Path(cp["runtime_root"])
+            lk, ls, _ = _inspect_live_current(rts[m.group(1)]) if m.group(1) in rts else ("MISSING", None, None)
+            if ((cur_ok and lk == "SHA" and ls == cur_sha) or (not cur_ok and lk == "ABSENT")) and not (res := _cleanup_staging_dir(e))[0]: errs.append(res[1])
+    return errs
 
 
 def _cleanup_staging_dir(staging_root: Path) -> tuple[bool, str]:
@@ -2391,7 +2412,7 @@ def _unlink_prep_tx(tx_path: Path) -> tuple[bool, str]:
     return True, "ok"
 
 
-def _try_cleanup_prep_tx(cd_root: Path, repo_entry: dict, comp_id: str, runtime_root: Path, cur_link: Path, prev_sha: str | None, prev_release_dir: Path | None, blocked_shas: dict, *, prev_stg_root: str | None = None) -> tuple[str, str | None]:
+def _try_cleanup_prep_tx(cd_root: Path, repo_entry: dict, comp_id: str, runtime_root: Path, cur_link: Path, prev_sha: str | None, prev_release_dir: Path | None, blocked_shas: dict) -> tuple[str, str | None]:
     tx_path = _prep_tx_path(cd_root, repo_entry, comp_id)
     if tx_path.parent.is_symlink() or tx_path.is_symlink(): return "REFUSED", None
     try: doc = load_json_object(tx_path)
@@ -2410,18 +2431,11 @@ def _try_cleanup_prep_tx(cd_root: Path, repo_entry: dict, comp_id: str, runtime_
     ):
         return "REFUSED", tx_sha_opt
     releases_dir, tx_rel_dir, stg_parent = runtime_root / "releases", runtime_root / "releases" / tx_sha_opt, cd_root / "staging"
-    tx_stg_parent = stg_parent if "staging_root" not in doc else _clean_stg_path(doc["staging_root"])
-    allowed_stg = {stg_parent}
-    if (cfg_stg := _configured_staging_root(repo_entry)) is not None: allowed_stg.add(cfg_stg)
-    if (prev_p := _clean_stg_path(prev_stg_root)) is not None: allowed_stg.add(prev_p)
+    tx_stg_parent, allowed_stg = (stg_parent if "staging_root" not in doc else _clean_stg_path(doc["staging_root"])), ({stg_parent} | ({p} if (p := _clean_stg_path(repo_entry.get("staging_root"))) is not None else set()))
     if tx_stg_parent is None or tx_stg_parent not in allowed_stg: return "REFUSED", tx_sha_opt
     tx_stg_dir, old_rel_dir = tx_stg_parent / tx_stg, stg_parent / f"{tx_stg}.old-release"
     if any(p.is_symlink() for p in (runtime_root, releases_dir, tx_rel_dir, stg_parent, tx_stg_parent, tx_stg_dir, old_rel_dir)): return "REFUSED", tx_sha_opt
-    if tx_stg_parent != stg_parent:
-        try: st_p = os.lstat(str(tx_stg_parent))
-        except FileNotFoundError: st_p = None
-        except OSError: return "REFUSED", tx_sha_opt
-        if st_p is not None and (stat.S_ISLNK(st_p.st_mode) or not stat.S_ISDIR(st_p.st_mode) or st_p.st_uid != os.getuid() or stat.S_IMODE(st_p.st_mode) != 0o700): return "REFUSED", tx_sha_opt
+    if tx_stg_parent != stg_parent and os.path.lexists(str(tx_stg_parent)) and not _safe_stg_dir(tx_stg_parent)[0]: return "REFUSED", tx_sha_opt
     def _cur_is_prev() -> bool:
         lk, ls, _ = _inspect_live_current(runtime_root)
         return (tx_prev is None and lk == "ABSENT") or (tx_prev is not None and lk == "SHA" and ls == tx_prev)
@@ -2947,9 +2961,7 @@ def _deploy_component(
     ci_source: str = "main",
     ci_pr_checks: list[str] | tuple[str, ...] = (),
     pr_number: int | None = None,
-    lock_fd: int | None = None,
-    statvfs_fn=os.statvfs,
-    staging_notes: list[str] | None = None,
+    lock_fd: int | None = None, statvfs_fn=os.statvfs, staging_notes: list[str] | None = None,
 ) -> dict:
     repo = repo_entry["repo"]
     repo_key = vc.registry_entry_key(repo_entry)
@@ -3242,7 +3254,6 @@ def _deploy_component(
                 comp_state.pop("leftover_release_notified_sha", None)
                 comp_state.pop("leftover_staging", None)
                 comp_state.pop("leftover_staging_notified_sha", None)
-                comp_state.pop("prep_staging_root", None)
                 comp_state.pop("state_mismatch_notified_sha", None)
                 comp_state.pop("pre_activate_timeouts", None)
                 repo_st_rec = state["repos"].setdefault(repo_key, {})
@@ -3335,6 +3346,7 @@ def _deploy_component(
                     else (True, "ok")
                 )
                 if save_ok:
+                    rec_errs = _sweep_finalized_staging(cd_root, repo_entry, repo_key, state, mirror_dir, {comp_id: runtime_root})
                     tg_ok, tg_status = dispatch_telegram(tg_cfg, rec_tg_text)
                     if tg_ok and _remove_pending_notification(state, repo=repo_key, sha=sha, kind="RECONCILED") and save_state_fn is not None:
                         save_state_fn()
@@ -3347,6 +3359,7 @@ def _deploy_component(
                         "receipt_path": rpath,
                         "telegram": {"ok": tg_ok, "status": tg_status},
                         "mutated": True,
+                        **({"staging_cleanup_error": "；".join(rec_errs)} if rec_errs else {}),
                     }, ci_source, ci_pr_checks)
                 return _attach_ci_source({
                     "repo": repo,
@@ -3372,8 +3385,7 @@ def _deploy_component(
 
         return _state_mismatch(mismatch_reason, mismatch_tg_detail)
 
-    tx_status, old_tx_sha = ("NONE", None) if dry_run else _try_cleanup_prep_tx(cd_root, repo_entry, comp_id, runtime_root, cur_link, prev_sha, prev_release_dir, state["repos"].get(repo_key, {}).get("blocked_shas", {}), prev_stg_root=comp_state.get("prep_staging_root"))
-    if tx_status == "CLEANED": comp_state.pop("prep_staging_root", None)
+    tx_status, old_tx_sha = ("NONE", None) if dry_run else _try_cleanup_prep_tx(cd_root, repo_entry, comp_id, runtime_root, cur_link, prev_sha, prev_release_dir, state["repos"].get(repo_key, {}).get("blocked_shas", {}))
     if not dry_run and (post := _inspect_live_current(runtime_root)) != (live_kind, live_sha, live_dir):
         post_desc = post[1][:12] if (post[0] == "SHA" and post[1]) else (str(post[2]) if post[2] else post[0])
         msg = f"記錄版本是 {prev_sha[:12] if prev_sha else '無'}，但正式機 current 實際是 {post_desc}"
@@ -3736,7 +3748,6 @@ def _deploy_component(
     if isinstance(recorded_leftover, dict):
         comp_state.pop("leftover_staging", None)
         comp_state.pop("leftover_staging_notified_sha", None)
-        comp_state.pop("prep_staging_root", None)
 
     try:
         try:
@@ -3746,10 +3757,6 @@ def _deploy_component(
                 stale_p = prep_tx_path.with_name(f"{prep_tx_path.name}.stale-{old_tx_sha[:12] if (isinstance(old_tx_sha, str) and SHA40_RE.fullmatch(old_tx_sha)) else 'bad'}")
                 if prep_tx_path.parent.is_symlink() or prep_tx_path.is_symlink() or stale_p.is_symlink(): raise OSError(f"tx or stale path is a symlink: {prep_tx_path}")
                 os.replace(str(prep_tx_path), str(stale_p))
-            if staging_parent != cd_root / "staging":
-                comp_state["prep_staging_root"] = str(staging_parent)
-                if save_state_fn is not None and not save_state_fn(touch_updated_at=False)[0]: raise CdError("STATE_SAVE_FAILED", "無法保存暫存位置記錄")
-            else: comp_state.pop("prep_staging_root", None)
             _write_prep_tx(prep_tx_path, {
                 "schema": "jcv.cd-prepare-tx/v1", "repo": repo, "registry_id": entry_id, "component": comp_id,
                 "sha": sha, "prev_sha": prev_sha, "staging_name": staging_root.name, "staging_root": str(staging_parent), "started_at_utc": format_iso_utc(now_utc),
@@ -3943,7 +3950,6 @@ def _deploy_component(
             paused_now, _ = _bump_failure(comp_state, sha, fail_detail, now_utc, secrets_to_redact=secrets_to_redact)
             return _finalize_failure("PAUSED" if paused_now else "PREPARE_FAILED", fail_detail)
         prep_tx_active = False
-        comp_state.pop("prep_staging_root", None)
 
         try:
             act_ok, act_steps, act_err = run_step_commands(
@@ -4086,7 +4092,6 @@ def _deploy_component(
         comp_state.pop("leftover_release_notified_sha", None)
         comp_state.pop("leftover_staging", None)
         comp_state.pop("leftover_staging_notified_sha", None)
-        comp_state.pop("prep_staging_root", None)
         comp_state.pop("state_mismatch_notified_sha", None)
         comp_state.pop("pre_activate_timeouts", None)
         repo_st_ok = state["repos"].setdefault(repo_key, {})
@@ -4226,7 +4231,7 @@ def _deploy_component(
             comp_state["leftover_staging"] = {"sha": sha, "path": str(staging_root)}
             _notify_leftover_staging_once(st_clean_err)
         if prep_tx_active and st_clean_ok and not release_cleanup_failed:
-            if _unlink_prep_tx(prep_tx_path)[0]: comp_state.pop("prep_staging_root", None)
+            _unlink_prep_tx(prep_tx_path)
 
 
 def run_once(
@@ -4608,9 +4613,10 @@ def run_once(
             git_url = repo_entry["git_url"]
 
             def _append_repo_report(report: dict) -> None:
-                if entry_id:
+                if entry_id or sweep_errs:
                     report_doc = dict(report)
-                    report_doc["id"] = entry_id
+                    if entry_id: report_doc["id"] = entry_id
+                    if sweep_errs: report_doc["staging_cleanup_error"] = "；".join(sweep_errs)
                 else:
                     report_doc = report
                 repo_reports.append(report_doc)
@@ -4633,6 +4639,7 @@ def run_once(
                 mirror_dir = Path(dryrun_tmp_dir.name) / mirror_slug
             else:
                 mirror_dir = cd_root / "mirrors" / mirror_slug
+            sweep_errs = [] if dry_run else _sweep_finalized_staging(cd_root, repo_entry, repo_key, state, mirror_dir)
             try:
                 remote_sha = git_ls_remote(git_url, branch, token=github_token)
             except CdError as exc:
@@ -5446,7 +5453,6 @@ def run_once(
                         }
                         break
                 mark_repo_done = (len(matching_comps) == 1 and not skipped_reports)
-                staging_notes: list[str] = []
                 comp_res = _deploy_component(
                     registry=registry,
                     cd_root=cd_root,
@@ -5467,9 +5473,7 @@ def run_once(
                     ci_source=ci_source,
                     ci_pr_checks=ci_pr_checks,
                     pr_number=matched_pr_number,
-                    lock_fd=lock._fd,
-                    statvfs_fn=statvfs_fn,
-                    staging_notes=staging_notes,
+                    lock_fd=lock._fd, statvfs_fn=statvfs_fn, staging_notes=(staging_notes := []),
                 )
                 if staging_notes: comp_res["staging_fallback"] = staging_notes[-1]
                 if not dry_run and comp_res["status"] == "WAIT_BUSY":
