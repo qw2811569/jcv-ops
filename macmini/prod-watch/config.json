@@ -191,6 +191,18 @@
         "allowed_exit_codes": [0]
       },
       {
+        "label": "jcv-podcast-weekly-groups",
+        "kind": "scheduled",
+        "group": "podcast",
+        "allowed_exit_codes": [0]
+      },
+      {
+        "label": "jcv-podcast-weekly-groups-grade",
+        "kind": "scheduled",
+        "group": "podcast",
+        "allowed_exit_codes": [0]
+      },
+      {
         "label": "local.jcv.podcast.biaotai-preview",
         "kind": "scheduled",
         "group": "podcast",

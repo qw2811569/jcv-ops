@@ -245,15 +245,20 @@ class ConfigSanityTests(unittest.TestCase):
         self.assertEqual(cfg["alerting"]["throttle_seconds"], 21600)
         self.assertEqual(cfg["telegram"]["env_file"], "~/.config/jcv/portfolio-dashboard/portfolio-runtime.env")
         services = cfg["launchd"]["services"]
-        self.assertEqual(len(services), 29)
+        self.assertEqual(len(services), 31)
         keep_alive = [s["label"] for s in services if s["kind"] == "keep_alive"]
         scheduled = [s["label"] for s in services if s["kind"] == "scheduled"]
         self.assertEqual(len(keep_alive), 9)
-        self.assertEqual(len(scheduled), 20)
+        self.assertEqual(len(scheduled), 22)
         self.assertIn("tw.jcv.course-site.gateway", keep_alive)
         self.assertIn("tw.jcv.imap-backup", scheduled)
         self.assertIn("com.jiucai.mac-disk-watch", scheduled)
         self.assertIn("local.jcv.cd-puller", scheduled)
+        for label in ("jcv-podcast-weekly-groups", "jcv-podcast-weekly-groups-grade"):
+            self.assertIn(
+                {"label": label, "kind": "scheduled", "group": "podcast", "allowed_exit_codes": [0]},
+                services,
+            )
         bands_svc = next((s for s in services if s["label"] == "local.jcv.prod-watch-bands"), None)
         self.assertEqual(
             bands_svc,
@@ -322,6 +327,26 @@ class ConfigSanityTests(unittest.TestCase):
 
 
 class LaunchdTests(unittest.TestCase):
+    def test_weekly_groups_never_exited_is_ok_but_nonzero_alerts(self):
+        label = "jcv-podcast-weekly-groups"
+        services = PW.load_config(CONFIG_PATH)["launchd"]["services"]
+        cfg = {"launchd": {"services": [s for s in services if s["label"] == label]}}
+        runner = make_fake_launchctl({
+            label: {"list_status": 0, "state": "not running", "runs": 0, "last_exit": "(never exited)"},
+        })
+        report, issues, _ = PW.check_launchd(cfg, {}, uid=501, run_cmd=runner)
+        self.assertTrue(report["services"][label]["ok"])
+        self.assertEqual(report["services"][label]["runs"], 0)
+        self.assertIsNone(report["services"][label]["last_exit_code"])
+        self.assertEqual(issues, [])
+
+        runner = make_fake_launchctl({
+            label: {"list_status": 127, "state": "not running", "runs": 1, "last_exit": "127"},
+        })
+        report, issues, _ = PW.check_launchd(cfg, {}, uid=501, run_cmd=runner)
+        self.assertFalse(report["services"][label]["ok"])
+        self.assertEqual([i["key"] for i in issues], [f"launchd:{label}:exit_nonzero"])
+
     def test_healthy_keepalive_with_historical_sigterm_does_not_alert(self):
         cfg = {
             "launchd": {
