@@ -6,10 +6,11 @@ import argparse, codecs, fcntl, fnmatch, hashlib, io, json, math, os, re, shutil
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 TAIPEI, TOOL_NAME, CHUNK, SCAN_CHUNK, SCAN_TAIL, MEM_BUF_LIMIT = timezone(timedelta(hours=8)), "jcv-drive-backup", 65536, 262144, 512, 64 * 1024 * 1024
-BUNDLE_CREATE_TIMEOUT, BUNDLE_VERIFY_TIMEOUT, DEST_LIST_TIMEOUT = 1800, 600, 120
+BUNDLE_CREATE_TIMEOUT, BUNDLE_VERIFY_TIMEOUT, DEST_LIST_TIMEOUT, DEST_LIST_KILL_WAIT = 1800, 600, 120, 5
 _UNSET = object()
 _LIST_CODE = (
-    "import json, os, stat, sys\n"
+    "import json, os, re, stat, sys\n"
+    "pat = re.compile(r'^\\d{4}-\\d{2}-\\d{2}-\\d{6}(?:-RUNNING|-FAILED(?:-\\d+)?)?$')\n"
     "out = []\n"
     "with os.scandir(sys.argv[1]) as it:\n"
     "    for e in it:\n"
@@ -17,12 +18,16 @@ _LIST_CODE = (
     "            st = e.stat(follow_symlinks=False)\n"
     "            is_dir = stat.S_ISDIR(st.st_mode)\n"
     "            is_reg = stat.S_ISREG(st.st_mode)\n"
-    "        except OSError:\n"
+    "        except OSError as exc:\n"
+    "            if pat.fullmatch(e.name):\n"
+    "                sys.stderr.write(f'stat failed for {e.name}: {exc}\\n')\n"
+    "                sys.exit(2)\n"
     "            is_dir = False\n"
     "            is_reg = False\n"
     "        out.append([e.name, is_dir, is_reg])\n"
     "print(json.dumps(out))\n"
 )
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 DATE_RE, RUN_DIR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$"), re.compile(r"^\d{4}-\d{2}-\d{2}-\d{6}$")
 RUNNING_DIR_RE, FAILED_DIR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}-\d{6}-RUNNING$"), re.compile(r"^\d{4}-\d{2}-\d{2}-\d{6}-FAILED(?:-\d+)?$")
 DRIVE_ID_RE, ESCAPE_RE = re.compile(r"^[A-Za-z0-9_-]{16,64}$"), re.compile(r'\\u[0-9A-Fa-f]{4}|%[0-9A-Fa-f]{2}|\x1b\[[0-9;]*[A-Za-z]|\\[A-Za-z"\']')
@@ -105,140 +110,108 @@ def _paths_overlap(a: Path, b: Path) -> bool:
     except ValueError:
         return False
     return common == ra or common == rb
+class _ListZombieError(OSError):
+    def __init__(self, pid: int, msg: str):
+        super().__init__(msg)
+        self.pid = pid
+def _list_dest_argv(dest: Path) -> list[str]:
+    return [sys.executable, "-I", "-B", "-c", _LIST_CODE, str(dest)]
+def _close_pipes(proc) -> None:
+    for pipe in (getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
+        if pipe is not None:
+            try:
+                pipe.close()
+            except OSError:
+                pass
 def _list_dest_once(dest: Path, timeout_sec: float) -> list[tuple[str, bool, bool]]:
-    res = subprocess.run([sys.executable, "-I", "-B", "-c", _LIST_CODE, str(dest)], capture_output=True, text=True, timeout=timeout_sec)
-    if res.returncode != 0:
-        msg = (res.stderr or "").strip().splitlines()
-        detail = msg[-1] if msg else f"exit {res.returncode}"
-        raise OSError(detail)
+    proc = subprocess.Popen(_list_dest_argv(dest), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
-        raw = json.loads(res.stdout)
+        out, err = proc.communicate(timeout=timeout_sec)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=DEST_LIST_KILL_WAIT)
+        except subprocess.TimeoutExpired:
+            _close_pipes(proc)
+            raise _ListZombieError(proc.pid, f"列清單子程序逾時且 kill 後仍無法結束（PID {proc.pid}）")
+        _close_pipes(proc)
+        raise TimeoutError(f"列清單逾時（>{timeout_sec:g}s）")
+    if proc.returncode != 0:
+        msg = (err or "").strip().splitlines()
+        raise OSError(msg[-1] if msg else f"exit {proc.returncode}")
+    try:
+        raw = json.loads(out)
     except ValueError as exc:
         raise OSError(f"invalid listing output: {exc}")
     if not isinstance(raw, list):
         raise OSError("invalid listing output: expected list")
-    out: list[tuple[str, bool, bool]] = []
-    for item in raw:
-        if isinstance(item, list) and len(item) == 3 and isinstance(item[0], str):
-            out.append((item[0], bool(item[1]), bool(item[2])))
-    return out
-def _list_dest_with_retry(dest: Path, timeout_sec: float = DEST_LIST_TIMEOUT) -> list[tuple[str, bool, bool]]:
+    return [(item[0], bool(item[1]), bool(item[2])) for item in raw if isinstance(item, list) and len(item) == 3 and isinstance(item[0], str)]
+def _list_dest_with_retry(dest: Path, timeout_sec: float = DEST_LIST_TIMEOUT, warnings: list[str] | None = None) -> list[tuple[str, bool, bool]]:
     last_exc: Exception | None = None
     for _ in range(2):
         try:
             return _list_dest_once(dest, timeout_sec)
-        except (subprocess.TimeoutExpired, OSError) as exc:
+        except _ListZombieError as exc:
+            if warnings is not None:
+                warnings.append(str(exc))
+            raise OSError(f"雲端資料夾列不出來：{exc}")
+        except (TimeoutError, OSError) as exc:
             last_exc = exc
     raise OSError(f"雲端資料夾列不出來：{type(last_exc).__name__}: {last_exc}")
 def _local_index_path(rec_path: Path) -> Path:
     return rec_path.with_name(rec_path.stem + ".index.json")
-def _valid_index_entry(name: str, entry: object) -> bool:
-    if not isinstance(entry, dict) or not RUN_DIR_RE.fullmatch(name):
+def _is_nonneg_int(val: object) -> bool:
+    return type(val) is int and val >= 0
+def _valid_pkg_metrics(p: object, *, require_sha: bool) -> bool:
+    if not isinstance(p, dict) or not isinstance(p.get("name"), str) or not p["name"]:
         return False
-    pnames = entry.get("package_names")
-    pkgs = entry.get("packages")
-    return (
-        isinstance(pnames, list)
-        and len(pnames) > 0
-        and all(isinstance(n, str) and n for n in pnames)
-        and isinstance(pkgs, list)
-        and len(pkgs) == len(pnames)
-        and all(isinstance(p, dict) and isinstance(p.get("name"), str) and p["name"] for p in pkgs)
-    )
+    if not (_is_nonneg_int(p.get("file_count")) and _is_nonneg_int(p.get("size")) and _is_nonneg_int(p.get("source_bytes"))):
+        return False
+    if not require_sha:
+        return True
+    files = p.get("files")
+    if not isinstance(files, list) or not files:
+        return False
+    for f in files:
+        if not isinstance(f, dict) or not isinstance(f.get("name"), str) or not f["name"]:
+            return False
+        if not _is_nonneg_int(f.get("size")) or not (isinstance(f.get("sha256"), str) and HEX64_RE.fullmatch(f["sha256"])):
+            return False
+    return True
 def _load_local_index(index_path: Path, dest: Path) -> tuple[dict | None, str | None]:
     if not os.path.lexists(index_path):
         return None, None
     try:
-        st = index_path.lstat()
-        if not stat.S_ISREG(st.st_mode):
+        if not stat.S_ISREG(index_path.lstat().st_mode):
             return None, "本機清單不是一般檔案，已當成沒有"
         data = json.loads(index_path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict) or data.get("tool") != TOOL_NAME or data.get("version") != 1:
+        pnames, pkgs = data.get("package_names") if isinstance(data, dict) else None, data.get("packages") if isinstance(data, dict) else None
+        if not isinstance(data, dict) or data.get("tool") != TOOL_NAME or data.get("version") != 2:
             return None, "本機清單格式不符，已當成沒有"
         if data.get("destination") != os.path.realpath(str(dest)):
             return None, "本機清單目的地不符，已當成沒有"
-        backups = data.get("backups")
-        if not isinstance(backups, dict) or not isinstance(data.get("complete"), bool):
+        if not (isinstance(data.get("run_id"), str) and RUN_DIR_RE.fullmatch(data["run_id"])) or not (isinstance(data.get("finished_at"), str) and data["finished_at"]):
             return None, "本機清單內容損毀，已當成沒有"
-        if not all(_valid_index_entry(k, v) for k, v in backups.items()):
-            return None, "本機清單項目損毀，已當成沒有"
+        if not (isinstance(pnames, list) and pnames and all(isinstance(n, str) and n for n in pnames) and len(set(pnames)) == len(pnames)):
+            return None, "本機清單包名損毀，已當成沒有"
+        if not (isinstance(pkgs, list) and len(pkgs) == len(pnames) and all(_valid_pkg_metrics(p, require_sha=True) for p in pkgs)):
+            return None, "本機清單數值損毀，已當成沒有"
+        if {p["name"] for p in pkgs} != set(pnames):
+            return None, "本機清單包名不一致，已當成沒有"
         return data, None
     except (OSError, ValueError) as exc:
         return None, f"本機清單讀取失敗，已當成沒有：{type(exc).__name__}: {exc}"
-def _entry_from_dir(dir_path: Path) -> dict | None:
-    try:
-        rec = dir_path / "backup-receipt.json"
-        if not stat.S_ISREG(rec.lstat().st_mode):
-            return None
-        data = json.loads(rec.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(data, dict) or data.get("tool") != TOOL_NAME or data.get("ok") is not True:
-        return None
-    pnames, pkgs = data.get("package_names"), data.get("packages")
-    if not isinstance(pnames, list) or not pnames or not all(isinstance(n, str) and n for n in pnames):
-        return None
-    if not isinstance(pkgs, list) or len(pkgs) != len(pnames):
-        return None
-    if {p.get("name") for p in pkgs if isinstance(p, dict)} != set(pnames):
-        return None
-    clean_pkgs = []
-    for p in pkgs:
-        files = p.get("files") if isinstance(p, dict) else None
-        if not isinstance(files, list) or not files:
-            return None
-        clean_files = [
-            {"name": f["name"], "size": f["size"], "sha256": f.get("sha256")}
-            for f in files
-            if isinstance(f, dict) and isinstance(f.get("name"), str) and isinstance(f.get("size"), int)
-        ]
-        if len(clean_files) != len(files):
-            return None
-        sb = p.get("source_bytes") if p.get("source_bytes") is not None else (p.get("size") or 0)
-        clean_pkgs.append({"name": p["name"], "file_count": int(p.get("file_count") or 0), "size": int(p.get("size") or 0), "source_bytes": int(sb), "sha256": p.get("sha256"), "files": clean_files})
-    return {"run_id": dir_path.name, "finished_at": data.get("finished_at"), "package_names": list(pnames), "packages": clean_pkgs}
-def _entry_from_run(run_id: str, finished_at: str, pkg_names: list[str], results: list[dict], file_shas: dict[str, dict[str, str]]) -> dict:
-    clean_pkgs = []
+def _save_local_index(index_path: Path, dest: Path, run_id: str, finished_at: str, pkg_names: list[str], results: list[dict], file_shas: dict[str, dict[str, str]]) -> str | None:
+    pkgs = []
     for p in results:
         shas = file_shas.get(p["name"], {})
-        sb = p.get("source_bytes") if p.get("source_bytes") is not None else (p.get("size") or 0)
-        clean_files = [{"name": f["name"], "size": int(f["size"]), "sha256": shas.get(f["name"])} for f in p.get("files") or ()]
-        clean_pkgs.append({"name": p["name"], "file_count": int(p.get("file_count") or 0), "size": int(p.get("size") or 0), "source_bytes": int(sb), "sha256": p.get("sha256"), "files": clean_files})
-    return {"run_id": run_id, "finished_at": finished_at, "package_names": list(pkg_names), "packages": clean_pkgs}
-def _reconcile_local_index(dest: Path, dest_entries: list[tuple[str, bool, bool]], local_index: dict | None) -> tuple[dict[str, dict], list[str]]:
-    warns: list[str] = []
-    run_dirs = sorted(name for name, is_dir, _ in dest_entries if is_dir and RUN_DIR_RE.fullmatch(name))
-    run_set = set(run_dirs)
-    prev = dict(local_index["backups"]) if local_index is not None else {}
-    reconciled: dict[str, dict] = {}
-    missing_on_cloud = sorted(set(prev) - run_set)
-    if missing_on_cloud:
-        warns.append(f"本機清單與雲端不一致（雲端沒有 {','.join(missing_on_cloud[:5])}），以雲端為準")
-    missing_in_local: list[str] = []
-    changed_in_cloud: list[str] = []
-    for name in run_dirs:
-        cloud_entry = _entry_from_dir(dest / name)
-        if cloud_entry is None:
-            if name in prev:
-                changed_in_cloud.append(name)
-            continue
-        if name not in prev:
-            reconciled[name] = cloud_entry
-            if local_index is not None:
-                missing_in_local.append(name)
-        else:
-            if prev[name].get("package_names") != cloud_entry.get("package_names"):
-                changed_in_cloud.append(name)
-                reconciled[name] = cloud_entry
-            else:
-                reconciled[name] = prev[name]
-    if missing_in_local:
-        warns.append(f"本機清單與雲端不一致（本機沒有 {','.join(missing_in_local[:5])}），以雲端為準")
-    if changed_in_cloud:
-        warns.append(f"本機清單與雲端不一致（內容不同 {','.join(changed_in_cloud[:5])}），以雲端為準")
-    return reconciled, warns
-def _save_local_index(index_path: Path, dest: Path, backups: dict[str, dict], *, complete: bool) -> str | None:
-    payload = {"tool": TOOL_NAME, "version": 1, "destination": os.path.realpath(str(dest)), "complete": bool(complete), "updated_at": datetime.now(TAIPEI).isoformat(), "backups": dict(sorted(backups.items()))}
+        sb = p["source_bytes"] if _is_nonneg_int(p.get("source_bytes")) else int(p.get("size") or 0)
+        files = [{"name": f["name"], "size": f["size"], "sha256": shas.get(f["name"], "")} for f in p.get("files") or ()]
+        pkgs.append({"name": p["name"], "file_count": int(p.get("file_count") or 0), "size": int(p.get("size") or 0), "source_bytes": sb, "files": files})
+    payload = {"tool": TOOL_NAME, "version": 2, "destination": os.path.realpath(str(dest)), "run_id": run_id, "finished_at": finished_at, "package_names": list(pkg_names), "packages": pkgs}
     try:
         _write_json_atomic(index_path, payload)
         return None
@@ -567,19 +540,19 @@ def _is_good_backup(dir_path: Path) -> dict | None:
             if not stat.S_ISREG(fst.st_mode) or fst.st_size != fsize:
                 return None
     return data
-def _load_last_ok_packages(rec_path: Path, dest: Path, pkg_names: list[str], *, dest_entries=_UNSET, local_index: dict | None = None, timeout_sec: float = DEST_LIST_TIMEOUT) -> tuple[dict[str, dict], bool]:
+def _load_last_ok_packages(rec_path: Path, dest: Path, pkg_names: list[str], *, dest_entries=_UNSET, local_index: dict | None = None, timeout_sec: float = DEST_LIST_TIMEOUT) -> tuple[dict[str, dict], str | None]:
     target_set, corrupt = set(pkg_names), False
     if os.path.lexists(rec_path):
         try:
             data = json.loads(rec_path.read_text(encoding="utf-8")) if stat.S_ISREG(rec_path.lstat().st_mode) else None
             if not isinstance(data, dict) or data.get("tool") != TOOL_NAME or not isinstance(data.get("ok"), bool):
                 corrupt = True
-            elif data.get("ok") is True and isinstance(data.get("packages"), list) and set(data.get("package_names") or ()) == target_set:
-                return {p["name"]: p for p in data["packages"] if isinstance(p, dict) and isinstance(p.get("name"), str)}, False
+            elif data.get("ok") is True and isinstance(data.get("packages"), list) and set(data.get("package_names") or ()) == target_set and all(_valid_pkg_metrics(p, require_sha=False) for p in data["packages"]):
+                return {p["name"]: p for p in data["packages"]}, None
         except (OSError, ValueError):
             corrupt = True
     if corrupt:
-        return {}, True
+        return {}, "previous receipt is corrupt"
     if dest_entries is _UNSET and local_index is None:
         dest_entries = _list_dest_with_retry(dest, timeout_sec)
     if dest_entries is not None and dest_entries is not _UNSET:
@@ -587,19 +560,16 @@ def _load_last_ok_packages(rec_path: Path, dest: Path, pkg_names: list[str], *, 
         for name in candidates:
             doc = _is_good_backup(dest / name)
             if doc is not None and set(doc["package_names"]) == target_set:
-                return {p["name"]: p for p in doc["packages"] if isinstance(p, dict) and isinstance(p.get("name"), str)}, False
-        return {}, False
-    if local_index is not None:
-        for name in sorted(local_index["backups"], reverse=True):
-            entry = local_index["backups"][name]
-            if set(entry.get("package_names") or ()) == target_set:
-                return {p["name"]: p for p in entry["packages"] if isinstance(p, dict) and isinstance(p.get("name"), str)}, False
-    return {}, False
-def _check_shrink(pkg_name: str, info: dict, prev: dict | None, accept_shrink: set[str], corrupt_receipt: bool, shrink_check: str | None = None) -> None:
+                return {p["name"]: p for p in doc["packages"] if isinstance(p, dict) and isinstance(p.get("name"), str)}, None
+        return {}, None
+    if local_index is not None and set(local_index["package_names"]) == target_set:
+        return {p["name"]: p for p in local_index["packages"]}, None
+    return {}, "雲端資料夾列不出來且無可用的本機基準"
+def _check_shrink(pkg_name: str, info: dict, prev: dict | None, accept_shrink: set[str], unverifiable_reason: str | None, shrink_check: str | None = None) -> None:
     if pkg_name in accept_shrink:
         return
-    if corrupt_receipt:
-        raise RuntimeError(f"previous receipt is corrupt; cannot verify shrink for {pkg_name} (可以用 --accept-shrink {pkg_name})")
+    if unverifiable_reason is not None:
+        raise RuntimeError(f"{unverifiable_reason}; cannot verify shrink for {pkg_name} (可以用 --accept-shrink {pkg_name})")
     if prev is None:
         return
     pf, pb = int(prev.get("file_count") or 0), int(prev.get("source_bytes") if prev.get("source_bytes") is not None else (prev.get("size") or 0))
@@ -626,14 +596,19 @@ def wait_uploaded(paths: list[Path], timeout_sec: float, poll_sec: float) -> boo
             return False
         time.sleep(min(poll_sec, max(0.0, deadline - time.monotonic())))
     return True
+def _backup_all_uploaded(dir_path: Path, doc: dict) -> bool:
+    paths = [dir_path / "backup-receipt.json"] + [dir_path / f["name"] for p in doc["packages"] for f in p["files"]]
+    return all(is_uploaded(p) for p in paths)
 def _rename_failed_dir(dest: Path, src_dir: Path, base_id: str) -> str:
     if not os.path.lexists(src_dir) or src_dir.is_symlink() or not src_dir.is_dir():
-        return base_id
+        raise OSError(f"cannot rename non-directory: {src_dir}")
     target, idx = dest / f"{base_id}-FAILED", 1
     while os.path.lexists(target):
         target = dest / f"{base_id}-FAILED-{idx}"
         idx += 1
     os.replace(src_dir, target)
+    if not FAILED_DIR_RE.fullmatch(target.name) or os.path.lexists(src_dir) or not target.is_dir():
+        raise OSError(f"rename verification failed: {src_dir} -> {target}")
     return target.name
 def _mark_stale_running_failed(dest: Path, *, dest_entries=_UNSET, timeout_sec: float = DEST_LIST_TIMEOUT) -> list[str]:
     entries = _list_dest_with_retry(dest, timeout_sec) if dest_entries is _UNSET else dest_entries
@@ -648,7 +623,7 @@ def _mark_stale_running_failed(dest: Path, *, dest_entries=_UNSET, timeout_sec: 
     return sorted(marked)
 def prune_old_backups(dest: Path, keep: int, current_run_id: str, pkg_names: list[str], *, dest_entries=_UNSET, timeout_sec: float = DEST_LIST_TIMEOUT) -> tuple[list[str], list[str], list[str], list[str]]:
     entries = _list_dest_with_retry(dest, timeout_sec) if dest_entries is _UNSET else dest_entries
-    target_set, same_set, other_sets, failed_dirs, warnings = set(pkg_names), [], [], [], []
+    target_set, same_set, same_docs, other_sets, failed_dirs, warnings = set(pkg_names), [], {}, [], [], []
     for name, is_dir, _ in entries:
         if not is_dir:
             continue
@@ -657,17 +632,33 @@ def prune_old_backups(dest: Path, keep: int, current_run_id: str, pkg_names: lis
         elif RUN_DIR_RE.fullmatch(name):
             doc = _is_good_backup(dest / name)
             if doc is not None:
-                (same_set if set(doc["package_names"]) == target_set else other_sets).append(name)
+                if set(doc["package_names"]) == target_set:
+                    same_set.append(name)
+                    same_docs[name] = doc
+                else:
+                    other_sets.append(name)
     same_set.sort(reverse=True)
+    to_prune = [] if len(same_set) <= keep else [d for d in same_set[keep:] if d != current_run_id]
+    if to_prune:
+        to_keep = [d for d in same_set if d not in to_prune]
+        for kid in to_keep:
+            if not _backup_all_uploaded(dest / kid, same_docs[kid]):
+                warnings.append(f"保留備份 {kid} 上傳狀態未確認，本次不刪任何舊備份")
+                to_prune = []
+                break
     pruned_ok, cleaned_ok = [], []
-    for old in ([] if len(same_set) <= keep else [d for d in same_set[keep:] if d != current_run_id]):
+    for old in to_prune:
         try:
             moved_name = _rename_failed_dir(dest, dest / old, old)
+            if not FAILED_DIR_RE.fullmatch(moved_name):
+                raise OSError(f"refuse to delete non-FAILED dir: {moved_name}")
             shutil.rmtree(dest / moved_name)
             pruned_ok.append(old)
         except OSError as exc:
             warnings.append(f"failed to prune {old}: {exc}")
     for bad in sorted(failed_dirs):
+        if not FAILED_DIR_RE.fullmatch(bad):
+            continue
         try:
             shutil.rmtree(dest / bad)
             cleaned_ok.append(bad)
@@ -763,18 +754,13 @@ def _execute_run(cfg: dict, now: datetime, rec_path: Path, accept_shrink: set[st
         warnings.append(index_warn)
     cloud_entries, list_error, stale_marked = None, None, []
     try:
-        cloud_entries = _list_dest_with_retry(dest, list_timeout)
+        cloud_entries = _list_dest_with_retry(dest, list_timeout, warnings=warnings)
     except OSError as exc:
         list_error = str(exc)
-    index_backups: dict[str, dict] = {}
+        warnings.append(f"這次沒列到雲端清單，份數不明（{list_error}）")
     if cloud_entries is not None:
         stale_marked = _mark_stale_running_failed(dest, dest_entries=cloud_entries, timeout_sec=list_timeout)
-        index_backups, rec_warns = _reconcile_local_index(dest, cloud_entries, local_index)
-        warnings.extend(rec_warns)
-    else:
-        if local_index is not None:
-            index_backups = dict(local_index["backups"])
-    prev_pkgs, corrupt_receipt = _load_last_ok_packages(rec_path, dest, pkg_names, dest_entries=cloud_entries, local_index=local_index, timeout_sec=list_timeout)
+    prev_pkgs, unverifiable_reason = _load_last_ok_packages(rec_path, dest, pkg_names, dest_entries=cloud_entries, local_index=local_index, timeout_sec=list_timeout)
     stage, running_dir, final_dir = stage_root / run_id, dest / f"{run_id}-RUNNING", dest / run_id
     _write_json_atomic(rec_path, {"tool": TOOL_NAME, "ok": False, "result": "running", "run_id": run_id, "run_dir": running_dir.name, "started_at": started_iso, "finished_at": None, "package_names": pkg_names, "packages": [], "stale_running_marked": stale_marked})
     final_run_dir, top_error, renamed_to_final = running_dir.name, None, False
@@ -801,13 +787,15 @@ def _execute_run(cfg: dict, now: datetime, rec_path: Path, accept_shrink: set[st
             pt0 = time.monotonic()
             src_ids = None
             try:
+                if unverifiable_reason is not None and pkg["name"] not in accept_shrink:
+                    raise RuntimeError(f"{unverifiable_reason}; cannot verify shrink for {pkg['name']} (可以用 --accept-shrink {pkg['name']})")
                 vanished: list[str] = []
                 src_ids = _source_ids(pkg)
                 entries, excluded, skipped_large = collect_entries(pkg, vanished)
                 _check_must_include(pkg, {rel for _, rel, _, _ in entries}, excluded=excluded, skipped_large=skipped_large, vanished=vanished)
                 arts, info = build_bundles(pkg, entries, stage) if pkg.get("type") == "git-bundle" else build_tar(pkg, entries, stage, excluded, skipped_large, vanished)
                 _verify_source_ids(pkg, src_ids)
-                _check_shrink(pkg["name"], info, prev_pkgs.get(pkg["name"]), accept_shrink, corrupt_receipt, pkg.get("shrink_check"))
+                _check_shrink(pkg["name"], info, prev_pkgs.get(pkg["name"]), accept_shrink, unverifiable_reason, pkg.get("shrink_check"))
                 copied_meta = [_copy_atomic(a, running_dir) for a in arts]
                 file_shas[pkg["name"]] = {m[0].name: m[2] for m in copied_meta}
                 for art in arts:
@@ -851,15 +839,12 @@ def _execute_run(cfg: dict, now: datetime, rec_path: Path, accept_shrink: set[st
     keep_backups, has_notify, notify_limit = cfg.get("keep_backups", 4), "notify_over_backups" in cfg, cfg.get("notify_over_backups")
     backup_count, over_limit = None, None
     if all_ok:
-        index_backups[run_id] = _entry_from_run(run_id, finished_iso, pkg_names, results, file_shas)
         if cloud_entries is not None:
             if keep_backups is not None:
                 try:
-                    post_entries = _list_dest_with_retry(dest, list_timeout)
+                    post_entries = _list_dest_with_retry(dest, list_timeout, warnings=warnings)
                     pruned, cleaned_failed, other_sets, p_warns = prune_old_backups(dest, keep_backups, run_id, pkg_names, dest_entries=post_entries, timeout_sec=list_timeout)
                     warnings.extend(p_warns)
-                    for old_id in pruned:
-                        index_backups.pop(old_id, None)
                 except OSError as exc:
                     warnings.append(f"prune failed: {exc}")
             if has_notify:
@@ -869,22 +854,9 @@ def _execute_run(cfg: dict, now: datetime, rec_path: Path, accept_shrink: set[st
                 except OSError as exc:
                     warnings.append(f"count backups failed: {exc}")
                     backup_count, over_limit = None, None
-            save_warn = _save_local_index(index_path, dest, index_backups, complete=True)
-            if save_warn:
-                warnings.append(save_warn)
-        else:
-            warnings.append(f"這次沒列到雲端清單，用本機清單（{list_error}）")
-            idx_complete = bool(local_index is not None and local_index.get("complete") is True)
-            if has_notify:
-                if idx_complete:
-                    backup_count = len(index_backups)
-                    over_limit = backup_count > notify_limit
-                else:
-                    warnings.append("本機清單不完整或不存在，份數無法計算")
-                    backup_count, over_limit = None, None
-            save_warn = _save_local_index(index_path, dest, index_backups, complete=idx_complete)
-            if save_warn:
-                warnings.append(save_warn)
+        save_warn = _save_local_index(index_path, dest, run_id, finished_iso, pkg_names, results, file_shas)
+        if save_warn:
+            warnings.append(save_warn)
     else:
         if list_error:
             if top_error and "雲端資料夾列不出來" not in top_error:

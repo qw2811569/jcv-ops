@@ -39,9 +39,10 @@ HOOK_SNIPPET = r"""
 _DRILL_CTRL = None
 _DRILL_COUNT = 0
 _DRILL_STAGE = None
+_DRILL_IN_HOOK = False
 
 def _drill_load(stage):
-    global _DRILL_CTRL, _DRILL_COUNT, _DRILL_STAGE
+    global _DRILL_CTRL, _DRILL_COUNT, _DRILL_STAGE, _DRILL_IN_HOOK
     ctrl_env = __DRILL_CTRL_PATH__
     p = Path(ctrl_env)
     if not p.is_file():
@@ -52,7 +53,9 @@ def _drill_load(stage):
         return
     _DRILL_COUNT = 0
     _DRILL_STAGE = stage
+    _DRILL_IN_HOOK = False
     ignore_exact = set(_DRILL_CTRL.get('ignore_paths', []))
+    hit_paths = _DRILL_CTRL.get('hit_paths') or {}
     write_flags = (
         getattr(os, 'O_WRONLY', 0)
         | getattr(os, 'O_RDWR', 0)
@@ -86,17 +89,19 @@ def _drill_load(stage):
                         break
                 return ' '.join(parts)
             if exe == 'sandbox-exec':
-                stage = 'unknown'
+                stage_tok = 'unknown'
                 for tok in cmd:
                     if tok in ('export', 'collect', 'push'):
-                        stage = tok
+                        stage_tok = tok
                         break
-                return f'sandbox-exec {stage}'
+                return f'sandbox-exec {stage_tok}'
             return ' '.join(cmd[:5])
         s = str(args[0])
         return s[-80:] if len(s) > 80 else s
     def _hook(ev, args):
-        global _DRILL_COUNT
+        global _DRILL_COUNT, _DRILL_IN_HOOK
+        if _DRILL_IN_HOOK:
+            return
         matched = False
         if ev == 'open':
             if len(args) >= 3 and not isinstance(args[0], int) and not _ignored(args[0]):
@@ -107,6 +112,8 @@ def _drill_load(stage):
                     matched = True
         elif ev in ('os.rename', 'os.remove', 'os.mkdir', 'os.symlink', 'subprocess.Popen'):
             if ev == 'os.remove' and args and _ignored(args[0]):
+                return
+            if ev == 'os.rename' and len(args) >= 2 and (_ignored(args[0]) or _ignored(args[1])):
                 return
             matched = True
         elif ev.startswith('shutil.'):
@@ -120,6 +127,16 @@ def _drill_load(stage):
             sys.stderr.write('__DRILL_AUDIT__' + json.dumps(rec, ensure_ascii=False) + '\n')
             sys.stderr.flush()
         elif mode == 'kill' and _DRILL_STAGE == _DRILL_CTRL.get('stage') and _DRILL_COUNT == _DRILL_CTRL.get('idx'):
+            _DRILL_IN_HOOK = True
+            hp = hit_paths.get(_DRILL_STAGE)
+            if hp:
+                payload = json.dumps({'stage': _DRILL_STAGE, 'idx': _DRILL_COUNT, 'event': ev, 'detail': _detail(ev, args)}, ensure_ascii=False).encode('utf-8')
+                fd = os.open(hp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                try:
+                    os.write(fd, payload)
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
             os.kill(os.getpid(), 9)
     sys.addaudithook(_hook)
 # --- END DRILL HOOK ---
@@ -194,9 +211,14 @@ def build_patched_program(root: Path, remote: Path, ctrl_path: Path, audit_log: 
     if main_guard not in patched:
         raise RuntimeError("main guard anchor not found")
     patched = patched.replace(main_guard, override + main_guard, 1)
-    # In child(), capture __DRILL_AUDIT__ lines from stderr into audit_log before stderr truncation
+    # In child(), capture __DRILL_AUDIT__ lines and child exit returncode (M8) before stderr truncation
     old_err = "    sys.stderr.write(err[-4000:])\n"
+    child_exit_log = root / "child-exit.jsonl"
     new_err = (
+        f"    with open({str(child_exit_log)!r}, 'a', encoding='utf-8') as _cf:\n"
+        "        _cf.write(json.dumps({'stage': kind, 'returncode': code}) + '\\n')\n"
+        "        _cf.flush()\n"
+        "        os.fsync(_cf.fileno())\n"
         "    _kept = []\n"
         "    _audits = []\n"
         "    for _ln in err.splitlines():\n"
@@ -476,7 +498,10 @@ def discover_events() -> list[dict]:
     try:
         fx = make_fixture(root)
         fx["ctrl"].write_text(
-            json.dumps({"mode": "discover", "ignore_paths": [str(fx["audit_log"])]}),
+            json.dumps({
+                "mode": "discover",
+                "ignore_paths": [str(fx["audit_log"]), str(fx["root"] / "child-exit.jsonl")],
+            }),
             encoding="utf-8",
         )
         res = run_prog(fx, "run", "--config", str(fx["cfg"]), timeout=45)
@@ -547,14 +572,52 @@ def run_one_kill(ev: dict, *, case_name: str = "kill-rerun", require_remote_push
     root = make_temp_root(f"dr-imap-{stage}{idx}-")
     try:
         fx = make_fixture(root)
+        hit_paths = {
+            "run": str(fx["root"] / ".drill-hit-run.json"),
+            "export": str(fx["exports"] / ".drill-hit-export.json"),
+            "collect": str(fx["spool"] / ".drill-hit-collect.json"),
+            "push": str(fx["state"] / ".drill-hit-push.json"),
+        }
+        child_exit_log = fx["root"] / "child-exit.jsonl"
+        ignore_paths = list(hit_paths.values()) + [str(child_exit_log), str(fx["audit_log"])]
         fx["ctrl"].write_text(
-            json.dumps({"mode": "kill", "stage": stage, "idx": idx, "ignore_paths": []}),
+            json.dumps({
+                "mode": "kill",
+                "stage": stage,
+                "idx": idx,
+                "hit_paths": hit_paths,
+                "ignore_paths": ignore_paths,
+            }),
             encoding="utf-8",
         )
         res = run_prog(fx, "run", "--config", str(fx["cfg"]), timeout=30)
         errs: list[str] = []
         if res.returncode == 0:
             return make_row(case_name, label, 0, False, "kill did not trigger (rc=0)")
+        # M8: verify fsync'd hit record matches exact (stage, idx, event) AND process died with SIGKILL.
+        hit_file = Path(hit_paths[stage])
+        if not hit_file.is_file():
+            return make_row(case_name, label, 0, False, f"kill hit marker missing for {stage}#{idx}")
+        try:
+            hit = json.loads(hit_file.read_text(encoding="utf-8"))
+        except ValueError as exc:
+            return make_row(case_name, label, 0, False, f"kill hit marker corrupt: {exc}")
+        if hit.get("stage") != stage or hit.get("idx") != idx or hit.get("event") != ev["event"]:
+            return make_row(case_name, label, 0, False, f"kill hit mismatch: got {hit} want {stage}#{idx} {ev['event']}")
+        hit_file.unlink(missing_ok=True)
+        if stage == "run":
+            if res.returncode != -signal.SIGKILL:
+                return make_row(case_name, label, 0, False, f"expected run SIGKILL (-9), got rc={res.returncode}")
+        else:
+            child_rcs = []
+            if child_exit_log.is_file():
+                for ln in child_exit_log.read_text(encoding="utf-8").splitlines():
+                    if ln.strip():
+                        obj = json.loads(ln)
+                        if obj.get("stage") == stage:
+                            child_rcs.append(obj.get("returncode"))
+            if -signal.SIGKILL not in child_rcs:
+                return make_row(case_name, label, 0, False, f"expected {stage} child SIGKILL (-9), got {child_rcs}")
         # Check killed run did not record RUN_OK prematurely unless it genuinely finished.
         last_path = fx["state"] / "last-run.json"
         if last_path.is_file():

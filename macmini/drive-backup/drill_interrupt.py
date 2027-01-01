@@ -25,6 +25,8 @@ TEST_FILE = HERE / "test_drive_backup.py"
 FAKE_ID = "1fakeDriveItemIdForDrill000000001"
 RUN_DIR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}-\d{6}$")
 RUNNING_DIR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}-\d{6}-RUNNING$")
+FAILED_DIR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}-\d{6}-FAILED(?:-\d+)?$")
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 BASE_TIME = "2026-12-27T09:00:00+08:00"
 BASE_RUN_ID = "2026-12-27-090000"
 OLD_IDS = ("2026-12-13-090000", "2026-12-20-090000")
@@ -39,7 +41,7 @@ WRITE_OFLAGS = (
 )
 PKG_NAMES = ["data-pkg", "git-pkg"]
 SUBPROCESS_TIMEOUT = 15
-LOCAL_WARN_TOKEN = "這次沒列到雲端清單，用本機清單"
+LOCAL_WARN_TOKEN = "這次沒列到雲端清單，份數不明"
 LIST_FAIL_TOKEN = "雲端資料夾列不出來"
 
 
@@ -388,9 +390,13 @@ mode = ctrl["mode"]
 if mode in ("discover", "kill"):
     events = []
     count = 0
+    in_hook = False
     kill_at = ctrl.get("kill_at")
+    hit_out = ctrl.get("hit_out")
     def hook(ev, args):
-        global count
+        global count, in_hook
+        if in_hook:
+            return
         matched = False
         if ev == "open":
             if len(args) >= 3 and not isinstance(args[0], int) and not _is_ignored(args[0]):
@@ -402,6 +408,8 @@ if mode in ("discover", "kill"):
         elif ev in ("os.rename", "os.remove", "os.mkdir", "os.symlink", "subprocess.Popen"):
             if ev == "os.remove" and args and _is_ignored(args[0]):
                 return
+            if ev == "os.rename" and len(args) >= 2 and (_is_ignored(args[0]) or _is_ignored(args[1])):
+                return
             matched = True
         elif ev.startswith("shutil."):
             matched = True
@@ -411,6 +419,15 @@ if mode in ("discover", "kill"):
         if mode == "discover":
             events.append({"idx": count, "event": ev, "detail": _detail(ev, args)})
         elif count == kill_at:
+            in_hook = True
+            if hit_out:
+                payload = json.dumps({"idx": count, "event": ev, "detail": _detail(ev, args)}, ensure_ascii=False).encode("utf-8")
+                fd = os.open(hit_out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                try:
+                    os.write(fd, payload)
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
             os.kill(os.getpid(), signal.SIGKILL)
     sys.addaudithook(hook)
     rc = db.main(["--config", ctrl["cfg"], "--now", ctrl["now"]])
@@ -431,8 +448,6 @@ if mode == "vanished_mid_read":
 
 if mode in ("dest_hang", "dest_eintr"):
     state = {"build_tar_called": False, "build_bundles_called": False, "list_calls": 0}
-    orig_scandir = os.scandir
-    orig_run = subprocess.run
     orig_mkdir = Path.mkdir
     orig_tar = db.build_tar
     orig_bundles = db.build_bundles
@@ -443,33 +458,13 @@ if mode in ("dest_hang", "dest_eintr"):
         except OSError:
             return False
 
-    def fake_scandir(path="."):
-        if _is_dest(path):
-            state["list_calls"] += 1
-            if mode == "dest_hang":
-                time.sleep(60)
-            raise InterruptedError(4, "Interrupted system call")
-        return orig_scandir(path)
-
-    def fake_run(argv, *args, **kwargs):
-        cmd = argv if isinstance(argv, (list, tuple)) else [str(argv)]
-        joined = " ".join(str(x) for x in cmd)
-        # Detect listing subprocess spawned by patched drive_backup.py
-        if (
-            len(cmd) >= 2
-            and os.path.basename(str(cmd[0])).startswith("python")
-            and dest_real in [os.path.realpath(str(x)) if os.path.exists(str(x)) else str(x) for x in cmd]
-            and "--config" not in cmd
-            and "xattr" not in joined
-            and "fileproviderctl" not in joined
-        ):
-            state["list_calls"] += 1
-            if mode == "dest_hang":
-                sub_code = "import time; time.sleep(60)"
-            else:
-                sub_code = "raise InterruptedError(4, 'Interrupted system call')"
-            return orig_run([sys.executable, "-c", sub_code], *args, **kwargs)
-        return orig_run(argv, *args, **kwargs)
+    def fake_list_argv(dest):
+        state["list_calls"] += 1
+        if mode == "dest_hang":
+            sub_code = "import time\ntime.sleep(60)\n"
+        else:
+            sub_code = "raise InterruptedError(4, 'Interrupted system call')\n"
+        return [sys.executable, "-I", "-B", "-c", sub_code, str(dest)]
 
     def fake_mkdir(self_p, *args, **kwargs):
         if ctrl.get("fail_mkdir") and self_p.name.endswith("-RUNNING") and _is_dest(self_p.parent):
@@ -485,8 +480,7 @@ if mode in ("dest_hang", "dest_eintr"):
         return orig_bundles(*args, **kwargs)
 
     try:
-        with patch.object(db.os, "scandir", side_effect=fake_scandir), \
-             patch.object(db.subprocess, "run", side_effect=fake_run), \
+        with patch.object(db, "_list_dest_argv", side_effect=fake_list_argv), \
              patch.object(Path, "mkdir", autospec=True, side_effect=fake_mkdir), \
              patch.object(db, "build_tar", side_effect=spy_tar), \
              patch.object(db, "build_bundles", side_effect=spy_bundles):
@@ -589,13 +583,46 @@ def discover_events() -> list[dict]:
         return json.loads(events_out.read_text(encoding="utf-8"))
 
 
-def run_one_kill(ev: dict) -> dict:
+def _snap_dir(path: Path) -> dict[str, str]:
+    return {p.name: sha256_file(p) for p in sorted(path.iterdir()) if p.is_file()}
+
+
+def _verify_minimal_index(fx: dict, expected_run_id: str) -> list[str]:
+    errs: list[str] = []
+    if not fx["index"].is_file():
+        return ["local index missing after success"]
+    try:
+        doc = json.loads(fx["index"].read_text(encoding="utf-8"))
+    except ValueError as exc:
+        return [f"local index corrupt: {exc}"]
+    if doc.get("version") != 2 or doc.get("run_id") != expected_run_id:
+        errs.append(f"local index version/run_id mismatch: {doc.get('version')}/{doc.get('run_id')}")
+    if doc.get("package_names") != PKG_NAMES:
+        errs.append(f"local index package_names mismatch: {doc.get('package_names')!r}")
+    if "complete" in doc or "backups" in doc:
+        errs.append("local index contains legacy complete/backups fields")
+    bdir = fx["dest"] / expected_run_id
+    for p in doc.get("packages") or []:
+        for k in ("file_count", "size", "source_bytes"):
+            if type(p.get(k)) is not int or p[k] < 0:
+                errs.append(f"local index bad {k} for {p.get('name')}: {p.get(k)!r}")
+        for f in p.get("files") or []:
+            sha = f.get("sha256")
+            if not (isinstance(sha, str) and HEX64_RE.fullmatch(sha)):
+                errs.append(f"local index bad sha256 for {f.get('name')}")
+            elif (bdir / f["name"]).is_file() and sha256_file(bdir / f["name"]) != sha:
+                errs.append(f"local index sha256 mismatch for {f['name']}")
+    return errs
+
+
+def run_one_kill(ev: dict, *, rename_final_idx: int) -> dict:
     idx = ev["idx"]
     label = f"#{idx} {ev['event']} ({ev['detail']})"
     with tempfile.TemporaryDirectory(prefix=f"dr-k{idx}-", dir=_internal_temp_base()) as td:
         fx = make_fixture(Path(os.path.realpath(td)))
         seed_old_backups(fx)
         cfg = write_cfg(fx, keep_backups=2)
+        hit_out = fx["root"] / "kill-hit.json"
         ctrl = {
             "mode": "kill",
             "script": str(SCRIPT),
@@ -603,28 +630,46 @@ def run_one_kill(ev: dict) -> dict:
             "dest": str(fx["dest"]),
             "now": BASE_TIME,
             "kill_at": idx,
-            "ignore_paths": [],
+            "hit_out": str(hit_out),
+            "ignore_paths": [str(hit_out)],
         }
         proc, timed = run_harness(ctrl, fx, timeout=20)
         if timed or proc is None:
             return make_row("kill-rerun", label, 0, False, "killed run timed out")
         if proc.returncode != -signal.SIGKILL:
-            # Some events happen in a different order or conditional path; flag clearly.
-            if proc.returncode == 0:
-                return make_row("kill-rerun", label, 0, False, f"expected SIGKILL, got rc=0")
             return make_row("kill-rerun", label, 0, False, f"expected SIGKILL, got rc={proc.returncode}")
+        if not hit_out.is_file():
+            return make_row("kill-rerun", label, 0, False, "kill hit marker missing (SIGKILL not verified)")
+        try:
+            hit = json.loads(hit_out.read_text(encoding="utf-8"))
+        except ValueError as exc:
+            return make_row("kill-rerun", label, 0, False, f"kill hit marker corrupt: {exc}")
+        if hit.get("idx") != idx or hit.get("event") != ev["event"]:
+            return make_row("kill-rerun", label, 0, False, f"kill hit mismatch: got {hit} want idx={idx} event={ev['event']}")
+        hit_out.unlink(missing_ok=True)
         errs: list[str] = []
         # Check killed run never wrote ok=True for unfinished BASE_RUN_ID.
         if fx["receipt"].is_file():
             try:
                 rec_after_kill = json.loads(fx["receipt"].read_text(encoding="utf-8"))
                 if rec_after_kill.get("ok") is True and rec_after_kill.get("run_id") == BASE_RUN_ID:
-                    final_dir = fx["dest"] / BASE_RUN_ID
-                    rerrs = verify_restore(final_dir, fx, check_lock=False)
+                    rerrs = verify_restore(fx["dest"] / BASE_RUN_ID, fx, check_lock=False)
                     if rerrs:
                         errs.append(f"receipt lied ok=True after kill: {'; '.join(rerrs)}")
             except ValueError:
-                pass  # half-written receipt is expected when killed during receipt write
+                pass
+        # M7: fix expected retention BEFORE rerun based on kill index + pre-rerun snapshot.
+        expect_base_kept = idx > rename_final_idx
+        if expect_base_kept:
+            kept_old = BASE_RUN_ID
+            if not (fx["dest"] / BASE_RUN_ID).is_dir():
+                return make_row("kill-rerun", label, 0, False, f"expected {BASE_RUN_ID} present before rerun (idx>{rename_final_idx})")
+            errs.extend(verify_restore(fx["dest"] / BASE_RUN_ID, fx, check_lock=False))
+        else:
+            kept_old = "2026-12-20-090000"
+            if (fx["dest"] / BASE_RUN_ID).exists():
+                return make_row("kill-rerun", label, 0, False, f"unexpected {BASE_RUN_ID} before rerun (idx<={rename_final_idx})")
+        kept_old_snap = _snap_dir(fx["dest"] / kept_old)
         # Re-run up to 3 rounds without cleaning anything.
         recovered = False
         rounds_used = 0
@@ -645,14 +690,19 @@ def run_one_kill(ev: dict) -> dict:
         leftover_running = sorted(p.name for p in fx["dest"].iterdir() if RUNNING_DIR_RE.fullmatch(p.name))
         if leftover_running:
             errs.append(f"leftover -RUNNING: {leftover_running}")
+        leftover_failed = sorted(p.name for p in fx["dest"].iterdir() if FAILED_DIR_RE.fullmatch(p.name))
+        if leftover_failed:
+            errs.append(f"leftover -FAILED: {leftover_failed}")
+        want = sorted([kept_old, final_run_id])
         completed = sorted(p.name for p in fx["dest"].iterdir() if RUN_DIR_RE.fullmatch(p.name) and p.is_dir())
-        if BASE_RUN_ID in completed:
-            want = [BASE_RUN_ID, final_run_id]
-            errs.extend(verify_restore(fx["dest"] / BASE_RUN_ID, fx, check_lock=False))
-        else:
-            want = ["2026-12-20-090000", final_run_id]
         if completed != want:
             errs.append(f"completed dirs mismatch: got {completed} want {want}")
+        if (fx["dest"] / kept_old).is_dir():
+            if _snap_dir(fx["dest"] / kept_old) != kept_old_snap:
+                errs.append(f"kept backup {kept_old} contents changed during rerun")
+        else:
+            errs.append(f"kept backup {kept_old} vanished after rerun")
+        errs.extend(_verify_minimal_index(fx, final_run_id))
         return make_row("kill-rerun", label, rounds_used, not errs, "; ".join(errs) or "ok")
 
 
@@ -739,29 +789,27 @@ def case_source_vanished_mid_read() -> dict:
         return make_row("source-vanished-mid-read", "-", 1, not errs, "; ".join(errs) or "ok")
 
 
-def _case_dest_list(case_name: str, mode: str, *, use_local_index: bool, unwritable: bool) -> dict:
+def _case_dest_list(case_name: str, mode: str) -> dict:
     with tempfile.TemporaryDirectory(prefix=f"dr-{case_name}-", dir=_internal_temp_base()) as td:
         fx = make_fixture(Path(os.path.realpath(td)))
-        extra_cfg = {"dest_list_timeout_sec": 1}
-        if case_name == "dest-list-hang-local-index":
-            extra_cfg.update(keep_backups=None, notify_over_backups=2)
-        elif case_name == "dest-list-hang-no-local-index":
-            extra_cfg.update(keep_backups=2, notify_over_backups=1)
-        elif case_name == "dest-list-eintr-local-index":
-            extra_cfg.update(keep_backups=2, notify_over_backups=2)
-        else:
-            extra_cfg.update(keep_backups=2)
-        cfg = write_cfg(fx, **extra_cfg)
-        if use_local_index:
-            # Run 1 succeeds normally to create local index.
-            seed_old_backups(fx, ("2026-12-13-090000",))
-            r1 = run_cli(cfg, "2026-12-20T09:00:00+08:00", fx)
+        unwritable = case_name.endswith("-unwritable")
+        refuse_m4 = case_name == "dest-list-hang-no-baseline-refuse"
+        cfg = write_cfg(fx, keep_backups=2, notify_over_backups=1, dest_list_timeout_sec=1)
+        seed_old_backups(fx)
+        if case_name in ("dest-list-hang-local-index", "dest-list-eintr-local-index"):
+            r1 = run_cli(cfg, "2026-12-21T09:00:00+08:00", fx)
             if r1.returncode != 0:
                 return make_row(case_name, "-", 1, False, f"warmup run failed: {r1.stderr[:120]}")
-            old_before = sorted(p.name for p in fx["dest"].iterdir() if RUN_DIR_RE.fullmatch(p.name))
-        else:
-            seed_old_backups(fx)
-            old_before = list(OLD_IDS)
+            fx["receipt"].write_text(json.dumps({"tool": "jcv-drive-backup", "ok": False, "result": "failed"}), encoding="utf-8")
+        elif case_name == "dest-list-hang-first-upgrade-last-json":
+            r1 = run_cli(cfg, "2026-12-21T09:00:00+08:00", fx)
+            if r1.returncode != 0:
+                return make_row(case_name, "-", 1, False, f"warmup run failed: {r1.stderr[:120]}")
+            fx["index"].unlink(missing_ok=True)
+        elif refuse_m4:
+            fx["receipt"].write_text(json.dumps({"tool": "jcv-drive-backup", "ok": False, "result": "failed"}), encoding="utf-8")
+        old_before = sorted(p.name for p in fx["dest"].iterdir() if RUN_DIR_RE.fullmatch(p.name))
+        old_snaps = {oid: _snap_dir(fx["dest"] / oid) for oid in old_before}
         state_out = fx["root"] / "state.json"
         ctrl = {
             "mode": mode,
@@ -776,86 +824,101 @@ def _case_dest_list(case_name: str, mode: str, *, use_local_index: bool, unwrita
         proc, timed = run_harness(ctrl, fx, timeout=12)
         state = json.loads(state_out.read_text(encoding="utf-8")) if state_out.is_file() else {}
         if timed or proc is None:
-            return make_row(case_name, mode, 1, False, "hung past timeout (no dest-list timeout)")
+            return make_row(case_name, mode, 1, False, "hung past timeout")
         errs: list[str] = []
         rec = json.loads(fx["receipt"].read_text(encoding="utf-8")) if fx["receipt"].is_file() else {}
         for oid in old_before:
             if not (fx["dest"] / oid).is_dir():
                 errs.append(f"old backup deleted: {oid}")
+            elif _snap_dir(fx["dest"] / oid) != old_snaps[oid]:
+                errs.append(f"old backup modified: {oid}")
         lock_err = check_lock_free(fx["dest"], fx["root"])
         if lock_err:
             errs.append(lock_err)
-        if unwritable:
+        if state.get("list_calls", 0) < 2:
+            errs.append(f"expected retry (list_calls>=2), got {state.get('list_calls')}")
+        warnings = rec.get("warnings") or []
+        if not any(LOCAL_WARN_TOKEN in str(w) for w in warnings):
+            errs.append(f"warnings missing '{LOCAL_WARN_TOKEN}': {warnings!r}")
+        if unwritable or refuse_m4:
             if proc.returncode == 0 or rec.get("ok") is not False:
                 errs.append(f"expected failure, got rc={proc.returncode} ok={rec.get('ok')!r}")
-            if LIST_FAIL_TOKEN not in str(rec.get("error", "")):
-                errs.append(f"error missing '{LIST_FAIL_TOKEN}': {rec.get('error')!r}")
             if state.get("build_tar_called") or state.get("build_bundles_called"):
-                errs.append("packaging ran despite dest list + mkdir failure")
-            if state.get("list_calls", 0) < 2:
-                errs.append(f"expected retry (list_calls>=2), got {state.get('list_calls')}")
+                errs.append("packaging ran despite pre-check failure")
+            if unwritable and LIST_FAIL_TOKEN not in str(rec.get("error", "")):
+                errs.append(f"error missing '{LIST_FAIL_TOKEN}': {rec.get('error')!r}")
+            if refuse_m4:
+                pkg_errs = " ".join(str(p.get("error", "")) for p in rec.get("packages") or [])
+                if "--accept-shrink" not in pkg_errs:
+                    errs.append(f"missing --accept-shrink hint: {pkg_errs!r}")
         else:
             if proc.returncode != 0 or rec.get("ok") is not True:
                 errs.append(f"expected ok=True fallback, got rc={proc.returncode} err={rec.get('error')!r}")
-            warnings = rec.get("warnings") or []
-            if not any(LOCAL_WARN_TOKEN in str(w) for w in warnings):
-                errs.append(f"warnings missing '{LOCAL_WARN_TOKEN}': {warnings!r}")
-            if state.get("list_calls", 0) < 2:
-                errs.append(f"expected retry (list_calls>=2), got {state.get('list_calls')}")
-            if case_name == "dest-list-hang-local-index":
-                if rec.get("backup_count") != 3 or rec.get("over_limit") is not True:
-                    errs.append(f"expected backup_count=3 over_limit=True, got {rec.get('backup_count')}/{rec.get('over_limit')}")
-            elif case_name == "dest-list-hang-no-local-index":
-                if rec.get("backup_count") is not None or rec.get("over_limit") is not None:
-                    errs.append(f"expected backup_count=None over_limit=None (never 0), got {rec.get('backup_count')}/{rec.get('over_limit')}")
-            elif case_name == "dest-list-eintr-local-index":
-                if rec.get("pruned"):
-                    errs.append(f"must not prune when cloud list failed: {rec.get('pruned')!r}")
+            if rec.get("backup_count") is not None or rec.get("over_limit") is not None:
+                errs.append(f"expected backup_count=None over_limit=None, got {rec.get('backup_count')}/{rec.get('over_limit')}")
+            if rec.get("pruned"):
+                errs.append(f"must not prune when cloud list failed: {rec.get('pruned')!r}")
             errs.extend(verify_restore(fx["dest"] / BASE_RUN_ID, fx))
+            errs.extend(_verify_minimal_index(fx, BASE_RUN_ID))
         return make_row(case_name, mode, 1, not errs, "; ".join(errs) or "ok")
 
 
-def case_local_index_reconcile() -> dict:
-    with tempfile.TemporaryDirectory(prefix="dr-idxrec-", dir=_internal_temp_base()) as td:
+def case_corrupt_index_cloud_ok() -> dict:
+    with tempfile.TemporaryDirectory(prefix="dr-coridx-", dir=_internal_temp_base()) as td:
         fx = make_fixture(Path(os.path.realpath(td)))
         cfg = write_cfg(fx, keep_backups=None, notify_over_backups=5)
-        r1 = run_cli(cfg, "2026-12-20T09:00:00+08:00", fx)
-        if r1.returncode != 0:
-            return make_row("local-index-reconcile", "-", 1, False, f"run1 failed: {r1.stderr[:120]}")
+        fx["index"].parent.mkdir(parents=True, exist_ok=True)
+        fx["index"].write_text("{corrupt", encoding="utf-8")
+        r = run_cli(cfg, BASE_TIME, fx)
         errs = []
-        if not fx["index"].is_file():
-            errs.append("local index not created on success")
+        if r.returncode != 0:
+            errs.append(f"failed on corrupt local index: {r.stderr[:120]}")
         else:
-            # 1) Mismatch: add bogus entry to local index; cloud must win + warn
-            idx_doc = json.loads(fx["index"].read_text(encoding="utf-8"))
-            idx_doc.setdefault("backups", {})["2026-12-01-090000"] = {"run_id": "2026-12-01-090000", "package_names": PKG_NAMES, "packages": []}
-            fx["index"].write_text(json.dumps(idx_doc), encoding="utf-8")
-            r2 = run_cli(cfg, "2026-12-27T09:00:00+08:00", fx)
-            if r2.returncode != 0:
-                errs.append(f"run2 failed: {r2.stderr[:120]}")
-            else:
-                rec2 = json.loads(fx["receipt"].read_text(encoding="utf-8"))
-                if not rec2.get("warnings"):
-                    errs.append("missing warning on local-index vs cloud mismatch")
-                if rec2.get("backup_count") != 2:
-                    errs.append(f"cloud count should win (2), got {rec2.get('backup_count')}")
-                idx2 = json.loads(fx["index"].read_text(encoding="utf-8"))
-                if "2026-12-01-090000" in idx2.get("backups", {}):
-                    errs.append("bogus local-index entry was not reconciled away")
-            # 2) Corrupt local index must not fail run and must be rebuilt
-            fx["index"].write_text("{corrupt", encoding="utf-8")
-            r3 = run_cli(cfg, "2026-12-27T09:10:00+08:00", fx)
-            if r3.returncode != 0:
-                errs.append(f"run3 failed on corrupt local index: {r3.stderr[:120]}")
-            else:
-                try:
-                    idx3 = json.loads(fx["index"].read_text(encoding="utf-8"))
-                    if idx3.get("complete") is not True or len(idx3.get("backups", {})) != 3:
-                        errs.append(f"rebuilt index unexpected: complete={idx3.get('complete')} count={len(idx3.get('backups', {}))}")
-                except ValueError as exc:
-                    errs.append(f"local index still corrupt: {exc}")
-                errs.extend(verify_restore(fx["dest"] / "2026-12-27-091000", fx))
-        return make_row("local-index-reconcile", "-", 2, not errs, "; ".join(errs) or "ok")
+            rec = json.loads(fx["receipt"].read_text(encoding="utf-8"))
+            if not any("已當成沒有" in str(w) for w in rec.get("warnings") or []):
+                errs.append("missing corrupt index warning")
+            errs.extend(verify_restore(fx["dest"] / BASE_RUN_ID, fx))
+            errs.extend(_verify_minimal_index(fx, BASE_RUN_ID))
+        return make_row("dest-list-corrupt-index-cloud-ok", "-", 1, not errs, "; ".join(errs) or "ok")
+
+
+def case_b2_unverified_retained_no_prune() -> dict:
+    with tempfile.TemporaryDirectory(prefix="dr-b2-", dir=_internal_temp_base()) as td:
+        fx = make_fixture(Path(os.path.realpath(td)))
+        seed_old_backups(fx)
+        cfg = write_cfg(fx, keep_backups=2)
+        env = make_fake_drive_tools(fx["bin"])
+        env["HOME"] = str(fx["root"])
+        env["TMPDIR"] = _internal_temp_base()
+        # Override xattr so retained backup 2026-12-20-090000 fails upload verification.
+        _write_exec(
+            fx["bin"] / "xattr",
+            "#!/bin/sh\n"
+            "case \"$3\" in\n"
+            "  *2026-12-20-090000*) exit 1 ;;\n"
+            "esac\n"
+            f"echo '{FAKE_ID}'\nexit 0\n",
+        )
+        r = subprocess.run(
+            [sys.executable, "-B", str(SCRIPT), "--config", str(cfg), "--now", BASE_TIME],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=30,
+        )
+        errs = []
+        if r.returncode != 0:
+            errs.append(f"run failed: {r.stderr[:120]}")
+        else:
+            rec = json.loads(fx["receipt"].read_text(encoding="utf-8"))
+            if rec.get("pruned"):
+                errs.append(f"should not prune when retained backup unverified: {rec.get('pruned')}")
+            if not (fx["dest"] / OLD_IDS[0]).is_dir():
+                errs.append(f"oldest backup deleted despite unverified retained backup: {OLD_IDS[0]}")
+            if not any("上傳狀態未確認" in str(w) for w in rec.get("warnings") or []):
+                errs.append(f"missing B2 warning: {rec.get('warnings')}")
+            errs.extend(verify_restore(fx["dest"] / BASE_RUN_ID, fx))
+        return make_row("b2-unverified-retained-no-prune", "-", 1, not errs, "; ".join(errs) or "ok")
 
 
 def run_existing_test(test_method: str, case_label: str) -> dict:
@@ -918,15 +981,19 @@ def main(argv: list[str] | None = None) -> int:
 
     if want("kill-rerun") or only_kill_idx is not None:
         events = discover_events()
+        rename_final_idx = next(
+            (e["idx"] for e in events if e["event"] == "os.rename" and e["detail"] == f"{BASE_RUN_ID}-RUNNING->{BASE_RUN_ID}"),
+            len(events) + 1,
+        )
         if only_kill_idx is not None:
             sampled = [e for e in events if e["idx"] == only_kill_idx]
         else:
             sampled = sample_events(events, 60)
-        print(f"AUDIT_EVENTS total={len(events)} sampled={len(sampled)}")
+        print(f"AUDIT_EVENTS total={len(events)} sampled={len(sampled)} rename_final_idx={rename_final_idx}")
         for e in sampled:
             print(f"  SAMPLE #{e['idx']} {e['event']} {e['detail']}")
         with ThreadPoolExecutor(max_workers=workers) as ex:
-            futs = {ex.submit(run_one_kill, e): e["idx"] for e in sampled}
+            futs = {ex.submit(run_one_kill, e, rename_final_idx=rename_final_idx): e["idx"] for e in sampled}
             done_map = {}
             for fut in as_completed(futs):
                 done_map[futs[fut]] = fut.result()
@@ -945,18 +1012,22 @@ def main(argv: list[str] | None = None) -> int:
         rows.append(run_existing_test("test_vanished_subdir_during_walk_and_files_before_tar", "vanished-subdir-existing"))
 
     dest_cases = [
-        ("dest-list-hang-local-index", "dest_hang", True, False),
-        ("dest-list-hang-no-local-index", "dest_hang", False, False),
-        ("dest-list-hang-unwritable", "dest_hang", False, True),
-        ("dest-list-eintr-local-index", "dest_eintr", True, False),
-        ("dest-list-eintr-unwritable", "dest_eintr", False, True),
+        ("dest-list-hang-local-index", "dest_hang"),
+        ("dest-list-hang-first-upgrade-last-json", "dest_hang"),
+        ("dest-list-hang-no-baseline-refuse", "dest_hang"),
+        ("dest-list-hang-unwritable", "dest_hang"),
+        ("dest-list-eintr-local-index", "dest_eintr"),
+        ("dest-list-eintr-unwritable", "dest_eintr"),
     ]
-    for name, mode, use_idx, unwritable in dest_cases:
+    for name, mode in dest_cases:
         if want(name) or (only == "dest-list-hang" and mode == "dest_hang") or (only == "dest-list-eintr" and mode == "dest_eintr"):
-            rows.append(_case_dest_list(name, mode, use_local_index=use_idx, unwritable=unwritable))
+            rows.append(_case_dest_list(name, mode))
 
-    if want("local-index-reconcile"):
-        rows.append(case_local_index_reconcile())
+    if want("dest-list-corrupt-index-cloud-ok"):
+        rows.append(case_corrupt_index_cloud_ok())
+
+    if want("b2-unverified-retained-no-prune"):
+        rows.append(case_b2_unverified_retained_no_prune())
 
     print_table(rows)
     fail = sum(1 for r in rows if not r["ok"])
