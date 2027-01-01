@@ -2020,20 +2020,19 @@ def plan_prune_releases(
     return [sha for sha, _ in _select_releases_to_prune(entries, keep_count, protected_shas)]
 
 
-def prune_old_releases(
-    releases_dir: Path, keep_count: int, protected_shas: set[str]
-) -> tuple[list[str], list[dict]]:
+def prune_old_releases(releases_dir: Path, keep_count: int, protected_shas: set[str], *, runtime_root: Path | None = None, expected_current_sha: str | None = None) -> tuple[list[str], list[dict]]:
     if releases_dir.is_symlink():
         return [], [{"sha": "*", "error": "UNSAFE_SYMLINK"}]
-    entries = _list_sha_release_entries(releases_dir)
-    removed: list[str] = []
-    prune_errors: list[dict] = []
-    for sha, path in _select_releases_to_prune(entries, keep_count, protected_shas):
-        try:
-            shutil.rmtree(str(path), ignore_errors=False)
-            removed.append(sha)
-        except OSError as exc:
-            prune_errors.append({"sha": sha, "error": type(exc).__name__})
+    def _cur_ok() -> bool:
+        if runtime_root is None or expected_current_sha is None: return True
+        lk, ls, _ = _inspect_live_current(runtime_root); return lk == "SHA" and ls == expected_current_sha
+    if not _cur_ok(): return [], []
+    removed, prune_errors = [], []
+    for sha, path in _select_releases_to_prune(_list_sha_release_entries(releases_dir), keep_count, protected_shas):
+        if not _cur_ok(): break
+        if path.is_symlink(): prune_errors.append({"sha": sha, "error": "UNSAFE_SYMLINK"}); continue
+        try: _chmod_dirs_writable(path); shutil.rmtree(str(path), ignore_errors=False); removed.append(sha)
+        except OSError as exc: prune_errors.append({"sha": sha, "error": type(exc).__name__})
     return removed, prune_errors
 
 
@@ -2061,13 +2060,18 @@ def run_step_commands(
     cwd: Path,
     timeout_sec: int,
     secrets_to_redact: list[str],
+    deadline_monotonic: float | None = None,
 ) -> tuple[bool, list[dict], str]:
     results: list[dict] = []
-    deadline = time.monotonic() + max(MIN_PHASE_TIMEOUT_SEC, int(timeout_sec))
+    deadline = deadline_monotonic if deadline_monotonic is not None else (time.monotonic() + max(MIN_PHASE_TIMEOUT_SEC, int(timeout_sec)))
     for idx, raw_cmd in enumerate(commands):
         argv = render_argv(raw_cmd, bindings, label=f"{phase}[{idx}]")
         redacted_argv = [redact_secrets(a, secrets_to_redact) for a in argv]
-        remaining = max(1.0, deadline - time.monotonic())
+        rem_raw = deadline - time.monotonic()
+        if deadline_monotonic is not None and rem_raw <= 0:
+            results.append({"phase": phase, "index": idx, "argv": redacted_argv, "returncode": None, "duration_sec": 0.0, "error": "TIMEOUT"})
+            return False, results, f"{phase}[{idx}] timed out"
+        remaining = max(0.05, rem_raw) if deadline_monotonic is not None else max(1.0, rem_raw)
         t0 = time.monotonic()
         try:
             proc = subprocess.run(
@@ -2314,101 +2318,119 @@ def _dispatch_state_save_failed_alert(
     return tg_ok, tg_status
 
 
-def _tx_path(cd_root: Path, component_id: str) -> Path:
-    return cd_root / "tx" / f"{component_id}.json"
+def _tx_path(cd_root: Path, component_id: str) -> Path: return cd_root / "tx" / f"{component_id}.json"
 
 
 def _write_tx(cd_root: Path, component_id: str, doc: dict) -> Path:
     tdir = cd_root / "tx"
-    if tdir.is_symlink():
-        raise CdError("UNSAFE_SYMLINK", f"tx dir is a symlink: {tdir}")
+    if tdir.is_symlink(): raise CdError("UNSAFE_SYMLINK", f"tx dir is a symlink: {tdir}")
     tdir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    tp = tdir / f"{component_id}.json"
-    atomic_write_json(tp, doc, mode=0o600)
-    return tp
+    tp = tdir / f"{component_id}.json"; atomic_write_json(tp, doc, mode=0o600); return tp
 
 
-def _remove_tx(tx_path: Path | None) -> None:
-    if tx_path is not None and not tx_path.parent.is_symlink() and not tx_path.is_symlink() and tx_path.exists():
+def _remove_tx(tx_path: Path | None) -> tuple[bool, str]:
+    if tx_path is None: return True, "ok"
+    if tx_path.parent.is_symlink() or tx_path.is_symlink(): return False, f"tx 路徑是捷徑：{tx_path}"
+    if not tx_path.exists(): return True, "ok"
+    try: tx_path.unlink()
+    except OSError as exc: return False, f"無法刪除交易紀錄 ({type(exc).__name__})：{tx_path}"
+    return (False, f"刪除後交易紀錄仍存在：{tx_path}") if tx_path.exists() else (True, "ok")
+
+
+def _chmod_dirs_writable(root_dir: Path) -> None:
+    if root_dir.is_symlink() or not root_dir.is_dir(): return
+    for cur_root, dirnames, _ in os.walk(str(root_dir), followlinks=False):
         try:
-            tx_path.unlink()
-        except OSError:
-            pass
+            st = os.lstat(cur_root)
+            if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode): os.chmod(cur_root, stat.S_IMODE(st.st_mode) | 0o700)
+        except OSError: pass
+        dirnames[:] = [d for d in dirnames if not os.path.islink(os.path.join(cur_root, d))]
 
 
-def _valid_argv_list(raw: object, label: str) -> bool:
-    return isinstance(raw, list) and all(not vc.validate_argv_command(c, label=f"{label}[{i}]") for i, c in enumerate(raw))
+def _tx_notify_once(cd_root: Path, tg_cfg: dict, now_utc: datetime, secrets_to_redact: list[str], *, dry_run: bool, holder: dict, key: str, val: str, out_s: str, repo: str, branch: str, display_name: str, entry_id: str | None, comp_s: str, sha_s: str, prev_s: str | None, msg: str) -> None:
+    if dry_run or holder.get(key) == val: return
+    rpath = _safe_write_receipt(cd_root, now_utc, {"schema": "jcv.cd-receipt/v1", "at_utc": format_iso_utc(now_utc), "repo": repo, "release_branch": branch, "component": comp_s, "sha": sha_s, "prev_sha": prev_s, "outcome": out_s, "detail": msg}, secrets_to_redact=secrets_to_redact, registry_id=entry_id)
+    if comp_s != "*": holder["last_receipt"] = rpath
+    if dispatch_telegram(tg_cfg, format_cd_telegram(outcome=out_s, repo=repo, display_name=display_name, component=comp_s, sha=sha_s, prev_sha=prev_s, detail=msg, receipt_path=rpath, secrets_to_redact=secrets_to_redact))[0]: holder[key] = val
 
 
-def _validate_tx(cd_root: Path, tx_path: Path, repo_entry: dict, state: dict) -> tuple[dict | None, str]:
-    repo, repo_key = repo_entry["repo"], vc.registry_entry_key(repo_entry)
+def _clear_tx_state(cst: dict) -> None:
+    for k in ("settled_tx", "tx_cleanup_notified", "tx_dir_cleanup_notified", "tx_mismatch_notified", "recovery_wait_window_notified_sha", "last_interrupted_sha"): cst.pop(k, None)
+
+
+def _resolve_tx(cd_root: Path, tx_path: Path, repo_entry: dict, registry: dict, state: dict, mirror_dir: Path) -> tuple[dict | None, str]:
+    repo, repo_key, branch = repo_entry["repo"], vc.registry_entry_key(repo_entry), repo_entry["release_branch"]
     entry_id = repo_entry.get("id") if isinstance(repo_entry.get("id"), str) and repo_entry.get("id") else None
-    if tx_path.parent.is_symlink() or tx_path.is_symlink() or not tx_path.is_file():
-        return None, f"tx 路徑異常或是捷徑：{tx_path}"
-    try:
-        doc = load_json_object(tx_path)
-    except (CdError, OSError, UnicodeDecodeError, ValueError) as exc:
-        return None, f"tx 讀取失敗：{exc}"
-    cid, sha, prev_sha, phase = doc.get("component"), doc.get("sha"), doc.get("prev_sha"), doc.get("phase")
-    att, bsec, bws = doc.get("rollback_attempts"), doc.get("budget_sec"), doc.get("blackout_windows")
+    if tx_path.parent.is_symlink() or tx_path.is_symlink() or not tx_path.is_file(): return None, f"tx 路徑異常或是捷徑：{tx_path}"
+    try: doc = load_json_object(tx_path)
+    except (CdError, OSError, UnicodeDecodeError, ValueError) as exc: return None, f"tx 讀取失敗：{exc}"
+    tx_id, cid, sha, prev_sha = doc.get("tx_id"), doc.get("component"), doc.get("sha"), doc.get("prev_sha")
+    csha, phase, stg_name, att = doc.get("contract_sha256"), doc.get("phase"), doc.get("staging_name"), doc.get("rollback_attempts")
     bad = (
-        doc.get("schema") != "jcv.cd-tx/v1" or doc.get("repo") != repo or doc.get("repo_key") != repo_key
-        or doc.get("registry_id") != entry_id or not isinstance(cid, str) or not vc.COMPONENT_ID_RE.fullmatch(cid)
-        or cid != tx_path.stem or not isinstance(sha, str) or not SHA40_RE.fullmatch(sha)
-        or not (prev_sha is None or (isinstance(prev_sha, str) and SHA40_RE.fullmatch(prev_sha)))
-        or phase not in ("prepare", "activate", "rollback") or type(att) is not int or att < 0 or type(bsec) is not int or bsec < 1
-        or not isinstance(bws, list) or any(vc.validate_blackout_window(w, label="tx_bw") for w in bws)
-        or not _valid_argv_list(doc.get("rollback_argv"), "tx_rb")
-        or not _valid_argv_list(doc.get("prev_healthcheck_argv"), "tx_phc")
-        or not _valid_argv_list(doc.get("target_healthcheck_argv"), "tx_thc")
+        doc.get("schema") != "jcv.cd-tx/v1" or not isinstance(tx_id, str) or not re.fullmatch(r"[0-9a-f]{16,32}", tx_id)
+        or doc.get("repo") != repo or doc.get("repo_key") != repo_key or doc.get("registry_id") != entry_id
+        or not isinstance(cid, str) or not vc.COMPONENT_ID_RE.fullmatch(cid) or cid != tx_path.stem
+        or not isinstance(sha, str) or not SHA40_RE.fullmatch(sha) or not (prev_sha is None or (isinstance(prev_sha, str) and SHA40_RE.fullmatch(prev_sha)))
+        or not isinstance(csha, str) or not re.fullmatch(r"[0-9a-f]{64}", csha) or phase not in ("prepare", "activate", "rollback")
+        or not isinstance(stg_name, str) or not re.fullmatch(rf"{re.escape(cid)}-{re.escape(sha[:12])}-[0-9a-f]{{8}}", stg_name)
+        or not isinstance(doc.get("started_at_utc"), str) or not doc.get("started_at_utc") or type(att) is not int or att < 0
     )
-    if bad:
-        return None, f"tx 欄位驗證失敗：{tx_path.name}"
-    rt_s, rel_s, prev_rel_s, stg_s = doc.get("runtime_root"), doc.get("release_dir"), doc.get("prev_release_dir"), doc.get("staging_root")
-    if not all(isinstance(x, str) for x in (rt_s, rel_s, stg_s)) or not vc.is_path_within_prefixes(rt_s, repo_entry.get("allowed_runtime_roots", []), resolve_symlinks=True):
-        return None, f"tx 路徑或白名單驗證失敗：{rt_s}"
-    rt_p, rel_p, stg_p, releases_dir, staging_parent = Path(rt_s), Path(rel_s), Path(stg_s), Path(rt_s) / "releases", cd_root / "staging"
-    if any(p.is_symlink() for p in (rt_p, releases_dir, rel_p, staging_parent, stg_p)) or (prev_sha and Path(str(prev_rel_s)).is_symlink()):
-        return None, "tx 目標或父資料夾是捷徑"
-    if rel_s != str(releases_dir / sha) or prev_rel_s != (str(releases_dir / prev_sha) if prev_sha else None) or stg_p.parent != staging_parent or not re.fullmatch(rf"{re.escape(cid)}-{re.escape(sha[:12])}-[0-9a-f]{{8}}", stg_p.name):
-        return None, "tx 路徑與計算值不符"
+    if bad: return None, f"tx 欄位驗證失敗：{tx_path.name}"
+    if mirror_dir.is_symlink() or not mirror_dir.is_dir(): return None, f"mirror 不存在或是捷徑：{mirror_dir}"
+    try:
+        _assert_mirror_integrity(mirror_dir)
+        cbytes = git_show_file(mirror_dir, sha, CONTRACT_REL_PATH)
+        if hashlib.sha256(cbytes).hexdigest() != csha: return None, f"tx 契約 SHA-256 與鏡像 {sha[:12]} 不符"
+        contract = json.loads(cbytes.decode("utf-8"))
+    except (CdError, UnicodeDecodeError, ValueError) as exc: return None, f"tx 讀取鏡像契約失敗：{exc}"
+    c_errs = vc.validate_contract(contract, registry=registry, check_filesystem=True, expected_repo=repo, expected_branch=branch)
+    comp = next((c for c in contract.get("components", []) if isinstance(c, dict) and c.get("id") == cid), None) if not c_errs else None
+    if c_errs or comp is None: return None, f"tx 契約驗證失敗：{'; '.join(c_errs) if c_errs else cid}"
+    rt_p = Path(comp["runtime_root"])
+    if not vc.is_path_within_prefixes(str(rt_p), repo_entry.get("allowed_runtime_roots", []), resolve_symlinks=True): return None, f"tx runtime_root 超出白名單：{rt_p}"
+    rel_dir, prev_rel, stg_parent, stg_root = rt_p / "releases" / sha, ((rt_p / "releases" / prev_sha) if prev_sha else None), cd_root / "staging", cd_root / "staging" / stg_name
+    if any(p.is_symlink() for p in (rt_p, rt_p / "releases", rel_dir, stg_parent, stg_root)) or (prev_rel is not None and prev_rel.is_symlink()): return None, "tx 目標或父資料夾是捷徑"
+    try:
+        b = _make_bindings(repo, branch, cid, sha, prev_sha, rt_p, stg_root / "source", rel_dir, prev_rel)
+        for c in (comp["rollback"] if prev_sha else []) + comp["healthcheck"]: render_argv(c, b, label="tx_cmd")
+    except CdError as exc: return None, f"tx 契約指令無法展開：{exc.detail}"
     cst = state["components"].get(cid)
-    if isinstance(cst, dict) and ((cst.get("repo") and cst.get("repo") != repo_key) or cst.get("current_sha") not in (sha, prev_sha)):
-        return None, f"tx 與 state 紀錄不符（{cst.get('repo')}/{cst.get('current_sha')}）"
-    return doc, "ok"
+    if isinstance(cst, dict) and ((cst.get("repo") and cst.get("repo") != repo_key) or cst.get("current_sha") not in (sha, prev_sha)): return None, f"tx 與 state 紀錄不符（{cst.get('repo')}/{cst.get('current_sha')}）"
+    return {"tx": doc, "contract": contract, "comp": comp, "runtime_root": rt_p, "release_dir": rel_dir, "prev_release_dir": prev_rel, "staging_root": stg_root}, "ok"
 
 
-def _tx_comp_blackout_windows(mirror_dir: Path, repo_state: dict, comp_id: str, tx_bws: list[dict]) -> list[dict]:
-    wins = _known_repo_blackout_windows(mirror_dir, repo_state, None) + list(tx_bws)
-    for cand in (repo_state.get("ci_green_sha"), repo_state.get("last_completed_sha")):
-        if isinstance(cand, str) and SHA40_RE.fullmatch(cand) and mirror_dir.is_dir():
-            try:
-                comps = json.loads(git_show_file(mirror_dir, cand, CONTRACT_REL_PATH).decode("utf-8")).get("components", [])
-                for c in comps if isinstance(comps, list) else []:
-                    if isinstance(c, dict) and c.get("id") == comp_id and isinstance(c.get("blackout_windows"), list):
-                        wins.extend(w for w in c["blackout_windows"] if isinstance(w, dict) and not vc.validate_blackout_window(w, label="tx_cbw"))
+def _tx_comp_blackout_windows(mirror_dir: Path, branch: str, comp_id: str, tx_contract: dict, tx_comp: dict) -> list[dict]:
+    wins = list(DEFAULT_GLOBAL_BLACKOUT_WINDOWS) + list(tx_contract.get("blackout_windows", [])) + list(tx_comp.get("blackout_windows", []))
+    if not mirror_dir.is_dir() or mirror_dir.is_symlink(): return wins
+    for ref in (f"refs/remotes/cd/{branch}^{{commit}}", f"refs/heads/{branch}^{{commit}}"):
+        try:
+            p = _run_git(["git", "-C", str(mirror_dir), "rev-parse", "--verify", ref], code="GIT_REV_FAILED", timeout=10)
+            if p.returncode == 0 and SHA40_RE.fullmatch(p.stdout.strip().lower()):
+                cdoc = json.loads(git_show_file(mirror_dir, p.stdout.strip().lower(), CONTRACT_REL_PATH).decode("utf-8"))
+                if isinstance(cdoc, dict):
+                    wins.extend(w for w in cdoc.get("blackout_windows", []) if isinstance(w, dict) and not vc.validate_blackout_window(w, label="tip_bw"))
+                    for c in cdoc.get("components", []) if isinstance(cdoc.get("components"), list) else []:
+                        if isinstance(c, dict) and c.get("id") == comp_id and isinstance(c.get("blackout_windows"), list): wins.extend(w for w in c["blackout_windows"] if isinstance(w, dict) and not vc.validate_blackout_window(w, label="tip_cbw"))
                 break
-            except (CdError, UnicodeDecodeError, ValueError):
-                continue
+        except (CdError, UnicodeDecodeError, ValueError): continue
     return wins
 
 
-def _run_rendered_cmds(cmds: list[list[str]], cwd: Path, deadline: float, phase: str, secrets_to_redact: list[str], *, check_bw=None) -> tuple[bool, list[dict], str, bool, bool]:
+def _run_rendered_cmds(cmds: list[list[str]], cwd: Path, deadline: float, phase: str, secrets_to_redact: list[str], *, check_bw=None, check_current=None) -> tuple[bool, list[dict], str, bool, bool, bool]:
     steps, ran_any = [], False
     for idx, argv in enumerate(cmds):
         rem = deadline - time.monotonic()
-        if rem <= 0:
-            return False, steps, f"{phase}[{idx}] timed out", False, ran_any
+        if rem <= 0: return False, steps, f"{phase}[{idx}] timed out", False, False, ran_any
+        if check_current is not None:
+            ok_c, err_c = check_current()
+            if not ok_c: return False, steps, err_c, False, True, ran_any
         if check_bw is not None:
-            bw = check_bw(max(MIN_PHASE_TIMEOUT_SEC, int(rem)))
-            if not bw["allowed"]:
-                return False, steps, str(bw["window_reason"] or ""), True, ran_any
-        ran_any = True
-        ok, st_res, err = run_step_commands([argv], {}, phase=f"{phase}[{idx}]", cwd=cwd, timeout_sec=max(MIN_PHASE_TIMEOUT_SEC, int(rem)), secrets_to_redact=secrets_to_redact)
+            bw = check_bw(max(1, int(rem) + (1 if rem > int(rem) else 0)))
+            if not bw["allowed"]: return False, steps, str(bw["window_reason"] or ""), True, False, ran_any
+        ran_any = True; ok, st_res, err = run_step_commands([argv], {}, phase=f"{phase}[{idx}]", cwd=cwd, timeout_sec=1, secrets_to_redact=secrets_to_redact, deadline_monotonic=deadline)
         steps.extend(st_res)
-        if not ok:
-            return False, steps, err, False, ran_any
-    return True, steps, "ok", False, ran_any
+        if not ok: return False, steps, err, False, False, ran_any
+    return True, steps, "ok", False, False, ran_any
 
 
 def _cleanup_staging_dir(staging_root: Path) -> tuple[bool, str]:
@@ -2419,6 +2441,7 @@ def _cleanup_staging_dir(staging_root: Path) -> tuple[bool, str]:
     if not staging_root.is_dir():
         return False, f"暫存目標不是資料夾，拒絕刪除：{staging_root}"
     try:
+        _chmod_dirs_writable(staging_root)
         shutil.rmtree(str(staging_root), ignore_errors=False)
     except OSError as exc:
         return False, f"無法刪除暫存資料夾 ({type(exc).__name__})：{staging_root}"
@@ -2551,6 +2574,7 @@ def format_cd_telegram(
     commit_subjects: list[str] | None = None,
     secrets_to_redact: list[str] | tuple[str, ...] = (),
     already_deployed: bool = False,
+    pause_reason: str | None = None,
 ) -> str:
     del natural_acceptance  # Retained in receipts only, omitted from Telegram messages.
     label = _sanitize_single_line(display_name, max_len=40) if display_name and display_name.strip() else repo
@@ -2584,7 +2608,9 @@ def format_cd_telegram(
     elif outcome == "ROLLED_BACK":
         lines = [f"{label} 沒裝成，已自動退回前一版，現在照舊能用"]
     elif outcome == "ROLLED_BACK_AND_PAUSED":
-        lines = [f"{label} 連兩次沒裝成，已自動退回前一版並先停，等人看"]
+        lines = [f"{label} {'交易紀錄寫入失敗' if pause_reason == 'TX_WRITE_FAILED' else '連兩次沒裝成'}，已自動退回前一版並先停，等人看"]
+    elif outcome == "TX_CLEANUP_FAILED":
+        lines = [f"{label} 交易紀錄刪不掉，先不重跑換版，要人看"]
     elif outcome == "PAUSED":
         lines = [f"{label} 連兩次沒裝成，先停，等人看"]
     elif outcome == "ROLLBACK_FAILED":
@@ -2755,6 +2781,7 @@ def _cleanup_release_dir(
         except OSError:
             pass
     try:
+        _chmod_dirs_writable(release_dir)
         shutil.rmtree(str(release_dir), ignore_errors=False)
     except OSError as exc:
         return False, f"無法刪除版本資料夾 ({type(exc).__name__})：{release_dir}"
@@ -3303,9 +3330,12 @@ def _deploy_component(
                             save_state_fn()
                     if reconcile_tx_path is not None:
                         remove_maintenance_marker(cd_root / "maintenance" / f"{comp_id}.json")
-                        if reconcile_tx_staging is not None:
-                            _cleanup_staging_dir(reconcile_tx_staging)
-                        _remove_tx(reconcile_tx_path)
+                        st_ok, st_err = _cleanup_staging_dir(reconcile_tx_staging) if reconcile_tx_staging is not None else (True, "ok")
+                        if not st_ok: comp_state["leftover_staging"] = {"sha": sha, "path": str(reconcile_tx_staging)}; _notify_leftover_staging_once(st_err)
+                        else:
+                            ok_tx, err_tx = _remove_tx(reconcile_tx_path)
+                            if not ok_tx and save_state_fn is not None:
+                                _tx_notify_once(cd_root, tg_cfg, now_utc, secrets_to_redact, dry_run=dry_run, holder=comp_state, key="tx_cleanup_notified", val=sha, out_s="TX_CLEANUP_FAILED", repo=repo, branch=branch, display_name=display_name, entry_id=entry_id, comp_s=comp_id, sha_s=sha, prev_s=prev_sha, msg=err_tx); save_state_fn()
                     return _attach_ci_source({
                         "repo": repo,
                         "component": comp_id,
@@ -3427,7 +3457,9 @@ def _deploy_component(
     all_steps: list[dict] = []
     deploy_deadline = None
     tx_path_cur: Path | None = None
+    tx_doc_cur: dict | None = None
     keep_tx_and_staging = False
+    ran_act_or_rb = False
 
     @contextmanager
     def _timed_step(phase: str):
@@ -3448,6 +3480,7 @@ def _deploy_component(
         mark_blocked: bool = True,
         failed_steps: tuple[dict | None, ...] = (),
     ) -> dict:
+        nonlocal keep_tx_and_staging
         state["repos"].setdefault(repo_key, {}).pop("wait_tracker", None)
         comp_state.pop("wait_tracker", None)
         comp_state.pop("pre_activate_timeouts", None)
@@ -3503,7 +3536,10 @@ def _deploy_component(
             receipt_path=receipt_path,
             commit_subjects=commit_subjects,
             secrets_to_redact=secrets_to_redact,
+            pause_reason=comp_state.get("pause_reason"),
         )
+        if tx_doc_cur is not None:
+            comp_state["settled_tx"] = {"tx_id": tx_doc_cur["tx_id"], "sha": sha, "outcome": outcome, "clean_dirs": False}
         _enqueue_pending_notification(
             state,
             repo=repo_key,
@@ -3525,6 +3561,7 @@ def _deploy_component(
                 receipt_path=receipt_path,
                 commit_subjects=commit_subjects,
                 secrets_to_redact=secrets_to_redact,
+                pause_reason=comp_state.get("pause_reason"),
             )
 
         save_ok, save_err = (
@@ -3538,7 +3575,6 @@ def _deploy_component(
             if tg_ok and _remove_pending_notification(state, repo=repo_key, sha=sha, kind=outcome):
                 if save_state_fn is not None:
                     save_state_fn()
-            _remove_tx(tx_path_cur)
             return _attach_ci_source({
                 "repo": repo,
                 "component": comp_id,
@@ -3551,6 +3587,7 @@ def _deploy_component(
                 "receipt_path": receipt_path,
                 "telegram": {"ok": tg_ok, "status": tg_status},
                 "mutated": True,
+                "_ran_act_or_rb": ran_act_or_rb,
             }, ci_source, ci_pr_checks)
         keep_tx_and_staging = True
         return _attach_ci_source({
@@ -3564,6 +3601,7 @@ def _deploy_component(
             "consecutive_failures": comp_state.get("consecutive_failures", 0),
             "receipt_path": receipt_path,
             "mutated": True,
+            "_ran_act_or_rb": ran_act_or_rb,
         }, ci_source, ci_pr_checks)
 
     def _return_wait_busy(step_rec: dict, fallback_msg: str) -> dict:
@@ -3589,6 +3627,7 @@ def _deploy_component(
             "status": "WAIT_BUSY",
             "detail": detail,
             "mutated": False,
+            "_ran_act_or_rb": ran_act_or_rb,
         }
 
     def _return_wait_human(step_rec: dict, fallback_msg: str) -> dict:
@@ -3741,22 +3780,14 @@ def _deploy_component(
         try:
             if (cd_root / "staging").is_symlink() or (runtime_root / "releases").is_symlink():
                 raise OSError("staging or releases parent is a symlink")
-            prev_hc_argv = (
-                [render_argv(c, _make_bindings(repo, branch, comp_id, prev_sha, prev_sha, runtime_root, prev_release_dir, prev_release_dir, prev_release_dir), label="tx_phc") for c in comp["healthcheck"]]
-                if (prev_sha and prev_release_dir) else []
-            )
-            rb_argv = [render_argv(c, bindings, label="tx_rb") for c in comp["rollback"]] if prev_sha else []
-            tgt_hc_argv = [render_argv(c, _make_bindings(repo, branch, comp_id, sha, prev_sha, runtime_root, release_dir, release_dir, prev_release_dir), label="tx_thc") for c in comp["healthcheck"]]
-            tx_doc = {
-                "schema": "jcv.cd-tx/v1", "repo": repo, "repo_key": repo_key, "registry_id": entry_id,
-                "component": comp_id, "sha": sha, "prev_sha": prev_sha, "runtime_root": str(runtime_root),
-                "release_dir": str(release_dir), "prev_release_dir": str(prev_release_dir) if prev_release_dir else None,
-                "staging_root": str(staging_root), "phase": "prepare", "rollback_argv": rb_argv,
-                "prev_healthcheck_argv": prev_hc_argv, "target_healthcheck_argv": tgt_hc_argv,
-                "blackout_windows": list(contract.get("blackout_windows", [])) + list(comp.get("blackout_windows", [])),
-                "budget_sec": effective_budget, "started_at_utc": format_iso_utc(now_utc), "rollback_attempts": 0,
+            tx_csha = contract_sha256 or hashlib.sha256(git_show_file(mirror_dir, sha, CONTRACT_REL_PATH)).hexdigest()
+            tx_doc_cur = {
+                "schema": "jcv.cd-tx/v1", "tx_id": secrets.token_hex(8), "repo": repo, "repo_key": repo_key,
+                "registry_id": entry_id, "component": comp_id, "sha": sha, "prev_sha": prev_sha,
+                "contract_sha256": tx_csha, "phase": "prepare", "staging_name": staging_root.name,
+                "started_at_utc": format_iso_utc(now_utc), "rollback_attempts": 0,
             }
-            tx_path_cur = _write_tx(cd_root, comp_id, tx_doc)
+            tx_path_cur = _write_tx(cd_root, comp_id, tx_doc_cur)
             staging_root.mkdir(parents=True, exist_ok=True, mode=0o755)
             (runtime_root / "releases").mkdir(parents=True, exist_ok=True, mode=0o755)
         except (OSError, CdError) as exc:
@@ -3927,8 +3958,8 @@ def _deploy_component(
 
         # Phase 3: tx phase=activate + maintenance marker + activate + healthcheck
         try:
-            tx_doc["phase"] = "activate"
-            tx_path_cur = _write_tx(cd_root, comp_id, tx_doc)
+            tx_doc_cur["phase"] = "activate"
+            tx_path_cur = _write_tx(cd_root, comp_id, tx_doc_cur)
         except (CdError, OSError) as exc:
             raw_err = exc.detail if isinstance(exc, CdError) else f"寫入交易紀錄失敗 ({type(exc).__name__}): {exc}"
             clean_ok, clean_err = _cleanup_release_dir(release_dir, cur_link, prev_release_dir)
@@ -3948,6 +3979,7 @@ def _deploy_component(
                 return _finalize_failure("PAUSED" if paused_now else "PREPARE_FAILED", fail_detail)
 
         try:
+            ran_act_or_rb = True
             act_ok, act_steps, act_err = run_step_commands(
                 comp["activate"],
                 bindings,
@@ -4020,8 +4052,8 @@ def _deploy_component(
 
                 tx_rb_err: str | None = None
                 try:
-                    tx_doc["phase"] = "rollback"
-                    tx_path_cur = _write_tx(cd_root, comp_id, tx_doc)
+                    tx_doc_cur["phase"] = "rollback"
+                    tx_path_cur = _write_tx(cd_root, comp_id, tx_doc_cur)
                 except (CdError, OSError) as exc:
                     tx_rb_err = redact_secrets(f"寫入退回交易紀錄失敗 ({type(exc).__name__}): {exc}", secrets_to_redact)
 
@@ -4100,7 +4132,7 @@ def _deploy_component(
         comp_state.pop("pre_activate_timeouts", None)
         comp_state.pop("last_interrupted_sha", None)
         comp_state.pop("recovery_wait_window_notified_sha", None)
-        comp_state.pop("tx_mismatch_notified", None)
+        _clear_tx_state(comp_state)
         repo_st_ok = state["repos"].setdefault(repo_key, {})
         repo_st_ok.pop("wait_tracker", None)
         if contract_sha256:
@@ -4213,13 +4245,14 @@ def _deploy_component(
                 "pruned_releases": [],
                 "receipt_path": receipt_path,
                 "mutated": True,
+                "_ran_act_or_rb": ran_act_or_rb,
             }, ci_source, ci_pr_checks)
 
         tg_ok, tg_status = dispatch_telegram(tg_cfg, tg_text)
         if tg_ok and _remove_pending_notification(state, repo=repo_key, sha=sha, kind="DEPLOYED"):
             if save_state_fn is not None:
                 save_state_fn()
-        pruned, prune_errors = prune_old_releases(runtime_root / "releases", comp.get("keep_releases", 3), protected)
+        pruned, prune_errors = prune_old_releases(runtime_root / "releases", comp.get("keep_releases", 3), protected, runtime_root=runtime_root, expected_current_sha=sha)
         if receipt_path and (pruned or prune_errors):
             try:
                 receipt_doc["pruned_releases"] = pruned
@@ -4238,6 +4271,7 @@ def _deploy_component(
             "receipt_path": receipt_path,
             "telegram": {"ok": tg_ok, "status": tg_status},
             "mutated": True,
+            "_ran_act_or_rb": ran_act_or_rb,
         }, ci_source, ci_pr_checks)
     finally:
         if not keep_tx_and_staging:
@@ -4245,7 +4279,13 @@ def _deploy_component(
             if not st_clean_ok:
                 comp_state["leftover_staging"] = {"sha": sha, "path": str(staging_root)}
                 _notify_leftover_staging_once(st_clean_err)
-            _remove_tx(tx_path_cur)
+            if tx_path_cur is not None and tx_doc_cur is not None:
+                tx_ok, tx_err = _remove_tx(tx_path_cur)
+                if not tx_ok and comp_state.get("tx_cleanup_notified") != tx_doc_cur["tx_id"]:
+                    _tx_notify_once(cd_root, tg_cfg, now_utc, secrets_to_redact, dry_run=dry_run, holder=comp_state, key="tx_cleanup_notified", val=tx_doc_cur["tx_id"], out_s="TX_CLEANUP_FAILED", repo=repo, branch=branch, display_name=display_name, entry_id=entry_id, comp_s=comp_id, sha_s=sha, prev_s=prev_sha, msg=tx_err)
+                    if save_state_fn is not None: save_state_fn()
+                elif tx_ok and comp_state.pop("settled_tx", None) is not None and save_state_fn is not None:
+                    save_state_fn()
 
 
 def run_once(
@@ -4612,9 +4652,166 @@ def run_once(
                 entry["contract_sha256"] = contract_sha256
             repo_st.setdefault("manual_gate_shas", {})[sha] = entry
 
-        total_api_calls = 0
-        deployed_one_this_tick = False
-        repo_reports: list[dict] = []
+        total_api_calls, deployed_one_this_tick, repo_reports = 0, False, []
+        tx_handled_repos, reconcilable_txs_by_repo, tx_dir = {}, {}, cd_root / "tx"
+        for repo_entry in registry.get("repos", []):
+            if not repo_entry.get("enabled", True): continue
+            repo, repo_key, branch, git_url = repo_entry["repo"], vc.registry_entry_key(repo_entry), repo_entry["release_branch"], repo_entry["git_url"]
+            entry_id = repo_entry.get("id") if isinstance(repo_entry.get("id"), str) and repo_entry.get("id") else None
+            display_name = repo_display_name(repo_entry)
+            repo_state = state["repos"].setdefault(repo_key, {"last_completed_sha": None, "ci_green_sha": None, "approved_contract_sha256": None, "ci_cache": {}, "blocked_shas": {}, "manual_gate_shas": {}})
+            mirror_dir = cd_root / "mirrors" / (repo.replace("/", "__") + ".git")
+            def _tn(holder: dict, key: str, val: str, out_s: str, comp_s: str, sha_s: str, prev_s: str | None, msg: str, *, _r=repo, _b=branch, _d=display_name, _e=entry_id) -> None:
+                _tx_notify_once(cd_root, tg_cfg, now_utc, secrets_to_redact, dry_run=dry_run, holder=holder, key=key, val=val, out_s=out_s, repo=_r, branch=_b, display_name=_d, entry_id=_e, comp_s=comp_s, sha_s=sha_s, prev_s=prev_s, msg=msg)
+            if tx_dir.is_symlink():
+                _tn(repo_state, "tx_mismatch_notified", "tx_dir_symlink", "STATE_MISMATCH", "*", "", None, "tx 目錄是捷徑，先停等人看")
+                tx_handled_repos[repo_key] = {"repo": repo, "status": "STATE_MISMATCH", "detail": "tx 目錄是捷徑"}; continue
+            tx_stop_report = None
+            for tp in (sorted(tx_dir.glob("*.json")) if tx_dir.is_dir() else []):
+                if tp.name.startswith("."): continue
+                try: raw_owner = load_json_object(tp).get("repo_key") if (not tp.is_symlink() and tp.is_file()) else None
+                except (CdError, OSError, UnicodeDecodeError, ValueError): raw_owner = None
+                cst = state["components"].get(tp.stem)
+                raw_owner = cst.get("repo") if (raw_owner is None and isinstance(cst, dict)) else raw_owner
+                if raw_owner is not None and raw_owner != repo_key: continue
+                res_tx, v_err = _resolve_tx(cd_root, tp, repo_entry, registry, state, mirror_dir)
+                cst = state["components"].setdefault(tp.stem, {"repo": repo_key, "current_sha": None, "prev_sha": None, "consecutive_failures": 0, "paused": False, "pause_reason": None, "paused_at_utc": None, "last_receipt": None})
+                if res_tx is None:
+                    _tn(cst, "tx_mismatch_notified", v_err, "STATE_MISMATCH", tp.stem, "", cst.get("current_sha"), v_err)
+                    tx_stop_report = {"repo": repo, "component": tp.stem, "status": "STATE_MISMATCH", "detail": v_err, "mutated": False}; break
+                tx, t_contract, t_comp = res_tx["tx"], res_tx["contract"], res_tx["comp"]
+                tx_id, cid, t_sha, t_prev = tx["tx_id"], tx["component"], tx["sha"], tx["prev_sha"]
+                t_rt, t_rel, t_prel, t_stg = res_tx["runtime_root"], res_tx["release_dir"], res_tx["prev_release_dir"], res_tx["staging_root"]
+                def _stop(st_s: str, det_s: str = "", *, mut: bool = False, n_key: str | None = None, n_val: str = "", n_out: str | None = None, save: bool = False, _r=repo, _c=cid, _s=t_sha, _p=t_prev, _cst=cst) -> dict:
+                    if n_key: _tn(_cst, n_key, n_val or det_s, n_out or st_s, _c, _s, _p, det_s)
+                    if save: _save_state_now()
+                    return {"repo": _r, "component": _c, "sha": _s, "prev_sha": _p, "status": st_s, "detail": det_s, "mutated": mut}
+                def _clean_tx(do_rel: bool, save: bool, _tp=tp, _tr=t_rt, _trel=t_rel, _tpr=t_prel, _tstg=t_stg, _cst=cst, _tid=tx_id, _c=cid, _s=t_sha, _p=t_prev) -> dict | None:
+                    ok_r, err_r = _cleanup_release_dir(_trel, _tr / "current", _tpr) if do_rel else (True, "ok")
+                    ok_s, err_s = _cleanup_staging_dir(_tstg) if ok_r else (True, "ok")
+                    if not ok_r or not ok_s: return _stop("RELEASE_CLEANUP_FAILED" if not ok_r else "STAGING_CLEANUP_FAILED", err_r if not ok_r else err_s, n_key="tx_dir_cleanup_notified", n_val=_tid, n_out="LEFTOVER_RELEASE_DIR" if not ok_r else "LEFTOVER_STAGING_DIR", save=save)
+                    ok_tx, err_tx = _remove_tx(_tp)
+                    if not ok_tx: return _stop("TX_CLEANUP_FAILED", err_tx, n_key="tx_cleanup_notified", n_val=_tid, save=save)
+                    for k_c in ("settled_tx", "tx_cleanup_notified", "tx_dir_cleanup_notified"): _cst.pop(k_c, None)
+                    if save: _save_state_now()
+                    return None
+                l_kind, l_sha, l_dir = _inspect_live_current(t_rt)
+                cur_is_sha, cur_is_prev = (l_kind == "SHA" and l_sha == t_sha), ((t_prev is None and l_kind == "ABSENT") or (t_prev is not None and l_kind == "SHA" and l_sha == t_prev))
+                settled = cst.get("settled_tx") if isinstance(cst.get("settled_tx"), dict) else None
+                is_sd, is_st = (cst.get("current_sha") == t_sha), (settled is not None and settled.get("tx_id") == tx_id)
+                if is_sd or is_st:
+                    if (is_sd and not cur_is_sha) or (is_st and settled.get("clean_dirs") and not cur_is_prev) or (is_st and not settled.get("clean_dirs") and l_kind == "SHA" and not cur_is_sha and not cur_is_prev):
+                        tx_stop_report = _stop("STATE_MISMATCH", f"交易已結算但 current 實際為 {l_sha[:12] if l_sha else l_kind}，保留紀錄不自動清理", n_key="tx_mismatch_notified"); break
+                    if dry_run: tx_stop_report = _stop("WOULD_CLEANUP_TX"); break
+                    remove_maintenance_marker(cd_root / "maintenance" / f"{cid}.json")
+                    tx_stop_report = _clean_tx(bool(is_st and settled.get("clean_dirs")), True)
+                    if tx_stop_report: break
+                    continue
+                if cst.get("paused"): tx_stop_report = _stop("PAUSED_CIRCUIT_OPEN", cst.get("pause_reason") or "circuit breaker open"); break
+                if tx["phase"] == "prepare":
+                    if not cur_is_prev: tx_stop_report = _stop("STATE_MISMATCH", f"交易階段為 prepare 但 current 實際為 {l_sha or l_kind}", n_key="tx_mismatch_notified"); break
+                    if dry_run: tx_stop_report = _stop("WOULD_CLEANUP_TX"); break
+                    tx_stop_report = _clean_tx(True, False)
+                    if tx_stop_report: break
+                    continue
+                if not cur_is_sha and not cur_is_prev: tx_stop_report = _stop("STATE_MISMATCH", f"記錄版本是 {t_prev[:12] if t_prev else '無'}，但正式機 current 實際是 {l_sha[:12] if l_sha else l_kind}（舊交易紀錄仍在）", n_key="tx_mismatch_notified"); break
+                if dry_run or deployed_one_this_tick: tx_stop_report = _stop("WOULD_RECOVER_ROLLBACK" if dry_run else "DEFERRED_SINGLE_COMPONENT_LIMIT"); break
+                tx_dl = time.monotonic() + max(1, min(int(t_comp["budget_sec"]), int(budget_sec)))
+                def _check_cur(_rt=t_rt, _s=t_sha, _p=t_prev) -> tuple[bool, str]:
+                    lk, ls, _ = _inspect_live_current(_rt)
+                    return (True, "ok") if ((lk == "SHA" and ls == _s) or ((_p is None and lk == "ABSENT") or (_p is not None and lk == "SHA" and ls == _p))) else (False, f"恢復途中 current 被切換為 {ls[:12] if ls else lk}，立即停止退回")
+                try: ls_now = git_ls_remote(git_url, branch, token=github_token)
+                except CdError: ls_now = None
+                if ls_now and tx_dl - time.monotonic() > 2:
+                    try:
+                        rp = _run_git(["git", "-C", str(mirror_dir), "rev-parse", "--verify", f"refs/remotes/cd/{branch}^{{commit}}"], code="GIT_REV_FAILED", timeout=5)
+                        if rp.returncode != 0 or rp.stdout.strip().lower() != ls_now: ensure_bare_mirror_and_fetch(mirror_dir, git_url, branch, ls_now, timeout=min(15, max(1, int(tx_dl - time.monotonic()))), token=github_token)
+                    except CdError: pass
+                hc_src = any("{source_dir}" in tok for cmd in t_comp["healthcheck"] for tok in cmd)
+                rb_src = any("{source_dir}" in tok for cmd in t_comp["rollback"] for tok in cmd)
+                if tx["phase"] == "activate" and cur_is_sha and l_dir is not None and not hc_src and ls_now == t_sha and t_sha not in repo_state.get("blocked_shas", {}) and t_sha not in repo_state.get("manual_gate_shas", {}):
+                    tb = _make_bindings(repo, branch, cid, t_sha, t_prev, t_rt, t_rel, t_rel, t_prel)
+                    if _run_rendered_cmds([render_argv(c, tb, label="tx_thc") for c in t_comp["healthcheck"]], l_dir, min(tx_dl, time.monotonic() + 60), "reconcile_healthcheck", secrets_to_redact)[0]:
+                        reconcilable_txs_by_repo.setdefault(repo_key, {})[cid] = (tp, t_stg); continue
+                ok_c, err_c = _check_cur()
+                if not ok_c: tx_stop_report = _stop("STATE_MISMATCH", err_c, n_key="tx_mismatch_notified"); break
+                comb_bw, rem0 = _tx_comp_blackout_windows(mirror_dir, branch, cid, t_contract, t_comp), tx_dl - time.monotonic()
+                if rem0 <= 0 and int(tx["rollback_attempts"]) + 1 < 2:
+                    tx["phase"], tx["rollback_attempts"] = "rollback", int(tx["rollback_attempts"]) + 1
+                    try: _write_tx(cd_root, cid, tx)
+                    except (CdError, OSError): pass
+                    tx_stop_report = _stop("ROLLBACK_RETRY", "恢復時間預算耗盡"); break
+                bw_now = evaluate_blackout(_live_now(), comb_bw, max(1, int(rem0) + (1 if rem0 > int(rem0) else 0))) if rem0 > 0 else {"allowed": True, "window_reason": ""}
+                if not bw_now["allowed"]: tx_stop_report = _stop("WAIT_WINDOW", str(bw_now["window_reason"] or ""), n_key="recovery_wait_window_notified_sha", n_val=t_sha, n_out="RECOVERY_WAIT_WINDOW"); break
+                def _finish_tx(out_s: str, det: str, steps_l: list[dict], *, block: bool, pause_r: str | None, clean_dirs: bool, _r=repo, _b=branch, _rk=repo_key, _d=display_name, _e=entry_id, _rs=repo_state, _cst=cst, _c=cid, _s=t_sha, _p=t_prev, _tid=tx_id, _cln=_clean_tx) -> dict:
+                    _cst.pop("recovery_wait_window_notified_sha", None); _cst.pop("tx_mismatch_notified", None)
+                    if pause_r: _cst["paused"], _cst["pause_reason"], _cst["paused_at_utc"] = True, pause_r, format_iso_utc(now_utc)
+                    if block: _rs.setdefault("blocked_shas", {})[_s] = {"reason": det, "at_utc": format_iso_utc(now_utc)}
+                    _cst["settled_tx"] = {"tx_id": _tid, "sha": _s, "outcome": out_s, "clean_dirs": clean_dirs}
+                    rpath = _safe_write_receipt(cd_root, now_utc, {"schema": "jcv.cd-receipt/v1", "at_utc": format_iso_utc(now_utc), "repo": _r, "release_branch": _b, "component": _c, "sha": _s, "prev_sha": _p, "outcome": out_s, "detail": det, "consecutive_failures": _cst.get("consecutive_failures", 0), "paused": _cst.get("paused", False), "steps": steps_l}, secrets_to_redact=secrets_to_redact, registry_id=_e)
+                    _cst["last_receipt"] = rpath
+                    tg_msg = format_cd_telegram(outcome=out_s, repo=_r, display_name=_d, component=_c, sha=_s, prev_sha=_p, detail=det, receipt_path=rpath, secrets_to_redact=secrets_to_redact, pause_reason=_cst.get("pause_reason"))
+                    _enqueue_pending_notification(state, repo=_rk, sha=_s, kind=out_s, text=tg_msg, now_utc=now_utc, secrets_to_redact=secrets_to_redact)
+                    s_ok, s_err = _save_state_now()
+                    if s_ok:
+                        if dispatch_telegram(tg_cfg, tg_msg)[0] and _remove_pending_notification(state, repo=_rk, sha=_s, kind=out_s): _save_state_now()
+                        remove_maintenance_marker(cd_root / "maintenance" / f"{_c}.json")
+                        _cln(clean_dirs, True)
+                    return {"repo": _r, "component": _c, "sha": _s, "prev_sha": _p, "status": out_s if s_ok else "STATE_SAVE_FAILED", "detail": det if s_ok else s_err, "mutated": True}
+                if not t_prev or t_prel is None or not t_prel.is_dir() or not t_comp["rollback"]:
+                    cst["consecutive_failures"] = int(cst.get("consecutive_failures", 0) or 0) + 1; deployed_one_this_tick = True
+                    tx_stop_report = _finish_tx("ROLLBACK_FAILED", "換版中斷且無前版可退回", [], block=True, pause_r="ROLLBACK_UNAVAILABLE", clean_dirs=False); break
+                rb_stg_root = None
+                try:
+                    rb_src_dir = t_stg / "source"
+                    if rb_src or hc_src:
+                        if (cd_root / "staging").is_symlink(): tx_stop_report = _stop("STATE_MISMATCH", "staging 目錄是捷徑，拒絕匯出", n_key="tx_mismatch_notified"); break
+                        rb_stg_root = cd_root / "staging" / f"rb-{cid}-{t_sha[:12]}-{secrets.token_hex(4)}"; rb_src_dir = rb_stg_root / "source"
+                        try:
+                            exp_rem = tx_dl - time.monotonic()
+                            if exp_rem <= 0: raise CdError("GIT_ARCHIVE_FAILED", "source export timed out")
+                            export_clean_source(mirror_dir, t_sha, rb_src_dir, timeout=max(1, int(exp_rem)))
+                        except (CdError, OSError) as exc:
+                            det_e = exc.detail if isinstance(exc, CdError) else f"退回重匯原始碼失敗 ({type(exc).__name__}): {exc}"
+                            if isinstance(exc, CdError) and _is_timeout_error(exc) and int(tx["rollback_attempts"]) + 1 < 2:
+                                tx["phase"], tx["rollback_attempts"] = "rollback", int(tx["rollback_attempts"]) + 1
+                                try: _write_tx(cd_root, cid, tx)
+                                except (CdError, OSError): pass
+                                tx_stop_report = _stop("ROLLBACK_RETRY", det_e); break
+                            tx_stop_report = _stop("STATE_MISMATCH", det_e, n_key="tx_mismatch_notified"); break
+                    rb_b = _make_bindings(repo, branch, cid, t_sha, t_prev, t_rt, rb_src_dir, t_rel, t_prel)
+                    phc_b = _make_bindings(repo, branch, cid, t_prev, t_prev, t_rt, rb_src_dir, t_prel, t_prel)
+                    rb_argv = [render_argv(c, rb_b, label="tx_rb") for c in t_comp["rollback"]]
+                    prev_hc_argv = [render_argv(c, phc_b, label="tx_phc") for c in t_comp["healthcheck"]]
+                    prev_att = int(tx["rollback_attempts"]); att, tx["phase"], tx["rollback_attempts"], tx_w_err = prev_att + 1, "rollback", prev_att + 1, None
+                    try: _write_tx(cd_root, cid, tx)
+                    except (CdError, OSError) as exc: tx_w_err = f"寫入退回交易紀錄失敗 ({type(exc).__name__}): {exc}"
+                    rb_ok, rb_steps, rb_err, rb_bw, rb_mm, rb_ran = _run_rendered_cmds(rb_argv, t_prel, tx_dl, "rollback", secrets_to_redact, check_bw=lambda r: evaluate_blackout(_live_now(), comb_bw, r), check_current=_check_cur)
+                    deployed_one_this_tick = deployed_one_this_tick or rb_ran
+                    if rb_mm or rb_bw:
+                        if not rb_ran or rb_bw:
+                            tx["rollback_attempts"] = prev_att
+                            try: _write_tx(cd_root, cid, tx)
+                            except (CdError, OSError): pass
+                        tx_stop_report = _stop("WAIT_WINDOW" if rb_bw else "STATE_MISMATCH", rb_err, mut=rb_ran and rb_mm, n_key="recovery_wait_window_notified_sha" if rb_bw else "tx_mismatch_notified", n_val=t_sha if rb_bw else rb_err, n_out="RECOVERY_WAIT_WINDOW" if rb_bw else "STATE_MISMATCH"); break
+                    hc_ok, hc_steps, hc_err, _hbw, hc_mm = _run_rendered_cmds(prev_hc_argv, t_prel, min(tx_dl, time.monotonic() + 60), "rollback_healthcheck", secrets_to_redact, check_current=_check_cur)[:5] if rb_ok else (False, [], "", False, False)
+                    if hc_mm: tx_stop_report = _stop("STATE_MISMATCH", hc_err, mut=True, n_key="tx_mismatch_notified"); break
+                    if rb_ok and hc_ok and tx_w_err is None:
+                        p_now, _ = _bump_failure(cst, t_sha, "上次換版中斷，已自動退回前一版", now_utc, secrets_to_redact=secrets_to_redact)
+                        second_int = (cst.get("last_interrupted_sha") == t_sha)
+                        if not second_int: cst["last_interrupted_sha"] = t_sha
+                        tx_stop_report = _finish_tx("ROLLED_BACK_AND_PAUSED" if p_now else "ROLLED_BACK", "上次換版中斷，已自動退回前一版", rb_steps + hc_steps, block=second_int, pause_r=None, clean_dirs=True)
+                    elif tx_w_err is not None:
+                        cst["consecutive_failures"] = int(cst.get("consecutive_failures", 0) or 0) + 1
+                        tx_stop_report = _finish_tx("ROLLED_BACK_AND_PAUSED" if (rb_ok and hc_ok) else "ROLLBACK_FAILED", tx_w_err, rb_steps + hc_steps, block=True, pause_r="TX_WRITE_FAILED", clean_dirs=(rb_ok and hc_ok))
+                    elif att < 2: tx_stop_report = _stop("ROLLBACK_RETRY", rb_err if not rb_ok else hc_err, mut=True)
+                    else:
+                        cst["consecutive_failures"] = int(cst.get("consecutive_failures", 0) or 0) + 1
+                        tx_stop_report = _finish_tx("ROLLBACK_FAILED", f"退回重試達上限：{rb_err if not rb_ok else hc_err}", rb_steps + hc_steps, block=True, pause_r="ROLLBACK_FAILED", clean_dirs=False)
+                finally:
+                    if rb_stg_root is not None: _cleanup_staging_dir(rb_stg_root)
+                break
+            if tx_stop_report is not None: tx_handled_repos[repo_key] = tx_stop_report
 
         for repo_entry in registry.get("repos", []):
             if not repo_entry.get("enabled", True):
@@ -4634,6 +4831,11 @@ def run_once(
                     report_doc = report
                 repo_reports.append(report_doc)
 
+            if repo_key in tx_handled_repos:
+                _append_repo_report(tx_handled_repos[repo_key])
+                continue
+            reconcilable_txs = reconcilable_txs_by_repo.get(repo_key, {})
+
             repo_state = state["repos"].setdefault(
                 repo_key,
                 {
@@ -4645,114 +4847,6 @@ def run_once(
                     "manual_gate_shas": {},
                 },
             )
-
-            # Stage 0: recover pending `_cd/tx/<comp>.json` transactions before ls-remote/CI/gates.
-            tx_dir, tx_stop_report, reconcilable_txs = cd_root / "tx", None, {}
-            def _tx_notify(holder: dict, key: str, val: str, out_s: str, comp_s: str, sha_s: str, prev_s: str | None, msg: str) -> None:
-                if dry_run or holder.get(key) == val:
-                    return
-                rpath = _safe_write_receipt(cd_root, now_utc, {"schema": "jcv.cd-receipt/v1", "at_utc": format_iso_utc(now_utc), "repo": repo, "release_branch": branch, "component": comp_s, "sha": sha_s, "prev_sha": prev_s, "outcome": out_s, "detail": msg}, secrets_to_redact=secrets_to_redact, registry_id=entry_id)
-                if comp_s != "*": holder["last_receipt"] = rpath
-                if dispatch_telegram(tg_cfg, format_cd_telegram(outcome=out_s, repo=repo, display_name=display_name, component=comp_s, sha=sha_s, prev_sha=prev_s, detail=msg, receipt_path=rpath, secrets_to_redact=secrets_to_redact))[0]: holder[key] = val
-            if tx_dir.is_symlink():
-                _tx_notify(repo_state, "tx_mismatch_notified", "tx_dir_symlink", "STATE_MISMATCH", "*", "", None, "tx 目錄是捷徑，先停等人看")
-                _append_repo_report({"repo": repo, "status": "STATE_MISMATCH", "detail": "tx 目錄是捷徑"}); continue
-            for tp in (sorted(tx_dir.glob("*.json")) if tx_dir.is_dir() else []):
-                if tp.name.startswith("."): continue
-                try: raw_owner = load_json_object(tp).get("repo_key") if (not tp.is_symlink() and tp.is_file()) else None
-                except (CdError, OSError, UnicodeDecodeError, ValueError): raw_owner = None
-                cst = state["components"].get(tp.stem)
-                raw_owner = cst.get("repo") if (raw_owner is None and isinstance(cst, dict)) else raw_owner
-                if raw_owner is not None and raw_owner != repo_key: continue
-                tx, v_err = _validate_tx(cd_root, tp, repo_entry, state)
-                cst = state["components"].setdefault(tp.stem, {"repo": repo_key, "current_sha": None, "prev_sha": None, "consecutive_failures": 0, "paused": False, "pause_reason": None, "paused_at_utc": None, "last_receipt": None})
-                if tx is None:
-                    _tx_notify(cst, "tx_mismatch_notified", v_err, "STATE_MISMATCH", tp.stem, "", cst.get("current_sha"), v_err)
-                    tx_stop_report = {"repo": repo, "component": tp.stem, "status": "STATE_MISMATCH", "detail": v_err, "mutated": False}; break
-                cid, t_sha, t_prev, t_rt, t_rel, t_stg = tx["component"], tx["sha"], tx["prev_sha"], Path(tx["runtime_root"]), Path(tx["release_dir"]), Path(tx["staging_root"])
-                t_prel = Path(tx["prev_release_dir"]) if tx["prev_release_dir"] else None
-                if cst.get("current_sha") == t_sha:
-                    if not dry_run:
-                        ok_s, err_s = _cleanup_staging_dir(t_stg)
-                        if not ok_s:
-                            cst["leftover_staging"] = {"sha": t_sha, "path": str(t_stg)}
-                            _enqueue_pending_notification(state, repo=repo_key, sha=t_sha, kind="LEFTOVER_STAGING_DIR", text=format_cd_telegram(outcome="LEFTOVER_STAGING_DIR", repo=repo, display_name=display_name, component=cid, sha=t_sha, prev_sha=t_prev, detail=err_s, receipt_path=None, secrets_to_redact=secrets_to_redact), now_utc=now_utc, secrets_to_redact=secrets_to_redact)
-                            _save_state_now()
-                        _remove_tx(tp)
-                    continue
-                l_kind, l_sha, l_dir = _inspect_live_current(t_rt)
-                cur_is_sha, cur_is_prev = (l_kind == "SHA" and l_sha == t_sha), ((t_prev is None and l_kind == "ABSENT") or (t_prev is not None and l_kind == "SHA" and l_sha == t_prev))
-                if tx["phase"] == "prepare":
-                    if not cur_is_prev:
-                        msg = f"交易階段為 prepare 但 current 實際為 {l_sha or l_kind}"
-                        _tx_notify(cst, "tx_mismatch_notified", msg, "STATE_MISMATCH", cid, t_sha, t_prev, msg)
-                        tx_stop_report = {"repo": repo, "component": cid, "sha": t_sha, "status": "STATE_MISMATCH", "detail": msg, "mutated": False}; break
-                    if not dry_run:
-                        ok_r, err_r = _cleanup_release_dir(t_rel, t_rt / "current", t_prel)
-                        ok_s, err_s = _cleanup_staging_dir(t_stg) if ok_r else (True, "ok")
-                        if not ok_r or not ok_s:
-                            tx_stop_report = {"repo": repo, "component": cid, "sha": t_sha, "status": "RELEASE_CLEANUP_FAILED" if not ok_r else "STAGING_CLEANUP_FAILED", "detail": err_r if not ok_r else err_s, "mutated": False}; break
-                        _remove_tx(tp)
-                    continue
-                if not cur_is_sha and not cur_is_prev:
-                    msg = f"記錄版本是 {t_prev[:12] if t_prev else '無'}，但正式機 current 實際是 {l_sha[:12] if l_sha else l_kind}（舊交易紀錄仍在）"
-                    _tx_notify(cst, "tx_mismatch_notified", msg, "STATE_MISMATCH", cid, t_sha, t_prev, msg)
-                    tx_stop_report = {"repo": repo, "component": cid, "sha": t_sha, "status": "STATE_MISMATCH", "detail": msg, "mutated": False}; break
-                if tx["phase"] == "activate" and cur_is_sha and l_dir is not None and tx["target_healthcheck_argv"] and t_sha not in repo_state.get("blocked_shas", {}) and t_sha not in repo_state.get("manual_gate_shas", {}):
-                    try: ls_now = git_ls_remote(git_url, branch, token=github_token)
-                    except CdError: ls_now = None
-                    if ls_now == t_sha and _run_rendered_cmds(tx["target_healthcheck_argv"], l_dir, time.monotonic() + min(60, tx["budget_sec"]), "reconcile_healthcheck", secrets_to_redact)[0]:
-                        reconcilable_txs[cid] = (tp, t_stg); continue
-                if dry_run or deployed_one_this_tick:
-                    tx_stop_report = {"repo": repo, "component": cid, "sha": t_sha, "status": "WOULD_RECOVER_ROLLBACK" if dry_run else "DEFERRED_SINGLE_COMPONENT_LIMIT", "mutated": False}; break
-                comb_bw = _tx_comp_blackout_windows(cd_root / "mirrors" / (repo.replace("/", "__") + ".git"), repo_state, cid, tx["blackout_windows"])
-                tx_dl = time.monotonic() + max(MIN_PHASE_TIMEOUT_SEC, min(int(tx["budget_sec"]), int(budget_sec)))
-                bw_now = evaluate_blackout(_live_now(), comb_bw, max(MIN_PHASE_TIMEOUT_SEC, int(tx_dl - time.monotonic())))
-                if not bw_now["allowed"]:
-                    reason_txt = str(bw_now["window_reason"] or "")
-                    _tx_notify(cst, "recovery_wait_window_notified_sha", t_sha, "RECOVERY_WAIT_WINDOW", cid, t_sha, t_prev, reason_txt)
-                    tx_stop_report = {"repo": repo, "component": cid, "sha": t_sha, "prev_sha": t_prev, "status": "WAIT_WINDOW", "detail": reason_txt, "mutated": False}; break
-                def _finish_tx(out_s: str, det: str, steps_l: list[dict], *, block: bool, pause_r: str | None, clean_dirs: bool) -> dict:
-                    cst.pop("recovery_wait_window_notified_sha", None); cst.pop("tx_mismatch_notified", None)
-                    if pause_r: cst["paused"], cst["pause_reason"], cst["paused_at_utc"] = True, pause_r, format_iso_utc(now_utc)
-                    if block: repo_state.setdefault("blocked_shas", {})[t_sha] = {"reason": det, "at_utc": format_iso_utc(now_utc)}
-                    rpath = _safe_write_receipt(cd_root, now_utc, {"schema": "jcv.cd-receipt/v1", "at_utc": format_iso_utc(now_utc), "repo": repo, "release_branch": branch, "component": cid, "sha": t_sha, "prev_sha": t_prev, "outcome": out_s, "detail": det, "consecutive_failures": cst.get("consecutive_failures", 0), "paused": cst.get("paused", False), "steps": steps_l}, secrets_to_redact=secrets_to_redact, registry_id=entry_id)
-                    cst["last_receipt"] = rpath
-                    tg_msg = format_cd_telegram(outcome=out_s, repo=repo, display_name=display_name, component=cid, sha=t_sha, prev_sha=t_prev, detail=det, receipt_path=rpath, secrets_to_redact=secrets_to_redact)
-                    _enqueue_pending_notification(state, repo=repo_key, sha=t_sha, kind=out_s, text=tg_msg, now_utc=now_utc, secrets_to_redact=secrets_to_redact)
-                    s_ok, s_err = _save_state_now()
-                    if s_ok:
-                        if dispatch_telegram(tg_cfg, tg_msg)[0] and _remove_pending_notification(state, repo=repo_key, sha=t_sha, kind=out_s): _save_state_now()
-                        remove_maintenance_marker(cd_root / "maintenance" / f"{cid}.json")
-                        if clean_dirs: _cleanup_release_dir(t_rel, t_rt / "current", t_prel); _cleanup_staging_dir(t_stg)
-                        _remove_tx(tp)
-                    return {"repo": repo, "component": cid, "sha": t_sha, "prev_sha": t_prev, "status": out_s if s_ok else "STATE_SAVE_FAILED", "detail": det if s_ok else s_err, "mutated": True}
-                if not t_prev or t_prel is None or not t_prel.is_dir() or not tx["rollback_argv"]:
-                    cst["consecutive_failures"] = int(cst.get("consecutive_failures", 0) or 0) + 1; deployed_one_this_tick = True
-                    tx_stop_report = _finish_tx("ROLLBACK_FAILED", "換版中斷且無前版可退回", [], block=True, pause_r="ROLLBACK_UNAVAILABLE", clean_dirs=False); break
-                attempts, tx["phase"], tx["rollback_attempts"], tx_w_err = int(tx["rollback_attempts"]) + 1, "rollback", int(tx["rollback_attempts"]) + 1, None
-                try: _write_tx(cd_root, cid, tx)
-                except (CdError, OSError) as exc: tx_w_err = f"寫入退回交易紀錄失敗 ({type(exc).__name__}): {exc}"
-                rb_ok, rb_steps, rb_err, rb_bw, rb_ran = _run_rendered_cmds(tx["rollback_argv"], t_prel, tx_dl, "rollback", secrets_to_redact, check_bw=lambda r: evaluate_blackout(_live_now(), comb_bw, r))
-                deployed_one_this_tick = deployed_one_this_tick or rb_ran
-                if rb_bw:
-                    _tx_notify(cst, "recovery_wait_window_notified_sha", t_sha, "RECOVERY_WAIT_WINDOW", cid, t_sha, t_prev, rb_err)
-                    tx_stop_report = {"repo": repo, "component": cid, "sha": t_sha, "prev_sha": t_prev, "status": "WAIT_WINDOW", "detail": rb_err, "mutated": False}; break
-                hc_ok, hc_steps, hc_err = _run_rendered_cmds(tx["prev_healthcheck_argv"], t_prel, min(tx_dl, time.monotonic() + 60), "rollback_healthcheck", secrets_to_redact)[:3] if rb_ok else (False, [], "")
-                if rb_ok and hc_ok and tx_w_err is None:
-                    p_now, _ = _bump_failure(cst, t_sha, "上次換版中斷，已自動退回前一版", now_utc, secrets_to_redact=secrets_to_redact)
-                    second_int = (cst.get("last_interrupted_sha") == t_sha)
-                    if not second_int: cst["last_interrupted_sha"] = t_sha
-                    tx_stop_report = _finish_tx("ROLLED_BACK_AND_PAUSED" if p_now else "ROLLED_BACK", "上次換版中斷，已自動退回前一版", rb_steps + hc_steps, block=second_int, pause_r=None, clean_dirs=True)
-                elif tx_w_err is not None:
-                    cst["consecutive_failures"] = int(cst.get("consecutive_failures", 0) or 0) + 1
-                    tx_stop_report = _finish_tx("ROLLED_BACK_AND_PAUSED" if (rb_ok and hc_ok) else "ROLLBACK_FAILED", tx_w_err, rb_steps + hc_steps, block=True, pause_r="TX_WRITE_FAILED", clean_dirs=(rb_ok and hc_ok))
-                elif attempts < 2: tx_stop_report = {"repo": repo, "component": cid, "sha": t_sha, "prev_sha": t_prev, "status": "ROLLBACK_RETRY", "detail": rb_err if not rb_ok else hc_err, "mutated": True}
-                else:
-                    cst["consecutive_failures"] = int(cst.get("consecutive_failures", 0) or 0) + 1
-                    tx_stop_report = _finish_tx("ROLLBACK_FAILED", f"退回重試達上限：{rb_err if not rb_ok else hc_err}", rb_steps + hc_steps, block=True, pause_r="ROLLBACK_FAILED", clean_dirs=False)
-                break
-            if tx_stop_report is not None: _append_repo_report(tx_stop_report); continue
 
             # Stage 1: git ls-remote (0 API calls)
             mirror_slug = repo.replace("/", "__") + ".git"
@@ -5643,7 +5737,7 @@ def run_once(
                             repo_state["wait_tracker"]["notified"] = True
                 elif not dry_run and comp_res["status"] != "WAIT_WINDOW":
                     repo_state.pop("wait_tracker", None)
-                if comp_res["status"] in non_mutating_skip_statuses and idx + 1 < len(matching_comps):
+                if not comp_res.get("_ran_act_or_rb") and comp_res["status"] in non_mutating_skip_statuses and idx + 1 < len(matching_comps):
                     skipped_reports.append(comp_res)
                     continue
                 handled_report = comp_res
@@ -5652,9 +5746,11 @@ def run_once(
             assert handled_report is not None
             if skipped_reports:
                 handled_report["skipped_components"] = skipped_reports
+            ran_act_or_rb = bool(handled_report.pop("_ran_act_or_rb", False))
             _attach_ci_source(handled_report, ci_source, ci_pr_checks)
-            if handled_report["status"] in ("DEPLOYED", "RECONCILED"):
+            if ran_act_or_rb or handled_report["status"] in ("DEPLOYED", "RECONCILED"):
                 deployed_one_this_tick = True
+            if handled_report["status"] in ("DEPLOYED", "RECONCILED"):
                 repo_state["approved_contract_sha256"] = contract_sha256
                 if len(matching_comps) == 1 and not skipped_reports:
                     repo_state["last_completed_sha"] = remote_sha
@@ -6174,6 +6270,7 @@ def adopt_component(
             repo_state["last_completed_sha"] = sha
             if replacing:
                 repo_state.pop("wait_tracker", None)
+        _clear_tx_state(comp_state)
         state["updated_at_utc"] = format_iso_utc(now_utc)
         atomic_write_json(state_path, state, mode=0o600)
         _remove_tx(_tx_path(cd_root, component_id))
