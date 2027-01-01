@@ -8,6 +8,7 @@ from pathlib import Path
 TAIPEI, TOOL_NAME, CHUNK, SCAN_CHUNK, SCAN_TAIL, MEM_BUF_LIMIT = timezone(timedelta(hours=8)), "jcv-drive-backup", 65536, 262144, 512, 64 * 1024 * 1024
 BUNDLE_CREATE_TIMEOUT, BUNDLE_VERIFY_TIMEOUT, DEST_LIST_TIMEOUT, DEST_LIST_KILL_WAIT = 1800, 600, 120, 5
 UPLOAD_XATTR_TIMEOUT, UPLOAD_FP_TIMEOUT, PRUNE_WORKER_TIMEOUT = 10, 15, 600
+SCRIPT_REALPATH = os.path.realpath(__file__)
 _UNSET = object()
 _ACTIVE_RUN: dict | None = None
 _LIST_CODE = (
@@ -206,6 +207,17 @@ def _valid_pkg_metrics(p: object, *, require_sha: bool) -> bool:
         if not _is_nonneg_int(f.get("size")) or not (isinstance(f.get("sha256"), str) and HEX64_RE.fullmatch(f["sha256"])):
             return False
     return True
+def _valid_index_entry(entry: object) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    pnames, pkgs = entry.get("package_names"), entry.get("packages")
+    if not (isinstance(entry.get("run_id"), str) and RUN_DIR_RE.fullmatch(entry["run_id"])) or not (isinstance(entry.get("finished_at"), str) and entry["finished_at"]):
+        return False
+    if not (isinstance(pnames, list) and pnames and all(isinstance(n, str) and n for n in pnames) and len(set(pnames)) == len(pnames)):
+        return False
+    if not (isinstance(pkgs, list) and len(pkgs) == len(pnames) and all(_valid_pkg_metrics(p, require_sha=True) for p in pkgs)):
+        return False
+    return {p["name"] for p in pkgs} == set(pnames)
 def _load_local_index(index_path: Path, dest: Path) -> tuple[dict | None, str | None]:
     if not os.path.lexists(index_path):
         return None, None
@@ -213,35 +225,44 @@ def _load_local_index(index_path: Path, dest: Path) -> tuple[dict | None, str | 
         if not stat.S_ISREG(index_path.lstat().st_mode):
             return None, "本機清單不是一般檔案，已當成沒有"
         data = json.loads(index_path.read_text(encoding="utf-8"))
-        pnames, pkgs = data.get("package_names") if isinstance(data, dict) else None, data.get("packages") if isinstance(data, dict) else None
-        if not isinstance(data, dict) or data.get("tool") != TOOL_NAME or data.get("version") != 2:
+        if not isinstance(data, dict) or data.get("tool") != TOOL_NAME or data.get("version") != 3:
             return None, "本機清單格式不符，已當成沒有"
         if data.get("destination") != os.path.realpath(str(dest)):
             return None, "本機清單目的地不符，已當成沒有"
-        if not (isinstance(data.get("run_id"), str) and RUN_DIR_RE.fullmatch(data["run_id"])) or not (isinstance(data.get("finished_at"), str) and data["finished_at"]):
+        conf, pend = data.get("confirmed"), data.get("pending")
+        if (conf is not None and not _valid_index_entry(conf)) or (pend is not None and not _valid_index_entry(pend)):
             return None, "本機清單內容損毀，已當成沒有"
-        if not (isinstance(pnames, list) and pnames and all(isinstance(n, str) and n for n in pnames) and len(set(pnames)) == len(pnames)):
-            return None, "本機清單包名損毀，已當成沒有"
-        if not (isinstance(pkgs, list) and len(pkgs) == len(pnames) and all(_valid_pkg_metrics(p, require_sha=True) for p in pkgs)):
-            return None, "本機清單數值損毀，已當成沒有"
-        if {p["name"] for p in pkgs} != set(pnames):
-            return None, "本機清單包名不一致，已當成沒有"
+        if conf is None and pend is None:
+            return None, "本機清單內容損毀，已當成沒有"
         return data, None
     except (OSError, ValueError) as exc:
         return None, f"本機清單讀取失敗，已當成沒有：{type(exc).__name__}: {exc}"
-def _save_local_index(index_path: Path, dest: Path, run_id: str, finished_at: str, pkg_names: list[str], results: list[dict], file_shas: dict[str, dict[str, str]]) -> str | None:
+def _build_index_entry(run_id: str, finished_at: str, pkg_names: list[str], results: list[dict], file_shas: dict[str, dict[str, str]]) -> dict:
     pkgs = []
     for p in results:
         shas = file_shas.get(p["name"], {})
         sb = p["source_bytes"] if _is_nonneg_int(p.get("source_bytes")) else int(p.get("size") or 0)
         files = [{"name": f["name"], "size": f["size"], "sha256": shas.get(f["name"], "")} for f in p.get("files") or ()]
         pkgs.append({"name": p["name"], "file_count": int(p.get("file_count") or 0), "size": int(p.get("size") or 0), "source_bytes": sb, "files": files})
-    payload = {"tool": TOOL_NAME, "version": 2, "destination": os.path.realpath(str(dest)), "run_id": run_id, "finished_at": finished_at, "package_names": list(pkg_names), "packages": pkgs}
-    try:
-        _write_json_atomic(index_path, payload)
+    return {"run_id": run_id, "finished_at": finished_at, "package_names": list(pkg_names), "packages": pkgs}
+def _write_local_index_state(index_path: Path, dest: Path, confirmed: dict | None, pending: dict | None) -> None:
+    payload = {"tool": TOOL_NAME, "version": 3, "destination": os.path.realpath(str(dest)), "confirmed": confirmed, "pending": pending}
+    _write_json_atomic(index_path, payload)
+def _index_baseline_for(local_index: dict | None, target_set: set[str]) -> dict[str, dict] | None:
+    if local_index is None:
         return None
-    except OSError as exc:
-        return f"本機清單寫入失敗：{type(exc).__name__}: {exc}"
+    slots = [s for s in (local_index.get("confirmed"), local_index.get("pending")) if isinstance(s, dict) and set(s["package_names"]) == target_set]
+    if not slots:
+        return None
+    if len(slots) == 1:
+        return {p["name"]: dict(p) for p in slots[0]["packages"]}
+    a = {p["name"]: p for p in slots[0]["packages"]}
+    b = {p["name"]: p for p in slots[1]["packages"]}
+    merged = {}
+    for name in target_set:
+        pa, pb = a[name], b[name]
+        merged[name] = {"name": name, "file_count": max(pa["file_count"], pb["file_count"]), "size": max(pa["size"], pb["size"]), "source_bytes": max(pa["source_bytes"], pb["source_bytes"])}
+    return merged
 def _count_completed_backups(dest: Path, *, dest_entries=_UNSET, timeout_sec: float = DEST_LIST_TIMEOUT, warnings: list[str] | None = None) -> int:
     entries = _list_dest_with_retry(dest, timeout_sec, warnings=warnings) if dest_entries is _UNSET else dest_entries
     return sum(1 for name, is_dir, _ in entries if RUN_DIR_RE.fullmatch(name) and is_dir)
@@ -585,19 +606,21 @@ def _classify_backup(dir_path: Path) -> tuple[str, dict | None, str | None]:
                 return "bad", data, "收據檔案欄位不符"
             try:
                 fst = (dir_path / fname).lstat()
-            except FileNotFoundError:
-                return "bad", data, f"缺少備份檔 {fname}"
             except OSError as exc:
                 return "uncertain", data, f"查詢檔案 {fname} 失敗：{exc}"
             if not stat.S_ISREG(fst.st_mode) or fst.st_size != fsize:
                 return "bad", data, f"檔案大小不符 {fname}"
     return "good", data, None
-def _baseline_worker_argv(dest: Path, pkg_names: list[str]) -> list[str]:
-    return [sys.executable, "-I", "-B", str(Path(__file__).resolve()), "--baseline-worker", "--dest", str(dest), "--pkg-names", json.dumps(pkg_names, ensure_ascii=False)]
-def _baseline_worker_exec(dest: Path, pkg_names: list[str]) -> dict:
+def _baseline_worker_argv(dest: Path, pkg_names: list[str], expected_run_dirs: list[str] | None = None) -> list[str]:
+    return [sys.executable, "-I", "-B", SCRIPT_REALPATH, "--baseline-worker", "--dest", str(dest), "--pkg-names", json.dumps(pkg_names, ensure_ascii=False), "--expected-dirs", json.dumps(list(expected_run_dirs or ()), ensure_ascii=False)]
+def _baseline_worker_exec(dest: Path, pkg_names: list[str], expected_run_dirs: list[str] | None = None) -> dict:
     entries = _scan_dest_entries(dest)
+    found_dirs = {name for name, is_dir, _ in entries if RUN_DIR_RE.fullmatch(name) and is_dir}
+    missing = sorted({n for n in (expected_run_dirs or ()) if isinstance(n, str) and RUN_DIR_RE.fullmatch(n)} - found_dirs)
+    if missing:
+        return {"status": "uncertain", "reason": f"兩次列清單不一致，缺少既有備份：{', '.join(missing[:3])}", "scanned": 0}
     target_set = set(pkg_names)
-    candidates = sorted((name for name, is_dir, _ in entries if RUN_DIR_RE.fullmatch(name) and is_dir), reverse=True)
+    candidates = sorted(found_dirs, reverse=True)
     scanned, saw_same_bad = 0, False
     for name in candidates:
         scanned += 1
@@ -615,10 +638,11 @@ def _baseline_worker_exec(dest: Path, pkg_names: list[str]) -> dict:
     if saw_same_bad:
         return {"status": "uncertain", "reason": "雲端既有備份不完整且找不到有效基準", "scanned": scanned}
     return {"status": "none", "scanned": scanned}
-def _resolve_shrink_baseline(rec_path: Path, dest: Path, pkg_names: list[str], *, local_index: dict | None, cloud_ok: bool, timeout_sec: float, warnings: list[str] | None = None) -> tuple[dict[str, dict], str | None, bool]:
+def _resolve_shrink_baseline(rec_path: Path, dest: Path, pkg_names: list[str], *, local_index: dict | None, cloud_ok: bool, timeout_sec: float, warnings: list[str] | None = None, expected_run_dirs: list[str] | None = None) -> tuple[dict[str, dict], str | None, bool]:
     target_set = set(pkg_names)
-    if local_index is not None and set(local_index["package_names"]) == target_set:
-        return {p["name"]: p for p in local_index["packages"]}, None, False
+    idx_base = _index_baseline_for(local_index, target_set)
+    if idx_base is not None:
+        return idx_base, None, False
     if os.path.lexists(rec_path):
         try:
             data = json.loads(rec_path.read_text(encoding="utf-8")) if stat.S_ISREG(rec_path.lstat().st_mode) else None
@@ -631,7 +655,7 @@ def _resolve_shrink_baseline(rec_path: Path, dest: Path, pkg_names: list[str], *
     if not cloud_ok or _kind_zombie("worker"):
         return {}, "雲端資料夾列不出來且無可用的本機基準", False
     try:
-        rc, out, err = _run_bounded(_baseline_worker_argv(dest, pkg_names), timeout_sec, "查詢雲端基準")
+        rc, out, err = _run_bounded(_baseline_worker_argv(dest, pkg_names, expected_run_dirs), timeout_sec, "查詢雲端基準")
     except _SubprocessZombieError as exc:
         _record_zombie("worker", exc, warnings)
         return {}, f"雲端基準查詢子程序無法結束（PID {exc.pid}）", True
@@ -740,7 +764,7 @@ def _mark_stale_running_failed(dest: Path, *, dest_entries=_UNSET, timeout_sec: 
                 pass
     return sorted(marked)
 def _prune_worker_argv(dest: Path, keep: int, current_run_id: str, pkg_names: list[str], list_timeout: float) -> list[str]:
-    return [sys.executable, "-I", "-B", str(Path(__file__).resolve()), "--prune-worker", "--dest", str(dest), "--keep", str(keep), "--run-id", current_run_id, "--pkg-names", json.dumps(pkg_names, ensure_ascii=False), "--list-timeout", str(list_timeout)]
+    return [sys.executable, "-I", "-B", SCRIPT_REALPATH, "--prune-worker", "--dest", str(dest), "--keep", str(keep), "--run-id", current_run_id, "--pkg-names", json.dumps(pkg_names, ensure_ascii=False), "--list-timeout", str(list_timeout)]
 def _prune_worker_exec(dest: Path, keep: int, current_run_id: str, pkg_names: list[str], list_timeout: float = DEST_LIST_TIMEOUT) -> dict:
     global _ACTIVE_RUN
     warnings: list[str] = []
@@ -946,7 +970,8 @@ def _execute_run(cfg: dict, now: datetime, rec_path: Path, accept_shrink: set[st
             warnings.append(f"這次沒列到雲端清單，份數不明（{list_error}）")
         if cloud_entries is not None:
             stale_marked = _mark_stale_running_failed(dest, dest_entries=cloud_entries, timeout_sec=list_timeout)
-        prev_pkgs, unverifiable_reason, base_list_failed = _resolve_shrink_baseline(rec_path, dest, pkg_names, local_index=local_index, cloud_ok=(cloud_entries is not None), timeout_sec=list_timeout, warnings=warnings)
+        initial_run_dirs = sorted(name for name, is_dir, _ in cloud_entries if RUN_DIR_RE.fullmatch(name) and is_dir) if cloud_entries is not None else None
+        prev_pkgs, unverifiable_reason, base_list_failed = _resolve_shrink_baseline(rec_path, dest, pkg_names, local_index=local_index, cloud_ok=(cloud_entries is not None), timeout_sec=list_timeout, warnings=warnings, expected_run_dirs=initial_run_dirs)
         if base_list_failed:
             any_list_failed = True
         stage, running_dir, final_dir = stage_root / run_id, dest / f"{run_id}-RUNNING", dest / run_id
@@ -1007,6 +1032,7 @@ def _execute_run(cfg: dict, now: datetime, rec_path: Path, accept_shrink: set[st
             shutil.rmtree(stage, ignore_errors=True)
         finished_iso = datetime.now(TAIPEI).isoformat()
         if all_ok:
+            pending_entry = None
             try:
                 rec_in_run = running_dir / "backup-receipt.json"
                 _write_json_atomic(rec_in_run, {"tool": TOOL_NAME, "ok": True, "run_id": run_id, "package_names": pkg_names, "started_at": started_iso, "finished_at": finished_iso, "packages": results}, create_parent=False)
@@ -1014,6 +1040,9 @@ def _execute_run(cfg: dict, now: datetime, rec_path: Path, accept_shrink: set[st
                     raise RuntimeError("backup-receipt.json upload confirmation timed out")
                 if os.path.lexists(final_dir):
                     raise FileExistsError(f"final backup directory already exists: {final_dir}")
+                pending_entry = _build_index_entry(run_id, finished_iso, pkg_names, results, file_shas)
+                prev_confirmed = local_index.get("confirmed") if isinstance(local_index, dict) else None
+                _write_local_index_state(index_path, dest, prev_confirmed, pending_entry)
                 os.rename(running_dir, final_dir)
                 renamed_to_final = True
                 final_run_dir = run_id
@@ -1027,9 +1056,10 @@ def _execute_run(cfg: dict, now: datetime, rec_path: Path, accept_shrink: set[st
         keep_backups, has_notify, notify_limit = cfg.get("keep_backups", 4), "notify_over_backups" in cfg, cfg.get("notify_over_backups")
         backup_count, over_limit = None, None
         if all_ok:
-            save_warn = _save_local_index(index_path, dest, run_id, finished_iso, pkg_names, results, file_shas)
-            if save_warn:
-                warnings.append(save_warn)
+            try:
+                _write_local_index_state(index_path, dest, pending_entry, None)
+            except OSError as exc:
+                warnings.append(f"本機清單確認更新失敗：{type(exc).__name__}: {exc}")
             if keep_backups is None and not any_list_failed:
                 try:
                     backup_count = _count_completed_backups(dest, timeout_sec=list_timeout, warnings=warnings)
@@ -1042,14 +1072,17 @@ def _execute_run(cfg: dict, now: datetime, rec_path: Path, accept_shrink: set[st
                 summary["notify_over_backups"] = notify_limit
             _write_json_atomic(rec_path, summary)
             if keep_backups is not None and not any_list_failed:
-                pruned, cleaned_failed, other_sets, worker_count, worker_failed = _run_prune_worker(dest, keep_backups, run_id, pkg_names, list_timeout, warnings)
-                if worker_failed:
-                    any_list_failed, backup_count, over_limit = True, None, None
-                else:
-                    backup_count = worker_count
-                    over_limit = (backup_count > notify_limit) if (has_notify and backup_count is not None) else None
-                summary.update({"pruned": pruned, "cleaned_failed": cleaned_failed, "other_sets": other_sets, "warnings": warnings, "backup_count": backup_count, "over_limit": over_limit, "finished_at": datetime.now(TAIPEI).isoformat(), "elapsed_sec": round(time.monotonic() - t0, 2)})
-                _write_json_atomic(rec_path, summary)
+                try:
+                    pruned, cleaned_failed, other_sets, worker_count, worker_failed = _run_prune_worker(dest, keep_backups, run_id, pkg_names, list_timeout, warnings)
+                    if worker_failed:
+                        any_list_failed, backup_count, over_limit = True, None, None
+                    else:
+                        backup_count = worker_count
+                        over_limit = (backup_count > notify_limit) if (has_notify and backup_count is not None) else None
+                    updated = {**summary, "pruned": pruned, "cleaned_failed": cleaned_failed, "other_sets": other_sets, "warnings": warnings, "backup_count": backup_count, "over_limit": over_limit, "finished_at": datetime.now(TAIPEI).isoformat(), "elapsed_sec": round(time.monotonic() - t0, 2)}
+                    _write_json_atomic(rec_path, updated)
+                except Exception as exc:
+                    print(f"WARNING: post-success prune/receipt update failed: {type(exc).__name__}: {exc}", file=sys.stderr)
             return 0
         if list_error:
             if top_error and "雲端資料夾列不出來" not in top_error:
@@ -1083,6 +1116,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--keep", type=int)
     ap.add_argument("--run-id")
     ap.add_argument("--pkg-names")
+    ap.add_argument("--expected-dirs", default="[]")
     ap.add_argument("--list-timeout", type=float, default=DEST_LIST_TIMEOUT)
     args = ap.parse_args(argv)
     if args.prune_worker:
@@ -1094,7 +1128,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.baseline_worker:
         if not args.dest or not args.pkg_names:
             ap.error("--baseline-worker requires --dest and --pkg-names")
-        res = _baseline_worker_exec(Path(args.dest), json.loads(args.pkg_names))
+        res = _baseline_worker_exec(Path(args.dest), json.loads(args.pkg_names), json.loads(args.expected_dirs))
         print(json.dumps(res, ensure_ascii=False))
         return 0
     if not args.config:

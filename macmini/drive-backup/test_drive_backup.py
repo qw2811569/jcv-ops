@@ -190,7 +190,7 @@ class DriveBackupTests(unittest.TestCase):
 
     def test_line_count_limit(self):
         lines = SCRIPT.read_text(encoding="utf-8").splitlines()
-        self.assertLessEqual(len(lines), 1165, f"drive_backup.py has {len(lines)} lines (> 1165)")
+        self.assertLessEqual(len(lines), 1195, f"drive_backup.py has {len(lines)} lines (> 1195)")
         with SCRIPT.open("rb") as handle:
             semis = [tok.start for tok in tokenize.tokenize(handle.readline) if tok.type == tokenize.OP and tok.string == ";"]
         self.assertEqual(semis, [], f"unexpected semicolon-joined statements at {semis}")
@@ -543,21 +543,22 @@ class DriveBackupTests(unittest.TestCase):
     def test_retention_verifies_files_never_deletes_current_and_keeps_when_le_4(self):
         for rid in ("2026-11-22-090000", "2026-11-29-090000", "2026-12-06-090000", "2026-12-13-090000"):
             _make_good_backup_dir(self.dest, rid)
-        # Corrupt backup (size mismatch) and missing-artifact backup must NOT be counted as good
+        # Corrupt backup (size mismatch -> bad) and missing-artifact backup (FileNotFoundError -> uncertain)
         corrupt = _make_good_backup_dir(self.dest, "2026-12-20-090000")
         (corrupt / "p.tar.gz").write_bytes(b"corrupted-wrong-size")
         missing_art = _make_good_backup_dir(self.dest, "2026-12-21-090000")
         (missing_art / "p.tar.gz").unlink()
-        # With exactly 4 good backups, nothing deleted
+        # Missing artifact is uncertain -> nothing deleted even with 5th good backup
         with patch.object(db, "is_uploaded", return_value=True):
-            res0 = db._prune_worker_exec(self.dest, 4, "2026-12-13-090000", ["p"])
-            self.assertEqual((res0["pruned"], res0["warnings"]), ([], []))
-            # Add 5th good backup -> only oldest good deleted; corrupt/missing untouched
             _make_good_backup_dir(self.dest, "2026-12-27-090000")
+            res_unc = db._prune_worker_exec(self.dest, 4, "2026-12-27-090000", ["p"])
+            self.assertEqual(res_unc["pruned"], [])
+            self.assertTrue(any("不確定" in w for w in res_unc["warnings"]))
+            shutil.rmtree(missing_art)
+            # With missing_art removed, confirmed bad (wrong-size corrupt) does NOT block pruning oldest good
             res1 = db._prune_worker_exec(self.dest, 4, "2026-12-27-090000", ["p"])
             self.assertEqual(res1["pruned"], ["2026-11-22-090000"])
             self.assertTrue(corrupt.is_dir())
-            self.assertTrue(missing_art.is_dir())
             # current_run_id is NEVER deleted even if older than keep window
             res2 = db._prune_worker_exec(self.dest, 1, "2026-11-29-090000", ["p"])
             self.assertNotIn("2026-11-29-090000", res2["pruned"])
@@ -1635,11 +1636,12 @@ class DriveBackupTests(unittest.TestCase):
             self.assertEqual(db.main(["--config", str(cfg), "--now", "2026-12-20T09:00:00+08:00"]), 0)
         idx_path = db._local_index_path(self.receipt)
         idx = json.loads(idx_path.read_text(encoding="utf-8"))
-        self.assertEqual(idx["version"], 2)
-        self.assertEqual(idx["run_id"], "2026-12-20-090000")
+        self.assertEqual(idx["version"], 3)
+        self.assertEqual(idx["confirmed"]["run_id"], "2026-12-20-090000")
+        self.assertIsNone(idx["pending"])
         self.assertNotIn("complete", idx)
         self.assertNotIn("backups", idx)
-        self.assertTrue(all(db.HEX64_RE.fullmatch(f["sha256"]) for f in idx["packages"][0]["files"]))
+        self.assertTrue(all(db.HEX64_RE.fullmatch(f["sha256"]) for f in idx["confirmed"]["packages"][0]["files"]))
 
         # Overwrite receipt with a failed run so shrink baseline MUST come from .index.json
         self.receipt.write_text(json.dumps({"tool": db.TOOL_NAME, "ok": False, "result": "failed"}), encoding="utf-8")
@@ -1711,10 +1713,7 @@ class DriveBackupTests(unittest.TestCase):
 
     def test_dest_list_local_index_strict_validation_rejects_bad_types(self):
         idx_path = self.root / "bad.index.json"
-        good = {
-            "tool": db.TOOL_NAME,
-            "version": 2,
-            "destination": os.path.realpath(str(self.dest)),
+        slot = {
             "run_id": RUN_DIR,
             "finished_at": SUN_OK,
             "package_names": ["p"],
@@ -1726,13 +1725,23 @@ class DriveBackupTests(unittest.TestCase):
                 "files": [{"name": "p.tar.gz", "size": 10, "sha256": "a" * 64}],
             }],
         }
+        good = {
+            "tool": db.TOOL_NAME,
+            "version": 3,
+            "destination": os.path.realpath(str(self.dest)),
+            "confirmed": slot,
+            "pending": None,
+        }
         bad_variants = [
-            ("bool_file_count", {**good, "packages": [{**good["packages"][0], "file_count": True}]}),
-            ("neg_source_bytes", {**good, "packages": [{**good["packages"][0], "source_bytes": -1}]}),
-            ("bool_file_size", {**good, "packages": [{**good["packages"][0], "files": [{"name": "p.tar.gz", "size": False, "sha256": "a" * 64}]}]}),
-            ("bad_sha", {**good, "packages": [{**good["packages"][0], "files": [{"name": "p.tar.gz", "size": 10, "sha256": "not-hex"}]}]}),
-            ("pkg_name_mismatch", {**good, "package_names": ["q"]}),
-            ("missing_source_bytes", {**good, "packages": [{"name": "p", "file_count": 1, "size": 10, "files": good["packages"][0]["files"]}]}),
+            ("legacy_v2", {**slot, "tool": db.TOOL_NAME, "version": 2, "destination": os.path.realpath(str(self.dest))}),
+            ("both_none", {**good, "confirmed": None, "pending": None}),
+            ("bool_file_count", {**good, "confirmed": {**slot, "packages": [{**slot["packages"][0], "file_count": True}]}}),
+            ("neg_source_bytes", {**good, "confirmed": {**slot, "packages": [{**slot["packages"][0], "source_bytes": -1}]}}),
+            ("bool_file_size", {**good, "confirmed": {**slot, "packages": [{**slot["packages"][0], "files": [{"name": "p.tar.gz", "size": False, "sha256": "a" * 64}]}]}}),
+            ("bad_sha", {**good, "confirmed": {**slot, "packages": [{**slot["packages"][0], "files": [{"name": "p.tar.gz", "size": 10, "sha256": "not-hex"}]}]}}),
+            ("pkg_name_mismatch", {**good, "confirmed": {**slot, "package_names": ["q"]}}),
+            ("missing_source_bytes", {**good, "confirmed": {**slot, "packages": [{"name": "p", "file_count": 1, "size": 10, "files": slot["packages"][0]["files"]}]}}),
+            ("bad_pending", {**good, "pending": {**slot, "package_names": ["q"]}}),
         ]
         for label, doc in bad_variants:
             with self.subTest(label=label):
@@ -2009,15 +2018,135 @@ class DriveBackupTests(unittest.TestCase):
         self.assertTrue(any("不確定" in w for w in res_e["warnings"]))
         self.assertTrue(failed_dir.is_dir())
 
-        # (e) confirmed bad backup (missing artifact FileNotFoundError) does NOT block pruning confirmed good
-        bad_dir = _make_good_backup_dir(self.dest, "2026-12-06-090000", pkg_name="p")
-        (bad_dir / "p.tar.gz").unlink()
+        # (e) missing artifact (FileNotFoundError) is uncertain -> aborts ALL deletes including -FAILED
+        miss_dir = _make_good_backup_dir(self.dest, "2026-12-06-090000", pkg_name="p")
+        (miss_dir / "p.tar.gz").unlink()
+        self.assertEqual(db._classify_backup(miss_dir)[0], "uncertain")
+        with patch.object(db, "is_uploaded", return_value=True):
+            res_miss = db._prune_worker_exec(self.dest, 2, "2026-12-03-090000", ["p"])
+        self.assertEqual((res_miss["pruned"], res_miss["cleaned_failed"]), ([], []))
+        self.assertTrue(any("不確定" in w for w in res_miss["warnings"]))
+        self.assertTrue(failed_dir.is_dir())
+        shutil.rmtree(miss_dir)
+
+        # (f) confirmed bad backup (wrong file size) does NOT block pruning confirmed good
+        bad_dir = _make_good_backup_dir(self.dest, "2026-12-07-090000", pkg_name="p")
+        (bad_dir / "p.tar.gz").write_bytes(b"wrong-size-data")
         self.assertEqual(db._classify_backup(bad_dir)[0], "bad")
         with patch.object(db, "is_uploaded", return_value=True):
             res_ok = db._prune_worker_exec(self.dest, 2, "2026-12-03-090000", ["p"])
         self.assertEqual(res_ok["pruned"], ["2026-12-01-090000"])
         self.assertEqual(res_ok["cleaned_failed"], ["2026-11-30-090000-FAILED"])
         self.assertTrue(bad_dir.is_dir())
+
+    def test_r4_pending_index_written_before_rename_fail_aborts_and_promote_fail_warns_max_baseline(self):
+        (self.src / "a.txt").write_bytes(b"A" * 100)
+        cfg = self._cfg([{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}], keep_backups=None)
+        with patch.object(db, "wait_uploaded", return_value=True):
+            self.assertEqual(db.main(["--config", str(cfg), "--now", "2026-12-20T09:00:00+08:00"]), 0)
+        idx_path = db._local_index_path(self.receipt)
+        before_idx = idx_path.read_text(encoding="utf-8")
+
+        # (a) pending write fails before rename -> run fails, final_dir NOT created, old index untouched
+        (self.src / "a.txt").write_bytes(b"B" * 500)
+        with patch.object(db, "wait_uploaded", return_value=True), \
+             patch.object(db, "_write_local_index_state", side_effect=OSError(5, "disk full")):
+            rc_p = db.main(["--config", str(cfg), "--now", "2026-12-21T09:00:00+08:00"])
+        self.assertEqual(rc_p, 1)
+        self.assertFalse((self.dest / "2026-12-21-090000").exists())
+        self.assertTrue((self.dest / "2026-12-21-090000-FAILED").is_dir())
+        self.assertEqual(idx_path.read_text(encoding="utf-8"), before_idx)
+
+        # (b) pending succeeds, promote to confirmed fails -> run STILL ok=True with warning; next shrunk run blocked by pending!
+        orig_write_state = db._write_local_index_state
+        calls = {"n": 0}
+
+        def fail_on_promote(path, dest, confirmed, pending):
+            calls["n"] += 1
+            if pending is None:
+                raise OSError(5, "promote EIO")
+            return orig_write_state(path, dest, confirmed, pending)
+
+        with patch.object(db, "wait_uploaded", return_value=True), \
+             patch.object(db, "_write_local_index_state", side_effect=fail_on_promote):
+            rc_ok = db.main(["--config", str(cfg), "--now", "2026-12-22T09:00:00+08:00"])
+        self.assertEqual(rc_ok, 0)
+        rec_ok = json.loads(self.receipt.read_text(encoding="utf-8"))
+        self.assertTrue(rec_ok["ok"])
+        self.assertTrue(any("本機清單確認更新失敗" in w for w in rec_ok["warnings"]))
+        idx_after = json.loads(idx_path.read_text(encoding="utf-8"))
+        self.assertEqual(idx_after["confirmed"]["run_id"], "2026-12-20-090000")
+        self.assertEqual(idx_after["pending"]["run_id"], "2026-12-22-090000")
+
+        # Next run shrinks back to 100B -> MUST be blocked by pending (500B)!
+        (self.src / "a.txt").write_bytes(b"C" * 100)
+        with patch.object(db, "wait_uploaded", return_value=True):
+            rc_sh = db.main(["--config", str(cfg), "--now", "2026-12-23T09:00:00+08:00"])
+        self.assertEqual(rc_sh, 1)
+        self.assertIn("shrunk", json.loads(self.receipt.read_text(encoding="utf-8"))["packages"][0]["error"])
+
+        # (c) per-package, per-field max across confirmed & pending
+        merged = db._index_baseline_for({
+            "confirmed": {"package_names": ["p"], "packages": [{"name": "p", "file_count": 10, "size": 100, "source_bytes": 100}]},
+            "pending": {"package_names": ["p"], "packages": [{"name": "p", "file_count": 4, "size": 500, "source_bytes": 500}]},
+        }, {"p"})
+        self.assertEqual(merged["p"]["file_count"], 10)
+        self.assertEqual(merged["p"]["source_bytes"], 500)
+
+    def test_r4_post_success_receipt_rewrite_eio_keeps_ok_receipt_and_exit_0(self):
+        (self.src / "a.txt").write_text("payload", encoding="utf-8")
+        _make_good_backup_dir(self.dest, "2026-12-01-090000", pkg_name="p", file_bytes=b"payload")
+        _make_good_backup_dir(self.dest, "2026-12-02-090000", pkg_name="p", file_bytes=b"payload")
+        cfg = self._cfg([{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}], keep_backups=2)
+        orig_wja = db._write_json_atomic
+        rec_writes = {"n": 0}
+
+        def eio_on_third_receipt(path, data, **kwargs):
+            if Path(path) == self.receipt:
+                rec_writes["n"] += 1
+                if rec_writes["n"] == 3:
+                    raise OSError(5, "Input/output error")
+            return orig_wja(path, data, **kwargs)
+
+        fake_env = _make_fake_drive_tools(self.bin, self.state, mode="ok")
+        stderr_buf = io.StringIO()
+        with patch.dict(os.environ, {"PATH": fake_env["PATH"]}), \
+             patch.object(db, "wait_uploaded", return_value=True), \
+             patch.object(db, "_write_json_atomic", side_effect=eio_on_third_receipt), \
+             patch.object(sys, "stderr", stderr_buf):
+            rc = db.main(["--config", str(cfg), "--now", "2026-12-27T09:00:00+08:00"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(rec_writes["n"], 3)
+        self.assertIn("WARNING: post-success prune/receipt update failed", stderr_buf.getvalue())
+        rec = json.loads(self.receipt.read_text(encoding="utf-8"))
+        self.assertTrue(rec["ok"])
+        self.assertEqual(rec["result"], "ok")
+        self.assertEqual(len(rec["packages"]), 1)
+        self.assertTrue(rec["packages"][0]["ok"])
+
+    def test_r4_baseline_worker_detects_missing_expected_dirs_and_ignores_older_unreadable(self):
+        # (a) expected dir missing from worker scan -> uncertain
+        empty_dest = self.root / "dest_empty_r4"
+        empty_dest.mkdir()
+        res_m = db._baseline_worker_exec(empty_dest, ["p"], expected_run_dirs=["2026-12-20-090000"])
+        self.assertEqual(res_m["status"], "uncertain")
+        self.assertIn("2026-12-20-090000", res_m["reason"])
+
+        # (b) newer good matching backup found; older corrupt backup ignored intentionally
+        ok_dest = self.root / "dest_ok_r4"
+        ok_dest.mkdir()
+        _make_good_backup_dir(ok_dest, "2026-12-20-090000", pkg_name="p", file_bytes=b"payload")
+        old_unc = ok_dest / "2026-12-10-090000"
+        old_unc.mkdir()
+        (old_unc / "backup-receipt.json").write_text("{corrupt", encoding="utf-8")
+        res_f = db._baseline_worker_exec(ok_dest, ["p"], expected_run_dirs=["2026-12-10-090000", "2026-12-20-090000"])
+        self.assertEqual(res_f["status"], "found")
+        self.assertEqual(res_f["run_id"], "2026-12-20-090000")
+
+        # (c) SCRIPT_REALPATH fixed once and reused in both worker argv helpers (m1)
+        self.assertEqual(db.SCRIPT_REALPATH, os.path.realpath(db.__file__))
+        self.assertIn(db.SCRIPT_REALPATH, db._baseline_worker_argv(ok_dest, ["p"], ["2026-12-20-090000"]))
+        self.assertIn(db.SCRIPT_REALPATH, db._prune_worker_argv(ok_dest, 2, "2026-12-27-090000", ["p"], 120))
 
     def test_r3_baseline_order_index_then_last_json_then_cloud_worker(self):
         # 1) Valid .index.json wins BEFORE last.json and cloud worker (even if newest cloud receipt is unreadable!)

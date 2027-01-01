@@ -511,20 +511,27 @@ if mode == "prune_worker_kill_midway":
         "hit_out, target_token = sys.argv[1], sys.argv[2]\n"
         "script, rest = sys.argv[3], sys.argv[4:]\n"
         "armed = True\n"
+        "in_target = False\n"
+        "removed_seen = 0\n"
         "def _hook(ev, args):\n"
-        "    global armed\n"
+        "    global armed, in_target, removed_seen\n"
         "    if not armed:\n"
         "        return\n"
-        "    if ev in ('shutil.rmtree', 'os.remove', 'os.rmdir') and args and target_token in str(args[0]):\n"
-        "        armed = False\n"
-        "        payload = json.dumps({'event': ev, 'path': str(args[0])}).encode('utf-8')\n"
-        "        fd = os.open(hit_out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)\n"
-        "        try:\n"
-        "            os.write(fd, payload)\n"
-        "            os.fsync(fd)\n"
-        "        finally:\n"
-        "            os.close(fd)\n"
-        "        os.kill(os.getpid(), signal.SIGKILL)\n"
+        "    if ev == 'shutil.rmtree' and args:\n"
+        "        in_target = target_token in str(args[0])\n"
+        "        return\n"
+        "    if in_target and ev == 'os.remove':\n"
+        "        removed_seen += 1\n"
+        "        if removed_seen == 2:\n"
+        "            armed = False\n"
+        "            payload = json.dumps({'event': ev, 'path': str(args[0]) if args else '', 'removed_before_kill': removed_seen - 1}).encode('utf-8')\n"
+        "            fd = os.open(hit_out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)\n"
+        "            try:\n"
+        "                os.write(fd, payload)\n"
+        "                os.fsync(fd)\n"
+        "            finally:\n"
+        "                os.close(fd)\n"
+        "            os.kill(os.getpid(), signal.SIGKILL)\n"
         "sys.addaudithook(_hook)\n"
         "sys.argv = [script] + rest\n"
         "runpy.run_path(script, run_name='__main__')\n"
@@ -534,6 +541,44 @@ if mode == "prune_worker_kill_midway":
         # real is [py, "-I", "-B", script, ...flags]
         return real[:3] + ["-c", wrapper_code, hit_out, target_token] + real[3:]
     with patch.object(db, "_prune_worker_argv", side_effect=wrap_worker_argv):
+        sys.exit(db.main(["--config", ctrl["cfg"], "--now", ctrl["now"]]))
+
+if mode == "kill_after_rename_before_confirmed":
+    hit_out = ctrl["hit_out"]
+    run_id = ctrl["run_id"]
+    renamed_final = False
+    in_hook = False
+    def _hook(ev, args):
+        global renamed_final, in_hook
+        if in_hook or ev != "os.rename" or len(args) < 2:
+            return
+        src_name, dst_name = Path(str(args[0])).name, Path(str(args[1])).name
+        if src_name == f"{run_id}-RUNNING" and dst_name == run_id:
+            renamed_final = True
+        elif renamed_final and src_name == "last.index.json.part" and dst_name == "last.index.json":
+            in_hook = True
+            payload = json.dumps({"event": ev, "src": src_name, "dst": dst_name}).encode("utf-8")
+            fd = os.open(hit_out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.write(fd, payload)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.kill(os.getpid(), signal.SIGKILL)
+    sys.addaudithook(_hook)
+    sys.exit(db.main(["--config", ctrl["cfg"], "--now", ctrl["now"]]))
+
+if mode == "post_success_rewrite_eio":
+    rec_real = os.path.realpath(ctrl["receipt"])
+    orig_wja = db._write_json_atomic
+    writes = {"n": 0}
+    def fail_third(path, data, **kwargs):
+        if os.path.realpath(str(path)) == rec_real:
+            writes["n"] += 1
+            if writes["n"] == 3:
+                raise OSError(5, "Input/output error")
+        return orig_wja(path, data, **kwargs)
+    with patch.object(db, "_write_json_atomic", side_effect=fail_third):
         sys.exit(db.main(["--config", ctrl["cfg"], "--now", ctrl["now"]]))
 
 raise SystemExit(f"unknown mode: {mode}")
@@ -643,15 +688,22 @@ def _verify_minimal_index(fx: dict, expected_run_id: str) -> list[str]:
     doc, warn = db._load_local_index(fx["index"], fx["dest"])
     if doc is None or warn is not None:
         return [f"local index rejected by _load_local_index: {warn or 'None'}"]
-    if doc.get("version") != 2 or doc.get("run_id") != expected_run_id:
-        errs.append(f"local index version/run_id mismatch: {doc.get('version')}/{doc.get('run_id')}")
-    if doc.get("package_names") != PKG_NAMES:
-        errs.append(f"local index package_names mismatch: {doc.get('package_names')!r}")
+    if doc.get("version") != 3:
+        errs.append(f"local index version mismatch: {doc.get('version')}")
+    if doc.get("pending") is not None:
+        errs.append(f"local index pending not cleared: {doc.get('pending')!r}")
+    conf = doc.get("confirmed")
+    if not isinstance(conf, dict):
+        return errs + ["local index confirmed slot missing"]
+    if conf.get("run_id") != expected_run_id:
+        errs.append(f"local index confirmed run_id mismatch: {conf.get('run_id')}")
+    if conf.get("package_names") != PKG_NAMES:
+        errs.append(f"local index package_names mismatch: {conf.get('package_names')!r}")
     if "complete" in doc or "backups" in doc:
         errs.append("local index contains legacy complete/backups fields")
     bdir = fx["dest"] / expected_run_id
     listed: dict[str, tuple[int, str]] = {}
-    for p in doc.get("packages") or []:
+    for p in conf.get("packages") or []:
         for f in p.get("files") or []:
             fname = f["name"]
             if fname in listed:
@@ -1050,6 +1102,7 @@ def case_prune_worker_killed_midway() -> dict:
     with tempfile.TemporaryDirectory(prefix="dr-pwkill-", dir=_internal_temp_base()) as td:
         fx = make_fixture(Path(os.path.realpath(td)))
         seed_old_backups(fx)
+        before_old0_files = sorted(p.name for p in (fx["dest"] / OLD_IDS[0]).iterdir() if p.is_file())
         keep_snap = _snap_dir(fx["dest"] / OLD_IDS[1])
         existing_failed = fx["dest"] / "2026-12-10-090000-FAILED"
         existing_failed.mkdir()
@@ -1078,8 +1131,13 @@ def case_prune_worker_killed_midway() -> dict:
             errs.append(f"run1 missing '這次沒清舊份' warning: {rec1.get('warnings')!r}")
         if rec1.get("backup_count") is not None or rec1.get("over_limit") is not None:
             errs.append(f"run1 expected None counts, got {rec1.get('backup_count')}/{rec1.get('over_limit')}")
-        if not (fx["dest"] / f"{OLD_IDS[0]}-FAILED").is_dir():
+        old0_failed = fx["dest"] / f"{OLD_IDS[0]}-FAILED"
+        if not old0_failed.is_dir():
             errs.append(f"expected {OLD_IDS[0]}-FAILED left after midway kill")
+        else:
+            rem_files = sorted(p.name for p in old0_failed.iterdir() if p.is_file())
+            if not (0 < len(rem_files) < len(before_old0_files)):
+                errs.append(f"m2 expected partial deletion inside {old0_failed.name}: remaining={len(rem_files)} before={len(before_old0_files)}")
         if not existing_failed.is_dir():
             errs.append("expected existing -FAILED left after midway kill")
         if not (fx["dest"] / OLD_IDS[1]).is_dir() or _snap_dir(fx["dest"] / OLD_IDS[1]) != keep_snap:
@@ -1140,6 +1198,96 @@ def case_prune_uncertain_receipt_keeps_failed() -> dict:
             errs.extend(verify_restore(fx["dest"] / BASE_RUN_ID, fx))
             errs.extend(_verify_minimal_index(fx, BASE_RUN_ID))
         return make_row("prune-uncertain-receipt-keeps-failed", "-", 1, not errs, "; ".join(errs) or "ok")
+
+
+def case_kill_after_rename_before_confirmed_blocks_shrink() -> dict:
+    with tempfile.TemporaryDirectory(prefix="dr-pendsh-", dir=_internal_temp_base()) as td:
+        fx = make_fixture(Path(os.path.realpath(td)))
+        data_bin = fx["src"] / "資料/nested/data.bin"
+        data_bin.write_bytes(b"s" * 100)
+        cfg = write_cfg(fx, keep_backups=None)
+        r1 = run_cli(cfg, "2026-12-20T09:00:00+08:00", fx, timeout=30)
+        if r1.returncode != 0:
+            return make_row("kill-after-rename-before-confirmed-blocks-shrink", "-", 1, False, f"run1 failed: {r1.stderr[:120]}")
+        # Grow source to 5000B, kill after rename to final_dir and before promoting pending -> confirmed
+        data_bin.write_bytes(b"L" * 5000)
+        hit_out = fx["root"] / "pend-hit.json"
+        ctrl = {
+            "mode": "kill_after_rename_before_confirmed",
+            "script": str(SCRIPT),
+            "cfg": str(cfg),
+            "dest": str(fx["dest"]),
+            "now": BASE_TIME,
+            "run_id": BASE_RUN_ID,
+            "hit_out": str(hit_out),
+            "ignore_paths": [str(hit_out)],
+        }
+        proc, timed = run_harness(ctrl, fx, timeout=20)
+        errs: list[str] = []
+        if timed or proc is None or proc.returncode != -signal.SIGKILL:
+            return make_row("kill-after-rename-before-confirmed-blocks-shrink", "promote confirmed", 1, False, f"expected SIGKILL, got timed={timed} rc={None if proc is None else proc.returncode}")
+        if not hit_out.is_file():
+            errs.append("kill hit marker missing")
+        idx_mid = json.loads(fx["index"].read_text(encoding="utf-8")) if fx["index"].is_file() else {}
+        if (idx_mid.get("confirmed") or {}).get("run_id") != "2026-12-20-090000":
+            errs.append(f"unexpected confirmed slot after kill: {idx_mid.get('confirmed')}")
+        if (idx_mid.get("pending") or {}).get("run_id") != BASE_RUN_ID:
+            errs.append(f"unexpected pending slot after kill: {idx_mid.get('pending')}")
+        # Shrink source back to 100B -> MUST be blocked by pending (5000B)
+        data_bin.write_bytes(b"s" * 100)
+        r3 = run_cli(cfg, "2026-12-27T09:05:00+08:00", fx, timeout=30)
+        rec3 = json.loads(fx["receipt"].read_text(encoding="utf-8")) if fx["receipt"].is_file() else {}
+        if r3.returncode == 0 or rec3.get("ok") is not False:
+            errs.append(f"shrunk run unexpectedly passed: rc={r3.returncode}")
+        else:
+            pkg_errs = " ".join(str(p.get("error", "")) for p in rec3.get("packages") or [])
+            if "shrunk" not in pkg_errs:
+                errs.append(f"expected shrink error, got: {pkg_errs!r}")
+        # Restore 5000B -> recovery run succeeds and clears pending
+        data_bin.write_bytes(b"L" * 5000)
+        fx["files"]["資料/nested/data.bin"] = b"L" * 5000
+        r4 = run_cli(cfg, "2026-12-27T09:10:00+08:00", fx, timeout=30)
+        if r4.returncode != 0:
+            errs.append(f"recovery run failed: {r4.stderr[:120]}")
+        else:
+            errs.extend(verify_restore(fx["dest"] / "2026-12-27-091000", fx))
+            errs.extend(_verify_minimal_index(fx, "2026-12-27-091000"))
+        return make_row("kill-after-rename-before-confirmed-blocks-shrink", "promote confirmed", 3, not errs, "; ".join(errs) or "ok")
+
+
+def case_post_success_receipt_rewrite_eio() -> dict:
+    with tempfile.TemporaryDirectory(prefix="dr-pweio-", dir=_internal_temp_base()) as td:
+        fx = make_fixture(Path(os.path.realpath(td)))
+        seed_old_backups(fx)
+        cfg = write_cfg(fx, keep_backups=2)
+        ctrl = {
+            "mode": "post_success_rewrite_eio",
+            "script": str(SCRIPT),
+            "cfg": str(cfg),
+            "dest": str(fx["dest"]),
+            "now": BASE_TIME,
+            "receipt": str(fx["receipt"]),
+            "ignore_paths": [],
+        }
+        proc, timed = run_harness(ctrl, fx, timeout=20)
+        if timed or proc is None:
+            return make_row("post-success-receipt-rewrite-eio", "3rd receipt write", 1, False, "timed out")
+        errs: list[str] = []
+        if proc.returncode != 0:
+            errs.append(f"expected rc=0, got {proc.returncode}: {proc.stderr[:120]}")
+        if "WARNING: post-success prune/receipt update failed" not in (proc.stderr or ""):
+            errs.append(f"missing stderr warning: {proc.stderr[:120]!r}")
+        rec = json.loads(fx["receipt"].read_text(encoding="utf-8")) if fx["receipt"].is_file() else {}
+        if rec.get("ok") is not True or rec.get("result") != "ok":
+            errs.append(f"ok receipt overwritten: ok={rec.get('ok')!r} result={rec.get('result')!r}")
+        if len(rec.get("packages") or []) != len(PKG_NAMES):
+            errs.append(f"packages corrupted: {rec.get('packages')!r}")
+        lock_err = check_lock_free(fx["dest"], fx["root"])
+        if lock_err:
+            errs.append(lock_err)
+        errs.extend(verify_restore(fx["dest"] / BASE_RUN_ID, fx))
+        errs.extend(_verify_minimal_index(fx, BASE_RUN_ID))
+        return make_row("post-success-receipt-rewrite-eio", "3rd receipt write", 1, not errs, "; ".join(errs) or "ok")
 
 
 def run_existing_test(test_method: str, case_label: str) -> dict:
@@ -1267,6 +1415,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if want("prune-uncertain-receipt-keeps-failed"):
         rows.append(case_prune_uncertain_receipt_keeps_failed())
+
+    if want("kill-after-rename-before-confirmed-blocks-shrink"):
+        rows.append(case_kill_after_rename_before_confirmed_blocks_shrink())
+
+    if want("post-success-receipt-rewrite-eio"):
+        rows.append(case_post_success_receipt_rewrite_eio())
 
     if only is not None and not rows:
         rows.append(make_row(only, "-", 0, False, f"--only matched 0 cases: {only}"))
