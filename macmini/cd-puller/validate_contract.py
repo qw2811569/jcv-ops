@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -375,6 +376,10 @@ def validate_registry(registry: object) -> list[str]:
         allow_local = allow_local_raw
     if "require_ssd_mounted" in registry and not isinstance(registry["require_ssd_mounted"], bool):
         errors.append("registry.require_ssd_mounted must be a boolean")
+    if "staging_root" in registry:
+        errors.append("registry.staging_root is not allowed at top level; configure per repo in registry.repos[]")
+    if "staging_min_free_gib" in registry:
+        errors.append("registry.staging_min_free_gib is not allowed at top level; configure per repo in registry.repos[]")
     repos = registry.get("repos")
     if not isinstance(repos, list) or not repos:
         errors.append("registry.repos must be a non-empty list")
@@ -447,6 +452,20 @@ def validate_registry(registry: object) -> list[str]:
 
         if "enabled" in entry and not isinstance(entry["enabled"], bool):
             errors.append(f"{prefix}.enabled: must be a boolean")
+        if "staging_root" in entry:
+            if isinstance(repo, str) and (repo == "jcv-podcast" or repo.endswith("/jcv-podcast")):
+                errors.append(
+                    f"{prefix}.staging_root: jcv-podcast 不可設定 staging_root（feed_release.py、replay_gate.py 會從原始碼位置往上找 mirrors）"
+                )
+            else:
+                esr = entry["staging_root"]
+                esr_norm = _lexical_posix_norm(esr) if isinstance(esr, str) else None
+                if esr_norm is None or esr_norm == PurePosixPath("/"):
+                    errors.append(f"{prefix}.staging_root: must be a clean absolute path")
+        if "staging_min_free_gib" in entry:
+            smf = entry["staging_min_free_gib"]
+            if not isinstance(smf, (int, float)) or isinstance(smf, bool) or not math.isfinite(smf) or smf <= 0:
+                errors.append(f"{prefix}.staging_min_free_gib: must be a positive finite number")
         display_name = entry.get("display_name")
         if display_name is not None:
             if (
