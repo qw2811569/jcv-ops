@@ -331,6 +331,10 @@ launchctl bootstrap "gui/$UID_NUM" "$PLIST"
   需要人工切換任何元件的 `current` symlink 時，**先停換版程式**（`launchctl bootout gui/$(id -u)/local.jcv.cd-puller`），切完、核對完再 `launchctl bootstrap gui/$(id -u) "$HOME/Library/LaunchAgents/local.jcv.cd-puller.plist"` 裝回來；**只能切到收據寫過 `DEPLOYED` 的版本**（不要切到打包到一半被砍、從來沒裝成功過的版本），避免與引擎清理半成品競態。
 - **怎麼先關掉一個庫**：
   把 `/Volumes/JCV-Projects/runtime/_cd/registry.json` 中該庫的 `"enabled"` 改成 `false`。下一輪（最多 2 分鐘內）就會跳過該庫，不用停整支 `local.jcv.cd-puller`。
+- **暫存目錄改放內碟（逐庫設定：`staging_root`／`staging_min_free_gib`）**：
+  - **怎麼開**：只在 `registry.json` 的**個別 repo 項目內**（與 `enabled` 同層，**不支援頂層設定**）加選填欄位 `"staging_root"`（乾淨絕對路徑，例如 `/Users/<account>/.cache/jcv-cd-staging`）與選填 `"staging_min_free_gib"`（預設 `15`，單位 GiB）。正式機僅給看板（`portfolio-dashboard`）使用。Podcast 兩支腳本（`feed_release.py`、`replay_gate.py`）會從原始碼位置往上找 `mirrors`，所以 Podcast 兩條線不能開這個設定（設定檢查碰到 `jcv-podcast` 寫了 `staging_root` 會直接擋掉並說明原因）。
+  - **安全檢查與退回**：每次要裝之前會檢查目標不是捷徑、是本帳號擁有的資料夾、權限為 `0700`（不存在時自動建立為 `0700`，既有資料夾不會自動改權限），且所在磁碟可用空間大於 `staging_min_free_gib`（預設 `15` GiB）。任一項不成立就退回使用 `<cd_root>/staging`，在該輪輸出寫 `staging_fallback` 原因，不擋換版、不送通知。正式版資料夾與 `.old-release` 永遠留在外接碟／`<cd_root>/staging`。
+  - **怎麼關**：把該 repo 項目裡的 `"staging_root"`（及選填的 `"staging_min_free_gib"`）移除即可。下一輪自動恢復使用 `<cd_root>/staging`，並仍會清掉上次留在舊位置（`_cd/tx/` 與 `state.json` 皆會驗證只認 `<cd_root>/staging`、這個 repo 目前設定位置與上次記錄位置）的半成品。
 - **各 repo CI 驗證 `deploy/cd.json`**：
   ```sh
   /Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14 -I /Volumes/JCV-Projects/runtime/jcv-ops/cd-puller/current/validate_contract.py deploy/cd.json --json
