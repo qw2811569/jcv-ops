@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import runpy
 import shutil
 import signal
 import stat
@@ -25,6 +26,34 @@ STRIP_KEYS = (
     "QueueDirectories",
 )
 TIMEOUT_HINT = "可能在等本人按『允許』，請到 mac-mini 螢幕前看"
+
+
+# Frozen origin/main parser for comparing jobs without a timeout wrapper.
+GATE = runpy.run_path(str(SCRIPT))
+INTERP_RE = GATE["INTERP_RE"]
+GateStop = GATE["GateStop"]
+
+
+def _legacy_find_prog_idx(argv):
+    if not INTERP_RE.match(Path(argv[0]).name):
+        return 0
+    i = 1
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--":
+            if i + 1 < len(argv):
+                return i + 1
+            break
+        if tok in ("-W", "-X", "-o"):
+            i += 2
+            continue
+        if tok in ("-c", "-m"):
+            raise GateStop("BAD_PLIST", "ProgramArguments 使用 -c/-m，無法對應程式檔。")
+        if tok.startswith("-"):
+            i += 1
+            continue
+        return i
+    raise GateStop("BAD_PLIST", "找不到直譯器要執行的程式檔參數。")
 
 
 def sha256_file(path: Path) -> str:
@@ -499,20 +528,80 @@ gate._sha256_file = lambda path, *a: (
             self.assertEqual(self.stop_code(proc), "INTERPRETER_MISSING")
         self.assertFalse(self.ctl_state.exists())
 
-    def test_perl_timeout_inner_perl_warning_flags(self):
-        job = self.root / "job.pl"
+    def test_unwrapped_program_index_matches_original(self):
+        def result(parser, args):
+            try:
+                return parser(args)
+            except GateStop as exc:
+                return exc.code, exc.msg
+
+        for args in (
+            ["/app/job", "-v"], ["/bin/bash", "-e", "/job"],
+            ["/usr/bin/perl", "-W", "/job.pl", "/data"],
+            ["/usr/bin/perl", "-X", "/job.pl"], ["/usr/bin/perl", "-wE", "/job.pl"],
+            ["/bin/sh", "-o", "errexit", "/job"], ["/bin/sh", "--"],
+            ["/bin/node", "--require", "/pre.cjs", "/job.cjs"],
+            ["/bin/python3", "-I", "-B", "/job.py"], ["/bin/python3.14", "--", "/job.py"],
+            ["/bin/python3", "-c", "pass"], ["/bin/python", "-m", "module"],
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(result(GATE["_find_prog_idx"], args), result(_legacy_find_prog_idx, args))
+
+    def test_unwrapped_perl_warning_flag_accepts_old_receipt(self):
+        job = self.make_prog(self.root / "job.pl", 'print "original";')
         data = self.root / "input.csv"
-        data.write_text("input\n")
-        for flag in ("-W", "-X"):
-            with self.subTest(flag=flag):
-                args = ["/usr/bin/perl", "-e", "alarm 60; exec @ARGV", "--",
-                        "/usr/bin/perl", flag, str(job), str(data)]
+        data.write_text("input")
+        self.write_plist(self.plist, prog_args=["/usr/bin/perl", "-W", str(job), str(data)])
+        self.gate_setup = """
+from test_launchd_gate import _legacy_find_prog_idx
+gate._find_prog_idx = _legacy_find_prog_idx
+"""
+        proc = self.run_try()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(self.read_receipt()["program_sha256"], sha256_file(data))
+        self.gate_setup = ""
+        chk = self.run_check()
+        self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
+
+    def test_perl_timeout_supported_interpreters(self):
+        prefix = ["/usr/bin/perl", "-e", "alarm 60; exec @ARGV or die $!", "--"]
+        for name, flags in (
+            ("python", []), ("python3", ["-I"]), ("python3", ["-I", "-B"]),
+            ("python3.14", ["-I", "-B"]), ("python3", ["-IB", "-SEsuO"]),
+            ("node", []), ("sh", []), ("bash", []), ("zsh", []),
+        ):
+            with self.subTest(name=name, flags=flags):
+                args = prefix + ["/bin/" + name] + flags + [str(self.prog), "--arg"]
+                self.assertEqual(GATE["_program_indices"](args), (4, 5 + len(flags)))
+
+    def test_perl_timeout_rejects_node_require(self):
+        node = self.make_interp(self.root / "node", "node")
+        preload = self.make_prog(self.root / "preload.cjs", "")
+        job = self.make_prog(self.root / "job.cjs", "console.log(1)")
+        args = ["/usr/bin/perl", "-e", "alarm 60; exec @ARGV", "--",
+                str(node), "--require", str(preload), str(job)]
+        self.write_plist(self.plist, prog_args=args)
+        self.assertEqual(self.stop_code(self.run_try()), "BAD_PLIST")
+        job.write_text("console.log(2)")
+        self.assertEqual(self.stop_code(self.run_check()), "BAD_PLIST")
+        self.assertFalse(self.ctl_state.exists())
+
+    def test_perl_timeout_rejects_unsupported_interpreters_and_flags(self):
+        prefix = ["/usr/bin/perl", "-e", "alarm 60; exec @ARGV"]
+        for inner in (
+            ["perl"], ["ruby"], ["dash"], ["ksh"], ["python-alt"],
+            ["node", "--"], ["sh", "-e"], ["bash", "-x"], ["zsh", "-f"],
+            ["python3", "-"], ["python3", "--"], ["python3", "-IBx"],
+            ["python3", "-W", "ignore"], ["python3", "-X", "dev"],
+            ["python3", "-m"], ["python3", "-c"],
+        ):
+            with self.subTest(inner=inner):
+                args = prefix + ["/bin/" + inner[0]] + inner[1:] + [str(self.prog)]
                 self.write_plist(self.plist, prog_args=args)
-                job.write_text('print "original";\n')
-                proc = self.run_try()
-                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-                job.write_text('print "changed";\n')
-                self.assertEqual(self.stop_code(self.run_check()), "PROGRAM_CHANGED")
+                for proc in (self.run_try(), self.run_check()):
+                    self.assertEqual(self.stop_code(proc), "BAD_PLIST")
+                    self.assertIn("限時開頭", proc.stdout)
+        self.assertFalse(self.ctl_state.exists())
 
     def test_perl_timeout_override_replaces_only_program(self):
         prefix = ["/usr/bin/perl", "-e", "alarm 60; exec @ARGV", "--", str(self.interp), "-I"]
@@ -556,11 +645,7 @@ gate.os.path.realpath = lambda path: (
             prefix, prefix + ["--"], prefix + [str(self.interp)],
             prefix + ["python3", str(self.prog)],
             prefix + [str(self.prog), str(self.prog)],
-            prefix + ["--", str(self.interp), "-c", str(self.prog)],
             prefix + [str(self.interp), "relative.py"],
-            prefix + ["/usr/bin/perl", '-weprint "ok"', str(self.prog)],
-            ["/usr/bin/perl", "-wE", str(self.prog)],
-            ["/usr/bin/perl", "-W", "-e", str(self.prog)],
             prefix + prefix + target,
         ):
             with self.subTest(args=args):

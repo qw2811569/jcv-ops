@@ -197,15 +197,27 @@ def _sha256_file(path, code, desc):
     return h.hexdigest()
 
 
-def _interpreter_index(argv):
+def _program_indices(argv):
     if argv[:2] != ["/usr/bin/perl", "-e"]:
-        return 0
+        return 0, _find_prog_idx(argv)
     if len(argv) < 3 or not PERL_TIMEOUT_RE.fullmatch(argv[2]):
         raise GateStop("BAD_PLIST", "只支援 perl -e 的 alarm 限時寫法。")
-    i = 4 if argv[3:4] == ["--"] else 3
-    if i >= len(argv) or not INTERP_RE.fullmatch(Path(argv[i]).name):
-        raise GateStop("BAD_PLIST", "perl 限時參數後必須接直譯器和程式檔。")
-    return i
+
+    interp = 4 if argv[3:4] == ["--"] else 3
+    name = Path(argv[interp]).name if interp < len(argv) else ""
+    prog = interp + 1
+    python = re.fullmatch(r"python(?:[0-9]+(?:\.[0-9]+)*)?", name)
+    while python and prog < len(argv) and re.fullmatch(r"-[IBSEsuO]+", argv[prog]):
+        prog += 1
+    if (not python and name not in ("node", "sh", "bash", "zsh")) or (
+        prog >= len(argv) or not os.path.isabs(argv[prog])
+    ):
+        raise GateStop(
+            "BAD_PLIST",
+            "限時開頭後只支援 python（可帶版本及 -IBSEsuO 的組合）接程式檔，"
+            "或 node、sh、bash、zsh 直接接程式檔。程式檔須用絕對路徑。",
+        )
+    return interp, prog
 
 
 def _interpreter_sha256(paths):
@@ -215,27 +227,21 @@ def _interpreter_sha256(paths):
     return hashlib.sha256("".join(hashes).encode("ascii")).hexdigest()
 
 
-def _find_prog_idx(argv, interp_idx):
-    name = Path(argv[interp_idx]).name.lower()
-    if not INTERP_RE.match(name):
-        return interp_idx
-    i = interp_idx + 1
+def _find_prog_idx(argv):
+    if not INTERP_RE.match(Path(argv[0]).name):
+        return 0
+    i = 1
     while i < len(argv):
         tok = argv[i]
         if tok == "--":
             if i + 1 < len(argv):
                 return i + 1
             break
-        # Perl bundles switches (e.g. -wne). Its -W and -X take no operand.
-        if name == "perl" and re.match(r"-[0-9aAcCdDfFgHlnpsStTuUvVwWX]*[eE]", tok):
-            raise GateStop("BAD_PLIST", "Perl 使用行內程式，無法對應程式檔。")
-        if name != "perl" and tok in ("-W", "-X", "-o"):
+        if tok in ("-W", "-X", "-o"):
             i += 2
             continue
         if tok in ("-c", "-m"):
             raise GateStop("BAD_PLIST", "ProgramArguments 使用 -c/-m，無法對應程式檔。")
-        if interp_idx and name in ("node", "ruby") and tok.startswith("-e"):
-            raise GateStop("BAD_PLIST", "直譯器使用行內程式，無法對應程式檔。")
         if tok.startswith("-"):
             i += 1
             continue
@@ -276,8 +282,7 @@ def _load_plist(path):
     if not isinstance(wd, str):
         raise GateStop("BAD_PLIST", "WorkingDirectory 必須是字串。")
 
-    interp_idx = _interpreter_index(argv)
-    prog_idx = _find_prog_idx(argv, interp_idx)
+    interp_idx, prog_idx = _program_indices(argv)
     if not os.path.isabs(argv[interp_idx]):
         raise GateStop(
             "BAD_PLIST",
