@@ -3726,6 +3726,7 @@ def _deploy_component(
         for scan_dir in dict.fromkeys((staging_parent, cd_root / "staging")):
             if not scan_dir.is_dir() or scan_dir.is_symlink(): continue
             try: staging_entries = sorted(scan_dir.iterdir())
+            except FileNotFoundError: continue
             except OSError as exc:
                 err_msg = redact_secrets(f"無法掃描暫存目錄 ({type(exc).__name__}): {exc}", secrets_to_redact)
                 paused_now, _ = _bump_failure(comp_state, sha, err_msg, now_utc, secrets_to_redact=secrets_to_redact)
@@ -3762,6 +3763,7 @@ def _deploy_component(
                 "sha": sha, "prev_sha": prev_sha, "staging_name": staging_root.name, "staging_root": str(staging_parent), "started_at_utc": format_iso_utc(now_utc),
             })
             prep_tx_active = True
+            if staging_parent != cd_root / "staging": staging_parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             staging_root.mkdir(parents=True, exist_ok=True, mode=0o755)
             (runtime_root / "releases").mkdir(parents=True, exist_ok=True, mode=0o755)
         except (OSError, CdError) as exc:

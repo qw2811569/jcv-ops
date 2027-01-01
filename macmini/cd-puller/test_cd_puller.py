@@ -7590,6 +7590,66 @@ class CdPullerUnitTests(unittest.TestCase):
         self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=15))["repos"][0]["status"], "RELEASE_EXISTS_REFUSED")
         self.assertTrue((self.root / "alt-real" / name / "keep.txt").exists() and v2_dir.exists() and tp.exists())
 
+    def test_jo87_r2_staging_root_vanishes_before_scan_still_deploys(self) -> None:
+        self.h.commit_and_push({"app/ver.txt": "1", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok"}, contract=self.h.default_contract())
+        alt_stg = self.root / "alt-vanish-scan"; alt_stg.mkdir(mode=0o700); os.chmod(str(alt_stg), 0o700)
+        self.h.registry["repos"][0]["staging_root"] = str(alt_stg)
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW)["repos"][0]["status"], "DEPLOYED")
+
+        v2 = self.h.commit_and_push({"app/ver.txt": "2"})
+        orig_iterdir = Path.iterdir
+        fired = {"done": False}
+        def _vanish_in_deploy_scan(self_p: Path):
+            if not fired["done"] and self_p == alt_stg and sys._getframe(1).f_code.co_name == "_deploy_component":
+                fired["done"] = True
+                shutil.rmtree(str(alt_stg))
+            return orig_iterdir(self_p)
+
+        with patch.object(Path, "iterdir", _vanish_in_deploy_scan):
+            res = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=5))
+        self.assertTrue(fired["done"])
+        rep = res["repos"][0]
+        self.assertEqual(rep["status"], "DEPLOYED")
+        self.assertNotIn("staging_fallback", rep)
+        self.assertEqual((self.h.runtime_root / "current").resolve().name, v2)
+        st = cd.load_state(self.h.cd_root / "state.json")
+        self.assertNotIn(v2, st["repos"]["qw2811569/demo"].get("blocked_shas", {}))
+        self.assertTrue(alt_stg.is_dir() and not alt_stg.is_symlink())
+        self.assertEqual(cd.stat.S_IMODE(os.lstat(str(alt_stg)).st_mode), 0o700)
+        self.assertEqual(list(alt_stg.iterdir()), [])
+        self.assertFalse((self.h.cd_root / "staging").exists())
+
+    def test_jo87_r2_staging_root_vanishes_after_tx_under_umask_022_recreates_0700(self) -> None:
+        self.h.commit_and_push({"app/ver.txt": "1", "app/health_mode.txt": "ok", "app/activate_mode.txt": "ok"}, contract=self.h.default_contract())
+        alt_stg = self.root / "alt-vanish-tx"; alt_stg.mkdir(mode=0o700); os.chmod(str(alt_stg), 0o700)
+        self.h.registry["repos"][0]["staging_root"] = str(alt_stg)
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW)["repos"][0]["status"], "DEPLOYED")
+
+        v2 = self.h.commit_and_push({"app/ver.txt": "2"})
+        orig_write_tx = cd._write_prep_tx
+        fired = {"done": False}
+        def _write_then_remove(tx_path: Path, doc: dict) -> None:
+            orig_write_tx(tx_path, doc)
+            if not fired["done"]:
+                fired["done"] = True
+                shutil.rmtree(str(alt_stg))
+
+        old_umask = os.umask(0o022)
+        try:
+            with patch.object(cd, "_write_prep_tx", _write_then_remove):
+                res = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=5))
+        finally:
+            os.umask(old_umask)
+        self.assertTrue(fired["done"])
+        rep = res["repos"][0]
+        self.assertEqual(rep["status"], "DEPLOYED")
+        self.assertNotIn("staging_fallback", rep)
+        self.assertEqual((self.h.runtime_root / "current").resolve().name, v2)
+        self.assertTrue(alt_stg.is_dir() and not alt_stg.is_symlink())
+        self.assertEqual(cd.stat.S_IMODE(os.lstat(str(alt_stg)).st_mode), 0o700)
+        self.assertEqual(list(alt_stg.iterdir()), [])
+        self.assertFalse((self.h.cd_root / "staging").exists())
+
 
 SHARD_ENV_VAR = "CD_PULLER_SHARD"
 _SHARD_RE = re.compile(r"^[1-9]\d*/[1-9]\d*$")
