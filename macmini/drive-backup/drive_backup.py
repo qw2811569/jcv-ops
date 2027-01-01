@@ -802,7 +802,7 @@ def _prune_worker_exec(dest: Path, keep: int, current_run_id: str, pkg_names: li
         try:
             entries = _scan_dest_entries(dest)
         except OSError as exc:
-            return {"pruned": [], "cleaned_failed": [], "other_sets": [], "warnings": [f"這次沒清舊份（雲端資料夾列不出來：{exc}）"], "list_failed": True, "backup_count": None}
+            return {"pruned": [], "cleaned_failed": [], "other_sets": [], "warnings": [f"這次沒清舊份（雲端資料夾列不出來：{exc}）"], "list_failed": True, "backup_count": None, "prune_completed": False}
         target_set, same_set, same_docs, other_sets, failed_dirs, uncertain, total_run_dirs = set(pkg_names), [], {}, [], [], [], 0
         for name, is_dir, _ in entries:
             if not is_dir:
@@ -822,7 +822,7 @@ def _prune_worker_exec(dest: Path, keep: int, current_run_id: str, pkg_names: li
                         other_sets.append(name)
         if uncertain:
             warnings.append(f"既有備份狀態不確定（{', '.join(uncertain[:3])}），本次不刪任何舊備份")
-            return {"pruned": [], "cleaned_failed": [], "other_sets": sorted(other_sets), "warnings": warnings, "list_failed": False, "backup_count": total_run_dirs}
+            return {"pruned": [], "cleaned_failed": [], "other_sets": sorted(other_sets), "warnings": warnings, "list_failed": False, "backup_count": total_run_dirs, "prune_completed": True}
         same_set.sort(reverse=True)
         to_prune = [] if len(same_set) <= keep else [d for d in same_set[keep:] if d != current_run_id]
         if to_prune or failed_dirs:
@@ -830,7 +830,7 @@ def _prune_worker_exec(dest: Path, keep: int, current_run_id: str, pkg_names: li
             for kid in to_keep:
                 if _kind_zombie("upload") or not _backup_all_uploaded(dest / kid, same_docs[kid]):
                     warnings.append(f"保留備份 {kid} 上傳狀態未確認，本次不刪任何舊備份")
-                    return {"pruned": [], "cleaned_failed": [], "other_sets": sorted(other_sets), "warnings": warnings, "list_failed": False, "backup_count": total_run_dirs}
+                    return {"pruned": [], "cleaned_failed": [], "other_sets": sorted(other_sets), "warnings": warnings, "list_failed": False, "backup_count": total_run_dirs, "prune_completed": True}
         pruned_ok, cleaned_ok = [], []
         for old in to_prune:
             try:
@@ -856,7 +856,7 @@ def _prune_worker_exec(dest: Path, keep: int, current_run_id: str, pkg_names: li
         except OSError as exc:
             warnings.append(f"count backups failed: {exc}")
             backup_count, list_failed = None, True
-        return {"pruned": pruned_ok, "cleaned_failed": cleaned_ok, "other_sets": sorted(other_sets), "warnings": warnings, "list_failed": list_failed, "backup_count": backup_count}
+        return {"pruned": pruned_ok, "cleaned_failed": cleaned_ok, "other_sets": sorted(other_sets), "warnings": warnings, "list_failed": list_failed, "backup_count": backup_count, "prune_completed": True}
     finally:
         if created_ctx:
             _ACTIVE_RUN = None
@@ -894,10 +894,9 @@ def _run_prune_worker(dest: Path, keep: int, current_run_id: str, pkg_names: lis
     for w in res["warnings"]:
         if w not in warnings:
             warnings.append(w)
-    if res.get("list_failed"):
-        return res["pruned"], res["cleaned_failed"], res["other_sets"], None, True
-    bc = res.get("backup_count")
-    return res["pruned"], res["cleaned_failed"], res["other_sets"], (bc if _is_nonneg_int(bc) else None), False
+    prune_failed = res.get("prune_completed") is not True
+    bc = None if (res.get("list_failed") or prune_failed) else res.get("backup_count")
+    return res["pruned"], res["cleaned_failed"], res["other_sets"], (bc if _is_nonneg_int(bc) else None), prune_failed
 def preflight(cfg: dict, now: datetime, dry_run: bool, accept_shrink: set[str]) -> str | None:
     if is_blackout(now):
         return f"blackout window (Wed/Fri 13:00-22:00 Asia/Taipei): {now.astimezone(TAIPEI).isoformat()}"
@@ -1093,9 +1092,10 @@ def _execute_run(cfg: dict, now: datetime, rec_path: Path, accept_shrink: set[st
                 except OSError as exc:
                     any_list_failed, backup_count, over_limit = True, None, None
                     warnings.append(f"count backups failed: {exc}")
-            prune_skipped = keep_backups is not None and any_list_failed
-            if prune_skipped:
-                warnings.append("舊份這次沒有自動清，雲端會一直變多")
+            prune_warn = "舊份這次沒有自動清，雲端會一直變多"
+            prune_skipped = keep_backups is not None
+            if prune_skipped and prune_warn not in warnings:
+                warnings.append(prune_warn)
             summary = {"tool": TOOL_NAME, "ok": True, "result": "ok", "run_id": run_id, "run_dir": final_run_dir, "started_at": started_iso, "finished_at": datetime.now(TAIPEI).isoformat(), "elapsed_sec": round(time.monotonic() - t0, 2), "package_names": pkg_names, "packages": results, "pruned": pruned, "cleaned_failed": cleaned_failed, "other_sets": other_sets, "warnings": warnings, "stale_running_marked": stale_marked, "backup_count": backup_count, "over_limit": over_limit, "prune_skipped": prune_skipped}
             if has_notify:
                 summary["notify_over_backups"] = notify_limit
@@ -1105,10 +1105,10 @@ def _execute_run(cfg: dict, now: datetime, rec_path: Path, accept_shrink: set[st
                     pruned, cleaned_failed, other_sets, worker_count, worker_failed = _run_prune_worker(dest, keep_backups, run_id, pkg_names, list_timeout, warnings)
                     if worker_failed:
                         any_list_failed, backup_count, over_limit, prune_skipped = True, None, None, True
-                        warnings.append("舊份這次沒有自動清，雲端會一直變多")
                     else:
-                        backup_count = worker_count
+                        backup_count, prune_skipped = worker_count, False
                         over_limit = (backup_count > notify_limit) if (has_notify and backup_count is not None) else None
+                        warnings[:] = [w for w in warnings if w != prune_warn]
                     updated = {**summary, "pruned": pruned, "cleaned_failed": cleaned_failed, "other_sets": other_sets, "warnings": warnings, "backup_count": backup_count, "over_limit": over_limit, "prune_skipped": prune_skipped, "finished_at": datetime.now(TAIPEI).isoformat(), "elapsed_sec": round(time.monotonic() - t0, 2)}
                     _write_json_atomic(rec_path, updated)
                 except Exception as exc:
