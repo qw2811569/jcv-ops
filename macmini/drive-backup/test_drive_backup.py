@@ -1137,8 +1137,10 @@ class DriveBackupTests(unittest.TestCase):
                 "tool", "ok", "result", "run_id", "run_dir", "started_at", "finished_at",
                 "elapsed_sec", "package_names", "packages", "pruned", "cleaned_failed",
                 "other_sets", "warnings", "stale_running_marked", "backup_count", "over_limit",
+                "prune_skipped",
             },
         )
+        self.assertIs(rec_w["prune_skipped"], False)
         self.assertIsInstance(rec_w["backup_count"], int)
         self.assertIsNone(rec_w["over_limit"])
         self.assertEqual(rec_w["packages"][0]["vanished"], [])
@@ -2623,6 +2625,79 @@ class DriveBackupTests(unittest.TestCase):
             self.assertEqual(db.main(["--config", str(cfg), "--now", "2027-01-06T09:00"]), 0)
             idx6 = json.loads(idx_path.read_text(encoding="utf-8"))
             self.assertEqual((idx6["destination"], idx6["run_id"]), (os.path.realpath(str(other_dest)), "2027-01-06-090000"))
+
+    def test_prune_skipped_flag_and_warning(self):
+        warn_msg = "舊份這次沒有自動清，雲端會一直變多"
+        (self.src / "a.txt").write_text("payload", encoding="utf-8")
+        cfg_weekly = self._cfg([{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}], keep_backups=2)
+
+        # (2) Normal listing with weekly config -> prune_skipped=False, no warning
+        fake_env = _make_fake_drive_tools(self.bin, self.state, mode="ok")
+        with patch.dict(os.environ, {"PATH": fake_env["PATH"]}), \
+             patch.object(db, "wait_uploaded", return_value=True):
+            rc_ok = db.main(["--config", str(cfg_weekly), "--now", "2027-01-03T09:00:00+08:00"])
+        self.assertEqual(rc_ok, 0)
+        rec_ok = json.loads(self.receipt.read_text(encoding="utf-8"))
+        self.assertIs(rec_ok["ok"], True)
+        self.assertIs(rec_ok["prune_skipped"], False)
+        self.assertNotIn(warn_msg, rec_ok["warnings"])
+
+        # (1) List timeout with weekly config (valid local index) -> rc=0, prune_skipped=True, warning once
+        with patch.object(db, "wait_uploaded", return_value=True), \
+             patch.object(db, "_list_dest_once", side_effect=TimeoutError("list timed out")):
+            rc_to = db.main(["--config", str(cfg_weekly), "--now", "2027-01-04T09:00:00+08:00"])
+        self.assertEqual(rc_to, 0)
+        rec_to = json.loads(self.receipt.read_text(encoding="utf-8"))
+        self.assertIs(rec_to["ok"], True)
+        self.assertIs(rec_to["prune_skipped"], True)
+        self.assertEqual(rec_to["warnings"].count(warn_msg), 1)
+
+        # (3a) Prune worker non-zero exit with weekly config -> rc=0, prune_skipped=True, warning once
+        with patch.object(db, "wait_uploaded", return_value=True), \
+             patch.object(db, "_prune_worker_argv", return_value=[sys.executable, "-c", "import sys; sys.exit(2)"]):
+            rc_pw_exit = db.main(["--config", str(cfg_weekly), "--now", "2027-01-05T09:00:00+08:00"])
+        self.assertEqual(rc_pw_exit, 0)
+        rec_pw_exit = json.loads(self.receipt.read_text(encoding="utf-8"))
+        self.assertIs(rec_pw_exit["ok"], True)
+        self.assertIs(rec_pw_exit["prune_skipped"], True)
+        self.assertEqual(rec_pw_exit["warnings"].count(warn_msg), 1)
+
+        # (3b) Prune worker timeout (deterministic mock, no short real-time sleep) -> rc=0, prune_skipped=True, warning once
+        orig_run_bounded = db._run_bounded
+
+        def fail_prune_timeout(argv, timeout_sec, label, **kwargs):
+            if label == "清理舊備份":
+                raise TimeoutError("prune timed out")
+            return orig_run_bounded(argv, timeout_sec, label, **kwargs)
+
+        with patch.object(db, "wait_uploaded", return_value=True), \
+             patch.object(db, "_run_bounded", side_effect=fail_prune_timeout):
+            rc_pw_to = db.main(["--config", str(cfg_weekly), "--now", "2027-01-06T09:00:00+08:00"])
+        self.assertEqual(rc_pw_to, 0)
+        rec_pw_to = json.loads(self.receipt.read_text(encoding="utf-8"))
+        self.assertIs(rec_pw_to["ok"], True)
+        self.assertIs(rec_pw_to["prune_skipped"], True)
+        self.assertEqual(rec_pw_to["warnings"].count(warn_msg), 1)
+
+        # (4) keep_backups=None + list timeout -> rc=0, prune_skipped=False, no warning
+        cfg_daily = self._cfg([{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}], keep_backups=None)
+        with patch.object(db, "wait_uploaded", return_value=True), \
+             patch.object(db, "_list_dest_once", side_effect=TimeoutError("list timed out")):
+            rc_daily = db.main(["--config", str(cfg_daily), "--now", "2027-01-07T09:00:00+08:00"])
+        self.assertEqual(rc_daily, 0)
+        rec_daily = json.loads(self.receipt.read_text(encoding="utf-8"))
+        self.assertIs(rec_daily["ok"], True)
+        self.assertIs(rec_daily["prune_skipped"], False)
+        self.assertNotIn(warn_msg, rec_daily["warnings"])
+
+        # (5) Failed receipt omits prune_skipped
+        (self.src / "a.txt").unlink()
+        with patch.object(db, "wait_uploaded", return_value=True):
+            rc_fail = db.main(["--config", str(cfg_weekly), "--now", "2027-01-08T09:00:00+08:00"])
+        self.assertEqual(rc_fail, 1)
+        rec_fail = json.loads(self.receipt.read_text(encoding="utf-8"))
+        self.assertIs(rec_fail["ok"], False)
+        self.assertNotIn("prune_skipped", rec_fail)
 
 
 if __name__ == "__main__":

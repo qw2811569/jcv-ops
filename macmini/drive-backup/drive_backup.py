@@ -1093,7 +1093,10 @@ def _execute_run(cfg: dict, now: datetime, rec_path: Path, accept_shrink: set[st
                 except OSError as exc:
                     any_list_failed, backup_count, over_limit = True, None, None
                     warnings.append(f"count backups failed: {exc}")
-            summary = {"tool": TOOL_NAME, "ok": True, "result": "ok", "run_id": run_id, "run_dir": final_run_dir, "started_at": started_iso, "finished_at": datetime.now(TAIPEI).isoformat(), "elapsed_sec": round(time.monotonic() - t0, 2), "package_names": pkg_names, "packages": results, "pruned": pruned, "cleaned_failed": cleaned_failed, "other_sets": other_sets, "warnings": warnings, "stale_running_marked": stale_marked, "backup_count": backup_count, "over_limit": over_limit}
+            prune_skipped = keep_backups is not None and any_list_failed
+            if prune_skipped:
+                warnings.append("舊份這次沒有自動清，雲端會一直變多")
+            summary = {"tool": TOOL_NAME, "ok": True, "result": "ok", "run_id": run_id, "run_dir": final_run_dir, "started_at": started_iso, "finished_at": datetime.now(TAIPEI).isoformat(), "elapsed_sec": round(time.monotonic() - t0, 2), "package_names": pkg_names, "packages": results, "pruned": pruned, "cleaned_failed": cleaned_failed, "other_sets": other_sets, "warnings": warnings, "stale_running_marked": stale_marked, "backup_count": backup_count, "over_limit": over_limit, "prune_skipped": prune_skipped}
             if has_notify:
                 summary["notify_over_backups"] = notify_limit
             _write_json_atomic(rec_path, summary)
@@ -1101,11 +1104,12 @@ def _execute_run(cfg: dict, now: datetime, rec_path: Path, accept_shrink: set[st
                 try:
                     pruned, cleaned_failed, other_sets, worker_count, worker_failed = _run_prune_worker(dest, keep_backups, run_id, pkg_names, list_timeout, warnings)
                     if worker_failed:
-                        any_list_failed, backup_count, over_limit = True, None, None
+                        any_list_failed, backup_count, over_limit, prune_skipped = True, None, None, True
+                        warnings.append("舊份這次沒有自動清，雲端會一直變多")
                     else:
                         backup_count = worker_count
                         over_limit = (backup_count > notify_limit) if (has_notify and backup_count is not None) else None
-                    updated = {**summary, "pruned": pruned, "cleaned_failed": cleaned_failed, "other_sets": other_sets, "warnings": warnings, "backup_count": backup_count, "over_limit": over_limit, "finished_at": datetime.now(TAIPEI).isoformat(), "elapsed_sec": round(time.monotonic() - t0, 2)}
+                    updated = {**summary, "pruned": pruned, "cleaned_failed": cleaned_failed, "other_sets": other_sets, "warnings": warnings, "backup_count": backup_count, "over_limit": over_limit, "prune_skipped": prune_skipped, "finished_at": datetime.now(TAIPEI).isoformat(), "elapsed_sec": round(time.monotonic() - t0, 2)}
                     _write_json_atomic(rec_path, updated)
                 except Exception as exc:
                     print(f"WARNING: post-success prune/receipt update failed: {type(exc).__name__}: {exc}", file=sys.stderr)
