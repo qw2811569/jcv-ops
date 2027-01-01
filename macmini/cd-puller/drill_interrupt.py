@@ -16,6 +16,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -116,7 +117,7 @@ def _child_main(args: argparse.Namespace) -> int:
         if p is not None:
             ignore_paths.add(str(p))
             ignore_paths.add(os.path.realpath(str(p)))
-    state = {"count": 0, "armed": False, "killed": False, "records": [], "in_hook": False, "extract_files": set()}
+    state = {"count": 0, "armed": False, "killed": False, "records": [], "in_hook": False}
 
     def _kill_group(idx: int, event: str, label: str, full_target: str, argv_list: list[str] | None = None) -> None:
         if state["killed"]:
@@ -158,12 +159,6 @@ def _child_main(args: argparse.Namespace) -> int:
                 _kill_group(idx, event, label, full_t, argv_list)
             if kill_rule == "prepare-done-pre-activate" and event == "os.remove" and "/_cd/tx/" in full_t.replace("\\", "/") and full_t.endswith(".json"):
                 _kill_group(idx, event, label, full_t, argv_list)
-            if kill_rule == "extract-mid" and event == "open" and _is_write_open_event(ev_args):
-                p_norm = full_t.replace("\\", "/")
-                if "/_cd/staging/" in p_norm and "/source/" in p_norm:
-                    state["extract_files"].add(p_norm)
-                    if len(state["extract_files"]) >= 2:
-                        _kill_group(idx, event, label, full_t, argv_list)
             if kill_rule and event == "subprocess.Popen" and argv_list is not None:
                 is_two_svc = any(x.endswith("two_svc.py") for x in argv_list)
                 if kill_rule == "export-mid" and "-I" in argv_list and "_export_worker" in " ".join(argv_list):
@@ -192,8 +187,6 @@ def _child_main(args: argparse.Namespace) -> int:
                 _kill_group(state["count"], "dispatch_telegram.after", "telegram", "telegram")
             return ok, status
         cd.dispatch_telegram = _kill_after_tg
-    if kill_rule == "extract-mid":
-        cd.export_clean_source = lambda m, s, d, timeout=None: cd._export_tree(Path(m), s, Path(d), int(timeout or 60))
     if args.switch_after_old_release_rename:
         orig_rename = cd.os.rename
         sw_target = Path(args.switch_after_old_release_rename)
@@ -873,23 +866,97 @@ def _cell_notify_kill(kind: str, golden: dict) -> dict:
             srv.shutdown(); srv.server_close()
 
 
+def _wait_pid_exit(pid: int, timeout_sec: float = 10.0) -> bool:
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.05)
+    return False
+
+
 def _cell_extract_mid(golden: dict) -> dict:
     with tempfile.TemporaryDirectory(prefix="cd-drill-ext-") as d:
         tmp_root = Path(d)
         api, srv, h, _ts, reg_path, v1, cs = _setup_v1_harness(tmp_root)
+        shim_dir = tmp_root / "git_shim"
+        shim_dir.mkdir()
+        ready_file, release_file = tmp_root / "arc.ready", tmp_root / "arc.go"
+        real_git = shutil.which("git") or "/usr/bin/git"
+        shim = shim_dir / "git"
+        shim.write_text(
+            "#!/bin/sh\n"
+            f"REAL_GIT={shlex.quote(real_git)}\n"
+            "for a in \"$@\"; do\n"
+            "  if [ \"$a\" = \"archive\" ]; then\n"
+            f"    printf '%s %s\\n' \"$PPID\" \"$$\" > {shlex.quote(str(ready_file) + '.tmp')}\n"
+            f"    mv {shlex.quote(str(ready_file) + '.tmp')} {shlex.quote(str(ready_file))}\n"
+            "    i=0\n"
+            f"    while [ ! -f {shlex.quote(str(release_file))} ] && [ \"$i\" -lt 150 ]; do sleep 0.1; i=$((i+1)); done\n"
+            "    break\n"
+            "  fi\n"
+            "done\n"
+            "exec \"$REAL_GIT\" \"$@\"\n",
+            encoding="utf-8",
+        )
+        shim.chmod(0o755)
+        parent: subprocess.Popen | None = None
+        worker_pid = git_pid = 0
         try:
             v2 = h.commit_and_push({"app/ver.txt": "2", "app/extra_a.txt": "aaa", "app/extra_b.txt": "bbb"}, message="feat: v2 ext")
-            t0, klog = SAFE_NOW + timedelta(minutes=5), tmp_root / "kill.json"
-            rc1, _, _ = _run_child(reg_path, t0, root_prefix=tmp_root, kill_rule="extract-mid", kill_log=klog)
-            issues = _verify_kill(rc1, klog, exp_event="open", exp_substr="/source/")
+            t0 = SAFE_NOW + timedelta(minutes=5)
+            tg_before = len(api.telegram_calls)
+            env = os.environ.copy()
+            env["PATH"] = f"{shim_dir}{os.pathsep}{env.get('PATH', '')}"
+            env["TMPDIR"] = _ensure_internal_tmpdir()
+            parent = subprocess.Popen(
+                [sys.executable, str(HERE / "cd_puller.py"), "run", "--registry", str(reg_path), "--now", _format_iso(t0)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+            )
+            deadline = time.monotonic() + 10.0
+            while not ready_file.exists() and time.monotonic() < deadline and parent.poll() is None:
+                time.sleep(0.05)
+            issues: list[str] = []
+            if not ready_file.exists():
+                issues.append(f"archive shim not reached (parent rc={parent.poll()})")
+                return _row("extract-mid", "砍掉再跑", "解壓途中(獨立子程式持鎖)", "沒過", "; ".join(issues))
+            worker_pid, git_pid = map(int, ready_file.read_text(encoding="utf-8").split())
+            os.kill(parent.pid, signal.SIGKILL)
+            if parent.wait(timeout=5) != -signal.SIGKILL:
+                issues.append(f"parent rc={parent.returncode} exp={-signal.SIGKILL}")
+            try:
+                os.kill(worker_pid, 0)
+            except ProcessLookupError:
+                issues.append("worker did not survive parent SIGKILL")
+            _, p_busy, _ = _run_child(reg_path, t0 + timedelta(minutes=5), root_prefix=tmp_root)
+            if p_busy.get("status") != "LOCK_BUSY":
+                issues.append(f"r2={p_busy.get('status')} exp=LOCK_BUSY")
+            if len(api.telegram_calls) != tg_before:
+                issues.append(f"tg during LOCK_BUSY={len(api.telegram_calls) - tg_before}")
+            release_file.write_text("go\n", encoding="utf-8")
+            if not _wait_pid_exit(worker_pid, 10.0):
+                issues.append("worker did not exit after release")
+            _wait_pid_exit(git_pid, 5.0)
             stg_files = [p for p in (h.cd_root / "staging").rglob("*") if p.is_file() and "/source/" in str(p).replace("\\", "/")]
             if not stg_files:
-                issues.append("no partial extracted file on disk")
-            _, p1, _ = _run_child(reg_path, t0 + timedelta(minutes=5), root_prefix=tmp_root)
-            if _repo_status(p1) != "DEPLOYED": issues.append(f"r1={_repo_status(p1)}")
+                issues.append("no extracted file from real worker")
+            _, p_ok, _ = _run_child(reg_path, t0 + timedelta(minutes=10), root_prefix=tmp_root)
+            if _repo_status(p_ok) != "DEPLOYED":
+                issues.append(f"r3={_repo_status(p_ok)}")
             issues.extend(_check_deploy_invariants(h, api, tmp_root, golden, v2, v1_sha=v1, cs=cs, check_golden_state=False))
-            return _row("extract-mid", "砍掉再跑", "解壓途中(已有部分檔案)", "過" if not issues else "沒過", f"ok ({len(stg_files)} partial -> DEPLOYED)" if not issues else "; ".join(issues))
+            return _row("extract-mid", "砍掉再跑", "解壓途中(獨立子程式持鎖)", "過" if not issues else "沒過", f"ok (LOCK_BUSY -> {len(stg_files)} files -> DEPLOYED)" if not issues else "; ".join(issues))
         finally:
+            try: release_file.write_text("go\n", encoding="utf-8")
+            except OSError: pass
+            if parent is not None and parent.poll() is None:
+                try: os.kill(parent.pid, signal.SIGKILL); parent.wait(timeout=3)
+                except OSError: pass
+            for pid in (worker_pid, git_pid):
+                if pid > 0:
+                    try: os.kill(pid, signal.SIGKILL)
+                    except OSError: pass
             srv.shutdown(); srv.server_close()
 
 
@@ -905,7 +972,7 @@ def _cell_rename_race_manual_switch() -> dict:
             v2_dir = h.runtime_root / "releases" / v2
             rb = _read_restarts(h.runtime_root)
             _, p1, _ = _run_child(reg_path, t0 + timedelta(minutes=5), root_prefix=tmp_root, switch_after_old_release_rename=v2_dir)
-            if _repo_status(p1) != "RELEASE_EXISTS_REFUSED": issues.append(f"r1={_repo_status(p1)} exp=RELEASE_EXISTS_REFUSED")
+            if _repo_status(p1) != "STATE_MISMATCH": issues.append(f"r1={_repo_status(p1)} exp=STATE_MISMATCH")
             if not v2_dir.is_dir(): issues.append("v2 dir not restored")
             cur = h.runtime_root / "current"
             if not cur.is_symlink() or not cur.exists() or cur.resolve() != v2_dir.resolve(): issues.append("current broken or wrong")

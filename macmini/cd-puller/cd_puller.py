@@ -1169,7 +1169,7 @@ def git_commit_subjects(
     return subjects if subjects else None
 
 
-def export_clean_source(mirror_dir: Path, sha: str, dest_dir: Path, timeout: int | None = None) -> None:
+def export_clean_source(mirror_dir: Path, sha: str, dest_dir: Path, timeout: int | None = None, lock_fd: int | None = None) -> None:
     """Bound git archive and validated extraction together, including filesystem writes."""
     timeout = EXPORT_TIMEOUT_SEC if timeout is None else timeout
     argv = [
@@ -1178,7 +1178,8 @@ def export_clean_source(mirror_dir: Path, sha: str, dest_dir: Path, timeout: int
         _HERE, str(mirror_dir), sha, str(dest_dir), str(timeout),
     ]
     try:
-        with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True) as proc:
+        popen_kw = {"pass_fds": (lock_fd,)} if lock_fd is not None else {}
+        with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True, **popen_kw) as proc:
             try:
                 output, _ = proc.communicate(timeout=timeout)
             except subprocess.TimeoutExpired:
@@ -1191,6 +1192,10 @@ def export_clean_source(mirror_dir: Path, sha: str, dest_dir: Path, timeout: int
                 raise CdError("GIT_ARCHIVE_FAILED", f"source export timed out after {timeout}s") from None
     except OSError as exc:
         raise CdError("GIT_ARCHIVE_FAILED", f"source export OS error: {type(exc).__name__}") from None
+    if proc.returncode in (-signal.SIGALRM, 124):
+        try: os.killpg(proc.pid, signal.SIGKILL)
+        except OSError: pass
+        raise CdError("GIT_ARCHIVE_FAILED", f"source export timed out after {timeout}s")
     if proc.returncode != 0:
         if output:
             code, detail = json.loads(output)
@@ -1200,8 +1205,14 @@ def export_clean_source(mirror_dir: Path, sha: str, dest_dir: Path, timeout: int
 
 def _export_worker() -> None:
     mirror, sha, dest, timeout = sys.argv[2:]
+    t = max(1, int(timeout))
+    def _on_alarm(*_a) -> None:
+        if os.getpgrp() == os.getpid():
+            signal.signal(signal.SIGALRM, signal.SIG_DFL); os.killpg(0, signal.SIGALRM)
+        os._exit(124)
+    signal.signal(signal.SIGALRM, _on_alarm); signal.alarm(t)
     try:
-        _export_tree(Path(mirror), sha, Path(dest), int(timeout))
+        _export_tree(Path(mirror), sha, Path(dest), t)
     except CdError as exc:
         print(json.dumps([exc.code, exc.detail]))
         raise SystemExit(1)
@@ -2896,6 +2907,7 @@ def _deploy_component(
     ci_source: str = "main",
     ci_pr_checks: list[str] | tuple[str, ...] = (),
     pr_number: int | None = None,
+    lock_fd: int | None = None,
 ) -> dict:
     repo = repo_entry["repo"]
     repo_key = vc.registry_entry_key(repo_entry)
@@ -3121,6 +3133,31 @@ def _deploy_component(
             save_state_fn()
 
     # Reconcile live `current` against recorded `current_sha` before deploying.
+    def _state_mismatch(mismatch_reason: str, mismatch_tg_detail: str) -> dict:
+        if not dry_run and comp_state.get("state_mismatch_notified_sha") != sha:
+            rpath = _safe_write_receipt(
+                cd_root, now_utc,
+                {
+                    "schema": "jcv.cd-receipt/v1", "at_utc": format_iso_utc(now_utc),
+                    "repo": repo, "release_branch": branch, "component": comp_id,
+                    "sha": sha, "prev_sha": prev_sha, "outcome": "STATE_MISMATCH", "detail": mismatch_reason,
+                },
+                secrets_to_redact=secrets_to_redact, registry_id=entry_id,
+            )
+            comp_state["last_receipt"] = rpath
+            tg_ok, _ = dispatch_telegram(
+                tg_cfg,
+                format_cd_telegram(
+                    outcome="STATE_MISMATCH", repo=repo, display_name=display_name, component=comp_id,
+                    sha=sha, prev_sha=prev_sha, detail=mismatch_tg_detail, receipt_path=rpath,
+                    commit_subjects=git_commit_subjects(mirror_dir, prev_sha, sha, secrets_to_redact),
+                    secrets_to_redact=secrets_to_redact,
+                ),
+            )
+            if tg_ok:
+                comp_state["state_mismatch_notified_sha"] = sha
+        return {"repo": repo, "component": comp_id, "sha": sha, "prev_sha": prev_sha, "status": "STATE_MISMATCH", "detail": mismatch_reason, "mutated": False}
+
     live_kind, live_sha, live_dir = _inspect_live_current(runtime_root)
     state_matches_live = (
         (prev_sha is None and live_kind == "ABSENT")
@@ -3290,53 +3327,13 @@ def _deploy_component(
             mismatch_reason = f"記錄版本是 {prev_desc}，但正式機 current 實際是 {live_desc}"
             mismatch_tg_detail = mismatch_reason
 
-        if not dry_run and comp_state.get("state_mismatch_notified_sha") != sha:
-            rpath = _safe_write_receipt(
-                cd_root,
-                now_utc,
-                {
-                    "schema": "jcv.cd-receipt/v1",
-                    "at_utc": format_iso_utc(now_utc),
-                    "repo": repo,
-                    "release_branch": branch,
-                    "component": comp_id,
-                    "sha": sha,
-                    "prev_sha": prev_sha,
-                    "outcome": "STATE_MISMATCH",
-                    "detail": mismatch_reason,
-                },
-                secrets_to_redact=secrets_to_redact,
-                registry_id=entry_id,
-            )
-            comp_state["last_receipt"] = rpath
-            tg_ok, _ = dispatch_telegram(
-                tg_cfg,
-                format_cd_telegram(
-                    outcome="STATE_MISMATCH",
-                    repo=repo,
-                    display_name=display_name,
-                    component=comp_id,
-                    sha=sha,
-                    prev_sha=prev_sha,
-                    detail=mismatch_tg_detail,
-                    receipt_path=rpath,
-                    commit_subjects=git_commit_subjects(mirror_dir, prev_sha, sha, secrets_to_redact),
-                    secrets_to_redact=secrets_to_redact,
-                ),
-            )
-            if tg_ok:
-                comp_state["state_mismatch_notified_sha"] = sha
-        return {
-            "repo": repo,
-            "component": comp_id,
-            "sha": sha,
-            "prev_sha": prev_sha,
-            "status": "STATE_MISMATCH",
-            "detail": mismatch_reason,
-            "mutated": False,
-        }
+        return _state_mismatch(mismatch_reason, mismatch_tg_detail)
 
     tx_status, old_tx_sha = ("NONE", None) if dry_run else _try_cleanup_prep_tx(cd_root, repo_entry, comp_id, runtime_root, cur_link, prev_sha, prev_release_dir, state["repos"].get(repo_key, {}).get("blocked_shas", {}))
+    if not dry_run and (post := _inspect_live_current(runtime_root)) != (live_kind, live_sha, live_dir):
+        post_desc = post[1][:12] if (post[0] == "SHA" and post[1]) else (str(post[2]) if post[2] else post[0])
+        msg = f"記錄版本是 {prev_sha[:12] if prev_sha else '無'}，但正式機 current 實際是 {post_desc}"
+        return _state_mismatch(msg, msg)
 
     if release_dir.exists() or release_dir.is_symlink():
         detail_msg = f"不可變目錄已存在，拒絕覆寫：{release_dir}"
@@ -3720,7 +3717,7 @@ def _deploy_component(
         # Export clean source first so {source_dir} is available during preflight and prepare_release
         try:
             with _timed_step("export_clean_source"):
-                export_clean_source(mirror_dir, sha, source_dir)
+                export_clean_source(mirror_dir, sha, source_dir, None, lock_fd)
         except (CdError, OSError) as exc:
             if isinstance(exc, CdError) and _is_timeout_error(exc):
                 clean_ok, clean_err = _cleanup_pre_activate_release()
@@ -5418,6 +5415,7 @@ def run_once(
                     ci_source=ci_source,
                     ci_pr_checks=ci_pr_checks,
                     pr_number=matched_pr_number,
+                    lock_fd=lock._fd,
                 )
                 if not dry_run and comp_res["status"] == "WAIT_BUSY":
                     c_state = state["components"].get(target_comp["id"])
