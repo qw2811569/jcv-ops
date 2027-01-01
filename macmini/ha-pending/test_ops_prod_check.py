@@ -1666,6 +1666,131 @@ class ProdCheckTests(unittest.TestCase):
             self.assertEqual(res["status"], "log_error")
             self.assertIn("備份成功，但有 1 個檔沒收進去，檔名在收據", res["detail"])
 
+    def test_drive_backup_prune_skipped_weekly_daily_and_combined(self):
+        msg = "舊份沒清（雲端清單列不出來），雲端會一直變多"
+        wk_rec = self.paths["drive_backup"]
+        pd_rec = self.paths["drive_backup_pd"]
+        wk_rec.unlink()
+        pd_rec.unlink()
+        la = self.paths["launch_agents"]
+        write(la / check.DRIVE_BACKUP_PLIST, "stub")
+        write(la / check.DRIVE_BACKUP_PD_PLIST, "stub")
+
+        # (1) prune_skipped: True turns both weekly and daily cells red with exact text
+        for cell_id, rec in (("drive-backup", wk_rec), ("drive-backup-pd", pd_rec)):
+            with self.subTest(cell=cell_id, case="true"):
+                write(rec, {"finished_at": NOW.isoformat(), "ok": True, "prune_skipped": True, "backup_count": None, "packages": []})
+                res = self.items()[cell_id]
+                self.assertEqual(res["status"], "log_error")
+                if cell_id == "drive-backup":
+                    self.assertEqual(res["detail"], f"最新 {NOW.isoformat()}，備份成功，但{msg}")
+                else:
+                    self.assertIn(msg, res["detail"])
+                    self.assertIn("份數沒數到", res["detail"])
+                    self.assertIn("共 2 個問題：", res["detail"])
+
+        write(pd_rec, {"finished_at": NOW.isoformat(), "ok": True, "prune_skipped": True, "packages": []})
+        pd_only = self.items()["drive-backup-pd"]
+        self.assertEqual(pd_only["status"], "log_error")
+        self.assertEqual(pd_only["detail"], f"最新 {NOW.isoformat()}，備份成功，但{msg}")
+
+        # (2) False, missing (legacy), and non-bool truthy values keep existing behavior
+        for val_label, extra in (
+            ("false", {"prune_skipped": False}),
+            ("missing", {}),
+            ("int_1", {"prune_skipped": 1}),
+            ("str_true", {"prune_skipped": "true"}),
+        ):
+            with self.subTest(case=val_label):
+                write(wk_rec, {"finished_at": NOW.isoformat(), "ok": True, **extra})
+                wk_res = self.items()["drive-backup"]
+                self.assertEqual(wk_res["status"], "ok")
+                self.assertEqual(wk_res["detail"], f"最新 {NOW.isoformat()}，最近一次備份成功")
+                write(pd_rec, {"finished_at": NOW.isoformat(), "ok": True, "backup_count": 12, "notify_over_backups": 60, "over_limit": False, **extra})
+                pd_res = self.items()["drive-backup-pd"]
+                self.assertEqual(pd_res["status"], "ok")
+                self.assertEqual(pd_res["detail"], f"最新 {NOW.isoformat()}，最近一次備份成功，已留 12 份")
+
+        # (3) Combined with stale and skipped files
+        write(wk_rec, {"finished_at": (NOW - timedelta(days=9)).isoformat(), "ok": True, "prune_skipped": True, "packages": []})
+        wk_stale = self.items()["drive-backup"]
+        self.assertEqual(wk_stale["status"], "stale")
+        self.assertIn("共 2 個問題：", wk_stale["detail"])
+        self.assertIn("超過 8 天未成功備份", wk_stale["detail"])
+        self.assertIn(msg, wk_stale["detail"])
+
+        write(wk_rec, {
+            "finished_at": NOW.isoformat(),
+            "ok": True,
+            "prune_skipped": True,
+            "packages": [{"name": "p1", "ok": True, "skipped_secrets": [{"path": "s"}], "skipped_large": [{"path": "l"}]}],
+        })
+        wk_skip = self.items()["drive-backup"]
+        self.assertEqual(wk_skip["status"], "log_error")
+        self.assertIn("共 2 個問題：", wk_skip["detail"])
+        self.assertIn(msg, wk_skip["detail"])
+        self.assertIn("有 2 個檔沒收進去，檔名在收據", wk_skip["detail"])
+
+        write(wk_rec, {
+            "finished_at": (NOW - timedelta(days=9)).isoformat(),
+            "ok": True,
+            "prune_skipped": True,
+            "packages": [{"name": "p1", "ok": True, "skipped_secrets": [], "skipped_large": [{"path": "l"}]}],
+        })
+        wk_all = self.items()["drive-backup"]
+        self.assertEqual(wk_all["status"], "stale")
+        self.assertIn("共 3 個問題：", wk_all["detail"])
+        self.assertIn("超過 8 天未成功備份", wk_all["detail"])
+        self.assertIn(msg, wk_all["detail"])
+        self.assertIn("有 1 個檔沒收進去，檔名在收據", wk_all["detail"])
+
+        write(pd_rec, {
+            "finished_at": (NOW - timedelta(hours=27)).isoformat(),
+            "ok": True,
+            "prune_skipped": True,
+            "packages": [{"name": "pd-data", "ok": True, "skipped_secrets": [{"path": "a"}], "skipped_large": []}],
+        })
+        pd_all = self.items()["drive-backup-pd"]
+        self.assertEqual(pd_all["status"], "stale")
+        self.assertIn("共 3 個問題：", pd_all["detail"])
+        self.assertIn("超過 26 小時未成功備份", pd_all["detail"])
+        self.assertIn(msg, pd_all["detail"])
+        self.assertIn("有 1 個檔沒收進去，檔名在收據", pd_all["detail"])
+
+        # (4) End-to-end with real drive_backup.py receipt on weekly list timeout
+        sys.path.insert(0, str(HERE.parent / "drive-backup"))
+        import drive_backup as db  # noqa: E402
+        with tempfile.TemporaryDirectory(prefix="jo86-e2e-") as td:
+            e2e = Path(td)
+            src = e2e / "wk-src"
+            src.mkdir()
+            (src / "data.txt").write_text("hello", encoding="utf-8")
+            dest = e2e / "wk-dest"
+            dest.mkdir()
+            cfg = e2e / "wk-cfg.json"
+            write(cfg, {
+                "destination": str(dest),
+                "staging_dir": str(e2e / "wk-stage"),
+                "receipt_path": str(wk_rec),
+                "internal_disk_path": str(e2e),
+                "external_disk_path": str(e2e),
+                "min_internal_gib": 0,
+                "min_external_gib": 0,
+                "keep_backups": 2,
+                "upload_timeout_sec": 5,
+                "upload_poll_sec": 0.05,
+                "packages": [{"name": "p", "base": str(src), "paths": ["data.txt"], "exclude": []}],
+            })
+            with patch.dict(os.environ, {"HOME": str(e2e)}), \
+                 patch.object(db, "wait_uploaded", return_value=True), \
+                 patch.object(db, "_list_dest_once", side_effect=TimeoutError("list timed out")):
+                rc = db.main(["--config", str(cfg), "--now", NOW.isoformat(), "--accept-shrink", "p"])
+            self.assertEqual(rc, 0)
+            finished = check.parse_time(json.loads(wk_rec.read_text(encoding="utf-8"))["finished_at"])
+            e2e_res = self.items(now=finished)["drive-backup"]
+            self.assertEqual(e2e_res["status"], "log_error")
+            self.assertEqual(e2e_res["detail"], f"最新 {finished.isoformat()}，備份成功，但{msg}")
+
     def test_cd_puller_release_exists_refused_and_repos_not_list(self):
         gate_sha = "d" * 40
         # 1. After approve-contract

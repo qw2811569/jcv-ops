@@ -1112,6 +1112,8 @@ def drive_backup_check(
         issues.append(f"雲端已留 {c_txt} 份（上限 {l_txt}），要決定清哪些；程式不會自己刪")
     if count_missing:
         issues.append("份數沒數到")
+    if data.get("prune_skipped") is True:
+        issues.append("舊份沒清（雲端清單列不出來），雲端會一直變多")
     if skipped_total > 0:
         issues.append(f"有 {skipped_total} 個檔沒收進去，檔名在收據")
     if at < expected:
