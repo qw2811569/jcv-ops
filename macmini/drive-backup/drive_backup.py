@@ -822,7 +822,7 @@ def _prune_worker_exec(dest: Path, keep: int, current_run_id: str, pkg_names: li
                         other_sets.append(name)
         if uncertain:
             warnings.append(f"既有備份狀態不確定（{', '.join(uncertain[:3])}），本次不刪任何舊備份")
-            return {"pruned": [], "cleaned_failed": [], "other_sets": sorted(other_sets), "warnings": warnings, "list_failed": False, "backup_count": total_run_dirs, "prune_completed": True}
+            return {"pruned": [], "cleaned_failed": [], "other_sets": sorted(other_sets), "warnings": warnings, "list_failed": False, "backup_count": total_run_dirs, "prune_completed": len(same_set) <= keep}
         same_set.sort(reverse=True)
         to_prune = [] if len(same_set) <= keep else [d for d in same_set[keep:] if d != current_run_id]
         if to_prune or failed_dirs:
@@ -830,7 +830,7 @@ def _prune_worker_exec(dest: Path, keep: int, current_run_id: str, pkg_names: li
             for kid in to_keep:
                 if _kind_zombie("upload") or not _backup_all_uploaded(dest / kid, same_docs[kid]):
                     warnings.append(f"保留備份 {kid} 上傳狀態未確認，本次不刪任何舊備份")
-                    return {"pruned": [], "cleaned_failed": [], "other_sets": sorted(other_sets), "warnings": warnings, "list_failed": False, "backup_count": total_run_dirs, "prune_completed": True}
+                    return {"pruned": [], "cleaned_failed": [], "other_sets": sorted(other_sets), "warnings": warnings, "list_failed": False, "backup_count": total_run_dirs, "prune_completed": len(same_set) <= keep}
         pruned_ok, cleaned_ok = [], []
         for old in to_prune:
             try:
@@ -894,9 +894,9 @@ def _run_prune_worker(dest: Path, keep: int, current_run_id: str, pkg_names: lis
     for w in res["warnings"]:
         if w not in warnings:
             warnings.append(w)
-    prune_failed = res.get("prune_completed") is not True
-    bc = None if (res.get("list_failed") or prune_failed) else res.get("backup_count")
-    return res["pruned"], res["cleaned_failed"], res["other_sets"], (bc if _is_nonneg_int(bc) else None), prune_failed
+    prune_done = res.get("prune_completed")
+    bc = None if (res.get("list_failed") or type(prune_done) is not bool) else res.get("backup_count")
+    return res["pruned"], res["cleaned_failed"], res["other_sets"], (bc if _is_nonneg_int(bc) else None), prune_done is not True
 def preflight(cfg: dict, now: datetime, dry_run: bool, accept_shrink: set[str]) -> str | None:
     if is_blackout(now):
         return f"blackout window (Wed/Fri 13:00-22:00 Asia/Taipei): {now.astimezone(TAIPEI).isoformat()}"
@@ -1103,11 +1103,12 @@ def _execute_run(cfg: dict, now: datetime, rec_path: Path, accept_shrink: set[st
             if keep_backups is not None and not any_list_failed:
                 try:
                     pruned, cleaned_failed, other_sets, worker_count, worker_failed = _run_prune_worker(dest, keep_backups, run_id, pkg_names, list_timeout, warnings)
+                    backup_count = worker_count
+                    over_limit = (backup_count > notify_limit) if (has_notify and backup_count is not None) else None
                     if worker_failed:
-                        any_list_failed, backup_count, over_limit, prune_skipped = True, None, None, True
+                        any_list_failed, prune_skipped = True, True
                     else:
-                        backup_count, prune_skipped = worker_count, False
-                        over_limit = (backup_count > notify_limit) if (has_notify and backup_count is not None) else None
+                        prune_skipped = False
                         warnings[:] = [w for w in warnings if w != prune_warn]
                     updated = {**summary, "pruned": pruned, "cleaned_failed": cleaned_failed, "other_sets": other_sets, "warnings": warnings, "backup_count": backup_count, "over_limit": over_limit, "prune_skipped": prune_skipped, "finished_at": datetime.now(TAIPEI).isoformat(), "elapsed_sec": round(time.monotonic() - t0, 2)}
                     _write_json_atomic(rec_path, updated)

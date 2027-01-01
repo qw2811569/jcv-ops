@@ -1141,7 +1141,8 @@ class DriveBackupTests(unittest.TestCase):
                 "prune_skipped",
             },
         )
-        self.assertIs(rec_w["prune_skipped"], False)
+        # 5 good backups + 1 receiptless dir (2026-12-22-033000) with keep_backups=4 -> prune_skipped is True
+        self.assertIs(rec_w["prune_skipped"], True)
         self.assertIsInstance(rec_w["backup_count"], int)
         self.assertIsNone(rec_w["over_limit"])
         self.assertEqual(rec_w["packages"][0]["vanished"], [])
@@ -2829,6 +2830,90 @@ class DriveBackupTests(unittest.TestCase):
         self.assertIs(rec["prune_skipped"], False)
         self.assertNotIn(warn_msg, rec["warnings"])
         self.assertEqual(rec["warnings"], [])
+
+    def test_r2_early_return_prune_skipped_and_backup_count(self):
+        warn_msg = "舊份這次沒有自動清，雲端會一直變多"
+        (self.src / "a.txt").write_text("payload", encoding="utf-8")
+
+        def run_case(label, existing_days, current_day, *, uncertain_id=None, failed_id=None, fail_upload_id=None):
+            dest = self.root / f"dest-r2-{label}"
+            dest.mkdir()
+            rec_path = self.root / "logs" / f"r2-{label}.json"
+            cfg_path = self.root / f"cfg-r2-{label}.json"
+            bin_dir = self.root / f"bin-r2-{label}"
+            for day in existing_days:
+                _make_good_backup_dir(dest, f"2026-12-0{day}-090000", pkg_name="p", file_bytes=b"payload")
+            if uncertain_id is not None:
+                u_dir = dest / uncertain_id
+                u_dir.mkdir()
+                (u_dir / "backup-receipt.json").write_text("{corrupt", encoding="utf-8")
+            if failed_id is not None:
+                (dest / failed_id).mkdir()
+            cfg_path.write_text(json.dumps({
+                "destination": str(dest),
+                "staging_dir": str(self.root / f"stage-r2-{label}"),
+                "receipt_path": str(rec_path),
+                "internal_disk_path": str(self.root),
+                "external_disk_path": str(self.root),
+                "min_internal_gib": 0,
+                "min_external_gib": 0,
+                "keep_backups": 4,
+                "upload_timeout_sec": 10,
+                "upload_poll_sec": 0.05,
+                "packages": [{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}],
+            }), encoding="utf-8")
+            env = _make_fake_drive_tools(bin_dir, self.root / f"state-r2-{label}", mode="ok")
+            if fail_upload_id is not None:
+                _write_exec(
+                    bin_dir / "fileproviderctl",
+                    "#!/bin/sh\n"
+                    f"case \"$2\" in *{fail_upload_id}*) exit 1 ;; esac\n"
+                    "echo 'isUploaded = 1;'\n"
+                    "echo 'isUploading = 0;'\n"
+                    "echo 'hasUnresolvedConflicts = 0;'\n"
+                    "echo 'isExcludedFromSync = 0;'\n"
+                    "exit 0\n",
+                )
+            with patch.dict(os.environ, {"PATH": env["PATH"]}), \
+                 patch.object(db, "wait_uploaded", return_value=True):
+                rc = db.main(["--config", str(cfg_path), "--now", f"2026-12-0{current_day}T09:00:00+08:00"])
+            self.assertEqual(rc, 0)
+            return dest, json.loads(rec_path.read_text(encoding="utf-8"))
+
+        # (1) 5 good + 1 uncertain (keep=4 -> need prune) -> prune_skipped=True, backup_count=6
+        dest1, rec1 = run_case("5-uncertain", (1, 2, 3, 4), 5, uncertain_id="2026-11-30-090000")
+        self.assertIs(rec1["ok"], True)
+        self.assertIs(rec1["prune_skipped"], True)
+        self.assertEqual(rec1["backup_count"], 6)
+        self.assertEqual(rec1["warnings"].count(warn_msg), 1)
+        self.assertTrue(any("不確定" in w for w in rec1["warnings"]))
+        self.assertTrue((dest1 / "2026-12-01-090000").is_dir())
+
+        # (2) 2 good + 1 uncertain (keep=4 -> nothing to prune) -> prune_skipped=False, backup_count=3
+        _, rec2 = run_case("2-uncertain", (1,), 2, uncertain_id="2026-11-30-090000")
+        self.assertIs(rec2["ok"], True)
+        self.assertIs(rec2["prune_skipped"], False)
+        self.assertEqual(rec2["backup_count"], 3)
+        self.assertNotIn(warn_msg, rec2["warnings"])
+        self.assertTrue(any("不確定" in w for w in rec2["warnings"]))
+
+        # (3) 5 good, retained backup upload unverified (keep=4 -> need prune) -> prune_skipped=True, backup_count=5
+        dest3, rec3 = run_case("5-unup", (1, 2, 3, 4), 5, fail_upload_id="2026-12-02-090000")
+        self.assertIs(rec3["ok"], True)
+        self.assertIs(rec3["prune_skipped"], True)
+        self.assertEqual(rec3["backup_count"], 5)
+        self.assertEqual(rec3["warnings"].count(warn_msg), 1)
+        self.assertTrue(any("上傳狀態未確認" in w for w in rec3["warnings"]))
+        self.assertTrue((dest3 / "2026-12-01-090000").is_dir())
+
+        # (4) 2 good + -FAILED, upload unverified (keep=4 -> nothing to prune) -> prune_skipped=False, backup_count=2
+        dest4, rec4 = run_case("2-failed-unup", (1,), 2, failed_id="2026-11-30-090000-FAILED", fail_upload_id="2026-12-01-090000")
+        self.assertIs(rec4["ok"], True)
+        self.assertIs(rec4["prune_skipped"], False)
+        self.assertEqual(rec4["backup_count"], 2)
+        self.assertNotIn(warn_msg, rec4["warnings"])
+        self.assertTrue(any("上傳狀態未確認" in w for w in rec4["warnings"]))
+        self.assertTrue((dest4 / "2026-11-30-090000-FAILED").is_dir())
 
 
 if __name__ == "__main__":
