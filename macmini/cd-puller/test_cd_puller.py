@@ -6658,6 +6658,260 @@ class CdPullerUnitTests(unittest.TestCase):
         self.assertFalse((second_root / "current").exists())
         self.assertFalse((self.h.runtime_root / "current").exists())
 
+    def _jo82_two_svc_setup(self, *, maintenance_marker: bool = True):
+        two_svc = self.root / "two_svc_ut.py"
+        two_svc.write_text(
+            "import os, secrets, sys\n"
+            "from pathlib import Path\n"
+            "cmd = sys.argv[1]\n"
+            "def atomic_link(target: Path, link: Path) -> None:\n"
+            "    link.parent.mkdir(parents=True, exist_ok=True)\n"
+            "    tmp = link.with_name('.cur.' + str(os.getpid()) + '.' + secrets.token_hex(3) + '.tmp')\n"
+            "    if tmp.is_symlink() or tmp.exists(): tmp.unlink()\n"
+            "    os.symlink(str(target), str(tmp)); os.replace(str(tmp), str(link))\n"
+            "def log_r(rt: Path, s: str) -> None:\n"
+            "    with (rt / 'restarts.log').open('a', encoding='utf-8') as f: f.write(s + '\\n')\n"
+            "def mode(rel: Path, n: str) -> str:\n"
+            "    p = rel / 'app' / n\n"
+            "    return p.read_text(encoding='utf-8').strip() if p.exists() else 'ok'\n"
+            "if cmd == 'activate-a':\n"
+            "    rt, rel, link, sha = Path(sys.argv[2]), Path(sys.argv[3]), Path(sys.argv[4]), sys.argv[5]\n"
+            "    if mode(rel, 'activate_mode.txt') != 'ok': sys.exit(1)\n"
+            "    atomic_link(rel, link); (rt / 'svc_a.ver').write_text(sha + '\\n'); log_r(rt, 'a ' + sha)\n"
+            "elif cmd == 'activate-b':\n"
+            "    rt, rel, link, sha = Path(sys.argv[2]), Path(sys.argv[3]), Path(sys.argv[4]), sys.argv[5]\n"
+            "    if mode(rel, 'activate_b_mode.txt') != 'ok': sys.exit(1)\n"
+            "    rsha = link.resolve().name if link.exists() else ''\n"
+            "    (rt / 'svc_b.ver').write_text(rsha + '\\n'); log_r(rt, 'b ' + rsha)\n"
+            "elif cmd == 'rollback-a':\n"
+            "    rt, prev_rel, link, prev_sha = Path(sys.argv[2]), Path(sys.argv[3]), Path(sys.argv[4]), sys.argv[5]\n"
+            "    if mode(prev_rel, 'rollback_mode.txt') != 'ok': sys.exit(1)\n"
+            "    atomic_link(prev_rel, link); (rt / 'svc_a.ver').write_text(prev_sha + '\\n'); log_r(rt, 'ra ' + prev_sha)\n"
+            "elif cmd == 'rollback-b':\n"
+            "    rt, link = Path(sys.argv[2]), Path(sys.argv[3])\n"
+            "    rsha = link.resolve().name if link.exists() else ''\n"
+            "    (rt / 'svc_b.ver').write_text(rsha + '\\n'); log_r(rt, 'rb ' + rsha)\n"
+            "elif cmd == 'health':\n"
+            "    rt, link, sha = Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4]\n"
+            "    if not link.is_symlink() or not link.exists() or link.resolve().name != sha: sys.exit(1)\n"
+            "    if mode(link.resolve(), 'health_mode.txt') != 'ok': sys.exit(1)\n"
+            "    va = (rt / 'svc_a.ver').read_text().strip() if (rt / 'svc_a.ver').exists() else ''\n"
+            "    vb = (rt / 'svc_b.ver').read_text().strip() if (rt / 'svc_b.ver').exists() else ''\n"
+            "    sys.exit(0 if (va == sha and vb == sha) else 1)\n",
+            encoding="utf-8",
+        )
+        c = self.h.default_contract()
+        comp = c["components"][0]
+        comp["activate"] = [
+            [sys.executable, str(two_svc), "activate-a", "{runtime_root}", "{release_dir}", "{current_link}", "{sha}"],
+            [sys.executable, str(two_svc), "activate-b", "{runtime_root}", "{release_dir}", "{current_link}", "{sha}"],
+        ]
+        comp["healthcheck"] = [[sys.executable, str(two_svc), "health", "{runtime_root}", "{current_link}", "{sha}"]]
+        comp["rollback"] = [
+            [sys.executable, str(two_svc), "rollback-a", "{runtime_root}", "{prev_release_dir}", "{current_link}", "{prev_sha}"],
+            [sys.executable, str(two_svc), "rollback-b", "{runtime_root}", "{current_link}"],
+        ]
+        if not maintenance_marker:
+            comp["maintenance_marker"] = False
+        v1 = self.h.commit_and_push(
+            {"app/ver.txt": "1", "app/activate_mode.txt": "ok", "app/activate_b_mode.txt": "ok", "app/health_mode.txt": "ok", "app/rollback_mode.txt": "ok"},
+            contract=c,
+        )
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW)["repos"][0]["status"], "DEPLOYED")
+        self.api.telegram_calls.clear()
+        return v1
+
+    def _jo82_simulate_half_activate(self, v1: str, v2: str, *, with_marker: bool = True, expired: bool = False) -> Path:
+        v2_dir = self.h.runtime_root / "releases" / v2
+        shutil.copytree(self.h.runtime_root / "releases" / v1, v2_dir)
+        (v2_dir / "app" / "ver.txt").write_text("2", encoding="utf-8")
+        cd.atomic_symlink(v2_dir, self.h.runtime_root / "current")
+        (self.h.runtime_root / "svc_a.ver").write_text(v2 + "\n", encoding="utf-8")
+        (self.h.runtime_root / "svc_b.ver").write_text(v1 + "\n", encoding="utf-8")
+        orphan_stg = self.h.cd_root / "staging" / f"svc-main-{v2[:12]}-deadbeef"
+        orphan_stg.mkdir(parents=True, exist_ok=True)
+        if with_marker:
+            ts = SAFE_NOW - timedelta(minutes=10) if expired else SAFE_NOW
+            cd.write_maintenance_marker(self.h.cd_root, "svc-main", v2, ts, phase="activate", prev_sha=v1)
+        else:
+            st = cd.load_state(self.h.cd_root / "state.json")
+            st["components"]["svc-main"]["active_attempt"] = {
+                "sha": v2,
+                "prev_sha": v1,
+                "phase": "activate",
+                "started_at_utc": cd.format_iso_utc(SAFE_NOW),
+            }
+            cd.atomic_write_json(self.h.cd_root / "state.json", st, mode=0o600)
+        return orphan_stg
+
+    def test_jo82_activate_interrupted_recovers_with_marker_and_expired_marker(self) -> None:
+        v1 = self._jo82_two_svc_setup(maintenance_marker=True)
+        v2 = self.h.commit_and_push({"app/ver.txt": "2"})
+        orphan_stg = self._jo82_simulate_half_activate(v1, v2, with_marker=True, expired=False)
+        r1 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=2))
+        self.assertEqual(r1["repos"][0]["status"], "RECONCILED")
+        self.assertEqual((self.h.runtime_root / "svc_b.ver").read_text().strip(), v2)
+        self.assertFalse((self.h.cd_root / "maintenance" / "svc-main.json").exists())
+        self.assertFalse(orphan_stg.exists())
+        self.assertEqual(len(self.api.telegram_calls), 1)
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=5))["repos"][0]["status"], "NO_CHANGE")
+
+        self.api.telegram_calls.clear()
+        v3 = self.h.commit_and_push({"app/ver.txt": "3"})
+        orphan_stg3 = self._jo82_simulate_half_activate(v2, v3, with_marker=True, expired=True)
+        r2 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=15))
+        self.assertEqual(r2["repos"][0]["status"], "RECONCILED")
+        self.assertEqual((self.h.runtime_root / "svc_b.ver").read_text().strip(), v3)
+        self.assertFalse((self.h.cd_root / "maintenance" / "svc-main.json").exists())
+        self.assertFalse(orphan_stg3.exists())
+        self.assertEqual(len(self.api.telegram_calls), 1)
+
+    def test_jo82_activate_interrupted_no_marker_uses_state_evidence(self) -> None:
+        v1 = self._jo82_two_svc_setup(maintenance_marker=False)
+        v2 = self.h.commit_and_push({"app/ver.txt": "2"})
+        self._jo82_simulate_half_activate(v1, v2, with_marker=False)
+        r1 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=5))
+        self.assertEqual(r1["repos"][0]["status"], "RECONCILED")
+        self.assertEqual((self.h.runtime_root / "svc_b.ver").read_text().strip(), v2)
+        st = cd.load_state(self.h.cd_root / "state.json")
+        self.assertNotIn("active_attempt", st["components"]["svc-main"])
+        self.assertEqual(st["components"]["svc-main"]["current_sha"], v2)
+
+    def test_jo82_activate_interrupted_retry_fails_rolls_back_max_once_and_manual_mismatch_untouched(self) -> None:
+        v1 = self._jo82_two_svc_setup(maintenance_marker=True)
+        v2 = self.h.commit_and_push({"app/ver.txt": "2"})
+        self._jo82_simulate_half_activate(v1, v2, with_marker=True)
+        (self.h.runtime_root / "releases" / v2 / "app" / "activate_b_mode.txt").write_text("fail", encoding="utf-8")
+        r1 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=5))
+        self.assertEqual(r1["repos"][0]["status"], "ROLLED_BACK")
+        self.assertEqual((self.h.runtime_root / "current").resolve().name, v1)
+        self.assertEqual((self.h.runtime_root / "svc_a.ver").read_text().strip(), v1)
+        self.assertEqual((self.h.runtime_root / "svc_b.ver").read_text().strip(), v1)
+        restarts_after_r1 = (self.h.runtime_root / "restarts.log").read_text().splitlines()
+        r2 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=10))
+        self.assertEqual(r2["repos"][0]["status"], "BLOCKED_SHA")
+        self.assertEqual((self.h.runtime_root / "restarts.log").read_text().splitlines(), restarts_after_r1)
+        self.assertIn(v2, cd.load_state(self.h.cd_root / "state.json")["repos"]["qw2811569/demo"]["blocked_shas"])
+
+        # Manual symlink change with NO evidence -> STATE_MISMATCH, 0 restarts
+        self.api.telegram_calls.clear()
+        v3 = self.h.commit_and_push({"app/ver.txt": "3"})
+        v3_dir = self.h.runtime_root / "releases" / v3
+        shutil.copytree(self.h.runtime_root / "releases" / v1, v3_dir)
+        cd.atomic_symlink(v3_dir, self.h.runtime_root / "current")
+        restarts_before_manual = (self.h.runtime_root / "restarts.log").read_text().splitlines()
+        rm = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=15))
+        self.assertEqual(rm["repos"][0]["status"], "STATE_MISMATCH")
+        self.assertEqual((self.h.runtime_root / "restarts.log").read_text().splitlines(), restarts_before_manual)
+
+        # Interrupted v3 (with evidence) followed by pushed v4 -> reconciles v3 then deploys v4
+        cd.write_maintenance_marker(self.h.cd_root, "svc-main", v3, SAFE_NOW + timedelta(minutes=16), phase="activate", prev_sha=v1)
+        (self.h.runtime_root / "svc_a.ver").write_text(v3 + "\n", encoding="utf-8")
+        v4 = self.h.commit_and_push({"app/ver.txt": "4"})
+        rr1 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=20))
+        self.assertEqual(rr1["repos"][0]["status"], "RECONCILED")
+        self.assertEqual(rr1["repos"][0]["sha"], v3)
+        rr2 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=25))
+        self.assertEqual(rr2["repos"][0]["status"], "DEPLOYED")
+        self.assertEqual((self.h.runtime_root / "current").resolve().name, v4)
+
+    def test_jo82_rollback_interrupted_completes_rollback_and_healthcheck(self) -> None:
+        v1 = self._jo82_two_svc_setup(maintenance_marker=True)
+        v2 = self.h.commit_and_push({"app/ver.txt": "2", "app/health_mode.txt": "fail"})
+        v2_dir = self.h.runtime_root / "releases" / v2
+        shutil.copytree(self.h.runtime_root / "releases" / v1, v2_dir)
+        (self.h.runtime_root / "svc_a.ver").write_text(v1 + "\n", encoding="utf-8")
+        (self.h.runtime_root / "svc_b.ver").write_text(v2 + "\n", encoding="utf-8")
+        cd.write_maintenance_marker(self.h.cd_root, "svc-main", v2, SAFE_NOW, phase="rollback", prev_sha=v1, fail_reason="hc fail")
+        orphan_stg = self.h.cd_root / "staging" / f"svc-main-{v2[:12]}-cafebabe"
+        orphan_stg.mkdir(parents=True, exist_ok=True)
+        r1 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=5))
+        self.assertEqual(r1["repos"][0]["status"], "ROLLED_BACK")
+        self.assertEqual((self.h.runtime_root / "current").resolve().name, v1)
+        self.assertEqual((self.h.runtime_root / "svc_a.ver").read_text().strip(), v1)
+        self.assertEqual((self.h.runtime_root / "svc_b.ver").read_text().strip(), v1)
+        self.assertFalse((self.h.cd_root / "maintenance" / "svc-main.json").exists())
+        self.assertFalse(orphan_stg.exists())
+        self.assertIn(v2, cd.load_state(self.h.cd_root / "state.json")["repos"]["qw2811569/demo"]["blocked_shas"])
+        self.assertEqual(len(self.api.telegram_calls), 1)
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=10))["repos"][0]["status"], "BLOCKED_SHA")
+
+    def test_jo82_prepare_release_interrupted_cleans_unfinished_and_redeploys(self) -> None:
+        self._jo82_two_svc_setup(maintenance_marker=True)
+        v2 = self.h.commit_and_push({"app/ver.txt": "2"})
+        (self.h.runtime_root / "releases" / v2 / "app").mkdir(parents=True, exist_ok=True)
+        (self.h.runtime_root / "releases" / v2 / "app" / "ver.txt").write_text("partial", encoding="utf-8")
+        stg2 = self.h.cd_root / "staging" / f"svc-main-{v2[:12]}-1234abcd"
+        stg2.mkdir(parents=True, exist_ok=True)
+        r1 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=5))
+        self.assertEqual(r1["repos"][0]["status"], "DEPLOYED")
+        self.assertEqual((self.h.runtime_root / "current").resolve().name, v2)
+        self.assertFalse(stg2.exists())
+
+        # Finished release_dir + maintenance marker (killed right before activate) -> cleaned & deployed
+        v3 = self.h.commit_and_push({"app/ver.txt": "3"})
+        (self.h.runtime_root / "releases" / v3).mkdir(parents=True, exist_ok=True)
+        cd.write_maintenance_marker(self.h.cd_root, "svc-main", v3, SAFE_NOW + timedelta(minutes=6), phase="activate", prev_sha=v2)
+        r2 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=10))
+        self.assertEqual(r2["repos"][0]["status"], "DEPLOYED")
+        self.assertEqual((self.h.runtime_root / "current").resolve().name, v3)
+
+        # Unknown pre-existing release_dir with no staging/evidence -> still RELEASE_EXISTS_REFUSED
+        v4 = self.h.commit_and_push({"app/ver.txt": "4"})
+        (self.h.runtime_root / "releases" / v4).mkdir(parents=True, exist_ok=True)
+        r3 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=15))
+        self.assertEqual(r3["repos"][0]["status"], "RELEASE_EXISTS_REFUSED")
+
+    def test_jo82_recovery_respects_blackout_window_notifies_once_then_resumes(self) -> None:
+        v1 = self._jo82_two_svc_setup(maintenance_marker=True)
+        v2 = self.h.commit_and_push({"app/ver.txt": "2"})
+        self._jo82_simulate_half_activate(v1, v2, with_marker=True)
+        bw_now = datetime(2026, 12, 12, 15, 0, 0, tzinfo=timezone.utc)
+        after_bw = datetime(2026, 12, 12, 16, 25, 0, tzinfo=timezone.utc)
+        restarts_before = (self.h.runtime_root / "restarts.log").read_text().splitlines()
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=bw_now)["repos"][0]["status"], "WAIT_WINDOW")
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=bw_now + timedelta(minutes=5))["repos"][0]["status"], "WAIT_WINDOW")
+        self.assertEqual((self.h.runtime_root / "restarts.log").read_text().splitlines(), restarts_before)
+        self.assertEqual(len(self.api.telegram_calls), 1)
+        self.assertIn("禁止換版時段", self.api.telegram_calls[0]["payload"]["text"])
+        ra = cd.run_once(self.h.registry, now_utc=after_bw)
+        self.assertEqual(ra["repos"][0]["status"], "RECONCILED")
+        self.assertEqual((self.h.runtime_root / "svc_b.ver").read_text().strip(), v2)
+
+        # Rollback recovery inside blackout window
+        self.api.telegram_calls.clear()
+        v3 = self.h.commit_and_push({"app/ver.txt": "3", "app/health_mode.txt": "fail"})
+        (self.h.runtime_root / "svc_b.ver").write_text(v3 + "\n", encoding="utf-8")
+        cd.write_maintenance_marker(self.h.cd_root, "svc-main", v3, after_bw, phase="rollback", prev_sha=v2, fail_reason="hc fail")
+        restarts_before_rb = (self.h.runtime_root / "restarts.log").read_text().splitlines()
+        bw2 = datetime(2026, 12, 13, 15, 0, 0, tzinfo=timezone.utc)
+        after_bw2 = datetime(2026, 12, 13, 16, 25, 0, tzinfo=timezone.utc)
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=bw2)["repos"][0]["status"], "WAIT_WINDOW")
+        self.assertEqual(cd.run_once(self.h.registry, now_utc=bw2 + timedelta(minutes=5))["repos"][0]["status"], "WAIT_WINDOW")
+        self.assertEqual((self.h.runtime_root / "restarts.log").read_text().splitlines(), restarts_before_rb)
+        self.assertEqual(len(self.api.telegram_calls), 1)
+        rr = cd.run_once(self.h.registry, now_utc=after_bw2)
+        self.assertEqual(rr["repos"][0]["status"], "ROLLED_BACK")
+        self.assertEqual((self.h.runtime_root / "svc_b.ver").read_text().strip(), v2)
+
+    def test_jo82_mirror_init_interrupted_recovers(self) -> None:
+        mirror_dir = self.h.cd_root / "mirrors" / "qw2811569__demo.git"
+        mirror_dir.mkdir(parents=True, exist_ok=True)
+        self.assertFalse((mirror_dir / "HEAD").exists())
+        v1 = self.h.commit_and_push({"app/ver.txt": "1"}, contract=self.h.default_contract())
+        r1 = cd.run_once(self.h.registry, now_utc=SAFE_NOW)
+        self.assertEqual(r1["repos"][0]["status"], "DEPLOYED")
+        self.assertTrue((mirror_dir / "HEAD").is_file())
+        self.assertEqual((self.h.runtime_root / "current").resolve().name, v1)
+
+    def test_jo82_orphan_staging_cleaned_on_no_change(self) -> None:
+        v1 = self._jo82_two_svc_setup(maintenance_marker=True)
+        orphan = self.h.cd_root / "staging" / f"svc-main-{v1[:12]}-abcdef12"
+        orphan.mkdir(parents=True, exist_ok=True)
+        r1 = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=5))
+        self.assertEqual(r1["repos"][0]["status"], "NO_CHANGE")
+        self.assertFalse(orphan.exists())
+
 
 SHARD_ENV_VAR = "CD_PULLER_SHARD"
 _SHARD_RE = re.compile(r"^[1-9]\d*/[1-9]\d*$")
