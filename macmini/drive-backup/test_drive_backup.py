@@ -1620,7 +1620,7 @@ class DriveBackupTests(unittest.TestCase):
             with self.subTest(dest_list_timeout_sec=bad):
                 cfg = self._cfg([{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}], dest_list_timeout_sec=bad)
                 self.assertNotEqual(db.main(["--config", str(cfg), "--dry-run", "--now", SUN_OK]), 0)
-        cfg_ok = self._cfg([{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}], dest_list_timeout_sec=0.5)
+        cfg_ok = self._cfg([{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}], dest_list_timeout_sec=30.5)
         self.assertEqual(db.main(["--config", str(cfg_ok), "--dry-run", "--now", SUN_OK]), 0)
 
     def test_dest_list_hang_and_eintr_fallback_with_minimal_local_index(self):
@@ -1629,7 +1629,7 @@ class DriveBackupTests(unittest.TestCase):
             [{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}],
             keep_backups=1,
             notify_over_backups=1,
-            dest_list_timeout_sec=0.2,
+            dest_list_timeout_sec=30,
         )
         # Run 1 succeeds normally -> minimal single-record local index written with sha256
         with patch.object(db, "wait_uploaded", return_value=True):
@@ -1700,7 +1700,7 @@ class DriveBackupTests(unittest.TestCase):
         (self.src / "a.txt").write_text("payload", encoding="utf-8")
         self.receipt.parent.mkdir(parents=True, exist_ok=True)
         self.receipt.write_text(json.dumps({"tool": db.TOOL_NAME, "ok": False, "result": "failed"}), encoding="utf-8")
-        cfg = self._cfg([{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}], dest_list_timeout_sec=0.2)
+        cfg = self._cfg([{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}], dest_list_timeout_sec=30)
         with patch.object(db, "_list_dest_once", side_effect=InterruptedError(4, "eintr")), \
              patch.object(db, "build_tar", side_effect=AssertionError("must not package")):
             rc = db.main(["--config", str(cfg), "--now", "2026-12-27T09:00:00+08:00"])
@@ -1768,7 +1768,7 @@ class DriveBackupTests(unittest.TestCase):
 
     def test_dest_list_b3_zombie_wait_timeout_aborts_without_second_child(self):
         (self.src / "a.txt").write_text("payload", encoding="utf-8")
-        cfg = self._cfg([{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}], dest_list_timeout_sec=2.0)
+        cfg = self._cfg([{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}], dest_list_timeout_sec=30)
         with patch.object(db, "wait_uploaded", return_value=True):
             self.assertEqual(db.main(["--config", str(cfg), "--now", "2026-12-20T09:00:00+08:00"]), 0)
 
@@ -1811,7 +1811,7 @@ class DriveBackupTests(unittest.TestCase):
             [{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}],
             keep_backups=1,
             notify_over_backups=1,
-            dest_list_timeout_sec=2,
+            dest_list_timeout_sec=30,
         )
         with patch.object(db, "wait_uploaded", return_value=True):
             self.assertEqual(db.main(["--config", str(cfg), "--now", "2026-12-20T09:00:00+08:00"]), 0)
@@ -1903,7 +1903,7 @@ class DriveBackupTests(unittest.TestCase):
             [{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}],
             keep_backups=2,
             notify_over_backups=1,
-            dest_list_timeout_sec=2,
+            dest_list_timeout_sec=30,
         )
         # (a) zombie worker -> wait(timeout<=5), PID warning, no further list, ok=True, lock free
         wait_timeouts = []
@@ -1962,15 +1962,15 @@ class DriveBackupTests(unittest.TestCase):
 
         # (b) timeout / bad json / non-zero exit
         cases = [
-            ("timeout", lambda argv, *a, **kw: real_popen([sys.executable, "-c", "import time; time.sleep(5)"], *a, **kw)),
-            ("bad_json", lambda argv, *a, **kw: real_popen([sys.executable, "-c", "print('not-json')"], *a, **kw)),
-            ("nonzero", lambda argv, *a, **kw: real_popen([sys.executable, "-c", "import sys; sys.exit(2)"], *a, **kw)),
+            ("timeout", 0.2, lambda argv, *a, **kw: real_popen([sys.executable, "-c", "import time; time.sleep(5)"], *a, **kw)),
+            ("bad_json", 30, lambda argv, *a, **kw: real_popen([sys.executable, "-c", "print('not-json')"], *a, **kw)),
+            ("nonzero", 30, lambda argv, *a, **kw: real_popen([sys.executable, "-c", "import sys; sys.exit(2)"], *a, **kw)),
         ]
-        for label, factory in cases:
+        for label, worker_to, factory in cases:
             with self.subTest(label=label):
                 warnings = []
-                with patch.object(db, "PRUNE_WORKER_TIMEOUT", 0.2), patch.object(db.subprocess, "Popen", side_effect=factory):
-                    p, c, o, bc, failed = db._run_prune_worker(self.dest, 2, "2026-12-27-090000", ["p"], 2.0, warnings)
+                with patch.object(db, "PRUNE_WORKER_TIMEOUT", worker_to), patch.object(db.subprocess, "Popen", side_effect=factory):
+                    p, c, o, bc, failed = db._run_prune_worker(self.dest, 2, "2026-12-27-090000", ["p"], 30.0, warnings)
                 self.assertTrue(failed)
                 self.assertEqual((p, c, o, bc), ([], [], [], None))
                 self.assertTrue(any("這次沒清舊份" in w for w in warnings))
@@ -2129,12 +2129,12 @@ class DriveBackupTests(unittest.TestCase):
             "packages": [{"name": "p", "file_count": 1, "size": 100, "source_bytes": 100}],
         }), encoding="utf-8")
         with patch.object(db, "_baseline_worker_argv", side_effect=AssertionError("must not call cloud worker when last.json valid")):
-            prev, reason, lf = db._resolve_shrink_baseline(self.receipt, self.dest, ["p"], local_index=None, cloud_ok=True, timeout_sec=2)
+            prev, reason, lf = db._resolve_shrink_baseline(self.receipt, self.dest, ["p"], local_index=None, cloud_ok=True, timeout_sec=30)
         self.assertEqual((reason, lf), (None, False))
         self.assertEqual(prev["p"]["source_bytes"], 100)
         self.receipt.write_text(json.dumps({"tool": db.TOOL_NAME, "ok": True, "package_names": ["p"], "packages": []}), encoding="utf-8")
         # Empty packages=[] falls through to cloud worker -> finds corrupt 2026-12-20-090000 -> uncertain!
-        prev2, reason2, _ = db._resolve_shrink_baseline(self.receipt, self.dest, ["p"], local_index=None, cloud_ok=True, timeout_sec=5)
+        prev2, reason2, _ = db._resolve_shrink_baseline(self.receipt, self.dest, ["p"], local_index=None, cloud_ok=True, timeout_sec=30)
         self.assertEqual(prev2, {})
         self.assertIsNotNone(reason2)
 
@@ -2158,17 +2158,25 @@ class DriveBackupTests(unittest.TestCase):
 
         # 5) Baseline worker timeout refuses before packaging and sets backup_count=None, over_limit=None
         real_popen = db.subprocess.Popen
+        orig_run_bounded = db._run_bounded
+        baseline_called = {"n": 0}
 
         def slow_baseline(argv, *args, **kwargs):
             if "--baseline-worker" in argv:
+                baseline_called["n"] += 1
                 return real_popen([sys.executable, "-c", "import time; time.sleep(5)"], *args, **kwargs)
             return real_popen(argv, *args, **kwargs)
 
-        cfg_to = self._cfg([{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}], dest_list_timeout_sec=0.2)
+        def short_baseline_timeout(argv, timeout_sec, label, **kwargs):
+            return orig_run_bounded(argv, 0.2 if label == "查詢雲端基準" else timeout_sec, label, **kwargs)
+
+        cfg_to = self._cfg([{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}], dest_list_timeout_sec=30)
         with patch.object(db.subprocess, "Popen", side_effect=slow_baseline), \
+             patch.object(db, "_run_bounded", side_effect=short_baseline_timeout), \
              patch.object(db, "build_tar", side_effect=AssertionError("must not package")):
             rc_to = db.main(["--config", str(cfg_to), "--now", "2026-12-22T09:00:00+08:00"])
         self.assertEqual(rc_to, 1)
+        self.assertEqual(baseline_called["n"], 1)
         rec_to = json.loads(self.receipt.read_text(encoding="utf-8"))
         self.assertIn("--accept-shrink p", rec_to["packages"][0]["error"])
         self.assertIsNone(rec_to["backup_count"])
