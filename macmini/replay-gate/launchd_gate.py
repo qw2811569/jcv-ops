@@ -216,7 +216,7 @@ def _interpreter_sha256(paths):
 
 
 def _find_prog_idx(argv, interp_idx):
-    name = Path(argv[interp_idx]).name
+    name = Path(argv[interp_idx]).name.lower()
     if not INTERP_RE.match(name):
         return interp_idx
     i = interp_idx + 1
@@ -226,14 +226,15 @@ def _find_prog_idx(argv, interp_idx):
             if i + 1 < len(argv):
                 return i + 1
             break
-        if tok in ("-W", "-X", "-o"):
+        # Perl bundles switches (e.g. -wne). Its -W and -X take no operand.
+        if name == "perl" and re.match(r"-[0-9aAcCdDfFgHlnpsStTuUvVwWX]*[eE]", tok):
+            raise GateStop("BAD_PLIST", "Perl 使用行內程式，無法對應程式檔。")
+        if name != "perl" and tok in ("-W", "-X", "-o"):
             i += 2
             continue
         if tok in ("-c", "-m"):
             raise GateStop("BAD_PLIST", "ProgramArguments 使用 -c/-m，無法對應程式檔。")
-        if (name.lower() == "perl" and tok.startswith(("-e", "-E"))) or (
-            interp_idx and name.lower() in ("node", "ruby") and tok.startswith("-e")
-        ):
+        if interp_idx and name in ("node", "ruby") and tok.startswith("-e"):
             raise GateStop("BAD_PLIST", "直譯器使用行內程式，無法對應程式檔。")
         if tok.startswith("-"):
             i += 1
@@ -287,6 +288,9 @@ def _load_plist(path):
             "BAD_PLIST",
             "程式檔路徑必須是絕對路徑（以 / 開頭），請修改 plist 的 ProgramArguments。",
         )
+    # Without "or die", Perl can exit zero even if exec failed.
+    if interp_idx and not os.access(argv[interp_idx], os.X_OK):
+        raise GateStop("INTERPRETER_MISSING", "找不到或無法執行內層直譯器：{}".format(argv[interp_idx]))
     interpreters = [argv[0], argv[interp_idx]] if interp_idx else [argv[0]]
     return doc, label, argv, env, wd, interpreters, prog_idx
 

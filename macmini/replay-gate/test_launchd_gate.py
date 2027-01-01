@@ -259,6 +259,7 @@ def write_executable(path: Path, content: str) -> Path:
 
 class LaunchdGateTest(unittest.TestCase):
     def setUp(self):
+        self.gate_setup = ""
         tmp = tempfile.TemporaryDirectory(prefix="jo71-launchd-gate-")
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
@@ -344,8 +345,16 @@ class LaunchdGateTest(unittest.TestCase):
         return doc
 
     def run_gate(self, *args):
+        entry = [str(SCRIPT)]
+        if self.gate_setup:
+            # Simulate changes to the system Perl only in the gate process.
+            code = (
+                "import sys\nsys.path.insert(0, sys.argv[1])\nimport launchd_gate as gate\n"
+                + self.gate_setup + "\nsys.exit(gate.main(sys.argv[2:]))"
+            )
+            entry = ["-c", code, str(HERE)]
         return subprocess.run(
-            [sys.executable, "-I", "-B", str(SCRIPT)] + list(args),
+            [sys.executable, "-I", "-B"] + entry + list(args),
             capture_output=True,
             text=True,
             timeout=30,
@@ -475,22 +484,35 @@ class LaunchdGateTest(unittest.TestCase):
         self.assertEqual(self.stop_code(self.run_check()), "INTERPRETER_CHANGED")
         self.make_interp(self.interp, "interp-a")
         self.assertEqual(self.run_check().returncode, 0)
-        # Simulate a different system perl without touching /usr/bin/perl.
-        code = """
-import sys
-sys.path.insert(0, sys.argv[1])
-import launchd_gate as gate
+        self.gate_setup = """
 sha = gate._sha256_file
 gate._sha256_file = lambda path, *a: (
     '0' * 64 if path == '/usr/bin/perl' else sha(path, *a))
-sys.exit(gate.main(sys.argv[2:]))
 """
-        chk = subprocess.run(
-            [sys.executable, "-I", "-B", "-c", code, str(HERE), "check",
-             "--plist", str(self.plist), "--receipts", str(self.receipts)],
-            capture_output=True, text=True, timeout=30,
-        )
-        self.assertEqual(self.stop_code(chk), "INTERPRETER_CHANGED")
+        self.assertEqual(self.stop_code(self.run_check()), "INTERPRETER_CHANGED")
+
+    def test_perl_timeout_requires_executable_interpreter(self):
+        args = ["/usr/bin/perl", "-e", "alarm 60; exec @ARGV", str(self.interp), str(self.prog)]
+        self.write_plist(self.plist, prog_args=args)
+        self.interp.chmod(0o644)
+        for proc in (self.run_try(), self.run_check()):
+            self.assertEqual(self.stop_code(proc), "INTERPRETER_MISSING")
+        self.assertFalse(self.ctl_state.exists())
+
+    def test_perl_timeout_inner_perl_warning_flags(self):
+        job = self.root / "job.pl"
+        data = self.root / "input.csv"
+        data.write_text("input\n")
+        for flag in ("-W", "-X"):
+            with self.subTest(flag=flag):
+                args = ["/usr/bin/perl", "-e", "alarm 60; exec @ARGV", "--",
+                        "/usr/bin/perl", flag, str(job), str(data)]
+                self.write_plist(self.plist, prog_args=args)
+                job.write_text('print "original";\n')
+                proc = self.run_try()
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                job.write_text('print "changed";\n')
+                self.assertEqual(self.stop_code(self.run_check()), "PROGRAM_CHANGED")
 
     def test_perl_timeout_override_replaces_only_program(self):
         prefix = ["/usr/bin/perl", "-e", "alarm 60; exec @ARGV", "--", str(self.interp), "-I"]
@@ -509,8 +531,13 @@ sys.exit(gate.main(sys.argv[2:]))
         self.interp.symlink_to(real)
         args = ["/usr/bin/perl", "-e", "alarm 60; exec @ARGV", str(self.interp), str(self.prog)]
         self.write_plist(self.plist, prog_args=args)
+        self.gate_setup = """
+realpath = gate.os.path.realpath
+gate.os.path.realpath = lambda path: (
+    '/usr/bin/perl-runtime' if path == '/usr/bin/perl' else realpath(path))
+"""
         denied = ["System Policy: {}(42) deny(1) file-read-data /tmp/x".format(name)
-                  for name in ("perl", real.name)]
+                  for name in ("perl", "perl-runtime", real.name)]
         self.set_log_cfg("ok", denied)
         proc = self.run_try()
         self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
@@ -531,6 +558,9 @@ sys.exit(gate.main(sys.argv[2:]))
             prefix + [str(self.prog), str(self.prog)],
             prefix + ["--", str(self.interp), "-c", str(self.prog)],
             prefix + [str(self.interp), "relative.py"],
+            prefix + ["/usr/bin/perl", '-weprint "ok"', str(self.prog)],
+            ["/usr/bin/perl", "-wE", str(self.prog)],
+            ["/usr/bin/perl", "-W", "-e", str(self.prog)],
             prefix + prefix + target,
         ):
             with self.subTest(args=args):
