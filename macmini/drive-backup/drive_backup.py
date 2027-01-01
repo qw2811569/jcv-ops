@@ -237,10 +237,8 @@ def _inspect_local_index(index_path: Path, dest: Path) -> tuple[str, dict | None
         return "io_error", None, f"本機清單讀取失敗，已當成沒有：{type(exc).__name__}: {exc}"
     except ValueError as exc:
         return "corrupt", None, f"本機清單讀取失敗，已當成沒有：{type(exc).__name__}: {exc}"
-    if not isinstance(data, dict) or data.get("tool") != TOOL_NAME or data.get("version") != 4:
+    if not isinstance(data, dict) or data.get("tool") != TOOL_NAME or data.get("version") != 4 or not (isinstance(data.get("destination"), str) and data["destination"]):
         return "corrupt", None, "本機清單格式不符，已當成沒有"
-    if data.get("destination") != os.path.realpath(str(dest)):
-        return "corrupt", None, "本機清單目的地不符，已當成沒有"
     src, pnames, pkgs = data.get("source"), data.get("package_names"), data.get("packages")
     if not _valid_pkg_names(pnames):
         return "corrupt", None, bad
@@ -254,6 +252,8 @@ def _inspect_local_index(index_path: Path, dest: Path) -> tuple[str, dict | None
             return "corrupt", None, bad
     else:
         return "corrupt", None, bad
+    if data["destination"] != os.path.realpath(str(dest)):
+        return "other_dest", None, "本機清單目的地不符，已當成沒有"
     return "ok", data, None
 def _load_local_index(index_path: Path, dest: Path) -> tuple[dict | None, str | None]:
     _, data, warn = _inspect_local_index(index_path, dest)
@@ -265,7 +265,7 @@ def _sync_local_index_from_receipt(rec_path: Path, dest: Path) -> tuple[dict | N
     rec_rid = last_ok_rec.get("run_id") if last_ok_rec is not None else None
     rec_rid_ok = isinstance(rec_rid, str) and bool(RUN_DIR_RE.fullmatch(rec_rid))
     need_sync = False
-    if last_ok_rec is not None and idx_state != "io_error":
+    if last_ok_rec is not None and idx_state not in ("io_error", "other_dest"):
         if idx_state in ("missing", "corrupt"):
             need_sync = True
         else:

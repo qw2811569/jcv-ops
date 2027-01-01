@@ -2586,6 +2586,36 @@ class DriveBackupTests(unittest.TestCase):
         self.assertIn("shrunk", json.loads(self.receipt.read_text(encoding="utf-8"))["packages"][0]["error"])
         self.assertEqual(idx_path.read_text(encoding="utf-8"), before_idx)
 
+    def test_r8_wrong_destination_keeps_valid_index_intact_and_restored_cfg_succeeds(self):
+        # Exact case == 2 repro from B-review-r8: wrong destination must NOT overwrite valid index
+        cfg = self._cfg([{"name": "p", "base": str(self.src), "paths": ["x"], "exclude": []}], keep_backups=None)
+        idx_path = db._local_index_path(self.receipt)
+        (self.src / "x").write_bytes(b"A" * 100)
+        with patch.object(db, "wait_uploaded", return_value=True):
+            self.assertEqual(db.main(["--config", str(cfg), "--now", "2027-01-03T09:00"]), 0)
+            before_idx = idx_path.read_text(encoding="utf-8")
+
+            orig_cfg = cfg.read_text(encoding="utf-8")
+            cfg.write_text(json.dumps({**json.loads(orig_cfg), "destination": str(self.root / "missing")}), encoding="utf-8")
+            self.assertEqual(db.main(["--config", str(cfg), "--now", "2027-01-04T09:00"]), 1)
+            self.assertEqual(json.loads(self.receipt.read_text(encoding="utf-8"))["result"], "preflight_failed")
+            self.assertEqual(idx_path.read_text(encoding="utf-8"), before_idx)
+
+            # Restoring cfg while cloud listing times out MUST succeed using preserved index
+            cfg.write_text(orig_cfg, encoding="utf-8")
+            with patch.object(db, "_list_dest_once", side_effect=TimeoutError()):
+                self.assertEqual(db.main(["--config", str(cfg), "--now", "2027-01-05T09:00"]), 0)
+            idx5 = json.loads(idx_path.read_text(encoding="utf-8"))
+            self.assertEqual((idx5["version"], idx5["source"], idx5["run_id"]), (4, "run", "2027-01-05-090000"))
+
+            # Switching to a real new destination succeeds and only then replaces index destination
+            other_dest = self.root / "other-dest"
+            other_dest.mkdir()
+            cfg.write_text(json.dumps({**json.loads(orig_cfg), "destination": str(other_dest)}), encoding="utf-8")
+            self.assertEqual(db.main(["--config", str(cfg), "--now", "2027-01-06T09:00"]), 0)
+            idx6 = json.loads(idx_path.read_text(encoding="utf-8"))
+            self.assertEqual((idx6["destination"], idx6["run_id"]), (os.path.realpath(str(other_dest)), "2027-01-06-090000"))
+
 
 if __name__ == "__main__":
     unittest.main()
