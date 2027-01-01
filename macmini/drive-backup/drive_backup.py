@@ -10,6 +10,7 @@ BUNDLE_CREATE_TIMEOUT, BUNDLE_VERIFY_TIMEOUT, DEST_LIST_TIMEOUT, DEST_LIST_KILL_
 UPLOAD_XATTR_TIMEOUT, UPLOAD_FP_TIMEOUT, PRUNE_WORKER_TIMEOUT = 10, 15, 600
 SCRIPT_REALPATH = os.path.realpath(__file__)
 _UNSET = object()
+BASELINE_SOURCES = ("local_index", "last_receipt", "cloud_receipt", "accept_shrink")
 _ACTIVE_RUN: dict | None = None
 _LIST_CODE = (
     "import json, os, re, stat, sys\n"
@@ -207,13 +208,17 @@ def _valid_pkg_metrics(p: object, *, require_sha: bool) -> bool:
         if not _is_nonneg_int(f.get("size")) or not (isinstance(f.get("sha256"), str) and HEX64_RE.fullmatch(f["sha256"])):
             return False
     return True
-def _valid_index_entry(entry: object) -> bool:
+def _valid_index_entry(entry: object, *, allow_baseline_only: bool = False) -> bool:
     if not isinstance(entry, dict):
         return False
     pnames, pkgs = entry.get("package_names"), entry.get("packages")
-    if not (isinstance(entry.get("run_id"), str) and RUN_DIR_RE.fullmatch(entry["run_id"])) or not (isinstance(entry.get("finished_at"), str) and entry["finished_at"]):
-        return False
     if not (isinstance(pnames, list) and pnames and all(isinstance(n, str) and n for n in pnames) and len(set(pnames)) == len(pnames)):
+        return False
+    if allow_baseline_only and entry.get("source") in BASELINE_SOURCES:
+        if not (isinstance(pkgs, list) and len(pkgs) == len(pnames) and all(_valid_pkg_metrics(p, require_sha=False) for p in pkgs)):
+            return False
+        return {p["name"] for p in pkgs} == set(pnames)
+    if not (isinstance(entry.get("run_id"), str) and RUN_DIR_RE.fullmatch(entry["run_id"])) or not (isinstance(entry.get("finished_at"), str) and entry["finished_at"]):
         return False
     if not (isinstance(pkgs, list) and len(pkgs) == len(pnames) and all(_valid_pkg_metrics(p, require_sha=True) for p in pkgs)):
         return False
@@ -230,13 +235,27 @@ def _load_local_index(index_path: Path, dest: Path) -> tuple[dict | None, str | 
         if data.get("destination") != os.path.realpath(str(dest)):
             return None, "本機清單目的地不符，已當成沒有"
         conf, pend = data.get("confirmed"), data.get("pending")
-        if (conf is not None and not _valid_index_entry(conf)) or (pend is not None and not _valid_index_entry(pend)):
+        if (pend is not None and not _valid_index_entry(pend)) or (conf is not None and not _valid_index_entry(conf, allow_baseline_only=(pend is not None))):
             return None, "本機清單內容損毀，已當成沒有"
         if conf is None and pend is None:
             return None, "本機清單內容損毀，已當成沒有"
         return data, None
     except (OSError, ValueError) as exc:
         return None, f"本機清單讀取失敗，已當成沒有：{type(exc).__name__}: {exc}"
+def _build_carry_confirmed(prev_pkgs: dict[str, dict], baseline_source: str | None, pkg_names: list[str], pending_entry: dict, accept_shrink: set[str]) -> dict | None:
+    pend_map = {p["name"]: p for p in pending_entry["packages"]}
+    out_pkgs, used_prev = [], False
+    for name in pkg_names:
+        if name in accept_shrink:
+            src_p = pend_map[name]
+        elif name in prev_pkgs:
+            src_p, used_prev = prev_pkgs[name], True
+        else:
+            return None
+        sb = src_p["source_bytes"] if _is_nonneg_int(src_p.get("source_bytes")) else int(src_p.get("size") or 0)
+        out_pkgs.append({"name": name, "file_count": int(src_p.get("file_count") or 0), "size": int(src_p.get("size") or 0), "source_bytes": sb})
+    src_label = (baseline_source or "accept_shrink") if used_prev else "accept_shrink"
+    return {"source": src_label, "package_names": list(pkg_names), "packages": out_pkgs}
 def _build_index_entry(run_id: str, finished_at: str, pkg_names: list[str], results: list[dict], file_shas: dict[str, dict[str, str]]) -> dict:
     pkgs = []
     for p in results:
@@ -287,16 +306,17 @@ def max_file_bytes(pkg: dict) -> int | None:
 def is_blackout(now: datetime) -> bool:
     local = now.astimezone(TAIPEI)
     return local.weekday() in (2, 4) and 13 <= local.hour < 22
-def _write_json_atomic(path: Path, data: dict, *, create_parent: bool = True) -> None:
+def _write_bytes_atomic(path: Path, data: bytes, *, create_parent: bool = True) -> None:
     if create_parent:
         path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".part")
-    with tmp.open("w", encoding="utf-8") as handle:
-        json.dump(data, handle, ensure_ascii=False, indent=2)
-        handle.write("\n")
+    with tmp.open("wb") as handle:
+        handle.write(data)
         handle.flush()
         os.fsync(handle.fileno())
     os.replace(tmp, path)
+def _write_json_atomic(path: Path, data: dict, *, create_parent: bool = True) -> None:
+    _write_bytes_atomic(path, (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8"), create_parent=create_parent)
 def _copy_atomic(src: Path, dst_dir: Path) -> tuple[Path, int, str]:
     if not dst_dir.is_dir():
         raise FileNotFoundError(f"run destination disappeared: {dst_dir}")
@@ -638,48 +658,48 @@ def _baseline_worker_exec(dest: Path, pkg_names: list[str], expected_run_dirs: l
     if saw_same_bad:
         return {"status": "uncertain", "reason": "雲端既有備份不完整且找不到有效基準", "scanned": scanned}
     return {"status": "none", "scanned": scanned}
-def _resolve_shrink_baseline(rec_path: Path, dest: Path, pkg_names: list[str], *, local_index: dict | None, cloud_ok: bool, timeout_sec: float, warnings: list[str] | None = None, expected_run_dirs: list[str] | None = None) -> tuple[dict[str, dict], str | None, bool]:
+def _resolve_shrink_baseline(rec_path: Path, dest: Path, pkg_names: list[str], *, local_index: dict | None, cloud_ok: bool, timeout_sec: float, warnings: list[str] | None = None, expected_run_dirs: list[str] | None = None) -> tuple[dict[str, dict], str | None, bool, str | None]:
     target_set = set(pkg_names)
     idx_base = _index_baseline_for(local_index, target_set)
     if idx_base is not None:
-        return idx_base, None, False
+        return idx_base, None, False, "local_index"
     if os.path.lexists(rec_path):
         try:
             data = json.loads(rec_path.read_text(encoding="utf-8")) if stat.S_ISREG(rec_path.lstat().st_mode) else None
         except (OSError, ValueError):
-            return {}, "previous receipt is corrupt", False
+            return {}, "previous receipt is corrupt", False, None
         if not isinstance(data, dict) or data.get("tool") != TOOL_NAME or not isinstance(data.get("ok"), bool):
-            return {}, "previous receipt is corrupt", False
+            return {}, "previous receipt is corrupt", False, None
         if data.get("ok") is True and isinstance(data.get("packages"), list) and len(data["packages"]) == len(target_set) and set(data.get("package_names") or ()) == target_set and all(_valid_pkg_metrics(p, require_sha=False) for p in data["packages"]) and {p["name"] for p in data["packages"]} == target_set:
-            return {p["name"]: p for p in data["packages"]}, None, False
+            return {p["name"]: p for p in data["packages"]}, None, False, "last_receipt"
     if not cloud_ok or _kind_zombie("worker"):
-        return {}, "雲端資料夾列不出來且無可用的本機基準", False
+        return {}, "雲端資料夾列不出來且無可用的本機基準", False, None
     try:
         rc, out, err = _run_bounded(_baseline_worker_argv(dest, pkg_names, expected_run_dirs), timeout_sec, "查詢雲端基準")
     except _SubprocessZombieError as exc:
         _record_zombie("worker", exc, warnings)
-        return {}, f"雲端基準查詢子程序無法結束（PID {exc.pid}）", True
+        return {}, f"雲端基準查詢子程序無法結束（PID {exc.pid}）", True, None
     except (TimeoutError, OSError) as exc:
-        return {}, f"雲端既有備份無法確認（{exc}）", True
+        return {}, f"雲端既有備份無法確認（{exc}）", True, None
     if rc != 0:
-        return {}, "雲端既有備份收據無法確認，且無可用的本機基準", True
+        return {}, "雲端既有備份收據無法確認，且無可用的本機基準", True, None
     try:
         res = json.loads(out)
     except ValueError:
-        return {}, "雲端基準查詢子程序輸出無效", True
+        return {}, "雲端基準查詢子程序輸出無效", True, None
     if not isinstance(res, dict):
-        return {}, "雲端基準查詢子程序輸出無效", True
+        return {}, "雲端基準查詢子程序輸出無效", True, None
     status = res.get("status")
     if status == "found":
         pkgs = res.get("packages")
         if isinstance(pkgs, dict) and set(pkgs) == target_set and all(_valid_pkg_metrics(v, require_sha=False) for v in pkgs.values()):
-            return pkgs, None, False
-        return {}, "雲端基準查詢子程序輸出無效", True
+            return pkgs, None, False, "cloud_receipt"
+        return {}, "雲端基準查詢子程序輸出無效", True, None
     if status == "none":
-        return {}, None, False
+        return {}, None, False, None
     if status == "uncertain":
-        return {}, str(res.get("reason") or "雲端有既有備份但收據無法讀取，且無可用的本機基準"), False
-    return {}, "雲端基準查詢子程序輸出無效", True
+        return {}, str(res.get("reason") or "雲端有既有備份但收據無法讀取，且無可用的本機基準"), False, None
+    return {}, "雲端基準查詢子程序輸出無效", True, None
 def _check_shrink(pkg_name: str, info: dict, prev: dict | None, accept_shrink: set[str], unverifiable_reason: str | None, shrink_check: str | None = None) -> None:
     if pkg_name in accept_shrink:
         return
@@ -971,7 +991,7 @@ def _execute_run(cfg: dict, now: datetime, rec_path: Path, accept_shrink: set[st
         if cloud_entries is not None:
             stale_marked = _mark_stale_running_failed(dest, dest_entries=cloud_entries, timeout_sec=list_timeout)
         initial_run_dirs = sorted(name for name, is_dir, _ in cloud_entries if RUN_DIR_RE.fullmatch(name) and is_dir) if cloud_entries is not None else None
-        prev_pkgs, unverifiable_reason, base_list_failed = _resolve_shrink_baseline(rec_path, dest, pkg_names, local_index=local_index, cloud_ok=(cloud_entries is not None), timeout_sec=list_timeout, warnings=warnings, expected_run_dirs=initial_run_dirs)
+        prev_pkgs, unverifiable_reason, base_list_failed, baseline_source = _resolve_shrink_baseline(rec_path, dest, pkg_names, local_index=local_index, cloud_ok=(cloud_entries is not None), timeout_sec=list_timeout, warnings=warnings, expected_run_dirs=initial_run_dirs)
         if base_list_failed:
             any_list_failed = True
         stage, running_dir, final_dir = stage_root / run_id, dest / f"{run_id}-RUNNING", dest / run_id
@@ -1031,8 +1051,8 @@ def _execute_run(cfg: dict, now: datetime, rec_path: Path, accept_shrink: set[st
                     results.append({"name": pkg["name"], "file_count": 0, "size": 0, "source_bytes": 0, "sha256": None, "files": [], "uploaded": False, "ok": False, "elapsed_sec": round(time.monotonic() - pt0, 2), "excluded_count": 0, "skipped_large": [], "skipped_secrets": [], "vanished": [], "not_scanned": 0, "error": f"{type(exc).__name__}: {exc}"})
             shutil.rmtree(stage, ignore_errors=True)
         finished_iso = datetime.now(TAIPEI).isoformat()
+        pending_entry, wrote_pending, prev_index_bytes = None, False, None
         if all_ok:
-            pending_entry = None
             try:
                 rec_in_run = running_dir / "backup-receipt.json"
                 _write_json_atomic(rec_in_run, {"tool": TOOL_NAME, "ok": True, "run_id": run_id, "package_names": pkg_names, "started_at": started_iso, "finished_at": finished_iso, "packages": results}, create_parent=False)
@@ -1040,9 +1060,14 @@ def _execute_run(cfg: dict, now: datetime, rec_path: Path, accept_shrink: set[st
                     raise RuntimeError("backup-receipt.json upload confirmation timed out")
                 if os.path.lexists(final_dir):
                     raise FileExistsError(f"final backup directory already exists: {final_dir}")
+                try:
+                    prev_index_bytes = index_path.read_bytes() if (os.path.lexists(index_path) and stat.S_ISREG(index_path.lstat().st_mode)) else None
+                except OSError:
+                    prev_index_bytes = None
                 pending_entry = _build_index_entry(run_id, finished_iso, pkg_names, results, file_shas)
-                prev_confirmed = local_index.get("confirmed") if isinstance(local_index, dict) else None
-                _write_local_index_state(index_path, dest, prev_confirmed, pending_entry)
+                carry_confirmed = _build_carry_confirmed(prev_pkgs, baseline_source, pkg_names, pending_entry, accept_shrink)
+                _write_local_index_state(index_path, dest, carry_confirmed, pending_entry)
+                wrote_pending = True
                 os.rename(running_dir, final_dir)
                 renamed_to_final = True
                 final_run_dir = run_id
@@ -1089,12 +1114,42 @@ def _execute_run(cfg: dict, now: datetime, rec_path: Path, accept_shrink: set[st
                 top_error = f"{list_error}; {top_error}"
             elif not top_error:
                 top_error = list_error
-        for candidate in ((running_dir, final_dir) if renamed_to_final else (running_dir,)):
-            if os.path.lexists(candidate):
+        confirmed_no_final = False
+        if renamed_to_final:
+            if os.path.lexists(final_dir):
                 try:
-                    final_run_dir = _rename_failed_dir(dest, candidate, run_id)
+                    final_run_dir = _rename_failed_dir(dest, final_dir, run_id)
+                    confirmed_no_final = True
                 except OSError:
                     pass
+            if os.path.lexists(running_dir):
+                try:
+                    _rename_failed_dir(dest, running_dir, run_id)
+                except OSError:
+                    pass
+        else:
+            moved_running = not os.path.lexists(running_dir)
+            if os.path.lexists(running_dir):
+                try:
+                    final_run_dir = _rename_failed_dir(dest, running_dir, run_id)
+                    moved_running = True
+                except OSError:
+                    pass
+            if moved_running:
+                try:
+                    os.lstat(final_dir)
+                except FileNotFoundError:
+                    confirmed_no_final = True
+                except OSError:
+                    pass
+        if wrote_pending and confirmed_no_final:
+            try:
+                if prev_index_bytes is not None:
+                    _write_bytes_atomic(index_path, prev_index_bytes)
+                else:
+                    index_path.unlink(missing_ok=True)
+            except OSError as exc:
+                warnings.append(f"本機清單復原失敗：{type(exc).__name__}: {exc}")
         summary = {"tool": TOOL_NAME, "ok": False, "result": "failed", "run_id": run_id, "run_dir": final_run_dir, "started_at": started_iso, "finished_at": datetime.now(TAIPEI).isoformat(), "elapsed_sec": round(time.monotonic() - t0, 2), "package_names": pkg_names, "packages": results, "pruned": pruned, "cleaned_failed": cleaned_failed, "other_sets": other_sets, "warnings": warnings, "stale_running_marked": stale_marked, "backup_count": None, "over_limit": None}
         if has_notify:
             summary["notify_over_backups"] = notify_limit

@@ -1229,8 +1229,9 @@ def case_kill_after_rename_before_confirmed_blocks_shrink() -> dict:
         if not hit_out.is_file():
             errs.append("kill hit marker missing")
         idx_mid = json.loads(fx["index"].read_text(encoding="utf-8")) if fx["index"].is_file() else {}
-        if (idx_mid.get("confirmed") or {}).get("run_id") != "2026-12-20-090000":
-            errs.append(f"unexpected confirmed slot after kill: {idx_mid.get('confirmed')}")
+        conf_mid = idx_mid.get("confirmed") or {}
+        if conf_mid.get("source") != "local_index" or not any(p.get("name") == "data-pkg" and p.get("source_bytes", 0) < 1000 for p in conf_mid.get("packages") or []):
+            errs.append(f"unexpected confirmed slot after kill: {conf_mid}")
         if (idx_mid.get("pending") or {}).get("run_id") != BASE_RUN_ID:
             errs.append(f"unexpected pending slot after kill: {idx_mid.get('pending')}")
         # Shrink source back to 100B -> MUST be blocked by pending (5000B)
