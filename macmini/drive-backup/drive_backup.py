@@ -212,10 +212,11 @@ def _valid_pkg_names(pnames: object) -> bool:
 def _valid_pkg_list(pnames: list[str], pkgs: object, *, require_sha: bool) -> bool:
     return isinstance(pkgs, list) and len(pkgs) == len(pnames) and all(_valid_pkg_metrics(p, require_sha=require_sha) for p in pkgs) and {p["name"] for p in pkgs} == set(pnames)
 def _read_valid_last_receipt(rec_path: Path) -> tuple[dict | None, bool]:
-    if not os.path.lexists(rec_path):
-        return None, False
     try:
-        data = json.loads(rec_path.read_text(encoding="utf-8")) if stat.S_ISREG(rec_path.lstat().st_mode) else None
+        st = rec_path.lstat()
+        data = json.loads(rec_path.read_text(encoding="utf-8")) if stat.S_ISREG(st.st_mode) else None
+    except FileNotFoundError:
+        return None, False
     except (OSError, ValueError):
         return None, True
     if not isinstance(data, dict) or data.get("tool") != TOOL_NAME or not isinstance(data.get("ok"), bool):
@@ -223,33 +224,66 @@ def _read_valid_last_receipt(rec_path: Path) -> tuple[dict | None, bool]:
     if data.get("ok") is True and _valid_pkg_names(data.get("package_names")) and _valid_pkg_list(data["package_names"], data.get("packages"), require_sha=False):
         return data, False
     return None, False
-def _load_local_index(index_path: Path, dest: Path) -> tuple[dict | None, str | None]:
-    if not os.path.lexists(index_path):
-        return None, None
+def _inspect_local_index(index_path: Path, dest: Path) -> tuple[str, dict | None, str | None]:
+    bad = "本機清單內容損毀，已當成沒有"
     try:
-        if not stat.S_ISREG(index_path.lstat().st_mode):
-            return None, "本機清單不是一般檔案，已當成沒有"
+        st = index_path.lstat()
+        if not stat.S_ISREG(st.st_mode):
+            return "corrupt", None, "本機清單不是一般檔案，已當成沒有"
         data = json.loads(index_path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict) or data.get("tool") != TOOL_NAME or data.get("version") != 4:
-            return None, "本機清單格式不符，已當成沒有"
-        if data.get("destination") != os.path.realpath(str(dest)):
-            return None, "本機清單目的地不符，已當成沒有"
-        src, pnames, pkgs = data.get("source"), data.get("package_names"), data.get("packages")
-        if not _valid_pkg_names(pnames):
-            return None, "本機清單內容損毀，已當成沒有"
-        if src == "run":
-            if not (isinstance(data.get("run_id"), str) and RUN_DIR_RE.fullmatch(data["run_id"])) or not (isinstance(data.get("finished_at"), str) and data["finished_at"]):
-                return None, "本機清單內容損毀，已當成沒有"
-            if not _valid_pkg_list(pnames, pkgs, require_sha=True):
-                return None, "本機清單內容損毀，已當成沒有"
-        elif src == "last_receipt":
-            if not _valid_pkg_list(pnames, pkgs, require_sha=False):
-                return None, "本機清單內容損毀，已當成沒有"
+    except FileNotFoundError:
+        return "missing", None, None
+    except OSError as exc:
+        return "io_error", None, f"本機清單讀取失敗，已當成沒有：{type(exc).__name__}: {exc}"
+    except ValueError as exc:
+        return "corrupt", None, f"本機清單讀取失敗，已當成沒有：{type(exc).__name__}: {exc}"
+    if not isinstance(data, dict) or data.get("tool") != TOOL_NAME or data.get("version") != 4:
+        return "corrupt", None, "本機清單格式不符，已當成沒有"
+    if data.get("destination") != os.path.realpath(str(dest)):
+        return "corrupt", None, "本機清單目的地不符，已當成沒有"
+    src, pnames, pkgs = data.get("source"), data.get("package_names"), data.get("packages")
+    if not _valid_pkg_names(pnames):
+        return "corrupt", None, bad
+    if src == "run":
+        rid_ok = isinstance(data.get("run_id"), str) and bool(RUN_DIR_RE.fullmatch(data["run_id"]))
+        if not rid_ok or not (isinstance(data.get("finished_at"), str) and data["finished_at"]) or not _valid_pkg_list(pnames, pkgs, require_sha=True):
+            return "corrupt", None, bad
+    elif src == "last_receipt":
+        rid = data.get("run_id")
+        if (rid is not None and not (isinstance(rid, str) and RUN_DIR_RE.fullmatch(rid))) or not _valid_pkg_list(pnames, pkgs, require_sha=False):
+            return "corrupt", None, bad
+    else:
+        return "corrupt", None, bad
+    return "ok", data, None
+def _load_local_index(index_path: Path, dest: Path) -> tuple[dict | None, str | None]:
+    _, data, warn = _inspect_local_index(index_path, dest)
+    return data, warn
+def _sync_local_index_from_receipt(rec_path: Path, dest: Path) -> tuple[dict | None, str | None, dict | None, bool] | None:
+    index_path = _local_index_path(rec_path)
+    idx_state, local_index, index_warn = _inspect_local_index(index_path, dest)
+    last_ok_rec, rec_corrupt = _read_valid_last_receipt(rec_path)
+    rec_rid = last_ok_rec.get("run_id") if last_ok_rec is not None else None
+    rec_rid_ok = isinstance(rec_rid, str) and bool(RUN_DIR_RE.fullmatch(rec_rid))
+    need_sync = False
+    if last_ok_rec is not None and idx_state != "io_error":
+        if idx_state in ("missing", "corrupt"):
+            need_sync = True
         else:
-            return None, "本機清單內容損毀，已當成沒有"
-        return data, None
-    except (OSError, ValueError) as exc:
-        return None, f"本機清單讀取失敗，已當成沒有：{type(exc).__name__}: {exc}"
+            idx_rid = local_index.get("run_id")
+            if rec_rid_ok and (not (isinstance(idx_rid, str) and RUN_DIR_RE.fullmatch(idx_rid)) or idx_rid < rec_rid):
+                need_sync = True
+    if need_sync:
+        seed_pkgs = [{"name": p["name"], "file_count": int(p["file_count"]), "size": int(p["size"]), "source_bytes": int(p["source_bytes"])} for p in last_ok_rec["packages"]]
+        seed_doc = {"tool": TOOL_NAME, "version": 4, "destination": os.path.realpath(str(dest)), "source": "last_receipt", "package_names": list(last_ok_rec["package_names"]), "packages": seed_pkgs}
+        if rec_rid_ok:
+            seed_doc["run_id"] = rec_rid
+        try:
+            _write_json_atomic(index_path, seed_doc)
+        except OSError as exc:
+            print(f"ERROR: 本機清單初始化寫入失敗：{type(exc).__name__}: {exc}", file=sys.stderr)
+            return None
+        local_index, index_warn = seed_doc, None
+    return local_index, index_warn, last_ok_rec, rec_corrupt
 def _save_local_index(index_path: Path, dest: Path, run_id: str, finished_at: str, pkg_names: list[str], results: list[dict], file_shas: dict[str, dict[str, str]]) -> str | None:
     pkgs = []
     for p in results:
@@ -643,8 +677,6 @@ def _resolve_shrink_baseline(rec_path: Path, dest: Path, pkg_names: list[str], *
         return {p["name"]: dict(p) for p in local_index["packages"]}, None, False
     if last_ok_rec is _UNSET:
         last_ok_rec, rec_corrupt = _read_valid_last_receipt(rec_path)
-    if rec_corrupt:
-        return {}, "previous receipt is corrupt", False
     if last_ok_rec is not None and set(last_ok_rec["package_names"]) == target_set:
         return {p["name"]: p for p in last_ok_rec["packages"]}, None, False
     if not cloud_ok or _kind_zombie("worker"):
@@ -671,7 +703,7 @@ def _resolve_shrink_baseline(rec_path: Path, dest: Path, pkg_names: list[str], *
             return pkgs, None, False
         return {}, "雲端基準查詢子程序輸出無效", True
     if status == "none":
-        return {}, None, False
+        return ({}, "previous receipt is corrupt", False) if rec_corrupt else ({}, None, False)
     if status == "uncertain":
         return {}, str(res.get("reason") or "雲端有既有備份但收據無法讀取，且無可用的本機基準"), False
     return {}, "雲端基準查詢子程序輸出無效", True
@@ -939,7 +971,7 @@ def _run_dry_run(packages: list[dict]) -> int:
             print(f"  - [vanished] {vp}")
     print(f"TOTAL: packages={len(packages)} files={sf} size={sb} bytes ({sb / (1024 ** 3):.2f} GiB) excluded={se} skipped_large={sl} vanished={sv}")
     return 0
-def _execute_run(cfg: dict, now: datetime, rec_path: Path, accept_shrink: set[str]) -> int:
+def _execute_run(cfg: dict, now: datetime, rec_path: Path, accept_shrink: set[str], *, synced: tuple[dict | None, str | None, dict | None, bool] | None = None) -> int:
     global _ACTIVE_RUN
     try:
         os.nice(10)
@@ -949,18 +981,12 @@ def _execute_run(cfg: dict, now: datetime, rec_path: Path, accept_shrink: set[st
     stage_root, dest = Path(cfg["staging_dir"]).expanduser(), Path(cfg["destination"]).expanduser()
     list_timeout = float(cfg.get("dest_list_timeout_sec", DEST_LIST_TIMEOUT))
     index_path = _local_index_path(rec_path)
-    index_exists = os.path.lexists(index_path)
-    last_ok_rec, rec_corrupt = _read_valid_last_receipt(rec_path)
-    if not index_exists and last_ok_rec is not None:
-        seed_pkgs = [{"name": p["name"], "file_count": int(p["file_count"]), "size": int(p["size"]), "source_bytes": int(p["source_bytes"])} for p in last_ok_rec["packages"]]
-        seed_doc = {"tool": TOOL_NAME, "version": 4, "destination": os.path.realpath(str(dest)), "source": "last_receipt", "package_names": list(last_ok_rec["package_names"]), "packages": seed_pkgs}
-        try:
-            _write_json_atomic(index_path, seed_doc)
-        except OSError as exc:
-            print(f"ERROR: 本機清單初始化寫入失敗：{type(exc).__name__}: {exc}", file=sys.stderr)
+    if synced is None:
+        synced = _sync_local_index_from_receipt(rec_path, dest)
+        if synced is None:
             return 1
+    local_index, index_warn, last_ok_rec, rec_corrupt = synced
     _clean_staging_root(stage_root)
-    local_index, index_warn = _load_local_index(index_path, dest)
     results, all_ok, pruned, cleaned_failed, other_sets, warnings = [], True, [], [], [], []
     if index_warn:
         warnings.append(index_warn)
@@ -1157,7 +1183,8 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:
             print(f"REFUSED: {type(exc).__name__}: {exc}", file=sys.stderr)
             return 1
-    lock_path = lock_path_for(Path(cfg["destination"]).expanduser())
+    dest = Path(cfg["destination"]).expanduser()
+    lock_path = lock_path_for(dest)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
@@ -1166,6 +1193,9 @@ def main(argv: list[str] | None = None) -> int:
         except OSError:
             print("REFUSED: another drive-backup instance is already running", file=sys.stderr)
             return 1
+        synced = _sync_local_index_from_receipt(rec_path, dest)
+        if synced is None:
+            return 1
         try:
             err = preflight(cfg, now, False, accept_shrink)
             if err:
@@ -1173,7 +1203,7 @@ def main(argv: list[str] | None = None) -> int:
                 if not is_blackout(now) and not err.startswith("unknown --accept-shrink"):
                     _write_json_atomic(rec_path, {"tool": TOOL_NAME, "ok": False, "result": "preflight_failed", "error": err, "finished_at": now.astimezone(TAIPEI).isoformat(), "packages": [], "backup_count": None, "over_limit": None})
                 return 1
-            return _execute_run(cfg, now, rec_path, accept_shrink)
+            return _execute_run(cfg, now, rec_path, accept_shrink, synced=synced)
         except Exception as exc:
             msg = f"{type(exc).__name__}: {exc}"
             print(f"ERROR: {msg}", file=sys.stderr)

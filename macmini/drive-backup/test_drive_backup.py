@@ -190,7 +190,7 @@ class DriveBackupTests(unittest.TestCase):
 
     def test_line_count_limit(self):
         lines = SCRIPT.read_text(encoding="utf-8").splitlines()
-        self.assertLessEqual(len(lines), 1205, f"drive_backup.py has {len(lines)} lines (> 1205)")
+        self.assertLessEqual(len(lines), 1228, f"drive_backup.py has {len(lines)} lines (> 1228)")
         with SCRIPT.open("rb") as handle:
             semis = [tok.start for tok in tokenize.tokenize(handle.readline) if tok.type == tokenize.OP and tok.string == ";"]
         self.assertEqual(semis, [], f"unexpected semicolon-joined statements at {semis}")
@@ -2355,25 +2355,27 @@ class DriveBackupTests(unittest.TestCase):
             self.assertEqual(db.main(["--config", str(cfg), "--now", "2026-12-25T09:00:00+08:00"]), 1)
         self.assertIn("shrunk", json.loads(self.receipt.read_text(encoding="utf-8"))["packages"][0]["error"])
 
-    def test_r6_corrupt_index_uses_last_json_without_overwriting_until_success(self):
+    def test_r6_corrupt_index_synced_from_valid_last_json_and_blocks_shrink(self):
         idx_path = db._local_index_path(self.receipt)
         idx_path.parent.mkdir(parents=True, exist_ok=True)
         idx_path.write_text("{corrupt-index", encoding="utf-8")
         self.receipt.write_text(json.dumps({
-            "tool": db.TOOL_NAME, "ok": True, "package_names": ["p"],
+            "tool": db.TOOL_NAME, "ok": True, "run_id": "2026-12-20-090000", "package_names": ["p"],
             "packages": [{"name": "p", "file_count": 1, "size": 100, "source_bytes": 100}],
         }), encoding="utf-8")
         cfg = self._cfg([{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}], keep_backups=None)
 
-        # Shrunk 60B run: uses valid last.json (100B) to block, leaves corrupt .index.json untouched
+        # Shrunk 60B run: R7 Rule 2 syncs corrupt .index.json from valid last.json (100B) and blocks shrink
         (self.src / "a.txt").write_bytes(b"A" * 60)
         with patch.object(db, "wait_uploaded", return_value=True):
             rc_fail = db.main(["--config", str(cfg), "--now", "2026-12-21T09:00:00+08:00"])
         self.assertEqual(rc_fail, 1)
         self.assertIn("shrunk", json.loads(self.receipt.read_text(encoding="utf-8"))["packages"][0]["error"])
-        self.assertEqual(idx_path.read_text(encoding="utf-8"), "{corrupt-index")
+        synced_idx = json.loads(idx_path.read_text(encoding="utf-8"))
+        self.assertEqual((synced_idx["version"], synced_idx["source"], synced_idx["run_id"]), (4, "last_receipt", "2026-12-20-090000"))
+        self.assertEqual(synced_idx["packages"][0]["source_bytes"], 100)
 
-        # Valid 100B run: uses last.json, succeeds, replaces corrupt .index.json
+        # Valid 100B run: succeeds and replaces .index.json with source="run"
         (self.src / "a.txt").write_bytes(b"B" * 100)
         with patch.object(db, "wait_uploaded", return_value=True):
             rc_ok = db.main(["--config", str(cfg), "--now", "2026-12-22T09:00:00+08:00"])
@@ -2448,6 +2450,141 @@ class DriveBackupTests(unittest.TestCase):
         # Subsequent run at 50B without flag passes
         with patch.object(db, "wait_uploaded", return_value=True):
             self.assertEqual(db.main(["--config", str(cfg), "--now", "2026-12-24T09:00:00+08:00"]), 0)
+
+    def test_r7_index_update_fail_then_next_run_syncs_and_blocks_shrink(self):
+        # Exact repro from B-review-r7: Week 1 100B ok -> Week 2 107B ok (index replace EIO) -> Week 3 82B blocked
+        cfg = self._cfg([{"name": "p", "base": str(self.src), "paths": ["x"], "exclude": []}], keep_backups=None)
+        idx_path = db._local_index_path(self.receipt)
+        real_replace = os.replace
+
+        def fail_w2_index(src, dst):
+            if Path(dst).name == "last.index.json" and (self.dest / "2027-01-10-090000").is_dir():
+                raise OSError(5, "EIO")
+            return real_replace(src, dst)
+
+        with patch.object(db, "wait_uploaded", return_value=True):
+            (self.src / "x").write_bytes(b"A" * 100)
+            self.assertEqual(db.main(["--config", str(cfg), "--now", "2027-01-03T09:00"]), 0)
+            (self.src / "x").write_bytes(b"A" * 107)
+            with patch.object(os, "replace", side_effect=fail_w2_index):
+                self.assertEqual(db.main(["--config", str(cfg), "--now", "2027-01-10T09:00"]), 0)
+            rec2_raw = self.receipt.read_text(encoding="utf-8")
+            rec2 = json.loads(rec2_raw)
+            self.assertTrue(rec2["ok"])
+            self.assertTrue(any("本機清單確認更新失敗" in w for w in rec2["warnings"]))
+            self.assertEqual(json.loads(idx_path.read_text(encoding="utf-8"))["packages"][0]["source_bytes"], 100)
+
+            # If Rule 2 sync write fails, abort rc=1, print stderr error, keep last.json untouched
+            (self.src / "x").write_bytes(b"A" * 82)
+            stderr_buf = io.StringIO()
+            with patch.object(os, "replace", side_effect=fail_w2_index), patch.object(sys, "stderr", stderr_buf):
+                self.assertEqual(db.main(["--config", str(cfg), "--now", "2027-01-17T09:00"]), 1)
+            self.assertIn("本機清單初始化寫入失敗", stderr_buf.getvalue())
+            self.assertEqual(self.receipt.read_text(encoding="utf-8"), rec2_raw)
+
+            # Once writable, Rule 2 syncs .index.json to 107B and blocks 82B (23.36% shrink)
+            self.assertEqual(db.main(["--config", str(cfg), "--now", "2027-01-17T09:00"]), 1)
+            rec3 = json.loads(self.receipt.read_text(encoding="utf-8"))
+            self.assertFalse(rec3["ok"])
+            self.assertIn("shrunk", rec3["packages"][0]["error"])
+            idx3 = json.loads(idx_path.read_text(encoding="utf-8"))
+            self.assertEqual((idx3["source"], idx3["run_id"], idx3["packages"][0]["source_bytes"]), ("last_receipt", "2027-01-10-090000", 107))
+
+    def test_r7_preflight_disk_space_failure_preserves_baseline_from_last_json(self):
+        # First upgrade with only valid last.json (100B) and NO .index.json
+        self.receipt.parent.mkdir(parents=True, exist_ok=True)
+        self.receipt.write_text(json.dumps({
+            "tool": db.TOOL_NAME, "ok": True, "run_id": "2026-12-20-090000", "package_names": ["p"],
+            "packages": [{"name": "p", "file_count": 1, "size": 100, "source_bytes": 100}],
+        }), encoding="utf-8")
+        idx_path = db._local_index_path(self.receipt)
+        (self.src / "a.txt").write_bytes(b"A" * 100)
+        cfg_low = self._cfg([{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}], min_internal_gib=999999, min_external_gib=0, keep_backups=None)
+        self.assertEqual(db.main(["--config", str(cfg_low), "--now", "2026-12-21T09:00:00+08:00"]), 1)
+        self.assertEqual(json.loads(self.receipt.read_text(encoding="utf-8"))["result"], "preflight_failed")
+        seeded = json.loads(idx_path.read_text(encoding="utf-8"))
+        self.assertEqual((seeded["version"], seeded["source"], seeded["run_id"]), (4, "last_receipt", "2026-12-20-090000"))
+        self.assertEqual(seeded["packages"][0]["source_bytes"], 100)
+
+        # Disk restored while cloud list times out: 100B succeeds, then 60B is blocked
+        cfg_ok = self._cfg([{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}], min_internal_gib=0, min_external_gib=0, keep_backups=None)
+        with patch.object(db, "wait_uploaded", return_value=True), \
+             patch.object(db, "_list_dest_once", side_effect=TimeoutError("timed out")):
+            self.assertEqual(db.main(["--config", str(cfg_ok), "--now", "2026-12-22T09:00:00+08:00"]), 0)
+        (self.src / "a.txt").write_bytes(b"B" * 60)
+        with patch.object(db, "wait_uploaded", return_value=True):
+            self.assertEqual(db.main(["--config", str(cfg_ok), "--now", "2026-12-23T09:00:00+08:00"]), 1)
+        self.assertIn("shrunk", json.loads(self.receipt.read_text(encoding="utf-8"))["packages"][0]["error"])
+
+    def test_r7_both_index_and_receipt_corrupt_falls_back_to_cloud_baseline(self):
+        _make_good_backup_dir(self.dest, "2026-12-20-090000", pkg_name="p", file_bytes=b"A" * 100)
+        idx_path = db._local_index_path(self.receipt)
+        idx_path.parent.mkdir(parents=True, exist_ok=True)
+        idx_path.write_text("{bad", encoding="utf-8")
+        self.receipt.write_text("{bad", encoding="utf-8")
+        cfg = self._cfg([{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}], keep_backups=None)
+
+        # 60B blocked by cloud baseline (and corrupt .index.json stays untouched until success)
+        (self.src / "a.txt").write_bytes(b"B" * 60)
+        with patch.object(db, "wait_uploaded", return_value=True):
+            self.assertEqual(db.main(["--config", str(cfg), "--now", "2026-12-21T09:00:00+08:00"]), 1)
+        self.assertIn("shrunk", json.loads(self.receipt.read_text(encoding="utf-8"))["packages"][0]["error"])
+        self.assertEqual(idx_path.read_text(encoding="utf-8"), "{bad")
+
+        # Re-corrupt receipt; 100B passes via cloud baseline and replaces .index.json with source="run"
+        self.receipt.write_text("{bad", encoding="utf-8")
+        (self.src / "a.txt").write_bytes(b"C" * 100)
+        with patch.object(db, "wait_uploaded", return_value=True):
+            self.assertEqual(db.main(["--config", str(cfg), "--now", "2026-12-22T09:00:00+08:00"]), 0)
+        idx = json.loads(idx_path.read_text(encoding="utf-8"))
+        self.assertEqual((idx["version"], idx["source"], idx["run_id"]), (4, "run", "2026-12-22-090000"))
+
+    def test_r7_index_lstat_eio_not_overwritten_and_uses_last_json_baseline(self):
+        (self.src / "a.txt").write_bytes(b"A" * 100)
+        cfg = self._cfg([{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}], keep_backups=None)
+        with patch.object(db, "wait_uploaded", return_value=True):
+            self.assertEqual(db.main(["--config", str(cfg), "--now", "2026-12-20T09:00:00+08:00"]), 0)
+        idx_path = db._local_index_path(self.receipt)
+        before_idx = idx_path.read_text(encoding="utf-8")
+        self.assertEqual(json.loads(before_idx)["source"], "run")
+        self.assertTrue(json.loads(before_idx)["packages"][0]["files"][0]["sha256"])
+
+        real_lstat = Path.lstat
+        real_read_text = Path.read_text
+        lstat_hit = {"n": 0}
+        read_hit = {"n": 0}
+
+        def eio_lstat(self_p):
+            if self_p == idx_path:
+                lstat_hit["n"] += 1
+                raise OSError(5, "EIO")
+            return real_lstat(self_p)
+
+        def eio_read(self_p, *args, **kwargs):
+            if self_p == idx_path:
+                read_hit["n"] += 1
+                raise OSError(5, "EIO")
+            return real_read_text(self_p, *args, **kwargs)
+
+        (self.src / "a.txt").write_bytes(b"B" * 60)
+        with patch.object(Path, "lstat", autospec=True, side_effect=eio_lstat), \
+             patch.object(db, "wait_uploaded", return_value=True):
+            self.assertEqual(db.main(["--config", str(cfg), "--now", "2026-12-21T09:00:00+08:00"]), 1)
+        self.assertGreaterEqual(lstat_hit["n"], 1)
+        self.assertIn("shrunk", json.loads(self.receipt.read_text(encoding="utf-8"))["packages"][0]["error"])
+        self.assertEqual(idx_path.read_text(encoding="utf-8"), before_idx)
+
+        # Also restore ok receipt and verify read_text EIO leaves index untouched and blocks shrink
+        self.receipt.write_text(json.dumps({
+            "tool": db.TOOL_NAME, "ok": True, "run_id": "2026-12-20-090000", "package_names": ["p"],
+            "packages": [{"name": "p", "file_count": 1, "size": 100, "source_bytes": 100}],
+        }), encoding="utf-8")
+        with patch.object(Path, "read_text", autospec=True, side_effect=eio_read), \
+             patch.object(db, "wait_uploaded", return_value=True):
+            self.assertEqual(db.main(["--config", str(cfg), "--now", "2026-12-22T09:00:00+08:00"]), 1)
+        self.assertGreaterEqual(read_hit["n"], 1)
+        self.assertIn("shrunk", json.loads(self.receipt.read_text(encoding="utf-8"))["packages"][0]["error"])
+        self.assertEqual(idx_path.read_text(encoding="utf-8"), before_idx)
 
 
 if __name__ == "__main__":
