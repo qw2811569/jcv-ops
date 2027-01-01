@@ -591,10 +591,12 @@ def _verify_minimal_index(fx: dict, expected_run_id: str) -> list[str]:
     errs: list[str] = []
     if not fx["index"].is_file():
         return ["local index missing after success"]
-    try:
-        doc = json.loads(fx["index"].read_text(encoding="utf-8"))
-    except ValueError as exc:
-        return [f"local index corrupt: {exc}"]
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))
+    import drive_backup as db
+    doc, warn = db._load_local_index(fx["index"], fx["dest"])
+    if doc is None or warn is not None:
+        return [f"local index rejected by _load_local_index: {warn or 'None'}"]
     if doc.get("version") != 2 or doc.get("run_id") != expected_run_id:
         errs.append(f"local index version/run_id mismatch: {doc.get('version')}/{doc.get('run_id')}")
     if doc.get("package_names") != PKG_NAMES:
@@ -602,25 +604,35 @@ def _verify_minimal_index(fx: dict, expected_run_id: str) -> list[str]:
     if "complete" in doc or "backups" in doc:
         errs.append("local index contains legacy complete/backups fields")
     bdir = fx["dest"] / expected_run_id
+    listed: dict[str, tuple[int, str]] = {}
     for p in doc.get("packages") or []:
-        for k in ("file_count", "size", "source_bytes"):
-            if type(p.get(k)) is not int or p[k] < 0:
-                errs.append(f"local index bad {k} for {p.get('name')}: {p.get(k)!r}")
         for f in p.get("files") or []:
-            sha = f.get("sha256")
-            if not (isinstance(sha, str) and HEX64_RE.fullmatch(sha)):
-                errs.append(f"local index bad sha256 for {f.get('name')}")
-            elif (bdir / f["name"]).is_file() and sha256_file(bdir / f["name"]) != sha:
-                errs.append(f"local index sha256 mismatch for {f['name']}")
+            fname = f["name"]
+            if fname in listed:
+                errs.append(f"local index duplicate file entry: {fname}")
+            listed[fname] = (f["size"], f["sha256"])
+    actual: dict[str, tuple[int, str]] = {}
+    if not bdir.is_dir():
+        errs.append(f"backup dir missing for index check: {expected_run_id}")
+    else:
+        for p in sorted(bdir.iterdir()):
+            if p.is_file() and not p.is_symlink() and p.name != "backup-receipt.json":
+                actual[p.name] = (p.stat().st_size, sha256_file(p))
+    if listed != actual:
+        missing = sorted(set(actual) - set(listed))
+        extra = sorted(set(listed) - set(actual))
+        mismatched = sorted(k for k in set(actual) & set(listed) if actual[k] != listed[k])
+        errs.append(f"local index files mismatch: missing={missing} extra={extra} mismatched={mismatched}")
     return errs
 
 
-def run_one_kill(ev: dict, *, rename_final_idx: int) -> dict:
+def run_one_kill(ev: dict, *, rename_final_idx: int, prune_rename_idx: int) -> dict:
     idx = ev["idx"]
     label = f"#{idx} {ev['event']} ({ev['detail']})"
     with tempfile.TemporaryDirectory(prefix=f"dr-k{idx}-", dir=_internal_temp_base()) as td:
         fx = make_fixture(Path(os.path.realpath(td)))
         seed_old_backups(fx)
+        pre_kill_snaps = {oid: _snap_dir(fx["dest"] / oid) for oid in OLD_IDS}
         cfg = write_cfg(fx, keep_backups=2)
         hit_out = fx["root"] / "kill-hit.json"
         ctrl = {
@@ -658,18 +670,46 @@ def run_one_kill(ev: dict, *, rename_final_idx: int) -> dict:
                         errs.append(f"receipt lied ok=True after kill: {'; '.join(rerrs)}")
             except ValueError:
                 pass
-        # M7: fix expected retention BEFORE rerun based on kill index + pre-rerun snapshot.
-        expect_base_kept = idx > rename_final_idx
-        if expect_base_kept:
-            kept_old = BASE_RUN_ID
+        # Major 3: verify complete expected pre-rerun backup set and pre-kill snapshots BEFORE rerunning.
+        pre_completed = sorted(p.name for p in fx["dest"].iterdir() if RUN_DIR_RE.fullmatch(p.name) and p.is_dir())
+        if idx <= rename_final_idx:
+            want_pre = sorted(OLD_IDS)
+            if pre_completed != want_pre:
+                errs.append(f"pre-rerun completed mismatch (idx<={rename_final_idx}): got {pre_completed} want {want_pre}")
+            for oid in OLD_IDS:
+                if not (fx["dest"] / oid).is_dir():
+                    errs.append(f"pre-rerun old backup missing: {oid}")
+                elif _snap_dir(fx["dest"] / oid) != pre_kill_snaps[oid]:
+                    errs.append(f"pre-rerun old backup modified: {oid}")
+            kept_old = OLD_IDS[1]
+            kept_old_snap = pre_kill_snaps[kept_old]
+        elif idx <= prune_rename_idx:
+            want_pre = sorted([*OLD_IDS, BASE_RUN_ID])
+            if pre_completed != want_pre:
+                errs.append(f"pre-rerun completed mismatch (idx<={prune_rename_idx}): got {pre_completed} want {want_pre}")
+            for oid in OLD_IDS:
+                if not (fx["dest"] / oid).is_dir():
+                    errs.append(f"pre-rerun old backup missing: {oid}")
+                elif _snap_dir(fx["dest"] / oid) != pre_kill_snaps[oid]:
+                    errs.append(f"pre-rerun old backup modified: {oid}")
             if not (fx["dest"] / BASE_RUN_ID).is_dir():
                 return make_row("kill-rerun", label, 0, False, f"expected {BASE_RUN_ID} present before rerun (idx>{rename_final_idx})")
             errs.extend(verify_restore(fx["dest"] / BASE_RUN_ID, fx, check_lock=False))
+            kept_old = BASE_RUN_ID
+            kept_old_snap = _snap_dir(fx["dest"] / BASE_RUN_ID)
         else:
-            kept_old = "2026-12-20-090000"
-            if (fx["dest"] / BASE_RUN_ID).exists():
-                return make_row("kill-rerun", label, 0, False, f"unexpected {BASE_RUN_ID} before rerun (idx<={rename_final_idx})")
-        kept_old_snap = _snap_dir(fx["dest"] / kept_old)
+            want_pre = sorted([OLD_IDS[1], BASE_RUN_ID])
+            if pre_completed != want_pre:
+                errs.append(f"pre-rerun completed mismatch (idx>{prune_rename_idx}): got {pre_completed} want {want_pre}")
+            if not (fx["dest"] / OLD_IDS[1]).is_dir():
+                errs.append(f"pre-rerun old backup missing: {OLD_IDS[1]}")
+            elif _snap_dir(fx["dest"] / OLD_IDS[1]) != pre_kill_snaps[OLD_IDS[1]]:
+                errs.append(f"pre-rerun old backup modified: {OLD_IDS[1]}")
+            if not (fx["dest"] / BASE_RUN_ID).is_dir():
+                return make_row("kill-rerun", label, 0, False, f"expected {BASE_RUN_ID} present before rerun (idx>{prune_rename_idx})")
+            errs.extend(verify_restore(fx["dest"] / BASE_RUN_ID, fx, check_lock=False))
+            kept_old = BASE_RUN_ID
+            kept_old_snap = _snap_dir(fx["dest"] / BASE_RUN_ID)
         # Re-run up to 3 rounds without cleaning anything.
         recovered = False
         rounds_used = 0
@@ -886,6 +926,8 @@ def case_b2_unverified_retained_no_prune() -> dict:
     with tempfile.TemporaryDirectory(prefix="dr-b2-", dir=_internal_temp_base()) as td:
         fx = make_fixture(Path(os.path.realpath(td)))
         seed_old_backups(fx)
+        existing_failed = fx["dest"] / "2026-12-10-090000-FAILED"
+        existing_failed.mkdir()
         cfg = write_cfg(fx, keep_backups=2)
         env = make_fake_drive_tools(fx["bin"])
         env["HOME"] = str(fx["root"])
@@ -913,8 +955,12 @@ def case_b2_unverified_retained_no_prune() -> dict:
             rec = json.loads(fx["receipt"].read_text(encoding="utf-8"))
             if rec.get("pruned"):
                 errs.append(f"should not prune when retained backup unverified: {rec.get('pruned')}")
+            if rec.get("cleaned_failed"):
+                errs.append(f"should not clean -FAILED when retained backup unverified: {rec.get('cleaned_failed')}")
             if not (fx["dest"] / OLD_IDS[0]).is_dir():
                 errs.append(f"oldest backup deleted despite unverified retained backup: {OLD_IDS[0]}")
+            if not existing_failed.is_dir():
+                errs.append("existing -FAILED dir deleted despite unverified retained backup")
             if not any("上傳狀態未確認" in str(w) for w in rec.get("warnings") or []):
                 errs.append(f"missing B2 warning: {rec.get('warnings')}")
             errs.extend(verify_restore(fx["dest"] / BASE_RUN_ID, fx))
@@ -983,17 +1029,26 @@ def main(argv: list[str] | None = None) -> int:
         events = discover_events()
         rename_final_idx = next(
             (e["idx"] for e in events if e["event"] == "os.rename" and e["detail"] == f"{BASE_RUN_ID}-RUNNING->{BASE_RUN_ID}"),
-            len(events) + 1,
+            None,
         )
+        prune_rename_idx = next(
+            (e["idx"] for e in events if e["event"] == "os.rename" and e["detail"] == f"{OLD_IDS[0]}->{OLD_IDS[0]}-FAILED"),
+            None,
+        )
+        if rename_final_idx is None or prune_rename_idx is None:
+            raise RuntimeError(f"missing boundary rename events: rename_final_idx={rename_final_idx} prune_rename_idx={prune_rename_idx}")
         if only_kill_idx is not None:
             sampled = [e for e in events if e["idx"] == only_kill_idx]
         else:
             sampled = sample_events(events, 60)
-        print(f"AUDIT_EVENTS total={len(events)} sampled={len(sampled)} rename_final_idx={rename_final_idx}")
+        print(f"AUDIT_EVENTS total={len(events)} sampled={len(sampled)} rename_final_idx={rename_final_idx} prune_rename_idx={prune_rename_idx}")
         for e in sampled:
             print(f"  SAMPLE #{e['idx']} {e['event']} {e['detail']}")
         with ThreadPoolExecutor(max_workers=workers) as ex:
-            futs = {ex.submit(run_one_kill, e, rename_final_idx=rename_final_idx): e["idx"] for e in sampled}
+            futs = {
+                ex.submit(run_one_kill, e, rename_final_idx=rename_final_idx, prune_rename_idx=prune_rename_idx): e["idx"]
+                for e in sampled
+            }
             done_map = {}
             for fut in as_completed(futs):
                 done_map[futs[fut]] = fut.result()
@@ -1028,6 +1083,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if want("b2-unverified-retained-no-prune"):
         rows.append(case_b2_unverified_retained_no_prune())
+
+    if only is not None and not rows:
+        rows.append(make_row(only, "-", 0, False, f"--only matched 0 cases: {only}"))
 
     print_table(rows)
     fail = sum(1 for r in rows if not r["ok"])

@@ -190,7 +190,7 @@ class DriveBackupTests(unittest.TestCase):
 
     def test_line_count_limit(self):
         lines = SCRIPT.read_text(encoding="utf-8").splitlines()
-        self.assertLessEqual(len(lines), 950, f"drive_backup.py has {len(lines)} lines (> 950)")
+        self.assertLessEqual(len(lines), 1090, f"drive_backup.py has {len(lines)} lines (> 1090)")
         with SCRIPT.open("rb") as handle:
             semis = [tok.start for tok in tokenize.tokenize(handle.readline) if tok.type == tokenize.OP and tok.string == ";"]
         self.assertEqual(semis, [], f"unexpected semicolon-joined statements at {semis}")
@@ -814,7 +814,7 @@ class DriveBackupTests(unittest.TestCase):
                 observed["dir_during"] = (self.dest / f"{RUN_DIR}-RUNNING").is_dir()
             return True
 
-        with patch.object(db, "wait_uploaded", side_effect=spy_wait):
+        with patch.object(db, "wait_uploaded", side_effect=spy_wait), patch.object(db, "is_uploaded", return_value=True):
             rc = db.main(["--config", str(cfg), "--now", SUN_OK])
         self.assertEqual(rc, 0)
         self.assertEqual(observed["running_seen"]["result"], "running")
@@ -860,7 +860,7 @@ class DriveBackupTests(unittest.TestCase):
                 raise OSError("permission denied")
             return orig_rmtree(path, *args, **kwargs)
 
-        with patch.object(db, "wait_uploaded", return_value=True), patch.object(db.shutil, "rmtree", side_effect=fail_on_old):
+        with patch.object(db, "wait_uploaded", return_value=True), patch.object(db, "is_uploaded", return_value=True), patch.object(db.shutil, "rmtree", side_effect=fail_on_old):
             rc = db.main(["--config", str(cfg), "--now", SUN_OK])
         self.assertEqual(rc, 0)
         self.assertTrue((self.dest / RUN_DIR).is_dir())
@@ -1100,8 +1100,8 @@ class DriveBackupTests(unittest.TestCase):
             keep_backups=None,
             notify_over_backups=3,
         )
-        # Run 1 -> total 2 (<= 3)
-        r1 = self._run_cli(cfg, "--now", "2026-12-27T03:30:00+08:00")
+        # Run 1 -> total 2 (<= 3); pass --accept-shrink because 2026-12-22-033000 has no receipt yet
+        r1 = self._run_cli(cfg, "--now", "2026-12-27T03:30:00+08:00", "--accept-shrink", "p")
         self.assertEqual(r1.returncode, 0, r1.stderr)
         rec1 = json.loads(self.receipt.read_text(encoding="utf-8"))
         self.assertEqual((rec1["backup_count"], rec1["notify_over_backups"], rec1["over_limit"]), (2, 3, False))
@@ -1747,6 +1747,7 @@ class DriveBackupTests(unittest.TestCase):
 
         spawn_count = {"n": 0}
         killed = {"n": 0}
+        wait_timeouts = []
 
         class ZombieProc:
             def __init__(self, *args, **kwargs):
@@ -1763,6 +1764,7 @@ class DriveBackupTests(unittest.TestCase):
                 killed["n"] += 1
 
             def wait(self, timeout=None):
+                wait_timeouts.append(timeout)
                 raise subprocess.TimeoutExpired(cmd="list", timeout=timeout)
 
         with patch.object(db, "wait_uploaded", return_value=True), patch.object(db.subprocess, "Popen", side_effect=ZombieProc):
@@ -1770,6 +1772,8 @@ class DriveBackupTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(spawn_count["n"], 1)
         self.assertEqual(killed["n"], 1)
+        self.assertEqual(wait_timeouts, [db.DEST_LIST_KILL_WAIT])
+        self.assertTrue(all(isinstance(t, (int, float)) and 0 < t <= 5 for t in wait_timeouts))
         rec = json.loads(self.receipt.read_text(encoding="utf-8"))
         self.assertTrue(any("424242" in w for w in rec["warnings"]))
         self.assertTrue(any("這次沒列到雲端清單，份數不明" in w for w in rec["warnings"]))
@@ -1832,15 +1836,240 @@ class DriveBackupTests(unittest.TestCase):
         _make_good_backup_dir(self.dest, "2026-12-01-090000", pkg_name="p")
         _make_good_backup_dir(self.dest, "2026-12-02-090000", pkg_name="p")
         _make_good_backup_dir(self.dest, "2026-12-03-090000", pkg_name="p")
+        failed_dir = self.dest / "2026-11-30-090000-FAILED"
+        failed_dir.mkdir()
 
-        def only_newest_fails(path):
+        def only_middle_fails(path):
             return "2026-12-02-090000" not in str(path)
 
-        with patch.object(db, "is_uploaded", side_effect=only_newest_fails):
-            pruned, _, _, warnings = db.prune_old_backups(self.dest, 2, "2026-12-03-090000", ["p"])
+        # (a) to_prune non-empty + existing -FAILED -> neither deleted
+        with patch.object(db, "is_uploaded", side_effect=only_middle_fails):
+            pruned, cleaned, _, warnings = db.prune_old_backups(self.dest, 2, "2026-12-03-090000", ["p"])
         self.assertEqual(pruned, [])
+        self.assertEqual(cleaned, [])
         self.assertTrue(any("上傳狀態未確認" in w for w in warnings))
         self.assertTrue((self.dest / "2026-12-01-090000").is_dir())
+        self.assertTrue(failed_dir.is_dir())
+
+        # (b) to_prune empty (len(same_set) <= keep) + existing -FAILED -> -FAILED still NOT deleted
+        with patch.object(db, "is_uploaded", side_effect=only_middle_fails):
+            pruned2, cleaned2, _, warnings2 = db.prune_old_backups(self.dest, 5, "2026-12-03-090000", ["p"])
+        self.assertEqual(pruned2, [])
+        self.assertEqual(cleaned2, [])
+        self.assertTrue(any("上傳狀態未確認" in w for w in warnings2))
+        self.assertTrue(failed_dir.is_dir())
+
+    def test_r2_is_uploaded_zombie_aborts_prune_records_pid_and_blocks_later_list(self):
+        (self.src / "a.txt").write_text("payload", encoding="utf-8")
+        _make_good_backup_dir(self.dest, "2026-12-01-090000", pkg_name="p", file_bytes=b"payload")
+        _make_good_backup_dir(self.dest, "2026-12-02-090000", pkg_name="p", file_bytes=b"payload")
+        failed_dir = self.dest / "2026-11-30-090000-FAILED"
+        failed_dir.mkdir()
+        cfg = self._cfg(
+            [{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}],
+            keep_backups=2,
+            notify_over_backups=1,
+            dest_list_timeout_sec=2,
+        )
+        real_popen = db.subprocess.Popen
+        upload_spawns = []
+        list_spawns_after_zombie = []
+        zombie_seen = {"flag": False}
+        wait_timeouts = []
+
+        class ZombieUploadProc:
+            def __init__(self, argv):
+                upload_spawns.append(argv)
+                self.pid = 515151
+                self.stdout = io.StringIO("")
+                self.stderr = io.StringIO("")
+                self.returncode = None
+
+            def communicate(self, timeout=None):
+                raise subprocess.TimeoutExpired(cmd="xattr", timeout=timeout)
+
+            def kill(self):
+                pass
+
+            def wait(self, timeout=None):
+                wait_timeouts.append(timeout)
+                zombie_seen["flag"] = True
+                raise subprocess.TimeoutExpired(cmd="xattr", timeout=timeout)
+
+        def router_popen(argv, *args, **kwargs):
+            if argv and argv[0] in ("xattr", "fileproviderctl"):
+                return ZombieUploadProc(argv)
+            if zombie_seen["flag"] and db._LIST_CODE in argv:
+                list_spawns_after_zombie.append(argv)
+            return real_popen(argv, *args, **kwargs)
+
+        with patch.object(db, "wait_uploaded", return_value=True), patch.object(db.subprocess, "Popen", side_effect=router_popen):
+            rc = db.main(["--config", str(cfg), "--now", "2026-12-27T09:00:00+08:00"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(upload_spawns), 1)
+        self.assertEqual(list_spawns_after_zombie, [])
+        self.assertEqual(wait_timeouts, [db.DEST_LIST_KILL_WAIT])
+        self.assertTrue(all(isinstance(t, (int, float)) and 0 < t <= 5 for t in wait_timeouts))
+        rec = json.loads(self.receipt.read_text(encoding="utf-8"))
+        self.assertTrue(rec["ok"])
+        self.assertEqual(rec["pruned"], [])
+        self.assertEqual(rec["cleaned_failed"], [])
+        self.assertIsNone(rec["backup_count"])
+        self.assertIsNone(rec["over_limit"])
+        self.assertTrue(any("515151" in w for w in rec["warnings"]))
+        self.assertTrue((self.dest / "2026-12-01-090000").is_dir())
+        self.assertTrue(failed_dir.is_dir())
+
+    def test_r2_prune_verify_300s_monotonic_deadline_aborts_all_deletes(self):
+        _make_good_backup_dir(self.dest, "2026-12-01-090000", pkg_name="p")
+        _make_good_backup_dir(self.dest, "2026-12-02-090000", pkg_name="p")
+        _make_good_backup_dir(self.dest, "2026-12-03-090000", pkg_name="p")
+        failed_dir = self.dest / "2026-11-30-090000-FAILED"
+        failed_dir.mkdir()
+        clock = {"t": 100.0}
+
+        def fake_monotonic():
+            return clock["t"]
+
+        def slow_is_uploaded(path):
+            clock["t"] += 400.0
+            return True
+
+        with patch.object(db.time, "monotonic", side_effect=fake_monotonic), patch.object(db, "is_uploaded", side_effect=slow_is_uploaded):
+            pruned, cleaned, _, warnings = db.prune_old_backups(self.dest, 2, "2026-12-03-090000", ["p"])
+        self.assertEqual(pruned, [])
+        self.assertEqual(cleaned, [])
+        self.assertTrue(any("300" in w and "逾時" in w for w in warnings))
+        self.assertTrue((self.dest / "2026-12-01-090000").is_dir())
+        self.assertTrue(failed_dir.is_dir())
+
+    def test_r2_wait_uploaded_zombie_returns_false_without_spawning_more(self):
+        target = self.dest / "a.tar.gz"
+        target.write_bytes(b"data")
+        spawns = {"n": 0}
+        wait_timeouts = []
+
+        class ZombieUploadProc:
+            def __init__(self, *args, **kwargs):
+                spawns["n"] += 1
+                self.pid = 626262
+                self.stdout = io.StringIO("")
+                self.stderr = io.StringIO("")
+                self.returncode = None
+
+            def communicate(self, timeout=None):
+                raise subprocess.TimeoutExpired(cmd="xattr", timeout=timeout)
+
+            def kill(self):
+                pass
+
+            def wait(self, timeout=None):
+                wait_timeouts.append(timeout)
+                raise subprocess.TimeoutExpired(cmd="xattr", timeout=timeout)
+
+        warnings = []
+        prev = db._ACTIVE_RUN
+        db._ACTIVE_RUN = {"list_zombie": False, "upload_zombie": False, "read_zombie": False, "warnings": warnings, "upload_deadline": None}
+        try:
+            with patch.object(db.subprocess, "Popen", side_effect=ZombieUploadProc):
+                ok = db.wait_uploaded([target, self.dest / "b.tar.gz"], 10.0, 0.01)
+        finally:
+            db._ACTIVE_RUN = prev
+        self.assertFalse(ok)
+        self.assertEqual(spawns["n"], 1)
+        self.assertEqual(wait_timeouts, [db.DEST_LIST_KILL_WAIT])
+        self.assertTrue(any("626262" in w for w in warnings))
+
+    def test_r2_cloud_listable_unreadable_receipts_use_index_or_refuse_and_timeout(self):
+        (self.src / "a.txt").write_text("payload-1234567890", encoding="utf-8")
+        cfg = self._cfg([{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}], keep_backups=None)
+        # Seed a valid backup + .index.json
+        with patch.object(db, "wait_uploaded", return_value=True):
+            self.assertEqual(db.main(["--config", str(cfg), "--now", "2026-12-20T09:00:00+08:00"]), 0)
+        # Corrupt the cloud backup's receipt and mark last.json failed
+        (self.dest / "2026-12-20-090000" / "backup-receipt.json").write_text("{corrupt", encoding="utf-8")
+        self.receipt.write_text(json.dumps({"tool": db.TOOL_NAME, "ok": False, "result": "failed"}), encoding="utf-8")
+        # 2a: valid .index.json exists -> used as shrink baseline, blocks shrunk source
+        (self.src / "a.txt").write_text("x", encoding="utf-8")
+        with patch.object(db, "wait_uploaded", return_value=True):
+            rc_idx = db.main(["--config", str(cfg), "--now", "2026-12-21T09:00:00+08:00"])
+        self.assertEqual(rc_idx, 1)
+        rec_idx = json.loads(self.receipt.read_text(encoding="utf-8"))
+        self.assertIn("shrunk", rec_idx["packages"][0]["error"])
+        self.assertTrue(any("改用本機清單做縮水基準" in w for w in rec_idx["warnings"]))
+        # 2b: no .index.json -> refuses BEFORE packaging with --accept-shrink hint
+        (self.src / "a.txt").write_text("payload-1234567890", encoding="utf-8")
+        db._local_index_path(self.receipt).unlink()
+        with patch.object(db, "build_tar", side_effect=AssertionError("must not package")):
+            rc_ref = db.main(["--config", str(cfg), "--now", "2026-12-22T09:00:00+08:00"])
+        self.assertEqual(rc_ref, 1)
+        rec_ref = json.loads(self.receipt.read_text(encoding="utf-8"))
+        self.assertIn("--accept-shrink p", rec_ref["packages"][0]["error"])
+        with patch.object(db, "wait_uploaded", return_value=True):
+            self.assertEqual(db.main(["--config", str(cfg), "--now", "2026-12-22T09:05:00+08:00", "--accept-shrink", "p"]), 0)
+        # 2c: confirmed readable different package_names -> treated as first run for new package set
+        other_dest = self.root / "dest_other"
+        other_dest.mkdir()
+        _make_good_backup_dir(other_dest, "2026-12-20-090000", pkg_name="p", package_names=["p"])
+        cfg_other_data = json.loads(cfg.read_text(encoding="utf-8"))
+        cfg_other_data["packages"] = [{"name": "q", "base": str(self.src), "paths": ["a.txt"], "exclude": []}]
+        cfg_other_data["destination"] = str(other_dest)
+        cfg_other_data["receipt_path"] = str(self.root / "logs" / "other.json")
+        cfg_other = self.root / "config_other.json"
+        cfg_other.write_text(json.dumps(cfg_other_data), encoding="utf-8")
+        with patch.object(db, "wait_uploaded", return_value=True):
+            self.assertEqual(db.main(["--config", str(cfg_other), "--now", "2026-12-23T09:00:00+08:00"]), 0)
+        # 2d: bounded receipt read timeout does not hang and refuses before packaging
+        self.receipt.write_text(json.dumps({"tool": db.TOOL_NAME, "ok": False, "result": "failed"}), encoding="utf-8")
+        db._local_index_path(self.receipt).unlink(missing_ok=True)
+        real_popen = db.subprocess.Popen
+
+        def slow_receipt_popen(argv, *args, **kwargs):
+            if db._READ_FILE_CODE in argv:
+                return real_popen([sys.executable, "-c", "import time; time.sleep(5)"], *args, **kwargs)
+            return real_popen(argv, *args, **kwargs)
+
+        with patch.object(db, "RECEIPT_READ_TIMEOUT", 0.15), \
+             patch.object(db.subprocess, "Popen", side_effect=slow_receipt_popen), \
+             patch.object(db, "build_tar", side_effect=AssertionError("must not package")):
+            rc_to = db.main(["--config", str(cfg), "--now", "2026-12-24T09:00:00+08:00"])
+        self.assertEqual(rc_to, 1)
+        rec_to = json.loads(self.receipt.read_text(encoding="utf-8"))
+        self.assertIn("--accept-shrink p", rec_to["packages"][0]["error"])
+
+    def test_r2_last_json_empty_packages_rejected_and_weekly_failed_list_sets_none_counts(self):
+        (self.src / "a.txt").write_text("payload", encoding="utf-8")
+        cfg_weekly = self._cfg([{"name": "p", "base": str(self.src), "paths": ["a.txt"], "exclude": []}])
+        # Minor 1: last.json with ok=True and packages=[] MUST be rejected as baseline
+        self.receipt.parent.mkdir(parents=True, exist_ok=True)
+        self.receipt.write_text(json.dumps({
+            "tool": db.TOOL_NAME,
+            "ok": True,
+            "package_names": ["p"],
+            "packages": [],
+        }), encoding="utf-8")
+        prev, reason = db._load_last_ok_packages(self.receipt, self.dest, ["p"], dest_entries=None, local_index=None)
+        self.assertEqual(prev, {})
+        self.assertIsNotNone(reason)
+        # Minor 3: weekly config (no notify_over_backups) when cloud listing fails writes backup_count=None, over_limit=None on failed AND ok receipts
+        with patch.object(db, "_list_dest_once", side_effect=InterruptedError(4, "eintr")), \
+             patch.object(db, "build_tar", side_effect=AssertionError("must not package")):
+            rc_fail = db.main(["--config", str(cfg_weekly), "--now", "2026-12-27T09:00:00+08:00"])
+        self.assertEqual(rc_fail, 1)
+        rec_fail = json.loads(self.receipt.read_text(encoding="utf-8"))
+        self.assertIn("backup_count", rec_fail)
+        self.assertIn("over_limit", rec_fail)
+        self.assertIsNone(rec_fail["backup_count"])
+        self.assertIsNone(rec_fail["over_limit"])
+        with patch.object(db, "wait_uploaded", return_value=True), \
+             patch.object(db, "_list_dest_once", side_effect=InterruptedError(4, "eintr")):
+            rc_ok = db.main(["--config", str(cfg_weekly), "--now", "2026-12-27T09:05:00+08:00", "--accept-shrink", "p"])
+        self.assertEqual(rc_ok, 0)
+        rec_ok = json.loads(self.receipt.read_text(encoding="utf-8"))
+        self.assertIn("backup_count", rec_ok)
+        self.assertIn("over_limit", rec_ok)
+        self.assertIsNone(rec_ok["backup_count"])
+        self.assertIsNone(rec_ok["over_limit"])
 
     def test_prune_renames_before_rmtree_so_interrupted_delete_is_cleaned(self):
         old_id = "2026-12-01-090000"

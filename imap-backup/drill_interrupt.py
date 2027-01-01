@@ -818,6 +818,9 @@ def main(argv: list[str] | None = None) -> int:
         for full_name, short_name in existing:
             rows.append(run_existing_test(full_name, short_name))
 
+    if only is not None and not rows:
+        rows.append(make_row(only, "-", 0, False, f"--only matched 0 cases: {only}"))
+
     print_table(rows)
     fail = sum(1 for r in rows if not r["ok"])
     if args.json_path:
