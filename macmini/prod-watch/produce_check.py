@@ -741,7 +741,28 @@ def _cell(root, index, number, slot, air, now, draft, overrides, historical, pre
     return cell
 
 
-def build_grid(root, now, deadlines=None, baseline=82, feed_root=None):
+def _parse_holidays(raw):
+    """解析設定檔或 registry 內的休市日清單，回傳 date 集合。"""
+    days = set()
+    if isinstance(raw, dict):
+        items = []
+        for k, v in raw.items():
+            if k in ("dates", "holidays") and isinstance(v, (list, tuple, set)):
+                items.extend(v)
+            else:
+                items.append(k)
+    elif isinstance(raw, (list, tuple, set)):
+        items = list(raw)
+    else:
+        return days
+    for entry in items:
+        d = _day(entry)
+        if d is not None:
+            days.add(d)
+    return days
+
+
+def build_grid(root, now, deadlines=None, baseline=82, feed_root=None, holidays=None):
     now = now.astimezone(TAIPEI)
     overrides = dict(deadlines or {})
     resolved_feed_root = Path(os.path.expanduser(str(feed_root))) if feed_root is not None else Path(
@@ -754,6 +775,9 @@ def build_grid(root, now, deadlines=None, baseline=82, feed_root=None):
     entries = registry.get("episodes") if isinstance(registry, dict) else None
     if not isinstance(entries, dict) or not entries:
         raise ValueError("registry 缺 episodes")
+    holiday_dates = _parse_holidays(holidays)
+    for h_key in ("holidays", "market_holidays", "closed_dates"):
+        holiday_dates.update(_parse_holidays(registry.get(h_key)))
     episodes = {}
     errors = {}
     fridays = {}
@@ -814,7 +838,7 @@ def build_grid(root, now, deadlines=None, baseline=82, feed_root=None):
     if not episodes and not seen_valid_episode:
         raise ValueError("registry 缺 EP77 起應檢集數")
     grid = dict(schema="jcv.podcast-grid/v1", checked_at=now.isoformat(), episodes=episodes)
-    if now.weekday() in (2, 4) and now.hour >= 12 and now.date() not in registered_dates:
+    if now.weekday() in (2, 4) and now.hour >= 12 and now.date() not in registered_dates and now.date() not in holiday_dates:
         grid["unregistered_today"] = str(now.date())
     for key, row in episodes.items():
         if row["cells"]["14"].get("check_error"):

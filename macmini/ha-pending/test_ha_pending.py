@@ -908,7 +908,7 @@ class ProdCheckTests(unittest.TestCase):
                 "checked_at": datetime.now(TZ_TAIPEI).isoformat(),
                 "episodes": {
                     "ep84": {
-                        "air_date": "2026-12-25",
+                        "air_date": datetime.now(TZ_TAIPEI).date().isoformat(),
                         "slot_type": "fri",
                         "cells": cells,
                     }
@@ -954,7 +954,8 @@ class ProdCheckTests(unittest.TestCase):
             "reason": None,
         }
 
-        with mock.patch.object(hp, "PODCAST_GRID", path):
+        with mock.patch.object(hp, "PODCAST_GRID", path), \
+                mock.patch.object(hp, "PODCAST_SHADOW_INDEX", self.root / "no-shadow-index.json"):
             # Case 1: 20 cells with #19 missing and #20 ok.
             path.write_text(json.dumps(make_grid(cells), ensure_ascii=False), encoding="utf-8")
             text = self._cli()
@@ -992,6 +993,418 @@ class ProdCheckTests(unittest.TestCase):
             bad_extra_status["20"] = dict(cells["20"], status="bogus")
             path.write_text(json.dumps(make_grid(bad_extra_status), ensure_ascii=False), encoding="utf-8")
             self.assertIn("grid.json 讀不到", self._cli())
+
+    def _setup_podcast_repo(self):
+        payload = self._payload("ok")
+        payload["repo"] = "jcv-podcast"
+        payload["items"][0]["id"] = "postclose"
+        self._configure(**{"jcv-podcast": self._script(f"print(json.dumps({payload!r}))")})
+
+    def _synthetic_cell(self, index, status="ok", **extra):
+        names = {10: "自動選股名單", 15: "逐字稿", 16: "字幕"}
+        base = {
+            "name": names.get(index, f"產出{index}"),
+            "path": f"synthetic/item-{index}.json",
+            "status": status,
+            "bytes": 123 if status in ("ok", "late") else None,
+            "sha256": "a" * 64 if status in ("ok", "late") else None,
+            "produced_at": "2027-01-01T16:00:00+08:00" if status in ("ok", "late", "undefined") else None,
+            "time_source": "content" if status in ("ok", "late") else None,
+            "deadline": "2027-01-01T18:30:00+08:00",
+            "reason": None if status == "ok" else "範例狀態",
+        }
+        base.update(extra)
+        return base
+
+    def _synthetic_episode(self, air_date, overrides=None, max_cell=20):
+        cells = {str(i): self._synthetic_cell(i, "ok") for i in range(1, max_cell + 1)}
+        if overrides:
+            for key, cell_patch in overrides.items():
+                cells[str(key)].update(cell_patch)
+        return {"air_date": air_date, "slot_type": "fri", "cells": cells}
+
+    def _synthetic_shadow_index(self, *, entries=None, reviews=None, owner_corrections=None):
+        return {
+            "contract_version": "research-mainline-shadow-index-v1",
+            "strategy_id": "synthetic-shadow-v1",
+            "entries": [] if entries is None else entries,
+            "reviews": [] if reviews is None else reviews,
+            "owner_corrections": [] if owner_corrections is None else owner_corrections,
+        }
+
+    def _write_grid(self, path, checked_at, episodes):
+        grid = {
+            "schema": "jcv.podcast-grid/v1",
+            "checked_at": checked_at,
+            "episodes": episodes,
+        }
+        path.write_text(json.dumps(grid, ensure_ascii=False), encoding="utf-8")
+
+    def test_podcast_aired_pre_broadcast_suppressed_and_json_fields(self):
+        self._setup_podcast_repo()
+        now_dt = datetime.now(TZ_TAIPEI)
+        checked_at = now_dt.isoformat()
+        past_1 = (now_dt.date() - timedelta(days=2)).isoformat()
+        past_2 = (now_dt.date() - timedelta(days=1)).isoformat()
+        grid_path = self.root / "grid.json"
+        index_path = self.root / "no-shadow-index.json"
+
+        pre_cells = (*range(1, 10), 12, 13, 14, 19, 20)
+        statuses = ("missing", "late", "undefined", "not_due")
+        ep90_overrides = {
+            str(cell_no): self._synthetic_cell(cell_no, statuses[idx % len(statuses)])
+            for idx, cell_no in enumerate(pre_cells)
+        }
+        self._write_grid(grid_path, checked_at, {"ep90": self._synthetic_episode(past_1, ep90_overrides)})
+
+        with mock.patch.object(hp, "PODCAST_GRID", grid_path), \
+                mock.patch.object(hp, "PODCAST_SHADOW_INDEX", index_path):
+            text = self._cli()
+            self.assertNotIn("## 正式機異常", text)
+            self.assertTrue(
+                text.startswith("正式機 7 項全部正常\n已播完、當時有缺，不用補：EP90 14 項\n"),
+                text,
+            )
+            data = self._report()
+            repo_res = data["repos"][0]
+            for existing_key in ("repo", "status", "total", "abnormal", "items", "paused", "reason"):
+                self.assertIn(existing_key, repo_res)
+            self.assertEqual((repo_res["status"], repo_res["total"], repo_res["abnormal"]), ("ok", 21, 0))
+            self.assertEqual(data["abnormal"], 0)
+            self.assertEqual(len(repo_res["suppressed"]), 14)
+            sup_by_cell = {entry["cell"]: entry for entry in repo_res["suppressed"]}
+            for cell_no in pre_cells:
+                self.assertEqual(sup_by_cell[str(cell_no)]["episode"], "ep90")
+                self.assertEqual(sup_by_cell[str(cell_no)]["reason"], "aired_pre_broadcast")
+            item_by_id = {item["id"]: item for item in repo_res["items"]}
+            for cell_no in pre_cells:
+                self.assertEqual(item_by_id[f"grid-ep90-{cell_no}"]["suppressed_reason"], "aired_pre_broadcast")
+            self.assertNotIn("suppressed_reason", item_by_id["grid-ep90-15"])
+
+            # Add second aired episode with an abnormal post-broadcast cell -> summary line is last.
+            ep91_overrides = {
+                "2": self._synthetic_cell(2, "missing"),
+                "19": self._synthetic_cell(19, "late"),
+                "16": self._synthetic_cell(16, "missing"),
+            }
+            self._write_grid(grid_path, checked_at, {
+                "ep91": self._synthetic_episode(past_2, ep91_overrides),
+                "ep90": self._synthetic_episode(past_1, ep90_overrides),
+            })
+            mixed_text = self._cli()
+            prod_block = mixed_text.split("\n\n", 1)[0]
+            prod_lines = prod_block.splitlines()
+            self.assertEqual(prod_lines[0], "## 正式機異常")
+            self.assertIn("jcv-podcast｜EP91 字幕｜缺產出", prod_block)
+            self.assertIn("不用補 16；", prod_lines[-2])
+            self.assertEqual(prod_lines[-1], "已播完、當時有缺，不用補：EP90 14 項、EP91 2 項")
+
+            # No suppressed items -> line omitted.
+            self._write_grid(grid_path, checked_at, {"ep90": self._synthetic_episode(past_1)})
+            clean_text = self._cli()
+            self.assertNotIn("已播完、當時有缺，不用補", clean_text)
+            self.assertTrue(clean_text.startswith("正式機 21 項全部正常\n"))
+
+    def test_podcast_grid_updated_after_run_starts_is_not_read_error(self):
+        slow_payload = self._payload("ok")
+        slow_payload["repo"] = "slow"
+        pod_payload = self._payload("ok")
+        pod_payload["repo"] = "jcv-podcast"
+        pod_payload["items"][0]["id"] = "postclose"
+        grid_path = self.root / "grid.json"
+        index_path = self.root / "no-shadow-index.json"
+        past_1 = (datetime.now(TZ_TAIPEI).date() - timedelta(days=2)).isoformat()
+        ep90 = self._synthetic_episode(past_1)
+        slow_script = self._script(
+            "import datetime as _dt, pathlib\n"
+            "time.sleep(0.05)\n"
+            f"p = pathlib.Path({str(grid_path)!r})\n"
+            "tz = _dt.timezone(_dt.timedelta(hours=8))\n"
+            "grid = {\n"
+            "  'schema': 'jcv.podcast-grid/v1',\n"
+            "  'checked_at': _dt.datetime.now(tz).isoformat(),\n"
+            f"  'episodes': {{'ep90': {ep90!r}}},\n"
+            "}\n"
+            "p.write_text(json.dumps(grid, ensure_ascii=False), encoding='utf-8')\n"
+            f"print(json.dumps({slow_payload!r}))\n"
+        )
+        pod_script = self._script(f"print(json.dumps({pod_payload!r}))")
+        self._configure(slow=slow_script, **{"jcv-podcast": pod_script})
+
+        with mock.patch.object(hp, "PODCAST_GRID", grid_path), \
+                mock.patch.object(hp, "PODCAST_SHADOW_INDEX", index_path):
+            text = self._cli()
+            self.assertNotIn("grid.json 讀不到", text)
+            repo_res = self._report()["repos"][1]
+            self.assertEqual(repo_res["repo"], "jcv-podcast")
+            self.assertEqual((repo_res["status"], repo_res["abnormal"]), ("ok", 0))
+            self.assertNotIn("grid-error", [item["id"] for item in repo_res["items"]])
+
+    def test_podcast_aired_requires_past_air_date_and_ok_transcript(self):
+        self._setup_podcast_repo()
+        now_dt = datetime.now(TZ_TAIPEI)
+        checked_at = now_dt.isoformat()
+        today = now_dt.date().isoformat()
+        past_1 = (now_dt.date() - timedelta(days=2)).isoformat()
+        grid_path = self.root / "grid.json"
+        index_path = self.root / "no-shadow-index.json"
+        pre_missing = {str(i): self._synthetic_cell(i, "missing") for i in (1, 2, 12, 19, 20)}
+
+        cases = (
+            ("transcript_missing", past_1, {**pre_missing, "15": self._synthetic_cell(15, "missing")}, 6),
+            ("transcript_late", past_1, {**pre_missing, "15": self._synthetic_cell(15, "late")}, 6),
+            ("transcript_not_due", past_1, {**pre_missing, "15": self._synthetic_cell(15, "not_due")}, 5),
+            ("air_date_is_today", today, pre_missing, 5),
+            ("air_date_missing", None, pre_missing, 5),
+            ("air_date_invalid", "bad-date", pre_missing, 5),
+        )
+        with mock.patch.object(hp, "PODCAST_GRID", grid_path), \
+                mock.patch.object(hp, "PODCAST_SHADOW_INDEX", index_path):
+            for label, air_date, overrides, expected_abnormal in cases:
+                with self.subTest(case=label):
+                    ep = self._synthetic_episode(air_date, overrides)
+                    if air_date is None:
+                        del ep["air_date"]
+                    self._write_grid(grid_path, checked_at, {"ep90": ep})
+                    text = self._cli()
+                    self.assertNotIn("grid.json 讀不到", text)
+                    self.assertNotIn("已播完、當時有缺，不用補", text)
+                    repo_res = self._report()["repos"][0]
+                    self.assertEqual(repo_res["suppressed"], [])
+                    self.assertEqual(repo_res["abnormal"], expected_abnormal)
+
+    def test_podcast_cell10_shadow_index_rules_and_fail_closed(self):
+        self._setup_podcast_repo()
+        now_dt = datetime.now(TZ_TAIPEI)
+        checked_at = now_dt.isoformat()
+        today = now_dt.date().isoformat()
+        past_1 = (now_dt.date() - timedelta(days=2)).isoformat()
+        grid_path = self.root / "grid.json"
+        index_path = self.root / "shadow-index.json"
+        valid_ref = {"path": "data/strategy-evaluation/review-0001-0002.json", "sha256": "b" * 64}
+        valid_index = self._synthetic_shadow_index(
+            entries=[
+                {"episode": "ep90", "sequence": 1},
+                {"episode": "ep91", "sequence": 2},
+                {"episode": "ep92", "sequence": 3},
+                {"episode": "ep93", "sequence": 5},
+                {"episode": "ep94", "sequence": 4},
+                {"episode": "ep96", "sequence": 7},
+            ],
+            reviews=[
+                {"start_sequence": 1, "end_sequence": 2, "review_ref": valid_ref},
+                {"start_sequence": 4, "end_sequence": 4, "review_ref": None},
+                {"start_sequence": 7, "end_sequence": 7, "review_ref": valid_ref},
+            ],
+            owner_corrections=[
+                {"episode": "ep91", "sequence": 2},
+                {"episode": "ep93", "sequence": 5},
+                {"episode": "ep95", "sequence": 6},
+                {"episode": "ep96", "sequence": 99},
+            ],
+        )
+        episodes = {
+            "ep90": self._synthetic_episode(past_1, {"10": self._synthetic_cell(10, "missing")}),
+            "ep91": self._synthetic_episode(past_1, {"10": self._synthetic_cell(10, "missing")}),
+            "ep92": self._synthetic_episode(past_1, {"10": self._synthetic_cell(10, "missing")}),
+            "ep93": self._synthetic_episode(today, {"10": self._synthetic_cell(10, "missing")}),
+            "ep94": self._synthetic_episode(past_1, {"10": self._synthetic_cell(10, "missing")}),
+            "ep95": self._synthetic_episode(past_1, {"10": self._synthetic_cell(10, "missing")}),
+            "ep96": self._synthetic_episode(past_1, {"10": self._synthetic_cell(10, "missing")}),
+        }
+        self._write_grid(grid_path, checked_at, episodes)
+        index_path.write_text(json.dumps(valid_index, ensure_ascii=False), encoding="utf-8")
+
+        with mock.patch.object(hp, "PODCAST_GRID", grid_path), \
+                mock.patch.object(hp, "PODCAST_SHADOW_INDEX", index_path):
+            repo_res = self._report()["repos"][0]
+            sup = {entry["id"]: entry["reason"] for entry in repo_res["suppressed"]}
+            self.assertEqual(sup, {
+                "grid-ep90-10": "shadow_review",
+                "grid-ep91-10": "shadow_owner_correction",
+                "grid-ep93-10": "shadow_owner_correction",
+            })
+            self.assertEqual(repo_res["abnormal"], 4)
+            text = self._cli()
+            self.assertIn("EP92 自動選股名單｜缺產出", text)
+            self.assertIn("EP94 自動選股名單｜缺產出", text)
+            self.assertIn("EP95 自動選股名單｜缺產出", text)
+            self.assertIn("EP96 自動選股名單｜缺產出", text)
+
+        # Single aired episode with cell 2 & cell 10 missing to test fail-closed index cases.
+        self._write_grid(grid_path, checked_at, {
+            "ep90": self._synthetic_episode(past_1, {
+                "2": self._synthetic_cell(2, "missing"),
+                "10": self._synthetic_cell(10, "missing"),
+            }),
+        })
+        symlink_target = self.root / "shadow-target.json"
+        symlink_target.write_text(json.dumps(valid_index, ensure_ascii=False), encoding="utf-8")
+        symlink_path = self.root / "shadow-link.json"
+        symlink_path.symlink_to(symlink_target)
+
+        missing_path = self.root / "shadow-missing.json"
+        with mock.patch.object(hp, "PODCAST_GRID", grid_path), \
+                mock.patch.object(hp, "PODCAST_SHADOW_INDEX", missing_path):
+            repo_res = self._report()["repos"][0]
+            self.assertEqual([s["id"] for s in repo_res["suppressed"]], ["grid-ep90-2"])
+            self.assertEqual(repo_res["abnormal"], 1)
+
+        with mock.patch.object(hp, "PODCAST_GRID", grid_path), \
+                mock.patch.object(hp, "PODCAST_SHADOW_INDEX", symlink_path):
+            repo_res = self._report()["repos"][0]
+            self.assertEqual([s["id"] for s in repo_res["suppressed"]], ["grid-ep90-2"])
+            self.assertEqual(repo_res["abnormal"], 1)
+
+        bad_json_path = self.root / "shadow-bad.json"
+        bad_contents = [
+            "{not json",
+            json.dumps(self._synthetic_shadow_index(
+                entries=[{"episode": "ep90", "sequence": 1}],
+                reviews="not-a-list",
+            )),
+            json.dumps(self._synthetic_shadow_index(
+                entries=[{"episode": "ep90", "sequence": 1}],
+                reviews=[{"start_sequence": 1, "end_sequence": 2}],
+            )),
+            json.dumps(self._synthetic_shadow_index(
+                entries=[{"episode": "ep90", "sequence": 1}],
+                reviews=[{"start_sequence": 1, "end_sequence": 2, "review_ref": {"path": "x.json"}}],
+            )),
+            json.dumps(self._synthetic_shadow_index(
+                entries=[{"episode": "ep90", "sequence": 1}],
+                reviews=[{"start_sequence": 3, "end_sequence": 1, "review_ref": valid_ref}],
+            )),
+            json.dumps(self._synthetic_shadow_index(
+                entries=[{"episode": "ep90", "sequence": 1}],
+                reviews=[{"start_sequence": True, "end_sequence": 2, "review_ref": valid_ref}],
+            )),
+            json.dumps(self._synthetic_shadow_index(
+                entries=[{"episode": "ep90", "sequence": 1}],
+                reviews=[{"start_sequence": "1", "end_sequence": 2, "review_ref": valid_ref}],
+            )),
+            json.dumps(self._synthetic_shadow_index(
+                entries=[{"episode": "ep90", "sequence": 1}],
+                reviews=[{"start_sequence": 1, "end_sequence": 2, "review_ref": {"path": "", "sha256": "b" * 64}}],
+            )),
+            json.dumps(self._synthetic_shadow_index(
+                entries=[{"episode": "ep90", "sequence": 1}],
+                reviews=[{"start_sequence": 1, "end_sequence": 2, "review_ref": "bad-ref"}],
+            )),
+            json.dumps(self._synthetic_shadow_index(
+                entries=[{"episode": "ep90", "sequence": 1}],
+                owner_corrections=[{"episode": "ep90"}],
+            )),
+            json.dumps(self._synthetic_shadow_index(
+                entries=[{"episode": "ep90", "sequence": 1}],
+                owner_corrections=[{"episode": "ep90", "sequence": None}],
+            )),
+        ]
+        with mock.patch.object(hp, "PODCAST_GRID", grid_path), \
+                mock.patch.object(hp, "PODCAST_SHADOW_INDEX", bad_json_path):
+            for idx, content in enumerate(bad_contents):
+                with self.subTest(bad_index=idx):
+                    bad_json_path.write_text(content, encoding="utf-8")
+                    repo_res = self._report()["repos"][0]
+                    self.assertEqual([s["id"] for s in repo_res["suppressed"]], ["grid-ep90-2"])
+                    self.assertEqual(repo_res["abnormal"], 1)
+
+    def test_podcast_post_broadcast_and_error_flags_never_suppressed(self):
+        self._setup_podcast_repo()
+        now_dt = datetime.now(TZ_TAIPEI)
+        checked_at = now_dt.isoformat()
+        past_1 = (now_dt.date() - timedelta(days=2)).isoformat()
+        grid_path = self.root / "grid.json"
+        index_path = self.root / "shadow-index.json"
+        index_path.write_text(json.dumps(self._synthetic_shadow_index(
+            entries=[{"episode": "ep90", "sequence": 1}],
+            owner_corrections=[{"episode": "ep90", "sequence": 1}],
+        )), encoding="utf-8")
+        self._write_grid(grid_path, checked_at, {
+            "ep90": self._synthetic_episode(past_1, {
+                "2": self._synthetic_cell(2, "missing", read_error=True),
+                "3": self._synthetic_cell(3, "missing"),
+                "10": self._synthetic_cell(10, "missing", read_error=True),
+                "11": self._synthetic_cell(11, "missing"),
+                "14": self._synthetic_cell(14, "missing", check_error=True),
+                "16": self._synthetic_cell(16, "missing"),
+                "17": self._synthetic_cell(17, "missing"),
+                "18": self._synthetic_cell(18, "missing"),
+            }),
+        })
+        with mock.patch.object(hp, "PODCAST_GRID", grid_path), \
+                mock.patch.object(hp, "PODCAST_SHADOW_INDEX", index_path):
+            repo_res = self._report()["repos"][0]
+            self.assertEqual([s["id"] for s in repo_res["suppressed"]], ["grid-ep90-3"])
+            self.assertEqual(repo_res["abnormal"], 7)
+
+            # Cell 15 missing on past air_date keeps both cell 15 and pre-broadcast cell 3 lit.
+            self._write_grid(grid_path, checked_at, {
+                "ep90": self._synthetic_episode(past_1, {
+                    "3": self._synthetic_cell(3, "missing"),
+                    "15": self._synthetic_cell(15, "missing"),
+                }),
+            })
+            repo_res_15 = self._report()["repos"][0]
+            self.assertEqual(repo_res_15["suppressed"], [])
+            self.assertEqual(repo_res_15["abnormal"], 2)
+
+    def test_podcast_stale_or_corrupt_grid_still_reports_read_error(self):
+        self._setup_podcast_repo()
+        now_dt = datetime.now(TZ_TAIPEI)
+        stale_at = (now_dt - timedelta(minutes=46)).isoformat()
+        past_1 = (now_dt.date() - timedelta(days=2)).isoformat()
+        grid_path = self.root / "grid.json"
+        index_path = self.root / "shadow-index.json"
+        index_path.write_text(json.dumps(self._synthetic_shadow_index(
+            entries=[{"episode": "ep90", "sequence": 1}],
+            owner_corrections=[{"episode": "ep90", "sequence": 1}],
+        )), encoding="utf-8")
+
+        with mock.patch.object(hp, "PODCAST_GRID", grid_path), \
+                mock.patch.object(hp, "PODCAST_SHADOW_INDEX", index_path):
+            self._write_grid(grid_path, stale_at, {"ep90": self._synthetic_episode(past_1)})
+            stale_text = self._cli()
+            self.assertIn("Podcast 產出驗收｜讀不到", stale_text)
+
+            grid_path.write_text("{corrupt", encoding="utf-8")
+            corrupt_text = self._cli()
+            self.assertIn("Podcast 產出驗收｜讀不到", corrupt_text)
+
+    def test_podcast_canary_breaking_latest_cell16_adds_one_abnormal(self):
+        self._setup_podcast_repo()
+        now_dt = datetime.now(TZ_TAIPEI)
+        checked_at = now_dt.isoformat()
+        past_1 = (now_dt.date() - timedelta(days=2)).isoformat()
+        past_2 = (now_dt.date() - timedelta(days=1)).isoformat()
+        grid_path = self.root / "grid.json"
+        index_path = self.root / "shadow-index.json"
+        valid_ref = {"path": "data/strategy-evaluation/review-0001-0001.json", "sha256": "c" * 64}
+        index_path.write_text(json.dumps(self._synthetic_shadow_index(
+            entries=[{"episode": "ep90", "sequence": 1}],
+            reviews=[{"start_sequence": 1, "end_sequence": 1, "review_ref": valid_ref}],
+        )), encoding="utf-8")
+        episodes = {
+            "ep90": self._synthetic_episode(past_1, {
+                "2": self._synthetic_cell(2, "missing"),
+                "10": self._synthetic_cell(10, "missing"),
+                "19": self._synthetic_cell(19, "missing"),
+            }),
+            "ep91": self._synthetic_episode(past_2, {
+                "10": self._synthetic_cell(10, "missing"),
+            }),
+        }
+        with mock.patch.object(hp, "PODCAST_GRID", grid_path), \
+                mock.patch.object(hp, "PODCAST_SHADOW_INDEX", index_path):
+            self._write_grid(grid_path, checked_at, episodes)
+            baseline = self._report()["abnormal"]
+            self.assertEqual(baseline, 1)
+
+            episodes["ep91"]["cells"]["16"] = self._synthetic_cell(16, "missing")
+            self._write_grid(grid_path, checked_at, episodes)
+            after_json = self._report()
+            self.assertEqual(after_json["abnormal"], baseline + 1)
+            self.assertIn("EP91 字幕｜缺產出", self._cli())
 
     def test_example_lists_five_inactive_repos(self):
         self.config = HERE / "prod-checks.example.json"
@@ -2073,6 +2486,195 @@ class HaPendingCdContractAndReleaseTests(unittest.TestCase):
             ok3, err3, _ = release.verify_release_dir(rel3)
             self.assertFalse(ok3)
             self.assertIn("unexpected release file", err3)
+
+
+class HaFixRegressionTests(unittest.TestCase):
+    """回歸測試：ops-watch-02、ops-pending-01、ops-pending-02、OTHER_ALERT_KEY_RE。"""
+
+    def _analyze_text(self, text: str, now_dt: datetime) -> dict[str, object]:
+        with tempfile.TemporaryDirectory(prefix="ha-fix-unit-", dir=_ensure_temp_base()) as tmp:
+            inbox = Path(tmp) / "HA-inbox.md"
+            inbox.write_text(text, encoding="utf-8")
+            return hp.analyze_inbox(inbox, now_dt=now_dt)
+
+    def test_ops_watch_02_podcast_grid_unregistered_today_and_holiday_cancelled(self):
+        pw_dir = REPO_ROOT / "macmini" / "prod-watch"
+        if str(pw_dir) not in sys.path:
+            sys.path.insert(0, str(pw_dir))
+        import produce_check as pc  # noqa: E402
+
+        with tempfile.TemporaryDirectory(prefix="ha-fix-grid-", dir=_ensure_temp_base()) as tmp:
+            root = Path(tmp)
+            podcast_root = root / "podcast"
+            feed_root = root / "feed"
+            podcast_root.mkdir()
+            (feed_root / "state").mkdir(parents=True)
+            fake_checker = root / "fake_podcast_check.py"
+            fake_checker.write_text(
+                "import json\n"
+                "print(json.dumps({'schema':'jcv.prod-check/v1','repo':'jcv-podcast','checked_at':'2027-01-06T14:01:00+08:00',"
+                "'items':[{'id':'postclose','name':'postclose','status':'ok','latest':'2027-01-06T14:00:00+08:00','expected':'2027-01-06T14:00:00+08:00','detail':'ok'}]}))\n",
+                encoding="utf-8",
+            )
+            cfg = root / "prod-checks.json"
+            cfg.write_text(json.dumps({
+                "schema": "jcv.ha-pending.prod-checks/v1",
+                "repos": [{"repo": "jcv-podcast", "argv": [sys.executable, "-I", "-B", str(fake_checker)]}],
+            }), encoding="utf-8")
+            watch_state = root / "prod-watch-state.json"
+            watch_state.write_text(json.dumps({"schema": "jcv.prod-watch-state/v1", "active_issues": {}}), encoding="utf-8")
+            grid_path = root / "grid.json"
+
+            class FixedDT(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    fixed = datetime(2027, 1, 6, 14, 1, tzinfo=TZ_TAIPEI)
+                    return fixed.astimezone(tz) if tz is not None else fixed.replace(tzinfo=None)
+
+            def make_all_ok(grid):
+                for cell in grid["episodes"]["ep82"]["cells"].values():
+                    if cell["status"] != "not_applicable":
+                        cell["status"] = "ok"
+                        cell["produced_at"] = cell["deadline"] or "2026-12-30T15:00:00+08:00"
+                        cell["deadline"] = cell["deadline"] or "2026-12-30T15:15:00+08:00"
+                        cell["reason"] = None
+                return grid
+
+            # (1) 漏登：總表必須亮異常
+            (podcast_root / "episode-registry.json").write_text(json.dumps({
+                "episodes": {"ep82": {"episode": 82, "air_date": "2026-12-30", "slot_type": "wed"}}
+            }), encoding="utf-8")
+            g1 = make_all_ok(pc.build_grid(podcast_root, datetime(2027, 1, 6, 14, 0, tzinfo=TZ_TAIPEI), feed_root=feed_root))
+            grid_path.write_text(json.dumps(g1, ensure_ascii=False), encoding="utf-8")
+            with mock.patch.object(hp, "PODCAST_GRID", grid_path), mock.patch.object(hp, "datetime", FixedDT):
+                rep1 = hp.run_prod_checks(cfg, watch_state_path=watch_state, now_dt=FixedDT.now(TZ_TAIPEI))
+                txt1 = hp.format_prod_checks(rep1)
+            self.assertGreater(rep1["repos"][0]["abnormal"], 0)
+            self.assertIn("Podcast 登記表漏登", txt1)
+            self.assertIn("2027-01-06", txt1)
+
+            # (2) 休市日：不亮
+            (podcast_root / "episode-registry.json").write_text(json.dumps({
+                "holidays": ["2027-01-06"],
+                "episodes": {"ep82": {"episode": 82, "air_date": "2026-12-30", "slot_type": "wed"}},
+            }), encoding="utf-8")
+            g2 = make_all_ok(pc.build_grid(podcast_root, datetime(2027, 1, 6, 14, 0, tzinfo=TZ_TAIPEI), feed_root=feed_root))
+            grid_path.write_text(json.dumps(g2, ensure_ascii=False), encoding="utf-8")
+            with mock.patch.object(hp, "PODCAST_GRID", grid_path), mock.patch.object(hp, "datetime", FixedDT):
+                rep2 = hp.run_prod_checks(cfg, watch_state_path=watch_state, now_dt=FixedDT.now(TZ_TAIPEI))
+            self.assertEqual(rep2["repos"][0]["abnormal"], 0)
+
+            # (3) 登記停播 cancelled：不亮
+            (podcast_root / "episode-registry.json").write_text(json.dumps({
+                "episodes": {
+                    "ep82": {"episode": 82, "air_date": "2026-12-30", "slot_type": "wed"},
+                    "ep85": {"episode": 85, "air_date": "2027-01-06", "slot_type": "wed", "status": "cancelled"},
+                },
+            }), encoding="utf-8")
+            g3 = make_all_ok(pc.build_grid(podcast_root, datetime(2027, 1, 6, 14, 0, tzinfo=TZ_TAIPEI), feed_root=feed_root))
+            grid_path.write_text(json.dumps(g3, ensure_ascii=False), encoding="utf-8")
+            with mock.patch.object(hp, "PODCAST_GRID", grid_path), mock.patch.object(hp, "datetime", FixedDT):
+                rep3 = hp.run_prod_checks(cfg, watch_state_path=watch_state, now_dt=FixedDT.now(TZ_TAIPEI))
+            self.assertEqual(rep3["repos"][0]["abnormal"], 0)
+
+    def test_ops_pending_01_shared_path_strict_matching_and_cutoff(self):
+        # (a) 2027-01-03 起：同路徑兩則，HA 只明確回 07:57 -> 00:01 須留 pending
+        text_a = "\n".join([
+            "- 2027-01-04 00:01｜asst-pd｜/Volumes/JCV-Projects/tools/briefs/pd/RUN.md｜問題一：門檻是否改 10｜請裁 A 或 B",
+            "- 2027-01-04 07:57｜asst-pd｜/Volumes/JCV-Projects/tools/briefs/pd/RUN.md｜問題二：排程是否延後｜請裁 C 或 D",
+            "- 2027-01-04 08:05｜HA｜/Volumes/JCV-Projects/tools/briefs/pd/RUN.md｜回 asst-pd 07:57：裁 C｜不用回",
+        ])
+        cl_a = self._analyze_text(text_a, datetime(2027, 1, 4, 9, 0, tzinfo=TZ_TAIPEI))["classified"]
+        self.assertEqual([it.entry.dt.strftime("%H:%M") for it in cl_a["pending"]], ["00:01"])
+        self.assertEqual([it.entry.dt.strftime("%H:%M") for it in cl_a["replied"]], ["07:57"])
+
+        # (b) 2027-01-03 起：欄位三有區分（如括號註記），HA 明確對到其中一則
+        text_b = "\n".join([
+            "- 2027-01-04 00:01｜asst-pd｜briefs/pd/RUN.md（問題一）｜門檻｜請裁 A 或 B",
+            "- 2027-01-04 07:57｜asst-pd｜briefs/pd/RUN.md（問題二）｜排程｜請裁 C 或 D",
+            "- 2027-01-04 08:05｜HA｜briefs/pd/RUN.md（問題二）｜裁 C｜不用回",
+        ])
+        cl_b = self._analyze_text(text_b, datetime(2027, 1, 4, 9, 0, tzinfo=TZ_TAIPEI))["classified"]
+        self.assertEqual([it.entry.dt.strftime("%H:%M") for it in cl_b["pending"]], ["00:01"])
+        self.assertEqual([it.entry.dt.strftime("%H:%M") for it in cl_b["replied"]], ["07:57"])
+
+        # (c) 2027-01-03 起：同檔案同欄位三、HA 無時間參照 -> 全部未回，並印出「回覆對不到是哪一則」
+        text_c = "\n".join([
+            "- 2027-01-04 00:01｜asst-pd｜briefs/pd/RUN.md｜問題一｜請裁 A 或 B",
+            "- 2027-01-04 07:57｜asst-pd｜briefs/pd/RUN.md｜問題二｜請裁 C 或 D",
+            "- 2027-01-04 08:05｜HA｜briefs/pd/RUN.md｜裁 C｜不用回",
+        ])
+        now_c = datetime(2027, 1, 4, 9, 0, tzinfo=TZ_TAIPEI)
+        cl_c = self._analyze_text(text_c, now_c)["classified"]
+        self.assertEqual([it.entry.dt.strftime("%H:%M") for it in cl_c["pending"]], ["00:01", "07:57"])
+        self.assertEqual(cl_c["replied"], [])
+        self.assertIn("回覆對不到是哪一則", hp.format_report(cl_c, now_dt=now_c, skipped_count=0, inbox_path=Path("x")))
+
+        # (d) 2027-01-03 起：同路徑兩則、HA 寫了對不到的時間 -> 全部未回，並印出「回覆對不到是哪一則」
+        text_d = "\n".join([
+            "- 2027-01-04 00:01｜asst-pd｜briefs/pd/RUN.md｜問題一｜請裁 A 或 B",
+            "- 2027-01-04 07:57｜asst-pd｜briefs/pd/RUN.md｜問題二｜請裁 C 或 D",
+            "- 2027-01-04 09:40｜HA｜briefs/pd/RUN.md｜回 asst-pd 09:30：裁 C｜不用回",
+        ])
+        now_d = datetime(2027, 1, 4, 10, 0, tzinfo=TZ_TAIPEI)
+        cl_d = self._analyze_text(text_d, now_d)["classified"]
+        self.assertEqual([it.entry.dt.strftime("%H:%M") for it in cl_d["pending"]], ["00:01", "07:57"])
+        self.assertEqual(cl_d["replied"], [])
+        self.assertIn("回覆對不到是哪一則", hp.format_report(cl_d, now_dt=now_d, skipped_count=0, inbox_path=Path("x")))
+
+        # (e) 2026-12-31 以前舊行：維持舊規則，不讓歷史已回行全部變未回
+        text_old = "\n".join([
+            "- 2026-12-31 00:01｜asst-pd｜briefs/pd/RUN.md｜問題一｜請裁 A 或 B",
+            "- 2026-12-31 07:57｜asst-pd｜briefs/pd/RUN.md｜問題二｜請裁 C 或 D",
+            "- 2026-12-31 08:05｜HA｜briefs/pd/RUN.md｜裁 C｜不用回",
+        ])
+        cl_old = self._analyze_text(text_old, datetime(2027, 1, 4, 9, 0, tzinfo=TZ_TAIPEI))["classified"]
+        self.assertEqual(cl_old["pending"], [])
+        self.assertEqual([it.entry.dt.strftime("%H:%M") for it in cl_old["replied"]], ["00:01", "07:57"])
+
+    def test_ops_pending_02_leap_year_feb29_deadline(self):
+        text = "\n".join([
+            "- 2027-12-20 10:00｜t8｜briefs/a.md｜閏年測試｜請裁，最晚 2/29 前",
+            "- 2027-12-20 10:05｜t8｜briefs/b.md｜對照測試｜請裁，最晚 3/1 前",
+        ])
+        cl = self._analyze_text(text, datetime(2027, 12, 20, 12, 0, tzinfo=TZ_TAIPEI))["classified"]
+        pending = cl["pending"]
+        self.assertEqual([it.entry.content for it in pending], ["閏年測試", "對照測試"])
+        self.assertEqual(pending[0].deadline.dt.isoformat(), "2028-02-29T23:59:00+08:00")
+        self.assertEqual(pending[0].deadline.label, "2/29")
+        # 距離下個 2/29 超過 185 天時不誤跳隔年
+        self.assertIsNone(hp._infer_md_datetime(datetime(2027, 3, 5, 10, 0, tzinfo=TZ_TAIPEI), 2, 29, 23, 59))
+        # 非閏年前一年（2026 -> 2027 也不是閏年）回 None
+        self.assertIsNone(hp._infer_md_datetime(datetime(2026, 12, 20, 10, 0, tzinfo=TZ_TAIPEI), 2, 29, 23, 59))
+
+    def test_other_alert_key_regex_does_not_truncate_chinese_colon_phrases(self):
+        with tempfile.TemporaryDirectory(prefix="ha-fix-sched-", dir=_ensure_temp_base()) as tmp:
+            state = Path(tmp) / "prod-watch-state.json"
+            first_seen = "2026-12-20T00:00:00+08:00"
+            state.write_text(json.dumps({
+                "schema": "jcv.prod-watch-state/v1",
+                "active_issues": {
+                    "disk:vol:key_a": {"first_seen_utc": first_seen, "last_summary": "A"},
+                    "launchd:svc:not_running": {"first_seen_utc": first_seen, "last_summary": "B"},
+                },
+            }), encoding="utf-8")
+            now = datetime(2026, 12, 23, 12, 0, tzinfo=TZ_TAIPEI)
+            # err:timeout / exit:1 不是告警鍵，不可截斷修好日
+            res1 = hp.load_prod_watch_alerts(
+                state,
+                [(datetime(2026, 12, 23, 10, 0, tzinfo=TZ_TAIPEI), 1, "disk:vol:key_a 原因 err:timeout（exit:1）修好日 12/26")],
+                now,
+            )
+            self.assertEqual([a["key"] for a in res1["scheduled"]], ["disk:vol:key_a"])
+            self.assertEqual(res1["scheduled"][0]["scheduled_label"], "12/26")
+            # 真正的另一個告警鍵仍必須擋住跨鍵借用日期
+            res2 = hp.load_prod_watch_alerts(
+                state,
+                [(datetime(2026, 12, 23, 10, 0, tzinfo=TZ_TAIPEI), 1, "disk:vol:key_a 先觀察，launchd:svc:not_running 修好日 12/28")],
+                now,
+            )
+            self.assertEqual([a["key"] for a in res2["urgent"]], ["disk:vol:key_a"])
+            self.assertEqual([a["key"] for a in res2["scheduled"]], ["launchd:svc:not_running"])
 
 
 if __name__ == "__main__":

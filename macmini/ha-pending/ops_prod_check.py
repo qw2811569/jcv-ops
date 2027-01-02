@@ -654,6 +654,15 @@ def cache_check(path):
                 "已設定快取標記" if found else "找不到快取標記")
 
 
+def _has_nonempty_text(path, limit_bytes=65536):
+    """確認逐字稿檔案包含非空白文字且不含 NUL，避免 0-byte 或空白檔誤亮綠燈。"""
+    with path.open("rb") as stream:
+        raw = stream.read(limit_bytes)
+    if not raw or b"\x00" in raw:
+        return False
+    return bool(raw.decode("utf-8", errors="ignore").strip())
+
+
 def transcript_check(episodes, transcripts, now):
     key, name = "transcripts", "已有音檔的最新一集逐字稿"
     limit = "只看已落地音檔，無法確認 MacBook 排程是否運作"
@@ -673,8 +682,20 @@ def transcript_check(episodes, transcripts, now):
     _, episode, mtime = newest
     published = datetime.fromtimestamp(mtime, TAIPEI)
     deadline = published + timedelta(hours=6)
-    transcript = regular(transcripts / (episode + ".txt"))
+    transcript_path = transcripts / (episode + ".txt")
+    transcript = regular(transcript_path)
     if transcript:
+        if transcript.st_size <= 0:
+            return item(key, name, "empty", f"{episode} 逐字稿為空檔或內容空白。{limit}",
+                        datetime.fromtimestamp(transcript.st_mtime, TAIPEI), deadline)
+        try:
+            has_text = _has_nonempty_text(transcript_path)
+        except OSError:
+            return item(key, name, "empty", f"{episode} 逐字稿無法讀取。{limit}",
+                        datetime.fromtimestamp(transcript.st_mtime, TAIPEI), deadline)
+        if not has_text:
+            return item(key, name, "empty", f"{episode} 逐字稿為空檔或內容空白。{limit}",
+                        datetime.fromtimestamp(transcript.st_mtime, TAIPEI), deadline)
         return item(key, name, "ok", f"{episode} 逐字稿已產生。{limit}",
                     datetime.fromtimestamp(transcript.st_mtime, TAIPEI), deadline)
     late = now > deadline
@@ -1123,7 +1144,14 @@ def drive_backup_check(
         issues.append(f"雲端已留 {c_txt} 份（上限 {l_txt}），要決定清哪些；程式不會自己刪")
     if count_missing:
         issues.append("份數沒數到")
-    if data.get("prune_skipped") is True:
+    raw_prune_errors = data.get("prune_errors")
+    prune_errors = (
+        [e for e in raw_prune_errors if isinstance(e, str) and e.strip()]
+        if isinstance(raw_prune_errors, list) else []
+    )
+    if prune_errors:
+        issues.append(f"刪舊備份失敗（{len(prune_errors)} 筆），雲端會一直變多")
+    elif data.get("prune_skipped") is True:
         issues.append("舊份沒清（雲端清單列不出來），雲端會一直變多")
     if skipped_total > 0:
         issues.append(f"有 {skipped_total} 個檔沒收進去，檔名在收據")
@@ -1138,6 +1166,16 @@ def drive_backup_check(
         return item(key, name, "log_error", _prefix_problem_count("備份成功，但" + "；".join(issues), len(issues)), at, expected)
     msg = f"最近一次備份成功，已留 {valid_count} 份" if valid_count is not None else "最近一次備份成功"
     return item(key, name, "ok", msg, at, expected)
+
+
+def unmeasured_errors(watch):
+    raw = watch.get("unmeasured")
+    if not isinstance(raw, list):
+        return []
+    items = [safe_summary(x)[:40] for x in raw if isinstance(x, str) and x.strip()]
+    if not items:
+        return []
+    return ["本輪有項目量不到：" + "、".join(items[:5])]
 
 
 def produce_check_errors(watch):
@@ -1264,7 +1302,7 @@ def _load_bands_state(bands_path, handled_path, now):
                 return _state("bands.json 格式不對（day 日期無效）")
         else:
             return _state("bands.json 格式不對（day 格式不對）")
-        parsed_bundles[bundle_path] = (bad, parsed_day)
+        parsed_bundles[bundle_path] = (bad, parsed_day, entry.get("manual_day"))
 
     return _state(None, parsed_bundles)
 
@@ -1303,7 +1341,7 @@ def band_check(
     if bundle not in state["parsed_bundles"]:
         stale_msg = f"太久沒查成：{label} 沒有紀錄"
     else:
-        bad, parsed_day = state["parsed_bundles"][bundle]
+        bad, parsed_day, manual_day = state["parsed_bundles"][bundle]
         hmap = state["handled_bundles"].get(bundle, {})
         for band_name in dict.fromkeys(bad):
             note = hmap.get(band_name)
@@ -1317,6 +1355,8 @@ def band_check(
             latest = datetime(parsed_day.year, parsed_day.month, parsed_day.day, 7, 0, tzinfo=TAIPEI)
             if parsed_day < expected_date:
                 stale_msg = f"太久沒查成：{label} {parsed_day.isoformat()}"
+            elif parsed_day == expected_date and manual_day == parsed_day.isoformat():
+                stale_msg = f"太久沒查成：{label} 僅手動補查，自動尚未查成（{parsed_day.isoformat()}）"
 
     errors = []
     if new_bad:
@@ -1371,7 +1411,7 @@ def report(paths, now):
                   cd_state_errs + cd_rcpt_errs + cd_err_log,
                   stale_reason=cd_stale_reason, problem_count=cd_problem_count),
         freshness("prod-watch", "內碟巡檢與告警通知", parse_time(watch.get("at_utc")), now - HEARTBEAT,
-                  recent_error(paths["watch_err"], since) + produce_check_errors(watch)),
+                  recent_error(paths["watch_err"], since) + produce_check_errors(watch) + unmeasured_errors(watch)),
         hygiene_check(hygiene, now),
         freshness("worker-stuck", "施工終端卡住偵測", parse_time(worker.get("updated_at_utc")), now - HEARTBEAT),
         imap_check(paths["imap"], now),

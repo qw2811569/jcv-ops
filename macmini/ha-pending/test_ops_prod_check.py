@@ -125,7 +125,7 @@ class ProdCheckTests(unittest.TestCase):
             p[key].symlink_to(target)
         write(p["zshenv"], "# >>> jcv-tool-cache >>>\n")
         write(p["episodes"] / "ep99/published.mp3", "", NOW - timedelta(days=1))
-        write(p["transcripts"] / "ep99.txt", "")
+        write(p["transcripts"] / "ep99.txt", "逐字稿內容")
         for key in ("main-ci-red", "deploy-drift"):
             write(p[key], dict(status="ok", received_at=NOW.isoformat(), summary="MacBook",
                                consecutive_failures=0, interval_seconds=3300), NOW - timedelta(days=1))
@@ -812,7 +812,7 @@ class ProdCheckTests(unittest.TestCase):
         self.assertEqual(exact["status"], "ok")
         self.assertEqual(late["status"], "stale")
         self.assertIn("ep100", late["detail"])
-        write(p["transcripts"] / "ep100.txt", "")
+        write(p["transcripts"] / "ep100.txt", "逐字稿內容")
         self.assertEqual(self.items(NOW + timedelta(days=1))["transcripts"]["status"], "ok")
 
     def test_monitor_latest_receipt_ignores_mtime(self):
@@ -2851,6 +2851,68 @@ class ProdCheckTests(unittest.TestCase):
         write(self.paths["receipts"] / "unblock.json",
               {"repo": "org/jcv-ops", "component": "prod-watch", "at_utc": "2026-12-14T03:50:00Z", "sha": blk_sha, "outcome": "UNBLOCKED"})
         self.assertEqual(self.items()["cd-puller"]["status"], "ok")
+
+    def test_ops_backup_01_prune_errors_surface_even_when_ok_true(self):
+        la = self.paths["launch_agents"]
+        rec = self.paths["drive_backup"]
+        write(la / check.DRIVE_BACKUP_PLIST, "stub")
+        write(rec, {
+            "finished_at": NOW.isoformat(),
+            "ok": True,
+            "prune_skipped": False,
+            "prune_errors": ["failed to prune 2026-12-06-090000: EACCES"],
+            "packages": [],
+        })
+        res = self.items()["drive-backup"]
+        self.assertEqual(res["status"], "log_error")
+        self.assertIn("刪舊備份失敗", res["detail"])
+        self.assertIn("1 筆", res["detail"])
+
+    def test_ops_watch_01_unmeasured_surfaces_in_prod_watch_cell(self):
+        write(self.paths["watch"], {
+            "at_utc": NOW.isoformat(),
+            "unmeasured": ["launchd", "imap:latest.json"],
+        })
+        res = self.items()["prod-watch"]
+        self.assertEqual(res["status"], "log_error")
+        self.assertIn("本輪有項目量不到", res["detail"])
+        self.assertIn("launchd", res["detail"])
+
+    def test_suspect_2_transcript_empty_whitespace_nul_and_unreadable(self):
+        p = self.paths
+        ep_txt = p["transcripts"] / "ep99.txt"
+        for label, payload in (
+            ("empty_0b", b""),
+            ("whitespace", b"   \n\t\r\n"),
+            ("nul_bytes", b"\x00\x00\x00"),
+        ):
+            with self.subTest(case=label):
+                ep_txt.write_bytes(payload)
+                res = check.transcript_check(p["episodes"], p["transcripts"], NOW)
+                self.assertEqual(res["status"], "empty")
+                self.assertIn("空檔或內容空白", res["detail"])
+        ep_txt.write_bytes("ok text".encode("utf-8"))
+        with patch.object(Path, "open", side_effect=PermissionError(13, "denied")):
+            res = check.transcript_check(p["episodes"], p["transcripts"], NOW)
+        self.assertEqual(res["status"], "empty")
+        self.assertIn("無法讀取", res["detail"])
+
+    def test_suspect_3_band_check_manual_day_today_alerts_stale_after_noon(self):
+        bundle1, bundle2 = check.BANDS_EXPECTED_BUNDLES
+        self._write_bands({
+            bundle1: dict(self._bundle_entry(day="2026-12-14"), manual_day="2026-12-14"),
+            bundle2: dict(self._bundle_entry(day="2026-12-14"), manual_day="2026-12-13"),
+        })
+        before_noon = datetime.fromisoformat("2026-12-14T11:59:59+08:00")
+        at_noon = datetime.fromisoformat("2026-12-14T12:00:00+08:00")
+        items_before = self.items(before_noon)
+        self.assertEqual(items_before["band-check"]["status"], "ok")
+        self.assertEqual(items_before["band-check-archive"]["status"], "ok")
+
+        items_after = self.items(at_noon)
+        self.assertEqual(items_after["band-check"]["status"], "stale")
+        self.assertIn("僅手動補查", items_after["band-check"]["detail"])
+        self.assertEqual(items_after["band-check-archive"]["status"], "ok")
 
 
 if __name__ == "__main__":
