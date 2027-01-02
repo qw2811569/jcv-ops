@@ -1659,6 +1659,104 @@ class Jo60Tests(unittest.TestCase):
         self.cycle(stamp="23T18:20", config=enabled)
         self.assertEqual(self.dispatch.call_count, 2)
 
+    def test_ops_watch_03_item14_r1_late_then_r2_late_realerts_once(self):
+        self.write("episode-registry.json", {"episodes": {
+            "ep82": self.registry["episodes"]["ep82"],
+            "ep85": {"air_date": "2027-01-06", "slot_type": "wed"},
+        }})
+
+        def deliver_and_preflight(rev, draft_stamp, preflight_stamp):
+            folder = f"data/drive-received/ep85/r{rev}/"
+            raw = _syn_md(85, 1200 + rev * 50)
+            digest = self.write(folder + pc.SCRIPT, raw, mtime=draft_stamp)
+            self.write(folder + "receipt.json", {
+                "episode": 85,
+                "revision": rev,
+                "complete": True,
+                "at": at(draft_stamp).isoformat(),
+                "files": [{"name": pc.SCRIPT, "sha256": digest, "bytes": len(raw)}],
+            }, mtime=draft_stamp)
+            self.write("data/recording-preflight/ep85/latest.json", {
+                "episode": 85,
+                "checked_draft": {
+                    "episode": 85,
+                    "revision": f"r{rev}",
+                    "script_sha256": digest,
+                    "checked_at": at(preflight_stamp).isoformat(),
+                },
+            }, mtime=preflight_stamp)
+
+        enabled = {"produce_check": {"preflight_enabled": True}}
+        deliver_and_preflight(1, "2027-01-06T15:00", "2027-01-06T15:20")
+        self.cycle(stamp="2027-01-06T15:25", config=enabled)
+        self.assertEqual(self.dispatch.call_count, 1)
+        self.assertIn("EP85 第 14 項", self.dispatch.call_args.args[0])
+        after1 = json.loads((self.state / "produce-state.json").read_text(encoding="utf-8"))
+        self.assertEqual(after1["sent_deadlines"]["ep85:14"], "2027-01-06T15:15:00+08:00")
+
+        deliver_and_preflight(2, "2027-01-06T16:00", "2027-01-06T16:20")
+        self.cycle(stamp="2027-01-06T16:25", config=enabled)
+        self.assertEqual(self.dispatch.call_count, 2)
+        self.assertIn("EP85 第 14 項", self.dispatch.call_args.args[0])
+        after2 = json.loads((self.state / "produce-state.json").read_text(encoding="utf-8"))
+        self.assertEqual(after2["sent_deadlines"]["ep85:14"], "2027-01-06T16:15:00+08:00")
+
+        # 同一新期限下一輪不重複通知
+        self.cycle(stamp="2027-01-06T16:40", config=enabled)
+        self.assertEqual(self.dispatch.call_count, 2)
+
+    def test_ops_watch_03_rescheduled_air_date_late_realerts_once(self):
+        self.write("episode-registry.json", {"episodes": {
+            "ep82": self.registry["episodes"]["ep82"],
+            "ep85": {"air_date": "2027-01-13", "slot_type": "wed"},
+        }})
+        self.write("ep85/sector-board.json", {
+            "episode": 85,
+            "window": {"fetched_at": at("2027-01-13T18:40").isoformat()},
+            "rows": _syn_sector_rows(),
+        }, mtime="2027-01-13T18:40")
+        saved = {
+            "baseline": 82,
+            "generation": 1,
+            "sent": {"ep85:5": "restored"},
+            "sent_deadlines": {"ep85:5": "2027-01-06T18:30:00+08:00"},
+        }
+        self.state.mkdir(parents=True, exist_ok=True)
+        for name in ("produce-state.json", "produce-state-backup.json"):
+            (self.state / name).write_text(json.dumps(saved), encoding="utf-8")
+
+        self.cycle(stamp="2027-01-13T18:45")
+        self.assertTrue(any("EP85 第 5 項" in c.args[0] for c in self.dispatch.call_args_list))
+        after = json.loads((self.state / "produce-state.json").read_text(encoding="utf-8"))
+        self.assertEqual(after["sent_deadlines"]["ep85:5"], "2027-01-13T18:30:00+08:00")
+        count_after = self.dispatch.call_count
+        self.cycle(stamp="2027-01-13T19:00")
+        self.assertEqual(self.dispatch.call_count, count_after)
+
+    def test_ops_watch_02_holiday_and_cancelled_suppress_unregistered_today(self):
+        # 休市日（registry.holidays）不標漏登
+        self.write("episode-registry.json", {
+            "holidays": ["2027-01-06"],
+            "episodes": {"ep82": self.registry["episodes"]["ep82"]},
+        })
+        self.assertIsNone(self.grid("2027-01-06T12:00").get("unregistered_today"))
+        # 透過 holidays 參數傳入也不標漏登
+        self.write("episode-registry.json", {
+            "episodes": {"ep82": self.registry["episodes"]["ep82"]},
+        })
+        g_param = pc.build_grid(self.root, at("2027-01-08T12:00"), feed_root=self.feed_root, holidays=["2027-01-08"])
+        self.assertIsNone(g_param.get("unregistered_today"))
+        # 一般未登記週三 12:00 仍標漏登
+        self.assertEqual(self.grid("2027-01-06T12:00").get("unregistered_today"), "2027-01-06")
+        # 登記停播 cancelled 也不標漏登
+        self.write("episode-registry.json", {
+            "episodes": {
+                "ep82": self.registry["episodes"]["ep82"],
+                "ep85": {"air_date": "2027-01-06", "slot_type": "wed", "status": "cancelled"},
+            },
+        })
+        self.assertIsNone(self.grid("2027-01-06T12:00").get("unregistered_today"))
+
 
 if __name__ == "__main__":
     unittest.main()
