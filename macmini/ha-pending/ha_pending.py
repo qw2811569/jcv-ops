@@ -1412,14 +1412,137 @@ def _parse_prod_output(output: bytes, repo: str) -> list[dict]:
 
 
 PODCAST_GRID = Path("~/Library/Logs/jiucai-disk-watch/grid.json")
+PODCAST_SHADOW_INDEX = Path(
+    "/Volumes/JCV-Projects/runtime/jcv-podcast/podcast/data/strategy-evaluation/research-mainline-shadow-index.json"
+)
+PODCAST_PRE_BROADCAST_CELLS = frozenset(
+    str(i) for i in (*range(1, 10), 12, 13, 14, 19, 20)
+)
+# Cells 11, 15, 16, 17, 18 are post-broadcast (never suppressed).
+# Cell 10 is suppressed only when handled in PODCAST_SHADOW_INDEX.
 GRID_STATUS = {"missing": "缺產出", "late": "逾期", "not_due": "未到期", "undefined": "待判定"}
 GRID_WAITING = ("not_due", "undefined")
 REQUIRED_GRID_CELLS = frozenset(str(i) for i in range(1, 19))
 
 
-def _podcast_items():
+def _is_non_negative_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _is_episode_aired(row: dict, cells: dict, today: date) -> bool:
+    raw_air = row.get("air_date")
+    if not isinstance(raw_air, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", raw_air):
+        return False
+    try:
+        air_date = date.fromisoformat(raw_air)
+    except ValueError:
+        return False
+    return air_date < today and cells["15"]["status"] == "ok"
+
+
+def _load_shadow_index_handled(path: Path) -> dict[str, str]:
+    """Return {episode: reason} for episodes handled in the shadow index.
+
+    Fail closed (return {}) on any missing, symlinked, oversized, or malformed index.
+    """
+    try:
+        resolved_path = path.expanduser()
+        if (
+            resolved_path.is_symlink()
+            or not resolved_path.is_file()
+            or resolved_path.stat().st_size > 16 * 1024 * 1024
+        ):
+            return {}
+        data = json.loads(resolved_path.read_text(encoding="utf-8"), parse_constant=_reject_constant)
+        if not isinstance(data, dict) or data.get("contract_version") != "research-mainline-shadow-index-v1":
+            return {}
+        entries = data.get("entries")
+        reviews = data.get("reviews")
+        corrections = data.get("owner_corrections", [])
+        if not isinstance(entries, list) or not isinstance(reviews, list) or not isinstance(corrections, list):
+            return {}
+
+        ep_seq: dict[str, int] = {}
+        for entry in entries:
+            if not isinstance(entry, dict):
+                return {}
+            ep = entry.get("episode")
+            seq = entry.get("sequence")
+            if not isinstance(ep, str) or not re.fullmatch(r"ep[1-9][0-9]*", ep):
+                return {}
+            if not _is_non_negative_int(seq):
+                return {}
+            if ep in ep_seq and ep_seq[ep] != seq:
+                return {}
+            ep_seq[ep] = seq
+
+        review_ranges: list[tuple[int, int]] = []
+        for rev in reviews:
+            if not isinstance(rev, dict) or "review_ref" not in rev:
+                return {}
+            start = rev.get("start_sequence")
+            end = rev.get("end_sequence")
+            if not _is_non_negative_int(start) or not _is_non_negative_int(end) or start > end:
+                return {}
+            ref = rev["review_ref"]
+            if ref is None:
+                continue
+            if (
+                not isinstance(ref, dict)
+                or not isinstance(ref.get("path"), str)
+                or not ref["path"].strip()
+                or not isinstance(ref.get("sha256"), str)
+                or not ref["sha256"].strip()
+            ):
+                return {}
+            review_ranges.append((start, end))
+
+        corrected_eps: set[str] = set()
+        for corr in corrections:
+            if not isinstance(corr, dict):
+                return {}
+            ep = corr.get("episode")
+            if not isinstance(ep, str) or not re.fullmatch(r"ep[1-9][0-9]*", ep):
+                return {}
+            if "sequence" in corr and corr["sequence"] is not None and not _is_non_negative_int(corr["sequence"]):
+                return {}
+            corrected_eps.add(ep)
+
+        handled: dict[str, str] = {}
+        for ep, seq in ep_seq.items():
+            if any(start <= seq <= end for start, end in review_ranges):
+                handled[ep] = "shadow_review"
+        for ep in corrected_eps:
+            handled[ep] = "shadow_owner_correction"
+        return handled
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        return {}
+
+
+def _podcast_suppress_reason(
+    ep: str,
+    index: str,
+    cell: dict,
+    *,
+    aired: bool,
+    shadow_handled: dict[str, str],
+) -> str | None:
+    if cell["status"] == "ok":
+        return None
+    if cell.get("read_error") or cell.get("check_error"):
+        return None
+    if index in PODCAST_PRE_BROADCAST_CELLS:
+        return "aired_pre_broadcast" if aired else None
+    if index == "10":
+        return shadow_handled.get(ep)
+    return None
+
+
+def _podcast_items(now_dt: datetime | None = None):
     """A failed/stale snapshot must not leave only green schedule checks."""
     path = PODCAST_GRID.expanduser()
+    ref_now = (now_dt or datetime.now(TZ_TAIPEI)).astimezone(TZ_TAIPEI)
+    today = ref_now.date()
     try:
         if path.is_symlink() or not path.is_file() or path.stat().st_size > 16 * 1024 * 1024:
             raise ValueError
@@ -1427,9 +1550,10 @@ def _podcast_items():
         if grid["schema"] != "jcv.podcast-grid/v1" or not grid["episodes"]:
             raise ValueError
         checked = datetime.fromisoformat(grid["checked_at"])
-        age = datetime.now(TZ_TAIPEI) - checked
+        age = ref_now - checked
         if not timedelta(0) <= age <= timedelta(minutes=45):
             raise ValueError
+        shadow_handled = _load_shadow_index_handled(PODCAST_SHADOW_INDEX)
         items = []
         for ep, row in grid["episodes"].items():
             cells = row["cells"]
@@ -1438,6 +1562,7 @@ def _podcast_items():
                     or not REQUIRED_GRID_CELLS.issubset(cells)
                     or not all(re.fullmatch(r"[1-9][0-9]*", k) for k in cells)):
                 raise ValueError
+            aired = _is_episode_aired(row, cells, today)
             for index, cell in cells.items():
                 status = cell["status"]
                 if status == "not_applicable":
@@ -1449,11 +1574,17 @@ def _podcast_items():
                         raise ValueError
                 if status in ("ok", "late") and not (cell["produced_at"] and cell["deadline"]):
                     raise ValueError
-                items.append({
+                item = {
                     "id": f"grid-{ep}-{index}", "name": f"{ep.upper()} {_prod_text(cell['name'])[:40]}",
                     "status": status, "latest": cell["produced_at"], "expected": cell["deadline"],
                     "detail": _prod_text(cell.get("current", cell)["path"] + " " + (cell["reason"] or ""))[:200],
-                })
+                }
+                suppress_reason = _podcast_suppress_reason(
+                    ep, index, cell, aired=aired, shadow_handled=shadow_handled
+                )
+                if suppress_reason is not None:
+                    item["suppressed_reason"] = suppress_reason
+                items.append(item)
         if not items:
             raise ValueError
         if grid.get("errors"):
@@ -1466,7 +1597,7 @@ def _podcast_items():
                      expected=None, detail="grid.json 讀不到、內容錯誤或超過 45 分鐘未更新")]
 
 
-def _with_podcast_grid(items):
+def _with_podcast_grid(items, now_dt: datetime | None = None):
     # These upstream composite checks are superseded by episode-specific evidence.
     replaced = {"research-brief", "weekly-scorecard", "postrecord", "biaotai-preview"}
     schedules = {"drive-receive", "postclose", "recording-preflight", "release"}
@@ -1477,7 +1608,7 @@ def _with_podcast_grid(items):
         if item["id"] in schedules:
             item["name"] = "排程有沒有跑：" + item["name"]
         kept.append(item)
-    return kept + _podcast_items()
+    return kept + _podcast_items(now_dt=now_dt)
 
 
 def _parse_utc_iso(value: object) -> datetime | None:
@@ -1819,10 +1950,11 @@ def run_prod_checks(
     schedule_lines: list[tuple[datetime, int, str]] | tuple[tuple[datetime, int, str], ...] = (),
     now_dt: datetime | None = None,
 ) -> dict:
+    effective_now = (now_dt or datetime.now(TZ_TAIPEI)).astimezone(TZ_TAIPEI)
     watch_alerts = load_prod_watch_alerts(
         watch_state_path or DEFAULT_PROD_WATCH_STATE,
         list(schedule_lines),
-        now_dt or datetime.now(TZ_TAIPEI),
+        effective_now,
     )
     watch_urgent = len(watch_alerts["urgent"]) + (1 if watch_alerts["error"] else 0)
     try:
@@ -1860,7 +1992,7 @@ def run_prod_checks(
             except ValueError as exc:
                 reason = _prod_text(str(exc))[:200]
         if repo == "jcv-podcast" and argv is not None:
-            items = _with_podcast_grid(items)
+            items = _with_podcast_grid(items, now_dt=effective_now)
         paused_cfg = entry.get("paused")
         paused_id_set = set(paused_cfg["items"]) if paused_cfg else set()
         paused_ids = [item["id"] for item in items if item["id"] in paused_id_set]
@@ -1875,9 +2007,25 @@ def run_prod_checks(
             status = "failed"
             reason = f"暫停的項目 id 重複：{dup_paused_id}"
             paused_ids = []
-            active_items = items
-        else:
-            active_items = [item for item in items if item["id"] not in paused_id_set]
+            paused_id_set = set()
+        suppressed_items = []
+        active_items = []
+        for item in items:
+            if item["id"] in paused_id_set:
+                continue
+            sup_reason = item.get("suppressed_reason")
+            if sup_reason:
+                m = re.fullmatch(r"grid-(ep[1-9][0-9]*)-([1-9][0-9]*)", item["id"])
+                suppressed_items.append({
+                    "id": item["id"],
+                    "episode": m.group(1) if m else None,
+                    "cell": m.group(2) if m else None,
+                    "name": item["name"],
+                    "status": item["status"],
+                    "reason": sup_reason,
+                })
+                continue
+            active_items.append(item)
         waiting = sum(item["status"] in GRID_WAITING for item in active_items)
         abnormal = sum(item["status"] != "ok" for item in active_items) - waiting
         if status == "ok":
@@ -1885,7 +2033,7 @@ def run_prod_checks(
         repo_result = {
             "repo": _prod_text(repo), "status": status,
             "total": len(items), "abnormal": abnormal, "items": items,
-            "paused": paused_ids, "reason": reason,
+            "paused": paused_ids, "suppressed": suppressed_items, "reason": reason,
         }
         if paused_ids:
             repo_result["paused_reason"] = paused_cfg["reason"]
@@ -1906,6 +2054,8 @@ def format_prod_checks(report: dict) -> str:
     missing = []
     paused_lines = []
     paused_count = 0
+    suppressed_count = 0
+    suppressed_ep_counts: dict[str, int] = {}
     lines = ["## 正式機異常"]
     waiting = 0
     if watch.get("error"):
@@ -1927,6 +2077,13 @@ def format_prod_checks(report: dict) -> str:
     for result in report["repos"]:
         repo = result["repo"]
         paused_id_set = set(result.get("paused") or ())
+        suppressed_list = result.get("suppressed") or ()
+        suppressed_id_set = {entry["id"] for entry in suppressed_list}
+        suppressed_count += len(suppressed_list)
+        for entry in suppressed_list:
+            ep = entry.get("episode")
+            if isinstance(ep, str) and ep:
+                suppressed_ep_counts[ep] = suppressed_ep_counts.get(ep, 0) + 1
         paused_names = [
             item["name"] for item in result["items"] if item["id"] in paused_id_set
         ]
@@ -1939,7 +2096,7 @@ def format_prod_checks(report: dict) -> str:
                 f"{repo}｜{'、'.join(paused_names)}"
             )
         for item in result["items"]:
-            if item["id"] in paused_id_set:
+            if item["id"] in paused_id_set or item["id"] in suppressed_id_set:
                 continue
             if item["status"] != "ok":
                 waiting += int(item["status"] in GRID_WAITING)
@@ -1952,10 +2109,25 @@ def format_prod_checks(report: dict) -> str:
             missing.append(f"{repo} 尚未提供檢查")
         elif result["status"] in ("failed", "skipped"):
             failures.append(f"{repo} 檢查失敗：{result['reason']}")
+    suppressed_line = None
+    if suppressed_ep_counts:
+        def _ep_sort_key(ep_key: str) -> tuple[int, int | str]:
+            if re.fullmatch(r"ep[1-9][0-9]*", ep_key):
+                return (0, int(ep_key[2:]))
+            return (1, ep_key)
+
+        parts = [
+            f"{ep_key.upper()} {suppressed_ep_counts[ep_key]} 項"
+            for ep_key in sorted(suppressed_ep_counts, key=_ep_sort_key)
+        ]
+        suppressed_line = f"已播完、當時有缺，不用補：{'、'.join(parts)}"
     scheduled = watch.get("scheduled", [])
     if not abnormal and not waiting and not failures and not missing and not scheduled and not watch.get("error"):
-        if paused_lines:
-            return "\n".join([f"正式機 {total - paused_count} 項全部正常", *paused_lines])
+        tail_lines = [*paused_lines]
+        if suppressed_line:
+            tail_lines.append(suppressed_line)
+        if tail_lines:
+            return "\n".join([f"正式機 {total - paused_count - suppressed_count} 項全部正常", *tail_lines])
         return f"正式機 {total} 項全部正常"
     lines.extend(failures)
     lines.extend(missing)
@@ -1968,12 +2140,15 @@ def format_prod_checks(report: dict) -> str:
             )
     lines.extend(paused_lines)
     lines.append(
-        f"正式機 {total} 項：異常 {abnormal}、正常 {total - abnormal - waiting - paused_count}；"
+        f"正式機 {total} 項：異常 {abnormal}、正常 {total - abnormal - waiting - paused_count - suppressed_count}；"
         + (f"待判定 {waiting}；" if waiting else "")
         + (f"已暫停 {paused_count}；" if paused_count else "")
+        + (f"不用補 {suppressed_count}；" if suppressed_count else "")
         + (f"已排期 {len(scheduled)}；" if scheduled else "")
         + f"檢查失敗 {len(failures)} 個 repo、尚未提供 {len(missing)} 個 repo"
     )
+    if suppressed_line:
+        lines.append(suppressed_line)
     return "\n".join(lines)
 
 

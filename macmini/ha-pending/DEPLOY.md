@@ -169,3 +169,9 @@ mkdir -p "$RUNTIME_ROOT/releases"
 ## Podcast 產出
 
 啟用 jcv-podcast 的 argv 時，另讀 `~/Library/Logs/jiucai-disk-watch/grid.json`。超過 45 分鐘、資料損壞或檢查器失敗時列為讀取異常。排程與產出分列，逐集項目以 `grid-epN-項次` 辨識。只計 `ok` 為正常，`missing`、`late` 為異常，`not_due`、`undefined` 為待判定。沒有異常但仍待判定的 repo 顯示 `pending`。不適用的格子只保留在 grid。巡檢多加格子時，清單照樣顯示，不用跟著改。
+
+已播完或已處理的舊缺項只在 `ha_pending.py` 呈現層熄燈（不動 `grid.json` 與巡檢通知）：
+- 播出前格子（1–9、12–14、19、20）：同時滿足 `air_date` 早於台北今天，且該集第 15 格（逐字稿）為 `ok` 時熄燈；缺任一條件（含無效或缺 `air_date`）照舊亮。
+- 第 10 格（自動選股名單）：不因播完熄燈。只有在 `/Volumes/JCV-Projects/runtime/jcv-podcast/podcast/data/strategy-evaluation/research-mainline-shadow-index.json`（一般檔案、非捷徑、格式有效）查到 `owner_corrections` 有該集，或該集在 `entries` 的 `sequence` 落於已完成 `reviews` 區間（`start_sequence`..`end_sequence` 且含有效 `review_ref`）時熄燈；讀不到、格式錯誤或查無此集一律照舊亮。
+- 播出後格子（11、15–18）與標記 `read_error`、`check_error` 的格子一律照舊亮。
+- 熄燈的格子不計異常也不計待判定，在報告最後附加一行「已播完、當時有缺，不用補：EPxx N 項…」（沒有則不印）；`--json` 保留既有欄位名稱，另於 repo 物件加 `suppressed` 清單、於被熄燈的項目加 `suppressed_reason`。
