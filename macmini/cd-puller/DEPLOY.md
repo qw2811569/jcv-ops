@@ -357,7 +357,8 @@ launchctl bootstrap "gui/$UID_NUM" "$PLIST"
     --repo <owner/name 或 id> --sha256 <64_hex_sha256> --registry /Volumes/JCV-Projects/runtime/_cd/registry.json
   ```
 - **解除人工閘門／非快轉基線**（人工處理並確認 gated 路徑或強制推送後，將核准基線推進到該 40 碼 SHA）：
-  執行前會檢查 `--sha` 必須已在本機鏡像中且位於該筆登記的 `refs/remotes/cd/<分支>` 上（最新或祖先），避免把核准誤記到同庫另一條分支；不符會直接拒絕且不更動 `state.json`，訊息列出該庫登記的 `id`（若鏡像尚未抓到該版本，訊息會提示「等下一輪再核准」）。單筆登記的庫同樣會檢查。
+  本機鏡像已建立時，合併後可馬上執行 `approve-gate`，不用等下一輪，遇到 `LOCK_BUSY` 就再按一次。
+  鏡像缺少指定版本或分支時，會先抓一次登記的分支。核准前會確認 `--sha` 在本機鏡像中，且位於該筆登記的 `refs/remotes/cd/<分支>` 上（最新或祖先）。單筆登記也會檢查，不符就拒絕並列出該庫登記的 `id`，不更動 `state.json`。若鏡像尚未建立或抓完仍沒有該版本，請等下一輪再核准。
   ```sh
   /Volumes/JCV-Projects/runtime/_toolchains/python-3.14.11/bin/python3.14 -I /Volumes/JCV-Projects/runtime/jcv-ops/cd-puller/current/cd_puller.py approve-gate \
     --repo <owner/name 或 id> --sha <40_hex_sha> --registry /Volumes/JCV-Projects/runtime/_cd/registry.json
