@@ -704,6 +704,76 @@ class NotificationRecoveryTests(unittest.TestCase):
                 self.assertEqual(marker.exists(), owner != "svc-main" or version != "same")
 
 
+class ApproveGateTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(prefix="cd-gate-")
+        self.addCleanup(tmp.cleanup)
+        self.h = CdHarness(Path(tmp.name), FakeApiState(), 1)
+        self.registry = self.h.registry
+        self.repo = self.registry["repos"][0]["repo"]
+        self.mirror = self.h.cd_root / "mirrors" / "qw2811569__demo.git"
+        self.state = self.h.cd_root / "state.json"
+        self.base = self.h.commit_and_push({"app/ver.txt": "1"}, contract=self.h.default_contract())
+        self.assertEqual(_notification_tick(self.registry, "", "success")["repos"][0]["status"], "DEPLOYED")
+
+    def test_gate_approve_before_next_tick_deploys_without_manual_alert(self) -> None:
+        sha = self.h.commit_and_push({"app/ver.txt": "2", "macmini/cd-puller/note.txt": "gated"})
+        with patch.object(cd, "_enqueue_pending_notification", wraps=cd._enqueue_pending_notification) as notify:
+            result = cd.approve_gate(self.registry, self.repo, sha, now_utc=SAFE_NOW + timedelta(minutes=1))
+            self.assertEqual(result["approved_gate_sha"], sha)
+            report = _notification_tick(self.registry, "", "success", SAFE_NOW + timedelta(minutes=2))
+        self.assertEqual(report["repos"][0]["status"], "DEPLOYED")
+        self.assertEqual((self.h.runtime_root / "current").resolve().name, sha)
+        self.assertNotIn("MANUAL_GATE", [call.kwargs["kind"] for call in notify.call_args_list])
+
+    def test_gate_cached_sha_needs_no_fetch_or_token(self) -> None:
+        with patch.object(cd, "ensure_bare_mirror_and_fetch") as fetch, patch.object(cd, "read_github_token") as token:
+            result = cd.approve_gate(self.registry, self.repo, self.base, now_utc=SAFE_NOW)
+        self.assertEqual(result["approved_gate_sha"], self.base)
+        fetch.assert_not_called()
+        token.assert_not_called()
+
+    def test_gate_fetch_failure_keeps_state_and_credentials_private(self) -> None:
+        before = self.state.read_bytes()
+        token = "synthetic-gate-token"
+        encoded = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+        failure = cd.CdError("GIT_FETCH_FAILED", f"fetch failed {token} {encoded}")
+        with patch.object(cd, "read_github_token", return_value=token), patch.object(
+            cd, "ensure_bare_mirror_and_fetch", side_effect=failure
+        ) as fetch, patch.object(cd, "dispatch_telegram") as send, self.assertRaises(cd.CdError) as ctx:
+            cd.approve_gate(self.registry, self.repo, "a" * 40, now_utc=SAFE_NOW)
+        fetch.assert_called_once_with(self.mirror, str(self.h.remote), "main", "a" * 40, token=token)
+        self.assertEqual(ctx.exception.code, "GIT_FETCH_FAILED")
+        self.assertNotIn(token, str(ctx.exception))
+        self.assertNotIn(encoded, str(ctx.exception))
+        self.assertEqual(self.state.read_bytes(), before)
+        send.assert_not_called()
+
+    def test_gate_missing_branch_fetches_then_rejects_other_branch_sha(self) -> None:
+        # The mirror has main's tip, but the newly registered branch is still at its parent.
+        subprocess.run(["git", "-C", str(self.h.work), "push", "origin", "HEAD:refs/heads/feed"],
+                       check=True, capture_output=True)
+        sha = self.h.commit_and_push({"app/ver.txt": "main only"})
+        cd.ensure_bare_mirror_and_fetch(self.mirror, str(self.h.remote), "main", sha)
+        self.registry["repos"][0]["release_branch"] = "feed"
+        before = self.state.read_bytes()
+        with patch.object(cd, "ensure_bare_mirror_and_fetch", wraps=cd.ensure_bare_mirror_and_fetch) as fetch:
+            with self.assertRaises(cd.CdError) as ctx:
+                cd.approve_gate(self.registry, self.repo, sha, now_utc=SAFE_NOW)
+        fetch.assert_called_once()
+        self.assertEqual(ctx.exception.code, "GATE_SHA_NOT_ON_BRANCH")
+        self.assertEqual(self.state.read_bytes(), before)
+
+    def test_gate_lock_busy_does_not_fetch(self) -> None:
+        lock = cd.GlobalCdLock(self.h.cd_root / "cd.lock")
+        self.assertTrue(lock.acquire())
+        self.addCleanup(lock.release)
+        with patch.object(cd, "ensure_bare_mirror_and_fetch") as fetch, self.assertRaises(cd.CdError) as ctx:
+            cd.approve_gate(self.registry, self.repo, "a" * 40, now_utc=SAFE_NOW)
+        self.assertEqual(ctx.exception.code, "LOCK_BUSY")
+        fetch.assert_not_called()
+
+
 class CdPullerUnitTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory(prefix="cd-puller-test-")
@@ -6108,7 +6178,7 @@ class CdPullerUnitTests(unittest.TestCase):
         self.assertEqual(st_after["repos"]["demo-feed"]["approved_gate_sha"], sha_feed_2)
         self.assertTrue(sha_main_1)  # silence unused
 
-        # Case 3: Single-entry repo — mirror missing or SHA not yet fetched -> reject with 等下一輪再核准
+        # Case 3: Single-entry repo — mirror missing or SHA still missing after fetch -> reject
         single_root = self.root / "single-gate"
         single_root.mkdir(parents=True, exist_ok=True)
         h_single = CdHarness(single_root, self.api, self.port, branch="main")
@@ -6125,12 +6195,11 @@ class CdPullerUnitTests(unittest.TestCase):
         self.assertIn("等下一輪再核准", ctx_miss_mirror.exception.detail)
         self.assertFalse(single_state.exists())
 
-        # Deploy sha_unfetched so mirror exists, then create another commit NOT yet fetched into mirror
+        # The mirror exists but the requested SHA is absent even on the remote.
         self.assertEqual(cd.run_once(h_single.registry, now_utc=SAFE_NOW)["repos"][0]["status"], "DEPLOYED")
         single_orig = single_state.read_bytes()
-        sha_new_unfetched = h_single.commit_and_push({"app/ver.txt": "2"}, message="not fetched yet")
         with self.assertRaises(cd.CdError) as ctx_miss_sha:
-            cd.approve_gate(h_single.registry, "qw2811569/demo", sha_new_unfetched, now_utc=SAFE_NOW + timedelta(minutes=1))
+            cd.approve_gate(h_single.registry, "qw2811569/demo", "a" * 40, now_utc=SAFE_NOW + timedelta(minutes=1))
         self.assertEqual(ctx_miss_sha.exception.code, "GATE_SHA_NOT_IN_MIRROR")
         self.assertIn("等下一輪再核准", ctx_miss_sha.exception.detail)
         self.assertEqual(single_state.read_bytes(), single_orig)

@@ -5608,27 +5608,39 @@ def approve_gate(registry: dict, repo: str, sha_hex: str, now_utc: datetime | No
                 "GATE_SHA_NOT_IN_MIRROR",
                 f"本機鏡像尚未建立或未抓到 {sha_hex[:12]}，請等下一輪再核准（{real_repo} 登記項目：{avail_desc}）",
             )
-        _assert_mirror_integrity(mirror_dir)
-        ref_proc = _run_git(
-            ["git", "-C", str(mirror_dir), "rev-parse", "--verify", f"{branch_ref}^{{commit}}"],
-            code="GATE_SHA_NOT_IN_MIRROR",
-            timeout=15,
-        )
-        if ref_proc.returncode != 0:
+
+        def _has_commit(rev: str) -> bool:
+            return _run_git(
+                ["git", "-C", str(mirror_dir), "rev-parse", "--verify", f"{rev}^{{commit}}"],
+                code="GATE_SHA_NOT_IN_MIRROR",
+                timeout=15,
+            ).returncode == 0
+
+        def _check_mirror() -> tuple[bool, bool]:
+            _assert_mirror_integrity(mirror_dir)
+            return _has_commit(branch_ref), _has_commit(sha_hex)
+
+        missing_sha = f"本機鏡像尚未抓到版本 {sha_hex[:12]}，請等下一輪再核准（{real_repo} 登記項目：{avail_desc}）"
+        has_branch, has_sha = _check_mirror()
+        if not has_branch or not has_sha:
+            try:
+                ensure_bare_mirror_and_fetch(
+                    mirror_dir, entry["git_url"], branch, sha_hex, token=read_github_token(registry)
+                )
+            except CdError as exc:
+                if exc.code == "GIT_FETCH_FAILED":
+                    raise CdError("GIT_FETCH_FAILED", f"無法抓取 {real_repo} 分支 {branch}，請稍後重試") from None
+                if exc.code == "FETCH_SHA_MISMATCH":
+                    raise CdError("GATE_SHA_NOT_IN_MIRROR", missing_sha) from None
+                raise
+            has_branch, has_sha = _check_mirror()
+        if not has_branch:
             raise CdError(
                 "GATE_SHA_NOT_IN_MIRROR",
                 f"本機鏡像尚未抓到分支 {branch}（{branch_ref}），請等下一輪再核准（{real_repo} 登記項目：{avail_desc}）",
             )
-        sha_proc = _run_git(
-            ["git", "-C", str(mirror_dir), "rev-parse", "--verify", f"{sha_hex}^{{commit}}"],
-            code="GATE_SHA_NOT_IN_MIRROR",
-            timeout=15,
-        )
-        if sha_proc.returncode != 0:
-            raise CdError(
-                "GATE_SHA_NOT_IN_MIRROR",
-                f"本機鏡像尚未抓到版本 {sha_hex[:12]}，請等下一輪再核准（{real_repo} 登記項目：{avail_desc}）",
-            )
+        if not has_sha:
+            raise CdError("GATE_SHA_NOT_IN_MIRROR", missing_sha)
         anc_proc = _run_git(
             ["git", "-C", str(mirror_dir), "merge-base", "--is-ancestor", sha_hex, branch_ref],
             code="GIT_DIFF_FAILED",
