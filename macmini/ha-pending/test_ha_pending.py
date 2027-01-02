@@ -2488,5 +2488,194 @@ class HaPendingCdContractAndReleaseTests(unittest.TestCase):
             self.assertIn("unexpected release file", err3)
 
 
+class HaFixRegressionTests(unittest.TestCase):
+    """回歸測試：ops-watch-02、ops-pending-01、ops-pending-02、OTHER_ALERT_KEY_RE。"""
+
+    def _analyze_text(self, text: str, now_dt: datetime) -> dict[str, object]:
+        with tempfile.TemporaryDirectory(prefix="ha-fix-unit-", dir=_ensure_temp_base()) as tmp:
+            inbox = Path(tmp) / "HA-inbox.md"
+            inbox.write_text(text, encoding="utf-8")
+            return hp.analyze_inbox(inbox, now_dt=now_dt)
+
+    def test_ops_watch_02_podcast_grid_unregistered_today_and_holiday_cancelled(self):
+        pw_dir = REPO_ROOT / "macmini" / "prod-watch"
+        if str(pw_dir) not in sys.path:
+            sys.path.insert(0, str(pw_dir))
+        import produce_check as pc  # noqa: E402
+
+        with tempfile.TemporaryDirectory(prefix="ha-fix-grid-", dir=_ensure_temp_base()) as tmp:
+            root = Path(tmp)
+            podcast_root = root / "podcast"
+            feed_root = root / "feed"
+            podcast_root.mkdir()
+            (feed_root / "state").mkdir(parents=True)
+            fake_checker = root / "fake_podcast_check.py"
+            fake_checker.write_text(
+                "import json\n"
+                "print(json.dumps({'schema':'jcv.prod-check/v1','repo':'jcv-podcast','checked_at':'2027-01-06T14:01:00+08:00',"
+                "'items':[{'id':'postclose','name':'postclose','status':'ok','latest':'2027-01-06T14:00:00+08:00','expected':'2027-01-06T14:00:00+08:00','detail':'ok'}]}))\n",
+                encoding="utf-8",
+            )
+            cfg = root / "prod-checks.json"
+            cfg.write_text(json.dumps({
+                "schema": "jcv.ha-pending.prod-checks/v1",
+                "repos": [{"repo": "jcv-podcast", "argv": [sys.executable, "-I", "-B", str(fake_checker)]}],
+            }), encoding="utf-8")
+            watch_state = root / "prod-watch-state.json"
+            watch_state.write_text(json.dumps({"schema": "jcv.prod-watch-state/v1", "active_issues": {}}), encoding="utf-8")
+            grid_path = root / "grid.json"
+
+            class FixedDT(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    fixed = datetime(2027, 1, 6, 14, 1, tzinfo=TZ_TAIPEI)
+                    return fixed.astimezone(tz) if tz is not None else fixed.replace(tzinfo=None)
+
+            def make_all_ok(grid):
+                for cell in grid["episodes"]["ep82"]["cells"].values():
+                    if cell["status"] != "not_applicable":
+                        cell["status"] = "ok"
+                        cell["produced_at"] = cell["deadline"] or "2026-12-30T15:00:00+08:00"
+                        cell["deadline"] = cell["deadline"] or "2026-12-30T15:15:00+08:00"
+                        cell["reason"] = None
+                return grid
+
+            # (1) 漏登：總表必須亮異常
+            (podcast_root / "episode-registry.json").write_text(json.dumps({
+                "episodes": {"ep82": {"episode": 82, "air_date": "2026-12-30", "slot_type": "wed"}}
+            }), encoding="utf-8")
+            g1 = make_all_ok(pc.build_grid(podcast_root, datetime(2027, 1, 6, 14, 0, tzinfo=TZ_TAIPEI), feed_root=feed_root))
+            grid_path.write_text(json.dumps(g1, ensure_ascii=False), encoding="utf-8")
+            with mock.patch.object(hp, "PODCAST_GRID", grid_path), mock.patch.object(hp, "datetime", FixedDT):
+                rep1 = hp.run_prod_checks(cfg, watch_state_path=watch_state, now_dt=FixedDT.now(TZ_TAIPEI))
+                txt1 = hp.format_prod_checks(rep1)
+            self.assertGreater(rep1["repos"][0]["abnormal"], 0)
+            self.assertIn("Podcast 登記表漏登", txt1)
+            self.assertIn("2027-01-06", txt1)
+
+            # (2) 休市日：不亮
+            (podcast_root / "episode-registry.json").write_text(json.dumps({
+                "holidays": ["2027-01-06"],
+                "episodes": {"ep82": {"episode": 82, "air_date": "2026-12-30", "slot_type": "wed"}},
+            }), encoding="utf-8")
+            g2 = make_all_ok(pc.build_grid(podcast_root, datetime(2027, 1, 6, 14, 0, tzinfo=TZ_TAIPEI), feed_root=feed_root))
+            grid_path.write_text(json.dumps(g2, ensure_ascii=False), encoding="utf-8")
+            with mock.patch.object(hp, "PODCAST_GRID", grid_path), mock.patch.object(hp, "datetime", FixedDT):
+                rep2 = hp.run_prod_checks(cfg, watch_state_path=watch_state, now_dt=FixedDT.now(TZ_TAIPEI))
+            self.assertEqual(rep2["repos"][0]["abnormal"], 0)
+
+            # (3) 登記停播 cancelled：不亮
+            (podcast_root / "episode-registry.json").write_text(json.dumps({
+                "episodes": {
+                    "ep82": {"episode": 82, "air_date": "2026-12-30", "slot_type": "wed"},
+                    "ep85": {"episode": 85, "air_date": "2027-01-06", "slot_type": "wed", "status": "cancelled"},
+                },
+            }), encoding="utf-8")
+            g3 = make_all_ok(pc.build_grid(podcast_root, datetime(2027, 1, 6, 14, 0, tzinfo=TZ_TAIPEI), feed_root=feed_root))
+            grid_path.write_text(json.dumps(g3, ensure_ascii=False), encoding="utf-8")
+            with mock.patch.object(hp, "PODCAST_GRID", grid_path), mock.patch.object(hp, "datetime", FixedDT):
+                rep3 = hp.run_prod_checks(cfg, watch_state_path=watch_state, now_dt=FixedDT.now(TZ_TAIPEI))
+            self.assertEqual(rep3["repos"][0]["abnormal"], 0)
+
+    def test_ops_pending_01_shared_path_strict_matching_and_cutoff(self):
+        # (a) 2027-01-03 起：同路徑兩則，HA 只明確回 07:57 -> 00:01 須留 pending
+        text_a = "\n".join([
+            "- 2027-01-04 00:01｜asst-pd｜/Volumes/JCV-Projects/tools/briefs/pd/RUN.md｜問題一：門檻是否改 10｜請裁 A 或 B",
+            "- 2027-01-04 07:57｜asst-pd｜/Volumes/JCV-Projects/tools/briefs/pd/RUN.md｜問題二：排程是否延後｜請裁 C 或 D",
+            "- 2027-01-04 08:05｜HA｜/Volumes/JCV-Projects/tools/briefs/pd/RUN.md｜回 asst-pd 07:57：裁 C｜不用回",
+        ])
+        cl_a = self._analyze_text(text_a, datetime(2027, 1, 4, 9, 0, tzinfo=TZ_TAIPEI))["classified"]
+        self.assertEqual([it.entry.dt.strftime("%H:%M") for it in cl_a["pending"]], ["00:01"])
+        self.assertEqual([it.entry.dt.strftime("%H:%M") for it in cl_a["replied"]], ["07:57"])
+
+        # (b) 2027-01-03 起：欄位三有區分（如括號註記），HA 明確對到其中一則
+        text_b = "\n".join([
+            "- 2027-01-04 00:01｜asst-pd｜briefs/pd/RUN.md（問題一）｜門檻｜請裁 A 或 B",
+            "- 2027-01-04 07:57｜asst-pd｜briefs/pd/RUN.md（問題二）｜排程｜請裁 C 或 D",
+            "- 2027-01-04 08:05｜HA｜briefs/pd/RUN.md（問題二）｜裁 C｜不用回",
+        ])
+        cl_b = self._analyze_text(text_b, datetime(2027, 1, 4, 9, 0, tzinfo=TZ_TAIPEI))["classified"]
+        self.assertEqual([it.entry.dt.strftime("%H:%M") for it in cl_b["pending"]], ["00:01"])
+        self.assertEqual([it.entry.dt.strftime("%H:%M") for it in cl_b["replied"]], ["07:57"])
+
+        # (c) 2027-01-03 起：同檔案同欄位三、HA 無時間參照 -> 全部未回，並印出「回覆對不到是哪一則」
+        text_c = "\n".join([
+            "- 2027-01-04 00:01｜asst-pd｜briefs/pd/RUN.md｜問題一｜請裁 A 或 B",
+            "- 2027-01-04 07:57｜asst-pd｜briefs/pd/RUN.md｜問題二｜請裁 C 或 D",
+            "- 2027-01-04 08:05｜HA｜briefs/pd/RUN.md｜裁 C｜不用回",
+        ])
+        now_c = datetime(2027, 1, 4, 9, 0, tzinfo=TZ_TAIPEI)
+        cl_c = self._analyze_text(text_c, now_c)["classified"]
+        self.assertEqual([it.entry.dt.strftime("%H:%M") for it in cl_c["pending"]], ["00:01", "07:57"])
+        self.assertEqual(cl_c["replied"], [])
+        self.assertIn("回覆對不到是哪一則", hp.format_report(cl_c, now_dt=now_c, skipped_count=0, inbox_path=Path("x")))
+
+        # (d) 2027-01-03 起：同路徑兩則、HA 寫了對不到的時間 -> 全部未回，並印出「回覆對不到是哪一則」
+        text_d = "\n".join([
+            "- 2027-01-04 00:01｜asst-pd｜briefs/pd/RUN.md｜問題一｜請裁 A 或 B",
+            "- 2027-01-04 07:57｜asst-pd｜briefs/pd/RUN.md｜問題二｜請裁 C 或 D",
+            "- 2027-01-04 09:40｜HA｜briefs/pd/RUN.md｜回 asst-pd 09:30：裁 C｜不用回",
+        ])
+        now_d = datetime(2027, 1, 4, 10, 0, tzinfo=TZ_TAIPEI)
+        cl_d = self._analyze_text(text_d, now_d)["classified"]
+        self.assertEqual([it.entry.dt.strftime("%H:%M") for it in cl_d["pending"]], ["00:01", "07:57"])
+        self.assertEqual(cl_d["replied"], [])
+        self.assertIn("回覆對不到是哪一則", hp.format_report(cl_d, now_dt=now_d, skipped_count=0, inbox_path=Path("x")))
+
+        # (e) 2026-12-31 以前舊行：維持舊規則，不讓歷史已回行全部變未回
+        text_old = "\n".join([
+            "- 2026-12-31 00:01｜asst-pd｜briefs/pd/RUN.md｜問題一｜請裁 A 或 B",
+            "- 2026-12-31 07:57｜asst-pd｜briefs/pd/RUN.md｜問題二｜請裁 C 或 D",
+            "- 2026-12-31 08:05｜HA｜briefs/pd/RUN.md｜裁 C｜不用回",
+        ])
+        cl_old = self._analyze_text(text_old, datetime(2027, 1, 4, 9, 0, tzinfo=TZ_TAIPEI))["classified"]
+        self.assertEqual(cl_old["pending"], [])
+        self.assertEqual([it.entry.dt.strftime("%H:%M") for it in cl_old["replied"]], ["00:01", "07:57"])
+
+    def test_ops_pending_02_leap_year_feb29_deadline(self):
+        text = "\n".join([
+            "- 2027-12-20 10:00｜t8｜briefs/a.md｜閏年測試｜請裁，最晚 2/29 前",
+            "- 2027-12-20 10:05｜t8｜briefs/b.md｜對照測試｜請裁，最晚 3/1 前",
+        ])
+        cl = self._analyze_text(text, datetime(2027, 12, 20, 12, 0, tzinfo=TZ_TAIPEI))["classified"]
+        pending = cl["pending"]
+        self.assertEqual([it.entry.content for it in pending], ["閏年測試", "對照測試"])
+        self.assertEqual(pending[0].deadline.dt.isoformat(), "2028-02-29T23:59:00+08:00")
+        self.assertEqual(pending[0].deadline.label, "2/29")
+        # 距離下個 2/29 超過 185 天時不誤跳隔年
+        self.assertIsNone(hp._infer_md_datetime(datetime(2027, 3, 5, 10, 0, tzinfo=TZ_TAIPEI), 2, 29, 23, 59))
+        # 非閏年前一年（2026 -> 2027 也不是閏年）回 None
+        self.assertIsNone(hp._infer_md_datetime(datetime(2026, 12, 20, 10, 0, tzinfo=TZ_TAIPEI), 2, 29, 23, 59))
+
+    def test_other_alert_key_regex_does_not_truncate_chinese_colon_phrases(self):
+        with tempfile.TemporaryDirectory(prefix="ha-fix-sched-", dir=_ensure_temp_base()) as tmp:
+            state = Path(tmp) / "prod-watch-state.json"
+            first_seen = "2026-12-20T00:00:00+08:00"
+            state.write_text(json.dumps({
+                "schema": "jcv.prod-watch-state/v1",
+                "active_issues": {
+                    "disk:vol:key_a": {"first_seen_utc": first_seen, "last_summary": "A"},
+                    "launchd:svc:not_running": {"first_seen_utc": first_seen, "last_summary": "B"},
+                },
+            }), encoding="utf-8")
+            now = datetime(2026, 12, 23, 12, 0, tzinfo=TZ_TAIPEI)
+            # err:timeout / exit:1 不是告警鍵，不可截斷修好日
+            res1 = hp.load_prod_watch_alerts(
+                state,
+                [(datetime(2026, 12, 23, 10, 0, tzinfo=TZ_TAIPEI), 1, "disk:vol:key_a 原因 err:timeout（exit:1）修好日 12/26")],
+                now,
+            )
+            self.assertEqual([a["key"] for a in res1["scheduled"]], ["disk:vol:key_a"])
+            self.assertEqual(res1["scheduled"][0]["scheduled_label"], "12/26")
+            # 真正的另一個告警鍵仍必須擋住跨鍵借用日期
+            res2 = hp.load_prod_watch_alerts(
+                state,
+                [(datetime(2026, 12, 23, 10, 0, tzinfo=TZ_TAIPEI), 1, "disk:vol:key_a 先觀察，launchd:svc:not_running 修好日 12/28")],
+                now,
+            )
+            self.assertEqual([a["key"] for a in res2["urgent"]], ["disk:vol:key_a"])
+            self.assertEqual([a["key"] for a in res2["scheduled"]], ["launchd:svc:not_running"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

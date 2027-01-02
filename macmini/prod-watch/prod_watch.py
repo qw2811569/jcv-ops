@@ -2641,6 +2641,123 @@ def _default_run_cmd(argv, timeout):
     return subprocess.run(argv, capture_output=True, text=True, check=False, timeout=timeout)
 
 
+def _collect_measurement_failures(
+    prev_active,
+    disk_report,
+    launchd_report,
+    http_report,
+    imap_report,
+    hygiene_report,
+    ws_plan,
+    ws_issues,
+):
+    """將本輪所有「量不到」的巡檢來源統一收斂，避免發出誤恢復或清掉舊告警。"""
+    unmeasured = set()
+    sources = []
+
+    def add_source(name):
+        if name not in sources:
+            sources.append(name)
+
+    prev_keys = prev_active if isinstance(prev_active, dict) else {}
+
+    for vol in (disk_report or {}).get("volumes") or []:
+        name = vol.get("name")
+        if not name:
+            continue
+        if not vol.get("mounted", True) or vol.get("error"):
+            add_source(f"disk:{name}")
+            unmeasured.update((
+                f"disk:{name}:high_usage",
+                f"disk:{name}:low_space",
+                f"disk:{name}:sudden_drop",
+            ))
+            if name == "data":
+                unmeasured.add("disk:data:codex_growth")
+
+    sample = (disk_report or {}).get("sample") or {}
+    if sample.get("cache_error") and "codex_sessions_bytes" not in sample:
+        add_source("disk:cache")
+        unmeasured.add("disk:data:codex_growth")
+    if isinstance((disk_report or {}).get("trend"), dict) and disk_report["trend"].get("status") == "error":
+        add_source("disk:trend")
+        unmeasured.add("disk:data:codex_growth")
+
+    if isinstance(launchd_report, dict):
+        if launchd_report.get("ok") is False and launchd_report.get("error"):
+            add_source("launchd")
+            unmeasured.update(
+                k for k in prev_keys if k.startswith("launchd:") and k != "launchd:command_failed"
+            )
+        for label in launchd_report.get("print_failed") or []:
+            add_source(f"launchd:{label}")
+            unmeasured.add(f"launchd:{label}:restart_loop")
+
+    for svc in http_report or []:
+        if not isinstance(svc, dict):
+            continue
+        name = svc.get("name")
+        probes = svc.get("probes") or []
+        if not name:
+            continue
+        if any(isinstance(p, dict) and p.get("error") for p in probes) or (svc.get("ok") is False and not probes):
+            add_source(f"http:{name}")
+            unmeasured.add(f"http:{name}")
+
+    if isinstance(imap_report, dict):
+        if imap_report.get("error"):
+            add_source("imap")
+            unmeasured.update(k for k in prev_keys if k.startswith("imap:") and k != "imap:scan_error")
+        if imap_report.get("skipped_paths"):
+            add_source("imap:skipped")
+            unmeasured.update(k for k in prev_keys if k.startswith("imap:producer:"))
+        unreadable = imap_report.get("unreadable") or []
+        if unreadable:
+            add_source("imap:" + ",".join(unreadable))
+            unmeasured.update(
+                k for k in prev_keys
+                if k.startswith("imap:producer:") and k != "imap:producer:read_error"
+            )
+
+    if isinstance(hygiene_report, dict):
+        hyg_finding_prefixes = (
+            "hygiene:unexpected_repo:",
+            "hygiene:known_repo_expired:",
+            "hygiene:stale_temp:",
+            "hygiene:growth:",
+            "hygiene:auto_clean_insufficient",
+        )
+        if hygiene_report.get("incomplete"):
+            add_source("hygiene")
+            unmeasured.update(k for k in prev_keys if k.startswith(hyg_finding_prefixes))
+        auto_clean = hygiene_report.get("auto_clean") or {}
+        if auto_clean.get("timed_out") or (auto_clean.get("error_count") or 0) > 0:
+            add_source("hygiene:auto_clean")
+            unmeasured.add("hygiene:auto_clean_insufficient")
+        for extra in hygiene_report.get("auto_clean_extra") or []:
+            if not isinstance(extra, dict) or not extra.get("name"):
+                continue
+            if extra.get("timed_out") or (extra.get("error_count") or 0) > 0:
+                add_source(f"hygiene:auto_clean:{extra['name']}")
+                unmeasured.add(f"hygiene:auto_clean_insufficient:{extra['name']}")
+        growth_watch = hygiene_report.get("growth_watch") or {}
+        if growth_watch.get("pending") or growth_watch.get("errors"):
+            # 分批掃描掃到一半是正常進度：舊告警先留著，但不算「量不到」。
+            if growth_watch.get("errors"):
+                add_source("hygiene:growth")
+            unmeasured.update(k for k in prev_keys if k.startswith("hygiene:growth:"))
+
+    ws_incomplete = (
+        (ws_plan is None and any(i.get("key") == "worker_stuck:check_failed" for i in (ws_issues or [])))
+        or (isinstance(ws_plan, dict) and (ws_plan.get("report") or {}).get("incomplete"))
+    )
+    if ws_incomplete:
+        add_source("worker_stuck")
+        unmeasured.update(k for k in prev_keys if k.startswith("worker_stuck:"))
+
+    return unmeasured, sources
+
+
 def check_launchd(config, prev_keepalive_runs, uid=None, run_cmd=None):
     launchd_cfg = config.get("launchd", {})
     services_cfg = launchd_cfg.get("services", [])
@@ -2676,6 +2793,7 @@ def check_launchd(config, prev_keepalive_runs, uid=None, run_cmd=None):
     issues = []
     services_report = {}
     new_runs_map = {}
+    print_failed = []
 
     for svc in services_cfg:
         label = svc["label"]
@@ -2708,8 +2826,11 @@ def check_launchd(config, prev_keepalive_runs, uid=None, run_cmd=None):
             pres = run_cmd(["/bin/launchctl", "print", f"gui/{uid}/{label}"], 5)
             if pres.returncode == 0:
                 print_info = parse_launchctl_print(pres.stdout)
+            else:
+                print_failed.append(label)
         except (OSError, subprocess.SubprocessError):
             print_info = None
+            print_failed.append(label)
 
         pid = print_info["pid"] if (print_info and print_info["pid"] is not None) else list_info["pid"]
         state = print_info["state"] if print_info else None
@@ -2776,7 +2897,10 @@ def check_launchd(config, prev_keepalive_runs, uid=None, run_cmd=None):
             "ok": svc_ok,
         }
 
-    return {"ok": len(issues) == 0, "services": services_report}, issues, new_runs_map
+    result = {"ok": len(issues) == 0, "services": services_report}
+    if print_failed:
+        result["print_failed"] = print_failed
+    return result, issues, new_runs_map
 
 
 def check_http(config, connection_factory=None):
@@ -2999,37 +3123,60 @@ def check_imap(config, launchd_report, now, state_dir=None):
             "latest_receipt_at": None,
             "consecutive_stops": 0,
             "backup": backup_info,
+            "unreadable": ["data_root"],
+        }, issues
+
+    try:
+        with os.scandir(data_root):
+            pass
+    except OSError:
+        issues.append(
+            make_issue(
+                "imap:producer:read_error",
+                "imap",
+                "IMAP 收據無法讀取或內容損毀 (data_root)",
+                "unreadable=['data_root']",
+            )
+        )
+        return {
+            "data_root": str(data_root),
+            "latest_receipt_at": None,
+            "consecutive_stops": 0,
+            "backup": backup_info,
+            "unreadable": ["data_root"],
         }, issues
 
     timestamps = []
+    unreadable = []
     status_info = None
     status_path = data_root / "site" / "status.json"
     if status_path.exists() and not status_path.is_symlink():
         try:
             st_doc = read_regular_json(status_path)
-            if isinstance(st_doc, dict):
-                status_info = {
-                    "status": st_doc.get("status"),
-                    "reasonCode": _sanitize_reason_code(st_doc.get("reasonCode")),
-                    "consecutiveFailures": st_doc.get("consecutiveFailures"),
-                    "lastAttemptAt": st_doc.get("lastAttemptAt"),
-                    "lastSuccessAt": st_doc.get("lastSuccessAt"),
-                    "nextExpectedAt": st_doc.get("nextExpectedAt"),
-                }
-                dt_attempt = parse_iso_utc(st_doc.get("lastAttemptAt"))
-                if dt_attempt is not None:
-                    timestamps.append(dt_attempt)
-                if st_doc.get("status") == "stale" or st_doc.get("reasonCode") == "IMAP_DEADLINE_MISSED":
-                    issues.append(
-                        make_issue(
-                            "imap:producer:stale",
-                            "imap",
-                            f"IMAP 發布狀態逾期 ({status_info['reasonCode']})",
-                            f"status={st_doc.get('status')}, reasonCode={status_info['reasonCode']}, nextExpectedAt={st_doc.get('nextExpectedAt')}",
-                        )
+            if not isinstance(st_doc, dict):
+                raise ValueError("status.json root must be object")
+            status_info = {
+                "status": st_doc.get("status"),
+                "reasonCode": _sanitize_reason_code(st_doc.get("reasonCode")),
+                "consecutiveFailures": st_doc.get("consecutiveFailures"),
+                "lastAttemptAt": st_doc.get("lastAttemptAt"),
+                "lastSuccessAt": st_doc.get("lastSuccessAt"),
+                "nextExpectedAt": st_doc.get("nextExpectedAt"),
+            }
+            dt_attempt = parse_iso_utc(st_doc.get("lastAttemptAt"))
+            if dt_attempt is not None:
+                timestamps.append(dt_attempt)
+            if st_doc.get("status") == "stale" or st_doc.get("reasonCode") == "IMAP_DEADLINE_MISSED":
+                issues.append(
+                    make_issue(
+                        "imap:producer:stale",
+                        "imap",
+                        f"IMAP 發布狀態逾期 ({status_info['reasonCode']})",
+                        f"status={st_doc.get('status')}, reasonCode={status_info['reasonCode']}, nextExpectedAt={st_doc.get('nextExpectedAt')}",
                     )
+                )
         except (OSError, ValueError):
-            pass
+            unreadable.append("status.json")
 
     epoch_utc = datetime.min.replace(tzinfo=timezone.utc)
     attempts_dir = data_root / "runs" / "attempts"
@@ -3058,6 +3205,7 @@ def check_imap(config, launchd_report, now, state_dir=None):
                         info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
                     ])
         except OSError:
+            unreadable.append("attempts")
             by_aid = {}
 
         # UUIDs and mtimes cannot bound the receipt timestamps or the STOP
@@ -3157,6 +3305,7 @@ def check_imap(config, launchd_report, now, state_dir=None):
                         continue
                     launch_files.append((mtime, entry.name))
         except OSError:
+            unreadable.append("launches")
             launch_files = []
         launch_files.sort(key=lambda pair: (-pair[0], pair[1]))
         for _, name in launch_files[:MAX_LAUNCH_FILES]:
@@ -3182,13 +3331,30 @@ def check_imap(config, launchd_report, now, state_dir=None):
                 )
         launch_records.sort(key=lambda item: (parse_iso_utc(item["startedAt"]) or epoch_utc, item["filename"]))
 
+    # 只信任經 JSON 解析後的時間欄位，避免空檔或半截 JSON 用 mtime 蓋掉停擺告警。
     latest_path = data_root / "runs" / "latest.json"
     if latest_path.exists() and not latest_path.is_symlink():
         try:
-            st_info = latest_path.lstat()
-            timestamps.append(datetime.fromtimestamp(st_info.st_mtime, tz=timezone.utc))
-        except OSError:
-            pass
+            latest_doc = read_regular_json(latest_path, max_bytes=256 * 1024)
+            if not isinstance(latest_doc, dict):
+                raise ValueError("latest.json root must be object")
+            for key in ("finishedAt", "startedAt", "at", "generatedAt", "updatedAt", "lastAttemptAt"):
+                dt = parse_iso_utc(latest_doc.get(key))
+                if dt is not None:
+                    timestamps.append(dt)
+                    break
+        except (OSError, ValueError):
+            unreadable.append("latest.json")
+
+    if unreadable:
+        issues.append(
+            make_issue(
+                "imap:producer:read_error",
+                "imap",
+                f"IMAP 收據無法讀取或內容損毀 ({', '.join(unreadable)})",
+                f"unreadable={unreadable}",
+            )
+        )
 
     latest_receipt_dt = max(timestamps) if timestamps else None
     latest_receipt_str = format_iso_utc(latest_receipt_dt) if latest_receipt_dt else None
@@ -3248,7 +3414,7 @@ def check_imap(config, launchd_report, now, state_dir=None):
             )
         )
 
-    return {
+    result = {
         **cache_update,
         "data_root": str(data_root),
         "latest_receipt_at": latest_receipt_str,
@@ -3256,7 +3422,10 @@ def check_imap(config, launchd_report, now, state_dir=None):
         "consecutive_stops": consecutive_stops,
         "status": status_info,
         "backup": backup_info,
-    }, issues
+    }
+    if unreadable:
+        result["unreadable"] = unreadable
+    return result, issues
 
 
 def _parse_env_value(raw_val):
@@ -4788,12 +4957,14 @@ PRODUCE_BASELINE = 82
 PRODUCE_GRID_MAX_AGE = timedelta(minutes=45)
 
 
-def _produce_scan(root, now, deadlines, baseline=PRODUCE_BASELINE, feed_root=None):
+def _produce_scan(root, now, deadlines, baseline=PRODUCE_BASELINE, feed_root=None, holidays=None):
     # -I excludes the script directory. Load the sibling in this immutable
     # release inside the bounded worker, so a broken module also raises an alert.
     import runpy
     module = runpy.run_path(str(Path(WORKER_SCRIPT).with_name("produce_check.py")))
     try:
+        if holidays is not None:
+            return module["build_grid"](root, now, deadlines, baseline, feed_root=feed_root, holidays=holidays)
         return module["build_grid"](root, now, deadlines, baseline, feed_root=feed_root)
     except OSError as exc:
         raise ValueError(f"Podcast SSD 或檔案讀取失敗 ({type(exc).__name__})") from None
@@ -4948,7 +5119,7 @@ def _produce_events(grid, previous, preflight_enabled=False):
                 prev_day = _deadline_taipei_date(prev_deadline)
                 curr_day = _deadline_taipei_date(cell_deadline)
                 deadline_changed = prev_day is None or curr_day is None or prev_day != curr_day
-            rescheduled = bool(before and status == "missing" and deadline_changed)
+            rescheduled = bool(before and status in ("missing", "late") and deadline_changed)
             read_err = status == "missing" and bool(cell.get("read_error"))
             if read_err:
                 read_streak = _bump_streak(prior_read_err, active_read_err, key)
@@ -5131,10 +5302,11 @@ def _produce_watch(config, state_dir, now, check_only, no_notify, dispatch):
     feed_root = str(expand_path(settings.get("drive_feed_root") or DRIVE_FEED_ROOT)) if isinstance(settings, dict) else str(expand_path(DRIVE_FEED_ROOT))
     deadman_dir = expand_path(settings.get("deadman_state_dir") or DEADMAN_STATE_DIR) if isinstance(settings, dict) else expand_path(DEADMAN_STATE_DIR)
     scan_failed = False
+    holidays = (settings.get("holidays") or settings.get("market_holidays")) if isinstance(settings, dict) else None
     try:
         grid = _run_scan(_produce_scan, PRODUCE_SCAN_SECONDS, root=PODCAST_ROOT, now=now,
                          deadlines=settings.get("deadlines", {}), baseline=previous["baseline"],
-                         feed_root=feed_root)
+                         feed_root=feed_root, holidays=holidays)
         report["episodes"] = len(grid["episodes"])
         _record_first_outputs(grid, previous)
     except Exception as exc:
@@ -5872,20 +6044,52 @@ def run_once(
             check_result["hygiene"] = hygiene_report
         if ws_plan is not None:
             check_result["worker_stuck"] = ws_plan["report"]
+        _, check_unmeasured_sources = _collect_measurement_failures(
+            prev_state.get("active_issues", {}),
+            disk_report,
+            launchd_report,
+            http_report,
+            imap_report,
+            hygiene_report,
+            ws_plan,
+            ws_issues,
+        )
+        if isinstance(produce, dict) and (produce.get("error") or produce.get("state_error")):
+            check_unmeasured_sources.append("produce_check")
+        if isinstance(band_report, dict) and band_report.get("error"):
+            check_unmeasured_sources.append("band_check")
+        if isinstance(feed_offload_report, dict) and (
+            feed_offload_report.get("action") == "error"
+            or feed_offload_report.get("error")
+            or feed_offload_report.get("state_error")
+        ):
+            check_unmeasured_sources.append("feed_offload")
+        if check_unmeasured_sources:
+            check_result["unmeasured"] = check_unmeasured_sources
         return check_result
 
     # A missing measurement supplies no evidence that an earlier alert cleared.
     # Do not notify (or lose) those keys until the next actual measurement.
-    unmeasured = set()
-    if imap_report.get("error") or imap_report.get("skipped_paths"):
-        unmeasured.update(k for k in prev_state.get("active_issues", {}) if k.startswith("imap:producer:"))
-    if disk_report["sample"].get("cache_error") and "codex_sessions_bytes" not in disk_report["sample"]:
-        unmeasured.add("disk:data:codex_growth")
-    if (hygiene_report or {}).get("auto_clean", {}).get("timed_out"):
-        unmeasured.add("hygiene:auto_clean_insufficient")
-    for extra in (hygiene_report or {}).get("auto_clean_extra") or []:
-        if extra.get("timed_out") and extra.get("name"):
-            unmeasured.add(f"hygiene:auto_clean_insufficient:{extra['name']}")
+    unmeasured, unmeasured_sources = _collect_measurement_failures(
+        prev_state.get("active_issues", {}),
+        disk_report,
+        launchd_report,
+        http_report,
+        imap_report,
+        hygiene_report,
+        ws_plan,
+        ws_issues,
+    )
+    if isinstance(produce, dict) and (produce.get("error") or produce.get("state_error")):
+        unmeasured_sources.append("produce_check")
+    if isinstance(band_report, dict) and band_report.get("error"):
+        unmeasured_sources.append("band_check")
+    if isinstance(feed_offload_report, dict) and (
+        feed_offload_report.get("action") == "error"
+        or feed_offload_report.get("error")
+        or feed_offload_report.get("state_error")
+    ):
+        unmeasured_sources.append("feed_offload")
 
     alerting_cfg = config.get("alerting", {})
     throttle_seconds = float(alerting_cfg.get("throttle_seconds", 21600))
@@ -5986,6 +6190,8 @@ def run_once(
     # On a full disk state writes may fail; alerts above were already attempted.
     if imap_report.get("error"):
         disk_report["sample"]["imap"] = {"error": imap_report["error"]}
+    if unmeasured_sources:
+        disk_report["sample"]["unmeasured"] = unmeasured_sources
     try:
         state_dir.mkdir(parents=True, exist_ok=True)
         disk_report["sample"]["produce_check"] = produce
@@ -6047,6 +6253,8 @@ def run_once(
     }
     if disk_report["sample"].get("cache_error"):
         run_result["cache_error"] = disk_report["sample"]["cache_error"]
+    if unmeasured_sources:
+        run_result["unmeasured"] = unmeasured_sources
     if imap_report.get("error"):
         run_result["imap"] = disk_report["sample"]["imap"]
     if imap_report.get("skipped_paths"):
