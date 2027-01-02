@@ -1048,6 +1048,7 @@ class CdPullerUnitTests(unittest.TestCase):
         state = cd.load_state(self.h.cd_root / "state.json")
         self.assertEqual(state["components"]["svc-main"]["consecutive_failures"], 0)
         self.assertNotIn(sha, state["repos"]["qw2811569/demo"]["blocked_shas"])
+        self.assertNotIn(sha, state["components"]["svc-main"].get("blocked_shas", {}))
         retry = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(hours=2))["repos"][0]
         self.assertEqual(retry["status"], "DEPLOYED")
         self.assertEqual((self.h.runtime_root / "current").resolve().name, sha)
@@ -1060,7 +1061,8 @@ class CdPullerUnitTests(unittest.TestCase):
         self.assertEqual(fail1["status"], "BUDGET_EXCEEDED")
         self.assertEqual(fail1["consecutive_failures"], 1)
         state1 = cd.load_state(self.h.cd_root / "state.json")
-        self.assertIn(sha1, state1["repos"]["qw2811569/demo"]["blocked_shas"])
+        self.assertIn(sha1, state1["components"]["svc-main"]["blocked_shas"])
+        self.assertNotIn(sha1, state1["repos"]["qw2811569/demo"]["blocked_shas"])
 
         sha2 = self.h.commit_and_push({"app/ver.txt": "2"})
         self.assertEqual(self._run_over_budget(SAFE_NOW + timedelta(hours=1))["status"], "WAIT_BUSY")
@@ -1069,7 +1071,8 @@ class CdPullerUnitTests(unittest.TestCase):
         self.assertEqual(paused["status"], "PAUSED")
         self.assertEqual(paused["consecutive_failures"], 2)
         state2 = cd.load_state(self.h.cd_root / "state.json")
-        self.assertIn(sha2, state2["repos"]["qw2811569/demo"]["blocked_shas"])
+        self.assertIn(sha2, state2["components"]["svc-main"]["blocked_shas"])
+        self.assertNotIn(sha2, state2["repos"]["qw2811569/demo"]["blocked_shas"])
 
         sha3 = self.h.commit_and_push({"app/ver.txt": "3"})
         skipped = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(hours=2))
@@ -1096,7 +1099,8 @@ class CdPullerUnitTests(unittest.TestCase):
         failed = cd.run_once(self.h.registry, now_utc=SAFE_NOW)
         self.assertEqual(failed["repos"][0]["status"], "PREFLIGHT_FAILED")
         state = cd.load_state(self.h.cd_root / "state.json")
-        self.assertIn(sha, state["repos"]["qw2811569/demo"]["blocked_shas"])
+        self.assertIn(sha, state["components"]["svc-main"]["blocked_shas"])
+        self.assertNotIn(sha, state["repos"]["qw2811569/demo"]["blocked_shas"])
         retry = cd.run_once(self.h.registry, now_utc=SAFE_NOW + timedelta(minutes=10))
         self.assertEqual(retry["repos"][0]["status"], "BLOCKED_SHA")
 
@@ -3404,7 +3408,8 @@ class CdPullerUnitTests(unittest.TestCase):
         self.assertEqual(r3["consecutive_failures"], 1)
         self.assertFalse((self.h.runtime_root / "releases" / sha2).exists())
         st_b = cd.load_state(self.h.cd_root / "state.json")
-        self.assertIn(sha2, st_b["repos"]["qw2811569/demo"]["blocked_shas"])
+        self.assertIn(sha2, st_b["components"]["svc-main"]["blocked_shas"])
+        self.assertNotIn(sha2, st_b["repos"]["qw2811569/demo"]["blocked_shas"])
         self.assertEqual(len(self.api.telegram_calls), 1)
 
         # Reset failure count for Case C: activate timeout immediately rolls back (NOT WAIT_BUSY)
@@ -3563,7 +3568,8 @@ class CdPullerUnitTests(unittest.TestCase):
         self.assertFalse((self.h.runtime_root / "releases" / v2).exists())
         self.assertEqual(len(self.api.telegram_calls), 1)
         st_blk = cd.load_state(self.h.cd_root / "state.json")
-        self.assertIn(v2, st_blk["repos"]["qw2811569/demo"]["blocked_shas"])
+        self.assertIn(v2, st_blk["components"]["svc-main"]["blocked_shas"])
+        self.assertNotIn(v2, st_blk["repos"]["qw2811569/demo"]["blocked_shas"])
         pending = st_blk.get("pending_notifications")
         self.assertIsInstance(pending, list)
         self.assertEqual(len(pending), 1)
@@ -3883,7 +3889,8 @@ class CdPullerUnitTests(unittest.TestCase):
         self.assertFalse((self.h.runtime_root / "releases" / v2).exists())
         st_err = cd.load_state(self.h.cd_root / "state.json")
         self.assertEqual(st_err["components"]["svc-main"]["consecutive_failures"], 1)
-        self.assertIn(v2, st_err["repos"]["qw2811569/demo"]["blocked_shas"])
+        self.assertIn(v2, st_err["components"]["svc-main"]["blocked_shas"])
+        self.assertNotIn(v2, st_err["repos"]["qw2811569/demo"]["blocked_shas"])
         self.assertEqual(len(self.api.telegram_calls), 1)
         self.assertIn("No space left on device", self.api.telegram_calls[0]["payload"]["text"])
 
@@ -3957,7 +3964,8 @@ class CdPullerUnitTests(unittest.TestCase):
         self.assertEqual(len(self.api.telegram_calls), 1)
         self.assertNotIn(fake_gh, self.api.telegram_calls[0]["payload"]["text"])
         st_sec = cd.load_state(self.h.cd_root / "state.json")
-        self.assertIn("[REDACTED]", st_sec["repos"]["qw2811569/demo"]["blocked_shas"][v3]["reason"])
+        self.assertIn("[REDACTED]", st_sec["components"]["svc-main"]["blocked_shas"][v3]["reason"])
+        self.assertNotIn(v3, st_sec["repos"]["qw2811569/demo"]["blocked_shas"])
         self.assertIn("[REDACTED]", st_sec["components"]["svc-main"]["last_failure_reason"])
 
     def test_r2_github_unreachable_60m_notifies_once_across_all_three_stages(self) -> None:
@@ -4089,7 +4097,7 @@ class CdPullerUnitTests(unittest.TestCase):
         self.assertEqual(cur_link.resolve().name, v1)
         self.assertEqual(len(self.api.telegram_calls), 1)
         self.assertIn(str(self.h.runtime_root / "releases" / v2), self.api.telegram_calls[0]["payload"]["text"])
-        self.assertIn(v2, cd.load_state(self.h.cd_root / "state.json")["repos"]["qw2811569/demo"]["blocked_shas"])
+        self.assertIn(v2, cd.load_state(self.h.cd_root / "state.json")["components"]["svc-main"]["blocked_shas"])
         shutil.rmtree(str(self.h.runtime_root / "releases" / v2), ignore_errors=True)
         _reset_comp_state()
 
@@ -4110,7 +4118,7 @@ class CdPullerUnitTests(unittest.TestCase):
         self.assertEqual(cur_link.resolve().name, v1)
         self.assertEqual(len(self.api.telegram_calls), 1)
         self.assertIn(str(self.h.runtime_root / "releases" / v3), self.api.telegram_calls[0]["payload"]["text"])
-        self.assertIn(v3, cd.load_state(self.h.cd_root / "state.json")["repos"]["qw2811569/demo"]["blocked_shas"])
+        self.assertIn(v3, cd.load_state(self.h.cd_root / "state.json")["components"]["svc-main"]["blocked_shas"])
         shutil.rmtree(str(self.h.runtime_root / "releases" / v3), ignore_errors=True)
         _reset_comp_state()
 
@@ -4124,7 +4132,7 @@ class CdPullerUnitTests(unittest.TestCase):
         self.assertEqual(cur_link.resolve().name, v1)
         self.assertEqual(len(self.api.telegram_calls), 1)
         self.assertIn(str(self.h.runtime_root / "releases" / v4), self.api.telegram_calls[0]["payload"]["text"])
-        self.assertIn(v4, cd.load_state(self.h.cd_root / "state.json")["repos"]["qw2811569/demo"]["blocked_shas"])
+        self.assertIn(v4, cd.load_state(self.h.cd_root / "state.json")["components"]["svc-main"]["blocked_shas"])
         shutil.rmtree(str(self.h.runtime_root / "releases" / v4), ignore_errors=True)
         _reset_comp_state()
 
@@ -4382,7 +4390,8 @@ class CdPullerUnitTests(unittest.TestCase):
         self.assertFalse((self.h.runtime_root / "releases" / v3).exists())
         st_w = cd.load_state(self.h.cd_root / "state.json")
         self.assertEqual(st_w["components"]["svc-main"]["consecutive_failures"], 1)
-        self.assertIn(v3, st_w["repos"]["qw2811569/demo"]["blocked_shas"])
+        self.assertIn(v3, st_w["components"]["svc-main"]["blocked_shas"])
+        self.assertNotIn(v3, st_w["repos"]["qw2811569/demo"]["blocked_shas"])
         self.assertEqual(len(self.api.telegram_calls), 1)
 
     def test_r4_external_lock_files_wait_busy_60m_then_deploy(self) -> None:
@@ -4652,8 +4661,9 @@ class CdPullerUnitTests(unittest.TestCase):
 
         st2 = cd.load_state(self.h.cd_root / "state.json")
         self.assertEqual(st2["repos"]["qw2811569/demo"]["last_completed_sha"], sha_a1)
-        self.assertIn(sha_a_fail1, st2["repos"]["qw2811569/demo"]["blocked_shas"])
-        self.assertIn(sha_a_fail2, st2["repos"]["qw2811569/demo"]["blocked_shas"])
+        self.assertIn(sha_a_fail1, st2["components"]["svc-a"]["blocked_shas"])
+        self.assertIn(sha_a_fail2, st2["components"]["svc-a"]["blocked_shas"])
+        self.assertEqual(st2["repos"]["qw2811569/demo"]["blocked_shas"], {})
         self.assertTrue(st2["components"]["svc-a"]["paused"])
         self.assertEqual(st2["repos"]["demo-feed"]["last_completed_sha"], sha_b3)
         self.assertEqual(st2["repos"]["demo-feed"]["blocked_shas"], {})
@@ -5012,8 +5022,13 @@ class CdPullerUnitTests(unittest.TestCase):
                             }
                         ],
                     },
-                    "blocked_shas": {sha2: {"reason": "preflight[0] exited with 1", "at_utc": "2026-12-12T01:25:00+00:00"}},
+                    "blocked_shas": {},
                     "manual_gate_shas": {},
+                    "ci_poll": {
+                        "sha": sha2,
+                        "last_attempt_utc": "2026-12-12T01:25:00+00:00",
+                        "last_ok": True,
+                    },
                 }
             },
             "components": {
@@ -5021,6 +5036,8 @@ class CdPullerUnitTests(unittest.TestCase):
                     "repo": "qw2811569/demo",
                     "current_sha": sha1,
                     "prev_sha": None,
+                    "deployed_shas": [sha1],
+                    "blocked_shas": {sha2: {"reason": "preflight[0] exited with 1", "at_utc": "2026-12-12T01:25:00+00:00"}},
                     "consecutive_failures": 1,
                     "paused": False,
                     "pause_reason": None,
@@ -8065,6 +8082,838 @@ class _ShardedTestLoader(unittest.TestLoader):
         cases = _iter_test_cases(suite)
         selected = select_shard_tests(cases, self.shard_index, self.shard_count, key=_case_key)
         return self.suiteClass(selected)
+
+
+class CdPullerSevenScenariosTest(unittest.TestCase):
+    """七種端對端回歸情境 + cd-07 + unblock + 舊 state 遷移（假 GitHub、假時鐘，<60s）。"""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(prefix="cd-7s-")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def _git(self, cwd: Path, *args: str) -> str:
+        env = dict(
+            os.environ,
+            GIT_AUTHOR_NAME="t",
+            GIT_AUTHOR_EMAIL="t@t.invalid",
+            GIT_COMMITTER_NAME="t",
+            GIT_COMMITTER_EMAIL="t@t.invalid",
+        )
+        proc = subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True, env=env)
+        return proc.stdout.strip()
+
+    def _init_repo_and_mock(self, *, telegram_enabled: bool = True):
+        state = {
+            "main_runs": {},
+            "pr_runs": {},
+            "pulls": {},
+            "trees": {},
+            "tg": [],
+            "custom_check_runs": None,
+        }
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def _send_json(self, code: int, obj: object, etag: str | None = None) -> None:
+                body = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                if etag:
+                    self.send_header("ETag", etag)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                import urllib.parse
+                parsed = urllib.parse.urlsplit(self.path)
+                parts = parsed.path.strip("/").split("/")
+                if len(parts) == 6 and parts[3] == "commits" and parts[5] == "check-runs":
+                    sha = parts[4]
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    page = int(qs.get("page", ["1"])[0])
+                    if state["custom_check_runs"] is not None:
+                        custom = state["custom_check_runs"](self, sha, page)
+                        if custom is not None:
+                            return
+                    runs = state["main_runs"].get(sha, state["pr_runs"].get(sha, []))
+                    etag_digest = cd.hashlib.sha256(json.dumps(runs, sort_keys=True).encode("utf-8")).hexdigest()[:12]
+                    etag = f'"{sha[:12]}-p{page}-{etag_digest}"'
+                    if self.headers.get("If-None-Match") == etag:
+                        self.send_response(304)
+                        self.send_header("ETag", etag)
+                        self.end_headers()
+                        return
+                    self._send_json(200, {"total_count": len(runs), "check_runs": runs}, etag=etag)
+                    return
+                if len(parts) == 6 and parts[3] == "commits" and parts[5] == "pulls":
+                    self._send_json(200, state["pulls"].get(parts[4], []))
+                    return
+                if len(parts) == 6 and parts[3] == "git" and parts[4] == "commits":
+                    sha = parts[5]
+                    if sha in state["trees"]:
+                        self._send_json(200, {"sha": sha, "tree": {"sha": state["trees"][sha]}})
+                        return
+                self._send_json(404, {})
+
+            def do_POST(self):
+                raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                if "/sendMessage" in self.path:
+                    state["tg"].append(json.loads(raw.decode("utf-8"))["text"])
+                self._send_json(200, {"ok": True, "result": {}})
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+
+        case_dir = Path(tempfile.mkdtemp(dir=str(self.root)))
+        remote = case_dir / "remote.git"
+        work = case_dir / "work"
+        cd_root = case_dir / "cd"
+        env_file = case_dir / "tg.env"
+        if telegram_enabled:
+            env_file.write_text(
+                f"TELEGRAM_ALERT_ENABLED=true\nTELEGRAM_BOT_TOKEN={SECRET_TOKEN}\nTELEGRAM_CHAT_ID={SECRET_CHAT_ID}\n",
+                encoding="utf-8",
+            )
+        else:
+            env_file.write_text("TELEGRAM_ALERT_ENABLED=false\n", encoding="utf-8")
+        env_file.chmod(0o600)
+
+        subprocess.run(["git", "init", "--bare", "-b", "main", str(remote)], check=True, capture_output=True)
+        subprocess.run(["git", "init", "-b", "main", str(work)], check=True, capture_output=True)
+        self._git(work, "remote", "add", "origin", str(remote))
+
+        ops_script = case_dir / "mock_ops.py"
+        ops_script.write_text(
+            "from pathlib import Path\n"
+            "import shutil, sys\n"
+            "cmd = sys.argv[1]\n"
+            "if cmd == 'noop': sys.exit(0)\n"
+            "if cmd == 'fail-if': sys.exit(1 if (Path(sys.argv[2]) / sys.argv[3] / 'fail.txt').exists() else 0)\n"
+            "if cmd == 'prep-copy':\n"
+            "    shutil.copytree(str(Path(sys.argv[2]) / sys.argv[4]), str(Path(sys.argv[3]) / sys.argv[4]), dirs_exist_ok=True)\n"
+            "    sys.exit(0)\n"
+            "if cmd == 'copy-file':\n"
+            "    shutil.copyfile(sys.argv[2], sys.argv[3]); sys.exit(0)\n"
+            "if cmd == 'hc-bad':\n"
+            "    sys.exit(1 if (Path(sys.argv[2]) / 'app' / 'bad.txt').exists() else 0)\n"
+            "sys.exit(2)\n",
+            encoding="utf-8",
+        )
+        base_url = f"http://127.0.0.1:{port}"
+        return case_dir, remote, work, cd_root, env_file, ops_script, base_url, state
+
+    def _make_comp(self, ops_script: Path, comp_id: str, rt: Path, folder: str, **extra) -> dict:
+        cd_py = str(HERE / "cd_puller.py")
+        comp = {
+            "id": comp_id,
+            "runtime_root": str(rt),
+            "path_filters": [f"{folder}/**"],
+            "budget_sec": 60,
+            "preflight": [[sys.executable, str(ops_script), "fail-if", "{source_dir}", folder]],
+            "prepare_release": [[sys.executable, str(ops_script), "prep-copy", "{source_dir}", "{release_dir}", folder]],
+            "activate": [[sys.executable, cd_py, "atomic-link", "--target", "{release_dir}", "--link", "{current_link}"]],
+            "healthcheck": [[sys.executable, str(ops_script), "noop"]],
+            "rollback": [[sys.executable, cd_py, "atomic-link", "--target", "{prev_release_dir}", "--link", "{current_link}"]],
+        }
+        comp.update(extra)
+        return comp
+
+    def _make_registry(self, case_dir: Path, cd_root: Path, env_file: Path, base_url: str, remote: Path, allowed_rts: list[Path], **extra_repo) -> dict:
+        repo_entry = {
+            "repo": "qw2811569/demo",
+            "display_name": "範例庫",
+            "release_branch": "main",
+            "git_url": str(remote),
+            "allowed_runtime_roots": [str(p) for p in allowed_rts],
+            "enabled": True,
+        }
+        repo_entry.update(extra_repo)
+        return {
+            "schema": "jcv.cd-registry/v1",
+            "cd_root": str(cd_root),
+            "ssd_mount_path": str(case_dir),
+            "require_ssd_mounted": False,
+            "min_free_gib": 0.001,
+            "github_api_base": base_url,
+            "allow_local_remotes": True,
+            "telegram": {"env_file": str(env_file), "api_base": base_url, "timeout_seconds": 5},
+            "repos": [repo_entry],
+        }
+
+    def _commit_push(self, work: Path, files: dict[str, str], msg: str, *, contract: dict | None = None) -> str:
+        if contract is not None:
+            files = dict(files)
+            files["deploy/cd.json"] = json.dumps(contract)
+        for rel, content in files.items():
+            full = work / rel
+            if content is None:
+                if full.exists():
+                    full.unlink()
+                continue
+            full.parent.mkdir(parents=True, exist_ok=True)
+            full.write_text(content, encoding="utf-8")
+        self._git(work, "add", "-A")
+        self._git(work, "commit", "-m", msg)
+        self._git(work, "push", "origin", "main")
+        return self._git(work, "rev-parse", "HEAD")
+
+    def test_scenario_1_unmounted_ssd_no_lock_pollution_and_recovers(self) -> None:
+        case_dir, remote, work, cd_root, env_file, ops_script, base_url, api = self._init_repo_and_mock()
+        rt = case_dir / "rt"
+        contract = {
+            "schema": "jcv.cd-contract/v1",
+            "repo": "qw2811569/demo",
+            "release_branch": "main",
+            "required_checks": ["check"],
+            "components": [self._make_comp(ops_script, "svc-main", rt, "app")],
+        }
+        v1 = self._commit_push(work, {"app/ver.txt": "1\n"}, "v1", contract=contract)
+        api["main_runs"][v1] = [{"id": 1, "name": "check", "status": "completed", "conclusion": "success", "completed_at": "2026-12-12T01:00:00Z"}]
+
+        # 情境 A：掛載點為空目錄，不得建 runtime/_cd/cd.lock
+        empty_mount = self.root / "empty-ssd"
+        empty_mount.mkdir()
+        reg_a = self._make_registry(empty_mount, empty_mount / "runtime" / "_cd", env_file, base_url, remote, [empty_mount / "rt"])
+        reg_a["require_ssd_mounted"] = True
+        r_a = cd.run_once(reg_a, now_utc=SAFE_NOW, ismount_fn=lambda _p: False)
+        self.assertEqual(r_a["status"], "SSD_PREFLIGHT_FAILED")
+        self.assertFalse(r_a["ok"])
+        self.assertEqual(list(empty_mount.iterdir()), [])
+        self.assertEqual(api["tg"], [])
+
+        # 情境 B：父目錄唯讀且掛載點不存在，回傳 SSD_PREFLIGHT_FAILED 而非 PermissionError
+        ro_parent = self.root / "ro-volumes"
+        ro_parent.mkdir(mode=0o755)
+        os.chmod(str(ro_parent), 0o555)
+        try:
+            missing_ssd = ro_parent / "JCV-Projects"
+            reg_b = self._make_registry(missing_ssd, missing_ssd / "runtime" / "_cd", env_file, base_url, remote, [missing_ssd / "rt"])
+            reg_b["require_ssd_mounted"] = True
+            r_b = cd.run_once(reg_b, now_utc=SAFE_NOW, ismount_fn=lambda _p: False)
+            self.assertEqual(r_b["status"], "SSD_PREFLIGHT_FAILED")
+            self.assertFalse(r_b["ok"])
+        finally:
+            os.chmod(str(ro_parent), 0o755)
+
+        # 管理指令（unpause / unblock）未掛載時也須先擋下且不建鎖檔
+        with patch.object(cd.os.path, "ismount", return_value=False):
+            with self.assertRaises(cd.CdError) as ctx_up:
+                cd.unpause_component(reg_a, "svc-main", now_utc=SAFE_NOW)
+            self.assertEqual(ctx_up.exception.code, "SSD_PREFLIGHT_FAILED")
+            with self.assertRaises(cd.CdError) as ctx_ub:
+                cd.unblock_sha(reg_a, v1, component_id="svc-main", now_utc=SAFE_NOW)
+            self.assertEqual(ctx_ub.exception.code, "SSD_PREFLIGHT_FAILED")
+        self.assertEqual(list(empty_mount.iterdir()), [])
+
+        # 掛回外接碟後下一輪自動恢復並裝上 v1
+        reg_ok = self._make_registry(case_dir, cd_root, env_file, base_url, remote, [rt])
+        reg_ok["require_ssd_mounted"] = True
+        r_ok = cd.run_once(reg_ok, now_utc=SAFE_NOW + timedelta(minutes=2), ismount_fn=lambda _p: True)
+        self.assertEqual(r_ok["repos"][0]["status"], "DEPLOYED")
+        self.assertEqual((rt / "current").resolve().name, v1)
+        self.assertEqual(len(api["tg"]), 1)
+
+    def test_scenario_2_skipped_does_not_overwrite_same_app_success(self) -> None:
+        app_a = {"id": 15368, "slug": "github-actions"}
+        app_b = {"id": 99999, "slug": "other-app"}
+
+        # 單元：正序與反序清單，同 app 較晚 skipped 不蓋較早 success
+        for runs in (
+            [
+                {"id": 100, "name": "check", "status": "completed", "conclusion": "success", "completed_at": "2026-12-12T01:00:00Z", "app": app_a},
+                {"id": 200, "name": "check", "status": "completed", "conclusion": "skipped", "completed_at": "2026-12-12T01:00:05Z", "app": app_a},
+            ],
+            [
+                {"id": 200, "name": "check", "status": "completed", "conclusion": "skipped", "completed_at": "2026-12-12T01:00:05Z", "app": app_a},
+                {"id": 100, "name": "check", "status": "completed", "conclusion": "success", "completed_at": "2026-12-12T01:00:00Z", "app": app_a},
+            ],
+        ):
+            st, det = cd.evaluate_required_checks(["check"], runs)
+            self.assertEqual(st, "GREEN", det)
+            pr_st, pr_det, pr_acc = cd.evaluate_required_checks_with_pr(["check"], [], runs)
+            self.assertEqual((pr_st, pr_acc), ("GREEN", ["check"]), pr_det)
+
+        # 不變鬆：只有 skipped、較晚 failure/cancelled、不同 app 的 skipped 皆為 FAILED
+        for bad_runs in (
+            [{"id": 200, "name": "check", "status": "completed", "conclusion": "skipped", "completed_at": "2026-12-12T01:00:05Z", "app": app_a}],
+            [
+                {"id": 100, "name": "check", "status": "completed", "conclusion": "success", "completed_at": "2026-12-12T01:00:00Z", "app": app_a},
+                {"id": 200, "name": "check", "status": "completed", "conclusion": "failure", "completed_at": "2026-12-12T01:00:05Z", "app": app_a},
+            ],
+            [
+                {"id": 100, "name": "check", "status": "completed", "conclusion": "success", "completed_at": "2026-12-12T01:00:00Z", "app": app_a},
+                {"id": 200, "name": "check", "status": "completed", "conclusion": "cancelled", "completed_at": "2026-12-12T01:00:05Z", "app": app_a},
+            ],
+            [
+                {"id": 100, "name": "check", "status": "completed", "conclusion": "success", "completed_at": "2026-12-12T01:00:00Z", "app": app_a},
+                {"id": 200, "name": "check", "status": "completed", "conclusion": "skipped", "completed_at": "2026-12-12T01:00:05Z", "app": app_b},
+            ],
+        ):
+            st, _ = cd.evaluate_required_checks(["check"], bad_runs)
+            self.assertEqual(st, "FAILED", bad_runs)
+
+        # 端對端：同 app 較晚 skipped，直接裝上 v1、1 則裝好通知、不寫 main_failed_checks、下一輪 NO_CHANGE
+        case_dir, remote, work, cd_root, env_file, ops_script, base_url, api = self._init_repo_and_mock()
+        rt = case_dir / "rt"
+        contract = {
+            "schema": "jcv.cd-contract/v1",
+            "repo": "qw2811569/demo",
+            "release_branch": "main",
+            "required_checks": ["check"],
+            "components": [self._make_comp(ops_script, "svc-main", rt, "app")],
+        }
+        v1 = self._commit_push(work, {"app/ver.txt": "1\n"}, "v1", contract=contract)
+        api["main_runs"][v1] = [
+            {"id": 100, "name": "check", "status": "completed", "conclusion": "success", "completed_at": "2026-12-12T01:00:00Z", "app": app_a},
+            {"id": 200, "name": "check", "status": "completed", "conclusion": "skipped", "completed_at": "2026-12-12T01:00:05Z", "app": app_a},
+        ]
+        reg = self._make_registry(case_dir, cd_root, env_file, base_url, remote, [rt])
+        r1 = cd.run_once(reg, now_utc=SAFE_NOW)
+        self.assertEqual(r1["repos"][0]["status"], "DEPLOYED")
+        self.assertEqual((rt / "current").resolve().name, v1)
+        self.assertEqual(len(api["tg"]), 1)
+        self.assertIn("裝好了", api["tg"][0])
+        st_after = cd.load_state(cd_root / "state.json")
+        self.assertIsNone(st_after["repos"]["qw2811569/demo"].get("main_failed_checks"))
+        r2 = cd.run_once(reg, now_utc=SAFE_NOW + timedelta(minutes=6))
+        self.assertEqual(r2["repos"][0]["status"], "NO_CHANGE")
+
+    def test_scenario_3_multipage_check_runs_does_not_stick_on_304(self) -> None:
+        case_dir, remote, work, cd_root, env_file, ops_script, base_url, api = self._init_repo_and_mock()
+        rt = case_dir / "rt"
+        contract = {
+            "schema": "jcv.cd-contract/v1",
+            "repo": "qw2811569/demo",
+            "release_branch": "main",
+            "required_checks": ["check"],
+            "components": [self._make_comp(ops_script, "svc-main", rt, "app")],
+        }
+        v1 = self._commit_push(work, {"app/ver.txt": "1\n"}, "v1", contract=contract)
+        page1_runs = [
+            {"id": i, "name": f"legacy-{i}", "status": "completed", "conclusion": "success", "completed_at": "2026-12-12T01:00:00Z"}
+            for i in range(1, 101)
+        ]
+        p2 = {"status": "in_progress", "conclusion": None, "completed_at": None, "p2_calls": 0}
+
+        def _custom(handler, _sha, page):
+            if page == 1:
+                if handler.headers.get("If-None-Match") == '"p1-v1"':
+                    handler.send_response(304)
+                    handler.send_header("ETag", '"p1-v1"')
+                    handler.end_headers()
+                    return True
+                handler._send_json(200, {"total_count": 101, "check_runs": page1_runs}, etag='"p1-v1"')
+                return True
+            if page == 2:
+                p2["p2_calls"] += 1
+                run = {"id": 999, "name": "check", "status": p2["status"], "conclusion": p2["conclusion"], "completed_at": p2["completed_at"]}
+                handler._send_json(200, {"total_count": 101, "check_runs": [run]}, etag='"p2-v1"')
+                return True
+            return None
+
+        api["custom_check_runs"] = _custom
+        reg = self._make_registry(case_dir, cd_root, env_file, base_url, remote, [rt])
+        r1 = cd.run_once(reg, now_utc=SAFE_NOW)
+        self.assertEqual(r1["repos"][0]["status"], "WAIT_CI")
+        self.assertFalse((rt / "current").exists())
+        self.assertEqual(api["tg"], [])
+
+        p2.update({"status": "completed", "conclusion": "success", "completed_at": "2026-12-12T01:18:00Z"})
+        r2 = cd.run_once(reg, now_utc=SAFE_NOW + timedelta(minutes=6))
+        self.assertEqual(r2["repos"][0]["status"], "DEPLOYED")
+        self.assertEqual(p2["p2_calls"], 2)
+        self.assertEqual((rt / "current").resolve().name, v1)
+        self.assertEqual(len(api["tg"]), 1)
+        r3 = cd.run_once(reg, now_utc=SAFE_NOW + timedelta(minutes=12))
+        self.assertEqual(r3["repos"][0]["status"], "NO_CHANGE")
+
+    def test_scenario_4_component_scoped_block_watch_unblock_and_legacy_state(self) -> None:
+        case_dir, remote, work, cd_root, env_file, ops_script, base_url, api = self._init_repo_and_mock()
+        rt_a = case_dir / "rt-a"
+        rt_b = case_dir / "rt-b"
+        contract = {
+            "schema": "jcv.cd-contract/v1",
+            "repo": "qw2811569/demo",
+            "release_branch": "main",
+            "required_checks": ["check"],
+            "components": [
+                self._make_comp(ops_script, "svc-a", rt_a, "a"),
+                self._make_comp(ops_script, "svc-b", rt_b, "b"),
+            ],
+        }
+        sha1 = self._commit_push(work, {"a/ver.txt": "1\n", "b/ver.txt": "1\n"}, "v1", contract=contract)
+        api["main_runs"][sha1] = [{"id": 1, "name": "check", "status": "completed", "conclusion": "success", "completed_at": "2026-12-12T01:00:00Z"}]
+        reg = self._make_registry(case_dir, cd_root, env_file, base_url, remote, [rt_a, rt_b])
+        cd.run_once(reg, now_utc=SAFE_NOW)
+        cd.run_once(reg, now_utc=SAFE_NOW + timedelta(minutes=6))
+        self.assertEqual((rt_a / "current").resolve().name, sha1)
+        self.assertEqual((rt_b / "current").resolve().name, sha1)
+
+        # 4a：sha2 靠 PR #12 借燈上線 svc-a，svc-b preflight 失敗，主線轉紅仍須發 POST_DEPLOY_CI_FAILED
+        sha2 = self._commit_push(work, {"a/ver.txt": "2\n", "b/ver.txt": "2\n", "b/fail.txt": "boom\n"}, "v2")
+        tree2 = self._git(work, "rev-parse", f"{sha2}^{{tree}}")
+        pr_head = "a" * 40
+        api["main_runs"][sha2] = [{"id": 10, "name": "check", "status": "in_progress", "conclusion": None, "started_at": "2026-12-12T01:20:00Z"}]
+        api["pulls"][sha2] = [{"number": 12, "merged_at": "2026-12-12T01:20:00Z", "merge_commit_sha": sha2, "base": {"ref": "main"}, "head": {"sha": pr_head}}]
+        api["trees"][pr_head] = tree2
+        api["pr_runs"][pr_head] = [{"id": 11, "name": "check", "status": "completed", "conclusion": "success", "completed_at": "2026-12-12T01:19:00Z"}]
+
+        t1 = cd.run_once(reg, now_utc=SAFE_NOW + timedelta(minutes=10))
+        self.assertEqual((t1["repos"][0]["component"], t1["repos"][0]["status"]), ("svc-a", "DEPLOYED"))
+        t2 = cd.run_once(reg, now_utc=SAFE_NOW + timedelta(minutes=16))
+        self.assertEqual((t2["repos"][0]["component"], t2["repos"][0]["status"]), ("svc-b", "PREFLIGHT_FAILED"))
+        st2 = cd.load_state(cd_root / "state.json")
+        self.assertIn(sha2, st2["components"]["svc-b"].get("blocked_shas", {}))
+        self.assertNotIn(sha2, st2["repos"]["qw2811569/demo"].get("blocked_shas", {}))
+
+        tg_before = len(api["tg"])
+        api["main_runs"][sha2] = [{"id": 10, "name": "check", "status": "completed", "conclusion": "failure", "completed_at": "2026-12-12T01:35:00Z"}]
+        cd.run_once(reg, now_utc=SAFE_NOW + timedelta(minutes=22))
+        post_red = [m for m in api["tg"][tg_before:] if "主線檢查沒過" in m]
+        self.assertEqual(len(post_red), 1)
+        self.assertEqual((rt_a / "current").resolve().name, sha2)
+        self.assertEqual((rt_b / "current").resolve().name, sha1)
+
+        # 4b：sha3 中 svc-a 失敗，健康的 svc-b 不被連坐、下一輪自動裝上 sha3
+        sha3 = self._commit_push(work, {"b/fail.txt": None, "a/fail.txt": "boom\n", "a/ver.txt": "3\n", "b/ver.txt": "3\n"}, "v3")
+        api["main_runs"][sha3] = [{"id": 20, "name": "check", "status": "completed", "conclusion": "success", "completed_at": "2026-12-12T02:00:00Z"}]
+        t4 = cd.run_once(reg, now_utc=SAFE_NOW + timedelta(minutes=30))
+        self.assertEqual((t4["repos"][0]["component"], t4["repos"][0]["status"]), ("svc-a", "PREFLIGHT_FAILED"))
+        t5 = cd.run_once(reg, now_utc=SAFE_NOW + timedelta(minutes=36))
+        self.assertEqual(t5["repos"][0]["status"], "DEPLOYED")
+        self.assertEqual(t5["repos"][0]["component"], "svc-b")
+        self.assertEqual((rt_b / "current").resolve().name, sha3)
+        self.assertEqual((rt_a / "current").resolve().name, sha2)
+        t6 = cd.run_once(reg, now_utc=SAFE_NOW + timedelta(minutes=42))
+        self.assertEqual(t6["repos"][0]["status"], "BLOCKED_SHA")
+
+        # 4c/4d：unblock 指令拒絕短版號、解除元件封鎖寫收據，並測舊 state.json 遷移與 repo 層封鎖看守
+        with self.assertRaises(cd.CdError) as ctx_short:
+            cd.unblock_sha(reg, sha3[:12], component_id="svc-a", now_utc=SAFE_NOW + timedelta(minutes=43))
+        self.assertEqual(ctx_short.exception.code, "INVALID_SHA")
+        ub = cd.unblock_sha(reg, sha3, component_id="svc-a", reason="fixed env", now_utc=SAFE_NOW + timedelta(minutes=44))
+        self.assertEqual(ub["scope"], "component")
+        self.assertTrue(Path(ub["receipt_path"]).is_file())
+        ub_rec = json.loads(Path(ub["receipt_path"]).read_text(encoding="utf-8"))
+        self.assertEqual(ub_rec["outcome"], "UNBLOCKED")
+        st_ub = cd.load_state(cd_root / "state.json")
+        self.assertNotIn(sha3, st_ub["components"]["svc-a"].get("blocked_shas", {}))
+
+        # 4e：舊 state.json（僅 repo 層 blocked_shas + post_deploy_ci_watch，無 component blocked_shas/deployed_shas）
+        legacy_state = {
+            "schema": "jcv.cd-state/v1",
+            "updated_at_utc": cd.format_iso_utc(SAFE_NOW),
+            "repos": {
+                "qw2811569/demo": {
+                    "last_completed_sha": sha1,
+                    "ci_green_sha": sha3,
+                    "approved_contract_sha256": None,
+                    "ci_cache": {},
+                    "blocked_shas": {sha3: {"reason": "contract invalid", "at_utc": cd.format_iso_utc(SAFE_NOW)}},
+                    "manual_gate_shas": {},
+                    "post_deploy_ci_watch": {
+                        "sha": sha3,
+                        "prev_sha": sha1,
+                        "pr_number": 99,
+                        "required_checks": ["check"],
+                        "pr_accepted_checks": ["check"],
+                        "started_at_utc": cd.format_iso_utc(SAFE_NOW + timedelta(minutes=40)),
+                        "last_checked_utc": cd.format_iso_utc(SAFE_NOW + timedelta(minutes=40)),
+                        "notified": False,
+                    },
+                }
+            },
+            "components": {
+                "svc-a": {"repo": "qw2811569/demo", "current_sha": sha2, "prev_sha": sha1, "consecutive_failures": 0, "paused": False, "pause_reason": None, "paused_at_utc": None, "last_receipt": None},
+                "svc-b": {"repo": "qw2811569/demo", "current_sha": sha3, "prev_sha": sha1, "consecutive_failures": 0, "paused": False, "pause_reason": None, "paused_at_utc": None, "last_receipt": None},
+            },
+        }
+        cd.atomic_write_json(cd_root / "state.json", legacy_state, mode=0o600)
+        api["main_runs"][sha3] = [{"id": 21, "name": "check", "status": "completed", "conclusion": "failure", "completed_at": "2026-12-12T02:10:00Z"}]
+        tg_before_legacy = len(api["tg"])
+        r_leg = cd.run_once(reg, now_utc=SAFE_NOW + timedelta(minutes=50))
+        self.assertEqual(r_leg["repos"][0]["status"], "BLOCKED_SHA")
+        self.assertEqual(len([m for m in api["tg"][tg_before_legacy:] if "主線檢查沒過" in m]), 1)
+        ub_repo = cd.unblock_sha(reg, sha3, repo="qw2811569/demo", reason="contract fixed", now_utc=SAFE_NOW + timedelta(minutes=51))
+        self.assertEqual(ub_repo["scope"], "repo")
+        self.assertNotIn(sha3, cd.load_state(cd_root / "state.json")["repos"]["qw2811569/demo"].get("blocked_shas", {}))
+
+    def test_scenario_5_rewritten_history_escalates_on_third_round_only(self) -> None:
+        case_dir, remote, work, cd_root, env_file, ops_script, base_url, api = self._init_repo_and_mock()
+        rt = case_dir / "rt"
+        contract = {
+            "schema": "jcv.cd-contract/v1",
+            "repo": "qw2811569/demo",
+            "release_branch": "main",
+            "required_checks": ["check"],
+            "components": [self._make_comp(ops_script, "svc-main", rt, "app")],
+        }
+        sha1 = self._commit_push(work, {"app/ver.txt": "1\n"}, "v1", contract=contract)
+        rel1 = rt / "releases" / sha1
+        rel1.mkdir(parents=True)
+        (rel1 / "app").mkdir()
+        (rel1 / "app" / "ver.txt").write_text("1\n", encoding="utf-8")
+        cd.atomic_symlink(rel1, rt / "current")
+
+        reg = self._make_registry(case_dir, cd_root, env_file, base_url, remote, [rt], enabled=False)
+        cd.adopt_component(reg, repo="qw2811569/demo", component_id="svc-main", sha=sha1, only_component=True, apply=True, now_utc=SAFE_NOW)
+        reg["repos"][0]["enabled"] = True
+
+        # force-push 成無共同歷史的 orphan sha2（mirror 中無 sha1）
+        self._git(work, "checkout", "--orphan", "fresh")
+        (work / "app" / "ver.txt").write_text("2\n", encoding="utf-8")
+        self._git(work, "add", "-A")
+        self._git(work, "commit", "-m", "orphan v2")
+        self._git(work, "push", "--force", "origin", "fresh:main")
+        sha2 = self._git(work, "rev-parse", "HEAD")
+        api["main_runs"][sha2] = [{"id": 1, "name": "check", "status": "completed", "conclusion": "success", "completed_at": "2026-12-12T01:00:00Z"}]
+
+        receipts_dir = cd_root / "receipts"
+        # 前兩輪安靜等待，不發通知不寫收據
+        for i in (0, 2):
+            rr = cd.run_once(reg, now_utc=SAFE_NOW + timedelta(minutes=i))
+            self.assertEqual(rr["repos"][0]["status"], "GIT_DIFF_FAILED")
+            self.assertEqual((rt / "current").resolve().name, sha1)
+        self.assertEqual(len(api["tg"]), 0)
+        self.assertFalse(receipts_dir.exists() and list(receipts_dir.glob("*.json")))
+
+        # 第 3 輪升級為 MANUAL_GATE 並發 1 則通知 + 寫收據
+        r3 = cd.run_once(reg, now_utc=SAFE_NOW + timedelta(minutes=4))
+        self.assertEqual(r3["repos"][0]["status"], "MANUAL_GATE")
+        self.assertEqual(len(api["tg"]), 1)
+        self.assertEqual(len(list(receipts_dir.glob("*.json"))), 1)
+        # 第 4 輪不再重複吵
+        r4 = cd.run_once(reg, now_utc=SAFE_NOW + timedelta(minutes=6))
+        self.assertEqual(r4["repos"][0]["status"], "MANUAL_GATE")
+        self.assertEqual(len(api["tg"]), 1)
+
+        # 人工核准後下一輪能裝上 sha2
+        cd.approve_gate(reg, "qw2811569/demo", sha2, now_utc=SAFE_NOW + timedelta(minutes=7))
+        r5 = cd.run_once(reg, now_utc=SAFE_NOW + timedelta(minutes=8))
+        self.assertEqual(r5["repos"][0]["status"], "DEPLOYED")
+        self.assertEqual((rt / "current").resolve().name, sha2)
+
+    def test_scenario_6_long_prepare_fresh_maintenance_marker(self) -> None:
+        case_dir, remote, work, cd_root, env_file, ops_script, base_url, api = self._init_repo_and_mock()
+        rt = case_dir / "rt"
+        marker_copy = case_dir / "observed_marker.json"
+        contract = {
+            "schema": "jcv.cd-contract/v1",
+            "repo": "qw2811569/demo",
+            "release_branch": "main",
+            "required_checks": ["check"],
+            "components": [
+                self._make_comp(
+                    ops_script,
+                    "svc-main",
+                    rt,
+                    "app",
+                    budget_sec=600,
+                    maintenance_marker=True,
+                    activate=[
+                        [sys.executable, str(ops_script), "copy-file", str(cd_root / "maintenance" / "svc-main.json"), str(marker_copy)],
+                        [sys.executable, str(HERE / "cd_puller.py"), "atomic-link", "--target", "{release_dir}", "--link", "{current_link}"],
+                    ],
+                )
+            ],
+        }
+        v1 = self._commit_push(work, {"app/ver.txt": "1\n"}, "v1", contract=contract)
+        api["main_runs"][v1] = [{"id": 1, "name": "check", "status": "completed", "conclusion": "success", "completed_at": "2026-12-12T01:00:00Z"}]
+        reg = self._make_registry(case_dir, cd_root, env_file, base_url, remote, [rt])
+
+        clock = {"now": SAFE_NOW}
+        orig_run_step = cd.run_step_commands
+
+        def _spy_step(commands, bindings, **kwargs):
+            res = orig_run_step(commands, bindings, **kwargs)
+            if kwargs.get("phase") == "prepare_release":
+                clock["now"] = SAFE_NOW + timedelta(minutes=6)
+            return res
+
+        with patch.object(cd, "utc_now", side_effect=lambda: clock["now"]), patch.object(cd, "run_step_commands", side_effect=_spy_step):
+            r1 = cd.run_once(reg, now_utc=None, budget_sec=600)
+
+        self.assertEqual(r1["repos"][0]["status"], "DEPLOYED")
+        self.assertEqual((rt / "current").resolve().name, v1)
+        self.assertEqual(len(api["tg"]), 1)
+        marker = json.loads(marker_copy.read_text(encoding="utf-8"))
+        actual_write = SAFE_NOW + timedelta(minutes=6)
+        self.assertEqual(cd.parse_iso_dt(marker["started_at_utc"]), actual_write)
+        self.assertGreaterEqual((cd.parse_iso_dt(marker["expires_at_utc"]) - actual_write).total_seconds(), 240)
+        r2 = cd.run_once(reg, now_utc=SAFE_NOW + timedelta(minutes=12))
+        self.assertEqual(r2["repos"][0]["status"], "NO_CHANGE")
+
+    def test_scenario_7_rollback_retention_keeps_good_and_one_latest_bad(self) -> None:
+        case_dir, remote, work, cd_root, env_file, ops_script, base_url, api = self._init_repo_and_mock()
+        rt = case_dir / "rt"
+        contract = {
+            "schema": "jcv.cd-contract/v1",
+            "repo": "qw2811569/demo",
+            "release_branch": "main",
+            "required_checks": ["check"],
+            "components": [
+                self._make_comp(
+                    ops_script,
+                    "svc-main",
+                    rt,
+                    "app",
+                    keep_releases=3,
+                    healthcheck=[[sys.executable, str(ops_script), "hc-bad", "{release_dir}"]],
+                )
+            ],
+        }
+        reg = self._make_registry(case_dir, cd_root, env_file, base_url, remote, [rt])
+        base_mtime = 1700000000
+
+        def _push(ver: str, bad: bool = False, with_contract: bool = False) -> str:
+            sha = self._commit_push(
+                work,
+                {"app/ver.txt": f"{ver}\n", "app/bad.txt": "fail\n" if bad else None},
+                ver,
+                contract=contract if with_contract else None,
+            )
+            api["main_runs"][sha] = [{"id": 1, "name": "check", "status": "completed", "conclusion": "success", "completed_at": "2026-12-12T01:00:00Z"}]
+            return sha
+
+        def _utime(sha: str, off: int) -> None:
+            os.utime(rt / "releases" / sha, (base_mtime + off, base_mtime + off))
+
+        v1 = _push("v1-good", with_contract=True)
+        self.assertEqual(cd.run_once(reg, now_utc=SAFE_NOW)["repos"][0]["status"], "DEPLOYED")
+        _utime(v1, 10)
+        v2 = _push("v2-good")
+        self.assertEqual(cd.run_once(reg, now_utc=SAFE_NOW + timedelta(minutes=6))["repos"][0]["status"], "DEPLOYED")
+        _utime(v2, 20)
+        v3 = _push("v3-bad", bad=True)
+        self.assertEqual(cd.run_once(reg, now_utc=SAFE_NOW + timedelta(minutes=12))["repos"][0]["status"], "ROLLED_BACK")
+        _utime(v3, 30)
+        v4 = _push("v4-bad", bad=True)
+        self.assertEqual(cd.run_once(reg, now_utc=SAFE_NOW + timedelta(minutes=18))["repos"][0]["status"], "ROLLED_BACK_AND_PAUSED")
+        _utime(v4, 40)
+        cd.unpause_component(reg, "svc-main", now_utc=SAFE_NOW + timedelta(minutes=20))
+        v5 = _push("v5-good")
+        self.assertEqual(cd.run_once(reg, now_utc=SAFE_NOW + timedelta(minutes=24))["repos"][0]["status"], "DEPLOYED")
+        _utime(v5, 50)
+        v6 = _push("v6-good")
+        r6 = cd.run_once(reg, now_utc=SAFE_NOW + timedelta(minutes=30))
+        self.assertEqual(r6["repos"][0]["status"], "DEPLOYED")
+
+        self.assertEqual((rt / "current").resolve().name, v6)
+        labels = {v1: "v1-good", v2: "v2-good", v3: "v3-bad", v4: "v4-bad", v5: "v5-good", v6: "v6-good"}
+        remaining = sorted(labels[p.name] for p in (rt / "releases").iterdir() if p.name in labels)
+        self.assertEqual(remaining, ["v2-good", "v4-bad", "v5-good", "v6-good"])
+        self.assertEqual(cd.run_once(reg, now_utc=SAFE_NOW + timedelta(minutes=36))["repos"][0]["status"], "NO_CHANGE")
+
+    def test_adopt_keeps_existing_good_releases_in_retention(self) -> None:
+        """首次接手已有多個好版的元件後再自動換版，可退回的好版不能被當成壞版清掉。"""
+        case_dir, remote, work, cd_root, env_file, ops_script, base_url, api = self._init_repo_and_mock()
+        rt = case_dir / "rt"
+        contract = {
+            "schema": "jcv.cd-contract/v1",
+            "repo": "qw2811569/demo",
+            "release_branch": "main",
+            "required_checks": ["check"],
+            "components": [self._make_comp(ops_script, "svc-main", rt, "app", keep_releases=5)],
+        }
+        reg = self._make_registry(case_dir, cd_root, env_file, base_url, remote, [rt])
+        shas = []
+        for idx in range(5):
+            sha = self._commit_push(work, {"app/ver.txt": f"v{idx}\n"}, f"v{idx}", contract=contract if idx == 0 else None)
+            api["main_runs"][sha] = [{"id": 1, "name": "check", "status": "completed", "conclusion": "success", "completed_at": "2026-12-12T01:00:00Z"}]
+            self.assertEqual(cd.run_once(reg, now_utc=SAFE_NOW + timedelta(minutes=6 * idx))["repos"][0]["status"], "DEPLOYED")
+            os.utime(rt / "releases" / sha, (1700000000 + idx, 1700000000 + idx))
+            shas.append(sha)
+        # 模擬升級前的帳：沒有 deployed_shas，也沒有這個元件的紀錄。
+        state_path = cd_root / "state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state["components"].pop("svc-main")
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        reg["repos"][0]["enabled"] = False
+        res = cd.adopt_component(
+            reg, repo="qw2811569/demo", component_id="svc-main", sha=shas[-1], runtime_root=str(rt), apply=True,
+            now_utc=SAFE_NOW + timedelta(minutes=40),
+        )
+        self.assertTrue(res["applied"], res)
+        reg["repos"][0]["enabled"] = True
+        sha6 = self._commit_push(work, {"app/ver.txt": "v5\n"}, "v5")
+        api["main_runs"][sha6] = [{"id": 1, "name": "check", "status": "completed", "conclusion": "success", "completed_at": "2026-12-12T01:00:00Z"}]
+        out = cd.run_once(reg, now_utc=SAFE_NOW + timedelta(minutes=46))
+        self.assertEqual(out["repos"][0]["status"], "DEPLOYED", out)
+        left = {p.name for p in (rt / "releases").iterdir()}
+        self.assertEqual(left, set(shas[1:]) | {sha6})
+
+    def test_cd07_multicomp_wait_busy_tracker_not_wiped_by_sibling_skip(self) -> None:
+        case_dir, remote, work, cd_root, env_file, ops_script, base_url, api = self._init_repo_and_mock()
+        rt_a = case_dir / "rt-a"
+        rt_b = case_dir / "rt-b"
+        busy_lock = case_dir / "busy.lock"
+        contract = {
+            "schema": "jcv.cd-contract/v1",
+            "repo": "qw2811569/demo",
+            "release_branch": "main",
+            "required_checks": ["check"],
+            "components": [
+                self._make_comp(ops_script, "svc-a", rt_a, "a", lock_files=[str(busy_lock)]),
+                self._make_comp(ops_script, "svc-b", rt_b, "b", requires_human=True),
+            ],
+        }
+        v1 = self._commit_push(work, {"a/ver.txt": "1\n", "b/ver.txt": "1\n"}, "v1", contract=contract)
+        api["main_runs"][v1] = [{"id": 1, "name": "check", "status": "completed", "conclusion": "success", "completed_at": "2026-12-12T01:00:00Z"}]
+        reg = self._make_registry(case_dir, cd_root, env_file, base_url, remote, [rt_a, rt_b], allowed_lock_roots=[str(case_dir)])
+
+        lock_fd = os.open(str(busy_lock), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            for i in range(8):
+                cd.run_once(reg, now_utc=SAFE_NOW + timedelta(minutes=10 * i))
+            wait_tgs = [m for m in api["tg"] if "等超過 60 分鐘" in m]
+            self.assertEqual(len(wait_tgs), 1)
+            wait_receipts = [
+                p for p in (cd_root / "receipts").glob("*.json")
+                if json.loads(p.read_text(encoding="utf-8")).get("outcome") == "WAIT_TOO_LONG"
+            ]
+            self.assertEqual(len(wait_receipts), 1)
+        finally:
+            os.close(lock_fd)
+
+        r_ok = cd.run_once(reg, now_utc=SAFE_NOW + timedelta(minutes=80))
+        self.assertEqual((r_ok["repos"][0]["component"], r_ok["repos"][0]["status"]), ("svc-a", "DEPLOYED"))
+        self.assertEqual((rt_a / "current").resolve().name, v1)
+
+
+class CdPullerRegressionGuardsTest(unittest.TestCase):
+    """AST 靜態檢查：防止同類漏洞重演，違規必印檔名與行號。"""
+
+    def _parse_cd(self):
+        import ast
+        path = HERE / "cd_puller.py"
+        src = path.read_text(encoding="utf-8")
+        return path.name, ast.parse(src, filename=path.name)
+
+    def _func_nodes(self, tree):
+        import ast
+        out = {}
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                out.setdefault(node.name, []).append(node)
+        return out
+
+    def _call_name(self, call_node) -> str:
+        import ast
+        func = call_node.func
+        if isinstance(func, ast.Name):
+            return func.id
+        if isinstance(func, ast.Attribute):
+            return func.attr
+        return ""
+
+    def test_guard_cd01_lock_requires_ssd_preflight_first(self) -> None:
+        import ast
+        fname, tree = self._parse_cd()
+        allowed = {"_acquire_cd_lock"}
+        violations = []
+        for fn_name, nodes in self._func_nodes(tree).items():
+            if fn_name in allowed:
+                continue
+            for fn in nodes:
+                lock_calls = [n for n in ast.walk(fn) if isinstance(n, ast.Call) and self._call_name(n) == "GlobalCdLock"]
+                if not lock_calls:
+                    continue
+                check_lines = [
+                    n.lineno for n in ast.walk(fn)
+                    if isinstance(n, ast.Call) and self._call_name(n) in ("check_ssd_and_space", "_check_ssd_mount")
+                ]
+                if not check_lines or min(check_lines) > min(c.lineno for c in lock_calls):
+                    violations.append(f"{fname}:{lock_calls[0].lineno} ({fn_name} 取得 GlobalCdLock 前未先檢查 SSD 掛載)")
+        self.assertEqual(violations, [], "\n".join(violations))
+
+    def test_guard_cd02_trim_preserves_app_and_shared_resolver(self) -> None:
+        import ast
+        fname, tree = self._parse_cd()
+        funcs = self._func_nodes(tree)
+        trim_fn = funcs["_trim_check_runs"][0]
+        has_app = any(isinstance(n, ast.Constant) and n.value == "app" for n in ast.walk(trim_fn))
+        self.assertTrue(has_app, f"{fname}:{trim_fn.lineno} _trim_check_runs 未保留 app 欄位")
+        self.assertIn("_check_run_app_key", funcs, f"{fname} 缺少共用 _check_run_app_key")
+
+    def test_guard_cd03_fetch_check_runs_etag_single_page_only(self) -> None:
+        import ast
+        fname, tree = self._parse_cd()
+        fn = self._func_nodes(tree)["fetch_check_runs"][0]
+        src_seg = (HERE / "cd_puller.py").read_text(encoding="utf-8").splitlines()[fn.lineno - 1 : fn.end_lineno]
+        body_text = "\n".join(src_seg)
+        self.assertIn("len(cached_runs) < 100", body_text, f"{fname}:{fn.lineno} fetch_check_runs 未限制單頁才送 If-None-Match")
+
+    def test_guard_cd04_only_contract_invalid_blocks_whole_repo(self) -> None:
+        import ast
+        fname, tree = self._parse_cd()
+        # 允許名單：_block_invalid_contract（共用契約錯誤才封整庫）、_finalize_failure 不得寫入 repo 層
+        funcs = self._func_nodes(tree)
+        for forbidden_fn in ("_finalize_failure",):
+            for fn in funcs.get(forbidden_fn, []):
+                hits = [
+                    n.lineno for n in ast.walk(fn)
+                    if isinstance(n, ast.Call)
+                    and self._call_name(n) == "setdefault"
+                    and n.args
+                    and isinstance(n.args[0], ast.Constant)
+                    and n.args[0].value == "blocked_shas"
+                    and isinstance(n.func, ast.Attribute)
+                    and isinstance(n.func.value, ast.Name)
+                    and n.func.value.id == "repo_state"
+                ]
+                self.assertEqual(hits, [], f"{fname}:{hits} {forbidden_fn} 不得寫入 repo_state['blocked_shas']")
+
+    def test_guard_cd05_git_changed_files_errors_escalate(self) -> None:
+        fname, tree = self._parse_cd()
+        funcs = self._func_nodes(tree)
+        self.assertIn("_handle_git_diff_failed", set(funcs), f"{fname} 缺少共用 _handle_git_diff_failed")
+
+    def test_guard_cd06_maintenance_marker_uses_live_now(self) -> None:
+        import ast
+        fname, tree = self._parse_cd()
+        fn = self._func_nodes(tree)["_deploy_component"][0]
+        violations = []
+        for n in ast.walk(fn):
+            if isinstance(n, ast.Call) and self._call_name(n) == "write_maintenance_marker":
+                if len(n.args) >= 4 and isinstance(n.args[3], ast.Name) and n.args[3].id == "now_utc":
+                    violations.append(f"{fname}:{n.lineno} write_maintenance_marker 不得傳入舊 now_utc")
+        self.assertEqual(violations, [], "\n".join(violations))
+
+    def test_guard_cd07_multicomp_loop_uses_component_wait_tracker(self) -> None:
+        fname, tree = self._parse_cd()
+        fn = self._func_nodes(tree)["run_once"][0]
+        lines = (HERE / "cd_puller.py").read_text(encoding="utf-8").splitlines()
+        seg = lines[fn.lineno - 1 : fn.end_lineno]
+        in_loop = False
+        violations = []
+        for off, line in enumerate(seg, start=fn.lineno):
+            if "for idx, target_comp in enumerate(matching_comps):" in line:
+                in_loop = True
+            if in_loop and "assert handled_report is not None" in line:
+                break
+            if in_loop and 'repo_state' in line and '"wait_tracker"' in line:
+                violations.append(f"{fname}:{off} matching_comps 迴圈不得操作 repo_state['wait_tracker']")
+        self.assertEqual(violations, [], "\n".join(violations))
+
+    def test_guard_cd08_prune_calls_pass_good_shas(self) -> None:
+        import ast
+        fname, tree = self._parse_cd()
+        fn = self._func_nodes(tree)["_deploy_component"][0]
+        violations = []
+        for n in ast.walk(fn):
+            if isinstance(n, ast.Call) and self._call_name(n) in ("prune_old_releases", "plan_prune_releases"):
+                kw_names = {kw.arg for kw in n.keywords}
+                if "good_shas" not in kw_names:
+                    violations.append(f"{fname}:{n.lineno} {self._call_name(n)} 未傳入 good_shas=")
+        self.assertEqual(violations, [], "\n".join(violations))
 
 
 if __name__ == "__main__":
