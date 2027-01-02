@@ -331,8 +331,19 @@ def _cd_state_errors(state, seen_shas, refused=None):
     components = state.get("components")
     if isinstance(components, dict):
         for comp, data in components.items():
-            if isinstance(comp, str) and isinstance(data, dict) and data.get("paused") is True:
+            if not isinstance(comp, str) or not isinstance(data, dict):
+                continue
+            if data.get("paused") is True:
                 paused.add(_safe_cd_name(comp))
+            owner_repo = data.get("repo")
+            comp_blk = data.get("blocked_shas")
+            if isinstance(owner_repo, str) and owner_repo and isinstance(comp_blk, dict):
+                sha = (seen_shas or {}).get(owner_repo)
+                repo_doc = repos.get(owner_repo) if isinstance(repos, dict) else None
+                repo_done = repo_doc.get("last_completed_sha") if isinstance(repo_doc, dict) else None
+                if sha and sha != data.get("current_sha") and sha != repo_done and sha in comp_blk:
+                    active_repo_keys.add((owner_repo, sha, "BLOCKED_SHA"))
+                    blocked.add(_safe_cd_name(comp))
     errors = []
     if blocked:
         errors.append("換版卡在閘門或封鎖 " + "、".join(sorted(blocked)))
@@ -373,7 +384,7 @@ def _receipt_errors(directory, since, now, settled=None, completed=None, approve
                 component = doc.get("component") or None
                 name = repo.rsplit("/", 1)[-1] if repo and component is None else component
                 outcome = doc.get("outcome")
-                error = outcome not in ("DEPLOYED", "NO_CHANGE")
+                error = outcome not in ("DEPLOYED", "NO_CHANGE", "UNBLOCKED")
                 # CD completes or approves a commit past its gate, even before the next log line or deploy window.
                 doc_sha = doc.get("sha")
                 cleared_shas = {v for v in ((completed or {}).get(repo), (approved or {}).get(repo))
