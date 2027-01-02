@@ -2709,7 +2709,7 @@ def _collect_measurement_failures(
             add_source("imap")
             unmeasured.update(k for k in prev_keys if k.startswith("imap:") and k != "imap:scan_error")
         if imap_report.get("skipped_paths"):
-            add_source("imap:skipped")
+            # 設定檔刻意跳過的路徑不算「量不到」，但舊告警先留著避免誤送恢復。
             unmeasured.update(k for k in prev_keys if k.startswith("imap:producer:"))
         unreadable = imap_report.get("unreadable") or []
         if unreadable:

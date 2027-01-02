@@ -8127,6 +8127,211 @@ class UnmeasuredAndImapReadTests(unittest.TestCase):
                 expect_source="band_check",
             )
 
+    def test_imap_skipped_paths_only_not_unmeasured_but_preserves_stale_alert(self):
+        now = datetime(2027, 1, 3, 12, 0, tzinfo=timezone.utc)
+        first_seen = "2027-01-01T00:00:00+00:00"
+        prev_key = "imap:producer:stale"
+        unmeasured, sources = PW._collect_measurement_failures(
+            {prev_key: {"first_seen_utc": first_seen}},
+            None,
+            None,
+            None,
+            {"skipped_paths": ["/denied/status.json"]},
+            None,
+            None,
+            None,
+        )
+        self.assertEqual(sources, [])
+        self.assertIn(prev_key, unmeasured)
+
+        ok_cmd = lambda argv, timeout: (
+            subprocess.CompletedProcess(argv, 0, "PID\tStatus\tLabel\n123\t0\tlocal.jcv.pd-api\n", "")
+            if argv[:2] == ["/bin/launchctl", "list"]
+            else subprocess.CompletedProcess(argv, 0, "\tstate = running\n\truns = 1\n\tpid = 123\n\tlast exit code = 0\n", "")
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            _, state_dir, imap_data, _, cfg = self._setup_root(tmp)
+            denied_path = str(imap_data / "site" / "status.json")
+            cfg["hygiene"] = {"enabled": False, "scan_deny": [denied_path]}
+            sent = []
+
+            def fake_tg(api_base, token, chat_id, text, timeout=10):
+                sent.append(text)
+                return {"ok": True, "status": 200}
+
+            watch_state_path = state_dir / "prod-watch-state.json"
+            PW.save_watch_state(watch_state_path, {
+                "schema": "jcv.prod-watch-state/v1",
+                "active_issues": {
+                    prev_key: {
+                        "first_seen_utc": first_seen,
+                        "last_seen_utc": first_seen,
+                        "last_notified_utc": first_seen,
+                        "last_summary": f"舊告警 {prev_key}",
+                        "category": "imap",
+                    }
+                },
+                "keepalive_runs": {},
+            })
+            res = PW.run_once(
+                cfg,
+                now=now,
+                uid=501,
+                run_cmd=ok_cmd,
+                telegram_sender=fake_tg,
+                sample_caches_fn=self._fake_cache,
+                statvfs_fn=self._fake_statvfs,
+                ismount_fn=lambda p: True,
+                connection_factory=self._healthy_http(),
+            )
+            latest = json.loads((state_dir / "latest.json").read_text(encoding="utf-8"))
+            after = json.loads(watch_state_path.read_text(encoding="utf-8"))
+            self.assertNotIn("unmeasured", res)
+            self.assertEqual(res.get("imap_skipped_paths"), [denied_path])
+            self.assertNotIn("unmeasured", latest)
+            self.assertNotIn(prev_key, res["recoveries_due"])
+            self.assertFalse(any("[恢復]" in m for m in sent))
+            self.assertIn(prev_key, after["active_issues"])
+            self.assertEqual(after["active_issues"][prev_key]["first_seen_utc"], first_seen)
+
+    def test_imap_skipped_paths_with_error_still_unmeasured(self):
+        now = datetime(2027, 1, 3, 12, 0, tzinfo=timezone.utc)
+        first_seen = "2027-01-01T00:00:00+00:00"
+        prev_key = "imap:producer:stale"
+        unmeasured, sources = PW._collect_measurement_failures(
+            {
+                prev_key: {"first_seen_utc": first_seen},
+                "imap:scan_error": {"first_seen_utc": first_seen},
+            },
+            None,
+            None,
+            None,
+            {"skipped_paths": ["/denied/status.json"], "error": "timeout"},
+            None,
+            None,
+            None,
+        )
+        self.assertEqual(sources, ["imap"])
+        self.assertIn(prev_key, unmeasured)
+        self.assertNotIn("imap:scan_error", unmeasured)
+
+        ok_cmd = lambda argv, timeout: (
+            subprocess.CompletedProcess(argv, 0, "PID\tStatus\tLabel\n123\t0\tlocal.jcv.pd-api\n", "")
+            if argv[:2] == ["/bin/launchctl", "list"]
+            else subprocess.CompletedProcess(argv, 0, "\tstate = running\n\truns = 1\n\tpid = 123\n\tlast exit code = 0\n", "")
+        )
+        real_run_scan = PW._run_scan
+        with tempfile.TemporaryDirectory() as tmp:
+            _, state_dir, imap_data, _, cfg = self._setup_root(tmp)
+            denied_path = str(imap_data / "site" / "status.json")
+            watch_state_path = state_dir / "prod-watch-state.json"
+            PW.save_watch_state(watch_state_path, {
+                "schema": "jcv.prod-watch-state/v1",
+                "active_issues": {
+                    prev_key: {
+                        "first_seen_utc": first_seen,
+                        "last_seen_utc": first_seen,
+                        "last_notified_utc": first_seen,
+                        "last_summary": f"舊告警 {prev_key}",
+                        "category": "imap",
+                    }
+                },
+                "keepalive_runs": {},
+            })
+
+            def fake_run_scan(fn, timeout, **kwargs):
+                if fn is PW.check_imap:
+                    return ({"skipped_paths": [denied_path], "error": "timeout", "backup": {}}, [])
+                return real_run_scan(fn, timeout, **kwargs)
+
+            with mock.patch.object(PW, "_run_scan", side_effect=fake_run_scan):
+                res = PW.run_once(
+                    cfg,
+                    now=now,
+                    uid=501,
+                    run_cmd=ok_cmd,
+                    telegram_sender=lambda *a, **kw: {"ok": True, "status": 200},
+                    sample_caches_fn=self._fake_cache,
+                    statvfs_fn=self._fake_statvfs,
+                    ismount_fn=lambda p: True,
+                    connection_factory=self._healthy_http(),
+                )
+            latest = json.loads((state_dir / "latest.json").read_text(encoding="utf-8"))
+            after = json.loads(watch_state_path.read_text(encoding="utf-8"))
+            self.assertEqual(res.get("unmeasured"), ["imap"])
+            self.assertEqual(latest.get("unmeasured"), ["imap"])
+            self.assertEqual(res.get("imap_skipped_paths"), [denied_path])
+            self.assertNotIn(prev_key, res["recoveries_due"])
+            self.assertIn(prev_key, after["active_issues"])
+            self.assertEqual(after["active_issues"][prev_key]["first_seen_utc"], first_seen)
+
+    def test_imap_skipped_paths_with_unreadable_still_unmeasured(self):
+        now = datetime(2027, 1, 3, 12, 0, tzinfo=timezone.utc)
+        first_seen = "2027-01-01T00:00:00+00:00"
+        prev_key = "imap:producer:stale"
+        unmeasured, sources = PW._collect_measurement_failures(
+            {prev_key: {"first_seen_utc": first_seen}},
+            None,
+            None,
+            None,
+            {"skipped_paths": ["/denied/status.json"], "unreadable": ["latest.json"]},
+            None,
+            None,
+            None,
+        )
+        self.assertEqual(sources, ["imap:latest.json"])
+        self.assertIn(prev_key, unmeasured)
+
+        ok_cmd = lambda argv, timeout: (
+            subprocess.CompletedProcess(argv, 0, "PID\tStatus\tLabel\n123\t0\tlocal.jcv.pd-api\n", "")
+            if argv[:2] == ["/bin/launchctl", "list"]
+            else subprocess.CompletedProcess(argv, 0, "\tstate = running\n\truns = 1\n\tpid = 123\n\tlast exit code = 0\n", "")
+        )
+        real_run_scan = PW._run_scan
+        with tempfile.TemporaryDirectory() as tmp:
+            _, state_dir, imap_data, _, cfg = self._setup_root(tmp)
+            denied_path = str(imap_data / "site" / "status.json")
+            watch_state_path = state_dir / "prod-watch-state.json"
+            PW.save_watch_state(watch_state_path, {
+                "schema": "jcv.prod-watch-state/v1",
+                "active_issues": {
+                    prev_key: {
+                        "first_seen_utc": first_seen,
+                        "last_seen_utc": first_seen,
+                        "last_notified_utc": first_seen,
+                        "last_summary": f"舊告警 {prev_key}",
+                        "category": "imap",
+                    }
+                },
+                "keepalive_runs": {},
+            })
+
+            def fake_run_scan(fn, timeout, **kwargs):
+                if fn is PW.check_imap:
+                    return ({"skipped_paths": [denied_path], "unreadable": ["latest.json"], "backup": {}}, [])
+                return real_run_scan(fn, timeout, **kwargs)
+
+            with mock.patch.object(PW, "_run_scan", side_effect=fake_run_scan):
+                res = PW.run_once(
+                    cfg,
+                    now=now,
+                    uid=501,
+                    run_cmd=ok_cmd,
+                    telegram_sender=lambda *a, **kw: {"ok": True, "status": 200},
+                    sample_caches_fn=self._fake_cache,
+                    statvfs_fn=self._fake_statvfs,
+                    ismount_fn=lambda p: True,
+                    connection_factory=self._healthy_http(),
+                )
+            latest = json.loads((state_dir / "latest.json").read_text(encoding="utf-8"))
+            after = json.loads(watch_state_path.read_text(encoding="utf-8"))
+            self.assertEqual(res.get("unmeasured"), ["imap:latest.json"])
+            self.assertEqual(latest.get("unmeasured"), ["imap:latest.json"])
+            self.assertEqual(res.get("imap_skipped_paths"), [denied_path])
+            self.assertNotIn(prev_key, res["recoveries_due"])
+            self.assertIn(prev_key, after["active_issues"])
+            self.assertEqual(after["active_issues"][prev_key]["first_seen_utc"], first_seen)
+
     def test_ast_guards_for_unmeasured_imap_and_rescheduled(self):
         import ast
         pw_path = Path(PW.__file__).resolve()
