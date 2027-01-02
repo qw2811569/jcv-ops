@@ -602,7 +602,7 @@ PY
 - `state_dir/grid.json` 以 `episodes.epN.cells` 儲存各項，路徑見報告的 `produce_check.path`。時間優先用產出內容，其次用 mtime。第 12 項看首份完整收稿。第 13 項的收件紀錄每輪重寫，驗過大小與 SHA 後用 `card-data.json` 的 mtime。第 14 項核對最新完整稿，版號、稿件 SHA 或收件期限改變就重新判定。收件紀錄每輪重寫，所以不比對預檢當時記下的收件紀錄 SHA。
 - 每集每格保留第一次在期限內合格的時間和 SHA，未到期仍顯示 `not_due`。改寫後在 `current` 列現檔資料。每輪重驗現檔，檔案遺失或已不合格仍報缺。基準期沒有準時證據、只剩過期的 mtime 或定稿時間時，列為 `undefined`，原因為「有檔案，時間無法確認」。有明確產出時間的遲到仍列為 `late`。
 - `produce-state.json` 保存首次驗到的產出證據、通知基準線、已送狀態及報過的期限（`sent_deadlines`）。補上後再缺連續兩輪才重報；改期後若新期限已過仍缺會重報（第 14 項以外，只改同一天的鐘點不算改期），舊狀態檔缺 `sent_deadlines` 會自動回填不重發。若先試寫狀態檔寫不進去，改在看門狗狀態夾（`~/Library/Logs/jcv-prod-watch-deadman/`）寫入外部記號並每天只送一則「通知紀錄存不進去，今天先不逐項通知」；兩邊都寫不進去則不送、僅留 `state_error`。副本 `produce-state-backup.json` 與主檔取最新有效版本，單檔損壞時保留損壞檔、沿用另一份，仍會驗收並依錯誤種類和集號通知。EP82 以前含 EP82 不送舊缺口。缺件補上時只通知一次，超過 Telegram 長度的完整行留待下一輪。`--no-notify` 不消耗通知，`--check-only` 不寫檔。
-- 驗收器逾時或出錯時，第一輪就記入 `grid.json` 的 `errors`。`checker_streaks` 按錯誤種類和集號計數，同一項連續兩輪才通知，計數最多記到 2。`--no-notify` 照常計數，`--check-only` 不留計數。只有 `sent` 已記錄發送成功的錯誤才會通知恢復，舊檔沒有計數也適用。
+- 驗收器逾時或出錯時，第一輪就記入 `grid.json` 的 `errors`；若現有 `grid.json` 為一般檔案、格式正確、`episodes` 非空且 `checked_at` 距現在 0 至 45 分鐘內，會保留原本的 `episodes` 與 `checked_at`（不更新 `checked_at`），僅將 `errors` 換成該輪錯誤並記錄 `last_attempt_at`，否則寫入空表，且不影響通知判定與計數。`checker_streaks` 按錯誤種類和集號計數，同一項連續兩輪才通知，計數最多記到 2。`--no-notify` 照常計數，`--check-only` 不留計數。只有 `sent` 已記錄發送成功的錯誤才會通知恢復，舊檔沒有計數也適用。
 
 ---
 
