@@ -1498,21 +1498,32 @@ def _load_shadow_index_handled(path: Path) -> dict[str, str]:
             review_ranges.append((start, end))
 
         corrected_eps: set[str] = set()
+        conflicting_eps: set[str] = set()
         for corr in corrections:
             if not isinstance(corr, dict):
                 return {}
             ep = corr.get("episode")
+            corr_seq = corr.get("sequence")
             if not isinstance(ep, str) or not re.fullmatch(r"ep[1-9][0-9]*", ep):
                 return {}
-            if "sequence" in corr and corr["sequence"] is not None and not _is_non_negative_int(corr["sequence"]):
+            if not _is_non_negative_int(corr_seq):
                 return {}
+            if ep not in ep_seq:
+                continue
+            if corr_seq != ep_seq[ep]:
+                conflicting_eps.add(ep)
+                continue
             corrected_eps.add(ep)
 
         handled: dict[str, str] = {}
         for ep, seq in ep_seq.items():
+            if ep in conflicting_eps:
+                continue
             if any(start <= seq <= end for start, end in review_ranges):
                 handled[ep] = "shadow_review"
         for ep in corrected_eps:
+            if ep in conflicting_eps:
+                continue
             handled[ep] = "shadow_owner_correction"
         return handled
     except (OSError, ValueError, TypeError, KeyError, RecursionError):
@@ -1538,11 +1549,9 @@ def _podcast_suppress_reason(
     return None
 
 
-def _podcast_items(now_dt: datetime | None = None):
+def _podcast_items():
     """A failed/stale snapshot must not leave only green schedule checks."""
     path = PODCAST_GRID.expanduser()
-    ref_now = (now_dt or datetime.now(TZ_TAIPEI)).astimezone(TZ_TAIPEI)
-    today = ref_now.date()
     try:
         if path.is_symlink() or not path.is_file() or path.stat().st_size > 16 * 1024 * 1024:
             raise ValueError
@@ -1550,9 +1559,11 @@ def _podcast_items(now_dt: datetime | None = None):
         if grid["schema"] != "jcv.podcast-grid/v1" or not grid["episodes"]:
             raise ValueError
         checked = datetime.fromisoformat(grid["checked_at"])
-        age = ref_now - checked
+        now = datetime.now(TZ_TAIPEI)
+        age = now - checked
         if not timedelta(0) <= age <= timedelta(minutes=45):
             raise ValueError
+        today = now.date()
         shadow_handled = _load_shadow_index_handled(PODCAST_SHADOW_INDEX)
         items = []
         for ep, row in grid["episodes"].items():
@@ -1597,7 +1608,7 @@ def _podcast_items(now_dt: datetime | None = None):
                      expected=None, detail="grid.json 讀不到、內容錯誤或超過 45 分鐘未更新")]
 
 
-def _with_podcast_grid(items, now_dt: datetime | None = None):
+def _with_podcast_grid(items):
     # These upstream composite checks are superseded by episode-specific evidence.
     replaced = {"research-brief", "weekly-scorecard", "postrecord", "biaotai-preview"}
     schedules = {"drive-receive", "postclose", "recording-preflight", "release"}
@@ -1608,7 +1619,7 @@ def _with_podcast_grid(items, now_dt: datetime | None = None):
         if item["id"] in schedules:
             item["name"] = "排程有沒有跑：" + item["name"]
         kept.append(item)
-    return kept + _podcast_items(now_dt=now_dt)
+    return kept + _podcast_items()
 
 
 def _parse_utc_iso(value: object) -> datetime | None:
@@ -1950,11 +1961,10 @@ def run_prod_checks(
     schedule_lines: list[tuple[datetime, int, str]] | tuple[tuple[datetime, int, str], ...] = (),
     now_dt: datetime | None = None,
 ) -> dict:
-    effective_now = (now_dt or datetime.now(TZ_TAIPEI)).astimezone(TZ_TAIPEI)
     watch_alerts = load_prod_watch_alerts(
         watch_state_path or DEFAULT_PROD_WATCH_STATE,
         list(schedule_lines),
-        effective_now,
+        now_dt or datetime.now(TZ_TAIPEI),
     )
     watch_urgent = len(watch_alerts["urgent"]) + (1 if watch_alerts["error"] else 0)
     try:
@@ -1992,7 +2002,7 @@ def run_prod_checks(
             except ValueError as exc:
                 reason = _prod_text(str(exc))[:200]
         if repo == "jcv-podcast" and argv is not None:
-            items = _with_podcast_grid(items, now_dt=effective_now)
+            items = _with_podcast_grid(items)
         paused_cfg = entry.get("paused")
         paused_id_set = set(paused_cfg["items"]) if paused_cfg else set()
         paused_ids = [item["id"] for item in items if item["id"] in paused_id_set]
