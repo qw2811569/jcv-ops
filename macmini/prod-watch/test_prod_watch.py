@@ -7500,6 +7500,286 @@ class TelegramSplitDispatchTests(unittest.TestCase):
         self.assertIn("text[:MAX_TELEGRAM_TEXT]", inspect.getsource(PW.send_telegram))
 
 
+def _load_ha_pending_module():
+    mod_name = "ha_pending_cross_test_mod"
+    cached = sys.modules.get(mod_name)
+    if cached is not None:
+        return cached
+    ha_path = HERE.parent / "ha-pending" / "ha_pending.py"
+    spec = importlib.util.spec_from_file_location(mod_name, str(ha_path))
+    mod = importlib.util.module_from_spec(spec)
+    # Register before exec_module so Python 3.9 dataclasses with postponed annotations resolve properly.
+    sys.modules[mod_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class ProduceGridPreservationTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="pw-produce-grid-")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.state = self.root / "state"
+        self.feed_root = self.root / "drive-feed"
+        self.deadman_dir = self.root / "deadman-state"
+        self.cfg = {
+            "produce_check": {
+                "enabled": True,
+                "drive_feed_root": str(self.feed_root),
+                "deadman_state_dir": str(self.deadman_dir),
+            }
+        }
+        self.dispatch = mock.Mock(return_value=(True, "sent"))
+
+    def _make_grid(self, checked_at, air_date="2027-01-03", missing_cell="16", errors=None):
+        deadline = (checked_at - timedelta(hours=1)).isoformat()
+        produced_at = (checked_at - timedelta(hours=2)).isoformat()
+        cells = {}
+        for i in range(1, 21):
+            key = str(i)
+            if key == missing_cell:
+                cells[key] = {
+                    "name": f"產出{i}",
+                    "status": "missing",
+                    "produced_at": None,
+                    "deadline": deadline,
+                    "path": "ep83/published-asr.srt",
+                    "reason": "檔案缺漏",
+                    "time_source": None,
+                    "sha256": None,
+                    "bytes": 0,
+                }
+            else:
+                cells[key] = {
+                    "name": f"產出{i}",
+                    "status": "ok",
+                    "produced_at": produced_at,
+                    "deadline": deadline,
+                    "path": f"ep83/item-{i}.json",
+                    "reason": None,
+                    "time_source": "content",
+                    "sha256": f"{i:064x}",
+                    "bytes": 128,
+                }
+                if key == "14":
+                    cells[key]["draft_revision"] = "r1"
+                    cells[key]["draft_sha256"] = f"{i:064x}"
+        grid = {
+            "schema": "jcv.podcast-grid/v1",
+            "checked_at": checked_at.isoformat(),
+            "episodes": {
+                "ep83": {
+                    "air_date": air_date,
+                    "slot_type": "wed",
+                    "cells": cells,
+                }
+            },
+        }
+        if errors is not None:
+            grid["errors"] = dict(errors)
+        return grid
+
+    def _run_good(self, now, grid, state_dir=None, check_only=False, no_notify=False):
+        target = self.state if state_dir is None else state_dir
+        payload = json.loads(json.dumps(grid))
+        with mock.patch.object(PW, "_run_scan", return_value=payload):
+            return PW._produce_watch(self.cfg, target, now, check_only, no_notify, self.dispatch)
+
+    def _run_timeout(self, now, state_dir=None, check_only=False, no_notify=False):
+        target = self.state if state_dir is None else state_dir
+        err = PW._ScanFailed("_produce_scan: hard timeout", timed_out=True)
+        with mock.patch.object(PW, "_run_scan", side_effect=err):
+            return PW._produce_watch(self.cfg, target, now, check_only, no_notify, self.dispatch)
+
+    def test_produce_grid_preserved_on_timeout_within_45m(self):
+        t0 = datetime(2027, 1, 3, 4, 0, tzinfo=PW.TAIPEI_TZ)
+        t1 = t0 + timedelta(minutes=10)
+        good_grid = self._make_grid(t0)
+        self._run_good(t0, good_grid)
+
+        report, _ = self._run_timeout(t1)
+        saved = json.loads((self.state / "grid.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["episodes"], good_grid["episodes"])
+        self.assertEqual(saved["checked_at"], t0.isoformat())
+        self.assertEqual(saved["last_attempt_at"], t1.isoformat())
+        self.assertEqual(saved["errors"], {"timeout": "逾時"})
+        self.assertEqual(report["error"], "逾時")
+
+        # Previous round's errors must be replaced by this round's errors, not merged.
+        good_with_err = self._make_grid(t0, errors={"receipt:ep83": "舊錯誤"})
+        self._run_good(t0, good_with_err)
+        storage_err = PW._ScanFailed("Podcast SSD 或檔案讀取失敗 (OSError)")
+        with mock.patch.object(PW, "_run_scan", side_effect=storage_err):
+            report2, _ = PW._produce_watch(self.cfg, self.state, t1, False, False, self.dispatch)
+        saved2 = json.loads((self.state / "grid.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved2["episodes"], good_with_err["episodes"])
+        self.assertEqual(saved2["checked_at"], t0.isoformat())
+        self.assertEqual(saved2["last_attempt_at"], t1.isoformat())
+        self.assertEqual(saved2["errors"], {"storage": "SSD 或 registry 讀取失敗"})
+        self.assertEqual(report2["error"], "SSD 或 registry 讀取失敗")
+
+    def test_produce_grid_three_timeouts_kept_within_45m_then_cleared(self):
+        t0 = datetime(2027, 1, 3, 4, 0, tzinfo=PW.TAIPEI_TZ)
+        good_grid = self._make_grid(t0)
+        self._run_good(t0, good_grid)
+
+        for minutes in (15, 30, 45):
+            t_curr = t0 + timedelta(minutes=minutes)
+            self._run_timeout(t_curr)
+            saved = json.loads((self.state / "grid.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["episodes"], good_grid["episodes"])
+            self.assertEqual(saved["checked_at"], t0.isoformat())
+            self.assertEqual(saved["last_attempt_at"], t_curr.isoformat())
+            self.assertEqual(saved["errors"], {"timeout": "逾時"})
+
+        t4 = t0 + timedelta(minutes=45, seconds=1)
+        self._run_timeout(t4)
+        saved_expired = json.loads((self.state / "grid.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved_expired["episodes"], {})
+        self.assertEqual(saved_expired["checked_at"], t4.isoformat())
+        self.assertNotIn("last_attempt_at", saved_expired)
+        self.assertEqual(saved_expired["errors"], {"timeout": "逾時"})
+
+    def test_produce_grid_invalid_previous_writes_empty_without_crashing(self):
+        t1 = datetime(2027, 1, 3, 4, 15, tzinfo=PW.TAIPEI_TZ)
+        fresh = self._make_grid(t1 - timedelta(minutes=10))
+        empty_ep = json.loads(json.dumps(fresh))
+        empty_ep["episodes"] = {}
+        future_grid = self._make_grid(t1 + timedelta(minutes=1))
+        wrong_schema = json.loads(json.dumps(fresh))
+        wrong_schema["schema"] = "other/v1"
+        naive_checked = json.loads(json.dumps(fresh))
+        naive_checked["checked_at"] = "2027-01-03T04:05:00"
+
+        cases = [
+            ("corrupt_json", "{bad json"),
+            ("empty_episodes", json.dumps(empty_ep)),
+            ("future_checked_at", json.dumps(future_grid)),
+            ("wrong_schema", json.dumps(wrong_schema)),
+            ("naive_checked_at", json.dumps(naive_checked)),
+            ("non_dict_json", "[]"),
+        ]
+        for label, raw in cases:
+            with self.subTest(case=label):
+                case_state = self.root / f"state-{label}"
+                case_state.mkdir(parents=True, exist_ok=True)
+                (case_state / "grid.json").write_text(raw, encoding="utf-8")
+                self._run_timeout(t1, state_dir=case_state)
+                saved = json.loads((case_state / "grid.json").read_text(encoding="utf-8"))
+                self.assertEqual(saved["episodes"], {})
+                self.assertEqual(saved["checked_at"], t1.isoformat())
+                self.assertNotIn("last_attempt_at", saved)
+                self.assertEqual(saved["errors"], {"timeout": "逾時"})
+
+        with self.subTest(case="symlink"):
+            sym_state = self.root / "state-symlink"
+            sym_state.mkdir(parents=True, exist_ok=True)
+            real_target = self.root / "real-grid.json"
+            original_raw = json.dumps(fresh, ensure_ascii=False) + "\n"
+            real_target.write_text(original_raw, encoding="utf-8")
+            link_path = sym_state / "grid.json"
+            link_path.symlink_to(real_target)
+
+            self._run_timeout(t1, state_dir=sym_state)
+            self.assertFalse(link_path.is_symlink())
+            self.assertTrue(link_path.is_file())
+            saved = json.loads(link_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["episodes"], {})
+            self.assertEqual(saved["checked_at"], t1.isoformat())
+            self.assertNotIn("last_attempt_at", saved)
+            self.assertEqual(saved["errors"], {"timeout": "逾時"})
+            self.assertEqual(real_target.read_text(encoding="utf-8"), original_raw)
+
+    def test_produce_grid_timeout_events_streaks_and_recovery_unchanged(self):
+        t0 = datetime(2027, 1, 3, 4, 0, tzinfo=PW.TAIPEI_TZ)
+        t1 = t0 + timedelta(minutes=10)
+        t_check = t0 + timedelta(minutes=12)
+        t2 = t0 + timedelta(minutes=20)
+        good_t0 = self._make_grid(t0, missing_cell="16")
+
+        self._run_good(t0, good_t0)
+        self.assertEqual(self.dispatch.call_count, 1)
+        state_after_good = json.loads((self.state / "produce-state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state_after_good["sent"], {"ep83:16": "missing"})
+
+        with mock.patch.object(PW, "_produce_events", wraps=PW._produce_events) as spy:
+            _, issues = self._run_timeout(t1)
+        self.assertEqual(
+            spy.call_args.args[0],
+            {
+                "schema": "jcv.podcast-grid/v1",
+                "checked_at": t1.isoformat(),
+                "episodes": {},
+                "errors": {"timeout": "逾時"},
+            },
+        )
+        self.assertEqual([i["key"] for i in issues], ["produce:checker:timeout"])
+        self.assertEqual(self.dispatch.call_count, 1)
+        state_after_timeout = json.loads((self.state / "produce-state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state_after_timeout["checker_streaks"], {"checker:timeout": 1})
+        self.assertEqual(state_after_timeout["sent"], {"ep83:16": "missing"})
+        grid_after_timeout = json.loads((self.state / "grid.json").read_text(encoding="utf-8"))
+        self.assertEqual(grid_after_timeout["episodes"], good_t0["episodes"])
+
+        grid_bytes_before = (self.state / "grid.json").read_bytes()
+        state_bytes_before = (self.state / "produce-state.json").read_bytes()
+        self._run_timeout(t_check, check_only=True)
+        self.assertEqual((self.state / "grid.json").read_bytes(), grid_bytes_before)
+        self.assertEqual((self.state / "produce-state.json").read_bytes(), state_bytes_before)
+
+        good_t2 = self._make_grid(t2, missing_cell="16")
+        self._run_good(t2, good_t2)
+        self.assertEqual(self.dispatch.call_count, 1)
+        state_after_recover = json.loads((self.state / "produce-state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state_after_recover["checker_streaks"], {})
+        self.assertEqual(state_after_recover["sent"], {"ep83:16": "missing"})
+
+    def test_produce_grid_success_output_identical_to_previous_behavior(self):
+        t0 = datetime(2027, 1, 3, 4, 0, tzinfo=PW.TAIPEI_TZ)
+        t1 = t0 + timedelta(minutes=10)
+        t2 = t0 + timedelta(minutes=20)
+        grid_t0 = self._make_grid(t0)
+        grid_t2 = self._make_grid(t2)
+
+        self._run_good(t0, grid_t0)
+        self._run_timeout(t1)
+        self._run_good(t2, grid_t2)
+
+        baseline_state = self.root / "state-baseline"
+        self._run_good(t0, grid_t0, state_dir=baseline_state)
+        self._run_good(t2, grid_t2, state_dir=baseline_state)
+
+        raw = (self.state / "grid.json").read_text(encoding="utf-8")
+        baseline_raw = (baseline_state / "grid.json").read_text(encoding="utf-8")
+        self.assertEqual(raw, baseline_raw)
+        saved = json.loads(raw)
+        self.assertEqual(saved["checked_at"], t2.isoformat())
+        self.assertNotIn("errors", saved)
+        self.assertNotIn("last_attempt_at", saved)
+
+    def test_produce_grid_preserved_timeout_readable_by_ha_pending(self):
+        hp = _load_ha_pending_module()
+        now = datetime.now(PW.TAIPEI_TZ).replace(microsecond=0)
+        t0 = now - timedelta(minutes=10)
+        t1 = now
+        good = self._make_grid(t0, air_date=now.date().isoformat(), missing_cell="16")
+        self._run_good(t0, good)
+        self._run_timeout(t1)
+
+        with mock.patch.object(hp, "PODCAST_GRID", self.state / "grid.json"), \
+             mock.patch.object(hp, "PODCAST_SHADOW_INDEX", self.root / "missing-shadow-index.json"):
+            items = hp._podcast_items()
+
+        by_id = {item["id"]: item for item in items}
+        self.assertIn("grid-ep83-16", by_id)
+        self.assertEqual(by_id["grid-ep83-16"]["status"], "missing")
+        self.assertNotIn("suppressed_reason", by_id["grid-ep83-16"])
+        self.assertIn("grid-error", by_id)
+        self.assertEqual(by_id["grid-error"]["name"], "Podcast 產出驗收")
+        self.assertEqual(by_id["grid-error"]["status"], "read_error")
+        self.assertEqual(by_id["grid-error"]["detail"], "逾時")
+
+
 class UnmeasuredAndImapReadTests(unittest.TestCase):
     """回歸測試：ops-watch-01、ops-watch-04、量不到整類矩陣與 AST 守門。"""
 
