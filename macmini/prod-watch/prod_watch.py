@@ -4785,6 +4785,7 @@ DEADMAN_STATE_DIR = "~/Library/Logs/jcv-prod-watch-deadman"
 PRODUCE_STATE_ERROR_MARKER = "produce-state-error-notified.json"
 PRODUCE_SCAN_SECONDS = 60  # plus 2s scan grace, including worker startup
 PRODUCE_BASELINE = 82
+PRODUCE_GRID_MAX_AGE = timedelta(minutes=45)
 
 
 def _produce_scan(root, now, deadlines, baseline=PRODUCE_BASELINE, feed_root=None):
@@ -5086,6 +5087,39 @@ def _scan_failure(exc):
     return "worker", f"巡檢程序失敗（{type(exc).__name__}）"
 
 
+def _preserved_grid(path, now, errors):
+    """On scan failure, keep a fresh regular grid.json for readers without advancing checked_at."""
+    try:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            return None
+        saved = read_regular_json(path, 16 * 1024 * 1024)
+        if not isinstance(saved, dict) or saved.get("schema") != "jcv.podcast-grid/v1":
+            return None
+        episodes = saved.get("episodes")
+        if (not isinstance(episodes, dict) or not episodes
+                or not all(isinstance(ep, str) and isinstance(row, dict) and isinstance(row.get("cells"), dict)
+                           for ep, row in episodes.items())):
+            return None
+        raw_checked = saved.get("checked_at")
+        checked = parse_iso_utc(raw_checked)
+        if checked is None:
+            return None
+        age = now.astimezone(timezone.utc) - checked
+        if not (timedelta(0) <= age <= PRODUCE_GRID_MAX_AGE):
+            return None
+    except (FileNotFoundError, OSError, ValueError, TypeError, OverflowError, RecursionError):
+        return None
+    preserved = {
+        "schema": "jcv.podcast-grid/v1",
+        "checked_at": raw_checked,
+        "last_attempt_at": now.isoformat(),
+        "episodes": episodes,
+    }
+    if errors:
+        preserved["errors"] = dict(errors)
+    return preserved
+
+
 def _produce_watch(config, state_dir, now, check_only, no_notify, dispatch):
     settings = config.get("produce_check", {})
     if isinstance(settings, dict) and settings.get("enabled") is False:
@@ -5096,6 +5130,7 @@ def _produce_watch(config, state_dir, now, check_only, no_notify, dispatch):
     previous, writable, faults = _produce_state(state_dir)
     feed_root = str(expand_path(settings.get("drive_feed_root") or DRIVE_FEED_ROOT)) if isinstance(settings, dict) else str(expand_path(DRIVE_FEED_ROOT))
     deadman_dir = expand_path(settings.get("deadman_state_dir") or DEADMAN_STATE_DIR) if isinstance(settings, dict) else expand_path(DEADMAN_STATE_DIR)
+    scan_failed = False
     try:
         grid = _run_scan(_produce_scan, PRODUCE_SCAN_SECONDS, root=PODCAST_ROOT, now=now,
                          deadlines=settings.get("deadlines", {}), baseline=previous["baseline"],
@@ -5103,15 +5138,21 @@ def _produce_watch(config, state_dir, now, check_only, no_notify, dispatch):
         report["episodes"] = len(grid["episodes"])
         _record_first_outputs(grid, previous)
     except Exception as exc:
+        scan_failed = True
         code, reason = _scan_failure(exc)
         faults[code] = reason
         grid = {"schema": "jcv.podcast-grid/v1", "checked_at": now.isoformat(), "episodes": {}}
     if faults:
         grid.setdefault("errors", {}).update(faults)
     if not check_only:
+        disk_grid = grid
+        if scan_failed:
+            preserved = _preserved_grid(path, now, grid.get("errors"))
+            if preserved is not None:
+                disk_grid = preserved
         try:
             state_dir.mkdir(parents=True, exist_ok=True)
-            _save_json_state(path, grid)
+            _save_json_state(path, disk_grid)
         except OSError:
             grid.setdefault("errors", {})["write"] = "grid.json 無法寫入"
     if grid.get("errors"):
