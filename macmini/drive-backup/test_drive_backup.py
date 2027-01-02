@@ -869,6 +869,9 @@ class DriveBackupTests(unittest.TestCase):
         self.assertFalse((self.dest / f"{RUN_DIR}-FAILED").exists())
         rec = json.loads(self.receipt.read_text(encoding="utf-8"))
         self.assertTrue(rec["ok"])
+        self.assertIs(rec["prune_skipped"], True)
+        self.assertTrue(rec.get("prune_errors"))
+        self.assertTrue(any("2026-12-20-090000-FAILED" in e for e in rec["prune_errors"]))
         self.assertTrue(any("2026-12-20-090000-FAILED" in w for w in rec["warnings"]))
 
     def test_uncaught_exception_recorded_in_receipt(self):
@@ -2914,6 +2917,90 @@ class DriveBackupTests(unittest.TestCase):
         self.assertNotIn(warn_msg, rec4["warnings"])
         self.assertTrue(any("上傳狀態未確認" in w for w in rec4["warnings"]))
         self.assertTrue((dest4 / "2026-11-30-090000-FAILED").is_dir())
+
+    def test_ops_backup_01_rmtree_failure_marks_prune_skipped_and_alerts_summary(self):
+        ha_pending_dir = Path(__file__).resolve().parents[1] / "ha-pending"
+        if str(ha_pending_dir) not in sys.path:
+            sys.path.insert(0, str(ha_pending_dir))
+        import ops_prod_check as opc  # noqa: E402
+
+        locked_dirs = []
+        try:
+            (self.src / "sample.txt").write_bytes(b"fake-archive-bytes")
+            launch_agents = self.root / "LaunchAgents"
+            launch_agents.mkdir(exist_ok=True)
+            (launch_agents / "local.jcv.drive-backup.plist").write_text("stub", encoding="utf-8")
+
+            for idx, run_id in enumerate(("2026-12-06-090000", "2026-12-13-090000", "2026-12-20-090000", "2026-12-27-090000")):
+                d = self.dest / run_id
+                d.mkdir(parents=True, exist_ok=True)
+                content = b"fake-archive-bytes"
+                (d / "p.tar.gz").write_bytes(content)
+                sha = hashlib.sha256(content).hexdigest()
+                (d / "backup-receipt.json").write_text(json.dumps({
+                    "tool": db.TOOL_NAME,
+                    "ok": True,
+                    "run_id": run_id,
+                    "package_names": ["p"],
+                    "started_at": "2026-12-01T09:00:00+08:00",
+                    "finished_at": "2026-12-01T09:01:00+08:00",
+                    "packages": [{
+                        "name": "p", "ok": True, "uploaded": True, "file_count": 1,
+                        "size": len(content), "source_bytes": len(content), "sha256": sha,
+                        "files": [{"name": "p.tar.gz", "size": len(content)}],
+                    }],
+                }), encoding="utf-8")
+                if idx == 0:
+                    locked = d / "locked"
+                    locked.mkdir()
+                    (locked / "f.txt").write_text("cannot delete", encoding="utf-8")
+                    locked.chmod(0o500)
+                    locked_dirs.append(locked)
+
+            failed_locked = self.dest / "2026-12-01-090000-FAILED" / "locked"
+            failed_locked.mkdir(parents=True)
+            (failed_locked / "f.txt").write_text("old failed", encoding="utf-8")
+            failed_locked.chmod(0o500)
+            locked_dirs.append(failed_locked)
+
+            cfg = self._cfg([{"name": "p", "base": str(self.src), "paths": ["sample.txt"], "exclude": []}])
+            fake_env = _make_fake_drive_tools(self.bin, self.state, mode="ok")
+            with patch.dict(os.environ, {"PATH": fake_env["PATH"]}), patch.object(db, "wait_uploaded", return_value=True):
+                rc = db.main(["--config", str(cfg), "--now", "2027-01-03T09:00:00+08:00"])
+
+            rec = json.loads(self.receipt.read_text(encoding="utf-8"))
+            self.assertEqual(rc, 0)
+            self.assertIs(rec["ok"], True)
+            self.assertIs(rec["prune_skipped"], True)
+            self.assertEqual(len(rec.get("prune_errors", [])), 2)
+            joined = "\n".join(rec["prune_errors"])
+            self.assertIn("2026-12-06-090000", joined)
+            self.assertIn("2026-12-01-090000-FAILED", joined)
+            chk = opc.drive_backup_check(self.receipt, launch_agents, datetime.fromisoformat("2027-01-03T09:05:00+08:00"))
+            self.assertEqual(chk["status"], "log_error")
+            self.assertIn("刪舊備份失敗", chk["detail"])
+        finally:
+            for ld in locked_dirs:
+                if ld.exists():
+                    try:
+                        ld.chmod(0o700)
+                    except OSError:
+                        pass
+
+    def test_ast_guard_prune_worker_never_returns_constant_completed_true(self):
+        import ast
+        db_path = Path(db.__file__).resolve()
+        src = db_path.read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=str(db_path))
+        fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_prune_worker_exec")
+        for node in ast.walk(fn):
+            if isinstance(node, ast.Dict):
+                for k, v in zip(node.keys, node.values):
+                    if isinstance(k, ast.Constant) and k.value == "prune_completed":
+                        self.assertFalse(
+                            isinstance(v, ast.Constant) and v.value is True,
+                            f"{db_path.name}:{node.lineno} _prune_worker_exec 不可回傳常數 prune_completed=True",
+                        )
 
 
 if __name__ == "__main__":

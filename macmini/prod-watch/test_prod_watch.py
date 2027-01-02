@@ -7500,5 +7500,414 @@ class TelegramSplitDispatchTests(unittest.TestCase):
         self.assertIn("text[:MAX_TELEGRAM_TEXT]", inspect.getsource(PW.send_telegram))
 
 
+class UnmeasuredAndImapReadTests(unittest.TestCase):
+    """回歸測試：ops-watch-01、ops-watch-04、量不到整類矩陣與 AST 守門。"""
+
+    def _setup_root(self, tmp):
+        root = Path(tmp)
+        state_dir = root / "state"
+        state_dir.mkdir()
+        env_file = root / "fake.env"
+        env_file.write_text(
+            "TELEGRAM_ALERT_ENABLED=true\n"
+            "TELEGRAM_BOT_TOKEN=123456:FAKE_TOKEN_NOT_REAL_0000000000000000\n"
+            "TELEGRAM_CHAT_ID=999999\n",
+            encoding="utf-8",
+        )
+        imap_data = root / "imap-data"
+        imap_logs = root / "imap-logs"
+        (imap_data / "site").mkdir(parents=True)
+        (imap_data / "runs" / "attempts").mkdir(parents=True)
+        (imap_logs / "launches").mkdir(parents=True)
+        (imap_data / "site" / "status.json").write_text(
+            json.dumps({
+                "status": "ok",
+                "reasonCode": "LOCAL_PUBLISHED",
+                "consecutiveFailures": 0,
+                "lastAttemptAt": "2027-01-03T00:00:00Z",
+            }),
+            encoding="utf-8",
+        )
+        (imap_data / "runs" / "latest.json").write_text("{}", encoding="utf-8")
+        (root / "vol-data").mkdir()
+        (root / "vol-projects").mkdir()
+        cfg = {
+            "host_label": "mac-mini-test",
+            "state_dir": str(state_dir),
+            "alerting": {"throttle_seconds": 21600, "desktop_notify": False},
+            "telegram": {"env_file": str(env_file), "api_base": "https://127.0.0.1", "timeout_seconds": 5},
+            "disk": {
+                "volumes": [
+                    {"name": "data", "path": str(root / "vol-data"), "require_mounted": False, "warn_pct": 90.0, "low_gib": 20.0},
+                    {"name": "jcv-projects", "path": str(root / "vol-projects"), "require_mounted": True, "warn_pct": 90.0},
+                ],
+                "track_caches": False,
+                "codex_growth_gib": 1.0,
+            },
+            "http_checks": [
+                {
+                    "name": "gw",
+                    "host": "127.0.0.1",
+                    "port": 18201,
+                    "timeout_seconds": 2,
+                    "probes": [{"path": "/ok", "expected_status": 200}],
+                }
+            ],
+            "imap": {"data_root": str(imap_data), "logs_dir": str(imap_logs), "max_receipt_age_hours": 60},
+            "launchd": {
+                "restart_delta_threshold": 2,
+                "services": [
+                    {"label": "local.jcv.pd-api", "kind": "keep_alive", "group": "pd", "allowed_restart_exit_codes": [0, -15, 15]}
+                ],
+            },
+            "produce_check": {"enabled": False},
+            "feed_offload": False,
+        }
+        return root, state_dir, imap_data, imap_logs, cfg
+
+    def _fake_cache(self, now=None, primary_metrics=None):
+        return {"at_utc": PW.format_iso_utc(now), "free_bytes": 50 * GIB}
+
+    def _fake_statvfs(self, path):
+        return types.SimpleNamespace(f_frsize=4096, f_blocks=100 * GIB // 4096, f_bfree=50 * GIB // 4096, f_bavail=50 * GIB // 4096)
+
+    def _healthy_http(self):
+        class Conn:
+            def __init__(self, host, port, timeout=5):
+                pass
+
+            def request(self, method, path, headers=None):
+                pass
+
+            def getresponse(self):
+                return types.SimpleNamespace(status=200, read=lambda n=4096: b"ok")
+
+            def close(self):
+                pass
+
+        return Conn
+
+    def test_launchd_command_failed_never_sends_false_recovery_or_resets_first_seen(self):
+        for label, fail_cmd in (
+            ("timeout", lambda argv, timeout: (_ for _ in ()).throw(subprocess.TimeoutExpired(argv, timeout))),
+            ("nonzero", lambda argv, timeout: subprocess.CompletedProcess(argv, 1, "", "boom")),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                _, state_dir, _, _, cfg = self._setup_root(tmp)
+                sent = []
+
+                def fake_tg(api_base, token, chat_id, text, timeout=10):
+                    sent.append(text)
+                    return {"ok": True, "status": 200}
+
+                def dead_cmd(argv, timeout):
+                    if argv[:2] == ["/bin/launchctl", "list"]:
+                        return subprocess.CompletedProcess(argv, 0, "PID\tStatus\tLabel\n-\t1\tlocal.jcv.pd-api\n", "")
+                    return subprocess.CompletedProcess(argv, 0, "\tstate = not running\n\truns = 5\n\tlast exit code = 1\n", "")
+
+                t1 = datetime(2027, 1, 1, 0, 0, tzinfo=timezone.utc)
+                t2 = datetime(2027, 1, 3, 0, 0, tzinfo=timezone.utc)
+                t3 = datetime(2027, 1, 3, 0, 15, tzinfo=timezone.utc)
+                common = dict(
+                    uid=501,
+                    telegram_sender=fake_tg,
+                    sample_caches_fn=self._fake_cache,
+                    statvfs_fn=self._fake_statvfs,
+                    ismount_fn=lambda p: True,
+                    connection_factory=self._healthy_http(),
+                )
+                r1 = PW.run_once(cfg, now=t1, run_cmd=dead_cmd, **common)
+                watch_state_path = state_dir / "prod-watch-state.json"
+                s1 = json.loads(watch_state_path.read_text(encoding="utf-8"))
+                self.assertIn("launchd:local.jcv.pd-api:not_running", r1["alerts_due"])
+                first_seen = s1["active_issues"]["launchd:local.jcv.pd-api:not_running"]["first_seen_utc"]
+                self.assertEqual(first_seen, "2027-01-01T00:00:00+00:00")
+
+                r2 = PW.run_once(cfg, now=t2, run_cmd=fail_cmd, **common)
+                s2 = json.loads(watch_state_path.read_text(encoding="utf-8"))
+                self.assertIn("launchd:command_failed", r2["issues"])
+                self.assertNotIn("launchd:local.jcv.pd-api:not_running", r2["recoveries_due"])
+                self.assertIn("launchd:local.jcv.pd-api:not_running", s2["active_issues"])
+                self.assertEqual(s2["active_issues"]["launchd:local.jcv.pd-api:not_running"]["first_seen_utc"], first_seen)
+                self.assertFalse(any("[恢復]" in m and "local.jcv.pd-api" in m for m in sent))
+                latest2 = json.loads((state_dir / "latest.json").read_text(encoding="utf-8"))
+                self.assertIn("launchd", latest2.get("unmeasured", []))
+
+                r3 = PW.run_once(cfg, now=t3, run_cmd=dead_cmd, **common)
+                s3 = json.loads(watch_state_path.read_text(encoding="utf-8"))
+                self.assertEqual(s3["active_issues"]["launchd:local.jcv.pd-api:not_running"]["first_seen_utc"], first_seen)
+                self.assertNotIn("launchd:local.jcv.pd-api:not_running", r3["recoveries_due"])
+
+    def test_imap_latest_json_empty_or_corrupt_does_not_mask_stale_receipt(self):
+        now = datetime(2027, 1, 3, 12, 0, tzinfo=timezone.utc)
+        old_ts = (now - timedelta(hours=80)).isoformat()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_root = root / "data"
+            logs_dir = root / "logs"
+            (data_root / "runs" / "attempts").mkdir(parents=True)
+            (logs_dir / "launches").mkdir(parents=True)
+            aid = "11111111-1111-1111-1111-111111111111"
+            (data_root / "runs" / "attempts" / f"{aid}-start.json").write_text(
+                json.dumps({"scheduled": True, "historicalReplay": False, "startedAt": old_ts}),
+                encoding="utf-8",
+            )
+            (data_root / "runs" / "attempts" / f"{aid}-finish.json").write_text(
+                json.dumps({"finishedAt": old_ts, "report": {"status": "LOCAL_PUBLISHED", "reasonCode": "OK"}}),
+                encoding="utf-8",
+            )
+            cfg = {"imap": {"data_root": str(data_root), "logs_dir": str(logs_dir), "max_receipt_age_hours": 60}}
+            latest_json = data_root / "runs" / "latest.json"
+            for label, payload in (("empty_0b", b""), ("corrupt_json", b"{truncated")):
+                with self.subTest(case=label):
+                    latest_json.write_bytes(payload)
+                    os.utime(latest_json, (now.timestamp(), now.timestamp()))
+                    rep, issues = PW.check_imap(cfg, {"services": {}}, now)
+                    keys = {i["key"] for i in issues}
+                    self.assertEqual(rep["receipt_age_hours"], 80.0)
+                    self.assertIn("imap:producer:receipt_stale", keys)
+                    self.assertIn("imap:producer:read_error", keys)
+                    self.assertIn("latest.json", rep.get("unreadable", []))
+
+    def test_unmeasured_matrix_preserves_alerts_and_surfaces_in_summary(self):
+        ha_pending_dir = Path(__file__).resolve().parents[1] / "ha-pending"
+        if str(ha_pending_dir) not in sys.path:
+            sys.path.insert(0, str(ha_pending_dir))
+        import ops_prod_check as opc  # noqa: E402
+
+        now = datetime(2027, 1, 3, 12, 0, tzinfo=timezone.utc)
+        first_seen = "2027-01-01T00:00:00+00:00"
+        ok_cmd = lambda argv, timeout: (
+            subprocess.CompletedProcess(argv, 0, "PID\tStatus\tLabel\n123\t0\tlocal.jcv.pd-api\n", "")
+            if argv[:2] == ["/bin/launchctl", "list"]
+            else subprocess.CompletedProcess(argv, 0, "\tstate = running\n\truns = 1\n\tpid = 123\n\tlast exit code = 0\n", "")
+        )
+
+        def run_case(kind, prev_key, setup_fn, run_kwargs=None, expect_source=None, expect_issue_in_tick=True):
+            with tempfile.TemporaryDirectory() as tmp:
+                root, state_dir, imap_data, imap_logs, cfg = self._setup_root(tmp)
+                sent = []
+
+                def fake_tg(api_base, token, chat_id, text, timeout=10):
+                    sent.append(text)
+                    return {"ok": True, "status": 200}
+
+                watch_state_path = state_dir / "prod-watch-state.json"
+                PW.save_watch_state(watch_state_path, {
+                    "schema": "jcv.prod-watch-state/v1",
+                    "active_issues": {
+                        prev_key: {
+                            "first_seen_utc": first_seen,
+                            "last_seen_utc": first_seen,
+                            "last_notified_utc": first_seen,
+                            "last_summary": f"舊告警 {prev_key}",
+                            "category": prev_key.split(":", 1)[0],
+                        }
+                    },
+                    "keepalive_runs": {},
+                })
+                extra_kwargs = dict(
+                    uid=501,
+                    run_cmd=ok_cmd,
+                    telegram_sender=fake_tg,
+                    sample_caches_fn=self._fake_cache,
+                    statvfs_fn=self._fake_statvfs,
+                    ismount_fn=lambda p: True,
+                    connection_factory=self._healthy_http(),
+                )
+                if run_kwargs:
+                    extra_kwargs.update(run_kwargs)
+                setup_fn(root, state_dir, imap_data, imap_logs, cfg, extra_kwargs)
+                res = PW.run_once(cfg, now=now, **extra_kwargs)
+                after = json.loads(watch_state_path.read_text(encoding="utf-8"))
+                self.assertNotIn(prev_key, res["recoveries_due"], f"{kind} 發出了誤恢復")
+                self.assertFalse(any("[恢復]" in m and prev_key in m for m in sent), f"{kind} 誤送恢復 TG")
+                self.assertIn(prev_key, after["active_issues"], f"{kind} 清掉了舊告警")
+                self.assertEqual(after["active_issues"][prev_key]["first_seen_utc"], first_seen, f"{kind} 重設了 first_seen")
+                latest = json.loads((state_dir / "latest.json").read_text(encoding="utf-8"))
+                self.assertTrue(latest.get("unmeasured"), f"{kind} latest.json 缺少 unmeasured")
+                if expect_source:
+                    self.assertTrue(
+                        any(expect_source in src for src in latest["unmeasured"]),
+                        f"{kind} expected source {expect_source!r} in {latest['unmeasured']!r}",
+                    )
+                err_log = root / "empty.err"
+                err_log.write_text("", encoding="utf-8")
+                pw_cell = opc.freshness(
+                    "prod-watch", "內碟巡檢與告警通知", opc.parse_time(latest.get("at_utc")),
+                    now - timedelta(minutes=45),
+                    opc.recent_error(err_log, now - timedelta(days=7))
+                    + opc.produce_check_errors(latest)
+                    + opc.unmeasured_errors(latest),
+                )
+                self.assertNotEqual(pw_cell["status"], "ok", f"{kind} 總表仍是 ok")
+                self.assertIn("量不到", pw_cell["detail"], f"{kind} 總表未顯示量不到")
+
+        # 1. disk 外接碟沒掛
+        run_case(
+            "disk:unmounted",
+            "disk:jcv-projects:low_space",
+            lambda r, s, idata, ilogs, cfg, kw: kw.update(ismount_fn=lambda p: p != str(r / "vol-projects")),
+            expect_source="disk:jcv-projects",
+        )
+        # 2. disk 權限不足 (statvfs PermissionError)
+        def bad_stat(path):
+            if path.endswith("vol-data"):
+                raise PermissionError(13, "denied")
+            return self._fake_statvfs(path)
+
+        run_case(
+            "disk:permission_denied",
+            "disk:data:high_usage",
+            lambda r, s, idata, ilogs, cfg, kw: kw.update(statvfs_fn=bad_stat),
+            expect_source="disk:data",
+        )
+        # 3. launchd 逾時
+        run_case(
+            "launchd:timeout",
+            "launchd:local.jcv.pd-api:not_running",
+            lambda r, s, idata, ilogs, cfg, kw: kw.update(
+                run_cmd=lambda argv, timeout: (_ for _ in ()).throw(subprocess.TimeoutExpired(argv, timeout))
+            ),
+            expect_source="launchd",
+        )
+        # 4. launchd 非零
+        run_case(
+            "launchd:nonzero",
+            "launchd:local.jcv.pd-api:not_running",
+            lambda r, s, idata, ilogs, cfg, kw: kw.update(
+                run_cmd=lambda argv, timeout: subprocess.CompletedProcess(argv, 1, "", "err")
+            ),
+            expect_source="launchd",
+        )
+        # 5. http 逾時
+        class TimeoutConn:
+            def __init__(self, host, port, timeout=5):
+                raise socket.timeout("timed out")
+
+        run_case(
+            "http:timeout",
+            "http:gw",
+            lambda r, s, idata, ilogs, cfg, kw: kw.update(connection_factory=TimeoutConn),
+            expect_source="http:gw",
+        )
+        # 6. imap 空檔
+        run_case(
+            "imap:empty_file",
+            "imap:producer:receipt_stale",
+            lambda r, s, idata, ilogs, cfg, kw: (idata / "runs" / "latest.json").write_bytes(b""),
+            expect_source="imap",
+        )
+        # 7. imap 半截 JSON
+        run_case(
+            "imap:corrupt_json",
+            "imap:producer:stale",
+            lambda r, s, idata, ilogs, cfg, kw: (idata / "site" / "status.json").write_bytes(b"{broken"),
+            expect_source="imap",
+        )
+        # 8. hygiene 權限不足／不完整（以 mock check_hygiene 回傳 incomplete）
+        def fake_hygiene(*args, **kwargs):
+            return {"cached": False, "incomplete": True, "timed_out": True, "error_count": 1, "errors": ["PermissionError"]}, [], None, []
+
+        with mock.patch.object(PW, "check_hygiene", side_effect=fake_hygiene):
+            run_case(
+                "hygiene:incomplete",
+                "hygiene:unexpected_repo:/tmp/x",
+                lambda r, s, idata, ilogs, cfg, kw: cfg.update(hygiene={"enabled": True}),
+                expect_source="hygiene",
+            )
+        # 9. worker_stuck 逾時／非零
+        with mock.patch.object(PW, "detect_worker_stuck", return_value={
+            "skipped": [],
+            "issues": [],
+            "report": {"core_running": True, "incomplete": True, "consecutive_failures": 1, "candidates_checked": 0, "stuck_count": 0, "stuck": [], "error_count": 1, "errors": ["hc_ls_timeout"]},
+        }):
+            run_case(
+                "worker_stuck:timeout",
+                "worker_stuck:check_failed",
+                lambda r, s, idata, ilogs, cfg, kw: cfg.update(worker_stuck={"enabled": True}),
+                expect_source="worker_stuck",
+            )
+        # 10. produce_check 錯誤（獨立通道）
+        with mock.patch.object(PW, "_produce_watch", return_value=({"path": "/x/grid.json", "error": "逾時"}, [])):
+            run_case(
+                "produce_check:timeout",
+                "disk:data:high_usage",
+                lambda r, s, idata, ilogs, cfg, kw: (kw.update(statvfs_fn=bad_stat)),
+                expect_source="produce_check",
+            )
+        # 11. band_check 錯誤（獨立通道）
+        with mock.patch.object(PW, "_read_band_report", return_value={"bundles": {}, "error": "bands.json 格式壞掉"}):
+            run_case(
+                "band_check:corrupt",
+                "launchd:local.jcv.pd-api:not_running",
+                lambda r, s, idata, ilogs, cfg, kw: kw.update(
+                    run_cmd=lambda argv, timeout: subprocess.CompletedProcess(argv, 1, "", "err")
+                ),
+                expect_source="band_check",
+            )
+
+    def test_ast_guards_for_unmeasured_imap_and_rescheduled(self):
+        import ast
+        pw_path = Path(PW.__file__).resolve()
+        src = pw_path.read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=str(pw_path))
+        funcs = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+
+        # (a) check_imap 讀 latest_path 禁止使用 st_mtime
+        check_imap_node = funcs["check_imap"]
+        for node in ast.walk(check_imap_node):
+            if isinstance(node, ast.Attribute) and node.attr == "st_mtime":
+                parent_line = src.splitlines()[node.lineno - 1]
+                self.assertNotIn("latest", parent_line, f"{pw_path.name}:{node.lineno} check_imap 不可用 latest.json 的 st_mtime")
+
+        # (b) run_once 必須呼叫 _collect_measurement_failures，且所有 check_*/detect_* 皆納管或列於允許名單
+        run_once_node = funcs["run_once"]
+        called = set()
+        check_calls = []
+        for node in ast.walk(run_once_node):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                called.add(node.func.id)
+                if node.func.id.startswith(("check_", "detect_")):
+                    check_calls.append((node.func.id, node.lineno))
+        self.assertIn("_collect_measurement_failures", called, f"{pw_path.name}:{run_once_node.lineno} run_once 未呼叫 _collect_measurement_failures")
+        # 允許名單（含理由）：獨立通道各自走 grid.json / bands.json / feed-offload.json，且在 run_once 已接 unmeasured_sources
+        allowed_independent = {"_produce_watch", "_read_band_report", "_feed_offload_watch"}
+        cmf_node = funcs["_collect_measurement_failures"]
+        cmf_params = {arg.arg for arg in cmf_node.args.args}
+        expected_param_by_check = {
+            "check_disk": "disk_report",
+            "check_launchd": "launchd_report",
+            "check_http": "http_report",
+            "check_imap": "imap_report",
+            "check_hygiene": "hygiene_report",
+            "detect_worker_stuck": "ws_plan",
+        }
+        for name, lineno in check_calls:
+            if name in allowed_independent:
+                continue
+            self.assertIn(
+                name,
+                expected_param_by_check,
+                f"{pw_path.name}:{lineno} run_once 呼叫未納管 _collect_measurement_failures 的巡檢函式 {name}",
+            )
+            self.assertIn(
+                expected_param_by_check[name],
+                cmf_params,
+                f"{pw_path.name}:{cmf_node.lineno} _collect_measurement_failures 缺少參數 {expected_param_by_check[name]}",
+            )
+
+        # (c) _produce_events 的 rescheduled 必須同時涵蓋 missing 與 late
+        pe_node = funcs["_produce_events"]
+        found_rescheduled = False
+        for node in ast.walk(pe_node):
+            if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "rescheduled" for t in node.targets):
+                seg = ast.get_source_segment(src, node) or ""
+                self.assertIn("missing", seg, f"{pw_path.name}:{node.lineno} rescheduled 漏掉 missing")
+                self.assertIn("late", seg, f"{pw_path.name}:{node.lineno} rescheduled 漏掉 late")
+                found_rescheduled = True
+        self.assertTrue(found_rescheduled, f"{pw_path.name}:{pe_node.lineno} 找不到 rescheduled 判斷")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
