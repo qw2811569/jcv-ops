@@ -2831,6 +2831,27 @@ class ProdCheckTests(unittest.TestCase):
         self.assertEqual(pd_three["status"], "stale")
         self.assertIn("共 3 個問題：", pd_three["detail"])
 
+    def test_cd_component_blocked_shas_and_unblocked_receipt(self) -> None:
+        blk_sha = "f" * 40
+        write(self.paths["cd_state"], {
+            "repos": {"org/jcv-ops": {"last_completed_sha": SHA}},
+            "components": {"prod-watch": {"repo": "org/jcv-ops", "current_sha": SHA, "blocked_shas": {blk_sha: {"reason": "boom"}}}},
+        })
+        self.cd_log({"at_utc": "2026-12-14T03:45:00Z", "ok": True,
+                     "repos": [{"repo": "org/jcv-ops", "sha": blk_sha, "status": "BLOCKED_SHA"}]})
+        item = self.items()["cd-puller"]
+        self.assertEqual(item["status"], "log_error")
+        self.assertIn("prod-watch", item["detail"])
+
+        # UNBLOCKED receipt does not trigger receipt error.
+        write(self.paths["cd_state"], {
+            "repos": {"org/jcv-ops": {"last_completed_sha": SHA}},
+            "components": {"prod-watch": {"repo": "org/jcv-ops", "current_sha": SHA}},
+        })
+        write(self.paths["receipts"] / "unblock.json",
+              {"repo": "org/jcv-ops", "component": "prod-watch", "at_utc": "2026-12-14T03:50:00Z", "sha": blk_sha, "outcome": "UNBLOCKED"})
+        self.assertEqual(self.items()["cd-puller"]["status"], "ok")
+
     def test_ops_backup_01_prune_errors_surface_even_when_ok_true(self):
         la = self.paths["launch_agents"]
         rec = self.paths["drive_backup"]
